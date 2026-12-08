@@ -5,11 +5,13 @@
 //! divisions that may stop the program, parameters, and the operands of
 //! terminators; everything a live instruction reads is live. Whatever else is
 //! placed in a reachable block is removed, unused loads and slots included,
-//! and so are cycles of phis that only feed each other.
+//! and so are cycles of phis that only feed each other. The unread results of
+//! a call stay when a later result of it is read.
 
 use crate::util::{division_may_trap, remove_marked};
 use ryvex_ir::analysis::Cfg;
 use ryvex_ir::{Function, Inst, Value};
+use std::collections::HashMap;
 
 /// Whether an instruction must stay even when its result is unused.
 pub(crate) fn is_root(f: &Function, inst: &Inst) -> bool {
@@ -41,6 +43,21 @@ pub fn run(f: &mut Function) -> bool {
     }
     while let Some(v) = work.pop() {
         f.inst(v).for_each_arg(|a| mark(a, &mut live, &mut work));
+    }
+    // The results of a call are read without gaps: a backend finds the
+    // register of each from the types of those before it. An unread result
+    // stays when one after it is read.
+    let mut highest: HashMap<Value, u32> = HashMap::new();
+    for v in (0..f.insts.len() as u32).map(Value) {
+        if let (true, Inst::Result(c, n)) = (live[v.index()], f.inst(v)) {
+            let h = highest.entry(*c).or_default();
+            *h = (*h).max(*n);
+        }
+    }
+    for v in (0..f.insts.len() as u32).map(Value) {
+        if let Inst::Result(c, n) = f.inst(v) {
+            live[v.index()] |= highest.get(c).is_some_and(|h| n < h);
+        }
     }
     let mut dead = vec![false; f.insts.len()];
     for &b in &cfg.rpo {

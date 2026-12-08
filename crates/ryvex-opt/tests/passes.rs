@@ -453,6 +453,38 @@ b2:
     assert!(t.contains("store"), "{t}");
 }
 
+#[test]
+fn dce_keeps_the_results_before_one_that_is_read() {
+    let m = apply(
+        "fn @three(i64) -> (i64, f64, i64) {
+b0:
+  v0:i64 = param 0
+  v1:f64 = fconst 2.5
+  v2:i64 = iconst 40
+  v3:i64 = add v0, v2
+  retx 1, v1
+  retx 2, v3
+  ret v0
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 2
+  v1:i64 = call @three(v0)
+  v2:f64 = result v1, 1
+  v3:i64 = result v1, 2
+  v4:i64 = call @three(v3)
+  v5:f64 = result v4, 1
+  v6:i64 = result v4, 2
+  ret v3
+}",
+        dce::run,
+    );
+    let t = main_of(&m).to_string();
+    // The second result is found from the type of the first.
+    assert!(t.contains("v2:f64 = result v1, 1"), "the result before a read one removed\n{t}");
+    assert!(!t.contains("result v4"), "unread results kept\n{t}");
+}
+
 // --- mem2reg ---
 
 #[test]
