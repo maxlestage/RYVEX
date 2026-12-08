@@ -1,0 +1,557 @@
+//! ELF files, written by RYVEX itself: relocatable objects (`.o`) for a system
+//! linker, and static executables, linked here without any other tool.
+
+use crate::{Arch, CodeReloc, Error, Object, RelocKind, Result};
+use ryvex_ir::Linkage;
+use std::collections::HashMap;
+
+const SHT_PROGBITS: u32 = 1;
+const SHT_SYMTAB: u32 = 2;
+const SHT_STRTAB: u32 = 3;
+const SHT_RELA: u32 = 4;
+const SHF_WRITE: u64 = 1;
+const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
+const SHF_INFO_LINK: u64 = 0x40;
+
+fn machine(arch: Arch) -> Result<(u16, u32)> {
+    match arch {
+        Arch::X86_64 => Ok((62, 0)),
+        Arch::Aarch64 => Ok((183, 0)),
+        // Double-precision float ABI, no compressed instructions.
+        Arch::Riscv64 => Ok((243, 0x4)),
+        Arch::Wasm32 => Err(Error("WebAssembly has no ELF files".into())),
+    }
+}
+
+/// A table of names, as ELF keeps them.
+#[derive(Default)]
+struct Strtab {
+    bytes: Vec<u8>,
+    index: HashMap<String, u32>,
+}
+
+impl Strtab {
+    fn new() -> Strtab {
+        Strtab { bytes: vec![0], index: HashMap::new() }
+    }
+
+    fn add(&mut self, s: &str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        if let Some(&i) = self.index.get(s) {
+            return i;
+        }
+        let i = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.bytes.push(0);
+        self.index.insert(s.to_string(), i);
+        i
+    }
+}
+
+struct Section {
+    name: String,
+    kind: u32,
+    flags: u64,
+    addr: u64,
+    data: Vec<u8>,
+    link: u32,
+    info: u32,
+    align: u64,
+    entsize: u64,
+    /// Where it goes in the file, when the layout is fixed by the caller.
+    offset: Option<u64>,
+}
+
+impl Section {
+    fn new(name: &str, kind: u32, flags: u64, data: Vec<u8>, align: u64) -> Section {
+        Section { name: name.into(), kind, flags, addr: 0, data, link: 0, info: 0, align, entsize: 0, offset: None }
+    }
+}
+
+struct Sym {
+    name: u32,
+    info: u8,
+    shndx: u16,
+    value: u64,
+    size: u64,
+}
+
+fn sym_bytes(syms: &[Sym]) -> Vec<u8> {
+    let mut out = vec![0u8; 24]; // the null symbol
+    for s in syms {
+        out.extend_from_slice(&s.name.to_le_bytes());
+        out.push(s.info);
+        out.push(0);
+        out.extend_from_slice(&s.shndx.to_le_bytes());
+        out.extend_from_slice(&s.value.to_le_bytes());
+        out.extend_from_slice(&s.size.to_le_bytes());
+    }
+    out
+}
+
+/// Writes the header, the program headers, the sections and their table.
+fn write_elf(
+    kind: u16,
+    arch: Arch,
+    entry: u64,
+    phdrs: &[[u64; 7]],
+    phdr_flags: &[u32],
+    sections: &[Section],
+) -> Result<Vec<u8>> {
+    let (mach, flags) = machine(arch)?;
+    let mut shstr = Strtab::new();
+    let names: Vec<u32> = sections.iter().map(|s| shstr.add(&s.name)).collect();
+    let shstr_name = shstr.add(".shstrtab");
+    let mut out = vec![0u8; 64 + 56 * phdrs.len()];
+    let mut offsets = vec![];
+    for s in sections {
+        let align = s.align.max(1) as usize;
+        match s.offset {
+            Some(at) => {
+                assert!(out.len() as u64 <= at, "sections overlap in the file");
+                out.resize(at as usize, 0);
+            }
+            None => out.resize(out.len().next_multiple_of(align), 0),
+        }
+        offsets.push(out.len() as u64);
+        out.extend_from_slice(&s.data);
+    }
+    let shstr_off = out.len() as u64;
+    out.extend_from_slice(&shstr.bytes);
+    out.resize(out.len().next_multiple_of(8), 0);
+    let shoff = out.len() as u64;
+    let shnum = sections.len() + 2;
+    out.extend_from_slice(&[0u8; 64]); // the null section
+    for (i, s) in sections.iter().enumerate() {
+        let mut h = vec![];
+        h.extend_from_slice(&names[i].to_le_bytes());
+        h.extend_from_slice(&s.kind.to_le_bytes());
+        h.extend_from_slice(&s.flags.to_le_bytes());
+        h.extend_from_slice(&s.addr.to_le_bytes());
+        h.extend_from_slice(&offsets[i].to_le_bytes());
+        h.extend_from_slice(&(s.data.len() as u64).to_le_bytes());
+        h.extend_from_slice(&s.link.to_le_bytes());
+        h.extend_from_slice(&s.info.to_le_bytes());
+        h.extend_from_slice(&s.align.to_le_bytes());
+        h.extend_from_slice(&s.entsize.to_le_bytes());
+        out.extend_from_slice(&h);
+    }
+    let mut h = vec![];
+    h.extend_from_slice(&shstr_name.to_le_bytes());
+    h.extend_from_slice(&SHT_STRTAB.to_le_bytes());
+    h.extend_from_slice(&0u64.to_le_bytes());
+    h.extend_from_slice(&0u64.to_le_bytes());
+    h.extend_from_slice(&shstr_off.to_le_bytes());
+    h.extend_from_slice(&(shstr.bytes.len() as u64).to_le_bytes());
+    h.extend_from_slice(&[0u8; 8]);
+    h.extend_from_slice(&1u64.to_le_bytes());
+    h.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&h);
+
+    // The ELF header.
+    let mut e = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    e.extend_from_slice(&kind.to_le_bytes());
+    e.extend_from_slice(&mach.to_le_bytes());
+    e.extend_from_slice(&1u32.to_le_bytes());
+    e.extend_from_slice(&entry.to_le_bytes());
+    e.extend_from_slice(&(if phdrs.is_empty() { 0u64 } else { 64 }).to_le_bytes());
+    e.extend_from_slice(&shoff.to_le_bytes());
+    e.extend_from_slice(&flags.to_le_bytes());
+    e.extend_from_slice(&64u16.to_le_bytes());
+    e.extend_from_slice(&(if phdrs.is_empty() { 0u16 } else { 56 }).to_le_bytes());
+    e.extend_from_slice(&(phdrs.len() as u16).to_le_bytes());
+    e.extend_from_slice(&64u16.to_le_bytes());
+    e.extend_from_slice(&(shnum as u16).to_le_bytes());
+    e.extend_from_slice(&((shnum - 1) as u16).to_le_bytes());
+    out[..64].copy_from_slice(&e);
+    for (i, (p, &fl)) in phdrs.iter().zip(phdr_flags).enumerate() {
+        let at = 64 + 56 * i;
+        let [kind, off, vaddr, filesz, memsz, align, _] = *p;
+        let mut h = vec![];
+        h.extend_from_slice(&(kind as u32).to_le_bytes());
+        h.extend_from_slice(&fl.to_le_bytes());
+        h.extend_from_slice(&off.to_le_bytes());
+        h.extend_from_slice(&vaddr.to_le_bytes());
+        h.extend_from_slice(&vaddr.to_le_bytes());
+        h.extend_from_slice(&filesz.to_le_bytes());
+        h.extend_from_slice(&memsz.to_le_bytes());
+        h.extend_from_slice(&align.to_le_bytes());
+        out[at..at + 56].copy_from_slice(&h);
+    }
+    Ok(out)
+}
+
+/// The ELF number of a relocation; for x86-64 calls, whether it targets a function.
+fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
+    Ok(match (arch, kind) {
+        (Arch::X86_64, RelocKind::Abs64) => 1,
+        (Arch::X86_64, RelocKind::PcRel32) => {
+            if to_function {
+                4
+            } else {
+                2
+            }
+        }
+        (Arch::Aarch64, RelocKind::Abs64) => 257,
+        (Arch::Aarch64, RelocKind::A64Call26) => 283,
+        (Arch::Aarch64, RelocKind::A64AdrPage21) => 275,
+        (Arch::Aarch64, RelocKind::A64AddLo12) => 277,
+        (Arch::Riscv64, RelocKind::Abs64) => 2,
+        (Arch::Riscv64, RelocKind::RvCall) => 19,
+        (Arch::Riscv64, RelocKind::RvPcrelHi20) => 23,
+        (Arch::Riscv64, RelocKind::RvPcrelLo12I) => 24,
+        (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
+    })
+}
+
+/// Writes a relocatable object, for a system linker.
+pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
+    let arch = obj.arch;
+    // Code: the functions one after the other.
+    let mut text = vec![];
+    let mut func_at = vec![];
+    for f in &obj.functions {
+        let align = f.align.max(1) as usize;
+        let pad = if arch == Arch::X86_64 { 0xcc } else { 0 };
+        text.resize(text.len().next_multiple_of(align), pad);
+        func_at.push(text.len() as u64);
+        text.extend_from_slice(&f.code);
+    }
+    let mut rodata = vec![];
+    let mut data = vec![];
+    let mut data_at = vec![];
+    for d in &obj.data {
+        let sec = if d.writable { &mut data } else { &mut rodata };
+        sec.resize(sec.len().next_multiple_of(d.align.max(1) as usize), 0);
+        data_at.push(sec.len() as u64);
+        sec.extend_from_slice(&d.bytes);
+    }
+    // Sections: 1 .text, 2 .rodata, 3 .data, 4 .symtab, 5 .strtab, then relocations.
+    let mut strtab = Strtab::new();
+    let mut locals = vec![];
+    let mut globals = vec![];
+    let mut index: HashMap<String, usize> = HashMap::new();
+    let mut add = |name: &str, linkage: Linkage, shndx: u16, value: u64, size: u64, is_func: bool| {
+        let info = (if linkage == Linkage::Export { 1 << 4 } else { 0 }) | if is_func { 2 } else { 1 };
+        let s = Sym { name: strtab.add(name), info, shndx, value, size };
+        if linkage == Linkage::Export { globals.push(s) } else { locals.push(s) }
+    };
+    // Section symbols first, to keep them local.
+    for f in obj.functions.iter().enumerate() {
+        let (i, f) = f;
+        add(&f.name, f.linkage, 1, func_at[i], f.code.len() as u64, true);
+    }
+    for (i, d) in obj.data.iter().enumerate() {
+        add(&d.name, d.linkage, if d.writable { 3 } else { 2 }, data_at[i], d.bytes.len() as u64, false);
+    }
+    // Labels for the RISC-V pairs `auipc` + `addi`.
+    let mut pcrel_labels: HashMap<(usize, u32), String> = HashMap::new();
+    for (i, f) in obj.functions.iter().enumerate() {
+        for r in &f.relocs {
+            if r.kind == RelocKind::RvPcrelLo12I {
+                let at = r.addend as u32;
+                let name = format!(".Lpcrel_{i}_{at}");
+                add(&name, Linkage::Local, 1, func_at[i] + at as u64, 0, false);
+                pcrel_labels.insert((i, at), name);
+            }
+        }
+    }
+    let defined: HashMap<&str, bool> = obj
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), true))
+        .chain(obj.data.iter().map(|d| (d.name.as_str(), false)))
+        .collect();
+    let mut undefined = vec![];
+    for f in &obj.functions {
+        for r in &f.relocs {
+            if r.kind != RelocKind::RvPcrelLo12I && !defined.contains_key(r.symbol.as_str()) {
+                undefined.push(r.symbol.clone());
+            }
+        }
+    }
+    for d in &obj.data {
+        for r in &d.relocs {
+            if !defined.contains_key(r.symbol.as_str()) {
+                undefined.push(r.symbol.clone());
+            }
+        }
+    }
+    undefined.sort();
+    undefined.dedup();
+    for u in &undefined {
+        globals.push(Sym { name: strtab.add(u), info: 1 << 4, shndx: 0, value: 0, size: 0 });
+    }
+    let first_global = locals.len() as u32 + 1;
+    let all: Vec<Sym> = locals.into_iter().chain(globals).collect();
+    for (i, s) in all.iter().enumerate() {
+        let name = &strtab.bytes[s.name as usize..];
+        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(0)];
+        index.insert(String::from_utf8_lossy(name).into_owned(), i + 1);
+    }
+    let rela = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64| -> Result<()> {
+        let sym = *index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
+        let ty = reloc_type(arch, kind, defined.get(symbol).copied().unwrap_or(true))?;
+        relocs.extend_from_slice(&offset.to_le_bytes());
+        relocs.extend_from_slice(&(((sym as u64) << 32) | ty as u64).to_le_bytes());
+        relocs.extend_from_slice(&addend.to_le_bytes());
+        Ok(())
+    };
+    let mut rela_text = vec![];
+    for (i, f) in obj.functions.iter().enumerate() {
+        for r in &f.relocs {
+            let at = func_at[i] + r.offset as u64;
+            if r.kind == RelocKind::RvPcrelLo12I {
+                rela(&mut rela_text, at, r.kind, &pcrel_labels[&(i, r.addend as u32)], 0)?;
+                continue;
+            }
+            rela(&mut rela_text, at, r.kind, &r.symbol, r.addend)?;
+            if arch == Arch::Riscv64 && matches!(r.kind, RelocKind::RvCall | RelocKind::RvPcrelHi20) {
+                // R_RISCV_RELAX: the linker may shorten the pair.
+                rela_text.extend_from_slice(&at.to_le_bytes());
+                rela_text.extend_from_slice(&51u64.to_le_bytes());
+                rela_text.extend_from_slice(&0i64.to_le_bytes());
+            }
+        }
+    }
+    let mut rela_ro = vec![];
+    let mut rela_data = vec![];
+    for (i, d) in obj.data.iter().enumerate() {
+        for r in &d.relocs {
+            let sec = if d.writable { &mut rela_data } else { &mut rela_ro };
+            rela(sec, data_at[i] + r.offset as u64, RelocKind::Abs64, &r.symbol, r.addend)?;
+        }
+    }
+    let code_align = obj.functions.iter().map(|f| f.align).max().unwrap_or(1).max(1) as u64;
+    let data_align = obj.data.iter().map(|d| d.align).max().unwrap_or(1).max(1) as u64;
+    let mut sections = vec![
+        Section::new(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text, code_align),
+        Section::new(".rodata", SHT_PROGBITS, SHF_ALLOC, rodata, data_align),
+        Section::new(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data, data_align),
+    ];
+    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(&all), 8);
+    symtab.link = 5;
+    symtab.info = first_global;
+    symtab.entsize = 24;
+    sections.push(symtab);
+    sections.push(Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes.clone(), 1));
+    for (name, target, bytes) in
+        [(".rela.text", 1, rela_text), (".rela.rodata", 2, rela_ro), (".rela.data", 3, rela_data)]
+    {
+        let mut s = Section::new(name, SHT_RELA, SHF_INFO_LINK, bytes, 8);
+        s.link = 4;
+        s.info = target;
+        s.entsize = 24;
+        sections.push(s);
+    }
+    // No executable stack.
+    sections.push(Section::new(".note.GNU-stack", SHT_PROGBITS, 0, vec![], 1));
+    write_elf(1, arch, 0, &[], &[], &sections)
+}
+
+/// Writes a value computed for a relocation into code or data.
+pub fn apply(kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64) -> Result<()> {
+    let rel = target.wrapping_sub(place) as i64;
+    let word = |buf: &mut [u8], f: &dyn Fn(u32) -> u32| {
+        let w = u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes"));
+        buf[at..at + 4].copy_from_slice(&f(w).to_le_bytes());
+    };
+    let range = |ok: bool| if ok { Ok(()) } else { Err(Error(format!("relocation {kind:?} out of range"))) };
+    match kind {
+        RelocKind::Abs64 => buf[at..at + 8].copy_from_slice(&target.to_le_bytes()),
+        RelocKind::PcRel32 => {
+            range(i32::try_from(rel).is_ok())?;
+            buf[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes())
+        }
+        RelocKind::A64Call26 => {
+            range(rel % 4 == 0 && (-(1 << 27)..(1 << 27)).contains(&rel))?;
+            word(buf, &|w| (w & 0xfc00_0000) | ((rel >> 2) as u32 & 0x03ff_ffff))
+        }
+        RelocKind::A64AdrPage21 => {
+            let pages = ((target & !0xfff) as i64 - (place & !0xfff) as i64) >> 12;
+            range((-(1 << 20)..(1 << 20)).contains(&pages))?;
+            let p = pages as u32;
+            word(buf, &|w| (w & 0x9f00_001f) | ((p & 3) << 29) | (((p >> 2) & 0x7ffff) << 5))
+        }
+        RelocKind::A64AddLo12 => word(buf, &|w| (w & 0xffc0_03ff) | (((target & 0xfff) as u32) << 10)),
+        RelocKind::RvCall => {
+            range(i32::try_from(rel).is_ok())?;
+            let hi = ((rel + 0x800) >> 12) as u32;
+            let lo = (rel - ((hi as i32 as i64) << 12)) as u32;
+            word(buf, &|w| (w & 0xfff) | (hi << 12));
+            let at = at + 4;
+            let w = u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes"));
+            buf[at..at + 4].copy_from_slice(&((w & 0xfffff) | (lo << 20)).to_le_bytes());
+        }
+        RelocKind::RvPcrelHi20 => {
+            range(i32::try_from(rel).is_ok())?;
+            let hi = ((rel + 0x800) >> 12) as u32;
+            word(buf, &|w| (w & 0xfff) | (hi << 12))
+        }
+        // `target` is here the relative address computed for the `auipc`.
+        RelocKind::RvPcrelLo12I => {
+            let rel = target as i64;
+            let hi = (rel + 0x800) >> 12;
+            let lo = (rel - (hi << 12)) as u32;
+            word(buf, &|w| (w & 0xfffff) | (lo << 20))
+        }
+    }
+    Ok(())
+}
+
+/// The address where executables are loaded.
+pub const BASE: u64 = 0x40_0000;
+
+/// Links objects into a static executable that starts at `entry`.
+pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
+    let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
+    if objs.iter().any(|o| o.arch != arch) {
+        return Err(Error("objects of different architectures".into()));
+    }
+    // Layout: headers and code in the first segment, read-only data in the
+    // second, writable data in the third.
+    let headers = 64 + 56 * 4;
+    let mut text = vec![];
+    let mut addr: HashMap<String, u64> = HashMap::new();
+    let mut code_spans = vec![];
+    for (oi, o) in objs.iter().enumerate() {
+        for (fi, f) in o.functions.iter().enumerate() {
+            let align = f.align.max(1) as usize;
+            let pad = if arch == Arch::X86_64 { 0xcc } else { 0 };
+            text.resize((headers + text.len()).next_multiple_of(align) - headers, pad);
+            let a = BASE + headers as u64 + text.len() as u64;
+            if (f.linkage == Linkage::Export || oi == 0)
+                && addr.insert(f.name.clone(), a).is_some()
+                && f.linkage == Linkage::Export
+            {
+                return Err(Error(format!("{} is defined twice", f.name)));
+            }
+            addr.insert(format!("{oi}:{}", f.name), a);
+            code_spans.push((oi, fi, text.len()));
+            text.extend_from_slice(&f.code);
+        }
+    }
+    let text_end = BASE + headers as u64 + text.len() as u64;
+    let ro_base = text_end.next_multiple_of(4096) + text_end % 4096;
+    let mut ro = vec![];
+    let mut rw = vec![];
+    let mut data_spans = vec![];
+    for (oi, o) in objs.iter().enumerate() {
+        for (di, d) in o.data.iter().enumerate() {
+            if d.writable {
+                continue;
+            }
+            ro.resize(ro.len().next_multiple_of(d.align.max(1) as usize), 0);
+            data_spans.push((oi, di, false, ro.len()));
+            let a = ro_base + ro.len() as u64;
+            addr.insert(format!("{oi}:{}", d.name), a);
+            if d.linkage == Linkage::Export {
+                addr.insert(d.name.clone(), a);
+            }
+            ro.extend_from_slice(&d.bytes);
+        }
+    }
+    let ro_end = ro_base + ro.len() as u64;
+    let rw_base = ro_end.next_multiple_of(4096) + ro_end % 4096;
+    for (oi, o) in objs.iter().enumerate() {
+        for (di, d) in o.data.iter().enumerate() {
+            if !d.writable {
+                continue;
+            }
+            rw.resize(rw.len().next_multiple_of(d.align.max(1) as usize), 0);
+            data_spans.push((oi, di, true, rw.len()));
+            let a = rw_base + rw.len() as u64;
+            addr.insert(format!("{oi}:{}", d.name), a);
+            if d.linkage == Linkage::Export {
+                addr.insert(d.name.clone(), a);
+            }
+            rw.extend_from_slice(&d.bytes);
+        }
+    }
+    let resolve = |oi: usize, name: &str| -> Result<u64> {
+        addr.get(&format!("{oi}:{name}"))
+            .or_else(|| addr.get(name))
+            .copied()
+            .ok_or_else(|| Error(format!("undefined symbol: {name}")))
+    };
+    for &(oi, fi, at) in &code_spans {
+        let f = &objs[oi].functions[fi];
+        let start = BASE + headers as u64 + at as u64;
+        for r in &f.relocs {
+            let place = start + r.offset as u64;
+            let target = if r.kind == RelocKind::RvPcrelLo12I {
+                // The relative address of the paired `auipc`.
+                let hi: &CodeReloc = f
+                    .relocs
+                    .iter()
+                    .find(|h| h.offset as i64 == r.addend && h.kind == RelocKind::RvPcrelHi20)
+                    .ok_or_else(|| Error(format!("{}: a pcrel_lo without its auipc", f.name)))?;
+                let hi_place = start + hi.offset as u64;
+                resolve(oi, &hi.symbol)?.wrapping_add(hi.addend as u64).wrapping_sub(hi_place)
+            } else {
+                resolve(oi, &r.symbol)?.wrapping_add(r.addend as u64)
+            };
+            apply(r.kind, &mut text, at + r.offset as usize, place, target)?;
+        }
+    }
+    for &(oi, di, writable, at) in &data_spans {
+        let d = &objs[oi].data[di];
+        for r in &d.relocs {
+            let target = resolve(oi, &r.symbol)?.wrapping_add(r.addend as u64);
+            let buf = if writable { &mut rw } else { &mut ro };
+            buf[at + r.offset as usize..at + r.offset as usize + 8].copy_from_slice(&target.to_le_bytes());
+        }
+    }
+    let entry_addr = resolve(0, entry)?;
+    // Symbols, for debuggers and disassemblers.
+    let mut strtab = Strtab::new();
+    let mut syms = vec![];
+    for &(oi, fi, at) in &code_spans {
+        let f = &objs[oi].functions[fi];
+        let value = BASE + headers as u64 + at as u64;
+        syms.push(Sym { name: strtab.add(&f.name), info: (1 << 4) | 2, shndx: 1, value, size: f.code.len() as u64 });
+    }
+    for &(oi, di, writable, at) in &data_spans {
+        let d = &objs[oi].data[di];
+        let (shndx, base) = if writable { (3, rw_base) } else { (2, ro_base) };
+        syms.push(Sym {
+            name: strtab.add(&d.name),
+            info: (1 << 4) | 1,
+            shndx,
+            value: base + at as u64,
+            size: d.bytes.len() as u64,
+        });
+    }
+    // The file holds the segments one after the other; each address is equal
+    // to its offset in the file modulo the page, as the loader wants.
+    let text_off = headers as u64;
+    let ro_off = text_off + text.len() as u64;
+    let rw_off = ro_off + ro.len() as u64;
+    let (text_len, ro_len, rw_len) = (text.len() as u64, ro.len() as u64, rw.len() as u64);
+    let mut text_sec = Section::new(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text, 16);
+    text_sec.addr = BASE + text_off;
+    text_sec.offset = Some(text_off);
+    let mut ro_sec = Section::new(".rodata", SHT_PROGBITS, SHF_ALLOC, ro, 8);
+    ro_sec.addr = ro_base;
+    ro_sec.offset = Some(ro_off);
+    let mut rw_sec = Section::new(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, rw, 8);
+    rw_sec.addr = rw_base;
+    rw_sec.offset = Some(rw_off);
+    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(&syms), 8);
+    symtab.link = 5;
+    symtab.info = 1;
+    symtab.entsize = 24;
+    let sections = vec![text_sec, ro_sec, rw_sec, symtab, Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes, 1)];
+    // Program headers: [type, offset, vaddr, filesz, memsz, align, unused].
+    let phdrs = [
+        [1, 0, BASE, text_off + text_len, text_off + text_len, 4096, 0],
+        [1, ro_off, ro_base, ro_len, ro_len, 4096, 0],
+        [1, rw_off, rw_base, rw_len, rw_len, 4096, 0],
+        [0x6474_e551, 0, 0, 0, 0, 16, 0], // PT_GNU_STACK: not executable
+    ];
+    let out = write_elf(2, arch, entry_addr, &phdrs, &[5, 4, 6, 6], &sections)?;
+    Ok(out)
+}

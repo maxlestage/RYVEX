@@ -1,0 +1,88 @@
+//! Preparing a function of the IR for instruction selection.
+//!
+//! Phis become copies at the end of predecessors. For that, an edge from a
+//! block with several successors to a block with phis is split by a new block
+//! that holds the copies. Blocks are laid out in reverse postorder, without the
+//! unreachable ones.
+
+use ryvex_ir::analysis::Cfg;
+use ryvex_ir::{Block, Function, Inst, Term, Value};
+
+pub struct Prepared {
+    pub func: Function,
+    pub cfg: Cfg,
+    /// The blocks in the order of the code.
+    pub order: Vec<Block>,
+    /// How many times each value is read.
+    pub uses: Vec<u32>,
+}
+
+impl Prepared {
+    pub fn new(f: &Function) -> Prepared {
+        let mut func = f.clone();
+        split_phi_edges(&mut func);
+        let cfg = Cfg::new(&func);
+        let order = cfg.rpo.clone();
+        let uses = func.use_counts();
+        Prepared { func, cfg, order, uses }
+    }
+
+    /// The copies an edge implies: for each phi of `to`, (phi, value from `from`).
+    pub fn phi_moves(&self, from: Block, to: Block) -> Vec<(Value, Value)> {
+        let f = &self.func;
+        f.block(to)
+            .insts
+            .iter()
+            .map_while(|&v| match f.inst(v) {
+                Inst::Phi(incoming) => Some((v, incoming.iter().find(|x| x.0 == from).map(|x| x.1))),
+                _ => None,
+            })
+            .filter_map(|(v, x)| x.map(|x| (v, x)))
+            .collect()
+    }
+
+    /// The block laid out after `b`, if any.
+    pub fn next_block(&self, b: Block) -> Option<Block> {
+        let i = self.cfg.order[b.index()];
+        self.order.get(i + 1).copied()
+    }
+}
+
+/// Splits every edge from a block with several successors to a block with phis.
+pub fn split_phi_edges(f: &mut Function) {
+    let n = f.blocks.len();
+    for b in 0..n {
+        let b = Block(b as u32);
+        let succs = f.block(b).term.successors();
+        if succs.len() < 2 {
+            continue;
+        }
+        let mut targets = succs.clone();
+        targets.sort();
+        targets.dedup();
+        for s in targets {
+            let has_phi = f.block(s).insts.first().is_some_and(|&v| matches!(f.inst(v), Inst::Phi(_)));
+            if !has_phi {
+                continue;
+            }
+            let mid = f.add_block();
+            f.block_mut(mid).term = Term::Jump(s);
+            f.block_mut(b).term.map_successors(|t| {
+                if *t == s {
+                    *t = mid
+                }
+            });
+            let phis: Vec<Value> =
+                f.block(s).insts.iter().copied().take_while(|&v| matches!(f.inst(v), Inst::Phi(_))).collect();
+            for p in phis {
+                if let Inst::Phi(incoming) = f.inst_mut(p) {
+                    for x in incoming.iter_mut() {
+                        if x.0 == b {
+                            x.0 = mid;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

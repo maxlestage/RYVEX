@@ -1,0 +1,977 @@
+//! x86-64 machine instructions, and their encoding.
+
+use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::{CodeReloc, RelocKind};
+
+// General registers 0 to 15 in the order of the encoding, XMM registers 16 to 31.
+pub const RAX: u8 = 0;
+pub const RCX: u8 = 1;
+pub const RDX: u8 = 2;
+pub const RBX: u8 = 3;
+pub const RSP: u8 = 4;
+pub const RBP: u8 = 5;
+pub const RSI: u8 = 6;
+pub const RDI: u8 = 7;
+pub const R8: u8 = 8;
+pub const R9: u8 = 9;
+pub const R10: u8 = 10;
+pub const R11: u8 = 11;
+pub const R12: u8 = 12;
+pub const R13: u8 = 13;
+pub const R14: u8 = 14;
+pub const R15: u8 = 15;
+pub const XMM0: u8 = 16;
+
+pub const INT_ARGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
+pub const CALLEE_SAVED: [u8; 5] = [RBX, R12, R13, R14, R15];
+
+/// Registers a call may overwrite: rax, rcx, rdx, rsi, rdi, r8 to r11, all XMM.
+pub const CALLER_SAVED: u128 = (1 << RAX)
+    | (1 << RCX)
+    | (1 << RDX)
+    | (1 << RSI)
+    | (1 << RDI)
+    | (1 << R8)
+    | (1 << R9)
+    | (1 << R10)
+    | (1 << R11)
+    | (0xffff << XMM0);
+
+/// Operand size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Size {
+    B,
+    W,
+    D,
+    Q,
+}
+
+impl Size {
+    pub fn bytes(self) -> u32 {
+        match self {
+            Size::B => 1,
+            Size::W => 2,
+            Size::D => 4,
+            Size::Q => 8,
+        }
+    }
+}
+
+/// Condition codes, numbered as in the encoding of `jcc`, `setcc`, `cmovcc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cc {
+    O = 0,
+    No = 1,
+    B = 2,
+    Ae = 3,
+    E = 4,
+    Ne = 5,
+    Be = 6,
+    A = 7,
+    S = 8,
+    Ns = 9,
+    P = 10,
+    Np = 11,
+    L = 12,
+    Ge = 13,
+    Le = 14,
+    G = 15,
+}
+
+impl Cc {
+    pub fn invert(self) -> Cc {
+        let n = self as u8 ^ 1;
+        [
+            Cc::O,
+            Cc::No,
+            Cc::B,
+            Cc::Ae,
+            Cc::E,
+            Cc::Ne,
+            Cc::Be,
+            Cc::A,
+            Cc::S,
+            Cc::Ns,
+            Cc::P,
+            Cc::Np,
+            Cc::L,
+            Cc::Ge,
+            Cc::Le,
+            Cc::G,
+        ][n as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Alu {
+    Add = 0,
+    Or = 1,
+    And = 4,
+    Sub = 5,
+    Xor = 6,
+    Cmp = 7,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shift {
+    Shl = 4,
+    Shr = 5,
+    Sar = 7,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FOp {
+    Add = 0x58,
+    Mul = 0x59,
+    Sub = 0x5c,
+    Div = 0x5e,
+}
+
+/// Where a value of the frame is: a slot of the IR, or a spill slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRef {
+    Slot(u32),
+    Spill(u32),
+    /// The n-th 8-byte argument passed on the stack to this function.
+    InArg(u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Inst {
+    Mov {
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    MovImm {
+        dst: Reg,
+        imm: u64,
+    },
+    Alu {
+        op: Alu,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    AluImm {
+        op: Alu,
+        s: Size,
+        dst: Reg,
+        imm: i32,
+    },
+    Cmp {
+        s: Size,
+        a: Reg,
+        b: Reg,
+    },
+    CmpImm {
+        s: Size,
+        a: Reg,
+        imm: i32,
+    },
+    Test {
+        s: Size,
+        a: Reg,
+        b: Reg,
+    },
+    Imul {
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `setcc` then `movzx`: 0 or 1 in the whole register.
+    Setcc {
+        cc: Cc,
+        dst: Reg,
+    },
+    Cmov {
+        cc: Cc,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// The count is in `cl`.
+    Shift {
+        op: Shift,
+        s: Size,
+        dst: Reg,
+    },
+    ShiftImm {
+        op: Shift,
+        s: Size,
+        dst: Reg,
+        imm: u8,
+    },
+    Neg {
+        s: Size,
+        dst: Reg,
+    },
+    Not {
+        s: Size,
+        dst: Reg,
+    },
+    /// `movzx` / `movsx` from `from` to 64 bits (32 for a zero extension).
+    Ext {
+        signed: bool,
+        from: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `cdq` / `cqo`: rdx from the sign of rax.
+    SignRax {
+        s: Size,
+    },
+    /// `div` / `idiv`: rdx:rax by `src`.
+    Div {
+        signed: bool,
+        s: Size,
+        src: Reg,
+    },
+    Load {
+        s: Size,
+        dst: Reg,
+        base: Reg,
+        off: i32,
+    },
+    Store {
+        s: Size,
+        src: Reg,
+        base: Reg,
+        off: i32,
+    },
+    LoadF {
+        double: bool,
+        dst: Reg,
+        base: Reg,
+        off: i32,
+    },
+    StoreF {
+        double: bool,
+        src: Reg,
+        base: Reg,
+        off: i32,
+    },
+    /// An address in the frame.
+    LeaFrame {
+        dst: Reg,
+        at: FrameRef,
+    },
+    /// A value in the frame: spills, reloads, parameters on the stack.
+    LoadFrame {
+        float: bool,
+        dst: Reg,
+        at: FrameRef,
+    },
+    StoreFrame {
+        float: bool,
+        src: Reg,
+        at: FrameRef,
+    },
+    /// An outgoing argument, at `rsp + off`.
+    StoreArg {
+        float: bool,
+        src: Reg,
+        off: i32,
+    },
+    LeaSym {
+        dst: Reg,
+        sym: String,
+    },
+    CallSym {
+        sym: String,
+        args: Vec<Reg>,
+        rets: Vec<Reg>,
+    },
+    CallReg {
+        target: Reg,
+        args: Vec<Reg>,
+        rets: Vec<Reg>,
+    },
+    Syscall {
+        args: Vec<Reg>,
+    },
+    Jmp {
+        target: usize,
+    },
+    Jcc {
+        cc: Cc,
+        target: usize,
+    },
+    /// The epilogue, then `ret`.
+    Ret {
+        rets: Vec<Reg>,
+    },
+    Ud2,
+    MovF {
+        dst: Reg,
+        src: Reg,
+    },
+    /// `j!cc` over a `movaps`.
+    CmovF {
+        cc: Cc,
+        dst: Reg,
+        src: Reg,
+    },
+    FAlu {
+        op: FOp,
+        double: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    Ucomi {
+        double: bool,
+        a: Reg,
+        b: Reg,
+    },
+    /// Flips the sign bit (through a general register).
+    FNeg {
+        double: bool,
+        dst: Reg,
+        tmp: Reg,
+    },
+    CvtIF {
+        double: bool,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    CvtFI {
+        double: bool,
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    CvtFF {
+        to_double: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `movd` / `movq` between a general register and an XMM one.
+    MovIF {
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    MovFI {
+        s: Size,
+        dst: Reg,
+        src: Reg,
+    },
+    /// Unsigned 64-bit integer to float. `src` is kept (read and written).
+    CvtU64F {
+        double: bool,
+        dst: Reg,
+        src: Reg,
+        tmp: Reg,
+    },
+    /// Float to integer as Rust's `as`: saturating, NaN gives 0.
+    FToISat {
+        double: bool,
+        signed: bool,
+        bits: u32,
+        dst: Reg,
+        src: Reg,
+        t1: Reg,
+        t2: Reg,
+    },
+}
+
+impl MachInst for Inst {
+    fn regs(&mut self, f: &mut dyn FnMut(&mut Reg, Access)) {
+        use Access::*;
+        match self {
+            Inst::Mov { dst, src, .. }
+            | Inst::Ext { dst, src, .. }
+            | Inst::MovF { dst, src }
+            | Inst::CvtIF { dst, src, .. }
+            | Inst::CvtFI { dst, src, .. }
+            | Inst::CvtFF { dst, src, .. }
+            | Inst::MovIF { dst, src, .. }
+            | Inst::MovFI { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def)
+            }
+            Inst::MovImm { dst, .. }
+            | Inst::Setcc { dst, .. }
+            | Inst::LeaFrame { dst, .. }
+            | Inst::LeaSym { dst, .. } => f(dst, Def),
+            Inst::LoadFrame { dst, .. } => f(dst, Def),
+            Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
+            Inst::Alu { op: Alu::Cmp, dst, src, .. } => {
+                f(dst, Use);
+                f(src, Use)
+            }
+            Inst::Alu { dst, src, .. }
+            | Inst::Imul { dst, src, .. }
+            | Inst::Cmov { dst, src, .. }
+            | Inst::CmovF { dst, src, .. }
+            | Inst::FAlu { dst, src, .. } => {
+                f(src, Use);
+                f(dst, UseDef)
+            }
+            Inst::AluImm { dst, op, .. } => f(dst, if *op == Alu::Cmp { Use } else { UseDef }),
+            Inst::Cmp { a, b, .. } | Inst::Test { a, b, .. } | Inst::Ucomi { a, b, .. } => {
+                f(a, Use);
+                f(b, Use)
+            }
+            Inst::CmpImm { a, .. } => f(a, Use),
+            Inst::Shift { dst, .. } => {
+                f(&mut Reg::phys(RCX), Use);
+                f(dst, UseDef)
+            }
+            Inst::ShiftImm { dst, .. } | Inst::Neg { dst, .. } | Inst::Not { dst, .. } => f(dst, UseDef),
+            Inst::SignRax { .. } => {
+                f(&mut Reg::phys(RAX), Use);
+                f(&mut Reg::phys(RDX), Def)
+            }
+            Inst::Div { src, .. } => {
+                f(src, Use);
+                f(&mut Reg::phys(RAX), UseDef);
+                f(&mut Reg::phys(RDX), UseDef)
+            }
+            Inst::Load { dst, base, .. } | Inst::LoadF { dst, base, .. } => {
+                f(base, Use);
+                f(dst, Def)
+            }
+            Inst::Store { src, base, .. } | Inst::StoreF { src, base, .. } => {
+                f(src, Use);
+                f(base, Use)
+            }
+            Inst::CallSym { args, rets, .. } => {
+                args.iter_mut().for_each(|r| f(r, Use));
+                rets.iter_mut().for_each(|r| f(r, Def))
+            }
+            Inst::CallReg { target, args, rets } => {
+                f(target, Use);
+                args.iter_mut().for_each(|r| f(r, Use));
+                rets.iter_mut().for_each(|r| f(r, Def))
+            }
+            Inst::Syscall { args } => {
+                args.iter_mut().for_each(|r| f(r, Use));
+                f(&mut Reg::phys(RAX), Def)
+            }
+            Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ud2 => {}
+            Inst::FNeg { dst, tmp, .. } => {
+                f(dst, UseDef);
+                f(tmp, Def)
+            }
+            Inst::CvtU64F { dst, src, tmp, .. } => {
+                f(src, UseDef);
+                f(dst, Def);
+                f(tmp, Def)
+            }
+            Inst::FToISat { dst, src, t1, t2, .. } => {
+                f(src, UseDef);
+                f(dst, Def);
+                f(t1, Def);
+                f(t2, Def)
+            }
+        }
+    }
+
+    fn as_move(&self) -> Option<(Reg, Reg)> {
+        match self {
+            Inst::Mov { s: Size::Q, dst, src } | Inst::MovF { dst, src } => Some((*dst, *src)),
+            _ => None,
+        }
+    }
+
+    fn clobbers(&self) -> u128 {
+        match self {
+            Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
+            Inst::Syscall { .. } => (1 << RCX) | (1 << R11),
+            Inst::FNeg { .. } => 0,
+            _ => 0,
+        }
+    }
+}
+
+/// The frame, known once registers are allocated.
+pub struct Frame {
+    pub slot_offsets: Vec<i32>,
+    pub spill_base: i32,
+    pub saved: Vec<u8>,
+    pub size: u32,
+}
+
+impl Frame {
+    pub fn offset(&self, at: FrameRef) -> i32 {
+        match at {
+            FrameRef::Slot(i) => self.slot_offsets[i as usize],
+            FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
+            FrameRef::InArg(i) => 16 + 8 * i as i32,
+        }
+    }
+}
+
+/// Machine code being written, with the jumps to fix once blocks are placed.
+pub struct Asm {
+    pub code: Vec<u8>,
+    pub relocs: Vec<CodeReloc>,
+    pub block_at: Vec<usize>,
+    /// (position of the rel32, block)
+    pub fixups: Vec<(usize, usize)>,
+}
+
+fn low(r: Reg) -> u8 {
+    r.num() & 7
+}
+
+fn hi(r: Reg) -> bool {
+    r.num() & 8 != 0
+}
+
+fn xmm(r: Reg) -> Reg {
+    debug_assert!(r.num() >= XMM0, "{r:?} is not an XMM register");
+    Reg::phys(r.num() - XMM0)
+}
+
+impl Asm {
+    pub fn new(blocks: usize) -> Asm {
+        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![] }
+    }
+
+    fn b(&mut self, x: u8) {
+        self.code.push(x)
+    }
+
+    fn d(&mut self, x: i32) {
+        self.code.extend_from_slice(&x.to_le_bytes())
+    }
+
+    /// A REX prefix if one is needed. `byte_regs`: registers used as bytes,
+    /// for which `spl`, `bpl`, `sil`, `dil` need an empty REX.
+    fn rex(&mut self, w: bool, r: Reg, b: Reg, byte_regs: bool) {
+        let mut rex = 0x40 | ((w as u8) << 3) | ((hi(r) as u8) << 2) | hi(b) as u8;
+        if byte_regs && ((4..8).contains(&r.num()) || (4..8).contains(&b.num())) {
+            rex |= 0x40;
+        }
+        if rex != 0x40 || (byte_regs && ((4..8).contains(&r.num()) || (4..8).contains(&b.num()))) {
+            self.b(rex);
+        }
+    }
+
+    fn modrm_rr(&mut self, reg: Reg, rm: Reg) {
+        self.b(0xc0 | (low(reg) << 3) | low(rm))
+    }
+
+    fn modrm_mem(&mut self, reg: u8, base: Reg, off: i32) {
+        let rm = low(base);
+        let (md, small) = if (-128..128).contains(&off) { (0x40, true) } else { (0x80, false) };
+        self.b(md | ((reg & 7) << 3) | rm);
+        if rm == 4 {
+            self.b(0x24); // SIB: base only (rsp, r12)
+        }
+        if small { self.b(off as i8 as u8) } else { self.d(off) }
+    }
+
+    /// `op reg, r/m` with registers: prefix, REX, opcode bytes, ModRM.
+    fn rr(&mut self, prefix: Option<u8>, w: bool, op: &[u8], reg: Reg, rm: Reg, byte_regs: bool) {
+        if let Some(p) = prefix {
+            self.b(p);
+        }
+        self.rex(w, reg, rm, byte_regs);
+        self.code.extend_from_slice(op);
+        self.modrm_rr(reg, rm);
+    }
+
+    fn rm(&mut self, prefix: Option<u8>, w: bool, op: &[u8], reg: Reg, base: Reg, off: i32, byte_regs: bool) {
+        if let Some(p) = prefix {
+            self.b(p);
+        }
+        self.rex(w, reg, base, byte_regs);
+        self.code.extend_from_slice(op);
+        self.modrm_mem(reg.num(), base, off);
+    }
+
+    fn size_prefix(s: Size) -> (Option<u8>, bool) {
+        match s {
+            Size::W => (Some(0x66), false),
+            Size::Q => (None, true),
+            _ => (None, false),
+        }
+    }
+
+    pub fn mov_rr(&mut self, s: Size, dst: Reg, src: Reg) {
+        if dst == src && s == Size::Q {
+            return;
+        }
+        self.rr(None, s == Size::Q, &[0x89], src, dst, false)
+    }
+
+    pub fn mov_imm(&mut self, dst: Reg, imm: u64) {
+        if imm == 0 {
+            // xor r32, r32
+            self.rr(None, false, &[0x31], dst, dst, false);
+        } else if imm <= u32::MAX as u64 {
+            self.rex(false, Reg::phys(0), dst, false);
+            self.b(0xb8 + low(dst));
+            self.d(imm as u32 as i32);
+        } else if imm as i64 >= i32::MIN as i64 && (imm as i64) < 0 {
+            self.rex(true, Reg::phys(0), dst, false);
+            self.b(0xc7);
+            self.modrm_rr(Reg::phys(0), dst);
+            self.d(imm as i64 as i32);
+        } else {
+            self.rex(true, Reg::phys(0), dst, false);
+            self.b(0xb8 + low(dst));
+            self.code.extend_from_slice(&imm.to_le_bytes());
+        }
+    }
+
+    fn alu_imm(&mut self, op: u8, s: Size, dst: Reg, imm: i32) {
+        let (p, w) = Asm::size_prefix(s);
+        if s == Size::B {
+            self.rr(None, false, &[0x80], Reg::phys(op), dst, true);
+            self.b(imm as u8);
+        } else if (-128..128).contains(&imm) {
+            self.rr(p, w, &[0x83], Reg::phys(op), dst, false);
+            self.b(imm as i8 as u8);
+        } else {
+            self.rr(p, w, &[0x81], Reg::phys(op), dst, false);
+            if s == Size::W {
+                self.code.extend_from_slice(&(imm as i16).to_le_bytes());
+            } else {
+                self.d(imm);
+            }
+        }
+    }
+
+    fn jump_to(&mut self, op: &[u8], target: usize) {
+        self.code.extend_from_slice(op);
+        self.fixups.push((self.code.len(), target));
+        self.d(0);
+    }
+
+    /// A forward jump inside a pseudo-instruction: gives where to patch it.
+    fn jcc8(&mut self, cc: Cc) -> usize {
+        self.code.extend_from_slice(&[0x0f, 0x80 + cc as u8]);
+        self.d(0);
+        self.code.len()
+    }
+
+    fn jmp8(&mut self) -> usize {
+        self.b(0xe9);
+        self.d(0);
+        self.code.len()
+    }
+
+    /// The target of a forward jump is here.
+    fn here8(&mut self, after: usize) {
+        let rel = (self.code.len() - after) as i32;
+        self.code[after - 4..after].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    fn sse(&mut self, prefix: u8, op: u8, w: bool, reg: Reg, rm: Reg) {
+        self.b(prefix);
+        self.rex(w, reg, rm, false);
+        self.b(0x0f);
+        self.b(op);
+        self.modrm_rr(reg, rm);
+    }
+
+    fn fp(double: bool) -> u8 {
+        if double { 0xf2 } else { 0xf3 }
+    }
+
+    pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
+        match inst {
+            Inst::Mov { s, dst, src } => self.mov_rr(*s, *dst, *src),
+            Inst::MovImm { dst, imm } => self.mov_imm(*dst, *imm),
+            Inst::Alu { op, s, dst, src } => {
+                let (p, w) = Asm::size_prefix(*s);
+                let opc = (*op as u8) * 8 + if *s == Size::B { 0 } else { 1 };
+                self.rr(p, w, &[opc], *src, *dst, *s == Size::B)
+            }
+            Inst::AluImm { op, s, dst, imm } => self.alu_imm(*op as u8, *s, *dst, *imm),
+            Inst::Cmp { s, a, b } => {
+                let (p, w) = Asm::size_prefix(*s);
+                let opc = if *s == Size::B { 0x38 } else { 0x39 };
+                self.rr(p, w, &[opc], *b, *a, *s == Size::B)
+            }
+            Inst::CmpImm { s, a, imm } => self.alu_imm(7, *s, *a, *imm),
+            Inst::Test { s, a, b } => {
+                let (p, w) = Asm::size_prefix(*s);
+                let opc = if *s == Size::B { 0x84 } else { 0x85 };
+                self.rr(p, w, &[opc], *b, *a, *s == Size::B)
+            }
+            Inst::Imul { s, dst, src } => {
+                let (p, w) = Asm::size_prefix(*s);
+                self.rr(p, w, &[0x0f, 0xaf], *dst, *src, false)
+            }
+            Inst::Setcc { cc, dst } => {
+                self.rr(None, false, &[0x0f, 0x90 + *cc as u8], Reg::phys(0), *dst, true);
+                // movzx r32, r8
+                self.rr(None, false, &[0x0f, 0xb6], *dst, *dst, true);
+            }
+            Inst::Cmov { cc, s, dst, src } => {
+                let (p, w) = Asm::size_prefix(*s);
+                self.rr(p, w, &[0x0f, 0x40 + *cc as u8], *dst, *src, false)
+            }
+            Inst::Shift { op, s, dst } => {
+                let (p, w) = Asm::size_prefix(*s);
+                let opc = if *s == Size::B { 0xd2 } else { 0xd3 };
+                self.rr(p, w, &[opc], Reg::phys(*op as u8), *dst, *s == Size::B)
+            }
+            Inst::ShiftImm { op, s, dst, imm } => {
+                let (p, w) = Asm::size_prefix(*s);
+                let opc = if *s == Size::B { 0xc0 } else { 0xc1 };
+                self.rr(p, w, &[opc], Reg::phys(*op as u8), *dst, *s == Size::B);
+                self.b(*imm);
+            }
+            Inst::Neg { s, dst } | Inst::Not { s, dst } => {
+                let (p, w) = Asm::size_prefix(*s);
+                let ext = if matches!(inst, Inst::Neg { .. }) { 3 } else { 2 };
+                self.rr(p, w, &[0xf7], Reg::phys(ext), *dst, false)
+            }
+            Inst::Ext { signed, from, dst, src } => match (signed, from) {
+                (false, Size::B) => self.rr(None, false, &[0x0f, 0xb6], *dst, *src, true),
+                (false, Size::W) => self.rr(None, false, &[0x0f, 0xb7], *dst, *src, false),
+                (false, _) => self.rr(None, false, &[0x89], *src, *dst, false),
+                (true, Size::B) => self.rr(None, true, &[0x0f, 0xbe], *dst, *src, true),
+                (true, Size::W) => self.rr(None, true, &[0x0f, 0xbf], *dst, *src, false),
+                (true, _) => self.rr(None, true, &[0x63], *dst, *src, false),
+            },
+            Inst::SignRax { s } => {
+                if *s == Size::Q {
+                    self.b(0x48);
+                }
+                self.b(0x99)
+            }
+            Inst::Div { signed, s, src } => {
+                let (p, w) = Asm::size_prefix(*s);
+                self.rr(p, w, &[0xf7], Reg::phys(if *signed { 7 } else { 6 }), *src, false)
+            }
+            Inst::Load { s, dst, base, off } => match s {
+                Size::B => self.rm(None, false, &[0x0f, 0xb6], *dst, *base, *off, false),
+                Size::W => self.rm(None, false, &[0x0f, 0xb7], *dst, *base, *off, false),
+                Size::D => self.rm(None, false, &[0x8b], *dst, *base, *off, false),
+                Size::Q => self.rm(None, true, &[0x8b], *dst, *base, *off, false),
+            },
+            Inst::Store { s, src, base, off } => match s {
+                Size::B => self.rm(None, false, &[0x88], *src, *base, *off, true),
+                Size::W => self.rm(Some(0x66), false, &[0x89], *src, *base, *off, false),
+                Size::D => self.rm(None, false, &[0x89], *src, *base, *off, false),
+                Size::Q => self.rm(None, true, &[0x89], *src, *base, *off, false),
+            },
+            Inst::LoadF { double, dst, base, off } => {
+                self.rm(Some(Asm::fp(*double)), false, &[0x0f, 0x10], xmm(*dst), *base, *off, false)
+            }
+            Inst::StoreF { double, src, base, off } => {
+                self.rm(Some(Asm::fp(*double)), false, &[0x0f, 0x11], xmm(*src), *base, *off, false)
+            }
+            Inst::LeaFrame { dst, at } => self.rm(None, true, &[0x8d], *dst, Reg::phys(RBP), frame.offset(*at), false),
+            Inst::LoadFrame { float, dst, at } => {
+                let off = frame.offset(*at);
+                if *float {
+                    self.rm(Some(0xf2), false, &[0x0f, 0x10], xmm(*dst), Reg::phys(RBP), off, false)
+                } else {
+                    self.rm(None, true, &[0x8b], *dst, Reg::phys(RBP), off, false)
+                }
+            }
+            Inst::StoreFrame { float, src, at } => {
+                let off = frame.offset(*at);
+                if *float {
+                    self.rm(Some(0xf2), false, &[0x0f, 0x11], xmm(*src), Reg::phys(RBP), off, false)
+                } else {
+                    self.rm(None, true, &[0x89], *src, Reg::phys(RBP), off, false)
+                }
+            }
+            Inst::StoreArg { float, src, off } => {
+                if *float {
+                    self.rm(Some(0xf2), false, &[0x0f, 0x11], xmm(*src), Reg::phys(RSP), *off, false)
+                } else {
+                    self.rm(None, true, &[0x89], *src, Reg::phys(RSP), *off, false)
+                }
+            }
+            Inst::LeaSym { dst, sym } => {
+                self.rex(true, *dst, Reg::phys(0), false);
+                self.b(0x8d);
+                self.b((low(*dst) << 3) | 5);
+                self.relocs.push(CodeReloc {
+                    offset: self.code.len() as u32,
+                    kind: RelocKind::PcRel32,
+                    symbol: sym.clone(),
+                    addend: -4,
+                });
+                self.d(0);
+            }
+            Inst::CallSym { sym, .. } => {
+                self.b(0xe8);
+                self.relocs.push(CodeReloc {
+                    offset: self.code.len() as u32,
+                    kind: RelocKind::PcRel32,
+                    symbol: sym.clone(),
+                    addend: -4,
+                });
+                self.d(0);
+            }
+            Inst::CallReg { target, .. } => self.rr(None, false, &[0xff], Reg::phys(2), *target, false),
+            Inst::Syscall { .. } => self.code.extend_from_slice(&[0x0f, 0x05]),
+            Inst::Jmp { target } => {
+                if next_block != Some(*target) {
+                    self.jump_to(&[0xe9], *target)
+                }
+            }
+            Inst::Jcc { cc, target } => self.jump_to(&[0x0f, 0x80 + *cc as u8], *target),
+            Inst::Ret { .. } => {
+                for (i, &r) in frame.saved.iter().enumerate() {
+                    self.rm(None, true, &[0x8b], Reg::phys(r), Reg::phys(RBP), -8 * (i as i32 + 1), false);
+                }
+                self.code.extend_from_slice(&[0xc9, 0xc3]); // leave; ret
+            }
+            Inst::Ud2 => self.code.extend_from_slice(&[0x0f, 0x0b]),
+            Inst::MovF { dst, src } => {
+                if dst != src {
+                    self.rex(false, xmm(*dst), xmm(*src), false);
+                    self.code.extend_from_slice(&[0x0f, 0x28]);
+                    self.modrm_rr(xmm(*dst), xmm(*src));
+                }
+            }
+            Inst::CmovF { cc, dst, src } => {
+                let j = self.jcc8(cc.invert());
+                self.rex(false, xmm(*dst), xmm(*src), false);
+                self.code.extend_from_slice(&[0x0f, 0x28]);
+                self.modrm_rr(xmm(*dst), xmm(*src));
+                self.here8(j);
+            }
+            Inst::FAlu { op, double, dst, src } => self.sse(Asm::fp(*double), *op as u8, false, xmm(*dst), xmm(*src)),
+            Inst::Ucomi { double, a, b } => {
+                if *double {
+                    self.b(0x66);
+                }
+                self.rex(false, xmm(*a), xmm(*b), false);
+                self.code.extend_from_slice(&[0x0f, 0x2e]);
+                self.modrm_rr(xmm(*a), xmm(*b));
+            }
+            Inst::FNeg { double, dst, tmp } => {
+                let s = if *double { Size::Q } else { Size::D };
+                self.emit(&Inst::MovFI { s, dst: *tmp, src: *dst }, frame, None);
+                if *double {
+                    self.rr(None, true, &[0x0f, 0xba], Reg::phys(7), *tmp, false); // btc tmp, 63
+                    self.b(63);
+                } else {
+                    self.alu_imm(Alu::Xor as u8, Size::D, *tmp, i32::MIN);
+                }
+                self.emit(&Inst::MovIF { s, dst: *dst, src: *tmp }, frame, None);
+            }
+            Inst::CvtIF { double, s, dst, src } => {
+                // xorps first: no dependency on the old value of dst.
+                self.rex(false, xmm(*dst), xmm(*dst), false);
+                self.code.extend_from_slice(&[0x0f, 0x57]);
+                self.modrm_rr(xmm(*dst), xmm(*dst));
+                self.sse(Asm::fp(*double), 0x2a, *s == Size::Q, xmm(*dst), *src)
+            }
+            Inst::CvtFI { double, s, dst, src } => self.sse(Asm::fp(*double), 0x2c, *s == Size::Q, *dst, xmm(*src)),
+            Inst::CvtFF { to_double, dst, src } => {
+                self.sse(Asm::fp(!*to_double), 0x5a, false, xmm(*dst), xmm(*src));
+            }
+            Inst::MovIF { s, dst, src } => {
+                self.b(0x66);
+                self.rex(*s == Size::Q, xmm(*dst), *src, false);
+                self.code.extend_from_slice(&[0x0f, 0x6e]);
+                self.modrm_rr(xmm(*dst), *src);
+            }
+            Inst::MovFI { s, dst, src } => {
+                self.b(0x66);
+                self.rex(*s == Size::Q, xmm(*src), *dst, false);
+                self.code.extend_from_slice(&[0x0f, 0x7e]);
+                self.modrm_rr(xmm(*src), *dst);
+            }
+            Inst::CvtU64F { double, dst, src, tmp } => {
+                // Below 2^63, as signed. Above: halve (keeping the low bit, for
+                // rounding), convert, double.
+                self.emit(&Inst::Test { s: Size::Q, a: *src, b: *src }, frame, None);
+                let neg = self.jcc8(Cc::S);
+                self.emit(&Inst::CvtIF { double: *double, s: Size::Q, dst: *dst, src: *src }, frame, None);
+                let done = self.jmp8();
+                self.here8(neg);
+                self.mov_rr(Size::Q, *tmp, *src);
+                self.emit(&Inst::ShiftImm { op: Shift::Shr, s: Size::Q, dst: *tmp, imm: 1 }, frame, None);
+                // tmp |= src & 1, through the carry: the bit shifted out.
+                self.code.extend_from_slice(&[0x73, 0x00]); // jnc over the or
+                let after = self.code.len();
+                self.alu_imm(Alu::Or as u8, Size::Q, *tmp, 1);
+                let rel = self.code.len() - after;
+                self.code[after - 1] = rel as u8;
+                self.emit(&Inst::CvtIF { double: *double, s: Size::Q, dst: *dst, src: *tmp }, frame, None);
+                self.emit(&Inst::FAlu { op: FOp::Add, double: *double, dst: *dst, src: *dst }, frame, None);
+                self.here8(done);
+            }
+            Inst::FToISat { double, signed, bits, dst, src, t1, t2 } => {
+                self.f_to_i_sat(*double, *signed, *bits, *dst, *src, *t1, *t2, frame)
+            }
+        }
+    }
+
+    /// `dst = src as iN/uN`, as Rust defines it. t1: general, t2: XMM.
+    #[allow(clippy::too_many_arguments)]
+    fn f_to_i_sat(&mut self, double: bool, signed: bool, bits: u32, dst: Reg, src: Reg, t1: Reg, t2: Reg, fr: &Frame) {
+        let (min, max): (i64, u64) = if signed {
+            (i64::MIN >> (64 - bits), (1u64 << (bits - 1)) - 1)
+        } else {
+            (0, if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 })
+        };
+        // The bounds as floats: below `lo` gives min, at or above `hi` gives max.
+        let lo = min as f64;
+        let hi = if bits == 64 && !signed { 18446744073709551616.0 } else { max as f64 + 1.0 };
+        let float_bits = |x: f64| if double { x.to_bits() } else { (x as f32).to_bits() as u64 };
+        let fs = if double { Size::Q } else { Size::D };
+        let mut ends = vec![];
+        // NaN: 0.
+        self.emit(&Inst::MovImm { dst, imm: 0 }, fr, None);
+        self.emit(&Inst::Ucomi { double, a: src, b: src }, fr, None);
+        ends.push(self.jcc8(Cc::P));
+        // src < lo: min.
+        self.emit(&Inst::MovImm { dst: t1, imm: float_bits(lo) }, fr, None);
+        self.emit(&Inst::MovIF { s: fs, dst: t2, src: t1 }, fr, None);
+        self.emit(
+            &Inst::MovImm { dst, imm: min as u64 & if bits == 64 { u64::MAX } else { (1 << bits) - 1 } },
+            fr,
+            None,
+        );
+        self.emit(&Inst::Ucomi { double, a: t2, b: src }, fr, None);
+        ends.push(self.jcc8(Cc::A));
+        // src >= hi: max.
+        self.emit(&Inst::MovImm { dst: t1, imm: float_bits(hi) }, fr, None);
+        self.emit(&Inst::MovIF { s: fs, dst: t2, src: t1 }, fr, None);
+        self.emit(&Inst::MovImm { dst, imm: max }, fr, None);
+        self.emit(&Inst::Ucomi { double, a: src, b: t2 }, fr, None);
+        ends.push(self.jcc8(Cc::Ae));
+        // In range: truncate.
+        if !signed && bits == 64 {
+            // Above 2^63: subtract 2^63 first, set the top bit after.
+            self.emit(&Inst::MovImm { dst: t1, imm: float_bits(9223372036854775808.0) }, fr, None);
+            self.emit(&Inst::MovIF { s: fs, dst: t2, src: t1 }, fr, None);
+            self.emit(&Inst::Ucomi { double, a: src, b: t2 }, fr, None);
+            let small = self.jcc8(Cc::B);
+            self.emit(&Inst::FAlu { op: FOp::Sub, double, dst: t2, src }, fr, None); // t2 = 2^63 - src
+            self.emit(&Inst::CvtFI { double, s: Size::Q, dst, src: t2 }, fr, None); // dst = 2^63 - src
+            self.emit(&Inst::Neg { s: Size::Q, dst }, fr, None); // src - 2^63
+            self.rr(None, true, &[0x0f, 0xba], Reg::phys(5), dst, false); // bts dst, 63
+            self.b(63);
+            ends.push(self.jmp8());
+            self.here8(small);
+        }
+        self.emit(&Inst::CvtFI { double, s: Size::Q, dst, src }, fr, None);
+        if bits < 64 {
+            self.emit(&Inst::Mov { s: Size::D, dst, src: dst }, fr, None);
+            if bits < 32 {
+                let from = if bits == 8 { Size::B } else { Size::W };
+                self.emit(&Inst::Ext { signed: false, from, dst, src: dst }, fr, None);
+            }
+        }
+        for e in ends {
+            self.here8(e);
+        }
+    }
+
+    /// Patches the jumps once every block has its place.
+    pub fn finish(&mut self) {
+        for &(at, b) in &self.fixups {
+            let rel = self.block_at[b] as i64 - (at as i64 + 4);
+            self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+        }
+    }
+}

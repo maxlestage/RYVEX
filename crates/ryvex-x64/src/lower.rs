@@ -1,0 +1,646 @@
+//! Instruction selection: from the IR to x86-64 instructions on virtual
+//! registers.
+//!
+//! Integers narrower than 64 bits are kept zero-extended in their registers:
+//! operations that could set the upper bits (add, sub, mul, shl, neg, not on
+//! `i8` and `i16`) clear them after.
+
+use crate::inst::*;
+use ryvex_codegen::prepare::Prepared;
+use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
+use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+
+pub struct Lowered {
+    pub code: VCode<Inst>,
+    /// (size, alignment) of the slots of the IR.
+    pub slots: Vec<(u32, u32)>,
+    /// Bytes of arguments passed on the stack by the calls of the function.
+    pub outgoing: u32,
+}
+
+struct Lower<'a> {
+    p: &'a Prepared,
+    code: VCode<Inst>,
+    vregs: Vec<Option<Reg>>,
+    slots: Vec<(u32, u32)>,
+    out: Vec<Inst>,
+    outgoing: u32,
+    /// Comparisons folded into the branch that reads them.
+    fused: Vec<bool>,
+}
+
+pub fn op_size(t: Type) -> Size {
+    if matches!(t, Type::I64 | Type::Ptr) { Size::Q } else { Size::D }
+}
+
+pub fn mem_size(t: Type) -> Size {
+    match t.bytes() {
+        1 => Size::B,
+        2 => Size::W,
+        4 => Size::D,
+        _ => Size::Q,
+    }
+}
+
+fn class(t: Type) -> Class {
+    if t.is_float() { Class::Float } else { Class::Int }
+}
+
+fn icc(c: ICond) -> Cc {
+    match c {
+        ICond::Eq => Cc::E,
+        ICond::Ne => Cc::Ne,
+        ICond::Slt => Cc::L,
+        ICond::Sle => Cc::Le,
+        ICond::Sgt => Cc::G,
+        ICond::Sge => Cc::Ge,
+        ICond::Ult => Cc::B,
+        ICond::Ule => Cc::Be,
+        ICond::Ugt => Cc::A,
+        ICond::Uge => Cc::Ae,
+    }
+}
+
+/// Where the arguments of a call go: a register, or 8 bytes on the stack.
+#[derive(Clone, Copy, Debug)]
+pub enum ArgLoc {
+    Reg(u8),
+    Stack(u32),
+}
+
+pub fn classify(types: &[Type]) -> (Vec<ArgLoc>, u32) {
+    let (mut ni, mut nf, mut stack) = (0, 0, 0);
+    let locs = types
+        .iter()
+        .map(|t| {
+            if t.is_float() && nf < 8 {
+                nf += 1;
+                ArgLoc::Reg(XMM0 + nf - 1)
+            } else if !t.is_float() && ni < 6 {
+                ni += 1;
+                ArgLoc::Reg(INT_ARGS[ni as usize - 1])
+            } else {
+                stack += 1;
+                ArgLoc::Stack(stack - 1)
+            }
+        })
+        .collect();
+    (locs, stack)
+}
+
+pub fn lower(p: &Prepared) -> Lowered {
+    let f = &p.func;
+    let mut l = Lower {
+        p,
+        code: VCode { blocks: vec![], classes: vec![] },
+        vregs: vec![None; f.insts.len()],
+        slots: vec![],
+        out: vec![],
+        outgoing: 0,
+        fused: vec![false; f.insts.len()],
+    };
+    for (bi, &b) in p.order.iter().enumerate() {
+        if bi == 0 {
+            l.params();
+        }
+        let data = f.block(b);
+        if let Term::Br(c, ..) = data.term
+            && let I::Icmp(..) = f.inst(c)
+            && p.uses[c.index()] == 1
+            && data.insts.contains(&c)
+        {
+            l.fused[c.index()] = true;
+        }
+        for &v in &data.insts {
+            if !l.fused[v.index()] {
+                l.inst(v);
+            }
+        }
+        l.term(b);
+        let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
+        let insts = std::mem::take(&mut l.out);
+        l.code.blocks.push(VBlock { insts, succs });
+    }
+    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing }
+}
+
+impl Lower<'_> {
+    fn ty(&self, v: Value) -> Type {
+        self.p.func.value_type(v)
+    }
+
+    fn reg(&mut self, v: Value) -> Reg {
+        if let Some(r) = self.vregs[v.index()] {
+            return r;
+        }
+        let r = self.code.new_reg(class(self.ty(v)));
+        self.vregs[v.index()] = Some(r);
+        r
+    }
+
+    fn tmp(&mut self, c: Class) -> Reg {
+        self.code.new_reg(c)
+    }
+
+    fn e(&mut self, i: Inst) {
+        self.out.push(i)
+    }
+
+    fn block_index(&self, b: Block) -> usize {
+        self.p.cfg.order[b.index()]
+    }
+
+    /// The constant of a value, if it is one that fits an instruction of size `s`.
+    fn imm(&self, v: Value, s: Size) -> Option<i32> {
+        match self.p.func.inst(v) {
+            I::Iconst(x) => match s {
+                Size::Q => i32::try_from(*x as i64).ok(),
+                _ => Some(*x as u32 as i32),
+            },
+            _ => None,
+        }
+    }
+
+    /// Clears the bits above an `i8` or `i16`.
+    fn narrow(&mut self, d: Reg, t: Type) {
+        match t {
+            Type::I8 => self.e(Inst::Ext { signed: false, from: Size::B, dst: d, src: d }),
+            Type::I16 => self.e(Inst::Ext { signed: false, from: Size::W, dst: d, src: d }),
+            _ => {}
+        }
+    }
+
+    fn mov(&mut self, t: Type, dst: Reg, src: Reg) {
+        if t.is_float() { self.e(Inst::MovF { dst, src }) } else { self.e(Inst::Mov { s: Size::Q, dst, src }) }
+    }
+
+    fn params(&mut self) {
+        let f = &self.p.func;
+        let (locs, _) = classify(&f.params);
+        let params: Vec<(Value, u32)> = f
+            .block(f.entry())
+            .insts
+            .iter()
+            .filter_map(|&v| match f.inst(v) {
+                I::Param(i) => Some((v, *i)),
+                _ => None,
+            })
+            .collect();
+        // Every parameter leaves its register before anything else runs.
+        for (v, i) in params {
+            let t = self.ty(v);
+            let d = self.reg(v);
+            match locs[i as usize] {
+                ArgLoc::Reg(r) => self.mov(t, d, Reg::phys(r)),
+                ArgLoc::Stack(k) => self.e(Inst::LoadFrame { float: t.is_float(), dst: d, at: FrameRef::InArg(k) }),
+            }
+            match t {
+                Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
+                _ => self.narrow(d, t),
+            }
+        }
+    }
+
+    fn call(&mut self, args: &[Value], ret: Option<Type>, target: Result<String, Reg>, result: Option<Value>) {
+        let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect();
+        let (locs, stack) = classify(&types);
+        self.outgoing = self.outgoing.max(stack * 8);
+        let mut arg_regs = vec![];
+        // Stack arguments first: they may need registers of their own.
+        for (&a, loc) in args.iter().zip(&locs) {
+            if let ArgLoc::Stack(k) = loc {
+                let r = self.reg(a);
+                self.e(Inst::StoreArg { float: self.ty(a).is_float(), src: r, off: 8 * *k as i32 });
+            }
+        }
+        for (&a, loc) in args.iter().zip(&locs) {
+            if let ArgLoc::Reg(p) = loc {
+                let r = self.reg(a);
+                self.mov(self.ty(a), Reg::phys(*p), r);
+                arg_regs.push(Reg::phys(*p));
+            }
+        }
+        let ret_reg = ret.map(|t| Reg::phys(if t.is_float() { XMM0 } else { RAX }));
+        let rets: Vec<Reg> = ret_reg.into_iter().collect();
+        match target {
+            Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: rets.clone() }),
+            Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: rets.clone() }),
+        }
+        if let (Some(v), Some(t), Some(r)) = (result, ret, ret_reg) {
+            let d = self.reg(v);
+            self.mov(t, d, r);
+            match t {
+                Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
+                _ => self.narrow(d, t),
+            }
+        }
+    }
+
+    fn inst(&mut self, v: Value) {
+        let f = &self.p.func;
+        let t = f.ty(v);
+        match f.inst(v).clone() {
+            I::Param(_) | I::Nop | I::Phi(_) => {}
+            I::Iconst(x) => {
+                let d = self.reg(v);
+                self.e(Inst::MovImm { dst: d, imm: x })
+            }
+            I::Fconst(x) => {
+                let t = t.expect("typed");
+                let (bits, s) =
+                    if t == Type::F32 { ((x as f32).to_bits() as u64, Size::D) } else { (x.to_bits(), Size::Q) };
+                let tmp = self.tmp(Class::Int);
+                let d = self.reg(v);
+                self.e(Inst::MovImm { dst: tmp, imm: bits });
+                self.e(Inst::MovIF { s, dst: d, src: tmp })
+            }
+            I::Copy(a) => {
+                let (d, a) = (self.reg(v), self.reg(a));
+                self.mov(t.expect("typed"), d, a)
+            }
+            I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Unary(op, a) => {
+                let t = t.expect("typed");
+                let (d, ra) = (self.reg(v), self.reg(a));
+                self.mov(t, d, ra);
+                match op {
+                    UnOp::Neg => self.e(Inst::Neg { s: op_size(t), dst: d }),
+                    UnOp::Not => self.e(Inst::Not { s: op_size(t), dst: d }),
+                    UnOp::FNeg => {
+                        let tmp = self.tmp(Class::Int);
+                        self.e(Inst::FNeg { double: t == Type::F64, dst: d, tmp })
+                    }
+                }
+                if op != UnOp::FNeg {
+                    self.narrow(d, t)
+                }
+            }
+            I::Icmp(c, a, b) => {
+                self.compare(a, b);
+                let d = self.reg(v);
+                self.e(Inst::Setcc { cc: icc(c), dst: d })
+            }
+            I::Fcmp(c, a, b) => {
+                let double = self.ty(a) == Type::F64;
+                let (ra, rb) = (self.reg(a), self.reg(b));
+                let d = self.reg(v);
+                match c {
+                    FCond::Gt | FCond::Ge => {
+                        self.e(Inst::Ucomi { double, a: ra, b: rb });
+                        self.e(Inst::Setcc { cc: if c == FCond::Gt { Cc::A } else { Cc::Ae }, dst: d })
+                    }
+                    FCond::Lt | FCond::Le => {
+                        self.e(Inst::Ucomi { double, a: rb, b: ra });
+                        self.e(Inst::Setcc { cc: if c == FCond::Lt { Cc::A } else { Cc::Ae }, dst: d })
+                    }
+                    FCond::Eq | FCond::Ne => {
+                        let t2 = self.tmp(Class::Int);
+                        self.e(Inst::Ucomi { double, a: ra, b: rb });
+                        let (c1, c2, op) =
+                            if c == FCond::Eq { (Cc::E, Cc::Np, Alu::And) } else { (Cc::Ne, Cc::P, Alu::Or) };
+                        self.e(Inst::Setcc { cc: c1, dst: d });
+                        self.e(Inst::Setcc { cc: c2, dst: t2 });
+                        self.e(Inst::Alu { op, s: Size::D, dst: d, src: t2 })
+                    }
+                }
+            }
+            I::Cast(op, a) => self.cast(v, op, a),
+            I::Select(c, a, b) => {
+                let t = t.expect("typed");
+                let (rc, ra, rb) = (self.reg(c), self.reg(a), self.reg(b));
+                let d = self.reg(v);
+                self.mov(t, d, rb);
+                self.e(Inst::Test { s: op_size(self.ty(c)), a: rc, b: rc });
+                if t.is_float() {
+                    self.e(Inst::CmovF { cc: Cc::Ne, dst: d, src: ra })
+                } else {
+                    self.e(Inst::Cmov { cc: Cc::Ne, s: op_size(t), dst: d, src: ra })
+                }
+            }
+            I::Load(a, off) => {
+                let t = t.expect("typed");
+                let (base, d) = (self.reg(a), self.reg(v));
+                if t.is_float() {
+                    self.e(Inst::LoadF { double: t == Type::F64, dst: d, base, off })
+                } else {
+                    self.e(Inst::Load { s: mem_size(t), dst: d, base, off })
+                }
+            }
+            I::Store(x, a, off) => {
+                let tx = self.ty(x);
+                let (src, base) = (self.reg(x), self.reg(a));
+                if tx.is_float() {
+                    self.e(Inst::StoreF { double: tx == Type::F64, src, base, off })
+                } else {
+                    self.e(Inst::Store { s: mem_size(tx), src, base, off })
+                }
+            }
+            I::Slot { size, align } => {
+                self.slots.push((size, align));
+                let d = self.reg(v);
+                self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(self.slots.len() as u32 - 1) })
+            }
+            I::Addr(sym) => {
+                let d = self.reg(v);
+                self.e(Inst::LeaSym { dst: d, sym })
+            }
+            I::Call(callee, args) => self.call(&args, t, Ok(callee), t.map(|_| v)),
+            I::CallInd(p, args) => {
+                let target = self.reg(p);
+                self.call(&args, t, Err(target), t.map(|_| v))
+            }
+            I::Sys(op, args) => {
+                let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();
+                let (nr, dests) = match op {
+                    SysOp::Write => (1u64, [RDI, RSI, RDX].as_slice()),
+                    SysOp::Exit => (231, [RDI].as_slice()),
+                };
+                for (&r, &p) in regs.iter().zip(dests) {
+                    self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(p), src: r });
+                }
+                self.e(Inst::MovImm { dst: Reg::phys(RAX), imm: nr });
+                let mut sys_args: Vec<Reg> = dests.iter().map(|&p| Reg::phys(p)).collect();
+                sys_args.push(Reg::phys(RAX));
+                self.e(Inst::Syscall { args: sys_args });
+                match op {
+                    SysOp::Write => {
+                        let d = self.reg(v);
+                        self.e(Inst::Mov { s: Size::Q, dst: d, src: Reg::phys(RAX) })
+                    }
+                    SysOp::Exit => self.e(Inst::Ud2),
+                }
+            }
+        }
+    }
+
+    /// `cmp a, b` at the size of their type.
+    fn compare(&mut self, a: Value, b: Value) {
+        let t = self.ty(a);
+        let s = mem_size(t);
+        let ra = self.reg(a);
+        match self.imm(b, op_size(t)) {
+            Some(imm) if s != Size::W => self.e(Inst::CmpImm { s, a: ra, imm }),
+            _ => {
+                let rb = self.reg(b);
+                self.e(Inst::Cmp { s, a: ra, b: rb })
+            }
+        }
+    }
+
+    fn bin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
+        let t = self.ty(v);
+        let s = op_size(t);
+        let d = self.reg(v);
+        let ra = self.reg(a);
+        if t.is_float() {
+            let rb = self.reg(b);
+            let fop = match op {
+                BinOp::FAdd => FOp::Add,
+                BinOp::FSub => FOp::Sub,
+                BinOp::FMul => FOp::Mul,
+                _ => FOp::Div,
+            };
+            self.e(Inst::MovF { dst: d, src: ra });
+            self.e(Inst::FAlu { op: fop, double: t == Type::F64, dst: d, src: rb });
+            return;
+        }
+        let alu = match op {
+            BinOp::Add => Some(Alu::Add),
+            BinOp::Sub => Some(Alu::Sub),
+            BinOp::And => Some(Alu::And),
+            BinOp::Or => Some(Alu::Or),
+            BinOp::Xor => Some(Alu::Xor),
+            _ => None,
+        };
+        if let Some(alu) = alu {
+            self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
+            match self.imm(b, s) {
+                Some(imm) => self.e(Inst::AluImm { op: alu, s, dst: d, imm }),
+                None => {
+                    let rb = self.reg(b);
+                    self.e(Inst::Alu { op: alu, s, dst: d, src: rb })
+                }
+            }
+            if matches!(op, BinOp::Add | BinOp::Sub) {
+                self.narrow(d, t);
+            }
+            return;
+        }
+        match op {
+            BinOp::Mul => {
+                let rb = self.reg(b);
+                self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
+                self.e(Inst::Imul { s, dst: d, src: rb });
+                self.narrow(d, t)
+            }
+            BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+                let sh = match op {
+                    BinOp::Shl => Shift::Shl,
+                    BinOp::LShr => Shift::Shr,
+                    _ => Shift::Sar,
+                };
+                let bits = t.bits();
+                let count = match self.p.func.inst(b) {
+                    I::Iconst(x) => Some((*x % bits as u64) as u8),
+                    _ => None,
+                };
+                if count.is_none() {
+                    let rb = self.reg(b);
+                    self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RCX), src: rb });
+                    if bits < 32 {
+                        self.e(Inst::AluImm { op: Alu::And, s: Size::D, dst: Reg::phys(RCX), imm: bits as i32 - 1 });
+                    }
+                }
+                if sh == Shift::Sar && bits < 32 {
+                    let from = if bits == 8 { Size::B } else { Size::W };
+                    self.e(Inst::Ext { signed: true, from, dst: d, src: ra });
+                } else {
+                    self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
+                }
+                match count {
+                    Some(0) => {}
+                    Some(imm) => self.e(Inst::ShiftImm { op: sh, s, dst: d, imm }),
+                    None => self.e(Inst::Shift { op: sh, s, dst: d }),
+                }
+                if sh != Shift::Shr {
+                    self.narrow(d, t)
+                }
+            }
+            BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+                let (mut xa, mut xb) = (ra, self.reg(b));
+                if signed && t.bits() < 32 {
+                    let from = if t.bits() == 8 { Size::B } else { Size::W };
+                    let (ta, tb) = (self.tmp(Class::Int), self.tmp(Class::Int));
+                    self.e(Inst::Ext { signed: true, from, dst: ta, src: xa });
+                    self.e(Inst::Ext { signed: true, from, dst: tb, src: xb });
+                    (xa, xb) = (ta, tb);
+                }
+                self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RAX), src: xa });
+                if signed {
+                    self.e(Inst::SignRax { s });
+                } else {
+                    self.e(Inst::MovImm { dst: Reg::phys(RDX), imm: 0 });
+                }
+                self.e(Inst::Div { signed, s, src: xb });
+                let res = if matches!(op, BinOp::SDiv | BinOp::UDiv) { RAX } else { RDX };
+                self.e(Inst::Mov { s: Size::Q, dst: d, src: Reg::phys(res) });
+                if signed {
+                    // A negative result of a 32-bit division fills 32 bits only.
+                    match t {
+                        Type::I8 | Type::I16 => self.narrow(d, t),
+                        _ => {}
+                    }
+                }
+            }
+            _ => unreachable!("handled above"),
+        }
+    }
+
+    fn cast(&mut self, v: Value, op: CastOp, a: Value) {
+        let (from, to) = (self.ty(a), self.ty(v));
+        let ra = self.reg(a);
+        let d = self.reg(v);
+        let narrow_size = |t: Type| if t == Type::I8 { Size::B } else { Size::W };
+        match op {
+            CastOp::Zext => self.e(Inst::Mov { s: Size::Q, dst: d, src: ra }),
+            CastOp::Sext => {
+                let from_size = mem_size(from);
+                if from_size == Size::D {
+                    self.e(Inst::Ext { signed: true, from: Size::D, dst: d, src: ra })
+                } else {
+                    self.e(Inst::Ext { signed: true, from: from_size, dst: d, src: ra })
+                }
+                match to {
+                    Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
+                    Type::I16 => self.narrow(d, to),
+                    _ => {}
+                }
+            }
+            CastOp::Trunc => match to {
+                Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: ra }),
+                _ => self.e(Inst::Ext { signed: false, from: narrow_size(to), dst: d, src: ra }),
+            },
+            CastOp::Bitcast => match (from.is_float(), to.is_float()) {
+                (false, true) => self.e(Inst::MovIF { s: mem_size(to), dst: d, src: ra }),
+                (true, false) => self.e(Inst::MovFI { s: mem_size(from), dst: d, src: ra }),
+                _ => self.e(Inst::Mov { s: Size::Q, dst: d, src: ra }),
+            },
+            CastOp::SIToF => {
+                let double = to == Type::F64;
+                match from.bits() {
+                    8 | 16 => {
+                        let t = self.tmp(Class::Int);
+                        self.e(Inst::Ext { signed: true, from: narrow_size(from), dst: t, src: ra });
+                        self.e(Inst::CvtIF { double, s: Size::Q, dst: d, src: t })
+                    }
+                    32 => self.e(Inst::CvtIF { double, s: Size::D, dst: d, src: ra }),
+                    _ => self.e(Inst::CvtIF { double, s: Size::Q, dst: d, src: ra }),
+                }
+            }
+            CastOp::UIToF => {
+                let double = to == Type::F64;
+                if from.bits() < 64 {
+                    self.e(Inst::CvtIF { double, s: Size::Q, dst: d, src: ra })
+                } else {
+                    let tmp = self.tmp(Class::Int);
+                    self.e(Inst::CvtU64F { double, dst: d, src: ra, tmp })
+                }
+            }
+            CastOp::FToSI | CastOp::FToUI => {
+                let (t1, t2) = (self.tmp(Class::Int), self.tmp(Class::Float));
+                self.e(Inst::FToISat {
+                    double: from == Type::F64,
+                    signed: op == CastOp::FToSI,
+                    bits: to.bits(),
+                    dst: d,
+                    src: ra,
+                    t1,
+                    t2,
+                })
+            }
+            CastOp::FExt => self.e(Inst::CvtFF { to_double: true, dst: d, src: ra }),
+            CastOp::FTrunc => self.e(Inst::CvtFF { to_double: false, dst: d, src: ra }),
+        }
+    }
+
+    fn term(&mut self, b: Block) {
+        let f = &self.p.func;
+        let next = self.p.next_block(b);
+        match f.block(b).term.clone() {
+            Term::Ret(v) => {
+                let mut rets = vec![];
+                if let Some(v) = v {
+                    let t = self.ty(v);
+                    let r = Reg::phys(if t.is_float() { XMM0 } else { RAX });
+                    let src = self.reg(v);
+                    self.mov(t, r, src);
+                    rets.push(r);
+                }
+                self.e(Inst::Ret { rets })
+            }
+            Term::Jump(to) => {
+                let moves = self.p.phi_moves(b, to);
+                let temps: Vec<(Reg, Value, Type)> = moves
+                    .iter()
+                    .map(|&(phi, src)| {
+                        let t = self.ty(phi);
+                        let tmp = self.tmp(class(t));
+                        let s = self.reg(src);
+                        self.mov(t, tmp, s);
+                        (tmp, phi, t)
+                    })
+                    .collect();
+                for (tmp, phi, t) in temps {
+                    let d = self.reg(phi);
+                    self.mov(t, d, tmp);
+                }
+                let target = self.block_index(to);
+                self.e(Inst::Jmp { target })
+            }
+            Term::Br(c, then, other) => {
+                let cc = if self.fused[c.index()] {
+                    let I::Icmp(cond, x, y) = f.inst(c).clone() else { unreachable!() };
+                    self.compare(x, y);
+                    icc(cond)
+                } else {
+                    let r = self.reg(c);
+                    self.e(Inst::Test { s: op_size(self.ty(c)), a: r, b: r });
+                    Cc::Ne
+                };
+                let (ti, ei) = (self.block_index(then), self.block_index(other));
+                if next == Some(then) {
+                    self.e(Inst::Jcc { cc: cc.invert(), target: ei });
+                    self.e(Inst::Jmp { target: ti })
+                } else {
+                    self.e(Inst::Jcc { cc, target: ti });
+                    self.e(Inst::Jmp { target: ei })
+                }
+            }
+            Term::Switch(x, cases, default) => {
+                let t = self.ty(x);
+                let s = op_size(t);
+                let r = self.reg(x);
+                for (k, to) in cases {
+                    match i32::try_from(k as i64)
+                        .ok()
+                        .filter(|_| s == Size::Q)
+                        .or((s == Size::D).then_some(k as u32 as i32))
+                    {
+                        Some(imm) => self.e(Inst::CmpImm { s, a: r, imm }),
+                        None => {
+                            let tmp = self.tmp(Class::Int);
+                            self.e(Inst::MovImm { dst: tmp, imm: k });
+                            self.e(Inst::Cmp { s, a: r, b: tmp })
+                        }
+                    }
+                    let target = self.block_index(to);
+                    self.e(Inst::Jcc { cc: Cc::E, target });
+                }
+                let target = self.block_index(default);
+                self.e(Inst::Jmp { target })
+            }
+            Term::Trap => self.e(Inst::Ud2),
+        }
+    }
+}

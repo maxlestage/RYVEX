@@ -1,0 +1,92 @@
+data @hello align 1 = "Hello, RYVEX\n"
+data mut @table align 8 = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" { 0: @square, 8: @hello+7 }
+
+fn @square(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = mul v0, v0
+  ret v1
+}
+
+fn @fact(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  jump b1
+b1:
+  v2:i64 = phi [b0: v0], [b2: v5]
+  v3:i64 = phi [b0: v1], [b2: v4]
+  v6:i8 = icmp sgt v2, v1
+  br v6, b2, b3
+b2:
+  v4:i64 = mul v3, v2
+  v5:i64 = sub v2, v1
+  jump b1
+b3:
+  ret v3
+}
+
+fn @fib(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 2
+  v2:i8 = icmp slt v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3:i64 = iconst 1
+  v4:i64 = sub v0, v3
+  v5:i64 = call @fib(v4)
+  v6:i64 = sub v0, v1
+  v7:i64 = call @fib(v6)
+  v8:i64 = add v5, v7
+  ret v8
+}
+
+fn @classify(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  switch v0, [0: b1, 7: b2], b3
+b1:
+  v1:i32 = iconst -1
+  ret v1
+b2:
+  v2:i32 = iconst 70
+  ret v2
+b3:
+  ret v0
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @hello
+  v1:i32 = iconst 1
+  v2:i64 = iconst 13
+  v3:i64 = sys write(v1, v0, v2)
+  v4:i64 = iconst 5
+  v5:i64 = call @fact(v4)
+  v6:ptr = slot 16, 8
+  store v5, v6+8
+  v7:i64 = load v6+8
+  v8:ptr = addr @table
+  v9:ptr = load v8
+  v10:i64 = iconst 3
+  v11:i64 = call_ind v9(v10)
+  v12:i64 = add v7, v11
+  v13:i64 = iconst 10
+  v14:i64 = call @fib(v13)
+  v15:i64 = add v12, v14
+  v16:f64 = sitofp v15
+  v17:f64 = fconst 0.5
+  v18:f64 = fmul v16, v17
+  v19:i32 = fptosi v18
+  v20:i32 = iconst 7
+  v21:i32 = call @classify(v20)
+  v22:i32 = add v19, v21
+  v23:ptr = load v8+8
+  v24:i8 = load v23
+  v25:i32 = zext v24
+  v26:i32 = add v22, v25
+  ret v26
+}

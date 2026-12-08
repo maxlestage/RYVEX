@@ -1,0 +1,289 @@
+; Every kind of instruction, each result printed in decimal.
+
+data @nl align 1 = "\n"
+data @minus align 1 = "-"
+
+; Prints a signed 64-bit integer and a new line.
+fn @print(i64) {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 32, 8
+  v2:i64 = iconst 0
+  v3:i8 = icmp slt v0, v2
+  br v3, b1, b2
+b1:
+  v4:ptr = addr @minus
+  v5:i32 = iconst 1
+  v6:i64 = iconst 1
+  v7:i64 = sys write(v5, v4, v6)
+  jump b2
+b2:
+  ; digits from the end of the buffer, on the magnitude (unsigned)
+  v9:i64 = neg v0
+  v8:i64 = select v3, v9, v0
+  v10:i64 = iconst 32
+  v11:i64 = iconst 10
+  v12:i64 = iconst 48
+  v13:i64 = iconst 1
+  v14:i64 = bitcast v1
+  jump b3
+b3:
+  v15:i64 = phi [b2: v8], [b3: v17]
+  v16:i64 = phi [b2: v10], [b3: v18]
+  v17:i64 = udiv v15, v11
+  v19:i64 = urem v15, v11
+  v20:i64 = add v19, v12
+  v21:i8 = trunc v20
+  v18:i64 = sub v16, v13
+  v22:i64 = add v14, v18
+  v23:ptr = bitcast v22
+  store v21, v23
+  v24:i8 = icmp ne v17, v2
+  br v24, b3, b4
+b4:
+  v25:i64 = add v14, v18
+  v26:ptr = bitcast v25
+  v27:i64 = sub v10, v18
+  v28:i32 = iconst 1
+  v29:i64 = sys write(v28, v26, v27)
+  v30:ptr = addr @nl
+  v31:i64 = sys write(v28, v30, v13)
+  ret
+}
+
+fn @many(i64, i32, i16, i8, i64, i64, i64, f64, i64, f32, i64, f64, f64, f64, f64, f64, f64, f64, f64, f64) -> f64 {
+b0:
+  v0:i64 = param 0
+  v1:i32 = param 1
+  v2:i16 = param 2
+  v3:i8 = param 3
+  v4:i64 = param 4
+  v5:i64 = param 5
+  v6:i64 = param 6
+  v7:f64 = param 7
+  v8:i64 = param 8
+  v9:f32 = param 9
+  v10:i64 = param 10
+  v11:f64 = param 11
+  v12:f64 = param 12
+  v13:f64 = param 13
+  v14:f64 = param 14
+  v15:f64 = param 15
+  v16:f64 = param 16
+  v17:f64 = param 17
+  v18:f64 = param 18
+  v19:f64 = param 19
+  v20:i64 = sext v1
+  v21:i64 = sext v2
+  v22:i64 = sext v3
+  v23:i64 = add v0, v20
+  v24:i64 = add v23, v21
+  v25:i64 = add v24, v22
+  v26:i64 = add v25, v4
+  v27:i64 = add v26, v5
+  v28:i64 = mul v27, v6
+  v29:i64 = sub v28, v8
+  v30:i64 = add v29, v10
+  v31:f64 = sitofp v30
+  v32:f64 = fpext v9
+  v33:f64 = fadd v31, v7
+  v34:f64 = fadd v33, v32
+  v35:f64 = fadd v34, v11
+  v36:f64 = fadd v35, v12
+  v37:f64 = fadd v36, v13
+  v38:f64 = fadd v37, v14
+  v39:f64 = fadd v38, v15
+  v40:f64 = fadd v39, v16
+  v41:f64 = fadd v40, v17
+  v42:f64 = fmul v41, v18
+  v43:f64 = fsub v42, v19
+  ret v43
+}
+
+fn @swap_loop(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 2
+  v3:i64 = iconst 0
+  jump b1
+b1:
+  ; a and b exchange their values each time: the copies are parallel
+  v4:i64 = phi [b0: v1], [b2: v5]
+  v5:i64 = phi [b0: v2], [b2: v4]
+  v6:i64 = phi [b0: v3], [b2: v7]
+  v8:i8 = icmp slt v6, v0
+  br v8, b2, b3
+b2:
+  v7:i64 = add v6, v1
+  jump b1
+b3:
+  v9:i64 = mul v4, v2
+  v10:i64 = add v9, v5
+  ret v10
+}
+
+fn @narrow(i8, i8) -> i64 {
+b0:
+  v0:i8 = param 0
+  v1:i8 = param 1
+  v2:i8 = add v0, v1
+  v3:i8 = mul v0, v1
+  v4:i8 = sdiv v0, v1
+  v5:i8 = srem v0, v1
+  v6:i8 = udiv v0, v1
+  v7:i8 = ashr v0, v1
+  v8:i8 = lshr v0, v1
+  v9:i8 = shl v0, v1
+  v10:i8 = icmp slt v0, v1
+  v11:i8 = icmp ult v0, v1
+  v12:i64 = sext v2
+  v13:i64 = sext v3
+  v14:i64 = sext v4
+  v15:i64 = sext v5
+  v16:i64 = zext v6
+  v17:i64 = sext v7
+  v18:i64 = zext v8
+  v19:i64 = sext v9
+  v20:i64 = zext v10
+  v21:i64 = zext v11
+  v30:i64 = iconst 1000
+  v31:i64 = mul v12, v30
+  v32:i64 = add v31, v13
+  v33:i64 = mul v32, v30
+  v34:i64 = add v33, v14
+  v35:i64 = mul v34, v30
+  v36:i64 = add v35, v15
+  v37:i64 = mul v36, v30
+  v38:i64 = add v37, v16
+  v39:i64 = add v38, v17
+  v40:i64 = add v39, v18
+  v41:i64 = add v40, v19
+  v42:i64 = add v41, v20
+  v43:i64 = add v42, v21
+  ret v43
+}
+
+fn @classify(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  switch v0, [0: b1, 1: b2, 100: b3, 4294967296: b4], b5
+b1:
+  v1:i64 = iconst 10
+  ret v1
+b2:
+  v2:i64 = iconst 11
+  ret v2
+b3:
+  v3:i64 = iconst 12
+  ret v3
+b4:
+  v4:i64 = iconst 13
+  ret v4
+b5:
+  v5:i64 = iconst 14
+  ret v5
+}
+
+fn @conv(f64) {
+b0:
+  v0:f64 = param 0
+  v1:i8 = fptosi v0
+  v2:i32 = fptosi v0
+  v3:i64 = fptosi v0
+  v4:i8 = fptoui v0
+  v5:i32 = fptoui v0
+  v6:i64 = fptoui v0
+  v7:i64 = sext v1
+  v8:i64 = sext v2
+  v9:i64 = zext v4
+  v10:i64 = zext v5
+  call @print(v7)
+  call @print(v8)
+  call @print(v3)
+  call @print(v9)
+  call @print(v10)
+  call @print(v6)
+  ret
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i64 = iconst 7
+  v1:i32 = iconst -3
+  v2:i16 = iconst 300
+  v3:i8 = iconst -5
+  v4:i64 = iconst 11
+  v5:i64 = iconst 13
+  v6:i64 = iconst 2
+  v7:f64 = fconst 0.5
+  v8:i64 = iconst 100
+  v9:f32 = fconst 0.25
+  v10:i64 = iconst -1
+  v11:f64 = fconst 1.0
+  v12:f64 = fconst 2.0
+  v13:f64 = fconst 3.0
+  v14:f64 = fconst 4.0
+  v15:f64 = fconst 5.0
+  v16:f64 = fconst 6.0
+  v17:f64 = fconst 7.0
+  v18:f64 = fconst 10.0
+  v19:f64 = fconst 0.125
+  v20:f64 = call @many(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19)
+  v21:f64 = fconst 1000.0
+  v22:f64 = fmul v20, v21
+  v23:i64 = fptosi v22
+  call @print(v23)
+  v24:i64 = iconst 5
+  v25:i64 = call @swap_loop(v24)
+  call @print(v25)
+  v26:i8 = iconst -100
+  v27:i8 = iconst 3
+  v28:i64 = call @narrow(v26, v27)
+  call @print(v28)
+  v29:i8 = iconst 7
+  v30:i8 = iconst -2
+  v31:i64 = call @narrow(v29, v30)
+  call @print(v31)
+  v32:i64 = iconst 0
+  v33:i64 = call @classify(v32)
+  call @print(v33)
+  v34:i64 = iconst 100
+  v35:i64 = call @classify(v34)
+  call @print(v35)
+  v36:i64 = iconst 4294967296
+  v37:i64 = call @classify(v36)
+  call @print(v37)
+  v38:i64 = call @classify(v10)
+  call @print(v38)
+  v40:f64 = fconst 1e300
+  call @conv(v40)
+  v41:f64 = fconst -1e300
+  call @conv(v41)
+  v42:f64 = fconst -7.9
+  call @conv(v42)
+  v43:f64 = fconst 200.7
+  call @conv(v43)
+  v44:f64 = fconst 12345678901234567890.0
+  call @conv(v44)
+  v45:f64 = fconst 0.0
+  v46:f64 = fdiv v45, v45
+  call @conv(v46)
+  v47:f32 = fconst 1.5
+  v48:f32 = fconst 2.25
+  v49:i8 = fcmp olt v47, v48
+  v50:i8 = fcmp oeq v46, v46
+  v51:i8 = fcmp une v46, v46
+  v52:i64 = zext v49
+  v53:i64 = zext v50
+  v54:i64 = zext v51
+  call @print(v52)
+  call @print(v53)
+  call @print(v54)
+  v55:i64 = iconst -9223372036854775808
+  call @print(v55)
+  v56:f64 = uitofp v55
+  v57:i64 = fptoui v56
+  call @print(v57)
+  ret v1
+}

@@ -1,0 +1,99 @@
+//! Compiles programs of the IR to executables, runs them, and compares with
+//! the interpreter.
+
+use ryvex_ir::{interp, parse, verify};
+use std::path::PathBuf;
+use std::process::Command;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!("ryvex-x64-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn check(name: &str, text: &str) {
+    let m = parse::module(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+    verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let want = interp::run(&m, "main", &[], 50_000_000).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let exe = ryvex_x64::compile_executable(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let dir = TempDir::new(name);
+    let path = dir.0.join(name);
+    std::fs::write(&path, exe).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another test may fork while this file is still open for writing:
+    // running it then fails with ETXTBSY for a moment.
+    let mut tries = 0;
+    let out = loop {
+        match Command::new(&path).output() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    };
+    assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout), "{name}: stdout");
+    assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{name}: exit status ({:?})", out.status);
+}
+
+#[test]
+fn hello() {
+    check(
+        "hello",
+        r#"
+data @msg align 1 = "Hello from RYVEX x86-64\n"
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @msg
+  v1:i32 = iconst 1
+  v2:i64 = iconst 24
+  v3:i64 = sys write(v1, v0, v2)
+  v4:i32 = iconst 42
+  ret v4
+}
+"#,
+    );
+}
+
+#[test]
+fn ir_sample() {
+    check("sample", include_str!("../../ryvex-ir/tests/sample.ry-ir"));
+}
+
+#[test]
+fn arithmetic() {
+    check("arith", include_str!("arith.ry-ir"));
+}
+
+/// The object file, linked by the system's C compiler with its C library.
+#[test]
+fn object_file_links_with_the_system_linker() {
+    if Command::new("cc").arg("--version").output().is_err() {
+        eprintln!("no cc: skipped");
+        return;
+    }
+    use ryvex_codegen::Backend;
+    let m = parse::module(include_str!("arith.ry-ir")).unwrap();
+    let want = interp::run(&m, "main", &[], 50_000_000).unwrap();
+    let obj = ryvex_x64::X64.compile(&m).unwrap();
+    let bytes = ryvex_codegen::elf::write_object(&obj).unwrap();
+    let dir = TempDir::new("object");
+    std::fs::write(dir.0.join("arith.o"), bytes).unwrap();
+    let exe = dir.0.join("arith");
+    let st = Command::new("cc").arg(dir.0.join("arith.o")).arg("-o").arg(&exe).status().unwrap();
+    assert!(st.success());
+    let out = Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout));
+    assert_eq!(out.status.code(), Some((want.code & 0xff) as i32));
+}
