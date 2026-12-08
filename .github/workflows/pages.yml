@@ -1,0 +1,86 @@
+# Publishes the presentation site on GitHub Pages at each push to master:
+# https://maxlestage.github.io/RYVEX/
+#
+# - build: installs the latest Facile (its archive verified against SHA256SUMS),
+#   serves the site and copies every page and file with scripts/pages.sh, the
+#   addresses moved under /RYVEX/; the copy is uploaded as the Pages artifact;
+# - deploy: publishes that artifact;
+# - clean: whatever happened, the caches GitHub Actions keeps for this repository
+#   are cleared and nothing of the build stays on the runner.
+
+name: Pages
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  FACILE_RELEASES: https://pub-557c67d3ac8344c8a14acaf22f106562.r2.dev/facile/latest
+  SITE_URL: https://maxlestage.github.io/RYVEX
+
+jobs:
+  build:
+    name: Build the static site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Facile (latest, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          asset=facile-linux-x86_64.tar.gz
+          mkdir -p "$RUNNER_TEMP/facile" && cd "$RUNNER_TEMP/facile"
+          curl -fsSL --retry 3 -o SHA256SUMS "$FACILE_RELEASES/SHA256SUMS"
+          curl -fsSL --retry 3 -o "$asset" "$FACILE_RELEASES/$asset"
+          grep " $asset\$" SHA256SUMS | sha256sum -c -
+          tar -xzf "$asset"
+          echo "$RUNNER_TEMP/facile" >> "$GITHUB_PATH"
+      - run: facile --version
+      - name: Copy the site under /RYVEX/
+        run: scripts/pages.sh "$RUNNER_TEMP/site" /RYVEX
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/site
+      - name: Clear the runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/site" "$RUNNER_TEMP/facile"
+
+  deploy:
+    name: Publish on GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
+
+  clean:
+    name: Clear the caches
+    needs: [build, deploy]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: GitHub Actions caches of the repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[].id')
+          for id in $ids; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+          done
+          echo "Actions caches cleared: $(wc -w <<< "$ids")"
