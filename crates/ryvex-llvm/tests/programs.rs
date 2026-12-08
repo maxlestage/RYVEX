@@ -180,14 +180,16 @@ fn check_native(lang: &Lang, src: &Path, level: &str, dir: &TempDir) -> Result<S
 /// Imports the IR of a program for another target and compiles it to an object.
 fn check_cross(lang: &Lang, arch: Arch, src: &Path, level: &str, dir: &TempDir) -> Result<(), String> {
     let name = src.file_stem().unwrap().to_string_lossy().into_owned();
-    let (target, backend): (&str, &dyn Backend) = match arch {
-        Arch::Aarch64 => ("--target=aarch64-linux-gnu", &ryvex_a64::A64),
-        Arch::Riscv64 => ("--target=riscv64-linux-gnu", &ryvex_rv64::Rv64),
+    // The base ISAs RYVEX generates code for: some distributions make clang
+    // assume the vector extensions (RVV, SVE) by default.
+    let (target, backend): (&[&str], &dyn Backend) = match arch {
+        Arch::Aarch64 => (&["--target=aarch64-linux-gnu", "-march=armv8-a"], &ryvex_a64::A64),
+        Arch::Riscv64 => (&["--target=riscv64-linux-gnu", "-march=rv64gc"], &ryvex_rv64::Rv64),
         _ => unreachable!(),
     };
     let ll = dir.path(&format!("{name}{}-{}.ll", level.replace(' ', ""), arch.name()));
     let mut args: Vec<&str> = lang.flags.to_vec();
-    args.push(target);
+    args.extend(target);
     args.extend(level.split(' '));
     args.extend(["-S", "-emit-llvm", src.to_str().unwrap(), "-o", ll.to_str().unwrap()]);
     run_tool(lang.compiler, &args)?;

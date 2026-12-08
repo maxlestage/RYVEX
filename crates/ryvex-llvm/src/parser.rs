@@ -332,7 +332,9 @@ impl Parser {
                     Ty::Struct(fields, true)
                 } else {
                     if self.is_ident("vscale") {
-                        return self.err("scalable vectors are not supported");
+                        return self.err(
+                            "scalable vectors are not supported: compile for the base ISA (-march=rv64gc, -march=armv8-a)",
+                        );
                     }
                     let n = self.int()? as u64;
                     self.expect_ident("x")?;

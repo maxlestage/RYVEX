@@ -93,7 +93,12 @@ impl Fx<'_, '_> {
             }
             "expect" | "annotation" | "ptr" | "launder" | "strip" | "canonicalize" | "arithmetic" => {
                 if base == "ptr" && two != "ptr.annotation" {
-                    return err(format!("the intrinsic @{name} is not supported"));
+                    let hint = if name.starts_with("llvm.experimental.vp.") || name.starts_with("llvm.vp.") {
+                        ": compile for the base ISA (-march=rv64gc, -march=armv8-a)"
+                    } else {
+                        ""
+                    };
+                    return err(format!("the intrinsic @{name} is not supported{hint}"));
                 }
                 return self.arg(a(0)?);
             }
