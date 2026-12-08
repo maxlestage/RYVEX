@@ -460,7 +460,7 @@ pub const BASE: u64 = 0x40_0000;
 /// 16 or 64 KiB, which refuse segments aligned for 4 KiB).
 fn segment_align(arch: Arch) -> u64 {
     match arch {
-        Arch::Loongarch64 | Arch::Ppc64le => 0x1_0000,
+        Arch::Aarch64 | Arch::Loongarch64 | Arch::Ppc64le => 0x1_0000,
         _ => 4096,
     }
 }
