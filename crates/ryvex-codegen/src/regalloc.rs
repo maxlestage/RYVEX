@@ -12,7 +12,10 @@
 //!    itself (written, then read; overwritten by a call);
 //! 4. scans the intervals by start, giving each a free register whose ranges do
 //!    not meet it, preferably the one of the other side of a move; when none is
-//!    free, the interval that ends last goes to memory;
+//!    free, the interval that is cheapest to keep in memory goes there: the one
+//!    with the fewest reads and writes for its length, those in loops counting
+//!    ten times more per level of nesting (a value carried around a loop and
+//!    read at each turn stays in a register);
 //! 5. rewrites the code: registers in place of virtual ones, and for those in
 //!    memory, a reload into a scratch register before the instruction and a
 //!    spill after it.
@@ -209,6 +212,19 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             }
         }
     }
+    let depth = loop_depth(&code.blocks);
+    // How much each virtual register is read and written, by loop depth.
+    let mut weight = vec![0f64; nv];
+    for (bi, b) in code.blocks.iter_mut().enumerate() {
+        let w = 10f64.powi(depth[bi].min(6) as i32);
+        for inst in b.insts.iter_mut() {
+            inst.regs(&mut |r, _| {
+                if r.is_virt() {
+                    weight[r.vindex()] += w;
+                }
+            });
+        }
+    }
     // Intervals of virtual registers, ranges of physical ones.
     let mut start = vec![u32::MAX; nv];
     let mut end = vec![0u32; nv];
@@ -335,16 +351,19 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             active.push(cur);
             continue;
         }
-        // Nothing free: the interval of this class that ends last goes to memory.
+        // Nothing free: the cheapest interval to keep in memory goes there,
+        // this one or one of the class whose register it can take.
+        let cost = |i: &Interval| weight[i.vreg] / (i.end - i.start + 1) as f64;
         let victim = active
             .iter()
             .enumerate()
-            .filter(|(_, a)| code.classes[a.vreg] == class && a.end > cur.end)
+            .filter(|(_, a)| code.classes[a.vreg] == class)
             .filter(|(_, a)| match home[a.vreg] {
                 Home::Reg(p) => !meets_fixed(p, cur.start, cur.end),
                 _ => false,
             })
-            .max_by_key(|(_, a)| a.end)
+            .min_by(|(_, a), (_, b)| cost(a).total_cmp(&cost(b)))
+            .filter(|(_, a)| cost(a) < cost(&cur))
             .map(|(i, _)| i);
         match victim {
             Some(i) => {
@@ -448,6 +467,62 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     Allocation { written, spill_slots: slots, spilled }
 }
 
+/// The number of loops each block is in. A loop is a header and the blocks
+/// that reach one of its back edges (found by a depth-first search) without
+/// going through the header; the back edges of one header make one loop.
+fn loop_depth<I>(blocks: &[VBlock<I>]) -> Vec<u32> {
+    let n = blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![vec![]; n];
+    for (b, block) in blocks.iter().enumerate() {
+        for &s in &block.succs {
+            preds[s].push(b);
+        }
+    }
+    // Depth-first search: an edge to a block still on the stack goes back.
+    let mut latches: Vec<Vec<usize>> = vec![vec![]; n];
+    let mut state = vec![0u8; n]; // 0: unseen, 1: on the stack, 2: done
+    if n > 0 {
+        let mut stack = vec![(0usize, 0usize)];
+        state[0] = 1;
+        while let Some(top) = stack.last_mut() {
+            let b = top.0;
+            if let Some(&s) = blocks[b].succs.get(top.1) {
+                top.1 += 1;
+                match state[s] {
+                    0 => {
+                        state[s] = 1;
+                        stack.push((s, 0));
+                    }
+                    1 => latches[s].push(b),
+                    _ => {}
+                }
+            } else {
+                state[b] = 2;
+                stack.pop();
+            }
+        }
+    }
+    let mut depth = vec![0u32; n];
+    let mut in_loop = vec![usize::MAX; n];
+    for (h, ls) in latches.iter().enumerate() {
+        if ls.is_empty() {
+            continue;
+        }
+        in_loop[h] = h;
+        depth[h] += 1;
+        let mut work: Vec<usize> = ls.clone();
+        while let Some(b) = work.pop() {
+            if in_loop[b] == h {
+                continue;
+            }
+            in_loop[b] = h;
+            depth[b] += 1;
+            work.extend(preds[b].iter().copied().filter(|&p| state[p] != 0));
+        }
+    }
+    depth
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,6 +586,18 @@ mod tests {
 
     fn code(insts: Vec<T>, nv: u32) -> VCode<T> {
         VCode { blocks: vec![VBlock { insts, succs: vec![] }], classes: vec![Class::Int; nv as usize] }
+    }
+
+    fn blocks(succs: &[&[usize]]) -> Vec<VBlock<T>> {
+        succs.iter().map(|s| VBlock { insts: vec![], succs: s.to_vec() }).collect()
+    }
+
+    #[test]
+    fn loop_depth_counts_each_loop_once() {
+        // 0 -> 1 (outer header) -> 2 (inner header) <-> 3; 2 -> 4 -> 1 and
+        // 1 -> 5 -> 1: three back edges, two loops; 6 is after them.
+        let b = blocks(&[&[1], &[2, 6], &[3, 4], &[2], &[1, 5], &[1], &[]]);
+        assert_eq!(loop_depth(&b), vec![0, 1, 2, 2, 1, 1, 0]);
     }
 
     #[test]

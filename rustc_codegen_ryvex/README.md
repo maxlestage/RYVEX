@@ -40,16 +40,16 @@ RYVEX and LLVM are the same.
 | --- | --- | ---: | ---: | ---: |
 | nbody (floats) | LLVM -O0 | 105 | 2 157 | |
 | | RYVEX -O0 | 106 | 9 058 | |
-| | LLVM -O2 | 172 | 397 | |
-| | RYVEX -O2 | 123 | 626 | 1.6× |
+| | LLVM -O2 | 141 | 315 | |
+| | RYVEX -O2 | 111 | 510 | 1.6× |
 | sieve (loops, memory) | LLVM -O0 | 109 | 4 419 | |
 | | RYVEX -O0 | 90 | 14 360 | |
-| | LLVM -O2 | 141 | 1 132 | |
-| | RYVEX -O2 | 111 | 1 545 | 1.4× |
+| | LLVM -O2 | 103 | 1 062 | |
+| | RYVEX -O2 | 94 | 1 495 | 1.4× |
 | sort (generics, `sort_unstable`) | LLVM -O0 | 147 | 4 244 | |
 | | RYVEX -O0 | 175 | 13 881 | |
-| | LLVM -O2 | 290 | 317 | |
-| | RYVEX -O2 | 225 | 724 | 2.3× |
+| | LLVM -O2 | 331 | 333 | |
+| | RYVEX -O2 | 206 | 681 | 2.0× |
 | words (`HashMap`, strings) | LLVM -O0 | 162 | 898 | |
 | | RYVEX -O0 | 219 | 4 310 | |
 | | LLVM -O2 | 311 | 119 | |
@@ -58,7 +58,8 @@ RYVEX and LLVM are the same.
 Where RYVEX stands today: it compiles faster than LLVM at -O2 (up to 30 %),
 and its code at -O2 runs 1.4 to 3.5 times slower than LLVM's (2 to 6 times
 before scalar replacement of aggregates, the inlining of small `memcpy`, of
-functions with several results and the folding of read-only constants). The
+functions with several results, the folding of read-only constants and
+spill costs weighted by loop depth in the register allocator). The
 gap comes from what the optimizer does not do yet: no alias analysis (loads
 stay in memory across blocks), no vectorization (`core::arch` SIMD runs lane
 by lane), no inlining across crates.
