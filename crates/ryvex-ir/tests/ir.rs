@@ -122,3 +122,36 @@ fn odd_symbol_names() {
     assert_eq!(m.functions[0].name, "<T as Tr>::f");
     assert_eq!(m.to_string(), text);
 }
+
+#[test]
+fn several_results() {
+    let text = "fn @divmod(i64, i64) -> (i64, i64) {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = sdiv v0, v1
+  v3:i64 = srem v0, v1
+  retx 1, v3
+  ret v2
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 47
+  v1:i64 = iconst 10
+  v2:i64 = call @divmod(v0, v1)
+  v3:i64 = result v2, 1
+  v4:i64 = iconst 100
+  v5:i64 = mul v2, v4
+  v6:i64 = add v5, v3
+  ret v6
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    assert_eq!(interp::run(&m, "main", &[], 1000).unwrap().code, 407);
+    let bad = text.replace("  retx 1, v3\n", "");
+    let m = parse::module(&bad).unwrap();
+    assert!(verify::module(&m).unwrap_err().message.contains("extra result"));
+}

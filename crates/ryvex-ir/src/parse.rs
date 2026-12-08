@@ -336,8 +336,23 @@ impl Parser {
                 self.expect(',')?;
             }
         }
-        let ret = if self.eat_punct('>') { Some(self.ty()?) } else { None };
+        let mut extra_rets = vec![];
+        let ret = if self.eat_punct('>') {
+            if self.eat_punct('(') {
+                let first = self.ty()?;
+                while self.eat_punct(',') {
+                    extra_rets.push(self.ty()?);
+                }
+                self.expect(')')?;
+                Some(first)
+            } else {
+                Some(self.ty()?)
+            }
+        } else {
+            None
+        };
         let mut f = Function::new(name, params, ret);
+        f.extra_rets = extra_rets;
         f.linkage = linkage;
         self.expect('{')?;
         let mut defined_blocks = vec![];
@@ -544,6 +559,16 @@ impl Parser {
                 Inst::Sys(s, self.values(')')?)
             }
             "copy" => Inst::Copy(self.value()?),
+            "result" => {
+                let c = self.value()?;
+                self.expect(',')?;
+                Inst::Result(c, self.u32()?)
+            }
+            "retx" => {
+                let n = self.u32()?;
+                self.expect(',')?;
+                Inst::RetExtra(n, self.value()?)
+            }
             "nop" => Inst::Nop,
             _ => return self.err(format!("unknown instruction {op}")),
         })

@@ -88,6 +88,24 @@ pub fn classify(types: &[Type]) -> (Vec<ArgLoc>, u32) {
     (locs, stack)
 }
 
+/// The registers of the results of a call: integers in rax then rdx, floats
+/// in xmm0 then xmm1.
+pub fn result_regs(types: &[Type]) -> Vec<u8> {
+    let (mut ni, mut nf) = (0, 0);
+    types
+        .iter()
+        .map(|t| {
+            if t.is_float() {
+                nf += 1;
+                XMM0 + nf - 1
+            } else {
+                ni += 1;
+                [RAX, RDX][ni - 1]
+            }
+        })
+        .collect()
+}
+
 pub fn lower(p: &Prepared) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
@@ -220,13 +238,31 @@ impl Lower<'_> {
                 arg_regs.push(Reg::phys(*p));
             }
         }
-        let ret_reg = ret.map(|t| Reg::phys(if t.is_float() { XMM0 } else { RAX }));
-        let rets: Vec<Reg> = ret_reg.into_iter().collect();
+        // The results: the call's own, then those `result` reads after it.
+        let mut results: Vec<(Value, Type)> = vec![];
+        if let (Some(v), Some(t)) = (result, ret) {
+            results.push((v, t));
+            let f = &self.p.func;
+            let block = f.blocks.iter().find(|b| b.insts.contains(&v)).expect("placed");
+            let at = block.insts.iter().position(|&x| x == v).expect("placed");
+            let mut extra: Vec<(u32, Value)> = block.insts[at + 1..]
+                .iter()
+                .map_while(|&x| match f.inst(x) {
+                    I::Result(c, n) if *c == v => Some((*n, x)),
+                    _ => None,
+                })
+                .collect();
+            extra.sort();
+            results.extend(extra.into_iter().map(|(_, x)| (x, self.ty(x))));
+        }
+        let types: Vec<Type> = results.iter().map(|r| r.1).collect();
+        let regs = result_regs(&types);
+        let rets: Vec<Reg> = regs.iter().map(|&r| Reg::phys(r)).collect();
         match target {
             Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: rets.clone() }),
             Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: rets.clone() }),
         }
-        if let (Some(v), Some(t), Some(r)) = (result, ret, ret_reg) {
+        for ((v, t), r) in results.into_iter().zip(rets) {
             let d = self.reg(v);
             self.mov(t, d, r);
             match t {
@@ -240,7 +276,8 @@ impl Lower<'_> {
         let f = &self.p.func;
         let t = f.ty(v);
         match f.inst(v).clone() {
-            I::Param(_) | I::Nop | I::Phi(_) => {}
+            // Results are taken with their call, extra results at `ret`.
+            I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             I::Iconst(x) => {
                 let d = self.reg(v);
                 self.e(Inst::MovImm { dst: d, imm: x })
@@ -569,13 +606,24 @@ impl Lower<'_> {
         let next = self.p.next_block(b);
         match f.block(b).term.clone() {
             Term::Ret(v) => {
+                let mut values: Vec<Value> = v.into_iter().collect();
+                let mut extra: Vec<(u32, Value)> = f
+                    .block(b)
+                    .insts
+                    .iter()
+                    .filter_map(|&x| match f.inst(x) {
+                        I::RetExtra(n, y) => Some((*n, *y)),
+                        _ => None,
+                    })
+                    .collect();
+                extra.sort();
+                values.extend(extra.into_iter().map(|e| e.1));
+                let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
                 let mut rets = vec![];
-                if let Some(v) = v {
-                    let t = self.ty(v);
-                    let r = Reg::phys(if t.is_float() { XMM0 } else { RAX });
-                    let src = self.reg(v);
-                    self.mov(t, r, src);
-                    rets.push(r);
+                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(result_regs(&types)) {
+                    let src = self.reg(x);
+                    self.mov(t, Reg::phys(r), src);
+                    rets.push(Reg::phys(r));
                 }
                 self.e(Inst::Ret { rets })
             }

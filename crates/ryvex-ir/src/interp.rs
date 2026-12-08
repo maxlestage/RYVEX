@@ -116,7 +116,7 @@ impl<'m> Interpreter<'m> {
         };
         let f = &self.module.functions[idx];
         let args: Vec<u64> = args.iter().zip(&f.params).map(|(a, t)| a & t.mask()).collect();
-        match self.call(idx, &args) {
+        match self.call(idx, &args).map(|r| r.0) {
             Ok(ret) => {
                 let ty = f.ret.unwrap_or(Type::I64);
                 self.out.code = ret.map_or(0, |r| if ty.is_int() { ty.sext(r) } else { r as i64 });
@@ -157,7 +157,7 @@ impl<'m> Interpreter<'m> {
         Ok(&self.mem[r])
     }
 
-    fn call(&mut self, idx: usize, args: &[u64]) -> Run<Option<u64>> {
+    fn call(&mut self, idx: usize, args: &[u64]) -> Run<(Option<u64>, Vec<u64>)> {
         let f = &self.module.functions[idx];
         if args.len() != f.params.len() {
             return fail(format!("@{} takes {} arguments, given {}", f.name, f.params.len(), args.len()));
@@ -176,8 +176,11 @@ impl<'m> Interpreter<'m> {
         result
     }
 
-    fn exec(&mut self, f: &'m Function, args: &[u64]) -> Run<Option<u64>> {
+    fn exec(&mut self, f: &'m Function, args: &[u64]) -> Run<(Option<u64>, Vec<u64>)> {
         let mut vals = vec![0u64; f.insts.len()];
+        let mut extras = vec![0u64; f.extra_rets.len()];
+        // The further results of the calls made, by call.
+        let mut results: HashMap<Value, Vec<u64>> = HashMap::new();
         let mut block = f.entry();
         let mut from: Option<Block> = None;
         let float = |ty: Type, bits: u64| {
@@ -257,14 +260,22 @@ impl<'m> Interpreter<'m> {
                     Inst::Call(callee, call_args) => {
                         let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
                         match self.module.functions.iter().position(|g| g.name == *callee) {
-                            Some(i) => self.call(i, &a)?.unwrap_or(0),
+                            Some(i) => {
+                                let (r, more) = self.call(i, &a)?;
+                                results.insert(v, more);
+                                r.unwrap_or(0)
+                            }
                             None => self.builtin(callee, &a)?,
                         }
                     }
                     Inst::CallInd(p, call_args) => {
                         let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
                         match self.funcs_by_addr.get(&g(*p)) {
-                            Some(&i) => self.call(i, &a)?.unwrap_or(0),
+                            Some(&i) => {
+                                let (r, more) = self.call(i, &a)?;
+                                results.insert(v, more);
+                                r.unwrap_or(0)
+                            }
                             None => return fail(format!("@{}: {v}: call to {:#x}, not a function", f.name, g(*p))),
                         }
                     }
@@ -272,13 +283,21 @@ impl<'m> Interpreter<'m> {
                     Inst::Sys(SysOp::Write, a) => self.sys_write(g(a[0]), g(a[1]), g(a[2]))?,
                     Inst::Sys(SysOp::Exit, a) => return Err(Stop::Exit(Type::I32.sext(g(a[0])))),
                     Inst::Copy(a) => g(*a),
+                    Inst::Result(c, n) => match results.get(c).and_then(|r| r.get(*n as usize - 1)) {
+                        Some(&x) => x,
+                        None => return fail(format!("@{}: {v}: the call gave no result {n}", f.name)),
+                    },
+                    Inst::RetExtra(n, x) => {
+                        extras[*n as usize - 1] = g(*x);
+                        0
+                    }
                     Inst::Nop => 0,
                 };
                 vals[v.index()] = r & t.mask();
             }
             from = Some(block);
             block = match &data.term {
-                Term::Ret(v) => return Ok(v.map(|v| vals[v.index()])),
+                Term::Ret(v) => return Ok((v.map(|v| vals[v.index()]), extras)),
                 Term::Jump(b) => *b,
                 Term::Br(c, t, e) => {
                     if vals[c.index()] != 0 {

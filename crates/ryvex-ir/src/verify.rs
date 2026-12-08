@@ -30,6 +30,17 @@ pub fn module(m: &Module) -> Result<()> {
                 && let Some(g) = m.function(callee)
             {
                 let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
+                let pos = f.blocks.iter().find_map(|b| b.insts.iter().position(|&x| x == v).map(|i| &b.insts[i + 1..]));
+                for &r in pos.unwrap_or(&[]) {
+                    match f.inst(r) {
+                        Inst::Result(c, n) if *c == v => {
+                            if g.extra_rets.get(*n as usize - 1).copied() != f.ty(r) {
+                                return Err(Error::new(format!("@{}: {r} is not a result of @{callee}", f.name)));
+                            }
+                        }
+                        _ => break,
+                    }
+                }
                 if types != g.params || f.ty(v) != g.ret {
                     return Err(Error::new(format!(
                         "@{}: {v} calls @{callee} with ({}) -> {:?}, which takes ({}) -> {:?}",
@@ -249,6 +260,30 @@ impl Checker<'_> {
                 }
             }
             Inst::Copy(a) => want(Some(self.ty(*a)?) == ty, "copy of another type"),
+            Inst::Result(c, n) => {
+                self.ty(v)?;
+                want(
+                    *n >= 1 && matches!(f.inst(*c), Inst::Call(..) | Inst::CallInd(..)),
+                    "result of what is not a call",
+                )?;
+                // Right after the call, or after other results of it.
+                let pos = positions(f);
+                let (Some((bc, ic)), Some((bv, iv))) = (pos[c.index()], pos[v.index()]) else {
+                    return self.err(format!("{v}: result of a call in no block"));
+                };
+                let between = &f.block(bv).insts[ic + 1..iv.max(ic + 1)];
+                want(
+                    bc == bv && iv > ic && between.iter().all(|&x| matches!(f.inst(x), Inst::Result(cc, _) if cc == c)),
+                    "a result is not right after its call",
+                )
+            }
+            Inst::RetExtra(n, x) => {
+                let t = self.ty(*x)?;
+                want(
+                    *n >= 1 && f.extra_rets.get(*n as usize - 1) == Some(&t) && ty.is_none(),
+                    "retx does not match the extra results of the function",
+                )
+            }
             Inst::Nop => want(ty.is_none(), "nop has no value"),
         }
     }
@@ -256,6 +291,20 @@ impl Checker<'_> {
     fn term_types(&self, b: Block) -> Result<()> {
         match &self.f.block(b).term {
             Term::Ret(v) => {
+                let mut set: Vec<u32> = self
+                    .f
+                    .block(b)
+                    .insts
+                    .iter()
+                    .filter_map(|&x| match self.f.inst(x) {
+                        Inst::RetExtra(n, _) => Some(*n),
+                        _ => None,
+                    })
+                    .collect();
+                set.sort();
+                if set != (1..=self.f.extra_rets.len() as u32).collect::<Vec<_>>() {
+                    return self.err(format!("{b} returns without setting each extra result once"));
+                }
                 let t = v.map(|v| self.ty(v)).transpose()?;
                 if t != self.f.ret {
                     return self.err(format!("{b} returns {t:?}, the function returns {:?}", self.f.ret));

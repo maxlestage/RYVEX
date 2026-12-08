@@ -87,8 +87,13 @@ impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let params: Vec<&str> = self.params.iter().map(|t| t.name()).collect();
         write!(f, "{}fn {}({})", linkage(self.linkage), sym(&self.name), params.join(", "))?;
-        if let Some(r) = self.ret {
-            write!(f, " -> {r}")?;
+        match (self.ret, self.extra_rets.is_empty()) {
+            (Some(r), true) => write!(f, " -> {r}")?,
+            (Some(r), false) => {
+                let extra: Vec<&str> = self.extra_rets.iter().map(|t| t.name()).collect();
+                write!(f, " -> ({r}, {})", extra.join(", "))?
+            }
+            (None, _) => {}
         }
         writeln!(f, " {{")?;
         for b in self.block_ids() {
@@ -149,6 +154,8 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         }
         Inst::Sys(op, args) => format!("sys {op}({})", list(args)),
         Inst::Copy(a) => format!("copy {a}"),
+        Inst::Result(c, n) => format!("result {c}, {n}"),
+        Inst::RetExtra(n, v) => format!("retx {n}, {v}"),
         Inst::Nop => "nop".into(),
     }
 }

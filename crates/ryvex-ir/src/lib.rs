@@ -360,6 +360,13 @@ pub enum Inst {
     Phi(Vec<(Block, Value)>),
     Sys(SysOp, Vec<Value>),
     Copy(Value),
+    /// The result number `n` (from 1) of the call that defines `call`, for
+    /// functions with several results; placed right after the call, in the
+    /// same block. The first result is the value of the call itself.
+    Result(Value, u32),
+    /// Sets the result number `n` (from 1) of the function; each block that
+    /// ends with `ret` sets every extra result before it.
+    RetExtra(u32, Value),
     /// Left by passes in place of a removed instruction.
     Nop,
 }
@@ -373,7 +380,12 @@ impl Inst {
                 f(*a);
                 f(*b)
             }
-            Inst::Unary(_, a) | Inst::Cast(_, a) | Inst::Load(a, _) | Inst::Copy(a) => f(*a),
+            Inst::Unary(_, a)
+            | Inst::Cast(_, a)
+            | Inst::Load(a, _)
+            | Inst::Copy(a)
+            | Inst::Result(a, _)
+            | Inst::RetExtra(_, a) => f(*a),
             Inst::Select(a, b, c) => {
                 f(*a);
                 f(*b);
@@ -396,7 +408,12 @@ impl Inst {
                 f(a);
                 f(b)
             }
-            Inst::Unary(_, a) | Inst::Cast(_, a) | Inst::Load(a, _) | Inst::Copy(a) => f(a),
+            Inst::Unary(_, a)
+            | Inst::Cast(_, a)
+            | Inst::Load(a, _)
+            | Inst::Copy(a)
+            | Inst::Result(a, _)
+            | Inst::RetExtra(_, a) => f(a),
             Inst::Select(a, b, c) => {
                 f(a);
                 f(b);
@@ -420,7 +437,7 @@ impl Inst {
     /// Whether the instruction does more than compute its result: removing it
     /// or moving it could change what the program does.
     pub fn has_side_effects(&self) -> bool {
-        matches!(self, Inst::Store(..) | Inst::Call(..) | Inst::CallInd(..) | Inst::Sys(..))
+        matches!(self, Inst::Store(..) | Inst::Call(..) | Inst::CallInd(..) | Inst::Sys(..) | Inst::RetExtra(..))
     }
 
     /// Whether the instruction may stop the program (division by zero), read
@@ -526,7 +543,11 @@ pub struct Function {
     pub name: String,
     pub linkage: Linkage,
     pub params: Vec<Type>,
+    /// The type of the result, if there is one.
     pub ret: Option<Type>,
+    /// The types of further results (returned in further registers), set by
+    /// `RetExtra` and read with `Result`; empty for most functions.
+    pub extra_rets: Vec<Type>,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -535,7 +556,15 @@ pub struct Function {
 
 impl Function {
     pub fn new(name: impl Into<String>, params: Vec<Type>, ret: Option<Type>) -> Function {
-        Function { name: name.into(), linkage: Linkage::Export, params, ret, insts: vec![], blocks: vec![] }
+        Function {
+            name: name.into(),
+            linkage: Linkage::Export,
+            params,
+            ret,
+            extra_rets: vec![],
+            insts: vec![],
+            blocks: vec![],
+        }
     }
 
     pub fn inst(&self, v: Value) -> &Inst {

@@ -97,3 +97,48 @@ fn object_file_links_with_the_system_linker() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout));
     assert_eq!(out.status.code(), Some((want.code & 0xff) as i32));
 }
+
+#[test]
+fn several_results() {
+    check(
+        "pairs",
+        r#"
+fn @divmod(i64, i64) -> (i64, i64) {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = sdiv v0, v1
+  v3:i64 = srem v0, v1
+  retx 1, v3
+  ret v2
+}
+
+fn @mixed(f64) -> (i64, f64) {
+b0:
+  v0:f64 = param 0
+  v1:i64 = fptosi v0
+  v2:f64 = fadd v0, v0
+  retx 1, v2
+  ret v1
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 47
+  v1:i64 = iconst 10
+  v2:i64 = call @divmod(v0, v1)
+  v3:i64 = result v2, 1
+  v4:i64 = iconst 100
+  v5:i64 = mul v2, v4
+  v6:i64 = add v5, v3
+  v7:f64 = fconst 2.5
+  v8:i64 = call @mixed(v7)
+  v9:f64 = result v8, 1
+  v10:i64 = fptosi v9
+  v11:i64 = add v6, v10
+  v12:i64 = add v11, v8
+  ret v12
+}
+"#,
+    );
+}
