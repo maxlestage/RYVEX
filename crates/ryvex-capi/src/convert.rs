@@ -1,0 +1,118 @@
+//! The enums of the header, by value. C passes them as 32-bit integers; each
+//! is checked before it becomes a Rust value, since a Rust enum must never
+//! hold a value it does not list.
+
+use crate::status::{Res, invalid};
+use ryvex_sdk::codegen::Arch;
+use ryvex_sdk::ir::{BinOp, CastOp, FCond, ICond, Linkage, SysOp, Type, UnOp};
+use ryvex_sdk::opt::Level;
+
+/// `ryvex_type_t`, from `RYVEX_TYPE_VOID` (0) on.
+pub(crate) const TYPES: [Option<Type>; 8] = [
+    None,
+    Some(Type::I8),
+    Some(Type::I16),
+    Some(Type::I32),
+    Some(Type::I64),
+    Some(Type::F32),
+    Some(Type::F64),
+    Some(Type::Ptr),
+];
+
+/// `ryvex_binop_t`.
+pub(crate) const BINOPS: [BinOp; 17] = [
+    BinOp::Add,
+    BinOp::Sub,
+    BinOp::Mul,
+    BinOp::SDiv,
+    BinOp::UDiv,
+    BinOp::SRem,
+    BinOp::URem,
+    BinOp::And,
+    BinOp::Or,
+    BinOp::Xor,
+    BinOp::Shl,
+    BinOp::LShr,
+    BinOp::AShr,
+    BinOp::FAdd,
+    BinOp::FSub,
+    BinOp::FMul,
+    BinOp::FDiv,
+];
+
+/// `ryvex_unop_t`.
+pub(crate) const UNOPS: [UnOp; 3] = [UnOp::Neg, UnOp::Not, UnOp::FNeg];
+
+/// `ryvex_icond_t`.
+pub(crate) const ICONDS: [ICond; 10] = [
+    ICond::Eq,
+    ICond::Ne,
+    ICond::Slt,
+    ICond::Sle,
+    ICond::Sgt,
+    ICond::Sge,
+    ICond::Ult,
+    ICond::Ule,
+    ICond::Ugt,
+    ICond::Uge,
+];
+
+/// `ryvex_fcond_t`.
+pub(crate) const FCONDS: [FCond; 6] = [FCond::Eq, FCond::Ne, FCond::Lt, FCond::Le, FCond::Gt, FCond::Ge];
+
+/// `ryvex_cast_t`.
+pub(crate) const CASTS: [CastOp; 10] = [
+    CastOp::Zext,
+    CastOp::Sext,
+    CastOp::Trunc,
+    CastOp::Bitcast,
+    CastOp::FToSI,
+    CastOp::FToUI,
+    CastOp::SIToF,
+    CastOp::UIToF,
+    CastOp::FExt,
+    CastOp::FTrunc,
+];
+
+/// `ryvex_sysop_t`.
+pub(crate) const SYSOPS: [SysOp; 2] = [SysOp::Write, SysOp::Exit];
+
+/// `ryvex_linkage_t`.
+pub(crate) const LINKAGES: [Linkage; 2] = [Linkage::Export, Linkage::Local];
+
+/// `ryvex_arch_t`.
+pub(crate) const ARCHS: [Arch; 4] = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Wasm32];
+
+/// `ryvex_opt_level_t`.
+pub(crate) const LEVELS: [Level; 3] = [Level::O0, Level::O1, Level::O2];
+
+/// The element `code` of a table.
+pub(crate) fn pick<T: Copy>(table: &[T], code: u32, what: &str) -> Res<T> {
+    match table.get(code as usize) {
+        Some(&x) => Ok(x),
+        None => invalid(format!("{code} is not a {what}")),
+    }
+}
+
+/// A type that is not `RYVEX_TYPE_VOID`.
+pub(crate) fn value_type(code: u32) -> Res<Type> {
+    match pick(&TYPES, code, "ryvex_type_t")? {
+        Some(t) => Ok(t),
+        None => invalid("RYVEX_TYPE_VOID is not allowed here"),
+    }
+}
+
+/// A type, or none for `RYVEX_TYPE_VOID`.
+pub(crate) fn maybe_type(code: u32) -> Res<Option<Type>> {
+    pick(&TYPES, code, "ryvex_type_t")
+}
+
+/// The code of a type, `RYVEX_TYPE_VOID` for none.
+pub(crate) fn type_code(t: Option<Type>) -> u32 {
+    TYPES.iter().position(|&x| x == t).unwrap_or(0) as u32
+}
+
+/// The code of an architecture.
+pub(crate) fn arch_code(a: Arch) -> u32 {
+    ARCHS.iter().position(|&x| x == a).unwrap_or(0) as u32
+}

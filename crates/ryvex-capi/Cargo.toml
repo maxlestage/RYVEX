@@ -1,0 +1,20 @@
+[package]
+name = "ryvex-capi"
+description = "The C API of RYVEX: libryvex_capi.so and libryvex_capi.a, with include/ryvex.h, for C and every language that calls C"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ryvex_capi"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+ryvex-sdk = { path = "../ryvex-sdk" }
+
+[lints]
+workspace = true

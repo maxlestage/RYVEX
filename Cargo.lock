@@ -15,6 +15,13 @@ name = "ryvex-cache"
 version = "0.6.0"
 
 [[package]]
+name = "ryvex-capi"
+version = "0.6.0"
+dependencies = [
+ "ryvex-sdk",
+]
+
+[[package]]
 name = "ryvex-cli"
 version = "0.6.0"
 dependencies = [
