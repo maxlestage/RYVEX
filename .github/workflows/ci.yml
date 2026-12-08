@@ -9,8 +9,7 @@
 # - clean: whatever happened, every cache is cleared: the Rust caches of the runner
 #   (cargo, rustup, target) and the caches GitHub Actions keeps for this repository.
 #
-# Heroku builds the site with RYFORGE (app.json); it is deployed by hand, once per
-# release, so a push never redeploys it on its own.
+# The site is published on GitHub Pages by pages.yml; Heroku is no longer deployed.
 
 name: CI
 

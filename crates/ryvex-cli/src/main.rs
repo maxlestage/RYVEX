@@ -47,7 +47,7 @@ Compiler:
   version
 
 RYVEX's own toolchain, on files of the IR (ryvex ir help):
-  ir check|print|run|jit|build FILE
+  ir check|print|opt|run|jit|build|bench FILE
   ir lsp              a language server for .ry-ir files
 
 Options of the Cargo commands:

@@ -7,11 +7,50 @@ Beyond LLVM. Built in Rust.</p>
 
 ---
 
-Ce dépôt contient **le site de présentation de RYVEX**, une infrastructure de
-compilation écrite entièrement en Rust, conçue pour devenir une alternative sérieuse à
-LLVM. Le site est écrit uniquement en **[Rythme](https://github.com/maxlestage/Rythme)**,
-servi par **[Facile](https://github.com/maxlestage/Facile)** et déployé sur Heroku par
-**[RYFORGE](https://github.com/maxlestage/RYFORGE)**.
+Ce dépôt contient **RYVEX**, une infrastructure de compilation écrite entièrement en
+Rust, conçue pour devenir une alternative sérieuse à LLVM, et **son site de
+présentation**. La chaîne d'outils est uniquement en Rust, sans aucune dépendance
+externe. Le site est écrit en **[Rythme](https://github.com/maxlestage/Rythme)**, servi
+par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pages :
+**https://maxlestage.github.io/RYVEX/**.
+
+## La chaîne d'outils
+
+| Crate | Rôle |
+| --- | --- |
+| `ryvex-ir` | la représentation intermédiaire SSA : constructeur, format texte (`.ry-ir`), vérificateur, interpréteur de référence |
+| `ryvex-opt` | l'optimiseur : `-O1` (simplify_cfg, mem2reg, fold, dce), `-O2` (+ sccp, gvn, licm, déroulage, inlining, globaldce) |
+| `ryvex-codegen` | ce que partagent les backends : allocation de registres, objets ELF, éditeur de liens statique, runtime (`memcpy`, ...) |
+| `ryvex-x64` | backend x86-64 (System V) |
+| `ryvex-a64` | backend AArch64 (AAPCS64) |
+| `ryvex-rv64` | backend RISC-V 64 (LP64D) |
+| `ryvex-wasm` | backend WebAssembly (wasm32, multi-valeurs) |
+| `ryvex-jit` | compile en mémoire et exécute aussitôt |
+| `ryvex-cache` | des targets et des caches qui s'autodétruisent |
+| `ryvex-cli` | la commande `ryvex` |
+
+```sh
+cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # l'interpréteur
+cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # le module en -O2
+cargo run -p ryvex-cli -- ir build crates/ryvex-ir/tests/sample.ry-ir --target aarch64
+cargo run -p ryvex-cli -- ir jit   crates/ryvex-ir/tests/sample.ry-ir
+cargo run -p ryvex-cli -- ir bench bench/loop.ry-ir                       # interpréteur, natif, JIT
+cargo run -p ryvex-cli -- build    # n'importe quel projet Cargo, dans un target détruit à la fin
+```
+
+Chaque backend est testé contre l'interpréteur : x86-64 en natif, AArch64 et RISC-V
+sous QEMU, WebAssembly dans Node. Chaque build de `ryvex` tourne dans un répertoire
+target qui s'autodétruit à la fin, et les téléchargements de Cargo sont supprimés
+ensuite.
+
+| Phase | État |
+| --- | --- |
+| 1. Fondations : IR, CLI, tests | faite |
+| 2. Premier compilateur : x86-64, exécutables natifs | faite |
+| 3. Optimiseur | faite |
+| 4. Multi-plateforme : ARM64, RISC-V, WebAssembly | faite |
+| 5. Écosystème : JIT, éditeur de liens, serveur de langage (faits) ; SDK, plugins, débogueur | en cours |
+| 6. Alternative à LLVM : backend rustc, benchmarks, distribution | en cours |
 
 ## Le site
 
@@ -39,7 +78,11 @@ icones.ry         les icônes SVG et le logo RYVEX
 client/           les îlots exécutés dans le navigateur (passes.ry, terminal.ry)
 tests/            les tests du site (facile test)
 public/           site.css, logo, favicon, image Open Graph, icônes de la PWA
-app.json          l'application Heroku : pile heroku-26, buildpack RYFORGE
+app.json          l'ancienne application Heroku (buildpack RYFORGE), plus déployée
+crates/           la chaîne d'outils RYVEX, en Rust (voir plus haut)
+bench/            des programmes pour `ryvex ir bench`
+scripts/pages.sh  la copie statique du site pour GitHub Pages
+.github/workflows/pages.yml   le site publié sur GitHub Pages
 .github/workflows/ci.yml   vérification, tests, fusion automatique dans master, nettoyage des caches
 ```
 
@@ -51,18 +94,20 @@ facile check .    # chaque route, page et îlot
 facile test .     # les tests, en mémoire
 ```
 
-## Déployer
+## Publier
 
-Heroku construit le site avec RYFORGE, qui installe la dernière version de Facile
-(vérifiée avec ses `SHA256SUMS`), lance `facile check` et démarre `web: facile serve`.
-La config var facultative `SITE_URL` donne l'adresse publique utilisée par les liens et
-le sitemap.
+À chaque push sur `master`, le workflow Pages installe la dernière version de Facile
+(vérifiée avec ses `SHA256SUMS`), sert le site, copie chaque page et chaque fichier avec
+`scripts/pages.sh` (adresses placées sous `/RYVEX/`), et publie la copie sur GitHub
+Pages. Les caches sont vidés ensuite.
 
 ## Intégration continue
 
-Chaque push est vérifié (`facile check`, `facile test`), puis fusionné automatiquement
-dans `master`. Ensuite, tous les caches sont effacés : les caches Rust du runner (cargo,
-rustup, `target`) et les caches GitHub Actions du dépôt.
+Chaque push est vérifié : le site (`facile check`, `facile test`) et la chaîne d'outils
+avec la dernière version stable de Rust (`cargo fmt --check`, `cargo clippy -D
+warnings`, `cargo test`), puis fusionné automatiquement dans `master`. Ensuite, tous
+les caches sont vidés : les caches Rust du runner (cargo, rustup, `target`) et les
+caches GitHub Actions du dépôt.
 
 ## Encore à décider
 
