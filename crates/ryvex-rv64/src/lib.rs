@@ -1,0 +1,196 @@
+//! The RISC-V 64 backend of RYVEX (RV64IMAFD, without compressed
+//! instructions): the LP64D calling convention, machine code written word by
+//! word, ELF objects and executables without any other tool.
+
+pub mod inst;
+pub mod lower;
+
+use inst::*;
+use ryvex_codegen::prepare::Prepared;
+use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
+use ryvex_ir::{Function, Linkage, Module};
+
+pub struct Rv64;
+
+/// What the allocator may use: values that live across calls go to s1 to
+/// s11 and fs0 to fs11; t5 and t6, ft10 and ft11 are kept for values in
+/// memory, t3 and t4 for pseudo-instructions and far addresses.
+struct Regs;
+
+const INT_REGS: [u8; 22] = [
+    T0,
+    T1,
+    T2,
+    A0,
+    A0 + 1,
+    A0 + 2,
+    A0 + 3,
+    A0 + 4,
+    A0 + 5,
+    A0 + 6,
+    A0 + 7,
+    S1,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+];
+
+const FLOAT_REGS: [u8; 30] = {
+    let mut r = [0u8; 30];
+    let mut i = 0;
+    while i < 30 {
+        r[i] = F0 + i as u8;
+        i += 1;
+    }
+    // ft0 to ft7, ft8, ft9, fa0 to fa7, then fs0 to fs11: the saved ones last.
+    [
+        r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[28], r[29], r[10], r[11], r[12], r[13], r[14], r[15], r[16],
+        r[17], r[8], r[9], r[18], r[19], r[20], r[21], r[22], r[23], r[24], r[25], r[26], r[27],
+    ]
+};
+
+impl RegInfo for Regs {
+    type Inst = Inst;
+
+    fn allocatable(&self, class: Class) -> &[u8] {
+        match class {
+            Class::Int => &INT_REGS,
+            Class::Float => &FLOAT_REGS,
+        }
+    }
+
+    fn scratch(&self, class: Class) -> [u8; 2] {
+        match class {
+            Class::Int => [T5, T6],
+            Class::Float => [F0 + 30, F0 + 31],
+        }
+    }
+
+    fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        let w = if class == Class::Float { Width::D } else { Width::X };
+        Inst::StoreFrame { w, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+
+    fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        let w = if class == Class::Float { Width::D } else { Width::X };
+        Inst::LoadFrame { w, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+}
+
+/// Compiles one function.
+pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    let prepared = Prepared::new(f);
+    let mut lowered = lower::lower(&prepared);
+    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    // The frame, below s0 (the stack pointer at the entry): ra, the caller's
+    // s0, saved registers, slots, spills; the outgoing arguments at the bottom.
+    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    let mut off = -16 - 8 * saved.len() as i32;
+    let mut slot_offsets = vec![];
+    for &(size, align) in &lowered.slots {
+        off -= size as i32;
+        off &= !(align.clamp(1, 16) as i32 - 1);
+        slot_offsets.push(off);
+    }
+    off &= !7;
+    let spill_base = off;
+    off -= 8 * alloc.spill_slots as i32;
+    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size };
+
+    // Written again with longer jumps while some do not reach.
+    let mut forms = vec![];
+    loop {
+        let mut asm = Asm::new(lowered.code.blocks.len(), forms);
+        // Prologue.
+        asm.addi(SP, SP, -16);
+        asm.store_w(Width::X, RA, SP, 8);
+        asm.store_w(Width::X, S0, SP, 0);
+        asm.addi(S0, SP, 16);
+        asm.sub_sp(frame.size as i64 - 16);
+        for (i, &r) in frame.saved.iter().enumerate() {
+            let w = if r >= F0 { Width::D } else { Width::X };
+            asm.store_w(w, r, S0, Frame::saved_offset(i));
+        }
+        for (bi, block) in lowered.code.blocks.iter().enumerate() {
+            asm.block_at[bi] = asm.code.len();
+            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            for inst in &block.insts {
+                asm.emit(inst, &frame, next);
+            }
+        }
+        match asm.finish() {
+            Ok(()) => {
+                return Ok(CompiledFunction {
+                    name: f.name.clone(),
+                    linkage: f.linkage,
+                    code: asm.code,
+                    relocs: asm.relocs,
+                    align: 4,
+                });
+            }
+            Err(longer) => forms = longer,
+        }
+    }
+}
+
+impl Backend for Rv64 {
+    fn arch(&self) -> Arch {
+        Arch::Riscv64
+    }
+
+    fn compile(&self, module: &Module) -> Result<Object> {
+        let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
+        Ok(Object { arch: Arch::Riscv64, functions, data: module.data.clone() })
+    }
+}
+
+/// The entry of an executable: calls `main(argc, argv)`, then exits with
+/// what it returned.
+pub fn start(main_returns: bool) -> CompiledFunction {
+    let mut asm = Asm::new(0, vec![]);
+    asm.load_w(Width::X, A0, SP, 0); // ld a0, 0(sp): argc
+    asm.addi(A1, SP, 8); // argv
+    asm.word(enc_i(0x13, SP, 7, SP, -16)); // andi sp, sp, -16
+    asm.addi(S0, ZERO, 0); // no caller frame
+    let call_at = asm.code.len() as u32;
+    asm.word(enc_u(0x17, RA, 0)); // auipc ra, 0
+    asm.word(enc_i(0x67, RA, 0, RA, 0)); // jalr ra, 0(ra)
+    if !main_returns {
+        asm.addi(A0, ZERO, 0);
+    }
+    asm.addi(A7, ZERO, 94); // exit_group
+    asm.word(ECALL);
+    asm.word(UNIMP);
+    CompiledFunction {
+        name: "_start".into(),
+        linkage: Linkage::Export,
+        code: asm.code,
+        relocs: vec![ryvex_codegen::CodeReloc {
+            offset: call_at,
+            kind: ryvex_codegen::RelocKind::RvCall,
+            symbol: "main".into(),
+            addend: 0,
+        }],
+        align: 4,
+    }
+}
+
+/// Compiles a module that defines `main` into a static Linux executable.
+pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
+    let mut module = module.clone();
+    ryvex_codegen::runtime::link_into(&mut module)?;
+    let main = module.function("main").ok_or_else(|| ryvex_codegen::Error("no main function".into()))?;
+    let returns = main.ret.is_some();
+    let mut obj = Rv64.compile(&module)?;
+    obj.functions.insert(0, start(returns));
+    ryvex_codegen::elf::link_executable(&[obj], "_start")
+}

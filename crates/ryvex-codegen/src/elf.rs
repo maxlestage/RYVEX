@@ -308,13 +308,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                 rela(&mut rela_text, at, r.kind, &pcrel_labels[&(i, r.addend as u32)], 0)?;
                 continue;
             }
+            // No R_RISCV_RELAX: the branches inside a function are resolved
+            // without relocations, so the linker must not move code.
             rela(&mut rela_text, at, r.kind, &r.symbol, r.addend)?;
-            if arch == Arch::Riscv64 && matches!(r.kind, RelocKind::RvCall | RelocKind::RvPcrelHi20) {
-                // R_RISCV_RELAX: the linker may shorten the pair.
-                rela_text.extend_from_slice(&at.to_le_bytes());
-                rela_text.extend_from_slice(&51u64.to_le_bytes());
-                rela_text.extend_from_slice(&0i64.to_le_bytes());
-            }
         }
     }
     let mut rela_ro = vec![];
