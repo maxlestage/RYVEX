@@ -53,10 +53,10 @@ RYVEX and LLVM are the same.
 | words (`HashMap`, strings) | LLVM -O0 | 162 | 898 | |
 | | RYVEX -O0 | 219 | 4 310 | |
 | | LLVM -O2 | 311 | 119 | |
-| | RYVEX -O2 | 237 | 476 | 4.0× |
+| | RYVEX -O2 | 219 | 411 | 3.5× |
 
 Where RYVEX stands today: it compiles faster than LLVM at -O2 (up to 30 %),
-and its code at -O2 runs 1.4 to 4 times slower than LLVM's (2 to 6 times
+and its code at -O2 runs 1.4 to 3.5 times slower than LLVM's (2 to 6 times
 before scalar replacement of aggregates, the inlining of small `memcpy`, of
 functions with several results and the folding of read-only constants). The
 gap comes from what the optimizer does not do yet: no alias analysis (loads

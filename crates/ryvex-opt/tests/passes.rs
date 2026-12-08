@@ -913,6 +913,51 @@ b0:
     check_same(&m, &o);
 }
 
+// --- gvn: memory ---
+
+#[test]
+fn gvn_reads_parts_of_stores_and_keeps_local_slots_across_writes() {
+    let m = apply(
+        "fn @ext(ptr) {
+b0:
+  v0:ptr = param 0
+  v1:i64 = iconst 5
+  store v1, v0
+  ret
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:ptr = slot 8, 8
+  v2:ptr = slot 8, 8
+  v3:i64 = iconst 1234605616436508552
+  store v3, v0
+  v4:i64 = iconst 72623859790382856
+  store v4, v0+8
+  store v3, v2
+  call @ext(v2)
+  store v4, v1
+  v5:i8 = load v0+1
+  v6:i16 = load v0+10
+  v7:i32 = load v0+4
+  v8:i64 = load v1
+  v9:i64 = zext v5
+  v10:i64 = zext v6
+  v11:i64 = zext v7
+  v12:i64 = add v9, v10
+  v13:i64 = add v12, v11
+  v14:i64 = add v13, v8
+  v15:i64 = load v2
+  v16:i64 = add v14, v15
+  ret v16
+}",
+        gvn::run,
+    );
+    let f = main_of(&m);
+    // Only the slot passed to @ext is read again.
+    assert_eq!(count(f, |i| matches!(i, Inst::Load(..))), 1, "{f}");
+}
+
 // --- constload ---
 
 #[test]

@@ -8,8 +8,13 @@
 //! Phis of a block with the same incoming values are merged too.
 //!
 //! Loads are handled within a block only: a load from the same address,
-//! offset and type as an earlier load or store of the block, with no store,
-//! call or system request in between, reads what that one read or wrote.
+//! offset and type as an earlier load or store of the block, with nothing in
+//! between that may write those bytes, reads what that one read or wrote. A
+//! narrower integer load inside the bytes of an earlier integer access reads
+//! a part of its value (`trunc (lshr x, 8 * k)`). A store or a call writes
+//! nothing in a local slot it does not name: a slot whose address is only
+//! ever the address of loads and stores cannot be reached another way, and
+//! two different slots never overlap.
 
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
@@ -67,8 +72,71 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
     })
 }
 
+/// Slots whose address is only used as the address of loads and stores:
+/// nothing else in the function, and no callee, can reach their bytes.
+fn local_slots(f: &Function) -> Vec<bool> {
+    let mut local = vec![false; f.insts.len()];
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        local[v.index()] = matches!(f.inst(v), Inst::Slot { .. });
+    }
+    for b in &f.blocks {
+        for &v in &b.insts {
+            match *f.inst(v) {
+                Inst::Load(_, _) => {}
+                // The value stored escapes; the address does not.
+                Inst::Store(x, _, _) => local[x.index()] = false,
+                ref inst => inst.for_each_arg(|a| local[a.index()] = false),
+            }
+        }
+        let mut term = b.term.clone();
+        term.map_arg(|a| local[a.index()] = false);
+    }
+    local
+}
+
+/// An access of memory known in a block: its address, offset and type.
+type Access = (Value, i32, Type);
+
+/// Whether two accesses may touch the same bytes.
+fn may_overlap(f: &Function, local: &[bool], x: Access, y: Access) -> bool {
+    let (a, ao, at) = x;
+    let (b, bo, bt) = y;
+    if a == b {
+        let (ae, be) = (ao as i64 + at.bytes() as i64, bo as i64 + bt.bytes() as i64);
+        return (ao as i64) < be && (bo as i64) < ae;
+    }
+    let is_slot = |v: Value| matches!(f.inst(v), Inst::Slot { .. });
+    let is_local = |v: Value| local.get(v.index()).copied().unwrap_or(false);
+    !(is_local(a) || is_local(b) || is_slot(a) && is_slot(b))
+}
+
+/// The part of `x` (an integer of `xt`) that a load of `ty` at `delta` bytes
+/// from its start reads, as new instructions placed in `b` at `at`; `None`
+/// when it is not a plain part.
+fn part_of(f: &mut Function, b: Block, at: usize, x: Value, xt: Type, delta: i32, ty: Type) -> Option<Value> {
+    if !xt.is_int() || !ty.is_int() || delta < 0 || delta as u32 + ty.bytes() > xt.bytes() {
+        return None;
+    }
+    let mut at = at;
+    let mut v = x;
+    if delta > 0 {
+        let k = f.add_inst(Inst::Iconst(8 * delta as u64), Some(xt));
+        let shifted = f.add_inst(Inst::Bin(BinOp::LShr, x, k), Some(xt));
+        f.block_mut(b).insts.splice(at..at, [k, shifted]);
+        at += 2;
+        v = shifted;
+    }
+    if ty != xt {
+        let t = f.add_inst(Inst::Cast(CastOp::Trunc, v), Some(ty));
+        f.block_mut(b).insts.insert(at, t);
+        v = t;
+    }
+    Some(v)
+}
+
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
+    let local = local_slots(f);
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
     let mut repl = Replacements::new(f);
@@ -93,9 +161,11 @@ pub fn run(f: &mut Function) -> bool {
         };
         stack.push(Step::Leave(added.len()));
         // Memory known in this block: (address, offset, type) -> value.
-        let mut memory: HashMap<(Value, i32, Type), Value> = HashMap::new();
-        for i in 0..f.block(b).insts.len() {
+        let mut memory: HashMap<Access, Value> = HashMap::new();
+        let mut i = 0;
+        while i < f.block(b).insts.len() {
             let v = f.block(b).insts[i];
+            i += 1;
             repl.rewrite_inst(f, v);
             match *f.inst(v) {
                 Inst::Copy(a) => {
@@ -105,24 +175,43 @@ pub fn run(f: &mut Function) -> bool {
                 }
                 Inst::Load(a, o) => {
                     let ty = f.value_type(v);
-                    match memory.get(&(a, o, ty)) {
-                        Some(&x) => {
-                            repl.set(v, x);
-                            dead[v.index()] = true;
-                        }
-                        None => {
-                            memory.insert((a, o, ty), v);
-                        }
+                    if let Some(&x) = memory.get(&(a, o, ty)) {
+                        repl.set(v, x);
+                        dead[v.index()] = true;
+                        continue;
                     }
+                    // A part of a wider value known at the same address.
+                    let wider = memory
+                        .iter()
+                        .filter(|((xa, xo, xt), _)| {
+                            *xa == a
+                                && *xo <= o
+                                && xt.bytes() > ty.bytes()
+                                && o as i64 + ty.bytes() as i64 <= *xo as i64 + xt.bytes() as i64
+                        })
+                        .map(|(&(_, xo, xt), &x)| (xo, xt, x))
+                        .min_by_key(|&(xo, xt, x)| (xt.bytes(), xo, x));
+                    if let Some((xo, xt, x)) = wider
+                        && let Some(part) = part_of(f, b, i - 1, x, xt, o - xo, ty)
+                    {
+                        // The new instructions are before the load.
+                        let pos = f.block(b).insts.iter().position(|&y| y == v).expect("the load is placed");
+                        i = pos + 1;
+                        repl.set(v, part);
+                        dead[v.index()] = true;
+                        continue;
+                    }
+                    memory.insert((a, o, ty), v);
                     continue;
                 }
                 Inst::Store(x, a, o) => {
-                    memory.clear();
-                    memory.insert((a, o, f.value_type(x)), x);
+                    let access = (a, o, f.value_type(x));
+                    memory.retain(|&k, _| !may_overlap(f, &local, k, access));
+                    memory.insert(access, x);
                     continue;
                 }
                 Inst::Call(..) | Inst::CallInd(..) | Inst::Sys(..) => {
-                    memory.clear();
+                    memory.retain(|&(a, _, _), _| local.get(a.index()).copied().unwrap_or(false));
                     continue;
                 }
                 _ => {}
