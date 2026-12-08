@@ -5,7 +5,8 @@
 #   QEMU runs the programs of the other architectures and wine those of Windows;
 # - rustc-backend: rustc_codegen_ryvex on the nightly it is pinned to (rustfmt,
 #   clippy), then the 21 Rust programs of its tests built with RYVEX and with LLVM
-#   at -C opt-level=0 and 2, their outputs compared; the target destroyed after;
+#   at -C opt-level=0 and 2, their outputs compared, for x86-64 and, under QEMU,
+#   AArch64 and RISC-V; the target destroyed after;
 # - check: installs the latest Facile (its archive verified against SHA256SUMS), then
 #   `facile check` (every route, page and island) and `facile test`;
 # - merge: when the check is green, the branch is merged into master (except master
@@ -97,18 +98,27 @@ jobs:
           toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' rustc_codegen_ryvex/rust-toolchain.toml)
           rustup toolchain install "$toolchain" --profile minimal --no-self-update \
             -c rustc-dev -c rust-src -c llvm-tools -c rustfmt -c clippy
+          rustup "+$toolchain" target add aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl
           rustc "+$toolchain" --version
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user
       - name: fmt, clippy, build
         working-directory: rustc_codegen_ryvex
         run: |
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo build --release --locked
-      - name: 21 programs, RYVEX against LLVM (-C opt-level=0 and 2)
+      - name: 21 programs and the calling conventions, RYVEX against LLVM (-C opt-level=0 and 2)
         run: |
           export RYVEX_BACKEND="$CARGO_TARGET_DIR/release/librustc_codegen_ryvex.so"
-          RYVEX_OPT_LEVEL=0 rustc_codegen_ryvex/tests/run.sh
-          RYVEX_OPT_LEVEL=2 rustc_codegen_ryvex/tests/run.sh
+          # The host, then AArch64 and RISC-V under QEMU.
+          for target in "" aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl; do
+            for level in 0 2; do
+              echo "== ${target:-host}, -C opt-level=$level"
+              RYVEX_TARGET=$target RYVEX_OPT_LEVEL=$level rustc_codegen_ryvex/tests/run.sh
+              RYVEX_TARGET=$target RYVEX_OPT_LEVEL=$level rustc_codegen_ryvex/tests/abi.sh
+            done
+          done
       - name: Destroy the target
         if: always()
         run: rm -rf "$CARGO_TARGET_DIR"

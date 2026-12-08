@@ -34,7 +34,7 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | `ryvex-llvm` | importe la LLVM IR textuelle (`.ll`) de clang, clang++, rustc ou de tout front-end LLVM, pour x86-64, AArch64 et RISC-V : `ryvex ir build fichier.ll` |
 | `ryvex-wasm-import` | compile à l'avance les modules WebAssembly (`.wasm`) en passant par l'IR de RYVEX, avec les pièges et contrôles de bornes de wasm et les appels WASI d'une commande : `ryvex ir build prog.wasm` |
 | `ryvex-c` | le front-end C17 propre à RYVEX (préprocesseur, analyseur, types, conventions d'appel C de x86-64, AArch64 et RISC-V), qui lit les en-têtes glibc du système : `ryvex cc fichier.c` |
-| `rustc_codegen_ryvex` | un backend pour rustc : Rust compilé par RYVEX au lieu de LLVM (nightly, x86-64 ; voir son [README](rustc_codegen_ryvex/README.md)) |
+| `rustc_codegen_ryvex` | un backend pour rustc : Rust compilé par RYVEX au lieu de LLVM (nightly ; x86-64, ainsi qu'AArch64 et RISC-V avec musl, exécutés sous QEMU ; voir son [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | des targets et des caches qui s'autodétruisent |
 | `ryvex-cli` | la commande `ryvex` |
 
