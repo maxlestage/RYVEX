@@ -1,0 +1,15 @@
+[package]
+name = "ryvex-opt"
+description = "The RYVEX optimizer: SSA passes on the RYVEX IR"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+
+[lints]
+workspace = true

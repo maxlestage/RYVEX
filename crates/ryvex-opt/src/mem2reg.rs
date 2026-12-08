@@ -1,0 +1,245 @@
+//! Promotion of frame slots to SSA values.
+//!
+//! A slot is promoted when its address is only ever the address operand of
+//! loads and stores at offset 0, all of one type whose size is the size of the
+//! slot: the slot then holds one value at a time, and nothing else can see it.
+//! Phis are placed on the iterated dominance frontiers of the blocks that write
+//! the slot, then a walk of the dominator tree renames: each load reads the
+//! value last written on the way down. The slot instruction itself writes
+//! zero, as the interpreter fills a slot with zeros each time it is executed.
+//!
+//! Slots that are only ever written are removed with their stores.
+
+use crate::util::{ConstPool, Replacements, phi_count, remove_marked};
+use ryvex_ir::analysis::{Cfg, DomTree};
+use ryvex_ir::{Block, Function, Inst, Type, Value};
+
+/// A slot to promote.
+struct Candidate {
+    /// The type the slot is read and written with.
+    ty: Type,
+}
+
+/// The slots that can be promoted, and for each value the index of the
+/// candidate it is the slot of.
+fn candidates(f: &Function, cfg: &Cfg) -> (Vec<Candidate>, Vec<Option<usize>>) {
+    let n = f.insts.len();
+    // For each slot: the type it is accessed with, and whether it is fine.
+    let mut ty: Vec<Option<Type>> = vec![None; n];
+    let mut ok = vec![false; n];
+    for &b in &cfg.rpo {
+        for &v in &f.block(b).insts {
+            if let Inst::Slot { .. } = f.inst(v) {
+                ok[v.index()] = true;
+            }
+        }
+    }
+    let mut bad = vec![false; n];
+    let mut access = |slot: Value, t: Option<Type>, bad: &mut Vec<bool>| match (ty[slot.index()], t) {
+        (_, None) => bad[slot.index()] = true,
+        (None, Some(t)) => ty[slot.index()] = Some(t),
+        (Some(old), Some(t)) if old != t => bad[slot.index()] = true,
+        _ => {}
+    };
+    for b in f.block_ids() {
+        let reachable = cfg.reachable(b);
+        for &v in &f.block(b).insts {
+            match f.inst(v) {
+                Inst::Load(a, 0) if reachable => access(*a, f.ty(v), &mut bad),
+                Inst::Store(x, a, 0) if reachable && x != a => {
+                    access(*a, f.ty(*x), &mut bad);
+                    bad[x.index()] = true;
+                }
+                inst => inst.for_each_arg(|a| bad[a.index()] = true),
+            }
+        }
+        if let Some(a) = f.block(b).term.arg() {
+            bad[a.index()] = true;
+        }
+    }
+    let mut out = vec![];
+    let mut index = vec![None; n];
+    for i in 0..n {
+        if !ok[i] || bad[i] {
+            continue;
+        }
+        let Inst::Slot { size, .. } = f.insts[i].inst else { unreachable!() };
+        // A slot never read nor written has no type: it is left to `dce`.
+        let Some(t) = ty[i] else { continue };
+        if t.bytes() != size {
+            continue;
+        }
+        index[i] = Some(out.len());
+        out.push(Candidate { ty: t });
+    }
+    (out, index)
+}
+
+/// Removes the slots that are only written (their address only ever the
+/// address operand of stores), with their stores: nothing can read them.
+fn remove_write_only(f: &mut Function) -> bool {
+    let n = f.insts.len();
+    let mut slot = vec![false; n];
+    let mut other_use = vec![false; n];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            match f.inst(v) {
+                Inst::Slot { .. } => slot[v.index()] = true,
+                Inst::Store(x, _, _) => other_use[x.index()] = true,
+                inst => inst.for_each_arg(|a| other_use[a.index()] = true),
+            }
+        }
+        if let Some(a) = b.term.arg() {
+            other_use[a.index()] = true;
+        }
+    }
+    let mut dead = vec![false; n];
+    let mut any = false;
+    for b in &f.blocks {
+        for &v in &b.insts {
+            match f.inst(v) {
+                Inst::Slot { .. } if !other_use[v.index()] => dead[v.index()] = true,
+                Inst::Store(_, a, _) if slot[a.index()] && !other_use[a.index()] => dead[v.index()] = true,
+                _ => continue,
+            }
+            any = true;
+        }
+    }
+    any && remove_marked(f, &dead)
+}
+
+/// The dominance frontier of each block.
+fn frontiers(cfg: &Cfg, dom: &DomTree) -> Vec<Vec<Block>> {
+    let mut df = vec![vec![]; cfg.succs.len()];
+    for &b in &cfg.rpo {
+        let preds = cfg.live_preds(b);
+        if preds.len() < 2 {
+            continue;
+        }
+        let idom = dom.idom[b.index()].expect("reachable");
+        for p in preds {
+            let mut runner = p;
+            while runner != idom {
+                if !df[runner.index()].contains(&b) {
+                    df[runner.index()].push(b);
+                }
+                runner = dom.idom[runner.index()].expect("reachable");
+            }
+        }
+    }
+    df
+}
+
+/// Runs the pass. Returns whether the function changed.
+pub fn run(f: &mut Function) -> bool {
+    let removed = remove_write_only(f);
+    let cfg = Cfg::new(f);
+    let (cands, index) = candidates(f, &cfg);
+    if cands.is_empty() {
+        return removed;
+    }
+    let dom = DomTree::new(&cfg);
+    let df = frontiers(&cfg, &dom);
+    let mut pool = ConstPool::default();
+    let zeros: Vec<Value> = cands.iter().map(|c| pool.get(f, c.ty, 0).expect("zero is not NaN")).collect();
+
+    // Where each slot is written: its own block (the zeros) and the stores.
+    let mut def_blocks: Vec<Vec<Block>> = vec![vec![]; cands.len()];
+    for &b in &cfg.rpo {
+        for &v in &f.block(b).insts {
+            let k = match f.inst(v) {
+                Inst::Slot { .. } => index[v.index()],
+                Inst::Store(_, a, _) => index[a.index()],
+                _ => None,
+            };
+            if let Some(k) = k
+                && def_blocks[k].last() != Some(&b)
+            {
+                def_blocks[k].push(b);
+            }
+        }
+    }
+    // Phis on the iterated dominance frontiers: (block, candidate, phi).
+    let mut new_phis: Vec<Vec<(usize, Value)>> = vec![vec![]; f.blocks.len()];
+    for (k, c) in cands.iter().enumerate() {
+        let mut has_phi = vec![false; f.blocks.len()];
+        let mut work = def_blocks[k].clone();
+        while let Some(b) = work.pop() {
+            for &d in &df[b.index()] {
+                if !has_phi[d.index()] {
+                    has_phi[d.index()] = true;
+                    let phi = f.add_inst(Inst::Phi(vec![]), Some(c.ty));
+                    new_phis[d.index()].push((k, phi));
+                    work.push(d);
+                }
+            }
+        }
+    }
+
+    // Renaming, down the dominator tree.
+    let mut repl = Replacements::new(f);
+    let mut dead = vec![false; f.insts.len()];
+    let mut current: Vec<Value> = zeros.clone();
+    /// A step of the walk: entering a block, or leaving one and restoring the
+    /// values current before it.
+    enum Step {
+        Enter(Block),
+        Leave(Vec<Value>),
+    }
+    let mut stack = vec![Step::Enter(f.entry())];
+    while let Some(step) = stack.pop() {
+        let b = match step {
+            Step::Leave(saved) => {
+                current = saved;
+                continue;
+            }
+            Step::Enter(b) => b,
+        };
+        stack.push(Step::Leave(current.clone()));
+        for &(k, phi) in &new_phis[b.index()] {
+            current[k] = phi;
+        }
+        for i in 0..f.block(b).insts.len() {
+            let v = f.block(b).insts[i];
+            match *f.inst(v) {
+                Inst::Slot { .. } if let Some(k) = index[v.index()] => {
+                    current[k] = zeros[k];
+                    dead[v.index()] = true;
+                }
+                Inst::Load(a, _) if let Some(k) = index[a.index()] => {
+                    repl.set(v, current[k]);
+                    dead[v.index()] = true;
+                }
+                Inst::Store(x, a, _) if let Some(k) = index[a.index()] => {
+                    current[k] = repl.resolve(x);
+                    dead[v.index()] = true;
+                }
+                _ => {}
+            }
+        }
+        for s in crate::util::unique_succs(f, b) {
+            for &(k, phi) in &new_phis[s.index()] {
+                if let Inst::Phi(incoming) = f.inst_mut(phi) {
+                    incoming.push((b, current[k]));
+                }
+            }
+        }
+        for &c in dom.children[b.index()].iter().rev() {
+            stack.push(Step::Enter(c));
+        }
+    }
+    // Place the phis, then rewrite the uses of the loads.
+    for b in f.block_ids() {
+        if new_phis[b.index()].is_empty() {
+            continue;
+        }
+        let at = phi_count(f, b);
+        let phis: Vec<Value> = new_phis[b.index()].iter().map(|x| x.1).collect();
+        f.block_mut(b).insts.splice(at..at, phis);
+    }
+    dead.resize(f.insts.len(), false);
+    repl.apply(f);
+    remove_marked(f, &dead);
+    pool.finish(f);
+    true
+}

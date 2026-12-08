@@ -1,0 +1,52 @@
+//! Dead code elimination.
+//!
+//! A mark-and-sweep over the reachable blocks: the roots are instructions
+//! that do more than compute a value (stores, calls, system requests), the
+//! divisions that may stop the program, parameters, and the operands of
+//! terminators; everything a live instruction reads is live. Whatever else is
+//! placed in a reachable block is removed, unused loads and slots included,
+//! and so are cycles of phis that only feed each other.
+
+use crate::util::{division_may_trap, remove_marked};
+use ryvex_ir::analysis::Cfg;
+use ryvex_ir::{Function, Inst, Value};
+
+/// Whether an instruction must stay even when its result is unused.
+pub(crate) fn is_root(f: &Function, inst: &Inst) -> bool {
+    inst.has_side_effects() || matches!(inst, Inst::Param(_)) || division_may_trap(f, inst)
+}
+
+/// Runs the pass. Returns whether the function changed.
+pub fn run(f: &mut Function) -> bool {
+    let cfg = Cfg::new(f);
+    let mut live = vec![false; f.insts.len()];
+    let mut work: Vec<Value> = vec![];
+    let mark = |v: Value, live: &mut Vec<bool>, work: &mut Vec<Value>| {
+        if !live[v.index()] {
+            live[v.index()] = true;
+            work.push(v);
+        }
+    };
+    // Unreachable blocks are left alone; what they read stays.
+    for b in f.block_ids() {
+        let reachable = cfg.reachable(b);
+        for &v in &f.block(b).insts {
+            if !reachable || is_root(f, f.inst(v)) {
+                mark(v, &mut live, &mut work);
+            }
+        }
+        if let Some(a) = f.block(b).term.arg() {
+            mark(a, &mut live, &mut work);
+        }
+    }
+    while let Some(v) = work.pop() {
+        f.inst(v).for_each_arg(|a| mark(a, &mut live, &mut work));
+    }
+    let mut dead = vec![false; f.insts.len()];
+    for &b in &cfg.rpo {
+        for &v in &f.block(b).insts {
+            dead[v.index()] = !live[v.index()];
+        }
+    }
+    remove_marked(f, &dead)
+}

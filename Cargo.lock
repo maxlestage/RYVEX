@@ -3,6 +3,14 @@
 version = 4
 
 [[package]]
+name = "ryvex-a64"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+]
+
+[[package]]
 name = "ryvex-cache"
 version = "0.6.0"
 
@@ -10,10 +18,14 @@ version = "0.6.0"
 name = "ryvex-cli"
 version = "0.6.0"
 dependencies = [
+ "ryvex-a64",
  "ryvex-cache",
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-jit",
+ "ryvex-opt",
+ "ryvex-rv64",
+ "ryvex-wasm",
  "ryvex-x64",
 ]
 
@@ -35,6 +47,29 @@ dependencies = [
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-x64",
+]
+
+[[package]]
+name = "ryvex-opt"
+version = "0.6.0"
+dependencies = [
+ "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-rv64"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-wasm"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
 ]
 
 [[package]]

@@ -1,0 +1,1082 @@
+//! Each pass on small hand-written functions: the result must be well formed,
+//! have the expected shape, and behave as the original.
+
+use ryvex_ir::*;
+use ryvex_opt::*;
+
+const FUEL: u64 = 1_000_000;
+
+/// Parses a module, applies `pass` to each function, checks the result and
+/// that `main` (if any) does the same. Gives the module after the pass.
+fn apply(text: &str, pass: fn(&mut Function) -> bool) -> Module {
+    let before = parse::module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    verify::module(&before).unwrap_or_else(|e| panic!("the test is broken: {e}\n{before}"));
+    let mut after = before.clone();
+    for f in &mut after.functions {
+        pass(f);
+    }
+    check_same(&before, &after);
+    after
+}
+
+/// Checks that `after` is well formed and runs `main` as `before` does.
+fn check_same(before: &Module, after: &Module) {
+    verify::module(after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
+    if before.function("main").is_some() {
+        let a = interp::run(before, "main", &[], FUEL).expect("the original runs");
+        let b = interp::run(after, "main", &[], FUEL).unwrap_or_else(|e| panic!("{e}\n{after}"));
+        assert_eq!((a.code, a.stdout, a.stderr), (b.code, b.stdout, b.stderr), "different behavior\n{after}");
+    }
+}
+
+/// The text of the function `name` of a module.
+fn text_of(m: &Module, name: &str) -> String {
+    m.function(name).unwrap().to_string()
+}
+
+/// The number of placed instructions for which `pred` holds.
+fn count(f: &Function, pred: impl Fn(&Inst) -> bool) -> usize {
+    f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| pred(f.inst(v))).count()
+}
+
+fn main_of(m: &Module) -> &Function {
+    m.function("main").unwrap()
+}
+
+// --- simplify_cfg ---
+
+#[test]
+fn simplify_cfg_folds_constant_branches_and_removes_dead_blocks() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i8 = iconst 0
+  v1:i64 = iconst 5
+  br v0, b1, b2
+b1:
+  v2:i64 = iconst 9
+  jump b3
+b2:
+  jump b3
+b3:
+  v3:i64 = phi [b1: v2], [b2: v1]
+  ret v3
+}",
+        simplify_cfg::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(f.blocks.len(), 1, "{f}");
+    assert_eq!(f.block(Block(0)).term, Term::Ret(Some(Value(1))));
+}
+
+#[test]
+fn simplify_cfg_switch_and_same_targets() {
+    let m = apply(
+        "export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 7
+  switch v0, [0: b1, 7: b2], b3
+b1:
+  v1:i32 = iconst -1
+  ret v1
+b2:
+  v4:i8 = iconst 1
+  br v4, b4, b4
+b3:
+  ret v0
+b4:
+  v2:i32 = iconst 70
+  ret v2
+}",
+        simplify_cfg::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(f.blocks.len(), 1, "{f}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 70);
+}
+
+#[test]
+fn simplify_cfg_skips_forwarding_blocks_and_keeps_phis_right() {
+    let m = apply(
+        "fn @pick(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 2
+  v3:i8 = icmp slt v0, v1
+  br v3, b1, b2
+b1:
+  jump b3
+b2:
+  jump b3
+b3:
+  v4:i64 = phi [b1: v1], [b2: v2]
+  ret v4
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = call @pick(v0)
+  v2:i64 = iconst 5
+  v3:i64 = call @pick(v2)
+  v4:i64 = mul v3, v2
+  v5:i64 = add v1, v4
+  ret v5
+}",
+        simplify_cfg::run,
+    );
+    let f = m.function("pick").unwrap();
+    // One forwarder goes; skipping the other too would give the phi two
+    // values from b0, so it stays.
+    assert_eq!(f.blocks.len(), 3, "{f}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 11);
+}
+
+#[test]
+fn simplify_cfg_merges_chains_and_removes_trivial_phis() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 3
+  jump b1
+b1:
+  v1:i64 = phi [b0: v0]
+  v2:i64 = add v1, v1
+  jump b2
+b2:
+  v3:i64 = phi [b1: v2]
+  ret v3
+}",
+        simplify_cfg::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(f.blocks.len(), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Phi(_))), 0);
+}
+
+#[test]
+fn simplify_cfg_keeps_the_entry_without_predecessors() {
+    // b1 loops on itself: it must not be merged into the entry.
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 10
+  jump b1
+b1:
+  v3:i64 = phi [b0: v0], [b1: v4]
+  v4:i64 = add v3, v1
+  v5:i8 = icmp slt v4, v2
+  br v5, b1, b2
+b2:
+  ret v4
+}",
+        simplify_cfg::run,
+    );
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 10);
+}
+
+// --- fold ---
+
+fn folded(body: &str, ret: &str) -> Module {
+    apply(&format!("export fn @main() -> {ret} {{\nb0:\n{body}\n}}"), fold::run)
+}
+
+#[test]
+fn fold_computes_constants() {
+    let m = folded(
+        "  v0:i32 = iconst 7
+  v1:i32 = iconst -3
+  v2:i32 = mul v0, v1
+  v3:i32 = sdiv v2, v1
+  v4:i32 = shl v3, v0
+  v5:i8 = icmp slt v1, v0
+  v6:i32 = zext v5
+  v7:i32 = add v4, v6
+  ret v7",
+        "i32",
+    );
+    let f = main_of(&m);
+    let Term::Ret(Some(r)) = f.block(Block(0)).term else { panic!() };
+    assert_eq!(f.inst(r), &Inst::Iconst(7 * 128 + 1), "{f}");
+}
+
+#[test]
+fn fold_never_folds_a_trapping_division() {
+    for (a, b, op) in [("5", "0", "udiv"), ("-128", "-1", "sdiv"), ("-128", "-1", "srem"), ("3", "0", "urem")] {
+        let text = format!(
+            "export fn @f() -> i8 {{\nb0:\n  v0:i8 = iconst {a}\n  v1:i8 = iconst {b}\n  v2:i8 = {op} v0, v1\n  ret v2\n}}"
+        );
+        let m = apply(&text, fold::run);
+        let f = m.function("f").unwrap();
+        assert_eq!(count(f, |i| matches!(i, Inst::Bin(..))), 1, "{f}");
+        let mut m2 = m.clone();
+        dce::run(&mut m2.functions[0]);
+        assert_eq!(count(&m2.functions[0], |i| matches!(i, Inst::Bin(..))), 1, "dce removed a trap");
+    }
+}
+
+#[test]
+fn fold_identities() {
+    let m = apply(
+        "export fn @f(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = add v0, v2
+  v5:i64 = mul v4, v3
+  v6:i64 = xor v1, v1
+  v7:i64 = or v5, v6
+  v8:i64 = sub v7, v7
+  v9:i64 = add v5, v8
+  v10:i64 = iconst 64
+  v11:i64 = shl v9, v10
+  v12:i64 = neg v11
+  v13:i64 = neg v12
+  v14:i8 = icmp eq v13, v13
+  v15:i64 = select v14, v13, v1
+  v16:i64 = copy v15
+  ret v16
+}",
+        fold::run,
+    );
+    let f = m.function("f").unwrap();
+    assert_eq!(f.block(Block(0)).term, Term::Ret(Some(Value(0))), "{f}");
+}
+
+#[test]
+fn fold_strength_reduction_and_canonical_form() {
+    let m = apply(
+        "export fn @f(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = iconst 8
+  v2:i32 = mul v1, v0
+  v3:i32 = udiv v2, v1
+  v4:i32 = urem v3, v1
+  v5:i32 = iconst 3
+  v6:i32 = sub v4, v5
+  v7:i32 = add v6, v5
+  ret v7
+}",
+        fold::run,
+    );
+    let f = m.function("f").unwrap();
+    let t = f.to_string();
+    assert!(t.contains("shl v0, "), "{t}");
+    assert!(t.contains("lshr v2, "), "{t}");
+    assert!(t.contains("and v3, "), "{t}");
+    // (x - 3) + 3 is x.
+    assert_eq!(f.block(Block(0)).term, Term::Ret(Some(Value(4))), "{t}");
+    for x in [0u64, 1, 7, 8, 100, 0xffff_ffff, 0x8000_0001] {
+        let before = parse::module(
+            "export fn @f(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = iconst 8
+  v2:i32 = mul v1, v0
+  v3:i32 = udiv v2, v1
+  v4:i32 = urem v3, v1
+  ret v4
+}",
+        )
+        .unwrap();
+        let mut after = before.clone();
+        fold::run(&mut after.functions[0]);
+        assert_eq!(
+            interp::run(&before, "f", &[x], FUEL).unwrap().code,
+            interp::run(&after, "f", &[x], FUEL).unwrap().code
+        );
+    }
+}
+
+#[test]
+fn fold_cast_chains() {
+    let text = "export fn @f(i8) -> i32 {
+b0:
+  v0:i8 = param 0
+  v1:i16 = zext v0
+  v2:i64 = sext v1
+  v3:i32 = trunc v2
+  v4:i16 = trunc v2
+  v5:i8 = trunc v4
+  v6:i32 = zext v5
+  v7:i32 = add v3, v6
+  ret v7
+}";
+    let before = parse::module(text).unwrap();
+    let after = apply(text, fold::run);
+    let t = text_of(&after, "f");
+    assert!(t.contains("v3:i32 = zext v0"), "{t}");
+    assert!(t.contains("v6:i32 = zext v0"), "{t}");
+    for x in [0u64, 1, 0x7f, 0x80, 0xff] {
+        assert_eq!(
+            interp::run(&before, "f", &[x], FUEL).unwrap().code,
+            interp::run(&after, "f", &[x], FUEL).unwrap().code
+        );
+    }
+}
+
+#[test]
+fn fold_floats_as_the_interpreter() {
+    let m = folded(
+        "  v0:f32 = fconst 0.25
+  v1:f32 = fconst 3.0
+  v2:f32 = fdiv v0, v1
+  v3:f64 = fpext v2
+  v4:f64 = fconst 0.0
+  v5:f64 = fdiv v4, v4
+  v6:i8 = fcmp olt v4, v3
+  v12:i8 = fcmp une v5, v5
+  v7:i64 = fptosi v3
+  v8:i64 = bitcast v3
+  v9:i64 = zext v6
+  v10:i64 = add v8, v9
+  v11:i64 = add v10, v7
+  v13:i64 = zext v12
+  v14:i64 = add v11, v13
+  ret v14",
+        "i64",
+    );
+    let f = main_of(&m);
+    // 0/0 is a NaN: never made a constant, so what reads it stays.
+    assert_eq!(count(f, |i| matches!(i, Inst::Fcmp(..))), 1, "{f}");
+    assert!(f.to_string().contains("fcmp une v5, v5"), "{f}");
+    assert!(f.to_string().contains("fdiv v4, v4"), "{f}");
+}
+
+#[test]
+fn fold_simplifies_branch_conditions() {
+    let m = apply(
+        "export fn @f(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v2:i8 = icmp slt v0, v1
+  v4:i8 = iconst 0
+  v3:i8 = icmp eq v2, v4
+  br v3, b1, b2
+b1:
+  ret v0
+b2:
+  ret v1
+}",
+        fold::run,
+    );
+    let t = text_of(&m, "f");
+    assert!(t.contains("icmp sge v0, v1"), "{t}");
+}
+
+// --- sccp ---
+
+#[test]
+fn sccp_sees_through_loops_and_branches() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 1
+  v1:i64 = iconst 0
+  v2:i64 = iconst 10
+  jump b1
+b1:
+  v3:i64 = phi [b0: v0], [b4: v7]
+  v4:i64 = phi [b0: v1], [b4: v8]
+  v5:i8 = icmp slt v4, v2
+  br v5, b2, b5
+b2:
+  v6:i8 = icmp eq v3, v0
+  br v6, b3, b6
+b3:
+  v7:i64 = mul v3, v3
+  jump b4
+b4:
+  v8:i64 = add v4, v0
+  jump b1
+b5:
+  ret v3
+b6:
+  v9:i64 = iconst 99
+  ret v9
+}",
+        sccp::run,
+    );
+    let f = main_of(&m);
+    // v3 is always 1, so b6 is never reached and b2 jumps.
+    assert_eq!(f.inst(Value(3)), &Inst::Iconst(1), "{f}");
+    assert_eq!(f.block(Block(2)).term, Term::Jump(Block(3)), "{f}");
+    let mut m2 = m.clone();
+    simplify_cfg::run(&mut m2.functions[0]);
+    check_same(&m, &m2);
+    assert!(!m2.functions[0].to_string().contains("99"));
+}
+
+// --- dce ---
+
+#[test]
+fn dce_removes_dead_code_and_dead_phi_cycles() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 7
+  v3:ptr = slot 8, 8
+  v4:i64 = load v3
+  v5:i64 = udiv v1, v2
+  v12:i64 = or v4, v1
+  v6:i64 = udiv v2, v12
+  store v1, v3
+  jump b1
+b1:
+  v7:i64 = phi [b0: v0], [b1: v8]
+  v9:i64 = phi [b0: v0], [b1: v10]
+  v8:i64 = add v7, v1
+  v10:i64 = add v9, v1
+  v11:i8 = icmp slt v10, v2
+  br v11, b1, b2
+b2:
+  ret v10
+}",
+        |f| {
+            // The phis must be first: the text has them in order already.
+            dce::run(f)
+        },
+    );
+    let f = main_of(&m);
+    let t = f.to_string();
+    assert!(!t.contains("v7:"), "dead phi cycle kept\n{t}");
+    assert!(!t.contains("v5:"), "a safe division kept\n{t}");
+    assert!(t.contains("v6:"), "a division by an unknown value removed\n{t}");
+    assert!(t.contains("store"), "{t}");
+}
+
+// --- mem2reg ---
+
+#[test]
+fn mem2reg_promotes_slots_with_phis() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i64 = iconst 3
+  v2:i64 = iconst 0
+  v3:i64 = load v0
+  v4:i8 = icmp eq v3, v2
+  br v4, b1, b2
+b1:
+  store v1, v0
+  jump b3
+b2:
+  jump b3
+b3:
+  v5:i64 = load v0
+  v6:i64 = add v5, v3
+  store v6, v0
+  v7:i64 = load v0
+  ret v7
+}",
+        mem2reg::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Load(..) | Inst::Store(..) | Inst::Slot { .. })), 0, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Phi(..))), 1, "{f}");
+}
+
+#[test]
+fn mem2reg_slot_in_a_loop_is_zero_at_each_iteration() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 5
+  jump b1
+b1:
+  v3:i64 = phi [b0: v0], [b1: v8]
+  v4:i64 = phi [b0: v0], [b1: v7]
+  v5:ptr = slot 8, 8
+  v6:i64 = load v5
+  store v2, v5
+  v7:i64 = add v4, v6
+  v8:i64 = add v3, v1
+  v9:i8 = icmp slt v8, v2
+  br v9, b1, b2
+b2:
+  ret v7
+}",
+        mem2reg::run,
+    );
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Slot { .. })), 0);
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 0);
+}
+
+#[test]
+fn mem2reg_leaves_escaping_and_mixed_slots() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:ptr = slot 8, 8
+  v2:ptr = slot 8, 8
+  v3:ptr = slot 16, 8
+  v4:i64 = iconst 65
+  store v4, v0
+  store v4, v1
+  store v4, v2
+  store v4, v3+8
+  v5:i32 = iconst 1
+  v6:i64 = iconst 1
+  v7:i64 = sys write(v5, v0, v6)
+  v8:i32 = load v1
+  v9:ptr = load v2
+  v10:ptr = slot 8, 8
+  store v10, v2
+  v11:i64 = load v3+8
+  ret v11
+}",
+        mem2reg::run,
+    );
+    let f = main_of(&m);
+    // v0 escapes, v1 and v2 are read with other types, v3 at an offset;
+    // v10 is stored as a value.
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { .. })), 5, "{f}");
+}
+
+// --- gvn ---
+
+#[test]
+fn gvn_merges_redundant_computations_down_the_dominator_tree() {
+    let m = apply(
+        "export fn @f(i64, i64, ptr) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v20:ptr = param 2
+  v2:i64 = add v0, v1
+  v3:i8 = icmp slt v0, v1
+  br v3, b1, b2
+b1:
+  v4:i64 = add v1, v0
+  v5:i8 = icmp sgt v1, v0
+  v6:i64 = zext v5
+  v7:i64 = add v4, v6
+  jump b3
+b2:
+  v8:i64 = mul v0, v1
+  jump b3
+b3:
+  v9:i64 = phi [b1: v7], [b2: v8]
+  v10:i64 = mul v0, v1
+  v11:i64 = load v20
+  v12:i64 = load v20
+  v13:i64 = call @g()
+  v14:i64 = load v20
+  store v13, v20+8
+  v15:i64 = load v20+8
+  v16:i64 = add v9, v10
+  v17:i64 = add v11, v12
+  v18:i64 = add v14, v15
+  v19:i64 = add v16, v17
+  v21:i64 = add v18, v19
+  ret v21
+}
+fn @g() -> i64 {
+b0:
+  v0:i64 = iconst 1
+  ret v0
+}",
+        gvn::run,
+    );
+    let t = text_of(&m, "f");
+    assert!(!t.contains("v4:"), "commuted add kept\n{t}");
+    assert!(!t.contains("v5:"), "swapped compare kept\n{t}");
+    assert!(t.contains("v10:"), "a computation of a sibling block was reused\n{t}");
+    assert!(!t.contains("v12:"), "redundant load kept\n{t}");
+    assert!(t.contains("v14:"), "a load after a call was merged\n{t}");
+    assert!(!t.contains("v15:"), "a load after a store to the same place was kept\n{t}");
+}
+
+// --- licm ---
+
+#[test]
+fn licm_hoists_invariants_into_a_new_preheader() {
+    let text = "export fn @f(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i8 = icmp slt v0, v2
+  br v4, b1, b2
+b1:
+  jump b2
+b2:
+  v5:i64 = phi [b0: v2], [b1: v3], [b3: v8]
+  v6:i64 = phi [b0: v2], [b1: v2], [b3: v9]
+  v7:i8 = icmp slt v5, v1
+  br v7, b3, b4
+b3:
+  v10:i64 = mul v0, v1
+  v11:i64 = iconst 3
+  v12:i64 = add v10, v11
+  v13:i64 = sdiv v12, v1
+  v14:i64 = udiv v12, v11
+  v9:i64 = add v6, v14
+  v15:i64 = add v9, v13
+  v8:i64 = add v5, v3
+  jump b2
+b4:
+  ret v6
+}";
+    let before = parse::module(text).unwrap();
+    let m = apply(text, licm::run);
+    let f = m.function("f").unwrap();
+    assert_eq!(f.blocks.len(), 6, "a preheader was not made\n{f}");
+    let pre = f.block(Block(5));
+    let hoisted: Vec<String> = pre.insts.iter().map(|&v| print::inst_line(f, v)).collect();
+    assert!(hoisted.iter().any(|l| l.contains("mul v0, v1")), "{f}");
+    assert!(hoisted.iter().any(|l| l.contains("udiv v12, v11")), "{f}");
+    assert!(!hoisted.iter().any(|l| l.contains("sdiv")), "a division that may trap was hoisted\n{f}");
+    for (a, b) in [(5u64, 4u64), (0u64, 3u64), (u64::MAX, 2)] {
+        assert_eq!(
+            interp::run(&before, "f", &[a, b], FUEL).unwrap().code,
+            interp::run(&m, "f", &[a, b], FUEL).unwrap().code
+        );
+    }
+}
+
+// --- unroll ---
+
+#[test]
+fn unroll_counted_loops_fully() {
+    // The phis exchange values at each iteration, and the body writes.
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 5
+  v3:ptr = slot 8, 8
+  v4:i32 = iconst 1
+  v5:i64 = iconst 48
+  jump b1
+b1:
+  v6:i64 = phi [b0: v0], [b2: v12]
+  v7:i64 = phi [b0: v1], [b2: v8]
+  v8:i64 = phi [b0: v5], [b2: v7]
+  v9:i8 = icmp slt v6, v2
+  br v9, b2, b3
+b2:
+  v10:i64 = add v8, v6
+  store v10, v3
+  v11:i64 = sys write(v4, v3, v1)
+  v12:i64 = add v6, v1
+  jump b1
+b3:
+  v13:i64 = mul v7, v6
+  ret v13
+}",
+        unroll::run,
+    );
+    let f = main_of(&m);
+    let cfg = analysis::Cfg::new(f);
+    assert!(analysis::loops(&cfg, &analysis::DomTree::new(&cfg)).is_empty(), "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Sys(..))), 5);
+}
+
+#[test]
+fn unroll_leaves_unknown_and_long_loops() {
+    for n in ["v20:i64 = load v3", "v20:i64 = iconst 100"] {
+        let text = format!(
+            "export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 1
+  v3:ptr = slot 8, 8
+  {n}
+  jump b1
+b1:
+  v6:i64 = phi [b0: v0], [b2: v12]
+  v9:i8 = icmp slt v6, v20
+  br v9, b2, b3
+b2:
+  v12:i64 = add v6, v1
+  jump b1
+b3:
+  ret v6
+}}"
+        );
+        let m = apply(&text, unroll::run);
+        assert_eq!(main_of(&m).blocks.len(), 4);
+    }
+}
+
+// --- inline ---
+
+fn apply_module(text: &str, pass: fn(&mut Module) -> bool) -> Module {
+    let before = parse::module(text).unwrap_or_else(|e| panic!("{e}"));
+    verify::module(&before).unwrap();
+    let mut after = before.clone();
+    pass(&mut after);
+    check_same(&before, &after);
+    after
+}
+
+#[test]
+fn inline_small_functions_with_several_returns() {
+    let m = apply_module(
+        "fn @max(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i8 = icmp sgt v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  ret v1
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 4
+  v1:i64 = iconst 9
+  v2:i64 = call @max(v0, v1)
+  v3:i64 = call @max(v2, v0)
+  v4:i64 = add v2, v3
+  ret v4
+}",
+        inline::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(..))), 0, "{f}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 18);
+    let mut m2 = m.clone();
+    globaldce::run(&mut m2);
+    assert!(m2.function("max").is_none());
+}
+
+#[test]
+fn inline_keeps_recursion() {
+    let m = apply_module(
+        "fn @fib(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 2
+  v2:i8 = icmp slt v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3:i64 = iconst 1
+  v4:i64 = sub v0, v3
+  v5:i64 = call @fib(v4)
+  v6:i64 = sub v0, v1
+  v7:i64 = call @fib(v6)
+  v8:i64 = add v5, v7
+  ret v8
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 10
+  v1:i64 = call @fib(v0)
+  ret v1
+}",
+        inline::run,
+    );
+    assert_eq!(count(m.function("fib").unwrap(), |i| matches!(i, Inst::Call(..))), 2);
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 55);
+}
+
+#[test]
+fn inline_in_a_loop_keeps_slots_zeroed() {
+    // @get reads its slot before writing it: 0 at each call.
+    let m = apply_module(
+        "fn @get(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 12, 4
+  v2:i64 = load v1+4
+  store v0, v1+4
+  v3:i32 = load v1
+  v4:i32 = iconst 1
+  store v4, v1
+  v5:i64 = sext v3
+  v6:i64 = add v2, v5
+  ret v6
+}
+fn @inner(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v2:i64 = iconst 1
+  jump b1
+b1:
+  v3:i64 = phi [b0: v1], [b1: v6]
+  v4:i64 = phi [b0: v1], [b1: v8]
+  v5:ptr = slot 8, 8
+  v7:i64 = load v5
+  store v0, v5
+  v8:i64 = add v4, v7
+  v6:i64 = add v3, v2
+  v9:i8 = icmp slt v6, v0
+  br v9, b1, b2
+b2:
+  ret v8
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 6
+  jump b1
+b1:
+  v3:i64 = phi [b0: v0], [b1: v6]
+  v4:i64 = phi [b0: v0], [b1: v5]
+  v8:i64 = call @get(v3)
+  v5:i64 = add v4, v8
+  v6:i64 = add v3, v1
+  v7:i8 = icmp slt v6, v2
+  br v7, b1, b2
+b2:
+  v9:i64 = call @inner(v2)
+  v10:i64 = add v5, v9
+  ret v10
+}",
+        inline::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(..))), 0, "{f}");
+    // The slots now live in the entry block.
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { .. })), 2, "{f}");
+    let entry_slots = f.block(Block(0)).insts.iter().filter(|&&v| matches!(f.inst(v), Inst::Slot { .. })).count();
+    assert_eq!(entry_slots, 2, "{f}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 0);
+}
+
+#[test]
+fn inline_leaves_callees_with_several_results() {
+    let m = apply_module(
+        "fn @pair(i64) -> (i64, i64) {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  v2:i64 = add v0, v1
+  retx 1, v2
+  ret v0
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 20
+  v1:i64 = call @pair(v0)
+  v2:i64 = result v1, 1
+  v3:i64 = add v1, v2
+  ret v3
+}",
+        inline::run,
+    );
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 1);
+    let mut o = m.clone();
+    optimize(&mut o, Level::O2);
+    check_same(&m, &o);
+}
+
+// --- globaldce ---
+
+#[test]
+fn globaldce_removes_unreachable_local_symbols() {
+    let m = apply_module(
+        "data @used align 1 = \"x\"
+data @unused align 1 = \"y\"
+data @table align 8 = \"\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\" { 0: @via_table }
+fn @via_table() -> i64 {
+b0:
+  v0:i64 = iconst 1
+  ret v0
+}
+fn @dead() -> i64 {
+b0:
+  v0:ptr = addr @unused
+  v1:i64 = iconst 2
+  ret v1
+}
+export fn @kept() {
+b0:
+  ret
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @used
+  v1:ptr = addr @table
+  v2:ptr = load v1
+  v3:i64 = call_ind v2()
+  ret v3
+}",
+        globaldce::run,
+    );
+    let names: Vec<&str> =
+        m.functions.iter().map(|f| f.name.as_str()).chain(m.data.iter().map(|d| d.name.as_str())).collect();
+    assert_eq!(names, ["via_table", "kept", "main", "used", "table"]);
+}
+
+// --- compact ---
+
+#[test]
+fn compact_renumbers_values_in_order() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v5:i64 = iconst 2
+  v9:i64 = add v5, v5
+  jump b2
+b1:
+  v1:i64 = iconst 7
+  ret v1
+b2:
+  v3:i64 = mul v9, v5
+  ret v3
+}",
+        compact::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(f.insts.len(), 3);
+    assert_eq!(f.blocks.len(), 2);
+    assert_eq!(
+        f.to_string(),
+        "export fn @main() -> i64 {\nb0:\n  v0:i64 = iconst 2\n  v1:i64 = add v0, v0\n  jump b1\nb1:\n  v2:i64 = mul v1, v0\n  ret v2\n}\n"
+    );
+}
+
+// --- the whole pipeline ---
+
+const PROGRAM: &str = r#"
+data @hello align 1 = "Hello, RYVEX\n"
+data mut @table align 8 = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" { 0: @square, 8: @hello+7 }
+
+fn @square(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = mul v0, v0
+  ret v1
+}
+
+fn @fact(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  jump b1
+b1:
+  v2:i64 = phi [b0: v0], [b2: v5]
+  v3:i64 = phi [b0: v1], [b2: v4]
+  v6:i8 = icmp sgt v2, v1
+  br v6, b2, b3
+b2:
+  v4:i64 = mul v3, v2
+  v5:i64 = sub v2, v1
+  jump b1
+b3:
+  ret v3
+}
+
+fn @fib(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 2
+  v2:i8 = icmp slt v0, v1
+  br v2, b1, b2
+b1:
+  ret v0
+b2:
+  v3:i64 = iconst 1
+  v4:i64 = sub v0, v3
+  v5:i64 = call @fib(v4)
+  v6:i64 = sub v0, v1
+  v7:i64 = call @fib(v6)
+  v8:i64 = add v5, v7
+  ret v8
+}
+
+fn @classify(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  switch v0, [0: b1, 7: b2], b3
+b1:
+  v1:i32 = iconst -1
+  ret v1
+b2:
+  v2:i32 = iconst 70
+  ret v2
+b3:
+  ret v0
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @hello
+  v1:i32 = iconst 1
+  v2:i64 = iconst 13
+  v3:i64 = sys write(v1, v0, v2)
+  v4:i64 = iconst 5
+  v5:i64 = call @fact(v4)
+  v6:ptr = slot 16, 8
+  store v5, v6+8
+  v7:i64 = load v6+8
+  v8:ptr = addr @table
+  v9:ptr = load v8
+  v10:i64 = iconst 3
+  v11:i64 = call_ind v9(v10)
+  v12:i64 = add v7, v11
+  v13:i64 = iconst 10
+  v14:i64 = call @fib(v13)
+  v15:i64 = add v12, v14
+  v16:f64 = sitofp v15
+  v17:f64 = fconst 0.5
+  v18:f64 = fmul v16, v17
+  v19:i32 = fptosi v18
+  v20:i32 = iconst 7
+  v21:i32 = call @classify(v20)
+  v22:i32 = add v19, v21
+  v23:ptr = load v8+8
+  v24:i8 = load v23
+  v25:i32 = zext v24
+  v26:i32 = add v22, v25
+  ret v26
+}
+"#;
+
+#[test]
+fn whole_pipeline_on_a_sample_program() {
+    let before = parse::module(PROGRAM).unwrap();
+    for level in [Level::O0, Level::O1, Level::O2] {
+        let mut m = before.clone();
+        optimize(&mut m, level);
+        check_same(&before, &m);
+        if level == Level::O0 {
+            assert_eq!(m, before);
+        }
+    }
+    let mut m = before.clone();
+    optimize(&mut m, Level::O2);
+    // @square is reached through @table, @fib is recursive: both stay. @fact
+    // and @classify are inlined and gone.
+    let names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["square", "fib", "main"], "{m}");
+    let a = interp::run(&before, "main", &[], FUEL).unwrap();
+    let b = interp::run(&m, "main", &[], FUEL).unwrap();
+    assert!(b.steps < a.steps, "{} steps, before {}", b.steps, a.steps);
+}
+
+#[test]
+fn optimize_function_alone() {
+    let mut m = parse::module(PROGRAM).unwrap();
+    let before = m.clone();
+    for f in &mut m.functions {
+        optimize_function(f, Level::O2);
+    }
+    check_same(&before, &m);
+    // Nothing grows in @fact.
+    let fact = m.function("fact").unwrap();
+    assert!(fact.size() <= before.function("fact").unwrap().size());
+}
