@@ -1,0 +1,16 @@
+[package]
+name = "ryvex-wasm"
+description = "The WebAssembly backend of RYVEX: structured control flow and the binary format of wasm32 modules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+
+[lints]
+workspace = true

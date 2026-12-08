@@ -1,0 +1,382 @@
+//! The WebAssembly backend of RYVEX: compiles a module of the IR into a
+//! complete `.wasm` binary (WebAssembly 2.0: multi-value results, sign
+//! extension, non-trapping conversions and bulk memory), written byte by byte.
+//!
+//! # The machine
+//!
+//! - Values: `i8`, `i16` and `i32` are wasm `i32`s, kept zero-extended to
+//!   their width; `i64`, `f32` and `f64` are themselves. A `ptr` is an `i32`
+//!   (wasm32 addresses), but takes 8 bytes in memory, as in the IR: loads and
+//!   stores of pointers read and write 64 bits, and the relocations of data
+//!   objects are 8-byte little-endian addresses.
+//! - Memory: one memory, exported as `memory`. Address 0 and the first
+//!   [`DATA_BASE`] bytes stay unused; the data objects follow, then the stack
+//!   ([`STACK_SIZE`] bytes, growing down from its top), then the heap, whose
+//!   start is exported as the global `__heap_base`.
+//! - Frames: the stack pointer is the mutable global 0. A function with slots
+//!   lowers it on entry by the size of its frame (trapping if the stack
+//!   overflows) and puts it back before every return.
+//! - Functions: every function of the module is in the table, at its index in
+//!   the module plus one (0 stays a null address): the address of a function
+//!   is its index in the table, and `call_ind` is a `call_indirect` with the
+//!   signature its arguments and results imply. `main` and every function
+//!   with export linkage are exported under their names.
+//! - The host: `sys write` calls the import `env.write(fd: i32, ptr: i32,
+//!   len: i64) -> i64`, `sys exit` calls `env.exit(code: i32)`, then traps if
+//!   it returns. A call to a function the module does not define (after the
+//!   memory functions of [`ryvex_codegen::runtime`] are added) imports it from
+//!   `env`, with the signature of the call.
+//! - Traps: division by zero and signed overflow trap, as in the IR; `trap`
+//!   is `unreachable`. Float to integer conversions saturate, NaN giving 0.
+//!
+//! The control flow of each function is rebuilt into structured constructs;
+//! the private `func` module explains how.
+
+pub mod encode;
+mod func;
+
+use encode::{FuncType, ValType, name, section, sleb, uleb};
+use ryvex_codegen::{Error, Result};
+use ryvex_ir::{Function, Inst, Linkage, Module, SysOp, Type};
+use std::collections::HashMap;
+
+/// The address of the first data object; the bytes below stay unused, so
+/// that small addresses (null) are never valid data.
+pub const DATA_BASE: u32 = 1024;
+/// The size of the stack of the slots, in bytes.
+pub const STACK_SIZE: u32 = 1 << 20;
+/// The memory reserved for a heap after the stack, in bytes.
+pub const HEAP_SIZE: u32 = 1 << 20;
+const PAGE: u64 = 65536;
+
+/// The wasm type of an IR type.
+pub fn valtype(t: Type) -> ValType {
+    match t {
+        Type::I8 | Type::I16 | Type::I32 | Type::Ptr => ValType::I32,
+        Type::I64 => ValType::I64,
+        Type::F32 => ValType::F32,
+        Type::F64 => ValType::F64,
+    }
+}
+
+/// The wasm signature of a function of the IR.
+pub fn signature(f: &Function) -> FuncType {
+    FuncType { params: f.params.iter().map(|&t| valtype(t)).collect(), results: func::results(f) }
+}
+
+/// Where the data objects, the stack and the heap are in linear memory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    /// The address of every data object, and the table index of every
+    /// function.
+    pub symbols: HashMap<String, u32>,
+    /// The bytes of memory from [`DATA_BASE`], relocations applied.
+    pub image: Vec<u8>,
+    /// The lowest address of the stack; the stack pointer never goes below.
+    pub stack_bottom: u32,
+    /// The initial stack pointer.
+    pub stack_top: u32,
+    /// The first address after the stack, free for a heap.
+    pub heap_base: u32,
+    /// The initial size of memory, in 64 KiB pages.
+    pub pages: u32,
+}
+
+/// Lays out the data objects from [`DATA_BASE`], each at its alignment and
+/// followed by one zero byte that keeps it apart from the next, and writes the
+/// addresses of their relocations.
+pub fn layout(m: &Module) -> Result<Layout> {
+    let mut symbols = HashMap::new();
+    for (i, f) in m.functions.iter().enumerate() {
+        symbols.insert(f.name.clone(), i as u32 + 1);
+    }
+    let mut image: Vec<u8> = vec![];
+    let mut at = vec![];
+    for d in &m.data {
+        let align = d.align.max(1) as usize;
+        let off = (DATA_BASE as usize + image.len()).next_multiple_of(align) - DATA_BASE as usize;
+        image.resize(off, 0);
+        at.push(off);
+        symbols.insert(d.name.clone(), DATA_BASE + off as u32);
+        image.extend_from_slice(&d.bytes);
+        image.push(0);
+    }
+    for (d, &off) in m.data.iter().zip(&at) {
+        for r in &d.relocs {
+            let Some(&target) = symbols.get(&r.symbol) else {
+                return Err(Error(format!("@{}: @{} is not defined", d.name, r.symbol)));
+            };
+            let p = off + r.offset as usize;
+            if p + 8 > off + d.bytes.len() {
+                return Err(Error(format!("@{}: an address at {} runs past its end", d.name, r.offset)));
+            }
+            let value = (target as u64).wrapping_add(r.addend as u64);
+            image[p..p + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    let stack_bottom = (DATA_BASE as u64 + image.len() as u64).next_multiple_of(16);
+    let stack_top = stack_bottom + STACK_SIZE as u64;
+    let heap_base = stack_top;
+    let pages = (heap_base + HEAP_SIZE as u64).div_ceil(PAGE);
+    if pages > 65536 {
+        return Err(Error("the data do not fit in the 4 GiB of wasm32 memory".into()));
+    }
+    Ok(Layout {
+        symbols,
+        image,
+        stack_bottom: stack_bottom as u32,
+        stack_top: stack_top as u32,
+        heap_base: heap_base as u32,
+        pages: pages as u32,
+    })
+}
+
+/// A function the module imports from the host, in module `env`.
+#[derive(Clone, Debug)]
+pub(crate) struct Import {
+    pub field: String,
+    pub ty: FuncType,
+}
+
+/// What the translation of functions needs to know about the module.
+pub(crate) struct Ctx<'m> {
+    /// The wasm index of each function of the module, and the function.
+    pub functions: HashMap<&'m str, (u32, &'m Function)>,
+    pub imports: Vec<Import>,
+    /// The wasm index of each import, by field name.
+    pub import_index: HashMap<String, u32>,
+    pub symbols: HashMap<String, u32>,
+    pub types: Vec<FuncType>,
+    type_map: HashMap<FuncType, u32>,
+    /// The global of the stack pointer.
+    pub sp_global: u32,
+    pub stack_bottom: u32,
+}
+
+impl Ctx<'_> {
+    /// The index of a function type, added to the type section if new.
+    pub fn type_index(&mut self, t: FuncType) -> u32 {
+        if let Some(&i) = self.type_map.get(&t) {
+            return i;
+        }
+        let i = self.types.len() as u32;
+        self.types.push(t.clone());
+        self.type_map.insert(t, i);
+        i
+    }
+}
+
+/// Adds an import, or checks that an earlier one has the same signature.
+fn want_import(imports: &mut Vec<Import>, field: &str, ty: FuncType, who: &str) -> Result<()> {
+    match imports.iter().find(|i| i.field == field) {
+        Some(i) if i.ty != ty => Err(Error(format!(
+            "@{who}: @{field} is called with {:?} -> {:?}, elsewhere with {:?} -> {:?}",
+            ty.params, ty.results, i.ty.params, i.ty.results
+        ))),
+        Some(_) => Ok(()),
+        None => {
+            imports.push(Import { field: field.into(), ty });
+            Ok(())
+        }
+    }
+}
+
+/// Finds the imports the module needs, and checks the symbols it names.
+fn scan(m: &Module, symbols: &HashMap<String, u32>) -> Result<Vec<Import>> {
+    let mut imports = vec![];
+    for f in &m.functions {
+        let results = func::call_results(f);
+        for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+            match f.inst(v) {
+                Inst::Call(callee, args) => match m.function(callee) {
+                    Some(g) => {
+                        let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
+                        if types != g.params {
+                            return Err(Error(format!("@{}: {v} calls @{callee} with other arguments", f.name)));
+                        }
+                    }
+                    None if m.data_object(callee).is_some() => {
+                        return Err(Error(format!("@{}: {v} calls @{callee}, which is data", f.name)));
+                    }
+                    None => want_import(&mut imports, callee, func::implied_signature(f, v, args, &results)?, &f.name)?,
+                },
+                Inst::CallInd(_, args) => {
+                    func::implied_signature(f, v, args, &results)?;
+                }
+                Inst::Sys(SysOp::Write, _) => {
+                    let ty = FuncType {
+                        params: vec![ValType::I32, ValType::I32, ValType::I64],
+                        results: vec![ValType::I64],
+                    };
+                    want_import(&mut imports, "write", ty, &f.name)?
+                }
+                Inst::Sys(SysOp::Exit, _) => want_import(
+                    &mut imports,
+                    "exit",
+                    FuncType { params: vec![ValType::I32], results: vec![] },
+                    &f.name,
+                )?,
+                Inst::Addr(s) if !symbols.contains_key(s) => {
+                    return Err(Error(format!("@{}: {v} takes the address of @{s}, which is not defined", f.name)));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(imports)
+}
+
+/// Compiles a module into a WebAssembly binary.
+///
+/// The memory functions of [`ryvex_codegen::runtime`] the module calls
+/// without defining are added to it first; other undefined functions are
+/// imported from `env`. The module is verified: an ill-formed one gives an
+/// error.
+pub fn compile_module(m: &Module) -> Result<Vec<u8>> {
+    let mut module = m.clone();
+    ryvex_codegen::runtime::link_into(&mut module)?;
+    ryvex_ir::verify::module(&module)?;
+    // The construction of the control flow recurses along the dominator tree:
+    // a thread with a large stack keeps deep functions safe.
+    std::thread::scope(|s| {
+        let worker = std::thread::Builder::new()
+            .name("ryvex-wasm".into())
+            .stack_size(512 << 20)
+            .spawn_scoped(s, || compile(&module))
+            .map_err(|e| Error(format!("cannot start the compilation: {e}")))?;
+        worker.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+    })
+}
+
+fn compile(m: &Module) -> Result<Vec<u8>> {
+    let layout = layout(m)?;
+    let imports = scan(m, &layout.symbols)?;
+    let nimports = imports.len() as u32;
+    let mut cx = Ctx {
+        functions: m.functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), (nimports + i as u32, f))).collect(),
+        import_index: imports.iter().enumerate().map(|(i, imp)| (imp.field.clone(), i as u32)).collect(),
+        imports,
+        symbols: layout.symbols.clone(),
+        types: vec![],
+        type_map: HashMap::new(),
+        sp_global: 0,
+        stack_bottom: layout.stack_bottom,
+    };
+    let import_types: Vec<u32> = cx.imports.clone().into_iter().map(|i| cx.type_index(i.ty)).collect();
+    let func_types: Vec<u32> = m.functions.iter().map(|f| cx.type_index(signature(f))).collect();
+    let exported = |f: &Function| f.linkage == Linkage::Export || f.name == "main";
+    let mut bodies = vec![];
+    for f in &m.functions {
+        bodies.push(func::compile(&mut cx, f, exported(f))?);
+    }
+
+    let mut out = b"\0asm".to_vec();
+    out.extend_from_slice(&1u32.to_le_bytes());
+
+    let mut s = vec![];
+    uleb(&mut s, cx.types.len() as u64);
+    for t in &cx.types {
+        t.encode(&mut s);
+    }
+    section(&mut out, 1, &s);
+
+    if !cx.imports.is_empty() {
+        let mut s = vec![];
+        uleb(&mut s, cx.imports.len() as u64);
+        for (imp, &t) in cx.imports.iter().zip(&import_types) {
+            name(&mut s, "env");
+            name(&mut s, &imp.field);
+            s.push(0x00);
+            uleb(&mut s, t as u64);
+        }
+        section(&mut out, 2, &s);
+    }
+
+    let mut s = vec![];
+    uleb(&mut s, func_types.len() as u64);
+    for &t in &func_types {
+        uleb(&mut s, t as u64);
+    }
+    section(&mut out, 3, &s);
+
+    // The table: entry 0 null, then every function.
+    let table_size = m.functions.len() as u64 + 1;
+    let mut s = vec![1, 0x70, 0x01];
+    uleb(&mut s, table_size);
+    uleb(&mut s, table_size);
+    section(&mut out, 4, &s);
+
+    let mut s = vec![1, 0x00];
+    uleb(&mut s, layout.pages as u64);
+    section(&mut out, 5, &s);
+
+    // Globals: the stack pointer, then the start of the heap.
+    let mut s = vec![2];
+    for (mutable, value) in [(1u8, layout.stack_top), (0, layout.heap_base)] {
+        s.extend_from_slice(&[ValType::I32.byte(), mutable, encode::op::I32_CONST]);
+        sleb(&mut s, value as i32 as i64);
+        s.push(encode::op::END);
+    }
+    section(&mut out, 6, &s);
+
+    let mut exports: Vec<(&str, u8, u32)> = vec![("memory", 2, 0), ("__heap_base", 3, 1)];
+    for (i, f) in m.functions.iter().enumerate() {
+        if exported(f) && !exports.iter().any(|e| e.0 == f.name) {
+            exports.push((&f.name, 0, nimports + i as u32));
+        }
+    }
+    let mut s = vec![];
+    uleb(&mut s, exports.len() as u64);
+    for (n, kind, idx) in exports {
+        name(&mut s, n);
+        s.push(kind);
+        uleb(&mut s, idx as u64);
+    }
+    section(&mut out, 7, &s);
+
+    if !m.functions.is_empty() {
+        let mut s = vec![1, 0x00, encode::op::I32_CONST, 1, encode::op::END];
+        uleb(&mut s, m.functions.len() as u64);
+        for i in 0..m.functions.len() as u32 {
+            uleb(&mut s, (nimports + i) as u64);
+        }
+        section(&mut out, 9, &s);
+    }
+
+    let mut s = vec![];
+    uleb(&mut s, bodies.len() as u64);
+    for b in &bodies {
+        uleb(&mut s, b.len() as u64);
+        s.extend_from_slice(b);
+    }
+    section(&mut out, 10, &s);
+
+    if !layout.image.is_empty() {
+        let mut s = vec![1, 0x00, encode::op::I32_CONST];
+        sleb(&mut s, DATA_BASE as i64);
+        s.push(encode::op::END);
+        uleb(&mut s, layout.image.len() as u64);
+        s.extend_from_slice(&layout.image);
+        section(&mut out, 11, &s);
+    }
+
+    // The custom "name" section: the names of the functions, for debuggers
+    // and stack traces.
+    let mut names = vec![];
+    uleb(&mut names, (nimports as usize + m.functions.len()) as u64);
+    for (i, imp) in cx.imports.iter().enumerate() {
+        uleb(&mut names, i as u64);
+        name(&mut names, &imp.field);
+    }
+    for (i, f) in m.functions.iter().enumerate() {
+        uleb(&mut names, (nimports as usize + i) as u64);
+        name(&mut names, &f.name);
+    }
+    let mut s = vec![];
+    name(&mut s, "name");
+    s.push(1);
+    uleb(&mut s, names.len() as u64);
+    s.extend_from_slice(&names);
+    section(&mut out, 0, &s);
+    Ok(out)
+}

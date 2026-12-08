@@ -1,0 +1,1088 @@
+//! The translation of one function of the IR into the body of a WebAssembly
+//! function.
+//!
+//! Every value of the IR lives in a local of its own (parameters in the
+//! parameter locals); each instruction reads its operands with `local.get` and
+//! writes its result with `local.set`. Phis are written on the edges that reach
+//! their block, as parallel copies through the operand stack.
+//!
+//! The control flow of the IR is an arbitrary graph, which WebAssembly cannot
+//! express: it only has nested `block`, `loop` and `if` constructs, and
+//! branches to the end of an enclosing `block` or to the start of an enclosing
+//! `loop`. A reducible graph is turned into those constructs by a walk of the
+//! dominator tree, with the blocks in reverse postorder:
+//!
+//! - a block that is the target of a back edge (a loop header) is wrapped in a
+//!   `loop`, together with every block it dominates; the back edges branch to
+//!   the start of that `loop`;
+//! - a block reached by several forward edges (a merge block) is placed right
+//!   after a `block` that encloses its immediate dominator and every block
+//!   that can branch to it; those branches leave the `block`;
+//! - a block reached by a single forward edge is placed where that edge is
+//!   taken, inline.
+//!
+//! The merge blocks dominated by the same block are nested by reverse
+//! postorder, the latest outermost, so that every forward edge leaves the
+//! `block` of its target. An irreducible graph (a cycle with several entries)
+//! has no such nesting: it is run by a dispatch loop instead, a `loop` around
+//! one `block` per basic block and a `br_table` on a local that holds the
+//! number of the next block to run.
+
+use crate::encode::{FuncType, ValType, op, sleb, uleb};
+use crate::{Ctx, valtype};
+use ryvex_codegen::{Error, Result};
+use ryvex_ir::analysis::{Cfg, DomTree};
+use ryvex_ir::*;
+use std::collections::HashMap;
+
+/// What an enclosing construct is, to compute the depth of a branch to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Label {
+    /// A `block` whose end is followed by this merge block.
+    Merge(Block),
+    /// The `loop` of this loop header.
+    Loop(Block),
+    /// The `loop` of the dispatch of an irreducible function.
+    Dispatch,
+    /// Any other construct: `if`, the arms of a switch, a check.
+    Other,
+}
+
+/// The frame of the function in linear memory, for its slots.
+struct Frame {
+    /// The value of the stack pointer at entry, put back at every return.
+    saved: u32,
+    /// The base of the frame: the stack pointer after the allocation.
+    fp: u32,
+    size: u32,
+    align: u32,
+}
+
+struct Emitter<'a, 'm> {
+    cx: &'a mut Ctx<'m>,
+    f: &'m Function,
+    cfg: Cfg,
+    dom: DomTree,
+    code: Vec<u8>,
+    /// The types of the locals after the parameters.
+    locals: Vec<ValType>,
+    nparams: u32,
+    /// The local of each value; `u32::MAX` for values without one.
+    local_of: Vec<u32>,
+    /// The constructs enclosing the code being written, innermost last.
+    labels: Vec<Label>,
+    /// Blocks reached by two or more forward edges.
+    merge: Vec<bool>,
+    /// Blocks reached by a back edge.
+    header: Vec<bool>,
+    /// The local of the dispatch loop, for an irreducible function.
+    dispatch: Option<u32>,
+    frame: Option<Frame>,
+    /// The offset of each slot in the frame.
+    slot_offset: HashMap<Value, u32>,
+    /// The locals that hold the further results of the function until `ret`.
+    extra_ret_locals: Vec<u32>,
+    /// The `result` instructions that follow each call, by result number.
+    results_of: HashMap<Value, Vec<(u32, Value)>>,
+    scratch: HashMap<ValType, u32>,
+}
+
+/// The wasm results of a function of the IR: its result, then the others.
+pub(crate) fn results(f: &Function) -> Vec<ValType> {
+    f.ret.iter().chain(&f.extra_rets).map(|&t| valtype(t)).collect()
+}
+
+/// The `result` instructions that follow each call of `f`.
+pub(crate) fn call_results(f: &Function) -> HashMap<Value, Vec<(u32, Value)>> {
+    let mut out: HashMap<Value, Vec<(u32, Value)>> = HashMap::new();
+    for b in &f.blocks {
+        for (i, &v) in b.insts.iter().enumerate() {
+            if !matches!(f.inst(v), Inst::Call(..) | Inst::CallInd(..)) {
+                continue;
+            }
+            for &r in &b.insts[i + 1..] {
+                match f.inst(r) {
+                    Inst::Result(c, n) if *c == v => out.entry(v).or_default().push((*n, r)),
+                    _ => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The signature a call implies, for callees known only by the call: imports
+/// and indirect calls. The results are the call's value, then the values of
+/// the `result` instructions after it.
+pub(crate) fn implied_signature(
+    f: &Function,
+    call: Value,
+    args: &[Value],
+    results: &HashMap<Value, Vec<(u32, Value)>>,
+) -> Result<FuncType> {
+    let params = args.iter().map(|&a| valtype(f.value_type(a))).collect();
+    let mut out: Vec<ValType> = f.ty(call).map(valtype).into_iter().collect();
+    if let Some(extra) = results.get(&call) {
+        if f.ty(call).is_none() {
+            return Err(Error(format!("@{}: {call} has further results but no first result", f.name)));
+        }
+        for n in 1..=extra.iter().map(|x| x.0).max().unwrap_or(0) {
+            match extra.iter().find(|x| x.0 == n) {
+                Some(&(_, r)) => out.push(valtype(f.value_type(r))),
+                None => return Err(Error(format!("@{}: the type of result {n} of {call} is unknown", f.name))),
+            }
+        }
+    }
+    Ok(FuncType { params, results: out })
+}
+
+fn narrow(t: Type) -> bool {
+    matches!(t, Type::I8 | Type::I16)
+}
+
+/// Translates a function: the encoded locals and code of its entry in the
+/// code section, without the size before it.
+pub(crate) fn compile<'m>(cx: &mut Ctx<'m>, f: &'m Function, exported: bool) -> Result<Vec<u8>> {
+    let cfg = Cfg::new(f);
+    let dom = DomTree::new(&cfg);
+    let n = f.blocks.len();
+    let mut fwd = vec![0u32; n];
+    let mut header = vec![false; n];
+    let mut reducible = true;
+    for &p in &cfg.rpo {
+        for &s in &cfg.succs[p.index()] {
+            if cfg.order[s.index()] > cfg.order[p.index()] {
+                fwd[s.index()] += 1;
+            } else {
+                header[s.index()] = true;
+                reducible &= dom.dominates(s, p);
+            }
+        }
+    }
+    let mut e = Emitter {
+        cx,
+        f,
+        cfg,
+        dom,
+        code: vec![],
+        locals: vec![],
+        nparams: f.params.len() as u32,
+        local_of: vec![u32::MAX; f.insts.len()],
+        labels: vec![],
+        merge: fwd.iter().map(|&c| c >= 2).collect(),
+        header,
+        dispatch: None,
+        frame: None,
+        slot_offset: HashMap::new(),
+        extra_ret_locals: vec![],
+        results_of: call_results(f),
+        scratch: HashMap::new(),
+    };
+    e.assign_locals();
+    e.prologue(exported);
+    if reducible {
+        e.tree(f.entry());
+    } else {
+        e.dispatch_loop();
+    }
+    // The constructs never end by falling through; this tells the validator.
+    e.op(op::UNREACHABLE);
+    e.op(op::END);
+
+    let mut out = vec![];
+    let mut groups: Vec<(u32, ValType)> = vec![];
+    for &t in &e.locals {
+        match groups.last_mut() {
+            Some((count, last)) if *last == t => *count += 1,
+            _ => groups.push((1, t)),
+        }
+    }
+    uleb(&mut out, groups.len() as u64);
+    for (count, t) in groups {
+        uleb(&mut out, count as u64);
+        out.push(t.byte());
+    }
+    out.extend_from_slice(&e.code);
+    Ok(out)
+}
+
+impl Emitter<'_, '_> {
+    fn new_local(&mut self, t: ValType) -> u32 {
+        self.locals.push(t);
+        self.nparams + self.locals.len() as u32 - 1
+    }
+
+    /// A local for short-lived temporaries of a type.
+    fn scratch(&mut self, t: ValType) -> u32 {
+        match self.scratch.get(&t) {
+            Some(&l) => l,
+            None => {
+                let l = self.new_local(t);
+                self.scratch.insert(t, l);
+                l
+            }
+        }
+    }
+
+    /// Gives a local to every value placed in a reachable block, and lays out
+    /// the slots in the frame.
+    fn assign_locals(&mut self) {
+        let f = self.f;
+        let mut frame_size = 0u32;
+        let mut frame_align = 16u32;
+        let rpo = self.cfg.rpo.clone();
+        for b in rpo {
+            for &v in &f.block(b).insts {
+                match f.inst(v) {
+                    Inst::Param(i) => self.local_of[v.index()] = *i,
+                    Inst::Slot { size, align } => {
+                        let at = frame_size.next_multiple_of((*align).max(1));
+                        frame_size = at + size;
+                        frame_align = frame_align.max(*align);
+                        self.slot_offset.insert(v, at);
+                    }
+                    _ => {}
+                }
+                if let Some(t) = f.ty(v)
+                    && !matches!(f.inst(v), Inst::Param(_))
+                {
+                    self.local_of[v.index()] = self.new_local(valtype(t));
+                }
+            }
+        }
+        self.extra_ret_locals = f.extra_rets.iter().map(|&t| self.new_local(valtype(t))).collect();
+        if !self.slot_offset.is_empty() {
+            let saved = self.new_local(ValType::I32);
+            let fp = self.new_local(ValType::I32);
+            self.frame = Some(Frame { saved, fp, size: frame_size.next_multiple_of(16), align: frame_align });
+        }
+    }
+
+    /// Clears the bits above the width of narrow parameters a host may pass,
+    /// and allocates the frame.
+    fn prologue(&mut self, exported: bool) {
+        if exported {
+            for (i, &t) in self.f.params.iter().enumerate() {
+                if narrow(t) {
+                    self.local_get(i as u32);
+                    self.mask(t);
+                    self.local_set(i as u32);
+                }
+            }
+        }
+        let Some(frame) = &self.frame else { return };
+        let (saved, fp, size, align) = (frame.saved, frame.fp, frame.size, frame.align);
+        let sp = self.cx.sp_global;
+        self.op(op::GLOBAL_GET);
+        self.u(sp);
+        self.op(op::LOCAL_TEE);
+        self.u(saved);
+        self.i32c(size as i32);
+        self.op(op::I32_SUB);
+        self.i32c(-(align as i32));
+        self.op(op::I32_AND);
+        self.op(op::LOCAL_TEE);
+        self.u(fp);
+        // Below the stack: the stack overflowed.
+        self.i32c(self.cx.stack_bottom as i32);
+        self.op(op::I32_LT_U);
+        self.trap_if();
+        self.local_get(fp);
+        self.op(op::GLOBAL_SET);
+        self.u(sp);
+    }
+
+    // ---- Encoding helpers ----
+
+    fn op(&mut self, b: u8) {
+        self.code.push(b);
+    }
+
+    fn u(&mut self, x: u32) {
+        uleb(&mut self.code, x as u64);
+    }
+
+    fn i32c(&mut self, x: i32) {
+        self.op(op::I32_CONST);
+        sleb(&mut self.code, x as i64);
+    }
+
+    fn i64c(&mut self, x: i64) {
+        self.op(op::I64_CONST);
+        sleb(&mut self.code, x);
+    }
+
+    fn fc(&mut self, sub: u32) {
+        self.op(op::PREFIX_FC);
+        self.u(sub);
+    }
+
+    fn local_get(&mut self, l: u32) {
+        self.op(op::LOCAL_GET);
+        self.u(l);
+    }
+
+    fn local_set(&mut self, l: u32) {
+        self.op(op::LOCAL_SET);
+        self.u(l);
+    }
+
+    fn local(&self, v: Value) -> u32 {
+        let l = self.local_of[v.index()];
+        assert!(l != u32::MAX, "@{}: {v} has no local", self.f.name);
+        l
+    }
+
+    fn get(&mut self, v: Value) {
+        let l = self.local(v);
+        self.local_get(l);
+    }
+
+    fn set(&mut self, v: Value) {
+        let l = self.local(v);
+        self.local_set(l);
+    }
+
+    /// Clears the bits of an `i32` above the width of a narrow type.
+    fn mask(&mut self, t: Type) {
+        if narrow(t) {
+            self.i32c(t.mask() as i32);
+            self.op(op::I32_AND);
+        }
+    }
+
+    /// Sign-extends a narrow value on the stack to 32 bits.
+    fn sext(&mut self, t: Type) {
+        match t {
+            Type::I8 => self.op(op::I32_EXTEND8_S),
+            Type::I16 => self.op(op::I32_EXTEND16_S),
+            _ => {}
+        }
+    }
+
+    /// `if (cond) unreachable`.
+    fn trap_if(&mut self) {
+        self.op(op::IF);
+        self.op(op::EMPTY);
+        self.op(op::UNREACHABLE);
+        self.op(op::END);
+    }
+
+    fn memarg(&mut self, align_log2: u32, offset: u32) {
+        self.u(align_log2);
+        self.u(offset);
+    }
+
+    /// Pushes `addr + off` as far as needed, and gives the static offset left
+    /// for the memory instruction (which cannot be negative).
+    fn address(&mut self, addr: Value, off: i32) -> u32 {
+        self.get(addr);
+        if off < 0 {
+            self.i32c(off);
+            self.op(op::I32_ADD);
+            0
+        } else {
+            off as u32
+        }
+    }
+
+    fn depth(&self, l: Label) -> u32 {
+        let pos = self.labels.iter().rposition(|&x| x == l).expect("the target of a branch encloses it");
+        (self.labels.len() - 1 - pos) as u32
+    }
+
+    fn br(&mut self, l: Label) {
+        let d = self.depth(l);
+        self.op(op::BR);
+        self.u(d);
+    }
+
+    fn open(&mut self, opcode: u8, l: Label) {
+        self.op(opcode);
+        self.op(op::EMPTY);
+        self.labels.push(l);
+    }
+
+    fn close(&mut self) {
+        self.op(op::END);
+        self.labels.pop();
+    }
+
+    // ---- Control flow ----
+
+    /// Writes `b` and every block it dominates.
+    fn tree(&mut self, b: Block) {
+        let mut merges: Vec<Block> =
+            self.dom.children[b.index()].iter().copied().filter(|c| self.merge[c.index()]).collect();
+        merges.sort_by_key(|c| self.cfg.order[c.index()]);
+        if self.header[b.index()] {
+            self.open(op::LOOP, Label::Loop(b));
+            self.within(b, &merges);
+            self.close();
+        } else {
+            self.within(b, &merges);
+        }
+    }
+
+    /// Writes `b`, inside a `block` for each of the merge blocks it dominates,
+    /// each merge block after the end of its `block`.
+    fn within(&mut self, b: Block, merges: &[Block]) {
+        match merges.split_last() {
+            Some((&last, inner)) => {
+                self.open(op::BLOCK, Label::Merge(last));
+                self.within(b, inner);
+                self.close();
+                self.tree(last);
+            }
+            None => {
+                self.body(b);
+                self.terminator(b);
+            }
+        }
+    }
+
+    /// The edge `from -> to`: the phis of `to`, then the jump.
+    fn branch(&mut self, from: Block, to: Block) {
+        self.phi_copies(from, to);
+        if let Some(label) = self.dispatch {
+            self.i32c(self.cfg.order[to.index()] as i32);
+            self.local_set(label);
+            self.br(Label::Dispatch);
+        } else if self.cfg.order[to.index()] <= self.cfg.order[from.index()] {
+            self.br(Label::Loop(to));
+        } else if self.merge[to.index()] {
+            self.br(Label::Merge(to));
+        } else {
+            debug_assert_eq!(self.dom.idom[to.index()], Some(from));
+            self.tree(to);
+        }
+    }
+
+    /// The phis of `to` take their values from `from`, all at once: the
+    /// sources go on the operand stack, then into the phis.
+    fn phi_copies(&mut self, from: Block, to: Block) {
+        let f = self.f;
+        let moves: Vec<(Value, Value)> = f
+            .block(to)
+            .insts
+            .iter()
+            .map_while(|&v| match f.inst(v) {
+                Inst::Phi(incoming) => Some((v, incoming.iter().find(|x| x.0 == from).map(|x| x.1))),
+                _ => None,
+            })
+            .filter_map(|(v, x)| x.filter(|&x| x != v).map(|x| (v, x)))
+            .collect();
+        for &(_, src) in &moves {
+            self.get(src);
+        }
+        for &(dst, _) in moves.iter().rev() {
+            self.set(dst);
+        }
+    }
+
+    /// The fallback for irreducible graphs: a `loop` around one `block` per
+    /// basic block, in reverse postorder, the first innermost; a `br_table`
+    /// on the number of the next block leaves the `block` that its code
+    /// follows. Every edge sets that number and branches back to the `loop`.
+    fn dispatch_loop(&mut self) {
+        let label = self.new_local(ValType::I32);
+        self.dispatch = Some(label);
+        let order = self.cfg.rpo.clone();
+        self.open(op::LOOP, Label::Dispatch);
+        for _ in &order {
+            self.open(op::BLOCK, Label::Other);
+        }
+        self.local_get(label);
+        self.op(op::BR_TABLE);
+        self.u(order.len() as u32);
+        for i in 0..order.len() {
+            self.u(i as u32);
+        }
+        self.u(0);
+        for &b in &order {
+            self.close();
+            self.body(b);
+            self.terminator(b);
+        }
+        self.close();
+    }
+
+    fn terminator(&mut self, b: Block) {
+        let f = self.f;
+        match &f.block(b).term {
+            Term::Ret(v) => {
+                if let Some(frame) = &self.frame {
+                    let saved = frame.saved;
+                    self.local_get(saved);
+                    self.op(op::GLOBAL_SET);
+                    self.u(self.cx.sp_global);
+                }
+                if let Some(v) = v {
+                    self.get(*v);
+                }
+                for l in self.extra_ret_locals.clone() {
+                    self.local_get(l);
+                }
+                self.op(op::RETURN);
+            }
+            Term::Jump(t) => self.branch(b, *t),
+            Term::Br(_, t, e) if t == e => self.branch(b, *t),
+            Term::Br(c, t, e) => {
+                self.get(*c);
+                self.condition(f.value_type(*c));
+                self.open(op::IF, Label::Other);
+                self.branch(b, *t);
+                self.op(op::ELSE);
+                self.branch(b, *e);
+                self.close();
+            }
+            Term::Switch(x, cases, default) => self.switch(b, *x, cases, *default),
+            Term::Trap => self.op(op::UNREACHABLE),
+        }
+    }
+
+    /// Turns an integer on the stack into an `i32` condition.
+    fn condition(&mut self, t: Type) {
+        if valtype(t) == ValType::I64 {
+            self.i64c(0);
+            self.op(op::I64_NE);
+        }
+    }
+
+    /// A switch: one `block` per distinct target, the first innermost, and in
+    /// the innermost a `br_table` (dense cases) or a chain of comparisons
+    /// (sparse cases) that leaves the `block` of the target.
+    fn switch(&mut self, b: Block, x: Value, cases: &[(u64, Block)], default: Block) {
+        let t = self.f.value_type(x);
+        let is64 = valtype(t) == ValType::I64;
+        let mut arms: Vec<Block> = vec![];
+        for &s in cases.iter().map(|c| &c.1).chain([&default]) {
+            if !arms.contains(&s) {
+                arms.push(s);
+            }
+        }
+        let arm = |s: Block| arms.iter().position(|&a| a == s).expect("an arm per target") as u32;
+        // Cases the value cannot hold never match; the first of equal cases wins.
+        let limit = if is64 { u64::MAX } else { t.mask().min(u32::MAX as u64) };
+        let mut live: Vec<(u64, u32)> = vec![];
+        for &(c, s) in cases {
+            if c <= limit && !live.iter().any(|l| l.0 == c) {
+                live.push((c, arm(s)));
+            }
+        }
+        let default_arm = arm(default);
+        for _ in &arms {
+            self.open(op::BLOCK, Label::Other);
+        }
+        let min = live.iter().map(|l| l.0).min().unwrap_or(0);
+        let max = live.iter().map(|l| l.0).max().unwrap_or(0);
+        let range = max - min + 1;
+        if !live.is_empty() && range <= 1024 && range <= 4 * live.len() as u64 + 4 {
+            let table: Vec<u32> =
+                (0..range).map(|i| live.iter().find(|l| l.0 == min + i).map_or(default_arm, |l| l.1)).collect();
+            self.get(x);
+            if is64 {
+                let tmp = self.scratch(ValType::I64);
+                if min != 0 {
+                    self.i64c(min as i64);
+                    self.op(op::I64_SUB);
+                }
+                self.op(op::LOCAL_TEE);
+                self.u(tmp);
+                self.i64c(range as i64);
+                self.op(op::I64_GE_U);
+                self.op(op::BR_IF);
+                self.u(default_arm);
+                self.local_get(tmp);
+                self.op(op::I32_WRAP_I64);
+            } else if min != 0 {
+                self.i32c(min as u32 as i32);
+                self.op(op::I32_SUB);
+            }
+            self.op(op::BR_TABLE);
+            self.u(table.len() as u32);
+            for a in table {
+                self.u(a);
+            }
+            self.u(default_arm);
+        } else {
+            for &(c, a) in &live {
+                self.get(x);
+                if is64 {
+                    self.i64c(c as i64);
+                    self.op(op::I64_EQ);
+                } else {
+                    self.i32c(c as u32 as i32);
+                    self.op(op::I32_EQ);
+                }
+                self.op(op::BR_IF);
+                self.u(a);
+            }
+            self.op(op::BR);
+            self.u(default_arm);
+        }
+        for s in arms.clone() {
+            self.close();
+            self.branch(b, s);
+        }
+    }
+
+    // ---- Instructions ----
+
+    fn body(&mut self, b: Block) {
+        let f = self.f;
+        for &v in &f.block(b).insts {
+            self.inst(v);
+        }
+    }
+
+    fn inst(&mut self, v: Value) {
+        let f = self.f;
+        let ty = f.ty(v);
+        let t = ty.unwrap_or(Type::I64);
+        match f.inst(v) {
+            Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop => return,
+            Inst::Iconst(x) => match valtype(t) {
+                ValType::I64 => self.i64c(*x as i64),
+                _ => self.i32c(*x as u32 as i32),
+            },
+            Inst::Fconst(x) => {
+                if t == Type::F32 {
+                    self.op(op::F32_CONST);
+                    self.code.extend_from_slice(&(*x as f32).to_bits().to_le_bytes());
+                } else {
+                    self.op(op::F64_CONST);
+                    self.code.extend_from_slice(&x.to_bits().to_le_bytes());
+                }
+            }
+            Inst::Bin(o, a, b) if o.is_float() => {
+                self.get(*a);
+                self.get(*b);
+                let base = if t == Type::F32 { op::F32_ADD } else { op::F64_ADD };
+                let k = match o {
+                    BinOp::FAdd => 0,
+                    BinOp::FSub => 1,
+                    BinOp::FMul => 2,
+                    _ => 3,
+                };
+                self.op(base + k);
+            }
+            Inst::Bin(o, a, b) => self.int_binary(*o, t, *a, *b),
+            Inst::Unary(UnOp::FNeg, a) => {
+                self.get(*a);
+                self.op(if t == Type::F32 { op::F32_NEG } else { op::F64_NEG });
+            }
+            Inst::Unary(UnOp::Neg, a) => {
+                if valtype(t) == ValType::I64 {
+                    self.i64c(0);
+                    self.get(*a);
+                    self.op(op::I64_SUB);
+                } else {
+                    self.i32c(0);
+                    self.get(*a);
+                    self.op(op::I32_SUB);
+                    self.mask(t);
+                }
+            }
+            Inst::Unary(UnOp::Not, a) => {
+                self.get(*a);
+                if valtype(t) == ValType::I64 {
+                    self.i64c(-1);
+                    self.op(op::I64_XOR);
+                } else {
+                    self.i32c(if narrow(t) { t.mask() as i32 } else { -1 });
+                    self.op(op::I32_XOR);
+                }
+            }
+            Inst::Icmp(c, a, b) => {
+                let at = f.value_type(*a);
+                let signed = matches!(c, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+                self.get(*a);
+                if signed {
+                    self.sext(at);
+                }
+                self.get(*b);
+                if signed {
+                    self.sext(at);
+                }
+                let k = match c {
+                    ICond::Eq => 0,
+                    ICond::Ne => 1,
+                    ICond::Slt => 2,
+                    ICond::Ult => 3,
+                    ICond::Sgt => 4,
+                    ICond::Ugt => 5,
+                    ICond::Sle => 6,
+                    ICond::Ule => 7,
+                    ICond::Sge => 8,
+                    ICond::Uge => 9,
+                };
+                self.op(if valtype(at) == ValType::I64 { op::I64_EQ } else { op::I32_EQ } + k);
+            }
+            Inst::Fcmp(c, a, b) => {
+                let at = f.value_type(*a);
+                self.get(*a);
+                self.get(*b);
+                let k = match c {
+                    FCond::Eq => 0,
+                    FCond::Ne => 1,
+                    FCond::Lt => 2,
+                    FCond::Gt => 3,
+                    FCond::Le => 4,
+                    FCond::Ge => 5,
+                };
+                self.op(if at == Type::F32 { op::F32_EQ } else { op::F64_EQ } + k);
+            }
+            Inst::Cast(o, a) => {
+                self.get(*a);
+                self.cast(*o, f.value_type(*a), t);
+            }
+            Inst::Select(c, a, b) => {
+                self.get(*a);
+                self.get(*b);
+                self.get(*c);
+                self.condition(f.value_type(*c));
+                self.op(op::SELECT);
+            }
+            Inst::Load(a, off) => {
+                let off = self.address(*a, *off);
+                let (opcode, align) = match t {
+                    Type::I8 => (op::I32_LOAD8_U, 0),
+                    Type::I16 => (op::I32_LOAD16_U, 1),
+                    Type::I32 => (op::I32_LOAD, 2),
+                    Type::F32 => (op::F32_LOAD, 2),
+                    Type::F64 => (op::F64_LOAD, 3),
+                    Type::I64 | Type::Ptr => (op::I64_LOAD, 3),
+                };
+                self.op(opcode);
+                self.memarg(align, off);
+                if t == Type::Ptr {
+                    // Addresses take 8 bytes in memory, as in the IR.
+                    self.op(op::I32_WRAP_I64);
+                }
+            }
+            Inst::Store(x, a, off) => {
+                let off = self.address(*a, *off);
+                let xt = f.value_type(*x);
+                self.get(*x);
+                let (opcode, align) = match xt {
+                    Type::I8 => (op::I32_STORE8, 0),
+                    Type::I16 => (op::I32_STORE16, 1),
+                    Type::I32 => (op::I32_STORE, 2),
+                    Type::F32 => (op::F32_STORE, 2),
+                    Type::F64 => (op::F64_STORE, 3),
+                    Type::I64 => (op::I64_STORE, 3),
+                    Type::Ptr => {
+                        self.op(op::I64_EXTEND_I32_U);
+                        (op::I64_STORE, 3)
+                    }
+                };
+                self.op(opcode);
+                self.memarg(align, off);
+            }
+            Inst::Slot { size, .. } => {
+                let (fp, at) = (self.frame.as_ref().expect("a frame for the slots").fp, self.slot_offset[&v]);
+                self.local_get(fp);
+                if at != 0 {
+                    self.i32c(at as i32);
+                    self.op(op::I32_ADD);
+                }
+                self.op(op::LOCAL_TEE);
+                self.u(self.local(v));
+                // A slot starts with zeros, as in the interpreter.
+                self.i32c(0);
+                self.i32c(*size as i32);
+                self.fc(op::MEMORY_FILL);
+                self.op(0);
+                return;
+            }
+            Inst::Addr(s) => {
+                let a = self.cx.symbols[s.as_str()];
+                self.i32c(a as i32);
+            }
+            Inst::Call(callee, args) => {
+                for &a in args {
+                    self.get(a);
+                }
+                self.op(op::CALL);
+                if let Some(&(idx, g)) = self.cx.functions.get(callee.as_str()) {
+                    self.u(idx);
+                    let (ret, extras) = (g.ret.is_some(), g.extra_rets.len() as u32);
+                    self.take_results(v, ret, extras, false);
+                } else {
+                    let idx = self.cx.import_index[callee.as_str()];
+                    self.u(idx);
+                    let extras = self.cx.imports[idx as usize].ty.results.len().saturating_sub(1) as u32;
+                    self.take_results(v, ty.is_some(), extras, true);
+                }
+                return;
+            }
+            Inst::CallInd(p, args) => {
+                let sig = implied_signature(f, v, args, &self.results_of).expect("checked before");
+                let extras = sig.results.len().saturating_sub(1) as u32;
+                let type_idx = self.cx.type_index(sig);
+                for &a in args {
+                    self.get(a);
+                }
+                self.get(*p);
+                self.op(op::CALL_INDIRECT);
+                self.u(type_idx);
+                self.op(0);
+                self.take_results(v, ty.is_some(), extras, false);
+                return;
+            }
+            Inst::Sys(SysOp::Write, args) => {
+                for &a in args {
+                    self.get(a);
+                }
+                self.op(op::CALL);
+                self.u(self.cx.import_index["write"]);
+            }
+            Inst::Sys(SysOp::Exit, args) => {
+                self.get(args[0]);
+                self.op(op::CALL);
+                self.u(self.cx.import_index["exit"]);
+                self.op(op::UNREACHABLE);
+                return;
+            }
+            Inst::Copy(a) => self.get(*a),
+            Inst::RetExtra(n, x) => {
+                self.get(*x);
+                let l = self.extra_ret_locals[*n as usize - 1];
+                self.local_set(l);
+                return;
+            }
+        }
+        if ty.is_some() {
+            self.set(v);
+        }
+    }
+
+    /// After a call: the further results (on top of the stack) go to their
+    /// `result` instructions, then the first result to the call's value.
+    /// `ret`: whether the callee gives a first result. `host`: results of a
+    /// host function, whose narrow integers are masked.
+    fn take_results(&mut self, call: Value, ret: bool, extras: u32, host: bool) {
+        let f = self.f;
+        let found = self.results_of.get(&call).cloned().unwrap_or_default();
+        for n in (1..=extras).rev() {
+            match found.iter().find(|x| x.0 == n) {
+                Some(&(_, r)) => {
+                    if host {
+                        self.mask(f.value_type(r));
+                    }
+                    self.set(r)
+                }
+                None => self.op(op::DROP),
+            }
+        }
+        match (ret, f.ty(call)) {
+            (true, Some(t)) => {
+                if host {
+                    self.mask(t);
+                }
+                self.set(call)
+            }
+            (true, None) => self.op(op::DROP),
+            (false, Some(t)) => {
+                // The interpreter gives 0 for a call to a function without result.
+                match valtype(t) {
+                    ValType::I32 => self.i32c(0),
+                    ValType::I64 => self.i64c(0),
+                    ValType::F32 => {
+                        self.op(op::F32_CONST);
+                        self.code.extend_from_slice(&[0; 4]);
+                    }
+                    ValType::F64 => {
+                        self.op(op::F64_CONST);
+                        self.code.extend_from_slice(&[0; 8]);
+                    }
+                }
+                self.set(call)
+            }
+            (false, None) => {}
+        }
+    }
+
+    /// An integer operation: on `i32` for the narrow types, which are kept
+    /// zero-extended (results that can overflow the width are masked; signed
+    /// operations read sign-extended operands).
+    fn int_binary(&mut self, o: BinOp, t: Type, a: Value, b: Value) {
+        let is64 = valtype(t) == ValType::I64;
+        let base = if is64 { op::I64_ADD } else { op::I32_ADD };
+        // The offsets of the operations from `add`, the same for i32 and i64.
+        let k = match o {
+            BinOp::Add => 0,
+            BinOp::Sub => 1,
+            BinOp::Mul => 2,
+            BinOp::SDiv => 3,
+            BinOp::UDiv => 4,
+            BinOp::SRem => 5,
+            BinOp::URem => 6,
+            BinOp::And => 7,
+            BinOp::Or => 8,
+            BinOp::Xor => 9,
+            BinOp::Shl => 10,
+            BinOp::AShr => 11,
+            BinOp::LShr => 12,
+            _ => unreachable!("float operation"),
+        };
+        let signed = matches!(o, BinOp::SDiv | BinOp::SRem | BinOp::AShr);
+        if matches!(o, BinOp::SDiv | BinOp::SRem) && (o == BinOp::SRem || narrow(t)) {
+            // MIN / -1 overflows: wasm traps on it only for a full-width
+            // division, and the remainder gives 0. The IR traps in every case.
+            self.overflow_check(t, a, b);
+        }
+        self.get(a);
+        if signed {
+            self.sext(t);
+        }
+        self.get(b);
+        if matches!(o, BinOp::SDiv | BinOp::SRem) {
+            self.sext(t);
+        }
+        if matches!(o, BinOp::Shl | BinOp::AShr | BinOp::LShr) && narrow(t) {
+            // The shift amount is taken modulo the width.
+            self.i32c(t.bits() as i32 - 1);
+            self.op(op::I32_AND);
+        }
+        self.op(base + k);
+        if !matches!(o, BinOp::UDiv | BinOp::URem | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::LShr) {
+            self.mask(t);
+        }
+    }
+
+    /// Traps when `a` is the smallest signed integer of its type and `b` is -1.
+    fn overflow_check(&mut self, t: Type, a: Value, b: Value) {
+        self.get(a);
+        if valtype(t) == ValType::I64 {
+            self.i64c(i64::MIN);
+            self.op(op::I64_EQ);
+            self.get(b);
+            self.i64c(-1);
+            self.op(op::I64_EQ);
+        } else {
+            let bits = if narrow(t) { t.bits() } else { 32 };
+            self.i32c((1u32 << (bits - 1)) as i32);
+            self.op(op::I32_EQ);
+            self.get(b);
+            self.i32c(if narrow(t) { t.mask() as i32 } else { -1 });
+            self.op(op::I32_EQ);
+        }
+        self.op(op::I32_AND);
+        self.trap_if();
+    }
+
+    /// A conversion of the value on the stack, from `from` to `to`.
+    fn cast(&mut self, o: CastOp, from: Type, to: Type) {
+        let (wf, wt) = (valtype(from), valtype(to));
+        match o {
+            CastOp::Zext => {
+                if wf == ValType::I32 && wt == ValType::I64 {
+                    self.op(op::I64_EXTEND_I32_U);
+                }
+            }
+            CastOp::Sext => {
+                self.sext(from);
+                if wt == ValType::I64 {
+                    self.op(op::I64_EXTEND_I32_S);
+                } else {
+                    self.mask(to);
+                }
+            }
+            CastOp::Trunc => {
+                if wf == ValType::I64 && wt == ValType::I32 {
+                    self.op(op::I32_WRAP_I64);
+                }
+                self.mask(to);
+            }
+            CastOp::Bitcast => match (from, to) {
+                (Type::Ptr, Type::I64) => self.op(op::I64_EXTEND_I32_U),
+                (Type::I64, Type::Ptr) => self.op(op::I32_WRAP_I64),
+                (Type::I32, Type::F32) => self.op(op::F32_REINTERPRET_I32),
+                (Type::F32, Type::I32) => self.op(op::I32_REINTERPRET_F32),
+                (Type::I64, Type::F64) => self.op(op::F64_REINTERPRET_I64),
+                (Type::F64, Type::I64) => self.op(op::I64_REINTERPRET_F64),
+                (Type::Ptr, Type::F64) => {
+                    self.op(op::I64_EXTEND_I32_U);
+                    self.op(op::F64_REINTERPRET_I64);
+                }
+                (Type::F64, Type::Ptr) => {
+                    self.op(op::I64_REINTERPRET_F64);
+                    self.op(op::I32_WRAP_I64);
+                }
+                _ => {}
+            },
+            CastOp::FToSI | CastOp::FToUI => {
+                let unsigned = o == CastOp::FToUI;
+                let k = if from == Type::F64 { 2 } else { 0 } + unsigned as u32;
+                match to {
+                    Type::I64 => self.fc(op::I64_TRUNC_SAT_F32_S + k),
+                    Type::Ptr => {
+                        self.fc(op::I64_TRUNC_SAT_F32_S + k);
+                        self.op(op::I32_WRAP_I64);
+                    }
+                    Type::I32 => self.fc(op::I32_TRUNC_SAT_F32_S + k),
+                    _ => {
+                        // Saturate to 32 bits, then clamp to the narrow range.
+                        self.fc(op::I32_TRUNC_SAT_F32_S + k);
+                        let s = self.scratch(ValType::I32);
+                        if unsigned {
+                            self.clamp(s, to.mask() as i32, op::I32_LT_U);
+                        } else {
+                            let half = 1i32 << (to.bits() - 1);
+                            self.clamp(s, half - 1, op::I32_LT_S); // min(x, max)
+                            self.clamp(s, -half, op::I32_GT_S); // max(x, min)
+                            self.mask(to);
+                        }
+                    }
+                }
+            }
+            CastOp::SIToF | CastOp::UIToF => {
+                let f32 = to == Type::F32;
+                let opcode = match (o, wf, from) {
+                    (_, ValType::I32, Type::Ptr) | (CastOp::UIToF, ValType::I32, _) => {
+                        if f32 {
+                            op::F32_CONVERT_I32_U
+                        } else {
+                            op::F64_CONVERT_I32_U
+                        }
+                    }
+                    (CastOp::SIToF, ValType::I32, _) => {
+                        self.sext(from);
+                        if f32 { op::F32_CONVERT_I32_S } else { op::F64_CONVERT_I32_S }
+                    }
+                    (CastOp::SIToF, _, _) => {
+                        if f32 {
+                            op::F32_CONVERT_I64_S
+                        } else {
+                            op::F64_CONVERT_I64_S
+                        }
+                    }
+                    _ => {
+                        if f32 {
+                            op::F32_CONVERT_I64_U
+                        } else {
+                            op::F64_CONVERT_I64_U
+                        }
+                    }
+                };
+                self.op(opcode);
+            }
+            CastOp::FExt => self.op(op::F64_PROMOTE_F32),
+            CastOp::FTrunc => self.op(op::F32_DEMOTE_F64),
+        }
+    }
+
+    /// Replaces `x` on the stack by `x cmp bound ? x : bound`, through the
+    /// scratch local `s`.
+    fn clamp(&mut self, s: u32, bound: i32, cmp: u8) {
+        self.op(op::LOCAL_TEE);
+        self.u(s);
+        self.i32c(bound);
+        self.local_get(s);
+        self.i32c(bound);
+        self.op(cmp);
+        self.op(op::SELECT);
+    }
+}
