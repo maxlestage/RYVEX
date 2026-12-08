@@ -26,6 +26,10 @@ pub struct Outcome {
     pub steps: u64,
 }
 
+/// A function called after every instruction: the function, the block, the
+/// instruction and its result, and the depth of calls.
+pub type Trace<'m> = Box<dyn FnMut(&Function, Block, Value, u64, usize) + 'm>;
+
 pub struct Interpreter<'m> {
     module: &'m Module,
     mem: Vec<u8>,
@@ -41,7 +45,7 @@ pub struct Interpreter<'m> {
     depth: usize,
     /// Called after every instruction with a value: the function, the block,
     /// the instruction and its result, and the depth of calls.
-    pub trace: Option<Box<dyn FnMut(&Function, Block, Value, u64, usize) + 'm>>,
+    pub trace: Option<Trace<'m>>,
 }
 
 enum Stop {
