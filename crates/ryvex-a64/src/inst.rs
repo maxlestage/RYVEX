@@ -151,8 +151,6 @@ impl Mem {
 pub enum FrameRef {
     Slot(u32),
     Spill(u32),
-    /// The n-th 8-byte argument passed on the stack to this function.
-    InArg(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -265,14 +263,27 @@ pub enum Inst {
         src: Reg,
         at: FrameRef,
     },
+    /// An argument passed on the stack to this function, `off` bytes above
+    /// the saved x29 and x30.
+    LoadArg {
+        m: Mem,
+        dst: Reg,
+        off: u32,
+    },
     /// An outgoing argument, at `sp + off`.
     StoreArg {
-        float: bool,
+        m: Mem,
         src: Reg,
         off: u32,
     },
     /// `adrp` + `add`.
     AddrSym {
+        dst: Reg,
+        sym: String,
+    },
+    /// `adrp` + `ldr`: the address of a symbol of another image, read from
+    /// the entry of the global offset table the linker makes for it.
+    AddrGot {
         dst: Reg,
         sym: String,
     },
@@ -398,7 +409,9 @@ impl MachInst for Inst {
             | Inst::Cset { dst, .. }
             | Inst::AddrFrame { dst, .. }
             | Inst::LoadFrame { dst, .. }
-            | Inst::AddrSym { dst, .. } => f(dst, Def),
+            | Inst::LoadArg { dst, .. }
+            | Inst::AddrSym { dst, .. }
+            | Inst::AddrGot { dst, .. } => f(dst, Def),
             Inst::Alu { dst, a, b, .. }
             | Inst::Csel { dst, a, b, .. }
             | Inst::FAlu { dst, a, b, .. }
@@ -472,7 +485,6 @@ impl Frame {
         match at {
             FrameRef::Slot(i) => (SP, self.slot_offsets[i as usize] as i64),
             FrameRef::Spill(i) => (SP, self.spill_base as i64 + 8 * i as i64),
-            FrameRef::InArg(i) => (FP, 16 + 8 * i as i64),
         }
     }
 }
@@ -695,9 +707,8 @@ impl Asm {
                 let (base, off) = frame.place(*at);
                 self.mem(if *float { Mem::D } else { Mem::X }, false, Asm::reg_num(*src), base as u32, off)
             }
-            Inst::StoreArg { float, src, off } => {
-                self.mem(if *float { Mem::D } else { Mem::X }, false, Asm::reg_num(*src), SP as u32, *off as i64)
-            }
+            Inst::LoadArg { m, dst, off } => self.mem(*m, true, Asm::reg_num(*dst), FP as u32, 16 + *off as i64),
+            Inst::StoreArg { m, src, off } => self.mem(*m, false, Asm::reg_num(*src), SP as u32, *off as i64),
             Inst::AddrSym { dst, sym } => {
                 let rd = gpr(*dst);
                 let at = self.code.len() as u32;
@@ -715,6 +726,15 @@ impl Asm {
                     addend: 0,
                 });
                 self.w(add_imm(true, false, rd, rd, 0, false));
+            }
+            Inst::AddrGot { dst, sym } => {
+                let rd = gpr(*dst);
+                let at = self.code.len() as u32;
+                let reloc = |offset, kind| CodeReloc { offset, kind, symbol: sym.clone(), addend: 0 };
+                self.relocs.push(reloc(at, RelocKind::A64GotPage21));
+                self.w(0x9000_0000 | rd); // adrp rd, sym@GOTPAGE
+                self.relocs.push(reloc(at + 4, RelocKind::A64GotLo12));
+                self.w(mem_scaled(Mem::X, true, rd, rd, 0)); // ldr rd, [rd, sym@GOTPAGEOFF]
             }
             Inst::CallSym { sym, .. } => {
                 let at = self.code.len() as u32;

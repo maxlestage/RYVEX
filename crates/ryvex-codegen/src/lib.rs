@@ -2,7 +2,10 @@
 //! relocations, data), the register allocator, the preparation of the IR for
 //! instruction selection, and the writers of ELF objects and executables.
 
+pub mod darwin;
 pub mod elf;
+pub mod ld64;
+pub mod macho;
 pub mod prepare;
 pub mod regalloc;
 pub mod runtime;
@@ -139,6 +142,9 @@ pub enum RelocKind {
     /// 4 bytes: the address minus the address of the field (x86-64
     /// `lea [rip + ...]`; the addend usually is -4).
     PcRel32,
+    /// 4 bytes, as `PcRel32`, of an x86-64 `mov` that reads the address of
+    /// the symbol from the global offset table the linker builds (Mach-O).
+    GotPcRel32,
     /// 4 bytes, as `PcRel32`, of an x86-64 `call`: the symbol is a function,
     /// which a system linker may reach through a PLT entry.
     Call32,
@@ -148,6 +154,11 @@ pub enum RelocKind {
     A64AdrPage21,
     /// AArch64 `add` after `adrp`: the low 12 bits.
     A64AddLo12,
+    /// AArch64 `adrp` to the page of the entry of the global offset table
+    /// that holds the address of the symbol (Mach-O).
+    A64GotPage21,
+    /// AArch64 `ldr` after that `adrp`: the low 12 bits of the entry.
+    A64GotLo12,
     /// RISC-V `auipc` + `jalr` pair for a call.
     RvCall,
     /// RISC-V `auipc`: the high 20 bits of a relative address.
@@ -233,7 +244,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     match obj.os {
         Os::Linux => elf::write_object(obj),
         Os::Windows => Err(Error("PE/COFF objects are not written yet".into())),
-        Os::Macos => Err(Error("Mach-O objects are not written yet".into())),
+        Os::Macos => macho::write_object(obj),
     }
 }
 

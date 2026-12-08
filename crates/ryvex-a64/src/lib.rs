@@ -1,13 +1,15 @@
 //! The AArch64 backend of RYVEX: the AAPCS64 calling convention, machine code
-//! written word by word, ELF objects and executables without any other tool.
+//! written word by word, ELF objects and executables without any other tool;
+//! and the convention of macOS on Apple Silicon (see [`darwin`]).
 
+pub mod darwin;
 pub mod inst;
 pub mod lower;
 
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Object, RelocKind, Result};
+use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Object, Os, RelocKind, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
 pub struct A64;
@@ -49,10 +51,15 @@ impl RegInfo for Regs {
     }
 }
 
-/// Compiles one function.
+/// Compiles one function, for Linux.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    compile_function_for(f, lower::Conv::Aapcs64)
+}
+
+/// Compiles one function with the calling convention of a system.
+pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledFunction> {
     let prepared = Prepared::new(f);
-    let mut lowered = lower::lower(&prepared);
+    let mut lowered = lower::lower(&prepared, conv);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, from sp up: outgoing arguments, spills, slots, saved
     // registers; then x29 and x30.
@@ -99,7 +106,15 @@ impl Backend for A64 {
 
     fn compile(&self, module: &Module) -> Result<Object> {
         let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::Aarch64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+        Ok(Object { arch: Arch::Aarch64, os: Os::Linux, functions, data: module.data.clone() })
+    }
+
+    fn compile_for(&self, module: &Module, os: Os) -> Result<Object> {
+        match os {
+            Os::Linux => self.compile(module),
+            Os::Macos => darwin::compile(module, &darwin::Variadic::libc()),
+            Os::Windows => Err(ryvex_codegen::Error("aarch64 code is not generated for windows yet".into())),
+        }
     }
 }
 
@@ -137,4 +152,25 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut obj = A64.compile(&module)?;
     obj.functions.insert(0, start(returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// x18 is the platform's register (macOS forbids its use, Linux may give
+    /// it a meaning): nothing is ever put in it. The frame pointer, the link
+    /// register and the registers kept for memory operands and the assembler
+    /// are not given to values either.
+    #[test]
+    fn the_register_of_the_platform_is_never_used() {
+        let scratch = Regs.scratch(Class::Int);
+        for reserved in [18, AT, IP0, IP1, FP, LR, SP] {
+            assert!(!Regs.allocatable(Class::Int).contains(&reserved), "x{reserved}");
+        }
+        assert!(!scratch.contains(&18) && AT != 18);
+        assert!(!INT_ARGS.contains(&18) && !CALLEE_SAVED.contains(&18));
+        // A call may change it, as far as the allocator knows.
+        assert_ne!(CALLER_SAVED & (1 << 18), 0);
+    }
 }

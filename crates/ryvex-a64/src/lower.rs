@@ -9,6 +9,7 @@
 use crate::inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
+use ryvex_codegen::{Os, darwin};
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
@@ -19,8 +20,35 @@ pub struct Lowered {
     pub outgoing: u32,
 }
 
+/// The calling convention of the system a function is compiled for, and what
+/// it needs to know that the IR does not say.
+#[derive(Clone, Copy)]
+pub enum Conv<'a> {
+    /// AAPCS64, as Linux follows it.
+    Aapcs64,
+    /// The convention of macOS, see [`classify_darwin`].
+    Darwin {
+        /// Whether the module defines a symbol: the address of any other is
+        /// read from the global offset table, as it may be in another image.
+        defined: &'a dyn Fn(&str) -> bool,
+        /// The number of named parameters of a function that takes variable
+        /// arguments; `None` for the others.
+        variadic: &'a dyn Fn(&str) -> Option<usize>,
+    },
+}
+
+impl Conv<'_> {
+    pub fn os(&self) -> Os {
+        match self {
+            Conv::Aapcs64 => Os::Linux,
+            Conv::Darwin { .. } => Os::Macos,
+        }
+    }
+}
+
 struct Lower<'a> {
     p: &'a Prepared,
+    conv: Conv<'a>,
     code: VCode<Inst>,
     vregs: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
@@ -78,16 +106,17 @@ fn fcond(c: FCond) -> Cond {
     }
 }
 
-/// Where the arguments of a call go: a register, or 8 bytes on the stack.
-#[derive(Clone, Copy, Debug)]
+/// Where an argument of a call goes: a register, or the stack, `off` bytes
+/// from its top, stored as `m`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgLoc {
     Reg(u8),
-    Stack(u32),
+    Stack { off: u32, m: Mem },
 }
 
 /// AAPCS64: integers in x0 to x7, floats in v0 to v7, the others on the
 /// stack, 8 bytes each, in order. With `sret`, the first argument is the
-/// address of the result, in x8.
+/// address of the result, in x8. Gives the places and the bytes of stack.
 pub fn classify(types: &[Type], sret: bool) -> (Vec<ArgLoc>, u32) {
     let (mut ni, mut nf, mut stack) = (0, 0, 0);
     let locs = types
@@ -103,12 +132,47 @@ pub fn classify(types: &[Type], sret: bool) -> (Vec<ArgLoc>, u32) {
                 ni += 1;
                 ArgLoc::Reg(INT_ARGS[ni as usize - 1])
             } else {
-                stack += 1;
-                ArgLoc::Stack(stack - 1)
+                stack += 8;
+                ArgLoc::Stack { off: stack - 8, m: if t.is_float() { Mem::D } else { Mem::X } }
             }
         })
         .collect();
     (locs, stack)
+}
+
+/// The convention of macOS on Apple Silicon. Registers are given as by
+/// AAPCS64, but an argument on the stack takes its own size there, aligned
+/// to it, not 8 bytes. `named` is the number of named parameters of a callee
+/// that takes variable arguments (the address of the result of `sret` not
+/// counted): the arguments after them all go on the stack, 8 bytes each,
+/// whatever registers are left. Gives the places and the bytes of stack, a
+/// multiple of 8.
+pub fn classify_darwin(types: &[Type], sret: bool, named: Option<usize>) -> (Vec<ArgLoc>, u32) {
+    let (mut ni, mut nf, mut stack) = (0, 0, 0u32);
+    let locs = types
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            if sret && i == 0 {
+                ArgLoc::Reg(X8)
+            } else if named.is_some_and(|n| i - sret as usize >= n) {
+                let off = stack.next_multiple_of(8);
+                stack = off + 8;
+                ArgLoc::Stack { off, m: if t.is_float() { mem_kind(t) } else { Mem::X } }
+            } else if t.is_float() && nf < 8 {
+                nf += 1;
+                ArgLoc::Reg(V0 + nf - 1)
+            } else if !t.is_float() && ni < 8 {
+                ni += 1;
+                ArgLoc::Reg(INT_ARGS[ni as usize - 1])
+            } else {
+                let off = stack.next_multiple_of(t.bytes());
+                stack = off + t.bytes();
+                ArgLoc::Stack { off, m: mem_kind(t) }
+            }
+        })
+        .collect();
+    (locs, stack.next_multiple_of(8))
 }
 
 /// The registers of the results of a call: integers in x0 then x1, floats in
@@ -129,10 +193,11 @@ pub fn result_regs(types: &[Type]) -> Vec<u8> {
         .collect()
 }
 
-pub fn lower(p: &Prepared) -> Lowered {
+pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
+        conv,
         code: VCode { blocks: vec![], classes: vec![] },
         vregs: vec![None; f.insts.len()],
         slots: vec![],
@@ -231,9 +296,22 @@ impl Lower<'_> {
         if t.is_float() { self.e(Inst::MovF { dst, src }) } else { self.e(Inst::Mov { wide: true, dst, src }) }
     }
 
+    /// Where the arguments of a call to `callee` go, or the parameters of
+    /// the function itself.
+    fn classify(&self, types: &[Type], sret: bool, callee: Option<&str>) -> (Vec<ArgLoc>, u32) {
+        match self.conv {
+            Conv::Aapcs64 => classify(types, sret),
+            Conv::Darwin { defined, variadic } => {
+                // A function of the module has the parameters the IR gives it.
+                let named = callee.filter(|c| !defined(c)).and_then(variadic);
+                classify_darwin(types, sret, named)
+            }
+        }
+    }
+
     fn params(&mut self) {
         let f = &self.p.func;
-        let (locs, _) = classify(&f.params, f.sret);
+        let (locs, _) = self.classify(&f.params, f.sret, None);
         let params: Vec<(Value, u32)> = f
             .block(f.entry())
             .insts
@@ -250,7 +328,7 @@ impl Lower<'_> {
             let d = self.reg(v);
             match locs[i as usize] {
                 ArgLoc::Reg(r) => self.mov(t, d, Reg::phys(r)),
-                ArgLoc::Stack(k) => self.e(Inst::LoadFrame { float: t.is_float(), dst: d, at: FrameRef::InArg(k) }),
+                ArgLoc::Stack { off, m } => self.e(Inst::LoadArg { m, dst: d, off }),
             }
             self.canonical(d, t);
         }
@@ -265,14 +343,14 @@ impl Lower<'_> {
         result: Option<Value>,
     ) {
         let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect();
-        let (locs, stack) = classify(&types, sret);
-        self.outgoing = self.outgoing.max(stack * 8);
+        let (locs, stack) = self.classify(&types, sret, target.as_deref().ok());
+        self.outgoing = self.outgoing.max(stack);
         let mut arg_regs = vec![];
         // Stack arguments first: they may need registers of their own.
         for (&a, loc) in args.iter().zip(&locs) {
-            if let ArgLoc::Stack(k) = loc {
+            if let ArgLoc::Stack { off, m } = *loc {
                 let r = self.reg(a);
-                self.e(Inst::StoreArg { float: self.ty(a).is_float(), src: r, off: 8 * *k });
+                self.e(Inst::StoreArg { m, src: r, off });
             }
         }
         for (&a, loc) in args.iter().zip(&locs) {
@@ -388,12 +466,22 @@ impl Lower<'_> {
             }
             I::Addr(sym) => {
                 let d = self.reg(v);
-                self.e(Inst::AddrSym { dst: d, sym })
+                match self.conv {
+                    Conv::Darwin { defined, .. } if !defined(&sym) => self.e(Inst::AddrGot { dst: d, sym }),
+                    _ => self.e(Inst::AddrSym { dst: d, sym }),
+                }
             }
             I::Call(callee, args, sret) => self.call(&args, sret, t, Ok(callee), t.map(|_| v)),
             I::CallInd(p, args, sret) => {
                 let target = self.reg(p);
                 self.call(&args, sret, t, Err(target), t.map(|_| v))
+            }
+            // macOS: the function of libSystem; it never returns from `exit`.
+            I::Sys(op, args) if self.conv.os() == Os::Macos => {
+                self.call(&args, false, t, Ok(darwin::libc_function(op).into()), t.map(|_| v));
+                if op == SysOp::Exit {
+                    self.e(Inst::Brk)
+                }
             }
             I::Sys(op, args) => {
                 let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();

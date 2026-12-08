@@ -1,0 +1,53 @@
+; Every kind of symbol and of reference an object for macOS holds; the same
+; program as macos_structure.c, which clang compiles for the comparison.
+
+export data mut @counter align 8 = "\x05\x00\x00\x00\x00\x00\x00\x00"
+export data mut @ptr_to_counter align 8 = zeroes 8 { 0: @counter+8 }
+data mut @hidden align 8 = "\x07\x00\x00\x00\x00\x00\x00\x00"
+export data @msg align 1 = "hello\x00"
+export data @table align 8 = zeroes 16 { 0: @counter, 8: @ext_var }
+
+fn @local_fn(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = addr @hidden
+  v2:i64 = load v1
+  v3:i64 = add v0, v2
+  ret v3
+}
+
+export fn @bump(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = addr @counter
+  v2:i64 = load v1
+  v3:i64 = add v2, v0
+  store v3, v1
+  v4:ptr = addr @hidden
+  v5:i64 = load v4
+  v6:i64 = iconst 1
+  v7:i64 = add v5, v6
+  store v7, v4
+  v8:ptr = addr @ext_var
+  v9:i64 = load v8
+  v10:i64 = call @ext_fn(v0)
+  v11:i64 = call @local_fn(v0)
+  v12:i64 = add v3, v9
+  v13:i64 = add v12, v10
+  v14:i64 = add v13, v11
+  ret v14
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @msg
+  v1:i32 = iconst 1
+  v2:i64 = iconst 5
+  v3:i64 = sys write(v1, v0, v2)
+  v4:i32 = iconst 3
+  v5:f64 = fconst 1.5
+  v6:i32 = call @printf(v0, v4, v5, v0)
+  v7:i32 = iconst 0
+  sys exit(v7)
+  ret v7
+}

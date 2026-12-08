@@ -277,6 +277,13 @@ pub enum Inst {
         dst: Reg,
         sym: String,
     },
+    /// `mov dst, [rip + sym@GOT]`: the address of a symbol of another image,
+    /// read from the entry of the global offset table the linker makes for
+    /// it (macOS).
+    LoadGot {
+        dst: Reg,
+        sym: String,
+    },
     CallSym {
         sym: String,
         args: Vec<Reg>,
@@ -394,7 +401,8 @@ impl MachInst for Inst {
             Inst::MovImm { dst, .. }
             | Inst::Setcc { dst, .. }
             | Inst::LeaFrame { dst, .. }
-            | Inst::LeaSym { dst, .. } => f(dst, Def),
+            | Inst::LeaSym { dst, .. }
+            | Inst::LoadGot { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::Alu { op: Alu::Cmp, dst, src, .. } => {
@@ -792,6 +800,18 @@ impl Asm {
                 self.relocs.push(CodeReloc {
                     offset: self.code.len() as u32,
                     kind: RelocKind::PcRel32,
+                    symbol: sym.clone(),
+                    addend: -4,
+                });
+                self.d(0);
+            }
+            Inst::LoadGot { dst, sym } => {
+                self.rex(true, *dst, Reg::phys(0), false);
+                self.b(0x8b);
+                self.b((low(*dst) << 3) | 5);
+                self.relocs.push(CodeReloc {
+                    offset: self.code.len() as u32,
+                    kind: RelocKind::GotPcRel32,
                     symbol: sym.clone(),
                     addend: -4,
                 });

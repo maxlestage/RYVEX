@@ -388,6 +388,11 @@ pub fn apply(kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64
             word(buf, &|w| (w & 0x9f00_001f) | ((p & 3) << 29) | (((p >> 2) & 0x7ffff) << 5))
         }
         RelocKind::A64AddLo12 => word(buf, &|w| (w & 0xffc0_03ff) | (((target & 0xfff) as u32) << 10)),
+        // Addresses read from a global offset table: only the linker of
+        // macOS builds one for RYVEX.
+        RelocKind::GotPcRel32 | RelocKind::A64GotPage21 | RelocKind::A64GotLo12 => {
+            return Err(Error(format!("relocation {kind:?} is only written to Mach-O objects")));
+        }
         RelocKind::RvCall => {
             range(i32::try_from(rel).is_ok())?;
             let hi = ((rel + 0x800) >> 12) as u32;

@@ -1,0 +1,830 @@
+//! Mach-O relocatable objects (`MH_OBJECT`), written by RYVEX itself for the
+//! linker of macOS: arm64 (Apple Silicon) and x86-64.
+//!
+//! An object holds one unnamed segment with at most four sections: the code
+//! in `__TEXT,__text`, the writable data in `__DATA,__data`, and the
+//! read-only data in `__TEXT,__const`, or in `__DATA,__const` for the objects
+//! that hold addresses (the loader writes them, which it cannot do in
+//! `__TEXT`). Every function and every data object has a symbol, named as C
+//! compilers do with a leading underscore; relocations always name a symbol.
+
+use crate::{Arch, Error, Object, RelocKind, Result};
+use ryvex_ir::Linkage;
+use std::collections::HashMap;
+
+pub const MH_MAGIC_64: u32 = 0xfeed_facf;
+pub const MH_OBJECT: u32 = 1;
+/// Every symbol starts a piece of its section that the linker may move or
+/// drop alone.
+pub const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x2000;
+pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+const CPU_SUBTYPE_X86_64_ALL: u32 = 3;
+const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
+
+pub const LC_SEGMENT_64: u32 = 0x19;
+pub const LC_SYMTAB: u32 = 0x2;
+pub const LC_DYSYMTAB: u32 = 0xb;
+pub const LC_BUILD_VERSION: u32 = 0x32;
+const PLATFORM_MACOS: u32 = 1;
+/// macOS 11.0, the first on Apple Silicon: major, minor and patch as
+/// `xxxx.yy.zz`.
+pub const MIN_MACOS: u32 = 11 << 16;
+
+const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
+const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
+
+pub const N_EXT: u8 = 0x01;
+pub const N_UNDF: u8 = 0x00;
+pub const N_SECT: u8 = 0x0e;
+
+pub const ARM64_RELOC_UNSIGNED: u8 = 0;
+pub const ARM64_RELOC_BRANCH26: u8 = 2;
+pub const ARM64_RELOC_PAGE21: u8 = 3;
+pub const ARM64_RELOC_PAGEOFF12: u8 = 4;
+pub const ARM64_RELOC_GOT_LOAD_PAGE21: u8 = 5;
+pub const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u8 = 6;
+/// Carries, in the place of a symbol number, the addend of the relocation
+/// that follows it.
+pub const ARM64_RELOC_ADDEND: u8 = 10;
+
+pub const X86_64_RELOC_UNSIGNED: u8 = 0;
+pub const X86_64_RELOC_SIGNED: u8 = 1;
+pub const X86_64_RELOC_BRANCH: u8 = 2;
+pub const X86_64_RELOC_GOT_LOAD: u8 = 3;
+
+/// The name of a symbol of the IR in a Mach-O file: as C compilers write it,
+/// with a leading underscore.
+pub fn symbol_name(name: &str) -> String {
+    format!("_{name}")
+}
+
+fn cpu(arch: Arch) -> Result<(u32, u32)> {
+    match arch {
+        Arch::X86_64 => Ok((CPU_TYPE_X86_64, CPU_SUBTYPE_X86_64_ALL)),
+        Arch::Aarch64 => Ok((CPU_TYPE_ARM64, CPU_SUBTYPE_ARM64_ALL)),
+        a => Err(Error(format!("no Mach-O objects for {}", a.name()))),
+    }
+}
+
+/// A relocation as the file keeps it.
+struct Entry {
+    address: u32,
+    /// The number of a symbol; for `ARM64_RELOC_ADDEND`, the addend.
+    symbol: u32,
+    pcrel: bool,
+    /// log2 of the bytes written.
+    length: u8,
+    external: bool,
+    kind: u8,
+}
+
+impl Entry {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.address.to_le_bytes());
+        let info = (self.symbol & 0x00ff_ffff)
+            | (self.pcrel as u32) << 24
+            | (self.length as u32) << 25
+            | (self.external as u32) << 27
+            | (self.kind as u32) << 28;
+        out.extend_from_slice(&info.to_le_bytes());
+    }
+}
+
+/// How a relocation of RYVEX is written for an architecture: (type, relative
+/// to the place, log2 of the size).
+fn reloc_type(arch: Arch, kind: RelocKind) -> Result<(u8, bool, u8)> {
+    Ok(match (arch, kind) {
+        (Arch::Aarch64, RelocKind::Abs64) => (ARM64_RELOC_UNSIGNED, false, 3),
+        (Arch::Aarch64, RelocKind::A64Call26) => (ARM64_RELOC_BRANCH26, true, 2),
+        (Arch::Aarch64, RelocKind::A64AdrPage21) => (ARM64_RELOC_PAGE21, true, 2),
+        (Arch::Aarch64, RelocKind::A64AddLo12) => (ARM64_RELOC_PAGEOFF12, false, 2),
+        (Arch::Aarch64, RelocKind::A64GotPage21) => (ARM64_RELOC_GOT_LOAD_PAGE21, true, 2),
+        (Arch::Aarch64, RelocKind::A64GotLo12) => (ARM64_RELOC_GOT_LOAD_PAGEOFF12, false, 2),
+        (Arch::X86_64, RelocKind::Abs64) => (X86_64_RELOC_UNSIGNED, false, 3),
+        (Arch::X86_64, RelocKind::PcRel32) => (X86_64_RELOC_SIGNED, true, 2),
+        (Arch::X86_64, RelocKind::Call32) => (X86_64_RELOC_BRANCH, true, 2),
+        (Arch::X86_64, RelocKind::GotPcRel32) => (X86_64_RELOC_GOT_LOAD, true, 2),
+        (a, k) => return Err(Error(format!("no {k:?} relocation in a Mach-O object for {}", a.name()))),
+    })
+}
+
+/// What is added to the address of the symbol, as the linker of macOS counts
+/// it: RYVEX counts the relative addresses of x86-64 from the 4-byte field,
+/// Mach-O from its end.
+fn effective_addend(kind: RelocKind, addend: i64) -> i64 {
+    match kind {
+        RelocKind::PcRel32 | RelocKind::Call32 | RelocKind::GotPcRel32 => addend + 4,
+        _ => addend,
+    }
+}
+
+/// A relocation to write: where, in its section, and to what.
+struct Pending<'a> {
+    offset: u32,
+    kind: RelocKind,
+    symbol: &'a str,
+    addend: i64,
+}
+
+struct Section<'a> {
+    name: &'static str,
+    segment: &'static str,
+    flags: u32,
+    /// In bytes, a power of two.
+    align: u32,
+    data: Vec<u8>,
+    relocs: Vec<Pending<'a>>,
+    addr: u64,
+}
+
+impl<'a> Section<'a> {
+    fn new(name: &'static str, segment: &'static str, flags: u32) -> Section<'a> {
+        Section { name, segment, flags, align: 1, data: vec![], relocs: vec![], addr: 0 }
+    }
+
+    /// Appends an object aligned as it asks; gives its offset.
+    fn place(&mut self, bytes: &[u8], align: u32, pad: &[u8]) -> u64 {
+        let align = align.max(1).next_power_of_two();
+        self.align = self.align.max(align);
+        while !self.data.len().is_multiple_of(align as usize) {
+            let at = self.data.len() % pad.len();
+            self.data.push(pad[at]);
+        }
+        let at = self.data.len() as u64;
+        self.data.extend_from_slice(bytes);
+        at
+    }
+}
+
+const TEXT: usize = 0;
+const DATA: usize = 1;
+const CONST: usize = 2;
+const DATA_CONST: usize = 3;
+
+struct Defined<'a> {
+    name: &'a str,
+    linkage: Linkage,
+    section: usize,
+    offset: u64,
+    size: u64,
+}
+
+fn name16(s: &str) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out[..s.len()].copy_from_slice(s.as_bytes());
+    out
+}
+
+/// Writes a relocatable object for the linker of macOS.
+pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
+    let arch = obj.arch;
+    let (cputype, cpusubtype) = cpu(arch)?;
+    let mut sections = [
+        Section::new("__text", "__TEXT", S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS),
+        Section::new("__data", "__DATA", 0),
+        Section::new("__const", "__TEXT", 0),
+        Section::new("__const", "__DATA", 0),
+    ];
+    // Between functions: `nop` on arm64, `int3` on x86-64.
+    let pad: &[u8] = if arch == Arch::Aarch64 { &[0x1f, 0x20, 0x03, 0xd5] } else { &[0xcc] };
+    let mut defined = vec![];
+    for f in &obj.functions {
+        let text = &mut sections[TEXT];
+        let offset = text.place(&f.code, f.align, pad);
+        for r in &f.relocs {
+            let (offset, addend) = (offset as u32 + r.offset, r.addend);
+            text.relocs.push(Pending { offset, kind: r.kind, symbol: &r.symbol, addend });
+        }
+        let size = f.code.len() as u64;
+        defined.push(Defined { name: &f.name, linkage: f.linkage, section: TEXT, offset, size });
+    }
+    for d in &obj.data {
+        let section = match (d.writable, d.relocs.is_empty()) {
+            (true, _) => DATA,
+            (false, true) => CONST,
+            (false, false) => DATA_CONST,
+        };
+        let sec = &mut sections[section];
+        let offset = sec.place(&d.bytes, d.align, &[0]);
+        for r in &d.relocs {
+            if r.offset as usize + 8 > d.bytes.len() {
+                return Err(Error(format!("{}: a relocation past the end of the object", d.name)));
+            }
+            let (offset, addend) = (offset as u32 + r.offset, r.addend);
+            sec.relocs.push(Pending { offset, kind: RelocKind::Abs64, symbol: &r.symbol, addend });
+        }
+        let size = d.bytes.len() as u64;
+        defined.push(Defined { name: &d.name, linkage: d.linkage, section, offset, size });
+    }
+
+    // The sections of the file: the code always, the others when they hold
+    // something. Their addresses follow one another from 0.
+    let kept: Vec<usize> = (0..sections.len()).filter(|&i| i == TEXT || !sections[i].data.is_empty()).collect();
+    let mut addr = 0u64;
+    for &i in &kept {
+        let s = &mut sections[i];
+        addr = addr.next_multiple_of(s.align as u64);
+        s.addr = addr;
+        addr += s.data.len() as u64;
+    }
+    let vmsize = addr;
+    // Numbers from 1, as symbols name their sections.
+    let number = |section: usize| kept.iter().position(|&i| i == section).expect("a kept section") as u8 + 1;
+
+    // Symbols, in the order LC_DYSYMTAB tells: the local ones, the ones other
+    // objects see, the undefined ones; the last two groups sorted by name.
+    let by_name: HashMap<&str, &Defined> = defined.iter().map(|d| (d.name, d)).collect();
+    if by_name.len() != defined.len() {
+        let twice = defined.iter().find(|d| !std::ptr::eq(by_name[d.name], *d)).expect("a name defined twice");
+        return Err(Error(format!("{} is defined twice", twice.name)));
+    }
+    let mut external: Vec<&Defined> = defined.iter().filter(|d| d.linkage == Linkage::Export).collect();
+    external.sort_by_key(|d| d.name);
+    let mut undefined: Vec<&str> =
+        sections.iter().flat_map(|s| &s.relocs).map(|r| r.symbol).filter(|s| !by_name.contains_key(s)).collect();
+    undefined.sort();
+    undefined.dedup();
+    let locals: Vec<&Defined> = defined.iter().filter(|d| d.linkage == Linkage::Local).collect();
+    let mut strtab = vec![0u8];
+    let mut symtab = vec![];
+    let mut index: HashMap<&str, u32> = HashMap::new();
+    let mut add = |name: &'_ str, kind: u8, sect: u8, value: u64| {
+        let strx = strtab.len() as u32;
+        strtab.extend_from_slice(symbol_name(name).as_bytes());
+        strtab.push(0);
+        symtab.extend_from_slice(&strx.to_le_bytes());
+        symtab.push(kind);
+        symtab.push(sect);
+        symtab.extend_from_slice(&0u16.to_le_bytes());
+        symtab.extend_from_slice(&value.to_le_bytes());
+    };
+    for (d, kind) in locals.iter().map(|d| (d, N_SECT)).chain(external.iter().map(|d| (d, N_SECT | N_EXT))) {
+        index.insert(d.name, index.len() as u32);
+        add(d.name, kind, number(d.section), sections[d.section].addr + d.offset);
+    }
+    for &u in &undefined {
+        index.insert(u, index.len() as u32);
+        add(u, N_UNDF | N_EXT, 0, 0);
+    }
+    let nsyms = index.len() as u32;
+    strtab.resize(strtab.len().next_multiple_of(8), 0);
+
+    // Relocations: the addend goes where the address will be written, except
+    // in the instructions of arm64, which have no room for it.
+    let mut sound = true;
+    let mut tables: Vec<Vec<u8>> = vec![];
+    for &i in &kept {
+        let s = &mut sections[i];
+        // From the end of the section to its start, as other compilers do.
+        s.relocs.sort_by_key(|r| std::cmp::Reverse(r.offset));
+        let mut table = vec![];
+        for r in &s.relocs {
+            let (kind, pcrel, length) = reloc_type(arch, r.kind)?;
+            let addend = effective_addend(r.kind, r.addend);
+            let at = r.offset as usize;
+            let symbol = index[r.symbol];
+            // A piece of a section may move alone only if nothing reaches
+            // beyond the object a relocation names.
+            if let Some(d) = by_name.get(r.symbol) {
+                sound &= (0..=d.size as i64).contains(&addend);
+            }
+            match r.kind {
+                RelocKind::Abs64 => s.data[at..at + 8].copy_from_slice(&addend.to_le_bytes()),
+                RelocKind::PcRel32 | RelocKind::Call32 => {
+                    let field = i32::try_from(addend).map_err(|_| Error(format!("{}: addend too large", r.symbol)))?;
+                    s.data[at..at + 4].copy_from_slice(&field.to_le_bytes())
+                }
+                RelocKind::A64GotPage21 | RelocKind::A64GotLo12 | RelocKind::GotPcRel32 => {
+                    if addend != 0 {
+                        return Err(Error(format!("{}: an address read from the GOT takes no addend", r.symbol)));
+                    }
+                }
+                _ => {
+                    if addend != 0 {
+                        if !(-(1 << 23)..1 << 23).contains(&addend) {
+                            return Err(Error(format!("{}: addend too large", r.symbol)));
+                        }
+                        let symbol = addend as u32;
+                        let kind = ARM64_RELOC_ADDEND;
+                        Entry { address: r.offset, symbol, pcrel: false, length: 2, external: false, kind }
+                            .write(&mut table);
+                    }
+                }
+            }
+            Entry { address: r.offset, symbol, pcrel, length, external: true, kind }.write(&mut table);
+        }
+        tables.push(table);
+    }
+
+    // The file: header, load commands, sections, relocations, symbols, names.
+    let nsects = kept.len();
+    let segment_size = 72 + 80 * nsects;
+    let sizeofcmds = segment_size + 24 + 24 + 80;
+    let contents = 32 + sizeofcmds as u64;
+    let mut reloff = (contents + vmsize).next_multiple_of(8);
+    let mut reloffs = vec![];
+    for t in &tables {
+        reloffs.push(if t.is_empty() { 0 } else { reloff as u32 });
+        reloff += t.len() as u64;
+    }
+    let symoff = reloff;
+    let stroff = symoff + symtab.len() as u64;
+
+    let mut out: Vec<u8> = vec![];
+    let u32s = |out: &mut Vec<u8>, xs: &[u32]| xs.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+    let u64s = |out: &mut Vec<u8>, xs: &[u64]| xs.iter().for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+    let flags = if sound { MH_SUBSECTIONS_VIA_SYMBOLS } else { 0 };
+    u32s(&mut out, &[MH_MAGIC_64, cputype, cpusubtype, MH_OBJECT, 4, sizeofcmds as u32, flags, 0]);
+    // LC_SEGMENT_64: the only segment of an object has no name and every right.
+    u32s(&mut out, &[LC_SEGMENT_64, segment_size as u32]);
+    out.extend_from_slice(&name16(""));
+    u64s(&mut out, &[0, vmsize, contents, vmsize]);
+    u32s(&mut out, &[7, 7, nsects as u32, 0]);
+    for (k, &i) in kept.iter().enumerate() {
+        let s = &sections[i];
+        out.extend_from_slice(&name16(s.name));
+        out.extend_from_slice(&name16(s.segment));
+        u64s(&mut out, &[s.addr, s.data.len() as u64]);
+        let nreloc = tables[k].len() as u32 / 8;
+        u32s(&mut out, &[(contents + s.addr) as u32, s.align.trailing_zeros(), reloffs[k], nreloc, s.flags, 0, 0, 0]);
+    }
+    // LC_BUILD_VERSION: for macOS, no SDK named, no tool listed.
+    u32s(&mut out, &[LC_BUILD_VERSION, 24, PLATFORM_MACOS, MIN_MACOS, 0, 0]);
+    u32s(&mut out, &[LC_SYMTAB, 24, symoff as u32, nsyms, stroff as u32, strtab.len() as u32]);
+    let (nlocal, next, nundef) = (locals.len() as u32, external.len() as u32, undefined.len() as u32);
+    u32s(&mut out, &[LC_DYSYMTAB, 80, 0, nlocal, nlocal, next, nlocal + next, nundef]);
+    u32s(&mut out, &[0; 12]);
+    debug_assert_eq!(out.len() as u64, contents);
+    for &i in &kept {
+        let s = &sections[i];
+        out.resize((contents + s.addr) as usize, 0);
+        out.extend_from_slice(&s.data);
+    }
+    out.resize(out.len().next_multiple_of(8), 0);
+    for t in &tables {
+        out.extend_from_slice(t);
+    }
+    debug_assert_eq!(out.len() as u64, symoff);
+    out.extend_from_slice(&symtab);
+    out.extend_from_slice(&strtab);
+    if u32::try_from(out.len()).is_err() {
+        return Err(Error("the object is larger than a Mach-O object can be".into()));
+    }
+    Ok(out)
+}
+
+/// A section of a Mach-O file, as [`read`] finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SectionInfo {
+    pub name: String,
+    pub segment: String,
+    pub addr: u64,
+    pub size: u64,
+    pub offset: u32,
+    /// In bytes.
+    pub align: u32,
+    pub flags: u32,
+    pub relocs: Vec<RelocInfo>,
+}
+
+/// A relocation of a Mach-O file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocInfo {
+    /// From the start of the section.
+    pub address: u32,
+    /// The number of the symbol (of the section when `external` is false);
+    /// the addend for `ARM64_RELOC_ADDEND`.
+    pub symbol: u32,
+    pub pcrel: bool,
+    pub length: u8,
+    pub external: bool,
+    pub kind: u8,
+}
+
+/// A symbol of a Mach-O file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymbolInfo {
+    pub name: String,
+    pub kind: u8,
+    /// The number of its section, from 1; 0 when it is not defined.
+    pub section: u8,
+    pub value: u64,
+}
+
+impl SymbolInfo {
+    pub fn is_external(&self) -> bool {
+        self.kind & N_EXT != 0
+    }
+
+    pub fn is_defined(&self) -> bool {
+        self.kind & 0x0e == N_SECT
+    }
+}
+
+/// What a Mach-O file says of itself: enough to check an object and to know
+/// what it needs from others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info {
+    pub cputype: u32,
+    pub filetype: u32,
+    pub flags: u32,
+    /// The load commands, in order.
+    pub commands: Vec<u32>,
+    pub sections: Vec<SectionInfo>,
+    pub symbols: Vec<SymbolInfo>,
+    /// `ilocalsym`, `nlocalsym`, `iextdefsym`, `nextdefsym`, `iundefsym`,
+    /// `nundefsym` of LC_DYSYMTAB.
+    pub dysymtab: Option<[u32; 6]>,
+    /// The platform and its lowest version, from LC_BUILD_VERSION.
+    pub build_version: Option<(u32, u32)>,
+}
+
+impl Info {
+    /// The symbols the file needs from others.
+    pub fn undefined(&self) -> impl Iterator<Item = &str> {
+        self.symbols.iter().filter(|s| s.is_external() && !s.is_defined()).map(|s| s.name.as_str())
+    }
+
+    /// The contents of a section.
+    pub fn contents<'a>(&self, file: &'a [u8], section: &SectionInfo) -> &'a [u8] {
+        &file[section.offset as usize..][..section.size as usize]
+    }
+}
+
+/// Reads the structure of a 64-bit little-endian Mach-O file.
+pub fn read(file: &[u8]) -> Result<Info> {
+    let bad = || Error("not a Mach-O file RYVEX reads".into());
+    let u32_at = |at: usize| -> Result<u32> {
+        let b = file.get(at..at + 4).ok_or_else(bad)?;
+        Ok(u32::from_le_bytes(b.try_into().expect("4 bytes")))
+    };
+    let u64_at = |at: usize| -> Result<u64> { Ok(u32_at(at)? as u64 | (u32_at(at + 4)? as u64) << 32) };
+    let text = |at: usize, max: usize| -> Result<String> {
+        let b = file.get(at..).ok_or_else(bad)?;
+        let b = &b[..b.len().min(max)];
+        Ok(String::from_utf8_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]).into_owned())
+    };
+    if u32_at(0)? != MH_MAGIC_64 {
+        return Err(bad());
+    }
+    let mut info = Info {
+        cputype: u32_at(4)?,
+        filetype: u32_at(12)?,
+        flags: u32_at(24)?,
+        commands: vec![],
+        sections: vec![],
+        symbols: vec![],
+        dysymtab: None,
+        build_version: None,
+    };
+    let mut at = 32;
+    for _ in 0..u32_at(16)? {
+        let (cmd, size) = (u32_at(at)?, u32_at(at + 4)? as usize);
+        info.commands.push(cmd);
+        match cmd {
+            LC_SEGMENT_64 => {
+                for k in 0..u32_at(at + 64)? as usize {
+                    let s = at + 72 + 80 * k;
+                    let (reloff, nreloc) = (u32_at(s + 56)? as usize, u32_at(s + 60)? as usize);
+                    let mut relocs = vec![];
+                    for r in 0..nreloc {
+                        let word = u32_at(reloff + 8 * r + 4)?;
+                        relocs.push(RelocInfo {
+                            address: u32_at(reloff + 8 * r)?,
+                            symbol: word & 0x00ff_ffff,
+                            pcrel: word >> 24 & 1 != 0,
+                            length: (word >> 25 & 3) as u8,
+                            external: word >> 27 & 1 != 0,
+                            kind: (word >> 28) as u8,
+                        });
+                    }
+                    info.sections.push(SectionInfo {
+                        name: text(s, 16)?,
+                        segment: text(s + 16, 16)?,
+                        addr: u64_at(s + 32)?,
+                        size: u64_at(s + 40)?,
+                        offset: u32_at(s + 48)?,
+                        align: 1 << u32_at(s + 52)?.min(31),
+                        flags: u32_at(s + 64)?,
+                        relocs,
+                    });
+                }
+            }
+            LC_SYMTAB => {
+                let (symoff, nsyms, stroff) = (u32_at(at + 8)? as usize, u32_at(at + 12)?, u32_at(at + 16)? as usize);
+                for k in 0..nsyms as usize {
+                    let s = symoff + 16 * k;
+                    let b = file.get(s + 4..s + 6).ok_or_else(bad)?;
+                    info.symbols.push(SymbolInfo {
+                        name: text(stroff + u32_at(s)? as usize, usize::MAX)?,
+                        kind: b[0],
+                        section: b[1],
+                        value: u64_at(s + 8)?,
+                    });
+                }
+            }
+            LC_DYSYMTAB => {
+                let mut counts = [0; 6];
+                for (k, c) in counts.iter_mut().enumerate() {
+                    *c = u32_at(at + 8 + 4 * k)?;
+                }
+                info.dysymtab = Some(counts);
+            }
+            LC_BUILD_VERSION => info.build_version = Some((u32_at(at + 8)?, u32_at(at + 12)?)),
+            _ => {}
+        }
+        at += size.max(8);
+    }
+    Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CodeReloc, CompiledFunction, Os};
+    use ryvex_ir::{Data, Reloc};
+
+    fn function(name: &str, linkage: Linkage, code: Vec<u8>, relocs: Vec<CodeReloc>) -> CompiledFunction {
+        CompiledFunction { name: name.into(), linkage, code, relocs, align: 16 }
+    }
+
+    fn data(name: &str, linkage: Linkage, writable: bool, bytes: &[u8], relocs: Vec<Reloc>) -> Data {
+        Data { name: name.into(), linkage, writable, align: 8, bytes: bytes.to_vec(), relocs }
+    }
+
+    fn reloc(offset: u32, kind: RelocKind, symbol: &str, addend: i64) -> CodeReloc {
+        CodeReloc { offset, kind, symbol: symbol.into(), addend }
+    }
+
+    fn words(ws: &[u32]) -> Vec<u8> {
+        ws.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    const RET: u32 = 0xd65f_03c0;
+    const NOP: u32 = 0xd503_201f;
+
+    /// An arm64 object with every kind of symbol and of relocation.
+    fn arm64_object() -> Object {
+        let helper = function("helper", Linkage::Local, words(&[RET]), vec![]);
+        // bl helper; bl puts; adrp x0, counter; add x0, x0, counter;
+        // adrp x1, stdout@GOT; ldr x1, [x1, stdout@GOT]; adrp x2, table + 8;
+        // add x2, x2, table + 8; ret
+        let code = words(&[
+            0x9400_0000,
+            0x9400_0000,
+            0x9000_0000,
+            0x9100_0000,
+            0x9000_0001,
+            0xf940_0021,
+            0x9000_0002,
+            0x9100_0042,
+            RET,
+        ]);
+        let relocs = vec![
+            reloc(0, RelocKind::A64Call26, "helper", 0),
+            reloc(4, RelocKind::A64Call26, "puts", 0),
+            reloc(8, RelocKind::A64AdrPage21, "counter", 0),
+            reloc(12, RelocKind::A64AddLo12, "counter", 0),
+            reloc(16, RelocKind::A64GotPage21, "stdout", 0),
+            reloc(20, RelocKind::A64GotLo12, "stdout", 0),
+            reloc(24, RelocKind::A64AdrPage21, "table", 8),
+            reloc(28, RelocKind::A64AddLo12, "table", 8),
+        ];
+        let entry = function("main", Linkage::Export, code, relocs);
+        let table_relocs = vec![
+            Reloc { offset: 0, symbol: "counter".into(), addend: 0 },
+            Reloc { offset: 8, symbol: "environ".into(), addend: 4 },
+        ];
+        Object {
+            arch: Arch::Aarch64,
+            os: Os::Macos,
+            functions: vec![helper, entry],
+            data: vec![
+                data("counter", Linkage::Export, true, &[5, 0, 0, 0, 0, 0, 0, 0], vec![]),
+                data("text", Linkage::Local, false, b"hello\0", vec![]),
+                data("table", Linkage::Export, false, &[0xaa; 16], table_relocs),
+            ],
+        }
+    }
+
+    #[test]
+    fn header_and_load_commands() {
+        let file = write_object(&arm64_object()).unwrap();
+        let info = read(&file).unwrap();
+        assert_eq!(info.cputype, CPU_TYPE_ARM64);
+        assert_eq!(info.filetype, MH_OBJECT);
+        assert_eq!(info.flags, MH_SUBSECTIONS_VIA_SYMBOLS);
+        assert_eq!(info.commands, [LC_SEGMENT_64, LC_BUILD_VERSION, LC_SYMTAB, LC_DYSYMTAB]);
+        assert_eq!(info.build_version, Some((PLATFORM_MACOS, 0x000b_0000)));
+        // sizeofcmds covers exactly the commands; the contents follow.
+        let sizeofcmds = u32::from_le_bytes(file[20..24].try_into().unwrap());
+        assert_eq!(sizeofcmds as usize, 72 + 80 * 4 + 24 + 24 + 80);
+        assert_eq!(info.sections[0].offset, 32 + sizeofcmds);
+        let x64 = Object { arch: Arch::X86_64, os: Os::Macos, functions: vec![], data: vec![] };
+        let info = read(&write_object(&x64).unwrap()).unwrap();
+        assert_eq!(info.cputype, CPU_TYPE_X86_64);
+        // The code section is there even when it is empty.
+        assert_eq!(info.sections.len(), 1);
+        assert_eq!((info.sections[0].name.as_str(), info.sections[0].size), ("__text", 0));
+        let rv = Object { arch: Arch::Riscv64, os: Os::Macos, functions: vec![], data: vec![] };
+        assert!(write_object(&rv).is_err());
+    }
+
+    #[test]
+    fn sections_hold_code_and_data_by_what_the_loader_may_write() {
+        let file = write_object(&arm64_object()).unwrap();
+        let info = read(&file).unwrap();
+        let names: Vec<(&str, &str)> = info.sections.iter().map(|s| (s.segment.as_str(), s.name.as_str())).collect();
+        assert_eq!(names, [("__TEXT", "__text"), ("__DATA", "__data"), ("__TEXT", "__const"), ("__DATA", "__const")]);
+        let [text, data, constant, data_const] = &info.sections[..] else { panic!() };
+        assert_eq!(text.flags, 0x8000_0400);
+        assert_eq!((text.addr, text.align), (0, 16));
+        // helper, padded to 16 bytes with nops, then main.
+        assert_eq!(text.size, 16 + 36);
+        assert_eq!(info.contents(&file, text)[..16], words(&[RET, NOP, NOP, NOP]));
+        assert_eq!(info.contents(&file, data), [5, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(info.contents(&file, constant), b"hello\0");
+        // The addends of the addresses are written in their places.
+        let mut table = vec![0u8; 16];
+        table[8] = 4;
+        assert_eq!(info.contents(&file, data_const), table);
+        // Addresses follow one another, each aligned; the file keeps them in
+        // the same order.
+        for pair in info.sections.windows(2) {
+            assert!(pair[1].addr >= pair[0].addr + pair[0].size);
+            assert_eq!(pair[1].addr % pair[1].align as u64, 0);
+            assert_eq!(pair[1].offset as u64 - pair[0].offset as u64, pair[1].addr - pair[0].addr);
+        }
+    }
+
+    #[test]
+    fn symbols_are_grouped_as_dysymtab_tells() {
+        let info = read(&write_object(&arm64_object()).unwrap()).unwrap();
+        let names: Vec<&str> = info.symbols.iter().map(|s| s.name.as_str()).collect();
+        // Local, then defined and seen by others, then undefined; the last
+        // two sorted.
+        assert_eq!(names, ["_helper", "_text", "_counter", "_main", "_table", "_environ", "_puts", "_stdout"]);
+        assert_eq!(info.dysymtab, Some([0, 2, 2, 3, 5, 3]));
+        let sym = |name: &str| info.symbols.iter().find(|s| s.name == name).unwrap();
+        assert_eq!((sym("_helper").kind, sym("_helper").section, sym("_helper").value), (N_SECT, 1, 0));
+        assert_eq!((sym("_main").kind, sym("_main").section, sym("_main").value), (N_SECT | N_EXT, 1, 16));
+        assert_eq!((sym("_counter").kind, sym("_counter").section), (N_SECT | N_EXT, 2));
+        assert_eq!(sym("_counter").value, info.sections[1].addr);
+        assert_eq!((sym("_text").kind, sym("_text").section), (N_SECT, 3));
+        assert_eq!(sym("_table").section, 4);
+        assert_eq!((sym("_puts").kind, sym("_puts").section, sym("_puts").value), (N_UNDF | N_EXT, 0, 0));
+        assert_eq!(info.undefined().collect::<Vec<_>>(), ["_environ", "_puts", "_stdout"]);
+    }
+
+    #[test]
+    fn arm64_relocations() {
+        let info = read(&write_object(&arm64_object()).unwrap()).unwrap();
+        let name = |r: &RelocInfo| info.symbols[r.symbol as usize].name.clone();
+        let text: Vec<(u32, u8, bool, u8, String)> = info.sections[0]
+            .relocs
+            .iter()
+            .map(|r| {
+                assert_eq!(r.external, r.kind != ARM64_RELOC_ADDEND);
+                let what = if r.external { name(r) } else { format!("{}", r.symbol) };
+                (r.address, r.kind, r.pcrel, r.length, what)
+            })
+            .collect();
+        let s = |x: &str| x.to_string();
+        // From the last to the first; main starts at 16. An addend comes
+        // before the relocation it completes.
+        assert_eq!(
+            text,
+            [
+                (44, ARM64_RELOC_ADDEND, false, 2, s("8")),
+                (44, ARM64_RELOC_PAGEOFF12, false, 2, s("_table")),
+                (40, ARM64_RELOC_ADDEND, false, 2, s("8")),
+                (40, ARM64_RELOC_PAGE21, true, 2, s("_table")),
+                (36, ARM64_RELOC_GOT_LOAD_PAGEOFF12, false, 2, s("_stdout")),
+                (32, ARM64_RELOC_GOT_LOAD_PAGE21, true, 2, s("_stdout")),
+                (28, ARM64_RELOC_PAGEOFF12, false, 2, s("_counter")),
+                (24, ARM64_RELOC_PAGE21, true, 2, s("_counter")),
+                (20, ARM64_RELOC_BRANCH26, true, 2, s("_puts")),
+                (16, ARM64_RELOC_BRANCH26, true, 2, s("_helper")),
+            ]
+        );
+        let table: Vec<(u32, u8, bool, u8, String)> =
+            info.sections[3].relocs.iter().map(|r| (r.address, r.kind, r.pcrel, r.length, name(r))).collect();
+        assert_eq!(
+            table,
+            [(8, ARM64_RELOC_UNSIGNED, false, 3, s("_environ")), (0, ARM64_RELOC_UNSIGNED, false, 3, s("_counter"))]
+        );
+        assert!(info.sections[1].relocs.is_empty() && info.sections[2].relocs.is_empty());
+    }
+
+    #[test]
+    fn arm64_addends_are_checked() {
+        let with = |kind, addend| {
+            let f = function("f", Linkage::Export, words(&[0x9000_0000, RET]), vec![reloc(0, kind, "far", addend)]);
+            write_object(&Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![f], data: vec![] })
+        };
+        // A negative addend, in the 24 bits of the entry.
+        let info = read(&with(RelocKind::A64AdrPage21, -8).unwrap()).unwrap();
+        assert_eq!(info.sections[0].relocs[0].symbol, 0x00ff_fff8);
+        assert!(with(RelocKind::A64AdrPage21, 1 << 23).is_err());
+        assert!(with(RelocKind::A64GotPage21, 8).is_err());
+        // Relocations of other architectures are refused.
+        assert!(with(RelocKind::PcRel32, 0).is_err());
+        assert!(with(RelocKind::RvCall, 0).is_err());
+    }
+
+    #[test]
+    fn x86_64_relocations_count_from_the_end_of_the_field() {
+        // call puts; lea rax, [rip + counter]; mov rax, [rip + stdout@GOT];
+        // lea rax, [rip + counter + 4]; ret
+        let mut code = vec![0xe8, 0, 0, 0, 0];
+        code.extend_from_slice(&[0x48, 0x8d, 0x05, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8b, 0x05, 0, 0, 0, 0]);
+        code.extend_from_slice(&[0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]);
+        let relocs = vec![
+            reloc(1, RelocKind::Call32, "puts", -4),
+            reloc(8, RelocKind::PcRel32, "counter", -4),
+            reloc(15, RelocKind::GotPcRel32, "stdout", -4),
+            reloc(22, RelocKind::PcRel32, "counter", 0),
+        ];
+        let counter = data(
+            "counter",
+            Linkage::Local,
+            true,
+            &[0; 8],
+            vec![Reloc { offset: 0, symbol: "counter".into(), addend: 8 }],
+        );
+        let obj = Object {
+            arch: Arch::X86_64,
+            os: Os::Macos,
+            functions: vec![function("main", Linkage::Export, code, relocs)],
+            data: vec![counter],
+        };
+        let file = write_object(&obj).unwrap();
+        let info = read(&file).unwrap();
+        let text: Vec<(u32, u8, bool, u8, &str)> = info.sections[0]
+            .relocs
+            .iter()
+            .map(|r| {
+                assert!(r.external);
+                (r.address, r.kind, r.pcrel, r.length, info.symbols[r.symbol as usize].name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            text,
+            [
+                (22, X86_64_RELOC_SIGNED, true, 2, "_counter"),
+                (15, X86_64_RELOC_GOT_LOAD, true, 2, "_stdout"),
+                (8, X86_64_RELOC_SIGNED, true, 2, "_counter"),
+                (1, X86_64_RELOC_BRANCH, true, 2, "_puts"),
+            ]
+        );
+        // The fields hold what is added to the symbol: 0, and 4 for the last.
+        let code = info.contents(&file, &info.sections[0]);
+        assert_eq!(code[1..5], [0; 4]);
+        assert_eq!(code[8..12], [0; 4]);
+        assert_eq!(code[22..26], [4, 0, 0, 0]);
+        assert_eq!(info.contents(&file, &info.sections[1]), [8, 0, 0, 0, 0, 0, 0, 0]);
+        let r = &info.sections[1].relocs[0];
+        assert_eq!((r.address, r.kind, r.pcrel, r.length), (0, X86_64_RELOC_UNSIGNED, false, 3));
+        assert_eq!(info.flags, MH_SUBSECTIONS_VIA_SYMBOLS);
+        // An address read from the GOT takes no addend.
+        let f = function(
+            "f",
+            Linkage::Export,
+            vec![0x48, 0x8b, 0x05, 0, 0, 0, 0],
+            vec![reloc(3, RelocKind::GotPcRel32, "stdout", 0)],
+        );
+        assert!(write_object(&Object { arch: Arch::X86_64, os: Os::Macos, functions: vec![f], data: vec![] }).is_err());
+    }
+
+    /// The linker may move every symbol alone only if no address is computed
+    /// from a neighbour: an addend beyond the object it names clears the flag.
+    #[test]
+    fn subsections_via_symbols_only_when_sound() {
+        let object = |addend: i64| {
+            let first = data("first", Linkage::Local, true, &[0; 8], vec![]);
+            let second = data(
+                "second",
+                Linkage::Export,
+                true,
+                &[0; 8],
+                vec![Reloc { offset: 0, symbol: "first".into(), addend }],
+            );
+            let obj = Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![], data: vec![first, second] };
+            read(&write_object(&obj).unwrap()).unwrap().flags
+        };
+        assert_eq!(object(0), MH_SUBSECTIONS_VIA_SYMBOLS);
+        // One past the end is still an address of the object.
+        assert_eq!(object(8), MH_SUBSECTIONS_VIA_SYMBOLS);
+        assert_eq!(object(16), 0);
+        assert_eq!(object(-8), 0);
+    }
+
+    #[test]
+    fn a_name_defined_twice_is_refused() {
+        let f = || function("twice", Linkage::Export, words(&[RET]), vec![]);
+        let obj = Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![f(), f()], data: vec![] };
+        assert!(write_object(&obj).unwrap_err().0.contains("twice"));
+    }
+}

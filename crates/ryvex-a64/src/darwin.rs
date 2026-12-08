@@ -1,0 +1,121 @@
+//! macOS on Apple Silicon: what its convention changes to AAPCS64.
+//!
+//! - Arguments on the stack take their own size, aligned to it, instead of 8
+//!   bytes each; the callee reads them so.
+//! - The arguments a function takes after its named parameters (`printf`)
+//!   all go on the stack, 8 bytes each, even when registers are left.
+//! - x18 belongs to the system: the backend never uses it, on any system.
+//! - x29 always points to the saved x29 and x30 of the frame, which every
+//!   function of the backend keeps.
+//! - The address of a symbol the module does not define is read from the
+//!   global offset table: the symbol may be in another image (libSystem).
+//! - `sys` operations call libSystem, and the program starts at `main` (see
+//!   [`ryvex_codegen::darwin`]).
+//!
+//! The address of a result returned in memory travels in x8, as the `sret`
+//! flag of the IR says. Narrow integers are kept zero-extended in registers:
+//! that is what the convention asks of the caller for unsigned types; a
+//! front-end passes a signed `char` or `short` as a sign-extended `i32`.
+
+use crate::lower::Conv;
+use crate::{A64, compile_function_for};
+use ryvex_codegen::{Arch, Backend, Error, Object, Os, Result, ld64, macho};
+use ryvex_ir::Module;
+use std::collections::{HashMap, HashSet};
+
+/// The functions with variable arguments that a module calls, with the
+/// number of named parameters of each. The IR does not say which arguments
+/// of a call are variable, and on Apple Silicon they are not passed as the
+/// named ones: whoever knows the prototypes tells the backend here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Variadic {
+    named: HashMap<String, usize>,
+}
+
+/// The functions with variable arguments of the C library and of POSIX that
+/// libSystem has, with their number of named parameters.
+const LIBC: &[(&str, usize)] = &[
+    ("printf", 1),
+    ("fprintf", 2),
+    ("dprintf", 2),
+    ("sprintf", 2),
+    ("snprintf", 3),
+    ("asprintf", 2),
+    ("scanf", 1),
+    ("fscanf", 2),
+    ("sscanf", 2),
+    ("wprintf", 1),
+    ("fwprintf", 2),
+    ("swprintf", 3),
+    ("wscanf", 1),
+    ("fwscanf", 2),
+    ("swscanf", 2),
+    // What the headers of macOS turn sprintf and snprintf into.
+    ("__sprintf_chk", 4),
+    ("__snprintf_chk", 5),
+    ("syslog", 2),
+    ("err", 2),
+    ("errx", 2),
+    ("warn", 1),
+    ("warnx", 1),
+    ("open", 2),
+    ("openat", 3),
+    ("fcntl", 2),
+    ("ioctl", 2),
+    ("execl", 2),
+    ("execlp", 2),
+    ("execle", 2),
+    ("sem_open", 2),
+    ("syscall", 1),
+];
+
+impl Variadic {
+    /// No function with variable arguments.
+    pub fn new() -> Variadic {
+        Variadic::default()
+    }
+
+    /// Those of the C library.
+    pub fn libc() -> Variadic {
+        let mut v = Variadic::new();
+        for &(name, named) in LIBC {
+            v.add(name, named);
+        }
+        v
+    }
+
+    /// Declares that `name` takes variable arguments after `named`
+    /// parameters (`int printf(const char *, ...)` has one).
+    pub fn add(&mut self, name: &str, named: usize) -> &mut Variadic {
+        self.named.insert(name.to_string(), named);
+        self
+    }
+
+    /// The number of named parameters of a function with variable arguments.
+    pub fn named(&self, name: &str) -> Option<usize> {
+        self.named.get(name).copied()
+    }
+}
+
+/// Compiles a module for macOS. `variadic` names the functions with variable
+/// arguments it calls; those the module defines itself are called as the IR
+/// declares them.
+pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
+    let module = ryvex_codegen::darwin::prepare(module)?;
+    let defined: HashSet<&str> =
+        module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect();
+    let conv = Conv::Darwin { defined: &|name| defined.contains(name), variadic: &|name| variadic.named(name) };
+    let functions = module.functions.iter().map(|f| compile_function_for(f, conv)).collect::<Result<Vec<_>>>()?;
+    Ok(Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: module.data.clone() })
+}
+
+/// Compiles a module that defines `main` into an executable for macOS on
+/// Apple Silicon: the object is written by RYVEX, and linked with libSystem
+/// by `ld64.lld` (see [`ryvex_codegen::ld64`]).
+pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
+    if module.function("main").is_none() {
+        return Err(Error("no main function".into()));
+    }
+    let obj = A64.compile_for(module, Os::Macos)?;
+    ld64::link_executable(Arch::Aarch64, &[macho::write_object(&obj)?])
+}

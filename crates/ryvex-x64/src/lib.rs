@@ -1,6 +1,8 @@
 //! The x86-64 backend of RYVEX: the System V calling convention, machine code
-//! written byte by byte, ELF objects and executables without any other tool.
+//! written byte by byte, ELF objects and executables without any other tool;
+//! and what macOS changes to it (see [`darwin`]).
 
+pub mod darwin;
 pub mod inst;
 pub mod lower;
 
@@ -56,8 +58,19 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// `defined` is true. Calls to the other symbols, which may take variable
 /// arguments, set `al` as the System V convention wants.
 pub fn compile_function_in(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
+    compile_function_with(f, defined, &|_| {})
+}
+
+/// As [`compile_function_in`]; `rewrite` changes the instructions selected
+/// before registers are allocated, for what another system wants.
+fn compile_function_with(
+    f: &Function,
+    defined: &dyn Fn(&str) -> bool,
+    rewrite: &dyn Fn(&mut lower::Lowered),
+) -> Result<CompiledFunction> {
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, defined);
+    rewrite(&mut lowered);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, below rbp: saved registers, slots, spills; the outgoing
     // arguments at the bottom.
@@ -126,6 +139,16 @@ impl Backend for X64 {
             .map(|f| compile_function_in(f, &|name| defined.contains(name)))
             .collect::<Result<Vec<_>>>()?;
         Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+    }
+
+    fn compile_for(&self, module: &Module, os: ryvex_codegen::Os) -> Result<Object> {
+        match os {
+            ryvex_codegen::Os::Linux => self.compile(module),
+            ryvex_codegen::Os::Macos => darwin::compile(module),
+            ryvex_codegen::Os::Windows => {
+                Err(ryvex_codegen::Error("x86_64 code is not generated for windows yet".into()))
+            }
+        }
     }
 }
 
