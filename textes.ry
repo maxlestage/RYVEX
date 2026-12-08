@@ -66,7 +66,7 @@ en = {
   archi_titre: "Independent components, one pipeline."
   archi_lead: "Source code goes through four engines, each replaceable, before it becomes machine code for the target of your choice."
   couche_frontends: "Frontends"
-  couche_frontends_d: "Rust · C · C++ · Rythme · custom languages"
+  couche_frontends_d: "Rust · C · C++ · Zig · WebAssembly · custom languages"
   couche_ir: "RYVEX IR"
   couche_ir_d: "A proprietary intermediate representation"
   couche_opt: "Optimization engine"
@@ -145,9 +145,9 @@ en = {
     commandes: [
       {c: "ryvex compiler list" s: ["▸ ryvex   native · default" "  llvm    external" "  gcc     external"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX is the default compiler"]}
-      {c: "ryvex build --target x86_64" s: ["  Compiling demo → x86-64" "✓ Finished"]}
-      {c: "ryvex build --opt-level 3" s: ["  Optimizer: maximum performance" "✓ Finished"]}
-      {c: "ryvex optimize --list" s: ["  dce · fold · inline · unroll" "  vectorize · lto · ipo · pgo"]}
+      {c: "ryvex cc -O2 hello.c -o hello && ./hello" s: ["hello"]}
+      {c: "ryvex ir build hello.ll" s: ["     ryvex wrote hello (x86_64, linked by cc)"]}
+      {c: "ryvex ir build fib.wasm --target aarch64" s: ["     ryvex wrote fib (aarch64)"]}
     ]
   }
   compat_titre: "Existing projects, the usual conventions"
@@ -314,7 +314,7 @@ fr = {
   archi_titre: "Des composants indépendants, un seul pipeline."
   archi_lead: "Le code source traverse quatre moteurs, chacun remplaçable, avant de devenir du code machine pour la cible de votre choix."
   couche_frontends: "Frontends"
-  couche_frontends_d: "Rust · C · C++ · Rythme · langages personnalisés"
+  couche_frontends_d: "Rust · C · C++ · Zig · WebAssembly · langages personnalisés"
   couche_ir: "RYVEX IR"
   couche_ir_d: "Une représentation intermédiaire propriétaire"
   couche_opt: "Moteur d'optimisation"
@@ -393,9 +393,9 @@ fr = {
     commandes: [
       {c: "ryvex compiler list" s: ["▸ ryvex   natif · défaut" "  llvm    externe" "  gcc     externe"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX est le compilateur par défaut"]}
-      {c: "ryvex build --target x86_64" s: ["  Compilation de demo → x86-64" "✓ Terminé"]}
-      {c: "ryvex build --opt-level 3" s: ["  Optimiseur : performance maximale" "✓ Terminé"]}
-      {c: "ryvex optimize --list" s: ["  dce · fold · inline · unroll" "  vectorize · lto · ipo · pgo"]}
+      {c: "ryvex cc -O2 hello.c -o hello && ./hello" s: ["hello"]}
+      {c: "ryvex ir build hello.ll" s: ["     ryvex wrote hello (x86_64, linked by cc)"]}
+      {c: "ryvex ir build fib.wasm --target aarch64" s: ["     ryvex wrote fib (aarch64)"]}
     ]
   }
   compat_titre: "Projets existants, conventions habituelles"
@@ -562,7 +562,7 @@ es = {
   archi_titre: "Componentes independientes, un solo pipeline."
   archi_lead: "El código fuente atraviesa cuatro motores, cada uno sustituible, antes de convertirse en código máquina para el destino que elijas."
   couche_frontends: "Frontends"
-  couche_frontends_d: "Rust · C · C++ · Rythme · lenguajes personalizados"
+  couche_frontends_d: "Rust · C · C++ · Zig · WebAssembly · lenguajes personalizados"
   couche_ir: "RYVEX IR"
   couche_ir_d: "Una representación intermedia propia"
   couche_opt: "Motor de optimización"
@@ -641,9 +641,9 @@ es = {
     commandes: [
       {c: "ryvex compiler list" s: ["▸ ryvex   nativo · predeterminado" "  llvm    externo" "  gcc     externo"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX es el compilador predeterminado"]}
-      {c: "ryvex build --target x86_64" s: ["  Compilando demo → x86-64" "✓ Terminado"]}
-      {c: "ryvex build --opt-level 3" s: ["  Optimizador: rendimiento máximo" "✓ Terminado"]}
-      {c: "ryvex optimize --list" s: ["  dce · fold · inline · unroll" "  vectorize · lto · ipo · pgo"]}
+      {c: "ryvex cc -O2 hello.c -o hello && ./hello" s: ["hello"]}
+      {c: "ryvex ir build hello.ll" s: ["     ryvex wrote hello (x86_64, linked by cc)"]}
+      {c: "ryvex ir build fib.wasm --target aarch64" s: ["     ryvex wrote fib (aarch64)"]}
     ]
   }
   compat_titre: "Proyectos existentes, convenciones habituales"

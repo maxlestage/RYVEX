@@ -32,34 +32,36 @@ each level, and the CI checks them at each push.
 
 ## Benchmarks
 
-`bench/run.sh` times four programs (median of 3 runs), on the machine where
-the backend was written (x86-64, Linux); the outputs of RYVEX and LLVM are the
-same.
+`bench/run.sh` times four programs (here the median of 5 runs, `RUNS=5`), on
+the machine where the backend was written (x86-64, Linux); the outputs of
+RYVEX and LLVM are the same.
 
-| Program | Build | Compile (ms) | Run (ms) |
-| --- | --- | ---: | ---: |
-| nbody (floats) | LLVM -O0 | 123 | 2 318 |
-| | RYVEX -O0 | 99 | 9 593 |
-| | LLVM -O2 | 142 | 428 |
-| | RYVEX -O2 | 124 | 969 |
-| sieve (loops, memory) | LLVM -O0 | 87 | 4 528 |
-| | RYVEX -O0 | 71 | 13 894 |
-| | LLVM -O2 | 109 | 1 076 |
-| | RYVEX -O2 | 82 | 2 284 |
-| sort (generics, `sort_unstable`) | LLVM -O0 | 117 | 3 833 |
-| | RYVEX -O0 | 111 | 13 165 |
-| | LLVM -O2 | 333 | 349 |
-| | RYVEX -O2 | 196 | 1 819 |
-| words (`HashMap`, strings) | LLVM -O0 | 131 | 925 |
-| | RYVEX -O0 | 169 | 4 958 |
-| | LLVM -O2 | 309 | 123 |
-| | RYVEX -O2 | 197 | 768 |
+| Program | Build | Compile (ms) | Run (ms) | RYVEX / LLVM |
+| --- | --- | ---: | ---: | ---: |
+| nbody (floats) | LLVM -O0 | 105 | 2 157 | |
+| | RYVEX -O0 | 106 | 9 058 | |
+| | LLVM -O2 | 172 | 397 | |
+| | RYVEX -O2 | 123 | 626 | 1.6× |
+| sieve (loops, memory) | LLVM -O0 | 109 | 4 419 | |
+| | RYVEX -O0 | 90 | 14 360 | |
+| | LLVM -O2 | 141 | 1 132 | |
+| | RYVEX -O2 | 111 | 1 545 | 1.4× |
+| sort (generics, `sort_unstable`) | LLVM -O0 | 147 | 4 244 | |
+| | RYVEX -O0 | 175 | 13 881 | |
+| | LLVM -O2 | 290 | 317 | |
+| | RYVEX -O2 | 225 | 724 | 2.3× |
+| words (`HashMap`, strings) | LLVM -O0 | 162 | 898 | |
+| | RYVEX -O0 | 219 | 4 310 | |
+| | LLVM -O2 | 311 | 119 | |
+| | RYVEX -O2 | 237 | 476 | 4.0× |
 
-Where RYVEX stands today: it compiles faster than LLVM at -O2 (up to 40 %),
-and its code at -O2 runs 2 to 6 times slower than LLVM's. The gap comes from
-what the optimizer does not do yet: no alias analysis (loads stay in memory
-across blocks), no vectorization, no inlining across crates, values of Rust
-places kept in stack slots that `mem2reg` cannot always promote.
+Where RYVEX stands today: it compiles faster than LLVM at -O2 (up to 30 %),
+and its code at -O2 runs 1.4 to 4 times slower than LLVM's (2 to 6 times
+before scalar replacement of aggregates, the inlining of small `memcpy`, of
+functions with several results and the folding of read-only constants). The
+gap comes from what the optimizer does not do yet: no alias analysis (loads
+stay in memory across blocks), no vectorization (`core::arch` SIMD runs lane
+by lane), no inlining across crates.
 
 ## Not supported
 
