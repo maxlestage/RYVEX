@@ -1,0 +1,23 @@
+# RYVEX — Native Rust Compiler Infrastructure.
+# The whole infrastructure is written in Rust, without any dependency: no LLVM,
+# no C, no system assembler or linker. RYVEX writes the machine code and the
+# executables itself.
+
+[workspace]
+resolver = "3"
+members = ["crates/ryvex-cache", "crates/ryvex-cli"]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.100"
+license = "LicenseRef-to-be-decided"
+authors = ["Maxime Nathan Lestage"]
+repository = "https://github.com/maxlestage/RYVEX"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"

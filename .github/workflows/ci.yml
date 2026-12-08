@@ -1,5 +1,7 @@
 # Checks every push, merges it into master automatically, then clears the caches.
 #
+# - rust: the RYVEX toolchain (Rust only) with the latest stable Rust: rustfmt,
+#   clippy (warnings are errors) and every test, the target directory destroyed after;
 # - check: installs the latest Facile (its archive verified against SHA256SUMS), then
 #   `facile check` (every route, page and island) and `facile test`;
 # - merge: when the check is green, the branch is merged into master (except master
@@ -45,9 +47,30 @@ jobs:
       - name: facile test
         run: facile test .
 
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Latest stable Rust
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/ryvex-target" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustc --version && cargo --version
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Destroy the target
+        if: always()
+        run: rm -rf "$CARGO_TARGET_DIR"
+
   merge:
     name: Merge into master
-    needs: check
+    needs: [check, rust]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')
@@ -80,7 +103,7 @@ jobs:
 
   clean:
     name: Clear the caches
-    needs: [check, merge]
+    needs: [check, rust, merge]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -88,7 +111,7 @@ jobs:
     steps:
       - name: Rust caches of the runner (cargo, rustup, target)
         run: |
-          rm -rf "$HOME/.cargo/registry" "$HOME/.cargo/git" "$HOME/.cargo/.package-cache" \
+          rm -rf "$RUNNER_TEMP/ryvex-target" "$HOME/.cargo/registry" "$HOME/.cargo/git" "$HOME/.cargo/.package-cache" \
             "$HOME/.rustup/downloads" "$HOME/.rustup/tmp" "$GITHUB_WORKSPACE/target"
           echo "Rust caches cleared."
       - name: GitHub Actions caches of the repository
