@@ -13,6 +13,7 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
                [--trace]         print each instruction executed and its value
   ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
   ryvex ir build FILE [OPTIONS]  compile to a static executable (or an object)
+  ryvex ir lsp                   a language server for editors (stdin/stdout)
 
 Options of build:
   --target ARCH    x86_64 (default on this host), aarch64, riscv64, wasm32
@@ -33,6 +34,10 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let sub = args.remove(0);
+    if sub == "lsp" {
+        crate::lsp::serve()?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let file = if args.is_empty() { return Err(format!("ryvex ir {sub}: which file?")) } else { args.remove(0) };
     match sub.as_str() {
         "check" => {

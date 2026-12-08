@@ -8,6 +8,7 @@
 mod compiler;
 mod ir;
 mod json;
+mod lsp;
 mod session;
 mod targets;
 
@@ -47,6 +48,7 @@ Compiler:
 
 RYVEX's own toolchain, on files of the IR (ryvex ir help):
   ir check|print|run|jit|build FILE
+  ir lsp              a language server for .ry-ir files
 
 Options of the Cargo commands:
   --out-dir DIR       where `build` copies its artifacts (default: ryvex-out)

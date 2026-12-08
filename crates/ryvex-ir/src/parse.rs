@@ -154,8 +154,9 @@ struct Parser {
 }
 
 impl Parser {
+    /// The line of the last token read: where the error is.
     fn line(&self) -> usize {
-        self.toks.get(self.pos).or(self.toks.last()).map_or(1, |t| t.1)
+        self.toks.get(self.pos.saturating_sub(1)).or(self.toks.last()).map_or(1, |t| t.1)
     }
 
     fn err<T>(&self, msg: impl std::fmt::Display) -> Result<T> {

@@ -307,7 +307,8 @@ impl Checker<'_> {
                 }
                 let t = v.map(|v| self.ty(v)).transpose()?;
                 if t != self.f.ret {
-                    return self.err(format!("{b} returns {t:?}, the function returns {:?}", self.f.ret));
+                    let show = |t: Option<Type>| t.map_or("nothing".to_string(), |t| t.to_string());
+                    return self.err(format!("{b} returns {}, the function returns {}", show(t), show(self.f.ret)));
                 }
             }
             Term::Br(c, ..) | Term::Switch(c, ..) => {
