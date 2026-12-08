@@ -13,6 +13,7 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
                [--trace]         print each instruction executed and its value
   ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
   ryvex ir build FILE [OPTIONS]  compile to a static executable (or an object)
+  ryvex ir bench FILE [--runs N] time the interpreter, the JIT and the native executable
   ryvex ir lsp                   a language server for editors (stdin/stdout)
 
 Options of build:
@@ -106,6 +107,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::from(if f.ret.is_some() { code as u8 } else { 0 }))
         }
         "build" => build(&file, args),
+        "bench" => bench(&file, args),
         other => Err(format!("unknown command \"ryvex ir {other}\" (ryvex ir help lists them)")),
     }
 }
@@ -141,5 +143,83 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
     }
     eprintln!("     ryvex wrote {} ({})", out.display(), arch.name());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+/// Times each way RYVEX runs a program: the interpreter, the JIT, and a
+/// native executable (written in a directory destroyed at the end).
+fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
+    use std::time::Instant;
+    let mut runs = 5usize;
+    while !args.is_empty() {
+        let a = args.remove(0);
+        match a.as_str() {
+            "--runs" if !args.is_empty() => runs = args.remove(0).parse().map_err(|_| "--runs takes a number")?,
+            _ => return Err(format!("unknown option {a}")),
+        }
+    }
+    let runs = runs.max(1);
+    let t = Instant::now();
+    let m = read(file)?;
+    let parse_ms = t.elapsed().as_secs_f64() * 1e3;
+    let main = m.function("main").ok_or("no function @main")?;
+    if !main.params.is_empty() {
+        return Err("ryvex ir bench runs a @main without parameters".into());
+    }
+    let mut rows: Vec<(String, f64, f64, i64)> = vec![];
+    let interp: Vec<(f64, i64)> = (0..runs)
+        .map(|_| {
+            let t = Instant::now();
+            let out = ryvex_ir::interp::run(&m, "main", &[], u64::MAX).map_err(|e| e.message)?;
+            Ok((t.elapsed().as_secs_f64() * 1e3, out.code))
+        })
+        .collect::<Result<_, String>>()?;
+    rows.push(("interpreter".into(), 0.0, median(interp.iter().map(|x| x.0).collect()), interp[0].1));
+    let t = Instant::now();
+    let exe = crate::targets::compile(&m, ryvex_codegen::Arch::X86_64, false).map_err(|e| e.0)?;
+    let compile_ms = t.elapsed().as_secs_f64() * 1e3;
+    let dir =
+        ryvex_cache::Ephemeral::create(&ryvex_cache::Home::locate(), "bench", std::time::Duration::from_secs(3600))
+            .map_err(|e| e.to_string())?;
+    let path = dir.path().join("program");
+    std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    let mut native = vec![];
+    let mut code = 0;
+    for _ in 0..runs {
+        let t = Instant::now();
+        let out = std::process::Command::new(&path).output().map_err(|e| e.to_string())?;
+        native.push(t.elapsed().as_secs_f64() * 1e3);
+        code = out.status.code().unwrap_or(-1) as i64;
+    }
+    rows.push(("native x86-64".into(), compile_ms, median(native), code));
+    if main.ret.is_none_or(|t| t.is_int()) {
+        let t = Instant::now();
+        let jit = ryvex_jit::Jit::new(&m).map_err(|e| e.0)?;
+        let jit_ms = t.elapsed().as_secs_f64() * 1e3;
+        // SAFETY: @main takes nothing and returns an integer (or nothing).
+        let f: extern "C" fn() -> i64 = unsafe { jit.get("main") }.ok_or("no @main")?;
+        let mut times = vec![];
+        let mut code = 0;
+        for _ in 0..runs {
+            let t = Instant::now();
+            code = f();
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        rows.push(("JIT x86-64".into(), jit_ms, median(times), if main.ret.is_some() { code & 0xff } else { 0 }));
+    }
+    drop(dir);
+    println!("{file}: parsed and verified in {parse_ms:.2} ms, {runs} runs each (median)");
+    println!("  {:<14} {:>12} {:>12} {:>8}", "", "compile ms", "run ms", "status");
+    for (name, c, r, code) in rows {
+        let c = if c == 0.0 { "-".to_string() } else { format!("{c:.2}") };
+        println!("  {name:<14} {c:>12} {r:>12.3} {:>8}", code & 0xff);
+    }
     Ok(ExitCode::SUCCESS)
 }
