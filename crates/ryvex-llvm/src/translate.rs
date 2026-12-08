@@ -77,6 +77,13 @@ pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
     if target == Arch::Wasm32 {
         return Err(Error::new(0, "importing LLVM IR for wasm32 is not supported (its pointers have 32 bits)"));
     }
+    if matches!(target, Arch::Loongarch64 | Arch::Ppc64le) {
+        let name = target.name();
+        return Err(Error::new(
+            0,
+            format!("importing LLVM IR for {name} is not supported yet (its conventions are not written)"),
+        ));
+    }
     if let Some(t) = &m.triple
         && let Some(a) = crate::triple_arch(t)
         && a != target

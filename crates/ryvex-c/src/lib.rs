@@ -114,6 +114,15 @@ fn compile_source(
             "wasm32 is not a target of the C front-end (it needs an ILP32 layout)",
         )));
     }
+    if matches!(options.arch, Arch::Loongarch64 | Arch::Ppc64le) {
+        return Err(Diagnostics::single(Diagnostic::new(
+            Severity::Error,
+            format!(
+                "{} is not a target of the C front-end yet (its calling convention is not written)",
+                options.arch.name()
+            ),
+        )));
+    }
     let mut pp = pp::Preprocessor::new(options);
     let path = path.or_else(|| std::env::current_dir().ok().map(|d| d.join(name)));
     let tokens = match pp.run(name, path, Rc::from(source), options) {

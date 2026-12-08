@@ -17,6 +17,8 @@ ryvex-codegen = { path = "../ryvex-codegen" }
 ryvex-x64 = { path = "../ryvex-x64" }
 ryvex-a64 = { path = "../ryvex-a64" }
 ryvex-rv64 = { path = "../ryvex-rv64" }
+ryvex-la64 = { path = "../ryvex-la64" }
+ryvex-ppc64 = { path = "../ryvex-ppc64" }
 ryvex-wasm = { path = "../ryvex-wasm" }
 ryvex-jit = { path = "../ryvex-jit" }
 

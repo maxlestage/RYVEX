@@ -1,0 +1,20 @@
+[package]
+name = "ryvex-la64"
+description = "The LoongArch64 backend of RYVEX: instruction selection and machine code"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+
+[dev-dependencies]
+ryvex-opt = { path = "../ryvex-opt" }
+
+[lints]
+workspace = true

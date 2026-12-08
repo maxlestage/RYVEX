@@ -122,6 +122,8 @@ fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
         Arch::X86_64 => "x86_64-linux-gnu",
         Arch::Aarch64 => "aarch64-linux-gnu",
         Arch::Riscv64 => "riscv64-linux-gnu",
+        Arch::Loongarch64 => "loongarch64-linux-gnu",
+        Arch::Ppc64le => "powerpc64le-linux-gnu",
         Arch::Wasm32 => "wasm32",
     };
     let mut dirs = vec![PathBuf::from("/usr/local/include")];
@@ -268,6 +270,35 @@ pub fn predefined(arch: Arch) -> String {
 #define __riscv_div 1
 #define __riscv_fdiv 1
 #define __riscv_fsqrt 1
+#define __CHAR_UNSIGNED__ 1
+#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+",
+        ),
+        Arch::Loongarch64 => s.push_str(
+            "#define __loongarch__ 1
+#define __loongarch64 1
+#define __loongarch_grlen 64
+#define __loongarch_frlen 64
+#define __loongarch_lp64 1
+#define __loongarch_hard_float 1
+#define __loongarch_double_float 1
+#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+",
+        ),
+        Arch::Ppc64le => s.push_str(
+            "#define __powerpc__ 1
+#define __powerpc64__ 1
+#define __PPC__ 1
+#define __PPC64__ 1
+#define _ARCH_PPC 1
+#define _ARCH_PPC64 1
+#define _LITTLE_ENDIAN 1
+#define __LITTLE_ENDIAN__ 1
+#define _CALL_ELF 2
 #define __CHAR_UNSIGNED__ 1
 #define __WCHAR_TYPE__ int
 #define __WCHAR_MAX__ 0x7fffffff

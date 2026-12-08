@@ -21,17 +21,23 @@ pub enum Arch {
     X86_64,
     Aarch64,
     Riscv64,
+    Loongarch64,
+    /// PowerPC64, little-endian, with the ELFv2 conventions.
+    Ppc64le,
     Wasm32,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 4] = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Wasm32];
+    pub const ALL: [Arch; 6] =
+        [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le, Arch::Wasm32];
 
     pub fn name(self) -> &'static str {
         match self {
             Arch::X86_64 => "x86_64",
             Arch::Aarch64 => "aarch64",
             Arch::Riscv64 => "riscv64",
+            Arch::Loongarch64 => "loongarch64",
+            Arch::Ppc64le => "ppc64le",
             Arch::Wasm32 => "wasm32",
         }
     }
@@ -41,6 +47,8 @@ impl Arch {
             "x86_64" | "x86-64" | "amd64" => Some(Arch::X86_64),
             "aarch64" | "arm64" => Some(Arch::Aarch64),
             "riscv64" | "riscv64gc" => Some(Arch::Riscv64),
+            "loongarch64" | "la64" => Some(Arch::Loongarch64),
+            "ppc64le" | "powerpc64le" => Some(Arch::Ppc64le),
             "wasm32" | "wasm" => Some(Arch::Wasm32),
             _ => None,
         }
@@ -48,7 +56,11 @@ impl Arch {
 
     /// The architecture of the machine running this program.
     pub fn host() -> Option<Arch> {
-        Arch::from_name(std::env::consts::ARCH)
+        match std::env::consts::ARCH {
+            // One name for both byte orders.
+            "powerpc64" if cfg!(target_endian = "little") => Some(Arch::Ppc64le),
+            name => Arch::from_name(name),
+        }
     }
 }
 
@@ -169,6 +181,21 @@ pub enum RelocKind {
     /// RISC-V `addi` after `auipc`: the low 12 bits; the symbol of the
     /// relocation is the `auipc`, located by its offset in `addend`.
     RvPcrelLo12I,
+    /// LoongArch `bl`: 26 bits of words, relative.
+    LaB26,
+    /// LoongArch `pcalau12i`: the 4 KiB page, relative, 20 bits (the page of
+    /// the address plus 0x800, for the signed 12 bits added after).
+    LaPcalaHi20,
+    /// LoongArch `addi.d` after `pcalau12i`: the low 12 bits.
+    LaPcalaLo12,
+    /// PowerPC `bl` from code without a TOC pointer: 24 bits of words,
+    /// relative.
+    PpcRel24,
+    /// PowerPC `addis`: the upper 16 bits of a relative address (of the
+    /// address plus 0x8000, for the signed 16 bits added after).
+    PpcRel16Ha,
+    /// PowerPC `addi` after `addis`: the low 16 bits of a relative address.
+    PpcRel16Lo,
 }
 
 /// A place in code or data that receives the address of a symbol.
@@ -288,6 +315,8 @@ mod tests {
         assert_eq!(t("arm64-apple-macosx14.0").as_deref(), Some("aarch64-macos"));
         assert_eq!(t("x86_64-apple-darwin").as_deref(), Some("x86_64-macos"));
         assert_eq!(t("riscv64gc-unknown-linux-gnu").as_deref(), Some("riscv64-linux"));
+        assert_eq!(t("loongarch64-unknown-linux-gnu").as_deref(), Some("loongarch64-linux"));
+        assert_eq!(t("powerpc64le-unknown-linux-gnu").as_deref(), Some("ppc64le-linux"));
         assert_eq!(t("wasm32").as_deref(), Some("wasm32"));
         assert_eq!(t("sparc-linux"), None);
     }

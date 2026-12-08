@@ -8,7 +8,8 @@
 //!   ([`ir::verify`]) and the reference interpreter ([`ir::interp`]);
 //! - [`opt`]: the optimizer, its levels and its passes;
 //! - [`codegen`]: what the backends share (the architectures, objects, ELF);
-//! - [`backend`]: the x86-64, AArch64, RISC-V and WebAssembly backends;
+//! - [`backend`]: the x86-64, AArch64, RISC-V, LoongArch, PowerPC and WebAssembly
+//!   backends;
 //! - [`jit`](mod@jit): compiling a module into the memory of the running process;
 //! - [`plugin`]: passes of your own, in the program or in a plugin library
 //!   loaded at run time.
@@ -106,6 +107,17 @@ pub mod backend {
         pub use ryvex_rv64::{Rv64, compile_executable, compile_function};
     }
 
+    /// LoongArch64 (LA64): LP64D calls, Linux executables.
+    pub mod la64 {
+        pub use ryvex_la64::{La64, compile_executable, compile_function};
+    }
+
+    /// PowerPC64, little-endian (POWER8 and later): ELFv2 calls, Linux
+    /// executables.
+    pub mod ppc64 {
+        pub use ryvex_ppc64::{Ppc64, compile_executable, compile_function};
+    }
+
     /// WebAssembly: `.wasm` modules.
     pub mod wasm {
         pub use ryvex_wasm::compile_module;
@@ -119,6 +131,8 @@ pub mod backend {
             Arch::X86_64 => Some(&ryvex_x64::X64),
             Arch::Aarch64 => Some(&ryvex_a64::A64),
             Arch::Riscv64 => Some(&ryvex_rv64::Rv64),
+            Arch::Loongarch64 => Some(&ryvex_la64::La64),
+            Arch::Ppc64le => Some(&ryvex_ppc64::Ppc64),
             Arch::Wasm32 => None,
         }
     }

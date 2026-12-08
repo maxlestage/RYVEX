@@ -13,6 +13,10 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
         (Arch::Aarch64, true) => ryvex_codegen::elf::write_object(&ryvex_a64::A64.compile(m)?),
         (Arch::Riscv64, false) => ryvex_rv64::compile_executable(m),
         (Arch::Riscv64, true) => ryvex_codegen::elf::write_object(&ryvex_rv64::Rv64.compile(m)?),
+        (Arch::Loongarch64, false) => ryvex_la64::compile_executable(m),
+        (Arch::Loongarch64, true) => ryvex_codegen::elf::write_object(&ryvex_la64::La64.compile(m)?),
+        (Arch::Ppc64le, false) => ryvex_ppc64::compile_executable(m),
+        (Arch::Ppc64le, true) => ryvex_codegen::elf::write_object(&ryvex_ppc64::Ppc64.compile(m)?),
         (Arch::Wasm32, _) => ryvex_wasm::compile_module(m),
     }
 }

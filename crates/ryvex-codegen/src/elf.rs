@@ -20,6 +20,10 @@ fn machine(arch: Arch) -> Result<(u16, u32)> {
         Arch::Aarch64 => Ok((183, 0)),
         // Double-precision float ABI, no compressed instructions.
         Arch::Riscv64 => Ok((243, 0x4)),
+        // The LP64D ABI, objects of version 1 (relocations without a stack machine).
+        Arch::Loongarch64 => Ok((258, 0x43)),
+        // The ELFv2 ABI.
+        Arch::Ppc64le => Ok((21, 2)),
         Arch::Wasm32 => Err(Error("WebAssembly has no ELF files".into())),
     }
 }
@@ -206,6 +210,15 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv64, RelocKind::RvCall) => 19,
         (Arch::Riscv64, RelocKind::RvPcrelHi20) => 23,
         (Arch::Riscv64, RelocKind::RvPcrelLo12I) => 24,
+        (Arch::Loongarch64, RelocKind::Abs64) => 2,
+        (Arch::Loongarch64, RelocKind::LaB26) => 66,
+        (Arch::Loongarch64, RelocKind::LaPcalaHi20) => 71,
+        (Arch::Loongarch64, RelocKind::LaPcalaLo12) => 72,
+        (Arch::Ppc64le, RelocKind::Abs64) => 38,
+        // R_PPC64_REL24_NOTOC, R_PPC64_REL16_HA, R_PPC64_REL16_LO.
+        (Arch::Ppc64le, RelocKind::PpcRel24) => 116,
+        (Arch::Ppc64le, RelocKind::PpcRel16Ha) => 252,
+        (Arch::Ppc64le, RelocKind::PpcRel16Lo) => 250,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -414,12 +427,43 @@ pub fn apply(kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64
             let lo = (rel - (hi << 12)) as u32;
             word(buf, &|w| (w & 0xfffff) | (lo << 20))
         }
+        RelocKind::LaB26 => {
+            range(rel % 4 == 0 && (-(1 << 27)..(1 << 27)).contains(&rel))?;
+            let o = (rel >> 2) as u32;
+            word(buf, &|w| (w & 0xfc00_0000) | ((o & 0xffff) << 10) | ((o >> 16) & 0x3ff))
+        }
+        RelocKind::LaPcalaHi20 => {
+            let pages = ((target.wrapping_add(0x800) & !0xfff) as i64 - (place & !0xfff) as i64) >> 12;
+            range((-(1 << 19)..(1 << 19)).contains(&pages))?;
+            word(buf, &|w| (w & 0xfe00_001f) | ((pages as u32 & 0xfffff) << 5))
+        }
+        RelocKind::LaPcalaLo12 => word(buf, &|w| (w & 0xffc0_03ff) | (((target & 0xfff) as u32) << 10)),
+        RelocKind::PpcRel24 => {
+            range(rel % 4 == 0 && (-(1 << 25)..(1 << 25)).contains(&rel))?;
+            word(buf, &|w| (w & 0xfc00_0003) | (rel as u32 & 0x03ff_fffc))
+        }
+        RelocKind::PpcRel16Ha => {
+            let high = (rel + 0x8000) >> 16;
+            range(i16::try_from(high).is_ok())?;
+            word(buf, &|w| (w & 0xffff_0000) | (high as u32 & 0xffff))
+        }
+        RelocKind::PpcRel16Lo => word(buf, &|w| (w & 0xffff_0000) | (rel as u32 & 0xffff)),
     }
     Ok(())
 }
 
 /// The address where executables are loaded.
 pub const BASE: u64 = 0x40_0000;
+
+/// The alignment of the segments of an executable: the largest page the
+/// usual kernels of the architecture have (64 KiB where they have pages of
+/// 16 or 64 KiB, which refuse segments aligned for 4 KiB).
+fn segment_align(arch: Arch) -> u64 {
+    match arch {
+        Arch::Loongarch64 | Arch::Ppc64le => 0x1_0000,
+        _ => 4096,
+    }
+}
 
 /// Links objects into a static executable that starts at `entry`.
 pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
@@ -450,8 +494,9 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
             text.extend_from_slice(&f.code);
         }
     }
+    let page = segment_align(arch);
     let text_end = BASE + headers as u64 + text.len() as u64;
-    let ro_base = text_end.next_multiple_of(4096) + text_end % 4096;
+    let ro_base = text_end.next_multiple_of(page) + text_end % page;
     let mut ro = vec![];
     let mut rw = vec![];
     let mut data_spans = vec![];
@@ -471,7 +516,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
         }
     }
     let ro_end = ro_base + ro.len() as u64;
-    let rw_base = ro_end.next_multiple_of(4096) + ro_end % 4096;
+    let rw_base = ro_end.next_multiple_of(page) + ro_end % page;
     for (oi, o) in objs.iter().enumerate() {
         for (di, d) in o.data.iter().enumerate() {
             if !d.writable {
@@ -563,9 +608,9 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let sections = vec![text_sec, ro_sec, rw_sec, symtab, Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes, 1)];
     // Program headers: [type, offset, vaddr, filesz, memsz, align, unused].
     let phdrs = [
-        [1, 0, BASE, text_off + text_len, text_off + text_len, 4096, 0],
-        [1, ro_off, ro_base, ro_len, ro_len, 4096, 0],
-        [1, rw_off, rw_base, rw_len, rw_len, 4096, 0],
+        [1, 0, BASE, text_off + text_len, text_off + text_len, page, 0],
+        [1, ro_off, ro_base, ro_len, ro_len, page, 0],
+        [1, rw_off, rw_base, rw_len, rw_len, page, 0],
         [0x6474_e551, 0, 0, 0, 0, 16, 0], // PT_GNU_STACK: not executable
     ];
     let out = write_elf(2, arch, entry_addr, &phdrs, &[5, 4, 6, 6], &sections)?;

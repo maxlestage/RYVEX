@@ -196,6 +196,8 @@ impl Compiler {
             (Arch::X86_64, Output::Executable) => ryvex_x64::compile_executable(&m)?,
             (Arch::Aarch64, Output::Executable) => ryvex_a64::compile_executable(&m)?,
             (Arch::Riscv64, Output::Executable) => ryvex_rv64::compile_executable(&m)?,
+            (Arch::Loongarch64, Output::Executable) => ryvex_la64::compile_executable(&m)?,
+            (Arch::Ppc64le, Output::Executable) => ryvex_ppc64::compile_executable(&m)?,
             (Arch::Wasm32, _) => ryvex_wasm::compile_module(&m)?,
             (arch, Output::Object) => {
                 let backend = crate::backend::for_arch(arch).expect("every native architecture has a backend");
