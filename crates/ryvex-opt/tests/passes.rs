@@ -1232,3 +1232,37 @@ b6:
     assert_eq!(count(f, |_| false), 0);
     assert!(!f.blocks.iter().any(|b| b.term == Term::Trap), "{f}");
 }
+
+// --- memops ---
+
+#[test]
+fn memops_inlines_small_copies_and_fills() {
+    let m = apply(
+        "data mut @buf align 8 = \"abcdefghijklmnopqrstuvwxyz0123456789ABCD\"
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @buf
+  v1:i64 = iconst 13
+  v2:ptr = iconst 3
+  v3:ptr = add v0, v2
+  v4:ptr = call @memmove(v3, v0, v1)
+  v5:i64 = iconst 7
+  v6:i32 = iconst 65
+  v7:ptr = call @memset(v4, v6, v5)
+  v8:ptr = call @memcpy(v7, v0, v5)
+  v9:i64 = iconst 1
+  v10:ptr = add v8, v2
+  v11:i64 = iconst 40
+  v12:i64 = call @write(v9, v0, v11)
+  v13:i64 = iconst 33
+  v14:ptr = call @memcpy(v0, v10, v13)
+  ret v12
+}
+",
+        memops::run,
+    );
+    let f = main_of(&m);
+    let calls = count(f, |i| matches!(i, Inst::Call(n, _) if n.starts_with("mem")));
+    assert_eq!(calls, 1, "the 33-byte copy stays a call\n{f}");
+}

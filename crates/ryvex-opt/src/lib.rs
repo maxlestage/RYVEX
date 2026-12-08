@@ -6,7 +6,7 @@
 //! [`optimize`] chains them by [`Level`]:
 //!
 //! - `O0` changes nothing;
-//! - `O1` runs the cheap function passes: [`simplify_cfg`], [`sroa`], [`mem2reg`],
+//! - `O1` runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
 //!   [`fold`], [`dce`];
 //! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], then [`inline`] and
 //!   [`globaldce`] over the module, and repeats the whole until nothing
@@ -24,6 +24,7 @@ pub mod gvn;
 pub mod inline;
 pub mod licm;
 pub mod mem2reg;
+pub mod memops;
 pub mod sccp;
 pub mod simplify_cfg;
 pub mod sroa;
@@ -55,6 +56,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("dce", dce::run),
     ("mem2reg", mem2reg::run),
     ("sroa", sroa::run),
+    ("memops", memops::run),
     ("gvn", gvn::run),
     ("licm", licm::run),
     ("unroll", unroll::run),
@@ -63,6 +65,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
 
 const O1_PASSES: &[Pass] = &[
     ("simplify_cfg", simplify_cfg::run),
+    ("memops", memops::run),
     ("sroa", sroa::run),
     ("mem2reg", mem2reg::run),
     ("fold", fold::run),
@@ -72,6 +75,7 @@ const O1_PASSES: &[Pass] = &[
 
 const O2_PASSES: &[Pass] = &[
     ("simplify_cfg", simplify_cfg::run),
+    ("memops", memops::run),
     ("sroa", sroa::run),
     ("mem2reg", mem2reg::run),
     ("sccp", sccp::run),
