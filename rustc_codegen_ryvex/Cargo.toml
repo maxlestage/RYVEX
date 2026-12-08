@@ -1,0 +1,21 @@
+[package]
+name = "rustc_codegen_ryvex"
+description = "A rustc codegen backend that compiles Rust through RYVEX instead of LLVM"
+version = "0.1.0"
+edition = "2024"
+license = "LicenseRef-to-be-decided"
+publish = false
+
+# Standalone: not a member of the stable RYVEX workspace (it needs nightly
+# and the rustc-dev component).
+[workspace]
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+ryvex-ir = { path = "../crates/ryvex-ir" }
+ryvex-codegen = { path = "../crates/ryvex-codegen" }
+ryvex-opt = { path = "../crates/ryvex-opt" }
+ryvex-x64 = { path = "../crates/ryvex-x64" }
+

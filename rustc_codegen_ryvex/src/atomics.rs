@@ -1,0 +1,217 @@
+//! Atomic operations. The RYVEX IR has no atomic instructions; plain loads
+//! and stores are atomic on x86-64 when aligned, and the read-modify-write
+//! operations go through three small functions written here in machine code
+//! (`lock xadd`, `xchg`, `lock cmpxchg`); the others are loops of
+//! compare-and-exchange.
+
+use rustc_middle::ty::GenericArgs;
+use ryvex_codegen::CompiledFunction;
+use ryvex_ir::{BinOp, ICond, Inst, Linkage, Term, Type, Value};
+
+use crate::abi::{Repr, repr};
+use crate::context::ModuleCx;
+use crate::function::FnCx;
+use crate::operand::{OpRef, OpVal};
+use crate::place::PlaceRef;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Helper {
+    Xadd,
+    Xchg,
+    Cmpxchg,
+    Fence,
+}
+
+/// The machine code of a helper for operands of `size` bytes. The pointer
+/// is in rdi, the operands in rsi and rdx; results in rax (and rdx for the
+/// success flag of cmpxchg).
+fn helper_code(h: Helper, size: u32) -> Vec<u8> {
+    let mut c = vec![];
+    // mov rax, rsi (or eax, esi)
+    if size == 8 {
+        c.extend_from_slice(&[0x48, 0x89, 0xf0]);
+    } else {
+        c.extend_from_slice(&[0x89, 0xf0]);
+    }
+    let rex_w: &[u8] = if size == 8 { &[0x48] } else { &[] };
+    let opsize: &[u8] = if size == 2 { &[0x66] } else { &[] };
+    match h {
+        Helper::Xadd => {
+            c.push(0xf0); // lock
+            c.extend_from_slice(opsize);
+            c.extend_from_slice(rex_w);
+            c.extend_from_slice(&[0x0f, if size == 1 { 0xc0 } else { 0xc1 }, 0x07]); // xadd [rdi], rax
+        }
+        Helper::Xchg => {
+            c.extend_from_slice(opsize);
+            c.extend_from_slice(rex_w);
+            c.extend_from_slice(&[if size == 1 { 0x86 } else { 0x87 }, 0x07]); // xchg [rdi], rax
+        }
+        Helper::Cmpxchg => {
+            c.push(0xf0);
+            c.extend_from_slice(opsize);
+            c.extend_from_slice(rex_w);
+            c.extend_from_slice(&[0x0f, if size == 1 { 0xb0 } else { 0xb1 }, 0x17]); // cmpxchg [rdi], rdx
+            c.extend_from_slice(&[0x0f, 0x94, 0xc2]); // sete dl
+            c.extend_from_slice(&[0x0f, 0xb6, 0xd2]); // movzx edx, dl
+        }
+        Helper::Fence => {
+            c.clear();
+            c.extend_from_slice(&[0x0f, 0xae, 0xf0]); // mfence
+            c.push(0xc3);
+            return c;
+        }
+    }
+    match size {
+        1 => c.extend_from_slice(&[0x0f, 0xb6, 0xc0]), // movzx eax, al
+        2 => c.extend_from_slice(&[0x0f, 0xb7, 0xc0]), // movzx eax, ax
+        _ => {}
+    }
+    c.push(0xc3); // ret
+    c
+}
+
+impl ModuleCx<'_> {
+    /// The name of a helper, defined in the module on first use.
+    fn atomic_helper(&mut self, h: Helper, size: u32) -> String {
+        let kind = match h {
+            Helper::Xadd => "xadd",
+            Helper::Xchg => "xchg",
+            Helper::Cmpxchg => "cmpxchg",
+            Helper::Fence => "fence",
+        };
+        let name = format!("__ryvex_atomic_{kind}_{size}");
+        if self.defined.insert(name.clone()) {
+            self.raw_functions.push(CompiledFunction {
+                name: name.clone(),
+                linkage: Linkage::Local,
+                code: helper_code(h, size),
+                relocs: vec![],
+                align: 16,
+            });
+        }
+        name
+    }
+}
+
+impl<'a, 'tcx> FnCx<'a, 'tcx> {
+    pub fn codegen_atomic(&mut self, name: &str, gargs: GenericArgs<'tcx>, ops: &[OpRef<'tcx>], dest: PlaceRef<'tcx>) {
+        match name {
+            "atomic_load" => {
+                let p = self.imm(ops[0]);
+                let op = self.load_operand(PlaceRef::new(p, dest.layout));
+                self.store_operand(op, dest.ptr);
+                return;
+            }
+            "atomic_store" => {
+                let p = self.imm(ops[0]);
+                self.store_operand(ops[1], p);
+                return;
+            }
+            "atomic_fence" => {
+                let f = self.cx.atomic_helper(Helper::Fence, 0);
+                self.call(&f, vec![], None);
+                return;
+            }
+            "atomic_singlethreadfence" => return,
+            _ => {}
+        }
+        let layout = self.layout(gargs.type_at(0));
+        let size = layout.size.bytes() as u32;
+        let Repr::Scalar(t) = repr(layout) else {
+            self.unsupported(&format!("{name} on `{}`", layout.ty));
+            return;
+        };
+        if !matches!(size, 1 | 2 | 4 | 8) {
+            self.unsupported(&format!("{name} on `{}`", layout.ty));
+            return;
+        }
+        let p = self.imm(ops[0]);
+        let result = |fx: &mut Self, v: Value| {
+            let v = fx.atomic_unword(v, t);
+            fx.store_operand(OpRef { val: OpVal::Imm(v), layout: dest.layout }, dest.ptr);
+        };
+        match name {
+            "atomic_xchg" | "atomic_xadd" | "atomic_xsub" => {
+                let v = self.imm(ops[1]);
+                let mut v = self.atomic_word(v);
+                if name == "atomic_xsub" {
+                    v = self.bx().unary(ryvex_ir::UnOp::Neg, v);
+                }
+                let h = if name == "atomic_xchg" { Helper::Xchg } else { Helper::Xadd };
+                let f = self.cx.atomic_helper(h, size);
+                let old = self.call(&f, vec![p, v], Some(Type::I64));
+                result(self, old);
+            }
+            "atomic_cxchg" | "atomic_cxchgweak" => {
+                let old = self.imm(ops[1]);
+                let new = self.imm(ops[2]);
+                let (old, new) = (self.atomic_word(old), self.atomic_word(new));
+                let (prev, ok) = self.cmpxchg(size, p, old, new);
+                let prev = self.atomic_unword(prev, t);
+                self.store_operand(OpRef { val: OpVal::Pair(prev, ok), layout: dest.layout }, dest.ptr);
+            }
+            _ => {
+                // and, nand, or, xor, max, min, umax, umin: a loop.
+                let v = self.imm(ops[1]);
+                let v = self.convert_scalar(v, t);
+                let (head, done) = (self.new_block(), self.new_block());
+                self.jump(head);
+                self.switch_to(head);
+                let cur = self.load(t, p, 0);
+                let (ci, vi) = (self.bitcast_int(cur), self.bitcast_int(v));
+                let new = match name {
+                    "atomic_and" => self.bin(BinOp::And, ci, vi),
+                    "atomic_or" => self.bin(BinOp::Or, ci, vi),
+                    "atomic_xor" => self.bin(BinOp::Xor, ci, vi),
+                    "atomic_nand" => {
+                        let a = self.bin(BinOp::And, ci, vi);
+                        self.bx().unary(ryvex_ir::UnOp::Not, a)
+                    }
+                    _ => {
+                        let cond = match name {
+                            "atomic_max" => ICond::Sgt,
+                            "atomic_min" => ICond::Slt,
+                            "atomic_umax" => ICond::Ugt,
+                            _ => ICond::Ult,
+                        };
+                        let keep = self.bx().icmp(cond, ci, vi);
+                        self.bx().select(keep, ci, vi)
+                    }
+                };
+                let (c64, n64) = (self.atomic_word(cur), self.atomic_word(new));
+                let (prev, ok) = self.cmpxchg(size, p, c64, n64);
+                let _ = prev;
+                self.term(Term::Br(ok, done, head));
+                self.switch_to(done);
+                // The value seen by the exchange that succeeded.
+                result(self, c64);
+            }
+        }
+    }
+
+    fn cmpxchg(&mut self, size: u32, p: Value, old: Value, new: Value) -> (Value, Value) {
+        let f = self.cx.atomic_helper(Helper::Cmpxchg, size);
+        let prev = self.call(&f, vec![p, old, new], Some(Type::I64));
+        let ok = self.push(Inst::Result(prev, 1), Some(Type::I8));
+        (prev, ok)
+    }
+
+    /// A scalar as the 64-bit integer the helpers take.
+    fn atomic_word(&mut self, v: Value) -> Value {
+        let v = self.bitcast_int(v);
+        self.int_resize(v, Type::I64, false)
+    }
+
+    /// A helper's 64-bit result as a scalar of type `t`.
+    fn atomic_unword(&mut self, v: Value, t: Type) -> Value {
+        match t {
+            Type::F32 => {
+                let i = self.int_resize(v, Type::I32, false);
+                self.bitcast(i, t)
+            }
+            Type::F64 | Type::Ptr => self.bitcast(v, t),
+            _ => self.int_resize(v, t, false),
+        }
+    }
+}
