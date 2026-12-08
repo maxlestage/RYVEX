@@ -10,6 +10,7 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
+               [--trace]         print each instruction executed and its value
   ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
   ryvex ir build FILE [OPTIONS]  compile to a static executable (or an object)
 
@@ -49,6 +50,8 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
+            let trace = args.iter().any(|a| a == "--trace");
+            args.retain(|a| a != "--trace");
             let m = read(&file)?;
             let entry = m.function("main").ok_or("no function @main")?;
             let values: Vec<u64> = args
@@ -58,7 +61,28 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             if values.len() != entry.params.len() {
                 return Err(format!("@main takes {} arguments", entry.params.len()));
             }
-            let out = ryvex_ir::interp::run(&m, "main", &values, 10_000_000_000).map_err(|e| e.message)?;
+            let mut it = ryvex_ir::interp::Interpreter::new(&m).map_err(|e| e.message)?;
+            it.fuel = 10_000_000_000;
+            if trace {
+                it.trace = Some(Box::new(|f, b, v, x, depth| {
+                    let ty = f.value_type(v);
+                    let shown = if ty.is_float() {
+                        let x =
+                            if ty == ryvex_ir::Type::F32 { f32::from_bits(x as u32) as f64 } else { f64::from_bits(x) };
+                        format!("{x:?}")
+                    } else {
+                        format!("{} ({x:#x})", ty.sext(x))
+                    };
+                    let line = ryvex_ir::print::inst_line(f, v);
+                    eprintln!(
+                        "{:indent$}@{} {b}  {line}  => {shown}",
+                        "",
+                        f.name,
+                        indent = 2 * depth.saturating_sub(1)
+                    );
+                }));
+            }
+            let out = it.run("main", &values).map_err(|e| e.message)?;
             use std::io::Write;
             std::io::stdout().write_all(&out.stdout).map_err(|e| e.to_string())?;
             std::io::stderr().write_all(&out.stderr).map_err(|e| e.to_string())?;

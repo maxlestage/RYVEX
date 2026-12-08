@@ -39,6 +39,9 @@ pub struct Interpreter<'m> {
     /// Instructions left before the run is stopped.
     pub fuel: u64,
     depth: usize,
+    /// Called after every instruction with a value: the function, the block,
+    /// the instruction and its result, and the depth of calls.
+    pub trace: Option<Box<dyn FnMut(&Function, Block, Value, u64, usize) + 'm>>,
 }
 
 enum Stop {
@@ -107,6 +110,7 @@ impl<'m> Interpreter<'m> {
             out: Outcome { code: 0, stdout: vec![], stderr: vec![], steps: 0 },
             fuel: 100_000_000,
             depth: 0,
+            trace: None,
         })
     }
 
@@ -294,6 +298,11 @@ impl<'m> Interpreter<'m> {
                     Inst::Nop => 0,
                 };
                 vals[v.index()] = r & t.mask();
+                if ty.is_some()
+                    && let Some(trace) = self.trace.as_mut()
+                {
+                    trace(f, block, v, vals[v.index()], self.depth);
+                }
             }
             from = Some(block);
             block = match &data.term {
