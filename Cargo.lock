@@ -25,13 +25,6 @@ name = "ryvex-ir"
 version = "0.6.0"
 
 [[package]]
-name = "ryvex-opt"
-version = "0.6.0"
-dependencies = [
- "ryvex-ir",
-]
-
-[[package]]
 name = "ryvex-x64"
 version = "0.6.0"
 dependencies = [
