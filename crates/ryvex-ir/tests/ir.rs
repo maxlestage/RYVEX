@@ -155,3 +155,44 @@ b0:
     let m = parse::module(&bad).unwrap();
     assert!(verify::module(&m).unwrap_err().message.contains("extra result"));
 }
+
+/// `sret`: the first parameter of a function, and the first argument of its
+/// calls, is the address of the result (x8 on AArch64).
+#[test]
+fn results_through_memory() {
+    let text = "fn @make(sret ptr, i64) {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  store v1, v0
+  store v1, v0+8
+  ret
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 21
+  call @make(sret v0, v1)
+  v2:ptr = addr @make
+  call_ind v2(sret v0, v1)
+  v3:i64 = load v0
+  v4:i64 = load v0+8
+  v5:i64 = add v3, v4
+  ret v5
+}
+";
+    let m = parse::module(text).unwrap();
+    assert!(m.functions[0].sret && !m.functions[1].sret);
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    assert_eq!(interp::run(&m, "main", &[], 1000).unwrap().code, 42);
+    // A call must say what the definition says.
+    let bad = parse::module(&text.replace("call @make(sret v0, v1)", "call @make(v0, v1)")).unwrap();
+    assert!(verify::module(&bad).unwrap_err().message.contains("sret flag"));
+    // The address is a ptr.
+    let bad = parse::module(&text.replace("call_ind v2(sret v0, v1)", "call_ind v2(sret v1, v0)")).unwrap();
+    assert!(verify::module(&bad).unwrap_err().message.contains("sret"));
+    let bad = parse::module(&text.replace("fn @make(sret ptr, i64)", "fn @make(sret i64, ptr)")).unwrap();
+    assert!(verify::module(&bad).unwrap_err().message.contains("sret"));
+}

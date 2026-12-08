@@ -188,7 +188,7 @@ fn scan(m: &Module, symbols: &HashMap<String, u32>) -> Result<Vec<Import>> {
         let results = func::call_results(f);
         for &v in f.blocks.iter().flat_map(|b| &b.insts) {
             match f.inst(v) {
-                Inst::Call(callee, args) => match m.function(callee) {
+                Inst::Call(callee, args, _) => match m.function(callee) {
                     Some(g) => {
                         let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
                         if types != g.params {
@@ -200,7 +200,7 @@ fn scan(m: &Module, symbols: &HashMap<String, u32>) -> Result<Vec<Import>> {
                     }
                     None => want_import(&mut imports, callee, func::implied_signature(f, v, args, &results)?, &f.name)?,
                 },
-                Inst::CallInd(_, args) => {
+                Inst::CallInd(_, args, _) => {
                     func::implied_signature(f, v, args, &results)?;
                 }
                 Inst::Sys(SysOp::Write, _) => {

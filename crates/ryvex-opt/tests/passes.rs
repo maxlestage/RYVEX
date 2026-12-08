@@ -1401,6 +1401,6 @@ b0:
         memops::run,
     );
     let f = main_of(&m);
-    let calls = count(f, |i| matches!(i, Inst::Call(n, _) if n.starts_with("mem")));
+    let calls = count(f, |i| matches!(i, Inst::Call(n, ..) if n.starts_with("mem")));
     assert_eq!(calls, 1, "the 33-byte copy stays a call\n{f}");
 }

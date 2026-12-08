@@ -446,8 +446,8 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::LeaSym { dst: d, sym })
             }
-            I::Call(callee, args) => self.call(&args, t, Ok(callee), t.map(|_| v)),
-            I::CallInd(p, args) => {
+            I::Call(callee, args, _) => self.call(&args, t, Ok(callee), t.map(|_| v)),
+            I::CallInd(p, args, _) => {
                 let target = self.reg(p);
                 self.call(&args, t, Err(target), t.map(|_| v))
             }

@@ -800,7 +800,7 @@ impl Emitter<'_, '_> {
                 let a = self.cx.symbols[s.as_str()];
                 self.i32c(a as i32);
             }
-            Inst::Call(callee, args) => {
+            Inst::Call(callee, args, _) => {
                 for &a in args {
                     self.get(a);
                 }
@@ -817,7 +817,7 @@ impl Emitter<'_, '_> {
                 }
                 return;
             }
-            Inst::CallInd(p, args) => {
+            Inst::CallInd(p, args, _) => {
                 let sig = implied_signature(f, v, args, &self.results_of).expect("checked before");
                 let extras = sig.results.len().saturating_sub(1) as u32;
                 let type_idx = self.cx.type_index(sig);

@@ -34,7 +34,7 @@ enum Op {
 }
 
 fn op(f: &Function, v: Value) -> Option<Op> {
-    let Inst::Call(name, args) = f.inst(v) else { return None };
+    let Inst::Call(name, args, _) = f.inst(v) else { return None };
     let konst = |x: Value| match f.inst(x) {
         Inst::Iconst(k) if f.ty(x).is_some_and(Type::is_int) => Some(*k),
         _ => None,

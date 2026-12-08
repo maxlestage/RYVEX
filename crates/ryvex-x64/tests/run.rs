@@ -98,6 +98,81 @@ fn object_file_links_with_the_system_linker() {
     assert_eq!(out.status.code(), Some((want.code & 0xff) as i32));
 }
 
+/// Calls to the C library: `printf` with float arguments, which wants in
+/// `al` the number of vector registers used, directly and through a pointer,
+/// and `stdout`, a variable of the C library, reached by its address.
+#[test]
+fn calls_with_variable_arguments_and_variables_of_the_c_library() {
+    if Command::new("cc").arg("--version").output().is_err() {
+        eprintln!("no cc: skipped");
+        return;
+    }
+    use ryvex_codegen::{Backend, RelocKind};
+    let m = parse::module(
+        r#"
+data @fmt align 1 = "%.2f + %.3f = %.1f (%d)\n\x00"
+data @line align 1 = "through stdout\n\x00"
+
+fn @add(f64, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:f64 = fadd v0, v1
+  ret v2
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @fmt
+  v1:f64 = fconst 1.25
+  v2:f64 = fconst 2.5
+  v3:f64 = call @add(v1, v2)
+  v4:i32 = iconst 7
+  v5:i32 = call @printf(v0, v1, v2, v3, v4)
+  v6:ptr = addr @stdout
+  v7:ptr = load v6
+  v8:ptr = addr @line
+  v9:i32 = call @fputs(v8, v7)
+  v10:ptr = addr @printf
+  v11:i32 = iconst 8
+  v12:i32 = call_ind v10(v0, v2, v1, v3, v11)
+  v13:ptr = load v6
+  v14:i32 = call @fflush(v13)
+  v15:i32 = iconst 0
+  ret v15
+}
+"#,
+    )
+    .unwrap();
+    verify::module(&m).unwrap();
+    let obj = ryvex_x64::X64.compile(&m).unwrap();
+    let main = obj.functions.iter().find(|f| f.name == "main").unwrap();
+    // Before each call: `mov eax, n` (or `xor eax, eax`) for the functions of
+    // the C library, nothing for those of the module.
+    let before_call = |sym: &str| {
+        let r = main.relocs.iter().find(|r| r.symbol == sym && r.kind == RelocKind::Call32).unwrap();
+        let at = r.offset as usize - 1;
+        assert_eq!(main.code[at], 0xe8, "call {sym}");
+        &main.code[..at]
+    };
+    assert!(before_call("printf").ends_with(&[0xb8, 3, 0, 0, 0]), "al = 3 before printf");
+    assert!(before_call("fputs").ends_with(&[0x31, 0xc0]), "al = 0 before fputs");
+    assert!(!before_call("add").ends_with(&[0x31, 0xc0]), "no al before a function of the module");
+    assert!(!before_call("add").ends_with(&[0xb8, 2, 0, 0, 0]), "no al before a function of the module");
+    let bytes = ryvex_codegen::elf::write_object(&obj).unwrap();
+    let dir = TempDir::new("libc");
+    std::fs::write(dir.0.join("libc.o"), bytes).unwrap();
+    let want = "1.25 + 2.500 = 3.8 (7)\nthrough stdout\n2.50 + 1.250 = 3.8 (8)\n";
+    for pie in ["-no-pie", "-pie"] {
+        let exe = dir.0.join(format!("libc{pie}"));
+        let out = Command::new("cc").arg(pie).arg(dir.0.join("libc.o")).arg("-o").arg(&exe).output().unwrap();
+        assert!(out.status.success(), "cc {pie}: {}", String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), want, "{pie}");
+        assert_eq!(out.status.code(), Some(0), "{pie}");
+    }
+}
+
 #[test]
 fn several_results() {
     check(

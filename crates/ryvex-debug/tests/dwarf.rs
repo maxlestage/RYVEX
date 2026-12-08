@@ -191,8 +191,13 @@ fn code_maps_follow_the_backend() {
     m.functions.extend(arith.functions.into_iter().filter(|f| f.name != "main"));
     ryvex_codegen::runtime::link_into(&mut m).unwrap();
     m.functions.extend(ryvex_codegen::runtime::module().functions);
+    let defined = ryvex_x64::defined_symbols(&m);
+    let defined = |name: &str| defined.contains(name);
     for f in &m.functions {
-        let cm = native::code_map(f).unwrap_or_else(|e| panic!("{e}"));
+        let cm = native::code_map(f, &defined).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cm.code, ryvex_x64::compile_function_in(f, &defined).unwrap().code, "@{}", f.name);
+        // Alone, the function calls every other symbol as another module's.
+        let cm = native::code_map(f, &|name| name == f.name).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cm.code, ryvex_x64::compile_function(f).unwrap().code, "@{}", f.name);
         assert_eq!(cm.places[0], (0, ryvex_debug::lines::Place::Header));
         assert!(cm.places.windows(2).all(|w| w[0].0 <= w[1].0), "@{}", f.name);

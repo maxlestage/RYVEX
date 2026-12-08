@@ -16,13 +16,10 @@
 //!
 //! Not supported, with an error: variable length arrays, K&R function
 //! definitions, `_Complex`, `__int128`, `_Atomic`, `va_arg` of a structure,
-//! inline assembly; on x86-64, float variable arguments to a function of
-//! another module other than the `printf` and `scanf` families (the IR
-//! cannot set `%al`); calls to functions of other modules whose structure
+//! inline assembly; calls to functions of other modules whose structure
 //! arguments or result the IR cannot pass as C does (see [`abi`]). Type
 //! qualifiers are accepted and not checked: writing a `const` object is not
-//! diagnosed. Variables of other modules are reached through a cell holding
-//! their address (see [`codegen`]).
+//! diagnosed.
 
 pub mod abi;
 pub mod ast;
@@ -176,7 +173,7 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
     for f in &m.functions {
         for b in &f.blocks {
             for &v in &b.insts {
-                if let ryvex_ir::Inst::Call(name, _) | ryvex_ir::Inst::Addr(name) = f.inst(v) {
+                if let ryvex_ir::Inst::Call(name, ..) | ryvex_ir::Inst::Addr(name) = f.inst(v) {
                     add(name);
                 }
             }

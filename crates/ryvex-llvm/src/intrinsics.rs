@@ -219,7 +219,7 @@ impl Fx<'_, '_> {
                 for v in x {
                     let t = self.ty(v);
                     let f = if t == Type::F32 { "__powisf2" } else { "__powidf2" };
-                    out.push(self.push(Inst::Call(f.into(), vec![v, n]), Some(t)));
+                    out.push(self.push(Inst::Call(f.into(), vec![v, n], false), Some(t)));
                 }
                 Ok(out)
             }
@@ -244,7 +244,7 @@ impl Fx<'_, '_> {
                     let t = self.ty(lists[0][i]);
                     let name = if t == Type::F32 { format!("{f}f") } else { f.to_string() };
                     let call_args: Vec<Value> = lists.iter().map(|l| l[i]).collect();
-                    out.push(self.push(Inst::Call(name, call_args), Some(t)));
+                    out.push(self.push(Inst::Call(name, call_args, false), Some(t)));
                 }
                 Ok(out)
             }
@@ -339,7 +339,7 @@ impl Fx<'_, '_> {
                             let t = self.ty(x);
                             let f = if op.contains("max") { "fmax" } else { "fmin" };
                             let name = if t == Type::F32 { format!("{f}f") } else { f.to_string() };
-                            self.push(Inst::Call(name, vec![acc, x]), Some(t))
+                            self.push(Inst::Call(name, vec![acc, x], false), Some(t))
                         }
                         o => return err(format!("the reduction {o} is not supported")),
                     };
@@ -409,7 +409,7 @@ impl Fx<'_, '_> {
         let len = self.arg1(&args[2])?;
         let len = self.resize(len, Type::I64);
         let x = if base == "memset" { self.resize(x, Type::I32) } else { x };
-        self.push(Inst::Call(base.into(), vec![d, x, len]), Some(Type::Ptr));
+        self.push(Inst::Call(base.into(), vec![d, x, len], false), Some(Type::Ptr));
         Ok(())
     }
 
@@ -748,7 +748,7 @@ impl Fx<'_, '_> {
                     "urem" => "__umodti3",
                     _ => "__modti3",
                 };
-                let lo = self.push(Inst::Call(f.into(), vec![al, ah, bl, bh]), Some(Type::I64));
+                let lo = self.push(Inst::Call(f.into(), vec![al, ah, bl, bh], false), Some(Type::I64));
                 let hi = self.push(Inst::Result(lo, 1), Some(Type::I64));
                 vec![lo, hi]
             }
@@ -835,7 +835,7 @@ impl Fx<'_, '_> {
                     ("uitofp", Type::F32) => "__floatuntisf",
                     _ => "__floatuntidf",
                 };
-                Ok(vec![self.push(Inst::Call(f.into(), v), Some(t))])
+                Ok(vec![self.push(Inst::Call(f.into(), v, false), Some(t))])
             }
             ("fptosi" | "fptoui", false, true) => {
                 let t = self.ty(v[0]);
@@ -845,7 +845,7 @@ impl Fx<'_, '_> {
                     ("fptoui", Type::F32) => "__fixunssfti",
                     _ => "__fixunsdfti",
                 };
-                let lo = self.push(Inst::Call(f.into(), v), Some(Type::I64));
+                let lo = self.push(Inst::Call(f.into(), v, false), Some(Type::I64));
                 let hi = self.push(Inst::Result(lo, 1), Some(Type::I64));
                 Ok(vec![lo, hi])
             }

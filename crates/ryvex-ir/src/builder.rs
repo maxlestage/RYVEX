@@ -110,11 +110,11 @@ impl<'f> Builder<'f> {
     }
 
     pub fn call(&mut self, callee: impl Into<String>, args: Vec<Value>, ret: Option<Type>) -> Value {
-        self.push(Inst::Call(callee.into(), args), ret)
+        self.push(Inst::Call(callee.into(), args, false), ret)
     }
 
     pub fn call_ind(&mut self, callee: Value, args: Vec<Value>, ret: Option<Type>) -> Value {
-        self.push(Inst::CallInd(callee, args), ret)
+        self.push(Inst::CallInd(callee, args, false), ret)
     }
 
     /// A phi, added after the phis already at the start of the current block.

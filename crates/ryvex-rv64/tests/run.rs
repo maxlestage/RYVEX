@@ -911,3 +911,66 @@ b0:
         );
     }
 }
+
+/// A variable and a function of a shared library, reached by an object of
+/// the backend in an executable linked by `ld.lld`: the variable by its
+/// address (the linker copies it into the executable), the function by a
+/// call (through the PLT). No loader of this architecture runs the result
+/// here: `readelf` checks the dynamic relocations.
+#[test]
+fn symbols_of_a_shared_library() {
+    let tools = ["ld.lld", "readelf"];
+    if tools.iter().any(|t| Command::new(t).arg("--version").output().is_err()) {
+        eprintln!("no ld.lld or readelf: skipped");
+        return;
+    }
+    use ryvex_codegen::Backend;
+    let library = r#"
+export data @counter align 8 = "\x05\x00\x00\x00\x00\x00\x00\x00"
+export fn @bump(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = addr @counter
+  v2:i64 = load v1
+  v3:i64 = add v2, v0
+  store v3, v1
+  ret v3
+}
+"#;
+    let program = r#"
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @counter
+  v1:i64 = load v0
+  v2:i64 = call @bump(v1)
+  v3:i64 = load v0
+  ret v3
+}
+"#;
+    let dir = TempDir::new("shared");
+    for (name, text) in [("library", library), ("program", program)] {
+        let obj = ryvex_rv64::Rv64.compile(&parse::module(text).unwrap()).unwrap();
+        std::fs::write(dir.0.join(format!("{name}.o")), ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+    }
+    // The library is not position-independent: -Bsymbolic binds its own
+    // symbols within it.
+    let lld = |args: &[&str]| {
+        let out = Command::new("ld.lld").current_dir(&dir.0).args(args).output().unwrap();
+        assert!(out.status.success(), "ld.lld {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    lld(&["-shared", "-Bsymbolic", "library.o", "-o", "library.so"]);
+    for pie in ["--no-pie", "-pie"] {
+        lld(&[pie, "-e", "main", "--dynamic-linker", "/lib/ld.so", "program.o", "library.so", "-o", "program"]);
+        let out = Command::new("readelf").current_dir(&dir.0).args(["-rW", "program"]).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let reloc = |sym: &str| {
+            text.lines()
+                .find(|l| l.split_whitespace().nth(4) == Some(sym))
+                .and_then(|l| l.split_whitespace().nth(2))
+                .unwrap_or_else(|| panic!("{pie}: no dynamic relocation of {sym}:\n{text}"))
+                .to_string()
+        };
+        assert!(reloc("counter").ends_with("_COPY"), "{pie}:\n{text}");
+        assert!(reloc("bump").ends_with("_JUMP_SLOT"), "{pie}:\n{text}");
+    }
+}

@@ -328,7 +328,9 @@ impl Parser {
         let name = self.symbol()?;
         self.expect('(')?;
         let mut params = vec![];
-        if !self.eat_punct(')') {
+        // `sret` before the first parameter: see `Function::sret`.
+        let sret = self.eat_word("sret");
+        if sret || !self.eat_punct(')') {
             loop {
                 params.push(self.ty()?);
                 if self.eat_punct(')') {
@@ -354,6 +356,7 @@ impl Parser {
         };
         let mut f = Function::new(name, params, ret);
         f.extra_rets = extra_rets;
+        f.sret = sret;
         f.linkage = linkage;
         self.expect('{')?;
         let mut defined_blocks = vec![];
@@ -532,12 +535,14 @@ impl Parser {
             "call" => {
                 let callee = self.symbol()?;
                 self.expect('(')?;
-                Inst::Call(callee, self.values(')')?)
+                let sret = self.eat_word("sret");
+                Inst::Call(callee, self.values(')')?, sret)
             }
             "call_ind" => {
                 let p = self.value()?;
                 self.expect('(')?;
-                Inst::CallInd(p, self.values(')')?)
+                let sret = self.eat_word("sret");
+                Inst::CallInd(p, self.values(')')?, sret)
             }
             "phi" => {
                 let mut incoming = vec![];

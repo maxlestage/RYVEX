@@ -84,7 +84,7 @@ pub fn allocator_module(tcx: TyCtxt<'_>, kind: AllocatorKind) -> Module {
         f.linkage = Linkage::Export;
         let mut b = Builder::new(&mut f);
         let args = b.params();
-        let r = b.push(Inst::Call(to, args), ret);
+        let r = b.push(Inst::Call(to, args, false), ret);
         if never {
             b.term(Term::Trap);
         } else {

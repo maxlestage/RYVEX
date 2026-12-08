@@ -106,8 +106,20 @@ pub struct Placed {
 }
 
 /// Places pieces; `variadic` reserves every register and [`VA_STACK_WORDS`]
-/// words of the stack for the variadic arguments of a definition.
-pub fn place(arch: Arch, pieces: &[Piece], variadic: bool) -> Placed {
+/// words of the stack for the variadic arguments of a definition. With
+/// `sret`, the first piece is the address of the result, which takes no
+/// argument register (AArch64 passes it in x8): it stays first.
+pub fn place(arch: Arch, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
+    if sret {
+        let mut p = place(arch, &pieces[1..], variadic, false);
+        p.types.insert(0, pieces[0].ty);
+        p.order = std::iter::once(0).chain(p.order.iter().map(|i| i + 1)).collect();
+        p.pads.iter_mut().for_each(|(i, _)| *i += 1);
+        for v in [&mut p.int_regs, &mut p.float_regs, &mut p.va_words] {
+            v.iter_mut().for_each(|i| *i += 1);
+        }
+        return p;
+    }
     if !variadic && pieces.iter().all(|p| !p.stack) {
         return Placed {
             types: pieces.iter().map(|p| p.ty).collect(),

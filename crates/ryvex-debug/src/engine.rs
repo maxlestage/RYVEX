@@ -506,8 +506,8 @@ fn set(st: &mut State, frame: &mut Frame, v: Value, bits: u64) {
 /// The function of the module a call instruction calls, if it calls one.
 fn callee(prog: &Prog, frame: &Frame, inst: &Inst) -> Result<Option<usize>, String> {
     match inst {
-        Inst::Call(name, _) => Ok(prog.names.get(name).copied()),
-        Inst::CallInd(p, _) => {
+        Inst::Call(name, ..) => Ok(prog.names.get(name).copied()),
+        Inst::CallInd(p, ..) => {
             let Some(p) = frame.get(*p) else { return Err("an indirect call through an unknown address".into()) };
             let i = p.wrapping_sub(FUNC_BASE) / 16;
             if p >= FUNC_BASE && p % 16 == 0 && (i as usize) < prog.module.functions.len() {
@@ -653,7 +653,7 @@ fn effect(prog: &Prog, frame: &Frame, st: &mut State, v: Value, result: Option<u
             }
             None => st.lose_memory(format!("@{}: {v} writes from unknown values", f.name)),
         },
-        Inst::Call(name, a) if !prog.names.contains_key(name) => match args(a) {
+        Inst::Call(name, a, _) if !prog.names.contains_key(name) => match args(a) {
             Some(a) => builtin(st, name, &a, result),
             None => st.lose_memory(format!("@{}: {v} calls @{name} with unknown values", f.name)),
         },

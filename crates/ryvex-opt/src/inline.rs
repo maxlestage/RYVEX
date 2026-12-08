@@ -44,7 +44,7 @@ pub fn run(m: &mut Module) -> bool {
     for (i, f) in m.functions.iter().enumerate() {
         for &v in f.blocks.iter().flat_map(|b| &b.insts) {
             match f.inst(v) {
-                Inst::Call(name, _) => {
+                Inst::Call(name, ..) => {
                     if let Some(&j) = index.get(name) {
                         calls[j] += 1;
                         if !callees[i].contains(&j) {
@@ -79,7 +79,7 @@ pub fn run(m: &mut Module) -> bool {
             };
             let callee = m.functions[j].clone();
             for &v in callee.blocks.iter().flat_map(|b| &b.insts) {
-                if let Inst::Call(name, _) = callee.inst(v)
+                if let Inst::Call(name, ..) = callee.inst(v)
                     && let Some(&k) = index.get(name)
                 {
                     calls[k] += 1;
@@ -167,7 +167,7 @@ fn find_site(
     let mut in_loop: Option<Vec<bool>> = None;
     for &b in &cfg.rpo {
         for (at, &v) in f.block(b).insts.iter().enumerate() {
-            let Inst::Call(name, args) = f.inst(v) else { continue };
+            let Inst::Call(name, args, _) = f.inst(v) else { continue };
             let Some(&j) = index.get(name) else { continue };
             let g = &m.functions[j];
             if j == i || recursive[j] || g.blocks.is_empty() {
@@ -232,7 +232,7 @@ fn zero_stores(f: &mut Function, slot: Value, size: u32, align: u32, consts: &mu
 /// Inlines the call at `caller.block(b).insts[at]`.
 fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in_loop: bool) {
     let call = caller.block(b).insts[at];
-    let Inst::Call(_, args) = caller.inst(call).clone() else { panic!("not a call") };
+    let Inst::Call(_, args, _) = caller.inst(call).clone() else { panic!("not a call") };
 
     // Split the block after the call.
     let cont = caller.add_block();

@@ -283,8 +283,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub fn emit_call(&mut self, callee: Callee, args: Vec<Value>, csig: &Signature, dest: PlaceRef<'tcx>) {
         let ret = csig.ret_type;
         let call = match callee {
-            Callee::Symbol(s) => self.push(Inst::Call(s, args), ret),
-            Callee::Pointer(p) => self.push(Inst::CallInd(p, args), ret),
+            Callee::Symbol(s) => self.push(Inst::Call(s, args, false), ret),
+            Callee::Pointer(p) => self.push(Inst::CallInd(p, args, false), ret),
         };
         let mut results = vec![call];
         for (n, &t) in csig.extra_rets.iter().enumerate() {
@@ -411,7 +411,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let some = self.bx().icmp(ryvex_ir::ICond::Ne, f, null);
                 let ptr = p.ptr;
                 self.if_then(some, |fx| {
-                    fx.push(Inst::CallInd(f, vec![ptr]), None);
+                    fx.push(Inst::CallInd(f, vec![ptr], false), None);
                 });
             }
             _ => {
@@ -426,7 +426,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     return;
                 }
                 let sym = self.cx.symbol(drop_fn);
-                self.push(Inst::Call(sym, args), None);
+                self.push(Inst::Call(sym, args, false), None);
             }
         }
     }

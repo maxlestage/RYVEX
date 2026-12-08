@@ -265,7 +265,7 @@ impl<'m> Interpreter<'m> {
                         Some(&a) => a,
                         None => return fail(format!("@{}: @{s} is not defined", f.name)),
                     },
-                    Inst::Call(callee, call_args) => {
+                    Inst::Call(callee, call_args, _) => {
                         let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
                         match self.module.functions.iter().position(|g| g.name == *callee) {
                             Some(i) => {
@@ -276,7 +276,7 @@ impl<'m> Interpreter<'m> {
                             None => self.builtin(callee, &a)?,
                         }
                     }
-                    Inst::CallInd(p, call_args) => {
+                    Inst::CallInd(p, call_args, _) => {
                         let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
                         match self.funcs_by_addr.get(&g(*p)) {
                             Some(&i) => {

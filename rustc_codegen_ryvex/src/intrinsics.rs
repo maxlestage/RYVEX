@@ -287,7 +287,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 // RYVEX code, so the try function runs and 0 is returned.
                 let f = self.imm(ops[0]);
                 let data = self.imm(ops[1]);
-                self.push(Inst::CallInd(f, vec![data]), None);
+                self.push(Inst::CallInd(f, vec![data], false), None);
                 let z = self.iconst(Type::I32, 0);
                 result(self, z);
             }

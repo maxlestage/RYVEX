@@ -57,10 +57,11 @@ impl RegInfo for Regs {
 }
 
 /// Compiles a function as the x86-64 backend does, and notes where its code
-/// comes from.
-pub fn code_map(f: &Function) -> Result<CodeMap, String> {
+/// comes from. `defined` tells which symbols the module of the function
+/// defines, as for `ryvex_x64::compile_function_in`.
+pub fn code_map(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<CodeMap, String> {
     let prepared = Prepared::new(f);
-    let mut lowered = ryvex_x64::lower::lower(&prepared);
+    let mut lowered = ryvex_x64::lower::lower(&prepared, defined);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
     let mut off = -8 * saved.len() as i32;
@@ -143,7 +144,7 @@ pub fn code_map(f: &Function) -> Result<CodeMap, String> {
         }
     }
     asm.finish();
-    let compiled = ryvex_x64::compile_function(f).map_err(|e| e.0)?;
+    let compiled = ryvex_x64::compile_function_in(f, defined).map_err(|e| e.0)?;
     if compiled.code != asm.code {
         return Err(format!("@{}: the code map does not follow the x86-64 backend any more", f.name));
     }
@@ -167,6 +168,10 @@ fn place_line(fl: &crate::lines::FunctionLines, p: Place) -> Option<u32> {
 pub fn unit(module: &Module, source: &str, exe: &[u8], file: &str, dir: &str) -> Result<Unit, String> {
     let symbols = elf::symbols(exe)?;
     let map = LineMap::scan(source)?;
+    // The executable holds the runtime functions the module calls.
+    let mut linked = module.clone();
+    ryvex_codegen::runtime::link_into(&mut linked).map_err(|e| e.0)?;
+    let defined = ryvex_x64::defined_symbols(&linked);
     let mut functions = vec![];
     for f in &module.functions {
         let Some(sym) = symbols.iter().find(|s| s.is_func && s.name == f.name) else { continue };
@@ -174,7 +179,7 @@ pub fn unit(module: &Module, source: &str, exe: &[u8], file: &str, dir: &str) ->
         let mut rows = vec![Row { address: sym.value, line: fl.line }];
         // A function whose text differs from the module gets only its first line.
         if map.check_function(fl, f).is_ok() {
-            let cm = code_map(f)?;
+            let cm = code_map(f, &|name| defined.contains(name))?;
             if cm.code.len() as u64 != sym.size {
                 return Err(format!("@{}: {} bytes in the executable, {} in the map", f.name, sym.size, cm.code.len()));
             }

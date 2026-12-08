@@ -26,9 +26,16 @@ pub fn module(m: &Module) -> Result<()> {
         function(f)?;
         // A call to a function of the module passes what it takes.
         for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::Call(callee, args) = f.inst(v)
+            if let Inst::Call(callee, args, sret) = f.inst(v)
                 && let Some(g) = m.function(callee)
             {
+                if *sret != g.sret {
+                    return Err(Error::new(format!(
+                        "@{}: {v} calls @{callee} {} the sret flag of its definition",
+                        f.name,
+                        if *sret { "with" } else { "without" }
+                    )));
+                }
                 let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
                 let pos = f.blocks.iter().find_map(|b| b.insts.iter().position(|&x| x == v).map(|i| &b.insts[i + 1..]));
                 for &r in pos.unwrap_or(&[]) {
@@ -57,6 +64,8 @@ pub fn module(m: &Module) -> Result<()> {
     Ok(())
 }
 
+const SRET_ARG: &str = "a call with sret whose first argument is not a ptr";
+
 fn names_of(types: &[Type]) -> String {
     types.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
 }
@@ -79,6 +88,9 @@ impl Checker<'_> {
         let f = self.f;
         if f.blocks.is_empty() {
             return self.err("no block");
+        }
+        if f.sret && f.params.first() != Some(&Type::Ptr) {
+            return self.err("sret without a first parameter of type ptr");
         }
         if !self.cfg.preds[0].is_empty() {
             return self.err("the entry block b0 has predecessors");
@@ -237,9 +249,13 @@ impl Checker<'_> {
                 want(ty == Some(Type::Ptr) && align.is_power_of_two() && *size > 0, "bad slot")
             }
             Inst::Addr(_) => want(ty == Some(Type::Ptr), "addr gives a ptr"),
-            Inst::Call(_, args) => args.iter().try_for_each(|&a| self.ty(a).map(|_| ())),
-            Inst::CallInd(p, args) => {
+            Inst::Call(_, args, sret) => {
+                want(!sret || args.first().map(|&a| self.ty(a)).transpose()? == Some(Type::Ptr), SRET_ARG)?;
+                args.iter().try_for_each(|&a| self.ty(a).map(|_| ()))
+            }
+            Inst::CallInd(p, args, sret) => {
                 want(self.ty(*p)? == Type::Ptr, "call_ind through a value that is not a ptr")?;
+                want(!sret || args.first().map(|&a| self.ty(a)).transpose()? == Some(Type::Ptr), SRET_ARG)?;
                 args.iter().try_for_each(|&a| self.ty(a).map(|_| ()))
             }
             Inst::Phi(incoming) => {

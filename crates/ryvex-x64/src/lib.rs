@@ -9,6 +9,7 @@ use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
+use std::collections::HashSet;
 
 pub struct X64;
 
@@ -45,10 +46,18 @@ impl RegInfo for Regs {
     }
 }
 
-/// Compiles one function.
+/// Compiles one function alone: every symbol but its own is taken to be
+/// defined by another module (see [`compile_function_in`]).
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    compile_function_in(f, &|name| name == f.name)
+}
+
+/// Compiles one function of a module that defines the symbols for which
+/// `defined` is true. Calls to the other symbols, which may take variable
+/// arguments, set `al` as the System V convention wants.
+pub fn compile_function_in(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
     let prepared = Prepared::new(f);
-    let mut lowered = lower::lower(&prepared);
+    let mut lowered = lower::lower(&prepared, defined);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, below rbp: saved registers, slots, spills; the outgoing
     // arguments at the bottom.
@@ -99,13 +108,23 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 })
 }
 
+/// The symbols a module defines, functions and data.
+pub fn defined_symbols(module: &Module) -> HashSet<&str> {
+    module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect()
+}
+
 impl Backend for X64 {
     fn arch(&self) -> Arch {
         Arch::X86_64
     }
 
     fn compile(&self, module: &Module) -> Result<Object> {
-        let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
+        let defined = defined_symbols(module);
+        let functions = module
+            .functions
+            .iter()
+            .map(|f| compile_function_in(f, &|name| defined.contains(name)))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Object { arch: Arch::X86_64, functions, data: module.data.clone() })
     }
 }
@@ -133,7 +152,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
         code,
         relocs: vec![ryvex_codegen::CodeReloc {
             offset: call_at,
-            kind: ryvex_codegen::RelocKind::PcRel32,
+            kind: ryvex_codegen::RelocKind::Call32,
             symbol: "main".into(),
             addend: -4,
         }],

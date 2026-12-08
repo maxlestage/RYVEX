@@ -86,13 +86,17 @@ pub enum ArgLoc {
 }
 
 /// AAPCS64: integers in x0 to x7, floats in v0 to v7, the others on the
-/// stack, 8 bytes each, in order.
-pub fn classify(types: &[Type]) -> (Vec<ArgLoc>, u32) {
+/// stack, 8 bytes each, in order. With `sret`, the first argument is the
+/// address of the result, in x8.
+pub fn classify(types: &[Type], sret: bool) -> (Vec<ArgLoc>, u32) {
     let (mut ni, mut nf, mut stack) = (0, 0, 0);
     let locs = types
         .iter()
-        .map(|t| {
-            if t.is_float() && nf < 8 {
+        .enumerate()
+        .map(|(i, t)| {
+            if sret && i == 0 {
+                ArgLoc::Reg(X8)
+            } else if t.is_float() && nf < 8 {
                 nf += 1;
                 ArgLoc::Reg(V0 + nf - 1)
             } else if !t.is_float() && ni < 8 {
@@ -229,7 +233,7 @@ impl Lower<'_> {
 
     fn params(&mut self) {
         let f = &self.p.func;
-        let (locs, _) = classify(&f.params);
+        let (locs, _) = classify(&f.params, f.sret);
         let params: Vec<(Value, u32)> = f
             .block(f.entry())
             .insts
@@ -252,9 +256,16 @@ impl Lower<'_> {
         }
     }
 
-    fn call(&mut self, args: &[Value], ret: Option<Type>, target: Result<String, Reg>, result: Option<Value>) {
+    fn call(
+        &mut self,
+        args: &[Value],
+        sret: bool,
+        ret: Option<Type>,
+        target: Result<String, Reg>,
+        result: Option<Value>,
+    ) {
         let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect();
-        let (locs, stack) = classify(&types);
+        let (locs, stack) = classify(&types, sret);
         self.outgoing = self.outgoing.max(stack * 8);
         let mut arg_regs = vec![];
         // Stack arguments first: they may need registers of their own.
@@ -379,10 +390,10 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::AddrSym { dst: d, sym })
             }
-            I::Call(callee, args) => self.call(&args, t, Ok(callee), t.map(|_| v)),
-            I::CallInd(p, args) => {
+            I::Call(callee, args, sret) => self.call(&args, sret, t, Ok(callee), t.map(|_| v)),
+            I::CallInd(p, args, sret) => {
                 let target = self.reg(p);
-                self.call(&args, t, Err(target), t.map(|_| v))
+                self.call(&args, sret, t, Err(target), t.map(|_| v))
             }
             I::Sys(op, args) => {
                 let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();

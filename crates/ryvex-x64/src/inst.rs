@@ -801,7 +801,7 @@ impl Asm {
                 self.b(0xe8);
                 self.relocs.push(CodeReloc {
                     offset: self.code.len() as u32,
-                    kind: RelocKind::PcRel32,
+                    kind: RelocKind::Call32,
                     symbol: sym.clone(),
                     addend: -4,
                 });

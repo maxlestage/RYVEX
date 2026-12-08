@@ -85,7 +85,12 @@ impl fmt::Display for Data {
 
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let params: Vec<&str> = self.params.iter().map(|t| t.name()).collect();
+        let mut params: Vec<String> = self.params.iter().map(|t| t.name().to_string()).collect();
+        if self.sret
+            && let Some(p) = params.first_mut()
+        {
+            *p = format!("sret {p}");
+        }
         write!(f, "{}fn {}({})", linkage(self.linkage), sym(&self.name), params.join(", "))?;
         match (self.ret, self.extra_rets.is_empty()) {
             (Some(r), true) => write!(f, " -> {r}")?,
@@ -109,6 +114,11 @@ impl fmt::Display for Function {
 
 fn list(values: &[Value]) -> String {
     values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+/// What comes before the first argument of a call with the `sret` flag.
+fn sret_mark(sret: bool) -> &'static str {
+    if sret { "sret " } else { "" }
 }
 
 fn offset(o: i32) -> String {
@@ -146,8 +156,8 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Store(x, a, o) => format!("store {x}, {a}{}", offset(*o)),
         Inst::Slot { size, align } => format!("slot {size}, {align}"),
         Inst::Addr(s) => format!("addr {}", sym(s)),
-        Inst::Call(callee, args) => format!("call {}({})", sym(callee), list(args)),
-        Inst::CallInd(p, args) => format!("call_ind {p}({})", list(args)),
+        Inst::Call(callee, args, sret) => format!("call {}({}{})", sym(callee), sret_mark(*sret), list(args)),
+        Inst::CallInd(p, args, sret) => format!("call_ind {p}({}{})", sret_mark(*sret), list(args)),
         Inst::Phi(incoming) => {
             let parts: Vec<String> = incoming.iter().map(|(b, v)| format!("[{b}: {v}]")).collect();
             format!("phi {}", parts.join(", "))

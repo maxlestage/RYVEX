@@ -352,10 +352,13 @@ pub enum Inst {
     },
     /// The address of a function or a data object.
     Addr(String),
-    /// A call by name; the result type is the instruction's.
-    Call(String, Vec<Value>),
-    /// A call through a function address.
-    CallInd(Value, Vec<Value>),
+    /// A call by name; the result type is the instruction's. When the flag
+    /// (`sret`) is set, the first argument is the address the callee writes
+    /// its result to, which AArch64 passes in x8 rather than with the other
+    /// arguments (see [`Function::sret`]).
+    Call(String, Vec<Value>, bool),
+    /// A call through a function address; the flag as for `Call`.
+    CallInd(Value, Vec<Value>, bool),
     /// The value coming from each predecessor; only at the start of a block.
     Phi(Vec<(Block, Value)>),
     Sys(SysOp, Vec<Value>),
@@ -391,8 +394,8 @@ impl Inst {
                 f(*b);
                 f(*c)
             }
-            Inst::Call(_, args) | Inst::Sys(_, args) => args.iter().copied().for_each(f),
-            Inst::CallInd(p, args) => {
+            Inst::Call(_, args, _) | Inst::Sys(_, args) => args.iter().copied().for_each(f),
+            Inst::CallInd(p, args, _) => {
                 f(*p);
                 args.iter().copied().for_each(f)
             }
@@ -419,8 +422,8 @@ impl Inst {
                 f(b);
                 f(c)
             }
-            Inst::Call(_, args) | Inst::Sys(_, args) => args.iter_mut().for_each(f),
-            Inst::CallInd(p, args) => {
+            Inst::Call(_, args, _) | Inst::Sys(_, args) => args.iter_mut().for_each(f),
+            Inst::CallInd(p, args, _) => {
                 f(p);
                 args.iter_mut().for_each(f)
             }
@@ -548,6 +551,11 @@ pub struct Function {
     /// The types of further results (returned in further registers), set by
     /// `RetExtra` and read with `Result`; empty for most functions.
     pub extra_rets: Vec<Type>,
+    /// The first parameter, a `ptr`, is the address the caller wants the
+    /// result written to (a structure returned by value in C): AArch64
+    /// passes it in x8, the other targets as the first argument. Calls to
+    /// the function set the flag of `Call` and `CallInd`.
+    pub sret: bool,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -562,6 +570,7 @@ impl Function {
             params,
             ret,
             extra_rets: vec![],
+            sret: false,
             insts: vec![],
             blocks: vec![],
         }

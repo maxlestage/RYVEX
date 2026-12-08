@@ -28,7 +28,6 @@ fn err<X>(loc: Loc, msg: impl Into<String>) -> Result<X> {
 pub fn generate(unit: &Unit, arch: Arch) -> Result<Module> {
     let mut module = Module::default();
     let defined: HashSet<Rc<str>> = unit.functions.iter().map(|f| f.name.clone()).collect();
-    let data_names: HashSet<Rc<str>> = unit.globals.iter().map(|g| g.name.clone()).collect();
     for (i, s) in unit.strings.iter().enumerate() {
         module.data.push(Data {
             name: str_symbol(i as u32).to_string(),
@@ -43,36 +42,14 @@ pub fn generate(unit: &Unit, arch: Arch) -> Result<Module> {
         module.data.push(global_data(g, &unit.types)?);
     }
     let mut extra = vec![];
-    let mut cells = HashSet::new();
     for f in &unit.functions {
-        let mut fg = FnGen::new(unit, arch, f, &defined, &data_names);
+        let mut fg = FnGen::new(unit, arch, f, &defined);
         fg.run()?;
         extra.append(&mut fg.extra_data);
-        for sym in fg.extern_cells {
-            if cells.insert(sym.clone()) {
-                extra.push(Data {
-                    name: extern_cell(&sym),
-                    linkage: Linkage::Local,
-                    writable: true,
-                    align: 8,
-                    bytes: vec![0; 8],
-                    relocs: vec![Reloc { offset: 0, symbol: sym.to_string(), addend: 0 }],
-                });
-            }
-        }
         module.functions.push(fg.func);
     }
     module.data.extend(extra);
     Ok(module)
-}
-
-/// The cell holding the address of a variable of another module. Code
-/// reaches such variables through it: the backends relocate the address of
-/// a symbol they do not define as that of a function (x86-64 `R_X86_64_PLT32`),
-/// which is wrong for a variable of a shared library, while an address in
-/// data is relocated the same way for both.
-fn extern_cell(sym: &str) -> String {
-    format!(".L.extern.{sym}")
 }
 
 /// The bytes and relocations of a variable with static storage.
@@ -178,8 +155,6 @@ struct FnGen<'a> {
     arch: Arch,
     def: &'a FuncDef,
     defined: &'a HashSet<Rc<str>>,
-    /// The variables of the module.
-    data_names: &'a HashSet<Rc<str>>,
     func: Function,
     cur: Block,
     locals: Vec<Value>,
@@ -191,8 +166,6 @@ struct FnGen<'a> {
     ret_class: Class,
     va: Option<VaSave>,
     extra_data: Vec<Data>,
-    /// The variables of other modules used, see [`extern_cell`].
-    extern_cells: Vec<Rc<str>>,
 }
 
 fn icond(op: ast::BinOp, signed: bool) -> ICond {
@@ -226,20 +199,13 @@ fn vt(t: &Type) -> T {
 }
 
 impl<'a> FnGen<'a> {
-    fn new(
-        unit: &'a Unit,
-        arch: Arch,
-        def: &'a FuncDef,
-        defined: &'a HashSet<Rc<str>>,
-        data_names: &'a HashSet<Rc<str>>,
-    ) -> FnGen<'a> {
+    fn new(unit: &'a Unit, arch: Arch, def: &'a FuncDef, defined: &'a HashSet<Rc<str>>) -> FnGen<'a> {
         FnGen {
             unit,
             types: &unit.types,
             arch,
             def,
             defined,
-            data_names,
             func: Function::new(def.name.to_string(), vec![], None),
             cur: Block(0),
             locals: vec![],
@@ -251,7 +217,6 @@ impl<'a> FnGen<'a> {
             ret_class: Class::Ignore,
             va: None,
             extra_data: vec![],
-            extern_cells: vec![],
         }
     }
 
@@ -432,7 +397,7 @@ impl<'a> FnGen<'a> {
             let d = self.ptr_add_const(dst, doff);
             let s = self.ptr_add_const(src, soff);
             let n = self.iconst(T::I64, size as i64);
-            self.push(Inst::Call("memcpy".into(), vec![d, s, n]), Some(T::Ptr));
+            self.push(Inst::Call("memcpy".into(), vec![d, s, n], false), Some(T::Ptr));
             return;
         }
         let mut o = 0;
@@ -456,7 +421,7 @@ impl<'a> FnGen<'a> {
             let d = self.ptr_add_const(dst, off);
             let z = self.iconst(T::I32, 0);
             let n = self.iconst(T::I64, size as i64);
-            self.push(Inst::Call("memset".into(), vec![d, z, n]), Some(T::Ptr));
+            self.push(Inst::Call("memset".into(), vec![d, z, n], false), Some(T::Ptr));
             return;
         }
         let mut o = 0;
@@ -549,6 +514,8 @@ impl<'a> FnGen<'a> {
             slots.push(Some(self.types.size(&l.ty).next_multiple_of(8).max(1)));
         }
         self.func.params = if fty.variadic { abi::variadic_params(self.arch) } else { sig.ir_params.clone() };
+        // A variadic function receives the hidden pointer in its first slot.
+        self.func.sret = sig.sret && !fty.variadic;
         let incoming: Vec<Value> = (0..self.func.params.len() as u32)
             .map(|i| self.push(Inst::Param(i), Some(self.func.params[i as usize])))
             .collect();
@@ -1088,14 +1055,6 @@ impl<'a> FnGen<'a> {
         let plain = |base| Ok(LV { base, off: 0, bits: None });
         match &e.kind {
             ExprKind::Local(id) => plain(self.locals[*id as usize]),
-            ExprKind::Global(sym) if !e.ty.is_func() && !self.data_names.contains(sym) => {
-                if !self.extern_cells.contains(sym) {
-                    self.extern_cells.push(sym.clone());
-                }
-                let cell = self.addr_of_symbol(&extern_cell(sym));
-                let a = self.load(T::Ptr, cell, 0);
-                plain(a)
-            }
             ExprKind::Global(sym) => {
                 let a = self.addr_of_symbol(sym);
                 plain(a)
@@ -1693,32 +1652,19 @@ impl<'a> FnGen<'a> {
             None => Err(self.rval(callee)?),
         };
         let name = direct.as_deref().unwrap_or("a function pointer").to_string();
-        let float_varargs = vals.iter().any(|(_, t, va)| *va && fty.variadic && t.is_float());
         // Variadic functions of the module take every register and stack
         // slot of variable arguments, see [`abi::variadic_params`]. So do
         // calls through pointers: the arguments land where the C convention
         // puts them, the other slots get zeros, and the function pointed to
-        // may be of the module or not (but on x86-64 only without float
-        // variable arguments, which need %al).
+        // may be of the module or not (on x86-64, the backend sets %al before
+        // calls through pointers and calls to other modules).
         let local_variadic = fty.variadic
             && match &direct {
                 Some(s) => self.defined.contains(s),
-                None => self.arch != Arch::X86_64 || !float_varargs,
+                None => true,
             };
         if local_variadic {
             return self.call_variadic_def(target, &fty, &vals, ret_ty, loc);
-        }
-        if self.arch == Arch::X86_64 && float_varargs {
-            if let Some(vname) = direct.as_deref().and_then(abi::va_list_version) {
-                return self.call_with_va_list(vname, &fty, &vals, ret_ty, loc);
-            }
-            return err(
-                loc,
-                format!(
-                    "passing floating-point variable arguments to {name} is not supported on x86-64 \
-                     (the IR has no way to set %al); only the printf and scanf families are handled"
-                ),
-            );
         }
         let types: Vec<Type> = vals.iter().map(|v| v.1.clone()).collect();
         let sig = abi::signature(&types, &fty.ret, self.arch, self.types);
@@ -1773,8 +1719,8 @@ impl<'a> FnGen<'a> {
             }
         }
         let inst = match target {
-            Ok(s) => Inst::Call(s.to_string(), ir_args),
-            Err(p) => Inst::CallInd(p, ir_args),
+            Ok(s) => Inst::Call(s.to_string(), ir_args, sig.sret),
+            Err(p) => Inst::CallInd(p, ir_args, sig.sret),
         };
         let call = self.push(inst, sig.ir_ret);
         self.call_result(call, &sig, ret_ty, sret_slot)
@@ -1888,55 +1834,11 @@ impl<'a> FnGen<'a> {
             args[i] = x;
         }
         let inst = match target {
-            Ok(s) => Inst::Call(s.to_string(), args),
-            Err(p) => Inst::CallInd(p, args),
+            Ok(s) => Inst::Call(s.to_string(), args, false),
+            Err(p) => Inst::CallInd(p, args, false),
         };
         let call = self.push(inst, sig.ir_ret);
         self.call_result(call, &sig, ret_ty, sret_slot)
-    }
-
-    /// A call of a function of the printf family with float arguments on
-    /// x86-64: its `va_list` version, with a `va_list` built here whose
-    /// registers are all used, so that every argument is read from memory.
-    fn call_with_va_list(
-        &mut self,
-        vname: &str,
-        fty: &Rc<FuncType>,
-        vals: &[(RV, Type, bool)],
-        ret_ty: &Type,
-        loc: Loc,
-    ) -> Result<RV> {
-        let nfixed = fty.params.len();
-        let var = &vals[nfixed..];
-        let area = self.slot(8 * var.len().max(1) as u64, 16);
-        for (i, (v, t, _)) in var.iter().enumerate() {
-            let RV::Val(x) = v else { return err(loc, "a structure as a variable argument of the printf family") };
-            let x = if t.is_float() { *x } else { self.resize(*x, T::I64, t.is_signed()) };
-            self.store(x, area, 8 * i as i64);
-        }
-        let list = self.slot(24, 8);
-        let gp = self.iconst(T::I32, 48);
-        self.store(gp, list, 0);
-        let fp = self.iconst(T::I32, 176);
-        self.store(fp, list, 4);
-        self.store(area, list, 8);
-        self.store(area, list, 16);
-        let mut types: Vec<Type> = fty.params.clone();
-        types.push(Type::ptr(Type::Void));
-        let sig = abi::signature(&types, &fty.ret, self.arch, self.types);
-        let mut args = vec![];
-        for ((v, t, _), class) in vals[..nfixed].iter().zip(&sig.params) {
-            match (class, v) {
-                (Class::Scalar(want), RV::Val(x)) => {
-                    let x = self.widen_arg(*x, t, *want);
-                    args.push(x);
-                }
-                _ => return err(loc, "a structure argument to the printf family"),
-            }
-        }
-        args.push(list);
-        let call = self.push(Inst::Call(vname.to_string(), args), sig.ir_ret);
-        self.call_result(call, &sig, ret_ty, None)
     }
 
     // --- Variable arguments ---

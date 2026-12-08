@@ -20,6 +20,8 @@ pub struct Lowered {
 
 struct Lower<'a> {
     p: &'a Prepared,
+    /// Whether the module defines a symbol: calls to the others set `al`.
+    defined: &'a dyn Fn(&str) -> bool,
     code: VCode<Inst>,
     vregs: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
@@ -106,10 +108,15 @@ pub fn result_regs(types: &[Type]) -> Vec<u8> {
         .collect()
 }
 
-pub fn lower(p: &Prepared) -> Lowered {
+/// Lowers a function. `defined` tells which symbols its module defines:
+/// before a call to any other symbol, and before every indirect call, `al`
+/// receives the number of vector registers holding arguments, as the System V
+/// convention wants for functions with variable arguments (the others ignore it).
+pub fn lower(p: &Prepared, defined: &dyn Fn(&str) -> bool) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
+        defined,
         code: VCode { blocks: vec![], classes: vec![] },
         vregs: vec![None; f.insts.len()],
         slots: vec![],
@@ -237,6 +244,18 @@ impl Lower<'_> {
                 self.mov(self.ty(a), Reg::phys(*p), r);
                 arg_regs.push(Reg::phys(*p));
             }
+        }
+        // The callee may take variable arguments: `al` is the number of vector
+        // registers used. rax becomes an argument of the call, so the target
+        // of an indirect call is never given rax.
+        let external = match &target {
+            Ok(sym) => !(self.defined)(sym),
+            Err(_) => true,
+        };
+        if external {
+            let vector = locs.iter().filter(|l| matches!(l, ArgLoc::Reg(r) if *r >= XMM0)).count();
+            self.e(Inst::MovImm { dst: Reg::phys(RAX), imm: vector as u64 });
+            arg_regs.push(Reg::phys(RAX));
         }
         // The results: the call's own, then those `result` reads after it.
         let mut results: Vec<(Value, Type)> = vec![];
@@ -381,8 +400,8 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::LeaSym { dst: d, sym })
             }
-            I::Call(callee, args) => self.call(&args, t, Ok(callee), t.map(|_| v)),
-            I::CallInd(p, args) => {
+            I::Call(callee, args, _) => self.call(&args, t, Ok(callee), t.map(|_| v)),
+            I::CallInd(p, args, _) => {
                 let target = self.reg(p);
                 self.call(&args, t, Err(target), t.map(|_| v))
             }

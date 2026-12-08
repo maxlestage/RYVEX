@@ -71,7 +71,7 @@ pub fn rename(m: &Module, prefix: &str) -> Module {
     for f in &mut m.functions {
         new(&mut f.name);
         for d in &mut f.insts {
-            if let Inst::Call(s, _) | Inst::Addr(s) = &mut d.inst {
+            if let Inst::Call(s, ..) | Inst::Addr(s) = &mut d.inst {
                 new(s);
             }
         }

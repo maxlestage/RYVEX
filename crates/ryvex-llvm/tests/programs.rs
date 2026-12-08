@@ -86,7 +86,7 @@ fn interpretable(m: &Module) -> bool {
     let mut ok = true;
     for f in &m.functions {
         for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::Call(name, _) | Inst::Addr(name) = f.inst(v)
+            if let Inst::Call(name, ..) | Inst::Addr(name) = f.inst(v)
                 && !m.defines(name)
                 && !INTERP_BUILTINS.contains(&name.as_str())
             {
@@ -229,6 +229,92 @@ fn run_all(lang: &Lang, dir_name: &str, ext: &str, arch: Arch) {
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// `tests/linked/main.c`, imported, linked with `library.c` compiled by
+/// `cc`: float variable arguments to the C library and to functions
+/// compiled by `cc` (which read `%al`), directly and through pointers, a
+/// variadic function of the program called back by the library, `stdout`
+/// and `stderr`.
+#[test]
+fn c_program_linked_with_a_library_compiled_by_cc() {
+    if !works(C.compiler, &["--version"]) || !works("cc", &["--version"]) {
+        eprintln!("clang or cc is missing: skipped");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked");
+    let (main_c, library_c) = (src.join("main.c"), src.join("library.c"));
+    let (main_s, library_s) = (main_c.to_str().unwrap(), library_c.to_str().unwrap());
+    let dir = TempDir::new("linked");
+    let reference = dir.path("reference");
+    run_tool("cc", &["-O0", "-w", main_s, library_s, "-o", reference.to_str().unwrap()]).unwrap();
+    let want = run_exe(&reference).unwrap();
+    let library = dir.path("library.o");
+    run_tool("cc", &["-O0", "-c", library_s, "-o", library.to_str().unwrap()]).unwrap();
+    for level in ["-O0", "-O2"] {
+        let ll = dir.path(&format!("main{level}.ll"));
+        let mut args: Vec<&str> = C.flags.to_vec();
+        args.extend([level, "-S", "-emit-llvm", main_s, "-o", ll.to_str().unwrap()]);
+        run_tool(C.compiler, &args).unwrap();
+        let (plain, opt) = import(&std::fs::read_to_string(&ll).unwrap(), ryvex_llvm::Arch::X86_64).unwrap();
+        for (what, m) in [("", &plain), ("-opt", &opt)] {
+            let obj = ryvex_x64::X64.compile(m).unwrap();
+            let o = dir.path(&format!("main{level}{what}.o"));
+            std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+            let exe = dir.path(&format!("main{level}{what}"));
+            let (o, exe_s, lib) = (o.to_str().unwrap(), exe.to_str().unwrap(), library.to_str().unwrap());
+            run_tool("cc", &[o, lib, "-o", exe_s, "-no-pie"]).unwrap();
+            assert_eq!(run_exe(&exe).unwrap(), want, "{level}{what}");
+        }
+    }
+}
+
+/// `tests/linked/results.c`, imported from clang's IR for AArch64, linked by
+/// `ld.lld` with `results_library.c` compiled by clang: structures larger
+/// than 16 bytes returned across the two modules, their address in x8 (the
+/// `sret` parameters of LLVM). A static executable without C library, run
+/// under `qemu-aarch64`; the program checks its results and exits with 0.
+#[test]
+fn aarch64_structures_returned_through_x8() {
+    let tools = [C.compiler, "ld.lld", "qemu-aarch64"];
+    if tools.iter().any(|t| !works(t, &["--version"])) {
+        eprintln!("clang, ld.lld or qemu-aarch64 is missing: skipped");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked");
+    let dir = TempDir::new("aarch64-sret");
+    let flags = ["--target=aarch64-linux-gnu", "-march=armv8-a", "-ffreestanding", "-fno-stack-protector"];
+    let library = dir.path("library.o");
+    let lib_src = src.join("results_library.c");
+    let mut args = flags.to_vec();
+    args.extend(["-O1", "-c", lib_src.to_str().unwrap(), "-o", library.to_str().unwrap()]);
+    run_tool(C.compiler, &args).unwrap();
+    for level in ["-O0", "-O2"] {
+        let ll = dir.path(&format!("results{level}.ll"));
+        let main_src = src.join("results.c");
+        let mut args = flags.to_vec();
+        args.extend([level, "-S", "-emit-llvm", main_src.to_str().unwrap(), "-o", ll.to_str().unwrap()]);
+        run_tool(C.compiler, &args).unwrap();
+        let (plain, opt) = import(&std::fs::read_to_string(&ll).unwrap(), ryvex_llvm::Arch::Aarch64).unwrap();
+        for (what, mut m) in [("", plain), ("-opt", opt)] {
+            // The memory functions the code of clang may call.
+            for mut f in ryvex_codegen::runtime::module().functions {
+                if !m.defines(&f.name) {
+                    f.linkage = ryvex_ir::Linkage::Export;
+                    m.functions.push(f);
+                }
+            }
+            let mut obj = ryvex_a64::A64.compile(&m).unwrap();
+            obj.functions.insert(0, ryvex_a64::start(true));
+            let o = dir.path(&format!("results{level}{what}.o"));
+            std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+            let exe = dir.path(&format!("results{level}{what}"));
+            let (o, lib, exe_s) = (o.to_str().unwrap(), library.to_str().unwrap(), exe.to_str().unwrap());
+            run_tool("ld.lld", &["-static", "-e", "_start", o, lib, "-o", exe_s]).unwrap();
+            let out = Command::new("qemu-aarch64").arg(&exe).output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{level}{what}: the check that failed");
+        }
+    }
 }
 
 #[test]

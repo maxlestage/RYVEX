@@ -51,9 +51,12 @@ impl Arch {
 pub enum RelocKind {
     /// 8 bytes: the absolute address.
     Abs64,
-    /// 4 bytes: the address minus the address of the field (x86-64 `call`,
+    /// 4 bytes: the address minus the address of the field (x86-64
     /// `lea [rip + ...]`; the addend usually is -4).
     PcRel32,
+    /// 4 bytes, as `PcRel32`, of an x86-64 `call`: the symbol is a function,
+    /// which a system linker may reach through a PLT entry.
+    Call32,
     /// AArch64 `bl`: 26 bits of words, relative.
     A64Call26,
     /// AArch64 `adrp`: the 4 KiB page, relative, 21 bits.

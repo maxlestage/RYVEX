@@ -27,7 +27,7 @@ pub fn run(m: &mut Module) -> bool {
         let mut refs: Vec<&str> = vec![];
         if let Some(f) = m.function(&name) {
             for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-                if let Inst::Call(s, _) | Inst::Addr(s) = f.inst(v) {
+                if let Inst::Call(s, ..) | Inst::Addr(s) = f.inst(v) {
                     refs.push(s);
                 }
             }

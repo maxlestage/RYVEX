@@ -14,17 +14,18 @@
 //!   AArch64, the floating-point convention of LP64D on RISC-V;
 //! - a larger structure goes by address of a copy, as AArch64 and RISC-V
 //!   want, and is returned through a hidden pointer given as the first
-//!   argument, as x86-64 and RISC-V want.
+//!   argument, marked `sret` in the IR: AArch64 passes it in x8, the others
+//!   as the first argument.
 //!
 //! Where the IR cannot say what the C convention wants, the mapping is still
 //! consistent between functions compiled by RYVEX, and [`Sig::c_abi`] says
 //! why it does not match the C convention: the compiler then refuses calls
 //! to functions of other modules with that signature. Those cases are: on
 //! x86-64, structures larger than 16 bytes passed by value (they go on the
-//! stack in the C convention); on AArch64, structures larger than 16 bytes
-//! returned by value (through `x8`); and a structure of two pieces that would
-//! find only one register left (the C convention then puts it whole on the
-//! stack).
+//! stack in the C convention); on AArch64, packed structures of at most 16
+//! bytes and structures of 3 or 4 floats returned by value; and a structure
+//! of two pieces that would find only one register left (the C convention
+//! then puts it whole on the stack).
 //!
 //! Functions with variable arguments defined in C are given a signature that
 //! receives every argument register and the first [`VA_STACK_WORDS`] words of
@@ -57,7 +58,8 @@ pub struct Sig {
     pub params: Vec<Class>,
     pub ret: Class,
     /// The result is written through a hidden pointer, the first parameter,
-    /// and that pointer is returned.
+    /// and that pointer is returned. The function and its calls carry the
+    /// `sret` flag of the IR.
     pub sret: bool,
     pub ir_params: Vec<T>,
     pub ir_ret: Option<T>,
@@ -176,9 +178,13 @@ fn aggregate(t: &Type, arch: Arch, types: &Types, ret: bool) -> (Class, Option<S
             if hfa {
                 return (Class::Pieces(ls.iter().map(|(t, o)| (mem_type(t), *o as u32)).collect()), None);
             }
-            if size > 16 || packed {
+            // Larger structures are returned through x8 (`sret`).
+            if size > 16 {
+                return (Class::Indirect, None);
+            }
+            if packed {
                 return if ret {
-                    (Class::Indirect, Some("a structure larger than 16 bytes returned by value on AArch64".into()))
+                    (Class::Indirect, Some("a packed structure returned by value on AArch64".into()))
                 } else {
                     (Class::Indirect, None)
                 };
@@ -253,7 +259,8 @@ pub fn signature(params: &[Type], ret: &Type, arch: Arch, types: &Types) -> Sig 
     };
     let sret = sret || ret_class == Class::Indirect;
     let (gprs, fprs) = arg_regs(arch);
-    let (mut ni, mut nf) = (sret as usize, 0usize);
+    // The hidden pointer takes the first integer register, but x8 on AArch64.
+    let (mut ni, mut nf) = (usize::from(sret && arch != Arch::Aarch64), 0usize);
     let mut classes = vec![];
     for p in params {
         let (c, w) = classify(p, arch, types, false);
@@ -357,24 +364,6 @@ pub fn fpr_count(arch: Arch) -> usize {
     arg_regs(arch).1
 }
 
-/// The functions of the C library with variable arguments that have a
-/// version taking a `va_list`, at the same place as the `...`.
-pub fn va_list_version(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "printf" => "vprintf",
-        "fprintf" => "vfprintf",
-        "sprintf" => "vsprintf",
-        "snprintf" => "vsnprintf",
-        "dprintf" => "vdprintf",
-        "asprintf" => "vasprintf",
-        "scanf" | "__isoc99_scanf" => "__isoc99_vscanf",
-        "fscanf" | "__isoc99_fscanf" => "__isoc99_vfscanf",
-        "sscanf" | "__isoc99_sscanf" => "__isoc99_vsscanf",
-        "syslog" => "vsyslog",
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,6 +404,13 @@ mod tests {
         let big = rec(&mut t, vec![LONG, LONG, LONG]);
         let sig = signature(std::slice::from_ref(&big), &INT, Arch::Aarch64, &t);
         assert_eq!((sig.ir_params, sig.c_abi), (vec![T::Ptr], None));
+        // Returned through x8: the eight argument registers stay free.
+        let sig = signature(&[LONG, LONG, LONG, LONG, LONG, LONG, mixed.clone()], &big, Arch::Aarch64, &t);
+        assert!(sig.sret);
+        assert_eq!(sig.ir_params.len(), 9);
+        assert!(sig.c_abi.is_none(), "{:?}", sig.c_abi);
+        let sig = signature(&[], &hfa, Arch::Aarch64, &t);
+        assert!(sig.c_abi.is_some());
     }
 
     #[test]

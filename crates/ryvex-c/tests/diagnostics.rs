@@ -78,12 +78,38 @@ fn errors_in_headers_name_the_header() {
 /// miscompiled.
 #[test]
 fn unsupported_calls_are_refused() {
-    let opts = Options::new(Arch::X86_64, Level::O0);
-    let src = "void take(int, ...);\nvoid f(void) { void (*p)(int, ...) = take; p(1, 2.0); }\n";
-    let e = ryvex_c::compile_str("t.c", src, &opts).expect_err("an error").to_string();
-    assert!(e.contains("not supported on x86-64"), "{e}");
     let opts = Options::new(Arch::Aarch64, Level::O0);
-    let src = "struct big { long a, b, c; };\nstruct big make(void);\nlong f(void) { return make().a; }\n";
+    let src = "struct v3 { float x, y, z; };\nstruct v3 make(void);\nfloat f(void) { return make().x; }\n";
     let e = ryvex_c::compile_str("t.c", src, &opts).expect_err("an error").to_string();
     assert!(e.contains("cannot call make of another module"), "{e}");
+    // A structure larger than 16 bytes returns through x8: the call carries
+    // the sret flag.
+    let src = "struct big { long a, b, c; };\nstruct big make(void);\nlong f(void) { return make().a; }\n";
+    let m = ryvex_c::compile_str("t.c", src, &opts).unwrap_or_else(|e| panic!("{e}"));
+    let f = m.function("f").unwrap();
+    let call = f.blocks.iter().flat_map(|b| &b.insts).find_map(|&v| match f.inst(v) {
+        ryvex_ir::Inst::Call(name, _, sret) => Some((name.as_str(), *sret)),
+        _ => None,
+    });
+    assert_eq!(call, Some(("make", true)));
+}
+
+/// On x86-64, float variable arguments go to functions of other modules as
+/// to the others, the `printf` family included: the backend sets `%al`.
+#[test]
+fn float_variable_arguments_to_other_modules() {
+    let opts = Options::new(Arch::X86_64, Level::O0);
+    let src = "int printf(const char *, ...);\nvoid take(int, ...);\n\
+               void f(void) { void (*p)(int, ...) = take; p(1, 2.0); take(1, 2.0); printf(\"%f\", 2.0); }\n";
+    let m = ryvex_c::compile_str("t.c", src, &opts).unwrap_or_else(|e| panic!("{e}"));
+    let calls: Vec<&str> = m
+        .functions
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts).map(move |&v| f.inst(v)))
+        .filter_map(|i| match i {
+            ryvex_ir::Inst::Call(name, ..) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["take", "printf"]);
 }

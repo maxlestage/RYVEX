@@ -18,15 +18,7 @@ use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty, Typed};
 use ryvex_codegen::Arch;
 use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst, Linkage, Module, Term, Type, UnOp, Value};
-use std::cell::Cell;
 use std::collections::HashMap;
-
-/// A function of the module that returns 8: on x86-64, it is called right
-/// before a call to an external variadic function with float arguments, so
-/// that `al` (the upper bound of the vector registers used, which the System V
-/// convention wants there) is not 0. RYVEX's IR has no way to set `al`
-/// itself. The function calls itself (it is never inlined).
-pub const VARARG_COUNT: &str = "__ryvex_llvm_vararg_count";
 
 /// The name the `main` of a module with static constructors is given; a new
 /// `main` runs the constructors, then calls it.
@@ -41,6 +33,15 @@ pub struct Sig {
     pub extra: Vec<Type>,
     /// On x86-64, a function with a `sret` parameter returns its address.
     pub sret_ret: bool,
+    /// On AArch64, the first parameter is `sret`: the IR flag of the
+    /// function and of its calls (the address goes in x8).
+    pub sret: bool,
+}
+
+/// Whether the first of the pieces of the parameters is the address of the
+/// result that AArch64 passes in x8: a `sret` parameter.
+fn sret_first(arch: Arch, first: Option<&ParamAttrs>, pieces: &[abi::Piece]) -> bool {
+    arch == Arch::Aarch64 && first.is_some_and(|a| a.sret.is_some()) && pieces.first().map(|p| p.ty) == Some(Type::Ptr)
 }
 
 /// What every function of a module shares.
@@ -51,7 +52,6 @@ pub struct ModCx<'m> {
     pub aliases: Aliases,
     pub funcs: HashMap<&'m str, &'m llvm::Function>,
     pub sigs: HashMap<&'m str, Result<Sig, Error>>,
-    pub needs_vararg_count: Cell<bool>,
     /// Tables of relative pointers (`trunc (sub (ptrtoint @x, ptrtoint @table))`),
     /// kept as tables of absolute addresses: RYVEX's data has no relative
     /// relocations. `llvm.load.relative` reads them.
@@ -66,10 +66,11 @@ fn signature(lay: &Layout, arch: Arch, f: &llvm::Function) -> Result<Sig, Error>
         pieces.extend(pass.pieces());
         passes.push(pass);
     }
-    let placed = abi::place(arch, &pieces, f.varargs && !f.is_declaration());
+    let sret = sret_first(arch, f.params.first().map(|p| &p.attrs), &pieces);
+    let placed = abi::place(arch, &pieces, f.varargs && !f.is_declaration(), sret);
     let sret_ret = arch == Arch::X86_64 && f.ret == Ty::Void && f.params.iter().any(|p| p.attrs.sret.is_some());
     let (ret, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(lay, &f.ret)? };
-    Ok(Sig { passes, placed, ret, extra, sret_ret })
+    Ok(Sig { passes, placed, ret, extra, sret_ret, sret })
 }
 
 pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
@@ -100,16 +101,7 @@ pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
             (f.name.as_str(), s)
         })
         .collect();
-    let mut cx = ModCx {
-        m,
-        lay,
-        arch: target,
-        aliases,
-        funcs,
-        sigs,
-        needs_vararg_count: Cell::new(false),
-        rel_tables: Default::default(),
-    };
+    let mut cx = ModCx { m, lay, arch: target, aliases, funcs, sigs, rel_tables: Default::default() };
     let mut out = Module::default();
     let mut ctors: Vec<(i128, String)> = vec![];
     for g in &m.globals {
@@ -145,9 +137,6 @@ pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
     }
     for f in m.functions.iter().filter(|f| !f.is_declaration()) {
         out.functions.push(function(&cx, f)?);
-    }
-    if cx.needs_vararg_count.get() {
-        out.functions.push(vararg_count());
     }
     if !ctors.is_empty() {
         ctors.sort_by_key(|c| c.0);
@@ -196,27 +185,6 @@ fn relative_table(
         bytes: vec![0; 8 * items.len()],
         relocs,
     }))
-}
-
-/// The function of [`VARARG_COUNT`]: `n == 0 ? 8 : f(n - 1)`.
-fn vararg_count() -> Function {
-    let mut f = Function::new(VARARG_COUNT, vec![Type::I64], Some(Type::I64));
-    f.linkage = Linkage::Local;
-    let mut b = ryvex_ir::Builder::new(&mut f);
-    let n = b.params()[0];
-    let zero = b.iconst(Type::I64, 0);
-    let c = b.icmp(ICond::Eq, n, zero);
-    let (done, again) = (b.new_block(), b.new_block());
-    b.br(c, done, again);
-    b.switch_to(done);
-    let eight = b.iconst(Type::I64, 8);
-    b.ret(Some(eight));
-    b.switch_to(again);
-    let one = b.iconst(Type::I64, 1);
-    let m = b.bin(BinOp::Sub, n, one);
-    let r = b.call(VARARG_COUNT, vec![m], Some(Type::I64));
-    b.ret(Some(r));
-    f
 }
 
 /// Renames `main` and puts in its place a `main` that calls the static
@@ -702,6 +670,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         self.f.params = sig.placed.types.clone();
         self.f.ret = sig.ret;
         self.f.extra_rets = sig.extra.clone();
+        self.f.sret = sig.sret;
         self.f.linkage = if consts::is_local(lf.linkage) { Linkage::Local } else { Linkage::Export };
         self.entry = self.f.add_block();
         self.cur = self.entry;
@@ -1424,7 +1393,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             "fdiv" => self.bin(BinOp::FDiv, x, y),
             "frem" => {
                 let name = if t == Type::F32 { "fmodf" } else { "fmod" };
-                self.push(Inst::Call(name.into(), vec![x, y]), Some(t))
+                self.push(Inst::Call(name.into(), vec![x, y], false), Some(t))
             }
             _ => return err(format!("{op} on floats")),
         })
@@ -1658,6 +1627,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         };
         let mut pieces = vec![];
         let mut values = vec![];
+        let mut first_attrs = None;
         for (i, a) in args.iter().enumerate() {
             let attrs = match direct {
                 Some(f) if i < f.params.len() => {
@@ -1677,8 +1647,12 @@ impl<'a, 'm> Fx<'a, 'm> {
             let vs = self.operand(&a.ty, &a.value)?;
             values.extend(self.lower_arg(&pass, vs)?);
             pieces.extend(pass.pieces());
+            if i == 0 {
+                first_attrs = Some(attrs);
+            }
         }
-        let placed = abi::place(self.cx.arch, &pieces, false);
+        let sret = sret_first(self.cx.arch, first_attrs.as_ref(), &pieces);
+        let placed = abi::place(self.cx.arch, &pieces, false, sret);
         let mut call_args: Vec<Option<Value>> = vec![None; placed.types.len()];
         for (k, v) in values.into_iter().enumerate() {
             call_args[placed.order[k]] = Some(v);
@@ -1693,7 +1667,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         let target = match target {
             Err(name) => match direct.and_then(|f| self.cx.sigs.get(f.name.as_str())) {
                 Some(Ok(s)) if !direct.is_some_and(|f| f.is_declaration()) => {
-                    if s.placed.types == placed.types && s.ret == rt && s.extra == extra {
+                    if s.placed.types == placed.types && s.ret == rt && s.extra == extra && s.sret == sret {
                         Err(name)
                     } else {
                         Ok(self.push(Inst::Addr(name), Some(Type::Ptr)))
@@ -1703,15 +1677,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             },
             t => t,
         };
-        let external = !known.is_some_and(|f| !f.is_declaration());
-        if self.cx.arch == Arch::X86_64 && variadic && external && placed.types.iter().any(|t| t.is_float()) {
-            self.cx.needs_vararg_count.set(true);
-            let z = self.iconst(Type::I64, 0);
-            self.push(Inst::Call(VARARG_COUNT.into(), vec![z]), Some(Type::I64));
-        }
         let call = match target {
-            Err(name) => self.push(Inst::Call(name, call_args), rt),
-            Ok(p) => self.push(Inst::CallInd(p, call_args), rt),
+            Err(name) => self.push(Inst::Call(name, call_args, sret), rt),
+            Ok(p) => self.push(Inst::CallInd(p, call_args, sret), rt),
         };
         let mut out = vec![];
         if rt.is_some() && !sret_ret {

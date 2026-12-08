@@ -3,7 +3,7 @@
 
 use crate::{Arch, CodeReloc, Error, Object, RelocKind, Result};
 use ryvex_ir::Linkage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
@@ -184,10 +184,13 @@ fn write_elf(
     Ok(out)
 }
 
-/// The ELF number of a relocation; for x86-64 calls, whether it targets a function.
+/// The ELF number of a relocation; for x86-64 relative addresses, whether
+/// the symbol is a function.
 fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
     Ok(match (arch, kind) {
         (Arch::X86_64, RelocKind::Abs64) => 1,
+        // R_X86_64_PLT32 for functions, R_X86_64_PC32 for data.
+        (Arch::X86_64, RelocKind::Call32) => 4,
         (Arch::X86_64, RelocKind::PcRel32) => {
             if to_function {
                 4
@@ -259,12 +262,24 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             }
         }
     }
+    // Whether each symbol is a function: those of the object as they are
+    // defined, the others when the object calls them. The address of a
+    // variable of a shared library must not be that of a PLT entry: with
+    // R_X86_64_PC32, the linker of an executable copies the variable into it.
     let defined: HashMap<&str, bool> = obj
         .functions
         .iter()
         .map(|f| (f.name.as_str(), true))
         .chain(obj.data.iter().map(|d| (d.name.as_str(), false)))
         .collect();
+    let called: HashSet<&str> = obj
+        .functions
+        .iter()
+        .flat_map(|f| &f.relocs)
+        .filter(|r| r.kind == RelocKind::Call32)
+        .map(|r| r.symbol.as_str())
+        .collect();
+    let is_function = |symbol: &str| defined.get(symbol).copied().unwrap_or_else(|| called.contains(&symbol));
     let mut undefined = vec![];
     for f in &obj.functions {
         for r in &f.relocs {
@@ -294,7 +309,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     }
     let rela = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64| -> Result<()> {
         let sym = *index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
-        let ty = reloc_type(arch, kind, defined.get(symbol).copied().unwrap_or(true))?;
+        let ty = reloc_type(arch, kind, is_function(symbol))?;
         relocs.extend_from_slice(&offset.to_le_bytes());
         relocs.extend_from_slice(&(((sym as u64) << 32) | ty as u64).to_le_bytes());
         relocs.extend_from_slice(&addend.to_le_bytes());
@@ -358,7 +373,7 @@ pub fn apply(kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64
     let range = |ok: bool| if ok { Ok(()) } else { Err(Error(format!("relocation {kind:?} out of range"))) };
     match kind {
         RelocKind::Abs64 => buf[at..at + 8].copy_from_slice(&target.to_le_bytes()),
-        RelocKind::PcRel32 => {
+        RelocKind::PcRel32 | RelocKind::Call32 => {
             range(i32::try_from(rel).is_ok())?;
             buf[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes())
         }
@@ -550,4 +565,89 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     ];
     let out = write_elf(2, arch, entry_addr, &phdrs, &[5, 4, 6, 6], &sections)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CompiledFunction;
+    use ryvex_ir::Data;
+
+    /// The relocations of the `.rela.text` of an object: (offset, type, symbol name).
+    fn text_relocs(obj: &[u8]) -> Vec<(u64, u32, String)> {
+        let u16_at = |o: usize| u16::from_le_bytes(obj[o..o + 2].try_into().unwrap()) as usize;
+        let u32_at = |o: usize| u32::from_le_bytes(obj[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(obj[o..o + 8].try_into().unwrap());
+        let (shoff, shnum, shstrndx) = (u64_at(0x28) as usize, u16_at(0x3c), u16_at(0x3e));
+        let header = |i: usize| shoff + 64 * i;
+        let offset = |i: usize| u64_at(header(i) + 24) as usize;
+        let size = |i: usize| u64_at(header(i) + 32) as usize;
+        let name = |table: usize, at: usize| {
+            let s = &obj[offset(table) + at..];
+            String::from_utf8_lossy(&s[..s.iter().position(|&b| b == 0).unwrap()]).into_owned()
+        };
+        let rela = (0..shnum).find(|&i| name(shstrndx, u32_at(header(i)) as usize) == ".rela.text").unwrap();
+        let symtab = u32_at(header(rela) + 40) as usize;
+        let strtab = u32_at(header(symtab) + 40) as usize;
+        (0..size(rela) / 24)
+            .map(|r| {
+                let at = offset(rela) + 24 * r;
+                let info = u64_at(at + 8);
+                let sym = offset(symtab) + 24 * (info >> 32) as usize;
+                (u64_at(at), info as u32, name(strtab, u32_at(sym) as usize))
+            })
+            .collect()
+    }
+
+    fn reloc(offset: u32, kind: RelocKind, symbol: &str) -> CodeReloc {
+        CodeReloc { offset, kind, symbol: symbol.into(), addend: -4 }
+    }
+
+    /// x86-64: calls go through the PLT; the address of a symbol of another
+    /// module that the object never calls is that of a variable
+    /// (R_X86_64_PC32, which a linker resolves with a copy of the variable),
+    /// not of a PLT entry.
+    #[test]
+    fn x86_64_addresses_of_variables_of_other_modules() {
+        let code = vec![0x90; 40];
+        let relocs = vec![
+            reloc(1, RelocKind::Call32, "puts"),
+            reloc(6, RelocKind::PcRel32, "stdout"),
+            reloc(11, RelocKind::PcRel32, "puts"),
+            reloc(16, RelocKind::PcRel32, "local_data"),
+            reloc(21, RelocKind::PcRel32, "main"),
+            reloc(26, RelocKind::Call32, "main"),
+            reloc(31, RelocKind::PcRel32, "optind"),
+        ];
+        let obj = Object {
+            arch: Arch::X86_64,
+            functions: vec![CompiledFunction {
+                name: "main".into(),
+                linkage: Linkage::Export,
+                code,
+                relocs,
+                align: 16,
+            }],
+            data: vec![Data {
+                name: "local_data".into(),
+                linkage: Linkage::Local,
+                writable: true,
+                align: 8,
+                bytes: vec![0; 8],
+                relocs: vec![],
+            }],
+        };
+        let got = text_relocs(&write_object(&obj).unwrap());
+        let want = [
+            (1, 4, "puts"),
+            (6, 2, "stdout"),
+            (11, 4, "puts"),
+            (16, 2, "local_data"),
+            (21, 4, "main"),
+            (26, 4, "main"),
+            (31, 2, "optind"),
+        ];
+        let got: Vec<(u64, u32, &str)> = got.iter().map(|(o, t, s)| (*o, *t, s.as_str())).collect();
+        assert_eq!(got, want);
+    }
 }
