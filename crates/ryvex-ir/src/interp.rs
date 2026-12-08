@@ -1,0 +1,414 @@
+//! The reference interpreter: runs a module as the IR defines it. The
+//! optimizer and every backend are checked against what it gives.
+//!
+//! Memory is one byte array: data objects first, then the frames of the
+//! functions, then the blocks `malloc` gives. Address 0 and the first page are
+//! never valid. Functions have addresses outside the array, so that `call_ind`
+//! can find them; reading them is an error.
+
+use crate::analysis::Cfg;
+use crate::*;
+use std::collections::HashMap;
+
+const DATA_BASE: u64 = 0x1000;
+const FUNC_BASE: u64 = 0x7f00_0000_0000;
+const STACK_SIZE: u64 = 8 << 20;
+const MAX_DEPTH: usize = 10_000;
+
+/// How a run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// The status: what `main` returned, or what `sys exit` was given.
+    pub code: i64,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Instructions executed.
+    pub steps: u64,
+}
+
+pub struct Interpreter<'m> {
+    module: &'m Module,
+    mem: Vec<u8>,
+    symbols: HashMap<&'m str, u64>,
+    funcs_by_addr: HashMap<u64, usize>,
+    cfgs: Vec<Option<Cfg>>,
+    stack_base: u64,
+    sp: u64,
+    heap_top: u64,
+    out: Outcome,
+    /// Instructions left before the run is stopped.
+    pub fuel: u64,
+    depth: usize,
+}
+
+enum Stop {
+    Error(Error),
+    Exit(i64),
+}
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Stop {
+        Stop::Error(e)
+    }
+}
+
+type Run<T> = std::result::Result<T, Stop>;
+
+fn fail<T>(msg: impl Into<String>) -> Run<T> {
+    Err(Stop::Error(Error::new(msg)))
+}
+
+/// Runs `entry` with integer arguments, with a budget of `fuel` instructions.
+pub fn run(module: &Module, entry: &str, args: &[u64], fuel: u64) -> Result<Outcome> {
+    let mut it = Interpreter::new(module)?;
+    it.fuel = fuel;
+    it.run(entry, args)
+}
+
+impl<'m> Interpreter<'m> {
+    pub fn new(module: &'m Module) -> Result<Interpreter<'m>> {
+        let mut mem = vec![0u8; DATA_BASE as usize];
+        let mut symbols = HashMap::new();
+        for d in &module.data {
+            let align = d.align.max(1) as usize;
+            mem.resize(mem.len().next_multiple_of(align), 0);
+            symbols.insert(d.name.as_str(), mem.len() as u64);
+            mem.extend_from_slice(&d.bytes);
+            mem.push(0); // keeps two objects apart
+        }
+        let mut funcs_by_addr = HashMap::new();
+        for (i, f) in module.functions.iter().enumerate() {
+            let addr = FUNC_BASE + 16 * i as u64;
+            symbols.insert(f.name.as_str(), addr);
+            funcs_by_addr.insert(addr, i);
+        }
+        for d in &module.data {
+            let base = symbols[d.name.as_str()];
+            for r in &d.relocs {
+                let Some(&target) = symbols.get(r.symbol.as_str()) else {
+                    return Err(Error::new(format!("@{}: @{} is not defined", d.name, r.symbol)));
+                };
+                let at = (base + r.offset as u64) as usize;
+                mem[at..at + 8].copy_from_slice(&target.wrapping_add(r.addend as u64).to_le_bytes());
+            }
+        }
+        let stack_base = (mem.len() as u64).next_multiple_of(4096) + 4096;
+        mem.resize((stack_base + STACK_SIZE) as usize, 0);
+        let heap_top = stack_base + STACK_SIZE + 4096;
+        Ok(Interpreter {
+            module,
+            mem,
+            symbols,
+            funcs_by_addr,
+            cfgs: vec![None; module.functions.len()],
+            stack_base,
+            sp: stack_base,
+            heap_top,
+            out: Outcome { code: 0, stdout: vec![], stderr: vec![], steps: 0 },
+            fuel: 100_000_000,
+            depth: 0,
+        })
+    }
+
+    pub fn run(mut self, entry: &str, args: &[u64]) -> Result<Outcome> {
+        let Some(idx) = self.module.functions.iter().position(|f| f.name == entry) else {
+            return Err(Error::new(format!("@{entry} is not defined")));
+        };
+        let f = &self.module.functions[idx];
+        let args: Vec<u64> = args.iter().zip(&f.params).map(|(a, t)| a & t.mask()).collect();
+        match self.call(idx, &args) {
+            Ok(ret) => {
+                let ty = f.ret.unwrap_or(Type::I64);
+                self.out.code = ret.map_or(0, |r| if ty.is_int() { ty.sext(r) } else { r as i64 });
+            }
+            Err(Stop::Exit(code)) => self.out.code = code,
+            Err(Stop::Error(e)) => return Err(e),
+        }
+        Ok(self.out)
+    }
+
+    fn mem_range(&self, addr: u64, len: u64) -> Run<std::ops::Range<usize>> {
+        let end = addr.checked_add(len).filter(|&e| e <= self.mem.len() as u64);
+        match end {
+            Some(end) if addr >= DATA_BASE => Ok(addr as usize..end as usize),
+            _ => fail(format!("access to {len} bytes at {addr:#x}, outside memory")),
+        }
+    }
+
+    fn read(&self, addr: u64, ty: Type) -> Run<u64> {
+        let r = self.mem_range(addr, ty.bytes() as u64)?;
+        let mut buf = [0u8; 8];
+        buf[..r.len()].copy_from_slice(&self.mem[r]);
+        Ok(u64::from_le_bytes(buf))
+    }
+
+    fn write(&mut self, addr: u64, ty: Type, x: u64) -> Run<()> {
+        let r = self.mem_range(addr, ty.bytes() as u64)?;
+        let n = r.len();
+        self.mem[r].copy_from_slice(&x.to_le_bytes()[..n]);
+        Ok(())
+    }
+
+    fn bytes(&self, addr: u64, len: u64) -> Run<&[u8]> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let r = self.mem_range(addr, len)?;
+        Ok(&self.mem[r])
+    }
+
+    fn call(&mut self, idx: usize, args: &[u64]) -> Run<Option<u64>> {
+        let f = &self.module.functions[idx];
+        if args.len() != f.params.len() {
+            return fail(format!("@{} takes {} arguments, given {}", f.name, f.params.len(), args.len()));
+        }
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return fail("too many nested calls");
+        }
+        if self.cfgs[idx].is_none() {
+            self.cfgs[idx] = Some(Cfg::new(f));
+        }
+        let saved_sp = self.sp;
+        let result = self.exec(f, args);
+        self.sp = saved_sp;
+        self.depth -= 1;
+        result
+    }
+
+    fn exec(&mut self, f: &'m Function, args: &[u64]) -> Run<Option<u64>> {
+        let mut vals = vec![0u64; f.insts.len()];
+        let mut block = f.entry();
+        let mut from: Option<Block> = None;
+        let float = |ty: Type, bits: u64| {
+            if ty == Type::F32 { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits) }
+        };
+        let unfloat = |ty: Type, x: f64| if ty == Type::F32 { (x as f32).to_bits() as u64 } else { x.to_bits() };
+        loop {
+            let data = f.block(block);
+            // The phis of the block all read the values of the edge taken.
+            let phis = data.insts.iter().take_while(|&&v| matches!(f.inst(v), Inst::Phi(_))).count();
+            if phis > 0 {
+                let Some(pred) = from else { return fail(format!("@{}: a phi in the entry", f.name)) };
+                let mut new = Vec::with_capacity(phis);
+                for &v in &data.insts[..phis] {
+                    let Inst::Phi(incoming) = f.inst(v) else { unreachable!() };
+                    match incoming.iter().find(|(b, _)| *b == pred) {
+                        Some(&(_, x)) => new.push(vals[x.index()]),
+                        None => return fail(format!("@{}: {v} has no value from {pred}", f.name)),
+                    }
+                }
+                for (&v, x) in data.insts[..phis].iter().zip(new) {
+                    vals[v.index()] = x;
+                }
+            }
+            for &v in &data.insts[phis..] {
+                if self.fuel == 0 {
+                    return fail("out of fuel: the program runs too long");
+                }
+                self.fuel -= 1;
+                self.out.steps += 1;
+                let ty = f.ty(v);
+                let t = ty.unwrap_or(Type::I64);
+                let g = |x: Value| vals[x.index()];
+                let r: u64 = match f.inst(v) {
+                    Inst::Param(i) => args[*i as usize],
+                    Inst::Iconst(x) => *x,
+                    Inst::Fconst(x) => unfloat(t, *x),
+                    Inst::Bin(op, a, b) if op.is_float() => unfloat(t, op.eval_float(float(t, g(*a)), float(t, g(*b)))),
+                    Inst::Bin(op, a, b) => match op.eval_int(t, g(*a), g(*b)) {
+                        Some(r) => r,
+                        None => return fail(format!("@{}: {v}: {op} by zero, or overflow", f.name)),
+                    },
+                    Inst::Unary(UnOp::Neg, a) => g(*a).wrapping_neg() & t.mask(),
+                    Inst::Unary(UnOp::Not, a) => !g(*a) & t.mask(),
+                    Inst::Unary(UnOp::FNeg, a) => unfloat(t, -float(t, g(*a))),
+                    Inst::Icmp(c, a, b) => c.eval(f.value_type(*a), g(*a), g(*b)) as u64,
+                    Inst::Fcmp(c, a, b) => {
+                        let at = f.value_type(*a);
+                        c.eval(float(at, g(*a)), float(at, g(*b))) as u64
+                    }
+                    Inst::Cast(op, a) => cast(*op, f.value_type(*a), t, g(*a)),
+                    Inst::Select(c, a, b) => {
+                        if g(*c) != 0 {
+                            g(*a)
+                        } else {
+                            g(*b)
+                        }
+                    }
+                    Inst::Load(a, o) => self.read(g(*a).wrapping_add(*o as i64 as u64), t)?,
+                    Inst::Store(x, a, o) => {
+                        self.write(g(*a).wrapping_add(*o as i64 as u64), f.value_type(*x), g(*x))?;
+                        0
+                    }
+                    Inst::Slot { size, align } => {
+                        let at = self.sp.next_multiple_of(*align as u64);
+                        if at + *size as u64 > self.stack_base + STACK_SIZE {
+                            return fail("stack overflow");
+                        }
+                        self.sp = at + *size as u64;
+                        self.mem[at as usize..self.sp as usize].fill(0);
+                        at
+                    }
+                    Inst::Addr(s) => match self.symbols.get(s.as_str()) {
+                        Some(&a) => a,
+                        None => return fail(format!("@{}: @{s} is not defined", f.name)),
+                    },
+                    Inst::Call(callee, call_args) => {
+                        let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
+                        match self.module.functions.iter().position(|g| g.name == *callee) {
+                            Some(i) => self.call(i, &a)?.unwrap_or(0),
+                            None => self.builtin(callee, &a)?,
+                        }
+                    }
+                    Inst::CallInd(p, call_args) => {
+                        let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
+                        match self.funcs_by_addr.get(&g(*p)) {
+                            Some(&i) => self.call(i, &a)?.unwrap_or(0),
+                            None => return fail(format!("@{}: {v}: call to {:#x}, not a function", f.name, g(*p))),
+                        }
+                    }
+                    Inst::Phi(_) => return fail(format!("@{}: {v}: a phi after other instructions", f.name)),
+                    Inst::Sys(SysOp::Write, a) => self.sys_write(g(a[0]), g(a[1]), g(a[2]))?,
+                    Inst::Sys(SysOp::Exit, a) => return Err(Stop::Exit(Type::I32.sext(g(a[0])))),
+                    Inst::Copy(a) => g(*a),
+                    Inst::Nop => 0,
+                };
+                vals[v.index()] = r & t.mask();
+            }
+            from = Some(block);
+            block = match &data.term {
+                Term::Ret(v) => return Ok(v.map(|v| vals[v.index()])),
+                Term::Jump(b) => *b,
+                Term::Br(c, t, e) => {
+                    if vals[c.index()] != 0 {
+                        *t
+                    } else {
+                        *e
+                    }
+                }
+                Term::Switch(x, cases, default) => {
+                    let x = vals[x.index()];
+                    cases.iter().find(|c| c.0 == x).map_or(*default, |c| c.1)
+                }
+                Term::Trap => return fail(format!("@{}: trap in {block}", f.name)),
+            };
+        }
+    }
+
+    fn sys_write(&mut self, fd: u64, ptr: u64, len: u64) -> Run<u64> {
+        let bytes = self.bytes(ptr, len)?.to_vec();
+        match fd as u32 {
+            1 => self.out.stdout.extend_from_slice(&bytes),
+            2 => self.out.stderr.extend_from_slice(&bytes),
+            _ => return Ok((-9i64) as u64), // EBADF
+        }
+        Ok(len)
+    }
+
+    fn malloc(&mut self, size: u64) -> u64 {
+        let at = self.heap_top.next_multiple_of(16);
+        // The size is kept before the block, for realloc.
+        let end = at + 16 + size;
+        self.mem.resize(end as usize, 0);
+        self.mem[at as usize..at as usize + 8].copy_from_slice(&size.to_le_bytes());
+        self.heap_top = end;
+        at + 16
+    }
+
+    /// The functions of the C library the interpreter provides.
+    fn builtin(&mut self, name: &str, a: &[u64]) -> Run<u64> {
+        let arg = |i: usize| a.get(i).copied().unwrap_or(0);
+        Ok(match name {
+            "memcpy" | "memmove" => {
+                let src = self.bytes(arg(1), arg(2))?.to_vec();
+                if !src.is_empty() {
+                    let r = self.mem_range(arg(0), arg(2))?;
+                    self.mem[r].copy_from_slice(&src);
+                }
+                arg(0)
+            }
+            "memset" => {
+                if arg(2) > 0 {
+                    let r = self.mem_range(arg(0), arg(2))?;
+                    self.mem[r].fill(arg(1) as u8);
+                }
+                arg(0)
+            }
+            "memcmp" | "bcmp" => {
+                let x = self.bytes(arg(0), arg(2))?;
+                let y = self.bytes(arg(1), arg(2))?;
+                match x.iter().zip(y).find(|(p, q)| p != q) {
+                    Some((p, q)) => (*p as i32 - *q as i32) as u32 as u64,
+                    None => 0,
+                }
+            }
+            "malloc" => self.malloc(arg(0)),
+            "calloc" => self.malloc(arg(0).wrapping_mul(arg(1))),
+            "realloc" => {
+                let new = self.malloc(arg(1));
+                if arg(0) != 0 {
+                    let old = self.read(arg(0) - 16, Type::I64)?;
+                    let data = self.bytes(arg(0), old.min(arg(1)))?.to_vec();
+                    let n = data.len();
+                    self.mem[new as usize..new as usize + n].copy_from_slice(&data);
+                }
+                new
+            }
+            "free" => 0,
+            "write" => self.sys_write(arg(0), arg(1), arg(2))?,
+            "putchar" => {
+                self.out.stdout.push(arg(0) as u8);
+                arg(0)
+            }
+            "exit" | "_exit" => return Err(Stop::Exit(Type::I32.sext(arg(0)))),
+            "abort" => return fail("abort"),
+            _ => return fail(format!("call to @{name}, which is not defined")),
+        })
+    }
+}
+
+/// A conversion, on canonical bits.
+pub fn cast(op: CastOp, from: Type, to: Type, x: u64) -> u64 {
+    let float =
+        |ty: Type, bits: u64| if ty == Type::F32 { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits) };
+    let r = match op {
+        CastOp::Zext | CastOp::Bitcast => x,
+        CastOp::Sext => from.sext(x) as u64,
+        CastOp::Trunc => x,
+        // Saturating, as Rust's `as`: NaN gives 0.
+        CastOp::FToSI => {
+            let v = float(from, x);
+            let r = match to {
+                Type::I8 => v as i8 as i64,
+                Type::I16 => v as i16 as i64,
+                Type::I32 => v as i32 as i64,
+                _ => v as i64,
+            };
+            r as u64
+        }
+        CastOp::FToUI => {
+            let v = float(from, x);
+            match to {
+                Type::I8 => v as u8 as u64,
+                Type::I16 => v as u16 as u64,
+                Type::I32 => v as u32 as u64,
+                _ => v as u64,
+            }
+        }
+        CastOp::SIToF => {
+            let v = from.sext(x);
+            if to == Type::F32 { (v as f32).to_bits() as u64 } else { (v as f64).to_bits() }
+        }
+        CastOp::UIToF => {
+            if to == Type::F32 {
+                (x as f32).to_bits() as u64
+            } else {
+                (x as f64).to_bits()
+            }
+        }
+        CastOp::FExt => (f32::from_bits(x as u32) as f64).to_bits(),
+        CastOp::FTrunc => (f64::from_bits(x) as f32).to_bits() as u64,
+    };
+    r & to.mask()
+}

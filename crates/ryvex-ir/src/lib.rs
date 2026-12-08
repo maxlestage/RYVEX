@@ -1,0 +1,681 @@
+//! The RYVEX intermediate representation.
+//!
+//! A module holds functions and data objects. A function is a graph of basic
+//! blocks in SSA form: every value is defined once, by one instruction, and
+//! values flowing from several predecessors meet in `phi` instructions placed at
+//! the start of a block. Every instruction lives in one arena per function, and
+//! a [`Value`] is the index of the instruction that defines it.
+//!
+//! Integers have no sign: operations say how they read their operands (`sdiv`,
+//! `udiv`, `slt`, `ult`...). Pointers are 64-bit addresses. Memory is reached
+//! through `load` and `store`, at an address plus a constant offset; `slot`
+//! reserves memory in the frame of the function.
+//!
+//! The text format (see [`print`] and [`parse`]) reads:
+//!
+//! ```text
+//! export fn @max(i64, i64) -> i64 {
+//! b0:
+//!   v0:i64 = param 0
+//!   v1:i64 = param 1
+//!   v2:i8 = icmp sgt v0, v1
+//!   br v2, b1, b2
+//! b1:
+//!   ret v0
+//! b2:
+//!   ret v1
+//! }
+//! ```
+
+pub mod analysis;
+pub mod builder;
+pub mod interp;
+pub mod parse;
+pub mod print;
+pub mod verify;
+
+pub use builder::Builder;
+
+use std::fmt;
+
+/// The type of a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Type {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    /// An address, 64 bits wide.
+    Ptr,
+}
+
+impl Type {
+    pub const ALL: [Type; 7] = [Type::I8, Type::I16, Type::I32, Type::I64, Type::F32, Type::F64, Type::Ptr];
+
+    pub fn bytes(self) -> u32 {
+        match self {
+            Type::I8 => 1,
+            Type::I16 => 2,
+            Type::I32 | Type::F32 => 4,
+            Type::I64 | Type::F64 | Type::Ptr => 8,
+        }
+    }
+
+    pub fn bits(self) -> u32 {
+        self.bytes() * 8
+    }
+
+    /// Integers and pointers: what lives in a general-purpose register.
+    pub fn is_int(self) -> bool {
+        !self.is_float()
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Type::F32 | Type::F64)
+    }
+
+    /// The bits of an integer of this type, the others cleared.
+    pub fn mask(self) -> u64 {
+        if self.bits() == 64 { u64::MAX } else { (1u64 << self.bits()) - 1 }
+    }
+
+    /// Reads the low bits of `x` as a signed integer of this type.
+    pub fn sext(self, x: u64) -> i64 {
+        let shift = 64 - self.bits();
+        ((x << shift) as i64) >> shift
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Type::I8 => "i8",
+            Type::I16 => "i16",
+            Type::I32 => "i32",
+            Type::I64 => "i64",
+            Type::F32 => "f32",
+            Type::F64 => "f64",
+            Type::Ptr => "ptr",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Type> {
+        Type::ALL.into_iter().find(|t| t.name() == s)
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// A value: the index of the instruction that defines it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Value(pub u32);
+
+/// A basic block of a function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Block(pub u32);
+
+impl Value {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Block {
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "v{}", self.0)
+    }
+}
+
+impl fmt::Display for Block {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "b{}", self.0)
+    }
+}
+
+macro_rules! named_enum {
+    ($(#[$m:meta])* $name:ident { $($variant:ident = $text:literal),* $(,)? }) => {
+        $(#[$m])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name { $($variant),* }
+
+        impl $name {
+            pub const ALL: &[$name] = &[$($name::$variant),*];
+
+            pub fn name(self) -> &'static str {
+                match self { $($name::$variant => $text),* }
+            }
+
+            pub fn from_name(s: &str) -> Option<$name> {
+                Self::ALL.iter().copied().find(|x| x.name() == s)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str(self.name())
+            }
+        }
+    };
+}
+
+named_enum! {
+    /// Operations on two values of the same type, giving that type.
+    BinOp {
+        Add = "add", Sub = "sub", Mul = "mul",
+        SDiv = "sdiv", UDiv = "udiv", SRem = "srem", URem = "urem",
+        And = "and", Or = "or", Xor = "xor",
+        Shl = "shl", LShr = "lshr", AShr = "ashr",
+        FAdd = "fadd", FSub = "fsub", FMul = "fmul", FDiv = "fdiv",
+    }
+}
+
+named_enum! {
+    /// Operations on one value, giving its type.
+    UnOp { Neg = "neg", Not = "not", FNeg = "fneg" }
+}
+
+named_enum! {
+    /// Integer comparisons; the result is an `i8`, 0 or 1.
+    ICond {
+        Eq = "eq", Ne = "ne",
+        Slt = "slt", Sle = "sle", Sgt = "sgt", Sge = "sge",
+        Ult = "ult", Ule = "ule", Ugt = "ugt", Uge = "uge",
+    }
+}
+
+named_enum! {
+    /// Float comparisons, ordered (false when one side is NaN) except `une`.
+    FCond { Eq = "oeq", Ne = "une", Lt = "olt", Le = "ole", Gt = "ogt", Ge = "oge" }
+}
+
+named_enum! {
+    /// Conversions; the target type is the type of the instruction.
+    CastOp {
+        Zext = "zext", Sext = "sext", Trunc = "trunc",
+        Bitcast = "bitcast",
+        FToSI = "fptosi", FToUI = "fptoui", SIToF = "sitofp", UIToF = "uitofp",
+        FExt = "fpext", FTrunc = "fptrunc",
+    }
+}
+
+named_enum! {
+    /// Requests to the operating system, mapped by each backend to its own
+    /// system calls (or host functions, for WebAssembly).
+    SysOp { Write = "write", Exit = "exit" }
+}
+
+impl BinOp {
+    pub fn is_float(self) -> bool {
+        matches!(self, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv)
+    }
+
+    pub fn is_commutative(self) -> bool {
+        matches!(self, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::FAdd | BinOp::FMul)
+    }
+
+    /// Computes an integer operation of type `ty` on two canonical values (the
+    /// bits above the width cleared). `None`: division by zero, or `MIN / -1`.
+    pub fn eval_int(self, ty: Type, a: u64, b: u64) -> Option<u64> {
+        let (sa, sb) = (ty.sext(a), ty.sext(b));
+        let shift = (b % ty.bits() as u64) as u32;
+        let r = match self {
+            BinOp::Add => a.wrapping_add(b),
+            BinOp::Sub => a.wrapping_sub(b),
+            BinOp::Mul => a.wrapping_mul(b),
+            BinOp::UDiv => a.checked_div(b)?,
+            BinOp::URem => a.checked_rem(b)?,
+            BinOp::SDiv | BinOp::SRem => {
+                if sb == 0 || (sb == -1 && sa == ty.sext(1 << (ty.bits() - 1))) {
+                    return None;
+                }
+                (if self == BinOp::SDiv { sa / sb } else { sa % sb }) as u64
+            }
+            BinOp::And => a & b,
+            BinOp::Or => a | b,
+            BinOp::Xor => a ^ b,
+            BinOp::Shl => a << shift,
+            BinOp::LShr => a >> shift,
+            BinOp::AShr => (sa >> shift) as u64,
+            BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => return None,
+        };
+        Some(r & ty.mask())
+    }
+
+    pub fn eval_float(self, a: f64, b: f64) -> f64 {
+        match self {
+            BinOp::FAdd => a + b,
+            BinOp::FSub => a - b,
+            BinOp::FMul => a * b,
+            BinOp::FDiv => a / b,
+            _ => f64::NAN,
+        }
+    }
+}
+
+impl ICond {
+    pub fn eval(self, ty: Type, a: u64, b: u64) -> bool {
+        let (sa, sb) = (ty.sext(a), ty.sext(b));
+        match self {
+            ICond::Eq => a == b,
+            ICond::Ne => a != b,
+            ICond::Slt => sa < sb,
+            ICond::Sle => sa <= sb,
+            ICond::Sgt => sa > sb,
+            ICond::Sge => sa >= sb,
+            ICond::Ult => a < b,
+            ICond::Ule => a <= b,
+            ICond::Ugt => a > b,
+            ICond::Uge => a >= b,
+        }
+    }
+
+    /// The condition with its operands exchanged: `a < b` is `b > a`.
+    pub fn swap(self) -> ICond {
+        match self {
+            ICond::Slt => ICond::Sgt,
+            ICond::Sle => ICond::Sge,
+            ICond::Sgt => ICond::Slt,
+            ICond::Sge => ICond::Sle,
+            ICond::Ult => ICond::Ugt,
+            ICond::Ule => ICond::Uge,
+            ICond::Ugt => ICond::Ult,
+            ICond::Uge => ICond::Ule,
+            c => c,
+        }
+    }
+
+    /// The opposite condition: `!(a < b)` is `a >= b`.
+    pub fn invert(self) -> ICond {
+        match self {
+            ICond::Eq => ICond::Ne,
+            ICond::Ne => ICond::Eq,
+            ICond::Slt => ICond::Sge,
+            ICond::Sle => ICond::Sgt,
+            ICond::Sgt => ICond::Sle,
+            ICond::Sge => ICond::Slt,
+            ICond::Ult => ICond::Uge,
+            ICond::Ule => ICond::Ugt,
+            ICond::Ugt => ICond::Ule,
+            ICond::Uge => ICond::Ult,
+        }
+    }
+}
+
+impl FCond {
+    pub fn eval(self, a: f64, b: f64) -> bool {
+        match self {
+            FCond::Eq => a == b,
+            FCond::Ne => a != b,
+            FCond::Lt => a < b,
+            FCond::Le => a <= b,
+            FCond::Gt => a > b,
+            FCond::Ge => a >= b,
+        }
+    }
+}
+
+/// An instruction. The type of its result, if it has one, is kept beside it in
+/// [`InstData`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Inst {
+    /// The n-th parameter of the function; only in the entry block.
+    Param(u32),
+    /// An integer constant, kept with the bits above its width cleared.
+    Iconst(u64),
+    /// A float constant; for `f32`, a value an `f32` holds exactly.
+    Fconst(f64),
+    Bin(BinOp, Value, Value),
+    Unary(UnOp, Value),
+    Icmp(ICond, Value, Value),
+    Fcmp(FCond, Value, Value),
+    Cast(CastOp, Value),
+    /// `cond != 0 ? a : b`.
+    Select(Value, Value, Value),
+    /// Reads a value of the instruction's type at `addr + offset`.
+    Load(Value, i32),
+    /// Writes `value` at `addr + offset`: (value, addr, offset).
+    Store(Value, Value, i32),
+    /// The address of `size` bytes of the frame, aligned to `align`.
+    Slot {
+        size: u32,
+        align: u32,
+    },
+    /// The address of a function or a data object.
+    Addr(String),
+    /// A call by name; the result type is the instruction's.
+    Call(String, Vec<Value>),
+    /// A call through a function address.
+    CallInd(Value, Vec<Value>),
+    /// The value coming from each predecessor; only at the start of a block.
+    Phi(Vec<(Block, Value)>),
+    Sys(SysOp, Vec<Value>),
+    Copy(Value),
+    /// Left by passes in place of a removed instruction.
+    Nop,
+}
+
+impl Inst {
+    /// Calls `f` on every value the instruction reads.
+    pub fn for_each_arg(&self, mut f: impl FnMut(Value)) {
+        match self {
+            Inst::Param(_) | Inst::Iconst(_) | Inst::Fconst(_) | Inst::Slot { .. } | Inst::Addr(_) | Inst::Nop => {}
+            Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
+                f(*a);
+                f(*b)
+            }
+            Inst::Unary(_, a) | Inst::Cast(_, a) | Inst::Load(a, _) | Inst::Copy(a) => f(*a),
+            Inst::Select(a, b, c) => {
+                f(*a);
+                f(*b);
+                f(*c)
+            }
+            Inst::Call(_, args) | Inst::Sys(_, args) => args.iter().copied().for_each(f),
+            Inst::CallInd(p, args) => {
+                f(*p);
+                args.iter().copied().for_each(f)
+            }
+            Inst::Phi(incoming) => incoming.iter().for_each(|&(_, v)| f(v)),
+        }
+    }
+
+    /// Calls `f` on a mutable reference to every value the instruction reads.
+    pub fn map_args(&mut self, mut f: impl FnMut(&mut Value)) {
+        match self {
+            Inst::Param(_) | Inst::Iconst(_) | Inst::Fconst(_) | Inst::Slot { .. } | Inst::Addr(_) | Inst::Nop => {}
+            Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
+                f(a);
+                f(b)
+            }
+            Inst::Unary(_, a) | Inst::Cast(_, a) | Inst::Load(a, _) | Inst::Copy(a) => f(a),
+            Inst::Select(a, b, c) => {
+                f(a);
+                f(b);
+                f(c)
+            }
+            Inst::Call(_, args) | Inst::Sys(_, args) => args.iter_mut().for_each(f),
+            Inst::CallInd(p, args) => {
+                f(p);
+                args.iter_mut().for_each(f)
+            }
+            Inst::Phi(incoming) => incoming.iter_mut().for_each(|(_, v)| f(v)),
+        }
+    }
+
+    pub fn args(&self) -> Vec<Value> {
+        let mut v = vec![];
+        self.for_each_arg(|a| v.push(a));
+        v
+    }
+
+    /// Whether the instruction does more than compute its result: removing it
+    /// or moving it could change what the program does.
+    pub fn has_side_effects(&self) -> bool {
+        matches!(self, Inst::Store(..) | Inst::Call(..) | Inst::CallInd(..) | Inst::Sys(..))
+    }
+
+    /// Whether the instruction may stop the program (division by zero), read
+    /// memory, or give a new address each time: it is not moved freely, and
+    /// two of them are not merged.
+    pub fn is_pure(&self) -> bool {
+        match self {
+            Inst::Bin(op, ..) => !matches!(op, BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem),
+            Inst::Iconst(_)
+            | Inst::Fconst(_)
+            | Inst::Unary(..)
+            | Inst::Icmp(..)
+            | Inst::Fcmp(..)
+            | Inst::Cast(..)
+            | Inst::Select(..)
+            | Inst::Addr(_)
+            | Inst::Copy(_) => true,
+            _ => false,
+        }
+    }
+}
+
+/// An instruction and the type of its result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstData {
+    pub inst: Inst,
+    pub ty: Option<Type>,
+}
+
+/// How a block ends.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Term {
+    Ret(Option<Value>),
+    Jump(Block),
+    /// `cond != 0` goes to the first block, else to the second.
+    Br(Value, Block, Block),
+    Switch(Value, Vec<(u64, Block)>, Block),
+    /// Stops the program: unreachable code, a failed check.
+    Trap,
+}
+
+impl Term {
+    pub fn successors(&self) -> Vec<Block> {
+        match self {
+            Term::Ret(_) | Term::Trap => vec![],
+            Term::Jump(b) => vec![*b],
+            Term::Br(_, t, e) => vec![*t, *e],
+            Term::Switch(_, cases, default) => {
+                let mut v: Vec<Block> = cases.iter().map(|c| c.1).collect();
+                v.push(*default);
+                v
+            }
+        }
+    }
+
+    pub fn map_successors(&mut self, mut f: impl FnMut(&mut Block)) {
+        match self {
+            Term::Ret(_) | Term::Trap => {}
+            Term::Jump(b) => f(b),
+            Term::Br(_, t, e) => {
+                f(t);
+                f(e)
+            }
+            Term::Switch(_, cases, default) => {
+                cases.iter_mut().for_each(|c| f(&mut c.1));
+                f(default)
+            }
+        }
+    }
+
+    pub fn arg(&self) -> Option<Value> {
+        match self {
+            Term::Ret(v) => *v,
+            Term::Br(v, ..) | Term::Switch(v, ..) => Some(*v),
+            Term::Jump(_) | Term::Trap => None,
+        }
+    }
+
+    pub fn map_arg(&mut self, f: impl FnOnce(&mut Value)) {
+        match self {
+            Term::Ret(Some(v)) | Term::Br(v, ..) | Term::Switch(v, ..) => f(v),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlockData {
+    /// The instructions, in order: phis first.
+    pub insts: Vec<Value>,
+    pub term: Term,
+}
+
+/// Whether a symbol is seen from other modules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Linkage {
+    Export,
+    Local,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub linkage: Linkage,
+    pub params: Vec<Type>,
+    pub ret: Option<Type>,
+    /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
+    pub insts: Vec<InstData>,
+    /// The blocks; the first is the entry.
+    pub blocks: Vec<BlockData>,
+}
+
+impl Function {
+    pub fn new(name: impl Into<String>, params: Vec<Type>, ret: Option<Type>) -> Function {
+        Function { name: name.into(), linkage: Linkage::Export, params, ret, insts: vec![], blocks: vec![] }
+    }
+
+    pub fn inst(&self, v: Value) -> &Inst {
+        &self.insts[v.index()].inst
+    }
+
+    pub fn inst_mut(&mut self, v: Value) -> &mut Inst {
+        &mut self.insts[v.index()].inst
+    }
+
+    pub fn ty(&self, v: Value) -> Option<Type> {
+        self.insts[v.index()].ty
+    }
+
+    /// The type of a value that has one.
+    pub fn value_type(&self, v: Value) -> Type {
+        self.ty(v).unwrap_or_else(|| panic!("{v} has no value in {}", self.name))
+    }
+
+    pub fn block(&self, b: Block) -> &BlockData {
+        &self.blocks[b.index()]
+    }
+
+    pub fn block_mut(&mut self, b: Block) -> &mut BlockData {
+        &mut self.blocks[b.index()]
+    }
+
+    pub fn block_ids(&self) -> impl DoubleEndedIterator<Item = Block> + use<> {
+        (0..self.blocks.len() as u32).map(Block)
+    }
+
+    pub fn entry(&self) -> Block {
+        Block(0)
+    }
+
+    /// Adds an instruction to the arena, in no block.
+    pub fn add_inst(&mut self, inst: Inst, ty: Option<Type>) -> Value {
+        self.insts.push(InstData { inst, ty });
+        Value(self.insts.len() as u32 - 1)
+    }
+
+    pub fn add_block(&mut self) -> Block {
+        self.blocks.push(BlockData { insts: vec![], term: Term::Trap });
+        Block(self.blocks.len() as u32 - 1)
+    }
+
+    /// Replaces every use of `from` by `to`, in instructions and terminators.
+    pub fn replace_uses(&mut self, from: Value, to: Value) {
+        let swap = |v: &mut Value| {
+            if *v == from {
+                *v = to
+            }
+        };
+        for b in 0..self.blocks.len() {
+            for i in 0..self.blocks[b].insts.len() {
+                let v = self.blocks[b].insts[i];
+                self.insts[v.index()].inst.map_args(swap);
+            }
+            self.blocks[b].term.map_arg(swap);
+        }
+    }
+
+    /// Number of uses of each value, in the blocks.
+    pub fn use_counts(&self) -> Vec<u32> {
+        let mut counts = vec![0; self.insts.len()];
+        for b in &self.blocks {
+            for &v in &b.insts {
+                self.inst(v).for_each_arg(|a| counts[a.index()] += 1);
+            }
+            if let Some(a) = b.term.arg() {
+                counts[a.index()] += 1;
+            }
+        }
+        counts
+    }
+
+    /// Number of instructions placed in blocks.
+    pub fn size(&self) -> usize {
+        self.blocks.iter().map(|b| b.insts.len() + 1).sum()
+    }
+}
+
+/// A data object: bytes, and the addresses of other symbols written in them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Data {
+    pub name: String,
+    pub linkage: Linkage,
+    pub writable: bool,
+    pub align: u32,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<Reloc>,
+}
+
+/// At `offset` in a data object, the 8-byte address of `symbol` plus `addend`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reloc {
+    pub offset: u32,
+    pub symbol: String,
+    pub addend: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Module {
+    pub functions: Vec<Function>,
+    pub data: Vec<Data>,
+}
+
+impl Module {
+    pub fn function(&self, name: &str) -> Option<&Function> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn data_object(&self, name: &str) -> Option<&Data> {
+        self.data.iter().find(|d| d.name == name)
+    }
+
+    /// Whether `name` is defined in the module, as a function or as data.
+    pub fn defines(&self, name: &str) -> bool {
+        self.function(name).is_some() || self.data_object(name).is_some()
+    }
+}
+
+/// An error with what it is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Error {
+        Error { message: message.into() }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;

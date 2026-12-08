@@ -5,7 +5,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/ryvex-cache", "crates/ryvex-cli"]
+members = ["crates/ryvex-cache", "crates/ryvex-cli", "crates/ryvex-ir"]
 
 [workspace.package]
 version = "0.6.0"

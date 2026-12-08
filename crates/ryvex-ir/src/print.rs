@@ -1,0 +1,168 @@
+//! The text format of the IR, as written. [`crate::parse`] reads it back.
+
+use crate::*;
+use std::fmt::{self, Write};
+
+impl fmt::Display for Module {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut first = true;
+        for d in &self.data {
+            write!(f, "{d}")?;
+            first = false;
+        }
+        for func in &self.functions {
+            if !first {
+                writeln!(f)?;
+            }
+            write!(f, "{func}")?;
+            first = false;
+        }
+        Ok(())
+    }
+}
+
+fn linkage(l: Linkage) -> &'static str {
+    match l {
+        Linkage::Export => "export ",
+        Linkage::Local => "",
+    }
+}
+
+/// A symbol: `@name`, or `@"name"` when the name has other characters than
+/// letters, digits, `_`, `.` and `$`.
+pub fn sym(name: &str) -> String {
+    if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.$".contains(&c)) {
+        format!("@{name}")
+    } else {
+        format!("@{}", quote(name.as_bytes()))
+    }
+}
+
+/// Writes bytes as a quoted string: printable ASCII as is, the rest escaped.
+pub fn quote(bytes: &[u8]) -> String {
+    let mut s = String::from("\"");
+    for &b in bytes {
+        match b {
+            b'"' => s.push_str("\\\""),
+            b'\\' => s.push_str("\\\\"),
+            b'\n' => s.push_str("\\n"),
+            b'\t' => s.push_str("\\t"),
+            0x20..=0x7e => s.push(b as char),
+            _ => {
+                let _ = write!(s, "\\x{b:02x}");
+            }
+        }
+    }
+    s.push('"');
+    s
+}
+
+impl fmt::Display for Data {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "{}data {}{} align {} = {}",
+            linkage(self.linkage),
+            if self.writable { "mut " } else { "" },
+            sym(&self.name),
+            self.align,
+            quote(&self.bytes)
+        )?;
+        if !self.relocs.is_empty() {
+            let relocs: Vec<String> = self
+                .relocs
+                .iter()
+                .map(|r| match r.addend {
+                    0 => format!("{}: {}", r.offset, sym(&r.symbol)),
+                    a => format!("{}: {}{a:+}", r.offset, sym(&r.symbol)),
+                })
+                .collect();
+            write!(f, " {{ {} }}", relocs.join(", "))?;
+        }
+        writeln!(f)
+    }
+}
+
+impl fmt::Display for Function {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let params: Vec<&str> = self.params.iter().map(|t| t.name()).collect();
+        write!(f, "{}fn {}({})", linkage(self.linkage), sym(&self.name), params.join(", "))?;
+        if let Some(r) = self.ret {
+            write!(f, " -> {r}")?;
+        }
+        writeln!(f, " {{")?;
+        for b in self.block_ids() {
+            writeln!(f, "{b}:")?;
+            for &v in &self.block(b).insts {
+                writeln!(f, "  {}", inst_line(self, v))?;
+            }
+            writeln!(f, "  {}", term_text(&self.block(b).term))?;
+        }
+        writeln!(f, "}}")
+    }
+}
+
+fn list(values: &[Value]) -> String {
+    values.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+fn offset(o: i32) -> String {
+    match o {
+        0 => String::new(),
+        o => format!("{o:+}"),
+    }
+}
+
+/// One instruction, with its result: `v3:i64 = add v1, v2`.
+pub fn inst_line(f: &Function, v: Value) -> String {
+    let data = &f.insts[v.index()];
+    let text = inst_text(&data.inst, data.ty);
+    match data.ty {
+        Some(ty) => format!("{v}:{ty} = {text}"),
+        None => text,
+    }
+}
+
+pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
+    match inst {
+        Inst::Param(i) => format!("param {i}"),
+        Inst::Iconst(x) => {
+            let ty = ty.unwrap_or(Type::I64);
+            format!("iconst {}", ty.sext(*x))
+        }
+        Inst::Fconst(x) => format!("fconst {x:?}"),
+        Inst::Bin(op, a, b) => format!("{op} {a}, {b}"),
+        Inst::Unary(op, a) => format!("{op} {a}"),
+        Inst::Icmp(c, a, b) => format!("icmp {c} {a}, {b}"),
+        Inst::Fcmp(c, a, b) => format!("fcmp {c} {a}, {b}"),
+        Inst::Cast(op, a) => format!("{op} {a}"),
+        Inst::Select(c, a, b) => format!("select {c}, {a}, {b}"),
+        Inst::Load(a, o) => format!("load {a}{}", offset(*o)),
+        Inst::Store(x, a, o) => format!("store {x}, {a}{}", offset(*o)),
+        Inst::Slot { size, align } => format!("slot {size}, {align}"),
+        Inst::Addr(s) => format!("addr {}", sym(s)),
+        Inst::Call(callee, args) => format!("call {}({})", sym(callee), list(args)),
+        Inst::CallInd(p, args) => format!("call_ind {p}({})", list(args)),
+        Inst::Phi(incoming) => {
+            let parts: Vec<String> = incoming.iter().map(|(b, v)| format!("[{b}: {v}]")).collect();
+            format!("phi {}", parts.join(", "))
+        }
+        Inst::Sys(op, args) => format!("sys {op}({})", list(args)),
+        Inst::Copy(a) => format!("copy {a}"),
+        Inst::Nop => "nop".into(),
+    }
+}
+
+pub fn term_text(t: &Term) -> String {
+    match t {
+        Term::Ret(None) => "ret".into(),
+        Term::Ret(Some(v)) => format!("ret {v}"),
+        Term::Jump(b) => format!("jump {b}"),
+        Term::Br(c, t, e) => format!("br {c}, {t}, {e}"),
+        Term::Switch(v, cases, default) => {
+            let parts: Vec<String> = cases.iter().map(|(k, b)| format!("{k}: {b}")).collect();
+            format!("switch {v}, [{}], {default}", parts.join(", "))
+        }
+        Term::Trap => "trap".into(),
+    }
+}

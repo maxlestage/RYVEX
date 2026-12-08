@@ -1,0 +1,566 @@
+//! Reads the text format written by [`crate::print`].
+//!
+//! Values and blocks keep the numbers they have in the text (`v12` is
+//! `Value(12)`), so that printing what was read gives the same text. A `;`
+//! starts a comment that runs to the end of the line.
+
+use crate::*;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Tok {
+    Word(String),
+    Sym(String),
+    Int(i128),
+    Float(f64),
+    Str(Vec<u8>),
+    Punct(char),
+}
+
+struct Lexer<'a> {
+    src: &'a [u8],
+    pos: usize,
+    line: usize,
+}
+
+fn is_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'$'
+}
+
+impl Lexer<'_> {
+    fn err(&self, msg: impl std::fmt::Display) -> Error {
+        Error::new(format!("line {}: {msg}", self.line))
+    }
+
+    fn tokens(mut self) -> Result<Vec<(Tok, usize)>> {
+        let mut out = vec![];
+        while self.pos < self.src.len() {
+            let c = self.src[self.pos];
+            match c {
+                b'\n' => {
+                    self.line += 1;
+                    self.pos += 1;
+                }
+                b' ' | b'\t' | b'\r' => self.pos += 1,
+                b';' => {
+                    while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+                b'@' => {
+                    self.pos += 1;
+                    let name = if self.src.get(self.pos) == Some(&b'"') {
+                        String::from_utf8(self.string()?).map_err(|_| self.err("a symbol is not UTF-8"))?
+                    } else {
+                        self.word()
+                    };
+                    if name.is_empty() {
+                        return Err(self.err("a symbol name is missing after @"));
+                    }
+                    out.push((Tok::Sym(name), self.line));
+                }
+                b'"' => {
+                    let s = self.string()?;
+                    out.push((Tok::Str(s), self.line));
+                }
+                b'0'..=b'9' => out.push((self.number()?, self.line)),
+                b'-' if self.src.get(self.pos + 1).is_some_and(u8::is_ascii_digit) => {
+                    out.push((self.number()?, self.line))
+                }
+                c if is_word(c) => {
+                    let w = self.word();
+                    out.push((Tok::Word(w), self.line));
+                }
+                b'(' | b')' | b'{' | b'}' | b'[' | b']' | b',' | b':' | b'=' | b'+' | b'-' => {
+                    if c == b'-' && self.src.get(self.pos + 1) == Some(&b'>') {
+                        self.pos += 2;
+                        out.push((Tok::Punct('>'), self.line));
+                    } else {
+                        self.pos += 1;
+                        out.push((Tok::Punct(c as char), self.line));
+                    }
+                }
+                _ => return Err(self.err(format!("unexpected character {:?}", c as char))),
+            }
+        }
+        Ok(out)
+    }
+
+    fn word(&mut self) -> String {
+        let start = self.pos;
+        while self.pos < self.src.len() && is_word(self.src[self.pos]) {
+            self.pos += 1;
+        }
+        String::from_utf8_lossy(&self.src[start..self.pos]).into_owned()
+    }
+
+    fn number(&mut self) -> Result<Tok> {
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.src.len() {
+            let c = self.src[self.pos];
+            let exp_sign = (c == b'-' || c == b'+') && matches!(self.src[self.pos - 1], b'e' | b'E');
+            if c.is_ascii_alphanumeric() || c == b'.' || exp_sign {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let text = std::str::from_utf8(&self.src[start..self.pos]).expect("ASCII");
+        if let Some(hex) = text.strip_prefix("0x") {
+            return i128::from_str_radix(hex, 16).map(Tok::Int).map_err(|_| self.err(format!("bad number {text}")));
+        }
+        if let Ok(i) = text.parse::<i128>() {
+            return Ok(Tok::Int(i));
+        }
+        text.parse::<f64>().map(Tok::Float).map_err(|_| self.err(format!("bad number {text}")))
+    }
+
+    fn string(&mut self) -> Result<Vec<u8>> {
+        self.pos += 1;
+        let mut out = vec![];
+        loop {
+            let Some(&c) = self.src.get(self.pos) else {
+                return Err(self.err("a string is not closed"));
+            };
+            self.pos += 1;
+            match c {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = *self.src.get(self.pos).ok_or_else(|| self.err("a string is not closed"))?;
+                    self.pos += 1;
+                    match e {
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'\\' | b'"' => out.push(e),
+                        b'x' => {
+                            let hex = self.src.get(self.pos..self.pos + 2).ok_or_else(|| self.err("bad \\x escape"))?;
+                            let hex = std::str::from_utf8(hex).map_err(|_| self.err("bad \\x escape"))?;
+                            out.push(u8::from_str_radix(hex, 16).map_err(|_| self.err("bad \\x escape"))?);
+                            self.pos += 2;
+                        }
+                        _ => return Err(self.err(format!("unknown escape \\{}", e as char))),
+                    }
+                }
+                b'\n' => return Err(self.err("a string runs past the end of the line")),
+                _ => out.push(c),
+            }
+        }
+    }
+}
+
+struct Parser {
+    toks: Vec<(Tok, usize)>,
+    pos: usize,
+}
+
+impl Parser {
+    fn line(&self) -> usize {
+        self.toks.get(self.pos).or(self.toks.last()).map_or(1, |t| t.1)
+    }
+
+    fn err<T>(&self, msg: impl std::fmt::Display) -> Result<T> {
+        Err(Error::new(format!("line {}: {msg}", self.line())))
+    }
+
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos).map(|t| &t.0)
+    }
+
+    fn peek_at(&self, n: usize) -> Option<&Tok> {
+        self.toks.get(self.pos + n).map(|t| &t.0)
+    }
+
+    fn next(&mut self) -> Result<Tok> {
+        match self.toks.get(self.pos) {
+            Some(t) => {
+                self.pos += 1;
+                Ok(t.0.clone())
+            }
+            None => self.err("unexpected end of text"),
+        }
+    }
+
+    fn is_punct(&self, c: char) -> bool {
+        self.peek() == Some(&Tok::Punct(c))
+    }
+
+    fn eat_punct(&mut self, c: char) -> bool {
+        let yes = self.is_punct(c);
+        if yes {
+            self.pos += 1;
+        }
+        yes
+    }
+
+    fn expect(&mut self, c: char) -> Result<()> {
+        if self.eat_punct(c) { Ok(()) } else { self.err(format!("expected `{c}`, found {:?}", self.peek())) }
+    }
+
+    fn is_word(&self, w: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Word(x)) if x == w)
+    }
+
+    fn eat_word(&mut self, w: &str) -> bool {
+        let yes = self.is_word(w);
+        if yes {
+            self.pos += 1;
+        }
+        yes
+    }
+
+    fn word(&mut self) -> Result<String> {
+        match self.next()? {
+            Tok::Word(w) => Ok(w),
+            t => self.err(format!("expected a word, found {t:?}")),
+        }
+    }
+
+    fn symbol(&mut self) -> Result<String> {
+        match self.next()? {
+            Tok::Sym(s) => Ok(s),
+            t => self.err(format!("expected a @symbol, found {t:?}")),
+        }
+    }
+
+    fn int(&mut self) -> Result<i128> {
+        match self.next()? {
+            Tok::Int(i) => Ok(i),
+            t => self.err(format!("expected a number, found {t:?}")),
+        }
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let i = self.int()?;
+        u32::try_from(i).or_else(|_| self.err(format!("{i} is out of range")))
+    }
+
+    fn ty(&mut self) -> Result<Type> {
+        let w = self.word()?;
+        Type::from_name(&w).map_or_else(|| self.err(format!("unknown type {w}")), Ok)
+    }
+
+    fn numbered(&mut self, prefix: char) -> Result<u32> {
+        let w = self.word()?;
+        match w.strip_prefix(prefix).and_then(|n| n.parse().ok()) {
+            Some(n) => Ok(n),
+            None => self.err(format!("expected {prefix}N, found {w}")),
+        }
+    }
+
+    fn value(&mut self) -> Result<Value> {
+        self.numbered('v').map(Value)
+    }
+
+    fn block(&mut self) -> Result<Block> {
+        self.numbered('b').map(Block)
+    }
+
+    /// A signed offset after an address: `+8`, `-8`, or nothing.
+    fn offset(&mut self) -> Result<i64> {
+        if self.eat_punct('+') {
+            return Ok(self.int()? as i64);
+        }
+        if let Some(Tok::Int(i)) = self.peek()
+            && *i < 0
+        {
+            let i = *i as i64;
+            self.pos += 1;
+            return Ok(i);
+        }
+        Ok(0)
+    }
+
+    fn values(&mut self, close: char) -> Result<Vec<Value>> {
+        let mut out = vec![];
+        if self.eat_punct(close) {
+            return Ok(out);
+        }
+        loop {
+            out.push(self.value()?);
+            if self.eat_punct(close) {
+                return Ok(out);
+            }
+            self.expect(',')?;
+        }
+    }
+
+    fn module(&mut self) -> Result<Module> {
+        let mut m = Module::default();
+        while self.peek().is_some() {
+            let linkage = if self.eat_word("export") { Linkage::Export } else { Linkage::Local };
+            if self.eat_word("fn") {
+                m.functions.push(self.function(linkage)?);
+            } else if self.eat_word("data") {
+                m.data.push(self.data(linkage)?);
+            } else {
+                return self.err(format!("expected `fn` or `data`, found {:?}", self.peek()));
+            }
+        }
+        Ok(m)
+    }
+
+    fn data(&mut self, linkage: Linkage) -> Result<Data> {
+        let writable = self.eat_word("mut");
+        let name = self.symbol()?;
+        let align = if self.eat_word("align") { self.u32()? } else { 1 };
+        self.expect('=')?;
+        let bytes = match self.next()? {
+            Tok::Str(s) => s,
+            Tok::Word(w) if w == "zeroes" => vec![0; self.u32()? as usize],
+            t => return self.err(format!("expected the bytes of @{name}, found {t:?}")),
+        };
+        let mut relocs = vec![];
+        if self.eat_punct('{') {
+            while !self.eat_punct('}') {
+                let offset = self.u32()?;
+                self.expect(':')?;
+                let symbol = self.symbol()?;
+                let addend = self.offset()?;
+                relocs.push(Reloc { offset, symbol, addend });
+                self.eat_punct(',');
+            }
+        }
+        Ok(Data { name, linkage, writable, align, bytes, relocs })
+    }
+
+    fn function(&mut self, linkage: Linkage) -> Result<Function> {
+        let name = self.symbol()?;
+        self.expect('(')?;
+        let mut params = vec![];
+        if !self.eat_punct(')') {
+            loop {
+                params.push(self.ty()?);
+                if self.eat_punct(')') {
+                    break;
+                }
+                self.expect(',')?;
+            }
+        }
+        let ret = if self.eat_punct('>') { Some(self.ty()?) } else { None };
+        let mut f = Function::new(name, params, ret);
+        f.linkage = linkage;
+        self.expect('{')?;
+        let mut defined_blocks = vec![];
+        let mut current: Option<Block> = None;
+        let mut body: Vec<(Block, Option<Value>, Inst)> = vec![];
+        while !self.eat_punct('}') {
+            // A label: `bN:`.
+            if matches!(self.peek(), Some(Tok::Word(w)) if w.starts_with('b'))
+                && self.peek_at(1) == Some(&Tok::Punct(':'))
+            {
+                if current.is_some() {
+                    return self.err("a block has no terminator");
+                }
+                let b = self.block()?;
+                self.expect(':')?;
+                if defined_blocks.contains(&b) {
+                    return self.err(format!("{b} is defined twice"));
+                }
+                defined_blocks.push(b);
+                while f.blocks.len() <= b.index() {
+                    f.add_block();
+                }
+                current = Some(b);
+                continue;
+            }
+            let Some(b) = current else {
+                return self.err("an instruction is outside a block");
+            };
+            if let Some(term) = self.term()? {
+                f.block_mut(b).term = term;
+                current = None;
+                continue;
+            }
+            let (v, ty) = if matches!(self.peek(), Some(Tok::Word(w)) if w.starts_with('v'))
+                && self.peek_at(1) == Some(&Tok::Punct(':'))
+            {
+                let v = self.value()?;
+                self.expect(':')?;
+                let ty = self.ty()?;
+                self.expect('=')?;
+                (Some(v), Some(ty))
+            } else {
+                (None, None)
+            };
+            let inst = self.inst(ty)?;
+            if let Some(v) = v {
+                while f.insts.len() <= v.index() {
+                    f.insts.push(InstData { inst: Inst::Nop, ty: None });
+                }
+                if f.insts[v.index()].ty.is_some() {
+                    return self.err(format!("{v} is defined twice"));
+                }
+                f.insts[v.index()] = InstData { inst: inst.clone(), ty };
+            }
+            body.push((b, v, inst));
+        }
+        // Instructions without a value are numbered after the others.
+        for (b, v, inst) in body {
+            let v = match v {
+                Some(v) => v,
+                None => f.add_inst(inst, None),
+            };
+            f.block_mut(b).insts.push(v);
+        }
+        if current.is_some() {
+            return self.err(format!("the last block of @{} has no terminator", f.name));
+        }
+        if defined_blocks.len() != f.blocks.len() {
+            let missing = f.block_ids().find(|b| !defined_blocks.contains(b)).expect("one is missing");
+            return self.err(format!("{missing} is used in @{} but not defined", f.name));
+        }
+        Ok(f)
+    }
+
+    fn term(&mut self) -> Result<Option<Term>> {
+        let t = if self.eat_word("ret") {
+            let has_value = matches!(self.peek(), Some(Tok::Word(w)) if w.starts_with('v'))
+                && self.peek_at(1) != Some(&Tok::Punct(':'));
+            Term::Ret(if has_value { Some(self.value()?) } else { None })
+        } else if self.eat_word("jump") {
+            Term::Jump(self.block()?)
+        } else if self.eat_word("br") {
+            let c = self.value()?;
+            self.expect(',')?;
+            let t = self.block()?;
+            self.expect(',')?;
+            Term::Br(c, t, self.block()?)
+        } else if self.eat_word("switch") {
+            let v = self.value()?;
+            self.expect(',')?;
+            self.expect('[')?;
+            let mut cases = vec![];
+            while !self.eat_punct(']') {
+                let k = self.int()?;
+                self.expect(':')?;
+                cases.push((k as u64, self.block()?));
+                self.eat_punct(',');
+            }
+            self.expect(',')?;
+            Term::Switch(v, cases, self.block()?)
+        } else if self.eat_word("trap") {
+            Term::Trap
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(t))
+    }
+
+    fn inst(&mut self, ty: Option<Type>) -> Result<Inst> {
+        let op = self.word()?;
+        let two = |p: &mut Parser| -> Result<(Value, Value)> {
+            let a = p.value()?;
+            p.expect(',')?;
+            Ok((a, p.value()?))
+        };
+        if let Some(b) = BinOp::from_name(&op) {
+            let (x, y) = two(self)?;
+            return Ok(Inst::Bin(b, x, y));
+        }
+        if let Some(u) = UnOp::from_name(&op) {
+            return Ok(Inst::Unary(u, self.value()?));
+        }
+        if let Some(c) = CastOp::from_name(&op) {
+            return Ok(Inst::Cast(c, self.value()?));
+        }
+        Ok(match op.as_str() {
+            "param" => Inst::Param(self.u32()?),
+            "iconst" => {
+                let i = self.int()?;
+                let mask = ty.unwrap_or(Type::I64).mask();
+                Inst::Iconst(i as u64 & mask)
+            }
+            "fconst" => {
+                let neg = self.eat_punct('-');
+                let x = match self.next()? {
+                    Tok::Float(x) => x,
+                    Tok::Int(i) => i as f64,
+                    Tok::Word(w) if w == "inf" => f64::INFINITY,
+                    Tok::Word(w) if w == "NaN" => f64::NAN,
+                    t => return self.err(format!("expected a float, found {t:?}")),
+                };
+                Inst::Fconst(if neg { -x } else { x })
+            }
+            "icmp" => {
+                let w = self.word()?;
+                let c = ICond::from_name(&w).map_or_else(|| self.err(format!("unknown condition {w}")), Ok)?;
+                let (x, y) = two(self)?;
+                Inst::Icmp(c, x, y)
+            }
+            "fcmp" => {
+                let w = self.word()?;
+                let c = FCond::from_name(&w).map_or_else(|| self.err(format!("unknown condition {w}")), Ok)?;
+                let (x, y) = two(self)?;
+                Inst::Fcmp(c, x, y)
+            }
+            "select" => {
+                let c = self.value()?;
+                self.expect(',')?;
+                let (x, y) = two(self)?;
+                Inst::Select(c, x, y)
+            }
+            "load" => {
+                let a = self.value()?;
+                Inst::Load(a, self.offset()? as i32)
+            }
+            "store" => {
+                let (x, a) = two(self)?;
+                Inst::Store(x, a, self.offset()? as i32)
+            }
+            "slot" => {
+                let size = self.u32()?;
+                self.expect(',')?;
+                Inst::Slot { size, align: self.u32()? }
+            }
+            "addr" => Inst::Addr(self.symbol()?),
+            "call" => {
+                let callee = self.symbol()?;
+                self.expect('(')?;
+                Inst::Call(callee, self.values(')')?)
+            }
+            "call_ind" => {
+                let p = self.value()?;
+                self.expect('(')?;
+                Inst::CallInd(p, self.values(')')?)
+            }
+            "phi" => {
+                let mut incoming = vec![];
+                loop {
+                    self.expect('[')?;
+                    let b = self.block()?;
+                    self.expect(':')?;
+                    incoming.push((b, self.value()?));
+                    self.expect(']')?;
+                    if !self.eat_punct(',') {
+                        break;
+                    }
+                }
+                Inst::Phi(incoming)
+            }
+            "sys" => {
+                let w = self.word()?;
+                let s = SysOp::from_name(&w).map_or_else(|| self.err(format!("unknown system request {w}")), Ok)?;
+                self.expect('(')?;
+                Inst::Sys(s, self.values(')')?)
+            }
+            "copy" => Inst::Copy(self.value()?),
+            "nop" => Inst::Nop,
+            _ => return self.err(format!("unknown instruction {op}")),
+        })
+    }
+}
+
+/// Reads a module from its text.
+pub fn module(text: &str) -> Result<Module> {
+    let toks = Lexer { src: text.as_bytes(), pos: 0, line: 1 }.tokens()?;
+    Parser { toks, pos: 0 }.module()
+}
+
+/// Reads a module holding a single function, and gives the function.
+pub fn function(text: &str) -> Result<Function> {
+    let mut m = module(text)?;
+    if m.functions.len() != 1 {
+        return Err(Error::new(format!("expected one function, found {}", m.functions.len())));
+    }
+    Ok(m.functions.remove(0))
+}

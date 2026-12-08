@@ -12,3 +12,7 @@ version = "0.6.0"
 dependencies = [
  "ryvex-cache",
 ]
+
+[[package]]
+name = "ryvex-ir"
+version = "0.6.0"
