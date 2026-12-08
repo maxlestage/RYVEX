@@ -1,0 +1,104 @@
+# Publishes a release of `ryvex` when a tag vX.Y.Z is pushed (the tag must be the
+# version of the workspace in Cargo.toml).
+#
+# - build: the latest stable Rust builds `ryvex` as a static executable for Linux
+#   x86-64 and AArch64 (musl, linked by rust-lld, so nothing else is installed);
+#   the x86-64 one is checked on a program before anything is published; each
+#   archive holds the executable, the READMEs and the IR samples, and SHA256SUMS
+#   covers them all; the release is created with them;
+# - clean: whatever happened, the target is destroyed and the caches cleared.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      RUSTFLAGS: -C strip=symbols
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is the version of the workspace
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME is not v$version (Cargo.toml)"
+            exit 1
+          fi
+      - name: Latest stable Rust
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/ryvex-target" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          rustc --version && cargo --version
+      - name: Build
+        run: |
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            cargo build --release --locked -p ryvex-cli --target "$target"
+          done
+      - name: Check the x86-64 executable
+        run: |
+          set -euo pipefail
+          ryvex="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/ryvex"
+          "$ryvex" version
+          out=$("$ryvex" ir run crates/ryvex-ir/tests/sample.ry-ir) || true
+          [ "$out" = "Hello, RYVEX" ]
+          "$ryvex" ir build crates/ryvex-ir/tests/sample.ry-ir -o "$RUNNER_TEMP/sample"
+          out=$("$RUNNER_TEMP/sample") || true
+          [ "$out" = "Hello, RYVEX" ]
+      - name: Archives and SHA256SUMS
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist" && mkdir -p "$dist"
+          for pair in x86_64-unknown-linux-musl:linux-x86_64 aarch64-unknown-linux-musl:linux-aarch64; do
+            target=${pair%%:*} name=ryvex-$GITHUB_REF_NAME-${pair#*:}
+            mkdir -p "$RUNNER_TEMP/$name/samples"
+            cp "$CARGO_TARGET_DIR/$target/release/ryvex" README.md README.fr.md README.es.md "$RUNNER_TEMP/$name/"
+            cp crates/ryvex-ir/tests/*.ry-ir bench/*.ry-ir "$RUNNER_TEMP/$name/samples/"
+            tar -C "$RUNNER_TEMP" -czf "$dist/$name.tar.gz" "$name"
+          done
+          (cd "$dist" && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS)
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP"/dist/* \
+            --repo "$GITHUB_REPOSITORY" --title "RYVEX $GITHUB_REF_NAME" --verify-tag \
+            --notes "Static executables of ryvex for Linux (x86-64, AArch64). Check them with: sha256sum -c SHA256SUMS --ignore-missing"
+      - name: Destroy the target
+        if: always()
+        run: rm -rf "$CARGO_TARGET_DIR" "$RUNNER_TEMP/dist" "$RUNNER_TEMP"/ryvex-v*
+
+  clean:
+    name: Clear the caches
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Rust caches of the runner
+        run: rm -rf "$HOME/.cargo/registry" "$HOME/.cargo/git" "$HOME/.rustup/downloads" "$HOME/.rustup/tmp"
+      - name: GitHub Actions caches of the repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[].id')
+          for id in $ids; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+          done
+          echo "Actions caches cleared: $(wc -w <<< "$ids")"
