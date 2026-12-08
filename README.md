@@ -24,6 +24,8 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-x64` | x86-64 backend (System V; the Windows x64 convention for `x86_64-windows`) |
 | `ryvex-a64` | AArch64 backend (AAPCS64) |
 | `ryvex-rv64` | RISC-V 64 backend (LP64D) |
+| `ryvex-la64` | LoongArch64 backend (LP64D) |
+| `ryvex-ppc64` | PowerPC64 little-endian backend (ELFv2, POWER8 instructions, no TOC) |
 | `ryvex-wasm` | WebAssembly backend (wasm32, multi-value) |
 | `ryvex-jit` | compiles in memory and runs at once |
 | `ryvex-sdk` | the stable entry point to all of the above, and plugins of optimization passes loaded at run time |
@@ -45,8 +47,8 @@ cargo run -p ryvex-cli -- ir bench bench/loop.ry-ir                       # inte
 cargo run -p ryvex-cli -- build    # any Cargo project, in a target destroyed at the end
 ```
 
-Every backend is tested against the interpreter: x86-64 natively, AArch64 and RISC-V
-under QEMU, WebAssembly in Node. Every build of `ryvex` runs in a target directory that
+Every backend is tested against the interpreter: x86-64 natively, AArch64, RISC-V,
+LoongArch64 and PowerPC64 under QEMU, WebAssembly in Node. Every build of `ryvex` runs in a target directory that
 destroys itself at the end, and Cargo's downloads are removed afterwards.
 
 | Phase | State |

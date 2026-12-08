@@ -37,12 +37,13 @@ the WASI calls a command needs to print and exit.
 written), -O2 for opt, jit, build and bench.
 
 Options of build:
-  --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64, wasm32;
-                   or an architecture and a system: aarch64-macos, x86_64-macos (Mach-O;
-                   executables are linked by ld64.lld), x86_64-linux...; compiler triples
-                   such as arm64-apple-macosx14.0 are read too
+  --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
+                   loongarch64, ppc64le, wasm32; or an architecture and a system:
+                   aarch64-macos, x86_64-macos (Mach-O; executables are linked by
+                   ld64.lld), x86_64-windows (COFF and PE32+), x86_64-linux...;
+                   compiler triples such as arm64-apple-macosx14.0 are read too
   -o PATH          output file (default: the file name without extension)
-  --object         write a relocatable ELF object for a system linker
+  --object         write a relocatable object for a system linker
   -g               DWARF line information for gdb (x86-64 executables, implies -O0)
 ";
 

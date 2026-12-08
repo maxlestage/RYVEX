@@ -25,6 +25,8 @@ dependencia externa. El sitio está escrito en
 | `ryvex-x64` | backend x86-64 (System V; la convención Windows x64 para `x86_64-windows`) |
 | `ryvex-a64` | backend AArch64 (AAPCS64) |
 | `ryvex-rv64` | backend RISC-V 64 (LP64D) |
+| `ryvex-la64` | backend LoongArch64 (LP64D) |
+| `ryvex-ppc64` | backend PowerPC64 little-endian (ELFv2, instrucciones POWER8, sin TOC) |
 | `ryvex-wasm` | backend WebAssembly (wasm32, multivalor) |
 | `ryvex-jit` | compila en memoria y ejecuta enseguida |
 | `ryvex-sdk` | el punto de entrada estable a todo lo anterior, y plugins de pasadas de optimización cargados en tiempo de ejecución |
@@ -46,7 +48,8 @@ cargo run -p ryvex-cli -- ir bench bench/loop.ry-ir                       # int�
 cargo run -p ryvex-cli -- build    # cualquier proyecto Cargo, en un target destruido al final
 ```
 
-Cada backend se prueba contra el intérprete: x86-64 de forma nativa, AArch64 y RISC-V
+Cada backend se prueba contra el intérprete: x86-64 de forma nativa, AArch64, RISC-V,
+LoongArch64 y PowerPC64
 con QEMU, WebAssembly en Node. Cada build de `ryvex` se ejecuta en un directorio target
 que se autodestruye al final, y las descargas de Cargo se eliminan después.
 

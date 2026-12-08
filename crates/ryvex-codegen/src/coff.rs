@@ -68,7 +68,9 @@ pub fn machine(arch: Arch) -> Result<u16> {
     match arch {
         Arch::X86_64 => Ok(IMAGE_FILE_MACHINE_AMD64),
         Arch::Aarch64 => Ok(IMAGE_FILE_MACHINE_ARM64),
-        Arch::Riscv64 | Arch::Wasm32 => Err(Error(format!("no PE/COFF objects for {}", arch.name()))),
+        Arch::Riscv64 | Arch::Wasm32 | Arch::Loongarch64 | Arch::Ppc64le => {
+            Err(Error(format!("no PE/COFF objects for {}", arch.name())))
+        }
     }
 }
 

@@ -209,7 +209,9 @@ typedef enum ryvex_arch {
     RYVEX_ARCH_X86_64 = 0,
     RYVEX_ARCH_AARCH64 = 1,
     RYVEX_ARCH_RISCV64 = 2,
-    RYVEX_ARCH_WASM32 = 3
+    RYVEX_ARCH_WASM32 = 3,
+    RYVEX_ARCH_LOONGARCH64 = 4,
+    RYVEX_ARCH_PPC64LE = 5
 } ryvex_arch_t;
 
 /* How hard the optimizer works. */
