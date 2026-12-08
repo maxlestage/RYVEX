@@ -15,8 +15,8 @@
 use crate::util::{
     Replacements, drop_phi_entries_if_no_edge, int_const, phis, remove_marked, rename_phi_pred, unique_succs,
 };
-use ryvex_ir::analysis::Cfg;
-use ryvex_ir::{Block, Function, Inst, Term};
+use ryvex_ir::analysis::{Cfg, DomTree};
+use ryvex_ir::{Block, Function, Inst, Term, Value};
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
@@ -25,6 +25,7 @@ pub fn run(f: &mut Function) -> bool {
     // safety net.
     for _ in 0..10_000 {
         let mut round = fold_terminators(f);
+        round |= fold_known_branches(f);
         round |= remove_unreachable(f);
         round |= simplify_phis(f);
         round |= merge_blocks(f);
@@ -61,6 +62,53 @@ fn fold_terminators(f: &mut Function) -> bool {
         }
     }
     changed
+}
+
+/// Folds the branches on a condition that a dominating branch already
+/// decided. A block entered by one edge only, the `then` edge of `br c, t, e`,
+/// runs with `c` true, and so does every block it dominates (`false` on the
+/// `else` side); a branch on `c` there always goes the same way.
+fn fold_known_branches(f: &mut Function) -> bool {
+    let cfg = Cfg::new(f);
+    let dom = DomTree::new(&cfg);
+    let mut fact: Vec<Option<(Value, bool)>> = vec![None; f.blocks.len()];
+    for &b in &cfg.rpo {
+        let mut edges = cfg.preds[b.index()].iter().filter(|&&p| cfg.reachable(p));
+        let (Some(&p), None) = (edges.next(), edges.next()) else { continue };
+        if let Term::Br(c, t, e) = f.block(p).term
+            && t != e
+        {
+            fact[b.index()] = Some((c, b == t));
+        }
+    }
+    let mut folds = vec![];
+    for &x in &cfg.rpo {
+        let Term::Br(c, t, e) = f.block(x).term else { continue };
+        if t == e {
+            continue;
+        }
+        let mut d = x;
+        loop {
+            if let Some((c2, value)) = fact[d.index()]
+                && c2 == c
+            {
+                folds.push((x, if value { t } else { e }));
+                break;
+            }
+            match dom.idom[d.index()] {
+                Some(up) if up != d => d = up,
+                _ => break,
+            }
+        }
+    }
+    for &(x, to) in &folds {
+        let old = unique_succs(f, x);
+        f.block_mut(x).term = Term::Jump(to);
+        for s in old {
+            drop_phi_entries_if_no_edge(f, s, x);
+        }
+    }
+    !folds.is_empty()
 }
 
 /// Removes the blocks the entry cannot reach, renumbering the others in

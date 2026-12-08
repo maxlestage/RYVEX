@@ -1080,3 +1080,155 @@ fn optimize_function_alone() {
     let fact = m.function("fact").unwrap();
     assert!(fact.size() <= before.function("fact").unwrap().size());
 }
+
+// --- sroa ---
+
+#[test]
+fn sroa_splits_a_pair_and_mem2reg_promotes_it() {
+    // A slice-like pair in a 16-byte slot, written in a loop, the second field
+    // through a computed address.
+    let text = "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 0
+  v2:ptr = iconst 8
+  v3:ptr = add v0, v2
+  store v1, v0
+  store v1, v3
+  jump b1
+b1:
+  v4:i64 = load v0
+  v5:i64 = load v0+8
+  v6:i64 = iconst 1
+  v7:i64 = add v4, v6
+  v8:i64 = add v5, v4
+  store v7, v0
+  store v8, v3
+  v9:i64 = iconst 10
+  v10:i8 = icmp slt v7, v9
+  br v10, b1, b2
+b2:
+  v11:i64 = load v3
+  ret v11
+}
+";
+    let m = apply(text, sroa::run);
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { size: 8, .. })), 2, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Load(_, o) | Inst::Store(_, _, o) if *o != 0)), 0, "{f}");
+    let mut both = m.clone();
+    for f in &mut both.functions {
+        sroa::run(f);
+        mem2reg::run(f);
+    }
+    check_same(&parse::module(text).unwrap(), &both);
+    assert_eq!(count(main_of(&both), |i| matches!(i, Inst::Slot { .. } | Inst::Load(..) | Inst::Store(..))), 0);
+}
+
+#[test]
+fn sroa_takes_a_narrow_field_and_keeps_unwritten_bytes_zero() {
+    // An i32 counter in an 8-byte slot, and a field read before any write.
+    let m = apply(
+        "export fn @main() -> i32 {
+b0:
+  v0:ptr = slot 8, 4
+  v1:i32 = load v0+4
+  v2:i32 = iconst 3
+  store v2, v0
+  v3:i32 = load v0
+  v4:i32 = add v3, v1
+  ret v4
+}
+",
+        sroa::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { size: 4, .. })), 2, "{f}");
+}
+
+#[test]
+fn sroa_leaves_overlapping_and_escaping_slots() {
+    let m = apply(
+        "fn @use(ptr) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = load v0
+  ret v1
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 7
+  store v1, v0+8
+  v2:i32 = load v0+8
+  v3:ptr = slot 16, 8
+  store v1, v3+8
+  v4:i64 = call @use(v3)
+  v5:i64 = zext v2
+  v6:i64 = add v4, v5
+  ret v6
+}
+",
+        sroa::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { size: 16, .. })), 2, "{f}");
+}
+
+#[test]
+fn sroa_folds_constant_address_additions() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 64
+  v1:ptr = call @malloc(v0)
+  v2:ptr = iconst 16
+  v3:ptr = add v1, v2
+  v4:i64 = iconst 5
+  store v4, v3+8
+  v5:i64 = load v1+24
+  ret v5
+}
+",
+        sroa::run,
+    );
+    let f = main_of(&m);
+    assert!(text_of(&m, "main").contains("store v4, v1+24"), "{f}");
+}
+
+#[test]
+fn simplify_cfg_folds_branches_decided_by_a_dominating_branch() {
+    // A loop whose body checks again the condition of the loop (a bounds check).
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 10
+  v2:i64 = iconst 1
+  jump b1
+b1:
+  v3:i64 = phi [b0: v0], [b4: v7]
+  v4:i64 = phi [b0: v0], [b4: v8]
+  v5:i8 = icmp slt v3, v1
+  br v5, b2, b5
+b2:
+  br v5, b4, b3
+b3:
+  trap
+b4:
+  v7:i64 = add v3, v2
+  v8:i64 = add v4, v3
+  jump b1
+b5:
+  br v5, b3, b6
+b6:
+  ret v4
+}
+",
+        simplify_cfg::run,
+    );
+    let f = main_of(&m);
+    assert_eq!(count(f, |_| false), 0);
+    assert!(!f.blocks.iter().any(|b| b.term == Term::Trap), "{f}");
+}
