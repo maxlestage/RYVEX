@@ -304,7 +304,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
 /// Compiles to an object and links it with the system C compiler, as a
 /// program from an LLVM front-end expects (libc, libm, its start files). The
 /// object is written in a directory destroyed at the end.
-fn link_with_cc(m: &ryvex_ir::Module, arch: ryvex_codegen::Arch, out: &Path) -> Result<(), String> {
+pub(crate) fn link_with_cc(m: &ryvex_ir::Module, arch: ryvex_codegen::Arch, out: &Path) -> Result<(), String> {
     if Some(arch) != ryvex_codegen::Arch::host() {
         return Err(format!("this host cannot link {} executables: use --object and a cross linker", arch.name()));
     }

@@ -1,0 +1,2016 @@
+//! The parser of C17, which also checks types: declarations, statements and
+//! (in [`expr`]) expressions become the typed tree of [`crate::ast`].
+//!
+//! The parser stops at the first error. GNU extensions the headers of the C
+//! library use are accepted: `__attribute__((...))` (only `aligned`,
+//! `packed` and `noreturn` matter), `__asm__("name")` after a declarator (the
+//! name becomes the symbol), `__extension__`, `typeof`, statement
+//! expressions, `case a ... b:`, and some builtins.
+
+mod expr;
+
+use crate::ast::*;
+use crate::consteval;
+use crate::diag::{Error, Loc, Result};
+use crate::lex::{Kind, Token};
+use crate::types::*;
+use ryvex_codegen::Arch;
+use ryvex_ir::Linkage;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+const KEYWORDS: &[&str] = &[
+    "auto",
+    "break",
+    "case",
+    "char",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extern",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "int",
+    "long",
+    "register",
+    "restrict",
+    "return",
+    "short",
+    "signed",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "unsigned",
+    "void",
+    "volatile",
+    "while",
+    "_Alignas",
+    "_Alignof",
+    "_Atomic",
+    "_Bool",
+    "_Complex",
+    "_Generic",
+    "_Imaginary",
+    "_Noreturn",
+    "_Static_assert",
+    "_Thread_local",
+    "typeof",
+    "asm",
+    "__asm__",
+    "__asm",
+    "__attribute__",
+    "__attribute",
+    "__builtin_va_list",
+    "__int128",
+];
+
+/// Words that start a type name or the specifiers of a declaration.
+const DECL_START: &[&str] = &[
+    "void",
+    "char",
+    "short",
+    "int",
+    "long",
+    "float",
+    "double",
+    "signed",
+    "unsigned",
+    "_Bool",
+    "_Complex",
+    "struct",
+    "union",
+    "enum",
+    "const",
+    "volatile",
+    "restrict",
+    "_Atomic",
+    "typedef",
+    "extern",
+    "static",
+    "auto",
+    "register",
+    "inline",
+    "_Noreturn",
+    "_Thread_local",
+    "_Alignas",
+    "typeof",
+    "__attribute__",
+    "__attribute",
+    "__builtin_va_list",
+    "__int128",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Storage {
+    None,
+    Typedef,
+    Extern,
+    Static,
+}
+
+#[derive(Clone, Debug)]
+enum Sym {
+    Typedef(Type),
+    Local(u32, Type),
+    /// A variable or function with static storage, by symbol.
+    Global(Rc<str>, Type),
+    Enum(i64, Type),
+}
+
+#[derive(Clone, Debug)]
+enum Tag {
+    Record(u32),
+    Enum(Type),
+}
+
+#[derive(Default)]
+struct Scope {
+    syms: HashMap<Rc<str>, Sym>,
+    tags: HashMap<Rc<str>, Tag>,
+}
+
+struct SwitchCtx {
+    cases: Vec<(u64, u64)>,
+    default: bool,
+    ty: Type,
+}
+
+/// The function being parsed.
+struct FnCtx {
+    name: Rc<str>,
+    ret: Type,
+    locals: Vec<Local>,
+    variadic: bool,
+    switches: Vec<SwitchCtx>,
+    breakable: u32,
+    loops: u32,
+    labels: HashSet<Rc<str>>,
+    gotos: Vec<(Rc<str>, Loc)>,
+}
+
+/// What the specifiers of a declaration say, besides the type.
+#[derive(Clone, Copy, Debug, Default)]
+struct Attrs {
+    align: u64,
+    packed: bool,
+    /// `inline` among the specifiers.
+    inline: bool,
+}
+
+/// A declarator: the name, its place, the type, and the names of the
+/// parameters when it declares a function.
+struct Declarator {
+    name: Option<(Rc<str>, Loc)>,
+    ty: Type,
+    params: Vec<(Option<Rc<str>>, Type, Loc)>,
+}
+
+/// A global variable as it is being declared.
+struct GlobalState {
+    index: usize,
+    defined: bool,
+}
+
+pub struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+    arch: Arch,
+    pub types: Types,
+    scopes: Vec<Scope>,
+    unit: Unit,
+    globals: HashMap<Rc<str>, GlobalState>,
+    fctx: Option<FnCtx>,
+    counter: u32,
+    /// The parameters of the last function declarator parsed.
+    last_params: Vec<(Option<Rc<str>>, Type, Loc)>,
+    char_signed: bool,
+    /// The symbols of functions declared `static`.
+    static_funcs: HashSet<Rc<str>>,
+    /// The functions with a declaration that makes their definition an
+    /// external one: not `inline`, or `extern`.
+    external_decls: HashSet<Rc<str>>,
+    /// What `peek` gives at the end.
+    eof: Token,
+}
+
+pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
+    Err(Error::new(loc, msg))
+}
+
+/// Parses and checks the tokens of a translation unit.
+pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Error>> {
+    let mut p = Parser::new(tokens, arch);
+    match p.unit() {
+        Ok(()) => {
+            let mut unit = std::mem::take(&mut p.unit);
+            unit.types = std::mem::take(&mut p.types);
+            Ok(unit)
+        }
+        Err(e) => Err(vec![e]),
+    }
+}
+
+impl Parser {
+    pub fn new(toks: Vec<Token>, arch: Arch) -> Parser {
+        let end = toks.last().map_or(Loc::default(), |t| t.loc);
+        let mut p = Parser {
+            toks,
+            pos: 0,
+            arch,
+            types: Types::default(),
+            scopes: vec![Scope::default()],
+            unit: Unit::default(),
+            globals: HashMap::new(),
+            fctx: None,
+            counter: 0,
+            last_params: vec![],
+            char_signed: arch == Arch::X86_64,
+            static_funcs: HashSet::new(),
+            external_decls: HashSet::new(),
+            eof: Token::eof(Loc::default()),
+        };
+        p.eof.loc = end;
+        p
+    }
+
+    // --- Tokens ---
+
+    fn peek(&self) -> &Token {
+        self.toks.get(self.pos).unwrap_or(&self.eof)
+    }
+
+    fn at_end(&self) -> bool {
+        self.pos >= self.toks.len()
+    }
+
+    fn loc(&self) -> Loc {
+        match self.toks.get(self.pos) {
+            Some(t) => t.loc,
+            None => self.toks.last().map_or(Loc::default(), |t| t.loc),
+        }
+    }
+
+    fn peek_at(&self, k: usize) -> Option<&Token> {
+        self.toks.get(self.pos + k)
+    }
+
+    fn is(&self, s: &str) -> bool {
+        !self.at_end() && self.peek().is(s)
+    }
+
+    fn is_at(&self, k: usize, s: &str) -> bool {
+        self.peek_at(k).is_some_and(|t| t.is(s))
+    }
+
+    fn eat(&mut self, s: &str) -> bool {
+        if self.is(s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, s: &str) -> Result<Loc> {
+        if self.is(s) {
+            self.pos += 1;
+            return Ok(self.toks[self.pos - 1].loc);
+        }
+        if self.at_end() {
+            return err(self.loc(), format!("expected '{s}' at the end of the file"));
+        }
+        err(self.loc(), format!("expected '{s}' before '{}'", self.peek().text))
+    }
+
+    fn next(&mut self) -> Token {
+        let t = self.peek().clone();
+        self.pos += 1;
+        t
+    }
+
+    /// An identifier (not a keyword).
+    fn is_ident(&self) -> bool {
+        !self.at_end() && self.peek().kind == Kind::Ident && !KEYWORDS.contains(&&*self.peek().text)
+    }
+
+    fn ident(&mut self) -> Result<(Rc<str>, Loc)> {
+        if self.is_ident() {
+            let t = self.next();
+            return Ok((t.text, t.loc));
+        }
+        if self.at_end() {
+            return err(self.loc(), "expected an identifier at the end of the file");
+        }
+        err(self.loc(), format!("expected an identifier before '{}'", self.peek().text))
+    }
+
+    fn fresh(&mut self, base: &str) -> Rc<str> {
+        self.counter += 1;
+        format!("{base}.{}", self.counter).into()
+    }
+
+    // --- Scopes ---
+
+    fn lookup(&self, name: &str) -> Option<&Sym> {
+        self.scopes.iter().rev().find_map(|s| s.syms.get(name))
+    }
+
+    fn lookup_tag(&self, name: &str) -> Option<&Tag> {
+        self.scopes.iter().rev().find_map(|s| s.tags.get(name))
+    }
+
+    fn declare(&mut self, name: Rc<str>, sym: Sym) {
+        self.scopes.last_mut().expect("a scope").syms.insert(name, sym);
+    }
+
+    fn is_typedef_name(&self, t: &Token) -> bool {
+        t.kind == Kind::Ident && matches!(self.lookup(&t.text), Some(Sym::Typedef(_)))
+    }
+
+    /// Whether the next token starts a declaration or a type name.
+    fn is_type_start(&self) -> bool {
+        if self.at_end() {
+            return false;
+        }
+        let t = self.peek();
+        t.kind == Kind::Ident && (DECL_START.contains(&&*t.text) || self.is_typedef_name(t))
+    }
+
+    fn char_type(&self) -> Type {
+        Type::char_type(self.char_signed)
+    }
+
+    fn size_of(&self, t: &Type) -> u64 {
+        self.types.size(t)
+    }
+
+    // --- Translation unit ---
+
+    fn unit(&mut self) -> Result<()> {
+        while !self.at_end() {
+            if self.eat(";") {
+                continue;
+            }
+            if self.is("_Static_assert") {
+                self.static_assert()?;
+                continue;
+            }
+            if self.is("asm") || self.is("__asm__") || self.is("__asm") {
+                return err(self.loc(), "top-level asm is not supported");
+            }
+            self.external_decl()?;
+        }
+        // Tentative definitions of arrays of unknown size have one element.
+        for g in &mut self.unit.globals {
+            if let Type::Array(e, None) = &g.ty {
+                g.ty = Type::Array(e.clone(), Some(1));
+            }
+        }
+        let globals: Vec<(Rc<str>, bool)> = self.globals.iter().map(|(k, g)| (k.clone(), g.defined)).collect();
+        let mut keep = vec![true; self.unit.globals.len()];
+        for (name, defined) in globals {
+            let gi = self.globals[&name].index;
+            // Declared `extern` only: defined elsewhere.
+            if !defined {
+                keep[gi] = false;
+            }
+        }
+        let mut i = 0;
+        self.unit.globals.retain(|_| {
+            i += 1;
+            keep[i - 1]
+        });
+        Ok(())
+    }
+
+    fn static_assert(&mut self) -> Result<()> {
+        let loc = self.expect("_Static_assert")?;
+        self.expect("(")?;
+        let e = self.cond_expr()?;
+        let msg = if self.eat(",") {
+            let (bytes, _) = self.string_literal()?;
+            String::from_utf8_lossy(&bytes[..bytes.len().saturating_sub(1)]).into_owned()
+        } else {
+            String::new()
+        };
+        self.expect(")")?;
+        self.expect(";")?;
+        match consteval::int(&e, &self.types) {
+            Some(0) => err(loc, format!("static assertion failed: {msg}")),
+            Some(_) => Ok(()),
+            None => err(e.loc, "the static assertion is not an integer constant expression"),
+        }
+    }
+
+    fn external_decl(&mut self) -> Result<()> {
+        let (base, storage, attrs) = self.declspec()?;
+        if self.eat(";") {
+            return Ok(());
+        }
+        let mut first = true;
+        loop {
+            let d = self.declarator(base.clone())?;
+            let (asm_name, more) = self.decl_suffix()?;
+            let attrs =
+                Attrs { align: attrs.align.max(more.align), packed: attrs.packed || more.packed, inline: attrs.inline };
+            let Some((name, loc)) = d.name.clone() else {
+                return err(self.loc(), "expected the name of a declaration");
+            };
+            if storage == Storage::Typedef {
+                self.declare(name, Sym::Typedef(d.ty));
+            } else if let Type::Func(f) = &d.ty {
+                let sym = asm_name.unwrap_or(name.clone());
+                self.declare_function(&name, &sym, f.clone(), loc)?;
+                if !attrs.inline || storage == Storage::Extern {
+                    self.external_decls.insert(sym.clone());
+                }
+                if first && self.is("{") {
+                    // An inline definition with no declaration that is not
+                    // inline, or extern, is not an external definition (C17
+                    // 6.7.4): the module keeps its own copy.
+                    let storage = if storage == Storage::None && !self.external_decls.contains(&sym) {
+                        Storage::Static
+                    } else {
+                        storage
+                    };
+                    return self.function_def(name, sym, f.clone(), d.params, storage, loc);
+                }
+                if storage == Storage::Static {
+                    self.static_functions_insert(&sym);
+                }
+            } else {
+                let sym = asm_name.unwrap_or(name.clone());
+                self.global_var(name, sym, d.ty, storage, attrs, loc)?;
+            }
+            first = false;
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(";")?;
+        Ok(())
+    }
+
+    /// Remembers that a function has internal linkage.
+    fn static_functions_insert(&mut self, sym: &Rc<str>) {
+        self.static_funcs.insert(sym.clone());
+    }
+
+    fn is_static_function(&self, sym: &str) -> bool {
+        self.static_funcs.contains(sym)
+    }
+
+    /// Declares a function at file scope (or with `extern` in a block).
+    fn declare_function(&mut self, name: &Rc<str>, sym: &Rc<str>, f: Rc<FuncType>, loc: Loc) -> Result<()> {
+        let ty = match self.unit.func_types.get(sym) {
+            Some(old) => {
+                if !self.types.compatible(&Type::Func(old.clone()), &Type::Func(f.clone())) {
+                    return err(loc, format!("conflicting types for '{name}'"));
+                }
+                if old.prototyped || !f.prototyped { old.clone() } else { f }
+            }
+            None => f,
+        };
+        self.unit.func_types.insert(sym.clone(), ty.clone());
+        let sym_entry = Sym::Global(sym.clone(), Type::Func(ty));
+        if self.scopes.len() > 1 {
+            self.declare(name.clone(), sym_entry.clone());
+        }
+        self.scopes[0].syms.insert(name.clone(), sym_entry);
+        Ok(())
+    }
+
+    /// What follows a declarator: `__asm__("name")` and attributes.
+    fn decl_suffix(&mut self) -> Result<(Option<Rc<str>>, Attrs)> {
+        let mut name = None;
+        let mut attrs = Attrs::default();
+        loop {
+            if self.is("asm") || self.is("__asm__") || self.is("__asm") {
+                self.pos += 1;
+                self.expect("(")?;
+                let (bytes, _) = self.string_literal()?;
+                self.expect(")")?;
+                let s = String::from_utf8_lossy(&bytes[..bytes.len() - 1]).into_owned();
+                name = Some(s.into());
+            } else if self.is("__attribute__") || self.is("__attribute") {
+                self.attribute(&mut attrs)?;
+            } else {
+                return Ok((name, attrs));
+            }
+        }
+    }
+
+    /// `__attribute__((...))`: keeps `aligned` and `packed`.
+    fn attribute(&mut self, attrs: &mut Attrs) -> Result<()> {
+        self.pos += 1;
+        self.expect("(")?;
+        self.expect("(")?;
+        loop {
+            if self.is(")") {
+                break;
+            }
+            if self.eat(",") {
+                continue;
+            }
+            let t = self.next();
+            let name = t.text.trim_matches('_').to_string();
+            if self.is("(") {
+                if name == "aligned" {
+                    self.pos += 1;
+                    let e = self.cond_expr()?;
+                    match consteval::int(&e, &self.types) {
+                        Some(a) if a > 0 && (a as u64).is_power_of_two() => attrs.align = attrs.align.max(a as u64),
+                        _ => return err(e.loc, "the alignment must be a power of two"),
+                    }
+                    self.expect(")")?;
+                } else {
+                    self.skip_parens()?;
+                }
+            } else if name == "aligned" {
+                attrs.align = attrs.align.max(16);
+            } else if name == "packed" {
+                attrs.packed = true;
+            }
+        }
+        self.expect(")")?;
+        self.expect(")")?;
+        Ok(())
+    }
+
+    /// Skips balanced parentheses, the next token being `(`.
+    fn skip_parens(&mut self) -> Result<()> {
+        let loc = self.expect("(")?;
+        let mut depth = 1;
+        while depth > 0 {
+            if self.at_end() {
+                return err(loc, "unbalanced parentheses");
+            }
+            let t = self.next();
+            if t.is("(") {
+                depth += 1;
+            } else if t.is(")") {
+                depth -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    // --- Specifiers ---
+
+    fn declspec(&mut self) -> Result<(Type, Storage, Attrs)> {
+        let mut storage = Storage::None;
+        let mut attrs = Attrs::default();
+        let loc = self.loc();
+        // Counts of the type specifiers.
+        let (mut void, mut bool_, mut char_, mut short, mut int, mut long, mut float, mut double) =
+            (0, 0, 0, 0, 0, 0, 0, 0);
+        let (mut signed, mut unsigned) = (0, 0);
+        let mut other: Option<Type> = None;
+        loop {
+            if self.at_end() {
+                break;
+            }
+            let t = self.peek().clone();
+            if t.kind != Kind::Ident {
+                break;
+            }
+            let set_storage = |s: Storage, storage: &mut Storage| -> Result<()> {
+                if *storage != Storage::None {
+                    return err(t.loc, "more than one storage class");
+                }
+                *storage = s;
+                Ok(())
+            };
+            match &*t.text {
+                "typedef" => set_storage(Storage::Typedef, &mut storage)?,
+                "extern" => set_storage(Storage::Extern, &mut storage)?,
+                "static" => set_storage(Storage::Static, &mut storage)?,
+                "auto" | "register" | "_Thread_local" => {}
+                "inline" => attrs.inline = true,
+                "const" | "volatile" | "restrict" | "_Noreturn" => {}
+                "_Atomic" => {
+                    if self.is_at(1, "(") {
+                        return err(t.loc, "_Atomic types are not supported");
+                    }
+                }
+                "__attribute__" | "__attribute" => {
+                    self.attribute(&mut attrs)?;
+                    continue;
+                }
+                "_Alignas" => {
+                    self.pos += 1;
+                    self.expect("(")?;
+                    let a = if self.is_type_start() {
+                        let ty = self.type_name()?;
+                        self.types.align(&ty)
+                    } else {
+                        let e = self.cond_expr()?;
+                        match consteval::int(&e, &self.types) {
+                            Some(a) if a >= 0 => a as u64,
+                            _ => return err(e.loc, "_Alignas needs a constant"),
+                        }
+                    };
+                    self.expect(")")?;
+                    attrs.align = attrs.align.max(a);
+                    continue;
+                }
+                "void" => void += 1,
+                "_Bool" => bool_ += 1,
+                "char" => char_ += 1,
+                "short" => short += 1,
+                "int" => int += 1,
+                "long" => long += 1,
+                "float" => float += 1,
+                "double" => double += 1,
+                "signed" => signed += 1,
+                "unsigned" => unsigned += 1,
+                "_Complex" | "_Imaginary" => return err(t.loc, "complex types are not supported"),
+                "__int128" => return err(t.loc, "__int128 is not supported"),
+                "struct" | "union" | "enum" | "typeof" | "__builtin_va_list" => {
+                    if other.is_some() {
+                        return err(t.loc, "two types in one declaration");
+                    }
+                    self.pos += 1;
+                    other = Some(match &*t.text {
+                        "struct" | "union" => self.record_spec(&*t.text == "union")?,
+                        "enum" => self.enum_spec()?,
+                        "typeof" => self.typeof_spec()?,
+                        _ => self.va_list_type(),
+                    });
+                    continue;
+                }
+                _ => {
+                    let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned;
+                    if counted == 0
+                        && other.is_none()
+                        && let Some(Sym::Typedef(ty)) = self.lookup(&t.text)
+                    {
+                        other = Some(ty.clone());
+                        self.pos += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.pos += 1;
+        }
+        let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned;
+        let ty = match other {
+            Some(t) => {
+                if counted > 0 {
+                    return err(loc, "invalid combination of type specifiers");
+                }
+                t
+            }
+            None => {
+                if signed > 0 && unsigned > 0 || signed > 1 || unsigned > 1 {
+                    return err(loc, "invalid combination of signed and unsigned");
+                }
+                let is_signed = unsigned == 0;
+                match (void, bool_, char_, short, int, long, float, double) {
+                    (1, 0, 0, 0, 0, 0, 0, 0) if signed + unsigned == 0 => Type::Void,
+                    (0, 1, 0, 0, 0, 0, 0, 0) if signed + unsigned == 0 => BOOL,
+                    (0, 0, 1, 0, 0, 0, 0, 0) => {
+                        if signed + unsigned == 0 {
+                            self.char_type()
+                        } else {
+                            Type::char_type(is_signed)
+                        }
+                    }
+                    (0, 0, 0, 1, 0 | 1, 0, 0, 0) => Type::Int(IntKind::Short, is_signed),
+                    (0, 0, 0, 0, 0 | 1, 0, 0, 0) => {
+                        if counted == 0 {
+                            if self.at_end() {
+                                return err(loc, "expected a declaration");
+                            }
+                            return err(loc, format!("unknown type name '{}'", self.peek().text));
+                        }
+                        Type::Int(IntKind::Int, is_signed)
+                    }
+                    (0, 0, 0, 0, 0 | 1, 1, 0, 0) => Type::Int(IntKind::Long, is_signed),
+                    (0, 0, 0, 0, 0 | 1, 2, 0, 0) => Type::Int(IntKind::LongLong, is_signed),
+                    (0, 0, 0, 0, 0, 0, 1, 0) if signed + unsigned == 0 => Type::Float,
+                    (0, 0, 0, 0, 0, 0, 0, 1) if signed + unsigned == 0 => Type::Double(false),
+                    (0, 0, 0, 0, 0, 1, 0, 1) if signed + unsigned == 0 => Type::Double(true),
+                    _ => return err(loc, "invalid combination of type specifiers"),
+                }
+            }
+        };
+        Ok((ty, storage, attrs))
+    }
+
+    /// The type of `__builtin_va_list` on the target.
+    fn va_list_type(&mut self) -> Type {
+        match self.arch {
+            Arch::X86_64 => {
+                // struct { unsigned gp_offset, fp_offset; void *overflow_arg_area, *reg_save_area; }[1]
+                let id = self.va_record(&[("gp_offset", UINT), ("fp_offset", UINT)], 2);
+                Type::Array(Rc::new(Type::Record(id)), Some(1))
+            }
+            Arch::Aarch64 => {
+                // struct { void *__stack, *__gr_top, *__vr_top; int __gr_offs, __vr_offs; }
+                Type::Record(self.va_record(&[("__gr_offs", INT), ("__vr_offs", INT)], 3))
+            }
+            _ => Type::ptr(Type::Void),
+        }
+    }
+
+    /// The record of a `va_list`: `ptrs` pointers and the integers given, in
+    /// the order of the target (x86-64: integers first).
+    fn va_record(&mut self, ints: &[(&str, Type)], ptrs: usize) -> u32 {
+        let name: Rc<str> = "__va_list_tag".into();
+        if let Some(Tag::Record(id)) = self.scopes[0].tags.get(&name) {
+            return *id;
+        }
+        let id = self.types.records.len() as u32;
+        self.types.records.push(Record {
+            tag: Some(name.clone()),
+            union: false,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            complete: false,
+        });
+        let vp = Type::ptr(Type::Void);
+        let ptr_names = ["__stack", "__gr_top", "__vr_top"];
+        let x86_ptrs = ["overflow_arg_area", "reg_save_area"];
+        let mut members = vec![];
+        let ints_first = self.arch == Arch::X86_64;
+        if ints_first {
+            members.extend(ints.iter().map(|(n, t)| (Some(Rc::from(*n)), t.clone(), None, 1)));
+        }
+        for i in 0..ptrs {
+            let n = if ints_first { x86_ptrs[i] } else { ptr_names[i] };
+            members.push((Some(Rc::from(n)), vp.clone(), None, 1));
+        }
+        if !ints_first {
+            members.extend(ints.iter().map(|(n, t)| (Some(Rc::from(*n)), t.clone(), None, 1)));
+        }
+        self.types.layout(id, members, false, 1);
+        self.scopes[0].tags.insert(name, Tag::Record(id));
+        id
+    }
+
+    fn typeof_spec(&mut self) -> Result<Type> {
+        self.expect("(")?;
+        let ty = if self.is_type_start() {
+            self.type_name()?
+        } else {
+            let e = self.expr()?;
+            e.ty
+        };
+        self.expect(")")?;
+        Ok(ty)
+    }
+
+    fn record_spec(&mut self, union: bool) -> Result<Type> {
+        let mut attrs = Attrs::default();
+        while self.is("__attribute__") || self.is("__attribute") {
+            self.attribute(&mut attrs)?;
+        }
+        let tag = if self.is_ident() { Some(self.ident()?) } else { None };
+        if !self.is("{") {
+            let Some((name, loc)) = tag else { return err(self.loc(), "expected '{' or a tag") };
+            if let Some(t) = self.lookup_tag(&name) {
+                // `struct S;` alone declares a new type in an inner scope.
+                let alone = self.is(";") && !self.scopes.last().expect("scope").tags.contains_key(&name);
+                if !alone {
+                    return match t {
+                        Tag::Record(id) if self.types.record(*id).union == union => Ok(Type::Record(*id)),
+                        _ => err(loc, format!("'{name}' is not a {}", if union { "union" } else { "struct" })),
+                    };
+                }
+            }
+            let id = self.new_record(Some(name.clone()), union);
+            self.scopes.last_mut().expect("scope").tags.insert(name, Tag::Record(id));
+            return Ok(Type::Record(id));
+        }
+        // A definition: reuse an incomplete declaration of the same scope.
+        let id = match &tag {
+            Some((name, loc)) => match self.scopes.last().expect("scope").tags.get(name) {
+                Some(Tag::Record(id)) if !self.types.record(*id).complete => {
+                    if self.types.record(*id).union != union {
+                        return err(*loc, format!("'{name}' is not a {}", if union { "union" } else { "struct" }));
+                    }
+                    *id
+                }
+                Some(_) => return err(*loc, format!("redefinition of '{name}'")),
+                None => {
+                    let id = self.new_record(Some(name.clone()), union);
+                    self.scopes.last_mut().expect("scope").tags.insert(name.clone(), Tag::Record(id));
+                    id
+                }
+            },
+            None => self.new_record(None, union),
+        };
+        self.expect("{")?;
+        let mut members = vec![];
+        while !self.eat("}") {
+            if self.is("_Static_assert") {
+                self.static_assert()?;
+                continue;
+            }
+            if self.eat(";") {
+                continue;
+            }
+            let (base, _, mattrs) = self.declspec()?;
+            // An anonymous structure or union.
+            if self.is(";") && matches!(base, Type::Record(_)) {
+                self.pos += 1;
+                members.push((None, base, None, mattrs.align.max(1)));
+                continue;
+            }
+            loop {
+                let (name, ty) = if self.is(":") {
+                    (None, base.clone())
+                } else {
+                    let d = self.declarator(base.clone())?;
+                    (d.name.map(|n| n.0), d.ty)
+                };
+                let width = if self.eat(":") {
+                    let e = self.cond_expr()?;
+                    let Some(w) = consteval::int(&e, &self.types) else {
+                        return err(e.loc, "the width of a bit-field must be an integer constant");
+                    };
+                    if !ty.is_integer() {
+                        return err(e.loc, "a bit-field must have an integer type");
+                    }
+                    if w < 0 || w as u64 > self.size_of(&ty) * 8 {
+                        return err(e.loc, "invalid width of a bit-field");
+                    }
+                    Some(w as u32)
+                } else {
+                    None
+                };
+                let (_, more) = self.decl_suffix()?;
+                if width.is_none() {
+                    if ty.is_func() {
+                        return err(self.loc(), "a member cannot be a function");
+                    }
+                    let flexible = matches!(ty, Type::Array(_, None));
+                    if !flexible && !self.types.is_complete(&ty) {
+                        return err(self.loc(), format!("member of incomplete type '{}'", self.types.name(&ty)));
+                    }
+                }
+                members.push((name, ty, width, mattrs.align.max(more.align).max(1)));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(";")?;
+        }
+        while self.is("__attribute__") || self.is("__attribute") {
+            self.attribute(&mut attrs)?;
+        }
+        self.types.layout(id, members, attrs.packed, attrs.align.max(1));
+        Ok(Type::Record(id))
+    }
+
+    fn new_record(&mut self, tag: Option<Rc<str>>, union: bool) -> u32 {
+        self.types.records.push(Record { tag, union, fields: vec![], size: 0, align: 1, complete: false });
+        self.types.records.len() as u32 - 1
+    }
+
+    fn enum_spec(&mut self) -> Result<Type> {
+        let mut attrs = Attrs::default();
+        while self.is("__attribute__") || self.is("__attribute") {
+            self.attribute(&mut attrs)?;
+        }
+        let tag = if self.is_ident() { Some(self.ident()?) } else { None };
+        if !self.is("{") {
+            let Some((name, loc)) = tag else { return err(self.loc(), "expected '{' or a tag") };
+            return match self.lookup_tag(&name) {
+                Some(Tag::Enum(t)) => Ok(t.clone()),
+                Some(_) => err(loc, format!("'{name}' is not an enum")),
+                // An enum declared before its definition: an int.
+                None => Ok(INT),
+            };
+        }
+        self.expect("{")?;
+        let mut values: Vec<(Rc<str>, i64, Loc)> = vec![];
+        let mut next: i64 = 0;
+        while !self.eat("}") {
+            let (name, loc) = self.ident()?;
+            let (_, _) = self.decl_suffix()?;
+            if self.eat("=") {
+                let e = self.cond_expr()?;
+                let Some(v) = consteval::int(&e, &self.types) else {
+                    return err(e.loc, "the value of an enumerator must be an integer constant");
+                };
+                next = v;
+            }
+            values.push((name.clone(), next, loc));
+            // Visible to the next enumerators already.
+            self.declare(name, Sym::Enum(next, INT));
+            next = next.wrapping_add(1);
+            if !self.eat(",") {
+                self.expect("}")?;
+                break;
+            }
+        }
+        while self.is("__attribute__") || self.is("__attribute") {
+            self.attribute(&mut attrs)?;
+        }
+        // The underlying type: unsigned int without negative values (as
+        // GCC does), else int; long when int is too small.
+        let min = values.iter().map(|v| v.1).min().unwrap_or(0);
+        let max = values.iter().map(|v| v.1).max().unwrap_or(0);
+        let ty = if min >= 0 {
+            if max <= u32::MAX as i64 { UINT } else { ULONG }
+        } else if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
+            INT
+        } else {
+            LONG
+        };
+        for (name, v, _) in values {
+            // The constants themselves are ints when they fit.
+            let cty = if v >= i32::MIN as i64 && v <= i32::MAX as i64 { INT } else { ty.clone() };
+            self.declare(name, Sym::Enum(v, cty));
+        }
+        if let Some((name, _)) = tag {
+            self.scopes.last_mut().expect("scope").tags.insert(name, Tag::Enum(ty.clone()));
+        }
+        Ok(ty)
+    }
+
+    // --- Declarators ---
+
+    fn skip_qualifiers(&mut self) -> Result<()> {
+        loop {
+            if self.is("const") || self.is("volatile") || self.is("restrict") || self.is("_Atomic") {
+                self.pos += 1;
+            } else if self.is("__attribute__") || self.is("__attribute") {
+                let mut a = Attrs::default();
+                self.attribute(&mut a)?;
+            } else {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A declarator, with or without a name (abstract).
+    fn declarator(&mut self, mut ty: Type) -> Result<Declarator> {
+        self.skip_qualifiers()?;
+        while self.eat("*") {
+            ty = Type::ptr(ty);
+            self.skip_qualifiers()?;
+        }
+        if self.is("(") && self.nested_declarator() {
+            // The inside applies to the type built by what follows it.
+            let start = self.pos;
+            self.skip_parens()?;
+            let ty = self.type_suffix(ty)?;
+            let saved_params = std::mem::take(&mut self.last_params);
+            let end = self.pos;
+            self.pos = start + 1;
+            self.last_params = saved_params;
+            let d = self.declarator(ty)?;
+            self.expect(")")?;
+            self.pos = end;
+            return Ok(d);
+        }
+        let name = if self.is_ident() { Some(self.ident()?) } else { None };
+        let ty = self.type_suffix(ty)?;
+        let params = std::mem::take(&mut self.last_params);
+        Ok(Declarator { name, ty, params })
+    }
+
+    /// Whether a `(` opens a nested declarator rather than parameters.
+    fn nested_declarator(&self) -> bool {
+        let Some(t) = self.peek_at(1) else { return false };
+        if t.is("*") || t.is("(") || t.is("[") || t.is("^") {
+            return true;
+        }
+        if t.is("__attribute__") || t.is("__attribute") {
+            return true;
+        }
+        t.kind == Kind::Ident && !KEYWORDS.contains(&&*t.text) && !self.is_typedef_name(t)
+    }
+
+    fn type_suffix(&mut self, ty: Type) -> Result<Type> {
+        if self.is("(") {
+            let loc = self.loc();
+            self.pos += 1;
+            let f = self.params(ty, loc)?;
+            return Ok(f);
+        }
+        if self.eat("[") {
+            let loc = self.loc();
+            loop {
+                if self.eat("static") {
+                    continue;
+                }
+                if self.is("const") || self.is("volatile") || self.is("restrict") {
+                    self.pos += 1;
+                    continue;
+                }
+                break;
+            }
+            let len = if self.eat("]") {
+                None
+            } else if self.is("*") && self.is_at(1, "]") {
+                return err(loc, "variable length arrays are not supported");
+            } else {
+                let e = self.assign_expr()?;
+                self.expect("]")?;
+                match consteval::int(&e, &self.types) {
+                    Some(n) if n >= 0 => Some(n as u64),
+                    Some(_) => return err(e.loc, "the size of an array is negative"),
+                    None => return err(e.loc, "variable length arrays are not supported"),
+                }
+            };
+            let elem = self.type_suffix(ty)?;
+            if elem.is_func() {
+                return err(loc, "an array of functions");
+            }
+            if !self.types.is_complete(&elem) && !elem.is_record() {
+                return err(loc, format!("array of incomplete type '{}'", self.types.name(&elem)));
+            }
+            return Ok(Type::Array(Rc::new(elem), len));
+        }
+        Ok(ty)
+    }
+
+    /// The parameters of a function declarator, after its `(`.
+    fn params(&mut self, ret: Type, loc: Loc) -> Result<Type> {
+        if ret.is_func() || ret.is_array() {
+            return err(loc, "a function cannot return a function or an array");
+        }
+        let mut list = vec![];
+        let mut variadic = false;
+        let prototyped;
+        if self.eat(")") {
+            prototyped = false;
+        } else if self.is("void") && self.is_at(1, ")") {
+            self.pos += 2;
+            prototyped = true;
+        } else if self.is_ident() && !self.is_type_start() {
+            // Identifiers of an old-style definition: their types follow.
+            return err(self.loc(), "old-style (K&R) function definitions are not supported");
+        } else {
+            prototyped = true;
+            self.scopes.push(Scope::default());
+            loop {
+                if self.eat("...") {
+                    variadic = true;
+                    break;
+                }
+                let ploc = self.loc();
+                let (base, _, _) = self.declspec()?;
+                let d = self.declarator(base)?;
+                let ty = match d.ty {
+                    Type::Array(e, _) => Type::Ptr(e),
+                    t @ Type::Func(_) => Type::ptr(t),
+                    t => t,
+                };
+                if ty.is_void() {
+                    return err(ploc, "a parameter cannot be void");
+                }
+                let name = d.name.map(|n| n.0);
+                if let Some(n) = &name {
+                    self.declare(n.clone(), Sym::Local(u32::MAX, ty.clone()));
+                }
+                list.push((name, ty, ploc));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.scopes.pop();
+            self.expect(")")?;
+        }
+        let params: Vec<Type> = list.iter().map(|p| p.1.clone()).collect();
+        self.last_params = list;
+        Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped })))
+    }
+
+    /// A type name, as in casts and `sizeof`.
+    fn type_name(&mut self) -> Result<Type> {
+        let (base, storage, _) = self.declspec()?;
+        if storage != Storage::None {
+            return err(self.loc(), "a storage class in a type name");
+        }
+        let d = self.declarator(base)?;
+        if let Some((n, loc)) = d.name {
+            return err(loc, format!("unexpected name '{n}' in a type name"));
+        }
+        Ok(d.ty)
+    }
+
+    // --- Global variables ---
+
+    fn global_var(
+        &mut self,
+        name: Rc<str>,
+        sym: Rc<str>,
+        ty: Type,
+        storage: Storage,
+        attrs: Attrs,
+        loc: Loc,
+    ) -> Result<()> {
+        if ty.is_void() {
+            return err(loc, format!("variable '{name}' declared void"));
+        }
+        let linkage = if storage == Storage::Static { Linkage::Local } else { Linkage::Export };
+        let has_init = self.is("=");
+        let defines = has_init || storage != Storage::Extern;
+        let index = match self.globals.get(&sym) {
+            Some(g) => {
+                let old = &self.unit.globals[g.index];
+                if !self.types.compatible(&old.ty, &ty) {
+                    return err(loc, format!("conflicting types for '{name}'"));
+                }
+                if let (Type::Array(_, None), Type::Array(_, Some(_))) = (&old.ty, &ty) {
+                    self.unit.globals[g.index].ty = ty.clone();
+                }
+                if storage == Storage::Static {
+                    self.unit.globals[g.index].linkage = Linkage::Local;
+                }
+                g.index
+            }
+            None => {
+                self.unit.globals.push(GlobalVar {
+                    name: sym.clone(),
+                    ty: ty.clone(),
+                    linkage,
+                    align: 1,
+                    init: None,
+                    loc,
+                    readonly: false,
+                });
+                self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: false });
+                self.unit.globals.len() - 1
+            }
+        };
+        let gty = self.unit.globals[index].ty.clone();
+        self.scopes[0].syms.insert(name.clone(), Sym::Global(sym.clone(), gty.clone()));
+        if self.scopes.len() > 1 {
+            self.declare(name.clone(), Sym::Global(sym.clone(), gty.clone()));
+        }
+        let g = &mut self.unit.globals[index];
+        g.align = g.align.max(attrs.align);
+        if defines {
+            self.globals.get_mut(&sym).expect("added").defined = true;
+        }
+        if has_init {
+            self.pos += 1;
+            if self.unit.globals[index].init.is_some() {
+                return err(loc, format!("redefinition of '{name}'"));
+            }
+            let (init, ty) = self.initializer(gty)?;
+            self.check_constant(&init)?;
+            let g = &mut self.unit.globals[index];
+            g.ty = ty.clone();
+            g.init = Some(init);
+            self.scopes[0].syms.insert(name.clone(), Sym::Global(sym.clone(), ty.clone()));
+            if self.scopes.len() > 1 {
+                self.declare(name, Sym::Global(sym, ty));
+            }
+        } else if defines && !self.types.is_complete(&gty) && !gty.is_array() {
+            return err(loc, format!("'{name}' has an incomplete type"));
+        }
+        Ok(())
+    }
+
+    /// Checks that an initializer of static storage is constant.
+    fn check_constant(&self, init: &Init) -> Result<()> {
+        for item in &init.items {
+            match &item.kind {
+                InitKind::Scalar(e, _) => {
+                    if consteval::eval(e, &self.types).is_none() {
+                        return err(e.loc, "the initializer of an object with static storage is not constant");
+                    }
+                }
+                InitKind::Copy(e) => {
+                    return err(e.loc, "the initializer of an object with static storage is not constant");
+                }
+                InitKind::Bytes(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    // --- Functions ---
+
+    fn function_def(
+        &mut self,
+        name: Rc<str>,
+        sym: Rc<str>,
+        f: Rc<FuncType>,
+        params: Vec<(Option<Rc<str>>, Type, Loc)>,
+        storage: Storage,
+        loc: Loc,
+    ) -> Result<()> {
+        if self.unit.functions.iter().any(|d| d.name == sym) {
+            return err(loc, format!("redefinition of '{name}'"));
+        }
+        let static_ = storage == Storage::Static || self.is_static_function(&sym);
+        let ty = self.unit.func_types.get(&sym).cloned().unwrap_or(f.clone());
+        // The definition decides the parameters.
+        let ty = if f.prototyped { f.clone() } else { ty };
+        self.unit.func_types.insert(sym.clone(), ty.clone());
+        self.scopes[0].syms.insert(name.clone(), Sym::Global(sym.clone(), Type::Func(ty.clone())));
+        if !self.types.is_complete(&f.ret) && !f.ret.is_void() {
+            return err(loc, format!("'{name}' returns an incomplete type"));
+        }
+        self.fctx = Some(FnCtx {
+            name: name.clone(),
+            ret: f.ret.clone(),
+            locals: vec![],
+            variadic: f.variadic,
+            switches: vec![],
+            breakable: 0,
+            loops: 0,
+            labels: HashSet::new(),
+            gotos: vec![],
+        });
+        self.scopes.push(Scope::default());
+        let mut ids = vec![];
+        for (pname, pty, ploc) in params {
+            if !self.types.is_complete(&pty) {
+                return err(ploc, format!("parameter of incomplete type '{}'", self.types.name(&pty)));
+            }
+            let pname = pname.unwrap_or_else(|| "".into());
+            let id = self.add_local(pname.clone(), pty.clone(), 1);
+            if !pname.is_empty() {
+                self.declare(pname, Sym::Local(id, pty));
+            }
+            ids.push(id);
+        }
+        let body = self.compound_stmt()?;
+        self.scopes.pop();
+        let ctx = self.fctx.take().expect("in a function");
+        for (label, gloc) in &ctx.gotos {
+            if !ctx.labels.contains(label) {
+                return err(*gloc, format!("use of undeclared label '{label}'"));
+            }
+        }
+        let linkage = if static_ { Linkage::Local } else { Linkage::Export };
+        self.unit.functions.push(FuncDef { name: sym, ty, linkage, params: ids, locals: ctx.locals, body, loc });
+        Ok(())
+    }
+
+    fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64) -> u32 {
+        let ctx = self.fctx.as_mut().expect("in a function");
+        ctx.locals.push(Local { name, ty, align });
+        ctx.locals.len() as u32 - 1
+    }
+
+    fn fctx(&mut self) -> &mut FnCtx {
+        self.fctx.as_mut().expect("in a function")
+    }
+
+    // --- Statements ---
+
+    fn compound_stmt(&mut self) -> Result<Stmt> {
+        self.expect("{")?;
+        self.scopes.push(Scope::default());
+        let mut stmts = vec![];
+        while !self.eat("}") {
+            if self.at_end() {
+                self.scopes.pop();
+                return err(self.loc(), "expected '}' at the end of the file");
+            }
+            stmts.push(self.block_item()?);
+        }
+        self.scopes.pop();
+        Ok(Stmt::Block(stmts))
+    }
+
+    fn block_item(&mut self) -> Result<Stmt> {
+        if self.is("_Static_assert") {
+            self.static_assert()?;
+            return Ok(Stmt::Empty);
+        }
+        // A label is not a declaration even if it names a type.
+        if self.is_type_start() && !self.is_at(1, ":") {
+            return self.local_decl();
+        }
+        self.stmt()
+    }
+
+    fn local_decl(&mut self) -> Result<Stmt> {
+        let (base, storage, attrs) = self.declspec()?;
+        let mut items = vec![];
+        if self.eat(";") {
+            return Ok(Stmt::Empty);
+        }
+        loop {
+            let d = self.declarator(base.clone())?;
+            let (asm_name, more) = self.decl_suffix()?;
+            let align = attrs.align.max(more.align);
+            let Some((name, loc)) = d.name else { return err(self.loc(), "expected the name of a declaration") };
+            if storage == Storage::Typedef {
+                self.declare(name, Sym::Typedef(d.ty));
+            } else if let Type::Func(f) = &d.ty {
+                let sym = asm_name.unwrap_or(name.clone());
+                self.declare_function(&name, &sym, f.clone(), loc)?;
+            } else if storage == Storage::Extern {
+                let sym = asm_name.unwrap_or(name.clone());
+                self.global_var(name, sym, d.ty, storage, Attrs { align, packed: false, inline: false }, loc)?;
+            } else if storage == Storage::Static {
+                // A static local: a global of its own name.
+                let fname = self.fctx().name.clone();
+                let sym = self.fresh(&format!("{fname}.{name}"));
+                if d.ty.is_void() {
+                    return err(loc, format!("variable '{name}' declared void"));
+                }
+                self.unit.globals.push(GlobalVar {
+                    name: sym.clone(),
+                    ty: d.ty.clone(),
+                    linkage: Linkage::Local,
+                    align: align.max(1),
+                    init: None,
+                    loc,
+                    readonly: false,
+                });
+                let index = self.unit.globals.len() - 1;
+                self.globals.insert(sym.clone(), GlobalState { index, defined: true });
+                self.declare(name.clone(), Sym::Global(sym.clone(), d.ty.clone()));
+                if self.eat("=") {
+                    let (init, ty) = self.initializer(d.ty)?;
+                    self.check_constant(&init)?;
+                    self.unit.globals[index].ty = ty.clone();
+                    self.unit.globals[index].init = Some(init);
+                    self.declare(name, Sym::Global(sym, ty));
+                } else if !self.types.is_complete(&d.ty) {
+                    return err(loc, format!("'{name}' has an incomplete type"));
+                }
+            } else {
+                if d.ty.is_void() {
+                    return err(loc, format!("variable '{name}' declared void"));
+                }
+                let id = self.add_local(name.clone(), d.ty.clone(), align.max(1));
+                self.declare(name.clone(), Sym::Local(id, d.ty.clone()));
+                let init = if self.eat("=") {
+                    let (init, ty) = self.initializer(d.ty.clone())?;
+                    self.fctx().locals[id as usize].ty = ty.clone();
+                    self.declare(name, Sym::Local(id, ty));
+                    Some(init)
+                } else {
+                    None
+                };
+                let ty = &self.fctx().locals[id as usize].ty.clone();
+                if !self.types.is_complete(ty) {
+                    return err(loc, format!("variable has incomplete type '{}'", self.types.name(ty)));
+                }
+                items.push((id, init));
+            }
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(";")?;
+        Ok(Stmt::Decl(items))
+    }
+
+    fn stmt(&mut self) -> Result<Stmt> {
+        let loc = self.loc();
+        if self.at_end() {
+            return err(loc, "expected a statement at the end of the file");
+        }
+        if self.is("{") {
+            return self.compound_stmt();
+        }
+        if self.eat(";") {
+            return Ok(Stmt::Empty);
+        }
+        if self.is_ident() && self.is_at(1, ":") {
+            let (name, loc) = self.ident()?;
+            self.pos += 1;
+            let mut a = Attrs::default();
+            while self.is("__attribute__") {
+                self.attribute(&mut a)?;
+            }
+            if !self.fctx().labels.insert(name.clone()) {
+                return err(loc, format!("redefinition of label '{name}'"));
+            }
+            let s = if self.is("}") { Stmt::Empty } else { self.stmt()? };
+            return Ok(Stmt::Label(name, Box::new(s), loc));
+        }
+        let word = self.peek().text.clone();
+        if self.peek().kind != Kind::Ident {
+            let e = self.expr()?;
+            self.expect(";")?;
+            return Ok(Stmt::Expr(e));
+        }
+        match &*word {
+            "if" => {
+                self.pos += 1;
+                self.expect("(")?;
+                let c = self.cond_value()?;
+                self.expect(")")?;
+                let then = self.stmt()?;
+                let other = if self.eat("else") { Some(Box::new(self.stmt()?)) } else { None };
+                Ok(Stmt::If(c, Box::new(then), other))
+            }
+            "while" => {
+                self.pos += 1;
+                self.expect("(")?;
+                let c = self.cond_value()?;
+                self.expect(")")?;
+                let body = self.loop_body()?;
+                Ok(Stmt::While(c, Box::new(body)))
+            }
+            "do" => {
+                self.pos += 1;
+                let body = self.loop_body()?;
+                self.expect("while")?;
+                self.expect("(")?;
+                let c = self.cond_value()?;
+                self.expect(")")?;
+                self.expect(";")?;
+                Ok(Stmt::DoWhile(Box::new(body), c))
+            }
+            "for" => {
+                self.pos += 1;
+                self.expect("(")?;
+                self.scopes.push(Scope::default());
+                let init = if self.eat(";") {
+                    None
+                } else if self.is_type_start() {
+                    Some(Box::new(self.local_decl()?))
+                } else {
+                    let e = self.expr()?;
+                    self.expect(";")?;
+                    Some(Box::new(Stmt::Expr(e)))
+                };
+                let cond = if self.is(";") { None } else { Some(self.cond_value()?) };
+                self.expect(";")?;
+                let step = if self.is(")") { None } else { Some(self.expr()?) };
+                self.expect(")")?;
+                let body = self.loop_body()?;
+                self.scopes.pop();
+                Ok(Stmt::For(init, cond, step, Box::new(body)))
+            }
+            "switch" => {
+                self.pos += 1;
+                self.expect("(")?;
+                let e = self.expr()?;
+                let e = self.rvalue(e);
+                if !e.ty.is_integer() {
+                    return err(e.loc, "the expression of a switch must have an integer type");
+                }
+                let ty = promote(&e.ty);
+                let e = self.cast(e, &ty);
+                self.expect(")")?;
+                self.fctx().switches.push(SwitchCtx { cases: vec![], default: false, ty });
+                self.fctx().breakable += 1;
+                let body = self.stmt();
+                self.fctx().breakable -= 1;
+                let sw = self.fctx().switches.pop().expect("pushed");
+                Ok(Stmt::Switch(e, Box::new(body?), sw.cases, sw.default))
+            }
+            "case" => {
+                self.pos += 1;
+                let lo = self.case_value()?;
+                let hi = if self.eat("...") { self.case_value()? } else { lo };
+                self.expect(":")?;
+                let Some(sw) = self.fctx().switches.last_mut() else { return err(loc, "'case' outside a switch") };
+                let ty = sw.ty.clone();
+                let (lo, hi) = (
+                    consteval::normalize(lo as u64, &ty, &self.types),
+                    consteval::normalize(hi as u64, &ty, &self.types),
+                );
+                let sw = self.fctx().switches.last_mut().expect("checked");
+                if sw.cases.iter().any(|&(a, b)| lo as i64 <= b as i64 && a as i64 <= hi as i64) {
+                    return err(loc, "duplicate case value");
+                }
+                sw.cases.push((lo, hi));
+                let n = sw.cases.len() - 1;
+                let s = if self.is("}") { Stmt::Empty } else { self.stmt()? };
+                Ok(Stmt::Case(n, Box::new(s)))
+            }
+            "default" => {
+                self.pos += 1;
+                self.expect(":")?;
+                let Some(sw) = self.fctx().switches.last_mut() else {
+                    return err(loc, "'default' outside a switch");
+                };
+                if std::mem::replace(&mut sw.default, true) {
+                    return err(loc, "multiple default labels in one switch");
+                }
+                let s = if self.is("}") { Stmt::Empty } else { self.stmt()? };
+                Ok(Stmt::Default(Box::new(s)))
+            }
+            "break" => {
+                self.pos += 1;
+                self.expect(";")?;
+                if self.fctx().breakable == 0 {
+                    return err(loc, "'break' outside a loop or a switch");
+                }
+                Ok(Stmt::Break)
+            }
+            "continue" => {
+                self.pos += 1;
+                self.expect(";")?;
+                if self.fctx().loops == 0 {
+                    return err(loc, "'continue' outside a loop");
+                }
+                Ok(Stmt::Continue)
+            }
+            "goto" => {
+                self.pos += 1;
+                if self.is("*") {
+                    return err(loc, "computed goto is not supported");
+                }
+                let (name, nloc) = self.ident()?;
+                self.expect(";")?;
+                self.fctx().gotos.push((name.clone(), nloc));
+                Ok(Stmt::Goto(name, nloc))
+            }
+            "return" => {
+                self.pos += 1;
+                let ret = self.fctx().ret.clone();
+                if self.eat(";") {
+                    if !ret.is_void() && self.fctx().name.as_ref() != "main" {
+                        // Allowed by C for a caller that ignores the value.
+                    }
+                    return Ok(Stmt::Return(None, loc));
+                }
+                let e = self.expr()?;
+                self.expect(";")?;
+                if ret.is_void() {
+                    // `return f();` in a void function, with f void.
+                    if e.ty.is_void() {
+                        return Ok(Stmt::Block(vec![Stmt::Expr(e), Stmt::Return(None, loc)]));
+                    }
+                    return err(e.loc, "a void function returns a value");
+                }
+                let e = self.assign_conv(e, &ret, "return")?;
+                Ok(Stmt::Return(Some(e), loc))
+            }
+            "asm" | "__asm__" | "__asm" => err(loc, "inline assembly is not supported"),
+            _ => {
+                let e = self.expr()?;
+                self.expect(";")?;
+                Ok(Stmt::Expr(e))
+            }
+        }
+    }
+
+    fn case_value(&mut self) -> Result<i64> {
+        let e = self.cond_expr()?;
+        match consteval::int(&e, &self.types) {
+            Some(v) => Ok(v),
+            None => err(e.loc, "a case label must be an integer constant"),
+        }
+    }
+
+    fn loop_body(&mut self) -> Result<Stmt> {
+        self.fctx().breakable += 1;
+        self.fctx().loops += 1;
+        let s = self.stmt();
+        self.fctx().breakable -= 1;
+        self.fctx().loops -= 1;
+        s
+    }
+
+    /// A controlling expression: a scalar.
+    fn cond_value(&mut self) -> Result<Expr> {
+        let e = self.expr()?;
+        let e = self.rvalue(e);
+        if !e.ty.is_scalar() {
+            return err(e.loc, format!("a condition of type '{}', not a scalar", self.types.name(&e.ty)));
+        }
+        Ok(e)
+    }
+
+    // --- Initializers ---
+
+    /// An initializer for an object of type `ty`: its parts, and the type
+    /// completed (the length of an array of unknown size).
+    fn initializer(&mut self, ty: Type) -> Result<(Init, Type)> {
+        let mut items = vec![];
+        let ty = match &ty {
+            Type::Array(elem, None) => {
+                let n = if self.is("{") {
+                    self.pos += 1;
+                    self.init_array(elem, None, 0, &mut items, true)?
+                } else if self.peek().kind == Kind::Str && is_char_like(elem, &self.types) {
+                    self.init_string(elem, None, 0, &mut items)?
+                } else {
+                    return err(self.loc(), "an array needs a braced initializer");
+                };
+                Type::Array(elem.clone(), Some(n))
+            }
+            _ => {
+                self.init_elem(&ty, 0, &mut items, true)?;
+                ty
+            }
+        };
+        Ok((Init { items }, ty))
+    }
+
+    /// One element: braced, a string for a character array, an expression,
+    /// or (when `top` is false) the start of an aggregate whose braces are
+    /// left out.
+    fn init_elem(&mut self, ty: &Type, off: u64, out: &mut Vec<InitItem>, top: bool) -> Result<()> {
+        if self.is("{") {
+            self.pos += 1;
+            return self.init_braced(ty, off, out);
+        }
+        match ty {
+            Type::Array(elem, n) => {
+                if self.peek().kind == Kind::Str && is_char_like(elem, &self.types) {
+                    self.init_string(elem, *n, off, out)?;
+                    return Ok(());
+                }
+                if top {
+                    return err(self.loc(), "an array needs a braced initializer");
+                }
+                self.init_array(elem, *n, off, out, false)?;
+                Ok(())
+            }
+            Type::Record(id) => {
+                // A structure expression, or members with braces left out.
+                let start = self.pos;
+                let e = self.assign_expr()?;
+                if let Type::Record(eid) = e.ty
+                    && eid == *id
+                {
+                    out.push(InitItem { offset: off, kind: InitKind::Copy(e) });
+                    return Ok(());
+                }
+                if top {
+                    return err(e.loc, format!("cannot initialize '{}' with this expression", self.types.name(ty)));
+                }
+                self.pos = start;
+                self.init_record(*id, off, out, false)
+            }
+            _ => {
+                let loc = self.loc();
+                let e = self.assign_expr()?;
+                let e = self.assign_conv(e, ty, "initialization")?;
+                let _ = loc;
+                out.push(InitItem { offset: off, kind: InitKind::Scalar(e, None) });
+                Ok(())
+            }
+        }
+    }
+
+    /// After `{`: the members or elements, up to the `}`.
+    fn init_braced(&mut self, ty: &Type, off: u64, out: &mut Vec<InitItem>) -> Result<()> {
+        match ty {
+            Type::Array(elem, n) => {
+                if self.peek().kind == Kind::Str && is_char_like(elem, &self.types) {
+                    self.init_string(elem, *n, off, out)?;
+                    self.eat(",");
+                    self.expect("}")?;
+                    return Ok(());
+                }
+                self.init_array(elem, *n, off, out, true)?;
+                Ok(())
+            }
+            Type::Record(id) => self.init_record(*id, off, out, true),
+            _ => {
+                if self.eat("}") {
+                    // `= {}`: zero.
+                    out.push(InitItem { offset: off, kind: InitKind::Scalar(self.zero_of(ty), None) });
+                    return Ok(());
+                }
+                self.init_elem(ty, off, out, false)?;
+                // Extra elements of a scalar are ignored.
+                while self.eat(",") {
+                    if self.is("}") {
+                        break;
+                    }
+                    let mut ignore = vec![];
+                    self.init_elem(ty, off, &mut ignore, false)?;
+                }
+                self.expect("}")?;
+                Ok(())
+            }
+        }
+    }
+
+    fn zero_of(&self, ty: &Type) -> Expr {
+        let loc = self.loc();
+        if ty.is_float() { Expr::new(ExprKind::Float(0.0), ty.clone(), loc) } else { Expr::int(0, ty.clone(), loc) }
+    }
+
+    /// The elements of an array; gives the length it needs.
+    fn init_array(
+        &mut self,
+        elem: &Type,
+        len: Option<u64>,
+        off: u64,
+        out: &mut Vec<InitItem>,
+        braced: bool,
+    ) -> Result<u64> {
+        let esize = self.size_of(elem);
+        let mut i: u64 = 0;
+        let mut max: u64 = 0;
+        let mut first = true;
+        loop {
+            if braced {
+                if self.eat("}") {
+                    break;
+                }
+                if !first {
+                    self.expect(",")?;
+                    if self.eat("}") {
+                        break;
+                    }
+                }
+            } else {
+                if len.is_some_and(|n| i >= n) {
+                    break;
+                }
+                if !first {
+                    if !(self.is(",") && !self.is_at(1, "}") && !self.is_at(1, ".") && !self.is_at(1, "[")) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+            }
+            first = false;
+            if braced && self.is("[") {
+                let loc = self.loc();
+                self.pos += 1;
+                let lo = self.case_value()?;
+                let hi = if self.eat("...") { self.case_value()? } else { lo };
+                self.expect("]")?;
+                if lo < 0 || hi < lo || len.is_some_and(|n| hi as u64 >= n) {
+                    return err(loc, "array index in initializer out of bounds");
+                }
+                for k in lo..=hi {
+                    let save = self.pos;
+                    self.designated(elem, off + k as u64 * esize, out)?;
+                    if k < hi {
+                        self.pos = save;
+                    }
+                }
+                i = hi as u64 + 1;
+                max = max.max(i);
+                continue;
+            }
+            if len.is_some_and(|n| i >= n) {
+                if braced {
+                    // Excess elements: parsed and dropped.
+                    let mut ignore = vec![];
+                    self.init_elem(elem, 0, &mut ignore, false)?;
+                    continue;
+                }
+                break;
+            }
+            self.init_elem(elem, off + i * esize, out, false)?;
+            i += 1;
+            max = max.max(i);
+        }
+        Ok(max)
+    }
+
+    /// What follows a designator: more designators, then `=` and the value.
+    fn designated(&mut self, ty: &Type, off: u64, out: &mut Vec<InitItem>) -> Result<()> {
+        if self.is("[") {
+            let Type::Array(elem, n) = ty else { return err(self.loc(), "array designator for a non-array") };
+            let loc = self.loc();
+            self.pos += 1;
+            let k = self.case_value()?;
+            self.expect("]")?;
+            if k < 0 || n.is_some_and(|n| k as u64 >= n) {
+                return err(loc, "array index in initializer out of bounds");
+            }
+            let esize = self.size_of(elem);
+            return self.designated(elem, off + k as u64 * esize, out);
+        }
+        if self.is(".") {
+            let Type::Record(id) = ty else { return err(self.loc(), "field designator for a non-structure") };
+            self.pos += 1;
+            let (name, loc) = self.ident()?;
+            let Some(path) = self.types.find_field(*id, &name) else {
+                return err(loc, format!("no member named '{name}' in '{}'", self.types.name(ty)));
+            };
+            let mut o = off;
+            for f in &path[..path.len() - 1] {
+                o += f.offset;
+            }
+            let f = path.last().expect("found");
+            if let Some(bits) = f.bits {
+                self.eat("=");
+                let e = self.assign_expr()?;
+                let e = self.assign_conv(e, &f.ty, "initialization")?;
+                out.push(InitItem { offset: o + f.offset, kind: InitKind::Scalar(e, Some(bits)) });
+                return Ok(());
+            }
+            return self.designated(&f.ty.clone(), o + f.offset, out);
+        }
+        self.eat("=");
+        self.init_elem(ty, off, out, false)
+    }
+
+    fn init_record(&mut self, id: u32, off: u64, out: &mut Vec<InitItem>, braced: bool) -> Result<()> {
+        let rec = self.types.record(id).clone();
+        let fields: Vec<&Field> = rec.fields.iter().filter(|f| f.name.is_some() || f.bits.is_none()).collect();
+        let mut i = 0;
+        let mut first = true;
+        loop {
+            if braced {
+                if self.eat("}") {
+                    break;
+                }
+                if !first {
+                    self.expect(",")?;
+                    if self.eat("}") {
+                        break;
+                    }
+                }
+            } else {
+                if i >= fields.len() || (rec.union && !first) {
+                    break;
+                }
+                if !first {
+                    if !(self.is(",") && !self.is_at(1, "}") && !self.is_at(1, ".") && !self.is_at(1, "[")) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+            }
+            first = false;
+            if braced && self.is(".") {
+                let save = self.pos;
+                self.pos += 1;
+                let (name, loc) = self.ident()?;
+                self.pos = save;
+                // The member that follows is the one after the designated.
+                let top = rec.fields.iter().position(|f| f.name.as_deref() == Some(&*name)).or_else(|| {
+                    rec.fields.iter().position(|f| {
+                        f.name.is_none()
+                            && matches!(f.ty, Type::Record(inner) if self.types.find_field(inner, &name).is_some())
+                    })
+                });
+                let Some(top) = top else {
+                    return err(loc, format!("no member named '{name}' in '{}'", self.types.name(&Type::Record(id))));
+                };
+                self.designated(&Type::Record(id), off, out)?;
+                i = fields.iter().position(|f| std::ptr::eq(*f, &rec.fields[top])).map_or(fields.len(), |p| p + 1);
+                continue;
+            }
+            if i >= fields.len() || (rec.union && i > 0) {
+                if braced {
+                    let mut ignore = vec![];
+                    self.init_elem(&INT, 0, &mut ignore, false)?;
+                    continue;
+                }
+                break;
+            }
+            let f = fields[i];
+            match f.bits {
+                Some(bits) => {
+                    let e = if self.is("{") {
+                        self.pos += 1;
+                        let e = self.assign_expr()?;
+                        self.eat(",");
+                        self.expect("}")?;
+                        e
+                    } else {
+                        self.assign_expr()?
+                    };
+                    let e = self.assign_conv(e, &f.ty, "initialization")?;
+                    out.push(InitItem { offset: off + f.offset, kind: InitKind::Scalar(e, Some(bits)) });
+                }
+                None => self.init_elem(&f.ty, off + f.offset, out, false)?,
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// A string literal into a character array; gives the length it needs.
+    fn init_string(&mut self, elem: &Type, len: Option<u64>, off: u64, out: &mut Vec<InitItem>) -> Result<u64> {
+        let loc = self.loc();
+        let (mut bytes, esize) = self.string_literal()?;
+        let want = self.size_of(elem) as u32;
+        if esize != want {
+            return err(loc, "the string literal does not match the type of the array");
+        }
+        let n = (bytes.len() as u64) / esize as u64;
+        let len = match len {
+            Some(l) => {
+                // The terminator may not fit, as C allows.
+                bytes.truncate((l * esize as u64) as usize);
+                l
+            }
+            None => n,
+        };
+        out.push(InitItem { offset: off, kind: InitKind::Bytes(bytes) });
+        Ok(len)
+    }
+}
+
+/// Whether an array of this element type may be initialized by a string.
+fn is_char_like(elem: &Type, types: &Types) -> bool {
+    matches!(elem, Type::Int(IntKind::Char, _)) || (elem.is_integer() && matches!(types.size(elem), 2 | 4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lex::tokenize;
+
+    fn parse_src(src: &str) -> std::result::Result<Unit, String> {
+        parse(tokenize(src, 0), Arch::X86_64).map_err(|e| e[0].message.clone())
+    }
+
+    fn global<'a>(u: &'a Unit, name: &str) -> &'a GlobalVar {
+        u.globals.iter().find(|g| &*g.name == name).unwrap()
+    }
+
+    #[test]
+    fn declarators() {
+        let u = parse_src("int *a[3]; int (*b)[3]; int (*f(int))(char); char **(*g)(void); int x, *y;").unwrap();
+        let t = &u.types;
+        assert_eq!(t.name(&global(&u, "a").ty), "int *[3]");
+        assert_eq!(t.name(&global(&u, "b").ty), "int[3] *");
+        assert_eq!(t.name(&Type::Func(u.func_types["f"].clone())), "int (*)(char) (int)");
+        assert_eq!(t.name(&global(&u, "g").ty), "char * * (*)(void)");
+        assert_eq!(t.name(&global(&u, "y").ty), "int *");
+    }
+
+    #[test]
+    fn struct_and_typedef() {
+        let u = parse_src(
+            "typedef struct node { int v; struct node *next; } node; node n; \
+             struct s { char c; union { int i; float f; }; } s; unsigned long z = sizeof(struct s);",
+        )
+        .unwrap();
+        let Type::Record(id) = global(&u, "n").ty else { panic!() };
+        assert_eq!(u.types.record(id).size, 16);
+        assert!(
+            u.types
+                .find_field(
+                    match global(&u, "s").ty {
+                        Type::Record(i) => i,
+                        _ => panic!(),
+                    },
+                    "f"
+                )
+                .is_some()
+        );
+        let z = global(&u, "z");
+        let InitKind::Scalar(e, _) = &z.init.as_ref().unwrap().items[0].kind else { panic!() };
+        assert_eq!(consteval::int(e, &u.types), Some(8));
+    }
+
+    #[test]
+    fn initializers() {
+        let u = parse_src(
+            "int a[] = {1, 2, [5] = 9, 10}; char s[] = \"hi\"; struct p { int x, y; } ps[] = { 1, 2, {3, 4}, [2].y = 5 };\
+             int m[2][3] = {1, 2, 3, 4};",
+        )
+        .unwrap();
+        assert_eq!(global(&u, "a").ty, Type::Array(Rc::new(INT), Some(7)));
+        assert_eq!(global(&u, "s").ty, Type::Array(Rc::new(Type::char_type(true)), Some(3)));
+        let ps = global(&u, "ps");
+        assert_eq!(u.types.size(&ps.ty), 24);
+        let offs: Vec<u64> = ps.init.as_ref().unwrap().items.iter().map(|i| i.offset).collect();
+        assert_eq!(offs, [0, 4, 8, 12, 20]);
+        let m: Vec<u64> = global(&u, "m").init.as_ref().unwrap().items.iter().map(|i| i.offset).collect();
+        assert_eq!(m, [0, 4, 8, 12]);
+    }
+
+    #[test]
+    fn enums_and_constants() {
+        let u =
+            parse_src("enum e { A, B = 5, C }; int x = C; int y = (A + B) * 2 << 1; _Static_assert(C == 6, \"c\");")
+                .unwrap();
+        let v = |n: &str| match &global(&u, n).init.as_ref().unwrap().items[0].kind {
+            InitKind::Scalar(e, _) => consteval::int(e, &u.types).unwrap(),
+            _ => panic!(),
+        };
+        assert_eq!((v("x"), v("y")), (6, 20));
+        assert!(parse_src("_Static_assert(1 == 2, \"no\");").unwrap_err().contains("static assertion failed: no"));
+    }
+
+    #[test]
+    fn type_errors() {
+        assert!(parse_src("int f(void) { return x; }").unwrap_err().contains("undeclared"));
+        assert!(parse_src("struct s { int a; }; int f(struct s v) { return v + 1; }").unwrap_err().contains("invalid"));
+        assert!(parse_src("int f(void) { int a; a.b = 1; }").unwrap_err().contains("structure"));
+        assert!(parse_src("int f(int); int g(void) { return f(1, 2); }").unwrap_err().contains("arguments"));
+        assert!(parse_src("void f(void) { break; }").unwrap_err().contains("break"));
+        assert!(parse_src("int x; int x = 1; int x = 2;").unwrap_err().contains("redefinition"));
+    }
+
+    #[test]
+    fn inline_definitions() {
+        let linkage = |u: &Unit, name: &str| u.functions.iter().find(|f| &*f.name == name).unwrap().linkage;
+        let u = parse_src("inline int sq(int x) { return x * x; } int g(void) { return sq(2); }").unwrap();
+        assert_eq!(linkage(&u, "sq"), Linkage::Local);
+        assert_eq!(linkage(&u, "g"), Linkage::Export);
+        let u = parse_src("int sq(int); inline int sq(int x) { return x * x; }").unwrap();
+        assert_eq!(linkage(&u, "sq"), Linkage::Export);
+        let u = parse_src("extern inline int sq(int x) { return x * x; }").unwrap();
+        assert_eq!(linkage(&u, "sq"), Linkage::Export);
+    }
+}

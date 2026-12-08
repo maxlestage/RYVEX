@@ -1,0 +1,1217 @@
+//! Expressions: parsed by precedence and checked as they are built, with the
+//! conversions of C made explicit.
+
+use super::*;
+
+fn mk(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
+    Expr::new(kind, ty, loc)
+}
+
+fn bx(e: Expr) -> Box<Expr> {
+    Box::new(e)
+}
+
+/// The precedence of a binary operator, and the operator.
+fn binary_op(t: &Token) -> Option<(u8, &'static str)> {
+    if t.kind != Kind::Punct {
+        return None;
+    }
+    Some(match &*t.text {
+        "||" => (1, "||"),
+        "&&" => (2, "&&"),
+        "|" => (3, "|"),
+        "^" => (4, "^"),
+        "&" => (5, "&"),
+        "==" => (6, "=="),
+        "!=" => (6, "!="),
+        "<" => (7, "<"),
+        ">" => (7, ">"),
+        "<=" => (7, "<="),
+        ">=" => (7, ">="),
+        "<<" => (8, "<<"),
+        ">>" => (8, ">>"),
+        "+" => (9, "+"),
+        "-" => (9, "-"),
+        "*" => (10, "*"),
+        "/" => (10, "/"),
+        "%" => (10, "%"),
+        _ => return None,
+    })
+}
+
+fn arith_op(op: &str) -> Option<BinOp> {
+    Some(match op {
+        "+" => BinOp::Add,
+        "-" => BinOp::Sub,
+        "*" => BinOp::Mul,
+        "/" => BinOp::Div,
+        "%" => BinOp::Rem,
+        "<<" => BinOp::Shl,
+        ">>" => BinOp::Shr,
+        "&" => BinOp::And,
+        "|" => BinOp::Or,
+        "^" => BinOp::Xor,
+        "==" => BinOp::Eq,
+        "!=" => BinOp::Ne,
+        "<" => BinOp::Lt,
+        "<=" => BinOp::Le,
+        ">" => BinOp::Gt,
+        ">=" => BinOp::Ge,
+        _ => return None,
+    })
+}
+
+/// Decodes the inside of a wide literal into code units.
+fn unescape_wide(s: &str, elem: u32) -> Vec<u32> {
+    let mut out = vec![];
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let c = b[i + 1];
+            i += 2;
+            let v = match c {
+                b'x' => {
+                    let mut v = 0u32;
+                    while i < b.len() && b[i].is_ascii_hexdigit() {
+                        v = v.wrapping_mul(16) + (b[i] as char).to_digit(16).expect("hex");
+                        i += 1;
+                    }
+                    v
+                }
+                b'0'..=b'7' => {
+                    let mut v = (c - b'0') as u32;
+                    let mut n = 1;
+                    while n < 3 && i < b.len() && (b'0'..=b'7').contains(&b[i]) {
+                        v = v * 8 + (b[i] - b'0') as u32;
+                        i += 1;
+                        n += 1;
+                    }
+                    v
+                }
+                b'u' | b'U' => {
+                    let n = if c == b'u' { 4 } else { 8 };
+                    let mut v = 0u32;
+                    for _ in 0..n {
+                        if i < b.len() && b[i].is_ascii_hexdigit() {
+                            v = v * 16 + (b[i] as char).to_digit(16).expect("hex");
+                            i += 1;
+                        }
+                    }
+                    v
+                }
+                _ => crate::pp::unescape(&[b'\\', c])[0] as u32,
+            };
+            push_unit(&mut out, v, elem);
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("char");
+        i += ch.len_utf8();
+        push_unit(&mut out, ch as u32, elem);
+    }
+    out
+}
+
+fn push_unit(out: &mut Vec<u32>, v: u32, elem: u32) {
+    if elem == 2 && v > 0xffff {
+        let v = v - 0x10000;
+        out.push(0xd800 + (v >> 10));
+        out.push(0xdc00 + (v & 0x3ff));
+    } else {
+        out.push(v);
+    }
+}
+
+impl Parser {
+    // --- Conversions ---
+
+    /// An expression used for its value: arrays and functions decay to
+    /// pointers.
+    pub(super) fn rvalue(&self, e: Expr) -> Expr {
+        match &e.ty {
+            Type::Array(..) | Type::Func(_) => {
+                let ty = e.ty.decay();
+                let loc = e.loc;
+                mk(ExprKind::Decay(bx(e)), ty, loc)
+            }
+            _ => e,
+        }
+    }
+
+    /// Converts a value to a type, folding constants.
+    pub(super) fn cast(&self, e: Expr, to: &Type) -> Expr {
+        if &e.ty == to {
+            return e;
+        }
+        if let ExprKind::Int(v) = e.kind
+            && (to.is_integer() || to.is_pointer())
+        {
+            let v = if e.ty.is_integer() || e.ty.is_pointer() {
+                consteval::normalize(v, to, &self.types)
+            } else {
+                return mk(ExprKind::Cast(bx(e.clone())), to.clone(), e.loc);
+            };
+            return Expr::int(v, to.clone(), e.loc);
+        }
+        let loc = e.loc;
+        mk(ExprKind::Cast(bx(e)), to.clone(), loc)
+    }
+
+    /// The conversion of an assignment (and of arguments, returns and
+    /// initializers).
+    pub(super) fn assign_conv(&self, e: Expr, to: &Type, what: &str) -> Result<Expr> {
+        let e = self.rvalue(e);
+        let bad = || {
+            err(
+                e.loc,
+                format!("incompatible types in {what}: '{}' to '{}'", self.types.name(&e.ty), self.types.name(to)),
+            )
+        };
+        match to {
+            Type::Record(id) => match &e.ty {
+                Type::Record(eid) if eid == id => Ok(e),
+                _ => bad(),
+            },
+            t if t.is_arith() => {
+                if e.ty.is_arith() || (t.is_integer() && e.ty.is_pointer()) {
+                    Ok(self.cast(e, to))
+                } else {
+                    bad()
+                }
+            }
+            Type::Ptr(_) => {
+                if e.ty.is_pointer() || e.ty.is_integer() {
+                    Ok(self.cast(e, to))
+                } else {
+                    bad()
+                }
+            }
+            _ => bad(),
+        }
+    }
+
+    /// The default argument promotions.
+    fn promote_arg(&self, e: Expr) -> Expr {
+        let e = self.rvalue(e);
+        match &e.ty {
+            Type::Float => self.cast(e, &DOUBLE),
+            t if t.is_integer() => {
+                let p = promote(t);
+                self.cast(e, &p)
+            }
+            _ => e,
+        }
+    }
+
+    fn is_lvalue(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Local(_) | ExprKind::Deref(_) | ExprKind::Str(_) | ExprKind::CompoundLocal(..) => true,
+            ExprKind::Global(_) => !e.ty.is_func(),
+            ExprKind::Member(b, _) => Self::is_lvalue(b),
+            _ => false,
+        }
+    }
+
+    fn check_assignable(&self, e: &Expr, what: &str) -> Result<()> {
+        if !Self::is_lvalue(e) || e.ty.is_array() || e.ty.is_func() {
+            return err(e.loc, format!("the operand of {what} is not a modifiable lvalue"));
+        }
+        if !self.types.is_complete(&e.ty) {
+            return err(e.loc, format!("{what} of an incomplete type"));
+        }
+        Ok(())
+    }
+
+    fn elem_size(&self, ptr: &Type) -> u64 {
+        match ptr.pointee() {
+            Some(t) if t.is_void() || t.is_func() => 1,
+            Some(t) => self.types.size(t),
+            None => 1,
+        }
+    }
+
+    // --- Expressions by precedence ---
+
+    pub(super) fn expr(&mut self) -> Result<Expr> {
+        let mut e = self.assign_expr()?;
+        while self.is(",") {
+            let loc = self.loc();
+            self.pos += 1;
+            let r = self.assign_expr()?;
+            let r = self.rvalue(r);
+            let ty = r.ty.clone();
+            e = mk(ExprKind::Comma(bx(e), bx(r)), ty, loc);
+        }
+        Ok(e)
+    }
+
+    pub(super) fn assign_expr(&mut self) -> Result<Expr> {
+        let lhs = self.cond_expr()?;
+        if self.at_end() || self.peek().kind != Kind::Punct {
+            return Ok(lhs);
+        }
+        let optext = self.peek().text.clone();
+        let op = optext.clone();
+        let loc = self.loc();
+        let compound = match &*op {
+            "=" => None,
+            "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => {
+                Some(arith_op(&op[..op.len() - 1]).expect("an operator"))
+            }
+            _ => return Ok(lhs),
+        };
+        self.pos += 1;
+        let rhs = self.assign_expr()?;
+        self.check_assignable(&lhs, "an assignment")?;
+        let ty = lhs.ty.clone();
+        let Some(op) = compound else {
+            let rhs = self.assign_conv(rhs, &ty, "assignment")?;
+            return Ok(mk(ExprKind::Assign(bx(lhs), bx(rhs)), ty, loc));
+        };
+        let rhs = self.rvalue(rhs);
+        if ty.is_pointer() && matches!(op, BinOp::Add | BinOp::Sub) {
+            if !rhs.ty.is_integer() {
+                return err(rhs.loc, "invalid operand of pointer arithmetic");
+            }
+            let size = self.elem_size(&ty);
+            let rhs = self.cast(rhs, &LONG);
+            return Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), LONG, size), ty, loc));
+        }
+        let integer_only = matches!(op, BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
+        if !ty.is_arith() || !rhs.ty.is_arith() || integer_only && (!ty.is_integer() || !rhs.ty.is_integer()) {
+            return err(loc, format!("invalid operands to '{optext}'"));
+        }
+        let comp = if matches!(op, BinOp::Shl | BinOp::Shr) { promote(&ty) } else { common(&ty, &rhs.ty) };
+        let rhs = self.cast(rhs, &comp);
+        Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), comp, 0), ty, loc))
+    }
+
+    pub(super) fn cond_expr(&mut self) -> Result<Expr> {
+        let c = self.binary(1)?;
+        if !self.is("?") {
+            return Ok(c);
+        }
+        let loc = self.loc();
+        self.pos += 1;
+        let c = self.rvalue(c);
+        if !c.ty.is_scalar() {
+            return err(c.loc, "the condition of '?:' must be a scalar");
+        }
+        // GNU `a ?: b`.
+        let a = if self.is(":") { c.clone() } else { self.expr()? };
+        self.expect(":")?;
+        let b = self.cond_expr()?;
+        let (a, b) = (self.rvalue(a), self.rvalue(b));
+        let ty = if a.ty.is_arith() && b.ty.is_arith() {
+            common(&a.ty, &b.ty)
+        } else if a.ty.is_void() || b.ty.is_void() {
+            Type::Void
+        } else if a.ty.is_pointer() && b.ty.is_pointer() {
+            match (a.ty.pointee(), b.ty.pointee()) {
+                (Some(x), _) if x.is_void() => a.ty.clone(),
+                (_, Some(y)) if y.is_void() => b.ty.clone(),
+                _ => a.ty.clone(),
+            }
+        } else if a.ty.is_pointer() && b.ty.is_integer() {
+            a.ty.clone()
+        } else if b.ty.is_pointer() && a.ty.is_integer() {
+            b.ty.clone()
+        } else if a.ty.is_record() && a.ty == b.ty {
+            a.ty.clone()
+        } else {
+            return err(loc, "the operands of '?:' have incompatible types");
+        };
+        let (a, b) = if ty.is_void() || ty.is_record() { (a, b) } else { (self.cast(a, &ty), self.cast(b, &ty)) };
+        Ok(mk(ExprKind::Cond(bx(c), bx(a), bx(b)), ty, loc))
+    }
+
+    fn binary(&mut self, min: u8) -> Result<Expr> {
+        let mut lhs = self.cast_expr()?;
+        loop {
+            if self.at_end() {
+                return Ok(lhs);
+            }
+            let Some((prec, op)) = binary_op(self.peek()) else { return Ok(lhs) };
+            if prec < min {
+                return Ok(lhs);
+            }
+            let loc = self.loc();
+            self.pos += 1;
+            let rhs = self.binary(prec + 1)?;
+            lhs = self.binary_expr(op, lhs, rhs, loc)?;
+        }
+    }
+
+    /// Checks and builds a binary operation.
+    pub(super) fn binary_expr(&self, op: &str, a: Expr, b: Expr, loc: Loc) -> Result<Expr> {
+        let (a, b) = (self.rvalue(a), self.rvalue(b));
+        let msg = format!("invalid operands to '{op}' ('{}' and '{}')", self.types.name(&a.ty), self.types.name(&b.ty));
+        let invalid = || err(loc, msg.clone());
+        match op {
+            "&&" | "||" => {
+                if !a.ty.is_scalar() || !b.ty.is_scalar() {
+                    return invalid();
+                }
+                let k = if op == "&&" { ExprKind::LogAnd(bx(a), bx(b)) } else { ExprKind::LogOr(bx(a), bx(b)) };
+                return Ok(mk(k, INT, loc));
+            }
+            "+" | "-" if a.ty.is_pointer() || b.ty.is_pointer() => {
+                if op == "-" && a.ty.is_pointer() && b.ty.is_pointer() {
+                    let size = self.elem_size(&a.ty);
+                    return Ok(mk(ExprKind::PtrDiff(bx(a), bx(b), size), LONG, loc));
+                }
+                let (p, i) = if a.ty.is_pointer() { (a, b) } else { (b, a) };
+                if !i.ty.is_integer() || (op == "-" && !p.ty.is_pointer()) {
+                    return invalid();
+                }
+                if op == "-" && i.ty.is_pointer() {
+                    return invalid();
+                }
+                let size = self.elem_size(&p.ty);
+                let mut i = self.cast(i, &LONG);
+                if op == "-" {
+                    let l = i.loc;
+                    i = mk(ExprKind::Unary(UnOp::Neg, bx(i)), LONG, l);
+                }
+                let ty = p.ty.clone();
+                return Ok(mk(ExprKind::PtrAdd(bx(p), bx(i), size), ty, loc));
+            }
+            _ => {}
+        }
+        let bop = arith_op(op).expect("a binary operator");
+        if bop.is_comparison() && (a.ty.is_pointer() || b.ty.is_pointer()) {
+            let (a, b) = if a.ty.is_pointer() && (b.ty.is_pointer() || b.ty.is_integer()) {
+                let ty = a.ty.clone();
+                (a, self.cast(b, &ty))
+            } else if b.ty.is_pointer() && a.ty.is_integer() {
+                let ty = b.ty.clone();
+                (self.cast(a, &ty), b)
+            } else {
+                return invalid();
+            };
+            return Ok(mk(ExprKind::Binary(bop, bx(a), bx(b)), INT, loc));
+        }
+        if !a.ty.is_arith() || !b.ty.is_arith() {
+            return invalid();
+        }
+        let integer_only = matches!(bop, BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
+        if integer_only && (!a.ty.is_integer() || !b.ty.is_integer()) {
+            return invalid();
+        }
+        if matches!(bop, BinOp::Shl | BinOp::Shr) {
+            let ty = promote(&a.ty);
+            let a = self.cast(a, &ty);
+            let b = self.cast(b, &ty);
+            return Ok(self.fold(mk(ExprKind::Binary(bop, bx(a), bx(b)), ty, loc)));
+        }
+        let ty = common(&a.ty, &b.ty);
+        let a = self.cast(a, &ty);
+        let b = self.cast(b, &ty);
+        let rty = if bop.is_comparison() { INT } else { ty };
+        Ok(self.fold(mk(ExprKind::Binary(bop, bx(a), bx(b)), rty, loc)))
+    }
+
+    /// Folds an operation on integer constants into a constant.
+    fn fold(&self, e: Expr) -> Expr {
+        if e.ty.is_integer()
+            && let ExprKind::Binary(_, a, b) | ExprKind::LogAnd(a, b) | ExprKind::LogOr(a, b) = &e.kind
+            && matches!(a.kind, ExprKind::Int(_))
+            && matches!(b.kind, ExprKind::Int(_))
+            && let Some(consteval::Const::Int(v)) = consteval::eval(&e, &self.types)
+        {
+            return Expr::int(v, e.ty.clone(), e.loc);
+        }
+        e
+    }
+
+    fn cast_expr(&mut self) -> Result<Expr> {
+        if self.is("(") && self.type_start_at(1) {
+            let loc = self.loc();
+            self.pos += 1;
+            let ty = self.type_name()?;
+            self.expect(")")?;
+            if self.is("{") {
+                let lit = self.compound_literal(ty, loc)?;
+                return self.postfix_ops(lit);
+            }
+            let e = self.cast_expr()?;
+            let e = self.rvalue(e);
+            if ty.is_void() {
+                return Ok(mk(ExprKind::Cast(bx(e)), Type::Void, loc));
+            }
+            let ok = (ty.is_scalar() && e.ty.is_scalar() && !(ty.is_float() && e.ty.is_pointer()))
+                && !(ty.is_pointer() && e.ty.is_float());
+            if !ok {
+                if ty.is_record() && e.ty == ty {
+                    return Ok(e);
+                }
+                return err(loc, format!("cannot cast '{}' to '{}'", self.types.name(&e.ty), self.types.name(&ty)));
+            }
+            let mut c = self.cast(e, &ty);
+            c.loc = loc;
+            return Ok(c);
+        }
+        self.unary()
+    }
+
+    fn type_start_at(&self, k: usize) -> bool {
+        match self.peek_at(k) {
+            Some(t) => t.kind == Kind::Ident && (DECL_START.contains(&&*t.text) || self.is_typedef_name(t)),
+            None => false,
+        }
+    }
+
+    fn compound_literal(&mut self, ty: Type, loc: Loc) -> Result<Expr> {
+        if self.fctx.is_none() {
+            let sym = self.fresh(".L.compound");
+            let (init, ty) = self.initializer(ty)?;
+            self.check_constant(&init)?;
+            self.unit.globals.push(GlobalVar {
+                name: sym.clone(),
+                ty: ty.clone(),
+                linkage: Linkage::Local,
+                align: 1,
+                init: Some(init),
+                loc,
+                readonly: false,
+            });
+            self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: true });
+            return Ok(mk(ExprKind::Global(sym), ty, loc));
+        }
+        let id = self.add_local(".compound".into(), ty.clone(), 1);
+        let (init, ty) = self.initializer(ty)?;
+        self.fctx().locals[id as usize].ty = ty.clone();
+        Ok(mk(ExprKind::CompoundLocal(id, Box::new(init)), ty, loc))
+    }
+
+    fn unary(&mut self) -> Result<Expr> {
+        let loc = self.loc();
+        if self.at_end() {
+            return err(loc, "expected an expression at the end of the file");
+        }
+        let t = self.peek().clone();
+        if t.kind == Kind::Punct {
+            match &*t.text {
+                "++" | "--" => {
+                    self.pos += 1;
+                    let e = self.unary()?;
+                    return self.inc_dec(e, true, &*t.text == "++", loc);
+                }
+                "&" => {
+                    self.pos += 1;
+                    let e = self.cast_expr()?;
+                    return self.address_of(e, loc);
+                }
+                "*" => {
+                    self.pos += 1;
+                    let e = self.cast_expr()?;
+                    return self.deref(e, loc);
+                }
+                "+" | "-" | "~" => {
+                    self.pos += 1;
+                    let e = self.cast_expr()?;
+                    let e = self.rvalue(e);
+                    let ok = if &*t.text == "~" { e.ty.is_integer() } else { e.ty.is_arith() };
+                    if !ok {
+                        return err(loc, format!("invalid operand to unary '{}'", t.text));
+                    }
+                    let ty = promote(&e.ty);
+                    let e = self.cast(e, &ty);
+                    return Ok(match &*t.text {
+                        "+" => e,
+                        "-" => match e.kind {
+                            ExprKind::Int(v) => {
+                                Expr::int(consteval::normalize(v.wrapping_neg(), &ty, &self.types), ty, loc)
+                            }
+                            ExprKind::Float(f) => mk(ExprKind::Float(-f), ty, loc),
+                            _ => mk(ExprKind::Unary(UnOp::Neg, bx(e)), ty, loc),
+                        },
+                        _ => match e.kind {
+                            ExprKind::Int(v) => Expr::int(consteval::normalize(!v, &ty, &self.types), ty, loc),
+                            _ => mk(ExprKind::Unary(UnOp::BitNot, bx(e)), ty, loc),
+                        },
+                    });
+                }
+                "!" => {
+                    self.pos += 1;
+                    let e = self.cast_expr()?;
+                    let e = self.rvalue(e);
+                    if !e.ty.is_scalar() {
+                        return err(loc, "invalid operand to '!'");
+                    }
+                    if let ExprKind::Int(v) = e.kind {
+                        return Ok(Expr::int((v == 0) as u64, INT, loc));
+                    }
+                    return Ok(mk(ExprKind::Unary(UnOp::LogNot, bx(e)), INT, loc));
+                }
+                "&&" => return err(loc, "labels as values are not supported"),
+                _ => {}
+            }
+        }
+        if t.kind == Kind::Ident {
+            match &*t.text {
+                "sizeof" => {
+                    self.pos += 1;
+                    let ty = if self.is("(") && self.type_start_at(1) {
+                        self.pos += 1;
+                        let ty = self.type_name()?;
+                        self.expect(")")?;
+                        if self.is("{") {
+                            let lit = self.compound_literal(ty, loc)?;
+                            self.postfix_ops(lit)?.ty
+                        } else {
+                            ty
+                        }
+                    } else {
+                        self.unary()?.ty
+                    };
+                    let size = match &ty {
+                        Type::Void | Type::Func(_) => 1,
+                        t if !self.types.is_complete(t) => {
+                            return err(loc, format!("sizeof of an incomplete type '{}'", self.types.name(t)));
+                        }
+                        t => self.types.size(t),
+                    };
+                    return Ok(Expr::int(size, ULONG, loc));
+                }
+                "_Alignof" => {
+                    self.pos += 1;
+                    let ty = if self.is("(") && self.type_start_at(1) {
+                        self.pos += 1;
+                        let ty = self.type_name()?;
+                        self.expect(")")?;
+                        ty
+                    } else {
+                        self.unary()?.ty
+                    };
+                    return Ok(Expr::int(self.types.align(&ty), ULONG, loc));
+                }
+                _ => {}
+            }
+        }
+        let e = self.primary()?;
+        self.postfix_ops(e)
+    }
+
+    fn address_of(&self, e: Expr, loc: Loc) -> Result<Expr> {
+        if let ExprKind::Member(_, f) = &e.kind
+            && f.bits.is_some()
+        {
+            return err(loc, "cannot take the address of a bit-field");
+        }
+        if !Self::is_lvalue(&e) && !e.ty.is_func() {
+            return err(loc, "cannot take the address of an rvalue");
+        }
+        // `&*p` is `p`.
+        if let ExprKind::Deref(p) = e.kind {
+            let ty = Type::ptr(e.ty.clone());
+            return Ok(self.cast(*p, &ty));
+        }
+        let ty = Type::ptr(e.ty.clone());
+        Ok(mk(ExprKind::Addr(bx(e)), ty, loc))
+    }
+
+    fn deref(&self, e: Expr, loc: Loc) -> Result<Expr> {
+        let e = self.rvalue(e);
+        let Type::Ptr(to) = &e.ty else {
+            return err(loc, format!("indirection of a '{}', not a pointer", self.types.name(&e.ty)));
+        };
+        let to = (**to).clone();
+        Ok(mk(ExprKind::Deref(bx(e)), to, loc))
+    }
+
+    fn inc_dec(&self, e: Expr, prefix: bool, inc: bool, loc: Loc) -> Result<Expr> {
+        self.check_assignable(&e, if inc { "'++'" } else { "'--'" })?;
+        if !e.ty.is_scalar() {
+            return err(loc, "invalid operand to '++' or '--'");
+        }
+        let step = if e.ty.is_pointer() { self.elem_size(&e.ty) } else { 1 };
+        let ty = e.ty.clone();
+        Ok(mk(ExprKind::IncDec(prefix, inc, bx(e), step), ty, loc))
+    }
+
+    fn postfix_ops(&mut self, mut e: Expr) -> Result<Expr> {
+        loop {
+            let loc = self.loc();
+            if self.eat("[") {
+                let i = self.expr()?;
+                self.expect("]")?;
+                let sum = self.binary_expr("+", e, i, loc)?;
+                if !sum.ty.is_pointer() {
+                    return err(loc, "subscript of a value that is neither an array nor a pointer");
+                }
+                e = self.deref(sum, loc)?;
+                continue;
+            }
+            if self.eat("(") {
+                e = self.call(e, loc)?;
+                continue;
+            }
+            if self.is(".") || self.is("->") {
+                let arrow = self.is("->");
+                self.pos += 1;
+                let (name, nloc) = self.ident()?;
+                if arrow {
+                    e = self.deref(e, loc)?;
+                }
+                let Type::Record(id) = e.ty else {
+                    return err(
+                        nloc,
+                        format!("member '{name}' of a '{}', not a structure or union", self.types.name(&e.ty)),
+                    );
+                };
+                if !self.types.record(id).complete {
+                    return err(nloc, format!("member of an incomplete type '{}'", self.types.name(&e.ty)));
+                }
+                let Some(path) = self.types.find_field(id, &name) else {
+                    return err(nloc, format!("no member named '{name}' in '{}'", self.types.name(&e.ty)));
+                };
+                for f in path {
+                    let ty = f.ty.clone();
+                    e = mk(ExprKind::Member(bx(e), f), ty, nloc);
+                }
+                continue;
+            }
+            if self.is("++") || self.is("--") {
+                let inc = self.is("++");
+                self.pos += 1;
+                e = self.inc_dec(e, false, inc, loc)?;
+                continue;
+            }
+            return Ok(e);
+        }
+    }
+
+    fn call(&mut self, callee: Expr, loc: Loc) -> Result<Expr> {
+        let callee = self.rvalue(callee);
+        let Some(f) = callee.ty.func().cloned() else {
+            return err(loc, format!("called object of type '{}' is not a function", self.types.name(&callee.ty)));
+        };
+        let mut args = vec![];
+        if !self.eat(")") {
+            loop {
+                args.push(self.assign_expr()?);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+        }
+        self.finish_call(callee, f, args, loc)
+    }
+
+    fn finish_call(&self, callee: Expr, f: Rc<FuncType>, args: Vec<Expr>, loc: Loc) -> Result<Expr> {
+        if f.prototyped && (args.len() < f.params.len() || (!f.variadic && args.len() > f.params.len())) {
+            return err(
+                loc,
+                format!(
+                    "too {} arguments to function call: expected {}{}, have {}",
+                    if args.len() < f.params.len() { "few" } else { "many" },
+                    f.params.len(),
+                    if f.variadic { " or more" } else { "" },
+                    args.len()
+                ),
+            );
+        }
+        let mut conv = vec![];
+        for (i, a) in args.into_iter().enumerate() {
+            match f.params.get(i).filter(|_| f.prototyped) {
+                Some(p) => conv.push(self.assign_conv(a, p, "argument passing")?),
+                None => {
+                    let a = self.promote_arg(a);
+                    if a.ty.is_void() {
+                        return err(a.loc, "a void value as an argument");
+                    }
+                    conv.push(a)
+                }
+            }
+        }
+        if !f.ret.is_void() && !self.types.is_complete(&f.ret) {
+            return err(loc, "the function returns an incomplete type");
+        }
+        let ty = f.ret.clone();
+        Ok(mk(ExprKind::Call(bx(callee), f, conv), ty, loc))
+    }
+
+    // --- Primary expressions ---
+
+    fn primary(&mut self) -> Result<Expr> {
+        let loc = self.loc();
+        let t = self.peek().clone();
+        match t.kind {
+            Kind::Number => {
+                self.pos += 1;
+                self.number(&t)
+            }
+            Kind::Char => {
+                self.pos += 1;
+                let Some(v) = crate::pp::char_value(&t.text) else { return err(loc, "invalid character constant") };
+                let ty = match t.text.as_bytes()[0] {
+                    b'L' => self.wchar_type(),
+                    b'u' if !t.text.starts_with("u8") => Type::Int(IntKind::Short, false),
+                    b'U' => UINT,
+                    _ => INT,
+                };
+                Ok(Expr::int(consteval::normalize(v as u64, &ty, &self.types), ty, loc))
+            }
+            Kind::Str => {
+                let (bytes, elem) = self.string_literal()?;
+                let ety = match elem {
+                    1 => self.char_type(),
+                    2 => Type::Int(IntKind::Short, false),
+                    _ => self.wchar_type(),
+                };
+                let n = bytes.len() as u64 / elem as u64;
+                self.unit.strings.push(StrLit { bytes, elem });
+                let id = self.unit.strings.len() as u32 - 1;
+                Ok(mk(ExprKind::Str(id), Type::Array(Rc::new(ety), Some(n)), loc))
+            }
+            Kind::Punct if t.is("(") => {
+                if self.is_at(1, "{") {
+                    return self.stmt_expr();
+                }
+                self.pos += 1;
+                let e = self.expr()?;
+                self.expect(")")?;
+                Ok(e)
+            }
+            Kind::Ident => {
+                if &*t.text == "_Generic" {
+                    return self.generic();
+                }
+                if !self.is_ident() {
+                    return err(loc, format!("expected an expression before '{}'", t.text));
+                }
+                self.pos += 1;
+                let name = t.text.clone();
+                match self.lookup(&name).cloned() {
+                    Some(Sym::Local(id, ty)) => {
+                        if id == u32::MAX {
+                            return err(loc, format!("'{name}' is a parameter of a prototype"));
+                        }
+                        Ok(mk(ExprKind::Local(id), ty, loc))
+                    }
+                    Some(Sym::Global(sym, ty)) => Ok(mk(ExprKind::Global(sym), ty, loc)),
+                    Some(Sym::Enum(v, ty)) => Ok(Expr::int(consteval::normalize(v as u64, &ty, &self.types), ty, loc)),
+                    Some(Sym::Typedef(_)) => err(loc, format!("unexpected type name '{name}'")),
+                    None => self.builtin(&name, loc),
+                }
+            }
+            _ => {
+                if self.at_end() {
+                    return err(loc, "expected an expression at the end of the file");
+                }
+                err(loc, format!("expected an expression before '{}'", t.text))
+            }
+        }
+    }
+
+    fn wchar_type(&self) -> Type {
+        if self.arch == Arch::Aarch64 { UINT } else { INT }
+    }
+
+    fn number(&self, t: &Token) -> Result<Expr> {
+        let text = &*t.text;
+        let lower = text.to_ascii_lowercase();
+        let hex = lower.starts_with("0x");
+        let is_float = if hex { lower.contains('.') || lower.contains('p') } else { lower.contains(['.', 'e']) };
+        if !is_float {
+            let Some((v, _, longs)) = crate::pp::parse_int(text) else {
+                return err(t.loc, format!("invalid integer constant '{text}'"));
+            };
+            let unsigned = lower.trim_start_matches("0x").contains('u');
+            let decimal = !text.starts_with('0') || text == "0" || lower.starts_with("0u") || lower.starts_with("0l");
+            let fits_int = v <= i32::MAX as u64;
+            let fits_uint = v <= u32::MAX as u64;
+            let fits_long = v <= i64::MAX as u64;
+            let long_kind = if longs == 2 { IntKind::LongLong } else { IntKind::Long };
+            let ty = if unsigned {
+                if longs == 0 && fits_uint { UINT } else { Type::Int(long_kind, false) }
+            } else if longs == 0 && fits_int {
+                INT
+            } else if longs == 0 && !decimal && fits_uint {
+                UINT
+            } else if fits_long {
+                Type::Int(long_kind, true)
+            } else {
+                Type::Int(long_kind, false)
+            };
+            return Ok(Expr::int(consteval::normalize(v, &ty, &self.types), ty, t.loc));
+        }
+        let (body, ty) = if let Some(b) = lower.strip_suffix('f') {
+            (b, Type::Float)
+        } else if let Some(b) = lower.strip_suffix('l') {
+            (b, Type::Double(true))
+        } else {
+            (&lower[..], DOUBLE)
+        };
+        let v = if hex { parse_hex_float(body) } else { body.parse::<f64>().ok() };
+        let Some(v) = v else { return err(t.loc, format!("invalid floating constant '{text}'")) };
+        let v = if ty == Type::Float { v as f32 as f64 } else { v };
+        Ok(mk(ExprKind::Float(v), ty, t.loc))
+    }
+
+    /// Adjacent string literals, joined: the bytes with the terminator, and
+    /// the size of an element.
+    pub(super) fn string_literal(&mut self) -> Result<(Vec<u8>, u32)> {
+        let loc = self.loc();
+        let mut parts = vec![];
+        while !self.at_end() && self.peek().kind == Kind::Str {
+            parts.push(self.next().text);
+        }
+        if parts.is_empty() {
+            return err(loc, "expected a string literal");
+        }
+        let prefix_of = |s: &str| -> u32 {
+            if s.starts_with("u8") {
+                1
+            } else {
+                match s.as_bytes()[0] {
+                    b'L' | b'U' => 4,
+                    b'u' => 2,
+                    _ => 1,
+                }
+            }
+        };
+        let elem = parts.iter().map(|p| prefix_of(p)).max().unwrap_or(1);
+        let mut bytes = vec![];
+        for p in &parts {
+            let start = p.find('"').expect("a quote") + 1;
+            let inner = &p[start..p.len() - 1];
+            if elem == 1 {
+                bytes.extend(crate::pp::unescape(inner.as_bytes()));
+            } else {
+                for u in unescape_wide(inner, elem) {
+                    bytes.extend_from_slice(&u.to_le_bytes()[..elem as usize]);
+                }
+            }
+        }
+        bytes.extend(std::iter::repeat_n(0, elem as usize));
+        Ok((bytes, elem))
+    }
+
+    fn stmt_expr(&mut self) -> Result<Expr> {
+        let loc = self.expect("(")?;
+        if self.fctx.is_none() {
+            return err(loc, "a statement expression outside a function");
+        }
+        let Stmt::Block(mut stmts) = self.compound_stmt()? else { unreachable!("a block") };
+        self.expect(")")?;
+        let ty = match stmts.last_mut() {
+            Some(Stmt::Expr(e)) => {
+                let v = self.rvalue(e.clone());
+                *e = v;
+                e.ty.clone()
+            }
+            _ => Type::Void,
+        };
+        Ok(mk(ExprKind::StmtExpr(stmts), ty, loc))
+    }
+
+    fn generic(&mut self) -> Result<Expr> {
+        let loc = self.expect("_Generic")?;
+        self.expect("(")?;
+        let c = self.assign_expr()?;
+        let c = self.rvalue(c);
+        let mut chosen = None;
+        let mut default = None;
+        while self.eat(",") {
+            if self.eat("default") {
+                self.expect(":")?;
+                default = Some(self.assign_expr()?);
+                continue;
+            }
+            let ty = self.type_name()?;
+            self.expect(":")?;
+            let e = self.assign_expr()?;
+            if chosen.is_none() && self.types.compatible(&ty, &c.ty) {
+                chosen = Some(e);
+            }
+        }
+        self.expect(")")?;
+        match chosen.or(default) {
+            Some(e) => Ok(e),
+            None => err(loc, format!("no association of _Generic matches '{}'", self.types.name(&c.ty))),
+        }
+    }
+
+    /// Builtins, and the names that are not declared.
+    fn builtin(&mut self, name: &str, loc: Loc) -> Result<Expr> {
+        match name {
+            "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__" => {
+                let Some(ctx) = &self.fctx else { return err(loc, format!("'{name}' outside a function")) };
+                let mut bytes = ctx.name.as_bytes().to_vec();
+                bytes.push(0);
+                let n = bytes.len() as u64;
+                self.unit.strings.push(StrLit { bytes, elem: 1 });
+                let id = self.unit.strings.len() as u32 - 1;
+                return Ok(mk(ExprKind::Str(id), Type::Array(Rc::new(self.char_type()), Some(n)), loc));
+            }
+            "__builtin_va_start" | "__builtin_va_end" | "__builtin_va_copy" | "__builtin_va_arg" => {
+                self.expect("(")?;
+                let ap = self.assign_expr()?;
+                let out = match name {
+                    "__builtin_va_start" => {
+                        if self.eat(",") {
+                            self.assign_expr()?;
+                        }
+                        if !self.fctx.as_ref().is_some_and(|f| f.variadic) {
+                            return err(loc, "va_start in a function without variable arguments");
+                        }
+                        mk(ExprKind::VaStart(bx(ap)), Type::Void, loc)
+                    }
+                    "__builtin_va_end" => {
+                        let ap = self.rvalue(ap);
+                        mk(ExprKind::Cast(bx(ap)), Type::Void, loc)
+                    }
+                    "__builtin_va_copy" => {
+                        self.expect(",")?;
+                        let src = self.assign_expr()?;
+                        mk(ExprKind::VaCopy(bx(ap), bx(src)), Type::Void, loc)
+                    }
+                    _ => {
+                        self.expect(",")?;
+                        let ty = self.type_name()?;
+                        if !ty.is_scalar() {
+                            return err(loc, "va_arg of a type that is not a scalar is not supported");
+                        }
+                        mk(ExprKind::VaArg(bx(ap)), ty, loc)
+                    }
+                };
+                self.expect(")")?;
+                return Ok(out);
+            }
+            "__builtin_offsetof" => {
+                self.expect("(")?;
+                let ty = self.type_name()?;
+                self.expect(",")?;
+                let mut off = 0u64;
+                let mut cur = ty;
+                let mut first = true;
+                loop {
+                    if first || self.eat(".") {
+                        first = false;
+                        let (m, mloc) = self.ident()?;
+                        let Type::Record(id) = cur else { return err(mloc, "offsetof of a non-structure") };
+                        let Some(path) = self.types.find_field(id, &m) else {
+                            return err(mloc, format!("no member named '{m}'"));
+                        };
+                        for f in &path {
+                            off += f.offset;
+                        }
+                        cur = path.last().expect("found").ty.clone();
+                    } else if self.eat("[") {
+                        let e = self.expr()?;
+                        self.expect("]")?;
+                        let Some(i) = consteval::int(&e, &self.types) else {
+                            return err(e.loc, "offsetof needs a constant index");
+                        };
+                        let Some(elem) = cur.pointee().cloned() else { return err(e.loc, "subscript of a non-array") };
+                        off = off.wrapping_add((i as u64).wrapping_mul(self.types.size(&elem)));
+                        cur = elem;
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(")")?;
+                return Ok(Expr::int(off, ULONG, loc));
+            }
+            "__builtin_expect" | "__builtin_expect_with_probability" => {
+                self.expect("(")?;
+                let e = self.assign_expr()?;
+                while self.eat(",") {
+                    self.assign_expr()?;
+                }
+                self.expect(")")?;
+                return Ok(self.rvalue(e));
+            }
+            "__builtin_types_compatible_p" => {
+                self.expect("(")?;
+                let a = self.type_name()?;
+                self.expect(",")?;
+                let b = self.type_name()?;
+                self.expect(")")?;
+                return Ok(Expr::int(self.types.compatible(&a, &b) as u64, INT, loc));
+            }
+            "__builtin_constant_p" => {
+                self.expect("(")?;
+                let e = self.assign_expr()?;
+                self.expect(")")?;
+                return Ok(Expr::int(consteval::eval(&e, &self.types).is_some() as u64, INT, loc));
+            }
+            "__builtin_unreachable" | "__builtin_trap" | "__builtin_abort" => {
+                self.expect("(")?;
+                self.expect(")")?;
+                return Ok(mk(ExprKind::Trap, Type::Void, loc));
+            }
+            "__builtin_huge_val"
+            | "__builtin_inf"
+            | "__builtin_huge_valf"
+            | "__builtin_inff"
+            | "__builtin_huge_vall"
+            | "__builtin_infl"
+            | "__builtin_nan"
+            | "__builtin_nanf"
+            | "__builtin_nanl" => {
+                self.expect("(")?;
+                if !self.is(")") {
+                    self.assign_expr()?;
+                }
+                self.expect(")")?;
+                let ty = if name.ends_with('f') { Type::Float } else { DOUBLE };
+                let v = if name.contains("nan") { f64::NAN } else { f64::INFINITY };
+                return Ok(mk(ExprKind::Float(v), ty, loc));
+            }
+            "__ryvex_write" => {
+                self.expect("(")?;
+                let mut args = vec![];
+                for (i, ty) in [INT, Type::ptr(Type::Void), LONG].iter().enumerate() {
+                    if i > 0 {
+                        self.expect(",")?;
+                    }
+                    let a = self.assign_expr()?;
+                    args.push(self.assign_conv(a, ty, "argument passing")?);
+                }
+                self.expect(")")?;
+                return Ok(mk(ExprKind::SysWrite(args), LONG, loc));
+            }
+            "__ryvex_exit" => {
+                self.expect("(")?;
+                let a = self.assign_expr()?;
+                let a = self.assign_conv(a, &INT, "argument passing")?;
+                self.expect(")")?;
+                return Ok(mk(ExprKind::SysExit(bx(a)), Type::Void, loc));
+            }
+            _ => {}
+        }
+        if let Some(e) = self.computed_builtin(name, loc)? {
+            return Ok(e);
+        }
+        if let Some(base) = name.strip_prefix("__builtin_")
+            && let Some(Sym::Global(sym, ty)) = self.lookup(base).cloned()
+            && ty.is_func()
+        {
+            return Ok(mk(ExprKind::Global(sym), ty, loc));
+        }
+        if self.is("(") {
+            return err(loc, format!("call to undeclared function '{name}'"));
+        }
+        err(loc, format!("use of undeclared identifier '{name}'"))
+    }
+}
+
+impl Parser {
+    /// The builtins computed in place, see [`Builtin`]; `None` for other
+    /// names.
+    fn computed_builtin(&mut self, name: &str, loc: Loc) -> Result<Option<Expr>> {
+        let Some(base) = name.strip_prefix("__builtin_") else { return Ok(None) };
+        let ulong_suffix = |b: &str, f: &str| -> Option<bool> {
+            match b.strip_prefix(f)? {
+                "" => Some(false),
+                "l" | "ll" => Some(true),
+                _ => None,
+            }
+        };
+        let mut found = None;
+        for (f, op) in [
+            ("popcount", Builtin::Popcount),
+            ("clz", Builtin::Clz),
+            ("ctz", Builtin::Ctz),
+            ("ffs", Builtin::Ffs),
+            ("parity", Builtin::Parity),
+        ] {
+            if let Some(long) = ulong_suffix(base, f) {
+                let signed = op == Builtin::Ffs;
+                let kind = if long { IntKind::Long } else { IntKind::Int };
+                found = Some((op, vec![Type::Int(kind, !signed)], INT));
+            }
+        }
+        if let Some(bits) = base.strip_prefix("bswap") {
+            let kind = match bits {
+                "16" => IntKind::Short,
+                "32" => IntKind::Int,
+                "64" => IntKind::Long,
+                _ => return Ok(None),
+            };
+            let t = Type::Int(kind, false);
+            found = Some((Builtin::Bswap, vec![t.clone()], t));
+        }
+        match base {
+            "fabs" | "fabsl" => found = Some((Builtin::Fabs, vec![DOUBLE], DOUBLE)),
+            "fabsf" => found = Some((Builtin::Fabs, vec![Type::Float], Type::Float)),
+            _ => {}
+        }
+        if let Some((op, params, ret)) = found {
+            self.expect("(")?;
+            let a = self.assign_expr()?;
+            self.expect(")")?;
+            let a = self.assign_conv(a, &params[0], "argument passing")?;
+            return Ok(Some(mk(ExprKind::Builtin(op, vec![a]), ret, loc)));
+        }
+        let op = match base {
+            "isunordered" | "isnan" => Builtin::Unordered,
+            "isinf" => Builtin::IsInf,
+            "isfinite" => Builtin::IsFinite,
+            "add_overflow" => Builtin::Overflow(BinOp::Add),
+            "sub_overflow" => Builtin::Overflow(BinOp::Sub),
+            "mul_overflow" => Builtin::Overflow(BinOp::Mul),
+            _ => return Ok(None),
+        };
+        self.expect("(")?;
+        let mut args = vec![self.assign_expr()?];
+        while self.eat(",") {
+            args.push(self.assign_expr()?);
+        }
+        self.expect(")")?;
+        let mut args: Vec<Expr> = args.into_iter().map(|a| self.rvalue(a)).collect();
+        let want = match op {
+            Builtin::Overflow(_) => 3,
+            Builtin::Unordered if base == "isunordered" => 2,
+            _ => 1,
+        };
+        if args.len() != want {
+            return err(loc, format!("'{name}' takes {want} arguments"));
+        }
+        if let Builtin::Overflow(_) = op {
+            let ok = |t: &Type| t.is_integer() && !t.is_bool();
+            let res = args[2].ty.pointee().cloned();
+            if !ok(&args[0].ty) || !ok(&args[1].ty) || !res.as_ref().is_some_and(ok) {
+                return err(loc, format!("'{name}' wants two integers and a pointer to an integer"));
+            }
+            return Ok(Some(mk(ExprKind::Builtin(op, args), BOOL, loc)));
+        }
+        if args.iter().any(|a| !a.ty.is_arith()) {
+            return err(loc, format!("'{name}' wants floating arguments"));
+        }
+        let mut ty = args.iter().fold(Type::Float, |t, a| common(&t, &a.ty));
+        if !ty.is_float() {
+            ty = DOUBLE;
+        }
+        args = args.into_iter().map(|a| self.cast(a, &ty)).collect();
+        if args.len() == 1 && op == Builtin::Unordered {
+            args.push(args[0].clone());
+        }
+        Ok(Some(mk(ExprKind::Builtin(op, args), INT, loc)))
+    }
+}
+
+/// Parses a hexadecimal floating constant, without its `0x` prefix check
+/// done: `0x1.8p3`.
+fn parse_hex_float(s: &str) -> Option<f64> {
+    let s = s.strip_prefix("0x")?;
+    let (mant, exp) = match s.split_once('p') {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+    let mut v = 0f64;
+    for c in int.chars() {
+        v = v * 16.0 + c.to_digit(16)? as f64;
+    }
+    let mut scale = 1.0 / 16.0;
+    for c in frac.chars() {
+        v += c.to_digit(16)? as f64 * scale;
+        scale /= 16.0;
+    }
+    Some(v * 2f64.powi(exp))
+}

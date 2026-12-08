@@ -1,0 +1,2066 @@
+//! The lowering of the typed tree to the IR.
+//!
+//! Every local variable lives in a slot of the entry block, read and written
+//! with loads and stores of its type: `mem2reg` turns the scalars into SSA
+//! values. Temporaries of `?:`, `&&` and `||` are slots too. Integers keep
+//! their width in values (`char` is an `i8`), pointers are `ptr`, and
+//! arithmetic on pointers goes through `i64`. Structures are handled by
+//! address and copied with loads and stores, or `memcpy` when large.
+
+use crate::abi::{self, Class, Slot, VA_STACK_WORDS};
+use crate::ast::{self, *};
+use crate::consteval::{self, Const, str_symbol};
+use crate::diag::{Error, Loc, Result};
+use crate::types::{FuncType, Type, Types, promote};
+use ryvex_codegen::Arch;
+use ryvex_ir::{
+    BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inst, Linkage, Module, Reloc, SysOp, Term, Type as T,
+    UnOp as IrUn, Value,
+};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+fn err<X>(loc: Loc, msg: impl Into<String>) -> Result<X> {
+    Err(Error::new(loc, msg))
+}
+
+/// Lowers a translation unit.
+pub fn generate(unit: &Unit, arch: Arch) -> Result<Module> {
+    let mut module = Module::default();
+    let defined: HashSet<Rc<str>> = unit.functions.iter().map(|f| f.name.clone()).collect();
+    let data_names: HashSet<Rc<str>> = unit.globals.iter().map(|g| g.name.clone()).collect();
+    for (i, s) in unit.strings.iter().enumerate() {
+        module.data.push(Data {
+            name: str_symbol(i as u32).to_string(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: s.elem,
+            bytes: s.bytes.clone(),
+            relocs: vec![],
+        });
+    }
+    for g in &unit.globals {
+        module.data.push(global_data(g, &unit.types)?);
+    }
+    let mut extra = vec![];
+    let mut cells = HashSet::new();
+    for f in &unit.functions {
+        let mut fg = FnGen::new(unit, arch, f, &defined, &data_names);
+        fg.run()?;
+        extra.append(&mut fg.extra_data);
+        for sym in fg.extern_cells {
+            if cells.insert(sym.clone()) {
+                extra.push(Data {
+                    name: extern_cell(&sym),
+                    linkage: Linkage::Local,
+                    writable: true,
+                    align: 8,
+                    bytes: vec![0; 8],
+                    relocs: vec![Reloc { offset: 0, symbol: sym.to_string(), addend: 0 }],
+                });
+            }
+        }
+        module.functions.push(fg.func);
+    }
+    module.data.extend(extra);
+    Ok(module)
+}
+
+/// The cell holding the address of a variable of another module. Code
+/// reaches such variables through it: the backends relocate the address of
+/// a symbol they do not define as that of a function (x86-64 `R_X86_64_PLT32`),
+/// which is wrong for a variable of a shared library, while an address in
+/// data is relocated the same way for both.
+fn extern_cell(sym: &str) -> String {
+    format!(".L.extern.{sym}")
+}
+
+/// The bytes and relocations of a variable with static storage.
+fn global_data(g: &GlobalVar, types: &Types) -> Result<Data> {
+    let size = types.size(&g.ty) as usize;
+    let mut bytes = vec![0u8; size];
+    let mut relocs: Vec<Reloc> = vec![];
+    if let Some(init) = &g.init {
+        for item in &init.items {
+            let off = item.offset as usize;
+            match &item.kind {
+                InitKind::Bytes(b) => {
+                    let n = b.len().min(size.saturating_sub(off));
+                    bytes[off..off + n].copy_from_slice(&b[..n]);
+                }
+                InitKind::Scalar(e, bits) => {
+                    let Some(c) = consteval::eval(e, types) else {
+                        return err(e.loc, "the initializer of an object with static storage is not constant");
+                    };
+                    let n = types.size(&e.ty) as usize;
+                    relocs.retain(|r| (r.offset as usize) < off || r.offset as usize >= off + n);
+                    match c {
+                        Const::Int(v) => match bits {
+                            Some((b, w)) => {
+                                let mut unit = 0u64;
+                                for (i, x) in bytes[off..off + n].iter().enumerate() {
+                                    unit |= (*x as u64) << (8 * i);
+                                }
+                                let mask = if *w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                                unit = (unit & !(mask << b)) | ((v & mask) << b);
+                                bytes[off..off + n].copy_from_slice(&unit.to_le_bytes()[..n]);
+                            }
+                            None => bytes[off..off + n].copy_from_slice(&v.to_le_bytes()[..n]),
+                        },
+                        Const::Float(f) => {
+                            if e.ty == Type::Float {
+                                bytes[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes());
+                            } else {
+                                bytes[off..off + 8].copy_from_slice(&f.to_le_bytes());
+                            }
+                        }
+                        Const::Addr(sym, addend) => {
+                            if n != 8 {
+                                return err(e.loc, "an address in an object smaller than a pointer");
+                            }
+                            bytes[off..off + 8].fill(0);
+                            relocs.push(Reloc { offset: off as u32, symbol: sym.to_string(), addend });
+                        }
+                    }
+                }
+                InitKind::Copy(e) => {
+                    return err(e.loc, "the initializer of an object with static storage is not constant");
+                }
+            }
+        }
+    }
+    Ok(Data {
+        name: g.name.to_string(),
+        linkage: g.linkage,
+        writable: !g.readonly,
+        align: types.align(&g.ty).max(g.align).max(1) as u32,
+        bytes,
+        relocs,
+    })
+}
+
+/// A value computed by an expression.
+#[derive(Clone, Copy, Debug)]
+enum RV {
+    /// A scalar.
+    Val(Value),
+    /// The address of a structure or union.
+    Mem(Value),
+    None,
+}
+
+/// A place in memory: an address, a constant offset, and the place of a
+/// bit-field in its unit.
+#[derive(Clone, Copy, Debug)]
+struct LV {
+    base: Value,
+    off: i64,
+    bits: Option<(u32, u32)>,
+}
+
+/// Where a function with variable arguments saved its argument registers.
+struct VaSave {
+    /// x86-64: the register save area (integers then floats); AArch64: the
+    /// integer registers; RISC-V: the integer registers then the stack.
+    gpr: Value,
+    /// AArch64: the float registers.
+    fpr: Value,
+    /// The words of the stack.
+    stack: Value,
+    fixed_gpr: usize,
+    fixed_fpr: usize,
+    fixed_stack: usize,
+}
+
+struct FnGen<'a> {
+    unit: &'a Unit,
+    types: &'a Types,
+    arch: Arch,
+    def: &'a FuncDef,
+    defined: &'a HashSet<Rc<str>>,
+    /// The variables of the module.
+    data_names: &'a HashSet<Rc<str>>,
+    func: Function,
+    cur: Block,
+    locals: Vec<Value>,
+    breaks: Vec<Block>,
+    conts: Vec<Block>,
+    switches: Vec<(Vec<Block>, Option<Block>)>,
+    labels: HashMap<Rc<str>, Block>,
+    sret: Option<Value>,
+    ret_class: Class,
+    va: Option<VaSave>,
+    extra_data: Vec<Data>,
+    /// The variables of other modules used, see [`extern_cell`].
+    extern_cells: Vec<Rc<str>>,
+}
+
+fn icond(op: ast::BinOp, signed: bool) -> ICond {
+    match (op, signed) {
+        (ast::BinOp::Eq, _) => ICond::Eq,
+        (ast::BinOp::Ne, _) => ICond::Ne,
+        (ast::BinOp::Lt, true) => ICond::Slt,
+        (ast::BinOp::Le, true) => ICond::Sle,
+        (ast::BinOp::Gt, true) => ICond::Sgt,
+        (ast::BinOp::Ge, true) => ICond::Sge,
+        (ast::BinOp::Lt, false) => ICond::Ult,
+        (ast::BinOp::Le, false) => ICond::Ule,
+        (ast::BinOp::Gt, false) => ICond::Ugt,
+        _ => ICond::Uge,
+    }
+}
+
+fn fcond(op: ast::BinOp) -> FCond {
+    match op {
+        ast::BinOp::Eq => FCond::Eq,
+        ast::BinOp::Ne => FCond::Ne,
+        ast::BinOp::Lt => FCond::Lt,
+        ast::BinOp::Le => FCond::Le,
+        ast::BinOp::Gt => FCond::Gt,
+        _ => FCond::Ge,
+    }
+}
+
+fn vt(t: &Type) -> T {
+    abi::mem_type(t)
+}
+
+impl<'a> FnGen<'a> {
+    fn new(
+        unit: &'a Unit,
+        arch: Arch,
+        def: &'a FuncDef,
+        defined: &'a HashSet<Rc<str>>,
+        data_names: &'a HashSet<Rc<str>>,
+    ) -> FnGen<'a> {
+        FnGen {
+            unit,
+            types: &unit.types,
+            arch,
+            def,
+            defined,
+            data_names,
+            func: Function::new(def.name.to_string(), vec![], None),
+            cur: Block(0),
+            locals: vec![],
+            breaks: vec![],
+            conts: vec![],
+            switches: vec![],
+            labels: HashMap::new(),
+            sret: None,
+            ret_class: Class::Ignore,
+            va: None,
+            extra_data: vec![],
+            extern_cells: vec![],
+        }
+    }
+
+    // --- Building blocks ---
+
+    fn push(&mut self, inst: Inst, ty: Option<T>) -> Value {
+        let v = self.func.add_inst(inst, ty);
+        self.func.blocks[self.cur.index()].insts.push(v);
+        v
+    }
+
+    fn iconst(&mut self, ty: T, x: i64) -> Value {
+        self.push(Inst::Iconst(x as u64 & ty.mask()), Some(ty))
+    }
+
+    fn fconst(&mut self, ty: T, x: f64) -> Value {
+        let x = if ty == T::F32 { x as f32 as f64 } else { x };
+        self.push(Inst::Fconst(x), Some(ty))
+    }
+
+    fn zero_of(&mut self, ty: T) -> Value {
+        if ty.is_float() { self.fconst(ty, 0.0) } else { self.iconst(ty, 0) }
+    }
+
+    fn ty(&self, v: Value) -> T {
+        self.func.value_type(v)
+    }
+
+    fn bin(&mut self, op: IrBin, a: Value, b: Value) -> Value {
+        let t = self.ty(a);
+        self.push(Inst::Bin(op, a, b), Some(t))
+    }
+
+    fn icmp(&mut self, c: ICond, a: Value, b: Value) -> Value {
+        self.push(Inst::Icmp(c, a, b), Some(T::I8))
+    }
+
+    fn fcmp(&mut self, c: FCond, a: Value, b: Value) -> Value {
+        self.push(Inst::Fcmp(c, a, b), Some(T::I8))
+    }
+
+    fn cast_ir(&mut self, op: CastOp, v: Value, to: T) -> Value {
+        if self.ty(v) == to {
+            return v;
+        }
+        self.push(Inst::Cast(op, v), Some(to))
+    }
+
+    /// Changes the width of an integer.
+    fn resize(&mut self, v: Value, to: T, signed: bool) -> Value {
+        let from = self.ty(v);
+        if from == to {
+            return v;
+        }
+        if from == T::Ptr {
+            let i = self.cast_ir(CastOp::Bitcast, v, T::I64);
+            return self.resize(i, to, signed);
+        }
+        if to == T::Ptr {
+            let i = self.resize(v, T::I64, signed);
+            return self.cast_ir(CastOp::Bitcast, i, T::Ptr);
+        }
+        if to.bits() < from.bits() {
+            self.cast_ir(CastOp::Trunc, v, to)
+        } else {
+            self.cast_ir(if signed { CastOp::Sext } else { CastOp::Zext }, v, to)
+        }
+    }
+
+    fn load(&mut self, ty: T, addr: Value, off: i64) -> Value {
+        let (addr, off) = self.small_offset(addr, off);
+        self.push(Inst::Load(addr, off), Some(ty))
+    }
+
+    fn store(&mut self, v: Value, addr: Value, off: i64) {
+        let (addr, off) = self.small_offset(addr, off);
+        self.push(Inst::Store(v, addr, off), None);
+    }
+
+    /// An address and an offset that fits the instructions.
+    fn small_offset(&mut self, addr: Value, off: i64) -> (Value, i32) {
+        match i32::try_from(off) {
+            Ok(o) if o.unsigned_abs() < 1 << 20 => (addr, o),
+            _ => (self.ptr_add_const(addr, off), 0),
+        }
+    }
+
+    /// A slot of the frame, in the entry block.
+    fn slot(&mut self, size: u64, align: u64) -> Value {
+        let v =
+            self.func.add_inst(Inst::Slot { size: size.max(1) as u32, align: align.clamp(1, 16) as u32 }, Some(T::Ptr));
+        self.func.blocks[0].insts.push(v);
+        v
+    }
+
+    fn new_block(&mut self) -> Block {
+        self.func.add_block()
+    }
+
+    /// Ends the current block; what follows goes to a block nothing reaches.
+    fn term(&mut self, t: Term) {
+        self.func.blocks[self.cur.index()].term = t;
+        self.cur = self.func.add_block();
+    }
+
+    fn jump(&mut self, to: Block) {
+        self.term(Term::Jump(to));
+    }
+
+    fn switch_to(&mut self, b: Block) {
+        self.cur = b;
+    }
+
+    /// Jumps to a block and continues in it.
+    fn enter(&mut self, b: Block) {
+        self.jump(b);
+        self.switch_to(b);
+    }
+
+    fn ptr_add(&mut self, p: Value, off: Value) -> Value {
+        let pi = self.cast_ir(CastOp::Bitcast, p, T::I64);
+        let s = self.bin(IrBin::Add, pi, off);
+        self.cast_ir(CastOp::Bitcast, s, T::Ptr)
+    }
+
+    fn ptr_add_const(&mut self, p: Value, off: i64) -> Value {
+        if off == 0 {
+            return p;
+        }
+        let k = self.iconst(T::I64, off);
+        self.ptr_add(p, k)
+    }
+
+    fn addr_of_symbol(&mut self, sym: &str) -> Value {
+        self.push(Inst::Addr(sym.to_string()), Some(T::Ptr))
+    }
+
+    fn size(&self, t: &Type) -> u64 {
+        self.types.size(t)
+    }
+
+    // --- Memory ---
+
+    fn lv_addr(&mut self, lv: LV) -> Value {
+        self.ptr_add_const(lv.base, lv.off)
+    }
+
+    fn load_lv(&mut self, lv: LV, ty: &Type) -> Value {
+        let t = vt(ty);
+        let Some((b, w)) = lv.bits else { return self.load(t, lv.base, lv.off) };
+        let unit = self.load(t, lv.base, lv.off);
+        let bits = t.bits();
+        let up = self.iconst(t, (bits - b - w) as i64);
+        let shifted = self.bin(IrBin::Shl, unit, up);
+        let down = self.iconst(t, (bits - w) as i64);
+        let op = if ty.is_signed() { IrBin::AShr } else { IrBin::LShr };
+        self.bin(op, shifted, down)
+    }
+
+    fn store_lv(&mut self, lv: LV, v: Value, ty: &Type) {
+        let Some((b, w)) = lv.bits else { return self.store(v, lv.base, lv.off) };
+        let t = vt(ty);
+        let unit = self.load(t, lv.base, lv.off);
+        let mask: u64 = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        let keep = self.iconst(t, !(mask << b) as i64);
+        let cleared = self.bin(IrBin::And, unit, keep);
+        let m = self.iconst(t, mask as i64);
+        let vm = self.bin(IrBin::And, v, m);
+        let sh = self.iconst(t, b as i64);
+        let placed = self.bin(IrBin::Shl, vm, sh);
+        let new = self.bin(IrBin::Or, cleared, placed);
+        self.store(new, lv.base, lv.off);
+    }
+
+    /// Copies `size` bytes.
+    fn copy(&mut self, dst: Value, doff: i64, src: Value, soff: i64, size: u64, align: u64) {
+        if size > 128 {
+            let d = self.ptr_add_const(dst, doff);
+            let s = self.ptr_add_const(src, soff);
+            let n = self.iconst(T::I64, size as i64);
+            self.push(Inst::Call("memcpy".into(), vec![d, s, n]), Some(T::Ptr));
+            return;
+        }
+        let mut o = 0;
+        while o < size {
+            let chunk = [8u64, 4, 2, 1].into_iter().find(|&c| c <= size - o && c <= align.max(1)).unwrap_or(1);
+            let t = match chunk {
+                8 => T::I64,
+                4 => T::I32,
+                2 => T::I16,
+                _ => T::I8,
+            };
+            let v = self.load(t, src, soff + o as i64);
+            self.store(v, dst, doff + o as i64);
+            o += chunk;
+        }
+    }
+
+    /// Fills `size` bytes with zeros.
+    fn zero(&mut self, dst: Value, off: i64, size: u64, align: u64) {
+        if size > 128 {
+            let d = self.ptr_add_const(dst, off);
+            let z = self.iconst(T::I32, 0);
+            let n = self.iconst(T::I64, size as i64);
+            self.push(Inst::Call("memset".into(), vec![d, z, n]), Some(T::Ptr));
+            return;
+        }
+        let mut o = 0;
+        while o < size {
+            let chunk = [8u64, 4, 2, 1].into_iter().find(|&c| c <= size - o && c <= align.max(1)).unwrap_or(1);
+            let t = match chunk {
+                8 => T::I64,
+                4 => T::I32,
+                2 => T::I16,
+                _ => T::I8,
+            };
+            let z = self.iconst(t, 0);
+            self.store(z, dst, off + o as i64);
+            o += chunk;
+        }
+    }
+
+    // --- Conversions ---
+
+    /// Converts a scalar from one C type to another.
+    fn conv(&mut self, v: Value, from: &Type, to: &Type) -> Value {
+        if to.is_void() || from == to {
+            return v;
+        }
+        let (ft, tt) = (self.ty(v), vt(to));
+        if to.is_bool() {
+            let c = if from.is_float() {
+                let z = self.fconst(ft, 0.0);
+                self.fcmp(FCond::Ne, v, z)
+            } else {
+                let z = self.iconst(ft, 0);
+                self.icmp(ICond::Ne, v, z)
+            };
+            return c;
+        }
+        match (from.is_float(), to.is_float()) {
+            (true, true) => {
+                if ft == tt {
+                    v
+                } else if tt == T::F64 {
+                    self.cast_ir(CastOp::FExt, v, T::F64)
+                } else {
+                    self.cast_ir(CastOp::FTrunc, v, T::F32)
+                }
+            }
+            (false, true) => {
+                let op = if from.is_signed() || from.is_pointer() { CastOp::SIToF } else { CastOp::UIToF };
+                let v = if ft == T::Ptr { self.cast_ir(CastOp::Bitcast, v, T::I64) } else { v };
+                self.cast_ir(op, v, tt)
+            }
+            (true, false) => {
+                if tt.bits() < 32 || tt == T::Ptr {
+                    let i = self.cast_ir(if to.is_signed() { CastOp::FToSI } else { CastOp::FToUI }, v, T::I32);
+                    return self.resize(i, tt, to.is_signed());
+                }
+                self.cast_ir(if to.is_signed() { CastOp::FToSI } else { CastOp::FToUI }, v, tt)
+            }
+            (false, false) => self.resize(v, tt, from.is_signed()),
+        }
+    }
+
+    /// Whether a scalar is not zero, as an `i8`.
+    fn truth(&mut self, v: Value) -> Value {
+        let t = self.ty(v);
+        if t.is_float() {
+            let z = self.fconst(t, 0.0);
+            self.fcmp(FCond::Ne, v, z)
+        } else {
+            let z = self.iconst(t, 0);
+            self.icmp(ICond::Ne, v, z)
+        }
+    }
+
+    // --- Function ---
+
+    fn run(&mut self) -> Result<()> {
+        let def = self.def;
+        let fty = def.ty.clone();
+        let entry = self.func.add_block();
+        self.cur = entry;
+        let sig = abi::signature(&fty.params, &fty.ret, self.arch, self.types);
+        self.ret_class = sig.ret.clone();
+        self.func.linkage = def.linkage;
+        self.func.ret = sig.ir_ret;
+        self.func.extra_rets = sig.extra_rets.clone();
+        // Every local gets its slot first; parameters passed by address use
+        // the caller's copy.
+        let mut slots = vec![];
+        for l in &def.locals {
+            slots.push(Some(self.types.size(&l.ty).next_multiple_of(8).max(1)));
+        }
+        self.func.params = if fty.variadic { abi::variadic_params(self.arch) } else { sig.ir_params.clone() };
+        let incoming: Vec<Value> = (0..self.func.params.len() as u32)
+            .map(|i| self.push(Inst::Param(i), Some(self.func.params[i as usize])))
+            .collect();
+        for (i, l) in def.locals.iter().enumerate() {
+            let size = slots[i].expect("set");
+            let align = self.types.align(&l.ty).max(l.align);
+            let s = self.slot(size, align);
+            self.locals.push(s);
+        }
+        if fty.variadic {
+            self.variadic_entry(&sig, &incoming)?;
+        } else {
+            let mut k = 0;
+            if sig.sret {
+                self.sret = Some(incoming[0]);
+                k = 1;
+            }
+            for (pi, class) in sig.params.iter().enumerate() {
+                let local = def.params[pi] as usize;
+                let lty = def.locals[local].ty.clone();
+                let slot = self.locals[local];
+                match class {
+                    Class::Ignore => {}
+                    Class::Scalar(_) => {
+                        let v = self.resize_param(incoming[k], &lty);
+                        self.store(v, slot, 0);
+                        k += 1;
+                    }
+                    Class::Pieces(ps) => {
+                        for (_, off) in ps {
+                            self.store(incoming[k], slot, *off as i64);
+                            k += 1;
+                        }
+                    }
+                    Class::Indirect => {
+                        self.locals[local] = incoming[k];
+                        k += 1;
+                    }
+                }
+            }
+        }
+        let body = self.new_block();
+        self.jump_from_entry(body);
+        self.stmt(&def.body)?;
+        // Falling off the end: main gives 0, others an unspecified value.
+        self.default_return();
+        Ok(())
+    }
+
+    fn jump_from_entry(&mut self, body: Block) {
+        self.func.blocks[0].term = Term::Jump(body);
+        self.cur = body;
+    }
+
+    /// The value of a parameter received as an `i32`, to the width of its
+    /// type.
+    fn resize_param(&mut self, v: Value, ty: &Type) -> Value {
+        let want = vt(ty);
+        match self.ty(v) {
+            t if t == want => v,
+            T::I64 if want == T::Ptr => self.cast_ir(CastOp::Bitcast, v, T::Ptr),
+            T::F64 if want == T::F32 => {
+                let i = self.cast_ir(CastOp::Bitcast, v, T::I64);
+                let i = self.cast_ir(CastOp::Trunc, i, T::I32);
+                self.cast_ir(CastOp::Bitcast, i, T::F32)
+            }
+            _ => self.resize(v, want, ty.is_signed()),
+        }
+    }
+
+    fn default_return(&mut self) {
+        let extras = self.func.extra_rets.clone();
+        for (i, t) in extras.iter().enumerate() {
+            let z = self.zero_of(*t);
+            self.push(Inst::RetExtra(i as u32 + 1, z), None);
+        }
+        let v = match self.func.ret {
+            None => None,
+            Some(T::Ptr) if self.sret.is_some() => self.sret,
+            Some(t) => Some(self.zero_of(t)),
+        };
+        self.term(Term::Ret(v));
+    }
+
+    /// The entry of a function with variable arguments: its fixed
+    /// parameters from the registers and stack words received, and the
+    /// save areas `va_start` points into.
+    fn variadic_entry(&mut self, sig: &abi::Sig, incoming: &[Value]) -> Result<()> {
+        let def = self.def;
+        // The scalar values of the fixed parameters, as the convention
+        // places them.
+        let mut pieces: Vec<(T, bool)> = vec![];
+        if sig.sret {
+            pieces.push((T::Ptr, false));
+        }
+        for c in &sig.params {
+            match c {
+                Class::Ignore => {}
+                Class::Scalar(t) => pieces.push((*t, false)),
+                Class::Pieces(ps) => pieces.extend(ps.iter().map(|p| (p.0, false))),
+                Class::Indirect => pieces.push((T::Ptr, false)),
+            }
+        }
+        let slots = abi::assign_slots(&pieces, self.arch);
+        let mut vals = vec![];
+        for (&(t, _), &s) in pieces.iter().zip(&slots) {
+            let v = incoming[abi::variadic_index(s, self.arch)];
+            let v = match (self.ty(v), t) {
+                (a, b) if a == b => v,
+                (T::I64, T::Ptr) => self.cast_ir(CastOp::Bitcast, v, T::Ptr),
+                (T::I64, T::I32) => self.cast_ir(CastOp::Trunc, v, T::I32),
+                (T::I64, T::F64) => self.cast_ir(CastOp::Bitcast, v, T::F64),
+                (T::I64, T::F32) => {
+                    let i = self.cast_ir(CastOp::Trunc, v, T::I32);
+                    self.cast_ir(CastOp::Bitcast, i, T::F32)
+                }
+                (T::F64, T::F32) => {
+                    let i = self.cast_ir(CastOp::Bitcast, v, T::I64);
+                    let i = self.cast_ir(CastOp::Trunc, i, T::I32);
+                    self.cast_ir(CastOp::Bitcast, i, T::F32)
+                }
+                (T::F64, T::I32) | (T::F64, T::I64) | (T::F64, T::Ptr) => {
+                    let i = self.cast_ir(CastOp::Bitcast, v, T::I64);
+                    self.resize(i, t, false)
+                }
+                _ => v,
+            };
+            vals.push(v);
+        }
+        let mut k = 0;
+        if sig.sret {
+            self.sret = Some(vals[0]);
+            k = 1;
+        }
+        for (pi, class) in sig.params.iter().enumerate() {
+            let local = def.params[pi] as usize;
+            let lty = def.locals[local].ty.clone();
+            let slot = self.locals[local];
+            match class {
+                Class::Ignore => {}
+                Class::Scalar(_) => {
+                    let v = self.resize_param(vals[k], &lty);
+                    self.store(v, slot, 0);
+                    k += 1;
+                }
+                Class::Pieces(ps) => {
+                    for (_, off) in ps {
+                        self.store(vals[k], slot, *off as i64);
+                        k += 1;
+                    }
+                }
+                Class::Indirect => {
+                    self.locals[local] = vals[k];
+                    k += 1;
+                }
+            }
+        }
+        let fixed_gpr = slots.iter().filter(|s| matches!(s, Slot::Gpr(_))).count();
+        let fixed_fpr = slots.iter().filter(|s| matches!(s, Slot::Fpr(_))).count();
+        let fixed_stack = slots.iter().filter(|s| matches!(s, Slot::Stack(_))).count();
+        let (ng, nf) = (abi::gpr_count(self.arch), abi::fpr_count(self.arch));
+        let save = match self.arch {
+            Arch::X86_64 => {
+                let area = self.slot(48 + 16 * 8, 16);
+                for (i, &v) in incoming[..ng].iter().enumerate() {
+                    self.store(v, area, 8 * i as i64);
+                }
+                for j in 0..nf {
+                    self.store(incoming[ng + j], area, 48 + 16 * j as i64);
+                }
+                let stack = self.slot(8 * VA_STACK_WORDS as u64, 8);
+                for s in 0..VA_STACK_WORDS {
+                    self.store(incoming[ng + nf + s], stack, 8 * s as i64);
+                }
+                VaSave { gpr: area, fpr: area, stack, fixed_gpr, fixed_fpr, fixed_stack }
+            }
+            Arch::Aarch64 => {
+                let gpr = self.slot(8 * ng as u64, 16);
+                for (i, &v) in incoming[..ng].iter().enumerate() {
+                    self.store(v, gpr, 8 * i as i64);
+                }
+                let fpr = self.slot(16 * nf as u64, 16);
+                for j in 0..nf {
+                    self.store(incoming[ng + j], fpr, 16 * j as i64);
+                }
+                let stack = self.slot(8 * VA_STACK_WORDS as u64, 8);
+                for s in 0..VA_STACK_WORDS {
+                    self.store(incoming[ng + nf + s], stack, 8 * s as i64);
+                }
+                VaSave { gpr, fpr, stack, fixed_gpr, fixed_fpr, fixed_stack }
+            }
+            _ => {
+                // One area: the integer registers, then the stack words.
+                let area = self.slot(8 * (ng + VA_STACK_WORDS) as u64, 16);
+                for (i, &v) in incoming[..ng].iter().enumerate() {
+                    self.store(v, area, 8 * i as i64);
+                }
+                for s in 0..VA_STACK_WORDS {
+                    self.store(incoming[ng + nf + s], area, 8 * (ng + s) as i64);
+                }
+                VaSave { gpr: area, fpr: area, stack: area, fixed_gpr, fixed_fpr, fixed_stack }
+            }
+        };
+        self.va = Some(save);
+        Ok(())
+    }
+
+    // --- Statements ---
+
+    fn label_block(&mut self, name: &Rc<str>) -> Block {
+        if let Some(b) = self.labels.get(name) {
+            return *b;
+        }
+        let b = self.new_block();
+        self.labels.insert(name.clone(), b);
+        b
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> Result<()> {
+        match s {
+            Stmt::Empty => {}
+            Stmt::Expr(e) => {
+                self.expr(e)?;
+            }
+            Stmt::Decl(items) => {
+                for (id, init) in items {
+                    if let Some(init) = init {
+                        let base = self.locals[*id as usize];
+                        let ty = self.def.locals[*id as usize].ty.clone();
+                        self.init_object(base, &ty, init)?;
+                    }
+                }
+            }
+            Stmt::Block(stmts) => {
+                for s in stmts {
+                    self.stmt(s)?;
+                }
+            }
+            Stmt::If(c, then, other) => {
+                let (tb, eb, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.cond_branch(c, tb, if other.is_some() { eb } else { end })?;
+                self.switch_to(tb);
+                self.stmt(then)?;
+                self.jump(end);
+                if let Some(o) = other {
+                    self.switch_to(eb);
+                    self.stmt(o)?;
+                    self.jump(end);
+                }
+                self.switch_to(end);
+            }
+            Stmt::While(c, body) => {
+                let (head, bb, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.enter(head);
+                self.cond_branch(c, bb, end)?;
+                self.switch_to(bb);
+                self.loop_body(body, end, head)?;
+                self.jump(head);
+                self.switch_to(end);
+            }
+            Stmt::DoWhile(body, c) => {
+                let (bb, test, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.enter(bb);
+                self.loop_body(body, end, test)?;
+                self.enter(test);
+                self.cond_branch(c, bb, end)?;
+                self.switch_to(end);
+            }
+            Stmt::For(init, c, step, body) => {
+                if let Some(i) = init {
+                    self.stmt(i)?;
+                }
+                let (head, bb, next, end) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());
+                self.enter(head);
+                match c {
+                    Some(c) => self.cond_branch(c, bb, end)?,
+                    None => self.jump(bb),
+                }
+                self.switch_to(bb);
+                self.loop_body(body, end, next)?;
+                self.enter(next);
+                if let Some(s) = step {
+                    self.expr(s)?;
+                }
+                self.jump(head);
+                self.switch_to(end);
+            }
+            Stmt::Switch(e, body, cases, has_default) => {
+                let v = self.rval(e)?;
+                let t = self.ty(v);
+                let end = self.new_block();
+                let blocks: Vec<Block> = cases.iter().map(|_| self.func.add_block()).collect();
+                let default = if *has_default { Some(self.new_block()) } else { None };
+                let mut list = vec![];
+                for (n, &(lo, hi)) in cases.iter().enumerate() {
+                    let (lo, hi) = (lo as i64, hi as i64);
+                    let count =
+                        if e.ty.is_signed() { hi.wrapping_sub(lo) as u64 } else { (hi as u64).wrapping_sub(lo as u64) };
+                    if count > 4096 {
+                        return err(e.loc, "a case range of more than 4096 values");
+                    }
+                    for k in 0..=count {
+                        list.push(((lo as u64).wrapping_add(k) & t.mask(), blocks[n]));
+                    }
+                }
+                self.term(Term::Switch(v, list, default.unwrap_or(end)));
+                self.switches.push((blocks, default));
+                self.breaks.push(end);
+                let r = self.stmt(body);
+                self.breaks.pop();
+                self.switches.pop();
+                r?;
+                self.enter(end);
+            }
+            Stmt::Case(n, s) => {
+                let b = self.switches.last().expect("in a switch").0[*n];
+                self.enter(b);
+                self.stmt(s)?;
+            }
+            Stmt::Default(s) => {
+                let b = self.switches.last().expect("in a switch").1.expect("has a default");
+                self.enter(b);
+                self.stmt(s)?;
+            }
+            Stmt::Label(name, s, _) => {
+                let b = self.label_block(name);
+                self.enter(b);
+                self.stmt(s)?;
+            }
+            Stmt::Goto(name, _) => {
+                let b = self.label_block(name);
+                self.jump(b);
+            }
+            Stmt::Break => {
+                let b = *self.breaks.last().expect("checked by the parser");
+                self.jump(b);
+            }
+            Stmt::Continue => {
+                let b = *self.conts.last().expect("checked by the parser");
+                self.jump(b);
+            }
+            Stmt::Return(e, _) => self.ret(e.as_ref())?,
+        }
+        Ok(())
+    }
+
+    fn loop_body(&mut self, body: &Stmt, brk: Block, cont: Block) -> Result<()> {
+        self.breaks.push(brk);
+        self.conts.push(cont);
+        let r = self.stmt(body);
+        self.breaks.pop();
+        self.conts.pop();
+        r
+    }
+
+    fn ret(&mut self, e: Option<&Expr>) -> Result<()> {
+        let class = self.ret_class.clone();
+        let Some(e) = e else {
+            if self.func.ret.is_some() {
+                self.default_return();
+            } else {
+                self.term(Term::Ret(None));
+            }
+            return Ok(());
+        };
+        match class {
+            Class::Ignore => {
+                self.expr(e)?;
+                if self.func.ret.is_some() {
+                    self.default_return();
+                } else {
+                    self.term(Term::Ret(None));
+                }
+            }
+            Class::Scalar(t) => {
+                let v = self.rval(e)?;
+                let v = self.widen_arg(v, &e.ty, t);
+                self.term(Term::Ret(Some(v)));
+            }
+            Class::Pieces(ps) => {
+                let src = self.mem(e)?;
+                let size = self.size(&e.ty);
+                let align = self.types.align(&e.ty);
+                let tmp = self.slot(size.next_multiple_of(8), 8);
+                self.copy(tmp, 0, src, 0, size, align);
+                let vals: Vec<Value> = ps.iter().map(|&(t, off)| self.load(t, tmp, off as i64)).collect();
+                for (i, &v) in vals.iter().enumerate().skip(1) {
+                    self.push(Inst::RetExtra(i as u32, v), None);
+                }
+                self.term(Term::Ret(Some(vals[0])));
+            }
+            Class::Indirect => {
+                let src = self.mem(e)?;
+                let dst = self.sret.expect("a hidden pointer");
+                let size = self.size(&e.ty);
+                let align = self.types.align(&e.ty);
+                self.copy(dst, 0, src, 0, size, align);
+                self.term(Term::Ret(Some(dst)));
+            }
+        }
+        Ok(())
+    }
+
+    /// A scalar argument or result in its type of the convention: small
+    /// integers extended to `i32`.
+    fn widen_arg(&mut self, v: Value, ty: &Type, want: T) -> Value {
+        let have = self.ty(v);
+        if have == want {
+            return v;
+        }
+        if have.is_float() || want.is_float() {
+            return v;
+        }
+        self.resize(v, want, ty.is_signed())
+    }
+
+    /// Initializes an object: zeros where the initializer says nothing.
+    fn init_object(&mut self, base: Value, ty: &Type, init: &Init) -> Result<()> {
+        let size = self.size(ty);
+        let align = self.types.align(ty);
+        let whole = init.items.len() == 1
+            && init.items[0].offset == 0
+            && match &init.items[0].kind {
+                InitKind::Scalar(e, None) => self.size(&e.ty) == size,
+                InitKind::Copy(e) => self.size(&e.ty) == size,
+                InitKind::Bytes(b) => b.len() as u64 == size,
+                _ => false,
+            };
+        if !whole {
+            self.zero(base, 0, size, align);
+        }
+        for item in &init.items {
+            let off = item.offset as i64;
+            match &item.kind {
+                InitKind::Scalar(e, bits) => {
+                    let v = self.rval(e)?;
+                    self.store_lv(LV { base, off, bits: *bits }, v, &e.ty);
+                }
+                InitKind::Copy(e) => {
+                    let src = self.mem(e)?;
+                    let n = self.size(&e.ty);
+                    let a = self.types.align(&e.ty);
+                    self.copy(base, off, src, 0, n, a);
+                }
+                InitKind::Bytes(b) => {
+                    if b.len() > 256 {
+                        let name = format!("{}.init.{}", self.def.name, self.extra_data.len());
+                        self.extra_data.push(Data {
+                            name: name.clone(),
+                            linkage: Linkage::Local,
+                            writable: false,
+                            align: 8,
+                            bytes: b.clone(),
+                            relocs: vec![],
+                        });
+                        let src = self.addr_of_symbol(&name);
+                        self.copy(base, off, src, 0, b.len() as u64, 1);
+                    } else {
+                        let mut o = 0;
+                        while o < b.len() {
+                            let n = [8usize, 4, 2, 1].into_iter().find(|&c| c <= b.len() - o).unwrap_or(1);
+                            let mut word = [0u8; 8];
+                            word[..n].copy_from_slice(&b[o..o + n]);
+                            let t = match n {
+                                8 => T::I64,
+                                4 => T::I32,
+                                2 => T::I16,
+                                _ => T::I8,
+                            };
+                            let k = self.iconst(t, u64::from_le_bytes(word) as i64);
+                            self.store(k, base, off + o as i64);
+                            o += n;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- Conditions ---
+
+    fn cond_branch(&mut self, e: &Expr, t: Block, f: Block) -> Result<()> {
+        match &e.kind {
+            ExprKind::LogAnd(a, b) => {
+                let mid = self.new_block();
+                self.cond_branch(a, mid, f)?;
+                self.switch_to(mid);
+                self.cond_branch(b, t, f)
+            }
+            ExprKind::LogOr(a, b) => {
+                let mid = self.new_block();
+                self.cond_branch(a, t, mid)?;
+                self.switch_to(mid);
+                self.cond_branch(b, t, f)
+            }
+            ExprKind::Unary(UnOp::LogNot, x) => self.cond_branch(x, f, t),
+            ExprKind::Binary(op, a, b) if op.is_comparison() => {
+                let c = self.compare(*op, a, b)?;
+                self.term(Term::Br(c, t, f));
+                Ok(())
+            }
+            _ => {
+                let v = self.rval(e)?;
+                let c = self.truth(v);
+                self.term(Term::Br(c, t, f));
+                Ok(())
+            }
+        }
+    }
+
+    fn compare(&mut self, op: ast::BinOp, a: &Expr, b: &Expr) -> Result<Value> {
+        let x = self.rval(a)?;
+        let y = self.rval(b)?;
+        Ok(if a.ty.is_float() { self.fcmp(fcond(op), x, y) } else { self.icmp(icond(op, a.ty.is_signed()), x, y) })
+    }
+
+    // --- Expressions ---
+
+    /// A scalar value.
+    fn rval(&mut self, e: &Expr) -> Result<Value> {
+        match self.expr(e)? {
+            RV::Val(v) => Ok(v),
+            _ => err(e.loc, "internal error: expected a scalar value"),
+        }
+    }
+
+    /// The address of a structure value.
+    fn mem(&mut self, e: &Expr) -> Result<Value> {
+        match self.expr(e)? {
+            RV::Mem(v) => Ok(v),
+            _ => err(e.loc, "internal error: expected a structure"),
+        }
+    }
+
+    fn lvalue(&mut self, e: &Expr) -> Result<LV> {
+        let plain = |base| Ok(LV { base, off: 0, bits: None });
+        match &e.kind {
+            ExprKind::Local(id) => plain(self.locals[*id as usize]),
+            ExprKind::Global(sym) if !e.ty.is_func() && !self.data_names.contains(sym) => {
+                if !self.extern_cells.contains(sym) {
+                    self.extern_cells.push(sym.clone());
+                }
+                let cell = self.addr_of_symbol(&extern_cell(sym));
+                let a = self.load(T::Ptr, cell, 0);
+                plain(a)
+            }
+            ExprKind::Global(sym) => {
+                let a = self.addr_of_symbol(sym);
+                plain(a)
+            }
+            ExprKind::Str(id) => {
+                let a = self.addr_of_symbol(&str_symbol(*id));
+                plain(a)
+            }
+            ExprKind::Deref(p) => {
+                if let ExprKind::PtrAdd(q, i, scale) = &p.kind
+                    && let ExprKind::Int(k) = i.kind
+                {
+                    let off = (k as i64).wrapping_mul(*scale as i64);
+                    if off.unsigned_abs() < 1 << 20 {
+                        let base = self.rval(q)?;
+                        return Ok(LV { base, off, bits: None });
+                    }
+                }
+                let base = self.rval(p)?;
+                plain(base)
+            }
+            ExprKind::Member(b, f) => {
+                let mut lv = self.lvalue(b)?;
+                lv.off += f.offset as i64;
+                lv.bits = f.bits;
+                Ok(lv)
+            }
+            ExprKind::CompoundLocal(id, init) => {
+                let base = self.locals[*id as usize];
+                let ty = self.def.locals[*id as usize].ty.clone();
+                self.init_object(base, &ty, init)?;
+                plain(base)
+            }
+            _ if e.ty.is_record() => {
+                let a = self.mem(e)?;
+                plain(a)
+            }
+            _ => err(e.loc, "internal error: not an lvalue"),
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) -> Result<RV> {
+        let ty = &e.ty;
+        Ok(match &e.kind {
+            ExprKind::Int(v) => RV::Val(self.iconst(vt(ty), *v as i64)),
+            ExprKind::Float(f) => RV::Val(self.fconst(vt(ty), *f)),
+            ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::Str(_)
+            | ExprKind::Deref(_)
+            | ExprKind::Member(..)
+            | ExprKind::CompoundLocal(..) => {
+                if ty.is_func() {
+                    return err(e.loc, "internal error: a function used as a value");
+                }
+                let lv = self.lvalue(e)?;
+                if ty.is_record() || ty.is_array() {
+                    RV::Mem(self.lv_addr(lv))
+                } else if ty.is_void() {
+                    RV::None
+                } else {
+                    RV::Val(self.load_lv(lv, ty))
+                }
+            }
+            ExprKind::Decay(x) | ExprKind::Addr(x) => {
+                if let ExprKind::Global(sym) = &x.kind
+                    && x.ty.is_func()
+                {
+                    return Ok(RV::Val(self.addr_of_symbol(sym)));
+                }
+                let lv = self.lvalue(x)?;
+                RV::Val(self.lv_addr(lv))
+            }
+            ExprKind::Unary(op, x) => {
+                let v = self.rval(x)?;
+                let t = self.ty(v);
+                RV::Val(match op {
+                    UnOp::Neg if t.is_float() => self.push(Inst::Unary(IrUn::FNeg, v), Some(t)),
+                    UnOp::Neg => self.push(Inst::Unary(IrUn::Neg, v), Some(t)),
+                    UnOp::BitNot => self.push(Inst::Unary(IrUn::Not, v), Some(t)),
+                    UnOp::LogNot => {
+                        let c = self.truth(v);
+                        let one = self.iconst(T::I8, 1);
+                        let n = self.bin(IrBin::Xor, c, one);
+                        self.resize(n, T::I32, false)
+                    }
+                })
+            }
+            ExprKind::Binary(op, a, b) => {
+                if op.is_comparison() {
+                    let c = self.compare(*op, a, b)?;
+                    return Ok(RV::Val(self.resize(c, T::I32, false)));
+                }
+                let x = self.rval(a)?;
+                let y = self.rval(b)?;
+                RV::Val(self.arith(*op, x, y, &a.ty))
+            }
+            ExprKind::PtrAdd(p, i, scale) => {
+                let pv = self.rval(p)?;
+                let iv = self.rval(i)?;
+                let off = self.scale(iv, *scale);
+                RV::Val(self.ptr_add(pv, off))
+            }
+            ExprKind::PtrDiff(a, b, scale) => {
+                let x = self.rval(a)?;
+                let y = self.rval(b)?;
+                let x = self.cast_ir(CastOp::Bitcast, x, T::I64);
+                let y = self.cast_ir(CastOp::Bitcast, y, T::I64);
+                let d = self.bin(IrBin::Sub, x, y);
+                RV::Val(if *scale > 1 {
+                    let s = self.iconst(T::I64, *scale as i64);
+                    self.bin(IrBin::SDiv, d, s)
+                } else {
+                    d
+                })
+            }
+            ExprKind::LogAnd(..) | ExprKind::LogOr(..) => {
+                let tmp = self.slot(4, 4);
+                let (t, f, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.cond_branch(e, t, f)?;
+                self.switch_to(t);
+                let one = self.iconst(T::I32, 1);
+                self.store(one, tmp, 0);
+                self.jump(end);
+                self.switch_to(f);
+                let zero = self.iconst(T::I32, 0);
+                self.store(zero, tmp, 0);
+                self.jump(end);
+                self.switch_to(end);
+                RV::Val(self.load(T::I32, tmp, 0))
+            }
+            ExprKind::Assign(l, r) => {
+                if ty.is_record() {
+                    let src = self.mem(r)?;
+                    let lv = self.lvalue(l)?;
+                    let n = self.size(ty);
+                    let a = self.types.align(ty);
+                    self.copy(lv.base, lv.off, src, 0, n, a);
+                    return Ok(RV::Mem(self.lv_addr(lv)));
+                }
+                let v = self.rval(r)?;
+                let lv = self.lvalue(l)?;
+                self.store_lv(lv, v, ty);
+                if lv.bits.is_some() { RV::Val(self.load_lv(lv, ty)) } else { RV::Val(v) }
+            }
+            ExprKind::CompoundAssign(op, l, r, comp, scale) => {
+                let rv = self.rval(r)?;
+                let lv = self.lvalue(l)?;
+                let old = self.load_lv(lv, ty);
+                let new = if ty.is_pointer() {
+                    let mut off = self.scale(rv, *scale);
+                    if *op == ast::BinOp::Sub {
+                        off = self.push(Inst::Unary(IrUn::Neg, off), Some(T::I64));
+                    }
+                    self.ptr_add(old, off)
+                } else {
+                    let o = self.conv(old, ty, comp);
+                    let res = self.arith(*op, o, rv, comp);
+                    self.conv(res, comp, ty)
+                };
+                self.store_lv(lv, new, ty);
+                if lv.bits.is_some() { RV::Val(self.load_lv(lv, ty)) } else { RV::Val(new) }
+            }
+            ExprKind::IncDec(prefix, inc, x, step) => {
+                let lv = self.lvalue(x)?;
+                let old = self.load_lv(lv, ty);
+                let new = if ty.is_pointer() {
+                    self.ptr_add_const(old, if *inc { *step as i64 } else { -(*step as i64) })
+                } else if ty.is_float() {
+                    let t = self.ty(old);
+                    let one = self.fconst(t, 1.0);
+                    self.bin(if *inc { IrBin::FAdd } else { IrBin::FSub }, old, one)
+                } else {
+                    let p = promote(ty);
+                    let o = self.conv(old, ty, &p);
+                    let one = self.iconst(vt(&p), 1);
+                    let r = self.bin(if *inc { IrBin::Add } else { IrBin::Sub }, o, one);
+                    self.conv(r, &p, ty)
+                };
+                self.store_lv(lv, new, ty);
+                if *prefix {
+                    if lv.bits.is_some() { RV::Val(self.load_lv(lv, ty)) } else { RV::Val(new) }
+                } else {
+                    RV::Val(old)
+                }
+            }
+            ExprKind::Cond(c, a, b) => {
+                let (tb, fb, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.cond_branch(c, tb, fb)?;
+                if ty.is_void() {
+                    self.switch_to(tb);
+                    self.expr(a)?;
+                    self.jump(end);
+                    self.switch_to(fb);
+                    self.expr(b)?;
+                    self.jump(end);
+                    self.switch_to(end);
+                    return Ok(RV::None);
+                }
+                let record = ty.is_record();
+                let t = if record { T::Ptr } else { vt(ty) };
+                let tmp = self.slot(t.bytes() as u64, t.bytes() as u64);
+                for (blk, x) in [(tb, a), (fb, b)] {
+                    self.switch_to(blk);
+                    let v = match self.expr(x)? {
+                        RV::Val(v) | RV::Mem(v) => v,
+                        RV::None => return err(x.loc, "internal error: no value"),
+                    };
+                    self.store(v, tmp, 0);
+                    self.jump(end);
+                }
+                self.switch_to(end);
+                let v = self.load(t, tmp, 0);
+                if record { RV::Mem(v) } else { RV::Val(v) }
+            }
+            ExprKind::Comma(a, b) => {
+                self.expr(a)?;
+                self.expr(b)?
+            }
+            ExprKind::Call(callee, fty, args) => self.call(callee, fty, args, ty, e.loc)?,
+            ExprKind::Cast(x) => {
+                let v = self.expr(x)?;
+                if ty.is_void() {
+                    return Ok(RV::None);
+                }
+                match v {
+                    RV::Val(v) => RV::Val(self.conv(v, &x.ty, ty)),
+                    other => other,
+                }
+            }
+            ExprKind::VaStart(ap) => {
+                self.va_start(ap)?;
+                RV::None
+            }
+            ExprKind::VaArg(ap) => RV::Val(self.va_arg(ap, ty)?),
+            ExprKind::VaCopy(d, s) => {
+                let dst = self.va_list_addr(d)?;
+                match self.arch {
+                    Arch::X86_64 | Arch::Aarch64 => {
+                        let src = self.va_list_addr(s)?;
+                        let n = if self.arch == Arch::X86_64 { 24 } else { 32 };
+                        self.copy(dst, 0, src, 0, n, 8);
+                    }
+                    _ => {
+                        let v = self.rval(s)?;
+                        self.store(v, dst, 0);
+                    }
+                }
+                RV::None
+            }
+            ExprKind::StmtExpr(stmts) => {
+                let Some((last, rest)) = stmts.split_last() else { return Ok(RV::None) };
+                for s in rest {
+                    self.stmt(s)?;
+                }
+                match last {
+                    Stmt::Expr(x) => self.expr(x)?,
+                    s => {
+                        self.stmt(s)?;
+                        RV::None
+                    }
+                }
+            }
+            ExprKind::SysWrite(args) => {
+                let vals = args.iter().map(|a| self.rval(a)).collect::<Result<Vec<_>>>()?;
+                RV::Val(self.push(Inst::Sys(SysOp::Write, vals), Some(T::I64)))
+            }
+            ExprKind::SysExit(a) => {
+                let v = self.rval(a)?;
+                self.push(Inst::Sys(SysOp::Exit, vec![v]), None);
+                RV::None
+            }
+            ExprKind::Trap => {
+                self.term(Term::Trap);
+                RV::None
+            }
+            ExprKind::Builtin(op, args) => RV::Val(self.builtin(*op, args, ty)?),
+        })
+    }
+
+    fn select(&mut self, c: Value, a: Value, b: Value) -> Value {
+        let t = self.ty(a);
+        self.push(Inst::Select(c, a, b), Some(t))
+    }
+
+    /// The number of bits set in an integer, with shifts and masks.
+    fn popcount(&mut self, x: Value) -> Value {
+        let t = self.ty(x);
+        let x = self.resize(x, T::I64, false);
+        let k = |g: &mut Self, v: u64| g.iconst(T::I64, v as i64);
+        let (c1, c2, c4, c01) = (k(self, 1), k(self, 2), k(self, 4), k(self, 0x0101_0101_0101_0101));
+        let m1 = k(self, 0x5555_5555_5555_5555);
+        let m2 = k(self, 0x3333_3333_3333_3333);
+        let m4 = k(self, 0x0f0f_0f0f_0f0f_0f0f);
+        let s = self.bin(IrBin::LShr, x, c1);
+        let s = self.bin(IrBin::And, s, m1);
+        let x = self.bin(IrBin::Sub, x, s);
+        let a = self.bin(IrBin::And, x, m2);
+        let s = self.bin(IrBin::LShr, x, c2);
+        let s = self.bin(IrBin::And, s, m2);
+        let x = self.bin(IrBin::Add, a, s);
+        let s = self.bin(IrBin::LShr, x, c4);
+        let x = self.bin(IrBin::Add, x, s);
+        let x = self.bin(IrBin::And, x, m4);
+        let x = self.bin(IrBin::Mul, x, c01);
+        let c56 = k(self, 56);
+        let x = self.bin(IrBin::LShr, x, c56);
+        self.resize(x, t, false)
+    }
+
+    fn builtin(&mut self, op: Builtin, args: &[Expr], ty: &Type) -> Result<Value> {
+        if let Builtin::Overflow(op) = op {
+            return self.overflow(op, args);
+        }
+        let vals = args.iter().map(|a| self.rval(a)).collect::<Result<Vec<_>>>()?;
+        let x = vals[0];
+        let t = self.ty(x);
+        let int = |g: &mut Self, v: Value| g.resize(v, T::I32, false);
+        Ok(match op {
+            Builtin::Popcount => {
+                let n = self.popcount(x);
+                int(self, n)
+            }
+            Builtin::Parity => {
+                let n = self.popcount(x);
+                let n = int(self, n);
+                let one = self.iconst(T::I32, 1);
+                self.bin(IrBin::And, n, one)
+            }
+            Builtin::Clz => {
+                // Every bit below the highest set one set, then counted.
+                let mut v = x;
+                let mut sh = 1;
+                while sh < t.bits() {
+                    let c = self.iconst(t, sh as i64);
+                    let s = self.bin(IrBin::LShr, v, c);
+                    v = self.bin(IrBin::Or, v, s);
+                    sh *= 2;
+                }
+                let n = self.popcount(v);
+                let n = int(self, n);
+                let w = self.iconst(T::I32, t.bits() as i64);
+                self.bin(IrBin::Sub, w, n)
+            }
+            Builtin::Ctz | Builtin::Ffs => {
+                // The bits below the lowest set one, counted.
+                let one = self.iconst(t, 1);
+                let below = self.bin(IrBin::Sub, x, one);
+                let not = self.push(Inst::Unary(IrUn::Not, x), Some(t));
+                let m = self.bin(IrBin::And, below, not);
+                let n = self.popcount(m);
+                let n = int(self, n);
+                if op == Builtin::Ctz {
+                    n
+                } else {
+                    let one = self.iconst(T::I32, 1);
+                    let n1 = self.bin(IrBin::Add, n, one);
+                    let zero = self.iconst(t, 0);
+                    let is0 = self.icmp(ICond::Eq, x, zero);
+                    let z = self.iconst(T::I32, 0);
+                    self.select(is0, z, n1)
+                }
+            }
+            Builtin::Bswap => {
+                let bytes = t.bits() / 8;
+                let mut acc = self.iconst(t, 0);
+                let ff = self.iconst(t, 0xff);
+                for i in 0..bytes {
+                    let sh = self.iconst(t, (8 * i) as i64);
+                    let b = self.bin(IrBin::LShr, x, sh);
+                    let b = self.bin(IrBin::And, b, ff);
+                    let sh = self.iconst(t, (8 * (bytes - 1 - i)) as i64);
+                    let b = self.bin(IrBin::Shl, b, sh);
+                    acc = self.bin(IrBin::Or, acc, b);
+                }
+                acc
+            }
+            Builtin::Fabs => self.fabs(x),
+            Builtin::Unordered => {
+                let a = self.fcmp(FCond::Ne, x, x);
+                let b = self.fcmp(FCond::Ne, vals[1], vals[1]);
+                let c = self.bin(IrBin::Or, a, b);
+                self.resize(c, vt(ty), false)
+            }
+            Builtin::IsInf | Builtin::IsFinite => {
+                let a = self.fabs(x);
+                let inf = self.fconst(t, f64::INFINITY);
+                let c = if op == Builtin::IsInf { FCond::Eq } else { FCond::Lt };
+                let c = self.fcmp(c, a, inf);
+                self.resize(c, vt(ty), false)
+            }
+            Builtin::Overflow(_) => unreachable!("handled above"),
+        })
+    }
+
+    /// The absolute value of a float, its sign bit cleared.
+    fn fabs(&mut self, x: Value) -> Value {
+        let t = self.ty(x);
+        let it = if t == T::F32 { T::I32 } else { T::I64 };
+        let i = self.cast_ir(CastOp::Bitcast, x, it);
+        let m = self.iconst(it, (it.mask() >> 1) as i64);
+        let i = self.bin(IrBin::And, i, m);
+        self.cast_ir(CastOp::Bitcast, i, t)
+    }
+
+    /// `__builtin_{add,sub,mul}_overflow(a, b, &r)`: stores the result
+    /// wrapped to the type of `r`, gives whether the exact result did not
+    /// fit. Operands of at most 32 bits are computed exactly in 64 bits;
+    /// wider ones must convert to the type of the result without change of
+    /// value, and are checked with the usual tests of that type.
+    fn overflow(&mut self, op: ast::BinOp, args: &[Expr]) -> Result<Value> {
+        let res_ty = args[2].ty.pointee().cloned().expect("checked pointer");
+        let (rt, rs) = (vt(&res_ty), res_ty.is_signed());
+        let a = self.rval(&args[0])?;
+        let b = self.rval(&args[1])?;
+        let p = self.rval(&args[2])?;
+        let (at, bt) = (&args[0].ty, &args[1].ty);
+        let irop = match op {
+            ast::BinOp::Add => IrBin::Add,
+            ast::BinOp::Sub => IrBin::Sub,
+            _ => IrBin::Mul,
+        };
+        let narrow = |t: &Type| vt(t).bits() <= 32;
+        if narrow(at) && narrow(bt) {
+            let a = self.resize(a, T::I64, at.is_signed());
+            let b = self.resize(b, T::I64, bt.is_signed());
+            let r = self.bin(irop, a, b);
+            // The exact value is `r` as a signed number, except for the
+            // product of two unsigned operands, which is `r` unsigned.
+            let unsigned_mul = op == ast::BinOp::Mul && !at.is_signed() && !bt.is_signed();
+            let zero = self.iconst(T::I64, 0);
+            let ovf = if rt == T::I64 {
+                let neg = self.icmp(ICond::Slt, r, zero);
+                if rs == unsigned_mul { neg } else { self.iconst(T::I8, 0) }
+            } else {
+                let w = self.resize(r, rt, false);
+                let back = self.resize(w, T::I64, rs);
+                self.icmp(ICond::Ne, back, r)
+            };
+            let w = self.resize(r, rt, false);
+            self.store(w, p, 0);
+            return Ok(ovf);
+        }
+        let fits = |t: &Type| (t.is_signed() == rs || vt(t).bits() < rt.bits()) && vt(t).bits() <= rt.bits();
+        if rt != T::I64 || !fits(at) || !fits(bt) {
+            return err(args[0].loc, "this mix of operand types is not supported by the overflow builtins");
+        }
+        let a = self.resize(a, T::I64, at.is_signed());
+        let b = self.resize(b, T::I64, bt.is_signed());
+        let r = self.bin(irop, a, b);
+        self.store(r, p, 0);
+        let zero = self.iconst(T::I64, 0);
+        Ok(match (op, rs) {
+            (ast::BinOp::Add, false) => self.icmp(ICond::Ult, r, a),
+            (ast::BinOp::Sub, false) => self.icmp(ICond::Ult, a, b),
+            (ast::BinOp::Add, true) | (ast::BinOp::Sub, true) => {
+                // Signed: the sign of the result is wrong.
+                let x = self.bin(IrBin::Xor, a, r);
+                let y = if op == ast::BinOp::Add { self.bin(IrBin::Xor, b, r) } else { self.bin(IrBin::Xor, a, b) };
+                let both = self.bin(IrBin::And, x, y);
+                self.icmp(ICond::Slt, both, zero)
+            }
+            _ => {
+                // r / a != b, with a divisor that cannot trap.
+                let one = self.iconst(T::I64, 1);
+                let m1 = self.iconst(T::I64, -1);
+                let a0 = self.icmp(ICond::Eq, a, zero);
+                let am1 = self.icmp(ICond::Eq, a, m1);
+                let bad = self.bin(IrBin::Or, a0, if rs { am1 } else { a0 });
+                let d = self.select(bad, one, a);
+                let q = self.bin(if rs { IrBin::SDiv } else { IrBin::UDiv }, r, d);
+                let ne = self.icmp(ICond::Ne, q, b);
+                let zero8 = self.iconst(T::I8, 0);
+                let ok_div = self.icmp(ICond::Eq, bad, zero8);
+                let div_ovf = self.bin(IrBin::And, ne, ok_div);
+                if rs {
+                    // a == -1: overflows when b is the minimum.
+                    let min = self.iconst(T::I64, i64::MIN);
+                    let bmin = self.icmp(ICond::Eq, b, min);
+                    let m = self.bin(IrBin::And, am1, bmin);
+                    self.bin(IrBin::Or, div_ovf, m)
+                } else {
+                    div_ovf
+                }
+            }
+        })
+    }
+
+    /// An index times the size of an element, in `i64`.
+    fn scale(&mut self, i: Value, scale: u64) -> Value {
+        let i = self.resize(i, T::I64, true);
+        if scale == 1 {
+            return i;
+        }
+        let s = self.iconst(T::I64, scale as i64);
+        self.bin(IrBin::Mul, i, s)
+    }
+
+    /// An arithmetic operation on operands of the C type `ty`.
+    fn arith(&mut self, op: ast::BinOp, x: Value, y: Value, ty: &Type) -> Value {
+        let float = ty.is_float();
+        let signed = ty.is_signed();
+        let irop = match op {
+            ast::BinOp::Add => {
+                if float {
+                    IrBin::FAdd
+                } else {
+                    IrBin::Add
+                }
+            }
+            ast::BinOp::Sub => {
+                if float {
+                    IrBin::FSub
+                } else {
+                    IrBin::Sub
+                }
+            }
+            ast::BinOp::Mul => {
+                if float {
+                    IrBin::FMul
+                } else {
+                    IrBin::Mul
+                }
+            }
+            ast::BinOp::Div => {
+                if float {
+                    IrBin::FDiv
+                } else if signed {
+                    IrBin::SDiv
+                } else {
+                    IrBin::UDiv
+                }
+            }
+            ast::BinOp::Rem => {
+                if signed {
+                    IrBin::SRem
+                } else {
+                    IrBin::URem
+                }
+            }
+            ast::BinOp::Shl => IrBin::Shl,
+            ast::BinOp::Shr => {
+                if signed {
+                    IrBin::AShr
+                } else {
+                    IrBin::LShr
+                }
+            }
+            ast::BinOp::And => IrBin::And,
+            ast::BinOp::Or => IrBin::Or,
+            ast::BinOp::Xor => IrBin::Xor,
+            _ => unreachable!("comparisons are handled apart"),
+        };
+        self.bin(irop, x, y)
+    }
+
+    // --- Calls ---
+
+    fn direct_callee(callee: &Expr) -> Option<&Rc<str>> {
+        match &callee.kind {
+            ExprKind::Decay(x) | ExprKind::Addr(x) => match &x.kind {
+                ExprKind::Global(s) if x.ty.is_func() => Some(s),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn call(&mut self, callee: &Expr, fty: &Rc<FuncType>, args: &[Expr], ret_ty: &Type, loc: Loc) -> Result<RV> {
+        let direct = Self::direct_callee(callee).cloned();
+        let fty: Rc<FuncType> = direct
+            .as_ref()
+            .and_then(|s| self.unit.func_types.get(s))
+            .filter(|t| t.prototyped)
+            .cloned()
+            .unwrap_or_else(|| fty.clone());
+        // The arguments, in the types of the parameters (those of the
+        // definition, for a call through an older declaration).
+        let mut vals: Vec<(RV, Type, bool)> = vec![];
+        for (i, a) in args.iter().enumerate() {
+            let v = self.expr(a)?;
+            match fty.params.get(i).filter(|_| fty.prototyped) {
+                Some(p) => {
+                    let v = match v {
+                        RV::Val(x) if &a.ty != p && p.is_scalar() => RV::Val(self.conv(x, &a.ty, p)),
+                        v => v,
+                    };
+                    vals.push((v, p.clone(), false));
+                }
+                None => vals.push((v, a.ty.clone(), true)),
+            }
+        }
+        let target = match &direct {
+            Some(s) => Ok(s.clone()),
+            None => Err(self.rval(callee)?),
+        };
+        let name = direct.as_deref().unwrap_or("a function pointer").to_string();
+        let float_varargs = vals.iter().any(|(_, t, va)| *va && fty.variadic && t.is_float());
+        // Variadic functions of the module take every register and stack
+        // slot of variable arguments, see [`abi::variadic_params`]. So do
+        // calls through pointers: the arguments land where the C convention
+        // puts them, the other slots get zeros, and the function pointed to
+        // may be of the module or not (but on x86-64 only without float
+        // variable arguments, which need %al).
+        let local_variadic = fty.variadic
+            && match &direct {
+                Some(s) => self.defined.contains(s),
+                None => self.arch != Arch::X86_64 || !float_varargs,
+            };
+        if local_variadic {
+            return self.call_variadic_def(target, &fty, &vals, ret_ty, loc);
+        }
+        if self.arch == Arch::X86_64 && float_varargs {
+            if let Some(vname) = direct.as_deref().and_then(abi::va_list_version) {
+                return self.call_with_va_list(vname, &fty, &vals, ret_ty, loc);
+            }
+            return err(
+                loc,
+                format!(
+                    "passing floating-point variable arguments to {name} is not supported on x86-64 \
+                     (the IR has no way to set %al); only the printf and scanf families are handled"
+                ),
+            );
+        }
+        let types: Vec<Type> = vals.iter().map(|v| v.1.clone()).collect();
+        let sig = abi::signature(&types, &fty.ret, self.arch, self.types);
+        let external = direct.as_ref().is_none_or(|s| !self.defined.contains(s));
+        if let (true, Some(why), Some(_)) = (external, &sig.c_abi, &direct) {
+            return err(
+                loc,
+                format!("cannot call {name} of another module: {why} does not follow the C convention in RYVEX"),
+            );
+        }
+        let mut ir_args = vec![];
+        let mut sret_slot = None;
+        if sig.sret {
+            let s = self.slot(self.size(ret_ty), self.types.align(ret_ty));
+            sret_slot = Some(s);
+            ir_args.push(s);
+        }
+        for ((v, t, va), class) in vals.iter().zip(&sig.params) {
+            match class {
+                Class::Ignore => {}
+                Class::Scalar(want) => {
+                    let RV::Val(x) = v else { return err(loc, "internal error: a scalar argument") };
+                    let mut x = self.widen_arg(*x, t, *want);
+                    if self.arch == Arch::Riscv64 && *va && fty.variadic && want.is_float() {
+                        // RISC-V passes variable float arguments in integer
+                        // registers.
+                        x = self.cast_ir(CastOp::Bitcast, x, T::I64);
+                    }
+                    ir_args.push(x);
+                }
+                Class::Pieces(ps) => {
+                    let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
+                    let size = self.size(t);
+                    let tmp = self.slot(size.next_multiple_of(8), 8);
+                    self.copy(tmp, 0, *src, 0, size, self.types.align(t));
+                    for &(pt, off) in ps {
+                        let mut x = self.load(pt, tmp, off as i64);
+                        if self.arch == Arch::Riscv64 && *va && fty.variadic && pt.is_float() {
+                            x = self.cast_ir(CastOp::Bitcast, x, if pt == T::F32 { T::I32 } else { T::I64 });
+                        }
+                        ir_args.push(x);
+                    }
+                }
+                Class::Indirect => {
+                    let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
+                    let size = self.size(t);
+                    let align = self.types.align(t);
+                    let tmp = self.slot(size, align);
+                    self.copy(tmp, 0, *src, 0, size, align);
+                    ir_args.push(tmp);
+                }
+            }
+        }
+        let inst = match target {
+            Ok(s) => Inst::Call(s.to_string(), ir_args),
+            Err(p) => Inst::CallInd(p, ir_args),
+        };
+        let call = self.push(inst, sig.ir_ret);
+        self.call_result(call, &sig, ret_ty, sret_slot)
+    }
+
+    /// The value of a call, from the values the IR gives.
+    fn call_result(&mut self, call: Value, sig: &abi::Sig, ret_ty: &Type, sret: Option<Value>) -> Result<RV> {
+        let extras: Vec<Value> = sig
+            .extra_rets
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| self.push(Inst::Result(call, i as u32 + 1), Some(t)))
+            .collect();
+        Ok(match &sig.ret {
+            Class::Ignore => {
+                if ret_ty.is_record() {
+                    RV::Mem(self.slot(1, 1))
+                } else {
+                    RV::None
+                }
+            }
+            Class::Scalar(_) => RV::Val(self.resize_param(call, ret_ty)),
+            Class::Pieces(ps) => {
+                let size = self.size(ret_ty);
+                let tmp = self.slot(size.next_multiple_of(8), 8);
+                let vals: Vec<Value> = std::iter::once(call).chain(extras).collect();
+                for (&(_, off), v) in ps.iter().zip(vals) {
+                    self.store(v, tmp, off as i64);
+                }
+                RV::Mem(tmp)
+            }
+            Class::Indirect => RV::Mem(sret.expect("a slot for the result")),
+        })
+    }
+
+    /// A call of a function with variable arguments defined in the module:
+    /// every argument register and stack word of its signature.
+    fn call_variadic_def(
+        &mut self,
+        target: std::result::Result<Rc<str>, Value>,
+        fty: &Rc<FuncType>,
+        vals: &[(RV, Type, bool)],
+        ret_ty: &Type,
+        loc: Loc,
+    ) -> Result<RV> {
+        let fixed: Vec<Type> = fty.params.clone();
+        let sig = abi::signature(&fixed, &fty.ret, self.arch, self.types);
+        let mut pieces: Vec<(Value, bool)> = vec![];
+        let mut sret_slot = None;
+        if sig.sret {
+            let s = self.slot(self.size(ret_ty), self.types.align(ret_ty));
+            sret_slot = Some(s);
+            pieces.push((s, false));
+        }
+        for (v, t, va) in vals {
+            let (class, _) = abi::classify(t, self.arch, self.types, false);
+            match (class, v) {
+                (Class::Ignore, _) => {}
+                (Class::Scalar(want), RV::Val(x)) => {
+                    let x = self.widen_arg(*x, t, want);
+                    pieces.push((x, *va));
+                }
+                (Class::Pieces(ps), RV::Mem(src)) => {
+                    let size = self.size(t);
+                    let tmp = self.slot(size.next_multiple_of(8), 8);
+                    self.copy(tmp, 0, *src, 0, size, self.types.align(t));
+                    for (pt, off) in ps {
+                        let x = self.load(pt, tmp, off as i64);
+                        pieces.push((x, *va));
+                    }
+                }
+                (Class::Indirect, RV::Mem(src)) => {
+                    let size = self.size(t);
+                    let align = self.types.align(t);
+                    let tmp = self.slot(size, align);
+                    self.copy(tmp, 0, *src, 0, size, align);
+                    pieces.push((tmp, *va));
+                }
+                _ => return err(loc, "internal error: an argument of the wrong kind"),
+            }
+        }
+        let kinds: Vec<(T, bool)> = pieces.iter().map(|&(v, va)| (self.ty(v), va)).collect();
+        let slots = abi::assign_slots(&kinds, self.arch);
+        let params = abi::variadic_params(self.arch);
+        let mut args: Vec<Value> = params.iter().map(|&t| self.zero_of(t)).collect();
+        for (&(v, _), s) in pieces.iter().zip(slots) {
+            let i = abi::variadic_index(s, self.arch);
+            if i >= params.len() {
+                return err(
+                    loc,
+                    format!("more than {VA_STACK_WORDS} words of arguments on the stack for a variadic function"),
+                );
+            }
+            let want = params[i];
+            let x = match (self.ty(v), want) {
+                (a, b) if a == b => v,
+                (T::F32, T::F64) => {
+                    let i = self.cast_ir(CastOp::Bitcast, v, T::I32);
+                    let i = self.cast_ir(CastOp::Zext, i, T::I64);
+                    self.cast_ir(CastOp::Bitcast, i, T::F64)
+                }
+                (T::F32, T::I64) => {
+                    let i = self.cast_ir(CastOp::Bitcast, v, T::I32);
+                    self.cast_ir(CastOp::Zext, i, T::I64)
+                }
+                (T::F64, T::I64) => self.cast_ir(CastOp::Bitcast, v, T::I64),
+                (T::Ptr, T::I64) => self.cast_ir(CastOp::Bitcast, v, T::I64),
+                (t, T::I64) => self.resize(v, T::I64, t == T::I32),
+                _ => v,
+            };
+            args[i] = x;
+        }
+        let inst = match target {
+            Ok(s) => Inst::Call(s.to_string(), args),
+            Err(p) => Inst::CallInd(p, args),
+        };
+        let call = self.push(inst, sig.ir_ret);
+        self.call_result(call, &sig, ret_ty, sret_slot)
+    }
+
+    /// A call of a function of the printf family with float arguments on
+    /// x86-64: its `va_list` version, with a `va_list` built here whose
+    /// registers are all used, so that every argument is read from memory.
+    fn call_with_va_list(
+        &mut self,
+        vname: &str,
+        fty: &Rc<FuncType>,
+        vals: &[(RV, Type, bool)],
+        ret_ty: &Type,
+        loc: Loc,
+    ) -> Result<RV> {
+        let nfixed = fty.params.len();
+        let var = &vals[nfixed..];
+        let area = self.slot(8 * var.len().max(1) as u64, 16);
+        for (i, (v, t, _)) in var.iter().enumerate() {
+            let RV::Val(x) = v else { return err(loc, "a structure as a variable argument of the printf family") };
+            let x = if t.is_float() { *x } else { self.resize(*x, T::I64, t.is_signed()) };
+            self.store(x, area, 8 * i as i64);
+        }
+        let list = self.slot(24, 8);
+        let gp = self.iconst(T::I32, 48);
+        self.store(gp, list, 0);
+        let fp = self.iconst(T::I32, 176);
+        self.store(fp, list, 4);
+        self.store(area, list, 8);
+        self.store(area, list, 16);
+        let mut types: Vec<Type> = fty.params.clone();
+        types.push(Type::ptr(Type::Void));
+        let sig = abi::signature(&types, &fty.ret, self.arch, self.types);
+        let mut args = vec![];
+        for ((v, t, _), class) in vals[..nfixed].iter().zip(&sig.params) {
+            match (class, v) {
+                (Class::Scalar(want), RV::Val(x)) => {
+                    let x = self.widen_arg(*x, t, *want);
+                    args.push(x);
+                }
+                _ => return err(loc, "a structure argument to the printf family"),
+            }
+        }
+        args.push(list);
+        let call = self.push(Inst::Call(vname.to_string(), args), sig.ir_ret);
+        self.call_result(call, &sig, ret_ty, None)
+    }
+
+    // --- Variable arguments ---
+
+    /// The address of a `va_list` object: an array on x86-64 (a pointer
+    /// when it is a parameter), a structure on AArch64, a pointer variable
+    /// on RISC-V.
+    fn va_list_addr(&mut self, ap: &Expr) -> Result<Value> {
+        if self.arch == Arch::X86_64 && ap.ty.is_pointer() {
+            return self.rval(ap);
+        }
+        if let ExprKind::Decay(x) = &ap.kind {
+            let lv = self.lvalue(x)?;
+            return Ok(self.lv_addr(lv));
+        }
+        let lv = self.lvalue(ap)?;
+        Ok(self.lv_addr(lv))
+    }
+
+    fn va_start(&mut self, ap: &Expr) -> Result<()> {
+        let addr = self.va_list_addr(ap)?;
+        let Some(va) = &self.va else { return err(ap.loc, "va_start outside a function with variable arguments") };
+        let (gpr, fpr, stack) = (va.gpr, va.fpr, va.stack);
+        let (fg, ff, fs) = (va.fixed_gpr as i64, va.fixed_fpr as i64, va.fixed_stack as i64);
+        let (ng, nf) = (abi::gpr_count(self.arch) as i64, abi::fpr_count(self.arch) as i64);
+        match self.arch {
+            Arch::X86_64 => {
+                let gp = self.iconst(T::I32, 8 * fg);
+                self.store(gp, addr, 0);
+                let fp = self.iconst(T::I32, 48 + 16 * ff);
+                self.store(fp, addr, 4);
+                let over = self.ptr_add_const(stack, 8 * fs);
+                self.store(over, addr, 8);
+                self.store(gpr, addr, 16);
+            }
+            Arch::Aarch64 => {
+                let st = self.ptr_add_const(stack, 8 * fs);
+                self.store(st, addr, 0);
+                let gt = self.ptr_add_const(gpr, 8 * ng);
+                self.store(gt, addr, 8);
+                let vt_ = self.ptr_add_const(fpr, 16 * nf);
+                self.store(vt_, addr, 16);
+                let go = self.iconst(T::I32, -(ng - fg) * 8);
+                self.store(go, addr, 24);
+                let vo = self.iconst(T::I32, -(nf - ff) * 16);
+                self.store(vo, addr, 28);
+            }
+            _ => {
+                let p = self.ptr_add_const(gpr, 8 * (fg + fs));
+                self.store(p, addr, 0);
+            }
+        }
+        Ok(())
+    }
+
+    fn va_arg(&mut self, ap: &Expr, ty: &Type) -> Result<Value> {
+        let addr = self.va_list_addr(ap)?;
+        let t = vt(ty);
+        let float = ty.is_float();
+        match self.arch {
+            Arch::X86_64 => {
+                let (field, limit, step) = if float { (4, 176, 16) } else { (0, 48, 8) };
+                let tmp = self.slot(8, 8);
+                let (reg, mem, end) = (self.new_block(), self.new_block(), self.new_block());
+                let off = self.load(T::I32, addr, field);
+                let lim = self.iconst(T::I32, limit);
+                let c = self.icmp(ICond::Ult, off, lim);
+                self.term(Term::Br(c, reg, mem));
+                self.switch_to(reg);
+                let save = self.load(T::Ptr, addr, 16);
+                let o64 = self.resize(off, T::I64, false);
+                let p = self.ptr_add(save, o64);
+                self.store(p, tmp, 0);
+                let st = self.iconst(T::I32, step);
+                let next = self.bin(IrBin::Add, off, st);
+                self.store(next, addr, field);
+                self.jump(end);
+                self.switch_to(mem);
+                let over = self.load(T::Ptr, addr, 8);
+                self.store(over, tmp, 0);
+                let next = self.ptr_add_const(over, 8);
+                self.store(next, addr, 8);
+                self.jump(end);
+                self.switch_to(end);
+                let p = self.load(T::Ptr, tmp, 0);
+                Ok(self.load(t, p, 0))
+            }
+            Arch::Aarch64 => {
+                let (field, top, step) = if float { (28, 16, 16) } else { (24, 8, 8) };
+                let tmp = self.slot(8, 8);
+                let (try_reg, reg, mem, end) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());
+                let offs = self.load(T::I32, addr, field);
+                let zero = self.iconst(T::I32, 0);
+                let c = self.icmp(ICond::Sge, offs, zero);
+                self.term(Term::Br(c, mem, try_reg));
+                self.switch_to(try_reg);
+                let st = self.iconst(T::I32, step);
+                let next = self.bin(IrBin::Add, offs, st);
+                self.store(next, addr, field);
+                let z = self.iconst(T::I32, 0);
+                let c = self.icmp(ICond::Sgt, next, z);
+                self.term(Term::Br(c, mem, reg));
+                self.switch_to(reg);
+                let base = self.load(T::Ptr, addr, top);
+                let o64 = self.resize(offs, T::I64, true);
+                let p = self.ptr_add(base, o64);
+                self.store(p, tmp, 0);
+                self.jump(end);
+                self.switch_to(mem);
+                let sp = self.load(T::Ptr, addr, 0);
+                self.store(sp, tmp, 0);
+                let next = self.ptr_add_const(sp, 8);
+                self.store(next, addr, 0);
+                self.jump(end);
+                self.switch_to(end);
+                let p = self.load(T::Ptr, tmp, 0);
+                Ok(self.load(t, p, 0))
+            }
+            _ => {
+                let p = self.load(T::Ptr, addr, 0);
+                let next = self.ptr_add_const(p, 8);
+                self.store(next, addr, 0);
+                Ok(self.load(t, p, 0))
+            }
+        }
+    }
+}

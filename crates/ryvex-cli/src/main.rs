@@ -5,6 +5,7 @@
 //! libraries it made to `ryvex-out/` first. RYVEX's own backend replaces LLVM
 //! when it is installed (`ryvex compiler`).
 
+mod cc;
 mod compiler;
 mod ir;
 mod json;
@@ -46,8 +47,11 @@ Compiler:
   doctor              what RYVEX finds on this machine
   version
 
-RYVEX's own toolchain, on files of its IR, LLVM IR or WebAssembly (ryvex ir help):
-  ir check|print|opt|run|jit|build|bench FILE   (FILE: .ry-ir, .ll from any LLVM front-end, or .wasm)
+RYVEX's own toolchain:
+  cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target ARCH] [-I DIR] [-D NAME[=VALUE]]
+                      compile C with RYVEX's C front-end (ryvex cc --help)
+  ir check|print|opt|run|jit|build|bench FILE
+                      on its IR (.ry-ir), LLVM IR (.ll) or WebAssembly (.wasm) (ryvex ir help)
   ir lsp              a language server for .ry-ir files
 
 Options of the Cargo commands:
@@ -111,6 +115,7 @@ fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {
         "clean" => clean(&home, args),
         "compiler" => compiler_command(&home, args),
         "doctor" => doctor(&home),
+        "cc" => cc::command(args),
         "ir" => ir::command(args),
         other => Err(format!("unknown command \"{other}\" (ryvex help lists them)")),
     }

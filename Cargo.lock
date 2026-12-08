@@ -11,6 +11,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryvex-c"
+version = "0.6.0"
+dependencies = [
+ "ryvex-a64",
+ "ryvex-codegen",
+ "ryvex-ir",
+ "ryvex-opt",
+ "ryvex-rv64",
+ "ryvex-x64",
+]
+
+[[package]]
 name = "ryvex-cache"
 version = "0.6.0"
 
@@ -26,6 +38,7 @@ name = "ryvex-cli"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-c",
  "ryvex-cache",
  "ryvex-codegen",
  "ryvex-debug",

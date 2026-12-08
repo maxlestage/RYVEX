@@ -31,6 +31,7 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-debug` | a debugger on the interpreter (`ryvex ir debug`) and DWARF line information for gdb (`ryvex ir build -g`) |
 | `ryvex-llvm` | imports textual LLVM IR (`.ll`) from clang, clang++, rustc or any LLVM front-end, for x86-64, AArch64 and RISC-V: `ryvex ir build file.ll` |
 | `ryvex-wasm-import` | compiles WebAssembly modules (`.wasm`) ahead of time through the RYVEX IR, with wasm's traps and bounds checks and the WASI calls of a command: `ryvex ir build prog.wasm` |
+| `ryvex-c` | RYVEX's own C17 front-end (preprocessor, parser, types, the C calling conventions of x86-64, AArch64 and RISC-V), working with the system's glibc headers: `ryvex cc file.c` |
 | `rustc_codegen_ryvex` | a rustc backend: Rust compiled by RYVEX instead of LLVM (nightly, x86-64; see its [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | targets and caches that destroy themselves |
 | `ryvex-cli` | the `ryvex` command |

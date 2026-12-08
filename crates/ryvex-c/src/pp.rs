@@ -1,0 +1,1415 @@
+//! The preprocessor: `#include`, macros, conditional inclusion.
+//!
+//! Files are split into tokens by [`crate::lex`]; the tokens to read are kept
+//! on a stack, the next one on top, so that the expansion of a macro is pushed
+//! back in front of what follows it and read again. Each token carries the
+//! set of macros that produced it (its hide set), which must not expand in it
+//! again: the algorithm of Dave Prosser, which the C standard describes.
+//!
+//! The end of each file is marked by a token of kind [`Kind::Eof`], so that
+//! the conditionals of a file must close in it.
+
+use crate::Options;
+use crate::diag::{Error, Loc, Result, SourceMap};
+use crate::lex::{HideSet, Kind, Token, tokenize};
+use ryvex_codegen::Arch;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+/// The file number of the marker that ends the expansion of a macro argument.
+const SENTINEL: u32 = u32::MAX;
+
+/// The headers RYVEX provides itself, found before those of the system.
+pub const BUILTIN_HEADERS: &[(&str, &str)] = &[
+    ("stddef.h", include_str!("../include/stddef.h")),
+    ("stdint.h", include_str!("../include/stdint.h")),
+    ("stdbool.h", include_str!("../include/stdbool.h")),
+    ("stdarg.h", include_str!("../include/stdarg.h")),
+    ("limits.h", include_str!("../include/limits.h")),
+    ("float.h", include_str!("../include/float.h")),
+    ("stdalign.h", include_str!("../include/stdalign.h")),
+    ("stdnoreturn.h", include_str!("../include/stdnoreturn.h")),
+    ("iso646.h", include_str!("../include/iso646.h")),
+];
+
+/// Headers that replace those of the C library which depend on the
+/// architecture, when the headers of the host stand in for the target's.
+const COMPAT_HEADERS: &[(&str, &str)] = &[
+    ("bits/wordsize.h", include_str!("../include/compat/wordsize.h")),
+    ("gnu/stubs.h", include_str!("../include/compat/stubs.h")),
+];
+
+#[derive(Clone)]
+enum Macro {
+    Object(Rc<Vec<Token>>),
+    Function(Rc<FuncMacro>),
+    File,
+    Line,
+    Counter,
+    IncludeLevel,
+    /// `__has_include` and `__has_include_next`.
+    HasInclude(bool),
+    /// `__has_attribute`, `__has_builtin`...: always 0.
+    HasNothing,
+}
+
+struct FuncMacro {
+    params: Vec<Rc<str>>,
+    /// The last parameter takes the remaining arguments.
+    variadic: bool,
+    body: Vec<Token>,
+}
+
+/// Where `#include <...>` looks.
+#[derive(Clone, Debug, PartialEq)]
+enum SearchDir {
+    Path(PathBuf),
+    Builtin,
+    /// The [`COMPAT_HEADERS`].
+    Compat,
+}
+
+/// A file being read.
+struct OpenFile {
+    file: u32,
+    /// The conditionals open when it started.
+    conds: usize,
+    /// The index of the search directory it was found in, for
+    /// `#include_next`.
+    dir: Option<usize>,
+}
+
+struct Cond {
+    loc: Loc,
+    /// A branch was taken already.
+    taken: bool,
+    /// `#else` was seen.
+    in_else: bool,
+}
+
+/// A file read and split into tokens once, kept for later inclusions.
+struct Cached {
+    file: u32,
+    tokens: Rc<Vec<Token>>,
+    /// The macro that guards the whole file (`#ifndef X #define X ... #endif`).
+    guard: Option<Rc<str>>,
+}
+
+pub struct Preprocessor {
+    pub map: SourceMap,
+    macros: HashMap<Rc<str>, Macro>,
+    names: HashMap<Rc<str>, u32>,
+    input: Vec<Token>,
+    conds: Vec<Cond>,
+    files: Vec<OpenFile>,
+    once: HashSet<PathBuf>,
+    cache: HashMap<PathBuf, Cached>,
+    search: Vec<SearchDir>,
+    counter: u64,
+}
+
+/// The directories of the C library's headers for a target: those of a cross
+/// toolchain if one is installed, else those of the host.
+pub fn system_include_dirs(arch: Arch) -> Vec<PathBuf> {
+    system_dirs(arch).0
+}
+
+/// The system directories, and whether they are those of the host standing
+/// in for a target that has none.
+fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
+    let triple = match arch {
+        Arch::X86_64 => "x86_64-linux-gnu",
+        Arch::Aarch64 => "aarch64-linux-gnu",
+        Arch::Riscv64 => "riscv64-linux-gnu",
+        Arch::Wasm32 => "wasm32",
+    };
+    let mut dirs = vec![PathBuf::from("/usr/local/include")];
+    let cross = PathBuf::from(format!("/usr/{triple}/include"));
+    let multiarch = PathBuf::from(format!("/usr/include/{triple}"));
+    if multiarch.is_dir() {
+        dirs.push(multiarch);
+    } else if cross.is_dir() {
+        dirs.push(cross);
+    } else if let Some(host) = Arch::host().filter(|&h| h != arch) {
+        // No headers for the target: those of the host stand in for the
+        // parts of the C library that depend on the architecture.
+        return (system_dirs(host).0, true);
+    }
+    dirs.push(PathBuf::from("/usr/include"));
+    (dirs, false)
+}
+
+/// The macros defined before any file, for a target.
+pub fn predefined(arch: Arch) -> String {
+    let mut s = String::from(
+        "#define __STDC__ 1
+#define __STDC_VERSION__ 201710L
+#define __STDC_HOSTED__ 1
+#define __STDC_UTF_16__ 1
+#define __STDC_UTF_32__ 1
+#define __STDC_NO_ATOMICS__ 1
+#define __STDC_NO_COMPLEX__ 1
+#define __STDC_NO_THREADS__ 1
+#define __STDC_NO_VLA__ 1
+#define __RYVEX__ 1
+#define __ryvex_c__ 1
+#define __ELF__ 1
+#define __linux__ 1
+#define __linux 1
+#define __gnu_linux__ 1
+#define __unix__ 1
+#define __unix 1
+#define __LP64__ 1
+#define _LP64 1
+#define __CHAR_BIT__ 8
+#define __SIZEOF_SHORT__ 2
+#define __SIZEOF_INT__ 4
+#define __SIZEOF_LONG__ 8
+#define __SIZEOF_LONG_LONG__ 8
+#define __SIZEOF_POINTER__ 8
+#define __SIZEOF_FLOAT__ 4
+#define __SIZEOF_DOUBLE__ 8
+#define __SIZEOF_LONG_DOUBLE__ 8
+#define __SIZEOF_SIZE_T__ 8
+#define __SIZEOF_WCHAR_T__ 4
+#define __SIZEOF_WINT_T__ 4
+#define __SIZEOF_PTRDIFF_T__ 8
+#define __SCHAR_MAX__ 0x7f
+#define __SHRT_MAX__ 0x7fff
+#define __INT_MAX__ 0x7fffffff
+#define __LONG_MAX__ 0x7fffffffffffffffL
+#define __LONG_LONG_MAX__ 0x7fffffffffffffffLL
+#define __SIZE_MAX__ 0xffffffffffffffffUL
+#define __PTRDIFF_MAX__ 0x7fffffffffffffffL
+#define __INTMAX_MAX__ 0x7fffffffffffffffL
+#define __UINTMAX_MAX__ 0xffffffffffffffffUL
+#define __INTPTR_MAX__ 0x7fffffffffffffffL
+#define __UINTPTR_MAX__ 0xffffffffffffffffUL
+#define __WINT_MAX__ 0xffffffffU
+#define __WINT_MIN__ 0U
+#define __SIZE_TYPE__ long unsigned int
+#define __PTRDIFF_TYPE__ long int
+#define __WINT_TYPE__ unsigned int
+#define __INTMAX_TYPE__ long int
+#define __UINTMAX_TYPE__ long unsigned int
+#define __CHAR16_TYPE__ short unsigned int
+#define __CHAR32_TYPE__ unsigned int
+#define __INT8_TYPE__ signed char
+#define __INT16_TYPE__ short int
+#define __INT32_TYPE__ int
+#define __INT64_TYPE__ long int
+#define __UINT8_TYPE__ unsigned char
+#define __UINT16_TYPE__ short unsigned int
+#define __UINT32_TYPE__ unsigned int
+#define __UINT64_TYPE__ long unsigned int
+#define __INTPTR_TYPE__ long int
+#define __UINTPTR_TYPE__ long unsigned int
+#define __ORDER_LITTLE_ENDIAN__ 1234
+#define __ORDER_BIG_ENDIAN__ 4321
+#define __ORDER_PDP_ENDIAN__ 3412
+#define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
+#define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__
+#define __FLT_EVAL_METHOD__ 0
+#define __USER_LABEL_PREFIX__
+#define __REGISTER_PREFIX__
+#define __alignof__ _Alignof
+#define __alignof _Alignof
+#define __const__ const
+#define __const const
+#define __inline__ inline
+#define __inline inline
+#define __restrict__ restrict
+#define __restrict restrict
+#define __signed__ signed
+#define __signed signed
+#define __typeof__ typeof
+#define __typeof typeof
+#define __volatile__ volatile
+#define __volatile volatile
+#define __extension__
+#define __DATE__ \"Jan  1 2000\"
+#define __TIME__ \"00:00:00\"
+",
+    );
+    match arch {
+        Arch::X86_64 => s.push_str(
+            "#define __x86_64__ 1
+#define __x86_64 1
+#define __amd64__ 1
+#define __amd64 1
+#define __SSE__ 1
+#define __SSE2__ 1
+#define __SSE_MATH__ 1
+#define __SSE2_MATH__ 1
+#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+",
+        ),
+        Arch::Aarch64 => s.push_str(
+            "#define __aarch64__ 1
+#define __AARCH64EL__ 1
+#define __ARM_64BIT_STATE 1
+#define __ARM_ARCH 8
+#define __ARM_PCS_AAPCS64 1
+#define __CHAR_UNSIGNED__ 1
+#define __WCHAR_TYPE__ unsigned int
+#define __WCHAR_MAX__ 0xffffffffU
+#define __WCHAR_MIN__ 0U
+",
+        ),
+        Arch::Riscv64 | Arch::Wasm32 => s.push_str(
+            "#define __riscv 1
+#define __riscv_xlen 64
+#define __riscv_flen 64
+#define __riscv_float_abi_double 1
+#define __riscv_mul 1
+#define __riscv_div 1
+#define __riscv_fdiv 1
+#define __riscv_fsqrt 1
+#define __CHAR_UNSIGNED__ 1
+#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+",
+        ),
+    }
+    s
+}
+
+fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
+    Err(Error::new(loc, msg))
+}
+
+fn union(a: &HideSet, b: &HideSet) -> HideSet {
+    match (a, b) {
+        (None, x) | (x, None) => x.clone(),
+        (Some(a), Some(b)) => {
+            let mut v: Vec<u32> = a.iter().chain(b.iter()).copied().collect();
+            v.sort_unstable();
+            v.dedup();
+            Some(Rc::new(v))
+        }
+    }
+}
+
+fn intersect(a: &HideSet, b: &HideSet) -> HideSet {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let v: Vec<u32> = a.iter().copied().filter(|x| b.contains(x)).collect();
+            if v.is_empty() { None } else { Some(Rc::new(v)) }
+        }
+        _ => None,
+    }
+}
+
+fn contains(h: &HideSet, id: u32) -> bool {
+    h.as_ref().is_some_and(|v| v.binary_search(&id).is_ok())
+}
+
+fn number(text: String, loc: Loc) -> Token {
+    Token { kind: Kind::Number, text: text.into(), loc, bol: false, space: true, hide: None }
+}
+
+fn string_token(s: &str, loc: Loc) -> Token {
+    let mut text = String::from("\"");
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            text.push('\\');
+        }
+        text.push(c);
+    }
+    text.push('"');
+    Token { kind: Kind::Str, text: text.into(), loc, bol: false, space: true, hide: None }
+}
+
+/// The text of tokens, with a space where there was white space.
+fn spell(tokens: &[Token]) -> String {
+    let mut s = String::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if i > 0 && (t.space || t.bol) {
+            s.push(' ');
+        }
+        s.push_str(&t.text);
+    }
+    s
+}
+
+impl Preprocessor {
+    pub fn new(opts: &Options) -> Preprocessor {
+        let mut search: Vec<SearchDir> = opts.include_dirs.iter().cloned().map(SearchDir::Path).collect();
+        search.push(SearchDir::Builtin);
+        let (system, foreign) = match &opts.system_include_dirs {
+            Some(dirs) => (dirs.clone(), false),
+            None => system_dirs(opts.arch),
+        };
+        if foreign {
+            search.push(SearchDir::Compat);
+        }
+        search.extend(system.into_iter().map(SearchDir::Path));
+        let mut pp = Preprocessor {
+            map: SourceMap::default(),
+            macros: HashMap::new(),
+            names: HashMap::new(),
+            input: vec![],
+            conds: vec![],
+            files: vec![],
+            once: HashSet::new(),
+            cache: HashMap::new(),
+            search,
+            counter: 0,
+        };
+        for (name, m) in [
+            ("__FILE__", Macro::File),
+            ("__LINE__", Macro::Line),
+            ("__COUNTER__", Macro::Counter),
+            ("__INCLUDE_LEVEL__", Macro::IncludeLevel),
+            ("__has_include", Macro::HasInclude(false)),
+            ("__has_include_next", Macro::HasInclude(true)),
+            ("__has_attribute", Macro::HasNothing),
+            ("__has_builtin", Macro::HasNothing),
+            ("__has_feature", Macro::HasNothing),
+            ("__has_extension", Macro::HasNothing),
+            ("__has_c_attribute", Macro::HasNothing),
+            ("__has_cpp_attribute", Macro::HasNothing),
+            ("__has_declspec_attribute", Macro::HasNothing),
+        ] {
+            pp.macros.insert(name.into(), m);
+        }
+        pp
+    }
+
+    /// Preprocesses a file given by its text: the predefined macros, those of
+    /// the options, then the file. Gives the tokens for the parser.
+    pub fn run(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
+        let main = self.map.add(name.to_string(), path, text.clone());
+        let mut builtin = predefined(opts.arch);
+        for (k, v) in &opts.defines {
+            builtin.push_str(&format!("#define {k} {}\n", v.as_deref().unwrap_or("1")));
+        }
+        for k in &opts.undefines {
+            builtin.push_str(&format!("#undef {k}\n"));
+        }
+        let pre = self.map.add("<built-in>".into(), None, builtin.clone().into());
+        // The main file first on the stack, so that it is read second.
+        self.push_file(main, Rc::new(tokenize(&text, main)), None);
+        self.push_file(pre, Rc::new(tokenize(&builtin, pre)), None);
+        let mut out = vec![];
+        loop {
+            let t = self.next()?;
+            if t.kind == Kind::Eof {
+                return Ok(out);
+            }
+            out.push(t);
+        }
+    }
+
+    fn push_file(&mut self, file: u32, tokens: Rc<Vec<Token>>, dir: Option<usize>) {
+        let end = tokens.last().map_or(Loc { file, line: 1, col: 1 }, |t| Loc { file, line: t.loc.line + 1, col: 1 });
+        self.input.push(Token::eof(end));
+        self.input.extend(tokens.iter().rev().cloned());
+        self.files.push(OpenFile { file, conds: self.conds.len(), dir });
+    }
+
+    fn name_id(&mut self, name: &Rc<str>) -> u32 {
+        let n = self.names.len() as u32;
+        *self.names.entry(name.clone()).or_insert(n)
+    }
+
+    fn peek_is(&self, s: &str) -> bool {
+        self.input.last().is_some_and(|t| t.is(s))
+    }
+
+    /// The next token after macro expansion and directives.
+    fn next(&mut self) -> Result<Token> {
+        loop {
+            let Some(tok) = self.input.pop() else {
+                return Ok(Token::eof(Loc::default()));
+            };
+            if tok.kind == Kind::Eof {
+                if tok.loc.file == SENTINEL {
+                    return Ok(tok);
+                }
+                let f = self.files.pop().expect("a file is open");
+                if self.conds.len() > f.conds {
+                    let c = self.conds.pop().expect("checked");
+                    return err(c.loc, "unterminated conditional directive");
+                }
+                if self.files.is_empty() {
+                    return Ok(tok);
+                }
+                continue;
+            }
+            if tok.bol && tok.is("#") {
+                self.directive(tok)?;
+                continue;
+            }
+            if tok.kind == Kind::Ident {
+                if &*tok.text == "_Pragma" && self.peek_is("(") {
+                    self.input.pop();
+                    if self.input.pop().is_none_or(|t| t.kind != Kind::Str) || !self.peek_is(")") {
+                        return err(tok.loc, "_Pragma takes a string literal");
+                    }
+                    self.input.pop();
+                    continue;
+                }
+                if self.expand(&tok)? {
+                    continue;
+                }
+            }
+            return Ok(tok);
+        }
+    }
+
+    /// The rest of the line of a directive.
+    fn read_line(&mut self) -> Vec<Token> {
+        let mut line = vec![];
+        while let Some(t) = self.input.last() {
+            if t.bol || t.kind == Kind::Eof {
+                break;
+            }
+            line.push(self.input.pop().expect("checked"));
+        }
+        line
+    }
+
+    fn current_file(&self) -> u32 {
+        self.files.last().map_or(0, |f| f.file)
+    }
+
+    fn directive(&mut self, hash: Token) -> Result<()> {
+        let line = self.read_line();
+        let Some(name) = line.first() else { return Ok(()) };
+        let loc = name.loc;
+        if name.kind == Kind::Number {
+            // A line marker, `# 12 "file"`.
+            return Ok(());
+        }
+        match &*name.text {
+            "include" | "include_next" => self.include(&line, name.text.as_ref() == "include_next"),
+            "define" => self.define(&line),
+            "undef" => {
+                let Some(n) = line.get(1).filter(|t| t.kind == Kind::Ident) else {
+                    return err(loc, "#undef needs the name of a macro");
+                };
+                self.macros.remove(&n.text);
+                Ok(())
+            }
+            "if" | "ifdef" | "ifndef" => {
+                let cond = match &*name.text {
+                    "if" => self.eval_if(&line[1..], loc)?,
+                    _ => {
+                        let Some(n) = line.get(1).filter(|t| t.kind == Kind::Ident) else {
+                            return err(loc, format!("#{} needs the name of a macro", name.text));
+                        };
+                        self.macros.contains_key(&n.text) == (&*name.text == "ifdef")
+                    }
+                };
+                self.conds.push(Cond { loc: hash.loc, taken: cond, in_else: false });
+                if !cond {
+                    self.skip()?;
+                }
+                Ok(())
+            }
+            "elif" => {
+                let file_conds = self.files.last().map_or(0, |f| f.conds);
+                let open = self.conds.len() > file_conds;
+                let Some(c) = self.conds.last_mut().filter(|_| open) else {
+                    return err(loc, "#elif without #if");
+                };
+                if c.in_else {
+                    return err(loc, "#elif after #else");
+                }
+                if c.taken {
+                    return self.skip();
+                }
+                let cond = self.eval_if(&line[1..], loc)?;
+                if cond {
+                    self.conds.last_mut().expect("checked").taken = true;
+                    Ok(())
+                } else {
+                    self.skip()
+                }
+            }
+            "else" => {
+                let file_conds = self.files.last().map_or(0, |f| f.conds);
+                let open = self.conds.len() > file_conds;
+                let Some(c) = self.conds.last_mut().filter(|_| open) else {
+                    return err(loc, "#else without #if");
+                };
+                if c.in_else {
+                    return err(loc, "#else after #else");
+                }
+                c.in_else = true;
+                if c.taken {
+                    return self.skip();
+                }
+                c.taken = true;
+                Ok(())
+            }
+            "endif" => {
+                let file_conds = self.files.last().map_or(0, |f| f.conds);
+                if self.conds.len() <= file_conds {
+                    return err(loc, "#endif without #if");
+                }
+                self.conds.pop();
+                Ok(())
+            }
+            "error" => err(loc, format!("#error {}", spell(&line[1..]))),
+            "warning" | "line" | "ident" | "sccs" | "assert" | "unassert" => Ok(()),
+            "pragma" => {
+                if line.get(1).is_some_and(|t| t.is("once"))
+                    && let Some(p) = &self.map.files[self.current_file() as usize].path
+                {
+                    self.once.insert(p.clone());
+                }
+                Ok(())
+            }
+            _ => err(loc, format!("invalid preprocessing directive #{}", name.text)),
+        }
+    }
+
+    /// Skips the lines of a conditional branch not taken, up to the `#elif`,
+    /// `#else` or `#endif` that ends it, which is left to read.
+    fn skip(&mut self) -> Result<()> {
+        let mut depth = 0;
+        while let Some(t) = self.input.pop() {
+            if t.kind == Kind::Eof {
+                self.input.push(t);
+                return Ok(());
+            }
+            if !(t.bol && t.is("#")) {
+                continue;
+            }
+            let Some(name) = self.input.last().filter(|n| !n.bol) else { continue };
+            match &*name.text {
+                "if" | "ifdef" | "ifndef" => depth += 1,
+                "elif" | "else" if depth == 0 => {
+                    self.input.push(t);
+                    return Ok(());
+                }
+                "endif" => {
+                    if depth == 0 {
+                        self.input.push(t);
+                        return Ok(());
+                    }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn define(&mut self, line: &[Token]) -> Result<()> {
+        let Some(name) = line.get(1).filter(|t| t.kind == Kind::Ident) else {
+            return err(line[0].loc, "#define needs the name of a macro");
+        };
+        if &*name.text == "defined" {
+            return err(name.loc, "'defined' cannot be a macro");
+        }
+        let m = if line.get(2).is_some_and(|t| t.is("(") && !t.space) {
+            let mut params = vec![];
+            let mut variadic = false;
+            let mut i = 3;
+            loop {
+                let Some(t) = line.get(i) else { return err(name.loc, "missing ')' in the parameters of the macro") };
+                if t.is(")") && params.is_empty() && !variadic {
+                    i += 1;
+                    break;
+                }
+                if t.is("...") {
+                    params.push("__VA_ARGS__".into());
+                    variadic = true;
+                } else if t.kind == Kind::Ident {
+                    params.push(t.text.clone());
+                    if line.get(i + 1).is_some_and(|t| t.is("...")) {
+                        variadic = true;
+                        i += 1;
+                    }
+                } else {
+                    return err(t.loc, "expected the name of a parameter");
+                }
+                i += 1;
+                match line.get(i) {
+                    Some(t) if t.is(")") => {
+                        i += 1;
+                        break;
+                    }
+                    Some(t) if t.is(",") && !variadic => i += 1,
+                    _ => return err(t.loc, "expected ',' or ')' in the parameters of the macro"),
+                }
+            }
+            let body = line[i..].to_vec();
+            Macro::Function(Rc::new(FuncMacro { params, variadic, body }))
+        } else {
+            Macro::Object(Rc::new(line[2..].to_vec()))
+        };
+        self.macros.insert(name.text.clone(), m);
+        Ok(())
+    }
+
+    /// Expands a macro if `tok` names one that may expand here; its expansion
+    /// is then on top of the input.
+    fn expand(&mut self, tok: &Token) -> Result<bool> {
+        let Some(m) = self.macros.get(&tok.text).cloned() else { return Ok(false) };
+        let id = self.name_id(&tok.text);
+        if contains(&tok.hide, id) {
+            return Ok(false);
+        }
+        let own: HideSet = Some(Rc::new(vec![id]));
+        let result = match m {
+            Macro::Object(body) => {
+                let hs = union(&tok.hide, &own);
+                body.iter().map(|b| Token { hide: union(&b.hide, &hs), ..b.clone() }).collect()
+            }
+            Macro::Function(fm) => {
+                if !self.peek_is("(") {
+                    return Ok(false);
+                }
+                let (args, rparen) = self.collect_args(&fm, tok)?;
+                let hs = union(&intersect(&tok.hide, &rparen.hide), &own);
+                let body = self.subst(&fm, &args)?;
+                body.into_iter().map(|b| Token { hide: union(&b.hide, &hs), ..b }).collect()
+            }
+            Macro::File => {
+                let name = self.map.files[self.current_file() as usize].name.clone();
+                vec![string_token(&name, tok.loc)]
+            }
+            Macro::Line => vec![number(tok.loc.line.to_string(), tok.loc)],
+            Macro::Counter => {
+                self.counter += 1;
+                vec![number((self.counter - 1).to_string(), tok.loc)]
+            }
+            Macro::IncludeLevel => vec![number((self.files.len().saturating_sub(2)).to_string(), tok.loc)],
+            Macro::HasInclude(next) => {
+                let args = self.raw_parens(tok)?;
+                let (name, quoted) = self.header_name(&args, tok.loc)?;
+                let found = self.find_include(&name, quoted, next).is_some();
+                vec![number((found as u32).to_string(), tok.loc)]
+            }
+            Macro::HasNothing => {
+                if !self.peek_is("(") {
+                    return Ok(false);
+                }
+                self.raw_parens(tok)?;
+                vec![number("0".into(), tok.loc)]
+            }
+        };
+        let mut result: Vec<Token> = result;
+        for (i, t) in result.iter_mut().enumerate() {
+            t.loc = tok.loc;
+            t.bol = false;
+            if i == 0 {
+                t.space = tok.space || tok.bol;
+            }
+        }
+        self.input.extend(result.into_iter().rev());
+        Ok(true)
+    }
+
+    /// The tokens between parentheses after a builtin macro, unexpanded.
+    fn raw_parens(&mut self, tok: &Token) -> Result<Vec<Token>> {
+        if !self.peek_is("(") {
+            return err(tok.loc, format!("expected '(' after {}", tok.text));
+        }
+        self.input.pop();
+        let mut depth = 0;
+        let mut out = vec![];
+        loop {
+            let Some(t) = self.input.pop().filter(|t| t.kind != Kind::Eof) else {
+                return err(tok.loc, format!("unterminated {}", tok.text));
+            };
+            if t.is(")") {
+                if depth == 0 {
+                    return Ok(out);
+                }
+                depth -= 1;
+            } else if t.is("(") {
+                depth += 1;
+            }
+            out.push(t);
+        }
+    }
+
+    /// The arguments of a function-like macro; the input is at its `(`.
+    fn collect_args(&mut self, fm: &FuncMacro, tok: &Token) -> Result<(Vec<Vec<Token>>, Token)> {
+        self.input.pop();
+        let mut args = vec![];
+        let mut cur = vec![];
+        let mut depth = 0;
+        let rparen = loop {
+            let Some(mut t) = self.input.pop() else { return err(tok.loc, "unterminated call of a macro") };
+            if t.kind == Kind::Eof {
+                return err(tok.loc, format!("unterminated call of the macro {}", tok.text));
+            }
+            if t.bol && t.is("#") {
+                self.directive(t)?;
+                continue;
+            }
+            if depth == 0 && t.is(")") {
+                args.push(std::mem::take(&mut cur));
+                break t;
+            }
+            if depth == 0 && t.is(",") && !(fm.variadic && args.len() + 1 == fm.params.len()) {
+                args.push(std::mem::take(&mut cur));
+                continue;
+            }
+            if t.is("(") {
+                depth += 1;
+            } else if t.is(")") {
+                depth -= 1;
+            }
+            if t.bol {
+                t.space = true;
+                t.bol = false;
+            }
+            cur.push(t);
+        };
+        if fm.params.is_empty() && args.len() == 1 && args[0].is_empty() {
+            args.clear();
+        }
+        if fm.variadic && args.len() + 1 == fm.params.len() {
+            args.push(vec![]);
+        }
+        if args.len() != fm.params.len() {
+            return err(
+                tok.loc,
+                format!("the macro {} takes {} arguments, given {}", tok.text, fm.params.len(), args.len()),
+            );
+        }
+        Ok((args, rparen))
+    }
+
+    /// Fully expands a list of tokens, alone.
+    fn expand_all(&mut self, tokens: Vec<Token>) -> Result<Vec<Token>> {
+        let saved = std::mem::take(&mut self.input);
+        self.input.push(Token::eof(Loc { file: SENTINEL, line: 0, col: 0 }));
+        self.input.extend(tokens.into_iter().rev());
+        let mut out = vec![];
+        let r = loop {
+            match self.next() {
+                Ok(t) if t.kind == Kind::Eof => break Ok(()),
+                Ok(t) => out.push(t),
+                Err(e) => break Err(e),
+            }
+        };
+        self.input = saved;
+        r.map(|_| out)
+    }
+
+    fn paste(&self, a: &Token, b: &Token) -> Result<Token> {
+        let text = format!("{}{}", a.text, b.text);
+        let toks = tokenize(&text, a.loc.file);
+        if toks.len() != 1 {
+            return err(a.loc, format!("pasting \"{}\" and \"{}\" does not give a valid token", a.text, b.text));
+        }
+        Ok(Token { kind: toks[0].kind, text: toks[0].text.clone(), ..a.clone() })
+    }
+
+    /// The body of a function-like macro with its arguments in place.
+    fn subst(&mut self, fm: &FuncMacro, args: &[Vec<Token>]) -> Result<Vec<Token>> {
+        let param = |t: &Token| -> Option<usize> {
+            if t.kind != Kind::Ident {
+                return None;
+            }
+            fm.params.iter().position(|p| *p == t.text)
+        };
+        let mut expanded: Vec<Option<Vec<Token>>> = vec![None; args.len()];
+        let body = &fm.body;
+        let mut out: Vec<Token> = vec![];
+        let mut i = 0;
+        while i < body.len() {
+            let t = &body[i];
+            if t.is("#")
+                && let Some(p) = body.get(i + 1).and_then(param)
+            {
+                let mut s = string_token(&spell(&args[p]), t.loc);
+                s.space = t.space;
+                out.push(s);
+                i += 2;
+                continue;
+            }
+            // GNU: `, ## __VA_ARGS__` drops the comma when there are no
+            // variable arguments.
+            if t.is(",")
+                && body.get(i + 1).is_some_and(|n| n.is("##"))
+                && let Some(p) = body.get(i + 2).and_then(param)
+                && fm.variadic
+                && p + 1 == fm.params.len()
+            {
+                if args[p].is_empty() {
+                    i += 3;
+                } else {
+                    out.push(t.clone());
+                    i += 2;
+                }
+                continue;
+            }
+            if t.is("##") {
+                let Some(rhs) = body.get(i + 1) else { return err(t.loc, "'##' cannot end a macro") };
+                if out.is_empty() {
+                    return err(t.loc, "'##' cannot start a macro");
+                }
+                if let Some(p) = param(rhs) {
+                    if let Some((first, rest)) = args[p].split_first() {
+                        let last = out.pop().expect("checked");
+                        out.push(self.paste(&last, first)?);
+                        out.extend(rest.iter().cloned());
+                    }
+                } else {
+                    let last = out.pop().expect("checked");
+                    out.push(self.paste(&last, rhs)?);
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(p) = param(t) {
+                if body.get(i + 1).is_some_and(|n| n.is("##")) {
+                    if args[p].is_empty() {
+                        // An empty argument before `##`: the right side stays.
+                        match body.get(i + 2) {
+                            Some(rhs) => match param(rhs) {
+                                Some(q) => out.extend(args[q].iter().cloned()),
+                                None => out.push(rhs.clone()),
+                            },
+                            None => return err(t.loc, "'##' cannot end a macro"),
+                        }
+                        i += 3;
+                    } else {
+                        out.extend(args[p].iter().cloned());
+                        i += 1;
+                    }
+                    continue;
+                }
+                if expanded[p].is_none() {
+                    expanded[p] = Some(self.expand_all(args[p].clone())?);
+                }
+                let e = expanded[p].as_ref().expect("set");
+                let start = out.len();
+                out.extend(e.iter().cloned());
+                if let Some(first) = out.get_mut(start) {
+                    first.space = t.space;
+                }
+                i += 1;
+                continue;
+            }
+            out.push(t.clone());
+            i += 1;
+        }
+        Ok(out)
+    }
+
+    /// The name of a header and whether it was quoted, from the tokens after
+    /// `#include` (or in `__has_include`).
+    fn header_name(&mut self, toks: &[Token], loc: Loc) -> Result<(String, bool)> {
+        let Some(first) = toks.first() else { return err(loc, "expected the name of a header") };
+        if first.kind == Kind::Str && !first.text.starts_with(['L', 'u', 'U']) {
+            return Ok((first.text[1..first.text.len() - 1].to_string(), true));
+        }
+        if first.is("<") {
+            let Some(end) = toks.iter().position(|t| t.is(">")) else {
+                return err(first.loc, "expected '>' after the name of a header");
+            };
+            return Ok((spell(&toks[1..end]), false));
+        }
+        let expanded = self.expand_all(toks.to_vec())?;
+        if expanded.first().is_some_and(|t| t.kind == Kind::Str || t.is("<")) {
+            return self.header_name(&expanded, loc);
+        }
+        err(first.loc, "expected \"file\" or <file> after #include")
+    }
+
+    /// Finds a header: the path and the index of the search directory.
+    fn find_include(&self, name: &str, quoted: bool, next: bool) -> Option<(Option<PathBuf>, Option<usize>, String)> {
+        if Path::new(name).is_absolute() {
+            let p = PathBuf::from(name);
+            return p.is_file().then(|| (Some(p), None, name.to_string()));
+        }
+        let cur = self.files.last();
+        if quoted && !next {
+            let dir = cur.and_then(|f| self.map.files[f.file as usize].path.as_ref()).and_then(|p| p.parent());
+            if let Some(dir) = dir {
+                let p = dir.join(name);
+                if p.is_file() {
+                    let shown = p.display().to_string();
+                    return Some((Some(p), cur.and_then(|f| f.dir), shown));
+                }
+            }
+        }
+        let start = if next { cur.and_then(|f| f.dir).map_or(0, |d| d + 1) } else { 0 };
+        for (i, dir) in self.search.iter().enumerate().skip(start) {
+            match dir {
+                SearchDir::Builtin => {
+                    if BUILTIN_HEADERS.iter().any(|h| h.0 == name) {
+                        return Some((None, Some(i), format!("<ryvex>/{name}")));
+                    }
+                }
+                SearchDir::Compat => {
+                    if COMPAT_HEADERS.iter().any(|h| h.0 == name) {
+                        return Some((None, Some(i), format!("<ryvex-compat>/{name}")));
+                    }
+                }
+                SearchDir::Path(d) => {
+                    let p = d.join(name);
+                    if p.is_file() {
+                        return Some((Some(p.clone()), Some(i), p.display().to_string()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn include(&mut self, line: &[Token], next: bool) -> Result<()> {
+        let loc = line[0].loc;
+        let (name, quoted) = self.header_name(&line[1..], loc)?;
+        let Some((path, dir, shown)) = self.find_include(&name, quoted, next) else {
+            return err(line[1].loc, format!("'{name}' file not found"));
+        };
+        if self.files.len() > 200 {
+            return err(loc, "#include nested too deeply");
+        }
+        let key = path.clone().unwrap_or_else(|| PathBuf::from(&shown));
+        if self.once.contains(&key) {
+            return Ok(());
+        }
+        if let Some(c) = self.cache.get(&key) {
+            if c.guard.as_ref().is_some_and(|g| self.macros.contains_key(g)) {
+                return Ok(());
+            }
+            let (file, tokens) = (c.file, c.tokens.clone());
+            self.push_file(file, tokens, dir);
+            return Ok(());
+        }
+        let text: Rc<str> = match &path {
+            Some(p) => match std::fs::read(p) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into(),
+                Err(e) => return err(line[1].loc, format!("cannot read {}: {e}", p.display())),
+            },
+            None => BUILTIN_HEADERS.iter().chain(COMPAT_HEADERS).find(|h| h.0 == name).expect("found").1.into(),
+        };
+        let file = self.map.add(shown, path, text.clone());
+        let tokens = Rc::new(tokenize(&text, file));
+        let guard = include_guard(&tokens);
+        self.cache.insert(key, Cached { file, tokens: tokens.clone(), guard });
+        self.push_file(file, tokens, dir);
+        Ok(())
+    }
+
+    fn eval_if(&mut self, line: &[Token], loc: Loc) -> Result<bool> {
+        if line.is_empty() {
+            return err(loc, "#if with no expression");
+        }
+        let toks = self.replace_defined(line)?;
+        let toks = self.expand_all(toks)?;
+        let toks = self.replace_defined(&toks)?;
+        let mut e = IfExpr { toks: &toks, pos: 0, loc };
+        let v = e.expr()?;
+        if e.pos < toks.len() {
+            return err(toks[e.pos].loc, format!("unexpected '{}' in #if", toks[e.pos].text));
+        }
+        Ok(v.0 != 0)
+    }
+
+    /// Replaces `defined X` and `defined(X)` by 1 or 0.
+    fn replace_defined(&self, line: &[Token]) -> Result<Vec<Token>> {
+        let mut out = vec![];
+        let mut i = 0;
+        while i < line.len() {
+            let t = &line[i];
+            if t.kind == Kind::Ident && &*t.text == "defined" {
+                let (name, len) = if line.get(i + 1).is_some_and(|t| t.is("(")) {
+                    match (line.get(i + 2), line.get(i + 3)) {
+                        (Some(n), Some(c)) if n.kind == Kind::Ident && c.is(")") => (n, 4),
+                        _ => return err(t.loc, "expected 'defined(NAME)'"),
+                    }
+                } else {
+                    match line.get(i + 1) {
+                        Some(n) if n.kind == Kind::Ident => (n, 2),
+                        _ => return err(t.loc, "expected a name after 'defined'"),
+                    }
+                };
+                let v = self.macros.contains_key(&name.text) as u32;
+                out.push(number(v.to_string(), t.loc));
+                i += len;
+                continue;
+            }
+            out.push(t.clone());
+            i += 1;
+        }
+        Ok(out)
+    }
+}
+
+/// The macro that guards a whole file, if it has the usual shape.
+fn include_guard(tokens: &[Token]) -> Option<Rc<str>> {
+    let dir = |i: usize, name: &str| tokens.get(i).is_some_and(|t| t.bol && t.is("#")) && tokens[i + 1].is(name);
+    if !dir(0, "ifndef") || tokens.len() < 6 {
+        return None;
+    }
+    let guard = tokens[2].text.clone();
+    if !(dir(3, "define") && tokens[5].text == guard) {
+        return None;
+    }
+    let mut depth = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].bol && tokens[i].is("#") && i + 1 < tokens.len() {
+            match &*tokens[i + 1].text {
+                "if" | "ifdef" | "ifndef" => depth += 1,
+                "endif" => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // Only the end of the file may follow.
+                        let rest = &tokens[i + 2..];
+                        return rest.iter().all(|t| !t.bol).then_some(guard);
+                    }
+                }
+                "else" | "elif" if depth == 1 => return None,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses an integer constant of the preprocessor or the parser: its value
+/// and whether it is unsigned. `None` if it is not an integer.
+pub fn parse_int(text: &str) -> Option<(u64, bool, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let (digits, radix) = if let Some(h) = lower.strip_prefix("0x") {
+        (h, 16)
+    } else if let Some(b) = lower.strip_prefix("0b") {
+        (b, 2)
+    } else if lower.len() > 1 && lower.starts_with('0') {
+        (&lower[1..], 8)
+    } else {
+        (&lower[..], 10)
+    };
+    let end = digits.find(|c: char| !c.is_digit(radix)).unwrap_or(digits.len());
+    let (num, suffix) = digits.split_at(end);
+    if num.is_empty() && radix != 8 {
+        return None;
+    }
+    let value = if num.is_empty() { 0 } else { u64::from_str_radix(num, radix).ok()? };
+    let (unsigned, longs) = match suffix {
+        "" => (false, 0),
+        "u" => (true, 0),
+        "l" => (false, 1),
+        "ul" | "lu" => (true, 1),
+        "ll" => (false, 2),
+        "ull" | "llu" => (true, 2),
+        _ => return None,
+    };
+    Some((value, unsigned || radix != 10 && value > i64::MAX as u64, longs))
+}
+
+/// The value of a character constant (without prefix handling of wide
+/// characters beyond their value).
+pub fn char_value(text: &str) -> Option<i64> {
+    let (prefix, body) = text.split_once('\'')?;
+    let body = body.strip_suffix('\'')?;
+    let bytes = unescape(body.as_bytes());
+    if prefix.is_empty() {
+        // Multi-character constants as GCC computes them.
+        let mut v: i64 = 0;
+        for &b in &bytes {
+            v = (v << 8) | b as i64;
+        }
+        if bytes.len() == 1 {
+            v = bytes[0] as i8 as i64;
+        }
+        return Some(v as i32 as i64);
+    }
+    let s = String::from_utf8_lossy(&bytes);
+    Some(s.chars().next().map_or(0, |c| c as i64))
+}
+
+/// Decodes the escape sequences of the inside of a literal, as bytes.
+pub fn unescape(s: &[u8]) -> Vec<u8> {
+    let mut out = vec![];
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] != b'\\' || i + 1 == s.len() {
+            out.push(s[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        let c = s[i];
+        i += 1;
+        let v: u32 = match c {
+            b'n' => 10,
+            b't' => 9,
+            b'r' => 13,
+            b'a' => 7,
+            b'b' => 8,
+            b'f' => 12,
+            b'v' => 11,
+            b'e' | b'E' => 27,
+            b'0'..=b'7' => {
+                let mut v = (c - b'0') as u32;
+                let mut n = 1;
+                while n < 3 && i < s.len() && (b'0'..=b'7').contains(&s[i]) {
+                    v = v * 8 + (s[i] - b'0') as u32;
+                    i += 1;
+                    n += 1;
+                }
+                v
+            }
+            b'x' => {
+                let mut v = 0u32;
+                while i < s.len() && s[i].is_ascii_hexdigit() {
+                    v = v.wrapping_mul(16) + (s[i] as char).to_digit(16).expect("hex");
+                    i += 1;
+                }
+                v
+            }
+            b'u' | b'U' => {
+                let n = if c == b'u' { 4 } else { 8 };
+                let mut v = 0u32;
+                for _ in 0..n {
+                    if i < s.len() && s[i].is_ascii_hexdigit() {
+                        v = v * 16 + (s[i] as char).to_digit(16).expect("hex");
+                        i += 1;
+                    }
+                }
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(char::from_u32(v).unwrap_or('?').encode_utf8(&mut buf).as_bytes());
+                continue;
+            }
+            other => other as u32,
+        };
+        out.push(v as u8);
+    }
+    out
+}
+
+/// The expression of `#if`, over 64-bit integers, signed or unsigned.
+struct IfExpr<'a> {
+    toks: &'a [Token],
+    pos: usize,
+    loc: Loc,
+}
+
+type IfVal = (i64, bool);
+
+impl IfExpr<'_> {
+    fn peek(&self) -> Option<&Token> {
+        self.toks.get(self.pos)
+    }
+
+    fn eat(&mut self, s: &str) -> bool {
+        if self.peek().is_some_and(|t| t.kind == Kind::Punct && &*t.text == s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn here(&self) -> Loc {
+        self.peek().map_or(self.loc, |t| t.loc)
+    }
+
+    fn expr(&mut self) -> Result<IfVal> {
+        let mut v = self.cond()?;
+        while self.eat(",") {
+            v = self.cond()?;
+        }
+        Ok(v)
+    }
+
+    fn cond(&mut self) -> Result<IfVal> {
+        let c = self.binary(1)?;
+        if !self.eat("?") {
+            return Ok(c);
+        }
+        let a = self.expr()?;
+        if !self.eat(":") {
+            return err(self.here(), "expected ':' in #if");
+        }
+        let b = self.cond()?;
+        let u = a.1 || b.1;
+        Ok((if c.0 != 0 { a.0 } else { b.0 }, u))
+    }
+
+    fn binary(&mut self, min: u8) -> Result<IfVal> {
+        let mut lhs = self.unary()?;
+        loop {
+            let Some(t) = self.peek().filter(|t| t.kind == Kind::Punct) else { return Ok(lhs) };
+            let prec = match &*t.text {
+                "||" => 1,
+                "&&" => 2,
+                "|" => 3,
+                "^" => 4,
+                "&" => 5,
+                "==" | "!=" => 6,
+                "<" | ">" | "<=" | ">=" => 7,
+                "<<" | ">>" => 8,
+                "+" | "-" => 9,
+                "*" | "/" | "%" => 10,
+                _ => return Ok(lhs),
+            };
+            if prec < min {
+                return Ok(lhs);
+            }
+            let op = t.text.clone();
+            let loc = t.loc;
+            self.pos += 1;
+            let rhs = self.binary(prec + 1)?;
+            let (a, b) = (lhs.0, rhs.0);
+            let u = lhs.1 || rhs.1;
+            lhs = match &*op {
+                "||" => ((a != 0 || b != 0) as i64, false),
+                "&&" => ((a != 0 && b != 0) as i64, false),
+                "|" => (a | b, u),
+                "^" => (a ^ b, u),
+                "&" => (a & b, u),
+                "==" => ((a == b) as i64, false),
+                "!=" => ((a != b) as i64, false),
+                "<" | ">" | "<=" | ">=" => {
+                    let ord = if u { (a as u64).cmp(&(b as u64)) } else { a.cmp(&b) };
+                    let r = match &*op {
+                        "<" => ord.is_lt(),
+                        ">" => ord.is_gt(),
+                        "<=" => ord.is_le(),
+                        _ => ord.is_ge(),
+                    };
+                    (r as i64, false)
+                }
+                "<<" => (a.wrapping_shl(b as u32), lhs.1),
+                ">>" => (if lhs.1 { ((a as u64) >> (b as u32 & 63)) as i64 } else { a >> (b as u32 & 63) }, lhs.1),
+                "+" => (a.wrapping_add(b), u),
+                "-" => (a.wrapping_sub(b), u),
+                "*" => (a.wrapping_mul(b), u),
+                "/" | "%" => {
+                    if b == 0 {
+                        return err(loc, "division by zero in #if");
+                    }
+                    let r = if u {
+                        let (a, b) = (a as u64, b as u64);
+                        (if &*op == "/" { a / b } else { a % b }) as i64
+                    } else if &*op == "/" {
+                        a.wrapping_div(b)
+                    } else {
+                        a.wrapping_rem(b)
+                    };
+                    (r, u)
+                }
+                _ => unreachable!(),
+            };
+        }
+    }
+
+    fn unary(&mut self) -> Result<IfVal> {
+        let Some(t) = self.peek().cloned() else { return err(self.loc, "#if expression ends too soon") };
+        self.pos += 1;
+        match t.kind {
+            Kind::Punct => match &*t.text {
+                "(" => {
+                    let v = self.expr()?;
+                    if !self.eat(")") {
+                        return err(self.here(), "expected ')' in #if");
+                    }
+                    Ok(v)
+                }
+                "+" => self.unary(),
+                "-" => self.unary().map(|v| (v.0.wrapping_neg(), v.1)),
+                "~" => self.unary().map(|v| (!v.0, v.1)),
+                "!" => self.unary().map(|v| ((v.0 == 0) as i64, false)),
+                _ => err(t.loc, format!("unexpected '{}' in #if", t.text)),
+            },
+            Kind::Number => match parse_int(&t.text) {
+                Some((v, u, _)) => Ok((v as i64, u)),
+                None => err(t.loc, format!("invalid integer '{}' in #if", t.text)),
+            },
+            Kind::Char => match char_value(&t.text) {
+                Some(v) => Ok((v, false)),
+                None => err(t.loc, "invalid character constant"),
+            },
+            // A name that is not a macro is 0.
+            Kind::Ident => Ok((0, false)),
+            _ => err(t.loc, format!("unexpected '{}' in #if", t.text)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pp(src: &str) -> std::result::Result<String, String> {
+        let opts = Options::default();
+        let mut p = Preprocessor::new(&opts);
+        match p.run("t.c", None, src.into(), &opts) {
+            Ok(toks) => Ok(spell(&toks)),
+            Err(e) => Err(e.message),
+        }
+    }
+
+    #[test]
+    fn object_and_function_macros() {
+        assert_eq!(
+            pp("#define N 10\n#define SQ(x) ((x)*(x))\nint a = SQ(N + 1);").unwrap(),
+            "int a = ((10 + 1)*(10 + 1));"
+        );
+        assert_eq!(pp("#define f(a, b) a b\nf(,2) f((1,2),3)").unwrap(), "2 (1,2) 3");
+    }
+
+    #[test]
+    fn stringize_and_paste() {
+        assert_eq!(pp("#define S(x) #x\nS(a \"b\" c)").unwrap(), "\"a \\\"b\\\" c\"");
+        assert_eq!(pp("#define C(a, b) a ## b\nC(x, 1) C(, y) C(z,)").unwrap(), "x1 y z");
+        assert_eq!(pp("#define XS(x) S(x)\n#define S(x) #x\n#define N 42\nXS(N) S(N)").unwrap(), "\"42\" \"N\"");
+    }
+
+    #[test]
+    fn variadic_macros() {
+        assert_eq!(pp("#define P(f, ...) g(f, __VA_ARGS__)\nP(1, 2, 3)").unwrap(), "g(1, 2, 3)");
+        assert_eq!(pp("#define P(f, ...) g(f , ## __VA_ARGS__)\nP(1) P(1, 2)").unwrap(), "g(1) g(1 , 2)");
+        assert_eq!(pp("#define P(f, args...) g(f, args)\nP(1, 2, 3)").unwrap(), "g(1, 2, 3)");
+    }
+
+    #[test]
+    fn recursion_stops() {
+        assert_eq!(pp("#define foo foo bar\nfoo").unwrap(), "foo bar");
+        assert_eq!(pp("#define f(x) x g\n#define g f\nf(1)(2)").unwrap(), "1 f(2)");
+        // The example of the C standard, 6.10.3.5.
+        let src = "#define x 3\n#define f(a) f(x * (a))\n#undef x\n#define x 2\n#define g f\n#define z z[0]\n\
+                   #define h g(~\n#define m(a) a(w)\n#define w 0,1\n\
+                   f(y+1) + f(f(z)) % t(t(g)(0) + t)(1);";
+        assert_eq!(pp(src).unwrap(), "f(2 * (y+1)) + f(2 * (f(2 * (z[0])))) % t(t(f)(0) + t)(1);");
+    }
+
+    #[test]
+    fn conditionals() {
+        let src = "#define A 2\n#if A > 1 && defined(A) && !defined B\nyes\n#elif 1\nno\n#else\nno\n#endif\n\
+                   #ifdef B\nno\n#else\nelse\n#endif\n#if 0\n#if 1\nno\n#endif\n#elif (1 ? 2 : 3) == 2\nelif\n#endif";
+        assert_eq!(pp(src).unwrap(), "yes else elif");
+        assert_eq!(pp("#if -1 < 0u\nno\n#else\nunsigned\n#endif").unwrap(), "unsigned");
+        assert!(pp("#if 1\n").unwrap_err().contains("unterminated"));
+        assert!(pp("#error stop here").unwrap_err().contains("stop here"));
+    }
+
+    #[test]
+    fn builtin_macros_and_headers() {
+        assert_eq!(pp("__LINE__\n__LINE__ __FILE__").unwrap(), "1 2 \"t.c\"");
+        assert_eq!(pp("#include <stdbool.h>\nbool b = true;").unwrap(), "_Bool b = 1;");
+        assert_eq!(pp("#if __has_include(<stddef.h>) && !__has_include(\"nope.h\")\nok\n#endif").unwrap(), "ok");
+        assert_eq!(pp("__STDC_VERSION__ __x86_64__ __LP64__").unwrap(), "201710L 1 1");
+    }
+
+    #[test]
+    fn integers() {
+        assert_eq!(parse_int("0x1fUL"), Some((31, true, 1)));
+        assert_eq!(parse_int("010"), Some((8, false, 0)));
+        assert_eq!(parse_int("0"), Some((0, false, 0)));
+        assert_eq!(parse_int("1.5"), None);
+        assert_eq!(char_value("'\\n'"), Some(10));
+        assert_eq!(char_value("'\\377'"), Some(-1));
+    }
+}

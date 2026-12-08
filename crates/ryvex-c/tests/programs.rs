@@ -1,0 +1,334 @@
+//! C programs compiled by ryvex-c at -O0 and -O2, compiled to objects by the
+//! backends, linked by the system's C compiler, run, and compared with the
+//! same programs compiled by `cc -O0` alone: what they print and their exit
+//! status. The programs that need no C library also run as static
+//! executables of RYVEX and in its interpreter, and, for AArch64 and
+//! RISC-V, under `qemu-aarch64` and `qemu-riscv64`. The tests are skipped,
+//! with a message, when the tools are missing.
+//!
+//! The programs are those of `tests/c` and `tests/real`, and those of
+//! `crates/ryvex-llvm/tests/c`, written for clang (which evaluates arguments
+//! from left to right): clang is their reference.
+//!
+//! `RYVEX_C_ONLY=name` runs only the programs whose file name contains
+//! `name`.
+
+use ryvex_c::{Arch, Level, Options};
+use ryvex_codegen::{Backend, elf};
+use ryvex_ir::{Inst, Module, interp};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!("ryvex-c-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn works(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd).args(args).output().is_ok_and(|o| o.status.success())
+}
+
+fn run_tool(cmd: &str, args: &[&str]) -> Result<(), String> {
+    let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("{cmd} {}:\n{}", args.join(" "), String::from_utf8_lossy(&out.stderr)))
+    }
+}
+
+/// What a program printed and its exit status.
+type Outcome = (String, i32);
+
+/// Runs an executable, under an emulator if one is given. Retries while
+/// another test holds the file open for writing (ETXTBSY).
+fn run_exe(emulator: Option<&str>, path: &Path) -> Result<Outcome, String> {
+    let mut tries = 0;
+    loop {
+        let mut cmd = match emulator {
+            Some(e) => {
+                let mut c = Command::new(e);
+                c.arg(path);
+                c
+            }
+            None => Command::new(path),
+        };
+        match cmd.output() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Ok(o) => return Ok((String::from_utf8_lossy(&o.stdout).into_owned(), o.status.code().unwrap_or(-1))),
+        }
+    }
+}
+
+fn write_exe(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+}
+
+fn compare(what: &str, got: &Outcome, want: &Outcome) -> Result<(), String> {
+    if got == want {
+        Ok(())
+    } else {
+        Err(format!(
+            "{what}: got status {} and output\n{}\nwant status {} and output\n{}",
+            got.1, got.0, want.1, want.0
+        ))
+    }
+}
+
+/// A program, its name in the results and the compiler of its reference.
+struct Program {
+    path: PathBuf,
+    name: String,
+    reference: &'static str,
+}
+
+/// The programs of `tests/c` of ryvex-llvm that use what ryvex-c does not
+/// support (`__int128`).
+const UNSUPPORTED: &[&str] = &["int128.c"];
+
+fn programs() -> Vec<Program> {
+    let only = std::env::var("RYVEX_C_ONLY").unwrap_or_default();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut out = vec![];
+    let dirs = [
+        (root.join("tests/c"), "", "cc"),
+        (root.join("tests/real"), "real-", "cc"),
+        (root.join("../ryvex-llvm/tests/c"), "llvm-", "clang"),
+    ];
+    for (dir, prefix, reference) in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut v: Vec<PathBuf> = entries
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "c"))
+            .filter(|p| !UNSUPPORTED.iter().any(|u| p.ends_with(u)))
+            .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&only))
+            .collect();
+        v.sort();
+        for path in v {
+            let name = format!("{prefix}{}", path.file_stem().unwrap().to_string_lossy());
+            out.push(Program { path, name, reference });
+        }
+    }
+    out
+}
+
+/// The program compiled by its reference compiler, run.
+fn reference(p: &Program, dir: &TempDir) -> Result<Outcome, String> {
+    let exe = dir.path(&format!("{}.ref", p.name));
+    let src = p.path.to_str().unwrap();
+    run_tool(p.reference, &["-O0", "-w", src, "-o", exe.to_str().unwrap(), "-lm"])?;
+    run_exe(None, &exe)
+}
+
+fn compile(p: &Program, arch: Arch, level: Level) -> Result<Module, String> {
+    ryvex_c::compile(&p.path, &Options::new(arch, level)).map_err(|e| format!("ryvex-c:\n{e}"))
+}
+
+/// The functions of the C library the interpreter knows.
+const INTERP_BUILTINS: &[&str] = &[
+    "memcpy", "memmove", "memset", "memcmp", "bcmp", "malloc", "calloc", "realloc", "free", "write", "putchar", "exit",
+    "_exit", "abort",
+];
+
+/// Whether the module only calls functions the interpreter provides.
+fn interpretable(m: &Module) -> bool {
+    let mut ok = true;
+    for f in &m.functions {
+        for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Call(name, _) | Inst::Addr(name) = f.inst(v)
+                && !m.defines(name)
+                && !INTERP_BUILTINS.contains(&name.as_str())
+            {
+                ok = false;
+            }
+        }
+    }
+    for d in &m.data {
+        ok &= d.relocs.iter().all(|r| m.defines(&r.symbol));
+    }
+    ok
+}
+
+/// Runs `main` in the interpreter, on a thread with a large stack for the
+/// deep recursion of the interpreter.
+fn interpret(m: &Module) -> Result<Outcome, String> {
+    let m = m.clone();
+    let o = std::thread::Builder::new()
+        .stack_size(1 << 28)
+        .spawn(move || interp::run(&m, "main", &[], 4_000_000_000))
+        .unwrap()
+        .join()
+        .map_err(|_| "the interpreter panicked".to_string())?
+        .map_err(|e| format!("interpreter: {e}"))?;
+    Ok((String::from_utf8_lossy(&o.stdout).into_owned(), (o.code & 0xff) as i32))
+}
+
+const LEVELS: [(Level, &str); 2] = [(Level::O0, "O0"), (Level::O2, "O2")];
+
+/// The program on x86-64: linked with `cc`, and also as a static executable
+/// and interpreted when it can be. Returns what was checked.
+fn check_x86_64(p: &Program, dir: &TempDir) -> Result<String, String> {
+    let want = reference(p, dir)?;
+    let mut notes = String::new();
+    for (level, lname) in LEVELS {
+        let m = compile(p, Arch::X86_64, level)?;
+        let obj = ryvex_x64::X64.compile(&m).map_err(|e| format!("{lname}: x86-64 backend: {e}"))?;
+        let bytes = elf::write_object(&obj).map_err(|e| format!("{lname}: object: {e}"))?;
+        let o = dir.path(&format!("{}.{lname}.o", p.name));
+        let exe = dir.path(&format!("{}.{lname}", p.name));
+        std::fs::write(&o, bytes).unwrap();
+        run_tool("cc", &["-no-pie", o.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-lm"])?;
+        compare(&format!("{lname}, linked by cc"), &run_exe(None, &exe)?, &want)?;
+        notes.push_str(&format!(" {lname}"));
+        if ryvex_c::is_freestanding(&m) {
+            let bytes = ryvex_x64::compile_executable(&m).map_err(|e| format!("{lname}: executable: {e}"))?;
+            let exe = dir.path(&format!("{}.{lname}.static", p.name));
+            write_exe(&exe, &bytes)?;
+            compare(&format!("{lname}, static executable"), &run_exe(None, &exe)?, &want)?;
+            notes.push_str("+static");
+        }
+        if interpretable(&m) {
+            compare(&format!("{lname}, interpreter"), &interpret(&m)?, &want)?;
+            notes.push_str("+interp");
+        }
+    }
+    Ok(notes)
+}
+
+/// Runs `check` on every program, several at a time, and fails with the
+/// list of the programs that failed.
+fn run_all(what: &str, check: impl Fn(&Program, &TempDir) -> Result<String, String> + Sync) {
+    let dir = TempDir::new(what);
+    let programs = programs();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(p) = programs.get(i) else { break };
+                    let r = check(p, &dir);
+                    results.lock().unwrap().push((p.name.clone(), r));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut failed = vec![];
+    for (name, r) in &results {
+        match r {
+            Ok(notes) => eprintln!("{what}: {name}:{notes} ok"),
+            Err(e) => {
+                eprintln!("{what}: {name}: FAILED\n{e}");
+                failed.push(name.clone());
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{what}: {} of {} programs failed: {failed:?}", failed.len(), results.len());
+}
+
+#[test]
+fn c_programs_on_x86_64() {
+    if Arch::host() != Some(Arch::X86_64) || !works("cc", &["--version"]) {
+        eprintln!("skipped: needs an x86-64 host with cc");
+        return;
+    }
+    let clang = works("clang", &["--version"]);
+    run_all("x86-64", |p, dir| {
+        if p.reference == "clang" && !clang {
+            return Ok(" skipped (no clang)".into());
+        }
+        check_x86_64(p, dir)
+    });
+}
+
+/// The program for another target: objects at each level; static
+/// executables under qemu for the programs that need no C library, and
+/// programs linked by the cross compiler of the target when it is installed.
+fn check_cross(p: &Program, arch: Arch, dir: &TempDir) -> Result<String, String> {
+    let (triple, qemu) = match arch {
+        Arch::Aarch64 => ("aarch64-linux-gnu", "qemu-aarch64"),
+        _ => ("riscv64-linux-gnu", "qemu-riscv64"),
+    };
+    let have_qemu = works(qemu, &["--version"]);
+    let cross_cc = format!("{triple}-gcc");
+    let have_cc = works(&cross_cc, &["--version"]);
+    let want = if works(p.reference, &["--version"]) { Some(reference(p, dir)?) } else { None };
+    let mut notes = String::new();
+    for (level, lname) in LEVELS {
+        let m = compile(p, arch, level)?;
+        let obj = match arch {
+            Arch::Aarch64 => ryvex_a64::A64.compile(&m),
+            _ => ryvex_rv64::Rv64.compile(&m),
+        }
+        .map_err(|e| format!("{lname}: backend: {e}"))?;
+        let bytes = elf::write_object(&obj).map_err(|e| format!("{lname}: object: {e}"))?;
+        let o = dir.path(&format!("{}.{lname}.o", p.name));
+        std::fs::write(&o, bytes).unwrap();
+        notes.push_str(&format!(" {lname}:object"));
+        let Some(want) = &want else { continue };
+        if ryvex_c::is_freestanding(&m) && have_qemu {
+            let bytes = match arch {
+                Arch::Aarch64 => ryvex_a64::compile_executable(&m),
+                _ => ryvex_rv64::compile_executable(&m),
+            }
+            .map_err(|e| format!("{lname}: executable: {e}"))?;
+            let exe = dir.path(&format!("{}.{lname}.static", p.name));
+            write_exe(&exe, &bytes)?;
+            compare(&format!("{lname}, static executable under {qemu}"), &run_exe(Some(qemu), &exe)?, want)?;
+            notes.push_str("+qemu");
+        } else if have_cc && have_qemu {
+            let exe = dir.path(&format!("{}.{lname}", p.name));
+            run_tool(&cross_cc, &["-static", o.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-lm"])?;
+            compare(&format!("{lname}, linked by {cross_cc}, under {qemu}"), &run_exe(Some(qemu), &exe)?, want)?;
+            notes.push_str("+linked");
+        }
+    }
+    Ok(notes)
+}
+
+#[test]
+fn c_programs_for_aarch64() {
+    run_all("aarch64", |p, dir| check_cross(p, Arch::Aarch64, dir));
+}
+
+#[test]
+fn c_programs_for_riscv64() {
+    run_all("riscv64", |p, dir| check_cross(p, Arch::Riscv64, dir));
+}
+
+/// `__int128` is refused with a diagnostic, not miscompiled.
+#[test]
+fn unsupported_programs_are_refused() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-llvm/tests/c/int128.c");
+    if !path.exists() {
+        return;
+    }
+    let e = ryvex_c::compile(&path, &Options::new(Arch::X86_64, Level::O0)).unwrap_err();
+    assert!(e.to_string().contains("__int128 is not supported"), "{e}");
+}

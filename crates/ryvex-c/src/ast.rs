@@ -1,0 +1,251 @@
+//! The typed tree the parser builds: every expression has its C type, and
+//! the conversions C implies are explicit casts.
+
+use crate::diag::Loc;
+use crate::types::{Field, FuncType, Type, Types};
+use ryvex_ir::Linkage;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Shl,
+    Shr,
+    And,
+    Or,
+    Xor,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl BinOp {
+    pub fn is_comparison(self) -> bool {
+        matches!(self, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    BitNot,
+    LogNot,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub ty: Type,
+    pub loc: Loc,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    /// An integer constant, its bits.
+    Int(u64),
+    Float(f64),
+    /// A string literal, by index in [`Unit::strings`]; an array.
+    Str(u32),
+    /// A local variable, by index in [`FuncDef::locals`].
+    Local(u32),
+    /// A variable or a function of the module or of another, by its symbol.
+    Global(Rc<str>),
+    Unary(UnOp, Box<Expr>),
+    /// Arithmetic on operands already converted to the type of the
+    /// operation; comparisons give an `int`, the type of the operands being
+    /// that of the left one.
+    Binary(BinOp, Box<Expr>, Box<Expr>),
+    /// A pointer plus a `long` times the size of what it points to (given).
+    PtrAdd(Box<Expr>, Box<Expr>, u64),
+    /// The difference of two pointers, divided by the size given.
+    PtrDiff(Box<Expr>, Box<Expr>, u64),
+    LogAnd(Box<Expr>, Box<Expr>),
+    LogOr(Box<Expr>, Box<Expr>),
+    /// Assignment; the right side converted to the type of the left.
+    Assign(Box<Expr>, Box<Expr>),
+    /// `lhs op= rhs`: the operation in the type given, with the right side
+    /// converted to it (or a `long` for pointers, scaled by the size).
+    CompoundAssign(BinOp, Box<Expr>, Box<Expr>, Type, u64),
+    /// `++` and `--`: (prefix, increment, operand, step for pointers).
+    IncDec(bool, bool, Box<Expr>, u64),
+    Cond(Box<Expr>, Box<Expr>, Box<Expr>),
+    Comma(Box<Expr>, Box<Expr>),
+    /// A call: the callee (a function, or a pointer to one), its type and
+    /// the arguments, converted to the types of the parameters (or
+    /// promoted, for variable arguments).
+    Call(Box<Expr>, Rc<FuncType>, Vec<Expr>),
+    /// A member of a structure or union lvalue.
+    Member(Box<Expr>, Field),
+    Deref(Box<Expr>),
+    Addr(Box<Expr>),
+    /// A conversion to the type of the expression.
+    Cast(Box<Expr>),
+    /// An array as a pointer to its first element; a function as a pointer
+    /// to it.
+    Decay(Box<Expr>),
+    /// A compound literal of a function: the local it lives in, initialized
+    /// where it appears.
+    CompoundLocal(u32, Box<Init>),
+    /// `__builtin_va_start(ap)`: the `va_list` lvalue.
+    VaStart(Box<Expr>),
+    /// `__builtin_va_arg(ap, type)`, the type being that of the expression.
+    VaArg(Box<Expr>),
+    VaCopy(Box<Expr>, Box<Expr>),
+    /// A GNU statement expression: the statements, the last one an
+    /// expression statement giving the value.
+    StmtExpr(Vec<Stmt>),
+    /// `sys write(fd, buf, len)` of the IR.
+    SysWrite(Vec<Expr>),
+    /// `sys exit(status)` of the IR.
+    SysExit(Box<Expr>),
+    /// Stops the program (`__builtin_trap`, `__builtin_unreachable`).
+    Trap,
+    /// A builtin function computed in place, its operands converted to the
+    /// types it wants.
+    Builtin(Builtin, Vec<Expr>),
+}
+
+/// The builtin functions computed without a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Builtin {
+    /// Number of bits set, of an `unsigned` or `unsigned long`.
+    Popcount,
+    /// Leading zero bits (the result is unspecified for 0).
+    Clz,
+    /// Trailing zero bits (the result is unspecified for 0).
+    Ctz,
+    /// One plus the index of the lowest set bit, or 0.
+    Ffs,
+    Parity,
+    /// The bytes of a 16, 32 or 64-bit integer in the other order.
+    Bswap,
+    Fabs,
+    /// True when one of two floats is a NaN.
+    Unordered,
+    IsInf,
+    IsFinite,
+    /// `__builtin_add_overflow(a, b, &r)` and its siblings: the operation
+    /// (add, sub or mul), the operands, and the pointer to the result.
+    Overflow(BinOp),
+}
+
+impl Expr {
+    pub fn new(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
+        Expr { kind, ty, loc }
+    }
+
+    pub fn int(v: u64, ty: Type, loc: Loc) -> Expr {
+        Expr { kind: ExprKind::Int(v), ty, loc }
+    }
+}
+
+/// An object initialized by parts.
+#[derive(Clone, Debug)]
+pub struct Init {
+    pub items: Vec<InitItem>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InitItem {
+    /// The byte offset in the object.
+    pub offset: u64,
+    pub kind: InitKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum InitKind {
+    /// A scalar, converted to its type; for a bit-field, its place (offset
+    /// of the low bit in the unit at `offset`, width).
+    Scalar(Expr, Option<(u32, u32)>),
+    /// Bytes (a string in a character array), of elements of the size given.
+    Bytes(Vec<u8>),
+    /// A whole structure, copied from an expression of its type.
+    Copy(Expr),
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Empty,
+    Expr(Expr),
+    /// Initializations of locals, in order: the local, and its initializer
+    /// (the object is zeroed first when it has one).
+    Decl(Vec<(u32, Option<Init>)>),
+    Block(Vec<Stmt>),
+    If(Expr, Box<Stmt>, Option<Box<Stmt>>),
+    While(Expr, Box<Stmt>),
+    DoWhile(Box<Stmt>, Expr),
+    For(Option<Box<Stmt>>, Option<Expr>, Option<Expr>, Box<Stmt>),
+    /// The controlling expression (promoted), the body, the values of its
+    /// cases (by case number: low and high of a GNU range) and whether it
+    /// has a `default`.
+    Switch(Expr, Box<Stmt>, Vec<(u64, u64)>, bool),
+    /// A case label of the innermost switch, by case number.
+    Case(usize, Box<Stmt>),
+    Default(Box<Stmt>),
+    Label(Rc<str>, Box<Stmt>, Loc),
+    Goto(Rc<str>, Loc),
+    Break,
+    Continue,
+    Return(Option<Expr>, Loc),
+}
+
+/// A local variable or parameter of a function.
+#[derive(Clone, Debug)]
+pub struct Local {
+    pub name: Rc<str>,
+    pub ty: Type,
+    pub align: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FuncDef {
+    pub name: Rc<str>,
+    pub ty: Rc<FuncType>,
+    pub linkage: Linkage,
+    /// The locals of the parameters, in order.
+    pub params: Vec<u32>,
+    pub locals: Vec<Local>,
+    pub body: Stmt,
+    pub loc: Loc,
+}
+
+/// A variable with static storage defined in the unit.
+#[derive(Clone, Debug)]
+pub struct GlobalVar {
+    pub name: Rc<str>,
+    pub ty: Type,
+    pub linkage: Linkage,
+    pub align: u64,
+    pub init: Option<Init>,
+    pub loc: Loc,
+    /// Never written: may go to read-only data.
+    pub readonly: bool,
+}
+
+/// A string literal: its bytes, terminator included, and the size of its
+/// elements (1, 2 or 4).
+#[derive(Clone, Debug)]
+pub struct StrLit {
+    pub bytes: Vec<u8>,
+    pub elem: u32,
+}
+
+/// A translation unit, checked.
+#[derive(Clone, Debug, Default)]
+pub struct Unit {
+    pub types: Types,
+    pub functions: Vec<FuncDef>,
+    pub globals: Vec<GlobalVar>,
+    pub strings: Vec<StrLit>,
+    /// The type of every function declared, by symbol: what calls to it
+    /// pass.
+    pub func_types: HashMap<Rc<str>, Rc<FuncType>>,
+}
