@@ -6,8 +6,10 @@
 //! when it is installed (`ryvex compiler`).
 
 mod compiler;
+mod ir;
 mod json;
 mod session;
+mod targets;
 
 use ryvex_cache::rust::{CargoHome, find_targets};
 use ryvex_cache::store::Store;
@@ -42,6 +44,9 @@ Compiler:
   compiler use NAME   build with ryvex or llvm from now on
   doctor              what RYVEX finds on this machine
   version
+
+RYVEX's own toolchain, on files of the IR (ryvex ir help):
+  ir check|print|run|jit|build FILE
 
 Options of the Cargo commands:
   --out-dir DIR       where `build` copies its artifacts (default: ryvex-out)
@@ -104,6 +109,7 @@ fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {
         "clean" => clean(&home, args),
         "compiler" => compiler_command(&home, args),
         "doctor" => doctor(&home),
+        "ir" => ir::command(args),
         other => Err(format!("unknown command \"{other}\" (ryvex help lists them)")),
     }
 }

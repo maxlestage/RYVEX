@@ -1,0 +1,17 @@
+[package]
+name = "ryvex-jit"
+description = "The RYVEX just-in-time compiler: IR to machine code in memory, called directly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+ryvex-x64 = { path = "../ryvex-x64" }
+
+[lints]
+workspace = true

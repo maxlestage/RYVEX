@@ -13,6 +13,10 @@ name = "ryvex"
 path = "src/main.rs"
 
 [dependencies]
+ryvex-codegen = { path = "../ryvex-codegen" }
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-jit = { path = "../ryvex-jit" }
+ryvex-x64 = { path = "../ryvex-x64" }
 ryvex-cache = { path = "../ryvex-cache" }
 
 [lints]

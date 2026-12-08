@@ -13,7 +13,7 @@ use std::process::Command;
 
 /// The nightly of rustc the backend is built for: rustc's internal interfaces
 /// change from one nightly to the next.
-pub const BACKEND_TOOLCHAIN: &str = "nightly-2026-12-07";
+pub const BACKEND_TOOLCHAIN: &str = "nightly-2026-12-08";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Compiler {
