@@ -9,12 +9,17 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
 
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
+  ryvex ir opt FILE [-O1|-O2]    print the module optimized (-O2 by default)
+               [--pass NAME]...  or run only these passes, in this order
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
                [--trace]         print each instruction executed and its value
   ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
   ryvex ir build FILE [OPTIONS]  compile to a static executable (or an object)
   ryvex ir bench FILE [--runs N] time the interpreter, the JIT and the native executable
   ryvex ir lsp                   a language server for editors (stdin/stdout)
+
+-O0, -O1, -O2 choose how hard the optimizer works: -O0 for run (the program as
+written), -O2 for opt, jit, build and bench.
 
 Options of build:
   --target ARCH    x86_64 (default on this host), aarch64, riscv64, wasm32
@@ -26,6 +31,29 @@ fn read(path: &str) -> Result<ryvex_ir::Module, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let m = ryvex_ir::parse::module(&text).map_err(|e| format!("{path}: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
+    Ok(m)
+}
+
+/// Removes `-O0`, `-O1` or `-O2` from the arguments; the last one wins.
+fn take_level(args: &mut Vec<String>, default: ryvex_opt::Level) -> ryvex_opt::Level {
+    use ryvex_opt::Level;
+    let mut level = default;
+    args.retain(|a| {
+        level = match a.as_str() {
+            "-O0" => Level::O0,
+            "-O1" => Level::O1,
+            "-O2" => Level::O2,
+            _ => return true,
+        };
+        false
+    });
+    level
+}
+
+/// Reads, verifies and optimizes a module.
+fn read_opt(path: &str, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, String> {
+    let mut m = read(path)?;
+    ryvex_opt::optimize(&mut m, level);
     Ok(m)
 }
 
@@ -55,10 +83,37 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             print!("{}", read(&file)?);
             Ok(ExitCode::SUCCESS)
         }
+        "opt" => {
+            let level = take_level(&mut args, ryvex_opt::Level::O2);
+            let mut passes = vec![];
+            while !args.is_empty() {
+                match args.remove(0).as_str() {
+                    "--pass" if !args.is_empty() => passes.push(args.remove(0)),
+                    a => return Err(format!("unknown option {a}")),
+                }
+            }
+            let mut m = read(&file)?;
+            if passes.is_empty() {
+                ryvex_opt::optimize(&mut m, level);
+            }
+            for name in &passes {
+                let &(_, pass) = ryvex_opt::FUNCTION_PASSES.iter().find(|p| p.0 == name).ok_or_else(|| {
+                    let names: Vec<&str> = ryvex_opt::FUNCTION_PASSES.iter().map(|p| p.0).collect();
+                    format!("unknown pass {name} (passes: {})", names.join(", "))
+                })?;
+                for f in &mut m.functions {
+                    pass(f);
+                }
+            }
+            ryvex_ir::verify::module(&m).map_err(|e| format!("after the optimizer: {e}"))?;
+            print!("{m}");
+            Ok(ExitCode::SUCCESS)
+        }
         "run" => {
             let trace = args.iter().any(|a| a == "--trace");
             args.retain(|a| a != "--trace");
-            let m = read(&file)?;
+            let level = take_level(&mut args, ryvex_opt::Level::O0);
+            let m = read_opt(&file, level)?;
             let entry = m.function("main").ok_or("no function @main")?;
             let values: Vec<u64> = args
                 .iter()
@@ -95,7 +150,11 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::from(out.code as u8))
         }
         "jit" => {
-            let m = read(&file)?;
+            let level = take_level(&mut args, ryvex_opt::Level::O2);
+            if let Some(a) = args.first() {
+                return Err(format!("unknown option {a}"));
+            }
+            let m = read_opt(&file, level)?;
             let f = m.function("main").ok_or("no function @main")?;
             if !f.params.is_empty() || f.ret.is_some_and(|t| t.is_float()) {
                 return Err("ryvex ir jit runs a @main without parameters that returns an integer or nothing".into());
@@ -113,6 +172,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
 }
 
 fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
+    let level = take_level(&mut args, ryvex_opt::Level::O2);
     let mut arch = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
     let mut out: Option<PathBuf> = None;
     let mut object = false;
@@ -128,7 +188,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    let m = read(file)?;
+    let m = read_opt(file, level)?;
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let ext = match (arch, object) {
         (ryvex_codegen::Arch::Wasm32, _) => ".wasm",
@@ -155,6 +215,7 @@ fn median(mut v: Vec<f64>) -> f64 {
 /// native executable (written in a directory destroyed at the end).
 fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     use std::time::Instant;
+    let level = take_level(&mut args, ryvex_opt::Level::O2);
     let mut runs = 5usize;
     while !args.is_empty() {
         let a = args.remove(0);
@@ -180,29 +241,39 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         })
         .collect::<Result<_, String>>()?;
     rows.push(("interpreter".into(), 0.0, median(interp.iter().map(|x| x.0).collect()), interp[0].1));
-    let t = Instant::now();
-    let exe = crate::targets::compile(&m, ryvex_codegen::Arch::X86_64, false).map_err(|e| e.0)?;
-    let compile_ms = t.elapsed().as_secs_f64() * 1e3;
     let dir =
         ryvex_cache::Ephemeral::create(&ryvex_cache::Home::locate(), "bench", std::time::Duration::from_secs(3600))
             .map_err(|e| e.to_string())?;
-    let path = dir.path().join("program");
-    std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    let mut native = vec![];
-    let mut code = 0;
-    for _ in 0..runs {
+    let t = Instant::now();
+    let mut opt = m.clone();
+    ryvex_opt::optimize(&mut opt, level);
+    let opt_ms = t.elapsed().as_secs_f64() * 1e3;
+    let levels =
+        if level == ryvex_opt::Level::O0 { vec![(&m, 0.0, "-O0")] } else { vec![(&m, 0.0, "-O0"), (&opt, opt_ms, "")] };
+    for (i, (module, before, name)) in levels.into_iter().enumerate() {
+        let name = if name.is_empty() { format!("{level:?}").replace('O', "-O") } else { name.to_string() };
         let t = Instant::now();
-        let out = std::process::Command::new(&path).output().map_err(|e| e.to_string())?;
-        native.push(t.elapsed().as_secs_f64() * 1e3);
-        code = out.status.code().unwrap_or(-1) as i64;
+        let exe = crate::targets::compile(module, ryvex_codegen::Arch::X86_64, false).map_err(|e| e.0)?;
+        let compile_ms = before + t.elapsed().as_secs_f64() * 1e3;
+        let path = dir.path().join(format!("program{i}"));
+        std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        let mut native = vec![];
+        let mut code = 0;
+        for _ in 0..runs {
+            let t = Instant::now();
+            let out = std::process::Command::new(&path).output().map_err(|e| e.to_string())?;
+            native.push(t.elapsed().as_secs_f64() * 1e3);
+            code = out.status.code().unwrap_or(-1) as i64;
+        }
+        rows.push((format!("native {name}"), compile_ms, median(native), code));
     }
-    rows.push(("native x86-64".into(), compile_ms, median(native), code));
+    let m = &opt;
     if main.ret.is_none_or(|t| t.is_int()) {
         let t = Instant::now();
-        let jit = ryvex_jit::Jit::new(&m).map_err(|e| e.0)?;
-        let jit_ms = t.elapsed().as_secs_f64() * 1e3;
+        let jit = ryvex_jit::Jit::new(m).map_err(|e| e.0)?;
+        let jit_ms = opt_ms + t.elapsed().as_secs_f64() * 1e3;
         // SAFETY: @main takes nothing and returns an integer (or nothing).
         let f: extern "C" fn() -> i64 = unsafe { jit.get("main") }.ok_or("no @main")?;
         let mut times = vec![];
@@ -212,7 +283,12 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             code = f();
             times.push(t.elapsed().as_secs_f64() * 1e3);
         }
-        rows.push(("JIT x86-64".into(), jit_ms, median(times), if main.ret.is_some() { code & 0xff } else { 0 }));
+        rows.push((
+            format!("JIT {}", format!("{level:?}").replace('O', "-O")),
+            jit_ms,
+            median(times),
+            if main.ret.is_some() { code & 0xff } else { 0 },
+        ));
     }
     drop(dir);
     println!("{file}: parsed and verified in {parse_ms:.2} ms, {runs} runs each (median)");
