@@ -1,0 +1,87 @@
+//! LLVM IR for RYVEX: reads textual LLVM IR (`.ll`) and translates it into a
+//! module of the RYVEX IR, so that every language with an LLVM front-end (C
+//! and C++ through clang, Rust, Swift, Zig, Fortran...) is compiled by RYVEX's
+//! own optimizer and backends. LLVM's code generator is not used.
+//!
+//! The front-ends that write LLVM IR have already lowered their calling
+//! conventions for one target (`byval`, `sret`, `{ i64, i64 }` results, the
+//! layout of `va_list`): the IR is imported for that target only, the one its
+//! `target triple` names.
+//!
+//! ```text
+//! clang -O2 -S -emit-llvm prog.c -o prog.ll
+//! ```
+//!
+//! ```no_run
+//! let text = std::fs::read_to_string("prog.ll").unwrap();
+//! let module = ryvex_llvm::import(&text, ryvex_llvm::Arch::X86_64).unwrap();
+//! ```
+//!
+//! Values: `i1` is an `i8` holding 0 or 1; integers of other widths up to 64
+//! bits live in the next RYVEX integer, their upper bits cleared; `i128` is a
+//! pair of `i64`. Aggregates and vectors are taken apart into their scalar
+//! elements (leaves), which `extractvalue`, `insertvalue`, `extractelement`...
+//! pick and replace; in memory they have the layout of the target.
+
+pub mod layout;
+pub mod llvm;
+pub mod translate;
+
+mod abi;
+mod consts;
+mod intrinsics;
+mod lexer;
+mod parser;
+
+pub use ryvex_codegen::Arch;
+
+use std::fmt;
+
+/// An error, with the line of the text it is about (0 when it is about the
+/// module as a whole).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Error {
+    pub line: u32,
+    pub message: String,
+}
+
+impl Error {
+    pub fn new(line: u32, message: impl Into<String>) -> Error {
+        Error { line, message: message.into() }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.line > 0 { write!(f, "line {}: {}", self.line, self.message) } else { f.write_str(&self.message) }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Parses the text of a module of LLVM IR.
+pub fn parse(text: &str) -> Result<llvm::Module, Error> {
+    parser::parse(text)
+}
+
+/// Translates a module of LLVM IR into the RYVEX IR, for `target`.
+pub fn translate(module: &llvm::Module, target: Arch) -> Result<ryvex_ir::Module, Error> {
+    translate::module(module, target)
+}
+
+/// Parses and translates: [`parse`], then [`translate`].
+pub fn import(text: &str, target: Arch) -> Result<ryvex_ir::Module, Error> {
+    translate(&parse(text)?, target)
+}
+
+/// The architecture a target triple names (`x86_64-unknown-linux-gnu`...).
+pub fn triple_arch(triple: &str) -> Option<Arch> {
+    let arch = triple.split('-').next()?;
+    match arch {
+        "x86_64" | "amd64" => Some(Arch::X86_64),
+        "aarch64" | "arm64" => Some(Arch::Aarch64),
+        "riscv64" => Some(Arch::Riscv64),
+        "wasm32" => Some(Arch::Wasm32),
+        _ => None,
+    }
+}

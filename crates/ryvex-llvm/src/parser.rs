@@ -1,0 +1,1134 @@
+//! The parser of textual LLVM IR, as LLVM 18 to 21 print it.
+//!
+//! Lines the translation has no use for are skipped whole: metadata
+//! (`!0 = ...`), attribute groups (`attributes #0 = ...`), comdats, debug
+//! records (`#dbg_value(...)`). Instructions are one per line (except
+//! `switch`), so what follows the operands on the line (`, align 4`,
+//! `, !dbg !12`, `#3`) is skipped as well.
+
+use crate::Error;
+use crate::lexer::{Tok, Token, lex};
+use crate::llvm::*;
+
+pub fn parse(text: &str) -> Result<Module, Error> {
+    let toks = lex(text)?;
+    let mut p = Parser { toks, pos: 0, module: Module::default() };
+    p.module()?;
+    Ok(p.module)
+}
+
+struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+    module: Module,
+}
+
+/// The words that start a constant (and so end a list of attributes).
+const VALUE_WORDS: &[&str] = &[
+    "true",
+    "false",
+    "null",
+    "undef",
+    "poison",
+    "zeroinitializer",
+    "none",
+    "splat",
+    "blockaddress",
+    "dso_local_equivalent",
+    "no_cfi",
+    "asm",
+    "getelementptr",
+    "trunc",
+    "zext",
+    "sext",
+    "fptrunc",
+    "fpext",
+    "fptoui",
+    "fptosi",
+    "uitofp",
+    "sitofp",
+    "ptrtoint",
+    "inttoptr",
+    "bitcast",
+    "addrspacecast",
+    "add",
+    "sub",
+    "mul",
+    "xor",
+    "shl",
+    "and",
+    "or",
+    "lshr",
+    "ashr",
+    "icmp",
+    "fcmp",
+    "select",
+    "extractelement",
+    "insertelement",
+    "shufflevector",
+    "ptrauth",
+];
+
+const CAST_OPS: &[&str] = &[
+    "trunc",
+    "zext",
+    "sext",
+    "fptrunc",
+    "fpext",
+    "fptoui",
+    "fptosi",
+    "uitofp",
+    "sitofp",
+    "ptrtoint",
+    "inttoptr",
+    "bitcast",
+    "addrspacecast",
+];
+
+const BIN_OPS: &[&str] = &[
+    "add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "and", "or", "xor", "fadd", "fsub",
+    "fmul", "fdiv", "frem",
+];
+
+/// Flags of instructions, which change nothing here.
+const FLAGS: &[&str] = &[
+    "nuw", "nsw", "exact", "disjoint", "nneg", "samesign", "fast", "nnan", "ninf", "nsz", "arcp", "contract", "afn",
+    "reassoc", "inbounds", "nusw", "tail", "musttail", "notail",
+];
+
+fn is_int_type(s: &str) -> Option<u32> {
+    s.strip_prefix('i').filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())).and_then(|r| r.parse().ok())
+}
+
+fn is_type_word(s: &str) -> bool {
+    is_int_type(s).is_some()
+        || matches!(
+            s,
+            "void"
+                | "half"
+                | "bfloat"
+                | "float"
+                | "double"
+                | "x86_fp80"
+                | "fp128"
+                | "ppc_fp128"
+                | "ptr"
+                | "label"
+                | "metadata"
+                | "token"
+                | "x86_amx"
+                | "x86_mmx"
+                | "target"
+        )
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.pos).map(|t| &t.tok)
+    }
+
+    fn peek_at(&self, k: usize) -> Option<&Tok> {
+        self.toks.get(self.pos + k).map(|t| &t.tok)
+    }
+
+    fn line(&self) -> u32 {
+        self.toks.get(self.pos).or(self.toks.last()).map_or(0, |t| t.line)
+    }
+
+    fn next(&mut self) -> Result<Tok, Error> {
+        match self.toks.get(self.pos) {
+            Some(t) => {
+                self.pos += 1;
+                Ok(t.tok.clone())
+            }
+            None => Err(Error::new(self.line(), "unexpected end of file")),
+        }
+    }
+
+    fn err<T>(&self, msg: impl Into<String>) -> Result<T, Error> {
+        Err(Error::new(self.line(), msg))
+    }
+
+    fn unexpected<T>(&self, what: &str) -> Result<T, Error> {
+        match self.peek() {
+            Some(t) => self.err(format!("expected {what}, found {}", show(t))),
+            None => self.err(format!("expected {what}, found the end of the file")),
+        }
+    }
+
+    fn is_punct(&self, c: char) -> bool {
+        self.peek() == Some(&Tok::Punct(c))
+    }
+
+    fn eat_punct(&mut self, c: char) -> bool {
+        if self.is_punct(c) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_punct(&mut self, c: char) -> Result<(), Error> {
+        if self.eat_punct(c) { Ok(()) } else { self.unexpected(&format!("`{c}`")) }
+    }
+
+    fn is_ident(&self, s: &str) -> bool {
+        matches!(self.peek(), Some(Tok::Ident(x)) if x == s)
+    }
+
+    fn eat_ident(&mut self, s: &str) -> bool {
+        if self.is_ident(s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_ident(&mut self, s: &str) -> Result<(), Error> {
+        if self.eat_ident(s) { Ok(()) } else { self.unexpected(&format!("`{s}`")) }
+    }
+
+    fn ident(&self) -> Option<&str> {
+        match self.peek() {
+            Some(Tok::Ident(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Skips every token of the line of the current token.
+    fn skip_line(&mut self) {
+        let line = self.line();
+        while self.toks.get(self.pos).is_some_and(|t| t.line == line) {
+            self.pos += 1;
+        }
+    }
+
+    /// Skips the tokens left on `line`.
+    fn finish_line(&mut self, line: u32) {
+        while self.toks.get(self.pos).is_some_and(|t| t.line == line) {
+            self.pos += 1;
+        }
+    }
+
+    /// Skips a balanced group starting at `(`, `[`, `{` or `<`.
+    fn skip_group(&mut self) -> Result<(), Error> {
+        let mut depth = 0i32;
+        loop {
+            match self.next()? {
+                Tok::Punct('(' | '[' | '{' | '<') => depth += 1,
+                Tok::Punct(')' | ']' | '}' | '>') => depth -= 1,
+                _ => {}
+            }
+            if depth <= 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn int(&mut self) -> Result<i128, Error> {
+        match self.next()? {
+            Tok::Int(s) => {
+                s.parse::<i128>().or_else(|_| s.parse::<u128>().map(|u| u as i128)).or(self.err("bad integer"))
+            }
+            t => self.err(format!("expected an integer, found {}", show(&t))),
+        }
+    }
+
+    fn module(&mut self) -> Result<(), Error> {
+        while let Some(t) = self.peek().cloned() {
+            match t {
+                Tok::Ident(w) if w == "target" => {
+                    self.pos += 1;
+                    let which = self.ident().map(str::to_string);
+                    self.pos += 1;
+                    if self.eat_punct('=')
+                        && let Some(Tok::Str(s)) = self.peek().cloned()
+                    {
+                        let s = String::from_utf8_lossy(&s).into_owned();
+                        match which.as_deref() {
+                            Some("datalayout") => self.module.datalayout = Some(s),
+                            Some("triple") => self.module.triple = Some(s),
+                            _ => {}
+                        }
+                    }
+                    self.skip_line();
+                }
+                Tok::Ident(w) if w == "module" => {
+                    self.pos += 1;
+                    if self.eat_ident("asm")
+                        && let Some(Tok::Str(s)) = self.peek()
+                        && !s.is_empty()
+                    {
+                        let s = String::from_utf8_lossy(s).into_owned();
+                        self.module.module_asm.push(s);
+                    }
+                    self.skip_line();
+                }
+                Tok::Ident(w) if w == "define" || w == "declare" => self.function(w == "define")?,
+                Tok::Local(name) => {
+                    self.pos += 1;
+                    self.expect_punct('=')?;
+                    self.expect_ident("type")?;
+                    let ty = if self.eat_ident("opaque") { Ty::Opaque } else { self.ty()? };
+                    self.module.types.insert(name, ty);
+                }
+                Tok::Global(name) => self.global(name)?,
+                // source_filename, attributes, metadata, comdats, summaries,
+                // uselistorder...
+                _ => self.skip_line(),
+            }
+        }
+        Ok(())
+    }
+
+    // --- Types -----------------------------------------------------------------
+
+    fn ty(&mut self) -> Result<Ty, Error> {
+        let mut ty = match self.next()? {
+            Tok::Ident(w) => {
+                if let Some(n) = is_int_type(&w) {
+                    Ty::Int(n)
+                } else {
+                    match w.as_str() {
+                        "void" => Ty::Void,
+                        "half" => Ty::Half,
+                        "bfloat" => Ty::BFloat,
+                        "float" => Ty::Float,
+                        "double" => Ty::Double,
+                        "x86_fp80" => Ty::X86Fp80,
+                        "fp128" => Ty::Fp128,
+                        "ppc_fp128" => Ty::PpcFp128,
+                        "ptr" => {
+                            if self.eat_ident("addrspace") {
+                                self.skip_group()?;
+                            }
+                            Ty::Ptr
+                        }
+                        "label" => Ty::Label,
+                        "metadata" => Ty::Metadata,
+                        "token" => Ty::Token,
+                        "target" => {
+                            self.skip_group()?;
+                            Ty::Opaque
+                        }
+                        _ => return self.err(format!("unknown type `{w}`")),
+                    }
+                }
+            }
+            Tok::Local(name) => Ty::Named(name),
+            Tok::Punct('[') => {
+                let n = self.int()? as u64;
+                self.expect_ident("x")?;
+                let elem = self.ty()?;
+                self.expect_punct(']')?;
+                Ty::Array(n, Box::new(elem))
+            }
+            Tok::Punct('<') => {
+                if self.eat_punct('{') {
+                    let fields = self.fields('}')?;
+                    self.expect_punct('>')?;
+                    Ty::Struct(fields, true)
+                } else {
+                    if self.is_ident("vscale") {
+                        return self.err("scalable vectors are not supported");
+                    }
+                    let n = self.int()? as u64;
+                    self.expect_ident("x")?;
+                    let elem = self.ty()?;
+                    self.expect_punct('>')?;
+                    Ty::Vector(n, Box::new(elem))
+                }
+            }
+            Tok::Punct('{') => Ty::Struct(self.fields('}')?, false),
+            t => return self.err(format!("expected a type, found {}", show(&t))),
+        };
+        loop {
+            if self.eat_punct('*') {
+                ty = Ty::Ptr;
+            } else if self.is_punct('(') && self.starts_type_list() {
+                self.pos += 1;
+                let (params, varargs) = self.type_list()?;
+                ty = Ty::Func(Box::new(ty), params, varargs);
+            } else {
+                return Ok(ty);
+            }
+        }
+    }
+
+    /// Whether the `(` at the current token opens a list of types (of a
+    /// function type), not of values.
+    fn starts_type_list(&self) -> bool {
+        match self.peek_at(1) {
+            Some(Tok::Punct(')')) | Some(Tok::Ellipsis) | Some(Tok::Punct('{' | '[' | '<')) => true,
+            Some(Tok::Local(_)) => true,
+            Some(Tok::Ident(w)) => is_type_word(w),
+            _ => false,
+        }
+    }
+
+    fn type_list(&mut self) -> Result<(Vec<Ty>, bool), Error> {
+        let mut params = vec![];
+        let mut varargs = false;
+        while !self.eat_punct(')') {
+            if self.peek() == Some(&Tok::Ellipsis) {
+                self.pos += 1;
+                varargs = true;
+                continue;
+            }
+            params.push(self.ty()?);
+            // Attributes may follow in function types of calls.
+            while let Some(w) = self.ident() {
+                if is_type_word(w) {
+                    break;
+                }
+                self.pos += 1;
+                if self.is_punct('(') {
+                    self.skip_group()?;
+                }
+            }
+            self.eat_punct(',');
+        }
+        Ok((params, varargs))
+    }
+
+    fn fields(&mut self, close: char) -> Result<Vec<Ty>, Error> {
+        let mut fields = vec![];
+        while !self.eat_punct(close) {
+            fields.push(self.ty()?);
+            if !self.eat_punct(',') {
+                self.expect_punct(close)?;
+                break;
+            }
+        }
+        Ok(fields)
+    }
+
+    // --- Constants and operands --------------------------------------------------
+
+    fn typed_const(&mut self) -> Result<(Ty, Const), Error> {
+        let ty = self.ty()?;
+        let c = self.constant(&ty)?;
+        Ok((ty, c))
+    }
+
+    fn const_list(&mut self, close: char) -> Result<Vec<(Ty, Const)>, Error> {
+        let mut items = vec![];
+        while !self.eat_punct(close) {
+            items.push(self.typed_const()?);
+            if !self.eat_punct(',') {
+                self.expect_punct(close)?;
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn constant(&mut self, ty: &Ty) -> Result<Const, Error> {
+        let line = self.line();
+        Ok(match self.next()? {
+            Tok::Int(s) => {
+                let x = s
+                    .parse::<i128>()
+                    .or_else(|_| s.parse::<u128>().map(|u| u as i128))
+                    .map_err(|_| Error::new(line, "bad integer"))?;
+                if matches!(ty, Ty::Float | Ty::Double | Ty::Half) { Const::Float(x as f64) } else { Const::Int(x) }
+            }
+            Tok::Float(s) => Const::Float(s.parse().map_err(|_| Error::new(line, format!("bad float `{s}`")))?),
+            Tok::HexFloat(s) => {
+                let digits = &s[2..];
+                if digits.starts_with(['K', 'L', 'M', 'H', 'R']) {
+                    Const::OtherFloat(s)
+                } else {
+                    let bits = u64::from_str_radix(digits, 16).map_err(|_| Error::new(line, format!("bad `{s}`")))?;
+                    Const::Float(f64::from_bits(bits))
+                }
+            }
+            Tok::Global(name) => Const::Global(name),
+            Tok::CStr(bytes) => Const::Bytes(bytes),
+            Tok::Punct('{') => Const::Aggregate(self.const_list('}')?),
+            Tok::Punct('[') => Const::Aggregate(self.const_list(']')?),
+            Tok::Punct('<') => {
+                if self.eat_punct('{') {
+                    let items = self.const_list('}')?;
+                    self.expect_punct('>')?;
+                    Const::Aggregate(items)
+                } else {
+                    Const::Aggregate(self.const_list('>')?)
+                }
+            }
+            Tok::Ident(w) => match w.as_str() {
+                "true" => Const::Int(1),
+                "false" => Const::Int(0),
+                "null" => Const::Null,
+                "undef" => Const::Undef,
+                "poison" => Const::Poison,
+                "zeroinitializer" => Const::Zero,
+                "none" => Const::None,
+                "splat" => {
+                    self.expect_punct('(')?;
+                    let item = self.typed_const()?;
+                    self.expect_punct(')')?;
+                    Const::Splat(Box::new(item))
+                }
+                "dso_local_equivalent" | "no_cfi" => match self.next()? {
+                    Tok::Global(name) => Const::Global(name),
+                    _ => return self.err(format!("expected a global after `{w}`")),
+                },
+                "blockaddress" => {
+                    self.expect_punct('(')?;
+                    let f = match self.next()? {
+                        Tok::Global(n) => n,
+                        _ => return self.err("expected a function in blockaddress"),
+                    };
+                    self.expect_punct(',')?;
+                    let b = match self.next()? {
+                        Tok::Local(n) => n,
+                        _ => return self.err("expected a block in blockaddress"),
+                    };
+                    self.expect_punct(')')?;
+                    Const::BlockAddress(f, b)
+                }
+                "getelementptr" => {
+                    self.const_flags()?;
+                    self.expect_punct('(')?;
+                    let source = self.ty()?;
+                    self.expect_punct(',')?;
+                    let base = self.typed_const()?;
+                    let mut indices = vec![];
+                    while self.eat_punct(',') {
+                        if self.eat_ident("inrange") {
+                            self.skip_group()?;
+                        }
+                        indices.push(self.typed_const()?);
+                    }
+                    self.expect_punct(')')?;
+                    Const::Expr(Box::new(ConstExpr::Gep { source, base, indices }))
+                }
+                w if CAST_OPS.contains(&w) => {
+                    self.const_flags()?;
+                    self.expect_punct('(')?;
+                    let value = self.typed_const()?;
+                    self.expect_ident("to")?;
+                    let to = self.ty()?;
+                    self.expect_punct(')')?;
+                    Const::Expr(Box::new(ConstExpr::Cast { op: w.to_string(), value, to }))
+                }
+                w if BIN_OPS.contains(&w) => {
+                    self.const_flags()?;
+                    self.expect_punct('(')?;
+                    let a = self.typed_const()?;
+                    self.expect_punct(',')?;
+                    let b = self.typed_const()?;
+                    self.expect_punct(')')?;
+                    Const::Expr(Box::new(ConstExpr::Bin { op: w.to_string(), a, b }))
+                }
+                w => return self.err(format!("unsupported constant `{w}`")),
+            },
+            Tok::Local(n) => return self.err(format!("%{n} where a constant is expected")),
+            t => return self.err(format!("expected a constant, found {}", show(&t))),
+        })
+    }
+
+    /// Skips the flags of a constant expression (`inbounds`, `nuw`, `inrange(...)`).
+    fn const_flags(&mut self) -> Result<(), Error> {
+        while let Some(w) = self.ident() {
+            if w == "inrange" {
+                self.pos += 1;
+                self.skip_group()?;
+            } else if FLAGS.contains(&w) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn operand(&mut self, ty: &Ty) -> Result<Operand, Error> {
+        match self.peek() {
+            Some(Tok::Local(n)) => {
+                let n = n.clone();
+                self.pos += 1;
+                Ok(Operand::Local(n))
+            }
+            _ => Ok(Operand::Const(self.constant(ty)?)),
+        }
+    }
+
+    fn typed(&mut self) -> Result<Typed, Error> {
+        let ty = self.ty()?;
+        let value = self.operand(&ty)?;
+        Ok(Typed { ty, value })
+    }
+
+    // --- Attributes --------------------------------------------------------------
+
+    /// Reads the attributes of a parameter, an argument or a result, up to
+    /// what is neither an attribute nor `cc N`.
+    fn attrs(&mut self) -> Result<ParamAttrs, Error> {
+        let mut a = ParamAttrs::default();
+        loop {
+            match self.peek().cloned() {
+                Some(Tok::Ident(w)) if !is_type_word(&w) && !VALUE_WORDS.contains(&w.as_str()) => {
+                    self.pos += 1;
+                    match w.as_str() {
+                        "signext" => a.signext = true,
+                        "zeroext" => a.zeroext = true,
+                        "inreg" => a.inreg = true,
+                        "align" | "cc" if matches!(self.peek(), Some(Tok::Int(_))) => self.pos += 1,
+                        "byval" | "sret" | "elementtype" | "inalloca" | "preallocated" if self.is_punct('(') => {
+                            self.pos += 1;
+                            let ty = self.ty()?;
+                            self.expect_punct(')')?;
+                            match w.as_str() {
+                                "byval" => a.byval = Some(ty),
+                                "sret" => a.sret = Some(ty),
+                                "elementtype" => {}
+                                _ => a.unsupported = Some(w.clone()),
+                            }
+                        }
+                        "swiftself" | "swifterror" | "swiftasync" | "nest" => a.unsupported = Some(w.clone()),
+                        _ => {
+                            if self.is_punct('(') {
+                                self.skip_group()?;
+                            }
+                        }
+                    }
+                }
+                Some(Tok::Str(_)) if self.peek_at(1) == Some(&Tok::Punct('=')) => self.pos += 3,
+                _ => return Ok(a),
+            }
+        }
+    }
+
+    // --- Globals and functions -------------------------------------------------
+
+    fn global(&mut self, name: String) -> Result<(), Error> {
+        let line = self.line();
+        self.pos += 1;
+        self.expect_punct('=')?;
+        let mut linkage = Linkage::External;
+        let mut explicit_external = false;
+        let mut thread_local = false;
+        let kind = loop {
+            match self.next()? {
+                Tok::Ident(w) => match w.as_str() {
+                    "global" | "constant" | "alias" | "ifunc" => break w,
+                    "thread_local" => {
+                        thread_local = true;
+                        if self.is_punct('(') {
+                            self.skip_group()?;
+                        }
+                    }
+                    "addrspace" | "partition" => self.skip_group()?,
+                    w => {
+                        if let Some(l) = Linkage::from_name(w) {
+                            linkage = l;
+                            explicit_external = matches!(l, Linkage::External | Linkage::ExternWeak);
+                        }
+                    }
+                },
+                t => return self.err(format!("unexpected {} in the definition of @{name}", show(&t))),
+            }
+        };
+        match kind.as_str() {
+            "ifunc" => return self.err(format!("@{name}: ifuncs are not supported")),
+            "alias" => {
+                let ty = self.ty()?;
+                self.expect_punct(',')?;
+                let aliasee = self.typed_const()?;
+                self.module.aliases.push(Alias { name, linkage, ty, aliasee, line });
+            }
+            _ => {
+                let ty = self.ty()?;
+                let init = if explicit_external { None } else { Some(self.constant(&ty)?) };
+                let mut align = None;
+                while self.toks.get(self.pos).is_some_and(|t| t.line == line) {
+                    if self.eat_ident("align") {
+                        align = Some(self.int()? as u64);
+                    } else {
+                        self.pos += 1;
+                    }
+                }
+                self.module.globals.push(Global {
+                    name,
+                    linkage,
+                    constant: kind == "constant",
+                    ty,
+                    init,
+                    align,
+                    thread_local,
+                    line,
+                });
+            }
+        }
+        self.finish_line(line);
+        Ok(())
+    }
+
+    fn function(&mut self, define: bool) -> Result<(), Error> {
+        let line = self.line();
+        self.pos += 1;
+        let mut linkage = Linkage::External;
+        let mut ret_attrs = ParamAttrs::default();
+        // Linkage, visibility, calling convention and attributes of the result.
+        loop {
+            match self.peek().cloned() {
+                Some(Tok::Ident(w)) if !is_type_word(&w) => {
+                    if let Some(l) = Linkage::from_name(&w) {
+                        linkage = l;
+                        self.pos += 1;
+                    } else {
+                        let a = self.attrs()?;
+                        ret_attrs.signext |= a.signext;
+                        ret_attrs.zeroext |= a.zeroext;
+                        ret_attrs.inreg |= a.inreg;
+                        if self.ident().is_some_and(|w| !is_type_word(w) && Linkage::from_name(w).is_none()) {
+                            // A word `attrs` stops at, such as `asm`: not a function.
+                            return self.unexpected("the type of the result");
+                        }
+                    }
+                }
+                // Metadata attachments such as `!dbg !12` on declarations.
+                Some(Tok::Meta(_)) => {
+                    self.pos += 1;
+                    if matches!(self.peek(), Some(Tok::Meta(_))) {
+                        self.pos += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let ret = self.ty()?;
+        let name = match self.next()? {
+            Tok::Global(n) => n,
+            t => return self.err(format!("expected the name of the function, found {}", show(&t))),
+        };
+        self.expect_punct('(')?;
+        let mut params = vec![];
+        let mut varargs = false;
+        while !self.eat_punct(')') {
+            if self.peek() == Some(&Tok::Ellipsis) {
+                self.pos += 1;
+                varargs = true;
+                continue;
+            }
+            let ty = self.ty()?;
+            let attrs = self.attrs()?;
+            let pname = match self.peek() {
+                Some(Tok::Local(n)) => {
+                    let n = n.clone();
+                    self.pos += 1;
+                    Some(n)
+                }
+                _ => None,
+            };
+            params.push(Param { ty, attrs, name: pname });
+            if !self.eat_punct(',') {
+                self.expect_punct(')')?;
+                break;
+            }
+        }
+        let mut blocks = vec![];
+        if define {
+            // Function attributes, section, comdat, personality... up to `{`.
+            while !self.is_punct('{') {
+                if self.peek().is_none() {
+                    return self.err(format!("@{name}: no body"));
+                }
+                self.pos += 1;
+            }
+            self.pos += 1;
+            let unnamed = params.iter().filter(|p| p.name.as_deref().is_some_and(|n| n.parse::<u64>().is_ok())).count();
+            blocks = self.body(unnamed.to_string())?;
+        } else {
+            self.finish_line(line);
+        }
+        self.module.functions.push(Function { name, linkage, ret, ret_attrs, params, varargs, blocks, line });
+        Ok(())
+    }
+
+    fn body(&mut self, entry: String) -> Result<Vec<BasicBlock>, Error> {
+        let mut blocks = vec![];
+        let mut name = Some(entry);
+        let mut insts = vec![];
+        loop {
+            match self.peek().cloned() {
+                None => return self.err("unexpected end of file in a function"),
+                Some(Tok::Punct('}')) => {
+                    self.pos += 1;
+                    if name.is_some() {
+                        return self.err("the last block of the function has no terminator");
+                    }
+                    return Ok(blocks);
+                }
+                Some(Tok::Label(l)) => {
+                    self.pos += 1;
+                    if name.is_some() && !insts.is_empty() {
+                        return self.err(format!("the block before %{l} has no terminator"));
+                    }
+                    name = Some(l);
+                }
+                Some(Tok::Hash(_)) => self.skip_line(),
+                Some(_) => {
+                    let line = self.line();
+                    let Some(block) = name.clone() else {
+                        return self.err("an instruction after a terminator");
+                    };
+                    let result = match (self.peek().cloned(), self.peek_at(1)) {
+                        (Some(Tok::Local(n)), Some(Tok::Punct('='))) => {
+                            self.pos += 2;
+                            Some(n)
+                        }
+                        _ => None,
+                    };
+                    let op = match self.next()? {
+                        Tok::Ident(w) => w,
+                        t => return self.err(format!("expected an instruction, found {}", show(&t))),
+                    };
+                    if let Some(term) = self.terminator(&op)? {
+                        blocks.push(BasicBlock { name: block, insts: std::mem::take(&mut insts), term, line });
+                        name = None;
+                    } else {
+                        let kind = self.inst(&op)?;
+                        insts.push(Inst { name: result, kind, line });
+                    }
+                    // Trailing metadata follows the last token, which for `switch` is on a later line.
+                    let last = self.toks[self.pos - 1].line;
+                    self.finish_line(last.max(line));
+                }
+            }
+        }
+    }
+
+    fn label(&mut self) -> Result<String, Error> {
+        self.expect_ident("label")?;
+        match self.next()? {
+            Tok::Local(n) => Ok(n),
+            t => self.err(format!("expected a label, found {}", show(&t))),
+        }
+    }
+
+    fn terminator(&mut self, op: &str) -> Result<Option<Term>, Error> {
+        Ok(Some(match op {
+            "ret" => {
+                if self.eat_ident("void") {
+                    Term::Ret(None)
+                } else {
+                    Term::Ret(Some(self.typed()?))
+                }
+            }
+            "br" => {
+                if self.is_ident("label") {
+                    Term::Br(self.label()?)
+                } else {
+                    let c = self.typed()?;
+                    self.expect_punct(',')?;
+                    let t = self.label()?;
+                    self.expect_punct(',')?;
+                    let e = self.label()?;
+                    Term::CondBr(c, t, e)
+                }
+            }
+            "switch" => {
+                let value = self.typed()?;
+                self.expect_punct(',')?;
+                let default = self.label()?;
+                self.expect_punct('[')?;
+                let mut cases = vec![];
+                while !self.eat_punct(']') {
+                    let (_, c) = self.typed_const()?;
+                    self.expect_punct(',')?;
+                    cases.push((c, self.label()?));
+                }
+                Term::Switch { value, default, cases }
+            }
+            "unreachable" => Term::Unreachable,
+            "invoke" | "resume" | "catchswitch" | "catchret" | "cleanupret" | "callbr" | "indirectbr" => {
+                Term::Unsupported(op.to_string())
+            }
+            _ => return Ok(None),
+        }))
+    }
+
+    fn skip_flags(&mut self) {
+        while self.ident().is_some_and(|w| FLAGS.contains(&w)) {
+            self.pos += 1;
+        }
+    }
+
+    fn inst(&mut self, op: &str) -> Result<InstKind, Error> {
+        Ok(match op {
+            op if BIN_OPS.contains(&op) => {
+                self.skip_flags();
+                let ty = self.ty()?;
+                let a = self.operand(&ty)?;
+                self.expect_punct(',')?;
+                let b = self.operand(&ty)?;
+                InstKind::Bin { op: op.to_string(), ty, a, b }
+            }
+            "fneg" => {
+                self.skip_flags();
+                let ty = self.ty()?;
+                let a = self.operand(&ty)?;
+                InstKind::FNeg { ty, a }
+            }
+            "icmp" | "fcmp" => {
+                self.skip_flags();
+                let cond = match self.next()? {
+                    Tok::Ident(c) => c,
+                    t => return self.err(format!("expected a condition, found {}", show(&t))),
+                };
+                let ty = self.ty()?;
+                let a = self.operand(&ty)?;
+                self.expect_punct(',')?;
+                let b = self.operand(&ty)?;
+                if op == "icmp" { InstKind::Icmp { cond, ty, a, b } } else { InstKind::Fcmp { cond, ty, a, b } }
+            }
+            op if CAST_OPS.contains(&op) => {
+                self.skip_flags();
+                let value = self.typed()?;
+                self.expect_ident("to")?;
+                let to = self.ty()?;
+                InstKind::Cast { op: op.to_string(), value, to }
+            }
+            "select" => {
+                self.skip_flags();
+                let cond = self.typed()?;
+                self.expect_punct(',')?;
+                let a = self.typed()?;
+                self.expect_punct(',')?;
+                let b = self.typed()?;
+                InstKind::Select { cond, a, b }
+            }
+            "alloca" => {
+                self.eat_ident("inalloca");
+                let ty = self.ty()?;
+                let mut count = None;
+                let mut align = 0;
+                while self.eat_punct(',') {
+                    if self.eat_ident("align") {
+                        align = self.int()? as u64;
+                    } else if self.eat_ident("addrspace") {
+                        self.skip_group()?;
+                    } else if matches!(self.peek(), Some(Tok::Meta(_))) {
+                        break;
+                    } else {
+                        count = Some(self.typed()?);
+                    }
+                }
+                InstKind::Alloca { ty, count, align }
+            }
+            "load" => {
+                let atomic = self.eat_ident("atomic");
+                self.eat_ident("volatile");
+                let ty = self.ty()?;
+                self.expect_punct(',')?;
+                let ptr = self.typed()?;
+                InstKind::Load { ty, ptr, atomic }
+            }
+            "store" => {
+                let atomic = self.eat_ident("atomic");
+                self.eat_ident("volatile");
+                let value = self.typed()?;
+                self.expect_punct(',')?;
+                let ptr = self.typed()?;
+                InstKind::Store { value, ptr, atomic }
+            }
+            "getelementptr" => {
+                self.const_flags()?;
+                let source = self.ty()?;
+                self.expect_punct(',')?;
+                let base = self.typed()?;
+                let mut indices = vec![];
+                while self.eat_punct(',') {
+                    if matches!(self.peek(), Some(Tok::Meta(_))) {
+                        break;
+                    }
+                    if self.eat_ident("inrange") {
+                        self.skip_group()?;
+                    }
+                    indices.push(self.typed()?);
+                }
+                InstKind::Gep { source, base, indices }
+            }
+            "phi" => {
+                self.skip_flags();
+                let ty = self.ty()?;
+                let mut incoming = vec![];
+                loop {
+                    self.expect_punct('[')?;
+                    let v = self.operand(&ty)?;
+                    self.expect_punct(',')?;
+                    let b = match self.next()? {
+                        Tok::Local(n) => n,
+                        t => return self.err(format!("expected a block, found {}", show(&t))),
+                    };
+                    self.expect_punct(']')?;
+                    incoming.push((v, b));
+                    if !(self.is_punct(',') && self.peek_at(1) == Some(&Tok::Punct('['))) {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                InstKind::Phi { ty, incoming }
+            }
+            "tail" | "musttail" | "notail" | "call" => {
+                if op != "call" {
+                    self.expect_ident("call")?;
+                }
+                self.call()?
+            }
+            "extractvalue" => {
+                let agg = self.typed()?;
+                let mut indices = vec![];
+                while self.eat_punct(',') {
+                    if matches!(self.peek(), Some(Tok::Meta(_))) {
+                        break;
+                    }
+                    indices.push(self.int()? as u32);
+                }
+                InstKind::ExtractValue { agg, indices }
+            }
+            "insertvalue" => {
+                let agg = self.typed()?;
+                self.expect_punct(',')?;
+                let value = self.typed()?;
+                let mut indices = vec![];
+                while self.eat_punct(',') {
+                    if matches!(self.peek(), Some(Tok::Meta(_))) {
+                        break;
+                    }
+                    indices.push(self.int()? as u32);
+                }
+                InstKind::InsertValue { agg, value, indices }
+            }
+            "extractelement" => {
+                let vector = self.typed()?;
+                self.expect_punct(',')?;
+                let index = self.typed()?;
+                InstKind::ExtractElement { vector, index }
+            }
+            "insertelement" => {
+                let vector = self.typed()?;
+                self.expect_punct(',')?;
+                let value = self.typed()?;
+                self.expect_punct(',')?;
+                let index = self.typed()?;
+                InstKind::InsertElement { vector, value, index }
+            }
+            "shufflevector" => {
+                let a = self.typed()?;
+                self.expect_punct(',')?;
+                let b = self.typed()?;
+                self.expect_punct(',')?;
+                let mask = self.typed()?;
+                InstKind::ShuffleVector { a, b, mask }
+            }
+            "freeze" => InstKind::Freeze(self.typed()?),
+            "atomicrmw" => {
+                self.eat_ident("volatile");
+                let op = match self.next()? {
+                    Tok::Ident(o) => o,
+                    t => return self.err(format!("expected an operation, found {}", show(&t))),
+                };
+                let ptr = self.typed()?;
+                self.expect_punct(',')?;
+                let value = self.typed()?;
+                InstKind::AtomicRmw { op, ptr, value }
+            }
+            "cmpxchg" => {
+                self.eat_ident("weak");
+                self.eat_ident("volatile");
+                let ptr = self.typed()?;
+                self.expect_punct(',')?;
+                let cmp = self.typed()?;
+                self.expect_punct(',')?;
+                let new = self.typed()?;
+                InstKind::CmpXchg { ptr, cmp, new }
+            }
+            "fence" => InstKind::Fence,
+            "va_arg" => {
+                let list = self.typed()?;
+                self.expect_punct(',')?;
+                let ty = self.ty()?;
+                InstKind::VaArg { list, ty }
+            }
+            op => InstKind::Unsupported(op.to_string()),
+        })
+    }
+
+    fn call(&mut self) -> Result<InstKind, Error> {
+        self.skip_flags();
+        let ret_attrs = self.attrs()?;
+        if self.eat_ident("addrspace") {
+            self.skip_group()?;
+        }
+        let ty = self.ty()?;
+        let (ret, sig) = match ty {
+            Ty::Func(ret, params, varargs) => (*ret, Some((params, varargs))),
+            t => (t, None),
+        };
+        let callee = if self.eat_ident("asm") {
+            while self.ident().is_some() {
+                self.pos += 1;
+            }
+            let text = match self.next()? {
+                Tok::Str(s) => String::from_utf8_lossy(&s).into_owned(),
+                _ => return self.err("expected the text of the inline assembly"),
+            };
+            self.expect_punct(',')?;
+            self.next()?; // the constraints
+            Operand::Asm(text)
+        } else {
+            self.operand(&Ty::Ptr)?
+        };
+        self.expect_punct('(')?;
+        let mut args = vec![];
+        while !self.eat_punct(')') {
+            if self.eat_ident("metadata") {
+                // A value of metadata: skipped up to the next `,` or `)`.
+                let mut depth = 0;
+                loop {
+                    match self.peek() {
+                        Some(Tok::Punct('(' | '[' | '{' | '<')) => depth += 1,
+                        Some(Tok::Punct(')' | ']' | '}' | '>')) if depth > 0 => depth -= 1,
+                        Some(Tok::Punct(',' | ')')) if depth == 0 => break,
+                        None => return self.err("unexpected end of file in a call"),
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                args.push(Arg { ty: Ty::Metadata, attrs: ParamAttrs::default(), value: Operand::Metadata });
+            } else {
+                let ty = self.ty()?;
+                let attrs = self.attrs()?;
+                let value = self.operand(&ty)?;
+                args.push(Arg { ty, attrs, value });
+            }
+            if !self.eat_punct(',') {
+                self.expect_punct(')')?;
+                break;
+            }
+        }
+        Ok(InstKind::Call { ret, ret_attrs, sig, callee, args })
+    }
+}
+
+fn show(t: &Tok) -> String {
+    match t {
+        Tok::Local(n) => format!("%{n}"),
+        Tok::Global(n) => format!("@{n}"),
+        Tok::Meta(n) => format!("!{n}"),
+        Tok::Hash(n) => format!("#{n}"),
+        Tok::Comdat(n) => format!("${n}"),
+        Tok::Ident(n) | Tok::Int(n) | Tok::Float(n) | Tok::HexFloat(n) => format!("`{n}`"),
+        Tok::Label(n) => format!("the label {n}:"),
+        Tok::Str(_) => "a string".into(),
+        Tok::CStr(_) => "a c string".into(),
+        Tok::Ellipsis => "`...`".into(),
+        Tok::Punct(c) => format!("`{c}`"),
+    }
+}

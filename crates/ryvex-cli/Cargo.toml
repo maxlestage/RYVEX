@@ -25,6 +25,7 @@ ryvex-wasm = { path = "../ryvex-wasm" }
 ryvex-sdk = { path = "../ryvex-sdk" }
 ryvex-debug = { path = "../ryvex-debug" }
 ryvex-cache = { path = "../ryvex-cache" }
+ryvex-llvm = { path = "../ryvex-llvm" }
 
 [lints]
 workspace = true

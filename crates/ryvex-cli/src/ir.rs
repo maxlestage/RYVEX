@@ -1,11 +1,17 @@
-//! `ryvex ir`: RYVEX's own toolchain on files of the IR (`.ry-ir`): check,
-//! interpret, run in the JIT, compile to executables and objects.
+//! `ryvex ir`: RYVEX's own toolchain on files of the IR (`.ry-ir`), and on
+//! LLVM IR (`.ll`) from clang, clang++, rustc or any other LLVM front-end:
+//! check, interpret, run in the JIT, compile to executables and objects.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 pub const HELP: &str = "\
 ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
+
+FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
+rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
+optimizer and backends do the rest. An executable built from LLVM IR is
+linked with the system C compiler (cc), so it can use libc.
 
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
@@ -32,9 +38,38 @@ Options of build:
   -g               DWARF line information for gdb (x86-64 executables, implies -O0)
 ";
 
+/// Whether a file holds LLVM IR rather than RYVEX IR.
+fn is_llvm(path: &str) -> bool {
+    path.ends_with(".ll")
+}
+
+/// The target of a file: the one its LLVM triple names, or this host's.
+fn default_arch(path: &str) -> ryvex_codegen::Arch {
+    let host = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
+    if !is_llvm(path) {
+        return host;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return host };
+    text.lines()
+        .find_map(|l| l.strip_prefix("target triple = \""))
+        .and_then(|rest| rest.split('"').next())
+        .and_then(ryvex_llvm::triple_arch)
+        .unwrap_or(host)
+}
+
 fn read(path: &str) -> Result<ryvex_ir::Module, String> {
+    read_for(path, default_arch(path))
+}
+
+/// Reads and verifies a module; LLVM IR is imported for `arch`, since its
+/// layout and calling conventions depend on the target.
+fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let m = ryvex_ir::parse::module(&text).map_err(|e| format!("{path}: {e}"))?;
+    let m = if is_llvm(path) {
+        ryvex_llvm::import(&text, arch).map_err(|e| format!("{path}: {e}"))?
+    } else {
+        ryvex_ir::parse::module(&text).map_err(|e| format!("{path}: {e}"))?
+    };
     ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
     Ok(m)
 }
@@ -57,7 +92,11 @@ fn take_level(args: &mut Vec<String>, default: ryvex_opt::Level) -> ryvex_opt::L
 
 /// Reads, verifies and optimizes a module.
 fn read_opt(path: &str, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, String> {
-    let mut m = read(path)?;
+    read_opt_for(path, default_arch(path), level)
+}
+
+fn read_opt_for(path: &str, arch: ryvex_codegen::Arch, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, String> {
+    let mut m = read_for(path, arch)?;
     ryvex_opt::optimize(&mut m, level);
     Ok(m)
 }
@@ -195,7 +234,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         // The lines of the text are those of the module as written.
         level = ryvex_opt::Level::O0;
     }
-    let mut arch = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
+    let mut arch = default_arch(file);
     let mut out: Option<PathBuf> = None;
     let mut object = false;
     while !args.is_empty() {
@@ -210,7 +249,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    let m = read_opt(file, level)?;
+    let m = read_opt_for(file, arch, level)?;
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let ext = match (arch, object) {
         (ryvex_codegen::Arch::Wasm32, _) => ".wasm",
@@ -218,6 +257,14 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         _ => "",
     };
     let out = out.unwrap_or_else(|| PathBuf::from(format!("{stem}{ext}")));
+    if is_llvm(file) && !object && arch != ryvex_codegen::Arch::Wasm32 {
+        if debug {
+            return Err("-g is for files of the RYVEX IR".into());
+        }
+        link_with_cc(&m, arch, &out)?;
+        eprintln!("     ryvex wrote {} ({}, linked by cc)", out.display(), arch.name());
+        return Ok(ExitCode::SUCCESS);
+    }
     let bytes = if debug {
         if arch != ryvex_codegen::Arch::X86_64 || object {
             return Err("-g is for x86-64 executables".into());
@@ -237,6 +284,34 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     eprintln!("     ryvex wrote {} ({})", out.display(), arch.name());
     Ok(ExitCode::SUCCESS)
+}
+
+/// Compiles to an object and links it with the system C compiler, as a
+/// program from an LLVM front-end expects (libc, libm, its start files). The
+/// object is written in a directory destroyed at the end.
+fn link_with_cc(m: &ryvex_ir::Module, arch: ryvex_codegen::Arch, out: &Path) -> Result<(), String> {
+    if Some(arch) != ryvex_codegen::Arch::host() {
+        return Err(format!("this host cannot link {} executables: use --object and a cross linker", arch.name()));
+    }
+    let bytes = crate::targets::compile(m, arch, true).map_err(|e| e.0)?;
+    let dir = std::env::temp_dir().join(format!("ryvex-link-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let obj = dir.join("module.o");
+    let result =
+        std::fs::write(&obj, bytes).map_err(|e| format!("cannot write {}: {e}", obj.display())).and_then(|()| {
+            let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+            let status = std::process::Command::new(&cc)
+                .arg(&obj)
+                .arg("-o")
+                .arg(out)
+                .args(["-no-pie", "-lm"])
+                .stdin(std::process::Stdio::null())
+                .status()
+                .map_err(|e| format!("cannot run {cc}: {e}"))?;
+            if status.success() { Ok(()) } else { Err(format!("{cc} failed to link {}", out.display())) }
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 fn median(mut v: Vec<f64>) -> f64 {

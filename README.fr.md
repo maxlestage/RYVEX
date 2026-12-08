@@ -29,6 +29,7 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | `ryvex-sdk` | le point d'entrée stable vers tout ce qui précède, et des plugins de passes d'optimisation chargés à l'exécution |
 | `ryvex-plugin-example` | un exemple de plugin (réduction de force par les puissances de deux) |
 | `ryvex-debug` | un débogueur sur l'interpréteur (`ryvex ir debug`) et les informations de ligne DWARF pour gdb (`ryvex ir build -g`) |
+| `ryvex-llvm` | importe la LLVM IR textuelle (`.ll`) de clang, clang++, rustc ou de tout front-end LLVM, pour x86-64, AArch64 et RISC-V : `ryvex ir build fichier.ll` |
 | `rustc_codegen_ryvex` | un backend pour rustc : Rust compilé par RYVEX au lieu de LLVM (nightly, x86-64 ; voir son [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | des targets et des caches qui s'autodétruisent |
 | `ryvex-cli` | la commande `ryvex` |

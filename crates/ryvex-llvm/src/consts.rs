@@ -1,0 +1,278 @@
+//! Constants: their value when it is a number or the address of a symbol plus
+//! an offset, and the bytes and relocations of global variables.
+
+use crate::Error;
+use crate::layout::{Layout, show};
+use crate::llvm::{Const, ConstExpr, Global, Linkage, Ty};
+use ryvex_ir::{Data, Reloc};
+
+/// The value of a scalar constant known without running code.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CVal {
+    Int(i128),
+    /// The address of a symbol plus an offset.
+    Addr(String, i64),
+}
+
+/// The RYVEX name of an LLVM global: `\01` (do not mangle) dropped, numbered
+/// globals named.
+pub fn symbol(name: &str) -> String {
+    let name = name.strip_prefix('\u{1}').unwrap_or(name);
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+        format!("__llvm_unnamed_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Whether a symbol of this linkage is local to the module. `linkonce` and
+/// `linkonce_odr` definitions (inline functions, templates, vtables of C++)
+/// are defined by every module that uses them: each keeps its own copy.
+pub fn is_local(l: Linkage) -> bool {
+    matches!(
+        l,
+        Linkage::Private
+            | Linkage::Internal
+            | Linkage::LinkOnce
+            | Linkage::LinkOnceOdr
+            | Linkage::AvailableExternally
+            | Linkage::Appending
+    )
+}
+
+/// Resolves the aliases of a module: an alias names its aliasee.
+pub type Aliases = std::collections::HashMap<String, (Ty, Const)>;
+
+/// The offset of `getelementptr source, base, indices` from `base`, with
+/// constant indices.
+pub fn gep_offset(lay: &Layout, source: &Ty, indices: &[i128]) -> Result<i64, Error> {
+    let Some((&first, rest)) = indices.split_first() else { return Ok(0) };
+    let mut off = (first as i64).wrapping_mul(lay.size(source)? as i64);
+    let mut cur = source.clone();
+    for &i in rest {
+        let (o, t) = match lay.resolve(&cur)? {
+            Ty::Struct(..) => lay.element(&cur, i as u64)?,
+            Ty::Array(_, e) | Ty::Vector(_, e) => {
+                let size = lay.size(e)? as i64;
+                off = off.wrapping_add((i as i64).wrapping_mul(size));
+                cur = (**e).clone();
+                continue;
+            }
+            t => return Err(Error::new(0, format!("getelementptr into {}", show(t)))),
+        };
+        off = off.wrapping_add(o as i64);
+        cur = t;
+    }
+    Ok(off)
+}
+
+/// The value of a scalar constant, if it is known without code: `None` for
+/// what is not a number or an address.
+pub fn eval(lay: &Layout, aliases: &Aliases, ty: &Ty, c: &Const) -> Result<Option<CVal>, Error> {
+    eval_depth(lay, aliases, ty, c, 0)
+}
+
+fn eval_depth(lay: &Layout, aliases: &Aliases, ty: &Ty, c: &Const, depth: u32) -> Result<Option<CVal>, Error> {
+    if depth > 64 {
+        return Err(Error::new(0, "constant expressions nested too deep, or aliases in a cycle"));
+    }
+    let ev = |t: &Ty, c: &Const| eval_depth(lay, aliases, t, c, depth + 1);
+    Ok(match c {
+        Const::Int(x) => Some(CVal::Int(*x)),
+        Const::Null | Const::Zero | Const::Undef | Const::Poison => {
+            if matches!(lay.resolve(ty)?, Ty::Int(_) | Ty::Ptr) { Some(CVal::Int(0)) } else { None }
+        }
+        Const::Global(name) => match aliases.get(name) {
+            Some((t, c)) => ev(t, c)?,
+            None => Some(CVal::Addr(symbol(name), 0)),
+        },
+        Const::Expr(e) => match &**e {
+            ConstExpr::Gep { source, base, indices } => {
+                let mut idx = vec![];
+                for (t, c) in indices {
+                    match ev(t, c)? {
+                        Some(CVal::Int(i)) => idx.push(i),
+                        _ => return Ok(None),
+                    }
+                }
+                let off = gep_offset(lay, source, &idx)?;
+                match ev(&base.0, &base.1)? {
+                    Some(CVal::Addr(s, o)) => Some(CVal::Addr(s, o.wrapping_add(off))),
+                    Some(CVal::Int(i)) => Some(CVal::Int(i.wrapping_add(off as i128))),
+                    None => None,
+                }
+            }
+            ConstExpr::Cast { op, value, to } => {
+                let v = ev(&value.0, &value.1)?;
+                let from_bits = match lay.resolve(&value.0)? {
+                    Ty::Int(b) => *b,
+                    _ => 64,
+                };
+                let to_bits = match lay.resolve(to)? {
+                    Ty::Int(b) => *b,
+                    Ty::Ptr => 64,
+                    _ => return Ok(None),
+                };
+                match (op.as_str(), v) {
+                    ("ptrtoint" | "inttoptr" | "bitcast" | "addrspacecast", Some(CVal::Addr(s, o)))
+                        if to_bits >= 64 =>
+                    {
+                        Some(CVal::Addr(s, o))
+                    }
+                    ("ptrtoint" | "inttoptr" | "bitcast" | "addrspacecast" | "zext" | "trunc", Some(CVal::Int(i))) => {
+                        Some(CVal::Int(truncate(zero_ext(i, from_bits), to_bits)))
+                    }
+                    ("sext", Some(CVal::Int(i))) => Some(CVal::Int(truncate(sign_ext(i, from_bits), to_bits))),
+                    _ => None,
+                }
+            }
+            ConstExpr::Bin { op, a, b } => {
+                let bits = match lay.resolve(&a.0)? {
+                    Ty::Int(b) => *b,
+                    _ => 64,
+                };
+                match (ev(&a.0, &a.1)?, ev(&b.0, &b.1)?) {
+                    (Some(CVal::Int(x)), Some(CVal::Int(y))) => {
+                        let r = match op.as_str() {
+                            "add" => x.wrapping_add(y),
+                            "sub" => x.wrapping_sub(y),
+                            "mul" => x.wrapping_mul(y),
+                            "and" => x & y,
+                            "or" => x | y,
+                            "xor" => x ^ y,
+                            "shl" => x.wrapping_shl(y as u32),
+                            "lshr" => (zero_ext(x, bits) as u128 >> (y as u32 & 127)) as i128,
+                            "ashr" => sign_ext(x, bits) >> (y as u32 & 127),
+                            _ => return Ok(None),
+                        };
+                        Some(CVal::Int(truncate(r, bits)))
+                    }
+                    (Some(CVal::Addr(s, o)), Some(CVal::Int(y))) if op == "add" => Some(CVal::Addr(s, o + y as i64)),
+                    (Some(CVal::Int(x)), Some(CVal::Addr(s, o))) if op == "add" => Some(CVal::Addr(s, o + x as i64)),
+                    (Some(CVal::Addr(s, o)), Some(CVal::Int(y))) if op == "sub" => Some(CVal::Addr(s, o - y as i64)),
+                    (Some(CVal::Addr(s1, o1)), Some(CVal::Addr(s2, o2))) if op == "sub" && s1 == s2 => {
+                        Some(CVal::Int((o1 - o2) as i128))
+                    }
+                    _ => None,
+                }
+            }
+        },
+        _ => None,
+    })
+}
+
+/// The low `bits` of `x`, zero-extended.
+pub fn zero_ext(x: i128, bits: u32) -> i128 {
+    if bits >= 128 { x } else { x & ((1i128 << bits) - 1) }
+}
+
+/// The low `bits` of `x`, sign-extended.
+pub fn sign_ext(x: i128, bits: u32) -> i128 {
+    if bits >= 128 || bits == 0 {
+        x
+    } else {
+        let s = 128 - bits;
+        (x << s) >> s
+    }
+}
+
+fn truncate(x: i128, bits: u32) -> i128 {
+    zero_ext(x, bits)
+}
+
+/// A global variable as a data object.
+pub fn data(lay: &Layout, aliases: &Aliases, g: &Global, init: &Const) -> Result<Data, Error> {
+    let size = lay.size(&g.ty)? as usize;
+    let mut bytes = vec![0u8; size.max(1)];
+    let mut relocs = vec![];
+    write(lay, aliases, &g.ty, init, &mut bytes, 0, &mut relocs)
+        .map_err(|e| Error::new(g.line, format!("@{}: {}", g.name, e.message)))?;
+    let align = g.align.unwrap_or(1).max(lay.align(&g.ty)?).clamp(1, 4096) as u32;
+    Ok(Data {
+        name: symbol(&g.name),
+        linkage: if is_local(g.linkage) { ryvex_ir::Linkage::Local } else { ryvex_ir::Linkage::Export },
+        writable: !g.constant,
+        align,
+        bytes,
+        relocs,
+    })
+}
+
+/// Writes constant `c` of type `ty` at `at` in `bytes`.
+pub fn write(
+    lay: &Layout,
+    aliases: &Aliases,
+    ty: &Ty,
+    c: &Const,
+    bytes: &mut [u8],
+    at: usize,
+    relocs: &mut Vec<Reloc>,
+) -> Result<(), Error> {
+    let rty = lay.resolve(ty)?;
+    match c {
+        Const::Zero | Const::Null | Const::Undef | Const::Poison => return Ok(()),
+        Const::Bytes(b) => {
+            bytes[at..at + b.len()].copy_from_slice(b);
+            return Ok(());
+        }
+        Const::Aggregate(items) => {
+            match rty {
+                Ty::Struct(fields, packed) => {
+                    let (offsets, _) = lay.offsets(fields, *packed)?;
+                    for ((t, c), o) in items.iter().zip(offsets) {
+                        write(lay, aliases, t, c, bytes, at + o as usize, relocs)?;
+                    }
+                }
+                Ty::Array(_, e) | Ty::Vector(_, e) => {
+                    let size = lay.size(e)? as usize;
+                    for (i, (t, c)) in items.iter().enumerate() {
+                        write(lay, aliases, t, c, bytes, at + i * size, relocs)?;
+                    }
+                }
+                t => return Err(Error::new(0, format!("an aggregate constant of type {}", show(t)))),
+            }
+            return Ok(());
+        }
+        Const::Splat(item) => {
+            if let Ty::Vector(n, e) = rty {
+                let size = lay.size(e)? as usize;
+                for i in 0..*n as usize {
+                    write(lay, aliases, &item.0, &item.1, bytes, at + i * size, relocs)?;
+                }
+                return Ok(());
+            }
+            return Err(Error::new(0, "splat of a type that is not a vector"));
+        }
+        Const::Float(x) => {
+            match rty {
+                Ty::Float => bytes[at..at + 4].copy_from_slice(&(*x as f32).to_bits().to_le_bytes()),
+                Ty::Double => bytes[at..at + 8].copy_from_slice(&x.to_bits().to_le_bytes()),
+                t => return Err(Error::new(0, format!("constants of type {} are not supported", show(t)))),
+            }
+            return Ok(());
+        }
+        Const::OtherFloat(s) => {
+            return Err(Error::new(0, format!("constants of type {} ({s}) are not supported", show(rty))));
+        }
+        _ => {}
+    }
+    let size = lay.store_size(rty)? as usize;
+    match eval(lay, aliases, ty, c)? {
+        Some(CVal::Int(x)) => {
+            let le = x.to_le_bytes();
+            bytes[at..at + size].copy_from_slice(&le[..size]);
+            Ok(())
+        }
+        Some(CVal::Addr(symbol, addend)) => {
+            if size != 8 {
+                return Err(Error::new(
+                    0,
+                    format!("the address of @{symbol} in {} bytes: only 8-byte addresses are relocated", size),
+                ));
+            }
+            relocs.push(Reloc { offset: at as u32, symbol, addend });
+            Ok(())
+        }
+        None => Err(Error::new(0, format!("unsupported constant in an initializer: {c:?}"))),
+    }
+}

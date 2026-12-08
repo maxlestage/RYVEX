@@ -1,0 +1,380 @@
+//! A module of LLVM IR as [`crate::parse`] reads it from text.
+//!
+//! Only what the translation needs is kept: metadata, debug records and most
+//! attributes are dropped by the parser. Names are kept without their sigil:
+//! `%x` is `"x"`, `%0` is `"0"`, `@main` is `"main"`.
+
+use std::collections::HashMap;
+
+/// A type of LLVM IR.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ty {
+    Void,
+    /// An integer of this many bits; `i1` is a boolean.
+    Int(u32),
+    Half,
+    BFloat,
+    Float,
+    Double,
+    X86Fp80,
+    Fp128,
+    PpcFp128,
+    /// A pointer (all pointers are opaque since LLVM 17).
+    Ptr,
+    Label,
+    Metadata,
+    Token,
+    Array(u64, Box<Ty>),
+    Vector(u64, Box<Ty>),
+    /// The fields, and whether the structure is packed (`<{ ... }>`).
+    Struct(Vec<Ty>, bool),
+    /// A named structure, `%struct.S`, defined in [`Module::types`].
+    Named(String),
+    /// A function type: result, parameters, and whether it takes `...`.
+    Func(Box<Ty>, Vec<Ty>, bool),
+    /// The body of a structure declared `opaque`.
+    Opaque,
+}
+
+/// A constant.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Const {
+    /// An integer, as written; `true` is 1. Its width is that of its type.
+    Int(i128),
+    /// A float, as a double (floats are written as the double of their value).
+    Float(f64),
+    /// A float of another kind (`0xK...`, `0xL...`, `0xH...`), as written.
+    OtherFloat(String),
+    Null,
+    Undef,
+    Poison,
+    Zero,
+    /// `none`, the null token.
+    None,
+    /// The address of a global variable or function.
+    Global(String),
+    /// The elements of an array, a structure or a vector.
+    Aggregate(Vec<(Ty, Const)>),
+    /// `c"..."`: the bytes of an array of `i8`.
+    Bytes(Vec<u8>),
+    /// `splat (T v)`: every element of a vector.
+    Splat(Box<(Ty, Const)>),
+    Expr(Box<ConstExpr>),
+    /// `blockaddress(@f, %bb)`.
+    BlockAddress(String, String),
+}
+
+/// A constant expression.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConstExpr {
+    Gep {
+        source: Ty,
+        base: (Ty, Const),
+        indices: Vec<(Ty, Const)>,
+    },
+    /// `trunc`, `ptrtoint`, `inttoptr`, `bitcast`, `addrspacecast`...
+    Cast {
+        op: String,
+        value: (Ty, Const),
+        to: Ty,
+    },
+    /// `add`, `sub`, `mul`, `xor`, `shl`...
+    Bin {
+        op: String,
+        a: (Ty, Const),
+        b: (Ty, Const),
+    },
+}
+
+/// An operand: a local value or a constant.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Operand {
+    Local(String),
+    Const(Const),
+    /// A `metadata` operand (of `llvm.dbg.*` and a few intrinsics), skipped.
+    Metadata,
+    /// Inline assembly: the text of the assembly.
+    Asm(String),
+}
+
+/// An operand with its type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typed {
+    pub ty: Ty,
+    pub value: Operand,
+}
+
+/// The attributes of a parameter, an argument or a result that change how
+/// values are passed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParamAttrs {
+    /// `byval(T)`: the pointed-to value is copied into the stack arguments.
+    pub byval: Option<Ty>,
+    /// `sret(T)`: the pointer to the result.
+    pub sret: Option<Ty>,
+    pub signext: bool,
+    pub zeroext: bool,
+    pub inreg: bool,
+    /// `inalloca`, `preallocated`, `swiftself`... which nothing here handles.
+    pub unsupported: Option<String>,
+}
+
+/// An argument of a call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arg {
+    pub ty: Ty,
+    pub attrs: ParamAttrs,
+    pub value: Operand,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InstKind {
+    /// `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem`, `shl`, `lshr`,
+    /// `ashr`, `and`, `or`, `xor`, `fadd`, `fsub`, `fmul`, `fdiv`, `frem`.
+    Bin {
+        op: String,
+        ty: Ty,
+        a: Operand,
+        b: Operand,
+    },
+    FNeg {
+        ty: Ty,
+        a: Operand,
+    },
+    Icmp {
+        cond: String,
+        ty: Ty,
+        a: Operand,
+        b: Operand,
+    },
+    Fcmp {
+        cond: String,
+        ty: Ty,
+        a: Operand,
+        b: Operand,
+    },
+    /// `trunc`, `zext`, `sext`, `fptrunc`, `fpext`, `fptoui`, `fptosi`,
+    /// `uitofp`, `sitofp`, `ptrtoint`, `inttoptr`, `bitcast`, `addrspacecast`.
+    Cast {
+        op: String,
+        value: Typed,
+        to: Ty,
+    },
+    Select {
+        cond: Typed,
+        a: Typed,
+        b: Typed,
+    },
+    Alloca {
+        ty: Ty,
+        count: Option<Typed>,
+        align: u64,
+    },
+    Load {
+        ty: Ty,
+        ptr: Typed,
+        atomic: bool,
+    },
+    Store {
+        value: Typed,
+        ptr: Typed,
+        atomic: bool,
+    },
+    Gep {
+        source: Ty,
+        base: Typed,
+        indices: Vec<Typed>,
+    },
+    Phi {
+        ty: Ty,
+        incoming: Vec<(Operand, String)>,
+    },
+    /// A call: the type of its result, the parameters of the function type
+    /// when written (`i32 (ptr, ...) @printf`), the callee and the arguments.
+    Call {
+        ret: Ty,
+        ret_attrs: ParamAttrs,
+        sig: Option<(Vec<Ty>, bool)>,
+        callee: Operand,
+        args: Vec<Arg>,
+    },
+    ExtractValue {
+        agg: Typed,
+        indices: Vec<u32>,
+    },
+    InsertValue {
+        agg: Typed,
+        value: Typed,
+        indices: Vec<u32>,
+    },
+    ExtractElement {
+        vector: Typed,
+        index: Typed,
+    },
+    InsertElement {
+        vector: Typed,
+        value: Typed,
+        index: Typed,
+    },
+    ShuffleVector {
+        a: Typed,
+        b: Typed,
+        mask: Typed,
+    },
+    Freeze(Typed),
+    AtomicRmw {
+        op: String,
+        ptr: Typed,
+        value: Typed,
+    },
+    CmpXchg {
+        ptr: Typed,
+        cmp: Typed,
+        new: Typed,
+    },
+    Fence,
+    VaArg {
+        list: Typed,
+        ty: Ty,
+    },
+    /// An instruction the translation does not handle, by name.
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inst {
+    /// The value it defines, if it is named.
+    pub name: Option<String>,
+    pub kind: InstKind,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Term {
+    Ret(Option<Typed>),
+    Br(String),
+    CondBr(Typed, String, String),
+    Switch {
+        value: Typed,
+        default: String,
+        cases: Vec<(Const, String)>,
+    },
+    Unreachable,
+    /// A terminator the translation does not handle (`invoke`, `resume`...).
+    Unsupported(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BasicBlock {
+    pub name: String,
+    pub insts: Vec<Inst>,
+    pub term: Term,
+    /// The line of the terminator.
+    pub line: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Linkage {
+    External,
+    Internal,
+    Private,
+    LinkOnce,
+    LinkOnceOdr,
+    Weak,
+    WeakOdr,
+    Common,
+    Appending,
+    ExternWeak,
+    AvailableExternally,
+}
+
+impl Linkage {
+    pub fn from_name(s: &str) -> Option<Linkage> {
+        Some(match s {
+            "external" => Linkage::External,
+            "internal" => Linkage::Internal,
+            "private" => Linkage::Private,
+            "linkonce" => Linkage::LinkOnce,
+            "linkonce_odr" => Linkage::LinkOnceOdr,
+            "weak" => Linkage::Weak,
+            "weak_odr" => Linkage::WeakOdr,
+            "common" => Linkage::Common,
+            "appending" => Linkage::Appending,
+            "extern_weak" => Linkage::ExternWeak,
+            "available_externally" => Linkage::AvailableExternally,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub ty: Ty,
+    pub attrs: ParamAttrs,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub linkage: Linkage,
+    pub ret: Ty,
+    pub ret_attrs: ParamAttrs,
+    pub params: Vec<Param>,
+    pub varargs: bool,
+    /// Empty for a declaration.
+    pub blocks: Vec<BasicBlock>,
+    pub line: u32,
+}
+
+impl Function {
+    pub fn is_declaration(&self) -> bool {
+        self.blocks.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Global {
+    pub name: String,
+    pub linkage: Linkage,
+    /// `constant` rather than `global`: the memory is never written.
+    pub constant: bool,
+    pub ty: Ty,
+    /// `None` for an external variable.
+    pub init: Option<Const>,
+    pub align: Option<u64>,
+    pub thread_local: bool,
+    pub line: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Alias {
+    pub name: String,
+    pub linkage: Linkage,
+    pub ty: Ty,
+    pub aliasee: (Ty, Const),
+    pub line: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Module {
+    pub datalayout: Option<String>,
+    pub triple: Option<String>,
+    /// The named structures, `%name = type {...}`.
+    pub types: HashMap<String, Ty>,
+    pub globals: Vec<Global>,
+    pub functions: Vec<Function>,
+    pub aliases: Vec<Alias>,
+    /// `module asm` lines, which nothing here can assemble.
+    pub module_asm: Vec<String>,
+}
+
+impl Module {
+    pub fn function(&self, name: &str) -> Option<&Function> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+
+    pub fn global(&self, name: &str) -> Option<&Global> {
+        self.globals.iter().find(|g| g.name == name)
+    }
+}

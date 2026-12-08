@@ -29,6 +29,7 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-sdk` | the stable entry point to all of the above, and plugins of optimization passes loaded at run time |
 | `ryvex-plugin-example` | an example plugin (strength reduction by powers of two) |
 | `ryvex-debug` | a debugger on the interpreter (`ryvex ir debug`) and DWARF line information for gdb (`ryvex ir build -g`) |
+| `ryvex-llvm` | imports textual LLVM IR (`.ll`) from clang, clang++, rustc or any LLVM front-end, for x86-64, AArch64 and RISC-V: `ryvex ir build file.ll` |
 | `rustc_codegen_ryvex` | a rustc backend: Rust compiled by RYVEX instead of LLVM (nightly, x86-64; see its [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | targets and caches that destroy themselves |
 | `ryvex-cli` | the `ryvex` command |
