@@ -21,8 +21,8 @@ dependencia externa. El sitio está escrito en
 | --- | --- |
 | `ryvex-ir` | la representación intermedia SSA: constructor, formato de texto (`.ry-ir`), verificador, intérprete de referencia |
 | `ryvex-opt` | el optimizador: `-O1` (simplify_cfg, mem2reg, fold, dce), `-O2` (+ sccp, gvn, licm, desenrollado, inlining, globaldce) |
-| `ryvex-codegen` | lo que comparten los backends: asignación de registros, objetos ELF y enlazador estático para Linux, objetos Mach-O para macOS (`--target aarch64-macos`, `x86_64-macos`; ejecutables enlazados por `ld64.lld`, aún no ejecutados en un Mac), runtime (`memcpy`, ...) |
-| `ryvex-x64` | backend x86-64 (System V) |
+| `ryvex-codegen` | lo que comparten los backends: asignación de registros, objetos ELF y enlazador estático para Linux, objetos Mach-O para macOS (`--target aarch64-macos`, `x86_64-macos`; ejecutables enlazados por `ld64.lld`, aún no ejecutados en un Mac), objetos COFF y ejecutables PE32+ para Windows (`--target x86_64-windows`; RYVEX los enlaza él mismo contra `kernel32.dll`, con las tablas de desenrollado; ejecutados bajo wine, aún no en una máquina Windows), runtime (`memcpy`, ...) |
+| `ryvex-x64` | backend x86-64 (System V; la convención Windows x64 para `x86_64-windows`) |
 | `ryvex-a64` | backend AArch64 (AAPCS64) |
 | `ryvex-rv64` | backend RISC-V 64 (LP64D) |
 | `ryvex-wasm` | backend WebAssembly (wasm32, multivalor) |

@@ -274,9 +274,12 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let m = read_opt_for(file, arch, level)?;
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
+    let windows = os == ryvex_codegen::Os::Windows;
     let ext = match (arch, object) {
         (ryvex_codegen::Arch::Wasm32, _) => ".wasm",
+        (_, true) if windows => ".obj",
         (_, true) => ".o",
+        _ if windows => ".exe",
         _ => "",
     };
     let out = out.unwrap_or_else(|| PathBuf::from(format!("{stem}{ext}")));

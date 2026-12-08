@@ -20,8 +20,8 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | --- | --- |
 | `ryvex-ir` | the SSA intermediate representation: builder, text format (`.ry-ir`), verifier, reference interpreter |
 | `ryvex-opt` | the optimizer: `-O1` (simplify_cfg, mem2reg, fold, dce), `-O2` (+ sccp, gvn, licm, unrolling, inlining, globaldce) |
-| `ryvex-codegen` | what the backends share: register allocation, ELF objects and the static linker for Linux, Mach-O objects for macOS (`--target aarch64-macos`, `x86_64-macos`; executables linked by `ld64.lld`, not yet run on a Mac), the runtime (`memcpy`, ...) |
-| `ryvex-x64` | x86-64 backend (System V) |
+| `ryvex-codegen` | what the backends share: register allocation, ELF objects and the static linker for Linux, Mach-O objects for macOS (`--target aarch64-macos`, `x86_64-macos`; executables linked by `ld64.lld`, not yet run on a Mac), COFF objects and PE32+ executables for Windows (`--target x86_64-windows`; RYVEX links them itself against `kernel32.dll`, with unwind tables; run under wine, not yet on a Windows machine), the runtime (`memcpy`, ...) |
+| `ryvex-x64` | x86-64 backend (System V; the Windows x64 convention for `x86_64-windows`) |
 | `ryvex-a64` | AArch64 backend (AAPCS64) |
 | `ryvex-rv64` | RISC-V 64 backend (LP64D) |
 | `ryvex-wasm` | WebAssembly backend (wasm32, multi-value) |

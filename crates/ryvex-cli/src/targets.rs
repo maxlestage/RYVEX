@@ -19,7 +19,8 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
 
 /// Compiles a module for a target: an architecture on an operating system.
 /// Linux gets ELF and RYVEX's own static executables; macOS gets Mach-O, its
-/// executables linked by `ld64.lld` against libSystem.
+/// executables linked by `ld64.lld` against libSystem; Windows gets COFF
+/// objects and PE32+ executables RYVEX links itself, against kernel32 only.
 pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> {
     match (target.os, target.arch, object) {
         (_, Arch::Wasm32, _) | (Os::Linux, _, _) => compile(m, target.arch, object),
@@ -27,6 +28,8 @@ pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> 
         (Os::Macos, Arch::X86_64, true) => ryvex_codegen::write_object(&ryvex_x64::X64.compile_for(m, Os::Macos)?),
         (Os::Macos, Arch::Aarch64, false) => ryvex_a64::darwin::compile_executable(m),
         (Os::Macos, Arch::X86_64, false) => ryvex_x64::darwin::compile_executable(m),
+        (Os::Windows, Arch::X86_64, true) => ryvex_codegen::write_object(&ryvex_x64::X64.compile_for(m, Os::Windows)?),
+        (Os::Windows, Arch::X86_64, false) => ryvex_x64::win64::compile_executable(m),
         _ => Err(Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
     }
 }

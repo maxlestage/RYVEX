@@ -20,8 +20,8 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | --- | --- |
 | `ryvex-ir` | la représentation intermédiaire SSA : constructeur, format texte (`.ry-ir`), vérificateur, interpréteur de référence |
 | `ryvex-opt` | l'optimiseur : `-O1` (simplify_cfg, mem2reg, fold, dce), `-O2` (+ sccp, gvn, licm, déroulage, inlining, globaldce) |
-| `ryvex-codegen` | ce que partagent les backends : allocation de registres, objets ELF et éditeur de liens statique pour Linux, objets Mach-O pour macOS (`--target aarch64-macos`, `x86_64-macos` ; exécutables liés par `ld64.lld`, pas encore exécutés sur un Mac), runtime (`memcpy`, ...) |
-| `ryvex-x64` | backend x86-64 (System V) |
+| `ryvex-codegen` | ce que partagent les backends : allocation de registres, objets ELF et éditeur de liens statique pour Linux, objets Mach-O pour macOS (`--target aarch64-macos`, `x86_64-macos` ; exécutables liés par `ld64.lld`, pas encore exécutés sur un Mac), objets COFF et exécutables PE32+ pour Windows (`--target x86_64-windows` ; RYVEX les lie lui-même contre `kernel32.dll`, avec les tables de déroulement ; exécutés sous wine, pas encore sur une machine Windows), runtime (`memcpy`, ...) |
+| `ryvex-x64` | backend x86-64 (System V ; la convention Windows x64 pour `x86_64-windows`) |
 | `ryvex-a64` | backend AArch64 (AAPCS64) |
 | `ryvex-rv64` | backend RISC-V 64 (LP64D) |
 | `ryvex-wasm` | backend WebAssembly (wasm32, multi-valeurs) |
