@@ -113,9 +113,11 @@ warnings`, `cargo test`), puis fusionné automatiquement dans `master`. Ensuite,
 les caches sont vidés : les caches Rust du runner (cargo, rustup, `target`) et les
 caches GitHub Actions du dépôt.
 
-## Encore à décider
+## Licence
 
-- La licence de RYVEX.
+Propriétaire : tous droits réservés (voir [LICENSE](LICENSE)). Le code source peut être
+lu ici, mais l'utiliser, le copier, le modifier ou le distribuer demande l'autorisation
+écrite de l'auteur.
 
 ---
 

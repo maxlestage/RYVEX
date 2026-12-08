@@ -5,9 +5,12 @@
 langues = ["en" "fr" "es"]
 
 ## The address of the site, for canonical URLs, social cards and the sitemap.
-site_url = unwrap_or(env("SITE_URL") "https://ryvex-9a31b9ffc316.herokuapp.com")
+site_url = unwrap_or(env("SITE_URL") "https://maxlestage.github.io/RYVEX")
 
 depot = "https://github.com/maxlestage/RYVEX"
+
+## The phase under way (1 to 6); the ones before it are done.
+phase_courante = 6
 
 en = {
   lang: "en"
@@ -27,7 +30,7 @@ en = {
   nav_ecosysteme: "Ecosystem"
   nav_feuille: "Roadmap"
   badge: "Selected project"
-  phase: "Phase 1 — Foundation · in progress"
+  phase: "Phase 6 — Alternative to LLVM · in progress"
   sous_titre: "Native Rust Compiler Infrastructure"
   slogan: "Beyond LLVM. Built in Rust."
   hero_lead: "A complete compilation infrastructure, written entirely in Rust, that compiles many languages to many processors, with advanced optimizations, fast builds and a modular architecture."
@@ -138,7 +141,7 @@ en = {
   terminal: {
     titre: "ryvex — preview"
     rejouer: "Replay"
-    note: "Preview: commands and output may still change during Phase 1."
+    note: "Preview: commands and output may still change before the first stable release."
     commandes: [
       {c: "ryvex compiler list" s: ["▸ ryvex   native · default" "  llvm    external" "  gcc     external"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX is the default compiler"]}
@@ -167,13 +170,14 @@ en = {
   ]
   feuille_eyebrow: "Roadmap"
   feuille_titre: "Six phases, from the foundation to the alternative."
-  feuille_lead: "The development is organized in six phases. The first one has started."
+  feuille_lead: "The development is organized in six phases. The first five are done; the sixth is under way."
   en_cours: "In progress"
   a_venir: "Next"
+  fait: "Done"
   phases: [
     {t: "Foundation" d: "Rust architecture, system of crates, proprietary IR, CLI and test system."}
     {t: "First compiler" d: "A minimal frontend, x86-64 code generation and the first native executables."}
-    {t: "Optimizer" d: "Optimization passes, SSA, interprocedural analysis and vectorization."}
+    {t: "Optimizer" d: "Passes on the SSA form: constants, dead code, value numbering, loop-invariant code, unrolling and inlining."}
     {t: "Multi-platform" d: "ARM64, RISC-V, WebAssembly and a system of extensible backends."}
     {t: "Ecosystem" d: "JIT, SDK, plugins, linker, debugger and IDE integration."}
     {t: "Alternative to LLVM" d: "Compatibility with existing toolchains, independent benchmarks, stability and distribution."}
@@ -203,11 +207,11 @@ en = {
   mesure_citation: "LLVM has a considerable ecosystem: RYVEX will measure itself against it honestly, with independent benchmarks."
   famille_eyebrow: "Made in the family"
   famille_titre: "This site practices what it preaches."
-  famille_lead: "Written in Rythme, served by Facile, deployed by RYFORGE: no JavaScript written by hand."
+  famille_lead: "Written in Rythme, served by Facile, published on GitHub Pages: no JavaScript written by hand."
   famille: [
     {t: "Rythme" d: "The language every page of this site is written in." u: "https://github.com/maxlestage/Rythme"}
     {t: "Facile" d: "The web framework that serves it, from the server to the WebAssembly islands." u: "https://github.com/maxlestage/Facile"}
-    {t: "RYFORGE" d: "The buildpack that builds it and deploys it on Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+    {t: "RYFORGE" d: "The buildpack of the family, for Heroku." u: "https://github.com/maxlestage/RYFORGE"}
   ]
   fin_titre: "The next generation of compiler technology."
   fin_lead: "RYVEX is being built in the open. Follow the project, and install this site as an app to keep it at hand."
@@ -229,17 +233,17 @@ en = {
   pied_rust: "The Rust language"
   pied_mentions: "Legal notice"
   pied_confidentialite: "Privacy"
-  pied_licence: "License: to be decided"
-  pied_statut: "Phase 1 · Foundation"
-  pied_fait: "Written in Rythme · served by Facile · deployed by RYFORGE"
+  pied_licence: "License: proprietary"
+  pied_statut: "Phase 6 · Alternative to LLVM"
+  pied_fait: "Written in Rythme · served by Facile · published on GitHub Pages"
   pied_garanties: ["No cookie" "No tracker" "No ads" "Works offline"]
   pied_droits: "© 2026 Maxime Nathan Lestage. All rights reserved."
   haut: "Back to top"
   mentions_titre: "Legal notice"
   mentions: [
     {h: "Publisher" p: "This site presents RYVEX, a compiler infrastructure project developed by Maxime Nathan Lestage. Its source code, the site's included, is on GitHub: github.com/maxlestage/RYVEX."}
-    {h: "Hosting" p: "The site is served by Facile on Heroku (Salesforce, Inc., 415 Mission Street, San Francisco, CA 94105, United States)."}
-    {h: "Intellectual property" p: "The texts, the logo and the name RYVEX belong to their author; the license of the project is still to be decided. The names and trademarks quoted (Rust, LLVM, Clang, GCC, Heroku, GitHub...) belong to their owners."}
+    {h: "Hosting" p: "The site is published on GitHub Pages (GitHub, Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, United States)."}
+    {h: "Intellectual property" p: "RYVEX, its source code, its texts, its logo and its name belong to their author and are covered by a proprietary license: all rights reserved. Using, copying, modifying or distributing them requires the written permission of the author. The names and trademarks quoted (Rust, LLVM, Clang, GCC, GitHub...) belong to their owners."}
     {h: "Contact" p: "For any question, open an issue on the repository of the project."}
   ]
   vie_privee_titre: "Privacy"
@@ -274,7 +278,7 @@ fr = {
   nav_ecosysteme: "Écosystème"
   nav_feuille: "Feuille de route"
   badge: "Projet retenu"
-  phase: "Phase 1 — Fondation · en cours"
+  phase: "Phase 6 — Alternative à LLVM · en cours"
   sous_titre: "Infrastructure de compilation native en Rust"
   slogan: "Beyond LLVM. Built in Rust."
   hero_lead: "Une infrastructure de compilation complète, écrite entièrement en Rust, qui compile de nombreux langages vers de nombreux processeurs, avec des optimisations avancées, une compilation rapide et une architecture modulaire."
@@ -385,7 +389,7 @@ fr = {
   terminal: {
     titre: "ryvex — aperçu"
     rejouer: "Rejouer"
-    note: "Aperçu : les commandes et leurs sorties peuvent encore changer pendant la phase 1."
+    note: "Aperçu : les commandes et leurs sorties peuvent encore changer avant la première version stable."
     commandes: [
       {c: "ryvex compiler list" s: ["▸ ryvex   natif · défaut" "  llvm    externe" "  gcc     externe"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX est le compilateur par défaut"]}
@@ -414,13 +418,14 @@ fr = {
   ]
   feuille_eyebrow: "Feuille de route"
   feuille_titre: "Six phases, de la fondation à l'alternative."
-  feuille_lead: "Le développement s'organise en six phases. La première a commencé."
+  feuille_lead: "Le développement s'organise en six phases. Les cinq premières sont faites ; la sixième est en cours."
   en_cours: "En cours"
   a_venir: "À venir"
+  fait: "Faite"
   phases: [
     {t: "Fondation" d: "Architecture Rust, système de crates, IR propriétaire, CLI et système de tests."}
     {t: "Premier compilateur" d: "Frontend minimal, génération de code x86-64 et premiers exécutables natifs."}
-    {t: "Optimiseur" d: "Passes d'optimisation, SSA, analyse interprocédurale et vectorisation."}
+    {t: "Optimiseur" d: "Passes sur la forme SSA : constantes, code mort, numérotation des valeurs, code invariant des boucles, déroulage et inlining."}
     {t: "Multiplateforme" d: "ARM64, RISC-V, WebAssembly et système de backends extensibles."}
     {t: "Écosystème" d: "JIT, SDK, plugins, linker, débogueur et intégration aux IDE."}
     {t: "Alternative à LLVM" d: "Compatibilité avec les toolchains existantes, benchmarks indépendants, stabilité et distribution."}
@@ -450,11 +455,11 @@ fr = {
   mesure_citation: "LLVM possède un écosystème considérable : RYVEX se mesurera à lui honnêtement, avec des benchmarks indépendants."
   famille_eyebrow: "Fait dans la famille"
   famille_titre: "Ce site applique ce qu'il annonce."
-  famille_lead: "Écrit en Rythme, servi par Facile, déployé par RYFORGE : aucune ligne de JavaScript écrite à la main."
+  famille_lead: "Écrit en Rythme, servi par Facile, publié sur GitHub Pages : aucune ligne de JavaScript écrite à la main."
   famille: [
     {t: "Rythme" d: "Le langage dans lequel chaque page de ce site est écrite." u: "https://github.com/maxlestage/Rythme"}
     {t: "Facile" d: "Le framework web qui le sert, du serveur aux îlots WebAssembly." u: "https://github.com/maxlestage/Facile"}
-    {t: "RYFORGE" d: "Le buildpack qui le construit et le déploie sur Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+    {t: "RYFORGE" d: "Le buildpack de la famille, pour Heroku." u: "https://github.com/maxlestage/RYFORGE"}
   ]
   fin_titre: "La nouvelle génération de technologie de compilation."
   fin_lead: "RYVEX se construit au grand jour. Suivez le projet, et installez ce site comme une application pour le garder sous la main."
@@ -476,17 +481,17 @@ fr = {
   pied_rust: "Le langage Rust"
   pied_mentions: "Mentions légales"
   pied_confidentialite: "Confidentialité"
-  pied_licence: "Licence : à définir"
-  pied_statut: "Phase 1 · Fondation"
-  pied_fait: "Écrit en Rythme · servi par Facile · déployé par RYFORGE"
+  pied_licence: "Licence : propriétaire"
+  pied_statut: "Phase 6 · Alternative à LLVM"
+  pied_fait: "Écrit en Rythme · servi par Facile · publié sur GitHub Pages"
   pied_garanties: ["Aucun cookie" "Aucun traceur" "Aucune publicité" "Fonctionne hors ligne"]
   pied_droits: "© 2026 Maxime Nathan Lestage. Tous droits réservés."
   haut: "Haut de page"
   mentions_titre: "Mentions légales"
   mentions: [
     {h: "Éditeur" p: "Ce site présente RYVEX, un projet d'infrastructure de compilation développé par Maxime Nathan Lestage. Son code source, celui du site compris, est sur GitHub : github.com/maxlestage/RYVEX."}
-    {h: "Hébergement" p: "Le site est servi par Facile sur Heroku (Salesforce, Inc., 415 Mission Street, San Francisco, CA 94105, États-Unis)."}
-    {h: "Propriété intellectuelle" p: "Les textes, le logo et le nom RYVEX appartiennent à leur auteur ; la licence du projet reste à définir. Les noms et marques cités (Rust, LLVM, Clang, GCC, Heroku, GitHub...) appartiennent à leurs propriétaires."}
+    {h: "Hébergement" p: "Le site est publié sur GitHub Pages (GitHub, Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, États-Unis)."}
+    {h: "Propriété intellectuelle" p: "RYVEX, son code source, ses textes, son logo et son nom appartiennent à leur auteur et sont couverts par une licence propriétaire : tous droits réservés. Les utiliser, les copier, les modifier ou les distribuer demande l'autorisation écrite de l'auteur. Les noms et marques cités (Rust, LLVM, Clang, GCC, GitHub...) appartiennent à leurs propriétaires."}
     {h: "Contact" p: "Pour toute question, ouvrez une demande sur le dépôt du projet."}
   ]
   vie_privee_titre: "Confidentialité"
@@ -521,7 +526,7 @@ es = {
   nav_ecosysteme: "Ecosistema"
   nav_feuille: "Hoja de ruta"
   badge: "Proyecto seleccionado"
-  phase: "Fase 1 — Fundación · en curso"
+  phase: "Fase 6 — Alternativa a LLVM · en curso"
   sous_titre: "Infraestructura de compilación nativa en Rust"
   slogan: "Beyond LLVM. Built in Rust."
   hero_lead: "Una infraestructura de compilación completa, escrita íntegramente en Rust, que compila muchos lenguajes para muchos procesadores, con optimizaciones avanzadas, una compilación rápida y una arquitectura modular."
@@ -632,7 +637,7 @@ es = {
   terminal: {
     titre: "ryvex — vista previa"
     rejouer: "Repetir"
-    note: "Vista previa: los comandos y sus salidas aún pueden cambiar durante la fase 1."
+    note: "Vista previa: los comandos y sus salidas aún pueden cambiar antes de la primera versión estable."
     commandes: [
       {c: "ryvex compiler list" s: ["▸ ryvex   nativo · predeterminado" "  llvm    externo" "  gcc     externo"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX es el compilador predeterminado"]}
@@ -661,13 +666,14 @@ es = {
   ]
   feuille_eyebrow: "Hoja de ruta"
   feuille_titre: "Seis fases, de la fundación a la alternativa."
-  feuille_lead: "El desarrollo se organiza en seis fases. La primera ya ha empezado."
+  feuille_lead: "El desarrollo se organiza en seis fases. Las cinco primeras están hechas; la sexta está en curso."
   en_cours: "En curso"
   a_venir: "Próximamente"
+  fait: "Hecha"
   phases: [
     {t: "Fundación" d: "Arquitectura Rust, sistema de crates, IR propia, CLI y sistema de pruebas."}
     {t: "Primer compilador" d: "Frontend mínimo, generación de código x86-64 y primeros ejecutables nativos."}
-    {t: "Optimizador" d: "Pasadas de optimización, SSA, análisis interprocedural y vectorización."}
+    {t: "Optimizador" d: "Pasadas sobre la forma SSA: constantes, código muerto, numeración de valores, código invariante de bucles, desenrollado e inlining."}
     {t: "Multiplataforma" d: "ARM64, RISC-V, WebAssembly y un sistema de backends ampliables."}
     {t: "Ecosistema" d: "JIT, SDK, plugins, enlazador, depurador e integración con los IDE."}
     {t: "Alternativa a LLVM" d: "Compatibilidad con las toolchains existentes, benchmarks independientes, estabilidad y distribución."}
@@ -697,11 +703,11 @@ es = {
   mesure_citation: "LLVM tiene un ecosistema considerable: RYVEX se medirá con él honestamente, con benchmarks independientes."
   famille_eyebrow: "Hecho en la familia"
   famille_titre: "Este sitio aplica lo que anuncia."
-  famille_lead: "Escrito en Rythme, servido por Facile, desplegado por RYFORGE: ni una línea de JavaScript escrita a mano."
+  famille_lead: "Escrito en Rythme, servido por Facile, publicado en GitHub Pages: ni una línea de JavaScript escrita a mano."
   famille: [
     {t: "Rythme" d: "El lenguaje en el que está escrita cada página de este sitio." u: "https://github.com/maxlestage/Rythme"}
     {t: "Facile" d: "El framework web que lo sirve, del servidor a las islas WebAssembly." u: "https://github.com/maxlestage/Facile"}
-    {t: "RYFORGE" d: "El buildpack que lo construye y lo despliega en Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+    {t: "RYFORGE" d: "El buildpack de la familia, para Heroku." u: "https://github.com/maxlestage/RYFORGE"}
   ]
   fin_titre: "La nueva generación de tecnología de compilación."
   fin_lead: "RYVEX se construye a la vista de todos. Sigue el proyecto e instala este sitio como una aplicación para tenerlo a mano."
@@ -723,17 +729,17 @@ es = {
   pied_rust: "El lenguaje Rust"
   pied_mentions: "Aviso legal"
   pied_confidentialite: "Privacidad"
-  pied_licence: "Licencia: por definir"
-  pied_statut: "Fase 1 · Fundación"
-  pied_fait: "Escrito en Rythme · servido por Facile · desplegado por RYFORGE"
+  pied_licence: "Licencia: propietaria"
+  pied_statut: "Fase 6 · Alternativa a LLVM"
+  pied_fait: "Escrito en Rythme · servido por Facile · publicado en GitHub Pages"
   pied_garanties: ["Sin cookies" "Sin rastreadores" "Sin publicidad" "Funciona sin conexión"]
   pied_droits: "© 2026 Maxime Nathan Lestage. Todos los derechos reservados."
   haut: "Volver arriba"
   mentions_titre: "Aviso legal"
   mentions: [
     {h: "Editor" p: "Este sitio presenta RYVEX, un proyecto de infraestructura de compilación desarrollado por Maxime Nathan Lestage. Su código fuente, incluido el del sitio, está en GitHub: github.com/maxlestage/RYVEX."}
-    {h: "Alojamiento" p: "El sitio lo sirve Facile en Heroku (Salesforce, Inc., 415 Mission Street, San Francisco, CA 94105, Estados Unidos)."}
-    {h: "Propiedad intelectual" p: "Los textos, el logotipo y el nombre RYVEX pertenecen a su autor; la licencia del proyecto está por definir. Los nombres y marcas citados (Rust, LLVM, Clang, GCC, Heroku, GitHub...) pertenecen a sus propietarios."}
+    {h: "Alojamiento" p: "El sitio está publicado en GitHub Pages (GitHub, Inc., 88 Colin P. Kelly Jr. Street, San Francisco, CA 94107, Estados Unidos)."}
+    {h: "Propiedad intelectual" p: "RYVEX, su código fuente, sus textos, su logotipo y su nombre pertenecen a su autor y están cubiertos por una licencia propietaria: todos los derechos reservados. Usarlos, copiarlos, modificarlos o distribuirlos requiere la autorización escrita del autor. Los nombres y marcas citados (Rust, LLVM, Clang, GCC, GitHub...) pertenecen a sus propietarios."}
     {h: "Contacto" p: "Para cualquier pregunta, abre una incidencia en el repositorio del proyecto."}
   ]
   vie_privee_titre: "Privacidad"

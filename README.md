@@ -112,9 +112,11 @@ then merged into `master` automatically. Afterwards, every cache is cleared: the
 caches of the runner (cargo, rustup, `target`) and the GitHub Actions caches of the
 repository.
 
-## Still to be decided
+## License
 
-- The license of RYVEX.
+Proprietary: all rights reserved (see [LICENSE](LICENSE)). The source code can be
+read here, but using, copying, modifying or distributing it requires the written
+permission of the author.
 
 ---
 

@@ -123,7 +123,7 @@ fn pied(lang chemin) = do
         _colonne(t.pied_legal [
           [t.pied_mentions l("/legal")]
           [t.pied_confidentialite l("/privacy")]
-          [t.pied_licence depot]
+          [t.pied_licence "{depot}/blob/master/LICENSE"]
         ])
       ])
       div({class: "footer-langs"} [

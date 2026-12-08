@@ -4,7 +4,8 @@ description = "The AArch64 backend of RYVEX: instruction selection and machine c
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
+publish.workspace = true
 authors.workspace = true
 repository.workspace = true
 

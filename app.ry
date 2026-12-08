@@ -1,6 +1,7 @@
 # The presentation website of RYVEX, written in Rythme and served by Facile.
 #   facile dev        http://localhost:3000
-# Deployed on Heroku by RYFORGE, the buildpack of Rythme.
+# Published on GitHub Pages (scripts/pages.sh); app.json, the former Heroku
+# app built by RYFORGE, is no longer deployed.
 
 use textes
 use accueil

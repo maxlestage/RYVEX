@@ -479,6 +479,8 @@ tbody tr { transition: background .25s; }
 .phase-label { font: 600 12px var(--mono); text-transform: uppercase; letter-spacing: .12em; color: var(--faint); }
 .phase-state { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; padding: 2px 8px; border: 1px solid var(--line2); color: var(--muted); }
 .phase-state.now { color: #fff; background: var(--accent); border-color: var(--accent); }
+.phase.done .phase-dot { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+.phase-state.done { color: var(--ink); border-color: var(--ink); }
 .phase-card h3 { font-size: clamp(22px, 5.6vw, 28px); letter-spacing: -.03em; font-weight: 650; }
 .phase-card p { color: var(--muted); font-size: 15.5px; max-width: 32em; }
 

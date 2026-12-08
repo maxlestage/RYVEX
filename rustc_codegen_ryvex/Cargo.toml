@@ -3,7 +3,7 @@ name = "rustc_codegen_ryvex"
 description = "A rustc codegen backend that compiles Rust through RYVEX instead of LLVM"
 version = "0.1.0"
 edition = "2024"
-license = "LicenseRef-to-be-decided"
+license-file = "../LICENSE"
 publish = false
 
 # Standalone: not a member of the stable RYVEX workspace (it needs nightly

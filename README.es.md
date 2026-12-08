@@ -113,9 +113,11 @@ herramientas con la última versión estable de Rust (`cargo fmt --check`, `carg
 borran todas las cachés: las cachés de Rust del runner (cargo, rustup, `target`) y las
 cachés de GitHub Actions del repositorio.
 
-## Aún por decidir
+## Licencia
 
-- La licencia de RYVEX.
+Propietaria: todos los derechos reservados (ver [LICENSE](LICENSE)). El código fuente
+puede leerse aquí, pero usarlo, copiarlo, modificarlo o distribuirlo requiere la
+autorización escrita del autor.
 
 ---
 

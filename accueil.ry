@@ -211,10 +211,15 @@ fn feuille(t) = section({class: "section", id: "feuille"}, [
   div({class: "wrap"}, [
     _intro(t.feuille_eyebrow, t.feuille_titre, t.feuille_lead),
     ol({class: "timeline"}, enumerate(t.phases).map { |[i, ph]|
-      li({class: if i == 0 then "phase now reveal" else "phase reveal", style: "--i: {i}"}, [
+      etat = if i + 1 < textes.phase_courante then "done" else if i + 1 == textes.phase_courante then "now" else "next"
+      li({class: "phase {etat} reveal", style: "--i: {i}"}, [
         span({class: "phase-dot", "aria-hidden": "true"}, text(i + 1)),
         div({class: "phase-card"}, [
-          div({class: "phase-top"}, [span({class: "phase-label"}, "Phase {i + 1}"), span({class: if i == 0 then "phase-state now" else "phase-state"}, if i == 0 then t.en_cours else t.a_venir)]),
+          div({class: "phase-top"}, [span({class: "phase-label"}, "Phase {i + 1}"), span({class: "phase-state {etat}"}, match etat
+            "done" -> t.fait
+            "now" -> t.en_cours
+            _ -> t.a_venir
+          end)]),
           h3(ph.t),
           p(ph.d),
         ]),

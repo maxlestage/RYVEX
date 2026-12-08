@@ -4,7 +4,7 @@
 # - build: the latest stable Rust builds `ryvex` as a static executable for Linux
 #   x86-64 and AArch64 (musl, linked by rust-lld, so nothing else is installed);
 #   the x86-64 one is checked on a program before anything is published; each
-#   archive holds the executable, the READMEs and the IR samples, and SHA256SUMS
+#   archive holds the executable, the license, the READMEs and the IR samples, and SHA256SUMS
 #   covers them all; the release is created with them;
 # - clean: whatever happened, the target is destroyed and the caches cleared.
 
@@ -66,7 +66,7 @@ jobs:
           for pair in x86_64-unknown-linux-musl:linux-x86_64 aarch64-unknown-linux-musl:linux-aarch64; do
             target=${pair%%:*} name=ryvex-$GITHUB_REF_NAME-${pair#*:}
             mkdir -p "$RUNNER_TEMP/$name/samples"
-            cp "$CARGO_TARGET_DIR/$target/release/ryvex" README.md README.fr.md README.es.md "$RUNNER_TEMP/$name/"
+            cp "$CARGO_TARGET_DIR/$target/release/ryvex" LICENSE README.md README.fr.md README.es.md "$RUNNER_TEMP/$name/"
             cp crates/ryvex-ir/tests/*.ry-ir bench/*.ry-ir "$RUNNER_TEMP/$name/samples/"
             tar -C "$RUNNER_TEMP" -czf "$dist/$name.tar.gz" "$name"
           done

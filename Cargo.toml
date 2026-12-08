@@ -11,7 +11,8 @@ members = ["crates/ryvex-cache", "crates/ryvex-cli", "crates/ryvex-ir", "crates/
 version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
-license = "LicenseRef-to-be-decided"
+license-file = "LICENSE"
+publish = false
 authors = ["Maxime Nathan Lestage"]
 repository = "https://github.com/maxlestage/RYVEX"
 
