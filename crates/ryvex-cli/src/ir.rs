@@ -37,7 +37,10 @@ the WASI calls a command needs to print and exit.
 written), -O2 for opt, jit, build and bench.
 
 Options of build:
-  --target ARCH    x86_64 (default on this host), aarch64, riscv64, wasm32
+  --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64, wasm32;
+                   or an architecture and a system: aarch64-macos, x86_64-macos (Mach-O;
+                   executables are linked by ld64.lld), x86_64-linux...; compiler triples
+                   such as arm64-apple-macosx14.0 are read too
   -o PATH          output file (default: the file name without extension)
   --object         write a relocatable ELF object for a system linker
   -g               DWARF line information for gdb (x86-64 executables, implies -O0)
@@ -247,6 +250,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         level = ryvex_opt::Level::O0;
     }
     let mut arch = default_arch(file);
+    let mut os = ryvex_codegen::Os::host().unwrap_or_default();
     let mut out: Option<PathBuf> = None;
     let mut object = false;
     while !args.is_empty() {
@@ -254,12 +258,19 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         match a.as_str() {
             "--target" if !args.is_empty() => {
                 let t = args.remove(0);
-                arch = ryvex_codegen::Arch::from_name(&t).ok_or(format!("unknown target {t}"))?;
+                let target = ryvex_codegen::Target::parse(&t).ok_or(format!("unknown target {t}"))?;
+                (arch, os) = (target.arch, target.os);
             }
             "-o" if !args.is_empty() => out = Some(PathBuf::from(args.remove(0))),
             "--object" => object = true,
             _ => return Err(format!("unknown option {a}")),
         }
+    }
+    let target = ryvex_codegen::Target::new(arch, os);
+    let linux = os == ryvex_codegen::Os::Linux || arch == ryvex_codegen::Arch::Wasm32;
+    if !linux && is_llvm(file) {
+        // The importer lowers calls with the conventions of Linux.
+        return Err(format!("LLVM IR is compiled for Linux targets, not for {} yet", target.name()));
     }
     let m = read_opt_for(file, arch, level)?;
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
@@ -277,12 +288,12 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             return Err("-g is for files of the RYVEX IR".into());
         }
         link_with_cc(&m, arch, &out)?;
-        eprintln!("     ryvex wrote {} ({}, linked by cc)", out.display(), arch.name());
+        eprintln!("     ryvex wrote {} ({}, linked by cc)", out.display(), target.name());
         return Ok(ExitCode::SUCCESS);
     }
     let bytes = if debug {
-        if arch != ryvex_codegen::Arch::X86_64 || object {
-            return Err("-g is for x86-64 executables".into());
+        if arch != ryvex_codegen::Arch::X86_64 || object || !linux {
+            return Err("-g is for x86-64 Linux executables".into());
         }
         let path = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
         let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
@@ -290,14 +301,14 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
         ryvex_debug::native::executable(&m, &text, &name, &dir)?
     } else {
-        crate::targets::compile(&m, arch, object).map_err(|e| e.0)?
+        crate::targets::compile_for(&m, target, object).map_err(|e| e.0)?
     };
     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     if !object && arch != ryvex_codegen::Arch::Wasm32 {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
     }
-    eprintln!("     ryvex wrote {} ({})", out.display(), arch.name());
+    eprintln!("     ryvex wrote {} ({})", out.display(), target.name());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -305,7 +316,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
 /// program from an LLVM front-end expects (libc, libm, its start files). The
 /// object is written in a directory destroyed at the end.
 pub(crate) fn link_with_cc(m: &ryvex_ir::Module, arch: ryvex_codegen::Arch, out: &Path) -> Result<(), String> {
-    if Some(arch) != ryvex_codegen::Arch::host() {
+    if Some(arch) != ryvex_codegen::Arch::host() || ryvex_codegen::Os::host() != Some(ryvex_codegen::Os::Linux) {
         return Err(format!("this host cannot link {} executables: use --object and a cross linker", arch.name()));
     }
     let bytes = crate::targets::compile(m, arch, true).map_err(|e| e.0)?;

@@ -20,7 +20,7 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | --- | --- |
 | `ryvex-ir` | the SSA intermediate representation: builder, text format (`.ry-ir`), verifier, reference interpreter |
 | `ryvex-opt` | the optimizer: `-O1` (simplify_cfg, mem2reg, fold, dce), `-O2` (+ sccp, gvn, licm, unrolling, inlining, globaldce) |
-| `ryvex-codegen` | what the backends share: register allocation, ELF objects, the static linker, the runtime (`memcpy`, ...) |
+| `ryvex-codegen` | what the backends share: register allocation, ELF objects and the static linker for Linux, Mach-O objects for macOS (`--target aarch64-macos`, `x86_64-macos`; executables linked by `ld64.lld`, not yet run on a Mac), the runtime (`memcpy`, ...) |
 | `ryvex-x64` | x86-64 backend (System V) |
 | `ryvex-a64` | AArch64 backend (AAPCS64) |
 | `ryvex-rv64` | RISC-V 64 backend (LP64D) |

@@ -32,7 +32,11 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             "-o" => out = Some(PathBuf::from(value("-o", "")?)),
             "--target" => {
                 let name = value("--target", "")?;
-                opts.arch = Arch::from_name(&name).ok_or_else(|| format!("unknown target {name}"))?;
+                let target = ryvex_codegen::Target::parse(&name).ok_or_else(|| format!("unknown target {name}"))?;
+                if target.os != ryvex_codegen::Os::Linux {
+                    return Err(format!("ryvex cc compiles for Linux targets, not for {} yet", target.name()));
+                }
+                opts.arch = target.arch;
                 if opts.arch == Arch::Wasm32 {
                     return Err("ryvex cc compiles for x86_64, aarch64 and riscv64".into());
                 }
