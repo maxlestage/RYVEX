@@ -1,0 +1,145 @@
+; Float comparisons (NaN included), conversions, selects, bit casts.
+
+fn @cmp(f64, f64) -> i64 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:i8 = fcmp oeq v0, v1
+  v3:i8 = fcmp une v0, v1
+  v4:i8 = fcmp olt v0, v1
+  v5:i8 = fcmp ole v0, v1
+  v6:i8 = fcmp ogt v0, v1
+  v7:i8 = fcmp oge v0, v1
+  v8:i64 = zext v2
+  v9:i64 = zext v3
+  v10:i64 = zext v4
+  v11:i64 = zext v5
+  v12:i64 = zext v6
+  v13:i64 = zext v7
+  v14:i64 = iconst 10
+  v15:i64 = mul v8, v14
+  v16:i64 = add v15, v9
+  v17:i64 = mul v16, v14
+  v18:i64 = add v17, v10
+  v19:i64 = mul v18, v14
+  v20:i64 = add v19, v11
+  v21:i64 = mul v20, v14
+  v22:i64 = add v21, v12
+  v23:i64 = mul v22, v14
+  v24:i64 = add v23, v13
+  ret v24
+}
+
+fn @cmp32(f32, f32) -> i64 {
+b0:
+  v0:f32 = param 0
+  v1:f32 = param 1
+  v2:i8 = fcmp olt v0, v1
+  v3:i8 = fcmp oge v0, v1
+  v4:i8 = fcmp une v0, v1
+  v5:i64 = zext v2
+  v6:i64 = zext v3
+  v7:i64 = zext v4
+  v8:i64 = iconst 10
+  v9:i64 = mul v5, v8
+  v10:i64 = add v9, v6
+  v11:i64 = mul v10, v8
+  v12:i64 = add v11, v7
+  ret v12
+}
+
+fn @pick(i8, f64, f64) -> f64 {
+b0:
+  v0:i8 = param 0
+  v1:f64 = param 1
+  v2:f64 = param 2
+  v3:f64 = select v0, v1, v2
+  v4:f64 = fneg v3
+  ret v4
+}
+
+fn @conv(i64) {
+b0:
+  v0:i64 = param 0
+  v1:f64 = uitofp v0
+  v2:i64 = bitcast v1
+  call @print(v2)
+  v3:f32 = sitofp v0
+  v4:i32 = bitcast v3
+  v5:i64 = zext v4
+  call @print(v5)
+  v6:f32 = uitofp v0
+  v7:i32 = bitcast v6
+  v8:i64 = zext v7
+  call @print(v8)
+  v9:i16 = trunc v0
+  v10:f64 = sitofp v9
+  v11:i64 = fptosi v10
+  call @print(v11)
+  v12:f64 = uitofp v9
+  v13:i64 = fptosi v12
+  call @print(v13)
+  v14:i32 = trunc v0
+  v15:f64 = uitofp v14
+  v16:i64 = fptoui v15
+  call @print(v16)
+  v17:f32 = fptrunc v1
+  v18:f64 = fpext v17
+  v19:f64 = fsub v1, v18
+  v20:i64 = fptosi v19
+  call @print(v20)
+  v21:f64 = fdiv v1, v18
+  v22:f64 = fconst 1000000.0
+  v23:f64 = fmul v21, v22
+  v24:i64 = fptosi v23
+  call @print(v24)
+  v25:i32 = fptoui v17
+  v26:i64 = zext v25
+  call @print(v26)
+  ret
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:f64 = fconst 1.5
+  v1:f64 = fconst 2.5
+  v2:f64 = fconst 0.0
+  v3:f64 = fdiv v2, v2
+  v4:i64 = call @cmp(v0, v1)
+  call @print(v4)
+  v5:i64 = call @cmp(v1, v0)
+  call @print(v5)
+  v6:i64 = call @cmp(v0, v0)
+  call @print(v6)
+  v7:i64 = call @cmp(v3, v0)
+  call @print(v7)
+  v8:i64 = call @cmp(v0, v3)
+  call @print(v8)
+  v9:i64 = call @cmp(v3, v3)
+  call @print(v9)
+  v10:f32 = fconst 0.5
+  v11:f32 = fconst -3.25
+  v12:i64 = call @cmp32(v10, v11)
+  call @print(v12)
+  v13:f32 = fptrunc v3
+  v14:i64 = call @cmp32(v13, v11)
+  call @print(v14)
+  v15:i8 = iconst 1
+  v16:f64 = call @pick(v15, v0, v1)
+  v17:i64 = bitcast v16
+  call @print(v17)
+  v18:i8 = iconst 0
+  v19:f64 = call @pick(v18, v0, v1)
+  v20:f64 = fconst 100.0
+  v21:f64 = fmul v19, v20
+  v22:i64 = fptosi v21
+  call @print(v22)
+  v23:i64 = iconst -1
+  call @conv(v23)
+  v24:i64 = iconst 123456789123
+  call @conv(v24)
+  v25:i64 = iconst -98765
+  call @conv(v25)
+  v26:i32 = iconst 0
+  ret v26
+}

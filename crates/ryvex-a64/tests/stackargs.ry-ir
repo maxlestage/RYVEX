@@ -1,0 +1,185 @@
+; Calls with more arguments than registers, of every type, directly and
+; through a pointer; the callee calls on with arguments of its own.
+
+fn @sum(i64, i64, i64, f64, i64, i64, i64, i64, i64, i64, i8, i16, i32, f64, f64, f64, f64, f64, f64, f64, f64, f64, f32, i8, i16, f64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:f64 = param 3
+  v4:i64 = param 4
+  v5:i64 = param 5
+  v6:i64 = param 6
+  v7:i64 = param 7
+  v8:i64 = param 8
+  v9:i64 = param 9
+  v10:i8 = param 10
+  v11:i16 = param 11
+  v12:i32 = param 12
+  v13:f64 = param 13
+  v14:f64 = param 14
+  v15:f64 = param 15
+  v16:f64 = param 16
+  v17:f64 = param 17
+  v18:f64 = param 18
+  v19:f64 = param 19
+  v20:f64 = param 20
+  v21:f64 = param 21
+  v22:f32 = param 22
+  v23:i8 = param 23
+  v24:i16 = param 24
+  v25:f64 = param 25
+  v26:i64 = param 26
+  v27:i64 = iconst 0
+  v28:f64 = fconst 0.0
+  v29:i64 = iconst 31
+  v30:i64 = mul v27, v29
+  v31:i64 = add v30, v0
+  v32:i64 = mul v31, v29
+  v33:i64 = add v32, v1
+  v34:i64 = mul v33, v29
+  v35:i64 = add v34, v2
+  v36:f64 = fconst 3.0
+  v37:f64 = fmul v3, v36
+  v38:f64 = fadd v28, v37
+  v39:i64 = mul v35, v29
+  v40:i64 = add v39, v4
+  v41:i64 = mul v40, v29
+  v42:i64 = add v41, v5
+  v43:i64 = mul v42, v29
+  v44:i64 = add v43, v6
+  v45:i64 = mul v44, v29
+  v46:i64 = add v45, v7
+  v47:i64 = mul v46, v29
+  v48:i64 = add v47, v8
+  v49:i64 = mul v48, v29
+  v50:i64 = add v49, v9
+  v51:i64 = sext v10
+  v52:i64 = mul v50, v29
+  v53:i64 = add v52, v51
+  v54:i64 = sext v11
+  v55:i64 = mul v53, v29
+  v56:i64 = add v55, v54
+  v57:i64 = sext v12
+  v58:i64 = mul v56, v29
+  v59:i64 = add v58, v57
+  v60:f64 = fconst 13.0
+  v61:f64 = fmul v13, v60
+  v62:f64 = fadd v38, v61
+  v63:f64 = fconst 14.0
+  v64:f64 = fmul v14, v63
+  v65:f64 = fadd v62, v64
+  v66:f64 = fconst 15.0
+  v67:f64 = fmul v15, v66
+  v68:f64 = fadd v65, v67
+  v69:f64 = fconst 16.0
+  v70:f64 = fmul v16, v69
+  v71:f64 = fadd v68, v70
+  v72:f64 = fconst 17.0
+  v73:f64 = fmul v17, v72
+  v74:f64 = fadd v71, v73
+  v75:f64 = fconst 18.0
+  v76:f64 = fmul v18, v75
+  v77:f64 = fadd v74, v76
+  v78:f64 = fconst 19.0
+  v79:f64 = fmul v19, v78
+  v80:f64 = fadd v77, v79
+  v81:f64 = fconst 20.0
+  v82:f64 = fmul v20, v81
+  v83:f64 = fadd v80, v82
+  v84:f64 = fconst 21.0
+  v85:f64 = fmul v21, v84
+  v86:f64 = fadd v83, v85
+  v87:f64 = fpext v22
+  v88:f64 = fconst 22.0
+  v89:f64 = fmul v87, v88
+  v90:f64 = fadd v86, v89
+  v91:i64 = sext v23
+  v92:i64 = mul v59, v29
+  v93:i64 = add v92, v91
+  v94:i64 = sext v24
+  v95:i64 = mul v93, v29
+  v96:i64 = add v95, v94
+  v97:f64 = fconst 25.0
+  v98:f64 = fmul v25, v97
+  v99:f64 = fadd v90, v98
+  v100:i64 = mul v96, v29
+  v101:i64 = add v100, v26
+  v102:i64 = fptosi v99
+  v103:i64 = add v101, v102
+  ret v103
+}
+
+fn @relay(i64, i64, i64, f64, i64, i64, i64, i64, i64, i64, i8, i16, i32, f64, f64, f64, f64, f64, f64, f64, f64, f64, f32, i8, i16, f64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:f64 = param 3
+  v4:i64 = param 4
+  v5:i64 = param 5
+  v6:i64 = param 6
+  v7:i64 = param 7
+  v8:i64 = param 8
+  v9:i64 = param 9
+  v10:i8 = param 10
+  v11:i16 = param 11
+  v12:i32 = param 12
+  v13:f64 = param 13
+  v14:f64 = param 14
+  v15:f64 = param 15
+  v16:f64 = param 16
+  v17:f64 = param 17
+  v18:f64 = param 18
+  v19:f64 = param 19
+  v20:f64 = param 20
+  v21:f64 = param 21
+  v22:f32 = param 22
+  v23:i8 = param 23
+  v24:i16 = param 24
+  v25:f64 = param 25
+  v26:i64 = param 26
+  v27:ptr = addr @sum
+  v28:i64 = call_ind v27(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26)
+  v29:i64 = call @sum(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26)
+  v30:i64 = sub v28, v29
+  v31:i64 = add v28, v30
+  ret v31
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i64 = iconst -200
+  v1:i64 = iconst -163
+  v2:i64 = iconst -126
+  v3:f64 = fconst 3.5
+  v4:i64 = iconst -52
+  v5:i64 = iconst -15
+  v6:i64 = iconst 22
+  v7:i64 = iconst 59
+  v8:i64 = iconst 96
+  v9:i64 = iconst 133
+  v10:i8 = iconst -100
+  v11:i16 = iconst 207
+  v12:i32 = iconst 244
+  v13:f64 = fconst 13.5
+  v14:f64 = fconst 14.5
+  v15:f64 = fconst 15.5
+  v16:f64 = fconst 16.5
+  v17:f64 = fconst 17.5
+  v18:f64 = fconst 18.5
+  v19:f64 = fconst 19.5
+  v20:f64 = fconst 20.5
+  v21:f64 = fconst 21.5
+  v22:f32 = fconst 22.5
+  v23:i8 = iconst -113
+  v24:i16 = iconst 688
+  v25:f64 = fconst 25.5
+  v26:i64 = iconst 762
+  v27:i64 = call @sum(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26)
+  call @print(v27)
+  v28:i64 = call @relay(v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26)
+  call @print(v28)
+  v29:i32 = trunc v28
+  ret v29
+}
