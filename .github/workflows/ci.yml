@@ -2,6 +2,7 @@
 #
 # - rust: the RYVEX toolchain (Rust only) with the latest stable Rust: rustfmt,
 #   clippy (warnings are errors) and every test, the target directory destroyed after;
+#   QEMU runs the programs of the other architectures and wine those of Windows;
 # - rustc-backend: rustc_codegen_ryvex on the nightly it is pinned to (rustfmt,
 #   clippy), then the 21 Rust programs of its tests built with RYVEX and with LLVM
 #   at -C opt-level=0 and 2, their outputs compared; the target destroyed after;
@@ -63,6 +64,17 @@ jobs:
           rustup default stable
           rustup component add rustfmt clippy
           rustc --version && cargo --version
+      - name: Emulators and linkers the tests of the other targets run with
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user lld llvm clang gdb wine64
+          for tool in qemu-aarch64 qemu-riscv64 qemu-loongarch64 qemu-ppc64le ld.lld lld-link \
+              llvm-readobj llvm-objdump llvm-dlltool llvm-mc clang gdb node; do
+            command -v "$tool" || echo "no $tool: its tests are skipped"
+          done
+          ls /usr/lib/wine/wine64 || echo "no wine64: the Windows programs are not run"
+          echo "WINEPREFIX=$RUNNER_TEMP/wine" >> "$GITHUB_ENV"
+          echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
