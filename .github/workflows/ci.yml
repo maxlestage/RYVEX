@@ -72,7 +72,8 @@ jobs:
               llvm-readobj llvm-objdump llvm-dlltool llvm-mc clang gdb node; do
             command -v "$tool" || echo "no $tool: its tests are skipped"
           done
-          ls /usr/lib/wine/wine64 || echo "no wine64: the Windows programs are not run"
+          command -v wine64 || command -v wine || ls /usr/lib/wine/wine64 ||
+            echo "no wine: the Windows programs are not run"
           echo "WINEPREFIX=$RUNNER_TEMP/wine" >> "$GITHUB_ENV"
           echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check

@@ -104,7 +104,11 @@ fn run_wine(wine: &Path, exe: &Path) -> Output {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     // Wine 9 stops at once when TMPDIR is set.
-    Command::new(wine).arg(exe).env("WINEDEBUG", "-all").env_remove("TMPDIR").output().unwrap()
+    let mut out = Command::new(wine).arg(exe).env("WINEDEBUG", "-all").env_remove("TMPDIR").output().unwrap();
+    // What wine says of its own set-up on the first run is not the program's.
+    let own = |line: &&[u8]| !line.starts_with(b"wine: ");
+    out.stderr = out.stderr.split_inclusive(|&b| b == b'\n').filter(own).collect::<Vec<_>>().concat();
+    out
 }
 
 /// The functions of `kernel32.dll` that walk a stack as the system does when
