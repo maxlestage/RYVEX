@@ -30,9 +30,8 @@
 //! Not supported (a warning is emitted and the construct traps if reached):
 //! unwinding (build with `-C panic=abort`), inline and global assembly,
 //! arguments passed by value on the stack (`byval`), unsized arguments,
-//! floating-point arguments to C variadic functions, `f16`/`f128`, SIMD
-//! vectors across `extern "C"` calls, and targets
-//! other than x86-64.
+//! `f16`/`f128`, SIMD vectors across `extern "C"` calls, and targets other
+//! than x86-64.
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]

@@ -68,6 +68,5 @@ by lane), no inlining across crates.
 
 A warning is emitted and the construct traps if it is reached: unwinding
 (build with `-C panic=abort`), inline and global assembly, C structures passed
-by value on the stack, unsized arguments, floating-point arguments to C
-variadic functions, `f16`/`f128`, SIMD vectors across `extern "C"` calls, and
+by value on the stack, unsized arguments, `f16`/`f128`, SIMD vectors across `extern "C"` calls, and
 targets other than x86-64.

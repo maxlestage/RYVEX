@@ -211,12 +211,6 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             self.unsupported(&what);
             return;
         }
-        if fn_abi.c_variadic
-            && fn_abi.args.iter().any(|a| a.layout.backend_repr.is_scalar() && a.layout.ty.is_floating_point())
-        {
-            self.unsupported("variadic calls with float arguments");
-            return;
-        }
 
         let dest = self.codegen_place(destination);
         let mut ir_args = vec![];

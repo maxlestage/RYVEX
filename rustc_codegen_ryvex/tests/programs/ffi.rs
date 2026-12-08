@@ -1,5 +1,6 @@
 //! Calls into the C library and callbacks from it: structs returned by
-//! value, function pointers passed to `qsort`, variadic `printf`.
+//! value, function pointers passed to `qsort`, variadic `printf` with
+//! integers and doubles.
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 
 #[repr(C)]
@@ -48,6 +49,22 @@ fn main() {
     std::io::stdout().flush().unwrap();
     unsafe {
         printf(c"printf: %d %s %ld %c\n".as_ptr(), 42 as c_int, c"str".as_ptr(), -7i64, b'x' as c_int);
+        // Doubles in vector registers (al counts them), then on the stack.
+        printf(c"floats: %.3f %d %g\n".as_ptr(), 3.14159f64, 7 as c_int, -0.5f64);
+        printf(
+            c"ten: %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %s\n".as_ptr(),
+            1.0f64,
+            2.0f64,
+            3.0f64,
+            4.0f64,
+            5.0f64,
+            6.0f64,
+            7.0f64,
+            8.0f64,
+            9.5f64,
+            10.5f64,
+            c"end".as_ptr(),
+        );
         fflush(std::ptr::null_mut());
     }
     let back = unsafe { CStr::from_ptr(s.as_ptr()) };
