@@ -857,7 +857,7 @@ b2:
 }
 
 #[test]
-fn inline_leaves_callees_with_several_results() {
+fn inline_callees_with_several_results() {
     let m = apply_module(
         "fn @pair(i64) -> (i64, i64) {
 b0:
@@ -867,17 +867,47 @@ b0:
   retx 1, v2
   ret v0
 }
+fn @split(i64) -> (i64, i32) {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 10
+  v2:i8 = icmp slt v0, v1
+  br v2, b1, b2
+b1:
+  v3:i32 = iconst 7
+  retx 1, v3
+  ret v0
+b2:
+  v4:i64 = mul v0, v1
+  v5:i32 = trunc v0
+  retx 1, v5
+  ret v4
+}
 export fn @main() -> i64 {
 b0:
   v0:i64 = iconst 20
   v1:i64 = call @pair(v0)
   v2:i64 = result v1, 1
   v3:i64 = add v1, v2
-  ret v3
+  v4:i64 = call @split(v3)
+  v5:i32 = result v4, 1
+  v6:i64 = sext v5
+  v7:i64 = add v4, v6
+  v8:i64 = iconst 3
+  v9:i64 = call @split(v8)
+  v10:i32 = result v9, 1
+  v11:i64 = sext v10
+  v12:i64 = add v7, v11
+  v13:i64 = add v12, v9
+  ret v13
 }",
         inline::run,
     );
-    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 1);
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(..))), 0, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Result(..))), 0, "{f}");
+    // pair(20) = (20, 21); split(41) = (410, 41); split(3) = (3, 7).
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 410 + 41 + 7 + 3);
     let mut o = m.clone();
     optimize(&mut o, Level::O2);
     check_same(&m, &o);

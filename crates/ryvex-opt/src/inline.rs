@@ -170,9 +170,7 @@ fn find_site(
             let Inst::Call(name, args) = f.inst(v) else { continue };
             let Some(&j) = index.get(name) else { continue };
             let g = &m.functions[j];
-            // Several results would need the `result` instructions rewired:
-            // such callees are left alone.
-            if j == i || recursive[j] || g.blocks.is_empty() || !g.extra_rets.is_empty() {
+            if j == i || recursive[j] || g.blocks.is_empty() {
                 continue;
             }
             let arg_types: Vec<Option<Type>> = args.iter().map(|&a| f.ty(a)).collect();
@@ -272,12 +270,21 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     let mut slots: Vec<Value> = vec![];
     let mut entry_consts: Vec<Value> = vec![];
     let mut rets: Vec<(Block, Option<Value>)> = vec![];
+    // The further results each returning block sets, by number.
+    let mut extras: Vec<Vec<Option<Value>>> = vec![];
     for &cb in &ccfg.rpo {
         let nb = bmap[cb.index()].expect("mapped");
         let mut insts = vec![];
+        let mut set_extra: Vec<(u32, Value)> = vec![];
         for &v in &callee.block(cb).insts {
             let mut inst = callee.inst(v).clone();
             if matches!(inst, Inst::Param(_)) {
+                continue;
+            }
+            if let Inst::RetExtra(n, x) = inst {
+                // Becomes the value of `result n` after the call.
+                set_extra.push((n, map_value(x)));
+                *caller.inst_mut(map_value(v)) = Inst::Nop;
                 continue;
             }
             if let Inst::Phi(incoming) = &mut inst {
@@ -312,6 +319,11 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
         term.map_successors(|s| *s = bmap[s.index()].expect("a reachable block goes to reachable blocks"));
         if let Term::Ret(x) = term {
             rets.push((nb, x));
+            let mut set = vec![None; callee.extra_rets.len()];
+            for (n, x) in set_extra {
+                set[n as usize - 1] = Some(x);
+            }
+            extras.push(set);
             term = Term::Jump(cont);
         }
         caller.block_mut(nb).insts = insts;
@@ -320,6 +332,21 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     let body = bmap[callee.entry().index()].expect("the entry is reachable");
     caller.block_mut(b).term = Term::Jump(body);
 
+    // The further results: what each `result n` of the call reads, found before
+    // the uses of the call are replaced (nothing when the callee never returns, as for the first result).
+    let reads: Vec<(Value, u32)> = if rets.is_empty() {
+        vec![]
+    } else {
+        caller
+            .block(cont)
+            .insts
+            .iter()
+            .filter_map(|&r| match caller.inst(r) {
+                Inst::Result(c, n) if *c == call => Some((r, *n)),
+                _ => None,
+            })
+            .collect()
+    };
     // The result.
     if let Some(ty) = caller.ty(call) {
         let result = match &rets[..] {
@@ -336,6 +363,24 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
         if let Some(r) = result {
             caller.replace_uses(call, r);
         }
+    }
+    for (r, n) in reads {
+        let values: Vec<Value> = extras
+            .iter()
+            .map(|set| set[n as usize - 1].expect("each returning block sets every further result"))
+            .collect();
+        let value = match &values[..] {
+            [x] => *x,
+            _ => {
+                let incoming: Vec<(Block, Value)> = rets.iter().map(|(p, _)| *p).zip(values).collect();
+                let phi = caller.add_inst(Inst::Phi(incoming), caller.ty(r));
+                caller.block_mut(cont).insts.insert(0, phi);
+                phi
+            }
+        };
+        caller.replace_uses(r, value);
+        caller.block_mut(cont).insts.retain(|&x| x != r);
+        *caller.inst_mut(r) = Inst::Nop;
     }
     *caller.inst_mut(call) = Inst::Nop;
     slots.extend(entry_consts);
