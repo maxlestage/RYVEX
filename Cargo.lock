@@ -21,6 +21,7 @@ dependencies = [
  "ryvex-a64",
  "ryvex-cache",
  "ryvex-codegen",
+ "ryvex-debug",
  "ryvex-ir",
  "ryvex-jit",
  "ryvex-opt",
@@ -35,6 +36,15 @@ name = "ryvex-codegen"
 version = "0.6.0"
 dependencies = [
  "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-debug"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+ "ryvex-x64",
 ]
 
 [[package]]

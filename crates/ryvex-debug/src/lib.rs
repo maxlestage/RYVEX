@@ -1,0 +1,60 @@
+//! The RYVEX debugger.
+//!
+//! Two parts:
+//!
+//! - [`Debugger`]: source-level debugging of a `.ry-ir` file on the reference
+//!   interpreter, driven by a line-oriented command protocol (`break`, `run`,
+//!   `step`, `next`, `finish`, `print`, `backtrace`, `x`, `list`...). [`repl`]
+//!   puts it on a terminal.
+//! - [`dwarf`]: DWARF line information for native x86-64 executables, so that
+//!   gdb shows the lines of the `.ry-ir` file: a writer of `.debug_line`,
+//!   `.debug_info`, `.debug_abbrev`, `.debug_str` and `.debug_line_str`, and
+//!   [`native::executable`], which compiles a module and adds them.
+//!
+//! [`lines`] finds the line of every instruction in the text, which the parser
+//! of the IR does not keep.
+
+pub mod dwarf;
+pub mod elf;
+pub mod engine;
+pub mod lines;
+pub mod native;
+pub mod session;
+
+pub use lines::LineMap;
+pub use session::Debugger;
+
+use ryvex_ir::Module;
+use std::io::{self, BufRead, Write};
+
+/// Runs the debugger on a terminal: reads commands from `input` until `quit`
+/// or the end of the input, and writes what they print to `output`.
+///
+/// `source` is the text `module` was read from; it gives the lines.
+pub fn repl(module: &Module, source: &str, input: impl BufRead, mut output: impl Write) -> io::Result<()> {
+    let mut d = Debugger::new(module, source);
+    let insts: usize = module.functions.iter().map(|f| f.size()).sum();
+    writeln!(
+        output,
+        "RYVEX debugger: {} functions, {insts} instructions. \"help\" lists the commands.",
+        module.functions.len()
+    )?;
+    if let Some(why) = &d.mismatch {
+        writeln!(output, "(the text does not match the module: {why}; some functions have no lines)")?;
+    }
+    let mut lines = input.lines();
+    loop {
+        write!(output, "(ryvex) ")?;
+        output.flush()?;
+        let Some(line) = lines.next() else {
+            writeln!(output)?;
+            break;
+        };
+        let out = d.command(&line?);
+        output.write_all(out.as_bytes())?;
+        if d.quit_requested() {
+            break;
+        }
+    }
+    output.flush()
+}
