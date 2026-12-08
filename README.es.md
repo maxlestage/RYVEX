@@ -27,6 +27,8 @@ dependencia externa. El sitio está escrito en
 | `ryvex-rv64` | backend RISC-V 64 (LP64D) |
 | `ryvex-wasm` | backend WebAssembly (wasm32, multivalor) |
 | `ryvex-jit` | compila en memoria y ejecuta enseguida |
+| `ryvex-sdk` | el punto de entrada estable a todo lo anterior, y plugins de pasadas de optimización cargados en tiempo de ejecución |
+| `ryvex-plugin-example` | un plugin de ejemplo (reducción de fuerza por potencias de dos) |
 | `ryvex-cache` | targets y cachés que se autodestruyen |
 | `ryvex-cli` | el comando `ryvex` |
 
@@ -49,7 +51,7 @@ que se autodestruye al final, y las descargas de Cargo se eliminan después.
 | 2. Primer compilador: x86-64, ejecutables nativos | hecha |
 | 3. Optimizador | hecha |
 | 4. Multiplataforma: ARM64, RISC-V, WebAssembly | hecha |
-| 5. Ecosistema: JIT, enlazador, servidor de lenguaje (hechos); SDK, plugins, depurador | en curso |
+| 5. Ecosistema: JIT, enlazador, servidor de lenguaje, SDK, plugins (hechos); depurador | en curso |
 | 6. Alternativa a LLVM: backend de rustc, benchmarks, distribución | en curso |
 
 ## El sitio

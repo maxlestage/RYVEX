@@ -26,6 +26,8 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | `ryvex-rv64` | backend RISC-V 64 (LP64D) |
 | `ryvex-wasm` | backend WebAssembly (wasm32, multi-valeurs) |
 | `ryvex-jit` | compile en mémoire et exécute aussitôt |
+| `ryvex-sdk` | le point d'entrée stable vers tout ce qui précède, et des plugins de passes d'optimisation chargés à l'exécution |
+| `ryvex-plugin-example` | un exemple de plugin (réduction de force par les puissances de deux) |
 | `ryvex-cache` | des targets et des caches qui s'autodétruisent |
 | `ryvex-cli` | la commande `ryvex` |
 
@@ -49,7 +51,7 @@ ensuite.
 | 2. Premier compilateur : x86-64, exécutables natifs | faite |
 | 3. Optimiseur | faite |
 | 4. Multi-plateforme : ARM64, RISC-V, WebAssembly | faite |
-| 5. Écosystème : JIT, éditeur de liens, serveur de langage (faits) ; SDK, plugins, débogueur | en cours |
+| 5. Écosystème : JIT, éditeur de liens, serveur de langage, SDK, plugins (faits) ; débogueur | en cours |
 | 6. Alternative à LLVM : backend rustc, benchmarks, distribution | en cours |
 
 ## Le site

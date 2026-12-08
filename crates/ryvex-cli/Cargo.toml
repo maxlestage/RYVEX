@@ -21,6 +21,7 @@ ryvex-a64 = { path = "../ryvex-a64" }
 ryvex-opt = { path = "../ryvex-opt" }
 ryvex-rv64 = { path = "../ryvex-rv64" }
 ryvex-wasm = { path = "../ryvex-wasm" }
+ryvex-sdk = { path = "../ryvex-sdk" }
 ryvex-cache = { path = "../ryvex-cache" }
 
 [lints]

@@ -26,6 +26,8 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-rv64` | RISC-V 64 backend (LP64D) |
 | `ryvex-wasm` | WebAssembly backend (wasm32, multi-value) |
 | `ryvex-jit` | compiles in memory and runs at once |
+| `ryvex-sdk` | the stable entry point to all of the above, and plugins of optimization passes loaded at run time |
+| `ryvex-plugin-example` | an example plugin (strength reduction by powers of two) |
 | `ryvex-cache` | targets and caches that destroy themselves |
 | `ryvex-cli` | the `ryvex` command |
 
@@ -48,7 +50,7 @@ destroys itself at the end, and Cargo's downloads are removed afterwards.
 | 2. First compiler: x86-64, native executables | done |
 | 3. Optimizer | done |
 | 4. Multi-platform: ARM64, RISC-V, WebAssembly | done |
-| 5. Ecosystem: JIT, linker, language server (done); SDK, plugins, debugger | in progress |
+| 5. Ecosystem: JIT, linker, language server, SDK, plugins (done); debugger | in progress |
 | 6. LLVM alternative: rustc backend, benchmarks, distribution | in progress |
 
 ## The site

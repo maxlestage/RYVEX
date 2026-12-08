@@ -11,6 +11,8 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
   ryvex ir print FILE            print the module as RYVEX reads it
   ryvex ir opt FILE [-O1|-O2]    print the module optimized (-O2 by default)
                [--pass NAME]...  or run only these passes, in this order
+               [--plugin LIB]... load passes from a plugin (.so built with the RYVEX SDK);
+                                 without --pass, they run after the optimizer
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
                [--trace]         print each instruction executed and its value
   ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
@@ -85,26 +87,27 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         }
         "opt" => {
             let level = take_level(&mut args, ryvex_opt::Level::O2);
-            let mut passes = vec![];
+            let mut passes: Vec<String> = vec![];
+            let mut plugins: Vec<String> = vec![];
             while !args.is_empty() {
                 match args.remove(0).as_str() {
                     "--pass" if !args.is_empty() => passes.push(args.remove(0)),
+                    "--plugin" if !args.is_empty() => plugins.push(args.remove(0)),
                     a => return Err(format!("unknown option {a}")),
                 }
             }
+            let mut registry = ryvex_sdk::plugin::Registry::with_builtins();
+            for p in &plugins {
+                let info = registry.load_plugin(p).map_err(|e| e.to_string())?;
+                eprintln!("     ryvex loaded plugin {} {} ({})", info.name, info.version, info.passes.join(", "));
+            }
             let mut m = read(&file)?;
             if passes.is_empty() {
+                // The optimizer, then every pass of the plugins.
                 ryvex_opt::optimize(&mut m, level);
+                passes = registry.plugins().iter().flat_map(|p| p.passes.clone()).collect();
             }
-            for name in &passes {
-                let &(_, pass) = ryvex_opt::FUNCTION_PASSES.iter().find(|p| p.0 == name).ok_or_else(|| {
-                    let names: Vec<&str> = ryvex_opt::FUNCTION_PASSES.iter().map(|p| p.0).collect();
-                    format!("unknown pass {name} (passes: {})", names.join(", "))
-                })?;
-                for f in &mut m.functions {
-                    pass(f);
-                }
-            }
+            registry.run_pipeline(&passes, &mut m).map_err(|e| e.to_string())?;
             ryvex_ir::verify::module(&m).map_err(|e| format!("after the optimizer: {e}"))?;
             print!("{m}");
             Ok(ExitCode::SUCCESS)
