@@ -15,6 +15,8 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
                                  without --pass, they run after the optimizer
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
                [--trace]         print each instruction executed and its value
+  ryvex ir debug FILE            debug in the reference interpreter (breakpoints, step,
+                                 print, backtrace, memory; `help` lists the commands)
   ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
   ryvex ir build FILE [OPTIONS]  compile to a static executable (or an object)
   ryvex ir bench FILE [--runs N] time the interpreter, the JIT and the native executable
@@ -27,6 +29,7 @@ Options of build:
   --target ARCH    x86_64 (default on this host), aarch64, riscv64, wasm32
   -o PATH          output file (default: the file name without extension)
   --object         write a relocatable ELF object for a system linker
+  -g               DWARF line information for gdb (x86-64 executables, implies -O0)
 ";
 
 fn read(path: &str) -> Result<ryvex_ir::Module, String> {
@@ -168,6 +171,16 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             let code = main();
             Ok(ExitCode::from(if f.ret.is_some() { code as u8 } else { 0 }))
         }
+        "debug" => {
+            if let Some(a) = args.first() {
+                return Err(format!("unknown option {a}"));
+            }
+            let text = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
+            let m = read(&file)?;
+            ryvex_debug::repl(&m, &text, std::io::stdin().lock(), std::io::stdout().lock())
+                .map_err(|e| e.to_string())?;
+            Ok(ExitCode::SUCCESS)
+        }
         "build" => build(&file, args),
         "bench" => bench(&file, args),
         other => Err(format!("unknown command \"ryvex ir {other}\" (ryvex ir help lists them)")),
@@ -175,7 +188,13 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
 }
 
 fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
-    let level = take_level(&mut args, ryvex_opt::Level::O2);
+    let mut level = take_level(&mut args, ryvex_opt::Level::O2);
+    let debug = args.iter().any(|a| a == "-g");
+    args.retain(|a| a != "-g");
+    if debug {
+        // The lines of the text are those of the module as written.
+        level = ryvex_opt::Level::O0;
+    }
     let mut arch = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
     let mut out: Option<PathBuf> = None;
     let mut object = false;
@@ -199,7 +218,18 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         _ => "",
     };
     let out = out.unwrap_or_else(|| PathBuf::from(format!("{stem}{ext}")));
-    let bytes = crate::targets::compile(&m, arch, object).map_err(|e| e.0)?;
+    let bytes = if debug {
+        if arch != ryvex_codegen::Arch::X86_64 || object {
+            return Err("-g is for x86-64 executables".into());
+        }
+        let path = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
+        let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
+        ryvex_debug::native::executable(&m, &text, &name, &dir)?
+    } else {
+        crate::targets::compile(&m, arch, object).map_err(|e| e.0)?
+    };
     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     if !object && arch != ryvex_codegen::Arch::Wasm32 {
         use std::os::unix::fs::PermissionsExt;
