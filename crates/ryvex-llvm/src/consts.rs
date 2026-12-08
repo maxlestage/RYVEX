@@ -12,6 +12,9 @@ pub enum CVal {
     Int(i128),
     /// The address of a symbol plus an offset.
     Addr(String, i64),
+    /// The distance between two addresses, the first minus the second:
+    /// what a relative pointer holds.
+    Diff((String, i64), (String, i64)),
 }
 
 /// The RYVEX name of an LLVM global: `\01` (do not mangle) dropped, numbered
@@ -99,7 +102,7 @@ fn eval_depth(lay: &Layout, aliases: &Aliases, ty: &Ty, c: &Const, depth: u32) -
                 match ev(&base.0, &base.1)? {
                     Some(CVal::Addr(s, o)) => Some(CVal::Addr(s, o.wrapping_add(off))),
                     Some(CVal::Int(i)) => Some(CVal::Int(i.wrapping_add(off as i128))),
-                    None => None,
+                    Some(CVal::Diff(..)) | None => None,
                 }
             }
             ConstExpr::Cast { op, value, to } => {
@@ -123,6 +126,8 @@ fn eval_depth(lay: &Layout, aliases: &Aliases, ty: &Ty, c: &Const, depth: u32) -
                         Some(CVal::Int(truncate(zero_ext(i, from_bits), to_bits)))
                     }
                     ("sext", Some(CVal::Int(i))) => Some(CVal::Int(truncate(sign_ext(i, from_bits), to_bits))),
+                    // A distance cut to 32 bits: the linker checks that it fits.
+                    ("trunc", Some(CVal::Diff(a, b))) if to_bits >= 32 => Some(CVal::Diff(a, b)),
                     _ => None,
                 }
             }
@@ -152,6 +157,18 @@ fn eval_depth(lay: &Layout, aliases: &Aliases, ty: &Ty, c: &Const, depth: u32) -
                     (Some(CVal::Addr(s, o)), Some(CVal::Int(y))) if op == "sub" => Some(CVal::Addr(s, o - y as i64)),
                     (Some(CVal::Addr(s1, o1)), Some(CVal::Addr(s2, o2))) if op == "sub" && s1 == s2 => {
                         Some(CVal::Int((o1 - o2) as i128))
+                    }
+                    (Some(CVal::Addr(s1, o1)), Some(CVal::Addr(s2, o2))) if op == "sub" => {
+                        Some(CVal::Diff((s1, o1), (s2, o2)))
+                    }
+                    (Some(CVal::Diff((s, o), b)), Some(CVal::Int(y))) if op == "add" => {
+                        Some(CVal::Diff((s, o.wrapping_add(y as i64)), b))
+                    }
+                    (Some(CVal::Int(x)), Some(CVal::Diff((s, o), b))) if op == "add" => {
+                        Some(CVal::Diff((s, o.wrapping_add(x as i64)), b))
+                    }
+                    (Some(CVal::Diff((s, o), b)), Some(CVal::Int(y))) if op == "sub" => {
+                        Some(CVal::Diff((s, o.wrapping_sub(y as i64)), b))
                     }
                     _ => None,
                 }
@@ -185,7 +202,7 @@ pub fn data(lay: &Layout, aliases: &Aliases, g: &Global, init: &Const) -> Result
     let size = lay.size(&g.ty)? as usize;
     let mut bytes = vec![0u8; size.max(1)];
     let mut relocs = vec![];
-    write(lay, aliases, &g.ty, init, &mut bytes, 0, &mut relocs)
+    write(lay, aliases, &symbol(&g.name), &g.ty, init, &mut bytes, 0, &mut relocs)
         .map_err(|e| Error::new(g.line, format!("@{}: {}", g.name, e.message)))?;
     let align = g.align.unwrap_or(1).max(lay.align(&g.ty)?).clamp(1, 4096) as u32;
     Ok(Data {
@@ -194,14 +211,19 @@ pub fn data(lay: &Layout, aliases: &Aliases, g: &Global, init: &Const) -> Result
         writable: !g.constant,
         align,
         bytes,
+        zeros: 0,
+        section: None,
         relocs,
     })
 }
 
-/// Writes constant `c` of type `ty` at `at` in `bytes`.
+/// Writes constant `c` of type `ty` at `at` in `bytes`, the bytes of the
+/// object named `own`.
+#[allow(clippy::too_many_arguments)]
 pub fn write(
     lay: &Layout,
     aliases: &Aliases,
+    own: &str,
     ty: &Ty,
     c: &Const,
     bytes: &mut [u8],
@@ -220,13 +242,13 @@ pub fn write(
                 Ty::Struct(fields, packed) => {
                     let (offsets, _) = lay.offsets(fields, *packed)?;
                     for ((t, c), o) in items.iter().zip(offsets) {
-                        write(lay, aliases, t, c, bytes, at + o as usize, relocs)?;
+                        write(lay, aliases, own, t, c, bytes, at + o as usize, relocs)?;
                     }
                 }
                 Ty::Array(_, e) | Ty::Vector(_, e) => {
                     let size = lay.size(e)? as usize;
                     for (i, (t, c)) in items.iter().enumerate() {
-                        write(lay, aliases, t, c, bytes, at + i * size, relocs)?;
+                        write(lay, aliases, own, t, c, bytes, at + i * size, relocs)?;
                     }
                 }
                 t => return Err(Error::new(0, format!("an aggregate constant of type {}", show(t)))),
@@ -237,7 +259,7 @@ pub fn write(
             if let Ty::Vector(n, e) = rty {
                 let size = lay.size(e)? as usize;
                 for i in 0..*n as usize {
-                    write(lay, aliases, &item.0, &item.1, bytes, at + i * size, relocs)?;
+                    write(lay, aliases, own, &item.0, &item.1, bytes, at + i * size, relocs)?;
                 }
                 return Ok(());
             }
@@ -270,7 +292,23 @@ pub fn write(
                     format!("the address of @{symbol} in {} bytes: only 8-byte addresses are relocated", size),
                 ));
             }
-            relocs.push(Reloc { offset: at as u32, symbol, addend });
+            relocs.push(Reloc { offset: at as u32, symbol, addend, form: ryvex_ir::RelocForm::Abs64 });
+            Ok(())
+        }
+        // A relative pointer: the distance from a place of this object, which
+        // the relocation counts from the field itself.
+        Some(CVal::Diff((symbol, addend), (base, from))) => {
+            if size != 4 || base != own {
+                return Err(Error::new(
+                    0,
+                    format!(
+                        "the distance from @{base} to @{symbol} in {size} bytes of @{own}: only 4-byte distances \
+                         from the object itself are relocated"
+                    ),
+                ));
+            }
+            let addend = addend.wrapping_add(at as i64).wrapping_sub(from);
+            relocs.push(Reloc { offset: at as u32, symbol, addend, form: ryvex_ir::RelocForm::Rel32 });
             Ok(())
         }
         None => Err(Error::new(0, format!("unsupported constant in an initializer: {c:?}"))),

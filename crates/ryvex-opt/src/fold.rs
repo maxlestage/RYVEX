@@ -37,6 +37,7 @@ pub(crate) fn eval(f: &Function, inst: &Inst, ty: Option<Type>, get: impl Fn(Val
         Inst::Unary(UnOp::Neg, a) => get(*a)?.wrapping_neg(),
         Inst::Unary(UnOp::Not, a) => !get(*a)?,
         Inst::Unary(UnOp::FNeg, a) => crate::util::bits_of_float(t, -float_of(t, get(*a)?)),
+        Inst::Unary(UnOp::FSqrt, a) => crate::util::bits_of_float(t, ryvex_ir::interp::sqrt(t, float_of(t, get(*a)?))),
         Inst::Icmp(c, a, b) => c.eval(f.ty(*a)?, get(*a)?, get(*b)?) as u64,
         Inst::Fcmp(c, a, b) => {
             let at = f.ty(*a)?;

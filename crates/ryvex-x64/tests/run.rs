@@ -71,6 +71,24 @@ fn ir_sample() {
     check("sample", include_str!("../../ryvex-ir/tests/sample.ry-ir"));
 }
 
+/// Zeros that no file holds, relative addresses in data, square roots and
+/// the requests to the system besides `write` and `exit`.
+#[test]
+fn reserved_zeros_relative_addresses_and_the_system() {
+    let text = include_str!("../../ryvex-ir/tests/system.ry-ir");
+    let m = parse::module(text).unwrap();
+    let exe = ryvex_x64::compile_executable(&m).unwrap();
+    assert!(exe.len() < 64 << 10, "65 MiB of zeros are in a file of {} bytes", exe.len());
+    check("system", text);
+}
+
+/// The Swift convention: the context in r13, the error in r12 both ways,
+/// four result registers of each class, `sret` in rax.
+#[test]
+fn swift_convention() {
+    check("swift", include_str!("../../ryvex-ir/tests/swift.ry-ir"));
+}
+
 #[test]
 fn arithmetic() {
     check("arith", include_str!("arith.ry-ir"));

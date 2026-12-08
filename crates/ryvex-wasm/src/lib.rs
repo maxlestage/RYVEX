@@ -90,16 +90,24 @@ pub fn layout(m: &Module) -> Result<Layout> {
     for (i, f) in m.functions.iter().enumerate() {
         symbols.insert(f.name.clone(), i as u32 + 1);
     }
+    // The image holds the bytes up to the last object that has some: the
+    // zeros after them ([`ryvex_ir::Data::zeros`]) are the memory as it is.
     let mut image: Vec<u8> = vec![];
+    let mut end = 0u64;
     let mut at = vec![];
     for d in &m.data {
-        let align = d.align.max(1) as usize;
-        let off = (DATA_BASE as usize + image.len()).next_multiple_of(align) - DATA_BASE as usize;
-        image.resize(off, 0);
-        at.push(off);
+        let align = d.align.max(1) as u64;
+        let off = (DATA_BASE as u64 + end).next_multiple_of(align) - DATA_BASE as u64;
+        end = off + d.size() + 1;
+        if DATA_BASE as u64 + end > u32::MAX as u64 {
+            return Err(Error("the data do not fit in the 4 GiB of wasm32 memory".into()));
+        }
+        at.push(off as usize);
         symbols.insert(d.name.clone(), DATA_BASE + off as u32);
-        image.extend_from_slice(&d.bytes);
-        image.push(0);
+        if !d.bytes.is_empty() {
+            image.resize(off as usize, 0);
+            image.extend_from_slice(&d.bytes);
+        }
     }
     for (d, &off) in m.data.iter().zip(&at) {
         for r in &d.relocs {
@@ -107,14 +115,18 @@ pub fn layout(m: &Module) -> Result<Layout> {
                 return Err(Error(format!("@{}: @{} is not defined", d.name, r.symbol)));
             };
             let p = off + r.offset as usize;
-            if p + 8 > off + d.bytes.len() {
+            let size = r.form.bytes() as usize;
+            if p + size > off + d.bytes.len() {
                 return Err(Error(format!("@{}: an address at {} runs past its end", d.name, r.offset)));
             }
-            let value = (target as u64).wrapping_add(r.addend as u64);
-            image[p..p + 8].copy_from_slice(&value.to_le_bytes());
+            let mut value = (target as u64).wrapping_add(r.addend as u64);
+            if r.form == ryvex_ir::RelocForm::Rel32 {
+                value = value.wrapping_sub(DATA_BASE as u64 + p as u64);
+            }
+            image[p..p + size].copy_from_slice(&value.to_le_bytes()[..size]);
         }
     }
-    let stack_bottom = (DATA_BASE as u64 + image.len() as u64).next_multiple_of(16);
+    let stack_bottom = (DATA_BASE as u64 + end).next_multiple_of(16);
     let stack_top = stack_bottom + STACK_SIZE as u64;
     let heap_base = stack_top;
     let pages = (heap_base + HEAP_SIZE as u64).div_ceil(PAGE);
@@ -216,6 +228,18 @@ fn scan(m: &Module, symbols: &HashMap<String, u32>) -> Result<Vec<Import>> {
                     FuncType { params: vec![ValType::I32], results: vec![] },
                     &f.name,
                 )?,
+                Inst::Sys(op, _) => {
+                    return Err(Error(format!(
+                        "@{}: {v}: sys {op} has no host function in WebAssembly (only write and exit)",
+                        f.name
+                    )));
+                }
+                Inst::SwiftCall(..) => {
+                    return Err(Error(format!(
+                        "@{}: {v}: the Swift convention is compiled for x86-64 only, not for WebAssembly",
+                        f.name
+                    )));
+                }
                 Inst::Addr(s) if !symbols.contains_key(s) => {
                     return Err(Error(format!("@{}: {v} takes the address of @{s}, which is not defined", f.name)));
                 }

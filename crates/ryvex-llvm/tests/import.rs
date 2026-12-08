@@ -203,6 +203,126 @@ attributes #0 = { nounwind }
     assert_eq!(code, 9);
 }
 
+/// Relative pointers in data (the distance from a field of the object to a
+/// symbol, in 32 bits), pointers written as integers, integers wider than
+/// 128 bits read and written, and `alloca`s of a size known only when the
+/// program runs, freed by `llvm.stackrestore` and at the return.
+#[test]
+fn relative_pointers_wide_integers_and_dynamic_allocas() {
+    let text = r#"
+target triple = "x86_64-unknown-linux-gnu"
+
+@target = constant [4 x i8] c"\01\02\03\04"
+@table = constant { i32, i32, i8 } {
+  i32 trunc (i64 sub (i64 ptrtoint (ptr @target to i64), i64 ptrtoint (ptr @table to i64)) to i32),
+  i32 add (i32 trunc (i64 sub (i64 ptrtoint (ptr getelementptr inbounds ([4 x i8], ptr @target, i64 0, i64 3) to i64), i64 ptrtoint (ptr getelementptr inbounds ({ i32, i32, i8 }, ptr @table, i32 0, i32 1) to i64)) to i32), i32 1),
+  i8 7 }
+
+declare ptr @llvm.stacksave.p0()
+declare void @llvm.stackrestore.p0(ptr)
+
+define i64 @follow(ptr %field) noinline {
+  %d = load i32, ptr %field
+  %wide = sext i32 %d to i64
+  %at = ptrtoint ptr %field to i64
+  %sum = add i64 %at, %wide
+  ret i64 %sum
+}
+
+define i64 @sum_to(i64 %n) noinline {
+entry:
+  %cells = alloca i64, i64 %n, align 16
+  br label %fill
+fill:
+  %i = phi i64 [ 0, %entry ], [ %next, %fill ]
+  %cell = getelementptr i64, ptr %cells, i64 %i
+  store i64 %i, ptr %cell
+  %next = add i64 %i, 1
+  %more = icmp ult i64 %next, %n
+  br i1 %more, label %fill, label %add
+add:
+  %j = phi i64 [ 0, %fill ], [ %nextj, %add ]
+  %acc = phi i64 [ 0, %fill ], [ %total, %add ]
+  %cellj = getelementptr i64, ptr %cells, i64 %j
+  %x = load i64, ptr %cellj
+  %total = add i64 %acc, %x
+  %nextj = add i64 %j, 1
+  %morej = icmp ult i64 %nextj, %n
+  br i1 %morej, label %add, label %done
+done:
+  %aligned = ptrtoint ptr %cells to i64
+  %low = and i64 %aligned, 15
+  %result = add i64 %total, %low
+  ret i64 %result
+}
+
+define i32 @main() {
+entry:
+  %a = call i64 @follow(ptr @table)
+  %pa = inttoptr i64 %a to ptr
+  %first = load i8, ptr %pa
+  %b = call i64 @follow(ptr getelementptr inbounds ({ i32, i32, i8 }, ptr @table, i32 0, i32 1))
+  %b1 = sub i64 %b, 1
+  %pb = inttoptr i64 %b1 to ptr
+  %last = load i8, ptr %pb
+  %f = zext i8 %first to i64
+  %l = zext i8 %last to i64
+  ; 1 + 4 * 10
+  %l10 = mul i64 %l, 10
+  %rel = add i64 %f, %l10
+  br label %loop
+loop:
+  %n = phi i64 [ 1, %entry ], [ %n1, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %acc1, %loop ]
+  %saved = call ptr @llvm.stacksave.p0()
+  %scratch = alloca i8, i64 %n, align 1
+  store i8 3, ptr %scratch
+  %three = load i8, ptr %scratch
+  %t = zext i8 %three to i64
+  %s = call i64 @sum_to(i64 %n)
+  %acc0 = add i64 %acc, %s
+  %acc1 = add i64 %acc0, %t
+  call void @llvm.stackrestore.p0(ptr %saved)
+  %n1 = add i64 %n, 1
+  %again = icmp ule i64 %n1, 10
+  br i1 %again, label %loop, label %out
+out:
+  ; the sums of 0..n-1 for n = 1..10 are 165, plus 30
+  %wide = alloca i136, align 8
+  %w = zext i64 %acc1 to i136
+  store i136 %w, ptr %wide, align 8
+  %top = getelementptr i8, ptr %wide, i64 16
+  %zero = load i8, ptr %top
+  %back = load i136, ptr %wide, align 8
+  %narrow = trunc i136 %back to i32
+  %z = zext i8 %zero to i32
+  %tagged = ptrtoint ptr inttoptr (i64 -1369094143301881233 to ptr) to i64
+  %high = lshr i64 %tagged, 56
+  %h = trunc i64 %high to i32
+  %r = trunc i64 %rel to i32
+  %x1 = add i32 %narrow, %z
+  %x2 = add i32 %x1, %r
+  %x3 = sub i32 %x2, %h
+  ret i32 %x3
+}
+"#;
+    // 195 + 41 - 0xed
+    assert_eq!(run(text).1, 195 + 41 - 0xed);
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
+    let table = m.data_object("table").unwrap();
+    let relocs: Vec<(u32, &str, i64, ryvex_ir::RelocForm)> =
+        table.relocs.iter().map(|r| (r.offset, r.symbol.as_str(), r.addend, r.form)).collect();
+    use ryvex_ir::RelocForm::Rel32;
+    assert_eq!(relocs, [(0, "target", 0, Rel32), (4, "target", 4, Rel32)]);
+    assert_eq!(table.bytes.len(), 12);
+    // A distance that is not counted from the object itself has no relocation.
+    let e = error(
+        "@a = constant i8 1\n@b = constant i8 2\n\
+         @c = constant i32 trunc (i64 sub (i64 ptrtoint (ptr @a to i64), i64 ptrtoint (ptr @b to i64)) to i32)\n",
+    );
+    assert!(e.message.contains("only 4-byte distances from the object itself"), "{e}");
+}
+
 #[test]
 fn errors_carry_line_numbers() {
     let e = error("define i32 @main() {\n  %x = add i32 1, 2\n  %y = frobnicate i32 %x\n  ret i32 %y\n}\n");

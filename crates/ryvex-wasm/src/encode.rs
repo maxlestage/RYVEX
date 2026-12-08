@@ -154,9 +154,11 @@ pub mod op {
     pub const I32_SHR_S: u8 = 0x75;
 
     pub const F32_NEG: u8 = 0x8c;
+    pub const F32_SQRT: u8 = 0x91;
     /// `f32.add`; then sub, mul, div.
     pub const F32_ADD: u8 = 0x92;
     pub const F64_NEG: u8 = 0x9a;
+    pub const F64_SQRT: u8 = 0x9f;
     /// `f64.add`; then sub, mul, div.
     pub const F64_ADD: u8 = 0xa0;
 

@@ -35,6 +35,8 @@ pub fn generate(unit: &Unit, arch: Arch) -> Result<Module> {
             writable: false,
             align: s.elem,
             bytes: s.bytes.clone(),
+            zeros: 0,
+            section: None,
             relocs: vec![],
         });
     }
@@ -96,7 +98,12 @@ fn global_data(g: &GlobalVar, types: &Types) -> Result<Data> {
                                 return err(e.loc, "an address in an object smaller than a pointer");
                             }
                             bytes[off..off + 8].fill(0);
-                            relocs.push(Reloc { offset: off as u32, symbol: sym.to_string(), addend });
+                            relocs.push(Reloc {
+                                offset: off as u32,
+                                symbol: sym.to_string(),
+                                addend,
+                                form: ryvex_ir::RelocForm::Abs64,
+                            });
                         }
                     }
                 }
@@ -112,6 +119,8 @@ fn global_data(g: &GlobalVar, types: &Types) -> Result<Data> {
         writable: !g.readonly,
         align: types.align(&g.ty).max(g.align).max(1) as u32,
         bytes,
+        zeros: 0,
+        section: None,
         relocs,
     })
 }
@@ -969,6 +978,8 @@ impl<'a> FnGen<'a> {
                             writable: false,
                             align: 8,
                             bytes: b.clone(),
+                            zeros: 0,
+                            section: None,
                             relocs: vec![],
                         });
                         let src = self.addr_of_symbol(&name);

@@ -71,7 +71,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod ir {
     pub use ryvex_ir::{
         BinOp, Block, BlockData, Builder, CastOp, Data, Error, FCond, Function, ICond, Inst, InstData, Linkage, Module,
-        Reloc, Result, SysOp, Term, Type, UnOp, Value,
+        Reloc, RelocForm, Result, SysOp, Term, Type, UnOp, Value,
     };
     pub use ryvex_ir::{analysis, builder, interp, parse, print, verify};
 }

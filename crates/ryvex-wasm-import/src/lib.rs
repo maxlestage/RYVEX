@@ -22,14 +22,17 @@
 //!   `MIN / -1`; conversions from floats trap on NaN and out of range ones;
 //!   the saturating ones are the IR casts (which saturate, NaN giving 0).
 //!   `clz`, `ctz`, `popcnt`, rotations, `abs`, `neg`, `copysign`, `min`,
-//!   `max`, `ceil`, `floor`, `trunc`, `nearest` and `sqrt` are expanded into
-//!   integer and float operations of the IR (`sqrt` is a correctly rounded
-//!   helper function). `f32` and `f64` constants keep their exact bits, NaN
-//!   payloads included.
+//!   `max`, `ceil`, `floor`, `trunc` and `nearest` are expanded into integer
+//!   and float operations of the IR; `sqrt` is its `fsqrt`. `f32` and `f64`
+//!   constants keep their exact bits, NaN payloads included.
 //! - Linear memory: one writable data object, `__wasm_memory`, holds the
 //!   initial pages, the active data segments already written in it, and the
-//!   room for `memory.grow` ([`Options::memory_growth_pages`]); growing past
-//!   it gives -1, as a host without memory does. Each load and store checks
+//!   room for `memory.grow` ([`Options::memory_growth_pages`]) as zeros after
+//!   its bytes ([`ryvex_ir::Data::zeros`]): a reservation of the 4 GiB of
+//!   wasm32 costs nothing in an executable. Growing past it gives -1, as a
+//!   host without memory does. With [`Options::memory_image`], those bytes are
+//!   in a read-only object the native `main` copies first, and the memory is
+//!   zeros only: no object file holds it either. Each load and store checks
 //!   `address + offset + size <= current size` and traps otherwise, unless
 //!   [`Options::bounds_checks`] is off.
 //! - Globals: an immutable global becomes its constant; a mutable one is an
@@ -47,8 +50,11 @@
 //!   returns its result; the exports named `main` and `_start` are then
 //!   renamed `__wasm_export_main` and `__wasm_export__start`.
 //! - Imports: see [`ImportPolicy`] and the `runtime` module: WASI preview 1
-//!   (a subset), RYVEX's own host functions `env.write` and `env.exit` (what
-//!   the RYVEX WebAssembly backend imports), or external symbols.
+//!   without a file system (with [`Options::system`], the arguments, the
+//!   environment, the input and the clocks of the process: what the
+//!   runtime of Go needs with `GOOS=wasip1`), RYVEX's own host functions
+//!   `env.write` and `env.exit` (what the RYVEX WebAssembly backend
+//!   imports), or external symbols.
 //!
 //! What is not supported gives an error that names it: SIMD, threads,
 //! exceptions, tail calls, multiple memories, 64-bit memories, GC types,
@@ -121,8 +127,11 @@ pub struct Options {
     /// does. Without, an access out of the memory is undefined.
     pub bounds_checks: bool,
     /// Pages reserved after the initial ones for `memory.grow`, when the
-    /// module uses it (bounded by the maximum the module declares). The
-    /// reservation is part of the executable.
+    /// module uses it (bounded by the maximum the module declares, or by
+    /// the 65536 pages of wasm32). The reservation is zeros after the bytes
+    /// of the memory: an executable RYVEX links does not hold them (the
+    /// system gives the pages as the program writes in them), an object
+    /// file does, and the interpreter and the JIT ask the system for them.
     pub memory_growth_pages: u32,
     /// Elements reserved after the initial ones for `table.grow`, when the
     /// module uses it (bounded by the declared maximum).
@@ -134,8 +143,24 @@ pub struct Options {
     /// exit`.
     pub host_env: bool,
     /// The seed of the bytes WASI `random_get` gives (a deterministic
-    /// sequence).
+    /// sequence), without [`Options::system`].
     pub random_seed: u64,
+    /// The WASI functions reach the process the program runs in: its
+    /// arguments and environment (the native `main` is then `main(i32 argc,
+    /// ptr argv)`, the environment following `argv` as on Linux), the
+    /// clocks, the random bytes of the system, its standard input, and
+    /// `poll_oneoff` sleeps. Without it a program is reproducible: no
+    /// arguments, no environment, an empty input, clocks at 0, the seeded
+    /// random bytes; `main` takes nothing, so the interpreter runs it.
+    pub system: bool,
+    /// The first bytes of the memory (its data segments) are kept in a
+    /// read-only object, `__wasm_memory_image`, which the native `main`
+    /// copies into the memory when the program starts; the memory is then
+    /// made of zeros only. For the object files that cannot hold an object
+    /// whose zeros are out of the file after its bytes (those of macOS and
+    /// Windows), where a large reservation would be written out. Only with
+    /// a native `main`: a module without an entry keeps its bytes in place.
+    pub memory_image: bool,
 }
 
 impl Default for Options {
@@ -148,6 +173,8 @@ impl Default for Options {
             imports: ImportPolicy::Error,
             host_env: true,
             random_seed: 0x5eed,
+            system: false,
+            memory_image: false,
         }
     }
 }

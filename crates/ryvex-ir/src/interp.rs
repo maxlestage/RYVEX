@@ -65,6 +65,12 @@ fn fail<T>(msg: impl Into<String>) -> Run<T> {
     Err(Stop::Error(Error::new(msg)))
 }
 
+/// The square root of a float of type `ty`, as `fsqrt` gives it: correctly
+/// rounded at the precision of the type.
+pub fn sqrt(ty: Type, x: f64) -> f64 {
+    if ty == Type::F32 { (x as f32).sqrt() as f64 } else { x.sqrt() }
+}
+
 /// Runs `entry` with integer arguments, with a budget of `fuel` instructions.
 pub fn run(module: &Module, entry: &str, args: &[u64], fuel: u64) -> Result<Outcome> {
     let mut it = Interpreter::new(module)?;
@@ -74,14 +80,20 @@ pub fn run(module: &Module, entry: &str, args: &[u64], fuel: u64) -> Result<Outc
 
 impl<'m> Interpreter<'m> {
     pub fn new(module: &'m Module) -> Result<Interpreter<'m>> {
-        let mut mem = vec![0u8; DATA_BASE as usize];
+        // The addresses first, then one allocation of zeros: the pages of a
+        // large reservation ([`Data::zeros`]) are not touched until used.
+        let mut at = DATA_BASE;
         let mut symbols = HashMap::new();
         for d in &module.data {
-            let align = d.align.max(1) as usize;
-            mem.resize(mem.len().next_multiple_of(align), 0);
-            symbols.insert(d.name.as_str(), mem.len() as u64);
-            mem.extend_from_slice(&d.bytes);
-            mem.push(0); // keeps two objects apart
+            at = at.next_multiple_of(d.align.max(1) as u64);
+            symbols.insert(d.name.as_str(), at);
+            at += d.size() + 1; // one byte keeps two objects apart
+        }
+        let stack_base = at.next_multiple_of(4096) + 4096;
+        let mut mem = vec![0u8; (stack_base + STACK_SIZE) as usize];
+        for d in &module.data {
+            let base = symbols[d.name.as_str()] as usize;
+            mem[base..base + d.bytes.len()].copy_from_slice(&d.bytes);
         }
         let mut funcs_by_addr = HashMap::new();
         for (i, f) in module.functions.iter().enumerate() {
@@ -95,12 +107,17 @@ impl<'m> Interpreter<'m> {
                 let Some(&target) = symbols.get(r.symbol.as_str()) else {
                     return Err(Error::new(format!("@{}: @{} is not defined", d.name, r.symbol)));
                 };
-                let at = (base + r.offset as u64) as usize;
-                mem[at..at + 8].copy_from_slice(&target.wrapping_add(r.addend as u64).to_le_bytes());
+                let place = base + r.offset as u64;
+                let value = target.wrapping_add(r.addend as u64);
+                let at = place as usize;
+                match r.form {
+                    RelocForm::Abs64 => mem[at..at + 8].copy_from_slice(&value.to_le_bytes()),
+                    RelocForm::Rel32 => {
+                        mem[at..at + 4].copy_from_slice(&(value.wrapping_sub(place) as u32).to_le_bytes())
+                    }
+                }
             }
         }
-        let stack_base = (mem.len() as u64).next_multiple_of(4096) + 4096;
-        mem.resize((stack_base + STACK_SIZE) as usize, 0);
         let heap_top = stack_base + STACK_SIZE + 4096;
         Ok(Interpreter {
             module,
@@ -234,6 +251,7 @@ impl<'m> Interpreter<'m> {
                     Inst::Unary(UnOp::Neg, a) => g(*a).wrapping_neg() & t.mask(),
                     Inst::Unary(UnOp::Not, a) => !g(*a) & t.mask(),
                     Inst::Unary(UnOp::FNeg, a) => unfloat(t, -float(t, g(*a))),
+                    Inst::Unary(UnOp::FSqrt, a) => unfloat(t, sqrt(t, float(t, g(*a)))),
                     Inst::Icmp(c, a, b) => c.eval(f.value_type(*a), g(*a), g(*b)) as u64,
                     Inst::Fcmp(c, a, b) => {
                         let at = f.value_type(*a);
@@ -265,7 +283,7 @@ impl<'m> Interpreter<'m> {
                         Some(&a) => a,
                         None => return fail(format!("@{}: @{s} is not defined", f.name)),
                     },
-                    Inst::Call(callee, call_args, _) => {
+                    Inst::Call(callee, call_args, _) | Inst::SwiftCall(Callee::Symbol(callee), call_args, _) => {
                         let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
                         match self.module.functions.iter().position(|g| g.name == *callee) {
                             Some(i) => {
@@ -276,7 +294,7 @@ impl<'m> Interpreter<'m> {
                             None => self.builtin(callee, &a)?,
                         }
                     }
-                    Inst::CallInd(p, call_args, _) => {
+                    Inst::CallInd(p, call_args, _) | Inst::SwiftCall(Callee::Value(p), call_args, _) => {
                         let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
                         match self.funcs_by_addr.get(&g(*p)) {
                             Some(&i) => {
@@ -290,6 +308,10 @@ impl<'m> Interpreter<'m> {
                     Inst::Phi(_) => return fail(format!("@{}: {v}: a phi after other instructions", f.name)),
                     Inst::Sys(SysOp::Write, a) => self.sys_write(g(a[0]), g(a[1]), g(a[2]))?,
                     Inst::Sys(SysOp::Exit, a) => return Err(Stop::Exit(Type::I32.sext(g(a[0])))),
+                    Inst::Sys(op, a) => {
+                        let a: Vec<u64> = a.iter().map(|&x| g(x)).collect();
+                        self.sys_other(*op, &a)?
+                    }
                     Inst::Copy(a) => g(*a),
                     Inst::Result(c, n) => match results.get(c).and_then(|r| r.get(*n as usize - 1)) {
                         Some(&x) => x,
@@ -336,6 +358,36 @@ impl<'m> Interpreter<'m> {
             _ => return Ok((-9i64) as u64), // EBADF
         }
         Ok(len)
+    }
+
+    /// The requests that depend on the world outside: the interpreter
+    /// answers them the same way at every run. Nothing can be read (the
+    /// input is at its end), every clock shows 0, sleeping takes no time,
+    /// and the random bytes are a fixed sequence.
+    fn sys_other(&mut self, op: SysOp, a: &[u64]) -> Run<u64> {
+        match op {
+            SysOp::Write | SysOp::Exit => unreachable!("handled by the caller"),
+            SysOp::Read => {
+                self.bytes(a[1], a[2])?;
+                Ok(if a[0] as u32 == 0 { 0 } else { (-9i64) as u64 })
+            }
+            SysOp::Clock => {
+                let r = self.mem_range(a[1], 16)?;
+                self.mem[r].fill(0);
+                Ok(0)
+            }
+            SysOp::Sleep => {
+                self.bytes(a[0], 16)?;
+                Ok(0)
+            }
+            SysOp::Random => {
+                let r = self.mem_range(a[0], a[1])?;
+                for (i, b) in self.mem[r].iter_mut().enumerate() {
+                    *b = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[7];
+                }
+                Ok(a[1])
+            }
+        }
     }
 
     fn malloc(&mut self, size: u64) -> u64 {

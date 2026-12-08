@@ -17,7 +17,9 @@ use crate::consts::{self, Aliases, CVal, symbol};
 use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty, Typed};
 use ryvex_codegen::Arch;
-use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst, Linkage, Module, Term, Type, UnOp, Value};
+use ryvex_ir::{
+    BinOp, Block, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Linkage, Module, Term, Type, UnOp, Value,
+};
 use std::collections::HashMap;
 
 /// The name the `main` of a module with static constructors is given; a new
@@ -34,8 +36,91 @@ pub struct Sig {
     /// On x86-64, a function with a `sret` parameter returns its address.
     pub sret_ret: bool,
     /// On AArch64, the first parameter is `sret`: the IR flag of the
-    /// function and of its calls (the address goes in x8).
+    /// function and of its calls (the address goes in x8). Also set for a
+    /// `sret` parameter of the Swift convention.
     pub sret: bool,
+    /// The function is of the Swift convention (`swiftcc`): whether it has
+    /// a `swifterror` parameter.
+    pub swift: Option<bool>,
+}
+
+/// The name of the object that holds the address of a symbol of another
+/// module, for a Swift program: its code reads the address there, since a
+/// linker cannot give the address of an object of a shared library to code
+/// that is not position-independent (it would have to copy the object).
+fn import_slot(symbol: &str) -> String {
+    format!("__ryvex_import.{symbol}")
+}
+
+/// The results of a function of the Swift convention returning `ty`: up to
+/// four integers and four floats.
+fn swift_results(lay: &Layout, ty: &Ty) -> Result<Vec<Type>, Error> {
+    if *ty == Ty::Void {
+        return Ok(vec![]);
+    }
+    let types: Vec<Type> = lay.leaves(ty)?.iter().map(|l| l.ty).collect();
+    let floats = types.iter().filter(|t| t.is_float()).count();
+    if floats > 4 || types.len() - floats > 4 {
+        return err("a result of more scalars than the Swift convention has result registers");
+    }
+    Ok(types)
+}
+
+/// The signature of a `swiftcc` function: the address of the result if it
+/// has a `sret` parameter, the parameters of C, then the context
+/// (`swiftself`) and the error (`swifterror`), which every function of the
+/// convention has in RYVEX (see [`Conv::Swift`]).
+fn swift_signature(lay: &Layout, arch: Arch, f: &llvm::Function) -> Result<Sig, Error> {
+    if arch != Arch::X86_64 {
+        return err("the Swift calling convention is imported for x86-64 only");
+    }
+    if f.varargs {
+        return err("a variadic function of the Swift convention");
+    }
+    let sret = f.params.first().is_some_and(|p| p.attrs.sret.is_some());
+    let mut passes = vec![];
+    // For each piece: Ok(its type) for one passed as in C, Err(0) for the
+    // context and Err(1) for the error.
+    let mut kinds: Vec<std::result::Result<Type, usize>> = vec![];
+    for (i, p) in f.params.iter().enumerate() {
+        let pass = abi::pass(lay, &p.ty, &p.attrs, false)?;
+        let pieces = pass.pieces();
+        if pieces.iter().any(|p| p.stack) || (p.attrs.sret.is_some() && i > 0) {
+            return err("a `byval` parameter, or a `sret` parameter that is not the first, in the Swift convention");
+        }
+        if p.attrs.swiftself || p.attrs.swifterror {
+            if pieces.len() != 1 || pieces[0].ty != Type::Ptr {
+                return err("a `swiftself` or `swifterror` parameter that is not a pointer");
+            }
+            kinds.push(Err(p.attrs.swifterror as usize));
+        } else {
+            kinds.extend(pieces.iter().map(|p| Ok(p.ty)));
+        }
+        passes.push(pass);
+    }
+    let mut placed = Placed { types: kinds.iter().filter_map(|k| k.ok()).collect(), ..Placed::default() };
+    let plain = placed.types.len();
+    placed.types.extend([Type::Ptr, Type::Ptr]);
+    let mut next = 0;
+    for k in &kinds {
+        placed.order.push(match k {
+            Ok(_) => {
+                next += 1;
+                next - 1
+            }
+            Err(which) => plain + which,
+        });
+    }
+    let error = f.params.iter().any(|p| p.attrs.swifterror);
+    Ok(Sig {
+        passes,
+        placed,
+        ret: Some(Type::Ptr),
+        extra: swift_results(lay, &f.ret)?,
+        sret_ret: false,
+        sret,
+        swift: Some(error),
+    })
 }
 
 /// Whether the first of the pieces of the parameters is the address of the
@@ -56,9 +141,83 @@ pub struct ModCx<'m> {
     /// kept as tables of absolute addresses: RYVEX's data has no relative
     /// relocations. `llvm.load.relative` reads them.
     pub rel_tables: std::collections::HashSet<String>,
+    /// The module comes from Swift (it has `swiftcc` functions). Its data
+    /// goes to the sections it names, where the Swift runtime looks for its
+    /// tables, with true relative pointers; and its code reads the
+    /// addresses of the symbols of other modules, which are those of the
+    /// shared libraries of Swift, from objects of its own (`imports`).
+    pub swift: bool,
+    /// The symbols the module does not define.
+    pub external: std::collections::HashSet<String>,
+    /// The symbols of other modules whose address the code reads.
+    pub imports: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// Whether a function has an `alloca` of a size known only when the
+    /// program runs: the module gets the functions that serve them.
+    pub dynamic_allocas: std::cell::Cell<bool>,
+}
+
+/// Allocates for an `alloca` of a size known only when the program runs:
+/// `(list, size, alignment) -> ptr`. RYVEX's frames have a fixed size, so
+/// the memory comes from `malloc`; the blocks of a function are chained from
+/// `list`, a slot of its frame, the last one first.
+const DYNAMIC_ALLOCA: &str = "__ryvex_alloca";
+/// Frees the blocks of a list down to the one given (null for all of them):
+/// at `llvm.stackrestore`, and when the function returns.
+pub(crate) const DYNAMIC_RELEASE: &str = "__ryvex_alloca_release";
+
+fn dynamic_alloca_functions() -> [Function; 2] {
+    let mut alloca = Function::new(DYNAMIC_ALLOCA, vec![Type::Ptr, Type::I64, Type::I64], Some(Type::Ptr));
+    alloca.linkage = Linkage::Local;
+    let mut b = ryvex_ir::Builder::new(&mut alloca);
+    let [list, size, align] = b.params()[..] else { unreachable!() };
+    // The link to the block before, room to align, then the bytes.
+    let k16 = b.iconst(Type::I64, 16);
+    let room = b.bin(BinOp::Add, size, k16);
+    let total = b.bin(BinOp::Add, room, align);
+    let block = b.call("malloc", vec![total], Some(Type::Ptr));
+    let before = b.load(Type::Ptr, list, 0);
+    b.store(before, block, 0);
+    b.store(block, list, 0);
+    let base = b.cast(CastOp::Bitcast, block, Type::I64);
+    let k15 = b.iconst(Type::I64, 15);
+    let up = b.bin(BinOp::Add, base, k15);
+    let up = b.bin(BinOp::Add, up, align);
+    let zero = b.iconst(Type::I64, 0);
+    let mask = b.bin(BinOp::Sub, zero, align);
+    let at = b.bin(BinOp::And, up, mask);
+    let p = b.cast(CastOp::Bitcast, at, Type::Ptr);
+    b.ret(Some(p));
+
+    let mut release = Function::new(DYNAMIC_RELEASE, vec![Type::Ptr, Type::Ptr], None);
+    release.linkage = Linkage::Local;
+    let mut b = ryvex_ir::Builder::new(&mut release);
+    let [list, down_to] = b.params()[..] else { unreachable!() };
+    let (head, free, done) = (b.new_block(), b.new_block(), b.new_block());
+    b.jump(head);
+    b.switch_to(head);
+    let block = b.load(Type::Ptr, list, 0);
+    let same = b.icmp(ICond::Eq, block, down_to);
+    b.br(same, done, free);
+    b.switch_to(free);
+    let before = b.load(Type::Ptr, block, 0);
+    b.store(before, list, 0);
+    b.call("free", vec![block], None);
+    b.jump(head);
+    b.switch_to(done);
+    b.ret(None);
+    [alloca, release]
 }
 
 fn signature(lay: &Layout, arch: Arch, f: &llvm::Function) -> Result<Sig, Error> {
+    if let Some(a) = &f.ret_attrs.unsupported {
+        return err(format!("functions `{a}` are not supported"));
+    }
+    if f.ret_attrs.swiftcc {
+        return swift_signature(lay, arch, f);
+    }
+    if f.params.iter().any(|p| p.attrs.swiftself || p.attrs.swifterror) {
+        return err("a `swiftself` or `swifterror` parameter of a function that is not `swiftcc`");
+    }
     let mut passes = vec![];
     let mut pieces = vec![];
     for p in &f.params {
@@ -70,7 +229,7 @@ fn signature(lay: &Layout, arch: Arch, f: &llvm::Function) -> Result<Sig, Error>
     let placed = abi::place(arch, &pieces, f.varargs && !f.is_declaration(), sret);
     let sret_ret = arch == Arch::X86_64 && f.ret == Ty::Void && f.params.iter().any(|p| p.attrs.sret.is_some());
     let (ret, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(lay, &f.ret)? };
-    Ok(Sig { passes, placed, ret, extra, sret_ret, sret })
+    Ok(Sig { passes, placed, ret, extra, sret_ret, sret, swift: None })
 }
 
 pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
@@ -108,7 +267,24 @@ pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
             (f.name.as_str(), s)
         })
         .collect();
-    let mut cx = ModCx { m, lay, arch: target, aliases, funcs, sigs, rel_tables: Default::default() };
+    let swift = m.functions.iter().any(|f| f.ret_attrs.swiftcc);
+    let external = (m.functions.iter().filter(|f| f.is_declaration()).map(|f| &f.name))
+        .chain(m.globals.iter().filter(|g| g.init.is_none()).map(|g| &g.name))
+        .map(|n| symbol(n))
+        .collect();
+    let mut cx = ModCx {
+        m,
+        lay,
+        arch: target,
+        aliases,
+        funcs,
+        sigs,
+        rel_tables: Default::default(),
+        swift,
+        external,
+        imports: Default::default(),
+        dynamic_allocas: Default::default(),
+    };
     let mut out = Module::default();
     let mut ctors: Vec<(i128, String)> = vec![];
     for g in &m.globals {
@@ -135,6 +311,17 @@ pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
             return Err(Error::new(g.line, format!("@{}: thread-local variables are not supported", g.name)));
         }
         let Some(init) = &g.init else { continue };
+        if cx.swift {
+            let mut d = consts::data(&cx.lay, &cx.aliases, g, init)?;
+            // The sections of the compiler stay its own.
+            d.section = g.section.clone().filter(|s| ![".rodata", ".data", ".bss"].iter().any(|p| s.starts_with(p)));
+            // The dynamic linker writes the addresses of the symbols of
+            // shared libraries: not in read-only memory.
+            d.writable |=
+                d.relocs.iter().any(|r| r.form == ryvex_ir::RelocForm::Abs64 && cx.external.contains(&r.symbol));
+            out.data.push(d);
+            continue;
+        }
         if let Some(d) = relative_table(&cx.lay, &cx.aliases, g, init)? {
             cx.rel_tables.insert(d.name.clone());
             out.data.push(d);
@@ -144,6 +331,21 @@ pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
     }
     for f in m.functions.iter().filter(|f| !f.is_declaration()) {
         out.functions.push(function(&cx, f)?);
+    }
+    if cx.dynamic_allocas.get() {
+        out.functions.extend(dynamic_alloca_functions());
+    }
+    for s in cx.imports.take() {
+        out.data.push(ryvex_ir::Data {
+            name: import_slot(&s),
+            linkage: Linkage::Local,
+            writable: true,
+            align: 8,
+            bytes: vec![0; 8],
+            zeros: 0,
+            section: None,
+            relocs: vec![ryvex_ir::Reloc { offset: 0, symbol: s, addend: 0, form: ryvex_ir::RelocForm::Abs64 }],
+        });
     }
     if !ctors.is_empty() {
         ctors.sort_by_key(|c| c.0);
@@ -182,7 +384,12 @@ fn relative_table(
         if base != symbol(&g.name) {
             return Ok(None);
         }
-        relocs.push(ryvex_ir::Reloc { offset: 8 * i as u32, symbol: target, addend: o - k });
+        relocs.push(ryvex_ir::Reloc {
+            offset: 8 * i as u32,
+            symbol: target,
+            addend: o - k,
+            form: ryvex_ir::RelocForm::Abs64,
+        });
     }
     Ok(Some(ryvex_ir::Data {
         name: symbol(&g.name),
@@ -190,6 +397,8 @@ fn relative_table(
         writable: false,
         align: 8,
         bytes: vec![0; 8 * items.len()],
+        zeros: 0,
+        section: None,
         relocs,
     }))
 }
@@ -255,6 +464,13 @@ pub(crate) struct Fx<'a, 'm> {
     offs: HashMap<Value, (Value, i64)>,
     sret: Option<Value>,
     va: Option<VaArea>,
+    /// In a function of the Swift convention, the error it gives back: the
+    /// slot its `swifterror` parameter stands for (`Ok`), or the value it
+    /// received when it has no such parameter (`Err`).
+    swift_error: Option<std::result::Result<Value, Value>>,
+    /// The list of the blocks of the `alloca`s of a size known only when
+    /// the program runs, if the function has any: see [`DYNAMIC_ALLOCA`].
+    pub dynamic: Option<Value>,
 }
 
 pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
@@ -271,6 +487,8 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         offs: HashMap::new(),
         sret: None,
         va: None,
+        swift_error: None,
+        dynamic: None,
     };
     let mut line = lf.line;
     fx.body(&mut line).map_err(|e| {
@@ -335,6 +553,17 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     /// The zero of a type.
+    /// The address of a symbol. In a Swift program, that of a symbol of
+    /// another module is read from an object of this one (see `ModCx::swift`).
+    pub fn addr(&mut self, s: String) -> Value {
+        if self.cx.swift && self.cx.external.contains(&s) {
+            let slot = self.push(Inst::Addr(import_slot(&s)), Some(Type::Ptr));
+            self.cx.imports.borrow_mut().insert(s);
+            return self.push(Inst::Load(slot, 0), Some(Type::Ptr));
+        }
+        self.push(Inst::Addr(s), Some(Type::Ptr))
+    }
+
     pub fn zero(&mut self, ty: Type) -> Value {
         if ty.is_float() { self.fconst(ty, 0.0) } else { self.iconst(ty, 0) }
     }
@@ -587,8 +816,22 @@ impl<'a, 'm> Fx<'a, 'm> {
                     return Ok(vec![lo, hi]);
                 }
                 let leaves = self.leaves(&rty)?;
+                if matches!(rty, Ty::Int(b) if b > 64) {
+                    let words: Vec<Value> = leaves
+                        .iter()
+                        .enumerate()
+                        .map(|(i, l)| {
+                            let word = if i < 2 { (*x >> (64 * i)) as u64 } else { 0 };
+                            self.iconst(l.ty, consts::zero_ext(word as i128, l.bits) as u64)
+                        })
+                        .collect();
+                    return Ok(words);
+                }
                 match leaves.as_slice() {
                     [l] if l.ty.is_float() => Ok(vec![self.fconst(l.ty, *x as f64)]),
+                    // A pointer written as an integer (`inttoptr (i64 N to ptr)`)
+                    // keeps its 64 bits.
+                    [l] if l.ty == Type::Ptr => Ok(vec![self.iconst(Type::Ptr, *x as u64)]),
                     [l] => Ok(vec![self.iconst(l.ty, consts::zero_ext(*x, l.bits.max(1)) as u64)]),
                     _ => err(format!("an integer constant of type {}", show(&rty))),
                 }
@@ -608,7 +851,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 if let Some((t, c)) = self.cx.aliases.get(name) {
                     return self.constant(t, c);
                 }
-                Ok(vec![self.push(Inst::Addr(symbol(name)), Some(Type::Ptr))])
+                Ok(vec![self.addr(symbol(name))])
             }
             Const::Aggregate(items) => {
                 let mut out = vec![];
@@ -627,7 +870,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             Const::Expr(e) => {
                 match consts::eval(self.lay(), &self.cx.aliases, ty, c)? {
                     Some(CVal::Addr(s, off)) => {
-                        let a = self.push(Inst::Addr(s), Some(Type::Ptr));
+                        let a = self.addr(s);
                         let p = self.ptr_add_k(a, off);
                         return Ok(vec![match self.scalar(&rty)? {
                             Sc::Ptr => p,
@@ -678,6 +921,9 @@ impl<'a, 'm> Fx<'a, 'm> {
         self.f.ret = sig.ret;
         self.f.extra_rets = sig.extra.clone();
         self.f.sret = sig.sret;
+        if sig.swift.is_some() {
+            self.f.conv = Conv::Swift;
+        }
         self.f.linkage = if consts::is_local(lf.linkage) { Linkage::Local } else { Linkage::Export };
         self.entry = self.f.add_block();
         self.cur = self.entry;
@@ -707,9 +953,29 @@ impl<'a, 'm> Fx<'a, 'm> {
             if p.attrs.sret.is_some() && sig.sret_ret {
                 self.sret = Some(vals[0]);
             }
+            // The error lives in a slot, which the parameter names.
+            let vals = if sig.swift.is_some() && p.attrs.swifterror {
+                let s = self.slot(8, 8)?;
+                self.store(vals[0], s, 0);
+                self.swift_error = Some(Ok(s));
+                vec![s]
+            } else {
+                vals
+            };
             if let Some(name) = &p.name {
                 self.vals.insert(name.clone(), vals);
             }
+        }
+        if sig.swift == Some(false) {
+            self.swift_error = Some(Err(params[params.len() - 1]));
+        }
+        let sized_late = |i: &llvm::Inst| matches!(&i.kind, InstKind::Alloca { count: Some(c), .. } if !matches!(c.value, Operand::Const(_)));
+        if lf.blocks.iter().flat_map(|b| &b.insts).any(sized_late) {
+            let list = self.slot(8, 8)?;
+            let null = self.zero(Type::Ptr);
+            self.store(null, list, 0);
+            self.dynamic = Some(list);
+            self.cx.dynamic_allocas.set(true);
         }
         if lf.varargs {
             self.va_area(&sig.placed, &params)?;
@@ -908,7 +1174,27 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     fn term(&mut self, t: &llvm::Term) -> Result<(), Error> {
+        if let (llvm::Term::Ret(_), Some(list)) = (t, self.dynamic) {
+            let null = self.zero(Type::Ptr);
+            self.push(Inst::Call(DYNAMIC_RELEASE.into(), vec![list, null], false), None);
+        }
         let term = match t {
+            // The Swift convention: the error first, then the results.
+            llvm::Term::Ret(v) if self.swift_error.is_some() => {
+                let vals = match v {
+                    Some(v) => self.typed(v)?,
+                    None => vec![],
+                };
+                let error = match self.swift_error {
+                    Some(Ok(slot)) => self.load(Type::Ptr, slot, 0),
+                    Some(Err(v)) => v,
+                    None => unreachable!(),
+                };
+                for (n, &x) in vals.iter().enumerate() {
+                    self.push(Inst::RetExtra(n as u32 + 1, x), None);
+                }
+                Term::Ret(Some(error))
+            }
             llvm::Term::Ret(None) => Term::Ret(self.sret),
             llvm::Term::Ret(Some(v)) => {
                 let vals = self.typed(v)?;
@@ -1007,9 +1293,20 @@ impl<'a, 'm> Fx<'a, 'm> {
             InstKind::Alloca { ty, count, align } => {
                 let n = match count {
                     None => 1,
-                    Some(c) => match self.const_int(c) {
-                        Some(n) => n.max(0) as u64,
-                        None => return err("an alloca of a size known only when the program runs is not supported"),
+                    Some(c) => match (self.const_int(c), self.dynamic) {
+                        (Some(n), _) => n.max(0) as u64,
+                        (None, Some(list)) => {
+                            let n = self.scalar_op(c)?;
+                            let n = self.resize(n, Type::I64);
+                            let size = self.bin_k(BinOp::Mul, n, self.lay().size(ty)?);
+                            let align = (*align).max(self.lay().align(ty)?).max(1);
+                            let align = self.iconst(Type::I64, align);
+                            let args = vec![list, size, align];
+                            return Ok(vec![
+                                self.push(Inst::Call(DYNAMIC_ALLOCA.into(), args, false), Some(Type::Ptr)),
+                            ]);
+                        }
+                        (None, None) => return err("an alloca whose size is neither a constant nor a value"),
                     },
                 };
                 let size = self.lay().size(ty)? * n;
@@ -1484,7 +1781,36 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     /// A conversion (`trunc`, `zext`, `bitcast`...) of a value of type `from`.
+    /// Whether a type is an integer wider than 64 bits other than `i128`:
+    /// see [`Layout::leaves`].
+    fn is_wide(&self, ty: &Ty) -> bool {
+        matches!(self.lay().resolve(ty), Ok(Ty::Int(b)) if *b > 64 && *b != 128)
+    }
+
+    /// `zext` and `trunc` to or from an integer wider than 64 bits: the
+    /// words kept, the last one cut to its width, and zeros above.
+    fn wide_convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
+        let ints = |t: &Ty| matches!(self.lay().resolve(t), Ok(Ty::Int(_)));
+        if !matches!(op, "zext" | "trunc") || !ints(from) || !ints(to) {
+            return err(format!("`{op}` from {} to {} is not supported", show(from), show(to)));
+        }
+        let mut out = vec![];
+        for (i, l) in self.leaves(to)?.into_iter().enumerate() {
+            out.push(match v.get(i) {
+                Some(&x) => {
+                    let x = self.resize(x, l.ty);
+                    self.canon(x, l.bits)
+                }
+                None => self.zero(l.ty),
+            });
+        }
+        Ok(out)
+    }
+
     pub fn convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {
+        if self.is_wide(from) || self.is_wide(to) {
+            return self.wide_convert(op, from, v, to);
+        }
         if op == "bitcast" || op == "addrspacecast" {
             let (fl, tl) = (self.leaves(from)?, self.leaves(to)?);
             if fl.len() == tl.len() && fl.iter().zip(&tl).all(|(a, b)| a.ty == b.ty && a.bits == b.bits) {
@@ -1593,7 +1919,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     fn call(
         &mut self,
         ret: &Ty,
-        _ret_attrs: &ParamAttrs,
+        ret_attrs: &ParamAttrs,
         sig: &Option<(Vec<Ty>, bool)>,
         callee: &Operand,
         args: &[Arg],
@@ -1614,6 +1940,12 @@ impl<'a, 'm> Fx<'a, 'm> {
                 return self.intrinsic(n, ret, args);
             }
             known = self.cx.funcs.get(n.as_str()).copied();
+        }
+        if let Some(a) = &ret_attrs.unsupported {
+            return err(format!("calls `{a}` are not supported"));
+        }
+        if ret_attrs.swiftcc {
+            return self.swift_call(ret, known, callee, args);
         }
         let (nfixed, variadic) = match sig {
             Some((ps, va)) => (ps.len(), *va),
@@ -1645,6 +1977,9 @@ impl<'a, 'm> Fx<'a, 'm> {
                         signext: d.signext || a.attrs.signext,
                         zeroext: d.zeroext || a.attrs.zeroext,
                         inreg: d.inreg || a.attrs.inreg,
+                        swiftself: d.swiftself || a.attrs.swiftself,
+                        swifterror: d.swifterror || a.attrs.swifterror,
+                        swiftcc: false,
                         unsupported: d.unsupported.clone().or(a.attrs.unsupported.clone()),
                     }
                 }
@@ -1694,6 +2029,69 @@ impl<'a, 'm> Fx<'a, 'm> {
         }
         for (n, &t) in extra.iter().enumerate() {
             out.push(self.push(Inst::Result(call, n as u32 + 1), Some(t)));
+        }
+        Ok(out)
+    }
+
+    /// A call in the Swift convention: see [`swift_signature`].
+    fn swift_call(
+        &mut self,
+        ret: &Ty,
+        known: Option<&llvm::Function>,
+        callee: &Operand,
+        args: &[Arg],
+    ) -> Result<Vec<Value>, Error> {
+        if self.cx.arch != Arch::X86_64 {
+            return err("the Swift calling convention is imported for x86-64 only");
+        }
+        let sret = args.first().is_some_and(|a| a.attrs.sret.is_some());
+        let mut call_args = vec![];
+        let (mut context, mut error) = (None, None);
+        for (i, a) in args.iter().enumerate() {
+            let vs = self.operand(&a.ty, &a.value)?;
+            if a.attrs.swiftself || a.attrs.swifterror {
+                let [p] = vs[..] else { return err("a `swiftself` or `swifterror` argument that is not a pointer") };
+                if a.attrs.swifterror {
+                    error = Some(p);
+                } else {
+                    context = Some(p);
+                }
+                continue;
+            }
+            let pass = abi::pass(self.lay(), &a.ty, &a.attrs, false)?;
+            if pass.pieces().iter().any(|p| p.stack) || (a.attrs.sret.is_some() && i > 0) {
+                return err("a `byval` argument, or a `sret` argument that is not the first, in the Swift convention");
+            }
+            call_args.extend(self.lower_arg(&pass, vs)?);
+        }
+        // The context and the error, which every call passes.
+        let context = match context {
+            Some(c) => c,
+            None => self.zero(Type::Ptr),
+        };
+        let error_in = match error {
+            Some(p) => self.load(Type::Ptr, p, 0),
+            None => self.zero(Type::Ptr),
+        };
+        call_args.extend([context, error_in]);
+        let extra = swift_results(self.lay(), ret)?;
+        let types: Vec<Type> = call_args.iter().map(|&v| self.ty(v)).collect();
+        // By name when the function is one of another module, or one of
+        // this module that takes exactly this.
+        let by_name = known.filter(|f| f.ret_attrs.swiftcc).filter(|f| {
+            f.is_declaration()
+                || matches!(self.cx.sigs.get(f.name.as_str()), Some(Ok(s))
+                    if s.placed.types == types && s.extra == extra && s.sret == sret)
+        });
+        let target = match by_name {
+            Some(f) => Callee::Symbol(symbol(&f.name)),
+            None => Callee::Value(self.operand(&Ty::Ptr, callee)?.first().copied().ok_or(Error::new(0, "no callee"))?),
+        };
+        let call = self.push(Inst::SwiftCall(target, call_args, sret), Some(Type::Ptr));
+        let out: Vec<Value> =
+            extra.iter().enumerate().map(|(n, &t)| self.push(Inst::Result(call, n as u32 + 1), Some(t))).collect();
+        if let Some(p) = error {
+            self.store(call, p, 0);
         }
         Ok(out)
     }

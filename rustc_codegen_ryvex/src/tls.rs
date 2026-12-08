@@ -70,7 +70,9 @@ impl ModuleCx<'_> {
             writable: true,
             align: 8,
             bytes,
-            relocs: vec![Reloc { offset: 24, symbol: template, addend: 0 }],
+            zeros: 0,
+            section: None,
+            relocs: vec![Reloc { offset: 24, symbol: template, addend: 0, form: ryvex_ir::RelocForm::Abs64 }],
         });
     }
 

@@ -14,6 +14,12 @@ use ryvex_ir::Module;
 
 /// Compiles a module for macOS.
 pub fn compile(module: &Module) -> Result<Object> {
+    if let Some(f) = module.functions.iter().find(|f| f.uses_swift()) {
+        return Err(Error(format!(
+            "@{}: the Swift convention is compiled for x86-64 Linux only, not for macOS",
+            f.name
+        )));
+    }
     let module = ryvex_codegen::darwin::prepare(module)?;
     let defined = defined_symbols(&module);
     let functions = module

@@ -71,6 +71,7 @@ pub mod consts {
     pub const RYVEX_UNOP_NEG: u32 = 0;
     pub const RYVEX_UNOP_NOT: u32 = 1;
     pub const RYVEX_UNOP_FNEG: u32 = 2;
+    pub const RYVEX_UNOP_FSQRT: u32 = 3;
     // ryvex_icond_t
     pub const RYVEX_ICMP_EQ: u32 = 0;
     pub const RYVEX_ICMP_NE: u32 = 1;
@@ -103,6 +104,10 @@ pub mod consts {
     // ryvex_sysop_t
     pub const RYVEX_SYS_WRITE: u32 = 0;
     pub const RYVEX_SYS_EXIT: u32 = 1;
+    pub const RYVEX_SYS_READ: u32 = 2;
+    pub const RYVEX_SYS_CLOCK: u32 = 3;
+    pub const RYVEX_SYS_SLEEP: u32 = 4;
+    pub const RYVEX_SYS_RANDOM: u32 = 5;
     // ryvex_linkage_t
     pub const RYVEX_LINKAGE_EXPORT: u32 = 0;
     pub const RYVEX_LINKAGE_LOCAL: u32 = 1;

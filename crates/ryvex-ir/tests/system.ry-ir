@@ -1,0 +1,148 @@
+; What a program asks of the system besides writing and leaving, objects
+; with zeros that no file holds, 32-bit relative addresses in data, and
+; square roots. The answers are the same in the interpreter and in a
+; process whose input is empty.
+
+; Three bytes, then 64 MiB of zeros that are only reserved.
+data mut @big align 16 = "abc" zeroes 67108864
+; Nothing but reserved zeros.
+data mut @heap align 4096 = "" zeroes 1048576
+data @digits align 1 = "0123456789"
+; The distance from each field to its target: `@digits+7`, and the start of
+; this object from its second field. An object file puts the object in the
+; section it names; an executable linked by RYVEX has no such sections.
+data @near section "relative_pointers" align 4 = "\x00\x00\x00\x00\xff\xff\xff\xff" { 0: rel32 @digits+7, 4: rel32 @near }
+data mut @buf align 8 = zeroes 16
+; One millisecond: seconds, then nanoseconds.
+data @pause align 8 = "\x00\x00\x00\x00\x00\x00\x00\x00\x40\x42\x0f\x00\x00\x00\x00\x00"
+
+data @nl align 1 = "\n"
+data @minus align 1 = "-"
+
+; Prints a signed 64-bit integer and a new line.
+fn @print(i64) {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 32, 8
+  v2:i64 = iconst 0
+  v3:i8 = icmp slt v0, v2
+  br v3, b1, b2
+b1:
+  v4:ptr = addr @minus
+  v5:i32 = iconst 1
+  v6:i64 = iconst 1
+  v7:i64 = sys write(v5, v4, v6)
+  jump b2
+b2:
+  ; digits from the end of the buffer, on the magnitude (unsigned)
+  v9:i64 = neg v0
+  v8:i64 = select v3, v9, v0
+  v10:i64 = iconst 32
+  v11:i64 = iconst 10
+  v12:i64 = iconst 48
+  v13:i64 = iconst 1
+  v14:i64 = bitcast v1
+  jump b3
+b3:
+  v15:i64 = phi [b2: v8], [b3: v17]
+  v16:i64 = phi [b2: v10], [b3: v18]
+  v17:i64 = udiv v15, v11
+  v19:i64 = urem v15, v11
+  v20:i64 = add v19, v12
+  v21:i8 = trunc v20
+  v18:i64 = sub v16, v13
+  v22:i64 = add v14, v18
+  v23:ptr = bitcast v22
+  store v21, v23
+  v24:i8 = icmp ne v17, v2
+  br v24, b3, b4
+b4:
+  v25:i64 = add v14, v18
+  v26:ptr = bitcast v25
+  v27:i64 = sub v10, v18
+  v28:i32 = iconst 1
+  v29:i64 = sys write(v28, v26, v27)
+  v30:ptr = addr @nl
+  v31:i64 = sys write(v28, v30, v13)
+  ret
+}
+
+export fn @main() -> i32 {
+b0:
+  ; the bytes of @big, and its last zero, written and read back
+  v0:ptr = addr @big
+  v1:i8 = load v0+2
+  v2:i64 = zext v1
+  call @print(v2)
+  v3:i64 = bitcast v0
+  v4:i64 = iconst 67108866
+  v5:i64 = add v3, v4
+  v6:ptr = bitcast v5
+  v7:i8 = load v6
+  v8:i64 = zext v7
+  call @print(v8)
+  v9:i8 = iconst 77
+  store v9, v6
+  v10:i8 = load v6
+  v11:i64 = zext v10
+  call @print(v11)
+  v12:ptr = addr @heap
+  v13:i64 = load v12+1048568
+  call @print(v13)
+  v14:i64 = iconst -5
+  store v14, v12+1048568
+  v15:i64 = load v12+1048568
+  call @print(v15)
+  ; relative addresses
+  v16:ptr = addr @near
+  v17:i32 = load v16
+  v18:i64 = sext v17
+  v19:i64 = bitcast v16
+  v20:i64 = add v19, v18
+  v21:ptr = bitcast v20
+  v22:i8 = load v21
+  v23:i64 = zext v22
+  call @print(v23)
+  v24:i32 = load v16+4
+  v25:i64 = sext v24
+  call @print(v25)
+  ; square roots
+  v26:f64 = fconst 2.0
+  v27:f64 = fsqrt v26
+  v28:f64 = fconst 1000000000000000.0
+  v29:f64 = fmul v27, v28
+  v30:i64 = fptosi v29
+  call @print(v30)
+  v31:f32 = fconst 3.0
+  v32:f32 = fsqrt v31
+  v33:f64 = fpext v32
+  v34:f64 = fmul v33, v28
+  v35:i64 = fptosi v34
+  call @print(v35)
+  v36:f64 = fconst -1.0
+  v37:f64 = fsqrt v36
+  v38:i8 = fcmp oeq v37, v37
+  v39:i64 = zext v38
+  call @print(v39)
+  ; the system
+  v40:ptr = addr @buf
+  v41:i32 = iconst 0
+  v42:i64 = sys clock(v41, v40)
+  call @print(v42)
+  v43:i32 = iconst 1
+  v44:i64 = sys clock(v43, v40)
+  call @print(v44)
+  v45:ptr = addr @pause
+  v46:i64 = sys sleep(v45)
+  call @print(v46)
+  v47:i64 = iconst 16
+  v48:i64 = sys random(v40, v47)
+  call @print(v48)
+  v49:i64 = sys read(v41, v40, v47)
+  call @print(v49)
+  v50:i32 = iconst 99
+  v51:i64 = sys read(v50, v40, v47)
+  call @print(v51)
+  v52:i32 = iconst 7
+  ret v52
+}

@@ -277,6 +277,8 @@ pub unsafe extern "C" fn ryvex_module_add_data(
             writable: writable != 0,
             align,
             bytes: bytes.to_vec(),
+            zeros: 0,
+            section: None,
             relocs: vec![],
         });
         // SAFETY: the caller gives null or a writable output.
@@ -303,7 +305,7 @@ pub unsafe extern "C" fn ryvex_data_add_reloc(
         if offset as usize + 8 > d.bytes.len() {
             return invalid(format!("@{}: an address at {offset} runs past its {} bytes", d.name, d.bytes.len()));
         }
-        d.relocs.push(Reloc { offset, symbol: symbol.to_string(), addend });
+        d.relocs.push(Reloc { offset, symbol: symbol.to_string(), addend, form: ryvex_sdk::ir::RelocForm::Abs64 });
         Ok(())
     })
 }

@@ -75,7 +75,12 @@ fn compile_function_with(
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, below rbp: saved registers, slots, spills; the outgoing
     // arguments at the bottom.
-    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    // A function of the Swift convention gives its error back in r12.
+    let saved: Vec<u8> = CALLEE_SAVED
+        .iter()
+        .copied()
+        .filter(|&r| alloc.written & (1 << r) != 0 && !(f.conv == ryvex_ir::Conv::Swift && r == R12))
+        .collect();
     let mut off = -8 * saved.len() as i32;
     let mut slot_offsets = vec![];
     for &(size, align) in &lowered.slots {

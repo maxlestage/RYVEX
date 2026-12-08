@@ -106,7 +106,7 @@ impl Memory {
             at = at.next_multiple_of(d.align.max(1) as u64);
             mem.symbols.insert(d.name.clone(), at);
             mem.write(at, &d.bytes);
-            at += d.bytes.len() as u64 + 1;
+            at += d.size() + 1;
         }
         for (i, f) in m.functions.iter().enumerate() {
             mem.symbols.insert(f.name.clone(), FUNC_BASE + 16 * i as u64);
@@ -115,7 +115,12 @@ impl Memory {
             let base = mem.symbols[&d.name];
             for r in &d.relocs {
                 let target = mem.symbols.get(&r.symbol).copied().unwrap_or(0);
-                mem.write(base + r.offset as u64, &target.wrapping_add(r.addend as u64).to_le_bytes());
+                let place = base + r.offset as u64;
+                let value = target.wrapping_add(r.addend as u64);
+                match r.form {
+                    ryvex_ir::RelocForm::Abs64 => mem.write(place, &value.to_le_bytes()),
+                    ryvex_ir::RelocForm::Rel32 => mem.write(place, &(value.wrapping_sub(place) as u32).to_le_bytes()),
+                }
             }
         }
         let stack_base = at.next_multiple_of(PAGE) + PAGE;
@@ -506,8 +511,8 @@ fn set(st: &mut State, frame: &mut Frame, v: Value, bits: u64) {
 /// The function of the module a call instruction calls, if it calls one.
 fn callee(prog: &Prog, frame: &Frame, inst: &Inst) -> Result<Option<usize>, String> {
     match inst {
-        Inst::Call(name, ..) => Ok(prog.names.get(name).copied()),
-        Inst::CallInd(p, ..) => {
+        Inst::Call(name, ..) | Inst::SwiftCall(ryvex_ir::Callee::Symbol(name), ..) => Ok(prog.names.get(name).copied()),
+        Inst::CallInd(p, ..) | Inst::SwiftCall(ryvex_ir::Callee::Value(p), ..) => {
             let Some(p) = frame.get(*p) else { return Err("an indirect call through an unknown address".into()) };
             let i = p.wrapping_sub(FUNC_BASE) / 16;
             if p >= FUNC_BASE && p % 16 == 0 && (i as usize) < prog.module.functions.len() {

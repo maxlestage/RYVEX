@@ -591,7 +591,10 @@ impl Parser {
                                 _ => a.unsupported = Some(w.clone()),
                             }
                         }
-                        "swiftself" | "swifterror" | "swiftasync" | "nest" => a.unsupported = Some(w.clone()),
+                        "swiftself" => a.swiftself = true,
+                        "swifterror" => a.swifterror = true,
+                        "swiftcc" => a.swiftcc = true,
+                        "swiftasync" | "swifttailcc" | "nest" => a.unsupported = Some(w.clone()),
                         _ => {
                             if self.is_punct('(') {
                                 self.skip_group()?;
@@ -640,16 +643,25 @@ impl Parser {
             "alias" => {
                 let ty = self.ty()?;
                 self.expect_punct(',')?;
-                let aliasee = self.typed_const()?;
+                // A constant expression is written without its type.
+                let aliasee = match self.peek() {
+                    Some(Tok::Ident(w)) if !is_type_word(w) => (Ty::Ptr, self.constant(&Ty::Ptr)?),
+                    _ => self.typed_const()?,
+                };
                 self.module.aliases.push(Alias { name, linkage, ty, aliasee, line });
             }
             _ => {
                 let ty = self.ty()?;
                 let init = if explicit_external { None } else { Some(self.constant(&ty)?) };
                 let mut align = None;
+                let mut section = None;
                 while self.toks.get(self.pos).is_some_and(|t| t.line == line) {
                     if self.eat_ident("align") {
                         align = Some(self.int()? as u64);
+                    } else if self.eat_ident("section") {
+                        if let Some(Tok::Str(s)) = self.peek() {
+                            section = Some(String::from_utf8_lossy(s).into_owned());
+                        }
                     } else {
                         self.pos += 1;
                     }
@@ -661,6 +673,7 @@ impl Parser {
                     ty,
                     init,
                     align,
+                    section,
                     thread_local,
                     line,
                 });
@@ -687,6 +700,8 @@ impl Parser {
                         ret_attrs.signext |= a.signext;
                         ret_attrs.zeroext |= a.zeroext;
                         ret_attrs.inreg |= a.inreg;
+                        ret_attrs.swiftcc |= a.swiftcc;
+                        ret_attrs.unsupported = ret_attrs.unsupported.take().or(a.unsupported);
                         if self.ident().is_some_and(|w| !is_type_word(w) && Linkage::from_name(w).is_none()) {
                             // A word `attrs` stops at, such as `asm`: not a function.
                             return self.unexpected("the type of the result");
@@ -907,6 +922,7 @@ impl Parser {
             }
             "alloca" => {
                 self.eat_ident("inalloca");
+                self.eat_ident("swifterror");
                 let ty = self.ty()?;
                 let mut count = None;
                 let mut align = 0;

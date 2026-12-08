@@ -210,7 +210,7 @@ pub fn run(f: &mut Function) -> bool {
                     memory.insert(access, x);
                     continue;
                 }
-                Inst::Call(..) | Inst::CallInd(..) | Inst::Sys(..) => {
+                Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..) | Inst::Sys(..) => {
                     memory.retain(|&(a, _, _), _| local.get(a.index()).copied().unwrap_or(false));
                     continue;
                 }

@@ -137,6 +137,8 @@ pub enum FOp {
     Mul = 0x59,
     Sub = 0x5c,
     Div = 0x5e,
+    /// The square root of the source.
+    Sqrt = 0x51,
 }
 
 /// Where a value of the frame is: a slot of the IR, or a spill slot.

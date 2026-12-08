@@ -71,8 +71,12 @@ const fn span(first: u8, last: u8) -> u128 {
 pub const CALLER_SAVED: u128 = span(R0, R0) | span(R3, R12) | span(F0, F13);
 
 /// The numbers of the system calls of Linux.
+pub const SYS_READ: u32 = 3;
 pub const SYS_WRITE: u32 = 4;
+pub const SYS_NANOSLEEP: u32 = 162;
 pub const SYS_EXIT_GROUP: u32 = 234;
+pub const SYS_CLOCK_GETTIME: u32 = 246;
+pub const SYS_GETRANDOM: u32 = 359;
 
 /// Bytes at the bottom of a frame: the back chain, and where a callee saves
 /// the condition register, its return address and the TOC pointer.
@@ -421,6 +425,12 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `fsqrt`, or `fsqrts`, which rounds the root to a single.
+    FSqrt {
+        double: bool,
+        dst: Reg,
+        src: Reg,
+    },
     /// A copy of a float register: an `f32` is there in the double format,
     /// so that this is also its conversion to `f64`.
     FMov {
@@ -498,6 +508,7 @@ impl MachInst for Inst {
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src }
+            | Inst::FSqrt { dst, src, .. }
             | Inst::FRound { dst, src }
             | Inst::CvtIF { dst, src, .. }
             | Inst::MovIF { dst, src, .. }
@@ -721,6 +732,7 @@ const FMULS: u32 = 0xec00_0032;
 const FDIVS: u32 = 0xec00_0024;
 const DOUBLE: u32 = 0x1000_0000;
 const FNEG: u32 = 0xfc00_0050;
+const FSQRTS: u32 = 0xec00_002c;
 const FMR: u32 = 0xfc00_0090;
 const FRSP: u32 = 0xfc00_0018;
 const FCMPU: u32 = 0xfc00_0000;
@@ -1211,6 +1223,9 @@ impl Asm {
                 })
             }
             Inst::FNeg { dst, src } => self.word(enc_x(FNEG, r(dst), 0, r(src))),
+            Inst::FSqrt { double, dst, src } => {
+                self.word(enc_x(FSQRTS | if *double { DOUBLE } else { 0 }, r(dst), 0, r(src)))
+            }
             Inst::FMov { dst, src } => self.fmr(r(dst), r(src)),
             Inst::FRound { dst, src } => self.word(enc_x(FRSP, r(dst), 0, r(src))),
             Inst::FCmp { cond, dst, a, b } => {
@@ -1510,6 +1525,9 @@ mod tests {
         assert_eq!(enc_x(FMULS | DOUBLE, f1, f2, 0) | (n(f3) << 6), 0xfc22_00f2);
         assert_eq!(enc_x(FMULS, f1, f2, 0) | (n(f3) << 6), 0xec22_00f2);
         assert_eq!(enc_x(FNEG, f1, 0, f2), 0xfc20_1050);
+        // fsqrt 1, 2; fsqrts 1, 2
+        assert_eq!(enc_x(FSQRTS | DOUBLE, f1, 0, f2), 0xfc20_102c);
+        assert_eq!(enc_x(FSQRTS, f1, 0, f2), 0xec20_102c);
         assert_eq!(enc_x(FMR, f1, 0, f2), 0xfc20_1090);
         assert_eq!(enc_x(FRSP, f1, 0, f2), 0xfc20_1018);
         assert_eq!(enc_x(FCMPU, 0, f2, f3), 0xfc02_1800);

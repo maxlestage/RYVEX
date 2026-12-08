@@ -127,11 +127,7 @@ impl<'f> Builder<'f> {
     }
 
     pub fn sys(&mut self, op: SysOp, args: Vec<Value>) -> Value {
-        let ty = match op {
-            SysOp::Write => Some(Type::I64),
-            SysOp::Exit => None,
-        };
-        self.push(Inst::Sys(op, args), ty)
+        self.push(Inst::Sys(op, args), op.signature().1)
     }
 
     pub fn term(&mut self, term: Term) {

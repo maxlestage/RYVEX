@@ -153,7 +153,9 @@ pub fn link_into(m: &mut Module) -> crate::Result<()> {
         for f in &m.functions {
             for b in &f.blocks {
                 for &v in &b.insts {
-                    if let ryvex_ir::Inst::Call(name, ..) | ryvex_ir::Inst::Addr(name) = f.inst(v)
+                    if let ryvex_ir::Inst::Call(name, ..)
+                    | ryvex_ir::Inst::SwiftCall(ryvex_ir::Callee::Symbol(name), ..)
+                    | ryvex_ir::Inst::Addr(name) = f.inst(v)
                         && !m.defines(name)
                         && rt.function(name).is_some()
                         && !wanted.contains(name)

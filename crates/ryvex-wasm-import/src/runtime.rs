@@ -1,37 +1,47 @@
 //! What the translated code calls besides its own functions: the helpers of
-//! the translation (copies, fills, the square root) and the imports RYVEX
+//! the translation (copies, fills, the lists of the process) and the imports RYVEX
 //! implements, all written in the IR.
 //!
 //! # WASI preview 1
 //!
-//! The functions of `wasi_snapshot_preview1` (or `wasi_unstable`) RYVEX
-//! provides, on top of `sys write` and `sys exit`:
+//! Every function of `wasi_snapshot_preview1` (or `wasi_unstable`) may be
+//! imported. What they do depends on [`crate::Options::system`]: without it
+//! a program sees the same world at every run (no arguments, no input,
+//! clocks at 0, a fixed sequence of random bytes); with it, the process it
+//! runs in.
 //!
 //! - `fd_write`: to stdout (1) and stderr (2); other descriptors give
 //!   `EBADF`. A short write stops the gathering and reports what was written.
-//! - `fd_read`: stdin is at its end (0 bytes); others give `EBADF`.
-//! - `fd_fdstat_get`: 0, 1 and 2 are character devices with every right;
-//!   `fd_close` succeeds on them; `fd_seek` gives `ESPIPE`;
-//!   `fd_prestat_get` and `fd_prestat_dir_name` give `EBADF` (no
-//!   preopened directory).
+//! - `fd_read`: from stdin (0), which without the system is at its end;
+//!   other descriptors give `EBADF`. A short read stops the scattering.
+//! - `fd_fdstat_get`, `fd_filestat_get`: 0, 1 and 2 are character devices
+//!   with every right; `fd_fdstat_set_flags`, `fd_sync`, `fd_datasync` and
+//!   `fd_close` succeed on them; `fd_seek` and `fd_tell` give `ESPIPE`.
 //! - `proc_exit`: exits with the code.
-//! - `args_sizes_get`, `args_get`, `environ_sizes_get`, `environ_get`: no
-//!   arguments, no environment.
-//! - `clock_time_get` gives 0 (the epoch) for every clock; `clock_res_get`
-//!   gives 1 ns.
-//! - `random_get` fills the buffer with a deterministic sequence
-//!   (xorshift64* from [`crate::Options::random_seed`]): reproducible, not
-//!   random.
+//! - `args_sizes_get`, `args_get`, `environ_sizes_get`, `environ_get`: the
+//!   arguments and the environment of the process (the native `main` is then
+//!   `main(argc, argv)`, and the environment follows `argv` as on Linux);
+//!   without the system, none.
+//! - `clock_time_get`: the clocks of the system (0 the real time, 1
+//!   monotonic, 2 and 3 the processor time of the process and of the
+//!   thread), or 0; `clock_res_get` gives 1 ns.
+//! - `random_get`: random bytes from the system, or a deterministic
+//!   sequence (xorshift64* from [`crate::Options::random_seed`]).
+//! - `poll_oneoff`: with subscriptions to clocks only, sleeps until the
+//!   first one and reports the clocks that fired; a subscription to a
+//!   descriptor is reported ready at once (reads and writes block).
 //! - `sched_yield` does nothing.
+//! - No file system and no sockets: there is no preopened directory
+//!   (`fd_prestat_get` and `fd_prestat_dir_name` give `EBADF`), and the
+//!   other functions on descriptors and paths give `EBADF`, `sock_*` give
+//!   `ENOTSOCK`, `proc_raise` gives `ENOSYS`.
 //!
 //! Errors on the arguments (a pointer out of memory) give `EFAULT`.
 
 use crate::decode::{FuncType, Import, ValType};
 use crate::translate::{Ctx, MEMORY, MEMORY_BYTES, Needs, PAGE, ir_type};
 use crate::{Error, ImportPolicy, Options};
-use ryvex_ir::{
-    BinOp, Block, Builder, CastOp, Data, FCond, Function, ICond, Inst, Linkage, Module, SysOp, Term, Type, Value,
-};
+use ryvex_ir::{BinOp, Block, Builder, CastOp, Data, Function, ICond, Inst, Linkage, Module, SysOp, Term, Type, Value};
 
 /// The functions the translation calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,8 +52,11 @@ pub(crate) enum Helper {
     MemSet,
     /// `(dst: ptr, value: ptr, n: i64)`: `n` 8-byte values.
     Fill8,
-    /// `(f64) -> f64`, correctly rounded.
-    Sqrt,
+    /// `(list: ptr, count: i32, size: i32) -> i32`: the sizes of the
+    /// arguments or of the environment of the process.
+    StringsSizes,
+    /// `(list: ptr, pointers: i32, buffer: i32) -> i32`: their copy.
+    StringsGet,
 }
 
 impl Helper {
@@ -52,22 +65,24 @@ impl Helper {
             Helper::MemMove => "__wasm_memmove",
             Helper::MemSet => "__wasm_memset",
             Helper::Fill8 => "__wasm_fill8",
-            Helper::Sqrt => "__wasm_sqrt",
+            Helper::StringsSizes => "__wasi_strings_sizes",
+            Helper::StringsGet => "__wasi_strings_get",
         }
         .into()
     }
 }
 
-/// The WASI functions RYVEX implements.
+/// The WASI functions: what RYVEX does for each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Wasi {
     FdWrite,
     FdRead,
-    FdClose,
-    FdSeek,
+    /// Succeeds on 0, 1 and 2.
+    FdOk,
+    /// `ESPIPE` on 0, 1 and 2.
+    FdNoSeek,
     FdFdstatGet,
-    FdPrestatGet,
-    FdPrestatDirName,
+    FdFilestatGet,
     ProcExit,
     ArgsSizesGet,
     ArgsGet,
@@ -76,54 +91,75 @@ pub(crate) enum Wasi {
     ClockTimeGet,
     ClockResGet,
     RandomGet,
+    PollOneoff,
     SchedYield,
+    /// Not provided: this error.
+    Refused(i64),
 }
 
-const WASI: &[(&str, Wasi)] = &[
-    ("fd_write", Wasi::FdWrite),
-    ("fd_read", Wasi::FdRead),
-    ("fd_close", Wasi::FdClose),
-    ("fd_seek", Wasi::FdSeek),
-    ("fd_fdstat_get", Wasi::FdFdstatGet),
-    ("fd_prestat_get", Wasi::FdPrestatGet),
-    ("fd_prestat_dir_name", Wasi::FdPrestatDirName),
-    ("proc_exit", Wasi::ProcExit),
-    ("args_sizes_get", Wasi::ArgsSizesGet),
-    ("args_get", Wasi::ArgsGet),
-    ("environ_sizes_get", Wasi::EnvironSizesGet),
-    ("environ_get", Wasi::EnvironGet),
-    ("clock_time_get", Wasi::ClockTimeGet),
-    ("clock_res_get", Wasi::ClockResGet),
-    ("random_get", Wasi::RandomGet),
-    ("sched_yield", Wasi::SchedYield),
+/// Every function of WASI preview 1: its name, its parameters (`i` an
+/// `i32`, `I` an `i64`; all return an `i32` but `proc_exit`), what it does.
+const WASI: &[(&str, &str, Wasi)] = &[
+    ("args_get", "ii", Wasi::ArgsGet),
+    ("args_sizes_get", "ii", Wasi::ArgsSizesGet),
+    ("environ_get", "ii", Wasi::EnvironGet),
+    ("environ_sizes_get", "ii", Wasi::EnvironSizesGet),
+    ("clock_res_get", "ii", Wasi::ClockResGet),
+    ("clock_time_get", "iIi", Wasi::ClockTimeGet),
+    ("fd_advise", "iIIi", Wasi::Refused(EBADF)),
+    ("fd_allocate", "iII", Wasi::Refused(EBADF)),
+    ("fd_close", "i", Wasi::FdOk),
+    ("fd_datasync", "i", Wasi::FdOk),
+    ("fd_fdstat_get", "ii", Wasi::FdFdstatGet),
+    ("fd_fdstat_set_flags", "ii", Wasi::FdOk),
+    ("fd_fdstat_set_rights", "iII", Wasi::Refused(EBADF)),
+    ("fd_filestat_get", "ii", Wasi::FdFilestatGet),
+    ("fd_filestat_set_size", "iI", Wasi::Refused(EBADF)),
+    ("fd_filestat_set_times", "iIIi", Wasi::Refused(EBADF)),
+    ("fd_pread", "iiiIi", Wasi::Refused(EBADF)),
+    ("fd_prestat_get", "ii", Wasi::Refused(EBADF)),
+    ("fd_prestat_dir_name", "iii", Wasi::Refused(EBADF)),
+    ("fd_pwrite", "iiiIi", Wasi::Refused(EBADF)),
+    ("fd_read", "iiii", Wasi::FdRead),
+    ("fd_readdir", "iiiIi", Wasi::Refused(EBADF)),
+    ("fd_renumber", "ii", Wasi::Refused(EBADF)),
+    ("fd_seek", "iIii", Wasi::FdNoSeek),
+    ("fd_sync", "i", Wasi::FdOk),
+    ("fd_tell", "ii", Wasi::FdNoSeek),
+    ("fd_write", "iiii", Wasi::FdWrite),
+    ("path_create_directory", "iii", Wasi::Refused(EBADF)),
+    ("path_filestat_get", "iiiii", Wasi::Refused(EBADF)),
+    ("path_filestat_set_times", "iiiiIIi", Wasi::Refused(EBADF)),
+    ("path_link", "iiiiiii", Wasi::Refused(EBADF)),
+    ("path_open", "iiiiiIIii", Wasi::Refused(EBADF)),
+    ("path_readlink", "iiiiii", Wasi::Refused(EBADF)),
+    ("path_remove_directory", "iii", Wasi::Refused(EBADF)),
+    ("path_rename", "iiiiii", Wasi::Refused(EBADF)),
+    ("path_symlink", "iiiii", Wasi::Refused(EBADF)),
+    ("path_unlink_file", "iii", Wasi::Refused(EBADF)),
+    ("poll_oneoff", "iiii", Wasi::PollOneoff),
+    ("proc_exit", "i", Wasi::ProcExit),
+    ("proc_raise", "i", Wasi::Refused(ENOSYS)),
+    ("sched_yield", "", Wasi::SchedYield),
+    ("random_get", "ii", Wasi::RandomGet),
+    ("sock_accept", "iii", Wasi::Refused(ENOTSOCK)),
+    ("sock_recv", "iiiiii", Wasi::Refused(ENOTSOCK)),
+    ("sock_send", "iiiii", Wasi::Refused(ENOTSOCK)),
+    ("sock_shutdown", "ii", Wasi::Refused(ENOTSOCK)),
 ];
 
 const EBADF: i64 = 8;
 const EFAULT: i64 = 21;
+const EINVAL: i64 = 28;
 const EIO: i64 = 29;
+const ENOSYS: i64 = 52;
+const ENOTSOCK: i64 = 57;
 const ESPIPE: i64 = 70;
 
-impl Wasi {
-    fn name(self) -> &'static str {
-        WASI.iter().find(|w| w.1 == self).expect("listed").0
-    }
-
-    fn signature(self) -> FuncType {
-        use ValType::*;
-        let (params, results): (&[ValType], &[ValType]) = match self {
-            Wasi::FdWrite | Wasi::FdRead => (&[I32, I32, I32, I32], &[I32]),
-            Wasi::FdClose => (&[I32], &[I32]),
-            Wasi::FdSeek => (&[I32, I64, I32, I32], &[I32]),
-            Wasi::FdFdstatGet | Wasi::FdPrestatGet => (&[I32, I32], &[I32]),
-            Wasi::FdPrestatDirName => (&[I32, I32, I32], &[I32]),
-            Wasi::ProcExit => (&[I32], &[]),
-            Wasi::ArgsSizesGet | Wasi::ArgsGet | Wasi::EnvironSizesGet | Wasi::EnvironGet => (&[I32, I32], &[I32]),
-            Wasi::ClockTimeGet => (&[I32, I64, I32], &[I32]),
-            Wasi::ClockResGet | Wasi::RandomGet => (&[I32, I32], &[I32]),
-            Wasi::SchedYield => (&[], &[I32]),
-        };
-        FuncType { params: params.to_vec(), results: results.to_vec() }
-    }
+/// The signature of the WASI function `name`.
+fn wasi_signature(name: &str, params: &str) -> FuncType {
+    let params = params.chars().map(|c| if c == 'I' { ValType::I64 } else { ValType::I32 }).collect();
+    FuncType { params, results: if name == "proc_exit" { vec![] } else { vec![ValType::I32] } }
 }
 
 /// What implements an imported function.
@@ -133,7 +169,8 @@ pub(crate) enum Host {
     EnvWrite,
     /// `env.exit(code: i32)`: `sys exit`.
     EnvExit,
-    Wasi(Wasi),
+    /// A function of WASI, with its name.
+    Wasi(Wasi, &'static str),
     /// A call to an external symbol.
     External(String),
 }
@@ -143,7 +180,7 @@ impl Host {
         match self {
             Host::EnvWrite => "__wasm_env_write".into(),
             Host::EnvExit => "__wasm_env_exit".into(),
-            Host::Wasi(w) => format!("__wasi_{}", w.name()),
+            Host::Wasi(_, name) => format!("__wasi_{name}"),
             Host::External(s) => s.clone(),
         }
     }
@@ -160,9 +197,9 @@ pub(crate) fn host_for(imp: &Import, ty: &FuncType, opts: &Options) -> Result<Ho
         }
     };
     if matches!(imp.module.as_str(), "wasi_snapshot_preview1" | "wasi_unstable")
-        && let Some(&(_, w)) = WASI.iter().find(|x| x.0 == imp.name)
+        && let Some(&(name, params, w)) = WASI.iter().find(|x| x.0 == imp.name)
     {
-        return check(w.signature(), Host::Wasi(w));
+        return check(wasi_signature(name, params), Host::Wasi(w, name));
     }
     // RYVEX's own host functions, when the signature is theirs.
     use ValType::*;
@@ -176,7 +213,7 @@ pub(crate) fn host_for(imp: &Import, ty: &FuncType, opts: &Options) -> Result<Ho
     match opts.imports {
         ImportPolicy::External => Ok(Host::External(imp.name.clone())),
         ImportPolicy::Error if imp.module.starts_with("wasi") => {
-            Err(Error::new(format!("unsupported: the WASI function {what} (RYVEX implements a subset of WASI)")))
+            Err(Error::new(format!("unsupported: the WASI function {what} (RYVEX implements WASI preview 1)")))
         }
         ImportPolicy::Error => Err(Error::new(format!(
             "unsupported: the imported function {what} (RYVEX provides WASI and env.write/env.exit; \
@@ -231,6 +268,17 @@ impl Fb<'_> {
         self.cast(CastOp::Bitcast, s, Type::Ptr)
     }
 
+    /// Returns `errno` (an `i32`) from the function if `bad` is not zero;
+    /// the code goes on in a new block.
+    fn fail_if(&mut self, bad: Value, errno: i64) {
+        let (fail, ok) = (self.block(), self.block());
+        self.b().br(bad, fail, ok);
+        self.goto(fail);
+        let e = self.iconst(Type::I32, errno);
+        self.b().ret(Some(e));
+        self.goto(ok);
+    }
+
     /// Sets the incoming values of phis made before their predecessors.
     fn add_incoming(&mut self, phi: Value, from: Block, v: Value) {
         if let Inst::Phi(list) = self.f.inst_mut(phi) {
@@ -258,26 +306,33 @@ fn memory(cx: &Ctx, fb: &mut Fb) -> Result<Mem, Error> {
     Ok(Mem { base, size })
 }
 
-/// The address of `len` bytes at `addr` (an `i32`); when they are out of
-/// memory, the function returns `errno` (an `i32`).
+/// The address of `len` bytes at `addr` (an `i32`, or an `i64` below 2^33);
+/// when they are out of memory, the function returns `errno` (an `i32`).
 fn guard(fb: &mut Fb, mem: &Mem, addr: Value, len: Value, errno: i64) -> Value {
-    let a = fb.cast(CastOp::Zext, addr, Type::I64);
+    let a = if fb.f.value_type(addr) == Type::I32 { fb.cast(CastOp::Zext, addr, Type::I64) } else { addr };
     let len = if fb.f.value_type(len) == Type::I32 { fb.cast(CastOp::Zext, len, Type::I64) } else { len };
     let end = fb.bin(BinOp::Add, a, len);
     let bad = fb.icmp(ICond::Ugt, end, mem.size);
-    let fail = fb.block();
-    let ok = fb.block();
-    fb.b().br(bad, fail, ok);
-    fb.goto(fail);
-    let e = fb.iconst(Type::I32, errno);
-    fb.b().ret(Some(e));
-    fb.goto(ok);
+    fb.fail_if(bad, errno);
     fb.ptr_add(mem.base, a)
+}
+
+/// As [`guard`], for a length known here.
+fn guard_n(fb: &mut Fb, mem: &Mem, addr: Value, len: i64, errno: i64) -> Value {
+    let len = fb.iconst(Type::I64, len);
+    guard(fb, mem, addr, len, errno)
 }
 
 fn ret_i32(fb: &mut Fb, x: i64) {
     let v = fb.iconst(Type::I32, x);
     fb.b().ret(Some(v));
+}
+
+/// Goes on only for the descriptors 0, 1 and 2; the others return `EBADF`.
+fn standard_fd(fb: &mut Fb, fd: Value) {
+    let two = fb.iconst(Type::I32, 2);
+    let bad = fb.icmp(ICond::Ugt, fd, two);
+    fb.fail_if(bad, EBADF);
 }
 
 /// The function implementing an import.
@@ -287,11 +342,7 @@ pub(crate) fn host_function(cx: &Ctx, needs: &mut Needs, h: &Host, ty: &FuncType
     f.linkage = Linkage::Local;
     let p = Builder::new(&mut f).params();
     let mut fb = Fb { f: &mut f, cur: Block(0) };
-    let fd_ok = |fb: &mut Fb, fd: Value| {
-        // 0, 1 or 2.
-        let two = fb.iconst(Type::I32, 2);
-        fb.icmp(ICond::Ule, fd, two)
-    };
+    let system = cx.opts.system;
     match h {
         Host::External(_) => unreachable!("external functions are not defined"),
         Host::EnvWrite => {
@@ -312,99 +363,134 @@ pub(crate) fn host_function(cx: &Ctx, needs: &mut Needs, h: &Host, ty: &FuncType
             fb.b().sys(SysOp::Exit, vec![p[0]]);
             fb.b().term(Term::Trap);
         }
-        Host::Wasi(w) => match w {
+        Host::Wasi(w, _) => match w {
             Wasi::ProcExit => {
                 fb.b().sys(SysOp::Exit, vec![p[0]]);
                 fb.b().term(Term::Trap);
             }
             Wasi::SchedYield => ret_i32(&mut fb, 0),
-            Wasi::FdWrite => fd_write(cx, &mut fb, &p)?,
+            Wasi::Refused(errno) => ret_i32(&mut fb, *errno),
+            Wasi::FdWrite => fd_io(cx, &mut fb, &p, SysOp::Write)?,
+            Wasi::FdRead if system => fd_io(cx, &mut fb, &p, SysOp::Read)?,
             Wasi::FdRead => {
                 // stdin is empty; other descriptors cannot be read.
                 let mem = memory(cx, &mut fb)?;
                 let zero = fb.iconst(Type::I32, 0);
-                let is_stdin = fb.icmp(ICond::Eq, p[0], zero);
-                let (yes, no) = (fb.block(), fb.block());
-                fb.b().br(is_stdin, yes, no);
-                fb.goto(no);
-                ret_i32(&mut fb, EBADF);
-                fb.goto(yes);
-                let four = fb.iconst(Type::I64, 4);
-                let at = guard(&mut fb, &mem, p[3], four, EFAULT);
+                let other = fb.icmp(ICond::Ne, p[0], zero);
+                fb.fail_if(other, EBADF);
+                let at = guard_n(&mut fb, &mem, p[3], 4, EFAULT);
                 fb.b().store(zero, at, 0);
                 ret_i32(&mut fb, 0);
             }
-            Wasi::FdClose | Wasi::FdSeek => {
-                let ok = fd_ok(&mut fb, p[0]);
-                let (yes, no) = (fb.block(), fb.block());
-                fb.b().br(ok, yes, no);
-                fb.goto(no);
-                ret_i32(&mut fb, EBADF);
-                fb.goto(yes);
-                ret_i32(&mut fb, if *w == Wasi::FdClose { 0 } else { ESPIPE });
+            Wasi::FdOk | Wasi::FdNoSeek => {
+                standard_fd(&mut fb, p[0]);
+                ret_i32(&mut fb, if *w == Wasi::FdOk { 0 } else { ESPIPE });
             }
             Wasi::FdFdstatGet => {
                 let mem = memory(cx, &mut fb)?;
-                let ok = fd_ok(&mut fb, p[0]);
-                let (yes, no) = (fb.block(), fb.block());
-                fb.b().br(ok, yes, no);
-                fb.goto(no);
-                ret_i32(&mut fb, EBADF);
-                fb.goto(yes);
-                let size = fb.iconst(Type::I64, 24);
-                let at = guard(&mut fb, &mem, p[1], size, EFAULT);
+                standard_fd(&mut fb, p[0]);
+                let at = guard_n(&mut fb, &mem, p[1], 24, EFAULT);
                 // A character device, no flags, every right.
                 let kind = fb.iconst(Type::I64, 2);
                 let all = fb.iconst(Type::I64, -1);
-                let zero = fb.iconst(Type::I64, 0);
                 fb.b().store(kind, at, 0);
                 fb.b().store(all, at, 8);
-                fb.b().store(zero, at, 16);
+                fb.b().store(all, at, 16);
                 ret_i32(&mut fb, 0);
             }
-            Wasi::FdPrestatGet | Wasi::FdPrestatDirName => ret_i32(&mut fb, EBADF),
+            Wasi::FdFilestatGet => {
+                let mem = memory(cx, &mut fb)?;
+                standard_fd(&mut fb, p[0]);
+                let at = guard_n(&mut fb, &mem, p[1], 64, EFAULT);
+                // device, inode, type (a character device), links, size,
+                // three times.
+                for (i, x) in [0, 0, 2, 1, 0, 0, 0, 0].into_iter().enumerate() {
+                    let v = fb.iconst(Type::I64, x);
+                    fb.b().store(v, at, 8 * i as i32);
+                }
+                ret_i32(&mut fb, 0);
+            }
+            Wasi::ArgsSizesGet | Wasi::EnvironSizesGet | Wasi::ArgsGet | Wasi::EnvironGet if system => {
+                // The lists of the process, kept by the native `main`.
+                let args = matches!(w, Wasi::ArgsSizesGet | Wasi::ArgsGet);
+                let helper = if matches!(w, Wasi::ArgsSizesGet | Wasi::EnvironSizesGet) {
+                    Helper::StringsSizes
+                } else {
+                    Helper::StringsGet
+                };
+                needs.helpers.insert(helper);
+                let at = fb.b().addr(if args { ARGV } else { ENVP });
+                let list = fb.b().load(Type::Ptr, at, 0);
+                let r = fb.b().call(helper.symbol(), vec![list, p[0], p[1]], Some(Type::I32));
+                fb.b().ret(Some(r));
+            }
             Wasi::ArgsSizesGet | Wasi::EnvironSizesGet => {
                 let mem = memory(cx, &mut fb)?;
-                let four = fb.iconst(Type::I64, 4);
                 let zero = fb.iconst(Type::I32, 0);
-                let a = guard(&mut fb, &mem, p[0], four, EFAULT);
+                let a = guard_n(&mut fb, &mem, p[0], 4, EFAULT);
                 fb.b().store(zero, a, 0);
-                let b = guard(&mut fb, &mem, p[1], four, EFAULT);
+                let b = guard_n(&mut fb, &mem, p[1], 4, EFAULT);
                 fb.b().store(zero, b, 0);
                 ret_i32(&mut fb, 0);
             }
             Wasi::ArgsGet | Wasi::EnvironGet => ret_i32(&mut fb, 0),
+            Wasi::ClockTimeGet if system => {
+                let mem = memory(cx, &mut fb)?;
+                let at = guard_n(&mut fb, &mem, p[2], 8, EFAULT);
+                let t = now(&mut fb, p[0], EINVAL);
+                fb.b().store(t, at, 0);
+                ret_i32(&mut fb, 0);
+            }
             Wasi::ClockTimeGet | Wasi::ClockResGet => {
                 let mem = memory(cx, &mut fb)?;
-                let eight = fb.iconst(Type::I64, 8);
                 let out = if *w == Wasi::ClockTimeGet { p[2] } else { p[1] };
-                let at = guard(&mut fb, &mem, out, eight, EFAULT);
+                let at = guard_n(&mut fb, &mem, out, 8, EFAULT);
                 let v = fb.iconst(Type::I64, if *w == Wasi::ClockTimeGet { 0 } else { 1 });
                 fb.b().store(v, at, 0);
                 ret_i32(&mut fb, 0);
             }
+            Wasi::RandomGet if system => system_random(cx, &mut fb, &p)?,
             Wasi::RandomGet => random_get(cx, needs, &mut fb, &p)?,
+            Wasi::PollOneoff => poll_oneoff(cx, &mut fb, &p)?,
         },
     }
     Ok(f)
 }
 
-/// `fd_write(fd, iovs, iovs_len, nwritten) -> errno`.
-fn fd_write(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
+/// The time of clock `id` in nanoseconds (an `i64`) from `sys clock`; the
+/// function returns `errno` for a clock the system does not have.
+fn now(fb: &mut Fb, id: Value, errno: i64) -> Value {
+    let slot = fb.b().slot(16, 8);
+    let r = fb.b().sys(SysOp::Clock, vec![id, slot]);
+    let zero = fb.iconst(Type::I64, 0);
+    let failed = fb.icmp(ICond::Slt, r, zero);
+    fb.fail_if(failed, errno);
+    let sec = fb.b().load(Type::I64, slot, 0);
+    let nsec = fb.b().load(Type::I64, slot, 8);
+    let billion = fb.iconst(Type::I64, 1_000_000_000);
+    let ns = fb.bin(BinOp::Mul, sec, billion);
+    fb.bin(BinOp::Add, ns, nsec)
+}
+
+/// `fd_write(fd, iovs, iovs_len, nwritten) -> errno` with `sys write`, to
+/// stdout and stderr; `fd_read`, of the same shape, with `sys read`, from
+/// stdin.
+fn fd_io(cx: &Ctx, fb: &mut Fb, p: &[Value], op: SysOp) -> Result<(), Error> {
     let mem = memory(cx, fb)?;
-    let (fd, iovs, count, nwritten) = (p[0], p[1], p[2], p[3]);
-    let one = fb.iconst(Type::I32, 1);
-    let two = fb.iconst(Type::I32, 2);
-    let c1 = fb.icmp(ICond::Eq, fd, one);
-    let c2 = fb.icmp(ICond::Eq, fd, two);
-    let out = fb.bin(BinOp::Or, c1, c2);
-    let (start, bad_fd) = (fb.block(), fb.block());
-    fb.b().br(out, start, bad_fd);
-    fb.goto(bad_fd);
-    ret_i32(fb, EBADF);
+    let (fd, iovs, count, ndone) = (p[0], p[1], p[2], p[3]);
+    let bad_fd = if op == SysOp::Read {
+        let zero = fb.iconst(Type::I32, 0);
+        fb.icmp(ICond::Ne, fd, zero)
+    } else {
+        let one = fb.iconst(Type::I32, 1);
+        let two = fb.iconst(Type::I32, 2);
+        let c1 = fb.icmp(ICond::Ne, fd, one);
+        let c2 = fb.icmp(ICond::Ne, fd, two);
+        fb.bin(BinOp::And, c1, c2)
+    };
+    fb.fail_if(bad_fd, EBADF);
 
     // The vector of (buf: i32, len: i32) pairs must be in memory.
-    fb.goto(start);
     let n64 = fb.cast(CastOp::Zext, count, Type::I64);
     let eight = fb.iconst(Type::I64, 8);
     let bytes = fb.bin(BinOp::Mul, n64, eight);
@@ -426,17 +512,13 @@ fn fd_write(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
     let len = fb.b().load(Type::I32, at, 4);
     let len64 = fb.cast(CastOp::Zext, len, Type::I64);
     let ptr = guard(fb, &mem, buf, len64, EFAULT);
-    let r = fb.b().sys(SysOp::Write, vec![fd, ptr, len64]);
+    let r = fb.b().sys(op, vec![fd, ptr, len64]);
     let failed = fb.icmp(ICond::Slt, r, zero);
-    let (io_error, written) = (fb.block(), fb.block());
-    fb.b().br(failed, io_error, written);
-    fb.goto(io_error);
-    ret_i32(fb, EIO);
-    fb.goto(written);
+    fb.fail_if(failed, EIO);
     let new_total = fb.bin(BinOp::Add, total, r);
     let one64 = fb.iconst(Type::I64, 1);
     let next = fb.bin(BinOp::Add, i, one64);
-    // A short write ends the gathering.
+    // A short read or write ends the loop.
     let short = fb.icmp(ICond::Ult, r, len64);
     let back = fb.cur;
     fb.b().br(short, done, head);
@@ -445,12 +527,316 @@ fn fd_write(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
 
     fb.goto(done);
     let sum = fb.b().phi(Type::I64, vec![(head, total), (back, new_total)]);
-    let four = fb.iconst(Type::I64, 4);
-    let at = guard(fb, &mem, nwritten, four, EFAULT);
+    let at = guard_n(fb, &mem, ndone, 4, EFAULT);
     let sum32 = fb.cast(CastOp::Trunc, sum, Type::I32);
     fb.b().store(sum32, at, 0);
     ret_i32(fb, 0);
     Ok(())
+}
+
+/// `random_get(buf, len) -> errno` with `sys random`, called until the
+/// buffer is full.
+fn system_random(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
+    let mem = memory(cx, fb)?;
+    let len = fb.cast(CastOp::Zext, p[1], Type::I64);
+    let buf = guard(fb, &mem, p[0], len, EFAULT);
+    let zero = fb.iconst(Type::I64, 0);
+    let entry = fb.cur;
+    let (head, body, done) = (fb.block(), fb.block(), fb.block());
+    fb.b().jump(head);
+    fb.goto(head);
+    let filled = fb.b().phi(Type::I64, vec![(entry, zero)]);
+    let more = fb.icmp(ICond::Ult, filled, len);
+    fb.b().br(more, body, done);
+    fb.goto(body);
+    let at = fb.ptr_add(buf, filled);
+    let left = fb.bin(BinOp::Sub, len, filled);
+    let r = fb.b().sys(SysOp::Random, vec![at, left]);
+    let failed = fb.icmp(ICond::Sle, r, zero);
+    fb.fail_if(failed, EIO);
+    let next = fb.bin(BinOp::Add, filled, r);
+    let back = fb.cur;
+    fb.b().jump(head);
+    fb.add_incoming(filled, back, next);
+    fb.goto(done);
+    ret_i32(fb, 0);
+    Ok(())
+}
+
+/// `poll_oneoff(subscriptions, events, count, nevents) -> errno`.
+///
+/// A subscription is 48 bytes: the user's data (8 bytes), then its kind at
+/// 8 (0 a clock, 1 and 2 a descriptor to read or write); for a clock, its
+/// number at 16, the time at 24 and at 40 flags whose bit 0 says the time is
+/// absolute rather than a delay. An event is 32 bytes: the user's data, an
+/// error at 8 (16 bits), the kind at 10.
+///
+/// With a descriptor among the subscriptions nothing waits, and the
+/// descriptors are reported ready: reading and writing block. With clocks
+/// only, the function sleeps for the shortest delay, then reports the
+/// clocks that have fired.
+fn poll_oneoff(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
+    let system = cx.opts.system;
+    let mem = memory(cx, fb)?;
+    let n = fb.cast(CastOp::Zext, p[2], Type::I64);
+    let zero = fb.iconst(Type::I64, 0);
+    let one = fb.iconst(Type::I64, 1);
+    let zero8 = fb.iconst(Type::I8, 0);
+    let none = fb.icmp(ICond::Eq, n, zero);
+    fb.fail_if(none, EINVAL);
+    let c48 = fb.iconst(Type::I64, 48);
+    let c32 = fb.iconst(Type::I64, 32);
+    let sub_bytes = fb.bin(BinOp::Mul, n, c48);
+    let subs = guard(fb, &mem, p[0], sub_bytes, EFAULT);
+    let event_bytes = fb.bin(BinOp::Mul, n, c32);
+    let events = guard(fb, &mem, p[1], event_bytes, EFAULT);
+    let nevents = guard_n(fb, &mem, p[3], 4, EFAULT);
+
+    // The delay of the clock subscription at `sub`, from now.
+    let delay = |fb: &mut Fb, sub: Value| -> Value {
+        let t = fb.b().load(Type::I64, sub, 24);
+        let flags = fb.b().load(Type::I16, sub, 40);
+        let one16 = fb.iconst(Type::I16, 1);
+        let abs = fb.bin(BinOp::And, flags, one16);
+        let (absolute, join) = (fb.block(), fb.block());
+        let from = fb.cur;
+        fb.b().br(abs, absolute, join);
+        fb.goto(absolute);
+        let left = if system {
+            let id = fb.b().load(Type::I32, sub, 16);
+            let t0 = now(fb, id, EINVAL);
+            let past = fb.icmp(ICond::Uge, t0, t);
+            let d = fb.bin(BinOp::Sub, t, t0);
+            let zero = fb.iconst(Type::I64, 0);
+            fb.select(past, zero, d)
+        } else {
+            // The clocks are at 0.
+            t
+        };
+        let from_abs = fb.cur;
+        fb.b().jump(join);
+        fb.goto(join);
+        fb.b().phi(Type::I64, vec![(from, t), (from_abs, left)])
+    };
+
+    // First the shortest delay, and whether a descriptor is waited for.
+    let entry = fb.cur;
+    let (head, body, is_clock, next, scanned) = (fb.block(), fb.block(), fb.block(), fb.block(), fb.block());
+    let forever = fb.iconst(Type::I64, -1);
+    fb.b().jump(head);
+    fb.goto(head);
+    let i = fb.b().phi(Type::I64, vec![(entry, zero)]);
+    let shortest = fb.b().phi(Type::I64, vec![(entry, forever)]);
+    let fds = fb.b().phi(Type::I64, vec![(entry, zero)]);
+    let more = fb.icmp(ICond::Ult, i, n);
+    fb.b().br(more, body, scanned);
+    fb.goto(body);
+    let off = fb.bin(BinOp::Mul, i, c48);
+    let sub = fb.ptr_add(subs, off);
+    let kind = fb.b().load(Type::I8, sub, 8);
+    let clock = fb.icmp(ICond::Eq, kind, zero8);
+    fb.b().br(clock, is_clock, next);
+    fb.goto(is_clock);
+    let d = delay(fb, sub);
+    let less = fb.icmp(ICond::Ult, d, shortest);
+    let min = fb.select(less, d, shortest);
+    let from_clock = fb.cur;
+    fb.b().jump(next);
+    fb.goto(next);
+    let shortest2 = fb.b().phi(Type::I64, vec![(body, shortest), (from_clock, min)]);
+    let fds2 = fb.b().phi(Type::I64, vec![(body, one), (from_clock, fds)]);
+    let i2 = fb.bin(BinOp::Add, i, one);
+    fb.b().jump(head);
+    fb.add_incoming(i, next, i2);
+    fb.add_incoming(shortest, next, shortest2);
+    fb.add_incoming(fds, next, fds2);
+
+    // Then the wait.
+    fb.goto(scanned);
+    if system {
+        let (sleep, after) = (fb.block(), fb.block());
+        let no_fd = fb.icmp(ICond::Eq, fds, zero);
+        fb.b().br(no_fd, sleep, after);
+        fb.goto(sleep);
+        let slot = fb.b().slot(16, 8);
+        let billion = fb.iconst(Type::I64, 1_000_000_000);
+        let sec = fb.bin(BinOp::UDiv, shortest, billion);
+        let nsec = fb.bin(BinOp::URem, shortest, billion);
+        fb.b().store(sec, slot, 0);
+        fb.b().store(nsec, slot, 8);
+        fb.b().sys(SysOp::Sleep, vec![slot]);
+        fb.b().jump(after);
+        fb.goto(after);
+    }
+
+    // Then the events: the descriptors if there are some, else the clocks
+    // whose delay is over.
+    let entry = fb.cur;
+    let (head, body, is_clock, is_fd, fire, next, done) =
+        (fb.block(), fb.block(), fb.block(), fb.block(), fb.block(), fb.block(), fb.block());
+    fb.b().jump(head);
+    fb.goto(head);
+    let i = fb.b().phi(Type::I64, vec![(entry, zero)]);
+    let count = fb.b().phi(Type::I64, vec![(entry, zero)]);
+    let more = fb.icmp(ICond::Ult, i, n);
+    fb.b().br(more, body, done);
+    fb.goto(body);
+    let off = fb.bin(BinOp::Mul, i, c48);
+    let sub = fb.ptr_add(subs, off);
+    let kind = fb.b().load(Type::I8, sub, 8);
+    let clock = fb.icmp(ICond::Eq, kind, zero8);
+    fb.b().br(clock, is_clock, is_fd);
+    fb.goto(is_fd);
+    fb.b().jump(fire);
+    fb.goto(is_clock);
+    let d = delay(fb, sub);
+    // After the sleep an absolute time is reached; a delay is compared with
+    // the one slept.
+    let due = fb.icmp(ICond::Ule, d, shortest);
+    let no_fd = fb.icmp(ICond::Eq, fds, zero);
+    let fires = fb.bin(BinOp::And, due, no_fd);
+    let from_clock = fb.cur;
+    fb.b().br(fires, fire, next);
+    fb.goto(fire);
+    let eoff = fb.bin(BinOp::Mul, count, c32);
+    let event = fb.ptr_add(events, eoff);
+    let user = fb.b().load(Type::I64, sub, 0);
+    fb.b().store(user, event, 0);
+    // No error, the kind, nothing known of the descriptor.
+    let kind64 = fb.cast(CastOp::Zext, kind, Type::I64);
+    let c16 = fb.iconst(Type::I64, 16);
+    let word = fb.bin(BinOp::Shl, kind64, c16);
+    fb.b().store(word, event, 8);
+    fb.b().store(zero, event, 16);
+    fb.b().store(zero, event, 24);
+    let count1 = fb.bin(BinOp::Add, count, one);
+    fb.b().jump(next);
+    fb.goto(next);
+    let count2 = fb.b().phi(Type::I64, vec![(from_clock, count), (fire, count1)]);
+    let i2 = fb.bin(BinOp::Add, i, one);
+    fb.b().jump(head);
+    fb.add_incoming(i, next, i2);
+    fb.add_incoming(count, next, count2);
+    fb.goto(done);
+    let count32 = fb.cast(CastOp::Trunc, count, Type::I32);
+    fb.b().store(count32, nevents, 0);
+    ret_i32(fb, 0);
+    Ok(())
+}
+
+/// Where the native `main` keeps its `argv`, and the environment after it.
+pub(crate) const ARGV: &str = "__wasi_argv";
+pub(crate) const ENVP: &str = "__wasi_envp";
+
+/// `strings_sizes(list: ptr, count: i32, size: i32) -> errno`: writes at
+/// `count` and `size`, in memory, how many strings a list of the process
+/// holds (C strings, the list ended by a null pointer, or null itself for an
+/// empty list) and how many bytes they take with their final zeros.
+fn strings_sizes(cx: &Ctx) -> Result<Function, Error> {
+    let mut f = helper_function(Helper::StringsSizes, vec![Type::Ptr, Type::I32, Type::I32], Some(Type::I32));
+    let p = Builder::new(&mut f).params();
+    let mut fb = Fb { f: &mut f, cur: Block(0) };
+    let mem = memory(cx, &mut fb)?;
+    let count_at = guard_n(&mut fb, &mem, p[1], 4, EFAULT);
+    let size_at = guard_n(&mut fb, &mem, p[2], 4, EFAULT);
+    let zero = fb.iconst(Type::I64, 0);
+    let one = fb.iconst(Type::I64, 1);
+    let eight = fb.iconst(Type::I64, 8);
+    let list = fb.cast(CastOp::Bitcast, p[0], Type::I64);
+    let entry = fb.cur;
+    let (head, string, chars, counted, done) = (fb.block(), fb.block(), fb.block(), fb.block(), fb.block());
+    let empty = fb.icmp(ICond::Eq, list, zero);
+    fb.b().br(empty, done, head);
+    fb.goto(head);
+    let i = fb.b().phi(Type::I64, vec![(entry, zero)]);
+    let size = fb.b().phi(Type::I64, vec![(entry, zero)]);
+    let off = fb.bin(BinOp::Mul, i, eight);
+    let at = fb.ptr_add(list, off);
+    let s = fb.b().load(Type::I64, at, 0);
+    let end = fb.icmp(ICond::Eq, s, zero);
+    fb.b().br(end, done, string);
+    // The length of the string, with its zero.
+    fb.goto(string);
+    fb.b().jump(chars);
+    fb.goto(chars);
+    let j = fb.b().phi(Type::I64, vec![(string, zero)]);
+    let cp = fb.ptr_add(s, j);
+    let c = fb.b().load(Type::I8, cp, 0);
+    let j1 = fb.bin(BinOp::Add, j, one);
+    fb.add_incoming(j, chars, j1);
+    fb.b().br(c, chars, counted);
+    fb.goto(counted);
+    let size1 = fb.bin(BinOp::Add, size, j1);
+    let i1 = fb.bin(BinOp::Add, i, one);
+    fb.b().jump(head);
+    fb.add_incoming(i, counted, i1);
+    fb.add_incoming(size, counted, size1);
+    fb.goto(done);
+    let n = fb.b().phi(Type::I64, vec![(entry, zero), (head, i)]);
+    let total = fb.b().phi(Type::I64, vec![(entry, zero), (head, size)]);
+    let n32 = fb.cast(CastOp::Trunc, n, Type::I32);
+    let total32 = fb.cast(CastOp::Trunc, total, Type::I32);
+    fb.b().store(n32, count_at, 0);
+    fb.b().store(total32, size_at, 0);
+    ret_i32(&mut fb, 0);
+    Ok(f)
+}
+
+/// `strings_get(list: ptr, pointers: i32, buffer: i32) -> errno`: copies
+/// the strings of a list of the process into memory at `buffer`, one after
+/// the other, and writes the address of each at `pointers`.
+fn strings_get(cx: &Ctx) -> Result<Function, Error> {
+    let mut f = helper_function(Helper::StringsGet, vec![Type::Ptr, Type::I32, Type::I32], Some(Type::I32));
+    let p = Builder::new(&mut f).params();
+    let mut fb = Fb { f: &mut f, cur: Block(0) };
+    let mem = memory(cx, &mut fb)?;
+    let zero = fb.iconst(Type::I64, 0);
+    let one = fb.iconst(Type::I64, 1);
+    let four = fb.iconst(Type::I64, 4);
+    let eight = fb.iconst(Type::I64, 8);
+    let list = fb.cast(CastOp::Bitcast, p[0], Type::I64);
+    let pointers = fb.cast(CastOp::Zext, p[1], Type::I64);
+    let buffer = fb.cast(CastOp::Zext, p[2], Type::I64);
+    let entry = fb.cur;
+    let (head, string, chars, copied, done) = (fb.block(), fb.block(), fb.block(), fb.block(), fb.block());
+    let empty = fb.icmp(ICond::Eq, list, zero);
+    fb.b().br(empty, done, head);
+    fb.goto(head);
+    let i = fb.b().phi(Type::I64, vec![(entry, zero)]);
+    let to = fb.b().phi(Type::I64, vec![(entry, buffer)]);
+    let off = fb.bin(BinOp::Mul, i, eight);
+    let at = fb.ptr_add(list, off);
+    let s = fb.b().load(Type::I64, at, 0);
+    let end = fb.icmp(ICond::Eq, s, zero);
+    fb.b().br(end, done, string);
+    fb.goto(string);
+    let slot = fb.bin(BinOp::Mul, i, four);
+    let slot = fb.bin(BinOp::Add, pointers, slot);
+    let slot = guard_n(&mut fb, &mem, slot, 4, EFAULT);
+    let to32 = fb.cast(CastOp::Trunc, to, Type::I32);
+    fb.b().store(to32, slot, 0);
+    let before = fb.cur;
+    fb.b().jump(chars);
+    fb.goto(chars);
+    let j = fb.b().phi(Type::I64, vec![(before, zero)]);
+    let cp = fb.ptr_add(s, j);
+    let c = fb.b().load(Type::I8, cp, 0);
+    let dst = fb.bin(BinOp::Add, to, j);
+    let dst = guard_n(&mut fb, &mem, dst, 1, EFAULT);
+    fb.b().store(c, dst, 0);
+    let j1 = fb.bin(BinOp::Add, j, one);
+    let back = fb.cur;
+    fb.add_incoming(j, back, j1);
+    fb.b().br(c, chars, copied);
+    fb.goto(copied);
+    let to1 = fb.bin(BinOp::Add, to, j1);
+    let i1 = fb.bin(BinOp::Add, i, one);
+    fb.b().jump(head);
+    fb.add_incoming(i, copied, i1);
+    fb.add_incoming(to, copied, to1);
+    fb.goto(done);
+    ret_i32(&mut fb, 0);
+    Ok(f)
 }
 
 const RANDOM_STATE: &str = "__wasi_random_state";
@@ -505,8 +891,24 @@ pub(crate) fn add_helpers(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Resu
             Helper::MemMove => memmove(),
             Helper::MemSet => memset(),
             Helper::Fill8 => fill8(),
-            Helper::Sqrt => sqrt(),
+            Helper::StringsSizes => strings_sizes(cx)?,
+            Helper::StringsGet => strings_get(cx)?,
         });
+    }
+    if cx.opts.system {
+        // Null until the native `main` runs: no arguments, no environment.
+        for name in [ARGV, ENVP] {
+            out.data.push(Data {
+                name: name.into(),
+                linkage: Linkage::Local,
+                writable: true,
+                align: 8,
+                bytes: vec![0; 8],
+                zeros: 0,
+                section: None,
+                relocs: vec![],
+            });
+        }
     }
     if out.function("__wasi_random_get").is_some() {
         let seed = cx.opts.random_seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -516,6 +918,8 @@ pub(crate) fn add_helpers(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Resu
             writable: true,
             align: 8,
             bytes: seed.to_le_bytes().to_vec(),
+            zeros: 0,
+            section: None,
             relocs: vec![],
         });
     }
@@ -685,201 +1089,4 @@ fn fill8() -> Function {
     );
     fb.b().ret(None);
     f
-}
-
-/// The correctly rounded square root of an `f64`, digit by digit on the
-/// integer mantissa.
-///
-/// A positive finite `x` is `m * 2^e`, `m` an integer of 53 bits (subnormals
-/// normalized), `e` made even by doubling `m`. The integer root `q` of
-/// `m * 2^54` has 54 bits: the 53 of the result and one to round with; the
-/// remainder tells whether bits below are not all zero. The root is
-/// `(q / 2) * 2^(e / 2 - 26)`.
-fn sqrt() -> Function {
-    let mut f = helper_function(Helper::Sqrt, vec![Type::F64], Some(Type::F64));
-    let p = Builder::new(&mut f).params();
-    let mut fb = Fb { f: &mut f, cur: Block(0) };
-    let x = p[0];
-    let k = |fb: &mut Fb, v: i64| fb.iconst(Type::I64, v);
-    let bits = fb.cast(CastOp::Bitcast, x, Type::I64);
-    let c52 = k(&mut fb, 52);
-    let e_mask = k(&mut fb, 0x7ff);
-    let e_shifted = fb.bin(BinOp::LShr, bits, c52);
-    let exp = fb.bin(BinOp::And, e_shifted, e_mask);
-    // NaN, infinities, zeros and negative numbers.
-    let fzero = fb.b().fconst(Type::F64, 0.0);
-    let not_finite = fb.icmp(ICond::Eq, exp, e_mask);
-    let is_zero = fb.b().fcmp(FCond::Eq, x, fzero);
-    let negative = fb.b().fcmp(FCond::Lt, x, fzero);
-    let s1 = fb.bin(BinOp::Or, not_finite, is_zero);
-    let special = fb.bin(BinOp::Or, s1, negative);
-    let (sp, normal) = (fb.block(), fb.block());
-    fb.b().br(special, sp, normal);
-    fb.goto(sp);
-    let nan_bits = k(&mut fb, 0x7ff8_0000_0000_0000);
-    let nan = fb.cast(CastOp::Bitcast, nan_bits, Type::F64);
-    // x + x: a quiet NaN for a NaN, x itself for infinities and zeros.
-    let same = fb.bin(BinOp::FAdd, x, x);
-    let r = fb.select(negative, nan, same);
-    fb.b().ret(Some(r));
-
-    // The mantissa and exponent; subnormals shifted until bit 52 is set.
-    fb.goto(normal);
-    let frac_mask = k(&mut fb, (1 << 52) - 1);
-    let frac = fb.bin(BinOp::And, bits, frac_mask);
-    let hidden = k(&mut fb, 1 << 52);
-    let zero = k(&mut fb, 0);
-    let one = k(&mut fb, 1);
-    let is_sub = fb.icmp(ICond::Eq, exp, zero);
-    let start = fb.cur;
-    let (norm_head, norm_body, join) = (fb.block(), fb.block(), fb.block());
-    let m0 = fb.bin(BinOp::Or, frac, hidden);
-    fb.b().br(is_sub, norm_head, join);
-    fb.goto(norm_head);
-    let m = fb.b().phi(Type::I64, vec![(start, frac)]);
-    let e = fb.b().phi(Type::I64, vec![(start, one)]);
-    let top = fb.bin(BinOp::And, m, hidden);
-    let not_yet = fb.icmp(ICond::Eq, top, zero);
-    fb.b().br(not_yet, norm_body, join);
-    fb.goto(norm_body);
-    let m2 = fb.bin(BinOp::Shl, m, one);
-    let e2 = fb.bin(BinOp::Sub, e, one);
-    fb.b().jump(norm_head);
-    fb.add_incoming(m, norm_body, m2);
-    fb.add_incoming(e, norm_body, e2);
-
-    fb.goto(join);
-    let m = fb.b().phi(Type::I64, vec![(start, m0), (norm_head, m)]);
-    let e = fb.b().phi(Type::I64, vec![(start, exp), (norm_head, e)]);
-    // x = m * 2^(e - 1075); the exponent made even.
-    let bias = k(&mut fb, 1075);
-    let ex = fb.bin(BinOp::Sub, e, bias);
-    let odd = fb.bin(BinOp::And, ex, one);
-    let m = fb.bin(BinOp::Shl, m, odd);
-    let ex = fb.bin(BinOp::Sub, ex, odd);
-    let c10 = k(&mut fb, 10);
-    let rad0 = fb.bin(BinOp::Shl, m, c10);
-    // 54 steps, two bits of the radicand each.
-    let entry = fb.cur;
-    let (head, body, done) = (fb.block(), fb.block(), fb.block());
-    fb.b().jump(head);
-    fb.goto(head);
-    let i = fb.b().phi(Type::I64, vec![(entry, zero)]);
-    let q = fb.b().phi(Type::I64, vec![(entry, zero)]);
-    let r = fb.b().phi(Type::I64, vec![(entry, zero)]);
-    let rad = fb.b().phi(Type::I64, vec![(entry, rad0)]);
-    let steps = k(&mut fb, 54);
-    let more = fb.icmp(ICond::Ult, i, steps);
-    fb.b().br(more, body, done);
-    fb.goto(body);
-    let two = k(&mut fb, 2);
-    let c62 = k(&mut fb, 62);
-    let r4 = fb.bin(BinOp::Shl, r, two);
-    let pair = fb.bin(BinOp::LShr, rad, c62);
-    let r1 = fb.bin(BinOp::Or, r4, pair);
-    let rad1 = fb.bin(BinOp::Shl, rad, two);
-    let q4 = fb.bin(BinOp::Shl, q, two);
-    let t = fb.bin(BinOp::Or, q4, one);
-    let q2 = fb.bin(BinOp::Shl, q, one);
-    let fits = fb.icmp(ICond::Uge, r1, t);
-    let r_sub = fb.bin(BinOp::Sub, r1, t);
-    let r_next = fb.select(fits, r_sub, r1);
-    let q_set = fb.bin(BinOp::Or, q2, one);
-    let q_next = fb.select(fits, q_set, q2);
-    let i_next = fb.bin(BinOp::Add, i, one);
-    fb.b().jump(head);
-    fb.add_incoming(i, body, i_next);
-    fb.add_incoming(q, body, q_next);
-    fb.add_incoming(r, body, r_next);
-    fb.add_incoming(rad, body, rad1);
-
-    // Rounding to nearest, ties to even.
-    fb.goto(done);
-    let round = fb.bin(BinOp::And, q, one);
-    let mant = fb.bin(BinOp::LShr, q, one);
-    let sticky = fb.icmp(ICond::Ne, r, zero);
-    let sticky = fb.cast(CastOp::Zext, sticky, Type::I64);
-    let low = fb.bin(BinOp::And, mant, one);
-    let either = fb.bin(BinOp::Or, sticky, low);
-    let inc = fb.bin(BinOp::And, round, either);
-    let half = fb.bin(BinOp::AShr, ex, one);
-    let bias = k(&mut fb, 26 + 1022);
-    let biased = fb.bin(BinOp::Add, half, bias);
-    let high = fb.bin(BinOp::Shl, biased, c52);
-    let sum = fb.bin(BinOp::Add, high, mant);
-    let sum = fb.bin(BinOp::Add, sum, inc);
-    let r = fb.cast(CastOp::Bitcast, sum, Type::F64);
-    fb.b().ret(Some(r));
-    f
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The roots the helper gives for `values`, in one run of the
-    /// interpreter.
-    fn roots(values: &[f64]) -> Vec<f64> {
-        let mut m = Module::default();
-        m.functions.push(sqrt());
-        let mut main = Function::new("main", vec![], Some(Type::I64));
-        let mut b = Builder::new(&mut main);
-        let buf = b.slot(8, 8);
-        let fd = b.iconst(Type::I32, 1);
-        let len = b.iconst(Type::I64, 8);
-        for x in values {
-            let c = b.iconst(Type::I64, x.to_bits() as i64);
-            let v = b.cast(CastOp::Bitcast, c, Type::F64);
-            let r = b.call("__wasm_sqrt", vec![v], Some(Type::F64));
-            b.store(r, buf, 0);
-            b.sys(SysOp::Write, vec![fd, buf, len]);
-        }
-        let zero = b.iconst(Type::I64, 0);
-        b.ret(Some(zero));
-        m.functions.push(main);
-        ryvex_ir::verify::module(&m).unwrap();
-        let out = ryvex_ir::interp::run(&m, "main", &[], 100_000_000).unwrap();
-        out.stdout.chunks(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect()
-    }
-
-    #[test]
-    fn sqrt_is_correctly_rounded() {
-        let mut values = vec![
-            0.0,
-            -0.0,
-            1.0,
-            2.0,
-            3.0,
-            4.0,
-            0.25,
-            1e-310,
-            5e-324,
-            f64::MIN_POSITIVE,
-            f64::MAX,
-            f64::INFINITY,
-            1.0 + f64::EPSILON,
-            2.0 - f64::EPSILON,
-            123456789.123,
-        ];
-        let mut s: u64 = 0x1234_5678;
-        for _ in 0..3000 {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            let x = f64::from_bits(s >> 1);
-            if x.is_finite() {
-                values.push(x);
-            }
-            // Squares and their neighbours: the hard cases of rounding.
-            let y = (s % 100_000_000) as f64;
-            values.push(f64::from_bits((y * y).to_bits() + 1));
-            values.push(f64::from_bits((y * y).to_bits().saturating_sub(1)));
-        }
-        for (x, r) in values.iter().zip(roots(&values)) {
-            assert_eq!(r.to_bits(), x.sqrt().to_bits(), "sqrt({x:e})");
-        }
-        for r in roots(&[-1.0, f64::NAN, f64::NEG_INFINITY]) {
-            assert!(r.is_nan());
-        }
-    }
 }

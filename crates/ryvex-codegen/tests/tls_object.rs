@@ -102,6 +102,8 @@ fn object(arch: Arch, high: RelocKind, low: RelocKind) -> Object {
         writable: true,
         align: 8,
         bytes,
+        zeros: 0,
+        section: None,
         relocs: vec![],
     };
     Object {
@@ -170,4 +172,67 @@ fn no_tdata_without_thread_locals() {
     assert_eq!(bytes, write_object_with(&obj, &HashSet::new()).unwrap());
     let symbols = elf.symbols();
     assert!(symbols.iter().all(|s| s.1 != STT_TLS));
+}
+
+/// Thread-locals with what else comes after the sections every object has:
+/// `.tdata` and its relocations keep their numbers, `.bss` and the sections
+/// objects name follow. A thread-local with zeros after its bytes has them
+/// in `.tdata`, relative addresses are written there as elsewhere, and one
+/// that names a section is refused.
+#[test]
+fn thread_locals_with_reserved_zeros_and_named_sections() {
+    use ryvex_ir::{Reloc, RelocForm};
+    let mut obj = object(Arch::Aarch64, RelocKind::A64TlsLeHi12, RelocKind::A64TlsLeLo12);
+    let extra = |name: &str, writable: bool, bytes: Vec<u8>, zeros: u64, section: Option<&str>| Data {
+        name: name.into(),
+        linkage: Linkage::Local,
+        writable,
+        align: 8,
+        bytes,
+        zeros,
+        section: section.map(String::from),
+        relocs: vec![],
+    };
+    obj.data.push(extra("zeros", true, vec![], 4096, None));
+    obj.data.push(extra("named", false, vec![0; 8], 0, Some("relative_pointers")));
+    obj.data.last_mut().unwrap().relocs =
+        vec![Reloc { offset: 4, symbol: "plain".into(), addend: 2, form: RelocForm::Rel32 }];
+    obj.data.push(extra("local_tail", true, vec![7; 8], 24, None));
+    obj.data.last_mut().unwrap().relocs =
+        vec![Reloc { offset: 0, symbol: "plain".into(), addend: 0, form: RelocForm::Rel32 }];
+    let thread_locals: HashSet<String> = ["counter", "elsewhere", "local_tail"].map(String::from).into();
+    let bytes = write_object_with(&obj, &thread_locals).unwrap();
+    let elf = Elf::new(&bytes);
+    let index = |name: &str| elf.section(name).unwrap_or_else(|| panic!("no {name}")).0;
+    assert_eq!((index(".tdata"), index(".rela.tdata")), (10, 11));
+    assert_eq!((index(".bss"), index("relative_pointers"), index(".relarelative_pointers")), (12, 13, 14));
+    // `counter` (16 bytes), then `local_tail` with its zeros written out.
+    let tdata = elf.section(".tdata").unwrap().1;
+    assert_eq!(tdata.size, 16 + 8 + 24);
+    assert_eq!(bytes[tdata.offset + 16..tdata.offset + tdata.size], [[7u8; 8].as_slice(), &[0; 24]].concat());
+    let bss = elf.section(".bss").unwrap().1;
+    assert_eq!((bss.size, bss.flags), (4096, SHF_WRITE | SHF_ALLOC));
+    let symbols = elf.symbols();
+    let symbol = |name: &str| symbols.iter().find(|s| s.0 == name).map(|s| (s.1, s.2 as usize)).unwrap();
+    assert_eq!(symbol("local_tail"), (STT_TLS, 10));
+    assert_eq!(symbol("zeros"), (STT_OBJECT, 12));
+    assert_eq!(symbol("named"), (STT_OBJECT, 13));
+    // R_AARCH64_PREL32 in `.rela.tdata` and in the relocations of the section.
+    for (name, offset, addend) in [(".rela.tdata", 16, 0), (".relarelative_pointers", 4, 2)] {
+        let rela = elf.section(name).unwrap().1;
+        assert_eq!(rela.size, 24, "{name}");
+        let info = elf.u64_at(rela.offset + 8);
+        assert_eq!((elf.u64_at(rela.offset), info as u32), (offset, 261), "{name}");
+        assert_eq!(symbols[(info >> 32) as usize].0, "plain", "{name}");
+        assert_eq!(elf.u64_at(rela.offset + 16), addend, "{name}");
+    }
+    // Without the thread-locals, `.bss` takes the first number after the
+    // sections every object has.
+    let plain = Elf::new(&write_object(&obj).unwrap()).section(".bss").unwrap().0;
+    assert_eq!(plain, 10);
+
+    obj.data.push(extra("placed", true, vec![1; 8], 0, Some("somewhere")));
+    let thread_locals: HashSet<String> = ["placed".to_string()].into();
+    let e = write_object_with(&obj, &thread_locals).unwrap_err();
+    assert!(e.0.contains("@placed: a thread-local object cannot be placed in the section \"somewhere\""), "{e}");
 }

@@ -10,7 +10,21 @@
 //!
 //! ```text
 //! clang -O2 -S -emit-llvm prog.c -o prog.ll
+//! swiftc -O -emit-ir prog.swift -o prog.ll
 //! ```
+//!
+//! Swift (x86-64 only): functions and calls `swiftcc` become those of the
+//! Swift convention of the IR ([`ryvex_ir::Conv::Swift`]), where the context
+//! (`swiftself`) and the error (`swifterror`) have registers of their own.
+//! The tables of the Swift runtime keep their sections and their relative
+//! pointers (32-bit distances, [`ryvex_ir::RelocForm::Rel32`]); the address of
+//! a symbol of the Swift libraries is read from an object of the module. The
+//! object links with `swiftc prog.o -Xclang-linker -no-pie`. Asynchronous
+//! functions (`swifttailcc`, `swiftasync`) are refused.
+//!
+//! An `alloca` of a size known only when the program runs takes its memory
+//! from `malloc`, and gives it back at `llvm.stackrestore` and when its
+//! function returns.
 //!
 //! ```no_run
 //! let text = std::fs::read_to_string("prog.ll").unwrap();

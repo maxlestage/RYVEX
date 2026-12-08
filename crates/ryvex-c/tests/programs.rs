@@ -105,8 +105,8 @@ struct Program {
 }
 
 /// The programs of `tests/c` of ryvex-llvm that use what ryvex-c does not
-/// support (`__int128`).
-const UNSUPPORTED: &[&str] = &["int128.c"];
+/// support (`__int128`, arrays of a length known only when the program runs).
+const UNSUPPORTED: &[&str] = &["int128.c", "vla.c"];
 
 fn programs() -> Vec<Program> {
     let only = std::env::var("RYVEX_C_ONLY").unwrap_or_default();

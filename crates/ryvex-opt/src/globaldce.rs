@@ -1,7 +1,8 @@
 //! Removal of the local functions and data objects that nothing exported
 //! reaches.
 //!
-//! Exported symbols are the roots; a function reaches the symbols it calls or
+//! Exported symbols are the roots, and the data objects that name their
+//! section (a runtime finds them there); a function reaches the symbols it calls or
 //! takes the address of, a data object the symbols whose addresses it holds.
 //! Local symbols that are not reached are removed.
 
@@ -17,7 +18,7 @@ pub fn run(m: &mut Module) -> bool {
         .iter()
         .filter(|f| f.linkage == Linkage::Export)
         .map(|f| &f.name)
-        .chain(m.data.iter().filter(|d| d.linkage == Linkage::Export).map(|d| &d.name))
+        .chain(m.data.iter().filter(|d| d.linkage == Linkage::Export || d.section.is_some()).map(|d| &d.name))
     {
         if live.insert(name.clone()) {
             work.push(name.clone());
@@ -27,7 +28,8 @@ pub fn run(m: &mut Module) -> bool {
         let mut refs: Vec<&str> = vec![];
         if let Some(f) = m.function(&name) {
             for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-                if let Inst::Call(s, ..) | Inst::Addr(s) = f.inst(v) {
+                if let Inst::Call(s, ..) | Inst::SwiftCall(ryvex_ir::Callee::Symbol(s), ..) | Inst::Addr(s) = f.inst(v)
+                {
                     refs.push(s);
                 }
             }

@@ -157,6 +157,8 @@ impl<'tcx> ModuleCx<'tcx> {
                     writable: false,
                     align: 1,
                     bytes: vec![0],
+                    zeros: 0,
+                    section: None,
                     relocs: vec![],
                 });
                 self.alloc_symbols.insert(id, name.clone());
@@ -199,7 +201,7 @@ impl<'tcx> ModuleCx<'tcx> {
             }
             bytes[at..at + 8].fill(0);
             let symbol = self.alloc_symbol(target);
-            relocs.push(Reloc { offset: off as u32, symbol, addend: addend as i64 });
+            relocs.push(Reloc { offset: off as u32, symbol, addend: addend as i64, form: ryvex_ir::RelocForm::Abs64 });
         }
         Data {
             name,
@@ -210,6 +212,8 @@ impl<'tcx> ModuleCx<'tcx> {
             writable: writable || !relocs.is_empty(),
             align: inner.align.bytes() as u32,
             bytes,
+            zeros: 0,
+            section: None,
             relocs,
         }
     }

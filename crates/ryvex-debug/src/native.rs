@@ -116,7 +116,7 @@ pub fn code_map(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<CodeMap,
                 .insts
                 .iter()
                 .copied()
-                .filter(|&v| matches!(f.inst(v), I::Call(..) | I::CallInd(..) | I::Sys(..)))
+                .filter(|&v| f.inst(v).is_call() || matches!(f.inst(v), I::Sys(..)))
                 .collect()
         } else {
             vec![]

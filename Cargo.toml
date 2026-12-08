@@ -22,3 +22,27 @@ unsafe_op_in_unsafe_fn = "deny"
 [profile.release]
 codegen-units = 1
 lto = "thin"
+
+# The crates that compile programs are optimized in debug builds as well (their
+# assertions stay on): the tests compile whole programs with them, megabytes of
+# Go and Swift among them, many times slower otherwise.
+[profile.dev.package.ryvex-ir]
+opt-level = 2
+[profile.dev.package.ryvex-opt]
+opt-level = 2
+[profile.dev.package.ryvex-codegen]
+opt-level = 2
+[profile.dev.package.ryvex-x64]
+opt-level = 2
+[profile.dev.package.ryvex-a64]
+opt-level = 2
+[profile.dev.package.ryvex-rv64]
+opt-level = 2
+[profile.dev.package.ryvex-la64]
+opt-level = 2
+[profile.dev.package.ryvex-ppc64]
+opt-level = 2
+[profile.dev.package.ryvex-wasm-import]
+opt-level = 2
+[profile.dev.package.ryvex-llvm]
+opt-level = 2

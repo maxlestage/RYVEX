@@ -51,8 +51,10 @@ pub fn runner(arch: Arch) -> Option<Option<&'static str>> {
         Arch::Aarch64 => "qemu-aarch64",
         Arch::Riscv64 => "qemu-riscv64",
         Arch::X86_64 => "qemu-x86_64",
-        // Not targets of these tests.
-        Arch::Loongarch64 | Arch::Ppc64le | Arch::Wasm32 => return None,
+        Arch::Loongarch64 => "qemu-loongarch64",
+        Arch::Ppc64le => "qemu-ppc64le",
+        // Not a target of these tests.
+        Arch::Wasm32 => return None,
     };
     have(q).then_some(Some(q))
 }
@@ -78,8 +80,10 @@ pub fn executable(m: &Module, arch: Arch) -> Vec<u8> {
         Arch::X86_64 => ryvex_x64::compile_executable(m),
         Arch::Aarch64 => ryvex_a64::compile_executable(m),
         Arch::Riscv64 => ryvex_rv64::compile_executable(m),
-        // Not targets of these tests.
-        Arch::Loongarch64 | Arch::Ppc64le | Arch::Wasm32 => unreachable!(),
+        Arch::Loongarch64 => ryvex_la64::compile_executable(m),
+        Arch::Ppc64le => ryvex_ppc64::compile_executable(m),
+        // Not a target of these tests.
+        Arch::Wasm32 => unreachable!(),
     };
     r.unwrap_or_else(|e| panic!("{}: {e}", arch.name()))
 }

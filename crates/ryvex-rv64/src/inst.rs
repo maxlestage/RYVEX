@@ -231,6 +231,8 @@ pub enum FOp {
     Sgnj,
     /// Negated sign injection: with equal operands, a negation.
     Sgnjn,
+    /// The square root of the first operand; the second is not read.
+    Sqrt,
 }
 
 impl FOp {
@@ -242,6 +244,7 @@ impl FOp {
             FOp::Div => (3, RNE),
             FOp::Sgnj => (4, 0),
             FOp::Sgnjn => (4, 1),
+            FOp::Sqrt => (11, RNE),
         }
     }
 }
@@ -938,7 +941,9 @@ impl Asm {
             }
             Inst::FAlu { op, double, dst, a, b } => {
                 let (f5, rm) = op.code();
-                self.word(enc_fp(f5, *double, r(dst), r(a), r(b), rm))
+                // The field of the second operand of a square root is 0.
+                let b = if *op == FOp::Sqrt { 0 } else { r(b) };
+                self.word(enc_fp(f5, *double, r(dst), r(a), b, rm))
             }
             Inst::FMov { dst, src } => {
                 if dst != src {

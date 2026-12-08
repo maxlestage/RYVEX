@@ -271,6 +271,59 @@ fn programs_with_the_convention_of_macos() {
     check("recursion", &with_print(include_str!("recursion.ry-ir")));
 }
 
+/// The requests to the system besides `write` and `exit`, the zeros no file
+/// holds and the relative addresses in data: the object and the executable
+/// hold them as Mach-O wants, and the code, run on Linux with a libSystem
+/// made of system calls, gives what the interpreter gives.
+#[test]
+fn the_other_requests_reserved_zeros_and_relative_addresses() {
+    // A section is named as the tools of macOS name it.
+    let plain = parse::module(include_str!("../../ryvex-ir/tests/system.ry-ir")).unwrap();
+    let e = ryvex_codegen::write_object(&A64.compile_for(&plain, Os::Macos).unwrap()).unwrap_err();
+    assert!(e.0.contains("\"segment,section\"") && e.0.contains("relative_pointers"), "{e}");
+
+    let text = support::system_program();
+    let m = parse::module(&text).unwrap();
+    verify::module(&m).unwrap();
+    let obj = A64.compile_for(&m, Os::Macos).unwrap();
+    for f in &obj.functions {
+        assert!(!words(&f.code).contains(&0xd400_0001), "@{} has an svc", f.name);
+    }
+    let calls = |name: &str| -> Vec<&str> {
+        let relocs = function(&obj, name).relocs.iter();
+        relocs.filter(|r| r.kind == RelocKind::A64Call26).map(|r| r.symbol.as_str()).collect()
+    };
+    assert_eq!(calls("__ryvex_read"), ["read", "__ryvex_errno"]);
+    assert_eq!(calls("__ryvex_clock"), ["clock_gettime", "__ryvex_errno"]);
+    assert_eq!(calls("__ryvex_sleep"), ["nanosleep", "__ryvex_errno"]);
+    assert_eq!(calls("__ryvex_random"), ["arc4random_buf"]);
+    assert_eq!(calls("__ryvex_errno"), ["__error"]);
+    let exe = support::have_linker().then(|| darwin::compile_executable(&m).unwrap());
+    support::check_system_object(&obj, exe);
+    if !have_qemu() {
+        return;
+    }
+    let libsystem = || A64.compile(&parse::module(support::LIBSYSTEM_ON_LINUX).unwrap()).unwrap();
+    let want = interp::run(&m, "main", &[], 50_000_000).unwrap();
+    let out = run_on_linux("system", vec![libsystem(), obj]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout));
+    assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{:?}", out.status);
+    // The answers themselves, which the interpreter does not give.
+    let checks = parse::module(support::SYSTEM_CHECKS).unwrap();
+    verify::module(&checks).unwrap();
+    let out = run_on_linux("system-checks", vec![libsystem(), A64.compile_for(&checks, Os::Macos).unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "the check that fails: {:?}", out.status);
+}
+
+/// The Swift convention is compiled for x86-64 Linux only.
+#[test]
+fn swift_convention_is_refused() {
+    let m = parse::module(include_str!("../../ryvex-ir/tests/swift.ry-ir")).unwrap();
+    let e = A64.compile_for(&m, Os::Macos).unwrap_err();
+    assert!(e.0.contains("the Swift convention is compiled for x86-64 only"), "{}", e.0);
+    assert!(darwin::compile_executable(&m).is_err());
+}
+
 /// A call with the arguments of `take`: the first eight values of each kind
 /// are parameter 0 and 1 of the caller, converted.
 fn call_with_stack_arguments(callee: &str, types: &[Type], sret: bool, ret: Option<Type>) -> Function {

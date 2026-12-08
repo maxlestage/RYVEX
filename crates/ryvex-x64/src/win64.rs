@@ -174,6 +174,8 @@ impl Unwind {
             writable: false,
             align: 4,
             bytes: self.bytes(),
+            zeros: 0,
+            section: None,
             relocs: vec![],
         }
     }
@@ -188,6 +190,12 @@ pub fn compile_function(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<
 /// Compiles one function as [`compile_function`] does, and tells what its
 /// first instructions do to the stack.
 pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+    if f.uses_swift() {
+        return Err(Error(format!(
+            "@{}: the Swift convention is compiled for x86-64 Linux only, not for Windows",
+            f.name
+        )));
+    }
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
@@ -314,7 +322,8 @@ pub fn compile_program(module: &Module) -> Result<Object> {
 }
 
 /// Compiles a module that defines `main` into a Windows executable (PE32+),
-/// linked here: it only needs `kernel32.dll`.
+/// linked here: it only needs `kernel32.dll`, and `bcrypt.dll` when it asks
+/// for random bytes.
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     ryvex_codegen::pe::link_executable(&[compile_program(module)?], START)
 }

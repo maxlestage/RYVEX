@@ -48,7 +48,7 @@ fn read(d: &Data, off: i32, ty: Type) -> Option<u64> {
     let start = usize::try_from(off).ok()?;
     let end = start.checked_add(size)?;
     let bytes = d.bytes.get(start..end)?;
-    if d.relocs.iter().any(|r| (r.offset as usize) < end && start < r.offset as usize + 8) {
+    if d.relocs.iter().any(|r| (r.offset as usize) < end && start < (r.offset + r.form.bytes()) as usize) {
         return None;
     }
     let mut buf = [0u8; 8];

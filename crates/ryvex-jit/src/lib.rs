@@ -9,7 +9,7 @@
 //! Calls to functions outside the module are resolved by [`Jit::define`]
 //! (an address of this process) or by the RYVEX runtime (memcpy, memset...).
 
-use ryvex_codegen::{Backend, CodeReloc, RelocKind, elf};
+use ryvex_codegen::{Backend, CodeReloc, elf};
 use ryvex_ir::Module;
 use std::collections::HashMap;
 
@@ -112,7 +112,8 @@ impl JitBuilder {
         for d in &obj.data {
             data_len = data_len.next_multiple_of(d.align.max(1) as usize);
             data_at.push(data_start + data_len);
-            data_len += d.bytes.len();
+            // The mapping is zeros, and its pages are not there until used.
+            data_len += d.size() as usize;
         }
         let len = (data_start + data_len.max(1)).next_multiple_of(PAGE);
         // SAFETY: an anonymous private mapping, owned by the Jit and released in Drop.
@@ -159,7 +160,8 @@ impl JitBuilder {
             mem[at..at + d.bytes.len()].copy_from_slice(&d.bytes);
             for r in &d.relocs {
                 let target = resolve(&r.symbol)?.wrapping_add(r.addend as u64);
-                elf::apply(RelocKind::Abs64, mem, at + r.offset as usize, 0, target)?;
+                let place = at + r.offset as usize;
+                elf::apply(elf::data_reloc_kind(r.form), mem, place, addr(place) as u64, target)?;
             }
         }
         // SAFETY: the code pages are within the mapping.

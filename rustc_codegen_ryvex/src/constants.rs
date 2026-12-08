@@ -107,6 +107,8 @@ impl<'tcx> ModuleCx<'tcx> {
             writable: false,
             align: align.max(1),
             bytes,
+            zeros: 0,
+            section: None,
             relocs: vec![],
         });
         name

@@ -11,6 +11,8 @@ use std::collections::{BTreeSet, HashMap};
 pub(crate) const PAGE: u64 = 65536;
 pub(crate) const MEMORY: &str = "__wasm_memory";
 pub(crate) const MEMORY_BYTES: &str = "__wasm_memory_bytes";
+/// The first bytes of the memory, with [`Options::memory_image`].
+pub(crate) const MEMORY_IMAGE: &str = "__wasm_memory_image";
 /// Where functions leave the results that do not go in registers.
 pub(crate) const RESULTS: &str = "__wasm_results";
 
@@ -441,7 +443,18 @@ pub(crate) fn module(w: &WasmModule, opts: &Options) -> Result<Module, Error> {
     }
 
     // Data: memory, globals, tables, segments.
-    let (init_ok, memory) = data_objects(&cx, &mut needs, &mut out)?;
+    let (init_ok, mut memory) = data_objects(&cx, &mut needs, &mut out)?;
+    // The bytes of the memory apart, for `main` to copy.
+    let mut image = 0;
+    if opts.memory_image
+        && has_main
+        && let Some(m) = &mut memory
+        && !m.bytes.is_empty()
+    {
+        image = m.bytes.len() as u64;
+        m.zeros += image;
+        out.data.push(data(MEMORY_IMAGE, false, 16, std::mem::take(&mut m.bytes), vec![]));
+    }
 
     // The entry.
     let start = match w.start {
@@ -455,7 +468,7 @@ pub(crate) fn module(w: &WasmModule, opts: &Options) -> Result<Module, Error> {
         None => None,
     };
     if has_main {
-        out.functions.push(native_main(&cx, &mut needs, start, entry, init_ok)?);
+        out.functions.push(native_main(&cx, &mut needs, start, entry, init_ok, image)?);
     } else if let Some(s) = start {
         let mut f = wrapper(&cx, &mut needs, "__wasm_start", s, Linkage::Export);
         if !init_ok {
@@ -525,13 +538,43 @@ fn native_main(
     start: Option<u32>,
     entry: Option<u32>,
     init_ok: bool,
+    image: u64,
 ) -> Result<Function, Error> {
-    let mut f = Function::new("main", vec![], Some(Type::I32));
+    // With the system: `main(argc, argv)`, which keeps the arguments and the
+    // environment (the list after the null that ends `argv`) for WASI. An
+    // entry that has no arguments to give calls `main(0, null)`: the program
+    // then has no arguments and no environment.
+    let params = if cx.opts.system { vec![Type::I32, Type::Ptr] } else { vec![] };
+    let mut f = Function::new("main", params, Some(Type::I32));
     let mut b = Builder::new(&mut f);
+    if cx.opts.system {
+        let p = b.params();
+        let argv = b.addr(runtime::ARGV);
+        b.store(p[1], argv, 0);
+        let argc = b.cast(ryvex_ir::CastOp::Sext, p[0], Type::I64);
+        let one = b.iconst(Type::I64, 1);
+        let n = b.bin(ryvex_ir::BinOp::Add, argc, one);
+        let eight = b.iconst(Type::I64, 8);
+        let off = b.bin(ryvex_ir::BinOp::Mul, n, eight);
+        let base = b.cast(ryvex_ir::CastOp::Bitcast, p[1], Type::I64);
+        let env = b.bin(ryvex_ir::BinOp::Add, base, off);
+        let zero = b.iconst(Type::I64, 0);
+        let none = b.icmp(ryvex_ir::ICond::Eq, base, zero);
+        let env = b.select(none, zero, env);
+        let envp = b.addr(runtime::ENVP);
+        b.store(env, envp, 0);
+    }
     if !init_ok {
         // A segment out of its memory or table: instantiation fails.
         b.term(Term::Trap);
         return Ok(f);
+    }
+    if image > 0 {
+        // The first bytes of the memory, before any code of the module runs.
+        needs.helpers.insert(runtime::Helper::MemMove);
+        let (to, from) = (b.addr(MEMORY), b.addr(MEMORY_IMAGE));
+        let n = b.iconst(Type::I64, image as i64);
+        b.call(runtime::Helper::MemMove.symbol(), vec![to, from, n], None);
     }
     if let Some(s) = start {
         b.call(cx.funcs[s as usize].symbol.clone(), vec![], None);
@@ -568,7 +611,7 @@ fn const_bytes(c: Const) -> [u8; 8] {
 }
 
 fn data(name: impl Into<String>, writable: bool, align: u32, bytes: Vec<u8>, relocs: Vec<Reloc>) -> Data {
-    Data { name: name.into(), linkage: Linkage::Local, writable, align, bytes, relocs }
+    Data { name: name.into(), linkage: Linkage::Local, writable, align, bytes, zeros: 0, section: None, relocs }
 }
 
 /// Adds the data objects but the memory, which it returns; and false if a
@@ -584,7 +627,7 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
             let relocs = match g.init {
                 Const::Func(f) => {
                     needs.descriptors.insert(f);
-                    vec![Reloc { offset: 0, symbol: descriptor(f), addend: 0 }]
+                    vec![Reloc { offset: 0, symbol: descriptor(f), addend: 0, form: ryvex_ir::RelocForm::Abs64 }]
                 }
                 _ => vec![],
             };
@@ -637,7 +680,12 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
                     for (k, c) in items.iter().enumerate() {
                         if let Const::Func(f) = c {
                             needs.descriptors.insert(*f);
-                            relocs.push(Reloc { offset: 8 * k as u32, symbol: descriptor(*f), addend: 0 });
+                            relocs.push(Reloc {
+                                offset: 8 * k as u32,
+                                symbol: descriptor(*f),
+                                addend: 0,
+                                form: ryvex_ir::RelocForm::Abs64,
+                            });
                         }
                     }
                     // One more element: a data object is never empty.
@@ -661,7 +709,7 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
         let mut relocs = vec![];
         for (s, f) in slots {
             needs.descriptors.insert(f);
-            relocs.push(Reloc { offset: 8 * s, symbol: descriptor(f), addend: 0 });
+            relocs.push(Reloc { offset: 8 * s, symbol: descriptor(f), addend: 0, form: ryvex_ir::RelocForm::Abs64 });
         }
         let bytes = vec![0; 8 * (t.reserved as usize).max(1)];
         out.data.push(data(t.symbol.clone(), true, 8, bytes, relocs));
@@ -671,11 +719,10 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
     }
 
     // Data segments: the active ones are written in the memory.
-    let mut image: Vec<u8> = vec![];
-    if let Some(m) = &cx.memory {
-        image = vec![0; (m.reserved as u64 * PAGE).max(16) as usize];
-    }
+    // The image holds the initial pages; the pages reserved after them are
+    // zeros of the data object.
     let initial = cx.memory.as_ref().map_or(0, |m| m.initial as u64 * PAGE);
+    let mut image: Vec<u8> = vec![0; initial as usize];
     for (i, d) in w.data.iter().enumerate() {
         match &d.mode {
             DataMode::Active { memory, offset } => {
@@ -714,7 +761,12 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
             let bytes = (m.initial as u64 * PAGE).to_le_bytes().to_vec();
             out.data.push(data(MEMORY_BYTES, true, 8, bytes, vec![]));
         }
+        // The zeros that end the image, and the pages reserved for
+        // `memory.grow`, take no room in the module.
+        let used = image.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        image.truncate(used);
         let mut mem = data(MEMORY, true, 16, image, vec![]);
+        mem.zeros = (m.reserved as u64 * PAGE).max(16) - used as u64;
         if cx.opts.imports == ImportPolicy::External {
             mem.linkage = Linkage::Export;
         }
@@ -730,7 +782,8 @@ fn descriptors(cx: &Ctx, needs: &Needs, out: &mut Module) {
         let ty = cx.canon[cx.wasm.function_type_index(f).expect("checked") as usize];
         let mut bytes = vec![0; 16];
         bytes[8..].copy_from_slice(&(ty as u64).to_le_bytes());
-        let relocs = vec![Reloc { offset: 0, symbol: info.symbol.clone(), addend: 0 }];
+        let relocs =
+            vec![Reloc { offset: 0, symbol: info.symbol.clone(), addend: 0, form: ryvex_ir::RelocForm::Abs64 }];
         out.data.push(data(descriptor(f), false, 8, bytes, relocs));
     }
 }

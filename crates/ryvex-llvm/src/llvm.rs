@@ -115,7 +115,15 @@ pub struct ParamAttrs {
     pub signext: bool,
     pub zeroext: bool,
     pub inreg: bool,
-    /// `inalloca`, `preallocated`, `swiftself`... which nothing here handles.
+    /// `swiftself`: the context of a function of the Swift convention.
+    pub swiftself: bool,
+    /// `swifterror`: the pointer to the error a function of the Swift
+    /// convention reads and writes; the convention keeps its value in a
+    /// register.
+    pub swifterror: bool,
+    /// Among the attributes of a result: the calling convention `swiftcc`.
+    pub swiftcc: bool,
+    /// `inalloca`, `preallocated`, `swiftasync`... which nothing here handles.
     pub unsupported: Option<String>,
 }
 
@@ -343,6 +351,8 @@ pub struct Global {
     /// `None` for an external variable.
     pub init: Option<Const>,
     pub align: Option<u64>,
+    /// `section "name"`.
+    pub section: Option<String>,
     pub thread_local: bool,
     pub line: u32,
 }

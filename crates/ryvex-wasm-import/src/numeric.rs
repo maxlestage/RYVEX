@@ -20,8 +20,7 @@
 
 use crate::decode::ValType;
 use crate::func::{Res, Tx, err};
-use crate::runtime::Helper;
-use ryvex_ir::{BinOp, CastOp, FCond, ICond, Type, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, ICond, Type, UnOp, Value};
 
 const ICONDS: [ICond; 10] = [
     ICond::Eq,
@@ -290,12 +289,7 @@ impl Tx<'_, '_> {
     }
 
     fn sqrt(&mut self, x: Value) -> Value {
-        if self.ty(x) == Type::F64 {
-            return self.helper(Helper::Sqrt, vec![x], Some(Type::F64));
-        }
-        let wide = self.cast(CastOp::FExt, x, Type::F64);
-        let r = self.helper(Helper::Sqrt, vec![wide], Some(Type::F64));
-        self.cast(CastOp::FTrunc, r, Type::F32)
+        self.b().unary(UnOp::FSqrt, x)
     }
 
     /// `ceil` (2), `floor` (3), `trunc` (4), `nearest` (5).

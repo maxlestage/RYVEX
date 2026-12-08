@@ -353,6 +353,7 @@ impl Lower<'_> {
                         _ => self.e(Inst::Not { dst: d, src: ra }),
                     },
                     UnOp::FNeg => self.e(Inst::FNeg { dst: d, src: ra }),
+                    UnOp::FSqrt => self.e(Inst::FSqrt { double: t == Type::F64, dst: d, src: ra }),
                 }
             }
             I::Icmp(c, a, b) => self.icmp(v, c, a, b),
@@ -423,23 +424,36 @@ impl Lower<'_> {
                 let target = self.reg(p);
                 self.call(&args, t, Err(target), t.map(|_| v))
             }
+            I::SwiftCall(..) => unreachable!("refused before lowering"),
             I::Sys(op, args) => {
                 let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();
-                let (nr, dests) = match op {
-                    SysOp::Write => (SYS_WRITE, [R3, R4, R5].as_slice()),
-                    SysOp::Exit => (SYS_EXIT_GROUP, [R3].as_slice()),
+                // Linux: the arguments from r3, the result in r3, made
+                // negative for an error; `zeroed` are arguments of the system
+                // call the request does not have.
+                let (nr, dests, zeroed): (u32, &[u8], &[u8]) = match op {
+                    SysOp::Write => (SYS_WRITE, &[R3, R4, R5], &[]),
+                    SysOp::Exit => (SYS_EXIT_GROUP, &[R3], &[]),
+                    SysOp::Read => (SYS_READ, &[R3, R4, R5], &[]),
+                    SysOp::Clock => (SYS_CLOCK_GETTIME, &[R3, R4], &[]),
+                    // Without the time left.
+                    SysOp::Sleep => (SYS_NANOSLEEP, &[R3], &[R4]),
+                    // Without flags.
+                    SysOp::Random => (SYS_GETRANDOM, &[R3, R4], &[R5]),
                 };
                 for (&r, &p) in regs.iter().zip(dests) {
                     self.mov_int(Reg::phys(p), r);
                 }
-                let sys_args: Vec<Reg> = dests.iter().map(|&p| Reg::phys(p)).collect();
+                for &p in zeroed {
+                    self.e(Inst::LoadImm { dst: Reg::phys(p), imm: 0 });
+                }
+                let sys_args: Vec<Reg> = dests.iter().chain(zeroed).map(|&p| Reg::phys(p)).collect();
                 self.e(Inst::Syscall { nr, args: sys_args, rets: vec![Reg::phys(R3)] });
                 match op {
-                    SysOp::Write => {
+                    SysOp::Exit => self.e(Inst::Trap),
+                    _ => {
                         let d = self.reg(v);
                         self.mov_int(d, Reg::phys(R3))
                     }
-                    SysOp::Exit => self.e(Inst::Trap),
                 }
             }
         }

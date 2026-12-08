@@ -114,8 +114,21 @@ impl Fx<'_, '_> {
                 self.trap();
                 return Ok(vec![]);
             }
-            "stacksave" => return Ok(vec![self.iconst(Type::Ptr, 0)]),
-            "stackrestore" => return Ok(vec![]),
+            // The stack of a function is the list of its blocks of a size
+            // known only when the program runs, when it has some.
+            "stacksave" => {
+                return Ok(vec![match self.dynamic {
+                    Some(list) => self.load(Type::Ptr, list, 0),
+                    None => self.iconst(Type::Ptr, 0),
+                }]);
+            }
+            "stackrestore" => {
+                if let Some(list) = self.dynamic {
+                    let to = self.arg1(a(0)?)?;
+                    self.push(Inst::Call(crate::translate::DYNAMIC_RELEASE.into(), vec![list, to], false), None);
+                }
+                return Ok(vec![]);
+            }
             "va_start" => {
                 let ap = self.arg1(a(0)?)?;
                 self.va_start(ap)?;

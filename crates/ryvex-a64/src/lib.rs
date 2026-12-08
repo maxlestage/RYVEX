@@ -59,6 +59,12 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
 /// Compiles one function with the calling convention of a system.
 pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledFunction> {
+    if f.uses_swift() {
+        return Err(ryvex_codegen::Error(format!(
+            "@{}: the Swift convention is compiled for x86-64 only, not for AArch64",
+            f.name
+        )));
+    }
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

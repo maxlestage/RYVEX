@@ -197,98 +197,106 @@ fn simplify_phis(f: &mut Function) -> bool {
 /// Merges blocks into their single predecessor, when that predecessor jumps
 /// to them unconditionally.
 fn merge_blocks(f: &mut Function) -> bool {
+    // One pass: merging `b` into `p` gives the edges of `b` to `p` and
+    // changes no count of incoming edges, so the graph is computed once; the
+    // phis of the merged blocks are replaced together at the end.
+    let cfg = Cfg::new(f);
+    let mut repl = Replacements::new(f);
+    let mut merged = vec![false; f.blocks.len()];
     let mut changed = false;
-    loop {
-        let cfg = Cfg::new(f);
-        let found = cfg.rpo.iter().copied().find_map(|b| {
-            let preds = &cfg.preds[b.index()];
-            if b == f.entry() || preds.len() != 1 {
-                return None;
-            }
-            let p = preds[0];
-            (p != b && f.block(p).term == Term::Jump(b)).then_some((p, b))
-        });
-        let Some((p, b)) = found else { return changed };
-        changed = true;
-        // The phis of b have one entry, from p.
-        let block_phis = phis(f, b);
-        for &v in &block_phis {
-            let Inst::Phi(incoming) = f.inst(v).clone() else { unreachable!() };
-            let x = incoming.iter().find(|e| e.0 == p).expect("the phi lists its predecessor").1;
-            f.replace_uses(v, x);
-            *f.inst_mut(v) = Inst::Nop;
+    for &p in &cfg.rpo {
+        if merged[p.index()] {
+            continue;
         }
-        let data = std::mem::replace(f.block_mut(b), ryvex_ir::BlockData { insts: vec![], term: Term::Trap });
-        let target = f.block_mut(p);
-        target.insts.extend(data.insts.into_iter().skip(block_phis.len()));
-        target.term = data.term;
-        for s in unique_succs(f, p) {
-            rename_phi_pred(f, s, b, p);
+        while let Term::Jump(b) = f.block(p).term {
+            if b == f.entry() || b == p || cfg.preds[b.index()].len() != 1 {
+                break;
+            }
+            changed = true;
+            merged[b.index()] = true;
+            // The phis of b have one entry, from p.
+            let block_phis = phis(f, b);
+            for &v in &block_phis {
+                let Inst::Phi(incoming) = f.inst(v) else { unreachable!() };
+                let x = incoming.iter().find(|e| e.0 == p).expect("the phi lists its predecessor").1;
+                repl.set(v, x);
+                *f.inst_mut(v) = Inst::Nop;
+            }
+            let data = std::mem::replace(f.block_mut(b), ryvex_ir::BlockData { insts: vec![], term: Term::Trap });
+            let target = f.block_mut(p);
+            target.insts.extend(data.insts.into_iter().skip(block_phis.len()));
+            target.term = data.term;
+            for s in unique_succs(f, p) {
+                rename_phi_pred(f, s, b, p);
+            }
         }
     }
+    repl.apply(f);
+    changed
 }
 
 /// Skips blocks that hold nothing but a jump: their predecessors go straight
 /// to the target, when the phis of the target allow it.
 fn skip_forwarders(f: &mut Function) -> bool {
+    // One pass, the predecessors kept up to date as blocks are skipped.
+    let cfg = Cfg::new(f);
+    let mut live_preds: Vec<Option<Vec<Block>>> = vec![None; f.blocks.len()];
     let mut changed = false;
-    loop {
-        let cfg = Cfg::new(f);
-        let mut done = false;
-        for &b in &cfg.rpo {
-            let Term::Jump(t) = f.block(b).term else { continue };
-            if b == f.entry() || t == b || !f.block(b).insts.is_empty() {
-                continue;
-            }
-            let preds = cfg.live_preds(b);
-            let target_phis = phis(f, t);
-            // The value each phi of t takes from b.
-            let from_b: Vec<_> = target_phis
-                .iter()
-                .map(|&v| match f.inst(v) {
-                    Inst::Phi(incoming) => incoming.iter().find(|e| e.0 == b).map(|e| e.1),
-                    _ => None,
-                })
-                .collect();
-            if from_b.iter().any(Option::is_none) {
-                continue;
-            }
-            // A predecessor that already goes to t must bring the same values.
-            let conflict = preds.iter().any(|&p| {
+    for &b in &cfg.rpo {
+        let Term::Jump(t) = f.block(b).term else { continue };
+        if b == f.entry() || t == b || !f.block(b).insts.is_empty() {
+            continue;
+        }
+        let preds = live_preds[b.index()].take().unwrap_or_else(|| cfg.live_preds(b));
+        let target_phis = phis(f, t);
+        // The value each phi of t takes from b.
+        let from_b: Vec<_> = target_phis
+            .iter()
+            .map(|&v| match f.inst(v) {
+                Inst::Phi(incoming) => incoming.iter().find(|e| e.0 == b).map(|e| e.1),
+                _ => None,
+            })
+            .collect();
+        // A predecessor that already goes to t must bring the same values.
+        let conflict = from_b.iter().any(Option::is_none)
+            || preds.iter().any(|&p| {
                 f.block(p).term.successors().contains(&t)
                     && target_phis.iter().zip(&from_b).any(|(&v, &vb)| match f.inst(v) {
                         Inst::Phi(incoming) => incoming.iter().find(|e| e.0 == p).map(|e| e.1) != vb,
                         _ => true,
                     })
             });
-            if conflict {
-                continue;
-            }
-            let already: Vec<bool> = preds.iter().map(|&p| f.block(p).term.successors().contains(&t)).collect();
-            for &p in &preds {
-                f.block_mut(p).term.map_successors(|s| {
-                    if *s == b {
-                        *s = t
-                    }
-                });
-            }
-            for (&v, vb) in target_phis.iter().zip(from_b) {
-                let vb = vb.expect("checked");
-                if let Inst::Phi(incoming) = f.inst_mut(v) {
-                    incoming.retain(|e| e.0 != b);
-                    for (&p, &had) in preds.iter().zip(&already) {
-                        if !had {
-                            incoming.push((p, vb));
-                        }
+        if conflict {
+            live_preds[b.index()] = Some(preds);
+            continue;
+        }
+        let already: Vec<bool> = preds.iter().map(|&p| f.block(p).term.successors().contains(&t)).collect();
+        for &p in &preds {
+            f.block_mut(p).term.map_successors(|s| {
+                if *s == b {
+                    *s = t
+                }
+            });
+        }
+        for (&v, vb) in target_phis.iter().zip(from_b) {
+            let vb = vb.expect("checked");
+            if let Inst::Phi(incoming) = f.inst_mut(v) {
+                incoming.retain(|e| e.0 != b);
+                for (&p, &had) in preds.iter().zip(&already) {
+                    if !had {
+                        incoming.push((p, vb));
                     }
                 }
             }
-            changed = true;
-            done = true;
-            break;
         }
-        if !done {
-            return changed;
-        }
+        // The predecessors of b are those of t now, and b has none.
+        let of_t = live_preds[t.index()].get_or_insert_with(|| cfg.live_preds(t));
+        of_t.retain(|&p| p != b);
+        of_t.extend(&preds);
+        of_t.sort();
+        of_t.dedup();
+        live_preds[b.index()] = Some(vec![]);
+        changed = true;
     }
+    changed
 }

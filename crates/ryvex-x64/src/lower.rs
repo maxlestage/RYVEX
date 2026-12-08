@@ -8,7 +8,7 @@
 use crate::inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
-use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -142,6 +142,22 @@ pub fn classify_win64(types: &[Type]) -> (Vec<ArgLoc>, u32) {
     (locs, types.len().max(4) as u32)
 }
 
+/// Where the arguments go in a convention of the IR, on System V: for Swift,
+/// the address of the result (`sret`) in rax, the last two arguments in r13
+/// (context) and r12 (error), the others as in C.
+pub fn classify_for(conv: ryvex_ir::Conv, sret: bool, types: &[Type]) -> (Vec<ArgLoc>, u32) {
+    if conv == ryvex_ir::Conv::C {
+        return classify(types);
+    }
+    let first = sret as usize;
+    let (mut locs, stack) = classify(&types[first..types.len() - 2]);
+    if sret {
+        locs.insert(0, ArgLoc::Reg(RAX));
+    }
+    locs.extend([ArgLoc::Reg(R13), ArgLoc::Reg(R12)]);
+    (locs, stack)
+}
+
 /// The registers of the results of a call: integers in rax then rdx, floats
 /// in xmm0 then xmm1.
 pub fn result_regs(types: &[Type]) -> Vec<u8> {
@@ -154,10 +170,19 @@ pub fn result_regs(types: &[Type]) -> Vec<u8> {
                 XMM0 + nf - 1
             } else {
                 ni += 1;
-                [RAX, RDX][ni - 1]
+                [RAX, RDX, RCX, R8][ni - 1]
             }
         })
         .collect()
+}
+
+/// The registers of the results in a convention: for Swift, the first (the
+/// error) in r12, then up to four integers and four floats.
+pub fn result_regs_for(conv: ryvex_ir::Conv, types: &[Type]) -> Vec<u8> {
+    match (conv, types.split_first()) {
+        (ryvex_ir::Conv::Swift, Some((_, rest))) => std::iter::once(R12).chain(result_regs(rest)).collect(),
+        _ => result_regs(types),
+    }
 }
 
 /// Lowers a function. `defined` tells which symbols its module defines:
@@ -261,9 +286,18 @@ impl Lower<'_> {
         if t.is_float() { self.e(Inst::MovF { dst, src }) } else { self.e(Inst::Mov { s: Size::Q, dst, src }) }
     }
 
+    /// Where the arguments of a function or of a call go. The Swift
+    /// convention exists on System V only: the others refuse it before.
+    fn classify(&self, conv: ryvex_ir::Conv, sret: bool, types: &[Type]) -> (Vec<ArgLoc>, u32) {
+        match conv {
+            ryvex_ir::Conv::C => self.conv.classify(types),
+            ryvex_ir::Conv::Swift => classify_for(conv, sret, types),
+        }
+    }
+
     fn params(&mut self) {
         let f = &self.p.func;
-        let (locs, _) = self.conv.classify(&f.params);
+        let (locs, _) = self.classify(f.conv, f.sret, &f.params);
         if self.conv == Conv::Win64 && f.sret && f.ret.is_none() {
             let r = self.tmp(Class::Int);
             self.e(Inst::Mov { s: Size::Q, dst: r, src: Reg::phys(RCX) });
@@ -293,9 +327,18 @@ impl Lower<'_> {
         }
     }
 
-    fn call(&mut self, args: &[Value], ret: Option<Type>, target: Result<String, Reg>, result: Option<Value>) {
+    /// A call; `swift` is the `sret` flag of a call in the Swift convention.
+    fn call(
+        &mut self,
+        swift: Option<bool>,
+        args: &[Value],
+        ret: Option<Type>,
+        target: Result<String, Reg>,
+        result: Option<Value>,
+    ) {
+        let conv = if swift.is_some() { ryvex_ir::Conv::Swift } else { ryvex_ir::Conv::C };
         let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect();
-        let (locs, stack) = self.conv.classify(&types);
+        let (locs, stack) = self.classify(conv, swift == Some(true), &types);
         self.outgoing = self.outgoing.max(stack * 8);
         let mut arg_regs = vec![];
         // Stack arguments first: they may need registers of their own.
@@ -315,10 +358,12 @@ impl Lower<'_> {
         // The callee may take variable arguments: `al` is the number of vector
         // registers used. rax becomes an argument of the call, so the target
         // of an indirect call is never given rax.
-        let external = match &target {
-            Ok(sym) => !(self.defined)(sym),
-            Err(_) => true,
-        };
+        // No function of the Swift convention takes variable arguments.
+        let external = conv == ryvex_ir::Conv::C
+            && match &target {
+                Ok(sym) => !(self.defined)(sym),
+                Err(_) => true,
+            };
         if external && self.conv == Conv::SysV {
             let vector = locs.iter().filter(|l| matches!(l, ArgLoc::Reg(r) if *r >= XMM0)).count();
             self.e(Inst::MovImm { dst: Reg::phys(RAX), imm: vector as u64 });
@@ -354,7 +399,7 @@ impl Lower<'_> {
             results.extend(extra.into_iter().map(|(_, x)| (x, self.ty(x))));
         }
         let types: Vec<Type> = results.iter().map(|r| r.1).collect();
-        let regs = result_regs(&types);
+        let regs = result_regs_for(conv, &types);
         let rets: Vec<Reg> = regs.iter().map(|&r| Reg::phys(r)).collect();
         let clobbers = self.conv.caller_saved();
         match target {
@@ -406,8 +451,9 @@ impl Lower<'_> {
                         let tmp = self.tmp(Class::Int);
                         self.e(Inst::FNeg { double: t == Type::F64, dst: d, tmp })
                     }
+                    UnOp::FSqrt => self.e(Inst::FAlu { op: FOp::Sqrt, double: t == Type::F64, dst: d, src: d }),
                 }
-                if op != UnOp::FNeg {
+                if t.is_int() {
                     self.narrow(d, t)
                 }
             }
@@ -480,30 +526,49 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::LeaSym { dst: d, sym })
             }
-            I::Call(callee, args, _) => self.call(&args, t, Ok(callee), t.map(|_| v)),
+            I::Call(callee, args, _) => self.call(None, &args, t, Ok(callee), t.map(|_| v)),
             I::CallInd(p, args, _) => {
                 let target = self.reg(p);
-                self.call(&args, t, Err(target), t.map(|_| v))
+                self.call(None, &args, t, Err(target), t.map(|_| v))
+            }
+            I::SwiftCall(Callee::Symbol(callee), args, sret) => {
+                self.call(Some(sret), &args, t, Ok(callee), t.map(|_| v))
+            }
+            I::SwiftCall(Callee::Value(p), args, sret) => {
+                let target = self.reg(p);
+                self.call(Some(sret), &args, t, Err(target), t.map(|_| v))
             }
             I::Sys(op, args) => {
                 let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();
-                let (nr, dests) = match op {
-                    SysOp::Write => (1u64, [RDI, RSI, RDX].as_slice()),
-                    SysOp::Exit => (231, [RDI].as_slice()),
+                // Linux: the number in rax; `zeroed` are arguments of the
+                // system call the request does not have.
+                let (nr, dests, zeroed): (u64, &[u8], &[u8]) = match op {
+                    SysOp::Write => (1, &[RDI, RSI, RDX], &[]),
+                    SysOp::Exit => (231, &[RDI], &[]),
+                    SysOp::Read => (0, &[RDI, RSI, RDX], &[]),
+                    // clock_gettime.
+                    SysOp::Clock => (228, &[RDI, RSI], &[]),
+                    // nanosleep, without the time left.
+                    SysOp::Sleep => (35, &[RDI], &[RSI]),
+                    // getrandom, without flags.
+                    SysOp::Random => (318, &[RDI, RSI], &[RDX]),
                 };
                 for (&r, &p) in regs.iter().zip(dests) {
                     self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(p), src: r });
                 }
+                for &p in zeroed {
+                    self.e(Inst::MovImm { dst: Reg::phys(p), imm: 0 });
+                }
                 self.e(Inst::MovImm { dst: Reg::phys(RAX), imm: nr });
-                let mut sys_args: Vec<Reg> = dests.iter().map(|&p| Reg::phys(p)).collect();
+                let mut sys_args: Vec<Reg> = dests.iter().chain(zeroed).map(|&p| Reg::phys(p)).collect();
                 sys_args.push(Reg::phys(RAX));
                 self.e(Inst::Syscall { args: sys_args });
                 match op {
-                    SysOp::Write => {
+                    SysOp::Exit => self.e(Inst::Ud2),
+                    _ => {
                         let d = self.reg(v);
                         self.e(Inst::Mov { s: Size::Q, dst: d, src: Reg::phys(RAX) })
                     }
-                    SysOp::Exit => self.e(Inst::Ud2),
                 }
             }
         }
@@ -719,7 +784,7 @@ impl Lower<'_> {
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
                 let mut rets = vec![];
-                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(result_regs(&types)) {
+                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(result_regs_for(f.conv, &types)) {
                     let src = self.reg(x);
                     self.mov(t, Reg::phys(r), src);
                     rets.push(Reg::phys(r));

@@ -143,11 +143,13 @@ typedef enum ryvex_binop {
     RYVEX_BINOP_FDIV = 16
 } ryvex_binop_t;
 
-/* Operations on one value, giving its type. */
+/* Operations on one value, giving its type. FSQRT is the square root of a
+ * float, correctly rounded. */
 typedef enum ryvex_unop {
     RYVEX_UNOP_NEG = 0,
     RYVEX_UNOP_NOT = 1,
-    RYVEX_UNOP_FNEG = 2
+    RYVEX_UNOP_FNEG = 2,
+    RYVEX_UNOP_FSQRT = 3
 } ryvex_unop_t;
 
 /* Integer comparisons; the result is an i8, 0 or 1. */
@@ -191,11 +193,22 @@ typedef enum ryvex_cast {
 
 /* Requests to the operating system, mapped by each backend to its system
  * calls (or to host functions, for WebAssembly).
- *   WRITE: (i32 fd, ptr bytes, i64 len) -> i64 written
- *   EXIT:  (i32 status), no value */
+ * Those that give an i64 give a negative number when the system fails.
+ *   WRITE:  (i32 fd, ptr bytes, i64 len) -> i64 written
+ *   EXIT:   (i32 status), no value
+ *   READ:   (i32 fd, ptr bytes, i64 len) -> i64 read, 0 at the end
+ *   CLOCK:  (i32 clock, ptr time) -> i64; writes two i64, seconds and
+ *           nanoseconds; clock 0 is the real time, 1 is monotonic, 2 the
+ *           processor time of the process, 3 that of the thread
+ *   SLEEP:  (ptr duration) -> i64; reads two i64, seconds and nanoseconds
+ *   RANDOM: (ptr bytes, i64 len) -> i64 written */
 typedef enum ryvex_sysop {
     RYVEX_SYS_WRITE = 0,
-    RYVEX_SYS_EXIT = 1
+    RYVEX_SYS_EXIT = 1,
+    RYVEX_SYS_READ = 2,
+    RYVEX_SYS_CLOCK = 3,
+    RYVEX_SYS_SLEEP = 4,
+    RYVEX_SYS_RANDOM = 5
 } ryvex_sysop_t;
 
 /* Whether a symbol is seen from other modules. */

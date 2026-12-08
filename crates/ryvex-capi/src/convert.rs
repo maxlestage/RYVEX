@@ -41,7 +41,7 @@ pub(crate) const BINOPS: [BinOp; 17] = [
 ];
 
 /// `ryvex_unop_t`.
-pub(crate) const UNOPS: [UnOp; 3] = [UnOp::Neg, UnOp::Not, UnOp::FNeg];
+pub(crate) const UNOPS: [UnOp; 4] = [UnOp::Neg, UnOp::Not, UnOp::FNeg, UnOp::FSqrt];
 
 /// `ryvex_icond_t`.
 pub(crate) const ICONDS: [ICond; 10] = [
@@ -75,7 +75,8 @@ pub(crate) const CASTS: [CastOp; 10] = [
 ];
 
 /// `ryvex_sysop_t`.
-pub(crate) const SYSOPS: [SysOp; 2] = [SysOp::Write, SysOp::Exit];
+pub(crate) const SYSOPS: [SysOp; 6] =
+    [SysOp::Write, SysOp::Exit, SysOp::Read, SysOp::Clock, SysOp::Sleep, SysOp::Random];
 
 /// `ryvex_linkage_t`.
 pub(crate) const LINKAGES: [Linkage; 2] = [Linkage::Export, Linkage::Local];

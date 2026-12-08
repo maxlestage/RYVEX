@@ -12,11 +12,16 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
 FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
 rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
 optimizer and backends do the rest. An executable built from LLVM IR is
-linked with the system C compiler (cc), so it can use libc.
+linked with the system C compiler (cc), so it can use libc; one from Swift
+(swiftc -emit-ir, x86-64) with swiftc, for the Swift runtime.
 
 FILE may also be a WebAssembly module (.wasm): it is validated and compiled
 ahead of time, with bounds checks and wasm traps, its start function, and
-the WASI calls a command needs to print and exit.
+WASI preview 1 without a file system. A program built from it (Go with
+GOOS=wasip1 GOARCH=wasm, Rust, C...) gets the arguments, the environment,
+the standard input and the clocks of its process; run and jit give it none.
+For Windows it has no arguments and no environment yet, and 1 GiB of memory
+at most (4 GiB elsewhere).
 
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
@@ -74,11 +79,7 @@ fn read(path: &str) -> Result<ryvex_ir::Module, String> {
 /// layout and calling conventions depend on the target.
 fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, String> {
     if path.ends_with(".wasm") {
-        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let m = ryvex_wasm_import::import(&bytes, &ryvex_wasm_import::Options::default())
-            .map_err(|e| format!("{path}: {e}"))?;
-        ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
-        return Ok(m);
+        return read_wasm(path, &ryvex_wasm_import::Options::default());
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let m = if is_llvm(path) {
@@ -88,6 +89,33 @@ fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, S
     };
     ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
     Ok(m)
+}
+
+fn read_wasm(path: &str, options: &ryvex_wasm_import::Options) -> Result<ryvex_ir::Module, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let m = ryvex_wasm_import::import(&bytes, options).map_err(|e| format!("{path}: {e}"))?;
+    ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
+    Ok(m)
+}
+
+/// How a WebAssembly module becomes a native program: WASI reaches the
+/// process (arguments, environment, input, clocks), and the memory may grow
+/// to the 4 GiB of wasm32, reserved as zeros that cost nothing in an
+/// executable. An object keeps the default reservation, which it holds.
+///
+/// A Windows image is at most 2 GiB: the memory may grow to 1 GiB there.
+/// The executables of macOS are linked from an object, which cannot hold
+/// zeros after the bytes of the memory without writing them: there the
+/// program copies the first bytes of its memory when it starts.
+fn wasm_program_options(object: bool, os: ryvex_codegen::Os) -> ryvex_wasm_import::Options {
+    let default = ryvex_wasm_import::Options::default();
+    let memory_growth_pages = match (object, os) {
+        (true, _) => default.memory_growth_pages,
+        (false, ryvex_codegen::Os::Windows) => 16384,
+        (false, _) => 65536,
+    };
+    let memory_image = !object && os == ryvex_codegen::Os::Macos;
+    ryvex_wasm_import::Options { system: true, memory_growth_pages, memory_image, ..default }
 }
 
 /// Removes `-O0`, `-O1` or `-O2` from the arguments; the last one wins.
@@ -273,7 +301,13 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         // The importer lowers calls with the conventions of Linux.
         return Err(format!("LLVM IR is compiled for Linux targets, not for {} yet", target.name()));
     }
-    let m = read_opt_for(file, arch, level)?;
+    let m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
+        let mut m = read_wasm(file, &wasm_program_options(object, os))?;
+        ryvex_opt::optimize(&mut m, level);
+        m
+    } else {
+        read_opt_for(file, arch, level)?
+    };
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let windows = os == ryvex_codegen::Os::Windows;
     let ext = match (arch, object) {
@@ -292,7 +326,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             return Err("-g is for files of the RYVEX IR".into());
         }
         link_with_cc(&m, arch, &out)?;
-        eprintln!("     ryvex wrote {} ({}, linked by cc)", out.display(), target.name());
+        let linker = if m.functions.iter().any(|f| f.uses_swift()) { "swiftc" } else { "cc" };
+        eprintln!("     ryvex wrote {} ({}, linked by {linker})", out.display(), target.name());
         return Ok(ExitCode::SUCCESS);
     }
     let bytes = if debug {
@@ -329,12 +364,18 @@ pub(crate) fn link_with_cc(m: &ryvex_ir::Module, arch: ryvex_codegen::Arch, out:
     let obj = dir.join("module.o");
     let result =
         std::fs::write(&obj, bytes).map_err(|e| format!("cannot write {}: {e}", obj.display())).and_then(|()| {
-            let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+            // A Swift program needs the Swift runtime and its start files:
+            // the Swift compiler links it.
+            let (cc, flags): (String, &[&str]) = if m.functions.iter().any(|f| f.uses_swift()) {
+                (std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into()), &["-Xclang-linker", "-no-pie", "-lm"])
+            } else {
+                (std::env::var("CC").unwrap_or_else(|_| "cc".into()), &["-no-pie", "-lm"])
+            };
             let status = std::process::Command::new(&cc)
                 .arg(&obj)
                 .arg("-o")
                 .arg(out)
-                .args(["-no-pie", "-lm"])
+                .args(flags)
                 .stdin(std::process::Stdio::null())
                 .status()
                 .map_err(|e| format!("cannot run {cc}: {e}"))?;

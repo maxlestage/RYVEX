@@ -171,6 +171,15 @@ impl<'m> Layout<'m> {
                 out.push(Leaf { ty: Type::I64, bits: 64, offset: base });
                 out.push(Leaf { ty: Type::I64, bits: 64, offset: base + 8 });
             }
+            // A wider integer: words of 64 bits, the lowest first, the last
+            // one as wide as what is left. It is only read, written,
+            // widened and cut.
+            Ty::Int(b) if *b > 64 => {
+                for i in 0..b.div_ceil(64) {
+                    let bits = (*b - 64 * i).min(64);
+                    out.push(Leaf { ty: container(bits), bits, offset: base + 8 * i as u64 });
+                }
+            }
             Ty::Float => out.push(Leaf { ty: Type::F32, bits: 0, offset: base }),
             Ty::Double => out.push(Leaf { ty: Type::F64, bits: 0, offset: base }),
             Ty::Ptr => out.push(Leaf { ty: Type::Ptr, bits: 0, offset: base }),

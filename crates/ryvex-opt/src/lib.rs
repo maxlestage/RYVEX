@@ -35,6 +35,7 @@ pub mod unroll;
 mod util;
 
 use ryvex_ir::{Function, Module, verify};
+use std::collections::HashMap;
 
 /// How hard to optimize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -115,6 +116,12 @@ fn checking(f: &Function) -> bool {
 
 /// Runs a list of passes until nothing changes, at most `rounds` times.
 fn run_passes(f: &mut Function, passes: &[Pass], rounds: usize) -> bool {
+    run_passes_settling(f, passes, rounds).0
+}
+
+/// As [`run_passes`]; also tells whether the function settled: the last
+/// round changed nothing, so that the passes would leave it as it is.
+fn run_passes_settling(f: &mut Function, passes: &[Pass], rounds: usize) -> (bool, bool) {
     let check = checking(f);
     let mut changed = false;
     for _ in 0..rounds {
@@ -123,11 +130,11 @@ fn run_passes(f: &mut Function, passes: &[Pass], rounds: usize) -> bool {
             round |= run_pass(f, p, check);
         }
         if !round {
-            break;
+            return (changed, true);
         }
         changed = true;
     }
-    changed
+    (changed, false)
 }
 
 /// Optimizes one function alone (no inlining).
@@ -167,10 +174,23 @@ pub fn optimize(m: &mut Module, level: Level) {
         }
         Level::O2 => {
             let check = cfg!(debug_assertions) && verify::module(m).is_ok();
+            // The functions the passes left settled, as they were then: a
+            // round does not run the passes again on a function no module
+            // pass has changed since (most of them, in a large module).
+            let mut settled: HashMap<String, Function> = HashMap::new();
             for _ in 0..MODULE_ROUNDS {
                 let mut changed = run_module_pass(m, "constload", constload::run, check);
                 for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
-                    changed |= run_passes(f, O2_PASSES, FUNCTION_ROUNDS);
+                    if settled.get(&f.name) == Some(f) {
+                        continue;
+                    }
+                    let (c, done) = run_passes_settling(f, O2_PASSES, FUNCTION_ROUNDS);
+                    changed |= c;
+                    if done {
+                        settled.insert(f.name.clone(), f.clone());
+                    } else {
+                        settled.remove(&f.name);
+                    }
                 }
                 changed |= run_module_pass(m, "inline", inline::run, check);
                 changed |= run_module_pass(m, "globaldce", globaldce::run, check);

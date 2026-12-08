@@ -533,6 +533,8 @@ b2:
         writable: false,
         align: 1,
         bytes: b"didiidd\0".to_vec(),
+        zeros: 0,
+        section: None,
         relocs: vec![],
     });
     m.data.push(Data {
@@ -541,9 +543,11 @@ b2:
         writable: true,
         align: 8,
         bytes: vec![0; 16],
+        zeros: 0,
+        section: None,
         relocs: vec![
-            Reloc { offset: 0, symbol: "fact".into(), addend: 0 },
-            Reloc { offset: 8, symbol: "vfmt".into(), addend: 1 },
+            Reloc { offset: 0, symbol: "fact".into(), addend: 0, form: ryvex_ir::RelocForm::Abs64 },
+            Reloc { offset: 8, symbol: "vfmt".into(), addend: 1, form: ryvex_ir::RelocForm::Abs64 },
         ],
     });
 }
@@ -1043,6 +1047,112 @@ fn executables_linked_by_ryvex() {
             assert_like_the_interpreter(&format!("{name}, linked by RYVEX, wine"), &m, &run_wine(wine, &exe));
         }
     }
+}
+
+/// An import library for a library of Windows and some of its functions.
+fn import_lib(dir: &TempDir, dll: &str, functions: &[&str]) -> PathBuf {
+    let stem = dll.trim_end_matches(".dll");
+    let def = dir.write(&format!("{stem}.def"), format!("LIBRARY {dll}\nEXPORTS\n{}\n", functions.join("\n")));
+    let lib = dir.path(&format!("{stem}.lib"));
+    run(Command::new("llvm-dlltool").args(["-m", "i386:x86-64", "-d"]).arg(&def).arg("-l").arg(&lib));
+    lib
+}
+
+/// The requests to the system besides `write` and `exit`, the zeros no file
+/// holds and the relative addresses in data, on Windows: in the executable
+/// RYVEX links, and in the object, which `lld-link` links. Where wine is
+/// installed both run as the interpreter says, and a second program checks
+/// the answers of the system themselves.
+#[test]
+fn the_other_requests_reserved_zeros_and_relative_addresses() {
+    let test = "the other requests on Windows";
+    let system = parse::module(include_str!("../../ryvex-ir/tests/system.ry-ir")).unwrap();
+    let checks = parse::module(include_str!("../../ryvex-codegen/tests/common/system_checks.ry-ir")).unwrap();
+    verify::module(&system).unwrap();
+    verify::module(&checks).unwrap();
+    let wine = wine();
+    if wine.is_none() {
+        eprintln!("{test}: no wine: not run");
+    }
+    let reads = have("llvm-readobj");
+    let dir = TempDir::new("system");
+    // Linked by RYVEX: 65 MiB of zeros are in memory only.
+    let image = win64::compile_executable(&system).unwrap();
+    assert!(image.len() < 64 << 10, "an executable of {} bytes", image.len());
+    let exe = dir.write("system.exe", image);
+    let checks_exe = dir.write("checks.exe", win64::compile_executable(&checks).unwrap());
+    if reads {
+        let image = readobj(&["--sections", "--coff-imports"], &exe);
+        assert!(image.contains("Name: kernel32.dll") && image.contains("Name: bcrypt.dll"), "{image}");
+        for function in ["ReadFile", "GetSystemTimeAsFileTime", "QueryPerformanceCounter", "Sleep", "BCryptGenRandom"] {
+            assert!(image.contains(&format!("Symbol: {function}")), "{function}:\n{image}");
+        }
+        // The section of the writable data is larger in memory than in the file.
+        let data = image.split("Section {").find(|s| field(s, "Name").is_some_and(|n| n.starts_with(".data")));
+        let data = data.unwrap_or_else(|| panic!("no .data:\n{image}"));
+        let in_memory =
+            field(data, "VirtualSize").and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
+        let in_file = field(data, "RawDataSize").and_then(|v| v.parse::<u64>().ok());
+        assert!(in_memory.unwrap() > 65 << 20 && in_file.unwrap() < 8192, "{data}");
+    }
+    if let Some(wine) = &wine {
+        assert_like_the_interpreter("system, linked by RYVEX, wine", &system, &run_wine(wine, &exe));
+        let out = run_wine(wine, &checks_exe);
+        assert_eq!(out.status.code(), Some(0), "the check that fails, linked by RYVEX: {:?}", out.status);
+    }
+    // The object: `.bss`, the section the program names, whose name is in
+    // the string table, and relative addresses in it.
+    if !need(test, &["lld-link", "llvm-dlltool", "llvm-readobj"]) {
+        return;
+    }
+    let libs = [
+        kernel32_lib(&dir),
+        import_lib(&dir, ryvex_codegen::windows::BCRYPT, &ryvex_codegen::windows::BCRYPT_FUNCTIONS),
+    ];
+    for (name, m) in [("system", &system), ("checks", &checks)] {
+        let obj = win64::compile_program(m).unwrap();
+        let object = dir.write(&format!("{name}.obj"), ryvex_codegen::write_object(&obj).unwrap());
+        if name == "system" {
+            let listing = readobj(&["--sections", "--relocations"], &object);
+            let section = |name: &str| {
+                let found = listing.split("Section {").find(|s| field(s, "Name").is_some_and(|n| n.starts_with(name)));
+                found.unwrap_or_else(|| panic!("no {name}:\n{listing}")).to_string()
+            };
+            let bss = section(".bss");
+            assert!(bss.contains("IMAGE_SCN_CNT_UNINITIALIZED_DATA"), "{bss}");
+            assert_eq!(field(&bss, "RawDataSize"), Some("1048576"), "{bss}");
+            assert_eq!(field(&bss, "PointerToRawData"), Some("0x0"), "{bss}");
+            assert_eq!(field(&section("relative_pointers"), "RawDataSize"), Some("8"));
+            let relocations = listing.split(") relative_pointers {").nth(1).unwrap_or_else(|| panic!("{listing}"));
+            let relocations: Vec<&str> = relocations.lines().skip(1).take(2).map(str::trim).collect();
+            let kind = |l: &str| l.split_whitespace().skip(1).take(2).collect::<Vec<_>>().join(" ");
+            assert_eq!(kind(relocations[0]), "IMAGE_REL_AMD64_REL32 digits", "{listing}");
+            assert_eq!(kind(relocations[1]), "IMAGE_REL_AMD64_REL32 near", "{listing}");
+        }
+        let exe = dir.path(&format!("{name}-lld.exe"));
+        run(Command::new("lld-link")
+            .args(["/nodefaultlib", "/subsystem:console", "/WX", "/stack:8388608"])
+            .arg(format!("/entry:{}", win64::START))
+            .arg(format!("/out:{}", exe.display()))
+            .arg(&object)
+            .args(&libs));
+        let Some(wine) = &wine else { continue };
+        let out = run_wine(wine, &exe);
+        if name == "system" {
+            assert_like_the_interpreter("system, lld-link, wine", m, &out);
+        } else {
+            assert_eq!(out.status.code(), Some(0), "the check that fails, lld-link: {:?}", out.status);
+        }
+    }
+}
+
+/// The Swift convention is compiled for x86-64 Linux only.
+#[test]
+fn swift_convention_is_refused() {
+    let m = parse::module(include_str!("../../ryvex-ir/tests/swift.ry-ir")).unwrap();
+    let e = X64.compile_for(&m, Os::Windows).unwrap_err();
+    assert!(e.0.contains("the Swift convention is compiled for x86-64 Linux only, not for Windows"), "{}", e.0);
+    assert!(win64::compile_executable(&m).is_err());
 }
 
 /// A program that walks its own stack as Windows does for an exception:

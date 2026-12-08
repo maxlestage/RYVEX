@@ -437,6 +437,12 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `fsqrt.s` or `fsqrt.d`.
+    FSqrt {
+        double: bool,
+        dst: Reg,
+        src: Reg,
+    },
     /// A copy of the 64 bits of a float register.
     FMov {
         dst: Reg,
@@ -510,6 +516,7 @@ impl MachInst for Inst {
             | Inst::Sext { dst, src, .. }
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src, .. }
+            | Inst::FSqrt { dst, src, .. }
             | Inst::CvtIF { dst, src, .. }
             | Inst::CvtFF { dst, src, .. }
             | Inst::MovIF { dst, src, .. }
@@ -670,6 +677,8 @@ const EXT_W_B: u32 = 0x0000_5c00;
 const ANDN: u32 = 0x0016_8000;
 const FNEG_S: u32 = 0x0114_1400;
 const FNEG_D: u32 = 0x0114_1800;
+const FSQRT_S: u32 = 0x0114_4400;
+const FSQRT_D: u32 = 0x0114_4800;
 const FMOV_D: u32 = 0x0114_9800;
 const MOVGR2FR_W: u32 = 0x0114_a400;
 const MOVGR2FR_D: u32 = 0x0114_a800;
@@ -1027,6 +1036,9 @@ impl Asm {
             }
             Inst::FAlu { op, double, dst, a, b } => self.word(enc_3r(op.code(*double), r(dst), r(a), r(b))),
             Inst::FNeg { double, dst, src } => self.word(enc_2r(if *double { FNEG_D } else { FNEG_S }, r(dst), r(src))),
+            Inst::FSqrt { double, dst, src } => {
+                self.word(enc_2r(if *double { FSQRT_D } else { FSQRT_S }, r(dst), r(src)))
+            }
             Inst::FMov { dst, src } => {
                 if dst != src {
                     self.word(enc_2r(FMOV_D, r(dst), r(src)))
@@ -1298,6 +1310,9 @@ mod tests {
         assert_eq!(enc_3r(FOp::Div.code(true), fa0, fa1, fa2), 0x0107_0820);
         assert_eq!(enc_2r(FNEG_S, fa0, fa1), 0x0114_1420);
         assert_eq!(enc_2r(FNEG_D, fa0, fa1), 0x0114_1820);
+        // fsqrt.s $fa0, $fa1; fsqrt.d $fa0, $fa1
+        assert_eq!(enc_2r(FSQRT_S, fa0, fa1), 0x0114_4420);
+        assert_eq!(enc_2r(FSQRT_D, fa0, fa1), 0x0114_4820);
         assert_eq!(enc_2r(FMOV_D, fa0, fa1), 0x0114_9820);
         assert_eq!(enc_2r(MOVGR2FR_W, fa0, a1), 0x0114_a4a0);
         assert_eq!(enc_2r(MOVGR2FR_D, fa0, a1), 0x0114_a8a0);

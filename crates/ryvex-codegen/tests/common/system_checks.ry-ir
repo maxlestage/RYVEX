@@ -1,0 +1,132 @@
+; A program that tells the requests to the system apart from their failures,
+; for the systems where functions written in the IR make them (macOS,
+; Windows). It leaves with 0, or with the number of the first check that
+; fails:
+;
+; 1. a clock those systems do not have (7) is refused with -22 (EINVAL);
+; 2. the real time is after 2020, with nanoseconds below a billion;
+; 3. the processor time of the process and of the thread are given;
+; 4. a pause of 20 ms takes at least 15 ms on the clock that only goes
+;    forward (Windows counts pauses in milliseconds, and may cut one short
+;    by less than a tick of its timer);
+; 5. 64 random bytes are not all zero, and their count is given;
+; 6. a pause with a billion nanoseconds is refused with -22, a read from a
+;    descriptor that is not open with -9 (EBADF).
+
+data mut @t0 align 8 = zeroes 16
+data mut @t1 align 8 = zeroes 16
+data mut @bytes align 8 = zeroes 64
+data @pause align 8 = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x2d\x31\x01\x00\x00\x00\x00"
+data @wrong align 8 = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\xca\x9a\x3b\x00\x00\x00\x00"
+
+fn @leave(i32) {
+b0:
+  v0:i32 = param 0
+  sys exit(v0)
+  trap
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @t0
+  v1:ptr = addr @t1
+  v2:i64 = iconst 0
+  v3:i32 = iconst 7
+  v4:i64 = sys clock(v3, v0)
+  v5:i64 = iconst -22
+  v6:i8 = icmp eq v4, v5
+  br v6, b2, b1
+b1:
+  v7:i32 = iconst 1
+  call @leave(v7)
+  trap
+b2:
+  v8:i32 = iconst 0
+  v9:i64 = sys clock(v8, v0)
+  v10:i64 = load v0
+  v11:i64 = iconst 1577836800
+  v12:i8 = icmp sgt v10, v11
+  v13:i64 = load v0+8
+  v14:i64 = iconst 1000000000
+  v15:i8 = icmp ult v13, v14
+  v16:i8 = and v12, v15
+  v17:i8 = icmp eq v9, v2
+  v18:i8 = and v16, v17
+  br v18, b4, b3
+b3:
+  v19:i32 = iconst 2
+  call @leave(v19)
+  trap
+b4:
+  v20:i32 = iconst 2
+  v21:i64 = sys clock(v20, v1)
+  v22:i32 = iconst 3
+  v23:i64 = sys clock(v22, v1)
+  v24:i64 = or v21, v23
+  v25:i8 = icmp eq v24, v2
+  br v25, b6, b5
+b5:
+  v26:i32 = iconst 3
+  call @leave(v26)
+  trap
+b6:
+  v27:i32 = iconst 1
+  v28:i64 = sys clock(v27, v0)
+  v29:ptr = addr @pause
+  v30:i64 = sys sleep(v29)
+  v31:i64 = sys clock(v27, v1)
+  v32:i64 = load v0
+  v33:i64 = load v0+8
+  v34:i64 = load v1
+  v35:i64 = load v1+8
+  v36:i64 = sub v34, v32
+  v37:i64 = mul v36, v14
+  v38:i64 = add v37, v35
+  v39:i64 = sub v38, v33
+  v40:i64 = iconst 15000000
+  v41:i8 = icmp sge v39, v40
+  v42:i64 = or v28, v30
+  v43:i64 = or v42, v31
+  v44:i8 = icmp eq v43, v2
+  v45:i8 = and v41, v44
+  br v45, b8, b7
+b7:
+  v46:i32 = iconst 4
+  call @leave(v46)
+  trap
+b8:
+  v47:ptr = addr @bytes
+  v48:i64 = iconst 64
+  v49:i64 = sys random(v47, v48)
+  v50:i64 = load v47
+  v51:i64 = load v47+8
+  v52:i64 = load v47+16
+  v53:i64 = load v47+56
+  v54:i64 = or v50, v51
+  v55:i64 = or v54, v52
+  v56:i64 = or v55, v53
+  v57:i8 = icmp ne v56, v2
+  v58:i8 = icmp eq v49, v48
+  v59:i8 = and v57, v58
+  br v59, b10, b9
+b9:
+  v60:i32 = iconst 5
+  call @leave(v60)
+  trap
+b10:
+  v61:ptr = addr @wrong
+  v62:i64 = sys sleep(v61)
+  v63:i8 = icmp eq v62, v5
+  v64:i32 = iconst 99
+  v65:i64 = sys read(v64, v47, v48)
+  v66:i64 = iconst -9
+  v67:i8 = icmp eq v65, v66
+  v68:i8 = and v63, v67
+  br v68, b12, b11
+b11:
+  v69:i32 = iconst 6
+  call @leave(v69)
+  trap
+b12:
+  ret v8
+}

@@ -337,6 +337,11 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    FSqrt {
+        double: bool,
+        dst: Reg,
+        src: Reg,
+    },
     FCmp {
         double: bool,
         a: Reg,
@@ -395,6 +400,7 @@ impl MachInst for Inst {
             | Inst::Not { dst, src, .. }
             | Inst::MovF { dst, src }
             | Inst::FNeg { dst, src, .. }
+            | Inst::FSqrt { dst, src, .. }
             | Inst::FMovFromInt { dst, src, .. }
             | Inst::FMovToInt { dst, src, .. }
             | Inst::IntToF { dst, src, .. }
@@ -773,6 +779,7 @@ impl Asm {
                 self.w(0x1e20_0000 | ftype(*double) | opc | fpr(*b) << 16 | fpr(*a) << 5 | fpr(*dst))
             }
             Inst::FNeg { double, dst, src } => self.w(0x1e21_4000 | ftype(*double) | fpr(*src) << 5 | fpr(*dst)),
+            Inst::FSqrt { double, dst, src } => self.w(0x1e21_c000 | ftype(*double) | fpr(*src) << 5 | fpr(*dst)),
             Inst::FCmp { double, a, b } => self.w(0x1e20_2000 | ftype(*double) | fpr(*b) << 16 | fpr(*a) << 5),
             Inst::FCsel { cond, double, dst, a, b } => {
                 self.w(0x1e20_0c00 | ftype(*double) | fpr(*b) << 16 | (*cond as u32) << 12 | fpr(*a) << 5 | fpr(*dst))

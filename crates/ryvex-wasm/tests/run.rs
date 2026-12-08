@@ -239,6 +239,18 @@ b0:
     );
 }
 
+/// The Swift convention is compiled for x86-64 only, and the requests to
+/// the system other than `write` and `exit` have no host function.
+#[test]
+fn swift_convention_and_other_requests_are_refused() {
+    let m = parse::module(include_str!("../../ryvex-ir/tests/swift.ry-ir")).unwrap();
+    let e = ryvex_wasm::compile_module(&m).unwrap_err();
+    assert!(e.0.contains("the Swift convention is compiled for x86-64 only"), "{}", e.0);
+    let m = parse::module(include_str!("../../ryvex-ir/tests/system.ry-ir")).unwrap();
+    let e = ryvex_wasm::compile_module(&m).unwrap_err();
+    assert!(e.0.contains("has no host function in WebAssembly"), "{}", e.0);
+}
+
 #[test]
 fn ir_sample() {
     check("sample", include_str!("../../ryvex-ir/tests/sample.ry-ir"));

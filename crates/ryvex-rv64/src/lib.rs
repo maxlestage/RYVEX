@@ -88,6 +88,12 @@ impl RegInfo for Regs {
 
 /// Compiles one function.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    if f.uses_swift() {
+        return Err(ryvex_codegen::Error(format!(
+            "@{}: the Swift convention is compiled for x86-64 only, not for RISC-V",
+            f.name
+        )));
+    }
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

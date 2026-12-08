@@ -2,11 +2,14 @@
 //! linkers of Windows (`link.exe`, `lld-link`).
 //!
 //! An object has three sections: `.text` (the functions, one after the
-//! other), `.data` (writable data) and `.rdata` (read-only data). Its symbol
+//! other), `.data` (writable data) and `.rdata` (read-only data); then, when
+//! data objects ask for them, `.bss` (the writable objects made of zeros
+//! only, which take no room in the file) and the sections they name. Its symbol
 //! table names the sections first, then what the object defines (`External`
 //! for what other objects see, `Static` for the rest), then what it expects
 //! of other objects. Names longer than 8 bytes are in the string table that
-//! follows the symbols.
+//! follows the symbols; a section with such a name is `/` and where its name
+//! is in that table (a linker cuts it to 8 bytes in an image).
 //!
 //! Two more sections tell Windows how to walk the stack through the
 //! functions of an x86-64 object that come with their unwinding information
@@ -30,6 +33,7 @@ pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
 
 pub const IMAGE_SCN_CNT_CODE: u32 = 0x20;
 pub const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x40;
+pub const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x80;
 pub const IMAGE_SCN_LNK_NRELOC_OVFL: u32 = 0x0100_0000;
 pub const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
 pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -44,6 +48,8 @@ pub const IMAGE_REL_ARM64_BRANCH26: u16 = 3;
 pub const IMAGE_REL_ARM64_PAGEBASE_REL21: u16 = 4;
 pub const IMAGE_REL_ARM64_PAGEOFFSET_12A: u16 = 6;
 pub const IMAGE_REL_ARM64_ADDR64: u16 = 14;
+/// 4 bytes: the address relative to the end of the field.
+pub const IMAGE_REL_ARM64_REL32: u16 = 17;
 
 const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
 const IMAGE_SYM_CLASS_STATIC: u8 = 3;
@@ -85,17 +91,35 @@ struct Reloc {
     kind: u16,
 }
 
-struct Section {
-    name: &'static str,
+struct Section<'a> {
+    name: &'a str,
     flags: u32,
     align: u32,
     data: Vec<u8>,
+    /// The size of a section of zeros the file does not hold (`.bss`).
+    zeros: u64,
     relocs: Vec<Reloc>,
 }
 
-impl Section {
-    fn new(name: &'static str, flags: u32) -> Section {
-        Section { name, flags, align: 1, data: vec![], relocs: vec![] }
+impl<'a> Section<'a> {
+    fn new(name: &'a str, flags: u32) -> Section<'a> {
+        Section { name, flags, align: 1, data: vec![], zeros: 0, relocs: vec![] }
+    }
+
+    fn size(&self) -> u64 {
+        self.data.len() as u64 + self.zeros
+    }
+
+    /// Makes room for zeros the file does not hold; gives where they start.
+    fn reserve(&mut self, align: u32, zeros: u64) -> Result<u32> {
+        let align = align.max(1);
+        if !align.is_power_of_two() || align > MAX_ALIGN {
+            return Err(Error(format!("an alignment of {align} bytes does not fit a PE/COFF section")));
+        }
+        self.align = self.align.max(align);
+        let at = self.zeros.next_multiple_of(align as u64);
+        self.zeros = at + zeros;
+        u32::try_from(at).map_err(|_| Error("a section of more than 4 GiB does not fit a PE/COFF object".into()))
     }
 
     /// Makes room for an object of an alignment; gives where it starts.
@@ -152,16 +176,16 @@ impl Symbols {
         self.count - 1
     }
 
-    /// The symbol of a section, with the record that describes it.
-    fn section(&mut self, name: &str, number: u16, s: &Section) {
-        let field = self.name(name);
+    /// The symbol of a section, whose name is already a field, with the
+    /// record that describes it.
+    fn section(&mut self, field: [u8; 8], number: u16, s: &Section) {
         self.records.extend_from_slice(&field);
         self.records.u32(0);
         self.records.u16(number);
         self.records.u16(0);
         self.records.u8(IMAGE_SYM_CLASS_STATIC);
         self.records.u8(1);
-        self.records.u32(s.data.len() as u32);
+        self.records.u32(s.size() as u32);
         self.records.u16(s.relocs.len().min(0xffff) as u16);
         self.records.u16(0);
         self.records.u32(0); // no checksum: the section is not a COMDAT
@@ -177,6 +201,7 @@ fn reloc_kind(arch: Arch, kind: RelocKind, addend: i64) -> Result<(u16, i64)> {
         (Arch::X86_64, RelocKind::Abs64) => (IMAGE_REL_AMD64_ADDR64, addend),
         (Arch::X86_64, RelocKind::PcRel32 | RelocKind::Call32) => (IMAGE_REL_AMD64_REL32, addend + 4),
         (Arch::Aarch64, RelocKind::Abs64) => (IMAGE_REL_ARM64_ADDR64, addend),
+        (Arch::Aarch64, RelocKind::PcRel32) => (IMAGE_REL_ARM64_REL32, addend + 4),
         (Arch::Aarch64, RelocKind::A64Call26) => (IMAGE_REL_ARM64_BRANCH26, addend),
         (Arch::Aarch64, RelocKind::A64AdrPage21) => (IMAGE_REL_ARM64_PAGEBASE_REL21, addend),
         (Arch::Aarch64, RelocKind::A64AddLo12) => (IMAGE_REL_ARM64_PAGEOFFSET_12A, addend),
@@ -232,7 +257,8 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     const TEXT: usize = 0;
     const XDATA: usize = 3;
     const PDATA: usize = 4;
-    let data_section = |writable: bool| if writable { 1 } else { 2 };
+    const DATA: usize = 1;
+    const RDATA: usize = 2;
     let data: Vec<&ryvex_ir::Data> = obj.data.iter().filter(|d| unwind_of(d).is_none()).collect();
     let unwind: Vec<(&str, &ryvex_ir::Data)> = obj.data.iter().filter_map(|d| Some((unwind_of(d)?, d))).collect();
     if !unwind.is_empty() {
@@ -249,11 +275,58 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         func_at.push(sections[TEXT].place(f.align, pad)?);
         sections[TEXT].data.extend_from_slice(&f.code);
     }
+    // Data: `.data` or `.rdata`; `.bss` for the writable objects made of
+    // zeros only; the section an object names. The zeros after the bytes of
+    // another object are written out.
     let mut data_at = vec![];
+    let mut data_section = vec![];
     for d in &data {
-        let s = &mut sections[data_section(d.writable)];
+        let write = if d.writable { IMAGE_SCN_MEM_WRITE } else { 0 };
+        let section = match d.section.as_deref() {
+            Some(name) => {
+                if name.is_empty() || [".text", ".bss", ".xdata", ".pdata"].contains(&name) {
+                    return Err(Error(format!(
+                        "@{}: \"{name}\" is not a section a data object of a PE/COFF object can name",
+                        d.name
+                    )));
+                }
+                let k = sections.iter().position(|s| s.name == name).unwrap_or_else(|| {
+                    sections.push(Section::new(name, IMAGE_SCN_CNT_INITIALIZED_DATA | read));
+                    sections.len() - 1
+                });
+                if k > RDATA {
+                    sections[k].flags |= write;
+                }
+                k
+            }
+            None if d.writable && d.bytes.is_empty() && d.zeros > 0 => {
+                let k = sections.iter().position(|s| s.name == ".bss").unwrap_or_else(|| {
+                    let flags = IMAGE_SCN_CNT_UNINITIALIZED_DATA | read | IMAGE_SCN_MEM_WRITE;
+                    sections.push(Section::new(".bss", flags));
+                    sections.len() - 1
+                });
+                data_at.push(sections[k].reserve(d.align, d.zeros)?);
+                data_section.push(k);
+                continue;
+            }
+            None if d.writable => DATA,
+            None => RDATA,
+        };
+        let s = &mut sections[section];
         data_at.push(s.place(d.align, 0)?);
+        data_section.push(section);
         s.data.extend_from_slice(&d.bytes);
+        let zeros =
+            usize::try_from(d.zeros).ok().filter(|z| s.data.len().checked_add(*z).is_some_and(|n| n <= 1 << 31));
+        let Some(zeros) = zeros else {
+            return Err(Error(format!(
+                "@{}: {} zero bytes after its {} bytes do not fit in an object file",
+                d.name,
+                d.zeros,
+                d.bytes.len()
+            )));
+        };
+        s.data.resize(s.data.len() + zeros, 0);
     }
     // The relocations name symbols by their number: the sections take two
     // records each, then come the symbols of the object, then the others.
@@ -265,7 +338,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         defined.push((f.name.as_str(), func_at[i], TEXT, IMAGE_SYM_DTYPE_FUNCTION, class(f.linkage)));
     }
     for (i, d) in data.iter().enumerate() {
-        defined.push((d.name.as_str(), data_at[i], data_section(d.writable), 0, class(d.linkage)));
+        defined.push((d.name.as_str(), data_at[i], data_section[i], 0, class(d.linkage)));
     }
     for (name, value, section, kind, class) in defined {
         let n = body.add(name, value, section as u16 + 1, kind, class);
@@ -298,7 +371,8 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     }
     for (i, d) in data.iter().enumerate() {
         for r in &d.relocs {
-            relocate(data_section(d.writable), data_at[i] + r.offset, RelocKind::Abs64, &r.symbol, r.addend)?;
+            let kind = crate::elf::data_reloc_kind(r.form);
+            relocate(data_section[i], data_at[i] + r.offset, kind, &r.symbol, r.addend)?;
         }
     }
     // Unwinding: the information in `.xdata`; in `.pdata`, for each function,
@@ -317,15 +391,16 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             sections[PDATA].relocs.push(Reloc { offset: entry + field, symbol, kind: IMAGE_REL_AMD64_ADDR32NB });
         }
     }
-    if sections.iter().any(|s| s.data.len() > u32::MAX as usize) {
+    if sections.iter().any(|s| s.size() > u32::MAX as u64) {
         return Err(Error("a section of more than 4 GiB does not fit a PE/COFF object".into()));
     }
     // The symbols of the sections, now that their relocations are counted.
-    // Their names fit the 8 bytes of a record: the string table is the one
-    // of the other symbols.
+    // The string table is the one of the other symbols: the names that do
+    // not fit the 8 bytes of a record go there.
+    let fields: Vec<[u8; 8]> = sections.iter().map(|s| body.name(s.name)).collect();
     let mut symbols = Symbols::new(0);
     for (i, s) in sections.iter().enumerate() {
-        symbols.section(s.name, i as u16 + 1, s);
+        symbols.section(fields[i], i as u16 + 1, s);
     }
     symbols.records.extend_from_slice(&body.records);
     symbols.count = body.count;
@@ -356,14 +431,24 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     out.u32(symbols.count);
     out.u16(0);
     out.u16(0);
-    for (s, &(data, relocs)) in sections.iter().zip(&places) {
+    for (i, (s, &(data, relocs))) in sections.iter().zip(&places).enumerate() {
         let mut name = [0u8; 8];
-        name[..s.name.len()].copy_from_slice(s.name.as_bytes());
+        if s.name.len() <= 8 {
+            name[..s.name.len()].copy_from_slice(s.name.as_bytes());
+        } else {
+            // `/` and, in decimal, where the name is in the string table.
+            let at = u32::from_le_bytes(fields[i][4..].try_into().expect("4 bytes"));
+            let text = format!("/{at}");
+            if text.len() > 8 {
+                return Err(Error(format!("the name of the section {} is too far in the string table", s.name)));
+            }
+            name[..text.len()].copy_from_slice(text.as_bytes());
+        }
         let overflow = s.relocs.len() >= 0xffff;
         out.extend_from_slice(&name);
         out.u32(0);
         out.u32(0);
-        out.u32(s.data.len() as u32);
+        out.u32(s.size() as u32);
         out.u32(data as u32);
         out.u32(relocs as u32);
         out.u32(0);
@@ -480,6 +565,8 @@ mod tests {
                     writable: false,
                     align: 1,
                     bytes: b"hello".to_vec(),
+                    zeros: 0,
+                    section: None,
                     relocs: vec![],
                 },
                 Data {
@@ -488,9 +575,21 @@ mod tests {
                     writable: true,
                     align: 8,
                     bytes: vec![0; 16],
+                    zeros: 0,
+                    section: None,
                     relocs: vec![
-                        ryvex_ir::Reloc { offset: 0, symbol: "main".into(), addend: 0 },
-                        ryvex_ir::Reloc { offset: 8, symbol: "text".into(), addend: 3 },
+                        ryvex_ir::Reloc {
+                            offset: 0,
+                            symbol: "main".into(),
+                            addend: 0,
+                            form: ryvex_ir::RelocForm::Abs64,
+                        },
+                        ryvex_ir::Reloc {
+                            offset: 8,
+                            symbol: "text".into(),
+                            addend: 3,
+                            form: ryvex_ir::RelocForm::Abs64,
+                        },
                     ],
                 },
             ],
@@ -557,6 +656,8 @@ mod tests {
             writable: false,
             align: 4,
             bytes: bytes.to_vec(),
+            zeros: 0,
+            section: None,
             relocs: vec![],
         }
     }
@@ -654,5 +755,98 @@ mod tests {
         assert_eq!(u32_at(&b, data + 4), 0x9100_0000 | (9 << 10));
         let riscv = Object { arch: Arch::Riscv64, os: Os::Windows, functions: vec![], data: vec![] };
         assert!(write_object(&riscv).is_err());
+    }
+
+    /// A data object of the tests below.
+    fn object(name: &str, writable: bool, bytes: &[u8], zeros: u64, section: Option<&str>) -> Data {
+        Data {
+            name: name.into(),
+            linkage: Linkage::Local,
+            writable,
+            align: 4,
+            bytes: bytes.to_vec(),
+            zeros,
+            section: section.map(String::from),
+            relocs: vec![],
+        }
+    }
+
+    #[test]
+    fn zeros_named_sections_and_relative_addresses() {
+        let relative = |offset: u32, symbol: &str, addend: i64| ryvex_ir::Reloc {
+            offset,
+            symbol: symbol.into(),
+            addend,
+            form: ryvex_ir::RelocForm::Rel32,
+        };
+        let mut obj = sample();
+        obj.data.push(Data { align: 16, ..object("pool", true, &[], 1 << 20, None) });
+        obj.data.push(object("tail", true, &[1, 2, 3], 5, None));
+        obj.data.push(Data {
+            relocs: vec![relative(0, "text", 1), relative(4, "pool", 0)],
+            ..object("offsets", false, &[0; 8], 0, Some("relative_pointers"))
+        });
+        obj.data.push(object("flag", true, &[7], 0, Some(".mine")));
+        obj.data.push(object("more", true, &[], 3, None));
+        let b = write_object(&obj).unwrap();
+        assert_eq!(u16_at(&b, 2), 6);
+        // The zeros after bytes are written out: 16 bytes, `tail` and its 5 zeros.
+        let (name, size, data, _, _, _) = section(&b, 2);
+        assert_eq!((name.as_str(), size), (".data", 24));
+        assert_eq!(&b[data + 16..data + 24], [1, 2, 3, 0, 0, 0, 0, 0]);
+        // `.bss` takes no room in the file: `pool`, then `more` at the next multiple of 4.
+        let (name, size, data, relocs, count, flags) = section(&b, 4);
+        assert_eq!((name.as_str(), size, data, relocs, count), (".bss", (1 << 20) + 3, 0, 0, 0));
+        assert_eq!(flags, 0xc050_0080);
+        let syms = symbols(&b);
+        let names: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names[..6], [".text", ".data", ".rdata", ".bss", "relative_pointers", ".mine"]);
+        let sym = |name: &str| syms.iter().find(|s| s.0 == name).unwrap().clone();
+        assert_eq!(sym("pool"), ("pool".into(), 0, 4, 0, 3));
+        assert_eq!(sym("more"), ("more".into(), 1 << 20, 4, 0, 3));
+        assert_eq!(sym("tail"), ("tail".into(), 16, 2, 0, 3));
+        assert_eq!(sym("offsets"), ("offsets".into(), 0, 5, 0, 3));
+        assert_eq!(sym("flag"), ("flag".into(), 0, 6, 0, 3));
+        // A name of more than 8 bytes is in the string table; the header says where.
+        let header = &b[20 + 40 * 4..20 + 40 * 5];
+        let field = String::from_utf8_lossy(&header[..8]).trim_end_matches('\0').to_string();
+        let strings = u32_at(&b, 8) as usize + 18 * u32_at(&b, 12) as usize;
+        let at = strings + field.strip_prefix('/').unwrap().parse::<usize>().unwrap();
+        assert_eq!(&b[at..at + 18], b"relative_pointers\0");
+        // Relative addresses count from the end of their 4 bytes, as in code.
+        let (_, size, data, relocs, count, flags) = section(&b, 5);
+        assert_eq!((size, count, flags), (8, 2, 0x4030_0040));
+        let number = |name: &str| 6 + names.iter().position(|n| *n == name).unwrap() as u32;
+        let reloc =
+            |i: usize| (u32_at(&b, relocs + 10 * i), u32_at(&b, relocs + 10 * i + 4), u16_at(&b, relocs + 10 * i + 8));
+        assert_eq!(reloc(0), (0, number("text"), IMAGE_REL_AMD64_REL32));
+        assert_eq!(reloc(1), (4, number("pool"), IMAGE_REL_AMD64_REL32));
+        assert_eq!(&b[data..data + 8], [5, 0, 0, 0, 4, 0, 0, 0]);
+        // A named section is writable when one of its objects is.
+        let (name, size, _, _, _, flags) = section(&b, 6);
+        assert_eq!((name.as_str(), size, flags), (".mine", 1, 0xc030_0040));
+
+        // The same relative address in an AArch64 object.
+        obj.arch = Arch::Aarch64;
+        obj.functions.iter_mut().for_each(|f| f.relocs.clear());
+        let b = write_object(&obj).unwrap();
+        let (_, _, _, relocs, count, _) = section(&b, 5);
+        assert_eq!((count, u16_at(&b, relocs + 8)), (2, IMAGE_REL_ARM64_REL32));
+    }
+
+    #[test]
+    fn sections_a_data_object_cannot_name() {
+        for name in ["", ".text", ".bss", ".xdata", ".pdata"] {
+            let mut obj = sample();
+            obj.data.push(object("x", true, &[1], 0, Some(name)));
+            let e = write_object(&obj).unwrap_err();
+            let expected = format!("@x: \"{name}\" is not a section a data object of a PE/COFF object can name");
+            assert_eq!(e.0, expected);
+        }
+        // Zeros after bytes are written out, and an object file has an end.
+        let mut obj = sample();
+        obj.data.push(object("x", true, &[1], 1 << 40, None));
+        let e = write_object(&obj).unwrap_err();
+        assert_eq!(e.0, "@x: 1099511627776 zero bytes after its 1 bytes do not fit in an object file");
     }
 }

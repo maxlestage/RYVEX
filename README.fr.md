@@ -20,7 +20,7 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | --- | --- |
 | `ryvex-ir` | la représentation intermédiaire SSA : constructeur, format texte (`.ry-ir`), vérificateur, interpréteur de référence |
 | `ryvex-opt` | l'optimiseur : `-O1` (simplify_cfg, mem2reg, fold, dce), `-O2` (+ sccp, gvn, licm, déroulage, inlining, globaldce) |
-| `ryvex-codegen` | ce que partagent les backends : allocation de registres, objets ELF et éditeur de liens statique pour Linux, objets Mach-O pour macOS (`--target aarch64-macos`, `x86_64-macos` ; exécutables liés par `ld64.lld`, pas encore exécutés sur un Mac), objets COFF et exécutables PE32+ pour Windows (`--target x86_64-windows` ; RYVEX les lie lui-même contre `kernel32.dll`, avec les tables de déroulement ; exécutés sous wine, pas encore sur une machine Windows), runtime (`memcpy`, ...) |
+| `ryvex-codegen` | ce que partagent les backends : allocation de registres, objets ELF et éditeur de liens statique pour Linux, objets Mach-O pour macOS (`--target aarch64-macos`, `x86_64-macos` ; exécutables liés par `ld64.lld`, pas encore exécutés sur un Mac), objets COFF et exécutables PE32+ pour Windows (`--target x86_64-windows` ; RYVEX les lie lui-même contre `kernel32.dll`, et `bcrypt.dll` pour les octets aléatoires, avec les tables de déroulement ; exécutés sous wine, pas encore sur une machine Windows), runtime (`memcpy`, ...) |
 | `ryvex-x64` | backend x86-64 (System V ; la convention Windows x64 pour `x86_64-windows`) |
 | `ryvex-a64` | backend AArch64 (AAPCS64) |
 | `ryvex-rv64` | backend RISC-V 64 (LP64D) |
@@ -31,8 +31,8 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | `ryvex-sdk` | le point d'entrée stable vers tout ce qui précède, et des plugins de passes d'optimisation chargés à l'exécution |
 | `ryvex-plugin-example` | un exemple de plugin (réduction de force par les puissances de deux) |
 | `ryvex-debug` | un débogueur sur l'interpréteur (`ryvex ir debug`) et les informations de ligne DWARF pour gdb (`ryvex ir build -g`) |
-| `ryvex-llvm` | importe la LLVM IR textuelle (`.ll`) de clang, clang++, rustc ou de tout front-end LLVM, pour x86-64, AArch64 et RISC-V : `ryvex ir build fichier.ll` |
-| `ryvex-wasm-import` | compile à l'avance les modules WebAssembly (`.wasm`) en passant par l'IR de RYVEX, avec les pièges et contrôles de bornes de wasm et les appels WASI d'une commande : `ryvex ir build prog.wasm` |
+| `ryvex-llvm` | importe la LLVM IR textuelle (`.ll`) de clang, clang++, rustc ou de tout front-end LLVM, pour x86-64, AArch64 et RISC-V, et celle de swiftc (`-emit-ir`) pour x86-64 : `ryvex ir build fichier.ll` |
+| `ryvex-wasm-import` | compile à l'avance les modules WebAssembly (`.wasm`) en passant par l'IR de RYVEX, avec les pièges et contrôles de bornes de wasm et les appels WASI d'une commande ; les programmes Go compilés avec `GOOS=wasip1 GOARCH=wasm` deviennent des exécutables natifs : `ryvex ir build prog.wasm` |
 | `ryvex-c` | le front-end C17 propre à RYVEX (préprocesseur, analyseur, types, conventions d'appel C de x86-64, AArch64 et RISC-V), qui lit les en-têtes glibc du système : `ryvex cc fichier.c` |
 | `rustc_codegen_ryvex` | un backend pour rustc : Rust compilé par RYVEX au lieu de LLVM (nightly ; x86-64, ainsi qu'AArch64 et RISC-V avec musl, exécutés sous QEMU ; voir son [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | des targets et des caches qui s'autodétruisent |

@@ -1,0 +1,91 @@
+; The Swift convention: the last two parameters are the context and the
+; error, the first result is the error; up to four more integers and four
+; floats come back in registers, and `sret` has a register of its own.
+
+; Adds its parameters and the context; the error it gives back is the one it
+; received plus one.
+swift fn @sum(i64, f64, i64, i64, i64, i64, i64, i64, ptr, ptr) -> (ptr, i64, i64, f64, i64, i64) {
+b0:
+  v0:i64 = param 0
+  v1:f64 = param 1
+  v2:i64 = param 2
+  v3:i64 = param 3
+  v4:i64 = param 4
+  v5:i64 = param 5
+  v6:i64 = param 6
+  v7:i64 = param 7
+  v8:ptr = param 8
+  v9:ptr = param 9
+  v10:i64 = add v0, v2
+  v11:i64 = add v10, v3
+  v12:i64 = add v11, v4
+  v13:i64 = add v12, v5
+  v14:i64 = add v13, v6
+  v15:i64 = add v14, v7
+  v16:i64 = bitcast v8
+  v17:i64 = add v15, v16
+  v18:i64 = bitcast v9
+  v19:i64 = iconst 1
+  v20:i64 = add v18, v19
+  v21:ptr = bitcast v20
+  v22:f64 = fadd v1, v1
+  retx 1, v17
+  retx 2, v16
+  retx 3, v22
+  retx 4, v3
+  retx 5, v7
+  ret v21
+}
+
+swift fn @fill(sret ptr, i64, ptr, ptr) -> ptr {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:ptr = param 2
+  v3:ptr = param 3
+  store v1, v0
+  v4:i64 = bitcast v2
+  store v4, v0+8
+  ret v3
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i64 = iconst 1
+  v1:f64 = fconst 1.25
+  v2:i64 = iconst 2
+  v3:i64 = iconst 3
+  v4:i64 = iconst 4
+  v5:i64 = iconst 5
+  v6:i64 = iconst 6
+  v7:i64 = iconst 7
+  v8:i64 = iconst 100
+  v9:ptr = bitcast v8
+  v10:i64 = iconst 40
+  v11:ptr = bitcast v10
+  v12:ptr = swiftcall @sum(v0, v1, v2, v3, v4, v5, v6, v7, v9, v11)
+  v13:i64 = result v12, 1
+  v14:i64 = result v12, 2
+  v15:f64 = result v12, 3
+  v16:i64 = result v12, 4
+  v17:i64 = result v12, 5
+  v18:i64 = bitcast v12
+  v19:i64 = add v18, v13
+  v20:i64 = add v19, v14
+  v21:i64 = fptosi v15
+  v22:i64 = add v20, v21
+  v23:i64 = add v22, v16
+  v24:i64 = add v23, v17
+  v25:ptr = slot 16, 8
+  v26:ptr = addr @fill
+  v27:ptr = swiftcall_ind v26(sret v25, v24, v9, v11)
+  v28:i64 = load v25
+  v29:i64 = load v25+8
+  v30:i64 = add v28, v29
+  v31:i64 = bitcast v27
+  v32:i64 = sub v30, v31
+  v33:i64 = iconst 256
+  v34:i64 = urem v32, v33
+  v35:i32 = trunc v34
+  ret v35
+}

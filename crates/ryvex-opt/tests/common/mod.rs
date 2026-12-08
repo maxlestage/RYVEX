@@ -599,6 +599,8 @@ pub fn module(seed: u64) -> Module {
         writable: false,
         align: 8,
         bytes,
+        zeros: 0,
+        section: None,
         relocs: vec![],
     });
     let main_budget = 8 + rng.below(20) as u32;

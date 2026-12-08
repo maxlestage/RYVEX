@@ -477,3 +477,175 @@ pub fn disassemble(dir: &TempDir, name: &str, object: &[u8]) -> String {
     }
     text
 }
+
+/// The program of the IR that makes every request to the system, keeps
+/// zeros no file holds and relative addresses in data
+/// (`ryvex-ir/tests/system.ry-ir`), its section named as Mach-O names them.
+pub fn system_program() -> String {
+    let text = include_str!("../../../ryvex-ir/tests/system.ry-ir");
+    assert!(text.contains("section \"relative_pointers\""));
+    text.replace("section \"relative_pointers\"", "section \"__DATA,__relptr\"")
+}
+
+/// What the functions added for `sys read`, `clock`, `sleep` and `random`
+/// expect of libSystem, made of the system calls of Linux so that the code
+/// compiled for macOS runs here: a failure is -1 (or not 0) and the number
+/// of the error where `__error()` says. `clock_gettime` takes the numbers
+/// macOS gives the clocks (0, 6, 12, 16) and refuses the others.
+pub const LIBSYSTEM_ON_LINUX: &str = r#"
+data mut @errno align 4 = zeroes 4
+
+export fn @__error() -> ptr {
+b0:
+  v0:ptr = addr @errno
+  ret v0
+}
+
+fn @fail(i64) -> i32 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = neg v0
+  v2:i32 = trunc v1
+  v3:ptr = addr @errno
+  store v2, v3
+  v4:i32 = iconst -1
+  ret v4
+}
+
+export fn @read(i32, ptr, i64) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = param 1
+  v2:i64 = param 2
+  v3:i64 = sys read(v0, v1, v2)
+  v4:i64 = iconst 0
+  v5:i8 = icmp slt v3, v4
+  br v5, b1, b2
+b1:
+  v6:i32 = call @fail(v3)
+  v7:i64 = sext v6
+  ret v7
+b2:
+  ret v3
+}
+
+export fn @clock_gettime(i32, ptr) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = param 1
+  v2:i32 = iconst 0
+  v3:i8 = icmp eq v0, v2
+  v4:i32 = iconst 6
+  v5:i8 = icmp eq v0, v4
+  v6:i32 = iconst 12
+  v7:i8 = icmp eq v0, v6
+  v8:i32 = iconst 16
+  v9:i8 = icmp eq v0, v8
+  v10:i32 = iconst 1
+  v11:i32 = iconst 2
+  v12:i32 = iconst 3
+  v13:i32 = iconst 99
+  v14:i32 = select v9, v12, v13
+  v15:i32 = select v7, v11, v14
+  v16:i32 = select v5, v10, v15
+  v17:i32 = select v3, v2, v16
+  v18:i64 = sys clock(v17, v1)
+  v19:i64 = iconst 0
+  v20:i8 = icmp slt v18, v19
+  br v20, b1, b2
+b1:
+  v21:i32 = call @fail(v18)
+  ret v21
+b2:
+  ret v2
+}
+
+export fn @nanosleep(ptr, ptr) -> i32 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = sys sleep(v0)
+  v2:i64 = iconst 0
+  v3:i8 = icmp slt v1, v2
+  br v3, b1, b2
+b1:
+  v4:i32 = call @fail(v1)
+  ret v4
+b2:
+  v5:i32 = iconst 0
+  ret v5
+}
+
+export fn @arc4random_buf(ptr, i64) {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i64 = sys random(v0, v1)
+  ret
+}
+"#;
+
+/// A program that checks the answers of the requests to the system, see
+/// the file.
+pub const SYSTEM_CHECKS: &str = include_str!("system_checks.ry-ir");
+
+/// Checks what the object of [`system_program`] for macOS holds, and the
+/// executable `ld64.lld` makes of it when there is one: the zeros no file
+/// holds, the section the program names, the relative addresses in it.
+pub fn check_system_object(obj: &Object, exe: Option<Vec<u8>>) {
+    let file = ryvex_codegen::write_object(obj).unwrap();
+    let info = macho::read(&file).unwrap();
+    let section = |segment: &str, name: &str| {
+        let found = info.sections.iter().find(|s| s.segment == segment && s.name == name);
+        found.unwrap_or_else(|| panic!("no {segment},{name} in {:?}", info.sections))
+    };
+    // `@heap` (1 MiB) is zeros only: in no file. `@big` has bytes before
+    // its 64 MiB of zeros, which an object writes out.
+    let bss = section("__DATA", "__bss");
+    assert_eq!((bss.flags, bss.offset, bss.size), (macho::S_ZEROFILL, 0, 1 << 20));
+    assert_eq!(bss.align, 4096);
+    assert_eq!(info.sections.last().unwrap().name, "__bss", "the zeros end the segment");
+    assert!(section("__DATA", "__data").size > 64 << 20);
+    assert!(file.len() > 64 << 20 && file.len() < 66 << 20, "{} bytes", file.len());
+    // The two relative addresses: each a pair, the object that holds the
+    // field subtracted from the target.
+    let relptr = section("__DATA", "__relptr");
+    assert_eq!(relptr.size, 8);
+    let (subtractor, unsigned) = if obj.arch == Arch::Aarch64 {
+        (macho::ARM64_RELOC_SUBTRACTOR, macho::ARM64_RELOC_UNSIGNED)
+    } else {
+        (macho::X86_64_RELOC_SUBTRACTOR, macho::X86_64_RELOC_UNSIGNED)
+    };
+    let pairs: Vec<(u32, u8, &str, bool, u8)> = relptr
+        .relocs
+        .iter()
+        .map(|r| (r.address, r.kind, info.symbols[r.symbol as usize].name.as_str(), r.pcrel, r.length))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            (4, subtractor, "_near", false, 2),
+            (4, unsigned, "_near", false, 2),
+            (0, subtractor, "_near", false, 2),
+            (0, unsigned, "_digits", false, 2),
+        ]
+    );
+    // What is left to add: `+7`, and for each field where it is in `@near`.
+    let fields = info.contents(&file, relptr);
+    assert_eq!(fields, [7, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff]);
+    let needs: Vec<&str> = info.undefined().collect();
+    let libsystem = ["___error", "_arc4random_buf", "_clock_gettime", "_exit", "_nanosleep", "_read", "_write"];
+    assert!(libsystem.iter().all(|s| needs.contains(s)) || !needs.contains(&"_exit"), "{needs:?}");
+    assert!(needs.iter().all(|s| libsystem.contains(s)), "{needs:?}");
+    let Some(exe) = exe else { return };
+    // As the object, the executable holds the zeros of `@big`, not `@heap`.
+    assert!(exe.len() > 64 << 20 && exe.len() < 66 << 20, "an executable of {} bytes", exe.len());
+    let linked = Linked::new(exe);
+    let relocs: usize = obj.functions.iter().map(|f| f.relocs.len()).sum();
+    assert_eq!(linked.check_code(obj), relocs);
+    let address = |name: &str| linked.address(name).unwrap_or_else(|| panic!("no {name} in the executable"));
+    let (near, digits) = (address("near"), address("digits"));
+    assert_eq!(linked.section_of(near), Some("__relptr"));
+    assert_eq!(linked.u32(near) as i32 as i64, digits as i64 + 7 - near as i64);
+    assert_eq!(linked.u32(near + 4) as i32, -4);
+    assert_eq!(linked.section_of(address("heap")), Some("__bss"));
+}

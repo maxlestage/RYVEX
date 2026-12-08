@@ -291,6 +291,13 @@ impl Parser {
             let linkage = if self.eat_word("export") { Linkage::Export } else { Linkage::Local };
             if self.eat_word("fn") {
                 m.functions.push(self.function(linkage)?);
+            } else if self.eat_word("swift") {
+                if !self.eat_word("fn") {
+                    return self.err(format!("expected `fn` after `swift`, found {:?}", self.peek()));
+                }
+                let mut f = self.function(linkage)?;
+                f.conv = Conv::Swift;
+                m.functions.push(f);
             } else if self.eat_word("data") {
                 m.data.push(self.data(linkage)?);
             } else {
@@ -303,6 +310,14 @@ impl Parser {
     fn data(&mut self, linkage: Linkage) -> Result<Data> {
         let writable = self.eat_word("mut");
         let name = self.symbol()?;
+        let section = if self.eat_word("section") {
+            match self.next()?.clone() {
+                Tok::Str(s) if std::str::from_utf8(&s).is_ok() => Some(String::from_utf8_lossy(&s).into_owned()),
+                t => return self.err(format!("@{name}: expected the name of its section, found {t:?}")),
+            }
+        } else {
+            None
+        };
         let align = if self.eat_word("align") { self.u32()? } else { 1 };
         self.expect('=')?;
         let bytes = match self.next()? {
@@ -310,18 +325,26 @@ impl Parser {
             Tok::Word(w) if w == "zeroes" => vec![0; self.u32()? as usize],
             t => return self.err(format!("expected the bytes of @{name}, found {t:?}")),
         };
+        // Zeros after the bytes, which no file holds.
+        let zeros = if self.eat_word("zeroes") {
+            let n = self.int()?;
+            u64::try_from(n).map_or_else(|_| self.err(format!("@{name}: {n} zeroes")), Ok)?
+        } else {
+            0
+        };
         let mut relocs = vec![];
         if self.eat_punct('{') {
             while !self.eat_punct('}') {
                 let offset = self.u32()?;
                 self.expect(':')?;
+                let form = if self.eat_word("rel32") { RelocForm::Rel32 } else { RelocForm::Abs64 };
                 let symbol = self.symbol()?;
                 let addend = self.offset()?;
-                relocs.push(Reloc { offset, symbol, addend });
+                relocs.push(Reloc { offset, symbol, addend, form });
                 self.eat_punct(',');
             }
         }
-        Ok(Data { name, linkage, writable, align, bytes, relocs })
+        Ok(Data { name, linkage, writable, align, bytes, zeros, section, relocs })
     }
 
     fn function(&mut self, linkage: Linkage) -> Result<Function> {
@@ -543,6 +566,18 @@ impl Parser {
                 self.expect('(')?;
                 let sret = self.eat_word("sret");
                 Inst::CallInd(p, self.values(')')?, sret)
+            }
+            "swiftcall" => {
+                let callee = self.symbol()?;
+                self.expect('(')?;
+                let sret = self.eat_word("sret");
+                Inst::SwiftCall(Callee::Symbol(callee), self.values(')')?, sret)
+            }
+            "swiftcall_ind" => {
+                let p = self.value()?;
+                self.expect('(')?;
+                let sret = self.eat_word("sret");
+                Inst::SwiftCall(Callee::Value(p), self.values(')')?, sret)
             }
             "phi" => {
                 let mut incoming = vec![];

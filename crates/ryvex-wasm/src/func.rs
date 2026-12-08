@@ -672,6 +672,10 @@ impl Emitter<'_, '_> {
                 self.get(*a);
                 self.op(if t == Type::F32 { op::F32_NEG } else { op::F64_NEG });
             }
+            Inst::Unary(UnOp::FSqrt, a) => {
+                self.get(*a);
+                self.op(if t == Type::F32 { op::F32_SQRT } else { op::F64_SQRT });
+            }
             Inst::Unary(UnOp::Neg, a) => {
                 if valtype(t) == ValType::I64 {
                     self.i64c(0);
@@ -817,6 +821,7 @@ impl Emitter<'_, '_> {
                 }
                 return;
             }
+            Inst::SwiftCall(..) => unreachable!("refused by the module"),
             Inst::CallInd(p, args, _) => {
                 let sig = implied_signature(f, v, args, &self.results_of).expect("checked before");
                 let extras = sig.results.len().saturating_sub(1) as u32;
@@ -845,6 +850,7 @@ impl Emitter<'_, '_> {
                 self.op(op::UNREACHABLE);
                 return;
             }
+            Inst::Sys(op, _) => unreachable!("sys {op} is refused before the bodies are written"),
             Inst::Copy(a) => self.get(*a),
             Inst::RetExtra(n, x) => {
                 self.get(*x);

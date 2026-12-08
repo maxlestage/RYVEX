@@ -21,6 +21,117 @@ fn program_verifies_and_runs() {
     assert_eq!(out.code, 92 + 70 + 82);
 }
 
+const SYSTEM: &str = include_str!("system.ry-ir");
+
+/// Zeros that no file holds, 32-bit relative addresses, square roots and
+/// the requests to the system: the text keeps them, and the interpreter
+/// answers the same way at every run.
+#[test]
+fn reserved_zeros_relative_addresses_and_the_system() {
+    let m = parse::module(SYSTEM).unwrap();
+    verify::module(&m).unwrap();
+    let text = m.to_string();
+    assert!(text.contains("data mut @big align 16 = \"abc\" zeroes 67108864\n"), "{text}");
+    assert!(text.contains("{ 0: rel32 @digits+7, 4: rel32 @near }"), "{text}");
+    let again = parse::module(&text).unwrap();
+    assert_eq!(m, again);
+    assert_eq!(text, again.to_string());
+    let big = m.data.iter().find(|d| d.name == "big").unwrap();
+    assert_eq!((big.bytes.len(), big.zeros, big.size()), (3, 67108864, 67108867));
+    let near = m.data.iter().find(|d| d.name == "near").unwrap();
+    assert_eq!(near.relocs[0].form, RelocForm::Rel32);
+    assert_eq!(RelocForm::Rel32.bytes(), 4);
+
+    let out = interp::run(&m, "main", &[], 1_000_000).unwrap();
+    let want = "99\n0\n77\n0\n-5\n55\n-4\n1414213562373095\n1732050776481628\n0\n0\n0\n0\n16\n0\n-9\n";
+    assert_eq!(String::from_utf8_lossy(&out.stdout), want);
+    assert_eq!(out.code, 7);
+}
+
+/// The Swift convention and the section of a data object: the text keeps
+/// them, the interpreter calls a `swift fn` as any other, and the verifier
+/// wants the shape of the convention.
+#[test]
+fn swift_convention_and_sections() {
+    let text = format!(
+        "data @table section \"swift5_types\" align 4 = \"\\x00\\x00\\x00\\x00\" {{ 0: rel32 @sum }}\n\n{}",
+        include_str!("swift.ry-ir")
+    );
+    let m = parse::module(&text).unwrap();
+    verify::module(&m).unwrap();
+    let printed = m.to_string();
+    assert!(printed.starts_with("data @table section \"swift5_types\" align 4 = "), "{printed}");
+    assert!(printed.contains("\nswift fn @sum(i64, f64, "), "{printed}");
+    assert!(
+        printed.contains(" = swiftcall @sum(v0, ") && printed.contains(" = swiftcall_ind v26(sret v25, "),
+        "{printed}"
+    );
+    let again = parse::module(&printed).unwrap();
+    assert_eq!(m, again);
+    assert_eq!(m.data[0].section.as_deref(), Some("swift5_types"));
+    let sum = m.function("sum").unwrap();
+    assert_eq!(sum.conv, Conv::Swift);
+    assert!(
+        sum.uses_swift() && m.function("main").unwrap().uses_swift() && m.function("main").unwrap().conv == Conv::C
+    );
+    assert_eq!(interp::run(&m, "main", &[], 1_000_000).unwrap().code, 85);
+
+    let bad = [
+        // Called with the other kind of call.
+        (text.replace("swiftcall @sum(", "call @sum("), "a swift fn, with call"),
+        (text.replace("swift fn @sum(", "fn @sum("), "which is not a swift fn, with swiftcall"),
+        // The last two parameters and the first result are ptrs.
+        (
+            text.replace("swift fn @fill(sret ptr, i64, ptr, ptr) -> ptr", "swift fn @fill(sret ptr, i64, ptr) -> ptr"),
+            "Swift convention",
+        ),
+        (
+            text.replace(
+                "v12:ptr = swiftcall @sum(v0, v1, v2, v3, v4, v5, v6, v7, v9, v11)",
+                "v12:ptr = swiftcall @sum(v9)",
+            ),
+            "Swift convention",
+        ),
+    ];
+    for (text, why) in bad {
+        let err = match parse::module(&text) {
+            Ok(m) => verify::module(&m).unwrap_err().message,
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains(why), "{err:?} should say {why:?}");
+    }
+}
+
+#[test]
+fn verifier_rejects_bad_requests_and_relocations() {
+    let bad = [
+        ("fn @f(ptr) -> i64 {\nb0:\n  v0:ptr = param 0\n  v1:i64 = sys clock(v0)\n  ret v1\n}", "sys clock takes"),
+        ("fn @f(ptr) -> i32 {\nb0:\n  v0:ptr = param 0\n  v1:i32 = sys sleep(v0)\n  ret v1\n}", "sys sleep takes"),
+        (
+            "fn @f(ptr, i32) -> i64 {\nb0:\n  v0:ptr = param 0\n  v1:i32 = param 1\n  v2:i64 = sys random(v0, v1)\n  ret v2\n}",
+            "sys random takes",
+        ),
+        (
+            "fn @f(ptr, i64) -> i64 {\nb0:\n  v0:ptr = param 0\n  v1:i64 = param 1\n  v2:i64 = sys read(v1, v0, v1)\n  ret v2\n}",
+            "sys read takes",
+        ),
+        ("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = fsqrt v0\n  ret v1\n}", "bad unary operation"),
+    ];
+    for (text, why) in bad {
+        let f = parse::function(text).unwrap();
+        let err = verify::function(&f).unwrap_err().message;
+        assert!(err.contains(why), "{err:?} should say {why:?}");
+    }
+    // A relative address takes four bytes, an absolute one eight; neither
+    // may lie in the zeros after the bytes.
+    let fits = "data @t align 1 = \"x\"\ndata @r align 4 = \"\\x00\\x00\\x00\\x00\" { 0: rel32 @t }\n";
+    verify::module(&parse::module(fits).unwrap()).unwrap();
+    for text in [fits.replace("rel32 ", ""), fits.replace("{ 0:", "zeroes 8 { 2:")] {
+        let m = parse::module(&text).unwrap();
+        assert!(verify::module(&m).is_err(), "{text}");
+    }
+}
+
 #[test]
 fn verifier_rejects() {
     let bad = [

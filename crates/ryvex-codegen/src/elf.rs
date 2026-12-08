@@ -9,6 +9,7 @@ const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
+const SHT_NOBITS: u32 = 8;
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
@@ -72,11 +73,25 @@ struct Section {
     entsize: u64,
     /// Where it goes in the file, when the layout is fixed by the caller.
     offset: Option<u64>,
+    /// The size in memory of a section without bytes in the file (`.bss`).
+    nobits: u64,
 }
 
 impl Section {
     fn new(name: &str, kind: u32, flags: u64, data: Vec<u8>, align: u64) -> Section {
-        Section { name: name.into(), kind, flags, addr: 0, data, link: 0, info: 0, align, entsize: 0, offset: None }
+        Section {
+            name: name.into(),
+            kind,
+            flags,
+            addr: 0,
+            data,
+            link: 0,
+            info: 0,
+            align,
+            entsize: 0,
+            offset: None,
+            nobits: 0,
+        }
     }
 }
 
@@ -141,7 +156,7 @@ fn write_elf(
         h.extend_from_slice(&s.flags.to_le_bytes());
         h.extend_from_slice(&s.addr.to_le_bytes());
         h.extend_from_slice(&offsets[i].to_le_bytes());
-        h.extend_from_slice(&(s.data.len() as u64).to_le_bytes());
+        h.extend_from_slice(&(s.data.len() as u64 + s.nobits).to_le_bytes());
         h.extend_from_slice(&s.link.to_le_bytes());
         h.extend_from_slice(&s.info.to_le_bytes());
         h.extend_from_slice(&s.align.to_le_bytes());
@@ -207,6 +222,8 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
                 2
             }
         }
+        // R_AARCH64_PREL32, in data.
+        (Arch::Aarch64, RelocKind::PcRel32) => 261,
         (Arch::Aarch64, RelocKind::Abs64) => 257,
         (Arch::Aarch64, RelocKind::A64Call26) => 283,
         (Arch::Aarch64, RelocKind::A64AdrPage21) => 275,
@@ -214,15 +231,21 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_AARCH64_TLSLE_ADD_TPREL_HI12, R_AARCH64_TLSLE_ADD_TPREL_LO12_NC.
         (Arch::Aarch64, RelocKind::A64TlsLeHi12) => 549,
         (Arch::Aarch64, RelocKind::A64TlsLeLo12) => 551,
+        // R_RISCV_32_PCREL, in data.
+        (Arch::Riscv64, RelocKind::PcRel32) => 57,
         (Arch::Riscv64, RelocKind::Abs64) => 2,
         (Arch::Riscv64, RelocKind::RvCall) => 19,
         (Arch::Riscv64, RelocKind::RvPcrelHi20) => 23,
         (Arch::Riscv64, RelocKind::RvPcrelLo12I) => 24,
         (Arch::Loongarch64, RelocKind::Abs64) => 2,
+        // R_LARCH_32_PCREL, in data.
+        (Arch::Loongarch64, RelocKind::PcRel32) => 99,
         (Arch::Loongarch64, RelocKind::LaB26) => 66,
         (Arch::Loongarch64, RelocKind::LaPcalaHi20) => 71,
         (Arch::Loongarch64, RelocKind::LaPcalaLo12) => 72,
         (Arch::Ppc64le, RelocKind::Abs64) => 38,
+        // R_PPC64_REL32, in data.
+        (Arch::Ppc64le, RelocKind::PcRel32) => 26,
         // R_PPC64_REL24_NOTOC, R_PPC64_REL16_HA, R_PPC64_REL16_LO.
         (Arch::Ppc64le, RelocKind::PpcRel24) => 116,
         (Arch::Ppc64le, RelocKind::PpcRel16Ha) => 252,
@@ -232,6 +255,39 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv64, RelocKind::RvTprelLo12I) => 30,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
+}
+
+/// The sections every object has, the null one included: what comes after
+/// (`.tdata` and its relocations, `.bss`, the sections objects name) is
+/// there only when the object needs it.
+const FIXED_SECTIONS: u16 = 10;
+
+/// The most bytes a section of an object file holds.
+const MAX_OBJECT: usize = 1 << 31;
+
+/// Whether a data object goes to `.bss` in a relocatable object: one that
+/// is writable and made of zeros only. An object that names its section, or
+/// that each thread has a copy of, is not placed there.
+fn only_zeros(d: &ryvex_ir::Data) -> bool {
+    d.writable && d.bytes.is_empty() && d.zeros > 0
+}
+
+/// A section a data object names ([`ryvex_ir::Data::section`]): the objects
+/// of the same name one after the other.
+struct NamedSection {
+    name: String,
+    bytes: Vec<u8>,
+    writable: bool,
+    align: u64,
+    rela: Vec<u8>,
+}
+
+/// The relocation that writes an address in a data object.
+pub fn data_reloc_kind(form: ryvex_ir::RelocForm) -> RelocKind {
+    match form {
+        ryvex_ir::RelocForm::Abs64 => RelocKind::Abs64,
+        ryvex_ir::RelocForm::Rel32 => RelocKind::PcRel32,
+    }
 }
 
 /// Writes a relocatable object, for a system linker.
@@ -257,22 +313,83 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         func_at.push(text.len() as u64);
         text.extend_from_slice(&f.code);
     }
+    // Data: read-only, writable, and the writable objects that are only
+    // zeros, which take no room in the file (`.bss`). The zeros after the
+    // bytes of another object are written out: a relocatable object cannot
+    // keep an object across two sections.
     let mut rodata = vec![];
     let mut data = vec![];
     let mut tdata = vec![];
     let is_tls = |name: &str| thread_locals.contains(name);
+    let in_bss = |d: &ryvex_ir::Data| d.section.is_none() && !is_tls(&d.name) && only_zeros(d);
+    // The numbers of the sections after the fixed ones.
+    let has_tls = obj.data.iter().any(|d| is_tls(&d.name));
+    let has_bss = obj.data.iter().any(in_bss);
+    debug_assert_eq!(TDATA, FIXED_SECTIONS);
+    let bss_shndx = FIXED_SECTIONS + if has_tls { 2 } else { 0 };
+    let first_named = bss_shndx + has_bss as u16;
+    let mut bss_len = 0u64;
     let mut data_at = vec![];
+    // The sections that objects name come after `.bss`; the section of each
+    // object.
+    let mut named: Vec<NamedSection> = vec![];
+    let mut data_shndx = vec![];
     for d in &obj.data {
-        let sec = if is_tls(&d.name) {
-            &mut tdata
-        } else if d.writable {
-            &mut data
-        } else {
-            &mut rodata
+        let align = d.align.max(1) as u64;
+        if in_bss(d) {
+            bss_len = bss_len.next_multiple_of(align);
+            data_at.push(bss_len);
+            data_shndx.push(bss_shndx);
+            bss_len += d.zeros;
+            continue;
+        }
+        let sec = match &d.section {
+            // The block of a thread is one section: `.tdata`.
+            Some(name) if is_tls(&d.name) => {
+                return Err(Error(format!(
+                    "@{}: a thread-local object cannot be placed in the section \"{name}\"",
+                    d.name
+                )));
+            }
+            Some(name) => {
+                let k = named.iter().position(|s| s.name == *name).unwrap_or_else(|| {
+                    named.push(NamedSection {
+                        name: name.clone(),
+                        bytes: vec![],
+                        writable: false,
+                        align: 1,
+                        rela: vec![],
+                    });
+                    named.len() - 1
+                });
+                named[k].writable |= d.writable;
+                named[k].align = named[k].align.max(align);
+                data_shndx.push(first_named + k as u16);
+                &mut named[k].bytes
+            }
+            None if is_tls(&d.name) => {
+                data_shndx.push(TDATA);
+                &mut tdata
+            }
+            None => {
+                data_shndx.push(if d.writable { 3 } else { 2 });
+                if d.writable { &mut data } else { &mut rodata }
+            }
         };
-        sec.resize(sec.len().next_multiple_of(d.align.max(1) as usize), 0);
+        sec.resize(sec.len().next_multiple_of(align as usize), 0);
         data_at.push(sec.len() as u64);
         sec.extend_from_slice(&d.bytes);
+        let zeros =
+            usize::try_from(d.zeros).ok().filter(|z| sec.len().checked_add(*z).is_some_and(|n| n <= MAX_OBJECT));
+        let Some(zeros) = zeros else {
+            return Err(Error(format!(
+                "@{}: {} zero bytes after its {} bytes do not fit in an object file",
+                d.name,
+                d.zeros,
+                d.bytes.len()
+            )));
+        };
+        sec.resize(sec.len() + zeros, 0);
     }
     // Sections: 1 .text, 2 .rodata, 3 .data, 4 .symtab, 5 .strtab, then relocations.
     let mut strtab = Strtab::new();
@@ -292,8 +409,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     }
     for (i, d) in obj.data.iter().enumerate() {
         // In `.tdata`, the value is the offset in the block of a thread.
-        let (shndx, kind) = if is_tls(&d.name) { (TDATA, STT_TLS) } else { (if d.writable { 3 } else { 2 }, 1) };
-        add(&d.name, d.linkage, shndx, data_at[i], d.bytes.len() as u64, kind);
+        let kind = if is_tls(&d.name) { STT_TLS } else { 1 };
+        add(&d.name, d.linkage, data_shndx[i], data_at[i], d.size(), kind);
     }
     // Labels for the RISC-V pairs `auipc` + `addi`.
     let mut pcrel_labels: HashMap<(usize, u32), String> = HashMap::new();
@@ -379,14 +496,13 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut rela_tdata = vec![];
     for (i, d) in obj.data.iter().enumerate() {
         for r in &d.relocs {
-            let sec = if is_tls(&d.name) {
-                &mut rela_tdata
-            } else if d.writable {
-                &mut rela_data
-            } else {
-                &mut rela_ro
+            let sec = match data_shndx[i] {
+                n if n >= first_named => &mut named[(n - first_named) as usize].rela,
+                TDATA if has_tls => &mut rela_tdata,
+                3 => &mut rela_data,
+                _ => &mut rela_ro,
             };
-            rela(sec, data_at[i] + r.offset as u64, RelocKind::Abs64, &r.symbol, r.addend)?;
+            rela(sec, data_at[i] + r.offset as u64, data_reloc_kind(r.form), &r.symbol, r.addend)?;
         }
     }
     let code_align = obj.functions.iter().map(|f| f.align).max().unwrap_or(1).max(1) as u64;
@@ -413,12 +529,37 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     }
     // No executable stack.
     sections.push(Section::new(".note.GNU-stack", SHT_PROGBITS, 0, vec![], 1));
-    if obj.data.iter().any(|d| is_tls(&d.name)) {
+    debug_assert_eq!(sections.len() + 1, FIXED_SECTIONS as usize);
+    if has_tls {
         let align = obj.data.iter().filter(|d| is_tls(&d.name)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
         sections.push(Section::new(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata, align));
         let mut s = Section::new(".rela.tdata", SHT_RELA, SHF_INFO_LINK, rela_tdata, 8);
         s.link = 4;
         s.info = TDATA as u32;
+        s.entsize = 24;
+        sections.push(s);
+    }
+    if has_bss {
+        let align = obj.data.iter().filter(|d| in_bss(d)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
+        let mut bss = Section::new(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, vec![], align);
+        bss.nobits = bss_len;
+        sections.push(bss);
+    }
+    // The named sections, then the relocations of those that have some.
+    let relas: Vec<(String, u32, Vec<u8>)> = named
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, s)| !s.rela.is_empty())
+        .map(|(k, s)| (format!(".rela{}", s.name), first_named as u32 + k as u32, std::mem::take(&mut s.rela)))
+        .collect();
+    for s in named {
+        let flags = SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 };
+        sections.push(Section::new(&s.name, SHT_PROGBITS, flags, s.bytes, s.align));
+    }
+    for (name, target, bytes) in relas {
+        let mut s = Section::new(&name, SHT_RELA, SHF_INFO_LINK, bytes, 8);
+        s.link = 4;
+        s.info = target;
         s.entsize = 24;
         sections.push(s);
     }
@@ -572,25 +713,43 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
                 addr.insert(d.name.clone(), a);
             }
             ro.extend_from_slice(&d.bytes);
+            ro.resize(ro.len() + d.zeros as usize, 0);
         }
     }
     ro.resize(ro.len().next_multiple_of(data_align), 0);
     let ro_end = ro_base + ro.len() as u64;
     let rw_base = ro_end.next_multiple_of(page) + ro_end % page;
+    // Writable data: the objects without zeros after their bytes first, the
+    // objects that are only zeros last, so that the zeros that end the
+    // segment are in memory only (`.bss`).
+    let mut writable: Vec<(usize, usize)> = vec![];
     for (oi, o) in objs.iter().enumerate() {
-        for (di, d) in o.data.iter().enumerate() {
-            if !d.writable {
-                continue;
-            }
-            rw.resize(rw.len().next_multiple_of(d.align.max(1) as usize), 0);
-            data_spans.push((oi, di, true, rw.len()));
-            let a = rw_base + rw.len() as u64;
-            addr.insert(format!("{oi}:{}", d.name), a);
-            if d.linkage == Linkage::Export {
-                addr.insert(d.name.clone(), a);
-            }
+        writable.extend(o.data.iter().enumerate().filter(|(_, d)| d.writable).map(|(di, _)| (oi, di)));
+    }
+    writable.sort_by_key(|&(oi, di)| {
+        let d = &objs[oi].data[di];
+        match (d.zeros, d.bytes.is_empty()) {
+            (0, _) => (0, 0),
+            (z, false) => (1, z),
+            (_, true) => (2, 0),
+        }
+    });
+    // Where the segment ends in memory; `rw` holds what the file has of it.
+    let mut rw_len = 0u64;
+    for (oi, di) in writable {
+        let d = &objs[oi].data[di];
+        rw_len = rw_len.next_multiple_of(d.align.max(1) as u64);
+        data_spans.push((oi, di, true, rw_len as usize));
+        let a = rw_base + rw_len;
+        addr.insert(format!("{oi}:{}", d.name), a);
+        if d.linkage == Linkage::Export {
+            addr.insert(d.name.clone(), a);
+        }
+        if !d.bytes.is_empty() {
+            rw.resize(rw_len as usize, 0);
             rw.extend_from_slice(&d.bytes);
         }
+        rw_len += d.size();
     }
     let resolve = |oi: usize, name: &str| -> Result<u64> {
         addr.get(&format!("{oi}:{name}"))
@@ -622,8 +781,10 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
         let d = &objs[oi].data[di];
         for r in &d.relocs {
             let target = resolve(oi, &r.symbol)?.wrapping_add(r.addend as u64);
-            let buf = if writable { &mut rw } else { &mut ro };
-            buf[at + r.offset as usize..at + r.offset as usize + 8].copy_from_slice(&target.to_le_bytes());
+            let (buf, base) = if writable { (&mut rw, rw_base) } else { (&mut ro, ro_base) };
+            let at = at + r.offset as usize;
+            apply(data_reloc_kind(r.form), buf, at, base + at as u64, target)
+                .map_err(|e| Error(format!("@{}: {}", d.name, e.0)))?;
         }
     }
     let entry_addr = resolve(0, entry)?;
@@ -643,7 +804,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
             info: (1 << 4) | 1,
             shndx,
             value: base + at as u64,
-            size: d.bytes.len() as u64,
+            size: d.size(),
         });
     }
     // The file holds the segments one after the other; each address is equal
@@ -651,7 +812,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let text_off = headers as u64;
     let ro_off = text_off + text.len() as u64;
     let rw_off = ro_off + ro.len() as u64;
-    let (text_len, ro_len, rw_len) = (text.len() as u64, ro.len() as u64, rw.len() as u64);
+    let (text_len, ro_len, rw_len_file) = (text.len() as u64, ro.len() as u64, rw.len() as u64);
     let mut text_sec = Section::new(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text, 16);
     text_sec.addr = BASE + text_off;
     text_sec.offset = Some(text_off);
@@ -665,12 +826,20 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     symtab.link = 5;
     symtab.info = 1;
     symtab.entsize = 24;
-    let sections = vec![text_sec, ro_sec, rw_sec, symtab, Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes, 1)];
+    let mut sections = vec![text_sec, ro_sec, rw_sec, symtab, Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes, 1)];
+    // The zeros after the bytes of the file, when there are some; a symbol
+    // of `.data` may run into them.
+    if rw_len > rw_len_file {
+        let mut bss_sec = Section::new(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, vec![], 1);
+        bss_sec.addr = rw_base + rw_len_file;
+        bss_sec.nobits = rw_len - rw_len_file;
+        sections.push(bss_sec);
+    }
     // Program headers: [type, offset, vaddr, filesz, memsz, align, unused].
     let phdrs = [
         [1, 0, BASE, text_off + text_len, text_off + text_len, page, 0],
         [1, ro_off, ro_base, ro_len, ro_len, page, 0],
-        [1, rw_off, rw_base, rw_len, rw_len, page, 0],
+        [1, rw_off, rw_base, rw_len_file, rw_len, page, 0],
         [0x6474_e551, 0, 0, 0, 0, 16, 0], // PT_GNU_STACK: not executable
     ];
     let out = write_elf(2, arch, entry_addr, &phdrs, &[5, 4, 6, 6], &sections)?;
@@ -685,6 +854,11 @@ mod tests {
 
     /// The relocations of the `.rela.text` of an object: (offset, type, symbol name).
     fn text_relocs(obj: &[u8]) -> Vec<(u64, u32, String)> {
+        relocs_of(obj, ".rela.text")
+    }
+
+    /// The relocations of one section of an object: (offset, type, symbol name).
+    fn relocs_of(obj: &[u8], section: &str) -> Vec<(u64, u32, String)> {
         let u16_at = |o: usize| u16::from_le_bytes(obj[o..o + 2].try_into().unwrap()) as usize;
         let u32_at = |o: usize| u32::from_le_bytes(obj[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(obj[o..o + 8].try_into().unwrap());
@@ -696,7 +870,7 @@ mod tests {
             let s = &obj[offset(table) + at..];
             String::from_utf8_lossy(&s[..s.iter().position(|&b| b == 0).unwrap()]).into_owned()
         };
-        let rela = (0..shnum).find(|&i| name(shstrndx, u32_at(header(i)) as usize) == ".rela.text").unwrap();
+        let rela = (0..shnum).find(|&i| name(shstrndx, u32_at(header(i)) as usize) == section).unwrap();
         let symtab = u32_at(header(rela) + 40) as usize;
         let strtab = u32_at(header(symtab) + 40) as usize;
         (0..size(rela) / 24)
@@ -745,6 +919,8 @@ mod tests {
                 writable: true,
                 align: 8,
                 bytes: vec![0; 8],
+                zeros: 0,
+                section: None,
                 relocs: vec![],
             }],
         };
@@ -760,5 +936,119 @@ mod tests {
         ];
         let got: Vec<(u64, u32, &str)> = got.iter().map(|(o, t, s)| (*o, *t, s.as_str())).collect();
         assert_eq!(got, want);
+    }
+
+    /// A section of an object: (type, size, offset in the file).
+    fn section(obj: &[u8], wanted: &str) -> (u32, u64, u64) {
+        let u16_at = |o: usize| u16::from_le_bytes(obj[o..o + 2].try_into().unwrap()) as usize;
+        let u32_at = |o: usize| u32::from_le_bytes(obj[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(obj[o..o + 8].try_into().unwrap());
+        let (shoff, shnum, shstrndx) = (u64_at(0x28) as usize, u16_at(0x3c), u16_at(0x3e));
+        let header = |i: usize| shoff + 64 * i;
+        let names = u64_at(header(shstrndx) + 24) as usize;
+        let i = (0..shnum)
+            .find(|&i| obj[names + u32_at(header(i)) as usize..].starts_with(format!("{wanted}\0").as_bytes()))
+            .unwrap();
+        (u32_at(header(i) + 4), u64_at(header(i) + 32), u64_at(header(i) + 24))
+    }
+
+    fn data(name: &str, writable: bool, bytes: &[u8], zeros: u64, relocs: Vec<ryvex_ir::Reloc>) -> Data {
+        Data {
+            name: name.into(),
+            linkage: Linkage::Local,
+            writable,
+            align: 8,
+            bytes: bytes.to_vec(),
+            zeros,
+            section: None,
+            relocs,
+        }
+    }
+
+    /// A writable object of zeros only is in `.bss` and takes no room in
+    /// the file; the zeros after the bytes of another object are written.
+    /// A 32-bit relative address in data has its own relocation on each
+    /// architecture.
+    #[test]
+    fn reserved_zeros_and_relative_addresses_in_objects() {
+        use ryvex_ir::{Reloc, RelocForm};
+        let rel = |offset: u32, symbol: &str, form: RelocForm| Reloc { offset, symbol: symbol.into(), addend: 4, form };
+        for (arch, pc32, abs64) in [(Arch::X86_64, 2, 1), (Arch::Aarch64, 261, 257), (Arch::Riscv64, 57, 2)] {
+            let obj = Object {
+                arch,
+                os: crate::Os::Linux,
+                functions: vec![],
+                data: vec![
+                    data("heap", true, &[], 1 << 30, vec![]),
+                    data("mixed", true, b"abc", 100, vec![]),
+                    data("more", true, &[], 24, vec![]),
+                    data("fixed", false, &[], 16, vec![]),
+                    data(
+                        "table",
+                        false,
+                        &[0; 16],
+                        0,
+                        vec![
+                            rel(0, "heap", RelocForm::Rel32),
+                            rel(4, "elsewhere", RelocForm::Rel32),
+                            rel(8, "mixed", RelocForm::Abs64),
+                        ],
+                    ),
+                ],
+            };
+            let bytes = write_object(&obj).unwrap();
+            assert!(bytes.len() < 4096, "{}: {} bytes", arch.name(), bytes.len());
+            let (ty, size, _) = section(&bytes, ".bss");
+            assert_eq!((ty, size), (SHT_NOBITS, (1 << 30) + 24), "{}", arch.name());
+            assert_eq!(section(&bytes, ".data").1, 103, "{}", arch.name());
+            // Read-only zeros stay in `.rodata`: 16 of them, then the table.
+            assert_eq!(section(&bytes, ".rodata").1, 32, "{}", arch.name());
+            let got = relocs_of(&bytes, ".rela.rodata");
+            let got: Vec<(u64, u32, &str)> = got.iter().map(|(o, t, s)| (*o, *t, s.as_str())).collect();
+            assert_eq!(got, [(16, pc32, "heap"), (20, pc32, "elsewhere"), (24, abs64, "mixed")], "{}", arch.name());
+        }
+        // Zeros after bytes that would not fit in a file are refused.
+        let obj = Object {
+            arch: Arch::X86_64,
+            os: crate::Os::Linux,
+            functions: vec![],
+            data: vec![data("mixed", true, b"abc", 1 << 32, vec![])],
+        };
+        assert!(write_object(&obj).unwrap_err().0.contains("do not fit in an object file"));
+    }
+
+    /// Objects that name their section go there, in order, with the
+    /// relocations of the section beside it; the symbols follow.
+    #[test]
+    fn named_sections_in_objects() {
+        use ryvex_ir::{Reloc, RelocForm};
+        let named = |name: &str, section: &str, writable: bool, relocs: Vec<Reloc>| Data {
+            section: Some(section.into()),
+            align: 4,
+            ..data(name, writable, &[0; 4], 0, relocs)
+        };
+        let rel = |symbol: &str| Reloc { offset: 0, symbol: symbol.into(), addend: 0, form: RelocForm::Rel32 };
+        let obj = Object {
+            arch: Arch::X86_64,
+            os: crate::Os::Linux,
+            functions: vec![],
+            data: vec![
+                named("first", "swift5_types", false, vec![rel("plain")]),
+                data("plain", false, b"abcd", 0, vec![]),
+                named("second", "swift5_types", false, vec![rel("first")]),
+                named("words", "swift5_reflstr", false, vec![]),
+                named("counters", "my_counters", true, vec![]),
+            ],
+        };
+        let bytes = write_object(&obj).unwrap();
+        // Type 1 is SHT_PROGBITS, 4 SHT_RELA.
+        assert_eq!((section(&bytes, "swift5_types").0, section(&bytes, "swift5_types").1), (1, 8));
+        assert_eq!(section(&bytes, "swift5_reflstr").1, 4);
+        assert_eq!(section(&bytes, "my_counters").1, 4);
+        assert_eq!(section(&bytes, ".rodata").1, 4);
+        assert_eq!(section(&bytes, ".relaswift5_types").0, 4);
+        let got = relocs_of(&bytes, ".relaswift5_types");
+        let got: Vec<(u64, u32, &str)> = got.iter().map(|(o, t, s)| (*o, *t, s.as_str())).collect();
+        assert_eq!(got, [(0, 2, "plain"), (4, 2, "first")]);
     }
 }

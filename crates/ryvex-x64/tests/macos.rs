@@ -30,6 +30,12 @@ fn has_syscall(code: &[u8]) -> bool {
 /// expects from libSystem, are functions that make the system calls of
 /// Linux, and the entry of RYVEX's Linux executables calls `main`.
 fn run_on_linux(name: &str, obj: Object) -> Option<std::process::Output> {
+    run_objects_on_linux(name, vec![obj])
+}
+
+/// As [`run_on_linux`], with other objects for what the code expects from
+/// libSystem.
+fn run_objects_on_linux(name: &str, objects: Vec<Object>) -> Option<std::process::Output> {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) {
         eprintln!("not x86-64 Linux: the code is not run");
         return None;
@@ -56,7 +62,9 @@ b0:
     .unwrap();
     let mut first = X64.compile(&system).unwrap();
     first.functions.insert(0, ryvex_x64::start(true));
-    let exe = elf::link_executable(&[first, obj], "_start").unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut all = vec![first];
+    all.extend(objects);
+    let exe = elf::link_executable(&all, "_start").unwrap_or_else(|e| panic!("{name}: {e}"));
     let dir = TempDir::new(name);
     let path = dir.0.join(name);
     std::fs::write(&path, exe).unwrap();
@@ -131,6 +139,57 @@ b0:
 }
 "#,
     );
+}
+
+/// The requests to the system besides `write` and `exit`, the zeros no file
+/// holds and the relative addresses in data: the object and the executable
+/// hold them as Mach-O wants, and the code, run on Linux with a libSystem
+/// made of system calls, gives what the interpreter gives.
+#[test]
+fn the_other_requests_reserved_zeros_and_relative_addresses() {
+    // A section is named as the tools of macOS name it.
+    let plain = parse::module(include_str!("../../ryvex-ir/tests/system.ry-ir")).unwrap();
+    let e = ryvex_codegen::write_object(&X64.compile_for(&plain, Os::Macos).unwrap()).unwrap_err();
+    assert!(e.0.contains("\"segment,section\"") && e.0.contains("relative_pointers"), "{e}");
+
+    let text = support::system_program();
+    let m = parse::module(&text).unwrap();
+    verify::module(&m).unwrap();
+    let obj = X64.compile_for(&m, Os::Macos).unwrap();
+    assert!(obj.functions.iter().all(|f| !has_syscall(&f.code)));
+    let calls = |name: &str| -> Vec<&str> {
+        let relocs = function(&obj, name).relocs.iter();
+        relocs.filter(|r| r.kind == RelocKind::Call32).map(|r| r.symbol.as_str()).collect()
+    };
+    assert_eq!(calls("__ryvex_read"), ["read", "__ryvex_errno"]);
+    assert_eq!(calls("__ryvex_clock"), ["clock_gettime", "__ryvex_errno"]);
+    assert_eq!(calls("__ryvex_sleep"), ["nanosleep", "__ryvex_errno"]);
+    assert_eq!(calls("__ryvex_random"), ["arc4random_buf"]);
+    assert_eq!(calls("__ryvex_errno"), ["__error"]);
+    let exe = support::have_linker().then(|| darwin::compile_executable(&m).unwrap());
+    support::check_system_object(&obj, exe);
+    let libsystem = || X64.compile(&parse::module(support::LIBSYSTEM_ON_LINUX).unwrap()).unwrap();
+    let want = interp::run(&m, "main", &[], 50_000_000).unwrap();
+    if let Some(out) = run_objects_on_linux("system", vec![libsystem(), obj]) {
+        assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout));
+        assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{:?}", out.status);
+    }
+    // The answers themselves, which the interpreter does not give.
+    let checks = parse::module(support::SYSTEM_CHECKS).unwrap();
+    verify::module(&checks).unwrap();
+    let objects = vec![libsystem(), X64.compile_for(&checks, Os::Macos).unwrap()];
+    if let Some(out) = run_objects_on_linux("system-checks", objects) {
+        assert_eq!(out.status.code(), Some(0), "the check that fails: {:?}", out.status);
+    }
+}
+
+/// The Swift convention is compiled for x86-64 Linux only.
+#[test]
+fn swift_convention_is_refused() {
+    let m = parse::module(include_str!("../../ryvex-ir/tests/swift.ry-ir")).unwrap();
+    let e = X64.compile_for(&m, Os::Macos).unwrap_err();
+    assert!(e.0.contains("the Swift convention is compiled for x86-64 Linux only, not for macOS"), "{}", e.0);
+    assert!(darwin::compile_executable(&m).is_err());
 }
 
 /// The address of a symbol the module defines is computed (`lea`); the

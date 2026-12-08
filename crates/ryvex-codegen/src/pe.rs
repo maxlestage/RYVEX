@@ -3,7 +3,9 @@
 //!
 //! The image has up to six sections: `.text` (the functions, then one jump
 //! per imported function), `.rdata` (read-only data, and how to unwind each
-//! function that says it), `.data` (writable data), `.idata` (what the
+//! function that says it), `.data` (writable data; the objects made of zeros
+//! only come last, in memory only; an image keeps no section a data object
+//! names: the object is placed as any other), `.idata` (what the
 //! loader reads to bind the image to its libraries, and the addresses it
 //! writes), `.pdata` (the table of the functions that can be unwound, in the
 //! order of their addresses: the system searches it when an exception
@@ -48,6 +50,9 @@ const DLL_CHARACTERISTICS: u16 = 0x20 | 0x40 | 0x100 | 0x8000;
 /// The addresses kept for the stack of the first thread: 8 MiB, what a
 /// program has on Linux (linkers for Windows keep 1 MiB unless told).
 const STACK_RESERVE: u64 = 8 << 20;
+/// The most bytes an image takes in memory: Windows loads none larger than
+/// 2 GiB, and its linkers write none.
+const LIMIT: u64 = 1 << 31;
 /// A base relocation of a 64-bit address.
 const IMAGE_REL_BASED_DIR64: u16 = 10;
 
@@ -60,14 +65,17 @@ struct Section {
     flags: u32,
     rva: u32,
     data: Vec<u8>,
+    /// Zeros after `data`, in memory only.
+    zeros: u32,
 }
 
 /// Links objects into an executable that starts at `entry` and may call the
-/// functions of `kernel32.dll` the requests to the system become (see
-/// [`windows`]).
+/// functions of `kernel32.dll` and `bcrypt.dll` the requests to the system
+/// become (see [`windows`]). The image names the libraries it uses only.
 pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let kernel32 = Dll { name: windows::KERNEL32, functions: &windows::KERNEL32_FUNCTIONS };
-    link_executable_with(objs, entry, &[kernel32])
+    let bcrypt = Dll { name: windows::BCRYPT, functions: &windows::BCRYPT_FUNCTIONS };
+    link_executable_with(objs, entry, &[kernel32, bcrypt])
 }
 
 /// Links objects into an executable that starts at `entry`; the symbols they
@@ -110,19 +118,58 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     // The functions that say how they are unwound: (object, function, where
     // it says so in `.rdata`).
     let mut unwind_spans = vec![];
+    // Where each data object is: its section and its offset there.
+    let mut data_place: Vec<Vec<(usize, u32)>> = objs.iter().map(|o| vec![(0, 0); o.data.len()]).collect();
     for (oi, o) in objs.iter().enumerate() {
-        for (di, d) in o.data.iter().enumerate() {
-            let (section, bytes) = if d.writable { (2, &mut data) } else { (1, &mut rdata) };
-            bytes.resize(bytes.len().next_multiple_of(d.align.max(1) as usize), 0);
+        for (di, d) in o.data.iter().enumerate().filter(|(_, d)| !d.writable) {
+            rdata.resize(rdata.len().next_multiple_of(d.align.max(1) as usize), 0);
             if let Some(function) = coff::unwind_of(d) {
                 let f = o.functions.iter().find(|f| f.name == function);
                 let f =
                     f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))?;
-                unwind_spans.push((oi, f, bytes.len() as u32));
+                unwind_spans.push((oi, f, rdata.len() as u32));
             }
-            define(&d.name, d.linkage, oi, (section, bytes.len() as u32))?;
-            data_spans.push((oi, di, section, bytes.len()));
-            bytes.extend_from_slice(&d.bytes);
+            data_place[oi][di] = (1, rdata.len() as u32);
+            rdata.extend_from_slice(&d.bytes);
+            let end = (rdata.len() as u64).checked_add(d.zeros).filter(|&n| n <= LIMIT);
+            let end = end.ok_or_else(|| Error(format!("@{}: the image would be larger than 2 GiB", d.name)))?;
+            rdata.resize(end as usize, 0);
+        }
+    }
+    // Writable data: the objects without zeros after their bytes first, the
+    // objects that are only zeros last, so that the zeros that end the
+    // section are in memory only.
+    let mut writable: Vec<(usize, usize)> = vec![];
+    for (oi, o) in objs.iter().enumerate() {
+        writable.extend(o.data.iter().enumerate().filter(|(_, d)| d.writable).map(|(di, _)| (oi, di)));
+    }
+    writable.sort_by_key(|&(oi, di)| {
+        let d = &objs[oi].data[di];
+        match (d.zeros, d.bytes.is_empty()) {
+            (0, _) => (0, 0),
+            (z, false) => (1, z),
+            (_, true) => (2, 0),
+        }
+    });
+    // Where the section ends in memory; `data` holds what the file has of it.
+    let mut data_end = 0u64;
+    for (oi, di) in writable {
+        let d = &objs[oi].data[di];
+        let at = data_end.next_multiple_of(d.align.max(1) as u64);
+        let end = at.checked_add(d.size()).filter(|&n| n <= LIMIT);
+        data_end = end.ok_or_else(|| Error(format!("@{}: the image would be larger than 2 GiB", d.name)))?;
+        data_place[oi][di] = (2, at as u32);
+        if !d.bytes.is_empty() {
+            data.resize(at as usize, 0);
+            data.extend_from_slice(&d.bytes);
+        }
+    }
+    let data_zeros = (data_end - data.len() as u64) as u32;
+    for (oi, o) in objs.iter().enumerate() {
+        for (di, d) in o.data.iter().enumerate() {
+            let (section, at) = data_place[oi][di];
+            define(&d.name, d.linkage, oi, (section, at))?;
+            data_spans.push((oi, di, section, at as usize));
         }
     }
     // The symbols nobody defines: functions of the libraries. `name` is a
@@ -202,26 +249,27 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     let read = coff::IMAGE_SCN_MEM_READ;
     let initialized = coff::IMAGE_SCN_CNT_INITIALIZED_DATA;
     let candidates = [
-        (".text", coff::IMAGE_SCN_CNT_CODE | coff::IMAGE_SCN_MEM_EXECUTE | read, text),
-        (".rdata", initialized | read, rdata),
-        (".data", initialized | read | coff::IMAGE_SCN_MEM_WRITE, data),
-        (".idata", initialized | read | coff::IMAGE_SCN_MEM_WRITE, idata),
+        (".text", coff::IMAGE_SCN_CNT_CODE | coff::IMAGE_SCN_MEM_EXECUTE | read, text, 0),
+        (".rdata", initialized | read, rdata, 0),
+        (".data", initialized | read | coff::IMAGE_SCN_MEM_WRITE, data, data_zeros),
+        (".idata", initialized | read | coff::IMAGE_SCN_MEM_WRITE, idata, 0),
         // Filled once the functions have their addresses.
-        (".pdata", initialized | read, vec![0; 12 * unwind_spans.len()]),
+        (".pdata", initialized | read, vec![0; 12 * unwind_spans.len()], 0),
     ];
     let mut section_rva = [0u32; 5];
     // Where each one is among the sections of the image.
     let mut section_index = [usize::MAX; 5];
     let mut sections = vec![];
     let mut rva = SECTION_ALIGN;
-    for (i, (name, flags, bytes)) in candidates.into_iter().enumerate() {
-        if bytes.is_empty() {
+    for (i, (name, flags, bytes, zeros)) in candidates.into_iter().enumerate() {
+        if bytes.is_empty() && zeros == 0 {
             continue;
         }
         section_rva[i] = rva;
         section_index[i] = sections.len();
-        let size = u32::try_from(bytes.len()).map_err(|_| Error(format!("{name} is larger than 4 GiB")))?;
-        sections.push(Section { name, flags, rva, data: bytes });
+        let size = u32::try_from(bytes.len() as u64 + zeros as u64)
+            .map_err(|_| Error(format!("{name} is larger than 4 GiB")))?;
+        sections.push(Section { name, flags, rva, data: bytes, zeros });
         rva = rva
             .checked_add(size.next_multiple_of(SECTION_ALIGN))
             .ok_or_else(|| Error("the image is larger than 4 GiB".into()))?;
@@ -284,8 +332,18 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         for r in &d.relocs {
             let field = at + r.offset as usize;
             let target = (IMAGE_BASE + rva_of(oi, &r.symbol)? as u64).wrapping_add(r.addend as u64);
-            sections[s].data[field..field + 8].copy_from_slice(&target.to_le_bytes());
-            based.push(section_rva[section] + field as u32);
+            match r.form {
+                ryvex_ir::RelocForm::Abs64 => {
+                    sections[s].data[field..field + 8].copy_from_slice(&target.to_le_bytes());
+                    based.push(section_rva[section] + field as u32);
+                }
+                // Relative to the field: nothing for the loader to move.
+                ryvex_ir::RelocForm::Rel32 => {
+                    let place = IMAGE_BASE + section_rva[section] as u64 + field as u64;
+                    elf::apply(RelocKind::PcRel32, &mut sections[s].data, field, place, target)
+                        .map_err(|e| Error(format!("@{}: {}", d.name, e.0)))?;
+                }
+            }
         }
     }
     let entry_rva = rva_of(0, entry)?;
@@ -328,12 +386,15 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     if !reloc.is_empty() {
         let size = u32::try_from(reloc.len()).map_err(|_| Error("too many absolute addresses".into()))?;
         let flags = initialized | read | coff::IMAGE_SCN_MEM_DISCARDABLE;
-        sections.push(Section { name: ".reloc", flags, rva, data: reloc });
+        sections.push(Section { name: ".reloc", flags, rva, data: reloc, zeros: 0 });
         rva = rva
             .checked_add(size.next_multiple_of(SECTION_ALIGN))
             .ok_or_else(|| Error("the image is larger than 4 GiB".into()))?;
     }
     let image_size = rva;
+    if image_size as u64 > LIMIT {
+        return Err(Error("the image is larger than 2 GiB".into()));
+    }
 
     // The file: the MS-DOS header and its program, the PE headers, the
     // section table, then the sections.
@@ -374,7 +435,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     out.u8(0);
     out.u32(sections.iter().filter(|s| is_code(s)).map(raw).sum());
     out.u32(sections.iter().filter(|s| !is_code(s)).map(raw).sum());
-    out.u32(0);
+    out.u32(sections.iter().map(|s| s.zeros).sum());
     out.u32(entry_rva);
     out.u32(section_rva[0]);
     out.u64(IMAGE_BASE);
@@ -415,7 +476,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         let mut name = [0u8; 8];
         name[..s.name.len()].copy_from_slice(s.name.as_bytes());
         out.extend_from_slice(&name);
-        out.u32(s.data.len() as u32);
+        out.u32(s.data.len() as u32 + s.zeros);
         out.u32(s.rva);
         out.u32(raw(s));
         out.u32(at);
@@ -502,10 +563,27 @@ mod tests {
                     writable: true,
                     align: 8,
                     bytes: vec![0; 24],
+                    zeros: 0,
+                    section: None,
                     relocs: vec![
-                        ryvex_ir::Reloc { offset: 0, symbol: "entry".into(), addend: 0 },
-                        ryvex_ir::Reloc { offset: 8, symbol: "text".into(), addend: 2 },
-                        ryvex_ir::Reloc { offset: 16, symbol: "ExitProcess".into(), addend: 0 },
+                        ryvex_ir::Reloc {
+                            offset: 0,
+                            symbol: "entry".into(),
+                            addend: 0,
+                            form: ryvex_ir::RelocForm::Abs64,
+                        },
+                        ryvex_ir::Reloc {
+                            offset: 8,
+                            symbol: "text".into(),
+                            addend: 2,
+                            form: ryvex_ir::RelocForm::Abs64,
+                        },
+                        ryvex_ir::Reloc {
+                            offset: 16,
+                            symbol: "ExitProcess".into(),
+                            addend: 0,
+                            form: ryvex_ir::RelocForm::Abs64,
+                        },
                     ],
                 },
                 Data {
@@ -514,6 +592,8 @@ mod tests {
                     writable: false,
                     align: 1,
                     bytes: b"text".to_vec(),
+                    zeros: 0,
+                    section: None,
                     relocs: vec![],
                 },
             ],
@@ -528,6 +608,8 @@ mod tests {
             writable: false,
             align: 4,
             bytes: bytes.to_vec(),
+            zeros: 0,
+            section: None,
             relocs: vec![],
         };
         let function = |name: &str, length: usize| CompiledFunction {
@@ -659,5 +741,98 @@ mod tests {
         assert_eq!(c_string(at_rva(&b, u32_at(d, 12))), "kernel32.dll");
         assert_eq!(c_string(at_rva(&b, u32_at(d, 32))), "msvcrt.dll");
         assert_eq!(u32_at(d, 40 + 12), 0);
+    }
+
+    /// A data object of the tests below.
+    fn object(name: &str, writable: bool, align: u32, bytes: &[u8], zeros: u64) -> Data {
+        Data {
+            name: name.into(),
+            linkage: Linkage::Local,
+            writable,
+            align,
+            bytes: bytes.to_vec(),
+            zeros,
+            section: None,
+            relocs: vec![],
+        }
+    }
+
+    #[test]
+    fn zeros_in_memory_only_and_relative_addresses() {
+        let relative = |offset: u32, symbol: &str, addend: i64| ryvex_ir::Reloc {
+            offset,
+            symbol: symbol.into(),
+            addend,
+            form: ryvex_ir::RelocForm::Rel32,
+        };
+        let mut obj = sample();
+        obj.data.push(object("pool", true, 16, &[], 1 << 20));
+        obj.data.push(object("mixed", true, 2, &[9, 9], 6));
+        obj.data.push(object("last", true, 1, &[5], 0));
+        obj.data.push(object("more", true, 8, &[], 8));
+        obj.data.push(object("padded", false, 1, &[1], 3));
+        obj.data.push(Data {
+            section: Some("relative_pointers".into()),
+            relocs: vec![relative(0, "pool", 4), relative(4, "text", 0), relative(8, "mixed", 0)],
+            ..object("offsets", false, 4, &[0; 12], 0)
+        });
+        let b = link_executable(&[obj], "entry").unwrap();
+        let secs = sections(&b);
+        let names: Vec<&str> = secs.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, [".text", ".rdata", ".data", ".idata", ".reloc"]);
+        // `.data`: the table and `last`, then `mixed`, whose zeros the file
+        // does not hold either since only zeros follow them: `pool`, `more`.
+        let (rdata, data) = (&secs[1], &secs[2]);
+        let (mixed, pool) = (26u32, 48u32);
+        assert_eq!((data.1, data.3), (pool + (1 << 20) + 8, 0x200));
+        assert_eq!(&at_rva(&b, data.2)[24..28], [5, 0, 9, 9]);
+        assert_eq!(secs[3].2, data.2 + data.1.next_multiple_of(0x1000), "what follows is after the zeros");
+        assert!(b.len() < 0x2000, "{} bytes", b.len());
+        let opt = u32_at(&b, 0x3c) as usize + 24;
+        assert_eq!(u32_at(&b, opt + 12), data.1 - 28, "the size of what is not in the file");
+        // Read-only zeros are written out.
+        assert_eq!(rdata.1, 20);
+        assert_eq!(&at_rva(&b, rdata.2)[..8], b"text\x01\0\0\0");
+        // Relative addresses: nothing for the loader to move.
+        let field = |i: u32| i32::from_le_bytes(at_rva(&b, rdata.2 + 8 + 4 * i)[..4].try_into().unwrap()) as i64;
+        let place = |i: u32| (rdata.2 + 8 + 4 * i) as i64;
+        assert_eq!(place(0) + field(0), (data.2 + pool + 4) as i64);
+        assert_eq!(place(1) + field(1), rdata.2 as i64);
+        assert_eq!(place(2) + field(2), (data.2 + mixed) as i64);
+        assert_eq!(u32_at(&b, opt + 112 + 8 * 5 + 4), 16, "the three addresses of the table only");
+    }
+
+    #[test]
+    fn an_image_has_a_largest_size() {
+        let mut obj = sample();
+        obj.data.push(object("pool", true, 16, &[], 1 << 31));
+        let e = link_executable(&[obj], "entry").unwrap_err();
+        assert_eq!(e.0, "@pool: the image would be larger than 2 GiB");
+        let mut obj = sample();
+        obj.data.push(object("pool", true, 16, &[], (1 << 31) - 4096));
+        let e = link_executable(&[obj], "entry").unwrap_err();
+        assert_eq!(e.0, "the image is larger than 2 GiB");
+        let mut obj = sample();
+        obj.data.push(object("pool", true, 16, &[], 1 << 30));
+        let b = link_executable(&[obj], "entry").unwrap();
+        assert!(b.len() < 0x2000, "{} bytes", b.len());
+        assert_eq!(sections(&b)[2].1, 32 + (1 << 30));
+    }
+
+    #[test]
+    fn random_bytes_come_from_another_library() {
+        let mut obj = sample();
+        obj.functions[0].relocs[0].symbol = "BCryptGenRandom".into();
+        let b = link_executable(&[obj], "entry").unwrap();
+        let pe = u32_at(&b, 0x3c) as usize;
+        let d = at_rva(&b, u32_at(&b, pe + 24 + 120));
+        assert_eq!(c_string(at_rva(&b, u32_at(d, 12))), "kernel32.dll");
+        assert_eq!(c_string(at_rva(&b, u32_at(d, 32))), "bcrypt.dll");
+        assert_eq!(u32_at(d, 40 + 12), 0);
+        let name = |table: u32| c_string(&at_rva(&b, u64_at(at_rva(&b, table), 0) as u32)[2..]).to_string();
+        assert_eq!(
+            (name(u32_at(d, 0)), name(u32_at(d, 20))),
+            ("ExitProcess".to_string(), "BCryptGenRandom".to_string())
+        );
     }
 }

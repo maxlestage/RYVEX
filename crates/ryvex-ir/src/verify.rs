@@ -17,7 +17,7 @@ pub fn module(m: &Module) -> Result<()> {
             return Err(Error::new(format!("@{}: the alignment {} is not a power of two", d.name, d.align)));
         }
         for r in &d.relocs {
-            if r.offset as usize + 8 > d.bytes.len() {
+            if r.offset as usize + r.form.bytes() as usize > d.bytes.len() {
                 return Err(Error::new(format!("@{}: an address at {} runs past its end", d.name, r.offset)));
             }
         }
@@ -26,9 +26,20 @@ pub fn module(m: &Module) -> Result<()> {
         function(f)?;
         // A call to a function of the module passes what it takes.
         for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-            if let Inst::Call(callee, args, sret) = f.inst(v)
-                && let Some(g) = m.function(callee)
-            {
+            let (callee, args, sret, conv) = match f.inst(v) {
+                Inst::Call(callee, args, sret) => (callee, args, sret, Conv::C),
+                Inst::SwiftCall(Callee::Symbol(callee), args, sret) => (callee, args, sret, Conv::Swift),
+                _ => continue,
+            };
+            if let Some(g) = m.function(callee) {
+                if conv != g.conv {
+                    return Err(Error::new(format!(
+                        "@{}: {v} calls @{callee}, {}, {}",
+                        f.name,
+                        if g.conv == Conv::Swift { "a swift fn" } else { "which is not a swift fn" },
+                        if conv == Conv::Swift { "with swiftcall" } else { "with call" },
+                    )));
+                }
                 if *sret != g.sret {
                     return Err(Error::new(format!(
                         "@{}: {v} calls @{callee} {} the sret flag of its definition",
@@ -65,6 +76,10 @@ pub fn module(m: &Module) -> Result<()> {
 }
 
 const SRET_ARG: &str = "a call with sret whose first argument is not a ptr";
+/// The last parameters of a function of the Swift convention.
+const SWIFT_LAST: [Type; 2] = [Type::Ptr, Type::Ptr];
+const SWIFT_SHAPE: &str =
+    "the Swift convention: the last two parameters are ptrs (context, error) and the first result a ptr (error)";
 
 fn names_of(types: &[Type]) -> String {
     types.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ")
@@ -91,6 +106,11 @@ impl Checker<'_> {
         }
         if f.sret && f.params.first() != Some(&Type::Ptr) {
             return self.err("sret without a first parameter of type ptr");
+        }
+        if f.conv == Conv::Swift
+            && !(f.params.len() >= 2 + f.sret as usize && f.params.ends_with(&SWIFT_LAST) && f.ret == Some(Type::Ptr))
+        {
+            return self.err(SWIFT_SHAPE);
         }
         if !self.cfg.preds[0].is_empty() {
             return self.err("the entry block b0 has predecessors");
@@ -210,7 +230,7 @@ impl Checker<'_> {
             }
             Inst::Unary(op, a) => {
                 let (ta, t) = (self.ty(*a)?, self.ty(v)?);
-                want(ta == t && (*op == UnOp::FNeg) == t.is_float(), "bad unary operation")
+                want(ta == t && matches!(op, UnOp::FNeg | UnOp::FSqrt) == t.is_float(), "bad unary operation")
             }
             Inst::Icmp(_, a, b) => {
                 let (ta, tb) = (self.ty(*a)?, self.ty(*b)?);
@@ -258,6 +278,17 @@ impl Checker<'_> {
                 want(!sret || args.first().map(|&a| self.ty(a)).transpose()? == Some(Type::Ptr), SRET_ARG)?;
                 args.iter().try_for_each(|&a| self.ty(a).map(|_| ()))
             }
+            Inst::SwiftCall(callee, args, sret) => {
+                if let Callee::Value(p) = callee {
+                    want(self.ty(*p)? == Type::Ptr, "swiftcall_ind through a value that is not a ptr")?;
+                }
+                let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect::<Result<_>>()?;
+                want(!sret || types.first() == Some(&Type::Ptr), SRET_ARG)?;
+                want(
+                    types.len() >= 2 + *sret as usize && types.ends_with(&SWIFT_LAST) && ty == Some(Type::Ptr),
+                    SWIFT_SHAPE,
+                )
+            }
             Inst::Phi(incoming) => {
                 let t = self.ty(v)?;
                 for &(_, x) in incoming {
@@ -267,21 +298,23 @@ impl Checker<'_> {
             }
             Inst::Sys(op, args) => {
                 let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect::<Result<_>>()?;
-                match op {
-                    SysOp::Write => want(
-                        types == [Type::I32, Type::Ptr, Type::I64] && ty == Some(Type::I64),
-                        "sys write takes (i32 fd, ptr, i64 len) and gives an i64",
-                    ),
-                    SysOp::Exit => want(types == [Type::I32] && ty.is_none(), "sys exit takes an i32"),
-                }
+                let (params, ret) = op.signature();
+                want(
+                    types == params && ty == ret,
+                    match op {
+                        SysOp::Write => "sys write takes (i32 fd, ptr, i64 len) and gives an i64",
+                        SysOp::Exit => "sys exit takes an i32",
+                        SysOp::Read => "sys read takes (i32 fd, ptr, i64 len) and gives an i64",
+                        SysOp::Clock => "sys clock takes (i32 clock, ptr) and gives an i64",
+                        SysOp::Sleep => "sys sleep takes a ptr and gives an i64",
+                        SysOp::Random => "sys random takes (ptr, i64 len) and gives an i64",
+                    },
+                )
             }
             Inst::Copy(a) => want(Some(self.ty(*a)?) == ty, "copy of another type"),
             Inst::Result(c, n) => {
                 self.ty(v)?;
-                want(
-                    *n >= 1 && matches!(f.inst(*c), Inst::Call(..) | Inst::CallInd(..)),
-                    "result of what is not a call",
-                )?;
+                want(*n >= 1 && f.inst(*c).is_call(), "result of what is not a call")?;
                 // Right after the call, or after other results of it.
                 let pos = positions(f);
                 let (Some((bc, ic)), Some((bv, iv))) = (pos[c.index()], pos[v.index()]) else {

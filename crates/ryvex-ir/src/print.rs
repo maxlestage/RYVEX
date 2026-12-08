@@ -61,20 +61,30 @@ impl fmt::Display for Data {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(
             f,
-            "{}data {}{} align {} = {}",
+            "{}data {}{}{} align {} = {}",
             linkage(self.linkage),
             if self.writable { "mut " } else { "" },
             sym(&self.name),
+            self.section.as_ref().map(|s| format!(" section {}", quote(s.as_bytes()))).unwrap_or_default(),
             self.align,
             quote(&self.bytes)
         )?;
+        if self.zeros > 0 {
+            write!(f, " zeroes {}", self.zeros)?;
+        }
         if !self.relocs.is_empty() {
             let relocs: Vec<String> = self
                 .relocs
                 .iter()
-                .map(|r| match r.addend {
-                    0 => format!("{}: {}", r.offset, sym(&r.symbol)),
-                    a => format!("{}: {}{a:+}", r.offset, sym(&r.symbol)),
+                .map(|r| {
+                    let form = match r.form {
+                        RelocForm::Abs64 => "",
+                        RelocForm::Rel32 => "rel32 ",
+                    };
+                    match r.addend {
+                        0 => format!("{}: {form}{}", r.offset, sym(&r.symbol)),
+                        a => format!("{}: {form}{}{a:+}", r.offset, sym(&r.symbol)),
+                    }
                 })
                 .collect();
             write!(f, " {{ {} }}", relocs.join(", "))?;
@@ -91,7 +101,11 @@ impl fmt::Display for Function {
         {
             *p = format!("sret {p}");
         }
-        write!(f, "{}fn {}({})", linkage(self.linkage), sym(&self.name), params.join(", "))?;
+        let conv = match self.conv {
+            Conv::C => "",
+            Conv::Swift => "swift ",
+        };
+        write!(f, "{}{conv}fn {}({})", linkage(self.linkage), sym(&self.name), params.join(", "))?;
         match (self.ret, self.extra_rets.is_empty()) {
             (Some(r), true) => write!(f, " -> {r}")?,
             (Some(r), false) => {
@@ -158,6 +172,12 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Addr(s) => format!("addr {}", sym(s)),
         Inst::Call(callee, args, sret) => format!("call {}({}{})", sym(callee), sret_mark(*sret), list(args)),
         Inst::CallInd(p, args, sret) => format!("call_ind {p}({}{})", sret_mark(*sret), list(args)),
+        Inst::SwiftCall(Callee::Symbol(callee), args, sret) => {
+            format!("swiftcall {}({}{})", sym(callee), sret_mark(*sret), list(args))
+        }
+        Inst::SwiftCall(Callee::Value(p), args, sret) => {
+            format!("swiftcall_ind {p}({}{})", sret_mark(*sret), list(args))
+        }
         Inst::Phi(incoming) => {
             let parts: Vec<String> = incoming.iter().map(|(b, v)| format!("[{b}: {v}]")).collect();
             format!("phi {}", parts.join(", "))

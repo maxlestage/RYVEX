@@ -180,8 +180,9 @@ named_enum! {
 }
 
 named_enum! {
-    /// Operations on one value, giving its type.
-    UnOp { Neg = "neg", Not = "not", FNeg = "fneg" }
+    /// Operations on one value, giving its type. `fsqrt` is the square root
+    /// of a float, correctly rounded (NaN for a negative number).
+    UnOp { Neg = "neg", Not = "not", FNeg = "fneg", FSqrt = "fsqrt" }
 }
 
 named_enum! {
@@ -210,8 +211,36 @@ named_enum! {
 
 named_enum! {
     /// Requests to the operating system, mapped by each backend to its own
-    /// system calls (or host functions, for WebAssembly).
-    SysOp { Write = "write", Exit = "exit" }
+    /// system calls (or host functions, for WebAssembly). The ones that give
+    /// an `i64` give a negative number (the system's error) when they fail.
+    ///
+    /// - `write(i32 fd, ptr, i64 len) -> i64`: the bytes written.
+    /// - `exit(i32 code)`: does not return.
+    /// - `read(i32 fd, ptr, i64 len) -> i64`: the bytes read, 0 at the end.
+    /// - `clock(i32 clock, ptr) -> i64`: writes the time of a clock as two
+    ///   `i64`, seconds and nanoseconds. Clock 0 is the real time since
+    ///   1970, 1 a monotonic clock, 2 the processor time of the process, 3
+    ///   that of the thread.
+    /// - `sleep(ptr) -> i64`: waits for the duration read as two `i64`,
+    ///   seconds and nanoseconds.
+    /// - `random(ptr, i64 len) -> i64`: fills with random bytes; gives the
+    ///   number written (it may be less than asked).
+    SysOp {
+        Write = "write", Exit = "exit", Read = "read", Clock = "clock", Sleep = "sleep", Random = "random",
+    }
+}
+
+impl SysOp {
+    /// The types of the arguments and of the result.
+    pub fn signature(self) -> (&'static [Type], Option<Type>) {
+        match self {
+            SysOp::Write | SysOp::Read => (&[Type::I32, Type::Ptr, Type::I64], Some(Type::I64)),
+            SysOp::Exit => (&[Type::I32], None),
+            SysOp::Clock => (&[Type::I32, Type::Ptr], Some(Type::I64)),
+            SysOp::Sleep => (&[Type::Ptr], Some(Type::I64)),
+            SysOp::Random => (&[Type::Ptr, Type::I64], Some(Type::I64)),
+        }
+    }
 }
 
 impl BinOp {
@@ -324,6 +353,36 @@ impl FCond {
     }
 }
 
+/// How a function takes its parameters and gives its results.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Conv {
+    /// The C convention of the target.
+    #[default]
+    C,
+    /// The convention of Swift (`swiftcc`), on x86-64 only. It is the C
+    /// convention with two more parameters and one more result, which every
+    /// function has:
+    ///
+    /// - the last two parameters are `ptr`s: the context (`swiftself`,
+    ///   passed in r13), then the error (`swifterror`, in r12);
+    /// - the first result is a `ptr`, the error, given back in r12. A
+    ///   function that has nothing to say about errors returns its last
+    ///   parameter;
+    /// - the other results come back in rax, rdx, rcx and r8 for integers,
+    ///   xmm0 to xmm3 for floats;
+    /// - with `sret`, the address of the result goes in rax.
+    ///
+    /// Such a function is called with [`Inst::SwiftCall`].
+    Swift,
+}
+
+/// What a call in the Swift convention calls.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Callee {
+    Symbol(String),
+    Value(Value),
+}
+
 /// An instruction. The type of its result, if it has one, is kept beside it in
 /// [`InstData`].
 #[derive(Clone, Debug, PartialEq)]
@@ -359,6 +418,10 @@ pub enum Inst {
     Call(String, Vec<Value>, bool),
     /// A call through a function address; the flag as for `Call`.
     CallInd(Value, Vec<Value>, bool),
+    /// A call of a function of the Swift convention ([`Conv::Swift`]), by
+    /// name or through an address. Its value is the first result of the
+    /// callee, the error; the flag is `sret`, as for `Call`.
+    SwiftCall(Callee, Vec<Value>, bool),
     /// The value coming from each predecessor; only at the start of a block.
     Phi(Vec<(Block, Value)>),
     Sys(SysOp, Vec<Value>),
@@ -395,10 +458,11 @@ impl Inst {
                 f(*c)
             }
             Inst::Call(_, args, _) | Inst::Sys(_, args) => args.iter().copied().for_each(f),
-            Inst::CallInd(p, args, _) => {
+            Inst::CallInd(p, args, _) | Inst::SwiftCall(Callee::Value(p), args, _) => {
                 f(*p);
                 args.iter().copied().for_each(f)
             }
+            Inst::SwiftCall(Callee::Symbol(_), args, _) => args.iter().copied().for_each(f),
             Inst::Phi(incoming) => incoming.iter().for_each(|&(_, v)| f(v)),
         }
     }
@@ -423,10 +487,11 @@ impl Inst {
                 f(c)
             }
             Inst::Call(_, args, _) | Inst::Sys(_, args) => args.iter_mut().for_each(f),
-            Inst::CallInd(p, args, _) => {
+            Inst::CallInd(p, args, _) | Inst::SwiftCall(Callee::Value(p), args, _) => {
                 f(p);
                 args.iter_mut().for_each(f)
             }
+            Inst::SwiftCall(Callee::Symbol(_), args, _) => args.iter_mut().for_each(f),
             Inst::Phi(incoming) => incoming.iter_mut().for_each(|(_, v)| f(v)),
         }
     }
@@ -440,7 +505,20 @@ impl Inst {
     /// Whether the instruction does more than compute its result: removing it
     /// or moving it could change what the program does.
     pub fn has_side_effects(&self) -> bool {
-        matches!(self, Inst::Store(..) | Inst::Call(..) | Inst::CallInd(..) | Inst::Sys(..) | Inst::RetExtra(..))
+        matches!(
+            self,
+            Inst::Store(..)
+                | Inst::Call(..)
+                | Inst::CallInd(..)
+                | Inst::SwiftCall(..)
+                | Inst::Sys(..)
+                | Inst::RetExtra(..)
+        )
+    }
+
+    /// Whether the instruction calls a function, of any convention.
+    pub fn is_call(&self) -> bool {
+        matches!(self, Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..))
     }
 
     /// Whether the instruction may stop the program (division by zero), read
@@ -556,6 +634,8 @@ pub struct Function {
     /// passes it in x8, the other targets as the first argument. Calls to
     /// the function set the flag of `Call` and `CallInd`.
     pub sret: bool,
+    /// The convention the function is called with.
+    pub conv: Conv,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -571,6 +651,7 @@ impl Function {
             ret,
             extra_rets: vec![],
             sret: false,
+            conv: Conv::C,
             insts: vec![],
             blocks: vec![],
         }
@@ -650,6 +731,13 @@ impl Function {
         counts
     }
 
+    /// Whether the function is of the Swift convention or calls one that is:
+    /// only some targets compile it.
+    pub fn uses_swift(&self) -> bool {
+        self.conv == Conv::Swift
+            || self.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(self.inst(v), Inst::SwiftCall(..)))
+    }
+
     /// Number of instructions placed in blocks.
     pub fn size(&self) -> usize {
         self.blocks.iter().map(|b| b.insts.len() + 1).sum()
@@ -664,15 +752,56 @@ pub struct Data {
     pub writable: bool,
     pub align: u32,
     pub bytes: Vec<u8>,
+    /// Bytes of zero that follow `bytes` and are part of the object. They
+    /// take no room in a module, nor in an object file or an executable
+    /// when the object is writable (`.bss`): a large reservation costs
+    /// nothing until the program writes in it.
+    pub zeros: u64,
+    /// The section of an object file the object goes to, when it must be a
+    /// particular one: a table that a runtime finds by the name of its
+    /// section (`swift5_protocols`...). An executable linked by RYVEX has
+    /// no sections of that kind: the object is placed as any other.
+    pub section: Option<String>,
     pub relocs: Vec<Reloc>,
 }
 
-/// At `offset` in a data object, the 8-byte address of `symbol` plus `addend`.
+impl Data {
+    /// The size of the object in memory: its bytes and the zeros after them.
+    pub fn size(&self) -> u64 {
+        self.bytes.len() as u64 + self.zeros
+    }
+}
+
+/// How the address of a symbol is written in a data object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RelocForm {
+    /// 8 bytes: the address of the symbol plus the addend.
+    #[default]
+    Abs64,
+    /// 4 bytes: the address of the symbol plus the addend, minus the address
+    /// of the field itself (a relative pointer; the distance must fit a
+    /// signed 32-bit integer).
+    Rel32,
+}
+
+impl RelocForm {
+    /// The bytes written.
+    pub fn bytes(self) -> u32 {
+        match self {
+            RelocForm::Abs64 => 8,
+            RelocForm::Rel32 => 4,
+        }
+    }
+}
+
+/// At `offset` in a data object, the address of `symbol` plus `addend`,
+/// written as `form` says.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reloc {
     pub offset: u32,
     pub symbol: String,
     pub addend: i64,
+    pub form: RelocForm,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -1,12 +1,19 @@
 //! Mach-O relocatable objects (`MH_OBJECT`), written by RYVEX itself for the
 //! linker of macOS: arm64 (Apple Silicon) and x86-64.
 //!
-//! An object holds one unnamed segment with at most four sections: the code
-//! in `__TEXT,__text`, the writable data in `__DATA,__data`, and the
-//! read-only data in `__TEXT,__const`, or in `__DATA,__const` for the objects
-//! that hold addresses (the loader writes them, which it cannot do in
-//! `__TEXT`). Every function and every data object has a symbol, named as C
-//! compilers do with a leading underscore; relocations always name a symbol.
+//! An object holds one unnamed segment: the code in `__TEXT,__text`, the
+//! writable data in `__DATA,__data`, and the read-only data in
+//! `__TEXT,__const`, or in `__DATA,__const` for the objects that hold
+//! addresses (the loader writes them, which it cannot do in `__TEXT`); then
+//! the sections that data objects name, written `segment,section` as the
+//! tools of macOS do (`__DATA,__mine`); last, `__DATA,__bss` for the writable
+//! objects made of zeros only, which take no room in the file. Every function
+//! and every data object has a symbol, named as C compilers do with a leading
+//! underscore; relocations always name a symbol.
+//!
+//! A 32-bit relative address in data (`rel32`) is the difference of two
+//! symbols: a `SUBTRACTOR` relocation that names the object holding the
+//! field, then an `UNSIGNED` one that names the target.
 
 use crate::{Arch, Error, Object, RelocKind, Result};
 use ryvex_ir::Linkage;
@@ -31,6 +38,8 @@ const PLATFORM_MACOS: u32 = 1;
 /// `xxxx.yy.zz`.
 pub const MIN_MACOS: u32 = 11 << 16;
 
+/// A section of zeros that the file does not hold.
+pub const S_ZEROFILL: u32 = 0x1;
 const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 
@@ -39,6 +48,9 @@ pub const N_UNDF: u8 = 0x00;
 pub const N_SECT: u8 = 0x0e;
 
 pub const ARM64_RELOC_UNSIGNED: u8 = 0;
+/// Subtracts the address of its symbol from what the `UNSIGNED` relocation
+/// that follows writes.
+pub const ARM64_RELOC_SUBTRACTOR: u8 = 1;
 pub const ARM64_RELOC_BRANCH26: u8 = 2;
 pub const ARM64_RELOC_PAGE21: u8 = 3;
 pub const ARM64_RELOC_PAGEOFF12: u8 = 4;
@@ -52,6 +64,8 @@ pub const X86_64_RELOC_UNSIGNED: u8 = 0;
 pub const X86_64_RELOC_SIGNED: u8 = 1;
 pub const X86_64_RELOC_BRANCH: u8 = 2;
 pub const X86_64_RELOC_GOT_LOAD: u8 = 3;
+/// As [`ARM64_RELOC_SUBTRACTOR`].
+pub const X86_64_RELOC_SUBTRACTOR: u8 = 5;
 
 /// The name of a symbol of the IR in a Mach-O file: as C compilers write it,
 /// with a leading underscore.
@@ -125,22 +139,31 @@ struct Pending<'a> {
     kind: RelocKind,
     symbol: &'a str,
     addend: i64,
+    /// For a 32-bit relative address in data: the object that holds the
+    /// field, and where in it.
+    from: Option<(&'a str, u32)>,
 }
 
 struct Section<'a> {
-    name: &'static str,
-    segment: &'static str,
+    name: &'a str,
+    segment: &'a str,
     flags: u32,
     /// In bytes, a power of two.
     align: u32,
     data: Vec<u8>,
+    /// Zeros after `data` that the file does not hold (`S_ZEROFILL`).
+    zeros: u64,
     relocs: Vec<Pending<'a>>,
     addr: u64,
 }
 
 impl<'a> Section<'a> {
-    fn new(name: &'static str, segment: &'static str, flags: u32) -> Section<'a> {
-        Section { name, segment, flags, align: 1, data: vec![], relocs: vec![], addr: 0 }
+    fn new(name: &'a str, segment: &'a str, flags: u32) -> Section<'a> {
+        Section { name, segment, flags, align: 1, data: vec![], zeros: 0, relocs: vec![], addr: 0 }
+    }
+
+    fn size(&self) -> u64 {
+        self.data.len() as u64 + self.zeros
     }
 
     /// Appends an object aligned as it asks; gives its offset.
@@ -162,6 +185,23 @@ const DATA: usize = 1;
 const CONST: usize = 2;
 const DATA_CONST: usize = 3;
 
+/// The most bytes of zeros written out after the bytes of an object.
+const MAX_ZEROS: u64 = 1 << 31;
+
+/// The segment and the section a data object names: `__DATA,__mine`, each
+/// name of 1 to 16 bytes.
+fn named_section(d: &ryvex_ir::Data) -> Result<Option<(&str, &str)>> {
+    let Some(name) = &d.section else { return Ok(None) };
+    let ok = |s: &str| (1..=16).contains(&s.len()) && !s.contains(',');
+    match name.split_once(',') {
+        Some((segment, section)) if ok(segment) && ok(section) => Ok(Some((segment, section))),
+        _ => Err(Error(format!(
+            "@{}: a section of a Mach-O object is named \"segment,section\" (16 bytes each at most), not \"{name}\"",
+            d.name
+        ))),
+    }
+}
+
 struct Defined<'a> {
     name: &'a str,
     linkage: Linkage,
@@ -180,7 +220,7 @@ fn name16(s: &str) -> [u8; 16] {
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let arch = obj.arch;
     let (cputype, cpusubtype) = cpu(arch)?;
-    let mut sections = [
+    let mut sections = vec![
         Section::new("__text", "__TEXT", S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS),
         Section::new("__data", "__DATA", 0),
         Section::new("__const", "__TEXT", 0),
@@ -194,39 +234,81 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         let offset = text.place(&f.code, f.align, pad);
         for r in &f.relocs {
             let (offset, addend) = (offset as u32 + r.offset, r.addend);
-            text.relocs.push(Pending { offset, kind: r.kind, symbol: &r.symbol, addend });
+            text.relocs.push(Pending { offset, kind: r.kind, symbol: &r.symbol, addend, from: None });
         }
         let size = f.code.len() as u64;
         defined.push(Defined { name: &f.name, linkage: f.linkage, section: TEXT, offset, size });
     }
+    // The sections objects name, in the order they first appear.
     for d in &obj.data {
-        let section = match (d.writable, d.relocs.is_empty()) {
-            (true, _) => DATA,
-            (false, true) => CONST,
-            (false, false) => DATA_CONST,
+        if let Some((segment, name)) = named_section(d)?
+            && !sections.iter().any(|s| s.segment == segment && s.name == name)
+        {
+            sections.push(Section::new(name, segment, 0));
+        }
+    }
+    // The zeros no file holds come last in the segment.
+    let bss = sections.len();
+    sections.push(Section::new("__bss", "__DATA", S_ZEROFILL));
+    for d in &obj.data {
+        let named = named_section(d)?;
+        if named.is_none() && d.writable && d.bytes.is_empty() && d.zeros > 0 {
+            let sec = &mut sections[bss];
+            let align = d.align.max(1).next_power_of_two();
+            sec.align = sec.align.max(align);
+            let offset = sec.zeros.next_multiple_of(align as u64);
+            sec.zeros = offset + d.zeros;
+            defined.push(Defined { name: &d.name, linkage: d.linkage, section: bss, offset, size: d.zeros });
+            continue;
+        }
+        let section = match (named, d.writable, d.relocs.is_empty()) {
+            (Some((segment, name)), ..) => {
+                sections.iter().position(|s| s.segment == segment && s.name == name).expect("added above")
+            }
+            (None, true, _) => DATA,
+            (None, false, true) => CONST,
+            (None, false, false) => DATA_CONST,
         };
         let sec = &mut sections[section];
         let offset = sec.place(&d.bytes, d.align, &[0]);
+        // The zeros after the bytes of an object are written out.
+        if d.zeros > MAX_ZEROS {
+            return Err(Error(format!(
+                "@{}: {} zero bytes after its {} bytes do not fit in an object file",
+                d.name,
+                d.zeros,
+                d.bytes.len()
+            )));
+        }
+        sec.data.resize(sec.data.len() + d.zeros as usize, 0);
         for r in &d.relocs {
-            if r.offset as usize + 8 > d.bytes.len() {
+            if r.offset as usize + r.form.bytes() as usize > d.bytes.len() {
                 return Err(Error(format!("{}: a relocation past the end of the object", d.name)));
             }
+            let (kind, from) = match r.form {
+                ryvex_ir::RelocForm::Abs64 => (RelocKind::Abs64, None),
+                ryvex_ir::RelocForm::Rel32 => (RelocKind::PcRel32, Some((d.name.as_str(), r.offset))),
+            };
             let (offset, addend) = (offset as u32 + r.offset, r.addend);
-            sec.relocs.push(Pending { offset, kind: RelocKind::Abs64, symbol: &r.symbol, addend });
+            sec.relocs.push(Pending { offset, kind, symbol: &r.symbol, addend, from });
         }
-        let size = d.bytes.len() as u64;
-        defined.push(Defined { name: &d.name, linkage: d.linkage, section, offset, size });
+        defined.push(Defined { name: &d.name, linkage: d.linkage, section, offset, size: d.size() });
     }
 
     // The sections of the file: the code always, the others when they hold
     // something. Their addresses follow one another from 0.
-    let kept: Vec<usize> = (0..sections.len()).filter(|&i| i == TEXT || !sections[i].data.is_empty()).collect();
+    let kept: Vec<usize> = (0..sections.len()).filter(|&i| i == TEXT || sections[i].size() > 0).collect();
     let mut addr = 0u64;
+    // Where the bytes of the file end: before the zeros.
+    let mut filesize = 0u64;
     for &i in &kept {
         let s = &mut sections[i];
         addr = addr.next_multiple_of(s.align as u64);
         s.addr = addr;
-        addr += s.data.len() as u64;
+        addr += s.size();
+        if s.flags != S_ZEROFILL {
+            filesize = addr;
+        }
     }
     let vmsize = addr;
     // Numbers from 1, as symbols name their sections.
@@ -280,10 +362,29 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         s.relocs.sort_by_key(|r| std::cmp::Reverse(r.offset));
         let mut table = vec![];
         for r in &s.relocs {
-            let (kind, pcrel, length) = reloc_type(arch, r.kind)?;
-            let addend = effective_addend(r.kind, r.addend);
             let at = r.offset as usize;
             let symbol = index[r.symbol];
+            // The difference of two symbols: the target, less the object
+            // that holds the field; the field holds what is left to add.
+            if let Some((holder, within)) = r.from {
+                if let Some(d) = by_name.get(r.symbol) {
+                    sound &= (0..=d.size as i64).contains(&r.addend);
+                }
+                let field = i32::try_from(r.addend - within as i64)
+                    .map_err(|_| Error(format!("{}: addend too large", r.symbol)))?;
+                s.data[at..at + 4].copy_from_slice(&field.to_le_bytes());
+                let (subtractor, unsigned) = match arch {
+                    Arch::Aarch64 => (ARM64_RELOC_SUBTRACTOR, ARM64_RELOC_UNSIGNED),
+                    _ => (X86_64_RELOC_SUBTRACTOR, X86_64_RELOC_UNSIGNED),
+                };
+                let entry =
+                    |symbol, kind| Entry { address: r.offset, symbol, pcrel: false, length: 2, external: true, kind };
+                entry(index[holder], subtractor).write(&mut table);
+                entry(symbol, unsigned).write(&mut table);
+                continue;
+            }
+            let (kind, pcrel, length) = reloc_type(arch, r.kind)?;
+            let addend = effective_addend(r.kind, r.addend);
             // A piece of a section may move alone only if nothing reaches
             // beyond the object a relocation names.
             if let Some(d) = by_name.get(r.symbol) {
@@ -322,7 +423,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let segment_size = 72 + 80 * nsects;
     let sizeofcmds = segment_size + 24 + 24 + 80;
     let contents = 32 + sizeofcmds as u64;
-    let mut reloff = (contents + vmsize).next_multiple_of(8);
+    let mut reloff = (contents + filesize).next_multiple_of(8);
     let mut reloffs = vec![];
     for t in &tables {
         reloffs.push(if t.is_empty() { 0 } else { reloff as u32 });
@@ -339,15 +440,16 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     // LC_SEGMENT_64: the only segment of an object has no name and every right.
     u32s(&mut out, &[LC_SEGMENT_64, segment_size as u32]);
     out.extend_from_slice(&name16(""));
-    u64s(&mut out, &[0, vmsize, contents, vmsize]);
+    u64s(&mut out, &[0, vmsize, contents, filesize]);
     u32s(&mut out, &[7, 7, nsects as u32, 0]);
     for (k, &i) in kept.iter().enumerate() {
         let s = &sections[i];
         out.extend_from_slice(&name16(s.name));
         out.extend_from_slice(&name16(s.segment));
-        u64s(&mut out, &[s.addr, s.data.len() as u64]);
+        u64s(&mut out, &[s.addr, s.size()]);
         let nreloc = tables[k].len() as u32 / 8;
-        u32s(&mut out, &[(contents + s.addr) as u32, s.align.trailing_zeros(), reloffs[k], nreloc, s.flags, 0, 0, 0]);
+        let offset = if s.flags == S_ZEROFILL { 0 } else { (contents + s.addr) as u32 };
+        u32s(&mut out, &[offset, s.align.trailing_zeros(), reloffs[k], nreloc, s.flags, 0, 0, 0]);
     }
     // LC_BUILD_VERSION: for macOS, no SDK named, no tool listed.
     u32s(&mut out, &[LC_BUILD_VERSION, 24, PLATFORM_MACOS, MIN_MACOS, 0, 0]);
@@ -358,8 +460,10 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     debug_assert_eq!(out.len() as u64, contents);
     for &i in &kept {
         let s = &sections[i];
-        out.resize((contents + s.addr) as usize, 0);
-        out.extend_from_slice(&s.data);
+        if s.flags != S_ZEROFILL {
+            out.resize((contents + s.addr) as usize, 0);
+            out.extend_from_slice(&s.data);
+        }
     }
     out.resize(out.len().next_multiple_of(8), 0);
     for t in &tables {
@@ -550,7 +654,7 @@ mod tests {
     }
 
     fn data(name: &str, linkage: Linkage, writable: bool, bytes: &[u8], relocs: Vec<Reloc>) -> Data {
-        Data { name: name.into(), linkage, writable, align: 8, bytes: bytes.to_vec(), relocs }
+        Data { name: name.into(), linkage, writable, align: 8, bytes: bytes.to_vec(), zeros: 0, section: None, relocs }
     }
 
     fn reloc(offset: u32, kind: RelocKind, symbol: &str, addend: i64) -> CodeReloc {
@@ -593,8 +697,8 @@ mod tests {
         ];
         let entry = function("main", Linkage::Export, code, relocs);
         let table_relocs = vec![
-            Reloc { offset: 0, symbol: "counter".into(), addend: 0 },
-            Reloc { offset: 8, symbol: "environ".into(), addend: 4 },
+            Reloc { offset: 0, symbol: "counter".into(), addend: 0, form: ryvex_ir::RelocForm::Abs64 },
+            Reloc { offset: 8, symbol: "environ".into(), addend: 4, form: ryvex_ir::RelocForm::Abs64 },
         ];
         Object {
             arch: Arch::Aarch64,
@@ -752,7 +856,7 @@ mod tests {
             Linkage::Local,
             true,
             &[0; 8],
-            vec![Reloc { offset: 0, symbol: "counter".into(), addend: 8 }],
+            vec![Reloc { offset: 0, symbol: "counter".into(), addend: 8, form: ryvex_ir::RelocForm::Abs64 }],
         );
         let obj = Object {
             arch: Arch::X86_64,
@@ -809,7 +913,7 @@ mod tests {
                 Linkage::Export,
                 true,
                 &[0; 8],
-                vec![Reloc { offset: 0, symbol: "first".into(), addend }],
+                vec![Reloc { offset: 0, symbol: "first".into(), addend, form: ryvex_ir::RelocForm::Abs64 }],
             );
             let obj = Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![], data: vec![first, second] };
             read(&write_object(&obj).unwrap()).unwrap().flags
@@ -826,5 +930,107 @@ mod tests {
         let f = || function("twice", Linkage::Export, words(&[RET]), vec![]);
         let obj = Object { arch: Arch::Aarch64, os: Os::Macos, functions: vec![f(), f()], data: vec![] };
         assert!(write_object(&obj).unwrap_err().0.contains("twice"));
+    }
+
+    #[test]
+    fn zeros_named_sections_and_relative_addresses() {
+        let object = |name: &str, writable: bool, bytes: &[u8], zeros: u64, section: Option<&str>| Data {
+            zeros,
+            section: section.map(String::from),
+            ..data(name, Linkage::Local, writable, bytes, vec![])
+        };
+        let relative = |offset: u32, symbol: &str, addend: i64| Reloc {
+            offset,
+            symbol: symbol.into(),
+            addend,
+            form: ryvex_ir::RelocForm::Rel32,
+        };
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            let mut offsets = object("offsets", false, &[0; 12], 0, Some("__DATA,__relptr"));
+            offsets.relocs = vec![relative(4, "tail", 2), relative(8, "pool", 0)];
+            let data = vec![
+                Data { align: 16, ..object("pool", true, &[], 1 << 20, None) },
+                object("tail", true, &[1, 2, 3], 5, None),
+                object("first", false, &[7; 4], 0, Some("__DATA,__relptr")),
+                offsets,
+                object("more", true, &[], 3, None),
+            ];
+            let file = write_object(&Object { arch, os: Os::Macos, functions: vec![], data }).unwrap();
+            let info = read(&file).unwrap();
+            let names: Vec<(&str, &str)> =
+                info.sections.iter().map(|s| (s.segment.as_str(), s.name.as_str())).collect();
+            assert_eq!(
+                names,
+                [("__TEXT", "__text"), ("__DATA", "__data"), ("__DATA", "__relptr"), ("__DATA", "__bss")]
+            );
+            let [_, data, named, bss] = &info.sections[..] else { panic!() };
+            // The zeros after bytes are written out.
+            assert_eq!(info.contents(&file, data), [1, 2, 3, 0, 0, 0, 0, 0]);
+            // The zeros alone are the end of the segment, and not in the file.
+            assert_eq!((bss.flags, bss.offset, bss.align), (S_ZEROFILL, 0, 16));
+            assert_eq!(bss.size, (1 << 20) + 3);
+            assert_eq!(bss.addr % 16, 0);
+            assert!(bss.addr >= named.addr + named.size);
+            assert!(file.len() < 4096, "{} bytes", file.len());
+            let segment = &file[32..32 + 72];
+            let u64_at = |at: usize| u64::from_le_bytes(segment[at..at + 8].try_into().unwrap());
+            assert_eq!((u64_at(32), u64_at(48)), (bss.addr + bss.size, named.addr + named.size));
+            let sym = |name: &str| info.symbols.iter().find(|s| s.name == name).unwrap();
+            assert_eq!((sym("_pool").section, sym("_pool").value), (4, bss.addr));
+            assert_eq!((sym("_more").section, sym("_more").value), (4, bss.addr + (1 << 20)));
+            assert_eq!((sym("_offsets").section, sym("_offsets").value), (3, named.addr + 8));
+            // A relative address is the difference of two symbols: its target
+            // less the object that holds it; the field has the rest, the
+            // addend less where the field is in that object.
+            let (subtractor, unsigned) = match arch {
+                Arch::Aarch64 => (ARM64_RELOC_SUBTRACTOR, ARM64_RELOC_UNSIGNED),
+                _ => (X86_64_RELOC_SUBTRACTOR, X86_64_RELOC_UNSIGNED),
+            };
+            let relocs: Vec<(u32, u8, bool, u8, bool, &str)> = named
+                .relocs
+                .iter()
+                .map(|r| {
+                    (r.address, r.kind, r.pcrel, r.length, r.external, info.symbols[r.symbol as usize].name.as_str())
+                })
+                .collect();
+            assert_eq!(
+                relocs,
+                [
+                    (16, subtractor, false, 2, true, "_offsets"),
+                    (16, unsigned, false, 2, true, "_pool"),
+                    (12, subtractor, false, 2, true, "_offsets"),
+                    (12, unsigned, false, 2, true, "_tail"),
+                ]
+            );
+            let contents = info.contents(&file, named);
+            assert_eq!(contents[..8], [7, 7, 7, 7, 0, 0, 0, 0]);
+            assert_eq!(contents[12..16], (-2i32).to_le_bytes());
+            assert_eq!(contents[16..20], (-8i32).to_le_bytes());
+            assert_eq!(info.flags, MH_SUBSECTIONS_VIA_SYMBOLS);
+        }
+    }
+
+    #[test]
+    fn section_names_are_a_segment_and_a_section() {
+        let object = |section: &str, zeros: u64| Object {
+            arch: Arch::Aarch64,
+            os: Os::Macos,
+            functions: vec![],
+            data: vec![Data { zeros, section: Some(section.into()), ..data("x", Linkage::Local, true, &[1], vec![]) }],
+        };
+        for name in ["relative_pointers", "__DATA,", ",__mine", "__DATA,__a_name_too_long", "__DATA,__a,__b"] {
+            let e = write_object(&object(name, 0)).unwrap_err();
+            let expected = format!(
+                "@x: a section of a Mach-O object is named \"segment,section\" (16 bytes each at most), not \"{name}\""
+            );
+            assert_eq!(e.0, expected);
+        }
+        let info = read(&write_object(&object("__DATA,__sixteen_bytes_", 0)).unwrap()).unwrap();
+        assert_eq!(info.sections[1].name, "__sixteen_bytes_");
+        // Zeros in a section the object names are written out.
+        let info = read(&write_object(&object("__DATA,__mine", 15)).unwrap()).unwrap();
+        assert_eq!((info.sections[1].size, info.sections[1].flags), (16, 0));
+        let e = write_object(&object("__DATA,__mine", 1 << 40)).unwrap_err();
+        assert_eq!(e.0, "@x: 1099511627776 zero bytes after its 1 bytes do not fit in an object file");
     }
 }
