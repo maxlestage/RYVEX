@@ -621,6 +621,7 @@ mod tests {
         ];
         let obj = Object {
             arch: Arch::X86_64,
+            os: crate::Os::Linux,
             functions: vec![CompiledFunction {
                 name: "main".into(),
                 linkage: Linkage::Export,

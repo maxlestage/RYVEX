@@ -149,7 +149,7 @@ impl Backend for Rv64 {
 
     fn compile(&self, module: &Module) -> Result<Object> {
         let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::Riscv64, functions, data: module.data.clone() })
+        Ok(Object { arch: Arch::Riscv64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 }
 

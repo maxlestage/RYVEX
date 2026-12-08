@@ -125,7 +125,7 @@ impl Backend for X64 {
             .iter()
             .map(|f| compile_function_in(f, &|name| defined.contains(name)))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::X86_64, functions, data: module.data.clone() })
+        Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 }
 

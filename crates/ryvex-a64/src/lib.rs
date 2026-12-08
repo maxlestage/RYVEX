@@ -99,7 +99,7 @@ impl Backend for A64 {
 
     fn compile(&self, module: &Module) -> Result<Object> {
         let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::Aarch64, functions, data: module.data.clone() })
+        Ok(Object { arch: Arch::Aarch64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 }
 

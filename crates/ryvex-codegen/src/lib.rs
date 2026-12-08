@@ -46,6 +46,91 @@ impl Arch {
     }
 }
 
+/// The operating systems RYVEX generates code for: each has its object
+/// format, its calling conventions and its way of naming symbols.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Os {
+    /// ELF objects and executables, the System V conventions.
+    #[default]
+    Linux,
+    /// PE/COFF objects, the Windows conventions.
+    Windows,
+    /// Mach-O objects, the Darwin conventions.
+    Macos,
+}
+
+impl Os {
+    pub const ALL: [Os; 3] = [Os::Linux, Os::Windows, Os::Macos];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Os::Linux => "linux",
+            Os::Windows => "windows",
+            Os::Macos => "macos",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Option<Os> {
+        match s {
+            "linux" => Some(Os::Linux),
+            "windows" | "win32" | "win64" => Some(Os::Windows),
+            "macos" | "macosx" | "darwin" => Some(Os::Macos),
+            _ => None,
+        }
+    }
+
+    /// The operating system of the machine running this program.
+    pub fn host() -> Option<Os> {
+        Os::from_name(std::env::consts::OS)
+    }
+}
+
+/// What code is generated for: an instruction set on an operating system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Target {
+    pub arch: Arch,
+    pub os: Os,
+}
+
+impl Target {
+    pub const fn new(arch: Arch, os: Os) -> Target {
+        Target { arch, os }
+    }
+
+    /// `x86_64-linux`, `aarch64-macos`, `wasm32` (which has no operating
+    /// system)...
+    pub fn name(self) -> String {
+        if self.arch == Arch::Wasm32 {
+            self.arch.name().into()
+        } else {
+            format!("{}-{}", self.arch.name(), self.os.name())
+        }
+    }
+
+    /// Reads a target: an architecture alone (`aarch64`, on Linux), an
+    /// architecture and a system (`x86_64-windows`, `arm64-macos`), or a
+    /// triple as compilers write them (`x86_64-pc-windows-msvc`,
+    /// `arm64-apple-macosx14.0`, `riscv64gc-unknown-linux-gnu`).
+    pub fn parse(s: &str) -> Option<Target> {
+        let mut parts = s.split('-');
+        let arch = Arch::from_name(parts.next()?)?;
+        let mut os = None;
+        for part in parts {
+            // A version may follow the name of the system: macosx14.0.
+            let word = part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+            if let Some(found) = Os::from_name(word) {
+                os = Some(found);
+            }
+        }
+        Some(Target { arch, os: os.unwrap_or_default() })
+    }
+
+    /// The machine running this program.
+    pub fn host() -> Option<Target> {
+        Some(Target { arch: Arch::host()?, os: Os::host()? })
+    }
+}
+
 /// How the address of a symbol is written into code or data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RelocKind {
@@ -95,6 +180,8 @@ pub struct CompiledFunction {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     pub arch: Arch,
+    /// The system whose conventions the code follows.
+    pub os: Os,
     pub functions: Vec<CompiledFunction>,
     pub data: Vec<Data>,
 }
@@ -128,7 +215,26 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// A backend: compiles a whole module to machine code.
 pub trait Backend {
     fn arch(&self) -> Arch;
+    /// Compiles a module for Linux.
     fn compile(&self, module: &ryvex_ir::Module) -> Result<Object>;
+    /// Compiles a module for an operating system, with its calling
+    /// conventions. A backend that only knows Linux refuses the others.
+    fn compile_for(&self, module: &ryvex_ir::Module, os: Os) -> Result<Object> {
+        match os {
+            Os::Linux => self.compile(module),
+            _ => Err(Error(format!("{} code is not generated for {} yet", self.arch().name(), os.name()))),
+        }
+    }
+}
+
+/// Writes the relocatable object file of the object's system: ELF for Linux,
+/// PE/COFF for Windows, Mach-O for macOS.
+pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
+    match obj.os {
+        Os::Linux => elf::write_object(obj),
+        Os::Windows => Err(Error("PE/COFF objects are not written yet".into())),
+        Os::Macos => Err(Error("Mach-O objects are not written yet".into())),
+    }
 }
 
 /// Appends little-endian integers to code.
@@ -151,5 +257,24 @@ impl Emit for Vec<u8> {
     }
     fn u64(&mut self, x: u64) {
         self.extend_from_slice(&x.to_le_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_are_read_from_short_names_and_triples() {
+        let t = |s: &str| Target::parse(s).map(Target::name);
+        assert_eq!(t("aarch64").as_deref(), Some("aarch64-linux"));
+        assert_eq!(t("x86_64-windows").as_deref(), Some("x86_64-windows"));
+        assert_eq!(t("arm64-macos").as_deref(), Some("aarch64-macos"));
+        assert_eq!(t("x86_64-pc-windows-msvc").as_deref(), Some("x86_64-windows"));
+        assert_eq!(t("arm64-apple-macosx14.0").as_deref(), Some("aarch64-macos"));
+        assert_eq!(t("x86_64-apple-darwin").as_deref(), Some("x86_64-macos"));
+        assert_eq!(t("riscv64gc-unknown-linux-gnu").as_deref(), Some("riscv64-linux"));
+        assert_eq!(t("wasm32").as_deref(), Some("wasm32"));
+        assert_eq!(t("sparc-linux"), None);
     }
 }
