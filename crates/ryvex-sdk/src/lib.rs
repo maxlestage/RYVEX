@@ -1,0 +1,140 @@
+//! The RYVEX SDK: the stable entry point for programs built on RYVEX.
+//!
+//! The SDK gathers the crates of RYVEX behind a few modules, so that a program
+//! depends on one crate and on one set of names:
+//!
+//! - [`ir`]: the SSA intermediate representation, its [`Builder`](ir::Builder),
+//!   its text format ([`ir::parse`], [`ir::print`]), the verifier
+//!   ([`ir::verify`]) and the reference interpreter ([`ir::interp`]);
+//! - [`opt`]: the optimizer, its levels and its passes;
+//! - [`codegen`]: what the backends share (the architectures, objects, ELF);
+//! - [`backend`]: the x86-64, AArch64, RISC-V and WebAssembly backends;
+//! - [`jit`](mod@jit): compiling a module into the memory of the running process;
+//! - [`plugin`]: passes of your own, in the program or in a plugin library
+//!   loaded at run time.
+//!
+//! Above them, a small facade covers what most programs do: [`parse`] and
+//! [`verify`] a module, [`interpret`] it, compile it with a [`Compiler`], or
+//! run it in the JIT with [`jit()`]. Every function of the facade returns the
+//! one [`Error`] of the SDK.
+//!
+//! # Example
+//!
+//! A function built with the [`Builder`](ir::Builder), optimized, interpreted
+//! and compiled for AArch64:
+//!
+//! ```
+//! use ryvex_sdk::prelude::*;
+//!
+//! // export fn @main() -> i64: 6 * 7, through a function of one parameter.
+//! let mut times7 = Function::new("times7", vec![Type::I64], Some(Type::I64));
+//! let mut b = Builder::new(&mut times7);
+//! let x = b.params()[0];
+//! let seven = b.iconst(Type::I64, 7);
+//! let r = b.bin(BinOp::Mul, x, seven);
+//! b.ret(Some(r));
+//!
+//! let mut main = Function::new("main", vec![], Some(Type::I64));
+//! let mut b = Builder::new(&mut main);
+//! let six = b.iconst(Type::I64, 6);
+//! let r = b.call("times7", vec![six], Some(Type::I64));
+//! b.ret(Some(r));
+//!
+//! let module = Module { functions: vec![times7, main], data: vec![] };
+//! ryvex_sdk::verify(&module)?;
+//! assert_eq!(ryvex_sdk::interpret(&module, "main", &[])?.code, 42);
+//!
+//! let elf = Compiler::new().opt(Level::O2).target(Arch::Aarch64).compile(&module)?;
+//! assert_eq!(&elf[..4], b"\x7fELF");
+//! # Ok::<(), ryvex_sdk::Error>(())
+//! ```
+//!
+//! # Stability
+//!
+//! The names re-exported here are the ones RYVEX keeps stable within a minor
+//! version of the SDK ([`VERSION`]). The crates behind them may change more
+//! freely: depend on `ryvex-sdk`, not on them.
+
+mod compiler;
+mod error;
+pub mod plugin;
+
+pub use compiler::{Compiler, Output, interpret, jit, parse, verify};
+pub use error::{Error, Result};
+
+/// The version of the SDK.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The intermediate representation: types, instructions, functions, modules,
+/// and the tools on them.
+pub mod ir {
+    pub use ryvex_ir::{
+        BinOp, Block, BlockData, Builder, CastOp, Data, Error, FCond, Function, ICond, Inst, InstData, Linkage, Module,
+        Reloc, Result, SysOp, Term, Type, UnOp, Value,
+    };
+    pub use ryvex_ir::{analysis, builder, interp, parse, print, verify};
+}
+
+/// The optimizer: levels, the whole pipeline, and each pass alone.
+pub mod opt {
+    pub use ryvex_opt::{FUNCTION_PASSES, Level, Pass as FunctionPass, optimize, optimize_function};
+    pub use ryvex_opt::{compact, dce, fold, globaldce, gvn, inline, licm, mem2reg, sccp, simplify_cfg, unroll};
+}
+
+/// What the backends share: architectures, the object model, ELF files.
+pub mod codegen {
+    pub use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Error, Object, RelocKind, Result};
+    pub use ryvex_codegen::{elf, runtime};
+}
+
+/// The backends, one module per architecture.
+pub mod backend {
+    use ryvex_codegen::{Arch, Backend};
+
+    /// x86-64: System V calls, Linux executables.
+    pub mod x64 {
+        pub use ryvex_x64::{X64, compile_executable, compile_function};
+    }
+
+    /// AArch64: AAPCS64 calls, Linux executables.
+    pub mod a64 {
+        pub use ryvex_a64::{A64, compile_executable, compile_function};
+    }
+
+    /// RISC-V 64 (RV64GC): LP64D calls, Linux executables.
+    pub mod rv64 {
+        pub use ryvex_rv64::{Rv64, compile_executable, compile_function};
+    }
+
+    /// WebAssembly: `.wasm` modules.
+    pub mod wasm {
+        pub use ryvex_wasm::compile_module;
+    }
+
+    /// The backend that compiles a module into an [`Object`](ryvex_codegen::Object)
+    /// for `arch`; `None` for WebAssembly, which writes whole modules only
+    /// ([`wasm::compile_module`]).
+    pub fn for_arch(arch: Arch) -> Option<&'static dyn Backend> {
+        match arch {
+            Arch::X86_64 => Some(&ryvex_x64::X64),
+            Arch::Aarch64 => Some(&ryvex_a64::A64),
+            Arch::Riscv64 => Some(&ryvex_rv64::Rv64),
+            Arch::Wasm32 => None,
+        }
+    }
+}
+
+/// The just-in-time compiler: a module becomes x86-64 code in the memory of
+/// this process (x86-64 hosts).
+pub mod jit {
+    pub use ryvex_jit::{Error, Jit, JitBuilder};
+}
+
+/// What most programs use, in one `use ryvex_sdk::prelude::*`.
+pub mod prelude {
+    pub use crate::codegen::Arch;
+    pub use crate::ir::{BinOp, Block, Builder, CastOp, FCond, Function, ICond, Inst, Module, Term, Type, UnOp, Value};
+    pub use crate::opt::Level;
+    pub use crate::plugin::{FnPass, Pass, Plugin, Registry};
+    pub use crate::{Compiler, Error, Output};
+}

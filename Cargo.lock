@@ -25,6 +25,7 @@ dependencies = [
  "ryvex-jit",
  "ryvex-opt",
  "ryvex-rv64",
+ "ryvex-sdk",
  "ryvex-wasm",
  "ryvex-x64",
 ]
@@ -57,11 +58,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryvex-plugin-example"
+version = "0.6.0"
+dependencies = [
+ "ryvex-sdk",
+]
+
+[[package]]
 name = "ryvex-rv64"
 version = "0.6.0"
 dependencies = [
  "ryvex-codegen",
  "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-sdk"
+version = "0.6.0"
+dependencies = [
+ "ryvex-a64",
+ "ryvex-codegen",
+ "ryvex-ir",
+ "ryvex-jit",
+ "ryvex-opt",
+ "ryvex-rv64",
+ "ryvex-wasm",
+ "ryvex-x64",
 ]
 
 [[package]]

@@ -1,0 +1,23 @@
+[package]
+name = "ryvex-sdk"
+description = "The RYVEX SDK: one stable entry point to the IR, the optimizer, the backends and the JIT, and plugins of optimization passes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-opt = { path = "../ryvex-opt" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+ryvex-x64 = { path = "../ryvex-x64" }
+ryvex-a64 = { path = "../ryvex-a64" }
+ryvex-rv64 = { path = "../ryvex-rv64" }
+ryvex-wasm = { path = "../ryvex-wasm" }
+ryvex-jit = { path = "../ryvex-jit" }
+
+[lints]
+workspace = true

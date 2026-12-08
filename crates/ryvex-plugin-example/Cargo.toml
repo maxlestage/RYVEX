@@ -1,0 +1,25 @@
+[package]
+name = "ryvex-plugin-example"
+description = "An example plugin of RYVEX: strength reduction by powers of two, loaded at run time"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ryvex-sdk = { path = "../ryvex-sdk" }
+
+[features]
+# Passes that misbehave on purpose, for the tests of the plugin loader.
+test-passes = []
+# Reports another compiler in the descriptor, for the tests of the plugin loader.
+foreign-abi = []
+
+[lints]
+workspace = true
