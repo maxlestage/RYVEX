@@ -1,0 +1,422 @@
+//! x86-64 code for Windows: its calling convention, and the entry of an
+//! executable.
+//!
+//! The convention, as [`crate::lower`] and this module follow it:
+//!
+//! - the first four arguments are in rcx, rdx, r8, r9, or in xmm0 to xmm3
+//!   for floats; the register is chosen by the position of the argument (the
+//!   third argument is in r8 or xmm2, whatever the first two are);
+//! - the others are on the stack, 8 bytes each, above 32 bytes that every
+//!   call leaves to its callee, even with fewer than four arguments;
+//! - the result is in rax or xmm0; a result written through an address the
+//!   caller gives (`sret` in the IR) has that address as its first argument,
+//!   in rcx, and the function gives it back in rax;
+//! - a function with variable arguments reads them all as integers: calls to
+//!   functions of other modules, which may be such functions, and calls
+//!   through an address give each float held in a register in the integer
+//!   register of its position too;
+//! - rbx, rbp, rsi, rdi, r12 to r15 and xmm6 to xmm15 are kept by a call;
+//!   rax, rcx, rdx, r8 to r11 and xmm0 to xmm5 are not;
+//! - rsp is a multiple of 16 at every call;
+//! - a function whose frame reaches a page or more reads every page of it
+//!   before it takes it: the system gives a stack its memory only as the
+//!   page right below the used ones is touched. The loop is in the function
+//!   itself (see [`Asm::probe_stack`]): no `__chkstk` is called, so the code
+//!   needs no library.
+//!
+//! Functions with several results give the second one in rdx or xmm1, as on
+//! Linux: Windows has no such functions, and both registers are free there.
+//!
+//! The frame is the one of the Linux code: rbp is the frame pointer, the
+//! registers the function must keep are saved below it (the XMM ones whole,
+//! with `movaps`), then come the slots, the values in memory and, at rsp, the
+//! arguments of the calls.
+//!
+//! Windows walks the stack with tables, not with rbp: for exceptions, for
+//! `longjmp`, for debuggers. Each function comes with its unwinding
+//! information ([`Unwind`]): what its first instructions push, take and
+//! save. For that, rsp only moves in those first instructions, once for the
+//! whole frame, and a function ends the way Windows recognizes: `add rsp`,
+//! `pop rbp`, `ret`. The information travels with the object as a read-only
+//! data object named after the function (see
+//! [`ryvex_codegen::coff::UNWIND_PREFIX`]), which the writers of PE/COFF
+//! files turn into `.xdata` and `.pdata`.
+//!
+//! The same code can be written in an ELF object
+//! (`ryvex_codegen::elf::write_object`, which does not look at the system of
+//! an object): that is how its tests run it on Linux, against C functions
+//! compiled with `ms_abi`.
+
+use crate::inst::*;
+use crate::lower::{self, Conv};
+use ryvex_codegen::prepare::Prepared;
+use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::{Arch, CodeReloc, CompiledFunction, Error, Object, Os, RelocKind, Result, coff, windows};
+use ryvex_ir::{Data, Function, Linkage, Module};
+
+/// What the allocator may use: the registers a call overwrites first, then
+/// those it keeps, which the function saves when it writes them. r10 and r11,
+/// xmm4 and xmm5, which a call overwrites, are kept for values in memory.
+struct Regs;
+
+const INT_REGS: [u8; 12] = [RAX, RCX, RDX, R8, R9, RBX, RSI, RDI, R12, R13, R14, R15];
+const FLOAT_REGS: [u8; 14] = [16, 17, 18, 19, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
+
+impl RegInfo for Regs {
+    type Inst = Inst;
+
+    fn allocatable(&self, class: Class) -> &[u8] {
+        match class {
+            Class::Int => &INT_REGS,
+            Class::Float => &FLOAT_REGS,
+        }
+    }
+
+    fn scratch(&self, class: Class) -> [u8; 2] {
+        match class {
+            Class::Int => [R10, R11],
+            Class::Float => [20, 21],
+        }
+    }
+
+    fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        Inst::StoreFrame { float: class == Class::Float, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+
+    fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        Inst::LoadFrame { float: class == Class::Float, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+}
+
+/// The size of a frame from which the stack is taken page by page: the
+/// system only promises one page below the last one touched, and a call
+/// writes its return address 8 bytes below the frame.
+pub const PROBED_FRAME: u32 = 4096;
+
+/// What the first instructions of a function do to the stack, for who walks
+/// it: `UNWIND_INFO`, version 1, without a frame register (rsp does not move
+/// after those instructions) and without a handler.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unwind {
+    /// The length of the first instructions.
+    prolog: u8,
+    /// The 16-bit codes, in the order of the instructions.
+    codes: Vec<Vec<u16>>,
+}
+
+const UWOP_PUSH_NONVOL: u16 = 0;
+const UWOP_ALLOC_LARGE: u16 = 1;
+const UWOP_ALLOC_SMALL: u16 = 2;
+const UWOP_SAVE_NONVOL: u16 = 4;
+const UWOP_SAVE_NONVOL_FAR: u16 = 5;
+const UWOP_SAVE_XMM128: u16 = 8;
+const UWOP_SAVE_XMM128_FAR: u16 = 9;
+
+impl Unwind {
+    /// A code: where its instruction ends, the operation, and 4 bits of it.
+    fn code(&mut self, end: usize, op: u16, info: u16, more: &[u16]) {
+        self.prolog = u8::try_from(end).expect("a short prologue");
+        let mut code = vec![end as u16 | (op << 8) | (info << 12)];
+        code.extend_from_slice(more);
+        self.codes.push(code);
+    }
+
+    /// `push` of a register the function must keep.
+    pub fn push(&mut self, end: usize, reg: u8) {
+        self.code(end, UWOP_PUSH_NONVOL, reg as u16, &[]);
+    }
+
+    /// `sub rsp, size`.
+    pub fn alloc(&mut self, end: usize, size: u32) {
+        match size {
+            8..=128 => self.code(end, UWOP_ALLOC_SMALL, (size as u16 - 8) / 8, &[]),
+            ..=0x7_fff8 => self.code(end, UWOP_ALLOC_LARGE, 0, &[(size / 8) as u16]),
+            _ => self.code(end, UWOP_ALLOC_LARGE, 1, &[size as u16, (size >> 16) as u16]),
+        }
+    }
+
+    /// A register saved in the frame, `at` bytes above rsp: a general
+    /// register, or a whole XMM one at a multiple of 16.
+    pub fn save(&mut self, end: usize, reg: u8, at: u32) {
+        let (op, far, n, scale) = if reg >= XMM0 {
+            (UWOP_SAVE_XMM128, UWOP_SAVE_XMM128_FAR, reg - XMM0, 16)
+        } else {
+            (UWOP_SAVE_NONVOL, UWOP_SAVE_NONVOL_FAR, reg, 8)
+        };
+        debug_assert_eq!(at % scale, 0);
+        match u16::try_from(at / scale) {
+            Ok(scaled) => self.code(end, op, n as u16, &[scaled]),
+            Err(_) => self.code(end, far, n as u16, &[at as u16, (at >> 16) as u16]),
+        }
+    }
+
+    /// The bytes of the `UNWIND_INFO`: the codes of the last instruction
+    /// first, in an even number of 16-bit words.
+    pub fn bytes(&self) -> Vec<u8> {
+        let words: Vec<u16> = self.codes.iter().rev().flatten().copied().collect();
+        let count = u8::try_from(words.len()).expect("a short prologue");
+        let mut out = vec![1, self.prolog, count, 0];
+        for w in &words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        if words.len() % 2 == 1 {
+            out.extend_from_slice(&[0, 0]);
+        }
+        out
+    }
+
+    /// The data object that carries the information of a function in an
+    /// object.
+    pub fn data(&self, function: &str) -> Data {
+        Data {
+            name: format!("{}{function}", coff::UNWIND_PREFIX),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 4,
+            bytes: self.bytes(),
+            relocs: vec![],
+        }
+    }
+}
+
+/// Compiles one function of a module that defines the symbols for which
+/// `defined` is true, with the Windows calling convention.
+pub fn compile_function(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
+    Ok(compile_function_unwind(f, defined)?.0)
+}
+
+/// Compiles one function as [`compile_function`] does, and tells what its
+/// first instructions do to the stack.
+pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+    let prepared = Prepared::new(f);
+    let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
+    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    // The frame, below rbp: saved registers, slots, spills; at the bottom,
+    // the arguments of the calls, and the 32 bytes each call leaves its callee.
+    let saved: Vec<u8> = WIN64_CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    let mut frame = Frame { slot_offsets: vec![], spill_base: 0, saved, size: 0 };
+    let mut off = -(frame.saved_size() as i64);
+    for &(size, align) in &lowered.slots {
+        off -= size as i64;
+        off &= !(align.clamp(1, 16) as i64 - 1);
+        frame.slot_offsets.push(off as i32);
+    }
+    off &= !7;
+    frame.spill_base = off as i32;
+    off -= 8 * alloc.spill_slots as i64;
+    let size = (-off + lowered.outgoing as i64 + 15) & !15;
+    // Every place of the frame is at a 32-bit distance of rbp.
+    frame.size = i32::try_from(size).map_err(|_| Error(format!("@{}: a frame of more than 2 GiB", f.name)))? as u32;
+
+    let mut asm = Asm::new(lowered.code.blocks.len());
+    asm.windows = true;
+    let mut unwind = Unwind::default();
+    // Prologue: push rbp; mov rbp, rsp; take the frame; save registers.
+    asm.code.push(0x55);
+    unwind.push(asm.code.len(), RBP);
+    asm.code.extend_from_slice(&[0x48, 0x89, 0xe5]);
+    if frame.size >= PROBED_FRAME {
+        asm.probe_stack(frame.size);
+    } else if frame.size > 0 {
+        let rsp = regalloc::Reg::phys(RSP);
+        asm.emit(&Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: rsp, imm: frame.size as i32 }, &frame, None);
+    }
+    if frame.size > 0 {
+        unwind.alloc(asm.code.len(), frame.size);
+    }
+    for n in 0..frame.saved.len() {
+        asm.saved_reg(false, &frame, n);
+        // rbp is where rsp was before the frame was taken.
+        unwind.save(asm.code.len(), frame.saved[n], (frame.size as i32 + frame.saved_offset(n)) as u32);
+    }
+    for (bi, block) in lowered.code.blocks.iter().enumerate() {
+        asm.block_at[bi] = asm.code.len();
+        let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+        for inst in &block.insts {
+            asm.emit(inst, &frame, next);
+        }
+    }
+    asm.finish();
+    let compiled =
+        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    Ok((compiled, unwind))
+}
+
+/// Compiles a module for Windows: its requests to the system become calls to
+/// `kernel32.dll` (see [`windows`]), and every function follows the Windows
+/// calling convention.
+pub fn compile(module: &Module) -> Result<Object> {
+    let mut module = module.clone();
+    windows::lower_sys(&mut module);
+    let defined = crate::defined_symbols(&module);
+    let mut functions = vec![];
+    let mut data = module.data.clone();
+    for f in &module.functions {
+        let (compiled, unwind) = compile_function_unwind(f, &|name| defined.contains(name))?;
+        data.push(unwind.data(&f.name));
+        functions.push(compiled);
+    }
+    Ok(Object { arch: Arch::X86_64, os: Os::Windows, functions, data })
+}
+
+/// The name of the entry of an executable.
+pub const START: &str = "__ryvex_start";
+
+/// The entry of an executable: calls `main(0, null)`, then leaves the
+/// process with what it returned (`ExitProcess`, which also ends the other
+/// threads the system may have started). The system calls the entry as a
+/// function: rsp is 8 below a multiple of 16.
+pub fn start(main_returns: bool) -> CompiledFunction {
+    let mut code = vec![
+        0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+        0x31, 0xc9, // xor ecx, ecx
+        0x31, 0xd2, // xor edx, edx
+        0xe8, 0, 0, 0, 0, // call main
+    ];
+    let main_at = code.len() as u32 - 4;
+    if main_returns {
+        code.extend_from_slice(&[0x89, 0xc1]); // mov ecx, eax
+    } else {
+        code.extend_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+    }
+    code.extend_from_slice(&[0xe8, 0, 0, 0, 0, 0xcc]); // call ExitProcess; int3
+    let exit_at = code.len() as u32 - 5;
+    let call =
+        |offset: u32, symbol: &str| CodeReloc { offset, kind: RelocKind::Call32, symbol: symbol.into(), addend: -4 };
+    CompiledFunction {
+        name: START.into(),
+        linkage: Linkage::Export,
+        code,
+        relocs: vec![call(main_at, "main"), call(exit_at, windows::EXIT_PROCESS)],
+        align: 16,
+    }
+}
+
+/// What the entry does to the stack: it takes 40 bytes.
+pub fn start_unwind() -> Unwind {
+    let mut unwind = Unwind::default();
+    unwind.alloc(4, 40);
+    unwind
+}
+
+/// Compiles a module that defines `main` for a Windows executable: the
+/// module with the runtime it needs and the entry [`START`], which a linker
+/// (see [`ryvex_codegen::pe`]) turns into a program.
+pub fn compile_program(module: &Module) -> Result<Object> {
+    let mut module = module.clone();
+    ryvex_codegen::runtime::link_into(&mut module)?;
+    let main = module.function("main").ok_or_else(|| Error("no main function".into()))?;
+    let returns = main.ret.is_some();
+    let mut obj = compile(&module)?;
+    obj.functions.insert(0, start(returns));
+    obj.data.push(start_unwind().data(START));
+    Ok(obj)
+}
+
+/// Compiles a module that defines `main` into a Windows executable (PE32+),
+/// linked here: it only needs `kernel32.dll`.
+pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
+    ryvex_codegen::pe::link_executable(&[compile_program(module)?], START)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryvex_ir::parse;
+
+    fn words(u: &Unwind) -> Vec<u16> {
+        u.bytes()[4..].chunks(2).map(|w| u16::from_le_bytes([w[0], w[1]])).collect()
+    }
+
+    #[test]
+    fn unwinding_codes() {
+        // The entry: `sub rsp, 40`, 4 bytes long.
+        assert_eq!(start_unwind().bytes(), [1, 4, 1, 0, 4, 0x42, 0, 0]);
+        // Frames of every size: 8 to 128 bytes in the code itself, up to
+        // 512 KiB less 8 in one more word, as a number of 8 bytes, the others
+        // in two words.
+        let alloc = |size: u32| {
+            let mut u = Unwind::default();
+            u.alloc(7, size);
+            words(&u)
+        };
+        assert_eq!(alloc(16), [0x1207, 0]);
+        assert_eq!(alloc(128), [0xf207, 0]);
+        assert_eq!(alloc(144), [0x0107, 18]);
+        assert_eq!(alloc(0x7_fff0), [0x0107, 0xfffe]);
+        assert_eq!(alloc(0x8_0000), [0x1107, 0, 8, 0]);
+        assert_eq!(alloc(0x7fff_fff0), [0x1107, 0xfff0, 0x7fff, 0]);
+        // Saved registers: near, as a number of 8 or 16 bytes; far, in bytes.
+        let mut u = Unwind::default();
+        u.push(1, RBP);
+        u.alloc(11, 0x9_0000);
+        u.save(15, RBX, 0x8_fff8);
+        u.save(19, R12, 0x7_fff8);
+        u.save(24, 22, 0x10_0000);
+        u.save(29, 31, 0xf_fff0);
+        let bytes = u.bytes();
+        assert_eq!(bytes[..4], [1, 29, 14, 0], "version 1, 29 bytes of prologue, 14 words");
+        // The last instruction first.
+        let expected = [
+            [0xf81d, 0xffff].as_slice(), // xmm15, 16 * 0xffff above rsp
+            &[0x6918, 0, 0x10],          // xmm6, far
+            &[0xc413, 0xffff],           // r12, 8 * 0xffff above rsp
+            &[0x350f, 0xfff8, 8],        // rbx, far
+            &[0x110b, 0, 9],             // the frame
+            &[0x5001],                   // push rbp
+        ]
+        .concat();
+        assert_eq!(words(&u), expected);
+        let data = u.data("f");
+        assert_eq!(
+            (data.name.as_str(), data.linkage, data.writable, data.align),
+            (".xdata$f", Linkage::Local, false, 4)
+        );
+    }
+
+    fn compiled(text: &str) -> (CompiledFunction, Unwind) {
+        let f = parse::function(text).unwrap();
+        compile_function_unwind(&f, &|_| false).unwrap()
+    }
+
+    /// A function with a slot of `size` bytes that calls another one.
+    fn with_slot(size: u32) -> (CompiledFunction, Unwind) {
+        compiled(&format!(
+            "fn @f(i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:ptr = slot {size}, 16\n  store v0, v1\n  \
+             v2:i64 = call @g(v1)\n  ret v2\n}}\n"
+        ))
+    }
+
+    #[test]
+    fn frames_and_what_is_told_of_them() {
+        // No frame: `push rbp; mov rbp, rsp` ... `pop rbp; ret`.
+        let (f, u) = compiled("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  ret v0\n}\n");
+        assert_eq!(f.code[..4], [0x55, 0x48, 0x89, 0xe5]);
+        assert_eq!(f.code[f.code.len() - 2..], [0x5d, 0xc3]);
+        assert_eq!(u.bytes(), [1, 1, 1, 0, 1, 0x50, 0, 0]);
+        // A call: the 32 bytes of the callee, and the slot. `sub rsp, 48`
+        // ... `add rsp, 48; pop rbp; ret`.
+        let (f, u) = with_slot(16);
+        assert_eq!(f.code[4..8], [0x48, 0x83, 0xec, 48]);
+        assert_eq!(f.code[f.code.len() - 6..], [0x48, 0x83, 0xc4, 48, 0x5d, 0xc3]);
+        assert_eq!(u.bytes(), [1, 8, 2, 0, 8, 0x52, 1, 0x50]);
+        // The largest frame taken at once is 16 bytes short of a page; a
+        // page or more is read first, with rsp where it was.
+        let probe = [0x49, 0x81, 0xeb, 0x00, 0x10, 0x00, 0x00, 0x41, 0x85, 0x03];
+        let probes = |f: &CompiledFunction| f.code.windows(probe.len()).any(|w| w == probe);
+        let (f, u) = with_slot(PROBED_FRAME - 48);
+        assert_eq!(f.code[4..11], [0x48, 0x81, 0xec, 0xf0, 0x0f, 0, 0]);
+        assert!(!probes(&f));
+        assert_eq!(words(&u), [0x010b, 0xff0 / 8, 0x5001, 0]);
+        let (f, u) = with_slot(PROBED_FRAME - 32);
+        assert!(probes(&f));
+        // rsp moves once, after the pages are read: the last instruction of
+        // the prologue.
+        let sub = [0x48, 0x81, 0xec, 0x00, 0x10, 0, 0];
+        let prolog = u.bytes()[1] as usize;
+        assert_eq!(f.code[prolog - sub.len()..prolog], sub);
+        assert_eq!(f.code[..prolog].windows(3).filter(|w| *w == [0x48, 0x81, 0xec]).count(), 1);
+        assert_eq!(words(&u), [0x0100 | prolog as u16, 0x1000 / 8, 0x5001, 0]);
+        assert_eq!(f.code[f.code.len() - 9..], [0x48, 0x81, 0xc4, 0x00, 0x10, 0, 0, 0x5d, 0xc3]);
+    }
+}

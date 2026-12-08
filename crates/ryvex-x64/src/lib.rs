@@ -5,11 +5,12 @@
 pub mod darwin;
 pub mod inst;
 pub mod lower;
+pub mod win64;
 
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
+use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Os, Result};
 use ryvex_ir::{Function, Linkage, Module};
 use std::collections::HashSet;
 
@@ -141,13 +142,11 @@ impl Backend for X64 {
         Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 
-    fn compile_for(&self, module: &Module, os: ryvex_codegen::Os) -> Result<Object> {
+    fn compile_for(&self, module: &Module, os: Os) -> Result<Object> {
         match os {
-            ryvex_codegen::Os::Linux => self.compile(module),
-            ryvex_codegen::Os::Macos => darwin::compile(module),
-            ryvex_codegen::Os::Windows => {
-                Err(ryvex_codegen::Error("x86_64 code is not generated for windows yet".into()))
-            }
+            Os::Linux => self.compile(module),
+            Os::Windows => win64::compile(module),
+            Os::Macos => darwin::compile(module),
         }
     }
 }

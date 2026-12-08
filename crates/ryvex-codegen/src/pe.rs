@@ -1,0 +1,663 @@
+//! Windows executables (PE32+ images), linked by RYVEX itself, without any
+//! other tool.
+//!
+//! The image has up to six sections: `.text` (the functions, then one jump
+//! per imported function), `.rdata` (read-only data, and how to unwind each
+//! function that says it), `.data` (writable data), `.idata` (what the
+//! loader reads to bind the image to its libraries, and the addresses it
+//! writes), `.pdata` (the table of the functions that can be unwound, in the
+//! order of their addresses: the system searches it when an exception
+//! crosses them or a debugger walks the stack) and `.reloc` (where the image
+//! holds absolute addresses, for the loader to move it: the image may be
+//! loaded anywhere).
+//!
+//! A symbol no object defines must be a function of one of the libraries
+//! given to the linker: a call to `name` goes through a jump to the address
+//! the loader writes for it, which `__imp_name` names. Nothing else of a
+//! library is linked: no variables, no C library start-up. The entry is
+//! called by the system as a function without arguments; the code of
+//! `ryvex-x64` for it calls `main` and `ExitProcess`.
+//!
+//! The image carries no debug information, no resources and no signature.
+
+use crate::{Arch, Emit, Error, Object, RelocKind, Result, coff, elf, windows};
+use ryvex_ir::Linkage;
+use std::collections::HashMap;
+
+/// A library an executable may take functions from.
+#[derive(Clone, Copy, Debug)]
+pub struct Dll<'a> {
+    /// The name of its file: `kernel32.dll`.
+    pub name: &'a str,
+    pub functions: &'a [&'a str],
+}
+
+/// The address the image asks for; the system usually picks another one.
+pub const IMAGE_BASE: u64 = 0x1_4000_0000;
+/// The alignment of sections in memory: a page.
+const SECTION_ALIGN: u32 = 0x1000;
+/// The alignment of sections in the file.
+const FILE_ALIGN: u32 = 0x200;
+
+const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x2;
+const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x20;
+const IMAGE_SUBSYSTEM_WINDOWS_CUI: u16 = 3;
+/// The image may be moved, anywhere in 64 bits of addresses; its data is not
+/// executable; it knows of terminal servers.
+const DLL_CHARACTERISTICS: u16 = 0x20 | 0x40 | 0x100 | 0x8000;
+/// The addresses kept for the stack of the first thread: 8 MiB, what a
+/// program has on Linux (linkers for Windows keep 1 MiB unless told).
+const STACK_RESERVE: u64 = 8 << 20;
+/// A base relocation of a 64-bit address.
+const IMAGE_REL_BASED_DIR64: u16 = 10;
+
+/// The program MS-DOS would run: it prints that it is for Windows.
+const DOS_STUB: &[u8] = b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21\
+This program cannot be run in DOS mode.\r\r\n$\0\0\0\0\0\0\0";
+
+struct Section {
+    name: &'static str,
+    flags: u32,
+    rva: u32,
+    data: Vec<u8>,
+}
+
+/// Links objects into an executable that starts at `entry` and may call the
+/// functions of `kernel32.dll` the requests to the system become (see
+/// [`windows`]).
+pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
+    let kernel32 = Dll { name: windows::KERNEL32, functions: &windows::KERNEL32_FUNCTIONS };
+    link_executable_with(objs, entry, &[kernel32])
+}
+
+/// Links objects into an executable that starts at `entry`; the symbols they
+/// do not define are functions of `dlls`.
+pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
+    let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
+    if arch != Arch::X86_64 {
+        return Err(Error(format!("Windows executables are not linked for {} yet", arch.name())));
+    }
+    if objs.iter().any(|o| o.arch != arch) {
+        return Err(Error("objects of different architectures".into()));
+    }
+    // What the objects define, by place: (object, index, offset in its section).
+    let mut text = vec![];
+    let mut code_spans = vec![];
+    // Addresses relative to the start of their section, with the section:
+    // 0 `.text`, 1 `.rdata`, 2 `.data`, 3 `.idata`, 4 `.pdata`.
+    let mut place: HashMap<String, (usize, u32)> = HashMap::new();
+    let mut define = |name: &str, linkage: Linkage, oi: usize, at: (usize, u32)| -> Result<()> {
+        if (linkage == Linkage::Export || oi == 0)
+            && place.insert(name.to_string(), at).is_some()
+            && linkage == Linkage::Export
+        {
+            return Err(Error(format!("{name} is defined twice")));
+        }
+        place.insert(format!("{oi}:{name}"), at);
+        Ok(())
+    };
+    for (oi, o) in objs.iter().enumerate() {
+        for (fi, f) in o.functions.iter().enumerate() {
+            text.resize(text.len().next_multiple_of(f.align.max(1) as usize), 0xcc);
+            define(&f.name, f.linkage, oi, (0, text.len() as u32))?;
+            code_spans.push((oi, fi, text.len()));
+            text.extend_from_slice(&f.code);
+        }
+    }
+    let mut rdata = vec![];
+    let mut data = vec![];
+    let mut data_spans = vec![];
+    // The functions that say how they are unwound: (object, function, where
+    // it says so in `.rdata`).
+    let mut unwind_spans = vec![];
+    for (oi, o) in objs.iter().enumerate() {
+        for (di, d) in o.data.iter().enumerate() {
+            let (section, bytes) = if d.writable { (2, &mut data) } else { (1, &mut rdata) };
+            bytes.resize(bytes.len().next_multiple_of(d.align.max(1) as usize), 0);
+            if let Some(function) = coff::unwind_of(d) {
+                let f = o.functions.iter().find(|f| f.name == function);
+                let f =
+                    f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))?;
+                unwind_spans.push((oi, f, bytes.len() as u32));
+            }
+            define(&d.name, d.linkage, oi, (section, bytes.len() as u32))?;
+            data_spans.push((oi, di, section, bytes.len()));
+            bytes.extend_from_slice(&d.bytes);
+        }
+    }
+    // The symbols nobody defines: functions of the libraries. `name` is a
+    // jump through the address the loader writes; `__imp_name` that address.
+    let mut imports: Vec<Vec<&str>> = vec![vec![]; dlls.len()];
+    for (oi, o) in objs.iter().enumerate() {
+        let code = o.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.as_str());
+        let data = o.data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
+        for symbol in code.chain(data) {
+            if place.contains_key(&format!("{oi}:{symbol}")) || place.contains_key(symbol) {
+                continue;
+            }
+            let function = symbol.strip_prefix("__imp_").unwrap_or(symbol);
+            let dll = dlls
+                .iter()
+                .position(|d| d.functions.contains(&function))
+                .ok_or_else(|| Error(format!("undefined symbol: {symbol}")))?;
+            if !imports[dll].contains(&function) {
+                imports[dll].push(function);
+            }
+        }
+    }
+    let used: Vec<(&Dll, &Vec<&str>)> = dlls.iter().zip(&imports).filter(|(_, f)| !f.is_empty()).collect();
+    // `.idata`: the directory of the libraries; for each, the names of its
+    // functions (twice: the loader overwrites the second table with their
+    // addresses); then the names themselves.
+    let mut idata = vec![];
+    let mut iat = (0u32, 0u32);
+    let mut thunks = vec![];
+    if !used.is_empty() {
+        let count: usize = used.iter().map(|(_, f)| f.len() + 1).sum();
+        let directory = 20 * (used.len() + 1);
+        let (lookup_at, address_at) = (directory, directory + 8 * count);
+        iat = (address_at as u32, 8 * count as u32);
+        idata.resize(address_at + 8 * count, 0);
+        let mut slot = 0;
+        for (i, (dll, functions)) in used.iter().enumerate() {
+            let first = slot;
+            for &f in functions.iter() {
+                // The name of a function, after a hint the loader may ignore.
+                let name_at = idata.len() as u64;
+                idata.extend_from_slice(&[0, 0]);
+                idata.extend_from_slice(f.as_bytes());
+                idata.push(0);
+                idata.resize(idata.len().next_multiple_of(2), 0);
+                for table in [lookup_at, address_at] {
+                    // An address relative to the section, for now.
+                    idata[table + 8 * slot..table + 8 * slot + 8].copy_from_slice(&name_at.to_le_bytes());
+                }
+                place.insert(format!("__imp_{f}"), (3, (address_at + 8 * slot) as u32));
+                thunks.push((f, (address_at + 8 * slot) as u32));
+                slot += 1;
+            }
+            slot += 1; // the null entry that ends the tables of the library
+            let name_at = idata.len() as u32;
+            idata.extend_from_slice(dll.name.as_bytes());
+            idata.push(0);
+            idata.resize(idata.len().next_multiple_of(2), 0);
+            let mut entry = vec![];
+            entry.u32((lookup_at + 8 * first) as u32);
+            entry.u32(0);
+            entry.u32(0);
+            entry.u32(name_at);
+            entry.u32((address_at + 8 * first) as u32);
+            idata[20 * i..20 * i + 20].copy_from_slice(&entry);
+        }
+    }
+    // One jump per imported function, after the code: `jmp [rip + address]`.
+    let mut thunk_spans = vec![];
+    for &(f, slot) in &thunks {
+        text.resize(text.len().next_multiple_of(8), 0xcc);
+        place.insert(f.to_string(), (0, text.len() as u32));
+        thunk_spans.push((text.len(), slot));
+        text.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+    }
+    // The sections that are not empty, each on its own pages.
+    let read = coff::IMAGE_SCN_MEM_READ;
+    let initialized = coff::IMAGE_SCN_CNT_INITIALIZED_DATA;
+    let candidates = [
+        (".text", coff::IMAGE_SCN_CNT_CODE | coff::IMAGE_SCN_MEM_EXECUTE | read, text),
+        (".rdata", initialized | read, rdata),
+        (".data", initialized | read | coff::IMAGE_SCN_MEM_WRITE, data),
+        (".idata", initialized | read | coff::IMAGE_SCN_MEM_WRITE, idata),
+        // Filled once the functions have their addresses.
+        (".pdata", initialized | read, vec![0; 12 * unwind_spans.len()]),
+    ];
+    let mut section_rva = [0u32; 5];
+    // Where each one is among the sections of the image.
+    let mut section_index = [usize::MAX; 5];
+    let mut sections = vec![];
+    let mut rva = SECTION_ALIGN;
+    for (i, (name, flags, bytes)) in candidates.into_iter().enumerate() {
+        if bytes.is_empty() {
+            continue;
+        }
+        section_rva[i] = rva;
+        section_index[i] = sections.len();
+        let size = u32::try_from(bytes.len()).map_err(|_| Error(format!("{name} is larger than 4 GiB")))?;
+        sections.push(Section { name, flags, rva, data: bytes });
+        rva = rva
+            .checked_add(size.next_multiple_of(SECTION_ALIGN))
+            .ok_or_else(|| Error("the image is larger than 4 GiB".into()))?;
+    }
+    let rva_of = |oi: usize, name: &str| -> Result<u32> {
+        let &(section, at) = place
+            .get(&format!("{oi}:{name}"))
+            .or_else(|| place.get(name))
+            .ok_or_else(|| Error(format!("undefined symbol: {name}")))?;
+        Ok(section_rva[section] + at)
+    };
+    // The import tables hold addresses relative to the image.
+    if !used.is_empty() {
+        let base = section_rva[3];
+        let bytes = &mut sections[section_index[3]].data;
+        let add = |bytes: &mut [u8], at: usize, wide: bool| {
+            let width = if wide { 8 } else { 4 };
+            let mut value = [0u8; 8];
+            value[..width].copy_from_slice(&bytes[at..at + width]);
+            let moved = u64::from_le_bytes(value) + base as u64;
+            bytes[at..at + width].copy_from_slice(&moved.to_le_bytes()[..width]);
+        };
+        let mut slot = 0;
+        for (i, (_, functions)) in used.iter().enumerate() {
+            for field in [0, 12, 16] {
+                add(bytes, 20 * i + field, false);
+            }
+            for _ in functions.iter() {
+                add(bytes, iat.0 as usize - iat.1 as usize + 8 * slot, true);
+                add(bytes, iat.0 as usize + 8 * slot, true);
+                slot += 1;
+            }
+            slot += 1;
+        }
+        iat.0 += base;
+    }
+    // Relocations. The absolute addresses are noted for the loader.
+    let mut based = vec![];
+    for &(at, slot) in &thunk_spans {
+        let target = (section_rva[3] + slot) as i64;
+        let rel = target - (section_rva[0] as i64 + at as i64 + 6);
+        sections[section_index[0]].data[at + 2..at + 6].copy_from_slice(&(rel as i32).to_le_bytes());
+    }
+    for &(oi, fi, at) in &code_spans {
+        let f = &objs[oi].functions[fi];
+        let s = section_index[0];
+        for r in &f.relocs {
+            let field = at + r.offset as usize;
+            let place = IMAGE_BASE + section_rva[0] as u64 + field as u64;
+            let target = (IMAGE_BASE + rva_of(oi, &r.symbol)? as u64).wrapping_add(r.addend as u64);
+            elf::apply(r.kind, &mut sections[s].data, field, place, target)?;
+            if r.kind == RelocKind::Abs64 {
+                based.push(section_rva[0] + field as u32);
+            }
+        }
+    }
+    for &(oi, di, section, at) in &data_spans {
+        let d = &objs[oi].data[di];
+        let s = section_index[section];
+        for r in &d.relocs {
+            let field = at + r.offset as usize;
+            let target = (IMAGE_BASE + rva_of(oi, &r.symbol)? as u64).wrapping_add(r.addend as u64);
+            sections[s].data[field..field + 8].copy_from_slice(&target.to_le_bytes());
+            based.push(section_rva[section] + field as u32);
+        }
+    }
+    let entry_rva = rva_of(0, entry)?;
+    // `.pdata`: where each function starts and ends and where its unwinding
+    // information is, relative to the image, in the order of the addresses.
+    let mut exception_dir = (0, 0);
+    if !unwind_spans.is_empty() {
+        let mut entries = vec![];
+        for &(oi, f, info) in &unwind_spans {
+            let begin = rva_of(oi, &f.name)?;
+            entries.push([begin, begin + f.code.len() as u32, section_rva[1] + info]);
+        }
+        entries.sort();
+        let table = &mut sections[section_index[4]].data;
+        for (i, field) in entries.iter().flatten().enumerate() {
+            table[4 * i..4 * i + 4].copy_from_slice(&field.to_le_bytes());
+        }
+        exception_dir = (section_rva[4], table.len() as u32);
+    }
+    // `.reloc`: for each page, where it holds 64-bit addresses.
+    based.sort();
+    let mut reloc = vec![];
+    let mut i = 0;
+    while i < based.len() {
+        let page = based[i] & !0xfff;
+        let n = based[i..].iter().take_while(|&&a| a & !0xfff == page).count();
+        // An entry that does nothing keeps the size a multiple of 4.
+        let entries = n + n % 2;
+        reloc.u32(page);
+        reloc.u32(8 + 2 * entries as u32);
+        for &a in &based[i..i + n] {
+            reloc.u16((IMAGE_REL_BASED_DIR64 << 12) | (a & 0xfff) as u16);
+        }
+        if entries > n {
+            reloc.u16(0);
+        }
+        i += n;
+    }
+    let reloc_dir = (if reloc.is_empty() { 0 } else { rva }, reloc.len() as u32);
+    if !reloc.is_empty() {
+        let size = u32::try_from(reloc.len()).map_err(|_| Error("too many absolute addresses".into()))?;
+        let flags = initialized | read | coff::IMAGE_SCN_MEM_DISCARDABLE;
+        sections.push(Section { name: ".reloc", flags, rva, data: reloc });
+        rva = rva
+            .checked_add(size.next_multiple_of(SECTION_ALIGN))
+            .ok_or_else(|| Error("the image is larger than 4 GiB".into()))?;
+    }
+    let image_size = rva;
+
+    // The file: the MS-DOS header and its program, the PE headers, the
+    // section table, then the sections.
+    let pe_at = 64 + DOS_STUB.len();
+    let headers = (pe_at + 4 + 20 + 240 + 40 * sections.len()).next_multiple_of(FILE_ALIGN as usize);
+    let raw = |s: &Section| (s.data.len() as u32).next_multiple_of(FILE_ALIGN);
+    let is_code = |s: &Section| s.flags & coff::IMAGE_SCN_CNT_CODE != 0;
+    let mut out = vec![];
+    out.extend_from_slice(b"MZ");
+    out.u16(0x90); // bytes in the last page
+    out.u16(3); // pages
+    out.u16(0); // no relocations
+    out.u16(4); // the header, in 16-byte paragraphs
+    out.u16(0);
+    out.u16(0xffff);
+    out.u16(0); // ss
+    out.u16(0xb8); // sp
+    out.u16(0);
+    out.u16(0); // ip
+    out.u16(0); // cs
+    out.u16(0x40); // where relocations would be
+    out.resize(0x3c, 0);
+    out.u32(pe_at as u32);
+    out.extend_from_slice(DOS_STUB);
+    debug_assert_eq!(out.len(), pe_at);
+    out.extend_from_slice(b"PE\0\0");
+    out.u16(coff::machine(arch)?);
+    out.u16(sections.len() as u16);
+    out.u32(0); // no date: the same objects give the same file
+    out.u32(0);
+    out.u32(0);
+    out.u16(240);
+    out.u16(IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE);
+    // The optional header, PE32+.
+    let optional = out.len();
+    out.u16(0x20b);
+    out.u8(1); // the version of the linker
+    out.u8(0);
+    out.u32(sections.iter().filter(|s| is_code(s)).map(raw).sum());
+    out.u32(sections.iter().filter(|s| !is_code(s)).map(raw).sum());
+    out.u32(0);
+    out.u32(entry_rva);
+    out.u32(section_rva[0]);
+    out.u64(IMAGE_BASE);
+    out.u32(SECTION_ALIGN);
+    out.u32(FILE_ALIGN);
+    out.u16(6); // the system: Windows Vista or later
+    out.u16(0);
+    out.u16(0); // the version of the image
+    out.u16(0);
+    out.u16(6); // the subsystem: as the system
+    out.u16(0);
+    out.u32(0);
+    out.u32(image_size);
+    out.u32(headers as u32);
+    out.u32(0); // no checksum: only drivers need one
+    out.u16(IMAGE_SUBSYSTEM_WINDOWS_CUI);
+    out.u16(DLL_CHARACTERISTICS);
+    out.u64(STACK_RESERVE);
+    out.u64(0x1000); // of which the system gives this much at first
+    out.u64(0x10_0000); // heap
+    out.u64(0x1000);
+    out.u32(0);
+    out.u32(16);
+    let mut directories = [(0u32, 0u32); 16];
+    if !used.is_empty() {
+        directories[1] = (section_rva[3], 20 * (used.len() as u32 + 1));
+        directories[12] = iat;
+    }
+    directories[3] = exception_dir;
+    directories[5] = reloc_dir;
+    for (rva, size) in directories {
+        out.u32(rva);
+        out.u32(size);
+    }
+    debug_assert_eq!(out.len(), optional + 240);
+    let mut at = headers as u32;
+    for s in &sections {
+        let mut name = [0u8; 8];
+        name[..s.name.len()].copy_from_slice(s.name.as_bytes());
+        out.extend_from_slice(&name);
+        out.u32(s.data.len() as u32);
+        out.u32(s.rva);
+        out.u32(raw(s));
+        out.u32(at);
+        out.u32(0);
+        out.u32(0);
+        out.u16(0);
+        out.u16(0);
+        out.u32(s.flags);
+        at += raw(s);
+    }
+    out.resize(headers, 0);
+    for s in &sections {
+        out.extend_from_slice(&s.data);
+        out.resize(out.len().next_multiple_of(FILE_ALIGN as usize), 0);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CodeReloc, CompiledFunction, Os};
+    use ryvex_ir::Data;
+
+    fn u16_at(b: &[u8], o: usize) -> u16 {
+        u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+    }
+
+    fn u32_at(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    fn u64_at(b: &[u8], o: usize) -> u64 {
+        u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+    }
+
+    /// The sections of an image: (name, size in memory, address, size in the
+    /// file, place in the file).
+    fn sections(b: &[u8]) -> Vec<(String, u32, u32, u32, u32)> {
+        let pe = u32_at(b, 0x3c) as usize;
+        let n = u16_at(b, pe + 6) as usize;
+        (0..n)
+            .map(|i| {
+                let h = &b[pe + 24 + 240 + 40 * i..];
+                let name = String::from_utf8_lossy(&h[..8]).trim_end_matches('\0').to_string();
+                (name, u32_at(h, 8), u32_at(h, 12), u32_at(h, 16), u32_at(h, 20))
+            })
+            .collect()
+    }
+
+    /// The bytes of the image at an address relative to its base.
+    fn at_rva(b: &[u8], rva: u32) -> &[u8] {
+        let s = sections(b).into_iter().find(|s| (s.2..s.2 + s.1.max(1)).contains(&rva)).expect("in a section");
+        &b[(s.4 + rva - s.2) as usize..]
+    }
+
+    fn c_string(b: &[u8]) -> &str {
+        std::str::from_utf8(&b[..b.iter().position(|&c| c == 0).unwrap()]).unwrap()
+    }
+
+    fn sample() -> Object {
+        let call = |offset: u32, symbol: &str| CodeReloc {
+            offset,
+            kind: RelocKind::Call32,
+            symbol: symbol.into(),
+            addend: -4,
+        };
+        let mut code = vec![0xe8, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0xc3];
+        code.resize(16, 0x90);
+        Object {
+            arch: Arch::X86_64,
+            os: Os::Windows,
+            functions: vec![CompiledFunction {
+                name: "entry".into(),
+                linkage: Linkage::Export,
+                code,
+                relocs: vec![call(1, "GetStdHandle"), call(6, "ExitProcess")],
+                align: 16,
+            }],
+            data: vec![
+                Data {
+                    name: "table".into(),
+                    linkage: Linkage::Local,
+                    writable: true,
+                    align: 8,
+                    bytes: vec![0; 24],
+                    relocs: vec![
+                        ryvex_ir::Reloc { offset: 0, symbol: "entry".into(), addend: 0 },
+                        ryvex_ir::Reloc { offset: 8, symbol: "text".into(), addend: 2 },
+                        ryvex_ir::Reloc { offset: 16, symbol: "ExitProcess".into(), addend: 0 },
+                    ],
+                },
+                Data {
+                    name: "text".into(),
+                    linkage: Linkage::Local,
+                    writable: false,
+                    align: 1,
+                    bytes: b"text".to_vec(),
+                    relocs: vec![],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn tables_to_walk_the_stack() {
+        let unwind = |function: &str, bytes: &[u8]| Data {
+            name: format!("{}{function}", coff::UNWIND_PREFIX),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 4,
+            bytes: bytes.to_vec(),
+            relocs: vec![],
+        };
+        let function = |name: &str, length: usize| CompiledFunction {
+            name: name.into(),
+            linkage: Linkage::Local,
+            code: vec![0xc3; length],
+            relocs: vec![],
+            align: 16,
+        };
+        // A second object, with a function named as one of the first, and
+        // its information before that of the function that precedes it.
+        let mut second = sample();
+        second.functions = vec![function("first", 3), function("second", 40)];
+        second.data = vec![unwind("second", &[1, 4, 1, 0, 4, 0x42, 0, 0]), unwind("first", &[1, 0, 0, 0])];
+        let mut first = sample();
+        first.functions.push(function("first", 5));
+        first.data.push(unwind("first", &[1, 1, 1, 0, 1, 0x50, 0, 0]));
+        let b = link_executable(&[first, second], "entry").unwrap();
+        let secs = sections(&b);
+        let names: Vec<&str> = secs.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, [".text", ".rdata", ".data", ".idata", ".pdata", ".reloc"]);
+        let pdata = secs.iter().find(|s| s.0 == ".pdata").unwrap();
+        let opt = u32_at(&b, 0x3c) as usize + 24;
+        // The exception directory is the fourth one.
+        assert_eq!((u32_at(&b, opt + 112 + 8 * 3), u32_at(&b, opt + 112 + 8 * 3 + 4)), (pdata.2, 36));
+        let entries: Vec<[u32; 3]> =
+            (0..3).map(|i| [0, 4, 8].map(|field| u32_at(at_rva(&b, pdata.2 + 12 * i + field), 0))).collect();
+        // `entry` has no information; the others are in the order of their
+        // addresses, each with its own.
+        let text = secs[0].2;
+        let starts: Vec<u32> = entries.iter().map(|e| e[0]).collect();
+        assert_eq!(starts, [text + 16, text + 32, text + 48]);
+        let lengths: Vec<u32> = entries.iter().map(|e| e[1] - e[0]).collect();
+        assert_eq!(lengths, [5, 3, 40]);
+        assert_eq!(&at_rva(&b, entries[0][2])[..8], [1, 1, 1, 0, 1, 0x50, 0, 0]);
+        assert_eq!(&at_rva(&b, entries[1][2])[..4], [1, 0, 0, 0]);
+        assert_eq!(&at_rva(&b, entries[2][2])[..8], [1, 4, 1, 0, 4, 0x42, 0, 0]);
+        let rdata = secs.iter().find(|s| s.0 == ".rdata").unwrap();
+        assert!(entries.iter().all(|e| (rdata.2..rdata.2 + rdata.1).contains(&e[2])));
+
+        let mut lost = sample();
+        lost.data.push(unwind("nothing", &[1, 0, 0, 0]));
+        assert!(link_executable(&[lost], "entry").is_err());
+    }
+
+    #[test]
+    fn an_image_with_imports_and_base_relocations() {
+        let b = link_executable(&[sample()], "entry").unwrap();
+        assert_eq!(&b[..2], b"MZ");
+        let pe = u32_at(&b, 0x3c) as usize;
+        assert_eq!(&b[pe..pe + 4], b"PE\0\0");
+        assert_eq!(u16_at(&b, pe + 4), coff::IMAGE_FILE_MACHINE_AMD64);
+        let opt = pe + 24;
+        assert_eq!(u16_at(&b, opt), 0x20b);
+        let secs = sections(&b);
+        let names: Vec<&str> = secs.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(names, [".text", ".rdata", ".data", ".idata", ".reloc"]);
+        // Sections follow each other in memory, page by page, and in the file.
+        let headers = u32_at(&b, opt + 60);
+        let mut file = headers;
+        let mut rva = 0x1000;
+        for s in &secs {
+            assert_eq!((s.2, s.4), (rva, file), "{}", s.0);
+            assert_eq!(s.3, s.1.next_multiple_of(0x200));
+            rva += s.1.next_multiple_of(0x1000);
+            file += s.3;
+        }
+        assert_eq!(u32_at(&b, opt + 56), rva, "the size of the image");
+        assert_eq!(b.len() as u32, file);
+        assert_eq!(u32_at(&b, opt + 16), 0x1000, "the entry");
+        assert_eq!(u64_at(&b, opt + 24), IMAGE_BASE);
+        // The import directory: one library, its functions in the order the
+        // code names them.
+        let dir = |n: usize| (u32_at(&b, opt + 112 + 8 * n), u32_at(&b, opt + 116 + 8 * n));
+        let (import, size) = dir(1);
+        assert_eq!((import, size), (secs[3].2, 40));
+        let d = at_rva(&b, import);
+        assert_eq!(c_string(at_rva(&b, u32_at(d, 12))), "kernel32.dll");
+        assert_eq!(&d[20..40], [0; 20]);
+        let (lookup, address) = (u32_at(d, 0), u32_at(d, 16));
+        assert_eq!(dir(12), (address, 24));
+        for table in [lookup, address] {
+            let t = at_rva(&b, table);
+            let names: Vec<&str> = (0..2).map(|i| c_string(&at_rva(&b, u64_at(t, 8 * i) as u32)[2..])).collect();
+            assert_eq!(names, ["GetStdHandle", "ExitProcess"]);
+            assert_eq!(u64_at(t, 16), 0);
+        }
+        // Each call reaches a jump through the address of its function.
+        let text = at_rva(&b, 0x1000);
+        for (call, slot) in [(1usize, 0u32), (6, 1)] {
+            let thunk =
+                (call as i64 + 4 + i32::from_le_bytes(text[call..call + 4].try_into().unwrap()) as i64) as usize;
+            assert_eq!(&text[thunk..thunk + 2], [0xff, 0x25]);
+            let rel = i32::from_le_bytes(text[thunk + 2..thunk + 6].try_into().unwrap()) as i64;
+            assert_eq!(0x1000 + thunk as i64 + 6 + rel, (address + 8 * slot) as i64);
+        }
+        // The table: absolute addresses, each noted in `.reloc`.
+        let table = at_rva(&b, secs[2].2);
+        assert_eq!(u64_at(table, 0), IMAGE_BASE + 0x1000);
+        assert_eq!(u64_at(table, 8), IMAGE_BASE + secs[1].2 as u64 + 2);
+        let thunk = u64_at(table, 16) - IMAGE_BASE;
+        assert_eq!(&at_rva(&b, thunk as u32)[..2], [0xff, 0x25]);
+        let (reloc, size) = dir(5);
+        assert_eq!((reloc, size), (secs[4].2, 16));
+        let r = at_rva(&b, reloc);
+        assert_eq!((u32_at(r, 0), u32_at(r, 4)), (secs[2].2, 16));
+        let entries: Vec<u16> = (0..4).map(|i| u16_at(r, 8 + 2 * i)).collect();
+        assert_eq!(entries, [0xa000, 0xa008, 0xa010, 0]);
+    }
+
+    #[test]
+    fn undefined_symbols_are_refused() {
+        let mut obj = sample();
+        obj.functions[0].relocs[0].symbol = "CreateFileW".into();
+        let e = link_executable(&[obj], "entry").unwrap_err();
+        assert!(e.0.contains("undefined symbol: CreateFileW"), "{e}");
+        assert!(link_executable(&[sample()], "nowhere").unwrap_err().0.contains("nowhere"));
+        // A library that has the function resolves it.
+        let mut obj = sample();
+        obj.functions[0].relocs[0].symbol = "puts".into();
+        let dlls = [
+            Dll { name: windows::KERNEL32, functions: &windows::KERNEL32_FUNCTIONS },
+            Dll { name: "msvcrt.dll", functions: &["puts", "printf"] },
+        ];
+        let b = link_executable_with(&[obj], "entry", &dlls).unwrap();
+        let pe = u32_at(&b, 0x3c) as usize;
+        let import = u32_at(&b, pe + 24 + 120);
+        let d = at_rva(&b, import);
+        assert_eq!(c_string(at_rva(&b, u32_at(d, 12))), "kernel32.dll");
+        assert_eq!(c_string(at_rva(&b, u32_at(d, 32))), "msvcrt.dll");
+        assert_eq!(u32_at(d, 40 + 12), 0);
+    }
+}

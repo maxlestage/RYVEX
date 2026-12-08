@@ -1,0 +1,656 @@
+//! PE/COFF relocatable objects (`.obj`), written by RYVEX itself, for the
+//! linkers of Windows (`link.exe`, `lld-link`).
+//!
+//! An object has three sections: `.text` (the functions, one after the
+//! other), `.data` (writable data) and `.rdata` (read-only data). Its symbol
+//! table names the sections first, then what the object defines (`External`
+//! for what other objects see, `Static` for the rest), then what it expects
+//! of other objects. Names longer than 8 bytes are in the string table that
+//! follows the symbols.
+//!
+//! Two more sections tell Windows how to walk the stack through the
+//! functions of an x86-64 object that come with their unwinding information
+//! (a data object named [`UNWIND_PREFIX`] and the function): `.xdata` holds
+//! that information, and `.pdata` one entry per function, with where it
+//! starts, where it ends and where its information is.
+//!
+//! A COFF relocation has no addend of its own: the addend is in the bytes
+//! the relocation is applied to. `IMAGE_REL_AMD64_REL32` counts from the end
+//! of its 4 bytes, so the usual addend of -4 becomes 0 there.
+//!
+//! 64-bit x86 symbols carry no prefix on Windows: the names of the IR are
+//! written as they are.
+
+use crate::{Arch, Emit, Error, Object, RelocKind, Result};
+use ryvex_ir::Linkage;
+use std::collections::HashMap;
+
+pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+pub const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+
+pub const IMAGE_SCN_CNT_CODE: u32 = 0x20;
+pub const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x40;
+pub const IMAGE_SCN_LNK_NRELOC_OVFL: u32 = 0x0100_0000;
+pub const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
+pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+pub const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+
+pub const IMAGE_REL_AMD64_ADDR64: u16 = 1;
+/// 4 bytes: the address relative to the start of the image.
+pub const IMAGE_REL_AMD64_ADDR32NB: u16 = 3;
+pub const IMAGE_REL_AMD64_REL32: u16 = 4;
+pub const IMAGE_REL_ARM64_BRANCH26: u16 = 3;
+pub const IMAGE_REL_ARM64_PAGEBASE_REL21: u16 = 4;
+pub const IMAGE_REL_ARM64_PAGEOFFSET_12A: u16 = 6;
+pub const IMAGE_REL_ARM64_ADDR64: u16 = 14;
+
+const IMAGE_SYM_CLASS_EXTERNAL: u8 = 2;
+const IMAGE_SYM_CLASS_STATIC: u8 = 3;
+/// The type of a symbol that is a function.
+const IMAGE_SYM_DTYPE_FUNCTION: u16 = 0x20;
+
+/// What starts the name of a read-only data object that is not data of the
+/// program but the unwinding information (`UNWIND_INFO`) of a function of
+/// the object: `.xdata$main` for `main`. Linkers for Windows name sections
+/// this way: what follows the `$` only orders the pieces of `.xdata`.
+pub const UNWIND_PREFIX: &str = ".xdata$";
+
+/// The function a data object is the unwinding information of.
+pub fn unwind_of(d: &ryvex_ir::Data) -> Option<&str> {
+    d.name.strip_prefix(UNWIND_PREFIX)
+}
+
+/// The largest alignment a section can ask for.
+const MAX_ALIGN: u32 = 8192;
+
+pub fn machine(arch: Arch) -> Result<u16> {
+    match arch {
+        Arch::X86_64 => Ok(IMAGE_FILE_MACHINE_AMD64),
+        Arch::Aarch64 => Ok(IMAGE_FILE_MACHINE_ARM64),
+        Arch::Riscv64 | Arch::Wasm32 => Err(Error(format!("no PE/COFF objects for {}", arch.name()))),
+    }
+}
+
+/// `IMAGE_SCN_ALIGN_nBYTES`: the alignment of a section, in its flags.
+fn align_flag(align: u32) -> u32 {
+    (align.trailing_zeros() + 1) << 20
+}
+
+struct Reloc {
+    offset: u32,
+    symbol: u32,
+    kind: u16,
+}
+
+struct Section {
+    name: &'static str,
+    flags: u32,
+    align: u32,
+    data: Vec<u8>,
+    relocs: Vec<Reloc>,
+}
+
+impl Section {
+    fn new(name: &'static str, flags: u32) -> Section {
+        Section { name, flags, align: 1, data: vec![], relocs: vec![] }
+    }
+
+    /// Makes room for an object of an alignment; gives where it starts.
+    fn place(&mut self, align: u32, pad: u8) -> Result<u32> {
+        let align = align.max(1);
+        if !align.is_power_of_two() || align > MAX_ALIGN {
+            return Err(Error(format!("an alignment of {align} bytes does not fit a PE/COFF section")));
+        }
+        self.align = self.align.max(align);
+        self.data.resize(self.data.len().next_multiple_of(align as usize), pad);
+        Ok(self.data.len() as u32)
+    }
+}
+
+/// Symbols, and the string table that follows the symbol table.
+struct Symbols {
+    records: Vec<u8>,
+    /// The number of the next symbol.
+    count: u32,
+    /// The string table, with the 4 bytes of its length first.
+    strings: Vec<u8>,
+    index: HashMap<String, u32>,
+}
+
+impl Symbols {
+    /// A table whose first symbol has the number `first`.
+    fn new(first: u32) -> Symbols {
+        Symbols { records: vec![], count: first, strings: vec![0; 4], index: HashMap::new() }
+    }
+
+    fn name(&mut self, name: &str) -> [u8; 8] {
+        let mut field = [0u8; 8];
+        if name.len() <= 8 {
+            field[..name.len()].copy_from_slice(name.as_bytes());
+        } else {
+            let at = self.strings.len() as u32;
+            self.strings.extend_from_slice(name.as_bytes());
+            self.strings.push(0);
+            field[4..].copy_from_slice(&at.to_le_bytes());
+        }
+        field
+    }
+
+    /// Adds a symbol; `section` is 0 for a symbol of another object.
+    fn add(&mut self, name: &str, value: u32, section: u16, kind: u16, class: u8) -> u32 {
+        let field = self.name(name);
+        self.records.extend_from_slice(&field);
+        self.records.u32(value);
+        self.records.u16(section);
+        self.records.u16(kind);
+        self.records.u8(class);
+        self.records.u8(0);
+        self.count += 1;
+        self.count - 1
+    }
+
+    /// The symbol of a section, with the record that describes it.
+    fn section(&mut self, name: &str, number: u16, s: &Section) {
+        let field = self.name(name);
+        self.records.extend_from_slice(&field);
+        self.records.u32(0);
+        self.records.u16(number);
+        self.records.u16(0);
+        self.records.u8(IMAGE_SYM_CLASS_STATIC);
+        self.records.u8(1);
+        self.records.u32(s.data.len() as u32);
+        self.records.u16(s.relocs.len().min(0xffff) as u16);
+        self.records.u16(0);
+        self.records.u32(0); // no checksum: the section is not a COMDAT
+        self.records.u16(number);
+        self.records.extend_from_slice(&[0; 4]);
+        self.count += 2;
+    }
+}
+
+/// The COFF relocation of a kind, and the addend to write in the field.
+fn reloc_kind(arch: Arch, kind: RelocKind, addend: i64) -> Result<(u16, i64)> {
+    Ok(match (arch, kind) {
+        (Arch::X86_64, RelocKind::Abs64) => (IMAGE_REL_AMD64_ADDR64, addend),
+        (Arch::X86_64, RelocKind::PcRel32 | RelocKind::Call32) => (IMAGE_REL_AMD64_REL32, addend + 4),
+        (Arch::Aarch64, RelocKind::Abs64) => (IMAGE_REL_ARM64_ADDR64, addend),
+        (Arch::Aarch64, RelocKind::A64Call26) => (IMAGE_REL_ARM64_BRANCH26, addend),
+        (Arch::Aarch64, RelocKind::A64AdrPage21) => (IMAGE_REL_ARM64_PAGEBASE_REL21, addend),
+        (Arch::Aarch64, RelocKind::A64AddLo12) => (IMAGE_REL_ARM64_PAGEOFFSET_12A, addend),
+        (a, k) => return Err(Error(format!("no {k:?} relocation in the PE/COFF objects of {}", a.name()))),
+    })
+}
+
+/// Writes an addend where its relocation applies.
+fn write_addend(kind: RelocKind, buf: &mut [u8], at: usize, addend: i64) -> Result<()> {
+    let range = |ok: bool| {
+        if ok { Ok(()) } else { Err(Error(format!("the addend {addend} does not fit a {kind:?} relocation"))) }
+    };
+    let word = |buf: &mut [u8], f: &dyn Fn(u32) -> u32| {
+        let w = u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes"));
+        buf[at..at + 4].copy_from_slice(&f(w).to_le_bytes());
+    };
+    match kind {
+        RelocKind::Abs64 => buf[at..at + 8].copy_from_slice(&addend.to_le_bytes()),
+        RelocKind::PcRel32 | RelocKind::Call32 => {
+            range(i32::try_from(addend).is_ok())?;
+            buf[at..at + 4].copy_from_slice(&(addend as i32).to_le_bytes())
+        }
+        // The addend of a branch is in instructions, as its displacement is.
+        RelocKind::A64Call26 => {
+            range(addend % 4 == 0 && (-(1 << 27)..(1 << 27)).contains(&addend))?;
+            word(buf, &|w| (w & 0xfc00_0000) | ((addend >> 2) as u32 & 0x03ff_ffff))
+        }
+        // `adrp` holds the addend in bytes, the `add` after it too.
+        RelocKind::A64AdrPage21 => {
+            range((-(1 << 20)..(1 << 20)).contains(&addend))?;
+            let a = addend as u32;
+            word(buf, &|w| (w & 0x9f00_001f) | ((a & 3) << 29) | (((a >> 2) & 0x7ffff) << 5))
+        }
+        RelocKind::A64AddLo12 => {
+            range((0..4096).contains(&addend))?;
+            word(buf, &|w| (w & 0xffc0_03ff) | ((addend as u32) << 10))
+        }
+        _ => range(false)?,
+    }
+    Ok(())
+}
+
+/// Writes a relocatable object.
+pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
+    let arch = obj.arch;
+    let machine = machine(arch)?;
+    let read = IMAGE_SCN_MEM_READ;
+    let mut sections = vec![
+        Section::new(".text", IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | read),
+        Section::new(".data", IMAGE_SCN_CNT_INITIALIZED_DATA | read | IMAGE_SCN_MEM_WRITE),
+        Section::new(".rdata", IMAGE_SCN_CNT_INITIALIZED_DATA | read),
+    ];
+    const TEXT: usize = 0;
+    const XDATA: usize = 3;
+    const PDATA: usize = 4;
+    let data_section = |writable: bool| if writable { 1 } else { 2 };
+    let data: Vec<&ryvex_ir::Data> = obj.data.iter().filter(|d| unwind_of(d).is_none()).collect();
+    let unwind: Vec<(&str, &ryvex_ir::Data)> = obj.data.iter().filter_map(|d| Some((unwind_of(d)?, d))).collect();
+    if !unwind.is_empty() {
+        if arch != Arch::X86_64 {
+            return Err(Error(format!("no unwinding information in the PE/COFF objects of {}", arch.name())));
+        }
+        sections.push(Section::new(".xdata", IMAGE_SCN_CNT_INITIALIZED_DATA | read));
+        sections.push(Section::new(".pdata", IMAGE_SCN_CNT_INITIALIZED_DATA | read));
+    }
+    // Code: the functions one after the other, `int3` between them on x86-64.
+    let pad = if arch == Arch::X86_64 { 0xcc } else { 0 };
+    let mut func_at = vec![];
+    for f in &obj.functions {
+        func_at.push(sections[TEXT].place(f.align, pad)?);
+        sections[TEXT].data.extend_from_slice(&f.code);
+    }
+    let mut data_at = vec![];
+    for d in &data {
+        let s = &mut sections[data_section(d.writable)];
+        data_at.push(s.place(d.align, 0)?);
+        s.data.extend_from_slice(&d.bytes);
+    }
+    // The relocations name symbols by their number: the sections take two
+    // records each, then come the symbols of the object, then the others.
+    let section_symbol = |section: usize| 2 * section as u32;
+    let mut body = Symbols::new(2 * sections.len() as u32);
+    let class = |l: Linkage| if l == Linkage::Export { IMAGE_SYM_CLASS_EXTERNAL } else { IMAGE_SYM_CLASS_STATIC };
+    let mut defined = vec![];
+    for (i, f) in obj.functions.iter().enumerate() {
+        defined.push((f.name.as_str(), func_at[i], TEXT, IMAGE_SYM_DTYPE_FUNCTION, class(f.linkage)));
+    }
+    for (i, d) in data.iter().enumerate() {
+        defined.push((d.name.as_str(), data_at[i], data_section(d.writable), 0, class(d.linkage)));
+    }
+    for (name, value, section, kind, class) in defined {
+        let n = body.add(name, value, section as u16 + 1, kind, class);
+        if body.index.insert(name.to_string(), n).is_some() {
+            return Err(Error(format!("{name} is defined twice")));
+        }
+    }
+    let code_relocs = obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.as_str());
+    let data_relocs = data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
+    let mut undefined: Vec<&str> = code_relocs.chain(data_relocs).filter(|s| !body.index.contains_key(*s)).collect();
+    undefined.sort();
+    undefined.dedup();
+    for name in undefined {
+        let n = body.add(name, 0, 0, 0, IMAGE_SYM_CLASS_EXTERNAL);
+        body.index.insert(name.to_string(), n);
+    }
+    // The relocations, and their addends in the sections.
+    let mut relocate = |section: usize, at: u32, kind: RelocKind, symbol: &str, addend: i64| -> Result<()> {
+        let (coff_kind, addend) = reloc_kind(arch, kind, addend)?;
+        let symbol = *body.index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
+        let s = &mut sections[section];
+        write_addend(kind, &mut s.data, at as usize, addend)?;
+        s.relocs.push(Reloc { offset: at, symbol, kind: coff_kind });
+        Ok(())
+    };
+    for (i, f) in obj.functions.iter().enumerate() {
+        for r in &f.relocs {
+            relocate(TEXT, func_at[i] + r.offset, r.kind, &r.symbol, r.addend)?;
+        }
+    }
+    for (i, d) in data.iter().enumerate() {
+        for r in &d.relocs {
+            relocate(data_section(d.writable), data_at[i] + r.offset, RelocKind::Abs64, &r.symbol, r.addend)?;
+        }
+    }
+    // Unwinding: the information in `.xdata`; in `.pdata`, for each function,
+    // its start, its end (the start plus its length) and its information
+    // (the section plus where it is in it), relative to the image.
+    for (function, info) in unwind {
+        let f = obj.functions.iter().find(|f| f.name == function);
+        let f = f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))?;
+        let length = u32::try_from(f.code.len()).map_err(|_| Error(format!("{function} is larger than 4 GiB")))?;
+        let info_at = sections[XDATA].place(4, 0)?;
+        sections[XDATA].data.extend_from_slice(&info.bytes);
+        let entry = sections[PDATA].place(4, 0)?;
+        let symbol = body.index[function];
+        for (field, value, symbol) in [(0, 0, symbol), (4, length, symbol), (8, info_at, section_symbol(XDATA))] {
+            sections[PDATA].data.u32(value);
+            sections[PDATA].relocs.push(Reloc { offset: entry + field, symbol, kind: IMAGE_REL_AMD64_ADDR32NB });
+        }
+    }
+    if sections.iter().any(|s| s.data.len() > u32::MAX as usize) {
+        return Err(Error("a section of more than 4 GiB does not fit a PE/COFF object".into()));
+    }
+    // The symbols of the sections, now that their relocations are counted.
+    // Their names fit the 8 bytes of a record: the string table is the one
+    // of the other symbols.
+    let mut symbols = Symbols::new(0);
+    for (i, s) in sections.iter().enumerate() {
+        symbols.section(s.name, i as u16 + 1, s);
+    }
+    symbols.records.extend_from_slice(&body.records);
+    symbols.count = body.count;
+    symbols.strings = body.strings;
+    let length = symbols.strings.len() as u32;
+    symbols.strings[..4].copy_from_slice(&length.to_le_bytes());
+
+    // The file: header, section headers, then for each section its bytes
+    // and its relocations, then the symbols and their names.
+    let mut out = vec![];
+    let headers = 20 + 40 * sections.len();
+    let mut at = headers;
+    let mut places = vec![];
+    for s in &sections {
+        let data = if s.data.is_empty() { 0 } else { at };
+        at += s.data.len();
+        // Past 65535 relocations, their number is in one more record.
+        let records = s.relocs.len() + usize::from(s.relocs.len() >= 0xffff);
+        let relocs = if records == 0 { 0 } else { at };
+        at += 10 * records;
+        places.push((data, relocs));
+    }
+    let symbols_at = at;
+    out.u16(machine);
+    out.u16(sections.len() as u16);
+    out.u32(0); // no date: the same module gives the same file
+    out.u32(symbols_at as u32);
+    out.u32(symbols.count);
+    out.u16(0);
+    out.u16(0);
+    for (s, &(data, relocs)) in sections.iter().zip(&places) {
+        let mut name = [0u8; 8];
+        name[..s.name.len()].copy_from_slice(s.name.as_bytes());
+        let overflow = s.relocs.len() >= 0xffff;
+        out.extend_from_slice(&name);
+        out.u32(0);
+        out.u32(0);
+        out.u32(s.data.len() as u32);
+        out.u32(data as u32);
+        out.u32(relocs as u32);
+        out.u32(0);
+        out.u16(s.relocs.len().min(0xffff) as u16);
+        out.u16(0);
+        out.u32(s.flags | align_flag(s.align) | if overflow { IMAGE_SCN_LNK_NRELOC_OVFL } else { 0 });
+    }
+    debug_assert_eq!(out.len(), headers);
+    for s in &sections {
+        out.extend_from_slice(&s.data);
+        if s.relocs.len() >= 0xffff {
+            out.u32(s.relocs.len() as u32 + 1);
+            out.u32(0);
+            out.u16(0);
+        }
+        for r in &s.relocs {
+            out.u32(r.offset);
+            out.u32(r.symbol);
+            out.u16(r.kind);
+        }
+    }
+    debug_assert_eq!(out.len(), symbols_at);
+    if out.len() > u32::MAX as usize {
+        return Err(Error("an object of more than 4 GiB is not a PE/COFF object".into()));
+    }
+    out.extend_from_slice(&symbols.records);
+    out.extend_from_slice(&symbols.strings);
+    Ok(out)
+}
+
+/// What the tests read back from an object.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CodeReloc, CompiledFunction, Os};
+    use ryvex_ir::Data;
+
+    fn u16_at(b: &[u8], o: usize) -> u16 {
+        u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
+    }
+
+    fn u32_at(b: &[u8], o: usize) -> u32 {
+        u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+    }
+
+    /// The symbols of an object: (name, value, section, type, class), the
+    /// records that describe sections left out.
+    fn symbols(b: &[u8]) -> Vec<(String, u32, u16, u16, u8)> {
+        let (at, count) = (u32_at(b, 8) as usize, u32_at(b, 12) as usize);
+        let strings = at + 18 * count;
+        assert_eq!(strings + u32_at(b, strings) as usize, b.len(), "the string table ends the file");
+        let mut out = vec![];
+        let mut i = 0;
+        while i < count {
+            let r = &b[at + 18 * i..at + 18 * (i + 1)];
+            let name = if r[..4] == [0; 4] {
+                let s = &b[strings + u32_at(r, 4) as usize..];
+                String::from_utf8_lossy(&s[..s.iter().position(|&c| c == 0).unwrap()]).into_owned()
+            } else {
+                String::from_utf8_lossy(&r[..8]).trim_end_matches('\0').to_string()
+            };
+            out.push((name, u32_at(r, 8), u16_at(r, 12), u16_at(r, 14), r[16]));
+            i += 1 + r[17] as usize;
+        }
+        out
+    }
+
+    /// The header of section `n` (from 1): (name, size, data, relocations, count, flags).
+    fn section(b: &[u8], n: usize) -> (String, usize, usize, usize, usize, u32) {
+        let h = &b[20 + 40 * (n - 1)..20 + 40 * n];
+        let name = String::from_utf8_lossy(&h[..8]).trim_end_matches('\0').to_string();
+        (
+            name,
+            u32_at(h, 16) as usize,
+            u32_at(h, 20) as usize,
+            u32_at(h, 24) as usize,
+            u16_at(h, 32) as usize,
+            u32_at(h, 36),
+        )
+    }
+
+    fn sample() -> Object {
+        let code = vec![0x90; 24];
+        let reloc = |offset: u32, kind: RelocKind, symbol: &str, addend: i64| CodeReloc {
+            offset,
+            kind,
+            symbol: symbol.into(),
+            addend,
+        };
+        let relocs = vec![
+            reloc(1, RelocKind::Call32, "ExitProcess", -4),
+            reloc(6, RelocKind::PcRel32, "a_table_with_a_long_name", -4),
+            reloc(11, RelocKind::PcRel32, "text", -2),
+            reloc(16, RelocKind::Call32, "helper", -4),
+        ];
+        let function = |name: &str, linkage: Linkage, code: Vec<u8>, relocs: Vec<CodeReloc>| CompiledFunction {
+            name: name.into(),
+            linkage,
+            code,
+            relocs,
+            align: 16,
+        };
+        Object {
+            arch: Arch::X86_64,
+            os: Os::Windows,
+            functions: vec![
+                function("main", Linkage::Export, code, relocs),
+                function("helper", Linkage::Local, vec![0xc3], vec![]),
+            ],
+            data: vec![
+                Data {
+                    name: "text".into(),
+                    linkage: Linkage::Local,
+                    writable: false,
+                    align: 1,
+                    bytes: b"hello".to_vec(),
+                    relocs: vec![],
+                },
+                Data {
+                    name: "a_table_with_a_long_name".into(),
+                    linkage: Linkage::Export,
+                    writable: true,
+                    align: 8,
+                    bytes: vec![0; 16],
+                    relocs: vec![
+                        ryvex_ir::Reloc { offset: 0, symbol: "main".into(), addend: 0 },
+                        ryvex_ir::Reloc { offset: 8, symbol: "text".into(), addend: 3 },
+                    ],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn sections_symbols_and_relocations() {
+        let b = write_object(&sample()).unwrap();
+        assert_eq!(u16_at(&b, 0), IMAGE_FILE_MACHINE_AMD64);
+        assert_eq!(u16_at(&b, 2), 3);
+        assert_eq!((u16_at(&b, 16), u16_at(&b, 18)), (0, 0), "no optional header, no flags");
+        let (name, size, data, relocs, count, flags) = section(&b, 1);
+        assert_eq!((name.as_str(), size, count), (".text", 33, 4));
+        // 16-byte alignment, code, executable, readable.
+        assert_eq!(flags, 0x6050_0020);
+        // `main`, 8 bytes of `int3` up to the alignment, `helper`.
+        assert_eq!(&b[data + 23..data + 33], [0x90, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xc3]);
+        let text: Vec<(u32, u32, u16)> = (0..count)
+            .map(|i| relocs + 10 * i)
+            .map(|r| (u32_at(&b, r), u32_at(&b, r + 4), u16_at(&b, r + 8)))
+            .collect();
+        let syms = symbols(&b);
+        let names: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(
+            names,
+            [".text", ".data", ".rdata", "main", "helper", "text", "a_table_with_a_long_name", "ExitProcess"]
+        );
+        // Symbol numbers count the records that describe the sections.
+        let number = |name: &str| 3 + names.iter().position(|n| *n == name).unwrap() as u32;
+        assert_eq!(
+            text,
+            [
+                (1, number("ExitProcess"), IMAGE_REL_AMD64_REL32),
+                (6, number("a_table_with_a_long_name"), IMAGE_REL_AMD64_REL32),
+                (11, number("text"), IMAGE_REL_AMD64_REL32),
+                (16, number("helper"), IMAGE_REL_AMD64_REL32),
+            ]
+        );
+        // The addends: -4 is the end of the field, where COFF counts from.
+        assert_eq!(&b[data + 1..data + 5], [0; 4]);
+        assert_eq!(&b[data + 11..data + 15], 2i32.to_le_bytes());
+        // (name, value, section, type, class)
+        let sym = |name: &str| syms.iter().find(|s| s.0 == name).unwrap().clone();
+        assert_eq!(sym("main"), ("main".into(), 0, 1, 0x20, 2));
+        assert_eq!(sym("helper"), ("helper".into(), 32, 1, 0x20, 3));
+        assert_eq!(sym("text"), ("text".into(), 0, 3, 0, 3));
+        assert_eq!(sym("a_table_with_a_long_name"), ("a_table_with_a_long_name".into(), 0, 2, 0, 2));
+        assert_eq!(sym("ExitProcess"), ("ExitProcess".into(), 0, 0, 0, 2));
+        let (name, size, data, relocs, count, flags) = section(&b, 2);
+        assert_eq!((name.as_str(), size, count, flags), (".data", 16, 2, 0xc040_0040));
+        assert_eq!((u32_at(&b, relocs), u32_at(&b, relocs + 4), u16_at(&b, relocs + 8)), (0, number("main"), 1));
+        assert_eq!((u32_at(&b, relocs + 10), u16_at(&b, relocs + 18)), (8, IMAGE_REL_AMD64_ADDR64));
+        assert_eq!(&b[data + 8..data + 16], 3u64.to_le_bytes());
+        let (name, size, _, _, count, flags) = section(&b, 3);
+        assert_eq!((name.as_str(), size, count, flags), (".rdata", 5, 0, 0x4010_0040));
+    }
+
+    /// A data object that is the unwinding information of a function.
+    fn unwind(function: &str, bytes: &[u8]) -> Data {
+        Data {
+            name: format!("{UNWIND_PREFIX}{function}"),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 4,
+            bytes: bytes.to_vec(),
+            relocs: vec![],
+        }
+    }
+
+    #[test]
+    fn unwinding_information() {
+        let mut obj = sample();
+        // `helper` first: the tables follow the order of the information.
+        obj.data.push(unwind("helper", &[1, 0, 0, 0]));
+        obj.data.push(unwind("main", &[1, 4, 1, 0, 4, 0x42, 0, 0]));
+        let b = write_object(&obj).unwrap();
+        assert_eq!(u16_at(&b, 2), 5);
+        // The information is no data of the program: `.rdata` is as it was,
+        // and no symbol names it.
+        assert_eq!(section(&b, 3).1, 5);
+        let syms = symbols(&b);
+        let names: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        let defined = ["main", "helper", "text", "a_table_with_a_long_name", "ExitProcess"];
+        assert_eq!(names, [&[".text", ".data", ".rdata", ".xdata", ".pdata"][..], &defined[..]].concat());
+        let (name, size, data, _, count, flags) = section(&b, 4);
+        assert_eq!((name.as_str(), size, count, flags), (".xdata", 12, 0, 0x4030_0040));
+        assert_eq!(&b[data..data + 12], [1, 0, 0, 0, 1, 4, 1, 0, 4, 0x42, 0, 0]);
+        // One entry per function: its start, its end, its information, all
+        // relative to the image. The end is the start plus the length.
+        let (name, size, data, relocs, count, flags) = section(&b, 5);
+        assert_eq!((name.as_str(), size, count, flags), (".pdata", 24, 6, 0x4030_0040));
+        let fields: Vec<u32> = (0..6).map(|i| u32_at(&b, data + 4 * i)).collect();
+        assert_eq!(fields, [0, 1, 0, 0, 24, 4]);
+        let number = |name: &str| 5 + names.iter().position(|n| *n == name).unwrap() as u32;
+        let xdata = 6;
+        for (i, symbol) in
+            [number("helper"), number("helper"), xdata, number("main"), number("main"), xdata].into_iter().enumerate()
+        {
+            let r = relocs + 10 * i;
+            assert_eq!((u32_at(&b, r), u32_at(&b, r + 4), u16_at(&b, r + 8)), (4 * i as u32, symbol, 3), "{i}");
+        }
+        // Information without its function, or for another processor.
+        obj.data.push(unwind("nothing", &[1, 0, 0, 0]));
+        assert!(write_object(&obj).is_err());
+        obj.data.pop();
+        obj.arch = Arch::Aarch64;
+        obj.functions.iter_mut().for_each(|f| f.relocs.clear());
+        assert!(write_object(&obj).is_err());
+    }
+
+    #[test]
+    fn more_relocations_than_a_header_counts() {
+        let n = 70_000u32;
+        let relocs = (0..n)
+            .map(|i| CodeReloc { offset: 5 * i + 1, kind: RelocKind::Call32, symbol: "f".into(), addend: -4 })
+            .collect();
+        let f = CompiledFunction {
+            name: "many".into(),
+            linkage: Linkage::Export,
+            code: vec![0xe8; 5 * n as usize],
+            relocs,
+            align: 16,
+        };
+        let obj = Object { arch: Arch::X86_64, os: Os::Windows, functions: vec![f], data: vec![] };
+        let b = write_object(&obj).unwrap();
+        let (_, size, data, relocs, count, flags) = section(&b, 1);
+        assert_eq!(count, 0xffff);
+        assert_ne!(flags & IMAGE_SCN_LNK_NRELOC_OVFL, 0);
+        assert_eq!(relocs, data + size);
+        assert_eq!(u32_at(&b, relocs), n + 1, "the first record holds the number of records");
+        assert_eq!(u32_at(&b, relocs + 10), 1);
+        assert_eq!(u32_at(&b, 8) as usize, relocs + 10 * (n as usize + 1));
+    }
+
+    #[test]
+    fn aarch64_objects() {
+        let reloc = |offset: u32, kind: RelocKind, addend: i64| CodeReloc { offset, kind, symbol: "x".into(), addend };
+        let f = CompiledFunction {
+            name: "f".into(),
+            linkage: Linkage::Export,
+            // adrp x0, x; add x0, x0, 0; bl x
+            code: [0x9000_0000u32, 0x9100_0000, 0x9400_0000].iter().flat_map(|w| w.to_le_bytes()).collect(),
+            relocs: vec![
+                reloc(0, RelocKind::A64AdrPage21, 9),
+                reloc(4, RelocKind::A64AddLo12, 9),
+                reloc(8, RelocKind::A64Call26, 0),
+            ],
+            align: 4,
+        };
+        let obj = Object { arch: Arch::Aarch64, os: Os::Windows, functions: vec![f], data: vec![] };
+        let b = write_object(&obj).unwrap();
+        assert_eq!(u16_at(&b, 0), IMAGE_FILE_MACHINE_ARM64);
+        let (_, _, data, relocs, count, flags) = section(&b, 1);
+        assert_eq!((count, flags), (3, 0x6030_0020));
+        let kinds: Vec<u16> = (0..3).map(|i| u16_at(&b, relocs + 10 * i + 8)).collect();
+        assert_eq!(kinds, [IMAGE_REL_ARM64_PAGEBASE_REL21, IMAGE_REL_ARM64_PAGEOFFSET_12A, IMAGE_REL_ARM64_BRANCH26]);
+        // The addend 9: in `immlo` (1) and `immhi` (2) of the `adrp`, in the
+        // immediate of the `add`.
+        assert_eq!(u32_at(&b, data), 0x9000_0000 | (1 << 29) | (2 << 5));
+        assert_eq!(u32_at(&b, data + 4), 0x9100_0000 | (9 << 10));
+        let riscv = Object { arch: Arch::Riscv64, os: Os::Windows, functions: vec![], data: vec![] };
+        assert!(write_object(&riscv).is_err());
+    }
+}

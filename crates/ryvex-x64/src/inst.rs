@@ -37,6 +37,18 @@ pub const CALLER_SAVED: u128 = (1 << RAX)
     | (1 << R11)
     | (0xffff << XMM0);
 
+/// The integer registers of the first four arguments of the Windows
+/// convention, by position; floats go to xmm0 to xmm3, by position too.
+pub const WIN64_INT_ARGS: [u8; 4] = [RCX, RDX, R8, R9];
+/// What a function of the Windows convention gives back as it found it:
+/// rbx, rsi, rdi, r12 to r15 (and rbp, the frame pointer), xmm6 to xmm15.
+pub const WIN64_CALLEE_SAVED: [u8; 17] = [RBX, RSI, RDI, R12, R13, R14, R15, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
+
+/// Registers a call of the Windows convention may overwrite: rax, rcx, rdx,
+/// r8 to r11, xmm0 to xmm5.
+pub const WIN64_CALLER_SAVED: u128 =
+    (1 << RAX) | (1 << RCX) | (1 << RDX) | (1 << R8) | (1 << R9) | (1 << R10) | (1 << R11) | (0x3f << XMM0);
+
 /// Operand size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Size {
@@ -284,15 +296,19 @@ pub enum Inst {
         dst: Reg,
         sym: String,
     },
+    /// `clobbers`: the registers the calling convention lets the callee
+    /// overwrite.
     CallSym {
         sym: String,
         args: Vec<Reg>,
         rets: Vec<Reg>,
+        clobbers: u128,
     },
     CallReg {
         target: Reg,
         args: Vec<Reg>,
         rets: Vec<Reg>,
+        clobbers: u128,
     },
     Syscall {
         args: Vec<Reg>,
@@ -449,7 +465,7 @@ impl MachInst for Inst {
                 args.iter_mut().for_each(|r| f(r, Use));
                 rets.iter_mut().for_each(|r| f(r, Def))
             }
-            Inst::CallReg { target, args, rets } => {
+            Inst::CallReg { target, args, rets, .. } => {
                 f(target, Use);
                 args.iter_mut().for_each(|r| f(r, Use));
                 rets.iter_mut().for_each(|r| f(r, Def))
@@ -487,7 +503,7 @@ impl MachInst for Inst {
 
     fn clobbers(&self) -> u128 {
         match self {
-            Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
+            Inst::CallSym { clobbers, .. } | Inst::CallReg { clobbers, .. } => *clobbers,
             Inst::Syscall { .. } => (1 << RCX) | (1 << R11),
             Inst::FNeg { .. } => 0,
             _ => 0,
@@ -499,11 +515,33 @@ impl MachInst for Inst {
 pub struct Frame {
     pub slot_offsets: Vec<i32>,
     pub spill_base: i32,
+    /// The registers saved in the frame: the general ones, then the XMM ones
+    /// (which only the Windows convention wants saved).
     pub saved: Vec<u8>,
     pub size: u32,
 }
 
 impl Frame {
+    /// Where the n-th saved register is, from rbp: the general registers
+    /// right below it, 8 bytes each; the XMM registers below them, whole, 16
+    /// bytes each at addresses that are multiples of 16.
+    pub fn saved_offset(&self, n: usize) -> i32 {
+        let general = self.saved.iter().filter(|&&r| r < XMM0).count();
+        if n < general {
+            -8 * (n as i32 + 1)
+        } else {
+            -((8 * general).next_multiple_of(16) as i32) - 16 * ((n - general) as i32 + 1)
+        }
+    }
+
+    /// The bytes the saved registers take below rbp.
+    pub fn saved_size(&self) -> u32 {
+        match self.saved.len() {
+            0 => 0,
+            n => (-self.saved_offset(n - 1)) as u32,
+        }
+    }
+
     pub fn offset(&self, at: FrameRef) -> i32 {
         match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
@@ -520,6 +558,10 @@ pub struct Asm {
     pub block_at: Vec<usize>,
     /// (position of the rel32, block)
     pub fixups: Vec<(usize, usize)>,
+    /// The code is for Windows: a function ends with `add rsp`, `pop rbp`,
+    /// `ret`, the instructions Windows knows as the end of a function when
+    /// it walks the stack, and not with `leave`.
+    pub windows: bool,
 }
 
 fn low(r: Reg) -> u8 {
@@ -537,7 +579,7 @@ fn xmm(r: Reg) -> Reg {
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![] }
+        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], windows: false }
     }
 
     fn b(&mut self, x: u8) {
@@ -681,6 +723,37 @@ impl Asm {
 
     fn fp(double: bool) -> u8 {
         if double { 0xf2 } else { 0xf3 }
+    }
+
+    /// Saves (or with `load`, gives back) a register the function must
+    /// preserve, in its place of the frame: `mov` for a general register,
+    /// `movaps` of the whole register for an XMM one.
+    pub fn saved_reg(&mut self, load: bool, frame: &Frame, n: usize) {
+        let (r, off) = (Reg::phys(frame.saved[n]), frame.saved_offset(n));
+        if r.num() >= XMM0 {
+            self.rm(None, false, &[0x0f, if load { 0x28 } else { 0x29 }], xmm(r), Reg::phys(RBP), off, false)
+        } else {
+            self.rm(None, true, &[if load { 0x8b } else { 0x89 }], r, Reg::phys(RBP), off, false)
+        }
+    }
+
+    /// Takes `size` bytes of stack, a page or more, as Windows wants it:
+    /// the system gives a stack its memory when the page below the last one
+    /// used is touched, and only then, so every page is read first, from the
+    /// highest. rsp itself moves once, by one `sub`: at every instruction
+    /// the size of the frame is known to who walks the stack. Uses r10 and
+    /// r11, which no convention gives a meaning at the entry of a function.
+    pub fn probe_stack(&mut self, size: u32) {
+        let (r10, r11) = (Reg::phys(R10), Reg::phys(R11));
+        self.mov_rr(Size::Q, r11, Reg::phys(RSP));
+        self.mov_imm(r10, (size / 4096) as u64);
+        let top = self.code.len();
+        self.alu_imm(Alu::Sub as u8, Size::Q, r11, 4096);
+        self.code.extend_from_slice(&[0x41, 0x85, 0x03]); // test [r11], eax
+        self.alu_imm(Alu::Sub as u8, Size::Q, r10, 1);
+        let back = top as i32 - (self.code.len() as i32 + 2);
+        self.code.extend_from_slice(&[0x75, back as i8 as u8]); // jnz top
+        self.alu_imm(Alu::Sub as u8, Size::Q, Reg::phys(RSP), size as i32);
     }
 
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
@@ -836,10 +909,17 @@ impl Asm {
             }
             Inst::Jcc { cc, target } => self.jump_to(&[0x0f, 0x80 + *cc as u8], *target),
             Inst::Ret { .. } => {
-                for (i, &r) in frame.saved.iter().enumerate() {
-                    self.rm(None, true, &[0x8b], Reg::phys(r), Reg::phys(RBP), -8 * (i as i32 + 1), false);
+                for n in 0..frame.saved.len() {
+                    self.saved_reg(true, frame, n);
                 }
-                self.code.extend_from_slice(&[0xc9, 0xc3]); // leave; ret
+                if self.windows {
+                    if frame.size > 0 {
+                        self.alu_imm(Alu::Add as u8, Size::Q, Reg::phys(RSP), frame.size as i32);
+                    }
+                    self.code.extend_from_slice(&[0x5d, 0xc3]); // pop rbp; ret
+                } else {
+                    self.code.extend_from_slice(&[0xc9, 0xc3]); // leave; ret
+                }
             }
             Inst::Ud2 => self.code.extend_from_slice(&[0x0f, 0x0b]),
             Inst::MovF { dst, src } => {

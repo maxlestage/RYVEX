@@ -18,8 +18,39 @@ pub struct Lowered {
     pub outgoing: u32,
 }
 
+/// A calling convention: where arguments and results are, and what a call
+/// keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Conv {
+    /// The System V convention, of Linux and the other Unix systems.
+    #[default]
+    SysV,
+    /// The convention of 64-bit Windows.
+    Win64,
+}
+
+impl Conv {
+    /// Where the arguments of a call go, and how many 8-byte words of stack
+    /// the call takes for them.
+    pub fn classify(self, types: &[Type]) -> (Vec<ArgLoc>, u32) {
+        match self {
+            Conv::SysV => classify(types),
+            Conv::Win64 => classify_win64(types),
+        }
+    }
+
+    /// The registers a call may overwrite.
+    pub fn caller_saved(self) -> u128 {
+        match self {
+            Conv::SysV => CALLER_SAVED,
+            Conv::Win64 => WIN64_CALLER_SAVED,
+        }
+    }
+}
+
 struct Lower<'a> {
     p: &'a Prepared,
+    conv: Conv,
     /// Whether the module defines a symbol: calls to the others set `al`.
     defined: &'a dyn Fn(&str) -> bool,
     code: VCode<Inst>,
@@ -29,6 +60,9 @@ struct Lower<'a> {
     outgoing: u32,
     /// Comparisons folded into the branch that reads them.
     fused: Vec<bool>,
+    /// The address of the result, which a function of the Windows convention
+    /// that receives one and returns nothing else gives back in rax.
+    sret: Option<Reg>,
 }
 
 pub fn op_size(t: Type) -> Size {
@@ -90,6 +124,24 @@ pub fn classify(types: &[Type]) -> (Vec<ArgLoc>, u32) {
     (locs, stack)
 }
 
+/// The Windows convention: the first four arguments in rcx, rdx, r8, r9 or,
+/// for floats, xmm0 to xmm3, the register being chosen by the position of the
+/// argument; the others on the stack, above the 32 bytes every call leaves
+/// for the callee to keep its register arguments in. `Stack(n)` is here the
+/// n-th word of that whole area: argument `n`, from the fifth.
+pub fn classify_win64(types: &[Type]) -> (Vec<ArgLoc>, u32) {
+    let locs = types
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match (i < 4, t.is_float()) {
+            (true, true) => ArgLoc::Reg(XMM0 + i as u8),
+            (true, false) => ArgLoc::Reg(WIN64_INT_ARGS[i]),
+            (false, _) => ArgLoc::Stack(i as u32),
+        })
+        .collect();
+    (locs, types.len().max(4) as u32)
+}
+
 /// The registers of the results of a call: integers in rax then rdx, floats
 /// in xmm0 then xmm1.
 pub fn result_regs(types: &[Type]) -> Vec<u8> {
@@ -113,9 +165,18 @@ pub fn result_regs(types: &[Type]) -> Vec<u8> {
 /// receives the number of vector registers holding arguments, as the System V
 /// convention wants for functions with variable arguments (the others ignore it).
 pub fn lower(p: &Prepared, defined: &dyn Fn(&str) -> bool) -> Lowered {
+    lower_for(p, defined, Conv::SysV)
+}
+
+/// Lowers a function that follows a calling convention, as do its calls.
+/// With the Windows convention, the calls for which the System V one sets
+/// `al` copy each float argument held in a register to the integer register
+/// of the same position, as functions with variable arguments want there.
+pub fn lower_for(p: &Prepared, defined: &dyn Fn(&str) -> bool, conv: Conv) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
+        conv,
         defined,
         code: VCode { blocks: vec![], classes: vec![] },
         vregs: vec![None; f.insts.len()],
@@ -123,6 +184,7 @@ pub fn lower(p: &Prepared, defined: &dyn Fn(&str) -> bool) -> Lowered {
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
+        sret: None,
     };
     for (bi, &b) in p.order.iter().enumerate() {
         if bi == 0 {
@@ -201,7 +263,12 @@ impl Lower<'_> {
 
     fn params(&mut self) {
         let f = &self.p.func;
-        let (locs, _) = classify(&f.params);
+        let (locs, _) = self.conv.classify(&f.params);
+        if self.conv == Conv::Win64 && f.sret && f.ret.is_none() {
+            let r = self.tmp(Class::Int);
+            self.e(Inst::Mov { s: Size::Q, dst: r, src: Reg::phys(RCX) });
+            self.sret = Some(r);
+        }
         let params: Vec<(Value, u32)> = f
             .block(f.entry())
             .insts
@@ -228,7 +295,7 @@ impl Lower<'_> {
 
     fn call(&mut self, args: &[Value], ret: Option<Type>, target: Result<String, Reg>, result: Option<Value>) {
         let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect();
-        let (locs, stack) = classify(&types);
+        let (locs, stack) = self.conv.classify(&types);
         self.outgoing = self.outgoing.max(stack * 8);
         let mut arg_regs = vec![];
         // Stack arguments first: they may need registers of their own.
@@ -252,10 +319,22 @@ impl Lower<'_> {
             Ok(sym) => !(self.defined)(sym),
             Err(_) => true,
         };
-        if external {
+        if external && self.conv == Conv::SysV {
             let vector = locs.iter().filter(|l| matches!(l, ArgLoc::Reg(r) if *r >= XMM0)).count();
             self.e(Inst::MovImm { dst: Reg::phys(RAX), imm: vector as u64 });
             arg_regs.push(Reg::phys(RAX));
+        }
+        // The Windows convention: a function with variable arguments reads
+        // them all as integers, so a float in one of the four registers is
+        // also given in the integer register of its position.
+        if external && self.conv == Conv::Win64 {
+            for (i, loc) in locs.iter().enumerate().take(4) {
+                if matches!(loc, ArgLoc::Reg(r) if *r >= XMM0) {
+                    let (int, float) = (Reg::phys(WIN64_INT_ARGS[i]), Reg::phys(XMM0 + i as u8));
+                    self.e(Inst::MovFI { s: Size::Q, dst: int, src: float });
+                    arg_regs.push(int);
+                }
+            }
         }
         // The results: the call's own, then those `result` reads after it.
         let mut results: Vec<(Value, Type)> = vec![];
@@ -277,9 +356,10 @@ impl Lower<'_> {
         let types: Vec<Type> = results.iter().map(|r| r.1).collect();
         let regs = result_regs(&types);
         let rets: Vec<Reg> = regs.iter().map(|&r| Reg::phys(r)).collect();
+        let clobbers = self.conv.caller_saved();
         match target {
-            Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: rets.clone() }),
-            Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: rets.clone() }),
+            Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: rets.clone(), clobbers }),
+            Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: rets.clone(), clobbers }),
         }
         for ((v, t), r) in results.into_iter().zip(rets) {
             let d = self.reg(v);
@@ -643,6 +723,10 @@ impl Lower<'_> {
                     let src = self.reg(x);
                     self.mov(t, Reg::phys(r), src);
                     rets.push(Reg::phys(r));
+                }
+                if let (Some(address), true) = (self.sret, rets.is_empty()) {
+                    self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RAX), src: address });
+                    rets.push(Reg::phys(RAX));
                 }
                 self.e(Inst::Ret { rets })
             }

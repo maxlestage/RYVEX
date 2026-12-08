@@ -2,13 +2,16 @@
 //! relocations, data), the register allocator, the preparation of the IR for
 //! instruction selection, and the writers of ELF objects and executables.
 
+pub mod coff;
 pub mod darwin;
 pub mod elf;
 pub mod ld64;
 pub mod macho;
+pub mod pe;
 pub mod prepare;
 pub mod regalloc;
 pub mod runtime;
+pub mod windows;
 
 use ryvex_ir::{Data, Linkage};
 
@@ -243,7 +246,7 @@ pub trait Backend {
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     match obj.os {
         Os::Linux => elf::write_object(obj),
-        Os::Windows => Err(Error("PE/COFF objects are not written yet".into())),
+        Os::Windows => coff::write_object(obj),
         Os::Macos => macho::write_object(obj),
     }
 }
