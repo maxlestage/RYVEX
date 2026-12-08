@@ -13,6 +13,11 @@ const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
 const SHF_INFO_LINK: u64 = 0x40;
+const SHF_TLS: u64 = 0x400;
+const STT_TLS: u8 = 6;
+/// The index of `.tdata` in an object that has thread-local variables: after
+/// the sections every object has.
+const TDATA: u16 = 10;
 
 fn machine(arch: Arch) -> Result<(u16, u32)> {
     match arch {
@@ -206,6 +211,9 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Aarch64, RelocKind::A64Call26) => 283,
         (Arch::Aarch64, RelocKind::A64AdrPage21) => 275,
         (Arch::Aarch64, RelocKind::A64AddLo12) => 277,
+        // R_AARCH64_TLSLE_ADD_TPREL_HI12, R_AARCH64_TLSLE_ADD_TPREL_LO12_NC.
+        (Arch::Aarch64, RelocKind::A64TlsLeHi12) => 549,
+        (Arch::Aarch64, RelocKind::A64TlsLeLo12) => 551,
         (Arch::Riscv64, RelocKind::Abs64) => 2,
         (Arch::Riscv64, RelocKind::RvCall) => 19,
         (Arch::Riscv64, RelocKind::RvPcrelHi20) => 23,
@@ -219,12 +227,25 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Ppc64le, RelocKind::PpcRel24) => 116,
         (Arch::Ppc64le, RelocKind::PpcRel16Ha) => 252,
         (Arch::Ppc64le, RelocKind::PpcRel16Lo) => 250,
+        // R_RISCV_TPREL_HI20, R_RISCV_TPREL_LO12_I.
+        (Arch::Riscv64, RelocKind::RvTprelHi20) => 29,
+        (Arch::Riscv64, RelocKind::RvTprelLo12I) => 30,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
 
 /// Writes a relocatable object, for a system linker.
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
+    write_object_with(obj, &HashSet::new())
+}
+
+/// Writes a relocatable object that has thread-local variables: the data
+/// objects named in `thread_locals` go to `.tdata`, where each thread gets
+/// its own copy of them, and their symbols are thread-local, as are the
+/// symbols of that set the object only refers to. Their addresses are
+/// reached through the thread pointer, with the relocations of the
+/// local-exec model (`A64TlsLe*`, `RvTprel*`).
+pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Result<Vec<u8>> {
     let arch = obj.arch;
     // Code: the functions one after the other.
     let mut text = vec![];
@@ -238,9 +259,17 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     }
     let mut rodata = vec![];
     let mut data = vec![];
+    let mut tdata = vec![];
+    let is_tls = |name: &str| thread_locals.contains(name);
     let mut data_at = vec![];
     for d in &obj.data {
-        let sec = if d.writable { &mut data } else { &mut rodata };
+        let sec = if is_tls(&d.name) {
+            &mut tdata
+        } else if d.writable {
+            &mut data
+        } else {
+            &mut rodata
+        };
         sec.resize(sec.len().next_multiple_of(d.align.max(1) as usize), 0);
         data_at.push(sec.len() as u64);
         sec.extend_from_slice(&d.bytes);
@@ -250,18 +279,21 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let mut locals = vec![];
     let mut globals = vec![];
     let mut index: HashMap<String, usize> = HashMap::new();
-    let mut add = |name: &str, linkage: Linkage, shndx: u16, value: u64, size: u64, is_func: bool| {
-        let info = (if linkage == Linkage::Export { 1 << 4 } else { 0 }) | if is_func { 2 } else { 1 };
+    // `kind`: 1 for data, 2 for a function, `STT_TLS` for a thread-local.
+    let mut add = |name: &str, linkage: Linkage, shndx: u16, value: u64, size: u64, kind: u8| {
+        let info = (if linkage == Linkage::Export { 1 << 4 } else { 0 }) | kind;
         let s = Sym { name: strtab.add(name), info, shndx, value, size };
         if linkage == Linkage::Export { globals.push(s) } else { locals.push(s) }
     };
     // Section symbols first, to keep them local.
     for f in obj.functions.iter().enumerate() {
         let (i, f) = f;
-        add(&f.name, f.linkage, 1, func_at[i], f.code.len() as u64, true);
+        add(&f.name, f.linkage, 1, func_at[i], f.code.len() as u64, 2);
     }
     for (i, d) in obj.data.iter().enumerate() {
-        add(&d.name, d.linkage, if d.writable { 3 } else { 2 }, data_at[i], d.bytes.len() as u64, false);
+        // In `.tdata`, the value is the offset in the block of a thread.
+        let (shndx, kind) = if is_tls(&d.name) { (TDATA, STT_TLS) } else { (if d.writable { 3 } else { 2 }, 1) };
+        add(&d.name, d.linkage, shndx, data_at[i], d.bytes.len() as u64, kind);
     }
     // Labels for the RISC-V pairs `auipc` + `addi`.
     let mut pcrel_labels: HashMap<(usize, u32), String> = HashMap::new();
@@ -270,7 +302,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             if r.kind == RelocKind::RvPcrelLo12I {
                 let at = r.addend as u32;
                 let name = format!(".Lpcrel_{i}_{at}");
-                add(&name, Linkage::Local, 1, func_at[i] + at as u64, 0, false);
+                add(&name, Linkage::Local, 1, func_at[i] + at as u64, 0, 0);
                 pcrel_labels.insert((i, at), name);
             }
         }
@@ -311,7 +343,8 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     undefined.sort();
     undefined.dedup();
     for u in &undefined {
-        globals.push(Sym { name: strtab.add(u), info: 1 << 4, shndx: 0, value: 0, size: 0 });
+        let kind = if is_tls(u) { STT_TLS } else { 0 };
+        globals.push(Sym { name: strtab.add(u), info: 1 << 4 | kind, shndx: 0, value: 0, size: 0 });
     }
     let first_global = locals.len() as u32 + 1;
     let all: Vec<Sym> = locals.into_iter().chain(globals).collect();
@@ -343,9 +376,16 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     }
     let mut rela_ro = vec![];
     let mut rela_data = vec![];
+    let mut rela_tdata = vec![];
     for (i, d) in obj.data.iter().enumerate() {
         for r in &d.relocs {
-            let sec = if d.writable { &mut rela_data } else { &mut rela_ro };
+            let sec = if is_tls(&d.name) {
+                &mut rela_tdata
+            } else if d.writable {
+                &mut rela_data
+            } else {
+                &mut rela_ro
+            };
             rela(sec, data_at[i] + r.offset as u64, RelocKind::Abs64, &r.symbol, r.addend)?;
         }
     }
@@ -373,6 +413,15 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     }
     // No executable stack.
     sections.push(Section::new(".note.GNU-stack", SHT_PROGBITS, 0, vec![], 1));
+    if obj.data.iter().any(|d| is_tls(&d.name)) {
+        let align = obj.data.iter().filter(|d| is_tls(&d.name)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
+        sections.push(Section::new(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata, align));
+        let mut s = Section::new(".rela.tdata", SHT_RELA, SHF_INFO_LINK, rela_tdata, 8);
+        s.link = 4;
+        s.info = TDATA as u32;
+        s.entsize = 24;
+        sections.push(s);
+    }
     write_elf(1, arch, 0, &[], &[], &sections)
 }
 
@@ -405,6 +454,11 @@ pub fn apply(kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64
         // macOS builds one for RYVEX.
         RelocKind::GotPcRel32 | RelocKind::A64GotPage21 | RelocKind::A64GotLo12 => {
             return Err(Error(format!("relocation {kind:?} is only written to Mach-O objects")));
+        }
+        // Thread-local variables need the thread pointer a C library sets
+        // up: the linker here builds no block for them.
+        RelocKind::A64TlsLeHi12 | RelocKind::A64TlsLeLo12 | RelocKind::RvTprelHi20 | RelocKind::RvTprelLo12I => {
+            return Err(Error(format!("relocation {kind:?} is only written to objects for a system linker")));
         }
         RelocKind::RvCall => {
             range(i32::try_from(rel).is_ok())?;
@@ -495,6 +549,11 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
         }
     }
     let page = segment_align(arch);
+    // Each segment starts where the one before ends, modulo the page: these
+    // ends are aligned as the most aligned data object wants, so that the
+    // offset of an object in its segment gives it its alignment.
+    let data_align = objs.iter().flat_map(|o| &o.data).map(|d| d.align).max().unwrap_or(1).clamp(1, 4096) as usize;
+    text.resize((headers + text.len()).next_multiple_of(data_align) - headers, 0);
     let text_end = BASE + headers as u64 + text.len() as u64;
     let ro_base = text_end.next_multiple_of(page) + text_end % page;
     let mut ro = vec![];
@@ -515,6 +574,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
             ro.extend_from_slice(&d.bytes);
         }
     }
+    ro.resize(ro.len().next_multiple_of(data_align), 0);
     let ro_end = ro_base + ro.len() as u64;
     let rw_base = ro_end.next_multiple_of(page) + ro_end % page;
     for (oi, o) in objs.iter().enumerate() {

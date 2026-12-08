@@ -12,19 +12,14 @@ use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
 use rustc_middle::mono::{MonoItem, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::output::OutputType;
-use rustc_target::spec::Arch;
-use ryvex_codegen::{Backend, Object};
+use ryvex_codegen::{Arch, Backend, Object};
 use ryvex_ir::{Linkage, Module, Term};
-use ryvex_x64::X64;
 
-use crate::context::ModuleCx;
+use crate::context::{ModuleCx, target_arch};
 use crate::function::lower_instance;
 use crate::shims;
 
 pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
-    if tcx.sess.target.arch != Arch::X86_64 {
-        tcx.dcx().fatal("RYVEX: only x86_64 targets are supported");
-    }
     let MonoItemPartitions { codegen_units, .. } = tcx.collect_and_partition_mono_items(());
     let mut cx = ModuleCx::new(tcx);
 
@@ -65,7 +60,18 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
     }
     shims::add_entry_wrapper(&mut cx);
     let level = opt_level(tcx);
+    // A thread-local in `.tdata` is only reached from the helper that gives
+    // its address, which the optimizer does not see: it is kept as an
+    // exported object is, with what it points to.
+    let mut kept = vec![];
+    for d in cx.module.data.iter_mut().filter(|d| d.linkage == Linkage::Local && cx.tls_symbols.contains(&d.name)) {
+        d.linkage = Linkage::Export;
+        kept.push(d.name.clone());
+    }
     ryvex_opt::optimize(&mut cx.module, level);
+    for d in cx.module.data.iter_mut().filter(|d| kept.contains(&d.name)) {
+        d.linkage = Linkage::Local;
+    }
     dump(&cx.module);
 
     let name = codegen_units
@@ -151,7 +157,8 @@ fn dump(module: &Module) {
     }
 }
 
-/// Compiles a module with the x86-64 backend and writes its object file.
+/// Compiles a module with the RYVEX backend of the target and writes its
+/// object file.
 fn write_module(
     tcx: TyCtxt<'_>,
     module: &Module,
@@ -159,16 +166,30 @@ fn write_module(
     tls_symbols: &std::collections::HashSet<String>,
     name: &str,
 ) -> PathBuf {
-    let mut obj: Object = match X64.compile(module) {
+    let arch = target_arch(tcx);
+    let backend: &dyn Backend = match arch {
+        Arch::X86_64 => &ryvex_x64::X64,
+        Arch::Aarch64 => &ryvex_a64::A64,
+        _ => &ryvex_rv64::Rv64,
+    };
+    let mut obj: Object = match backend.compile(module) {
         Ok(o) => o,
-        Err(e) => tcx.dcx().fatal(format!("RYVEX: x86-64 code generation failed: {e}")),
+        Err(e) => tcx.dcx().fatal(format!("RYVEX: {} code generation failed: {e}", arch.name())),
     };
     obj.functions.extend(raw);
-    let mut bytes = match ryvex_codegen::elf::write_object(&obj) {
+    // x86-64 objects are written without thread-locals, then patched; the
+    // others have theirs in `.tdata` (see `tls`).
+    let written = if arch == Arch::X86_64 {
+        ryvex_codegen::elf::write_object(&obj)
+    } else {
+        ryvex_codegen::elf::write_object_with(&obj, tls_symbols)
+    };
+    let mut bytes = match written {
         Ok(b) => b,
         Err(e) => tcx.dcx().fatal(format!("RYVEX: writing the object failed: {e}")),
     };
-    if !tls_symbols.is_empty()
+    if arch == Arch::X86_64
+        && !tls_symbols.is_empty()
         && let Err(e) = crate::tls::patch_object(&mut bytes, tls_symbols)
     {
         tcx.dcx().fatal(format!("RYVEX: patching thread-local relocations failed: {e}"));

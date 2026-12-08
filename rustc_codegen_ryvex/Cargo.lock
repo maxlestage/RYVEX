@@ -6,10 +6,20 @@ version = 4
 name = "rustc_codegen_ryvex"
 version = "0.1.0"
 dependencies = [
+ "ryvex-a64",
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-opt",
+ "ryvex-rv64",
  "ryvex-x64",
+]
+
+[[package]]
+name = "ryvex-a64"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
 ]
 
 [[package]]
@@ -27,6 +37,14 @@ version = "0.6.0"
 name = "ryvex-opt"
 version = "0.6.0"
 dependencies = [
+ "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-rv64"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
  "ryvex-ir",
 ]
 

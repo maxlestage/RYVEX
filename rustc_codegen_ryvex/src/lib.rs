@@ -4,11 +4,12 @@
 //! rustc loads it with `-Zcodegen-backend=path/to/librustc_codegen_ryvex.so`.
 //! For each crate, the backend asks rustc for the monomorphized items, lowers
 //! the MIR of every function to the RYVEX IR, turns statics and constants into
-//! RYVEX data objects, compiles the module with the RYVEX x86-64 backend and
-//! writes an ELF object that rustc then links with the system linker, next to
-//! the standard library compiled by LLVM. The code follows the System V
-//! calling convention as rustc's `FnAbi` describes it, so both sides call each
-//! other freely.
+//! RYVEX data objects, compiles the module with the RYVEX backend of the
+//! target architecture (x86-64, AArch64 or RISC-V 64) and writes an ELF object
+//! that rustc then links, next to the standard library compiled by LLVM. The
+//! code follows the calling convention of the target (System V, AAPCS64,
+//! LP64D) as rustc's `FnAbi` describes it, so both sides call each other
+//! freely.
 //!
 //! Layout of the crate:
 //! - [`driver`]: from the mono items to object files;
@@ -18,10 +19,13 @@
 //!   [`rvalue`], [`terminator`] and [`intrinsics`];
 //! - [`constants`]: constant values and allocations;
 //! - [`shims`]: the allocator shim and the C `main` entry wrapper;
-//! - [`atomics`]: small machine-code helpers for atomic operations;
+//! - [`atomics`]: small machine-code helpers for atomic operations (written
+//!   here for x86-64, taken from `ryvex_a64::helpers` and
+//!   `ryvex_rv64::helpers` otherwise);
 //! - [`wide`]: 128-bit integers, kept in memory as two halves;
 //! - [`simd`]: SIMD intrinsics, one lane at a time;
-//! - [`tls`]: thread-local statics.
+//! - [`tls`]: thread-local statics (the local-exec model on AArch64 and
+//!   RISC-V, an emulation over `pthread` keys on x86-64).
 //!
 //! Set `RYVEX_DUMP_IR=1` (or `RYVEX_DUMP_IR=<part of a symbol name>`) to print
 //! the generated IR on standard error, and `RYVEX_DUMP_BAD=1` to print the
@@ -29,9 +33,12 @@
 //!
 //! Not supported (a warning is emitted and the construct traps if reached):
 //! unwinding (build with `-C panic=abort`), inline and global assembly,
-//! arguments passed by value on the stack (`byval`), unsized arguments,
-//! `f16`/`f128`, SIMD vectors across `extern "C"` calls, and targets other
-//! than x86-64.
+//! unsized arguments, `f16`/`f128`, SIMD vectors across `extern "C"` calls,
+//! definitions of variadic functions, and targets other than x86-64, AArch64
+//! and RISC-V 64 on Linux. On x86-64, structures passed by value on the stack
+//! (`byval`); on AArch64, a structure of several `f32` that falls on the
+//! stack. On AArch64 and RISC-V, thread-locals use the local-exec model, which
+//! is right for executables only.
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -76,6 +83,7 @@ use rustc_middle::dep_graph::IncrCompSession;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::OutputFilenames;
 use rustc_session::{CodegenBackendInit, EarlySession, Session};
+use rustc_target::spec::Arch;
 
 /// The backend object rustc talks to.
 pub struct RyvexBackend;
@@ -86,12 +94,18 @@ impl CodegenBackend for RyvexBackend {
     }
 
     fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
-        // The baseline of x86-64: what every x86-64 processor has, and what
-        // the code RYVEX writes relies on.
+        // The baseline of each architecture: what every x86-64 processor
+        // has; Advanced SIMD and floats on AArch64; RV64GC on RISC-V. It is
+        // what the standard library of these targets is compiled for, and
+        // what the code RYVEX writes relies on (it uses less of it).
         let features = rustc_codegen_ssa::target_features::rust_target_features::<1>(
             sess,
             |f| std::iter::once(f).collect(),
-            |f| matches!(f, "x87" | "fxsr" | "sse" | "sse2"),
+            |f| match sess.target.arch {
+                Arch::AArch64 => matches!(f, "neon" | "fp-armv8"),
+                Arch::RiscV64 => matches!(f, "m" | "a" | "f" | "d" | "c" | "zicsr" | "zifencei"),
+                _ => matches!(f, "x87" | "fxsr" | "sse" | "sse2"),
+            },
         );
         let config = TargetConfig {
             rust_target_features: features,
@@ -104,8 +118,13 @@ impl CodegenBackend for RyvexBackend {
         (CodegenBackendInit::default(), config)
     }
 
-    fn target_cpu(&self, _sess: &Session) -> String {
-        "x86-64".to_string()
+    fn target_cpu(&self, sess: &Session) -> String {
+        match sess.target.arch {
+            Arch::AArch64 => "generic",
+            Arch::RiscV64 => "generic-rv64",
+            _ => "x86-64",
+        }
+        .to_string()
     }
 
     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {

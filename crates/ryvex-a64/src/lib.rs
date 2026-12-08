@@ -3,6 +3,7 @@
 //! and the convention of macOS on Apple Silicon (see [`darwin`]).
 
 pub mod darwin;
+pub mod helpers;
 pub mod inst;
 pub mod lower;
 

@@ -3,8 +3,10 @@
 A codegen backend for rustc that compiles Rust through RYVEX instead of LLVM:
 the MIR of every function is lowered to the RYVEX IR, optimized by `ryvex-opt`
 (`-C opt-level=0` → O0, `1`/`s`/`z` → O1, `2`/`3` → O2) and compiled by the
-x86-64 backend of RYVEX. The standard library stays the one rustup ships
-(compiled by LLVM); both sides call each other through the System V ABI.
+RYVEX backend of the target: x86-64, AArch64 or RISC-V 64, on Linux. The
+standard library stays the one rustup ships (compiled by LLVM); both sides
+call each other through the C and Rust calling conventions of the target
+(System V, AAPCS64, LP64D).
 
 It needs the nightly pinned in `rust-toolchain.toml`, with `rustc-dev`; it is
 not a member of the stable workspace.
@@ -19,6 +21,39 @@ rustc +nightly-2026-12-08 -Zcodegen-backend=$PWD/target/release/librustc_codegen
 For a Cargo project, `ryvex compiler use ryvex` then `ryvex build`, or
 `RUSTFLAGS="-Zcodegen-backend=... -C panic=abort" cargo +nightly-2026-12-08 build`.
 
+## Other architectures
+
+The backend follows the target of the session. The static musl targets are the
+ones that are tested; `rust-lld`, which rustup ships, links them without a
+cross toolchain:
+
+```sh
+rustup +nightly-2026-12-08 target add aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl
+rustc +nightly-2026-12-08 -Zcodegen-backend=$PWD/target/release/librustc_codegen_ryvex.so \
+    -C panic=abort --edition 2024 --target aarch64-unknown-linux-musl -C linker=rust-lld hello.rs
+rustc +nightly-2026-12-08 -Zcodegen-backend=$PWD/target/release/librustc_codegen_ryvex.so \
+    -C panic=abort --edition 2024 --target riscv64gc-unknown-linux-musl -C linker=rust-lld \
+    -C target-feature=+crt-static hello.rs
+qemu-aarch64 ./hello
+```
+
+`riscv64gc-unknown-linux-musl` links dynamically by default and then asks the
+linker for `-lgcc_s` and `-lc`, which rustup does not ship: `+crt-static` makes
+it use the self-contained musl, as the AArch64 target does by default.
+
+What differs from x86-64:
+- arguments follow AAPCS64 (structures up to 16 bytes in registers, homogeneous
+  float aggregates, larger ones by reference, the result address in `x8`,
+  128-bit integers in an even pair of registers or 16-byte aligned on the
+  stack) and LP64D (floats that overflow into integer registers, narrow
+  integers extended by the caller, variable arguments in integer registers);
+- atomic operations call the helpers of `ryvex_a64::helpers` and
+  `ryvex_rv64::helpers` (`ldaxr`/`stlxr` loops; `amoswap`, `amoadd` and
+  `lr`/`sc` loops, on the containing word for 1 and 2 bytes);
+- thread-locals live in `.tdata` and are reached with the local-exec model
+  (`R_AARCH64_TLSLE_ADD_TPREL_*`, `R_RISCV_TPREL_*`), which is right for
+  executables.
+
 ## Tests
 
 `tests/run.sh` builds the 21 programs of `tests/programs` with RYVEX and with
@@ -29,6 +64,17 @@ closures and iterators, 128-bit integers, threads, atomics, channels,
 thread-locals, async/await, FFI with libc (callbacks, variadic `printf`),
 `std::fs`, `std::process` and panics. All 21 give the same results as LLVM at
 each level, and the CI checks them at each push.
+
+`RYVEX_TARGET=aarch64-unknown-linux-musl` or
+`RYVEX_TARGET=riscv64gc-unknown-linux-musl` builds them for that target and
+runs both builds under `qemu-aarch64` or `qemu-riscv64` (qemu-user): the 21
+programs give the same results as LLVM at O0 and O2 on both.
+
+`tests/abi.sh` (same variables) checks the calling conventions across crates:
+it builds a library and a program that calls it, each with LLVM and with
+RYVEX, and the four combinations must print the same lines. On x86-64 it
+leaves out structures passed on the stack and 128-bit integers that do not
+find two registers (see below).
 
 ## Benchmarks
 
@@ -64,9 +110,21 @@ gap comes from what the optimizer does not do yet: no alias analysis (loads
 stay in memory across blocks), no vectorization (`core::arch` SIMD runs lane
 by lane), no inlining across crates.
 
+`RYVEX_TARGET` works as in `tests/run.sh`; the times are then those of the
+emulator, where the O2 code of RYVEX runs 1.2 to 3.1 times slower than LLVM's
+on AArch64.
+
 ## Not supported
 
 A warning is emitted and the construct traps if it is reached: unwinding
-(build with `-C panic=abort`), inline and global assembly, C structures passed
-by value on the stack, unsized arguments, `f16`/`f128`, SIMD vectors across `extern "C"` calls, and
-targets other than x86-64.
+(build with `-C panic=abort`), inline and global assembly, unsized arguments,
+`f16`/`f128`, SIMD vectors across `extern "C"` calls, definitions of variadic
+functions, and targets other than x86-64, AArch64 and RISC-V 64 on Linux. On
+x86-64, C structures passed by value on the stack; on AArch64, a structure of
+several `f32` that falls on the stack (after eight float arguments).
+
+Without a warning: on x86-64, a 128-bit integer argument that does not find
+two free registers is split between the last register and the stack, where
+the System V ABI puts it whole on the stack; on AArch64 and RISC-V,
+thread-locals use the local-exec model, so shared libraries with thread-locals
+are out, and the targets other than the two static musl ones are not tested.

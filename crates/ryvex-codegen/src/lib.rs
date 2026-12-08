@@ -196,6 +196,18 @@ pub enum RelocKind {
     PpcRel16Ha,
     /// PowerPC `addi` after `addis`: the low 16 bits of a relative address.
     PpcRel16Lo,
+    /// AArch64 `add ..., lsl #12`: bits 12 to 23 of the offset of a
+    /// thread-local variable from the thread pointer, in an executable (the
+    /// local-exec model). Only written to ELF objects.
+    A64TlsLeHi12,
+    /// AArch64 `add` after it: the low 12 bits of that offset.
+    A64TlsLeLo12,
+    /// RISC-V `lui`: the high 20 bits of the offset of a thread-local
+    /// variable from the thread pointer (local-exec). Only written to ELF
+    /// objects.
+    RvTprelHi20,
+    /// RISC-V `addi` after it: the low 12 bits of that offset.
+    RvTprelLo12I,
 }
 
 /// A place in code or data that receives the address of a symbol.

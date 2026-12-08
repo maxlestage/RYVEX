@@ -1,7 +1,7 @@
 //! Thread-local statics.
 //!
-//! RYVEX objects have no thread-local sections or relocations, so two
-//! schemes are used:
+//! On x86-64, RYVEX objects have no thread-local sections or relocations, so
+//! two schemes are used:
 //!
 //! * A thread-local static of the crate being compiled is emulated: its
 //!   initial value is ordinary data, and its address in the running thread
@@ -14,12 +14,19 @@
 //!   The object writer only knows PC-relative relocations, so the object is
 //!   patched after writing: the helper's relocation becomes
 //!   `R_X86_64_GOTTPOFF` and the symbol becomes `STT_TLS`.
+//!
+//! On AArch64 and RISC-V every thread-local static is real ELF TLS: one of
+//! the crate goes to `.tdata`, and the address of any comes from a helper of
+//! the RYVEX backend of the target (`tls_address`), which adds to the thread
+//! pointer an offset the linker knows: the local-exec model, for statics
+//! that end up in the executable itself, as all do in a statically linked
+//! program.
 
 use std::collections::HashSet;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::Instance;
-use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind};
+use ryvex_codegen::{Arch, CodeReloc, CompiledFunction, RelocKind};
 use ryvex_ir::{Data, Linkage, Reloc, Type, Value};
 
 use crate::context::ModuleCx;
@@ -32,8 +39,9 @@ fn control_name(symbol: &str) -> String {
 }
 
 impl ModuleCx<'_> {
-    /// Defines an emulated thread-local static of this crate.
-    pub fn define_thread_local(&mut self, def_id: DefId, symbol: String) {
+    /// Defines a thread-local static of this crate: emulated on x86-64, in
+    /// `.tdata` on the other targets.
+    pub fn define_thread_local(&mut self, def_id: DefId, symbol: String, linkage: Linkage) {
         let alloc = match self.tcx.eval_static_initializer(def_id) {
             Ok(a) => a,
             Err(_) => {
@@ -41,6 +49,12 @@ impl ModuleCx<'_> {
                 return;
             }
         };
+        if self.arch != Arch::X86_64 {
+            let data = self.alloc_to_data(symbol.clone(), alloc, linkage, true);
+            self.module.data.push(data);
+            self.tls_symbols.insert(symbol);
+            return;
+        }
         let template = format!("__ryvex_emutls_t.{symbol}");
         let size = alloc.inner().len() as u64;
         let align = alloc.inner().align.bytes();
@@ -66,6 +80,17 @@ impl ModuleCx<'_> {
         let name = format!("__ryvex_tls_addr.{symbol}");
         if self.defined.insert(name.clone()) {
             self.tls_symbols.insert(symbol.to_string());
+            match self.arch {
+                Arch::Aarch64 => {
+                    self.raw_functions.push(ryvex_a64::helpers::tls_address(&name, symbol));
+                    return name;
+                }
+                Arch::Riscv64 => {
+                    self.raw_functions.push(ryvex_rv64::helpers::tls_address(&name, symbol));
+                    return name;
+                }
+                _ => {}
+            }
             let code = vec![
                 0x48, 0x8b, 0x05, 0, 0, 0, 0, // mov rax, [rip + sym@gottpoff]
                 0x64, 0x48, 0x03, 0x04, 0x25, 0, 0, 0, 0,    // add rax, fs:[0]
@@ -87,7 +112,7 @@ impl FnCx<'_, '_> {
     /// The address of a thread-local static in the running thread.
     pub fn thread_local_address(&mut self, def_id: DefId) -> Value {
         let symbol = self.cx.symbol(Instance::mono(self.tcx, def_id));
-        if def_id.is_local() {
+        if def_id.is_local() && self.cx.arch == Arch::X86_64 {
             let control = self.bx().addr(control_name(&symbol));
             self.call("__emutls_get_address", vec![control], Some(Type::Ptr))
         } else {

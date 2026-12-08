@@ -3,9 +3,14 @@
 //! operations go through three small functions written here in machine code
 //! (`lock xadd`, `xchg`, `lock cmpxchg`); the others are loops of
 //! compare-and-exchange.
+//!
+//! On AArch64 and RISC-V the functions come from the RYVEX backend of the
+//! target (`ryvex_a64::helpers`, `ryvex_rv64::helpers`: exclusive loads and
+//! stores, `lr` / `sc`), and loads and stores go through them too: a plain
+//! load or store orders nothing on these processors.
 
 use rustc_middle::ty::GenericArgs;
-use ryvex_codegen::CompiledFunction;
+use ryvex_codegen::{Arch, CompiledFunction};
 use ryvex_ir::{BinOp, ICond, Inst, Linkage, Term, Type, Value};
 
 use crate::abi::{Repr, repr};
@@ -16,6 +21,10 @@ use crate::place::PlaceRef;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Helper {
+    /// Only on AArch64 and RISC-V.
+    Load,
+    /// Only on AArch64 and RISC-V.
+    Store,
     Xadd,
     Xchg,
     Cmpxchg,
@@ -61,6 +70,7 @@ fn helper_code(h: Helper, size: u32) -> Vec<u8> {
             c.push(0xc3);
             return c;
         }
+        Helper::Load | Helper::Store => unreachable!("plain loads and stores on x86-64"),
     }
     match size {
         1 => c.extend_from_slice(&[0x0f, 0xb6, 0xc0]), // movzx eax, al
@@ -74,11 +84,36 @@ fn helper_code(h: Helper, size: u32) -> Vec<u8> {
 impl ModuleCx<'_> {
     /// The name of a helper, defined in the module on first use.
     fn atomic_helper(&mut self, h: Helper, size: u32) -> String {
+        // The same operations under the names of the two other backends.
+        macro_rules! of_backend {
+            ($helpers:path) => {{
+                use $helpers as helpers;
+                let op = match h {
+                    Helper::Load => helpers::Atomic::Load,
+                    Helper::Store => helpers::Atomic::Store,
+                    Helper::Xadd => helpers::Atomic::Add,
+                    Helper::Xchg => helpers::Atomic::Swap,
+                    Helper::Cmpxchg => helpers::Atomic::CompareSwap,
+                    Helper::Fence => helpers::Atomic::Fence,
+                };
+                let name = helpers::atomic_name(op, size);
+                if self.defined.insert(name.clone()) {
+                    self.raw_functions.push(helpers::atomic(op, size));
+                }
+                return name;
+            }};
+        }
+        match self.arch {
+            Arch::Aarch64 => of_backend!(ryvex_a64::helpers),
+            Arch::Riscv64 => of_backend!(ryvex_rv64::helpers),
+            _ => {}
+        }
         let kind = match h {
             Helper::Xadd => "xadd",
             Helper::Xchg => "xchg",
             Helper::Cmpxchg => "cmpxchg",
             Helper::Fence => "fence",
+            Helper::Load | Helper::Store => unreachable!("plain loads and stores on x86-64"),
         };
         let name = format!("__ryvex_atomic_{kind}_{size}");
         if self.defined.insert(name.clone()) {
@@ -96,21 +131,22 @@ impl ModuleCx<'_> {
 
 impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub fn codegen_atomic(&mut self, name: &str, gargs: GenericArgs<'tcx>, ops: &[OpRef<'tcx>], dest: PlaceRef<'tcx>) {
+        // Aligned loads and stores of x86-64 are atomic and ordered.
+        let plain = self.cx.arch == Arch::X86_64;
         match name {
-            "atomic_load" => {
+            "atomic_load" if plain => {
                 let p = self.imm(ops[0]);
                 let op = self.load_operand(PlaceRef::new(p, dest.layout));
                 self.store_operand(op, dest.ptr);
                 return;
             }
-            "atomic_store" => {
+            "atomic_store" if plain => {
                 let p = self.imm(ops[0]);
                 self.store_operand(ops[1], p);
                 return;
             }
             "atomic_fence" => {
-                let f = self.cx.atomic_helper(Helper::Fence, 0);
-                self.call(&f, vec![], None);
+                self.atomic_fence();
                 return;
             }
             "atomic_singlethreadfence" => return,
@@ -132,6 +168,17 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             fx.store_operand(OpRef { val: OpVal::Imm(v), layout: dest.layout }, dest.ptr);
         };
         match name {
+            "atomic_load" => {
+                let f = self.cx.atomic_helper(Helper::Load, size);
+                let v = self.call(&f, vec![p], Some(Type::I64));
+                result(self, v);
+            }
+            "atomic_store" => {
+                let v = self.imm(ops[1]);
+                let v = self.atomic_word(v);
+                let f = self.cx.atomic_helper(Helper::Store, size);
+                self.call(&f, vec![p, v], None);
+            }
             "atomic_xchg" | "atomic_xadd" | "atomic_xsub" => {
                 let v = self.imm(ops[1]);
                 let mut v = self.atomic_word(v);
@@ -188,6 +235,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 result(self, c64);
             }
         }
+    }
+
+    /// A full memory barrier.
+    pub fn atomic_fence(&mut self) {
+        let f = self.cx.atomic_helper(Helper::Fence, 0);
+        self.call(&f, vec![], None);
     }
 
     fn cmpxchg(&mut self, size: u32, p: Value, old: Value, new: Value) -> (Value, Value) {

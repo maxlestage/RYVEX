@@ -34,7 +34,7 @@ pub fn add_entry_wrapper(cx: &mut ModuleCx<'_>) {
     let start = Instance::expect_resolve(tcx, typing_env, start_def_id, tcx.mk_args(&[main_ret.into()]), DUMMY_SP);
     let start_sym = cx.symbol(start);
     let fn_abi = cx.fn_abi_of_instance(start, ty::List::empty());
-    let sig = Signature::new(fn_abi, &tcx);
+    let sig = Signature::new(fn_abi, tcx);
     if sig.params.len() != 4 {
         tcx.dcx().fatal("RYVEX: unexpected signature of the start lang item");
     }

@@ -6,7 +6,10 @@
 #
 # Usage: bench/run.sh [program ...]
 # The backend must be built in release (`cargo build --release` in this
-# directory); RYVEX_BACKEND points at another build.
+# directory); RYVEX_BACKEND points at another build. RYVEX_TARGET builds for
+# aarch64-unknown-linux-musl or riscv64gc-unknown-linux-musl and runs under
+# qemu-aarch64 or qemu-riscv64, as tests/run.sh does: the times are then
+# those of the emulator, which only compare RYVEX with LLVM roughly.
 
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -15,6 +18,21 @@ toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.toml")
 backend=${RYVEX_BACKEND:-$root/target/release/librustc_codegen_ryvex.so}
 runs=${RUNS:-3}
 [ -f "$backend" ] || { echo "backend not found: $backend" >&2; exit 2; }
+
+emulator=""
+target_flags=""
+case ${RYVEX_TARGET:-} in
+    "") ;;
+    aarch64-*-linux-musl)
+        emulator="qemu-aarch64"
+        target_flags="--target $RYVEX_TARGET -C linker=rust-lld"
+        ;;
+    riscv64*-linux-musl)
+        emulator="qemu-riscv64"
+        target_flags="--target $RYVEX_TARGET -C linker=rust-lld -C target-feature=+crt-static"
+        ;;
+    *) echo "RYVEX_TARGET: no way to build and run for $RYVEX_TARGET here" >&2; exit 2 ;;
+esac
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/ryvex-bench.XXXXXX") || exit 2
 trap 'rm -rf "$work"' EXIT INT TERM
@@ -36,7 +54,7 @@ for p in $programs; do
         dir="$work/$p-$build" && mkdir -p "$dir"
         t0=$(now)
         if ! (cd "$dir" && rustc "+$toolchain" --edition 2024 -C panic=abort -C opt-level="$level" \
-            $backend_flag "$here/$p.rs" -o prog) >"$dir/build.log" 2>&1; then
+            $target_flags $backend_flag "$here/$p.rs" -o prog) >"$dir/build.log" 2>&1; then
             printf '%-8s %-10s  build failed\n' "$p" "$build"
             continue
         fi
@@ -44,7 +62,7 @@ for p in $programs; do
         times=""
         for _ in $(seq "$runs"); do
             r0=$(now)
-            "$dir/prog" >"$dir/out"
+            $emulator "$dir/prog" >"$dir/out"
             r1=$(now)
             times="$times $(ms "$r0" "$r1")"
         done

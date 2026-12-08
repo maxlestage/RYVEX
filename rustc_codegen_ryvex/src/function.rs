@@ -13,7 +13,7 @@ use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt};
 use rustc_target::callconv::FnAbi;
 use ryvex_ir::{BinOp, Block, Builder, CastOp, Function, Inst, Linkage, Term, Type, Value};
 
-use crate::abi::{ArgPass, Signature, scratch_size};
+use crate::abi::{ArgPass, Conv, Signature, scratch_size};
 use crate::context::ModuleCx;
 use crate::place::PlaceRef;
 
@@ -53,9 +53,10 @@ pub fn lower_instance<'tcx>(
     );
     let mir: &'tcx Body<'tcx> = tcx.arena.alloc(mir);
     let fn_abi = cx.fn_abi_of_instance(instance, ty::List::empty());
-    let sig = Signature::new(fn_abi, &tcx);
+    let sig = Signature::new(fn_abi, tcx);
     let mut func = Function::new(name.clone(), sig.params.clone(), sig.ret_type);
     func.extra_rets = sig.extra_rets.clone();
+    func.sret = sig.sret;
     func.linkage = linkage;
     let mut fx = FnCx {
         cx,
@@ -361,7 +362,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 locals.push(place);
                 continue;
             }
-            let pass = self.sig.args[abi_index].clone();
+            let Some(pass) = self.sig.args.get(abi_index).cloned() else {
+                // The `VaList` of a variadic function: no parameter carries it.
+                bug_unsupported(self, "the definition of a variadic function");
+                let p = self.alloca_layout(layout);
+                locals.push(PlaceRef::new(p, layout));
+                continue;
+            };
             abi_index += 1;
             match pass {
                 ArgPass::Indirect => {
@@ -391,20 +398,26 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     /// Stores the parameters of one argument into the memory of its local.
     fn store_param(&mut self, pass: &ArgPass, params: &[Value], next: &mut usize, place: PlaceRef<'tcx>) {
         match pass {
-            ArgPass::Parts { parts, cast } => {
+            ArgPass::Parts { parts, cast, pad, conv } => {
+                *next += pad.len();
+                let mut vals = vec![];
+                for &(t, _) in parts {
+                    // An integer that came extended to the whole register.
+                    let v = if *conv == Conv::Sext { self.int_resize(params[*next], t, false) } else { params[*next] };
+                    vals.push(v);
+                    *next += 1;
+                }
                 if *cast && place.layout.size.bytes() < scratch_size(0, parts) {
                     // Write the registers whole into a scratch area, then
                     // copy the bytes of the value.
                     let tmp = self.alloca(scratch_size(place.layout.size.bytes(), parts), 8);
-                    for &(_, off) in parts {
-                        self.store(params[*next], tmp, off as i64);
-                        *next += 1;
+                    for (&(_, off), v) in parts.iter().zip(vals) {
+                        self.store(v, tmp, off as i64);
                     }
                     self.memcpy(place.ptr, tmp, place.layout.size.bytes());
                 } else {
-                    for &(_, off) in parts {
-                        self.store(params[*next], place.ptr, off as i64);
-                        *next += 1;
+                    for (&(_, off), v) in parts.iter().zip(vals) {
+                        self.store(v, place.ptr, off as i64);
                     }
                 }
             }

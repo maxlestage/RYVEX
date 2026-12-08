@@ -313,7 +313,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     ) {
         let name = self.tcx.codegen_fn_attrs(instance.def_id()).symbol_name.map(|s| s.to_string());
         match name.as_deref() {
-            Some("llvm.x86.sse2.pause") => {}
+            // Hints of a loop that waits: nothing to do.
+            Some("llvm.x86.sse2.pause" | "llvm.aarch64.isb") => {}
+            Some("llvm.aarch64.dmb" | "llvm.aarch64.dsb") => self.atomic_fence(),
             other => {
                 let what = format!("the LLVM intrinsic {}", other.unwrap_or("?"));
                 self.unsupported(&what);

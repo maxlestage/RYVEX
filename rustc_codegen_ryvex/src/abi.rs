@@ -1,12 +1,21 @@
 //! Types and calling convention: how Rust values map to RYVEX values, and how
-//! rustc's `FnAbi` (the System V convention on x86-64) maps to the parameters
-//! and results of RYVEX functions.
+//! rustc's `FnAbi` (the System V convention on x86-64, AAPCS64 on AArch64,
+//! LP64D on RISC-V) maps to the parameters and results of RYVEX functions.
+//!
+//! rustc says how each argument is passed: a scalar, two, a structure cast
+//! to registers of given classes, a pointer to a copy. A RYVEX function
+//! takes scalars only, which the backend of the target puts in the argument
+//! registers of their class, in order, then on the stack; [`Registers`]
+//! covers what the conventions want beyond that.
 
 use rustc_abi::{BackendRepr, Float, HasDataLayout, Integer, Primitive, Reg, RegKind, Scalar, Size};
-use rustc_middle::ty::Ty;
 use rustc_middle::ty::layout::TyAndLayout;
+use rustc_middle::ty::{Ty, TyCtxt};
 use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
+use ryvex_codegen::Arch;
 use ryvex_ir::Type;
+
+use crate::context::target_arch;
 
 /// The RYVEX type of a scalar, if RYVEX has one (no 128-bit integers, no
 /// half or quadruple floats).
@@ -63,6 +72,19 @@ pub fn repr(layout: TyAndLayout<'_>) -> Repr {
     }
 }
 
+/// How the values of an argument are changed on their way to the registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conv {
+    /// As they are.
+    None,
+    /// An `i8` or an `i16` extended with its sign to an `i64`: RISC-V wants
+    /// the whole register to hold the value.
+    Sext,
+    /// Floats as the integers of their bits: the variable arguments of a
+    /// RISC-V call go in the integer registers.
+    FloatBits,
+}
+
 /// How one argument (or the result) crosses a call.
 #[derive(Clone, Debug)]
 pub enum ArgPass {
@@ -70,7 +92,10 @@ pub enum ArgPass {
     Ignore,
     /// Values read from the bytes of the value: (type, offset). `cast` marks
     /// a `PassMode::Cast`, whose parts may reach past the size of the value.
-    Parts { parts: Vec<(Type, u32)>, cast: bool },
+    /// `pad` are values without meaning passed before them, to fill the
+    /// registers the convention of the target leaves unused (see
+    /// [`Registers`]).
+    Parts { parts: Vec<(Type, u32)>, cast: bool, pad: Vec<Type>, conv: Conv },
     /// A pointer to the value.
     Indirect,
     /// A mode RYVEX does not implement (values on the stack, unsized values,
@@ -78,35 +103,57 @@ pub enum ArgPass {
     Unsupported(String),
 }
 
+/// The type a part of type `t` has in the signature.
+pub fn passed_type(t: Type, conv: Conv) -> Type {
+    match conv {
+        Conv::None => t,
+        Conv::Sext => Type::I64,
+        Conv::FloatBits => match t {
+            Type::F32 => Type::I32,
+            Type::F64 => Type::I64,
+            t => t,
+        },
+    }
+}
+
 impl ArgPass {
+    fn parts(parts: Vec<(Type, u32)>, cast: bool) -> ArgPass {
+        ArgPass::Parts { parts, cast, pad: vec![], conv: Conv::None }
+    }
+
     pub fn types(&self) -> Vec<Type> {
         match self {
             ArgPass::Ignore | ArgPass::Unsupported(_) => vec![],
-            ArgPass::Parts { parts, .. } => parts.iter().map(|p| p.0).collect(),
+            ArgPass::Parts { parts, pad, conv, .. } => {
+                pad.iter().copied().chain(parts.iter().map(|p| passed_type(p.0, *conv))).collect()
+            }
             ArgPass::Indirect => vec![Type::Ptr],
         }
     }
 }
 
-fn reg_type(reg: Reg) -> Option<Type> {
+/// The types of a register of a `PassMode::Cast`, in RYVEX values: one, or
+/// two for 16 bytes of integers.
+fn reg_types(reg: Reg) -> Option<Vec<Type>> {
     let size = reg.size.bytes();
     Some(match reg.kind {
         RegKind::Integer => match size {
-            1 => Type::I8,
-            2 => Type::I16,
-            3..=4 => Type::I32,
-            5..=8 => Type::I64,
+            1 => vec![Type::I8],
+            2 => vec![Type::I16],
+            3..=4 => vec![Type::I32],
+            5..=8 => vec![Type::I64],
+            9..=16 => vec![Type::I64, Type::I64],
             _ => return None,
         },
         RegKind::Float => match size {
-            4 => Type::F32,
-            8 => Type::F64,
+            4 => vec![Type::F32],
+            8 => vec![Type::F64],
             _ => return None,
         },
         // A small vector in the low bytes of an SSE register.
         RegKind::Vector { .. } => match size {
-            4 => Type::F32,
-            8 => Type::F64,
+            4 => vec![Type::F32],
+            8 => vec![Type::F64],
             _ => return None,
         },
         _ => return None,
@@ -117,22 +164,28 @@ fn reg_type(reg: Reg) -> Option<Type> {
 /// struct, then the "rest" registers.
 fn cast_parts(cast: &CastTarget, dl: &impl HasDataLayout) -> Option<Vec<(Type, u32)>> {
     let mut parts = vec![];
+    let mut push = |reg: Reg, at: Size| -> Option<()> {
+        let mut at = at.bytes() as u32;
+        for t in reg_types(reg)? {
+            parts.push((t, at));
+            at += t.bytes();
+        }
+        Some(())
+    };
     let mut off = Size::ZERO;
     for reg in &cast.prefix {
-        let t = reg_type(*reg)?;
         off = off.align_to(reg.scratch_align(dl));
-        parts.push((t, off.bytes() as u32));
+        push(*reg, off)?;
         off += reg.size;
     }
     let unit = cast.rest.unit;
-    let t = reg_type(unit)?;
     let mut at = match cast.rest_offset {
         Some(o) => o,
         None => off.align_to(unit.scratch_align(dl)),
     };
     let count = cast.rest.total.bytes().div_ceil(unit.size.bytes().max(1));
     for _ in 0..count {
-        parts.push((t, at.bytes() as u32));
+        push(unit, at)?;
         at += unit.size;
     }
     Some(parts)
@@ -144,10 +197,10 @@ pub fn arg_pass<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, dl: &impl HasDataLayout) -> 
         PassMode::Ignore => ArgPass::Ignore,
         PassMode::Direct(_) => match arg.layout.backend_repr {
             BackendRepr::Scalar(s) => match scalar_type(s) {
-                Some(t) => ArgPass::Parts { parts: vec![(t, 0)], cast: false },
+                Some(t) => ArgPass::parts(vec![(t, 0)], false),
                 // 128-bit integers go in two 64-bit registers.
                 None if matches!(s.primitive(), Primitive::Int(Integer::I128, _)) => {
-                    ArgPass::Parts { parts: vec![(Type::I64, 0), (Type::I64, 8)], cast: false }
+                    ArgPass::parts(vec![(Type::I64, 0), (Type::I64, 8)], false)
                 }
                 None => ArgPass::Unsupported(format!("passing `{}` directly", arg.layout.ty)),
             },
@@ -161,15 +214,13 @@ pub fn arg_pass<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, dl: &impl HasDataLayout) -> 
         },
         PassMode::Pair(..) => match arg.layout.backend_repr {
             BackendRepr::ScalarPair { a, b, b_offset } => match (scalar_type(a), scalar_type(b)) {
-                (Some(ta), Some(tb)) => {
-                    ArgPass::Parts { parts: vec![(ta, 0), (tb, b_offset.bytes() as u32)], cast: false }
-                }
+                (Some(ta), Some(tb)) => ArgPass::parts(vec![(ta, 0), (tb, b_offset.bytes() as u32)], false),
                 _ => ArgPass::Unsupported(format!("passing the pair `{}`", arg.layout.ty)),
             },
             _ => ArgPass::Unsupported(format!("passing the pair `{}`", arg.layout.ty)),
         },
         PassMode::Cast { cast, .. } => match cast_parts(cast, dl) {
-            Some(parts) => ArgPass::Parts { parts, cast: true },
+            Some(parts) => ArgPass::parts(parts, true),
             None => ArgPass::Unsupported(format!("passing `{}` cast to {cast:?}", arg.layout.ty)),
         },
         PassMode::Indirect { mode: IndirectMode::Pointer, .. } => ArgPass::Indirect,
@@ -180,6 +231,128 @@ pub fn arg_pass<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, dl: &impl HasDataLayout) -> 
     }
 }
 
+/// The argument registers of AArch64 or RISC-V a signature has used so far,
+/// counted as the RYVEX backend of the target gives them: each value takes
+/// the next register of its class, then 8 bytes of the stack.
+///
+/// The conventions of these targets ask for more in a few cases, where a
+/// value must not start in the next free register or be cut between the
+/// registers and the stack. Values without meaning (`pad`) are then passed
+/// first, to move the argument where the convention wants it:
+///
+/// - AArch64: a 128-bit integer starts in a register of even number, or at
+///   16 bytes on the stack; a structure in registers (two integers, or up
+///   to four floats of a homogeneous aggregate) is whole in registers or
+///   whole on the stack, and no later argument uses the registers it left;
+/// - RISC-V: a 128-bit integer whole on the stack is at 16 bytes there, and
+///   among variable arguments it starts in a register of even number.
+struct Registers {
+    arch: Arch,
+    ints: u32,
+    floats: u32,
+    /// 8-byte words of the stack.
+    stack: u32,
+}
+
+impl Registers {
+    fn take(&mut self, t: Type) {
+        let riscv = self.arch == Arch::Riscv64;
+        if t.is_float() && self.floats < 8 {
+            self.floats += 1;
+        } else if (!t.is_float() || riscv) && self.ints < 8 {
+            // RISC-V passes the floats its float registers cannot take in
+            // the integer registers left.
+            self.ints += 1;
+        } else {
+            self.stack += 1;
+        }
+    }
+
+    fn pad(&mut self, t: Type, pad: &mut Vec<Type>) {
+        self.take(t);
+        pad.push(t);
+    }
+
+    /// Places the parts of one argument; `wide` when it is aligned to 16
+    /// bytes (a 128-bit integer), `variadic` for a variable argument.
+    fn place(&mut self, pass: &mut ArgPass, wide: bool, variadic: bool) {
+        let ArgPass::Parts { parts, cast, pad, conv } = pass else {
+            if matches!(pass, ArgPass::Indirect) {
+                self.take(Type::Ptr);
+            }
+            return;
+        };
+        let n = parts.len() as u32;
+        let float = parts[0].0.is_float();
+        match self.arch {
+            Arch::Aarch64 => {
+                if wide && self.ints < 8 && self.ints % 2 == 1 {
+                    self.pad(Type::I64, pad);
+                }
+                // Parts that are not one structure are arguments of their
+                // own: a slice, the two halves of a pair.
+                let block = (*cast || wide) && n > 1;
+                if block && !float && self.ints + n > 8 {
+                    while self.ints < 8 {
+                        self.pad(Type::I64, pad);
+                    }
+                }
+                if block && float && self.floats + n > 8 {
+                    while self.floats < 8 {
+                        self.pad(Type::F64, pad);
+                    }
+                    if parts[0].0 == Type::F32 {
+                        // On the stack its floats are 4 bytes apart, not 8.
+                        let what = "passing a structure of several `f32` on the stack";
+                        *pass = ArgPass::Unsupported(what.into());
+                        return;
+                    }
+                }
+                if wide && self.ints == 8 && self.stack % 2 == 1 {
+                    self.pad(Type::I64, pad);
+                }
+            }
+            Arch::Riscv64 => {
+                if variadic {
+                    if float {
+                        *conv = Conv::FloatBits;
+                    }
+                    if wide && self.ints < 8 && self.ints % 2 == 1 {
+                        self.pad(Type::I64, pad);
+                    }
+                }
+                if wide && self.ints == 8 && self.stack % 2 == 1 {
+                    self.pad(Type::I64, pad);
+                }
+            }
+            _ => {}
+        }
+        for &(t, _) in parts.iter() {
+            self.take(passed_type(t, *conv));
+        }
+    }
+}
+
+/// Whether a value is aligned to 16 bytes where it is passed: a 128-bit
+/// integer, or a structure cast to one.
+fn is_wide<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>) -> bool {
+    match &arg.mode {
+        PassMode::Direct(_) => {
+            matches!(arg.layout.backend_repr, BackendRepr::Scalar(s) if matches!(s.primitive(), Primitive::Int(Integer::I128, _)))
+        }
+        PassMode::Cast { cast, .. } => cast.prefix.is_empty() && cast.rest.unit.size.bytes() == 16,
+        _ => false,
+    }
+}
+
+/// RISC-V: whether an `i8` or `i16` travels with its sign extended to the
+/// whole register, as the callee is told it does.
+fn sign_extended<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, pass: &ArgPass) -> bool {
+    let PassMode::Direct(attrs) = &arg.mode else { return false };
+    let narrow = matches!(pass, ArgPass::Parts { parts, .. } if matches!(parts[..], [(Type::I8 | Type::I16, 0)]));
+    narrow && attrs.arg_ext.is_some_and(|e| e.is_signed)
+}
+
 /// The RYVEX signature of a function with this ABI.
 pub struct Signature {
     pub ret: ArgPass,
@@ -187,24 +360,51 @@ pub struct Signature {
     pub params: Vec<Type>,
     pub ret_type: Option<Type>,
     pub extra_rets: Vec<Type>,
+    /// The result is written through a pointer, the first parameter, which
+    /// has a register of its own on AArch64 (the `sret` flag of the IR).
+    pub sret: bool,
 }
 
 impl Signature {
-    pub fn new<'tcx>(fn_abi: &FnAbi<'tcx, Ty<'tcx>>, dl: &impl HasDataLayout) -> Signature {
-        let ret = arg_pass(&fn_abi.ret, dl);
-        let args: Vec<ArgPass> = fn_abi.args.iter().map(|a| arg_pass(a, dl)).collect();
+    pub fn new<'tcx>(fn_abi: &FnAbi<'tcx, Ty<'tcx>>, tcx: TyCtxt<'tcx>) -> Signature {
+        let arch = target_arch(tcx);
+        let mut ret = arg_pass(&fn_abi.ret, &tcx);
+        let mut args: Vec<ArgPass> = fn_abi.args.iter().map(|a| arg_pass(a, &tcx)).collect();
+        let indirect = matches!(ret, ArgPass::Indirect);
+        // x86-64 is left as it always was: every value in the next register.
+        if arch != Arch::X86_64 {
+            if arch == Arch::Riscv64 && sign_extended(&fn_abi.ret, &ret) {
+                let ArgPass::Parts { conv, .. } = &mut ret else { unreachable!() };
+                *conv = Conv::Sext;
+            }
+            let mut regs = Registers { arch, ints: 0, floats: 0, stack: 0 };
+            if indirect && arch != Arch::Aarch64 {
+                regs.take(Type::Ptr);
+            }
+            for (i, (pass, abi)) in args.iter_mut().zip(&fn_abi.args).enumerate() {
+                if arch == Arch::Riscv64 && sign_extended(abi, pass) {
+                    let ArgPass::Parts { conv, .. } = pass else { unreachable!() };
+                    *conv = Conv::Sext;
+                }
+                let variadic = fn_abi.c_variadic && i >= fn_abi.fixed_count as usize;
+                regs.place(pass, is_wide(abi), variadic);
+            }
+        }
         let mut params = vec![];
-        if matches!(ret, ArgPass::Indirect) {
+        if indirect {
             params.push(Type::Ptr);
         }
         for a in &args {
             params.extend(a.types());
         }
         let (ret_type, extra_rets) = match &ret {
-            ArgPass::Parts { parts, .. } => (Some(parts[0].0), parts[1..].iter().map(|p| p.0).collect()),
+            ArgPass::Parts { .. } => {
+                let types = ret.types();
+                (Some(types[0]), types[1..].to_vec())
+            }
             _ => (None, vec![]),
         };
-        Signature { ret, args, params, ret_type, extra_rets }
+        Signature { ret, args, params, ret_type, extra_rets, sret: indirect && arch != Arch::X86_64 }
     }
 
     /// The first unsupported mode of the signature, if any.

@@ -2,6 +2,7 @@
 //! instructions): the LP64D calling convention, machine code written word by
 //! word, ELF objects and executables without any other tool.
 
+pub mod helpers;
 pub mod inst;
 pub mod lower;
 

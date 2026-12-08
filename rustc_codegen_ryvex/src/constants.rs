@@ -121,7 +121,7 @@ impl<'tcx> ModuleCx<'tcx> {
             return;
         }
         if tcx.is_thread_local_static(def_id) {
-            self.define_thread_local(def_id, name);
+            self.define_thread_local(def_id, name, linkage);
             return;
         }
         let alloc = match tcx.eval_static_initializer(def_id) {

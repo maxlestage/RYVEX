@@ -18,4 +18,6 @@ ryvex-ir = { path = "../crates/ryvex-ir" }
 ryvex-codegen = { path = "../crates/ryvex-codegen" }
 ryvex-opt = { path = "../crates/ryvex-opt" }
 ryvex-x64 = { path = "../crates/ryvex-x64" }
+ryvex-a64 = { path = "../crates/ryvex-a64" }
+ryvex-rv64 = { path = "../crates/ryvex-rv64" }
 

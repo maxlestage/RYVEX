@@ -8,6 +8,13 @@
 # The backend must already be built (`cargo build` in this directory); set
 # RYVEX_BACKEND to use another build of it, and RYVEX_OPT_LEVEL to build
 # with another optimization level (default 0).
+#
+# RYVEX_TARGET builds for another target than the host and runs the programs
+# under the emulator of its architecture: aarch64-unknown-linux-musl with
+# qemu-aarch64, riscv64gc-unknown-linux-musl with qemu-riscv64. The target
+# must be installed (`rustup target add` for the toolchain of
+# rust-toolchain.toml); the programs are linked statically by rust-lld, with
+# the C library the target comes with.
 
 set -u
 
@@ -17,6 +24,29 @@ backend=${RYVEX_BACKEND:-$root/target/debug/librustc_codegen_ryvex.so}
 toolchain=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.toml")
 rustc="rustc +$toolchain"
 flags="--edition 2024 -C panic=abort -C opt-level=${RYVEX_OPT_LEVEL:-0}"
+
+# What runs a program: nothing on the host, an emulator for another target.
+run=""
+target=${RYVEX_TARGET:-}
+if [ -n "$target" ]; then
+    flags="$flags --target $target -C linker=rust-lld"
+    case $target in
+        aarch64-*-linux-musl) run="qemu-aarch64" ;;
+        riscv64*-linux-musl)
+            run="qemu-riscv64"
+            # This target links to a shared C library unless told otherwise.
+            flags="$flags -C target-feature=+crt-static"
+            ;;
+        *)
+            echo "RYVEX_TARGET: no way to build and run for $target here" >&2
+            exit 2
+            ;;
+    esac
+    if ! command -v "$run" >/dev/null 2>&1; then
+        echo "$run not found: it runs the programs built for $target" >&2
+        exit 2
+    fi
+fi
 
 if [ ! -f "$backend" ]; then
     echo "backend not found: $backend (run cargo build in rustc_codegen_ryvex first)" >&2
@@ -60,9 +90,9 @@ for src in $programs; do
         detail="the RYVEX build failed"
         sed 's/^/    /' "$dir/ryvex.log" | head -n 20 >&2
     else
-        "$dir/llvm/prog" >"$dir/llvm.out" 2>/dev/null
+        $run "$dir/llvm/prog" >"$dir/llvm.out" 2>/dev/null
         llvm_code=$?
-        "$dir/ryvex/prog" >"$dir/ryvex.out" 2>/dev/null
+        $run "$dir/ryvex/prog" >"$dir/ryvex.out" 2>/dev/null
         ryvex_code=$?
         if [ $llvm_code -ne $ryvex_code ]; then
             status="FAIL"

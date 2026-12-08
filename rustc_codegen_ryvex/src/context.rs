@@ -11,12 +11,25 @@ use rustc_middle::ty::layout::{
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypingEnv};
 use rustc_span::Span;
 use rustc_target::callconv::FnAbi;
-use ryvex_codegen::CompiledFunction;
+use ryvex_codegen::{Arch, CompiledFunction};
 use ryvex_ir::{Data, Linkage, Module, Reloc};
+
+/// The RYVEX architecture of the target of the session; a fatal error for
+/// the targets RYVEX has no backend for.
+pub fn target_arch(tcx: TyCtxt<'_>) -> Arch {
+    match tcx.sess.target.arch {
+        rustc_target::spec::Arch::X86_64 => Arch::X86_64,
+        rustc_target::spec::Arch::AArch64 => Arch::Aarch64,
+        rustc_target::spec::Arch::RiscV64 => Arch::Riscv64,
+        _ => tcx.dcx().fatal("RYVEX: only x86_64, aarch64 and riscv64 targets are supported"),
+    }
+}
 
 /// Everything shared by the functions of one RYVEX module.
 pub struct ModuleCx<'tcx> {
     pub tcx: TyCtxt<'tcx>,
+    /// The architecture code is generated for.
+    pub arch: Arch,
     pub module: Module,
     /// Machine-code helpers written directly (see `atomics`), added to the
     /// object after compilation.
@@ -28,7 +41,9 @@ pub struct ModuleCx<'tcx> {
     pub defined: HashSet<String>,
     /// Counter for the names of local data objects.
     next_data: u32,
-    /// Thread-local symbols of other crates used by the module (see `tls`).
+    /// Thread-local symbols the object writer must know (see `tls`): on
+    /// x86-64 those of other crates the module uses, on the other targets
+    /// every one it defines or uses.
     pub tls_symbols: HashSet<String>,
     /// Constructs reported as unsupported, each once.
     reported: BTreeSet<String>,
@@ -38,6 +53,7 @@ impl<'tcx> ModuleCx<'tcx> {
     pub fn new(tcx: TyCtxt<'tcx>) -> ModuleCx<'tcx> {
         ModuleCx {
             tcx,
+            arch: target_arch(tcx),
             module: Module::default(),
             raw_functions: vec![],
             alloc_symbols: HashMap::new(),

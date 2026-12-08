@@ -10,10 +10,25 @@ use rustc_span::Spanned;
 use rustc_span::{DUMMY_SP, Span};
 use ryvex_ir::{Inst, Term, Type, Value};
 
-use crate::abi::{ArgPass, Signature, scratch_size};
+use crate::abi::{ArgPass, Conv, Signature, passed_type, scratch_size};
 use crate::function::FnCx;
 use crate::operand::{OpRef, OpVal};
 use crate::place::PlaceRef;
+
+/// Whether inline assembly is only instructions that tell the processor the
+/// program waits (`pause`, `yield`, `isb`) or do nothing, between assembler
+/// options.
+fn is_wait_hint(template: &[rustc_ast::InlineAsmTemplatePiece]) -> bool {
+    let mut text = String::new();
+    for piece in template {
+        match piece {
+            rustc_ast::InlineAsmTemplatePiece::String(s) => text.push_str(s),
+            rustc_ast::InlineAsmTemplatePiece::Placeholder { .. } => return false,
+        }
+    }
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with(".option"));
+    lines.all(|l| matches!(l, "pause" | "yield" | "isb" | "nop" | ".insn i 0x0F, 0, x0, x0, 0x010"))
+}
 
 /// What a call jumps to.
 pub enum Callee {
@@ -60,8 +75,17 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             TerminatorKind::Yield { .. } => {
                 self.unsupported("coroutine yields");
             }
-            TerminatorKind::InlineAsm { .. } => {
-                self.unsupported("inline assembly");
+            TerminatorKind::InlineAsm { template, operands, targets, .. } => {
+                // The hint of a loop that waits (`core::hint::spin_loop` on
+                // RISC-V) is the one piece of assembly RYVEX knows: nothing
+                // has to be done for it.
+                match targets.first() {
+                    Some(&target) if operands.is_empty() && is_wait_hint(template) => {
+                        let b = self.block(target);
+                        self.jump(b);
+                    }
+                    _ => self.unsupported("inline assembly"),
+                }
             }
         }
     }
@@ -116,8 +140,14 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     fn lower_return(&mut self) {
         let place = self.locals[mir::RETURN_PLACE];
         match self.sig.ret.clone() {
-            ArgPass::Parts { parts, .. } => {
-                let vals: Vec<Value> = parts.iter().map(|&(t, off)| self.load(t, place.ptr, off as i64)).collect();
+            ArgPass::Parts { parts, conv, .. } => {
+                let vals: Vec<Value> = parts
+                    .iter()
+                    .map(|&(t, off)| {
+                        let v = self.load(t, place.ptr, off as i64);
+                        self.passed_value(v, conv)
+                    })
+                    .collect();
                 for (n, &v) in vals.iter().enumerate().skip(1) {
                     self.push(Inst::RetExtra(n as u32, v), None);
                 }
@@ -205,7 +235,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             Some(i) => self.cx.fn_abi_of_instance(i, extra_args),
             None => self.cx.fn_abi_of_fn_ptr(sig, extra_args),
         };
-        let csig = Signature::new(fn_abi, &tcx);
+        let csig = Signature::new(fn_abi, tcx);
         if let Some(what) = csig.unsupported() {
             let what = what.to_string();
             self.unsupported(&what);
@@ -277,14 +307,18 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub fn emit_call(&mut self, callee: Callee, args: Vec<Value>, csig: &Signature, dest: PlaceRef<'tcx>) {
         let ret = csig.ret_type;
         let call = match callee {
-            Callee::Symbol(s) => self.push(Inst::Call(s, args, false), ret),
-            Callee::Pointer(p) => self.push(Inst::CallInd(p, args, false), ret),
+            Callee::Symbol(s) => self.push(Inst::Call(s, args, csig.sret), ret),
+            Callee::Pointer(p) => self.push(Inst::CallInd(p, args, csig.sret), ret),
         };
         let mut results = vec![call];
         for (n, &t) in csig.extra_rets.iter().enumerate() {
             results.push(self.push(Inst::Result(call, n as u32 + 1), Some(t)));
         }
-        if let ArgPass::Parts { parts, cast } = &csig.ret {
+        if let ArgPass::Parts { parts, cast, conv, .. } = &csig.ret {
+            if *conv == Conv::Sext {
+                // The result came extended to the whole register.
+                results[0] = self.int_resize(results[0], parts[0].0, false);
+            }
             let size = dest.layout.size.bytes();
             if *cast && size < scratch_size(0, parts) {
                 let tmp = self.alloca(scratch_size(size, parts), 8);
@@ -304,36 +338,27 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub fn push_arg(&mut self, op: OpRef<'tcx>, pass: &ArgPass, is_move: bool, out: &mut Vec<Value>) {
         match pass {
             ArgPass::Ignore | ArgPass::Unsupported(_) => {}
-            ArgPass::Parts { parts, cast } => {
-                if !cast {
-                    match (op.val, parts.len()) {
-                        (OpVal::Imm(v), 1) => {
-                            let v = self.convert_scalar(v, parts[0].0);
-                            out.push(v);
-                            return;
-                        }
-                        (OpVal::Pair(a, b), 2) => {
-                            let a = self.convert_scalar(a, parts[0].0);
-                            let b = self.convert_scalar(b, parts[1].0);
-                            out.push(a);
-                            out.push(b);
-                            return;
-                        }
-                        (OpVal::Mem(p), _) => {
-                            for &(t, off) in parts {
-                                let v = self.load(t, p, off as i64);
-                                out.push(v);
-                            }
-                            return;
-                        }
-                        _ => {}
-                    }
+            ArgPass::Parts { parts, cast, pad, conv } => {
+                // Registers the convention leaves unused.
+                for &t in pad {
+                    let v = self.undef(t);
+                    out.push(v);
                 }
-                // Through a scratch area large enough for every register.
-                let tmp = self.alloca(scratch_size(op.layout.size.bytes(), parts), 16);
-                self.store_operand(op, tmp);
-                for &(t, off) in parts {
-                    let v = self.load(t, tmp, off as i64);
+                let vals: Vec<Value> = match (op.val, parts.len()) {
+                    (OpVal::Imm(v), 1) if !cast => vec![self.convert_scalar(v, parts[0].0)],
+                    (OpVal::Pair(a, b), 2) if !cast => {
+                        vec![self.convert_scalar(a, parts[0].0), self.convert_scalar(b, parts[1].0)]
+                    }
+                    (OpVal::Mem(p), _) if !cast => parts.iter().map(|&(t, off)| self.load(t, p, off as i64)).collect(),
+                    _ => {
+                        // Through a scratch area large enough for every register.
+                        let tmp = self.alloca(scratch_size(op.layout.size.bytes(), parts), 16);
+                        self.store_operand(op, tmp);
+                        parts.iter().map(|&(t, off)| self.load(t, tmp, off as i64)).collect()
+                    }
+                };
+                for v in vals {
+                    let v = self.passed_value(v, *conv);
                     out.push(v);
                 }
             }
@@ -344,6 +369,16 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 };
                 out.push(p);
             }
+        }
+    }
+
+    /// A part of an argument or of a result as the signature passes it.
+    fn passed_value(&mut self, v: Value, conv: Conv) -> Value {
+        let t = self.ty(v);
+        match conv {
+            Conv::None => v,
+            Conv::Sext => self.int_resize(v, Type::I64, true),
+            Conv::FloatBits => self.bitcast(v, passed_type(t, conv)),
         }
     }
 
@@ -371,7 +406,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let def_id = tcx.require_lang_item(item, DUMMY_SP);
         let instance = Instance::mono(tcx, def_id);
         let fn_abi = self.cx.fn_abi_of_instance(instance, ty::List::empty());
-        let csig = Signature::new(fn_abi, &tcx);
+        let csig = Signature::new(fn_abi, tcx);
         let mut ir_args = vec![];
         for (op, pass) in args.into_iter().zip(csig.args.clone()) {
             self.push_arg(op, &pass, false, &mut ir_args);
@@ -410,7 +445,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             _ => {
                 let fn_abi = self.cx.fn_abi_of_instance(drop_fn, ty::List::empty());
-                let csig = Signature::new(fn_abi, &tcx);
+                let csig = Signature::new(fn_abi, tcx);
                 let mut args = vec![p.ptr];
                 if let Some(m) = p.meta {
                     args.push(m);
