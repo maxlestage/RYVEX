@@ -913,6 +913,69 @@ b0:
     check_same(&m, &o);
 }
 
+// --- constload ---
+
+#[test]
+fn constload_reads_read_only_data() {
+    let m = apply_module(
+        "data @table align 8 = \"\\x01\\x80\\x00\\x00\\x00\\x00\\xf0\\x3f\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\" { 8: @main }
+data mut @cells align 1 = \"\\x05\"
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @table
+  v1:i8 = load v0
+  v2:i16 = load v0
+  v3:i64 = load v0+8
+  v4:i8 = load v0+16
+  v5:ptr = addr @cells
+  v6:i8 = load v5
+  v7:i64 = sext v1
+  v8:i64 = zext v2
+  v9:i64 = add v7, v8
+  v10:i64 = zext v6
+  v11:i64 = add v9, v10
+  ret v11
+}",
+        constload::run,
+    );
+    let f = main_of(&m);
+    // The two first loads only: the relocation, the end of the object and
+    // the writable cell are left alone.
+    assert_eq!(count(f, |i| matches!(i, Inst::Load(..))), 3, "{f}");
+}
+
+// --- fold: known bits ---
+
+#[test]
+fn fold_drops_masks_of_known_bits() {
+    let f = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 2, 1
+  v1:i8 = iconst -3
+  store v1, v0
+  v2:i8 = load v0
+  v3:i8 = iconst 0
+  v4:i8 = icmp slt v2, v3
+  v5:i8 = neg v4
+  v6:i64 = zext v5
+  v7:i64 = iconst 7
+  v8:i64 = lshr v6, v7
+  v9:i64 = iconst 1
+  v10:i64 = and v8, v9
+  v11:i64 = iconst 3
+  v12:i64 = shl v10, v11
+  v13:i64 = iconst 2
+  v14:i64 = and v12, v13
+  v15:i64 = add v12, v14
+  ret v15
+}",
+        fold::run,
+    );
+    let main = main_of(&f);
+    assert_eq!(count(main, |i| matches!(i, Inst::Bin(BinOp::And | BinOp::LShr, ..))), 0, "{main}");
+}
+
 // --- globaldce ---
 
 #[test]

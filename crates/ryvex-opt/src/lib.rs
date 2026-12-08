@@ -2,14 +2,16 @@
 //!
 //! Each function pass lives in its own module and has a `run(&mut Function) ->
 //! bool` (whether it changed something), so that it can be used and tested
-//! alone; the module passes ([`inline`], [`globaldce`]) take a `&mut Module`.
+//! alone; the module passes ([`constload`], [`inline`], [`globaldce`]) take a `&mut
+//! Module`.
 //! [`optimize`] chains them by [`Level`]:
 //!
 //! - `O0` changes nothing;
-//! - `O1` runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
+//! - `O1` reads loads from read-only data as constants ([`constload`]), then
+//!   runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
 //!   [`fold`], [`dce`];
-//! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], then [`inline`] and
-//!   [`globaldce`] over the module, and repeats the whole until nothing
+//! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], then [`constload`],
+//!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
 //!   changes (or a bound on the rounds is reached).
 //!
 //! Both end with [`compact`], which renumbers the values. In debug builds the
@@ -17,6 +19,7 @@
 //! panics with the name of the pass and the function as it was left.
 
 pub mod compact;
+pub mod constload;
 pub mod dce;
 pub mod fold;
 pub mod globaldce;
@@ -157,6 +160,7 @@ pub fn optimize(m: &mut Module, level: Level) {
     match level {
         Level::O0 => {}
         Level::O1 => {
+            constload::run(m);
             for f in &mut m.functions {
                 optimize_function(f, Level::O1);
             }
@@ -164,7 +168,7 @@ pub fn optimize(m: &mut Module, level: Level) {
         Level::O2 => {
             let check = cfg!(debug_assertions) && verify::module(m).is_ok();
             for _ in 0..MODULE_ROUNDS {
-                let mut changed = false;
+                let mut changed = run_module_pass(m, "constload", constload::run, check);
                 for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
                     changed |= run_passes(f, O2_PASSES, FUNCTION_ROUNDS);
                 }

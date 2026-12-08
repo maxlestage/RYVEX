@@ -8,6 +8,12 @@
 //! constants (`(x + 1) + 2` is `x + 3`, `(x - 1) + 3` is `x + 2`), cast
 //! chains, and a canonical form:
 //! constants to the right of commutative operations and comparisons.
+//!
+//! The bits a value may have set are tracked through constants, comparisons,
+//! extensions and shifts, so that a mask that keeps them all (`and x, 1` of a
+//! value that is 0 or 1) goes away, and a mask that keeps none of them is 0.
+//! The sign bit of a negated comparison, `lshr (zext (neg c)), w - 1`, is the
+//! comparison itself: front-ends make that from vector masks.
 
 use crate::util::{ConstPool, Replacements, const_bits, float_of, int_const, remove_marked};
 use ryvex_ir::analysis::Cfg;
@@ -157,6 +163,40 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
     }
 }
 
+/// The bits `v` may have set: a clear bit is known to be 0.
+fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
+    let Some(ty) = f.ty(v) else { return u64::MAX };
+    let all = ty.mask();
+    if depth == 0 || !ty.is_int() {
+        return all;
+    }
+    let p = |x: Value| possible_bits(f, x, depth - 1);
+    let r = match *f.inst(v) {
+        Inst::Iconst(c) => c,
+        Inst::Icmp(..) | Inst::Fcmp(..) => 1,
+        Inst::Cast(CastOp::Zext, x) => p(x) & f.ty(x).map_or(all, Type::mask),
+        Inst::Cast(CastOp::Trunc, x) => p(x),
+        Inst::Bin(BinOp::And, a, b) => p(a) & p(b),
+        Inst::Bin(BinOp::Or | BinOp::Xor, a, b) => p(a) | p(b),
+        Inst::Bin(BinOp::LShr, a, k) => match int_const(f, k) {
+            Some(k) if k < ty.bits() as u64 => p(a) >> k,
+            _ => all,
+        },
+        Inst::Bin(BinOp::Shl, a, k) => match int_const(f, k) {
+            Some(k) if k < ty.bits() as u64 => p(a) << k,
+            _ => all,
+        },
+        Inst::Select(_, a, b) => p(a) | p(b),
+        _ => all,
+    };
+    r & all
+}
+
+/// Whether `v` is a comparison or another value that is 0 or 1.
+fn is_bool(f: &Function, v: Value) -> bool {
+    possible_bits(f, v, 6) & !1 == 0
+}
+
 fn simplify_int_bin(f: &mut Function, op: BinOp, a: Value, b: Value, ty: Type, pool: &mut ConstPool) -> Option<Simple> {
     use BinOp::*;
     let ca = int_const(f, a);
@@ -181,6 +221,22 @@ fn simplify_int_bin(f: &mut Function, op: BinOp, a: Value, b: Value, ty: Type, p
         {
             return Some(Simple::Value(a));
         }
+        // The top bit of a negated 0-or-1 value of width w, moved to bit 0:
+        // lshr (zext (neg c)), w - 1 is c.
+        if op == LShr
+            && let Some(k) = cb
+            && let Inst::Cast(CastOp::Zext, n) = *f.inst(a)
+            && let Inst::Unary(UnOp::Neg, c) = *f.inst(n)
+            && f.ty(n).is_some_and(|t| k == t.bits() as u64 - 1)
+            && is_bool(f, c)
+            && let Some(tc) = f.ty(c)
+        {
+            return Some(match tc.bits().cmp(&ty.bits()) {
+                std::cmp::Ordering::Equal => Simple::Value(c),
+                std::cmp::Ordering::Less => Simple::Inst(Inst::Cast(CastOp::Zext, c)),
+                std::cmp::Ordering::Greater => Simple::Inst(Inst::Cast(CastOp::Trunc, c)),
+            });
+        }
         if ca == Some(0) {
             return Some(Simple::Const(0));
         }
@@ -193,6 +249,8 @@ fn simplify_int_bin(f: &mut Function, op: BinOp, a: Value, b: Value, ty: Type, p
             (Mul | SDiv | UDiv, 1) => return Some(Simple::Value(a)),
             (SRem | URem, 1) => return Some(Simple::Const(0)),
             (And, m) if m == mask => return Some(Simple::Value(a)),
+            (And, m) if possible_bits(f, a, 6) & !m == 0 => return Some(Simple::Value(a)),
+            (And, m) if possible_bits(f, a, 6) & m == 0 => return Some(Simple::Const(0)),
             (Or, m) if m == mask => return Some(Simple::Const(mask)),
             // Only when it lets the constants meet: (x +- c1) - c2.
             (Sub, c) if matches!(*f.inst(a), Inst::Bin(Add | Sub, _, c1) if int_const(f, c1).is_some()) => {
