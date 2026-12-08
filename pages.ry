@@ -1,0 +1,54 @@
+# The other pages: legal notice, privacy, the page not found, offline.
+
+use textes
+use icones
+use mise_en_page
+
+fn _texte(lang chemin titre sections) = mise_en_page.document(lang chemin mise_en_page.reglages({title: Some(titre)}) [
+  section({class: "section page-text"} [
+    div({class: "wrap narrow"} [
+      p({class: "eyebrow"} [span({class: "eyebrow-line"}) "RYVEX"])
+      h1({class: "page-title"} titre)
+      div({class: "prose"} enumerate(sections).map { |[i s]|
+        div({class: "prose-block reveal" style: "--i: {i}"} [h2(s.h) p(s.p)])
+      })
+      a({class: "btn btn-ghost" href: textes.lien(lang "/")} [icones.fleche_haut textes.textes(lang).introuvable_retour])
+    ])
+  ])
+])
+
+fn mentions(lang) = do
+  t = textes.textes(lang)
+  _texte(lang "/legal" t.mentions_titre t.mentions)
+end
+
+fn vie_privee(lang) = do
+  t = textes.textes(lang)
+  _texte(lang "/privacy" t.vie_privee_titre t.vie_privee)
+end
+
+fn _erreur(lang chemin titre texte numero statut) = do
+  t = textes.textes(lang)
+  mise_en_page.document(lang chemin mise_en_page.reglages({title: Some(titre) status: statut noindex: true}) [
+    section({class: "section error-page"} [
+      div({class: "wrap narrow center"} [
+        p({class: "error-code" "aria-hidden": "true"} _lettres(numero))
+        h1({class: "page-title"} titre)
+        pre({class: "error-diag"} code(texte))
+        a({class: "btn btn-primary" href: textes.lien(lang "/")} [t.introuvable_retour icones.fleche])
+      ])
+    ])
+  ])
+end
+
+fn _lettres(mot) = enumerate(chars(mot)).map { |[i c]| span({class: "glitch" style: "--i: {i}"} c) }
+
+fn introuvable(lang) = do
+  t = textes.textes(lang)
+  _erreur(lang "/" t.introuvable_titre t.introuvable_texte "404" 404)
+end
+
+fn hors_ligne(lang) = do
+  t = textes.textes(lang)
+  _erreur(lang "/offline" t.hors_ligne_titre t.hors_ligne_texte "∅" 200)
+end

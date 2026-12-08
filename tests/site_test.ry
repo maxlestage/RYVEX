@@ -1,0 +1,79 @@
+# The tests of the site: `facile test` runs them against the application, in
+# memory, without opening a port.
+
+use ../textes
+
+test "the three languages have the same texts"
+  attendus = keys(textes.en).sort
+  assert_eq(keys(textes.fr).sort attendus)
+  assert_eq(keys(textes.es).sort attendus)
+  assert_eq(textes.fr.lang "fr")
+  assert_eq(textes.es.lang "es")
+end
+
+test "the lists of texts have the same length in every language"
+  ["objectifs" "composants" "niveaux" "cibles" "fonctions" "eco" "phases" "principes" "axes" "famille" "mentions" "vie_privee" "chiffres"].each do |champ|
+    n = len(unwrap_or(get(textes.en champ) []))
+    assert_eq(len(unwrap_or(get(textes.fr champ) [])) n)
+    assert_eq(len(unwrap_or(get(textes.es champ) [])) n)
+  end
+  assert_eq(len(textes.fr.passes.etapes) len(textes.en.passes.etapes))
+  assert_eq(len(textes.es.terminal.commandes) len(textes.en.terminal.commandes))
+end
+
+test "the root sends to the language the browser prefers"
+  assert_eq(client.get("/" {headers: {"accept-language": "fr-FR,fr;q=0.9,en;q=0.8"}}).headers.location "/fr/")
+  assert_eq(client.get("/" {headers: {"accept-language": "es-419,es;q=0.9"}}).headers.location "/es/")
+  assert_eq(client.get("/" {headers: {"accept-language": "de-DE"}}).headers.location "/en/")
+  assert_eq(client.get("/").status 302)
+end
+
+test "every page answers in every language"
+  textes.langues.each do |lang|
+    ["/" "/legal" "/privacy" "/offline"].each do |chemin|
+      reponse = client.get(textes.lien(lang chemin))
+      assert_eq(reponse.status 200)
+      assert(reponse.body.contains("<html lang=\"{lang}\"") "the language of {lang}{chemin}")
+    end
+  end
+end
+
+test "the home page shows every section, and its islands"
+  corps = client.get("/fr/").body
+  ["vision" "objectifs" "architecture" "optimiseur" "fonctions" "cli" "ecosysteme" "feuille" "principes" "mesure" "famille" "installer" "cibles"].each do |id|
+    assert(corps.contains("id=\"{id}\"") "the section {id}")
+  end
+  assert(corps.contains("data-component=\"terminal\"") "the island of the terminal")
+  assert(corps.contains("data-component=\"passes\"") "the island of the optimizer")
+  assert(corps.contains("Beyond LLVM. Built in Rust.") "the slogan")
+  assert(corps.contains("hreflang=\"es\"") "the other languages")
+end
+
+test "an unknown page is a 404 in the language of its path"
+  reponse = client.get("/es/nada")
+  assert_eq(reponse.status 404)
+  assert(reponse.body.contains("<html lang=\"es\"") "in Spanish")
+  assert_eq(client.get("/xx/").status 404)
+  assert_eq(client.get("/nothing/here").status 404)
+end
+
+test "the site is an installable application, in each language"
+  manifeste = client.get("/fr/manifest.webmanifest").json
+  assert_eq(manifeste.start_url "/fr/")
+  assert_eq(manifeste.short_name "RYVEX")
+  assert_eq(client.get("/sw.js").status 200)
+  assert(client.get("/es/").body.contains("/es/manifest.webmanifest") "the manifest of the page")
+end
+
+test "robots, sitemap and health"
+  assert(client.get("/robots.txt").body.contains("Sitemap:") "robots.txt")
+  plan = client.get("/sitemap.xml").body
+  assert(plan.contains("/es/privacy") "the sitemap lists every page")
+  assert_eq(client.get("/health").json.status "ok")
+end
+
+test "the static files are served"
+  assert_eq(client.get("/static/css/site.css").status 200)
+  assert_eq(client.get("/static/img/favicon.svg").status 200)
+  assert_eq(client.get("/static/icons/icon-512.png").status 200)
+end

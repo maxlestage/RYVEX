@@ -1,0 +1,305 @@
+# The home page: what RYVEX is, section by section, with motion everywhere
+# (CSS only, plus two islands of Rythme compiled to WebAssembly).
+
+use textes
+use icones
+use mise_en_page
+use client/terminal
+use client/passes
+
+fn _intro(eyebrow, titre, lead) = div({class: "intro"}, [
+  p({class: "eyebrow reveal"}, [span({class: "eyebrow-line"}), eyebrow]),
+  h2({class: "section-title reveal"}, titre),
+  if lead == "" then () else p({class: "section-lead reveal"}, lead),
+])
+
+fn _num(i) = if i < 9 then "0{i + 1}" else text(i + 1)
+
+# ----- the top of the page --------------------------------------------------
+
+## The three columns of the top of the page: one function, from the source
+## to machine code. Each line is [text, delay of its appearance].
+_bande = [
+  ["source.rs" ["fn area(w: i32) -> i32 \{" "    let h = 2 * 3;" "    square(w) * h" "}"]]
+  ["ryvex.ir" ["%s = mul i32 %w, %w" "%r = mul i32 %s, 6" "ret %r"]]
+  ["x86-64" ["imul  edi, edi" "imul  eax, edi, 6" "ret"]]
+]
+
+fn _colonne(i [nom lignes]) = div({class: "strip-col" style: "--c: {i}"}, [
+  p({class: "strip-head"}, [span({class: "strip-step"}, "0{i + 1}"), nom]),
+  pre({class: "strip-code"}, code(enumerate(lignes).map { |[j l]| span({class: "strip-line" style: "--l: {j}"}, l) })),
+])
+
+## A line of the title, revealed from below.
+fn _ligne(texte i) = span({class: "line" style: "--i: {i}"}, span({class: "line-in"}, texte))
+
+fn heros(t lang) = section({class: "hero" "aria-labelledby": "titre-heros"}, [
+  div({class: "wrap"}, [
+    div({class: "hero-meta"}, [
+      span({class: "meta-item"}, [span({class: "badge-dot"}), t.badge]),
+      span({class: "meta-item"}, t.phase),
+    ]),
+    h1({id: "titre-heros" class: "hero-title"}, [_ligne("Beyond LLVM." 0), _ligne("Built in Rust." 1)]),
+    div({class: "hero-cols"}, [
+      p({class: "hero-sub"}, [strong("RYVEX"), " — " t.sous_titre]),
+      p({class: "hero-lead"}, t.hero_lead),
+    ]),
+    div({class: "hero-cta"}, [
+      a({class: "btn btn-primary" href: "#architecture"}, [t.cta_architecture icones.fleche]),
+      a({class: "btn btn-ghost" href: textes.depot rel: "noopener"}, [icones.github t.cta_github]),
+    ]),
+    div({class: "strip" "aria-hidden": "true"}, enumerate(_bande).map { |[i c]| _colonne(i c) }),
+    ul({class: "stats"}, enumerate(t.chiffres).map { |[i c]|
+      li({class: "stat" style: "--i: {i}"}, [strong({class: "stat-n" style: "--to: {c.n}"}, span({class: "sr-only"}, text(c.n))), span(c.t)])
+    }),
+  ]),
+])
+
+fn bandeau() = do
+  mots = ["Rust", "C", "C++", "Rythme", "SSA", "LTO", "PGO", "x86-64", "ARM64", "RISC-V", "WebAssembly", "JIT", "SIMD", "Inlining"]
+  rangee = fn(liste, classe) = div({class: "marquee-track {classe}"}, (liste + liste).map { |m| span({class: "marquee-item"}, [m, span({class: "marquee-sep", "aria-hidden": "true"}, "/")]) })
+  div({class: "marquee", "aria-hidden": "true"}, [rangee(mots, ""), rangee(mots.reverse, "reverse")])
+end
+
+# ----- vision and objectives ----------------------------------------------
+
+fn vision(t) = section({class: "section", id: "vision"}, [
+  div({class: "wrap"}, [
+    _intro(t.vision_eyebrow, t.vision_titre, t.vision_lead),
+    div({class: "vision-grid"}, [
+      div({class: "vision-text"}, t.vision_textes.map { |p_| p({class: "reveal"}, p_) }),
+      blockquote({class: "quote-card reveal"}, [span({class: "quote-mark", "aria-hidden": "true"}, "“"), p(t.vision_citation), span({class: "quote-sign"}, "RYVEX")]),
+    ]),
+  ]),
+])
+
+fn objectifs(t) = section({class: "section", id: "objectifs"}, [
+  div({class: "wrap"}, [
+    _intro(t.objectifs_eyebrow, t.objectifs_titre, t.objectifs_lead),
+    ul({class: "cards six"}, enumerate(t.objectifs).map { |[i, o]|
+      li({class: "card glow reveal", style: "--i: {i}"}, [
+        span({class: "card-num", "aria-hidden": "true"}, _num(i)),
+        span({class: "card-icon ic-{o.i}"}, icones.par_nom(o.i)),
+        h3(o.t),
+        p(o.d),
+      ])
+    }),
+  ]),
+])
+
+# ----- architecture -------------------------------------------------------
+
+fn _flux(classe) = div({class: "flow {classe}", "aria-hidden": "true"}, [span({class: "packet"}), span({class: "packet p2"}), span({class: "packet p3"})])
+
+fn _couche(classe, icone, titre, detail, contenu) = div({class: "layer {classe} reveal"}, [
+  div({class: "layer-head"}, [span({class: "layer-icon"}, icone), div([h3(titre), p(detail)])]),
+  contenu,
+])
+
+fn architecture(t) = section({class: "section", id: "architecture"}, [
+  div({class: "wrap"}, [
+    _intro(t.archi_eyebrow, t.archi_titre, t.archi_lead),
+    div({class: "pipeline"}, [
+      _couche("l-front", icones.langues, t.couche_frontends, t.couche_frontends_d,
+        div({class: "chips"}, ["Rust", "C", "C++", "Rythme", t.langage_perso].map { |c| span({class: "chip"}, c) })),
+      _flux(""),
+      _couche("l-ir", icones.couches, t.couche_ir, t.couche_ir_d,
+        div({class: "ir-ribbon", "aria-hidden": "true"}, ["SSA", "CFG", "Types", "Safe IR"].map { |c| span(c) })),
+      _flux(""),
+      _couche("l-opt", icones.fusee, t.couche_opt, t.couche_opt_d,
+        div({class: "eq", "aria-hidden": "true"}, (1..12).map { |i| span({style: "--i: {i}"}) })),
+      _flux(""),
+      _couche("l-back", icones.puce, t.couche_backend, t.couche_backend_d, ()),
+      _flux("split"),
+      div({class: "targets reveal"}, ["x86-64", "ARM64", "RISC-V", "WebAssembly"].map { |c| div({class: "target"}, [icones.puce, span(c)]) }),
+      p({class: "plugins reveal"}, [span({class: "plus", "aria-hidden": "true"}, "+"), t.plugins_note]),
+    ]),
+  ]),
+])
+
+fn composants(t) = section({class: "section", id: "composants"}, [
+  div({class: "wrap"}, [
+    _intro(t.composants_eyebrow, t.composants_titre, ""),
+    div({class: "engines"}, enumerate(t.composants).map { |[i, c]|
+      article({class: "engine reveal", style: "--i: {i}"}, [
+        div({class: "engine-head"}, [span({class: "engine-letter"}, c.l), h3(c.t)]),
+        p({class: "engine-lead"}, c.d),
+        ul({class: "ticks"}, enumerate(c.items).map { |[j, item]| li({style: "--j: {j}"}, [icones.coche, item]) }),
+      ])
+    }),
+  ]),
+])
+
+fn niveaux(t) = section({class: "section tight", id: "niveaux"}, [
+  div({class: "wrap"}, [
+    div({class: "levels-head"}, [h2({class: "section-title small reveal"}, t.niveaux_titre), p({class: "section-lead reveal"}, t.niveaux_lead)]),
+    div({class: "levels-legend reveal"}, [span({class: "legend c"}, t.vitesse_compilation), span({class: "legend o"}, t.profondeur)]),
+    ul({class: "levels"}, enumerate(t.niveaux).map { |[i, n]|
+      li({class: "level reveal", style: "--i: {i}"}, [
+        div({class: "level-text"}, [span({class: "level-num"}, "O{if i == 3 then "?" else text(i)}"), div([h3(n.t), p(n.d)])]),
+        div({class: "bars"}, [
+          div({class: "bar c", style: "--w: {n.c}%"}, span({class: "sr-only"}, "{t.vitesse_compilation}: {n.c}%")),
+          div({class: "bar o", style: "--w: {n.o}%"}, span({class: "sr-only"}, "{t.profondeur}: {n.o}%")),
+        ]),
+      ])
+    }),
+    div({class: "targets-table reveal", id: "cibles"}, [
+      h3(t.cibles_titre),
+      table([
+        thead(tr(t.cibles_colonnes.map { |c| th({scope: "col"}, c) })),
+        tbody(t.cibles.map { |c| tr([th({scope: "row"}, c.t), td(span({class: "tag {c.k}"}, c.s))]) }),
+      ]),
+    ]),
+  ]),
+])
+
+fn optimiseur(t) = section({class: "section", id: "optimiseur"}, [
+  div({class: "wrap"}, [
+    _intro(t.passes_eyebrow, t.passes_titre, t.passes_lead),
+    div({class: "passes-frame reveal"}, island(passes.component, {..t.passes, titre: t.passes_titre})),
+  ]),
+])
+
+# ----- features, CLI, ecosystem ------------------------------------------
+
+fn _illustration(i) = div({class: "viz viz-{i}", "aria-hidden": "true"}, (1..6).map { |k| span({style: "--k: {k}"}) })
+
+fn fonctions(t) = section({class: "section", id: "fonctions"}, [
+  div({class: "wrap"}, [
+    _intro(t.fonctions_eyebrow, t.fonctions_titre, t.fonctions_lead),
+    ul({class: "features"}, enumerate(t.fonctions).map { |[i, f]|
+      li({class: "feature reveal", style: "--i: {i}"}, [
+        _illustration(i + 1),
+        span({class: "feature-num"}, _num(i)),
+        h3([span({class: "feature-ryvex"}, "RYVEX "), f.t]),
+        p(f.d),
+      ])
+    }),
+  ]),
+])
+
+fn cli(t) = section({class: "section", id: "cli"}, [
+  div({class: "wrap cli-grid"}, [
+    div([
+      _intro(t.cli_eyebrow, t.cli_titre, t.cli_lead),
+      div({class: "compat reveal"}, [
+        h3(t.compat_titre),
+        p(t.compat_lead),
+        pre({class: "env"}, code([span({class: "env-k"}, "CC"), "=", span({class: "env-v"}, "ryvex-clang"), "\n", span({class: "env-k"}, "CXX"), "=", span({class: "env-v"}, "ryvex-clang++")])),
+        p({class: "warning"}, [icones.bouclier, span(t.compat_note)]),
+      ]),
+    ]),
+    div({class: "terminal-frame reveal"}, island(terminal.component, t.terminal)),
+  ]),
+])
+
+fn ecosysteme(t) = section({class: "section", id: "ecosysteme"}, [
+  div({class: "wrap"}, [
+    _intro(t.eco_eyebrow, t.eco_titre, t.eco_lead),
+    ul({class: "eco"}, enumerate(t.eco).map { |[i, e]|
+      li({class: if i == 0 then "eco-tile core reveal" else "eco-tile reveal", style: "--i: {i}"}, [
+        span({class: "eco-mark", "aria-hidden": "true"}, upper(take(remove_prefix(e.t, "RYVEX "), 2))),
+        div([h3(e.t), p(e.d)]),
+      ])
+    }),
+  ]),
+])
+
+# ----- roadmap, principles, measures -------------------------------------
+
+fn feuille(t) = section({class: "section", id: "feuille"}, [
+  div({class: "wrap"}, [
+    _intro(t.feuille_eyebrow, t.feuille_titre, t.feuille_lead),
+    ol({class: "timeline"}, enumerate(t.phases).map { |[i, ph]|
+      li({class: if i == 0 then "phase now reveal" else "phase reveal", style: "--i: {i}"}, [
+        span({class: "phase-dot", "aria-hidden": "true"}, text(i + 1)),
+        div({class: "phase-card"}, [
+          div({class: "phase-top"}, [span({class: "phase-label"}, "Phase {i + 1}"), span({class: if i == 0 then "phase-state now" else "phase-state"}, if i == 0 then t.en_cours else t.a_venir)]),
+          h3(ph.t),
+          p(ph.d),
+        ]),
+      ])
+    }),
+  ]),
+])
+
+fn principes(t) = section({class: "section tight", id: "principes"}, [
+  div({class: "wrap"}, [
+    _intro(t.principes_eyebrow, t.principes_titre, ""),
+    ul({class: "principles"}, enumerate(t.principes).map { |[i, p_]|
+      li({class: "principle reveal", style: "--i: {i}"}, [span({class: "check", "aria-hidden": "true"}, icones.coche), span(p_)])
+    }),
+  ]),
+])
+
+fn _icone_axe(i) = match i
+  0 -> icones.horloge
+  1 -> icones.jauge
+  2 -> icones.memoire
+  3 -> icones.lien
+  _ -> icones.bug
+end
+
+fn mesure(t) = section({class: "section", id: "mesure"}, [
+  div({class: "wrap"}, [
+    _intro(t.mesure_eyebrow, t.mesure_titre, t.mesure_lead),
+    ul({class: "axes"}, enumerate(t.axes).map { |[i, a_]|
+      li({class: "axis reveal", style: "--i: {i}"}, [
+        span({class: "axis-icon"}, _icone_axe(i)),
+        div([h3(a_.t), p(a_.d)]),
+        span({class: "axis-scan", "aria-hidden": "true"}),
+      ])
+    }),
+    blockquote({class: "quote-card wide reveal"}, [span({class: "quote-mark", "aria-hidden": "true"}, "“"), p(t.mesure_citation)]),
+  ]),
+])
+
+fn famille(t) = section({class: "section", id: "famille"}, [
+  div({class: "wrap"}, [
+    _intro(t.famille_eyebrow, t.famille_titre, t.famille_lead),
+    ul({class: "family"}, enumerate(t.famille).map { |[i, f]|
+      li({class: "reveal", style: "--i: {i}"}, a({class: "family-card", href: f.u, rel: "noopener"}, [
+        span({class: "family-name"}, f.t),
+        span({class: "family-desc"}, f.d),
+        span({class: "family-arrow", "aria-hidden": "true"}, icones.fleche),
+      ]))
+    }),
+  ]),
+])
+
+fn installer(t) = section({class: "section final", id: "installer"}, [
+  div({class: "wrap"}, [
+    div({class: "final-card reveal"}, [
+      div({class: "final-logo", "aria-hidden": "true"}, icones.wordmark("fin")),
+      h2({class: "section-title"}, t.fin_titre),
+      p({class: "section-lead"}, t.fin_lead),
+      div({class: "hero-cta center"}, [
+        a({class: "btn btn-primary", href: textes.depot, rel: "noopener"}, [icones.github, t.cta_github]),
+        a({class: "btn btn-ghost", href: "#architecture"}, [t.cta_architecture, icones.fleche]),
+      ]),
+      p({class: "install-help"}, [icones.telecharger, span([strong(t.installer), " — ", t.installer_aide])]),
+    ]),
+  ]),
+])
+
+fn page_accueil(lang) = do
+  t = textes.textes(lang)
+  mise_en_page.document(lang, "/", mise_en_page.reglages({}), [
+    heros(t, lang),
+    bandeau(),
+    vision(t),
+    objectifs(t),
+    architecture(t),
+    composants(t),
+    niveaux(t),
+    optimiseur(t),
+    fonctions(t),
+    cli(t),
+    ecosysteme(t),
+    feuille(t),
+    principes(t),
+    mesure(t),
+    famille(t),
+    installer(t),
+  ])
+end

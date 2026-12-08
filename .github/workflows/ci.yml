@@ -1,0 +1,103 @@
+# Checks every push, merges it into master automatically, then clears the caches.
+#
+# - check: installs the latest Facile (its archive verified against SHA256SUMS), then
+#   `facile check` (every route, page and island) and `facile test`;
+# - merge: when the check is green, the branch is merged into master (except master
+#   itself and branches named wip/...);
+# - clean: whatever happened, every cache is cleared: the Rust caches of the runner
+#   (cargo, rustup, target) and the caches GitHub Actions keeps for this repository.
+#
+# Heroku builds the site with RYFORGE (app.json); it is deployed by hand, once per
+# release, so a push never redeploys it on its own.
+
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FACILE_RELEASES: https://pub-557c67d3ac8344c8a14acaf22f106562.r2.dev/facile/latest
+
+jobs:
+  check:
+    name: Check and test (Facile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Facile (latest, SHA-256 verified)
+        run: |
+          set -euo pipefail
+          asset=facile-linux-x86_64.tar.gz
+          mkdir -p "$RUNNER_TEMP/facile" && cd "$RUNNER_TEMP/facile"
+          curl -fsSL --retry 3 -o SHA256SUMS "$FACILE_RELEASES/SHA256SUMS"
+          curl -fsSL --retry 3 -o "$asset" "$FACILE_RELEASES/$asset"
+          grep " $asset\$" SHA256SUMS | sha256sum -c -
+          tar -xzf "$asset"
+          echo "$RUNNER_TEMP/facile" >> "$GITHUB_PATH"
+      - run: facile --version
+      - name: facile check
+        run: facile check .
+      - name: facile test
+        run: facile test .
+
+  merge:
+    name: Merge into master
+    needs: check
+    if: >-
+      github.event_name == 'push' && github.ref_name != 'master' &&
+      !startsWith(github.ref_name, 'wip/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: merge-into-master
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Merge
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git merge-base --is-ancestor "$SHA" HEAD; then
+            echo "Already in master."
+          else
+            git fetch origin "$SHA"
+            git merge --no-ff --no-edit "$SHA" -m "Merge into master (auto-merge)"
+            git push origin HEAD:master
+            echo "::notice title=Auto-merge::merged into master"
+          fi
+
+  clean:
+    name: Clear the caches
+    needs: [check, merge]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Rust caches of the runner (cargo, rustup, target)
+        run: |
+          rm -rf "$HOME/.cargo/registry" "$HOME/.cargo/git" "$HOME/.cargo/.package-cache" \
+            "$HOME/.rustup/downloads" "$HOME/.rustup/tmp" "$GITHUB_WORKSPACE/target"
+          echo "Rust caches cleared."
+      - name: GitHub Actions caches of the repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?per_page=100" --jq '.actions_caches[].id')
+          for id in $ids; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"
+          done
+          echo "Actions caches cleared: $(wc -w <<< "$ids")"

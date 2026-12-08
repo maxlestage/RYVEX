@@ -1,0 +1,70 @@
+# The presentation website of RYVEX, written in Rythme and served by Facile.
+#   facile dev        http://localhost:3000
+# Deployed on Heroku by RYFORGE, the buildpack of Rythme.
+
+use textes
+use accueil
+use pages
+
+## A page that exists in each language: /en/..., /fr/..., /es/...; any other
+## first segment is a page not found.
+fn _localisee(f) = fn(req) = do
+  lang = req.params.lang
+  if textes.connue?(lang) then f(lang) else pages.introuvable("en") |> status(404)
+end
+
+## The home page without a language: the one the browser prefers.
+fn racine(req) = redirect(textes.lien(textes.preferee(unwrap_or(req.header("accept-language") "en")) "/") 302)
+  |> with_header("vary" "Accept-Language")
+
+## The 404 page, in the language of the path.
+fn introuvable(req) = do
+  premier = unwrap_or(get(split(req.path "/") 1) "")
+  pages.introuvable(if textes.connue?(premier) then premier else "en") |> status(404)
+end
+
+chemins = ["/" "/legal" "/privacy"]
+
+fn robots(req) = "User-agent: *\nAllow: /\nDisallow: /en/offline\nDisallow: /fr/offline\nDisallow: /es/offline\nSitemap: {textes.site_url}/sitemap.xml\n"
+
+fn _url(chemin) = do
+  liens = textes.langues.map { |l| "    <xhtml:link rel=\"alternate\" hreflang=\"{l}\" href=\"{textes.site_url}{textes.lien(l chemin)}\"/>" }.join("\n")
+  textes.langues.map { |l| "  <url>\n    <loc>{textes.site_url}{textes.lien(l chemin)}</loc>\n{liens}\n  </url>" }.join("\n")
+end
+
+fn sitemap(req) = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\" xmlns:xhtml=\"http://www.w3.org/1999/xhtml\">\n{chemins.map(_url).join("\n")}\n</urlset>\n"
+  |> with_header("content-type" "application/xml; charset=utf-8")
+
+fn sante(req) = {status: "ok" site: "RYVEX" langage: "Rythme" framework: "Facile"}
+
+app("RYVEX")
+  |> settings({lang: "en" base_url: textes.site_url})
+  |> on_get("/" racine)
+  |> on_get("/robots.txt" robots)
+  |> on_get("/sitemap.xml" sitemap)
+  |> on_get("/health" sante)
+  |> on_get("/:lang/" _localisee(accueil.page_accueil))
+  |> on_get("/:lang/legal" _localisee(pages.mentions))
+  |> on_get("/:lang/privacy" _localisee(pages.vie_privee))
+  |> on_get("/:lang/offline" _localisee(pages.hors_ligne))
+  |> not_found(introuvable)
+  |> assets("/static" "public")
+  |> pwa({
+    name: "RYVEX — Native Rust Compiler Infrastructure"
+    short_name: "RYVEX"
+    description: textes.en.description
+    start_url: "/:lang/"
+    theme_color: "#f5f3ee"
+    background_color: "#f5f3ee"
+    categories: ["developer" "education" "productivity"]
+    offline: "/:lang/offline"
+    icons: [
+      {src: "/static/icons/icon-192.png" sizes: "192x192"}
+      {src: "/static/icons/icon-512.png" sizes: "512x512"}
+      {src: "/static/icons/icon-maskable-512.png" sizes: "512x512" purpose: :maskable}
+    ]
+    precache: ["/static/css/site.css" "/static/img/favicon.svg"]
+  })
+  |> middleware(mw.https())
+  |> middleware(mw.shield())
+  |> middleware(mw.cache_control("public, max-age=300"))

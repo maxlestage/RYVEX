@@ -1,0 +1,194 @@
+# The frame of every page: the head, the header with its menu, the footer.
+# Nothing here needs JavaScript: the menu of phones is a popover of HTML.
+
+use textes
+use icones
+
+depot = textes.depot
+
+## The links of the main navigation: [anchor of the home page, field of the texts].
+_ancres = [
+  ["vision" "nav_vision"]
+  ["architecture" "nav_architecture"]
+  ["optimiseur" "nav_optimiseur"]
+  ["fonctions" "nav_fonctions"]
+  ["cli" "nav_cli"]
+  ["ecosysteme" "nav_ecosysteme"]
+  ["feuille" "nav_feuille"]
+]
+
+fn _champ(t nom) = unwrap_or(get(t nom) nom)
+
+## The address of a section of the home page, from any page.
+fn ancre(lang id) = textes.lien(lang "/") + "#" + id
+
+fn marque(lang id) = a({class: "brand" href: textes.lien(lang "/") "aria-label": "RYVEX"} icones.wordmark(id))
+
+## The links to the same page in the other languages.
+fn _langues(lang chemin classe) = div({class: classe role: "group" "aria-label": textes.textes(lang).langue} textes.langues.map { |l|
+  a({href: textes.lien(l chemin) hreflang: l lang: l "aria-current": if l == lang then "true" else ()} upper(l))
+})
+
+fn entete(lang chemin) = do
+  t = textes.textes(lang)
+  liens = _ancres.map { |[id champ]| a({href: ancre(lang id)} _champ(t champ)) }
+  header({class: "site-header"} [
+    div({class: "wrap header-row"} [
+      marque(lang "h")
+      nav({class: "nav-desktop" "aria-label": "Navigation"} liens)
+      div({class: "header-actions"} [
+        _langues(lang chemin "lang-switch")
+        a({class: "icon-link gh" href: depot rel: "noopener" "aria-label": "GitHub"} icones.github)
+        button({class: "menu-button" type: "button" popovertarget: "menu-mobile" "aria-label": t.menu} [icones.menu span({class: "sr-only"} t.menu)])
+      ])
+    ])
+  ])
+end
+
+## The menu of phones: a sheet that slides in, opened and closed by the browser.
+fn menu_mobile(lang chemin) = do
+  t = textes.textes(lang)
+  div({id: "menu-mobile" class: "sheet" popover: true} [
+    div({class: "sheet-head"} [
+      marque(lang "s")
+      button({class: "menu-button" type: "button" popovertarget: "menu-mobile" popovertargetaction: "hide" "aria-label": t.fermer} icones.fermer)
+    ])
+    nav({class: "sheet-nav" "aria-label": "Navigation"} enumerate(_ancres).map { |[i [id champ]]|
+      a({href: ancre(lang id) style: "--i: {i}"} [span({class: "sheet-num"} "0{i + 1}") _champ(t champ)])
+    })
+    div({class: "sheet-foot"} [
+      p({class: "sheet-label"} t.langue)
+      _langues(lang chemin "lang-switch big")
+      a({class: "btn btn-ghost" href: depot rel: "noopener"} [icones.github "GitHub"])
+    ])
+  ])
+end
+
+fn _colonne(titre liens) = div({class: "footer-col"} [
+  h2({class: "footer-title"} titre)
+  ul(liens.map { |[texte href]| li(a({href} texte)) })
+])
+
+fn pied(lang chemin) = do
+  t = textes.textes(lang)
+  l = fn(c) = textes.lien(lang c)
+  ac = fn(id) = ancre(lang id)
+  footer({class: "site-footer"} [
+    div({class: "footer-glow" "aria-hidden": "true"})
+    div({class: "wrap"} [
+      div({class: "footer-cta reveal"} [
+        div([
+          p({class: "footer-slogan"} [span({class: "gradient-text"} t.slogan)])
+          p({class: "muted"} t.pied_texte)
+        ])
+        div({class: "footer-cta-actions"} [
+          a({class: "btn btn-primary" href: depot rel: "noopener"} [icones.github t.cta_github])
+          a({class: "btn btn-ghost" href: ac("installer")} [icones.telecharger t.installer])
+        ])
+      ])
+      div({class: "footer-grid"} [
+        div({class: "footer-brand"} [
+          marque(lang "f")
+          p({class: "footer-sub"} t.sous_titre)
+          p({class: "status-pill"} [span({class: "dot"}) t.pied_statut])
+          ul({class: "guarantees"} t.pied_garanties.map { |g| li([icones.coche g]) })
+          div({class: "socials"} [
+            a({href: depot "aria-label": "GitHub" rel: "noopener"} icones.github)
+            a({href: depot + "/commits/master.atom" "aria-label": t.pied_flux rel: "noopener"} icones.rss)
+            a({href: depot + "/issues" "aria-label": t.pied_signaler rel: "noopener"} icones.bug)
+            a({href: "/sitemap.xml" "aria-label": t.pied_plan} icones.livre)
+          ])
+        ])
+        _colonne(t.pied_projet [
+          [t.nav_vision ac("vision")]
+          [t.nav_architecture ac("architecture")]
+          [t.nav_optimiseur ac("optimiseur")]
+          [t.nav_fonctions ac("fonctions")]
+          [t.nav_cli ac("cli")]
+          [t.nav_feuille ac("feuille")]
+          [t.pied_principes ac("principes")]
+          [t.pied_mesure ac("mesure")]
+        ])
+        _colonne(t.pied_ecosysteme t.eco.map { |e| [e.t ac("ecosysteme")] })
+        _colonne(t.pied_cibles t.cibles.map { |c| [c.t ac("cibles")] })
+        _colonne(t.pied_famille t.famille.map { |f| [f.t f.u] } + [[t.pied_rust "https://www.rust-lang.org"]])
+        _colonne(t.pied_ressources [
+          ["GitHub" depot]
+          [t.pied_source depot]
+          [t.pied_signaler depot + "/issues"]
+          [t.pied_flux depot + "/commits/master.atom"]
+          [t.installer ac("installer")]
+          [t.pied_plan "/sitemap.xml"]
+        ])
+        _colonne(t.pied_legal [
+          [t.pied_mentions l("/legal")]
+          [t.pied_confidentialite l("/privacy")]
+          [t.pied_licence depot]
+        ])
+      ])
+      div({class: "footer-langs"} [
+        span({class: "footer-langs-label"} [icones.globe t.langue])
+        div({class: "footer-langs-list"} textes.langues.map { |code|
+          a({href: textes.lien(code chemin) hreflang: code lang: code "aria-current": if code == lang then "true" else ()} textes.textes(code).nom_langue)
+        })
+      ])
+      div({class: "footer-giant" "aria-hidden": "true"} icones.wordmark("g"))
+      div({class: "footer-bottom"} [
+        p(t.pied_droits)
+        p({class: "footer-made"} t.pied_fait)
+        a({class: "top-link" href: "#haut"} [t.haut icones.fleche_haut])
+      ])
+    ])
+  ])
+end
+
+## The settings of a page, all optional: reglages({title: "..."}).
+fn reglages(r) = {title: None description: None status: 200 noindex: false ..r}
+
+fn _ou(v defaut) = match v
+  Some(x) -> x
+  _ -> defaut
+end
+
+## A whole page of the site, in a language, at a path of that language
+## ("/" for the home page, "/legal"...).
+fn document(lang chemin r contenu) = do
+  t = textes.textes(lang)
+  page({
+    lang: lang
+    title: _ou(r.title t.titre)
+    title_template: if r.title == None then false else "%s · RYVEX"
+    description: _ou(r.description t.description)
+    url: textes.site_url + textes.lien(lang chemin)
+    image: textes.site_url + "/static/img/og.png"
+    site_name: "RYVEX"
+    locale: t.locale
+    theme_color: "#f5f3ee"
+    icon: "/static/img/favicon.svg"
+    alternates: {en: textes.lien("en" chemin) fr: textes.lien("fr" chemin) es: textes.lien("es" chemin) "x-default": textes.lien("en" chemin)}
+    css: ["/static/css/site.css"]
+    base_css: false
+    transitions: true
+    prefetch: :hover
+    noindex: r.noindex
+    status: r.status
+    json_ld: {
+      "@context": "https://schema.org"
+      "@type": "SoftwareSourceCode"
+      name: "RYVEX"
+      description: t.description
+      codeRepository: depot
+      programmingLanguage: "Rust"
+      inLanguage: lang
+      author: {"@type": "Person" name: "Maxime Nathan Lestage"}
+    }
+  } [
+    a({class: "skip" href: "#contenu"} t.aller_au_contenu)
+    span({id: "haut"})
+    div({class: "progress" "aria-hidden": "true"})
+    entete(lang chemin)
+    menu_mobile(lang chemin)
+    main({id: "contenu"} contenu)
+    pied(lang chemin)
+  ])
+end

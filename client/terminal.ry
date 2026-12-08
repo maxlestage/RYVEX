@@ -1,0 +1,63 @@
+# The terminal of the CLI section: the commands of `ryvex` typed one letter
+# at a time, then their output, line by line. Computed on the server with
+# every command already shown (readable without WebAssembly), then replayed
+# in the browser.
+
+type Message = Tick | Rejouer
+
+fn init(props) = with_effects({textes: props i: len(props.commandes) n: 0 sorties: 0 fini: true} [after(600 Rejouer)])
+
+## How long the next letter takes: a little irregular, like a person typing.
+fn _frappe(n) = 34 + n * 37 % 5 * 11
+
+fn _suivant(etat) = do
+  cmds = etat.textes.commandes
+  cmd = cmds[etat.i]
+  if etat.n < len(cmd.c) then
+    with_effects({..etat n: etat.n + 1} [after(_frappe(etat.n) Tick)])
+  else if etat.sorties < len(cmd.s) then
+    with_effects({..etat sorties: etat.sorties + 1} [after(if etat.sorties == 0 then 320 else 170 Tick)])
+  else if etat.i + 1 < len(cmds) then
+    with_effects({..etat i: etat.i + 1 n: 0 sorties: 0} [after(850 Tick)])
+  else
+    {..etat fini: true}
+end
+
+fn update(etat message) = match message
+  Rejouer -> with_effects({..etat i: 0 n: 0 sorties: 0 fini: false} [after(450 Tick)])
+  Tick -> if etat.fini then etat else _suivant(etat)
+end
+
+fn _invite(texte curseur) = div({class: "term-line cmd"} [
+  span({class: "term-prompt"} "$")
+  span({class: "term-cmd"} texte)
+  if curseur then span({class: "term-caret"}) else ()
+])
+
+fn _sortie(ligne) = div({class: if starts_with(ligne "✓") then "term-line out ok" else "term-line out"} ligne)
+
+fn _faite(cmd) = [_invite(cmd.c false) ..cmd.s.map(_sortie)]
+
+fn _lignes(etat) = do
+  cmds = etat.textes.commandes
+  if etat.fini then
+    cmds.flat_map(_faite) + [_invite("" true)]
+  else do
+    cmd = cmds[etat.i]
+    take(cmds etat.i).flat_map(_faite) + [_invite(take(cmd.c etat.n) true)] + take(cmd.s etat.sorties).map(_sortie)
+  end
+end
+
+fn view(etat) = div({class: "terminal"} [
+  div({class: "term-bar"} [
+    span({class: "term-dots" "aria-hidden": "true"} [span() span() span()])
+    span({class: "term-title"} etat.textes.titre)
+  ])
+  div({class: "term-body"} _lignes(etat))
+  div({class: "term-foot"} [
+    p({class: "term-note"} etat.textes.note)
+    button({class: "term-replay" type: "button" on_click: Rejouer disabled: not etat.fini} etat.textes.rejouer)
+  ])
+])
+
+component = {name: "terminal" init update view}

@@ -1,0 +1,58 @@
+# The icons of the site: small inline SVG drawings, in the colour of the text
+# (stroke="currentColor"), so they need no file and no other site.
+
+fn _svg(corps) = raw("<svg class=\"icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">{corps}</svg>")
+
+eclair = _svg("<path d=\"M13 2 4 14h7l-1 8 9-12h-7z\"/>")
+rouage = _svg("<circle cx=\"12\" cy=\"12\" r=\"3.2\"/><path d=\"M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3M4.9 19.1 7 17M17 7l2.1-2.1\"/>")
+langues = _svg("<path d=\"M4 6h9M8.5 4v2M6 6c0 4 3 7 6 8M11 6c0 3-2.5 6.5-6 8\"/><path d=\"m13 20 4-9 4 9M14.5 17h5\"/>")
+fusee = _svg("<path d=\"M5 15c-1.5 1.5-2 5-2 5s3.5-.5 5-2\"/><path d=\"M9 15l-3-3c1-4 4.5-8.5 12-9 0 7.5-5 11-9 12z\"/><circle cx=\"14.5\" cy=\"9.5\" r=\"1.6\"/>")
+blocs = _svg("<rect x=\"3\" y=\"3\" width=\"7.5\" height=\"7.5\" rx=\"1.5\"/><rect x=\"13.5\" y=\"3\" width=\"7.5\" height=\"7.5\" rx=\"1.5\"/><rect x=\"3\" y=\"13.5\" width=\"7.5\" height=\"7.5\" rx=\"1.5\"/><path d=\"M17.25 13.5v7.5M13.5 17.25H21\"/>")
+main = _svg("<path d=\"M7 11V6.5a1.5 1.5 0 0 1 3 0V11M10 10V4.5a1.5 1.5 0 0 1 3 0V10M13 10V5.5a1.5 1.5 0 0 1 3 0V12\"/><path d=\"M16 9.5a1.5 1.5 0 0 1 3 0V14a7 7 0 0 1-7 7h-.5a6 6 0 0 1-4.8-2.4L4 15a1.6 1.6 0 0 1 2.5-2L8 14.5\"/>")
+github = _svg("<path d=\"M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21\"/>")
+fleche = _svg("<path d=\"M5 12h14M13 6l6 6-6 6\"/>")
+fleche_haut = _svg("<path d=\"M12 19V5M6 11l6-6 6 6\"/>")
+coche = _svg("<path d=\"m5 12.5 4.5 4.5L19 7\"/>")
+menu = _svg("<path d=\"M4 7h16M4 12h16M4 17h10\"/>")
+fermer = _svg("<path d=\"M6 6l12 12M18 6 6 18\"/>")
+globe = _svg("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18\"/>")
+puce = _svg("<rect x=\"6\" y=\"6\" width=\"12\" height=\"12\" rx=\"2\"/><path d=\"M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4\"/><rect x=\"9.5\" y=\"9.5\" width=\"5\" height=\"5\" rx=\".8\"/>")
+bouclier = _svg("<path d=\"M12 3 4.5 6v5.5c0 4.6 3.2 8.4 7.5 9.5 4.3-1.1 7.5-4.9 7.5-9.5V6z\"/><path d=\"m9 12 2 2 4-4\"/>")
+onde = _svg("<path d=\"M3 12h3l3-7 4 14 3-7h5\"/>")
+terminal = _svg("<rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2.5\"/><path d=\"m7 9 3 3-3 3M13 15h4\"/>")
+telecharger = _svg("<path d=\"M12 4v11M7 10l5 5 5-5M5 20h14\"/>")
+rss = _svg("<path d=\"M5 11a8 8 0 0 1 8 8M5 5a14 14 0 0 1 14 14\"/><circle cx=\"6\" cy=\"18\" r=\"1.4\"/>")
+livre = _svg("<path d=\"M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z\"/><path d=\"M4 20.5A2.5 2.5 0 0 1 6.5 18H20v3H6.5\"/>")
+couches = _svg("<path d=\"m12 3 9 5-9 5-9-5z\"/><path d=\"m3 13 9 5 9-5\"/>")
+loupe = _svg("<circle cx=\"11\" cy=\"11\" r=\"7\"/><path d=\"m20 20-3.5-3.5\"/>")
+horloge = _svg("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/>")
+jauge = _svg("<path d=\"M4 18a9 9 0 1 1 16 0\"/><path d=\"m12 14 4-5\"/><circle cx=\"12\" cy=\"14\" r=\"1.3\"/>")
+memoire = _svg("<rect x=\"3\" y=\"7\" width=\"18\" height=\"10\" rx=\"1.5\"/><path d=\"M7 7v10M11 7v10M15 7v10M3 20h18\"/>")
+lien = _svg("<path d=\"M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1\"/><path d=\"M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1\"/>")
+bug = _svg("<rect x=\"7\" y=\"8\" width=\"10\" height=\"12\" rx=\"5\"/><path d=\"M12 12v8M9 5l1.5 3M15 5l-1.5 3M3 13h4M17 13h4M4 19l3-2M20 19l-3-2M4 8l3 2M20 8l-3 2\"/>")
+
+## The wordmark of RYVEX: the five letters, cut through by one line, the
+## "pass" that goes through the code. Each use names its own mask.
+fn wordmark(id) = raw("<svg class=\"wordmark\" viewBox=\"0 0 256 60\" role=\"img\" aria-label=\"RYVEX\"><defs><mask id=\"wm-{id}\"><rect width=\"256\" height=\"60\" fill=\"#fff\"/><rect y=\"29\" width=\"256\" height=\"2.6\" fill=\"#000\"/></mask></defs><g mask=\"url(#wm-{id})\" fill=\"currentColor\"><path d=\"M4 4h31l12 12v10l-9 8 11 22H36l-9-19h-11v19H4zM16 15v11h15l4-4v-3l-4-4z\"/><path d=\"M53 4h13l12 19 12-19h13L84 32v24H72V32z\"/><path d=\"M106 4h13l12 35 12-35h13L138 56h-14z\"/><path d=\"M162 4h37v11h-25v9h21v11h-21v10h25v11h-37z\"/><path d=\"M203 4h14l12 16 12-16h14l-19 25 20 27h-14l-13-18-13 18h-14l20-27z\"/></g><rect class=\"wordmark-pass\" y=\"29\" width=\"58\" height=\"2.6\"/></svg>")
+
+## An icon by its name, for the lists of texts.
+fn par_nom(nom) = match nom
+  "eclair" -> eclair
+  "rouage" -> rouage
+  "langues" -> langues
+  "fusee" -> fusee
+  "blocs" -> blocs
+  "main" -> main
+  "puce" -> puce
+  "bouclier" -> bouclier
+  "onde" -> onde
+  "terminal" -> terminal
+  "couches" -> couches
+  "loupe" -> loupe
+  "horloge" -> horloge
+  "jauge" -> jauge
+  "memoire" -> memoire
+  "lien" -> lien
+  "bug" -> bug
+  _ -> puce
+end

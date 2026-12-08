@@ -1,0 +1,24 @@
+{
+  "name": "RYVEX",
+  "description": "The presentation website of RYVEX, the native Rust compiler infrastructure. Written in Rythme, served by Facile, deployed by RYFORGE.",
+  "repository": "https://github.com/maxlestage/RYVEX",
+  "keywords": [
+    "rythme",
+    "facile",
+    "ryforge",
+    "compiler",
+    "rust"
+  ],
+  "stack": "heroku-26",
+  "buildpacks": [
+    {
+      "url": "https://github.com/maxlestage/RYFORGE"
+    }
+  ],
+  "env": {
+    "SITE_URL": {
+      "description": "The public address of the site, without a final slash (links, sitemap, Open Graph).",
+      "required": false
+    }
+  }
+}

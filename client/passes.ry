@@ -1,0 +1,107 @@
+# The optimizer at work: one function goes through the steps of RYVEX, from
+# the source to machine code. Each step shows the lines a pass adds (new) and
+# removes (gone). It plays by itself, and can be driven by hand.
+
+type Message = Tick | Aller(etape) | Basculer | Precedent | Suivant | Cible(nom)
+
+## The lines of each step: [kind text], kind being "" (kept), "new" or "gone".
+etapes = [
+  [
+    ["" "fn area(w: i32) -> i32 \{"]
+    ["" "    let h = 2 * 3;"]
+    ["" "    let u = w * 10;"]
+    ["" "    square(w) * h"]
+    ["" "}"]
+  ]
+  [
+    ["" "fn @area(%w: i32) -> i32 \{"]
+    ["" "  %h = mul i32 2, 3"]
+    ["" "  %u = mul i32 %w, 10"]
+    ["" "  %s = call @square(%w)"]
+    ["" "  %r = mul i32 %s, %h"]
+    ["" "  ret %r"]
+    ["" "}"]
+  ]
+  [
+    ["" "fn @area(%w: i32) -> i32 \{"]
+    ["gone" "  %h = mul i32 2, 3"]
+    ["" "  %u = mul i32 %w, 10"]
+    ["" "  %s = call @square(%w)"]
+    ["new" "  %r = mul i32 %s, 6"]
+    ["" "  ret %r"]
+    ["" "}"]
+  ]
+  [
+    ["" "fn @area(%w: i32) -> i32 \{"]
+    ["gone" "  %u = mul i32 %w, 10"]
+    ["" "  %s = call @square(%w)"]
+    ["" "  %r = mul i32 %s, 6"]
+    ["" "  ret %r"]
+    ["" "}"]
+  ]
+  [
+    ["" "fn @area(%w: i32) -> i32 \{"]
+    ["gone" "  %s = call @square(%w)"]
+    ["new" "  %s = mul i32 %w, %w"]
+    ["" "  %r = mul i32 %s, 6"]
+    ["" "  ret %r"]
+    ["" "}"]
+  ]
+]
+
+## The machine code of the last step, for each target.
+cibles = [
+  ["x86-64" ["area:" "    imul  edi, edi" "    imul  eax, edi, 6" "    ret"]]
+  ["ARM64" ["area:" "    mul   w8, w0, w0" "    mov   w9, #6" "    mul   w0, w8, w9" "    ret"]]
+  ["RISC-V" ["area:" "    mulw  a0, a0, a0" "    li    a1, 6" "    mulw  a0, a0, a1" "    ret"]]
+  ["Wasm" ["(func $area (param $w i32)" "  (result i32)" "  local.get $w" "  local.get $w" "  i32.mul" "  i32.const 6" "  i32.mul)"]]
+]
+
+nombre = len(etapes) + 1
+
+fn init(props) = with_effects({textes: props etape: 0 lecture: true cible: "x86-64" tour: 0} [after(2600 Tick)])
+
+fn _aller(etat etape) = {..etat etape: (etape + nombre) % nombre tour: etat.tour + 1}
+
+fn update(etat message) = match message
+  Tick -> if etat.lecture then with_effects(_aller(etat etat.etape + 1) [after(if etat.etape + 1 == nombre - 1 then 4200 else 2600 Tick)]) else etat
+  Aller(etape) -> {.._aller(etat etape) lecture: false}
+  Precedent -> {.._aller(etat etat.etape - 1) lecture: false}
+  Suivant -> {.._aller(etat etat.etape + 1) lecture: false}
+  Basculer -> if etat.lecture then {..etat lecture: false} else with_effects({..etat lecture: true} [after(900 Tick)])
+  Cible(nom) -> {..etat cible: nom lecture: false}
+end
+
+fn _code(etat) = if etat.etape < len(etapes) then
+  etapes[etat.etape]
+else do
+  choisie = unwrap_or(cibles.find { |[nom _]| nom == etat.cible } cibles[0])
+  choisie[1].map { |l| ["new" l] }
+end
+
+fn _ligne(i [genre texte]) = span({class: "ir-line {genre}" style: "--l: {i}"} [span({class: "ir-num"} text(i + 1)) span({class: "ir-text"} texte)])
+
+fn view(etat) = do
+  t = etat.textes
+  div({class: "passes" "data-etape": etat.etape} [
+    div({class: "passes-steps" role: "tablist" "aria-label": t.titre} enumerate(t.etapes).map { |[i nom]|
+      button({class: if i == etat.etape then "step active" else if i < etat.etape then "step done" else "step" type: "button" role: "tab" "aria-selected": if i == etat.etape then "true" else "false" on_click: Aller(i)} [span({class: "step-dot"} text(i + 1)) span({class: "step-name"} nom)])
+    })
+    div({class: "passes-progress" "aria-hidden": "true"} div({class: "passes-bar" style: "--p: {etat.etape * 100 // (nombre - 1)}%"}))
+    p({class: "passes-note" "aria-live": "polite"} t.notes[etat.etape])
+    if etat.etape == nombre - 1 then
+      div({class: "passes-targets" role: "group" "aria-label": t.cible} cibles.map { |[nom _]|
+        button({class: if nom == etat.cible then "chip active" else "chip" type: "button" "aria-pressed": if nom == etat.cible then "true" else "false" on_click: Cible(nom)} nom)
+      })
+    else ()
+    pre({class: "ir t{etat.tour % 2}"} code(enumerate(_code(etat)).map { |[i ligne]| _ligne(i ligne) }))
+    div({class: "passes-controls"} [
+      button({class: "round" type: "button" "aria-label": t.precedent on_click: Precedent} "‹")
+      button({class: "play" type: "button" on_click: Basculer} if etat.lecture then t.pause else t.lecture)
+      button({class: "round" type: "button" "aria-label": t.suivant on_click: Suivant} "›")
+    ])
+    p({class: "passes-warning"} t.avertissement)
+  ])
+end
+
+component = {name: "passes" init update view}

@@ -1,0 +1,771 @@
+# The texts of the site, in English, French and Spanish. Every language has
+# the same fields: tests/site_test.ry checks it.
+
+## The languages of the site, the first one being the default.
+langues = ["en" "fr" "es"]
+
+## The address of the site, for canonical URLs, social cards and the sitemap.
+site_url = unwrap_or(env("SITE_URL") "https://ryvex-9a31b9ffc316.herokuapp.com")
+
+depot = "https://github.com/maxlestage/RYVEX"
+
+en = {
+  lang: "en"
+  locale: "en_US"
+  nom_langue: "English"
+  titre: "RYVEX — The next-generation compiler infrastructure"
+  description: "RYVEX is a native Rust compiler infrastructure built to become a serious alternative to LLVM: a proprietary IR, an adaptive optimizer, modular backends for x86-64, ARM64, RISC-V and WebAssembly. Beyond LLVM. Built in Rust."
+  aller_au_contenu: "Skip to content"
+  menu: "Menu"
+  fermer: "Close"
+  langue: "Language"
+  nav_vision: "Vision"
+  nav_architecture: "Architecture"
+  nav_optimiseur: "Optimizer"
+  nav_fonctions: "Features"
+  nav_cli: "CLI"
+  nav_ecosysteme: "Ecosystem"
+  nav_feuille: "Roadmap"
+  badge: "Selected project"
+  phase: "Phase 1 — Foundation · in progress"
+  sous_titre: "Native Rust Compiler Infrastructure"
+  slogan: "Beyond LLVM. Built in Rust."
+  hero_lead: "A complete compilation infrastructure, written entirely in Rust, that compiles many languages to many processors, with advanced optimizations, fast builds and a modular architecture."
+  cta_architecture: "Explore the architecture"
+  cta_github: "Follow on GitHub"
+  defiler: "Scroll"
+  chiffres: [
+    {n: 6 t: "fundamental objectives"}
+    {n: 4 t: "priority and planned targets"}
+    {n: 10 t: "ecosystem tools"}
+    {n: 0 t: "lines of C or C++ in the core"}
+  ]
+  vision_eyebrow: "The project"
+  vision_titre: "Not one more compiler. An infrastructure."
+  vision_lead: "RYVEX is the development of a complete compilation infrastructure, designed to become a serious alternative to LLVM."
+  vision_textes: [
+    "The goal is a technology that is entirely native to Rust, able to compile different programming languages to several hardware architectures, with advanced optimizations, fast compilation and a modular architecture."
+    "Developers, language creators, software publishers and development environments will be able to select RYVEX easily in place of LLVM, without rebuilding their whole environment."
+  ]
+  vision_citation: "An independent compilation infrastructure, not a wrapper around LLVM: that is what gives the project its identity."
+  objectifs_eyebrow: "Six fundamental objectives"
+  objectifs_titre: "What RYVEX is built for."
+  objectifs_lead: "Every decision of the project is weighed against these six objectives."
+  objectifs: [
+    {i: "eclair" t: "Performance" d: "Produce fast executables and cut compilation times."}
+    {i: "rouage" t: "Native Rust" d: "The core of the project is written exclusively in Rust."}
+    {i: "langues" t: "Compatibility" d: "Support several programming languages and hardware architectures."}
+    {i: "fusee" t: "Optimization" d: "Advanced, intelligent optimizations, chosen for the code and the target."}
+    {i: "blocs" t: "Modularity" d: "Every component can be replaced or extended."}
+    {i: "main" t: "Easy adoption" d: "Choose RYVEX without rebuilding your whole environment."}
+  ]
+  archi_eyebrow: "Technical architecture"
+  archi_titre: "Independent components, one pipeline."
+  archi_lead: "Source code goes through four engines, each replaceable, before it becomes machine code for the target of your choice."
+  couche_frontends: "Frontends"
+  couche_frontends_d: "Rust · C · C++ · Rythme · custom languages"
+  couche_ir: "RYVEX IR"
+  couche_ir_d: "A proprietary intermediate representation"
+  couche_opt: "Optimization engine"
+  couche_opt_d: "Analysis · Optimization · Vectorization · LTO"
+  couche_backend: "Backend engine"
+  couche_backend_d: "Code generation · Register allocation · Linker integration"
+  couche_cibles: "Targets"
+  plugins_note: "Target architectures extensible through plugins."
+  langage_perso: "Custom"
+  composants_eyebrow: "Inside the engines"
+  composants_titre: "Four engines, one responsibility each."
+  composants: [
+    {l: "A" t: "RYVEX Frontend" d: "Turns source code into intermediate representation." items: ["Integration of several languages" "Custom frontends" "Syntax and semantic analysis" "Type checking" "RYVEX IR generation"]}
+    {l: "B" t: "RYVEX IR" d: "One of the most important components: a proprietary representation." items: ["SSA (Static Single Assignment)" "Dependency analysis" "Control-flow analysis" "Type management" "Architecture-independent optimization" "Serialization and deserialization" "IR validity checking"]}
+    {l: "C" t: "RYVEX Optimizer" d: "The optimization engine, from the simplest pass to the whole program." items: ["Dead Code Elimination" "Constant Folding" "Function Inlining" "Loop Unrolling" "Loop Vectorization" "Link-Time Optimization" "Interprocedural Optimization" "Profile-Guided Optimization" "Processor-specific optimizations"]}
+    {l: "D" t: "RYVEX Backend" d: "Generates the machine code of every target." items: ["Code generation" "Register allocation" "Linker integration" "Backends added as plugins"]}
+  ]
+  niveaux_titre: "Optimization levels"
+  niveaux_lead: "From the fastest build to the fastest program, or your own recipe."
+  vitesse_compilation: "Build speed"
+  profondeur: "Optimization depth"
+  niveaux: [
+    {t: "Development" d: "Fast builds, readable code for the debugger." c: 95 o: 20}
+    {t: "Balanced" d: "The everyday trade-off between both." c: 65 o: 60}
+    {t: "Maximum performance" d: "Every pass, LTO and vectorization." c: 30 o: 100}
+    {t: "Custom" d: "Choose the passes yourself, one by one." c: 55 o: 75}
+  ]
+  cibles_titre: "Target architectures"
+  cibles_colonnes: ["Architecture" "Planned support"]
+  cibles: [
+    {t: "x86-64" s: "Priority" k: "prio"}
+    {t: "ARM64" s: "Priority" k: "prio"}
+    {t: "RISC-V 64" s: "Planned" k: "prevu"}
+    {t: "WebAssembly" s: "Planned" k: "prevu"}
+    {t: "ARM 32-bit" s: "Extension" k: "ext"}
+    {t: "Other architectures" s: "Plugins" k: "plugin"}
+  ]
+  passes_eyebrow: "The optimizer at work"
+  passes_titre: "Watch a function go through the passes."
+  passes_lead: "From the source to machine code: each step shows what the pass changes. Pick a step, or let it play."
+  passes: {
+    etapes: ["Source" "RYVEX IR" "Constant folding" "Dead code" "Inlining" "Machine code"]
+    notes: [
+      "A Rust function enters through the Rust frontend."
+      "The frontend writes it in SSA form: each value is assigned once."
+      "2 × 3 is known at compile time: it becomes 6."
+      "%u is never used: the instruction disappears."
+      "The call to square is replaced by its body."
+      "The backend chooses the instructions and the registers of the target."
+    ]
+    lecture: "Play"
+    pause: "Pause"
+    precedent: "Previous step"
+    suivant: "Next step"
+    cible: "Target"
+    avertissement: "Illustration: the syntax of RYVEX IR is being designed."
+  }
+  fonctions_eyebrow: "What sets RYVEX apart"
+  fonctions_titre: "Six features that LLVM does not have."
+  fonctions_lead: "The features developed to distinguish RYVEX from the existing infrastructures."
+  fonctions: [
+    {t: "Adaptive Optimizer" d: "Selects the optimization strategies according to the code, the target and the profiling data."}
+    {t: "Modular Backend" d: "Add new architectures without touching the core of the compiler."}
+    {t: "Live Compilation" d: "Analyze and recompile only the parts of the program that need new code."}
+    {t: "Safe IR" d: "Structural and semantic checking of the IR before the optimizations and the backend."}
+    {t: "Benchmark Engine" d: "Automatic comparison of the performance of several compilation strategies."}
+    {t: "Universal Driver" d: "One interface to select the compiler in development environments and build systems."}
+  ]
+  cli_eyebrow: "Selecting RYVEX, easily"
+  cli_titre: "One command, and RYVEX is your compiler."
+  cli_lead: "A command-line interface selects RYVEX as the compiler of the system or of a project, then builds, for the target and the optimization level you choose."
+  terminal: {
+    titre: "ryvex — preview"
+    rejouer: "Replay"
+    note: "Preview: commands and output may still change during Phase 1."
+    commandes: [
+      {c: "ryvex compiler list" s: ["▸ ryvex   native · default" "  llvm    external" "  gcc     external"]}
+      {c: "ryvex compiler use ryvex" s: ["✓ RYVEX is the default compiler"]}
+      {c: "ryvex build --target x86_64" s: ["  Compiling demo → x86-64" "✓ Finished"]}
+      {c: "ryvex build --opt-level 3" s: ["  Optimizer: maximum performance" "✓ Finished"]}
+      {c: "ryvex optimize --list" s: ["  dce · fold · inline · unroll" "  vectorize · lto · ipo · pgo"]}
+    ]
+  }
+  compat_titre: "Existing projects, the usual conventions"
+  compat_lead: "Interfaces compatible with the usual compilation conventions, so that a build system can use RYVEX as it is:"
+  compat_note: "These interfaces do not make RYVEX compatible with Clang or LLVM by themselves: the adapters, options and conventions they need are developed for it."
+  eco_eyebrow: "Ecosystem"
+  eco_titre: "Ten tools around the compiler."
+  eco_lead: "RYVEX is not only a compiler: a whole family of components grows around it."
+  eco: [
+    {t: "RYVEX Core" d: "The compilation core"}
+    {t: "RYVEX IR" d: "Intermediate representation"}
+    {t: "RYVEX Optimizer" d: "Optimizations"}
+    {t: "RYVEX Backend" d: "Machine code generation"}
+    {t: "RYVEX Link" d: "Linking"}
+    {t: "RYVEX JIT" d: "Just-in-time compilation"}
+    {t: "RYVEX CLI" d: "The user interface"}
+    {t: "RYVEX SDK" d: "Frontends and plugins development"}
+    {t: "RYVEX Debug" d: "Debugging tools"}
+    {t: "RYVEX Profiler" d: "Performance analysis"}
+  ]
+  feuille_eyebrow: "Roadmap"
+  feuille_titre: "Six phases, from the foundation to the alternative."
+  feuille_lead: "The development is organized in six phases. The first one has started."
+  en_cours: "In progress"
+  a_venir: "Next"
+  phases: [
+    {t: "Foundation" d: "Rust architecture, system of crates, proprietary IR, CLI and test system."}
+    {t: "First compiler" d: "A minimal frontend, x86-64 code generation and the first native executables."}
+    {t: "Optimizer" d: "Optimization passes, SSA, interprocedural analysis and vectorization."}
+    {t: "Multi-platform" d: "ARM64, RISC-V, WebAssembly and a system of extensible backends."}
+    {t: "Ecosystem" d: "JIT, SDK, plugins, linker, debugger and IDE integration."}
+    {t: "Alternative to LLVM" d: "Compatibility with existing toolchains, independent benchmarks, stability and distribution."}
+  ]
+  principes_eyebrow: "Locked from day one"
+  principes_titre: "Technological principles."
+  principes: [
+    "Rust exclusively for the native code of the project"
+    "No core written in C or C++"
+    "A modular architecture"
+    "No mandatory dependency on LLVM"
+    "A proprietary IR"
+    "Independent backends"
+    "macOS, Linux and Windows"
+    "Automated conformance and performance tests"
+  ]
+  mesure_eyebrow: "Beyond LLVM, measured"
+  mesure_titre: "Faster code is not the only race."
+  mesure_lead: "Going beyond LLVM is not only about faster machine code. Each of these axes is compared on its own, and RYVEX will win, step by step, on measurable ground."
+  axes: [
+    {t: "Compilation time" d: "From the source to the executable."}
+    {t: "Executable performance" d: "The speed of the code produced."}
+    {t: "Memory use" d: "Of the compiler and of the programs."}
+    {t: "Compatibility" d: "Languages, toolchains, conventions."}
+    {t: "Debugging quality" d: "Debug information and tools."}
+  ]
+  mesure_citation: "LLVM has a considerable ecosystem: RYVEX will measure itself against it honestly, with independent benchmarks."
+  famille_eyebrow: "Made in the family"
+  famille_titre: "This site practices what it preaches."
+  famille_lead: "Written in Rythme, served by Facile, deployed by RYFORGE: no JavaScript written by hand."
+  famille: [
+    {t: "Rythme" d: "The language every page of this site is written in." u: "https://github.com/maxlestage/Rythme"}
+    {t: "Facile" d: "The web framework that serves it, from the server to the WebAssembly islands." u: "https://github.com/maxlestage/Facile"}
+    {t: "RYFORGE" d: "The buildpack that builds it and deploys it on Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+  ]
+  fin_titre: "The next generation of compiler technology."
+  fin_lead: "RYVEX is being built in the open. Follow the project, and install this site as an app to keep it at hand."
+  installer: "Install the app"
+  installer_aide: "On iPhone: Share → Add to Home Screen. On Android: menu → Install app."
+  pied_texte: "Native Rust Compiler Infrastructure. A new generation of compiler technology."
+  pied_projet: "Project"
+  pied_ecosysteme: "Ecosystem"
+  pied_cibles: "Targets"
+  pied_famille: "The family"
+  pied_ressources: "Resources"
+  pied_legal: "Legal"
+  pied_principes: "Principles"
+  pied_mesure: "Measuring"
+  pied_source: "Source of this site"
+  pied_signaler: "Report an issue"
+  pied_plan: "Sitemap"
+  pied_flux: "Commits feed"
+  pied_rust: "The Rust language"
+  pied_mentions: "Legal notice"
+  pied_confidentialite: "Privacy"
+  pied_licence: "License: to be decided"
+  pied_statut: "Phase 1 · Foundation"
+  pied_fait: "Written in Rythme · served by Facile · deployed by RYFORGE"
+  pied_garanties: ["No cookie" "No tracker" "No ads" "Works offline"]
+  pied_droits: "© 2026 Maxime Nathan Lestage. All rights reserved."
+  haut: "Back to top"
+  mentions_titre: "Legal notice"
+  mentions: [
+    {h: "Publisher" p: "This site presents RYVEX, a compiler infrastructure project developed by Maxime Nathan Lestage. Its source code, the site's included, is on GitHub: github.com/maxlestage/RYVEX."}
+    {h: "Hosting" p: "The site is served by Facile on Heroku (Salesforce, Inc., 415 Mission Street, San Francisco, CA 94105, United States)."}
+    {h: "Intellectual property" p: "The texts, the logo and the name RYVEX belong to their author; the license of the project is still to be decided. The names and trademarks quoted (Rust, LLVM, Clang, GCC, Heroku, GitHub...) belong to their owners."}
+    {h: "Contact" p: "For any question, open an issue on the repository of the project."}
+  ]
+  vie_privee_titre: "Privacy"
+  vie_privee: [
+    {h: "What this site does not do" p: "No advertising, no tracker, no audience measurement, no cookie. The styles, the scripts and the fonts all come from this site: your browser contacts no other domain to show it."}
+    {h: "Server logs" p: "Like any web server, this one may write the address, the path and the time of requests in its technical logs, for security (rate limits, firewall). They serve that purpose only."}
+    {h: "Browser storage" p: "To work offline, the installed app keeps the pages and the files of the site in your browser's cache. They stay on your device, and you can delete them from the settings of your browser."}
+    {h: "Your rights" p: "You may ask for access to, correction or deletion of the data about you, in accordance with the GDPR, by opening an issue on the repository."}
+  ]
+  introuvable_titre: "This page does not compile."
+  introuvable_texte: "error[E404]: no page at this address. The optimizer must have eliminated it as dead code."
+  introuvable_retour: "Back to the home page"
+  hors_ligne_titre: "You are offline."
+  hors_ligne_texte: "This page was never opened on this device. Come back once the network is there: the pages you have already seen remain available."
+}
+
+fr = {
+  lang: "fr"
+  locale: "fr_FR"
+  nom_langue: "Français"
+  titre: "RYVEX — L'infrastructure de compilation nouvelle génération"
+  description: "RYVEX est une infrastructure de compilation native en Rust, conçue pour devenir une alternative sérieuse à LLVM : une IR propriétaire, un optimiseur adaptatif, des backends modulaires pour x86-64, ARM64, RISC-V et WebAssembly. Beyond LLVM. Built in Rust."
+  aller_au_contenu: "Aller au contenu"
+  menu: "Menu"
+  fermer: "Fermer"
+  langue: "Langue"
+  nav_vision: "Vision"
+  nav_architecture: "Architecture"
+  nav_optimiseur: "Optimiseur"
+  nav_fonctions: "Fonctionnalités"
+  nav_cli: "CLI"
+  nav_ecosysteme: "Écosystème"
+  nav_feuille: "Feuille de route"
+  badge: "Projet retenu"
+  phase: "Phase 1 — Fondation · en cours"
+  sous_titre: "Infrastructure de compilation native en Rust"
+  slogan: "Beyond LLVM. Built in Rust."
+  hero_lead: "Une infrastructure de compilation complète, écrite entièrement en Rust, qui compile de nombreux langages vers de nombreux processeurs, avec des optimisations avancées, une compilation rapide et une architecture modulaire."
+  cta_architecture: "Explorer l'architecture"
+  cta_github: "Suivre sur GitHub"
+  defiler: "Défiler"
+  chiffres: [
+    {n: 6 t: "objectifs fondamentaux"}
+    {n: 4 t: "cibles prioritaires et prévues"}
+    {n: 10 t: "outils dans l'écosystème"}
+    {n: 0 t: "ligne de C ou de C++ dans le cœur"}
+  ]
+  vision_eyebrow: "Le projet"
+  vision_titre: "Pas un compilateur de plus. Une infrastructure."
+  vision_lead: "RYVEX est le développement d'une infrastructure complète de compilation, conçue pour devenir une alternative sérieuse à LLVM."
+  vision_textes: [
+    "L'objectif : une technologie entièrement native en Rust, capable de compiler différents langages de programmation vers plusieurs architectures matérielles, avec des optimisations avancées, une compilation rapide et une architecture modulaire."
+    "Les développeurs, les créateurs de langages, les éditeurs de logiciels et les environnements de développement pourront sélectionner facilement RYVEX à la place de LLVM, sans reconstruire tout leur environnement."
+  ]
+  vision_citation: "Une infrastructure de compilation indépendante, et non un simple wrapper autour de LLVM : c'est ce qui donne au projet sa véritable identité."
+  objectifs_eyebrow: "Six objectifs fondamentaux"
+  objectifs_titre: "Ce pour quoi RYVEX est construit."
+  objectifs_lead: "Chaque décision du projet se mesure à ces six objectifs."
+  objectifs: [
+    {i: "eclair" t: "Performances" d: "Produire des exécutables performants et réduire les temps de compilation."}
+    {i: "rouage" t: "Rust natif" d: "Le cœur du projet est développé exclusivement en Rust."}
+    {i: "langues" t: "Compatibilité" d: "Prendre en charge plusieurs langages et architectures matérielles."}
+    {i: "fusee" t: "Optimisation" d: "Des optimisations avancées et intelligentes, choisies selon le code et la cible."}
+    {i: "blocs" t: "Modularité" d: "Chaque composant peut être remplacé ou étendu."}
+    {i: "main" t: "Adoption facile" d: "Choisir RYVEX sans devoir reconstruire tout son environnement."}
+  ]
+  archi_eyebrow: "Architecture technique"
+  archi_titre: "Des composants indépendants, un seul pipeline."
+  archi_lead: "Le code source traverse quatre moteurs, chacun remplaçable, avant de devenir du code machine pour la cible de votre choix."
+  couche_frontends: "Frontends"
+  couche_frontends_d: "Rust · C · C++ · Rythme · langages personnalisés"
+  couche_ir: "RYVEX IR"
+  couche_ir_d: "Une représentation intermédiaire propriétaire"
+  couche_opt: "Moteur d'optimisation"
+  couche_opt_d: "Analyse · Optimisation · Vectorisation · LTO"
+  couche_backend: "Moteur de backend"
+  couche_backend_d: "Génération de code · Allocation de registres · Intégration du linker"
+  couche_cibles: "Cibles"
+  plugins_note: "Architectures cibles extensibles par plugins."
+  langage_perso: "Le vôtre"
+  composants_eyebrow: "Dans les moteurs"
+  composants_titre: "Quatre moteurs, une responsabilité chacun."
+  composants: [
+    {l: "A" t: "RYVEX Frontend" d: "Transforme le code source en représentation intermédiaire." items: ["Intégration de plusieurs langages" "Création de frontends personnalisés" "Analyse syntaxique et sémantique" "Vérification des types" "Génération de RYVEX IR"]}
+    {l: "B" t: "RYVEX IR" d: "L'un des composants les plus importants : une représentation propriétaire." items: ["SSA (Static Single Assignment)" "Analyse des dépendances" "Analyse du flot de contrôle" "Gestion des types" "Optimisation indépendante de l'architecture" "Sérialisation et désérialisation" "Vérification de validité de l'IR"]}
+    {l: "C" t: "RYVEX Optimizer" d: "Le moteur d'optimisation, de la plus simple passe au programme entier." items: ["Dead Code Elimination" "Constant Folding" "Function Inlining" "Loop Unrolling" "Loop Vectorization" "Link-Time Optimization" "Interprocedural Optimization" "Profile-Guided Optimization" "Optimisations propres aux processeurs"]}
+    {l: "D" t: "RYVEX Backend" d: "Génère le code machine de chaque cible." items: ["Génération de code" "Allocation de registres" "Intégration du linker" "Backends ajoutés par plugins"]}
+  ]
+  niveaux_titre: "Niveaux d'optimisation"
+  niveaux_lead: "De la compilation la plus rapide au programme le plus rapide, ou votre propre recette."
+  vitesse_compilation: "Vitesse de compilation"
+  profondeur: "Profondeur d'optimisation"
+  niveaux: [
+    {t: "Développement" d: "Compilation rapide, code lisible pour le débogueur." c: 95 o: 20}
+    {t: "Équilibré" d: "Le compromis de tous les jours entre les deux." c: 65 o: 60}
+    {t: "Performance maximale" d: "Toutes les passes, la LTO et la vectorisation." c: 30 o: 100}
+    {t: "Personnalisé" d: "Choisissez vous-même les passes, une à une." c: 55 o: 75}
+  ]
+  cibles_titre: "Architectures cibles"
+  cibles_colonnes: ["Architecture" "Support envisagé"]
+  cibles: [
+    {t: "x86-64" s: "Prioritaire" k: "prio"}
+    {t: "ARM64" s: "Prioritaire" k: "prio"}
+    {t: "RISC-V 64" s: "Prévu" k: "prevu"}
+    {t: "WebAssembly" s: "Prévu" k: "prevu"}
+    {t: "ARM 32 bits" s: "Extension" k: "ext"}
+    {t: "Autres architectures" s: "Plugins" k: "plugin"}
+  ]
+  passes_eyebrow: "L'optimiseur au travail"
+  passes_titre: "Regardez une fonction traverser les passes."
+  passes_lead: "De la source au code machine : chaque étape montre ce que la passe change. Choisissez une étape, ou laissez défiler."
+  passes: {
+    etapes: ["Source" "RYVEX IR" "Constantes" "Code mort" "Inlining" "Code machine"]
+    notes: [
+      "Une fonction Rust entre par le frontend Rust."
+      "Le frontend l'écrit en forme SSA : chaque valeur n'est affectée qu'une fois."
+      "2 × 3 est connu à la compilation : il devient 6."
+      "%u n'est jamais utilisé : l'instruction disparaît."
+      "L'appel à square est remplacé par son corps."
+      "Le backend choisit les instructions et les registres de la cible."
+    ]
+    lecture: "Lecture"
+    pause: "Pause"
+    precedent: "Étape précédente"
+    suivant: "Étape suivante"
+    cible: "Cible"
+    avertissement: "Illustration : la syntaxe de RYVEX IR est en cours de conception."
+  }
+  fonctions_eyebrow: "Ce qui distingue RYVEX"
+  fonctions_titre: "Six fonctionnalités différenciantes."
+  fonctions_lead: "Les fonctionnalités développées pour distinguer RYVEX des infrastructures existantes."
+  fonctions: [
+    {t: "Adaptive Optimizer" d: "Un optimiseur adaptatif qui sélectionne les stratégies d'optimisation selon le code, la cible et les informations de profilage."}
+    {t: "Modular Backend" d: "Ajouter de nouvelles architectures sans modifier le cœur du compilateur."}
+    {t: "Live Compilation" d: "Analyser et recompiler uniquement les parties du programme qui nécessitent une nouvelle génération de code."}
+    {t: "Safe IR" d: "Vérification structurelle et sémantique de l'IR avant son passage dans les optimisations et le backend."}
+    {t: "Benchmark Engine" d: "Comparaison automatique des performances entre différentes stratégies de compilation."}
+    {t: "Universal Driver" d: "Une interface unique pour sélectionner le compilateur dans les environnements de développement et les systèmes de build."}
+  ]
+  cli_eyebrow: "Sélectionner RYVEX, facilement"
+  cli_titre: "Une commande, et RYVEX devient votre compilateur."
+  cli_lead: "Une interface en ligne de commande sélectionne RYVEX comme compilateur du système ou d'un projet, puis compile, pour la cible et le niveau d'optimisation choisis."
+  terminal: {
+    titre: "ryvex — aperçu"
+    rejouer: "Rejouer"
+    note: "Aperçu : les commandes et leurs sorties peuvent encore changer pendant la phase 1."
+    commandes: [
+      {c: "ryvex compiler list" s: ["▸ ryvex   natif · défaut" "  llvm    externe" "  gcc     externe"]}
+      {c: "ryvex compiler use ryvex" s: ["✓ RYVEX est le compilateur par défaut"]}
+      {c: "ryvex build --target x86_64" s: ["  Compilation de demo → x86-64" "✓ Terminé"]}
+      {c: "ryvex build --opt-level 3" s: ["  Optimiseur : performance maximale" "✓ Terminé"]}
+      {c: "ryvex optimize --list" s: ["  dce · fold · inline · unroll" "  vectorize · lto · ipo · pgo"]}
+    ]
+  }
+  compat_titre: "Projets existants, conventions habituelles"
+  compat_lead: "Des interfaces compatibles avec les conventions de compilation habituelles, pour qu'un système de build utilise RYVEX tel quel :"
+  compat_note: "Ces interfaces ne rendent pas automatiquement RYVEX compatible avec Clang ou LLVM : les adaptateurs, les options et les conventions nécessaires sont développés pour cela."
+  eco_eyebrow: "Écosystème"
+  eco_titre: "Dix outils autour du compilateur."
+  eco_lead: "RYVEX n'est pas qu'un compilateur : toute une famille de composants se construit autour de lui."
+  eco: [
+    {t: "RYVEX Core" d: "Cœur de compilation"}
+    {t: "RYVEX IR" d: "Représentation intermédiaire"}
+    {t: "RYVEX Optimizer" d: "Optimisations"}
+    {t: "RYVEX Backend" d: "Génération machine"}
+    {t: "RYVEX Link" d: "Édition de liens"}
+    {t: "RYVEX JIT" d: "Compilation à la volée"}
+    {t: "RYVEX CLI" d: "Interface utilisateur"}
+    {t: "RYVEX SDK" d: "Développement de frontends et de plugins"}
+    {t: "RYVEX Debug" d: "Outils de débogage"}
+    {t: "RYVEX Profiler" d: "Analyse des performances"}
+  ]
+  feuille_eyebrow: "Feuille de route"
+  feuille_titre: "Six phases, de la fondation à l'alternative."
+  feuille_lead: "Le développement s'organise en six phases. La première a commencé."
+  en_cours: "En cours"
+  a_venir: "À venir"
+  phases: [
+    {t: "Fondation" d: "Architecture Rust, système de crates, IR propriétaire, CLI et système de tests."}
+    {t: "Premier compilateur" d: "Frontend minimal, génération de code x86-64 et premiers exécutables natifs."}
+    {t: "Optimiseur" d: "Passes d'optimisation, SSA, analyse interprocédurale et vectorisation."}
+    {t: "Multiplateforme" d: "ARM64, RISC-V, WebAssembly et système de backends extensibles."}
+    {t: "Écosystème" d: "JIT, SDK, plugins, linker, débogueur et intégration aux IDE."}
+    {t: "Alternative à LLVM" d: "Compatibilité avec les toolchains existantes, benchmarks indépendants, stabilité et distribution."}
+  ]
+  principes_eyebrow: "Verrouillés dès le départ"
+  principes_titre: "Principes technologiques."
+  principes: [
+    "Rust exclusivement pour le code natif du projet"
+    "Pas de cœur écrit en C ou en C++"
+    "Une architecture modulaire"
+    "Pas de dépendance obligatoire à LLVM"
+    "Une IR propriétaire"
+    "Des backends indépendants"
+    "macOS, Linux et Windows"
+    "Des tests de conformité et de performances automatisés"
+  ]
+  mesure_eyebrow: "Dépasser LLVM, mesures à l'appui"
+  mesure_titre: "Le code le plus rapide n'est pas la seule course."
+  mesure_lead: "Dépasser LLVM ne signifie pas seulement produire un code machine plus rapide. Chacun de ces axes se compare séparément, et RYVEX gagnera progressivement sur des domaines mesurables."
+  axes: [
+    {t: "Temps de compilation" d: "De la source à l'exécutable."}
+    {t: "Performances des exécutables" d: "La vitesse du code produit."}
+    {t: "Consommation mémoire" d: "Du compilateur et des programmes."}
+    {t: "Compatibilité" d: "Langages, toolchains, conventions."}
+    {t: "Qualité du débogage" d: "Informations et outils de débogage."}
+  ]
+  mesure_citation: "LLVM possède un écosystème considérable : RYVEX se mesurera à lui honnêtement, avec des benchmarks indépendants."
+  famille_eyebrow: "Fait dans la famille"
+  famille_titre: "Ce site applique ce qu'il annonce."
+  famille_lead: "Écrit en Rythme, servi par Facile, déployé par RYFORGE : aucune ligne de JavaScript écrite à la main."
+  famille: [
+    {t: "Rythme" d: "Le langage dans lequel chaque page de ce site est écrite." u: "https://github.com/maxlestage/Rythme"}
+    {t: "Facile" d: "Le framework web qui le sert, du serveur aux îlots WebAssembly." u: "https://github.com/maxlestage/Facile"}
+    {t: "RYFORGE" d: "Le buildpack qui le construit et le déploie sur Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+  ]
+  fin_titre: "La nouvelle génération de technologie de compilation."
+  fin_lead: "RYVEX se construit au grand jour. Suivez le projet, et installez ce site comme une application pour le garder sous la main."
+  installer: "Installer l'application"
+  installer_aide: "Sur iPhone : Partager → Sur l'écran d'accueil. Sur Android : menu → Installer l'application."
+  pied_texte: "Infrastructure de compilation native en Rust. Une nouvelle génération de technologie de compilation."
+  pied_projet: "Projet"
+  pied_ecosysteme: "Écosystème"
+  pied_cibles: "Cibles"
+  pied_famille: "La famille"
+  pied_ressources: "Ressources"
+  pied_legal: "Légal"
+  pied_principes: "Principes"
+  pied_mesure: "Mesurer"
+  pied_source: "Code source de ce site"
+  pied_signaler: "Signaler un problème"
+  pied_plan: "Plan du site"
+  pied_flux: "Flux des commits"
+  pied_rust: "Le langage Rust"
+  pied_mentions: "Mentions légales"
+  pied_confidentialite: "Confidentialité"
+  pied_licence: "Licence : à définir"
+  pied_statut: "Phase 1 · Fondation"
+  pied_fait: "Écrit en Rythme · servi par Facile · déployé par RYFORGE"
+  pied_garanties: ["Aucun cookie" "Aucun traceur" "Aucune publicité" "Fonctionne hors ligne"]
+  pied_droits: "© 2026 Maxime Nathan Lestage. Tous droits réservés."
+  haut: "Haut de page"
+  mentions_titre: "Mentions légales"
+  mentions: [
+    {h: "Éditeur" p: "Ce site présente RYVEX, un projet d'infrastructure de compilation développé par Maxime Nathan Lestage. Son code source, celui du site compris, est sur GitHub : github.com/maxlestage/RYVEX."}
+    {h: "Hébergement" p: "Le site est servi par Facile sur Heroku (Salesforce, Inc., 415 Mission Street, San Francisco, CA 94105, États-Unis)."}
+    {h: "Propriété intellectuelle" p: "Les textes, le logo et le nom RYVEX appartiennent à leur auteur ; la licence du projet reste à définir. Les noms et marques cités (Rust, LLVM, Clang, GCC, Heroku, GitHub...) appartiennent à leurs propriétaires."}
+    {h: "Contact" p: "Pour toute question, ouvrez une demande sur le dépôt du projet."}
+  ]
+  vie_privee_titre: "Confidentialité"
+  vie_privee: [
+    {h: "Ce que ce site ne fait pas" p: "Pas de publicité, pas de traceur, pas de mesure d'audience, pas de cookie. Les styles, les scripts et les polices viennent tous de ce site : votre navigateur ne contacte aucun autre domaine pour l'afficher."}
+    {h: "Les journaux du serveur" p: "Comme tout serveur web, celui-ci peut écrire dans ses journaux techniques l'adresse, le chemin et l'heure des requêtes, pour la sécurité (limite de débit, pare-feu). Ils ne servent qu'à cela."}
+    {h: "Le stockage du navigateur" p: "Pour fonctionner hors ligne, l'application installée garde les pages et les fichiers du site dans le cache de votre navigateur. Ils restent sur votre appareil, et vous pouvez les supprimer depuis les réglages de votre navigateur."}
+    {h: "Vos droits" p: "Vous pouvez demander l'accès, la rectification ou la suppression des données qui vous concernent, conformément au RGPD, en ouvrant une demande sur le dépôt."}
+  ]
+  introuvable_titre: "Cette page ne compile pas."
+  introuvable_texte: "error[E404] : aucune page à cette adresse. L'optimiseur a dû l'éliminer comme code mort."
+  introuvable_retour: "Retour à l'accueil"
+  hors_ligne_titre: "Vous êtes hors ligne."
+  hors_ligne_texte: "Cette page n'a jamais été ouverte sur cet appareil. Revenez quand le réseau sera là : les pages déjà vues restent disponibles."
+}
+
+es = {
+  lang: "es"
+  locale: "es_ES"
+  nom_langue: "Español"
+  titre: "RYVEX — La infraestructura de compilación de nueva generación"
+  description: "RYVEX es una infraestructura de compilación nativa en Rust, diseñada para convertirse en una alternativa seria a LLVM: una IR propia, un optimizador adaptativo y backends modulares para x86-64, ARM64, RISC-V y WebAssembly. Beyond LLVM. Built in Rust."
+  aller_au_contenu: "Ir al contenido"
+  menu: "Menú"
+  fermer: "Cerrar"
+  langue: "Idioma"
+  nav_vision: "Visión"
+  nav_architecture: "Arquitectura"
+  nav_optimiseur: "Optimizador"
+  nav_fonctions: "Funciones"
+  nav_cli: "CLI"
+  nav_ecosysteme: "Ecosistema"
+  nav_feuille: "Hoja de ruta"
+  badge: "Proyecto seleccionado"
+  phase: "Fase 1 — Fundación · en curso"
+  sous_titre: "Infraestructura de compilación nativa en Rust"
+  slogan: "Beyond LLVM. Built in Rust."
+  hero_lead: "Una infraestructura de compilación completa, escrita íntegramente en Rust, que compila muchos lenguajes para muchos procesadores, con optimizaciones avanzadas, una compilación rápida y una arquitectura modular."
+  cta_architecture: "Explorar la arquitectura"
+  cta_github: "Seguir en GitHub"
+  defiler: "Desplazar"
+  chiffres: [
+    {n: 6 t: "objetivos fundamentales"}
+    {n: 4 t: "arquitecturas prioritarias y previstas"}
+    {n: 10 t: "herramientas del ecosistema"}
+    {n: 0 t: "líneas de C o C++ en el núcleo"}
+  ]
+  vision_eyebrow: "El proyecto"
+  vision_titre: "No un compilador más. Una infraestructura."
+  vision_lead: "RYVEX es el desarrollo de una infraestructura de compilación completa, diseñada para convertirse en una alternativa seria a LLVM."
+  vision_textes: [
+    "El objetivo: una tecnología totalmente nativa en Rust, capaz de compilar distintos lenguajes de programación para varias arquitecturas de hardware, con optimizaciones avanzadas, una compilación rápida y una arquitectura modular."
+    "Los desarrolladores, los creadores de lenguajes, los editores de software y los entornos de desarrollo podrán elegir RYVEX fácilmente en lugar de LLVM, sin reconstruir todo su entorno."
+  ]
+  vision_citation: "Una infraestructura de compilación independiente, y no un simple envoltorio de LLVM: eso es lo que da al proyecto su verdadera identidad."
+  objectifs_eyebrow: "Seis objetivos fundamentales"
+  objectifs_titre: "Para qué se construye RYVEX."
+  objectifs_lead: "Cada decisión del proyecto se mide con estos seis objetivos."
+  objectifs: [
+    {i: "eclair" t: "Rendimiento" d: "Producir ejecutables rápidos y reducir los tiempos de compilación."}
+    {i: "rouage" t: "Rust nativo" d: "El núcleo del proyecto se desarrolla exclusivamente en Rust."}
+    {i: "langues" t: "Compatibilidad" d: "Admitir varios lenguajes y arquitecturas de hardware."}
+    {i: "fusee" t: "Optimización" d: "Optimizaciones avanzadas e inteligentes, elegidas según el código y el destino."}
+    {i: "blocs" t: "Modularidad" d: "Cada componente puede sustituirse o ampliarse."}
+    {i: "main" t: "Adopción fácil" d: "Elegir RYVEX sin tener que reconstruir todo el entorno."}
+  ]
+  archi_eyebrow: "Arquitectura técnica"
+  archi_titre: "Componentes independientes, un solo pipeline."
+  archi_lead: "El código fuente atraviesa cuatro motores, cada uno sustituible, antes de convertirse en código máquina para el destino que elijas."
+  couche_frontends: "Frontends"
+  couche_frontends_d: "Rust · C · C++ · Rythme · lenguajes personalizados"
+  couche_ir: "RYVEX IR"
+  couche_ir_d: "Una representación intermedia propia"
+  couche_opt: "Motor de optimización"
+  couche_opt_d: "Análisis · Optimización · Vectorización · LTO"
+  couche_backend: "Motor de backend"
+  couche_backend_d: "Generación de código · Asignación de registros · Integración del enlazador"
+  couche_cibles: "Destinos"
+  plugins_note: "Arquitecturas de destino ampliables mediante plugins."
+  langage_perso: "El tuyo"
+  composants_eyebrow: "Dentro de los motores"
+  composants_titre: "Cuatro motores, una responsabilidad cada uno."
+  composants: [
+    {l: "A" t: "RYVEX Frontend" d: "Transforma el código fuente en representación intermedia." items: ["Integración de varios lenguajes" "Creación de frontends personalizados" "Análisis sintáctico y semántico" "Comprobación de tipos" "Generación de RYVEX IR"]}
+    {l: "B" t: "RYVEX IR" d: "Uno de los componentes más importantes: una representación propia." items: ["SSA (Static Single Assignment)" "Análisis de dependencias" "Análisis del flujo de control" "Gestión de tipos" "Optimización independiente de la arquitectura" "Serialización y deserialización" "Verificación de la validez de la IR"]}
+    {l: "C" t: "RYVEX Optimizer" d: "El motor de optimización, desde la pasada más simple hasta el programa entero." items: ["Dead Code Elimination" "Constant Folding" "Function Inlining" "Loop Unrolling" "Loop Vectorization" "Link-Time Optimization" "Interprocedural Optimization" "Profile-Guided Optimization" "Optimizaciones propias de cada procesador"]}
+    {l: "D" t: "RYVEX Backend" d: "Genera el código máquina de cada destino." items: ["Generación de código" "Asignación de registros" "Integración del enlazador" "Backends añadidos mediante plugins"]}
+  ]
+  niveaux_titre: "Niveles de optimización"
+  niveaux_lead: "De la compilación más rápida al programa más rápido, o tu propia receta."
+  vitesse_compilation: "Velocidad de compilación"
+  profondeur: "Profundidad de optimización"
+  niveaux: [
+    {t: "Desarrollo" d: "Compilación rápida, código legible para el depurador." c: 95 o: 20}
+    {t: "Equilibrado" d: "El término medio de todos los días." c: 65 o: 60}
+    {t: "Rendimiento máximo" d: "Todas las pasadas, la LTO y la vectorización." c: 30 o: 100}
+    {t: "Personalizado" d: "Elige tú mismo las pasadas, una a una." c: 55 o: 75}
+  ]
+  cibles_titre: "Arquitecturas de destino"
+  cibles_colonnes: ["Arquitectura" "Soporte previsto"]
+  cibles: [
+    {t: "x86-64" s: "Prioritario" k: "prio"}
+    {t: "ARM64" s: "Prioritario" k: "prio"}
+    {t: "RISC-V 64" s: "Previsto" k: "prevu"}
+    {t: "WebAssembly" s: "Previsto" k: "prevu"}
+    {t: "ARM de 32 bits" s: "Extensión" k: "ext"}
+    {t: "Otras arquitecturas" s: "Plugins" k: "plugin"}
+  ]
+  passes_eyebrow: "El optimizador trabajando"
+  passes_titre: "Mira una función atravesar las pasadas."
+  passes_lead: "Del código fuente al código máquina: cada paso muestra lo que cambia la pasada. Elige un paso, o deja que avance solo."
+  passes: {
+    etapes: ["Fuente" "RYVEX IR" "Constantes" "Código muerto" "Inlining" "Código máquina"]
+    notes: [
+      "Una función Rust entra por el frontend de Rust."
+      "El frontend la escribe en forma SSA: cada valor se asigna una sola vez."
+      "2 × 3 se conoce al compilar: se convierte en 6."
+      "%u nunca se usa: la instrucción desaparece."
+      "La llamada a square se sustituye por su cuerpo."
+      "El backend elige las instrucciones y los registros del destino."
+    ]
+    lecture: "Reproducir"
+    pause: "Pausa"
+    precedent: "Paso anterior"
+    suivant: "Paso siguiente"
+    cible: "Destino"
+    avertissement: "Ilustración: la sintaxis de RYVEX IR está en diseño."
+  }
+  fonctions_eyebrow: "Lo que distingue a RYVEX"
+  fonctions_titre: "Seis funciones diferenciadoras."
+  fonctions_lead: "Las funciones desarrolladas para distinguir RYVEX de las infraestructuras existentes."
+  fonctions: [
+    {t: "Adaptive Optimizer" d: "Un optimizador adaptativo que elige las estrategias de optimización según el código, el destino y los datos de perfilado."}
+    {t: "Modular Backend" d: "Añadir nuevas arquitecturas sin modificar el núcleo del compilador."}
+    {t: "Live Compilation" d: "Analizar y recompilar solo las partes del programa que necesitan un nuevo código."}
+    {t: "Safe IR" d: "Verificación estructural y semántica de la IR antes de las optimizaciones y del backend."}
+    {t: "Benchmark Engine" d: "Comparación automática del rendimiento entre distintas estrategias de compilación."}
+    {t: "Universal Driver" d: "Una interfaz única para elegir el compilador en los entornos de desarrollo y los sistemas de build."}
+  ]
+  cli_eyebrow: "Elegir RYVEX, fácilmente"
+  cli_titre: "Un comando, y RYVEX es tu compilador."
+  cli_lead: "Una interfaz de línea de comandos elige RYVEX como compilador del sistema o de un proyecto, y luego compila, para el destino y el nivel de optimización que elijas."
+  terminal: {
+    titre: "ryvex — vista previa"
+    rejouer: "Repetir"
+    note: "Vista previa: los comandos y sus salidas aún pueden cambiar durante la fase 1."
+    commandes: [
+      {c: "ryvex compiler list" s: ["▸ ryvex   nativo · predeterminado" "  llvm    externo" "  gcc     externo"]}
+      {c: "ryvex compiler use ryvex" s: ["✓ RYVEX es el compilador predeterminado"]}
+      {c: "ryvex build --target x86_64" s: ["  Compilando demo → x86-64" "✓ Terminado"]}
+      {c: "ryvex build --opt-level 3" s: ["  Optimizador: rendimiento máximo" "✓ Terminado"]}
+      {c: "ryvex optimize --list" s: ["  dce · fold · inline · unroll" "  vectorize · lto · ipo · pgo"]}
+    ]
+  }
+  compat_titre: "Proyectos existentes, convenciones habituales"
+  compat_lead: "Interfaces compatibles con las convenciones de compilación habituales, para que un sistema de build use RYVEX tal cual:"
+  compat_note: "Estas interfaces no hacen que RYVEX sea compatible con Clang o LLVM por sí solas: los adaptadores, las opciones y las convenciones necesarias se desarrollan para ello."
+  eco_eyebrow: "Ecosistema"
+  eco_titre: "Diez herramientas alrededor del compilador."
+  eco_lead: "RYVEX no es solo un compilador: toda una familia de componentes crece a su alrededor."
+  eco: [
+    {t: "RYVEX Core" d: "Núcleo de compilación"}
+    {t: "RYVEX IR" d: "Representación intermedia"}
+    {t: "RYVEX Optimizer" d: "Optimizaciones"}
+    {t: "RYVEX Backend" d: "Generación de código máquina"}
+    {t: "RYVEX Link" d: "Enlazado"}
+    {t: "RYVEX JIT" d: "Compilación en tiempo de ejecución"}
+    {t: "RYVEX CLI" d: "Interfaz de usuario"}
+    {t: "RYVEX SDK" d: "Desarrollo de frontends y plugins"}
+    {t: "RYVEX Debug" d: "Herramientas de depuración"}
+    {t: "RYVEX Profiler" d: "Análisis del rendimiento"}
+  ]
+  feuille_eyebrow: "Hoja de ruta"
+  feuille_titre: "Seis fases, de la fundación a la alternativa."
+  feuille_lead: "El desarrollo se organiza en seis fases. La primera ya ha empezado."
+  en_cours: "En curso"
+  a_venir: "Próximamente"
+  phases: [
+    {t: "Fundación" d: "Arquitectura Rust, sistema de crates, IR propia, CLI y sistema de pruebas."}
+    {t: "Primer compilador" d: "Frontend mínimo, generación de código x86-64 y primeros ejecutables nativos."}
+    {t: "Optimizador" d: "Pasadas de optimización, SSA, análisis interprocedural y vectorización."}
+    {t: "Multiplataforma" d: "ARM64, RISC-V, WebAssembly y un sistema de backends ampliables."}
+    {t: "Ecosistema" d: "JIT, SDK, plugins, enlazador, depurador e integración con los IDE."}
+    {t: "Alternativa a LLVM" d: "Compatibilidad con las toolchains existentes, benchmarks independientes, estabilidad y distribución."}
+  ]
+  principes_eyebrow: "Fijados desde el principio"
+  principes_titre: "Principios tecnológicos."
+  principes: [
+    "Rust exclusivamente para el código nativo del proyecto"
+    "Ningún núcleo escrito en C o C++"
+    "Una arquitectura modular"
+    "Ninguna dependencia obligatoria de LLVM"
+    "Una IR propia"
+    "Backends independientes"
+    "macOS, Linux y Windows"
+    "Pruebas automatizadas de conformidad y de rendimiento"
+  ]
+  mesure_eyebrow: "Superar a LLVM, con mediciones"
+  mesure_titre: "El código más rápido no es la única carrera."
+  mesure_lead: "Superar a LLVM no significa solo producir un código máquina más rápido. Cada uno de estos ejes se compara por separado, y RYVEX ganará progresivamente en terrenos medibles."
+  axes: [
+    {t: "Tiempo de compilación" d: "Del código fuente al ejecutable."}
+    {t: "Rendimiento de los ejecutables" d: "La velocidad del código producido."}
+    {t: "Consumo de memoria" d: "Del compilador y de los programas."}
+    {t: "Compatibilidad" d: "Lenguajes, toolchains, convenciones."}
+    {t: "Calidad de la depuración" d: "Información y herramientas de depuración."}
+  ]
+  mesure_citation: "LLVM tiene un ecosistema considerable: RYVEX se medirá con él honestamente, con benchmarks independientes."
+  famille_eyebrow: "Hecho en la familia"
+  famille_titre: "Este sitio aplica lo que anuncia."
+  famille_lead: "Escrito en Rythme, servido por Facile, desplegado por RYFORGE: ni una línea de JavaScript escrita a mano."
+  famille: [
+    {t: "Rythme" d: "El lenguaje en el que está escrita cada página de este sitio." u: "https://github.com/maxlestage/Rythme"}
+    {t: "Facile" d: "El framework web que lo sirve, del servidor a las islas WebAssembly." u: "https://github.com/maxlestage/Facile"}
+    {t: "RYFORGE" d: "El buildpack que lo construye y lo despliega en Heroku." u: "https://github.com/maxlestage/RYFORGE"}
+  ]
+  fin_titre: "La nueva generación de tecnología de compilación."
+  fin_lead: "RYVEX se construye a la vista de todos. Sigue el proyecto e instala este sitio como una aplicación para tenerlo a mano."
+  installer: "Instalar la aplicación"
+  installer_aide: "En iPhone: Compartir → Añadir a pantalla de inicio. En Android: menú → Instalar aplicación."
+  pied_texte: "Infraestructura de compilación nativa en Rust. Una nueva generación de tecnología de compilación."
+  pied_projet: "Proyecto"
+  pied_ecosysteme: "Ecosistema"
+  pied_cibles: "Destinos"
+  pied_famille: "La familia"
+  pied_ressources: "Recursos"
+  pied_legal: "Legal"
+  pied_principes: "Principios"
+  pied_mesure: "Medir"
+  pied_source: "Código fuente de este sitio"
+  pied_signaler: "Informar de un problema"
+  pied_plan: "Mapa del sitio"
+  pied_flux: "Feed de commits"
+  pied_rust: "El lenguaje Rust"
+  pied_mentions: "Aviso legal"
+  pied_confidentialite: "Privacidad"
+  pied_licence: "Licencia: por definir"
+  pied_statut: "Fase 1 · Fundación"
+  pied_fait: "Escrito en Rythme · servido por Facile · desplegado por RYFORGE"
+  pied_garanties: ["Sin cookies" "Sin rastreadores" "Sin publicidad" "Funciona sin conexión"]
+  pied_droits: "© 2026 Maxime Nathan Lestage. Todos los derechos reservados."
+  haut: "Volver arriba"
+  mentions_titre: "Aviso legal"
+  mentions: [
+    {h: "Editor" p: "Este sitio presenta RYVEX, un proyecto de infraestructura de compilación desarrollado por Maxime Nathan Lestage. Su código fuente, incluido el del sitio, está en GitHub: github.com/maxlestage/RYVEX."}
+    {h: "Alojamiento" p: "El sitio lo sirve Facile en Heroku (Salesforce, Inc., 415 Mission Street, San Francisco, CA 94105, Estados Unidos)."}
+    {h: "Propiedad intelectual" p: "Los textos, el logotipo y el nombre RYVEX pertenecen a su autor; la licencia del proyecto está por definir. Los nombres y marcas citados (Rust, LLVM, Clang, GCC, Heroku, GitHub...) pertenecen a sus propietarios."}
+    {h: "Contacto" p: "Para cualquier pregunta, abre una incidencia en el repositorio del proyecto."}
+  ]
+  vie_privee_titre: "Privacidad"
+  vie_privee: [
+    {h: "Lo que este sitio no hace" p: "Sin publicidad, sin rastreadores, sin medición de audiencia, sin cookies. Los estilos, los scripts y las fuentes vienen todos de este sitio: tu navegador no contacta con ningún otro dominio para mostrarlo."}
+    {h: "Registros del servidor" p: "Como cualquier servidor web, este puede escribir en sus registros técnicos la dirección, la ruta y la hora de las peticiones, por seguridad (límite de peticiones, cortafuegos). Solo sirven para eso."}
+    {h: "Almacenamiento del navegador" p: "Para funcionar sin conexión, la aplicación instalada guarda las páginas y los archivos del sitio en la caché de tu navegador. Se quedan en tu dispositivo, y puedes borrarlos desde los ajustes del navegador."}
+    {h: "Tus derechos" p: "Puedes pedir el acceso, la rectificación o la supresión de los datos que te conciernen, conforme al RGPD, abriendo una incidencia en el repositorio."}
+  ]
+  introuvable_titre: "Esta página no compila."
+  introuvable_texte: "error[E404]: no hay ninguna página en esta dirección. El optimizador debió de eliminarla como código muerto."
+  introuvable_retour: "Volver al inicio"
+  hors_ligne_titre: "Estás sin conexión."
+  hors_ligne_texte: "Esta página nunca se abrió en este dispositivo. Vuelve cuando haya red: las páginas que ya has visto siguen disponibles."
+}
+
+## The texts of a language; English for any other.
+fn textes(lang) = match lang
+  "fr" -> fr
+  "es" -> es
+  _ -> en
+end
+
+## Is it a language of the site?
+fn connue?(lang) = langues.contains(lang)
+
+## The address of a page in a language: lien("fr" "/") is "/fr/".
+fn lien(lang chemin) = if chemin == "/" then "/{lang}/" else "/{lang}{chemin}"
+
+## The language a browser prefers among those of the site, from its
+## Accept-Language header ("fr-FR,fr;q=0.9,en;q=0.8" gives "fr").
+fn preferee(entete) = do
+  voulues = split(lower(entete) ",").map { |morceau| trim(split(morceau ";")[0]) }.map { |tag| split(tag "-")[0] }
+  unwrap_or(voulues.find { |l| connue?(l) } "en")
+end
