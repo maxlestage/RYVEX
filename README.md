@@ -28,6 +28,8 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-jit` | compiles in memory and runs at once |
 | `ryvex-sdk` | the stable entry point to all of the above, and plugins of optimization passes loaded at run time |
 | `ryvex-plugin-example` | an example plugin (strength reduction by powers of two) |
+| `ryvex-debug` | a debugger on the interpreter (`ryvex ir debug`) and DWARF line information for gdb (`ryvex ir build -g`) |
+| `rustc_codegen_ryvex` | a rustc backend: Rust compiled by RYVEX instead of LLVM (nightly, x86-64; see its [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | targets and caches that destroy themselves |
 | `ryvex-cli` | the `ryvex` command |
 
@@ -50,8 +52,8 @@ destroys itself at the end, and Cargo's downloads are removed afterwards.
 | 2. First compiler: x86-64, native executables | done |
 | 3. Optimizer | done |
 | 4. Multi-platform: ARM64, RISC-V, WebAssembly | done |
-| 5. Ecosystem: JIT, linker, language server, SDK, plugins (done); debugger | in progress |
-| 6. LLVM alternative: rustc backend, benchmarks, distribution | in progress |
+| 5. Ecosystem: JIT, linker, language server, SDK, plugins, debugger | done |
+| 6. LLVM alternative: rustc backend (x86-64), benchmarks against LLVM, releases (done); rustc on the other targets, the speed of the generated code | in progress |
 
 ## The site
 

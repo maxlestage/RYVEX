@@ -29,6 +29,8 @@ dependencia externa. El sitio está escrito en
 | `ryvex-jit` | compila en memoria y ejecuta enseguida |
 | `ryvex-sdk` | el punto de entrada estable a todo lo anterior, y plugins de pasadas de optimización cargados en tiempo de ejecución |
 | `ryvex-plugin-example` | un plugin de ejemplo (reducción de fuerza por potencias de dos) |
+| `ryvex-debug` | un depurador sobre el intérprete (`ryvex ir debug`) e información de líneas DWARF para gdb (`ryvex ir build -g`) |
+| `rustc_codegen_ryvex` | un backend para rustc: Rust compilado por RYVEX en lugar de LLVM (nightly, x86-64; ver su [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | targets y cachés que se autodestruyen |
 | `ryvex-cli` | el comando `ryvex` |
 
@@ -51,8 +53,8 @@ que se autodestruye al final, y las descargas de Cargo se eliminan después.
 | 2. Primer compilador: x86-64, ejecutables nativos | hecha |
 | 3. Optimizador | hecha |
 | 4. Multiplataforma: ARM64, RISC-V, WebAssembly | hecha |
-| 5. Ecosistema: JIT, enlazador, servidor de lenguaje, SDK, plugins (hechos); depurador | en curso |
-| 6. Alternativa a LLVM: backend de rustc, benchmarks, distribución | en curso |
+| 5. Ecosistema: JIT, enlazador, servidor de lenguaje, SDK, plugins, depurador | hecha |
+| 6. Alternativa a LLVM: backend de rustc (x86-64), benchmarks contra LLVM, versiones publicadas (hechos); rustc en los otros objetivos, la velocidad del código generado | en curso |
 
 ## El sitio
 

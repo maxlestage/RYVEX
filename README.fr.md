@@ -28,6 +28,8 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | `ryvex-jit` | compile en mémoire et exécute aussitôt |
 | `ryvex-sdk` | le point d'entrée stable vers tout ce qui précède, et des plugins de passes d'optimisation chargés à l'exécution |
 | `ryvex-plugin-example` | un exemple de plugin (réduction de force par les puissances de deux) |
+| `ryvex-debug` | un débogueur sur l'interpréteur (`ryvex ir debug`) et les informations de ligne DWARF pour gdb (`ryvex ir build -g`) |
+| `rustc_codegen_ryvex` | un backend pour rustc : Rust compilé par RYVEX au lieu de LLVM (nightly, x86-64 ; voir son [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | des targets et des caches qui s'autodétruisent |
 | `ryvex-cli` | la commande `ryvex` |
 
@@ -51,8 +53,8 @@ ensuite.
 | 2. Premier compilateur : x86-64, exécutables natifs | faite |
 | 3. Optimiseur | faite |
 | 4. Multi-plateforme : ARM64, RISC-V, WebAssembly | faite |
-| 5. Écosystème : JIT, éditeur de liens, serveur de langage, SDK, plugins (faits) ; débogueur | en cours |
-| 6. Alternative à LLVM : backend rustc, benchmarks, distribution | en cours |
+| 5. Écosystème : JIT, éditeur de liens, serveur de langage, SDK, plugins, débogueur | faite |
+| 6. Alternative à LLVM : backend rustc (x86-64), benchmarks contre LLVM, versions publiées (faits) ; rustc sur les autres cibles, la vitesse du code généré | en cours |
 
 ## Le site
 
