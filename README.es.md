@@ -31,6 +31,7 @@ dependencia externa. El sitio está escrito en
 | `ryvex-plugin-example` | un plugin de ejemplo (reducción de fuerza por potencias de dos) |
 | `ryvex-debug` | un depurador sobre el intérprete (`ryvex ir debug`) e información de líneas DWARF para gdb (`ryvex ir build -g`) |
 | `ryvex-llvm` | importa la LLVM IR textual (`.ll`) de clang, clang++, rustc o cualquier front-end LLVM, para x86-64, AArch64 y RISC-V: `ryvex ir build archivo.ll` |
+| `ryvex-wasm-import` | compila por adelantado los módulos WebAssembly (`.wasm`) a través del IR de RYVEX, con las trampas y comprobaciones de límites de wasm y las llamadas WASI de un comando: `ryvex ir build prog.wasm` |
 | `rustc_codegen_ryvex` | un backend para rustc: Rust compilado por RYVEX en lugar de LLVM (nightly, x86-64; ver su [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | targets y cachés que se autodestruyen |
 | `ryvex-cli` | el comando `ryvex` |

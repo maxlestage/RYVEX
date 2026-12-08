@@ -46,8 +46,8 @@ Compiler:
   doctor              what RYVEX finds on this machine
   version
 
-RYVEX's own toolchain, on files of its IR or of LLVM IR (ryvex ir help):
-  ir check|print|opt|run|jit|build|bench FILE   (FILE: .ry-ir, or .ll from any LLVM front-end)
+RYVEX's own toolchain, on files of its IR, LLVM IR or WebAssembly (ryvex ir help):
+  ir check|print|opt|run|jit|build|bench FILE   (FILE: .ry-ir, .ll from any LLVM front-end, or .wasm)
   ir lsp              a language server for .ry-ir files
 
 Options of the Cargo commands:

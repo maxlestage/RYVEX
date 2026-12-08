@@ -1,0 +1,736 @@
+//! The translation of a whole module: functions and their names, the linear
+//! memory, globals, tables, element and data segments, imports, the native
+//! `main`.
+
+use crate::decode::*;
+use crate::runtime::{self, Host};
+use crate::{Entry, Error, ImportPolicy, Options};
+use ryvex_ir::{Builder, Data, Function, Inst, Linkage, Module, Reloc, Term, Type, Value};
+use std::collections::{BTreeSet, HashMap};
+
+pub(crate) const PAGE: u64 = 65536;
+pub(crate) const MEMORY: &str = "__wasm_memory";
+pub(crate) const MEMORY_BYTES: &str = "__wasm_memory_bytes";
+/// Where functions leave the results that do not go in registers.
+pub(crate) const RESULTS: &str = "__wasm_results";
+
+/// How a function returns its results: the backends return at most two
+/// integers and two floats in registers; the further results are written in
+/// [`RESULTS`], 8 bytes each, right before the return, and read by the caller
+/// right after the call.
+pub(crate) struct Abi {
+    /// The results in registers (the first is the value of the call), by
+    /// index in the results of the wasm signature.
+    pub regs: Vec<usize>,
+    /// The results in memory, in order of their slot.
+    pub mem: Vec<usize>,
+}
+
+pub(crate) fn abi(results: &[ValType]) -> Abi {
+    let (mut ints, mut floats) = (0, 0);
+    let mut a = Abi { regs: vec![], mem: vec![] };
+    for (i, &t) in results.iter().enumerate() {
+        let n = if matches!(t, ValType::F32 | ValType::F64) { &mut floats } else { &mut ints };
+        *n += 1;
+        if *n <= 2 { a.regs.push(i) } else { a.mem.push(i) }
+    }
+    a
+}
+
+/// The IR signature of a wasm function type: parameters, result, further
+/// results in registers.
+pub(crate) fn ir_signature(ty: &FuncType) -> (Vec<Type>, Option<Type>, Vec<Type>) {
+    let params = ty.params.iter().map(|&t| ir_type(t)).collect();
+    let regs: Vec<Type> = abi(&ty.results).regs.iter().map(|&i| ir_type(ty.results[i])).collect();
+    (params, regs.first().copied(), regs.iter().skip(1).copied().collect())
+}
+
+/// Emits a call (direct to `symbol`, or through `callee`) of a function of
+/// type `ty`; returns its results, in order.
+pub(crate) fn emit_call(
+    b: &mut Builder,
+    needs: &mut Needs,
+    symbol: &str,
+    callee: Option<Value>,
+    ty: &FuncType,
+    args: Vec<Value>,
+) -> Vec<Value> {
+    let a = abi(&ty.results);
+    let (_, ret, extra) = ir_signature(ty);
+    let r = match callee {
+        None => b.call(symbol, args, ret),
+        Some(p) => b.call_ind(p, args, ret),
+    };
+    let mut values = vec![r; ty.results.len()];
+    for (k, &t) in extra.iter().enumerate() {
+        values[a.regs[k + 1]] = b.push(Inst::Result(r, k as u32 + 1), Some(t));
+    }
+    if !a.mem.is_empty() {
+        needs.result_slots = needs.result_slots.max(a.mem.len());
+        let area = b.addr(RESULTS);
+        for (slot, &i) in a.mem.iter().enumerate() {
+            values[i] = b.load(ir_type(ty.results[i]), area, 8 * slot as i32);
+        }
+    }
+    values
+}
+
+/// Ends the current block with the return of `values` (the results of a
+/// function of type `ty`).
+pub(crate) fn emit_ret(b: &mut Builder, needs: &mut Needs, ty: &FuncType, values: &[Value]) {
+    let a = abi(&ty.results);
+    if !a.mem.is_empty() {
+        needs.result_slots = needs.result_slots.max(a.mem.len());
+        let area = b.addr(RESULTS);
+        for (slot, &i) in a.mem.iter().enumerate() {
+            b.store(values[i], area, 8 * slot as i32);
+        }
+    }
+    for (k, &i) in a.regs.iter().enumerate().skip(1) {
+        b.push(Inst::RetExtra(k as u32, values[i]), None);
+    }
+    b.ret(a.regs.first().map(|&i| values[i]));
+}
+
+/// The IR type of a wasm value type.
+pub(crate) fn ir_type(t: ValType) -> Type {
+    match t {
+        ValType::I32 => Type::I32,
+        ValType::I64 => Type::I64,
+        ValType::F32 => Type::F32,
+        ValType::F64 => Type::F64,
+        ValType::FuncRef | ValType::ExternRef => Type::Ptr,
+    }
+}
+
+/// The value of a constant expression.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Const {
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
+    Null,
+    /// A reference to a function, by index.
+    Func(u32),
+}
+
+/// What a function of the module is in the IR.
+#[derive(Clone, Debug)]
+pub(crate) struct FuncInfo {
+    pub symbol: String,
+    pub ty: FuncType,
+    /// For an imported function: what implements it.
+    pub host: Option<Host>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct GlobalInfo {
+    pub ty: ValType,
+    pub mutable: bool,
+    pub init: Const,
+    pub symbol: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TableInfo {
+    pub elem: ValType,
+    pub symbol: String,
+    pub initial: u32,
+    /// Elements the data object holds.
+    pub reserved: u32,
+    /// The data object with the current size, if the table can grow.
+    pub size_symbol: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MemInfo {
+    pub initial: u32,
+    pub reserved: u32,
+    /// Whether the module uses `memory.grow`: the current size is then in
+    /// [`MEMORY_BYTES`].
+    pub growable: bool,
+}
+
+/// What the translation of functions needs to know about the module.
+pub(crate) struct Ctx<'m> {
+    pub wasm: &'m WasmModule,
+    pub opts: &'m Options,
+    pub funcs: Vec<FuncInfo>,
+    /// The number of each signature: equal signatures share it.
+    pub canon: Vec<u32>,
+    pub globals: Vec<GlobalInfo>,
+    pub tables: Vec<TableInfo>,
+    pub memory: Option<MemInfo>,
+    pub elem_count: u32,
+    pub data_count: u32,
+}
+
+/// What the functions use, which the module then has to define.
+#[derive(Default)]
+pub(crate) struct Needs {
+    /// Functions whose descriptor is used.
+    pub descriptors: BTreeSet<u32>,
+    pub helpers: BTreeSet<runtime::Helper>,
+    /// Passive data and element segments read by `memory.init`,
+    /// `table.init` or dropped.
+    pub data_segments: BTreeSet<u32>,
+    pub elem_segments: BTreeSet<u32>,
+    /// The results returned in memory, at most.
+    pub result_slots: usize,
+}
+
+pub(crate) fn descriptor(func: u32) -> String {
+    format!("__wasm_ref{func}")
+}
+
+pub(crate) fn data_segment(i: u32) -> String {
+    format!("__wasm_data{i}")
+}
+
+pub(crate) fn data_len(i: u32) -> String {
+    format!("__wasm_data{i}_len")
+}
+
+pub(crate) fn elem_segment(i: u32) -> String {
+    format!("__wasm_elem{i}")
+}
+
+pub(crate) fn elem_len(i: u32) -> String {
+    format!("__wasm_elem{i}_len")
+}
+
+/// Evaluates a constant expression of type `want`.
+pub(crate) fn eval_const(e: &ConstExpr, globals: &[GlobalInfo], funcs: u32, want: ValType) -> Result<Const, Error> {
+    let mut stack: Vec<(Const, ValType)> = vec![];
+    for op in &e.0 {
+        let item = match *op {
+            Op::I32Const(x) => (Const::I32(x), ValType::I32),
+            Op::I64Const(x) => (Const::I64(x), ValType::I64),
+            Op::F32Const(x) => (Const::F32(x), ValType::F32),
+            Op::F64Const(x) => (Const::F64(x), ValType::F64),
+            Op::RefNull(t) => (Const::Null, t),
+            Op::RefFunc(f) => {
+                if f >= funcs {
+                    return Err(Error::new(format!("ref.func {f}: no such function")));
+                }
+                (Const::Func(f), ValType::FuncRef)
+            }
+            Op::GlobalGet(g) => match globals.get(g as usize) {
+                Some(gi) if !gi.mutable => (gi.init, gi.ty),
+                Some(_) => return Err(Error::new(format!("a constant expression reads the mutable global {g}"))),
+                None => return Err(Error::new(format!("a constant expression reads global {g}, not defined before"))),
+            },
+            Op::Num(0x7c..=0x7e) => return eval_i64_expr(e, want),
+            Op::Num(code) => {
+                let (Some((Const::I32(b), _)), Some((Const::I32(a), _))) = (stack.pop(), stack.pop()) else {
+                    return Err(Error::new("a bad extended constant expression"));
+                };
+                let r = match code {
+                    0x6a => a.wrapping_add(b),
+                    0x6b => a.wrapping_sub(b),
+                    0x6c => a.wrapping_mul(b),
+                    _ => return Err(Error::new("a bad extended constant expression")),
+                };
+                (Const::I32(r), ValType::I32)
+            }
+            _ => return Err(Error::new(format!("{op:?} in a constant expression"))),
+        };
+        stack.push(item);
+    }
+    match stack.as_slice() {
+        [(c, t)] if *t == want => Ok(*c),
+        [(_, t)] => Err(Error::new(format!("a constant expression of type {t} where {want} is wanted"))),
+        _ => Err(Error::new("a constant expression that does not give one value")),
+    }
+}
+
+/// The extended constant expressions on `i64`.
+fn eval_i64_expr(e: &ConstExpr, want: ValType) -> Result<Const, Error> {
+    let mut stack: Vec<i64> = vec![];
+    for op in &e.0 {
+        match *op {
+            Op::I64Const(x) => stack.push(x),
+            Op::Num(code @ 0x7c..=0x7e) => {
+                let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                    return Err(Error::new("a bad extended constant expression"));
+                };
+                stack.push(match code {
+                    0x7c => a.wrapping_add(b),
+                    0x7d => a.wrapping_sub(b),
+                    _ => a.wrapping_mul(b),
+                });
+            }
+            _ => return Err(Error::new("a bad constant expression")),
+        }
+    }
+    match stack.as_slice() {
+        [x] if want == ValType::I64 => Ok(Const::I64(*x)),
+        _ => Err(Error::new("a bad constant expression")),
+    }
+}
+
+/// Keeps the characters symbols usually have.
+fn sanitize(name: &str) -> String {
+    name.chars().take(48).map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
+}
+
+pub(crate) fn module(w: &WasmModule, opts: &Options) -> Result<Module, Error> {
+    let nfuncs = w.function_count();
+    let nimported = w.imported_functions();
+
+    // The entry point, and the exports renamed for the native `main`.
+    let entry = find_entry(w, opts)?;
+    let has_main = entry.is_some() || (opts.entry == Entry::Auto && w.start.is_some());
+    let export_name = |name: &str| -> String {
+        if has_main && (name == "main" || name == "_start") {
+            format!("__wasm_export_{name}")
+        } else {
+            name.to_string()
+        }
+    };
+
+    // Functions.
+    let mut funcs = vec![];
+    let mut fi = 0;
+    for imp in &w.imports {
+        if let ImportKind::Func(t) = imp.kind {
+            let ty = w.types[t as usize].clone();
+            let host = runtime::host_for(imp, &ty, opts)?;
+            let symbol = match &host {
+                Host::External(s) => s.clone(),
+                h => h.symbol(),
+            };
+            funcs.push(FuncInfo { symbol, ty, host: Some(host) });
+            fi += 1;
+        }
+    }
+    for (i, &t) in w.functions.iter().enumerate() {
+        let index = nimported + i as u32;
+        let symbol = match w.names.get(&index) {
+            Some(n) => format!("__wasm_f{index}_{}", sanitize(n)),
+            None => format!("__wasm_f{index}"),
+        };
+        funcs.push(FuncInfo { symbol, ty: w.types[t as usize].clone(), host: None });
+        fi += 1;
+    }
+    debug_assert_eq!(fi, nfuncs);
+    // The first export of a defined function names it.
+    let mut exported: Vec<Option<String>> = vec![None; nfuncs as usize];
+    let mut aliases: Vec<(String, u32)> = vec![];
+    for e in &w.exports {
+        if e.kind != ExportKind::Func {
+            continue;
+        }
+        if e.index >= nfuncs {
+            return Err(Error::new(format!("the export {} names function {}, which does not exist", e.name, e.index)));
+        }
+        let name = export_name(&e.name);
+        if e.index >= nimported && exported[e.index as usize].is_none() {
+            funcs[e.index as usize].symbol = name.clone();
+            exported[e.index as usize] = Some(name);
+        } else {
+            aliases.push((name, e.index));
+        }
+    }
+
+    // Signatures: structurally equal types share a number.
+    let mut canon = vec![];
+    for (i, t) in w.types.iter().enumerate() {
+        canon.push(w.types.iter().position(|u| u == t).unwrap_or(i) as u32);
+    }
+
+    // Globals.
+    if let Some(imp) = w.imports.iter().find(|i| matches!(i.kind, ImportKind::Global(_))) {
+        return Err(Error::new(format!(
+            "unsupported: the imported global {}.{} (RYVEX provides no host globals)",
+            imp.module, imp.name
+        )));
+    }
+    let mut globals: Vec<GlobalInfo> = vec![];
+    for (i, g) in w.globals.iter().enumerate() {
+        let init = eval_const(&g.init, &globals, nfuncs, g.ty.ty)
+            .map_err(|e| Error::new(format!("global {i}: {}", e.message)))?;
+        globals.push(GlobalInfo { ty: g.ty.ty, mutable: g.ty.mutable, init, symbol: format!("__wasm_global{i}") });
+    }
+
+    // What the code uses.
+    let mut memory_grows = false;
+    let mut table_grows = BTreeSet::new();
+    for b in &w.bodies {
+        for op in &b.ops {
+            match op {
+                Op::MemoryGrow => memory_grows = true,
+                Op::TableGrow(t) => {
+                    table_grows.insert(*t);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Memory.
+    let memories = w.all_memories();
+    if memories.len() > 1 {
+        return Err(Error::new("unsupported: more than one memory (multiple memories)"));
+    }
+    let memory = memories.first().map(|l| {
+        let max = l.max.unwrap_or(65536).max(l.min);
+        let reserved =
+            if memory_grows { (l.min as u64 + opts.memory_growth_pages as u64).min(max as u64) } else { l.min as u64 };
+        MemInfo { initial: l.min, reserved: reserved as u32, growable: memory_grows }
+    });
+
+    // Tables.
+    let mut tables = vec![];
+    for (i, t) in w.all_tables().iter().enumerate() {
+        let grows = table_grows.contains(&(i as u32));
+        let max = t.limits.max.unwrap_or(u32::MAX).max(t.limits.min);
+        let reserved =
+            if grows { (t.limits.min as u64 + opts.table_growth as u64).min(max as u64) as u32 } else { t.limits.min };
+        if reserved as u64 * 8 > u32::MAX as u64 / 2 {
+            return Err(Error::new(format!("table {i} is too large")));
+        }
+        tables.push(TableInfo {
+            elem: t.elem,
+            symbol: format!("__wasm_table{i}"),
+            initial: t.limits.min,
+            reserved,
+            size_symbol: grows.then(|| format!("__wasm_table{i}_size")),
+        });
+    }
+
+    let cx = Ctx {
+        wasm: w,
+        opts,
+        funcs,
+        canon,
+        globals,
+        tables,
+        memory,
+        elem_count: w.elems.len() as u32,
+        data_count: w.data.len() as u32,
+    };
+    let mut needs = Needs::default();
+    let mut out = Module::default();
+
+    // The bodies.
+    for (i, body) in w.bodies.iter().enumerate() {
+        let index = nimported + i as u32;
+        let mut f = crate::func::translate(&cx, &mut needs, index, body).map_err(|e| {
+            Error::new(format!("function {index} ({}): {}", cx.funcs[index as usize].symbol, e.message))
+        })?;
+        f.linkage = if exported[index as usize].is_some() { Linkage::Export } else { Linkage::Local };
+        out.functions.push(f);
+    }
+    // The shims of the imports.
+    for (i, info) in cx.funcs.iter().enumerate().take(nimported as usize) {
+        if let Some(h) = &info.host
+            && !matches!(h, Host::External(_))
+            && out.function(&info.symbol).is_none()
+        {
+            out.functions.push(
+                runtime::host_function(&cx, &mut needs, h, &info.ty)
+                    .map_err(|e| Error::new(format!("import {i} ({}): {}", info.symbol, e.message)))?,
+            );
+        }
+    }
+    // Further exports of a function, and exports of imports: wrappers.
+    for (name, index) in aliases {
+        out.functions.push(wrapper(&cx, &mut needs, &name, index, Linkage::Export));
+    }
+
+    // Data: memory, globals, tables, segments.
+    let (init_ok, memory) = data_objects(&cx, &mut needs, &mut out)?;
+
+    // The entry.
+    let start = match w.start {
+        Some(s) => {
+            let ty = w.function_type(s).ok_or_else(|| Error::new(format!("the start function {s} does not exist")))?;
+            if !ty.params.is_empty() || !ty.results.is_empty() {
+                return Err(Error::new("the start function takes or returns values"));
+            }
+            Some(s)
+        }
+        None => None,
+    };
+    if has_main {
+        out.functions.push(native_main(&cx, &mut needs, start, entry, init_ok)?);
+    } else if let Some(s) = start {
+        let mut f = wrapper(&cx, &mut needs, "__wasm_start", s, Linkage::Export);
+        if !init_ok {
+            f.blocks[0].insts.clear();
+            f.blocks[0].term = Term::Trap;
+        }
+        out.functions.push(f);
+    }
+
+    // Helpers last: the functions above may need some.
+    runtime::add_helpers(&cx, &mut needs, &mut out)?;
+    descriptors(&cx, &needs, &mut out);
+    if needs.result_slots > 0 {
+        out.data.push(data(RESULTS, true, 8, vec![0; 8 * needs.result_slots], vec![]));
+    }
+    // The memory last: its zero pages end the writable data.
+    out.data.extend(memory);
+
+    let mut names: Vec<&str> = out.functions.iter().map(|f| f.name.as_str()).collect();
+    names.extend(out.data.iter().map(|d| d.name.as_str()));
+    names.sort_unstable();
+    if let Some(n) = names.windows(2).find(|p| p[0] == p[1]) {
+        return Err(Error::new(format!("the symbol {} is defined twice (an export with a reserved name?)", n[0])));
+    }
+    ryvex_ir::verify::module(&out).map_err(|e| Error::new(format!("internal error, the IR does not verify: {e}")))?;
+    Ok(out)
+}
+
+/// The function the native `main` calls, if any.
+fn find_entry(w: &WasmModule, opts: &Options) -> Result<Option<u32>, Error> {
+    let export = |name: &str| w.exports.iter().find(|e| e.kind == ExportKind::Func && e.name == name).map(|e| e.index);
+    let index = match &opts.entry {
+        Entry::None => return Ok(None),
+        Entry::Export(name) => Some(export(name).ok_or_else(|| Error::new(format!("no exported function {name}")))?),
+        Entry::Auto => export("_start").or_else(|| export("main")),
+    };
+    let Some(index) = index else { return Ok(None) };
+    let ty = w.function_type(index).ok_or_else(|| Error::new(format!("the entry {index} does not exist")))?;
+    let params_ok = ty.params.is_empty() || ty.params == [ValType::I32, ValType::I32];
+    let results_ok = matches!(ty.results.as_slice(), [] | [ValType::I32] | [ValType::I64]);
+    if !params_ok || !results_ok {
+        return Err(Error::new(format!(
+            "the entry function has the signature {ty}; RYVEX calls () or (i32 argc, i32 argv), returning nothing or an integer"
+        )));
+    }
+    Ok(Some(index))
+}
+
+/// A function `name` that calls function `index` with its arguments.
+fn wrapper(cx: &Ctx, needs: &mut Needs, name: &str, index: u32, linkage: Linkage) -> Function {
+    let info = &cx.funcs[index as usize];
+    let (params, ret, extra) = ir_signature(&info.ty);
+    let mut f = Function::new(name, params, ret);
+    f.extra_rets = extra;
+    f.linkage = linkage;
+    let mut b = Builder::new(&mut f);
+    let args = b.params();
+    let values = emit_call(&mut b, needs, &info.symbol, None, &info.ty, args);
+    emit_ret(&mut b, needs, &info.ty, &values);
+    f
+}
+
+/// The native entry: `main() -> i32`.
+fn native_main(
+    cx: &Ctx,
+    needs: &mut Needs,
+    start: Option<u32>,
+    entry: Option<u32>,
+    init_ok: bool,
+) -> Result<Function, Error> {
+    let mut f = Function::new("main", vec![], Some(Type::I32));
+    let mut b = Builder::new(&mut f);
+    if !init_ok {
+        // A segment out of its memory or table: instantiation fails.
+        b.term(Term::Trap);
+        return Ok(f);
+    }
+    if let Some(s) = start {
+        b.call(cx.funcs[s as usize].symbol.clone(), vec![], None);
+    }
+    let mut code = b.iconst(Type::I32, 0);
+    if let Some(e) = entry {
+        let info = &cx.funcs[e as usize];
+        let args = if info.ty.params.is_empty() {
+            vec![]
+        } else {
+            let zero = b.iconst(Type::I32, 0);
+            vec![zero, zero]
+        };
+        let values = emit_call(&mut b, needs, &info.symbol, None, &info.ty, args);
+        code = match info.ty.results.first() {
+            Some(ValType::I32) => values[0],
+            Some(ValType::I64) => b.cast(ryvex_ir::CastOp::Trunc, values[0], Type::I32),
+            _ => code,
+        };
+    }
+    b.ret(Some(code));
+    Ok(f)
+}
+
+/// An 8-byte little-endian value for a data object.
+fn const_bytes(c: Const) -> [u8; 8] {
+    match c {
+        Const::I32(x) => (x as u32 as u64).to_le_bytes(),
+        Const::I64(x) => x.to_le_bytes(),
+        Const::F32(x) => (x as u64).to_le_bytes(),
+        Const::F64(x) => x.to_le_bytes(),
+        Const::Null | Const::Func(_) => [0; 8],
+    }
+}
+
+fn data(name: impl Into<String>, writable: bool, align: u32, bytes: Vec<u8>, relocs: Vec<Reloc>) -> Data {
+    Data { name: name.into(), linkage: Linkage::Local, writable, align, bytes, relocs }
+}
+
+/// Adds the data objects but the memory, which it returns; and false if a
+/// segment does not fit, which makes instantiation fail.
+fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, Option<Data>), Error> {
+    let w = cx.wasm;
+    let nfuncs = w.function_count();
+    let mut ok = true;
+
+    // Mutable globals.
+    for g in &cx.globals {
+        if g.mutable {
+            let relocs = match g.init {
+                Const::Func(f) => {
+                    needs.descriptors.insert(f);
+                    vec![Reloc { offset: 0, symbol: descriptor(f), addend: 0 }]
+                }
+                _ => vec![],
+            };
+            out.data.push(data(g.symbol.clone(), true, 8, const_bytes(g.init).to_vec(), relocs));
+        }
+    }
+
+    // Tables, with their active element segments.
+    let mut entries: Vec<HashMap<u32, u32>> = vec![HashMap::new(); cx.tables.len()];
+    for (i, e) in w.elems.iter().enumerate() {
+        let items: Vec<Const> = e
+            .items
+            .iter()
+            .map(|x| eval_const(x, &cx.globals, nfuncs, e.ty))
+            .collect::<Result<_, _>>()
+            .map_err(|err| Error::new(format!("element segment {i}: {}", err.message)))?;
+        match &e.mode {
+            ElemMode::Active { table, offset } => {
+                let t = cx
+                    .tables
+                    .get(*table as usize)
+                    .ok_or_else(|| Error::new(format!("element segment {i}: no table {table}")))?;
+                if t.elem != e.ty {
+                    return Err(Error::new(format!(
+                        "element segment {i}: {} elements for a table of {}",
+                        e.ty, t.elem
+                    )));
+                }
+                let Const::I32(at) = eval_const(offset, &cx.globals, nfuncs, ValType::I32)? else { unreachable!() };
+                let at = at as u32 as u64;
+                if at + items.len() as u64 > t.initial as u64 {
+                    ok = false;
+                    continue;
+                }
+                for (k, c) in items.iter().enumerate() {
+                    let slot = (at + k as u64) as u32;
+                    match c {
+                        Const::Func(f) => {
+                            entries[*table as usize].insert(slot, *f);
+                        }
+                        _ => {
+                            entries[*table as usize].remove(&slot);
+                        }
+                    }
+                }
+            }
+            ElemMode::Passive => {
+                if needs.elem_segments.contains(&(i as u32)) {
+                    let mut relocs = vec![];
+                    for (k, c) in items.iter().enumerate() {
+                        if let Const::Func(f) = c {
+                            needs.descriptors.insert(*f);
+                            relocs.push(Reloc { offset: 8 * k as u32, symbol: descriptor(*f), addend: 0 });
+                        }
+                    }
+                    // One more element: a data object is never empty.
+                    let bytes = vec![0; 8 * (items.len() + 1)];
+                    out.data.push(data(elem_segment(i as u32), false, 8, bytes, relocs));
+                }
+            }
+            ElemMode::Declarative => {}
+        }
+    }
+    // The current length of each segment read or dropped: active and
+    // declarative ones are dropped once instantiated.
+    for &i in &needs.elem_segments.clone() {
+        let e = &w.elems[i as usize];
+        let len = if e.mode == ElemMode::Passive { e.items.len() as u64 } else { 0 };
+        out.data.push(data(elem_len(i), true, 8, len.to_le_bytes().to_vec(), vec![]));
+    }
+    for (i, t) in cx.tables.iter().enumerate() {
+        let mut slots: Vec<(u32, u32)> = entries[i].iter().map(|(&s, &f)| (s, f)).collect();
+        slots.sort();
+        let mut relocs = vec![];
+        for (s, f) in slots {
+            needs.descriptors.insert(f);
+            relocs.push(Reloc { offset: 8 * s, symbol: descriptor(f), addend: 0 });
+        }
+        let bytes = vec![0; 8 * (t.reserved as usize).max(1)];
+        out.data.push(data(t.symbol.clone(), true, 8, bytes, relocs));
+        if let Some(s) = &t.size_symbol {
+            out.data.push(data(s.clone(), true, 8, (t.initial as u64).to_le_bytes().to_vec(), vec![]));
+        }
+    }
+
+    // Data segments: the active ones are written in the memory.
+    let mut image: Vec<u8> = vec![];
+    if let Some(m) = &cx.memory {
+        image = vec![0; (m.reserved as u64 * PAGE).max(16) as usize];
+    }
+    let initial = cx.memory.as_ref().map_or(0, |m| m.initial as u64 * PAGE);
+    for (i, d) in w.data.iter().enumerate() {
+        match &d.mode {
+            DataMode::Active { memory, offset } => {
+                if *memory != 0 || cx.memory.is_none() {
+                    return Err(Error::new(format!("data segment {i}: no memory {memory}")));
+                }
+                let Const::I32(at) = eval_const(offset, &cx.globals, nfuncs, ValType::I32)
+                    .map_err(|e| Error::new(format!("data segment {i}: {}", e.message)))?
+                else {
+                    unreachable!()
+                };
+                let at = at as u32 as u64;
+                if at + d.bytes.len() as u64 > initial {
+                    ok = false;
+                    continue;
+                }
+                image[at as usize..at as usize + d.bytes.len()].copy_from_slice(&d.bytes);
+            }
+            DataMode::Passive => {
+                if needs.data_segments.contains(&(i as u32)) {
+                    let mut bytes = d.bytes.clone();
+                    bytes.push(0);
+                    out.data.push(data(data_segment(i as u32), false, 8, bytes, vec![]));
+                }
+            }
+        }
+    }
+    for &i in &needs.data_segments {
+        let d = &w.data[i as usize];
+        let len = if d.mode == DataMode::Passive { d.bytes.len() as u64 } else { 0 };
+        out.data.push(data(data_len(i), true, 8, len.to_le_bytes().to_vec(), vec![]));
+    }
+    let mut memory = None;
+    if let Some(m) = &cx.memory {
+        if m.growable {
+            let bytes = (m.initial as u64 * PAGE).to_le_bytes().to_vec();
+            out.data.push(data(MEMORY_BYTES, true, 8, bytes, vec![]));
+        }
+        let mut mem = data(MEMORY, true, 16, image, vec![]);
+        if cx.opts.imports == ImportPolicy::External {
+            mem.linkage = Linkage::Export;
+        }
+        memory = Some(mem);
+    }
+    Ok((ok, memory))
+}
+
+/// The descriptors of the functions used as references.
+fn descriptors(cx: &Ctx, needs: &Needs, out: &mut Module) {
+    for &f in &needs.descriptors {
+        let info = &cx.funcs[f as usize];
+        let ty = cx.canon[cx.wasm.function_type_index(f).expect("checked") as usize];
+        let mut bytes = vec![0; 16];
+        bytes[8..].copy_from_slice(&(ty as u64).to_le_bytes());
+        let relocs = vec![Reloc { offset: 0, symbol: info.symbol.clone(), addend: 0 }];
+        out.data.push(data(descriptor(f), false, 8, bytes, relocs));
+    }
+}

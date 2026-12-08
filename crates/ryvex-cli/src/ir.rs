@@ -1,5 +1,6 @@
 //! `ryvex ir`: RYVEX's own toolchain on files of the IR (`.ry-ir`), and on
-//! LLVM IR (`.ll`) from clang, clang++, rustc or any other LLVM front-end:
+//! LLVM IR (`.ll`) from clang, clang++, rustc or any other LLVM front-end,
+//! and on WebAssembly modules (`.wasm`), compiled ahead of time:
 //! check, interpret, run in the JIT, compile to executables and objects.
 
 use std::path::{Path, PathBuf};
@@ -12,6 +13,10 @@ FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
 rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
 optimizer and backends do the rest. An executable built from LLVM IR is
 linked with the system C compiler (cc), so it can use libc.
+
+FILE may also be a WebAssembly module (.wasm): it is validated and compiled
+ahead of time, with bounds checks and wasm traps, its start function, and
+the WASI calls a command needs to print and exit.
 
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
@@ -64,6 +69,13 @@ fn read(path: &str) -> Result<ryvex_ir::Module, String> {
 /// Reads and verifies a module; LLVM IR is imported for `arch`, since its
 /// layout and calling conventions depend on the target.
 fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, String> {
+    if path.ends_with(".wasm") {
+        let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let m = ryvex_wasm_import::import(&bytes, &ryvex_wasm_import::Options::default())
+            .map_err(|e| format!("{path}: {e}"))?;
+        ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
+        return Ok(m);
+    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let m = if is_llvm(path) {
         ryvex_llvm::import(&text, arch).map_err(|e| format!("{path}: {e}"))?
@@ -257,6 +269,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         _ => "",
     };
     let out = out.unwrap_or_else(|| PathBuf::from(format!("{stem}{ext}")));
+    if std::fs::canonicalize(&out).ok() == std::fs::canonicalize(file).ok() {
+        return Err(format!("{} would overwrite the input: choose another name with -o", out.display()));
+    }
     if is_llvm(file) && !object && arch != ryvex_codegen::Arch::Wasm32 {
         if debug {
             return Err("-g is for files of the RYVEX IR".into());

@@ -36,6 +36,7 @@ dependencies = [
  "ryvex-rv64",
  "ryvex-sdk",
  "ryvex-wasm",
+ "ryvex-wasm-import",
  "ryvex-x64",
 ]
 
@@ -122,6 +123,19 @@ version = "0.6.0"
 dependencies = [
  "ryvex-codegen",
  "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-wasm-import"
+version = "0.6.0"
+dependencies = [
+ "ryvex-a64",
+ "ryvex-codegen",
+ "ryvex-ir",
+ "ryvex-opt",
+ "ryvex-rv64",
+ "ryvex-wasm",
+ "ryvex-x64",
 ]
 
 [[package]]
