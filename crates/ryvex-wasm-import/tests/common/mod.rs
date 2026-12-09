@@ -53,6 +53,9 @@ pub fn runner(arch: Arch) -> Option<Option<&'static str>> {
         Arch::X86_64 => "qemu-x86_64",
         Arch::Loongarch64 => "qemu-loongarch64",
         Arch::Ppc64le => "qemu-ppc64le",
+        Arch::Mips64el => "qemu-mips64el",
+        Arch::Mips64 => "qemu-mips64",
+        Arch::S390x => "qemu-s390x",
         // Not a target of these tests.
         Arch::Wasm32 => return None,
     };
@@ -82,6 +85,9 @@ pub fn executable(m: &Module, arch: Arch) -> Vec<u8> {
         Arch::Riscv64 => ryvex_rv64::compile_executable(m),
         Arch::Loongarch64 => ryvex_la64::compile_executable(m),
         Arch::Ppc64le => ryvex_ppc64::compile_executable(m),
+        Arch::Mips64el => ryvex_mips64::compile_executable(m),
+        Arch::Mips64 => ryvex_mips64::compile_executable_in(ryvex_ir::ByteOrder::Big, m),
+        Arch::S390x => ryvex_s390x::compile_executable(m),
         // Not a target of these tests.
         Arch::Wasm32 => unreachable!(),
     };

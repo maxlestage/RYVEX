@@ -1,8 +1,13 @@
 //! ELF files, written by RYVEX itself: relocatable objects (`.o`) for a system
 //! linker, and static executables, linked here without any other tool.
+//!
+//! The fields of a file are in the byte order of its architecture
+//! ([`Arch::byte_order`]): the headers, the symbols, the relocation records,
+//! the addresses written into data, and the instructions a relocation
+//! patches.
 
 use crate::{Arch, CodeReloc, Error, Object, RelocKind, Result};
-use ryvex_ir::Linkage;
+use ryvex_ir::{ByteOrder, Data, Linkage};
 use std::collections::{HashMap, HashSet};
 
 const SHT_PROGBITS: u32 = 1;
@@ -30,6 +35,13 @@ fn machine(arch: Arch) -> Result<(u16, u32)> {
         Arch::Loongarch64 => Ok((258, 0x43)),
         // The ELFv2 ABI.
         Arch::Ppc64le => Ok((21, 2)),
+        // EM_MIPS: MIPS64 release 2 (which the n64 ABI goes with, for a
+        // file of class 64), code that follows the conventions of
+        // position-independent code without being so (EF_MIPS_CPIC), the
+        // legacy encoding of NaN (no EF_MIPS_NAN2008).
+        Arch::Mips64el | Arch::Mips64 => Ok((8, 0x8000_0004)),
+        // EM_S390.
+        Arch::S390x => Ok((22, 0)),
         Arch::Wasm32 => Err(Error("WebAssembly has no ELF files".into())),
     }
 }
@@ -95,6 +107,37 @@ impl Section {
     }
 }
 
+/// Integers as the files of an architecture hold them.
+#[derive(Clone, Copy)]
+struct Enc(ByteOrder);
+
+impl Enc {
+    fn of(arch: Arch) -> Enc {
+        Enc(arch.byte_order())
+    }
+
+    fn u16(self, x: u16) -> [u8; 2] {
+        match self.0 {
+            ByteOrder::Little => x.to_le_bytes(),
+            ByteOrder::Big => x.to_be_bytes(),
+        }
+    }
+
+    fn u32(self, x: u32) -> [u8; 4] {
+        match self.0 {
+            ByteOrder::Little => x.to_le_bytes(),
+            ByteOrder::Big => x.to_be_bytes(),
+        }
+    }
+
+    fn u64(self, x: u64) -> [u8; 8] {
+        match self.0 {
+            ByteOrder::Little => x.to_le_bytes(),
+            ByteOrder::Big => x.to_be_bytes(),
+        }
+    }
+}
+
 struct Sym {
     name: u32,
     info: u8,
@@ -103,15 +146,15 @@ struct Sym {
     size: u64,
 }
 
-fn sym_bytes(syms: &[Sym]) -> Vec<u8> {
+fn sym_bytes(e: Enc, syms: &[Sym]) -> Vec<u8> {
     let mut out = vec![0u8; 24]; // the null symbol
     for s in syms {
-        out.extend_from_slice(&s.name.to_le_bytes());
+        out.extend_from_slice(&e.u32(s.name));
         out.push(s.info);
         out.push(0);
-        out.extend_from_slice(&s.shndx.to_le_bytes());
-        out.extend_from_slice(&s.value.to_le_bytes());
-        out.extend_from_slice(&s.size.to_le_bytes());
+        out.extend_from_slice(&e.u16(s.shndx));
+        out.extend_from_slice(&e.u64(s.value));
+        out.extend_from_slice(&e.u64(s.size));
     }
     out
 }
@@ -126,6 +169,7 @@ fn write_elf(
     sections: &[Section],
 ) -> Result<Vec<u8>> {
     let (mach, flags) = machine(arch)?;
+    let enc = Enc::of(arch);
     let mut shstr = Strtab::new();
     let names: Vec<u32> = sections.iter().map(|s| shstr.add(&s.name)).collect();
     let shstr_name = shstr.add(".shstrtab");
@@ -151,58 +195,59 @@ fn write_elf(
     out.extend_from_slice(&[0u8; 64]); // the null section
     for (i, s) in sections.iter().enumerate() {
         let mut h = vec![];
-        h.extend_from_slice(&names[i].to_le_bytes());
-        h.extend_from_slice(&s.kind.to_le_bytes());
-        h.extend_from_slice(&s.flags.to_le_bytes());
-        h.extend_from_slice(&s.addr.to_le_bytes());
-        h.extend_from_slice(&offsets[i].to_le_bytes());
-        h.extend_from_slice(&(s.data.len() as u64 + s.nobits).to_le_bytes());
-        h.extend_from_slice(&s.link.to_le_bytes());
-        h.extend_from_slice(&s.info.to_le_bytes());
-        h.extend_from_slice(&s.align.to_le_bytes());
-        h.extend_from_slice(&s.entsize.to_le_bytes());
+        h.extend_from_slice(&enc.u32(names[i]));
+        h.extend_from_slice(&enc.u32(s.kind));
+        h.extend_from_slice(&enc.u64(s.flags));
+        h.extend_from_slice(&enc.u64(s.addr));
+        h.extend_from_slice(&enc.u64(offsets[i]));
+        h.extend_from_slice(&enc.u64(s.data.len() as u64 + s.nobits));
+        h.extend_from_slice(&enc.u32(s.link));
+        h.extend_from_slice(&enc.u32(s.info));
+        h.extend_from_slice(&enc.u64(s.align));
+        h.extend_from_slice(&enc.u64(s.entsize));
         out.extend_from_slice(&h);
     }
     let mut h = vec![];
-    h.extend_from_slice(&shstr_name.to_le_bytes());
-    h.extend_from_slice(&SHT_STRTAB.to_le_bytes());
-    h.extend_from_slice(&0u64.to_le_bytes());
-    h.extend_from_slice(&0u64.to_le_bytes());
-    h.extend_from_slice(&shstr_off.to_le_bytes());
-    h.extend_from_slice(&(shstr.bytes.len() as u64).to_le_bytes());
+    h.extend_from_slice(&enc.u32(shstr_name));
+    h.extend_from_slice(&enc.u32(SHT_STRTAB));
+    h.extend_from_slice(&enc.u64(0u64));
+    h.extend_from_slice(&enc.u64(0u64));
+    h.extend_from_slice(&enc.u64(shstr_off));
+    h.extend_from_slice(&enc.u64(shstr.bytes.len() as u64));
     h.extend_from_slice(&[0u8; 8]);
-    h.extend_from_slice(&1u64.to_le_bytes());
-    h.extend_from_slice(&0u64.to_le_bytes());
+    h.extend_from_slice(&enc.u64(1u64));
+    h.extend_from_slice(&enc.u64(0u64));
     out.extend_from_slice(&h);
 
     // The ELF header.
-    let mut e = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    e.extend_from_slice(&kind.to_le_bytes());
-    e.extend_from_slice(&mach.to_le_bytes());
-    e.extend_from_slice(&1u32.to_le_bytes());
-    e.extend_from_slice(&entry.to_le_bytes());
-    e.extend_from_slice(&(if phdrs.is_empty() { 0u64 } else { 64 }).to_le_bytes());
-    e.extend_from_slice(&shoff.to_le_bytes());
-    e.extend_from_slice(&flags.to_le_bytes());
-    e.extend_from_slice(&64u16.to_le_bytes());
-    e.extend_from_slice(&(if phdrs.is_empty() { 0u16 } else { 56 }).to_le_bytes());
-    e.extend_from_slice(&(phdrs.len() as u16).to_le_bytes());
-    e.extend_from_slice(&64u16.to_le_bytes());
-    e.extend_from_slice(&(shnum as u16).to_le_bytes());
-    e.extend_from_slice(&((shnum - 1) as u16).to_le_bytes());
+    let data = if enc.0 == ByteOrder::Big { 2 } else { 1 };
+    let mut e = vec![0x7f, b'E', b'L', b'F', 2, data, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    e.extend_from_slice(&enc.u16(kind));
+    e.extend_from_slice(&enc.u16(mach));
+    e.extend_from_slice(&enc.u32(1u32));
+    e.extend_from_slice(&enc.u64(entry));
+    e.extend_from_slice(&enc.u64(if phdrs.is_empty() { 0u64 } else { 64 }));
+    e.extend_from_slice(&enc.u64(shoff));
+    e.extend_from_slice(&enc.u32(flags));
+    e.extend_from_slice(&enc.u16(64u16));
+    e.extend_from_slice(&enc.u16(if phdrs.is_empty() { 0u16 } else { 56 }));
+    e.extend_from_slice(&enc.u16(phdrs.len() as u16));
+    e.extend_from_slice(&enc.u16(64u16));
+    e.extend_from_slice(&enc.u16(shnum as u16));
+    e.extend_from_slice(&enc.u16((shnum - 1) as u16));
     out[..64].copy_from_slice(&e);
     for (i, (p, &fl)) in phdrs.iter().zip(phdr_flags).enumerate() {
         let at = 64 + 56 * i;
         let [kind, off, vaddr, filesz, memsz, align, _] = *p;
         let mut h = vec![];
-        h.extend_from_slice(&(kind as u32).to_le_bytes());
-        h.extend_from_slice(&fl.to_le_bytes());
-        h.extend_from_slice(&off.to_le_bytes());
-        h.extend_from_slice(&vaddr.to_le_bytes());
-        h.extend_from_slice(&vaddr.to_le_bytes());
-        h.extend_from_slice(&filesz.to_le_bytes());
-        h.extend_from_slice(&memsz.to_le_bytes());
-        h.extend_from_slice(&align.to_le_bytes());
+        h.extend_from_slice(&enc.u32(kind as u32));
+        h.extend_from_slice(&enc.u32(fl));
+        h.extend_from_slice(&enc.u64(off));
+        h.extend_from_slice(&enc.u64(vaddr));
+        h.extend_from_slice(&enc.u64(vaddr));
+        h.extend_from_slice(&enc.u64(filesz));
+        h.extend_from_slice(&enc.u64(memsz));
+        h.extend_from_slice(&enc.u64(align));
         out[at..at + 56].copy_from_slice(&h);
     }
     Ok(out)
@@ -253,6 +298,20 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_RISCV_TPREL_HI20, R_RISCV_TPREL_LO12_I.
         (Arch::Riscv64, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv64, RelocKind::RvTprelLo12I) => 30,
+        // R_MIPS_64, R_MIPS_PC32, R_MIPS_26, R_MIPS_HIGHEST, R_MIPS_HIGHER,
+        // R_MIPS_HI16, R_MIPS_LO16.
+        (Arch::Mips64el | Arch::Mips64, RelocKind::Abs64) => 18,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::PcRel32) => 248,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsCall26) => 4,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsHighest) => 29,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsHigher) => 28,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsHi16) => 5,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsLo16) => 6,
+        // R_390_64, R_390_PC32, R_390_PC32DBL, R_390_PLT32DBL.
+        (Arch::S390x, RelocKind::Abs64) => 22,
+        (Arch::S390x, RelocKind::PcRel32) => 5,
+        (Arch::S390x, RelocKind::S390Pc32Dbl) => 19,
+        (Arch::S390x, RelocKind::S390Plt32Dbl) => 20,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -303,6 +362,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
 /// local-exec model (`A64TlsLe*`, `RvTprel*`).
 pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Result<Vec<u8>> {
     let arch = obj.arch;
+    let enc = Enc::of(arch);
     // Code: the functions one after the other.
     let mut text = vec![];
     let mut func_at = vec![];
@@ -335,7 +395,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut named: Vec<NamedSection> = vec![];
     let mut data_shndx = vec![];
     for d in &obj.data {
-        let align = d.align.max(1) as u64;
+        let align = data_align_of(arch, d);
         if in_bss(d) {
             bss_len = bss_len.next_multiple_of(align);
             data_at.push(bss_len);
@@ -473,9 +533,18 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let rela = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64| -> Result<()> {
         let sym = *index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
         let ty = reloc_type(arch, kind, is_function(symbol))?;
-        relocs.extend_from_slice(&offset.to_le_bytes());
-        relocs.extend_from_slice(&(((sym as u64) << 32) | ty as u64).to_le_bytes());
-        relocs.extend_from_slice(&addend.to_le_bytes());
+        relocs.extend_from_slice(&enc.u64(offset));
+        if arch == Arch::Mips64el {
+            // The 64-bit MIPS record: the symbol on 32 bits, then a special
+            // symbol and three types of one byte each, the first type last.
+            // Little-endian, that is not the order of the two halves of
+            // `r_info` elsewhere; big-endian, it is.
+            relocs.extend_from_slice(&enc.u32(sym as u32));
+            relocs.extend_from_slice(&[0, 0, 0, ty as u8]);
+        } else {
+            relocs.extend_from_slice(&enc.u64(((sym as u64) << 32) | ty as u64));
+        }
+        relocs.extend_from_slice(&enc.u64(addend as u64));
         Ok(())
     };
     let mut rela_text = vec![];
@@ -506,13 +575,13 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         }
     }
     let code_align = obj.functions.iter().map(|f| f.align).max().unwrap_or(1).max(1) as u64;
-    let data_align = obj.data.iter().map(|d| d.align).max().unwrap_or(1).max(1) as u64;
+    let data_align = obj.data.iter().map(|d| data_align_of(arch, d)).max().unwrap_or(1);
     let mut sections = vec![
         Section::new(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text, code_align),
         Section::new(".rodata", SHT_PROGBITS, SHF_ALLOC, rodata, data_align),
         Section::new(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data, data_align),
     ];
-    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(&all), 8);
+    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(enc, &all), 8);
     symtab.link = 5;
     symtab.info = first_global;
     symtab.entsize = 24;
@@ -566,19 +635,27 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     write_elf(1, arch, 0, &[], &[], &sections)
 }
 
-/// Writes a value computed for a relocation into code or data.
+/// Writes a value computed for a relocation into little-endian code or
+/// data.
 pub fn apply(kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64) -> Result<()> {
+    apply_in(ByteOrder::Little, kind, buf, at, place, target)
+}
+
+/// Writes a value computed for a relocation into code or data whose
+/// addresses and instructions are in the byte order `order`.
+pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64) -> Result<()> {
+    let enc = Enc(order);
     let rel = target.wrapping_sub(place) as i64;
     let word = |buf: &mut [u8], f: &dyn Fn(u32) -> u32| {
-        let w = u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes"));
-        buf[at..at + 4].copy_from_slice(&f(w).to_le_bytes());
+        let w = order.read(&buf[at..at + 4]) as u32;
+        buf[at..at + 4].copy_from_slice(&enc.u32(f(w)));
     };
     let range = |ok: bool| if ok { Ok(()) } else { Err(Error(format!("relocation {kind:?} out of range"))) };
     match kind {
-        RelocKind::Abs64 => buf[at..at + 8].copy_from_slice(&target.to_le_bytes()),
+        RelocKind::Abs64 => buf[at..at + 8].copy_from_slice(&enc.u64(target)),
         RelocKind::PcRel32 | RelocKind::Call32 => {
             range(i32::try_from(rel).is_ok())?;
-            buf[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes())
+            buf[at..at + 4].copy_from_slice(&enc.u32(rel as u32))
         }
         RelocKind::A64Call26 => {
             range(rel % 4 == 0 && (-(1 << 27)..(1 << 27)).contains(&rel))?;
@@ -607,8 +684,8 @@ pub fn apply(kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64
             let lo = (rel - ((hi as i32 as i64) << 12)) as u32;
             word(buf, &|w| (w & 0xfff) | (hi << 12));
             let at = at + 4;
-            let w = u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes"));
-            buf[at..at + 4].copy_from_slice(&((w & 0xfffff) | (lo << 20)).to_le_bytes());
+            let w = order.read(&buf[at..at + 4]) as u32;
+            buf[at..at + 4].copy_from_slice(&enc.u32((w & 0xfffff) | (lo << 20)));
         }
         RelocKind::RvPcrelHi20 => {
             range(i32::try_from(rel).is_ok())?;
@@ -643,6 +720,25 @@ pub fn apply(kind: RelocKind, buf: &mut [u8], at: usize, place: u64, target: u64
             word(buf, &|w| (w & 0xffff_0000) | (high as u32 & 0xffff))
         }
         RelocKind::PpcRel16Lo => word(buf, &|w| (w & 0xffff_0000) | (rel as u32 & 0xffff)),
+        RelocKind::MipsCall26 => {
+            // The region of the instruction in the delay slot.
+            range(target.is_multiple_of(4) && (target ^ place.wrapping_add(4)) >> 28 == 0)?;
+            word(buf, &|w| (w & 0xfc00_0000) | ((target >> 2) as u32 & 0x03ff_ffff))
+        }
+        RelocKind::MipsHighest => {
+            word(buf, &|w| (w & 0xffff_0000) | ((target.wrapping_add(0x8000_8000_8000) >> 48) as u32 & 0xffff))
+        }
+        RelocKind::MipsHigher => {
+            word(buf, &|w| (w & 0xffff_0000) | ((target.wrapping_add(0x8000_8000) >> 32) as u32 & 0xffff))
+        }
+        RelocKind::MipsHi16 => {
+            word(buf, &|w| (w & 0xffff_0000) | ((target.wrapping_add(0x8000) >> 16) as u32 & 0xffff))
+        }
+        RelocKind::MipsLo16 => word(buf, &|w| (w & 0xffff_0000) | (target as u32 & 0xffff)),
+        RelocKind::S390Pc32Dbl | RelocKind::S390Plt32Dbl => {
+            range(rel % 2 == 0 && i32::try_from(rel >> 1).is_ok())?;
+            buf[at..at + 4].copy_from_slice(&enc.u32((rel >> 1) as u32))
+        }
     }
     Ok(())
 }
@@ -655,9 +751,25 @@ pub const BASE: u64 = 0x40_0000;
 /// 16 or 64 KiB, which refuse segments aligned for 4 KiB).
 fn segment_align(arch: Arch) -> u64 {
     match arch {
-        Arch::Aarch64 | Arch::Loongarch64 | Arch::Ppc64le => 0x1_0000,
+        // MIPS kernels are built for pages of 4, 16 or 64 KiB (16 KiB on
+        // Loongson machines), and the linkers of the architecture align for
+        // 64 KiB.
+        Arch::Aarch64 | Arch::Loongarch64 | Arch::Ppc64le | Arch::Mips64el | Arch::Mips64 => 0x1_0000,
+        // x86-64 and RISC-V; s390x, whose kernels only have pages of 4 KiB
+        // (the page of its ABI).
         _ => 4096,
     }
+}
+
+/// The least alignment of a data object: the instruction that computes the
+/// address of a symbol on s390x (`larl`) counts in halfwords.
+fn least_data_align(arch: Arch) -> u64 {
+    if arch == Arch::S390x { 2 } else { 1 }
+}
+
+/// The alignment a data object is given.
+fn data_align_of(arch: Arch, d: &Data) -> u64 {
+    (d.align.max(1) as u64).max(least_data_align(arch))
 }
 
 /// Links objects into a static executable that starts at `entry`.
@@ -666,6 +778,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     if objs.iter().any(|o| o.arch != arch) {
         return Err(Error("objects of different architectures".into()));
     }
+    let order = arch.byte_order();
     // Layout: headers and code in the first segment, read-only data in the
     // second, writable data in the third.
     let headers = 64 + 56 * 4;
@@ -693,7 +806,8 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     // Each segment starts where the one before ends, modulo the page: these
     // ends are aligned as the most aligned data object wants, so that the
     // offset of an object in its segment gives it its alignment.
-    let data_align = objs.iter().flat_map(|o| &o.data).map(|d| d.align).max().unwrap_or(1).clamp(1, 4096) as usize;
+    let data_align =
+        objs.iter().flat_map(|o| &o.data).map(|d| data_align_of(arch, d)).max().unwrap_or(1).clamp(1, 4096) as usize;
     text.resize((headers + text.len()).next_multiple_of(data_align) - headers, 0);
     let text_end = BASE + headers as u64 + text.len() as u64;
     let ro_base = text_end.next_multiple_of(page) + text_end % page;
@@ -705,7 +819,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
             if d.writable {
                 continue;
             }
-            ro.resize(ro.len().next_multiple_of(d.align.max(1) as usize), 0);
+            ro.resize(ro.len().next_multiple_of(data_align_of(arch, d) as usize), 0);
             data_spans.push((oi, di, false, ro.len()));
             let a = ro_base + ro.len() as u64;
             addr.insert(format!("{oi}:{}", d.name), a);
@@ -738,7 +852,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let mut rw_len = 0u64;
     for (oi, di) in writable {
         let d = &objs[oi].data[di];
-        rw_len = rw_len.next_multiple_of(d.align.max(1) as u64);
+        rw_len = rw_len.next_multiple_of(data_align_of(arch, d));
         data_spans.push((oi, di, true, rw_len as usize));
         let a = rw_base + rw_len;
         addr.insert(format!("{oi}:{}", d.name), a);
@@ -774,7 +888,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
             } else {
                 resolve(oi, &r.symbol)?.wrapping_add(r.addend as u64)
             };
-            apply(r.kind, &mut text, at + r.offset as usize, place, target)?;
+            apply_in(order, r.kind, &mut text, at + r.offset as usize, place, target)?;
         }
     }
     for &(oi, di, writable, at) in &data_spans {
@@ -783,7 +897,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
             let target = resolve(oi, &r.symbol)?.wrapping_add(r.addend as u64);
             let (buf, base) = if writable { (&mut rw, rw_base) } else { (&mut ro, ro_base) };
             let at = at + r.offset as usize;
-            apply(data_reloc_kind(r.form), buf, at, base + at as u64, target)
+            apply_in(order, data_reloc_kind(r.form), buf, at, base + at as u64, target)
                 .map_err(|e| Error(format!("@{}: {}", d.name, e.0)))?;
         }
     }
@@ -822,7 +936,7 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let mut rw_sec = Section::new(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, rw, 8);
     rw_sec.addr = rw_base;
     rw_sec.offset = Some(rw_off);
-    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(&syms), 8);
+    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(Enc::of(arch), &syms), 8);
     symtab.link = 5;
     symtab.info = 1;
     symtab.entsize = 24;

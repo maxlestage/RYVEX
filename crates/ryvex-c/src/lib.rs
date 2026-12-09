@@ -158,7 +158,7 @@ fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Opt
             "wasm32 is not a target of the C front-end (it needs an ILP32 layout)",
         )));
     }
-    if matches!(options.arch, Arch::Loongarch64 | Arch::Ppc64le) {
+    if matches!(options.arch, Arch::Loongarch64 | Arch::Ppc64le | Arch::Mips64el | Arch::S390x | Arch::Mips64) {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
             format!(

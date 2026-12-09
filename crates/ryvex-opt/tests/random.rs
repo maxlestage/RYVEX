@@ -75,6 +75,26 @@ fn o2_keeps_behavior() {
     check(0..seeds(), "O2", |_, m| optimize(m, Level::O2));
 }
 
+/// The optimizer told that the target is big-endian, on programs run with
+/// a big-endian memory: bytes stored into wider values, values read from
+/// the bytes of a data object.
+#[test]
+fn both_levels_keep_behavior_on_a_big_endian_target() {
+    let run = |m: &Module| interp::run_in(ByteOrder::Big, m, "main", &[], 100_000_000);
+    for seed in 0..seeds() / 2 {
+        let m = common::module(seed);
+        let before = run(&m).unwrap_or_else(|e| panic!("seed {seed}: the original fails: {e}"));
+        for level in [Level::O1, Level::O2] {
+            let mut o = m.clone();
+            ryvex_opt::optimize_for(&mut o, level, ByteOrder::Big);
+            if let Err(e) = verify::module(&o) {
+                panic!("seed {seed}: {level:?}: broken module: {e}\n{o}");
+            }
+            common::assert_same(&before, &run(&o), &format!("seed {seed}: {level:?}, big-endian"), &o);
+        }
+    }
+}
+
 #[test]
 fn o2_makes_programs_faster() {
     let (mut before, mut after) = (0, 0);

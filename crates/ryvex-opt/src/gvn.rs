@@ -11,14 +11,17 @@
 //! offset and type as an earlier load or store of the block, with nothing in
 //! between that may write those bytes, reads what that one read or wrote. A
 //! narrower integer load inside the bytes of an earlier integer access reads
-//! a part of its value (`trunc (lshr x, 8 * k)`). A store or a call writes
+//! a part of its value (`trunc (lshr x, 8 * k)`, where `k` counts the bytes
+//! of the value below the part: the bytes before it in memory on a
+//! little-endian target, those after it on a big-endian one, so the pass has
+//! an entry for each: [`run`] and [`run_for`]). A store or a call writes
 //! nothing in a local slot it does not name: a slot whose address is only
 //! ever the address of loads and stores cannot be reached another way, and
 //! two different slots never overlap.
 
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{BinOp, Block, CastOp, FCond, Function, ICond, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, FCond, Function, ICond, Inst, Type, UnOp, Value};
 use std::collections::HashMap;
 
 /// A computation, as compared by value numbering.
@@ -113,14 +116,29 @@ fn may_overlap(f: &Function, local: &[bool], x: Access, y: Access) -> bool {
 /// The part of `x` (an integer of `xt`) that a load of `ty` at `delta` bytes
 /// from its start reads, as new instructions placed in `b` at `at`; `None`
 /// when it is not a plain part.
-fn part_of(f: &mut Function, b: Block, at: usize, x: Value, xt: Type, delta: i32, ty: Type) -> Option<Value> {
+#[allow(clippy::too_many_arguments)]
+fn part_of(
+    f: &mut Function,
+    b: Block,
+    at: usize,
+    x: Value,
+    xt: Type,
+    delta: i32,
+    ty: Type,
+    order: ByteOrder,
+) -> Option<Value> {
     if !xt.is_int() || !ty.is_int() || delta < 0 || delta as u32 + ty.bytes() > xt.bytes() {
         return None;
     }
+    // The bytes of `x` below the part read.
+    let below = match order {
+        ByteOrder::Little => delta as u32,
+        ByteOrder::Big => xt.bytes() - ty.bytes() - delta as u32,
+    };
     let mut at = at;
     let mut v = x;
-    if delta > 0 {
-        let k = f.add_inst(Inst::Iconst(8 * delta as u64), Some(xt));
+    if below > 0 {
+        let k = f.add_inst(Inst::Iconst(8 * below as u64), Some(xt));
         let shifted = f.add_inst(Inst::Bin(BinOp::LShr, x, k), Some(xt));
         f.block_mut(b).insts.splice(at..at, [k, shifted]);
         at += 2;
@@ -134,8 +152,19 @@ fn part_of(f: &mut Function, b: Block, at: usize, x: Value, xt: Type, delta: i32
     Some(v)
 }
 
-/// Runs the pass. Returns whether the function changed.
+/// Runs the pass, for a little-endian target. Returns whether the function
+/// changed.
 pub fn run(f: &mut Function) -> bool {
+    run_for(f, ByteOrder::Little)
+}
+
+/// [`run`], for a big-endian target: the entry the pass lists use.
+pub fn run_big(f: &mut Function) -> bool {
+    run_for(f, ByteOrder::Big)
+}
+
+/// [`run`], for a target of the byte order given.
+pub fn run_for(f: &mut Function, order: ByteOrder) -> bool {
     let local = local_slots(f);
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
@@ -192,7 +221,7 @@ pub fn run(f: &mut Function) -> bool {
                         .map(|(&(_, xo, xt), &x)| (xo, xt, x))
                         .min_by_key(|&(xo, xt, x)| (xt.bytes(), xo, x));
                     if let Some((xo, xt, x)) = wider
-                        && let Some(part) = part_of(f, b, i - 1, x, xt, o - xo, ty)
+                        && let Some(part) = part_of(f, b, i - 1, x, xt, o - xo, ty, order)
                     {
                         // The new instructions are before the load.
                         let pos = f.block(b).insts.iter().position(|&y| y == v).expect("the load is placed");

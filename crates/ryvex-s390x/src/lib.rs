@@ -1,0 +1,214 @@
+//! The s390x backend of RYVEX (z/Architecture, 64 bits, big-endian): the
+//! calling convention of its ELF ABI, machine code written byte by byte,
+//! ELF objects and executables without any other tool.
+//!
+//! The instructions are those of a z196 (see [`inst`]). The address of a
+//! symbol is taken from that of the instruction (`larl`) and a call is a
+//! `brasl`, both of 32 bits of halfwords: the code reaches 4 GiB around it
+//! and has no absolute address, but it does not go through a global offset
+//! table either, so its objects link into executables, not into shared
+//! libraries that others may interpose.
+//!
+//! The convention: the first five integer arguments in `%r2` to `%r6`, the
+//! first four floats in `%f0`, `%f2`, `%f4` and `%f6`, the others on the
+//! stack, 8 bytes each, above the 160 bytes every caller keeps at the
+//! bottom of its frame for its callees to save registers in. The result
+//! is in `%r2` or `%f0`. `%r6` to `%r13`, `%r15` and `%f8` to `%f15` are
+//! given back as they were found. The stack pointer is a multiple of 8.
+//! A structure is passed and returned through a pointer, unless it is of 1,
+//! 2, 4 or 8 bytes, which C passes as an integer.
+//!
+//! This is the one big-endian target: a module must be optimized with
+//! [`ryvex_opt::optimize_for`](../ryvex_opt/fn.optimize_for.html) and
+//! `ByteOrder::Big`, and what it does is what
+//! [`ryvex_ir::interp::run_in`] gives with that order.
+
+pub mod inst;
+pub mod lower;
+
+use inst::*;
+use lower::Signatures;
+use ryvex_codegen::prepare::Prepared;
+use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
+use ryvex_ir::{Function, Linkage, Module};
+
+/// The backend for s390x.
+pub struct S390x;
+
+/// What the allocator may use: values that live across calls go to `%r7`
+/// to `%r10` (and `%r6`, the last, as it is also the fifth argument) and
+/// `%f8` to `%f15`; `%r12` and `%r13`, `%f5` and `%f7` are kept for values
+/// in memory, `%r0`, `%r1`, `%f1` and `%f3` for the instructions
+/// themselves.
+struct Regs;
+
+const INT_REGS: [u8; 9] = [R5, R4, R3, R2, 7, 8, 9, R10, R6];
+
+const FLOAT_REGS: [u8; 12] = [F0, F0 + 2, F0 + 4, F0 + 6, F8, F8 + 1, F8 + 2, F8 + 3, F8 + 4, F8 + 5, F8 + 6, F8 + 7];
+
+impl RegInfo for Regs {
+    type Inst = Inst;
+
+    fn allocatable(&self, class: Class) -> &[u8] {
+        match class {
+            Class::Int => &INT_REGS,
+            Class::Float => &FLOAT_REGS,
+        }
+    }
+
+    fn scratch(&self, class: Class) -> [u8; 2] {
+        match class {
+            Class::Int => [R12, R13],
+            Class::Float => [F0 + 5, F0 + 7],
+        }
+    }
+
+    // A float register is kept in memory whole, whatever its format.
+    fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        let w = if class == Class::Float { Width::D } else { Width::X };
+        Inst::StoreFrame { w, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+
+    fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        let w = if class == Class::Float { Width::D } else { Width::X };
+        Inst::LoadFrame { w, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+}
+
+/// Compiles one function on its own: its calls read the results they name,
+/// taken to be all those of the callee.
+pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    compile(f, &Signatures::new(), 0)
+}
+
+/// Compiles one function of a module, whose other functions it may call.
+pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
+    compile(f, &signatures(module), 0)
+}
+
+fn signatures(module: &Module) -> Signatures<'_> {
+    module.functions.iter().map(|f| (f.name.as_str(), f.extra_rets.as_slice())).collect()
+}
+
+/// Compiles one function, every jump between blocks in its long form (a
+/// comparison and `jg` rather than one instruction that compares and
+/// branches) when `first_form` is 1: the form of functions beyond 64 KiB.
+/// For tests of the long form on functions of an ordinary size.
+#[doc(hidden)]
+pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
+    compile(f, &Signatures::new(), first_form)
+}
+
+fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<CompiledFunction> {
+    if f.uses_swift() {
+        return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for s390x", f.name)));
+    }
+    let prepared = Prepared::new(f);
+    let mut lowered = lower::lower(&prepared, signatures);
+    if let Some(why) = lowered.refused {
+        return Err(Error(format!("s390x: @{}: {why}", f.name)));
+    }
+    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    // The frame (see [`Frame`]). From the frame pointer, down: the float
+    // registers saved, then the spills.
+    let wrote = |r: &u8| alloc.written & (1 << *r) != 0;
+    let saved_floats: Vec<u8> = CALLEE_SAVED_FLOAT.iter().copied().filter(wrote).collect();
+    let first_saved = CALLEE_SAVED_INT.iter().copied().find(wrote).unwrap_or(FP);
+    let spill_base = -8 * saved_floats.len() as i32;
+    let above = 8 * (saved_floats.len() as u32 + alloc.spill_slots);
+    // From the stack pointer, up: the area of the callees, the arguments
+    // on the stack, the slots.
+    let mut off = SAVE_AREA as u32 + lowered.outgoing;
+    let mut slot_offsets = vec![];
+    let mut realign = false;
+    for &(size, align) in &lowered.slots {
+        let align = slot_align(align);
+        realign |= align > 8;
+        off = off.next_multiple_of(align);
+        slot_offsets.push(off as i32);
+        off += size;
+    }
+    let size = i32::try_from(off.next_multiple_of(8) as u64 + above as u64)
+        .map_err(|_| Error(format!("s390x: @{}: a frame of more than 2 GiB", f.name)))?;
+    let frame = Frame { slot_offsets, spill_base, saved_floats, first_saved, size: size as u32, realign };
+
+    // Written again with longer jumps while some do not reach.
+    let mut forms = vec![];
+    loop {
+        let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(1));
+        // Prologue.
+        asm.save_area(true, frame.first_saved, SP);
+        asm.mv(FP, SP);
+        asm.add_imm(SP, SP, -size);
+        if frame.realign {
+            asm.and_low(SP, 0xfff0);
+        }
+        for (i, &r) in frame.saved_floats.iter().enumerate() {
+            asm.store_w(Width::D, r, FP, Frame::saved_float_offset(i));
+        }
+        for (bi, block) in lowered.code.blocks.iter().enumerate() {
+            asm.block_at[bi] = asm.code.len();
+            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            for inst in &block.insts {
+                asm.emit(inst, &frame, next);
+            }
+        }
+        match asm.finish() {
+            Ok(()) => {
+                return Ok(CompiledFunction {
+                    name: f.name.clone(),
+                    linkage: f.linkage,
+                    code: asm.code,
+                    relocs: asm.relocs,
+                    align: 8,
+                });
+            }
+            Err(longer) => forms = longer,
+        }
+    }
+}
+
+impl Backend for S390x {
+    fn arch(&self) -> Arch {
+        Arch::S390x
+    }
+
+    fn compile(&self, module: &Module) -> Result<Object> {
+        let signatures = signatures(module);
+        let functions = module.functions.iter().map(|f| compile(f, &signatures, 0)).collect::<Result<Vec<_>>>()?;
+        Ok(Object { arch: Arch::S390x, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+    }
+}
+
+/// The entry of an executable: calls `main(argc, argv)`, then exits with
+/// what it returned.
+pub fn start(main_returns: bool) -> CompiledFunction {
+    let mut asm = Asm::new(0, vec![]);
+    asm.load_w(Width::X, R2, SP, 0); // argc
+    asm.add_imm(R3, SP, 8); // argv
+    // The area `main` saves registers in, on a multiple of 16.
+    asm.add_imm(SP, SP, -SAVE_AREA);
+    asm.and_low(SP, 0xfff0);
+    asm.call("main");
+    if !main_returns {
+        asm.li(R2, 0);
+    }
+    asm.svc(248); // exit_group
+    asm.emit(&Inst::Trap, &NO_FRAME, None);
+    CompiledFunction { name: "_start".into(), linkage: Linkage::Export, code: asm.code, relocs: asm.relocs, align: 8 }
+}
+
+const NO_FRAME: Frame =
+    Frame { slot_offsets: vec![], spill_base: 0, saved_floats: vec![], first_saved: FP, size: 0, realign: false };
+
+/// Compiles a module that defines `main` into a static Linux executable.
+pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
+    let mut module = module.clone();
+    ryvex_codegen::runtime::link_into(&mut module)?;
+    let main = module.function("main").ok_or_else(|| Error("no main function".into()))?;
+    let returns = main.ret.is_some();
+    let mut obj = S390x.compile(&module)?;
+    obj.functions.insert(0, start(returns));
+    ryvex_codegen::elf::link_executable(&[obj], "_start")
+}

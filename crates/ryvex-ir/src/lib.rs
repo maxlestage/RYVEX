@@ -11,6 +11,14 @@
 //! through `load` and `store`, at an address plus a constant offset; `slot`
 //! reserves memory in the frame of the function.
 //!
+//! The IR does not say in which order the bytes of a value lie in memory: the
+//! machine the module is compiled for does (see [`ByteOrder`]). A module is
+//! the same for both orders until its memory is looked at through two types:
+//! a `load` narrower than the `store` it reads, the bytes of a data object
+//! read as a wider value. What reasons about such bytes (the interpreter, the
+//! optimizer) is told the order; without it, it takes the little-endian one,
+//! that of most machines.
+//!
 //! The text format (see [`print`] and [`parse`]) reads:
 //!
 //! ```text
@@ -37,6 +45,53 @@ pub mod verify;
 pub use builder::Builder;
 
 use std::fmt;
+
+/// The order of the bytes of a value in memory: the least significant
+/// first (x86-64, AArch64, RISC-V, LoongArch, PowerPC64 LE, MIPS64 EL,
+/// WebAssembly) or the most significant first (s390x, MIPS64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ByteOrder {
+    #[default]
+    Little,
+    Big,
+}
+
+impl ByteOrder {
+    /// The value of up to 8 bytes of memory, the bits above them clear.
+    pub fn read(self, bytes: &[u8]) -> u64 {
+        let mut buf = [0u8; 8];
+        match self {
+            ByteOrder::Little => {
+                buf[..bytes.len()].copy_from_slice(bytes);
+                u64::from_le_bytes(buf)
+            }
+            ByteOrder::Big => {
+                buf[8 - bytes.len()..].copy_from_slice(bytes);
+                u64::from_be_bytes(buf)
+            }
+        }
+    }
+
+    /// Writes the low `out.len()` bytes of `x` (at most 8) as they lie in
+    /// memory.
+    pub fn write(self, x: u64, out: &mut [u8]) {
+        let n = out.len();
+        match self {
+            ByteOrder::Little => out.copy_from_slice(&x.to_le_bytes()[..n]),
+            ByteOrder::Big => out.copy_from_slice(&x.to_be_bytes()[8 - n..]),
+        }
+    }
+
+    /// Where the byte `i` of a value of `size` bytes lies in memory, the
+    /// byte 0 being the least significant: its offset from the address of
+    /// the value.
+    pub fn byte_offset(self, i: u32, size: u32) -> u32 {
+        match self {
+            ByteOrder::Little => i,
+            ByteOrder::Big => size - 1 - i,
+        }
+    }
+}
 
 /// The type of a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

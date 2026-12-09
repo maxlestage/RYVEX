@@ -26,6 +26,8 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | `ryvex-rv64` | backend RISC-V 64 (LP64D) |
 | `ryvex-la64` | backend LoongArch64 (LP64D) |
 | `ryvex-ppc64` | backend PowerPC64 petit-boutiste (ELFv2, instructions POWER8, sans TOC) |
+| `ryvex-mips64` | backend MIPS64 (n64, révision 2), pour les deux ordres d'octets : `mips64el` et `mips64`, gros-boutiste |
+| `ryvex-s390x` | backend s390x (z/Architecture, instructions z196 ; gros-boutiste) |
 | `ryvex-wasm` | backend WebAssembly (wasm32, multi-valeurs) |
 | `ryvex-jit` | compile en mémoire et exécute aussitôt |
 | `ryvex-sdk` | le point d'entrée stable vers tout ce qui précède, et des plugins de passes d'optimisation chargés à l'exécution |
@@ -49,7 +51,7 @@ cargo run -p ryvex-cli -- build    # n'importe quel projet Cargo, dans un target
 ```
 
 Chaque backend est testé contre l'interpréteur : x86-64 en natif, AArch64, RISC-V,
-LoongArch64 et PowerPC64
+LoongArch64, PowerPC64, MIPS64 et s390x
 sous QEMU, WebAssembly dans Node. Chaque build de `ryvex` tourne dans un répertoire
 target qui s'autodétruit à la fin, et les téléchargements de Cargo sont supprimés
 ensuite.

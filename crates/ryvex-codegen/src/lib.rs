@@ -14,7 +14,7 @@ pub mod regalloc;
 pub mod runtime;
 pub mod windows;
 
-use ryvex_ir::{Data, Linkage};
+use ryvex_ir::{ByteOrder, Data, Linkage};
 
 /// The instruction sets RYVEX generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -26,11 +26,26 @@ pub enum Arch {
     /// PowerPC64, little-endian, with the ELFv2 conventions.
     Ppc64le,
     Wasm32,
+    /// MIPS64 release 2, little-endian, with the n64 conventions.
+    Mips64el,
+    /// IBM z/Architecture, big-endian.
+    S390x,
+    /// MIPS64 release 2, big-endian, with the n64 conventions.
+    Mips64,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 6] =
-        [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le, Arch::Wasm32];
+    pub const ALL: [Arch; 9] = [
+        Arch::X86_64,
+        Arch::Aarch64,
+        Arch::Riscv64,
+        Arch::Loongarch64,
+        Arch::Ppc64le,
+        Arch::Wasm32,
+        Arch::Mips64el,
+        Arch::S390x,
+        Arch::Mips64,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -40,6 +55,9 @@ impl Arch {
             Arch::Loongarch64 => "loongarch64",
             Arch::Ppc64le => "ppc64le",
             Arch::Wasm32 => "wasm32",
+            Arch::Mips64el => "mips64el",
+            Arch::S390x => "s390x",
+            Arch::Mips64 => "mips64",
         }
     }
 
@@ -51,6 +69,9 @@ impl Arch {
             "loongarch64" | "la64" => Some(Arch::Loongarch64),
             "ppc64le" | "powerpc64le" => Some(Arch::Ppc64le),
             "wasm32" | "wasm" => Some(Arch::Wasm32),
+            "mips64el" | "mips64le" => Some(Arch::Mips64el),
+            "s390x" | "systemz" => Some(Arch::S390x),
+            "mips64" | "mips64eb" => Some(Arch::Mips64),
             _ => None,
         }
     }
@@ -60,7 +81,17 @@ impl Arch {
         match std::env::consts::ARCH {
             // One name for both byte orders.
             "powerpc64" if cfg!(target_endian = "little") => Some(Arch::Ppc64le),
+            "mips64" if cfg!(target_endian = "little") => Some(Arch::Mips64el),
             name => Arch::from_name(name),
+        }
+    }
+
+    /// The order of the bytes of a value in the memory of the architecture,
+    /// and of the fields of its object files.
+    pub fn byte_order(self) -> ByteOrder {
+        match self {
+            Arch::S390x | Arch::Mips64 => ByteOrder::Big,
+            _ => ByteOrder::Little,
         }
     }
 }
@@ -209,6 +240,27 @@ pub enum RelocKind {
     RvTprelHi20,
     /// RISC-V `addi` after it: the low 12 bits of that offset.
     RvTprelLo12I,
+    /// MIPS `jal`: 26 bits of words of the absolute address, which is in
+    /// the 256 MiB region of the instruction that follows.
+    MipsCall26,
+    /// MIPS `lui`: bits 48 to 63 of an absolute address (of the address plus
+    /// 0x8000_8000_8000, for the three signed 16 bits added after).
+    MipsHighest,
+    /// MIPS `daddiu` after that `lui`: bits 32 to 47 (of the address plus
+    /// 0x8000_8000).
+    MipsHigher,
+    /// MIPS `daddiu` after a shift by 16: bits 16 to 31 (of the address plus
+    /// 0x8000).
+    MipsHi16,
+    /// MIPS `daddiu` after a second shift by 16: the low 16 bits.
+    MipsLo16,
+    /// z/Architecture `larl`: 4 bytes, the address minus the address of the
+    /// field, in halfwords (the addend usually is 2: the field is 2 bytes
+    /// into the instruction the address is relative to).
+    S390Pc32Dbl,
+    /// z/Architecture `brasl`: as `S390Pc32Dbl`; the symbol is a function,
+    /// which a system linker may reach through a PLT entry.
+    S390Plt32Dbl,
 }
 
 /// A place in code or data that receives the address of a symbol.
@@ -330,6 +382,10 @@ mod tests {
         assert_eq!(t("riscv64gc-unknown-linux-gnu").as_deref(), Some("riscv64-linux"));
         assert_eq!(t("loongarch64-unknown-linux-gnu").as_deref(), Some("loongarch64-linux"));
         assert_eq!(t("powerpc64le-unknown-linux-gnu").as_deref(), Some("ppc64le-linux"));
+        assert_eq!(t("mips64el-unknown-linux-gnuabi64").as_deref(), Some("mips64el-linux"));
+        assert_eq!(t("mips64-unknown-linux-gnuabi64").as_deref(), Some("mips64-linux"));
+        assert_eq!(t("s390x-unknown-linux-gnu").as_deref(), Some("s390x-linux"));
+        assert_eq!(t("s390x-ibm-linux-gnu").as_deref(), Some("s390x-linux"));
         assert_eq!(t("wasm32").as_deref(), Some("wasm32"));
         assert_eq!(t("sparc-linux"), None);
     }

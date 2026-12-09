@@ -8,8 +8,8 @@
 //!   ([`ir::verify`]) and the reference interpreter ([`ir::interp`]);
 //! - [`opt`]: the optimizer, its levels and its passes;
 //! - [`codegen`]: what the backends share (the architectures, objects, ELF);
-//! - [`backend`]: the x86-64, AArch64, RISC-V, LoongArch, PowerPC and WebAssembly
-//!   backends;
+//! - [`backend`]: the x86-64, AArch64, RISC-V, LoongArch, PowerPC, MIPS, s390x
+//!   and WebAssembly backends;
 //! - [`jit`](mod@jit): compiling a module into the memory of the running process;
 //! - [`plugin`]: passes of your own, in the program or in a plugin library
 //!   loaded at run time.
@@ -78,7 +78,9 @@ pub mod ir {
 
 /// The optimizer: levels, the whole pipeline, and each pass alone.
 pub mod opt {
-    pub use ryvex_opt::{FUNCTION_PASSES, Level, Pass as FunctionPass, optimize, optimize_function};
+    pub use ryvex_opt::{
+        FUNCTION_PASSES, Level, Pass as FunctionPass, optimize, optimize_for, optimize_function, optimize_function_for,
+    };
     pub use ryvex_opt::{compact, dce, fold, globaldce, gvn, inline, licm, mem2reg, sccp, simplify_cfg, unroll};
 }
 
@@ -118,6 +120,21 @@ pub mod backend {
         pub use ryvex_ppc64::{Ppc64, compile_executable, compile_function};
     }
 
+    /// MIPS64 (release 2), little-endian and big-endian: n64 calls, Linux
+    /// executables. The functions without a byte order are those of the
+    /// little-endian target.
+    pub mod mips64 {
+        pub use ryvex_mips64::{
+            Mips64, Mips64el, compile_executable, compile_executable_in, compile_function, compile_function_in,
+        };
+    }
+
+    /// s390x (z/Architecture, big-endian): the calls of its ELF ABI, Linux
+    /// executables.
+    pub mod s390x {
+        pub use ryvex_s390x::{S390x, compile_executable, compile_function};
+    }
+
     /// WebAssembly: `.wasm` modules.
     pub mod wasm {
         pub use ryvex_wasm::compile_module;
@@ -133,6 +150,9 @@ pub mod backend {
             Arch::Riscv64 => Some(&ryvex_rv64::Rv64),
             Arch::Loongarch64 => Some(&ryvex_la64::La64),
             Arch::Ppc64le => Some(&ryvex_ppc64::Ppc64),
+            Arch::Mips64el => Some(&ryvex_mips64::Mips64el),
+            Arch::S390x => Some(&ryvex_s390x::S390x),
+            Arch::Mips64 => Some(&ryvex_mips64::Mips64),
             Arch::Wasm32 => None,
         }
     }

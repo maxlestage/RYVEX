@@ -27,6 +27,8 @@ dependencia externa. El sitio está escrito en
 | `ryvex-rv64` | backend RISC-V 64 (LP64D) |
 | `ryvex-la64` | backend LoongArch64 (LP64D) |
 | `ryvex-ppc64` | backend PowerPC64 little-endian (ELFv2, instrucciones POWER8, sin TOC) |
+| `ryvex-mips64` | backend MIPS64 (n64, revisión 2), para los dos órdenes de bytes: `mips64el` y `mips64`, big-endian |
+| `ryvex-s390x` | backend s390x (z/Architecture, instrucciones z196; big-endian) |
 | `ryvex-wasm` | backend WebAssembly (wasm32, multivalor) |
 | `ryvex-jit` | compila en memoria y ejecuta enseguida |
 | `ryvex-sdk` | el punto de entrada estable a todo lo anterior, y plugins de pasadas de optimización cargados en tiempo de ejecución |
@@ -50,7 +52,7 @@ cargo run -p ryvex-cli -- build    # cualquier proyecto Cargo, en un target dest
 ```
 
 Cada backend se prueba contra el intérprete: x86-64 de forma nativa, AArch64, RISC-V,
-LoongArch64 y PowerPC64
+LoongArch64, PowerPC64, MIPS64 y s390x
 con QEMU, WebAssembly en Node. Cada build de `ryvex` se ejecuta en un directorio target
 que se autodestruye al final, y las descargas de Cargo se eliminan después.
 

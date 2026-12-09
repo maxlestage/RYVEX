@@ -2,19 +2,25 @@
 //!
 //! A `load` whose address is `addr @d` (the offset in the instruction), where
 //! `@d` is data of the module that is not writable, reads bytes known now: the
-//! load is replaced by an integer or float constant of those bytes (little
-//! endian), unless the bytes hold a relocation (an address, known only at
+//! load is replaced by an integer or float constant of those bytes (in the
+//! byte order of the target: little-endian for [`run`], the one given to
+//! [`run_for`]), unless the bytes hold a relocation (an address, known only at
 //! link time), lie outside the object, or are a NaN. Tables of constants made
 //! by front-ends (masks, lookup tables, the lanes of vector constants) are
 //! read this way, and what follows them can be folded in turn.
 
 use crate::util::{const_inst, float_of};
-use ryvex_ir::{Data, Inst, Module, Type};
+use ryvex_ir::{ByteOrder, Data, Inst, Module, Type};
 use std::collections::HashMap;
 
-/// Runs the pass over every function of the module. Returns whether it
-/// changed.
+/// Runs the pass over every function of the module, for a little-endian
+/// target. Returns whether it changed.
 pub fn run(m: &mut Module) -> bool {
+    run_for(m, ByteOrder::Little)
+}
+
+/// [`run`], for a target of the byte order given.
+pub fn run_for(m: &mut Module, order: ByteOrder) -> bool {
     let data: HashMap<&str, &Data> = m.data.iter().filter(|d| !d.writable).map(|d| (d.name.as_str(), d)).collect();
     if data.is_empty() {
         return false;
@@ -26,7 +32,7 @@ pub fn run(m: &mut Module) -> bool {
             let Inst::Load(a, off) = *f.inst(v) else { continue };
             let Inst::Addr(name) = f.inst(a) else { continue };
             let (Some(d), Some(ty)) = (data.get(name.as_str()), f.ty(v)) else { continue };
-            let Some(bits) = read(d, off, ty) else { continue };
+            let Some(bits) = read(d, off, ty, order) else { continue };
             if ty.is_float() && float_of(ty, bits).is_nan() {
                 continue;
             }
@@ -40,7 +46,7 @@ pub fn run(m: &mut Module) -> bool {
 }
 
 /// The bits of a `ty` at `off` in `d`, if they are known bytes.
-fn read(d: &Data, off: i32, ty: Type) -> Option<u64> {
+fn read(d: &Data, off: i32, ty: Type, order: ByteOrder) -> Option<u64> {
     if ty == Type::Ptr {
         return None;
     }
@@ -51,7 +57,5 @@ fn read(d: &Data, off: i32, ty: Type) -> Option<u64> {
     if d.relocs.iter().any(|r| (r.offset as usize) < end && start < (r.offset + r.form.bytes()) as usize) {
         return None;
     }
-    let mut buf = [0u8; 8];
-    buf[..size].copy_from_slice(bytes);
-    Some(u64::from_le_bytes(buf))
+    Some(order.read(bytes))
 }

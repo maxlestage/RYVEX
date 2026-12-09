@@ -5,6 +5,11 @@
 //! functions, then the blocks `malloc` gives. Address 0 and the first page are
 //! never valid. Functions have addresses outside the array, so that `call_ind`
 //! can find them; reading them is an error.
+//!
+//! Values wider than a byte lie in memory in a [`ByteOrder`]: little-endian
+//! unless the interpreter is made with [`Interpreter::with_byte_order`] (or
+//! run by [`run_in`]), which is how a program is checked against a big-endian
+//! target. Nothing else depends on the order.
 
 use crate::analysis::Cfg;
 use crate::*;
@@ -33,6 +38,7 @@ pub type Trace<'m> = Box<dyn FnMut(&Function, Block, Value, u64, usize) + 'm>;
 pub struct Interpreter<'m> {
     module: &'m Module,
     mem: Vec<u8>,
+    order: ByteOrder,
     symbols: HashMap<&'m str, u64>,
     funcs_by_addr: HashMap<u64, usize>,
     cfgs: Vec<Option<Cfg>>,
@@ -73,13 +79,24 @@ pub fn sqrt(ty: Type, x: f64) -> f64 {
 
 /// Runs `entry` with integer arguments, with a budget of `fuel` instructions.
 pub fn run(module: &Module, entry: &str, args: &[u64], fuel: u64) -> Result<Outcome> {
-    let mut it = Interpreter::new(module)?;
+    run_in(ByteOrder::Little, module, entry, args, fuel)
+}
+
+/// [`run`], with memory in the byte order given.
+pub fn run_in(order: ByteOrder, module: &Module, entry: &str, args: &[u64], fuel: u64) -> Result<Outcome> {
+    let mut it = Interpreter::with_byte_order(module, order)?;
     it.fuel = fuel;
     it.run(entry, args)
 }
 
 impl<'m> Interpreter<'m> {
+    /// An interpreter with little-endian memory.
     pub fn new(module: &'m Module) -> Result<Interpreter<'m>> {
+        Interpreter::with_byte_order(module, ByteOrder::Little)
+    }
+
+    /// An interpreter whose memory holds values in `order`.
+    pub fn with_byte_order(module: &'m Module, order: ByteOrder) -> Result<Interpreter<'m>> {
         // The addresses first, then one allocation of zeros: the pages of a
         // large reservation ([`Data::zeros`]) are not touched until used.
         let mut at = DATA_BASE;
@@ -111,10 +128,8 @@ impl<'m> Interpreter<'m> {
                 let value = target.wrapping_add(r.addend as u64);
                 let at = place as usize;
                 match r.form {
-                    RelocForm::Abs64 => mem[at..at + 8].copy_from_slice(&value.to_le_bytes()),
-                    RelocForm::Rel32 => {
-                        mem[at..at + 4].copy_from_slice(&(value.wrapping_sub(place) as u32).to_le_bytes())
-                    }
+                    RelocForm::Abs64 => order.write(value, &mut mem[at..at + 8]),
+                    RelocForm::Rel32 => order.write(value.wrapping_sub(place), &mut mem[at..at + 4]),
                 }
             }
         }
@@ -122,6 +137,7 @@ impl<'m> Interpreter<'m> {
         Ok(Interpreter {
             module,
             mem,
+            order,
             symbols,
             funcs_by_addr,
             cfgs: vec![None; module.functions.len()],
@@ -162,15 +178,12 @@ impl<'m> Interpreter<'m> {
 
     fn read(&self, addr: u64, ty: Type) -> Run<u64> {
         let r = self.mem_range(addr, ty.bytes() as u64)?;
-        let mut buf = [0u8; 8];
-        buf[..r.len()].copy_from_slice(&self.mem[r]);
-        Ok(u64::from_le_bytes(buf))
+        Ok(self.order.read(&self.mem[r]))
     }
 
     fn write(&mut self, addr: u64, ty: Type, x: u64) -> Run<()> {
         let r = self.mem_range(addr, ty.bytes() as u64)?;
-        let n = r.len();
-        self.mem[r].copy_from_slice(&x.to_le_bytes()[..n]);
+        self.order.write(x, &mut self.mem[r]);
         Ok(())
     }
 
@@ -395,7 +408,7 @@ impl<'m> Interpreter<'m> {
         // The size is kept before the block, for realloc.
         let end = at + 16 + size;
         self.mem.resize(end as usize, 0);
-        self.mem[at as usize..at as usize + 8].copy_from_slice(&size.to_le_bytes());
+        self.order.write(size, &mut self.mem[at as usize..at as usize + 8]);
         self.heap_top = end;
         at + 16
     }

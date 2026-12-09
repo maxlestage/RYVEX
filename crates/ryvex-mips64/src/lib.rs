@@ -1,0 +1,295 @@
+//! The MIPS64 backend of RYVEX (the instructions of release 2 with the
+//! double-float unit): the n64 calling convention, machine code written
+//! word by word, ELF objects and executables without any other tool.
+//!
+//! Both byte orders of the architecture are targets: `mips64el`
+//! ([`Mips64el`], and every function here that takes no byte order) and
+//! `mips64` ([`Mips64`], the functions that end in `_in`). They share
+//! everything but the order of the bytes of an instruction word and the two
+//! instructions that read or write the ends of a misaligned value, which
+//! trade places. A 32-bit float passed on the stack lies in the first four
+//! bytes of its doubleword in both, an integer fills the doubleword.
+//!
+//! The code uses no global offset table and no `$gp`: it is not
+//! position-independent. The address of a symbol is written in full in the
+//! instructions (`lui`, `daddiu` and shifts, 64 bits) and a call is a `jal`,
+//! which reaches the 256 MiB around it. It still follows what
+//! position-independent code expects of its callers, and says so in its
+//! objects (`EF_MIPS_CPIC` without `EF_MIPS_PIC`): a call through a
+//! register leaves the address of the callee in `$t9`, from which such a
+//! callee computes its `$gp`; for a `jal` to one, the linker goes through a
+//! stub that sets `$t9`; `$gp` is left as it was found, as the n64
+//! convention asks. A function of the backend expects nothing in `$t9` or
+//! `$gp`. Such objects link with position-independent C code into an
+//! executable loaded at a fixed address, not into a shared library or a
+//! position-independent executable.
+//!
+//! Floats follow the encoding of NaN the processors of release 2 have (the
+//! legacy one, where the first bit of the fraction of a quiet NaN is 0),
+//! which is what a file without `EF_MIPS_NAN2008` announces: the code never
+//! depends on it, conversions to integers test for NaN and for the range
+//! themselves.
+
+pub mod inst;
+pub mod lower;
+
+use inst::*;
+use lower::Known;
+use ryvex_codegen::prepare::Prepared;
+use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
+use ryvex_ir::{ByteOrder, Function, Linkage, Module};
+
+/// The backend for little-endian MIPS64.
+pub struct Mips64el;
+
+/// The backend for big-endian MIPS64.
+pub struct Mips64;
+
+/// What the allocator may use: values that live across calls go to s0 to s7
+/// and f24 to f31; t2 and t3, f20 and f21 are kept for values in memory,
+/// at, t8, t9, f22 and f23 for pseudo-instructions, far addresses and calls
+/// through a register.
+struct Regs;
+
+const INT_REGS: [u8; 20] = {
+    let mut r = [0u8; 20];
+    r[0] = T0;
+    r[1] = T1;
+    r[2] = V0;
+    r[3] = V1;
+    let mut i = 4;
+    // a0 to a7, then s0 to s7: the saved ones last.
+    while i < 12 {
+        r[i] = A0 + (i - 4) as u8;
+        i += 1;
+    }
+    while i < 20 {
+        r[i] = S0 + (i - 12) as u8;
+        i += 1;
+    }
+    r
+};
+
+const FLOAT_REGS: [u8; 28] = {
+    let mut r = [0u8; 28];
+    let mut i = 0;
+    // f0 to f19, then f24 to f31: the saved ones last.
+    while i < 20 {
+        r[i] = F0 + i as u8;
+        i += 1;
+    }
+    while i < 28 {
+        r[i] = F24 + (i - 20) as u8;
+        i += 1;
+    }
+    r
+};
+
+impl RegInfo for Regs {
+    type Inst = Inst;
+
+    fn allocatable(&self, class: Class) -> &[u8] {
+        match class {
+            Class::Int => &INT_REGS,
+            Class::Float => &FLOAT_REGS,
+        }
+    }
+
+    fn scratch(&self, class: Class) -> [u8; 2] {
+        match class {
+            Class::Int => [T2, T3],
+            Class::Float => [F0 + 20, F0 + 21],
+        }
+    }
+
+    // A float register is kept in memory whole, whatever its format.
+    fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        let w = if class == Class::Float { Width::D } else { Width::X };
+        Inst::StoreFrame { w, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+
+    fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        let w = if class == Class::Float { Width::D } else { Width::X };
+        Inst::LoadFrame { w, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+}
+
+/// Compiles one function on its own: its calls read the results they name,
+/// taken to be all those of the callee, and nothing is known of the
+/// alignment of the data it reaches.
+pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    compile_function_in(ByteOrder::Little, f)
+}
+
+/// [`compile_function`], for the target of the byte order given.
+pub fn compile_function_in(order: ByteOrder, f: &Function) -> Result<CompiledFunction> {
+    compile(f, &Known::default(), 0, order)
+}
+
+/// Compiles one function of a module, whose other functions it may call.
+pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
+    compile_function_of_in(ByteOrder::Little, module, f)
+}
+
+/// [`compile_function_of`], for the target of the byte order given.
+pub fn compile_function_of_in(order: ByteOrder, module: &Module, f: &Function) -> Result<CompiledFunction> {
+    compile(f, &known(module), 0, order)
+}
+
+fn known(module: &Module) -> Known<'_> {
+    Known {
+        signatures: module.functions.iter().map(|f| (f.name.as_str(), f.extra_rets.as_slice())).collect(),
+        data_align: module.data.iter().map(|d| (d.name.as_str(), d.align)).collect(),
+    }
+}
+
+/// Compiles one function, every jump between blocks in its long form (the
+/// address computed from that of the instruction, an inverted branch over
+/// it for a conditional one) rather than in the short one when
+/// `first_form` is 1: the form of functions beyond 128 KiB. For tests of
+/// the long form on functions of an ordinary size.
+#[doc(hidden)]
+pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
+    compile_function_with_jumps_in(ByteOrder::Little, f, first_form)
+}
+
+/// [`compile_function_with_jumps`], for the target of the byte order given.
+#[doc(hidden)]
+pub fn compile_function_with_jumps_in(order: ByteOrder, f: &Function, first_form: u8) -> Result<CompiledFunction> {
+    compile(f, &Known::default(), first_form, order)
+}
+
+fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Result<CompiledFunction> {
+    if f.uses_swift() {
+        return Err(ryvex_codegen::Error(format!(
+            "@{}: the Swift convention is compiled for x86-64 only, not for MIPS64",
+            f.name
+        )));
+    }
+    let prepared = Prepared::new(f);
+    let mut lowered = lower::lower(&prepared, known);
+    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    // The frame, below fp (the stack pointer at the entry): ra, the caller's
+    // fp, saved registers, slots, spills; the outgoing arguments at the bottom.
+    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    let mut off = -16 - 8 * saved.len() as i32;
+    let mut slot_offsets = vec![];
+    for &(size, align) in &lowered.slots {
+        off -= size as i32;
+        off &= !(slot_align(size, align) as i32 - 1);
+        slot_offsets.push(off);
+    }
+    off &= !7;
+    let spill_base = off;
+    off -= 8 * alloc.spill_slots as i32;
+    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size };
+
+    // Written again with longer jumps while some do not reach.
+    let mut forms = vec![];
+    loop {
+        let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(1));
+        // Prologue.
+        asm.addi(SP, SP, -16);
+        asm.store_w(Width::X, RA, SP, 8);
+        asm.store_w(Width::X, FP, SP, 0);
+        asm.addi(FP, SP, 16);
+        asm.sub_sp(frame.size as i64 - 16);
+        for (i, &r) in frame.saved.iter().enumerate() {
+            let w = if r >= F0 { Width::D } else { Width::X };
+            asm.store_w(w, r, FP, Frame::saved_offset(i));
+        }
+        for (bi, block) in lowered.code.blocks.iter().enumerate() {
+            asm.block_at[bi] = asm.code.len();
+            let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+            for inst in &block.insts {
+                asm.emit(inst, &frame, next);
+            }
+        }
+        match asm.finish() {
+            Ok(()) => {
+                return Ok(CompiledFunction {
+                    name: f.name.clone(),
+                    linkage: f.linkage,
+                    code: asm.code,
+                    relocs: asm.relocs,
+                    align: 4,
+                });
+            }
+            Err(longer) => forms = longer,
+        }
+    }
+}
+
+/// The object of a module for one of the two targets.
+fn object(arch: Arch, module: &Module) -> Result<Object> {
+    let known = known(module);
+    let functions =
+        module.functions.iter().map(|f| compile(f, &known, 0, arch.byte_order())).collect::<Result<Vec<_>>>()?;
+    Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+}
+
+impl Backend for Mips64el {
+    fn arch(&self) -> Arch {
+        Arch::Mips64el
+    }
+
+    fn compile(&self, module: &Module) -> Result<Object> {
+        object(Arch::Mips64el, module)
+    }
+}
+
+impl Backend for Mips64 {
+    fn arch(&self) -> Arch {
+        Arch::Mips64
+    }
+
+    fn compile(&self, module: &Module) -> Result<Object> {
+        object(Arch::Mips64, module)
+    }
+}
+
+/// The name of the entry of an executable, as the linkers of the
+/// architecture look for it.
+pub const START: &str = "__start";
+
+/// The entry of an executable: calls `main(argc, argv)`, then exits with
+/// what it returned.
+pub fn start(main_returns: bool) -> CompiledFunction {
+    start_in(ByteOrder::Little, main_returns)
+}
+
+/// [`start`], for the target of the byte order given.
+pub fn start_in(order: ByteOrder, main_returns: bool) -> CompiledFunction {
+    let mut asm = Asm::new(order, 0, vec![]);
+    asm.load_w(Width::X, A0, SP, 0); // argc
+    asm.addi(A1, SP, 8); // argv
+    // The stack pointer on a multiple of 16.
+    asm.alu_imm(ImmOp::Dsrl, SP, SP, 4);
+    asm.alu_imm(ImmOp::Dsll, SP, SP, 4);
+    asm.mv(FP, ZERO); // no caller frame
+    asm.call("main");
+    asm.mv(A0, if main_returns { V0 } else { ZERO });
+    asm.li(V0, 5205); // exit_group
+    asm.word(SYSCALL);
+    asm.word(BREAK);
+    CompiledFunction { name: START.into(), linkage: Linkage::Export, code: asm.code, relocs: asm.relocs, align: 4 }
+}
+
+/// Compiles a module that defines `main` into a static Linux executable.
+pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
+    compile_executable_in(ByteOrder::Little, module)
+}
+
+/// [`compile_executable`], for the target of the byte order given.
+pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8>> {
+    let mut module = module.clone();
+    ryvex_codegen::runtime::link_into(&mut module)?;
+    let main = module.function("main").ok_or_else(|| ryvex_codegen::Error("no main function".into()))?;
+    let returns = main.ret.is_some();
+    let arch = if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el };
+    let mut obj = object(arch, &module)?;
+    obj.functions.insert(0, start_in(order, returns));
+    ryvex_codegen::elf::link_executable(&[obj], START)
+}

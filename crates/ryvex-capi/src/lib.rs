@@ -118,6 +118,9 @@ pub mod consts {
     pub const RYVEX_ARCH_WASM32: u32 = 3;
     pub const RYVEX_ARCH_LOONGARCH64: u32 = 4;
     pub const RYVEX_ARCH_PPC64LE: u32 = 5;
+    pub const RYVEX_ARCH_MIPS64EL: u32 = 6;
+    pub const RYVEX_ARCH_S390X: u32 = 7;
+    pub const RYVEX_ARCH_MIPS64: u32 = 8;
     // ryvex_opt_level_t
     pub const RYVEX_O0: u32 = 0;
     pub const RYVEX_O1: u32 = 1;

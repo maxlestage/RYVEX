@@ -17,6 +17,12 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
         (Arch::Loongarch64, true) => ryvex_codegen::elf::write_object(&ryvex_la64::La64.compile(m)?),
         (Arch::Ppc64le, false) => ryvex_ppc64::compile_executable(m),
         (Arch::Ppc64le, true) => ryvex_codegen::elf::write_object(&ryvex_ppc64::Ppc64.compile(m)?),
+        (Arch::Mips64el, false) => ryvex_mips64::compile_executable(m),
+        (Arch::Mips64el, true) => ryvex_codegen::elf::write_object(&ryvex_mips64::Mips64el.compile(m)?),
+        (Arch::S390x, false) => ryvex_s390x::compile_executable(m),
+        (Arch::S390x, true) => ryvex_codegen::elf::write_object(&ryvex_s390x::S390x.compile(m)?),
+        (Arch::Mips64, false) => ryvex_mips64::compile_executable_in(ryvex_ir::ByteOrder::Big, m),
+        (Arch::Mips64, true) => ryvex_codegen::elf::write_object(&ryvex_mips64::Mips64.compile(m)?),
         (Arch::Wasm32, _) => ryvex_wasm::compile_module(m),
     }
 }

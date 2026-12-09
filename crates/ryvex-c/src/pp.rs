@@ -124,6 +124,9 @@ fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
         Arch::Riscv64 => "riscv64-linux-gnu",
         Arch::Loongarch64 => "loongarch64-linux-gnu",
         Arch::Ppc64le => "powerpc64le-linux-gnu",
+        Arch::Mips64el => "mips64el-linux-gnuabi64",
+        Arch::Mips64 => "mips64-linux-gnuabi64",
+        Arch::S390x => "s390x-linux-gnu",
         Arch::Wasm32 => "wasm32",
     };
     let mut dirs = vec![PathBuf::from("/usr/local/include")];
@@ -460,6 +463,52 @@ pub fn predefined(target: Target) -> String {
 #define _CALL_ELF 2
 ",
         ),
+        Arch::Mips64el | Arch::Mips64 => {
+            s.push_str(
+                "#define __mips__ 1
+#define __mips 64
+#define __mips64 1
+#define __mips64__ 1
+#define __mips_isa_rev 2
+#define __mips_hard_float 1
+#define __mips_fpr 64
+#define _MIPS_SIM _ABI64
+#define _MIPS_SZLONG 64
+#define _MIPS_SZPTR 64
+",
+            );
+            s.push_str(if arch == Arch::Mips64el {
+                "#define _MIPSEL 1\n#define __MIPSEL__ 1\n"
+            } else {
+                "#define _MIPSEB 1\n#define __MIPSEB__ 1\n"
+            });
+            s.push_str(
+                "#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+",
+            )
+        }
+        Arch::S390x => s.push_str(
+            "#define __s390__ 1
+#define __s390x__ 1
+#define __zarch__ 1
+#define __CHAR_UNSIGNED__ 1
+#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+",
+        ),
+    }
+    if arch.byte_order() == ryvex_ir::ByteOrder::Big {
+        // The common part above is that of the little-endian targets.
+        for name in ["__BYTE_ORDER__", "__FLOAT_WORD_ORDER__"] {
+            s = s.replace(
+                &format!("#define {name} __ORDER_LITTLE_ENDIAN__\n"),
+                &format!("#define {name} __ORDER_BIG_ENDIAN__\n"),
+            );
+        }
+        s.push_str("#define __BIG_ENDIAN__ 1\n");
     }
     s
 }
@@ -1590,6 +1639,28 @@ mod tests {
         assert_eq!(pp("#include <stdbool.h>\nbool b = true;").unwrap(), "_Bool b = 1;");
         assert_eq!(pp("#if __has_include(<stddef.h>) && !__has_include(\"nope.h\")\nok\n#endif").unwrap(), "ok");
         assert_eq!(pp("__STDC_VERSION__ __x86_64__ __LP64__").unwrap(), "201710L 1 1");
+    }
+
+    /// The byte order a program asks for is that of the target.
+    #[test]
+    fn byte_order_of_the_target() {
+        let order = |arch: Arch| {
+            let text = predefined(Target::new(arch, Os::Linux));
+            let of = |name: &str| {
+                let lines: Vec<&str> = text.lines().filter(|l| l.starts_with(&format!("#define {name} "))).collect();
+                assert_eq!(lines.len(), 1, "{name} on {}", arch.name());
+                lines[0].rsplit(' ').next().unwrap().to_string()
+            };
+            assert_eq!(of("__BYTE_ORDER__"), of("__FLOAT_WORD_ORDER__"));
+            (of("__BYTE_ORDER__"), text.contains("#define __BIG_ENDIAN__ 1\n"))
+        };
+        for arch in Arch::ALL {
+            let big = arch.byte_order() == ryvex_ir::ByteOrder::Big;
+            let name = if big { "__ORDER_BIG_ENDIAN__" } else { "__ORDER_LITTLE_ENDIAN__" };
+            assert_eq!(order(arch), (name.to_string(), big), "{}", arch.name());
+        }
+        assert_eq!(order(Arch::S390x).0, "__ORDER_BIG_ENDIAN__");
+        assert_eq!(order(Arch::X86_64).0, "__ORDER_LITTLE_ENDIAN__");
     }
 
     #[test]

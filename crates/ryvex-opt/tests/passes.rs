@@ -990,7 +990,196 @@ b0:
     assert_eq!(count(f, |i| matches!(i, Inst::Load(..))), 1, "{f}");
 }
 
+/// A program that reads parts of what it stored, and what `main` returns
+/// on a little-endian and on a big-endian machine.
+const PARTS: (&str, i64, i64) = (
+    "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 1234605616436508552
+  store v1, v0
+  v2:i32 = iconst 2864434397
+  store v2, v0+8
+  v3:i8 = load v0+1
+  v4:i16 = load v0+6
+  v5:i32 = load v0+4
+  v6:i8 = load v0+8
+  v7:i16 = load v0+10
+  v8:i64 = zext v3
+  v9:i64 = zext v4
+  v10:i64 = zext v5
+  v11:i64 = zext v6
+  v12:i64 = zext v7
+  v13:i64 = iconst 3
+  v14:i64 = mul v8, v13
+  v15:i64 = add v14, v9
+  v16:i64 = mul v15, v13
+  v17:i64 = add v16, v10
+  v18:i64 = mul v17, v13
+  v19:i64 = add v18, v11
+  v20:i64 = mul v19, v13
+  v21:i64 = add v20, v12
+  ret v21
+}",
+    // 0x1122334455667788 and 0xaabbccdd: 0x77, 0x1122, 0x11223344, 0xdd,
+    // 0xaabb; then 0x22, 0x7788, 0x55667788, 0xaa, 0xccdd.
+    ((((0x77 * 3 + 0x1122) * 3 + 0x1122_3344) * 3 + 0xdd) * 3) + 0xaabb,
+    ((((0x22 * 3 + 0x7788) * 3 + 0x5566_7788) * 3 + 0xaa) * 3) + 0xccdd,
+);
+
+/// The parts of a wider value just stored are found by shifts: which ones
+/// depends on the byte order the pass is run for.
+#[test]
+fn gvn_reads_parts_in_the_byte_order_of_the_target() {
+    let (text, little, big) = PARTS;
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, little);
+    assert_eq!(interp::run_in(ByteOrder::Big, &m, "main", &[], FUEL).unwrap().code, big);
+    type Pass = fn(&mut Function) -> bool;
+    let passes: [(Pass, ByteOrder); 3] = [
+        (gvn::run, ByteOrder::Little),
+        (gvn::run_big, ByteOrder::Big),
+        (|f| gvn::run_for(f, ByteOrder::Big), ByteOrder::Big),
+    ];
+    for (pass, order) in passes {
+        let mut o = m.clone();
+        assert!(pass(&mut o.functions[0]));
+        verify::module(&o).unwrap();
+        // No load is left, so the result no longer depends on the memory
+        // of the interpreter: it is that of the order the pass was told.
+        assert_eq!(count(main_of(&o), |i| matches!(i, Inst::Load(..))), 0, "{o}");
+        let want = if order == ByteOrder::Big { big } else { little };
+        for memory in [ByteOrder::Little, ByteOrder::Big] {
+            assert_eq!(interp::run_in(memory, &o, "main", &[], FUEL).unwrap().code, want, "{order:?}\n{o}");
+        }
+    }
+    // The whole optimizer, for each order.
+    for (order, want) in [(ByteOrder::Little, little), (ByteOrder::Big, big)] {
+        for level in [Level::O1, Level::O2] {
+            let mut o = m.clone();
+            optimize_for(&mut o, level, order);
+            assert_eq!(interp::run_in(order, &o, "main", &[], FUEL).unwrap().code, want, "{order:?} {level:?}\n{o}");
+            let mut f = m.functions[0].clone();
+            optimize_function_for(&mut f, level, order);
+            let o = Module { functions: vec![f], data: vec![] };
+            assert_eq!(interp::run_in(order, &o, "main", &[], FUEL).unwrap().code, want, "{order:?} {level:?}\n{o}");
+        }
+    }
+    let mut o = m.clone();
+    optimize(&mut o, Level::O2);
+    assert_eq!(interp::run(&o, "main", &[], FUEL).unwrap().code, little);
+}
+
 // --- constload ---
+
+/// Constants are read from data in the byte order of the target.
+#[test]
+fn constload_reads_in_the_byte_order_of_the_target() {
+    let text =
+        "data @table align 8 = \"\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\\x3f\\xf0\\x00\\x00\\x00\\x00\\x00\\x00\"
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @table
+  v1:i16 = load v0+1
+  v2:i32 = load v0+4
+  v3:i64 = load v0
+  v4:f64 = load v0+8
+  v5:i64 = zext v1
+  v6:i64 = zext v2
+  v7:i64 = add v5, v6
+  v8:i64 = add v7, v3
+  v9:f64 = fconst 1.0
+  v10:i8 = fcmp oeq v4, v9
+  v11:i64 = zext v10
+  v12:i64 = add v8, v11
+  ret v12
+}";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    let little = 0x0302 + 0x0807_0605 + 0x0807_0605_0403_0201;
+    // The eight bytes after the table are 1.0 for a big-endian machine.
+    let big = 0x0203 + 0x0506_0708 + 0x0102_0304_0506_0708 + 1;
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, little);
+    assert_eq!(interp::run_in(ByteOrder::Big, &m, "main", &[], FUEL).unwrap().code, big);
+    for (order, want) in [(ByteOrder::Little, little), (ByteOrder::Big, big)] {
+        let mut o = m.clone();
+        assert!(constload::run_for(&mut o, order));
+        verify::module(&o).unwrap();
+        assert_eq!(count(main_of(&o), |i| matches!(i, Inst::Load(..))), 0, "{o}");
+        for memory in [ByteOrder::Little, ByteOrder::Big] {
+            assert_eq!(interp::run_in(memory, &o, "main", &[], FUEL).unwrap().code, want, "{order:?}\n{o}");
+        }
+        for level in [Level::O1, Level::O2] {
+            let mut o = m.clone();
+            optimize_for(&mut o, level, order);
+            assert_eq!(interp::run_in(order, &o, "main", &[], FUEL).unwrap().code, want, "{order:?} {level:?}\n{o}");
+        }
+    }
+}
+
+/// Copies and fills inlined, slots split and promoted: none of them looks
+/// inside a value, so one result serves both byte orders, and a program
+/// that reads its copies by other widths still does what it did.
+#[test]
+fn copies_and_fills_keep_the_bytes_in_both_orders() {
+    let text = "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:ptr = slot 16, 8
+  v2:i64 = iconst 1234605616436508552
+  store v2, v0
+  v3:i32 = iconst 2864434397
+  store v3, v0+8
+  v4:i16 = iconst 4660
+  store v4, v0+12
+  v5:i8 = iconst 86
+  store v5, v0+14
+  v6:i64 = iconst 15
+  v7:ptr = call @memcpy(v1, v0, v6)
+  v8:i32 = load v1+2
+  v9:i16 = load v1+9
+  v10:i64 = bitcast v1
+  v11:i64 = iconst 5
+  v12:i64 = add v10, v11
+  v13:ptr = bitcast v12
+  v14:i32 = iconst 165
+  v15:i64 = iconst 3
+  v16:ptr = call @memset(v13, v14, v15)
+  v17:i64 = load v1
+  v18:i8 = load v1+14
+  v19:i64 = zext v8
+  v20:i64 = zext v9
+  v21:i64 = zext v18
+  v22:i64 = iconst 7
+  v23:i64 = mul v19, v22
+  v24:i64 = add v23, v20
+  v25:i64 = mul v24, v22
+  v26:i64 = add v25, v17
+  v27:i64 = mul v26, v22
+  v28:i64 = add v27, v21
+  ret v28
+}";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    let little = interp::run(&m, "main", &[], FUEL).unwrap().code;
+    let big = interp::run_in(ByteOrder::Big, &m, "main", &[], FUEL).unwrap().code;
+    assert_ne!(little, big);
+    let passes: [fn(&mut Function) -> bool; 3] = [memops::run, sroa::run, mem2reg::run];
+    let mut o = m.clone();
+    for pass in passes {
+        pass(&mut o.functions[0]);
+        verify::module(&o).unwrap();
+        assert_eq!(interp::run(&o, "main", &[], FUEL).unwrap().code, little, "{o}");
+        assert_eq!(interp::run_in(ByteOrder::Big, &o, "main", &[], FUEL).unwrap().code, big, "{o}");
+    }
+    assert_eq!(count(main_of(&o), |i| matches!(i, Inst::Call(..))), 0, "{o}");
+    for (order, want) in [(ByteOrder::Little, little), (ByteOrder::Big, big)] {
+        let mut o = m.clone();
+        optimize_for(&mut o, Level::O2, order);
+        assert_eq!(interp::run_in(order, &o, "main", &[], FUEL).unwrap().code, want, "{order:?}\n{o}");
+    }
+}
 
 #[test]
 fn constload_reads_read_only_data() {

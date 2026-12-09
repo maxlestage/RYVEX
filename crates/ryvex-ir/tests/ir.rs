@@ -307,3 +307,66 @@ b0:
     let bad = parse::module(&text.replace("fn @make(sret ptr, i64)", "fn @make(sret i64, ptr)")).unwrap();
     assert!(verify::module(&bad).unwrap_err().message.contains("sret"));
 }
+
+/// Memory in either byte order: the parts of a value, and the address a
+/// relocation writes in data.
+#[test]
+fn interpreter_in_both_byte_orders() {
+    let text = "data @seven align 8 = \"\\x07\\x00\\x00\\x00\\x00\\x00\\x00\\x09\"
+data @table align 8 = zeroes 8 { 0: @seven }
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i32 = iconst 305419896
+  store v1, v0
+  v2:i8 = load v0
+  v3:i16 = load v0+2
+  v4:ptr = addr @table
+  v5:ptr = load v4
+  v6:i64 = load v5
+  v7:i64 = zext v2
+  v8:i64 = zext v3
+  v9:i64 = iconst 65536
+  v10:i64 = mul v7, v9
+  v11:i64 = add v10, v8
+  v12:i64 = iconst 255
+  v13:i64 = and v6, v12
+  v14:i64 = iconst 16777216
+  v15:i64 = mul v13, v14
+  v16:i64 = add v11, v15
+  ret v16
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    // 0x12345678: its first byte, then its last two; the low byte of the
+    // 8 bytes of @seven, reached through the address in @table.
+    let little = interp::run(&m, "main", &[], 1000).unwrap();
+    assert_eq!(little.code, 0x0778_1234);
+    assert_eq!(interp::run_in(ByteOrder::Little, &m, "main", &[], 1000).unwrap(), little);
+    let big = interp::run_in(ByteOrder::Big, &m, "main", &[], 1000).unwrap();
+    assert_eq!(big.code, 0x0912_5678);
+    let it = interp::Interpreter::with_byte_order(&m, ByteOrder::Big).unwrap();
+    assert_eq!(it.run("main", &[]).unwrap().code, 0x0912_5678);
+}
+
+#[test]
+fn byte_orders_read_and_write() {
+    let bytes = [0x12, 0x34, 0x56, 0x78, 0x9a];
+    assert_eq!(ByteOrder::Little.read(&bytes), 0x9a_7856_3412);
+    assert_eq!(ByteOrder::Big.read(&bytes), 0x12_3456_789a);
+    assert_eq!(ByteOrder::default(), ByteOrder::Little);
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        for n in 0..=8 {
+            let x = 0x0123_4567_89ab_cdefu64;
+            let mut out = vec![0; n];
+            order.write(x, &mut out);
+            let mask = if n == 8 { u64::MAX } else { (1 << (8 * n)) - 1 };
+            assert_eq!(order.read(&out), x & mask, "{order:?} {n}");
+            // Where each byte of the value went.
+            for i in 0..n as u32 {
+                assert_eq!(out[order.byte_offset(i, n as u32) as usize], (x >> (8 * i)) as u8, "{order:?} {n} {i}");
+            }
+        }
+    }
+}

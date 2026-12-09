@@ -1,10 +1,10 @@
 //! The facade: parse, verify, interpret, compile and JIT a module in one call.
 
-use crate::plugin::{Origin, Pass, Registry, run_checked};
+use crate::plugin::{FnPass, Origin, Pass, Registry, run_checked};
 use crate::{Error, Result};
 use ryvex_codegen::Arch;
-use ryvex_ir::Module;
 use ryvex_ir::interp::Outcome;
+use ryvex_ir::{ByteOrder, Module};
 use ryvex_jit::Jit;
 use ryvex_opt::Level;
 use std::sync::Arc;
@@ -171,14 +171,19 @@ impl Compiler {
         self.arch
     }
 
-    /// Verifies the module, optimizes it, then runs the passes added, each
-    /// one checked by the verifier.
+    /// Verifies the module, optimizes it for the byte order of the target,
+    /// then runs the passes added, each one checked by the verifier.
     pub fn optimize(&self, module: &mut Module) -> Result<()> {
         ryvex_ir::verify::module(module)?;
-        ryvex_opt::optimize(module, self.level);
+        let order = self.arch.byte_order();
+        ryvex_opt::optimize_for(module, self.level, order);
+        // The `gvn` of the registry is the little-endian one.
+        let gvn_big = FnPass::new("gvn", ryvex_opt::gvn::run_big);
         for (pass, origin) in &self.passes {
+            let big = order == ByteOrder::Big && *origin == Origin::Builtin && pass.name() == "gvn";
+            let pass: &dyn Pass = if big { &gvn_big } else { pass.as_ref() };
             for f in &mut module.functions {
-                run_checked(pass.as_ref(), origin, f)?;
+                run_checked(pass, origin, f)?;
             }
         }
         if !self.passes.is_empty() {
@@ -198,6 +203,9 @@ impl Compiler {
             (Arch::Riscv64, Output::Executable) => ryvex_rv64::compile_executable(&m)?,
             (Arch::Loongarch64, Output::Executable) => ryvex_la64::compile_executable(&m)?,
             (Arch::Ppc64le, Output::Executable) => ryvex_ppc64::compile_executable(&m)?,
+            (Arch::Mips64el, Output::Executable) => ryvex_mips64::compile_executable(&m)?,
+            (Arch::S390x, Output::Executable) => ryvex_s390x::compile_executable(&m)?,
+            (Arch::Mips64, Output::Executable) => ryvex_mips64::compile_executable_in(ByteOrder::Big, &m)?,
             (Arch::Wasm32, _) => ryvex_wasm::compile_module(&m)?,
             (arch, Output::Object) => {
                 let backend = crate::backend::for_arch(arch).expect("every native architecture has a backend");

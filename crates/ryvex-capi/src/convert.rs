@@ -82,8 +82,17 @@ pub(crate) const SYSOPS: [SysOp; 6] =
 pub(crate) const LINKAGES: [Linkage; 2] = [Linkage::Export, Linkage::Local];
 
 /// `ryvex_arch_t`.
-pub(crate) const ARCHS: [Arch; 6] =
-    [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Wasm32, Arch::Loongarch64, Arch::Ppc64le];
+pub(crate) const ARCHS: [Arch; 9] = [
+    Arch::X86_64,
+    Arch::Aarch64,
+    Arch::Riscv64,
+    Arch::Wasm32,
+    Arch::Loongarch64,
+    Arch::Ppc64le,
+    Arch::Mips64el,
+    Arch::S390x,
+    Arch::Mips64,
+];
 
 /// `ryvex_opt_level_t`.
 pub(crate) const LEVELS: [Level; 3] = [Level::O0, Level::O1, Level::O2];
