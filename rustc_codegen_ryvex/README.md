@@ -8,6 +8,17 @@ PowerPC 64 (little-endian), on Linux. The standard library stays the one
 rustup ships (compiled by LLVM); both sides call each other through the C and
 Rust calling conventions of the target (System V, AAPCS64, LP64D, ELFv2).
 
+On x86-64, arguments follow System V as LLVM does: structures of up to two
+eightbytes in the registers of their classes (integer, SSE or one of each),
+structures larger than 16 bytes or that do not find registers for all their
+eightbytes copied on the stack at their alignment while the next arguments
+keep taking the registers left, 128-bit integers in two registers or whole
+on the stack at 16 bytes when only one is left, `i8`/`i16` arguments
+extended to 32 bits by the caller, and the address of a result in memory
+given back in `rax`. On every target, the two halves of a pair that holds a
+128-bit integer (`(u8, u128)` in the Rust convention) go as two arguments,
+the 128-bit one where the convention puts such an integer.
+
 It needs the nightly pinned in `rust-toolchain.toml`, with `rustc-dev`; it is
 not a member of the stable workspace.
 
@@ -84,16 +95,19 @@ instructions of POWER10 (`qemu-ppc64le` emulates POWER9 by default).
 
 What differs from x86-64:
 - arguments follow AAPCS64 (structures up to 16 bytes in registers, homogeneous
-  float aggregates, larger ones by reference, the result address in `x8`,
-  128-bit integers in an even pair of registers or 16-byte aligned on the
-  stack), LP64D on RISC-V and LoongArch (floats that overflow into integer
-  registers, narrow integers extended by the caller, variable arguments in
-  integer registers) and ELFv2 on PowerPC (a doubleword of the parameter
-  area for each argument, with its integer register or the next of thirteen
-  float registers; integers extended to the doubleword; variable floats in
-  the integer registers; a structure of several `f32` packed two to a
+  float aggregates, packed on the stack when the float registers run out,
+  larger ones by reference, the result address in `x8`, 128-bit integers in
+  an even pair of registers or 16-byte aligned on the stack), LP64D on
+  RISC-V and LoongArch (floats that overflow into integer registers, narrow
+  integers extended by the caller, variable arguments in integer registers,
+  structures and 128-bit integers split between the last register and the
+  stack) and ELFv2 on PowerPC (a doubleword of the parameter area for each
+  argument, with its integer register or the next of thirteen float
+  registers; integers extended to the doubleword; variable floats in the
+  integer registers; a structure of several `f32` packed two to a
   doubleword, for which the parameters change places so that each integer
-  keeps the register of its doubleword);
+  keeps the register of its doubleword, and whose floats past the float
+  registers go by doublewords in the integer registers or on the stack);
 - atomic operations call the helpers of `ryvex_a64::helpers`,
   `ryvex_rv64::helpers`, `ryvex_la64::helpers` and `ryvex_ppc64::helpers`
   (`ldaxr`/`stlxr` loops; `amoswap`, `amoadd` and `lr`/`sc` loops; `ll`/`sc`
@@ -137,8 +151,15 @@ LLVM at O0 and O2 on the four.
 `tests/abi.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks the
 calling conventions across crates: it builds a library and a program that
 calls it, each with LLVM and with RYVEX, and the four combinations must print
-the same lines. On x86-64 it leaves out structures passed on the stack and
-128-bit integers that do not find two registers (see below).
+the same 1,580 lines, so that RYVEX calls LLVM and LLVM calls RYVEX (directly
+and through function pointers the other crate passes). Beyond a few
+functions written by hand, a matrix gives 55 types (structures of 1 to 48
+bytes of integers, of `f32`, of `f64` and of both, aligned to 16 bytes or
+not, `i128`, `u128` and tuples holding them) the same functions in the C and
+the Rust conventions: the value after 0 to 8 integers, after 7 floats, after
+every argument register is taken, among scalars of both classes, as a
+result, and a function that calls back the same ones compiled by the other
+backend. The four combinations pass at O0 and O2 on the five targets.
 
 ## Benchmarks
 
@@ -185,16 +206,13 @@ LoongArch 64 and little-endian PowerPC 64 on Linux.
 
 A warning is emitted and the construct traps if it is reached: inline and
 global assembly, unsized arguments, `f16`/`f128`, SIMD vectors across
-`extern "C"` calls, definitions of variadic functions. On x86-64, C
-structures passed by value on the stack; on AArch64, a structure of several
-`f32` that falls on the stack (after eight float arguments); on PowerPC, a
-structure of several `f32` that does not find float registers (after
-thirteen float arguments), and a float after it that finds none.
+`extern "C"` calls, definitions of variadic functions. On PowerPC, a
+structure of several `f32` as a variable argument, and, after a structure of
+several `f32` with floats in the float registers, an argument whose floats
+are partly in the last float registers and partly not.
 
-Without a warning: on x86-64, a 128-bit integer argument that does not find
-two free registers is split between the last register and the stack, where
-the System V ABI puts it whole on the stack; on the other architectures,
-thread-locals use the local-exec model, so shared libraries with thread-locals
-are out, and the targets other than the four static musl ones are not tested.
+Without a warning: on the architectures other than x86-64, thread-locals use
+the local-exec model, so shared libraries with thread-locals are out, and the
+targets other than the four static musl ones are not tested.
 A PowerPC program must be linked with `--no-power10-stubs` to run on
 processors before POWER10.

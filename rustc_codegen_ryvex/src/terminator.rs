@@ -10,7 +10,7 @@ use rustc_span::Spanned;
 use rustc_span::{DUMMY_SP, Span};
 use ryvex_ir::{Inst, Term, Type, Value};
 
-use crate::abi::{ArgPass, Conv, Signature, passed_type, scratch_size};
+use crate::abi::{ArgPass, Conv, Signature, Slot, passed_type, scratch_size, slots};
 use crate::function::FnCx;
 use crate::operand::{OpRef, OpVal};
 use crate::place::PlaceRef;
@@ -153,6 +153,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 }
                 self.term(Term::Ret(Some(vals[0])));
             }
+            ArgPass::Indirect if self.sig.returns_pointer => self.term(Term::Ret(Some(place.ptr))),
             _ => self.term(Term::Ret(None)),
         }
     }
@@ -358,11 +359,6 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         match pass {
             ArgPass::Ignore | ArgPass::Unsupported(_) => {}
             ArgPass::Parts { parts, cast, pad, conv } => {
-                // Registers the convention leaves unused.
-                for &t in pad {
-                    let v = self.undef(t);
-                    out.push(v);
-                }
                 let vals: Vec<Value> = match (op.val, parts.len()) {
                     (OpVal::Imm(v), 1) if !cast => vec![self.convert_scalar(v, parts[0].0)],
                     (OpVal::Pair(a, b), 2) if !cast => {
@@ -376,8 +372,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                         parts.iter().map(|&(t, off)| self.load(t, tmp, off as i64)).collect()
                     }
                 };
-                for v in vals {
-                    let v = self.passed_value(v, *conv);
+                for slot in slots(parts, pad) {
+                    let v = match slot {
+                        Slot::Part(i) => self.passed_value(vals[i], *conv),
+                        // Registers or stack the convention leaves unused.
+                        Slot::Pad(j) => self.undef(pad[j].1),
+                    };
                     out.push(v);
                 }
             }

@@ -13,7 +13,7 @@ use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt};
 use rustc_target::callconv::FnAbi;
 use ryvex_ir::{BinOp, Block, Builder, CastOp, Function, Inst, Linkage, Term, Type, Value};
 
-use crate::abi::{ArgPass, Signature, scratch_size};
+use crate::abi::{ArgPass, Signature, Slot, scratch_size, slots};
 use crate::context::ModuleCx;
 use crate::place::PlaceRef;
 
@@ -414,12 +414,14 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     fn store_param(&mut self, pass: &ArgPass, params: &[Value], next: &mut usize, place: PlaceRef<'tcx>) {
         match pass {
             ArgPass::Parts { parts, cast, pad, conv } => {
-                *next += pad.len();
                 let mut vals = vec![];
-                for &(t, _) in parts {
-                    // An integer that came extended to the whole register.
-                    let v = if conv.widens() { self.int_resize(params[*next], t, false) } else { params[*next] };
-                    vals.push(v);
+                for slot in slots(parts, pad) {
+                    if let Slot::Part(i) = slot {
+                        // An integer that came extended to the whole register.
+                        let t = parts[i].0;
+                        let v = if conv.widens() { self.int_resize(params[*next], t, false) } else { params[*next] };
+                        vals.push(v);
+                    }
                     *next += 1;
                 }
                 if *cast && place.layout.size.bytes() < scratch_size(0, parts) {

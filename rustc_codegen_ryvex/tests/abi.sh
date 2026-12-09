@@ -1,10 +1,11 @@
 #!/bin/sh
 # Checks the calling conventions across the two backends: the library crate
 # tests/abi/abi_lib.rs (functions with the C and the Rust conventions that
-# take and return structures, floats, 128-bit integers, more arguments than
-# registers) and the program tests/abi/abi_main.rs that calls it are each
-# built with LLVM and with RYVEX, in the four combinations; the four programs
-# must print the same.
+# take and return structures of many sizes, alignments and classes, floats,
+# 128-bit integers, in every register position and on the stack, and that
+# call back functions of the program) and the program tests/abi/abi_main.rs
+# that calls it are each built with LLVM and with RYVEX, in the four
+# combinations; the four programs must print the same.
 #
 # Usage: tests/abi.sh
 # RYVEX_BACKEND, RYVEX_OPT_LEVEL and RYVEX_TARGET as for tests/run.sh.
