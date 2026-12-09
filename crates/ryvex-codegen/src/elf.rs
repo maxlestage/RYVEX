@@ -33,8 +33,8 @@ fn machine(arch: Arch) -> Result<(u16, u32)> {
         Arch::Riscv64 => Ok((243, 0x4)),
         // The LP64D ABI, objects of version 1 (relocations without a stack machine).
         Arch::Loongarch64 => Ok((258, 0x43)),
-        // The ELFv2 ABI.
-        Arch::Ppc64le => Ok((21, 2)),
+        // The ELFv2 ABI, in both byte orders.
+        Arch::Ppc64le | Arch::Ppc64 => Ok((21, 2)),
         // EM_MIPS: MIPS64 release 2 (which the n64 ABI goes with, for a
         // file of class 64), code that follows the conventions of
         // position-independent code without being so (EF_MIPS_CPIC), the
@@ -42,6 +42,8 @@ fn machine(arch: Arch) -> Result<(u16, u32)> {
         Arch::Mips64el | Arch::Mips64 => Ok((8, 0x8000_0004)),
         // EM_S390.
         Arch::S390x => Ok((22, 0)),
+        // EM_SPARCV9.
+        Arch::Sparc64 => Ok((43, 0)),
         Arch::Wasm32 => Err(Error("WebAssembly has no ELF files".into())),
     }
 }
@@ -288,13 +290,13 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Loongarch64, RelocKind::LaB26) => 66,
         (Arch::Loongarch64, RelocKind::LaPcalaHi20) => 71,
         (Arch::Loongarch64, RelocKind::LaPcalaLo12) => 72,
-        (Arch::Ppc64le, RelocKind::Abs64) => 38,
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::Abs64) => 38,
         // R_PPC64_REL32, in data.
-        (Arch::Ppc64le, RelocKind::PcRel32) => 26,
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::PcRel32) => 26,
         // R_PPC64_REL24_NOTOC, R_PPC64_REL16_HA, R_PPC64_REL16_LO.
-        (Arch::Ppc64le, RelocKind::PpcRel24) => 116,
-        (Arch::Ppc64le, RelocKind::PpcRel16Ha) => 252,
-        (Arch::Ppc64le, RelocKind::PpcRel16Lo) => 250,
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcRel24) => 116,
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcRel16Ha) => 252,
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcRel16Lo) => 250,
         // R_RISCV_TPREL_HI20, R_RISCV_TPREL_LO12_I.
         (Arch::Riscv64, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv64, RelocKind::RvTprelLo12I) => 30,
@@ -312,6 +314,14 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::S390x, RelocKind::PcRel32) => 5,
         (Arch::S390x, RelocKind::S390Pc32Dbl) => 19,
         (Arch::S390x, RelocKind::S390Plt32Dbl) => 20,
+        // R_SPARC_64, R_SPARC_DISP32, R_SPARC_WDISP30, R_SPARC_H44,
+        // R_SPARC_M44, R_SPARC_L44.
+        (Arch::Sparc64, RelocKind::Abs64) => 32,
+        (Arch::Sparc64, RelocKind::PcRel32) => 6,
+        (Arch::Sparc64, RelocKind::SparcCall30) => 7,
+        (Arch::Sparc64, RelocKind::SparcH44) => 50,
+        (Arch::Sparc64, RelocKind::SparcM44) => 51,
+        (Arch::Sparc64, RelocKind::SparcL44) => 52,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -534,7 +544,11 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     // linker: what the unwinding tables hold.
     let rela_as = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64, exact: bool| {
         let sym = *index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
-        let ty = reloc_type(arch, kind, is_function(symbol) && !exact)?;
+        let mut ty = reloc_type(arch, kind, is_function(symbol) && !exact)?;
+        if arch == Arch::Sparc64 && kind == RelocKind::Abs64 && !offset.is_multiple_of(8) {
+            // R_SPARC_UA64: the address is not on a multiple of 8 bytes.
+            ty = 54;
+        }
         relocs.extend_from_slice(&enc.u64(offset));
         if arch == Arch::Mips64el {
             // The 64-bit MIPS record: the symbol on 32 bits, then a special
@@ -560,9 +574,14 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
                 rela(&mut rela_text, at, r.kind, &pcrel_labels[&(i, r.addend as u32)], 0)?;
                 continue;
             }
+            // The 16 bits of a PowerPC instruction a linker fills are the
+            // last two bytes of its word in a big-endian file: the record
+            // names them, and the address they are relative to moves with it.
+            let low_half = arch == Arch::Ppc64 && matches!(r.kind, RelocKind::PpcRel16Ha | RelocKind::PpcRel16Lo);
+            let (at, addend) = if low_half { (at + 2, r.addend + 2) } else { (at, r.addend) };
             // No R_RISCV_RELAX: the branches inside a function are resolved
             // without relocations, so the linker must not move code.
-            rela(&mut rela_text, at, r.kind, &r.symbol, r.addend)?;
+            rela(&mut rela_text, at, r.kind, &r.symbol, addend)?;
         }
     }
     let mut rela_ro = vec![];
@@ -747,6 +766,16 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             range(rel % 2 == 0 && i32::try_from(rel >> 1).is_ok())?;
             buf[at..at + 4].copy_from_slice(&enc.u32((rel >> 1) as u32))
         }
+        RelocKind::SparcCall30 => {
+            range(rel % 4 == 0 && i32::try_from(rel >> 2).is_ok())?;
+            word(buf, &|w| (w & 0xc000_0000) | ((rel >> 2) as u32 & 0x3fff_ffff))
+        }
+        RelocKind::SparcH44 => {
+            range(target >> 44 == 0)?;
+            word(buf, &|w| (w & 0xffc0_0000) | (target >> 22) as u32)
+        }
+        RelocKind::SparcM44 => word(buf, &|w| (w & 0xffff_fc00) | ((target >> 12) as u32 & 0x3ff)),
+        RelocKind::SparcL44 => word(buf, &|w| (w & 0xffff_e000) | (target as u32 & 0xfff)),
     }
     Ok(())
 }
@@ -762,7 +791,10 @@ fn segment_align(arch: Arch) -> u64 {
         // MIPS kernels are built for pages of 4, 16 or 64 KiB (16 KiB on
         // Loongson machines), and the linkers of the architecture align for
         // 64 KiB.
-        Arch::Aarch64 | Arch::Loongarch64 | Arch::Ppc64le | Arch::Mips64el | Arch::Mips64 => 0x1_0000,
+        Arch::Aarch64 | Arch::Loongarch64 | Arch::Ppc64le | Arch::Ppc64 | Arch::Mips64el | Arch::Mips64 => 0x1_0000,
+        // The pages of SPARC kernels are of 8 KiB; the linkers of the
+        // architecture align for 1 MiB.
+        Arch::Sparc64 => 0x10_0000,
         // x86-64 and RISC-V; s390x, whose kernels only have pages of 4 KiB
         // (the page of its ABI).
         _ => 4096,

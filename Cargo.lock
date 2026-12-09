@@ -53,6 +53,7 @@ dependencies = [
  "ryvex-rv64",
  "ryvex-s390x",
  "ryvex-sdk",
+ "ryvex-sparc64",
  "ryvex-wasm",
  "ryvex-wasm-import",
  "ryvex-x64",
@@ -185,8 +186,18 @@ dependencies = [
  "ryvex-ppc64",
  "ryvex-rv64",
  "ryvex-s390x",
+ "ryvex-sparc64",
  "ryvex-wasm",
  "ryvex-x64",
+]
+
+[[package]]
+name = "ryvex-sparc64"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+ "ryvex-opt",
 ]
 
 [[package]]
@@ -210,6 +221,7 @@ dependencies = [
  "ryvex-ppc64",
  "ryvex-rv64",
  "ryvex-s390x",
+ "ryvex-sparc64",
  "ryvex-wasm",
  "ryvex-x64",
 ]

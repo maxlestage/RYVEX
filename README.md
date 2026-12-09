@@ -25,9 +25,10 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-a64` | AArch64 backend (AAPCS64) |
 | `ryvex-rv64` | RISC-V 64 backend (LP64D) |
 | `ryvex-la64` | LoongArch64 backend (LP64D) |
-| `ryvex-ppc64` | PowerPC64 little-endian backend (ELFv2, POWER8 instructions, no TOC) |
+| `ryvex-ppc64` | PowerPC64 backend (ELFv2, POWER8 instructions, no TOC), for both byte orders: `ppc64le` and the big-endian `ppc64` |
 | `ryvex-mips64` | MIPS64 backend (n64, release 2), for both byte orders: `mips64el` and the big-endian `mips64` |
 | `ryvex-s390x` | s390x backend (z/Architecture, z196 instructions; big-endian) |
+| `ryvex-sparc64` | SPARC64 backend (SPARC V9, register windows; big-endian) |
 | `ryvex-wasm` | WebAssembly backend (wasm32, multi-value) |
 | `ryvex-jit` | compiles in memory and runs at once |
 | `ryvex-sdk` | the stable entry point to all of the above, and plugins of optimization passes loaded at run time |
@@ -51,7 +52,7 @@ cargo run -p ryvex-cli -- build    # any Cargo project, in a target destroyed at
 ```
 
 Every backend is tested against the interpreter: x86-64 natively, AArch64, RISC-V,
-LoongArch64, PowerPC64, MIPS64 and s390x under QEMU, WebAssembly in Node. Every build of `ryvex` runs in a target directory that
+LoongArch64, PowerPC64 (both byte orders), MIPS64, s390x and SPARC64 under QEMU, WebAssembly in Node. Every build of `ryvex` runs in a target directory that
 destroys itself at the end, and Cargo's downloads are removed afterwards.
 
 | Phase | State |

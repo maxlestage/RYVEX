@@ -236,7 +236,10 @@ pub fn module(m: &llvm::Module, target: Arch) -> Result<Module, Error> {
     if target == Arch::Wasm32 {
         return Err(Error::new(0, "importing LLVM IR for wasm32 is not supported (its pointers have 32 bits)"));
     }
-    if matches!(target, Arch::Loongarch64 | Arch::Ppc64le | Arch::Mips64el | Arch::S390x | Arch::Mips64) {
+    if matches!(
+        target,
+        Arch::Loongarch64 | Arch::Ppc64le | Arch::Mips64el | Arch::S390x | Arch::Mips64 | Arch::Ppc64 | Arch::Sparc64
+    ) {
         let name = target.name();
         return Err(Error::new(
             0,

@@ -1,5 +1,5 @@
-//! PowerPC64 machine instructions (little-endian, the instructions of
-//! POWER8), and their encoding.
+//! PowerPC64 machine instructions (the instructions of POWER8), and their
+//! encoding.
 //!
 //! Registers are numbered 0 to 31 for `r0` to `r31` and 32 to 63 for `f0` to
 //! `f31`. `r0` and `f0` are never given by the allocator: pseudo-instructions
@@ -16,9 +16,15 @@
 //! reloads and spills the allocator may put between them do not write it.
 //! The link register is saved at the entry of every function, and free
 //! inside: the address of a symbol and far jumps are computed from it.
+//!
+//! The byte order of the target changes the order of the bytes of an
+//! instruction word ([`Asm::new`] takes the order) and where an `f32` lies
+//! in the doubleword of a parameter on the stack: in its four bytes of low
+//! weight, the first ones little-endian and the last ones big-endian.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::{CodeReloc, RelocKind};
+use ryvex_ir::ByteOrder;
 
 /// The integer temporary of pseudo-instructions, outside allocation.
 pub const R0: u8 = 0;
@@ -812,6 +818,7 @@ pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
+    order: ByteOrder,
     fixups: Vec<Fixup>,
     /// The form of each jump between blocks, in the order they are written.
     forms: Vec<u8>,
@@ -821,26 +828,43 @@ pub struct Asm {
 }
 
 impl Asm {
-    pub fn new(blocks: usize, forms: Vec<u8>) -> Asm {
-        Asm::with_first_form(blocks, forms, 0)
+    pub fn new(order: ByteOrder, blocks: usize, forms: Vec<u8>) -> Asm {
+        Asm::with_first_form(order, blocks, forms, 0)
     }
 
     /// As [`Asm::new`], every jump between blocks starting in the form
     /// `first_form` (0, 1 or 2) rather than in the shortest.
-    pub fn with_first_form(blocks: usize, forms: Vec<u8>, first_form: u8) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], forms, first_form, site: 0 }
+    pub fn with_first_form(order: ByteOrder, blocks: usize, forms: Vec<u8>, first_form: u8) -> Asm {
+        Asm {
+            code: vec![],
+            relocs: vec![],
+            block_at: vec![0; blocks],
+            order,
+            fixups: vec![],
+            forms,
+            first_form,
+            site: 0,
+        }
     }
 
     pub fn word(&mut self, w: u32) {
-        self.code.extend_from_slice(&w.to_le_bytes())
+        let mut bytes = [0; 4];
+        self.order.write(w as u64, &mut bytes);
+        self.code.extend_from_slice(&bytes)
     }
 
     fn patch(&mut self, at: usize, w: u32) {
-        self.code[at..at + 4].copy_from_slice(&w.to_le_bytes())
+        self.order.write(w as u64, &mut self.code[at..at + 4])
     }
 
     fn word_at(&self, at: usize) -> u32 {
-        u32::from_le_bytes(self.code[at..at + 4].try_into().expect("4 bytes"))
+        self.order.read(&self.code[at..at + 4]) as u32
+    }
+
+    /// Where a value of the width `w` lies in the doubleword of a parameter
+    /// at `off`: an `f32` in the four bytes of low weight.
+    fn in_doubleword(&self, w: Width, off: i32) -> i32 {
+        if w == Width::S && self.order == ByteOrder::Big { off + 4 } else { off }
     }
 
     /// `rd = rs + imm`, 16 signed bits.
@@ -1132,9 +1156,18 @@ impl Asm {
             Inst::Load { op, dst, base, off } => self.mem(*op, r(dst), r(base), *off),
             Inst::Store { op, src, base, off } => self.mem(*op, r(src), r(base), *off),
             Inst::Slot { dst, slot, size } => self.slot(r(dst), frame.offset(FrameRef::Slot(*slot)), *size),
-            Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), FP, frame.offset(*at)),
+            Inst::LoadFrame { w, dst, at } => {
+                let off = match at {
+                    FrameRef::InArg(_) => self.in_doubleword(*w, frame.offset(*at)),
+                    _ => frame.offset(*at),
+                };
+                self.load_w(*w, r(dst), FP, off)
+            }
             Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), FP, frame.offset(*at)),
-            Inst::StoreArg { w, src, at } => self.store_w(*w, r(src), SP, arg_offset(*at)),
+            Inst::StoreArg { w, src, at } => {
+                let off = self.in_doubleword(*w, arg_offset(*at));
+                self.store_w(*w, r(src), SP, off)
+            }
             Inst::LeaSym { dst, sym } => {
                 let d = r(dst);
                 self.word(BCL_NEXT);
@@ -1416,7 +1449,7 @@ mod tests {
     use super::*;
 
     fn one(f: impl Fn(&mut Asm)) -> u32 {
-        let mut asm = Asm::new(0, vec![]);
+        let mut asm = Asm::new(ByteOrder::Little, 0, vec![]);
         f(&mut asm);
         assert_eq!(asm.code.len(), 4);
         asm.word_at(0)
@@ -1617,7 +1650,7 @@ mod tests {
         }
         for x in values {
             for rd in [R0, R3] {
-                let mut asm = Asm::new(0, vec![]);
+                let mut asm = Asm::new(ByteOrder::Little, 0, vec![]);
                 asm.li(rd, x);
                 assert!(asm.code.len() <= 20, "{x:#x}");
                 assert_eq!(run(&asm.code), x, "{x:#x}");

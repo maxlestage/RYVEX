@@ -33,10 +33,14 @@ pub enum Arch {
     S390x,
     /// MIPS64 release 2, big-endian, with the n64 conventions.
     Mips64,
+    /// PowerPC64, big-endian, with the ELFv2 conventions.
+    Ppc64,
+    /// SPARC V9, big-endian, with the conventions of its 64-bit ABI.
+    Sparc64,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 9] = [
+    pub const ALL: [Arch; 11] = [
         Arch::X86_64,
         Arch::Aarch64,
         Arch::Riscv64,
@@ -46,6 +50,8 @@ impl Arch {
         Arch::Mips64el,
         Arch::S390x,
         Arch::Mips64,
+        Arch::Ppc64,
+        Arch::Sparc64,
     ];
 
     pub fn name(self) -> &'static str {
@@ -59,6 +65,8 @@ impl Arch {
             Arch::Mips64el => "mips64el",
             Arch::S390x => "s390x",
             Arch::Mips64 => "mips64",
+            Arch::Ppc64 => "ppc64",
+            Arch::Sparc64 => "sparc64",
         }
     }
 
@@ -73,6 +81,8 @@ impl Arch {
             "mips64el" | "mips64le" => Some(Arch::Mips64el),
             "s390x" | "systemz" => Some(Arch::S390x),
             "mips64" | "mips64eb" => Some(Arch::Mips64),
+            "ppc64" | "powerpc64" => Some(Arch::Ppc64),
+            "sparc64" | "sparcv9" => Some(Arch::Sparc64),
             _ => None,
         }
     }
@@ -91,7 +101,7 @@ impl Arch {
     /// and of the fields of its object files.
     pub fn byte_order(self) -> ByteOrder {
         match self {
-            Arch::S390x | Arch::Mips64 => ByteOrder::Big,
+            Arch::S390x | Arch::Mips64 | Arch::Ppc64 | Arch::Sparc64 => ByteOrder::Big,
             _ => ByteOrder::Little,
         }
     }
@@ -262,6 +272,15 @@ pub enum RelocKind {
     /// z/Architecture `brasl`: as `S390Pc32Dbl`; the symbol is a function,
     /// which a system linker may reach through a PLT entry.
     S390Plt32Dbl,
+    /// SPARC `call`: 30 bits of words, relative.
+    SparcCall30,
+    /// SPARC `sethi`: bits 22 to 43 of an absolute address, which is below
+    /// 16 TiB.
+    SparcH44,
+    /// SPARC `or` after that `sethi`: bits 12 to 21.
+    SparcM44,
+    /// SPARC `or` after a shift by 12: the low 12 bits.
+    SparcL44,
 }
 
 /// A place in code or data that receives the address of a symbol.

@@ -8,8 +8,8 @@
 //!   ([`ir::verify`]) and the reference interpreter ([`ir::interp`]);
 //! - [`opt`]: the optimizer, its levels and its passes;
 //! - [`codegen`]: what the backends share (the architectures, objects, ELF);
-//! - [`backend`]: the x86-64, AArch64, RISC-V, LoongArch, PowerPC, MIPS, s390x
-//!   and WebAssembly backends;
+//! - [`backend`]: the x86-64, AArch64, RISC-V, LoongArch, PowerPC, MIPS, s390x,
+//!   SPARC and WebAssembly backends;
 //! - [`jit`](mod@jit): compiling a module into the memory of the running process;
 //! - [`plugin`]: passes of your own, in the program or in a plugin library
 //!   loaded at run time.
@@ -114,10 +114,13 @@ pub mod backend {
         pub use ryvex_la64::{La64, compile_executable, compile_function};
     }
 
-    /// PowerPC64, little-endian (POWER8 and later): ELFv2 calls, Linux
-    /// executables.
+    /// PowerPC64 (POWER8 and later), little-endian and big-endian: ELFv2
+    /// calls, Linux executables. The functions without a byte order are
+    /// those of the little-endian target.
     pub mod ppc64 {
-        pub use ryvex_ppc64::{Ppc64, compile_executable, compile_function};
+        pub use ryvex_ppc64::{
+            Ppc64, Ppc64be, compile_executable, compile_executable_in, compile_function, compile_function_in,
+        };
     }
 
     /// MIPS64 (release 2), little-endian and big-endian: n64 calls, Linux
@@ -133,6 +136,12 @@ pub mod backend {
     /// executables.
     pub mod s390x {
         pub use ryvex_s390x::{S390x, compile_executable, compile_function};
+    }
+
+    /// SPARC64 (SPARC V9, big-endian): the calls of its ELF ABI, Linux
+    /// executables.
+    pub mod sparc64 {
+        pub use ryvex_sparc64::{Sparc64, compile_executable, compile_function};
     }
 
     /// WebAssembly: `.wasm` modules.
@@ -153,6 +162,8 @@ pub mod backend {
             Arch::Mips64el => Some(&ryvex_mips64::Mips64el),
             Arch::S390x => Some(&ryvex_s390x::S390x),
             Arch::Mips64 => Some(&ryvex_mips64::Mips64),
+            Arch::Ppc64 => Some(&ryvex_ppc64::Ppc64be),
+            Arch::Sparc64 => Some(&ryvex_sparc64::Sparc64),
             Arch::Wasm32 => None,
         }
     }

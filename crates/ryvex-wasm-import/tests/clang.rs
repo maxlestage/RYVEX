@@ -2,9 +2,10 @@
 //! freestanding, with hand-written WASI imports), then to native code by
 //! RYVEX. They must print and return what the same C compiled natively by
 //! clang gives, and what Node.js gives on the `.wasm`. The imported modules
-//! also run on AArch64, RISC-V 64 and MIPS64 (both byte orders) and on s390x
-//! under qemu, when present; for the big-endian ones the module is imported
-//! again, its accesses to the memory reversing the bytes.
+//! also run on AArch64, RISC-V 64 and MIPS64 (both byte orders) and on s390x,
+//! big-endian PowerPC64 and SPARC64 under qemu, when present; for the
+//! big-endian ones the module is imported again, its accesses to the memory
+//! reversing the bytes.
 //!
 //! Skipped, with a message, when clang cannot target wasm32 (no `wasm-ld`).
 

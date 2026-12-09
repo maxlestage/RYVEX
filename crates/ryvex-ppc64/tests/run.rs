@@ -1,13 +1,54 @@
-//! Compiles programs of the IR to executables, as they are and optimized,
-//! runs them under `qemu-ppc64le`, and compares with the interpreter.
+//! Compiles programs of the IR to executables for both byte orders of the
+//! architecture, as they are and optimized, runs them under `qemu-ppc64le`
+//! and `qemu-ppc64`, and compares with the interpreter of each order.
 
-use ryvex_ir::{Module, interp, parse, verify};
+use ryvex_codegen::Arch;
+use ryvex_ir::{ByteOrder, Module, interp, parse, verify};
 use ryvex_opt::Level;
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
-const QEMU: &str = "qemu-ppc64le";
+/// One of the two targets of the backend.
+#[derive(Clone, Copy)]
+struct Target {
+    arch: Arch,
+    qemu: &'static str,
+    /// As a C compiler names it.
+    triple: &'static str,
+}
+
+const TARGETS: [Target; 2] = [
+    Target { arch: Arch::Ppc64le, qemu: "qemu-ppc64le", triple: "powerpc64le-linux-gnu" },
+    Target { arch: Arch::Ppc64, qemu: "qemu-ppc64", triple: "powerpc64-linux-gnu" },
+];
+
+impl Target {
+    fn name(self) -> &'static str {
+        self.arch.name()
+    }
+
+    fn order(self) -> ByteOrder {
+        self.arch.byte_order()
+    }
+
+    fn big(self) -> bool {
+        self.order() == ByteOrder::Big
+    }
+
+    /// The object of a module.
+    fn object(self, m: &Module) -> ryvex_codegen::Object {
+        use ryvex_codegen::Backend;
+        let obj = if self.big() { ryvex_ppc64::Ppc64be.compile(m) } else { ryvex_ppc64::Ppc64.compile(m) };
+        obj.unwrap_or_else(|e| panic!("{}: {e}", self.name()))
+    }
+
+    /// What the interpreter of the byte order makes of a program.
+    fn interpret(self, name: &str, m: &Module) -> interp::Outcome {
+        interp::run_in(self.order(), m, "main", &[], 50_000_000)
+            .unwrap_or_else(|e| panic!("{name} on {}: {e}", self.name()))
+    }
+}
 
 struct TempDir(PathBuf);
 
@@ -25,17 +66,17 @@ impl Drop for TempDir {
     }
 }
 
-fn have_qemu() -> bool {
-    let ok = Command::new(QEMU).arg("-version").output().is_ok_and(|o| o.status.success());
+fn have_qemu(t: Target) -> bool {
+    let ok = Command::new(t.qemu).arg("-version").output().is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("no {QEMU}: skipped");
+        eprintln!("no {}: skipped", t.qemu);
     }
     ok
 }
 
 /// Writes an executable in a directory of its own and runs it under qemu.
-fn run_exe(name: &str, exe: &[u8]) -> std::process::Output {
-    let dir = TempDir::new(name);
+fn run_exe(t: Target, name: &str, exe: &[u8]) -> std::process::Output {
+    let dir = TempDir::new(&format!("{name}-{}", t.name()));
     let path = dir.0.join(name);
     std::fs::write(&path, exe).unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -44,7 +85,7 @@ fn run_exe(name: &str, exe: &[u8]) -> std::process::Output {
     // running it then fails with ETXTBSY for a moment.
     let mut tries = 0;
     loop {
-        match Command::new(QEMU).arg(&path).output() {
+        match Command::new(t.qemu).arg(&path).output() {
             Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -55,36 +96,44 @@ fn run_exe(name: &str, exe: &[u8]) -> std::process::Output {
 }
 
 /// Compiles a module as `compile` says and compares its run with `want`.
-fn check_exe(name: &str, m: &Module, want: &interp::Outcome, compile: impl Fn(&Module) -> Vec<u8>) {
+fn check_exe(t: Target, name: &str, m: &Module, want: &interp::Outcome, compile: impl Fn(&Module) -> Vec<u8>) {
     let exe = compile(m);
-    if !have_qemu() {
+    if !have_qemu(t) {
         return;
     }
-    let out = run_exe(name, &exe);
-    assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout), "{name}: stdout");
-    assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{name}: exit status ({:?})", out.status);
+    let on = t.name();
+    let out = run_exe(t, name, &exe);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout), "{name} on {on}: stdout");
+    assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{name} on {on}: exit status ({:?})", out.status);
 }
 
-fn compile(name: &str, m: &Module) -> Vec<u8> {
-    ryvex_ppc64::compile_executable(m).unwrap_or_else(|e| panic!("{name}: {e}"))
+fn compile(t: Target, name: &str, m: &Module) -> Vec<u8> {
+    ryvex_ppc64::compile_executable_in(t.order(), m).unwrap_or_else(|e| panic!("{name} on {}: {e}", t.name()))
 }
 
-/// Runs a program as it is written.
-fn check_plain(name: &str, text: &str) -> (Module, interp::Outcome) {
+/// Runs a program as it is written on both targets; what the interpreter
+/// of each makes of it.
+fn check_plain(name: &str, text: &str) -> (Module, [interp::Outcome; 2]) {
     let m = parse::module(text).unwrap_or_else(|e| panic!("{name}: {e}"));
     verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let want = interp::run(&m, "main", &[], 50_000_000).unwrap_or_else(|e| panic!("{name}: {e}"));
-    check_exe(name, &m, &want, |m| compile(name, m));
-    (m, want)
+    let wants = TARGETS.map(|t| {
+        let want = t.interpret(name, &m);
+        check_exe(t, name, &m, &want, |m| compile(t, name, m));
+        want
+    });
+    (m, wants)
 }
 
-/// Runs a program as it is written, then optimized at O2.
+/// Runs a program as it is written, then optimized at O2 for each target.
 fn check(name: &str, text: &str) {
-    let (mut m, want) = check_plain(name, text);
-    ryvex_opt::optimize(&mut m, Level::O2);
+    let (m, wants) = check_plain(name, text);
     let name = format!("{name}-O2");
-    verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
-    check_exe(&name, &m, &want, |m| compile(&name, m));
+    for (t, want) in TARGETS.into_iter().zip(&wants) {
+        let mut m = m.clone();
+        ryvex_opt::optimize_for(&mut m, Level::O2, t.order());
+        verify::module(&m).unwrap_or_else(|e| panic!("{name} on {}: {e}", t.name()));
+        check_exe(t, &name, &m, want, |m| compile(t, &name, m));
+    }
 }
 
 /// `@print(i64)`: a signed integer in decimal and a new line.
@@ -190,12 +239,12 @@ fn hello() {
     check(
         "hello",
         r#"
-data @msg align 1 = "Hello from RYVEX ppc64le\n"
+data @msg align 1 = "Hello from RYVEX on PowerPC\n"
 export fn @main() -> i32 {
 b0:
   v0:ptr = addr @msg
   v1:i32 = iconst 1
-  v2:i64 = iconst 29
+  v2:i64 = iconst 28
   v3:i64 = sys write(v1, v0, v2)
   v4:i32 = iconst 42
   ret v4
@@ -209,23 +258,48 @@ fn ir_sample() {
     check("sample", include_str!("../../ryvex-ir/tests/sample.ry-ir"));
 }
 
+/// The program of the IR's own tests for reserved zeros, relative
+/// addresses, square roots and the requests to the system. Its `sleep`
+/// reads a pause that the file holds as the little-endian targets read it:
+/// `big` gives it as the big-endian ones do.
+fn system_program(big: bool) -> String {
+    let text = include_str!("../../ryvex-ir/tests/system.ry-ir");
+    let little = r#""\x00\x00\x00\x00\x00\x00\x00\x00\x40\x42\x0f\x00\x00\x00\x00\x00""#;
+    assert_eq!(text.matches(little).count(), 1, "the pause of system.ry-ir");
+    if big {
+        text.replace(little, r#""\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x0f\x42\x40""#)
+    } else {
+        text.into()
+    }
+}
+
 /// Zeros that no file holds, relative addresses in data, square roots and
-/// the requests to the system besides `write` and `exit`.
+/// the requests to the system besides `write` and `exit`, on each target.
 #[test]
 fn reserved_zeros_relative_addresses_and_the_system() {
-    let text = include_str!("../../ryvex-ir/tests/system.ry-ir");
-    let m = parse::module(text).unwrap();
-    let exe = ryvex_ppc64::compile_executable(&m).unwrap();
-    assert!(exe.len() < 128 << 10, "65 MiB of zeros are in a file of {} bytes", exe.len());
-    check("system", text);
+    for t in TARGETS {
+        let text = system_program(t.big());
+        let m = parse::module(&text).unwrap();
+        verify::module(&m).unwrap();
+        let exe = compile(t, "system", &m);
+        assert!(exe.len() < 128 << 10, "65 MiB of zeros are in a file of {} bytes", exe.len());
+        let want = t.interpret("system", &m);
+        check_exe(t, "system", &m, &want, |m| compile(t, "system", m));
+        let mut optimized = m.clone();
+        ryvex_opt::optimize_for(&mut optimized, Level::O2, t.order());
+        verify::module(&optimized).unwrap();
+        check_exe(t, "system-O2", &optimized, &want, |m| compile(t, "system-O2", m));
+    }
 }
 
 /// The Swift convention is compiled for x86-64 only.
 #[test]
 fn swift_convention_is_refused() {
     let m = parse::module(include_str!("../../ryvex-ir/tests/swift.ry-ir")).unwrap();
-    let e = ryvex_ppc64::compile_executable(&m).unwrap_err();
-    assert!(e.0.contains("the Swift convention is compiled for x86-64 only"), "{}", e.0);
+    for t in TARGETS {
+        let e = ryvex_ppc64::compile_executable_in(t.order(), &m).unwrap_err();
+        assert!(e.0.contains("the Swift convention is compiled for x86-64 only"), "{}", e.0);
+    }
 }
 
 /// A function that unwinds is compiled for x86-64, AArch64 and RISC-V Linux.
@@ -945,7 +1019,14 @@ b0:
 "#,
     )
     .unwrap();
-    let code = |name: &str| words(&ryvex_ppc64::compile_function(m.function(name).unwrap()).unwrap().code);
+    for t in TARGETS {
+        the_toc_pointer_is_given_back_on(t, &m)
+    }
+}
+
+fn the_toc_pointer_is_given_back_on(t: Target, m: &Module) {
+    let code =
+        |name: &str| words(t, &ryvex_ppc64::compile_function_in(t.order(), m.function(name).unwrap()).unwrap().code);
     // `std r2, 24(r1)` and `ld r2, 24(r1)`.
     let (save, restore) = (0xf841_0018, 0xe841_0018);
     let caller = code("caller");
@@ -987,7 +1068,14 @@ fn float_registers_for_values_in_memory_are_given_back() {
     );
     let m = parse::module(&text).unwrap();
     verify::module(&m).unwrap();
-    let code = |name: &str| words(&ryvex_ppc64::compile_function(m.function(name).unwrap()).unwrap().code);
+    for t in TARGETS {
+        float_registers_for_values_in_memory_are_given_back_on(t, &m)
+    }
+}
+
+fn float_registers_for_values_in_memory_are_given_back_on(t: Target, m: &Module) {
+    let code =
+        |name: &str| words(t, &ryvex_ppc64::compile_function_in(t.order(), m.function(name).unwrap()).unwrap().code);
     // `stfd fN, d(r31)` and `lfd fN, d(r31)`, for any `d`.
     let count = |code: &[u32], op: u32, n: u32| {
         code.iter().filter(|&&w| w & 0xffff_0000 == op | (n << 21) | (31 << 16)).count()
@@ -1161,8 +1249,8 @@ b0:
     )
 }
 
-fn words(code: &[u8]) -> Vec<u32> {
-    code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect()
+fn words(t: Target, code: &[u8]) -> Vec<u32> {
+    code.chunks(4).map(|w| t.order().read(w) as u32).collect()
 }
 
 /// `b` (not `bl`), and `bctr`, which only ends the far form of a jump.
@@ -1180,9 +1268,11 @@ fn is_bctr(w: u32) -> bool {
 fn loops_beyond_32_kib() {
     let text = far_branches("far32k", 40_000);
     let m = parse::module(&text).unwrap();
-    let spin = ryvex_ppc64::compile_function(m.function("spin").unwrap()).unwrap();
-    assert!(spin.code.len() > 1 << 15);
-    assert!(!words(&spin.code).iter().any(|&w| is_bctr(w)), "nothing is beyond the reach of `b`");
+    for t in TARGETS {
+        let spin = ryvex_ppc64::compile_function_in(t.order(), m.function("spin").unwrap()).unwrap();
+        assert!(spin.code.len() > 1 << 15);
+        assert!(!words(t, &spin.code).iter().any(|&w| is_bctr(w)), "nothing is beyond the reach of `b`");
+    }
     check_plain("far32k", &text);
 }
 
@@ -1191,6 +1281,12 @@ fn loops_beyond_32_kib() {
 /// inverted branch over a `b`, then through the count register.
 #[test]
 fn long_forms_of_jumps() {
+    for t in TARGETS {
+        long_forms_of_jumps_on(t)
+    }
+}
+
+fn long_forms_of_jumps_on(t: Target) {
     let far = far_branches("forms", 3000);
     let programs = [
         ("sample", include_str!("../../ryvex-ir/tests/sample.ry-ir")),
@@ -1199,18 +1295,18 @@ fn long_forms_of_jumps() {
     ];
     for (name, text) in programs {
         let m = parse::module(text).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let want = interp::run(&m, "main", &[], 50_000_000).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let want = t.interpret(name, &m);
         for form in [1, 2] {
             let name = format!("{name}-form{form}");
-            check_exe(&name, &m, &want, |m| {
+            check_exe(t, &name, &m, &want, |m| {
                 let mut m = m.clone();
                 ryvex_codegen::runtime::link_into(&mut m).unwrap();
-                let mut functions = vec![ryvex_ppc64::start(m.function("main").unwrap().ret.is_some())];
+                let mut functions = vec![ryvex_ppc64::start_in(t.order(), m.function("main").unwrap().ret.is_some())];
                 for f in &m.functions {
-                    functions.push(ryvex_ppc64::compile_function_with_jumps(f, form).unwrap());
+                    functions.push(ryvex_ppc64::compile_function_with_jumps_in(t.order(), f, form).unwrap());
                 }
                 let obj = ryvex_codegen::Object {
-                    arch: ryvex_codegen::Arch::Ppc64le,
+                    arch: t.arch,
                     os: ryvex_codegen::Os::Linux,
                     functions,
                     data: m.data.clone(),
@@ -1220,8 +1316,8 @@ fn long_forms_of_jumps() {
             let pairs: usize = m
                 .functions
                 .iter()
-                .map(|f| ryvex_ppc64::compile_function_with_jumps(f, form).unwrap())
-                .map(|c| words(&c.code).iter().filter(|&&w| is_bctr(w)).count())
+                .map(|f| ryvex_ppc64::compile_function_with_jumps_in(t.order(), f, form).unwrap())
+                .map(|c| words(t, &c.code).iter().filter(|&&w| is_bctr(w)).count())
                 .sum();
             assert!(pairs > 0, "{name}");
         }
@@ -1252,31 +1348,41 @@ fn jump_forms_grow_as_needed() {
     }
     writeln!(text, "  ret v{}\n}}", last + count).unwrap();
     let f = parse::function(&text).unwrap();
-    let c = ryvex_ppc64::compile_function(&f).unwrap();
-    // A conditional branch over one of the two blocks: an inverted branch
-    // over a `b`.
-    let code = words(&c.code);
-    assert_eq!(code.iter().filter(|&&w| is_b(w)).count(), 1);
-    // Nothing needs a jump through the count register.
-    assert!(!code.iter().any(|&w| is_bctr(w)));
+    for t in TARGETS {
+        let c = ryvex_ppc64::compile_function_in(t.order(), &f).unwrap();
+        // A conditional branch over one of the two blocks: an inverted
+        // branch over a `b`.
+        let code = words(t, &c.code);
+        assert_eq!(code.iter().filter(|&&w| is_b(w)).count(), 1);
+        // Nothing needs a jump through the count register.
+        assert!(!code.iter().any(|&w| is_bctr(w)));
+    }
 }
 
-/// A relocatable object for a system linker: PowerPC64, the ELFv2 ABI.
+/// A relocatable object for a system linker: PowerPC64, the ELFv2 ABI in
+/// both byte orders.
 #[test]
 fn object_file() {
-    use ryvex_codegen::Backend;
     let m = parse::module(include_str!("../../ryvex-x64/tests/arith.ry-ir")).unwrap();
-    let obj = ryvex_ppc64::Ppc64.compile(&m).unwrap();
-    let bytes = ryvex_codegen::elf::write_object(&obj).unwrap();
-    assert_eq!(&bytes[..4], b"\x7fELF");
-    assert_eq!(u16::from_le_bytes([bytes[18], bytes[19]]), 21);
-    assert_eq!(u32::from_le_bytes(bytes[48..52].try_into().unwrap()), 2);
+    for t in TARGETS {
+        let bytes = ryvex_codegen::elf::write_object(&t.object(&m)).unwrap();
+        assert_eq!(&bytes[..4], b"\x7fELF");
+        assert_eq!(bytes[4..6], [2, if t.big() { 2 } else { 1 }], "64 bits, the byte order");
+        assert_eq!(t.order().read(&bytes[18..20]), 21);
+        assert_eq!(t.order().read(&bytes[48..52]), 2);
+    }
 }
 
 /// Division by zero and `min / -1` stop the program, as the IR says.
 #[test]
 fn division_traps() {
-    if !have_qemu() {
+    for t in TARGETS {
+        division_traps_on(t)
+    }
+}
+
+fn division_traps_on(t: Target) {
+    if !have_qemu(t) {
         return;
     }
     // argc is 1: the divisor is argc - 1 = 0, or argc - 2 = -1.
@@ -1305,7 +1411,7 @@ b0:
         .replace("v1:i64 = trunc v0", "v1:i64 = sext v0");
         let m = parse::module(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
         verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let out = run_exe(name, &compile(name, &m));
+        let out = run_exe(t, name, &compile(t, name, &m));
         // Killed by a signal (qemu reports it as a status above 128).
         assert!(
             out.status.code().is_none_or(|c| c > 128),
@@ -1359,13 +1465,15 @@ b0:
 "#
         ),
     );
-    if !have_qemu() {
-        return;
-    }
     let m = parse::module("export fn @main() -> i32 {\nb0:\n  trap\n}\n").unwrap();
     verify::module(&m).unwrap();
-    let out = run_exe("trap", &compile("trap", &m));
-    assert!(out.status.code().is_none_or(|c| c > 128), "{:?}", out.status);
+    for t in TARGETS {
+        if !have_qemu(t) {
+            continue;
+        }
+        let out = run_exe(t, "trap", &compile(t, "trap", &m));
+        assert!(out.status.code().is_none_or(|c| c > 128), "{:?}", out.status);
+    }
 }
 
 /// A relocatable object of the backend, linked into an executable by
@@ -1373,11 +1481,16 @@ b0:
 /// calls, the addresses of data and the pointers in data.
 #[test]
 fn object_linked_by_lld() {
+    for t in TARGETS {
+        object_linked_by_lld_on(t)
+    }
+}
+
+fn object_linked_by_lld_on(t: Target) {
     if Command::new("ld.lld").arg("--version").output().is_err() {
         eprintln!("no ld.lld: skipped");
         return;
     }
-    use ryvex_codegen::Backend;
     // A table of pointers to a function and to data: absolute relocations.
     let text = format!(
         "{PRINT}{}",
@@ -1409,10 +1522,10 @@ b0:
     );
     let mut m = parse::module(&text).unwrap();
     verify::module(&m).unwrap();
-    let want = interp::run(&m, "main", &[], 1_000_000).unwrap();
+    let want = t.interpret("lld", &m);
     ryvex_codegen::runtime::link_into(&mut m).unwrap();
-    let mut obj = ryvex_ppc64::Ppc64.compile(&m).unwrap();
-    obj.functions.insert(0, ryvex_ppc64::start(true));
+    let mut obj = t.object(&m);
+    obj.functions.insert(0, ryvex_ppc64::start_in(t.order(), true));
     let dir = TempDir::new("lld");
     std::fs::write(dir.0.join("program.o"), ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
     let out = Command::new("ld.lld").current_dir(&dir.0).args(["program.o", "-o", "program"]).output().unwrap();
@@ -1421,10 +1534,10 @@ b0:
         return;
     }
     assert!(out.status.success(), "ld.lld: {}", String::from_utf8_lossy(&out.stderr));
-    if !have_qemu() {
+    if !have_qemu(t) {
         return;
     }
-    let out = Command::new(QEMU).arg(dir.0.join("program")).output().unwrap();
+    let out = Command::new(t.qemu).arg(dir.0.join("program")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout));
     assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{:?}", out.status);
 }
@@ -1436,12 +1549,17 @@ b0:
 /// here: `readelf` checks the dynamic relocations.
 #[test]
 fn symbols_of_a_shared_library() {
+    for t in TARGETS {
+        symbols_of_a_shared_library_on(t)
+    }
+}
+
+fn symbols_of_a_shared_library_on(t: Target) {
     let tools = ["ld.lld", "readelf"];
-    if tools.iter().any(|t| Command::new(t).arg("--version").output().is_err()) {
+    if tools.iter().any(|tool| Command::new(tool).arg("--version").output().is_err()) {
         eprintln!("no ld.lld or readelf: skipped");
         return;
     }
-    use ryvex_codegen::Backend;
     let library = r#"
 export data @counter align 8 = "\x05\x00\x00\x00\x00\x00\x00\x00"
 export fn @bump(i64) -> i64 {
@@ -1466,7 +1584,7 @@ b0:
 "#;
     let dir = TempDir::new("shared");
     for (name, text) in [("library", library), ("program", program)] {
-        let obj = ryvex_ppc64::Ppc64.compile(&parse::module(text).unwrap()).unwrap();
+        let obj = t.object(&parse::module(text).unwrap());
         std::fs::write(dir.0.join(format!("{name}.o")), ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
     }
     // The library is not position-independent: -Bsymbolic binds its own
@@ -1494,8 +1612,11 @@ b0:
 
 /// Compiles `c.c` of a directory into `c.o` with a C compiler that knows
 /// the target, among those installed; false when none does.
-fn compile_c(dir: &TempDir) -> bool {
-    let args = ["--target=powerpc64le-linux-gnu", "-O1", "-ffreestanding", "-fno-pic", "-c", "c.c", "-o", "c.o"];
+fn compile_c(t: Target, dir: &TempDir) -> bool {
+    // The big-endian target of a C compiler follows the older convention
+    // unless told otherwise.
+    let target = format!("--target={}", t.triple);
+    let args = [target.as_str(), "-mabi=elfv2", "-O1", "-ffreestanding", "-fno-pic", "-c", "c.c", "-o", "c.o"];
     ["clang", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17"]
         .into_iter()
         .any(|c| Command::new(c).current_dir(&dir.0).args(args).output().is_ok_and(|o| o.status.success()))
@@ -1511,11 +1632,16 @@ fn compile_c(dir: &TempDir) -> bool {
 /// run under qemu.
 #[test]
 fn calls_between_c_and_the_backend() {
-    if Command::new("ld.lld").arg("--version").output().is_err() || !have_qemu() {
+    for t in TARGETS {
+        calls_between_c_and_the_backend_on(t)
+    }
+}
+
+fn calls_between_c_and_the_backend_on(t: Target) {
+    if Command::new("ld.lld").arg("--version").output().is_err() || !have_qemu(t) {
         eprintln!("no ld.lld: skipped");
         return;
     }
-    use ryvex_codegen::Backend;
     let types = [
         "i32", "f64", "i64", "f32", "i32", "f64", "i64", "f64", "f64", "f32", "i32", "f64", "f64", "f64", "f32", "i64",
         "i32", "i64", "f64", "i64", "f32", "i32", "i64", "f64", "f32", "f64", "f32", "i32",
@@ -1631,14 +1757,18 @@ b0:
     g.line(&format!("call @print({b})"));
     let f = g.val("f32", &format!("fptrunc {x}"));
     let i = g.val("i32", "iconst 5");
-    // 8 bytes in r3: the float below the integer.
+    // 8 bytes in r3, as memory has them: the float first, which is the
+    // half of low weight on the little-endian target only.
     let both = g.val("i64", &format!("call @c_float_int({f}, {i})"));
-    let a = g.val("i32", &format!("trunc {both}"));
+    let half = g.val("i64", "iconst 32");
+    let high = g.val("i64", &format!("ashr {both}, {half}"));
+    let low = g.val("i32", &format!("trunc {both}"));
+    let low = g.val("i64", &format!("sext {low}"));
+    let (a, b) = if t.big() { (high, low) } else { (low, high) };
+    let a = g.val("i32", &format!("trunc {a}"));
     let a = g.val("f32", &format!("bitcast {a}"));
     let a = g.val("i64", &format!("fptosi {a}"));
     g.line(&format!("call @print({a})"));
-    let half = g.val("i64", "iconst 32");
-    let b = g.val("i64", &format!("ashr {both}, {half}"));
     g.line(&format!("call @print({b})"));
     let r = g.val("i64", "call @c_reads_ry()");
     g.line(&format!("call @print({r})"));
@@ -1660,13 +1790,13 @@ b0:
     let mut m = parse::module(&text).unwrap();
     verify::module(&m).unwrap();
     ryvex_codegen::runtime::link_into(&mut m).unwrap();
-    let mut obj = ryvex_ppc64::Ppc64.compile(&m).unwrap();
-    obj.functions.insert(0, ryvex_ppc64::start(true));
+    let mut obj = t.object(&m);
+    obj.functions.insert(0, ryvex_ppc64::start_in(t.order(), true));
     let dir = TempDir::new("clang");
     std::fs::write(dir.0.join("program.o"), ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
     std::fs::write(dir.0.join("c.c"), c).unwrap();
-    if !compile_c(&dir) {
-        eprintln!("no clang for powerpc64le: skipped");
+    if !compile_c(t, &dir) {
+        eprintln!("no clang for {}: skipped", t.name());
         return;
     }
     // The pieces of code the linker adds for the calls to C functions, in
@@ -1674,8 +1804,8 @@ b0:
     let args = ["--no-power10-stubs", "program.o", "c.o", "-o", "program"];
     let out = Command::new("ld.lld").current_dir(&dir.0).args(args).output().unwrap();
     assert!(out.status.success(), "ld.lld: {}", String::from_utf8_lossy(&out.stderr));
-    let out = Command::new(QEMU).arg(dir.0.join("program")).output().unwrap();
-    assert_eq!(out.status.code(), Some(0), "{:?}", out.status);
+    let out = Command::new(t.qemu).arg(dir.0.join("program")).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}: {:?}", t.name(), out.status);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 16, "{stdout}");
@@ -1683,4 +1813,347 @@ b0:
     assert!(lines[0].len() > 10 && lines[1..4].iter().all(|l| l == &lines[0]), "{stdout}");
     let rest = ["42", "35", "8", "28", "40", "123", "14", "-2", "42050", "1201", "1702", "17"];
     assert_eq!(lines[4..], rest, "{stdout}");
+}
+
+/// The C side of [`byte_order_as_c_has_it`].
+const BYTE_ORDER_C: &str = r#"
+typedef unsigned long u64;
+typedef unsigned u32;
+typedef unsigned short u16;
+typedef unsigned char u8;
+#define copy __builtin_memcpy
+static u64 mix(u64 h, u64 x) { return h * 31 + x; }
+static const u8 table[24] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+                              0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8 };
+static const u8 *const ptrs[2] = { table, table + 18 };
+
+/* The parts of a value, read where it lies. */
+long c_pun(long x) {
+  u8 b[16];
+  u32 a, c, g, k;
+  u16 d;
+  double f = (double)x;
+  copy(b, &x, 8);
+  copy(b + 8, &f, 8);
+  copy(&a, b, 4);
+  copy(&c, b + 4, 4);
+  copy(&d, b + 2, 2);
+  copy(&g, b + 8, 4);
+  copy(&k, b + 12, 4);
+  return (long)mix(mix(mix(mix(mix(mix(0, a), c), d), b[7]), g), k);
+}
+
+/* Narrow reads inside a wider value just written. */
+long c_narrow(u8 *p, long x) {
+  u32 w = (u32)x;
+  u16 s, t = (u16)(x >> 8);
+  copy(p, &w, 4);
+  copy(&s, p + 2, 2);
+  copy(p + 8, &t, 2);
+  return (long)mix(mix(mix(mix(0, p[0]), p[3]), s), p[9]);
+}
+
+/* Constants read from a table. */
+long c_table(long i) {
+  u16 a, e, v;
+  short d;
+  u32 b;
+  u64 c;
+  copy(&a, table + 1, 2);
+  copy(&b, table + 4, 4);
+  copy(&c, table + 8, 8);
+  copy(&d, table + 16, 2);
+  copy(&e, table + 22, 2);
+  copy(&v, table + (i & 7), 2);
+  return (long)mix(mix(mix(mix(mix(mix(0, a), b), c), (u64)(long)d), e), v);
+}
+
+/* A record of fields of every width, copied, then read by other widths. */
+long c_record(long x) {
+  u8 a[16], b[16];
+  u8 f0 = (u8)x;
+  u16 f2 = (u16)(x >> 8), r2;
+  u32 f4 = (u32)(x >> 16), r3, r4;
+  u64 r1;
+  a[1] = 0;
+  copy(a, &f0, 1);
+  copy(a + 2, &f2, 2);
+  copy(a + 4, &f4, 4);
+  copy(a + 8, &x, 8);
+  copy(b, a, 16);
+  copy(&r1, b, 8);
+  copy(&r2, b + 6, 2);
+  copy(&r3, b + 12, 4);
+  b[1] = b[2] = b[3] = 0xa5;
+  copy(&r4, b, 4);
+  return (long)mix(mix(mix(mix(0, r1), r2), r3), r4);
+}
+
+/* Addresses the linker wrote in data: what they point to, and the two ends
+   of one of them (its low bits, which do not depend on where the program
+   is loaded, are at one end or the other). */
+long c_reloc(void) {
+  const u8 *volatile const *p = (const u8 *volatile const *)ptrs;
+  const u8 *first = p[0], *second = p[1];
+  const u8 *bytes = (const u8 *)ptrs;
+  u16 a, b;
+  copy(&a, first + 2, 2);
+  copy(&b, second, 2);
+  return (long)mix(mix(mix(mix(mix(0, a), b), bytes[8] & 7), bytes[15] & 7), (u64)(second - first));
+}
+"#;
+
+/// The IR side: the same functions, by loads and stores.
+const BYTE_ORDER_IR: &str = r#"
+data mut @seed align 8 = "\x01\x23\x45\x67\x89\xab\xcd\xef"
+data @table align 8 = "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8"
+data @ptrs align 8 = zeroes 16 { 0: @table, 8: @table+18 }
+
+fn @mix(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 31
+  v3:i64 = mul v0, v2
+  v4:i64 = add v3, v1
+  ret v4
+}
+
+fn @ry_pun(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 16, 8
+  store v0, v1
+  v2:i32 = load v1
+  v3:i32 = load v1+4
+  v4:i16 = load v1+2
+  v5:i8 = load v1+7
+  v6:f64 = sitofp v0
+  store v6, v1+8
+  v7:i32 = load v1+8
+  v8:f32 = load v1+12
+  v9:i32 = bitcast v8
+  v10:i64 = iconst 0
+  v11:i64 = zext v2
+  v12:i64 = call @mix(v10, v11)
+  v13:i64 = zext v3
+  v14:i64 = call @mix(v12, v13)
+  v15:i64 = zext v4
+  v16:i64 = call @mix(v14, v15)
+  v17:i64 = zext v5
+  v18:i64 = call @mix(v16, v17)
+  v19:i64 = zext v7
+  v20:i64 = call @mix(v18, v19)
+  v21:i64 = zext v9
+  v22:i64 = call @mix(v20, v21)
+  ret v22
+}
+
+fn @ry_narrow(ptr, i64) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:i32 = trunc v1
+  store v2, v0
+  v3:i8 = load v0
+  v4:i8 = load v0+3
+  v5:i16 = load v0+2
+  v6:i64 = iconst 8
+  v7:i64 = lshr v1, v6
+  v8:i16 = trunc v7
+  store v8, v0+8
+  v9:i8 = load v0+9
+  v10:i64 = iconst 0
+  v11:i64 = zext v3
+  v12:i64 = call @mix(v10, v11)
+  v13:i64 = zext v4
+  v14:i64 = call @mix(v12, v13)
+  v15:i64 = zext v5
+  v16:i64 = call @mix(v14, v15)
+  v17:i64 = zext v9
+  v18:i64 = call @mix(v16, v17)
+  ret v18
+}
+
+fn @ry_table(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = addr @table
+  v2:i16 = load v1+1
+  v3:i32 = load v1+4
+  v4:i64 = load v1+8
+  v5:i16 = load v1+16
+  v6:i16 = load v1+22
+  v7:i64 = iconst 7
+  v8:i64 = and v0, v7
+  v30:i64 = bitcast v1
+  v31:i64 = add v30, v8
+  v9:ptr = bitcast v31
+  v10:i16 = load v9
+  v11:i64 = iconst 0
+  v12:i64 = zext v2
+  v13:i64 = call @mix(v11, v12)
+  v14:i64 = zext v3
+  v15:i64 = call @mix(v13, v14)
+  v16:i64 = call @mix(v15, v4)
+  v17:i64 = sext v5
+  v18:i64 = call @mix(v16, v17)
+  v19:i64 = zext v6
+  v20:i64 = call @mix(v18, v19)
+  v21:i64 = zext v10
+  v22:i64 = call @mix(v20, v21)
+  ret v22
+}
+
+fn @ry_record(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 16, 8
+  v2:ptr = slot 16, 8
+  v3:i8 = trunc v0
+  v4:i64 = iconst 8
+  v5:i64 = lshr v0, v4
+  v6:i16 = trunc v5
+  v7:i64 = iconst 16
+  v8:i64 = lshr v0, v7
+  v9:i32 = trunc v8
+  store v3, v1
+  store v6, v1+2
+  store v9, v1+4
+  store v0, v1+8
+  v10:ptr = call @memcpy(v2, v1, v7)
+  v11:i64 = load v2
+  v12:i16 = load v2+6
+  v13:i32 = load v2+12
+  v14:i64 = iconst 1
+  v30:i64 = bitcast v2
+  v31:i64 = add v30, v14
+  v15:ptr = bitcast v31
+  v16:i32 = iconst 165
+  v17:i64 = iconst 3
+  v18:ptr = call @memset(v15, v16, v17)
+  v19:i32 = load v2
+  v20:i64 = iconst 0
+  v21:i64 = call @mix(v20, v11)
+  v22:i64 = zext v12
+  v23:i64 = call @mix(v21, v22)
+  v24:i64 = zext v13
+  v25:i64 = call @mix(v23, v24)
+  v26:i64 = zext v19
+  v27:i64 = call @mix(v25, v26)
+  ret v27
+}
+
+fn @ry_reloc() -> i64 {
+b0:
+  v0:ptr = addr @ptrs
+  v1:ptr = load v0
+  v2:ptr = load v0+8
+  v3:i16 = load v1+2
+  v4:i16 = load v2
+  v5:i8 = load v0+8
+  v6:i8 = load v0+15
+  v7:i8 = iconst 7
+  v8:i8 = and v6, v7
+  v22:i8 = and v5, v7
+  v9:i64 = bitcast v1
+  v10:i64 = bitcast v2
+  v11:i64 = sub v10, v9
+  v12:i64 = iconst 0
+  v13:i64 = zext v3
+  v14:i64 = call @mix(v12, v13)
+  v15:i64 = zext v4
+  v16:i64 = call @mix(v14, v15)
+  v17:i64 = zext v22
+  v18:i64 = call @mix(v16, v17)
+  v19:i64 = zext v8
+  v20:i64 = call @mix(v18, v19)
+  v21:i64 = call @mix(v20, v11)
+  ret v21
+}
+"#;
+
+/// `main` of the programs of [`byte_order_as_c_has_it`]: prints what each
+/// function of the IR gives and, with `c`, what its C twin gives after it.
+fn byte_order_main(c: bool) -> String {
+    let mut g = Gen::new();
+    let seed = g.val("ptr", "addr @seed");
+    let seed = g.val("i64", &format!("load {seed}"));
+    let buf = g.val("ptr", "slot 16, 8");
+    for (name, args) in [
+        ("pun", seed.clone()),
+        ("narrow", format!("{buf}, {seed}")),
+        ("table", seed.clone()),
+        ("record", seed.clone()),
+        ("reloc", String::new()),
+    ] {
+        for side in if c { &["ry", "c"][..] } else { &["ry"][..] } {
+            let r = g.val("i64", &format!("call @{side}_{name}({args})"));
+            g.line(&format!("call @print({r})"));
+        }
+    }
+    let ret = g.val("i32", "iconst 0");
+    g.line(&format!("ret {ret}"));
+    format!("{PRINT}{BYTE_ORDER_IR}\nexport fn @main() -> i32 {{\nb0:\n{}}}\n", g.text)
+}
+
+/// Links the object of a module with C code compiled for the target, runs
+/// the program under qemu and gives what it printed; `None` without a C
+/// compiler for the target.
+fn run_with_c(t: Target, name: &str, m: &Module, c: &str) -> Option<String> {
+    let mut m = m.clone();
+    ryvex_codegen::runtime::link_into(&mut m).unwrap();
+    let mut obj = t.object(&m);
+    obj.functions.insert(0, ryvex_ppc64::start_in(t.order(), true));
+    let dir = TempDir::new(name);
+    std::fs::write(dir.0.join("program.o"), ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+    std::fs::write(dir.0.join("c.c"), c).unwrap();
+    if !compile_c(t, &dir) {
+        eprintln!("no clang for {}: skipped", t.name());
+        return None;
+    }
+    let args = ["--no-power10-stubs", "program.o", "c.o", "-o", "program"];
+    let out = Command::new("ld.lld").current_dir(&dir.0).args(args).output().unwrap();
+    assert!(out.status.success(), "{name}: ld.lld: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(t.qemu).arg(dir.0.join("program")).output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{name} on {}: {:?}", t.name(), out.status);
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Programs whose results depend on the order of bytes in memory: the
+/// parts of a value read where it lies, narrow reads inside a wider store,
+/// constants read from data, a record of fields of every width copied and
+/// filled, addresses the linker wrote in data. Each is written in the IR
+/// and in C: on each of the two targets, as written and optimized, the IR
+/// gives what the interpreter gives for a memory of that byte order, and
+/// what the C compiler's code gives on the same machine.
+#[test]
+fn byte_order_as_c_has_it() {
+    let text = byte_order_main(false);
+    check("byteorder", &text);
+    let plain = parse::module(&text).unwrap();
+    let lines = |out: &[u8]| String::from_utf8_lossy(out).lines().map(str::to_string).collect::<Vec<_>>();
+    let wants = TARGETS.map(|t| lines(&t.interpret("byteorder", &plain).stdout));
+    // Every one of them tells the two orders apart.
+    assert!(wants[0].len() == 5 && wants[0].iter().zip(&wants[1]).all(|(l, b)| l != b), "{wants:?}");
+    let m = parse::module(&byte_order_main(true)).unwrap();
+    verify::module(&m).unwrap();
+    for (t, want) in TARGETS.into_iter().zip(&wants) {
+        if Command::new("ld.lld").arg("--version").output().is_err() || !have_qemu(t) {
+            eprintln!("no ld.lld: skipped");
+            continue;
+        }
+        let mut optimized = m.clone();
+        ryvex_opt::optimize_for(&mut optimized, Level::O2, t.order());
+        for (name, m) in [("byteorder-c", &m), ("byteorder-c-O2", &optimized)] {
+            let on = t.name();
+            let Some(stdout) = run_with_c(t, name, m, BYTE_ORDER_C) else { break };
+            let got = lines(stdout.as_bytes());
+            assert_eq!(got.len(), 10, "{name} on {on}: {stdout}");
+            for (i, pair) in got.chunks(2).enumerate() {
+                assert_eq!(pair[0], pair[1], "{name} on {on}: the IR and C differ on function {i}: {stdout}");
+                assert_eq!(pair[0], want[i], "{name} on {on}: the interpreter differs on function {i}: {stdout}");
+            }
+        }
+    }
 }

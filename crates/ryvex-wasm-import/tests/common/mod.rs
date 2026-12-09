@@ -57,6 +57,8 @@ pub fn runner(arch: Arch) -> Option<Option<&'static str>> {
         Arch::Mips64el => "qemu-mips64el",
         Arch::Mips64 => "qemu-mips64",
         Arch::S390x => "qemu-s390x",
+        Arch::Ppc64 => "qemu-ppc64",
+        Arch::Sparc64 => "qemu-sparc64",
         // Not a target of these tests.
         Arch::Wasm32 => return None,
     };
@@ -89,6 +91,8 @@ pub fn executable(m: &Module, arch: Arch) -> Vec<u8> {
         Arch::Mips64el => ryvex_mips64::compile_executable(m),
         Arch::Mips64 => ryvex_mips64::compile_executable_in(ryvex_ir::ByteOrder::Big, m),
         Arch::S390x => ryvex_s390x::compile_executable(m),
+        Arch::Ppc64 => ryvex_ppc64::compile_executable_in(ryvex_ir::ByteOrder::Big, m),
+        Arch::Sparc64 => ryvex_sparc64::compile_executable(m),
         // Not a target of these tests.
         Arch::Wasm32 => unreachable!(),
     };
@@ -150,7 +154,7 @@ pub fn interpret_in(order: ByteOrder, m: &Module, fuel: u64) -> ryvex_ir::Result
 /// The big-endian targets. The memory of WebAssembly is little-endian: a
 /// module is imported again for them, with loads and stores that reverse
 /// the bytes.
-pub const BIG_ENDIAN: [Arch; 2] = [Arch::Mips64, Arch::S390x];
+pub const BIG_ENDIAN: [Arch; 4] = [Arch::Mips64, Arch::S390x, Arch::Ppc64, Arch::Sparc64];
 
 /// Imports a module for the big-endian targets and checks that it writes
 /// `stdout` and ends with `code` in the interpreter, whose memory is then

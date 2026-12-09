@@ -54,16 +54,17 @@ read with it. Nothing is reclaimed: --heap SIZE sets the memory of the objects
 -O0, -O1, -O2 choose how hard the optimizer works: -O0 for run (the program as
 written), -O2 for opt, jit, build and bench.
 
-The bytes of a value in memory are in the order of the target: s390x and
-mips64 are big-endian, every other target little-endian. run, opt and build
+The bytes of a value in memory are in the order of the target: s390x,
+mips64, ppc64 and sparc64 are big-endian, every other target little-endian.
+run, opt and build
 follow --target, and this host without it; jit, bench and debug are those of
 x86-64. The memory of a WebAssembly module stays little-endian: for a
 big-endian target its loads and stores reverse the bytes.
 
 Options of build:
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
-                   loongarch64, ppc64le, mips64el, mips64, s390x, wasm32; or an
-                   architecture and a system:
+                   loongarch64, ppc64le, ppc64, mips64el, mips64, s390x, sparc64,
+                   wasm32; or an architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows (COFF and PE32+), x86_64-linux...;
                    compiler triples such as arm64-apple-macosx14.0 are read too

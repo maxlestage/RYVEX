@@ -1,27 +1,31 @@
 //! Random programs (from the generator of the optimizer's tests), compiled to
-//! executables as they are and optimized at O2, and run under
-//! `qemu-ppc64le`: they must print and return what the interpreter gives.
+//! executables for both byte orders of the architecture, as they are and
+//! optimized at O2, and run under `qemu-ppc64le` and `qemu-ppc64`: they
+//! must print and return what the interpreter of the byte order gives.
 //! Skipped, with a message, when qemu cannot be found.
 
 #[path = "../../ryvex-opt/tests/common/mod.rs"]
 mod common;
 
-use ryvex_ir::{Module, interp};
+use ryvex_ir::{ByteOrder, Module, interp};
 use ryvex_opt::Level;
 use std::path::PathBuf;
 use std::process::Command;
 
-const QEMU: &str = "qemu-ppc64le";
+/// The two targets: the byte order and the emulator of each.
+type Target = (ByteOrder, &'static str);
+
+const TARGETS: [Target; 2] = [(ByteOrder::Little, "qemu-ppc64le"), (ByteOrder::Big, "qemu-ppc64")];
 
 /// Seeds to try; `RYVEX_PPC64_SEEDS` sets another number (for long runs).
 fn seeds() -> u64 {
     std::env::var("RYVEX_PPC64_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300)
 }
 
-fn have_qemu() -> bool {
-    let ok = Command::new(QEMU).arg("-version").output().is_ok_and(|o| o.status.success());
+fn have_qemu((_, qemu): Target) -> bool {
+    let ok = Command::new(qemu).arg("-version").output().is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("no {QEMU}: skipped");
+        eprintln!("no {qemu}: skipped");
     }
     ok
 }
@@ -44,11 +48,11 @@ impl Drop for TempDir {
 
 /// Runs a module under qemu, optimized at `level`: its stdout, and the low
 /// byte of what `main` returned.
-fn run_native(dir: &TempDir, m: &Module, level: Level) -> Result<(Vec<u8>, i64), String> {
+fn run_native((order, qemu): Target, dir: &TempDir, m: &Module, level: Level) -> Result<(Vec<u8>, i64), String> {
     let mut m = m.clone();
-    ryvex_opt::optimize(&mut m, level);
+    ryvex_opt::optimize_for(&mut m, level, order);
     ryvex_ir::verify::module(&m).map_err(|e| e.to_string())?;
-    let exe = ryvex_ppc64::compile_executable(&m).map_err(|e| e.to_string())?;
+    let exe = ryvex_ppc64::compile_executable_in(order, &m).map_err(|e| e.to_string())?;
     let file = dir.0.join("program");
     std::fs::write(&file, exe).unwrap();
     use std::os::unix::fs::PermissionsExt;
@@ -57,7 +61,7 @@ fn run_native(dir: &TempDir, m: &Module, level: Level) -> Result<(Vec<u8>, i64),
     // running it then fails with ETXTBSY for a moment.
     let mut tries = 0;
     let out = loop {
-        match Command::new(QEMU).arg(&file).output() {
+        match Command::new(qemu).arg(&file).output() {
             Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -72,8 +76,8 @@ fn run_native(dir: &TempDir, m: &Module, level: Level) -> Result<(Vec<u8>, i64),
 }
 
 /// What the interpreter gives, as `run_native` reports a run.
-fn interpreted(m: &Module) -> Result<(Vec<u8>, i64), String> {
-    let want = interp::run(m, "main", &[], 50_000_000).expect("the generated programs run");
+fn interpreted((order, _): Target, m: &Module) -> Result<(Vec<u8>, i64), String> {
+    let want = interp::run_in(order, m, "main", &[], 50_000_000).expect("the generated programs run");
     Ok((want.stdout, want.code & 0xff))
 }
 
@@ -81,24 +85,27 @@ const LEVELS: [Level; 2] = [Level::O0, Level::O2];
 
 #[test]
 fn random_programs_run_as_interpreted() {
-    if !have_qemu() {
-        return;
-    }
     let dir = TempDir::new("random");
     let all: Vec<(u64, Module)> = (0..seeds()).map(|s| (s, common::module(s))).collect();
-    for batch in all.chunks(50) {
-        let combined = common::combine(&batch.iter().map(|p| &p.1).collect::<Vec<_>>());
-        let want = interpreted(&combined);
-        for level in LEVELS {
-            let together = run_native(&dir, &combined, level);
-            if together == want {
-                continue;
+    for t in TARGETS {
+        if !have_qemu(t) {
+            continue;
+        }
+        for batch in all.chunks(50) {
+            let combined = common::combine(&batch.iter().map(|p| &p.1).collect::<Vec<_>>());
+            let want = interpreted(t, &combined);
+            for level in LEVELS {
+                let together = run_native(t, &dir, &combined, level);
+                if together == want {
+                    continue;
+                }
+                // Find the program that differs.
+                for (seed, m) in batch {
+                    let on = t.1;
+                    assert_eq!(run_native(t, &dir, m, level), interpreted(t, m), "seed {seed} at {level:?}, {on}\n{m}");
+                }
+                panic!("the programs differ together but not alone at {level:?}, {}: {together:?}", t.1);
             }
-            // Find the program that differs.
-            for (seed, m) in batch {
-                assert_eq!(run_native(&dir, m, level), interpreted(m), "seed {seed} at {level:?}\n{m}");
-            }
-            panic!("the programs differ together but not alone at {level:?}: {together:?}");
         }
     }
 }
@@ -219,9 +226,7 @@ fn random_cfg_function(rng: &mut common::Rng, name: &str) -> String {
 /// Random control flow, reducible or not, with phis on every edge.
 #[test]
 fn random_control_flow_runs_as_interpreted() {
-    if !have_qemu() {
-        return;
-    }
+    let targets: Vec<Target> = TARGETS.into_iter().filter(|&t| have_qemu(t)).collect();
     let dir = TempDir::new("cfg");
     for seed in 0..seeds() / 20 {
         let mut rng = common::Rng::new(seed);
@@ -246,8 +251,15 @@ fn random_control_flow_runs_as_interpreted() {
         text += &main;
         let m = ryvex_ir::parse::module(&text).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
         ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("seed {seed}: {e}\n{text}"));
-        for level in LEVELS {
-            assert_eq!(run_native(&dir, &m, level), interpreted(&m), "seed {seed} at {level:?}\n{text}");
+        for &t in &targets {
+            for level in LEVELS {
+                let on = t.1;
+                assert_eq!(
+                    run_native(t, &dir, &m, level),
+                    interpreted(t, &m),
+                    "seed {seed} at {level:?}, {on}\n{text}"
+                );
+            }
         }
     }
 }

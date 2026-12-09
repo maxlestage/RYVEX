@@ -39,7 +39,7 @@ en = {
   defiler: "Scroll"
   chiffres: [
     {n: 6 t: "fundamental objectives"}
-    {n: 8 t: "architectures with a backend today"}
+    {n: 9 t: "architectures with a backend today"}
     {n: 10 t: "ecosystem tools"}
     {n: 0 t: "lines of C or C++ in the core"}
   ]
@@ -101,9 +101,10 @@ en = {
     {t: "ARM64" s: "Linux · macOS" k: "prio"}
     {t: "RISC-V 64" s: "Linux" k: "prevu"}
     {t: "LoongArch64" s: "Linux" k: "prevu"}
-    {t: "PowerPC64 LE" s: "Linux" k: "prevu"}
+    {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
     {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
     {t: "s390x" s: "Linux" k: "prevu"}
+    {t: "SPARC64" s: "Linux" k: "prevu"}
     {t: "WebAssembly" s: ".wasm modules" k: "prevu"}
     {t: "ARM 32-bit" s: "Planned" k: "ext"}
     {t: "Other architectures" s: "Plugins" k: "plugin"}
@@ -294,7 +295,7 @@ fr = {
   defiler: "Défiler"
   chiffres: [
     {n: 6 t: "objectifs fondamentaux"}
-    {n: 8 t: "architectures avec un backend aujourd'hui"}
+    {n: 9 t: "architectures avec un backend aujourd'hui"}
     {n: 10 t: "outils dans l'écosystème"}
     {n: 0 t: "ligne de C ou de C++ dans le cœur"}
   ]
@@ -356,9 +357,10 @@ fr = {
     {t: "ARM64" s: "Linux · macOS" k: "prio"}
     {t: "RISC-V 64" s: "Linux" k: "prevu"}
     {t: "LoongArch64" s: "Linux" k: "prevu"}
-    {t: "PowerPC64 LE" s: "Linux" k: "prevu"}
+    {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
     {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
     {t: "s390x" s: "Linux" k: "prevu"}
+    {t: "SPARC64" s: "Linux" k: "prevu"}
     {t: "WebAssembly" s: "Modules .wasm" k: "prevu"}
     {t: "ARM 32 bits" s: "Prévu" k: "ext"}
     {t: "Autres architectures" s: "Plugins" k: "plugin"}
@@ -549,7 +551,7 @@ es = {
   defiler: "Desplazar"
   chiffres: [
     {n: 6 t: "objetivos fundamentales"}
-    {n: 8 t: "arquitecturas con un backend hoy"}
+    {n: 9 t: "arquitecturas con un backend hoy"}
     {n: 10 t: "herramientas del ecosistema"}
     {n: 0 t: "líneas de C o C++ en el núcleo"}
   ]
@@ -611,9 +613,10 @@ es = {
     {t: "ARM64" s: "Linux · macOS" k: "prio"}
     {t: "RISC-V 64" s: "Linux" k: "prevu"}
     {t: "LoongArch64" s: "Linux" k: "prevu"}
-    {t: "PowerPC64 LE" s: "Linux" k: "prevu"}
+    {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
     {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
     {t: "s390x" s: "Linux" k: "prevu"}
+    {t: "SPARC64" s: "Linux" k: "prevu"}
     {t: "WebAssembly" s: "Módulos .wasm" k: "prevu"}
     {t: "ARM de 32 bits" s: "Previsto" k: "ext"}
     {t: "Otras arquitecturas" s: "Plugins" k: "plugin"}

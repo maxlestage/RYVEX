@@ -1,6 +1,14 @@
-//! The PowerPC64 backend of RYVEX (little-endian, the instructions of
-//! POWER8): the ELFv2 calling convention, machine code written word by
-//! word, ELF objects and executables without any other tool.
+//! The PowerPC64 backend of RYVEX (the instructions of POWER8): the ELFv2
+//! calling convention, machine code written word by word, ELF objects and
+//! executables without any other tool.
+//!
+//! Both byte orders of the architecture are targets: `ppc64le` ([`Ppc64`],
+//! and every function here that takes no byte order) and `ppc64`
+//! ([`Ppc64be`], the functions that end in `_in`). The big-endian target
+//! follows the ELFv2 convention too, as the distributions built on musl do,
+//! not the older one with function descriptors: the two targets share
+//! everything but the order of the bytes of an instruction word and the
+//! half of its doubleword where an `f32` passed on the stack lies.
 //!
 //! The code does not use a TOC: the address of a symbol is computed from
 //! the address of the instruction that asks for it, so that a function has
@@ -17,9 +25,13 @@ use lower::Signatures;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, MachInst, RegInfo};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
-use ryvex_ir::{Function, Linkage, Module};
+use ryvex_ir::{ByteOrder, Function, Linkage, Module};
 
+/// The backend for little-endian PowerPC64.
 pub struct Ppc64;
+
+/// The backend for big-endian PowerPC64.
+pub struct Ppc64be;
 
 /// What the allocator may use: values that live across calls go to r14 to
 /// r30 and f14 to f29; r11 and r12, f30 and f31 are kept for values in
@@ -83,12 +95,22 @@ impl RegInfo for Regs {
 /// Compiles one function on its own: its calls read the results they name,
 /// taken to be all those of the callee.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    compile(f, &Signatures::new(), 0)
+    compile_function_in(ByteOrder::Little, f)
+}
+
+/// [`compile_function`], for the target of the byte order given.
+pub fn compile_function_in(order: ByteOrder, f: &Function) -> Result<CompiledFunction> {
+    compile(f, &Signatures::new(), 0, order)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
 pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
-    compile(f, &signatures(module), 0)
+    compile_function_of_in(ByteOrder::Little, module, f)
+}
+
+/// [`compile_function_of`], for the target of the byte order given.
+pub fn compile_function_of_in(order: ByteOrder, module: &Module, f: &Function) -> Result<CompiledFunction> {
+    compile(f, &signatures(module), 0, order)
 }
 
 fn signatures(module: &Module) -> Signatures<'_> {
@@ -102,10 +124,16 @@ fn signatures(module: &Module) -> Signatures<'_> {
 /// size.
 #[doc(hidden)]
 pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    compile(f, &Signatures::new(), first_form)
+    compile_function_with_jumps_in(ByteOrder::Little, f, first_form)
 }
 
-fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<CompiledFunction> {
+/// [`compile_function_with_jumps`], for the target of the byte order given.
+#[doc(hidden)]
+pub fn compile_function_with_jumps_in(order: ByteOrder, f: &Function, first_form: u8) -> Result<CompiledFunction> {
+    compile(f, &Signatures::new(), first_form, order)
+}
+
+fn compile(f: &Function, signatures: &Signatures, first_form: u8, order: ByteOrder) -> Result<CompiledFunction> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for PowerPC",
@@ -142,7 +170,7 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<Comp
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
-        let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(2));
+        let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(2));
         asm.prologue(&frame);
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
@@ -166,22 +194,43 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<Comp
     }
 }
 
+/// The object of a module for one of the two targets.
+fn object(arch: Arch, module: &Module) -> Result<Object> {
+    let signatures = signatures(module);
+    let functions =
+        module.functions.iter().map(|f| compile(f, &signatures, 0, arch.byte_order())).collect::<Result<Vec<_>>>()?;
+    Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+}
+
 impl Backend for Ppc64 {
     fn arch(&self) -> Arch {
         Arch::Ppc64le
     }
 
     fn compile(&self, module: &Module) -> Result<Object> {
-        let signatures = signatures(module);
-        let functions = module.functions.iter().map(|f| compile(f, &signatures, 0)).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::Ppc64le, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+        object(Arch::Ppc64le, module)
+    }
+}
+
+impl Backend for Ppc64be {
+    fn arch(&self) -> Arch {
+        Arch::Ppc64
+    }
+
+    fn compile(&self, module: &Module) -> Result<Object> {
+        object(Arch::Ppc64, module)
     }
 }
 
 /// The entry of an executable: calls `main(argc, argv)`, then exits with
 /// what it returned.
 pub fn start(main_returns: bool) -> CompiledFunction {
-    let mut asm = Asm::new(0, vec![]);
+    start_in(ByteOrder::Little, main_returns)
+}
+
+/// [`start`], for the target of the byte order given.
+pub fn start_in(order: ByteOrder, main_returns: bool) -> CompiledFunction {
+    let mut asm = Asm::new(order, 0, vec![]);
     asm.load_w(Width::X, R3, SP, 0); // argc
     asm.addi(R4, SP, 8); // argv
     // The stack pointer on a multiple of 16, then a first frame, which no
@@ -202,11 +251,17 @@ pub fn start(main_returns: bool) -> CompiledFunction {
 
 /// Compiles a module that defines `main` into a static Linux executable.
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
+    compile_executable_in(ByteOrder::Little, module)
+}
+
+/// [`compile_executable`], for the target of the byte order given.
+pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8>> {
     let mut module = module.clone();
     ryvex_codegen::runtime::link_into(&mut module)?;
     let main = module.function("main").ok_or_else(|| ryvex_codegen::Error("no main function".into()))?;
     let returns = main.ret.is_some();
-    let mut obj = Ppc64.compile(&module)?;
-    obj.functions.insert(0, start(returns));
+    let arch = if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le };
+    let mut obj = object(arch, &module)?;
+    obj.functions.insert(0, start_in(order, returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }

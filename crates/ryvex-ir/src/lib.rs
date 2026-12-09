@@ -71,7 +71,8 @@ use std::fmt;
 
 /// The order of the bytes of a value in memory: the least significant
 /// first (x86-64, AArch64, RISC-V, LoongArch, PowerPC64 LE, MIPS64 EL,
-/// WebAssembly) or the most significant first (s390x, MIPS64).
+/// WebAssembly) or the most significant first (s390x, MIPS64, PowerPC64,
+/// SPARC64).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ByteOrder {
     #[default]

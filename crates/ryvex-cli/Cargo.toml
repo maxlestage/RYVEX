@@ -25,6 +25,7 @@ ryvex-la64 = { path = "../ryvex-la64" }
 ryvex-ppc64 = { path = "../ryvex-ppc64" }
 ryvex-mips64 = { path = "../ryvex-mips64" }
 ryvex-s390x = { path = "../ryvex-s390x" }
+ryvex-sparc64 = { path = "../ryvex-sparc64" }
 ryvex-wasm = { path = "../ryvex-wasm" }
 ryvex-sdk = { path = "../ryvex-sdk" }
 ryvex-debug = { path = "../ryvex-debug" }

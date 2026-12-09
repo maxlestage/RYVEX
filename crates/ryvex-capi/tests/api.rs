@@ -482,7 +482,7 @@ fn bad_input_gives_errors_not_crashes() {
         assert_eq!(ryvex_compile(broken.0, RYVEX_ARCH_X86_64, 0, RYVEX_O2, &mut buf), RYVEX_ERR_VERIFY);
         assert!(buf.data.is_null());
         assert_eq!(ryvex_module_optimize(m.0, 7), RYVEX_ERR_INVALID);
-        assert_eq!(ryvex_compile(m.0, 9, 0, RYVEX_O2, &mut buf), RYVEX_ERR_INVALID);
+        assert_eq!(ryvex_compile(m.0, RYVEX_ARCH_SPARC64 + 1, 0, RYVEX_O2, &mut buf), RYVEX_ERR_INVALID);
 
         // No main for an executable.
         let lib = Module::new();

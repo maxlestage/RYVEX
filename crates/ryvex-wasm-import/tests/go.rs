@@ -3,7 +3,9 @@
 //! RYVEX: each must write the same standard output and standard error, and
 //! exit with the same code, as the program compiled natively by Go, for
 //! x86-64, and under qemu for AArch64, RISC-V, LoongArch64, PowerPC64,
-//! MIPS64 (both byte orders) and s390x.
+//! MIPS64 (both byte orders) and s390x. The other big-endian targets,
+//! PowerPC64 and SPARC64, are minutes more of qemu each: they run when the
+//! environment variable `RYVEX_GO_ALL_TARGETS` is set.
 //!
 //! Two of them are also built for Windows (run by wine, where it is
 //! installed) and for macOS: there the executable is linked and read, and
@@ -190,13 +192,15 @@ fn check(name: &str, expect: &str, runs: &[Run]) -> bool {
         m
     };
     let little = import_in(ByteOrder::Little);
-    let big = BIG_ENDIAN.iter().any(|&a| runner(a).is_some()).then(|| import_in(ByteOrder::Big));
+    let big_endian: &[Arch] =
+        if std::env::var_os("RYVEX_GO_ALL_TARGETS").is_some() { &BIG_ENDIAN } else { &[Arch::Mips64, Arch::S390x] };
+    let big = big_endian.iter().any(|&a| runner(a).is_some()).then(|| import_in(ByteOrder::Big));
 
     let mut ran = 0;
     std::thread::scope(|s| {
         let mut threads = vec![];
         let archs = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le, Arch::Mips64el];
-        for arch in archs.into_iter().chain(BIG_ENDIAN) {
+        for arch in archs.into_iter().chain(big_endian.iter().copied()) {
             let Some(qemu) = runner(arch) else {
                 eprintln!("{name}: no way to run {} executables here", arch.name());
                 continue;

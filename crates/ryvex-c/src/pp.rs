@@ -196,6 +196,8 @@ fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
         Arch::Mips64el => "mips64el-linux-gnuabi64",
         Arch::Mips64 => "mips64-linux-gnuabi64",
         Arch::S390x => "s390x-linux-gnu",
+        Arch::Ppc64 => "powerpc64-linux-gnu",
+        Arch::Sparc64 => "sparc64-linux-gnu",
         Arch::Wasm32 => "wasm32",
     };
     let mut dirs = vec![PathBuf::from("/usr/local/include")];
@@ -558,6 +560,25 @@ pub fn predefined(target: Target) -> String {
 ",
             )
         }
+        Arch::Ppc64 => s.push_str(
+            "#define __powerpc__ 1
+#define __powerpc64__ 1
+#define __PPC__ 1
+#define __PPC64__ 1
+#define _ARCH_PPC 1
+#define _ARCH_PPC64 1
+#define _BIG_ENDIAN 1
+#define _CALL_ELF 2
+",
+        ),
+        Arch::Sparc64 => s.push_str(
+            "#define __sparc__ 1
+#define __sparc 1
+#define __sparc_v9__ 1
+#define __sparcv9 1
+#define __arch64__ 1
+",
+        ),
         Arch::S390x => s.push_str(
             "#define __s390__ 1
 #define __s390x__ 1

@@ -22,7 +22,8 @@ b0:
 "#;
 
 /// The targets, with what the program returns on each.
-const TARGETS: [(&str, i32); 5] = [("x86_64", 3), ("aarch64", 3), ("mips64el", 3), ("mips64", 4), ("s390x", 4)];
+const TARGETS: [(&str, i32); 7] =
+    [("x86_64", 3), ("aarch64", 3), ("mips64el", 3), ("mips64", 4), ("s390x", 4), ("ppc64", 4), ("sparc64", 4)];
 
 /// A directory of its own for a test, removed when the test ends.
 struct TempDir(PathBuf);
@@ -120,7 +121,7 @@ fn webassembly_keeps_its_byte_order() {
 fn java_is_refused_on_big_endian_targets() {
     let dir = TempDir::new("java-big-endian");
     std::fs::write(dir.0.join("Hello.class"), [0xca, 0xfe, 0xba, 0xbe]).unwrap();
-    for target in ["mips64", "s390x"] {
+    for target in ["mips64", "s390x", "ppc64", "sparc64"] {
         let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
             .args(["ir", "build", "Hello.class", "--target", target])
             .current_dir(&dir.0)

@@ -206,6 +206,8 @@ impl Compiler {
             (Arch::Mips64el, Output::Executable) => ryvex_mips64::compile_executable(&m)?,
             (Arch::S390x, Output::Executable) => ryvex_s390x::compile_executable(&m)?,
             (Arch::Mips64, Output::Executable) => ryvex_mips64::compile_executable_in(ByteOrder::Big, &m)?,
+            (Arch::Ppc64, Output::Executable) => ryvex_ppc64::compile_executable_in(ByteOrder::Big, &m)?,
+            (Arch::Sparc64, Output::Executable) => ryvex_sparc64::compile_executable(&m)?,
             (Arch::Wasm32, _) => ryvex_wasm::compile_module(&m)?,
             (arch, Output::Object) => {
                 let backend = crate::backend::for_arch(arch).expect("every native architecture has a backend");
