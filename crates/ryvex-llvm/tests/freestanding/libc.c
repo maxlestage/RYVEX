@@ -203,6 +203,52 @@ u128 __multi3(u128 a, u128 b) {
     return ((u128)hi << 64) | lo;
 }
 
+/* Counts of bits, which a compiler calls by these names where the machine
+   has no instruction for them (SPARC64 with LLVM 20 and later). Written
+   with tests and a table, no loop a compiler would turn back into the
+   operation it calls these for. */
+int __clzdi2(unsigned long long x) {
+    int n = 0;
+    if (!(x >> 32)) n += 32, x <<= 32;
+    if (!(x >> 48)) n += 16, x <<= 16;
+    if (!(x >> 56)) n += 8, x <<= 8;
+    if (!(x >> 60)) n += 4, x <<= 4;
+    if (!(x >> 62)) n += 2, x <<= 2;
+    if (!(x >> 63)) n += 1;
+    return n;
+}
+
+int __ctzdi2(unsigned long long x) {
+    int n = 0;
+    if (!(x << 32)) n += 32, x >>= 32;
+    if (!(x << 48)) n += 16, x >>= 16;
+    if (!(x << 56)) n += 8, x >>= 8;
+    if (!(x << 60)) n += 4, x >>= 4;
+    if (!(x << 62)) n += 2, x >>= 2;
+    if (!(x << 63)) n += 1;
+    return n;
+}
+
+int __clzsi2(unsigned x) { return __clzdi2((unsigned long long)x << 32); }
+
+int __ctzsi2(unsigned x) { return __ctzdi2(x | 0x100000000ULL); }
+
+static const unsigned char nibble_bits[16] = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
+
+int __popcountdi2(unsigned long long x) {
+    return nibble_bits[x & 15] + nibble_bits[x >> 4 & 15] + nibble_bits[x >> 8 & 15] + nibble_bits[x >> 12 & 15] +
+           nibble_bits[x >> 16 & 15] + nibble_bits[x >> 20 & 15] + nibble_bits[x >> 24 & 15] +
+           nibble_bits[x >> 28 & 15] + nibble_bits[x >> 32 & 15] + nibble_bits[x >> 36 & 15] +
+           nibble_bits[x >> 40 & 15] + nibble_bits[x >> 44 & 15] + nibble_bits[x >> 48 & 15] +
+           nibble_bits[x >> 52 & 15] + nibble_bits[x >> 56 & 15] + nibble_bits[x >> 60 & 15];
+}
+
+int __popcountsi2(unsigned x) { return __popcountdi2(x); }
+
+int __paritydi2(unsigned long long x) { return __popcountdi2(x) & 1; }
+
+int __paritysi2(unsigned x) { return __popcountdi2(x) & 1; }
+
 /* An integer of 128 bits as a float: its two halves, added. */
 double __floatuntidf(u128 x) {
     return (double)(unsigned long long)(x >> 64) * 18446744073709551616.0 + (double)(unsigned long long)x;

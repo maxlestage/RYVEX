@@ -480,9 +480,12 @@ pub struct Settled {
 ///   one takes the next two places, whatever they are.
 /// - ELFv2: a structure aligned on 16 bytes, which clang passes as an array
 ///   (`[2 x i128]`). An `i128` alone is not aligned.
-/// - SPARC64: a variable argument aligned on 16 bytes (an `i128`), which
-///   the `va_arg` of clang 20 and later looks for at an address so aligned.
-///   Every value takes places there, floats included.
+/// - SPARC64: any argument aligned on 16 bytes (an `i128`), named or
+///   variable, as LLVM 20 and later pass it, and as the `va_arg` of their
+///   clang looks for it. Their data layout says so (`i128:128`); before,
+///   an `i128` was aligned on 8 bytes and took the next two places, which
+///   [`Layout::align`] gives too for a layout without `i128:128`. Every
+///   value takes places there, floats included.
 ///
 /// `types` are the LLVM types of the arguments, of which `named` are not
 /// variable.
@@ -497,6 +500,7 @@ pub fn align(lay: &Layout, types: &[&Ty], passes: &mut [Pass], named: usize) -> 
         let wanted = matches!(pass, Pass::Leaves(_))
             && match abi {
                 Abi::Elfv2 => matches!(lay.resolve(ty)?, Ty::Array(..)),
+                Abi::V9 => true,
                 _ => i >= named,
             }
             && lay.align(ty)? == 16;

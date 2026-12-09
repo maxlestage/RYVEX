@@ -389,10 +389,10 @@ impl Bare {
         }
     }
 
-    /// The clang that writes the objects of reference, if it, the linker
-    /// and the emulator are there; says which one is not. A clang built
-    /// without the code generator of a target still writes LLVM IR for it:
-    /// the objects are then those of another clang of this machine.
+    /// The clang that writes the objects of reference and the IR, if it,
+    /// the linker and the emulator are there; says which one is not. For a
+    /// target the code generator of `clang` lacks, both are those of
+    /// another clang of this machine.
     fn tools(&self, test: &str, dir: &TempDir) -> Option<&'static str> {
         let missing = [C.compiler, "ld.lld", self.qemu].into_iter().find(|t| !works(t, &["--version"]));
         if let Some(tool) = missing {
@@ -427,12 +427,22 @@ impl Bare {
         self.clang(cc, src, level, &flags, out)
     }
 
-    /// A C file as clang's LLVM IR, imported: the module as it is, and
-    /// optimized.
-    fn imported(&self, src: &Path, level: &str, more: &[&str], ll: &Path) -> Result<(Module, Module), String> {
+    /// A C file as LLVM IR of the clang given, imported: the module as it
+    /// is, and optimized. The IR is of the clang that writes the objects:
+    /// the conventions of a target change between versions of LLVM (an
+    /// `i128` argument of SPARC64 starts at an even doubleword since LLVM
+    /// 20), and RYVEX follows those of the IR it imports.
+    fn imported(
+        &self,
+        cc: &str,
+        src: &Path,
+        level: &str,
+        more: &[&str],
+        ll: &Path,
+    ) -> Result<(Module, Module), String> {
         let mut flags = vec!["-S", "-emit-llvm"];
         flags.extend(more);
-        self.clang(C.compiler, src, level, &flags, ll)?;
+        self.clang(cc, src, level, &flags, ll)?;
         import(&std::fs::read_to_string(ll).unwrap(), self.arch)
     }
 
@@ -513,10 +523,10 @@ fn run_bare(bare: &Bare) {
     let mut skipped = 0;
     for src in sources("c", "c") {
         let name = src.file_stem().unwrap().to_string_lossy().into_owned();
-        // clang 18, the one that generates code for SPARC64, gets signed
-        // divisions of 32 bits or less wrong there (-77 / 45 gives
-        // 2147483647): its program of reference prints other values at
-        // each level, none those of every other target.
+        // clang 18 gets signed divisions of 32 bits or less wrong on
+        // SPARC64 (-77 / 45 gives 2147483647): its program of reference
+        // prints other values at each level, none those of every other
+        // target. Left out there whatever the clang.
         if bare.arch == Arch::Sparc64 && name == "arith" {
             eprintln!("skip {name} ({}): clang 18 miscompiles its signed divisions", bare.arch.name());
             skipped += 3;
@@ -534,7 +544,7 @@ fn run_bare(bare: &Bare) {
                 if want.0.is_empty() {
                     return Err(format!("the program of clang prints nothing: status {}", want.1));
                 }
-                let (plain, opt) = bare.imported(&src, level, &renamed, &dir.path(&format!("{tag}.ll")))?;
+                let (plain, opt) = bare.imported(cc, &src, level, &renamed, &dir.path(&format!("{tag}.ll")))?;
                 for (what, m) in [("", &plain), ("-opt", &opt)] {
                     let o = dir.path(&format!("{tag}{what}.o"));
                     bare.object(m, &o)?;
@@ -599,7 +609,7 @@ fn calls_bare(bare: &Bare) {
     for level in ["-O0", "-O2"] {
         let modules = [0, 1].map(|i| {
             let ll = dir.path(&format!("{}{level}.ll", ["a", "b"][i]));
-            bare.imported(&abi, level, &sides[i], &ll).unwrap_or_else(|e| panic!("{}: {e}", bare.arch.name()))
+            bare.imported(cc, &abi, level, &sides[i], &ll).unwrap_or_else(|e| panic!("{}: {e}", bare.arch.name()))
         });
         for (what, optimized) in [("", false), ("-opt", true)] {
             let by_ryvex = [0, 1].map(|i| {
@@ -640,11 +650,8 @@ fn wide_bare(bare: &Bare) {
     bare.compiled(cc, &libc_c, "-O2", &["-fno-math-errno"], &libc).unwrap();
     // clang for MIPS passes a variable `__int128` in the next two
     // registers, and its `va_arg` looks for it in an aligned pair: the two
-    // sides of clang itself do not agree there. For SPARC64 the objects are
-    // of clang 18, whose `va_arg` reads a variable `__int128` at the next
-    // doubleword, and the IR of a later clang, whose `va_arg` aligns it on
-    // 16 bytes (as GCC does): RYVEX follows the IR it imports.
-    let unaligned = matches!(bare.arch, Arch::Mips64 | Arch::Mips64el | Arch::Sparc64);
+    // sides of clang itself do not agree there.
+    let unaligned = matches!(bare.arch, Arch::Mips64 | Arch::Mips64el);
     let more: &[&str] = if unaligned { &["-DNO_VARIABLE"] } else { &[] };
     let sides = [[&["-DSIDE_A", "-Dmain=test_main"][..], more].concat(), more.to_vec()];
     let by_clang = [dir.path("a.clang.o"), dir.path("b.clang.o")];
@@ -662,7 +669,7 @@ fn wide_bare(bare: &Bare) {
     for level in ["-O0", "-O2"] {
         let modules = [0, 1].map(|i| {
             let ll = dir.path(&format!("{}{level}.ll", ["a", "b"][i]));
-            bare.imported(&wide, level, &sides[i], &ll).unwrap_or_else(|e| panic!("{}: {e}", bare.arch.name()))
+            bare.imported(cc, &wide, level, &sides[i], &ll).unwrap_or_else(|e| panic!("{}: {e}", bare.arch.name()))
         });
         for (what, optimized) in [("", false), ("-opt", true)] {
             let by_ryvex = [0, 1].map(|i| {

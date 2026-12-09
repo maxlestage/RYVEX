@@ -518,3 +518,40 @@ fn a_float_and_an_int_in_one_doubleword_are_refused_on_sparc64() {
     verify::module(&m).unwrap();
     assert_eq!(m.function("sum").unwrap().params, [ryvex_ir::Type::F64]);
 }
+
+/// SPARC64: an `i128` argument starts at an even doubleword when the data
+/// layout aligns `i128` on 16 bytes (`i128:128`, clang 20 and later, whose
+/// LLVM passes it so), and at the next one otherwise (clang 18): in the
+/// definition, in a call, and among variable arguments. Each doubleword is
+/// a parameter of RYVEX, the one skipped too.
+#[test]
+fn an_i128_argument_of_sparc64_is_aligned_as_its_data_layout_says() {
+    let body = "target triple = \"sparc64-unknown-linux-gnu\"\n\
+                define i64 @second(i64 %a, i128 %b) {\n  %t = trunc i128 %b to i64\n  \
+                %s = add i64 %a, %t\n  ret i64 %s\n}\n\
+                declare i64 @variable(i32, ...)\n\
+                define i64 @calls(i128 %x) {\n  %1 = call i64 @second(i64 1, i128 %x)\n  \
+                %2 = call i64 (i32, ...) @variable(i32 signext 3, i128 %x, i64 11)\n  \
+                %3 = add i64 %1, %2\n  ret i64 %3\n}\n";
+    use ryvex_ir::{Inst, Type::I64};
+    for (layout, padded) in [("E-m:e-i64:64-i128:128-n32:64-S128", true), ("E-m:e-i64:64-n32:64-S128", false)] {
+        let text = format!("target datalayout = \"{layout}\"\n{body}");
+        let m = ryvex_llvm::import(&text, Arch::Sparc64).unwrap_or_else(|e| panic!("{layout}: {e}"));
+        verify::module(&m).unwrap();
+        // `a` at 0, `b` at 2 and 3 after an unused 1; or at 1 and 2.
+        let second = m.function("second").unwrap();
+        assert_eq!(second.params, vec![I64; 3 + padded as usize], "{layout}");
+        let calls = m.function("calls").unwrap();
+        let args: Vec<usize> = calls
+            .insts
+            .iter()
+            .filter_map(|i| match &i.inst {
+                Inst::Call(_, args, _) => Some(args.len()),
+                _ => None,
+            })
+            .collect();
+        // `second`: 1, then the word skipped, then `x`; `variable`: 3, the
+        // word skipped, `x`, 11.
+        assert_eq!(args, [3 + padded as usize, 4 + padded as usize], "{layout}");
+    }
+}
