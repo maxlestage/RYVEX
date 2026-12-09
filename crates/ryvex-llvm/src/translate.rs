@@ -242,6 +242,7 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     for p in &f.params {
         passes.push(abi::pass(lay, &p.ty, &p.attrs, None)?);
     }
+    abi::halves(&mut passes, f.params.len())?;
     let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
     let settled = abi::settle(lay, &types, &mut passes, f.params.first().is_some_and(|p| p.attrs.sret.is_some()))?;
     abi::align(lay, &types, &mut passes, types.len())?;
@@ -998,6 +999,9 @@ impl<'a, 'm> Fx<'a, 'm> {
         let params: Vec<Value> =
             sig.placed.types.iter().enumerate().map(|(i, &t)| self.push(Inst::Param(i as u32), Some(t))).collect();
         let mut k = 0;
+        // The second half of the doubleword of a pair, for the parameter
+        // after it.
+        let mut joined = None;
         for (p, pass) in lf.params.iter().zip(&sig.passes) {
             let n = pass.pieces().len();
             let mut mine: Vec<Value> = sig.placed.order[k..k + n].iter().map(|&i| params[i]).collect();
@@ -1034,6 +1038,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                     let v = self.bin_k(BinOp::LShr, mine[0], 64 - *bits as u64);
                     vec![self.resize(v, container(*bits))]
                 }
+                Pass::Pair { first, second, .. } => {
+                    let (hi, lo) = self.unpair(mine[0], *first, *second);
+                    joined = lo;
+                    vec![hi]
+                }
+                Pass::Joined => vec![joined.take().expect("the first half before")],
+                Pass::Half(_) => unreachable!("paired"),
                 Pass::Words { size, .. } => {
                     let s = self.slot(size.next_multiple_of(8), 8)?;
                     for (j, &w) in mine.iter().enumerate() {
@@ -1287,7 +1298,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             // at the address its place would have in memory, a multiple of
             // 16 for an even place, where a value aligned on 16 bytes is
             // looked for.
-            Abi::Win64 | Abi::Apple64 | Abi::Elfv2 | Abi::N64 => {
+            Abi::Win64 | Abi::Apple64 | Abi::Elfv2 | Abi::N64 | Abi::V9 => {
                 let named = placed.types.len() - placed.va_words.len();
                 let odd = match self.cx.abi {
                     Abi::Apple64 => odd_stack,
@@ -2299,14 +2310,25 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
             }
         }
+        abi::halves(&mut passes, nfixed)?;
         abi::settle(self.lay(), &types, &mut passes, sret_arg)?;
         abi::align(self.lay(), &types, &mut passes, nfixed)?;
         let mut pieces = vec![];
         let mut values = vec![];
         let mut named = 0;
+        // The first half of the doubleword of a pair, until the second.
+        let mut half: Option<(Type, Value)> = None;
         for (i, (a, pass)) in args.iter().zip(&passes).enumerate() {
             let vs = self.operand(&a.ty, &a.value)?;
-            values.extend(self.lower_arg(pass, &a.ty, vs)?);
+            match pass {
+                Pass::Pair { image, second: Some(_), .. } => half = Some((*image, vs[0])),
+                Pass::Pair { image, second: None, .. } => values.push(self.doubleword(*image, vs[0], None)),
+                Pass::Joined => {
+                    let (image, hi) = half.take().expect("the first half before");
+                    values.push(self.doubleword(image, hi, Some(vs[0])));
+                }
+                _ => values.extend(self.lower_arg(pass, &a.ty, vs)?),
+            }
             pieces.extend(pass.pieces());
             if i < nfixed {
                 named = pieces.len();
@@ -2398,6 +2420,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
+            RetForm::Packed => {
+                let mut out = vec![];
+                for (image, places) in abi::packed(self.lay(), ty)? {
+                    out.push(match places[..] {
+                        [a, b] => self.doubleword(image, vals[a], Some(vals[b])),
+                        [a] if self.ty(vals[a]).bits() == 32 => self.doubleword(image, vals[a], None),
+                        [a] => vals[a],
+                        _ => unreachable!("a doubleword of one or two values"),
+                    });
+                }
+                out
+            }
         })
     }
 
@@ -2424,7 +2458,55 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
+            RetForm::Packed => {
+                let leaves = self.leaves(ty)?;
+                let mut out = vec![None; leaves.len()];
+                let wire: Vec<Type> = self.lay().wire(&leaves).into_iter().map(|i| leaves[i].ty).collect();
+                for ((_, places), &w) in abi::packed(self.lay(), ty)?.iter().zip(&vals) {
+                    match places[..] {
+                        [a, b] => {
+                            let (hi, lo) = self.unpair(w, wire[a], Some(wire[b]));
+                            out[a] = Some(hi);
+                            out[b] = lo;
+                        }
+                        [a] if wire[a].bits() == 32 => out[a] = Some(self.unpair(w, wire[a], None).0),
+                        [a] => out[a] = Some(w),
+                        _ => unreachable!("a doubleword of one or two values"),
+                    }
+                }
+                out.into_iter().map(|v| v.expect("every leaf")).collect()
+            }
         })
+    }
+
+    /// The doubleword of SPARC64 of two halves of 32 bits (an `i32` or a
+    /// `float`), the first in its upper bits, as a value of type `image`.
+    fn doubleword(&mut self, image: Type, hi: Value, lo: Option<Value>) -> Value {
+        let bits = |s: &mut Self, v: Value| {
+            let v = if s.ty(v) == Type::F32 { s.cast(CastOp::Bitcast, v, Type::I32) } else { v };
+            s.resize(v, Type::I64)
+        };
+        let h = bits(self, hi);
+        let mut w = self.bin_k(BinOp::Shl, h, 32);
+        if let Some(lo) = lo {
+            let l = bits(self, lo);
+            w = self.bin(BinOp::Or, w, l);
+        }
+        if image == Type::F64 { self.cast(CastOp::Bitcast, w, Type::F64) } else { w }
+    }
+
+    /// The opposite of [`Fx::doubleword`]: the halves of a doubleword, of the
+    /// types given.
+    fn unpair(&mut self, w: Value, first: Type, second: Option<Type>) -> (Value, Option<Value>) {
+        let w = if self.ty(w) == Type::F64 { self.cast(CastOp::Bitcast, w, Type::I64) } else { w };
+        let half = |s: &mut Self, v: Value, t: Type| {
+            let v = s.resize(v, Type::I32);
+            if t == Type::F32 { s.cast(CastOp::Bitcast, v, Type::F32) } else { v }
+        };
+        let h = self.bin_k(BinOp::LShr, w, 32);
+        let hi = half(self, h, first);
+        let lo = second.map(|t| half(self, w, t));
+        (hi, lo)
     }
 
     /// An integer of `bits` bits extended to the type `to`.
@@ -2547,6 +2629,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 words
             }
             Pass::Stack(inner) => self.lower_arg(inner, ty, vs)?,
+            Pass::Half(_) | Pass::Pair { .. } | Pass::Joined => unreachable!("lowered by the call"),
             Pass::FloatAsInt(t) => {
                 let v = vs[0];
                 if *t == Type::F32 {

@@ -474,9 +474,47 @@ define i64 @main() {
         let out = interp::run(&m, "main", &[], 1_000_000).unwrap();
         assert_eq!(out.code, 42, "{}", arch.name());
     }
-    // Big-endian PowerPC64 and SPARC64 have backends, not conventions here.
+    // The big-endian targets of the positional conventions: PowerPC64
+    // (ELFv2) and SPARC64.
     for arch in [Arch::Ppc64, Arch::Sparc64] {
-        let e = ryvex_llvm::import(text, arch).expect_err(arch.name());
-        assert!(e.message.contains(&format!("importing LLVM IR for {}-linux is not supported", arch.name())), "{e}");
+        let m = ryvex_llvm::import(text, arch).unwrap_or_else(|e| panic!("{}: {e}", arch.name()));
+        verify::module(&m).unwrap();
+        let out = interp::run_in(arch.byte_order(), &m, "main", &[], 1_000_000).unwrap();
+        assert_eq!(out.code, 42, "{}", arch.name());
     }
+}
+
+/// SPARC64: what clang writes for `struct fi { float f; int i; }` passed and
+/// returned by value. The `int` shares a doubleword with the `float` and
+/// comes as an `i32 inreg` after it, as the padding after a last `float`
+/// does: LLVM puts it in an integer register, the `float` in a float one,
+/// and the importer, which cannot tell the two cases apart, refuses both
+/// rather than pass one of them wrong.
+#[test]
+fn a_float_and_an_int_in_one_doubleword_are_refused_on_sparc64() {
+    let head = "target datalayout = \"E-m:e-i64:64-i128:128-n32:64-S128\"\n\
+                target triple = \"sparc64-unknown-linux-gnu\"\n\
+                %struct.fi = type { float, i32 }\n";
+    let parameter = "define dso_local signext i32 @take(float inreg %0, i32 inreg %1) {\n\
+                     %3 = fptosi float %0 to i32\n  %4 = add nsw i32 %1, %3\n  ret i32 %4\n}\n";
+    let result = "define dso_local inreg %struct.fi @give(i32 noundef signext %0) {\n  \
+                  %2 = insertvalue %struct.fi { float 1.500000e+00, i32 poison }, i32 %0, 1\n  \
+                  ret %struct.fi %2\n}\n";
+    let call = "declare signext i32 @take(float inreg, i32 inreg)\n\
+                define dso_local signext i32 @main() {\n  \
+                %1 = call signext i32 @take(float inreg 1.500000e+00, i32 inreg 7)\n  ret i32 %1\n}\n";
+    for (what, body) in [("an argument", parameter), ("a result", result), ("an argument", call)] {
+        let e = ryvex_llvm::import(&format!("{head}{body}"), Arch::Sparc64).expect_err(what);
+        assert!(
+            e.message.contains(&format!("a `float` and an `i32` in one doubleword of {what} (`inreg`, SPARC64)"))
+                && e.message.contains("struct { float f; int i; }"),
+            "{e}"
+        );
+    }
+    // Two floats share theirs, as an image of its bytes.
+    let pair = "define dso_local float @sum(float inreg %0, float inreg %1) {\n  \
+                %3 = fadd float %0, %1\n  ret float %3\n}\n";
+    let m = ryvex_llvm::import(&format!("{head}{pair}"), Arch::Sparc64).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.function("sum").unwrap().params, [ryvex_ir::Type::F64]);
 }

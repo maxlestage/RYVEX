@@ -39,7 +39,15 @@ struct s2 { short a; };
 struct s2c { signed char a; unsigned char b; };
 struct s3 { signed char a[3]; };
 struct s4 { int a; };
+/* With PAIRED_FLOATS (the importer of LLVM IR on SPARC64), no float ends
+   alone in a doubleword: clang passes the padding after one as an `i32`
+   that the IR does not tell from an `int`, which the importer refuses. A
+   second float, not hashed, takes its place. */
+#ifdef PAIRED_FLOATS
+struct s4f { float a, pad; };
+#else
 struct s4f { float a; };
+#endif
 struct s4m { short a; signed char b; };
 struct s5 { signed char a[5]; };
 struct s6 { short a[3]; };
@@ -47,23 +55,41 @@ struct s7 { signed char a[7]; };
 struct s8 { i64 a; };
 struct s8d { double a; };
 struct s8ff { float a, b; };
+/* SPARC passes a float and an integer that share a doubleword in both kinds
+   of registers, which RYVEX refuses: integers stand in for the floats. */
+#ifdef __sparc__
+struct s8if { int a; int b; };
+#else
 struct s8if { int a; float b; };
+#endif
 struct s8p { signed char a; int b; };
 struct s9 { signed char a[9]; };
 struct s12 { int a, b, c; };
+#ifdef PAIRED_FLOATS
+struct s12f { float a, b, c, pad; };
+#else
 struct s12f { float a, b, c; };
+#endif
 struct s16 { i64 a, b; };
 struct s16d { double a, b; };
 struct s16id { i64 a; double b; };
 struct s16di { double a; i64 b; };
 struct s16f { float a, b, c, d; };
 struct s16p { signed char a; double b; };
+#ifdef __sparc__
+struct s16m { int a; int b; double c; };
+#else
 struct s16m { float a; int b; double c; };
+#endif
 struct s20 { int a[5]; };
 struct s20f { float a[5]; };
 struct s24 { i64 a, b, c; };
 struct s24d { double a, b, c; };
+#ifdef PAIRED_FLOATS
+struct s24m { double a; float b, pad; i64 c; };
+#else
 struct s24m { double a; float b; i64 c; };
+#endif
 struct s32d { double a, b, c, d; };
 struct s40 { i64 a[5]; };
 struct nest { struct s8ff a; struct s4f b; };

@@ -15,8 +15,9 @@ FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
 rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
 optimizer and backends do the rest. A module is built for the target its
 triple names, whose calling conventions it follows: Linux on every
-architecture below but ppc64 and sparc64, Windows on x86-64 (the triples of MSVC and of MinGW)
-and macOS on both of its architectures. A Linux executable is linked with
+architecture below but wasm32 (ppc64 in the ELFv2 convention), Windows on
+x86-64 (the triples of MSVC and of MinGW) and macOS on both of its
+architectures. A Linux executable is linked with
 the system C compiler (cc), so it can use libc; one from C++ with c++, for
 the C++ runtime; one from Swift (swiftc -emit-ir, x86-64) with swiftc, for
 the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C

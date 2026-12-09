@@ -3,8 +3,8 @@
 //! same programs compiled by `cc -O0` alone: what they print and their exit
 //! status. The programs that need no C library also run as static
 //! executables of RYVEX and in its interpreter, and, for the other
-//! architectures (AArch64, RISC-V, LoongArch64, PowerPC64, MIPS64 in both
-//! byte orders, s390x), under the `qemu` of each. The tests are skipped,
+//! architectures (AArch64, RISC-V, LoongArch64, PowerPC64 and MIPS64 in
+//! both byte orders, s390x, SPARC64), under the `qemu` of each. The tests are skipped,
 //! with a message, when the tools are missing.
 //!
 //! The programs are those of `tests/c` and `tests/real`, and those of
@@ -355,6 +355,8 @@ fn check_cross(p: &Program, arch: Arch, dir: &TempDir) -> Result<String, String>
         Arch::Mips64el => ("mips64el-linux-gnuabi64", "qemu-mips64el"),
         Arch::Mips64 => ("mips64-linux-gnuabi64", "qemu-mips64"),
         Arch::S390x => ("s390x-linux-gnu", "qemu-s390x"),
+        Arch::Ppc64 => ("powerpc64-linux-gnu", "qemu-ppc64"),
+        Arch::Sparc64 => ("sparc64-linux-gnu", "qemu-sparc64"),
         _ => ("riscv64-linux-gnu", "qemu-riscv64"),
     };
     let have_qemu = works(qemu, &["--version"]);
@@ -371,6 +373,8 @@ fn check_cross(p: &Program, arch: Arch, dir: &TempDir) -> Result<String, String>
             Arch::Mips64el => ryvex_mips64::Mips64el.compile(&m),
             Arch::Mips64 => ryvex_mips64::Mips64.compile(&m),
             Arch::S390x => ryvex_s390x::S390x.compile(&m),
+            Arch::Ppc64 => ryvex_ppc64::Ppc64be.compile(&m),
+            Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(&m),
             _ => ryvex_rv64::Rv64.compile(&m),
         }
         .map_err(|e| format!("{lname}: backend: {e}"))?;
@@ -386,6 +390,8 @@ fn check_cross(p: &Program, arch: Arch, dir: &TempDir) -> Result<String, String>
                 Arch::Ppc64le => ryvex_ppc64::compile_executable(&m),
                 Arch::Mips64el | Arch::Mips64 => ryvex_mips64::compile_executable_in(arch.byte_order(), &m),
                 Arch::S390x => ryvex_s390x::compile_executable(&m),
+                Arch::Ppc64 => ryvex_ppc64::compile_executable_in(ryvex_ir::ByteOrder::Big, &m),
+                Arch::Sparc64 => ryvex_sparc64::compile_executable(&m),
                 _ => ryvex_rv64::compile_executable(&m),
             }
             .map_err(|e| format!("{lname}: executable: {e}"))?;
@@ -436,6 +442,16 @@ fn c_programs_for_mips64() {
 #[test]
 fn c_programs_for_s390x() {
     run_all("s390x", |p, dir| check_cross(p, Arch::S390x, dir));
+}
+
+#[test]
+fn c_programs_for_ppc64() {
+    run_all("ppc64", |p, dir| check_cross(p, Arch::Ppc64, dir));
+}
+
+#[test]
+fn c_programs_for_sparc64() {
+    run_all("sparc64", |p, dir| check_cross(p, Arch::Sparc64, dir));
 }
 
 /// `__int128` is refused with a diagnostic, not miscompiled.

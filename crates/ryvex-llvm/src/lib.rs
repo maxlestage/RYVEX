@@ -8,10 +8,13 @@
 //! layout of `va_list`): the IR is imported for that target only, the one its
 //! `target triple` names ([`triple_target`]).
 //!
-//! The targets are those RYVEX has a backend for, but big-endian PowerPC64
-//! and SPARC64: Linux on x86-64, AArch64, RISC-V, LoongArch64, PowerPC64
-//! (little-endian, ELFv2), MIPS64 (n64, both byte orders) and s390x; Windows on x86-64 (the triples of MSVC and of
-//! MinGW); macOS on Apple Silicon and on x86-64. [`import`] imports for
+//! The targets are those RYVEX has a backend for: Linux on x86-64, AArch64,
+//! RISC-V, LoongArch64, PowerPC64 (ELFv2, both byte orders), MIPS64 (n64,
+//! both byte orders), s390x and SPARC64 (V9); Windows on x86-64 (the
+//! triples of MSVC and of MinGW); macOS on Apple Silicon and on x86-64.
+//! Big-endian PowerPC64 is taken to follow ELFv2, as clang does for musl
+//! (`-mabi=elfv2`): the IR does not tell it from ELFv1, the convention of
+//! its triple with glibc. [`import`] imports for
 //! Linux; [`import_for`] for a system too, and tells what the code
 //! generation for Apple Silicon must know about the calls of the module
 //! ([`Imported::variadic`]). What a target cannot have is refused, and

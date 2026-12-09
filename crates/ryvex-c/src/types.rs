@@ -1,8 +1,9 @@
 //! The types of C, and the layout of structures and unions: LP64, as the
 //! System V ABIs of the Linux targets and those of macOS lay them out, or
 //! LLP64 with the layout of the Microsoft compiler for Windows
-//! ([`Types::ms_layout`]). The big-endian targets (s390x, mips64) differ by
-//! the bits of a bit-field in its unit only ([`Types::big_endian`]).
+//! ([`Types::ms_layout`]). The big-endian targets (s390x, mips64, ppc64,
+//! sparc64) differ by the bits of a bit-field in its unit only
+//! ([`Types::big_endian`]).
 //!
 //! `const` and `restrict` are not part of a type: they change neither the
 //! layout nor the code RYVEX generates (the parser remembers `const` for the

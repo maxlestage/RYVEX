@@ -11,8 +11,8 @@ usage: ryvex cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR] [-
 
   -c               write a relocatable object (FILE.o, FILE.obj for Windows) instead of an executable
   -o OUT           the output (default: a.out, a.exe for Windows, or the object of FILE with -c)
-  --target TARGET  x86_64 (default on this host), aarch64, riscv64, loongarch64, ppc64le, mips64el,
-                   mips64, s390x: Linux; aarch64-macos, x86_64-macos, x86_64-windows
+  --target TARGET  x86_64 (default on this host), aarch64, riscv64, loongarch64, ppc64le, ppc64 (ELFv2),
+                   mips64el, mips64, s390x, sparc64: Linux; aarch64-macos, x86_64-macos, x86_64-windows
   --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX
   --import ...     Windows: the functions named are taken from that library
   --print-headers DIR
@@ -120,8 +120,8 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 let target = Target::parse(&name).ok_or_else(|| format!("unknown target {name}"))?;
                 (opts.arch, opts.os) = (target.arch, target.os);
                 if opts.arch == Arch::Wasm32 {
-                    return Err("ryvex cc compiles for x86_64, aarch64, riscv64, loongarch64, ppc64le, mips64el, \
-                                mips64 and s390x"
+                    return Err("ryvex cc compiles for x86_64, aarch64, riscv64, loongarch64, ppc64le, ppc64, \
+                                mips64el, mips64, s390x and sparc64"
                         .into());
                 }
                 if ryvex_c::abi::Conv::of(target).is_none() && target.os != Os::Linux {

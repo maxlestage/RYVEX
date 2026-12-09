@@ -1,5 +1,5 @@
-//! C for Linux on RISC-V, LoongArch64, PowerPC64 (little-endian), MIPS64
-//! (both byte orders) and s390x, run under qemu:
+//! C for Linux on RISC-V, LoongArch64, PowerPC64 and MIPS64 (both byte
+//! orders), s390x and SPARC64, run under qemu:
 //!
 //! - the calling convention of each at work between ryvex-c and clang: the
 //!   two sides of `abi/abi.c` and of `abi/registers.c`, compiled by ryvex-c
@@ -14,7 +14,11 @@
 //!   byte order of `<endian.h>`, the sign of `char`, the sizes.
 //!
 //! `long double` is left out of these programs (`-DWIDE=double`): the
-//! targets have one of 128 bits, ryvex-c one of 64.
+//! targets have one of 128 bits, ryvex-c one of 64. On SPARC64 the
+//! structures with a float and an integer in one doubleword, which RYVEX
+//! refuses, have integers in the place of their floats, and structures of
+//! doubles stand in for those of floats among variable arguments, which
+//! clang passes in float registers where `va_arg` does not read them.
 //!
 //! The tests are skipped, with a message, when the tools are missing.
 
@@ -98,6 +102,17 @@ const MIPS64: Machine = Machine {
 };
 const S390X: Machine =
     Machine { arch: Arch::S390x, triple: "s390x-linux-gnu", qemu: "qemu-s390x", flags: &[], link: &[] };
+/// Big-endian PowerPC64 with the ELFv2 convention and a `long double` of
+/// 64 bits, as on musl (whose triple wants the headers of musl).
+const PPC64: Machine = Machine {
+    arch: Arch::Ppc64,
+    triple: "powerpc64-linux-gnu",
+    qemu: "qemu-ppc64",
+    flags: &["-fno-pic", "-mabi=elfv2", "-mlong-double-64"],
+    link: &["--no-power10-stubs"],
+};
+const SPARC64: Machine =
+    Machine { arch: Arch::Sparc64, triple: "sparc64-linux-gnu", qemu: "qemu-sparc64", flags: &["-fno-pic"], link: &[] };
 
 fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
@@ -125,6 +140,8 @@ impl Machine {
             Arch::Ppc64le => ryvex_ppc64::Ppc64.compile(m),
             Arch::Mips64el => ryvex_mips64::Mips64el.compile(m),
             Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
+            Arch::Ppc64 => ryvex_ppc64::Ppc64be.compile(m),
+            Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
             _ => ryvex_s390x::S390x.compile(m),
         }
         .unwrap_or_else(|e| panic!("{}: backend: {e}", self.name()))
@@ -140,6 +157,8 @@ impl Machine {
             Arch::Ppc64le => ryvex_ppc64::start(true),
             Arch::Mips64el => ryvex_mips64::start_in(ByteOrder::Little, true),
             Arch::Mips64 => ryvex_mips64::start_in(ByteOrder::Big, true),
+            Arch::Ppc64 => ryvex_ppc64::start_in(ByteOrder::Big, true),
+            Arch::Sparc64 => ryvex_sparc64::start(true),
             _ => ryvex_s390x::start(true),
         }
     }
@@ -209,6 +228,13 @@ b0:
 "#,
         )
         .unwrap();
+        // Every function of the runtime, whether this module calls it or
+        // not: the code of clang may.
+        for f in ryvex_codegen::runtime::module().functions {
+            if !system.defines(&f.name) {
+                system.functions.push(f);
+            }
+        }
         ryvex_codegen::runtime::link_into(&mut system).unwrap();
         let mut obj = self.backend(&system);
         for f in &mut obj.functions {
@@ -353,6 +379,8 @@ _Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "
         (MIPS64EL, false, true),
         (MIPS64, true, true),
         (S390X, true, false),
+        (PPC64, true, false),
+        (SPARC64, true, true),
     ] {
         let defines = [format!("BIG={}", u8::from(big)), format!("SIGNED={}", u8::from(signed))];
         let defines: Vec<&str> = defines.iter().map(String::as_str).collect();
@@ -407,4 +435,14 @@ fn ryvex_c_and_clang_call_each_other_on_mips64() {
 #[test]
 fn ryvex_c_and_clang_call_each_other_on_s390x() {
     calling_convention(S390X);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_ppc64() {
+    calling_convention(PPC64);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_sparc64() {
+    calling_convention(SPARC64);
 }

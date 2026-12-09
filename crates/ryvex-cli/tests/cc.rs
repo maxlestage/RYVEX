@@ -308,6 +308,8 @@ fn linux_on_other_architectures() {
         ("mips64el", 8, false, "little signed signed\n", 41),
         ("mips64", 8, true, "big signed signed\n", 41),
         ("s390x", 22, true, "big unsigned unsigned\n", 41),
+        ("ppc64", 21, true, "big unsigned unsigned\n", 41),
+        ("sparc64", 43, true, "big signed signed\n", 41),
     ];
     for (target, machine, big, printed, status) in targets {
         if ryvex_host() == Some(target) {
@@ -343,6 +345,8 @@ fn ryvex_host() -> Option<&'static str> {
         "powerpc64" if cfg!(target_endian = "little") => Some("ppc64le"),
         "mips64" => Some(if cfg!(target_endian = "little") { "mips64el" } else { "mips64" }),
         "s390x" => Some("s390x"),
+        "powerpc64" => Some("ppc64"),
+        "sparc64" => Some("sparc64"),
         _ => None,
     }
 }

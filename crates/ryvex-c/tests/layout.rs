@@ -465,6 +465,12 @@ const MACROS: &[&str] = &[
     "__s390x__",
     "__zarch__",
     "__BIG_ENDIAN__",
+    "_BIG_ENDIAN",
+    "__sparc__",
+    "__sparc64__",
+    "__sparc_v9__",
+    "__sparcv9",
+    "__arch64__",
 ];
 
 /// What ryvex-c answers differently from clang, and means to.
@@ -472,6 +478,8 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
     let (linux, windows) = (target.os == Os::Linux, target.os == Os::Windows);
     // PowerPC has the macro of the byte order with GCC too.
     let little = target.arch.byte_order() == ryvex_ir::ByteOrder::Little && target.arch != Arch::Ppc64le;
+    // Big-endian PowerPC64 is checked with the `long double` of musl.
+    let double = target.arch == Arch::Ppc64;
     const FAST16: [&str; 7] = [
         "sizeof(int_fast16_t)",
         "sizeof(uint_fast16_t)",
@@ -484,12 +492,12 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
     const FAST32: [&str; 3] = ["sizeof(int_fast32_t)", "INT_FAST32_MAX", "UINT_FAST32_MAX"];
     let lists = [
         (
-            !windows && target != Target::new(Arch::Aarch64, Os::Macos),
+            !windows && target != Target::new(Arch::Aarch64, Os::Macos) && !double,
             &["sizeof(max_align_t)", "sizeof(long double)", "sizeof(1.0L)", "__SIZEOF_LONG_DOUBLE__"][..],
             "long double is the double of the machine, not the 80-bit type of x87 or the 128-bit one",
         ),
         (
-            !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::S390x,
+            !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::S390x && !double,
             &["_Alignof(max_align_t)", "_Alignof(long double)"][..],
             "the same, where the 128-bit type is aligned on 16 bytes (on 8 on s390x)",
         ),
@@ -545,10 +553,11 @@ fn source() -> (Vec<String>, String) {
 }
 
 /// A clang that knows the target, among those installed.
-fn clang_for(triple: &str) -> Option<&'static str> {
+fn clang_for(triple: &str, flags: &[&str]) -> Option<&'static str> {
     let found = ["clang", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17"].into_iter().find(|c| {
         Command::new(c)
             .args([&format!("--target={triple}"), "-ffreestanding", "-fsyntax-only", "-x", "c", "-"])
+            .args(flags)
             .stdin(std::process::Stdio::null())
             .output()
             .is_ok_and(|o| o.status.success())
@@ -561,13 +570,14 @@ fn clang_for(triple: &str) -> Option<&'static str> {
 
 /// The array as clang evaluates it for a target: the numbers of
 /// `@layout = ... constant [n x i64] [i64 1, i64 2, ...]` in its LLVM IR.
-fn by_clang(clang: &str, triple: &str, text: &str) -> Vec<u64> {
+fn by_clang(clang: &str, triple: &str, flags: &[&str], text: &str) -> Vec<u64> {
     let dir = std::env::temp_dir().join(format!("ryvex-c-layout-{}-{triple}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("layout.c");
     std::fs::write(&file, text).unwrap();
     let out = Command::new(clang)
         .args([&format!("--target={triple}"), "-ffreestanding", "-w", "-S", "-emit-llvm", "-o", "-"])
+        .args(flags)
         .arg(&file)
         .output()
         .unwrap();
@@ -597,10 +607,15 @@ fn by_ryvex(target: Target, text: &str) -> Vec<u64> {
 }
 
 fn check(target: &str, triple: &str) {
-    let Some(clang) = clang_for(triple) else { return };
+    check_with(target, triple, &[]);
+}
+
+/// [`check`], with options of clang besides the triple.
+fn check_with(target: &str, triple: &str, flags: &[&str]) {
+    let Some(clang) = clang_for(triple, flags) else { return };
     let target = Target::parse(target).unwrap();
     let (probes, text) = source();
-    let (ours, theirs) = (by_ryvex(target, &text), by_clang(clang, triple, &text));
+    let (ours, theirs) = (by_ryvex(target, &text), by_clang(clang, triple, flags, &text));
     assert_eq!((ours.len(), theirs.len()), (probes.len(), probes.len()));
     let mut wrong = vec![];
     let mut deviations = 0;
@@ -668,4 +683,16 @@ fn linux_on_mips64() {
 #[test]
 fn linux_on_s390x() {
     check("s390x-linux", "s390x-unknown-linux-gnu");
+}
+
+/// The ELFv2 convention and the `long double` of 64 bits of musl, which the
+/// triple of musl would give with the headers of musl only.
+#[test]
+fn linux_on_ppc64() {
+    check_with("ppc64-linux", "powerpc64-unknown-linux-gnu", &["-mabi=elfv2", "-mlong-double-64"]);
+}
+
+#[test]
+fn linux_on_sparc64() {
+    check("sparc64-linux", "sparc64-unknown-linux-gnu");
 }

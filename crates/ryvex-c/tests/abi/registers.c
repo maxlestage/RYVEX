@@ -37,10 +37,20 @@ struct d3 { double a[3]; };
 struct d4 { struct d2 a, b; };
 struct d8 { double a[8]; };
 struct d9 { double a[9]; };
+/* SPARC passes a float and an integer that share a doubleword in both kinds
+   of registers, which RYVEX refuses: integers stand in for the floats. */
+#ifdef __sparc__
+struct fi { int a; int b; };
+#else
 struct fi { float a; int b; };
+#endif
 struct df { double a; float b; };
 struct fd { float a; double b; };
+#ifdef __sparc__
+struct cf { signed char a; int b; };
+#else
 struct cf { signed char a; float b; };
+#endif
 struct ld { long a; double b; };
 struct dl { double a; long b; };
 struct dn { struct d1 a; i64 b; };
@@ -50,7 +60,11 @@ struct ddd { i64 a; double b; double c; };
 struct fff { float a; i64 b; float c; };
 struct __attribute__((packed)) pk { signed char a; int b : 20; signed char c; i64 d : 40; };
 struct __attribute__((packed)) pd { signed char a; double b; short c; };
+#ifdef __sparc__
+struct __attribute__((packed)) pf { int a; double b; };
+#else
 struct __attribute__((packed)) pf { float a; double b; };
+#endif
 struct __attribute__((packed)) pc { signed char a; float b; };
 struct i3 { int a[3]; };
 struct i5 { int a[5]; };
@@ -231,6 +245,20 @@ u64 MINE(old)(int a, double b, i64 c, double d, struct f2 e, struct fi f, int g,
     return r * 31 + (u64)(i64)g + (u64)(i64)(h * 4) * 3 + (u64)i * 5 + (u64)(i64)(j * 4) * 7;
 }
 
+/* SPARC: clang leaves the floats of a structure among variable arguments in
+   float registers, where va_arg does not look for them (RYVEX puts them in
+   integer registers, as the convention says): structures of doubles stand
+   in for those of floats there. */
+#ifdef __sparc__
+#define VF1 d1
+#define VF2 d2
+#else
+#define VF1 f1
+#define VF2 f2
+#endif
+#define CAT(a, b) CAT_(a, b)
+#define CAT_(a, b) a##b
+
 /* Variable arguments: each octal digit of `kinds`, from the lowest, tells
    the type of the next one. */
 u64 MINE(variable)(double named, u64 kinds, ...) {
@@ -239,8 +267,8 @@ u64 MINE(variable)(double named, u64 kinds, ...) {
     u64 h = (u64)(i64)(named * 4);
     for (; kinds; kinds /= 8) {
         unsigned kind = (unsigned)(kinds % 8);
-        if (kind == 1) h = h * 31 + hash_f1(va_arg(ap, struct f1));
-        else if (kind == 2) h = h * 31 + hash_f2(va_arg(ap, struct f2));
+        if (kind == 1) h = h * 31 + CAT(hash_, VF1)(va_arg(ap, struct VF1));
+        else if (kind == 2) h = h * 31 + CAT(hash_, VF2)(va_arg(ap, struct VF2));
         else if (kind == 3) h = h * 31 + (u64)(i64)(va_arg(ap, double) * 4);
         else if (kind == 4) h = h * 31 + hash_d1(va_arg(ap, struct d1));
         else if (kind == 5) h = h * 31 + hash_fi(va_arg(ap, struct fi));
@@ -324,15 +352,16 @@ void MINE(run)(i64 k) {
                       k + 4, half + 5));
 
     check(THEIRS(variable)(half, 0));
-    check(THEIRS(variable)(half, 01, make_f1(k)));
-    check(THEIRS(variable)(half, 02, make_f2(k)));
+    check(THEIRS(variable)(half, 01, CAT(make_, VF1)(k)));
+    check(THEIRS(variable)(half, 02, CAT(make_, VF2)(k)));
     check(THEIRS(variable)(half, 04, make_d1(k)));
     check(THEIRS(variable)(half, 05, make_fi(k)));
     check(THEIRS(variable)(half, 06, make_d3(k)));
-    check(THEIRS(variable)(half, 07654321, make_f1(k), make_f2(k + 1), half + 2, make_d1(k + 3), make_fi(k + 4),
-                           make_d3(k + 5), (int)k + 6));
-    check(THEIRS(variable)(half, 01234567123, half, make_f2(k), make_f1(k + 1), (int)k + 2, make_d3(k + 3),
-                           make_fi(k + 4), make_d1(k + 5), half + 6, make_f2(k + 7), make_f1(k + 8)));
+    check(THEIRS(variable)(half, 07654321, CAT(make_, VF1)(k), CAT(make_, VF2)(k + 1), half + 2, make_d1(k + 3),
+                           make_fi(k + 4), make_d3(k + 5), (int)k + 6));
+    check(THEIRS(variable)(half, 01234567123, half, CAT(make_, VF2)(k), CAT(make_, VF1)(k + 1), (int)k + 2,
+                           make_d3(k + 3), make_fi(k + 4), make_d1(k + 5), half + 6, CAT(make_, VF2)(k + 7),
+                           CAT(make_, VF1)(k + 8)));
     check(THEIRS(variable)(half, 033333333333333, half, half + 1, half + 2, half + 3, half + 4, half + 5, half + 6,
                            half + 7, half + 8, half + 9, half + 10, half + 11, half + 12, half + 13));
     check(THEIRS(variable_late)(k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, k + 7, k + 8, half, half + 1, half + 2,

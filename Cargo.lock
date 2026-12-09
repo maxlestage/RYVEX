@@ -23,6 +23,7 @@ dependencies = [
  "ryvex-ppc64",
  "ryvex-rv64",
  "ryvex-s390x",
+ "ryvex-sparc64",
  "ryvex-x64",
 ]
 
@@ -131,6 +132,7 @@ dependencies = [
  "ryvex-ppc64",
  "ryvex-rv64",
  "ryvex-s390x",
+ "ryvex-sparc64",
  "ryvex-x64",
 ]
 

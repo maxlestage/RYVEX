@@ -621,7 +621,8 @@ pub fn predefined(target: Target) -> String {
         }
     });
     // Plain `char` is unsigned on Linux for AArch64, RISC-V, PowerPC and
-    // s390x; macOS and Windows have it signed on every architecture.
+    // s390x (signed on SPARC); macOS and Windows have it signed on every
+    // architecture.
     if !crate::parse::char_is_signed(target) {
         s.push_str("#define __CHAR_UNSIGNED__ 1\n");
     }
@@ -731,8 +732,10 @@ pub fn predefined(target: Target) -> String {
         Arch::Sparc64 => s.push_str(
             "#define __sparc__ 1
 #define __sparc 1
+#define __sparc64__ 1
 #define __sparc_v9__ 1
 #define __sparcv9 1
+#define __sparcv9__ 1
 #define __arch64__ 1
 ",
         ),

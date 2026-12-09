@@ -258,10 +258,11 @@ pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
 }
 
 /// Whether plain `char` is signed: on macOS and Windows, and on Linux for
-/// x86-64, LoongArch and MIPS. AArch64, RISC-V, PowerPC and s390x have it
-/// unsigned there.
+/// x86-64, LoongArch, MIPS and SPARC. AArch64, RISC-V, PowerPC and s390x
+/// have it unsigned there.
 pub fn char_is_signed(target: Target) -> bool {
-    target.os != Os::Linux || matches!(target.arch, Arch::X86_64 | Arch::Loongarch64 | Arch::Mips64el | Arch::Mips64)
+    target.os != Os::Linux
+        || matches!(target.arch, Arch::X86_64 | Arch::Loongarch64 | Arch::Mips64el | Arch::Mips64 | Arch::Sparc64)
 }
 
 /// Parses and checks the tokens of a translation unit, for Linux on `arch`.

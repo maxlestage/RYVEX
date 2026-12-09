@@ -767,6 +767,11 @@ impl<'a> FnGen<'a> {
                         self.store(v, slot, 0);
                         k += 1;
                     }
+                    Class::Right(n) => {
+                        let v = self.right_to_memory(incoming[k], *n);
+                        self.store(v, slot, 0);
+                        k += 1;
+                    }
                     Class::Indirect => {
                         self.locals[local] = incoming[k];
                         k += 1;
@@ -868,6 +873,7 @@ impl<'a> FnGen<'a> {
                     let v = self.cast_ir(CastOp::Trunc, v, *t);
                     self.store(v, slot, 0);
                 }
+                Class::Right(_) => return err(def.loc, "internal error: a parameter of the wrong kind"),
                 Class::Indirect => {
                     let s = slots.scalar(T::Ptr);
                     self.locals[local] = self.received(incoming, s, T::Ptr, def.loc)?;
@@ -1167,6 +1173,11 @@ impl<'a> FnGen<'a> {
                 }
                 self.term(Term::Ret(Some(vals[0])));
             }
+            Class::Right(n) => {
+                let src = self.mem(e)?;
+                let v = self.right_from_memory(src, &e.ty, n);
+                self.term(Term::Ret(Some(v)));
+            }
             Class::Indirect | Class::Narrow(_) => {
                 let src = self.mem(e)?;
                 let dst = self.sret.expect("a hidden pointer");
@@ -1190,6 +1201,24 @@ impl<'a> FnGen<'a> {
             return v;
         }
         self.resize(v, want, ty.is_signed())
+    }
+
+    /// The `i64` of [`Class::Right`]: the `n` bytes of an aggregate as the
+    /// integer they make in big-endian, in the low bytes.
+    fn right_from_memory(&mut self, src: Value, ty: &Type, n: u32) -> Value {
+        let tmp = self.slot(8, 8);
+        let (size, align) = (self.size(ty), self.types.align(ty));
+        self.copy(tmp, 0, src, 0, size, align);
+        let x = self.load(T::I64, tmp, 0);
+        let sh = self.iconst(T::I64, 64 - 8 * n as i64);
+        self.bin(IrBin::LShr, x, sh)
+    }
+
+    /// The doubleword to store at the address of an aggregate received as
+    /// [`Class::Right`]: its bytes first.
+    fn right_to_memory(&mut self, v: Value, n: u32) -> Value {
+        let sh = self.iconst(T::I64, 64 - 8 * n as i64);
+        self.bin(IrBin::Shl, v, sh)
     }
 
     /// Initializes a volatile object: a scalar with one write, anything else
@@ -2003,8 +2032,8 @@ impl<'a> FnGen<'a> {
                 let zero = self.zero_of(pad);
                 ir_args.push(zero);
             }
-            // RISC-V, LoongArch and MIPS pass variable float arguments in
-            // integer registers.
+            // RISC-V, LoongArch, MIPS and SPARC pass variable float
+            // arguments in integer registers.
             let float_as_int = self.conv.variable_floats_as_integers() && *va && fty.variadic;
             self.push_arg(&mut ir_args, v, t, class, float_as_int, loc)?;
         }
@@ -2065,6 +2094,11 @@ impl<'a> FnGen<'a> {
                 let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
                 let x = self.load(*nt, *src, 0);
                 ir_args.push(self.cast_ir(CastOp::Zext, x, T::I64));
+            }
+            Class::Right(n) => {
+                let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
+                let x = self.right_from_memory(*src, t, *n);
+                ir_args.push(x);
             }
             Class::Indirect => {
                 let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
@@ -2181,6 +2215,12 @@ impl<'a> FnGen<'a> {
                 for (&(_, off), v) in ps.iter().zip(vals) {
                     self.store(v, tmp, off as i64);
                 }
+                RV::Mem(tmp)
+            }
+            Class::Right(n) => {
+                let tmp = self.slot(8, 8);
+                let v = self.right_to_memory(call, *n);
+                self.store(v, tmp, 0);
                 RV::Mem(tmp)
             }
             Class::Indirect | Class::Narrow(_) => RV::Mem(sret.expect("a slot for the result")),
@@ -2389,7 +2429,11 @@ impl<'a> FnGen<'a> {
         let next = self.ptr_add_const(p, size as i64);
         self.store(next, addr, 0);
         if inline {
-            RV::Mem(p)
+            // Big-endian PowerPC: a small structure at the end of its word.
+            match abi::classify(ty, self.conv, self.types, Pass::Variable).0 {
+                Class::Right(n) => RV::Mem(self.ptr_add_const(p, 8 - n as i64)),
+                _ => RV::Mem(p),
+            }
         } else if ty.is_record() {
             RV::Mem(self.load(T::Ptr, p, 0))
         } else {
@@ -2547,6 +2591,7 @@ impl<'a> FnGen<'a> {
             Class::Scalar(t) => (t.is_float(), self.size(ty) as i64),
             Class::Pieces(ps) => (ps[0].0.is_float(), ps[0].0.bytes() as i64),
             Class::Narrow(t) => (false, t.bytes() as i64),
+            Class::Right(n) => (false, *n as i64),
             Class::Indirect => (false, 8),
         };
         let (count, limit, first) = if float { (8, 4, 128) } else { (0, 5, 16) };

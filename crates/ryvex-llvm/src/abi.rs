@@ -29,16 +29,23 @@
 //! - AArch64 keeps whole, in registers or on the stack, a value clang
 //!   passes as an array, and an `i128` ([`settle`]);
 //! - LoongArch passes as RISC-V does;
-//! - PowerPC64 (ELFv2) and MIPS64 (n64) give each argument a doubleword,
-//!   the first eight in registers: `byval` bytes are doublewords like the
-//!   others, and variable floats travel as integers. On big-endian MIPS an
-//!   `inreg` integer narrower than its register (a piece of a structure) is
-//!   in the upper bits;
+//! - PowerPC64 (ELFv2, of either byte order) and MIPS64 (n64) give each
+//!   argument a doubleword, the first eight in registers: `byval` bytes are
+//!   doublewords like the others, and variable floats travel as integers.
+//!   On big-endian MIPS an `inreg` integer narrower than its register (a
+//!   piece of a structure) is in the upper bits;
+//! - SPARC64 (V9) does too, with six integer registers and a float register
+//!   for each of the first sixteen doublewords; there an `i32` or a `float`
+//!   marked `inreg` (a piece of a structure) takes half a doubleword, and
+//!   two of them share one ([`halves`]), among the results too
+//!   ([`RetForm::Packed`]); a `float` and an `i32` in one are refused, the
+//!   IR telling no `int` from padding there. A structure larger than 16 bytes comes as a
+//!   plain pointer, and variable floats as integers;
 //! - s390x has five integer and four float registers, and a `va_list` of
 //!   four fields;
-//! - PowerPC64 and s390x extend an `unsigned int` (`zeroext i32`) to the
-//!   whole register; everywhere but on the three targets imported first, a
-//!   result narrower than `int` is extended as its attribute says.
+//! - PowerPC64, s390x and SPARC64 extend an `unsigned int` (`zeroext i32`)
+//!   to the whole register; everywhere but on the three targets imported
+//!   first, a result narrower than `int` is extended as its attribute says.
 
 use crate::Error;
 use crate::layout::{Layout, Leaf, container, show};
@@ -71,6 +78,8 @@ pub enum Abi {
     N64,
     /// The ELF convention of s390x.
     S390x,
+    /// SPARC V9, 64 bits.
+    V9,
 }
 
 impl Abi {
@@ -83,9 +92,10 @@ impl Abi {
             (Arch::Aarch64, Os::Macos) => Abi::Apple64,
             (Arch::Riscv64, Os::Linux) => Abi::Lp64d,
             (Arch::Loongarch64, Os::Linux) => Abi::La64,
-            (Arch::Ppc64le, Os::Linux) => Abi::Elfv2,
+            (Arch::Ppc64le | Arch::Ppc64, Os::Linux) => Abi::Elfv2,
             (Arch::Mips64el | Arch::Mips64, Os::Linux) => Abi::N64,
             (Arch::S390x, Os::Linux) => Abi::S390x,
+            (Arch::Sparc64, Os::Linux) => Abi::V9,
             _ => return None,
         })
     }
@@ -96,6 +106,7 @@ impl Abi {
         match self {
             Abi::Win64 => Some(4),
             Abi::Elfv2 | Abi::N64 => Some(8),
+            Abi::V9 => Some(6),
             _ => None,
         }
     }
@@ -108,7 +119,7 @@ impl Abi {
 
     /// Whether a variable float is passed as an integer.
     fn variable_floats_as_ints(self) -> bool {
-        matches!(self, Abi::Lp64d | Abi::La64 | Abi::Elfv2 | Abi::N64)
+        matches!(self, Abi::Lp64d | Abi::La64 | Abi::Elfv2 | Abi::N64 | Abi::V9)
     }
 
     /// Whether the address of a `sret` result travels in a register of its
@@ -139,6 +150,7 @@ pub fn arg_regs(abi: Abi) -> (usize, usize) {
     match abi {
         Abi::SysV => (6, 8),
         Abi::S390x => (5, 4),
+        Abi::V9 => (6, 16),
         _ => (8, 8),
     }
 }
@@ -168,6 +180,16 @@ pub enum Pass {
     /// An `inreg` integer of `bits` bits in the upper bits of a doubleword
     /// (big-endian MIPS).
     Upper { bits: u32 },
+    /// SPARC64: an `i32` or a `float` marked `inreg` (a piece of a
+    /// structure), which takes half a doubleword: see [`halves`].
+    Half(Type),
+    /// SPARC64: a doubleword of two halves, the first in its upper bits
+    /// (`second` is `None` when it is alone there), as one value of type
+    /// `image`: `F64` in a float register when the first is a `float`,
+    /// `I64` otherwise.
+    Pair { image: Type, first: Type, second: Option<Type> },
+    /// SPARC64: the second half of a [`Pass::Pair`], which carries it.
+    Joined,
     /// A value aligned on 16 bytes that the convention starts at an even
     /// place (register or word of the stack), after a word that is not
     /// used: see [`align`].
@@ -206,7 +228,9 @@ impl Pass {
             Pass::Widened { to, .. } => vec![Piece::new(*to, false)],
             Pass::ByVal { size, stack } | Pass::Words { size, stack } => words(*size, *stack),
             Pass::Copy { .. } => vec![Piece::new(Type::Ptr, false)],
-            Pass::FloatAsInt(_) | Pass::Upper { .. } => vec![Piece::new(Type::I64, false)],
+            Pass::FloatAsInt(_) | Pass::Upper { .. } | Pass::Half(_) => vec![Piece::new(Type::I64, false)],
+            Pass::Pair { image, .. } => vec![Piece::new(*image, false)],
+            Pass::Joined => vec![],
             Pass::Slot { ty, stack } => vec![Piece::new(*ty, *stack)],
             // The word before the value goes where the value goes.
             Pass::Padded(inner) => {
@@ -230,7 +254,7 @@ fn widened(abi: Abi, bits: u32, attrs: &ParamAttrs) -> Option<Type> {
         0..=31 => Some(Type::I32),
         // The backends keep an `i32` sign-extended in its register: an
         // unsigned one fills it where the callee may count on its zeros.
-        32 if attrs.zeroext && matches!(abi, Abi::Elfv2 | Abi::S390x) => Some(Type::I64),
+        32 if attrs.zeroext && matches!(abi, Abi::Elfv2 | Abi::S390x | Abi::V9) => Some(Type::I64),
         _ => None,
     }
 }
@@ -248,10 +272,13 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         return Ok(match abi {
             Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::Lp64d => Pass::ByVal { size, stack: true },
             Abi::Elfv2 | Abi::N64 => Pass::ByVal { size, stack: false },
-            Abi::Win64 | Abi::La64 | Abi::S390x => Pass::Copy { size, align: lay.align(t)? },
+            Abi::Win64 | Abi::La64 | Abi::S390x | Abi::V9 => Pass::Copy { size, align: lay.align(t)? },
         });
     }
     let ty = lay.resolve(ty)?;
+    if abi == Abi::V9 && attrs.inreg && matches!(ty, Ty::Int(32) | Ty::Float) {
+        return Ok(Pass::Half(if *ty == Ty::Float { Type::F32 } else { Type::I32 }));
+    }
     if let Ty::Int(b) = ty {
         if attrs.inreg && *b < 64 && abi == Abi::N64 && lay.order == ByteOrder::Big {
             return Ok(Pass::Upper { bits: *b });
@@ -283,6 +310,45 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
     }
     let wire = lay.wire(&leaves);
     Ok(Pass::Leaves(wire.into_iter().map(|i| leaves[i]).collect()))
+}
+
+/// Pairs the halves of doublewords on SPARC64 ([`Pass::Half`]): LLVM gives
+/// each the next 4 bytes of the parameters, and any other value the next
+/// doubleword, so two halves in a row share one. The front-end writes them
+/// for the 32-bit pieces of a structure, which it pads to a doubleword:
+/// a `float`, or the `i32` of the integers and padding after one.
+///
+/// Two `float`s are in the float register of their place, two `i32`s in
+/// its integer register. A `float` and an `i32` in one doubleword are
+/// refused, in either order: LLVM puts each in a register of its kind,
+/// which a RYVEX parameter is not, and the `i32` may be an `int` of the
+/// structure as well as the padding after a last `float` (`struct { float
+/// f; int i; }` and `struct { float f; }` come as the same `float inreg,
+/// i32 inreg`). The variable ones (the first not of the `named`) are
+/// integers, as variable floats are, and both halves travel together.
+pub fn halves(passes: &mut [Pass], named: usize) -> Result<(), Error> {
+    let mut i = 0;
+    while i < passes.len() {
+        let Pass::Half(first) = passes[i] else {
+            i += 1;
+            continue;
+        };
+        let second = match passes.get(i + 1) {
+            Some(Pass::Half(t)) => Some(*t),
+            _ => None,
+        };
+        let variable = i >= named;
+        if !variable && second.is_some_and(|t| t != first) {
+            return Err(mixed_doubleword("an argument"));
+        }
+        let image = if first == Type::F32 && !variable { Type::F64 } else { Type::I64 };
+        passes[i] = Pass::Pair { image, first, second };
+        if second.is_some() {
+            passes[i + 1] = Pass::Joined;
+        }
+        i += 1 + second.is_some() as usize;
+    }
+    Ok(())
 }
 
 /// Gives the arguments of a call, or the parameters of a function, the form
@@ -414,12 +480,15 @@ pub struct Settled {
 ///   one takes the next two places, whatever they are.
 /// - ELFv2: a structure aligned on 16 bytes, which clang passes as an array
 ///   (`[2 x i128]`). An `i128` alone is not aligned.
+/// - SPARC64: a variable argument aligned on 16 bytes (an `i128`), which
+///   the `va_arg` of clang 20 and later looks for at an address so aligned.
+///   Every value takes places there, floats included.
 ///
 /// `types` are the LLVM types of the arguments, of which `named` are not
 /// variable.
 pub fn align(lay: &Layout, types: &[&Ty], passes: &mut [Pass], named: usize) -> Result<(), Error> {
     let abi = lay.abi;
-    if !matches!(abi, Abi::Lp64d | Abi::La64 | Abi::Elfv2) {
+    if !matches!(abi, Abi::Lp64d | Abi::La64 | Abi::Elfv2 | Abi::V9) {
         return Ok(());
     }
     let (_, float_regs) = arg_regs(abi);
@@ -435,7 +504,7 @@ pub fn align(lay: &Layout, types: &[&Ty], passes: &mut [Pass], named: usize) -> 
             *pass = Pass::Padded(Box::new(pass.clone()));
         }
         for piece in pass.pieces() {
-            if abi != Abi::Elfv2 && piece.ty.is_float() && floats < float_regs {
+            if !matches!(abi, Abi::Elfv2 | Abi::V9) && piece.ty.is_float() && floats < float_regs {
                 floats += 1;
             } else if !piece.joined {
                 places += 1;
@@ -598,6 +667,9 @@ pub enum RetForm {
     /// The integers narrower than a doubleword among the results (`inreg`,
     /// big-endian MIPS) are in the upper bits of theirs.
     Upper,
+    /// The results of 32 bits (`inreg`, SPARC64) share doublewords, as
+    /// among the parameters: see [`packed`].
+    Packed,
 }
 
 /// The form of a result of type `ty` with the attributes `attrs`.
@@ -608,6 +680,10 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     let kept = abi.narrow_results() && !(abi == Abi::Lp64d && attrs.signext);
     if kept || *ty == Ty::Void {
         return Ok(None);
+    }
+    if attrs.inreg && abi == Abi::V9 {
+        let halves = lay.leaves(ty)?.iter().any(|l| is_half(l.ty));
+        return Ok(halves.then_some(RetForm::Packed));
     }
     if attrs.inreg && abi == Abi::N64 && lay.order == ByteOrder::Big {
         let narrow = lay.leaves(ty)?.iter().any(|l| l.ty.is_int() && l.ty != Type::Ptr && l.bits < 64);
@@ -648,9 +724,63 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     if ints > max || floats > max {
         return Err(Error::new(0, "a result of more scalars than result registers".to_string()));
     }
+    if form == Some(RetForm::Packed) {
+        let mut types = packed(lay, ty)?.into_iter().map(|(t, _)| t);
+        let first = types.next();
+        return Ok((first, types.collect()));
+    }
     let upper = form == Some(RetForm::Upper);
     let ty_of = |l: &Leaf| if upper && l.ty.is_int() && l.ty != Type::Ptr { Type::I64 } else { l.ty };
     let mut types = lay.wire(&leaves).into_iter().map(|i| ty_of(&leaves[i]));
     let first = types.next();
     Ok((first, types.collect()))
+}
+
+/// The doublewords of a result of SPARC64 whose halves are packed
+/// ([`RetForm::Packed`]): for each, its type and the places of its leaves
+/// in the order of [`Layout::wire`]. Two leaves of 32 bits in one
+/// doubleword are one value, as [`halves`] pairs parameters.
+pub fn packed(lay: &Layout, ty: &Ty) -> Result<Vec<(Type, Vec<usize>)>, Error> {
+    let leaves = lay.leaves(ty)?;
+    let wire: Vec<Leaf> = lay.wire(&leaves).into_iter().map(|i| leaves[i]).collect();
+    let mut out: Vec<(Type, Vec<usize>)> = vec![];
+    for (place, l) in wire.iter().enumerate() {
+        if !is_half(l.ty) {
+            out.push((l.ty, vec![place]));
+            continue;
+        }
+        if l.offset % 8 == 4
+            && let Some((t, places)) = out.last_mut()
+            && places.len() == 1
+            && is_half(wire[places[0]].ty)
+            && wire[places[0]].offset + 4 == l.offset
+        {
+            if wire[places[0]].ty.is_float() != l.ty.is_float() {
+                return Err(mixed_doubleword("a result"));
+            }
+            *t = if wire[places[0]].ty.is_float() { Type::F64 } else { Type::I64 };
+            places.push(place);
+            continue;
+        }
+        out.push((if l.ty.is_float() { Type::F64 } else { Type::I64 }, vec![place]));
+    }
+    Ok(out)
+}
+
+/// The refusal of a `float` and an `i32` in one doubleword of SPARC64: see
+/// [`halves`].
+fn mixed_doubleword(what: &str) -> Error {
+    Error::new(
+        0,
+        format!(
+            "a `float` and an `i32` in one doubleword of {what} (`inreg`, SPARC64) are not supported: \
+             LLVM passes them in a float and an integer register, and the IR does not tell \
+             `struct {{ float f; int i; }}` from a `float` and its padding"
+        ),
+    )
+}
+
+/// Whether a scalar takes half a doubleword: an `i32` or a `float`.
+fn is_half(t: Type) -> bool {
+    matches!(t, Type::I32 | Type::F32)
 }

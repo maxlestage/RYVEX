@@ -11,24 +11,27 @@
 //!   conventions of [`abi`]; the module is verified, then optimized by
 //!   `ryvex-opt`.
 //!
-//! Types follow LP64 (x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64
-//! little-endian, MIPS64 in both byte orders and s390x on Linux; x86-64 and
+//! Types follow LP64 (x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 and
+//! MIPS64 in both byte orders, s390x and SPARC64 on Linux; x86-64 and
 //! AArch64 on macOS) or, for Windows on x86-64, LLP64 with the layout of
 //! the Microsoft compiler: [`Options::os`] names the system, and the
 //! predefined macros, the headers RYVEX provides, the layout of types and
 //! the calling convention follow it. `long double` is `double` everywhere
 //! (which is what Windows and macOS on Apple Silicon have; x86-64 Linux and
-//! macOS have an 80-bit type, and the other Linux targets one of 128 bits,
+//! macOS have an 80-bit type, and the other Linux targets but big-endian
+//! PowerPC64 on musl one of 128 bits,
 //! which the front-end does not implement: a function of the C library
 //! that takes or returns a `long double` cannot be called there).
 //! Structures are passed and returned by value as the target's C convention
 //! says where the IR can express it; see [`abi`].
 //!
-//! `char` is signed on x86-64, LoongArch and MIPS, unsigned on the other
-//! Linux targets, and `wchar_t` is `int` on all of them. On the big-endian
-//! targets (MIPS64, s390x) the first bit-field of a unit takes its highest
-//! bits, and data, wide strings and the constants the optimizer computes
-//! through memory are in the byte order of the target.
+//! `char` is signed on x86-64, LoongArch, MIPS and SPARC, unsigned on the
+//! other Linux targets, and `wchar_t` is `int` on all of them. On the
+//! big-endian targets (MIPS64, s390x, PowerPC64, SPARC64) the first
+//! bit-field of a unit takes its highest bits, and data, wide strings and
+//! the constants the optimizer computes through memory are in the byte
+//! order of the target. The `long double` of 64 bits is that of musl on
+//! big-endian PowerPC64, whose convention RYVEX follows there (ELFv2).
 //!
 //! The headers of the C library are read on this machine for Linux, which
 //! has them. Where the target has none installed (a cross compilation with

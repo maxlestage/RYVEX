@@ -189,6 +189,20 @@ i128 __modti3(i128 a, i128 b) {
     return a < 0 ? -(i128)rest : (i128)rest;
 }
 
+/* A product of 128 bits, which a compiler calls by this name where the
+   machine has no instruction for its high half (SPARC64): from products
+   of 32 bits, with no product of 128 bits. */
+u128 __multi3(u128 a, u128 b) {
+    unsigned long long al = (unsigned long long)a, bl = (unsigned long long)b;
+    unsigned long long a0 = al & 0xffffffff, a1 = al >> 32, b0 = bl & 0xffffffff, b1 = bl >> 32;
+    unsigned long long p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    unsigned long long mid = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff);
+    unsigned long long lo = (mid << 32) | (p00 & 0xffffffff);
+    unsigned long long hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32) + al * (unsigned long long)(b >> 64) +
+                            (unsigned long long)(a >> 64) * bl;
+    return ((u128)hi << 64) | lo;
+}
+
 /* An integer of 128 bits as a float: its two halves, added. */
 double __floatuntidf(u128 x) {
     return (double)(unsigned long long)(x >> 64) * 18446744073709551616.0 + (double)(unsigned long long)x;
