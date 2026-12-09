@@ -99,21 +99,30 @@ pub(crate) fn method(w: &World<'_>, class: &Rc<ClassInfo>, index: usize) -> Resu
     Ok(f.finish())
 }
 
-/// The function of a static method that a class of the library takes
-/// from the class file `file` of the JDK: see [`World::jdk_static`].
+/// The function of a method that a class of the library takes from the
+/// class file `file` of the JDK, or from what `subst` puts in its place:
+/// see [`World::jdk_static`] and [`World::jdk_instance`].
 pub(crate) fn foreign<'w>(
     w: &'w World<'w>,
     class: &Rc<ClassInfo>,
     file: usize,
     index: usize,
+    subst: Option<crate::subst::Subst>,
 ) -> Result<Function, Error> {
     let file = w.file(file)?;
     let m = &file.methods[index];
-    let (params, ret) = ir_signature(&m.descriptor, true);
+    let (params, ret) = ir_signature(&m.descriptor, m.access & cf::ACC_STATIC != 0);
     let mut f = Fb::new(w, &format!("{}.{}{}", class.name, m.name, m.descriptor), &params, ret, true);
     f.method = (m.name.clone(), m.descriptor.clone());
     f.class = class.name.clone();
-    code(w, &f, class, file, m)?;
+    match subst {
+        Some(crate::subst::Subst::Native(body)) => body(&f),
+        Some(crate::subst::Subst::Cut(why)) => {
+            let shown = format!("{}.{}{}", descriptor::dotted(&class.name), m.name, m.descriptor);
+            return Err(Error::new(format!("{shown} is not supported: {why}")));
+        }
+        None => code(w, &f, class, file, m)?,
+    }
     Ok(f.finish())
 }
 
@@ -170,6 +179,33 @@ impl<'a> Tx<'a> {
 
     pub fn load_class(&self, name: &str) -> Res<Rc<ClassInfo>> {
         self.at(self.w.class(name))
+    }
+
+    /// In the bytecode the JDK has for a class of the library: refuses
+    /// a use of an instance member of `class` when that class is one of
+    /// the superclasses the class has in the JDK and not in the library
+    /// (`AbstractStringBuilder` for `StringBuilder`). The receiver may be
+    /// the object of the library, which has neither the fields nor the
+    /// table of methods of that superclass.
+    fn foreign_super(&self, class: &str, member: &str) -> Res<()> {
+        if self.class.file.is_some() || class == "java/lang/Object" {
+            return Ok(());
+        }
+        let mut file = self.file;
+        while let Some(parent) = file.super_name.as_deref().filter(|p| *p != "java/lang/Object") {
+            let Some(jdk) = self.w.jdk else { break };
+            let Some(index) = self.at(jdk.index(parent))? else { break };
+            if parent == class && crate::library::class(parent).is_none() {
+                return self.err(format!(
+                    "{}.{member} is of a superclass that {} has in the JDK and not in the class library: \
+                     this method of the JDK is not supported",
+                    descriptor::dotted(class),
+                    descriptor::dotted(&self.class.name)
+                ));
+            }
+            file = self.at(jdk.class(index))?;
+        }
+        Ok(())
     }
 
     pub fn push(&mut self, v: V<'a>) {
@@ -523,14 +559,48 @@ impl<'a> Tx<'a> {
     fn field(&mut self, op: u8, index: i32) -> Res<()> {
         let f = self.f;
         let (class, name, desc, _) = self.at(self.file.member_ref(index as u16))?;
+        let is_static = op <= bc::GETSTATIC + 1;
+        if !is_static {
+            self.foreign_super(&class, &name)?;
+        }
         let class = self.load_class(&class)?;
-        let Some((owner, i)) = self.w.find_field(&class, &name, &desc) else {
-            return self
-                .err(format!("the class {} has no field {name} of type {desc}", descriptor::dotted(&class.name)));
+        let mut found = self.w.find_field(&class, &name, &desc);
+        if found.is_none()
+            && op == bc::GETSTATIC
+            && let Some(value) = crate::subst::library_static(&class.name, &name)
+        {
+            self.push(f.i32(value));
+            return Ok(());
+        }
+        if found.is_none() && is_static {
+            // A static field the JDK gives a class of the library.
+            found = self.at(self.w.companion(&class))?.and_then(|c| self.w.find_field(&c, &name, &desc));
+        }
+        let Some((owner, i)) = found else {
+            let shown = descriptor::dotted(&class.name);
+            if self.class.file.is_none() && class.file.is_none() {
+                // The bytecode the JDK has for a class of the library.
+                return self.err(format!(
+                    "the field {name} the JDK gives {shown} is not in the class library: \
+                     this method of the JDK is not supported"
+                ));
+            }
+            return self.err(format!("the class {shown} has no field {name} of type {desc}"));
         };
         let field = &owner.fields[i];
         let (storage, offset) = (field.ty.storage(), field.offset as i32);
-        let is_static = op <= bc::GETSTATIC + 1;
+        // The bytecode the JDK has for a class of the library sees the
+        // objects of the library, whose fields are not those of the JDK.
+        if !field.is_static
+            && self.class.file.is_none()
+            && owner.file.is_none()
+            && !crate::subst::same_field(&owner.name, &name)
+        {
+            return self.err(format!(
+                "the field {name} of {} is not the one of the JDK: this method of the JDK is not supported",
+                descriptor::dotted(&owner.name)
+            ));
+        }
         if is_static != field.is_static {
             return self.err(format!(
                 "the field {}.{name} is {}static",
@@ -607,9 +677,49 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// A call of the method `name` `desc` of an interface of
+    /// `jdk.internal.access`, whose receiver is null here: the static
+    /// method that does its work, or an error (see
+    /// [`crate::subst::shared_secret`]).
+    fn shared_secret(&mut self, target: Option<(&str, &str)>, interface: &str, name: &str, desc: &str) -> Res<()> {
+        let Some((class, name)) = target else {
+            return self.err(format!(
+                "{}.{name}{desc} is not supported: the access to the inside of the classes of the JDK \
+                 (jdk.internal.access.SharedSecrets)",
+                descriptor::dotted(interface)
+            ));
+        };
+        let Some((params, ret)) = descriptor::method_type(desc) else {
+            return self.err(format!("bad method descriptor {desc}"));
+        };
+        let mut args = vec![];
+        for p in params.iter().rev() {
+            args.push(self.pop(p.stack())?);
+        }
+        args.reverse();
+        self.pop(Ptr)?;
+        let class = self.load_class(class)?;
+        let Some((owner, m)) = self.w.find_method(&class, name, desc).filter(|(c, m)| c.methods[*m].is_static()) else {
+            return self.err(format!("{}.{name}{desc} is not a static method", descriptor::dotted(&class.name)));
+        };
+        self.init(&owner)?;
+        let ret = (ret != JType::Void).then(|| ret.stack());
+        let result = self.call(&self.w.method_fn(&owner, m), &args, ret)?;
+        if ret.is_some() {
+            self.push(result);
+        }
+        Ok(())
+    }
+
     fn invoke(&mut self, op: u8, index: i32) -> Res<()> {
         let f = self.f;
         let (class_name, name, desc, _) = self.at(self.file.member_ref(index as u16))?;
+        if let Some(target) = crate::subst::shared_secret(&class_name, &name, &desc) {
+            return self.shared_secret(target, &class_name, &name, &desc);
+        }
+        if op != 0xb8 {
+            self.foreign_super(&class_name, &format!("{name}{desc}"))?;
+        }
         let class = self.load_class(&class_name)?;
         let Some((params, ret)) = descriptor::method_type(&desc) else {
             return self.err(format!("bad method descriptor {desc}"));
@@ -618,6 +728,30 @@ impl<'a> Tx<'a> {
         let is_static = op == 0xb8;
         if is_static && shown == "java.lang.Class.forName(Ljava/lang/String;)Ljava/lang/Class;" {
             return self.for_name();
+        }
+        let of_a_subclass =
+            self.method.name == "<init>" && self.class.id != class.id && self.class.is_subclass_of(&class);
+        if op == 0xb7
+            && name == "<init>"
+            && class.library
+            && !of_a_subclass
+            && let Some(why) = crate::subst::no_instances(&class)
+        {
+            // The constructor of an object that `new` did not make: the
+            // program ended there.
+            for p in params.iter().rev() {
+                self.pop(p.stack())?;
+            }
+            self.pop(Ptr)?;
+            f.unsupported(why);
+            return Ok(());
+        }
+        let of_the_program = self.class.file.is_some_and(|file| file < self.w.input.len());
+        if is_static
+            && of_the_program
+            && let Some(why) = self.at(self.w.machine_math(&class.name, &name, &desc))?
+        {
+            return self.err(format!("{shown} is not supported: {why}"));
         }
         let Some((mut owner, mut m)) = self.w.find_method(&class, &name, &desc) else {
             // A static method the library lacks: the one of the JDK.
@@ -628,6 +762,22 @@ impl<'a> Tx<'a> {
                 }
                 args.reverse();
                 self.init(&class)?;
+                let ret = (ret != JType::Void).then(|| ret.stack());
+                let result = self.call(&symbol, &args, ret)?;
+                if ret.is_some() {
+                    self.push(result);
+                }
+                return Ok(());
+            }
+            // An instance method a final class of the library lacks.
+            if !is_static && let Some(symbol) = self.at(self.w.jdk_instance(&class, &name, &desc))? {
+                let mut args = vec![];
+                for p in params.iter().rev() {
+                    args.push(self.pop(p.stack())?);
+                }
+                args.push(self.pop(Ptr)?);
+                args.reverse();
+                self.null_check(args[0])?;
                 let ret = (ret != JType::Void).then(|| ret.stack());
                 let result = self.call(&symbol, &args, ret)?;
                 if ret.is_some() {
@@ -1006,7 +1156,7 @@ impl<'a> Tx<'a> {
                 if class.is_array() || class.access & (cf::ACC_ABSTRACT | cf::ACC_INTERFACE) != 0 {
                     return self.err(format!("new of {}, which has no instances", descriptor::dotted(&class.name)));
                 }
-                if let Some(why) = crate::subst::no_instances(&class.name).filter(|_| class.library) {
+                if let Some(why) = crate::subst::no_instances(&class).filter(|_| class.library) {
                     // What follows cannot run.
                     f.unsupported(why);
                     self.push(f.null());

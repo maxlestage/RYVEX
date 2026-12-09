@@ -505,7 +505,13 @@ impl<'w> World<'w> {
                     Some(i) => self.file_spec(self.input.len() + i)?,
                     None => spec,
                 },
-                _ => spec,
+                // What the library only knows for ASCII is left to the JDK.
+                Some(_) => {
+                    let mut spec = spec;
+                    spec.methods.retain(|m| !crate::subst::left_to_the_jdk(name, &m.name, &m.desc));
+                    spec
+                }
+                None => spec,
             }
         } else if let Some(&i) = self.by_name.get(name) {
             self.file_spec(i)?
@@ -623,24 +629,100 @@ impl<'w> World<'w> {
         }
     }
 
-    /// The function of a static method that the class `class` of the
-    /// library lacks, made from the bytecode the JDK has for it; `None`
-    /// if the JDK has none either.
-    pub fn jdk_static(&self, class: &Rc<ClassInfo>, name: &str, desc: &str) -> Result<Option<String>, Error> {
+    /// The class file the JDK has for the class `class` of the library.
+    fn jdk_file(&self, class: &ClassInfo) -> Result<Option<(usize, &'w Class)>, Error> {
         let Some(jdk) = self.jdk.filter(|_| class.library && class.file.is_none() && !class.is_array()) else {
             return Ok(None);
         };
         let Some(index) = jdk.index(&class.name)? else { return Ok(None) };
-        let file = jdk.class(index)?;
-        let found = file
+        Ok(Some((self.input.len() + index, jdk.class(index)?)))
+    }
+
+    /// The function of a method that the class `class` of the library
+    /// lacks, made from the bytecode the JDK has for it, or from what
+    /// `subst` puts in its place; `None` if the JDK has none either.
+    fn jdk_method(
+        &self,
+        class: &Rc<ClassInfo>,
+        name: &str,
+        desc: &str,
+        is_static: bool,
+    ) -> Result<Option<String>, Error> {
+        let Some((file, of_jdk)) = self.jdk_file(class)? else { return Ok(None) };
+        let found = of_jdk
             .methods
             .iter()
-            .position(|m| m.name == name && m.descriptor == desc && m.access & cf::ACC_STATIC != 0 && m.code.is_some());
+            .position(|m| m.name == name && m.descriptor == desc && (m.access & cf::ACC_STATIC != 0) == is_static);
         let Some(method) = found else { return Ok(None) };
+        let subst = crate::subst::method(&class.name, name, desc);
+        if subst.is_none() && of_jdk.methods[method].code.is_none() {
+            return Ok(None);
+        }
         let symbol = format!("{}.{name}{desc}", class.name);
-        let (class, file) = (class.clone(), self.input.len() + index);
-        self.request(&symbol, move |w| crate::translate::foreign(w, &class, file, method));
+        let class = class.clone();
+        self.request(&symbol, move |w| crate::translate::foreign(w, &class, file, method, subst));
         Ok(Some(symbol))
+    }
+
+    /// Why the program may not call the static method `name` `desc` of
+    /// `class`, a method of `java.lang.Math` whose results in `java` are
+    /// not those of its bytecode (see [`crate::subst::machine_math`]).
+    /// The code of the JDK may: it only takes estimates from them
+    /// (`BigInteger` the number of digits of a number from `Math.log`).
+    pub fn machine_math(&self, class: &str, name: &str, desc: &str) -> Result<Option<&'static str>, Error> {
+        // Without a JDK, the class library has none of them.
+        let Some(jdk) = self.jdk else { return Ok(None) };
+        Ok(crate::subst::machine_math(class, name, desc, jdk.release()?))
+    }
+
+    /// The function of a static method that the class `class` of the
+    /// library lacks: see [`World::jdk_method`].
+    pub fn jdk_static(&self, class: &Rc<ClassInfo>, name: &str, desc: &str) -> Result<Option<String>, Error> {
+        self.jdk_method(class, name, desc, true)
+    }
+
+    /// The function of an instance method that the final class `class`
+    /// of the library lacks. The bytecode of the JDK then runs on an
+    /// object of the library: it may call its methods, and not read its
+    /// fields (see `translate`), which are not those of the JDK. A class
+    /// that can be extended has none: a call would miss the method of a
+    /// subclass.
+    pub fn jdk_instance(&self, class: &Rc<ClassInfo>, name: &str, desc: &str) -> Result<Option<String>, Error> {
+        if class.access & cf::ACC_FINAL == 0 || name.starts_with('<') || !crate::subst::jdk_instance(&class.name) {
+            return Ok(None);
+        }
+        self.jdk_method(class, name, desc, false)
+    }
+
+    /// The static fields the JDK gives the class `class` of the library,
+    /// and the initializer that sets them: a class of their own, named
+    /// after it, that the bytecode of the JDK reads where the class of
+    /// the library has no such field. `None` without a JDK that has the
+    /// class.
+    pub fn companion(&self, class: &Rc<ClassInfo>) -> Result<Option<Rc<ClassInfo>>, Error> {
+        let name = format!("{}$jdk", class.name);
+        if let Some(c) = self.loaded(&name) {
+            return Ok(Some(c));
+        }
+        if !crate::subst::companion(&class.name) {
+            return Ok(None);
+        }
+        let Some((file, _)) = self.jdk_file(class)? else { return Ok(None) };
+        let mut spec = self.file_spec(file)?;
+        spec.name = name;
+        spec.super_name = Some("java/lang/Object".into());
+        spec.interfaces.clear();
+        spec.access = cf::ACC_FINAL | cf::ACC_ABSTRACT;
+        spec.fields.retain(|f| f.is_static);
+        // The methods keep their places: the bytecode of one is found by
+        // its index in the class file.
+        for m in &mut spec.methods {
+            if m.name != "<clinit>" {
+                m.name = format!("<{}>", m.name.trim_matches(['<', '>']));
+                m.body = Body::Abstract;
+            }
+        }
+        self.link(spec).map(Some)
     }
 
     fn file_spec(&self, index: usize) -> Result<ClassSpec, Error> {
@@ -810,10 +892,12 @@ impl<'w> World<'w> {
             }
         }
         let has_clinit = spec.methods.iter().any(|m| m.name == "<clinit>");
-        let needs_init = has_clinit
-            || !is_interface
-                && (super_class.as_ref().is_some_and(|s| s.needs_init)
-                    || supers.iter().any(|s| s.is_interface() && s.has_defaults() && s.has_clinit()));
+        let from_jdk = spec.file.is_some_and(|file| file >= self.input.len());
+        let needs_init = !(from_jdk && crate::subst::zero_initializer(&spec.name))
+            && (has_clinit
+                || !is_interface
+                    && (super_class.as_ref().is_some_and(|s| s.needs_init)
+                        || supers.iter().any(|s| s.is_interface() && s.has_defaults() && s.has_clinit())));
         let info = Rc::new(ClassInfo {
             id,
             name: spec.name,

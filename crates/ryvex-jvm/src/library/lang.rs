@@ -141,7 +141,17 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             .access(ACC_FINAL)
             .static_field("ROOT", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.root", "java/util/Locale", 0))
             .static_field("ENGLISH", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.english", "java/util/Locale", 1))
-            .static_field("US", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.us", "java/util/Locale", 2)),
+            .static_field("US", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.us", "java/util/Locale", 2))
+            // The default locale, of every category, is `US`: the one
+            // `java` has where the system names none, and the one whose
+            // formats `java.util.Formatter` knows without the locale data.
+            .static_method("getDefault", "()Ljava/util/Locale;", |f| {
+                f.ret(f.addr(constant(f.w, "jvm.locale.us", "java/util/Locale", 2)))
+            })
+            .static_method("getDefault", "(Ljava/util/Locale$Category;)Ljava/util/Locale;", |f| {
+                f.ret(f.addr(constant(f.w, "jvm.locale.us", "java/util/Locale", 2)))
+            })
+            .method("equals", "(Ljava/lang/Object;)Z", |f| f.ret(f.param(0).eq(f.param(1)).zext(I32))),
         "java/lang/System" => ClassSpec::new(name, OBJECT)
             .access(ACC_FINAL)
             .static_field("out", "Ljava/io/PrintStream;", |w| stream(w, "jvm.stdout", 1))
@@ -211,7 +221,17 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
                 let parent = class.load(Ptr, CLASS_SUPER);
                 f.ret(f.select(parent.eq(f.class_ptr(ENUM)), class, parent))
             })
-            .static_method("valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;", enum_value_of),
+            .static_method("valueOf", "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;", enum_value_of)
+            // The constants of an enum class, null for another class: what
+            // `EnumMap` and `EnumSet` of the JDK ask `JavaLangAccess` for.
+            .static_method("$constants", ENUM_CONSTANTS, |f| {
+                f.w.enum_values.set(true);
+                let class = f.param(0);
+                f.null_check(class);
+                let values = class.load(Ptr, CLASS_ENUM);
+                f.if_(values.eq(0), || f.ret(f.null()));
+                f.ret(f.jcall_ind(values, &[], Some(Ptr)))
+            }),
         "java/lang/Record" => {
             ClassSpec::new(name, OBJECT).access(ACC_ABSTRACT).method("<init>", "()V", |f| f.ret_void())
         }
@@ -472,6 +492,9 @@ fn enum_compare(f: &Fb) {
     f.h("checkcast", &[other, f.class_ptr(ENUM)]);
     f.ret(f.get(this, ENUM, "ordinal") - f.get(other, ENUM, "ordinal"));
 }
+
+/// `Enum.$constants(Class)`.
+pub(crate) const ENUM_CONSTANTS: &str = "(Ljava/lang/Class;)[Ljava/lang/Enum;";
 
 /// `Enum.valueOf`: looks the name up among the constants the enum gives
 /// through its descriptor.

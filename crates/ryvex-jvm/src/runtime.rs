@@ -356,7 +356,18 @@ impl<'w> Fb<'w> {
     /// Calls a method of the library directly: a static method, a
     /// constructor, or a method without regard to overriding.
     pub fn scall<'a>(&'a self, class: &str, name: &str, desc: &str, args: &[V<'a>]) -> V<'a> {
-        let Some((_, owner, m)) = self.resolve(class, name, desc) else { return self.null() };
+        let ret = ir_signature(desc, true).1;
+        // A static method the library leaves to the JDK.
+        let of_jdk = self.w.class(class).and_then(|c| match self.w.find_method(&c, name, desc) {
+            Some(_) => Ok(None),
+            None => self.w.jdk_static(&c, name, desc),
+        });
+        match of_jdk {
+            Ok(Some(symbol)) => return self.jcall(&symbol, args, ret),
+            Ok(None) => {}
+            Err(e) => self.w.fail(e),
+        }
+        let Some((_, owner, m)) = self.resolve(class, name, desc) else { return self.zero(ret.unwrap_or(Ptr)) };
         let ret = ir_signature(desc, owner.methods[m].is_static()).1;
         self.jcall(&self.w.method_fn(&owner, m), args, ret)
     }

@@ -7,7 +7,10 @@
 //! significands, which is exact. The functions Java defines only within
 //! an error bound (`pow`, `exp`, `log`, `sin`...) are not in the library:
 //! a result that differs in the last bit from the one of `java` would be
-//! worse than a refusal.
+//! worse than a refusal. With a JDK, those of `StrictMath` are its
+//! bytecode (fdlibm, which Java defines them by), and those of `Math`
+//! that `java` computes with code of the machine are refused
+//! (`World::machine_math`).
 
 use crate::emit::{Fb, V};
 use crate::runtime::{Helper, plain};

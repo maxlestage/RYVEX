@@ -38,11 +38,12 @@ FILE may also be a Java class file (.class, the one with `main`) or an
 archive with a Main-Class (.jar), as written by javac, kotlinc or any compiler
 for the JVM: the bytecode is compiled ahead of time, with a class library that
 covers java.lang. What a program uses beyond it (the collections and the
-sorting of java.util) is compiled from the classes of the JDK of this machine,
-that of the javac of the PATH or else of JAVA_HOME, or the one --jdk DIR names:
-JDK 21 and 25, with their jmods. What cannot be compiled (formats, regular
-expressions, streams, threads, reflection) is refused with the method and the
-way the program reaches it. The classes next to a .class file are read with
+sorting of java.util, String.format, regular expressions, sequential streams,
+StrictMath) is compiled from the classes of the JDK of this machine, that of
+the javac of the PATH or else of JAVA_HOME, or the one --jdk DIR names: JDK 21
+and 25, with their jmods. What cannot be compiled (threads, reflection,
+parallel streams, and Math.sin, exp, log and pow, which java computes with
+machine code) is refused with the method and the way the program reaches it. The classes next to a .class file are read with
 it, and so are those of --classpath A.jar:B (archives and directories, as for
 java). Objects are garbage collected: --heap SIZE sets the memory those alive
 at one moment may take (256m by default, 1g at most; k, m and g are accepted).

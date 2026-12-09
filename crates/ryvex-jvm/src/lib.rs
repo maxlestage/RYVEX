@@ -60,7 +60,8 @@
 //! `StringBuffer`, `CharSequence`, `Appendable`, `Character`, the boxes of
 //! the primitive types with their caches, `Math` and `StrictMath` (exact
 //! operations only: `sqrt`, `floor`, `ceil`, `rint`, `round`, `abs`,
-//! `min`, `max`, `signum`, `floorDiv`, `floorMod`, the `Exact` family),
+//! `min`, `max`, `signum`, `floorDiv`, `floorMod`, the `Exact` family;
+//! the others come from the JDK, see below),
 //! `System` (`out`, `err`, `exit`, `arraycopy`, `identityHashCode`,
 //! `lineSeparator`, `gc`, `nanoTime`, `currentTimeMillis`), `Runtime`
 //! (`gc`, `maxMemory`, `totalMemory`, `freeMemory`,
@@ -97,15 +98,18 @@
 //! only (`Comparable`, `Iterable`, `java.util.function`...) is the one of
 //! the JDK, with its default and static methods; a static method the
 //! library lacks in one of its classes (`Integer.rotateLeft`,
-//! `Character.isWhitespace`) is the one of the JDK; and nothing else:
-//! `String`, `StringBuilder`, the boxes, `Throwable`, `System` and
+//! `StrictMath.sin`) is the one of the JDK; and so is an instance method
+//! the library lacks in `String`, `StringBuilder`, `StringBuffer`,
+//! `Character` and the boxes (`String.split`, `String.formatted`), final
+//! classes whose fields that bytecode only reaches through methods the
+//! library has. Nothing else: these classes, `Throwable`, `System` and
 //! `Class` stay those of the library, whose objects have another layout,
-//! so that a method of an object of these that the library lacks
-//! (`String.split`), and a static method of the JDK that reads what only
-//! its own class has (`String.join` over an `Iterable`), are refused as
-//! without a JDK. A program the library
-//! alone runs is translated without reading the JDK at all, and gives
-//! the module [`import`] gives.
+//! so that the bytecode of the JDK that would read what only its own
+//! class has (a field of `AbstractStringBuilder`, the static fields
+//! `Math` and `StrictMath` do not keep in the library) is refused with
+//! the member it names. A program the library alone runs is translated
+//! without reading the JDK at all, and gives the module [`import`]
+//! gives.
 //!
 //! What runs, each with a differential test against `java`
 //! (`tests/jdk.rs`): `ArrayList`, `LinkedList`, `ArrayDeque`,
@@ -115,7 +119,23 @@
 //! `Collections` (`sort`, `reverse`, `max`, `min`, `binarySearch`,
 //! `unmodifiableList`, `emptyList`...), `Arrays` (`sort` of every type,
 //! `binarySearch`, `fill`, `copyOf`, `equals`, `hashCode`, `toString`,
-//! `asList`), `Comparator` with its combinators, `Optional`, `Objects`.
+//! `asList`), `Comparator` with its combinators, `Optional`, `Objects`;
+//! `StrictMath`, the methods of `Math` but those below, and `BigInteger`
+//! (`tests/java/JdkMath.java`);
+//! `String.format`, `formatted` and `printf` with `%d`, `%s`, `%x`, `%o`,
+//! `%f`, `%e`, `%g`, `%c`, `%b`, `%n`, `%%`, widths, precisions and flags
+//! (`JdkFormat.java`); `java.util.regex` (`matches`, `find`, `group`,
+//! named groups, `replaceAll`, `split`, `String.matches` and
+//! `replaceAll`; `JdkRegex.java`); and streams run in sequence
+//! (`IntStream.range`, `stream()`, `map`, `filter`, `sorted`, `reduce`,
+//! `sum`, `collect` with `Collectors.toList`, `joining`, `groupingBy`,
+//! `Stream.toList`, `CharSequence.chars`, `Arrays.stream`; `EnumMap`,
+//! `EnumSet`, `StringJoiner`; `JdkStreams.java`).
+//!
+//! The default locale is `Locale.US`, as `java` has it with
+//! `LANG=C`: a format uses its symbols (`.` and `,`), and the locale data
+//! of the JDK, which it needs for another locale or for dates, is not
+//! read (see below).
 //!
 //! ## Substitutions
 //!
@@ -132,7 +152,13 @@
 //! | `java.util.HashMap.comparableClassFor` | the class for `String` and the boxes, none for a class that is not `Comparable`; a key of another `Comparable` class in a bucket that becomes a tree ends the program (see below) |
 //! | `jdk.internal.misc.CDS.initializeFromArchive`, `getRandomSeedForDumping` | nothing, and 0: there is no archive of classes |
 //! | the static fields `ARRAY_*_BASE_OFFSET` and `ARRAY_*_INDEX_SCALE` of `jdk.internal.misc.Unsafe` | 16 and the size of an element, as arrays are laid out here, without the initializer of the class: the sort of JDK 25 passes them to methods that do not use them |
-//! | the initializers of `jdk.internal.util.ArraysSupport` and `java.util.Arrays$LegacyMergeSort` | nothing: the first only serves what is cut below, the second reads a system property that is not set |
+//! | the initializers of `jdk.internal.util.ArraysSupport` and `jdk.internal.misc.Unsafe`; those of `java.util.Arrays$LegacyMergeSort`, `BigInteger$RecursiveOp` and the two `Tripwire` | nothing; zeros: the first only serve what is cut below, the others read system properties that are not set |
+//! | `jdk.internal.access.SharedSecrets.getJavaLangAccess`, `getJavaUtilCollectionAccess` | null; the calls of the few methods of these the classes above use (`join`, `newStringNoRepl`, `getEnumConstantsShared`, `listFromTrustedArray`...) are calls of the library, the others are refused |
+//! | `String.COMPACT_STRINGS`, the static fields of `Math` and `StrictMath` | true; the initializer of the JDK's class |
+//! | `java.util.Formatter.getZero`, `getDecimalSeparator`, `getGroupingSeparator`, `getMinusSign` | the symbols of `Locale.US` |
+//! | `java.nio.charset.Charset.<init>` | the same, without asking the class loader of the charset |
+//! | `ForkJoinTask.invoke` and `join`, for the tasks `BigInteger` makes to multiply large numbers | the task, run in the thread of the program |
+//! | `jdk.internal.util.DecimalDigits.uncheckedPutCharLatin1`, `uncheckedPutCharUTF16` | the same stores, without `Unsafe` |
 //!
 //! ## What is cut
 //!
@@ -140,34 +166,39 @@
 //! the import that names the method, the reason and the way from `main`:
 //!
 //! ```text
-//! java.util.Formatter.toString()Ljava/lang/String; is not supported: text made after a format (java.util.Formatter: String.format, printf) needs the locale data of the JDK
-//!   reached from java/lang/String.format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;
+//! java.util.concurrent.atomic.AtomicLong.<init>()V is not supported: atomics (java.util.concurrent.atomic: java.util.Random) need the memory access behind the language of the JDK (jdk.internal.misc.Unsafe)
+//!   reached from java/util/Random.<init>(J)V
+//!   from java/util/Random.<init>()V
+//!   from java/util/Collections.shuffle(Ljava/util/List;)V
 //!   from Main.main([Ljava/lang/String;)V
-//!   from main
 //! ```
 //!
 //! | Cut | What needs it |
 //! |---|---|
-//! | `jdk.internal.misc.Unsafe` | atomics, `java.util.Random`, `java.util.concurrent`, `Collections.shuffle` |
-//! | `jdk.internal.access.SharedSecrets` | `EnumMap`, `EnumSet`, `StringJoiner` |
-//! | `java.lang.FdLibm` | `Math.pow`, `exp`, `log`, the trigonometric functions, and those of `StrictMath` |
-//! | `java.util.Formatter` | `String.format`, `printf` |
-//! | `java.util.regex` | `Pattern`, and `Double.parseDouble` (which the JDK starts with one) |
-//! | `java.util.stream` | streams, `CharSequence.chars`, `Arrays.stream` |
-//! | `java.lang.Thread`, `ThreadLocal` | threads |
+//! | `jdk.internal.misc.Unsafe`, `java.util.concurrent.atomic` | atomics, `java.util.Random`, `java.util.concurrent`, `Collections.shuffle` |
+//! | `jdk.internal.access.SharedSecrets` beyond the two methods above | the inside of `java.lang` of the JDK |
+//! | `Math.sin`, `cos`, `tan`, `exp`, `log`, `log10`, `pow` (and `cbrt`, `tanh` with JDK 25) in the program | `java` computes them with code of the machine (the intrinsics of HotSpot), whose results differ from those of `StrictMath` in the last bit for some arguments; the program is told to use `StrictMath` |
+//! | `java.lang.Thread`, `ThreadLocal` | threads, and `Double.parseDouble` (`FloatingDecimal` keeps a buffer per thread) |
 //! | `java.lang.reflect`, `java.lang.invoke` | reflection and method handles |
 //! | `java.lang.ref` | weak references and cleaners |
 //! | `jdk.internal.misc.CDS` beyond the two methods above | the archive of classes |
 //! | `ArraysSupport.vectorizedMismatch`, the other methods of `Preconditions` that take a formatter | not reached by the classes above |
 //! | every other native method | `"a native method, which is not supported"` |
 //!
-//! Three refusals come when the program runs, where the import cannot
+//! Some refusals come when the program runs, where the import cannot
 //! know: they write `ryvex-jvm: not supported: ...` and end the program
 //! with status 70. They are the sort in several threads
-//! (`Arrays.parallelSort`), a key of a `Comparable` class other than
-//! `String` and the boxes in a bucket of a `HashMap` that becomes a tree
-//! (the JDK finds by reflection whether the class compares with itself),
-//! and `Class.newInstance` and `Class.getGenericInterfaces`.
+//! (`Arrays.parallelSort`), streams run in parallel (`parallel()`,
+//! `parallelStream()`: tasks of `java.util.concurrent`), a key of a
+//! `Comparable` class other than `String` and the boxes in a bucket of a
+//! `HashMap` that becomes a tree (the JDK finds by reflection whether the
+//! class compares with itself), `Class.newInstance` and
+//! `Class.getGenericInterfaces`; and, in formats and regular expressions,
+//! what needs data of the JDK that is not in its classes: a format in a
+//! locale other than `Locale.US` that groups digits (`%,d`), dates and
+//! times (`%t`), `java.text` (`DecimalFormat`), the names of the
+//! characters of Unicode (`\N{...}`) and its normalization
+//! (`Pattern.CANON_EQ`).
 //!
 //! # Other languages
 //!
@@ -195,12 +226,13 @@
 //!
 //! So are native methods, and the bootstrap methods not listed above.
 //! Without a JDK, the collections of `java.util` are absent. With or
-//! without one: `String.format` and `split`, `Math.pow`, `exp`, `log`
-//! and the trigonometric functions (their results could not be those of
-//! the JDK bit for bit without its algorithms, which are native there),
-//! `Double.parseDouble`, input (`System.in`), files, threads,
-//! reflection, streams, regular expressions, and `switch` patterns over
+//! without one: `Math.pow`, `exp`, `log` and the trigonometric functions
+//! (their results in `java` are those of code of the machine; without a
+//! JDK, `StrictMath` has none either), `Double.parseDouble`, input
+//! (`System.in`), files, threads, reflection, and `switch` patterns over
 //! enum constants or primitive values (`SwitchBootstraps.enumSwitch`).
+//! Without a JDK, `String.format`, `split`, streams and regular
+//! expressions are absent too.
 //! `Class.forName` is translated for a name that is a constant (the class
 //! if the program, the library or the JDK has it, a
 //! `ClassNotFoundException` if none has; without a JDK, a name in the
@@ -242,7 +274,9 @@
 //! - The `String[]` of `main` is empty.
 //! - Strings are UTF-16, as in Java; output is always UTF-8, an unpaired
 //!   surrogate being written as `?`. `System.out` is not buffered.
-//! - A `Locale` changes nothing: `toUpperCase(Locale)` is `toUpperCase()`.
+//! - A `Locale` changes nothing in the class library:
+//!   `toUpperCase(Locale)` is `toUpperCase()`, and `Locale.getDefault()`
+//!   is `Locale.US`.
 //! - The case and the classes of characters (`toUpperCase`,
 //!   `Character.isLetter`, the digits of `Integer.parseInt`...) are known
 //!   for ASCII only: on a character above U+007F these methods throw an

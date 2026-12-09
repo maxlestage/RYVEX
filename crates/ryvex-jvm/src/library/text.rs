@@ -14,13 +14,18 @@ use crate::runtime::{Helper, java, plain, quiet};
 use crate::world::*;
 use ryvex_ir::Type;
 
-use Type::{I16, I32, I64, Ptr};
+use Type::{I8, I16, I32, I64, Ptr};
 
 const STRING: &str = "java/lang/String";
 const SB: &str = "java/lang/StringBuilder";
 const OBJECT: &str = "java/lang/Object";
 const SIOOBE: &str = "java/lang/StringIndexOutOfBoundsException";
 const TO_STRING: &str = "()Ljava/lang/String;";
+/// `String.$ascii(bytes, charset)`.
+pub(crate) const ASCII: &str = "([BLjava/nio/charset/Charset;)Ljava/lang/String;";
+/// `String.join(prefix, suffix, delimiter, elements, size)`.
+pub(crate) const JOIN: &str =
+    "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;I)Ljava/lang/String;";
 
 pub(super) const HELPERS: &[Helper] = &[
     plain("str_equal", &[Ptr, Ptr], Some(I32), str_equal),
@@ -112,6 +117,7 @@ fn string() -> ClassSpec {
             compare_to(f)
         })
         .method("equalsIgnoreCase", "(Ljava/lang/String;)Z", equals_ignore_case)
+        .method("compareToIgnoreCase", "(Ljava/lang/String;)I", compare_to_ignore_case)
         .method("concat", "(Ljava/lang/String;)Ljava/lang/String;", |f| {
             f.null_check(f.param(1));
             f.if_(f.str_len(f.param(1)).eq(0), || f.ret(f.param(0)));
@@ -153,10 +159,79 @@ fn string() -> ClassSpec {
         .method("replace", "(CC)Ljava/lang/String;", replace_char)
         .method("replace", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;", replace)
         .method("repeat", "(I)Ljava/lang/String;", repeat)
+        .method("codePointAt", "(I)I", |f| {
+            let (s, i) = (f.param(0), f.param(1));
+            let (data, len) = (f.str_data(s), f.str_len(s));
+            check_index(f, i, len);
+            let c = f.unit(data, i);
+            f.if_(((c & 0xfc00).eq(0xd800)) & (i + 1).slt(len), || {
+                let d = f.unit(data, i + 1);
+                f.if_((d & 0xfc00).eq(0xdc00), || f.ret(surrogate_pair(c, d)));
+            });
+            f.ret(c)
+        })
+        .method("codePointBefore", "(I)I", |f| {
+            let (s, i) = (f.param(0), f.param(1) - 1);
+            let (data, len) = (f.str_data(s), f.str_len(s));
+            check_index(f, i, len);
+            let d = f.unit(data, i);
+            f.if_(((d & 0xfc00).eq(0xdc00)) & i.sgt(0), || {
+                let c = f.unit(data, i - 1);
+                f.if_((c & 0xfc00).eq(0xd800), || f.ret(surrogate_pair(c, d)));
+            });
+            f.ret(d)
+        })
+        .method("codePointCount", "(II)I", |f| {
+            let (s, begin, end) = (f.param(0), f.param(1), f.param(2));
+            let (data, len) = (f.str_data(s), f.str_len(s));
+            f.if_(begin.slt(0) | begin.sgt(end) | end.sgt(len), || {
+                let message = f.h("sb_new", &[]);
+                for (text, v) in [("Range [", begin), (", ", end), (") out of bounds for length ", len)] {
+                    f.h("sb_str", &[message, f.lit(text)]);
+                    f.h("sb_long", &[message, v.long()]);
+                }
+                f.throw_new("java/lang/IndexOutOfBoundsException", f.h("sb_string", &[message]))
+            });
+            let (count, i) = (f.var_of(end - begin), f.var_of(begin));
+            f.while_(
+                || (i.get() + 1).slt(end),
+                || {
+                    let pair =
+                        (f.unit(data, i.get()) & 0xfc00).eq(0xd800) & (f.unit(data, i.get() + 1) & 0xfc00).eq(0xdc00);
+                    f.if_(pair, || {
+                        count.add(-1);
+                        i.add(1);
+                    });
+                    i.add(1);
+                },
+            );
+            f.ret(count.get())
+        })
         .static_method("valueOf", "(Ljava/lang/Object;)Ljava/lang/String;", |f| f.ret(f.h("to_string", &[f.param(0)])))
         .static_method("valueOf", "([C)Ljava/lang/String;", |f| {
             f.null_check(f.param(0));
             f.ret(f.h("string_of_chars", &[f.data(f.param(0)), f.len(f.param(0))]))
+        })
+        // `join(prefix, suffix, delimiter, elements, size)`, of the JDK:
+        // what `join` over an `Iterable` and `StringJoiner` end in, the
+        // elements being strings that are not null.
+        .static_method("join", JOIN, |f| {
+            let (prefix, suffix, between, items, size) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
+            let sb = f.h("sb_new", &[]);
+            f.h("sb_str", &[sb, prefix]);
+            let i = f.var(I32);
+            f.while_(
+                || i.get().slt(size),
+                || {
+                    f.if_(i.get().sgt(0), || {
+                        f.h("sb_str", &[sb, between]);
+                    });
+                    f.h("sb_str", &[sb, f.data(items).index(i.get(), 8).load(Ptr, 0)]);
+                    i.add(1);
+                },
+            );
+            f.h("sb_str", &[sb, suffix]);
+            f.ret(f.h("sb_string", &[sb]))
         })
         .static_method("join", "(Ljava/lang/CharSequence;[Ljava/lang/CharSequence;)Ljava/lang/String;", |f| {
             let (between, items) = (f.h("char_sequence", &[f.param(0)]), f.param(1));
@@ -189,6 +264,107 @@ fn string() -> ClassSpec {
         })
         .method("contentEquals", "(Ljava/lang/StringBuffer;)Z", |f| {
             f.ret(f.h("str_equal", &[f.param(0), f.h("char_sequence", &[f.param(1)])]))
+        })
+        // The text of bytes the JDK writes digits into, and a charset
+        // (`ISO_8859_1`) for them, which it gives `JavaLangAccess`: only
+        // ASCII, which every charset it passes reads the same.
+        .static_method("$ascii", ASCII, |f| {
+            let bytes = f.param(0);
+            f.null_check(bytes);
+            let len = f.len(bytes);
+            let chars = f.h("new_array", &[f.class_ptr("[C"), len]);
+            let i = f.var(I32);
+            f.while_(
+                || i.get().slt(len),
+                || {
+                    let b = f.data(bytes).index(i.get(), 1).load(I8, 0).zext(I32);
+                    f.if_(b.uge(0x80), || f.unsupported("bytes beyond ASCII made a string inside the JDK"));
+                    f.data(chars).index(i.get(), 2).store(0, b.trunc(I16));
+                    i.add(1);
+                },
+            );
+            f.ret(f.h("string_of_chars", &[f.data(chars), len]))
+        })
+        // The units of UTF-16 the JDK writes into arrays of bytes, two
+        // bytes each in the order of the machine, which it reads and
+        // writes through `JavaLangAccess` (the digits of numbers, JDK 25).
+        .static_method("$getUTF16Char", "([BI)C", |f| {
+            let unit = utf16_unit(f, f.param(0), f.param(1));
+            f.ret(unit.load(I16, 0).zext(I32))
+        })
+        .static_method("$putUTF16Char", "([BII)V", |f| {
+            let unit = utf16_unit(f, f.param(0), f.param(1));
+            unit.store(0, f.param(2).trunc(I16));
+            f.ret_void()
+        })
+        // `String(bytes, coder)` of the JDK: Latin-1 (0) or the units of
+        // UTF-16 in the order of the machine (1), as its code writes them.
+        .method("<init>", "([BB)V", |f| {
+            let (bytes, coder) = (f.param(1), f.param(2));
+            f.null_check(bytes);
+            let len = f.select(coder.eq(0), f.len(bytes), f.len(bytes).lshr(1));
+            let chars = f.h("new_array", &[f.class_ptr("[C"), len]);
+            f.if_else(
+                coder.eq(0),
+                || {
+                    let i = f.var(I32);
+                    f.while_(
+                        || i.get().slt(len),
+                        || {
+                            let b = f.data(bytes).index(i.get(), 1).load(I8, 0).zext(I16);
+                            f.data(chars).index(i.get(), 2).store(0, b);
+                            i.add(1);
+                        },
+                    );
+                },
+                || {
+                    f.h("copy", &[f.data(chars), f.data(bytes), len.long() * 2]);
+                },
+            );
+            f.put(f.param(0), STRING, "value", chars);
+            f.ret_void()
+        })
+        // `String(codePoints, offset, count)`.
+        .method("<init>", "([III)V", |f| {
+            let (points, offset, count) = (f.param(1), f.param(2), f.param(3));
+            f.null_check(points);
+            let len = f.len(points);
+            f.if_(offset.slt(0) | count.slt(0) | (offset.long() + count.long()).sgt(len.long()), || {
+                let message = f.h("sb_new", &[]);
+                for (text, v) in
+                    [("Range [", offset), (", ", offset), (" + ", count), (") out of bounds for length ", len)]
+                {
+                    f.h("sb_str", &[message, f.lit(text)]);
+                    f.h("sb_long", &[message, v.long()]);
+                }
+                f.throw_new(SIOOBE, f.h("sb_string", &[message]))
+            });
+            let sb = f.h("sb_new", &[]);
+            let i = f.var(I32);
+            f.while_(
+                || i.get().slt(count),
+                || {
+                    let c = f.data(points).index(offset + i.get(), 4).load(I32, 0);
+                    f.if_(c.ugt(0x10ffff), || {
+                        let text = f.scall("java/lang/Integer", "toString", "(I)Ljava/lang/String;", &[c]);
+                        f.throw_new("java/lang/IllegalArgumentException", text)
+                    });
+                    f.if_else(
+                        c.ult(0x10000),
+                        || {
+                            f.h("sb_char", &[sb, c]);
+                        },
+                        || {
+                            f.h("sb_char", &[sb, (c - 0x10000).lshr(10) + 0xd800]);
+                            f.h("sb_char", &[sb, (c & 0x3ff) + 0xdc00]);
+                        },
+                    );
+                    i.add(1);
+                },
+            );
+            let text = f.h("sb_string", &[sb]);
+            f.put(f.param(0), STRING, "value", f.get(text, STRING, "value"));
+            f.ret_void()
         })
         .static_method("valueOf", "([CII)Ljava/lang/String;", |f| {
             let s = f.h("new", &[f.class_ptr(STRING)]);
@@ -362,6 +538,55 @@ fn lower(c: V<'_>) -> V<'_> {
     c.f.select((c - 'A' as i64).ult(26), c + 32, c)
 }
 
+/// Throws the `IllegalArgumentException` of `Character.toChars` unless
+/// `c` is a code point.
+fn valid_code_point<'a>(f: &'a Fb<'a>, c: V<'a>) {
+    f.if_(c.ugt(0x10ffff), || {
+        let message = f.h("sb_new", &[]);
+        f.h("sb_str", &[message, f.lit("Not a valid Unicode code point: 0x")]);
+        let hex = f.scall("java/lang/Integer", "toHexString", "(I)Ljava/lang/String;", &[c]);
+        f.h("sb_str", &[message, f.scall(STRING, "toUpperCase", TO_STRING, &[hex])]);
+        f.throw_new("java/lang/IllegalArgumentException", f.h("sb_string", &[message]))
+    });
+}
+
+/// Appends the code point `c` to the builder `sb`: one or two units.
+fn append_code_point<'a>(f: &'a Fb<'a>, sb: V<'a>, c: V<'a>) {
+    f.if_else(
+        c.ult(0x10000),
+        || {
+            f.h("sb_char", &[sb, c]);
+        },
+        || {
+            f.h("sb_char", &[sb, (c - 0x10000).lshr(10) + 0xd800]);
+            f.h("sb_char", &[sb, (c & 0x3ff) + 0xdc00]);
+        },
+    );
+}
+
+/// Throws the `IllegalArgumentException` of `repeat` for a count below 0.
+fn negative_count<'a>(f: &'a Fb<'a>, count: V<'a>) {
+    f.if_(count.slt(0), || {
+        let message = f.h("sb_new", &[]);
+        f.h("sb_str", &[message, f.lit("count is negative: ")]);
+        f.h("sb_long", &[message, count.long()]);
+        f.throw_new("java/lang/IllegalArgumentException", f.h("sb_string", &[message]))
+    });
+}
+
+/// The address of the unit `index` of UTF-16 in the array of bytes
+/// `bytes`, which has it.
+fn utf16_unit<'a>(f: &'a Fb<'a>, bytes: V<'a>, index: V<'a>) -> V<'a> {
+    f.null_check(bytes);
+    check_index(f, index, f.len(bytes).lshr(1));
+    f.data(bytes).index(index, 2)
+}
+
+/// The code point of a high and a low surrogate.
+fn surrogate_pair<'a>(high: V<'a>, low: V<'a>) -> V<'a> {
+    ((high - 0xd800) << 10) + (low - 0xdc00) + 0x10000
+}
+
 fn upper(c: V<'_>) -> V<'_> {
     c.f.select((c - 'a' as i64).ult(26), c - 32, c)
 }
@@ -385,6 +610,29 @@ fn equals_ignore_case(f: &Fb) {
         },
     );
     f.ret(f.i32(1));
+}
+
+/// `compareToIgnoreCase`: the first pair of units that differ in their
+/// lower case, else the lengths.
+fn compare_to_ignore_case(f: &Fb) {
+    let (a, b) = (f.param(0), f.param(1));
+    f.null_check(b);
+    let (la, lb) = (f.str_len(a), f.str_len(b));
+    let n = f.select(la.slt(lb), la, lb);
+    let (da, db) = (f.str_data(a), f.str_data(b));
+    let i = f.var(I32);
+    f.while_(
+        || i.get().slt(n),
+        || {
+            let (x, y) = (f.unit(da, i.get()), f.unit(db, i.get()));
+            f.if_(x.ne(y), || {
+                f.h("ascii", &[x | y]);
+                f.if_(lower(x).ne(lower(y)), || f.ret(lower(x) - lower(y)));
+            });
+            i.add(1);
+        },
+    );
+    f.ret(la - lb);
 }
 
 /// `substring(begin)`, `substring(begin, end)` and `subSequence`.
@@ -669,6 +917,58 @@ fn builder(name: &str) -> ClassSpec {
         spec = spec.method("insert", &returning(&format!("I{ty}")), insert);
     }
     spec = spec.method("append", &returning("Ljava/lang/CharSequence;II"), append_range);
+    spec = spec.method("appendCodePoint", &returning("I"), |f| {
+        valid_code_point(f, f.param(1));
+        append_code_point(f, f.param(0), f.param(1));
+        f.ret(f.param(0))
+    });
+    // `repeat(codePoint, count)` and `repeat(sequence, count)`.
+    spec = spec.method("repeat", &returning("II"), |f| {
+        let (sb, c, count) = (f.param(0), f.param(1), f.param(2));
+        negative_count(f, count);
+        f.if_(count.eq(0), || f.ret(sb));
+        valid_code_point(f, c);
+        let i = f.var(I32);
+        f.while_(
+            || i.get().slt(count),
+            || {
+                append_code_point(f, sb, c);
+                i.add(1);
+            },
+        );
+        f.ret(sb)
+    });
+    spec = spec.method("repeat", &returning("Ljava/lang/CharSequence;I"), |f| {
+        let (sb, s, count) = (f.param(0), f.param(1), f.param(2));
+        negative_count(f, count);
+        let text = f.var_of(f.lit("null"));
+        f.if_(s.ne(0), || text.set(f.h("char_sequence", &[s])));
+        let i = f.var(I32);
+        f.while_(
+            || i.get().slt(count),
+            || {
+                f.h("sb_str", &[sb, text.get()]);
+                i.add(1);
+            },
+        );
+        f.ret(sb)
+    });
+    // `append(chars, offset, length)`.
+    spec = spec.method("append", &returning("[CII"), |f| {
+        let (sb, chars, offset, count) = (f.param(0), f.param(1), f.param(2), f.param(3));
+        f.null_check(chars);
+        let (end, len) = (offset + count, f.len(chars));
+        f.if_(offset.slt(0) | offset.sgt(end) | end.sgt(len), || {
+            let message = f.h("sb_new", &[]);
+            for (text, v) in [("Range [", offset), (", ", end), (") out of bounds for length ", len)] {
+                f.h("sb_str", &[message, f.lit(text)]);
+                f.h("sb_long", &[message, v.long()]);
+            }
+            f.throw_new("java/lang/IndexOutOfBoundsException", f.h("sb_string", &[message]))
+        });
+        f.h("sb_chars", &[sb, f.data(chars).index(offset, 2), count]);
+        f.ret(sb)
+    });
     // The same through `Appendable`, whose methods return it.
     for ty in ["Ljava/lang/CharSequence;", "C"] {
         spec = spec.method("append", &format!("({ty})Ljava/lang/Appendable;"), append);

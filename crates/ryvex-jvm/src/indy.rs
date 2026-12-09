@@ -524,10 +524,20 @@ pub(crate) fn lambda_body(f: &Fb<'_>, class: &Rc<ClassInfo>, l: &Lambda) -> Res<
     let this = f.param(0);
     let fail = |msg: String| Error::new(format!("lambda in {}: {msg}", descriptor::dotted(&class.name)));
     let target = w.class(&l.class)?;
-    let Some((owner, m)) = w.find_method(&target, &l.name, &l.desc) else {
-        return Err(fail(format!("{}.{}{} is not in the program", descriptor::dotted(&l.class), l.name, l.desc)));
+    let shown = format!("{}.{}{}", descriptor::dotted(&l.class), l.name, l.desc);
+    if l.kind == 6
+        && let Some(why) = w.machine_math(&l.class, &l.name, &l.desc)?
+    {
+        return Err(fail(format!("{shown} is not supported: {why}")));
+    }
+    let found = w.find_method(&target, &l.name, &l.desc);
+    // A method a class of the library lacks: the one of the JDK.
+    let of_jdk = match (&found, l.kind) {
+        (Some(_), _) => None,
+        (None, 6) => w.jdk_static(&target, &l.name, &l.desc)?,
+        (None, 5 | 7 | 9) => w.jdk_instance(&target, &l.name, &l.desc)?,
+        _ => None,
     };
-    let method = &owner.methods[m];
     let (impl_params, impl_ret) = descriptor::method_type(&l.desc).expect("checked by the parser");
     // What the implementation takes: its receiver, if it has one, first.
     let mut wanted: Vec<JType> = vec![];
@@ -564,41 +574,59 @@ pub(crate) fn lambda_body(f: &Fb<'_>, class: &Rc<ClassInfo>, l: &Lambda) -> Res<
             f.jcall(&w.init_fn(c), &[], None);
         }
     };
-    let (result, result_type) = match l.kind {
-        6 => {
-            init(&owner);
-            (f.jcall(&w.method_fn(&owner, m), &args, ret), impl_ret)
-        }
-        8 => {
-            init(&owner);
-            let object = f.h("new", &[f.addr(owner.symbol())]);
-            args.insert(0, object);
-            f.jcall(&w.method_fn(&owner, m), &args, None);
-            (object, JType::Ref(l.class.clone()))
-        }
-        _ => {
-            f.null_check(args[0]);
-            let direct = l.kind == 7
-                || method.access & (cf::ACC_PRIVATE | cf::ACC_FINAL) != 0
-                || owner.access & cf::ACC_FINAL != 0;
-            let r = if direct {
-                f.jcall(&w.method_fn(&owner, m), &args, ret)
+    let (result, result_type) = match (found, of_jdk) {
+        (_, Some(symbol)) => {
+            if l.kind == 6 {
+                init(&target);
             } else {
-                let object_class = args[0].load(Ptr, 0);
-                let function = if owner.is_interface() && target.is_interface() {
-                    let selector = w.selector(&l.name, &l.desc);
-                    f.h("itable", &[object_class, f.i64(selector as i64)])
-                } else {
-                    let Some(slot) = target.vslot(&l.name, &l.desc) else {
-                        return Err(fail(format!("{}{} is not a virtual method", l.name, l.desc)));
-                    };
-                    w.call_virtual(&l.name, &l.desc);
-                    object_class.load(Ptr, CLASS_VTABLE + 8 * slot as i32)
-                };
-                f.jcall_ind(function, &args, ret)
-            };
-            (r, impl_ret)
+                f.null_check(args[0]);
+            }
+            (f.jcall(&symbol, &args, ret), impl_ret)
         }
+        (None, None) => return Err(fail(format!("{shown} is not in the program"))),
+        (Some((owner, m)), None) => match l.kind {
+            6 => {
+                init(&owner);
+                (f.jcall(&w.method_fn(&owner, m), &args, ret), impl_ret)
+            }
+            8 => {
+                if let Some(why) = crate::subst::no_instances(&owner).filter(|_| owner.library) {
+                    f.unsupported(why);
+                    return Ok(());
+                }
+                init(&owner);
+                // A constructor reference makes objects of the class as
+                // `new` does: their methods are reached through tables.
+                w.instantiate(&owner);
+                let object = f.h("new", &[f.addr(owner.symbol())]);
+                args.insert(0, object);
+                f.jcall(&w.method_fn(&owner, m), &args, None);
+                (object, JType::Ref(l.class.clone()))
+            }
+            _ => {
+                f.null_check(args[0]);
+                let direct = l.kind == 7
+                    || owner.methods[m].access & (cf::ACC_PRIVATE | cf::ACC_FINAL) != 0
+                    || owner.access & cf::ACC_FINAL != 0;
+                let r = if direct {
+                    f.jcall(&w.method_fn(&owner, m), &args, ret)
+                } else {
+                    let object_class = args[0].load(Ptr, 0);
+                    let function = if owner.is_interface() && target.is_interface() {
+                        let selector = w.selector(&l.name, &l.desc);
+                        f.h("itable", &[object_class, f.i64(selector as i64)])
+                    } else {
+                        let Some(slot) = target.vslot(&l.name, &l.desc) else {
+                            return Err(fail(format!("{}{} is not a virtual method", l.name, l.desc)));
+                        };
+                        w.call_virtual(&l.name, &l.desc);
+                        object_class.load(Ptr, CLASS_VTABLE + 8 * slot as i32)
+                    };
+                    f.jcall_ind(function, &args, ret)
+                };
+                (r, impl_ret)
+            }
+        },
     };
     match &l.sam.1 {
         JType::Void => f.ret_void(),

@@ -28,6 +28,9 @@ mod throwable;
 use crate::runtime::Helper;
 use crate::world::ClassSpec;
 
+pub(crate) use lang::ENUM_CONSTANTS;
+pub(crate) use text::{ASCII, JOIN};
+
 /// The functions of the runtime the library adds.
 pub(crate) const HELPERS: &[&[Helper]] = &[text::HELPERS, fp::HELPERS, math::HELPERS, numbers::HELPERS];
 

@@ -22,11 +22,34 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
         .method("println", "()V", print)
         .method("flush", "()V", |f| f.ret_void())
         .method("close", "()V", |f| f.ret_void());
+    // `printf` and `format`: the text of `String.format`, which the
+    // `Formatter` of the JDK makes.
+    for name in ["printf", "format"] {
+        spec = spec.method(name, "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintStream;", formatted).method(
+            name,
+            "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/io/PrintStream;",
+            formatted,
+        );
+    }
     for ty in ["Z", "C", "I", "J", "F", "D", "[C", "Ljava/lang/String;", "Ljava/lang/Object;"] {
         let desc = format!("({ty})V");
         spec = spec.method("print", &desc, print).method("println", &desc, print);
     }
     Some(spec)
+}
+
+/// `printf(format, arguments)` and `printf(locale, format, arguments)`.
+fn formatted(f: &Fb) {
+    let text = if f.method.1.starts_with("(Ljava/util/Locale;") {
+        let desc = "(Ljava/util/Locale;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;";
+        f.scall("java/lang/String", "format", desc, &[f.param(1), f.param(2), f.param(3)])
+    } else {
+        let desc = "(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;";
+        f.scall("java/lang/String", "format", desc, &[f.param(1), f.param(2)])
+    };
+    let fd = f.get(f.param(0), PRINT_STREAM, "fd");
+    f.h("write_chars", &[fd, f.str_data(text), f.str_len(text), f.i32(0)]);
+    f.ret(f.param(0))
 }
 
 /// `print` and `println` of every type: the text `String.valueOf` gives.

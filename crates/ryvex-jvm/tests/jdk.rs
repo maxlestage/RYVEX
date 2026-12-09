@@ -56,6 +56,26 @@ fn sorts() {
     library("JdkSorts", 4 << 20);
 }
 
+#[test]
+fn math() {
+    library("JdkMath", 4 << 20);
+}
+
+#[test]
+fn formats() {
+    library("JdkFormat", 4 << 20);
+}
+
+#[test]
+fn regular_expressions() {
+    library("JdkRegex", 4 << 20);
+}
+
+#[test]
+fn streams() {
+    library("JdkStreams", 4 << 20);
+}
+
 /// With a collection at every allocation.
 #[test]
 fn stressed() {
@@ -113,14 +133,17 @@ fn refused(name: &str, body: &str, jdk: &Jdk) -> String {
 fn what_is_cut_is_refused_with_its_reason() {
     let Some(jdk) = jdk("cuts") else { return };
     let cuts = [
-        ("format", "System.out.println(String.format(\"%5d\", 42));", "java.util.Formatter"),
-        ("split", "System.out.println(\"a,b\".split(\",\").length);", "java.lang.String.split"),
-        ("streams", "System.out.println(List.of(1, 2).stream().count());", "streams (java.util.stream)"),
-        ("ranges", "System.out.println(IntStream.range(0, 3).sum());", "streams (java.util.stream)"),
+        (
+            "powers",
+            "System.out.println(Math.pow(2, 0.5));",
+            "java.lang.Math.pow(DD)D is not supported: java computes it",
+        ),
+        ("sines", "System.out.println(Math.sin(1));", "StrictMath has the same function"),
+        ("sines by reference", "System.out.println(List.of(1.0).stream().map(Math::sin).toList());", "Math.sin(D)D"),
         ("random", "System.out.println(new Random(1).nextInt());", "jdk.internal.misc.Unsafe"),
-        ("enum sets", "System.out.println(EnumSet.noneOf(Thread.State.class));", "jdk.internal.access.SharedSecrets"),
-        ("powers", "System.out.println(Math.pow(2, 0.5));", "java.lang.FdLibm"),
-        ("regex", "System.out.println(java.util.regex.Pattern.matches(\"a*\", \"aa\"));", "regular expressions"),
+        ("locales", "System.out.println(String.format(Locale.FRANCE, \"%.2f\", 1.5));", "no field FRANCE"),
+        ("bytes", "System.out.println(\"abc\".getBytes().length);", "java.lang.String.getBytes()[B"),
+        ("thread states", "System.out.println(EnumSet.noneOf(Thread.State.class));", "threads (java.lang.Thread)"),
         ("threads", "new Thread(() -> {}).start();", "threads (java.lang.Thread)"),
         ("weak references", "System.out.println(new java.lang.ref.WeakReference<>(\"a\").get());", "java.lang.ref"),
         ("reflection", "System.out.println(String.class.getMethods().length);", "java.lang.Class.getMethods"),
@@ -130,6 +153,48 @@ fn what_is_cut_is_refused_with_its_reason() {
         assert!(e.contains(want), "{name}: {e}");
         assert!(e.contains("reached from") || e.contains("Main.main"), "{name}: {e}");
         eprintln!("{name}: {}", e.lines().next().unwrap_or(""));
+    }
+}
+
+/// What only the program can tell, from the values it computes: it ends
+/// there, with status 70 and the reason.
+#[test]
+fn what_only_the_running_program_tells_ends_it() {
+    let Some(jdk) = jdk("ends") else { return };
+    let ends = [
+        (
+            "parallel",
+            "System.out.println(List.of(1, 2, 3).parallelStream().map(x -> x * 2).toList());",
+            "parallel streams",
+        ),
+        (
+            "canonical",
+            "System.out.println(java.util.regex.Pattern.compile(\"\\u00e9\", 128).matcher(\"e\\u0301\").matches());",
+            "Unicode",
+        ),
+        ("groups of a locale", "System.out.println(String.format(Locale.ROOT, \"%,d\", 1234567));", "the locale data"),
+        (
+            "parallel products",
+            "var x = java.math.BigInteger.ONE.shiftLeft(100000).subtract(java.math.BigInteger.ONE); \
+             System.out.println(x.parallelMultiply(x).bitLength());",
+            "several threads",
+        ),
+    ];
+    for (name, body, want) in ends {
+        let dir = TempDir::new(name);
+        let text = format!(
+            "import java.util.*;\npublic class Main {{ public static void main(String[] args) {{ \
+             System.out.println(\"before\"); {body} }} }}"
+        );
+        let classes = parse(&javac(&dir, &[("Main.java", &text)]));
+        let options = Options { heap_bytes: 4 << 20, ..Options::default() };
+        let module = import_with(&classes, "Main", &options, Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let ran = common::interpret(&module, common::FUEL);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert_eq!(ran.code, Some(70), "{name}: {stderr}");
+        assert_eq!(ran.stdout, b"before\n", "{name}");
+        assert!(stderr.starts_with("ryvex-jvm: not supported: ") && stderr.contains(want), "{name}: {stderr}");
+        eprintln!("{name}: {}", stderr.trim_end());
     }
 }
 
