@@ -13,7 +13,7 @@ fn refused(name: &str, source: &str) -> Option<String> {
     }
     let dir = TempDir::new(name);
     let classes = parse(&javac(&dir, &[("Main.java", source)]));
-    match import(&classes, "Main", &Options { heap_bytes: 1 << 16 }) {
+    match import(&classes, "Main", &Options { heap_bytes: 1 << 16, ..Options::default() }) {
         Ok(_) => panic!("{name}: the program was imported"),
         Err(e) => Some(e.to_string()),
     }
@@ -75,8 +75,28 @@ fn only_what_is_reached_must_exist() {
         native int nowhere();
         public static void main(String[] a) { System.out.println(\"fine\"); } }";
     let classes = parse(&javac(&dir, &[("Main.java", source)]));
-    let m = import(&classes, "Main", &Options { heap_bytes: 1 << 16 }).unwrap();
+    let m = import(&classes, "Main", &Options { heap_bytes: 1 << 16, ..Options::default() }).unwrap();
     assert_eq!(interpret(&m, FUEL).stdout, b"fine\n");
+}
+
+/// A class by its name: only a name that is a constant, and without a
+/// JDK not one that a JDK may have.
+#[test]
+fn a_class_by_a_name_not_known() {
+    let Some(e) = refused(
+        "for-name",
+        "public class Main { public static void main(String[] a) throws Exception {
+             System.out.println(Class.forName(a.length > 0 ? a[0] : \"Main\")); } }",
+    ) else {
+        return;
+    };
+    assert!(e.contains("Class.forName of a name that is not a constant"), "{e}");
+    check(
+        "for-name-of-the-jdk",
+        "public class Main { public static void main(String[] a) throws Exception {
+             System.out.println(Class.forName(\"java.util.ArrayList\")); } }",
+        "Main.main([Ljava/lang/String;)V at 5: Class.forName of java.util.ArrayList, which is not in the class library",
+    );
 }
 
 #[test]
@@ -119,7 +139,7 @@ fn the_main_class() {
 #[test]
 fn no_jdk_is_needed_for_a_class_file() {
     let classes = vec![parse_class(&tiny_class()).unwrap()];
-    let mut m = import(&classes, "Tiny", &Options { heap_bytes: 1 << 16 }).unwrap();
+    let mut m = import(&classes, "Tiny", &Options { heap_bytes: 1 << 16, ..Options::default() }).unwrap();
     let ran = interpret(&m, FUEL);
     assert_eq!((ran.stdout.as_slice(), ran.code), (&b"hi\n"[..], Some(0)));
     ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
@@ -134,7 +154,7 @@ fn no_jdk_is_needed_for_a_class_file() {
 #[test]
 fn a_heap_too_large() {
     let classes = vec![parse_class(&tiny_class()).unwrap()];
-    let e = import(&classes, "Tiny", &Options { heap_bytes: (1 << 30) + 1 }).unwrap_err();
+    let e = import(&classes, "Tiny", &Options { heap_bytes: (1 << 30) + 1, ..Options::default() }).unwrap_err();
     assert_eq!(e.to_string(), "a heap of 1073741825 bytes is not supported (at most 1073741824)");
 }
 
@@ -163,7 +183,7 @@ fn out_of_memory() {
         String::from_utf8_lossy(&want.stderr),
         "Exception in thread \"main\" java.lang.OutOfMemoryError: Java heap space\n"
     );
-    let mut m = import(&classes, "Main", &Options { heap_bytes: 1 << 20 }).unwrap();
+    let mut m = import(&classes, "Main", &Options { heap_bytes: 1 << 20, ..Options::default() }).unwrap();
     assert_eq!(interpret(&m, FUEL), want);
     ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
     assert_eq!(interpret(&m, FUEL), want);
@@ -192,7 +212,7 @@ impl Random {
 fn survive(bytes: &[u8]) {
     if let Ok(class) = parse_class(bytes) {
         let name = class.name.clone();
-        let _ = import(&[class], &name, &Options { heap_bytes: 1 << 12 });
+        let _ = import(&[class], &name, &Options { heap_bytes: 1 << 12, ..Options::default() });
     }
 }
 
@@ -249,7 +269,7 @@ fn damaged_programs_are_errors() {
             parsed += 1;
             let mut classes = vec![class];
             classes.extend(others.iter().map(|(_, b)| parse_class(b).unwrap()));
-            match import(&classes, "Bytecodes", &Options { heap_bytes: 1 << 12 }) {
+            match import(&classes, "Bytecodes", &Options { heap_bytes: 1 << 12, ..Options::default() }) {
                 Ok(_) => imported += 1,
                 Err(e) => {
                     refused += 1;

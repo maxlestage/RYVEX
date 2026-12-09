@@ -33,7 +33,12 @@
 //! 48  the interface methods: a count (i64), then pairs of a selector
 //!     (i64, one per name and descriptor) and the address of the method
 //! 56  for an enum, a function giving the array of its constants
-//! 64  the virtual methods, 8 bytes each
+//! 64  the references an instance holds, for the collector: a count
+//!     (i32), then the offset (i32) of each field of reference type;
+//!     null when there are none, and for arrays
+//! 72  the descriptor of the class of the arrays of this class, if the
+//!     program has it (for `java.lang.reflect.Array.newInstance`)
+//! 80  the virtual methods, 8 bytes each
 //! ```
 //!
 //! The static fields of a class are one data object, `<class>.$static`;
@@ -42,7 +47,7 @@
 use crate::classfile::{self as cf, Class};
 use crate::descriptor::{self, JType};
 use crate::emit::Fb;
-use crate::{Error, Options};
+use crate::{Error, Options, bytes};
 use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm, Type};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -56,12 +61,20 @@ pub(crate) const CLASS_ELEM: i32 = 32;
 pub(crate) const CLASS_SUPERS: i32 = 40;
 pub(crate) const CLASS_ITABLE: i32 = 48;
 pub(crate) const CLASS_ENUM: i32 = 56;
-pub(crate) const CLASS_VTABLE: i32 = 64;
+pub(crate) const CLASS_REFS: i32 = 64;
+pub(crate) const CLASS_ARRAY: i32 = 72;
+pub(crate) const CLASS_VTABLE: i32 = 80;
 
 pub(crate) const FLAG_INTERFACE: i64 = 1;
 pub(crate) const FLAG_ARRAY: i64 = 2;
 pub(crate) const FLAG_LIBRARY: i64 = 4;
 pub(crate) const FLAG_ABSTRACT: i64 = 8;
+pub(crate) const FLAG_PRIMITIVE: i64 = 16;
+
+/// The names of the classes of the primitive types and of `void`
+/// (`int.class`): classes of the library without a superclass, of which
+/// there are no objects.
+pub(crate) const PRIMITIVES: [&str; 9] = ["boolean", "byte", "char", "short", "int", "long", "float", "double", "void"];
 
 pub(crate) const ARRAY_LEN: i32 = 8;
 pub(crate) const ARRAY_DATA: i32 = 16;
@@ -79,6 +92,9 @@ pub(crate) enum Body {
     Abstract,
     /// A `native` method of a class file.
     Missing,
+    /// A method of a class of the JDK that is cut out on purpose, and
+    /// why: calling it ends the program with that reason (see `subst`).
+    Cut(&'static str),
     /// The method of the class of a lambda.
     Lambda(Rc<crate::indy::Lambda>),
 }
@@ -292,9 +308,27 @@ impl ClassSpec {
 /// Builds a function that was asked for.
 pub(crate) type Make = Box<dyn for<'w> FnOnce(&'w World<'w>) -> Result<Function, Error>>;
 
+/// A direct call that waits: the class of its receiver, the class that
+/// has the method, and the method.
+type Waiting = (Rc<ClassInfo>, Rc<ClassInfo>, usize);
+
 pub(crate) struct World<'w> {
     pub input: &'w [Class],
     pub options: &'w Options,
+    /// Where the classes that neither the program nor the library has
+    /// come from.
+    pub jdk: Option<&'w crate::Jdk>,
+    /// The classes of class files that the program makes objects of:
+    /// only their virtual methods can be reached through a table.
+    instantiated: RefCell<HashSet<usize>>,
+    /// The function being built, and for each function the one that was
+    /// being built when it was first asked for: an error in the classes
+    /// of the JDK tells how the program gets there.
+    building: RefCell<String>,
+    /// Direct calls of instance methods whose receiver is of a class the
+    /// program makes no object of, so far: the class, then the method.
+    waiting: RefCell<Vec<Waiting>>,
+    asked_by: RefCell<HashMap<String, String>>,
     by_name: HashMap<&'w str, usize>,
     classes: RefCell<Vec<Rc<ClassInfo>>>,
     ids: RefCell<HashMap<String, usize>>,
@@ -314,6 +348,15 @@ pub(crate) struct World<'w> {
     pub enum_values: Cell<bool>,
     counter: Cell<u32>,
     error: RefCell<Option<Error>>,
+    /// The static cells that may refer to objects of the heap: a symbol,
+    /// an offset in it, and the number of references from there.
+    roots: RefCell<Vec<(String, u32, u32)>>,
+    /// For the tests of the collector ([`crate::GcFault::Exception`]):
+    /// by function, the values that are the exception of a call.
+    exceptions: RefCell<HashMap<String, Vec<ryvex_ir::Value>>>,
+    /// By function, its calls through a table of methods: the call, and
+    /// the end of the names of the functions it may reach.
+    virtuals: RefCell<HashMap<String, Vec<(ryvex_ir::Value, String)>>>,
 }
 
 /// The default method `name` `desc` among the interfaces of `supers` that
@@ -338,7 +381,7 @@ fn most_specific(supers: &[Rc<ClassInfo>], name: &str, desc: &str) -> Option<(us
 }
 
 impl<'w> World<'w> {
-    pub fn new(input: &'w [Class], options: &'w Options) -> Result<World<'w>, Error> {
+    pub fn new(input: &'w [Class], options: &'w Options, jdk: Option<&'w crate::Jdk>) -> Result<World<'w>, Error> {
         let mut by_name = HashMap::new();
         for (i, c) in input.iter().enumerate() {
             if by_name.insert(c.name.as_str(), i).is_some() {
@@ -347,6 +390,11 @@ impl<'w> World<'w> {
         }
         Ok(World {
             input,
+            jdk,
+            instantiated: RefCell::default(),
+            building: RefCell::default(),
+            waiting: RefCell::default(),
+            asked_by: RefCell::default(),
             options,
             by_name,
             classes: RefCell::default(),
@@ -363,6 +411,9 @@ impl<'w> World<'w> {
             enum_values: Cell::new(false),
             counter: Cell::new(0),
             error: RefCell::default(),
+            roots: RefCell::default(),
+            exceptions: RefCell::default(),
+            virtuals: RefCell::default(),
         })
     }
 
@@ -370,6 +421,43 @@ impl<'w> World<'w> {
     /// library builds a function); the first one is what `import` gives.
     pub fn fail(&self, e: Error) {
         self.error.borrow_mut().get_or_insert(e);
+    }
+
+    /// Tells the collector that `count` cells of 8 bytes at `offset` in
+    /// the data object `symbol` may refer to objects of the heap.
+    pub fn root(&self, symbol: &str, offset: u32, count: u32) {
+        self.roots.borrow_mut().push((symbol.to_string(), offset, count));
+    }
+
+    /// The static roots, each once, in a fixed order.
+    pub fn static_roots(&self) -> Vec<(String, u32, u32)> {
+        let mut roots = self.roots.borrow().clone();
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// Notes a value of `function` that is an exception on its way to a
+    /// handler; only the fault that needs them keeps them.
+    pub fn note_exception(&self, function: &str, value: ryvex_ir::Value) {
+        if self.options.gc_fault == Some(crate::GcFault::Exception) {
+            self.exceptions.borrow_mut().entry(function.to_string()).or_default().push(value);
+        }
+    }
+
+    /// Notes that the call `call` of `function` goes through a table of
+    /// methods to an implementation of `name` `desc`: the collector then
+    /// knows which functions it may reach (see [`ClassInfo::method_symbol`]).
+    pub fn note_virtual(&self, function: &str, call: ryvex_ir::Value, name: &str, desc: &str) {
+        self.virtuals.borrow_mut().entry(function.to_string()).or_default().push((call, format!(".{name}{desc}")));
+    }
+
+    pub fn virtual_calls(&self, function: &str) -> Vec<(ryvex_ir::Value, String)> {
+        self.virtuals.borrow().get(function).cloned().unwrap_or_default()
+    }
+
+    pub fn exception_values(&self, function: &str) -> Vec<ryvex_ir::Value> {
+        self.exceptions.borrow().get(function).cloned().unwrap_or_default()
     }
 
     /// A number no other call gives.
@@ -408,12 +496,27 @@ impl<'w> World<'w> {
             };
             spec
         } else if let Some(spec) = crate::library::class(name) {
-            spec
+            // An interface of the library is its abstract methods only:
+            // the one of the JDK has its default and static methods too.
+            let bare =
+                spec.access & cf::ACC_INTERFACE != 0 && spec.methods.iter().all(|m| matches!(m.body, Body::Abstract));
+            match self.jdk {
+                Some(jdk) if bare => match jdk.index(name)? {
+                    Some(i) => self.file_spec(self.input.len() + i)?,
+                    None => spec,
+                },
+                _ => spec,
+            }
         } else if let Some(&i) = self.by_name.get(name) {
-            self.file_spec(i)
+            self.file_spec(i)?
+        } else if let Some(jdk) = self.jdk
+            && let Some(i) = jdk.index(name)?
+        {
+            self.file_spec(self.input.len() + i)?
         } else {
+            let jdk = if self.jdk.is_some() { ", nor in java.base of the JDK" } else { "" };
             return Err(Error::new(format!(
-                "the class {} is neither in the program nor in the class library",
+                "the class {} is neither in the program nor in the class library{jdk}",
                 descriptor::dotted(name)
             )));
         };
@@ -424,12 +527,120 @@ impl<'w> World<'w> {
     }
 
     /// Adds a class made for a call site.
+    /// Whether the classes of a JDK are behind those of the library.
+    pub fn has_jdk(&self) -> bool {
+        self.jdk.is_some()
+    }
+
+    /// Whether a class has the name: in the program, in the class
+    /// library or in the JDK.
+    pub fn exists(&self, name: &str) -> Result<bool, Error> {
+        Ok(self.by_name.contains_key(name)
+            || crate::library::class(name).is_some()
+            || match self.jdk {
+                Some(jdk) => jdk.index(name)?.is_some(),
+                None => false,
+            })
+    }
+
     pub fn define(&self, spec: ClassSpec) -> Result<Rc<ClassInfo>, Error> {
         self.link(spec)
     }
 
-    fn file_spec(&self, index: usize) -> ClassSpec {
-        let c = &self.input[index];
+    /// The class file of a number: those of the program come first, then
+    /// those of the JDK.
+    pub fn file(&self, index: usize) -> Result<&'w Class, Error> {
+        match (index.checked_sub(self.input.len()), self.jdk) {
+            (Some(i), Some(jdk)) => jdk.class(i),
+            _ => Ok(&self.input[index]),
+        }
+    }
+
+    /// Notes that the program makes objects of `class`.
+    pub fn instantiate(&self, class: &ClassInfo) {
+        self.instantiated.borrow_mut().insert(class.id);
+    }
+
+    /// Whether objects of exactly `class` may exist, as far as the
+    /// functions built so far tell: the library makes objects of its
+    /// classes as it pleases, the program by `new` only.
+    fn dispatches(&self, class: &ClassInfo) -> bool {
+        class.file.is_none() || self.instantiated.borrow().contains(&class.id)
+    }
+
+    /// Whether an object whose class is `class` or one of its subtypes
+    /// may exist.
+    fn may_exist(&self, class: &ClassInfo) -> bool {
+        (self.classes.borrow().iter())
+            .any(|c| self.dispatches(c) && (c.id == class.id || c.supers.iter().any(|s| s.id == class.id)))
+    }
+
+    /// The function of the instance method `m` of `owner`, called
+    /// directly on an object of `receiver`. It is built once such an
+    /// object may exist: a call on what can only be null (the stream of a
+    /// collection that is never read from one) does not pull its method
+    /// in, and what that method needs.
+    pub fn instance_fn(&self, receiver: &Rc<ClassInfo>, owner: &Rc<ClassInfo>, m: usize) -> String {
+        if self.may_exist(receiver) {
+            return self.method_fn(owner, m);
+        }
+        self.waiting.borrow_mut().push((receiver.clone(), owner.clone(), m));
+        owner.method_symbol(m)
+    }
+
+    /// Builds the functions of [`World::instance_fn`] whose receiver may
+    /// exist by now.
+    fn build_waiting(&self) {
+        let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
+        for (receiver, owner, m) in waiting {
+            if self.may_exist(&receiver) {
+                self.method_fn(&owner, m);
+            } else {
+                self.waiting.borrow_mut().push((receiver, owner, m));
+            }
+        }
+    }
+
+    /// Gives the functions of [`World::instance_fn`] that were never
+    /// built a body that ends the program: nothing can call them.
+    fn stub_waiting(&self) {
+        let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
+        for (_, owner, m) in waiting {
+            let symbol = owner.method_symbol(m);
+            let made = symbol.clone();
+            self.request(&symbol, move |w| {
+                let method = &owner.methods[m];
+                let (params, ret) = ir_signature(&method.desc, method.is_static());
+                let f = Fb::new(w, &made, &params, ret, true);
+                f.unsupported("a method of a class the program makes no object of was called");
+                Ok(f.finish())
+            });
+        }
+    }
+
+    /// The function of a static method that the class `class` of the
+    /// library lacks, made from the bytecode the JDK has for it; `None`
+    /// if the JDK has none either.
+    pub fn jdk_static(&self, class: &Rc<ClassInfo>, name: &str, desc: &str) -> Result<Option<String>, Error> {
+        let Some(jdk) = self.jdk.filter(|_| class.library && class.file.is_none() && !class.is_array()) else {
+            return Ok(None);
+        };
+        let Some(index) = jdk.index(&class.name)? else { return Ok(None) };
+        let file = jdk.class(index)?;
+        let found = file
+            .methods
+            .iter()
+            .position(|m| m.name == name && m.descriptor == desc && m.access & cf::ACC_STATIC != 0 && m.code.is_some());
+        let Some(method) = found else { return Ok(None) };
+        let symbol = format!("{}.{name}{desc}", class.name);
+        let (class, file) = (class.clone(), self.input.len() + index);
+        self.request(&symbol, move |w| crate::translate::foreign(w, &class, file, method));
+        Ok(Some(symbol))
+    }
+
+    fn file_spec(&self, index: usize) -> Result<ClassSpec, Error> {
+        let c = self.file(index)?;
+        let from_jdk = index >= self.input.len();
         let fields = c
             .fields
             .iter()
@@ -449,16 +660,20 @@ impl<'w> World<'w> {
                 name: m.name.clone(),
                 desc: m.descriptor.clone(),
                 access: m.access,
-                body: if m.code.is_some() {
-                    Body::Code
-                } else if m.access & cf::ACC_NATIVE != 0 {
-                    Body::Missing
+                body: match if from_jdk {
+                    crate::subst::method(&c.name, &m.name, &m.descriptor)
                 } else {
-                    Body::Abstract
+                    crate::subst::of_a_runtime(&c.name, &m.name, &m.descriptor)
+                } {
+                    Some(crate::subst::Subst::Native(body)) => Body::Native(body),
+                    Some(crate::subst::Subst::Cut(why)) => Body::Cut(why),
+                    None if m.code.is_some() => Body::Code,
+                    None if m.access & cf::ACC_NATIVE != 0 => Body::Missing,
+                    None => Body::Abstract,
                 },
             })
             .collect();
-        ClassSpec {
+        Ok(ClassSpec {
             name: c.name.clone(),
             access: c.access,
             super_name: c.super_name.clone(),
@@ -466,8 +681,8 @@ impl<'w> World<'w> {
             fields,
             methods,
             file: Some(index),
-            library: false,
-        }
+            library: from_jdk,
+        })
     }
 
     fn link(&self, spec: ClassSpec) -> Result<Rc<ClassInfo>, Error> {
@@ -645,11 +860,30 @@ impl<'w> World<'w> {
             .or_else(|| class.super_class.as_ref().and_then(|s| self.find_field(s, name, desc)))
     }
 
+    /// Adds to an error in a class of the JDK the functions through which
+    /// the program reaches the one that was being built.
+    fn with_path(&self, e: Error) -> Error {
+        let asked_by = self.asked_by.borrow();
+        let mut at = self.building.borrow().clone();
+        let mut path = vec![];
+        while let Some(by) = asked_by.get(&at).filter(|by| path.len() < 12 && !by.is_empty()) {
+            path.push(by.clone());
+            at = by.clone();
+        }
+        if path.is_empty() {
+            return e;
+        }
+        Error::new(format!("{e}\n  reached from {}", path.join("\n  from ")))
+    }
+
     /// Asks for the function `name`, built by `make` if nothing asked for
     /// it before.
     pub fn request(&self, name: &str, make: impl for<'x> FnOnce(&'x World<'x>) -> Result<Function, Error> + 'static) {
         if self.known.borrow_mut().insert(name.to_string()) {
             self.queue.borrow_mut().push((name.to_string(), Box::new(make)));
+            if self.jdk.is_some() {
+                self.asked_by.borrow_mut().insert(name.to_string(), self.building.borrow().clone());
+            }
         }
     }
 
@@ -696,8 +930,10 @@ impl<'w> World<'w> {
         self.strings.borrow_mut().insert(units.to_vec(), name.clone());
         // The `String`, then its `char[]`.
         let mut bytes = vec![0u8; 32];
-        bytes[24..28].copy_from_slice(&(units.len() as u32).to_le_bytes());
-        bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        bytes::put_u32(&mut bytes, 24, units.len() as u32);
+        for &u in units {
+            bytes::u16(&mut bytes, u);
+        }
         bytes.resize(bytes.len().next_multiple_of(8), 0);
         let relocs = vec![
             Reloc { offset: 0, symbol: "java/lang/String.$class".into(), addend: 0, form: RelocForm::Abs64 },
@@ -729,19 +965,23 @@ impl<'w> World<'w> {
         loop {
             loop {
                 let next = self.queue.borrow_mut().pop();
-                let Some((_, make)) = next else { break };
-                let f = make(self)?;
-                if let Some(e) = self.error.borrow_mut().take() {
-                    return Err(e);
-                }
+                let Some((name, make)) = next else { break };
+                self.building.replace(name);
+                let made = make(self);
+                let error = self.error.borrow_mut().take();
+                let f = match (made, error) {
+                    (Ok(f), None) => f,
+                    (Err(e), _) | (_, Some(e)) => return Err(self.with_path(e)),
+                };
                 self.functions.borrow_mut().push(f);
             }
             // The virtual methods the calls seen so far may reach.
+            self.building.replace("a call through a table of methods".into());
             let mut i = 0;
             while i < self.classes.borrow().len() {
                 let c = self.class_by_id(i);
                 i += 1;
-                for v in &c.vtable {
+                for v in c.vtable.iter().filter(|_| self.dispatches(&c)) {
                     if let Some((id, m)) = v.target
                         && self.called.borrow().contains(&(v.name.clone(), v.desc.clone()))
                     {
@@ -752,8 +992,12 @@ impl<'w> World<'w> {
                     crate::runtime::enum_values_fn(self, &c);
                 }
             }
+            self.build_waiting();
             if self.queue.borrow().is_empty() {
-                return Ok(());
+                self.stub_waiting();
+                if self.queue.borrow().is_empty() {
+                    return Ok(());
+                }
             }
         }
     }
@@ -765,6 +1009,13 @@ impl<'w> World<'w> {
         // written.
         self.class("java/lang/String")?;
         self.class("[C")?;
+        // So are those the static fields of the library refer to.
+        let mut next = 0;
+        while next < self.classes.borrow().len() {
+            let c = self.class_by_id(next);
+            c.fields.iter().filter_map(|f| f.init).for_each(|init| drop(init(&self)));
+            next += 1;
+        }
         let class_class = self.loaded("java/lang/Class");
         let count = self.classes.borrow().len();
         for i in 0..count {
@@ -775,7 +1026,8 @@ impl<'w> World<'w> {
         if let Some(e) = self.error.borrow_mut().take() {
             return Err(e);
         }
-        let mut functions = self.functions.into_inner();
+        let mut functions = std::mem::take(&mut *self.functions.borrow_mut());
+        crate::gc::finish(&self, &mut functions)?;
         functions.sort_by(|a, b| (a.name != "main").cmp(&(b.name != "main")).then_with(|| a.name.cmp(&b.name)));
         let mut data = self.data.into_inner();
         data.sort_by(|a, b| a.name.cmp(&b.name));
@@ -791,7 +1043,11 @@ impl<'w> World<'w> {
         };
         let called = self.called.borrow();
         let is_called = |v: &VSlot| called.contains(&(v.name.clone(), v.desc.clone()));
-        let target = |v: &VSlot| v.target.filter(|_| is_called(v)).map(|(id, m)| self.class_by_id(id).method_symbol(m));
+        // A class the program makes no object of has an empty table.
+        let dispatches = self.dispatches(c);
+        let target = |v: &VSlot| {
+            v.target.filter(|_| dispatches && is_called(v)).map(|(id, m)| self.class_by_id(id).method_symbol(m))
+        };
 
         // The supertypes. Arrays are also `Cloneable` and `Serializable`.
         let mut supers: Vec<String> = c.supers.iter().map(|s| s.symbol()).collect();
@@ -800,7 +1056,8 @@ impl<'w> World<'w> {
                 supers.extend(self.loaded(name).map(|s| s.symbol()));
             }
         }
-        let (mut bytes, mut relocs) = ((supers.len() as u64).to_le_bytes().to_vec(), vec![]);
+        let (mut bytes, mut relocs) = (vec![], vec![]);
+        bytes::u64(&mut bytes, supers.len() as u64);
         for s in supers {
             ptr(&mut bytes, &mut relocs, Some(s));
         }
@@ -827,9 +1084,10 @@ impl<'w> World<'w> {
                 .collect();
             entries.sort();
             if !entries.is_empty() {
-                let (mut bytes, mut relocs) = ((entries.len() as u64).to_le_bytes().to_vec(), vec![]);
+                let (mut bytes, mut relocs) = (vec![], vec![]);
+                bytes::u64(&mut bytes, entries.len() as u64);
                 for (n, symbol) in entries {
-                    bytes.extend_from_slice(&(n as u64).to_le_bytes());
+                    bytes::u64(&mut bytes, n as u64);
                     ptr(&mut bytes, &mut relocs, Some(symbol));
                 }
                 let name = format!("{}.$itable", c.name);
@@ -847,6 +1105,35 @@ impl<'w> World<'w> {
             }
         }
 
+        // The fields of reference type, those of the superclasses too.
+        let mut offsets: Vec<u32> = vec![];
+        let mut k = Some(c);
+        while let Some(class) = k {
+            offsets.extend(class.fields.iter().filter(|f| !f.is_static && f.ty.is_ref()).map(|f| f.offset));
+            k = class.super_class.as_ref();
+        }
+        offsets.sort_unstable();
+        let mut refs = None;
+        if !offsets.is_empty() && !c.is_array() && !c.is_interface() {
+            let mut bytes = vec![];
+            bytes::u32(&mut bytes, offsets.len() as u32);
+            for o in offsets {
+                bytes::u32(&mut bytes, o);
+            }
+            let name = format!("{}.$refs", c.name);
+            self.add_data(Data {
+                name: name.clone(),
+                linkage: Linkage::Local,
+                writable: false,
+                align: 4,
+                bytes,
+                zeros: 0,
+                section: None,
+                relocs: vec![],
+            });
+            refs = Some(name);
+        }
+
         let (mut bytes, mut relocs) = (vec![], vec![]);
         ptr(&mut bytes, &mut relocs, class_class.then(|| "java/lang/Class.$class".to_string()));
         ptr(&mut bytes, &mut relocs, Some(self.str(&descriptor::dotted(&c.name))));
@@ -857,22 +1144,26 @@ impl<'w> World<'w> {
             (c.is_array(), FLAG_ARRAY),
             (c.library, FLAG_LIBRARY),
             (c.access & cf::ACC_ABSTRACT != 0, FLAG_ABSTRACT),
+            (PRIMITIVES.contains(&&*c.name), FLAG_PRIMITIVE),
         ] {
             if on {
                 flags |= flag;
             }
         }
-        bytes.extend_from_slice(&(flags as u32).to_le_bytes());
+        bytes::u32(&mut bytes, flags as u32);
         let size = match &c.element {
             Some(e) => e.storage().bytes(),
             None => c.instance_size.next_multiple_of(8),
         };
-        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes::u32(&mut bytes, size);
         ptr(&mut bytes, &mut relocs, c.element_class.as_ref().map(|e| e.symbol()));
         ptr(&mut bytes, &mut relocs, Some(supers_symbol));
         ptr(&mut bytes, &mut relocs, itable);
         let values = (self.enum_values.get() && is_enum(c)).then(|| crate::runtime::enum_values_fn(self, c));
         ptr(&mut bytes, &mut relocs, values);
+        ptr(&mut bytes, &mut relocs, refs);
+        let array = if c.is_array() { format!("[{}", c.name) } else { format!("[L{};", c.name) };
+        ptr(&mut bytes, &mut relocs, self.loaded(&array).map(|a| a.symbol()));
         debug_assert_eq!(bytes.len(), CLASS_VTABLE as usize);
         for v in &c.vtable {
             ptr(&mut bytes, &mut relocs, target(v));
@@ -896,11 +1187,14 @@ impl<'w> World<'w> {
         let mut relocs = vec![];
         for f in c.fields.iter().filter(|f| f.is_static) {
             let at = f.offset as usize;
+            if f.ty.is_ref() {
+                self.root(&c.statics_symbol(), f.offset, 1);
+            }
             if let Some(init) = f.init {
                 relocs.push(Reloc { offset: f.offset, symbol: init(self), addend: 0, form: RelocForm::Abs64 });
             }
             let (Some(index), Some(file)) = (f.constant, c.file) else { continue };
-            let class = &self.input[file];
+            let class = self.file(file)?;
             let value: u64 = match (class.constant(index)?, &f.ty) {
                 (cf::Constant::Integer(x), JType::Boolean | JType::Byte | JType::Char | JType::Short | JType::Int) => {
                     *x as u64
@@ -926,7 +1220,7 @@ impl<'w> World<'w> {
                 }
             };
             let n = f.ty.storage().bytes() as usize;
-            bytes[at..at + n].copy_from_slice(&value.to_le_bytes()[..n]);
+            bytes::put_sized(&mut bytes, at, n, value);
         }
         self.add_data(Data {
             name: c.statics_symbol(),

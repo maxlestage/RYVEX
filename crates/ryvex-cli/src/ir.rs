@@ -29,10 +29,15 @@ at most (4 GiB elsewhere).
 FILE may also be a Java class file (.class, the one with `main`) or an
 archive with a Main-Class (.jar), as written by javac, kotlinc or any compiler
 for the JVM: the bytecode is compiled ahead of time, with a class library that
-covers java.lang without collections; what a program names beyond it is
-refused with the method and the offset. The classes next to a .class file are
-read with it. Nothing is reclaimed: --heap SIZE sets the memory of the objects
-(256m by default, 1g at most; k, m and g are accepted).
+covers java.lang. What a program uses beyond it (the collections and the
+sorting of java.util) is compiled from the classes of the JDK of this machine,
+that of JAVA_HOME or of the javac of the PATH, or the one --jdk DIR names: JDK
+21 and 25, with their jmods. What cannot be compiled (formats, regular
+expressions, streams, threads, reflection) is refused with the method and the
+way the program reaches it. The classes next to a .class file are read with
+it, and so are those of --classpath A.jar:B (archives and directories, as for
+java). Objects are garbage collected: --heap SIZE sets the memory those alive
+at one moment may take (256m by default, 1g at most; k, m and g are accepted).
 
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
@@ -76,14 +81,29 @@ Options of build:
 /// The heap of a Java program, when `--heap` gives one.
 static JAVA_HEAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
-/// Removes `--heap SIZE` from the arguments.
-fn take_heap(args: &mut Vec<String>) -> Result<(), String> {
-    let Some(at) = args.iter().position(|a| a == "--heap") else { return Ok(()) };
-    if at + 1 >= args.len() {
-        return Err("--heap needs a size, such as 64m".into());
+/// The JDK `--jdk` names, and the class path `--classpath` gives.
+static JAVA_JDK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static JAVA_CLASSPATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Removes `--heap SIZE`, `--jdk DIR` and `--classpath PATH` from the
+/// arguments.
+fn take_java_options(args: &mut Vec<String>) -> Result<(), String> {
+    let mut take = |name: &str, example: &str| -> Result<Option<String>, String> {
+        let Some(at) = args.iter().position(|a| a == name) else { return Ok(None) };
+        if at + 1 >= args.len() {
+            return Err(format!("{name} needs {example}"));
+        }
+        let value = args.remove(at + 1);
+        args.remove(at);
+        Ok(Some(value))
+    };
+    if let Some(dir) = take("--jdk", "the directory of a JDK")? {
+        let _ = JAVA_JDK.set(dir);
     }
-    let text = args.remove(at + 1);
-    args.remove(at);
+    if let Some(path) = take("--classpath", "archives and directories, such as lib.jar:classes")? {
+        let _ = JAVA_CLASSPATH.set(path);
+    }
+    let Some(text) = take("--heap", "a size, such as 64m")? else { return Ok(()) };
     let (digits, unit) = match text.to_ascii_lowercase().as_bytes().last() {
         Some(b'k') => (&text[..text.len() - 1], 1u64 << 10),
         Some(b'm') => (&text[..text.len() - 1], 1 << 20),
@@ -151,11 +171,50 @@ fn read_java(path: &str) -> Result<ryvex_ir::Module, String> {
         }
         (classes, name)
     };
+    let mut classes = classes;
+    if let Some(class_path) = JAVA_CLASSPATH.get() {
+        // As for `java`: the first class of a name is the class.
+        let mut names: std::collections::HashSet<String> = classes.iter().map(|c| c.name.clone()).collect();
+        for part in class_path.split(':').filter(|p| !p.is_empty()) {
+            let failed = |e: ryvex_jvm::Error| format!("{part}: {e}");
+            let mut files = vec![];
+            if Path::new(part).is_dir() {
+                class_files(Path::new(part), Path::new(part), &mut files);
+            } else {
+                let bytes = std::fs::read(part).map_err(|e| format!("cannot read {part}: {e}"))?;
+                files = ryvex_jvm::read_jar(&bytes).map_err(failed)?.classes;
+            }
+            for (name, bytes) in files {
+                // What describes a module or a package is no class of a program.
+                if name.ends_with("module-info") || name.ends_with("package-info") {
+                    continue;
+                }
+                let class = ryvex_jvm::parse_class(&bytes).map_err(|e| format!("{part}: {name}: {e}"))?;
+                if names.insert(class.name.clone()) {
+                    classes.push(class);
+                }
+            }
+        }
+    }
     let options = match JAVA_HEAP.get() {
-        Some(&heap_bytes) => ryvex_jvm::Options { heap_bytes },
+        Some(&heap_bytes) => ryvex_jvm::Options { heap_bytes, ..Default::default() },
         None => ryvex_jvm::Options::default(),
     };
-    let m = ryvex_jvm::import(&classes, &main, &options).map_err(fail)?;
+    let jdk = match JAVA_JDK.get() {
+        Some(dir) => {
+            let jdk = ryvex_jvm::Jdk::new(dir);
+            jdk.usable().map_err(|e| format!("--jdk {dir}: {e}"))?;
+            Some(jdk)
+        }
+        None => ryvex_jvm::Jdk::find(),
+    };
+    let m = ryvex_jvm::import_with(&classes, &main, &options, jdk.as_ref()).map_err(|e| match jdk {
+        Some(_) => fail(e),
+        None => format!(
+            "{path}: {e}\n  no JDK is found for what the class library lacks: \
+             JAVA_HOME names none, no javac is in the PATH and there is no --jdk DIR"
+        ),
+    })?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
     Ok(m)
 }
@@ -293,7 +352,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let file = if args.is_empty() { return Err(format!("ryvex ir {sub}: which file?")) } else { args.remove(0) };
     if is_java(&file) {
-        take_heap(&mut args)?;
+        take_java_options(&mut args)?;
     }
     match sub.as_str() {
         "check" => {

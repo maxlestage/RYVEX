@@ -135,6 +135,11 @@ fn class_files(dir: &Path, into: &mut Vec<PathBuf>) {
 /// are taken out of what it wrote on its standard error: the importer
 /// does not keep them.
 pub fn java(dir: &TempDir, main: &str, options: &[&str]) -> Ran {
+    java_on(dir.path("classes").as_os_str(), main, options)
+}
+
+/// [`java`] with a class path.
+pub fn java_on(class_path: &std::ffi::OsStr, main: &str, options: &[&str]) -> Ran {
     let out = jdk("java")
         .args(options)
         .arg("-XX:-ShowCodeDetailsInExceptionMessages")
@@ -142,7 +147,7 @@ pub fn java(dir: &TempDir, main: &str, options: &[&str]) -> Ran {
         .arg("-Dstderr.encoding=UTF-8")
         .arg("-Xss16m")
         .arg("-cp")
-        .arg(dir.path("classes"))
+        .arg(class_path)
         .arg(main)
         .output()
         .unwrap();
@@ -270,26 +275,57 @@ pub fn differential_with(
     others: &[Arch],
     javac_options: &[&str],
 ) {
+    let options = Options { heap_bytes: heap, ..Options::default() };
+    differential_options(name, main, sources, &options, others, javac_options, &[]);
+}
+
+/// [`differential`] with the options of the importer, of `javac` and of
+/// `java`.
+pub fn differential_options(
+    name: &str,
+    main: &str,
+    sources: &[(&str, &str)],
+    options: &Options,
+    others: &[Arch],
+    javac_options: &[&str],
+    java_options: &[&str],
+) {
     if !have_jdk(name) {
         return;
     }
     let dir = TempDir::new(name);
     let classes = parse(&javac_with(&dir, sources, javac_options));
-    let want = java(&dir, main, &[]);
-    let mut m =
-        ryvex_jvm::import(&classes, main, &Options { heap_bytes: heap }).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let want = java(&dir, main, java_options);
+    let m = ryvex_jvm::import(&classes, main, options).unwrap_or_else(|e| panic!("{name}: {e}"));
+    every_way(name, &dir, m, &want, others);
+}
+
+/// The differential test of `tests/java/<name>.java` with the classes of
+/// `jdk` behind those of the class library.
+pub fn differential_jdk(test: &str, name: &str, options: &Options, jdk: &ryvex_jvm::Jdk) {
+    let dir = TempDir::new(test);
+    let classes = parse(&javac(&dir, &[(&format!("{name}.java"), &source(name))]));
+    let want = java(&dir, name, &[]);
+    let m = ryvex_jvm::import_with(&classes, name, options, Some(jdk)).unwrap_or_else(|e| panic!("{test}: {e}"));
+    every_way(test, &dir, m, &want, &[]);
+}
+
+/// Runs the module in the interpreter, optimized in the interpreter, and
+/// as an executable of this machine and of each of `others` that can run
+/// here; all must do what `java` did.
+pub fn every_way(name: &str, dir: &TempDir, mut m: Module, want: &Ran, others: &[Arch]) {
     ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
-    same(name, "interpreter", &interpret(&m, FUEL), &want);
+    same(name, "interpreter", &interpret(&m, FUEL), want);
     ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
     ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}, optimized: {e}"));
-    same(name, "optimized, interpreter", &interpret(&m, FUEL), &want);
+    same(name, "optimized, interpreter", &interpret(&m, FUEL), want);
     let host = Arch::host().filter(|a| *a != Arch::Wasm32);
     let mut ways = 2;
     for &arch in host.iter().chain(others) {
         if let Some(qemu) = runner(arch) {
             let exe = executable(&m, arch);
             let ran = run_executable(&dir.path(&format!("{name}-{}", arch.name())), &exe, qemu);
-            same(name, arch.name(), &ran, &want);
+            same(name, arch.name(), &ran, want);
             ways += 1;
         }
     }

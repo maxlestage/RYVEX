@@ -1,10 +1,8 @@
 //! The runtime: the functions the translated code and the class library
 //! call, written in the IR.
 //!
-//! - Memory: [`Options::heap_bytes`](crate::Options) bytes of zeroed static
-//!   data, given out from the start to the end and never taken back (there
-//!   is no garbage collector). When they run out, the program prints the
-//!   message of `java` for an `OutOfMemoryError` and ends with status 1.
+//! - Memory: objects come from `jvm.alloc` and are reclaimed by the
+//!   collector (see `gc`).
 //! - Types: `subtype` walks the descriptors (see `world`), for
 //!   `instanceof`, `checkcast`, `catch` and stores into arrays of
 //!   references.
@@ -21,7 +19,7 @@ use crate::Error;
 use crate::descriptor;
 use crate::emit::{Fb, V, map};
 use crate::world::*;
-use ryvex_ir::{Data, Function, Inst, Linkage, SysOp, Type};
+use ryvex_ir::{Data, Function, Inst, Linkage, Reloc, RelocForm, SysOp, Type};
 use std::rc::Rc;
 
 use Type::{I8, I16, I32, I64, Ptr};
@@ -33,21 +31,35 @@ pub(crate) struct Helper {
     ret: Option<Type>,
     /// Whether it may throw: it then follows the Java convention.
     java: bool,
+    /// Whether the collector must not run in it: see [`quiet`].
+    quiet: bool,
     body: Gen,
 }
 
 pub(crate) const fn plain(name: &'static str, params: &'static [Type], ret: Option<Type>, body: Gen) -> Helper {
-    Helper { name, params, ret, java: false, body }
+    Helper { name, params, ret, java: false, quiet: false, body }
+}
+
+/// A function that makes an exception of the runtime (a
+/// `NullPointerException`, an index out of bounds). The collector does
+/// not run while it allocates, so that its callers are not functions that
+/// may collect: most methods can throw one of these, few allocate
+/// otherwise, and those that do not keep no roots. The function is
+/// `jvm.<name>`, which counts itself in `jvm.gc.quiet` around a call of
+/// its body, `jvm.<name>.do`.
+pub(crate) const fn quiet(name: &'static str, params: &'static [Type], ret: Option<Type>, body: Gen) -> Helper {
+    Helper { name, params, ret, java: false, quiet: true, body }
 }
 
 pub(crate) const fn java(name: &'static str, params: &'static [Type], ret: Option<Type>, body: Gen) -> Helper {
-    Helper { name, params, ret, java: true, body }
+    Helper { name, params, ret, java: true, quiet: false, body }
 }
 
 const HELPERS: &[Helper] = &[
-    plain("alloc", &[I64], Some(Ptr), alloc),
-    plain("new", &[Ptr], Some(Ptr), new),
-    plain("array", &[Ptr, I32], Some(Ptr), array),
+    plain("new", &[Ptr], Some(Ptr), |f| new(f, "alloc")),
+    plain("try_new", &[Ptr], Some(Ptr), |f| new(f, "try_alloc")),
+    plain("array", &[Ptr, I32], Some(Ptr), |f| array(f, "alloc")),
+    plain("try_array", &[Ptr, I32], Some(Ptr), |f| array(f, "try_alloc")),
     java("new_array", &[Ptr, I32], Some(Ptr), new_array),
     java("new_multi", &[Ptr, Ptr, I32], Some(Ptr), new_multi),
     plain("subtype", &[Ptr, Ptr], Some(I8), subtype),
@@ -56,11 +68,11 @@ const HELPERS: &[Helper] = &[
     java("store_check", &[Ptr, Ptr], None, store_check),
     plain("itable", &[Ptr, I64], Some(Ptr), itable),
     plain("exception", &[Ptr, Ptr], Some(Ptr), exception),
-    plain("throw_npe", &[], Some(Ptr), throw_npe),
-    plain("throw_arith", &[], Some(Ptr), throw_arith),
-    plain("throw_index", &[I32, I32], Some(Ptr), throw_index),
-    plain("throw_negative_size", &[I32], Some(Ptr), throw_negative_size),
-    plain("throw_cast", &[Ptr, Ptr], Some(Ptr), throw_cast),
+    quiet("throw_npe", &[], Some(Ptr), throw_npe),
+    quiet("throw_arith", &[], Some(Ptr), throw_arith),
+    quiet("throw_index", &[I32, I32], Some(Ptr), throw_index),
+    quiet("throw_negative_size", &[I32], Some(Ptr), throw_negative_size),
+    quiet("throw_cast", &[Ptr, Ptr], Some(Ptr), throw_cast),
     plain("copy", &[Ptr, Ptr, I64], None, copy),
     plain("move", &[Ptr, Ptr, I64], None, move_bytes),
     plain("string_of_chars", &[Ptr, I32], Some(Ptr), string_of_chars),
@@ -81,6 +93,7 @@ const HELPERS: &[Helper] = &[
 fn find(name: &str) -> &'static Helper {
     HELPERS
         .iter()
+        .chain(crate::gc::HELPERS)
         .chain(crate::library::HELPERS.iter().flat_map(|h| h.iter()))
         .find(|h| h.name == name)
         .unwrap_or_else(|| panic!("no runtime function {name}"))
@@ -91,8 +104,24 @@ impl<'w> World<'w> {
     pub fn helper(&self, name: &str) -> String {
         let h = find(name);
         let symbol = format!("jvm.{name}");
-        let made = symbol.clone();
-        self.request(&symbol, move |w| {
+        let made = if h.quiet { format!("{symbol}{}", crate::gc::QUIET_BODY) } else { symbol.clone() };
+        if h.quiet {
+            let (outer, inner) = (symbol.clone(), made.clone());
+            self.request(&symbol, move |w| {
+                let f = Fb::new(w, &outer, h.params, h.ret, false);
+                let count = f.addr(crate::gc::quiet(w));
+                count.store(0, count.load(I64, 0) + 1);
+                let args = (0..h.params.len()).map(|i| f.param(i).v).collect();
+                let result = f.wrap(f.push(Inst::Call(inner, args, false), h.ret));
+                count.store(0, count.load(I64, 0) - 1);
+                match h.ret {
+                    Some(_) => f.ret(result),
+                    None => f.ret_void(),
+                }
+                Ok(f.finish())
+            });
+        }
+        self.request(&made.clone(), move |w| {
             let f = Fb::new(w, &made, h.params, h.ret, h.java);
             (h.body)(&f);
             Ok(f.finish())
@@ -119,6 +148,7 @@ impl<'w> World<'w> {
             let f = Fb::new(w, &made, &[], None, true);
             let state = f.addr(c.statics_symbol());
             let failure = format!("{}.$failure", c.name);
+            w.root(&failure, 0, 1);
             w.add_data(Data {
                 name: failure.clone(),
                 linkage: Linkage::Local,
@@ -233,6 +263,45 @@ impl<'w> Fb<'w> {
         object.store(offset, value)
     }
 
+    /// The `OutOfMemoryError` the allocation instructions of the bytecode
+    /// throw: there is one, made in advance, a constant of the module
+    /// whose fields the collector takes as roots.
+    pub fn out_of_memory(&self) -> V<'_> {
+        const NAME: &str = "jvm.oom";
+        const CLASS: &str = "java/lang/OutOfMemoryError";
+        let w = self.w;
+        if !w.has_data(NAME) {
+            match w.class(CLASS) {
+                Ok(class) => {
+                    let message = class.field("message").expect("a field of Throwable").offset;
+                    let relocs = [(0, format!("{CLASS}.$class")), (message, w.str("Java heap space"))];
+                    w.add_data(Data {
+                        name: NAME.into(),
+                        linkage: Linkage::Local,
+                        writable: true,
+                        align: 8,
+                        bytes: vec![0; class.instance_size.next_multiple_of(8) as usize],
+                        zeros: 0,
+                        section: None,
+                        relocs: relocs
+                            .into_iter()
+                            .map(|(offset, symbol)| Reloc { offset, symbol, addend: 0, form: RelocForm::Abs64 })
+                            .collect(),
+                    });
+                    let mut next = Some(&class);
+                    while let Some(c) = next {
+                        for field in c.fields.iter().filter(|field| !field.is_static && field.ty.is_ref()) {
+                            w.root(NAME, field.offset, 1);
+                        }
+                        next = c.super_class.as_ref();
+                    }
+                }
+                Err(e) => w.fail(e),
+            }
+        }
+        self.addr(NAME)
+    }
+
     /// A `String` constant.
     pub fn lit(&self, text: &str) -> V<'_> {
         self.addr(self.w.str(text))
@@ -260,6 +329,7 @@ impl<'w> Fb<'w> {
             None => call,
             Some(_) => self.push(Inst::Result(call, 1), Some(Ptr)),
         };
+        self.in_flight(exc);
         (self.wrap(call), self.wrap(exc))
     }
 
@@ -280,7 +350,7 @@ impl<'w> Fb<'w> {
         let Some(slot) = slot else { return self.zero(ret.unwrap_or(Ptr)) };
         self.w.call_virtual(name, desc);
         let target = args[0].load(Ptr, 0).load(Ptr, CLASS_VTABLE + 8 * slot as i32);
-        self.jcall_ind(target, args, ret)
+        self.jcall_virtual(target, args, ret, name, desc)
     }
 
     /// Calls a method of the library directly: a static method, a
@@ -314,6 +384,15 @@ impl<'w> Fb<'w> {
         self.push(Inst::Sys(SysOp::Exit, vec![code.v]), None);
     }
 
+    /// Ends the program where it reaches something of the JDK that is
+    /// not supported and that only a run can tell: with a line that says
+    /// what, and the status 70.
+    pub fn unsupported(&self, what: &str) {
+        self.write_text(2, &format!("ryvex-jvm: not supported: {what}\n"));
+        self.sys_exit(self.i32(70));
+        self.trap()
+    }
+
     /// Writes ASCII text to a file descriptor.
     pub fn write_text(&self, fd: i64, text: &str) {
         self.sys_write(self.i32(fd), self.addr(self.w.bytes(text.as_bytes())), self.i64(text.len() as i64));
@@ -345,63 +424,36 @@ impl<'w> Fb<'w> {
     }
 }
 
-fn alloc(f: &Fb) {
-    let heap = f.w.options.heap_bytes as i64;
-    f.w.add_data(Data {
-        name: "jvm.heap".into(),
-        linkage: Linkage::Local,
-        writable: true,
-        align: 16,
-        // Zeros the file does not hold.
-        bytes: vec![],
-        zeros: heap as u64,
-        section: None,
-        relocs: vec![],
-    });
-    f.w.add_data(Data {
-        name: "jvm.heap_used".into(),
-        linkage: Linkage::Local,
-        writable: true,
-        align: 8,
-        bytes: vec![0; 8],
-        zeros: 0,
-        section: None,
-        relocs: vec![],
-    });
-    let size = (f.param(0) + 15) & -16;
-    let used_at = f.addr("jvm.heap_used");
-    let used = used_at.load(I64, 0);
-    f.if_(size.ugt(f.i64(heap) - used), || {
-        f.write_text(2, "Exception in thread \"main\" java.lang.OutOfMemoryError: Java heap space\n");
-        f.sys_exit(f.i32(1));
-        f.trap();
-    });
-    used_at.store(0, used + size);
-    f.ret(f.addr("jvm.heap").offset(used));
-}
-
-/// `(class) -> object`: a new object, its fields zero.
-fn new(f: &Fb) {
+/// `(class) -> object`: a new object, its fields zero. `jvm.new` is for
+/// the library and ends the program when there is no memory left;
+/// `jvm.try_new`, for the `new` of the bytecode, gives null.
+fn new(f: &Fb, alloc: &str) {
     let class = f.param(0);
-    let object = f.h("alloc", &[class.load(I32, CLASS_SIZE).zext(I64)]);
+    let object = f.h(alloc, &[class.load(I32, CLASS_SIZE).zext(I64)]);
+    f.if_(object.eq(0), || f.ret(object));
     object.store(0, class);
     f.ret(object);
 }
 
 /// `(class, length) -> array`: a new array; the length is not negative.
-fn array(f: &Fb) {
+/// `jvm.array` and `jvm.try_array` are as `jvm.new` and `jvm.try_new`.
+fn array(f: &Fb, alloc: &str) {
     let (class, len) = (f.param(0), f.param(1));
     let size = len.zext(I64) * class.load(I32, CLASS_SIZE).zext(I64) + ARRAY_DATA as i64;
-    let a = f.h("alloc", &[size]);
+    let a = f.h(alloc, &[size]);
+    f.if_(a.eq(0), || f.ret(a));
     a.store(0, class);
     a.store(ARRAY_LEN, len);
     f.ret(a);
 }
 
+/// `(class, length) -> array`: the array instructions of the bytecode.
 fn new_array(f: &Fb) {
     let (class, len) = (f.param(0), f.param(1));
     f.if_(len.slt(0), || f.throw(f.h("throw_negative_size", &[len])));
-    f.ret(f.h("array", &[class, len]));
+    let a = f.h("try_array", &[class, len]);
+    f.if_(a.eq(0), || f.throw(f.out_of_memory()));
+    f.ret(a);
 }
 
 /// `(class, lengths, n) -> array`: an array of `n` dimensions (JVMS
@@ -418,7 +470,8 @@ fn new_multi(f: &Fb) {
         },
     );
     let len = dims.load(I32, 0);
-    let a = f.h("array", &[class, len]);
+    let a = f.h("try_array", &[class, len]);
+    f.if_(a.eq(0), || f.throw(f.out_of_memory()));
     f.if_(n.sgt(1), || {
         let k = f.var(I32);
         f.while_(
@@ -625,18 +678,13 @@ fn move_bytes(f: &Fb) {
     f.ret_void();
 }
 
-/// `(units, length) -> String`: a new `String` of UTF-16 code units. The
-/// `String` and its `char[]` are one allocation.
+/// `(units, length) -> String`: a new `String` of UTF-16 code units.
 fn string_of_chars(f: &Fb) {
     let (src, len) = (f.param(0), f.param(1));
-    let bytes = len.zext(I64) * 2;
-    let s = f.h("alloc", &[bytes + 16 + ARRAY_DATA as i64]);
-    let value = s.offset(16);
-    s.store(0, f.class_ptr("java/lang/String"));
+    let s = f.h("new", &[f.class_ptr("java/lang/String")]);
+    let value = f.h("array", &[f.class_ptr("[C"), len]);
     s.store(8, value);
-    value.store(0, f.class_ptr("[C"));
-    value.store(ARRAY_LEN, len);
-    f.h("copy", &[f.data(value), src, bytes]);
+    f.h("copy", &[f.data(value), src, len.zext(I64) * 2]);
     f.ret(s);
 }
 

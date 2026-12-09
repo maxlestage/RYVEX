@@ -261,8 +261,8 @@ fn dynamic_codes(bits: &mut Bits) -> Result<(Huffman, Huffman), Error> {
 }
 
 /// An entry of the central directory.
-struct Entry {
-    name: String,
+pub(crate) struct Entry {
+    pub name: String,
     method: usize,
     crc: u32,
     compressed: usize,
@@ -270,7 +270,7 @@ struct Entry {
     header: usize,
 }
 
-fn entries(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
+pub(crate) fn entries(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
     // The end record is at the end, before a comment of at most 65535 bytes.
     let Some(end) = (0..=bytes.len().saturating_sub(22))
         .rev()
@@ -319,7 +319,7 @@ fn entries(bytes: &[u8]) -> Result<Vec<Entry>, Error> {
     Ok(out)
 }
 
-fn contents(bytes: &[u8], e: &Entry) -> Result<Vec<u8>, Error> {
+pub(crate) fn contents(bytes: &[u8], e: &Entry) -> Result<Vec<u8>, Error> {
     if u32_at(bytes, e.header)? != 0x0403_4b50 {
         return err(format!("the entry {} has a bad local header", e.name));
     }

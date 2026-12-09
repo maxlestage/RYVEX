@@ -19,7 +19,7 @@
 //! # let _ = module;
 //! ```
 //!
-//! [`parse_class`] reads a class file (JVMS 4) of Java 1.0.2 to 21,
+//! [`parse_class`] reads a class file (JVMS 4) of Java 1.0.2 to 25,
 //! [`read_jar`] the class files of an archive and the `Main-Class` of its
 //! manifest. [`import`] translates the `main` of one class and all it
 //! reaches: methods that are never called are not translated, so what
@@ -51,60 +51,196 @@
 //!
 //! # The class library
 //!
-//! The classes of the JDK are not read: a small library is built in the
-//! IR by this crate (`library`). It has `Object`, `Class` (`getName`,
-//! `getSimpleName`), `String`, `StringBuilder`, `StringBuffer`,
-//! `CharSequence`, `Character`, the boxes of the primitive types with
-//! their caches, `Math` and `StrictMath` (exact operations only: `sqrt`,
-//! `floor`, `ceil`, `rint`, `round`, `abs`, `min`, `max`, `signum`,
-//! `floorDiv`, `floorMod`, the `Exact` family), `System` (`out`, `err`,
-//! `exit`, `arraycopy`, `identityHashCode`, `lineSeparator`),
-//! `PrintStream` (`print`, `println`, `flush`), `Objects`, `Enum`,
-//! `Record`, `Throwable` and the usual exceptions and errors, and the
-//! interfaces `Comparable`, `Runnable`, `Iterable`, `AutoCloseable` and
-//! those of `java.util.function` (their abstract method only, not
-//! `andThen` and the like).
+//! A small library is built in the IR by this crate (`library`), and is
+//! all a program needs that stays within it. It has `Object`, `Class`
+//! (`getName`, `getSimpleName`, `isPrimitive`; `int.class` and the other
+//! classes of the primitive types), `String`, `StringBuilder`,
+//! `StringBuffer`, `CharSequence`, `Appendable`, `Character`, the boxes of
+//! the primitive types with their caches, `Math` and `StrictMath` (exact
+//! operations only: `sqrt`, `floor`, `ceil`, `rint`, `round`, `abs`,
+//! `min`, `max`, `signum`, `floorDiv`, `floorMod`, the `Exact` family),
+//! `System` (`out`, `err`, `exit`, `arraycopy`, `identityHashCode`,
+//! `lineSeparator`, `gc`, `nanoTime`, `currentTimeMillis`), `Runtime`
+//! (`gc`, `maxMemory`, `totalMemory`, `freeMemory`,
+//! `availableProcessors`, `exit`, `halt`), `PrintStream` (`print`,
+//! `println`, `flush`), `Objects`, `Enum`, `Record`, `Throwable` and the
+//! usual exceptions and errors, `StackTraceElement`, `Locale` (`ROOT`,
+//! `ENGLISH` and `US`, as names only), and the interfaces `Comparable`,
+//! `Runnable`, `Iterable`, `AutoCloseable` and those of
+//! `java.util.function` (their abstract method only, not `andThen` and
+//! the like, unless a JDK is given).
 //!
 //! `Double.toString` and `Float.toString` give the shortest decimal that
 //! reads back as the same number, the closest one if several are as
 //! short, as the JDK does since Java 19 (R. Giulietti, "The Schubfach way
 //! to render doubles", 2020).
 //!
+//! # The classes of the JDK
+//!
+//! [`import_with`] is given an installed JDK ([`Jdk`]), and takes from
+//! its `java.base` what the program names that neither it nor the class
+//! library has: `java.util.ArrayList` is then the bytecode of that JDK,
+//! translated like the classes of the program, and only as far as the
+//! program reaches it. Nothing of a JDK is in this crate or in what it
+//! is distributed with: the classes are those of the JDK of whoever
+//! compiles the program, and go into that program as they would be loaded
+//! from that JDK by `java` (the module [`jdk`] says how they are read:
+//! `jmods/java.base.jmod`; a JDK that has `lib/modules` only is refused).
+//! The classes of JDK 21 and of JDK 25 are used, the two the tests run
+//! with; another release is refused, for a program that needs it.
+//!
+//! A class is looked for in the program, then in the class library, then
+//! in the JDK. Three things come from the JDK although the library has
+//! the class: an interface of which the library has the abstract methods
+//! only (`Comparable`, `Iterable`, `java.util.function`...) is the one of
+//! the JDK, with its default and static methods; a static method the
+//! library lacks in one of its classes (`Integer.rotateLeft`,
+//! `Character.isWhitespace`) is the one of the JDK; and nothing else:
+//! `String`, `StringBuilder`, the boxes, `Throwable`, `System` and
+//! `Class` stay those of the library, whose objects have another layout,
+//! so that a method of an object of these that the library lacks
+//! (`String.split`), and a static method of the JDK that reads what only
+//! its own class has (`String.join` over an `Iterable`), are refused as
+//! without a JDK. A program the library
+//! alone runs is translated without reading the JDK at all, and gives
+//! the module [`import`] gives.
+//!
+//! What runs, each with a differential test against `java`
+//! (`tests/jdk.rs`): `ArrayList`, `LinkedList`, `ArrayDeque`,
+//! `PriorityQueue`, `HashMap` (with buckets that become trees), `HashSet`,
+//! `LinkedHashMap`, `LinkedHashSet`, `TreeMap`, `TreeSet` and their views,
+//! iterators and `for` over them, `List.of`, `Map.of`, `Set.of`,
+//! `Collections` (`sort`, `reverse`, `max`, `min`, `binarySearch`,
+//! `unmodifiableList`, `emptyList`...), `Arrays` (`sort` of every type,
+//! `binarySearch`, `fill`, `copyOf`, `equals`, `hashCode`, `toString`,
+//! `asList`), `Comparator` with its combinators, `Optional`, `Objects`.
+//!
+//! ## Substitutions
+//!
+//! Some methods of the JDK cannot be translated: they are native, or
+//! reach into the virtual machine. The table in `subst` is consulted
+//! before the bytecode of a class of the JDK, and replaces them:
+//!
+//! | Method | In its place |
+//! |---|---|
+//! | `jdk.internal.util.Preconditions.checkIndex`, `checkFromToIndex`, `checkFromIndexSize` (with the formatter of `IndexOutOfBoundsException`) | the same checks and messages, built in |
+//! | `java.util.Arrays.copyOf`, `copyOfRange` with a class | a new array of that class and `System.arraycopy` |
+//! | `java.lang.reflect.Array.newInstance(Class, int)` | a new array of the class, if the program has its array class |
+//! | `jdk.internal.util.ArraysSupport.mismatch` | a loop over the elements (with the rule of the JDK for NaN) |
+//! | `java.util.HashMap.comparableClassFor` | the class for `String` and the boxes, none for a class that is not `Comparable`; a key of another `Comparable` class in a bucket that becomes a tree ends the program (see below) |
+//! | `jdk.internal.misc.CDS.initializeFromArchive`, `getRandomSeedForDumping` | nothing, and 0: there is no archive of classes |
+//! | the static fields `ARRAY_*_BASE_OFFSET` and `ARRAY_*_INDEX_SCALE` of `jdk.internal.misc.Unsafe` | 16 and the size of an element, as arrays are laid out here, without the initializer of the class: the sort of JDK 25 passes them to methods that do not use them |
+//! | the initializers of `jdk.internal.util.ArraysSupport` and `java.util.Arrays$LegacyMergeSort` | nothing: the first only serves what is cut below, the second reads a system property that is not set |
+//!
+//! ## What is cut
+//!
+//! What follows is refused when the program reaches it, by an error of
+//! the import that names the method, the reason and the way from `main`:
+//!
+//! ```text
+//! java.util.Formatter.toString()Ljava/lang/String; is not supported: text made after a format (java.util.Formatter: String.format, printf) needs the locale data of the JDK
+//!   reached from java/lang/String.format(Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/String;
+//!   from Main.main([Ljava/lang/String;)V
+//!   from main
+//! ```
+//!
+//! | Cut | What needs it |
+//! |---|---|
+//! | `jdk.internal.misc.Unsafe` | atomics, `java.util.Random`, `java.util.concurrent`, `Collections.shuffle` |
+//! | `jdk.internal.access.SharedSecrets` | `EnumMap`, `EnumSet`, `StringJoiner` |
+//! | `java.lang.FdLibm` | `Math.pow`, `exp`, `log`, the trigonometric functions, and those of `StrictMath` |
+//! | `java.util.Formatter` | `String.format`, `printf` |
+//! | `java.util.regex` | `Pattern`, and `Double.parseDouble` (which the JDK starts with one) |
+//! | `java.util.stream` | streams, `CharSequence.chars`, `Arrays.stream` |
+//! | `java.lang.Thread`, `ThreadLocal` | threads |
+//! | `java.lang.reflect`, `java.lang.invoke` | reflection and method handles |
+//! | `java.lang.ref` | weak references and cleaners |
+//! | `jdk.internal.misc.CDS` beyond the two methods above | the archive of classes |
+//! | `ArraysSupport.vectorizedMismatch`, the other methods of `Preconditions` that take a formatter | not reached by the classes above |
+//! | every other native method | `"a native method, which is not supported"` |
+//!
+//! Three refusals come when the program runs, where the import cannot
+//! know: they write `ryvex-jvm: not supported: ...` and end the program
+//! with status 70. They are the sort in several threads
+//! (`Arrays.parallelSort`), a key of a `Comparable` class other than
+//! `String` and the boxes in a bucket of a `HashMap` that becomes a tree
+//! (the JDK finds by reflection whether the class compares with itself),
+//! and `Class.newInstance` and `Class.getGenericInterfaces`.
+//!
+//! # Other languages
+//!
+//! A program of another language for the JVM brings the runtime of its
+//! language as class files, which are translated with it. Programs in
+//! Kotlin (compiled by `kotlinc` 2.1.0 and 2.3.0, with `kotlin-stdlib.jar`
+//! among the classes) are tested against `java` in `tests/kotlin.rs`: data
+//! classes, sealed classes and `when`, lambdas, inline and extension
+//! functions, its collections and sequences, null checks, exceptions and
+//! string templates. Two methods of that runtime read the trace of the
+//! stack, of which there is none here, and are replaced (`subst`): the
+//! message of the exception for a parameter that is null where none is
+//! allowed names the parameter but not the method, and a coroutine does
+//! not know its line (`DebugMetadataKt.getStackTraceElement` is `null`).
+//!
 //! # What is refused
 //!
-//! A class, a method or a field that neither the program nor the library
-//! has is an error of [`import`] that names it and the instruction that
-//! uses it:
+//! A class, a method or a field that neither the program, nor the
+//! library, nor the JDK if one is given has is an error of [`import`]
+//! that names it and the instruction that uses it:
 //!
 //! ```text
 //! Main.main([Ljava/lang/String;)V at 9: java.lang.Math.pow(DD)D is not in the class library
 //! ```
 //!
 //! So are native methods, and the bootstrap methods not listed above.
-//! Notably absent: the collections of `java.util`, `String.format` and
-//! `split`, `Math.pow`, `exp`, `log` and the trigonometric functions
-//! (their results could not be those of the JDK bit for bit without its
-//! algorithms), `Double.parseDouble`, input (`System.in`), files,
-//! threads, reflection, and `switch` patterns over enum constants or
-//! primitive values (`SwitchBootstraps.enumSwitch`).
+//! Without a JDK, the collections of `java.util` are absent. With or
+//! without one: `String.format` and `split`, `Math.pow`, `exp`, `log`
+//! and the trigonometric functions (their results could not be those of
+//! the JDK bit for bit without its algorithms, which are native there),
+//! `Double.parseDouble`, input (`System.in`), files, threads,
+//! reflection, streams, regular expressions, and `switch` patterns over
+//! enum constants or primitive values (`SwitchBootstraps.enumSwitch`).
+//! `Class.forName` is translated for a name that is a constant (the class
+//! if the program, the library or the JDK has it, a
+//! `ClassNotFoundException` if none has; without a JDK, a name in the
+//! packages of one is refused, as nothing tells whether it has the
+//! class) and refused for any other: no class is loaded while the
+//! program runs.
 //!
 //! # Differences from a JVM
 //!
-//! - Memory is never reclaimed: objects come from
-//!   [`Options::heap_bytes`] bytes of static data, in the order they are
-//!   made. When they run out the program writes `Exception in thread
+//! - Memory: objects come from [`Options::heap_bytes`] bytes of static
+//!   data, zeros that no file holds and whose pages the system gives as
+//!   the program touches them. A garbage collector frees those the
+//!   program cannot reach any more (a mark and sweep collector that does
+//!   not move objects; the module `gc` describes it, the module `roots`
+//!   how the generated code tells it what the frames refer to). The size
+//!   of the heap is fixed: `maxMemory` and `totalMemory` are that size,
+//!   `freeMemory` counts the pages no object is in.
+//! - `OutOfMemoryError` is thrown, and can be caught, by the instructions
+//!   that make objects and arrays (`new`, `newarray`, `anewarray`,
+//!   `multianewarray`) when a collection did not free enough; it is one
+//!   object made in advance, the same at every throw. Where the class
+//!   library itself allocates (string concatenation, boxing, a
+//!   `StringBuilder` that grows, the object of a lambda, the exceptions
+//!   of the runtime) the program instead writes `Exception in thread
 //!   "main" java.lang.OutOfMemoryError: Java heap space` and ends with
-//!   status 1; the error cannot be caught. The heap is zeros that no
-//!   file holds: the system gives its pages as the program touches them.
+//!   status 1.
+//! - There are no finalizers, no `Cleaner`, and no weak, soft or phantom
+//!   references (`java.lang.ref` is refused): an object that cannot be
+//!   reached is freed, and nothing is told.
 //! - An uncaught exception is printed as `java` prints it, with its
 //!   causes and the exceptions it suppressed (not those they suppressed
 //!   in turn), but without the lines of the stack trace;
-//!   `printStackTrace` likewise, and `getStackTrace` is absent.
-//! - A recursion that is too deep ends the program with a fault, not a
-//!   `StackOverflowError`.
+//!   `printStackTrace` likewise, and `getStackTrace` is an array of no
+//!   elements.
+//! - A recursion that is too deep ends the program: with the line
+//!   `Exception in thread "main" java.lang.StackOverflowError` and status
+//!   1 when the references its frames hold pass 15 MiB, with a fault of
+//!   the system otherwise. The error cannot be caught.
 //! - The `String[]` of `main` is empty.
 //! - Strings are UTF-16, as in Java; output is always UTF-8, an unpaired
 //!   surrogate being written as `?`. `System.out` is not buffered.
+//! - A `Locale` changes nothing: `toUpperCase(Locale)` is `toUpperCase()`.
 //! - The case and the classes of characters (`toUpperCase`,
 //!   `Character.isLetter`, the digits of `Integer.parseInt`...) are known
 //!   for ASCII only: on a character above U+007F these methods throw an
@@ -119,18 +255,24 @@
 //!   produce is either refused or translated as written.
 
 mod bytecode;
+mod bytes;
 pub mod classfile;
 mod descriptor;
 mod emit;
+mod gc;
 mod indy;
 pub mod jar;
+pub mod jdk;
 mod library;
+mod roots;
 mod runtime;
+mod subst;
 mod translate;
 mod world;
 
 pub use classfile::{Class, parse_class};
 pub use jar::{Jar, read_jar};
+pub use jdk::Jdk;
 
 use std::fmt;
 
@@ -158,11 +300,36 @@ impl std::error::Error for Error {}
 /// How to translate a program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// The bytes of the heap, at most [`MAX_HEAP_BYTES`]: all the memory
-    /// the objects of a run may take, as nothing is reclaimed. They are
-    /// zeros no file holds, reserved when the program starts. 256 MiB
-    /// unless set.
+    /// The bytes of the heap, at most [`MAX_HEAP_BYTES`]: the memory the
+    /// objects alive at one moment may take. They are zeros no file
+    /// holds, reserved when the program starts. 256 MiB unless set.
     pub heap_bytes: u64,
+    /// Collects at every allocation, and checks every reference the
+    /// collector follows: slow, for the tests of the collector, which
+    /// then finds at once a reference that a frame failed to keep.
+    pub gc_stress: bool,
+    /// For the tests of the tests of the collector: a kind of reference
+    /// it does not see, so that programs break.
+    #[doc(hidden)]
+    pub gc_fault: Option<GcFault>,
+}
+
+/// What the collector is made blind to, to check that the tests see it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcFault {
+    /// The values of the operand stack and the temporaries of the library.
+    Temporaries,
+    /// The local variables.
+    Locals,
+    /// The exception a call returned, until it is stored or thrown again.
+    Exception,
+    /// The static fields.
+    Statics,
+    /// The elements of arrays.
+    ArrayElements,
+    /// The fields of objects.
+    Fields,
 }
 
 /// The largest heap: 1 GiB. The code of x86-64 reaches data within 2 GiB.
@@ -170,7 +337,7 @@ pub const MAX_HEAP_BYTES: u64 = 1 << 30;
 
 impl Default for Options {
     fn default() -> Options {
-        Options { heap_bytes: 256 << 20 }
+        Options { heap_bytes: 256 << 20, gc_stress: false, gc_fault: None }
     }
 }
 
@@ -182,12 +349,41 @@ impl Default for Options {
 /// uses that is not supported: the method, the offset of the instruction
 /// and the reason.
 pub fn import(classes: &[Class], main_class: &str, options: &Options) -> Result<ryvex_ir::Module, Error> {
+    import_with(classes, main_class, options, None)
+}
+
+/// [`import`], taking from `jdk` the classes of `java.base` that neither
+/// the program nor the class library has: see [`jdk`] and the section
+/// "The classes of the JDK" above.
+///
+/// The JDK is read only for a program the class library alone does not
+/// run: any other gives the module [`import`] gives.
+pub fn import_with(
+    classes: &[Class],
+    main_class: &str,
+    options: &Options,
+    jdk: Option<&Jdk>,
+) -> Result<ryvex_ir::Module, Error> {
     if options.heap_bytes > MAX_HEAP_BYTES {
         let bytes = options.heap_bytes;
         return Err(Error::new(format!("a heap of {bytes} bytes is not supported (at most {MAX_HEAP_BYTES})")));
     }
+    let alone = import_one(classes, main_class, options, None);
+    let (Err(missing), Some(jdk)) = (&alone, jdk) else { return alone };
+    if let Err(e) = jdk.usable() {
+        return Err(Error::new(format!("{missing}\n  and no class of a JDK is used: {e}")));
+    }
+    import_one(classes, main_class, options, Some(jdk))
+}
+
+fn import_one(
+    classes: &[Class],
+    main_class: &str,
+    options: &Options,
+    jdk: Option<&Jdk>,
+) -> Result<ryvex_ir::Module, Error> {
     let main_class = main_class.replace('.', "/");
-    let w = world::World::new(classes, options)?;
+    let w = world::World::new(classes, options, jdk)?;
     let class = w.class(&main_class)?;
     w.request("main", move |w| runtime::main_fn(w, &class));
     w.run()?;

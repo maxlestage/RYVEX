@@ -150,6 +150,7 @@ pub(super) fn boxed<'a>(f: &'a Fb<'a>, class: &str, value: V<'a>) -> V<'a> {
     let (offset, ty) = f.field_at(class, "value");
     debug_assert_eq!(offset, 8);
     let cache = format!("jvm.cache.{class}");
+    f.w.root(&cache, 0, 256);
     f.w.add_data(Data {
         name: cache.clone(),
         linkage: Linkage::Local,
@@ -215,6 +216,7 @@ fn number_box(class: &'static str, p: &'static str) -> ClassSpec {
     let mut spec = ClassSpec::new(class, NUMBER)
         .access(ACC_FINAL)
         .implements(&["java/lang/Comparable"])
+        .static_field("TYPE", "Ljava/lang/Class;", super::lang::primitive_type(p))
         .field("value", p)
         .method("<init>", &format!("({p})V"), |f| {
             f.put(f.param(0), &f.class, "value", stored(f.param(1), prim(f)));
@@ -597,6 +599,7 @@ fn boolean() -> ClassSpec {
     ClassSpec::new(BOOLEAN, OBJECT)
         .access(ACC_FINAL)
         .implements(&["java/lang/Comparable", "java/io/Serializable"])
+        .static_field("TYPE", "Ljava/lang/Class;", super::lang::primitive_type("Z"))
         .field("value", "Z")
         .static_field("TRUE", "Ljava/lang/Boolean;", |w| boolean_object(w, true))
         .static_field("FALSE", "Ljava/lang/Boolean;", |w| boolean_object(w, false))

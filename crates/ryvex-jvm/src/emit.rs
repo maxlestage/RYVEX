@@ -155,9 +155,37 @@ impl<'w> Fb<'w> {
             None => call,
             Some(_) => self.push(Inst::Result(call, 1), Some(Type::Ptr)),
         };
+        self.in_flight(exc);
         let exc = self.v(exc);
         self.if_(exc.ne(0), || self.throw(exc));
         self.v(call)
+    }
+
+    /// A call of a Java method through its address, taken from a table of
+    /// methods at the place of `name` `desc`.
+    pub fn jcall_virtual<'a>(
+        &'a self,
+        target: V<'a>,
+        args: &[V<'a>],
+        ret: Option<Type>,
+        name: &str,
+        desc: &str,
+    ) -> V<'a> {
+        let args = args.iter().map(|a| a.v).collect();
+        let (ir_ret, _) = signature(ret, true);
+        let call = self.push(Inst::CallInd(target.v, args, false), ir_ret);
+        self.virtual_call(call, name, desc);
+        self.after_jcall(call, ret)
+    }
+
+    /// Notes that `call` reaches an implementation of `name` `desc`.
+    pub fn virtual_call(&self, call: Value, name: &str, desc: &str) {
+        self.w.note_virtual(&self.func.borrow().name, call, name, desc);
+    }
+
+    /// Notes that `v` is an exception on its way to a handler.
+    pub fn in_flight(&self, v: Value) {
+        self.w.note_exception(&self.func.borrow().name, v);
     }
 
     /// A call of a Java function by name: see [`Fb::after_jcall`].
@@ -309,14 +337,15 @@ impl<'w> Fb<'w> {
         V { f: self, v }
     }
 
-    /// A variable, zero at first.
+    /// A variable, zero from here on: one declared in a loop is zero again
+    /// in every round.
     pub fn var(&self, ty: Type) -> Var<'_> {
-        Var { slot: self.slot(8, 8), ty }
+        self.var_of(self.zero(ty))
     }
 
-    /// A variable holding `v` at first.
+    /// A variable holding `v` from here on.
     pub fn var_of<'a>(&'a self, v: V<'a>) -> Var<'a> {
-        let var = self.var(v.ty());
+        let var = Var { slot: self.slot(8, 8), ty: v.ty() };
         var.set(v);
         var
     }

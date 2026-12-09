@@ -69,6 +69,7 @@ programs! {
     matrix => program("Matrix"),
     word_frequency => program("WordFrequency"),
     interpreter => program("Interpreter"),
+    classes => program("Classes"),
     boxing_of_java_8 => java_8("Boxing"),
     exceptions_of_java_8 => java_8("Exceptions"),
     interpreter_of_java_8 => java_8("Interpreter"),
@@ -90,7 +91,8 @@ fn sweep() {
     let dir = TempDir::new("Sweep");
     let classes = parse(&javac(&dir, &[("Sweep.java", &source("Sweep"))]));
     let want = java(&dir, "Sweep", &[]);
-    let mut m = ryvex_jvm::import(&classes, "Sweep", &ryvex_jvm::Options { heap_bytes: 1 << 30 }).unwrap();
+    let mut m = ryvex_jvm::import(&classes, "Sweep", &ryvex_jvm::Options { heap_bytes: 1 << 30, ..Default::default() })
+        .unwrap();
     ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
     let ran = run_executable(&dir.path("sweep"), &executable(&m, Arch::X86_64), None);
     assert_eq!(ran, want);

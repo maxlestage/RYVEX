@@ -10,7 +10,7 @@
 
 use crate::classfile::ACC_FINAL;
 use crate::emit::{Fb, V};
-use crate::runtime::{Helper, java, plain};
+use crate::runtime::{Helper, java, plain, quiet};
 use crate::world::*;
 use ryvex_ir::Type;
 
@@ -26,8 +26,8 @@ pub(super) const HELPERS: &[Helper] = &[
     plain("str_equal", &[Ptr, Ptr], Some(I32), str_equal),
     plain("str_index_of", &[Ptr, Ptr, I32], Some(I32), str_index_of),
     plain("str_concat", &[Ptr, Ptr], Some(Ptr), str_concat),
-    plain("throw_string_index", &[I32, I32], Some(Ptr), throw_string_index),
-    plain("throw_string_range", &[I32, I32, I32], Some(Ptr), throw_string_range),
+    quiet("throw_string_index", &[I32, I32], Some(Ptr), throw_string_index),
+    quiet("throw_string_range", &[I32, I32, I32], Some(Ptr), throw_string_range),
     java("char_sequence", &[Ptr], Some(Ptr), char_sequence),
     java("ascii", &[I32], None, ascii),
 ];
@@ -144,6 +144,12 @@ fn string() -> ClassSpec {
         .method("toCharArray", "()[C", |f| f.ret(copy_chars(f, f.str_data(f.param(0)), f.str_len(f.param(0)))))
         .method("toUpperCase", TO_STRING, change_case)
         .method("toLowerCase", TO_STRING, change_case)
+        .method("toUpperCase", "(Ljava/util/Locale;)Ljava/lang/String;", change_case)
+        .method("toLowerCase", "(Ljava/util/Locale;)Ljava/lang/String;", change_case)
+        .method("regionMatches", "(ILjava/lang/String;II)Z", region_matches)
+        .method("regionMatches", "(ZILjava/lang/String;II)Z", region_matches)
+        .method("lastIndexOf", "(Ljava/lang/String;)I", |f| last_index_of(f, f.str_len(f.param(0))))
+        .method("lastIndexOf", "(Ljava/lang/String;I)I", |f| last_index_of(f, f.param(2)))
         .method("replace", "(CC)Ljava/lang/String;", replace_char)
         .method("replace", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Ljava/lang/String;", replace)
         .method("repeat", "(I)Ljava/lang/String;", repeat)
@@ -439,6 +445,58 @@ fn last_index_of_char(f: &Fb) {
     f.ret(f.i32(-1));
 }
 
+/// `lastIndexOf(text, from)`; the text is `param(1)`.
+fn last_index_of<'a>(f: &'a Fb<'a>, from: V<'a>) {
+    let (s, p) = (f.param(0), f.param(1));
+    f.null_check(p);
+    let m = f.str_len(p);
+    let last = f.str_len(s) - m;
+    let at = f.var_of(f.select(from.slt(last), from, last));
+    let (ds, dp) = (f.str_data(s), f.str_data(p));
+    f.while_(
+        || at.get().sge(0),
+        || {
+            let i = f.var(I32);
+            let here = ds.index(at.get(), 2);
+            f.while_(|| i.get().slt(m) & f.unit(here, i.get()).eq(f.unit(dp, i.get())), || i.add(1));
+            f.if_(i.get().eq(m), || f.ret(at.get()));
+            at.add(-1);
+        },
+    );
+    f.ret(f.i32(-1));
+}
+
+/// `regionMatches`, with the choice of ignoring the case first or without
+/// it.
+fn region_matches(f: &Fb) {
+    let choice = usize::from(f.method.1.starts_with("(Z"));
+    let (s, other) = (f.param(0), f.param(2 + choice));
+    let (at, from, len) = (f.param(1 + choice), f.param(3 + choice), f.param(4 + choice));
+    f.null_check(other);
+    let room = |text| f.str_len(text).sext(I64) - len.sext(I64);
+    let outside = at.slt(0) | at.sext(I64).sgt(room(s)) | from.slt(0) | from.sext(I64).sgt(room(other));
+    f.if_(outside, || f.ret(f.i32(0)));
+    let (da, db) = (f.str_data(s).index(at, 2), f.str_data(other).index(from, 2));
+    let i = f.var(I32);
+    f.while_(
+        || i.get().slt(len),
+        || {
+            let (x, y) = (f.unit(da, i.get()), f.unit(db, i.get()));
+            f.if_(x.ne(y), || {
+                if choice == 0 {
+                    f.ret(f.i32(0));
+                } else {
+                    f.if_(f.param(1).eq(0), || f.ret(f.i32(0)));
+                    f.h("ascii", &[x | y]);
+                    f.if_(lower(x).ne(lower(y)), || f.ret(f.i32(0)));
+                }
+            });
+            i.add(1);
+        },
+    );
+    f.ret(f.i32(1));
+}
+
 /// `startsWith(prefix, offset)`; the prefix is `param(1)`.
 fn starts_with<'a>(f: &'a Fb<'a>, offset: V<'a>) {
     let (s, p) = (f.param(0), f.param(1));
@@ -553,7 +611,7 @@ fn builder(name: &str) -> ClassSpec {
     let this = format!("L{name};");
     let mut spec = ClassSpec::new(name, OBJECT)
         .access(ACC_FINAL)
-        .implements(&["java/lang/CharSequence", "java/io/Serializable"])
+        .implements(&["java/lang/CharSequence", "java/lang/Appendable", "java/io/Serializable"])
         .field("value", "[C")
         .field("count", "I")
         .method("<init>", "()V", |f| {
@@ -611,6 +669,11 @@ fn builder(name: &str) -> ClassSpec {
         spec = spec.method("insert", &returning(&format!("I{ty}")), insert);
     }
     spec = spec.method("append", &returning("Ljava/lang/CharSequence;II"), append_range);
+    // The same through `Appendable`, whose methods return it.
+    for ty in ["Ljava/lang/CharSequence;", "C"] {
+        spec = spec.method("append", &format!("({ty})Ljava/lang/Appendable;"), append);
+    }
+    spec = spec.method("append", "(Ljava/lang/CharSequence;II)Ljava/lang/Appendable;", append_range);
     spec.method("reverse", &returning(""), reverse)
         .method("deleteCharAt", &returning("I"), |f| {
             let (sb, i) = (f.param(0), f.param(1));
@@ -782,6 +845,7 @@ fn character() -> ClassSpec {
     let mut spec = ClassSpec::new(CHARACTER, OBJECT)
         .access(ACC_FINAL)
         .implements(&["java/lang/Comparable", "java/io/Serializable"])
+        .static_field("TYPE", "Ljava/lang/Class;", super::lang::primitive_type("C"))
         .field("value", "C")
         .method("<init>", "(C)V", |f| {
             f.put(f.param(0), CHARACTER, "value", f.param(1).trunc(I16));

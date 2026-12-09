@@ -184,7 +184,12 @@ fn an_archive_of_the_jar_tool() {
         };
         assert_eq!(want.code, Some(1));
         let classes = parse(&jar.classes);
-        let m = import(&classes, jar.main_class.as_deref().unwrap(), &Options { heap_bytes: 1 << 16 }).unwrap();
+        let m = import(
+            &classes,
+            jar.main_class.as_deref().unwrap(),
+            &Options { heap_bytes: 1 << 16, ..Options::default() },
+        )
+        .unwrap();
         assert_eq!(interpret(&m, FUEL), want, "{name}");
     }
 }

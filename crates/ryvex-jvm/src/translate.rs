@@ -64,6 +64,9 @@ pub(crate) struct Tx<'a> {
     leaders: HashSet<u32>,
     blocks: HashMap<u32, JBlock>,
     work: Vec<u32>,
+    /// The text the instruction before this one loaded, and where that
+    /// one is: what `Class.forName` is given, when it is a constant.
+    last_string: Option<(u32, String)>,
     pub stack: Vec<V<'a>>,
     locals: HashMap<(u32, Type), V<'a>>,
     dispatch: HashMap<Vec<usize>, Dispatch>,
@@ -85,29 +88,61 @@ pub(crate) fn method(w: &World<'_>, class: &Rc<ClassInfo>, index: usize) -> Resu
         Body::Lambda(lambda) => crate::indy::lambda_body(&f, class, lambda)?,
         Body::Abstract => return Err(Error::new(format!("{shown} is abstract and is called"))),
         Body::Missing => return Err(Error::new(format!("{shown} is a native method, which is not supported"))),
+        Body::Cut(why) => {
+            return Err(Error::new(format!("{shown} is not supported: {why}")));
+        }
         Body::Code => {
-            let file = &w.input[class.file.expect("bytecode comes from a class file")];
-            let method = &file.methods[index];
-            let code = method.code.as_ref().expect("the body is bytecode");
-            let mut tx = Tx {
-                w,
-                f: &f,
-                class,
-                file,
-                method,
-                code,
-                leaders: HashSet::new(),
-                blocks: HashMap::new(),
-                work: vec![],
-                stack: vec![],
-                locals: HashMap::new(),
-                dispatch: HashMap::new(),
-                pc: 0,
-            };
-            tx.run()?;
+            let file = w.file(class.file.expect("bytecode comes from a class file"))?;
+            code(w, &f, class, file, &file.methods[index])?;
         }
     }
     Ok(f.finish())
+}
+
+/// The function of a static method that a class of the library takes
+/// from the class file `file` of the JDK: see [`World::jdk_static`].
+pub(crate) fn foreign<'w>(
+    w: &'w World<'w>,
+    class: &Rc<ClassInfo>,
+    file: usize,
+    index: usize,
+) -> Result<Function, Error> {
+    let file = w.file(file)?;
+    let m = &file.methods[index];
+    let (params, ret) = ir_signature(&m.descriptor, true);
+    let mut f = Fb::new(w, &format!("{}.{}{}", class.name, m.name, m.descriptor), &params, ret, true);
+    f.method = (m.name.clone(), m.descriptor.clone());
+    f.class = class.name.clone();
+    code(w, &f, class, file, m)?;
+    Ok(f.finish())
+}
+
+/// Translates the bytecode of `method` into the function `f` builds.
+fn code<'a>(
+    w: &'a World<'a>,
+    f: &'a Fb<'a>,
+    class: &'a Rc<ClassInfo>,
+    file: &'a Class,
+    method: &'a cf::Method,
+) -> Res<()> {
+    let code = method.code.as_ref().expect("the body is bytecode");
+    let mut tx = Tx {
+        w,
+        f,
+        class,
+        file,
+        method,
+        code,
+        leaders: HashSet::new(),
+        blocks: HashMap::new(),
+        work: vec![],
+        last_string: None,
+        stack: vec![],
+        locals: HashMap::new(),
+        dispatch: HashMap::new(),
+        pc: 0,
+    };
+    tx.run()
 }
 
 type Res<T> = Result<T, Error>;
@@ -201,6 +236,7 @@ impl<'a> Tx<'a> {
         let (saved_block, saved_stack) = (f.current(), std::mem::take(&mut self.stack));
         let block = f.block();
         let phi = f.phi(block, Ptr);
+        f.in_flight(phi);
         self.dispatch.insert(key.clone(), Dispatch { block, phi, incoming: vec![] });
         f.switch_to(block);
         let e = f.wrap(phi);
@@ -358,11 +394,13 @@ impl<'a> Tx<'a> {
             f.switch_to(block.ir);
             self.stack = block.phis.iter().map(|&p| f.wrap(p)).collect();
             let mut i = index[&pc];
+            self.last_string = None;
             loop {
                 self.pc = insns[i].pc;
                 if self.insn(&insns[i])? {
                     break;
                 }
+                self.last_string.take_if(|(at, _)| *at != self.pc);
                 i += 1;
                 let Some(next) = insns.get(i) else {
                     return self.err("control runs past the end of the code");
@@ -500,6 +538,21 @@ impl<'a> Tx<'a> {
                 if is_static { "not " } else { "" }
             ));
         }
+        let of_jdk = owner.file.is_some_and(|file| file >= self.w.input.len());
+        if op == bc::GETSTATIC
+            && of_jdk
+            && let Some(value) = crate::subst::static_int(&owner.name, &name)
+        {
+            // An `int` up to JDK 22, a `long` since.
+            self.push(if desc == "J" { f.i64(value) } else { f.i32(value) });
+            return Ok(());
+        }
+        if is_static && field.constant.is_none() && of_jdk && crate::subst::no_initializer(&owner.name) {
+            return self.err(format!(
+                "the static field {}.{name} is not supported: the initializer of its class is cut",
+                descriptor::dotted(&owner.name)
+            ));
+        }
         let is_put = (op - bc::GETSTATIC) % 2 == 1;
         let value = if is_put { Some(self.pop(field.ty.stack())?) } else { None };
         let base = if is_static {
@@ -520,6 +573,40 @@ impl<'a> Tx<'a> {
         Ok(())
     }
 
+    /// `Class.forName` of a constant: the class if the program, the class
+    /// library or the JDK has it, as the class loader would find it, and
+    /// `ClassNotFoundException` if none has. No class is looked for while
+    /// the program runs, so that any other name is refused.
+    fn for_name(&mut self) -> Res<()> {
+        let f = self.f;
+        let Some((_, text)) = self.last_string.take() else {
+            return self
+                .err("Class.forName of a name that is not a constant: no class is loaded while the program runs");
+        };
+        self.pop(Ptr)?;
+        let name = text.replace('.', "/");
+        let primitive = crate::world::PRIMITIVES.contains(&&*name);
+        if primitive || text.contains(['/', '[']) || !self.at(self.w.exists(&name))? {
+            if text.starts_with('[') {
+                return self.err(format!("Class.forName of the array class {text} is not supported"));
+            }
+            // Only a JDK knows whether it has a class of its packages.
+            let of_a_jdk = ["java/", "javax/", "jdk/", "sun/", "com/sun/"].iter().any(|p| name.starts_with(p));
+            if of_a_jdk && !primitive && !self.w.has_jdk() {
+                return self.err(format!("Class.forName of {text}, which is not in the class library"));
+            }
+            let message = f.addr(self.w.str(&text));
+            self.guard(f.i32(1), |f| f.exception("java/lang/ClassNotFoundException", message))?;
+            self.push(f.null());
+            return Ok(());
+        }
+        let class = self.load_class(&name)?;
+        self.load_class("java/lang/Class")?;
+        self.init(&class)?;
+        self.push(f.addr(class.symbol()));
+        Ok(())
+    }
+
     fn invoke(&mut self, op: u8, index: i32) -> Res<()> {
         let f = self.f;
         let (class_name, name, desc, _) = self.at(self.file.member_ref(index as u16))?;
@@ -528,11 +615,29 @@ impl<'a> Tx<'a> {
             return self.err(format!("bad method descriptor {desc}"));
         };
         let shown = format!("{}.{name}{desc}", descriptor::dotted(&class.name));
+        let is_static = op == 0xb8;
+        if is_static && shown == "java.lang.Class.forName(Ljava/lang/String;)Ljava/lang/Class;" {
+            return self.for_name();
+        }
         let Some((mut owner, mut m)) = self.w.find_method(&class, &name, &desc) else {
+            // A static method the library lacks: the one of the JDK.
+            if is_static && let Some(symbol) = self.at(self.w.jdk_static(&class, &name, &desc))? {
+                let mut args = vec![];
+                for p in params.iter().rev() {
+                    args.push(self.pop(p.stack())?);
+                }
+                args.reverse();
+                self.init(&class)?;
+                let ret = (ret != JType::Void).then(|| ret.stack());
+                let result = self.call(&symbol, &args, ret)?;
+                if ret.is_some() {
+                    self.push(result);
+                }
+                return Ok(());
+            }
             let place = if class.library { "the class library" } else { "the program" };
             return self.err(format!("{shown} is not in {place}"));
         };
-        let is_static = op == 0xb8;
         if owner.methods[m].is_static() != is_static {
             return self.err(format!("{shown} is {}static", if is_static { "not " } else { "" }));
         }
@@ -572,7 +677,13 @@ impl<'a> Tx<'a> {
                 if matches!(owner.methods[m].body, Body::Abstract) {
                     return self.err(format!("{shown} is abstract and is called directly"));
                 }
-                self.call(&self.w.method_fn(&owner, m), &args, ret)?
+                // The receiver of a constructor and of `super.m()` exists;
+                // another one is of `class`, if the program makes any.
+                let function = match op {
+                    0xb7 => self.w.method_fn(&owner, m),
+                    _ => self.w.instance_fn(&class, &owner, m),
+                };
+                self.call(&function, &args, ret)?
             } else {
                 let object_class = args[0].load(Ptr, 0);
                 let target = if op == 0xb9 && owner.is_interface() {
@@ -589,10 +700,12 @@ impl<'a> Tx<'a> {
                 };
                 let (ir_ret, _) = crate::emit::signature(ret, true);
                 let call = f.push(Inst::CallInd(target.v, args.iter().map(|a| a.v).collect(), false), ir_ret);
+                f.virtual_call(call, &name, &desc);
                 let exc = match ret {
                     None => call,
                     Some(_) => f.push(Inst::Result(call, 1), Some(Ptr)),
                 };
+                f.in_flight(exc);
                 self.check(f.wrap(exc))?;
                 f.wrap(call)
             }
@@ -610,7 +723,11 @@ impl<'a> Tx<'a> {
             (Constant::Float(x), false) => f.fconst(F32, *x as f64),
             (Constant::Long(x), true) => f.i64(*x),
             (Constant::Double(x), true) => f.fconst(F64, *x),
-            (Constant::String(s), false) => f.addr(self.w.string(&self.at(self.file.utf16(*s))?)),
+            (Constant::String(s), false) => {
+                let units = self.at(self.file.utf16(*s))?;
+                self.last_string = Some((self.pc, String::from_utf16_lossy(&units)));
+                f.addr(self.w.string(&units))
+            }
             (Constant::Class(_), false) => {
                 self.load_class("java/lang/Class")?;
                 f.addr(self.class_at(index)?.symbol())
@@ -889,8 +1006,17 @@ impl<'a> Tx<'a> {
                 if class.is_array() || class.access & (cf::ACC_ABSTRACT | cf::ACC_INTERFACE) != 0 {
                     return self.err(format!("new of {}, which has no instances", descriptor::dotted(&class.name)));
                 }
-                self.init(&class)?;
-                self.push(f.h("new", &[f.addr(class.symbol())]));
+                if let Some(why) = crate::subst::no_instances(&class.name).filter(|_| class.library) {
+                    // What follows cannot run.
+                    f.unsupported(why);
+                    self.push(f.null());
+                } else {
+                    self.init(&class)?;
+                    self.w.instantiate(&class);
+                    let object = f.h("try_new", &[f.addr(class.symbol())]);
+                    self.guard(object.eq(0), |f| f.out_of_memory())?;
+                    self.push(object);
+                }
             }
             bc::NEWARRAY | bc::ANEWARRAY => {
                 let name = if x.op == bc::NEWARRAY {

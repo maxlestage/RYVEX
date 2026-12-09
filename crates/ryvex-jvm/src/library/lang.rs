@@ -70,6 +70,9 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
     if let Some(&(_, method, desc)) = INTERFACES.iter().find(|i| i.0 == name) {
         return Some(ClassSpec::interface(name).abstract_method(method, desc));
     }
+    if PRIMITIVES.contains(&name) {
+        return Some(ClassSpec::new(name, "").access(ACC_FINAL | ACC_ABSTRACT));
+    }
     Some(match name {
         OBJECT => ClassSpec::new(name, "")
             .method("<init>", "()V", |f| f.ret_void())
@@ -88,6 +91,20 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             .method("toString", STRING_DESC, class_to_string)
             .method("isInterface", "()Z", |f| f.ret(f.param(0).load(I32, CLASS_FLAGS) & FLAG_INTERFACE))
             .method("isArray", "()Z", |f| f.ret((f.param(0).load(I32, CLASS_FLAGS) & FLAG_ARRAY).lshr(1)))
+            .method("isPrimitive", "()Z", |f| f.ret((f.param(0).load(I32, CLASS_FLAGS) & FLAG_PRIMITIVE).lshr(4)))
+            .method("getComponentType", "()Ljava/lang/Class;", |f| {
+                let class = f.param(0);
+                f.if_((class.load(I32, CLASS_FLAGS) & FLAG_ARRAY).eq(0), || f.ret(f.null()));
+                let element = class.load(Ptr, CLASS_ELEM);
+                f.if_(element.eq(0), || f.unsupported("the class of a primitive type (Class.getComponentType)"));
+                f.ret(element)
+            })
+            .method("newInstance", "()Ljava/lang/Object;", |f| {
+                f.unsupported("making an object of a class known when the program runs (Class.newInstance)")
+            })
+            .method("getGenericInterfaces", "()[Ljava/lang/reflect/Type;", |f| {
+                f.unsupported("the types a class was declared with (Class.getGenericInterfaces)")
+            })
             .method("getSuperclass", "()Ljava/lang/Class;", |f| {
                 let class = f.param(0);
                 let interface = (class.load(I32, CLASS_FLAGS) & FLAG_INTERFACE).ne(0);
@@ -95,6 +112,36 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             })
             // Assertions are disabled, as they are in `java` by default.
             .method("desiredAssertionStatus", "()Z", |f| f.ret(f.i32(0))),
+        // What a trace would be made of; none is ever made.
+        "java/lang/StackTraceElement" => ClassSpec::new(name, OBJECT)
+            .access(ACC_FINAL)
+            .implements(&["java/io/Serializable"])
+            .field("declaringClass", "Ljava/lang/String;")
+            .field("methodName", "Ljava/lang/String;")
+            .field("fileName", "Ljava/lang/String;")
+            .field("lineNumber", "I")
+            .method("<init>", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V", |f| {
+                let this = f.param(0);
+                for (i, field) in ["declaringClass", "methodName", "fileName", "lineNumber"].iter().enumerate() {
+                    f.put(this, "java/lang/StackTraceElement", field, f.param(i + 1));
+                }
+                f.ret_void()
+            })
+            .method("getClassName", STRING_DESC, |f| {
+                f.ret(f.get(f.param(0), "java/lang/StackTraceElement", "declaringClass"))
+            })
+            .method("getMethodName", STRING_DESC, |f| {
+                f.ret(f.get(f.param(0), "java/lang/StackTraceElement", "methodName"))
+            })
+            .method("getFileName", STRING_DESC, |f| f.ret(f.get(f.param(0), "java/lang/StackTraceElement", "fileName")))
+            .method("getLineNumber", "()I", |f| f.ret(f.get(f.param(0), "java/lang/StackTraceElement", "lineNumber"))),
+        // The locales a program names to say "none": text is changed the
+        // same way for all of them.
+        "java/util/Locale" => ClassSpec::new(name, OBJECT)
+            .access(ACC_FINAL)
+            .static_field("ROOT", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.root", "java/util/Locale", 0))
+            .static_field("ENGLISH", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.english", "java/util/Locale", 1))
+            .static_field("US", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.us", "java/util/Locale", 2)),
         "java/lang/System" => ClassSpec::new(name, OBJECT)
             .access(ACC_FINAL)
             .static_field("out", "Ljava/io/PrintStream;", |w| stream(w, "jvm.stdout", 1))
@@ -105,7 +152,41 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             })
             .static_method("identityHashCode", "(Ljava/lang/Object;)I", |f| f.ret(identity_hash(f.param(0))))
             .static_method("lineSeparator", STRING_DESC, |f| f.ret(f.lit("\n")))
+            .static_method("gc", "()V", |f| {
+                f.h("gc.run", &[]);
+                f.ret_void()
+            })
+            .static_method("nanoTime", "()J", |f| {
+                let (seconds, nanos) = clock(f, 1);
+                f.ret(seconds * 1_000_000_000 + nanos)
+            })
+            .static_method("currentTimeMillis", "()J", |f| {
+                let (seconds, nanos) = clock(f, 0);
+                f.ret(seconds * 1000 + nanos.sdiv(1_000_000))
+            })
             .static_method("arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", arraycopy),
+        // One object, a constant; the memory is the heap, whose size is
+        // fixed. What is free counts whole pages only.
+        "java/lang/Runtime" => ClassSpec::new(name, OBJECT)
+            .static_method("getRuntime", "()Ljava/lang/Runtime;", |f| {
+                f.ret(f.addr(constant(f.w, "jvm.runtime", "java/lang/Runtime", 0)))
+            })
+            .method("gc", "()V", |f| {
+                f.h("gc.run", &[]);
+                f.ret_void()
+            })
+            .method("maxMemory", "()J", |f| f.ret(f.i64(f.w.options.heap_bytes as i64)))
+            .method("totalMemory", "()J", |f| f.ret(f.i64(f.w.options.heap_bytes as i64)))
+            .method("freeMemory", "()J", |f| f.ret(f.h("gc.free_bytes", &[])))
+            .method("availableProcessors", "()I", |f| f.ret(f.i32(1)))
+            .method("exit", "(I)V", |f| {
+                f.sys_exit(f.param(1));
+                f.trap()
+            })
+            .method("halt", "(I)V", |f| {
+                f.sys_exit(f.param(1));
+                f.trap()
+            }),
         "java/lang/Enum" => ClassSpec::new(name, OBJECT)
             .access(ACC_ABSTRACT)
             .implements(&["java/lang/Comparable"])
@@ -138,6 +219,10 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
         "java/io/Closeable" => {
             ClassSpec::interface(name).implements(&["java/lang/AutoCloseable"]).abstract_method("close", "()V")
         }
+        "java/lang/Appendable" => ClassSpec::interface(name)
+            .abstract_method("append", "(Ljava/lang/CharSequence;)Ljava/lang/Appendable;")
+            .abstract_method("append", "(Ljava/lang/CharSequence;II)Ljava/lang/Appendable;")
+            .abstract_method("append", "(C)Ljava/lang/Appendable;"),
         "java/lang/CharSequence" => ClassSpec::interface(name)
             .abstract_method("length", "()I")
             .abstract_method("charAt", "(I)C")
@@ -174,6 +259,9 @@ fn objects() -> ClassSpec {
             f.if_(f.param(1).eq(0), || f.throw_new(NPE, f.lit("defaultObj")));
             f.ret(f.param(1))
         })
+        .static_method("checkIndex", "(II)I", crate::subst::check_index)
+        .static_method("checkFromToIndex", "(III)I", crate::subst::check_from_to)
+        .static_method("checkFromIndexSize", "(III)I", crate::subst::check_from_size)
         .static_method("isNull", "(Ljava/lang/Object;)Z", |f| f.ret(f.param(0).eq(0).zext(I32)))
         .static_method("nonNull", "(Ljava/lang/Object;)Z", |f| f.ret(f.param(0).ne(0).zext(I32)))
         .static_method("equals", "(Ljava/lang/Object;Ljava/lang/Object;)Z", |f| {
@@ -312,35 +400,70 @@ fn class_simple_name(f: &Fb) {
 fn class_to_string(f: &Fb) {
     let class = f.param(0);
     let sb = f.h("sb_new", &[]);
-    let interface = (class.load(I32, CLASS_FLAGS) & FLAG_INTERFACE).ne(0);
-    f.h("sb_str", &[sb, f.select(interface, f.lit("interface "), f.lit("class "))]);
+    let flags = class.load(I32, CLASS_FLAGS);
+    let kind = f.select((flags & FLAG_INTERFACE).ne(0), f.lit("interface "), f.lit("class "));
+    f.h("sb_str", &[sb, f.select((flags & FLAG_PRIMITIVE).ne(0), f.lit(""), kind)]);
     f.h("sb_str", &[sb, class.load(Ptr, CLASS_NAME)]);
     f.ret(f.h("sb_string", &[sb]));
 }
 
+/// The class of a primitive type, for the `TYPE` of the class that boxes
+/// values of the descriptor `desc`.
+pub(super) fn primitive_type(desc: &str) -> fn(&World<'_>) -> String {
+    fn of(w: &World<'_>, name: &str) -> String {
+        match w.class(name) {
+            Ok(class) => class.symbol(),
+            Err(e) => {
+                w.fail(e);
+                String::new()
+            }
+        }
+    }
+    match desc {
+        "Z" => |w| of(w, "boolean"),
+        "B" => |w| of(w, "byte"),
+        "C" => |w| of(w, "char"),
+        "S" => |w| of(w, "short"),
+        "I" => |w| of(w, "int"),
+        "J" => |w| of(w, "long"),
+        "F" => |w| of(w, "float"),
+        _ => |w| of(w, "double"),
+    }
+}
+
 /// The `PrintStream` of a file descriptor: a static object.
 fn stream(w: &World<'_>, name: &str, fd: u8) -> String {
-    if let Err(e) = w.class("java/io/PrintStream") {
+    constant(w, name, "java/io/PrintStream", fd as u32)
+}
+
+/// An object of `class` that is a constant of the module: 16 bytes, with
+/// `word` after its class.
+fn constant(w: &World<'_>, name: &str, class: &str, word: u32) -> String {
+    if let Err(e) = w.class(class) {
         w.fail(e);
     }
-    let mut bytes = vec![0u8; 16];
-    bytes[8] = fd;
-    w.add_data(Data {
-        name: name.into(),
-        linkage: Linkage::Local,
-        writable: false,
-        align: 8,
-        bytes,
-        zeros: 0,
-        section: None,
-        relocs: vec![Reloc {
-            offset: 0,
-            symbol: "java/io/PrintStream.$class".into(),
-            addend: 0,
-            form: RelocForm::Abs64,
-        }],
-    });
+    if !w.has_data(name) {
+        let mut bytes = vec![0u8; 16];
+        crate::bytes::put_u32(&mut bytes, 8, word);
+        w.add_data(Data {
+            name: name.into(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 8,
+            bytes,
+            zeros: 0,
+            section: None,
+            relocs: vec![Reloc { offset: 0, symbol: format!("{class}.$class"), addend: 0, form: RelocForm::Abs64 }],
+        });
+    }
     name.into()
+}
+
+/// The clock `id` of the system: seconds and nanoseconds.
+fn clock<'a>(f: &'a Fb<'a>, id: i64) -> (crate::emit::V<'a>, crate::emit::V<'a>) {
+    let time = f.slot(16, 8);
+    f.push(ryvex_ir::Inst::Sys(ryvex_ir::SysOp::Clock, vec![f.i32(id).v, time.v]), Some(I64));
+    (time.load(I64, 0), time.load(I64, 8))
 }
 
 fn enum_compare(f: &Fb) {

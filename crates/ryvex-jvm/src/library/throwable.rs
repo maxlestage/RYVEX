@@ -53,6 +53,14 @@ const CLASSES: &[(&str, &str)] = &[
     ("java/lang/MatchException", "java/lang/RuntimeException"),
 ];
 
+/// The exceptions with a constructor that takes an index, and the start
+/// of the message it makes.
+const INDEXED: [(&str, &str); 3] = [
+    ("java/lang/IndexOutOfBoundsException", "Index out of range: "),
+    ("java/lang/ArrayIndexOutOfBoundsException", "Array index out of range: "),
+    ("java/lang/StringIndexOutOfBoundsException", "String index out of range: "),
+];
+
 pub(super) fn class(name: &str) -> Option<ClassSpec> {
     let parent = if name == THROWABLE { "java/lang/Object" } else { CLASSES.iter().find(|c| c.0 == name)?.1 };
     let mut spec = ClassSpec::new(name, parent)
@@ -67,6 +75,17 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             f.ret_void()
         })
         .method("<init>", "(Ljava/lang/Throwable;)V", init_cause);
+    // The constructors that take the index.
+    if INDEXED.iter().any(|c| c.0 == name) {
+        spec = spec.method("<init>", "(I)V", |f| {
+            let text = INDEXED.iter().find(|c| c.0 == f.class).map_or("", |c| c.1);
+            let sb = f.h("sb_new", &[]);
+            f.h("sb_str", &[sb, f.lit(text)]);
+            f.h("sb_long", &[sb, f.param(1).long()]);
+            f.put(f.param(0), THROWABLE, "message", f.h("sb_string", &[sb]));
+            f.ret_void()
+        });
+    }
     if name == THROWABLE {
         spec = spec
             .implements(&["java/io/Serializable"])
@@ -83,6 +102,14 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
                 f.ret(f.param(0))
             })
             .method("fillInStackTrace", "()Ljava/lang/Throwable;", |f| f.ret(f.param(0)))
+            // No stack is recorded: the trace has no elements.
+            .method("getStackTrace", "()[Ljava/lang/StackTraceElement;", |f| {
+                f.ret(f.h("array", &[f.class_ptr("[Ljava/lang/StackTraceElement;"), f.i32(0)]))
+            })
+            .method("setStackTrace", "([Ljava/lang/StackTraceElement;)V", |f| {
+                f.null_check(f.param(1));
+                f.ret_void()
+            })
             .method("addSuppressed", "(Ljava/lang/Throwable;)V", add_suppressed)
             .method("getSuppressed", "()[Ljava/lang/Throwable;", get_suppressed)
             .method("toString", "()Ljava/lang/String;", to_string)
