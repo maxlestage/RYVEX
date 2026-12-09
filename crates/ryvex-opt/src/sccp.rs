@@ -105,8 +105,9 @@ impl Solver<'_> {
     fn visit_term(&mut self, b: Block) {
         let f = self.f;
         let targets: Vec<Block> = match &f.block(b).term {
-            Term::Ret(_) | Term::Trap => vec![],
+            Term::Ret(_) | Term::Trap | Term::Resume(_) => vec![],
             Term::Jump(t) => vec![*t],
+            Term::Invoke(next, landing) => vec![*next, *landing],
             Term::Br(c, t, e) => match self.get(*c) {
                 Lat::Top => vec![],
                 Lat::Const(k) => vec![if k != 0 { *t } else { *e }],

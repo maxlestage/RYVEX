@@ -143,6 +143,7 @@ fn narrow(t: Type) -> bool {
 /// Translates a function: the encoded locals and code of its entry in the
 /// code section, without the size before it.
 pub(crate) fn compile<'m>(cx: &mut Ctx<'m>, f: &'m Function, exported: bool) -> Result<Vec<u8>> {
+    ryvex_codegen::unwind::refuse(f, "WebAssembly")?;
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
     let n = f.blocks.len();
@@ -538,6 +539,7 @@ impl Emitter<'_, '_> {
             }
             Term::Switch(x, cases, default) => self.switch(b, *x, cases, *default),
             Term::Trap => self.op(op::UNREACHABLE),
+            Term::Invoke(..) | Term::Resume(_) => unreachable!("refused"),
         }
     }
 
@@ -642,6 +644,7 @@ impl Emitter<'_, '_> {
         let t = ty.unwrap_or(Type::I64);
         match f.inst(v) {
             Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop => return,
+            Inst::LandingPad { .. } | Inst::TypeId(_) => unreachable!("refused"),
             Inst::Iconst(x) => match valtype(t) {
                 ValType::I64 => self.i64c(*x as i64),
                 _ => self.i32c(*x as u32 as i32),

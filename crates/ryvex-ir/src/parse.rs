@@ -378,6 +378,9 @@ impl Parser {
             None
         };
         let mut f = Function::new(name, params, ret);
+        if self.eat_word("personality") {
+            f.personality = Some(self.symbol()?);
+        }
         f.extra_rets = extra_rets;
         f.sret = sret;
         f.linkage = linkage;
@@ -482,6 +485,12 @@ impl Parser {
             Term::Switch(v, cases, self.block()?)
         } else if self.eat_word("trap") {
             Term::Trap
+        } else if self.eat_word("invoke") {
+            let next = self.block()?;
+            self.expect(',')?;
+            Term::Invoke(next, self.block()?)
+        } else if self.eat_word("resume") {
+            Term::Resume(self.value()?)
         } else {
             return Ok(None);
         };
@@ -610,6 +619,32 @@ impl Parser {
                 self.expect(',')?;
                 Inst::RetExtra(n, self.value()?)
             }
+            "landingpad" => {
+                let mut cleanup = false;
+                let mut clauses = vec![];
+                // A landing pad without clauses stands alone on its line.
+                let mut more = ["cleanup", "catch", "filter"].iter().any(|w| self.is_word(w));
+                while more {
+                    if self.eat_word("cleanup") {
+                        cleanup = true;
+                    } else if self.eat_word("catch") {
+                        clauses.push(Clause::Catch(if self.eat_word("null") { None } else { Some(self.symbol()?) }));
+                    } else if self.eat_word("filter") {
+                        self.expect('[')?;
+                        let mut types = vec![];
+                        while !self.eat_punct(']') {
+                            types.push(self.symbol()?);
+                            self.eat_punct(',');
+                        }
+                        clauses.push(Clause::Filter(types));
+                    } else {
+                        return self.err(format!("expected a clause of the landing pad, found {:?}", self.peek()));
+                    }
+                    more = self.eat_punct(',');
+                }
+                Inst::LandingPad { cleanup, clauses }
+            }
+            "typeid" => Inst::TypeId(self.symbol()?),
             "nop" => Inst::Nop,
             _ => return self.err(format!("unknown instruction {op}")),
         })

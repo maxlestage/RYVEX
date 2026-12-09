@@ -334,6 +334,15 @@ impl<'m> Interpreter<'m> {
                         extras[*n as usize - 1] = g(*x);
                         0
                     }
+                    // Nothing here throws: an exception comes from a
+                    // function of the system, which the interpreter lacks.
+                    Inst::LandingPad { .. } => {
+                        return fail(format!("@{}: {v}: unwinding is not interpreted", f.name));
+                    }
+                    Inst::TypeId(t) => {
+                        let types = f.catch_types();
+                        types.iter().position(|x| x.as_ref() == Some(t)).map_or(0, |i| i as u64 + 1)
+                    }
                     Inst::Nop => 0,
                 };
                 vals[v.index()] = r & t.mask();
@@ -359,6 +368,11 @@ impl<'m> Interpreter<'m> {
                     cases.iter().find(|c| c.0 == x).map_or(*default, |c| c.1)
                 }
                 Term::Trap => return fail(format!("@{}: trap in {block}", f.name)),
+                // The call returned: no call of the interpreter unwinds.
+                Term::Invoke(next, _) => *next,
+                Term::Resume(_) => {
+                    return fail(format!("@{}: resume in {block}: unwinding is not interpreted", f.name));
+                }
             };
         }
     }

@@ -426,6 +426,22 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::MovImm { dst: d, imm: x })
             }
+            // The exception leaves rax, and the selector rdx when it is read.
+            I::LandingPad { .. } => {
+                self.e(Inst::Landing);
+                let d = self.reg(v);
+                self.e(Inst::Mov { s: Size::Q, dst: d, src: Reg::phys(RAX) });
+                let selector = f.blocks.iter().flat_map(|b| &b.insts).find(|&&x| *f.inst(x) == I::Result(v, 1));
+                if let Some(&x) = selector {
+                    let d = self.reg(x);
+                    self.e(Inst::Mov { s: Size::D, dst: d, src: Reg::phys(RDX) })
+                }
+            }
+            I::TypeId(sym) => {
+                let at = f.catch_types().iter().position(|t| t.as_deref() == Some(&sym)).expect("counted");
+                let d = self.reg(v);
+                self.e(Inst::MovImm { dst: d, imm: at as u64 + 1 })
+            }
             I::Fconst(x) => {
                 let t = t.expect("typed");
                 let (bits, s) =
@@ -857,6 +873,22 @@ impl Lower<'_> {
                 self.e(Inst::Jmp { target })
             }
             Term::Trap => self.e(Inst::Ud2),
+            // The call is the last of the block, its results are copied.
+            Term::Invoke(to, landing) => {
+                let block = self.block_index(landing);
+                self.e(Inst::UnwindTo { block });
+                let target = self.block_index(to);
+                self.e(Inst::Jmp { target })
+            }
+            // `_Unwind_Resume` does not return.
+            Term::Resume(v) => {
+                let r = self.reg(v);
+                let rdi = Reg::phys(RDI);
+                self.e(Inst::Mov { s: Size::Q, dst: rdi, src: r });
+                let clobbers = self.conv.caller_saved();
+                self.e(Inst::CallSym { sym: "_Unwind_Resume".into(), args: vec![rdi], rets: vec![], clobbers });
+                self.e(Inst::Ud2)
+            }
         }
     }
 }

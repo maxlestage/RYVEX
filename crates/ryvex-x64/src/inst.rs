@@ -1,6 +1,7 @@
 //! x86-64 machine instructions, and their encoding.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 // General registers 0 to 15 in the order of the encoding, XMM registers 16 to 31.
@@ -327,6 +328,14 @@ pub enum Inst {
         rets: Vec<Reg>,
     },
     Ud2,
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in rax and the selector in rdx.
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     MovF {
         dst: Reg,
         src: Reg,
@@ -477,7 +486,11 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RAX), Def)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ud2 => {}
+            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ud2 | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(RAX), Def);
+                f(&mut Reg::phys(RDX), Def)
+            }
             Inst::FNeg { dst, tmp, .. } => {
                 f(dst, UseDef);
                 f(tmp, Def)
@@ -564,6 +577,19 @@ pub struct Asm {
     /// `ret`, the instructions Windows knows as the end of a function when
     /// it walks the stack, and not with `leave`.
     pub windows: bool,
+    /// What the unwinder of Linux needs: the calls (those that may unwind
+    /// with the index of their landing block in place of a landing pad) and
+    /// the rules of the epilogues.
+    pub unwind: Unwind,
+}
+
+/// The DWARF number of a register.
+pub fn dwarf(r: u8) -> u8 {
+    match r {
+        RAX..=RDI => [0, 2, 1, 3, 7, 6, 4, 5][r as usize],
+        R8..=R15 => r,
+        _ => r + 1,
+    }
 }
 
 fn low(r: Reg) -> u8 {
@@ -581,7 +607,14 @@ fn xmm(r: Reg) -> Reg {
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], windows: false }
+        Asm {
+            code: vec![],
+            relocs: vec![],
+            block_at: vec![0; blocks],
+            fixups: vec![],
+            windows: false,
+            unwind: Unwind::default(),
+        }
     }
 
     fn b(&mut self, x: u8) {
@@ -893,6 +926,7 @@ impl Asm {
                 self.d(0);
             }
             Inst::CallSym { sym, .. } => {
+                let start = self.code.len() as u32;
                 self.b(0xe8);
                 self.relocs.push(CodeReloc {
                     offset: self.code.len() as u32,
@@ -901,8 +935,17 @@ impl Asm {
                     addend: -4,
                 });
                 self.d(0);
+                self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
             }
-            Inst::CallReg { target, .. } => self.rr(None, false, &[0xff], Reg::phys(2), *target, false),
+            Inst::CallReg { target, .. } => {
+                let start = self.code.len() as u32;
+                self.rr(None, false, &[0xff], Reg::phys(2), *target, false);
+                self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
+            }
             Inst::Syscall { .. } => self.code.extend_from_slice(&[0x0f, 0x05]),
             Inst::Jmp { target } => {
                 if next_block != Some(*target) {
@@ -920,7 +963,16 @@ impl Asm {
                     }
                     self.code.extend_from_slice(&[0x5d, 0xc3]); // pop rbp; ret
                 } else {
-                    self.code.extend_from_slice(&[0xc9, 0xc3]); // leave; ret
+                    // After `leave`, the frame address is rsp + 8 again and
+                    // every register is back; the code after `ret` has the
+                    // rules of before.
+                    self.b(0xc9); // leave
+                    let at = self.code.len() as u32;
+                    self.unwind.cfi.extend([(at, Cfi::Remember), (at, Cfi::DefCfa(dwarf(RSP), 8))]);
+                    let back = frame.saved.iter().map(|&r| dwarf(r)).chain([dwarf(RBP)]);
+                    self.unwind.cfi.extend(back.map(|r| (at, Cfi::Restored(r))));
+                    self.b(0xc3); // ret
+                    self.unwind.cfi.push((at + 1, Cfi::Restore));
                 }
             }
             Inst::Ud2 => self.code.extend_from_slice(&[0x0f, 0x0b]),

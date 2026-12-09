@@ -20,6 +20,12 @@
 //! slot was keep that true. A callee whose slots are large is not inlined in a
 //! loop, nor in a recursive caller (whose frames would all grow); a large slot
 //! in a loop of the callee stays where it is.
+//!
+//! Unwinding: the call of an `invoke` is not inlined (the calls of the body
+//! would have to unwind to its landing block). A callee with landing pads is
+//! inlined at other calls, into a caller without a personality or with the
+//! same one, which the caller then has; its `resume`s go on unwinding out of
+//! the caller, as they did out of the callee.
 
 use crate::util::{insert_in_entry, rename_phi_pred, unique_succs};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
@@ -181,6 +187,11 @@ fn find_site(
             if j == i || recursive[j] || g.blocks.is_empty() {
                 continue;
             }
+            if f.invoke_call(b) == Some(v)
+                || (g.uses_unwind() && f.personality.is_some() && f.personality != g.personality)
+            {
+                continue;
+            }
             let arg_types: Vec<Option<Type>> = args.iter().map(|&a| f.ty(a)).collect();
             let param_types: Vec<Option<Type>> = g.params.iter().map(|&t| Some(t)).collect();
             if arg_types != param_types || f.ty(v) != g.ret {
@@ -241,6 +252,9 @@ fn zero_stores(f: &mut Function, slot: Value, size: u32, align: u32, consts: &mu
 fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in_loop: bool) {
     let call = caller.block(b).insts[at];
     let Inst::Call(_, args, _) = caller.inst(call).clone() else { panic!("not a call") };
+    if callee.uses_unwind() && callee.personality.is_some() {
+        caller.personality = callee.personality.clone();
+    }
 
     // Split the block after the call.
     let cont = caller.add_block();

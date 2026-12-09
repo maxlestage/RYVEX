@@ -2,6 +2,7 @@
 //! word each, a few pseudo-instructions expanding to several.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, Error, RelocKind, Result};
 
 // General registers x0 to x30 as 0 to 30; 31 is the stack pointer or the zero
@@ -320,6 +321,14 @@ pub enum Inst {
         rets: Vec<Reg>,
     },
     Brk,
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in x0 and the selector in x1.
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     /// `fmov` between float registers (64 bits).
     MovF {
         dst: Reg,
@@ -453,7 +462,11 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(X0), Def)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::B { .. } | Inst::BCond { .. } | Inst::Brk => {}
+            Inst::B { .. } | Inst::BCond { .. } | Inst::Brk | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(X0), Def);
+                f(&mut Reg::phys(X1), Def)
+            }
         }
     }
 
@@ -584,11 +597,25 @@ pub struct Asm {
     /// (position of the branch, block, whether its field is the 19 bits of a
     /// conditional branch rather than the 26 of `b`)
     pub fixups: Vec<(usize, usize, bool)>,
+    /// What the unwinder of Linux needs: the calls (those that may unwind
+    /// with the index of their landing block in place of a landing pad) and
+    /// the rules of the epilogues.
+    pub unwind: Unwind,
+}
+
+/// The DWARF number of a register: x0 to x30, sp, then v0 to v31 from 64.
+pub fn dwarf(r: u8) -> u8 {
+    if r >= V0 { r - V0 + 64 } else { r }
 }
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![] }
+        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], unwind: Unwind::default() }
+    }
+
+    fn call_site(&mut self) {
+        let end = self.code.len() as u32;
+        self.unwind.calls.push(CallSite { start: end - 4, end, pad: None });
     }
 
     pub fn w(&mut self, x: u32) {
@@ -652,15 +679,25 @@ impl Asm {
         self.w(word);
     }
 
-    /// The epilogue: saved registers back, sp and x29, x30 restored.
+    /// The epilogue: saved registers back, sp and x29, x30 restored. The
+    /// rules of the unwinder follow: the registers are back before sp
+    /// leaves their copies below it, the frame address is sp once x29 and
+    /// x30 are back; the code after the `ret` that follows has the rules of
+    /// before.
     pub fn epilogue(&mut self, frame: &Frame) {
         for (i, &r) in frame.saved.iter().enumerate() {
             let m = if r >= V0 { Mem::D } else { Mem::X };
             let rt = Asm::reg_num(Reg::phys(r));
             self.mem(m, true, rt, SP as u32, frame.save_base as i64 + 8 * i as i64);
         }
+        let at = self.code.len() as u32;
+        self.unwind.cfi.push((at, Cfi::Remember));
+        self.unwind.cfi.extend(frame.saved.iter().map(|&r| (at, Cfi::Restored(dwarf(r)))));
         self.w(add_imm(true, false, SP as u32, FP as u32, 0, false)); // mov sp, x29
         self.w(POP_FP_LR);
+        let at = self.code.len() as u32;
+        self.unwind.cfi.extend([Cfi::DefCfa(SP, 0), Cfi::Restored(FP), Cfi::Restored(LR)].map(|c| (at, c)));
+        self.unwind.cfi.push((at + 4, Cfi::Restore));
     }
 
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
@@ -746,8 +783,16 @@ impl Asm {
                 let at = self.code.len() as u32;
                 self.relocs.push(CodeReloc { offset: at, kind: RelocKind::A64Call26, symbol: sym.clone(), addend: 0 });
                 self.w(0x9400_0000); // bl
+                self.call_site();
             }
-            Inst::CallReg { target, .. } => self.w(0xd63f_0000 | gpr(*target) << 5), // blr
+            Inst::CallReg { target, .. } => {
+                self.w(0xd63f_0000 | gpr(*target) << 5); // blr
+                self.call_site();
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
+            }
             Inst::Svc { .. } => self.w(SVC0),
             Inst::B { target } => {
                 if next_block != Some(*target) {

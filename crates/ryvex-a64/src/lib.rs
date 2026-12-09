@@ -10,6 +10,7 @@ pub mod lower;
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Object, Os, RelocKind, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -59,6 +60,22 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
 /// Compiles one function with the calling convention of a system.
 pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledFunction> {
+    if !matches!(conv, lower::Conv::Aapcs64) {
+        ryvex_codegen::unwind::refuse(f, "macOS")?;
+    }
+    Ok(compile_function_unwind(f, conv)?.0)
+}
+
+/// As [`compile_function_for`]; also gives what the unwinder of Linux
+/// needs to know of the function: the rules that find the frame of its
+/// caller at each instruction of the prologue and of the epilogues, its
+/// calls and its landing blocks.
+///
+/// The frame address (CFA) is sp on entry, sp + 16 after `stp x29, x30`,
+/// then x29 + 16 until the epilogue: the body may move sp as it likes. x29
+/// and x30 are saved at CFA - 16 and CFA - 8, the other registers below,
+/// from the instruction after the one that writes each.
+fn compile_function_unwind(f: &Function, conv: lower::Conv) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for AArch64",
@@ -84,16 +101,21 @@ pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledF
     let frame = Frame { slot_offsets, spill_base, saved, save_base, size };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
+    asm.unwind = Unwind::of(&prepared.func);
     // Prologue: stp x29, x30, [sp, #-16]!; mov x29, sp; sub sp, sp, size;
     // save registers.
     asm.w(PUSH_FP_LR);
+    asm.unwind.cfi.extend([Cfi::DefCfaOffset(16), Cfi::Saved(FP, 16), Cfi::Saved(LR, 8)].map(|c| (4, c)));
     asm.w(add_imm(true, false, FP as u32, SP as u32, 0, false));
+    asm.unwind.cfi.push((8, Cfi::DefCfaRegister(FP)));
     if frame.size > 0 {
         asm.add_any(true, SP as u32, SP as u32, frame.size as u64);
     }
     for (i, &r) in frame.saved.iter().enumerate() {
         let (m, rt) = if r >= V0 { (Mem::D, (r - V0) as u32) } else { (Mem::X, r as u32) };
         asm.mem(m, false, rt, SP as u32, frame.save_base as i64 + 8 * i as i64);
+        let below = 16 + frame.size - frame.save_base - 8 * i as u32;
+        asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), below)));
     }
     for (bi, block) in lowered.code.blocks.iter().enumerate() {
         asm.block_at[bi] = asm.code.len();
@@ -103,7 +125,23 @@ pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledF
         }
     }
     asm.finish().map_err(|e| ryvex_codegen::Error(format!("@{}: {e}", f.name)))?;
-    Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 })
+    // The landing blocks, now that they have their place.
+    let mut unwind = std::mem::take(&mut asm.unwind);
+    unwind.finish(asm.code.len());
+    for (bi, &b) in prepared.order.iter().enumerate() {
+        let func = &prepared.func;
+        let Some(ryvex_ir::Inst::LandingPad { cleanup, clauses }) = func.block(b).insts.first().map(|&v| func.inst(v))
+        else {
+            continue;
+        };
+        for c in unwind.calls.iter_mut().filter(|c| c.pad == Some(bi)) {
+            c.pad = Some(unwind.pads.len());
+        }
+        unwind.pads.push(Pad { at: asm.block_at[bi] as u32, cleanup: *cleanup, clauses: clauses.clone() });
+    }
+    let compiled =
+        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    Ok((compiled, unwind))
 }
 
 impl Backend for A64 {
@@ -111,9 +149,19 @@ impl Backend for A64 {
         Arch::Aarch64
     }
 
+    /// The object has, after the data of the module, the unwinding tables
+    /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
-        let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::Aarch64, os: Os::Linux, functions, data: module.data.clone() })
+        let (functions, unwind): (Vec<_>, Vec<_>) = module
+            .functions
+            .iter()
+            .map(|f| compile_function_unwind(f, lower::Conv::Aapcs64))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let mut data = module.data.clone();
+        data.extend(ryvex_codegen::unwind::tables(Arch::Aarch64, &functions, &unwind)?);
+        Ok(Object { arch: Arch::Aarch64, os: Os::Linux, functions, data })
     }
 
     fn compile_for(&self, module: &Module, os: Os) -> Result<Object> {
@@ -179,5 +227,111 @@ mod tests {
         assert!(!INT_ARGS.contains(&18) && !CALLEE_SAVED.contains(&18));
         // A call may change it, as far as the allocator knows.
         assert_ne!(CALLER_SAVED & (1 << 18), 0);
+    }
+
+    const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:i64 = add v4, v2
+  ret v5
+b2:
+  v6:ptr = landingpad cleanup, catch null
+  v7:i64 = call @second(v1, v2)
+  v8:i8 = icmp eq v7, v1
+  br v8, b3, b4
+b3:
+  ret v2
+b4:
+  resume v6
+}";
+
+    /// What the unwinder is told of a function, checked against its code:
+    /// each rule holds from the instruction after the one it describes, each
+    /// call has its word, the call that may unwind has its landing block.
+    #[test]
+    fn the_rules_follow_the_code() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile_function_unwind(&f, lower::Conv::Aapcs64).unwrap();
+        let word = |at: u32| u32::from_le_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
+        // stp x29, x30, [sp, #-16]!; mov x29, sp.
+        assert_eq!((word(0), word(4)), (PUSH_FP_LR, 0x9100_03fd));
+        let prologue =
+            [(4, Cfi::DefCfaOffset(16)), (4, Cfi::Saved(29, 16)), (4, Cfi::Saved(30, 8)), (8, Cfi::DefCfaRegister(29))];
+        assert_eq!(u.cfi[..4], prologue);
+        // v1 and v2 live across the calls, in x19 to x28: each saved by
+        // `str xN, [sp, #offset]` just before its rule, at an address that
+        // is this many bytes below the frame address.
+        let saved: Vec<(u32, u8, u32)> = u.cfi[4..]
+            .iter()
+            .map_while(|&(at, c)| match c {
+                Cfi::Saved(r, below) => Some((at, r, below)),
+                _ => None,
+            })
+            .collect();
+        assert!(saved.len() >= 2, "{:?}", u.cfi);
+        let size = (word(8) >> 10) & 0xfff;
+        assert_eq!(word(8) & 0xffc0_03ff, 0xd100_03ff, "sub sp, sp, #size");
+        for &(at, r, below) in &saved {
+            let store = word(at - 4);
+            assert!((19..=28).contains(&r));
+            assert_eq!(store & 0xffc0_03ff, 0xf900_03e0 | r as u32, "str x{r}, [sp, #offset]");
+            assert_eq!(below, 16 + size - 8 * ((store >> 10) & 0xfff));
+        }
+        // The two epilogues: the registers are back before `mov sp, x29`,
+        // the frame address is sp after `ldp x29, x30, [sp], #16`; the
+        // rules of before come back after `ret`, unless the function ends
+        // there.
+        let mut rest = &u.cfi[4 + saved.len()..];
+        let mut epilogues = 0;
+        while !rest.is_empty() {
+            let last = rest[0].1 != Cfi::Remember;
+            let at = rest[0].0;
+            assert_eq!((word(at), word(at + 4), word(at + 8)), (0x9100_03bf, POP_FP_LR, RET));
+            assert_eq!(last, at as usize + 12 == compiled.code.len());
+            let mut want = if last { vec![] } else { vec![(at, Cfi::Remember)] };
+            want.extend(saved.iter().map(|s| (at, Cfi::Restored(s.1))));
+            want.extend([Cfi::DefCfa(31, 0), Cfi::Restored(29), Cfi::Restored(30)].map(|c| (at + 8, c)));
+            if !last {
+                want.push((at + 12, Cfi::Restore));
+            }
+            assert_eq!(rest[..want.len()], want);
+            rest = &rest[want.len()..];
+            epilogues += 1;
+        }
+        assert_eq!(epilogues, 2);
+        // The calls, in the order of the code.
+        assert_eq!(u.calls.len(), 3);
+        for c in &u.calls {
+            assert_eq!((word(c.start), c.end), (0x9400_0000, c.start + 4));
+        }
+        let symbols: Vec<&str> = compiled.relocs.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(symbols, ["first", "second", "_Unwind_Resume"]);
+        assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+        assert_eq!(u.pads.len(), 1);
+        assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at < u.calls[1].start, "{:?}", u.pads);
+        // d8 to d15 have the numbers 72 to 79.
+        assert_eq!((dwarf(V0 + 8), dwarf(19), dwarf(SP)), (72, 19, 31));
+    }
+
+    /// The tables are for Linux: macOS has another format, which is not
+    /// written, so a function that needs it is refused there.
+    #[test]
+    fn the_tables_of_an_object() {
+        let mut m = ryvex_ir::parse::module("fn @plain() {\nb0:\n  ret\n}").unwrap();
+        m.functions.push(ryvex_ir::parse::function(GUARDED).unwrap());
+        let obj = A64.compile(&m).unwrap();
+        let names: Vec<&str> = obj.data.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["__ryvex_eh_frame", "GCC_except_table1", "DW.ref.__gxx_personality_v0"]);
+        let err = A64.compile_for(&m, Os::Macos).unwrap_err().0;
+        assert_eq!(err, "@guarded: unwinding is compiled for x86-64, AArch64 and RISC-V Linux, not for macOS");
+        m.functions.pop();
+        assert!(A64.compile_for(&m, Os::Macos).unwrap().data.is_empty());
     }
 }

@@ -112,6 +112,7 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<Comp
             f.name
         )));
     }
+    ryvex_codegen::unwind::refuse(f, "PowerPC")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

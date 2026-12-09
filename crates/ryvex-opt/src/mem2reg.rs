@@ -134,14 +134,12 @@ fn frontiers(cfg: &Cfg, dom: &DomTree) -> Vec<Vec<Block>> {
 pub fn run(f: &mut Function) -> bool {
     let removed = remove_write_only(f);
     let cfg = Cfg::new(f);
-    let (cands, index) = candidates(f, &cfg);
+    let (mut cands, mut index) = candidates(f, &cfg);
     if cands.is_empty() {
         return removed;
     }
     let dom = DomTree::new(&cfg);
     let df = frontiers(&cfg, &dom);
-    let mut pool = ConstPool::default();
-    let zeros: Vec<Value> = cands.iter().map(|c| pool.get(f, c.ty, 0).expect("zero is not NaN")).collect();
 
     // Where each slot is written: its own block (the zeros) and the stores.
     let mut def_blocks: Vec<Vec<Block>> = vec![vec![]; cands.len()];
@@ -159,20 +157,54 @@ pub fn run(f: &mut Function) -> bool {
             }
         }
     }
-    // Phis on the iterated dominance frontiers: (block, candidate, phi).
-    let mut new_phis: Vec<Vec<(usize, Value)>> = vec![vec![]; f.blocks.len()];
-    for (k, c) in cands.iter().enumerate() {
+    // Where the phis go: the iterated dominance frontiers. A landing block
+    // has no phi (its edges are those of unwinding, which carry no copy): a
+    // slot that would need one there stays in memory.
+    let mut phi_blocks: Vec<Vec<Block>> = vec![vec![]; cands.len()];
+    let mut kept = vec![true; cands.len()];
+    for k in 0..cands.len() {
         let mut has_phi = vec![false; f.blocks.len()];
         let mut work = def_blocks[k].clone();
         while let Some(b) = work.pop() {
             for &d in &df[b.index()] {
                 if !has_phi[d.index()] {
                     has_phi[d.index()] = true;
-                    let phi = f.add_inst(Inst::Phi(vec![]), Some(c.ty));
-                    new_phis[d.index()].push((k, phi));
+                    kept[k] &= !f.is_landing(d);
+                    phi_blocks[k].push(d);
                     work.push(d);
                 }
             }
+        }
+    }
+    if kept.contains(&false) {
+        // The candidates left, renumbered.
+        let mut renumbered = vec![None; cands.len()];
+        let mut n = 0;
+        for k in 0..cands.len() {
+            if kept[k] {
+                renumbered[k] = Some(n);
+                n += 1;
+            }
+        }
+        for i in index.iter_mut() {
+            *i = i.and_then(|k| renumbered[k]);
+        }
+        let mut keep = kept.iter();
+        cands.retain(|_| *keep.next().expect("one per candidate"));
+        let mut keep = kept.iter();
+        phi_blocks.retain(|_| *keep.next().expect("one per candidate"));
+        if cands.is_empty() {
+            return removed;
+        }
+    }
+    let mut pool = ConstPool::default();
+    let zeros: Vec<Value> = cands.iter().map(|c| pool.get(f, c.ty, 0).expect("zero is not NaN")).collect();
+    // The phis: (block, candidate, phi).
+    let mut new_phis: Vec<Vec<(usize, Value)>> = vec![vec![]; f.blocks.len()];
+    for (k, c) in cands.iter().enumerate() {
+        for &d in &phi_blocks[k] {
+            let phi = f.add_inst(Inst::Phi(vec![]), Some(c.ty));
+            new_phis[d.index()].push((k, phi));
         }
     }
 

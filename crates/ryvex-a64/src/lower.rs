@@ -396,6 +396,22 @@ impl Lower<'_> {
         match f.inst(v).clone() {
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
+            // The exception leaves x0, and the selector x1 when it is read.
+            I::LandingPad { .. } => {
+                self.e(Inst::Landing);
+                let d = self.reg(v);
+                self.e(Inst::Mov { wide: true, dst: d, src: Reg::phys(X0) });
+                let selector = f.blocks.iter().flat_map(|b| &b.insts).find(|&&x| *f.inst(x) == I::Result(v, 1));
+                if let Some(&x) = selector {
+                    let d = self.reg(x);
+                    self.e(Inst::Mov { wide: false, dst: d, src: Reg::phys(X1) })
+                }
+            }
+            I::TypeId(sym) => {
+                let at = f.catch_types().iter().position(|t| t.as_deref() == Some(&sym)).expect("counted");
+                let d = self.reg(v);
+                self.e(Inst::MovImm { dst: d, imm: at as u64 + 1 })
+            }
             I::Iconst(x) => {
                 let d = self.reg(v);
                 self.e(Inst::MovImm { dst: d, imm: x })
@@ -809,6 +825,21 @@ impl Lower<'_> {
                 self.e(Inst::B { target })
             }
             Term::Trap => self.e(Inst::Brk),
+            // The call is the last of the block, its results are copied.
+            Term::Invoke(to, landing) => {
+                let block = self.block_index(landing);
+                self.e(Inst::UnwindTo { block });
+                let target = self.block_index(to);
+                self.e(Inst::B { target })
+            }
+            // `_Unwind_Resume` does not return.
+            Term::Resume(v) => {
+                let r = self.reg(v);
+                let x0 = Reg::phys(X0);
+                self.e(Inst::Mov { wide: true, dst: x0, src: r });
+                self.e(Inst::CallSym { sym: "_Unwind_Resume".into(), args: vec![x0], rets: vec![] });
+                self.e(Inst::Brk)
+            }
         }
     }
 }

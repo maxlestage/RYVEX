@@ -363,6 +363,7 @@ impl Lower<'_> {
         match f.inst(v).clone() {
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
+            I::LandingPad { .. } | I::TypeId(_) => unreachable!("refused"),
             I::Iconst(x) => {
                 let d = self.reg(v);
                 self.e(Inst::LoadImm { dst: d, imm: repr(t.expect("typed"), x) as u64 })
@@ -831,6 +832,7 @@ impl Lower<'_> {
                 self.e(Inst::Jump { target })
             }
             Term::Trap => self.e(Inst::Trap),
+            Term::Invoke(..) | Term::Resume(_) => unreachable!("refused"),
         }
     }
 }

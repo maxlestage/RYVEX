@@ -36,6 +36,27 @@
 //!   ret v1
 //! }
 //! ```
+//!
+//! Exceptions are those of the system: a call may unwind when its block ends
+//! with `invoke bN, bL`, which names the block that follows the call and a
+//! landing block. A landing block starts with `landingpad`, whose clauses say
+//! what it stops, and may end with `resume`; the function names the
+//! personality routine that reads those clauses:
+//!
+//! ```text
+//! fn @guard(ptr) personality @__gxx_personality_v0 {
+//! b0:
+//!   v0:ptr = param 0
+//!   call_ind v0()
+//!   invoke b1, b2
+//! b1:
+//!   ret
+//! b2:
+//!   v1:ptr = landingpad cleanup
+//!   call @release()
+//!   resume v1
+//! }
+//! ```
 
 pub mod analysis;
 pub mod builder;
@@ -440,6 +461,16 @@ pub enum Callee {
     Value(Value),
 }
 
+/// What a landing pad stops an exception for: see [`Inst::LandingPad`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Clause {
+    /// An exception of the type this symbol describes (the `type_info` of
+    /// C++); `None` is every exception.
+    Catch(Option<String>),
+    /// An exception of none of these types: an exception specification.
+    Filter(Vec<String>),
+}
+
 /// An instruction. The type of its result, if it has one, is kept beside it in
 /// [`InstData`].
 #[derive(Clone, Debug, PartialEq)]
@@ -491,6 +522,24 @@ pub enum Inst {
     /// Sets the result number `n` (from 1) of the function; each block that
     /// ends with `ret` sets every extra result before it.
     RetExtra(u32, Value),
+    /// The first instruction of a landing block, where an exception thrown
+    /// through a call of the function arrives (see [`Term::Invoke`]). Its
+    /// value, a `ptr`, is the exception; `result v, 1` after it reads the
+    /// selector, an `i32`: which clause stopped the exception. The
+    /// personality of the function ([`Function::personality`]) compares the
+    /// exception with the clauses in order: a `catch` gives the
+    /// [`Inst::TypeId`] of its type, a `filter` a negative number; with
+    /// `cleanup`, the block is entered even when no clause matches, with a
+    /// selector of 0 (and leaves with [`Term::Resume`]). Without clauses the
+    /// block is a cleanup.
+    LandingPad {
+        cleanup: bool,
+        clauses: Vec<Clause>,
+    },
+    /// The selector, an `i32`, that the landing pads of the function give
+    /// for a `catch` of the type this symbol describes: a number above 0,
+    /// one per type (see [`Function::catch_types`]).
+    TypeId(String),
     /// Left by passes in place of a removed instruction.
     Nop,
 }
@@ -499,7 +548,14 @@ impl Inst {
     /// Calls `f` on every value the instruction reads.
     pub fn for_each_arg(&self, mut f: impl FnMut(Value)) {
         match self {
-            Inst::Param(_) | Inst::Iconst(_) | Inst::Fconst(_) | Inst::Slot { .. } | Inst::Addr(_) | Inst::Nop => {}
+            Inst::Param(_)
+            | Inst::Iconst(_)
+            | Inst::Fconst(_)
+            | Inst::Slot { .. }
+            | Inst::Addr(_)
+            | Inst::LandingPad { .. }
+            | Inst::TypeId(_)
+            | Inst::Nop => {}
             Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
                 f(*a);
                 f(*b)
@@ -528,7 +584,14 @@ impl Inst {
     /// Calls `f` on a mutable reference to every value the instruction reads.
     pub fn map_args(&mut self, mut f: impl FnMut(&mut Value)) {
         match self {
-            Inst::Param(_) | Inst::Iconst(_) | Inst::Fconst(_) | Inst::Slot { .. } | Inst::Addr(_) | Inst::Nop => {}
+            Inst::Param(_)
+            | Inst::Iconst(_)
+            | Inst::Fconst(_)
+            | Inst::Slot { .. }
+            | Inst::Addr(_)
+            | Inst::LandingPad { .. }
+            | Inst::TypeId(_)
+            | Inst::Nop => {}
             Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
                 f(a);
                 f(b)
@@ -571,6 +634,7 @@ impl Inst {
                 | Inst::SwiftCall(..)
                 | Inst::Sys(..)
                 | Inst::RetExtra(..)
+                | Inst::LandingPad { .. }
         )
     }
 
@@ -616,14 +680,24 @@ pub enum Term {
     Switch(Value, Vec<(u64, Block)>, Block),
     /// Stops the program: unreachable code, a failed check.
     Trap,
+    /// The call of the block (its last instruction, before the `result`s
+    /// that read it) may unwind: when it returns, the first block is next;
+    /// when an exception goes through it, the second, a landing block
+    /// (one that starts with [`Inst::LandingPad`]), if the exception is one
+    /// its landing pad stops. The value of the call exists on the first edge
+    /// only.
+    Invoke(Block, Block),
+    /// Goes on unwinding with this exception, the value of a landing pad,
+    /// out of the function.
+    Resume(Value),
 }
 
 impl Term {
     pub fn successors(&self) -> Vec<Block> {
         match self {
-            Term::Ret(_) | Term::Trap => vec![],
+            Term::Ret(_) | Term::Trap | Term::Resume(_) => vec![],
             Term::Jump(b) => vec![*b],
-            Term::Br(_, t, e) => vec![*t, *e],
+            Term::Br(_, t, e) | Term::Invoke(t, e) => vec![*t, *e],
             Term::Switch(_, cases, default) => {
                 let mut v: Vec<Block> = cases.iter().map(|c| c.1).collect();
                 v.push(*default);
@@ -634,9 +708,9 @@ impl Term {
 
     pub fn map_successors(&mut self, mut f: impl FnMut(&mut Block)) {
         match self {
-            Term::Ret(_) | Term::Trap => {}
+            Term::Ret(_) | Term::Trap | Term::Resume(_) => {}
             Term::Jump(b) => f(b),
-            Term::Br(_, t, e) => {
+            Term::Br(_, t, e) | Term::Invoke(t, e) => {
                 f(t);
                 f(e)
             }
@@ -650,14 +724,14 @@ impl Term {
     pub fn arg(&self) -> Option<Value> {
         match self {
             Term::Ret(v) => *v,
-            Term::Br(v, ..) | Term::Switch(v, ..) => Some(*v),
-            Term::Jump(_) | Term::Trap => None,
+            Term::Br(v, ..) | Term::Switch(v, ..) | Term::Resume(v) => Some(*v),
+            Term::Jump(_) | Term::Trap | Term::Invoke(..) => None,
         }
     }
 
     pub fn map_arg(&mut self, f: impl FnOnce(&mut Value)) {
         match self {
-            Term::Ret(Some(v)) | Term::Br(v, ..) | Term::Switch(v, ..) => f(v),
+            Term::Ret(Some(v)) | Term::Br(v, ..) | Term::Switch(v, ..) | Term::Resume(v) => f(v),
             _ => {}
         }
     }
@@ -694,6 +768,11 @@ pub struct Function {
     pub sret: bool,
     /// The convention the function is called with.
     pub conv: Conv,
+    /// The routine the unwinder of the system calls for each frame of the
+    /// function an exception goes through, to find what its landing pads
+    /// stop (`__gxx_personality_v0` for C++); a function with landing pads
+    /// has one.
+    pub personality: Option<String>,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -710,6 +789,7 @@ impl Function {
             extra_rets: vec![],
             sret: false,
             conv: Conv::C,
+            personality: None,
             insts: vec![],
             blocks: vec![],
         }
@@ -794,6 +874,59 @@ impl Function {
     pub fn uses_swift(&self) -> bool {
         self.conv == Conv::Swift
             || self.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(self.inst(v), Inst::SwiftCall(..)))
+    }
+
+    /// Whether the function has landing pads or goes on unwinding itself:
+    /// only some targets compile it.
+    pub fn uses_unwind(&self) -> bool {
+        self.blocks.iter().any(|b| {
+            matches!(b.term, Term::Invoke(..) | Term::Resume(_))
+                || b.insts.iter().any(|&v| matches!(self.inst(v), Inst::LandingPad { .. } | Inst::TypeId(_)))
+        })
+    }
+
+    /// The call a block that ends with [`Term::Invoke`] is about: its last
+    /// instruction that is not a `result`, when that is a call.
+    pub fn invoke_call(&self, b: Block) -> Option<Value> {
+        let data = self.block(b);
+        if !matches!(data.term, Term::Invoke(..)) {
+            return None;
+        }
+        let v = *data.insts.iter().rev().find(|&&v| !matches!(self.inst(v), Inst::Result(..)))?;
+        matches!(self.inst(v), Inst::Call(..) | Inst::CallInd(..)).then_some(v)
+    }
+
+    /// Whether a block is a landing block: it starts with a landing pad.
+    pub fn is_landing(&self, b: Block) -> bool {
+        self.block(b).insts.first().is_some_and(|&v| matches!(self.inst(v), Inst::LandingPad { .. }))
+    }
+
+    /// The types the landing pads of the function tell apart, in the order
+    /// they first appear in its blocks, in a clause or in a `typeid` (`None`
+    /// is the `catch` of every exception). The selector of a type, which
+    /// [`Inst::TypeId`] gives, is its position here plus one.
+    pub fn catch_types(&self) -> Vec<Option<String>> {
+        let mut types: Vec<Option<String>> = vec![];
+        let mut add = |t: Option<&String>| {
+            if !types.iter().any(|x| x.as_ref() == t) {
+                types.push(t.cloned());
+            }
+        };
+        for &v in self.blocks.iter().flat_map(|b| &b.insts) {
+            match self.inst(v) {
+                Inst::LandingPad { clauses, .. } => {
+                    for c in clauses {
+                        match c {
+                            Clause::Catch(t) => add(t.as_ref()),
+                            Clause::Filter(list) => list.iter().for_each(|t| add(Some(t))),
+                        }
+                    }
+                }
+                Inst::TypeId(t) => add(Some(t)),
+                _ => {}
+            }
+        }
+        types
     }
 
     /// Number of instructions placed in blocks.

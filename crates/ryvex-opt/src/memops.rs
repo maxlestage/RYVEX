@@ -59,11 +59,13 @@ pub fn run(f: &mut Function) -> bool {
     let mut changed = false;
     // One call at a time, the blocks in place, so that replacing the result of
     // a call reaches every later use, in its own block too.
+    // The call of an `invoke` stays a call: its block ends with it.
     while let Some((b, i, op)) = f
         .blocks
         .iter()
         .enumerate()
         .flat_map(|(b, data)| data.insts.iter().enumerate().map(move |(i, &v)| (b, i, v)))
+        .filter(|&(b, _, v)| f.invoke_call(ryvex_ir::Block(b as u32)) != Some(v))
         .find_map(|(b, i, v)| op(f, v).map(|op| (b, i, op)))
     {
         let v = f.blocks[b].insts[i];

@@ -74,7 +74,9 @@ impl JitBuilder {
         let mut module = module.clone();
         ryvex_codegen::runtime::link_into(&mut module)?;
         ryvex_ir::verify::module(&module).map_err(|e| Error(e.message))?;
-        let obj = ryvex_x64::X64.compile(&module)?;
+        let mut obj = ryvex_x64::X64.compile(&module)?;
+        // No unwinder knows the code: its unwinding tables are not mapped.
+        obj.data.retain(|d| !ryvex_codegen::unwind::is_table(d));
         // External functions are reached through 16-byte stubs in the code:
         // `jmp [rip + 2]` followed by their 8-byte address, so that every
         // call stays within 32 bits of its target.

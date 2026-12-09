@@ -133,6 +133,7 @@ impl Checker<'_> {
             }
         }
         let dom = DomTree::new(&self.cfg);
+        self.unwinding(&pos)?;
         for b in f.block_ids() {
             if !self.cfg.reachable(b) {
                 continue;
@@ -186,6 +187,115 @@ impl Checker<'_> {
                 return self.err(format!("the terminator of {b} uses {x} where it is not defined on every path"));
             }
             self.term_types(b)?;
+        }
+        Ok(())
+    }
+
+    /// The rules of unwinding: an `invoke` ends a block whose last
+    /// instruction is a call and names a landing block; a landing block
+    /// starts with its landing pad (so it has no phi) and is entered by
+    /// unwinding only; the value of a call that may unwind is read only
+    /// where the call has returned.
+    fn unwinding(&self, pos: &[Option<(Block, usize)>]) -> Result<()> {
+        let f = self.f;
+        // The block of the `invoke` each value of such a call belongs to.
+        let mut owner: Vec<Option<Block>> = vec![None; f.insts.len()];
+        let mut any = false;
+        for &b in &self.cfg.rpo {
+            let data = f.block(b);
+            for (i, &v) in data.insts.iter().enumerate() {
+                if !matches!(f.inst(v), Inst::LandingPad { .. }) {
+                    continue;
+                }
+                if i != 0 || b == f.entry() {
+                    return self
+                        .err(format!("{v}: a landing pad that is not the first instruction of a landing block"));
+                }
+                if f.personality.is_none() {
+                    return self.err(format!("{v}: a landing pad in a function without a personality"));
+                }
+                for &p in &self.cfg.preds[b.index()] {
+                    if self.cfg.reachable(p) && !matches!(f.block(p).term, Term::Invoke(_, l) if l == b) {
+                        return self.err(format!("{p} goes to the landing block {b} without unwinding"));
+                    }
+                }
+            }
+            let Term::Invoke(next, landing) = data.term else { continue };
+            let Some(call) = f.invoke_call(b) else {
+                return self.err(format!("{b} ends with invoke, but its last instruction is not a call"));
+            };
+            if next == landing || !f.is_landing(landing) {
+                return self.err(format!("{b} unwinds to {landing}, which is not a landing block"));
+            }
+            let at = pos[call.index()].expect("placed").1;
+            for &v in &data.insts[at..] {
+                owner[v.index()] = Some(b);
+                any = true;
+            }
+        }
+        if !any {
+            return Ok(());
+        }
+        // Who reads those values: (the block of the invoke, the block where
+        // the value is read, the reader).
+        let mut readers: Vec<(Block, Block, Value)> = vec![];
+        for &u in &self.cfg.rpo {
+            for &x in &f.block(u).insts {
+                match f.inst(x) {
+                    // A phi reads at the end of the predecessor; from the
+                    // block of the invoke, on the edge of the return only.
+                    Inst::Phi(incoming) => {
+                        for &(p, y) in incoming {
+                            if let Some(b) = owner[y.index()]
+                                && self.cfg.reachable(p)
+                            {
+                                let Term::Invoke(next, landing) = f.block(b).term else { unreachable!() };
+                                if p != b {
+                                    readers.push((b, p, x));
+                                } else if u != next {
+                                    readers.push((b, landing, x));
+                                }
+                            }
+                        }
+                    }
+                    Inst::Result(c, _) if owner[c.index()] == Some(u) => {}
+                    inst => inst.for_each_arg(|y| {
+                        if let Some(b) = owner[y.index()] {
+                            readers.push((b, u, x))
+                        }
+                    }),
+                }
+            }
+            if let Some(y) = f.block(u).term.arg()
+                && let Some(b) = owner[y.index()]
+            {
+                readers.push((b, u, y));
+            }
+        }
+        readers.sort();
+        // Where the entry reaches without the edge of the return, the call
+        // has not returned.
+        let mut i = 0;
+        while i < readers.len() {
+            let b = readers[i].0;
+            let Term::Invoke(next, _) = f.block(b).term else { unreachable!() };
+            let mut seen = vec![false; f.blocks.len()];
+            let mut work = vec![f.entry()];
+            seen[f.entry().index()] = true;
+            while let Some(x) = work.pop() {
+                for &s in &self.cfg.succs[x.index()] {
+                    if (x, s) != (b, next) && !std::mem::replace(&mut seen[s.index()], true) {
+                        work.push(s);
+                    }
+                }
+            }
+            while i < readers.len() && readers[i].0 == b {
+                let (_, u, x) = readers[i];
+                if seen[u.index()] {
+                    return self.err(format!("{x} reads a value of the call of {b} where the call may have unwound"));
+                }
+                i += 1;
+            }
         }
         Ok(())
     }
@@ -312,6 +422,13 @@ impl Checker<'_> {
                 )
             }
             Inst::Copy(a) => want(Some(self.ty(*a)?) == ty, "copy of another type"),
+            Inst::Result(c, 1) if matches!(f.inst(*c), Inst::LandingPad { .. }) => {
+                let pos = positions(f);
+                want(
+                    ty == Some(Type::I32) && pos[c.index()].is_some_and(|(b, i)| pos[v.index()] == Some((b, i + 1))),
+                    "the selector of a landing pad is an i32, read right after it",
+                )
+            }
             Inst::Result(c, n) => {
                 self.ty(v)?;
                 want(*n >= 1 && f.inst(*c).is_call(), "result of what is not a call")?;
@@ -333,6 +450,11 @@ impl Checker<'_> {
                     "retx does not match the extra results of the function",
                 )
             }
+            Inst::LandingPad { cleanup, clauses } => {
+                want(ty == Some(Type::Ptr), "a landing pad gives a ptr, the exception")?;
+                want(*cleanup || !clauses.is_empty(), "a landing pad that stops nothing")
+            }
+            Inst::TypeId(_) => want(ty == Some(Type::I32), "typeid gives an i32"),
             Inst::Nop => want(ty.is_none(), "nop has no value"),
         }
     }
@@ -366,7 +488,12 @@ impl Checker<'_> {
                     return self.err(format!("{b} branches on a {t}"));
                 }
             }
-            Term::Jump(_) | Term::Trap => {}
+            Term::Resume(x) => {
+                if self.ty(*x)? != Type::Ptr {
+                    return self.err(format!("{b} resumes with a value that is not a ptr"));
+                }
+            }
+            Term::Jump(_) | Term::Trap | Term::Invoke(..) => {}
         }
         Ok(())
     }

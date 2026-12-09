@@ -167,6 +167,7 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
             f.name
         )));
     }
+    ryvex_codegen::unwind::refuse(f, "MIPS64")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, known);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

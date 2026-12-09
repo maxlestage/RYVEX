@@ -20,6 +20,9 @@ pub fn compile(module: &Module) -> Result<Object> {
             f.name
         )));
     }
+    for f in &module.functions {
+        ryvex_codegen::unwind::refuse(f, "macOS")?;
+    }
     let module = ryvex_codegen::darwin::prepare(module)?;
     let defined = defined_symbols(&module);
     let functions = module

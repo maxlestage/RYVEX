@@ -6,6 +6,7 @@
 //! allocator: pseudo-instructions and far addresses use them as temporaries.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 pub const ZERO: u8 = 0;
@@ -397,6 +398,14 @@ pub enum Inst {
     },
     /// `unimp`: an illegal instruction.
     Trap,
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in a0 and the selector in a1.
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     /// Division with the checks of the IR: a zero divisor traps, and so does
     /// `min / -1` when `min` is given.
     Div {
@@ -516,7 +525,11 @@ impl MachInst for Inst {
                 f(b, Use)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::Jump { .. } | Inst::Trap => {}
+            Inst::Jump { .. } | Inst::Trap | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(A0), Def);
+                f(&mut Reg::phys(A1), Def)
+            }
             Inst::FSelect { dst, cond, a, b } => {
                 f(cond, Use);
                 f(a, Use);
@@ -662,11 +675,28 @@ pub struct Asm {
     /// The form of each jump between blocks, in the order they are written.
     forms: Vec<u8>,
     site: usize,
+    /// What the unwinder needs: the calls (those that may unwind with the
+    /// index of their landing block in place of a landing pad) and the
+    /// rules, in DWARF numbers (those of the registers here).
+    pub unwind: Unwind,
 }
 
 impl Asm {
     pub fn new(blocks: usize, forms: Vec<u8>) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], forms, site: 0 }
+        Asm {
+            code: vec![],
+            relocs: vec![],
+            block_at: vec![0; blocks],
+            fixups: vec![],
+            forms,
+            site: 0,
+            unwind: Unwind::default(),
+        }
+    }
+
+    /// A rule of the unwinder that holds from the next instruction.
+    pub fn rule(&mut self, rule: Cfi) {
+        self.unwind.cfi.push((self.code.len() as u32, rule))
     }
 
     pub fn word(&mut self, w: u32) {
@@ -902,8 +932,17 @@ impl Asm {
                 self.relocs.push(CodeReloc { offset: at, kind: RelocKind::RvCall, symbol: sym.clone(), addend: 0 });
                 self.word(enc_u(0x17, RA, 0));
                 self.word(enc_i(0x67, RA, 0, RA, 0));
+                self.unwind.calls.push(CallSite { start: at, end: at + 8, pad: None });
             }
-            Inst::CallReg { target, .. } => self.word(enc_i(0x67, RA, 0, r(target), 0)),
+            Inst::CallReg { target, .. } => {
+                let at = self.code.len() as u32;
+                self.word(enc_i(0x67, RA, 0, r(target), 0));
+                self.unwind.calls.push(CallSite { start: at, end: at + 4, pad: None });
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
+            }
             Inst::Ecall { .. } => self.word(ECALL),
             Inst::Jump { target } => {
                 if next_block != Some(*target) {
@@ -916,11 +955,22 @@ impl Asm {
                     let w = if s >= F0 { Width::D } else { Width::X };
                     self.load_w(w, s, S0, Frame::saved_offset(i));
                 }
+                // The rules of the unwinder follow each step; the code
+                // after `ret` has the rules of before.
+                self.rule(Cfi::Remember);
+                for &s in &frame.saved {
+                    self.rule(Cfi::Restored(s));
+                }
                 self.load_w(Width::X, RA, S0, -8);
+                self.rule(Cfi::Restored(RA));
                 self.mv(AT, S0);
+                self.rule(Cfi::DefCfaRegister(AT));
                 self.load_w(Width::X, S0, AT, -16);
+                self.rule(Cfi::Restored(S0));
                 self.mv(SP, AT);
+                self.rule(Cfi::DefCfa(SP, 0));
                 self.word(enc_i(0x67, ZERO, 0, RA, 0));
+                self.rule(Cfi::Restore);
             }
             Inst::Trap => self.word(UNIMP),
             Inst::Div { op, word, dst, a, b, min } => {

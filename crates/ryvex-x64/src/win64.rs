@@ -198,6 +198,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
             f.name
         )));
     }
+    ryvex_codegen::unwind::refuse(f, "Windows")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

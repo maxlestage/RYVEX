@@ -1,0 +1,415 @@
+//! The passes on functions with calls that may unwind: the result is well
+//! formed (the verifier knows what a landing block may read), the calls keep
+//! their landing blocks, and what runs without an exception runs the same.
+
+use ryvex_ir::*;
+use ryvex_opt::*;
+
+const FUEL: u64 = 1_000_000;
+
+fn parsed(text: &str) -> Module {
+    let m = parse::module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    verify::module(&m).unwrap_or_else(|e| panic!("the test is broken: {e}\n{m}"));
+    m
+}
+
+/// Checks that `after` is well formed and runs `main` as `before` does.
+fn check_same(before: &Module, after: &Module) {
+    verify::module(after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
+    if before.function("main").is_some() {
+        let a = interp::run(before, "main", &[], FUEL).expect("the original runs");
+        let b = interp::run(after, "main", &[], FUEL).unwrap_or_else(|e| panic!("{e}\n{after}"));
+        assert_eq!((a.code, a.stdout), (b.code, b.stdout), "different behavior\n{after}");
+    }
+}
+
+fn apply(text: &str, pass: fn(&mut Function) -> bool) -> Module {
+    let before = parsed(text);
+    let mut after = before.clone();
+    for f in &mut after.functions {
+        pass(f);
+    }
+    check_same(&before, &after);
+    after
+}
+
+fn count(f: &Function, pred: impl Fn(&Inst) -> bool) -> usize {
+    f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| pred(f.inst(v))).count()
+}
+
+fn invokes(f: &Function) -> usize {
+    f.blocks.iter().filter(|b| matches!(b.term, Term::Invoke(..))).count()
+}
+
+/// A function with every construct: two calls that may unwind, one with a
+/// result, a landing block that compares the selector, a cleanup that
+/// resumes, slots written before the calls and read in the landing blocks.
+const GUARDED: &str = "fn @twice(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = add v0, v0
+  ret v1
+}
+export fn @guarded(i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 8, 8
+  v2:ptr = slot 8, 8
+  v3:i64 = iconst 5
+  store v3, v1
+  store v0, v2
+  v4:i64 = call @twice(v0)
+  invoke b1, b2
+b1:
+  v5:i64 = add v4, v3
+  store v5, v1
+  v6:i64 = call @twice(v5)
+  invoke b3, b4
+b2:
+  v7:ptr = landingpad catch @_ZTIi, catch null
+  v8:i32 = result v7, 1
+  v9:i32 = typeid @_ZTIi
+  v10:i8 = icmp eq v8, v9
+  v11:i64 = load v1
+  br v10, b5, b6
+b3:
+  v12:i64 = load v1
+  v13:i64 = add v6, v12
+  ret v13
+b4:
+  v14:ptr = landingpad cleanup
+  v15:i64 = load v1
+  v16:i64 = load v2
+  v17:i64 = add v15, v16
+  call @note(v17)
+  resume v14
+b5:
+  ret v11
+b6:
+  v18:i64 = load v2
+  ret v18
+}
+fn @note(i64) {
+b0:
+  ret
+}
+export fn @main() -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = iconst 3
+  v1:i64 = call @guarded(v0)
+  ret v1
+}";
+
+/// The landing blocks of @guarded, as the passes must leave them.
+fn check_guarded(m: &Module) {
+    let f = m.function("guarded").unwrap();
+    assert_eq!(f.personality.as_deref(), Some("__gxx_personality_v0"));
+    let pads: Vec<&Inst> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .map(|&v| f.inst(v))
+        .filter(|i| matches!(i, Inst::LandingPad { .. }))
+        .collect();
+    let catch =
+        Inst::LandingPad { cleanup: false, clauses: vec![Clause::Catch(Some("_ZTIi".into())), Clause::Catch(None)] };
+    assert!(pads.contains(&&catch), "{f}");
+    assert!(pads.contains(&&Inst::LandingPad { cleanup: true, clauses: vec![] }), "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::TypeId(_))), 1, "{f}");
+    assert_eq!(f.blocks.iter().filter(|b| matches!(b.term, Term::Resume(_))).count(), 1, "{f}");
+    assert_eq!(invokes(f), 2, "{f}");
+    for (i, b) in f.blocks.iter().enumerate() {
+        if let Term::Invoke(_, landing) = b.term {
+            assert!(f.invoke_call(Block(i as u32)).is_some(), "{f}");
+            assert!(f.is_landing(landing), "{f}");
+        }
+    }
+}
+
+#[test]
+fn every_pass_keeps_the_landing_blocks() {
+    let passes: [ryvex_opt::Pass; 12] = [
+        ("simplify_cfg", simplify_cfg::run),
+        ("fold", fold::run),
+        ("sccp", sccp::run),
+        ("dce", dce::run),
+        ("mem2reg", mem2reg::run),
+        ("sroa", sroa::run),
+        ("gvn", gvn::run),
+        ("gvn for big-endian targets", gvn::run_big),
+        ("licm", licm::run),
+        ("unroll", unroll::run),
+        ("memops", memops::run),
+        ("compact", compact::run),
+    ];
+    for (name, pass) in passes {
+        eprintln!("{name}");
+        let m = apply(GUARDED, pass);
+        check_guarded(&m);
+        // Twice, and after every other pass.
+        let mut again = m.clone();
+        for (_, other) in passes {
+            for f in &mut again.functions {
+                other(f);
+                pass(f);
+            }
+            verify::module(&again).unwrap_or_else(|e| panic!("{name}: {e}\n{again}"));
+        }
+        check_same(&m, &again);
+        check_guarded(&again);
+    }
+}
+
+#[test]
+fn the_optimizer_keeps_the_landing_blocks() {
+    let before = parsed(GUARDED);
+    for level in [Level::O1, Level::O2] {
+        let mut after = before.clone();
+        optimize(&mut after, level);
+        check_same(&before, &after);
+        check_guarded(&after);
+        assert_eq!(interp::run(&after, "main", &[], FUEL).unwrap().code, (3 * 2 + 5) * 2 + (3 * 2 + 5));
+    }
+}
+
+/// A slot read in a landing block that two calls unwind to, with another
+/// value before each: the value would need a phi there, and an unwinding
+/// edge copies nothing. The slot stays; the one written once does not.
+#[test]
+fn mem2reg_leaves_a_slot_that_needs_a_phi_in_a_landing_block() {
+    let m = apply(
+        "export fn @main() -> i64 personality @p {
+b0:
+  v0:ptr = slot 8, 8
+  v1:ptr = slot 8, 8
+  v2:i64 = iconst 1
+  v3:i64 = iconst 2
+  store v2, v0
+  store v3, v1
+  call @first()
+  invoke b1, b3
+b1:
+  store v3, v0
+  call @first()
+  invoke b2, b3
+b2:
+  v6:i64 = load v0
+  v7:i64 = load v1
+  v8:i64 = add v6, v7
+  ret v8
+b3:
+  v9:ptr = landingpad catch null
+  v10:i64 = load v0
+  v11:i64 = load v1
+  v12:i64 = add v10, v11
+  ret v12
+}
+fn @first() {
+b0:
+  ret
+}",
+        mem2reg::run,
+    );
+    let f = m.function("main").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { .. })), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Phi(_))), 0, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Load(..))), 2, "{f}");
+    let landing =
+        f.blocks.iter().position(|b| b.insts.first().is_some_and(|&v| matches!(f.inst(v), Inst::LandingPad { .. })));
+    assert!(matches!(f.inst(f.blocks[landing.unwrap()].insts[0]), Inst::LandingPad { .. }));
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 4);
+}
+
+const CALLEES: &str = "fn @small(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1
+  v2:i64 = add v0, v1
+  ret v2
+}
+fn @catcher(i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = call @small(v0)
+  invoke b1, b2
+b1:
+  ret v1
+b2:
+  v2:ptr = landingpad catch null
+  v3:i64 = iconst 0
+  ret v3
+}
+";
+
+/// The call of an invoke is not inlined; a function with landing pads is,
+/// at a plain call, and gives its caller its personality.
+#[test]
+fn inline_and_calls_that_may_unwind() {
+    let text = format!(
+        "{CALLEES}export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 40
+  v1:i64 = call @catcher(v0)
+  v2:i64 = call @small(v1)
+  ret v2
+}}"
+    );
+    let before = parsed(&text);
+    let mut after = before.clone();
+    inline::run(&mut after);
+    check_same(&before, &after);
+    let f = after.function("main").unwrap();
+    // @catcher came with its invoke of @small, which stays a call; the
+    // plain call of @small is gone.
+    assert_eq!(f.personality.as_deref(), Some("__gxx_personality_v0"), "{f}");
+    assert_eq!(invokes(f), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(n, ..) if n == "small")), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(n, ..) if n == "catcher")), 0, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::LandingPad { .. })), 1, "{f}");
+    let g = after.function("catcher").unwrap();
+    assert_eq!((invokes(g), count(g, |i| matches!(i, Inst::Call(..)))), (1, 1), "{g}");
+    assert_eq!(interp::run(&after, "main", &[], FUEL).unwrap().code, 42);
+}
+
+/// A caller with another personality could not read the clauses of the
+/// callee: the call stays.
+#[test]
+fn inline_keeps_the_personalities_apart() {
+    let text = format!(
+        "{CALLEES}export fn @main() -> i64 personality @rust_eh_personality {{
+b0:
+  v0:i64 = iconst 41
+  v1:i64 = call @catcher(v0)
+  invoke b1, b2
+b1:
+  v2:i64 = call @catcher(v1)
+  ret v1
+b2:
+  v3:ptr = landingpad cleanup
+  resume v3
+}}"
+    );
+    let before = parsed(&text);
+    let mut after = before.clone();
+    inline::run(&mut after);
+    check_same(&before, &after);
+    let f = after.function("main").unwrap();
+    assert_eq!(f.personality.as_deref(), Some("rust_eh_personality"));
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(n, ..) if n == "catcher")), 2, "{f}");
+}
+
+/// A branch the passes fold away takes its call and the landing block of
+/// the call with it; the forwarding block after another call is skipped,
+/// and the phi that reads the result of the call stays right.
+#[test]
+fn simplify_cfg_on_the_edges_of_an_invoke() {
+    let m = apply(
+        "export fn @main() -> i64 personality @p {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 9
+  br v0, b1, b2
+b1:
+  call @never()
+  invoke b2, b5
+b2:
+  v2:i64 = call @nine(v1)
+  invoke b3, b6
+b3:
+  jump b4
+b4:
+  v3:i64 = phi [b3: v2]
+  ret v3
+b5:
+  v4:ptr = landingpad cleanup
+  resume v4
+b6:
+  v5:ptr = landingpad catch null
+  ret v1
+}
+fn @never() {
+b0:
+  ret
+}
+fn @nine(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  ret v0
+}",
+        simplify_cfg::run,
+    );
+    let f = m.function("main").unwrap();
+    assert_eq!(invokes(f), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::LandingPad { .. })), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(n, ..) if n == "never")), 0, "{f}");
+    assert_eq!(f.blocks.iter().filter(|b| matches!(b.term, Term::Resume(_))).count(), 0, "{f}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 9);
+}
+
+/// A loop whose calls may unwind: to a landing block outside, and to one
+/// that goes on with the loop.
+#[test]
+fn loops_with_calls_that_may_unwind() {
+    let text = "export fn @main() -> i64 personality @p {
+b0:
+  v0:i64 = iconst 0
+  v1:i64 = iconst 1
+  v2:i64 = iconst 4
+  v3:ptr = slot 8, 8
+  store v0, v3
+  jump b1
+b1:
+  v4:i64 = phi [b0: v0], [b3: v8], [b5: v12]
+  v5:i64 = mul v2, v2
+  v6:i64 = call @step(v4)
+  invoke b2, b4
+b2:
+  v7:i64 = add v6, v5
+  store v7, v3
+  call @check(v7)
+  invoke b3, b5
+b3:
+  v8:i64 = add v4, v1
+  v9:i8 = icmp slt v8, v2
+  br v9, b1, b6
+b4:
+  v10:ptr = landingpad cleanup
+  resume v10
+b5:
+  v11:ptr = landingpad catch null
+  v12:i64 = add v4, v2
+  v13:i8 = icmp slt v12, v5
+  br v13, b1, b6
+b6:
+  v14:i64 = load v3
+  ret v14
+}
+fn @step(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = mul v0, v0
+  ret v1
+}
+fn @check(i64) {
+b0:
+  ret
+}";
+    let before = parsed(text);
+    for pass in [licm::run, unroll::run, gvn::run, sccp::run, mem2reg::run, simplify_cfg::run] {
+        let mut after = before.clone();
+        for f in &mut after.functions {
+            pass(f);
+        }
+        check_same(&before, &after);
+        assert_eq!(invokes(after.function("main").unwrap()), 2);
+    }
+    for level in [Level::O1, Level::O2] {
+        let mut after = before.clone();
+        optimize(&mut after, level);
+        check_same(&before, &after);
+        let f = after.function("main").unwrap();
+        assert_eq!(invokes(f), 2, "{f}");
+        assert_eq!(count(f, |i| matches!(i, Inst::LandingPad { .. })), 2, "{f}");
+        assert_eq!(interp::run(&after, "main", &[], FUEL).unwrap().code, 9 + 16);
+    }
+}

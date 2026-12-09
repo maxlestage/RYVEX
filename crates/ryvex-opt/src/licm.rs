@@ -23,6 +23,11 @@ pub fn run(f: &mut Function) -> bool {
             return changed;
         };
         done.push(l.header);
+        // A landing block is entered by unwinding only: it cannot be given
+        // a preheader.
+        if f.is_landing(l.header) {
+            continue;
+        }
         changed |= hoist(f, &cfg, l);
     }
 }

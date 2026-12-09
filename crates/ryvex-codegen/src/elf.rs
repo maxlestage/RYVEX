@@ -530,9 +530,11 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(0)];
         index.insert(String::from_utf8_lossy(name).into_owned(), i + 1);
     }
-    let rela = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64| -> Result<()> {
+    // `exact`: the address of the function itself, never of a stub of the
+    // linker: what the unwinding tables hold.
+    let rela_as = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64, exact: bool| {
         let sym = *index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
-        let ty = reloc_type(arch, kind, is_function(symbol))?;
+        let ty = reloc_type(arch, kind, is_function(symbol) && !exact)?;
         relocs.extend_from_slice(&enc.u64(offset));
         if arch == Arch::Mips64el {
             // The 64-bit MIPS record: the symbol on 32 bits, then a special
@@ -545,7 +547,10 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             relocs.extend_from_slice(&enc.u64(((sym as u64) << 32) | ty as u64));
         }
         relocs.extend_from_slice(&enc.u64(addend as u64));
-        Ok(())
+        Ok::<(), Error>(())
+    };
+    let rela = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64| {
+        rela_as(relocs, offset, kind, symbol, addend, false)
     };
     let mut rela_text = vec![];
     for (i, f) in obj.functions.iter().enumerate() {
@@ -571,11 +576,14 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
                 3 => &mut rela_data,
                 _ => &mut rela_ro,
             };
-            rela(sec, data_at[i] + r.offset as u64, data_reloc_kind(r.form), &r.symbol, r.addend)?;
+            let exact = crate::unwind::is_table(d);
+            rela_as(sec, data_at[i] + r.offset as u64, data_reloc_kind(r.form), &r.symbol, r.addend, exact)?;
         }
     }
     let code_align = obj.functions.iter().map(|f| f.align).max().unwrap_or(1).max(1) as u64;
-    let data_align = obj.data.iter().map(|d| data_align_of(arch, d)).max().unwrap_or(1);
+    // The unwinding tables have sections of their own.
+    let tables = crate::unwind::is_table;
+    let data_align = obj.data.iter().filter(|d| !tables(d)).map(|d| data_align_of(arch, d)).max().unwrap_or(1);
     let mut sections = vec![
         Section::new(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, text, code_align),
         Section::new(".rodata", SHT_PROGBITS, SHF_ALLOC, rodata, data_align),
@@ -773,7 +781,20 @@ fn data_align_of(arch: Arch, d: &Data) -> u64 {
 }
 
 /// Links objects into a static executable that starts at `entry`.
+///
+/// The executable has no unwinder, so the unwinding tables of the objects
+/// ([`crate::unwind`]) are left out.
 pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
+    let kept: Vec<Object> = objs
+        .iter()
+        .map(|o| Object {
+            arch: o.arch,
+            os: o.os,
+            functions: o.functions.clone(),
+            data: o.data.iter().filter(|d| !crate::unwind::is_table(d)).cloned().collect(),
+        })
+        .collect();
+    let objs = &kept[..];
     let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
     if objs.iter().any(|o| o.arch != arch) {
         return Err(Error("objects of different architectures".into()));

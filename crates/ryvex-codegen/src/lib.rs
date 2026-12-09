@@ -12,6 +12,7 @@ pub mod pe;
 pub mod prepare;
 pub mod regalloc;
 pub mod runtime;
+pub mod unwind;
 pub mod windows;
 
 use ryvex_ir::{ByteOrder, Data, Linkage};

@@ -114,6 +114,9 @@ impl fmt::Display for Function {
             }
             (None, _) => {}
         }
+        if let Some(p) = &self.personality {
+            write!(f, " personality {}", sym(p))?;
+        }
         writeln!(f, " {{")?;
         for b in self.block_ids() {
             writeln!(f, "{b}:")?;
@@ -186,6 +189,20 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Copy(a) => format!("copy {a}"),
         Inst::Result(c, n) => format!("result {c}, {n}"),
         Inst::RetExtra(n, v) => format!("retx {n}, {v}"),
+        Inst::LandingPad { cleanup, clauses } => {
+            let mut parts: Vec<String> = cleanup.then(|| "cleanup".to_string()).into_iter().collect();
+            for c in clauses {
+                parts.push(match c {
+                    Clause::Catch(Some(t)) => format!("catch {}", sym(t)),
+                    Clause::Catch(None) => "catch null".into(),
+                    Clause::Filter(types) => {
+                        format!("filter [{}]", types.iter().map(|t| sym(t)).collect::<Vec<_>>().join(", "))
+                    }
+                });
+            }
+            format!("landingpad {}", parts.join(", ")).trim_end().to_string()
+        }
+        Inst::TypeId(t) => format!("typeid {}", sym(t)),
         Inst::Nop => "nop".into(),
     }
 }
@@ -201,5 +218,7 @@ pub fn term_text(t: &Term) -> String {
             format!("switch {v}, [{}], {default}", parts.join(", "))
         }
         Term::Trap => "trap".into(),
+        Term::Invoke(next, landing) => format!("invoke {next}, {landing}"),
+        Term::Resume(v) => format!("resume {v}"),
     }
 }

@@ -10,6 +10,7 @@ pub mod win64;
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Os, Result};
 use ryvex_ir::{Function, Linkage, Module};
 use std::collections::HashSet;
@@ -69,6 +70,23 @@ fn compile_function_with(
     defined: &dyn Fn(&str) -> bool,
     rewrite: &dyn Fn(&mut lower::Lowered),
 ) -> Result<CompiledFunction> {
+    Ok(compile_function_unwind(f, defined, rewrite)?.0)
+}
+
+/// As [`compile_function_with`]; also gives what the unwinder of Linux
+/// needs to know of the function: the rules that find the frame of its
+/// caller at each instruction of the prologue and of the epilogues, its
+/// calls and its landing blocks.
+///
+/// The frame address (CFA) is rsp + 8 on entry, rsp + 16 after `push rbp`,
+/// then rbp + 16 until `leave`: the body may move rsp as it likes. rbp is
+/// saved at CFA - 16, the other registers below it, from the instruction
+/// after the one that writes each.
+fn compile_function_unwind(
+    f: &Function,
+    defined: &dyn Fn(&str) -> bool,
+    rewrite: &dyn Fn(&mut lower::Lowered),
+) -> Result<(CompiledFunction, Unwind)> {
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, defined);
     rewrite(&mut lowered);
@@ -95,8 +113,11 @@ fn compile_function_with(
     let frame = Frame { slot_offsets, spill_base, saved, size };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
+    asm.unwind = Unwind::of(&prepared.func);
     // Prologue: push rbp; mov rbp, rsp; sub rsp, size; save registers.
     asm.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
+    let rbp = dwarf(RBP);
+    asm.unwind.cfi.extend([(1, Cfi::DefCfaOffset(16)), (1, Cfi::Saved(rbp, 16)), (4, Cfi::DefCfaRegister(rbp))]);
     if frame.size > 0 {
         asm.emit(
             &Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: regalloc::Reg::phys(RSP), imm: frame.size as i32 },
@@ -115,6 +136,7 @@ fn compile_function_with(
             &frame,
             None,
         );
+        asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), 16 + 8 * (i as u32 + 1))));
     }
     for (bi, block) in lowered.code.blocks.iter().enumerate() {
         asm.block_at[bi] = asm.code.len();
@@ -124,7 +146,23 @@ fn compile_function_with(
         }
     }
     asm.finish();
-    Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 })
+    // The landing blocks, now that they have their place.
+    let mut unwind = std::mem::take(&mut asm.unwind);
+    unwind.finish(asm.code.len());
+    for (bi, &b) in prepared.order.iter().enumerate() {
+        let func = &prepared.func;
+        let Some(ryvex_ir::Inst::LandingPad { cleanup, clauses }) = func.block(b).insts.first().map(|&v| func.inst(v))
+        else {
+            continue;
+        };
+        for c in unwind.calls.iter_mut().filter(|c| c.pad == Some(bi)) {
+            c.pad = Some(unwind.pads.len());
+        }
+        unwind.pads.push(Pad { at: asm.block_at[bi] as u32, cleanup: *cleanup, clauses: clauses.clone() });
+    }
+    let compiled =
+        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    Ok((compiled, unwind))
 }
 
 /// The symbols a module defines, functions and data.
@@ -137,14 +175,20 @@ impl Backend for X64 {
         Arch::X86_64
     }
 
+    /// The object has, after the data of the module, the unwinding tables
+    /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
         let defined = defined_symbols(module);
-        let functions = module
+        let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| compile_function_in(f, &|name| defined.contains(name)))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+            .map(|f| compile_function_unwind(f, &|name| defined.contains(name), &|_| {}))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let mut data = module.data.clone();
+        data.extend(ryvex_codegen::unwind::tables(Arch::X86_64, &functions, &unwind)?);
+        Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 
     fn compile_for(&self, module: &Module, os: Os) -> Result<Object> {
@@ -196,4 +240,127 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut obj = X64.compile(&module)?;
     obj.functions.insert(0, start(returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryvex_codegen::unwind::CallSite;
+
+    const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:i64 = add v4, v2
+  ret v5
+b2:
+  v6:ptr = landingpad cleanup, catch null
+  v7:i64 = call @second(v1, v2)
+  v8:i8 = icmp eq v7, v1
+  br v8, b3, b4
+b3:
+  ret v2
+b4:
+  resume v6
+}";
+
+    /// What the unwinder is told of a function, checked against its code:
+    /// each rule holds from the instruction after the one it describes, each
+    /// call has its bytes, the call that may unwind has its landing block.
+    #[test]
+    fn the_rules_follow_the_code() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile_function_unwind(&f, &|_| false, &|_| {}).unwrap();
+        let code = &compiled.code;
+        // push rbp; mov rbp, rsp.
+        assert_eq!(code[..4], [0x55, 0x48, 0x89, 0xe5]);
+        assert_eq!(u.cfi[..3], [(1, Cfi::DefCfaOffset(16)), (1, Cfi::Saved(6, 16)), (4, Cfi::DefCfaRegister(6))]);
+        // v1 and v2 live across the calls: in registers the callee keeps
+        // (rbx, r12 to r15), each saved by `mov [rbp - 8 n], reg` (REX.W 89
+        // /r disp8) just before its rule.
+        let saved: Vec<(u32, u8, u32)> = u.cfi[3..]
+            .iter()
+            .map_while(|&(at, c)| match c {
+                Cfi::Saved(r, below) => Some((at, r, below)),
+                _ => None,
+            })
+            .collect();
+        assert!(saved.len() >= 2, "{:?}", u.cfi);
+        for (n, &(at, r, below)) in saved.iter().enumerate() {
+            assert!([3, 12, 13, 14, 15].contains(&r), "{r}");
+            assert_eq!(below, 24 + 8 * n as u32);
+            let at = at as usize;
+            assert_eq!((code[at - 3], code[at - 1]), (0x89, (-8 * (n as i32 + 1)) as u8), "{:x?}", &code[..at]);
+        }
+        // The two epilogues: after `leave`, the frame address is rsp + 8
+        // and every register is back; the rules of before come back after
+        // `ret`, unless the function ends there.
+        let mut rest = &u.cfi[3 + saved.len()..];
+        let mut epilogues = 0;
+        while !rest.is_empty() {
+            let at = rest.iter().find(|c| c.1 != Cfi::Remember).unwrap().0;
+            assert_eq!((code[at as usize - 1], code[at as usize]), (0xc9, 0xc3), "leave; ret");
+            let last = at as usize + 1 == code.len();
+            let mut want = if last { vec![] } else { vec![(at, Cfi::Remember)] };
+            want.push((at, Cfi::DefCfa(7, 8)));
+            want.extend(saved.iter().map(|s| (at, Cfi::Restored(s.1))));
+            want.push((at, Cfi::Restored(6)));
+            if !last {
+                want.push((at + 1, Cfi::Restore));
+            }
+            assert_eq!(rest[..want.len()], want);
+            rest = &rest[want.len()..];
+            epilogues += 1;
+        }
+        assert_eq!(epilogues, 2);
+        // The calls, in the order of the code: @first, which unwinds to the
+        // landing block, then @second and _Unwind_Resume, which unwind out.
+        assert_eq!(u.calls.len(), 3);
+        for c in &u.calls {
+            assert_eq!((code[c.start as usize], c.end), (0xe8, c.start + 5));
+        }
+        let symbols: Vec<&str> = compiled.relocs.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(symbols, ["first", "second", "_Unwind_Resume"]);
+        assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+        assert_eq!(u.pads.len(), 1);
+        let pad = &u.pads[0];
+        assert!(pad.cleanup && pad.clauses == [ryvex_ir::Clause::Catch(None)]);
+        // The landing block starts between the two calls it separates.
+        assert!(pad.at >= u.calls[0].end && pad.at < u.calls[1].start, "{pad:?}");
+        assert_eq!(u.calls[0], CallSite { start: u.calls[0].start, end: u.calls[0].start + 5, pad: Some(0) });
+        assert_eq!(u.personality.as_deref(), Some("__gxx_personality_v0"));
+        assert_eq!(u.types, [None]);
+    }
+
+    /// Every function of an object for Linux has its entry in `.eh_frame`;
+    /// only those with landing blocks have a table of them.
+    #[test]
+    fn the_tables_of_an_object() {
+        let mut m = ryvex_ir::parse::module("fn @plain() {\nb0:\n  ret\n}").unwrap();
+        m.functions.push(ryvex_ir::parse::function(GUARDED).unwrap());
+        let obj = X64.compile(&m).unwrap();
+        let names: Vec<(&str, Option<&str>)> =
+            obj.data.iter().map(|d| (d.name.as_str(), d.section.as_deref())).collect();
+        assert_eq!(
+            names,
+            [
+                ("__ryvex_eh_frame", Some(".eh_frame")),
+                ("GCC_except_table1", Some(".gcc_except_table")),
+                ("DW.ref.__gxx_personality_v0", None)
+            ]
+        );
+        let frames = &obj.data[0];
+        let targets: Vec<&str> = frames.relocs.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(targets, ["plain", "DW.ref.__gxx_personality_v0", "guarded", "GCC_except_table1"]);
+        // Nothing of this for the other systems.
+        assert!(darwin::compile(&m).unwrap_err().0.contains("@guarded: unwinding is compiled for"));
+        let f = &m.functions[1];
+        assert!(win64::compile_function(f, &|_| false).unwrap_err().0.contains("not for Windows"));
+    }
 }
