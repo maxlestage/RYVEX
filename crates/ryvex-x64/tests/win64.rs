@@ -1195,7 +1195,7 @@ b0:
         let symbols: Vec<&str> = image.lines().filter_map(|l| l.trim().strip_prefix("Symbol: ")).collect();
         let mut names: Vec<&str> = symbols.iter().map(|s| s.split(' ').next().unwrap()).collect();
         names.sort();
-        assert_eq!(names, ["__getmainargs", "exit", "printf", "round"], "{image}");
+        assert_eq!(names, ["__getmainargs", "_set_output_format", "exit", "printf", "round"], "{image}");
         assert!(image.contains("Name: ucrtbase.dll") && image.contains("Name: msvcrt.dll"), "{image}");
         assert!(!image.contains("kernel32.dll"), "{image}");
     } else {

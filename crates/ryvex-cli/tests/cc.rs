@@ -1,7 +1,8 @@
 //! `ryvex cc` for the systems other than Linux: what it writes for each
-//! target, the options that only they have, and what it refuses. The
-//! Windows program also runs, under wine when it is installed; the
-//! executables of macOS are linked when `ld64.lld` is.
+//! target, the options that only they have, the headers of the C library
+//! it finds with no directory given, and what it refuses. The Windows
+//! programs also run, under wine when it is installed; the executables of
+//! macOS are linked when `ld64.lld` is, and never run.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -88,21 +89,7 @@ fn windows_objects_and_programs() {
         assert_eq!(&exe[pe..pe + 6], b"PE\0\0\x64\x86", "{name}");
     }
     if let Some(wine) = wine() {
-        // What the program prints goes to a file: the server of wine would
-        // hold a pipe open after the program has ended. Wine 9 stops at
-        // once when TMPDIR is set.
-        let printed = std::fs::File::create(dir.0.join("printed")).unwrap();
-        let status = Command::new(wine)
-            .args(["a.exe", "you"])
-            .current_dir(&dir.0)
-            .stdout(printed)
-            .stderr(std::process::Stdio::null())
-            .env("WINEDEBUG", "-all")
-            .env_remove("TMPDIR")
-            .status()
-            .unwrap();
-        assert_eq!(String::from_utf8_lossy(&dir.read("printed")).replace('\r', ""), "hello 2 you\n");
-        assert_eq!(status.code(), Some(42));
+        assert_eq!(run_wine(wine, &dir, "a.exe"), ("hello 2 you\n".to_string(), Some(42)));
     }
 
     // A function msvcrt.dll does not have is refused when the program is
@@ -155,7 +142,8 @@ fn macos_objects_and_programs() {
 }
 
 /// The headers of Linux on this machine are not those of another system:
-/// only `-I` and `--sysroot` say where its headers are.
+/// a header RYVEX does not have for it is only found where `-I` and
+/// `--sysroot` say.
 #[test]
 fn headers_of_other_systems() {
     let dir = TempDir::new("headers");
@@ -172,6 +160,106 @@ fn headers_of_other_systems() {
         assert!(message.contains("own.h"), "{target}: {message}");
         done(&dir, &["own.c", "--target", target, "-c", "--sysroot", "sdk"]);
         done(&dir, &["own.c", "--target", target, "-c", "-I", "elsewhere"]);
+    }
+}
+
+/// A program that uses the C library as C17 has it: two functions
+/// `msvcrt.dll` lacks among them, which the headers of Windows define.
+const LIBRARY: &str = r#"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    char text[32];
+    int n = snprintf(text, sizeof text, "%s-%ld", argc > 1 ? argv[1] : "nobody", lround(2.5));
+    printf("%s %d %d %.2f\n", text, n, (int)strlen(text), sqrt(2.0));
+    return (int)strtol("7", NULL, 10);
+}
+"#;
+
+/// Runs a program of Windows with one argument: what it prints and its
+/// status. What it prints goes to a file: the server of wine would hold a
+/// pipe open after the program has ended. Wine 9 stops at once when TMPDIR
+/// is set.
+fn run_wine(wine: &str, dir: &TempDir, exe: &str) -> (String, Option<i32>) {
+    let printed = std::fs::File::create(dir.0.join("printed")).unwrap();
+    let status = Command::new(wine)
+        .args([exe, "you"])
+        .current_dir(&dir.0)
+        .stdout(printed)
+        .stderr(std::process::Stdio::null())
+        .env("WINEDEBUG", "-all")
+        .env_remove("TMPDIR")
+        .status()
+        .unwrap();
+    (String::from_utf8_lossy(&dir.read("printed")).replace('\r', ""), status.code())
+}
+
+/// The headers of the C library of Windows and of macOS are part of RYVEX:
+/// a program that includes them compiles with no `-I` and no `--sysroot`.
+#[test]
+fn the_c_library_needs_no_directory_of_headers() {
+    let dir = TempDir::new("library");
+    dir.write("library.c", LIBRARY);
+    for level in ["-O0", "-O2"] {
+        done(&dir, &["library.c", "--target", "x86_64-windows", level, "-o", "library.exe"]);
+        assert_eq!(&dir.read("library.exe")[..2], b"MZ");
+        if let Some(wine) = wine() {
+            assert_eq!(run_wine(wine, &dir, "library.exe"), ("you-3 5 5 1.41\n".to_string(), Some(7)), "{level}");
+        }
+    }
+    for target in ["aarch64-macos", "x86_64-macos"] {
+        done(&dir, &["library.c", "--target", target, "-c"]);
+        let object = dir.read("library.o");
+        let names = String::from_utf8_lossy(&object);
+        for name in ["_snprintf", "_lround", "_printf", "_strlen", "_strtol"] {
+            assert!(names.contains(&format!("\0{name}\0")), "{target}: no {name}");
+        }
+        if ryvex_codegen::ld64::linker().is_none() {
+            eprintln!("no ld64.lld that links for macOS: no executable for {target}");
+            continue;
+        }
+        done(&dir, &["library.c", "--target", target, "-O2", "-o", "library"]);
+        assert_eq!(dir.read("library")[12..16], 2u32.to_le_bytes(), "{target}: MH_EXECUTE");
+    }
+    // Other headers, in a directory given as that of the system, replace
+    // them all.
+    dir.write("sdk/usr/include/stdio.h", "int puts(const char *);\n");
+    dir.write("puts.c", "#include <stdio.h>\nint main(void) { return puts(\"\"); }\n");
+    for target in ["x86_64-windows", "aarch64-macos", "x86_64-macos"] {
+        done(&dir, &["puts.c", "--target", target, "-c", "--sysroot", "sdk"]);
+        let message = refused(&dir, &["library.c", "--target", target, "-c", "--sysroot", "sdk"]);
+        assert!(message.contains("math.h"), "{target}: {message}");
+    }
+}
+
+/// `--print-headers` writes the headers RYVEX has for a target, and needs
+/// no C file: those of the compiler for Linux, those of the C library too
+/// for the other systems.
+#[test]
+fn the_headers_are_written_where_asked() {
+    let dir = TempDir::new("print");
+    let has = |name: &str| dir.0.join(name).exists();
+    done(&dir, &["--print-headers", "linux"]);
+    assert!(has("linux/stddef.h") && has("linux/stdarg.h") && !has("linux/stdio.h"));
+    done(&dir, &["--print-headers", "windows", "--target", "x86_64-windows"]);
+    done(&dir, &["--target", "aarch64-macos", "--print-headers", "macos"]);
+    for system in ["windows", "macos"] {
+        for name in ["stddef.h", "stdio.h", "math.h", "setjmp.h", "wchar.h", "tgmath.h"] {
+            assert!(has(&format!("{system}/{name}")), "{system}/{name}");
+        }
+    }
+    assert!(String::from_utf8_lossy(&dir.read("windows/stdio.h")).contains("__iob_func"));
+    assert!(String::from_utf8_lossy(&dir.read("macos/stdio.h")).contains("__stdoutp"));
+    assert!(refused(&dir, &["--print-headers"]).contains("--print-headers needs a value"));
+    // Written where the headers of a system are looked for, they serve as
+    // such.
+    dir.write("library.c", LIBRARY);
+    for target in ["x86_64-windows", "x86_64-macos"] {
+        done(&dir, &["--print-headers", "sdk/usr/include", "--target", target]);
+        done(&dir, &["library.c", "--target", target, "-c", "--sysroot", "sdk"]);
     }
 }
 

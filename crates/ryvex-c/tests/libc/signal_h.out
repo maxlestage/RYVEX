@@ -1,0 +1,9 @@
+first: 1
+raise: 0, seen 1, calls 1
+default before: 1
+then the first: 1
+seen 1, calls 2
+ignored: 0, calls 2
+SIGFPE 1, SIGABRT 1, calls 4
+no such signal: 1
+apart: 1

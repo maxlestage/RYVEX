@@ -10,7 +10,12 @@
 //! - the Mach-O objects of a C program, for both architectures: what
 //!   `llvm-readobj` reads in them is what it reads in clang's for the same
 //!   source, and `ld64.lld` links them with objects of clang, in both
-//!   orders, without a warning (see the support file of ryvex-codegen).
+//!   orders, without a warning (see the support file of ryvex-codegen);
+//! - the C library through the headers RYVEX has for libSystem: the
+//!   programs of `tests/libc`, compiled with no directory of headers, link
+//!   for both architectures, and need from the library the symbols the same
+//!   programs compiled by clang with the same headers need. Whether
+//!   libSystem has each of them is only known on macOS.
 //!
 //! The tests are skipped, with a message, when the tools are missing.
 
@@ -369,4 +374,99 @@ fn objects_link_with_objects_of_clang() {
             }
         }
     }
+}
+
+/// The programs of `tests/libc`, one for each header of the C library.
+fn library_programs() -> Vec<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/libc");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "c"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The symbols an object needs from other files, sorted.
+fn needs(object: &[u8]) -> Vec<String> {
+    let info = macho::read(object).unwrap();
+    let mut all: Vec<String> = info.undefined().map(str::to_string).collect();
+    all.sort();
+    all
+}
+
+/// The programs that use the C library through the headers of RYVEX for
+/// macOS, found with no directory given, link for both architectures at
+/// both levels: `ld64.lld` binds to libSystem what they do not define.
+/// Nothing runs them here.
+#[test]
+fn programs_of_the_c_library_link() {
+    if !support::have_linker() {
+        return;
+    }
+    let mut links = 0;
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for path in library_programs() {
+            for level in [Level::O0, Level::O2] {
+                let what = format!("{} for {} at {level:?}", path.display(), arch.name());
+                let object = ryvex_codegen::write_object(&object(&compiled(&path, arch, level, &[]), arch)).unwrap();
+                let needed = needs(&object);
+                let exe =
+                    ryvex_codegen::ld64::link_executable(arch, &[object]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let exe = support::Linked::new(exe);
+                assert_eq!(exe.info.filetype, 2, "{what}: MH_EXECUTE");
+                assert!(exe.address("main").is_some(), "{what}: no main");
+                // What the object needed is still asked of the library.
+                let bound: Vec<&str> = exe.info.undefined().collect();
+                assert!(needed.iter().all(|n| bound.contains(&n.as_str())), "{what}: {needed:?} and {bound:?}");
+                assert!(needed.iter().any(|n| n == "_printf"), "{what}: {needed:?}");
+                links += 1;
+            }
+        }
+    }
+    assert!(links >= 2 * 17 * 2, "{links} links");
+}
+
+/// What clang's own code calls and the code of ryvex-c does not: copies of
+/// structures.
+const ONLY_CLANG: [&str; 1] = ["_memcpy"];
+
+/// With the same headers, written to a directory for clang, the programs
+/// need the same symbols of libSystem whichever compiler reads them: the
+/// headers hold nothing only ryvex-c understands. Without optimization, so
+/// that neither compiler replaces a call.
+#[test]
+fn programs_of_the_c_library_need_what_those_of_clang_need() {
+    if !have("clang") {
+        return;
+    }
+    let dir = TempDir::new("c-libc");
+    for (name, text) in ryvex_c::builtin_headers(Os::Macos) {
+        std::fs::write(dir.0.join(name), text).unwrap();
+    }
+    let mut compared = 0;
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for path in library_programs() {
+            let what = format!("{} for {}", path.display(), arch.name());
+            let o = dir.0.join("clang.o");
+            let out = Command::new("clang")
+                .arg(format!("--target={}-apple-macos11", support::clang_arch(arch)))
+                .args(["-O0", "-fno-builtin", "-fno-stack-protector", "-w", "-c", "-nostdinc", "-I"])
+                .arg(&dir.0)
+                .arg(&path)
+                .arg("-o")
+                .arg(&o)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "clang, {what}: {}", String::from_utf8_lossy(&out.stderr));
+            let mut theirs = needs(&std::fs::read(&o).unwrap());
+            let ours =
+                needs(&ryvex_codegen::write_object(&object(&compiled(&path, arch, Level::O0, &[]), arch)).unwrap());
+            theirs.retain(|s| ours.contains(s) || !ONLY_CLANG.contains(&s.as_str()));
+            assert_eq!(ours, theirs, "{what}");
+            compared += 1;
+        }
+    }
+    assert!(compared >= 2 * 17, "{compared} programs");
 }

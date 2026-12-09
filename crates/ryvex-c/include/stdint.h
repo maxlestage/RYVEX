@@ -86,9 +86,25 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define SIZE_MAX __SIZE_MAX__
 #define SIG_ATOMIC_MIN INT32_MIN
 #define SIG_ATOMIC_MAX INT32_MAX
+/* A compiler that does not name the least values tells whether the types
+   are unsigned. <wchar.h> defines the limits of wchar_t too. */
+#ifndef WCHAR_MIN
+#if defined __WCHAR_MIN__
 #define WCHAR_MIN __WCHAR_MIN__
+#elif defined __WCHAR_UNSIGNED__
+#define WCHAR_MIN 0
+#else
+#define WCHAR_MIN (-__WCHAR_MAX__ - 1)
+#endif
 #define WCHAR_MAX __WCHAR_MAX__
+#endif
+#if defined __WINT_MIN__
 #define WINT_MIN __WINT_MIN__
+#elif defined __WINT_UNSIGNED__
+#define WINT_MIN 0
+#else
+#define WINT_MIN (-__WINT_MAX__ - 1)
+#endif
 #define WINT_MAX __WINT_MAX__
 
 #define INT8_C(c) c

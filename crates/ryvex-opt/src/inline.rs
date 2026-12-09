@@ -3,7 +3,9 @@
 //! A call is inlined when the callee is small, or when it is a local function
 //! called from a single place whose address is never taken (it then becomes
 //! dead, for `globaldce`). Functions that can reach themselves through direct
-//! calls are never inlined, so the process ends. Callers are visited callees
+//! calls are never inlined, so the process ends; nor are those that call
+//! `setjmp`, in which nothing is inlined either (see
+//! [`crate::calls_returns_twice`]). Callers are visited callees
 //! first, so that small functions are already inlined into the functions that
 //! are inlined in turn.
 //!
@@ -68,10 +70,16 @@ pub fn run(m: &mut Module) -> bool {
             }
         }
     }
-    let recursive: Vec<bool> = (0..n).map(|j| reaches(&callees, j, j)).collect();
+    // A function that calls `setjmp` stays whole and as it is: counted as
+    // recursive, it is not inlined, and nothing is inlined in it.
+    let twice: Vec<bool> = m.functions.iter().map(crate::calls_returns_twice).collect();
+    let recursive: Vec<bool> = (0..n).map(|j| twice[j] || reaches(&callees, j, j)).collect();
 
     let mut changed = false;
     for i in callees_first(&callees) {
+        if twice[i] {
+            continue;
+        }
         let mut count = 0;
         while count < MAX_PER_CALLER {
             let Some((b, at, j, in_loop)) = find_site(m, &index, i, &recursive, &calls, &address_taken) else {

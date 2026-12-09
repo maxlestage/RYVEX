@@ -1440,6 +1440,63 @@ fn optimize_function_alone() {
     assert!(fact.size() <= before.function("fact").unwrap().size());
 }
 
+// --- functions that call setjmp ---
+
+/// A function that calls `setjmp` keeps its variables in memory at every
+/// level, and stays a function of its own: `longjmp` comes back to the
+/// middle of it. The same function with another callee is reduced.
+#[test]
+fn functions_that_call_setjmp_are_left_as_they_are() {
+    let body = |callee: &str| {
+        format!(
+            "(ptr) -> i32 {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = slot 4, 4
+  v2:i32 = iconst 1
+  store v2, v1
+  v3:i32 = call @{callee}(v0)
+  v4:i32 = load v1
+  v5:i32 = add v4, v3
+  ret v5
+}}"
+        )
+    };
+    let text = format!(
+        "fn @guarded{}
+fn @plain{}
+export fn @caller(ptr) -> i32 {{
+b0:
+  v0:ptr = param 0
+  v1:i32 = call @guarded(v0)
+  v2:i32 = call @plain(v0)
+  v3:i32 = add v1, v2
+  ret v3
+}}",
+        body("setjmp"),
+        body("other")
+    );
+    let before = parse::module(&text).unwrap();
+    verify::module(&before).unwrap();
+    assert!(calls_returns_twice(before.function("guarded").unwrap()));
+    assert!(!calls_returns_twice(before.function("plain").unwrap()));
+    let memory = |f: &Function| count(f, |i| matches!(i, Inst::Load(..) | Inst::Store(..)));
+    for level in [Level::O1, Level::O2] {
+        let mut m = before.clone();
+        optimize(&mut m, level);
+        verify::module(&m).unwrap();
+        let guarded = m.function("guarded").unwrap_or_else(|| panic!("{level:?}: inlined\n{m}"));
+        assert_eq!(memory(guarded), 2, "{level:?}\n{m}");
+        let caller = m.function("caller").unwrap();
+        assert_eq!(count(caller, |i| matches!(i, Inst::Call(name, ..) if name == "guarded")), 1, "{level:?}\n{m}");
+        // The other one has no variable left, wherever its code is.
+        assert!(m.functions.iter().filter(|f| f.name != "guarded").all(|f| memory(f) == 0), "{level:?}\n{m}");
+    }
+    let mut alone = before.function("guarded").unwrap().clone();
+    optimize_function(&mut alone, Level::O2);
+    assert_eq!(&alone, before.function("guarded").unwrap());
+}
+
 // --- sroa ---
 
 #[test]

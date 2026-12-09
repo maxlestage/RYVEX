@@ -25,9 +25,11 @@
 //!
 //! The entry of a program ([`add_start`]) does what the entry of a C
 //! library's own start-up code does, reduced to what a C program needs: it
-//! asks the library for the arguments of the program (`__getmainargs`),
-//! calls `main`, and leaves with `exit`, which runs the functions `atexit`
-//! was given and writes what the streams still hold.
+//! asks the library for two digits in the exponents `printf` writes, as C
+//! wants (it writes three unless told: `1.5e+000`), then for the arguments
+//! of the program (`__getmainargs`), calls `main`, and leaves with `exit`,
+//! which runs the functions `atexit` was given and writes what the streams
+//! still hold.
 
 use crate::{Error, Result};
 use ryvex_ir::{Linkage, Module, Type, parse};
@@ -76,8 +78,9 @@ pub fn add_start(m: &mut Module) -> Result<()> {
         Some(Type::I32) => format!("  v11:i32 = call @main({arguments})"),
         Some(_) => return Err(Error("main returns int or nothing".into())),
     };
-    // The last argument of `__getmainargs` is a structure of one `int`: the
-    // mode in which files are opened, 0 for the one the library has.
+    // `_set_output_format(1)` is `_TWO_DIGIT_EXPONENT`. The last argument of
+    // `__getmainargs` is a structure of one `int`: the mode in which files
+    // are opened, 0 for the one the library has.
     let text = format!(
         r#"
 fn @{START}() {{
@@ -93,6 +96,8 @@ b0:
   v6:ptr = bitcast v5
   store v6, v1
   store v6, v2
+  v12:i32 = iconst 1
+  v13:i32 = call @_set_output_format(v12)
   v7:i32 = call @__getmainargs(v0, v1, v2, v4, v3)
   v8:i32 = load v0
   v9:ptr = load v1
@@ -258,6 +263,7 @@ mod tests {
             let text = m.to_string();
             assert!(text.contains(call), "{text}");
             assert!(text.contains("call @exit("), "{text}");
+            assert!(text.contains("call @_set_output_format("), "{text}");
         }
         let mut m = parse::module("export fn @main(i64) -> i32 {\nb0:\n  v0:i32 = iconst 0\n  ret v0\n}").unwrap();
         assert!(add_start(&mut m).is_err());

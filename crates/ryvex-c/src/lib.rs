@@ -1,9 +1,10 @@
 //! The C front-end of RYVEX: C17 source to a module of the RYVEX IR, with no
 //! other compiler involved.
 //!
-//! - [`pp`]: the preprocessor, with the headers of the system C library and a
-//!   few freestanding headers of its own (`stddef.h`, `stdint.h`,
-//!   `stdbool.h`, `stdarg.h`, `limits.h`, `float.h`...);
+//! - [`pp`]: the preprocessor, with the freestanding headers of RYVEX
+//!   (`stddef.h`, `stdint.h`, `stdbool.h`, `stdarg.h`, `limits.h`,
+//!   `float.h`...) and the headers of a C library: those of the system for
+//!   Linux, RYVEX's own for Windows and macOS;
 //! - [`parse`]: the parser, which also checks types and builds a typed tree
 //!   ([`ast`]), with the C types of [`types`];
 //! - [`codegen`]: the lowering of the tree to the IR, with the calling
@@ -20,10 +21,35 @@
 //! are passed and returned by value as the target's C convention says where
 //! the IR can express it; see [`abi`].
 //!
-//! The headers of the system's C library are those of Linux: a compilation
-//! for another system only finds the headers RYVEX provides and those of
-//! the directories it is given ([`Options::include_dirs`],
-//! [`Options::system_include_dirs`]).
+//! The headers of the C library are read on this machine for Linux, which
+//! has them. For Windows and macOS they are part of RYVEX
+//! ([`libc_headers`]): the headers of C17, written for `msvcrt.dll` and for
+//! libSystem, found after the directories of [`Options::include_dirs`] and
+//! left aside when [`Options::system_include_dirs`] names the directories of
+//! other ones.
+//!
+//! - Windows on x86-64: `msvcrt.dll` is the library of C89 with a part of
+//!   C99. The headers declare what it exports and define, as `static`
+//!   functions over it, what it lacks and C can express: `snprintf`,
+//!   `strtoll`, `round`, `trunc`, `rint`, `log2`, `cbrt`, `remainder`, the
+//!   functions for `float` and `long double`, `swprintf` with a size,
+//!   `asctime` as C writes it, `<fenv.h>` over `_controlfp`... Left out:
+//!   `fma`, `erf`, `erfc`, `lgamma`, `tgamma`, `vscanf` and its family,
+//!   `aligned_alloc`, `quick_exit`. Its `printf` is the one of the system:
+//!   every version reads `%I64d` and `%Iu`, old ones do not read `%lld` or
+//!   `%zu`, none reads `%F`, an infinity is written `1.#INF`, and a number in
+//!   the middle of two texts is rounded away from zero. `setjmp` gives
+//!   `_setjmp` no frame, so that `longjmp` only puts the registers back;
+//! - macOS on x86-64 and Apple Silicon: the functions of C17 as libSystem
+//!   names them (`FILE` only by its address, `errno` through `__error`...),
+//!   but `quick_exit`. On x86-64 the functions for `long double` are defined
+//!   over those for `double`: the library's take the 80-bit type.
+//!
+//! Neither has `<complex.h>`, `<stdatomic.h>`, `<threads.h>` or `<uchar.h>`,
+//! nor the headers of the system itself (`<windows.h>`, `<unistd.h>`).
+//!
+//! A function that calls `setjmp` is compiled without optimization, so that
+//! every variable is in memory when `longjmp` comes back to it.
 //!
 //! Not supported, with an error: variable length arrays, K&R function
 //! definitions, `_Complex`, `__int128`, `_Atomic`, inline assembly; `va_arg`
@@ -43,6 +69,7 @@ pub mod pp;
 pub mod types;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};
+pub use pp::{builtin_headers, libc_headers};
 pub use ryvex_codegen::{Arch, Os, Target};
 pub use ryvex_opt::Level;
 
@@ -59,7 +86,9 @@ pub struct Options {
     /// Macros undefined before the source (`-U name`).
     pub undefines: Vec<String>,
     /// The directories of the system's headers; `None` for those of the C
-    /// library of the target ([`pp::system_include_dirs`]).
+    /// library of the target: the directories of Linux
+    /// ([`pp::system_include_dirs`]), or the headers RYVEX has for Windows
+    /// and macOS ([`libc_headers`]).
     pub system_include_dirs: Option<Vec<PathBuf>>,
     pub arch: Arch,
     /// The system of the target: its data model, its predefined macros and
@@ -194,6 +223,10 @@ fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Opt
             format!("internal error: the generated module does not verify: {e}"),
         )));
     }
+    // At every level: the `static` functions and variables nothing uses,
+    // those of the headers first, are not compiled further, and what only
+    // they call is not asked of the C library.
+    ryvex_opt::globaldce::run(&mut module);
     ryvex_opt::optimize(&mut module, options.opt);
     Ok(Compiled { module, variadic })
 }

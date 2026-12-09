@@ -24,6 +24,11 @@
 //! [`sroa`] and [`mem2reg`] only move accesses of one offset and one type, and
 //! the folders work on values, not on memory.
 //!
+//! A function that calls `setjmp` is left as it is, at every level, and is
+//! not inlined ([`calls_returns_twice`]): `longjmp` comes back to the middle
+//! of it, where every variable must be in memory as the code last wrote it
+//! (C asks that of the `volatile` ones, which the IR does not tell apart).
+//!
 //! Both end with [`compact`], which renumbers the values. In debug builds the
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
 //! panics with the name of the pass and the function as it was left.
@@ -163,6 +168,22 @@ fn run_passes_settling(f: &mut Function, passes: &[Pass], rounds: usize, order: 
     (changed, false)
 }
 
+/// The functions that return a second time when `longjmp` (or the like) is
+/// called: `setjmp` under the names the C libraries give it, `getcontext`
+/// and `vfork`.
+const RETURNS_TWICE: [&str; 7] = ["setjmp", "_setjmp", "_setjmpex", "sigsetjmp", "__sigsetjmp", "getcontext", "vfork"];
+
+/// Whether a function calls, by name, a function that may return twice.
+/// Such a function is not optimized: between the two returns its variables
+/// change, and the second return must find what was last written, which is
+/// only so while each variable stays in its slot.
+pub fn calls_returns_twice(f: &Function) -> bool {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|&v| matches!(f.inst(v), ryvex_ir::Inst::Call(name, ..) if RETURNS_TWICE.contains(&name.as_str())))
+}
+
 /// Optimizes one function alone (no inlining), for a little-endian target.
 pub fn optimize_function(f: &mut Function, level: Level) {
     optimize_function_for(f, level, ByteOrder::Little)
@@ -175,7 +196,7 @@ pub fn optimize_function_for(f: &mut Function, level: Level, order: ByteOrder) {
         Level::O1 => O1_PASSES,
         Level::O2 => O2_PASSES,
     };
-    if f.blocks.is_empty() {
+    if f.blocks.is_empty() || calls_returns_twice(f) {
         return;
     }
     let check = checking(f);
@@ -218,7 +239,7 @@ pub fn optimize_for(m: &mut Module, level: Level, order: ByteOrder) {
             let mut settled: HashMap<String, Function> = HashMap::new();
             for _ in 0..MODULE_ROUNDS {
                 let mut changed = run_module_pass(m, "constload", constload, check);
-                for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
+                for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty() && !calls_returns_twice(f)) {
                     if settled.get(&f.name) == Some(f) {
                         continue;
                     }

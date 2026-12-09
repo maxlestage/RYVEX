@@ -1,0 +1,16 @@
+alnum   0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz (62)
+alpha   ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz (52)
+blank    (2)
+cntrl    (33)
+digit   0123456789 (10)
+graph   !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~ (94)
+lower   abcdefghijklmnopqrstuvwxyz (26)
+print   !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~ (95)
+punct   !"#$%&'()*+,-./:;<=>?@[\]^_`{|}~ (32)
+space    (6)
+upper   ABCDEFGHIJKLMNOPQRSTUVWXYZ (26)
+xdigit  0123456789ABCDEFabcdef (22)
+52 changed, mappings by name the same: 1
+wWX
+no such class: 1, no such mapping: 1
+WEOF: 0 1

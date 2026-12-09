@@ -7,22 +7,31 @@ use std::process::ExitCode;
 pub const USAGE: &str = "\
 usage: ryvex cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR] [-D NAME[=VALUE]] [-U NAME]
                        [--sysroot DIR] [--import NAME.dll:FUNCTION,...]
+       ryvex cc --print-headers DIR [--target TARGET]
 
   -c               write a relocatable object (FILE.o, FILE.obj for Windows) instead of an executable
   -o OUT           the output (default: a.out, a.exe for Windows, or the object of FILE with -c)
   --target TARGET  x86_64 (default on this host), aarch64, riscv64: Linux;
                    aarch64-macos, x86_64-macos, x86_64-windows
-  --sysroot DIR    the headers of the target's C library are in DIR/usr/include
+  --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX
   --import ...     Windows: the functions named are taken from that library
+  --print-headers DIR
+                   write the headers RYVEX has for the target in DIR, and nothing else
 
-Linux: a program that uses nothing from the C library becomes a static
-executable written by RYVEX alone; one that uses it is linked by the system
-C compiler.
+Linux: the headers are those of the system's C library. A program that uses
+nothing from it becomes a static executable written by RYVEX alone; one that
+uses it is linked by the system C compiler.
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows: COFF objects; executables (PE32+) are linked by RYVEX, the C library
 imported from msvcrt.dll.
-The headers of macOS and of Windows are not part of RYVEX: only <stddef.h>,
-<stdint.h>, <stdarg.h> and the like are; -I or --sysroot give the others.";
+The headers of the C library of macOS and of Windows are part of RYVEX:
+those of C17 (<stdio.h>, <stdlib.h>, <string.h>, <math.h>, <setjmp.h>,
+<wchar.h>...) but <complex.h>, <stdatomic.h>, <threads.h> and <uchar.h>, and
+none of the system itself (<windows.h>, <unistd.h>). For Windows they
+declare what msvcrt.dll has and define the functions of C99 it lacks that C
+can express (snprintf, strtoll, round, log2...); fma, erf, lgamma, tgamma
+and vscanf are missing, and its printf does not read %zu or %lld on old
+versions of Windows (%Iu and %I64d are read by all).";
 
 /// `NAME.dll:f,g`: a library and the functions a program takes from it.
 fn import(spec: &str) -> Result<(String, Vec<String>), String> {
@@ -74,12 +83,24 @@ fn compile_for(
     }
 }
 
+/// Writes the headers RYVEX has for a system in a directory: those any C
+/// compiler needs for it, which another compiler can read too.
+fn print_headers(dir: &std::path::Path, os: Os) -> Result<(), String> {
+    for (name, text) in ryvex_c::builtin_headers(os) {
+        let path = dir.join(name);
+        let written = std::fs::create_dir_all(path.parent().unwrap_or(dir)).and_then(|()| std::fs::write(&path, text));
+        written.map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     let mut opts = ryvex_c::Options::default();
     let mut file = None;
     let mut out = None;
     let mut object = false;
     let mut imports = vec![];
+    let mut headers = None;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         let mut value = |flag: &str, joined: &str| -> Result<String, String> {
@@ -107,6 +128,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 opts.system_include_dirs = Some(vec![dir.join("usr/include")]);
             }
             "--import" => imports.push(import(&value("--import", "")?)?),
+            "--print-headers" => headers = Some(PathBuf::from(value("--print-headers", "")?)),
             "-h" | "--help" | "help" => {
                 println!("{USAGE}");
                 return Ok(ExitCode::SUCCESS);
@@ -118,6 +140,9 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             _ if file.is_none() => file = Some(PathBuf::from(a)),
             _ => return Err(format!("one C file at a time\n{USAGE}")),
         }
+    }
+    if let Some(dir) = headers {
+        return print_headers(&dir, opts.os).map(|()| ExitCode::SUCCESS);
     }
     let file = file.ok_or(USAGE)?;
     let target = opts.target();

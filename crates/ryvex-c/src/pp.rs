@@ -33,6 +33,70 @@ pub const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ("iso646.h", include_str!("../include/iso646.h")),
 ];
 
+/// The headers of the C library of Windows on x86-64, written for RYVEX
+/// against `msvcrt.dll`: the functions of C17 the library exports are
+/// declared, those it lacks and that C can express are defined in the
+/// headers as `static` functions, the others are left out.
+const WINDOWS_HEADERS: &[(&str, &str)] = &[
+    ("assert.h", include_str!("../include/windows/assert.h")),
+    ("ctype.h", include_str!("../include/windows/ctype.h")),
+    ("errno.h", include_str!("../include/windows/errno.h")),
+    ("fenv.h", include_str!("../include/windows/fenv.h")),
+    ("inttypes.h", include_str!("../include/windows/inttypes.h")),
+    ("locale.h", include_str!("../include/windows/locale.h")),
+    ("math.h", include_str!("../include/windows/math.h")),
+    ("setjmp.h", include_str!("../include/windows/setjmp.h")),
+    ("signal.h", include_str!("../include/windows/signal.h")),
+    ("stdio.h", include_str!("../include/windows/stdio.h")),
+    ("stdlib.h", include_str!("../include/windows/stdlib.h")),
+    ("string.h", include_str!("../include/windows/string.h")),
+    ("strings.h", include_str!("../include/windows/strings.h")),
+    ("tgmath.h", include_str!("../include/tgmath.h")),
+    ("time.h", include_str!("../include/windows/time.h")),
+    ("wchar.h", include_str!("../include/windows/wchar.h")),
+    ("wctype.h", include_str!("../include/windows/wctype.h")),
+];
+
+/// The headers of the C library of macOS, written for RYVEX against
+/// libSystem, for x86-64 and Apple Silicon.
+const MACOS_HEADERS: &[(&str, &str)] = &[
+    ("assert.h", include_str!("../include/macos/assert.h")),
+    ("ctype.h", include_str!("../include/macos/ctype.h")),
+    ("errno.h", include_str!("../include/macos/errno.h")),
+    ("fenv.h", include_str!("../include/macos/fenv.h")),
+    ("inttypes.h", include_str!("../include/macos/inttypes.h")),
+    ("locale.h", include_str!("../include/macos/locale.h")),
+    ("math.h", include_str!("../include/macos/math.h")),
+    ("setjmp.h", include_str!("../include/macos/setjmp.h")),
+    ("signal.h", include_str!("../include/macos/signal.h")),
+    ("stdio.h", include_str!("../include/macos/stdio.h")),
+    ("stdlib.h", include_str!("../include/macos/stdlib.h")),
+    ("string.h", include_str!("../include/macos/string.h")),
+    ("strings.h", include_str!("../include/macos/strings.h")),
+    ("tgmath.h", include_str!("../include/tgmath.h")),
+    ("time.h", include_str!("../include/macos/time.h")),
+    ("wchar.h", include_str!("../include/macos/wchar.h")),
+    ("wctype.h", include_str!("../include/macos/wctype.h")),
+];
+
+/// The headers of the C library RYVEX has for a system, by name: those of
+/// C17 for Windows (`msvcrt.dll`) and macOS (libSystem). None for Linux,
+/// whose headers are read where the system has them.
+pub fn libc_headers(os: Os) -> &'static [(&'static str, &'static str)] {
+    match os {
+        Os::Linux => &[],
+        Os::Macos => MACOS_HEADERS,
+        Os::Windows => WINDOWS_HEADERS,
+    }
+}
+
+/// Every header RYVEX has for a system, by name: [`BUILTIN_HEADERS`], then
+/// those of its C library ([`libc_headers`]). Their texts written to files
+/// of these names in one directory are headers another compiler can read.
+pub fn builtin_headers(os: Os) -> impl Iterator<Item = (&'static str, &'static str)> {
+    BUILTIN_HEADERS.iter().chain(libc_headers(os)).copied()
+}
+
 /// Headers that replace those of the C library which depend on the
 /// architecture, when the headers of the host stand in for the target's.
 const COMPAT_HEADERS: &[(&str, &str)] = &[
@@ -68,6 +132,9 @@ enum SearchDir {
     Builtin,
     /// The [`COMPAT_HEADERS`].
     Compat,
+    /// The headers of the C library RYVEX has for the system
+    /// ([`libc_headers`]).
+    Libc,
 }
 
 /// A file being read.
@@ -106,6 +173,8 @@ pub struct Preprocessor {
     once: HashSet<PathBuf>,
     cache: HashMap<PathBuf, Cached>,
     search: Vec<SearchDir>,
+    /// The headers of [`SearchDir::Libc`].
+    libc: &'static [(&'static str, &'static str)],
     counter: u64,
 }
 
@@ -578,8 +647,11 @@ impl Preprocessor {
         let (system, foreign) = match &opts.system_include_dirs {
             Some(dirs) => (dirs.clone(), false),
             // The headers on this machine are those of Linux: another system
-            // only has the headers it is given.
-            None if opts.os != Os::Linux => (vec![], false),
+            // has the headers RYVEX wrote for its C library.
+            None if opts.os != Os::Linux => {
+                search.push(SearchDir::Libc);
+                (vec![], false)
+            }
             None => system_dirs(opts.arch),
         };
         if foreign {
@@ -596,6 +668,7 @@ impl Preprocessor {
             once: HashSet::new(),
             cache: HashMap::new(),
             search,
+            libc: libc_headers(opts.os),
             counter: 0,
         };
         for (name, m) in [
@@ -1189,6 +1262,11 @@ impl Preprocessor {
                         return Some((None, Some(i), format!("<ryvex-compat>/{name}")));
                     }
                 }
+                SearchDir::Libc => {
+                    if self.libc.iter().any(|h| h.0 == name) {
+                        return Some((None, Some(i), format!("<ryvex-libc>/{name}")));
+                    }
+                }
                 SearchDir::Path(d) => {
                     let p = d.join(name);
                     if p.is_file() {
@@ -1226,7 +1304,14 @@ impl Preprocessor {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into(),
                 Err(e) => return err(line[1].loc, format!("cannot read {}: {e}", p.display())),
             },
-            None => BUILTIN_HEADERS.iter().chain(COMPAT_HEADERS).find(|h| h.0 == name).expect("found").1.into(),
+            None => {
+                let table = match dir.map(|i| &self.search[i]) {
+                    Some(SearchDir::Compat) => COMPAT_HEADERS,
+                    Some(SearchDir::Libc) => self.libc,
+                    _ => BUILTIN_HEADERS,
+                };
+                table.iter().find(|h| h.0 == name).expect("found").1.into()
+            }
         };
         let file = self.map.add(shown, path, text.clone());
         let tokens = Rc::new(tokenize(&text, file));
