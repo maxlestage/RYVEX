@@ -9,7 +9,9 @@
 //! Integers have no sign: operations say how they read their operands (`sdiv`,
 //! `udiv`, `slt`, `ult`...). Pointers are 64-bit addresses. Memory is reached
 //! through `load` and `store`, at an address plus a constant offset; `slot`
-//! reserves memory in the frame of the function.
+//! reserves memory in the frame of the function. That memory holds nothing a
+//! program may count on until the function writes it: compiled code finds what
+//! earlier calls left there, the interpreter finds zeros.
 //!
 //! The IR does not say in which order the bytes of a value lie in memory: the
 //! machine the module is compiled for does (see [`ByteOrder`]). A module is
@@ -459,7 +461,8 @@ pub enum Inst {
     Load(Value, i32),
     /// Writes `value` at `addr + offset`: (value, addr, offset).
     Store(Value, Value, i32),
-    /// The address of `size` bytes of the frame, aligned to `align`.
+    /// The address of `size` bytes of the frame, aligned to `align`. Their
+    /// contents are unspecified until they are written.
     Slot {
         size: u32,
         align: u32,
