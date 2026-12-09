@@ -106,7 +106,9 @@ func main() {
 	}
 	start := time.Now()
 	order := make(chan int, 3)
-	for _, d := range []int{30, 10, 20} {
+	// The timers are far apart: under an emulator on a busy machine the
+	// goroutines start milliseconds after one another.
+	for _, d := range []int{300, 100, 200} {
 		go func() {
 			time.Sleep(time.Duration(d) * time.Millisecond)
 			order <- d
@@ -114,7 +116,7 @@ func main() {
 	}
 	fmt.Println("timers:", <-order, <-order, <-order)
 	elapsed := time.Since(start)
-	fmt.Println("slept at least 30ms:", elapsed >= 30*time.Millisecond, "and less than 5s:", elapsed < 5*time.Second)
+	fmt.Println("slept at least 300ms:", elapsed >= 300*time.Millisecond, "and less than 30s:", elapsed < 30*time.Second)
 	fmt.Println("the clock is past 2020:", time.Now().Year() > 2020)
 
 	// sync.Once and a results channel closed by its producer.
