@@ -1,5 +1,5 @@
-/* inttypes.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. The
-   64-bit types are printed and read with I64, which every version of the
+/* inttypes.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
+   The 64-bit types are printed and read with I64, which every version of the
    library knows. There is no SCN macro for the 8-bit types: its scanf has
    no length for a char. */
 #ifndef __RYVEX_INTTYPES_H

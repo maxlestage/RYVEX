@@ -1,5 +1,5 @@
-/* wchar.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. Wide
-   characters are 16-bit units of UTF-16.
+/* wchar.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
+   Wide characters are 16-bit units of UTF-16.
 
    Defined here over what the library has: swprintf and vswprintf (those of
    the library take no size), wcstok (the one of the library keeps its place

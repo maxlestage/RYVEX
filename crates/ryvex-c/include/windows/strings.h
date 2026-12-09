@@ -1,5 +1,5 @@
-/* strings.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. Not
-   of C: the comparisons that ignore case under the names programs written
+/* strings.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
+   Not of C: the comparisons that ignore case under the names programs written
    for other systems know them by. */
 #ifndef __RYVEX_STRINGS_H
 #define __RYVEX_STRINGS_H

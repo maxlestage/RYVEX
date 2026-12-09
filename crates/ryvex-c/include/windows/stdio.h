@@ -1,4 +1,4 @@
-/* stdio.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll.
+/* stdio.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
 
    The library is the one of C89 with a part of C99. This header defines
    over what it has: snprintf and vsnprintf. It leaves out what nothing in

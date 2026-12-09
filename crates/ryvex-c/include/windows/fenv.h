@@ -1,4 +1,4 @@
-/* fenv.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll.
+/* fenv.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
 
    The library has three functions for the floating-point environment:
    _controlfp reads and writes the control word (the rounding, the

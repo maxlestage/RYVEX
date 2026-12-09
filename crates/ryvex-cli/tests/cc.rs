@@ -113,6 +113,31 @@ fn windows_objects_and_programs() {
     assert!(refused(&dir, &["part.c", "--target", "x86_64-windows"]).contains("no main function"));
 }
 
+/// Windows on ARM64: the same files for the other machine, which nothing
+/// here runs.
+#[test]
+fn windows_on_arm64_objects_and_programs() {
+    let dir = TempDir::new("windows-arm64");
+    dir.write("hello.c", HELLO);
+    done(&dir, &["hello.c", "--target", "aarch64-windows", "-c"]);
+    assert_eq!(dir.read("hello.obj")[..2], [0x64, 0xaa], "the machine of a COFF object");
+    done(&dir, &["hello.c", "--target", "aarch64-pc-windows-msvc", "-O2"]);
+    let exe = dir.read("a.exe");
+    let pe = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!(&exe[pe..pe + 6], b"PE\0\0\x64\xaa");
+    dir.write("round.c", "double round(double);\nint main(void) { return (int)round(2.5); }\n");
+    let message = refused(&dir, &["round.c", "--target", "aarch64-windows"]);
+    assert!(message.contains("undefined symbol round: msvcrt.dll does not have it"), "{message}");
+    done(&dir, &["round.c", "--target", "aarch64-windows", "--import", "ucrtbase.dll:round", "-o", "round.exe"]);
+    assert_eq!(&dir.read("round.exe")[..2], b"MZ");
+    dir.write("library.c", LIBRARY);
+    done(&dir, &["library.c", "--target", "aarch64-windows", "-o", "library.exe"]);
+    let library = String::from_utf8_lossy(&dir.read("library.exe")).into_owned();
+    for name in ["msvcrt.dll", "printf", "strtol", "_vsnprintf"] {
+        assert!(library.contains(&format!("{name}\0")), "no {name}");
+    }
+}
+
 #[test]
 fn macos_objects_and_programs() {
     let dir = TempDir::new("macos");
@@ -355,7 +380,7 @@ fn ryvex_host() -> Option<&'static str> {
 fn targets_without_a_c_compiler_are_refused() {
     let dir = TempDir::new("targets");
     dir.write("hello.c", HELLO);
-    for target in ["aarch64-windows", "riscv64-macos", "riscv64-windows"] {
+    for target in ["riscv64-macos", "riscv64-windows"] {
         let message = refused(&dir, &["hello.c", "--target", target, "-c"]);
         assert!(message.contains("ryvex cc does not compile for"), "{target}: {message}");
     }

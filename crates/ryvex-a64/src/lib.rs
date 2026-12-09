@@ -6,6 +6,7 @@ pub mod darwin;
 pub mod helpers;
 pub mod inst;
 pub mod lower;
+pub mod windows;
 
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
@@ -19,7 +20,7 @@ pub struct A64;
 /// What the allocator may use: values that live across calls go to x19 to
 /// x28 and d8 to d15. x16 and x17, v30 and v31 are kept for values in memory;
 /// x15 for the assembler; x18 is the platform's.
-struct Regs;
+pub(crate) struct Regs;
 
 const INT_REGS: [u8; 25] = [9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 const FLOAT_REGS: [u8; 30] = [
@@ -98,7 +99,7 @@ fn compile_function_unwind(f: &Function, conv: lower::Conv) -> Result<(CompiledF
     }
     let save_base = off.next_multiple_of(8);
     let size = (save_base + 8 * saved.len() as u32).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, save_base, size };
+    let frame = Frame { slot_offsets, spill_base, saved, save_base, size, args_at: 16, epilogue: None };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     asm.unwind = Unwind::of(&prepared.func);
@@ -168,7 +169,7 @@ impl Backend for A64 {
         match os {
             Os::Linux => self.compile(module),
             Os::Macos => darwin::compile(module, &darwin::Variadic::libc()),
-            Os::Windows => Err(ryvex_codegen::Error("aarch64 code is not generated for windows yet".into())),
+            Os::Windows => windows::compile(module, &windows::variadic()),
         }
     }
 }

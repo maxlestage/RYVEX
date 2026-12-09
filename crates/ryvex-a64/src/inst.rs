@@ -488,7 +488,8 @@ impl MachInst for Inst {
 /// The frame, known once registers are allocated. Everything is addressed
 /// from sp, upwards: outgoing arguments, spill slots, slots of the IR, saved
 /// registers; then x29 and x30, where x29 points; then the arguments passed
-/// on the stack.
+/// on the stack. (Windows lays it out otherwise, see [`crate::windows`]:
+/// only the places below are read here.)
 pub struct Frame {
     pub slot_offsets: Vec<u32>,
     pub spill_base: u32,
@@ -496,6 +497,18 @@ pub struct Frame {
     pub save_base: u32,
     /// Bytes below the saved x29 and x30, a multiple of 16.
     pub size: u32,
+    /// How far above x29 the arguments passed on the stack start.
+    pub args_at: u32,
+    /// The block the epilogue starts, after the last block of the function,
+    /// where every `ret` goes (Windows); `None` when each `ret` has its own.
+    pub epilogue: Option<usize>,
+}
+
+impl Frame {
+    /// A frame with nothing in it.
+    pub fn empty() -> Frame {
+        Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], save_base: 0, size: 0, args_at: 16, epilogue: None }
+    }
 }
 
 impl Frame {
@@ -750,7 +763,9 @@ impl Asm {
                 let (base, off) = frame.place(*at);
                 self.mem(if *float { Mem::D } else { Mem::X }, false, Asm::reg_num(*src), base as u32, off)
             }
-            Inst::LoadArg { m, dst, off } => self.mem(*m, true, Asm::reg_num(*dst), FP as u32, 16 + *off as i64),
+            Inst::LoadArg { m, dst, off } => {
+                self.mem(*m, true, Asm::reg_num(*dst), FP as u32, frame.args_at as i64 + *off as i64)
+            }
             Inst::StoreArg { m, src, off } => self.mem(*m, false, Asm::reg_num(*src), SP as u32, *off as i64),
             Inst::AddrSym { dst, sym } => {
                 let rd = gpr(*dst);
@@ -804,10 +819,17 @@ impl Asm {
                 let op = if *nonzero { 0x3500_0000 } else { 0x3400_0000 };
                 self.branch(sf(*wide) | op | gpr(*src), *target, true)
             }
-            Inst::Ret { .. } => {
-                self.epilogue(frame);
-                self.w(RET);
-            }
+            Inst::Ret { .. } => match frame.epilogue {
+                Some(epilogue) => {
+                    if next_block != Some(epilogue) {
+                        self.branch(0x1400_0000, epilogue, false)
+                    }
+                }
+                None => {
+                    self.epilogue(frame);
+                    self.w(RET);
+                }
+            },
             Inst::Brk => self.w(BRK),
             Inst::MovF { dst, src } => {
                 if dst != src {
@@ -882,8 +904,7 @@ mod tests {
     }
 
     fn one(inst: Inst) -> Vec<u32> {
-        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], save_base: 0, size: 0 };
-        words(|a| a.emit(&inst, &frame, None))
+        words(|a| a.emit(&inst, &Frame::empty(), None))
     }
 
     #[test]

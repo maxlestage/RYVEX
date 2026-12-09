@@ -1,5 +1,5 @@
-/* wctype.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. Wide
-   characters are 16-bit units of UTF-16. */
+/* wctype.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
+   Wide characters are 16-bit units of UTF-16. */
 #ifndef __RYVEX_WCTYPE_H
 #define __RYVEX_WCTYPE_H
 

@@ -1,4 +1,4 @@
-/* assert.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll.
+/* assert.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
    Read again each time it is included: NDEBUG may have changed. */
 #ifndef __RYVEX_ASSERT_H
 #define __RYVEX_ASSERT_H

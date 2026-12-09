@@ -404,8 +404,14 @@ void MINE(run)(i64 k) {
     check(THEIRS(variable)(06, make_s24(k)));
     check(THEIRS(variable)(07, make_s16d(k)));
     check(THEIRS(variable)(0376543, half, make_s4(k), make_s12(k + 1), make_s24(k + 2), make_s16d(k + 3), half - 1));
+    /* A structure with its first half in the last integer register, the
+       other on the stack, where every argument goes there (Windows on
+       ARM64): clang passes it whole on the stack, and reads it split as
+       va_arg finds it. -DNO_SPLIT leaves it out. */
+#ifndef NO_SPLIT
     check(THEIRS(variable)(07654765413, half, (int)k, make_s4(k), make_s12(k + 1), make_s24(k + 2), make_s16d(k + 3),
                            make_s4(k + 4), make_s12(k + 5), make_s24(k + 6), make_s16d(k + 7)));
+#endif
     check((u64)(i64)(THEIRS(variable_after)(0, half, quarter) * 8));
     check((u64)(i64)(THEIRS(variable_after)(3, half, quarter, half + 1, (int)k, half + 2, (int)k + 1, half + 3,
                                             (int)k + 2) * 8));

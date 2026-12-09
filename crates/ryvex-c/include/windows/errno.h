@@ -1,4 +1,4 @@
-/* errno.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. The
+/* errno.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll. The
    numbers are those the library gives; it has none for the errors of
    sockets. */
 #ifndef __RYVEX_ERRNO_H

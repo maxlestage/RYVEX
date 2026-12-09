@@ -66,6 +66,29 @@
 //!
 //! Every signature maps onto the convention: [`Sig::c_abi`] is always `None`.
 //!
+//! # Windows on ARM64
+//!
+//! AAPCS64 as on Linux, the address of a result in memory in x8, with what
+//! the mapping leaves out there: a homogeneous aggregate of 3 or 4 floats
+//! is returned in v0 to v3, a packed structure travels in integer
+//! registers, a union of floats of one type is homogeneous as clang has
+//! it, and a structure the registers left do not hold goes whole to the
+//! stack, values that the callee ignores filling those registers (`pads`);
+//! one of floats goes there as the doublewords of its bytes. All but the
+//! functions with variable arguments. Those receive every argument, the
+//! named ones too, in x0 to x7 then in 8-byte words of the stack, and no
+//! float register: the mapping gives such a signature integers only, a
+//! float as the bits it is (a `float` in the low half of its value), a
+//! structure of at most 16 bytes as one or two `i64` that hold its bytes,
+//! a homogeneous float aggregate too, and a larger one by the address of a
+//! copy. A structure may then have its first half in x7 and the other on
+//! the stack, as the convention allows there. The backend places integers
+//! that way whatever the callee: it needs to be told nothing, and a call
+//! through a pointer is placed as a call by name. `va_list` is a pointer
+//! that walks 8-byte words; the named parameters of a function with
+//! variable arguments are followed by the words of x0 to x7 they leave and
+//! [`VA_STACK_WORDS`] of the stack ([`variadic_words`]).
+//!
 //! # macOS on Apple Silicon
 //!
 //! AAPCS64 with the changes Apple documents:
@@ -187,6 +210,8 @@ pub enum Conv {
     Win64,
     /// AAPCS64 as macOS changes it.
     Apple64,
+    /// AAPCS64 as Windows changes it.
+    WinArm64,
     /// LoongArch LP64D.
     La64,
     /// PowerPC64 ELFv2, in either byte order.
@@ -207,6 +232,7 @@ impl Conv {
             (Arch::X86_64, Os::Windows) => Some(Conv::Win64),
             (Arch::Aarch64, Os::Linux) => Some(Conv::Aapcs64),
             (Arch::Aarch64, Os::Macos) => Some(Conv::Apple64),
+            (Arch::Aarch64, Os::Windows) => Some(Conv::WinArm64),
             (Arch::Riscv64, Os::Linux) => Some(Conv::Lp64d),
             (Arch::Loongarch64, Os::Linux) => Some(Conv::La64),
             (Arch::Ppc64le | Arch::Ppc64, Os::Linux) => Some(Conv::Elfv2),
@@ -221,7 +247,30 @@ impl Conv {
     /// arguments in order (Windows, macOS on Apple Silicon, RISC-V,
     /// LoongArch, PowerPC, MIPS, SPARC).
     pub fn va_list_is_pointer(self) -> bool {
-        matches!(self, Conv::Win64 | Conv::Apple64 | Conv::Lp64d | Conv::La64 | Conv::Elfv2 | Conv::N64 | Conv::V9)
+        matches!(
+            self,
+            Conv::Win64
+                | Conv::WinArm64
+                | Conv::Apple64
+                | Conv::Lp64d
+                | Conv::La64
+                | Conv::Elfv2
+                | Conv::N64
+                | Conv::V9
+        )
+    }
+
+    /// Whether every argument of a function with variable arguments, the
+    /// named ones too, travels as an integer (Windows on ARM64).
+    pub fn variadic_all_integers(self) -> bool {
+        self == Conv::WinArm64
+    }
+
+    /// Whether the address of a result in memory travels in x8, apart from
+    /// the arguments (AArch64 but macOS, where the backend does the same
+    /// with the `sret` flag).
+    fn sret_apart(self) -> bool {
+        matches!(self, Conv::Aapcs64 | Conv::WinArm64)
     }
 
     /// Whether the floats among the variable arguments of a call travel as
@@ -713,18 +762,34 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
                 .collect();
             (Class::Pieces(pieces), None)
         }
-        Conv::Aapcs64 => {
+        // The variable arguments of Windows: the bytes of the structure in
+        // integer registers or words, whatever its members.
+        Conv::WinArm64 if pass == Pass::Variable => {
+            if size > 16 {
+                (Class::Indirect, None)
+            } else {
+                (int_pieces(), None)
+            }
+        }
+        Conv::Aapcs64 | Conv::WinArm64 => {
             // A homogeneous floating-point aggregate: 1 to 4 members of one
             // float type.
-            let hfa = !packed && is_hfa(&ls);
-            if hfa {
+            // With a union, the members of each are counted once, as
+            // clang does for Windows.
+            if conv == Conv::WinArm64 && has_union(t, types) {
+                if let Some((base, n)) = homogeneous(t, types).filter(|h| h.1 <= 4) {
+                    return (Class::Pieces((0..n as u32).map(|i| (base, i * base.bytes())).collect()), None);
+                }
+            } else if !packed && is_hfa(&ls) {
                 return (Class::Pieces(ls.iter().map(|(t, o)| (mem_type(t), *o as u32)).collect()), None);
             }
             // Larger structures are returned through x8 (`sret`).
             if size > 16 {
                 return (Class::Indirect, None);
             }
-            if packed {
+            // Windows: in integer registers as any other, what a member out
+            // of its alignment makes no homogeneous aggregate of.
+            if packed && conv == Conv::Aapcs64 {
                 return if ret {
                     (Class::Indirect, Some("a packed structure returned by value on AArch64".into()))
                 } else {
@@ -811,6 +876,7 @@ pub fn classify(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Opti
 pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: Option<usize>, fill: bool) -> Sig {
     match conv {
         Conv::Win64 => return signature_win64(params, ret, types),
+        Conv::WinArm64 if named.is_some() => return signature_win_arm64_variadic(params, ret, types),
         Conv::Apple64 => return signature_apple64(params, ret, types, named, fill),
         _ if conv.exact() => return signature_exact(params, ret, conv, types, named),
         _ => {}
@@ -832,9 +898,10 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         Class::Ignore => (None, vec![]),
         Class::Scalar(t) => (Some(*t), vec![]),
         Class::Pieces(p) => {
-            if p.len() > 2 {
+            if p.len() > 2 && conv == Conv::Aapcs64 {
                 // An AArch64 HFA of 3 or 4 members: v0 to v3 are not all
                 // results of the IR; returned through memory instead.
+                // Windows has them in v0 to v3, as macOS does.
                 why = Some("a structure of 3 or 4 floats returned by value on AArch64".into());
                 ret_class = Class::Indirect;
                 ir_params.insert(0, T::Ptr);
@@ -848,13 +915,18 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     let sret = sret || ret_class == Class::Indirect;
     let (gprs, fprs) = arg_regs(conv);
     // The hidden pointer takes the first integer register, but x8 on AArch64.
-    let (mut ni, mut nf) = (usize::from(sret && conv != Conv::Aapcs64), 0usize);
+    let (mut ni, mut nf) = (usize::from(sret && !conv.sret_apart()), 0usize);
     let mut split = false;
-    let mut classes = vec![];
+    let (mut classes, mut pads) = (vec![], vec![]);
     for p in params {
-        let (c, w) = classify(p, conv, types, Pass::Named);
+        let (mut c, w) = classify(p, conv, types, Pass::Named);
         if w.is_some() && why.is_none() {
             why = w;
+        }
+        let mut pad = vec![];
+        if conv == Conv::WinArm64 {
+            c = whole_on_the_stack_a64(c, (&mut ni, &mut nf), &mut pad, types.size(p));
+            ir_params.extend(&pad);
         }
         match &c {
             Class::Ignore => {}
@@ -869,7 +941,9 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
             Class::Pieces(pieces) => {
                 let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
                 let need_i = pieces.len() - need_f;
-                let fits = ni + need_i <= gprs && nf + need_f <= fprs;
+                // The registers of the kind it does not take may all be
+                // taken.
+                let fits = (need_i == 0 || ni + need_i <= gprs) && (need_f == 0 || nf + need_f <= fprs);
                 let none_left = (need_i == 0 || ni >= gprs) && (need_f == 0 || nf >= fprs);
                 split |= !fits && !none_left;
                 for (t, _) in pieces {
@@ -887,10 +961,11 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
             }
         }
         classes.push(c);
+        pads.push(pad);
     }
     let named_values = ir_params.len() - usize::from(sret);
     Sig {
-        pads: vec![vec![]; classes.len()],
+        pads,
         params: classes,
         ret: ret_class,
         sret,
@@ -903,6 +978,28 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         order: vec![],
         doublewords: vec![],
     }
+}
+
+/// AAPCS64 for a structure whose pieces do not all find a register of
+/// their kind (Windows on ARM64): it goes whole to the stack, and no later
+/// argument takes a register of that kind. Values the callee ignores fill
+/// those registers (`pad`), and the members of a homogeneous aggregate of
+/// floats travel as the doublewords of its bytes, `f64` values that only
+/// the stack has left to take: a `float` value would take 8 bytes there,
+/// where the structure has its members 4 bytes apart.
+fn whole_on_the_stack_a64(c: Class, (ni, nf): (&mut usize, &mut usize), pad: &mut Vec<T>, size: u64) -> Class {
+    let Class::Pieces(pieces) = &c else { return c };
+    let float = pieces[0].0.is_float();
+    let n = if float { nf } else { ni };
+    if *n + pieces.len() <= 8 {
+        return c;
+    }
+    pad.extend(std::iter::repeat_n(if float { T::F64 } else { T::I64 }, 8usize.saturating_sub(*n)));
+    *n = (*n).max(8);
+    if !float {
+        return c;
+    }
+    Class::Pieces((0..size.div_ceil(8) as u32).map(|i| (T::F64, i * 8)).collect())
 }
 
 /// What [`Sig::c_abi`] says when the only thing the signature does not do
@@ -1178,6 +1275,30 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
     }
 }
 
+/// A function with variable arguments of Windows on ARM64: every value an
+/// integer, named or not (see the module). The result is returned as by any
+/// function.
+fn signature_win_arm64_variadic(params: &[Type], ret: &Type, types: &Types) -> Sig {
+    let conv = Conv::WinArm64;
+    let mut sig = signature(&[], ret, conv, types, None, false);
+    let mut classes = vec![];
+    for p in params {
+        let c = classify(p, conv, types, Pass::Variable).0;
+        match &c {
+            Class::Ignore => {}
+            Class::Scalar(t) => sig.ir_params.push(if t.is_float() { T::I64 } else { *t }),
+            Class::Pieces(pieces) => sig.ir_params.extend(pieces.iter().map(|_| T::I64)),
+            Class::Indirect | Class::Narrow(_) | Class::Right(_) => sig.ir_params.push(T::Ptr),
+        }
+        classes.push(c);
+    }
+    sig.named_values = sig.ir_params.len() - usize::from(sig.sret);
+    sig.regs_used = (sig.named_values.min(8), 0);
+    sig.pads = vec![vec![]; classes.len()];
+    sig.params = classes;
+    sig
+}
+
 /// The convention of macOS on Apple Silicon.
 fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<usize>, fill: bool) -> Sig {
     let conv = Conv::Apple64;
@@ -1309,7 +1430,7 @@ impl Slots {
         if self.gprs + ints <= gprs && self.fprs + floats <= fprs {
             return Some(pieces.iter().map(|&t| self.scalar(t)).collect());
         }
-        if self.conv == Conv::Aapcs64 {
+        if self.conv.sret_apart() {
             if ints > 0 {
                 self.gprs = gprs;
             }
@@ -1409,6 +1530,8 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
     let count = VA_STACK_WORDS
         + match conv {
             Conv::Win64 => 4usize.saturating_sub(first),
+            // The hidden pointer is in x8, not among them.
+            Conv::WinArm64 => 8usize.saturating_sub(first - usize::from(named.sret)),
             Conv::La64 | Conv::Lp64d => 8 - named.regs_used.0,
             Conv::N64 => 8usize.saturating_sub(first),
             Conv::V9 => 6usize.saturating_sub(first),
@@ -1674,6 +1797,48 @@ mod tests {
         assert!(sig.c_abi.is_none(), "{:?}", sig.c_abi);
         let sig = signature(&[], &hfa, Conv::Aapcs64, &t, None, false);
         assert!(sig.c_abi.is_some());
+    }
+
+    #[test]
+    fn windows_on_arm64() {
+        let conv = Conv::of(Target::new(Arch::Aarch64, Os::Windows)).unwrap();
+        assert_eq!(conv, Conv::WinArm64);
+        assert!(conv.va_list_is_pointer() && conv.variadic_all_integers());
+        let mut t = Types::default();
+        let hfa3 = rec(&mut t, vec![Type::Float; 3]);
+        let d2 = rec(&mut t, vec![DOUBLE, DOUBLE]);
+        let big = rec(&mut t, vec![LONG, LONG, LONG]);
+        let pair = rec(&mut t, vec![LONG, LONG]);
+        // Named: AAPCS64, the three floats returned in s0 to s2, the
+        // address of a large result in x8, apart from the arguments.
+        let sig = signature(&[DOUBLE, hfa3.clone()], &hfa3, conv, &t, None, false);
+        assert_eq!((sig.ir_ret, &sig.extra_rets[..], sig.c_abi), (Some(T::F32), &[T::F32, T::F32][..], None));
+        assert_eq!(sig.ir_params, [T::F64, T::F32, T::F32, T::F32]);
+        let sig = signature(&[INT], &big, conv, &t, None, false);
+        assert_eq!((sig.sret, &sig.ir_params[..], sig.regs_used), (true, &[T::Ptr, T::I32][..], (1, 0)));
+        // A structure the registers left do not hold goes whole to the
+        // stack; values fill the registers, which no later argument takes.
+        let mut params = vec![LONG; 7];
+        params.extend([pair.clone(), LONG]);
+        let sig = signature(&params, &INT, conv, &t, None, false);
+        assert_eq!((sig.pads[7].clone(), sig.c_abi), (vec![T::I64], None));
+        assert_eq!(sig.ir_params.len(), 7 + 1 + 2 + 1);
+        // The floats of one on the stack travel as its doublewords.
+        let mut params = vec![DOUBLE; 6];
+        params.push(hfa3.clone());
+        let sig = signature(&params, &INT, conv, &t, None, false);
+        assert_eq!(sig.pads[6], [T::F64, T::F64]);
+        assert_eq!(sig.params[6], Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]));
+        // Variable arguments: integers only, the named ones too.
+        let sig = signature(&[Type::Float, d2.clone(), hfa3.clone(), big.clone()], &d2, conv, &t, Some(1), false);
+        assert_eq!(sig.ir_params, [T::I64, T::I64, T::I64, T::I64, T::I64, T::Ptr]);
+        assert_eq!((sig.ir_ret, &sig.extra_rets[..], sig.named_values), (Some(T::F64), &[T::F64][..], 6));
+        let sig = signature(&[INT], &big, conv, &t, Some(1), false);
+        assert_eq!((sig.sret, &sig.ir_params[..]), (true, &[T::Ptr, T::I32][..]));
+        // The hidden pointer leaves the eight registers to the arguments.
+        let words = variadic_words(conv, &sig);
+        assert_eq!((words.first, words.count), (2, 7 + VA_STACK_WORDS));
+        assert!(va_arg_indirect(&big, conv, &t) && !va_arg_indirect(&d2, conv, &t));
     }
 
     #[test]

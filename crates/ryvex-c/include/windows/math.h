@@ -1,4 +1,4 @@
-/* math.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll.
+/* math.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
 
    The library has the functions of C89 for double, and most of them for
    float. The functions C99 added are defined here over those, where C can

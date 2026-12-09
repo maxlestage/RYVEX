@@ -12,10 +12,14 @@
 //! is in that table (a linker cuts it to 8 bytes in an image).
 //!
 //! Two more sections tell Windows how to walk the stack through the
-//! functions of an x86-64 object that come with their unwinding information
-//! (a data object named [`UNWIND_PREFIX`] and the function): `.xdata` holds
-//! that information, and `.pdata` one entry per function, with where it
-//! starts, where it ends and where its information is.
+//! functions of an object that come with their unwinding information (a
+//! data object named [`UNWIND_PREFIX`] and the function): `.xdata` holds
+//! that information, and `.pdata` one entry per function. On x86-64 an
+//! entry has where the function starts, where it ends and where its
+//! information is; on AArch64 where it starts and where its information is,
+//! or, for a function whose prologue and epilogue have the canonical forms,
+//! the 32 bits of its packed information (a data object named
+//! [`PACKED_PREFIX`] and the function, 4 bytes), and nothing in `.xdata`.
 //!
 //! A COFF relocation has no addend of its own: the addend is in the bytes
 //! the relocation is applied to. `IMAGE_REL_AMD64_REL32` counts from the end
@@ -44,9 +48,23 @@ pub const IMAGE_REL_AMD64_ADDR64: u16 = 1;
 /// 4 bytes: the address relative to the start of the image.
 pub const IMAGE_REL_AMD64_ADDR32NB: u16 = 3;
 pub const IMAGE_REL_AMD64_REL32: u16 = 4;
+/// 4 bytes: the address.
+pub const IMAGE_REL_ARM64_ADDR32: u16 = 1;
+/// 4 bytes: the address relative to the start of the image.
+pub const IMAGE_REL_ARM64_ADDR32NB: u16 = 2;
+/// `b` and `bl`: 26 bits of words, relative.
 pub const IMAGE_REL_ARM64_BRANCH26: u16 = 3;
+/// `adrp`: the page of the address, relative to the page of the instruction.
 pub const IMAGE_REL_ARM64_PAGEBASE_REL21: u16 = 4;
+/// `adr`: 21 bits, relative.
+pub const IMAGE_REL_ARM64_REL21: u16 = 5;
+/// `add` after `adrp`: the low 12 bits of the address.
 pub const IMAGE_REL_ARM64_PAGEOFFSET_12A: u16 = 6;
+/// A load or a store after `adrp`: the low 12 bits, scaled by its size.
+pub const IMAGE_REL_ARM64_PAGEOFFSET_12L: u16 = 7;
+/// 4 bytes: the offset of the address in its section (debug information,
+/// thread-local variables).
+pub const IMAGE_REL_ARM64_SECREL: u16 = 8;
 pub const IMAGE_REL_ARM64_ADDR64: u16 = 14;
 /// 4 bytes: the address relative to the end of the field.
 pub const IMAGE_REL_ARM64_REL32: u16 = 17;
@@ -62,9 +80,28 @@ const IMAGE_SYM_DTYPE_FUNCTION: u16 = 0x20;
 /// this way: what follows the `$` only orders the pieces of `.xdata`.
 pub const UNWIND_PREFIX: &str = ".xdata$";
 
+/// What starts the name of a read-only data object of 4 bytes that is the
+/// packed unwinding information of an AArch64 function: the second word of
+/// its entry in `.pdata`, whose two low bits are not 0.
+pub const PACKED_PREFIX: &str = ".pdata$";
+
 /// The function a data object is the unwinding information of.
 pub fn unwind_of(d: &ryvex_ir::Data) -> Option<&str> {
     d.name.strip_prefix(UNWIND_PREFIX)
+}
+
+/// The function a data object is the packed unwinding information of, and
+/// that information.
+pub fn packed_of(d: &ryvex_ir::Data) -> Option<(&str, u32)> {
+    let function = d.name.strip_prefix(PACKED_PREFIX)?;
+    let word = <[u8; 4]>::try_from(d.bytes.as_slice()).ok().map(u32::from_le_bytes)?;
+    Some((function, word))
+}
+
+/// Whether a data object is no data of the program but the unwinding
+/// information of a function.
+pub fn is_unwind(d: &ryvex_ir::Data) -> bool {
+    d.name.starts_with(UNWIND_PREFIX) || d.name.starts_with(PACKED_PREFIX)
 }
 
 /// The largest alignment a section can ask for.
@@ -250,6 +287,13 @@ fn write_addend(kind: RelocKind, buf: &mut [u8], at: usize, addend: i64) -> Resu
     Ok(())
 }
 
+/// The unwinding information of a function: a table in `.xdata`, or packed
+/// in its entry of `.pdata` (AArch64).
+enum Info<'a> {
+    Table(&'a [u8]),
+    Packed(u32),
+}
+
 /// Writes a relocatable object.
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let arch = obj.arch;
@@ -265,10 +309,20 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     const PDATA: usize = 4;
     const DATA: usize = 1;
     const RDATA: usize = 2;
-    let data: Vec<&ryvex_ir::Data> = obj.data.iter().filter(|d| unwind_of(d).is_none()).collect();
-    let unwind: Vec<(&str, &ryvex_ir::Data)> = obj.data.iter().filter_map(|d| Some((unwind_of(d)?, d))).collect();
+    let data: Vec<&ryvex_ir::Data> = obj.data.iter().filter(|d| !is_unwind(d)).collect();
+    // The information of each function, in `.xdata` or packed.
+    let mut unwind: Vec<(&str, Info)> = vec![];
+    for d in obj.data.iter().filter(|d| is_unwind(d)) {
+        match (unwind_of(d), packed_of(d)) {
+            (Some(function), _) => unwind.push((function, Info::Table(&d.bytes))),
+            (_, Some((function, word))) if arch == Arch::Aarch64 && word & 3 != 0 => {
+                unwind.push((function, Info::Packed(word)))
+            }
+            _ => return Err(Error(format!("@{}: not unwinding information of {}", d.name, arch.name()))),
+        }
+    }
     if !unwind.is_empty() {
-        if arch != Arch::X86_64 {
+        if !matches!(arch, Arch::X86_64 | Arch::Aarch64) {
             return Err(Error(format!("no unwinding information in the PE/COFF objects of {}", arch.name())));
         }
         sections.push(Section::new(".xdata", IMAGE_SCN_CNT_INITIALIZED_DATA | read));
@@ -382,19 +436,34 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         }
     }
     // Unwinding: the information in `.xdata`; in `.pdata`, for each function,
-    // its start, its end (the start plus its length) and its information
-    // (the section plus where it is in it), relative to the image.
+    // its start, on x86-64 its end (the start plus its length), and its
+    // information (the section plus where it is in it), relative to the
+    // image; or on AArch64 the packed information itself.
     for (function, info) in unwind {
         let f = obj.functions.iter().find(|f| f.name == function);
         let f = f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))?;
         let length = u32::try_from(f.code.len()).map_err(|_| Error(format!("{function} is larger than 4 GiB")))?;
-        let info_at = sections[XDATA].place(4, 0)?;
-        sections[XDATA].data.extend_from_slice(&info.bytes);
         let entry = sections[PDATA].place(4, 0)?;
         let symbol = body.index[function];
-        for (field, value, symbol) in [(0, 0, symbol), (4, length, symbol), (8, info_at, section_symbol(XDATA))] {
+        let mut fields = vec![(0, symbol)];
+        if arch == Arch::X86_64 {
+            fields.push((length, symbol));
+        }
+        match info {
+            Info::Table(bytes) => {
+                let info_at = sections[XDATA].place(4, 0)?;
+                sections[XDATA].data.extend_from_slice(bytes);
+                fields.push((info_at, section_symbol(XDATA)));
+            }
+            Info::Packed(word) => fields.push((word, u32::MAX)),
+        }
+        let kind = if arch == Arch::X86_64 { IMAGE_REL_AMD64_ADDR32NB } else { IMAGE_REL_ARM64_ADDR32NB };
+        for (i, (value, symbol)) in fields.into_iter().enumerate() {
+            let offset = entry + 4 * i as u32;
             sections[PDATA].data.u32(value);
-            sections[PDATA].relocs.push(Reloc { offset: entry + field, symbol, kind: IMAGE_REL_AMD64_ADDR32NB });
+            if symbol != u32::MAX {
+                sections[PDATA].relocs.push(Reloc { offset, symbol, kind });
+            }
         }
     }
     if sections.iter().any(|s| s.size() > u32::MAX as u64) {
@@ -704,8 +773,48 @@ mod tests {
         obj.data.push(unwind("nothing", &[1, 0, 0, 0]));
         assert!(write_object(&obj).is_err());
         obj.data.pop();
+        obj.data.push(packed("helper", 0x0080_0021));
+        assert!(write_object(&obj).is_err(), "packed information is for AArch64");
+        obj.data.pop();
+        obj.arch = Arch::Riscv64;
+        obj.functions.iter_mut().for_each(|f| f.relocs.clear());
+        assert!(write_object(&obj).is_err());
+    }
+
+    /// A data object that is the packed unwinding information of a function.
+    fn packed(function: &str, word: u32) -> Data {
+        Data { name: format!("{PACKED_PREFIX}{function}"), ..unwind(function, &word.to_le_bytes()) }
+    }
+
+    #[test]
+    fn aarch64_unwinding_information() {
+        let mut obj = sample();
         obj.arch = Arch::Aarch64;
         obj.functions.iter_mut().for_each(|f| f.relocs.clear());
+        // `main` with a table in `.xdata`, `helper` packed.
+        obj.data.push(unwind("main", &[6, 0, 0, 0x08, 0xe1, 0x81, 0xe4, 0xe4]));
+        obj.data.push(packed("helper", 0x0080_0005));
+        let b = write_object(&obj).unwrap();
+        let syms = symbols(&b);
+        let names: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        assert!(!names.iter().any(|n| n.starts_with(".pdata$") || n.starts_with(".xdata$")), "{names:?}");
+        let (name, size, data, _, _, _) = section(&b, 4);
+        assert_eq!((name.as_str(), size), (".xdata", 8));
+        assert_eq!(&b[data..data + 8], [6, 0, 0, 0x08, 0xe1, 0x81, 0xe4, 0xe4]);
+        // Two words an entry: the start, then where the information is or
+        // the packed information, which no relocation touches.
+        let (name, size, data, relocs, count, _) = section(&b, 5);
+        assert_eq!((name.as_str(), size, count), (".pdata", 16, 3));
+        let fields: Vec<u32> = (0..4).map(|i| u32_at(&b, data + 4 * i)).collect();
+        assert_eq!(fields, [0, 0, 0, 0x0080_0005]);
+        let number = |name: &str| 5 + names.iter().position(|n| *n == name).unwrap() as u32;
+        let reloc =
+            |i: usize| (u32_at(&b, relocs + 10 * i), u32_at(&b, relocs + 10 * i + 4), u16_at(&b, relocs + 10 * i + 8));
+        assert_eq!(reloc(0), (0, number("main"), IMAGE_REL_ARM64_ADDR32NB));
+        assert_eq!(reloc(1), (4, 6, IMAGE_REL_ARM64_ADDR32NB), "the symbol of `.xdata`");
+        assert_eq!(reloc(2), (8, number("helper"), IMAGE_REL_ARM64_ADDR32NB));
+        // Packed information has its two low bits set.
+        obj.data.push(packed("text", 0x0080_0004));
         assert!(write_object(&obj).is_err());
     }
 

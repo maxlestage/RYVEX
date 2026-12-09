@@ -340,36 +340,7 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
 pub fn compile_c_executable(module: &Module, libraries: &[pe::Dll]) -> Result<Vec<u8>> {
     let mut module = module.clone();
     msvcrt::add_start(&mut module)?;
-    let obj = compile(&module)?;
-    let defined: std::collections::HashSet<&str> =
-        obj.functions.iter().map(|f| f.name.as_str()).chain(obj.data.iter().map(|d| d.name.as_str())).collect();
-    let code = obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.as_str());
-    let data = obj.data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
-    for symbol in code.chain(data).filter(|s| !defined.contains(s)) {
-        // `__imp_name` is where the loader writes the address of `name`.
-        let (name, through_address) = match symbol.strip_prefix("__imp_") {
-            Some(name) => (name, true),
-            None => (symbol, false),
-        };
-        let given = libraries.iter().any(|l| l.functions.contains(&name));
-        if given || msvcrt::has_function(name) || windows::KERNEL32_FUNCTIONS.contains(&name) {
-            continue;
-        }
-        if !msvcrt::has_variable(name) {
-            return Err(Error(format!("undefined symbol {name}: {} does not have it", msvcrt::DLL)));
-        }
-        if !through_address {
-            return Err(Error(format!(
-                "{name} is a variable of {}: it must be declared with __declspec(dllimport)",
-                msvcrt::DLL
-            )));
-        }
-    }
-    let exports: Vec<&str> = msvcrt::functions().chain(msvcrt::variables()).collect();
-    let mut dlls = libraries.to_vec();
-    dlls.push(pe::Dll { name: msvcrt::DLL, functions: &exports });
-    dlls.push(pe::Dll { name: windows::KERNEL32, functions: &windows::KERNEL32_FUNCTIONS });
-    pe::link_executable_with(&[obj], msvcrt::START, &dlls)
+    msvcrt::link_program(compile(&module)?, libraries)
 }
 
 #[cfg(test)]

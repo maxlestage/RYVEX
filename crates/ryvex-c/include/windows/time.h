@@ -1,5 +1,5 @@
-/* time.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. Times
-   are 64-bit numbers of seconds. strftime reads the conversions of C89;
+/* time.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
+   Times are 64-bit numbers of seconds. strftime reads the conversions of C89;
    those C99 added (%e, %F, %T, %z and others) are not in the library.
    asctime and ctime are defined here: those of the library write the day
    of the month with a zero where C wants a space. */

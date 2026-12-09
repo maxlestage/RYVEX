@@ -12,7 +12,8 @@ usage: ryvex cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR] [-
   -c               write a relocatable object (FILE.o, FILE.obj for Windows) instead of an executable
   -o OUT           the output (default: a.out, a.exe for Windows, or the object of FILE with -c)
   --target TARGET  x86_64 (default on this host), aarch64, riscv64, loongarch64, ppc64le, ppc64 (ELFv2),
-                   mips64el, mips64, s390x, sparc64: Linux; aarch64-macos, x86_64-macos, x86_64-windows
+                   mips64el, mips64, s390x, sparc64: Linux; aarch64-macos, x86_64-macos, x86_64-windows,
+                   aarch64-windows
   --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX
   --import ...     Windows: the functions named are taken from that library
   --print-headers DIR
@@ -25,8 +26,8 @@ system C compiler, for the architecture of the host only: for another, -c
 gives the object to link with the C library of the target. `long double` is
 the `double` of the machine on every target.
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
-Windows: COFF objects; executables (PE32+) are linked by RYVEX, the C library
-imported from msvcrt.dll.
+Windows (x86-64 and ARM64): COFF objects; executables (PE32+) are linked by
+RYVEX, the C library imported from msvcrt.dll.
 The headers of the C library of macOS and of Windows are part of RYVEX:
 those of C17 (<stdio.h>, <stdlib.h>, <string.h>, <math.h>, <setjmp.h>,
 <wchar.h>...) but <complex.h>, <stdatomic.h>, <threads.h> and <uchar.h>, and
@@ -76,11 +77,18 @@ fn compile_for(
         (Os::Windows, Arch::X86_64) if object => {
             ryvex_codegen::write_object(&ryvex_x64::X64.compile_for(m, Os::Windows)?)
         }
-        (Os::Windows, Arch::X86_64) => {
+        (Os::Windows, Arch::Aarch64) if object => {
+            ryvex_codegen::write_object(&ryvex_a64::windows::compile(m, &ryvex_a64::windows::variadic())?)
+        }
+        (Os::Windows, Arch::X86_64 | Arch::Aarch64) => {
             let names: Vec<Vec<&str>> = imports.iter().map(|(_, f)| f.iter().map(String::as_str).collect()).collect();
             let libraries: Vec<pe::Dll> =
                 imports.iter().zip(&names).map(|((name, _), functions)| pe::Dll { name, functions }).collect();
-            ryvex_x64::win64::compile_c_executable(m, &libraries)
+            if target.arch == Arch::Aarch64 {
+                ryvex_a64::windows::compile_c_executable(m, &libraries)
+            } else {
+                ryvex_x64::win64::compile_c_executable(m, &libraries)
+            }
         }
         _ => Err(ryvex_codegen::Error(format!("ryvex cc does not compile for {} yet", target.name()))),
     }

@@ -13,8 +13,8 @@
 //!
 //! Types follow LP64 (x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 and
 //! MIPS64 in both byte orders, s390x and SPARC64 on Linux; x86-64 and
-//! AArch64 on macOS) or, for Windows on x86-64, LLP64 with the layout of
-//! the Microsoft compiler: [`Options::os`] names the system, and the
+//! AArch64 on macOS) or, for Windows on x86-64 and ARM64, LLP64 with the
+//! layout of the Microsoft compiler: [`Options::os`] names the system, and the
 //! predefined macros, the headers RYVEX provides, the layout of types and
 //! the calling convention follow it. `long double` is `double` everywhere
 //! (which is what Windows and macOS on Apple Silicon have; x86-64 Linux and
@@ -46,7 +46,7 @@
 //! left aside when [`Options::system_include_dirs`] names the directories of
 //! other ones.
 //!
-//! - Windows on x86-64: `msvcrt.dll` is the library of C89 with a part of
+//! - Windows on x86-64 and ARM64: `msvcrt.dll` is the library of C89 with a part of
 //!   C99. The headers declare what it exports and define, as `static`
 //!   functions over it, what it lacks and C can express: `snprintf`,
 //!   `strtoll`, `round`, `trunc`, `rint`, `log2`, `cbrt`, `remainder`, the

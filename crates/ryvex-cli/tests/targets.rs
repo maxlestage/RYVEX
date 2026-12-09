@@ -173,6 +173,49 @@ fn java_follows_the_byte_order_of_the_target() {
     assert!(ran > 0, "no executable ran");
 }
 
+/// Windows on ARM64 from the IR, from WebAssembly and from Java: PE32+
+/// executables and COFF objects for the machine 0xAA64, which nothing here
+/// runs.
+#[test]
+fn windows_on_arm64_from_every_input() {
+    let dir = TempDir::new("windows-arm64");
+    std::fs::write(dir.0.join("k.ry-ir"), PROGRAM).unwrap();
+    let read = |name: &str| std::fs::read(dir.0.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let machine = |exe: &[u8]| {
+        let pe = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
+        (exe[..2].to_vec(), exe[pe..pe + 6].to_vec())
+    };
+    let pe = (b"MZ".to_vec(), b"PE\0\0\x64\xaa".to_vec());
+    assert_eq!(ryvex(&dir.0, &["build", "k.ry-ir", "--target", "aarch64-windows"]).1, Some(0));
+    assert_eq!(machine(&read("k.exe")), pe);
+    assert_eq!(ryvex(&dir.0, &["build", "k.ry-ir", "--target", "aarch64-pc-windows-msvc", "--object"]).1, Some(0));
+    assert_eq!(read("k.obj")[..2], [0x64, 0xaa]);
+    assert_eq!(ryvex(&dir.0, &["build", "k.ry-ir", "--target", "wasm32", "-o", "k.wasm"]).1, Some(0));
+    assert_eq!(ryvex(&dir.0, &["build", "k.wasm", "--target", "aarch64-windows", "-o", "w.exe"]).1, Some(0));
+    let wasm = read("w.exe");
+    assert_eq!(machine(&wasm), pe);
+    assert!(wasm.windows(12).any(|w| w == b"kernel32.dll"), "the system of WebAssembly is that of Windows");
+    let javac = || {
+        let mut c = Command::new("javac");
+        c.env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS");
+        c
+    };
+    let javac = javac().arg("-version").output().is_ok_and(|o| o.status.success()).then_some(javac);
+    let Some(javac) = javac else {
+        eprintln!("Java for Windows on ARM64: skipped, javac is needed");
+        return;
+    };
+    std::fs::write(
+        dir.0.join("Hi.java"),
+        "public class Hi { public static void main(String[] a) { System.exit(3); } }",
+    )
+    .unwrap();
+    assert!(javac().arg("Hi.java").current_dir(&dir.0).status().unwrap().success());
+    let built = ryvex(&dir.0, &["build", "Hi.class", "--target", "aarch64-windows", "--heap", "4m", "-o", "hi.exe"]);
+    assert_eq!(built.1, Some(0));
+    assert_eq!(machine(&read("hi.exe")), pe);
+}
+
 /// A module of LLVM IR that prints with the C library.
 fn llvm_module(triple: Option<&str>) -> String {
     let triple = triple.map(|t| format!("target triple = \"{t}\"\n")).unwrap_or_default();

@@ -1,0 +1,324 @@
+//! Windows on ARM64. No machine runs it here, and wine runs no ARM64 code,
+//! so:
+//!
+//! - programs of the IR compiled with the convention and the frames of
+//!   Windows run under `qemu-aarch64`, on Linux, and print and return what
+//!   the interpreter gives: the code is that of Windows, its requests to
+//!   the system calls to `kernel32.dll` as on Windows; only its container
+//!   changes (an ELF object, without the unwinding information), and the
+//!   functions of `kernel32.dll` it calls are those of a program of Linux,
+//!   whose convention is the same for them. The frames over a page are
+//!   probed there, the large ones with their offsets out of reach of an
+//!   immediate;
+//! - the same programs, as COFF objects and as executables linked by RYVEX,
+//!   are read by `llvm-readobj` and `llvm-objdump`, and the objects linked
+//!   by `lld-link` with an entry compiled by clang.
+//!
+//! The tests are skipped, with a message, when a tool is missing.
+
+use ryvex_codegen::{Arch, Backend, Object, Os, coff, elf, windows};
+use ryvex_ir::{interp, parse, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!("ryvex-a64-windows-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.0.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether the tools are there; says which one is missing. `llvm-dlltool`
+/// knows no `--version`.
+fn tools(test: &str, needed: &[&str]) -> bool {
+    match needed.iter().find(|t| Command::new(t).arg("--version").output().is_err()) {
+        Some(missing) => {
+            eprintln!("{test}: no {missing}: skipped");
+            false
+        }
+        None => true,
+    }
+}
+
+/// Runs a command that must succeed; what it printed.
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The function that prints a signed integer and a new line, from arith.
+fn with_print(text: &str) -> String {
+    let arith = include_str!("../../ryvex-x64/tests/arith.ry-ir");
+    let start = arith.find("data @nl").expect("print in arith");
+    let end = arith.find("fn @many").expect("print in arith");
+    format!("{}\n{text}", &arith[start..end])
+}
+
+/// A frame of 3 MiB, one of 70 KiB and one of 5000 bytes, each written at
+/// both ends: the probes of each page run before the stack pointer moves.
+const LARGE: &str = r#"
+fn @fill(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:ptr = slot 3145728, 16
+  v3:i64 = bitcast v2
+  v4:i64 = add v3, v1
+  v5:ptr = bitcast v4
+  store v0, v2
+  store v0, v5
+  v6:i64 = load v5
+  v7:i64 = load v2
+  v8:i64 = add v6, v7
+  ret v8
+}
+
+fn @medium(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 71680, 16
+  v2:i64 = bitcast v1
+  v3:i64 = iconst 71672
+  v4:i64 = add v2, v3
+  v5:ptr = bitcast v4
+  store v0, v5
+  v6:i64 = iconst 3145720
+  v7:i64 = call @fill(v0, v6)
+  v8:i64 = load v5
+  v9:i64 = add v7, v8
+  ret v9
+}
+
+fn @small(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 5000, 8
+  store v0, v1
+  v2:i64 = call @medium(v0)
+  v3:i64 = load v1
+  v4:i64 = add v2, v3
+  ret v4
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i64 = iconst 7
+  v1:i64 = call @small(v0)
+  call @print(v1)
+  v2:i32 = trunc v1
+  ret v2
+}
+"#;
+
+/// The programs, by name.
+fn programs() -> Vec<(&'static str, String)> {
+    vec![
+        ("arith", include_str!("../../ryvex-x64/tests/arith.ry-ir").to_string()),
+        ("frames", with_print(include_str!("frames.ry-ir"))),
+        ("stackargs", with_print(include_str!("stackargs.ry-ir"))),
+        ("floats", with_print(include_str!("floats.ry-ir"))),
+        ("recursion", with_print(include_str!("recursion.ry-ir"))),
+        ("narrow", with_print(include_str!("narrow.ry-ir"))),
+        ("large", with_print(LARGE)),
+    ]
+}
+
+/// The functions of `kernel32.dll` the programs call, for Linux: a handle
+/// is the number of the file. Exported, so that the code of Windows finds
+/// them, with the entry, which calls `main` and leaves with its result.
+fn kernel32_for_linux() -> Vec<u8> {
+    let m = parse::module(
+        r#"
+export fn @GetStdHandle(i32) -> ptr {
+b0:
+  v0:i32 = param 0
+  v1:i32 = iconst -10
+  v2:i32 = sub v1, v0
+  v3:i64 = sext v2
+  v4:ptr = bitcast v3
+  ret v4
+}
+
+export fn @WriteFile(ptr, ptr, i32, ptr, ptr) -> i32 {
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:i32 = param 2
+  v3:ptr = param 3
+  v4:i64 = bitcast v0
+  v5:i32 = trunc v4
+  v6:i64 = zext v2
+  v7:i64 = sys write(v5, v1, v6)
+  v8:i32 = trunc v7
+  store v8, v3
+  v9:i32 = iconst 1
+  ret v9
+}
+
+export fn @ExitProcess(i32) {
+b0:
+  v0:i32 = param 0
+  sys exit(v0)
+  trap
+}
+"#,
+    )
+    .unwrap();
+    let mut obj = ryvex_a64::A64.compile(&m).unwrap();
+    obj.functions.insert(0, ryvex_a64::start(true));
+    elf::write_object(&obj).unwrap()
+}
+
+/// The code of Windows on ARM64 in an ELF object: the same functions and
+/// data, without the unwinding information.
+fn as_elf(mut obj: Object) -> Vec<u8> {
+    assert!(obj.data.iter().any(coff::is_unwind), "no unwinding information");
+    obj.data.retain(|d| !coff::is_unwind(d));
+    obj.os = Os::Linux;
+    elf::write_object(&obj).unwrap()
+}
+
+fn object(m: &ryvex_ir::Module) -> Object {
+    let obj = ryvex_a64::A64.compile_for(m, Os::Windows).unwrap();
+    assert_eq!((obj.arch, obj.os), (Arch::Aarch64, Os::Windows));
+    obj
+}
+
+/// What the interpreter gives for `main`.
+fn expected(name: &str, m: &ryvex_ir::Module) -> interp::Outcome {
+    verify::module(m).unwrap_or_else(|e| panic!("{name}: {e}"));
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(1 << 30)
+            .spawn_scoped(s, || interp::run(m, "main", &[], 200_000_000))
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+    .unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// The code of Windows, executed: what each program prints and returns.
+#[test]
+fn programs_run_with_the_convention_and_frames_of_windows() {
+    if !tools("code of Windows under qemu", &["ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let dir = TempDir::new("qemu");
+    let kernel32 = dir.write("kernel32.o", kernel32_for_linux());
+    for (name, text) in programs() {
+        let m = parse::module(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let want = expected(name, &m);
+        let program = dir.0.join(name);
+        run(Command::new("ld.lld")
+            .arg(&kernel32)
+            .arg(dir.write(&format!("{name}.o"), as_elf(object(&m))))
+            .arg("-o")
+            .arg(&program));
+        let out = Command::new("qemu-aarch64").arg(&program).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout), "{name}: stdout");
+        assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{name}: status");
+    }
+}
+
+/// Reads a file of Windows on ARM64 with `llvm-readobj` and `llvm-objdump`,
+/// which must find nothing wrong in it. What `llvm-readobj` printed.
+fn read(file: &Path) -> String {
+    let out =
+        Command::new("llvm-readobj").args(["--file-headers", "--coff-imports", "--unwind"]).arg(file).output().unwrap();
+    let (printed, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && errors.is_empty(), "llvm-readobj {}: {errors}", file.display());
+    assert!(printed.contains("IMAGE_FILE_MACHINE_ARM64 (0xAA64)"), "{}: {printed}", file.display());
+    let out = Command::new("llvm-objdump").arg("-d").arg(file).output().unwrap();
+    let (code, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && errors.is_empty(), "llvm-objdump {}: {errors}", file.display());
+    assert!(!code.contains("<unknown>"), "{}: an instruction llvm-objdump does not know", file.display());
+    printed.into_owned()
+}
+
+/// The functions of a file and their unwinding information, as
+/// `llvm-readobj` reads it: packed, or in `.xdata`.
+fn unwinding(printed: &str) -> (usize, usize) {
+    let packed = printed.matches("FrameSize:").count();
+    let xdata = printed.matches("ExceptionData {").count();
+    (packed, xdata)
+}
+
+/// An entry for `lld-link`, compiled by clang: it calls `main` and leaves
+/// with its result.
+const ENTRY: &str = "
+int main(void);
+__declspec(dllimport) void ExitProcess(unsigned);
+void entry(void) { ExitProcess((unsigned)main()); }
+";
+
+/// The objects and executables of the programs, read by the tools of LLVM;
+/// the objects linked by `lld-link` with the entry of clang.
+#[test]
+fn objects_and_executables_are_read_and_linked_by_llvm() {
+    if !tools("COFF for ARM64", &["clang", "lld-link", "llvm-dlltool", "llvm-readobj", "llvm-objdump"]) {
+        return;
+    }
+    let dir = TempDir::new("llvm");
+    for (dll, functions) in
+        [(windows::KERNEL32, &windows::KERNEL32_FUNCTIONS[..]), (windows::BCRYPT, &windows::BCRYPT_FUNCTIONS)]
+    {
+        let stem = dll.trim_end_matches(".dll");
+        let def = dir.write(&format!("{stem}.def"), format!("LIBRARY {dll}\nEXPORTS\n{}\n", functions.join("\n")));
+        run(Command::new("llvm-dlltool")
+            .args(["-m", "arm64", "-d"])
+            .arg(def)
+            .arg("-l")
+            .arg(dir.0.join(format!("{stem}.lib"))));
+    }
+    let entry = dir.write("entry.c", ENTRY);
+    run(Command::new("clang")
+        .args(["--target=aarch64-pc-windows-msvc", "-O1", "-c"])
+        .arg(entry)
+        .arg("-o")
+        .arg(dir.0.join("entry.obj")));
+    let mut seen = (0, 0);
+    for (name, text) in programs() {
+        let m = parse::module(&text).unwrap();
+        let obj = dir.write(&format!("{name}.obj"), ryvex_codegen::write_object(&object(&m)).unwrap());
+        let printed = read(&obj);
+        let functions = m.functions.len();
+        let (packed, xdata) = unwinding(&printed);
+        assert!(packed + xdata >= functions, "{name}: {packed} + {xdata} for {functions} functions:\n{printed}");
+        seen = (seen.0 + packed, seen.1 + xdata);
+        let exe = dir.write(&format!("{name}.exe"), ryvex_a64::windows::compile_executable(&m).unwrap());
+        let printed = read(&exe);
+        assert!(printed.contains("Name: kernel32.dll"), "{name}: {printed}");
+        run(Command::new("lld-link")
+            .args(["/nologo", "/machine:arm64", "/subsystem:console", "/entry:entry", "/nodefaultlib"])
+            .arg(format!("/out:{}", dir.0.join(format!("{name}-lld.exe")).display()))
+            .arg(&obj)
+            .args(["entry.obj", "kernel32.lib", "bcrypt.lib"].map(|f| dir.0.join(f))));
+        read(&dir.0.join(format!("{name}-lld.exe")));
+    }
+    // Both kinds of information are written.
+    assert!(seen.0 > 0 && seen.1 > 0, "{seen:?}");
+}

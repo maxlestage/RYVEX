@@ -1,5 +1,5 @@
-/* signal.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. The
-   system has no signals: the library calls the functions for the
+/* signal.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
+   The system has no signals: the library calls the functions for the
    interruptions of the console, for the faults of the processor and for
    raise. */
 #ifndef __RYVEX_SIGNAL_H

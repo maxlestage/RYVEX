@@ -1,4 +1,4 @@
-/* locale.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. */
+/* locale.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll. */
 #ifndef __RYVEX_LOCALE_H
 #define __RYVEX_LOCALE_H
 

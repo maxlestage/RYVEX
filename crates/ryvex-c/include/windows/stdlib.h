@@ -1,4 +1,4 @@
-/* stdlib.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll.
+/* stdlib.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll.
 
    Defined here over what the library has: atoll, strtoll, strtoull, strtof,
    strtold, llabs, lldiv, _Exit. Left out: aligned_alloc (the memory of

@@ -1,4 +1,4 @@
-/* string.h for Windows on x86-64: provided by RYVEX, for msvcrt.dll. */
+/* string.h for Windows (x86-64, ARM64): provided by RYVEX, for msvcrt.dll. */
 #ifndef __RYVEX_STRING_H
 #define __RYVEX_STRING_H
 

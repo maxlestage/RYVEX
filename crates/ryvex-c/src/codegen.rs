@@ -693,7 +693,8 @@ impl<'a> FnGen<'a> {
         let fty = def.ty.clone();
         let entry = self.func.add_block();
         self.cur = entry;
-        let sig = abi::signature(&fty.params, &fty.ret, self.conv, self.types, None, false);
+        let named = (fty.variadic && self.conv.variadic_all_integers()).then_some(fty.params.len());
+        let sig = abi::signature(&fty.params, &fty.ret, self.conv, self.types, named, false);
         self.ret_class = sig.ret.clone();
         self.func.linkage = def.linkage;
         self.func.inline = def.inline;
@@ -809,6 +810,13 @@ impl<'a> FnGen<'a> {
             T::F64 if want == T::F32 => {
                 let i = self.cast_ir(CastOp::Bitcast, v, T::I64);
                 let i = self.cast_ir(CastOp::Trunc, i, T::I32);
+                self.cast_ir(CastOp::Bitcast, i, T::F32)
+            }
+            // A float received as its bits (the functions with variable
+            // arguments of Windows on ARM64).
+            T::I64 if want == T::F64 => self.cast_ir(CastOp::Bitcast, v, T::F64),
+            T::I64 if want == T::F32 => {
+                let i = self.cast_ir(CastOp::Trunc, v, T::I32);
                 self.cast_ir(CastOp::Bitcast, i, T::F32)
             }
             _ => self.resize(v, want, ty.is_signed()),
@@ -2033,8 +2041,10 @@ impl<'a> FnGen<'a> {
                 ir_args.push(zero);
             }
             // RISC-V, LoongArch, MIPS and SPARC pass variable float
-            // arguments in integer registers.
-            let float_as_int = self.conv.variable_floats_as_integers() && *va && fty.variadic;
+            // arguments in integer registers, Windows on ARM64 every float
+            // argument of a function with variable arguments.
+            let float_as_int =
+                fty.variadic && (self.conv.variadic_all_integers() || self.conv.variable_floats_as_integers() && *va);
             self.push_arg(&mut ir_args, v, t, class, float_as_int, loc)?;
         }
         if !sig.order.is_empty() {
@@ -2068,7 +2078,10 @@ impl<'a> FnGen<'a> {
             Class::Scalar(want) => {
                 let RV::Val(x) = v else { return err(loc, "internal error: a scalar argument") };
                 let mut x = self.widen_arg(*x, t, *want);
-                if float_as_int && want.is_float() {
+                if float_as_int && *want == T::F32 {
+                    x = self.cast_ir(CastOp::Bitcast, x, T::I32);
+                    x = self.cast_ir(CastOp::Zext, x, T::I64);
+                } else if float_as_int && want.is_float() {
                     x = self.cast_ir(CastOp::Bitcast, x, T::I64);
                 }
                 ir_args.push(x);
@@ -2124,7 +2137,15 @@ impl<'a> FnGen<'a> {
         ret_ty: &Type,
         loc: Loc,
     ) -> Result<RV> {
-        let sig = abi::signature(&fty.params, &fty.ret, self.conv, self.types, None, false);
+        let all_integers = self.conv.variadic_all_integers();
+        let sig = abi::signature(
+            &fty.params,
+            &fty.ret,
+            self.conv,
+            self.types,
+            all_integers.then_some(fty.params.len()),
+            false,
+        );
         let words = abi::variadic_words(self.conv, &sig);
         let (params, first) = (&words.params, words.first);
         let mut values = vec![];
@@ -2140,7 +2161,7 @@ impl<'a> FnGen<'a> {
                 let zero = self.zero_of(pad);
                 values.push(zero);
             }
-            self.push_arg(&mut values, v, t, class, false, loc)?;
+            self.push_arg(&mut values, v, t, class, all_integers, loc)?;
         }
         // The named values at their indices; zeros in the registers no
         // variable argument travels in.

@@ -33,7 +33,7 @@ pub const BUILTIN_HEADERS: &[(&str, &str)] = &[
     ("iso646.h", include_str!("../include/iso646.h")),
 ];
 
-/// The headers of the C library of Windows on x86-64, written for RYVEX
+/// The headers of the C library of Windows on x86-64 and ARM64, written for RYVEX
 /// against `msvcrt.dll`: the functions of C17 the library exports are
 /// declared, those it lacks and that C can express are defined in the
 /// headers as `static` functions, the others are left out.
@@ -654,6 +654,9 @@ pub fn predefined(target: Target) -> String {
             );
             if os == Os::Macos {
                 s.push_str("#define __arm64__ 1\n#define __arm64 1\n");
+            }
+            if os == Os::Windows {
+                s.push_str("#define _M_ARM64 1\n");
             }
         }
         Arch::Riscv64 | Arch::Wasm32 => s.push_str(

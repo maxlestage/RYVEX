@@ -35,6 +35,15 @@ pub enum Conv<'a> {
         /// arguments; `None` for the others.
         variadic: &'a dyn Fn(&str) -> Option<usize>,
     },
+    /// The convention of Windows, see [`classify_windows`].
+    Windows {
+        /// Whether the module defines a symbol: its functions are called as
+        /// the IR declares them.
+        defined: &'a dyn Fn(&str) -> bool,
+        /// The number of named parameters of a function of another module
+        /// that takes variable arguments; `None` for the others.
+        variadic: &'a dyn Fn(&str) -> Option<usize>,
+    },
 }
 
 impl Conv<'_> {
@@ -42,6 +51,7 @@ impl Conv<'_> {
         match self {
             Conv::Aapcs64 => Os::Linux,
             Conv::Darwin { .. } => Os::Macos,
+            Conv::Windows { .. } => Os::Windows,
         }
     }
 }
@@ -175,6 +185,34 @@ pub fn classify_darwin(types: &[Type], sret: bool, named: Option<usize>) -> (Vec
     (locs, stack.next_multiple_of(8))
 }
 
+/// The convention of Windows on ARM64: AAPCS64, but for a callee that takes
+/// variable arguments (`variadic`). Its arguments, the named ones too, all
+/// go in x0 to x7, floats as the bits they are, then on the stack, 8 bytes
+/// each: no float register carries any. The address of a result in memory
+/// stays in x8. Gives the places and the bytes of stack.
+pub fn classify_windows(types: &[Type], sret: bool, variadic: bool) -> (Vec<ArgLoc>, u32) {
+    if !variadic {
+        return classify(types, sret);
+    }
+    let (mut ni, mut stack) = (0, 0);
+    let locs = types
+        .iter()
+        .enumerate()
+        .map(|(i, &t)| {
+            if sret && i == 0 {
+                ArgLoc::Reg(X8)
+            } else if ni < 8 {
+                ni += 1;
+                ArgLoc::Reg(INT_ARGS[ni - 1])
+            } else {
+                stack += 8;
+                ArgLoc::Stack { off: stack - 8, m: if t.is_float() { mem_kind(t) } else { Mem::X } }
+            }
+        })
+        .collect();
+    (locs, stack)
+}
+
 /// The registers of the results of a call: integers in x0 then x1, floats in
 /// v0 then v1.
 pub fn result_regs(types: &[Type]) -> Vec<u8> {
@@ -306,6 +344,10 @@ impl Lower<'_> {
                 let named = callee.filter(|c| !defined(c)).and_then(variadic);
                 classify_darwin(types, sret, named)
             }
+            Conv::Windows { defined, variadic } => {
+                let named = callee.filter(|c| !defined(c)).and_then(variadic);
+                classify_windows(types, sret, named.is_some())
+            }
         }
     }
 
@@ -356,7 +398,13 @@ impl Lower<'_> {
         for (&a, loc) in args.iter().zip(&locs) {
             if let ArgLoc::Reg(p) = loc {
                 let r = self.reg(a);
-                self.mov(self.ty(a), Reg::phys(*p), r);
+                let t = self.ty(a);
+                if t.is_float() && *p < V0 {
+                    // A float in an integer register (Windows).
+                    self.e(Inst::FMovToInt { double: t == Type::F64, dst: Reg::phys(*p), src: r });
+                } else {
+                    self.mov(t, Reg::phys(*p), r);
+                }
                 arg_regs.push(Reg::phys(*p));
             }
         }
@@ -501,6 +549,9 @@ impl Lower<'_> {
                 }
             }
             I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::Sys(..) if self.conv.os() == Os::Windows => {
+                unreachable!("rewritten into calls by ryvex_codegen::windows::lower_sys")
+            }
             I::Sys(op, args) => {
                 let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();
                 // Linux: the number in x8, the arguments from x0; `zeroed`

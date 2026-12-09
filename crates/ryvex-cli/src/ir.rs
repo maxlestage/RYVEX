@@ -81,7 +81,8 @@ Options of build:
                    loongarch64, ppc64le, ppc64, mips64el, mips64, s390x, sparc64,
                    wasm32; or an architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
-                   ld64.lld), x86_64-windows (COFF and PE32+), x86_64-linux...;
+                   ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),
+                   x86_64-linux...;
                    compiler triples such as arm64-apple-macosx14.0 are read too
   -o PATH          output file (default: the file name without extension)
   --object         write a relocatable object for a system linker

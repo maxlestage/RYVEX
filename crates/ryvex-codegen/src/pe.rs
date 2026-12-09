@@ -15,10 +15,17 @@
 //!
 //! A symbol no object defines must be a function of one of the libraries
 //! given to the linker: a call to `name` goes through a jump to the address
-//! the loader writes for it, which `__imp_name` names. Nothing else of a
+//! the loader writes for it, which `__imp_name` names (`jmp [rip + ...]` on
+//! x86-64; `adrp x16`, `ldr x16`, `br x16` on AArch64, x16 being the
+//! register the convention leaves to such pieces of code). Nothing else of a
 //! library is linked: no variables, no C library start-up. The entry is
 //! called by the system as a function without arguments; the code of
-//! `ryvex-x64` for it calls `main` and `ExitProcess`.
+//! `ryvex-x64` and of `ryvex-a64` for it calls `main` and `ExitProcess`.
+//!
+//! An entry of `.pdata` has three words on x86-64: where the function
+//! starts and ends, and where its unwinding information is. On AArch64 it
+//! has two: where the function starts, and where its information is or the
+//! packed information itself (see [`coff::PACKED_PREFIX`]).
 //!
 //! The image carries no debug information, no resources and no signature.
 
@@ -82,9 +89,12 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
 /// do not define are functions of `dlls`.
 pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Result<Vec<u8>> {
     let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
-    if arch != Arch::X86_64 {
+    if !matches!(arch, Arch::X86_64 | Arch::Aarch64) {
         return Err(Error(format!("Windows executables are not linked for {} yet", arch.name())));
     }
+    let x64 = arch == Arch::X86_64;
+    // What fills the space between functions: `int3`, or zeros (`udf`).
+    let pad = if x64 { 0xcc } else { 0 };
     if objs.iter().any(|o| o.arch != arch) {
         return Err(Error("objects of different architectures".into()));
     }
@@ -106,7 +116,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     };
     for (oi, o) in objs.iter().enumerate() {
         for (fi, f) in o.functions.iter().enumerate() {
-            text.resize(text.len().next_multiple_of(f.align.max(1) as usize), 0xcc);
+            text.resize(text.len().next_multiple_of(f.align.max(1) as usize), pad);
             define(&f.name, f.linkage, oi, (0, text.len() as u32))?;
             code_spans.push((oi, fi, text.len()));
             text.extend_from_slice(&f.code);
@@ -116,18 +126,26 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     let mut data = vec![];
     let mut data_spans = vec![];
     // The functions that say how they are unwound: (object, function, where
-    // it says so in `.rdata`).
+    // it says so in `.rdata`, or the packed information).
     let mut unwind_spans = vec![];
     // Where each data object is: its section and its offset there.
     let mut data_place: Vec<Vec<(usize, u32)>> = objs.iter().map(|o| vec![(0, 0); o.data.len()]).collect();
     for (oi, o) in objs.iter().enumerate() {
         for (di, d) in o.data.iter().enumerate().filter(|(_, d)| !d.writable) {
+            let function_of = |function: &str| {
+                let f = o.functions.iter().find(|f| f.name == function);
+                f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))
+            };
+            if let Some((function, word)) = coff::packed_of(d) {
+                if x64 || word & 3 == 0 {
+                    return Err(Error(format!("@{}: not unwinding information of {}", d.name, arch.name())));
+                }
+                unwind_spans.push((oi, function_of(function)?, Err(word)));
+                continue;
+            }
             rdata.resize(rdata.len().next_multiple_of(d.align.max(1) as usize), 0);
             if let Some(function) = coff::unwind_of(d) {
-                let f = o.functions.iter().find(|f| f.name == function);
-                let f =
-                    f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))?;
-                unwind_spans.push((oi, f, rdata.len() as u32));
+                unwind_spans.push((oi, function_of(function)?, Ok(rdata.len() as u32)));
             }
             data_place[oi][di] = (1, rdata.len() as u32);
             rdata.extend_from_slice(&d.bytes);
@@ -237,14 +255,23 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
             idata[20 * i..20 * i + 20].copy_from_slice(&entry);
         }
     }
-    // One jump per imported function, after the code: `jmp [rip + address]`.
+    // One jump per imported function, after the code: `jmp [rip + address]`,
+    // or `adrp x16, address; ldr x16, [x16, address]; br x16`.
     let mut thunk_spans = vec![];
     for &(f, slot) in &thunks {
-        text.resize(text.len().next_multiple_of(8), 0xcc);
+        text.resize(text.len().next_multiple_of(8), pad);
         place.insert(f.to_string(), (0, text.len() as u32));
         thunk_spans.push((text.len(), slot));
-        text.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        if x64 {
+            text.extend_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        } else {
+            for word in [0x9000_0010u32, 0xf940_0210, 0xd61f_0200] {
+                text.extend_from_slice(&word.to_le_bytes());
+            }
+        }
     }
+    // An entry of `.pdata`: three words, or two on AArch64.
+    let entry_size = if x64 { 12 } else { 8 };
     // The sections that are not empty, each on its own pages.
     let read = coff::IMAGE_SCN_MEM_READ;
     let initialized = coff::IMAGE_SCN_CNT_INITIALIZED_DATA;
@@ -254,7 +281,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         (".data", initialized | read | coff::IMAGE_SCN_MEM_WRITE, data, data_zeros),
         (".idata", initialized | read | coff::IMAGE_SCN_MEM_WRITE, idata, 0),
         // Filled once the functions have their addresses.
-        (".pdata", initialized | read, vec![0; 12 * unwind_spans.len()], 0),
+        (".pdata", initialized | read, vec![0; entry_size * unwind_spans.len()], 0),
     ];
     let mut section_rva = [0u32; 5];
     // Where each one is among the sections of the image.
@@ -309,9 +336,20 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     // Relocations. The absolute addresses are noted for the loader.
     let mut based = vec![];
     for &(at, slot) in &thunk_spans {
-        let target = (section_rva[3] + slot) as i64;
-        let rel = target - (section_rva[0] as i64 + at as i64 + 6);
-        sections[section_index[0]].data[at + 2..at + 6].copy_from_slice(&(rel as i32).to_le_bytes());
+        let target = section_rva[3] + slot;
+        let code = &mut sections[section_index[0]].data;
+        if x64 {
+            let rel = target as i64 - (section_rva[0] as i64 + at as i64 + 6);
+            code[at + 2..at + 6].copy_from_slice(&(rel as i32).to_le_bytes());
+        } else {
+            let place = IMAGE_BASE + section_rva[0] as u64 + at as u64;
+            let target = IMAGE_BASE + target as u64;
+            elf::apply(RelocKind::A64AdrPage21, code, at, place, target)?;
+            // The offset in the page of an 8-byte word, in words.
+            let word = u32::from_le_bytes(code[at + 4..at + 8].try_into().expect("4 bytes"));
+            let word = word | (((target & 0xfff) as u32 >> 3) << 10);
+            code[at + 4..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
     }
     for &(oi, fi, at) in &code_spans {
         let f = &objs[oi].functions[fi];
@@ -347,14 +385,19 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         }
     }
     let entry_rva = rva_of(0, entry)?;
-    // `.pdata`: where each function starts and ends and where its unwinding
-    // information is, relative to the image, in the order of the addresses.
+    // `.pdata`: where each function starts (and ends, on x86-64) and where
+    // its unwinding information is, relative to the image, or the packed
+    // information; in the order of the addresses.
     let mut exception_dir = (0, 0);
     if !unwind_spans.is_empty() {
         let mut entries = vec![];
         for &(oi, f, info) in &unwind_spans {
             let begin = rva_of(oi, &f.name)?;
-            entries.push([begin, begin + f.code.len() as u32, section_rva[1] + info]);
+            let info = match info {
+                Ok(at) => section_rva[1] + at,
+                Err(word) => word,
+            };
+            entries.push(if x64 { vec![begin, begin + f.code.len() as u32, info] } else { vec![begin, info] });
         }
         entries.sort();
         let table = &mut sections[section_index[4]].data;
@@ -653,6 +696,74 @@ mod tests {
         let mut lost = sample();
         lost.data.push(unwind("nothing", &[1, 0, 0, 0]));
         assert!(link_executable(&[lost], "entry").is_err());
+    }
+
+    /// ARM64: each call reaches `adrp x16; ldr x16; br x16` through the
+    /// address of its function, and `.pdata` has two words an entry, the
+    /// second one the packed information itself or the address of `.xdata`.
+    #[test]
+    fn an_arm64_image_with_thunks_and_packed_information() {
+        let bl = |offset: u32, symbol: &str| CodeReloc {
+            offset,
+            kind: RelocKind::A64Call26,
+            symbol: symbol.into(),
+            addend: 0,
+        };
+        let ret = 0xd65f_03c0u32.to_le_bytes();
+        let mut code = [0x9400_0000u32, 0x9400_0000].iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        code.extend_from_slice(&ret);
+        let mut obj = sample();
+        obj.arch = Arch::Aarch64;
+        obj.functions = vec![
+            CompiledFunction {
+                name: "entry".into(),
+                linkage: Linkage::Export,
+                code,
+                relocs: vec![bl(0, "GetStdHandle"), bl(4, "ExitProcess")],
+                align: 16,
+            },
+            CompiledFunction {
+                name: "other".into(),
+                linkage: Linkage::Local,
+                code: ret.to_vec(),
+                relocs: vec![],
+                align: 16,
+            },
+        ];
+        let info = |prefix: &str, function: &str, bytes: &[u8]| Data {
+            name: format!("{prefix}{function}"),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 4,
+            bytes: bytes.to_vec(),
+            zeros: 0,
+            section: None,
+            relocs: vec![],
+        };
+        obj.data.push(info(coff::PACKED_PREFIX, "entry", &0x0060_000du32.to_le_bytes()));
+        obj.data.push(info(coff::UNWIND_PREFIX, "other", &[1, 0, 0, 0x08, 0xe4, 0xe4, 0xe4, 0xe4]));
+        let b = link_executable(&[obj], "entry").unwrap();
+        let pe = u32_at(&b, 0x3c) as usize;
+        assert_eq!(u16_at(&b, pe + 4), coff::IMAGE_FILE_MACHINE_ARM64);
+        let opt = pe + 24;
+        let dir = |n: usize| (u32_at(&b, opt + 112 + 8 * n), u32_at(&b, opt + 116 + 8 * n));
+        let (address, _) = dir(12);
+        let word = |rva: u32| u32_at(at_rva(&b, rva), 0);
+        for (call, slot) in [(0x1000u32, 0u32), (0x1004, 1)] {
+            let imm = (word(call) & 0x03ff_ffff) << 6;
+            let thunk = call.wrapping_add_signed(imm as i32 >> 4);
+            let (adrp, ldr, br) = (word(thunk), word(thunk + 4), word(thunk + 8));
+            assert_eq!((adrp & 0x9f00_001f, ldr & 0xffc0_03ff, br), (0x9000_0010, 0xf940_0210, 0xd61f_0200));
+            let pages = (((adrp >> 5) & 0x7_ffff) << 2 | (adrp >> 29) & 3) as i64;
+            let page = (thunk as i64 & !0xfff) + (pages << 43 >> 31);
+            assert_eq!(page + 8 * ((ldr >> 10) & 0xfff) as i64, (address + 8 * slot) as i64);
+        }
+        let (pdata, size) = dir(3);
+        assert_eq!(size, 16);
+        assert_eq!([word(pdata), word(pdata + 4)], [0x1000, 0x0060_000d]);
+        let other = word(pdata + 8);
+        assert_eq!(word(other), 0xd65f_03c0);
+        assert_eq!(at_rva(&b, word(pdata + 12))[..8], [1, 0, 0, 0x08, 0xe4, 0xe4, 0xe4, 0xe4]);
     }
 
     #[test]

@@ -98,7 +98,7 @@ en = {
   cibles_colonnes: ["Architecture" "Systems today"]
   cibles: [
     {t: "x86-64" s: "Linux · macOS · Windows" k: "prio"}
-    {t: "ARM64" s: "Linux · macOS" k: "prio"}
+    {t: "ARM64" s: "Linux · macOS · Windows" k: "prio"}
     {t: "RISC-V 64" s: "Linux" k: "prevu"}
     {t: "LoongArch64" s: "Linux" k: "prevu"}
     {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
@@ -354,7 +354,7 @@ fr = {
   cibles_colonnes: ["Architecture" "Systèmes aujourd'hui"]
   cibles: [
     {t: "x86-64" s: "Linux · macOS · Windows" k: "prio"}
-    {t: "ARM64" s: "Linux · macOS" k: "prio"}
+    {t: "ARM64" s: "Linux · macOS · Windows" k: "prio"}
     {t: "RISC-V 64" s: "Linux" k: "prevu"}
     {t: "LoongArch64" s: "Linux" k: "prevu"}
     {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
@@ -610,7 +610,7 @@ es = {
   cibles_colonnes: ["Arquitectura" "Sistemas hoy"]
   cibles: [
     {t: "x86-64" s: "Linux · macOS · Windows" k: "prio"}
-    {t: "ARM64" s: "Linux · macOS" k: "prio"}
+    {t: "ARM64" s: "Linux · macOS · Windows" k: "prio"}
     {t: "RISC-V 64" s: "Linux" k: "prevu"}
     {t: "LoongArch64" s: "Linux" k: "prevu"}
     {t: "PowerPC64 LE · BE" s: "Linux" k: "prevu"}
