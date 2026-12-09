@@ -749,11 +749,16 @@ impl Parser {
             }
         }
         let mut blocks = vec![];
+        let mut personality = None;
         if define {
             // Function attributes, section, comdat, personality... up to `{`.
             while !self.is_punct('{') {
                 if self.peek().is_none() {
                     return self.err(format!("@{name}: no body"));
+                }
+                if self.eat_ident("personality") {
+                    personality = Some(self.typed_const()?.1);
+                    continue;
                 }
                 self.pos += 1;
             }
@@ -763,7 +768,17 @@ impl Parser {
         } else {
             self.finish_line(line);
         }
-        self.module.functions.push(Function { name, linkage, ret, ret_attrs, params, varargs, blocks, line });
+        self.module.functions.push(Function {
+            name,
+            linkage,
+            ret,
+            ret_attrs,
+            params,
+            varargs,
+            personality,
+            blocks,
+            line,
+        });
         Ok(())
     }
 
@@ -805,7 +820,24 @@ impl Parser {
                         Tok::Ident(w) => w,
                         t => return self.err(format!("expected an instruction, found {}", show(&t))),
                     };
-                    if let Some(term) = self.terminator(&op)? {
+                    if op == "invoke" {
+                        // A call, the attributes of the callee, then the two blocks.
+                        let kind = self.call()?;
+                        while !(self.is_ident("to") && self.peek_at(1) == Some(&Tok::Ident("label".into()))) {
+                            if matches!(self.peek(), None | Some(Tok::Punct('}'))) {
+                                return self.err("an `invoke` without `to label`");
+                            }
+                            self.pos += 1;
+                        }
+                        self.pos += 1;
+                        let normal = self.label()?;
+                        self.expect_ident("unwind")?;
+                        let landing = self.label()?;
+                        insts.push(Inst { name: result, kind, line });
+                        let term = Term::Invoke(normal, landing);
+                        blocks.push(BasicBlock { name: block, insts: std::mem::take(&mut insts), term, line });
+                        name = None;
+                    } else if let Some(term) = self.terminator(&op)? {
                         blocks.push(BasicBlock { name: block, insts: std::mem::take(&mut insts), term, line });
                         name = None;
                     } else {
@@ -863,9 +895,8 @@ impl Parser {
                 Term::Switch { value, default, cases }
             }
             "unreachable" => Term::Unreachable,
-            "invoke" | "resume" | "catchswitch" | "catchret" | "cleanupret" | "callbr" | "indirectbr" => {
-                Term::Unsupported(op.to_string())
-            }
+            "resume" => Term::Resume(self.typed()?),
+            "catchswitch" | "catchret" | "cleanupret" | "callbr" | "indirectbr" => Term::Unsupported(op.to_string()),
             _ => return Ok(None),
         }))
     }
@@ -1073,6 +1104,28 @@ impl Parser {
                 self.expect_punct(',')?;
                 let ty = self.ty()?;
                 InstKind::VaArg { list, ty }
+            }
+            "landingpad" => {
+                self.ty()?;
+                let mut cleanup = false;
+                let mut clauses = vec![];
+                loop {
+                    if self.eat_ident("cleanup") {
+                        cleanup = true;
+                    } else if self.eat_ident("catch") {
+                        clauses.push(LandingClause::Catch(self.typed_const()?.1));
+                    } else if self.eat_ident("filter") {
+                        let line = self.line();
+                        clauses.push(LandingClause::Filter(match self.typed_const()?.1 {
+                            Const::Aggregate(items) => items.into_iter().map(|i| i.1).collect(),
+                            Const::Zero | Const::Undef | Const::Poison => vec![],
+                            _ => return Err(Error::new(line, "expected the types of a `filter`")),
+                        }));
+                    } else {
+                        break;
+                    }
+                }
+                InstKind::LandingPad { cleanup, clauses }
             }
             op => InstKind::Unsupported(op.to_string()),
         })

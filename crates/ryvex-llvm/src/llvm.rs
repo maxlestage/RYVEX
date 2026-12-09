@@ -245,8 +245,22 @@ pub enum InstKind {
         list: Typed,
         ty: Ty,
     },
+    /// `landingpad`: where an exception thrown through an `invoke` arrives.
+    LandingPad {
+        cleanup: bool,
+        clauses: Vec<LandingClause>,
+    },
     /// An instruction the translation does not handle, by name.
     Unsupported(String),
+}
+
+/// A clause of a `landingpad`, with the type information it names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LandingClause {
+    /// `catch ptr @type`, or `catch ptr null` for every exception.
+    Catch(Const),
+    /// `filter [n x ptr] [...]`: the types an exception specification lets through.
+    Filter(Vec<Const>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -268,7 +282,11 @@ pub enum Term {
         cases: Vec<(Const, String)>,
     },
     Unreachable,
-    /// A terminator the translation does not handle (`invoke`, `resume`...).
+    /// `invoke ... to label %normal unwind label %landing`: the call is the
+    /// last instruction of the block.
+    Invoke(String, String),
+    Resume(Typed),
+    /// A terminator the translation does not handle (`catchswitch`, `indirectbr`...).
     Unsupported(String),
 }
 
@@ -330,6 +348,8 @@ pub struct Function {
     pub ret_attrs: ParamAttrs,
     pub params: Vec<Param>,
     pub varargs: bool,
+    /// `personality ptr @routine`.
+    pub personality: Option<Const>,
     /// Empty for a declaration.
     pub blocks: Vec<BasicBlock>,
     pub line: u32,

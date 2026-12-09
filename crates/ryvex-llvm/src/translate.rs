@@ -471,6 +471,9 @@ pub(crate) struct Fx<'a, 'm> {
     /// The list of the blocks of the `alloca`s of a size known only when
     /// the program runs, if the function has any: see [`DYNAMIC_ALLOCA`].
     pub dynamic: Option<Value>,
+    /// The landing block of the `invoke` being translated: its call ends
+    /// its block.
+    unwind: Option<Block>,
 }
 
 pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
@@ -489,6 +492,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         va: None,
         swift_error: None,
         dynamic: None,
+        unwind: None,
     };
     let mut line = lf.line;
     fx.body(&mut line).map_err(|e| {
@@ -991,6 +995,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                     v.extend(cases.iter().map(|c| c.1.as_str()));
                     v
                 }
+                llvm::Term::Invoke(next, landing) => vec![next.as_str(), landing.as_str()],
                 _ => vec![],
             }
         }
@@ -1021,14 +1026,69 @@ impl<'a, 'm> Fx<'a, 'm> {
         }
         let first = self.blocks[&lf.blocks[0].name];
         self.f.blocks[self.entry.index()].term = Term::Jump(first);
+        self.f.personality = match &lf.personality {
+            Some(Const::Global(n)) => Some(symbol(n)),
+            Some(_) => return err("a personality that is not a function"),
+            None => None,
+        };
+        // An unwinding edge copies nothing, so a phi of a landing block is a
+        // slot for each of its values: written before each `invoke` that
+        // unwinds to the block, read after its `landingpad`.
+        let mut landing_phis: HashMap<&str, Vec<(&llvm::Inst, Vec<Value>)>> = HashMap::new();
+        for &b in &post {
+            let block = &lf.blocks[b];
+            let Some(at) = block.insts.iter().position(|i| matches!(i.kind, InstKind::LandingPad { .. })) else {
+                continue;
+            };
+            let mut phis = vec![];
+            for inst in &block.insts[..at] {
+                let InstKind::Phi { ty, .. } = &inst.kind else {
+                    *line = inst.line;
+                    return err("an instruction before the `landingpad` of its block");
+                };
+                let slots = self.leaves(ty)?.iter().map(|_| self.slot(8, 8)).collect::<Result<Vec<_>, _>>()?;
+                phis.push((inst, slots));
+            }
+            landing_phis.insert(block.name.as_str(), phis);
+        }
         for &b in &post {
             let block = &lf.blocks[b];
             self.cur = self.blocks[&block.name];
-            for inst in &block.insts {
+            let phis = landing_phis.get(block.name.as_str());
+            let mut insts: Vec<&'m llvm::Inst> = block.insts.iter().collect();
+            if let Some(phis) = phis {
+                // The landing pad first, then what stands for the phis.
+                insts.rotate_left(phis.len());
+                insts.truncate(insts.len() - phis.len());
+            }
+            for (i, inst) in insts.iter().enumerate() {
                 *line = inst.line;
+                if let (llvm::Term::Invoke(_, landing), true) = (&block.term, i + 1 == insts.len()) {
+                    for (phi, slots) in landing_phis.get(landing.as_str()).into_iter().flatten() {
+                        let InstKind::Phi { ty, incoming } = &phi.kind else { unreachable!() };
+                        let Some((op, _)) = incoming.iter().find(|i| i.1 == block.name) else {
+                            return err(format!("a phi of %{landing} has no value from %{}", block.name));
+                        };
+                        let vals = self.operand(ty, op)?;
+                        for (&v, &s) in vals.iter().zip(slots) {
+                            self.store(v, s, 0);
+                        }
+                    }
+                    self.unwind = Some(self.block_of(landing)?);
+                }
                 let r = self.inst(&inst.kind)?;
                 if let Some(name) = &inst.name {
                     self.vals.insert(name.clone(), r);
+                }
+                if let (Some(phis), 0) = (phis, i) {
+                    for (phi, slots) in phis {
+                        let InstKind::Phi { ty, .. } = &phi.kind else { unreachable!() };
+                        let leaves = self.leaves(ty)?;
+                        let r = leaves.iter().zip(slots).map(|(l, &s)| self.load(l.ty, s, 0)).collect();
+                        if let Some(name) = &phi.name {
+                            self.vals.insert(name.clone(), r);
+                        }
+                    }
                 }
             }
             *line = block.line;
@@ -1174,7 +1234,7 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     fn term(&mut self, t: &llvm::Term) -> Result<(), Error> {
-        if let (llvm::Term::Ret(_), Some(list)) = (t, self.dynamic) {
+        if let (llvm::Term::Ret(_) | llvm::Term::Resume(_), Some(list)) = (t, self.dynamic) {
             let null = self.zero(Type::Ptr);
             self.push(Inst::Call(DYNAMIC_RELEASE.into(), vec![list, null], false), None);
         }
@@ -1226,10 +1286,24 @@ impl<'a, 'm> Fx<'a, 'm> {
                 Term::Switch(v, list, self.block_of(default)?)
             }
             llvm::Term::Unreachable => Term::Trap,
+            // The call ended its block when it was one that may unwind: an
+            // intrinsic was not.
+            llvm::Term::Invoke(next, _) => {
+                self.unwind = None;
+                Term::Jump(self.block_of(next)?)
+            }
+            llvm::Term::Resume(v) => match self.typed(v)?.first() {
+                Some(&exception) if self.ty(exception) == Type::Ptr => Term::Resume(exception),
+                _ => return err("`resume` of a value that does not start with a pointer"),
+            },
             llvm::Term::Unsupported(op) => {
-                return err(format!(
-                    "`{op}` is not supported (exceptions and indirect branches; compile C++ with -fno-exceptions)"
-                ));
+                let what = match op.as_str() {
+                    "catchswitch" | "catchret" | "cleanupret" => {
+                        "the exceptions of Windows (funclets); the Itanium ones (`invoke`, `landingpad`) are"
+                    }
+                    _ => "indirect branches",
+                };
+                return err(format!("`{op}` is not supported ({what})"));
             }
         };
         self.f.blocks[self.cur.index()].term = term;
@@ -1481,9 +1555,29 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             InstKind::Fence => vec![],
             InstKind::VaArg { .. } => return err("the va_arg instruction is not supported"),
+            InstKind::LandingPad { cleanup, clauses } => {
+                let name = |c: &Const| match c {
+                    Const::Global(n) => Ok(symbol(n)),
+                    _ => err("a type of a `landingpad` that is not a global"),
+                };
+                let mut list = vec![];
+                for c in clauses {
+                    list.push(match c {
+                        llvm::LandingClause::Catch(Const::Null | Const::Zero) => ryvex_ir::Clause::Catch(None),
+                        llvm::LandingClause::Catch(c) => ryvex_ir::Clause::Catch(Some(name(c)?)),
+                        llvm::LandingClause::Filter(types) => {
+                            ryvex_ir::Clause::Filter(types.iter().map(name).collect::<Result<_, _>>()?)
+                        }
+                    });
+                }
+                let exception = self.push(Inst::LandingPad { cleanup: *cleanup, clauses: list }, Some(Type::Ptr));
+                vec![exception, self.push(Inst::Result(exception, 1), Some(Type::I32))]
+            }
             InstKind::Unsupported(op) => {
                 let what = match op.as_str() {
-                    "landingpad" | "catchpad" | "cleanuppad" => " (exceptions; compile C++ with -fno-exceptions)",
+                    "catchpad" | "cleanuppad" => {
+                        " (the exceptions of Windows, funclets; the Itanium ones, `invoke` and `landingpad`, are)"
+                    }
                     _ => "",
                 };
                 return err(format!("the instruction `{op}` is not supported{what}"));
@@ -2030,6 +2124,12 @@ impl<'a, 'm> Fx<'a, 'm> {
         for (n, &t) in extra.iter().enumerate() {
             out.push(self.push(Inst::Result(call, n as u32 + 1), Some(t)));
         }
+        // An `invoke`: the call ends its block, what follows runs when it returns.
+        if let Some(landing) = self.unwind.take() {
+            let next = self.f.add_block();
+            self.f.blocks[self.cur.index()].term = Term::Invoke(next, landing);
+            self.cur = next;
+        }
         Ok(out)
     }
 
@@ -2043,6 +2143,9 @@ impl<'a, 'm> Fx<'a, 'm> {
     ) -> Result<Vec<Value>, Error> {
         if self.cx.arch != Arch::X86_64 {
             return err("the Swift calling convention is imported for x86-64 only");
+        }
+        if self.unwind.is_some() {
+            return err("an `invoke` in the Swift calling convention is not supported");
         }
         let sret = args.first().is_some_and(|a| a.attrs.sret.is_some());
         let mut call_args = vec![];

@@ -9,7 +9,7 @@
 
 use crate::Error;
 use crate::layout::{container, show};
-use crate::llvm::{Arg, Ty};
+use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Sc};
 use ryvex_ir::{BinOp, CastOp, ICond, Inst, Type, Value};
 
@@ -101,6 +101,13 @@ impl Fx<'_, '_> {
                     return err(format!("the intrinsic @{name} is not supported{hint}"));
                 }
                 return self.arg(a(0)?);
+            }
+            // The number a `landingpad` gives for a type it catches.
+            "eh" if two == "eh.typeid" => {
+                let Operand::Const(Const::Global(n)) = &a(0)?.value else {
+                    return err(format!("@{name} of a type that is not a global"));
+                };
+                return Ok(vec![self.push(Inst::TypeId(crate::consts::symbol(n)), Some(Type::I32))]);
             }
             "allow" => return Ok(vec![self.iconst(Type::I8, 1)]),
             "is" if two == "is.constant" => return Ok(vec![self.iconst(Type::I8, 0)]),

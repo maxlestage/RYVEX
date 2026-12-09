@@ -333,16 +333,116 @@ fn errors_carry_line_numbers() {
 
 #[test]
 fn reports_unsupported_constructs() {
+    // The exceptions of Windows: funclets.
     let e = error(
-        "declare void @f()\ndeclare i32 @__gxx_personality_v0(...)\n\
-         define void @g() personality ptr @__gxx_personality_v0 {\n  invoke void @f() to label %a unwind label %b\n\
-         a:\n  ret void\nb:\n  %l = landingpad { ptr, i32 } cleanup\n  resume { ptr, i32 } %l\n}\n",
+        "declare void @f()\ndeclare i32 @__CxxFrameHandler3(...)\n\
+         define void @g() personality ptr @__CxxFrameHandler3 {\n  invoke void @f() to label %a unwind label %b\n\
+         a:\n  ret void\nb:\n  %s = catchswitch within none [label %c] unwind to caller\n\
+         c:\n  %p = catchpad within %s [ptr null, i32 64, ptr null]\n  catchret from %p to label %a\n}\n",
     );
-    assert!(e.message.contains("exceptions"), "{e}");
+    assert!(e.message.contains("`catchswitch` is not supported") && e.message.contains("funclets"), "{e}");
+    assert_eq!(e.line, 8, "{e}");
     let e = error("define void @g() {\n  call void asm sideeffect \"nop\", \"\"()\n  ret void\n}\n");
     assert_eq!(e.line, 2, "{e}");
     let e = error("target triple = \"aarch64-unknown-linux-gnu\"\ndefine void @g() {\n  ret void\n}\n");
     assert!(e.message.contains("aarch64"), "{e}");
+}
+
+/// `invoke`, `landingpad`, `resume`, the personality and
+/// `llvm.eh.typeid.for`: the call ends its block, the phi of the landing
+/// block is a slot written before each call, the pair of the landing pad is
+/// the exception and the selector.
+#[test]
+fn imports_calls_that_may_unwind() {
+    let text = r#"
+@_ZTIi = external constant ptr
+@_ZTId = external constant ptr
+
+declare i32 @__gxx_personality_v0(...)
+declare i32 @llvm.eh.typeid.for.p0(ptr)
+declare void @llvm.donothing()
+
+define void @may_throw(i32 %x) {
+  ret void
+}
+
+define i32 @value(i32 %x) {
+  ret i32 %x
+}
+
+define i32 @guard(i32 %x) personality ptr @__gxx_personality_v0 {
+entry:
+  %y = add i32 %x, 1
+  invoke void @may_throw(i32 %x)
+          to label %ok unwind label %lp, !dbg !1
+
+ok:
+  %r = invoke i32 @value(i32 %y) #0
+          to label %quiet unwind label %lp
+
+quiet:
+  invoke void @llvm.donothing()
+          to label %done unwind label %other
+
+done:
+  ret i32 %r
+
+lp:
+  %where = phi i32 [ 1, %entry ], [ %y, %ok ]
+  %l = landingpad { ptr, i32 }
+          cleanup
+          catch ptr @_ZTIi
+          filter [2 x ptr] [ptr @_ZTIi, ptr @_ZTId]
+  %sel = extractvalue { ptr, i32 } %l, 1
+  %id = call i32 @llvm.eh.typeid.for.p0(ptr @_ZTIi)
+  %is = icmp eq i32 %sel, %id
+  br i1 %is, label %caught, label %out
+
+caught:
+  ret i32 %where
+
+out:
+  %e = extractvalue { ptr, i32 } %l, 0
+  %again = insertvalue { ptr, i32 } poison, ptr %e, 0
+  %both = insertvalue { ptr, i32 } %again, i32 %sel, 1
+  resume { ptr, i32 } %both
+
+other:
+  %c = landingpad { ptr, i32 }
+          catch ptr null
+  ret i32 0
+}
+
+define i32 @main() {
+  %r = call i32 @guard(i32 41)
+  ret i32 %r
+}
+"#;
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
+    verify::module(&m).unwrap();
+    let f = m.function("guard").unwrap();
+    let printed = f.to_string();
+    for line in [
+        "fn @guard(i32) -> i32 personality @__gxx_personality_v0 {",
+        "landingpad cleanup, catch @_ZTIi, filter [@_ZTIi, @_ZTId]\n",
+        "= typeid @_ZTIi\n",
+        "  resume v",
+    ] {
+        assert!(printed.contains(line), "{line:?} is not in\n{printed}");
+    }
+    // Two calls that may unwind; the intrinsic is not one, so nothing
+    // reaches its landing block, which the optimizer removes.
+    assert_eq!(f.blocks.iter().filter(|b| matches!(b.term, ryvex_ir::Term::Invoke(..))).count(), 2, "{printed}");
+    assert_eq!(printed.matches("landingpad").count(), 2, "{printed}");
+    assert!(!printed.contains("phi"), "{printed}");
+    let mut opt = m.clone();
+    ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O1);
+    let f = opt.function("guard").unwrap();
+    assert_eq!(f.catch_types(), [Some("_ZTIi".to_string()), Some("_ZTId".to_string())]);
+    let printed = f.to_string();
+    assert_eq!(printed.matches("landingpad").count(), 1, "{printed}");
+    assert_eq!(printed.matches("invoke").count(), 2, "{printed}");
+    assert_eq!(run(text), (String::new(), 42));
 }
 
 #[test]

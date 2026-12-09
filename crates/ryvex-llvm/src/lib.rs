@@ -22,9 +22,19 @@
 //! object links with `swiftc prog.o -Xclang-linker -no-pie`. Asynchronous
 //! functions (`swifttailcc`, `swiftasync`) are refused.
 //!
+//! Exceptions (C++, Rust with `panic=unwind`): `invoke`, `landingpad`,
+//! `resume`, the `personality` of a function and `llvm.eh.typeid.for` become
+//! the calls that may unwind of the IR ([`ryvex_ir::Term::Invoke`],
+//! [`ryvex_ir::Inst::LandingPad`]). A phi of a landing block becomes a slot
+//! of the frame, written before each call that unwinds to the block. The
+//! backends for x86-64, AArch64 and RISC-V Linux write the tables the
+//! unwinder of the system reads. The funclets of Windows (`catchswitch`,
+//! `catchpad`, `cleanuppad`...) are refused.
+//!
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its
-//! function returns.
+//! function returns or resumes an exception; a function an exception leaves
+//! without a landing pad does not give it back.
 //!
 //! ```no_run
 //! let text = std::fs::read_to_string("prog.ll").unwrap();

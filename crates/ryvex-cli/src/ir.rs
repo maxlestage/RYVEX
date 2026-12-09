@@ -13,8 +13,10 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
 FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
 rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
 optimizer and backends do the rest. An executable built from LLVM IR is
-linked with the system C compiler (cc), so it can use libc; one from Swift
-(swiftc -emit-ir, x86-64) with swiftc, for the Swift runtime.
+linked with the system C compiler (cc), so it can use libc; one from C++
+with c++, for the C++ runtime; one from Swift (swiftc -emit-ir, x86-64)
+with swiftc, for the Swift runtime. Exceptions of C++ and panics of Rust
+unwind in the code for x86-64, AArch64 and RISC-V Linux.
 
 FILE may also be a WebAssembly module (.wasm): it is validated and compiled
 ahead of time, with bounds checks and wasm traps, its start function, and
@@ -465,7 +467,13 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             return Err("-g is for files of the RYVEX IR".into());
         }
         link_with_cc(&m, arch, &out)?;
-        let linker = if m.functions.iter().any(|f| f.uses_swift()) { "swiftc" } else { "cc" };
+        let linker = if m.functions.iter().any(|f| f.uses_swift()) {
+            "swiftc"
+        } else if uses_cxx(&m) {
+            "c++"
+        } else {
+            "cc"
+        };
         eprintln!("     ryvex wrote {} ({}, linked by {linker})", out.display(), target.name());
         return Ok(ExitCode::SUCCESS);
     }
@@ -490,9 +498,26 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Whether a module needs the C++ runtime: it names, without defining it,
+/// the C++ personality or a function of the C++ library (exceptions,
+/// `new` and `delete`, `std`).
+fn uses_cxx(m: &ryvex_ir::Module) -> bool {
+    const RUNTIME: [&str; 9] =
+        ["__gxx_personality_v0", "__cxa_", "_ZSt", "_ZNSt", "_ZNKSt", "_Znw", "_Zna", "_Zdl", "_Zda"];
+    let runtime = |s: &str| RUNTIME.iter().any(|p| s.starts_with(p)) && !m.defines(s);
+    m.functions.iter().any(|f| {
+        f.personality.as_deref().is_some_and(runtime)
+            || f.insts.iter().any(|i| match &i.inst {
+                ryvex_ir::Inst::Call(s, ..) | ryvex_ir::Inst::Addr(s) => runtime(s),
+                _ => false,
+            })
+    }) || m.data.iter().any(|d| d.relocs.iter().any(|r| runtime(&r.symbol)))
+}
+
 /// Compiles to an object and links it with the system C compiler, as a
-/// program from an LLVM front-end expects (libc, libm, its start files). The
-/// object is written in a directory destroyed at the end.
+/// program from an LLVM front-end expects (libc, libm, its start files); with
+/// the C++ compiler (`c++`, or the one `CXX` names) when the module needs
+/// the C++ runtime. The object is written in a directory destroyed at the end.
 pub(crate) fn link_with_cc(m: &ryvex_ir::Module, arch: ryvex_codegen::Arch, out: &Path) -> Result<(), String> {
     if Some(arch) != ryvex_codegen::Arch::host() || ryvex_codegen::Os::host() != Some(ryvex_codegen::Os::Linux) {
         return Err(format!("this host cannot link {} executables: use --object and a cross linker", arch.name()));
@@ -507,6 +532,8 @@ pub(crate) fn link_with_cc(m: &ryvex_ir::Module, arch: ryvex_codegen::Arch, out:
             // the Swift compiler links it.
             let (cc, flags): (String, &[&str]) = if m.functions.iter().any(|f| f.uses_swift()) {
                 (std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into()), &["-Xclang-linker", "-no-pie", "-lm"])
+            } else if uses_cxx(m) {
+                (std::env::var("CXX").unwrap_or_else(|_| "c++".into()), &["-no-pie", "-lm"])
             } else {
                 (std::env::var("CC").unwrap_or_else(|_| "cc".into()), &["-no-pie", "-lm"])
             };
