@@ -879,11 +879,12 @@ impl Fx<'_, '_> {
     }
 
     /// Refuses a function of the compiler's library on `i128` where the
-    /// program has none: on Windows it is linked with `msvcrt.dll` alone,
-    /// and the library of clang there takes and returns its `i128`s in
-    /// another way (through addresses, and in xmm0).
+    /// program has none: on Windows (x86-64 and ARM64) it is linked with
+    /// `msvcrt.dll` alone, and on x86-64 the library of clang takes and
+    /// returns its `i128`s in another way there (through addresses, and in
+    /// xmm0).
     fn wide_library(&self, f: &str) -> Result<(), Error> {
-        if self.cx.abi == Abi::Win64 {
+        if self.cx.abi.windows() {
             return err(format!(
                 "this operation on i128 calls @{f} of a compiler's library, which a Windows program does not have"
             ));

@@ -621,6 +621,10 @@ fn llvm_program(
             ryvex_codegen::write_object(&ryvex_x64::X64.compile_for(m, Os::Windows)?)
         }
         (Os::Windows, Arch::X86_64) => ryvex_x64::win64::compile_c_executable(m, &[]),
+        (Os::Windows, Arch::Aarch64) if object => {
+            ryvex_codegen::write_object(&ryvex_a64::windows::compile(m, &ryvex_a64::windows::variadic())?)
+        }
+        (Os::Windows, Arch::Aarch64) => ryvex_a64::windows::compile_c_executable(m, &[]),
         _ => Err(ryvex_codegen::Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
     }
 }

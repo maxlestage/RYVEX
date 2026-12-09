@@ -28,6 +28,12 @@
 //!   to a function of another module, see [`crate::Imported::variadic`]);
 //! - AArch64 keeps whole, in registers or on the stack, a value clang
 //!   passes as an array, and an `i128` ([`settle`]);
+//! - Windows on ARM64 is AAPCS64 but for the functions with variable
+//!   arguments: every argument of a call to one, the named ones too, is in
+//!   x0 to x7 then in 8-byte words of the stack, floats as their bits
+//!   ([`Pass::FloatAsInt`]), and such a function finds them so. The
+//!   address of a `sret` result is in x8, unless it is `inreg` (a method of
+//!   C++), where it is a pointer like the others;
 //! - LoongArch passes as RISC-V does;
 //! - PowerPC64 (ELFv2, of either byte order) and MIPS64 (n64) give each
 //!   argument a doubleword, the first eight in registers: `byval` bytes are
@@ -68,6 +74,9 @@ pub enum Abi {
     Aapcs64,
     /// AAPCS64 as macOS changes it.
     Apple64,
+    /// AAPCS64 as Windows changes it: the functions with variable arguments
+    /// take every argument in integer registers and words of the stack.
+    WinA64,
     /// RISC-V LP64D.
     Lp64d,
     /// LoongArch LP64D.
@@ -90,6 +99,7 @@ impl Abi {
             (Arch::X86_64, Os::Windows) => Abi::Win64,
             (Arch::Aarch64, Os::Linux) => Abi::Aapcs64,
             (Arch::Aarch64, Os::Macos) => Abi::Apple64,
+            (Arch::Aarch64, Os::Windows) => Abi::WinA64,
             (Arch::Riscv64, Os::Linux) => Abi::Lp64d,
             (Arch::Loongarch64, Os::Linux) => Abi::La64,
             (Arch::Ppc64le | Arch::Ppc64, Os::Linux) => Abi::Elfv2,
@@ -119,13 +129,19 @@ impl Abi {
 
     /// Whether a variable float is passed as an integer.
     fn variable_floats_as_ints(self) -> bool {
-        matches!(self, Abi::Lp64d | Abi::La64 | Abi::Elfv2 | Abi::N64 | Abi::V9)
+        matches!(self, Abi::Lp64d | Abi::La64 | Abi::Elfv2 | Abi::N64 | Abi::V9 | Abi::WinA64)
     }
 
     /// Whether the address of a `sret` result travels in a register of its
     /// own (x8): the `sret` flag of the IR.
     pub fn sret_register(self) -> bool {
-        matches!(self, Abi::Aapcs64 | Abi::Apple64)
+        matches!(self, Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64)
+    }
+
+    /// The conventions of Windows, whose programs have `msvcrt.dll` for
+    /// their only library.
+    pub fn windows(self) -> bool {
+        matches!(self, Abi::Win64 | Abi::WinA64)
     }
 
     /// Whether a function gives back the address of its `sret` result.
@@ -261,7 +277,8 @@ fn widened(abi: Abi, bits: u32, attrs: &ParamAttrs) -> Option<Type> {
 
 /// How a parameter or an argument of type `ty` is passed. `variadic` is
 /// `None` for a named one; for a variable argument, whether the backend is
-/// told so (see [`Pass::Slot`]).
+/// told so (see [`Pass::Slot`]). On Windows on ARM64 every argument of a
+/// function with variable arguments is passed as a variable one.
 pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -> Result<Pass, Error> {
     if let Some(a) = &attrs.unsupported {
         return Err(Error::new(0, format!("parameters `{a}` are not supported")));
@@ -270,7 +287,7 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
     if let Some(t) = &attrs.byval {
         let size = lay.size(t)?;
         return Ok(match abi {
-            Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::Lp64d => Pass::ByVal { size, stack: true },
+            Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 | Abi::Lp64d => Pass::ByVal { size, stack: true },
             Abi::Elfv2 | Abi::N64 => Pass::ByVal { size, stack: false },
             Abi::Win64 | Abi::La64 | Abi::S390x | Abi::V9 => Pass::Copy { size, align: lay.align(t)? },
         });
@@ -304,6 +321,19 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
                 [l] => Pass::FloatAsInt(l.ty),
                 // The RISC-V front-ends never write such an argument.
                 _ if abi == Abi::Lp64d => Pass::Leaves(leaves),
+                // LLVM passes a vector of floats in a float register, which
+                // no argument of such a call takes; clang gives a structure
+                // of floats as integers.
+                _ if abi == Abi::WinA64 => {
+                    return Err(Error::new(
+                        0,
+                        format!(
+                            "an argument of type {} of a function with variable arguments (Windows on ARM64) \
+                             is not supported: clang passes structures of floats as integers",
+                            show(ty)
+                        ),
+                    ));
+                }
                 _ => Pass::Words { size: lay.size(ty)?, stack: false },
             });
         }
@@ -370,7 +400,7 @@ pub fn halves(passes: &mut [Pass], named: usize) -> Result<(), Error> {
 ///   starts at a multiple of 16 of the stack, after a word that is not used.
 pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> Result<Settled, Error> {
     let apple = match lay.abi {
-        Abi::Aapcs64 => false,
+        Abi::Aapcs64 | Abi::WinA64 => false,
         Abi::Apple64 => true,
         _ => return Ok(Settled::default()),
     };
@@ -388,7 +418,10 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
             continue;
         }
         let pieces = pass.pieces();
-        if !matches!(pass, Pass::Leaves(_) | Pass::Widened { .. }) {
+        // Windows: a float among the arguments of a function with variable
+        // arguments, which takes an integer register as an integer does.
+        let int = matches!(pass, Pass::FloatAsInt(_));
+        if !matches!(pass, Pass::Leaves(_) | Pass::Widened { .. }) && !int {
             // Bytes or variable arguments that go to the stack.
             stack = stack.next_multiple_of(8);
             if apple && matches!(pass, Pass::Words { .. }) && lay.align(ty)? == 16 && stack % 16 == 8 {
@@ -562,6 +595,9 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
             ..Placed::default()
         };
     }
+    if abi == Abi::WinA64 && variadic {
+        return place_windows_variadic(pieces);
+    }
     if let Some(registers) = abi.positions() {
         // The named parameters, then a word for each position left in the
         // registers and for the first ones of the stack.
@@ -603,7 +639,12 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
         placed.pads.push((placed.types.len(), Type::I64));
         placed.types.push(Type::I64);
     }
-    for _ in nf..nf_max {
+    // Windows on ARM64 calls a function of the C library with variable
+    // arguments with every argument in integer registers, then on the
+    // stack: there a dummy float would take a word of the stack. The
+    // arguments of such calls are all integers.
+    let floats = abi != Abi::WinA64 || variadic || pieces.iter().any(|p| p.ty.is_float());
+    for _ in nf..if floats { nf_max } else { nf } {
         placed.pads.push((placed.types.len(), Type::F64));
         placed.types.push(Type::F64);
     }
@@ -624,6 +665,34 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
                 placed.int_regs.push(i);
             }
         }
+    }
+    placed
+}
+
+/// A function with variable arguments of Windows on ARM64, whose pieces are
+/// all integers: the named ones in x0 to x7 then on the stack, and a word
+/// for each register left and for the first ones of the stack. A value
+/// that went whole to the stack while registers were left closed them: the
+/// variable arguments come after it, on the stack.
+fn place_windows_variadic(pieces: &[Piece]) -> Placed {
+    let (registers, _) = arg_regs(Abi::WinA64);
+    let mut placed = Placed::default();
+    let mut taken = 0;
+    for p in pieces {
+        if p.stack {
+            while taken < registers {
+                placed.pads.push((placed.types.len(), Type::I64));
+                placed.types.push(Type::I64);
+                taken += 1;
+            }
+        }
+        placed.order.push(placed.types.len());
+        placed.types.push(p.ty);
+        taken += 1;
+    }
+    for _ in 0..registers.saturating_sub(taken) + VA_STACK_WORDS {
+        placed.va_words.push(placed.types.len());
+        placed.types.push(Type::I64);
     }
     placed
 }

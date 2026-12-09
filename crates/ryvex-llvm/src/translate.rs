@@ -134,9 +134,12 @@ fn swift_signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
 }
 
 /// Whether the first of the pieces of the parameters is the address of the
-/// result that AArch64 passes in x8: a `sret` parameter.
+/// result that AArch64 passes in x8: a `sret` parameter, which on Windows
+/// is not `inreg` (that one is a pointer like the others).
 fn sret_first(abi: Abi, first: Option<&ParamAttrs>, pieces: &[abi::Piece]) -> bool {
-    abi.sret_register() && first.is_some_and(|a| a.sret.is_some()) && pieces.first().map(|p| p.ty) == Some(Type::Ptr)
+    abi.sret_register()
+        && first.is_some_and(|a| a.sret.is_some() && !(a.inreg && abi == Abi::WinA64))
+        && pieces.first().map(|p| p.ty) == Some(Type::Ptr)
 }
 
 /// What every function of a module shares.
@@ -239,8 +242,11 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     }
     let mut passes = vec![];
     let mut pieces = vec![];
+    // Windows on ARM64 passes every argument of a function with variable
+    // arguments as a variable one.
+    let variable = (f.varargs && abi == Abi::WinA64).then_some(false);
     for p in &f.params {
-        passes.push(abi::pass(lay, &p.ty, &p.attrs, None)?);
+        passes.push(abi::pass(lay, &p.ty, &p.attrs, variable)?);
     }
     abi::halves(&mut passes, f.params.len())?;
     let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
@@ -1052,7 +1058,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                     }
                     self.load_value(&p.ty, s)?
                 }
-                Pass::FloatAsInt(_) | Pass::Slot { .. } => unreachable!("only variadic arguments"),
+                // A named float of a function with variable arguments of
+                // Windows on ARM64.
+                Pass::FloatAsInt(t) => {
+                    let bits = if *t == Type::F32 { self.resize(mine[0], Type::I32) } else { mine[0] };
+                    vec![self.cast(CastOp::Bitcast, bits, *t)]
+                }
+                Pass::Slot { .. } => unreachable!("only variadic arguments"),
                 Pass::Padded(_) | Pass::Stack(_) => unreachable!("one word before a value"),
             };
             if p.attrs.sret.is_some() && sig.sret_ret {
@@ -1083,7 +1095,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             self.cx.dynamic_allocas.set(true);
         }
         if lf.varargs {
-            self.va_area(&sig.placed, &params, sig.settled)?;
+            self.va_area(&sig.placed, &params, sig.settled, sig.sret)?;
         }
         // The blocks, in reverse postorder.
         let index: HashMap<&str, usize> = lf.blocks.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
@@ -1232,7 +1244,8 @@ impl<'a, 'm> Fx<'a, 'm> {
     }
 
     /// Keeps the arguments of a variadic function where `va_start` finds them.
-    fn va_area(&mut self, placed: &Placed, params: &[Value], settled: abi::Settled) -> Result<(), Error> {
+    /// With `sret`, the first parameter is the address of the result, in x8.
+    fn va_area(&mut self, placed: &Placed, params: &[Value], settled: abi::Settled, sret: bool) -> Result<(), Error> {
         let closed = settled.closed;
         // On AArch64, whether the variable arguments on the stack start 8
         // bytes past a multiple of 16: where a value aligned on 16 bytes is
@@ -1298,10 +1311,12 @@ impl<'a, 'm> Fx<'a, 'm> {
             // at the address its place would have in memory, a multiple of
             // 16 for an even place, where a value aligned on 16 bytes is
             // looked for.
-            Abi::Win64 | Abi::Apple64 | Abi::Elfv2 | Abi::N64 | Abi::V9 => {
+            Abi::Win64 | Abi::WinA64 | Abi::Apple64 | Abi::Elfv2 | Abi::N64 | Abi::V9 => {
                 let named = placed.types.len() - placed.va_words.len();
                 let odd = match self.cx.abi {
                     Abi::Apple64 => odd_stack,
+                    // x0 to x7 lie right below the words of the stack.
+                    Abi::WinA64 => (named - sret as usize) % 2 == 1,
                     abi => abi.positions().is_some() && named % 2 == 1,
                 };
                 let area = self.slot(8 * (words + odd as u64), 16)?;
@@ -2290,7 +2305,8 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 _ => a.attrs.clone(),
             };
-            passes.push(abi::pass(self.lay(), &a.ty, &attrs, (i >= nfixed).then_some(told))?);
+            let variable = i >= nfixed || (variadic && abi == Abi::WinA64);
+            passes.push(abi::pass(self.lay(), &a.ty, &attrs, variable.then_some(told))?);
             if i == 0 {
                 first_attrs = Some(attrs);
             }

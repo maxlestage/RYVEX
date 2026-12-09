@@ -491,6 +491,6 @@ define i32 @main() {
     let e = ryvex_llvm::import_for(small, Target::new(Arch::X86_64, Os::Linux)).map(|_| ()).expect_err("for Linux");
     assert!(e.to_string().contains("its calling conventions are not those of x86_64-linux"), "{e}");
     let arm = small.replace("x86_64", "aarch64");
-    let e = ryvex_llvm::import_for(&arm, Target::new(Arch::Aarch64, Os::Windows)).map(|_| ()).expect_err("arm64");
-    assert!(e.to_string().contains("importing LLVM IR for aarch64-windows is not supported"), "{e}");
+    let e = ryvex_llvm::import_for(&arm, Target::new(Arch::X86_64, Os::Windows)).map(|_| ()).expect_err("arm64");
+    assert!(e.to_string().contains("its calling conventions are not those of x86_64"), "{e}");
 }

@@ -10,8 +10,9 @@
 //!
 //! The targets are those RYVEX has a backend for: Linux on x86-64, AArch64,
 //! RISC-V, LoongArch64, PowerPC64 (ELFv2, both byte orders), MIPS64 (n64,
-//! both byte orders), s390x and SPARC64 (V9); Windows on x86-64 (the
-//! triples of MSVC and of MinGW); macOS on Apple Silicon and on x86-64.
+//! both byte orders), s390x and SPARC64 (V9); Windows on x86-64 and on
+//! ARM64 (the triples of MSVC and of MinGW); macOS on Apple Silicon and on
+//! x86-64.
 //! Big-endian PowerPC64 is taken to follow ELFv2, as clang does for musl
 //! (`-mabi=elfv2`): the IR does not tell it from ELFv1, the convention of
 //! its triple with glibc. [`import`] imports for
@@ -169,7 +170,8 @@ pub fn foreign_system(triple: &str) -> Option<&str> {
 }
 
 /// The target a triple names: its architecture, and Windows
-/// (`x86_64-pc-windows-msvc`, `x86_64-w64-mingw32`), macOS
+/// (`x86_64-pc-windows-msvc`, `x86_64-w64-mingw32`,
+/// `aarch64-pc-windows-msvc`, `aarch64-w64-windows-gnu`), macOS
 /// (`arm64-apple-macosx14.0`, `x86_64-apple-darwin`) or, for any other
 /// system, Linux. `None` for an architecture RYVEX does not know, and for a
 /// [`foreign_system`].

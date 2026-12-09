@@ -263,9 +263,17 @@ fn llvm_ir_is_built_for_the_system_of_its_triple() {
     // The conventions of a module are those of its triple.
     let refused = build(&dir.0, &["hello.ll", "--target", "x86_64-linux", "--object"]).unwrap_err();
     assert!(refused.contains("its calling conventions are not those of x86_64-linux"), "{refused}");
+    // Windows on ARM64: a PE32+ for ARM64 linked by RYVEX, a COFF object of
+    // ARM64.
     write("arm.ll", Some("aarch64-pc-windows-msvc"));
-    let refused = build(&dir.0, &["arm.ll"]).unwrap_err();
-    assert!(refused.contains("importing LLVM IR for aarch64-windows is not supported"), "{refused}");
+    let said = build(&dir.0, &["arm.ll"]).unwrap();
+    assert!(said.contains("arm.exe (aarch64-windows, linked by RYVEX with msvcrt.dll)"), "{said}");
+    let exe = read("arm.exe");
+    let pe = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!(exe[pe..pe + 6], *b"PE\0\0\x64\xaa", "a PE for ARM64");
+    assert!(contains(&exe, "msvcrt.dll") && contains(&exe, "puts"), "arm.exe");
+    build(&dir.0, &["arm.ll", "--object"]).unwrap();
+    assert_eq!(read("arm.obj")[..2], [0x64, 0xaa], "a COFF object for ARM64");
 
     // macOS: objects, and programs where the linker is installed. Nothing
     // here runs them.

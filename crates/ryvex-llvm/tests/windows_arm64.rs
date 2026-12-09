@@ -1,0 +1,800 @@
+//! LLVM IR for Windows on ARM64 (`aarch64-pc-windows-msvc`, and the triples
+//! of MinGW). No machine runs it here, and wine runs no ARM64 code, so:
+//!
+//! - the calling convention between the importer and clang is executed
+//!   under qemu, on Linux: the two sides of `abi/abi.c` and of
+//!   `abi/registers.c` of the tests of ryvex-c, one imported from the IR
+//!   clang writes for `aarch64-pc-windows-msvc` (at -O0, and at -O2 with the
+//!   optimizer of RYVEX) and the other compiled by clang for the same
+//!   triple, in the four combinations. The code of each is that of Windows;
+//!   only its container changes: the objects of RYVEX are written as ELF,
+//!   without their unwinding information, and the assembly clang writes for
+//!   Windows is assembled for Linux, without its directives of COFF. The
+//!   program around the two sides is that of Linux, whose convention is the
+//!   same for the functions without variable arguments. Whatever compiles a
+//!   side, the program prints the same;
+//! - the objects of the importer are linked by `lld-link /machine:arm64`
+//!   with those of clang and the C library imported from `msvcrt.dll`, and
+//!   every program of `tests/c` and `tests/libc` of ryvex-c that suits
+//!   Windows is imported and linked by RYVEX against `msvcrt.dll`, as `ryvex
+//!   ir build` does, and its object by `lld-link`: each file is read by
+//!   `llvm-readobj` and `llvm-objdump`, none is run;
+//! - what is refused, and how it is said (these need no tool).
+//!
+//! The tests that need tools are skipped, with a message, when one is
+//! missing. `RYVEX_LLVM_ONLY=name` builds only the programs whose file name
+//! contains `name`.
+
+use ryvex_codegen::{Arch, Object, Os, Target, coff, elf, msvcrt, pe, windows};
+use ryvex_ir::{Inst, Linkage, Module, Type, parse, verify};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const MSVC: &str = "aarch64-pc-windows-msvc";
+
+/// The levels of clang, and whether the optimizer of RYVEX runs after it.
+const LEVELS: [(&str, bool); 2] = [("-O0", false), ("-O2", true)];
+
+/// The programs of `tests/c` of ryvex-c that are not built for Windows.
+const NOT_FOR_WINDOWS: [(&str, &str); 4] = [
+    ("externs.c", "uses the variables of POSIX (optind, environ)"),
+    ("gnu_attributes.c", "uses the headers of the GNU C library and its functions of large files"),
+    ("readonly.c", "writes in child processes of POSIX (fork, waitpid)"),
+    ("volatile.c", "waits for the signals of the timers of POSIX"),
+];
+
+/// What the importer refuses of these programs: the file, the level, and
+/// what it says. Without optimization clang multiplies two `long long`
+/// with a check of overflow in 65 bits.
+const REFUSED: [(&str, &str, &str); 1] = [("builtins.c", "-O0", "i65")];
+
+/// The entry of the programs `lld-link` links, as the one RYVEX gives its
+/// own.
+const START: &str = "
+int __getmainargs(int *, char ***, char ***, int, int *);
+unsigned _set_output_format(unsigned);
+void exit(int);
+int main(int, char **, char **);
+int _fltused = 0x9875;
+void start(void) {
+    int argc, mode = 0;
+    char **argv, **env;
+    _set_output_format(1);
+    __getmainargs(&argc, &argv, &env, 0, &mode);
+    exit(main(argc, argv, env));
+}
+";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!("ryvex-llvm-winarm-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.path(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether a tool is installed (`llvm-dlltool` knows no `--version`).
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("--version").output().is_ok()
+}
+
+/// Whether the tools are there; says which one is missing.
+fn tools(test: &str, needed: &[&str]) -> bool {
+    match needed.iter().find(|t| !have(t)) {
+        Some(missing) => {
+            eprintln!("{test}: no {missing}: skipped");
+            false
+        }
+        None => true,
+    }
+}
+
+/// Runs a command that must succeed; what it printed.
+fn run(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The tests of ryvex-c, whose C programs these tests compile too.
+fn c_tests() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests")
+}
+
+fn target() -> Target {
+    Target::new(Arch::Aarch64, Os::Windows)
+}
+
+/// A module of LLVM IR imported for Windows on ARM64; optimized by RYVEX
+/// with `optimize`.
+fn imported(text: &str, optimize: bool) -> Result<Module, String> {
+    let mut module = ryvex_llvm::import_for(text, target()).map_err(|e| e.to_string())?.module;
+    verify::module(&module).map_err(|e| format!("verify: {e}"))?;
+    if optimize {
+        ryvex_opt::optimize(&mut module, ryvex_opt::Level::O2);
+        verify::module(&module).map_err(|e| format!("verify after the optimizer: {e}"))?;
+    }
+    Ok(module)
+}
+
+/// The object of an imported module, as `ryvex ir build --object` writes
+/// it.
+fn object(m: &Module) -> Object {
+    let obj = ryvex_a64::windows::compile(m, &ryvex_a64::windows::variadic()).unwrap();
+    assert_eq!((obj.arch, obj.os), (Arch::Aarch64, Os::Windows));
+    obj
+}
+
+/// The code of Windows on ARM64 in an ELF object: the same functions and
+/// data, without the unwinding information.
+fn as_elf(mut obj: Object) -> Vec<u8> {
+    obj.data.retain(|d| !coff::is_unwind(d));
+    obj.os = Os::Linux;
+    elf::write_object(&obj).unwrap()
+}
+
+/// The assembly clang writes for Windows on ARM64, for an assembler of
+/// Linux: the instructions are the same, the directives that describe
+/// symbols for COFF and the sections of debugging are left out.
+fn assembly_for_linux(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with(".section") && t.contains("debug$") {
+            break;
+        }
+        let coff = [".def", ".scl", ".type", ".endef", ".addrsig", ".seh_"].iter().any(|d| t.starts_with(d));
+        // The symbol that tells the linker of Windows what the object has.
+        if coff || t.contains("@feat.00") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Where clang finds the headers RYVEX has for Windows, and no other; what
+/// it needs to link with `lld-link`.
+struct Clang {
+    dir: TempDir,
+}
+
+impl Clang {
+    fn new(name: &str) -> Clang {
+        let dir = TempDir::new(name);
+        std::fs::create_dir(dir.path("include")).unwrap();
+        for (name, text) in ryvex_c::builtin_headers(Os::Windows) {
+            dir.write(&format!("include/{name}"), text);
+        }
+        Clang { dir }
+    }
+
+    /// Runs clang for a triple of Windows on ARM64 on a C file, with the
+    /// headers of RYVEX. The names of POSIX the programs without a C
+    /// library use are those of `msvcrt.dll`.
+    fn clang(&self, triple: &str, source: &Path, out: &str, flags: &[&str], defines: &[&str]) -> PathBuf {
+        let out = self.dir.path(out);
+        run(Command::new("clang")
+            .arg(format!("--target={triple}"))
+            .args(["-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-w", "-Dwrite=_write"])
+            .args(flags)
+            .args(["-nostdinc", "-I"])
+            .arg(self.dir.path("include"))
+            .args(defines.iter().map(|d| format!("-D{d}")))
+            .arg(source)
+            .arg("-o")
+            .arg(&out));
+        out
+    }
+
+    /// The LLVM IR clang writes for a C file.
+    fn ir(&self, triple: &str, source: &Path, level: &str, defines: &[&str]) -> String {
+        let ll = self.clang(triple, source, "program.ll", &[level, "-S", "-emit-llvm"], defines);
+        std::fs::read_to_string(ll).unwrap()
+    }
+
+    /// The entry, and import libraries for `msvcrt.dll` and `kernel32.dll`
+    /// made from the tables of RYVEX.
+    fn for_linking(&self) {
+        let mut def = format!("LIBRARY {}\nEXPORTS\n", msvcrt::DLL);
+        for f in msvcrt::functions() {
+            def += &format!("{f}\n");
+        }
+        for v in msvcrt::variables() {
+            def += &format!("{v} DATA\n");
+        }
+        let def = self.dir.write("msvcrt.def", def);
+        run(Command::new("llvm-dlltool")
+            .args(["-m", "arm64", "-d"])
+            .arg(def)
+            .arg("-l")
+            .arg(self.dir.path("msvcrt.lib")));
+        let def = format!("LIBRARY {}\nEXPORTS\n{}\n", windows::KERNEL32, windows::KERNEL32_FUNCTIONS.join("\n"));
+        let def = self.dir.write("kernel32.def", def);
+        run(Command::new("llvm-dlltool")
+            .args(["-m", "arm64", "-d"])
+            .arg(def)
+            .arg("-l")
+            .arg(self.dir.path("kernel32.lib")));
+        let start = self.dir.write("start.c", START);
+        self.clang(MSVC, &start, "start.obj", &["-O1", "-c"], &[]);
+    }
+
+    /// Links objects with `lld-link`, the entry and the C library: every
+    /// symbol must be found.
+    fn link(&self, objects: &[PathBuf], out: &str) -> PathBuf {
+        let out = self.dir.path(out);
+        let mut cmd = Command::new("lld-link");
+        cmd.args(["/nologo", "/machine:arm64", "/subsystem:console", "/entry:start", "/nodefaultlib"]);
+        cmd.arg(format!("/out:{}", out.display())).args(objects);
+        cmd.args(["start.obj", "msvcrt.lib", "kernel32.lib"].map(|f| self.dir.path(f)));
+        run(&mut cmd);
+        out
+    }
+}
+
+/// Reads a file of Windows on ARM64 with `llvm-readobj` and `llvm-objdump`,
+/// which must find nothing wrong in it: its headers, its imports, its
+/// unwinding information, its code. What `llvm-readobj` printed.
+fn read(file: &Path) -> String {
+    let out =
+        Command::new("llvm-readobj").args(["--file-headers", "--coff-imports", "--unwind"]).arg(file).output().unwrap();
+    let (printed, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && errors.is_empty(), "llvm-readobj {}: {errors}", file.display());
+    assert!(printed.contains("IMAGE_FILE_MACHINE_ARM64 (0xAA64)"), "{}: {printed}", file.display());
+    assert!(printed.contains("UnwindInformation"), "{}: {printed}", file.display());
+    let out = Command::new("llvm-objdump").arg("-d").arg(file).output().unwrap();
+    let (code, errors) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && errors.is_empty(), "llvm-objdump {}: {errors}", file.display());
+    assert!(!code.contains("<unknown>"), "{}: an instruction llvm-objdump does not know", file.display());
+    printed.into_owned()
+}
+
+/// What the Linux side of the programs runs on: the entry, `write`, `exit`,
+/// `memcpy` and the like.
+fn system() -> Vec<u8> {
+    let mut system = parse::module(
+        r#"
+export fn @write(i32, ptr, i64) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = param 1
+  v2:i64 = param 2
+  v3:i64 = sys write(v0, v1, v2)
+  ret v3
+}
+
+export fn @exit(i32) {
+b0:
+  v0:i32 = param 0
+  sys exit(v0)
+  trap
+}
+"#,
+    )
+    .unwrap();
+    ryvex_codegen::runtime::link_into(&mut system).unwrap();
+    let mut obj = ryvex_codegen::Backend::compile(&ryvex_a64::A64, &system).unwrap();
+    for f in &mut obj.functions {
+        f.linkage = Linkage::Export;
+    }
+    obj.functions.insert(0, ryvex_a64::start(true));
+    elf::write_object(&obj).unwrap()
+}
+
+/// The program around the two sides, for Linux, by ryvex-c.
+fn bare_support() -> Vec<u8> {
+    let options = ryvex_c::Options::for_target(Target::new(Arch::Aarch64, Os::Linux), ryvex_c::Level::O0);
+    let c = ryvex_c::compile(&c_tests().join("abi/bare_support.c"), &options).unwrap();
+    elf::write_object(&ryvex_codegen::Backend::compile(&ryvex_a64::A64, &c).unwrap()).unwrap()
+}
+
+/// One side of a file by clang for Windows on ARM64, as an ELF object.
+fn by_clang(dir: &TempDir, path: &Path, name: &str, defines: &[&str]) -> Vec<u8> {
+    let s = dir.path(&format!("{name}.s"));
+    run(Command::new("clang")
+        .args(["--target=aarch64-pc-windows-msvc", "-O1", "-ffreestanding", "-fno-stack-protector"])
+        .args(["-fno-jump-tables", "-w", "-S"])
+        .args(defines.iter().map(|d| format!("-D{d}")))
+        .arg(path)
+        .arg("-o")
+        .arg(&s));
+    let linux = dir.write(&format!("{name}.linux.s"), assembly_for_linux(&std::fs::read_to_string(&s).unwrap()));
+    let o = dir.path(&format!("{name}.o"));
+    run(Command::new("clang").args(["--target=aarch64-linux-gnu", "-c"]).arg(linux).arg("-o").arg(&o));
+    std::fs::read(o).unwrap()
+}
+
+/// One side of a file imported from the IR clang writes for Windows on
+/// ARM64, as an ELF object.
+fn by_ryvex(dir: &TempDir, path: &Path, level: &str, optimize: bool, defines: &[&str]) -> Vec<u8> {
+    let ll = dir.path("side.ll");
+    run(Command::new("clang")
+        .args(["--target=aarch64-pc-windows-msvc", level, "-ffreestanding", "-fno-stack-protector"])
+        .args(["-w", "-S", "-emit-llvm"])
+        .args(defines.iter().map(|d| format!("-D{d}")))
+        .arg(path)
+        .arg("-o")
+        .arg(&ll));
+    let module = imported(&std::fs::read_to_string(&ll).unwrap(), optimize)
+        .unwrap_or_else(|e| panic!("{} at {level} {defines:?}: {e}", path.display()));
+    as_elf(object(&module))
+}
+
+/// Links ELF objects with `ld.lld` and runs the program under qemu: what it
+/// printed and its status.
+fn run_qemu(dir: &TempDir, name: &str, objects: &[&[u8]]) -> (String, Option<i32>) {
+    let mut lld = Command::new("ld.lld");
+    for (i, o) in objects.iter().enumerate() {
+        lld.arg(dir.write(&format!("{name}.{i}.o"), o));
+    }
+    let program = dir.path(name);
+    run(lld.arg("-o").arg(&program));
+    let out = Command::new("qemu-aarch64").arg(&program).output().unwrap();
+    (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
+}
+
+fn who(ryvex: bool) -> &'static str {
+    if ryvex { "the importer" } else { "clang" }
+}
+
+/// The sides of the files of the convention: `long double` is a `double`
+/// on Windows on ARM64 for both compilers; clang does not split a
+/// structure between x7 and the stack, which its own functions with
+/// variable arguments expect (see `abi.c`).
+const SIDES: [&[&str]; 2] = [&["SIDE_A", "WIDE=double", "NO_SPLIT"], &["WIDE=double", "NO_SPLIT"]];
+
+/// The two sides of a file by clang and by the importer, in the four
+/// combinations; the number of checks of a run.
+fn both_ways(path: &Path, least: usize) -> usize {
+    let file = path.file_name().unwrap().to_string_lossy().into_owned();
+    let dir = TempDir::new(&format!("qemu-{file}"));
+    let (system, support) = (system(), bare_support());
+    let by_clang = [0, 1].map(|i| by_clang(&dir, path, &format!("side{i}"), SIDES[i]));
+    let (wanted, status) = run_qemu(&dir, "cc", &[&system, &support, &by_clang[0], &by_clang[1]]);
+    let lines = wanted.lines().count();
+    assert!(lines >= least, "{file}: {lines} lines:\n{wanted}");
+    assert_eq!(status, Some((lines % 100 + 1) as i32), "{file}");
+    for (level, optimize) in LEVELS {
+        let by_ryvex = SIDES.map(|defines| by_ryvex(&dir, path, level, optimize, defines));
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
+            let name = format!("{level}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let (got, code) = run_qemu(&dir, &name, &[&system, &support, pick(a, 0), pick(b, 1)]);
+            let differing: Vec<(&str, &str)> = got.lines().zip(wanted.lines()).filter(|(g, w)| g != w).collect();
+            assert!(
+                got == wanted,
+                "{file} at {level}: side A by {}, side B by {}: {} lines for {}; got, wanted: {:?}",
+                who(a),
+                who(b),
+                got.lines().count(),
+                lines,
+                &differing[..differing.len().min(8)]
+            );
+            assert_eq!(code, status, "{file} {name}");
+        }
+    }
+    lines
+}
+
+/// The convention of Windows on ARM64 between the importer and clang,
+/// executed: structures of every size and kind as arguments and results
+/// (HFAs in v0 to v3, large ones through x8), scalars in registers and on
+/// the stack, variable arguments (every one in an integer register or a
+/// word of the stack, the named ones too, floats as their bits), lists of
+/// arguments, calls through addresses and without a prototype.
+#[test]
+fn the_importer_and_clang_call_each_other_on_windows_on_arm64() {
+    if !tools("calls between the importer and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let abi = c_tests().join("abi");
+    let checks = both_ways(&abi.join("abi.c"), 600) + both_ways(&abi.join("registers.c"), 640);
+    eprintln!("{checks} checks, each in both directions at -O0 and -O2");
+}
+
+/// More of the functions with variable arguments, as clang writes them for
+/// Windows on ARM64: `__int128`s (at an even register, or at a multiple of
+/// 16 bytes of the stack, where clang's `va_arg` finds them too), named
+/// floats in integer registers, structures of floats as integers, large
+/// structures through an address and returned through x8, calls to a
+/// function of the same file and through an address.
+const VARIABLE: &str = r#"
+#include <stdarg.h>
+#ifdef SIDE_A
+#define MINE(name) a_##name
+#define THEIRS(name) b_##name
+#else
+#define MINE(name) b_##name
+#define THEIRS(name) a_##name
+#endif
+typedef unsigned long long u64;
+void check(u64 value);
+struct f3 { float a, b, c; };
+struct d4 { double a, b, c, d; };
+struct big { long long a, b, c; };
+typedef u64 (*named_function)(float, double, int, ...);
+u64 THEIRS(wide)(int, ...);
+u64 THEIRS(named)(float, double, int, ...);
+struct d4 THEIRS(hfa)(struct f3, double, struct d4);
+named_function THEIRS(pick)(void);
+struct big THEIRS(made)(double, ...);
+
+u64 MINE(wide)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = (u64)n;
+    for (int i = 0; i < n; i++) {
+        h = h * 31 + (u64)va_arg(ap, int);
+        __int128 x = va_arg(ap, __int128);
+        h = h * 31 + (u64)x + (u64)(x >> 64) * 7;
+        h = h * 31 + (u64)(long long)(va_arg(ap, double) * 4);
+    }
+    va_end(ap);
+    return h;
+}
+
+u64 MINE(named)(float f, double d, int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = (u64)(long long)(f * 8) * 31 + (u64)(long long)(d * 8) + (u64)n;
+    struct f3 s = va_arg(ap, struct f3);
+    h = h * 31 + (u64)(long long)((s.a + s.b * 2 + s.c * 3) * 4);
+    struct d4 q = va_arg(ap, struct d4);
+    h = h * 31 + (u64)(long long)((q.a + q.b * 2 + q.c * 3 + q.d * 4) * 4);
+    h = h * 31 + (u64)(long long)(va_arg(ap, double) * 16);
+    struct big b = va_arg(ap, struct big);
+    h = h * 31 + (u64)(b.a + b.b * 2 + b.c * 3);
+    h = h * 31 + (u64)va_arg(ap, long long);
+    va_end(ap);
+    return h;
+}
+
+struct d4 MINE(hfa)(struct f3 s, double d, struct d4 q) {
+    struct d4 r = {s.a + d, s.b + q.b, s.c * q.c, q.d - d};
+    return r;
+}
+
+named_function MINE(pick)(void) { return MINE(named); }
+
+struct big MINE(made)(double d, ...) {
+    va_list ap;
+    va_start(ap, d);
+    struct big b;
+    b.a = (long long)(d * 4) + va_arg(ap, int);
+    __int128 x = va_arg(ap, __int128);
+    b.b = (long long)x * 3 + (long long)(x >> 64);
+    b.c = (long long)(va_arg(ap, double) * 8);
+    va_end(ap);
+    return b;
+}
+
+void MINE(run)(long long k) {
+    double half = (double)k / 2;
+    __int128 big = ((__int128)(k * 3) << 64) | (unsigned long long)(k * 5);
+    check(THEIRS(wide)(0));
+    check(THEIRS(wide)(1, (int)k, big, half));
+    check(THEIRS(wide)(3, (int)k, big, half, (int)k + 1, big + 1, half + 1, (int)k + 2, big - 1, half + 2));
+    check(MINE(wide)(2, (int)k, big, half, (int)k + 1, big * 3, half - 1));
+    struct f3 s = {(float)k, (float)k / 4, 1.5f};
+    struct d4 q = {half, half + 1, half * 3, -half};
+    struct big b = {k, k * 7, -k};
+    check(THEIRS(named)((float)k / 8, half, 7, s, q, half + 0.25, b, k - 11));
+    check(THEIRS(pick)()((float)k, -half, -1, s, q, half, b, k));
+    check(MINE(named)(1.5f, half, 2, s, q, half, b, k));
+    struct big m = THEIRS(made)(half, (int)k, big, half * 3);
+    check((u64)(m.a + m.b * 5 + m.c * 7));
+    struct d4 r = THEIRS(hfa)(s, half, q);
+    check((u64)(long long)((r.a + r.b * 2 + r.c * 3 + r.d * 4) * 8));
+}
+"#;
+
+#[test]
+fn the_importer_and_clang_call_functions_with_variable_arguments_on_windows_on_arm64() {
+    if !tools("variable arguments between the importer and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let dir = TempDir::new("variable");
+    let path = dir.write("variable_abi.c", VARIABLE);
+    let checks = both_ways(&path, 18);
+    eprintln!("{checks} checks of variable arguments, each in both directions at -O0 and -O2");
+}
+
+/// The objects of the importer with those of clang: `lld-link` resolves
+/// every symbol of one in the other and in `msvcrt.dll`, and reads their
+/// unwinding information. Then the two sides and the program around them
+/// all imported, linked by RYVEX.
+#[test]
+fn objects_of_the_importer_link_with_those_of_clang() {
+    if !tools("objects for lld-link", &["clang", "lld-link", "llvm-dlltool", "llvm-readobj", "llvm-objdump"]) {
+        return;
+    }
+    let clang = Clang::new("link");
+    clang.for_linking();
+    let abi = c_tests().join("abi/abi.c");
+    let support_c = c_tests().join("abi/windows_support.c");
+    let sides = [&["SIDE_A"][..], &[]];
+    let compiled = ["-O1", "-c"];
+    let by_clang = [0, 1].map(|i| clang.clang(MSVC, &abi, &format!("{i}.clang.obj"), &compiled, sides[i]));
+    let support = clang.clang(MSVC, &support_c, "support.obj", &compiled, &[]);
+    for (level, optimize) in LEVELS {
+        let modules = [0, 1].map(|i| {
+            imported(&clang.ir(MSVC, &abi, level, sides[i]), optimize)
+                .unwrap_or_else(|e| panic!("side {i} at {level}: {e}"))
+        });
+        let by_ryvex = [0, 1].map(|i| {
+            let bytes = ryvex_codegen::write_object(&object(&modules[i])).unwrap();
+            let obj = clang.dir.write(&format!("{i}{level}.obj"), bytes);
+            read(&obj);
+            obj
+        });
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
+            let name = format!("{}{}{level}.exe", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            read(&clang.link(&[pick(a, 0), pick(b, 1), support.clone()], &name));
+        }
+        // Everything imported, linked by RYVEX.
+        let mut program = imported(&clang.ir(MSVC, &support_c, level, &[]), optimize).unwrap();
+        msvcrt::add_start(&mut program).unwrap();
+        let objects = [object(&program), object(&modules[0]), object(&modules[1])];
+        let exports: Vec<&str> = msvcrt::functions().collect();
+        let dlls = [pe::Dll { name: msvcrt::DLL, functions: &exports }];
+        let exe = pe::link_executable_with(&objects, msvcrt::START, &dlls).unwrap();
+        let printed = read(&clang.dir.write(&format!("ryvex{level}.exe"), exe));
+        assert!(printed.contains("Name: msvcrt.dll") && printed.contains("Symbol: printf"), "{printed}");
+    }
+}
+
+/// The C files of directories of the tests of ryvex-c, sorted.
+fn sources(dirs: &[&str]) -> Vec<PathBuf> {
+    let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
+    let mut all = vec![];
+    for dir in dirs {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(c_tests().join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "c"))
+            .filter(|p| !NOT_FOR_WINDOWS.iter().any(|(name, _)| p.ends_with(name)))
+            .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&only))
+            .collect();
+        found.sort();
+        all.extend(found);
+    }
+    all
+}
+
+/// Every C program of the tests of ryvex-c that suits Windows, imported
+/// from the IR of clang at -O0 and -O2: linked by RYVEX against
+/// `msvcrt.dll` as `ryvex ir build` does, and its object by `lld-link` with
+/// the entry of clang, no symbol left undefined. Read, not run.
+#[test]
+fn programs_are_imported_and_linked_for_windows_on_arm64() {
+    if !tools("programs for Windows on ARM64", &["clang", "lld-link", "llvm-dlltool", "llvm-readobj", "llvm-objdump"]) {
+        return;
+    }
+    let clang = Clang::new("programs");
+    clang.for_linking();
+    let (mut builds, mut refused) = (0, 0);
+    for path in sources(&["c", "windows/c", "libc"]) {
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        for (level, optimize) in LEVELS {
+            let module = match imported(&clang.ir(MSVC, &path, level, &[]), optimize) {
+                Ok(m) => m,
+                Err(e) => {
+                    match REFUSED.iter().find(|(f, l, _)| *f == file && *l == level) {
+                        Some((_, _, what)) if e.contains(what) => refused += 1,
+                        _ => panic!("{file} at {level}: {e}"),
+                    }
+                    continue;
+                }
+            };
+            let exe = ryvex_a64::windows::compile_c_executable(&module, &[])
+                .unwrap_or_else(|e| panic!("{file} at {level}: {e}"));
+            let printed = read(&clang.dir.write(&format!("{stem}{level}.exe"), exe));
+            assert!(printed.contains("Name: msvcrt.dll"), "{file}: {printed}");
+            let obj = ryvex_codegen::write_object(&object(&module)).unwrap();
+            let obj = clang.dir.write(&format!("{stem}{level}.obj"), obj);
+            read(&clang.link(&[obj], &format!("{stem}{level}-lld.exe")));
+            builds += 1;
+        }
+    }
+    if std::env::var("RYVEX_LLVM_ONLY").is_err() {
+        assert!(builds >= 80 && refused == REFUSED.len(), "{builds} builds, {refused} refused");
+    }
+    eprintln!("{builds} programs imported and linked twice");
+}
+
+/// The triples of MinGW name the same convention, where `long double` is a
+/// `double` too: the programs of the C library are imported and linked.
+#[test]
+fn the_triples_of_mingw_for_arm64_are_read() {
+    for triple in ["aarch64-w64-windows-gnu", "aarch64-pc-windows-gnu", "aarch64-w64-mingw32", "arm64-pc-windows-msvc"]
+    {
+        assert_eq!(ryvex_llvm::triple_target(triple), Some(target()), "{triple}");
+    }
+    if !tools("the triples of MinGW", &["clang", "llvm-readobj", "llvm-objdump"]) {
+        return;
+    }
+    let clang = Clang::new("mingw");
+    for triple in ["aarch64-w64-windows-gnu", "aarch64-w64-mingw32"] {
+        for name in ["stdio_h", "stdlib_h", "math_h", "long_double"] {
+            let path = c_tests().join(format!("libc/{name}.c"));
+            let module = imported(&clang.ir(triple, &path, "-O2", &[]), true)
+                .unwrap_or_else(|e| panic!("{name} for {triple}: {e}"));
+            let exe = ryvex_a64::windows::compile_c_executable(&module, &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            read(&clang.dir.write(&format!("{name}-{triple}.exe"), exe));
+        }
+    }
+}
+
+/// The calls of a module, by name: the types of their arguments.
+fn calls(m: &Module, function: &str, callee: &str) -> Vec<Vec<Type>> {
+    let f = m.function(function).unwrap();
+    f.insts
+        .iter()
+        .filter_map(|i| match &i.inst {
+            Inst::Call(name, args, _) if name == callee => Some(args.iter().map(|&a| f.ty(a).unwrap()).collect()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What the IR of a function with variable arguments becomes: every
+/// argument of a call to one in an integer, floats as their bits; such a
+/// function takes its named floats so, and its variable arguments in the
+/// registers left and the words of the stack. The address of a large
+/// result stays the `sret` argument, in x8; an `inreg` one is a pointer
+/// like the others.
+#[test]
+fn functions_with_variable_arguments_take_integers() {
+    let text = "
+target datalayout = \"e-m:w-p270:32:32-p271:32:32-p272:64:64-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32\"
+target triple = \"aarch64-pc-windows-msvc19.33.0\"
+%struct.big = type { i64, i64, i64 }
+declare i32 @printf(ptr, ...)
+declare void @take(i32, double, float, ...)
+declare void @made(ptr sret(%struct.big))
+declare void @method(ptr inreg sret(%struct.big))
+define double @named(double %d, ...) {
+  ret double %d
+}
+define void @caller(ptr %s, double %d, float %f) {
+  %1 = call i32 (ptr, ...) @printf(ptr %s, double %d, i32 3, [2 x i64] [i64 1, i64 2])
+  call void (i32, double, float, ...) @take(i32 1, double %d, float %f, double %d, float %f)
+  %b = alloca %struct.big
+  call void @made(ptr sret(%struct.big) %b)
+  call void @method(ptr inreg sret(%struct.big) %b)
+  ret void
+}
+";
+    let m = imported(text, false).unwrap();
+    let ints = |n: usize| -> Vec<Type> { vec![Type::I64; n] };
+    assert_eq!(calls(&m, "caller", "printf"), [[vec![Type::Ptr], ints(1), vec![Type::I32], ints(2)].concat()]);
+    assert_eq!(calls(&m, "caller", "take"), [[vec![Type::I32], ints(4)].concat()]);
+    // A named double in x0, then x1 to x7 and 16 words of the stack.
+    let named = m.function("named").unwrap();
+    assert_eq!(named.params, ints(8 + 16));
+    let f = m.function("caller").unwrap();
+    let sret: Vec<bool> = f
+        .insts
+        .iter()
+        .filter_map(|i| match &i.inst {
+            Inst::Call(name, _, sret) if name == "made" || name == "method" => Some(*sret),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sret, [true, false]);
+}
+
+/// What a module for Windows on ARM64 is refused for, and how it is said.
+#[test]
+fn what_is_refused_says_why() {
+    // Division of an `i128`, and its conversions to floats, are functions
+    // of a compiler's library, which a program linked with msvcrt.dll does
+    // not have.
+    let division = "
+target triple = \"aarch64-pc-windows-msvc\"
+define i64 @third(ptr %x) {
+  %v = load i128, ptr %x
+  %q = sdiv i128 %v, 3
+  %r = trunc i128 %q to i64
+  ret i64 %r
+}
+";
+    let e = imported(division, false).expect_err("__divti3");
+    assert!(e.contains("calls @__divti3 of a compiler's library, which a Windows program does not have"), "{e}");
+    let float = "
+target triple = \"aarch64-pc-windows-msvc\"
+define double @wide(i128 %x) {
+  %f = sitofp i128 %x to double
+  ret double %f
+}
+";
+    let e = imported(float, false).expect_err("__floattidf");
+    assert!(e.contains("calls @__floattidf of a compiler's library"), "{e}");
+    // An `i128` alone is in two registers, as clang passes it.
+    let pair = "
+target triple = \"aarch64-pc-windows-msvc\"
+define i128 @twice(i128 %x) {
+  %r = add i128 %x, %x
+  ret i128 %r
+}
+";
+    let m = imported(pair, true).unwrap();
+    assert_eq!(m.function("twice").unwrap().params, [Type::I64, Type::I64]);
+    // The exceptions of Windows (funclets, which SEH uses too) are refused
+    // by the importer; the Itanium ones by the code generation, which
+    // writes no tables of Windows for them.
+    let funclets = "
+target triple = \"aarch64-pc-windows-msvc\"
+declare i32 @__CxxFrameHandler3(...)
+declare void @may_throw()
+define i32 @main() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw() to label %done unwind label %dispatch
+dispatch:
+  %cs = catchswitch within none [label %handler] unwind to caller
+handler:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %done
+done:
+  ret i32 0
+}
+";
+    let e = imported(funclets, false).expect_err("funclets");
+    assert!(e.contains("`catchswitch` is not supported (the exceptions of Windows (funclets)"), "{e}");
+    let itanium = "
+target triple = \"aarch64-pc-windows-msvc\"
+declare i32 @__gxx_personality_v0(...)
+declare void @may_throw()
+define i32 @main() personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @may_throw() to label %done unwind label %pad
+pad:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i32 1
+done:
+  ret i32 0
+}
+";
+    let m = imported(itanium, false).unwrap();
+    let e = ryvex_a64::windows::compile(&m, &ryvex_a64::windows::variadic()).map(|_| ()).expect_err("unwinding");
+    assert!(e.0.contains("unwinding is compiled for") && e.0.contains("not for Windows"), "{e}");
+    // A module is imported for the system it was compiled for.
+    let small = "
+target triple = \"aarch64-pc-windows-msvc\"
+define i32 @main() {
+  ret i32 0
+}
+";
+    assert!(imported(small, true).is_ok());
+    let e = ryvex_llvm::import_for(small, Target::new(Arch::Aarch64, Os::Linux)).map(|_| ()).expect_err("for Linux");
+    assert!(e.to_string().contains("its calling conventions are not those of aarch64-linux"), "{e}");
+}
