@@ -150,6 +150,7 @@ en = {
       {c: "ryvex compiler list" s: ["▸ ryvex   native · default" "  llvm    external" "  gcc     external"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX is the default compiler"]}
       {c: "ryvex cc -O2 hello.c -o hello && ./hello" s: ["hello"]}
+      {c: "ryvex cc hello.c --target x86_64-windows -o hello.exe" s: []}
       {c: "ryvex ir build hello.ll" s: ["     ryvex wrote hello (x86_64-linux, linked by cc)"]}
       {c: "javac Hello.java && ryvex ir build Hello.class && ./Hello" s: ["     ryvex wrote Hello (x86_64-linux)" "hello"]}
       {c: "GOOS=wasip1 GOARCH=wasm go build -o hello.wasm hello.go" s: []}
@@ -404,6 +405,7 @@ fr = {
       {c: "ryvex compiler list" s: ["▸ ryvex   natif · défaut" "  llvm    externe" "  gcc     externe"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX est le compilateur par défaut"]}
       {c: "ryvex cc -O2 hello.c -o hello && ./hello" s: ["hello"]}
+      {c: "ryvex cc hello.c --target x86_64-windows -o hello.exe" s: []}
       {c: "ryvex ir build hello.ll" s: ["     ryvex wrote hello (x86_64-linux, linked by cc)"]}
       {c: "javac Hello.java && ryvex ir build Hello.class && ./Hello" s: ["     ryvex wrote Hello (x86_64-linux)" "hello"]}
       {c: "GOOS=wasip1 GOARCH=wasm go build -o hello.wasm hello.go" s: []}
@@ -658,6 +660,7 @@ es = {
       {c: "ryvex compiler list" s: ["▸ ryvex   nativo · predeterminado" "  llvm    externo" "  gcc     externo"]}
       {c: "ryvex compiler use ryvex" s: ["✓ RYVEX es el compilador predeterminado"]}
       {c: "ryvex cc -O2 hello.c -o hello && ./hello" s: ["hello"]}
+      {c: "ryvex cc hello.c --target x86_64-windows -o hello.exe" s: []}
       {c: "ryvex ir build hello.ll" s: ["     ryvex wrote hello (x86_64-linux, linked by cc)"]}
       {c: "javac Hello.java && ryvex ir build Hello.class && ./Hello" s: ["     ryvex wrote Hello (x86_64-linux)" "hello"]}
       {c: "GOOS=wasip1 GOARCH=wasm go build -o hello.wasm hello.go" s: []}
