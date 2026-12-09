@@ -100,6 +100,7 @@ pub fn builtin_headers(os: Os) -> impl Iterator<Item = (&'static str, &'static s
 /// Headers that replace those of the C library which depend on the
 /// architecture, when the headers of the host stand in for the target's.
 const COMPAT_HEADERS: &[(&str, &str)] = &[
+    ("bits/endianness.h", include_str!("../include/compat/endianness.h")),
     ("bits/wordsize.h", include_str!("../include/compat/wordsize.h")),
     ("gnu/stubs.h", include_str!("../include/compat/stubs.h")),
 ];
@@ -176,6 +177,9 @@ pub struct Preprocessor {
     /// The headers of [`SearchDir::Libc`].
     libc: &'static [(&'static str, &'static str)],
     counter: u64,
+    /// A constant of one character is not negative in `#if`: PowerPC and
+    /// s390x, as in the expressions of the language.
+    chars_unsigned: bool,
 }
 
 /// The directories of the C library's headers for a Linux target: those of a
@@ -466,9 +470,9 @@ pub fn predefined(target: Target) -> String {
 "
         }
     });
-    // Plain `char` is unsigned on Linux except on x86-64; macOS and Windows
-    // have it signed on every architecture.
-    if os == Os::Linux && arch != Arch::X86_64 {
+    // Plain `char` is unsigned on Linux for AArch64, RISC-V, PowerPC and
+    // s390x; macOS and Windows have it signed on every architecture.
+    if !crate::parse::char_is_signed(target) {
         s.push_str("#define __CHAR_UNSIGNED__ 1\n");
     }
     match arch {
@@ -543,6 +547,9 @@ pub fn predefined(target: Target) -> String {
 #define __mips_isa_rev 2
 #define __mips_hard_float 1
 #define __mips_fpr 64
+#define _ABIO32 1
+#define _ABIN32 2
+#define _ABI64 3
 #define _MIPS_SIM _ABI64
 #define _MIPS_SZLONG 64
 #define _MIPS_SZPTR 64
@@ -583,7 +590,6 @@ pub fn predefined(target: Target) -> String {
             "#define __s390__ 1
 #define __s390x__ 1
 #define __zarch__ 1
-#define __CHAR_UNSIGNED__ 1
 #define __WCHAR_TYPE__ int
 #define __WCHAR_MAX__ 0x7fffffff
 #define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
@@ -691,6 +697,7 @@ impl Preprocessor {
             search,
             libc: libc_headers(opts.os),
             counter: 0,
+            chars_unsigned: opts.os == Os::Linux && matches!(opts.arch, Arch::Ppc64le | Arch::S390x),
         };
         for (name, m) in [
             ("__FILE__", Macro::File),
@@ -1349,7 +1356,7 @@ impl Preprocessor {
         let toks = self.replace_defined(line)?;
         let toks = self.expand_all(toks)?;
         let toks = self.replace_defined(&toks)?;
-        let mut e = IfExpr { toks: &toks, pos: 0, loc };
+        let mut e = IfExpr { toks: &toks, pos: 0, loc, chars_unsigned: self.chars_unsigned };
         let v = e.expr()?;
         if e.pos < toks.len() {
             return err(toks[e.pos].loc, format!("unexpected '{}' in #if", toks[e.pos].text));
@@ -1537,6 +1544,7 @@ struct IfExpr<'a> {
     toks: &'a [Token],
     pos: usize,
     loc: Loc,
+    chars_unsigned: bool,
 }
 
 type IfVal = (i64, bool);
@@ -1672,6 +1680,10 @@ impl IfExpr<'_> {
                 None => err(t.loc, format!("invalid integer '{}' in #if", t.text)),
             },
             Kind::Char => match char_value(&t.text) {
+                // A negative value is that of one plain character.
+                Some(v) if self.chars_unsigned && t.text.starts_with('\'') && (-128..0).contains(&v) => {
+                    Ok((v & 0xff, false))
+                }
                 Some(v) => Ok((v, false)),
                 None => err(t.loc, "invalid character constant"),
             },

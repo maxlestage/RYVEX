@@ -2,8 +2,9 @@
 //! backends, linked by the system's C compiler, run, and compared with the
 //! same programs compiled by `cc -O0` alone: what they print and their exit
 //! status. The programs that need no C library also run as static
-//! executables of RYVEX and in its interpreter, and, for AArch64 and
-//! RISC-V, under `qemu-aarch64` and `qemu-riscv64`. The tests are skipped,
+//! executables of RYVEX and in its interpreter, and, for the other
+//! architectures (AArch64, RISC-V, LoongArch64, PowerPC64, MIPS64 in both
+//! byte orders, s390x), under the `qemu` of each. The tests are skipped,
 //! with a message, when the tools are missing.
 //!
 //! The programs are those of `tests/c` and `tests/real`, and those of
@@ -349,6 +350,11 @@ fn aarch64_structures_returned_through_x8() {
 fn check_cross(p: &Program, arch: Arch, dir: &TempDir) -> Result<String, String> {
     let (triple, qemu) = match arch {
         Arch::Aarch64 => ("aarch64-linux-gnu", "qemu-aarch64"),
+        Arch::Loongarch64 => ("loongarch64-linux-gnu", "qemu-loongarch64"),
+        Arch::Ppc64le => ("powerpc64le-linux-gnu", "qemu-ppc64le"),
+        Arch::Mips64el => ("mips64el-linux-gnuabi64", "qemu-mips64el"),
+        Arch::Mips64 => ("mips64-linux-gnuabi64", "qemu-mips64"),
+        Arch::S390x => ("s390x-linux-gnu", "qemu-s390x"),
         _ => ("riscv64-linux-gnu", "qemu-riscv64"),
     };
     let have_qemu = works(qemu, &["--version"]);
@@ -360,6 +366,11 @@ fn check_cross(p: &Program, arch: Arch, dir: &TempDir) -> Result<String, String>
         let m = compile(p, arch, level)?;
         let obj = match arch {
             Arch::Aarch64 => ryvex_a64::A64.compile(&m),
+            Arch::Loongarch64 => ryvex_la64::La64.compile(&m),
+            Arch::Ppc64le => ryvex_ppc64::Ppc64.compile(&m),
+            Arch::Mips64el => ryvex_mips64::Mips64el.compile(&m),
+            Arch::Mips64 => ryvex_mips64::Mips64.compile(&m),
+            Arch::S390x => ryvex_s390x::S390x.compile(&m),
             _ => ryvex_rv64::Rv64.compile(&m),
         }
         .map_err(|e| format!("{lname}: backend: {e}"))?;
@@ -371,6 +382,10 @@ fn check_cross(p: &Program, arch: Arch, dir: &TempDir) -> Result<String, String>
         if ryvex_c::is_freestanding(&m) && have_qemu {
             let bytes = match arch {
                 Arch::Aarch64 => ryvex_a64::compile_executable(&m),
+                Arch::Loongarch64 => ryvex_la64::compile_executable(&m),
+                Arch::Ppc64le => ryvex_ppc64::compile_executable(&m),
+                Arch::Mips64el | Arch::Mips64 => ryvex_mips64::compile_executable_in(arch.byte_order(), &m),
+                Arch::S390x => ryvex_s390x::compile_executable(&m),
                 _ => ryvex_rv64::compile_executable(&m),
             }
             .map_err(|e| format!("{lname}: executable: {e}"))?;
@@ -396,6 +411,31 @@ fn c_programs_for_aarch64() {
 #[test]
 fn c_programs_for_riscv64() {
     run_all("riscv64", |p, dir| check_cross(p, Arch::Riscv64, dir));
+}
+
+#[test]
+fn c_programs_for_loongarch64() {
+    run_all("loongarch64", |p, dir| check_cross(p, Arch::Loongarch64, dir));
+}
+
+#[test]
+fn c_programs_for_ppc64le() {
+    run_all("ppc64le", |p, dir| check_cross(p, Arch::Ppc64le, dir));
+}
+
+#[test]
+fn c_programs_for_mips64el() {
+    run_all("mips64el", |p, dir| check_cross(p, Arch::Mips64el, dir));
+}
+
+#[test]
+fn c_programs_for_mips64() {
+    run_all("mips64", |p, dir| check_cross(p, Arch::Mips64, dir));
+}
+
+#[test]
+fn c_programs_for_s390x() {
+    run_all("s390x", |p, dir| check_cross(p, Arch::S390x, dir));
 }
 
 /// `__int128` is refused with a diagnostic, not miscompiled.

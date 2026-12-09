@@ -1,0 +1,366 @@
+//! C for Linux on LoongArch64, PowerPC64 (little-endian), MIPS64 (both byte
+//! orders) and s390x, run under qemu:
+//!
+//! - the calling convention of each at work between ryvex-c and clang: the
+//!   two sides of `abi/abi.c` and of `abi/registers.c`, compiled by ryvex-c
+//!   (at -O0 and -O2) and by clang in the four combinations, linked by
+//!   `ld.lld` with a program that needs no C library. Whatever compiles a
+//!   side, the program prints the same: each compiler is the caller and the
+//!   callee of every case;
+//! - what the headers and the predefined macros say of each target: the
+//!   byte order of `<endian.h>`, the sign of `char`, the sizes.
+//!
+//! `long double` is left out of these programs (`-DWIDE=double`): the
+//! targets have one of 128 bits, ryvex-c one of 64.
+//!
+//! The tests are skipped, with a message, when the tools are missing.
+
+use ryvex_c::{Arch, Level, Options, Os, Target};
+use ryvex_codegen::{Backend, Object, elf};
+use ryvex_ir::{ByteOrder, Linkage, parse};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!("ryvex-c-cross-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A target and the tools that know it.
+#[derive(Clone, Copy)]
+struct Machine {
+    arch: Arch,
+    /// As a C compiler names it.
+    triple: &'static str,
+    qemu: &'static str,
+    /// What clang needs besides the triple.
+    flags: &'static [&'static str],
+    /// What the linker needs.
+    link: &'static [&'static str],
+}
+
+const LOONGARCH64: Machine = Machine {
+    arch: Arch::Loongarch64,
+    triple: "loongarch64-linux-gnu",
+    qemu: "qemu-loongarch64",
+    flags: &["-fno-pic"],
+    link: &[],
+};
+/// The functions of clang want a TOC pointer, which the code of the backend
+/// does not have: the linker gives each call what the callee needs, without
+/// the instructions of POWER10, which the processor of qemu does not have.
+const PPC64LE: Machine = Machine {
+    arch: Arch::Ppc64le,
+    triple: "powerpc64le-linux-gnu",
+    qemu: "qemu-ppc64le",
+    flags: &["-fno-pic"],
+    link: &["--no-power10-stubs"],
+};
+const MIPS64EL: Machine = Machine {
+    arch: Arch::Mips64el,
+    triple: "mips64el-linux-gnuabi64",
+    qemu: "qemu-mips64el",
+    flags: &["-mcpu=mips64r2"],
+    link: &[],
+};
+const MIPS64: Machine = Machine {
+    arch: Arch::Mips64,
+    triple: "mips64-linux-gnuabi64",
+    qemu: "qemu-mips64",
+    flags: &["-mcpu=mips64r2"],
+    link: &[],
+};
+const S390X: Machine =
+    Machine { arch: Arch::S390x, triple: "s390x-linux-gnu", qemu: "qemu-s390x", flags: &[], link: &[] };
+
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+impl Machine {
+    fn name(self) -> &'static str {
+        self.arch.name()
+    }
+
+    fn options(self, level: Level, defines: &[&str]) -> Options {
+        let mut options = Options::for_target(Target::new(self.arch, Os::Linux), level);
+        for d in defines {
+            options.define(d);
+        }
+        options
+    }
+
+    fn backend(self, m: &ryvex_ir::Module) -> Object {
+        match self.arch {
+            Arch::Loongarch64 => ryvex_la64::La64.compile(m),
+            Arch::Ppc64le => ryvex_ppc64::Ppc64.compile(m),
+            Arch::Mips64el => ryvex_mips64::Mips64el.compile(m),
+            Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
+            _ => ryvex_s390x::S390x.compile(m),
+        }
+        .unwrap_or_else(|e| panic!("{}: backend: {e}", self.name()))
+    }
+
+    /// The entry of a program whose `main` returns its status.
+    fn start(self) -> ryvex_codegen::CompiledFunction {
+        match self.arch {
+            Arch::Loongarch64 => ryvex_la64::start(true),
+            Arch::Ppc64le => ryvex_ppc64::start(true),
+            Arch::Mips64el => ryvex_mips64::start_in(ByteOrder::Little, true),
+            Arch::Mips64 => ryvex_mips64::start_in(ByteOrder::Big, true),
+            _ => ryvex_s390x::start(true),
+        }
+    }
+
+    /// A C file compiled by ryvex-c, as an ELF object.
+    fn by_ryvex(self, path: &Path, level: Level, defines: &[&str]) -> Vec<u8> {
+        let c = ryvex_c::compile_unit(path, &self.options(level, defines))
+            .unwrap_or_else(|e| panic!("{} for {}: {e}", path.display(), self.name()));
+        elf::write_object(&self.backend(&c.module)).unwrap()
+    }
+
+    /// A clang that compiles for the target, among those installed.
+    fn clang(self) -> Option<&'static str> {
+        let dir = TempDir::new(&format!("probe-{}", self.name()));
+        std::fs::write(dir.0.join("c.c"), "int f(void) { return 1; }\n").unwrap();
+        let target = format!("--target={}", self.triple);
+        ["clang", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17"].into_iter().find(|c| {
+            Command::new(c)
+                .current_dir(&dir.0)
+                .args([target.as_str(), "-c", "c.c", "-o", "c.o"])
+                .args(self.flags)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+    }
+
+    /// A C file compiled by clang. No guard of the stack: there is no C
+    /// library to hold its value.
+    fn by_clang(self, clang: &str, path: &Path, defines: &[&str]) -> Vec<u8> {
+        let dir = TempDir::new(&format!("clang-{}", self.name()));
+        let o = dir.0.join("c.o");
+        let out = Command::new(clang)
+            .arg(format!("--target={}", self.triple))
+            .args(self.flags)
+            .args(["-O1", "-ffreestanding", "-fno-stack-protector", "-w", "-c"])
+            .args(defines.iter().map(|d| format!("-D{d}")))
+            .arg(path)
+            .arg("-o")
+            .arg(&o)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{clang} for {}: {}", self.name(), String::from_utf8_lossy(&out.stderr));
+        std::fs::read(&o).unwrap()
+    }
+
+    /// What a program needs where there is no C library: the entry, which
+    /// calls `main`, `write` and `exit` as requests to the system, `memcpy`
+    /// and the like, which a compiler may call for a structure.
+    fn system(self) -> Vec<u8> {
+        let mut system = parse::module(
+            r#"
+export fn @write(i32, ptr, i64) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = param 1
+  v2:i64 = param 2
+  v3:i64 = sys write(v0, v1, v2)
+  ret v3
+}
+
+export fn @exit(i32) {
+b0:
+  v0:i32 = param 0
+  sys exit(v0)
+  trap
+}
+"#,
+        )
+        .unwrap();
+        ryvex_codegen::runtime::link_into(&mut system).unwrap();
+        let mut obj = self.backend(&system);
+        for f in &mut obj.functions {
+            f.linkage = Linkage::Export;
+        }
+        obj.functions.insert(0, self.start());
+        elf::write_object(&obj).unwrap()
+    }
+
+    /// Links objects with `ld.lld` and runs the program under qemu: what it
+    /// printed and its status.
+    fn run(self, name: &str, objects: &[&[u8]]) -> (String, Option<i32>) {
+        let dir = TempDir::new(&format!("{}-{name}", self.name()));
+        let mut lld = Command::new("ld.lld");
+        lld.current_dir(&dir.0);
+        for (i, o) in objects.iter().enumerate() {
+            let file = format!("{i}.o");
+            std::fs::write(dir.0.join(&file), o).unwrap();
+            lld.arg(file);
+        }
+        let out = lld.args(self.link).args(["-o", "program"]).output().unwrap();
+        assert!(out.status.success(), "{} {name}: ld.lld: {}", self.name(), String::from_utf8_lossy(&out.stderr));
+        let out = Command::new(self.qemu).arg(dir.0.join("program")).output().unwrap();
+
+        (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
+    }
+
+    /// False, with a message, when the tools of the target are missing.
+    fn tools(self) -> Option<&'static str> {
+        if !have("ld.lld") || !have(self.qemu) {
+            eprintln!("no ld.lld or no {}: skipped", self.qemu);
+            return None;
+        }
+        let clang = self.clang();
+        if clang.is_none() {
+            eprintln!("no clang for {}: skipped", self.triple);
+        }
+        clang
+    }
+}
+
+fn source(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/abi").join(name)
+}
+
+/// The lines that differ, for a message a reader can use.
+fn difference(got: &str, wanted: &str) -> String {
+    let (g, w): (Vec<&str>, Vec<&str>) = (got.lines().collect(), wanted.lines().collect());
+    let mut text = format!("{} lines for {}\n", g.len(), w.len());
+    let differing = (0..g.len().max(w.len())).filter(|&i| g.get(i) != w.get(i));
+    for i in differing.take(12) {
+        text.push_str(&format!("  got {:?}, wanted {:?}\n", g.get(i).unwrap_or(&""), w.get(i).unwrap_or(&"")));
+    }
+    text
+}
+
+/// The two sides of a file by both compilers, in the four combinations.
+/// The number of checks of a run.
+fn both_ways(m: Machine, clang: &str, file: &str, least: usize) -> usize {
+    let path = source(file);
+    let sides: [&[&str]; 2] = [&["SIDE_A", "WIDE=double"], &["WIDE=double"]];
+    let system = m.system();
+    let support = |level| m.by_ryvex(&source("bare_support.c"), level, &[]);
+    let by_clang: Vec<Vec<u8>> = sides.iter().map(|defines| m.by_clang(clang, &path, defines)).collect();
+    // Both sides by clang: what the others must print.
+    let (wanted, status) = m.run("cc", &[&system, &support(Level::O0), &by_clang[0], &by_clang[1]]);
+    let lines = wanted.lines().count();
+    assert!(lines >= least, "{} {file}: {lines} lines:\n{wanted}", m.name());
+    assert_eq!(status, Some((lines % 100 + 1) as i32), "{} {file}", m.name());
+    for level in [Level::O0, Level::O2] {
+        let by_ryvex: Vec<Vec<u8>> = sides.iter().map(|defines| m.by_ryvex(&path, level, defines)).collect();
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
+            let who = |ryvex: bool| if ryvex { "ryvex-c" } else { "clang" };
+            let name = format!("{level:?}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let (got, code) = m.run(&name, &[&system, &support(level), pick(a, 0), pick(b, 1)]);
+            assert!(
+                got == wanted,
+                "{} {file} at {level:?}: side A by {}, side B by {}: {}",
+                m.name(),
+                who(a),
+                who(b),
+                difference(&got, &wanted)
+            );
+            assert_eq!(code, status, "{} {file} {name}", m.name());
+        }
+    }
+    lines
+}
+
+fn calling_convention(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "abi.c", 600) + both_ways(m, clang, "registers.c", 640);
+    eprintln!("{}: {checks} checks, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+/// What the headers say of each target, read with the C library of the
+/// host where the target has none: the byte order of `<endian.h>`, the sign
+/// of `char` in the language and in `#if`, the sizes.
+#[test]
+fn headers_and_types_of_each_target() {
+    if !Path::new("/usr/include/endian.h").exists() {
+        eprintln!("no headers of a C library: skipped");
+        return;
+    }
+    let text = r#"
+#include <endian.h>
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/types.h>
+
+_Static_assert(BIG_ENDIAN != LITTLE_ENDIAN, "the two orders");
+_Static_assert(BYTE_ORDER == (BIG ? BIG_ENDIAN : LITTLE_ENDIAN), "BYTE_ORDER");
+_Static_assert(__BYTE_ORDER == BYTE_ORDER && __FLOAT_WORD_ORDER == BYTE_ORDER, "__BYTE_ORDER");
+_Static_assert((__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) == BIG, "__BYTE_ORDER__");
+_Static_assert((CHAR_MIN < 0) == SIGNED && ((char)-1 < 0) == SIGNED, "char");
+_Static_assert(('\xff' < 0) == SIGNED && '\xff' == (char)0xff, "a character");
+_Static_assert(CHAR_MAX == (SIGNED ? 127 : 255) && SCHAR_MIN == -128, "limits");
+_Static_assert(sizeof(long) == 8 && sizeof(void *) == 8 && sizeof(size_t) == 8, "LP64");
+_Static_assert(sizeof(wchar_t) == 4 && (wchar_t)-1 < 0, "wchar_t");
+_Static_assert(sizeof(long double) == 8, "long double");
+_Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "words");
+#if ('\xff' < 0) != SIGNED || ('\377' < 0) != SIGNED || 'a' != 97
+#error a character constant in the preprocessor
+#endif
+#if defined(__CHAR_UNSIGNED__) == SIGNED
+#error __CHAR_UNSIGNED__
+#endif
+#if BYTE_ORDER != (BIG ? BIG_ENDIAN : LITTLE_ENDIAN)
+#error BYTE_ORDER in the preprocessor
+#endif
+"#;
+    // (target, big-endian, signed char)
+    for (m, big, signed) in [
+        (LOONGARCH64, false, true),
+        (PPC64LE, false, false),
+        (MIPS64EL, false, true),
+        (MIPS64, true, true),
+        (S390X, true, false),
+    ] {
+        let defines = [format!("BIG={}", u8::from(big)), format!("SIGNED={}", u8::from(signed))];
+        let defines: Vec<&str> = defines.iter().map(String::as_str).collect();
+        ryvex_c::compile_str("headers.c", text, &m.options(Level::O0, &defines))
+            .unwrap_or_else(|e| panic!("{}: {e}", m.name()));
+    }
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_loongarch64() {
+    calling_convention(LOONGARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_ppc64le() {
+    calling_convention(PPC64LE);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_mips64el() {
+    calling_convention(MIPS64EL);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_mips64() {
+    calling_convention(MIPS64);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_s390x() {
+    calling_convention(S390X);
+}

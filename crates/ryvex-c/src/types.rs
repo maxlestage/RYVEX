@@ -1,7 +1,8 @@
 //! The types of C, and the layout of structures and unions: LP64, as the
-//! System V ABIs of x86-64, AArch64 and RISC-V and those of macOS lay them
-//! out, or LLP64 with the layout of the Microsoft compiler for Windows
-//! ([`Types::ms_layout`]).
+//! System V ABIs of the Linux targets and those of macOS lay them out, or
+//! LLP64 with the layout of the Microsoft compiler for Windows
+//! ([`Types::ms_layout`]). The big-endian targets (s390x, mips64) differ by
+//! the bits of a bit-field in its unit only ([`Types::big_endian`]).
 //!
 //! Qualifiers (`const`, `volatile`, `restrict`) are accepted and dropped:
 //! they change neither the layout nor the code RYVEX generates. Enumerations
@@ -58,8 +59,8 @@ pub struct Field {
     /// The byte offset; for a bit-field, that of its storage unit (an object
     /// of its type, aligned).
     pub offset: u64,
-    /// For a bit-field: the offset of its lowest bit in the unit, and its
-    /// width.
+    /// For a bit-field: the offset of its lowest bit in the unit read as an
+    /// integer of the target, and its width.
     pub bits: Option<(u32, u32)>,
 }
 
@@ -182,6 +183,9 @@ pub struct Types {
     /// Structures are laid out as the Microsoft compiler does (Windows):
     /// see [`Types::layout`].
     pub ms_layout: bool,
+    /// The target is big-endian: bit-fields take their unit from its most
+    /// significant bit.
+    pub big_endian: bool,
 }
 
 impl Types {
@@ -252,7 +256,9 @@ impl Types {
     ///
     /// Bit-fields share a storage unit of their declared type. The System V
     /// layout packs them bit after bit, whatever their types, and starts a
-    /// new unit only when a bit-field would cross a boundary of its type.
+    /// new unit only when a bit-field would cross a boundary of its type;
+    /// the first bit-field of a unit has its lowest bits, or its highest on
+    /// a big-endian target ([`Types::big_endian`]).
     /// The Microsoft layout ([`Types::ms_layout`]) gives each run of
     /// bit-fields whose declared types have one size a unit of that size:
     /// a bit-field of a type of another size, or one that does not fit what
@@ -284,7 +290,11 @@ impl Types {
                         bit = bit.next_multiple_of(unit);
                     }
                     let offset = if packed { bit / 8 } else { (bit / unit) * tsize };
-                    fields.push(Field { name: name.clone(), ty, offset, bits: Some(((bit - offset * 8) as u32, w)) });
+                    // The bits in the order of memory; a big-endian unit
+                    // has its first bit at the top.
+                    let first = (bit - offset * 8) as u32;
+                    let low = if self.big_endian { (unit as u32).saturating_sub(first + w) } else { first };
+                    fields.push(Field { name: name.clone(), ty, offset, bits: Some((low, w)) });
                     bit += w as u64;
                     if name.is_some() {
                         align = align.max(talign);
@@ -552,6 +562,28 @@ mod tests {
         // b leaves 2 bits of its unit, c takes the next byte.
         assert_eq!(r.fields[2].offset, 8);
         assert_eq!((r.fields[3].offset, r.fields[3].bits), (8, Some((8, 4))));
+        assert_eq!((r.size, r.align), (12, 4));
+    }
+
+    #[test]
+    fn bit_fields_of_a_big_endian_target() {
+        let mut t = Types { big_endian: true, ..Types::default() };
+        let s = record(
+            &mut t,
+            false,
+            vec![
+                ("a", UINT, Some(3)),
+                ("b", UINT, Some(30)),
+                ("c", Type::char_type(true), None),
+                ("d", Type::Int(IntKind::Short, false), Some(4)),
+            ],
+        );
+        let r = t.record(s);
+        // The same units at the same offsets, filled from the top.
+        assert_eq!((r.fields[0].offset, r.fields[0].bits), (0, Some((29, 3))));
+        assert_eq!((r.fields[1].offset, r.fields[1].bits), (4, Some((2, 30))));
+        assert_eq!(r.fields[2].offset, 8);
+        assert_eq!((r.fields[3].offset, r.fields[3].bits), (8, Some((4, 4))));
         assert_eq!((r.size, r.align), (12, 4));
     }
 

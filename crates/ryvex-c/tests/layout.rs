@@ -3,9 +3,11 @@
 //! with and without bit-fields, predefined macros. Each probe is a constant
 //! expression; both compilers evaluate them all in one array, read here in
 //! the module of ryvex-c and in the LLVM IR of clang, so nothing is run and
-//! every target is checked on any machine.
+//! every target is checked on any machine: Windows, macOS, and Linux on
+//! each of its architectures, the big-endian ones included.
 //!
-//! Skipped, with a message, without clang.
+//! Skipped, with a message, without a clang that knows the target (the
+//! first of `clang`, `clang-21`... `clang-17` that does).
 
 use ryvex_c::{Arch, Level, Options, Os, Target};
 use std::process::Command;
@@ -408,11 +410,32 @@ const MACROS: &[&str] = &[
     "__MINGW32__",
     "__CYGWIN__",
     "__ILP32__",
+    "__loongarch__",
+    "__loongarch64",
+    "__loongarch_lp64",
+    "__loongarch_double_float",
+    "__powerpc64__",
+    "__PPC64__",
+    "_ARCH_PPC64",
+    "_CALL_ELF",
+    "_LITTLE_ENDIAN",
+    "__mips__",
+    "__mips64",
+    "__mips_hard_float",
+    "_MIPS_SIM",
+    "__MIPSEL__",
+    "__MIPSEB__",
+    "__s390__",
+    "__s390x__",
+    "__zarch__",
+    "__BIG_ENDIAN__",
 ];
 
 /// What ryvex-c answers differently from clang, and means to.
 fn deviation(target: Target, probe: &str) -> Option<&'static str> {
-    let (x86_64, linux, windows) = (target.arch == Arch::X86_64, target.os == Os::Linux, target.os == Os::Windows);
+    let (linux, windows) = (target.os == Os::Linux, target.os == Os::Windows);
+    // PowerPC has the macro of the byte order with GCC too.
+    let little = target.arch.byte_order() == ryvex_ir::ByteOrder::Little && target.arch != Arch::Ppc64le;
     const FAST16: [&str; 7] = [
         "sizeof(int_fast16_t)",
         "sizeof(uint_fast16_t)",
@@ -426,15 +449,13 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
     let lists = [
         (
             !windows && target != Target::new(Arch::Aarch64, Os::Macos),
-            &[
-                "sizeof(max_align_t)",
-                "_Alignof(max_align_t)",
-                "sizeof(long double)",
-                "_Alignof(long double)",
-                "sizeof(1.0L)",
-                "__SIZEOF_LONG_DOUBLE__",
-            ][..],
+            &["sizeof(max_align_t)", "sizeof(long double)", "sizeof(1.0L)", "__SIZEOF_LONG_DOUBLE__"][..],
             "long double is the double of the machine, not the 80-bit type of x87 or the 128-bit one",
+        ),
+        (
+            !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::S390x,
+            &["_Alignof(max_align_t)", "_Alignof(long double)"][..],
+            "the same, where the 128-bit type is aligned on 16 bytes (on 8 on s390x)",
         ),
         (true, &["defined(__SIZEOF_INT128__)"][..], "there is no __int128"),
         (
@@ -444,11 +465,8 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
              headers), where the header of clang has the least ones",
         ),
         (linux, &FAST32[..], "the same, for the 32-bit ones of glibc"),
-        (
-            linux,
-            &["defined(__LITTLE_ENDIAN__)", "defined(unix)", "defined(linux)"][..],
-            "macros of clang, not of GCC's C17",
-        ),
+        (linux, &["defined(unix)", "defined(linux)"][..], "macros of clang, not of GCC's C17"),
+        (linux && little, &["defined(__LITTLE_ENDIAN__)"][..], "a macro of clang, not of GCC"),
         // Not meant: what the Linux targets answered before the other
         // systems came, kept as it was.
         (
@@ -457,7 +475,7 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
             "known fault: on AArch64 a bit-field without a name aligns its structure",
         ),
         (
-            linux && !x86_64,
+            linux && matches!(target.arch, Arch::Aarch64 | Arch::Riscv64),
             &["'\\xff'", "'\\377' < 0"][..],
             "known fault: a character constant is signed where char is not",
         ),
@@ -500,22 +518,29 @@ fn source() -> (Vec<String>, String) {
     (probes, text)
 }
 
-fn have_clang() -> bool {
-    let ok = Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success());
-    if !ok {
-        eprintln!("no clang: skipped");
+/// A clang that knows the target, among those installed.
+fn clang_for(triple: &str) -> Option<&'static str> {
+    let found = ["clang", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17"].into_iter().find(|c| {
+        Command::new(c)
+            .args([&format!("--target={triple}"), "-ffreestanding", "-fsyntax-only", "-x", "c", "-"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    });
+    if found.is_none() {
+        eprintln!("no clang for {triple}: skipped");
     }
-    ok
+    found
 }
 
 /// The array as clang evaluates it for a target: the numbers of
 /// `@layout = ... constant [n x i64] [i64 1, i64 2, ...]` in its LLVM IR.
-fn by_clang(triple: &str, text: &str) -> Vec<u64> {
+fn by_clang(clang: &str, triple: &str, text: &str) -> Vec<u64> {
     let dir = std::env::temp_dir().join(format!("ryvex-c-layout-{}-{triple}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("layout.c");
     std::fs::write(&file, text).unwrap();
-    let out = Command::new("clang")
+    let out = Command::new(clang)
         .args([&format!("--target={triple}"), "-ffreestanding", "-w", "-S", "-emit-llvm", "-o", "-"])
         .arg(&file)
         .output()
@@ -537,16 +562,19 @@ fn by_ryvex(target: Target, text: &str) -> Vec<u64> {
     let module = ryvex_c::compile_str("layout.c", text, &options).unwrap_or_else(|e| panic!("{}: {e}", target.name()));
     let data = module.data.iter().find(|d| d.name == "layout").expect("the array in the module");
     assert!(data.relocs.is_empty());
-    data.bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+    let big = target.arch.byte_order() == ryvex_ir::ByteOrder::Big;
+    let number = |c: &[u8]| {
+        let bytes = c.try_into().unwrap();
+        if big { u64::from_be_bytes(bytes) } else { u64::from_le_bytes(bytes) }
+    };
+    data.bytes.chunks(8).map(number).collect()
 }
 
 fn check(target: &str, triple: &str) {
-    if !have_clang() {
-        return;
-    }
+    let Some(clang) = clang_for(triple) else { return };
     let target = Target::parse(target).unwrap();
     let (probes, text) = source();
-    let (ours, theirs) = (by_ryvex(target, &text), by_clang(triple, &text));
+    let (ours, theirs) = (by_ryvex(target, &text), by_clang(clang, triple, &text));
     assert_eq!((ours.len(), theirs.len()), (probes.len(), probes.len()));
     let mut wrong = vec![];
     let mut deviations = 0;
@@ -593,4 +621,25 @@ fn linux() {
     check("x86_64-linux", "x86_64-unknown-linux-gnu");
     check("aarch64-linux", "aarch64-unknown-linux-gnu");
     check("riscv64-linux", "riscv64-unknown-linux-gnu");
+}
+
+#[test]
+fn linux_on_loongarch64() {
+    check("loongarch64-linux", "loongarch64-unknown-linux-gnu");
+}
+
+#[test]
+fn linux_on_ppc64le() {
+    check("ppc64le-linux", "powerpc64le-unknown-linux-gnu");
+}
+
+#[test]
+fn linux_on_mips64() {
+    check("mips64el-linux", "mips64el-unknown-linux-gnuabi64");
+    check("mips64-linux", "mips64-unknown-linux-gnuabi64");
+}
+
+#[test]
+fn linux_on_s390x() {
+    check("s390x-linux", "s390x-unknown-linux-gnu");
 }

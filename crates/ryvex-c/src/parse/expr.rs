@@ -759,6 +759,14 @@ impl Parser {
                 if t.text.as_bytes()[0] != b'\'' && !t.text.starts_with("u8") {
                     let inner = &t.text[t.text.find('\'').expect("a quote") + 1..t.text.len() - 1];
                     v = unescape_wide(inner, 4).first().map_or(0, |&u| u as i64);
+                } else if !self.char_signed
+                    && matches!(self.arch, Arch::Ppc64le | Arch::S390x)
+                    && t.text.starts_with('\'')
+                    && crate::pp::unescape(&t.text.as_bytes()[1..t.text.len() - 1]).len() == 1
+                {
+                    // One character where `char` is unsigned is not
+                    // negative. AArch64 and RISC-V keep the sign they had.
+                    v &= 0xff;
                 }
                 Ok(Expr::int(consteval::normalize(v as u64, &ty, &self.types), ty, loc))
             }
@@ -921,8 +929,13 @@ impl Parser {
             if elem == 1 {
                 bytes.extend(crate::pp::unescape(inner.as_bytes()));
             } else {
+                // Each element in the byte order of the target.
                 for u in unescape_wide(inner, elem) {
-                    bytes.extend_from_slice(&u.to_le_bytes()[..elem as usize]);
+                    if self.types.big_endian {
+                        bytes.extend_from_slice(&u.to_be_bytes()[4 - elem as usize..]);
+                    } else {
+                        bytes.extend_from_slice(&u.to_le_bytes()[..elem as usize]);
+                    }
                 }
             }
         }
@@ -1013,8 +1026,12 @@ impl Parser {
                         self.expect(",")?;
                         let ty = self.type_name()?;
                         // A structure is read where `va_list` walks 8-byte
-                        // words; not out of the save areas of Linux.
-                        let record = ty.is_record() && self.types.is_complete(&ty) && self.va_list_is_pointer();
+                        // words and on s390x; not out of the save areas of
+                        // x86-64, AArch64 and RISC-V Linux.
+                        let conv = crate::abi::Conv::of(Target::new(self.arch, self.os));
+                        let record = ty.is_record()
+                            && self.types.is_complete(&ty)
+                            && conv.is_some_and(|c| c.va_arg_of_structures());
                         if !ty.is_scalar() && !record {
                             return err(loc, "va_arg of a type that is not a scalar is not supported");
                         }

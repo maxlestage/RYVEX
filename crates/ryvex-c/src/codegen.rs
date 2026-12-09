@@ -65,9 +65,27 @@ pub fn generate_for(unit: &Unit, conv: Conv) -> Result<(Module, Vec<(String, usi
     Ok((module, variadic.into_iter().collect()))
 }
 
+/// The first `n` bytes of an integer in the memory of the target.
+fn int_bytes(v: u64, n: usize, big: bool) -> Vec<u8> {
+    if big { v.to_be_bytes()[8 - n..].to_vec() } else { v.to_le_bytes()[..n].to_vec() }
+}
+
+/// The integer that bytes of the memory of the target make.
+fn int_of_bytes(bytes: &[u8], big: bool) -> u64 {
+    let mut word = [0u8; 8];
+    if big {
+        word[8 - bytes.len()..].copy_from_slice(bytes);
+        u64::from_be_bytes(word)
+    } else {
+        word[..bytes.len()].copy_from_slice(bytes);
+        u64::from_le_bytes(word)
+    }
+}
+
 /// The bytes and relocations of a variable with static storage.
 fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     let types = &unit.types;
+    let big = types.big_endian;
     let size = types.size(&g.ty) as usize;
     let mut bytes = vec![0u8; size];
     let mut relocs: Vec<Reloc> = vec![];
@@ -88,21 +106,18 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                     match c {
                         Const::Int(v) => match bits {
                             Some((b, w)) => {
-                                let mut unit = 0u64;
-                                for (i, x) in bytes[off..off + n].iter().enumerate() {
-                                    unit |= (*x as u64) << (8 * i);
-                                }
+                                let mut unit = int_of_bytes(&bytes[off..off + n], big);
                                 let mask = if *w == 64 { u64::MAX } else { (1u64 << w) - 1 };
                                 unit = (unit & !(mask << b)) | ((v & mask) << b);
-                                bytes[off..off + n].copy_from_slice(&unit.to_le_bytes()[..n]);
+                                bytes[off..off + n].copy_from_slice(&int_bytes(unit, n, big));
                             }
-                            None => bytes[off..off + n].copy_from_slice(&v.to_le_bytes()[..n]),
+                            None => bytes[off..off + n].copy_from_slice(&int_bytes(v, n, big)),
                         },
                         Const::Float(f) => {
                             if e.ty == Type::Float {
-                                bytes[off..off + 4].copy_from_slice(&(f as f32).to_le_bytes());
+                                bytes[off..off + 4].copy_from_slice(&int_bytes((f as f32).to_bits() as u64, 4, big));
                             } else {
-                                bytes[off..off + 8].copy_from_slice(&f.to_le_bytes());
+                                bytes[off..off + 8].copy_from_slice(&int_bytes(f.to_bits(), 8, big));
                             }
                         }
                         Const::Addr(sym, addend) => {
@@ -563,16 +578,21 @@ impl<'a> FnGen<'a> {
         // them.
         let words = (fty.variadic && self.conv.va_list_is_pointer()).then(|| abi::variadic_words(self.conv, &sig));
         self.func.params = match &words {
-            Some((params, _)) => params.clone(),
+            Some(w) => w.params.clone(),
             None if fty.variadic => abi::variadic_params(self.conv),
             None => sig.ir_params.clone(),
         };
         // Elsewhere a variadic function receives the hidden pointer in its
         // first slot.
         self.func.sret = sig.sret && (!fty.variadic || words.is_some());
-        let incoming: Vec<Value> = (0..self.func.params.len() as u32)
+        let received: Vec<Value> = (0..self.func.params.len() as u32)
             .map(|i| self.push(Inst::Param(i), Some(self.func.params[i as usize])))
             .collect();
+        // The values in the order of the parameters, where the convention
+        // has them in another (ELFv2).
+        let order = words.as_ref().map_or(&sig.order, |w| &w.order);
+        let incoming: Vec<Value> =
+            if order.is_empty() { received.clone() } else { order.iter().map(|&i| received[i]).collect() };
         for (i, l) in def.locals.iter().enumerate() {
             let size = slots[i].expect("set");
             let align = self.types.align(&l.ty).max(l.align);
@@ -605,15 +625,20 @@ impl<'a> FnGen<'a> {
                             k += 1;
                         }
                     }
+                    Class::Narrow(t) => {
+                        let v = self.cast_ir(CastOp::Trunc, incoming[k], *t);
+                        self.store(v, slot, 0);
+                        k += 1;
+                    }
                     Class::Indirect => {
                         self.locals[local] = incoming[k];
                         k += 1;
                     }
                 }
             }
-            if let Some((params, first)) = words {
-                let area = self.slot(8 * (params.len() - first) as u64, 8);
-                for (i, &v) in incoming[first..].iter().enumerate() {
+            if let Some(w) = words {
+                let area = self.slot(8 * w.count as u64, 8);
+                for (i, &v) in received[w.first..w.first + w.count].iter().enumerate() {
                     self.store(v, area, 8 * i as i64);
                 }
                 self.va_words = Some(area);
@@ -678,6 +703,7 @@ impl<'a> FnGen<'a> {
                 Class::Ignore => {}
                 Class::Scalar(t) => pieces.push((*t, false)),
                 Class::Pieces(ps) => pieces.extend(ps.iter().map(|p| (p.0, false))),
+                Class::Narrow(_) => pieces.push((T::I64, false)),
                 Class::Indirect => pieces.push((T::Ptr, false)),
             }
         }
@@ -695,7 +721,12 @@ impl<'a> FnGen<'a> {
                     self.cast_ir(CastOp::Bitcast, i, T::F32)
                 }
                 (T::F64, T::F32) => {
-                    let i = self.cast_ir(CastOp::Bitcast, v, T::I64);
+                    let mut i = self.cast_ir(CastOp::Bitcast, v, T::I64);
+                    if self.conv == Conv::S390x {
+                        // A `float` is in the upper half of its register.
+                        let half = self.iconst(T::I64, 32);
+                        i = self.bin(IrBin::LShr, i, half);
+                    }
                     let i = self.cast_ir(CastOp::Trunc, i, T::I32);
                     self.cast_ir(CastOp::Bitcast, i, T::F32)
                 }
@@ -728,6 +759,11 @@ impl<'a> FnGen<'a> {
                         self.store(vals[k], slot, *off as i64);
                         k += 1;
                     }
+                }
+                Class::Narrow(t) => {
+                    let v = self.cast_ir(CastOp::Trunc, vals[k], *t);
+                    self.store(v, slot, 0);
+                    k += 1;
                 }
                 Class::Indirect => {
                     self.locals[local] = vals[k];
@@ -768,6 +804,23 @@ impl<'a> FnGen<'a> {
                     self.store(incoming[ng + nf + s], stack, 8 * s as i64);
                 }
                 VaSave { gpr, fpr, stack, fixed_gpr, fixed_fpr, fixed_stack }
+            }
+            Conv::S390x => {
+                // The save area as the convention lays it out, which
+                // `va_list` points to: %r2 to %r6 from 16, the four float
+                // registers from 128.
+                let area = self.slot(160, 8);
+                for (i, &v) in incoming[..ng].iter().enumerate() {
+                    self.store(v, area, 16 + 8 * i as i64);
+                }
+                for j in 0..nf {
+                    self.store(incoming[ng + j], area, 128 + 8 * j as i64);
+                }
+                let stack = self.slot(8 * VA_STACK_WORDS as u64, 8);
+                for s in 0..VA_STACK_WORDS {
+                    self.store(incoming[ng + nf + s], stack, 8 * s as i64);
+                }
+                VaSave { gpr: area, fpr: area, stack, fixed_gpr, fixed_fpr, fixed_stack }
             }
             _ => {
                 // One area: the integer registers, then the stack words.
@@ -969,7 +1022,7 @@ impl<'a> FnGen<'a> {
                 }
                 self.term(Term::Ret(Some(vals[0])));
             }
-            Class::Indirect => {
+            Class::Indirect | Class::Narrow(_) => {
                 let src = self.mem(e)?;
                 let dst = self.sret.expect("a hidden pointer");
                 let size = self.size(&e.ty);
@@ -1041,15 +1094,13 @@ impl<'a> FnGen<'a> {
                         let mut o = 0;
                         while o < b.len() {
                             let n = [8usize, 4, 2, 1].into_iter().find(|&c| c <= b.len() - o).unwrap_or(1);
-                            let mut word = [0u8; 8];
-                            word[..n].copy_from_slice(&b[o..o + n]);
                             let t = match n {
                                 8 => T::I64,
                                 4 => T::I32,
                                 2 => T::I16,
                                 _ => T::I8,
                             };
-                            let k = self.iconst(t, u64::from_le_bytes(word) as i64);
+                            let k = self.iconst(t, int_of_bytes(&b[o..o + n], self.types.big_endian) as i64);
                             self.store(k, base, off + o as i64);
                             o += n;
                         }
@@ -1357,7 +1408,7 @@ impl<'a> FnGen<'a> {
             ExprKind::VaCopy(d, s) => {
                 let dst = self.va_list_addr(d)?;
                 match self.conv {
-                    Conv::SysV | Conv::Aapcs64 => {
+                    Conv::SysV | Conv::Aapcs64 | Conv::S390x => {
                         let src = self.va_list_addr(s)?;
                         let n = if self.conv == Conv::SysV { 24 } else { 32 };
                         self.copy(dst, 0, src, 0, n, 8);
@@ -1738,7 +1789,10 @@ impl<'a> FnGen<'a> {
             };
         }
         let types: Vec<Type> = vals.iter().map(|v| v.1.clone()).collect();
-        let named = fty.variadic.then_some(fty.params.len());
+        // ELFv2 passes the arguments of a function declared without its
+        // parameters as it passes variable ones.
+        let unknown = self.conv == Conv::Elfv2 && !fty.prototyped;
+        let named = if unknown { Some(0) } else { fty.variadic.then_some(fty.params.len()) };
         let sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, direct.is_none());
         let external = direct.as_ref().is_none_or(|s| !self.defined.contains(s));
         if let (true, Some(why), Some(_)) = (external, &sig.c_abi, &direct) {
@@ -1762,9 +1816,17 @@ impl<'a> FnGen<'a> {
                 let zero = self.zero_of(pad);
                 ir_args.push(zero);
             }
-            // RISC-V passes variable float arguments in integer registers.
-            let float_as_int = self.conv == Conv::Lp64d && *va && fty.variadic;
+            // RISC-V, LoongArch and MIPS pass variable float arguments in
+            // integer registers.
+            let float_as_int = self.conv.variable_floats_as_integers() && *va && fty.variadic;
             self.push_arg(&mut ir_args, v, t, class, float_as_int, loc)?;
+        }
+        if !sig.order.is_empty() {
+            // Each value at its index (ELFv2).
+            let natural = ir_args.clone();
+            for (&v, &at) in natural.iter().zip(&sig.order) {
+                ir_args[at] = v;
+            }
         }
         let inst = match target {
             Ok(s) => Inst::Call(s.to_string(), ir_args, sig.sret),
@@ -1796,10 +1858,14 @@ impl<'a> FnGen<'a> {
                 ir_args.push(x);
             }
             Class::Pieces(ps) => {
-                let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
                 let size = self.size(t);
                 let tmp = self.slot(size.next_multiple_of(8), 8);
-                self.copy(tmp, 0, *src, 0, size, self.types.align(t));
+                match v {
+                    RV::Mem(src) => self.copy(tmp, 0, *src, 0, size, self.types.align(t)),
+                    // A float whose bytes travel (ELFv2).
+                    RV::Val(x) => self.store(*x, tmp, 0),
+                    RV::None => return err(loc, "internal error: a structure argument"),
+                }
                 for &(pt, off) in ps {
                     let mut x = self.load(pt, tmp, off as i64);
                     if float_as_int && pt.is_float() {
@@ -1807,6 +1873,11 @@ impl<'a> FnGen<'a> {
                     }
                     ir_args.push(x);
                 }
+            }
+            Class::Narrow(nt) => {
+                let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
+                let x = self.load(*nt, *src, 0);
+                ir_args.push(self.cast_ir(CastOp::Zext, x, T::I64));
             }
             Class::Indirect => {
                 let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
@@ -1833,26 +1904,32 @@ impl<'a> FnGen<'a> {
         loc: Loc,
     ) -> Result<RV> {
         let sig = abi::signature(&fty.params, &fty.ret, self.conv, self.types, None, false);
-        let (params, first) = abi::variadic_words(self.conv, &sig);
-        let mut args = vec![];
+        let words = abi::variadic_words(self.conv, &sig);
+        let (params, first) = (&words.params, words.first);
+        let mut values = vec![];
         let mut sret_slot = None;
         if sig.sret {
             let s = self.slot(self.size(ret_ty), self.types.align(ret_ty));
             sret_slot = Some(s);
-            args.push(s);
+            values.push(s);
         }
         let named = sig.params.len();
         for (i, ((v, t, _), class)) in vals.iter().zip(&sig.params).enumerate() {
             for &pad in &sig.pads[i] {
                 let zero = self.zero_of(pad);
-                args.push(zero);
+                values.push(zero);
             }
-            self.push_arg(&mut args, v, t, class, false, loc)?;
+            self.push_arg(&mut values, v, t, class, false, loc)?;
         }
-        // The registers no variable argument travels in.
-        while args.len() < first {
-            let zero = self.zero_of(params[args.len()]);
-            args.push(zero);
+        // The named values at their indices; zeros in the registers no
+        // variable argument travels in.
+        let mut args = vec![];
+        for (i, &t) in params[..first].iter().enumerate() {
+            let v = match words.order.iter().position(|&at| at == i) {
+                Some(k) => values[k],
+                None => self.zero_of(t),
+            };
+            args.push(v);
         }
         for (v, t, _) in &vals[named.min(vals.len())..] {
             let (class, _) = abi::classify(t, self.conv, self.types, Pass::Variable);
@@ -1871,15 +1948,19 @@ impl<'a> FnGen<'a> {
                 args.push(word);
             }
         }
-        if args.len() > params.len() {
+        if args.len() > first + words.count {
             return err(
                 loc,
-                format!("more than {} words of variable arguments for a function of the module", params.len() - first),
+                format!("more than {} words of variable arguments for a function of the module", words.count),
             );
         }
-        while args.len() < params.len() {
-            let zero = self.iconst(T::I64, 0);
-            args.push(zero);
+        // Zeros in the words left, then the named values after them.
+        for (i, &t) in params.iter().enumerate().skip(args.len()) {
+            let v = match words.order.iter().position(|&at| at == i) {
+                Some(k) => values[k],
+                None => self.zero_of(t),
+            };
+            args.push(v);
         }
         let inst = match target {
             Ok(s) => Inst::Call(s.to_string(), args, sig.sret),
@@ -1915,7 +1996,7 @@ impl<'a> FnGen<'a> {
                 }
                 RV::Mem(tmp)
             }
-            Class::Indirect => RV::Mem(sret.expect("a slot for the result")),
+            Class::Indirect | Class::Narrow(_) => RV::Mem(sret.expect("a slot for the result")),
         })
     }
 
@@ -1955,6 +2036,11 @@ impl<'a> FnGen<'a> {
                         pieces.push((x, *va));
                     }
                 }
+                (Class::Narrow(nt), RV::Mem(src)) => {
+                    let x = self.load(nt, *src, 0);
+                    let x = self.cast_ir(CastOp::Zext, x, T::I64);
+                    pieces.push((x, *va));
+                }
                 (Class::Indirect, RV::Mem(src)) => {
                     let size = self.size(t);
                     let align = self.types.align(t);
@@ -1982,7 +2068,12 @@ impl<'a> FnGen<'a> {
                 (a, b) if a == b => v,
                 (T::F32, T::F64) => {
                     let i = self.cast_ir(CastOp::Bitcast, v, T::I32);
-                    let i = self.cast_ir(CastOp::Zext, i, T::I64);
+                    let mut i = self.cast_ir(CastOp::Zext, i, T::I64);
+                    if self.conv == Conv::S390x {
+                        // A `float` is in the upper half of its register.
+                        let half = self.iconst(T::I64, 32);
+                        i = self.bin(IrBin::Shl, i, half);
+                    }
                     self.cast_ir(CastOp::Bitcast, i, T::F64)
                 }
                 (T::F32, T::I64) => {
@@ -2007,10 +2098,11 @@ impl<'a> FnGen<'a> {
     // --- Variable arguments ---
 
     /// The address of a `va_list` object: an array with the System V
-    /// convention of x86-64 (a pointer when it is a parameter), a structure
-    /// on AArch64 Linux, a pointer variable elsewhere.
+    /// convention of x86-64 and on s390x (a pointer when it is a
+    /// parameter), a structure on AArch64 Linux, a pointer variable
+    /// elsewhere.
     fn va_list_addr(&mut self, ap: &Expr) -> Result<Value> {
-        if self.conv == Conv::SysV && ap.ty.is_pointer() {
+        if matches!(self.conv, Conv::SysV | Conv::S390x) && ap.ty.is_pointer() {
             return self.rval(ap);
         }
         if let ExprKind::Decay(x) = &ap.kind {
@@ -2053,6 +2145,17 @@ impl<'a> FnGen<'a> {
                 let vo = self.iconst(T::I32, -(nf - ff) * 16);
                 self.store(vo, addr, 28);
             }
+            Conv::S390x => {
+                // The registers of each kind the named parameters took,
+                // the arguments on the stack, the save area.
+                let taken = self.iconst(T::I64, fg);
+                self.store(taken, addr, 0);
+                let taken = self.iconst(T::I64, ff);
+                self.store(taken, addr, 8);
+                let over = self.ptr_add_const(stack, 8 * fs);
+                self.store(over, addr, 16);
+                self.store(gpr, addr, 24);
+            }
             _ => {
                 let p = self.ptr_add_const(gpr, 8 * (fg + fs));
                 self.store(p, addr, 0);
@@ -2075,7 +2178,10 @@ impl<'a> FnGen<'a> {
         } else if ty.is_record() {
             RV::Mem(self.load(T::Ptr, p, 0))
         } else {
-            RV::Val(self.load(vt(ty), p, 0))
+            // A big-endian word has a narrower scalar at its end.
+            let t = vt(ty);
+            let at = if self.types.big_endian { 8 - t.bytes() as i64 } else { 0 };
+            RV::Val(self.load(t, p, at))
         }
     }
 
@@ -2084,7 +2190,58 @@ impl<'a> FnGen<'a> {
         if self.conv.va_list_is_pointer() {
             return Ok(self.va_arg_words(addr, ty));
         }
+        if self.conv == Conv::S390x {
+            return Ok(self.va_arg_s390x(addr, ty));
+        }
         self.va_arg_scalar(addr, ty).map(RV::Val)
+    }
+
+    /// s390x: the next argument is in the save area of the registers of its
+    /// kind while the count of `va_list` says some are left, else on the
+    /// stack. An integer, or a structure passed as one, is at the end of
+    /// its 8 bytes; a float register was saved whole, a `float` at its
+    /// start. A structure passed by address is found through it.
+    fn va_arg_s390x(&mut self, addr: Value, ty: &Type) -> RV {
+        let (class, _) = abi::classify(ty, self.conv, self.types, Pass::Variable);
+        let (float, size) = match &class {
+            Class::Ignore => return if ty.is_record() { RV::Mem(self.slot(1, 1)) } else { RV::None },
+            Class::Scalar(t) => (t.is_float(), self.size(ty) as i64),
+            Class::Pieces(ps) => (ps[0].0.is_float(), ps[0].0.bytes() as i64),
+            Class::Narrow(t) => (false, t.bytes() as i64),
+            Class::Indirect => (false, 8),
+        };
+        let (count, limit, first) = if float { (8, 4, 128) } else { (0, 5, 16) };
+        let tmp = self.slot(8, 8);
+        let (reg, mem, end) = (self.new_block(), self.new_block(), self.new_block());
+        let n = self.load(T::I64, addr, count);
+        let lim = self.iconst(T::I64, limit);
+        let c = self.icmp(ICond::Ult, n, lim);
+        self.term(Term::Br(c, reg, mem));
+        self.switch_to(reg);
+        let save = self.load(T::Ptr, addr, 24);
+        let eight = self.iconst(T::I64, 8);
+        let off = self.bin(IrBin::Mul, n, eight);
+        let p = self.ptr_add(save, off);
+        let p = self.ptr_add_const(p, first + if float { 0 } else { 8 - size });
+        self.store(p, tmp, 0);
+        let one = self.iconst(T::I64, 1);
+        let next = self.bin(IrBin::Add, n, one);
+        self.store(next, addr, count);
+        self.jump(end);
+        self.switch_to(mem);
+        let over = self.load(T::Ptr, addr, 16);
+        let p = self.ptr_add_const(over, 8 - size);
+        self.store(p, tmp, 0);
+        let next = self.ptr_add_const(over, 8);
+        self.store(next, addr, 16);
+        self.jump(end);
+        self.switch_to(end);
+        let p = self.load(T::Ptr, tmp, 0);
+        match class {
+            Class::Indirect => RV::Mem(self.load(T::Ptr, p, 0)),
+            _ if ty.is_record() => RV::Mem(p),
+            _ => RV::Val(self.load(vt(ty), p, 0)),
+        }
     }
 
     fn va_arg_scalar(&mut self, addr: Value, ty: &Type) -> Result<Value> {

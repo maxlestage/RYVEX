@@ -73,6 +73,63 @@
 //!   aggregate is read through the address its word holds;
 //! - a homogeneous aggregate of 3 or 4 floats is returned in v0 to v3: the
 //!   IR has that many results on AArch64.
+//!
+//! # Linux on LoongArch64, PowerPC64, MIPS64 and s390x
+//!
+//! The mapping is the C convention itself, checked against clang in both
+//! directions under qemu (`tests/cross.rs`). Two things are left out, and
+//! named by [`Sig::c_abi`]: an aggregate aligned to more than 8 bytes passed
+//! by value, and on LoongArch a structure of a float and a bit-field.
+//! `long double` is the `double` of the machine, where these systems have a
+//! type of 128 bits: a function of the C library that takes or returns one
+//! cannot be called.
+//!
+//! **LoongArch64 (LP64D).** Integers in a0 to a7, floats in fa0 to fa7, then
+//! in the integer registers left, then on the stack. A structure of at most
+//! 16 bytes travels in one or two integer registers (the second half on the
+//! stack when one register is left), or, when it is one float, two floats,
+//! or a float and an integer, in the registers of their kinds if there are
+//! enough of both, packed or not. A larger one goes by the address of a
+//! copy. Variable arguments are integers, floats included; `va_list` is a
+//! pointer.
+//!
+//! **PowerPC64 (ELFv2, little-endian).** Each argument has its doublewords
+//! in the list of parameters, the first eight in r3 to r10; a float also
+//! takes the next of f1 to f13 and leaves its doubleword unused. The
+//! backend gives the value at index *i* of the IR the doubleword *i*, and
+//! the floats the float registers in order: the values of a signature are
+//! put in that order ([`Sig::order`]), the floats at the indices no
+//! doubleword value takes. A homogeneous aggregate of up to eight floats or
+//! doubles travels in float registers member by member; the members that
+//! find none are in the doublewords of the aggregate. Every other aggregate
+//! is passed by value, a doubleword after the other, whatever its size, and
+//! returned in r3 and r4 up to 16 bytes, in memory above. The floats among
+//! variable arguments, and those of a call without a prototype, go both in
+//! their doubleword and in a float register. Integers are extended to 64
+//! bits by the caller. `va_list` is a pointer.
+//!
+//! **MIPS64 (n64, both byte orders).** Eight positions, each `$4` to `$11`
+//! or `$f12` to `$f19` by the type of the value, then the stack. An
+//! aggregate is passed by value, a doubleword after the other; a doubleword
+//! that is a `double` member of the structure itself goes in the float
+//! register of its position when the parameter is named. A structure of at
+//! most 16 bytes is returned in `$2` and `$3`, or in `$f0` and `$f2` when it
+//! has one or two members, all floats; a larger one in memory. Variable
+//! arguments are integers; `va_list` is a pointer. In big-endian the
+//! doublewords of an aggregate are its bytes in order, so a small structure
+//! is in the high bytes of its register. In little-endian the last four
+//! bytes of a structure of 4, 12, 20... bytes are an `int`, extended to its
+//! register as any `int`.
+//!
+//! **s390x.** Five integer registers (r2 to r6), four float registers (f0,
+//! f2, f4, f6), then 8-byte slots of the stack, the value at their end.
+//! Integers are extended to 64 bits by the caller. A structure of 1, 2, 4 or
+//! 8 bytes is passed as the integer its bytes make; one whose only member is
+//! a `float` or a `double`, through structures of one member, as that
+//! float; every other by the address of a copy. Every aggregate is returned
+//! in memory. `va_list` is the structure of four fields of the system: a
+//! function with variable arguments saves r2 to r6 and the four float
+//! registers where `va_arg` finds them.
 
 use crate::types::{IntKind, Type, Types};
 use ryvex_codegen::{Arch, Os, Target};
@@ -91,6 +148,14 @@ pub enum Conv {
     Win64,
     /// AAPCS64 as macOS changes it.
     Apple64,
+    /// LoongArch LP64D.
+    La64,
+    /// PowerPC64 ELFv2, little-endian.
+    Elfv2,
+    /// MIPS n64, in either byte order.
+    N64,
+    /// s390x.
+    S390x,
 }
 
 impl Conv {
@@ -102,14 +167,38 @@ impl Conv {
             (Arch::Aarch64, Os::Linux) => Some(Conv::Aapcs64),
             (Arch::Aarch64, Os::Macos) => Some(Conv::Apple64),
             (Arch::Riscv64, Os::Linux) => Some(Conv::Lp64d),
+            (Arch::Loongarch64, Os::Linux) => Some(Conv::La64),
+            (Arch::Ppc64le, Os::Linux) => Some(Conv::Elfv2),
+            (Arch::Mips64el | Arch::Mips64, Os::Linux) => Some(Conv::N64),
+            (Arch::S390x, Os::Linux) => Some(Conv::S390x),
             _ => None,
         }
     }
 
     /// Whether `va_list` is a pointer to 8-byte words, the variable
-    /// arguments in order (Windows, macOS on Apple Silicon).
+    /// arguments in order (Windows, macOS on Apple Silicon, LoongArch,
+    /// PowerPC, MIPS).
     pub fn va_list_is_pointer(self) -> bool {
-        matches!(self, Conv::Win64 | Conv::Apple64)
+        matches!(self, Conv::Win64 | Conv::Apple64 | Conv::La64 | Conv::Elfv2 | Conv::N64)
+    }
+
+    /// Whether `va_arg` reads structures: where `va_list` is a pointer, and
+    /// from the save areas of s390x.
+    pub fn va_arg_of_structures(self) -> bool {
+        self.va_list_is_pointer() || self == Conv::S390x
+    }
+
+    /// Whether the floats among the variable arguments of a call travel as
+    /// integers, in the integer registers (RISC-V, LoongArch, MIPS).
+    pub fn variable_floats_as_integers(self) -> bool {
+        matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64)
+    }
+
+    /// Whether the mapping of [`signature`] is the C convention itself for
+    /// every signature the front-end accepts but those [`Sig::c_abi`]
+    /// names: the Linux targets written after the first three.
+    fn exact(self) -> bool {
+        matches!(self, Conv::La64 | Conv::Elfv2 | Conv::N64 | Conv::S390x)
     }
 }
 
@@ -135,8 +224,13 @@ pub enum Class {
     Ignore,
     /// A scalar, in one value of the IR.
     Scalar(T),
-    /// An aggregate in pieces: the type of each and its byte offset.
+    /// An aggregate in pieces: the type of each and its byte offset. ELFv2
+    /// also passes so a float that goes to a doubleword of the parameters:
+    /// the pieces are then those of its bytes.
     Pieces(Vec<(T, u32)>),
+    /// An aggregate of 1, 2 or 4 bytes as the integer its bytes make,
+    /// extended to an `i64` (s390x).
+    Narrow(T),
     /// An aggregate by the address of a copy.
     Indirect,
 }
@@ -165,7 +259,20 @@ pub struct Sig {
     /// know of a function with variable arguments.
     pub named_values: usize,
     /// The integer and float argument registers the named parameters take.
+    /// The integer ones are positions on MIPS, and doublewords on PowerPC,
+    /// where the floats leave theirs unused.
     pub regs_used: (usize, usize),
+    /// ELFv2: the place in the argument list of the IR of each value, taken
+    /// in the order of the parameters (the address of the result, then the
+    /// values of each [`Class`]). A value in a doubleword of the parameters
+    /// is at the index of that doubleword, which is how the backend finds
+    /// its register; the floats, which the backend gives the float
+    /// registers in order, take the indices left. Empty elsewhere: the
+    /// values are in order.
+    pub order: Vec<usize>,
+    /// ELFv2: for each value in the order of the parameters, its doubleword;
+    /// none for a value in a float register.
+    pub doublewords: Vec<Option<usize>>,
 }
 
 /// The type in registers of a scalar C type, for a call.
@@ -178,6 +285,16 @@ pub fn scalar(t: &Type) -> T {
         Type::Float => T::F32,
         Type::Double(_) => T::F64,
         _ => T::Ptr,
+    }
+}
+
+/// The same for a target: PowerPC and s390x want every integer extended to
+/// 64 bits by who passes it, as its C type says, which an `i32` of the IR
+/// does not promise for an `unsigned int`.
+fn scalar_for(t: &Type, conv: Conv) -> T {
+    match (conv, t) {
+        (Conv::Elfv2 | Conv::S390x, Type::Int(..)) => T::I64,
+        _ => scalar(t),
     }
 }
 
@@ -199,6 +316,11 @@ pub fn mem_type(t: &Type) -> T {
 /// The scalars of an aggregate, with their offsets, in order; `None` if a
 /// member is not aligned as its type wants (a packed structure).
 fn leaves(t: &Type, off: u64, types: &Types, out: &mut Vec<(Type, u64)>) -> Option<()> {
+    scalars(t, off, types, true, out)
+}
+
+/// The same; with `aligned` false a member is taken wherever it is.
+fn scalars(t: &Type, off: u64, types: &Types, aligned: bool, out: &mut Vec<(Type, u64)>) -> Option<()> {
     match t {
         Type::Record(id) => {
             let r = types.record(*id);
@@ -208,17 +330,17 @@ fn leaves(t: &Type, off: u64, types: &Types, out: &mut Vec<(Type, u64)>) -> Opti
                     out.push((f.ty.clone(), off + f.offset));
                     continue;
                 }
-                if !(off + f.offset).is_multiple_of(types.align(&f.ty)) {
+                if aligned && !(off + f.offset).is_multiple_of(types.align(&f.ty)) {
                     return None;
                 }
-                leaves(&f.ty, off + f.offset, types, out)?;
+                scalars(&f.ty, off + f.offset, types, aligned, out)?;
             }
             Some(())
         }
         Type::Array(e, n) => {
             let size = types.size(e);
             for i in 0..n.unwrap_or(0) {
-                leaves(e, off + i * size, types, out)?;
+                scalars(e, off + i * size, types, aligned, out)?;
             }
             Some(())
         }
@@ -235,7 +357,102 @@ fn arg_regs(conv: Conv) -> (usize, usize) {
     match conv {
         Conv::SysV => (6, 8),
         Conv::Win64 => (4, 4),
+        Conv::Elfv2 => (8, 13),
+        Conv::S390x => (5, 4),
         _ => (8, 8),
+    }
+}
+
+/// The members of a homogeneous float aggregate as ELFv2 defines it: the
+/// scalars of the aggregate, through its structures, arrays and unions,
+/// are all `float` or all `double`, 1 to 8 of them, and fill it. Gives
+/// their type and their number.
+fn homogeneous(t: &Type, types: &Types) -> Option<(T, u64)> {
+    fn count(t: &Type, types: &Types, base: &mut Option<T>) -> Option<u64> {
+        match t {
+            Type::Record(id) => {
+                let r = types.record(*id);
+                let mut n = 0;
+                for f in &r.fields {
+                    if f.bits.is_some() {
+                        return None;
+                    }
+                    let k = count(&f.ty, types, base)?;
+                    n = if r.union { n.max(k) } else { n + k };
+                }
+                Some(n)
+            }
+            Type::Array(e, len) => Some(count(e, types, base)? * (*len)?),
+            Type::Float | Type::Double(_) => {
+                let m = mem_type(t);
+                if base.is_some_and(|b| b != m) {
+                    return None;
+                }
+                *base = Some(m);
+                Some(1)
+            }
+            _ => None,
+        }
+    }
+    let mut base = None;
+    let n = count(t, types, &mut base)?;
+    let base = base?;
+    ((1..=8).contains(&n) && types.size(t) == n * base.bytes() as u64).then_some((base, n))
+}
+
+/// s390x: the type of the one `float` or `double` a structure holds and is,
+/// through structures of one member.
+fn single_float(t: &Type, types: &Types) -> Option<T> {
+    match t {
+        Type::Record(id) => {
+            let r = types.record(*id);
+            if r.union || r.fields.len() != 1 || r.fields[0].bits.is_some() {
+                return None;
+            }
+            single_float(&r.fields[0].ty, types).filter(|f| types.size(t) == f.bytes() as u64)
+        }
+        Type::Float | Type::Double(_) => Some(mem_type(t)),
+        _ => None,
+    }
+}
+
+/// MIPS n64: the one or two members of a structure that has nothing but
+/// floats for members, which is returned in float registers.
+fn float_members(t: &Type, types: &Types) -> Option<Vec<(T, u32)>> {
+    let Type::Record(id) = t else { return None };
+    let r = types.record(*id);
+    if r.union || r.fields.is_empty() || r.fields.len() > 2 {
+        return None;
+    }
+    r.fields.iter().map(|f| (f.bits.is_none() && f.ty.is_float()).then(|| (mem_type(&f.ty), f.offset as u32))).collect()
+}
+
+/// MIPS n64: whether a doubleword of a structure is a `double` member of
+/// its own, which travels in a float register when the parameter is named.
+fn double_member(t: &Type, types: &Types, offset: u64) -> bool {
+    let Type::Record(id) = t else { return false };
+    let r = types.record(*id);
+    !r.union && r.fields.iter().any(|f| f.bits.is_none() && f.ty == Type::Double(false) && f.offset == offset)
+}
+
+/// Whether a union is among the members of an aggregate, at any depth.
+fn has_union(t: &Type, types: &Types) -> bool {
+    match t {
+        Type::Record(id) => {
+            let r = types.record(*id);
+            r.union || r.fields.iter().any(|f| has_union(&f.ty, types))
+        }
+        Type::Array(e, _) => has_union(e, types),
+        _ => false,
+    }
+}
+
+/// Whether a bit-field is among the members of an aggregate, at any depth.
+fn has_bit_field(t: &Type, types: &Types) -> bool {
+    match t {
+        Type::Record(id) => types.record(*id).fields.iter().any(|f| f.bits.is_some() || has_bit_field(&f.ty, types)),
+        Type::Array(e, _) => has_bit_field(e, types),
+        _ => false,
     }
 }
 
@@ -266,7 +483,93 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
     let packed = leaves(t, 0, types, &mut ls).is_none();
     let eightbytes = size.div_ceil(8) as u32;
     let int_pieces = || Class::Pieces((0..eightbytes).map(|i| (T::I64, i * 8)).collect());
+    // What the new conventions do with an alignment above that of a
+    // doubleword (an even register, a hole on the stack) is not written.
+    let aligned =
+        || (types.align(t) > 8).then(|| "a structure aligned to more than 8 bytes passed by value".to_string());
     match conv {
+        Conv::La64 => {
+            if size > 16 {
+                return (Class::Indirect, None);
+            }
+            // One float, two floats, or a float and an integer go in the
+            // registers of their kinds when the parameter is named,
+            // wherever a packed structure has them; a union never does.
+            let mut ls = vec![];
+            let _ = scalars(t, 0, types, false, &mut ls);
+            let floats = ls.iter().filter(|(t, _)| t.is_float()).count();
+            if pass != Pass::Variable && floats > 0 && ls.len() <= 2 && !has_union(t, types) {
+                if has_bit_field(t, types) {
+                    return (int_pieces(), Some("a structure of a float and a bit-field passed by value".into()));
+                }
+                let pieces = ls
+                    .iter()
+                    .map(|(t, o)| (if t.is_float() { mem_type(t) } else { mem_int(t, types) }, *o as u32))
+                    .collect();
+                return (Class::Pieces(pieces), aligned());
+            }
+            (int_pieces(), aligned())
+        }
+        Conv::Elfv2 => {
+            // The members of a homogeneous aggregate go in float registers;
+            // among variable arguments, [`signature`] adds them to the
+            // doublewords.
+            if pass != Pass::Variable
+                && let Some((base, n)) = homogeneous(t, types)
+            {
+                return (Class::Pieces((0..n as u32).map(|i| (base, i * base.bytes())).collect()), None);
+            }
+            if ret && size > 16 {
+                return (Class::Indirect, None);
+            }
+            // The others by value whatever their size: a doubleword each.
+            (int_pieces(), if ret { None } else { aligned() })
+        }
+        Conv::N64 => {
+            // Little-endian: when 4 bytes of the structure are left for
+            // its last doubleword, they travel as an `int`, extended like
+            // every `int` in a register, which the code of clang expects.
+            let last = |mut pieces: Vec<(T, u32)>| {
+                if !types.big_endian && size % 8 == 4 {
+                    pieces[eightbytes as usize - 1].0 = T::I32;
+                }
+                Class::Pieces(pieces)
+            };
+            if ret {
+                if size > 16 {
+                    return (Class::Indirect, None);
+                }
+                return match float_members(t, types) {
+                    Some(members) => (Class::Pieces(members), None),
+                    None => (last((0..eightbytes).map(|i| (T::I64, i * 8)).collect()), None),
+                };
+            }
+            // By value whatever the size, a doubleword each: one that is a
+            // `double` member in a float register when the parameter is
+            // named.
+            let pieces = (0..eightbytes)
+                .map(|i| {
+                    let double = pass == Pass::Named && double_member(t, types, i as u64 * 8);
+                    (if double { T::F64 } else { T::I64 }, i * 8)
+                })
+                .collect();
+            (last(pieces), aligned())
+        }
+        Conv::S390x => {
+            if ret {
+                return (Class::Indirect, None);
+            }
+            if let Some(float) = single_float(t, types) {
+                return (Class::Pieces(vec![(float, 0)]), None);
+            }
+            match size {
+                8 => (int_pieces(), None),
+                1 => (Class::Narrow(T::I8), None),
+                2 => (Class::Narrow(T::I16), None),
+                4 => (Class::Narrow(T::I32), None),
+                _ => (Class::Indirect, None),
+            }
+        }
         Conv::Win64 => {
             // The sizes of the integer registers, whatever the members.
             if matches!(size, 1 | 2 | 4 | 8) { (int_pieces(), None) } else { (Class::Indirect, None) }
@@ -348,7 +651,7 @@ pub fn classify(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Opti
     match t {
         Type::Void => (Class::Ignore, None),
         Type::Record(_) | Type::Array(..) => aggregate(t, conv, types, pass),
-        t => (Class::Scalar(scalar(t)), None),
+        t => (Class::Scalar(scalar_for(t, conv)), None),
     }
 }
 
@@ -362,6 +665,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     match conv {
         Conv::Win64 => return signature_win64(params, ret, types),
         Conv::Apple64 => return signature_apple64(params, ret, types, named, fill),
+        _ if conv.exact() => return signature_exact(params, ret, conv, types, named),
         _ => {}
     }
     let mut why = None;
@@ -392,7 +696,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
                 (Some(p[0].0), p[1..].iter().map(|x| x.0).collect())
             }
         }
-        Class::Indirect => (Some(T::Ptr), vec![]),
+        Class::Indirect | Class::Narrow(_) => (Some(T::Ptr), vec![]),
     };
     let sret = sret || ret_class == Class::Indirect;
     let (gprs, fprs) = arg_regs(conv);
@@ -431,7 +735,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
                     }
                 }
             }
-            Class::Indirect => {
+            Class::Indirect | Class::Narrow(_) => {
                 ir_params.push(T::Ptr);
                 ni += 1;
             }
@@ -450,7 +754,217 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         c_abi: why,
         named_values,
         regs_used: (ni, nf),
+        order: vec![],
+        doublewords: vec![],
     }
+}
+
+/// The conventions of LoongArch, PowerPC, MIPS and s390x: every argument
+/// is followed to its register or its place on the stack, so that each
+/// value of the IR lands where the backend of the target puts a value of
+/// its type at its index.
+fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: Option<usize>) -> Sig {
+    let mut why = classify(ret, conv, types, Pass::Result).1;
+    let (ret_class, ir_ret, extra_rets) = result(ret, conv, types);
+    // The address of a result is the first argument.
+    let sret = ret_class == Class::Indirect;
+    let mut ir = if sret { vec![T::Ptr] } else { vec![] };
+    let (gprs, fprs) = arg_regs(conv);
+    // Integer registers, float registers and words of the stack taken; on
+    // MIPS and PowerPC the first counts positions, in registers or not.
+    let (mut ni, mut nf, mut ns) = (usize::from(sret), 0usize, 0usize);
+    let positions = matches!(conv, Conv::N64 | Conv::Elfv2);
+    let mut doublewords: Vec<Option<usize>> = if sret { vec![Some(0)] } else { vec![] };
+    let mut classes = vec![];
+    for (i, p) in params.iter().enumerate() {
+        let variable = named.is_some_and(|n| i >= n);
+        let (mut c, w) = classify(p, conv, types, if variable { Pass::Variable } else { Pass::Named });
+        if why.is_none() {
+            why = w;
+        }
+        // An integer register, or a word of the stack.
+        let integer = |ni: &mut usize, ns: &mut usize| {
+            if positions || *ni < gprs {
+                *ni += 1;
+            } else {
+                *ns += 1;
+            }
+        };
+        match conv {
+            Conv::Elfv2 => {
+                let size = types.size(p);
+                let left = fprs - nf;
+                match &c {
+                    Class::Scalar(t) if t.is_float() => {
+                        let t = *t;
+                        if variable {
+                            // In its doubleword, where a function that
+                            // walks its arguments reads it, and in a float
+                            // register for one defined otherwise.
+                            let mut pieces = vec![(T::I64, 0)];
+                            doublewords.push(Some(ni));
+                            if left > 0 {
+                                pieces.push((t, 0));
+                                doublewords.push(None);
+                                nf += 1;
+                            }
+                            c = Class::Pieces(pieces);
+                        } else if left > 0 {
+                            doublewords.push(None);
+                            nf += 1;
+                        } else {
+                            // No float register left: its bits in its
+                            // doubleword, a `float` in the low half.
+                            c = Class::Pieces(vec![(if t == T::F32 { T::I32 } else { T::I64 }, 0)]);
+                            doublewords.push(Some(ni));
+                        }
+                        ni += 1;
+                    }
+                    Class::Pieces(members) if members[0].0.is_float() => {
+                        // A homogeneous aggregate: its members in float
+                        // registers while there are some, the doublewords
+                        // of the others as they are in memory. Those come
+                        // first: the half of one may belong to a member
+                        // that has a register, which a caller leaves unset.
+                        let k = members.len().min(left);
+                        let mut pieces = vec![];
+                        if k < members.len() {
+                            for d in members[k].1 as u64 / 8..size.div_ceil(8) {
+                                pieces.push((T::I64, d as u32 * 8));
+                                doublewords.push(Some(ni + d as usize));
+                            }
+                        }
+                        pieces.extend_from_slice(&members[..k]);
+                        doublewords.extend(std::iter::repeat_n(None, k));
+                        nf += k;
+                        ni += size.div_ceil(8) as usize;
+                        c = Class::Pieces(pieces);
+                    }
+                    Class::Pieces(images) => {
+                        let mut pieces = images.clone();
+                        doublewords.extend((0..images.len()).map(|d| Some(ni + d)));
+                        if variable && let Some((base, n)) = homogeneous(p, types) {
+                            let k = (n as usize).min(left);
+                            pieces.extend((0..k as u32).map(|j| (base, j * base.bytes())));
+                            doublewords.extend(std::iter::repeat_n(None, k));
+                            nf += k;
+                        }
+                        ni += images.len();
+                        c = Class::Pieces(pieces);
+                    }
+                    Class::Ignore => {}
+                    _ => {
+                        doublewords.push(Some(ni));
+                        ni += 1;
+                    }
+                }
+            }
+            Conv::La64 => {
+                if let Class::Pieces(pieces) = &c {
+                    // A structure for float registers that does not find
+                    // those it needs travels as one of integers.
+                    let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
+                    let need_i = pieces.len() - need_f;
+                    if need_f > 0 && (nf + need_f > fprs || ni + need_i > gprs) {
+                        c = Class::Pieces((0..types.size(p).div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect());
+                    }
+                }
+                match &c {
+                    Class::Ignore => {}
+                    // A float without a float register takes an integer one.
+                    Class::Scalar(t) if t.is_float() && !variable && nf < fprs => nf += 1,
+                    Class::Pieces(pieces) => {
+                        for (t, _) in pieces {
+                            if t.is_float() {
+                                nf += 1;
+                            } else {
+                                integer(&mut ni, &mut ns);
+                            }
+                        }
+                    }
+                    _ => integer(&mut ni, &mut ns),
+                }
+            }
+            Conv::N64 => match &c {
+                // A place for each value: a register of the kind of the
+                // value, or a word of the stack.
+                Class::Ignore => {}
+                Class::Pieces(pieces) => ni += pieces.len(),
+                _ => ni += 1,
+            },
+            _ => {
+                // s390x: one value for each argument, in the next register
+                // of its kind or the next word of the stack.
+                let float = match &c {
+                    Class::Scalar(t) => t.is_float(),
+                    Class::Pieces(pieces) => pieces[0].0.is_float(),
+                    _ => false,
+                };
+                if c == Class::Ignore {
+                } else if !float {
+                    integer(&mut ni, &mut ns);
+                } else if nf < fprs {
+                    nf += 1;
+                } else {
+                    ns += 1;
+                }
+            }
+        }
+        match &c {
+            Class::Ignore => {}
+            Class::Scalar(t) => ir.push(*t),
+            Class::Pieces(pieces) => ir.extend(pieces.iter().map(|x| x.0)),
+            Class::Narrow(_) => ir.push(T::I64),
+            Class::Indirect => ir.push(T::Ptr),
+        }
+        classes.push(c);
+    }
+    let named_values = ir.len() - usize::from(sret);
+    let (mut order, mut ir_params) = (vec![], ir);
+    if conv == Conv::Elfv2 {
+        order = elfv2_order(&doublewords, ni, ni);
+        let natural = ir_params.clone();
+        for (k, &at) in order.iter().enumerate() {
+            ir_params[at] = natural[k];
+        }
+    }
+    Sig {
+        pads: vec![vec![]; classes.len()],
+        params: classes,
+        ret: ret_class,
+        sret,
+        ir_params,
+        ir_ret,
+        extra_rets,
+        c_abi: why,
+        named_values,
+        regs_used: (ni, nf),
+        order,
+        doublewords,
+    }
+}
+
+/// ELFv2: the index in the argument list of the IR of each value. Those of
+/// the first `count` doublewords of the parameters are at the index of
+/// theirs. The floats take, in order, the indices of the doublewords no
+/// value is in (their own, for the first float of each), then those from
+/// `after`.
+fn elfv2_order(doublewords: &[Option<usize>], count: usize, after: usize) -> Vec<usize> {
+    let mut taken = vec![false; count];
+    for d in doublewords.iter().flatten() {
+        taken[*d] = true;
+    }
+    let mut free = (0..count).filter(|d| !taken[*d]);
+    let mut next = after;
+    doublewords
+        .iter()
+        .map(|d| {
+            d.or_else(|| free.next()).unwrap_or_else(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect()
 }
 
 /// The result of a function in the conventions that return every
@@ -463,7 +977,7 @@ fn result(ret: &Type, conv: Conv, types: &Types) -> (Class, Option<T>, Vec<T>) {
             let (first, rest) = (p[0].0, p[1..].iter().map(|x| x.0).collect());
             (Class::Pieces(p), Some(first), rest)
         }
-        Class::Indirect => (Class::Indirect, Some(T::Ptr), vec![]),
+        Class::Indirect | Class::Narrow(_) => (Class::Indirect, Some(T::Ptr), vec![]),
     }
 }
 
@@ -479,7 +993,7 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
             Class::Ignore => {}
             Class::Scalar(t) => ir_params.push(*t),
             Class::Pieces(_) => ir_params.push(T::I64),
-            Class::Indirect => ir_params.push(T::Ptr),
+            Class::Indirect | Class::Narrow(_) => ir_params.push(T::Ptr),
         }
         classes.push(c);
     }
@@ -495,6 +1009,8 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
         extra_rets,
         c_abi: None,
         named_values,
+        order: vec![],
+        doublewords: vec![],
     }
 }
 
@@ -550,14 +1066,14 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
                     *n = 8;
                 }
             }
-            Class::Indirect => ni = (ni + 1).min(8),
+            Class::Indirect | Class::Narrow(_) => ni = (ni + 1).min(8),
         }
         ir_params.extend(&pad);
         match &c {
             Class::Ignore => {}
             Class::Scalar(t) => ir_params.push(*t),
             Class::Pieces(pieces) => ir_params.extend(pieces.iter().map(|x| x.0)),
-            Class::Indirect => ir_params.push(T::Ptr),
+            Class::Indirect | Class::Narrow(_) => ir_params.push(T::Ptr),
         }
         classes.push(c);
         pads.push(pad);
@@ -577,6 +1093,8 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
         pads,
         named_values,
         regs_used,
+        order: vec![],
+        doublewords: vec![],
     }
 }
 
@@ -642,24 +1160,59 @@ pub fn fpr_count(conv: Conv) -> usize {
 }
 
 /// The signature of the IR of a function with variable arguments on the
+/// targets whose `va_list` is a pointer, see [`variadic_words`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Words {
+    pub params: Vec<T>,
+    /// The index of the first word of variable arguments, and their number.
+    pub first: usize,
+    pub count: usize,
+    /// The index of each value of the named parameters, taken in their
+    /// order (as [`Sig::order`]).
+    pub order: Vec<usize>,
+}
+
+/// The signature of the IR of a function with variable arguments on the
 /// targets whose `va_list` is a pointer: the values of its named parameters
-/// (`named` maps them alone), then the variable arguments as 8-byte words,
-/// in order. Gives the parameters and the index of the first word.
+/// (`named` maps them alone), and the variable arguments as 8-byte words,
+/// in order.
 ///
 /// Windows: the words follow the named values, position after position, at
 /// least [`VA_STACK_WORDS`] of them on the stack. Apple Silicon: values
 /// fill the argument registers left, which hold no variable argument; the
-/// words are the next [`VA_STACK_WORDS`] of the stack.
-pub fn variadic_words(conv: Conv, named: &Sig) -> (Vec<T>, usize) {
+/// words are the next [`VA_STACK_WORDS`] of the stack. LoongArch: the
+/// integer registers the named parameters leave, then the stack. MIPS: the
+/// positions left of the eight, then the stack. PowerPC: the doublewords
+/// after those of the named parameters, in registers up to the eighth; the
+/// floats of the named parameters that have no index among their own
+/// doublewords come after the words.
+pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
+    let values = named.ir_params.len();
+    if conv == Conv::Elfv2 {
+        let first = named.regs_used.0;
+        let end = first.max(8) + VA_STACK_WORDS;
+        let order = elfv2_order(&named.doublewords, first, end);
+        let mut params = vec![T::I64; order.iter().map(|i| i + 1).max().unwrap_or(0).max(end)];
+        for (k, &at) in order.iter().enumerate() {
+            params[at] = named.ir_params[named.order[k]];
+        }
+        return Words { params, first, count: end - first, order };
+    }
     let mut v = named.ir_params.clone();
     if conv == Conv::Apple64 {
         v.extend(std::iter::repeat_n(T::I64, 8 - named.regs_used.0));
         v.extend(std::iter::repeat_n(T::F64, 8 - named.regs_used.1));
     }
     let first = v.len();
-    let words = if conv == Conv::Win64 { VA_STACK_WORDS + 4usize.saturating_sub(first) } else { VA_STACK_WORDS };
-    v.extend(std::iter::repeat_n(T::I64, words));
-    (v, first)
+    let count = VA_STACK_WORDS
+        + match conv {
+            Conv::Win64 => 4usize.saturating_sub(first),
+            Conv::La64 => 8 - named.regs_used.0,
+            Conv::N64 => 8usize.saturating_sub(first),
+            _ => 0,
+        };
+    v.extend(std::iter::repeat_n(T::I64, count));
+    Words { params: v, first, count, order: (0..values).collect() }
 }
 
 #[cfg(test)]
@@ -672,6 +1225,135 @@ mod tests {
         types.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
         types.layout(id, members.into_iter().map(|t| (Some("m".into()), t, None, 1)).collect(), false, 1);
         Type::Record(id)
+    }
+
+    #[test]
+    fn loongarch() {
+        let mut t = Types::default();
+        let pair = rec(&mut t, vec![Type::Float, INT]);
+        assert_eq!(classify(&pair, Conv::La64, &t, Pass::Named).0, Class::Pieces(vec![(T::F32, 0), (T::I32, 4)]));
+        assert_eq!(classify(&pair, Conv::La64, &t, Pass::Variable).0, Class::Pieces(vec![(T::I64, 0)]));
+        let big = rec(&mut t, vec![LONG, LONG, LONG]);
+        assert_eq!(classify(&big, Conv::La64, &t, Pass::Named), (Class::Indirect, None));
+        // No float register left: the structure is in an integer one.
+        let mut params = vec![DOUBLE; 8];
+        params.push(pair.clone());
+        let sig = signature(&params, &pair, Conv::La64, &t, None, false);
+        assert_eq!(sig.params[8], Class::Pieces(vec![(T::I64, 0)]));
+        assert_eq!((sig.ir_ret, &sig.extra_rets[..], sig.sret), (Some(T::F32), &[T::I32][..], false));
+        assert!(sig.c_abi.is_none() && sig.order.is_empty());
+        // Packed, the members keep their registers.
+        let id = t.records.len() as u32;
+        t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        t.layout(id, vec![(Some("f".into()), Type::Float, None, 1), (Some("d".into()), DOUBLE, None, 1)], true, 1);
+        let packed = classify(&Type::Record(id), Conv::La64, &t, Pass::Named).0;
+        assert_eq!(packed, Class::Pieces(vec![(T::F32, 0), (T::F64, 4)]));
+        // The variable arguments: the seven integer registers left, then
+        // the stack.
+        let named = signature(&[INT, DOUBLE], &INT, Conv::La64, &t, None, false);
+        let words = variadic_words(Conv::La64, &named);
+        assert_eq!((words.first, words.count), (2, 7 + VA_STACK_WORDS));
+        assert_eq!(&words.params[..3], [T::I32, T::F64, T::I64]);
+    }
+
+    #[test]
+    fn powerpc() {
+        let mut t = Types::default();
+        let floats = rec(&mut t, vec![Type::Float, Type::Float]);
+        assert_eq!(classify(&floats, Conv::Elfv2, &t, Pass::Named).0, Class::Pieces(vec![(T::F32, 0), (T::F32, 4)]));
+        assert_eq!(classify(&floats, Conv::Elfv2, &t, Pass::Variable).0, Class::Pieces(vec![(T::I64, 0)]));
+        // Nine doubles are not a homogeneous aggregate: by value in nine
+        // doublewords, returned in memory.
+        let nine = rec(&mut t, vec![DOUBLE; 9]);
+        let Class::Pieces(images) = classify(&nine, Conv::Elfv2, &t, Pass::Named).0 else { panic!() };
+        assert!(images.len() == 9 && images.iter().all(|p| p.0 == T::I64));
+        assert_eq!(classify(&nine, Conv::Elfv2, &t, Pass::Result).0, Class::Indirect);
+        // The integers at the index of their doubleword, the floats at the
+        // indices left, in the order of their registers.
+        let sig = signature(&[INT, Type::Float, floats.clone(), LONG], &INT, Conv::Elfv2, &t, None, false);
+        assert_eq!(sig.doublewords, [Some(0), None, None, None, Some(3)]);
+        assert_eq!(sig.order, [0, 1, 2, 4, 3]);
+        assert_eq!(sig.ir_params, [T::I64, T::F32, T::F32, T::I64, T::F32]);
+        assert_eq!(sig.regs_used, (4, 3));
+        assert_eq!(elfv2_order(&[Some(0), None, None, Some(1)], 2, 2), [0, 2, 3, 1]);
+        // A variable float: in its doubleword and in a float register.
+        let sig = signature(&[LONG, DOUBLE], &INT, Conv::Elfv2, &t, Some(1), false);
+        assert_eq!(sig.params[1], Class::Pieces(vec![(T::I64, 0), (T::F64, 0)]));
+        assert_eq!(sig.ir_params, [T::I64, T::I64, T::F64]);
+        // The fourteenth float has no register: its bits in its doubleword.
+        let sig = signature(&[DOUBLE; 14], &INT, Conv::Elfv2, &t, None, false);
+        assert_eq!(sig.params[13], Class::Pieces(vec![(T::I64, 0)]));
+        assert_eq!(sig.order[13], 13);
+        // Seven floats of which five find a register: the doublewords of
+        // the others first.
+        let seven = rec(&mut t, vec![Type::Float; 7]);
+        let mut params = vec![DOUBLE; 8];
+        params.push(seven);
+        let sig = signature(&params, &INT, Conv::Elfv2, &t, None, false);
+        let Class::Pieces(pieces) = &sig.params[8] else { panic!() };
+        assert_eq!(pieces[..3], [(T::I64, 16), (T::I64, 24), (T::F32, 0)]);
+        assert_eq!(pieces.len(), 7);
+        assert!(sig.c_abi.is_none());
+        // The words of variable arguments follow the doublewords of the
+        // named parameters.
+        let named = signature(&[LONG, DOUBLE], &INT, Conv::Elfv2, &t, None, false);
+        let words = variadic_words(Conv::Elfv2, &named);
+        assert_eq!((words.first, words.count, &words.order[..]), (2, 6 + VA_STACK_WORDS, &[0, 1][..]));
+        assert_eq!(&words.params[..3], [T::I64, T::F64, T::I64]);
+    }
+
+    #[test]
+    fn mips() {
+        let mut t = Types::default();
+        let mixed = rec(&mut t, vec![DOUBLE, LONG]);
+        assert_eq!(classify(&mixed, Conv::N64, &t, Pass::Named).0, Class::Pieces(vec![(T::F64, 0), (T::I64, 8)]));
+        assert_eq!(classify(&mixed, Conv::N64, &t, Pass::Variable).0, Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]));
+        assert_eq!(classify(&mixed, Conv::N64, &t, Pass::Result).0, Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]));
+        let floats = rec(&mut t, vec![DOUBLE, Type::Float]);
+        assert_eq!(classify(&floats, Conv::N64, &t, Pass::Result).0, Class::Pieces(vec![(T::F64, 0), (T::F32, 8)]));
+        // Two floats share a doubleword: no `double` member, an integer.
+        let pair = rec(&mut t, vec![Type::Float, Type::Float]);
+        assert_eq!(classify(&pair, Conv::N64, &t, Pass::Named).0, Class::Pieces(vec![(T::I64, 0)]));
+        let big = rec(&mut t, vec![LONG, DOUBLE, LONG]);
+        assert_eq!(classify(&big, Conv::N64, &t, Pass::Result).0, Class::Indirect);
+        // By value whatever the size; a value for each position.
+        let sig = signature(&[INT, big.clone(), Type::Float], &big, Conv::N64, &t, None, false);
+        assert!(sig.sret && sig.c_abi.is_none());
+        assert_eq!(sig.ir_params, [T::Ptr, T::I32, T::I64, T::F64, T::I64, T::F32]);
+        assert_eq!(sig.regs_used.0, 6);
+        let named = signature(&[INT, DOUBLE], &INT, Conv::N64, &t, None, false);
+        let words = variadic_words(Conv::N64, &named);
+        assert_eq!((words.first, words.count), (2, 6 + VA_STACK_WORDS));
+        // Twelve bytes: the last four as an `int` in little-endian, in the
+        // high half of their doubleword in big-endian.
+        let ints = rec(&mut t, vec![INT, INT, INT]);
+        for pass in [Pass::Named, Pass::Variable, Pass::Result] {
+            assert_eq!(classify(&ints, Conv::N64, &t, pass).0, Class::Pieces(vec![(T::I64, 0), (T::I32, 8)]));
+        }
+        t.big_endian = true;
+        assert_eq!(classify(&ints, Conv::N64, &t, Pass::Named).0, Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]));
+    }
+
+    #[test]
+    fn s390x() {
+        let mut t = Types::default();
+        let float = rec(&mut t, vec![Type::Float]);
+        let wrapped = rec(&mut t, vec![float.clone()]);
+        assert_eq!(classify(&wrapped, Conv::S390x, &t, Pass::Named).0, Class::Pieces(vec![(T::F32, 0)]));
+        let int = rec(&mut t, vec![INT]);
+        assert_eq!(classify(&int, Conv::S390x, &t, Pass::Named).0, Class::Narrow(T::I32));
+        let two = rec(&mut t, vec![INT, Type::Float]);
+        assert_eq!(classify(&two, Conv::S390x, &t, Pass::Named).0, Class::Pieces(vec![(T::I64, 0)]));
+        let three = rec(&mut t, vec![Type::Array(std::rc::Rc::new(Type::char_type(true)), Some(3))]);
+        assert_eq!(classify(&three, Conv::S390x, &t, Pass::Named).0, Class::Indirect);
+        let pair = rec(&mut t, vec![DOUBLE, DOUBLE]);
+        assert_eq!(classify(&pair, Conv::S390x, &t, Pass::Named).0, Class::Indirect);
+        // Every structure is returned in memory; integers are 64 bits wide.
+        let sig = signature(&[INT, float.clone(), int, pair], &float, Conv::S390x, &t, None, false);
+        assert!(sig.sret && sig.c_abi.is_none());
+        assert_eq!(sig.ir_params, [T::Ptr, T::I64, T::F32, T::I64, T::Ptr]);
+        assert_eq!(sig.regs_used, (4, 1));
+        assert!(!Conv::S390x.va_list_is_pointer() && Conv::S390x.va_arg_of_structures());
     }
 
     #[test]

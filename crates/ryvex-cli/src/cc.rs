@@ -11,16 +11,19 @@ usage: ryvex cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR] [-
 
   -c               write a relocatable object (FILE.o, FILE.obj for Windows) instead of an executable
   -o OUT           the output (default: a.out, a.exe for Windows, or the object of FILE with -c)
-  --target TARGET  x86_64 (default on this host), aarch64, riscv64: Linux;
-                   aarch64-macos, x86_64-macos, x86_64-windows
+  --target TARGET  x86_64 (default on this host), aarch64, riscv64, loongarch64, ppc64le, mips64el,
+                   mips64, s390x: Linux; aarch64-macos, x86_64-macos, x86_64-windows
   --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX
   --import ...     Windows: the functions named are taken from that library
   --print-headers DIR
                    write the headers RYVEX has for the target in DIR, and nothing else
 
-Linux: the headers are those of the system's C library. A program that uses
-nothing from it becomes a static executable written by RYVEX alone; one that
-uses it is linked by the system C compiler.
+Linux: the headers are those of the system's C library (the host's where the
+target has none installed). A program that uses nothing from it becomes a
+static executable written by RYVEX alone; one that uses it is linked by the
+system C compiler, for the architecture of the host only: for another, -c
+gives the object to link with the C library of the target. `long double` is
+the `double` of the machine on every target.
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows: COFF objects; executables (PE32+) are linked by RYVEX, the C library
 imported from msvcrt.dll.
@@ -117,7 +120,9 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 let target = Target::parse(&name).ok_or_else(|| format!("unknown target {name}"))?;
                 (opts.arch, opts.os) = (target.arch, target.os);
                 if opts.arch == Arch::Wasm32 {
-                    return Err("ryvex cc compiles for x86_64, aarch64 and riscv64".into());
+                    return Err("ryvex cc compiles for x86_64, aarch64, riscv64, loongarch64, ppc64le, mips64el, \
+                                mips64 and s390x"
+                        .into());
                 }
                 if ryvex_c::abi::Conv::of(target).is_none() && target.os != Os::Linux {
                     return Err(format!("ryvex cc does not compile for {} yet", target.name()));
@@ -182,6 +187,18 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         // Nothing from the C library: RYVEX writes a static executable alone.
         write(crate::targets::compile(module, opts.arch, false).map_err(|e| e.0)?)?;
         executable();
+    } else if Some(opts.arch) != Arch::host() {
+        // No C library of another architecture to link with.
+        let needs = ryvex_c::external_symbols(module);
+        let rt = ryvex_codegen::runtime::module();
+        let needs: Vec<&str> = needs.iter().map(String::as_str).filter(|s| rt.function(s).is_none()).take(4).collect();
+        return Err(format!(
+            "{} uses the C library ({}): this host links executables for its own architecture only; \
+             compile with -c and link the object with the C library of {}",
+            file.display(),
+            needs.join(", "),
+            opts.arch.name()
+        ));
     } else {
         crate::ir::link_with_cc(module, opts.arch, &out)?;
     }

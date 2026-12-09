@@ -24,6 +24,12 @@
 typedef unsigned long long u64;
 typedef long long i64;
 
+/* `long double`, or with -DWIDE=double another type where the two compilers
+   do not have the same one. */
+#ifndef WIDE
+#define WIDE long double
+#endif
+
 void check(u64 value);
 
 /* Structures of 1 to 40 bytes: integers, floats, both, arrays, bit-fields,
@@ -128,7 +134,7 @@ TYPES(DECLARED)
 
 /* Scalars of every type: more than the registers hold, of both kinds. */
 u64 MINE(mixed)(signed char a, short b, int c, i64 d, float e, double f, unsigned char g, unsigned short h, unsigned i,
-                _Bool j, float k, double l, long m, wchar_t w, long double x, signed char y) {
+                _Bool j, float k, double l, long m, wchar_t w, WIDE x, signed char y) {
     u64 r = (u64)(i64)a;
     r = r * 31 + (u64)(i64)b;
     r = r * 31 + (u64)(i64)c;
@@ -296,7 +302,7 @@ u64 MINE(apply)(callback f, i64 n) {
 variable_function MINE(pick)(void) { return MINE(variable); }
 
 u64 THEIRS(mixed)(signed char, short, int, i64, float, double, unsigned char, unsigned short, unsigned, _Bool, float,
-                  double, long, wchar_t, long double, signed char);
+                  double, long, wchar_t, WIDE, signed char);
 u64 THEIRS(narrow)(i64, i64, i64, i64, i64, i64, i64, i64, signed char, short, signed char, int, unsigned char, i64,
                    unsigned short, double, double, double, double, double, double, double, double, float, double, float,
                    float, _Bool, signed char);
@@ -331,7 +337,7 @@ void MINE(run)(i64 k) {
 
     check(THEIRS(mixed)((signed char)(k - 100), (short)(k - 30000), (int)(k - 70000), k - 5000000000, quarter, half,
                         (unsigned char)(k + 200), (unsigned short)(k + 60000), (unsigned)k + 4000000000u, k != 0,
-                        quarter + 1, half - 8, (long)(k - 7), (wchar_t)(k + 0x20ac), (long double)half + 3,
+                        quarter + 1, half - 8, (long)(k - 7), (wchar_t)(k + 0x20ac), (WIDE)half + 3,
                         (signed char)(k - 5)));
     check(THEIRS(narrow)(k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, k + 7, (signed char)(k - 90), (short)(k - 900),
                          (signed char)(k + 60), (int)(k - 100000), (unsigned char)(k + 250), k - 9000000000,

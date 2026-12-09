@@ -210,6 +210,13 @@ pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
     Err(Error::new(loc, msg))
 }
 
+/// Whether plain `char` is signed: on macOS and Windows, and on Linux for
+/// x86-64, LoongArch and MIPS. AArch64, RISC-V, PowerPC and s390x have it
+/// unsigned there.
+pub fn char_is_signed(target: Target) -> bool {
+    target.os != Os::Linux || matches!(target.arch, Arch::X86_64 | Arch::Loongarch64 | Arch::Mips64el | Arch::Mips64)
+}
+
 /// Parses and checks the tokens of a translation unit, for Linux on `arch`.
 pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Error>> {
     parse_for(tokens, Target::new(arch, Os::Linux))
@@ -238,15 +245,18 @@ impl Parser {
             pos: 0,
             arch,
             os,
-            types: Types { ms_layout: os == Os::Windows, ..Types::default() },
+            types: Types {
+                ms_layout: os == Os::Windows,
+                big_endian: arch.byte_order() == ryvex_ir::ByteOrder::Big,
+                ..Types::default()
+            },
             scopes: vec![Scope::default()],
             unit: Unit::default(),
             globals: HashMap::new(),
             fctx: None,
             counter: 0,
             last_params: vec![],
-            // Unsigned on Linux except on x86-64; signed on macOS and Windows.
-            char_signed: arch == Arch::X86_64 || os != Os::Linux,
+            char_signed: char_is_signed(target),
             static_funcs: HashSet::new(),
             external_decls: HashSet::new(),
             eof: Token::eof(Loc::default()),
@@ -780,12 +790,17 @@ impl Parser {
                 // struct { void *__stack, *__gr_top, *__vr_top; int __gr_offs, __vr_offs; }
                 Type::Record(self.va_record(&[("__gr_offs", INT), ("__vr_offs", INT)], 3))
             }
+            Arch::S390x => {
+                // struct { long __gpr, __fpr; void *__overflow_arg_area, *__reg_save_area; }[1]
+                let id = self.va_record(&[("__gpr", LONG), ("__fpr", LONG)], 2);
+                Type::Array(Rc::new(Type::Record(id)), Some(1))
+            }
             _ => Type::ptr(Type::Void),
         }
     }
 
     /// The record of a `va_list`: `ptrs` pointers and the integers given, in
-    /// the order of the target (x86-64: integers first).
+    /// the order of the target (x86-64 and s390x: integers first).
     fn va_record(&mut self, ints: &[(&str, Type)], ptrs: usize) -> u32 {
         let name: Rc<str> = "__va_list_tag".into();
         if let Some(Tag::Record(id)) = self.scopes[0].tags.get(&name) {
@@ -803,13 +818,18 @@ impl Parser {
         let vp = Type::ptr(Type::Void);
         let ptr_names = ["__stack", "__gr_top", "__vr_top"];
         let x86_ptrs = ["overflow_arg_area", "reg_save_area"];
+        let s390_ptrs = ["__overflow_arg_area", "__reg_save_area"];
         let mut members = vec![];
-        let ints_first = self.arch == Arch::X86_64;
+        let ints_first = matches!(self.arch, Arch::X86_64 | Arch::S390x);
         if ints_first {
             members.extend(ints.iter().map(|(n, t)| (Some(Rc::from(*n)), t.clone(), None, 1)));
         }
         for i in 0..ptrs {
-            let n = if ints_first { x86_ptrs[i] } else { ptr_names[i] };
+            let n = match self.arch {
+                Arch::X86_64 => x86_ptrs[i],
+                Arch::S390x => s390_ptrs[i],
+                _ => ptr_names[i],
+            };
             members.push((Some(Rc::from(n)), vp.clone(), None, 1));
         }
         if !ints_first {

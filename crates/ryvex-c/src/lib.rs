@@ -11,18 +11,33 @@
 //!   conventions of [`abi`]; the module is verified, then optimized by
 //!   `ryvex-opt`.
 //!
-//! Types follow LP64 (x86-64, AArch64 and RISC-V 64 on Linux; x86-64 and
+//! Types follow LP64 (x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64
+//! little-endian, MIPS64 in both byte orders and s390x on Linux; x86-64 and
 //! AArch64 on macOS) or, for Windows on x86-64, LLP64 with the layout of
 //! the Microsoft compiler: [`Options::os`] names the system, and the
 //! predefined macros, the headers RYVEX provides, the layout of types and
 //! the calling convention follow it. `long double` is `double` everywhere
 //! (which is what Windows and macOS on Apple Silicon have; x86-64 Linux and
-//! macOS have an 80-bit type the front-end does not implement). Structures
-//! are passed and returned by value as the target's C convention says where
-//! the IR can express it; see [`abi`].
+//! macOS have an 80-bit type, and the other Linux targets one of 128 bits,
+//! which the front-end does not implement: a function of the C library
+//! that takes or returns a `long double` cannot be called there).
+//! Structures are passed and returned by value as the target's C convention
+//! says where the IR can express it; see [`abi`].
+//!
+//! `char` is signed on x86-64, LoongArch and MIPS, unsigned on the other
+//! Linux targets, and `wchar_t` is `int` on all of them. On the big-endian
+//! targets (MIPS64, s390x) the first bit-field of a unit takes its highest
+//! bits, and data, wide strings and the constants the optimizer computes
+//! through memory are in the byte order of the target.
 //!
 //! The headers of the C library are read on this machine for Linux, which
-//! has them. For Windows and macOS they are part of RYVEX
+//! has them. Where the target has none installed (a cross compilation with
+//! no C library of the target), those of the host stand in, with headers of
+//! RYVEX in the place of the few that depend on the architecture
+//! (`bits/wordsize.h`, `bits/endianness.h` for `<endian.h>`, `gnu/stubs.h`):
+//! enough for the types and the macros of the standard headers, not for the
+//! structures of the system the host lays out in its own way. For Windows
+//! and macOS they are part of RYVEX
 //! ([`libc_headers`]): the headers of C17, written for `msvcrt.dll` and for
 //! libSystem, found after the directories of [`Options::include_dirs`] and
 //! left aside when [`Options::system_include_dirs`] names the directories of
@@ -53,10 +68,11 @@
 //!
 //! Not supported, with an error: variable length arrays, K&R function
 //! definitions, `_Complex`, `__int128`, `_Atomic`, inline assembly; `va_arg`
-//! of a structure where `va_list` is not a pointer (Linux); calls to
-//! functions of other modules whose structure arguments or result the IR
-//! cannot pass as C does (see [`abi`]). Type qualifiers are accepted and not
-//! checked: writing a `const` object is not diagnosed.
+//! of a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is
+//! not a pointer; calls to functions of other modules whose structure
+//! arguments or result the IR cannot pass as C does (see [`abi`]). Type
+//! qualifiers are accepted and not checked: writing a `const` object is not
+//! diagnosed.
 
 pub mod abi;
 pub mod ast;
@@ -187,18 +203,6 @@ fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Opt
             "wasm32 is not a target of the C front-end (it needs an ILP32 layout)",
         )));
     }
-    if matches!(
-        options.arch,
-        Arch::Loongarch64 | Arch::Ppc64le | Arch::Mips64el | Arch::S390x | Arch::Mips64 | Arch::Ppc64 | Arch::Sparc64
-    ) {
-        return Err(Diagnostics::single(Diagnostic::new(
-            Severity::Error,
-            format!(
-                "{} is not a target of the C front-end yet (its calling convention is not written)",
-                options.arch.name()
-            ),
-        )));
-    }
     let target = options.target();
     let Some(conv) = abi::Conv::of(target) else {
         return Err(Diagnostics::single(Diagnostic::new(
@@ -230,7 +234,7 @@ fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Opt
     // those of the headers first, are not compiled further, and what only
     // they call is not asked of the C library.
     ryvex_opt::globaldce::run(&mut module);
-    ryvex_opt::optimize(&mut module, options.opt);
+    ryvex_opt::optimize_for(&mut module, options.opt, options.arch.byte_order());
     Ok(Compiled { module, variadic })
 }
 

@@ -2,7 +2,9 @@
 //! target, the options that only they have, the headers of the C library
 //! it finds with no directory given, and what it refuses. The Windows
 //! programs also run, under wine when it is installed; the executables of
-//! macOS are linked when `ld64.lld` is, and never run.
+//! macOS are linked when `ld64.lld` is, and never run. And for Linux on the
+//! architectures that have no C library on this machine: a program that
+//! needs none runs under qemu, one that needs it is an object or refused.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -260,6 +262,88 @@ fn the_headers_are_written_where_asked() {
     for target in ["x86_64-windows", "x86_64-macos"] {
         done(&dir, &["--print-headers", "sdk/usr/include", "--target", target]);
         done(&dir, &["library.c", "--target", target, "-c", "--sysroot", "sdk"]);
+    }
+}
+
+/// A program that needs no C library, and says what the headers say of the
+/// target: the byte order of `<endian.h>`, the sign of `char`.
+const BARE: &str = r#"
+#include <endian.h>
+#include <limits.h>
+
+static void put(const char *s) {
+    unsigned long n = 0;
+    while (s[n]) n++;
+    __ryvex_write(1, s, n);
+}
+
+int main(void) {
+    unsigned one = 1;
+    _Static_assert(BYTE_ORDER == __BYTE_ORDER && BIG_ENDIAN != LITTLE_ENDIAN, "byte orders");
+    put(BYTE_ORDER == BIG_ENDIAN ? "big" : "little");
+    put(CHAR_MIN < 0 ? " signed" : " unsigned");
+    put((char)-1 < 0 ? " signed\n" : " unsigned\n");
+    return *(unsigned char *)&one == (BYTE_ORDER == LITTLE_ENDIAN) ? 40 + (int)htobe16(1) % 255 : 1;
+}
+"#;
+
+/// Linux on the architectures whose C library this machine does not have:
+/// the headers of the host stand in, with the byte order of the target; a
+/// program that uses nothing from the library is a static executable, which
+/// runs under qemu; one that uses it is an object with `-c`, and refused
+/// with the reason otherwise.
+#[test]
+fn linux_on_other_architectures() {
+    if !Path::new("/usr/include/endian.h").exists() {
+        eprintln!("no headers of a C library: skipped");
+        return;
+    }
+    let dir = TempDir::new("cross");
+    dir.write("bare.c", BARE);
+    dir.write("hello.c", HELLO);
+    // (target, e_machine, big-endian, what the program prints, its status)
+    let targets = [
+        ("loongarch64", 258, false, "little signed signed\n", 41),
+        ("ppc64le", 21, false, "little unsigned unsigned\n", 41),
+        ("mips64el", 8, false, "little signed signed\n", 41),
+        ("mips64", 8, true, "big signed signed\n", 41),
+        ("s390x", 22, true, "big unsigned unsigned\n", 41),
+    ];
+    for (target, machine, big, printed, status) in targets {
+        if ryvex_host() == Some(target) {
+            continue;
+        }
+        for level in ["-O0", "-O2"] {
+            done(&dir, &["bare.c", "--target", target, level, "-o", "bare"]);
+            let exe = dir.read("bare");
+            assert_eq!(&exe[..6], [0x7f, b'E', b'L', b'F', 2, if big { 2 } else { 1 }], "{target}");
+            let half = [exe[18], exe[19]];
+            assert_eq!(if big { u16::from_be_bytes(half) } else { u16::from_le_bytes(half) }, machine, "{target}");
+            let qemu = format!("qemu-{target}");
+            if Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
+                let out = Command::new(&qemu).arg(dir.0.join("bare")).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&out.stdout), printed, "{target} {level}");
+                assert_eq!(out.status.code(), Some(status), "{target} {level}");
+            } else {
+                eprintln!("no {qemu}: the program is not run");
+            }
+        }
+        done(&dir, &["hello.c", "--target", target, "-c"]);
+        assert_eq!(&dir.read("hello.o")[..4], b"\x7fELF");
+        let message = refused(&dir, &["hello.c", "--target", target]);
+        assert!(message.contains("hello.c uses the C library (printf)"), "{target}: {message}");
+        assert!(message.contains(&format!("link the object with the C library of {target}")), "{target}: {message}");
+    }
+}
+
+/// The architecture of this machine, as a target of `ryvex cc` names it.
+fn ryvex_host() -> Option<&'static str> {
+    match std::env::consts::ARCH {
+        "loongarch64" => Some("loongarch64"),
+        "powerpc64" if cfg!(target_endian = "little") => Some("ppc64le"),
+        "mips64" => Some(if cfg!(target_endian = "little") { "mips64el" } else { "mips64" }),
+        "s390x" => Some("s390x"),
+        _ => None,
     }
 }
 
