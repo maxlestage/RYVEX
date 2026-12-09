@@ -335,7 +335,10 @@ ryvex_status_t ryvex_module_print(const ryvex_module_t *m, char **out);
 ryvex_status_t ryvex_module_verify(const ryvex_module_t *m);
 
 /* Verifies the module, then optimizes it in place. Ids taken before are no
- * longer valid (see IDS above). */
+ * longer valid (see IDS above). The optimizer reads the bytes of constant
+ * data as a little-endian target does: a module meant for RYVEX_ARCH_S390X or
+ * RYVEX_ARCH_MIPS64 is given to ryvex_compile as it is, which optimizes a
+ * copy for the byte order of its target. */
 ryvex_status_t ryvex_module_optimize(ryvex_module_t *m, ryvex_opt_level_t level);
 
 /* The number of functions of the module; their ids are 0 to count - 1. */
@@ -528,7 +531,7 @@ ryvex_status_t ryvex_compile(const ryvex_module_t *m, ryvex_arch_t arch, ryvex_o
 
 /* Verifies the module and runs function `entry` in the reference interpreter
  * with integer arguments (the bits of floats for float parameters), within a
- * budget of a billion instructions.
+ * budget of a billion instructions. Its memory is little-endian.
  *
  * *ret receives the result: an integer sign-extended from its width, the bits
  * of a float (an f32 in the low 32 bits), 0 for a function without result, or

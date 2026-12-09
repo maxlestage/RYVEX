@@ -161,6 +161,13 @@ pub struct Options {
     /// Windows), where a large reservation would be written out. Only with
     /// a native `main`: a module without an entry keeps its bytes in place.
     pub memory_image: bool,
+    /// The byte order of the target the module is compiled for (or
+    /// interpreted with). The linear memory of WebAssembly and the
+    /// structures of WASI in it are little-endian: for a big-endian target
+    /// each load and store of more than a byte reverses the bytes. The data
+    /// the translation adds for itself (globals, tables, lengths) is in the
+    /// order of the target.
+    pub byte_order: ryvex_ir::ByteOrder,
 }
 
 impl Default for Options {
@@ -175,6 +182,7 @@ impl Default for Options {
             random_seed: 0x5eed,
             system: false,
             memory_image: false,
+            byte_order: ryvex_ir::ByteOrder::Little,
         }
     }
 }

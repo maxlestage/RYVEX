@@ -10,7 +10,7 @@ use common::*;
 use ryvex_codegen::Arch;
 use ryvex_wasm_import::{Entry, ImportPolicy, Options, decode, import};
 
-const ARCHS: [Arch; 3] = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64];
+const ARCHS: [Arch; 4] = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Mips64el];
 
 /// A block type byte for a type index (small modules only).
 fn bt(w: &mut Wasm, params: &[u8], results: &[u8]) -> u8 {
@@ -38,6 +38,7 @@ fn run_everywhere(name: &str, wasm: &[u8]) -> (Vec<u8>, i32) {
     ryvex_opt::optimize(&mut optimized, ryvex_opt::Level::O2);
     let ran = run_native(&dir, &format!("{name}-O2"), &optimized, Arch::X86_64).unwrap();
     assert_eq!((ran.stdout, ran.code), (want.0.clone(), Some(want.1)), "{name}, optimized");
+    check_big_endian(&dir, name, wasm, &Options::default(), 100_000_000, (&want.0, want.1));
     // The text of the IR reads back to the same program.
     let text = m.to_string();
     let back = ryvex_ir::parse::module(&text).unwrap_or_else(|e| panic!("{name}: the text does not parse: {e}"));
@@ -465,6 +466,7 @@ fn wasi_command() {
         let Some(ran) = run_native(&dir, "wasi", &m, arch) else { continue };
         assert_eq!((ran.stdout.as_slice(), ran.code), (&b"Hello, WASI!\n"[..], Some(7)), "{}", arch.name());
     }
+    check_big_endian(&dir, "wasi", &wasm, &Options::default(), 1_000_000, (b"Hello, WASI!\n", 7));
     if let Some(node) = node() {
         assert_eq!(run_node(&node, &dir, "wasi", &wasm), (b"Hello, WASI!\n".to_vec(), Some(7)));
     }

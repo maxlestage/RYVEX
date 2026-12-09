@@ -355,7 +355,7 @@ fn numeric_instructions_agree_with_node() {
     };
     let got = interpret(&m, 100_000_000).unwrap();
     assert!(got.stdout == want, "the interpreter differs:\n{}", explain(&got.stdout));
-    for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64] {
+    for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Mips64el] {
         let Some(ran) = run_native(&dir, "numeric", &m, arch) else { continue };
         assert_eq!(ran.code, Some(0), "{}", arch.name());
         assert!(ran.stdout == want, "{} differs:\n{}", arch.name(), explain(&ran.stdout));
@@ -364,5 +364,7 @@ fn numeric_instructions_agree_with_node() {
     ryvex_opt::optimize(&mut optimized, ryvex_opt::Level::O2);
     let ran = run_native(&dir, "numeric-O2", &optimized, Arch::X86_64).unwrap();
     assert!(ran.stdout == want, "optimized differs:\n{}", explain(&ran.stdout));
+    // The results are written from the memory: little-endian everywhere.
+    check_big_endian(&dir, "numeric", &wasm, &Options::default(), 100_000_000, (&want, 0));
     eprintln!("{} cases", cases.len());
 }

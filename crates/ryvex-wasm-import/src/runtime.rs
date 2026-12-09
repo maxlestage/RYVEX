@@ -39,7 +39,7 @@
 //! Errors on the arguments (a pointer out of memory) give `EFAULT`.
 
 use crate::decode::{FuncType, Import, ValType};
-use crate::translate::{Ctx, MEMORY, MEMORY_BYTES, Needs, PAGE, ir_type};
+use crate::translate::{Ctx, MEMORY, MEMORY_BYTES, Needs, PAGE, ir_type, load_le, store_le, word_bytes};
 use crate::{Error, ImportPolicy, Options};
 use ryvex_ir::{BinOp, Block, Builder, CastOp, Data, Function, ICond, Inst, Linkage, Module, SysOp, Term, Type, Value};
 
@@ -268,6 +268,17 @@ impl Fb<'_> {
         self.cast(CastOp::Bitcast, s, Type::Ptr)
     }
 
+    /// A load from the memory of the program, where values are
+    /// little-endian whatever the target.
+    fn load_le(&mut self, cx: &Ctx, t: Type, p: Value, off: i32) -> Value {
+        load_le(&mut self.b(), cx.opts.byte_order, t, p, off)
+    }
+
+    /// A store in the memory of the program.
+    fn store_le(&mut self, cx: &Ctx, v: Value, p: Value, off: i32) {
+        store_le(&mut self.b(), cx.opts.byte_order, v, p, off)
+    }
+
     /// Returns `errno` (an `i32`) from the function if `bad` is not zero;
     /// the code goes on in a new block.
     fn fail_if(&mut self, bad: Value, errno: i64) {
@@ -379,7 +390,7 @@ pub(crate) fn host_function(cx: &Ctx, needs: &mut Needs, h: &Host, ty: &FuncType
                 let other = fb.icmp(ICond::Ne, p[0], zero);
                 fb.fail_if(other, EBADF);
                 let at = guard_n(&mut fb, &mem, p[3], 4, EFAULT);
-                fb.b().store(zero, at, 0);
+                fb.store_le(cx, zero, at, 0);
                 ret_i32(&mut fb, 0);
             }
             Wasi::FdOk | Wasi::FdNoSeek => {
@@ -393,9 +404,9 @@ pub(crate) fn host_function(cx: &Ctx, needs: &mut Needs, h: &Host, ty: &FuncType
                 // A character device, no flags, every right.
                 let kind = fb.iconst(Type::I64, 2);
                 let all = fb.iconst(Type::I64, -1);
-                fb.b().store(kind, at, 0);
-                fb.b().store(all, at, 8);
-                fb.b().store(all, at, 16);
+                fb.store_le(cx, kind, at, 0);
+                fb.store_le(cx, all, at, 8);
+                fb.store_le(cx, all, at, 16);
                 ret_i32(&mut fb, 0);
             }
             Wasi::FdFilestatGet => {
@@ -406,7 +417,7 @@ pub(crate) fn host_function(cx: &Ctx, needs: &mut Needs, h: &Host, ty: &FuncType
                 // three times.
                 for (i, x) in [0, 0, 2, 1, 0, 0, 0, 0].into_iter().enumerate() {
                     let v = fb.iconst(Type::I64, x);
-                    fb.b().store(v, at, 8 * i as i32);
+                    fb.store_le(cx, v, at, 8 * i as i32);
                 }
                 ret_i32(&mut fb, 0);
             }
@@ -428,9 +439,9 @@ pub(crate) fn host_function(cx: &Ctx, needs: &mut Needs, h: &Host, ty: &FuncType
                 let mem = memory(cx, &mut fb)?;
                 let zero = fb.iconst(Type::I32, 0);
                 let a = guard_n(&mut fb, &mem, p[0], 4, EFAULT);
-                fb.b().store(zero, a, 0);
+                fb.store_le(cx, zero, a, 0);
                 let b = guard_n(&mut fb, &mem, p[1], 4, EFAULT);
-                fb.b().store(zero, b, 0);
+                fb.store_le(cx, zero, b, 0);
                 ret_i32(&mut fb, 0);
             }
             Wasi::ArgsGet | Wasi::EnvironGet => ret_i32(&mut fb, 0),
@@ -438,7 +449,7 @@ pub(crate) fn host_function(cx: &Ctx, needs: &mut Needs, h: &Host, ty: &FuncType
                 let mem = memory(cx, &mut fb)?;
                 let at = guard_n(&mut fb, &mem, p[2], 8, EFAULT);
                 let t = now(&mut fb, p[0], EINVAL);
-                fb.b().store(t, at, 0);
+                fb.store_le(cx, t, at, 0);
                 ret_i32(&mut fb, 0);
             }
             Wasi::ClockTimeGet | Wasi::ClockResGet => {
@@ -446,7 +457,7 @@ pub(crate) fn host_function(cx: &Ctx, needs: &mut Needs, h: &Host, ty: &FuncType
                 let out = if *w == Wasi::ClockTimeGet { p[2] } else { p[1] };
                 let at = guard_n(&mut fb, &mem, out, 8, EFAULT);
                 let v = fb.iconst(Type::I64, if *w == Wasi::ClockTimeGet { 0 } else { 1 });
-                fb.b().store(v, at, 0);
+                fb.store_le(cx, v, at, 0);
                 ret_i32(&mut fb, 0);
             }
             Wasi::RandomGet if system => system_random(cx, &mut fb, &p)?,
@@ -508,8 +519,8 @@ fn fd_io(cx: &Ctx, fb: &mut Fb, p: &[Value], op: SysOp) -> Result<(), Error> {
     fb.goto(body);
     let off = fb.bin(BinOp::Mul, i, eight);
     let at = fb.ptr_add(vec, off);
-    let buf = fb.b().load(Type::I32, at, 0);
-    let len = fb.b().load(Type::I32, at, 4);
+    let buf = fb.load_le(cx, Type::I32, at, 0);
+    let len = fb.load_le(cx, Type::I32, at, 4);
     let len64 = fb.cast(CastOp::Zext, len, Type::I64);
     let ptr = guard(fb, &mem, buf, len64, EFAULT);
     let r = fb.b().sys(op, vec![fd, ptr, len64]);
@@ -529,7 +540,7 @@ fn fd_io(cx: &Ctx, fb: &mut Fb, p: &[Value], op: SysOp) -> Result<(), Error> {
     let sum = fb.b().phi(Type::I64, vec![(head, total), (back, new_total)]);
     let at = guard_n(fb, &mem, ndone, 4, EFAULT);
     let sum32 = fb.cast(CastOp::Trunc, sum, Type::I32);
-    fb.b().store(sum32, at, 0);
+    fb.store_le(cx, sum32, at, 0);
     ret_i32(fb, 0);
     Ok(())
 }
@@ -594,8 +605,8 @@ fn poll_oneoff(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
 
     // The delay of the clock subscription at `sub`, from now.
     let delay = |fb: &mut Fb, sub: Value| -> Value {
-        let t = fb.b().load(Type::I64, sub, 24);
-        let flags = fb.b().load(Type::I16, sub, 40);
+        let t = fb.load_le(cx, Type::I64, sub, 24);
+        let flags = fb.load_le(cx, Type::I16, sub, 40);
         let one16 = fb.iconst(Type::I16, 1);
         let abs = fb.bin(BinOp::And, flags, one16);
         let (absolute, join) = (fb.block(), fb.block());
@@ -603,7 +614,7 @@ fn poll_oneoff(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
         fb.b().br(abs, absolute, join);
         fb.goto(absolute);
         let left = if system {
-            let id = fb.b().load(Type::I32, sub, 16);
+            let id = fb.load_le(cx, Type::I32, sub, 16);
             let t0 = now(fb, id, EINVAL);
             let past = fb.icmp(ICond::Uge, t0, t);
             let d = fb.bin(BinOp::Sub, t, t0);
@@ -700,15 +711,16 @@ fn poll_oneoff(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
     fb.goto(fire);
     let eoff = fb.bin(BinOp::Mul, count, c32);
     let event = fb.ptr_add(events, eoff);
+    // The user's data is copied as it lies.
     let user = fb.b().load(Type::I64, sub, 0);
     fb.b().store(user, event, 0);
     // No error, the kind, nothing known of the descriptor.
     let kind64 = fb.cast(CastOp::Zext, kind, Type::I64);
     let c16 = fb.iconst(Type::I64, 16);
     let word = fb.bin(BinOp::Shl, kind64, c16);
-    fb.b().store(word, event, 8);
-    fb.b().store(zero, event, 16);
-    fb.b().store(zero, event, 24);
+    fb.store_le(cx, word, event, 8);
+    fb.store_le(cx, zero, event, 16);
+    fb.store_le(cx, zero, event, 24);
     let count1 = fb.bin(BinOp::Add, count, one);
     fb.b().jump(next);
     fb.goto(next);
@@ -719,7 +731,7 @@ fn poll_oneoff(cx: &Ctx, fb: &mut Fb, p: &[Value]) -> Result<(), Error> {
     fb.add_incoming(count, next, count2);
     fb.goto(done);
     let count32 = fb.cast(CastOp::Trunc, count, Type::I32);
-    fb.b().store(count32, nevents, 0);
+    fb.store_le(cx, count32, nevents, 0);
     ret_i32(fb, 0);
     Ok(())
 }
@@ -776,8 +788,8 @@ fn strings_sizes(cx: &Ctx) -> Result<Function, Error> {
     let total = fb.b().phi(Type::I64, vec![(entry, zero), (head, size)]);
     let n32 = fb.cast(CastOp::Trunc, n, Type::I32);
     let total32 = fb.cast(CastOp::Trunc, total, Type::I32);
-    fb.b().store(n32, count_at, 0);
-    fb.b().store(total32, size_at, 0);
+    fb.store_le(cx, n32, count_at, 0);
+    fb.store_le(cx, total32, size_at, 0);
     ret_i32(&mut fb, 0);
     Ok(f)
 }
@@ -814,7 +826,7 @@ fn strings_get(cx: &Ctx) -> Result<Function, Error> {
     let slot = fb.bin(BinOp::Add, pointers, slot);
     let slot = guard_n(&mut fb, &mem, slot, 4, EFAULT);
     let to32 = fb.cast(CastOp::Trunc, to, Type::I32);
-    fb.b().store(to32, slot, 0);
+    fb.store_le(cx, to32, slot, 0);
     let before = fb.cur;
     fb.b().jump(chars);
     fb.goto(chars);
@@ -917,7 +929,7 @@ pub(crate) fn add_helpers(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Resu
             linkage: Linkage::Local,
             writable: true,
             align: 8,
-            bytes: seed.to_le_bytes().to_vec(),
+            bytes: word_bytes(seed, cx.opts.byte_order),
             zeros: 0,
             section: None,
             relocs: vec![],

@@ -21,7 +21,7 @@
 
 use crate::decode::{BlockType, Body, FuncType, Op, ValType};
 use crate::translate::{
-    Const, Ctx, MEMORY, MEMORY_BYTES, Needs, descriptor, emit_call, emit_ret, ir_signature, ir_type,
+    Const, Ctx, MEMORY, MEMORY_BYTES, Needs, descriptor, emit_call, emit_ret, ir_signature, ir_type, load_le, store_le,
 };
 use crate::{Error, runtime::Helper};
 use ryvex_ir::{BinOp, Block, Builder, CastOp, FCond, Function, ICond, Inst, Term, Type, Value};
@@ -1145,7 +1145,8 @@ impl Tx<'_, '_> {
         };
         let addr = self.pop(ValType::I32)?;
         let (p, off) = self.mem_addr(addr, offset, size)?;
-        let mut v = self.b().load(mem, p, off);
+        let order = self.cx.opts.byte_order;
+        let mut v = load_le(&mut self.b(), order, mem, p, off);
         if let Some(op) = ext {
             v = self.cast(op, v, ir_type(result));
         }
@@ -1172,7 +1173,8 @@ impl Tx<'_, '_> {
         if let Some(t) = narrow {
             v = self.cast(CastOp::Trunc, v, t);
         }
-        self.b().store(v, p, off);
+        let order = self.cx.opts.byte_order;
+        store_le(&mut self.b(), order, v, p, off);
         Ok(())
     }
 }

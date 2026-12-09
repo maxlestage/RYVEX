@@ -5,7 +5,8 @@
 #![allow(dead_code)]
 
 use ryvex_codegen::Arch;
-use ryvex_ir::{Module, interp};
+use ryvex_ir::{ByteOrder, Module, interp};
+use ryvex_wasm_import::Options;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -131,14 +132,55 @@ pub fn run_native(dir: &TempDir, name: &str, m: &Module, arch: Arch) -> Option<R
 
 /// Runs `main` in the interpreter, on a thread with a large stack.
 pub fn interpret(m: &Module, fuel: u64) -> ryvex_ir::Result<interp::Outcome> {
+    interpret_in(ByteOrder::Little, m, fuel)
+}
+
+/// As [`interpret`], the memory in a byte order.
+pub fn interpret_in(order: ByteOrder, m: &Module, fuel: u64) -> ryvex_ir::Result<interp::Outcome> {
     std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(1 << 30)
-            .spawn_scoped(s, || interp::run(m, "main", &[], fuel))
+            .spawn_scoped(s, || interp::run_in(order, m, "main", &[], fuel))
             .unwrap()
             .join()
             .unwrap()
     })
+}
+
+/// The big-endian targets. The memory of WebAssembly is little-endian: a
+/// module is imported again for them, with loads and stores that reverse
+/// the bytes.
+pub const BIG_ENDIAN: [Arch; 2] = [Arch::Mips64, Arch::S390x];
+
+/// Imports a module for the big-endian targets and checks that it writes
+/// `stdout` and ends with `code` in the interpreter, whose memory is then
+/// big-endian, and on each of these targets that runs here, as imported and
+/// optimized.
+pub fn check_big_endian(dir: &TempDir, name: &str, wasm: &[u8], options: &Options, fuel: u64, want: (&[u8], i32)) {
+    let options = Options { byte_order: ByteOrder::Big, ..options.clone() };
+    let m = ryvex_wasm_import::import(wasm, &options).unwrap_or_else(|e| panic!("{name}, big-endian: {e}"));
+    let same = |what: &str, stdout: &[u8], code: Option<i32>| {
+        assert!(
+            stdout == want.0 && code == Some(want.1),
+            "{name} {what}: {:?} and {code:?}, not {:?} and {}",
+            String::from_utf8_lossy(stdout),
+            String::from_utf8_lossy(want.0),
+            want.1
+        );
+    };
+    if !options.system {
+        let got = interpret_in(ByteOrder::Big, &m, fuel).unwrap_or_else(|e| panic!("{name}: interpreter: {e}"));
+        same("in the big-endian interpreter", &got.stdout, Some((got.code & 0xff) as i32));
+    }
+    let mut optimized = m.clone();
+    ryvex_opt::optimize_for(&mut optimized, ryvex_opt::Level::O2, ByteOrder::Big);
+    ryvex_ir::verify::module(&optimized).unwrap_or_else(|e| panic!("{name}: after the optimizer: {e}"));
+    for arch in BIG_ENDIAN {
+        for (m, how) in [(&m, ""), (&optimized, "-O2")] {
+            let Some(ran) = run_native(dir, &format!("{name}{how}"), m, arch) else { continue };
+            same(&format!("{how} on {}", arch.name()), &ran.stdout, ran.code);
+        }
+    }
 }
 
 /// Runs a wasm module in Node.js: calls the export `main` (or `_start`),

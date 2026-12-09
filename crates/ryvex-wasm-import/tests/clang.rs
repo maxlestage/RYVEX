@@ -2,7 +2,9 @@
 //! freestanding, with hand-written WASI imports), then to native code by
 //! RYVEX. They must print and return what the same C compiled natively by
 //! clang gives, and what Node.js gives on the `.wasm`. The imported modules
-//! also run on AArch64 and RISC-V 64 under qemu, when present.
+//! also run on AArch64, RISC-V 64 and MIPS64 (both byte orders) and on s390x
+//! under qemu, when present; for the big-endian ones the module is imported
+//! again, its accesses to the memory reversing the bytes.
 //!
 //! Skipped, with a message, when clang cannot target wasm32 (no `wasm-ld`).
 
@@ -320,7 +322,7 @@ fn c_programs() {
                 (String::from_utf8_lossy(&want.stdout), want.code.unwrap()),
                 "{name}{opt} in the interpreter"
             );
-            for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64] {
+            for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Mips64el] {
                 let Some(ran) = run_native(&dir, &format!("{name}{opt}"), &m, arch) else { continue };
                 assert_eq!(
                     (String::from_utf8_lossy(&ran.stdout), ran.code),
@@ -338,6 +340,8 @@ fn c_programs() {
                 (String::from_utf8_lossy(&want.stdout), want.code),
                 "{name}{opt}, optimized by RYVEX"
             );
+            let (stdout, code) = (&want.stdout, want.code.unwrap());
+            check_big_endian(&dir, &format!("{name}{opt}"), &wasm, &Options::default(), 2_000_000_000, (stdout, code));
         }
     }
     assert!(checked > 0);
@@ -399,7 +403,7 @@ void _start(void) { quit(main()); }
     let (want_out, want_code) = run_node(&node, &dir, "grow", &wasm);
     assert!(want_code.is_some(), "Node.js traps");
     let m = import(&wasm, &Options::default()).unwrap();
-    for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64] {
+    for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Mips64el] {
         let Some(ran) = run_native(&dir, "grow", &m, arch) else { continue };
         assert_eq!(
             (String::from_utf8_lossy(&ran.stdout), ran.code),
@@ -408,6 +412,7 @@ void _start(void) { quit(main()); }
             arch.name()
         );
     }
+    check_big_endian(&dir, "grow", &wasm, &Options::default(), 2_000_000_000, (&want_out, want_code.unwrap()));
     // With a reservation too small, memory.grow fails as wasm allows.
     let small = import(&wasm, &Options { memory_growth_pages: 2, ..Options::default() }).unwrap();
     let ran = run_native(&dir, "grow-small", &small, Arch::X86_64).unwrap();

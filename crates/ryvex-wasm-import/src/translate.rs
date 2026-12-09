@@ -5,7 +5,7 @@
 use crate::decode::*;
 use crate::runtime::{self, Host};
 use crate::{Entry, Error, ImportPolicy, Options};
-use ryvex_ir::{Builder, Data, Function, Inst, Linkage, Module, Reloc, Term, Type, Value};
+use ryvex_ir::{BinOp, Builder, ByteOrder, CastOp, Data, Function, Inst, Linkage, Module, Reloc, Term, Type, Value};
 use std::collections::{BTreeSet, HashMap};
 
 pub(crate) const PAGE: u64 = 65536;
@@ -599,15 +599,92 @@ fn native_main(
     Ok(f)
 }
 
-/// An 8-byte little-endian value for a data object.
-fn const_bytes(c: Const) -> [u8; 8] {
-    match c {
-        Const::I32(x) => (x as u32 as u64).to_le_bytes(),
-        Const::I64(x) => x.to_le_bytes(),
-        Const::F32(x) => (x as u64).to_le_bytes(),
-        Const::F64(x) => x.to_le_bytes(),
-        Const::Null | Const::Func(_) => [0; 8],
+/// The 8 bytes of a global in a data object: its value at the start, in
+/// the byte order of the target, as a load of its type reads it.
+fn const_bytes(c: Const, order: ByteOrder) -> [u8; 8] {
+    let (x, size) = match c {
+        Const::I32(x) => (x as u32 as u64, 4),
+        Const::I64(x) => (x as u64, 8),
+        Const::F32(x) => (x as u64, 4),
+        Const::F64(x) => (x, 8),
+        Const::Null | Const::Func(_) => (0, 8),
+    };
+    let mut bytes = [0; 8];
+    order.write(x, &mut bytes[..size]);
+    bytes
+}
+
+/// The 8 bytes of an `i64` of the program in a data object.
+pub(crate) fn word_bytes(x: u64, order: ByteOrder) -> Vec<u8> {
+    let mut bytes = vec![0; 8];
+    order.write(x, &mut bytes);
+    bytes
+}
+
+/// `v` (an integer of 2, 4 or 8 bytes) with its bytes in the reverse order:
+/// neighbours are exchanged, then pairs, then halves.
+fn swap_bytes(b: &mut Builder, v: Value) -> Value {
+    let t = b.func.value_type(v);
+    let bits: i64 = match t {
+        Type::I16 => 16,
+        Type::I32 => 32,
+        _ => 64,
+    };
+    let mut x = v;
+    let mut width = 8;
+    while width < bits {
+        // The low half of each group of `2 * width` bits.
+        let mut low = 0u64;
+        for group in 0..64 / (2 * width) {
+            low |= ((1u64 << width) - 1) << (group * 2 * width);
+        }
+        let low = if bits == 64 { low as i64 } else { (low & ((1u64 << bits) - 1)) as i64 };
+        let n = b.iconst(t, width);
+        let down = b.bin(BinOp::LShr, x, n);
+        let (kept, down) = if 2 * width == bits {
+            (x, down)
+        } else {
+            let mask = b.iconst(t, low);
+            (b.bin(BinOp::And, x, mask), b.bin(BinOp::And, down, mask))
+        };
+        let up = b.bin(BinOp::Shl, kept, n);
+        x = b.bin(BinOp::Or, up, down);
+        width *= 2;
     }
+    x
+}
+
+/// A load of a value of the linear memory or of a structure of WASI in it:
+/// they are little-endian whatever the target, so on a big-endian one the
+/// bytes are read as an integer and reversed.
+pub(crate) fn load_le(b: &mut Builder, order: ByteOrder, t: Type, p: Value, off: i32) -> Value {
+    if order == ByteOrder::Little || t == Type::I8 {
+        return b.load(t, p, off);
+    }
+    let int = match t {
+        Type::F32 => Type::I32,
+        Type::F64 => Type::I64,
+        t => t,
+    };
+    let raw = b.load(int, p, off);
+    let x = swap_bytes(b, raw);
+    if int == t { x } else { b.cast(CastOp::Bitcast, x, t) }
+}
+
+/// The store that [`load_le`] reads.
+pub(crate) fn store_le(b: &mut Builder, order: ByteOrder, v: Value, p: Value, off: i32) {
+    let t = b.func.value_type(v);
+    if order == ByteOrder::Little || t == Type::I8 {
+        b.store(v, p, off);
+        return;
+    }
+    let x = match t {
+        Type::F32 => b.cast(CastOp::Bitcast, v, Type::I32),
+        Type::F64 => b.cast(CastOp::Bitcast, v, Type::I64),
+        _ => v,
+    };
+    let x = swap_bytes(b, x);
+    b.store(x, p, off);
 }
 
 fn data(name: impl Into<String>, writable: bool, align: u32, bytes: Vec<u8>, relocs: Vec<Reloc>) -> Data {
@@ -631,7 +708,7 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
                 }
                 _ => vec![],
             };
-            out.data.push(data(g.symbol.clone(), true, 8, const_bytes(g.init).to_vec(), relocs));
+            out.data.push(data(g.symbol.clone(), true, 8, const_bytes(g.init, cx.opts.byte_order).to_vec(), relocs));
         }
     }
 
@@ -701,7 +778,7 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
     for &i in &needs.elem_segments.clone() {
         let e = &w.elems[i as usize];
         let len = if e.mode == ElemMode::Passive { e.items.len() as u64 } else { 0 };
-        out.data.push(data(elem_len(i), true, 8, len.to_le_bytes().to_vec(), vec![]));
+        out.data.push(data(elem_len(i), true, 8, word_bytes(len, cx.opts.byte_order), vec![]));
     }
     for (i, t) in cx.tables.iter().enumerate() {
         let mut slots: Vec<(u32, u32)> = entries[i].iter().map(|(&s, &f)| (s, f)).collect();
@@ -714,7 +791,7 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
         let bytes = vec![0; 8 * (t.reserved as usize).max(1)];
         out.data.push(data(t.symbol.clone(), true, 8, bytes, relocs));
         if let Some(s) = &t.size_symbol {
-            out.data.push(data(s.clone(), true, 8, (t.initial as u64).to_le_bytes().to_vec(), vec![]));
+            out.data.push(data(s.clone(), true, 8, word_bytes(t.initial as u64, cx.opts.byte_order), vec![]));
         }
     }
 
@@ -753,12 +830,12 @@ fn data_objects(cx: &Ctx, needs: &mut Needs, out: &mut Module) -> Result<(bool, 
     for &i in &needs.data_segments {
         let d = &w.data[i as usize];
         let len = if d.mode == DataMode::Passive { d.bytes.len() as u64 } else { 0 };
-        out.data.push(data(data_len(i), true, 8, len.to_le_bytes().to_vec(), vec![]));
+        out.data.push(data(data_len(i), true, 8, word_bytes(len, cx.opts.byte_order), vec![]));
     }
     let mut memory = None;
     if let Some(m) = &cx.memory {
         if m.growable {
-            let bytes = (m.initial as u64 * PAGE).to_le_bytes().to_vec();
+            let bytes = word_bytes(m.initial as u64 * PAGE, cx.opts.byte_order);
             out.data.push(data(MEMORY_BYTES, true, 8, bytes, vec![]));
         }
         // The zeros that end the image, and the pages reserved for
@@ -781,7 +858,7 @@ fn descriptors(cx: &Ctx, needs: &Needs, out: &mut Module) {
         let info = &cx.funcs[f as usize];
         let ty = cx.canon[cx.wasm.function_type_index(f).expect("checked") as usize];
         let mut bytes = vec![0; 16];
-        bytes[8..].copy_from_slice(&(ty as u64).to_le_bytes());
+        cx.opts.byte_order.write(ty as u64, &mut bytes[8..]);
         let relocs =
             vec![Reloc { offset: 0, symbol: info.symbol.clone(), addend: 0, form: ryvex_ir::RelocForm::Abs64 }];
         out.data.push(data(descriptor(f), false, 8, bytes, relocs));

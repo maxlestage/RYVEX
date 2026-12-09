@@ -2,7 +2,8 @@
 //! (`GOOS=wasip1 GOARCH=wasm go build`), then to native executables by
 //! RYVEX: each must write the same standard output and standard error, and
 //! exit with the same code, as the program compiled natively by Go, for
-//! x86-64, and under qemu for AArch64, RISC-V, LoongArch64 and PowerPC64.
+//! x86-64, and under qemu for AArch64, RISC-V, LoongArch64, PowerPC64,
+//! MIPS64 (both byte orders) and s390x.
 //!
 //! Two of them are also built for Windows (run by wine, where it is
 //! installed) and for macOS: there the executable is linked and read, and
@@ -20,6 +21,7 @@ mod macos;
 
 use common::*;
 use ryvex_codegen::{Arch, Backend, Os};
+use ryvex_ir::ByteOrder;
 use ryvex_wasm_import::{Options, import};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -175,24 +177,33 @@ fn check(name: &str, expect: &str, runs: &[Run]) -> bool {
 
     // As `ryvex ir build` does: WASI on the process, and the whole of the
     // wasm32 address space to grow in, which the executable does not hold.
+    // The memory of WebAssembly is little-endian: for the big-endian targets
+    // the module is imported again, its loads and stores reversing the bytes.
     let bytes = std::fs::read(&wasm).unwrap();
-    let options = Options { system: true, memory_growth_pages: 65536, ..Options::default() };
-    let mut m = import(&bytes, &options).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let memory = m.data_object("__wasm_memory").expect("a memory");
-    assert_eq!(memory.size(), 4 << 30, "{name}: 4 GiB are reserved");
-    ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
-    ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}: after the optimizer: {e}"));
+    let import_in = |order: ByteOrder| {
+        let options = Options { system: true, memory_growth_pages: 65536, byte_order: order, ..Options::default() };
+        let mut m = import(&bytes, &options).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let memory = m.data_object("__wasm_memory").expect("a memory");
+        assert_eq!(memory.size(), 4 << 30, "{name}: 4 GiB are reserved");
+        ryvex_opt::optimize_for(&mut m, ryvex_opt::Level::O2, order);
+        ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}: after the optimizer: {e}"));
+        m
+    };
+    let little = import_in(ByteOrder::Little);
+    let big = BIG_ENDIAN.iter().any(|&a| runner(a).is_some()).then(|| import_in(ByteOrder::Big));
 
     let mut ran = 0;
     std::thread::scope(|s| {
         let mut threads = vec![];
-        for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le] {
+        let archs = [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le, Arch::Mips64el];
+        for arch in archs.into_iter().chain(BIG_ENDIAN) {
             let Some(qemu) = runner(arch) else {
                 eprintln!("{name}: no way to run {} executables here", arch.name());
                 continue;
             };
             ran += 1;
-            let (m, dir, reference) = (&m, &dir, &reference);
+            let m = if arch.byte_order() == ByteOrder::Big { big.as_ref().expect("imported") } else { &little };
+            let (dir, reference) = (&dir, &reference);
             threads.push(s.spawn(move || {
                 let exe = executable(m, arch);
                 assert!(exe.len() < 64 << 20, "{name}: {} bytes for {}", exe.len(), arch.name());

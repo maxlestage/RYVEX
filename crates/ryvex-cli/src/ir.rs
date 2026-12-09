@@ -35,10 +35,12 @@ read with it. Nothing is reclaimed: --heap SIZE sets the memory of the objects
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
   ryvex ir opt FILE [-O1|-O2]    print the module optimized (-O2 by default)
+               [--target ARCH]   for this architecture (its byte order)
                [--pass NAME]...  or run only these passes, in this order
                [--plugin LIB]... load passes from a plugin (.so built with the RYVEX SDK);
                                  without --pass, they run after the optimizer
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
+               [--target ARCH]   with memory as this architecture has it (its byte order)
                [--trace]         print each instruction executed and its value
   ryvex ir debug FILE            debug in the reference interpreter (breakpoints, step,
                                  print, backtrace, memory; `help` lists the commands)
@@ -50,9 +52,16 @@ read with it. Nothing is reclaimed: --heap SIZE sets the memory of the objects
 -O0, -O1, -O2 choose how hard the optimizer works: -O0 for run (the program as
 written), -O2 for opt, jit, build and bench.
 
+The bytes of a value in memory are in the order of the target: s390x and
+mips64 are big-endian, every other target little-endian. run, opt and build
+follow --target, and this host without it; jit, bench and debug are those of
+x86-64. The memory of a WebAssembly module stays little-endian: for a
+big-endian target its loads and stores reverse the bytes.
+
 Options of build:
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
-                   loongarch64, ppc64le, wasm32; or an architecture and a system:
+                   loongarch64, ppc64le, mips64el, mips64, s390x, wasm32; or an
+                   architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows (COFF and PE32+), x86_64-linux...;
                    compiler triples such as arm64-apple-macosx14.0 are read too
@@ -172,10 +181,12 @@ fn read(path: &str) -> Result<ryvex_ir::Module, String> {
 }
 
 /// Reads and verifies a module; LLVM IR is imported for `arch`, since its
-/// layout and calling conventions depend on the target.
+/// layout and calling conventions depend on the target, and WebAssembly in
+/// its byte order: the memory of a module is little-endian everywhere.
 fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, String> {
     if path.ends_with(".wasm") {
-        return read_wasm(path, &ryvex_wasm_import::Options::default());
+        let options = ryvex_wasm_import::Options { byte_order: arch.byte_order(), ..Default::default() };
+        return read_wasm(path, &options);
     }
     if is_java(path) {
         return read_java(path);
@@ -206,7 +217,7 @@ fn read_wasm(path: &str, options: &ryvex_wasm_import::Options) -> Result<ryvex_i
 /// The executables of macOS are linked from an object, which cannot hold
 /// zeros after the bytes of the memory without writing them: there the
 /// program copies the first bytes of its memory when it starts.
-fn wasm_program_options(object: bool, os: ryvex_codegen::Os) -> ryvex_wasm_import::Options {
+fn wasm_program_options(object: bool, arch: ryvex_codegen::Arch, os: ryvex_codegen::Os) -> ryvex_wasm_import::Options {
     let default = ryvex_wasm_import::Options::default();
     let memory_growth_pages = match (object, os) {
         (true, _) => default.memory_growth_pages,
@@ -214,7 +225,8 @@ fn wasm_program_options(object: bool, os: ryvex_codegen::Os) -> ryvex_wasm_impor
         (false, _) => 65536,
     };
     let memory_image = !object && os == ryvex_codegen::Os::Macos;
-    ryvex_wasm_import::Options { system: true, memory_growth_pages, memory_image, ..default }
+    let byte_order = arch.byte_order();
+    ryvex_wasm_import::Options { system: true, memory_growth_pages, memory_image, byte_order, ..default }
 }
 
 /// Removes `-O0`, `-O1` or `-O2` from the arguments; the last one wins.
@@ -238,10 +250,24 @@ fn read_opt(path: &str, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, Str
     read_opt_for(path, default_arch(path), level)
 }
 
+/// Reads, verifies and optimizes a module for an architecture: the
+/// optimizer reads the bytes of values in its order.
 fn read_opt_for(path: &str, arch: ryvex_codegen::Arch, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, String> {
     let mut m = read_for(path, arch)?;
-    ryvex_opt::optimize(&mut m, level);
+    ryvex_opt::optimize_for(&mut m, level, arch.byte_order());
     Ok(m)
+}
+
+/// Takes `--target TARGET` out of the arguments: the architecture it names.
+fn take_target(args: &mut Vec<String>) -> Result<Option<ryvex_codegen::Arch>, String> {
+    let Some(i) = args.iter().position(|a| a == "--target") else { return Ok(None) };
+    if i + 1 >= args.len() {
+        return Err("--target needs a target".into());
+    }
+    let name = args.remove(i + 1);
+    args.remove(i);
+    let target = ryvex_codegen::Target::parse(&name).ok_or(format!("unknown target {name}"))?;
+    Ok(Some(target.arch))
 }
 
 pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
@@ -275,6 +301,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         }
         "opt" => {
             let level = take_level(&mut args, ryvex_opt::Level::O2);
+            let arch = take_target(&mut args)?.unwrap_or_else(|| default_arch(&file));
             let mut passes: Vec<String> = vec![];
             let mut plugins: Vec<String> = vec![];
             while !args.is_empty() {
@@ -284,15 +311,15 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
                     a => return Err(format!("unknown option {a}")),
                 }
             }
-            let mut registry = ryvex_sdk::plugin::Registry::with_builtins();
+            let mut registry = ryvex_sdk::plugin::Registry::with_builtins_for(arch.byte_order());
             for p in &plugins {
                 let info = registry.load_plugin(p).map_err(|e| e.to_string())?;
                 eprintln!("     ryvex loaded plugin {} {} ({})", info.name, info.version, info.passes.join(", "));
             }
-            let mut m = read(&file)?;
+            let mut m = read_for(&file, arch)?;
             if passes.is_empty() {
                 // The optimizer, then every pass of the plugins.
-                ryvex_opt::optimize(&mut m, level);
+                ryvex_opt::optimize_for(&mut m, level, arch.byte_order());
                 passes = registry.plugins().iter().flat_map(|p| p.passes.clone()).collect();
             }
             registry.run_pipeline(&passes, &mut m).map_err(|e| e.to_string())?;
@@ -304,7 +331,8 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             let trace = args.iter().any(|a| a == "--trace");
             args.retain(|a| a != "--trace");
             let level = take_level(&mut args, ryvex_opt::Level::O0);
-            let m = read_opt(&file, level)?;
+            let arch = take_target(&mut args)?.unwrap_or_else(|| default_arch(&file));
+            let m = read_opt_for(&file, arch, level)?;
             let entry = m.function("main").ok_or("no function @main")?;
             let values: Vec<u64> = args
                 .iter()
@@ -313,7 +341,8 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             if values.len() != entry.params.len() {
                 return Err(format!("@main takes {} arguments", entry.params.len()));
             }
-            let mut it = ryvex_ir::interp::Interpreter::new(&m).map_err(|e| e.message)?;
+            let mut it =
+                ryvex_ir::interp::Interpreter::with_byte_order(&m, arch.byte_order()).map_err(|e| e.message)?;
             it.fuel = 10_000_000_000;
             if trace {
                 it.trace = Some(Box::new(|f, b, v, x, depth| {
@@ -404,8 +433,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         return Err(format!("LLVM IR is compiled for Linux targets, not for {} yet", target.name()));
     }
     let m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
-        let mut m = read_wasm(file, &wasm_program_options(object, os))?;
-        ryvex_opt::optimize(&mut m, level);
+        let mut m = read_wasm(file, &wasm_program_options(object, arch, os))?;
+        ryvex_opt::optimize_for(&mut m, level, arch.byte_order());
         m
     } else {
         read_opt_for(file, arch, level)?
@@ -526,8 +555,9 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         ryvex_cache::Ephemeral::create(&ryvex_cache::Home::locate(), "bench", std::time::Duration::from_secs(3600))
             .map_err(|e| e.to_string())?;
     let t = Instant::now();
+    // The executables are those of x86-64.
     let mut opt = m.clone();
-    ryvex_opt::optimize(&mut opt, level);
+    ryvex_opt::optimize_for(&mut opt, level, ryvex_codegen::Arch::X86_64.byte_order());
     let opt_ms = t.elapsed().as_secs_f64() * 1e3;
     let levels =
         if level == ryvex_opt::Level::O0 { vec![(&m, 0.0, "-O0")] } else { vec![(&m, 0.0, "-O0"), (&opt, opt_ms, "")] };
