@@ -42,6 +42,7 @@ dependencia externa. El sitio está escrito en
 | `rustc_codegen_ryvex` | un backend para rustc: Rust compilado por RYVEX en lugar de LLVM (nightly; x86-64, y AArch64, RISC-V, LoongArch y PowerPC con musl, ejecutados con QEMU; los pánicos desenrollan la pila en los cinco; ver su [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | targets y cachés que se autodestruyen |
 | `ryvex-cli` | el comando `ryvex` |
+| `ryvex-fuzz` | las pruebas diferenciales: programas aleatorios a partir de una semilla (enteros de todos los anchos, flotantes, memoria, bucles, llamadas con argumentos en la pila), ejecutados por el intérprete, tras el optimizador en O1 y O2, y compilados por cada backend de Linux, de forma nativa o con QEMU, y a WebAssembly, ejecutado por Node.js; un programa que difiere se reduce y se muestra con su semilla (`RYVEX_FUZZ_SEEDS=5000 cargo test -p ryvex-fuzz` para una serie larga) |
 
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # el intérprete

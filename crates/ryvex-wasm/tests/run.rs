@@ -1256,3 +1256,17 @@ b0:
     let out = node_run(&node, &dir, "validate", &wasm[..wasm.len() / 2]);
     assert!(!out.status.success());
 }
+
+/// Programs `ryvex-fuzz` found compiled wrong, reduced: each file of
+/// `tests/regressions` says what went wrong.
+#[test]
+fn regressions() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/regressions");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    files.sort();
+    assert!(!files.is_empty());
+    for file in files {
+        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+        check(&name, &std::fs::read_to_string(&file).unwrap());
+    }
+}

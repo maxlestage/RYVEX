@@ -19,7 +19,11 @@
 //! - Functions: every function of the module is in the table, at its index in
 //!   the module plus one (0 stays a null address): the address of a function
 //!   is its index in the table, and `call_ind` is a `call_indirect` with the
-//!   signature its arguments and results imply. `main` and every function
+//!   signature its arguments and first result imply. For a function with
+//!   several results, the table holds a function that calls it, gives its
+//!   first result and leaves result `n` of wasm type `t` in a mutable global
+//!   of its own, where `call_ind` reads it: a call need not name every
+//!   result of its callee. `main` and every function
 //!   with export linkage are exported under their names.
 //! - The host: `sys write` calls the import `env.write(fd: i32, ptr: i32,
 //!   len: i64) -> i64`, `sys exit` calls `env.exit(code: i32)`, then traps if
@@ -160,6 +164,9 @@ pub(crate) struct Ctx<'m> {
     pub symbols: HashMap<String, u32>,
     pub types: Vec<FuncType>,
     type_map: HashMap<FuncType, u32>,
+    /// The global that holds result `n` (from 1), of wasm type `t`, of a
+    /// function with several results called through the table.
+    pub extra_globals: HashMap<(u32, ValType), u32>,
     /// The global of the stack pointer.
     pub sp_global: u32,
     pub stack_bottom: u32,
@@ -250,6 +257,19 @@ fn scan(m: &Module, symbols: &HashMap<String, u32>) -> Result<Vec<Import>> {
     Ok(imports)
 }
 
+/// The globals of the further results of functions called through the
+/// table, after the stack pointer and the start of the heap.
+fn extra_globals(m: &Module) -> HashMap<(u32, ValType), u32> {
+    let mut out = HashMap::new();
+    for f in &m.functions {
+        for (n, &t) in f.extra_rets.iter().enumerate() {
+            let next = 2 + out.len() as u32;
+            out.entry((n as u32 + 1, valtype(t))).or_insert(next);
+        }
+    }
+    out
+}
+
 /// Compiles a module into a WebAssembly binary.
 ///
 /// The memory functions of [`ryvex_codegen::runtime`] the module calls
@@ -283,15 +303,31 @@ fn compile(m: &Module) -> Result<Vec<u8>> {
         symbols: layout.symbols.clone(),
         types: vec![],
         type_map: HashMap::new(),
+        extra_globals: extra_globals(m),
         sp_global: 0,
         stack_bottom: layout.stack_bottom,
     };
     let import_types: Vec<u32> = cx.imports.clone().into_iter().map(|i| cx.type_index(i.ty)).collect();
-    let func_types: Vec<u32> = m.functions.iter().map(|f| cx.type_index(signature(f))).collect();
+    let mut func_types: Vec<u32> = m.functions.iter().map(|f| cx.type_index(signature(f))).collect();
     let exported = |f: &Function| f.linkage == Linkage::Export || f.name == "main";
     let mut bodies = vec![];
     for f in &m.functions {
         bodies.push(func::compile(&mut cx, f, exported(f))?);
+    }
+    // The functions the table holds for those with several results, after
+    // the functions of the module; the table entry of each function.
+    let mut thunks = vec![];
+    let mut entries: Vec<u32> = vec![];
+    for (i, f) in m.functions.iter().enumerate() {
+        if f.extra_rets.is_empty() {
+            entries.push(nimports + i as u32);
+            continue;
+        }
+        let ty = FuncType { params: signature(f).params, results: f.ret.map(valtype).into_iter().collect() };
+        func_types.push(cx.type_index(ty));
+        bodies.push(func::thunk(&cx, nimports + i as u32, f));
+        entries.push(nimports + m.functions.len() as u32 + thunks.len() as u32);
+        thunks.push(f);
     }
 
     let mut out = b"\0asm".to_vec();
@@ -334,11 +370,31 @@ fn compile(m: &Module) -> Result<Vec<u8>> {
     uleb(&mut s, layout.pages as u64);
     section(&mut out, 5, &s);
 
-    // Globals: the stack pointer, then the start of the heap.
-    let mut s = vec![2];
+    // Globals: the stack pointer, the start of the heap, then the further
+    // results of the functions called through the table, zero at first.
+    let mut s = vec![];
+    uleb(&mut s, 2 + cx.extra_globals.len() as u64);
     for (mutable, value) in [(1u8, layout.stack_top), (0, layout.heap_base)] {
         s.extend_from_slice(&[ValType::I32.byte(), mutable, encode::op::I32_CONST]);
         sleb(&mut s, value as i32 as i64);
+        s.push(encode::op::END);
+    }
+    let mut extras: Vec<(u32, ValType)> = cx.extra_globals.iter().map(|(&(_, t), &g)| (g, t)).collect();
+    extras.sort_by_key(|e| e.0);
+    for (_, t) in extras {
+        s.extend_from_slice(&[t.byte(), 1]);
+        match t {
+            ValType::I32 => s.extend_from_slice(&[encode::op::I32_CONST, 0]),
+            ValType::I64 => s.extend_from_slice(&[encode::op::I64_CONST, 0]),
+            ValType::F32 => {
+                s.push(encode::op::F32_CONST);
+                s.extend_from_slice(&[0; 4]);
+            }
+            ValType::F64 => {
+                s.push(encode::op::F64_CONST);
+                s.extend_from_slice(&[0; 8]);
+            }
+        }
         s.push(encode::op::END);
     }
     section(&mut out, 6, &s);
@@ -360,9 +416,9 @@ fn compile(m: &Module) -> Result<Vec<u8>> {
 
     if !m.functions.is_empty() {
         let mut s = vec![1, 0x00, encode::op::I32_CONST, 1, encode::op::END];
-        uleb(&mut s, m.functions.len() as u64);
-        for i in 0..m.functions.len() as u32 {
-            uleb(&mut s, (nimports + i) as u64);
+        uleb(&mut s, entries.len() as u64);
+        for &e in &entries {
+            uleb(&mut s, e as u64);
         }
         section(&mut out, 9, &s);
     }
@@ -387,7 +443,7 @@ fn compile(m: &Module) -> Result<Vec<u8>> {
     // The custom "name" section: the names of the functions, for debuggers
     // and stack traces.
     let mut names = vec![];
-    uleb(&mut names, (nimports as usize + m.functions.len()) as u64);
+    uleb(&mut names, (nimports as usize + m.functions.len() + thunks.len()) as u64);
     for (i, imp) in cx.imports.iter().enumerate() {
         uleb(&mut names, i as u64);
         name(&mut names, &imp.field);
@@ -395,6 +451,10 @@ fn compile(m: &Module) -> Result<Vec<u8>> {
     for (i, f) in m.functions.iter().enumerate() {
         uleb(&mut names, (nimports as usize + i) as u64);
         name(&mut names, &f.name);
+    }
+    for (i, f) in thunks.iter().enumerate() {
+        uleb(&mut names, (nimports as usize + m.functions.len() + i) as u64);
+        name(&mut names, &format!("{}.indirect", f.name));
     }
     let mut s = vec![];
     name(&mut s, "name");

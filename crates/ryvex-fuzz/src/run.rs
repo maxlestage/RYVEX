@@ -1,0 +1,244 @@
+//! The backends the programs are compiled by, and how their executables run:
+//! natively on the machine that runs the tests when it is the target,
+//! under qemu-user otherwise; WebAssembly modules in Node.js.
+
+use ryvex_ir::{ByteOrder, Module};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// A Linux target of RYVEX, or WebAssembly.
+pub struct Target {
+    pub name: &'static str,
+    /// What runs its executables: a qemu-user emulator, or `node`.
+    pub runner: &'static str,
+    pub order: ByteOrder,
+    compile: fn(&Module) -> Result<Vec<u8>, String>,
+}
+
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+const fn target(
+    name: &'static str,
+    runner: &'static str,
+    order: ByteOrder,
+    compile: fn(&Module) -> Result<Vec<u8>, String>,
+) -> Target {
+    Target { name, runner, order, compile }
+}
+
+/// Every Linux target, x86-64 first, and WebAssembly.
+pub static TARGETS: [Target; 11] = [
+    target("x86_64", "qemu-x86_64", ByteOrder::Little, |m| ryvex_x64::compile_executable(m).map_err(|e| e.to_string())),
+    target("aarch64", "qemu-aarch64", ByteOrder::Little, |m| {
+        ryvex_a64::compile_executable(m).map_err(|e| e.to_string())
+    }),
+    target("riscv64", "qemu-riscv64", ByteOrder::Little, |m| {
+        ryvex_rv64::compile_executable(m).map_err(|e| e.to_string())
+    }),
+    target("loongarch64", "qemu-loongarch64", ByteOrder::Little, |m| {
+        ryvex_la64::compile_executable(m).map_err(|e| e.to_string())
+    }),
+    target("powerpc64le", "qemu-ppc64le", ByteOrder::Little, |m| {
+        ryvex_ppc64::compile_executable(m).map_err(|e| e.to_string())
+    }),
+    target("powerpc64", "qemu-ppc64", ByteOrder::Big, |m| {
+        ryvex_ppc64::compile_executable_in(ByteOrder::Big, m).map_err(|e| e.to_string())
+    }),
+    target("mips64el", "qemu-mips64el", ByteOrder::Little, |m| {
+        ryvex_mips64::compile_executable(m).map_err(|e| e.to_string())
+    }),
+    target("mips64", "qemu-mips64", ByteOrder::Big, |m| {
+        ryvex_mips64::compile_executable_in(ByteOrder::Big, m).map_err(|e| e.to_string())
+    }),
+    target("s390x", "qemu-s390x", ByteOrder::Big, |m| ryvex_s390x::compile_executable(m).map_err(|e| e.to_string())),
+    target("sparc64", "qemu-sparc64", ByteOrder::Big, |m| {
+        ryvex_sparc64::compile_executable(m).map_err(|e| e.to_string())
+    }),
+    target("wasm32", "node", ByteOrder::Little, |m| {
+        ryvex_wasm::compile_module(&with_host_read(m)).map_err(|e| e.to_string())
+    }),
+];
+
+/// The name of the host function that reads the input in WebAssembly, which
+/// has no `sys read`.
+const HOST_READ: &str = "fuzz_read";
+
+/// A copy of a module whose `sys read` are calls of [`HOST_READ`], which the
+/// harness of Node.js provides: it reads nothing.
+fn with_host_read(m: &Module) -> Module {
+    let mut m = m.clone();
+    for f in &mut m.functions {
+        for d in &mut f.insts {
+            if let ryvex_ir::Inst::Sys(ryvex_ir::SysOp::Read, args) = &d.inst {
+                d.inst = ryvex_ir::Inst::Call(HOST_READ.into(), args.clone(), false);
+            }
+        }
+    }
+    m
+}
+
+/// Runs a WebAssembly module with Node.js: `node harness.js file.wasm`
+/// calls `main` with the host functions, prints what the program wrote and
+/// exits with its status (what `main` returned, or what it gave to `exit`,
+/// modulo 256); a trap exits with 100.
+const HARNESS: &str = r#"'use strict';
+const fs = require('fs');
+const bytes = fs.readFileSync(process.argv[2]);
+class Exit { constructor(code) { this.code = code; } }
+const chunks = [];
+let memory = null;
+const env = {
+  write(fd, ptr, len) {
+    const n = Number(len);
+    const data = Buffer.from(new Uint8Array(memory.buffer, ptr >>> 0, n));
+    if (fd === 1) chunks.push(data);
+    else if (fd === 2) process.stderr.write(data);
+    else return -9n;
+    return BigInt(n);
+  },
+  exit(code) { throw new Exit(code); },
+  fuzz_read(fd, ptr, len) { return fd === 0 ? 0n : -9n; },
+};
+function flush() {
+  const out = Buffer.concat(chunks);
+  let off = 0;
+  while (off < out.length) off += fs.writeSync(1, out, off);
+}
+let status;
+try {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env });
+  memory = instance.exports.memory;
+  let r = instance.exports.main();
+  if (Array.isArray(r)) r = r[0];
+  if (typeof r === 'bigint') status = Number(r & 0xffn);
+  else status = r === undefined ? 0 : (r | 0) & 0xff;
+} catch (e) {
+  if (e instanceof Exit) {
+    status = e.code & 0xff;
+  } else {
+    flush();
+    console.error('trap: ' + ((e && e.stack) || e));
+    process.exit(100);
+  }
+}
+flush();
+process.exitCode = status;
+"#;
+
+/// The harness, written once.
+fn harness() -> &'static Path {
+    static FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    FILE.get_or_init(|| {
+        let file = scratch().join(format!("harness-{}.js", std::process::id()));
+        std::fs::write(&file, HARNESS).expect("the harness of Node.js is written");
+        file
+    })
+}
+
+impl Target {
+    pub fn by_name(name: &str) -> Option<&'static Target> {
+        TARGETS.iter().find(|t| t.name == name)
+    }
+
+    /// Whether the machine running this is the target: its executables run
+    /// without qemu.
+    pub fn is_host(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.runner.starts_with("qemu-")
+            && self.name.trim_end_matches("le") == std::env::consts::ARCH
+            && (self.order == ByteOrder::Little) == cfg!(target_endian = "little")
+    }
+
+    /// Whether its executables can run here.
+    pub fn available(&self) -> bool {
+        let flag = if self.runner == "node" { "--version" } else { "-version" };
+        self.is_host() || Command::new(self.runner).arg(flag).output().is_ok_and(|o| o.status.success())
+    }
+
+    pub fn compile(&self, m: &Module) -> Result<Vec<u8>, String> {
+        (self.compile)(m)
+    }
+
+    /// Runs an executable, killed after `limit`: what it wrote, and its
+    /// exit status or how it ended otherwise.
+    pub fn run(&self, exe: &[u8], limit: Duration) -> (Vec<u8>, Result<u8, String>) {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let file = scratch().join(format!("{}-{}-{n}", self.name, std::process::id()));
+        if let Err(e) = write_executable(&file, exe) {
+            return (vec![], Err(format!("cannot write {}: {e}", file.display())));
+        }
+        let r = self.spawn_and_wait(&file, limit);
+        let _ = std::fs::remove_file(&file);
+        r
+    }
+
+    fn spawn_and_wait(&self, file: &Path, limit: Duration) -> (Vec<u8>, Result<u8, String>) {
+        let mut cmd = if self.is_host() { Command::new(file) } else { Command::new(self.runner) };
+        if self.runner == "node" {
+            cmd.arg(harness());
+        }
+        if !self.is_host() {
+            cmd.arg(file);
+        }
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // Another thread may fork while the file is still open for writing:
+        // running it then fails with ETXTBSY for a moment.
+        let mut tries = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Err(e) if e.raw_os_error() == Some(26) && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => return (vec![], Err(format!("cannot run: {e}"))),
+                Ok(c) => break c,
+            }
+        };
+        let mut stdout = child.stdout.take().expect("piped");
+        let reader = std::thread::spawn(move || {
+            let mut out = vec![];
+            let _ = stdout.read_to_end(&mut out);
+            out
+        });
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Ok(s),
+                Ok(None) if start.elapsed() > limit => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err("timed out".to_string());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(e) => break Err(e.to_string()),
+            }
+        };
+        let out = reader.join().unwrap_or_default();
+        let status = status.and_then(|s| match s.code() {
+            Some(c) => Ok(c as u8),
+            None => Err(format!("{s}")),
+        });
+        (out, status)
+    }
+}
+
+/// The directory the executables are written to.
+fn scratch() -> PathBuf {
+    let dir = std::env::temp_dir().join("ryvex-fuzz");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn write_executable(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(file, bytes)?;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
+}

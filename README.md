@@ -41,6 +41,7 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `rustc_codegen_ryvex` | a rustc backend: Rust compiled by RYVEX instead of LLVM (nightly; x86-64, and AArch64, RISC-V, LoongArch and PowerPC on musl, run under QEMU; panics unwind on all five; see its [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | targets and caches that destroy themselves |
 | `ryvex-cli` | the `ryvex` command |
+| `ryvex-fuzz` | differential testing: random programs from a seed (integers of every width, floats, memory, loops, calls with arguments on the stack), run by the interpreter, after the optimizer at O1 and O2, and compiled by every Linux backend, natively or under QEMU, and to WebAssembly, run by Node.js; a program that differs is reduced and printed with its seed (`RYVEX_FUZZ_SEEDS=5000 cargo test -p ryvex-fuzz` for a long run) |
 
 ```sh
 cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # the interpreter

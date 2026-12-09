@@ -136,6 +136,25 @@ pub(crate) fn implied_signature(
     Ok(FuncType { params, results: out })
 }
 
+/// The body of the function the table holds for `g`, a function with
+/// several results, at wasm index `index`: it takes the arguments of `g`,
+/// calls it, gives its first result and leaves the others in their globals.
+pub(crate) fn thunk(cx: &Ctx, index: u32, g: &Function) -> Vec<u8> {
+    let mut code = vec![0];
+    for i in 0..g.params.len() as u32 {
+        code.push(op::LOCAL_GET);
+        uleb(&mut code, i as u64);
+    }
+    code.push(op::CALL);
+    uleb(&mut code, index as u64);
+    for (n, &t) in g.extra_rets.iter().enumerate().rev() {
+        code.push(op::GLOBAL_SET);
+        uleb(&mut code, cx.extra_globals[&(n as u32 + 1, valtype(t))] as u64);
+    }
+    code.push(op::END);
+    code
+}
+
 fn narrow(t: Type) -> bool {
     matches!(t, Type::I8 | Type::I16)
 }
@@ -578,7 +597,8 @@ impl Emitter<'_, '_> {
         }
         let min = live.iter().map(|l| l.0).min().unwrap_or(0);
         let max = live.iter().map(|l| l.0).max().unwrap_or(0);
-        let range = max - min + 1;
+        // Cases 0 and u64::MAX span every value: no table holds them.
+        let range = (max - min).saturating_add(1);
         if !live.is_empty() && range <= 1024 && range <= 4 * live.len() as u64 + 4 {
             let table: Vec<u32> =
                 (0..range).map(|i| live.iter().find(|l| l.0 == min + i).map_or(default_arm, |l| l.1)).collect();
@@ -826,8 +846,15 @@ impl Emitter<'_, '_> {
             }
             Inst::SwiftCall(..) => unreachable!("refused by the module"),
             Inst::CallInd(p, args, _) => {
-                let sig = implied_signature(f, v, args, &self.results_of).expect("checked before");
-                let extras = sig.results.len().saturating_sub(1) as u32;
+                // The first result only: the table holds, for a function
+                // with several results, a function that leaves the others in
+                // globals (see `thunk`), so that a call need not name them
+                // all; the optimizer removes the `result` instructions no one
+                // reads.
+                let sig = FuncType {
+                    params: args.iter().map(|&a| valtype(f.value_type(a))).collect(),
+                    results: ty.map(valtype).into_iter().collect(),
+                };
                 let type_idx = self.cx.type_index(sig);
                 for &a in args {
                     self.get(a);
@@ -836,7 +863,19 @@ impl Emitter<'_, '_> {
                 self.op(op::CALL_INDIRECT);
                 self.u(type_idx);
                 self.op(0);
-                self.take_results(v, ty.is_some(), extras, false);
+                self.take_results(v, ty.is_some(), 0, false);
+                for (n, r) in self.results_of.get(&v).cloned().unwrap_or_default() {
+                    let t = valtype(f.value_type(r));
+                    match self.cx.extra_globals.get(&(n, t)) {
+                        Some(&g) => {
+                            self.op(op::GLOBAL_GET);
+                            self.u(g);
+                        }
+                        // No function gives such a result.
+                        None => self.zero(t),
+                    }
+                    self.set(r);
+                }
                 return;
             }
             Inst::Sys(SysOp::Write, args) => {
@@ -895,21 +934,26 @@ impl Emitter<'_, '_> {
             (true, None) => self.op(op::DROP),
             (false, Some(t)) => {
                 // The interpreter gives 0 for a call to a function without result.
-                match valtype(t) {
-                    ValType::I32 => self.i32c(0),
-                    ValType::I64 => self.i64c(0),
-                    ValType::F32 => {
-                        self.op(op::F32_CONST);
-                        self.code.extend_from_slice(&[0; 4]);
-                    }
-                    ValType::F64 => {
-                        self.op(op::F64_CONST);
-                        self.code.extend_from_slice(&[0; 8]);
-                    }
-                }
+                self.zero(valtype(t));
                 self.set(call)
             }
             (false, None) => {}
+        }
+    }
+
+    /// Pushes a zero of type `t`.
+    fn zero(&mut self, t: ValType) {
+        match t {
+            ValType::I32 => self.i32c(0),
+            ValType::I64 => self.i64c(0),
+            ValType::F32 => {
+                self.op(op::F32_CONST);
+                self.code.extend_from_slice(&[0; 4]);
+            }
+            ValType::F64 => {
+                self.op(op::F64_CONST);
+                self.code.extend_from_slice(&[0; 8]);
+            }
         }
     }
 
