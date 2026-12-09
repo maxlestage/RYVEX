@@ -1,6 +1,6 @@
 //! Thread-local data in relocatable ELF objects: the `.tdata` section, the
 //! type of the symbols and the numbers of the local-exec relocations of
-//! AArch64 and RISC-V.
+//! AArch64, RISC-V, LoongArch and PowerPC.
 
 use ryvex_codegen::elf::{write_object, write_object_with};
 use ryvex_codegen::{Arch, CodeReloc, CompiledFunction, Object, Os, RelocKind};
@@ -159,6 +159,18 @@ fn aarch64_local_exec() {
 #[test]
 fn riscv64_local_exec() {
     check(Arch::Riscv64, RelocKind::RvTprelHi20, RelocKind::RvTprelLo12I, (29, 30));
+}
+
+/// R_LARCH_TLS_LE_HI20 and R_LARCH_TLS_LE_LO12.
+#[test]
+fn loongarch64_local_exec() {
+    check(Arch::Loongarch64, RelocKind::LaTlsLeHi20, RelocKind::LaTlsLeLo12, (83, 84));
+}
+
+/// R_PPC64_TPREL16_HA and R_PPC64_TPREL16_LO.
+#[test]
+fn ppc64le_local_exec() {
+    check(Arch::Ppc64le, RelocKind::PpcTprel16Ha, RelocKind::PpcTprel16Lo, (72, 70));
 }
 
 /// Without thread-locals the object has the sections it always had.

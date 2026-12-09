@@ -5,11 +5,11 @@
 //! For each crate, the backend asks rustc for the monomorphized items, lowers
 //! the MIR of every function to the RYVEX IR, turns statics and constants into
 //! RYVEX data objects, compiles the module with the RYVEX backend of the
-//! target architecture (x86-64, AArch64 or RISC-V 64) and writes an ELF object
-//! that rustc then links, next to the standard library compiled by LLVM. The
-//! code follows the calling convention of the target (System V, AAPCS64,
-//! LP64D) as rustc's `FnAbi` describes it, so both sides call each other
-//! freely.
+//! target architecture (x86-64, AArch64, RISC-V 64, LoongArch 64 or
+//! little-endian PowerPC 64) and writes an ELF object that rustc then links,
+//! next to the standard library compiled by LLVM. The code follows the
+//! calling convention of the target (System V, AAPCS64, LP64D, ELFv2) as
+//! rustc's `FnAbi` describes it, so both sides call each other freely.
 //!
 //! Layout of the crate:
 //! - [`driver`]: from the mono items to object files;
@@ -17,28 +17,31 @@
 //! - [`abi`]: how values cross calls (`PassMode` to RYVEX parameters);
 //! - [`function`]: the lowering of one MIR body, with [`place`], [`operand`],
 //!   [`rvalue`], [`terminator`] and [`intrinsics`];
+//! - [`unwind`]: panics that unwind (landing blocks, `catch_unwind`);
 //! - [`constants`]: constant values and allocations;
 //! - [`shims`]: the allocator shim and the C `main` entry wrapper;
 //! - [`atomics`]: small machine-code helpers for atomic operations (written
-//!   here for x86-64, taken from `ryvex_a64::helpers` and
-//!   `ryvex_rv64::helpers` otherwise);
+//!   here for x86-64, taken from the `helpers` module of the RYVEX backend of
+//!   the target otherwise);
 //! - [`wide`]: 128-bit integers, kept in memory as two halves;
 //! - [`simd`]: SIMD intrinsics, one lane at a time;
-//! - [`tls`]: thread-local statics (the local-exec model on AArch64 and
-//!   RISC-V, an emulation over `pthread` keys on x86-64).
+//! - [`tls`]: thread-local statics (an emulation over `pthread` keys on
+//!   x86-64, the local-exec model otherwise).
 //!
 //! Set `RYVEX_DUMP_IR=1` (or `RYVEX_DUMP_IR=<part of a symbol name>`) to print
 //! the generated IR on standard error, and `RYVEX_DUMP_BAD=1` to print the
 //! functions the IR verifier rejects.
 //!
+//! Panics unwind on x86-64, AArch64 and RISC-V; LoongArch and PowerPC build
+//! with `-C panic=abort` only (an error says so otherwise).
+//!
 //! Not supported (a warning is emitted and the construct traps if reached):
-//! unwinding (build with `-C panic=abort`), inline and global assembly,
-//! unsized arguments, `f16`/`f128`, SIMD vectors across `extern "C"` calls,
-//! definitions of variadic functions, and targets other than x86-64, AArch64
-//! and RISC-V 64 on Linux. On x86-64, structures passed by value on the stack
-//! (`byval`); on AArch64, a structure of several `f32` that falls on the
-//! stack. On AArch64 and RISC-V, thread-locals use the local-exec model, which
-//! is right for executables only.
+//! inline and global assembly, unsized arguments, `f16`/`f128`, SIMD vectors
+//! across `extern "C"` calls, definitions of variadic functions. On x86-64,
+//! structures passed by value on the stack (`byval`); on AArch64 and
+//! PowerPC, a structure of several `f32` that finds no float registers.
+//! Outside x86-64, thread-locals use the local-exec model, which is right for
+//! executables only.
 
 #![feature(rustc_private)]
 #![allow(clippy::too_many_arguments)]
@@ -73,6 +76,7 @@ mod shims;
 mod simd;
 mod terminator;
 mod tls;
+mod unwind;
 mod wide;
 
 use std::any::Any;
@@ -104,9 +108,23 @@ impl CodegenBackend for RyvexBackend {
             |f| match sess.target.arch {
                 Arch::AArch64 => matches!(f, "neon" | "fp-armv8"),
                 Arch::RiscV64 => matches!(f, "m" | "a" | "f" | "d" | "c" | "zicsr" | "zifencei"),
+                Arch::LoongArch64 => matches!(f, "f" | "d"),
+                // AltiVec is part of the convention of the target, though
+                // RYVEX passes no vector.
+                Arch::PowerPC64 => matches!(f, "hard-float" | "altivec"),
                 _ => matches!(f, "x87" | "fxsr" | "sse" | "sse2"),
             },
         );
+        // The backends for LoongArch and PowerPC write no unwinding tables.
+        if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds()
+            && !unwind::arch_unwinds(&sess.target.arch)
+        {
+            sess.dcx().fatal(format!(
+                "RYVEX: unwinding is not supported for {}: build with `-C panic=abort` \
+                 (panics unwind on x86_64, aarch64 and riscv64 only)",
+                sess.target.arch
+            ));
+        }
         let config = TargetConfig {
             rust_target_features: features,
             has_reliable_f16: false,
@@ -122,6 +140,8 @@ impl CodegenBackend for RyvexBackend {
         match sess.target.arch {
             Arch::AArch64 => "generic",
             Arch::RiscV64 => "generic-rv64",
+            Arch::LoongArch64 => "generic-la64",
+            Arch::PowerPC64 => "ppc64le",
             _ => "x86-64",
         }
         .to_string()

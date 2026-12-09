@@ -21,7 +21,9 @@ pub fn target_arch(tcx: TyCtxt<'_>) -> Arch {
         rustc_target::spec::Arch::X86_64 => Arch::X86_64,
         rustc_target::spec::Arch::AArch64 => Arch::Aarch64,
         rustc_target::spec::Arch::RiscV64 => Arch::Riscv64,
-        _ => tcx.dcx().fatal("RYVEX: only x86_64, aarch64 and riscv64 targets are supported"),
+        rustc_target::spec::Arch::LoongArch64 => Arch::Loongarch64,
+        rustc_target::spec::Arch::PowerPC64 if tcx.sess.target.endian == rustc_abi::Endian::Little => Arch::Ppc64le,
+        _ => tcx.dcx().fatal("RYVEX: only x86_64, aarch64, riscv64, loongarch64 and powerpc64le targets are supported"),
     }
 }
 
@@ -45,6 +47,9 @@ pub struct ModuleCx<'tcx> {
     /// x86-64 those of other crates the module uses, on the other targets
     /// every one it defines or uses.
     pub tls_symbols: HashSet<String>,
+    /// Whether panics unwind in the crate being compiled (see
+    /// [`crate::unwind`]).
+    pub unwinds: bool,
     /// Constructs reported as unsupported, each once.
     reported: BTreeSet<String>,
 }
@@ -60,6 +65,7 @@ impl<'tcx> ModuleCx<'tcx> {
             defined: HashSet::new(),
             next_data: 0,
             tls_symbols: HashSet::new(),
+            unwinds: tcx.sess.panic_strategy().unwinds() && crate::unwind::arch_unwinds(&tcx.sess.target.arch),
             reported: BTreeSet::new(),
         }
     }

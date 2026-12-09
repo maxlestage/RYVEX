@@ -251,6 +251,19 @@ pub enum RelocKind {
     RvTprelHi20,
     /// RISC-V `addi` after it: the low 12 bits of that offset.
     RvTprelLo12I,
+    /// LoongArch `lu12i.w`: bits 12 to 31 of the offset of a thread-local
+    /// variable from the thread pointer (local-exec). Only written to ELF
+    /// objects.
+    LaTlsLeHi20,
+    /// LoongArch `ori` after it: the low 12 bits of that offset.
+    LaTlsLeLo12,
+    /// PowerPC `addis`: the upper 16 bits of the offset of a thread-local
+    /// variable from the thread pointer (of the offset plus 0x8000, for the
+    /// signed 16 bits added after), in an executable (local-exec). Only
+    /// written to ELF objects.
+    PpcTprel16Ha,
+    /// PowerPC `addi` after it: the low 16 bits of that offset.
+    PpcTprel16Lo,
     /// MIPS `jal`: 26 bits of words of the absolute address, which is in
     /// the 256 MiB region of the instruction that follows.
     MipsCall26,

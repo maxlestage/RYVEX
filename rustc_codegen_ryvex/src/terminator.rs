@@ -4,7 +4,7 @@
 use rustc_abi::ExternAbi;
 use rustc_attr_ir::LangItem;
 use rustc_middle::mir::interpret::Scalar;
-use rustc_middle::mir::{self, AssertKind, BasicBlock, ConstValue, SourceInfo, TerminatorKind};
+use rustc_middle::mir::{self, AssertKind, BasicBlock, ConstValue, SourceInfo, TerminatorKind, UnwindAction};
 use rustc_middle::ty::{self, Instance, InstanceKind, ShimKind};
 use rustc_span::Spanned;
 use rustc_span::{DUMMY_SP, Span};
@@ -45,28 +45,28 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             TerminatorKind::SwitchInt { discr, targets } => self.lower_switch(discr, targets),
             TerminatorKind::Return => self.lower_return(),
-            TerminatorKind::Unreachable
-            | TerminatorKind::UnwindResume
-            | TerminatorKind::UnwindTerminate(_)
-            | TerminatorKind::CoroutineDrop => self.term(Term::Trap),
-            TerminatorKind::Drop { place, target, .. } => {
-                self.lower_drop(*place);
+            TerminatorKind::Unreachable | TerminatorKind::CoroutineDrop => self.term(Term::Trap),
+            TerminatorKind::UnwindResume => self.lower_resume(),
+            TerminatorKind::UnwindTerminate(reason) => self.lower_terminate(*reason),
+            TerminatorKind::Drop { place, target, unwind, .. } => {
+                self.lower_drop(*place, *unwind);
                 let b = self.block(*target);
                 self.jump(b);
             }
-            TerminatorKind::Call { func, args, destination, target, fn_span, .. } => {
-                self.lower_call(func, args, *destination, *target, *fn_span, term.source_info);
+            TerminatorKind::Call { func, args, destination, target, unwind, fn_span, .. } => {
+                self.lower_call(func, args, *destination, *target, *unwind, *fn_span, term.source_info);
             }
             TerminatorKind::TailCall { func, args, fn_span } => {
                 let ret = mir::Place::return_place();
                 // A call into the return place, then a return.
                 let after = self.new_block();
-                self.lower_call_to(func, args, ret, Some(after), *fn_span, term.source_info);
+                let unwind = UnwindAction::Continue;
+                self.lower_call_to(func, args, ret, Some(after), unwind, *fn_span, term.source_info);
                 self.switch_to(after);
                 self.lower_return();
             }
-            TerminatorKind::Assert { cond, expected, msg, target, .. } => {
-                self.lower_assert(cond, *expected, msg, *target, term.source_info);
+            TerminatorKind::Assert { cond, expected, msg, target, unwind } => {
+                self.lower_assert(cond, *expected, msg, *target, *unwind, term.source_info);
             }
             TerminatorKind::FalseEdge { real_target, .. } | TerminatorKind::FalseUnwind { real_target, .. } => {
                 let b = self.block(*real_target);
@@ -165,11 +165,12 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         args: &[Spanned<mir::Operand<'tcx>>],
         destination: mir::Place<'tcx>,
         target: Option<BasicBlock>,
+        unwind: UnwindAction,
         fn_span: Span,
         source_info: SourceInfo,
     ) {
         let target = target.map(|t| self.block(t));
-        self.lower_call_to(func, args, destination, target, fn_span, source_info);
+        self.lower_call_to(func, args, destination, target, unwind, fn_span, source_info);
     }
 
     fn lower_call_to(
@@ -178,10 +179,14 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         args: &[Spanned<mir::Operand<'tcx>>],
         destination: mir::Place<'tcx>,
         target: Option<ryvex_ir::Block>,
+        unwind: UnwindAction,
         fn_span: Span,
         source_info: SourceInfo,
     ) {
         let tcx = self.tcx;
+        // The place of a call, for `#[track_caller]`, is the span of the
+        // function called (`.unwrap()` in `x.unwrap()`).
+        let source_info = SourceInfo { span: fn_span, ..source_info };
         let callee = self.codegen_operand(func);
         let callee_ty = callee.layout.ty;
         let mut virtual_index = None;
@@ -290,7 +295,8 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             ir_args.push(loc);
         }
         let callee = target_fn.expect("a callee");
-        self.emit_call(callee, ir_args, &csig, dest);
+        let landing = self.unwind_block(unwind, fn_abi.can_unwind);
+        self.emit_call(callee, ir_args, &csig, dest, landing);
         self.finish_call(target);
     }
 
@@ -303,9 +309,19 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         }
     }
 
-    /// The call instruction, and the result written to `dest`.
-    pub fn emit_call(&mut self, callee: Callee, args: Vec<Value>, csig: &Signature, dest: PlaceRef<'tcx>) {
+    /// The call instruction, and the result written to `dest`. With a
+    /// landing block, the call may unwind to it: the result is written where
+    /// the call has returned.
+    pub fn emit_call(
+        &mut self,
+        callee: Callee,
+        args: Vec<Value>,
+        csig: &Signature,
+        dest: PlaceRef<'tcx>,
+        landing: Option<ryvex_ir::Block>,
+    ) {
         let ret = csig.ret_type;
+        let args = csig.ordered(args);
         let call = match callee {
             Callee::Symbol(s) => self.push(Inst::Call(s, args, csig.sret), ret),
             Callee::Pointer(p) => self.push(Inst::CallInd(p, args, csig.sret), ret),
@@ -314,10 +330,13 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         for (n, &t) in csig.extra_rets.iter().enumerate() {
             results.push(self.push(Inst::Result(call, n as u32 + 1), Some(t)));
         }
+        self.invoke(landing);
         if let ArgPass::Parts { parts, cast, conv, .. } = &csig.ret {
-            if *conv == Conv::Sext {
-                // The result came extended to the whole register.
-                results[0] = self.int_resize(results[0], parts[0].0, false);
+            if conv.widens() {
+                // The results came extended to the whole register.
+                for (r, &(t, _)) in results.iter_mut().zip(parts) {
+                    *r = self.int_resize(*r, t, false);
+                }
             }
             let size = dest.layout.size.bytes();
             if *cast && size < scratch_size(0, parts) {
@@ -377,7 +396,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let t = self.ty(v);
         match conv {
             Conv::None => v,
+            Conv::Sext | Conv::Zext if passed_type(t, conv) == t => v,
             Conv::Sext => self.int_resize(v, Type::I64, true),
+            Conv::Zext => self.int_resize(v, Type::I64, false),
             Conv::FloatBits => self.bitcast(v, passed_type(t, conv)),
         }
     }
@@ -400,8 +421,14 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     }
 
     /// Calls a function of the language (a panic entry point) with these
-    /// arguments; it does not return.
-    pub fn call_lang_item(&mut self, item: LangItem, args: Vec<OpRef<'tcx>>, location: Option<Value>) {
+    /// arguments; it does not return. `unwind`: what happens if it unwinds.
+    pub fn call_lang_item(
+        &mut self,
+        item: LangItem,
+        args: Vec<OpRef<'tcx>>,
+        location: Option<Value>,
+        unwind: Option<UnwindAction>,
+    ) {
         let tcx = self.tcx;
         let def_id = tcx.require_lang_item(item, DUMMY_SP);
         let instance = Instance::mono(tcx, def_id);
@@ -417,13 +444,14 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let sym = self.cx.symbol(instance);
         let dummy = self.alloca(16, 16);
         let dest = PlaceRef::new(dummy, fn_abi.ret.layout);
-        self.emit_call(Callee::Symbol(sym), ir_args, &csig, dest);
+        let landing = unwind.and_then(|u| self.unwind_block(u, fn_abi.can_unwind));
+        self.emit_call(Callee::Symbol(sym), ir_args, &csig, dest, landing);
         self.trap();
     }
 
     // --- Drops and checks ----------------------------------------------------------
 
-    fn lower_drop(&mut self, place: mir::Place<'tcx>) {
+    fn lower_drop(&mut self, place: mir::Place<'tcx>, unwind: UnwindAction) {
         let tcx = self.tcx;
         let ty = place.ty(self.mir, tcx).ty;
         let drop_fn = Instance::resolve_drop_glue(tcx, ty);
@@ -439,8 +467,10 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let null = self.iconst(Type::Ptr, 0);
                 let some = self.bx().icmp(ryvex_ir::ICond::Ne, f, null);
                 let ptr = p.ptr;
+                let landing = self.unwind_block(unwind, true);
                 self.if_then(some, |fx| {
                     fx.push(Inst::CallInd(f, vec![ptr], false), None);
+                    fx.invoke(landing);
                 });
             }
             _ => {
@@ -455,7 +485,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                     return;
                 }
                 let sym = self.cx.symbol(drop_fn);
+                let landing = self.unwind_block(unwind, fn_abi.can_unwind);
                 self.push(Inst::Call(sym, args, false), None);
+                self.invoke(landing);
             }
         }
     }
@@ -466,6 +498,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         expected: bool,
         msg: &mir::AssertMessage<'tcx>,
         target: BasicBlock,
+        unwind: UnwindAction,
         source_info: SourceInfo,
     ) {
         let ok = self.block(target);
@@ -498,7 +531,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             }
             _ => (msg.panic_function(), vec![]),
         };
-        self.call_lang_item(item, args, Some(location));
+        self.call_lang_item(item, args, Some(location), Some(unwind));
         self.term(Term::Trap);
     }
 }

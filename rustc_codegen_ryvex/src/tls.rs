@@ -15,12 +15,12 @@
 //!   patched after writing: the helper's relocation becomes
 //!   `R_X86_64_GOTTPOFF` and the symbol becomes `STT_TLS`.
 //!
-//! On AArch64 and RISC-V every thread-local static is real ELF TLS: one of
-//! the crate goes to `.tdata`, and the address of any comes from a helper of
-//! the RYVEX backend of the target (`tls_address`), which adds to the thread
-//! pointer an offset the linker knows: the local-exec model, for statics
-//! that end up in the executable itself, as all do in a statically linked
-//! program.
+//! On AArch64, RISC-V, LoongArch and PowerPC every thread-local static is
+//! real ELF TLS: one of the crate goes to `.tdata`, and the address of any
+//! comes from a helper of the RYVEX backend of the target (`tls_address`),
+//! which adds to the thread pointer an offset the linker knows: the
+//! local-exec model, for statics that end up in the executable itself, as
+//! all do in a statically linked program.
 
 use std::collections::HashSet;
 
@@ -89,6 +89,14 @@ impl ModuleCx<'_> {
                 }
                 Arch::Riscv64 => {
                     self.raw_functions.push(ryvex_rv64::helpers::tls_address(&name, symbol));
+                    return name;
+                }
+                Arch::Loongarch64 => {
+                    self.raw_functions.push(ryvex_la64::helpers::tls_address(&name, symbol));
+                    return name;
+                }
+                Arch::Ppc64le => {
+                    self.raw_functions.push(ryvex_ppc64::helpers::tls_address(&name, symbol));
                     return name;
                 }
                 _ => {}

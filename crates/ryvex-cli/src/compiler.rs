@@ -107,7 +107,8 @@ impl Compiler {
                 _ => std::env::var("RUSTFLAGS").unwrap_or_default().split_whitespace().map(str::to_string).collect(),
             };
             flags.push(format!("-Zcodegen-backend={}", backend.display()));
-            // The backend does not unwind: a panic stops the program.
+            // A panic stops the program: the backend unwinds on x86-64,
+            // AArch64 and RISC-V only, and abort is right on every target.
             flags.push("-Cpanic=abort".into());
             cmd.env_remove("RUSTFLAGS");
             cmd.env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"));

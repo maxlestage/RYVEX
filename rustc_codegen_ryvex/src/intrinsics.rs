@@ -7,7 +7,7 @@ use rustc_middle::mir::{self, SourceInfo};
 use rustc_middle::ty::layout::{TyAndLayout, ValidityRequirement};
 use rustc_middle::ty::{self, Instance};
 use rustc_span::Spanned;
-use ryvex_ir::{BinOp, CastOp, ICond, Inst, Type, Value};
+use ryvex_ir::{BinOp, CastOp, ICond, Type, Value};
 
 use crate::abi::{Repr, repr};
 use crate::function::FnCx;
@@ -53,7 +53,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
             if !valid {
                 let msg = format!("attempted to instantiate invalid value of type `{ty}`");
                 let s = self.str_constant(&msg);
-                self.call_lang_item(LangItem::PanicNounwind, vec![s], None);
+                self.call_lang_item(LangItem::PanicNounwind, vec![s], None, None);
             }
             return true;
         }
@@ -282,15 +282,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let r = self.call(&callee, vals, Some(t));
                 result(self, r);
             }
-            "catch_unwind" => {
-                // catch_unwind(try_fn, data, catch_fn): nothing unwinds in
-                // RYVEX code, so the try function runs and 0 is returned.
-                let f = self.imm(ops[0]);
-                let data = self.imm(ops[1]);
-                self.push(Inst::CallInd(f, vec![data], false), None);
-                let z = self.iconst(Type::I32, 0);
-                result(self, z);
-            }
+            "catch_unwind" => self.codegen_catch_unwind(&ops, dest),
             n if n.starts_with("atomic_") => self.codegen_atomic(n, gargs, &ops, dest),
             n if n.starts_with("simd_") && self.codegen_simd(n, &ops, dest) => {}
             _ => {
@@ -308,14 +300,20 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     pub fn codegen_llvm_intrinsic(
         &mut self,
         instance: Instance<'tcx>,
-        _args: &[Spanned<mir::Operand<'tcx>>],
-        _dest: PlaceRef<'tcx>,
+        args: &[Spanned<mir::Operand<'tcx>>],
+        dest: PlaceRef<'tcx>,
     ) {
         let name = self.tcx.codegen_fn_attrs(instance.def_id()).symbol_name.map(|s| s.to_string());
         match name.as_deref() {
             // Hints of a loop that waits: nothing to do.
-            Some("llvm.x86.sse2.pause" | "llvm.aarch64.isb") => {}
-            Some("llvm.aarch64.dmb" | "llvm.aarch64.dsb") => self.atomic_fence(),
+            Some("llvm.x86.sse2.pause" | "llvm.aarch64.isb" | "llvm.loongarch.ibar") => {}
+            Some("llvm.aarch64.dmb" | "llvm.aarch64.dsb" | "llvm.loongarch.dbar") => self.atomic_fence(),
+            // What the hash tables of the standard library of LoongArch
+            // take from LSX beyond the `simd_*` intrinsics.
+            Some(n @ ("llvm.loongarch.lsx.vmskltz.b" | "llvm.loongarch.lsx.vmskgez.b")) => {
+                let a = self.codegen_operand(&args[0].node);
+                self.sign_mask(a, n.ends_with("gez.b"), dest);
+            }
             other => {
                 let what = format!("the LLVM intrinsic {}", other.unwrap_or("?"));
                 self.unsupported(&what);

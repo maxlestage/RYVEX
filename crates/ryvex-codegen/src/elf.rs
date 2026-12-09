@@ -300,6 +300,12 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_RISCV_TPREL_HI20, R_RISCV_TPREL_LO12_I.
         (Arch::Riscv64, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv64, RelocKind::RvTprelLo12I) => 30,
+        // R_LARCH_TLS_LE_HI20, R_LARCH_TLS_LE_LO12.
+        (Arch::Loongarch64, RelocKind::LaTlsLeHi20) => 83,
+        (Arch::Loongarch64, RelocKind::LaTlsLeLo12) => 84,
+        // R_PPC64_TPREL16_HA, R_PPC64_TPREL16_LO.
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcTprel16Ha) => 72,
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcTprel16Lo) => 70,
         // R_MIPS_64, R_MIPS_PC32, R_MIPS_26, R_MIPS_HIGHEST, R_MIPS_HIGHER,
         // R_MIPS_HI16, R_MIPS_LO16.
         (Arch::Mips64el | Arch::Mips64, RelocKind::Abs64) => 18,
@@ -369,7 +375,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
 /// its own copy of them, and their symbols are thread-local, as are the
 /// symbols of that set the object only refers to. Their addresses are
 /// reached through the thread pointer, with the relocations of the
-/// local-exec model (`A64TlsLe*`, `RvTprel*`).
+/// local-exec model (`A64TlsLe*`, `RvTprel*`, `LaTlsLe*`, `PpcTprel16*`).
 pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Result<Vec<u8>> {
     let arch = obj.arch;
     let enc = Enc::of(arch);
@@ -579,6 +585,10 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             // names them, and the address they are relative to moves with it.
             let low_half = arch == Arch::Ppc64 && matches!(r.kind, RelocKind::PpcRel16Ha | RelocKind::PpcRel16Lo);
             let (at, addend) = if low_half { (at + 2, r.addend + 2) } else { (at, r.addend) };
+            // The same two bytes for an offset from the thread pointer,
+            // which does not depend on where they are.
+            let tprel = arch == Arch::Ppc64 && matches!(r.kind, RelocKind::PpcTprel16Ha | RelocKind::PpcTprel16Lo);
+            let at = if tprel { at + 2 } else { at };
             // No R_RISCV_RELAX: the branches inside a function are resolved
             // without relocations, so the linker must not move code.
             rela(&mut rela_text, at, r.kind, &r.symbol, addend)?;
@@ -702,7 +712,14 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         }
         // Thread-local variables need the thread pointer a C library sets
         // up: the linker here builds no block for them.
-        RelocKind::A64TlsLeHi12 | RelocKind::A64TlsLeLo12 | RelocKind::RvTprelHi20 | RelocKind::RvTprelLo12I => {
+        RelocKind::A64TlsLeHi12
+        | RelocKind::A64TlsLeLo12
+        | RelocKind::RvTprelHi20
+        | RelocKind::RvTprelLo12I
+        | RelocKind::LaTlsLeHi20
+        | RelocKind::LaTlsLeLo12
+        | RelocKind::PpcTprel16Ha
+        | RelocKind::PpcTprel16Lo => {
             return Err(Error(format!("relocation {kind:?} is only written to objects for a system linker")));
         }
         RelocKind::RvCall => {

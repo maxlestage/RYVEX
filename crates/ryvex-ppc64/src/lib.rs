@@ -17,6 +17,7 @@
 //! so to the linker (`R_PPC64_REL24_NOTOC`), which gives a callee that wants
 //! a TOC pointer what it needs to compute its own.
 
+pub mod helpers;
 pub mod inst;
 pub mod lower;
 

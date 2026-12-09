@@ -20,4 +20,6 @@ ryvex-opt = { path = "../crates/ryvex-opt" }
 ryvex-x64 = { path = "../crates/ryvex-x64" }
 ryvex-a64 = { path = "../crates/ryvex-a64" }
 ryvex-rv64 = { path = "../crates/ryvex-rv64" }
+ryvex-la64 = { path = "../crates/ryvex-la64" }
+ryvex-ppc64 = { path = "../crates/ryvex-ppc64" }
 

@@ -1,0 +1,331 @@
+//! Small functions written directly in machine code, for what the IR has no
+//! instruction for: atomic operations on memory, and the address of a
+//! thread-local variable. A frontend adds the ones it calls to the object of
+//! its module; they follow LP64D and only write registers a call may
+//! overwrite.
+//!
+//! The atomic operations are loops of `ll` / `sc` on 4 and 8 bytes; on 1 and
+//! 2 bytes, which these instructions do not know, the loop works on the
+//! aligned 4-byte word that holds them and leaves its other bytes as they
+//! are. Loads and stores are plain ones between two barriers (`dbar 0`). All
+//! have the ordering of sequential consistency, whatever ordering the
+//! program asked for. Operands and results are 64-bit integers; an operation
+//! on 1, 2 or 4 bytes reads the low bytes of its operands and clears the
+//! bits above its result.
+
+use crate::inst::{A0, A1, A2, LoadOp, RA, StoreOp, T0, ZERO, enc_2r, enc_3r, enc_i12, enc_i20, with_offset};
+use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind};
+use ryvex_ir::Linkage;
+
+/// An atomic operation; the address is the first argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Atomic {
+    /// `(addr) -> value`.
+    Load,
+    /// `(addr, value)`.
+    Store,
+    /// `(addr, value) -> old`: writes `value`.
+    Swap,
+    /// `(addr, value) -> old`: adds `value`.
+    Add,
+    /// `(addr, expected, new) -> (old, written)`: writes `new` if the memory
+    /// holds `expected`; the second result (an `i8`) is 1 if it did.
+    CompareSwap,
+    /// `()`: a full memory barrier.
+    Fence,
+}
+
+impl Atomic {
+    pub const ALL: [Atomic; 6] =
+        [Atomic::Load, Atomic::Store, Atomic::Swap, Atomic::Add, Atomic::CompareSwap, Atomic::Fence];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Atomic::Load => "load",
+            Atomic::Store => "store",
+            Atomic::Swap => "swap",
+            Atomic::Add => "add",
+            Atomic::CompareSwap => "cas",
+            Atomic::Fence => "fence",
+        }
+    }
+}
+
+/// The name of the helper of an operation on `size` bytes.
+pub fn atomic_name(op: Atomic, size: u32) -> String {
+    match op {
+        Atomic::Fence => "__ryvex_atomic_fence".into(),
+        _ => format!("__ryvex_atomic_{}_{size}", op.name()),
+    }
+}
+
+/// The thread pointer.
+pub const TP: u8 = 2;
+const T1: u8 = T0 + 1;
+const T2: u8 = T0 + 2;
+const T3: u8 = T0 + 3;
+const T4: u8 = T0 + 4;
+const T5: u8 = T0 + 5;
+
+const ADD_W: u32 = 0x0010_0000;
+const ADD_D: u32 = 0x0010_8000;
+const NOR: u32 = 0x0014_0000;
+const AND: u32 = 0x0014_8000;
+const OR: u32 = 0x0015_0000;
+const SLL_W: u32 = 0x0017_0000;
+const SRL_W: u32 = 0x0017_8000;
+const SLLI_W: u32 = 0x0040_8000;
+const SLLI_D: u32 = 0x0041_0000;
+const BSTRINS_D: u32 = 0x0080_0000;
+const BSTRPICK_D: u32 = 0x00c0_0000;
+const ANDI: u32 = 0x0340_0000;
+const ORI: u32 = 0x0380_0000;
+const LU12I_W: u32 = 0x1400_0000;
+const LL_W: u32 = 0x2000_0000;
+const SC_W: u32 = 0x2100_0000;
+/// `dbar 0`: a full barrier.
+const DBAR: u32 = 0x3872_0000;
+const BEQZ: u32 = 0x4000_0000;
+const B: u32 = 0x5000_0000;
+const BNE: u32 = 0x5c00_0000;
+/// `jirl $zero, $ra, 0`.
+const RET: u32 = 0x4c00_0000 | (RA as u32) << 5;
+
+/// `ll.w` / `ll.d rd, rj, 0`: the load of an exclusive pair; `ll.w` extends
+/// the sign of what it reads.
+fn ll(size: u32, rd: u8, rj: u8) -> u32 {
+    enc_2r(if size == 8 { LL_W | 0x0200_0000 } else { LL_W }, rd, rj)
+}
+
+/// `sc.w` / `sc.d rd, rj, 0`: stores `rd`, which is then 1 if the store was
+/// done and 0 if not.
+fn sc(size: u32, rd: u8, rj: u8) -> u32 {
+    enc_2r(if size == 8 { SC_W | 0x0200_0000 } else { SC_W }, rd, rj)
+}
+
+/// `move rd, rj`.
+fn mv(rd: u8, rj: u8) -> u32 {
+    enc_3r(OR, rd, rj, ZERO)
+}
+
+/// `beqz rj`, to `words` instructions from here.
+fn beqz(rj: u8, words: i32) -> u32 {
+    with_offset(BEQZ | (rj as u32) << 5, 4 * words)
+}
+
+/// `bne rj, rd`, to `words` instructions from here.
+fn bne(rj: u8, rd: u8, words: i32) -> u32 {
+    with_offset(enc_2r(BNE, rd, rj), 4 * words)
+}
+
+/// `b`, to `words` instructions from here.
+fn b(words: i32) -> u32 {
+    with_offset(B, 4 * words)
+}
+
+/// `rd` = the low `size` bytes of `rj`, the bits above them cleared; a move
+/// for 8 bytes.
+fn low_bytes(size: u32, rd: u8, rj: u8) -> u32 {
+    if size == 8 { mv(rd, rj) } else { enc_2r(BSTRPICK_D | (8 * size - 1) << 16, rd, rj) }
+}
+
+fn function(name: String, words: &[u32], relocs: Vec<CodeReloc>) -> CompiledFunction {
+    CompiledFunction {
+        name,
+        linkage: Linkage::Local,
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        relocs,
+        align: 4,
+    }
+}
+
+/// An operation on 1 or 2 bytes, in the aligned word that holds them.
+fn narrow(op: Atomic, size: u32) -> Vec<u32> {
+    // a0: the address, then that of the word; t0: the place of the value in
+    // the word, in bits; t1: the bits of the value in the word, t4 the
+    // others; a1, a2: the operands, moved to their place in the word.
+    let mut w = vec![
+        enc_i12(ANDI, T0, A0, 3),
+        enc_2r(BSTRINS_D | 1 << 16, A0, ZERO), // bstrins.d a0, zero, 1, 0
+        enc_i12(SLLI_D, T0, T0, 3),
+    ];
+    if size == 1 {
+        w.push(enc_i12(ORI, T1, ZERO, 255));
+    } else {
+        w.push(enc_i20(LU12I_W, T1, 15));
+        w.push(enc_i12(ORI, T1, T1, 4095));
+    }
+    w.extend([
+        enc_3r(SLL_W, T1, T1, T0),
+        enc_3r(NOR, T4, T1, ZERO),
+        enc_3r(SLL_W, A1, A1, T0),
+        enc_3r(AND, A1, A1, T1),
+    ]);
+    match op {
+        Atomic::Swap => w.extend([
+            ll(4, T2, A0),
+            enc_3r(AND, T3, T2, T4),
+            enc_3r(OR, T3, T3, A1),
+            sc(4, T3, A0),
+            beqz(T3, -4),
+            enc_3r(AND, T2, T2, T1),
+            enc_3r(SRL_W, A0, T2, T0),
+            RET,
+        ]),
+        Atomic::Add => w.extend([
+            ll(4, T2, A0),
+            enc_3r(ADD_W, T3, T2, A1),
+            enc_3r(AND, T3, T3, T1),
+            enc_3r(AND, T5, T2, T4),
+            enc_3r(OR, T3, T3, T5),
+            sc(4, T3, A0),
+            beqz(T3, -6),
+            enc_3r(AND, T2, T2, T1),
+            enc_3r(SRL_W, A0, T2, T0),
+            RET,
+        ]),
+        _ => w.extend([
+            enc_3r(SLL_W, A2, A2, T0),
+            enc_3r(AND, A2, A2, T1),
+            ll(4, T2, A0),
+            enc_3r(AND, T3, T2, T1),
+            bne(T3, A1, 7), // to the failure
+            enc_3r(AND, T5, T2, T4),
+            enc_3r(OR, T5, T5, A2),
+            sc(4, T5, A0),
+            beqz(T5, -6),
+            enc_i12(ORI, A1, ZERO, 1),
+            b(3),
+            DBAR,
+            enc_i12(ORI, A1, ZERO, 0),
+            enc_3r(SRL_W, A0, T3, T0),
+            RET,
+        ]),
+    }
+    w
+}
+
+/// The helper of an atomic operation on `size` bytes (1, 2, 4 or 8), named
+/// by [`atomic_name`].
+pub fn atomic(op: Atomic, size: u32) -> CompiledFunction {
+    assert!(matches!(size, 1 | 2 | 4 | 8) || op == Atomic::Fence, "an atomic operation on {size} bytes");
+    let words = match op {
+        // ld.bu, ld.hu, ld.wu, ld.d between two barriers.
+        Atomic::Load => {
+            let load = match size {
+                1 => LoadOp::Bu,
+                2 => LoadOp::Hu,
+                4 => LoadOp::Wu,
+                _ => LoadOp::D,
+            };
+            vec![DBAR, enc_i12(load as u32, A0, A0, 0), DBAR, RET]
+        }
+        // st.b, st.h, st.w, st.d between two barriers.
+        Atomic::Store => {
+            let store = match size {
+                1 => StoreOp::B,
+                2 => StoreOp::H,
+                4 => StoreOp::W,
+                _ => StoreOp::D,
+            };
+            vec![DBAR, enc_i12(store as u32, A1, A0, 0), DBAR, RET]
+        }
+        Atomic::Fence => vec![DBAR, RET],
+        Atomic::Swap | Atomic::Add | Atomic::CompareSwap if size < 4 => narrow(op, size),
+        Atomic::Swap => {
+            vec![ll(size, T0, A0), mv(T1, A1), sc(size, T1, A0), beqz(T1, -3), low_bytes(size, A0, T0), RET]
+        }
+        Atomic::Add => vec![
+            ll(size, T0, A0),
+            enc_3r(ADD_D, T1, T0, A1),
+            sc(size, T1, A0),
+            beqz(T1, -3),
+            low_bytes(size, A0, T0),
+            RET,
+        ],
+        Atomic::CompareSwap => {
+            let mut w = vec![];
+            if size == 4 {
+                // `ll.w` extends the sign of what it reads.
+                w.push(enc_i12(SLLI_W, A1, A1, 0));
+            }
+            w.extend([
+                ll(size, T0, A0),
+                bne(T0, A1, 6), // to the failure
+                mv(T1, A2),
+                sc(size, T1, A0),
+                beqz(T1, -4),
+                enc_i12(ORI, A1, ZERO, 1),
+                b(3),
+                DBAR,
+                enc_i12(ORI, A1, ZERO, 0),
+                low_bytes(size, A0, T0),
+                RET,
+            ]);
+            w
+        }
+    };
+    function(atomic_name(op, size), &words, vec![])
+}
+
+/// A function `name() -> ptr` that gives the address, in the running thread,
+/// of the thread-local variable `symbol` of the executable being linked (the
+/// local-exec model): the thread pointer plus an offset the linker knows.
+pub fn tls_address(name: &str, symbol: &str) -> CompiledFunction {
+    let reloc = |offset, kind| CodeReloc { offset, kind, symbol: symbol.into(), addend: 0 };
+    let words = [
+        enc_i20(LU12I_W, A0, 0), // lu12i.w a0, %le_hi20(symbol)
+        enc_i12(ORI, A0, A0, 0), // ori a0, a0, %le_lo12(symbol)
+        enc_3r(ADD_D, A0, A0, TP),
+        RET,
+    ];
+    function(name.into(), &words, vec![reloc(0, RelocKind::LaTlsLeHi20), reloc(4, RelocKind::LaTlsLeLo12)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(f: &CompiledFunction) -> Vec<u32> {
+        f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    /// The words an assembler gives for the same instructions.
+    #[test]
+    fn encodings() {
+        // ll.w t0, a0, 0; sc.w t1, a0, 0; the same on doublewords
+        assert_eq!([ll(4, T0, A0), sc(4, T1, A0)], [0x2000008c, 0x2100008d]);
+        assert_eq!([ll(8, T0, A0), sc(8, T1, A0)], [0x2200008c, 0x2300008d]);
+        // dbar 0; ret
+        assert_eq!([DBAR, RET], [0x38720000, 0x4c000020]);
+        // move t1, a1; beqz t1, -12; bne t0, a1, 24; b 12
+        assert_eq!([mv(T1, A1), beqz(T1, -3), bne(T0, A1, 6), b(3)], [0x001500ad, 0x43fff5bf, 0x5c001985, 0x50000c00]);
+        // bstrpick.d a0, t0, 31, 0; bstrins.d a0, zero, 1, 0; slli.w a1, a1, 0
+        assert_eq!(low_bytes(4, A0, T0), 0x00df0184);
+        assert_eq!(enc_2r(BSTRINS_D | 1 << 16, A0, ZERO), 0x00810004);
+        assert_eq!(enc_i12(SLLI_W, A1, A1, 0), 0x004080a5);
+        // dbar 0; ld.bu a0, a0, 0; dbar 0; ret
+        assert_eq!(words(&atomic(Atomic::Load, 1)), [0x38720000, 0x2a000084, 0x38720000, 0x4c000020]);
+        // dbar 0; st.d a1, a0, 0; dbar 0; ret
+        assert_eq!(words(&atomic(Atomic::Store, 8)), [0x38720000, 0x29c00085, 0x38720000, 0x4c000020]);
+        // ll.d t0, a0, 0; add.d t1, t0, a1; sc.d t1, a0, 0; beqz t1, -12; move a0, t0; ret
+        assert_eq!(
+            words(&atomic(Atomic::Add, 8)),
+            [0x2200008c, 0x0010958d, 0x2300008d, 0x43fff5bf, 0x00150184, 0x4c000020]
+        );
+        // andi t0, a0, 3; bstrins.d a0, zero, 1, 0; slli.d t0, t0, 3; lu12i.w t1, 15; ori t1, t1, 4095
+        assert_eq!(words(&atomic(Atomic::Swap, 2))[..5], [0x03400c8c, 0x00810004, 0x00410d8c, 0x140001ed, 0x03bffdad]);
+        // sll.w t1, t1, t0; nor t4, t1, zero
+        assert_eq!(words(&atomic(Atomic::Swap, 1))[4..6], [0x001731ad, 0x001401b0]);
+    }
+
+    #[test]
+    fn thread_local_address() {
+        let f = tls_address("__ryvex_tls_addr.x", "x");
+        // lu12i.w a0, 0; ori a0, a0, 0; add.d a0, a0, tp; ret
+        assert_eq!(words(&f), [0x14000004, 0x03800084, 0x00108884, 0x4c000020]);
+        let kinds: Vec<(u32, RelocKind)> = f.relocs.iter().map(|r| (r.offset, r.kind)).collect();
+        assert_eq!(kinds, [(0, RelocKind::LaTlsLeHi20), (4, RelocKind::LaTlsLeLo12)]);
+        assert!(f.relocs.iter().all(|r| r.symbol == "x"));
+    }
+}

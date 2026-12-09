@@ -1,6 +1,7 @@
 //! Types and calling convention: how Rust values map to RYVEX values, and how
 //! rustc's `FnAbi` (the System V convention on x86-64, AAPCS64 on AArch64,
-//! LP64D on RISC-V) maps to the parameters and results of RYVEX functions.
+//! LP64D on RISC-V and LoongArch, ELFv2 on PowerPC) maps to the parameters
+//! and results of RYVEX functions.
 //!
 //! rustc says how each argument is passed: a scalar, two, a structure cast
 //! to registers of given classes, a pointer to a copy. A RYVEX function
@@ -13,7 +14,7 @@ use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{Ty, TyCtxt};
 use rustc_target::callconv::{ArgAbi, CastTarget, FnAbi, IndirectMode, PassMode};
 use ryvex_codegen::Arch;
-use ryvex_ir::Type;
+use ryvex_ir::{Type, Value};
 
 use crate::context::target_arch;
 
@@ -77,12 +78,29 @@ pub fn repr(layout: TyAndLayout<'_>) -> Repr {
 pub enum Conv {
     /// As they are.
     None,
-    /// An `i8` or an `i16` extended with its sign to an `i64`: RISC-V wants
-    /// the whole register to hold the value.
+    /// An integer narrower than a register extended with its sign to an
+    /// `i64`: RISC-V and LoongArch want the whole register to hold an `i8`
+    /// or an `i16`, PowerPC any integer.
     Sext,
+    /// The same with zeros, on PowerPC: unsigned integers, and those the
+    /// convention says nothing of. The callee reads the low bits only, as
+    /// the code LLVM compiles may leave anything above them.
+    Zext,
     /// Floats as the integers of their bits: the variable arguments of a
-    /// RISC-V call go in the integer registers.
+    /// RISC-V, LoongArch or PowerPC call go in the integer registers.
     FloatBits,
+}
+
+impl Conv {
+    /// Whether narrow integers travel as an `i64`.
+    pub fn widens(self) -> bool {
+        matches!(self, Conv::Sext | Conv::Zext)
+    }
+}
+
+/// An integer type narrower than a register.
+fn is_narrow(t: Type) -> bool {
+    matches!(t, Type::I8 | Type::I16 | Type::I32)
 }
 
 /// How one argument (or the result) crosses a call.
@@ -107,7 +125,8 @@ pub enum ArgPass {
 pub fn passed_type(t: Type, conv: Conv) -> Type {
     match conv {
         Conv::None => t,
-        Conv::Sext => Type::I64,
+        Conv::Sext | Conv::Zext if is_narrow(t) => Type::I64,
+        Conv::Sext | Conv::Zext => t,
         Conv::FloatBits => match t {
             Type::F32 => Type::I32,
             Type::F64 => Type::I64,
@@ -231,9 +250,12 @@ pub fn arg_pass<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, dl: &impl HasDataLayout) -> 
     }
 }
 
-/// The argument registers of AArch64 or RISC-V a signature has used so far,
-/// counted as the RYVEX backend of the target gives them: each value takes
-/// the next register of its class, then 8 bytes of the stack.
+/// The argument registers of AArch64, RISC-V, LoongArch or PowerPC a
+/// signature has used so far, counted as the RYVEX backend of the target
+/// gives them: each value takes the next register of its class, then 8 bytes
+/// of the stack (on PowerPC, each value has a doubleword of the parameter
+/// area, and the integer register of that doubleword or the next float
+/// register).
 ///
 /// The conventions of these targets ask for more in a few cases, where a
 /// value must not start in the next free register or be cut between the
@@ -244,24 +266,51 @@ pub fn arg_pass<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, dl: &impl HasDataLayout) -> 
 ///   16 bytes on the stack; a structure in registers (two integers, or up
 ///   to four floats of a homogeneous aggregate) is whole in registers or
 ///   whole on the stack, and no later argument uses the registers it left;
-/// - RISC-V: a 128-bit integer whole on the stack is at 16 bytes there, and
-///   among variable arguments it starts in a register of even number.
+/// - RISC-V and LoongArch (the same convention): a 128-bit integer whole on
+///   the stack is at 16 bytes there, and among variable arguments it starts
+///   in a register of even number;
+/// - PowerPC: a structure aligned to 16 bytes starts at a doubleword of even
+///   number. A structure of several `f32` takes 4 bytes for each in the
+///   parameter area where RYVEX counts a doubleword: the parameters of such
+///   a signature change places (`Signature::order`), so that each one the
+///   convention finds by its doubleword has the right one, and the floats
+///   keep their order.
 struct Registers {
     arch: Arch,
+    /// On PowerPC, the doublewords of the parameter area the convention
+    /// has used.
     ints: u32,
     floats: u32,
     /// 8-byte words of the stack.
     stack: u32,
+    /// PowerPC: a structure of several `f32` was passed.
+    packed_floats: bool,
+    /// PowerPC: for each parameter so far, its doubleword of the parameter
+    /// area, or none for a float in a float register.
+    slots: Vec<Option<u32>>,
 }
+
+/// The float argument registers of PowerPC, f1 to f13.
+const PPC_FLOAT_ARGS: u32 = 13;
 
 impl Registers {
     fn take(&mut self, t: Type) {
-        let riscv = self.arch == Arch::Riscv64;
+        if self.arch == Arch::Ppc64le {
+            if t.is_float() && self.floats < PPC_FLOAT_ARGS {
+                self.floats += 1;
+                self.slots.push(None);
+            } else {
+                self.slots.push(Some(self.ints));
+            }
+            self.ints += 1;
+            return;
+        }
+        let riscv = matches!(self.arch, Arch::Riscv64 | Arch::Loongarch64);
         if t.is_float() && self.floats < 8 {
             self.floats += 1;
         } else if (!t.is_float() || riscv) && self.ints < 8 {
-            // RISC-V passes the floats its float registers cannot take in
-            // the integer registers left.
+            // RISC-V and LoongArch pass the floats their float registers
+            // cannot take in the integer registers left.
             self.ints += 1;
         } else {
             self.stack += 1;
@@ -284,6 +333,9 @@ impl Registers {
         };
         let n = parts.len() as u32;
         let float = parts[0].0.is_float();
+        // PowerPC: the doublewords counted for the floats of a structure
+        // that the convention does not use.
+        let mut packed = 0;
         match self.arch {
             Arch::Aarch64 => {
                 if wide && self.ints < 8 && self.ints % 2 == 1 {
@@ -312,7 +364,33 @@ impl Registers {
                     self.pad(Type::I64, pad);
                 }
             }
-            Arch::Riscv64 => {
+            Arch::Ppc64le => {
+                if variadic && float {
+                    // `va_arg` reads the doubleword, not the float register.
+                    *conv = Conv::FloatBits;
+                }
+                if wide && *cast && self.ints % 2 == 1 {
+                    self.pad(Type::I64, pad);
+                }
+                let in_float_registers = float && !variadic && self.floats + n <= PPC_FLOAT_ARGS;
+                if *cast && n > 1 && parts[0].0 == Type::F32 {
+                    if !in_float_registers {
+                        let what = "passing a structure of several `f32` on the stack";
+                        *pass = ArgPass::Unsupported(what.into());
+                        return;
+                    }
+                    // Two of its floats to a doubleword.
+                    self.packed_floats = true;
+                    packed = n / 2;
+                } else if self.packed_floats && float && !variadic && !in_float_registers {
+                    // It may be in an integer register, which only an
+                    // integer reaches.
+                    let what = "passing a float out of the float registers after a structure of several `f32`";
+                    *pass = ArgPass::Unsupported(what.into());
+                    return;
+                }
+            }
+            Arch::Riscv64 | Arch::Loongarch64 => {
                 if variadic {
                     if float {
                         *conv = Conv::FloatBits;
@@ -330,6 +408,26 @@ impl Registers {
         for &(t, _) in parts.iter() {
             self.take(passed_type(t, *conv));
         }
+        self.ints -= packed;
+    }
+
+    /// PowerPC, after a structure of several `f32`: the order of the
+    /// parameters that gives each one with a doubleword that doubleword as
+    /// the RYVEX backend counts them, one a parameter. The floats of the
+    /// float registers fill the places between, in their order, and those
+    /// left come last: their place does not matter. None if no order does.
+    fn order(&self) -> Option<Vec<usize>> {
+        let mut floats = (0..self.slots.len()).filter(|&i| self.slots[i].is_none());
+        let mut order = vec![];
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(doubleword) = *slot else { continue };
+            while (order.len() as u32) < doubleword {
+                order.push(floats.next()?);
+            }
+            order.push(i);
+        }
+        order.extend(floats);
+        Some(order)
     }
 }
 
@@ -345,12 +443,29 @@ fn is_wide<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>) -> bool {
     }
 }
 
-/// RISC-V: whether an `i8` or `i16` travels with its sign extended to the
-/// whole register, as the callee is told it does.
+/// RISC-V and LoongArch: whether an `i8` or `i16` travels with its sign
+/// extended to the whole register, as the callee is told it does.
 fn sign_extended<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, pass: &ArgPass) -> bool {
     let PassMode::Direct(attrs) = &arg.mode else { return false };
     let narrow = matches!(pass, ArgPass::Parts { parts, .. } if matches!(parts[..], [(Type::I8 | Type::I16, 0)]));
     narrow && attrs.arg_ext.is_some_and(|e| e.is_signed)
+}
+
+/// How the integers of an argument or result narrower than a register
+/// travel on an architecture, if not as they are.
+fn widening<'tcx>(arch: Arch, arg: &ArgAbi<'tcx, Ty<'tcx>>, pass: &ArgPass) -> Option<Conv> {
+    match arch {
+        Arch::Riscv64 | Arch::Loongarch64 => sign_extended(arg, pass).then_some(Conv::Sext),
+        Arch::Ppc64le => {
+            let ArgPass::Parts { parts, .. } = pass else { return None };
+            if !parts.iter().any(|p| is_narrow(p.0)) {
+                return None;
+            }
+            let signed = matches!(&arg.mode, PassMode::Direct(attrs) if attrs.arg_ext.is_some_and(|e| e.is_signed));
+            Some(if signed { Conv::Sext } else { Conv::Zext })
+        }
+        _ => None,
+    }
 }
 
 /// The RYVEX signature of a function with this ABI.
@@ -363,6 +478,10 @@ pub struct Signature {
     /// The result is written through a pointer, the first parameter, which
     /// has a register of its own on AArch64 (the `sret` flag of the IR).
     pub sret: bool,
+    /// If not empty, the parameters are not in the order of the arguments:
+    /// parameter `k` is number `order[k]` of that order. Only on PowerPC,
+    /// for a structure of several `f32` (see `Registers`).
+    pub order: Vec<usize>,
 }
 
 impl Signature {
@@ -371,23 +490,32 @@ impl Signature {
         let mut ret = arg_pass(&fn_abi.ret, &tcx);
         let mut args: Vec<ArgPass> = fn_abi.args.iter().map(|a| arg_pass(a, &tcx)).collect();
         let indirect = matches!(ret, ArgPass::Indirect);
+        let mut order = vec![];
         // x86-64 is left as it always was: every value in the next register.
         if arch != Arch::X86_64 {
-            if arch == Arch::Riscv64 && sign_extended(&fn_abi.ret, &ret) {
+            if let Some(wider) = widening(arch, &fn_abi.ret, &ret) {
                 let ArgPass::Parts { conv, .. } = &mut ret else { unreachable!() };
-                *conv = Conv::Sext;
+                *conv = wider;
             }
-            let mut regs = Registers { arch, ints: 0, floats: 0, stack: 0 };
+            let mut regs = Registers { arch, ints: 0, floats: 0, stack: 0, packed_floats: false, slots: vec![] };
             if indirect && arch != Arch::Aarch64 {
                 regs.take(Type::Ptr);
             }
             for (i, (pass, abi)) in args.iter_mut().zip(&fn_abi.args).enumerate() {
-                if arch == Arch::Riscv64 && sign_extended(abi, pass) {
+                if let Some(wider) = widening(arch, abi, pass) {
                     let ArgPass::Parts { conv, .. } = pass else { unreachable!() };
-                    *conv = Conv::Sext;
+                    *conv = wider;
                 }
                 let variadic = fn_abi.c_variadic && i >= fn_abi.fixed_count as usize;
                 regs.place(pass, is_wide(abi), variadic);
+            }
+            let supported = !args.iter().any(|a| matches!(a, ArgPass::Unsupported(_)));
+            if regs.packed_floats && supported {
+                match regs.order() {
+                    Some(o) if o.iter().enumerate().all(|(k, &i)| k == i) => {}
+                    Some(o) => order = o,
+                    None => args[0] = ArgPass::Unsupported("these arguments after a structure of several `f32`".into()),
+                }
             }
         }
         let mut params = vec![];
@@ -397,6 +525,9 @@ impl Signature {
         for a in &args {
             params.extend(a.types());
         }
+        if !order.is_empty() {
+            params = order.iter().map(|&i| params[i]).collect();
+        }
         let (ret_type, extra_rets) = match &ret {
             ArgPass::Parts { .. } => {
                 let types = ret.types();
@@ -404,7 +535,25 @@ impl Signature {
             }
             _ => (None, vec![]),
         };
-        Signature { ret, args, params, ret_type, extra_rets, sret: indirect && arch != Arch::X86_64 }
+        Signature { ret, args, params, ret_type, extra_rets, sret: indirect && arch != Arch::X86_64, order }
+    }
+
+    /// The values of a call, given in the order of the arguments, in the
+    /// order of the parameters.
+    pub fn ordered(&self, values: Vec<Value>) -> Vec<Value> {
+        if self.order.is_empty() {
+            return values;
+        }
+        self.order.iter().map(|&i| values[i]).collect()
+    }
+
+    /// The parameters of a function in the order of the arguments.
+    pub fn arguments(&self, params: Vec<Value>) -> Vec<Value> {
+        let mut values = params.clone();
+        for (&i, p) in self.order.iter().zip(params) {
+            values[i] = p;
+        }
+        values
     }
 
     /// The first unsupported mode of the signature, if any.

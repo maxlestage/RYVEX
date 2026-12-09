@@ -170,7 +170,9 @@ fn write_module(
     let backend: &dyn Backend = match arch {
         Arch::X86_64 => &ryvex_x64::X64,
         Arch::Aarch64 => &ryvex_a64::A64,
-        _ => &ryvex_rv64::Rv64,
+        Arch::Riscv64 => &ryvex_rv64::Rv64,
+        Arch::Loongarch64 => &ryvex_la64::La64,
+        _ => &ryvex_ppc64::Ppc64,
     };
     let mut obj: Object = match backend.compile(module) {
         Ok(o) => o,

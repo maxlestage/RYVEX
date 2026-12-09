@@ -13,7 +13,7 @@ use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TyCtxt};
 use rustc_target::callconv::FnAbi;
 use ryvex_ir::{BinOp, Block, Builder, CastOp, Function, Inst, Linkage, Term, Type, Value};
 
-use crate::abi::{ArgPass, Conv, Signature, scratch_size};
+use crate::abi::{ArgPass, Signature, scratch_size};
 use crate::context::ModuleCx;
 use crate::place::PlaceRef;
 
@@ -35,6 +35,15 @@ pub struct FnCx<'a, 'tcx> {
     pub locals: IndexVec<Local, PlaceRef<'tcx>>,
     /// The `&'static Location` passed to a `#[track_caller]` function.
     pub caller_location: Option<Value>,
+    /// Whether panics unwind (`-C panic=unwind`): see [`crate::unwind`].
+    pub unwinds: bool,
+    /// The frame slot of the exception being unwound, once cleanup code
+    /// needs it.
+    pub exception: Option<Value>,
+    /// The landing block in front of each MIR cleanup block calls unwind to.
+    pub landings: IndexVec<BasicBlock, Option<Block>>,
+    /// The landing blocks that stop the program, one per reason.
+    pub terminates: [Option<Block>; 2],
 }
 
 /// Lowers the MIR of an instance into a RYVEX function named `name`.
@@ -58,6 +67,7 @@ pub fn lower_instance<'tcx>(
     func.extra_rets = sig.extra_rets.clone();
     func.sret = sig.sret;
     func.linkage = linkage;
+    let cx_unwinds = cx.unwinds;
     let mut fx = FnCx {
         cx,
         tcx,
@@ -71,6 +81,10 @@ pub fn lower_instance<'tcx>(
         queue: vec![],
         locals: IndexVec::new(),
         caller_location: None,
+        unwinds: cx_unwinds,
+        exception: None,
+        landings: IndexVec::from_elem_n(None, mir.basic_blocks.len()),
+        terminates: [None; 2],
     };
     // Creates the entry block and its parameters.
     Builder::new(&mut fx.func);
@@ -316,6 +330,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
     fn prologue(&mut self) {
         let mir = self.mir;
         let params = Builder { func: &mut self.func, block: Block(0) }.params();
+        let params = self.sig.arguments(params);
         let mut next_param = 0;
         let ret_layout = self.fn_abi.ret.layout;
         let ret_place = match &self.sig.ret {
@@ -403,7 +418,7 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let mut vals = vec![];
                 for &(t, _) in parts {
                     // An integer that came extended to the whole register.
-                    let v = if *conv == Conv::Sext { self.int_resize(params[*next], t, false) } else { params[*next] };
+                    let v = if conv.widens() { self.int_resize(params[*next], t, false) } else { params[*next] };
                     vals.push(v);
                     *next += 1;
                 }
@@ -434,9 +449,9 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let b = self.blocks[bb].expect("created when queued");
         self.switch_to(b);
         let data = &self.mir.basic_blocks[bb];
-        if data.is_cleanup {
+        if !self.lowers(data) {
             // Cleanup blocks run only while unwinding: with `panic=abort`
-            // (and in RYVEX code in general) nothing unwinds.
+            // nothing unwinds.
             self.term(Term::Trap);
             return;
         }

@@ -4,10 +4,12 @@
 //! (`lock xadd`, `xchg`, `lock cmpxchg`); the others are loops of
 //! compare-and-exchange.
 //!
-//! On AArch64 and RISC-V the functions come from the RYVEX backend of the
-//! target (`ryvex_a64::helpers`, `ryvex_rv64::helpers`: exclusive loads and
-//! stores, `lr` / `sc`), and loads and stores go through them too: a plain
-//! load or store orders nothing on these processors.
+//! On the other architectures the functions come from the RYVEX backend of
+//! the target (`ryvex_a64::helpers`, `ryvex_rv64::helpers`,
+//! `ryvex_la64::helpers`, `ryvex_ppc64::helpers`: exclusive loads and
+//! stores, `lr` / `sc`, `ll` / `sc`, `lwarx` / `stwcx.`), and loads and stores
+//! go through them too: a plain load or store orders nothing on these
+//! processors.
 
 use rustc_middle::ty::GenericArgs;
 use ryvex_codegen::{Arch, CompiledFunction};
@@ -21,9 +23,9 @@ use crate::place::PlaceRef;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Helper {
-    /// Only on AArch64 and RISC-V.
+    /// Not on x86-64.
     Load,
-    /// Only on AArch64 and RISC-V.
+    /// Not on x86-64.
     Store,
     Xadd,
     Xchg,
@@ -84,7 +86,7 @@ fn helper_code(h: Helper, size: u32) -> Vec<u8> {
 impl ModuleCx<'_> {
     /// The name of a helper, defined in the module on first use.
     fn atomic_helper(&mut self, h: Helper, size: u32) -> String {
-        // The same operations under the names of the two other backends.
+        // The same operations under the names of the other backends.
         macro_rules! of_backend {
             ($helpers:path) => {{
                 use $helpers as helpers;
@@ -106,6 +108,8 @@ impl ModuleCx<'_> {
         match self.arch {
             Arch::Aarch64 => of_backend!(ryvex_a64::helpers),
             Arch::Riscv64 => of_backend!(ryvex_rv64::helpers),
+            Arch::Loongarch64 => of_backend!(ryvex_la64::helpers),
+            Arch::Ppc64le => of_backend!(ryvex_ppc64::helpers),
             _ => {}
         }
         let kind = match h {

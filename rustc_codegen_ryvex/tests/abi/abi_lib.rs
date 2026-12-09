@@ -55,6 +55,13 @@ pub struct Floats3 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Floats2 {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Doubles4 {
     pub a: f64,
     pub b: f64,
@@ -230,6 +237,86 @@ pub extern "C" fn c_many_floats(
         + 14.0 * n as f64
 }
 
+/// Structures of several `f32` between integers: on PowerPC two of the
+/// floats share a doubleword of the parameter area, and each integer has
+/// the register of its doubleword.
+#[inline(never)]
+pub extern "C" fn c_floats_ints(a: u8, p: Floats3, n: i64, q: Floats2, m: i16, d: f64, r: Floats2, k: u32) -> f64 {
+    a as f64
+        + 2.0 * p.x as f64
+        + 3.0 * p.y as f64
+        + 4.0 * p.z as f64
+        + 5.0 * n as f64
+        + 6.0 * q.x as f64
+        + 7.0 * q.y as f64
+        + 8.0 * m as f64
+        + 9.0 * d
+        + 10.0 * r.x as f64
+        + 11.0 * r.y as f64
+        + 12.0 * k as f64
+}
+
+/// More floats than any target has registers for them, then an integer.
+#[inline(never)]
+pub extern "C" fn c_floats_stack(
+    a: f64,
+    b: f32,
+    c: f64,
+    d: f32,
+    e: f64,
+    f: f32,
+    g: f64,
+    h: f32,
+    i: f64,
+    j: f32,
+    k: f64,
+    l: f32,
+    m: f64,
+    n: f32,
+    o: f64,
+    p: f32,
+    z: i32,
+) -> f64 {
+    a + 2.0 * b as f64 + 3.0 * c + 4.0 * d as f64 + 5.0 * e + 6.0 * f as f64 + 7.0 * g + 8.0 * h as f64 + 9.0 * i
+        + 10.0 * j as f64
+        + 11.0 * k
+        + 12.0 * l as f64
+        + 13.0 * m
+        + 14.0 * n as f64
+        + 15.0 * o
+        + 16.0 * p as f64
+        + 17.0 * z as f64
+}
+
+/// Integers narrower than a register on the stack.
+#[inline(never)]
+pub extern "C" fn c_narrow_stack(
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+    f: u64,
+    g: u64,
+    h: u64,
+    i: i8,
+    j: i16,
+    k: i32,
+    l: u8,
+    m: u16,
+    n: u32,
+    o: bool,
+) -> i64 {
+    (a + b + c + d + e + f + g + h) as i64
+        + i as i64
+        + 2 * j as i64
+        + 3 * k as i64
+        + 4 * l as i64
+        + 5 * m as i64
+        + 6 * n as i64
+        + 7 * o as i64
+}
+
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(never)]
 pub extern "C" fn c_wide_after(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, x: u128, h: u8, y: i128) -> u128 {
@@ -244,6 +331,11 @@ pub extern "C" fn c_callback(f: extern "C" fn(Sixteen, Doubles2, Big) -> Big, k:
     let b = Big { a: 1, b: 2, c: 3, d: 4 };
     let r = f(s, d, b);
     r.a + r.b * 3 + r.c * 5 + r.d as u64
+}
+
+#[inline(never)]
+pub extern "C" fn c_callback_floats(f: extern "C" fn(Floats2, i32, Floats3, u8, f64, i16) -> f64) -> f64 {
+    f(Floats2 { x: 1.5, y: 2.5 }, -7, Floats3 { x: 3.5, y: 4.5, z: 5.5 }, 200, 0.25, -300)
 }
 
 #[inline(never)]

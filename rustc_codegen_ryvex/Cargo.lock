@@ -9,7 +9,9 @@ dependencies = [
  "ryvex-a64",
  "ryvex-codegen",
  "ryvex-ir",
+ "ryvex-la64",
  "ryvex-opt",
+ "ryvex-ppc64",
  "ryvex-rv64",
  "ryvex-x64",
 ]
@@ -34,9 +36,25 @@ name = "ryvex-ir"
 version = "0.6.0"
 
 [[package]]
+name = "ryvex-la64"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+]
+
+[[package]]
 name = "ryvex-opt"
 version = "0.6.0"
 dependencies = [
+ "ryvex-ir",
+]
+
+[[package]]
+name = "ryvex-ppc64"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
  "ryvex-ir",
 ]
 

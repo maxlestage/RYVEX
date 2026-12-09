@@ -29,6 +29,16 @@ if [ -n "$target" ]; then
             run="qemu-riscv64"
             flags="$flags -C target-feature=+crt-static"
             ;;
+        loongarch64-*-linux-musl)
+            run="qemu-loongarch64"
+            flags="$flags -C target-feature=+crt-static"
+            ;;
+        powerpc64le-*-linux-musl)
+            run="qemu-ppc64le"
+            # RYVEX's code has no TOC pointer; what the linker puts between
+            # it and the C library must run on processors before POWER10.
+            flags="$flags -C link-arg=--no-power10-stubs"
+            ;;
         *)
             echo "RYVEX_TARGET: no way to build and run for $target here" >&2
             exit 2

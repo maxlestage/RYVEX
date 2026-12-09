@@ -8,6 +8,13 @@ extern "C" fn mix(s: Sixteen, d: Doubles2, b: Big) -> Big {
     Big { a: s.a + b.a, b: (d.x * 4.0) as u64 + b.b, c: (s.b as i64 + s.c as i64 + d.y as i64) as u64 + b.c, d: b.d * 2 }
 }
 
+extern "C" fn floats(p: Floats2, n: i32, q: Floats3, m: u8, d: f64, s: i16) -> f64 {
+    p.x as f64 + 2.0 * p.y as f64 + 3.0 * n as f64 + 4.0 * q.x as f64 + 5.0 * q.y as f64 + 6.0 * q.z as f64
+        + 7.0 * m as f64
+        + 8.0 * d
+        + 9.0 * s as f64
+}
+
 extern "C" fn narrow(a: i8, b: i16, c: u8) -> i16 {
     a as i16 * 100 + b + c as i16
 }
@@ -56,10 +63,32 @@ fn main() {
         "c_many_floats {}",
         c_many_floats(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, Doubles2 { x: 8.0, y: 9.0 }, 10.0, FloatInt { x: 11.0, n: 12 }, 13.0, 14)
     );
+    println!(
+        "c_floats_ints {}",
+        c_floats_ints(
+            200,
+            Floats3 { x: 3.5, y: 4.75, z: -5.125 },
+            -(1 << 40),
+            Floats2 { x: 1.25, y: -2.5 },
+            -1234,
+            0.125,
+            Floats2 { x: 9.5, y: 10.5 },
+            4_000_000_000
+        )
+    );
+    println!(
+        "c_floats_stack {}",
+        c_floats_stack(1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5, 11.5, 12.5, 13.5, 14.5, 15.5, 16.5, -17)
+    );
+    println!(
+        "c_narrow_stack {}",
+        c_narrow_stack(1, 2, 3, 4, 5, 6, 7, 8, -100, -30000, -2_000_000_000, 255, 65535, 4_000_000_000, true)
+    );
     #[cfg(not(target_arch = "x86_64"))]
     println!("c_wide_after {}", c_wide_after(1, 2, 3, 4, 5, 6, 7, u128::MAX / 3, 8, -(1 << 99)));
     #[cfg(not(target_arch = "x86_64"))]
     println!("c_callback {}", c_callback(mix, 1000));
+    println!("c_callback_floats {}", c_callback_floats(floats));
     println!("c_callback_narrow {}", c_callback_narrow(narrow));
 
     #[cfg(not(target_arch = "x86_64"))]

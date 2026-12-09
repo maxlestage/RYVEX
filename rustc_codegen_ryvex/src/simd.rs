@@ -1,7 +1,7 @@
 //! SIMD intrinsics. RYVEX has no vector types: vectors live in memory and
 //! the `simd_*` intrinsics work one lane at a time, through the scalar
-//! operations. This is slow but exact, and enough for the SSE2 code the
-//! standard library's hash tables use.
+//! operations. This is slow but exact, and enough for the SSE2, Advanced
+//! SIMD and LSX code the standard library's hash tables use.
 
 use rustc_middle::mir::{BinOp as MirBin, UnOp as MirUn};
 use rustc_middle::ty::layout::TyAndLayout;
@@ -56,6 +56,34 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
         let t = self.ty(x);
         let zero = self.iconst(t, 0);
         self.bx().icmp(ICond::Ne, x, zero)
+    }
+
+    /// The signs of the lanes of `a`, one bit a lane from the lowest, in a
+    /// vector of the size of `a` that is zero above them: the bit is set
+    /// for a negative lane, or with `inverted` for one that is not.
+    pub fn sign_mask(&mut self, a: OpRef<'tcx>, inverted: bool, dest: PlaceRef<'tcx>) {
+        let (n, elem) = self.lanes(a.layout);
+        let a = self.spill(a);
+        let mut r = self.iconst(Type::I64, 0);
+        let top = self.iconst(Type::I64, elem.size.bits() as i64 - 1);
+        let one = self.iconst(Type::I64, 1);
+        for i in 0..n.min(64) {
+            let x = self.lane_at(a, i, elem);
+            let x = self.imm(x);
+            let x = self.bitcast_int(x);
+            let x = self.int_resize(x, Type::I64, false);
+            let bit = self.bin(BinOp::LShr, x, top);
+            let bit = self.bin(BinOp::And, bit, one);
+            let bit = if inverted { self.bin(BinOp::Xor, bit, one) } else { bit };
+            let k = self.iconst(Type::I64, i as i64);
+            let bit = self.bin(BinOp::Shl, bit, k);
+            r = self.bin(BinOp::Or, r, bit);
+        }
+        let zero = self.iconst(Type::I64, 0);
+        self.store(r, dest.ptr, 0);
+        for at in (8..dest.layout.size.bytes()).step_by(8) {
+            self.store(zero, dest.ptr, at as i64);
+        }
     }
 
     /// Lowers a `simd_*` intrinsic; false if it is not one RYVEX knows.
