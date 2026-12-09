@@ -338,7 +338,22 @@ impl Lower<'_> {
         match f.inst(v).clone() {
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
-            I::LandingPad { .. } | I::TypeId(_) => unreachable!("refused"),
+            // The exception leaves a0, and the selector a1 when it is read.
+            I::LandingPad { .. } => {
+                self.e(Inst::Landing);
+                let d = self.reg(v);
+                self.e(Inst::Mov { dst: d, src: Reg::phys(A0) });
+                let selector = f.blocks.iter().flat_map(|b| &b.insts).find(|&&x| *f.inst(x) == I::Result(v, 1));
+                if let Some(&x) = selector {
+                    let d = self.reg(x);
+                    self.e(Inst::Mov { dst: d, src: Reg::phys(A1) })
+                }
+            }
+            I::TypeId(sym) => {
+                let at = f.catch_types().iter().position(|t| t.as_deref() == Some(&sym)).expect("counted");
+                let d = self.reg(v);
+                self.e(Inst::LoadImm { dst: d, imm: at as u64 + 1 })
+            }
             I::Iconst(x) => {
                 let d = self.reg(v);
                 self.e(Inst::LoadImm { dst: d, imm: repr(t.expect("typed"), x) as u64 })
@@ -859,7 +874,21 @@ impl Lower<'_> {
                 self.e(Inst::Jump { target })
             }
             Term::Trap => self.e(Inst::Trap),
-            Term::Invoke(..) | Term::Resume(_) => unreachable!("refused"),
+            // The call is the last of the block, its results are copied.
+            Term::Invoke(to, landing) => {
+                let block = self.block_index(landing);
+                self.e(Inst::UnwindTo { block });
+                let target = self.block_index(to);
+                self.e(Inst::Jump { target })
+            }
+            // `_Unwind_Resume` does not return.
+            Term::Resume(v) => {
+                let r = self.reg(v);
+                let a0 = Reg::phys(A0);
+                self.e(Inst::Mov { dst: a0, src: r });
+                self.e(Inst::CallSym { sym: "_Unwind_Resume".into(), args: vec![a0], rets: vec![] });
+                self.e(Inst::Trap)
+            }
         }
     }
 }

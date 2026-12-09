@@ -1,0 +1,96 @@
+; Panics of Rust through frames of RYVEX (tests/unwind.rs of the LoongArch
+; and PowerPC backends). `panics.rs` calls @ryvex_outer(n) under
+; `catch_unwind`; @ryvex_outer calls @ryvex_middle, which calls
+; `rust_maybe_panic`, which panics for an odd n. The panic goes through
+; @ryvex_middle by its rules alone, to the landing block of @ryvex_outer,
+; which reports the values it keeps in the registers a callee saves (the
+; unwinder gives them back from the frames it crosses) and goes on
+; unwinding with `resume`.
+
+export fn @ryvex_outer(i64) -> i64 personality @rust_eh_personality {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 1000
+  v2:i64 = add v0, v1
+  v3:i64 = mul v0, v0
+  v4:f64 = sitofp v0
+  v5:f64 = fconst 0.5
+  v6:f64 = fadd v4, v5
+  v7:i64 = call @ryvex_middle(v0)
+  invoke b1, b2
+b1:
+  v8:i64 = add v7, v2
+  ret v8
+b2:
+  v9:ptr = landingpad cleanup
+  call @rust_report(v2, v3, v6)
+  resume v9
+}
+
+; Ten integers and nine floats live across the call: more than the
+; registers a callee may use freely, so they take those it saves.
+fn @ryvex_middle(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:f64 = sitofp v0
+  v2:i64 = iconst 7
+  v3:i64 = add v0, v2
+  v4:i64 = iconst 14
+  v5:i64 = add v0, v4
+  v6:i64 = iconst 21
+  v7:i64 = add v0, v6
+  v8:i64 = iconst 28
+  v9:i64 = add v0, v8
+  v10:i64 = iconst 35
+  v11:i64 = add v0, v10
+  v12:i64 = iconst 42
+  v13:i64 = add v0, v12
+  v14:i64 = iconst 49
+  v15:i64 = add v0, v14
+  v16:i64 = iconst 56
+  v17:i64 = add v0, v16
+  v18:i64 = iconst 63
+  v19:i64 = add v0, v18
+  v20:i64 = iconst 70
+  v21:i64 = add v0, v20
+  v22:f64 = fconst 1.0
+  v23:f64 = fmul v1, v22
+  v24:f64 = fconst 2.0
+  v25:f64 = fmul v1, v24
+  v26:f64 = fconst 3.0
+  v27:f64 = fmul v1, v26
+  v28:f64 = fconst 4.0
+  v29:f64 = fmul v1, v28
+  v30:f64 = fconst 5.0
+  v31:f64 = fmul v1, v30
+  v32:f64 = fconst 6.0
+  v33:f64 = fmul v1, v32
+  v34:f64 = fconst 7.0
+  v35:f64 = fmul v1, v34
+  v36:f64 = fconst 8.0
+  v37:f64 = fmul v1, v36
+  v38:f64 = fconst 9.0
+  v39:f64 = fmul v1, v38
+  v40:i64 = call @rust_maybe_panic(v0)
+  v41:i64 = add v40, v3
+  v42:i64 = add v41, v5
+  v43:i64 = add v42, v7
+  v44:i64 = add v43, v9
+  v45:i64 = add v44, v11
+  v46:i64 = add v45, v13
+  v47:i64 = add v46, v15
+  v48:i64 = add v47, v17
+  v49:i64 = add v48, v19
+  v50:i64 = add v49, v21
+  v51:f64 = fadd v23, v25
+  v52:f64 = fadd v51, v27
+  v53:f64 = fadd v52, v29
+  v54:f64 = fadd v53, v31
+  v55:f64 = fadd v54, v33
+  v56:f64 = fadd v55, v35
+  v57:f64 = fadd v56, v37
+  v58:f64 = fadd v57, v39
+  v59:i64 = fptosi v58
+  v60:i64 = add v50, v59
+  ret v60
+}

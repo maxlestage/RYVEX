@@ -23,6 +23,7 @@
 //! weight, the first ones little-endian and the last ones big-endian.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
 use ryvex_ir::ByteOrder;
 
@@ -41,6 +42,8 @@ pub const R30: u8 = 30;
 /// The frame pointer.
 pub const FP: u8 = 31;
 pub const F0: u8 = 32;
+/// The link register, by its DWARF number.
+pub const LR: u8 = 65;
 pub const F1: u8 = 33;
 pub const F13: u8 = 45;
 pub const F14: u8 = 46;
@@ -75,6 +78,16 @@ const fn span(first: u8, last: u8) -> u128 {
 /// Registers a call may overwrite: r0, r3 to r12, f0 to f13. A system call
 /// is taken to overwrite them too.
 pub const CALLER_SAVED: u128 = span(R0, R0) | span(R3, R12) | span(F0, F13);
+
+/// Registers a landing block finds overwritten: f14 to f31. On
+/// little-endian PowerPC64, the unwinder of LLVM (libunwind, that of the
+/// Rust targets on musl) gives back the general registers the frames it
+/// crosses saved, but not the float ones: they keep the values they had
+/// where the exception was thrown (it writes them in the half of its record
+/// of a vector register that it does not load). So no value lives in them
+/// across a call that unwinds to a landing block, and a function with one
+/// saves them all, for its caller.
+pub const LANDING_CLOBBERED: u128 = span(F14, F31);
 
 /// The numbers of the system calls of Linux.
 pub const SYS_READ: u32 = 3;
@@ -391,6 +404,15 @@ pub enum Inst {
     },
     /// `trap`.
     Trap,
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in r3 and the selector in r4, and f14 to f31 lost
+    /// ([`LANDING_CLOBBERED`]).
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     /// Division or remainder with the checks of the IR: a zero divisor
     /// traps, and so does `min / -1` when `min` is given. `word` is for the
     /// unsigned operations on `i32`, sign-extended in their registers.
@@ -559,7 +581,11 @@ impl MachInst for Inst {
                 f(dst, Def)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::Jump { .. } | Inst::Trap => {}
+            Inst::Jump { .. } | Inst::Trap | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(R3), Def);
+                f(&mut Reg::phys(R4), Def)
+            }
             Inst::FSelect { dst, cond, a, b } => {
                 f(cond, Use);
                 f(a, Use);
@@ -579,6 +605,7 @@ impl MachInst for Inst {
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Syscall { .. } => CALLER_SAVED,
+            Inst::Landing => LANDING_CLOBBERED,
             _ => 0,
         }
     }
@@ -825,6 +852,10 @@ pub struct Asm {
     /// The form jumps start in.
     first_form: u8,
     site: usize,
+    /// What the unwinder needs: the calls (those that may unwind with the
+    /// index of their landing block in place of a landing pad) and the
+    /// rules, in DWARF numbers (those of the registers here, and [`LR`]).
+    pub unwind: Unwind,
 }
 
 impl Asm {
@@ -844,7 +875,13 @@ impl Asm {
             forms,
             first_form,
             site: 0,
+            unwind: Unwind::default(),
         }
+    }
+
+    /// A rule of the unwinder that holds from the next instruction.
+    pub fn rule(&mut self, rule: Cfi) {
+        self.unwind.cfi.push((self.code.len() as u32, rule))
     }
 
     pub fn word(&mut self, w: u32) {
@@ -992,18 +1029,29 @@ impl Asm {
     /// caller, r31 below it, then a frame of `size` bytes that starts with
     /// the address of the caller's, and the TOC pointer in its header when
     /// the function calls others.
+    ///
+    /// The rules of the unwinder: the frame address (CFA) is r1 at the
+    /// entry, then r31 until the epilogue. The return address is at
+    /// CFA + 16, r31 at CFA - 8, the TOC pointer of the caller at
+    /// CFA - size + 24, the other registers below r31, each from the
+    /// instruction after the one that writes it.
     pub fn prologue(&mut self, frame: &Frame) {
         self.word(MFLR | (n(R0) << 21));
         self.store_w(Width::X, R0, SP, LR_SAVE);
+        self.rule(Cfi::SavedAbove(LR, LR_SAVE as u32));
         self.store_w(Width::X, FP, SP, -8);
+        self.rule(Cfi::Saved(FP, 8));
         self.mv(FP, SP);
+        self.rule(Cfi::DefCfaRegister(FP));
         self.push_frame(frame.size);
         if frame.calls {
             self.store_w(Width::X, TOC, SP, TOC_SAVE);
+            self.rule(Cfi::Saved(TOC, frame.size - TOC_SAVE as u32));
         }
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };
             self.store_w(w, r, FP, Frame::saved_offset(i));
+            self.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
         }
     }
 
@@ -1018,19 +1066,30 @@ impl Asm {
         }
     }
 
+    /// The rules of the unwinder follow each step; the code after `blr` has
+    /// the rules of before.
     fn epilogue(&mut self, frame: &Frame) {
         for (i, &s) in frame.saved.iter().enumerate() {
             let w = if s >= F0 { Width::D } else { Width::X };
             self.load_w(w, s, FP, Frame::saved_offset(i));
         }
+        self.rule(Cfi::Remember);
+        for &s in &frame.saved {
+            self.rule(Cfi::Restored(s));
+        }
         if frame.calls {
             self.load_w(Width::X, TOC, SP, TOC_SAVE);
+            self.rule(Cfi::Restored(TOC));
         }
         self.mv(SP, FP);
+        self.rule(Cfi::DefCfaRegister(SP));
         self.load_w(Width::X, R0, SP, LR_SAVE);
         self.load_w(Width::X, FP, SP, -8);
+        self.rule(Cfi::Restored(FP));
         self.word(MTLR | (n(R0) << 21));
+        self.rule(Cfi::Restored(LR));
         self.word(BLR);
+        self.rule(Cfi::Restore);
     }
 
     /// `bl` to a symbol.
@@ -1180,11 +1239,21 @@ impl Asm {
                 self.word(enc_d(ADDIS, d, d, 0));
                 self.word(enc_d(ADDI, d, d, 0));
             }
-            Inst::CallSym { sym, .. } => self.call(sym),
+            Inst::CallSym { sym, .. } => {
+                let at = self.code.len() as u32;
+                self.call(sym);
+                self.unwind.calls.push(CallSite { start: at, end: at + 4, pad: None });
+            }
             Inst::CallReg { target, .. } => {
                 self.mv(R12, r(target));
                 self.word(MTCTR | (n(R12) << 21));
+                let at = self.code.len() as u32;
                 self.word(BCTRL);
+                self.unwind.calls.push(CallSite { start: at, end: at + 4, pad: None });
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.unwind.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Syscall { nr, .. } => {
                 self.li(R0, *nr as i64);

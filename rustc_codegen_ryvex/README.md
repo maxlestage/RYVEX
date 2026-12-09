@@ -24,8 +24,9 @@ builds with `-C panic=abort`, right on every target), or
 
 ## Panics
 
-On x86-64, AArch64 and RISC-V a panic unwinds, with `-C panic=unwind` or
-without the option (it is the default of rustc): through the frames RYVEX
+On every target (x86-64, AArch64, RISC-V, LoongArch and PowerPC) a panic
+unwinds, with `-C panic=unwind` or without the option (it is the default of
+rustc): through the frames RYVEX
 compiles as through those of the standard library. Destructors run,
 `catch_unwind` and `JoinHandle::join` stop the panic, `resume_unwind` throws
 it again.
@@ -42,9 +43,11 @@ personality is `rust_eh_personality` of the standard library; it reads the
 `.eh_frame` and `.gcc_except_table` RYVEX writes.
 
 `-C panic=abort` builds smaller code: no landing blocks, no tables to walk.
-LoongArch and PowerPC have only that: the RYVEX backends of these two write
-no unwinding tables, and the rustc backend stops with an error if the panic
-strategy is not `abort` there.
+
+On PowerPC, the unwinder of the musl target (LLVM's libunwind) gives back
+the general registers the frames it crosses saved, not the float ones: a
+function with a landing block keeps no value in f14 to f31 across the calls
+that unwind to it, and saves them all for its caller.
 
 ## Other architectures
 
@@ -61,10 +64,10 @@ rustc +nightly-2026-12-08 -Zcodegen-backend=$PWD/target/release/librustc_codegen
     --edition 2024 --target riscv64gc-unknown-linux-musl -C linker=rust-lld \
     -C target-feature=+crt-static hello.rs
 rustc +nightly-2026-12-08 -Zcodegen-backend=$PWD/target/release/librustc_codegen_ryvex.so \
-    -C panic=abort --edition 2024 --target loongarch64-unknown-linux-musl -C linker=rust-lld \
+    --edition 2024 --target loongarch64-unknown-linux-musl -C linker=rust-lld \
     -C target-feature=+crt-static hello.rs
 rustc +nightly-2026-12-08 -Zcodegen-backend=$PWD/target/release/librustc_codegen_ryvex.so \
-    -C panic=abort --edition 2024 --target powerpc64le-unknown-linux-musl -C linker=rust-lld \
+    --edition 2024 --target powerpc64le-unknown-linux-musl -C linker=rust-lld \
     -C link-arg=--no-power10-stubs hello.rs
 qemu-aarch64 ./hello
 ```
@@ -120,9 +123,10 @@ RYVEX and of the standard library (formatting, `sort_by`, `Once`, trait
 objects), `resume_unwind`, threads whose `join` gives the panic, a panic in a
 destructor during another and one out of an `extern "C"` function (both
 abort), an uncaught panic (exit status 101). Standard error is compared too.
-The 28 give the same results as LLVM at O0 and O2 on x86-64, AArch64 and
-RISC-V. One run of the script takes about 12 s with `abort` and 20 s with
-`unwind` on the host (25 s under QEMU); the CI runs both.
+The 28 give the same results as LLVM at O0 and O2 on x86-64, AArch64,
+RISC-V, LoongArch and PowerPC. One run of the script takes about 12 s with
+`abort` and 20 s with `unwind` on the host (25 s under QEMU); the CI runs
+both.
 
 `RYVEX_TARGET` builds for another target and runs both builds under the
 emulator of its architecture (qemu-user): `aarch64-unknown-linux-musl`,
@@ -176,8 +180,7 @@ on AArch64.
 
 ## Not supported
 
-An error stops the build: unwinding on LoongArch and PowerPC (build with
-`-C panic=abort`), and targets other than x86-64, AArch64, RISC-V 64,
+An error stops the build: targets other than x86-64, AArch64, RISC-V 64,
 LoongArch 64 and little-endian PowerPC 64 on Linux.
 
 A warning is emitted and the construct traps if it is reached: inline and

@@ -10,6 +10,7 @@ use inst::*;
 use lower::Signatures;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -89,12 +90,12 @@ impl RegInfo for Regs {
 /// Compiles one function on its own: its calls read the results they name,
 /// taken to be all those of the callee.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    compile(f, &Signatures::new(), 0)
+    Ok(compile(f, &Signatures::new(), 0)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
 pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
-    compile(f, &signatures(module), 0)
+    Ok(compile(f, &signatures(module), 0)?.0)
 }
 
 fn signatures(module: &Module) -> Signatures<'_> {
@@ -107,17 +108,24 @@ fn signatures(module: &Module) -> Signatures<'_> {
 /// tests of the long forms on functions of an ordinary size.
 #[doc(hidden)]
 pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    compile(f, &Signatures::new(), first_form)
+    Ok(compile(f, &Signatures::new(), first_form)?.0)
 }
 
-fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<CompiledFunction> {
+/// Compiles one function; also gives what the unwinder needs to know of it:
+/// the rules that find the frame of its caller at each instruction of the
+/// prologue and of the epilogues, its calls and its landing blocks.
+///
+/// The frame address (CFA) is sp on entry, sp + 16 after the first
+/// instruction, then fp until the epilogue: the body may move sp as it
+/// likes. ra and fp are saved at CFA - 8 and CFA - 16, the other registers
+/// below, from the instruction after the one that writes each.
+fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for LoongArch",
             f.name
         )));
     }
-    ryvex_codegen::unwind::refuse(f, "LoongArch")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
@@ -141,15 +149,21 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<Comp
     let mut forms = vec![];
     loop {
         let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(2));
+        asm.unwind = Unwind::of(&prepared.func);
         // Prologue.
         asm.addi(SP, SP, -16);
+        asm.rule(Cfi::DefCfaOffset(16));
         asm.store_w(Width::X, RA, SP, 8);
+        asm.rule(Cfi::Saved(RA, 8));
         asm.store_w(Width::X, FP, SP, 0);
+        asm.rule(Cfi::Saved(FP, 16));
         asm.addi(FP, SP, 16);
+        asm.rule(Cfi::DefCfa(FP, 0));
         asm.sub_sp(frame.size as i64 - 16);
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };
             asm.store_w(w, r, FP, Frame::saved_offset(i));
+            asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
         }
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
@@ -160,13 +174,28 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<Comp
         }
         match asm.finish() {
             Ok(()) => {
-                return Ok(CompiledFunction {
+                // The landing blocks, now that they have their place.
+                let mut unwind = std::mem::take(&mut asm.unwind);
+                unwind.finish(asm.code.len());
+                for (bi, &b) in prepared.order.iter().enumerate() {
+                    let func = &prepared.func;
+                    let first = func.block(b).insts.first().map(|&v| func.inst(v));
+                    let Some(ryvex_ir::Inst::LandingPad { cleanup, clauses }) = first else {
+                        continue;
+                    };
+                    for c in unwind.calls.iter_mut().filter(|c| c.pad == Some(bi)) {
+                        c.pad = Some(unwind.pads.len());
+                    }
+                    unwind.pads.push(Pad { at: asm.block_at[bi] as u32, cleanup: *cleanup, clauses: clauses.clone() });
+                }
+                let compiled = CompiledFunction {
                     name: f.name.clone(),
                     linkage: f.linkage,
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 4,
-                });
+                };
+                return Ok((compiled, unwind));
             }
             Err(longer) => forms = longer,
         }
@@ -178,10 +207,20 @@ impl Backend for La64 {
         Arch::Loongarch64
     }
 
+    /// The object has, after the data of the module, the unwinding tables
+    /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
         let signatures = signatures(module);
-        let functions = module.functions.iter().map(|f| compile(f, &signatures, 0)).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::Loongarch64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+        let (functions, unwind): (Vec<_>, Vec<_>) = module
+            .functions
+            .iter()
+            .map(|f| compile(f, &signatures, 0))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let mut data = module.data.clone();
+        data.extend(ryvex_codegen::unwind::tables(Arch::Loongarch64, &functions, &unwind)?);
+        Ok(Object { arch: Arch::Loongarch64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }
 
@@ -214,4 +253,66 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut obj = La64.compile(&module)?;
     obj.functions.insert(0, start(returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryvex_ir::Clause;
+
+    const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:i64 = add v4, v2
+  ret v5
+b2:
+  v6:ptr = landingpad cleanup, catch null
+  v7:i64 = call @second(v1, v2)
+  v8:i8 = icmp eq v7, v1
+  br v8, b3, b4
+b3:
+  ret v2
+b4:
+  resume v6
+}";
+
+    /// What the unwinder is told of a function: the rules of the prologue
+    /// after each of its instructions, every call (`bl`) in the order of the
+    /// code, the one that may unwind with its landing block, which lies
+    /// between it and the next call. `tests/unwind.rs` checks the rules of
+    /// every instruction against the code.
+    #[test]
+    fn calls_and_landing_blocks() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile(&f, &Signatures::new(), 0).unwrap();
+        let word = |at: u32| u32::from_le_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
+        let prologue =
+            [(4, Cfi::DefCfaOffset(16)), (8, Cfi::Saved(RA, 8)), (12, Cfi::Saved(FP, 16)), (16, Cfi::DefCfa(FP, 0))];
+        assert_eq!(u.cfi[..4], prologue);
+        assert_eq!(u.calls.len(), 3);
+        for c in &u.calls {
+            assert_eq!((word(c.start) & 0xfc00_0000, c.end), (0x5400_0000, c.start + 4));
+        }
+        assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+        assert_eq!(u.pads.len(), 1);
+        assert_eq!((u.pads[0].cleanup, &u.pads[0].clauses[..]), (true, &[Clause::Catch(None)][..]));
+        assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at < u.calls[1].start, "{:?}", u.pads);
+        assert_eq!(u.personality.as_deref(), Some("__gxx_personality_v0"));
+    }
+
+    #[test]
+    fn the_tables_of_an_object() {
+        let mut m = ryvex_ir::parse::module("fn @plain() {\nb0:\n  ret\n}").unwrap();
+        m.functions.push(ryvex_ir::parse::function(GUARDED).unwrap());
+        let obj = La64.compile(&m).unwrap();
+        let names: Vec<&str> = obj.data.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["__ryvex_eh_frame", "GCC_except_table1", "DW.ref.__gxx_personality_v0"]);
+    }
 }

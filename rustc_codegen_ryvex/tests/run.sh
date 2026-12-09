@@ -19,8 +19,8 @@
 # loongarch64-unknown-linux-musl with qemu-loongarch64,
 # powerpc64le-unknown-linux-musl with qemu-ppc64le. The target must be
 # installed (`rustup target add` for the toolchain of rust-toolchain.toml);
-# the programs are linked statically by rust-lld, with the C library the
-# target comes with. The last two targets have no unwinding: `abort` only.
+# the programs are linked statically by rust-lld, with the C library and
+# the unwinder the target comes with.
 
 set -u
 
@@ -74,12 +74,6 @@ if [ -n "$target" ]; then
         echo "$run not found: it runs the programs built for $target" >&2
         exit 2
     fi
-    case $panic-$target in
-        unwind-loongarch64-* | unwind-powerpc64le-*)
-            echo "RYVEX_PANIC: the backend does not unwind on $target, abort only" >&2
-            exit 2
-            ;;
-    esac
 fi
 
 if [ ! -f "$backend" ]; then

@@ -10,7 +10,7 @@
 //!   augmentation `zR`; `zPLR` for the functions with landing pads, one per
 //!   personality) and one entry per function (FDE) with the rules of its
 //!   prologue and of its epilogues. Pointers are relative, on 4 bytes
-//!   (`pcrel | sdata4`).
+//!   (`pcrel | sdata4`); numbers are in the byte order of the target.
 //! - one per function with landing pads in `.gcc_except_table`: the
 //!   language-specific data (LSDA) of the Itanium C++ ABI. The call-site
 //!   table gives, for each call, its range, its landing pad and its first
@@ -26,7 +26,7 @@
 //! its linker which objects to leave out.
 
 use crate::{Arch, CompiledFunction, Error, Result};
-use ryvex_ir::{Clause, Data, Function, Linkage, Reloc, RelocForm};
+use ryvex_ir::{ByteOrder, Clause, Data, Function, Linkage, Reloc, RelocForm};
 use std::collections::HashMap;
 
 /// The section of the call frame information.
@@ -48,6 +48,10 @@ pub enum Cfi {
     /// The value the register had in the caller is in memory, this many
     /// bytes below the CFA.
     Saved(u8, u32),
+    /// The value the register had in the caller is in memory, this many
+    /// bytes above the CFA: in the frame of the caller, where PowerPC saves
+    /// the return address.
+    SavedAbove(u8, u32),
     /// The register has again the value it had in the caller: an epilogue
     /// read it back.
     Restored(u8),
@@ -119,7 +123,7 @@ pub fn is_table(d: &Data) -> bool {
 pub fn refuse(f: &Function, target: &str) -> Result<()> {
     if f.uses_unwind() {
         return Err(Error(format!(
-            "@{}: unwinding is compiled for x86-64, AArch64 and RISC-V Linux, not for {target}",
+            "@{}: unwinding is compiled for x86-64, AArch64, RISC-V, LoongArch and PowerPC Linux, not for {target}",
             f.name
         )));
     }
@@ -174,6 +178,10 @@ fn common(arch: Arch) -> Result<(u32, u8, Vec<u8>)> {
         Arch::Aarch64 => (8, 30, vec![0x0c, 31, 0]),
         // CFA = sp; the return address in ra.
         Arch::Riscv64 => (8, 1, vec![0x0c, 2, 0]),
+        // CFA = sp ($r3); the return address in ra ($r1).
+        Arch::Loongarch64 => (8, 1, vec![0x0c, 3, 0]),
+        // CFA = r1; the return address in the link register (65).
+        Arch::Ppc64le | Arch::Ppc64 => (8, 65, vec![0x0c, 1, 0]),
         a => return Err(Error(format!("no unwinding tables for {}", a.name()))),
     })
 }
@@ -183,8 +191,15 @@ fn slot_name(symbol: &str) -> String {
     format!("DW.ref.{symbol}")
 }
 
+/// `x` on `N` bytes, in the byte order `order`.
+fn bytes<const N: usize>(order: ByteOrder, x: u64) -> [u8; N] {
+    let mut out = [0; N];
+    order.write(x, &mut out);
+    out
+}
+
 /// The call frame instructions of a function.
-fn frame_instructions(u: &Unwind, factor: u32, name: &str) -> Result<Vec<u8>> {
+fn frame_instructions(order: ByteOrder, u: &Unwind, factor: u32, name: &str) -> Result<Vec<u8>> {
     let mut out = vec![];
     let mut at = 0u32;
     for &(offset, rule) in &u.cfi {
@@ -196,11 +211,11 @@ fn frame_instructions(u: &Unwind, factor: u32, name: &str) -> Result<Vec<u8>> {
             0x40..=0xff => out.extend([0x02, delta as u8]),
             0x100..=0xffff => {
                 out.push(0x03);
-                out.extend((delta as u16).to_le_bytes())
+                out.extend(bytes::<2>(order, delta as u64))
             }
             _ => {
                 out.push(0x04);
-                out.extend(delta.to_le_bytes())
+                out.extend(bytes::<4>(order, delta as u64))
             }
         }
         match rule {
@@ -229,6 +244,15 @@ fn frame_instructions(u: &Unwind, factor: u32, name: &str) -> Result<Vec<u8>> {
                 }
                 uleb(&mut out, (below / factor) as u64)
             }
+            Cfi::SavedAbove(reg, above) => {
+                if above % factor != 0 {
+                    return Err(Error(format!("@{name}: a register saved {above} bytes above the frame address")));
+                }
+                // DW_CFA_offset_extended_sf: a factored offset with a sign.
+                out.push(0x11);
+                uleb(&mut out, reg as u64);
+                sleb(&mut out, -((above / factor) as i64))
+            }
             Cfi::Restored(reg) => {
                 if reg < 0x40 {
                     out.push(0xc0 | reg);
@@ -246,12 +270,12 @@ fn frame_instructions(u: &Unwind, factor: u32, name: &str) -> Result<Vec<u8>> {
 
 /// Ends an entry of `.eh_frame` started at `start`: pads it to 8 bytes with
 /// `DW_CFA_nop` and writes its length.
-fn close(out: &mut Vec<u8>, start: usize) {
+fn close(order: ByteOrder, out: &mut Vec<u8>, start: usize) {
     while !(out.len() - start).is_multiple_of(8) {
         out.push(0);
     }
-    let len = (out.len() - start - 4) as u32;
-    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    let len = (out.len() - start - 4) as u64;
+    order.write(len, &mut out[start..start + 4]);
 }
 
 /// The language-specific data of a function with landing pads, and the
@@ -358,6 +382,7 @@ fn lsda(u: &Unwind) -> (Vec<u8>, Vec<Reloc>) {
 /// object: `u[i]` describes `functions[i]`.
 pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Result<Vec<Data>> {
     let (factor, return_register, initial) = common(arch)?;
+    let order = arch.byte_order();
     let mut frames: Vec<u8> = vec![];
     let mut frame_relocs = vec![];
     let mut out = vec![];
@@ -399,14 +424,14 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
                 }
                 frames.push(PCREL); // the pointers to the functions
                 frames.extend(&initial);
-                close(&mut frames, start);
+                close(order, &mut frames, start);
                 cies.push((personality, start));
                 start
             }
         };
         let start = frames.len();
         frames.extend([0; 4]);
-        frames.extend(((start + 4 - cie) as u32).to_le_bytes());
+        frames.extend(bytes::<4>(order, (start + 4 - cie) as u64));
         frame_relocs.push(Reloc {
             offset: frames.len() as u32,
             symbol: f.name.clone(),
@@ -414,7 +439,7 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
             form: RelocForm::Rel32,
         });
         frames.extend([0; 4]);
-        frames.extend((f.code.len() as u32).to_le_bytes());
+        frames.extend(bytes::<4>(order, f.code.len() as u64));
         if personality.is_some() {
             let name = format!("GCC_except_table{i}");
             uleb(&mut frames, 4);
@@ -444,8 +469,8 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
         } else {
             uleb(&mut frames, 0);
         }
-        frames.extend(frame_instructions(u, factor, &f.name)?);
-        close(&mut frames, start);
+        frames.extend(frame_instructions(order, u, factor, &f.name)?);
+        close(order, &mut frames, start);
     }
     if !frames.is_empty() {
         out.insert(
@@ -595,6 +620,33 @@ mod tests {
         let relocs: Vec<(u32, &str)> = table.relocs.iter().map(|r| (r.offset, r.symbol.as_str())).collect();
         assert_eq!(relocs, [(32, "DW.ref._ZTId"), (40, "DW.ref._ZTIi")]);
         assert!(data[2..].iter().all(|d| d.writable && d.bytes.len() == 8 && d.relocs[0].form == RelocForm::Abs64));
+    }
+
+    /// The prologue of PowerPC64 (`mflr r0; std r0, 16(r1); std r31, -8(r1);
+    /// mr r31, r1`) in a big-endian object: the return address (the link
+    /// register, 65) above the frame address, the numbers of the entries in
+    /// the byte order of the target.
+    #[test]
+    fn a_register_saved_above_the_frame_address_big_endian() {
+        let u = Unwind {
+            cfi: vec![(8, Cfi::SavedAbove(65, 16)), (12, Cfi::Saved(31, 8)), (16, Cfi::DefCfaRegister(31))],
+            ..Unwind::default()
+        };
+        let data = tables(Arch::Ppc64, &[function("f", 0x140)], &[u]).unwrap();
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            // CIE: length 20, id 0, version 1, "zR", code 1, data -8, RA 65,
+            // pcrel sdata4, def_cfa r1+0, nops.
+            0, 0, 0, 20, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 65, 1, 0x1b, 0x0c, 1, 0, 0, 0, 0, 0,
+            // FDE: length 28, the CIE 28 bytes before, the function, 0x140
+            // bytes, no augmentation data.
+            0, 0, 0, 28, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 1, 0x40, 0,
+            0x48, 0x11, 65, 0x7e, // at 8: offset_extended_sf lr, cfa+16
+            0x44, 0x9f, 1, // at 12: r31 at cfa-8
+            0x44, 0x0d, 31, // at 16: def_cfa_register r31
+            0, 0, 0, 0, 0,
+        ];
+        assert_eq!(data[0].bytes, want);
     }
 
     #[test]

@@ -6,9 +6,8 @@
 # - rustc-backend: rustc_codegen_ryvex on the nightly it is pinned to (rustfmt,
 #   clippy), then the 21 Rust programs of its tests built with RYVEX and with LLVM
 #   at -C opt-level=0 and 2, their outputs compared, for x86-64 and, under QEMU,
-#   AArch64, RISC-V, LoongArch and PowerPC; then, where panics unwind (x86-64,
-#   AArch64, RISC-V), the same and 7 more with -C panic=unwind; the target
-#   destroyed after;
+#   AArch64, RISC-V, LoongArch and PowerPC; then, on the same five targets, the
+#   same and 7 more with -C panic=unwind; the target destroyed after;
 # - check: installs the latest Facile (its archive verified against SHA256SUMS), then
 #   `facile check` (every route, page and island) and `facile test`;
 # - merge: when the check is green, the branch is merged into master (except master
@@ -72,7 +71,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends qemu-user lld llvm clang gdb wine64
           for tool in qemu-aarch64 qemu-riscv64 qemu-loongarch64 qemu-ppc64le ld.lld lld-link \
-              llvm-readobj llvm-objdump llvm-dlltool llvm-mc clang gdb node; do
+              llvm-readobj llvm-readelf llvm-objdump llvm-dwarfdump llvm-dlltool llvm-mc clang gdb node; do
             command -v "$tool" || echo "no $tool: its tests are skipped"
           done
           command -v wine64 || command -v wine || ls /usr/lib/wine/wine64 ||
@@ -126,8 +125,9 @@ jobs:
       - name: The same programs and 7 that catch panics, with -C panic=unwind
         run: |
           export RYVEX_BACKEND="$CARGO_TARGET_DIR/release/librustc_codegen_ryvex.so"
-          # Panics unwind on the host, AArch64 and RISC-V; the other targets abort.
-          for target in "" aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl; do
+          # Panics unwind on the host, then AArch64, RISC-V, LoongArch and PowerPC under QEMU.
+          for target in "" aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl \
+            loongarch64-unknown-linux-musl powerpc64le-unknown-linux-musl; do
             for level in 0 2; do
               echo "== ${target:-host}, -C opt-level=$level, -C panic=unwind"
               RYVEX_PANIC=unwind RYVEX_TARGET=$target RYVEX_OPT_LEVEL=$level rustc_codegen_ryvex/tests/run.sh

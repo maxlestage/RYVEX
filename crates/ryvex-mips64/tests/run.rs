@@ -349,13 +349,20 @@ fn swift_convention_is_refused() {
     }
 }
 
-/// A function that unwinds is compiled for x86-64, AArch64 and RISC-V Linux.
+/// A function that unwinds is compiled for x86-64, AArch64, RISC-V,
+/// LoongArch and PowerPC Linux.
 #[test]
 fn unwinding_is_refused() {
     let m = parse::module(include_str!("../../ryvex-ir/tests/unwind.ry-ir")).unwrap();
     for t in TARGETS {
         let e = ryvex_mips64::compile_executable_in(t.order(), &m).unwrap_err();
-        assert!(e.0.contains("unwinding is compiled for x86-64, AArch64 and RISC-V Linux, not for MIPS64"), "{}", e.0);
+        assert!(
+            e.0.contains(
+                "unwinding is compiled for x86-64, AArch64, RISC-V, LoongArch and PowerPC Linux, not for MIPS64"
+            ),
+            "{}",
+            e.0
+        );
     }
 }
 

@@ -32,8 +32,8 @@
 //! the generated IR on standard error, and `RYVEX_DUMP_BAD=1` to print the
 //! functions the IR verifier rejects.
 //!
-//! Panics unwind on x86-64, AArch64 and RISC-V; LoongArch and PowerPC build
-//! with `-C panic=abort` only (an error says so otherwise).
+//! Panics unwind on every target (x86-64, AArch64, RISC-V, LoongArch and
+//! PowerPC) with `-C panic=unwind`, the default of rustc.
 //!
 //! Not supported (a warning is emitted and the construct traps if reached):
 //! inline and global assembly, unsized arguments, `f16`/`f128`, SIMD vectors
@@ -115,13 +115,13 @@ impl CodegenBackend for RyvexBackend {
                 _ => matches!(f, "x87" | "fxsr" | "sse" | "sse2"),
             },
         );
-        // The backends for LoongArch and PowerPC write no unwinding tables.
+        // A backend that would write no unwinding tables.
         if sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy).unwinds()
             && !unwind::arch_unwinds(&sess.target.arch)
         {
             sess.dcx().fatal(format!(
                 "RYVEX: unwinding is not supported for {}: build with `-C panic=abort` \
-                 (panics unwind on x86_64, aarch64 and riscv64 only)",
+                 (panics unwind on x86_64, aarch64, riscv64, loongarch64 and powerpc64le)",
                 sess.target.arch
             ));
         }

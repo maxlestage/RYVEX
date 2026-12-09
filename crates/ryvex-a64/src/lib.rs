@@ -330,7 +330,10 @@ b4:
         let names: Vec<&str> = obj.data.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["__ryvex_eh_frame", "GCC_except_table1", "DW.ref.__gxx_personality_v0"]);
         let err = A64.compile_for(&m, Os::Macos).unwrap_err().0;
-        assert_eq!(err, "@guarded: unwinding is compiled for x86-64, AArch64 and RISC-V Linux, not for macOS");
+        assert_eq!(
+            err,
+            "@guarded: unwinding is compiled for x86-64, AArch64, RISC-V, LoongArch and PowerPC Linux, not for macOS"
+        );
         m.functions.pop();
         assert!(A64.compile_for(&m, Os::Macos).unwrap().data.is_empty());
     }

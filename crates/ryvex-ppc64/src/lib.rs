@@ -25,6 +25,7 @@ use inst::*;
 use lower::Signatures;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, MachInst, RegInfo};
+use ryvex_codegen::unwind::{Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{ByteOrder, Function, Linkage, Module};
 
@@ -101,7 +102,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
 /// [`compile_function`], for the target of the byte order given.
 pub fn compile_function_in(order: ByteOrder, f: &Function) -> Result<CompiledFunction> {
-    compile(f, &Signatures::new(), 0, order)
+    Ok(compile(f, &Signatures::new(), 0, order)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
@@ -111,7 +112,7 @@ pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunc
 
 /// [`compile_function_of`], for the target of the byte order given.
 pub fn compile_function_of_in(order: ByteOrder, module: &Module, f: &Function) -> Result<CompiledFunction> {
-    compile(f, &signatures(module), 0, order)
+    Ok(compile(f, &signatures(module), 0, order)?.0)
 }
 
 fn signatures(module: &Module) -> Signatures<'_> {
@@ -131,17 +132,25 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// [`compile_function_with_jumps`], for the target of the byte order given.
 #[doc(hidden)]
 pub fn compile_function_with_jumps_in(order: ByteOrder, f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    compile(f, &Signatures::new(), first_form, order)
+    Ok(compile(f, &Signatures::new(), first_form, order)?.0)
 }
 
-fn compile(f: &Function, signatures: &Signatures, first_form: u8, order: ByteOrder) -> Result<CompiledFunction> {
+/// Compiles one function; also gives what the unwinder needs to know of it:
+/// the rules that find the frame of its caller at each instruction of the
+/// prologue and of the epilogues ([`Asm::prologue`]), its calls and its
+/// landing blocks.
+fn compile(
+    f: &Function,
+    signatures: &Signatures,
+    first_form: u8,
+    order: ByteOrder,
+) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for PowerPC",
             f.name
         )));
     }
-    ryvex_codegen::unwind::refuse(f, "PowerPC")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
@@ -172,6 +181,7 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8, order: ByteOrd
     let mut forms = vec![];
     loop {
         let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(2));
+        asm.unwind = Unwind::of(&prepared.func);
         asm.prologue(&frame);
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
@@ -182,25 +192,49 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8, order: ByteOrd
         }
         match asm.finish() {
             Ok(()) => {
-                return Ok(CompiledFunction {
+                // The landing blocks, now that they have their place.
+                let mut unwind = std::mem::take(&mut asm.unwind);
+                unwind.finish(asm.code.len());
+                for (bi, &b) in prepared.order.iter().enumerate() {
+                    let func = &prepared.func;
+                    let first = func.block(b).insts.first().map(|&v| func.inst(v));
+                    let Some(ryvex_ir::Inst::LandingPad { cleanup, clauses }) = first else {
+                        continue;
+                    };
+                    for c in unwind.calls.iter_mut().filter(|c| c.pad == Some(bi)) {
+                        c.pad = Some(unwind.pads.len());
+                    }
+                    unwind.pads.push(Pad { at: asm.block_at[bi] as u32, cleanup: *cleanup, clauses: clauses.clone() });
+                }
+                let compiled = CompiledFunction {
                     name: f.name.clone(),
                     linkage: f.linkage,
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 4,
-                });
+                };
+                return Ok((compiled, unwind));
             }
             Err(longer) => forms = longer,
         }
     }
 }
 
-/// The object of a module for one of the two targets.
+/// The object of a module for one of the two targets: after the data of
+/// the module, the unwinding tables of its functions (see
+/// [`ryvex_codegen::unwind`]).
 fn object(arch: Arch, module: &Module) -> Result<Object> {
     let signatures = signatures(module);
-    let functions =
-        module.functions.iter().map(|f| compile(f, &signatures, 0, arch.byte_order())).collect::<Result<Vec<_>>>()?;
-    Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+    let (functions, unwind): (Vec<_>, Vec<_>) = module
+        .functions
+        .iter()
+        .map(|f| compile(f, &signatures, 0, arch.byte_order()))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let mut data = module.data.clone();
+    data.extend(ryvex_codegen::unwind::tables(arch, &functions, &unwind)?);
+    Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data })
 }
 
 impl Backend for Ppc64 {
@@ -265,4 +299,82 @@ pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8
     let mut obj = object(arch, &module)?;
     obj.functions.insert(0, start_in(order, returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryvex_codegen::unwind::Cfi;
+    use ryvex_ir::Clause;
+
+    const GUARDED: &str = "fn @guarded(i64, i64, f64) -> f64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:f64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:f64 = sitofp v4
+  v6:f64 = fadd v5, v2
+  ret v6
+b2:
+  v7:ptr = landingpad cleanup, catch null
+  v8:i64 = call @second(v1)
+  v9:i8 = icmp eq v8, v1
+  br v9, b3, b4
+b3:
+  ret v2
+b4:
+  resume v7
+}";
+
+    /// What the unwinder is told of a function: the rules of the prologue
+    /// after each of its instructions, every call (`bl`) in the order of the
+    /// code, the one that may unwind with its landing block, which lies
+    /// between it and the next call. A function with a landing block saves
+    /// every float register the convention asks to keep, and keeps none of
+    /// its values there ([`LANDING_CLOBBERED`]). `tests/unwind.rs` checks
+    /// the rules of every instruction against the code.
+    #[test]
+    fn calls_and_landing_blocks() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let f = ryvex_ir::parse::function(GUARDED).unwrap();
+            ryvex_ir::verify::function(&f).unwrap();
+            let (compiled, u) = compile(&f, &Signatures::new(), 0, order).unwrap();
+            let word = |at: u32| order.read(&compiled.code[at as usize..at as usize + 4]) as u32;
+            let prologue = [(8, Cfi::SavedAbove(LR, 16)), (12, Cfi::Saved(FP, 8)), (16, Cfi::DefCfaRegister(FP))];
+            assert_eq!(u.cfi[..3], prologue);
+            let saved: Vec<u8> = u
+                .cfi
+                .iter()
+                .filter_map(|&(_, c)| match c {
+                    Cfi::Saved(r, _) if r >= F0 => Some(r),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(saved, (F14..=F31).collect::<Vec<_>>());
+            assert!(u.cfi.iter().any(|&(_, c)| matches!(c, Cfi::Saved(TOC, _))));
+            assert_eq!(u.calls.len(), 3);
+            for c in &u.calls {
+                assert_eq!((word(c.start) & 0xfc00_0003, c.end), (0x4800_0001, c.start + 4));
+            }
+            assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+            assert_eq!(u.pads.len(), 1);
+            assert_eq!((u.pads[0].cleanup, &u.pads[0].clauses[..]), (true, &[Clause::Catch(None)][..]));
+            assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at < u.calls[1].start, "{:?}", u.pads);
+        }
+    }
+
+    #[test]
+    fn the_tables_of_an_object() {
+        let mut m = ryvex_ir::parse::module("fn @plain() {\nb0:\n  ret\n}").unwrap();
+        m.functions.push(ryvex_ir::parse::function(GUARDED).unwrap());
+        for backend in [&Ppc64 as &dyn Backend, &Ppc64be] {
+            let obj = backend.compile(&m).unwrap();
+            let names: Vec<&str> = obj.data.iter().map(|d| d.name.as_str()).collect();
+            assert_eq!(names, ["__ryvex_eh_frame", "GCC_except_table1", "DW.ref.__gxx_personality_v0"]);
+        }
+    }
 }

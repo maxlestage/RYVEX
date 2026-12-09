@@ -22,8 +22,8 @@
 //! The personality routine is the one of the standard library
 //! (`rust_eh_personality`, the `eh_personality` lang item).
 //!
-//! The RYVEX backends for LoongArch and PowerPC do not write unwinding
-//! tables: these targets are compiled with `-C panic=abort` only.
+//! Every RYVEX backend of the targets of this crate writes the unwinding
+//! tables: x86-64, AArch64, RISC-V, LoongArch and PowerPC.
 
 use rustc_middle::mir::{self, BasicBlock, UnwindAction, UnwindTerminateReason};
 use rustc_middle::ty::Instance;
@@ -38,7 +38,7 @@ use crate::place::PlaceRef;
 /// Whether RYVEX compiles unwinding for an architecture: its backend writes
 /// `.eh_frame` and `.gcc_except_table`.
 pub fn arch_unwinds(arch: &Arch) -> bool {
-    matches!(arch, Arch::X86_64 | Arch::AArch64 | Arch::RiscV64)
+    matches!(arch, Arch::X86_64 | Arch::AArch64 | Arch::RiscV64 | Arch::LoongArch64 | Arch::PowerPC64)
 }
 
 impl<'tcx> ModuleCx<'tcx> {
