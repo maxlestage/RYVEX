@@ -114,3 +114,20 @@ fn webassembly_keeps_its_byte_order() {
     let ran = check(&dir.0, "k.wasm", |_| 3);
     assert!(ran > 0, "no executable ran");
 }
+
+/// Java is refused for the targets whose bytes the importer does not write.
+#[test]
+fn java_is_refused_on_big_endian_targets() {
+    let dir = TempDir::new("java-big-endian");
+    std::fs::write(dir.0.join("Hello.class"), [0xca, 0xfe, 0xba, 0xbe]).unwrap();
+    for target in ["mips64", "s390x"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
+            .args(["ir", "build", "Hello.class", "--target", target])
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{message}");
+        assert!(message.contains(&format!("Java programs are not compiled for {target} yet")), "{message}");
+    }
+}

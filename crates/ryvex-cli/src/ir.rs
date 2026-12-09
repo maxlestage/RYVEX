@@ -189,6 +189,14 @@ fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, S
         return read_wasm(path, &options);
     }
     if is_java(path) {
+        // The tables of classes and the constants the importer writes are
+        // in little-endian order.
+        if arch.byte_order() == ryvex_ir::ByteOrder::Big {
+            return Err(format!(
+                "{path}: Java programs are not compiled for {} yet (a big-endian target)",
+                arch.name()
+            ));
+        }
         return read_java(path);
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
