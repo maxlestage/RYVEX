@@ -49,20 +49,22 @@ impl Jdk {
         Jdk { home: home.into(), module: OnceCell::new() }
     }
 
-    /// The JDK of this machine: the directory `JAVA_HOME` names if it is
-    /// one, or the one `javac` of the `PATH` is in.
+    /// The JDK of this machine: the one the `javac` of the `PATH` is in,
+    /// which is the one that most likely compiled the program, or else
+    /// the one `JAVA_HOME` names. Of the two, one whose classes can be
+    /// read (it has `jmods`) is preferred to one that only says why not.
     pub fn find() -> Option<Jdk> {
-        let is_home = |d: &Path| d.join("jmods/java.base.jmod").is_file() || d.join("lib/modules").is_file();
-        if let Some(home) = std::env::var_os("JAVA_HOME").map(PathBuf::from).filter(|d| is_home(d)) {
-            return Some(Jdk::new(home));
-        }
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).find_map(|dir| {
-            // `javac` is often a link to the one of the JDK.
-            let javac = std::fs::canonicalize(dir.join("javac")).ok()?;
-            let home = javac.parent()?.parent()?;
-            is_home(home).then(|| Jdk::new(home))
-        })
+        let of_javac = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path).find_map(|dir| {
+                // `javac` is often a link to the one of the JDK.
+                let javac = std::fs::canonicalize(dir.join("javac")).ok()?;
+                Some(javac.parent()?.parent()?.to_path_buf())
+            })
+        });
+        let homes: Vec<PathBuf> =
+            of_javac.into_iter().chain(std::env::var_os("JAVA_HOME").map(PathBuf::from)).collect();
+        let readable = homes.iter().find(|d| d.join("jmods/java.base.jmod").is_file());
+        readable.or_else(|| homes.iter().find(|d| d.join("lib/modules").is_file())).map(Jdk::new)
     }
 
     pub fn home(&self) -> &Path {

@@ -2,7 +2,8 @@
 //! collections of `java.util`, against `java`, with the JDK the tests
 //! find; and what is refused of it, with which words.
 //!
-//! The JDK is the one of `JAVA_HOME` or of the `javac` of the `PATH`: no
+//! The JDK is the one of the `javac` of the `PATH`, which compiles the
+//! programs, or else the one of `JAVA_HOME` ([`Jdk::find`]): no
 //! test runs without one whose `java.base` can be read, and each says so.
 
 mod common;
@@ -10,13 +11,17 @@ mod common;
 use common::{TempDir, differential_jdk, have_jdk, javac, parse, tiny_class};
 use ryvex_jvm::{Jdk, Options, import_with, parse_class};
 
+/// The big-endian target the programs also run for: in an interpreter of
+/// that byte order, and under qemu where it is installed.
+const BIG: &[ryvex_codegen::Arch] = &[ryvex_codegen::Arch::S390x];
+
 /// The JDK of this machine, if its classes can be used.
 fn jdk(test: &str) -> Option<Jdk> {
     if !have_jdk(test) {
         return None;
     }
     let Some(jdk) = Jdk::find() else {
-        eprintln!("{test}: skipped, no JDK is found from JAVA_HOME or from javac");
+        eprintln!("{test}: skipped, no JDK is found from javac or from JAVA_HOME");
         return None;
     };
     match jdk.usable() {
@@ -32,7 +37,7 @@ fn jdk(test: &str) -> Option<Jdk> {
 /// enough for many collections while the code of the JDK runs.
 fn library(name: &str, heap: u64) {
     if let Some(jdk) = jdk(name) {
-        differential_jdk(name, name, &Options { heap_bytes: heap, ..Options::default() }, &jdk);
+        differential_jdk(name, name, &Options { heap_bytes: heap, ..Options::default() }, &jdk, BIG);
     }
 }
 
@@ -56,7 +61,7 @@ fn sorts() {
 fn stressed() {
     if let Some(jdk) = jdk("JdkStress") {
         let options = Options { heap_bytes: 1 << 20, gc_stress: true, ..Options::default() };
-        differential_jdk("JdkStress-stress", "JdkStress", &options, &jdk);
+        differential_jdk("JdkStress-stress", "JdkStress", &options, &jdk, BIG);
     }
 }
 
@@ -84,8 +89,9 @@ fn classes_by_name() {
     let classes = parse(&javac(&dir, &[("JdkNames.java", text)]));
     let want = common::java(&dir, "JdkNames", &[]);
     let options = Options { heap_bytes: 1 << 20, ..Options::default() };
-    let m = import_with(&classes, "JdkNames", &options, Some(&jdk)).unwrap();
-    common::every_way("JdkNames", &dir, m, &want, &[]);
+    let import =
+        |byte_order| import_with(&classes, "JdkNames", &Options { byte_order, ..options.clone() }, Some(&jdk)).unwrap();
+    common::every_way("JdkNames", &dir, &import, &want, &[]);
 }
 
 /// The error of importing `body` as the body of `main`, with `jdk`.

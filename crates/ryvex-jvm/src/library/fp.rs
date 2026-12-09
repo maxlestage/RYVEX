@@ -135,9 +135,9 @@ fn table(f: &Fb) -> String {
         let mut bytes = vec![];
         for e in MIN_POWER..=MAX_POWER {
             let (g, l) = power_of_ten(e);
-            crate::bytes::u64(&mut bytes, (g >> 63) as u64);
-            crate::bytes::u64(&mut bytes, g as u64 & MASK63 as u64);
-            crate::bytes::u64(&mut bytes, l as u64);
+            crate::bytes::u64(f.w.order(), &mut bytes, (g >> 63) as u64);
+            crate::bytes::u64(f.w.order(), &mut bytes, g as u64 & MASK63 as u64);
+            crate::bytes::u64(f.w.order(), &mut bytes, l as u64);
         }
         f.w.add_data(Data {
             name: name.into(),

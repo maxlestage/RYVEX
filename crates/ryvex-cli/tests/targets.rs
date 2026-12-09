@@ -116,19 +116,56 @@ fn webassembly_keeps_its_byte_order() {
     assert!(ran > 0, "no executable ran");
 }
 
-/// Java is refused for the targets whose bytes the importer does not write.
+/// A Java program is compiled for every target, its data in the byte
+/// order of each: what it writes and its status are those of `java`.
 #[test]
-fn java_is_refused_on_big_endian_targets() {
-    let dir = TempDir::new("java-big-endian");
-    std::fs::write(dir.0.join("Hello.class"), [0xca, 0xfe, 0xba, 0xbe]).unwrap();
-    for target in ["mips64", "s390x", "ppc64", "sparc64"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
-            .args(["ir", "build", "Hello.class", "--target", target])
-            .current_dir(&dir.0)
-            .output()
-            .unwrap();
-        let message = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{message}");
-        assert!(message.contains(&format!("Java programs are not compiled for {target} yet")), "{message}");
+fn java_follows_the_byte_order_of_the_target() {
+    let tool = |name: &str| {
+        let mut c = Command::new(name);
+        c.env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS");
+        c
+    };
+    if !["javac", "java"].iter().all(|t| tool(t).arg("-version").output().is_ok_and(|o| o.status.success())) {
+        eprintln!("java on the targets: skipped, javac and java are needed");
+        return;
     }
+    let dir = TempDir::new("java-byte-order");
+    let text = "public class Hello {
+        static final long[] TABLE = {0x0102030405060708L, -2};
+        static char[] letters = {'h', '\\u00e9', 'l'};
+        public static void main(String[] args) {
+            StringBuilder b = new StringBuilder();
+            for (char c : letters) b.append(c);
+            System.out.println(b + \" \" + TABLE[0] + \" \" + (short) TABLE[0] + \" \" + \"n\\u00e9\".hashCode() + \" \" + 1.5f + \" \"
+                + Double.doubleToLongBits(0.1) + \" \" + new int[] {7}[0] + \" \" + Integer.valueOf(300));
+            System.exit(41);
+        }
+    }";
+    std::fs::write(dir.0.join("Hello.java"), text).unwrap();
+    assert!(tool("javac").args(["-encoding", "UTF-8", "Hello.java"]).current_dir(&dir.0).status().unwrap().success());
+    let java =
+        tool("java").args(["-Dstdout.encoding=UTF-8", "-cp", ".", "Hello"]).current_dir(&dir.0).output().unwrap();
+    let want = (String::from_utf8_lossy(&java.stdout).into_owned(), Some(41));
+    assert_eq!(java.status.code(), want.1);
+    let mut ran = 0;
+    for (target, _) in TARGETS {
+        assert_eq!(ryvex(&dir.0, &["run", "Hello.class", "--target", target]), want, "ir run for {target}");
+        let exe = format!("hello-{target}");
+        let (_, built) = ryvex(&dir.0, &["build", "Hello.class", "--target", target, "--heap", "4m", "-o", &exe]);
+        assert_eq!(built, Some(0), "ir build for {target}");
+        let host = std::env::consts::ARCH == target;
+        let qemu = format!("qemu-{target}");
+        if !host && !Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            continue;
+        }
+        let out = if host {
+            Command::new(dir.0.join(&exe)).output()
+        } else {
+            Command::new(&qemu).arg(dir.0.join(&exe)).output()
+        };
+        let out = out.unwrap();
+        assert_eq!((String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code()), want, "built for {target}");
+        ran += 1;
+    }
+    assert!(ran > 0, "no executable ran");
 }

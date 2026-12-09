@@ -25,6 +25,8 @@
 //! reaches: methods that are never called are not translated, so what
 //! they use need not be supported. The module exports `main`, uses only
 //! the `write` and `exit` system operations, and passes the verifier.
+//! Its data is in the byte order of [`Options::byte_order`], which is to
+//! be that of the target the module is compiled for.
 //!
 //! # What is translated
 //!
@@ -308,6 +310,9 @@ pub struct Options {
     /// collector follows: slow, for the tests of the collector, which
     /// then finds at once a reference that a frame failed to keep.
     pub gc_stress: bool,
+    /// The byte order of the target the module is for: that of the
+    /// values its data holds. Little-endian unless set.
+    pub byte_order: ryvex_ir::ByteOrder,
     /// For the tests of the tests of the collector: a kind of reference
     /// it does not see, so that programs break.
     #[doc(hidden)]
@@ -337,7 +342,7 @@ pub const MAX_HEAP_BYTES: u64 = 1 << 30;
 
 impl Default for Options {
     fn default() -> Options {
-        Options { heap_bytes: 256 << 20, gc_stress: false, gc_fault: None }
+        Options { heap_bytes: 256 << 20, gc_stress: false, byte_order: ryvex_ir::ByteOrder::Little, gc_fault: None }
     }
 }
 

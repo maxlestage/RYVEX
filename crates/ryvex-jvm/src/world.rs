@@ -527,6 +527,11 @@ impl<'w> World<'w> {
     }
 
     /// Adds a class made for a call site.
+    /// The byte order of the target.
+    pub fn order(&self) -> ryvex_ir::ByteOrder {
+        self.options.byte_order
+    }
+
     /// Whether the classes of a JDK are behind those of the library.
     pub fn has_jdk(&self) -> bool {
         self.jdk.is_some()
@@ -930,9 +935,9 @@ impl<'w> World<'w> {
         self.strings.borrow_mut().insert(units.to_vec(), name.clone());
         // The `String`, then its `char[]`.
         let mut bytes = vec![0u8; 32];
-        bytes::put_u32(&mut bytes, 24, units.len() as u32);
+        bytes::put_u32(self.order(), &mut bytes, 24, units.len() as u32);
         for &u in units {
-            bytes::u16(&mut bytes, u);
+            bytes::u16(self.order(), &mut bytes, u);
         }
         bytes.resize(bytes.len().next_multiple_of(8), 0);
         let relocs = vec![
@@ -1057,7 +1062,7 @@ impl<'w> World<'w> {
             }
         }
         let (mut bytes, mut relocs) = (vec![], vec![]);
-        bytes::u64(&mut bytes, supers.len() as u64);
+        bytes::u64(self.order(), &mut bytes, supers.len() as u64);
         for s in supers {
             ptr(&mut bytes, &mut relocs, Some(s));
         }
@@ -1085,9 +1090,9 @@ impl<'w> World<'w> {
             entries.sort();
             if !entries.is_empty() {
                 let (mut bytes, mut relocs) = (vec![], vec![]);
-                bytes::u64(&mut bytes, entries.len() as u64);
+                bytes::u64(self.order(), &mut bytes, entries.len() as u64);
                 for (n, symbol) in entries {
-                    bytes::u64(&mut bytes, n as u64);
+                    bytes::u64(self.order(), &mut bytes, n as u64);
                     ptr(&mut bytes, &mut relocs, Some(symbol));
                 }
                 let name = format!("{}.$itable", c.name);
@@ -1116,9 +1121,9 @@ impl<'w> World<'w> {
         let mut refs = None;
         if !offsets.is_empty() && !c.is_array() && !c.is_interface() {
             let mut bytes = vec![];
-            bytes::u32(&mut bytes, offsets.len() as u32);
+            bytes::u32(self.order(), &mut bytes, offsets.len() as u32);
             for o in offsets {
-                bytes::u32(&mut bytes, o);
+                bytes::u32(self.order(), &mut bytes, o);
             }
             let name = format!("{}.$refs", c.name);
             self.add_data(Data {
@@ -1150,12 +1155,12 @@ impl<'w> World<'w> {
                 flags |= flag;
             }
         }
-        bytes::u32(&mut bytes, flags as u32);
+        bytes::u32(self.order(), &mut bytes, flags as u32);
         let size = match &c.element {
             Some(e) => e.storage().bytes(),
             None => c.instance_size.next_multiple_of(8),
         };
-        bytes::u32(&mut bytes, size);
+        bytes::u32(self.order(), &mut bytes, size);
         ptr(&mut bytes, &mut relocs, c.element_class.as_ref().map(|e| e.symbol()));
         ptr(&mut bytes, &mut relocs, Some(supers_symbol));
         ptr(&mut bytes, &mut relocs, itable);
@@ -1220,7 +1225,7 @@ impl<'w> World<'w> {
                 }
             };
             let n = f.ty.storage().bytes() as usize;
-            bytes::put_sized(&mut bytes, at, n, value);
+            bytes::put_sized(self.order(), &mut bytes, at, n, value);
         }
         self.add_data(Data {
             name: c.statics_symbol(),

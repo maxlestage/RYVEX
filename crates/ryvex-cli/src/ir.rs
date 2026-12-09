@@ -31,8 +31,8 @@ archive with a Main-Class (.jar), as written by javac, kotlinc or any compiler
 for the JVM: the bytecode is compiled ahead of time, with a class library that
 covers java.lang. What a program uses beyond it (the collections and the
 sorting of java.util) is compiled from the classes of the JDK of this machine,
-that of JAVA_HOME or of the javac of the PATH, or the one --jdk DIR names: JDK
-21 and 25, with their jmods. What cannot be compiled (formats, regular
+that of the javac of the PATH or else of JAVA_HOME, or the one --jdk DIR names:
+JDK 21 and 25, with their jmods. What cannot be compiled (formats, regular
 expressions, streams, threads, reflection) is refused with the method and the
 way the program reaches it. The classes next to a .class file are read with
 it, and so are those of --classpath A.jar:B (archives and directories, as for
@@ -142,7 +142,7 @@ fn class_files(root: &Path, dir: &Path, found: &mut Vec<(String, Vec<u8>)>) {
 /// Reads a Java program: an archive with its `Main-Class`, or the class file
 /// that has `main` with the classes of its class path, the directory its
 /// package starts in.
-fn read_java(path: &str) -> Result<ryvex_ir::Module, String> {
+fn read_java(path: &str, byte_order: ryvex_ir::ByteOrder) -> Result<ryvex_ir::Module, String> {
     let fail = |e: ryvex_jvm::Error| format!("{path}: {e}");
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let (classes, main) = if path.ends_with(".jar") {
@@ -196,10 +196,10 @@ fn read_java(path: &str) -> Result<ryvex_ir::Module, String> {
             }
         }
     }
-    let options = match JAVA_HEAP.get() {
-        Some(&heap_bytes) => ryvex_jvm::Options { heap_bytes, ..Default::default() },
-        None => ryvex_jvm::Options::default(),
-    };
+    let mut options = ryvex_jvm::Options { byte_order, ..Default::default() };
+    if let Some(&heap_bytes) = JAVA_HEAP.get() {
+        options.heap_bytes = heap_bytes;
+    }
     let jdk = match JAVA_JDK.get() {
         Some(dir) => {
             let jdk = ryvex_jvm::Jdk::new(dir);
@@ -212,7 +212,7 @@ fn read_java(path: &str) -> Result<ryvex_ir::Module, String> {
         Some(_) => fail(e),
         None => format!(
             "{path}: {e}\n  no JDK is found for what the class library lacks: \
-             JAVA_HOME names none, no javac is in the PATH and there is no --jdk DIR"
+             no javac is in the PATH, JAVA_HOME names none and there is no --jdk DIR"
         ),
     })?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
@@ -244,22 +244,15 @@ fn read(path: &str) -> Result<ryvex_ir::Module, String> {
 
 /// Reads and verifies a module; LLVM IR is imported for `arch`, since its
 /// layout and calling conventions depend on the target, and WebAssembly in
-/// its byte order: the memory of a module is little-endian everywhere.
+/// its byte order: the memory of a module is little-endian everywhere. The
+/// data of a Java program is written in the byte order of the target.
 fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, String> {
     if path.ends_with(".wasm") {
         let options = ryvex_wasm_import::Options { byte_order: arch.byte_order(), ..Default::default() };
         return read_wasm(path, &options);
     }
     if is_java(path) {
-        // The tables of classes and the constants the importer writes are
-        // in little-endian order.
-        if arch.byte_order() == ryvex_ir::ByteOrder::Big {
-            return Err(format!(
-                "{path}: Java programs are not compiled for {} yet (a big-endian target)",
-                arch.name()
-            ));
-        }
-        return read_java(path);
+        return read_java(path, arch.byte_order());
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let m = if is_llvm(path) {

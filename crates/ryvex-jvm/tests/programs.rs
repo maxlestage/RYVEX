@@ -16,7 +16,7 @@ fn everywhere(name: &str) {
         name,
         &[(&format!("{name}.java"), &text)],
         HEAP,
-        &[Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le],
+        &[Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le, Arch::Mips64el, Arch::Mips64, Arch::S390x],
     );
 }
 

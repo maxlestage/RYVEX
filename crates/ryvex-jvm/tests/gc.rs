@@ -9,6 +9,11 @@ use ryvex_codegen::Arch;
 use ryvex_jvm::{GcFault, Options};
 use std::os::unix::fs::PermissionsExt;
 
+/// The big-endian target the programs of the collector also run for: in
+/// an interpreter of that byte order, and under qemu where it is
+/// installed.
+const BIG: &[Arch] = &[Arch::S390x];
+
 /// Allocates 42 MiB with at most 150 KiB alive, in a heap of 512 KiB:
 /// 564 collections, 36 of them with more objects reachable at once than
 /// the collector can note.
@@ -16,7 +21,7 @@ use std::os::unix::fs::PermissionsExt;
 fn churn() {
     let text = source("GcChurn");
     let options = Options { heap_bytes: 512 << 10, ..Options::default() };
-    differential_options("GcChurn", "GcChurn", &[("GcChurn.java", &text)], &options, &[], &[], &[]);
+    differential_options("GcChurn", "GcChurn", &[("GcChurn.java", &text)], &options, BIG, &[], &[]);
 }
 
 /// `OutOfMemoryError` is thrown when a collection frees too little, can be
@@ -26,7 +31,7 @@ fn out_of_memory() {
     let text = source("GcOutOfMemory");
     let options = Options { heap_bytes: 4 << 20, ..Options::default() };
     let sources = [("GcOutOfMemory.java", &*text)];
-    differential_options("GcOutOfMemory", "GcOutOfMemory", &sources, &options, &[], &[], &["-Xmx16m"]);
+    differential_options("GcOutOfMemory", "GcOutOfMemory", &sources, &options, BIG, &[], &["-Xmx16m"]);
 }
 
 /// The places a reference can live in, without and with a collection at
@@ -35,8 +40,8 @@ fn out_of_memory() {
 fn roots() {
     let text = source("GcRoots");
     let options = Options { heap_bytes: 1 << 20, ..Options::default() };
-    differential_options("GcRoots", "GcRoots", &[("GcRoots.java", &text)], &options, &[], &[], &[]);
-    stressed("GcRoots");
+    differential_options("GcRoots", "GcRoots", &[("GcRoots.java", &text)], &options, BIG, &[], &[]);
+    stressed_on("GcRoots", BIG);
 }
 
 /// The test of the tests: with one kind of root left out, the program
@@ -59,7 +64,7 @@ fn a_missing_root_shows() {
     ];
     let host = Arch::host().filter(|a| runner(*a) == Some(None) && *a != Arch::Wasm32);
     for (fault, name) in faults {
-        let options = Options { heap_bytes: 1 << 20, gc_stress: true, gc_fault: Some(fault) };
+        let options = Options { heap_bytes: 1 << 20, gc_stress: true, gc_fault: Some(fault), ..Options::default() };
         let m = ryvex_jvm::import(&classes, "GcRoots", &options).unwrap_or_else(|e| panic!("{name}: {e}"));
         // A program gone wrong may do anything but run for ever: the
         // interpreter has its fuel, the executable is given a minute.
@@ -101,9 +106,14 @@ fn a_missing_root_shows() {
 /// The differential test of `tests/java/<name>.java` with a collection at
 /// every allocation.
 fn stressed(name: &str) {
+    stressed_on(name, &[]);
+}
+
+fn stressed_on(name: &str, others: &[Arch]) {
     let text = source(name);
     let options = Options { heap_bytes: 4 << 20, gc_stress: true, ..Options::default() };
-    differential_options(&format!("{name}-stress"), name, &[(&format!("{name}.java"), &text)], &options, &[], &[], &[]);
+    let sources = [(&*format!("{name}.java"), &*text)];
+    differential_options(&format!("{name}-stress"), name, &sources, &options, others, &[], &[]);
 }
 
 macro_rules! stress {

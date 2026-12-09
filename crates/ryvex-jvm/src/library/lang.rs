@@ -444,7 +444,7 @@ fn constant(w: &World<'_>, name: &str, class: &str, word: u32) -> String {
     }
     if !w.has_data(name) {
         let mut bytes = vec![0u8; 16];
-        crate::bytes::put_u32(&mut bytes, 8, word);
+        crate::bytes::put_u32(w.order(), &mut bytes, 8, word);
         w.add_data(Data {
             name: name.into(),
             linkage: Linkage::Local,

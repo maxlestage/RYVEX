@@ -5,7 +5,7 @@
 #![allow(dead_code)]
 
 use ryvex_codegen::Arch;
-use ryvex_ir::{Module, interp};
+use ryvex_ir::{ByteOrder, Module, interp};
 use ryvex_jvm::{Class, Options};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,6 +67,9 @@ pub fn runner(arch: Arch) -> Option<Option<&'static str>> {
         Arch::Riscv64 => "qemu-riscv64",
         Arch::Loongarch64 => "qemu-loongarch64",
         Arch::Ppc64le => "qemu-ppc64le",
+        Arch::Mips64el => "qemu-mips64el",
+        Arch::Mips64 => "qemu-mips64",
+        Arch::S390x => "qemu-s390x",
         Arch::X86_64 => "qemu-x86_64",
         _ => return None,
     };
@@ -170,6 +173,8 @@ pub fn executable(m: &Module, arch: Arch) -> Vec<u8> {
         Arch::Riscv64 => ryvex_rv64::compile_executable(m),
         Arch::Loongarch64 => ryvex_la64::compile_executable(m),
         Arch::Ppc64le => ryvex_ppc64::compile_executable(m),
+        Arch::Mips64el | Arch::Mips64 => ryvex_mips64::compile_executable_in(arch.byte_order(), m),
+        Arch::S390x => ryvex_s390x::compile_executable(m),
         _ => panic!("no executables of {} in these tests", arch.name()),
     };
     r.unwrap_or_else(|e| panic!("{}: {e}", arch.name()))
@@ -204,10 +209,15 @@ pub fn run_executable(path: &Path, bytes: &[u8], qemu: Option<&str>) -> Ran {
 
 /// Runs `main` in the interpreter, on a thread with a large stack.
 pub fn interpret(m: &Module, fuel: u64) -> Ran {
+    interpret_in(ByteOrder::Little, m, fuel)
+}
+
+/// [`interpret`], with memory in the byte order the module was made for.
+pub fn interpret_in(order: ByteOrder, m: &Module, fuel: u64) -> Ran {
     let out = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(1 << 30)
-            .spawn_scoped(s, || interp::run(m, "main", &[], fuel))
+            .spawn_scoped(s, || interp::run_in(order, m, "main", &[], fuel))
             .unwrap()
             .join()
             .unwrap()
@@ -296,37 +306,59 @@ pub fn differential_options(
     let dir = TempDir::new(name);
     let classes = parse(&javac_with(&dir, sources, javac_options));
     let want = java(&dir, main, java_options);
-    let m = ryvex_jvm::import(&classes, main, options).unwrap_or_else(|e| panic!("{name}: {e}"));
-    every_way(name, &dir, m, &want, others);
+    let import = |byte_order| {
+        let options = Options { byte_order, ..options.clone() };
+        ryvex_jvm::import(&classes, main, &options).unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    every_way(name, &dir, &import, &want, others);
 }
 
 /// The differential test of `tests/java/<name>.java` with the classes of
 /// `jdk` behind those of the class library.
-pub fn differential_jdk(test: &str, name: &str, options: &Options, jdk: &ryvex_jvm::Jdk) {
+pub fn differential_jdk(test: &str, name: &str, options: &Options, jdk: &ryvex_jvm::Jdk, others: &[Arch]) {
     let dir = TempDir::new(test);
     let classes = parse(&javac(&dir, &[(&format!("{name}.java"), &source(name))]));
     let want = java(&dir, name, &[]);
-    let m = ryvex_jvm::import_with(&classes, name, options, Some(jdk)).unwrap_or_else(|e| panic!("{test}: {e}"));
-    every_way(test, &dir, m, &want, &[]);
+    let import = |byte_order| {
+        let options = Options { byte_order, ..options.clone() };
+        ryvex_jvm::import_with(&classes, name, &options, Some(jdk)).unwrap_or_else(|e| panic!("{test}: {e}"))
+    };
+    every_way(test, &dir, &import, &want, others);
 }
 
-/// Runs the module in the interpreter, optimized in the interpreter, and
-/// as an executable of this machine and of each of `others` that can run
-/// here; all must do what `java` did.
-pub fn every_way(name: &str, dir: &TempDir, mut m: Module, want: &Ran, others: &[Arch]) {
-    ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
-    same(name, "interpreter", &interpret(&m, FUEL), want);
-    ryvex_opt::optimize(&mut m, ryvex_opt::Level::O2);
-    ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}, optimized: {e}"));
-    same(name, "optimized, interpreter", &interpret(&m, FUEL), want);
+/// Runs the module `import` makes for a byte order in the interpreter,
+/// optimized in the interpreter, and as an executable of this machine
+/// and of each of `others` that can run here; all must do what `java`
+/// did. The module for big-endian targets is made, and run optimized in
+/// an interpreter of that order, when one of `others` is such a target,
+/// whether its executables can run here or not.
+pub fn every_way(name: &str, dir: &TempDir, import: &dyn Fn(ByteOrder) -> Module, want: &Ran, others: &[Arch]) {
     let host = Arch::host().filter(|a| *a != Arch::Wasm32);
-    let mut ways = 2;
-    for &arch in host.iter().chain(others) {
-        if let Some(qemu) = runner(arch) {
-            let exe = executable(&m, arch);
-            let ran = run_executable(&dir.path(&format!("{name}-{}", arch.name())), &exe, qemu);
-            same(name, arch.name(), &ran, want);
+    let mut ways = 0;
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let arches: Vec<Arch> = host.iter().chain(others).copied().filter(|a| a.byte_order() == order).collect();
+        if order == ByteOrder::Big && arches.is_empty() {
+            continue;
+        }
+        let said = if order == ByteOrder::Big { ", big-endian" } else { "" };
+        let mut m = import(order);
+        ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}{said}: {e}"));
+        // The slowest way, once: big-endian is interpreted optimized only.
+        if order == ByteOrder::Little {
+            same(name, "interpreter", &interpret_in(order, &m, FUEL), want);
             ways += 1;
+        }
+        ryvex_opt::optimize_for(&mut m, ryvex_opt::Level::O2, order);
+        ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}, optimized{said}: {e}"));
+        same(name, &format!("optimized, interpreter{said}"), &interpret_in(order, &m, FUEL), want);
+        ways += 1;
+        for arch in arches {
+            if let Some(qemu) = runner(arch) {
+                let exe = executable(&m, arch);
+                let ran = run_executable(&dir.path(&format!("{name}-{}", arch.name())), &exe, qemu);
+                same(name, arch.name(), &ran, want);
+                ways += 1;
+            }
         }
     }
     let lines = want.stdout.iter().chain(&want.stderr).filter(|&&b| b == b'\n').count() as u64;

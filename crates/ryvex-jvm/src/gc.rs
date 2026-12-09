@@ -240,11 +240,11 @@ fn memory(f: &Fb) {
         relocs: vec![Reloc { offset: 0, symbol: roots::ROOTS.into(), addend: 0, form: RelocForm::Abs64 }],
     });
     let mut state = vec![0; GIVEN as usize + 8 * (SIZES.len() + 1)];
-    bytes::put_u64(&mut state, THRESHOLD as usize, least_threshold(f) as u64);
-    bytes::put_u64(&mut state, SOFT as usize, least_threshold(f) as u64);
-    bytes::put_u64(&mut state, QUOTA as usize, (least_threshold(f) as u64) << (PAGE_SHIFT - 1));
-    bytes::put_u64(&mut state, HIGH as usize, pages);
-    bytes::put_u64(&mut state, HIGH_CURSOR as usize, pages);
+    bytes::put_u64(w.order(), &mut state, THRESHOLD as usize, least_threshold(f) as u64);
+    bytes::put_u64(w.order(), &mut state, SOFT as usize, least_threshold(f) as u64);
+    bytes::put_u64(w.order(), &mut state, QUOTA as usize, (least_threshold(f) as u64) << (PAGE_SHIFT - 1));
+    bytes::put_u64(w.order(), &mut state, HIGH as usize, pages);
+    bytes::put_u64(w.order(), &mut state, HIGH_CURSOR as usize, pages);
     w.add_data(Data {
         name: STATE.into(),
         linkage: Linkage::Local,
@@ -262,7 +262,7 @@ fn memory(f: &Fb) {
         classes.push(SIZES.iter().position(|&s| s >= units * 16).expect("the last size is the largest") as u8);
     }
     for size in SIZES {
-        bytes::u32(&mut classes, size);
+        bytes::u32(w.order(), &mut classes, size);
     }
     w.add_data(Data {
         name: CLASSES.into(),
@@ -893,11 +893,11 @@ pub(crate) fn finish(w: &World<'_>, functions: &mut [Function]) -> Result<(), cr
     let runs = w.static_roots();
     let mut table = vec![];
     let mut relocs = vec![];
-    bytes::u64(&mut table, runs.len() as u64);
+    bytes::u64(w.order(), &mut table, runs.len() as u64);
     for (symbol, offset, count) in runs {
         relocs.push(Reloc { offset: table.len() as u32, symbol, addend: offset as i64, form: RelocForm::Abs64 });
-        bytes::u64(&mut table, 0);
-        bytes::u64(&mut table, count as u64);
+        bytes::u64(w.order(), &mut table, 0);
+        bytes::u64(w.order(), &mut table, count as u64);
     }
     w.add_data(Data {
         name: STATICS.into(),

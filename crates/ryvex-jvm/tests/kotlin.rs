@@ -90,8 +90,11 @@ fn program(name: &str) {
     let class_path = std::env::join_paths([compiled.dir.path("classes"), compiled.library.clone()]).unwrap();
     let want = java_on(&class_path, &main, &[]);
     let options = Options { heap_bytes: 8 << 20, ..Options::default() };
-    let m = import_with(&compiled.classes, &main, &options, Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    every_way(&format!("kotlin-{name}"), &compiled.dir, m, &want, &[]);
+    let import = |byte_order| {
+        let options = Options { byte_order, ..options.clone() };
+        import_with(&compiled.classes, &main, &options, Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    every_way(&format!("kotlin-{name}"), &compiled.dir, &import, &want, &[]);
 }
 
 #[test]
