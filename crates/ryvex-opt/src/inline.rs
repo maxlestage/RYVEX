@@ -82,7 +82,13 @@ pub fn run(m: &mut Module) -> bool {
     // A function that calls `setjmp` stays whole and as it is: counted as
     // recursive, it is not inlined, and nothing is inlined in it.
     let twice: Vec<bool> = m.functions.iter().map(crate::calls_returns_twice).collect();
-    let recursive: Vec<bool> = (0..n).map(|j| twice[j] || reaches(&callees, j, j)).collect();
+    let cyclic = on_cycles(&callees);
+    let recursive: Vec<bool> = (0..n).map(|j| twice[j] || cyclic[j]).collect();
+
+    // What the search for call sites reads of each callee, kept up to date
+    // as functions grow (reading it again at each call site of each search
+    // would be quadratic in a caller of many calls).
+    let mut facts: Vec<Facts> = m.functions.iter().map(Facts::of).collect();
 
     let mut changed = false;
     for i in callees_first(&callees) {
@@ -91,7 +97,7 @@ pub fn run(m: &mut Module) -> bool {
         }
         let mut count = 0;
         while count < MAX_PER_CALLER {
-            let Some((b, at, j, in_loop)) = find_site(m, &index, i, &recursive, &calls, &address_taken) else {
+            let Some((b, at, j, in_loop)) = find_site(m, &index, i, &recursive, &calls, &address_taken, &facts) else {
                 break;
             };
             let callee = m.functions[j].clone();
@@ -104,6 +110,7 @@ pub fn run(m: &mut Module) -> bool {
             }
             calls[j] -= 1;
             inline_call(&mut m.functions[i], b, at, &callee, in_loop);
+            facts[i] = Facts::of(&m.functions[i]);
             changed = true;
             count += 1;
         }
@@ -111,19 +118,83 @@ pub fn run(m: &mut Module) -> bool {
     changed
 }
 
-/// Whether `to` can be reached from `from` by one call or more.
-fn reaches(callees: &[Vec<usize>], from: usize, to: usize) -> bool {
-    let mut seen = vec![false; callees.len()];
-    let mut work = callees[from].clone();
-    while let Some(x) = work.pop() {
-        if x == to {
-            return true;
+/// What the search for call sites reads of a callee.
+struct Facts {
+    /// [`Function::size`].
+    size: usize,
+    /// [`Function::uses_unwind`].
+    uses_unwind: bool,
+    /// [`slot_bytes`].
+    slot_bytes: u32,
+    /// Whether it has slots (of any size).
+    slots: bool,
+}
+
+impl Facts {
+    fn of(f: &Function) -> Facts {
+        let slots = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Slot { .. }));
+        Facts { size: f.size(), uses_unwind: f.uses_unwind(), slot_bytes: slot_bytes(f), slots }
+    }
+}
+
+/// The functions that can reach themselves by one call or more: those of a
+/// strongly connected component of the call graph with more than one
+/// function, and those that call themselves. Found by the algorithm of
+/// Tarjan, in one walk of the graph (a walk from each function would be
+/// quadratic in a large module).
+fn on_cycles(callees: &[Vec<usize>]) -> Vec<bool> {
+    const NONE: usize = usize::MAX;
+    let n = callees.len();
+    let mut index = vec![NONE; n];
+    let mut low = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = vec![];
+    let mut cyclic = vec![false; n];
+    let mut next = 0;
+    for root in 0..n {
+        if index[root] != NONE {
+            continue;
         }
-        if !std::mem::replace(&mut seen[x], true) {
-            work.extend(&callees[x]);
+        // (function, next callee to look at)
+        let mut walk = vec![(root, 0usize)];
+        index[root] = next;
+        low[root] = next;
+        next += 1;
+        stack.push(root);
+        on_stack[root] = true;
+        while let Some(&mut (x, ref mut i)) = walk.last_mut() {
+            if let Some(&y) = callees[x].get(*i) {
+                *i += 1;
+                if y == x {
+                    cyclic[x] = true;
+                } else if index[y] == NONE {
+                    index[y] = next;
+                    low[y] = next;
+                    next += 1;
+                    stack.push(y);
+                    on_stack[y] = true;
+                    walk.push((y, 0));
+                } else if on_stack[y] {
+                    low[x] = low[x].min(index[y]);
+                }
+                continue;
+            }
+            walk.pop();
+            if let Some(&(parent, _)) = walk.last() {
+                low[parent] = low[parent].min(low[x]);
+            }
+            if low[x] == index[x] {
+                let at = stack.iter().rposition(|&y| y == x).expect("x is on the stack");
+                let component = stack.split_off(at);
+                let several = component.len() > 1;
+                for y in component {
+                    on_stack[y] = false;
+                    cyclic[y] |= several;
+                }
+            }
         }
     }
-    false
+    cyclic
 }
 
 /// The functions in a postorder of the call graph: callees before callers,
@@ -166,7 +237,8 @@ fn slot_bytes(f: &Function) -> u32 {
 }
 
 /// A call of function `i` to inline: (block, index in it, callee, whether the
-/// block is in a loop).
+/// block is in a loop, told only when the callee has slots: it is `false`
+/// otherwise, which [`inline_call`] does not read then).
 fn find_site(
     m: &Module,
     index: &HashMap<String, usize>,
@@ -174,48 +246,61 @@ fn find_site(
     recursive: &[bool],
     calls: &[usize],
     address_taken: &[bool],
+    facts: &[Facts],
 ) -> Option<(Block, usize, usize, bool)> {
     let f = &m.functions[i];
-    let size = f.size();
+    let size = facts[i].size;
     if size >= CALLER_LIMIT {
+        return None;
+    }
+    // The callee of the call `v` of block `b`, if it is to be inlined
+    // there, wherever the block is.
+    let wanted = |b: Block, v: Value| -> Option<usize> {
+        let Inst::Call(name, args, _) = f.inst(v) else { return None };
+        let &j = index.get(name)?;
+        let g = &m.functions[j];
+        if j == i || recursive[j] || g.blocks.is_empty() || g.inline == Inline::Never {
+            return None;
+        }
+        if f.invoke_call(b) == Some(v)
+            || (facts[j].uses_unwind && f.personality.is_some() && f.personality != g.personality)
+        {
+            return None;
+        }
+        if args.len() != g.params.len()
+            || args.iter().zip(&g.params).any(|(&a, &t)| f.ty(a) != Some(t))
+            || f.ty(v) != g.ret
+        {
+            return None;
+        }
+        let once = calls[j] == 1 && g.linkage == Linkage::Local && !address_taken[j];
+        let wanted = facts[j].size <= SMALL || once || g.inline == Inline::Always;
+        (wanted && size + facts[j].size <= CALLER_LIMIT).then_some(j)
+    };
+    // Most searches find nothing: they are told so without the graph.
+    let any = f.block_ids().any(|b| f.block(b).insts.iter().any(|&v| wanted(b, v).is_some()));
+    if !any {
         return None;
     }
     let cfg = Cfg::new(f);
     let mut in_loop: Option<Vec<bool>> = None;
     for &b in &cfg.rpo {
         for (at, &v) in f.block(b).insts.iter().enumerate() {
-            let Inst::Call(name, args, _) = f.inst(v) else { continue };
-            let Some(&j) = index.get(name) else { continue };
-            let g = &m.functions[j];
-            if j == i || recursive[j] || g.blocks.is_empty() || g.inline == Inline::Never {
-                continue;
-            }
-            if f.invoke_call(b) == Some(v)
-                || (g.uses_unwind() && f.personality.is_some() && f.personality != g.personality)
-            {
-                continue;
-            }
-            let arg_types: Vec<Option<Type>> = args.iter().map(|&a| f.ty(a)).collect();
-            let param_types: Vec<Option<Type>> = g.params.iter().map(|&t| Some(t)).collect();
-            if arg_types != param_types || f.ty(v) != g.ret {
-                continue;
-            }
-            let once = calls[j] == 1 && g.linkage == Linkage::Local && !address_taken[j];
-            let wanted = g.size() <= SMALL || once || g.inline == Inline::Always;
-            if !wanted || size + g.size() > CALLER_LIMIT {
-                continue;
-            }
-            let looped = in_loop.get_or_insert_with(|| {
-                let dom = DomTree::new(&cfg);
-                let mut flags = vec![false; f.blocks.len()];
-                for l in loops(&cfg, &dom) {
-                    for &x in &l.blocks {
-                        flags[x.index()] = true;
+            let Some(j) = wanted(b, v) else { continue };
+            // Whether the call is in a loop matters only for the slots of
+            // the callee: the loops are not looked for when it has none.
+            let looped = facts[j].slots
+                && in_loop.get_or_insert_with(|| {
+                    let dom = DomTree::new(&cfg);
+                    let mut flags = vec![false; f.blocks.len()];
+                    for l in loops(&cfg, &dom) {
+                        for &x in &l.blocks {
+                            flags[x.index()] = true;
+                        }
                     }
-                }
-                flags
-            })[b.index()];
-            if (looped || recursive[i]) && slot_bytes(g) > LOOP_SLOT_BYTES {
+                    flags
+                })[b.index()];
+            if (looped || recursive[i]) && facts[j].slot_bytes > LOOP_SLOT_BYTES {
                 continue;
             }
             return Some((b, at, j, looped));
@@ -412,5 +497,49 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     slots.extend(entry_consts);
     if !slots.is_empty() {
         insert_in_entry(caller, &slots);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::on_cycles;
+
+    /// The functions on cycles are those that reach themselves, on random
+    /// call graphs.
+    #[test]
+    fn cycles_of_random_call_graphs() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..500 {
+            let n = 1 + next(15) as usize;
+            let edges = next(2 * n as u64 + 1);
+            let mut callees: Vec<Vec<usize>> = vec![vec![]; n];
+            for _ in 0..edges {
+                let (a, b) = (next(n as u64) as usize, next(n as u64) as usize);
+                if !callees[a].contains(&b) {
+                    callees[a].push(b);
+                }
+            }
+            let reaches_itself = |j: usize| {
+                let mut seen = vec![false; n];
+                let mut work = callees[j].clone();
+                while let Some(x) = work.pop() {
+                    if x == j {
+                        return true;
+                    }
+                    if !std::mem::replace(&mut seen[x], true) {
+                        work.extend(&callees[x]);
+                    }
+                }
+                false
+            };
+            let want: Vec<bool> = (0..n).map(reaches_itself).collect();
+            assert_eq!(on_cycles(&callees), want, "{callees:?}");
+        }
     }
 }

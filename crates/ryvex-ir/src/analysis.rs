@@ -3,12 +3,68 @@
 
 use crate::{Block, Function, Value};
 
+/// A list of blocks for each block (its successors, or its predecessors),
+/// all in one vector: `lists[b.index()]` is the list of `b`. Made in two
+/// allocations, however many blocks there are: the graph of a function is
+/// made again by most passes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockLists {
+    /// Where the list of each block starts in `items`, and where the last
+    /// one ends.
+    start: Vec<u32>,
+    items: Vec<Block>,
+}
+
+impl BlockLists {
+    /// The number of lists (of blocks).
+    pub fn len(&self) -> usize {
+        self.start.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The lists, in the order of the blocks.
+    pub fn iter(&self) -> impl Iterator<Item = &[Block]> {
+        (0..self.len()).map(|i| &self[i])
+    }
+}
+
+impl std::ops::Index<usize> for BlockLists {
+    type Output = [Block];
+
+    fn index(&self, i: usize) -> &[Block] {
+        &self.items[self.start[i] as usize..self.start[i + 1] as usize]
+    }
+}
+
+/// Calls `f` on each successor of a terminator, in the order of
+/// [`crate::Term::successors`], without making a vector of them.
+fn for_each_successor(term: &crate::Term, mut f: impl FnMut(Block)) {
+    use crate::Term;
+    match term {
+        Term::Ret(_) | Term::Trap | Term::Resume(_) => {}
+        Term::Jump(b) => f(*b),
+        Term::Br(_, t, e) | Term::Invoke(t, e) => {
+            f(*t);
+            f(*e)
+        }
+        Term::Switch(_, cases, default) => {
+            cases.iter().for_each(|c| f(c.1));
+            f(*default)
+        }
+    }
+}
+
 /// The control-flow graph: predecessors and successors of each block, and the
 /// blocks reachable from the entry in reverse postorder.
 #[derive(Clone, Debug)]
 pub struct Cfg {
-    pub succs: Vec<Vec<Block>>,
-    pub preds: Vec<Vec<Block>>,
+    pub succs: BlockLists,
+    /// One entry per edge, in the order of the blocks they come from: a
+    /// `br v, b1, b1` gives b1 two predecessors.
+    pub preds: BlockLists,
     /// The reachable blocks, each before its successors (except along back edges).
     pub rpo: Vec<Block>,
     /// Position of each block in `rpo`; `usize::MAX` for unreachable blocks.
@@ -18,14 +74,34 @@ pub struct Cfg {
 impl Cfg {
     pub fn new(f: &Function) -> Cfg {
         let n = f.blocks.len();
-        let succs: Vec<Vec<Block>> = f.blocks.iter().map(|b| b.term.successors()).collect();
-        let mut preds = vec![vec![]; n];
-        for (i, s) in succs.iter().enumerate() {
-            for &t in s {
-                // One entry per edge: a `br v, b1, b1` gives b1 two predecessors.
-                preds[t.index()].push(Block(i as u32));
+        let mut succs = BlockLists { start: Vec::with_capacity(n + 1), items: vec![] };
+        // How many edges come into each block.
+        let mut incoming = vec![0u32; n];
+        for b in &f.blocks {
+            succs.start.push(succs.items.len() as u32);
+            for_each_successor(&b.term, |s| {
+                succs.items.push(s);
+                incoming[s.index()] += 1;
+            });
+        }
+        succs.start.push(succs.items.len() as u32);
+        // The predecessors, in the order of the blocks they come from.
+        let mut start = Vec::with_capacity(n + 1);
+        let mut at = 0u32;
+        for count in incoming {
+            start.push(at);
+            at += count;
+        }
+        start.push(at);
+        let mut items = vec![Block(0); at as usize];
+        let mut next = start.clone();
+        for i in 0..n {
+            for &t in &succs[i] {
+                items[next[t.index()] as usize] = Block(i as u32);
+                next[t.index()] += 1;
             }
         }
+        let preds = BlockLists { start, items };
         let mut post = vec![];
         let mut seen = vec![false; n];
         if n > 0 {
@@ -78,42 +154,87 @@ pub struct DomTree {
 }
 
 impl DomTree {
-    /// The iterative algorithm of Cooper, Harvey and Kennedy, on reverse postorder.
+    /// The algorithm SEMI-NCA (Georgiadis, Tarjan and Werneck): the
+    /// semidominators of Lengauer and Tarjan, then each immediate dominator
+    /// as the nearest common ancestor, in the depth-first tree, of the
+    /// parent and the semidominator. Nearly linear in the edges, where the
+    /// iterative algorithms walk up the tree for each edge, for each round:
+    /// quadratic on a long chain of blocks that all branch to one block.
     pub fn new(cfg: &Cfg) -> DomTree {
         let n = cfg.succs.len();
         let mut idom: Vec<Option<Block>> = vec![None; n];
         if let Some(&entry) = cfg.rpo.first() {
-            idom[entry.index()] = Some(entry);
-            let intersect = |idom: &[Option<Block>], mut a: Block, mut b: Block| {
-                while a != b {
-                    while cfg.order[a.index()] > cfg.order[b.index()] {
-                        a = idom[a.index()].expect("processed");
-                    }
-                    while cfg.order[b.index()] > cfg.order[a.index()] {
-                        b = idom[b.index()].expect("processed");
+            const NONE: u32 = u32::MAX;
+            // Depth-first preorder from the entry: `num` of each block,
+            // `vertex` of each number, `parent` in the tree (by number).
+            let mut num = vec![NONE; n];
+            let mut vertex: Vec<Block> = Vec::with_capacity(cfg.rpo.len());
+            let mut parent: Vec<u32> = Vec::with_capacity(cfg.rpo.len());
+            let mut stack: Vec<(Block, u32)> = vec![(entry, NONE)];
+            while let Some((b, from)) = stack.pop() {
+                if num[b.index()] != NONE {
+                    continue;
+                }
+                num[b.index()] = vertex.len() as u32;
+                vertex.push(b);
+                parent.push(from);
+                let me = num[b.index()];
+                for &s in cfg.succs[b.index()].iter().rev() {
+                    if num[s.index()] == NONE {
+                        stack.push((s, me));
                     }
                 }
-                a
-            };
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for &b in &cfg.rpo[1..] {
-                    let mut new: Option<Block> = None;
-                    for &p in &cfg.preds[b.index()] {
-                        if idom[p.index()].is_none() {
-                            continue;
+            }
+            let count = vertex.len();
+            let mut semi: Vec<u32> = (0..count as u32).collect();
+            let mut label: Vec<u32> = (0..count as u32).collect();
+            let mut ancestor: Vec<u32> = vec![NONE; count];
+            let mut path: Vec<u32> = vec![];
+            for w in (1..count).rev() {
+                for &p in &cfg.preds[vertex[w].index()] {
+                    let v = num[p.index()];
+                    if v == NONE {
+                        continue;
+                    }
+                    // eval(v): the vertex of least semidominator on the
+                    // path of the forest from v up (its root excluded),
+                    // compressing the path.
+                    let u = if ancestor[v as usize] == NONE {
+                        v
+                    } else {
+                        let mut x = v;
+                        while ancestor[ancestor[x as usize] as usize] != NONE {
+                            path.push(x);
+                            x = ancestor[x as usize];
                         }
-                        new = Some(match new {
-                            None => p,
-                            Some(x) => intersect(&idom, p, x),
-                        });
-                    }
-                    if new.is_some() && idom[b.index()] != new {
-                        idom[b.index()] = new;
-                        changed = true;
+                        while let Some(y) = path.pop() {
+                            let a = ancestor[y as usize];
+                            if semi[label[a as usize] as usize] < semi[label[y as usize] as usize] {
+                                label[y as usize] = label[a as usize];
+                            }
+                            ancestor[y as usize] = ancestor[a as usize];
+                        }
+                        label[v as usize]
+                    };
+                    if semi[u as usize] < semi[w] {
+                        semi[w] = semi[u as usize];
                     }
                 }
+                ancestor[w] = parent[w];
+            }
+            // The immediate dominator is the nearest ancestor of the parent
+            // that is not below the semidominator.
+            let mut dom: Vec<u32> = parent.clone();
+            for w in 1..count {
+                let mut d = dom[w];
+                while d > semi[w] {
+                    d = dom[d as usize];
+                }
+                dom[w] = d;
+            }
+            idom[entry.index()] = Some(entry);
+            for w in 1..count {
+                idom[vertex[w].index()] = Some(vertex[dom[w] as usize]);
             }
         }
         let mut children = vec![vec![]; n];
@@ -180,18 +301,24 @@ impl Loop {
 /// The loops of a function, innermost last for each header nest.
 pub fn loops(cfg: &Cfg, dom: &DomTree) -> Vec<Loop> {
     let mut by_header: Vec<(Block, Vec<Block>)> = vec![];
+    // The blocks already in the body of the back edge numbered `edge`.
+    let mut in_body: Vec<usize> = vec![usize::MAX; cfg.succs.len()];
+    let mut edge = 0;
     for &b in &cfg.rpo {
         for &s in &cfg.succs[b.index()] {
             if !dom.dominates(s, b) {
                 continue;
             }
             // b -> s is a back edge: s is a header.
+            edge += 1;
             let mut body = vec![s];
+            in_body[s.index()] = edge;
             let mut work = vec![b];
             while let Some(x) = work.pop() {
-                if body.contains(&x) {
+                if in_body[x.index()] == edge {
                     continue;
                 }
+                in_body[x.index()] = edge;
                 body.push(x);
                 work.extend(cfg.preds[x.index()].iter().copied().filter(|&p| cfg.reachable(p)));
             }

@@ -192,6 +192,78 @@ fn dominators_and_loops() {
     assert_eq!(live[2], vec![Value(1), Value(2), Value(3)]);
 }
 
+/// The dominator tree agrees, on random graphs, with dominance as its
+/// definition has it: `a` dominates `b` when `b` cannot be reached from
+/// the entry without going through `a`.
+#[test]
+fn dominators_of_random_graphs() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for round in 0..300 {
+        let n = 1 + next(if round < 200 { 12 } else { 60 }) as usize;
+        let mut f = Function::new("g", vec![Type::I32], None);
+        let mut b = Builder::new(&mut f);
+        let c = b.params()[0];
+        let blocks: Vec<Block> = std::iter::once(b.block).chain((1..n).map(|_| b.new_block())).collect();
+        for &x in &blocks {
+            b.switch_to(x);
+            let pick = |k: u64| blocks[k as usize];
+            match next(4) {
+                0 => b.ret(None),
+                1 => b.jump(pick(next(n as u64))),
+                _ => b.br(c, pick(next(n as u64)), pick(next(n as u64))),
+            }
+        }
+        let cfg = analysis::Cfg::new(&f);
+        let dom = analysis::DomTree::new(&cfg);
+        // The blocks reached from the entry without going through `without`.
+        let reach = |without: Option<Block>| {
+            let mut seen = vec![false; n];
+            let mut work = vec![];
+            if without != Some(Block(0)) {
+                seen[0] = true;
+                work.push(Block(0));
+            }
+            while let Some(x) = work.pop() {
+                for s in f.block(x).term.successors() {
+                    if Some(s) != without && !seen[s.index()] {
+                        seen[s.index()] = true;
+                        work.push(s);
+                    }
+                }
+            }
+            seen
+        };
+        let reachable = reach(None);
+        for a in 0..n {
+            let cut = reach(Some(Block(a as u32)));
+            for x in 0..n {
+                let want = reachable[a] && reachable[x] && (a == x || !cut[x]);
+                assert_eq!(dom.dominates(Block(a as u32), Block(x as u32)), want, "round {round}: b{a} over b{x}");
+            }
+        }
+        for x in 1..n {
+            let idom = dom.idom[x];
+            assert_eq!(idom.is_some(), reachable[x]);
+            if let Some(d) = idom {
+                assert!(d.index() != x && dom.dominates(d, Block(x as u32)));
+                // No other strict dominator of x is below d.
+                for y in 0..n {
+                    let y = Block(y as u32);
+                    if y.index() != x && y != d && dom.dominates(y, Block(x as u32)) {
+                        assert!(dom.dominates(y, d), "round {round}: idom of b{x}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn builder_makes_valid_code() {
     let mut f = Function::new("sum", vec![Type::I32], Some(Type::I32));

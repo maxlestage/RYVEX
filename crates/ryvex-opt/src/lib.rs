@@ -32,6 +32,10 @@
 //! Both end with [`compact`], which renumbers the values. In debug builds the
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
 //! panics with the name of the pass and the function as it was left.
+//!
+//! With `RYVEX_TIME_PASSES` set in the environment (to anything but `0`),
+//! [`optimize_for`] writes on the standard error the time each pass took,
+//! summed over the functions, and how many times it ran.
 
 pub mod compact;
 pub mod constload;
@@ -46,6 +50,7 @@ pub mod memops;
 pub mod sccp;
 pub mod simplify_cfg;
 pub mod sroa;
+mod timing;
 pub mod unroll;
 mod util;
 
@@ -132,7 +137,7 @@ fn pass_for((name, pass): Pass, order: ByteOrder) -> Pass {
 /// Runs one function pass; in debug builds, checks the function after it
 /// (when it was well formed before).
 fn run_pass(f: &mut Function, (name, pass): Pass, check: bool) -> bool {
-    let changed = pass(f);
+    let changed = timing::time(name, || pass(f));
     if check && let Err(e) = verify::function(f) {
         panic!("ryvex-opt: the function is broken after {name}: {e}\n{f}");
     }
@@ -206,8 +211,8 @@ pub fn optimize_function_for(f: &mut Function, level: Level, order: ByteOrder) {
 
 /// Runs a module pass; in debug builds, checks the module after it (when it was
 /// well formed before).
-fn run_module_pass(m: &mut Module, name: &str, pass: impl Fn(&mut Module) -> bool, check: bool) -> bool {
-    let changed = pass(m);
+fn run_module_pass(m: &mut Module, name: &'static str, pass: impl Fn(&mut Module) -> bool, check: bool) -> bool {
+    let changed = timing::time(name, || pass(m));
     if check && let Err(e) = verify::module(m) {
         panic!("ryvex-opt: the module is broken after {name}: {e}\n{m}");
     }
@@ -222,6 +227,12 @@ pub fn optimize(m: &mut Module, level: Level) {
 /// Optimizes a module for a target of the byte order given
 /// (`Arch::byte_order` in `ryvex-codegen`).
 pub fn optimize_for(m: &mut Module, level: Level, order: ByteOrder) {
+    let report = timing::Report::start();
+    optimize_module(m, level, order);
+    report.finish();
+}
+
+fn optimize_module(m: &mut Module, level: Level, order: ByteOrder) {
     let constload = |m: &mut Module| constload::run_for(m, order);
     match level {
         Level::O0 => {}

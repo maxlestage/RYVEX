@@ -7,7 +7,7 @@
 //! Local symbols that are not reached are removed.
 
 use ryvex_ir::{Inst, Linkage, Module};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Runs the pass on a module. Returns whether it changed.
 pub fn run(m: &mut Module) -> bool {
@@ -24,9 +24,19 @@ pub fn run(m: &mut Module) -> bool {
             work.push(name.clone());
         }
     }
+    // The symbols by name: a search of the lists for each symbol reached
+    // would be quadratic in a large module.
+    let mut functions: HashMap<&str, &ryvex_ir::Function> = HashMap::new();
+    for f in &m.functions {
+        functions.entry(f.name.as_str()).or_insert(f);
+    }
+    let mut data: HashMap<&str, &ryvex_ir::Data> = HashMap::new();
+    for d in &m.data {
+        data.entry(d.name.as_str()).or_insert(d);
+    }
     while let Some(name) = work.pop() {
         let mut refs: Vec<&str> = vec![];
-        if let Some(f) = m.function(&name) {
+        if let Some(f) = functions.get(name.as_str()) {
             for &v in f.blocks.iter().flat_map(|b| &b.insts) {
                 if let Inst::Call(s, ..) | Inst::SwiftCall(ryvex_ir::Callee::Symbol(s), ..) | Inst::Addr(s) = f.inst(v)
                 {
@@ -34,7 +44,7 @@ pub fn run(m: &mut Module) -> bool {
                 }
             }
         }
-        if let Some(d) = m.data_object(&name) {
+        if let Some(d) = data.get(name.as_str()) {
             refs.extend(d.relocs.iter().map(|r| r.symbol.as_str()));
         }
         for r in refs {

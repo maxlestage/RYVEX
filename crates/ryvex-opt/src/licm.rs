@@ -8,17 +8,22 @@
 //! take the values from outside through it.
 
 use crate::util::{division_may_trap, phis};
-use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops, positions};
+use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops};
 use ryvex_ir::{Block, Function, Inst, Term, Value};
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
     let mut changed = false;
     let mut done: Vec<Block> = vec![];
+    // The graph and its loops, made again only when a preheader is added
+    // (moving instructions changes neither).
+    let mut graph: Option<(Cfg, Vec<Loop>)> = None;
     loop {
-        let cfg = Cfg::new(f);
-        let dom = DomTree::new(&cfg);
-        let all = loops(&cfg, &dom);
+        let (cfg, all) = graph.get_or_insert_with(|| {
+            let cfg = Cfg::new(f);
+            let all = loops(&cfg, &DomTree::new(&cfg));
+            (cfg, all)
+        });
         let Some(l) = all.iter().filter(|l| !done.contains(&l.header)).max_by_key(|l| l.depth) else {
             return changed;
         };
@@ -28,7 +33,11 @@ pub fn run(f: &mut Function) -> bool {
         if f.is_landing(l.header) {
             continue;
         }
-        changed |= hoist(f, &cfg, l);
+        let blocks = f.blocks.len();
+        changed |= hoist(f, cfg, l);
+        if f.blocks.len() != blocks {
+            graph = None;
+        }
     }
 }
 
@@ -41,10 +50,18 @@ fn movable(f: &Function, inst: &Inst) -> bool {
 }
 
 fn hoist(f: &mut Function, cfg: &Cfg, l: &Loop) -> bool {
-    let pos = positions(f);
-    let mut in_loop: Vec<bool> = pos.iter().map(|p| p.is_some_and(|(b, _)| l.contains(b))).collect();
+    // The values defined in the loop, and its blocks in reverse postorder:
+    // read from the loop alone, not from the whole function.
+    let mut in_loop = vec![false; f.insts.len()];
+    for &b in &l.blocks {
+        for &v in &f.block(b).insts {
+            in_loop[v.index()] = true;
+        }
+    }
+    let mut blocks: Vec<Block> = l.blocks.iter().copied().filter(|&b| cfg.reachable(b)).collect();
+    blocks.sort_by_key(|b| cfg.order[b.index()]);
     let mut moved: Vec<Value> = vec![];
-    for &b in cfg.rpo.iter().filter(|&&b| l.contains(b)) {
+    for &b in &blocks {
         for &v in &f.block(b).insts {
             let inst = f.inst(v);
             if matches!(inst, Inst::Phi(_)) || !movable(f, inst) {

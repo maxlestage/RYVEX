@@ -22,16 +22,23 @@ pub fn module(m: &Module) -> Result<()> {
             }
         }
     }
+    // The functions by name (the first of a name, as `Module::function`
+    // finds it), so that a large module is not searched at every call.
+    let mut by_name: std::collections::HashMap<&str, &Function> = std::collections::HashMap::new();
+    for f in &m.functions {
+        by_name.entry(f.name.as_str()).or_insert(f);
+    }
     for f in &m.functions {
         function(f)?;
         // A call to a function of the module passes what it takes.
-        for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        for (v, after) in f.blocks.iter().flat_map(|b| b.insts.iter().enumerate().map(|(i, &v)| (v, &b.insts[i + 1..])))
+        {
             let (callee, args, sret, conv) = match f.inst(v) {
                 Inst::Call(callee, args, sret) => (callee, args, sret, Conv::C),
                 Inst::SwiftCall(Callee::Symbol(callee), args, sret) => (callee, args, sret, Conv::Swift),
                 _ => continue,
             };
-            if let Some(g) = m.function(callee) {
+            if let Some(&g) = by_name.get(callee.as_str()) {
                 if conv != g.conv {
                     return Err(Error::new(format!(
                         "@{}: {v} calls @{callee}, {}, {}",
@@ -48,8 +55,7 @@ pub fn module(m: &Module) -> Result<()> {
                     )));
                 }
                 let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
-                let pos = f.blocks.iter().find_map(|b| b.insts.iter().position(|&x| x == v).map(|i| &b.insts[i + 1..]));
-                for &r in pos.unwrap_or(&[]) {
+                for &r in after {
                     match f.inst(r) {
                         Inst::Result(c, n) if *c == v => {
                             if g.extra_rets.get(*n as usize - 1).copied() != f.ty(r) {
@@ -157,7 +163,7 @@ impl Checker<'_> {
                         return self.err(format!("{v}: a predecessor appears twice in the phi"));
                     }
                     if from != self.cfg.live_preds(b) {
-                        let all: Vec<Block> = self.cfg.preds[b.index()].clone();
+                        let all: Vec<Block> = self.cfg.preds[b.index()].to_vec();
                         // Phis may list unreachable predecessors too.
                         let reachable: Vec<Block> = from.iter().copied().filter(|&p| self.cfg.reachable(p)).collect();
                         if reachable != self.cfg.live_preds(b) || from.iter().any(|p| !all.contains(p)) {

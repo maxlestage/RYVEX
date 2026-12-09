@@ -273,6 +273,11 @@ impl Lower<'_> {
         }
     }
 
+    /// Whether `x` is a phi that `v` is one of the incoming values of.
+    fn carries(&self, x: Value, v: Value) -> bool {
+        matches!(self.p.func.inst(x), I::Phi(incoming) if incoming.iter().any(|&(_, y)| y == v))
+    }
+
     /// Clears the bits above an `i8` or `i16`.
     fn narrow(&mut self, d: Reg, t: Type) {
         match t {
@@ -607,6 +612,20 @@ impl Lower<'_> {
     fn bin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let t = self.ty(v);
         let s = op_size(t);
+        // The result is a copy of the first operand, then changed by the
+        // second: for an integer operation that does not care about order,
+        // the constant goes second (as an immediate), and the variable of a
+        // loop that this computes the next value of goes first, so that the
+        // copy, and the one back to the variable, are of a register to itself.
+        let (a, b) = match op {
+            BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul
+                if self.imm(b, s).is_none()
+                    && (self.imm(a, s).is_some() || self.carries(b, v) && !self.carries(a, v)) =>
+            {
+                (b, a)
+            }
+            _ => (a, b),
+        };
         let d = self.reg(v);
         let ra = self.reg(a);
         if t.is_float() {

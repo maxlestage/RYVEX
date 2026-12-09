@@ -258,6 +258,14 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
                 let r = self.codegen_binop(op, ops[0], ops[1], dest.layout);
                 self.store_operand(r, dest.ptr);
             }
+            // The square root of IEEE 754, correctly rounded: an instruction
+            // of every target (`fsqrt`), where a call of the C library would
+            // make the values of floats live across it go to memory.
+            "sqrt" if matches!(repr(dest.layout), Repr::Scalar(t) if t.is_float()) => {
+                let x = self.imm(ops[0]);
+                let r = self.bx().unary(ryvex_ir::UnOp::FSqrt, x);
+                result(self, r);
+            }
             "sqrt" | "floor" | "ceil" | "trunc" | "round" | "round_ties_even" | "sin" | "cos" | "exp" | "exp2"
             | "log" | "log10" | "log2" | "powf" | "fma" | "powi" => {
                 let f32_ = dest.layout.ty == tcx.types.f32;

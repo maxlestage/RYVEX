@@ -12,7 +12,7 @@ use crate::fold::eval;
 use crate::util::{const_bits, const_inst, drop_phi_entries_if_no_edge, phi_count, unique_succs};
 use ryvex_ir::analysis::{Cfg, positions};
 use ryvex_ir::{BinOp, Block, Function, Inst, Term, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What is known of a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,8 +37,12 @@ struct Solver<'f> {
     f: &'f Function,
     lat: Vec<Lat>,
     block_of: Vec<Option<Block>>,
-    /// The instructions that read each value.
+    /// The instructions other than phis that read each value.
     users: Vec<Vec<Value>>,
+    /// The phis that read each value, with the predecessor it comes from.
+    phi_users: Vec<Vec<(Value, Block)>>,
+    /// The phi entries of each edge: (phi, value), by (predecessor, block).
+    edge_entries: HashMap<(Block, Block), Vec<(Value, Value)>>,
     /// The blocks whose terminator reads each value.
     term_users: Vec<Vec<Block>>,
     exec_block: Vec<bool>,
@@ -102,6 +106,21 @@ impl Solver<'_> {
         }
     }
 
+    /// Lowers the phi `v` with what one of its entries, on an executed edge,
+    /// brings: `x`. Values only go down a chain (`Top`, a constant,
+    /// `Bottom`), so the meet of the phi with the new value of one entry is
+    /// the meet of all its entries on executed edges, without reading them
+    /// all again (a phi of a block with thousands of predecessors would be
+    /// read once per edge and per change of an entry).
+    fn lower_phi(&mut self, v: Value, x: Value) {
+        let old = self.get(v);
+        let new = if self.f.ty(v).is_none() { Lat::Bottom } else { meet(old, self.get(x)) };
+        if new != old {
+            self.lat[v.index()] = new;
+            self.value_work.push(v);
+        }
+    }
+
     fn visit_term(&mut self, b: Block) {
         let f = self.f;
         let targets: Vec<Block> = match &f.block(b).term {
@@ -138,13 +157,15 @@ impl Solver<'_> {
                 if !self.exec_edge.insert((p, b)) {
                     continue;
                 }
-                if self.exec_block[b.index()] {
-                    for i in 0..phi_count(f, b) {
-                        self.update(f.block(b).insts[i], b);
+                // The phis of b read their entries from p.
+                if let Some(entries) = self.edge_entries.remove(&(p, b)) {
+                    for (v, x) in entries {
+                        self.lower_phi(v, x);
                     }
-                } else {
+                }
+                if !self.exec_block[b.index()] {
                     self.exec_block[b.index()] = true;
-                    for &v in &f.block(b).insts {
+                    for &v in &f.block(b).insts[phi_count(f, b)..] {
                         self.update(v, b);
                     }
                     self.visit_term(b);
@@ -156,6 +177,14 @@ impl Solver<'_> {
                         && self.exec_block[b.index()]
                     {
                         self.update(u, b);
+                    }
+                }
+                for i in 0..self.phi_users[v.index()].len() {
+                    let (u, p) = self.phi_users[v.index()][i];
+                    if let Some(b) = self.block_of[u.index()]
+                        && self.exec_edge.contains(&(p, b))
+                    {
+                        self.lower_phi(u, v);
                     }
                 }
                 for i in 0..self.term_users[v.index()].len() {
@@ -176,10 +205,20 @@ pub fn run(f: &mut Function) -> bool {
     let cfg = Cfg::new(f);
     let n = f.insts.len();
     let mut users = vec![vec![]; n];
+    let mut phi_users = vec![vec![]; n];
+    let mut edge_entries: HashMap<(Block, Block), Vec<(Value, Value)>> = HashMap::new();
     let mut term_users = vec![vec![]; n];
     for &b in &cfg.rpo {
         for &v in &f.block(b).insts {
-            f.inst(v).for_each_arg(|a| users[a.index()].push(v));
+            match f.inst(v) {
+                Inst::Phi(incoming) => {
+                    for &(p, x) in incoming {
+                        phi_users[x.index()].push((v, p));
+                        edge_entries.entry((p, b)).or_default().push((v, x));
+                    }
+                }
+                inst => inst.for_each_arg(|a| users[a.index()].push(v)),
+            }
         }
         if let Some(a) = f.block(b).term.arg() {
             term_users[a.index()].push(b);
@@ -191,6 +230,8 @@ pub fn run(f: &mut Function) -> bool {
         lat: vec![Lat::Top; n],
         block_of,
         users,
+        phi_users,
+        edge_entries,
         term_users,
         exec_block: vec![false; f.blocks.len()],
         exec_edge: HashSet::new(),

@@ -13,27 +13,51 @@
 //!   target allow it.
 
 use crate::util::{
-    Replacements, drop_phi_entries_if_no_edge, int_const, phis, remove_marked, rename_phi_pred, unique_succs,
+    Replacements, drop_phi_entries_if_no_edge, int_const, phi_count, phis, remove_marked, rename_phi_pred, unique_succs,
 };
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{Block, Function, Inst, Term, Value};
+use std::collections::HashMap;
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
     let mut changed = false;
+    // The graph of the function, shared by the steps while none of them
+    // changes a terminator or the blocks (most of them, most of the time).
+    let mut cfg: Option<Cfg> = None;
     // Every step makes the function smaller, so this ends; the bound is a
     // safety net.
     for _ in 0..10_000 {
-        let mut round = fold_terminators(f);
-        round |= fold_known_branches(f);
-        round |= remove_unreachable(f);
-        round |= simplify_phis(f);
-        round |= merge_blocks(f);
-        round |= skip_forwarders(f);
+        let mut round = false;
+        if fold_terminators(f) {
+            round = true;
+            cfg = None;
+        }
+        round |= step(f, &mut cfg, fold_known_branches);
+        let g = cfg.take().unwrap_or_else(|| Cfg::new(f));
+        let (dropped, renumbered) = remove_unreachable_in(f, &g);
+        round |= dropped || renumbered;
+        let g = if renumbered { Cfg::new(f) } else { g };
+        // Only phis change in simplify_phis: the graph stays.
+        round |= simplify_phis(f, &g);
+        cfg = Some(g);
+        round |= step(f, &mut cfg, merge_blocks);
+        round |= step(f, &mut cfg, skip_forwarders);
         if !round {
             break;
         }
         changed = true;
+    }
+    changed
+}
+
+/// Runs a step with the graph of `f` (made if it is not there), which it
+/// keeps unless the step changed something.
+fn step(f: &mut Function, cfg: &mut Option<Cfg>, run: fn(&mut Function, &Cfg) -> bool) -> bool {
+    let g = cfg.take().unwrap_or_else(|| Cfg::new(f));
+    let changed = run(f, &g);
+    if !changed {
+        *cfg = Some(g);
     }
     changed
 }
@@ -68,9 +92,7 @@ fn fold_terminators(f: &mut Function) -> bool {
 /// decided. A block entered by one edge only, the `then` edge of `br c, t, e`,
 /// runs with `c` true, and so does every block it dominates (`false` on the
 /// `else` side); a branch on `c` there always goes the same way.
-fn fold_known_branches(f: &mut Function) -> bool {
-    let cfg = Cfg::new(f);
-    let dom = DomTree::new(&cfg);
+fn fold_known_branches(f: &mut Function, cfg: &Cfg) -> bool {
     let mut fact: Vec<Option<(Value, bool)>> = vec![None; f.blocks.len()];
     for &b in &cfg.rpo {
         let mut edges = cfg.preds[b.index()].iter().filter(|&&p| cfg.reachable(p));
@@ -81,26 +103,50 @@ fn fold_known_branches(f: &mut Function) -> bool {
             fact[b.index()] = Some((c, b == t));
         }
     }
-    let mut folds = vec![];
+    // A block knows its condition from the branch of its predecessor, which
+    // it cannot dominate (the entry has no predecessor): a branch is folded
+    // only when another branch reads the same condition. Most of the time
+    // none does, and the dominators are not needed.
+    let mut branches: HashMap<Value, u32> = HashMap::new();
     for &x in &cfg.rpo {
+        if let Term::Br(c, t, e) = f.block(x).term
+            && t != e
+        {
+            *branches.entry(c).or_default() += 1;
+        }
+    }
+    if !fact.iter().flatten().any(|(c, _)| branches.get(c).is_some_and(|&n| n > 1)) {
+        return false;
+    }
+    let dom = DomTree::new(cfg);
+    // The branches are visited down the dominator tree, with what the
+    // dominators of the block (itself included) know of each condition, the
+    // nearest one last: one walk, however deep the tree is.
+    let mut known: HashMap<Value, Vec<bool>> = HashMap::new();
+    let mut folds = vec![];
+    let mut stack: Vec<(Block, bool)> = cfg.rpo.first().map(|&entry| (entry, false)).into_iter().collect();
+    while let Some((x, leaving)) = stack.pop() {
+        let own = fact[x.index()];
+        if leaving {
+            if let Some((c, _)) = own {
+                known.get_mut(&c).and_then(Vec::pop);
+            }
+            continue;
+        }
+        if let Some((c, value)) = own {
+            known.entry(c).or_default().push(value);
+        }
+        stack.push((x, true));
+        stack.extend(dom.children[x.index()].iter().rev().map(|&c| (c, false)));
         let Term::Br(c, t, e) = f.block(x).term else { continue };
         if t == e {
             continue;
         }
-        let mut d = x;
-        loop {
-            if let Some((c2, value)) = fact[d.index()]
-                && c2 == c
-            {
-                folds.push((x, if value { t } else { e }));
-                break;
-            }
-            match dom.idom[d.index()] {
-                Some(up) if up != d => d = up,
-                _ => break,
-            }
+        if let Some(&value) = known.get(&c).and_then(|v| v.last()) {
+            folds.push((x, if value { t } else { e }));
         }
     }
+    folds.sort_by_key(|&(x, _)| cfg.order[x.index()]);
     for &(x, to) in &folds {
         let old = unique_succs(f, x);
         f.block_mut(x).term = Term::Jump(to);
@@ -115,10 +161,20 @@ fn fold_known_branches(f: &mut Function) -> bool {
 /// order, and drops the phi entries of edges that do not exist. Returns
 /// whether the function changed.
 pub(crate) fn remove_unreachable(f: &mut Function) -> bool {
-    let cfg = Cfg::new(f);
+    let (dropped, renumbered) = remove_unreachable_in(f, &Cfg::new(f));
+    dropped || renumbered
+}
+
+/// [`remove_unreachable`], with the graph of `f`. Returns whether phi entries
+/// were dropped, and whether blocks were removed (the graph is then that of
+/// another function).
+fn remove_unreachable_in(f: &mut Function, cfg: &Cfg) -> (bool, bool) {
     let mut changed = false;
     // Phi entries for blocks that are not reachable predecessors.
     for &b in &cfg.rpo {
+        if phi_count(f, b) == 0 {
+            continue;
+        }
         let preds = cfg.live_preds(b);
         for v in phis(f, b) {
             if let Inst::Phi(incoming) = f.inst_mut(v) {
@@ -129,7 +185,7 @@ pub(crate) fn remove_unreachable(f: &mut Function) -> bool {
         }
     }
     if cfg.rpo.len() == f.blocks.len() {
-        return changed;
+        return (changed, false);
     }
     let mut new_index: Vec<Option<Block>> = vec![None; f.blocks.len()];
     let mut next = 0;
@@ -159,17 +215,18 @@ pub(crate) fn remove_unreachable(f: &mut Function) -> bool {
             }
         }
     }
-    true
+    (changed, true)
 }
 
 /// Replaces phis whose incoming values (other than the phi itself) are all
 /// the same value.
-fn simplify_phis(f: &mut Function) -> bool {
-    let cfg = Cfg::new(f);
+fn simplify_phis(f: &mut Function, cfg: &Cfg) -> bool {
     let mut repl = Replacements::new(f);
     let mut dead = vec![false; f.insts.len()];
+    let mut any = false;
     for &b in &cfg.rpo {
-        for v in phis(f, b) {
+        for i in 0..phi_count(f, b) {
+            let v = f.block(b).insts[i];
             let Inst::Phi(incoming) = f.inst(v) else { unreachable!() };
             let mut only = None;
             let mut several = false;
@@ -187,8 +244,12 @@ fn simplify_phis(f: &mut Function) -> bool {
             if let (Some(x), false) = (only, several) {
                 repl.set(v, x);
                 dead[v.index()] = true;
+                any = true;
             }
         }
+    }
+    if !any {
+        return false;
     }
     repl.apply(f);
     remove_marked(f, &dead)
@@ -196,11 +257,10 @@ fn simplify_phis(f: &mut Function) -> bool {
 
 /// Merges blocks into their single predecessor, when that predecessor jumps
 /// to them unconditionally.
-fn merge_blocks(f: &mut Function) -> bool {
+fn merge_blocks(f: &mut Function, cfg: &Cfg) -> bool {
     // One pass: merging `b` into `p` gives the edges of `b` to `p` and
     // changes no count of incoming edges, so the graph is computed once; the
     // phis of the merged blocks are replaced together at the end.
-    let cfg = Cfg::new(f);
     let mut repl = Replacements::new(f);
     let mut merged = vec![false; f.blocks.len()];
     let mut changed = false;
@@ -237,9 +297,8 @@ fn merge_blocks(f: &mut Function) -> bool {
 
 /// Skips blocks that hold nothing but a jump: their predecessors go straight
 /// to the target, when the phis of the target allow it.
-fn skip_forwarders(f: &mut Function) -> bool {
+fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
     // One pass, the predecessors kept up to date as blocks are skipped.
-    let cfg = Cfg::new(f);
     let mut live_preds: Vec<Option<Vec<Block>>> = vec![None; f.blocks.len()];
     let mut changed = false;
     for &b in &cfg.rpo {
