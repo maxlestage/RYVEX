@@ -30,6 +30,7 @@ ryvex-cache = { path = "../ryvex-cache" }
 ryvex-llvm = { path = "../ryvex-llvm" }
 ryvex-wasm-import = { path = "../ryvex-wasm-import" }
 ryvex-c = { path = "../ryvex-c" }
+ryvex-jvm = { path = "../ryvex-jvm" }
 
 [lints]
 workspace = true

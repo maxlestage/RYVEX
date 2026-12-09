@@ -1,0 +1,977 @@
+//! Bytecode to the IR, one method at a time.
+//!
+//! - The operand stack is tracked as SSA values while the code is read.
+//!   Where control joins with values on the stack (a conditional
+//!   expression), the block gets one phi per value. Blocks are translated
+//!   in the order control reaches them, so the types on the stack at the
+//!   start of a block are those of the first edge that leads to it; the
+//!   other edges must agree.
+//! - Local variables are slots of the frame, one per variable and type
+//!   used; the optimizer promotes them to values.
+//! - Exceptions: a method returns the pending exception beside its result
+//!   (see `emit`). After each call, and where an instruction throws, a
+//!   non-null exception goes to a dispatch block made for the handlers
+//!   that cover the instruction: it tests the class of the exception
+//!   against each `catch`, in the order of the exception table (JVMS
+//!   2.10), and returns the exception to the caller when none matches.
+//! - Checks: null references, array indices, array sizes, casts, stores
+//!   into arrays of references and integer division by zero throw the
+//!   exceptions of the JVM. Division of the smallest integer by -1 wraps.
+//!   Shift counts are masked. Floats convert to integers by saturation,
+//!   NaN giving 0, which is what the casts of the IR do.
+//! - Classes are initialized at the first `new`, static call or static
+//!   field access from outside the class and its subclasses (JVMS 5.5).
+//! - `monitorenter` and `monitorexit` only check their operand: there is
+//!   one thread.
+
+use crate::Error;
+use crate::bytecode::{self as bc, Insn};
+use crate::classfile::{self as cf, Class, Constant};
+use crate::descriptor::{self, JType};
+use crate::emit::{Fb, V};
+use crate::world::*;
+use ryvex_ir::{Block, Function, Inst, Term, Type, Value};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use Type::{F32, F64, I8, I16, I32, I64, Ptr};
+
+/// A block of bytecode: where it starts in the IR and what flows in.
+struct JBlock {
+    ir: Block,
+    /// One phi per value on the stack at the start.
+    phis: Vec<Value>,
+    incoming: Vec<(Block, Vec<Value>)>,
+    done: bool,
+}
+
+/// The block that finds the handler of an exception thrown under a given
+/// list of handlers.
+struct Dispatch {
+    block: Block,
+    phi: Value,
+    incoming: Vec<(Block, Value)>,
+}
+
+pub(crate) struct Tx<'a> {
+    pub w: &'a World<'a>,
+    pub f: &'a Fb<'a>,
+    pub class: &'a Rc<ClassInfo>,
+    pub file: &'a Class,
+    method: &'a cf::Method,
+    code: &'a cf::Code,
+    leaders: HashSet<u32>,
+    blocks: HashMap<u32, JBlock>,
+    work: Vec<u32>,
+    pub stack: Vec<V<'a>>,
+    locals: HashMap<(u32, Type), V<'a>>,
+    dispatch: HashMap<Vec<usize>, Dispatch>,
+    /// The offset of the instruction being translated.
+    pub pc: u32,
+}
+
+/// Generates the function of a method.
+pub(crate) fn method(w: &World<'_>, class: &Rc<ClassInfo>, index: usize) -> Result<Function, Error> {
+    let m = &class.methods[index];
+    let (params, ret) = ir_signature(&m.desc, m.is_static());
+    let name = class.method_symbol(index);
+    let shown = format!("{}.{}{}", descriptor::dotted(&class.name), m.name, m.desc);
+    let mut f = Fb::new(w, &name, &params, ret, true);
+    f.method = (m.name.clone(), m.desc.clone());
+    f.class = class.name.clone();
+    match &m.body {
+        Body::Native(body) => body(&f),
+        Body::Lambda(lambda) => crate::indy::lambda_body(&f, class, lambda)?,
+        Body::Abstract => return Err(Error::new(format!("{shown} is abstract and is called"))),
+        Body::Missing => return Err(Error::new(format!("{shown} is a native method, which is not supported"))),
+        Body::Code => {
+            let file = &w.input[class.file.expect("bytecode comes from a class file")];
+            let method = &file.methods[index];
+            let code = method.code.as_ref().expect("the body is bytecode");
+            let mut tx = Tx {
+                w,
+                f: &f,
+                class,
+                file,
+                method,
+                code,
+                leaders: HashSet::new(),
+                blocks: HashMap::new(),
+                work: vec![],
+                stack: vec![],
+                locals: HashMap::new(),
+                dispatch: HashMap::new(),
+                pc: 0,
+            };
+            tx.run()?;
+        }
+    }
+    Ok(f.finish())
+}
+
+type Res<T> = Result<T, Error>;
+
+impl<'a> Tx<'a> {
+    /// An error at the instruction being translated.
+    pub fn error(&self, msg: impl std::fmt::Display) -> Error {
+        Error::new(format!(
+            "{}.{}{} at {}: {msg}",
+            descriptor::dotted(&self.class.name),
+            self.method.name,
+            self.method.descriptor,
+            self.pc
+        ))
+    }
+
+    pub fn err<T>(&self, msg: impl std::fmt::Display) -> Res<T> {
+        Err(self.error(msg))
+    }
+
+    /// Says where an error of the class file or of the classes comes from.
+    pub fn at<T>(&self, r: Res<T>) -> Res<T> {
+        r.map_err(|e| self.error(e))
+    }
+
+    pub fn load_class(&self, name: &str) -> Res<Rc<ClassInfo>> {
+        self.at(self.w.class(name))
+    }
+
+    pub fn push(&mut self, v: V<'a>) {
+        self.stack.push(v)
+    }
+
+    pub fn pop(&mut self, ty: Type) -> Res<V<'a>> {
+        match self.stack.pop() {
+            Some(v) if v.ty() == ty => Ok(v),
+            Some(v) => self.err(format!("the operand stack holds an {} where an {ty} is expected", v.ty())),
+            None => self.err("the operand stack is empty"),
+        }
+    }
+
+    fn pop_any(&mut self) -> Res<V<'a>> {
+        match self.stack.pop() {
+            Some(v) => Ok(v),
+            None => self.err("the operand stack is empty"),
+        }
+    }
+
+    /// The slot of a local variable holding a value of type `ty`.
+    fn local(&mut self, n: u32, ty: Type) -> V<'a> {
+        let f = self.f;
+        *self.locals.entry((n, ty)).or_insert_with(|| f.slot(8, 8))
+    }
+
+    /// The IR block of the bytecode at `pc`, reached from the current block
+    /// with the current stack.
+    fn edge(&mut self, pc: u32) -> Res<Block> {
+        let f = self.f;
+        let types: Vec<Type> = self.stack.iter().map(|v| v.ty()).collect();
+        let values: Vec<Value> = self.stack.iter().map(|v| v.v).collect();
+        if let Entry::Vacant(entry) = self.blocks.entry(pc) {
+            let ir = f.block();
+            let phis = types.iter().map(|&t| f.phi(ir, t)).collect();
+            entry.insert(JBlock { ir, phis, incoming: vec![], done: false });
+            self.work.push(pc);
+        }
+        let block = &self.blocks[&pc];
+        let expected: Vec<Type> = block.phis.iter().map(|&p| f.ty(p)).collect();
+        if expected != types {
+            return self.err(format!("the operand stack does not have the same shape on every path to {pc}"));
+        }
+        let from = f.current();
+        let block = self.blocks.get_mut(&pc).expect("just looked up");
+        if !block.incoming.iter().any(|(b, _)| *b == from) {
+            block.incoming.push((from, values));
+        }
+        Ok(block.ir)
+    }
+
+    /// Where an exception thrown by the current instruction goes: the
+    /// block, and the list of handlers it stands for.
+    fn landing(&mut self) -> Res<Vec<usize>> {
+        let pc = self.pc;
+        let key: Vec<usize> = (0..self.code.handlers.len())
+            .filter(|&i| (self.code.handlers[i].start..self.code.handlers[i].end).contains(&pc))
+            .collect();
+        if self.dispatch.contains_key(&key) {
+            return Ok(key);
+        }
+        let f = self.f;
+        let (saved_block, saved_stack) = (f.current(), std::mem::take(&mut self.stack));
+        let block = f.block();
+        let phi = f.phi(block, Ptr);
+        self.dispatch.insert(key.clone(), Dispatch { block, phi, incoming: vec![] });
+        f.switch_to(block);
+        let e = f.wrap(phi);
+        let mut caught = false;
+        for &i in &key {
+            let h = self.code.handlers[i].clone();
+            self.stack = vec![e];
+            if h.catch_type == 0 {
+                let target = self.edge(h.target)?;
+                f.jump(target);
+                caught = true;
+                break;
+            }
+            let name = self.at(self.file.class_name(h.catch_type))?;
+            let class = self.load_class(&name)?;
+            let matches = f.h("instanceof", &[e, f.addr(class.symbol())]).ne(0);
+            let target = self.edge(h.target)?;
+            let next = f.block();
+            f.br(matches, target, next);
+            f.switch_to(next);
+        }
+        if !caught {
+            f.throw(e);
+        }
+        f.switch_to(saved_block);
+        self.stack = saved_stack;
+        Ok(key)
+    }
+
+    /// Throws `exc` from the current instruction; the current block ends.
+    pub fn throw(&mut self, exc: V<'a>) -> Res<()> {
+        let key = self.landing()?;
+        let d = self.dispatch.get_mut(&key).expect("made by landing");
+        d.incoming.push((self.f.current(), exc.v));
+        self.f.jump(d.block);
+        Ok(())
+    }
+
+    /// After a call: goes on if `exc` is null, throws it otherwise.
+    pub fn check(&mut self, exc: V<'a>) -> Res<()> {
+        let f = self.f;
+        let key = self.landing()?;
+        let next = f.block();
+        let d = self.dispatch.get_mut(&key).expect("made by landing");
+        d.incoming.push((f.current(), exc.v));
+        f.br(exc.ne(0), d.block, next);
+        f.switch_to(next);
+        Ok(())
+    }
+
+    /// Throws the exception `make` builds if `cond` holds.
+    fn guard(&mut self, cond: V<'a>, make: impl FnOnce(&'a Fb<'a>) -> V<'a>) -> Res<()> {
+        let f = self.f;
+        let (bad, ok) = (f.block(), f.block());
+        f.br(cond, bad, ok);
+        f.switch_to(bad);
+        let e = make(f);
+        self.throw(e)?;
+        f.switch_to(ok);
+        Ok(())
+    }
+
+    pub fn null_check(&mut self, v: V<'a>) -> Res<()> {
+        self.guard(v.eq(0), |f| f.h("throw_npe", &[]))
+    }
+
+    /// Calls a Java function; an exception goes to the handlers.
+    pub fn call(&mut self, symbol: &str, args: &[V<'a>], ret: Option<Type>) -> Res<V<'a>> {
+        let (result, exc) = self.f.try_call(symbol, args, ret);
+        self.check(exc)?;
+        Ok(result)
+    }
+
+    /// Calls a Java function of the runtime.
+    fn helper(&mut self, name: &str, args: &[V<'a>], ret: Option<Type>) -> Res<V<'a>> {
+        let symbol = self.w.helper(name);
+        self.call(&symbol, args, ret)
+    }
+
+    /// Initializes `class` if this may be its first use (JVMS 5.5): the
+    /// class of the method and its superclasses are initialized already.
+    pub fn init(&mut self, class: &Rc<ClassInfo>) -> Res<()> {
+        if !class.needs_init || class.id == self.class.id || !class.is_interface() && self.class.is_subclass_of(class) {
+            return Ok(());
+        }
+        let f = self.f;
+        let (first, done) = (f.block(), f.block());
+        let state = f.addr(class.statics_symbol()).load(I8, 0);
+        f.br(state.ne(1), first, done);
+        f.switch_to(first);
+        let (_, exc) = f.try_call(&self.w.init_fn(class), &[], None);
+        self.check(exc)?;
+        f.jump(done);
+        f.switch_to(done);
+        Ok(())
+    }
+
+    fn run(&mut self) -> Res<()> {
+        let f = self.f;
+        let insns = match bc::decode(&self.code.bytes) {
+            Ok(i) => i,
+            Err((pc, msg)) => {
+                self.pc = pc;
+                return self.err(msg);
+            }
+        };
+        let index: HashMap<u32, usize> = insns.iter().enumerate().map(|(i, x)| (x.pc, i)).collect();
+        for (i, x) in insns.iter().enumerate() {
+            self.pc = x.pc;
+            let mut targets: Vec<u32> = x.cases.iter().map(|c| c.1).collect();
+            if x.is_branch() || matches!(x.op, bc::TABLESWITCH | bc::LOOKUPSWITCH) {
+                targets.push(x.a as u32);
+            }
+            if x.is_branch() && x.op != bc::GOTO {
+                match insns.get(i + 1) {
+                    Some(next) => targets.push(next.pc),
+                    None => return self.err("the code ends with a conditional branch"),
+                }
+            }
+            for t in targets {
+                if !index.contains_key(&t) {
+                    return self.err(format!("a branch goes to {t}, inside an instruction"));
+                }
+                self.leaders.insert(t);
+            }
+        }
+        for h in &self.code.handlers {
+            if !index.contains_key(&h.target) {
+                return self.err(format!("a handler starts at {}, inside an instruction", h.target));
+            }
+            self.leaders.insert(h.target);
+        }
+
+        // The parameters go to their local variables.
+        self.pc = 0;
+        let (params, _) = descriptor::method_type(&self.method.descriptor).expect("checked by the parser");
+        let mut types: Vec<Type> = if self.method.access & cf::ACC_STATIC != 0 { vec![] } else { vec![Ptr] };
+        types.extend(params.iter().map(|p| p.stack()));
+        let mut n = 0;
+        for (i, &t) in types.iter().enumerate() {
+            self.local(n, t).store(0, f.param(i));
+            n += if matches!(t, I64 | F64) { 2 } else { 1 };
+        }
+        if n > self.code.max_locals as u32 {
+            return self.err("the parameters do not fit in the local variables");
+        }
+        let start = self.edge(0)?;
+        f.jump(start);
+
+        while let Some(pc) = self.work.pop() {
+            let block = self.blocks.get_mut(&pc).expect("queued by edge");
+            if std::mem::replace(&mut block.done, true) {
+                continue;
+            }
+            f.switch_to(block.ir);
+            self.stack = block.phis.iter().map(|&p| f.wrap(p)).collect();
+            let mut i = index[&pc];
+            loop {
+                self.pc = insns[i].pc;
+                if self.insn(&insns[i])? {
+                    break;
+                }
+                i += 1;
+                let Some(next) = insns.get(i) else {
+                    return self.err("control runs past the end of the code");
+                };
+                if self.leaders.contains(&next.pc) {
+                    let target = self.edge(next.pc)?;
+                    f.jump(target);
+                    break;
+                }
+            }
+        }
+
+        for b in self.blocks.values() {
+            for (i, &phi) in b.phis.iter().enumerate() {
+                f.set_phi(phi, b.incoming.iter().map(|(from, values)| (*from, values[i])).collect());
+            }
+        }
+        for d in self.dispatch.values() {
+            f.set_phi(d.phi, d.incoming.clone());
+        }
+        Ok(())
+    }
+
+    fn binary(&mut self, ty: Type, op: impl FnOnce(V<'a>, V<'a>) -> V<'a>) -> Res<()> {
+        let b = self.pop(ty)?;
+        let a = self.pop(ty)?;
+        self.push(op(a, b));
+        Ok(())
+    }
+
+    /// A shift: the count is an `int`, of which 5 or 6 bits count.
+    fn shift(&mut self, ty: Type, op: impl FnOnce(V<'a>, V<'a>) -> V<'a>) -> Res<()> {
+        let count = self.pop(I32)?;
+        let a = self.pop(ty)?;
+        let count = (count & (ty.bits() as i64 - 1)).zext(ty);
+        self.push(op(a, count));
+        Ok(())
+    }
+
+    fn convert(&mut self, from: Type, op: impl FnOnce(V<'a>) -> V<'a>) -> Res<()> {
+        let a = self.pop(from)?;
+        self.push(op(a));
+        Ok(())
+    }
+
+    /// `idiv`, `irem`, `ldiv`, `lrem`: a zero divisor throws; the smallest
+    /// integer divided by -1 is itself, with a remainder of 0.
+    fn divide(&mut self, ty: Type, rem: bool) -> Res<()> {
+        let b = self.pop(ty)?;
+        let a = self.pop(ty)?;
+        self.guard(b.eq(0), |f| f.h("throw_arith", &[]))?;
+        let f = self.f;
+        let minus_one = b.eq(-1);
+        let safe = f.select(minus_one, f.iconst(ty, 1), b);
+        self.push(if rem { a.srem(safe) } else { f.select(minus_one, a.neg(), a.sdiv(safe)) });
+        Ok(())
+    }
+
+    /// `fcmpl`, `fcmpg`, `dcmpl`, `dcmpg`: -1, 0 or 1; `nan` when an
+    /// operand is NaN.
+    fn float_compare(&mut self, ty: Type, nan: i64) -> Res<()> {
+        let b = self.pop(ty)?;
+        let a = self.pop(ty)?;
+        let f = self.f;
+        let (minus, zero, one) = (f.i32(-1), f.i32(0), f.i32(1));
+        self.push(if nan > 0 {
+            f.select(a.folt(b), minus, f.select(a.foeq(b), zero, one))
+        } else {
+            f.select(a.fogt(b), one, f.select(a.foeq(b), zero, minus))
+        });
+        Ok(())
+    }
+
+    /// The address of the element `index` of `array`, after the checks.
+    fn element(&mut self, array: V<'a>, index: V<'a>, size: i64) -> Res<V<'a>> {
+        self.null_check(array)?;
+        let len = self.f.len(array);
+        self.guard(index.uge(len), |f| f.h("throw_index", &[index, len]))?;
+        Ok(self.f.data(array).index(index, size))
+    }
+
+    fn array_load(&mut self, storage: Type, unsigned: bool) -> Res<()> {
+        let index = self.pop(I32)?;
+        let array = self.pop(Ptr)?;
+        let v = self.element(array, index, storage.bytes() as i64)?.load(storage, 0);
+        self.push(widen(v, unsigned));
+        Ok(())
+    }
+
+    fn array_store(&mut self, storage: Type) -> Res<()> {
+        let value = self.pop(stack_type(storage))?;
+        let index = self.pop(I32)?;
+        let array = self.pop(Ptr)?;
+        let at = self.element(array, index, storage.bytes() as i64)?;
+        if storage == Ptr {
+            self.helper("store_check", &[array, value], None)?;
+        }
+        at.store(0, value.trunc(storage));
+        Ok(())
+    }
+
+    /// A conditional branch to `target`, else to the next instruction.
+    fn branch(&mut self, cond: V<'a>, target: u32, next: u32) -> Res<bool> {
+        let then = self.edge(target)?;
+        let other = self.edge(next)?;
+        if then == other {
+            self.f.jump(then);
+        } else {
+            self.f.br(cond, then, other);
+        }
+        Ok(true)
+    }
+
+    /// The class a `Class` constant names.
+    fn class_at(&mut self, index: i32) -> Res<Rc<ClassInfo>> {
+        let name = self.at(self.file.class_name(index as u16))?;
+        self.load_class(&name)
+    }
+
+    fn field(&mut self, op: u8, index: i32) -> Res<()> {
+        let f = self.f;
+        let (class, name, desc, _) = self.at(self.file.member_ref(index as u16))?;
+        let class = self.load_class(&class)?;
+        let Some((owner, i)) = self.w.find_field(&class, &name, &desc) else {
+            return self
+                .err(format!("the class {} has no field {name} of type {desc}", descriptor::dotted(&class.name)));
+        };
+        let field = &owner.fields[i];
+        let (storage, offset) = (field.ty.storage(), field.offset as i32);
+        let is_static = op <= bc::GETSTATIC + 1;
+        if is_static != field.is_static {
+            return self.err(format!(
+                "the field {}.{name} is {}static",
+                descriptor::dotted(&owner.name),
+                if is_static { "not " } else { "" }
+            ));
+        }
+        let is_put = (op - bc::GETSTATIC) % 2 == 1;
+        let value = if is_put { Some(self.pop(field.ty.stack())?) } else { None };
+        let base = if is_static {
+            self.init(&owner)?;
+            f.addr(owner.statics_symbol())
+        } else {
+            let object = self.pop(Ptr)?;
+            self.null_check(object)?;
+            object
+        };
+        match value {
+            Some(v) => {
+                let v = if field.ty == JType::Boolean { v & 1 } else { v };
+                base.store(offset, v.trunc(storage));
+            }
+            None => self.push(widen(base.load(storage, offset), field.ty.unsigned())),
+        }
+        Ok(())
+    }
+
+    fn invoke(&mut self, op: u8, index: i32) -> Res<()> {
+        let f = self.f;
+        let (class_name, name, desc, _) = self.at(self.file.member_ref(index as u16))?;
+        let class = self.load_class(&class_name)?;
+        let Some((params, ret)) = descriptor::method_type(&desc) else {
+            return self.err(format!("bad method descriptor {desc}"));
+        };
+        let shown = format!("{}.{name}{desc}", descriptor::dotted(&class.name));
+        let Some((mut owner, mut m)) = self.w.find_method(&class, &name, &desc) else {
+            let place = if class.library { "the class library" } else { "the program" };
+            return self.err(format!("{shown} is not in {place}"));
+        };
+        let is_static = op == 0xb8;
+        if owner.methods[m].is_static() != is_static {
+            return self.err(format!("{shown} is {}static", if is_static { "not " } else { "" }));
+        }
+        let mut args = vec![];
+        for p in params.iter().rev() {
+            args.push(self.pop(p.stack())?);
+        }
+        if !is_static {
+            args.push(self.pop(Ptr)?);
+        }
+        args.reverse();
+        let ret = (ret != JType::Void).then(|| ret.stack());
+        let result = if is_static {
+            self.init(&owner)?;
+            self.call(&self.w.method_fn(&owner, m), &args, ret)?
+        } else {
+            self.null_check(args[0])?;
+            let method = &owner.methods[m];
+            let direct = op == 0xb7
+                || method.access & (cf::ACC_PRIVATE | cf::ACC_FINAL) != 0
+                || owner.access & cf::ACC_FINAL != 0 && !owner.is_array();
+            if op == 0xb7
+                && name != "<init>"
+                && !class.is_interface()
+                && class.id != self.class.id
+                && self.class.is_subclass_of(&class)
+                && let Some(parent) = &self.class.super_class
+            {
+                // `super.m()`: the method of the superclass (JVMS
+                // `invokespecial`).
+                match self.w.find_method(parent, &name, &desc) {
+                    Some(found) => (owner, m) = found,
+                    None => return self.err(format!("{shown} is not in a superclass")),
+                }
+            }
+            if direct {
+                if matches!(owner.methods[m].body, Body::Abstract) {
+                    return self.err(format!("{shown} is abstract and is called directly"));
+                }
+                self.call(&self.w.method_fn(&owner, m), &args, ret)?
+            } else {
+                let object_class = args[0].load(Ptr, 0);
+                let target = if op == 0xb9 && owner.is_interface() {
+                    let selector = self.w.selector(&name, &desc);
+                    f.h("itable", &[object_class, f.i64(selector as i64)])
+                } else {
+                    // A method of a class, `Object` for one called through
+                    // an interface.
+                    let Some(slot) = class.vslot(&name, &desc) else {
+                        return self.err(format!("{shown} is not a virtual method"));
+                    };
+                    self.w.call_virtual(&name, &desc);
+                    object_class.load(Ptr, CLASS_VTABLE + 8 * slot as i32)
+                };
+                let (ir_ret, _) = crate::emit::signature(ret, true);
+                let call = f.push(Inst::CallInd(target.v, args.iter().map(|a| a.v).collect(), false), ir_ret);
+                let exc = match ret {
+                    None => call,
+                    Some(_) => f.push(Inst::Result(call, 1), Some(Ptr)),
+                };
+                self.check(f.wrap(exc))?;
+                f.wrap(call)
+            }
+        };
+        if ret.is_some() {
+            self.push(result);
+        }
+        Ok(())
+    }
+
+    fn constant(&mut self, index: i32, wide: bool) -> Res<()> {
+        let f = self.f;
+        let v = match (self.at(self.file.constant(index as u16))?, wide) {
+            (Constant::Integer(x), false) => f.i32(*x as i64),
+            (Constant::Float(x), false) => f.fconst(F32, *x as f64),
+            (Constant::Long(x), true) => f.i64(*x),
+            (Constant::Double(x), true) => f.fconst(F64, *x),
+            (Constant::String(s), false) => f.addr(self.w.string(&self.at(self.file.utf16(*s))?)),
+            (Constant::Class(_), false) => {
+                self.load_class("java/lang/Class")?;
+                f.addr(self.class_at(index)?.symbol())
+            }
+            (Constant::MethodHandle(..), false) => return self.err("ldc of a method handle is not supported"),
+            (Constant::MethodType(_), false) => return self.err("ldc of a method type is not supported"),
+            (Constant::Dynamic(..), _) => return self.err("dynamically computed constants are not supported"),
+            _ => return self.err(format!("ldc of the constant {index}, which cannot be loaded")),
+        };
+        self.push(v);
+        Ok(())
+    }
+
+    /// Whether the value on the stack takes two entries in the JVM.
+    fn wide(v: V<'a>) -> bool {
+        matches!(v.ty(), I64 | F64)
+    }
+
+    /// Translates one instruction; `true` when control does not go on to
+    /// the next one.
+    fn insn(&mut self, x: &Insn) -> Res<bool> {
+        let f = self.f;
+        let a = x.a;
+        match x.op {
+            0x00 => {}
+            0x01 => self.push(f.null()),
+            0x02..=0x08 => self.push(f.i32(x.op as i64 - 3)),
+            0x09 | 0x0a => self.push(f.i64(x.op as i64 - 9)),
+            0x0b..=0x0d => self.push(f.fconst(F32, (x.op - 0x0b) as f64)),
+            0x0e | 0x0f => self.push(f.fconst(F64, (x.op - 0x0e) as f64)),
+            bc::BIPUSH | bc::SIPUSH => self.push(f.i32(a as i64)),
+            bc::LDC | bc::LDC_W => self.constant(a, false)?,
+            bc::LDC2_W => self.constant(a, true)?,
+            // Loads and stores of local variables.
+            0x15..=0x2d => {
+                let (kind, n) = if x.op <= 0x19 {
+                    (x.op - 0x15, a as u32)
+                } else {
+                    ((x.op - 0x1a) / 4, ((x.op - 0x1a) % 4) as u32)
+                };
+                let ty = [I32, I64, F32, F64, Ptr][kind as usize];
+                let v = self.local(n, ty).load(ty, 0);
+                self.push(v);
+            }
+            0x36..=0x4e => {
+                let (kind, n) = if x.op <= 0x3a {
+                    (x.op - 0x36, a as u32)
+                } else {
+                    ((x.op - 0x3b) / 4, ((x.op - 0x3b) % 4) as u32)
+                };
+                let ty = [I32, I64, F32, F64, Ptr][kind as usize];
+                let v = self.pop(ty)?;
+                self.local(n, ty).store(0, v);
+            }
+            0x2e => self.array_load(I32, false)?,
+            0x2f => self.array_load(I64, false)?,
+            0x30 => self.array_load(F32, false)?,
+            0x31 => self.array_load(F64, false)?,
+            0x32 => self.array_load(Ptr, false)?,
+            0x33 => self.array_load(I8, false)?,
+            0x34 => self.array_load(I16, true)?,
+            0x35 => self.array_load(I16, false)?,
+            0x4f => self.array_store(I32)?,
+            0x50 => self.array_store(I64)?,
+            0x51 => self.array_store(F32)?,
+            0x52 => self.array_store(F64)?,
+            0x53 => self.array_store(Ptr)?,
+            0x54 => self.array_store(I8)?,
+            0x55 | 0x56 => self.array_store(I16)?,
+            // The stack (JVMS 6.5, `pop` to `swap`): a long or a double is
+            // one value here and two entries there.
+            0x57 => {
+                let v = self.pop_any()?;
+                if Self::wide(v) {
+                    return self.err("pop of a long or a double");
+                }
+            }
+            0x58 => {
+                let v = self.pop_any()?;
+                if !Self::wide(v) {
+                    self.pop_any()?;
+                }
+            }
+            0x59 => {
+                let v = self.pop_any()?;
+                self.stack.extend([v, v]);
+            }
+            0x5a => {
+                let v1 = self.pop_any()?;
+                let v2 = self.pop_any()?;
+                self.stack.extend([v1, v2, v1]);
+            }
+            0x5b => {
+                let v1 = self.pop_any()?;
+                let v2 = self.pop_any()?;
+                if Self::wide(v2) {
+                    self.stack.extend([v1, v2, v1]);
+                } else {
+                    let v3 = self.pop_any()?;
+                    self.stack.extend([v1, v3, v2, v1]);
+                }
+            }
+            0x5c => {
+                let v1 = self.pop_any()?;
+                if Self::wide(v1) {
+                    self.stack.extend([v1, v1]);
+                } else {
+                    let v2 = self.pop_any()?;
+                    self.stack.extend([v2, v1, v2, v1]);
+                }
+            }
+            0x5d => {
+                let v1 = self.pop_any()?;
+                let v2 = self.pop_any()?;
+                if Self::wide(v1) {
+                    self.stack.extend([v1, v2, v1]);
+                } else {
+                    let v3 = self.pop_any()?;
+                    self.stack.extend([v2, v1, v3, v2, v1]);
+                }
+            }
+            0x5e => {
+                let v1 = self.pop_any()?;
+                let v2 = self.pop_any()?;
+                if Self::wide(v1) && Self::wide(v2) {
+                    self.stack.extend([v1, v2, v1]);
+                } else if Self::wide(v1) {
+                    let v3 = self.pop_any()?;
+                    self.stack.extend([v1, v3, v2, v1]);
+                } else {
+                    let v3 = self.pop_any()?;
+                    if Self::wide(v3) {
+                        self.stack.extend([v2, v1, v3, v2, v1]);
+                    } else {
+                        let v4 = self.pop_any()?;
+                        self.stack.extend([v2, v1, v4, v3, v2, v1]);
+                    }
+                }
+            }
+            0x5f => {
+                let v1 = self.pop_any()?;
+                let v2 = self.pop_any()?;
+                self.stack.extend([v1, v2]);
+            }
+            // Arithmetic: integers wrap.
+            0x60 => self.binary(I32, |a, b| a + b)?,
+            0x61 => self.binary(I64, |a, b| a + b)?,
+            0x62 => self.binary(F32, |a, b| a.fadd(b))?,
+            0x63 => self.binary(F64, |a, b| a.fadd(b))?,
+            0x64 => self.binary(I32, |a, b| a - b)?,
+            0x65 => self.binary(I64, |a, b| a - b)?,
+            0x66 => self.binary(F32, |a, b| a.fsub(b))?,
+            0x67 => self.binary(F64, |a, b| a.fsub(b))?,
+            0x68 => self.binary(I32, |a, b| a * b)?,
+            0x69 => self.binary(I64, |a, b| a * b)?,
+            0x6a => self.binary(F32, |a, b| a.fmul(b))?,
+            0x6b => self.binary(F64, |a, b| a.fmul(b))?,
+            0x6c => self.divide(I32, false)?,
+            0x6d => self.divide(I64, false)?,
+            0x6e => self.binary(F32, |a, b| a.fdiv(b))?,
+            0x6f => self.binary(F64, |a, b| a.fdiv(b))?,
+            0x70 => self.divide(I32, true)?,
+            0x71 => self.divide(I64, true)?,
+            0x72 => self.binary(F32, |a, b| a.f.h("fmod", &[a.fext(), b.fext()]).ftrunc())?,
+            0x73 => self.binary(F64, |a, b| a.f.h("fmod", &[a, b]))?,
+            0x74 => self.convert(I32, |a| a.neg())?,
+            0x75 => self.convert(I64, |a| a.neg())?,
+            0x76 => self.convert(F32, |a| a.neg())?,
+            0x77 => self.convert(F64, |a| a.neg())?,
+            0x78 => self.shift(I32, |a, n| a << n)?,
+            0x79 => self.shift(I64, |a, n| a << n)?,
+            0x7a => self.shift(I32, |a, n| a >> n)?,
+            0x7b => self.shift(I64, |a, n| a >> n)?,
+            0x7c => self.shift(I32, |a, n| a.lshr(n))?,
+            0x7d => self.shift(I64, |a, n| a.lshr(n))?,
+            0x7e => self.binary(I32, |a, b| a & b)?,
+            0x7f => self.binary(I64, |a, b| a & b)?,
+            0x80 => self.binary(I32, |a, b| a | b)?,
+            0x81 => self.binary(I64, |a, b| a | b)?,
+            0x82 => self.binary(I32, |a, b| a ^ b)?,
+            0x83 => self.binary(I64, |a, b| a ^ b)?,
+            bc::IINC => {
+                let slot = self.local(a as u32, I32);
+                slot.store(0, slot.load(I32, 0) + x.b as i64);
+            }
+            // Conversions.
+            0x85 => self.convert(I32, |a| a.long())?,
+            0x86 => self.convert(I32, |a| a.to_float(F32))?,
+            0x87 => self.convert(I32, |a| a.to_float(F64))?,
+            0x88 => self.convert(I64, |a| a.int())?,
+            0x89 => self.convert(I64, |a| a.to_float(F32))?,
+            0x8a => self.convert(I64, |a| a.to_float(F64))?,
+            0x8b => self.convert(F32, |a| a.to_int(I32))?,
+            0x8c => self.convert(F32, |a| a.to_int(I64))?,
+            0x8d => self.convert(F32, |a| a.fext())?,
+            0x8e => self.convert(F64, |a| a.to_int(I32))?,
+            0x8f => self.convert(F64, |a| a.to_int(I64))?,
+            0x90 => self.convert(F64, |a| a.ftrunc())?,
+            0x91 => self.convert(I32, |a| a.trunc(I8).sext(I32))?,
+            0x92 => self.convert(I32, |a| a.trunc(I16).zext(I32))?,
+            0x93 => self.convert(I32, |a| a.trunc(I16).sext(I32))?,
+            // Comparisons.
+            0x94 => self.binary(I64, |a, b| a.sgt(b).zext(I32) - a.slt(b).zext(I32))?,
+            0x95 => self.float_compare(F32, -1)?,
+            0x96 => self.float_compare(F32, 1)?,
+            0x97 => self.float_compare(F64, -1)?,
+            0x98 => self.float_compare(F64, 1)?,
+            0x99..=0xa4 => {
+                let b = if x.op >= 0x9f { self.pop(I32)? } else { f.i32(0) };
+                let v = self.pop(I32)?;
+                let c = match (x.op - 0x99) % 6 {
+                    0 => v.eq(b),
+                    1 => v.ne(b),
+                    2 => v.slt(b),
+                    3 => v.sge(b),
+                    4 => v.sgt(b),
+                    _ => v.sle(b),
+                };
+                return self.branch(c, a as u32, self.next_pc(x)?);
+            }
+            0xa5 | 0xa6 => {
+                let b = self.pop(Ptr)?;
+                let v = self.pop(Ptr)?;
+                let c = if x.op == 0xa5 { v.eq(b) } else { v.ne(b) };
+                return self.branch(c, a as u32, self.next_pc(x)?);
+            }
+            bc::IFNULL | bc::IFNONNULL => {
+                let v = self.pop(Ptr)?;
+                let c = if x.op == bc::IFNULL { v.eq(0) } else { v.ne(0) };
+                return self.branch(c, a as u32, self.next_pc(x)?);
+            }
+            bc::GOTO => {
+                let target = self.edge(a as u32)?;
+                f.jump(target);
+                return Ok(true);
+            }
+            bc::JSR | bc::RET => return self.err("jsr and ret (subroutines of old class files) are not supported"),
+            bc::TABLESWITCH | bc::LOOKUPSWITCH => {
+                let key = self.pop(I32)?;
+                let default = self.edge(a as u32)?;
+                let mut cases = vec![];
+                for &(value, target) in &x.cases {
+                    cases.push((value as u32 as u64, self.edge(target)?));
+                }
+                f.term(Term::Switch(key.v, cases, default));
+                return Ok(true);
+            }
+            0xac..=0xb0 => {
+                let (_, ret) = descriptor::method_type(&self.method.descriptor).expect("checked by the parser");
+                let ty = [I32, I64, F32, F64, Ptr][(x.op - 0xac) as usize];
+                if ret == JType::Void || ret.stack() != ty {
+                    return self.err("a return of another type than the result of the method");
+                }
+                let v = self.pop(ty)?;
+                // What does not fit the declared type is cut (JVMS
+                // `ireturn`).
+                f.ret(match ret {
+                    JType::Boolean => v & 1,
+                    JType::Byte | JType::Short | JType::Char => widen(v.trunc(ret.storage()), ret.unsigned()),
+                    _ => v,
+                });
+                return Ok(true);
+            }
+            bc::RETURN => {
+                if !self.method.descriptor.ends_with('V') {
+                    return self.err("a return without a value in a method that has a result");
+                }
+                f.ret_void();
+                return Ok(true);
+            }
+            0xb2..=0xb5 => self.field(x.op, a)?,
+            0xb6..=0xb9 => self.invoke(x.op, a)?,
+            bc::INVOKEDYNAMIC => crate::indy::call_site(self, a as u16)?,
+            bc::NEW => {
+                let class = self.class_at(a)?;
+                if class.is_array() || class.access & (cf::ACC_ABSTRACT | cf::ACC_INTERFACE) != 0 {
+                    return self.err(format!("new of {}, which has no instances", descriptor::dotted(&class.name)));
+                }
+                self.init(&class)?;
+                self.push(f.h("new", &[f.addr(class.symbol())]));
+            }
+            bc::NEWARRAY | bc::ANEWARRAY => {
+                let name = if x.op == bc::NEWARRAY {
+                    match a {
+                        4..=11 => format!("[{}", b"ZCFDBSIJ"[a as usize - 4] as char),
+                        _ => return self.err(format!("newarray of the unknown type {a}")),
+                    }
+                } else {
+                    format!("[{}", JType::Ref(self.at(self.file.class_name(a as u16))?).descriptor())
+                };
+                let class = self.load_class(&name)?;
+                let len = self.pop(I32)?;
+                let array = self.helper("new_array", &[f.addr(class.symbol()), len], Some(Ptr))?;
+                self.push(array);
+            }
+            0xbe => {
+                let array = self.pop(Ptr)?;
+                self.null_check(array)?;
+                self.push(f.len(array));
+            }
+            bc::ATHROW => {
+                let e = self.pop(Ptr)?;
+                self.null_check(e)?;
+                self.throw(e)?;
+                return Ok(true);
+            }
+            bc::CHECKCAST => {
+                let class = self.class_at(a)?;
+                let object = self.pop(Ptr)?;
+                if class.name != "java/lang/Object" {
+                    self.helper("checkcast", &[object, f.addr(class.symbol())], None)?;
+                }
+                self.push(object);
+            }
+            bc::INSTANCEOF => {
+                let class = self.class_at(a)?;
+                let object = self.pop(Ptr)?;
+                self.push(f.h("instanceof", &[object, f.addr(class.symbol())]));
+            }
+            0xc2 | 0xc3 => {
+                let object = self.pop(Ptr)?;
+                self.null_check(object)?;
+            }
+            bc::MULTIANEWARRAY => {
+                let class = self.class_at(a)?;
+                let n = x.b as usize;
+                if n == 0 || n > class.name.bytes().take_while(|&c| c == b'[').count() {
+                    return self.err("multianewarray with more dimensions than its type");
+                }
+                let lengths = f.slot(4 * n as u32, 4);
+                for i in (0..n).rev() {
+                    let len = self.pop(I32)?;
+                    lengths.store(4 * i as i32, len);
+                }
+                let array = self.helper("new_multi", &[f.addr(class.symbol()), lengths, f.i32(n as i64)], Some(Ptr))?;
+                self.push(array);
+            }
+            op => return self.err(format!("the instruction {op:#04x} is not supported")),
+        }
+        Ok(false)
+    }
+
+    /// The offset of the instruction after `x`: the other target of a
+    /// conditional branch, which `run` made a leader.
+    fn next_pc(&self, x: &Insn) -> Res<u32> {
+        // A conditional branch is 3 bytes long.
+        let next = x.pc + 3;
+        if self.leaders.contains(&next) { Ok(next) } else { self.err("a conditional branch ends the code") }
+    }
+}
+
+/// The type on the operand stack of a value stored as `storage`.
+fn stack_type(storage: Type) -> Type {
+    if matches!(storage, I8 | I16) { I32 } else { storage }
+}
+
+/// A value read from a field or an array, as it is on the operand stack.
+fn widen(v: V<'_>, unsigned: bool) -> V<'_> {
+    match v.ty() {
+        I8 | I16 if unsigned => v.zext(I32),
+        I8 | I16 => v.sext(I32),
+        _ => v,
+    }
+}

@@ -1,0 +1,956 @@
+//! The classes of a program and what is generated for them.
+//!
+//! A class comes from a class file, from the class library (see `library`)
+//! or from a call site (the class of a lambda); arrays have classes too.
+//! [`World::class`] loads one by name, with its superclass and its
+//! interfaces, and links it: the offsets of its fields, its table of
+//! virtual methods, the set of its supertypes.
+//!
+//! Functions are generated on demand: translating `main` asks for the
+//! methods it calls, which ask for others. A virtual method is generated
+//! when a call site somewhere names its name and descriptor and its class
+//! is loaded; the other entries of the tables stay null.
+//!
+//! # Layout
+//!
+//! An object starts with the address of the descriptor of its class;
+//! fields follow, each aligned to its size, those of the superclass first.
+//! An array holds its length (an `i32`) at offset 8 and its elements from
+//! offset 16. A `String` has one field, a `char[]` of UTF-16 code units
+//! that nothing else refers to.
+//!
+//! The descriptor of a class is itself an object of `java.lang.Class`:
+//!
+//! ```text
+//!  0  the descriptor of java.lang.Class (null if the program never uses it)
+//!  8  the name, a String ("java.lang.String", "[I")
+//! 16  the descriptor of the superclass
+//! 24  flags (i32): 1 interface, 2 array, 4 class of the library, 8 abstract
+//! 28  the size of an instance, or of an element for an array (i32)
+//! 32  the descriptor of the element class, for an array of references
+//! 40  the supertypes: a count (i64), then the descriptor of every class
+//!     and interface the class is a subtype of
+//! 48  the interface methods: a count (i64), then pairs of a selector
+//!     (i64, one per name and descriptor) and the address of the method
+//! 56  for an enum, a function giving the array of its constants
+//! 64  the virtual methods, 8 bytes each
+//! ```
+//!
+//! The static fields of a class are one data object, `<class>.$static`;
+//! its first byte says whether the class is initialized.
+
+use crate::classfile::{self as cf, Class};
+use crate::descriptor::{self, JType};
+use crate::emit::Fb;
+use crate::{Error, Options};
+use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm, Type};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+pub(crate) const CLASS_NAME: i32 = 8;
+pub(crate) const CLASS_SUPER: i32 = 16;
+pub(crate) const CLASS_FLAGS: i32 = 24;
+pub(crate) const CLASS_SIZE: i32 = 28;
+pub(crate) const CLASS_ELEM: i32 = 32;
+pub(crate) const CLASS_SUPERS: i32 = 40;
+pub(crate) const CLASS_ITABLE: i32 = 48;
+pub(crate) const CLASS_ENUM: i32 = 56;
+pub(crate) const CLASS_VTABLE: i32 = 64;
+
+pub(crate) const FLAG_INTERFACE: i64 = 1;
+pub(crate) const FLAG_ARRAY: i64 = 2;
+pub(crate) const FLAG_LIBRARY: i64 = 4;
+pub(crate) const FLAG_ABSTRACT: i64 = 8;
+
+pub(crate) const ARRAY_LEN: i32 = 8;
+pub(crate) const ARRAY_DATA: i32 = 16;
+
+/// Where the static fields start in `<class>.$static`.
+const STATICS_START: u32 = 8;
+
+/// Builds the body of a method of the library.
+pub(crate) type Gen = fn(&Fb<'_>);
+
+pub(crate) enum Body {
+    /// The bytecode of the method of the same index in the class file.
+    Code,
+    Native(Gen),
+    Abstract,
+    /// A `native` method of a class file.
+    Missing,
+    /// The method of the class of a lambda.
+    Lambda(Rc<crate::indy::Lambda>),
+}
+
+pub(crate) struct MethodInfo {
+    pub name: String,
+    pub desc: String,
+    pub access: u16,
+    pub body: Body,
+}
+
+impl MethodInfo {
+    pub fn is_static(&self) -> bool {
+        self.access & cf::ACC_STATIC != 0
+    }
+
+    /// Whether calls go through the table of virtual methods.
+    pub fn is_virtual(&self) -> bool {
+        self.access & (cf::ACC_STATIC | cf::ACC_PRIVATE) == 0 && !self.name.starts_with('<')
+    }
+}
+
+pub(crate) struct FieldInfo {
+    pub name: String,
+    pub ty: JType,
+    pub is_static: bool,
+    /// From the start of the object, or of the static data of the class.
+    pub offset: u32,
+    /// The `ConstantValue` of a static field of a class file.
+    pub constant: Option<u16>,
+    /// For a static field of the library: gives the symbol whose address
+    /// the field holds at first.
+    pub init: Option<fn(&World<'_>) -> String>,
+}
+
+pub(crate) struct VSlot {
+    pub name: String,
+    pub desc: String,
+    /// The class (its number) and the index of the method; `None` when it
+    /// is abstract.
+    pub target: Option<(usize, usize)>,
+    /// The method comes from an interface: a method of a class replaces it.
+    pub from_interface: bool,
+    /// The package of the class that declared the slot, when only that
+    /// package may override it.
+    pub package: Option<String>,
+}
+
+pub(crate) struct ClassInfo {
+    pub id: usize,
+    pub name: String,
+    pub access: u16,
+    pub super_class: Option<Rc<ClassInfo>>,
+    pub interfaces: Vec<Rc<ClassInfo>>,
+    /// For an array: the type of its elements.
+    pub element: Option<JType>,
+    pub element_class: Option<Rc<ClassInfo>>,
+    /// The index of the class file, in the classes given to `import`.
+    pub file: Option<usize>,
+    pub library: bool,
+    pub fields: Vec<FieldInfo>,
+    pub methods: Vec<MethodInfo>,
+    pub instance_size: u32,
+    pub statics_size: u32,
+    pub vtable: Vec<VSlot>,
+    /// Every class and interface this one is a subtype of, itself left out.
+    pub supers: Vec<Rc<ClassInfo>>,
+    /// Whether using the class runs code first: it or a class initialized
+    /// with it has a `<clinit>`.
+    pub needs_init: bool,
+}
+
+impl ClassInfo {
+    pub fn is_interface(&self) -> bool {
+        self.access & cf::ACC_INTERFACE != 0
+    }
+
+    pub fn is_array(&self) -> bool {
+        self.element.is_some()
+    }
+
+    pub fn is_subclass_of(&self, other: &ClassInfo) -> bool {
+        self.id == other.id || self.supers.iter().any(|s| s.id == other.id)
+    }
+
+    pub fn method(&self, name: &str, desc: &str) -> Option<usize> {
+        self.methods.iter().position(|m| m.name == name && m.desc == desc)
+    }
+
+    fn has_clinit(&self) -> bool {
+        self.method("<clinit>", "()V").is_some()
+    }
+
+    /// An interface with a default method is initialized with the classes
+    /// that implement it (JVMS 5.5).
+    pub fn has_defaults(&self) -> bool {
+        self.methods.iter().any(|m| m.is_virtual() && !matches!(m.body, Body::Abstract))
+    }
+
+    /// The symbol of the descriptor of the class.
+    pub fn symbol(&self) -> String {
+        format!("{}.$class", self.name)
+    }
+
+    pub fn statics_symbol(&self) -> String {
+        format!("{}.$static", self.name)
+    }
+
+    pub fn method_symbol(&self, index: usize) -> String {
+        let m = &self.methods[index];
+        format!("{}.{}{}", self.name, m.name, m.desc)
+    }
+
+    /// The slot of the virtual method `name` `desc`: the last one, which
+    /// the most derived declaration made.
+    pub fn vslot(&self, name: &str, desc: &str) -> Option<usize> {
+        self.vtable.iter().rposition(|s| s.name == name && s.desc == desc)
+    }
+
+    /// An instance field of this class or of a superclass.
+    pub fn field(&self, name: &str) -> Option<&FieldInfo> {
+        self.fields
+            .iter()
+            .find(|f| f.name == name && !f.is_static)
+            .or_else(|| self.super_class.as_ref().and_then(|s| s.field(name)))
+    }
+}
+
+/// What a class is made of, before it is linked.
+pub(crate) struct ClassSpec {
+    pub name: String,
+    pub access: u16,
+    pub super_name: Option<String>,
+    pub interfaces: Vec<String>,
+    pub fields: Vec<FieldInfo>,
+    pub methods: Vec<MethodInfo>,
+    pub file: Option<usize>,
+    pub library: bool,
+}
+
+impl ClassSpec {
+    /// A public class of the library; `super_name` is empty for `Object`.
+    pub fn new(name: &str, super_name: &str) -> ClassSpec {
+        ClassSpec {
+            name: name.into(),
+            access: cf::ACC_PUBLIC,
+            super_name: (!super_name.is_empty()).then(|| super_name.to_string()),
+            interfaces: vec![],
+            fields: vec![],
+            methods: vec![],
+            file: None,
+            library: true,
+        }
+    }
+
+    pub fn interface(name: &str) -> ClassSpec {
+        let mut c = ClassSpec::new(name, "java/lang/Object");
+        c.access |= cf::ACC_INTERFACE | cf::ACC_ABSTRACT;
+        c
+    }
+
+    pub fn access(mut self, flags: u16) -> ClassSpec {
+        self.access |= flags;
+        self
+    }
+
+    pub fn implements(mut self, names: &[&str]) -> ClassSpec {
+        self.interfaces.extend(names.iter().map(|n| n.to_string()));
+        self
+    }
+
+    pub fn field(mut self, name: &str, desc: &str) -> ClassSpec {
+        let ty = descriptor::field_type(desc).expect("descriptor of the library");
+        self.fields.push(FieldInfo { name: name.into(), ty, is_static: false, offset: 0, constant: None, init: None });
+        self
+    }
+
+    pub fn static_field(mut self, name: &str, desc: &str, init: fn(&World<'_>) -> String) -> ClassSpec {
+        let ty = descriptor::field_type(desc).expect("descriptor of the library");
+        self.fields.push(FieldInfo {
+            name: name.into(),
+            ty,
+            is_static: true,
+            offset: 0,
+            constant: None,
+            init: Some(init),
+        });
+        self
+    }
+
+    fn add(mut self, name: &str, desc: &str, access: u16, body: Body) -> ClassSpec {
+        debug_assert!(descriptor::method_type(desc).is_some(), "{name}{desc}");
+        self.methods.push(MethodInfo { name: name.into(), desc: desc.into(), access: access | cf::ACC_PUBLIC, body });
+        self
+    }
+
+    /// An instance method (or a constructor).
+    pub fn method(self, name: &str, desc: &str, body: Gen) -> ClassSpec {
+        self.add(name, desc, 0, Body::Native(body))
+    }
+
+    pub fn static_method(self, name: &str, desc: &str, body: Gen) -> ClassSpec {
+        self.add(name, desc, cf::ACC_STATIC, Body::Native(body))
+    }
+
+    pub fn abstract_method(self, name: &str, desc: &str) -> ClassSpec {
+        self.add(name, desc, cf::ACC_ABSTRACT, Body::Abstract)
+    }
+}
+
+/// Builds a function that was asked for.
+pub(crate) type Make = Box<dyn for<'w> FnOnce(&'w World<'w>) -> Result<Function, Error>>;
+
+pub(crate) struct World<'w> {
+    pub input: &'w [Class],
+    pub options: &'w Options,
+    by_name: HashMap<&'w str, usize>,
+    classes: RefCell<Vec<Rc<ClassInfo>>>,
+    ids: RefCell<HashMap<String, usize>>,
+    loading: RefCell<Vec<String>>,
+    strings: RefCell<HashMap<Vec<u16>, String>>,
+    /// The names of the functions asked for.
+    known: RefCell<HashSet<String>>,
+    queue: RefCell<Vec<(String, Make)>>,
+    functions: RefCell<Vec<Function>>,
+    data: RefCell<Vec<Data>>,
+    data_names: RefCell<HashSet<String>>,
+    /// The names and descriptors virtual calls use.
+    called: RefCell<HashSet<(String, String)>>,
+    /// The numbers of the names and descriptors interface calls use.
+    selectors: RefCell<HashMap<(String, String), u32>>,
+    /// `Enum.valueOf` is used: enums need the function of their constants.
+    pub enum_values: Cell<bool>,
+    counter: Cell<u32>,
+    error: RefCell<Option<Error>>,
+}
+
+/// The default method `name` `desc` among the interfaces of `supers` that
+/// no other of them overrides, if there is exactly one.
+fn most_specific(supers: &[Rc<ClassInfo>], name: &str, desc: &str) -> Option<(usize, usize)> {
+    let declaring: Vec<(&Rc<ClassInfo>, usize)> = supers
+        .iter()
+        .filter(|s| s.is_interface())
+        .filter_map(|s| s.method(name, desc).filter(|&m| s.methods[m].is_virtual()).map(|m| (s, m)))
+        .collect();
+    let mut found = None;
+    for (i, m) in &declaring {
+        let overridden = declaring.iter().any(|(j, _)| j.id != i.id && j.is_subclass_of(i));
+        if !overridden && !matches!(i.methods[*m].body, Body::Abstract) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((i.id, *m));
+        }
+    }
+    found
+}
+
+impl<'w> World<'w> {
+    pub fn new(input: &'w [Class], options: &'w Options) -> Result<World<'w>, Error> {
+        let mut by_name = HashMap::new();
+        for (i, c) in input.iter().enumerate() {
+            if by_name.insert(c.name.as_str(), i).is_some() {
+                return Err(Error::new(format!("the class {} is given twice", descriptor::dotted(&c.name))));
+            }
+        }
+        Ok(World {
+            input,
+            options,
+            by_name,
+            classes: RefCell::default(),
+            ids: RefCell::default(),
+            loading: RefCell::default(),
+            strings: RefCell::default(),
+            known: RefCell::default(),
+            queue: RefCell::default(),
+            functions: RefCell::default(),
+            data: RefCell::default(),
+            data_names: RefCell::default(),
+            called: RefCell::default(),
+            selectors: RefCell::default(),
+            enum_values: Cell::new(false),
+            counter: Cell::new(0),
+            error: RefCell::default(),
+        })
+    }
+
+    /// Records an error found where no `Result` is returned (while the
+    /// library builds a function); the first one is what `import` gives.
+    pub fn fail(&self, e: Error) {
+        self.error.borrow_mut().get_or_insert(e);
+    }
+
+    /// A number no other call gives.
+    pub fn fresh(&self) -> u32 {
+        self.counter.set(self.counter.get() + 1);
+        self.counter.get()
+    }
+
+    pub fn class_by_id(&self, id: usize) -> Rc<ClassInfo> {
+        self.classes.borrow()[id].clone()
+    }
+
+    pub fn loaded(&self, name: &str) -> Option<Rc<ClassInfo>> {
+        self.ids.borrow().get(name).map(|&id| self.classes.borrow()[id].clone())
+    }
+
+    /// The class `name`, loaded and linked if it was not.
+    pub fn class(&self, name: &str) -> Result<Rc<ClassInfo>, Error> {
+        if let Some(c) = self.loaded(name) {
+            return Ok(c);
+        }
+        if self.loading.borrow().iter().any(|n| n == name) {
+            return Err(Error::new(format!(
+                "the class {} is its own superclass or superinterface",
+                descriptor::dotted(name)
+            )));
+        }
+        let spec = if name.starts_with('[') {
+            let Some(element) = descriptor::element(name) else {
+                return Err(Error::new(format!("{name} is not the descriptor of an array type")));
+            };
+            let mut spec = ClassSpec::new(name, "java/lang/Object").access(cf::ACC_FINAL);
+            spec.library = match &element {
+                JType::Ref(e) => self.class(e)?.library,
+                _ => true,
+            };
+            spec
+        } else if let Some(spec) = crate::library::class(name) {
+            spec
+        } else if let Some(&i) = self.by_name.get(name) {
+            self.file_spec(i)
+        } else {
+            return Err(Error::new(format!(
+                "the class {} is neither in the program nor in the class library",
+                descriptor::dotted(name)
+            )));
+        };
+        self.loading.borrow_mut().push(name.to_string());
+        let linked = self.link(spec);
+        self.loading.borrow_mut().pop();
+        linked
+    }
+
+    /// Adds a class made for a call site.
+    pub fn define(&self, spec: ClassSpec) -> Result<Rc<ClassInfo>, Error> {
+        self.link(spec)
+    }
+
+    fn file_spec(&self, index: usize) -> ClassSpec {
+        let c = &self.input[index];
+        let fields = c
+            .fields
+            .iter()
+            .map(|f| FieldInfo {
+                name: f.name.clone(),
+                ty: descriptor::field_type(&f.descriptor).expect("checked by the parser"),
+                is_static: f.access & cf::ACC_STATIC != 0,
+                offset: 0,
+                constant: f.constant.filter(|_| f.access & cf::ACC_STATIC != 0),
+                init: None,
+            })
+            .collect();
+        let methods = c
+            .methods
+            .iter()
+            .map(|m| MethodInfo {
+                name: m.name.clone(),
+                desc: m.descriptor.clone(),
+                access: m.access,
+                body: if m.code.is_some() {
+                    Body::Code
+                } else if m.access & cf::ACC_NATIVE != 0 {
+                    Body::Missing
+                } else {
+                    Body::Abstract
+                },
+            })
+            .collect();
+        ClassSpec {
+            name: c.name.clone(),
+            access: c.access,
+            super_name: c.super_name.clone(),
+            interfaces: c.interfaces.clone(),
+            fields,
+            methods,
+            file: Some(index),
+            library: false,
+        }
+    }
+
+    fn link(&self, spec: ClassSpec) -> Result<Rc<ClassInfo>, Error> {
+        let super_class = spec.super_name.as_deref().map(|s| self.class(s)).transpose()?;
+        let interfaces: Vec<Rc<ClassInfo>> = spec.interfaces.iter().map(|i| self.class(i)).collect::<Result<_, _>>()?;
+        let is_interface = spec.access & cf::ACC_INTERFACE != 0;
+        let shown = descriptor::dotted(&spec.name);
+        if let Some(s) = &super_class
+            && (s.is_interface() || s.access & cf::ACC_FINAL != 0)
+        {
+            return Err(Error::new(format!(
+                "the class {shown} extends {}, which it cannot",
+                descriptor::dotted(&s.name)
+            )));
+        }
+        if let Some(i) = interfaces.iter().find(|i| !i.is_interface()) {
+            return Err(Error::new(format!(
+                "the class {shown} implements {}, which is not an interface",
+                descriptor::dotted(&i.name)
+            )));
+        }
+        let element = if spec.name.starts_with('[') { descriptor::element(&spec.name) } else { None };
+        let element_class = match &element {
+            Some(JType::Ref(e)) => Some(self.class(e)?),
+            _ => None,
+        };
+
+        // The supertypes, each once.
+        let mut supers: Vec<Rc<ClassInfo>> = vec![];
+        for s in super_class.iter().chain(&interfaces) {
+            for t in std::iter::once(s).chain(&s.supers) {
+                if !supers.iter().any(|x| x.id == t.id) {
+                    supers.push(t.clone());
+                }
+            }
+        }
+
+        // The fields: instance fields after those of the superclass.
+        let mut fields = spec.fields;
+        let mut instance_size = super_class.as_ref().map_or(8, |s| s.instance_size);
+        let mut statics_size = STATICS_START;
+        for f in &mut fields {
+            let size = f.ty.storage().bytes();
+            let at = if f.is_static { &mut statics_size } else { &mut instance_size };
+            f.offset = at.next_multiple_of(size);
+            *at = f.offset + size;
+        }
+
+        // The virtual methods: those of the superclass, overridden or
+        // followed by those the class declares (JVMS 5.4.5), then the
+        // methods of its interfaces that no class declares.
+        let id = self.classes.borrow().len();
+        let mut vtable: Vec<VSlot> = super_class.as_ref().map_or(vec![], |s| {
+            s.vtable
+                .iter()
+                .map(|v| VSlot {
+                    name: v.name.clone(),
+                    desc: v.desc.clone(),
+                    target: v.target,
+                    from_interface: v.from_interface,
+                    package: v.package.clone(),
+                })
+                .collect()
+        });
+        let package = spec.name.rfind('/').map_or("", |i| &spec.name[..i]).to_string();
+        let mut own: Vec<usize> = vec![];
+        if !is_interface {
+            for (i, m) in spec.methods.iter().enumerate().filter(|(_, m)| m.is_virtual()) {
+                let target = (!matches!(m.body, Body::Abstract)).then_some((id, i));
+                let private_to_package = m.access & (cf::ACC_PUBLIC | cf::ACC_PROTECTED) == 0;
+                let overridden: Vec<usize> = (0..vtable.len())
+                    .filter(|&k| {
+                        let v = &vtable[k];
+                        v.name == m.name && v.desc == m.desc && v.package.as_ref().is_none_or(|p| *p == package)
+                    })
+                    .collect();
+                if overridden.is_empty() {
+                    own.push(vtable.len());
+                    vtable.push(VSlot {
+                        name: m.name.clone(),
+                        desc: m.desc.clone(),
+                        target,
+                        from_interface: false,
+                        package: private_to_package.then(|| package.clone()),
+                    });
+                }
+                for k in overridden {
+                    vtable[k].target = target;
+                    vtable[k].from_interface = false;
+                    if !private_to_package {
+                        vtable[k].package = None;
+                    }
+                    own.push(k);
+                }
+            }
+            // The methods of interfaces: a slot each, with the default
+            // method that is the most specific (JVMS 5.4.3.3).
+            let mut seen: HashSet<(&str, &str)> = HashSet::new();
+            for i in supers.iter().filter(|s| s.is_interface()) {
+                for m in i.methods.iter().filter(|m| m.is_virtual()) {
+                    if !seen.insert((&m.name, &m.desc)) {
+                        continue;
+                    }
+                    let slot = vtable.iter().rposition(|v| v.name == m.name && v.desc == m.desc);
+                    if slot.is_some_and(|k| !vtable[k].from_interface) {
+                        continue;
+                    }
+                    let target = most_specific(&supers, &m.name, &m.desc);
+                    match slot {
+                        Some(k) => vtable[k].target = target,
+                        None => vtable.push(VSlot {
+                            name: m.name.clone(),
+                            desc: m.desc.clone(),
+                            target,
+                            from_interface: true,
+                            package: None,
+                        }),
+                    }
+                }
+            }
+        }
+        let has_clinit = spec.methods.iter().any(|m| m.name == "<clinit>");
+        let needs_init = has_clinit
+            || !is_interface
+                && (super_class.as_ref().is_some_and(|s| s.needs_init)
+                    || supers.iter().any(|s| s.is_interface() && s.has_defaults() && s.has_clinit()));
+        let info = Rc::new(ClassInfo {
+            id,
+            name: spec.name,
+            access: spec.access,
+            super_class,
+            interfaces,
+            element,
+            element_class,
+            file: spec.file,
+            library: spec.library,
+            fields,
+            methods: spec.methods,
+            instance_size,
+            statics_size,
+            vtable,
+            supers,
+            needs_init,
+        });
+        debug_assert_eq!(info.id, self.classes.borrow().len());
+        self.ids.borrow_mut().insert(info.name.clone(), info.id);
+        self.classes.borrow_mut().push(info.clone());
+        Ok(info)
+    }
+
+    /// Method resolution (JVMS 5.4.3.3 and 5.4.3.4): the class and its
+    /// superclasses, then the superinterfaces.
+    pub fn find_method(&self, class: &Rc<ClassInfo>, name: &str, desc: &str) -> Option<(Rc<ClassInfo>, usize)> {
+        let mut c = Some(class);
+        while let Some(k) = c {
+            if let Some(m) = k.method(name, desc) {
+                return Some((k.clone(), m));
+            }
+            c = k.super_class.as_ref();
+        }
+        if let Some((id, m)) = most_specific(&class.supers, name, desc) {
+            return Some((self.class_by_id(id), m));
+        }
+        class.supers.iter().filter(|s| s.is_interface()).find_map(|s| s.method(name, desc).map(|m| (s.clone(), m)))
+    }
+
+    /// Field resolution (JVMS 5.4.3.2): the class, its superinterfaces, its
+    /// superclass.
+    pub fn find_field(&self, class: &Rc<ClassInfo>, name: &str, desc: &str) -> Option<(Rc<ClassInfo>, usize)> {
+        let ty = descriptor::field_type(desc)?;
+        let own =
+            |c: &Rc<ClassInfo>| c.fields.iter().position(|f| f.name == name && f.ty == ty).map(|i| (c.clone(), i));
+        own(class)
+            .or_else(|| class.interfaces.iter().find_map(|i| self.find_field(i, name, desc)))
+            .or_else(|| class.super_class.as_ref().and_then(|s| self.find_field(s, name, desc)))
+    }
+
+    /// Asks for the function `name`, built by `make` if nothing asked for
+    /// it before.
+    pub fn request(&self, name: &str, make: impl for<'x> FnOnce(&'x World<'x>) -> Result<Function, Error> + 'static) {
+        if self.known.borrow_mut().insert(name.to_string()) {
+            self.queue.borrow_mut().push((name.to_string(), Box::new(make)));
+        }
+    }
+
+    /// The function of a method, which is generated.
+    pub fn method_fn(&self, class: &Rc<ClassInfo>, index: usize) -> String {
+        let name = class.method_symbol(index);
+        let class = class.clone();
+        self.request(&name, move |w| crate::translate::method(w, &class, index));
+        name
+    }
+
+    /// Notes that a virtual call names `name` and `desc`.
+    pub fn call_virtual(&self, name: &str, desc: &str) {
+        self.called.borrow_mut().insert((name.to_string(), desc.to_string()));
+    }
+
+    /// The number of `name` and `desc` in the tables of interface methods.
+    pub fn selector(&self, name: &str, desc: &str) -> u32 {
+        self.call_virtual(name, desc);
+        let mut selectors = self.selectors.borrow_mut();
+        let next = selectors.len() as u32 + 1;
+        *selectors.entry((name.to_string(), desc.to_string())).or_insert(next)
+    }
+
+    /// Adds a data object; `false` if one of this name was added before.
+    pub fn add_data(&self, data: Data) -> bool {
+        if !self.data_names.borrow_mut().insert(data.name.clone()) {
+            return false;
+        }
+        self.data.borrow_mut().push(data);
+        true
+    }
+
+    pub fn has_data(&self, name: &str) -> bool {
+        self.data_names.borrow().contains(name)
+    }
+
+    /// The symbol of the `String` of a constant: the same for equal texts.
+    pub fn string(&self, units: &[u16]) -> String {
+        if let Some(s) = self.strings.borrow().get(units) {
+            return s.clone();
+        }
+        let name = format!("jvm.str.{}", self.strings.borrow().len());
+        self.strings.borrow_mut().insert(units.to_vec(), name.clone());
+        // The `String`, then its `char[]`.
+        let mut bytes = vec![0u8; 32];
+        bytes[24..28].copy_from_slice(&(units.len() as u32).to_le_bytes());
+        bytes.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        let relocs = vec![
+            Reloc { offset: 0, symbol: "java/lang/String.$class".into(), addend: 0, form: RelocForm::Abs64 },
+            Reloc { offset: 8, symbol: name.clone(), addend: 16, form: RelocForm::Abs64 },
+            Reloc { offset: 16, symbol: "[C.$class".into(), addend: 0, form: RelocForm::Abs64 },
+        ];
+        if let Err(e) = self.class("java/lang/String").and_then(|_| self.class("[C")) {
+            self.fail(e);
+        }
+        self.add_data(Data {
+            name: name.clone(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 8,
+            bytes,
+            zeros: 0,
+            section: None,
+            relocs,
+        });
+        name
+    }
+
+    pub fn str(&self, text: &str) -> String {
+        self.string(&text.encode_utf16().collect::<Vec<u16>>())
+    }
+
+    /// Generates every function asked for, and those they ask for.
+    pub fn run(&self) -> Result<(), Error> {
+        loop {
+            loop {
+                let next = self.queue.borrow_mut().pop();
+                let Some((_, make)) = next else { break };
+                let f = make(self)?;
+                if let Some(e) = self.error.borrow_mut().take() {
+                    return Err(e);
+                }
+                self.functions.borrow_mut().push(f);
+            }
+            // The virtual methods the calls seen so far may reach.
+            let mut i = 0;
+            while i < self.classes.borrow().len() {
+                let c = self.class_by_id(i);
+                i += 1;
+                for v in &c.vtable {
+                    if let Some((id, m)) = v.target
+                        && self.called.borrow().contains(&(v.name.clone(), v.desc.clone()))
+                    {
+                        self.method_fn(&self.class_by_id(id), m);
+                    }
+                }
+                if self.enum_values.get() && is_enum(&c) {
+                    crate::runtime::enum_values_fn(self, &c);
+                }
+            }
+            if self.queue.borrow().is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// The module: the functions generated, the descriptors and the static
+    /// fields of the classes loaded.
+    pub fn finish(self) -> Result<Module, Error> {
+        // The classes the descriptors refer to are loaded before any is
+        // written.
+        self.class("java/lang/String")?;
+        self.class("[C")?;
+        let class_class = self.loaded("java/lang/Class");
+        let count = self.classes.borrow().len();
+        for i in 0..count {
+            let c = self.class_by_id(i);
+            self.class_data(&c, class_class.is_some())?;
+        }
+        debug_assert_eq!(count, self.classes.borrow().len());
+        if let Some(e) = self.error.borrow_mut().take() {
+            return Err(e);
+        }
+        let mut functions = self.functions.into_inner();
+        functions.sort_by(|a, b| (a.name != "main").cmp(&(b.name != "main")).then_with(|| a.name.cmp(&b.name)));
+        let mut data = self.data.into_inner();
+        data.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Module { functions, data })
+    }
+
+    fn class_data(&self, c: &Rc<ClassInfo>, class_class: bool) -> Result<(), Error> {
+        let ptr = |bytes: &mut Vec<u8>, relocs: &mut Vec<Reloc>, symbol: Option<String>| {
+            if let Some(symbol) = symbol {
+                relocs.push(Reloc { offset: bytes.len() as u32, symbol, addend: 0, form: RelocForm::Abs64 });
+            }
+            bytes.extend_from_slice(&[0; 8]);
+        };
+        let called = self.called.borrow();
+        let is_called = |v: &VSlot| called.contains(&(v.name.clone(), v.desc.clone()));
+        let target = |v: &VSlot| v.target.filter(|_| is_called(v)).map(|(id, m)| self.class_by_id(id).method_symbol(m));
+
+        // The supertypes. Arrays are also `Cloneable` and `Serializable`.
+        let mut supers: Vec<String> = c.supers.iter().map(|s| s.symbol()).collect();
+        if c.is_array() {
+            for name in ["java/lang/Cloneable", "java/io/Serializable"] {
+                supers.extend(self.loaded(name).map(|s| s.symbol()));
+            }
+        }
+        let (mut bytes, mut relocs) = ((supers.len() as u64).to_le_bytes().to_vec(), vec![]);
+        for s in supers {
+            ptr(&mut bytes, &mut relocs, Some(s));
+        }
+        let supers_symbol = format!("{}.$supers", c.name);
+        self.add_data(Data {
+            name: supers_symbol.clone(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 8,
+            bytes,
+            zeros: 0,
+            section: None,
+            relocs,
+        });
+
+        // The interface methods of the classes that have instances.
+        let mut itable = None;
+        if !c.is_interface() && c.access & cf::ACC_ABSTRACT == 0 {
+            let mut entries: Vec<(u32, String)> = self
+                .selectors
+                .borrow()
+                .iter()
+                .filter_map(|((name, desc), &n)| Some((n, target(&c.vtable[c.vslot(name, desc)?])?)))
+                .collect();
+            entries.sort();
+            if !entries.is_empty() {
+                let (mut bytes, mut relocs) = ((entries.len() as u64).to_le_bytes().to_vec(), vec![]);
+                for (n, symbol) in entries {
+                    bytes.extend_from_slice(&(n as u64).to_le_bytes());
+                    ptr(&mut bytes, &mut relocs, Some(symbol));
+                }
+                let name = format!("{}.$itable", c.name);
+                self.add_data(Data {
+                    name: name.clone(),
+                    linkage: Linkage::Local,
+                    writable: false,
+                    align: 8,
+                    bytes,
+                    zeros: 0,
+                    section: None,
+                    relocs,
+                });
+                itable = Some(name);
+            }
+        }
+
+        let (mut bytes, mut relocs) = (vec![], vec![]);
+        ptr(&mut bytes, &mut relocs, class_class.then(|| "java/lang/Class.$class".to_string()));
+        ptr(&mut bytes, &mut relocs, Some(self.str(&descriptor::dotted(&c.name))));
+        ptr(&mut bytes, &mut relocs, c.super_class.as_ref().map(|s| s.symbol()));
+        let mut flags = 0;
+        for (on, flag) in [
+            (c.is_interface(), FLAG_INTERFACE),
+            (c.is_array(), FLAG_ARRAY),
+            (c.library, FLAG_LIBRARY),
+            (c.access & cf::ACC_ABSTRACT != 0, FLAG_ABSTRACT),
+        ] {
+            if on {
+                flags |= flag;
+            }
+        }
+        bytes.extend_from_slice(&(flags as u32).to_le_bytes());
+        let size = match &c.element {
+            Some(e) => e.storage().bytes(),
+            None => c.instance_size.next_multiple_of(8),
+        };
+        bytes.extend_from_slice(&size.to_le_bytes());
+        ptr(&mut bytes, &mut relocs, c.element_class.as_ref().map(|e| e.symbol()));
+        ptr(&mut bytes, &mut relocs, Some(supers_symbol));
+        ptr(&mut bytes, &mut relocs, itable);
+        let values = (self.enum_values.get() && is_enum(c)).then(|| crate::runtime::enum_values_fn(self, c));
+        ptr(&mut bytes, &mut relocs, values);
+        debug_assert_eq!(bytes.len(), CLASS_VTABLE as usize);
+        for v in &c.vtable {
+            ptr(&mut bytes, &mut relocs, target(v));
+        }
+        self.add_data(Data {
+            name: c.symbol(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 8,
+            bytes,
+            zeros: 0,
+            section: None,
+            relocs,
+        });
+
+        // The static fields, with the constants the class file gives them.
+        if c.is_array() || (c.statics_size == STATICS_START && !c.needs_init) {
+            return Ok(());
+        }
+        let mut bytes = vec![0u8; c.statics_size.next_multiple_of(8) as usize];
+        let mut relocs = vec![];
+        for f in c.fields.iter().filter(|f| f.is_static) {
+            let at = f.offset as usize;
+            if let Some(init) = f.init {
+                relocs.push(Reloc { offset: f.offset, symbol: init(self), addend: 0, form: RelocForm::Abs64 });
+            }
+            let (Some(index), Some(file)) = (f.constant, c.file) else { continue };
+            let class = &self.input[file];
+            let value: u64 = match (class.constant(index)?, &f.ty) {
+                (cf::Constant::Integer(x), JType::Boolean | JType::Byte | JType::Char | JType::Short | JType::Int) => {
+                    *x as u64
+                }
+                (cf::Constant::Long(x), JType::Long) => *x as u64,
+                (cf::Constant::Float(x), JType::Float) => x.to_bits() as u64,
+                (cf::Constant::Double(x), JType::Double) => x.to_bits(),
+                (cf::Constant::String(s), JType::Ref(_)) => {
+                    relocs.push(Reloc {
+                        offset: f.offset,
+                        symbol: self.string(&class.utf16(*s)?),
+                        addend: 0,
+                        form: RelocForm::Abs64,
+                    });
+                    0
+                }
+                _ => {
+                    return Err(Error::new(format!(
+                        "{}.{}: the constant value does not have the type of the field",
+                        descriptor::dotted(&c.name),
+                        f.name
+                    )));
+                }
+            };
+            let n = f.ty.storage().bytes() as usize;
+            bytes[at..at + n].copy_from_slice(&value.to_le_bytes()[..n]);
+        }
+        self.add_data(Data {
+            name: c.statics_symbol(),
+            linkage: Linkage::Local,
+            writable: true,
+            align: 8,
+            bytes,
+            zeros: 0,
+            section: None,
+            relocs,
+        });
+        Ok(())
+    }
+}
+
+/// Whether the class is an enum with the `values` method javac writes.
+pub(crate) fn is_enum(c: &ClassInfo) -> bool {
+    c.access & cf::ACC_ENUM != 0 && c.method("values", &format!("()[L{};", c.name)).is_some()
+}
+
+/// The parameters and the result of a method in the IR, the receiver first.
+pub(crate) fn ir_signature(desc: &str, is_static: bool) -> (Vec<Type>, Option<Type>) {
+    let (params, ret) = descriptor::method_type(desc).expect("checked when the class was read");
+    let mut types: Vec<Type> = if is_static { vec![] } else { vec![Type::Ptr] };
+    types.extend(params.iter().map(|p| p.stack()));
+    (types, (ret != JType::Void).then(|| ret.stack()))
+}

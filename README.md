@@ -34,6 +34,7 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-llvm` | imports textual LLVM IR (`.ll`) from clang, clang++, rustc or any LLVM front-end, for x86-64, AArch64 and RISC-V, and from swiftc (`-emit-ir`) for x86-64: `ryvex ir build file.ll` |
 | `ryvex-wasm-import` | compiles WebAssembly modules (`.wasm`) ahead of time through the RYVEX IR, with wasm's traps and bounds checks and the WASI calls of a command; Go programs built with `GOOS=wasip1 GOARCH=wasm` run as native executables: `ryvex ir build prog.wasm` |
 | `ryvex-c` | RYVEX's own C17 front-end (preprocessor, parser, types, the C calling conventions of x86-64, AArch64 and RISC-V), working with the system's glibc headers: `ryvex cc file.c` |
+| `ryvex-jvm` | Java bytecode compiled ahead of time: class files and jar archives from javac (Java 21 and earlier) become native programs with no JVM, on every target: `ryvex ir build Main.class`. Objects, interfaces, lambdas, records, exceptions and a `java.lang` library written as IR; no garbage collector and no collections yet |
 | `rustc_codegen_ryvex` | a rustc backend: Rust compiled by RYVEX instead of LLVM (nightly; x86-64, and AArch64 and RISC-V on musl, run under QEMU; see its [README](rustc_codegen_ryvex/README.md)) |
 | `ryvex-cache` | targets and caches that destroy themselves |
 | `ryvex-cli` | the `ryvex` command |

@@ -1,7 +1,8 @@
 //! `ryvex ir`: RYVEX's own toolchain on files of the IR (`.ry-ir`), and on
 //! LLVM IR (`.ll`) from clang, clang++, rustc or any other LLVM front-end,
-//! and on WebAssembly modules (`.wasm`), compiled ahead of time:
-//! check, interpret, run in the JIT, compile to executables and objects.
+//! on WebAssembly modules (`.wasm`) and on Java class files (`.class`,
+//! `.jar`), compiled ahead of time: check, interpret, run in the JIT, compile
+//! to executables and objects.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -22,6 +23,14 @@ GOOS=wasip1 GOARCH=wasm, Rust, C...) gets the arguments, the environment,
 the standard input and the clocks of its process; run and jit give it none.
 For Windows it has no arguments and no environment yet, and 1 GiB of memory
 at most (4 GiB elsewhere).
+
+FILE may also be a Java class file (.class, the one with `main`) or an
+archive with a Main-Class (.jar), as written by javac, kotlinc or any compiler
+for the JVM: the bytecode is compiled ahead of time, with a class library that
+covers java.lang without collections; what a program names beyond it is
+refused with the method and the offset. The classes next to a .class file are
+read with it. Nothing is reclaimed: --heap SIZE sets the memory of the objects
+(256m by default, 1g at most; k, m and g are accepted).
 
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
@@ -52,6 +61,93 @@ Options of build:
   -g               DWARF line information for gdb (x86-64 executables, implies -O0)
 ";
 
+/// The heap of a Java program, when `--heap` gives one.
+static JAVA_HEAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+
+/// Removes `--heap SIZE` from the arguments.
+fn take_heap(args: &mut Vec<String>) -> Result<(), String> {
+    let Some(at) = args.iter().position(|a| a == "--heap") else { return Ok(()) };
+    if at + 1 >= args.len() {
+        return Err("--heap needs a size, such as 64m".into());
+    }
+    let text = args.remove(at + 1);
+    args.remove(at);
+    let (digits, unit) = match text.to_ascii_lowercase().as_bytes().last() {
+        Some(b'k') => (&text[..text.len() - 1], 1u64 << 10),
+        Some(b'm') => (&text[..text.len() - 1], 1 << 20),
+        Some(b'g') => (&text[..text.len() - 1], 1 << 30),
+        _ => (&text[..], 1),
+    };
+    let bytes = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(unit));
+    let bytes = bytes.ok_or(format!("--heap: {text} is not a size"))?;
+    let _ = JAVA_HEAP.set(bytes);
+    Ok(())
+}
+
+/// Whether a file holds Java bytecode.
+fn is_java(path: &str) -> bool {
+    path.ends_with(".class") || path.ends_with(".jar")
+}
+
+/// The class files under `dir` whose path is the name of their class, which
+/// is how a class path holds them: `(name, bytes)`, sorted.
+fn class_files(root: &Path, dir: &Path, found: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            class_files(root, &path, found);
+        } else if path.extension().is_some_and(|e| e == "class") {
+            let name = path.strip_prefix(root).unwrap_or(&path).with_extension("");
+            if let Ok(bytes) = std::fs::read(&path) {
+                found.push((name.to_string_lossy().replace('\\', "/"), bytes));
+            }
+        }
+    }
+}
+
+/// Reads a Java program: an archive with its `Main-Class`, or the class file
+/// that has `main` with the classes of its class path, the directory its
+/// package starts in.
+fn read_java(path: &str) -> Result<ryvex_ir::Module, String> {
+    let fail = |e: ryvex_jvm::Error| format!("{path}: {e}");
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let (classes, main) = if path.ends_with(".jar") {
+        let jar = ryvex_jvm::read_jar(&bytes).map_err(fail)?;
+        let main = jar.main_class.ok_or(format!("{path}: the manifest names no Main-Class"))?;
+        let classes = jar.classes.iter().map(|(_, b)| ryvex_jvm::parse_class(b)).collect::<Result<Vec<_>, _>>();
+        (classes.map_err(fail)?, main)
+    } else {
+        let main = ryvex_jvm::parse_class(&bytes).map_err(fail)?;
+        // `pkg/sub/Main` is in `pkg/sub` of its class path.
+        let file = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+        let root = main.name.split('/').try_fold(file.as_path(), |d, _| d.parent());
+        let mut files = vec![];
+        if let Some(root) = root {
+            class_files(root, root, &mut files);
+        }
+        let name = main.name.clone();
+        let mut classes = vec![main];
+        for (expected, bytes) in files {
+            // A file that is not the class its path names is not of this
+            // class path; neither is one that is not a class file.
+            match ryvex_jvm::parse_class(&bytes) {
+                Ok(c) if c.name == expected && c.name != name => classes.push(c),
+                _ => {}
+            }
+        }
+        (classes, name)
+    };
+    let options = match JAVA_HEAP.get() {
+        Some(&heap_bytes) => ryvex_jvm::Options { heap_bytes },
+        None => ryvex_jvm::Options::default(),
+    };
+    let m = ryvex_jvm::import(&classes, &main, &options).map_err(fail)?;
+    ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
+    Ok(m)
+}
+
 /// Whether a file holds LLVM IR rather than RYVEX IR.
 fn is_llvm(path: &str) -> bool {
     path.ends_with(".ll")
@@ -80,6 +176,9 @@ fn read(path: &str) -> Result<ryvex_ir::Module, String> {
 fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, String> {
     if path.ends_with(".wasm") {
         return read_wasm(path, &ryvex_wasm_import::Options::default());
+    }
+    if is_java(path) {
+        return read_java(path);
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let m = if is_llvm(path) {
@@ -156,6 +255,9 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let file = if args.is_empty() { return Err(format!("ryvex ir {sub}: which file?")) } else { args.remove(0) };
+    if is_java(&file) {
+        take_heap(&mut args)?;
+    }
     match sub.as_str() {
         "check" => {
             let m = read(&file)?;

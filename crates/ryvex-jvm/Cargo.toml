@@ -1,0 +1,25 @@
+[package]
+name = "ryvex-jvm"
+description = "Java bytecode to RYVEX: reads .class files and .jar archives and translates them, with a class library written in the IR, to a freestanding module"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+
+[dev-dependencies]
+ryvex-codegen = { path = "../ryvex-codegen" }
+ryvex-opt = { path = "../ryvex-opt" }
+ryvex-x64 = { path = "../ryvex-x64" }
+ryvex-a64 = { path = "../ryvex-a64" }
+ryvex-rv64 = { path = "../ryvex-rv64" }
+ryvex-la64 = { path = "../ryvex-la64" }
+ryvex-ppc64 = { path = "../ryvex-ppc64" }
+
+[lints]
+workspace = true
