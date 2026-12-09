@@ -76,7 +76,8 @@ fn class_files_of_javac() {
     assert_eq!(files.len(), 2);
     let classes = parse(&files);
     let shape = classes.iter().find(|c| c.name == "shapes/Shape").unwrap();
-    assert_eq!(shape.major, 65);
+    // The version of the javac at hand: 65 is Java 21.
+    assert!((65..=ryvex_jvm::classfile::MAX_MAJOR).contains(&shape.major), "{}", shape.major);
     assert_eq!(shape.super_name.as_deref(), Some("java/lang/Object"));
     assert_eq!(shape.interfaces, ["java/lang/Comparable", "java/io/Serializable"]);
     assert_eq!(shape.access & (ACC_PUBLIC | ACC_ABSTRACT | ACC_INTERFACE), ACC_PUBLIC | ACC_ABSTRACT);

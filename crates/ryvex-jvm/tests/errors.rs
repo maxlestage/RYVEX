@@ -211,10 +211,10 @@ fn damaged_class_files_are_errors() {
     bad_magic[0] = 0xcb;
     assert_eq!(parse_class(&bad_magic).unwrap_err().to_string(), "class file: the magic number is not CAFEBABE");
     let mut newer = good.clone();
-    newer[7] = 66;
+    newer[7] = 70;
     assert_eq!(
         parse_class(&newer).unwrap_err().to_string(),
-        "class file: version 66.0 is not supported (45 to 65, Java 21, are)"
+        "class file: version 70.0 is not supported (45 to 69, Java 25, are)"
     );
     // Every byte, changed three ways.
     for at in 8..good.len() {

@@ -2,8 +2,8 @@
 //!
 //! It reads the constant pool, the fields, the methods with their `Code`
 //! attribute (bytecode and exception table) and the `BootstrapMethods` of
-//! the class; the other attributes are skipped. Class files up to version 65
-//! (Java 21) are accepted. The structure is checked here (sizes, tags, the
+//! the class; the other attributes are skipped. Class files up to version 69
+//! (Java 25) are accepted. The structure is checked here (sizes, tags, the
 //! kinds of the constants that names and descriptors point to); what the
 //! bytecode does is checked while it is translated.
 
@@ -19,8 +19,8 @@ pub const ACC_ABSTRACT: u16 = 0x0400;
 pub const ACC_NATIVE: u16 = 0x0100;
 pub const ACC_ENUM: u16 = 0x4000;
 
-/// The newest class file version read: Java 21.
-pub const MAX_MAJOR: u16 = 65;
+/// The newest class file version read: Java 25.
+pub const MAX_MAJOR: u16 = 69;
 
 /// An entry of the constant pool (JVMS 4.4). Indices point to other entries.
 #[derive(Clone, Debug, PartialEq)]
@@ -247,7 +247,7 @@ pub fn parse_class(bytes: &[u8]) -> Result<Class, Error> {
     let minor = r.u16()?;
     let major = r.u16()?;
     if !(45..=MAX_MAJOR).contains(&major) {
-        return err(format!("class file: version {major}.{minor} is not supported (45 to {MAX_MAJOR}, Java 21, are)"));
+        return err(format!("class file: version {major}.{minor} is not supported (45 to {MAX_MAJOR}, Java 25, are)"));
     }
     let count = r.u16()? as usize;
     let mut pool = vec![Constant::Unusable];
