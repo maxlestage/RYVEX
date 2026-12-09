@@ -11,26 +11,39 @@
 //! - a structure or union of at most 16 bytes travels in pieces of at most
 //!   8 bytes, each an `i64` or a float, as the target classifies it: SysV
 //!   eightbytes on x86-64, homogeneous float aggregates and the rest on
-//!   AArch64, the floating-point convention of LP64D on RISC-V;
-//! - a larger structure goes by address of a copy, as AArch64 and RISC-V
-//!   want, and is returned through a hidden pointer given as the first
-//!   argument, marked `sret` in the IR: AArch64 passes it in x8, the others
-//!   as the first argument.
+//!   AArch64;
+//! - a larger structure goes by address of a copy, as AArch64 wants, and is
+//!   returned through a hidden pointer given as the first argument, marked
+//!   `sret` in the IR: AArch64 passes it in x8, the others as the first
+//!   argument.
 //!
 //! Where the IR cannot say what the C convention wants, the mapping is still
 //! consistent between functions compiled by RYVEX, and [`Sig::c_abi`] says
 //! why it does not match the C convention: the compiler then refuses calls
 //! to functions of other modules with that signature. Those cases are: on
-//! x86-64, structures larger than 16 bytes passed by value (they go on the
-//! stack in the C convention); on AArch64, packed structures of at most 16
-//! bytes and structures of 3 or 4 floats returned by value; and a structure
-//! of two pieces that would find only one register left (the C convention
-//! then puts it whole on the stack).
+//! x86-64, structures larger than 16 bytes or packed passed by value (they
+//! go on the stack in the C convention); on AArch64, packed structures of at
+//! most 16 bytes and structures of 3 or 4 floats returned by value; and a
+//! structure of two pieces that would find only one register left (the C
+//! convention then puts it whole on the stack). A call of a function with
+//! variable arguments is not refused for the first and the last: it is made
+//! as below.
 //!
 //! Functions with variable arguments defined in C are given a signature that
 //! receives every argument register and the first [`VA_STACK_WORDS`] words of
 //! the stack, so that `va_start` can save them: they follow the C convention
-//! for their callers, whoever they are.
+//! for their callers, whoever they are, and so do their calls, which give
+//! every register and stack word. [`Slots`] follows each argument to its
+//! registers or to the stack as the convention does: a structure that does
+//! not find all the registers it needs goes whole to the stack, as do those
+//! of the class MEMORY of x86-64 ([`whole_on_the_stack`]).
+//! `va_arg` reads a structure where the convention has it: on x86-64 in the
+//! save area when every eightbyte had a register, else on the stack; on
+//! AArch64 in the save area of its kind of registers or on the stack, and
+//! through its address when it has more than 16 bytes and is not a
+//! homogeneous float aggregate. The structures the mapping does not pass as
+//! the C convention does are refused there ([`va_arg_refused`]): packed
+//! ones on AArch64, and those aligned to more than 8 bytes.
 //!
 //! # Windows on x86-64
 //!
@@ -74,24 +87,25 @@
 //! - a homogeneous aggregate of 3 or 4 floats is returned in v0 to v3: the
 //!   IR has that many results on AArch64.
 //!
-//! # Linux on LoongArch64, PowerPC64, MIPS64 and s390x
+//! # Linux on RISC-V, LoongArch64, PowerPC64, MIPS64 and s390x
 //!
 //! The mapping is the C convention itself, checked against clang in both
 //! directions under qemu (`tests/cross.rs`). Two things are left out, and
 //! named by [`Sig::c_abi`]: an aggregate aligned to more than 8 bytes passed
-//! by value, and on LoongArch a structure of a float and a bit-field.
+//! by value, and on RISC-V and LoongArch a structure of a float and a
+//! bit-field.
 //! `long double` is the `double` of the machine, where these systems have a
 //! type of 128 bits: a function of the C library that takes or returns one
 //! cannot be called.
 //!
-//! **LoongArch64 (LP64D).** Integers in a0 to a7, floats in fa0 to fa7, then
+//! **RISC-V and LoongArch64 (LP64D).** Integers in a0 to a7, floats in fa0 to fa7, then
 //! in the integer registers left, then on the stack. A structure of at most
 //! 16 bytes travels in one or two integer registers (the second half on the
 //! stack when one register is left), or, when it is one float, two floats,
 //! or a float and an integer, in the registers of their kinds if there are
-//! enough of both, packed or not. A larger one goes by the address of a
-//! copy. Variable arguments are integers, floats included; `va_list` is a
-//! pointer.
+//! enough of both, packed or not; a union is never taken apart. A larger
+//! one goes by the address of a copy. Variable arguments are integers,
+//! floats included; `va_list` is a pointer.
 //!
 //! **PowerPC64 (ELFv2, little-endian).** Each argument has its doublewords
 //! in the list of parameters, the first eight in r3 to r10; a float also
@@ -176,16 +190,10 @@ impl Conv {
     }
 
     /// Whether `va_list` is a pointer to 8-byte words, the variable
-    /// arguments in order (Windows, macOS on Apple Silicon, LoongArch,
-    /// PowerPC, MIPS).
+    /// arguments in order (Windows, macOS on Apple Silicon, RISC-V,
+    /// LoongArch, PowerPC, MIPS).
     pub fn va_list_is_pointer(self) -> bool {
-        matches!(self, Conv::Win64 | Conv::Apple64 | Conv::La64 | Conv::Elfv2 | Conv::N64)
-    }
-
-    /// Whether `va_arg` reads structures: where `va_list` is a pointer, and
-    /// from the save areas of s390x.
-    pub fn va_arg_of_structures(self) -> bool {
-        self.va_list_is_pointer() || self == Conv::S390x
+        matches!(self, Conv::Win64 | Conv::Apple64 | Conv::Lp64d | Conv::La64 | Conv::Elfv2 | Conv::N64)
     }
 
     /// Whether the floats among the variable arguments of a call travel as
@@ -196,9 +204,9 @@ impl Conv {
 
     /// Whether the mapping of [`signature`] is the C convention itself for
     /// every signature the front-end accepts but those [`Sig::c_abi`]
-    /// names: the Linux targets written after the first three.
+    /// names: the Linux targets but x86-64 and AArch64.
     fn exact(self) -> bool {
-        matches!(self, Conv::La64 | Conv::Elfv2 | Conv::N64 | Conv::S390x)
+        matches!(self, Conv::Lp64d | Conv::La64 | Conv::Elfv2 | Conv::N64 | Conv::S390x)
     }
 }
 
@@ -471,6 +479,31 @@ pub fn va_arg_indirect(t: &Type, conv: Conv, types: &Types) -> bool {
     matches!(classify(t, conv, types, Pass::Variable).0, Class::Indirect)
 }
 
+/// Why `va_arg` does not read a structure of this type, if it does not:
+/// the structures the mapping passes by address where the C convention has
+/// them by value, which a function cannot read both ways.
+pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static str> {
+    let by_address = va_arg_indirect(t, conv, types);
+    match conv {
+        Conv::Aapcs64 if by_address && types.size(t) <= 16 => Some("a packed structure on AArch64"),
+        Conv::SysV | Conv::Aapcs64 if types.align(t) > 8 => Some("a structure aligned to more than 8 bytes"),
+        _ => None,
+    }
+}
+
+/// Whether the C convention passes an argument of this type whole on the
+/// stack, by value, where [`signature`] passes the address of a copy: on
+/// x86-64 the structures of the class MEMORY (more than 16 bytes, or
+/// packed), aligned to at most 8 bytes. The calls that give every register
+/// and stack word of a function with variable arguments put them there, and
+/// such a function reads them there.
+pub fn whole_on_the_stack(t: &Type, conv: Conv, types: &Types) -> bool {
+    conv == Conv::SysV
+        && t.is_record()
+        && types.align(t) <= 8
+        && matches!(classify(t, conv, types, Pass::Named).0, Class::Indirect)
+}
+
 /// The class of an aggregate argument or result on a target, and whether
 /// it fits the C convention when passed (`None`: it does).
 fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<String>) {
@@ -488,7 +521,7 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
     let aligned =
         || (types.align(t) > 8).then(|| "a structure aligned to more than 8 bytes passed by value".to_string());
     match conv {
-        Conv::La64 => {
+        Conv::La64 | Conv::Lp64d => {
             if size > 16 {
                 return (Class::Indirect, None);
             }
@@ -622,26 +655,10 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             }
             (int_pieces(), None)
         }
-        Conv::Lp64d => {
-            if size > 16 || packed {
-                return (Class::Indirect, None);
-            }
-            // LP64D: one float, two floats, or a float and an integer go in
-            // the registers of their kinds.
-            let floats = ls.iter().filter(|(t, _)| t.is_float()).count();
-            if floats > 0 && ls.len() <= 2 && ls.iter().all(|(t, _)| types.size(t) <= 8) {
-                let pieces = ls
-                    .iter()
-                    .map(|(t, o)| (if t.is_float() { mem_type(t) } else { mem_int(t, types) }, *o as u32))
-                    .collect();
-                return (Class::Pieces(pieces), None);
-            }
-            (int_pieces(), None)
-        }
     }
 }
 
-/// The integer piece of a RISC-V float-and-integer aggregate.
+/// The integer piece of a float-and-integer aggregate of LP64D.
 fn mem_int(t: &Type, types: &Types) -> T {
     if types.size(t) == 8 { T::I64 } else { T::I32 }
 }
@@ -702,6 +719,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     let (gprs, fprs) = arg_regs(conv);
     // The hidden pointer takes the first integer register, but x8 on AArch64.
     let (mut ni, mut nf) = (usize::from(sret && conv != Conv::Aapcs64), 0usize);
+    let mut split = false;
     let mut classes = vec![];
     for p in params {
         let (c, w) = classify(p, conv, types, Pass::Named);
@@ -714,7 +732,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
                 ir_params.push(*t);
                 if t.is_float() && nf < fprs {
                     nf += 1;
-                } else if !t.is_float() && ni < gprs || conv == Conv::Lp64d && ni < gprs {
+                } else if !t.is_float() && ni < gprs {
                     ni += 1;
                 }
             }
@@ -723,9 +741,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
                 let need_i = pieces.len() - need_f;
                 let fits = ni + need_i <= gprs && nf + need_f <= fprs;
                 let none_left = (need_i == 0 || ni >= gprs) && (need_f == 0 || nf >= fprs);
-                if !fits && !none_left && why.is_none() {
-                    why = Some("a structure split between registers and the stack".into());
-                }
+                split |= !fits && !none_left;
                 for (t, _) in pieces {
                     ir_params.push(*t);
                     if t.is_float() {
@@ -751,7 +767,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         ir_params,
         ir_ret,
         extra_rets,
-        c_abi: why,
+        c_abi: why.or(split.then(|| SPLIT.into())),
         named_values,
         regs_used: (ni, nf),
         order: vec![],
@@ -759,8 +775,14 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     }
 }
 
-/// The conventions of LoongArch, PowerPC, MIPS and s390x: every argument
-/// is followed to its register or its place on the stack, so that each
+/// What [`Sig::c_abi`] says when the only thing the signature does not do
+/// as the C convention is a structure that finds registers for a part of
+/// its pieces: the convention has it whole on the stack, and [`Slots`]
+/// too, for the calls that give every register and stack word.
+pub const SPLIT: &str = "a structure split between registers and the stack";
+
+/// The conventions of RISC-V, LoongArch, PowerPC, MIPS and s390x: every
+/// argument is followed to its register or its place on the stack, so that each
 /// value of the IR lands where the backend of the target puts a value of
 /// its type at its index.
 fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: Option<usize>) -> Sig {
@@ -859,7 +881,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
                     }
                 }
             }
-            Conv::La64 => {
+            Conv::La64 | Conv::Lp64d => {
                 if let Class::Pieces(pieces) = &c {
                     // A structure for float registers that does not find
                     // those it needs travels as one of integers.
@@ -1098,10 +1120,8 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
     }
 }
 
-/// Where the arguments of a call land in the C convention: for each scalar
-/// value of the IR, the register of its kind (`Gpr(i)`, `Fpr(i)`) or the
-/// word of the stack. `variadic` gives, for each value, whether it is a
-/// variable argument (RISC-V passes those floats in integer registers).
+/// Where a value of the IR lands in the C convention: the register of its
+/// kind, or a word of the stack.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     Gpr(usize),
@@ -1109,25 +1129,65 @@ pub enum Slot {
     Stack(usize),
 }
 
-pub fn assign_slots(values: &[(T, bool)], conv: Conv) -> Vec<Slot> {
-    let (gprs, fprs) = arg_regs(conv);
-    let (mut ni, mut nf, mut ns) = (0, 0, 0);
-    values
-        .iter()
-        .map(|&(t, variadic)| {
-            let float = t.is_float() && !(conv == Conv::Lp64d && variadic);
-            if float && nf < fprs {
-                nf += 1;
-                Slot::Fpr(nf - 1)
-            } else if (!float || conv == Conv::Lp64d) && ni < gprs {
-                ni += 1;
-                Slot::Gpr(ni - 1)
-            } else {
-                ns += 1;
-                Slot::Stack(ns - 1)
+/// Follows the arguments of a function to their places, one after the
+/// other, on the targets whose functions with variable arguments receive
+/// every register ([`variadic_params`]): x86-64, AArch64 and s390x.
+pub struct Slots {
+    conv: Conv,
+    gprs: usize,
+    fprs: usize,
+    words: usize,
+}
+
+impl Slots {
+    pub fn new(conv: Conv) -> Slots {
+        Slots { conv, gprs: 0, fprs: 0, words: 0 }
+    }
+
+    /// The place of a scalar: the next register of its kind, or the next
+    /// word of the stack.
+    pub fn scalar(&mut self, t: T) -> Slot {
+        let (gprs, fprs) = arg_regs(self.conv);
+        let (count, limit) = if t.is_float() { (&mut self.fprs, fprs) } else { (&mut self.gprs, gprs) };
+        if *count < limit {
+            *count += 1;
+            return if t.is_float() { Slot::Fpr(*count - 1) } else { Slot::Gpr(*count - 1) };
+        }
+        Slot::Stack(self.stack(1))
+    }
+
+    /// The registers of the pieces of an aggregate; `None` when the
+    /// registers left are too few for all of them: it then goes whole to
+    /// the stack ([`Slots::stack`]), and on AArch64 no later argument takes
+    /// a register of the kinds it wanted.
+    pub fn pieces(&mut self, pieces: &[T]) -> Option<Vec<Slot>> {
+        let (gprs, fprs) = arg_regs(self.conv);
+        let floats = pieces.iter().filter(|t| t.is_float()).count();
+        let ints = pieces.len() - floats;
+        if self.gprs + ints <= gprs && self.fprs + floats <= fprs {
+            return Some(pieces.iter().map(|&t| self.scalar(t)).collect());
+        }
+        if self.conv == Conv::Aapcs64 {
+            if ints > 0 {
+                self.gprs = gprs;
             }
-        })
-        .collect()
+            if floats > 0 {
+                self.fprs = fprs;
+            }
+        }
+        None
+    }
+
+    /// Takes `n` words of the stack: the index of the first.
+    pub fn stack(&mut self, n: usize) -> usize {
+        self.words += n;
+        self.words - n
+    }
+
+    /// The integer registers, float registers and words of the stack taken.
+    pub fn taken(&self) -> (usize, usize, usize) {
+        (self.gprs, self.fprs, self.words)
+    }
 }
 
 /// The signature of the IR of a function with variable arguments: every
@@ -1180,8 +1240,8 @@ pub struct Words {
 /// Windows: the words follow the named values, position after position, at
 /// least [`VA_STACK_WORDS`] of them on the stack. Apple Silicon: values
 /// fill the argument registers left, which hold no variable argument; the
-/// words are the next [`VA_STACK_WORDS`] of the stack. LoongArch: the
-/// integer registers the named parameters leave, then the stack. MIPS: the
+/// words are the next [`VA_STACK_WORDS`] of the stack. RISC-V and LoongArch:
+/// the integer registers the named parameters leave, then the stack. MIPS: the
 /// positions left of the eight, then the stack. PowerPC: the doublewords
 /// after those of the named parameters, in registers up to the eighth; the
 /// floats of the named parameters that have no index among their own
@@ -1207,7 +1267,7 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
     let count = VA_STACK_WORDS
         + match conv {
             Conv::Win64 => 4usize.saturating_sub(first),
-            Conv::La64 => 8 - named.regs_used.0,
+            Conv::La64 | Conv::Lp64d => 8 - named.regs_used.0,
             Conv::N64 => 8usize.saturating_sub(first),
             _ => 0,
         };
@@ -1218,12 +1278,13 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{DOUBLE, INT, LONG, Record};
+    use crate::types::{DOUBLE, INT, LONG, Member, Packing, Record};
 
     fn rec(types: &mut Types, members: Vec<Type>) -> Type {
         let id = types.records.len() as u32;
         types.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
-        types.layout(id, members.into_iter().map(|t| (Some("m".into()), t, None, 1)).collect(), false, 1);
+        let members = members.into_iter().map(|t| Member::new(Some("m".into()), t)).collect();
+        types.layout(id, members, Packing::default());
         Type::Record(id)
     }
 
@@ -1245,7 +1306,8 @@ mod tests {
         // Packed, the members keep their registers.
         let id = t.records.len() as u32;
         t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
-        t.layout(id, vec![(Some("f".into()), Type::Float, None, 1), (Some("d".into()), DOUBLE, None, 1)], true, 1);
+        let members = vec![Member::new(Some("f".into()), Type::Float), Member::new(Some("d".into()), DOUBLE)];
+        t.layout(id, members, Packing { packed: true, ..Packing::default() });
         let packed = classify(&Type::Record(id), Conv::La64, &t, Pass::Named).0;
         assert_eq!(packed, Class::Pieces(vec![(T::F32, 0), (T::F64, 4)]));
         // The variable arguments: the seven integer registers left, then
@@ -1353,7 +1415,7 @@ mod tests {
         assert!(sig.sret && sig.c_abi.is_none());
         assert_eq!(sig.ir_params, [T::Ptr, T::I64, T::F32, T::I64, T::Ptr]);
         assert_eq!(sig.regs_used, (4, 1));
-        assert!(!Conv::S390x.va_list_is_pointer() && Conv::S390x.va_arg_of_structures());
+        assert!(!Conv::S390x.va_list_is_pointer());
     }
 
     #[test]
@@ -1381,6 +1443,17 @@ mod tests {
         let mixed = rec(&mut t, vec![DOUBLE, INT]);
         let (c, _) = classify(&mixed, Conv::Lp64d, &t, Pass::Named);
         assert_eq!(c, Class::Pieces(vec![(T::F64, 0), (T::I32, 8)]));
+        // RISC-V: with one float register left, two floats go in integer
+        // registers, as a variable argument does.
+        let pair = rec(&mut t, vec![DOUBLE, DOUBLE]);
+        let mut params = vec![DOUBLE; 7];
+        params.push(pair.clone());
+        let sig = signature(&params, &INT, Conv::Lp64d, &t, None, false);
+        assert_eq!(sig.ir_params[7..], [T::I64, T::I64]);
+        assert!(sig.c_abi.is_none(), "{:?}", sig.c_abi);
+        let (c, _) = classify(&pair, Conv::Lp64d, &t, Pass::Variable);
+        assert_eq!(c, Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]));
+        assert!(Conv::Lp64d.va_list_is_pointer());
         let big = rec(&mut t, vec![LONG, LONG, LONG]);
         let sig = signature(std::slice::from_ref(&big), &INT, Conv::Aapcs64, &t, None, false);
         assert_eq!((sig.ir_params, sig.c_abi), (vec![T::Ptr], None));
@@ -1474,8 +1547,40 @@ mod tests {
 
     #[test]
     fn slots_of_variable_arguments() {
-        let v = [(T::Ptr, false), (T::F64, true), (T::I64, true)];
-        assert_eq!(assign_slots(&v, Conv::SysV), [Slot::Gpr(0), Slot::Fpr(0), Slot::Gpr(1)]);
-        assert_eq!(assign_slots(&v, Conv::Lp64d), [Slot::Gpr(0), Slot::Gpr(1), Slot::Gpr(2)]);
+        let mut s = Slots::new(Conv::SysV);
+        assert_eq!([s.scalar(T::Ptr), s.scalar(T::F64), s.scalar(T::I64)], [Slot::Gpr(0), Slot::Fpr(0), Slot::Gpr(1)]);
+        // x86-64: an aggregate the registers left cannot hold goes whole
+        // to the stack, and the register stays for the next argument.
+        for _ in 0..3 {
+            s.scalar(T::I64);
+        }
+        assert_eq!(s.pieces(&[T::I64, T::I64]), None);
+        assert_eq!(s.stack(2), 0);
+        assert_eq!(s.pieces(&[T::F64, T::I64]), Some(vec![Slot::Fpr(1), Slot::Gpr(5)]));
+        assert_eq!(s.scalar(T::I64), Slot::Stack(2));
+        assert_eq!(s.taken(), (6, 2, 3));
+        // AArch64: after it, no argument takes a register of that kind.
+        let mut s = Slots::new(Conv::Aapcs64);
+        for _ in 0..7 {
+            s.scalar(T::I64);
+        }
+        assert_eq!(s.pieces(&[T::I64, T::I64]), None);
+        assert_eq!(s.stack(2), 0);
+        assert_eq!(s.scalar(T::I64), Slot::Stack(2));
+        assert_eq!(s.pieces(&[T::F32, T::F32]), Some(vec![Slot::Fpr(0), Slot::Fpr(1)]));
+    }
+
+    #[test]
+    fn structures_va_arg_does_not_read() {
+        let mut t = Types::default();
+        let small = rec(&mut t, vec![LONG, DOUBLE]);
+        let big = rec(&mut t, vec![LONG, LONG, LONG]);
+        for conv in [Conv::SysV, Conv::Aapcs64, Conv::Lp64d, Conv::La64, Conv::S390x, Conv::Win64] {
+            assert_eq!(va_arg_refused(&small, conv, &t), None);
+            assert_eq!(va_arg_refused(&big, conv, &t), None);
+        }
+        // x86-64 has the large one on the stack, AArch64 its address.
+        assert!(whole_on_the_stack(&big, Conv::SysV, &t) && !whole_on_the_stack(&small, Conv::SysV, &t));
+        assert!(!whole_on_the_stack(&big, Conv::Aapcs64, &t));
     }
 }

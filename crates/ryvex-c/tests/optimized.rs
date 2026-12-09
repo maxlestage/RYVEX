@@ -1,0 +1,311 @@
+//! What the optimizer keeps of a C program, and what the front-end accepts
+//! of GNU C, checked on the IR at -O2 for every Linux target:
+//!
+//! - every read and every write of a `volatile` object stays, in the order
+//!   of the program, none merged with another: each is a call of a function
+//!   of the module that is never inlined;
+//! - `__attribute__((noinline))` keeps the calls of a function, and
+//!   `always_inline` has a large one inlined;
+//! - objects defined `const` are read-only data, those that hold addresses
+//!   too (`tests/c/readonly.c` shows the writes fault);
+//! - attributes and labels of asm where the headers of the GNU C library put
+//!   them, and those headers with `_FILE_OFFSET_BITS=64`, whose functions
+//!   are then renamed by labels of asm.
+
+use ryvex_c::{Arch, Level, Options};
+use ryvex_ir::{Function, Inst, Module};
+
+const ARCHS: [Arch; 8] = [
+    Arch::X86_64,
+    Arch::Aarch64,
+    Arch::Riscv64,
+    Arch::Loongarch64,
+    Arch::Ppc64le,
+    Arch::Mips64el,
+    Arch::Mips64,
+    Arch::S390x,
+];
+
+fn compile(src: &str, arch: Arch, level: Level) -> Module {
+    let mut options = Options::new(arch, level);
+    // The headers of RYVEX only: the tests need no C library.
+    options.system_include_dirs = Some(vec![]);
+    ryvex_c::compile_str("test.c", src, &options).unwrap_or_else(|e| panic!("{}: {e}", arch.name()))
+}
+
+fn function<'a>(m: &'a Module, name: &str) -> &'a Function {
+    m.function(name).unwrap_or_else(|| panic!("no function {name}:\n{m}"))
+}
+
+/// The accesses of volatile objects in a function, in the order of its
+/// blocks: `load`, `copy`, or `store` with the constant written when it is
+/// one.
+fn accesses(m: &Module, name: &str) -> Vec<String> {
+    let f = function(m, name);
+    let mut out = vec![];
+    for b in f.block_ids() {
+        for &v in &f.blocks[b.index()].insts {
+            let Inst::Call(callee, args, _) = f.inst(v) else { continue };
+            let Some(what) = callee.strip_prefix("volatile.") else { continue };
+            let what = what.split('.').next().unwrap();
+            out.push(match (what, f.inst(args[0])) {
+                ("store", Inst::Iconst(k)) => format!("store {k}"),
+                (w, _) => w.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn calls(f: &Function, callee: &str) -> usize {
+    f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), Inst::Call(c, ..) if c == callee)).count()
+}
+
+const VOLATILE: &str = r#"
+volatile int a, b;
+struct regs { volatile unsigned ctrl; unsigned plain; volatile unsigned short bits : 4; };
+
+void stores(void) { a = 1; a = 2; b = 3; a = 4; }
+int loads(void) { return a + a + b; }
+void read_alone(void) { a; b; }
+int through(volatile int *p) { *p = 5; *p = 6; return *p - *p; }
+void members(struct regs *r) { r->ctrl = 7; r->plain = 1; r->plain = 2; r->ctrl = 8; }
+void bit_field(struct regs *r) { r->bits = 3; }
+int local(void) { volatile int x = 9; x = 10; return x; }
+void poke(void) { *(volatile unsigned char *)0x1000 = 11; *(volatile unsigned char *)0x1000 = 12; }
+int wait(void) { int n = 0; while (!a) n++; return n; }
+void element(volatile long *v) { v[1] = 13; v[1] = 14; }
+struct regs copy(volatile struct regs *r) { return *r; }
+int increment(void) { return ++a; }
+int compound(void) { b += 3; return b; }
+
+int plain_a;
+int plain_loads(void) { return plain_a + plain_a; }
+"#;
+
+#[test]
+fn volatile_accesses_stay_in_order() {
+    for arch in ARCHS {
+        for level in [Level::O0, Level::O2] {
+            let m = compile(VOLATILE, arch, level);
+            let at = |name: &str| (accesses(&m, name), format!("{} {level:?}: {name}", arch.name()));
+            let check = |name: &str, want: &[&str]| {
+                let (got, what) = at(name);
+                assert_eq!(got, want, "{what}:\n{m}");
+            };
+            check("stores", &["store 1", "store 2", "store 3", "store 4"]);
+            check("loads", &["load", "load", "load"]);
+            check("read_alone", &["load", "load"]);
+            check("through", &["store 5", "store 6", "load", "load"]);
+            check("members", &["store 7", "store 8"]);
+            // The unit of the bit-field is read, then written.
+            check("bit_field", &["load", "store"]);
+            check("local", &["store 9", "store 10", "load"]);
+            check("poke", &["store 11", "store 12"]);
+            check("element", &["store 13", "store 14"]);
+            check("copy", &["copy"]);
+            check("increment", &["load", "store"]);
+            check("compound", &["load", "store", "load"]);
+            // The loop reads the flag each time: the read is in the loop.
+            let (got, what) = at("wait");
+            assert_eq!(got, ["load"], "{what}");
+            let f = function(&m, "wait");
+            assert!(f.blocks.len() > 1, "{what}: the loop is gone:\n{f}");
+            // Never inlined: each access stays a call.
+            let store = m.functions.iter().find(|f| f.name.starts_with("volatile.store")).expect("a store");
+            assert_eq!(store.inline, ryvex_ir::Inline::Never);
+            assert_eq!(store.linkage, ryvex_ir::Linkage::Local);
+            if level == Level::O2 {
+                // What is not volatile is still optimized.
+                let f = function(&m, "plain_loads");
+                let loads = f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), Inst::Load(..)));
+                assert_eq!(loads.count(), 1, "{}: plain_loads:\n{f}", arch.name());
+            }
+        }
+    }
+}
+
+/// The module of the IR prints and reads back with its marks.
+#[test]
+fn volatile_accesses_survive_the_text_of_the_ir() {
+    let m = compile(VOLATILE, Arch::X86_64, Level::O2);
+    let text = m.to_string();
+    assert!(text.contains(" noinline {"), "{text}");
+    let back = ryvex_ir::parse::module(&text).unwrap_or_else(|e| panic!("{e}:\n{text}"));
+    assert_eq!(accesses(&back, "stores"), accesses(&m, "stores"));
+}
+
+#[test]
+fn what_attributes_say_to_the_inliner() {
+    let mut body = String::new();
+    for i in 0..60 {
+        body += &format!("    x = x * {} + {i};\n", i + 3);
+    }
+    let src = format!(
+        "static int __attribute__((noinline)) small(int x) {{ return x + 1; }}
+         __attribute__((__noinline__)) static int small2(int x) {{ return x * 3; }}
+         static inline __attribute__((always_inline)) int large(int x) {{
+{body}    return x;
+         }}
+         static int large2(int x) {{
+{body}    return x;
+         }}
+         int f(int x) {{ return small(x) + small(x + 1) + small2(x) + small2(x); }}
+         int g(int x) {{ return large(x) + large(x + 1) + large2(x) + large2(x + 1); }}"
+    );
+    for arch in ARCHS {
+        let m = compile(&src, arch, Level::O2);
+        let (f, g) = (function(&m, "f"), function(&m, "g"));
+        assert_eq!((calls(f, "small"), calls(f, "small2")), (2, 2), "{}:\n{m}", arch.name());
+        assert_eq!((calls(g, "large"), calls(g, "large2")), (0, 2), "{}:\n{m}", arch.name());
+    }
+}
+
+#[test]
+fn const_objects_are_read_only() {
+    let src = r#"
+        static int twice(int x) { return 2 * x; }
+        const int answer = 42;
+        const char text[] = "text";
+        const struct { int a; long b; } pair = { 1, 2 };
+        typedef const short cshort;
+        cshort through_typedef = 3;
+        const int zeros[8];
+        const volatile int both = 4;
+        int (*const chosen)(int) = twice;
+        const char *const names[] = { "a", "b" };
+        int f(void) { static const long table[2] = { 5, 6 }; return (int)table[1] + chosen(1); }
+
+        const char *pointer_to_const = "x";
+        int plain = 1;
+        volatile int changing = 2;
+        int g(void) { static long counter; return (int)++counter; }
+    "#;
+    let read_only = ["answer", "text", "pair", "through_typedef", "zeros", "both", "chosen", "names"];
+    let writable = ["pointer_to_const", "plain", "changing"];
+    for arch in ARCHS {
+        let m = compile(src, arch, Level::O0);
+        let data = |name: &str| m.data.iter().find(|d| d.name == name).unwrap_or_else(|| panic!("no {name}:\n{m}"));
+        for name in read_only {
+            assert!(!data(name).writable, "{}: {name} is writable", arch.name());
+        }
+        for name in writable {
+            assert!(data(name).writable, "{}: {name} is read-only", arch.name());
+        }
+        // The static locals: the constant table, the counter.
+        let statics: Vec<(bool, usize)> = m
+            .data
+            .iter()
+            .filter(|d| d.name.contains("table") || d.name.contains("counter"))
+            .map(|d| (d.writable, d.bytes.len()))
+            .collect();
+        assert!(statics.contains(&(false, 16)) && statics.iter().any(|s| s.0), "{}: {statics:?}", arch.name());
+        assert_eq!(data("names").relocs.len(), 2);
+    }
+}
+
+/// The places of the headers of the GNU C library, and some others GCC
+/// accepts.
+const GNU: &str = r#"
+extern int renamed(const char *__restrict __s, ...) __asm__("real_name") __attribute__((__format__(__printf__, 1, 2)));
+extern int both_orders(int) __attribute__((__nothrow__)) __asm__("other_name");
+extern int after_params(int __x) __attribute__((__const__)) __attribute__((__nothrow__, __leaf__));
+extern char *copy(char *__restrict __dest, const char *__restrict __src) __attribute__((__nonnull__(1, 2)));
+int __attribute__((noinline)) before_name(int x) { return x + 1; }
+__attribute__((__always_inline__)) static __inline int first(int x) { return x * 2; }
+static __inline__ int declared(int x) __attribute__((__unused__));
+static __inline__ int declared(int x) { return x - 1; }
+int aligned __attribute__((aligned(16))) = 3;
+int __attribute__((aligned(8))) two = 4, three __attribute__((unused)) = 5;
+__extension__ typedef long long wide;
+__extension__ long long big = 1LL << 40;
+struct __attribute__((packed)) packed { char c; int i; } packed = { 1, 2 };
+struct member { char c; int i __attribute__((packed)); } __attribute__((aligned(4)));
+typedef int aligned_int __attribute__((aligned(4)));
+void (*handler)(int) __attribute__((unused));
+int unused_parameter(int a, int b __attribute__((unused)));
+int unused_parameter(int a __attribute__((unused)), int b) { return b; }
+void stop(void) __attribute__((__noreturn__));
+int (*__attribute__((unused)) pointer)(int) = before_name;
+int restricted(int *__restrict p, int *__restrict__ q) { return *p + *q; }
+int expression(void) { return __extension__ ({ int t = 3; t * 2; }); }
+__attribute__((visibility("default"))) int visible(void) { return 1; }
+char buffer[10] __asm__("buffer_name");
+int fall(int x) {
+    switch (x) {
+    case 1: x++; __attribute__((fallthrough));
+    case 2: x++;
+    }
+    return x;
+}
+int use(void) {
+    char out[4];
+    copy(out, "ab");
+    return renamed("%d", 1) + both_orders(2) + after_params(3) + first(4) + declared(5) + buffer[0] + aligned
+        + (int)sizeof(struct packed) + _Alignof(struct member) + (int)sizeof(wide) + (int)(big >> 40)
+        + unused_parameter(1, 2) + pointer(1) + restricted(&two, &three) + expression() + visible() + fall(1);
+}
+"#;
+
+#[test]
+fn gnu_attributes_and_labels_of_asm() {
+    for arch in ARCHS {
+        let m = compile(GNU, arch, Level::O0);
+        let names = ryvex_c::external_symbols(&m);
+        for sym in ["real_name", "other_name", "after_params", "copy"] {
+            assert!(names.iter().any(|n| n == sym), "{}: {sym} in {names:?}", arch.name());
+        }
+        assert!(!names.iter().any(|n| n == "renamed" || n == "both_orders"), "{}: {names:?}", arch.name());
+        assert!(m.data.iter().any(|d| d.name == "buffer_name"), "{}", arch.name());
+        let data = |name: &str| m.data.iter().find(|d| d.name == name).unwrap();
+        assert_eq!((data("aligned").align, data("packed").bytes.len()), (16, 5), "{}", arch.name());
+        assert_eq!(function(&m, "before_name").inline, ryvex_ir::Inline::Never);
+    }
+}
+
+/// The headers of the GNU C library of the host with large files: the
+/// functions are declared with labels of asm (`__REDIRECT`), two names with
+/// one symbol (`stat` and `stat64`).
+#[test]
+fn headers_of_the_c_library_with_labels_of_asm() {
+    if !std::path::Path::new("/usr/include/glob.h").exists() || Arch::host() != Some(Arch::X86_64) {
+        eprintln!("no headers of the GNU C library: skipped");
+        return;
+    }
+    let src = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <glob.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+int use(void) {
+    struct stat st;
+    glob_t g;
+    int n = 0;
+    sscanf("1", "%d", &n);
+    n += stat("/", &st) + glob("*", 0, 0, &g) + open("/", O_RDONLY) + (int)lseek(0, 0, 0);
+#ifdef _GNU_SOURCE
+    struct stat64 st64;
+    n += stat64("/", &st64);
+#endif
+    return n;
+}
+"#;
+    for defines in [&["_FILE_OFFSET_BITS=64"][..], &["_GNU_SOURCE", "_FILE_OFFSET_BITS=64", "_TIME_BITS=64"]] {
+        let mut options = Options::new(Arch::X86_64, Level::O0);
+        for d in defines {
+            options.define(d);
+        }
+        let m = ryvex_c::compile_str("large.c", src, &options).unwrap_or_else(|e| panic!("{defines:?}: {e}"));
+        let names = ryvex_c::external_symbols(&m);
+        for sym in ["stat64", "glob64", "lseek64", "open64"] {
+            assert!(names.iter().any(|n| n == sym), "{defines:?}: {sym} in {names:?}");
+        }
+        // The scanf of C99 or C23, as the version of the library says.
+        assert!(names.iter().any(|n| n.starts_with("__isoc") && n.ends_with("_sscanf")), "{defines:?}: {names:?}");
+        assert!(!names.iter().any(|n| n == "stat" || n == "glob" || n == "lseek"), "{defines:?}: {names:?}");
+    }
+}

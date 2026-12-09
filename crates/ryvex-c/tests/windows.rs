@@ -41,10 +41,13 @@ const LEVELS: [Level; 2] = [Level::O0, Level::O2];
 const UCRT: &str = "ucrtbase.dll";
 
 /// The programs of `tests/c` that are not run for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 3] = [
+const NOT_FOR_WINDOWS: [(&str, &str); 6] = [
     ("externs.c", "uses the variables of POSIX (optind, environ)"),
     ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
     ("int_arith.c", "shifts a long by more than its 32 bits: any result is right"),
+    ("gnu_attributes.c", "uses the headers of the GNU C library and its functions of large files"),
+    ("readonly.c", "writes in child processes of POSIX (fork, waitpid)"),
+    ("volatile.c", "waits for the signals of the timers of POSIX"),
 ];
 
 /// The entry of the programs `lld-link` links, as the one RYVEX gives its

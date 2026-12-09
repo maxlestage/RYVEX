@@ -790,6 +790,71 @@ b0:
     assert!(m2.function("max").is_none());
 }
 
+/// A function says whether it may be inlined: `noinline` keeps every call
+/// of a small function, at every round of `optimize`; `alwaysinline` has a
+/// large one inlined where its size alone would keep the calls.
+#[test]
+fn inline_follows_what_a_function_says() {
+    let small = |mark: &str| {
+        format!(
+            "fn @twice(i64) -> i64{mark} {{
+b0:
+  v0:i64 = param 0
+  v1:i64 = add v0, v0
+  ret v1
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 4
+  v1:i64 = call @twice(v0)
+  v2:i64 = call @twice(v1)
+  ret v2
+}}"
+        )
+    };
+    let m = apply_module(&small(""), inline::run);
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 0);
+    let m = apply_module(&small(" noinline"), inline::run);
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 2);
+    assert_eq!(m.function("twice").unwrap().inline, Inline::Never);
+    // The whole pipeline keeps the calls too, and the text keeps the mark.
+    let mut m = parse::module(&small(" noinline")).unwrap();
+    optimize(&mut m, Level::O2);
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 2, "{m}");
+    assert!(m.to_string().contains("fn @twice(i64) -> i64 noinline {"), "{m}");
+    assert_eq!(parse::module(&m.to_string()).unwrap(), m);
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 16);
+
+    // Fifty additions, called twice: too large for the inliner alone.
+    let large = |mark: &str| {
+        let mut body = String::new();
+        for i in 1..=50 {
+            body += &format!("  v{i}:i64 = add v{}, v0\n", i - 1);
+        }
+        format!(
+            "export fn @sum(i64) -> i64{mark} {{
+b0:
+  v0:i64 = param 0
+{body}  ret v50
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 1
+  v1:i64 = call @sum(v0)
+  v2:i64 = call @sum(v1)
+  ret v2
+}}"
+        )
+    };
+    let m = apply_module(&large(""), inline::run);
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 2);
+    let m = apply_module(&large(" alwaysinline"), inline::run);
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 0);
+    assert_eq!(m.function("sum").unwrap().inline, Inline::Always);
+    assert!(m.to_string().contains("export fn @sum(i64) -> i64 alwaysinline {"));
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, (51 * 51) & 0xff);
+}
+
 #[test]
 fn inline_keeps_recursion() {
     let m = apply_module(

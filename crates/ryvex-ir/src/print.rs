@@ -117,6 +117,11 @@ impl fmt::Display for Function {
         if let Some(p) = &self.personality {
             write!(f, " personality {}", sym(p))?;
         }
+        match self.inline {
+            Inline::Auto => {}
+            Inline::Never => write!(f, " noinline")?,
+            Inline::Always => write!(f, " alwaysinline")?,
+        }
         writeln!(f, " {{")?;
         for b in self.block_ids() {
             writeln!(f, "{b}:")?;

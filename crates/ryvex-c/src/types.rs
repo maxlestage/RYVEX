@@ -4,9 +4,13 @@
 //! ([`Types::ms_layout`]). The big-endian targets (s390x, mips64) differ by
 //! the bits of a bit-field in its unit only ([`Types::big_endian`]).
 //!
-//! Qualifiers (`const`, `volatile`, `restrict`) are accepted and dropped:
-//! they change neither the layout nor the code RYVEX generates. Enumerations
-//! are their underlying integer type. `long double` is `double`.
+//! `const` and `restrict` are not part of a type: they change neither the
+//! layout nor the code RYVEX generates (the parser remembers `const` for the
+//! objects with static storage, which go to read-only data). `volatile` is
+//! kept where it changes the code: on the members of a structure
+//! ([`Field::volatile`]) and on what a pointer points to
+//! ([`Type::Volatile`]); the parser keeps it for variables. Enumerations are
+//! their underlying integer type. `long double` is `double`.
 
 use std::rc::Rc;
 
@@ -39,6 +43,11 @@ pub enum Type {
     Func(Rc<FuncType>),
     /// A structure or a union, by its index in the table of records.
     Record(u32),
+    /// A `volatile` type, as what a pointer points to and nowhere else:
+    /// `Ptr(Volatile(int))` is `volatile int *`. No object and no
+    /// expression has this type: reading through the pointer gives an
+    /// lvalue of the type inside, marked volatile.
+    Volatile(Rc<Type>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +71,8 @@ pub struct Field {
     /// For a bit-field: the offset of its lowest bit in the unit read as an
     /// integer of the target, and its width.
     pub bits: Option<(u32, u32)>,
+    /// Declared `volatile`: every access of the member is performed.
+    pub volatile: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,10 +85,39 @@ pub struct Record {
     pub complete: bool,
 }
 
-/// A member to lay out: its name (none for an anonymous structure or union,
-/// or an unnamed bit-field), its type, its bit-field width, and the
-/// alignment asked with an attribute or `_Alignas`.
-pub type Member = (Option<Rc<str>>, Type, Option<u32>, u64);
+/// A member to lay out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    /// None for an anonymous structure or union, or an unnamed bit-field.
+    pub name: Option<Rc<str>>,
+    pub ty: Type,
+    /// The width of a bit-field.
+    pub width: Option<u32>,
+    /// The alignment asked with an attribute or `_Alignas`; 1 for none.
+    pub align: u64,
+    /// `__attribute__((packed))` on the member: it is aligned as asked, or
+    /// not at all.
+    pub packed: bool,
+    pub volatile: bool,
+}
+
+impl Member {
+    pub fn new(name: Option<Rc<str>>, ty: Type) -> Member {
+        Member { name, ty, width: None, align: 1, packed: false, volatile: false }
+    }
+}
+
+/// What a structure or a union says of its layout, besides its members.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Packing {
+    /// `__attribute__((packed))`: no member is aligned unless it asks.
+    pub packed: bool,
+    /// The alignment asked with an attribute; 0 or 1 for none.
+    pub align: u64,
+    /// `#pragma pack(n)`: no member is aligned to more than `n` bytes; 0
+    /// for none.
+    pub pack: u64,
+}
 
 pub const INT: Type = Type::Int(IntKind::Int, true);
 pub const UINT: Type = Type::Int(IntKind::Int, false);
@@ -89,6 +129,19 @@ pub const DOUBLE: Type = Type::Double(false);
 impl Type {
     pub fn ptr(to: Type) -> Type {
         Type::Ptr(Rc::new(to))
+    }
+
+    /// A pointer to `to`, volatile or not.
+    pub fn ptr_to(to: Type, volatile: bool) -> Type {
+        Type::ptr(if volatile { Type::Volatile(Rc::new(to)) } else { to })
+    }
+
+    /// The type without the mark of [`Type::Volatile`].
+    pub fn unqualified(&self) -> &Type {
+        match self {
+            Type::Volatile(t) => t,
+            t => t,
+        }
     }
 
     pub fn char_type(signed: bool) -> Type {
@@ -139,18 +192,23 @@ impl Type {
         matches!(self, Type::Int(_, true))
     }
 
-    /// What a pointer or an array points to.
+    /// What a pointer or an array points to, volatile or not.
     pub fn pointee(&self) -> Option<&Type> {
         match self {
-            Type::Ptr(t) | Type::Array(t, _) => Some(t),
+            Type::Ptr(t) | Type::Array(t, _) => Some(t.unqualified()),
             _ => None,
         }
+    }
+
+    /// Whether this is a pointer to a volatile type.
+    pub fn points_to_volatile(&self) -> bool {
+        matches!(self, Type::Ptr(t) if matches!(**t, Type::Volatile(_)))
     }
 
     pub fn func(&self) -> Option<&Rc<FuncType>> {
         match self {
             Type::Func(f) => Some(f),
-            Type::Ptr(t) => match &**t {
+            Type::Ptr(t) => match t.unqualified() {
                 Type::Func(f) => Some(f),
                 _ => None,
             },
@@ -208,6 +266,7 @@ impl Types {
             Type::Double(_) | Type::Ptr(_) => 8,
             Type::Array(e, n) => self.size(e) * n.unwrap_or(0),
             Type::Record(id) => self.record(*id).size,
+            Type::Volatile(t) => self.size(t),
         }
     }
 
@@ -216,6 +275,7 @@ impl Types {
             Type::Void | Type::Func(_) => 1,
             Type::Array(e, _) => self.align(e),
             Type::Record(id) => self.record(*id).align,
+            Type::Volatile(t) => self.align(t),
             t => self.size(t).max(1),
         }
     }
@@ -226,6 +286,7 @@ impl Types {
             Type::Void | Type::Func(_) => false,
             Type::Array(e, n) => n.is_some() && self.is_complete(e),
             Type::Record(id) => self.record(*id).complete,
+            Type::Volatile(t) => self.is_complete(t),
             _ => true,
         }
     }
@@ -250,51 +311,78 @@ impl Types {
         None
     }
 
+    /// The alignment of a member in its structure: that of its type, or
+    /// more when it asks; what it asks alone when it is packed or the
+    /// structure is. `#pragma pack` lowers it, but in the Microsoft layout
+    /// not below what the member asks.
+    fn member_align(&self, m: &Member, packing: Packing) -> u64 {
+        let asked = m.align.max(1);
+        if self.ms_layout && packing.pack > 0 && !(packing.packed || m.packed) {
+            return self.align(&m.ty).min(packing.pack).max(asked);
+        }
+        let a = if packing.packed || m.packed { asked } else { self.align(&m.ty).max(asked) };
+        if packing.pack > 0 { a.min(packing.pack) } else { a }
+    }
+
     /// Lays out a structure or a union and completes the record `id`.
-    /// Members are (name, type, bit-field width, alignment asked with an
-    /// attribute or `_Alignas`).
+    /// False when a bit-field has no place the front-end can read: packed,
+    /// it takes more bytes than its type has.
     ///
     /// Bit-fields share a storage unit of their declared type. The System V
     /// layout packs them bit after bit, whatever their types, and starts a
     /// new unit only when a bit-field would cross a boundary of its type;
     /// the first bit-field of a unit has its lowest bits, or its highest on
-    /// a big-endian target ([`Types::big_endian`]).
+    /// a big-endian target ([`Types::big_endian`]). Under `#pragma pack`
+    /// the boundaries are those of the packing when they are closer. In a
+    /// packed structure a bit-field crosses any boundary: it starts at the
+    /// bit after the member before it.
     /// The Microsoft layout ([`Types::ms_layout`]) gives each run of
     /// bit-fields whose declared types have one size a unit of that size:
     /// a bit-field of a type of another size, or one that does not fit what
     /// is left of the unit, starts a new unit, aligned as its type.
-    pub fn layout(&mut self, id: u32, members: Vec<Member>, packed: bool, min_align: u64) {
+    pub fn layout(&mut self, id: u32, members: Vec<Member>, packing: Packing) -> bool {
         if self.ms_layout {
-            return self.layout_ms(id, members, packed, min_align);
+            self.layout_ms(id, members, packing);
+            return true;
         }
         let union = self.record(id).union;
         let mut fields = vec![];
         let mut bit: u64 = 0;
         let mut size: u64 = 0;
-        let mut align: u64 = min_align.max(1);
-        for (name, ty, width, extra_align) in members {
-            let tsize = self.size(&ty);
-            let talign = if packed { 1 } else { self.align(&ty).max(extra_align) };
+        let mut align: u64 = packing.align.max(1);
+        let mut readable = true;
+        for m in members {
+            let tsize = self.size(&m.ty);
+            let talign = self.member_align(&m, packing);
+            let Member { name, ty, width, volatile, .. } = m;
             if union {
                 bit = 0;
             }
             match width {
                 Some(w) => {
                     let unit = tsize * 8;
+                    let tight = packing.packed || m.packed;
+                    // What a bit-field does not cross: a boundary of its
+                    // type, or of `#pragma pack` when that is closer.
+                    let step = match packing.pack {
+                        _ if tight => 8,
+                        0 => unit,
+                        pack => unit.min(pack * 8),
+                    };
                     if w == 0 {
-                        bit = bit.next_multiple_of(unit.max(8));
+                        bit = bit.next_multiple_of(if tight { unit } else { step });
                         continue;
                     }
-                    // A bit-field does not cross a boundary of its type.
-                    if !packed && bit / unit != (bit + w as u64 - 1) / unit {
-                        bit = bit.next_multiple_of(unit);
+                    if !tight && bit % step + w as u64 > unit {
+                        bit = bit.next_multiple_of(step);
                     }
-                    let offset = if packed { bit / 8 } else { (bit / unit) * tsize };
+                    let offset = bit / step * (step / 8);
                     // The bits in the order of memory; a big-endian unit
                     // has its first bit at the top.
                     let first = (bit - offset * 8) as u32;
+                    readable &= (first + w) as u64 <= unit;
                     let low = if self.big_endian { (unit as u32).saturating_sub(first + w) } else { first };
-                    fields.push(Field { name: name.clone(), ty, offset, bits: Some((low, w)) });
+                    fields.push(Field { name: name.clone(), ty, offset, bits: Some((low, w)), volatile });
                     bit += w as u64;
                     if name.is_some() {
                         align = align.max(talign);
@@ -302,7 +390,7 @@ impl Types {
                 }
                 None => {
                     bit = bit.next_multiple_of(talign * 8);
-                    fields.push(Field { name, ty, offset: bit / 8, bits: None });
+                    fields.push(Field { name, ty, offset: bit / 8, bits: None, volatile });
                     bit += tsize * 8;
                     align = align.max(talign);
                 }
@@ -314,6 +402,7 @@ impl Types {
         r.align = align;
         r.size = size.next_multiple_of(align);
         r.complete = true;
+        readable
     }
 
     /// The layout of the Microsoft compiler, see [`Types::layout`]. A
@@ -321,17 +410,18 @@ impl Types {
     /// aligns what follows as its type; anywhere else it does nothing. In a
     /// union, bit-fields do not raise the alignment. A structure without
     /// members takes 4 bytes.
-    fn layout_ms(&mut self, id: u32, members: Vec<Member>, packed: bool, min_align: u64) {
+    fn layout_ms(&mut self, id: u32, members: Vec<Member>, packing: Packing) {
         let union = self.record(id).union;
         let mut fields = vec![];
         let mut size: u64 = 0;
-        let mut align: u64 = min_align.max(1);
+        let mut align: u64 = packing.align.max(1);
         // The unit of the last bit-field: its size in bytes and the bits
         // left in it; `None` after any other member.
         let mut unit: Option<(u64, u64)> = None;
-        for (name, ty, width, extra_align) in members {
-            let tsize = self.size(&ty);
-            let talign = if packed { 1 } else { self.align(&ty).max(extra_align) };
+        for m in members {
+            let tsize = self.size(&m.ty);
+            let talign = self.member_align(&m, packing);
+            let Member { name, ty, width, volatile, .. } = m;
             match width {
                 Some(0) => {
                     if unit.take().is_some() {
@@ -350,17 +440,18 @@ impl Types {
                         && w <= left
                     {
                         let bit = (tsize * 8 - left) as u32;
-                        fields.push(Field { name, ty, offset: size - tsize, bits: Some((bit, w as u32)) });
+                        let bits = Some((bit, w as u32));
+                        fields.push(Field { name, ty, offset: size - tsize, bits, volatile });
                         unit = Some((usize, left - w));
                         continue;
                     }
                     unit = Some((tsize, tsize * 8 - w));
                     if union {
-                        fields.push(Field { name, ty, offset: 0, bits: Some((0, w as u32)) });
+                        fields.push(Field { name, ty, offset: 0, bits: Some((0, w as u32)), volatile });
                         size = size.max(tsize);
                     } else {
                         let offset = size.next_multiple_of(talign);
-                        fields.push(Field { name, ty, offset, bits: Some((0, w as u32)) });
+                        fields.push(Field { name, ty, offset, bits: Some((0, w as u32)), volatile });
                         size = offset + tsize;
                         align = align.max(talign);
                     }
@@ -368,7 +459,7 @@ impl Types {
                 None => {
                     unit = None;
                     let offset = if union { 0 } else { size.next_multiple_of(talign) };
-                    fields.push(Field { name, ty, offset, bits: None });
+                    fields.push(Field { name, ty, offset, bits: None, volatile });
                     size = size.max(offset + tsize);
                     align = align.max(talign);
                 }
@@ -419,6 +510,7 @@ impl Types {
                     None => format!("{kw} <anonymous>"),
                 }
             }
+            Type::Volatile(t) => format!("volatile {}", self.name(t)),
         }
     }
 
@@ -434,9 +526,9 @@ impl Types {
     }
 
     /// Whether two types are compatible (C17 6.2.7), loosely: qualifiers are
-    /// not kept, and an unprototyped function matches any.
+    /// not compared, and an unprototyped function matches any.
     pub fn compatible(&self, a: &Type, b: &Type) -> bool {
-        match (a, b) {
+        match (a.unqualified(), b.unqualified()) {
             (Type::Ptr(x), Type::Ptr(y)) => self.compatible(x, y),
             (Type::Array(x, n), Type::Array(y, m)) => self.compatible(x, y) && (n.is_none() || m.is_none() || n == m),
             (Type::Func(f), Type::Func(g)) => {
@@ -447,8 +539,7 @@ impl Types {
                             && f.params.len() == g.params.len()
                             && f.params.iter().zip(&g.params).all(|(x, y)| self.compatible(x, y))))
             }
-            (Type::Double(_), Type::Double(_)) => a == b,
-            _ => a == b,
+            (a, b) => a == b,
         }
     }
 }
@@ -498,7 +589,8 @@ mod tests {
     fn record(t: &mut Types, union: bool, members: Vec<(&str, Type, Option<u32>)>) -> u32 {
         let id = t.records.len() as u32;
         t.records.push(Record { tag: None, union, fields: vec![], size: 0, align: 1, complete: false });
-        t.layout(id, members.into_iter().map(|(n, ty, w)| (Some(n.into()), ty, w, 1)).collect(), false, 1);
+        let members = members.into_iter().map(|(n, ty, width)| Member { width, ..Member::new(Some(n.into()), ty) });
+        t.layout(id, members.collect(), Packing::default());
         id
     }
 

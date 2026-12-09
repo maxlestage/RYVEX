@@ -381,6 +381,11 @@ impl Parser {
         if self.eat_word("personality") {
             f.personality = Some(self.symbol()?);
         }
+        if self.eat_word("noinline") {
+            f.inline = Inline::Never;
+        } else if self.eat_word("alwaysinline") {
+            f.inline = Inline::Always;
+        }
         f.extra_rets = extra_rets;
         f.sret = sret;
         f.linkage = linkage;

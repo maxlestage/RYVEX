@@ -200,7 +200,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             opts.arch.name()
         ));
     } else {
-        crate::ir::link_with_cc(module, opts.arch, &out)?;
+        crate::ir::link_with_cc(module, opts.arch, &out, "-c")?;
     }
     Ok(ExitCode::SUCCESS)
 }

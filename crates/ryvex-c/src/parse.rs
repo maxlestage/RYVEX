@@ -2,10 +2,16 @@
 //! (in [`expr`]) expressions become the typed tree of [`crate::ast`].
 //!
 //! The parser stops at the first error. GNU extensions the headers of the C
-//! library use are accepted: `__attribute__((...))` (only `aligned`,
-//! `packed` and `noreturn` matter), `__asm__("name")` after a declarator (the
-//! name becomes the symbol), `__extension__`, `typeof`, statement
-//! expressions, `case a ... b:`, and some builtins.
+//! library use are accepted: `__attribute__((...))` (`aligned`, `packed`,
+//! `noinline` and `always_inline` are followed, the others read and left),
+//! `__asm__("name")` after a declarator (the name becomes the symbol),
+//! `__extension__`, `typeof`, statement expressions, `case a ... b:`, and
+//! some builtins. `#pragma pack` reaches the parser as a list of the places
+//! where the packing changes ([`parse_packed`]).
+//!
+//! Of the type qualifiers, `volatile` is followed everywhere (see
+//! [`crate::types::Type::Volatile`] and [`Expr::volatile`]) and `const` for
+//! the objects with static storage, which it sends to read-only data.
 
 mod expr;
 
@@ -15,7 +21,7 @@ use crate::diag::{Error, Loc, Result};
 use crate::lex::{Kind, Token};
 use crate::types::*;
 use ryvex_codegen::{Arch, Os, Target};
-use ryvex_ir::Linkage;
+use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -118,9 +124,17 @@ enum Storage {
     Static,
 }
 
+/// The qualifiers of an object: `restrict` and `_Atomic` are not kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Quals {
+    constant: bool,
+    volatile: bool,
+}
+
 #[derive(Clone, Debug)]
 enum Sym {
-    Typedef(Type),
+    /// A type name, with the qualifiers the typedef gave it.
+    Typedef(Type, Quals),
     Local(u32, Type),
     /// A variable or function with static storage, by symbol.
     Global(Rc<str>, Type),
@@ -167,14 +181,42 @@ struct Attrs {
     inline: bool,
     /// `__declspec(dllimport)`: defined in a library of Windows.
     dllimport: bool,
+    /// `noinline` or `always_inline` among the attributes.
+    hint: Inline,
+    /// The qualifiers among the specifiers: those of the base type.
+    quals: Quals,
 }
 
-/// A declarator: the name, its place, the type, and the names of the
-/// parameters when it declares a function.
+impl Attrs {
+    /// With what follows the declarator.
+    fn with(self, more: Attrs) -> Attrs {
+        Attrs {
+            align: self.align.max(more.align),
+            packed: self.packed || more.packed,
+            inline: self.inline,
+            dllimport: self.dllimport || more.dllimport,
+            hint: if more.hint == Inline::Auto { self.hint } else { more.hint },
+            quals: self.quals,
+        }
+    }
+}
+
+/// A parameter of a function declarator.
+#[derive(Clone, Debug)]
+struct Param {
+    name: Option<Rc<str>>,
+    ty: Type,
+    loc: Loc,
+    volatile: bool,
+}
+
+/// A declarator: the name, its place, the type, the qualifiers of the object
+/// declared, and the parameters when it declares a function.
 struct Declarator {
     name: Option<(Rc<str>, Loc)>,
     ty: Type,
-    params: Vec<(Option<Rc<str>>, Type, Loc)>,
+    quals: Quals,
+    params: Vec<Param>,
 }
 
 /// A global variable as it is being declared.
@@ -195,13 +237,18 @@ pub struct Parser {
     fctx: Option<FnCtx>,
     counter: u32,
     /// The parameters of the last function declarator parsed.
-    last_params: Vec<(Option<Rc<str>>, Type, Loc)>,
+    last_params: Vec<Param>,
     char_signed: bool,
     /// The symbols of functions declared `static`.
     static_funcs: HashSet<Rc<str>>,
     /// The functions with a declaration that makes their definition an
     /// external one: not `inline`, or `extern`.
     external_decls: HashSet<Rc<str>>,
+    /// What the declarations of a function tell the inliner, by symbol.
+    hints: HashMap<Rc<str>, Inline>,
+    /// Where `#pragma pack` changes the packing: the index of the first
+    /// token it applies to, and the new value (0 for none), in order.
+    packs: Vec<(usize, u64)>,
     /// What `peek` gives at the end.
     eof: Token,
 }
@@ -225,7 +272,19 @@ pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Er
 /// Parses and checks the tokens of a translation unit, with the types of a
 /// target.
 pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit, Vec<Error>> {
+    parse_packed(tokens, target, vec![])
+}
+
+/// Parses as [`parse_for`] does, with what `#pragma pack` said: each entry
+/// is the index of the first token a pragma applies to and the packing it
+/// sets (0 for none), in the order of the tokens.
+pub fn parse_packed(
+    tokens: Vec<Token>,
+    target: Target,
+    packs: Vec<(usize, u64)>,
+) -> std::result::Result<Unit, Vec<Error>> {
     let mut p = Parser::new(tokens, target);
+    p.packs = packs;
     match p.unit() {
         Ok(()) => {
             let mut unit = std::mem::take(&mut p.unit);
@@ -259,6 +318,8 @@ impl Parser {
             char_signed: char_is_signed(target),
             static_funcs: HashSet::new(),
             external_decls: HashSet::new(),
+            hints: HashMap::new(),
+            packs: vec![],
             eof: Token::eof(Loc::default()),
         };
         p.eof.loc = end;
@@ -356,7 +417,7 @@ impl Parser {
     }
 
     fn is_typedef_name(&self, t: &Token) -> bool {
-        t.kind == Kind::Ident && matches!(self.lookup(&t.text), Some(Sym::Typedef(_)))
+        t.kind == Kind::Ident && matches!(self.lookup(&t.text), Some(Sym::Typedef(..)))
     }
 
     /// Whether the next token starts a declaration or a type name.
@@ -467,22 +528,20 @@ impl Parser {
         }
         let mut first = true;
         loop {
-            let d = self.declarator(base.clone())?;
+            let d = self.declarator(base.clone(), attrs.quals)?;
             let (asm_name, more) = self.decl_suffix()?;
-            let attrs = Attrs {
-                align: attrs.align.max(more.align),
-                packed: attrs.packed || more.packed,
-                inline: attrs.inline,
-                dllimport: attrs.dllimport || more.dllimport,
-            };
+            let attrs = attrs.with(more);
             let Some((name, loc)) = d.name.clone() else {
                 return err(self.loc(), "expected the name of a declaration");
             };
             if storage == Storage::Typedef {
-                self.declare(name, Sym::Typedef(d.ty));
+                self.declare(name, Sym::Typedef(d.ty, d.quals));
             } else if let Type::Func(f) = &d.ty {
-                let sym = asm_name.unwrap_or(name.clone());
+                let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;
+                if attrs.hint != Inline::Auto {
+                    self.hints.insert(sym.clone(), attrs.hint);
+                }
                 if !attrs.inline || storage == Storage::Extern {
                     self.external_decls.insert(sym.clone());
                 }
@@ -501,8 +560,8 @@ impl Parser {
                     self.static_functions_insert(&sym);
                 }
             } else {
-                let sym = asm_name.unwrap_or(name.clone());
-                self.global_var(name, sym, d.ty, storage, attrs, loc)?;
+                let sym = self.symbol_of(&name, asm_name);
+                self.global_var(name, sym, d.ty, d.quals, storage, attrs, loc)?;
             }
             first = false;
             if !self.eat(",") {
@@ -511,6 +570,16 @@ impl Parser {
         }
         self.expect(";")?;
         Ok(())
+    }
+
+    /// The symbol of a function or a variable declared at file scope: its
+    /// label of asm, the one an earlier declaration gave it, or its name.
+    fn symbol_of(&self, name: &Rc<str>, asm_name: Option<Rc<str>>) -> Rc<str> {
+        match (asm_name, self.scopes[0].syms.get(name)) {
+            (Some(s), _) => s,
+            (None, Some(Sym::Global(sym, _))) => sym.clone(),
+            (None, _) => name.clone(),
+        }
     }
 
     /// Remembers that a function has internal linkage.
@@ -523,17 +592,32 @@ impl Parser {
     }
 
     /// Declares a function at file scope (or with `extern` in a block).
+    /// Declares a function: its name, and the symbol a label of asm may give
+    /// it. The declarations of one name have compatible types; two names
+    /// can share a symbol with types that are not (the GNU C library names
+    /// `stat64` for `stat` and for `stat64` itself, with two structures).
     fn declare_function(&mut self, name: &Rc<str>, sym: &Rc<str>, f: Rc<FuncType>, loc: Loc) -> Result<()> {
-        let ty = match self.unit.func_types.get(sym) {
-            Some(old) => {
+        let merge = |old: &Rc<FuncType>, f: Rc<FuncType>| if old.prototyped || !f.prototyped { old.clone() } else { f };
+        let ty = match self.scopes[0].syms.get(name) {
+            Some(Sym::Global(_, Type::Func(old))) => {
                 if !self.types.compatible(&Type::Func(old.clone()), &Type::Func(f.clone())) {
                     return err(loc, format!("conflicting types for '{name}'"));
                 }
-                if old.prototyped || !f.prototyped { old.clone() } else { f }
+                merge(old, f)
             }
-            None => f,
+            _ => f,
         };
-        self.unit.func_types.insert(sym.clone(), ty.clone());
+        let of_symbol = match self.unit.func_types.get(sym) {
+            Some(old) if self.types.compatible(&Type::Func(old.clone()), &Type::Func(ty.clone())) => {
+                Some(merge(old, ty.clone()))
+            }
+            // The type another name gave the symbol stays.
+            Some(_) => None,
+            None => Some(ty.clone()),
+        };
+        if let Some(t) = of_symbol {
+            self.unit.func_types.insert(sym.clone(), t);
+        }
         let sym_entry = Sym::Global(sym.clone(), Type::Func(ty));
         if self.scopes.len() > 1 {
             self.declare(name.clone(), sym_entry.clone());
@@ -573,7 +657,8 @@ impl Parser {
         }
     }
 
-    /// `__attribute__((...))`: keeps `aligned` and `packed`.
+    /// `__attribute__((...))`: keeps `aligned`, `packed`, `dllimport` and
+    /// what is said to the inliner.
     fn attribute(&mut self, attrs: &mut Attrs) -> Result<()> {
         self.pos += 1;
         self.expect("(")?;
@@ -606,6 +691,10 @@ impl Parser {
                 attrs.dllimport = true;
             } else if name == "packed" {
                 attrs.packed = true;
+            } else if name == "noinline" {
+                attrs.hint = Inline::Never;
+            } else if name == "always_inline" && attrs.hint == Inline::Auto {
+                attrs.hint = Inline::Always;
             }
         }
         self.expect(")")?;
@@ -663,7 +752,9 @@ impl Parser {
                 "static" => set_storage(Storage::Static, &mut storage)?,
                 "auto" | "register" | "_Thread_local" => {}
                 "inline" => attrs.inline = true,
-                "const" | "volatile" | "restrict" | "_Noreturn" => {}
+                "const" => attrs.quals.constant = true,
+                "volatile" => attrs.quals.volatile = true,
+                "restrict" | "_Noreturn" => {}
                 "_Atomic" => {
                     if self.is_at(1, "(") {
                         return err(t.loc, "_Atomic types are not supported");
@@ -710,7 +801,11 @@ impl Parser {
                     other = Some(match &*t.text {
                         "struct" | "union" => self.record_spec(&*t.text == "union")?,
                         "enum" => self.enum_spec()?,
-                        "typeof" => self.typeof_spec()?,
+                        "typeof" => {
+                            let (ty, volatile) = self.typeof_spec()?;
+                            attrs.quals.volatile |= volatile;
+                            ty
+                        }
                         _ => self.va_list_type(),
                     });
                     continue;
@@ -719,9 +814,11 @@ impl Parser {
                     let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned;
                     if counted == 0
                         && other.is_none()
-                        && let Some(Sym::Typedef(ty)) = self.lookup(&t.text)
+                        && let Some(Sym::Typedef(ty, quals)) = self.lookup(&t.text)
                     {
                         other = Some(ty.clone());
+                        attrs.quals.constant |= quals.constant;
+                        attrs.quals.volatile |= quals.volatile;
                         self.pos += 1;
                         continue;
                     }
@@ -822,7 +919,7 @@ impl Parser {
         let mut members = vec![];
         let ints_first = matches!(self.arch, Arch::X86_64 | Arch::S390x);
         if ints_first {
-            members.extend(ints.iter().map(|(n, t)| (Some(Rc::from(*n)), t.clone(), None, 1)));
+            members.extend(ints.iter().map(|(n, t)| Member::new(Some(Rc::from(*n)), t.clone())));
         }
         for i in 0..ptrs {
             let n = match self.arch {
@@ -830,26 +927,27 @@ impl Parser {
                 Arch::S390x => s390_ptrs[i],
                 _ => ptr_names[i],
             };
-            members.push((Some(Rc::from(n)), vp.clone(), None, 1));
+            members.push(Member::new(Some(Rc::from(n)), vp.clone()));
         }
         if !ints_first {
-            members.extend(ints.iter().map(|(n, t)| (Some(Rc::from(*n)), t.clone(), None, 1)));
+            members.extend(ints.iter().map(|(n, t)| Member::new(Some(Rc::from(*n)), t.clone())));
         }
-        self.types.layout(id, members, false, 1);
+        self.types.layout(id, members, Packing::default());
         self.scopes[0].tags.insert(name, Tag::Record(id));
         id
     }
 
-    fn typeof_spec(&mut self) -> Result<Type> {
+    /// The type of `typeof`, and whether it is that of a volatile object.
+    fn typeof_spec(&mut self) -> Result<(Type, bool)> {
         self.expect("(")?;
-        let ty = if self.is_type_start() {
-            self.type_name()?
+        let out = if self.is_type_start() {
+            (self.type_name()?, false)
         } else {
             let e = self.expr()?;
-            e.ty
+            (e.ty, e.volatile)
         };
         self.expect(")")?;
-        Ok(ty)
+        Ok(out)
     }
 
     fn record_spec(&mut self, union: bool) -> Result<Type> {
@@ -892,7 +990,9 @@ impl Parser {
             },
             None => self.new_record(None, union),
         };
-        self.expect("{")?;
+        // The packing in force where the members start.
+        let pack = self.packs.iter().take_while(|p| p.0 <= self.pos).last().map_or(0, |p| p.1);
+        let open = self.expect("{")?;
         let mut members = vec![];
         while !self.eat("}") {
             if self.is("_Static_assert") {
@@ -906,15 +1006,15 @@ impl Parser {
             // An anonymous structure or union.
             if self.is(";") && matches!(base, Type::Record(_)) {
                 self.pos += 1;
-                members.push((None, base, None, mattrs.align.max(1)));
+                members.push(Member { align: mattrs.align.max(1), packed: mattrs.packed, ..Member::new(None, base) });
                 continue;
             }
             loop {
-                let (name, ty) = if self.is(":") {
-                    (None, base.clone())
+                let (name, ty, quals) = if self.is(":") {
+                    (None, base.clone(), mattrs.quals)
                 } else {
-                    let d = self.declarator(base.clone())?;
-                    (d.name.map(|n| n.0), d.ty)
+                    let d = self.declarator(base.clone(), mattrs.quals)?;
+                    (d.name.map(|n| n.0), d.ty, d.quals)
                 };
                 let width = if self.eat(":") {
                     let e = self.cond_expr()?;
@@ -941,7 +1041,14 @@ impl Parser {
                         return err(self.loc(), format!("member of incomplete type '{}'", self.types.name(&ty)));
                     }
                 }
-                members.push((name, ty, width, mattrs.align.max(more.align).max(1)));
+                members.push(Member {
+                    name,
+                    ty,
+                    width,
+                    align: mattrs.align.max(more.align).max(1),
+                    packed: mattrs.packed || more.packed,
+                    volatile: quals.volatile,
+                });
                 if !self.eat(",") {
                     break;
                 }
@@ -951,7 +1058,9 @@ impl Parser {
         while self.is("__attribute__") || self.is("__attribute") {
             self.attribute(&mut attrs)?;
         }
-        self.types.layout(id, members, attrs.packed, attrs.align.max(1));
+        if !self.types.layout(id, members, Packing { packed: attrs.packed, align: attrs.align.max(1), pack }) {
+            return err(open, "a packed bit-field that takes more bytes than its type has is not supported");
+        }
         Ok(Type::Record(id))
     }
 
@@ -1027,25 +1136,34 @@ impl Parser {
 
     // --- Declarators ---
 
-    fn skip_qualifiers(&mut self) -> Result<()> {
+    /// The qualifiers and attributes before or after a `*`.
+    fn qualifiers(&mut self) -> Result<Quals> {
+        let mut quals = Quals::default();
         loop {
-            if self.is("const") || self.is("volatile") || self.is("restrict") || self.is("_Atomic") {
+            if self.eat("const") {
+                quals.constant = true;
+            } else if self.eat("volatile") {
+                quals.volatile = true;
+            } else if self.is("restrict") || self.is("_Atomic") {
                 self.pos += 1;
             } else if self.is("__attribute__") || self.is("__attribute") {
                 let mut a = Attrs::default();
                 self.attribute(&mut a)?;
             } else {
-                return Ok(());
+                return Ok(quals);
             }
         }
     }
 
-    /// A declarator, with or without a name (abstract).
-    fn declarator(&mut self, mut ty: Type) -> Result<Declarator> {
-        self.skip_qualifiers()?;
+    /// A declarator, with or without a name (abstract), for a base type
+    /// with its qualifiers. Those the declarator ends with are the ones of
+    /// the object it declares: of its elements, for an array.
+    fn declarator(&mut self, mut ty: Type, quals: Quals) -> Result<Declarator> {
+        let more = self.qualifiers()?;
+        let mut quals = Quals { constant: quals.constant || more.constant, volatile: quals.volatile || more.volatile };
         while self.eat("*") {
-            ty = Type::ptr(ty);
-            self.skip_qualifiers()?;
+            ty = Type::ptr_to(ty, quals.volatile);
+            quals = self.qualifiers()?;
         }
         if self.is("(") && self.nested_declarator() {
             // The inside applies to the type built by what follows it.
@@ -1056,7 +1174,7 @@ impl Parser {
             let end = self.pos;
             self.pos = start + 1;
             self.last_params = saved_params;
-            let d = self.declarator(ty)?;
+            let d = self.declarator(ty, quals)?;
             self.expect(")")?;
             self.pos = end;
             return Ok(d);
@@ -1064,7 +1182,7 @@ impl Parser {
         let name = if self.is_ident() { Some(self.ident()?) } else { None };
         let ty = self.type_suffix(ty)?;
         let params = std::mem::take(&mut self.last_params);
-        Ok(Declarator { name, ty, params })
+        Ok(Declarator { name, ty, quals, params })
     }
 
     /// Whether a `(` opens a nested declarator rather than parameters.
@@ -1148,12 +1266,20 @@ impl Parser {
                     break;
                 }
                 let ploc = self.loc();
-                let (base, _, _) = self.declspec()?;
-                let d = self.declarator(base)?;
-                let ty = match d.ty {
-                    Type::Array(e, _) => Type::Ptr(e),
-                    t @ Type::Func(_) => Type::ptr(t),
-                    t => t,
+                let (base, _, pattrs) = self.declspec()?;
+                let d = self.declarator(base, pattrs.quals)?;
+                // Attributes after the declarator of a parameter, as
+                // `int b __attribute__((unused))`: read and left.
+                while self.is("__attribute__") || self.is("__attribute") {
+                    self.attribute(&mut Attrs::default())?;
+                }
+                // An array is a pointer to its elements, which have the
+                // qualifiers; the parameter itself has none then.
+                let (ty, volatile) = match d.ty {
+                    Type::Array(e, _) if d.quals.volatile => (Type::ptr_to((*e).clone(), true), false),
+                    Type::Array(e, _) => (Type::Ptr(e), false),
+                    t @ Type::Func(_) => (Type::ptr(t), false),
+                    t => (t, d.quals.volatile),
                 };
                 if ty.is_void() {
                     return err(ploc, "a parameter cannot be void");
@@ -1162,7 +1288,7 @@ impl Parser {
                 if let Some(n) = &name {
                     self.declare(n.clone(), Sym::Local(u32::MAX, ty.clone()));
                 }
-                list.push((name, ty, ploc));
+                list.push(Param { name, ty, loc: ploc, volatile });
                 if !self.eat(",") {
                     break;
                 }
@@ -1170,18 +1296,18 @@ impl Parser {
             self.scopes.pop();
             self.expect(")")?;
         }
-        let params: Vec<Type> = list.iter().map(|p| p.1.clone()).collect();
+        let params: Vec<Type> = list.iter().map(|p| p.ty.clone()).collect();
         self.last_params = list;
         Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped })))
     }
 
     /// A type name, as in casts and `sizeof`.
     fn type_name(&mut self) -> Result<Type> {
-        let (base, storage, _) = self.declspec()?;
+        let (base, storage, attrs) = self.declspec()?;
         if storage != Storage::None {
             return err(self.loc(), "a storage class in a type name");
         }
-        let d = self.declarator(base)?;
+        let d = self.declarator(base, attrs.quals)?;
         if let Some((n, loc)) = d.name {
             return err(loc, format!("unexpected name '{n}' in a type name"));
         }
@@ -1195,6 +1321,7 @@ impl Parser {
         name: Rc<str>,
         sym: Rc<str>,
         ty: Type,
+        quals: Quals,
         storage: Storage,
         attrs: Attrs,
         loc: Loc,
@@ -1228,6 +1355,7 @@ impl Parser {
                     init: None,
                     loc,
                     readonly: false,
+                    volatile: false,
                 });
                 self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: false });
                 self.unit.globals.len() - 1
@@ -1240,6 +1368,8 @@ impl Parser {
         }
         let g = &mut self.unit.globals[index];
         g.align = g.align.max(attrs.align);
+        g.volatile |= quals.volatile;
+        g.readonly |= quals.constant;
         if defines {
             self.globals.get_mut(&sym).expect("added").defined = true;
             self.unit.dllimports.remove(&sym);
@@ -1291,7 +1421,7 @@ impl Parser {
         name: Rc<str>,
         sym: Rc<str>,
         f: Rc<FuncType>,
-        params: Vec<(Option<Rc<str>>, Type, Loc)>,
+        params: Vec<Param>,
         storage: Storage,
         loc: Loc,
     ) -> Result<()> {
@@ -1320,12 +1450,12 @@ impl Parser {
         });
         self.scopes.push(Scope::default());
         let mut ids = vec![];
-        for (pname, pty, ploc) in params {
+        for Param { name: pname, ty: pty, loc: ploc, volatile } in params {
             if !self.types.is_complete(&pty) {
                 return err(ploc, format!("parameter of incomplete type '{}'", self.types.name(&pty)));
             }
             let pname = pname.unwrap_or_else(|| "".into());
-            let id = self.add_local(pname.clone(), pty.clone(), 1);
+            let id = self.add_local(pname.clone(), pty.clone(), 1, volatile);
             if !pname.is_empty() {
                 self.declare(pname, Sym::Local(id, pty));
             }
@@ -1340,13 +1470,23 @@ impl Parser {
             }
         }
         let linkage = if static_ { Linkage::Local } else { Linkage::Export };
-        self.unit.functions.push(FuncDef { name: sym, ty, linkage, params: ids, locals: ctx.locals, body, loc });
+        let inline = self.hints.get(&sym).copied().unwrap_or_default();
+        self.unit.functions.push(FuncDef {
+            name: sym,
+            ty,
+            linkage,
+            inline,
+            params: ids,
+            locals: ctx.locals,
+            body,
+            loc,
+        });
         Ok(())
     }
 
-    fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64) -> u32 {
+    fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64, volatile: bool) -> u32 {
         let ctx = self.fctx.as_mut().expect("in a function");
-        ctx.locals.push(Local { name, ty, align });
+        ctx.locals.push(Local { name, ty, align, volatile });
         ctx.locals.len() as u32 - 1
     }
 
@@ -1376,11 +1516,29 @@ impl Parser {
             self.static_assert()?;
             return Ok(Stmt::Empty);
         }
+        if self.attribute_statement()? {
+            return Ok(Stmt::Empty);
+        }
         // A label is not a declaration even if it names a type.
         if self.is_type_start() && !self.is_at(1, ":") {
             return self.local_decl();
         }
         self.stmt()
+    }
+
+    /// Attributes alone before a `;`, as `__attribute__((fallthrough));`:
+    /// read, and true. False, with nothing read, when they start a
+    /// declaration.
+    fn attribute_statement(&mut self) -> Result<bool> {
+        let start = self.pos;
+        while self.is("__attribute__") || self.is("__attribute") {
+            self.attribute(&mut Attrs::default())?;
+        }
+        if self.pos > start && self.eat(";") {
+            return Ok(true);
+        }
+        self.pos = start;
+        Ok(false)
     }
 
     fn local_decl(&mut self) -> Result<Stmt> {
@@ -1390,19 +1548,20 @@ impl Parser {
             return Ok(Stmt::Empty);
         }
         loop {
-            let d = self.declarator(base.clone())?;
+            let d = self.declarator(base.clone(), attrs.quals)?;
             let (asm_name, more) = self.decl_suffix()?;
             let align = attrs.align.max(more.align);
             let Some((name, loc)) = d.name else { return err(self.loc(), "expected the name of a declaration") };
             if storage == Storage::Typedef {
-                self.declare(name, Sym::Typedef(d.ty));
+                self.declare(name, Sym::Typedef(d.ty, d.quals));
             } else if let Type::Func(f) = &d.ty {
-                let sym = asm_name.unwrap_or(name.clone());
+                let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;
             } else if storage == Storage::Extern {
-                let sym = asm_name.unwrap_or(name.clone());
+                let sym = self.symbol_of(&name, asm_name);
                 let dllimport = attrs.dllimport || more.dllimport;
-                self.global_var(name, sym, d.ty, storage, Attrs { align, dllimport, ..Attrs::default() }, loc)?;
+                let attrs = Attrs { align, dllimport, ..Attrs::default() };
+                self.global_var(name, sym, d.ty, d.quals, storage, attrs, loc)?;
             } else if storage == Storage::Static {
                 // A static local: a global of its own name.
                 let fname = self.fctx().name.clone();
@@ -1417,7 +1576,8 @@ impl Parser {
                     align: align.max(1),
                     init: None,
                     loc,
-                    readonly: false,
+                    readonly: d.quals.constant,
+                    volatile: d.quals.volatile,
                 });
                 let index = self.unit.globals.len() - 1;
                 self.globals.insert(sym.clone(), GlobalState { index, defined: true });
@@ -1435,7 +1595,7 @@ impl Parser {
                 if d.ty.is_void() {
                     return err(loc, format!("variable '{name}' declared void"));
                 }
-                let id = self.add_local(name.clone(), d.ty.clone(), align.max(1));
+                let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile);
                 self.declare(name.clone(), Sym::Local(id, d.ty.clone()));
                 let init = if self.eat("=") {
                     let (init, ty) = self.initializer(d.ty.clone())?;
@@ -1467,7 +1627,7 @@ impl Parser {
         if self.is("{") {
             return self.compound_stmt();
         }
-        if self.eat(";") {
+        if self.eat(";") || self.attribute_statement()? {
             return Ok(Stmt::Empty);
         }
         if self.is_ident() && self.is_at(1, ":") {

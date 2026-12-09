@@ -129,6 +129,12 @@ impl Parser {
     /// pointers.
     pub(super) fn rvalue(&self, e: Expr) -> Expr {
         match &e.ty {
+            // The elements of a volatile array are volatile.
+            Type::Array(elem, _) if e.volatile => {
+                let ty = Type::ptr_to((**elem).clone(), true);
+                let loc = e.loc;
+                mk(ExprKind::Decay(bx(e)), ty, loc)
+            }
             Type::Array(..) | Type::Func(_) => {
                 let ty = e.ty.decay();
                 let loc = e.loc;
@@ -476,11 +482,12 @@ impl Parser {
                 init: Some(init),
                 loc,
                 readonly: false,
+                volatile: false,
             });
             self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: true });
             return Ok(mk(ExprKind::Global(sym), ty, loc));
         }
-        let id = self.add_local(".compound".into(), ty.clone(), 1);
+        let id = self.add_local(".compound".into(), ty.clone(), 1, false);
         let (init, ty) = self.initializer(ty)?;
         self.fctx().locals[id as usize].ty = ty.clone();
         Ok(mk(ExprKind::CompoundLocal(id, Box::new(init)), ty, loc))
@@ -604,12 +611,11 @@ impl Parser {
         if !Self::is_lvalue(&e) && !e.ty.is_func() {
             return err(loc, "cannot take the address of an rvalue");
         }
+        let ty = Type::ptr_to(e.ty.clone(), e.volatile);
         // `&*p` is `p`.
         if let ExprKind::Deref(p) = e.kind {
-            let ty = Type::ptr(e.ty.clone());
             return Ok(self.cast(*p, &ty));
         }
-        let ty = Type::ptr(e.ty.clone());
         Ok(mk(ExprKind::Addr(bx(e)), ty, loc))
     }
 
@@ -618,8 +624,8 @@ impl Parser {
         let Type::Ptr(to) = &e.ty else {
             return err(loc, format!("indirection of a '{}', not a pointer", self.types.name(&e.ty)));
         };
-        let to = (**to).clone();
-        Ok(mk(ExprKind::Deref(bx(e)), to, loc))
+        let (to, volatile) = (to.unqualified().clone(), e.ty.points_to_volatile());
+        Ok(Expr { volatile, ..mk(ExprKind::Deref(bx(e)), to, loc) })
     }
 
     fn inc_dec(&self, e: Expr, prefix: bool, inc: bool, loc: Loc) -> Result<Expr> {
@@ -670,7 +676,8 @@ impl Parser {
                 };
                 for f in path {
                     let ty = f.ty.clone();
-                    e = mk(ExprKind::Member(bx(e), f), ty, nloc);
+                    let volatile = e.volatile || f.volatile;
+                    e = Expr { volatile, ..mk(ExprKind::Member(bx(e), f), ty, nloc) };
                 }
                 continue;
             }
@@ -760,24 +767,26 @@ impl Parser {
                     let inner = &t.text[t.text.find('\'').expect("a quote") + 1..t.text.len() - 1];
                     v = unescape_wide(inner, 4).first().map_or(0, |&u| u as i64);
                 } else if !self.char_signed
-                    && matches!(self.arch, Arch::Ppc64le | Arch::S390x)
                     && t.text.starts_with('\'')
                     && crate::pp::unescape(&t.text.as_bytes()[1..t.text.len() - 1]).len() == 1
                 {
                     // One character where `char` is unsigned is not
-                    // negative. AArch64 and RISC-V keep the sign they had.
+                    // negative.
                     v &= 0xff;
                 }
                 Ok(Expr::int(consteval::normalize(v as u64, &ty, &self.types), ty, loc))
             }
             Kind::Str => {
+                // `L"..."` has elements of `wchar_t`; `u"..."` of
+                // `char16_t` and `U"..."` of `char32_t`, both unsigned.
+                let parts = self.toks[self.pos..].iter().take_while(|t| t.kind == Kind::Str);
+                let wide = parts.clone().any(|t| t.text.starts_with('L'));
                 let (bytes, elem) = self.string_literal()?;
                 let ety = match elem {
                     1 => self.char_type(),
+                    _ if wide && self.types.size(&self.wchar_type()) == elem as u64 => self.wchar_type(),
                     2 => Type::Int(IntKind::Short, false),
-                    // `U"..."` where wchar_t has 16 bits.
-                    _ if self.types.size(&self.wchar_type()) != 4 => UINT,
-                    _ => self.wchar_type(),
+                    _ => UINT,
                 };
                 let n = bytes.len() as u64 / elem as u64;
                 self.unit.strings.push(StrLit { bytes, elem });
@@ -807,11 +816,15 @@ impl Parser {
                         if id == u32::MAX {
                             return err(loc, format!("'{name}' is a parameter of a prototype"));
                         }
-                        Ok(mk(ExprKind::Local(id), ty, loc))
+                        let volatile = self.fctx.as_ref().is_some_and(|f| f.locals[id as usize].volatile);
+                        Ok(Expr { volatile, ..mk(ExprKind::Local(id), ty, loc) })
                     }
-                    Some(Sym::Global(sym, ty)) => Ok(mk(ExprKind::Global(sym), ty, loc)),
+                    Some(Sym::Global(sym, ty)) => {
+                        let volatile = self.globals.get(&sym).is_some_and(|g| self.unit.globals[g.index].volatile);
+                        Ok(Expr { volatile, ..mk(ExprKind::Global(sym), ty, loc) })
+                    }
                     Some(Sym::Enum(v, ty)) => Ok(Expr::int(consteval::normalize(v as u64, &ty, &self.types), ty, loc)),
-                    Some(Sym::Typedef(_)) => err(loc, format!("unexpected type name '{name}'")),
+                    Some(Sym::Typedef(..)) => err(loc, format!("unexpected type name '{name}'")),
                     None => self.builtin(&name, loc),
                 }
             }
@@ -1025,15 +1038,16 @@ impl Parser {
                     _ => {
                         self.expect(",")?;
                         let ty = self.type_name()?;
-                        // A structure is read where `va_list` walks 8-byte
-                        // words and on s390x; not out of the save areas of
-                        // x86-64, AArch64 and RISC-V Linux.
-                        let conv = crate::abi::Conv::of(Target::new(self.arch, self.os));
-                        let record = ty.is_record()
-                            && self.types.is_complete(&ty)
-                            && conv.is_some_and(|c| c.va_arg_of_structures());
+                        let record = ty.is_record() && self.types.is_complete(&ty);
                         if !ty.is_scalar() && !record {
-                            return err(loc, "va_arg of a type that is not a scalar is not supported");
+                            return err(loc, "va_arg of a type that is not a scalar or a structure");
+                        }
+                        // The structures passed by address where the C
+                        // convention has them by value cannot be read.
+                        let conv = crate::abi::Conv::of(Target::new(self.arch, self.os));
+                        if record && let Some(what) = conv.and_then(|c| crate::abi::va_arg_refused(&ty, c, &self.types))
+                        {
+                            return err(loc, format!("va_arg of {what} is not supported"));
                         }
                         mk(ExprKind::VaArg(bx(ap)), ty, loc)
                     }

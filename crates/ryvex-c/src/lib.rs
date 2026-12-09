@@ -216,7 +216,7 @@ fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Opt
         Ok(t) => t,
         Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
     };
-    let unit = match parse::parse_for(tokens, target) {
+    let unit = match parse::parse_packed(tokens, target, std::mem::take(&mut pp.packs)) {
         Ok(u) => u,
         Err(errors) => return Err(Diagnostics(errors.iter().map(|e| e.render(&pp.map)).collect())),
     };

@@ -3,7 +3,7 @@
 
 use crate::diag::Loc;
 use crate::types::{Field, FuncType, Type, Types};
-use ryvex_ir::Linkage;
+use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -45,6 +45,9 @@ pub struct Expr {
     pub kind: ExprKind,
     pub ty: Type,
     pub loc: Loc,
+    /// An lvalue of a `volatile` object: every read and every write of it
+    /// in the source is one in the program.
+    pub volatile: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -139,11 +142,11 @@ pub enum Builtin {
 
 impl Expr {
     pub fn new(kind: ExprKind, ty: Type, loc: Loc) -> Expr {
-        Expr { kind, ty, loc }
+        Expr { kind, ty, loc, volatile: false }
     }
 
     pub fn int(v: u64, ty: Type, loc: Loc) -> Expr {
-        Expr { kind: ExprKind::Int(v), ty, loc }
+        Expr { kind: ExprKind::Int(v), ty, loc, volatile: false }
     }
 }
 
@@ -203,6 +206,7 @@ pub struct Local {
     pub name: Rc<str>,
     pub ty: Type,
     pub align: u64,
+    pub volatile: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +214,8 @@ pub struct FuncDef {
     pub name: Rc<str>,
     pub ty: Rc<FuncType>,
     pub linkage: Linkage,
+    /// `noinline` or `always_inline` among its attributes.
+    pub inline: Inline,
     /// The locals of the parameters, in order.
     pub params: Vec<u32>,
     pub locals: Vec<Local>,
@@ -226,8 +232,10 @@ pub struct GlobalVar {
     pub align: u64,
     pub init: Option<Init>,
     pub loc: Loc,
-    /// Never written: may go to read-only data.
+    /// Defined `const` (`volatile` or not): goes to read-only data, as with
+    /// GCC and clang.
     pub readonly: bool,
+    pub volatile: bool,
 }
 
 /// A string literal: its bytes, terminator included, and the size of its

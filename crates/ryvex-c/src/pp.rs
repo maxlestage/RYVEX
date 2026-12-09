@@ -177,9 +177,17 @@ pub struct Preprocessor {
     /// The headers of [`SearchDir::Libc`].
     libc: &'static [(&'static str, &'static str)],
     counter: u64,
-    /// A constant of one character is not negative in `#if`: PowerPC and
-    /// s390x, as in the expressions of the language.
+    /// A constant of one character is not negative in `#if`: where `char`
+    /// is unsigned, as in the expressions of the language.
     chars_unsigned: bool,
+    /// The packing `#pragma pack` set (0 for none), and those `push` saved.
+    pack: u64,
+    pack_stack: Vec<u64>,
+    /// The number of tokens given to the parser so far.
+    emitted: usize,
+    /// Where `#pragma pack` changes the packing: the index of the first
+    /// token given to the parser after the pragma, and the new packing.
+    pub packs: Vec<(usize, u64)>,
 }
 
 /// The directories of the C library's headers for a Linux target: those of a
@@ -259,6 +267,108 @@ pub fn predefined(target: Target) -> String {
 #define __UINT8_TYPE__ unsigned char
 #define __UINT16_TYPE__ short unsigned int
 #define __UINT32_TYPE__ unsigned int
+#define __INT8_MAX__ 0x7f
+#define __INT16_MAX__ 0x7fff
+#define __INT32_MAX__ 0x7fffffff
+#define __UINT8_MAX__ 0xff
+#define __UINT16_MAX__ 0xffff
+#define __UINT32_MAX__ 0xffffffffU
+#define __INT8_C(c) c
+#define __INT16_C(c) c
+#define __INT32_C(c) c
+#define __UINT8_C(c) c
+#define __UINT16_C(c) c
+#define __UINT32_C(c) c##U
+#define __INT_LEAST8_TYPE__ signed char
+#define __INT_LEAST16_TYPE__ short int
+#define __INT_LEAST32_TYPE__ int
+#define __INT_LEAST64_TYPE__ __INT64_TYPE__
+#define __UINT_LEAST8_TYPE__ unsigned char
+#define __UINT_LEAST16_TYPE__ short unsigned int
+#define __UINT_LEAST32_TYPE__ unsigned int
+#define __UINT_LEAST64_TYPE__ __UINT64_TYPE__
+#define __INT_LEAST8_MAX__ 0x7f
+#define __INT_LEAST16_MAX__ 0x7fff
+#define __INT_LEAST32_MAX__ 0x7fffffff
+#define __INT_LEAST64_MAX__ __INT64_MAX__
+#define __UINT_LEAST8_MAX__ 0xff
+#define __UINT_LEAST16_MAX__ 0xffff
+#define __UINT_LEAST32_MAX__ 0xffffffffU
+#define __UINT_LEAST64_MAX__ __UINT64_MAX__
+#define __INT_FAST8_TYPE__ signed char
+#define __UINT_FAST8_TYPE__ unsigned char
+#define __UINT_FAST64_TYPE__ __UINT64_TYPE__
+#define __INT_FAST8_MAX__ 0x7f
+#define __UINT_FAST8_MAX__ 0xff
+#define __INT_FAST64_MAX__ __INT64_MAX__
+#define __UINT_FAST64_MAX__ __UINT64_MAX__
+#define __SIG_ATOMIC_TYPE__ int
+#define __SIG_ATOMIC_MAX__ 0x7fffffff
+#define __SIG_ATOMIC_MIN__ (-__SIG_ATOMIC_MAX__ - 1)
+#define __BOOL_WIDTH__ 1
+#define __SCHAR_WIDTH__ 8
+#define __SHRT_WIDTH__ 16
+#define __INT_WIDTH__ 32
+#define __LONG_LONG_WIDTH__ 64
+#define __LLONG_WIDTH__ 64
+#define __POINTER_WIDTH__ 64
+#define __SIZE_WIDTH__ 64
+#define __PTRDIFF_WIDTH__ 64
+#define __INTPTR_WIDTH__ 64
+#define __UINTPTR_WIDTH__ 64
+#define __INTMAX_WIDTH__ 64
+#define __UINTMAX_WIDTH__ 64
+#define __SIG_ATOMIC_WIDTH__ 32
+#define __INT_LEAST8_WIDTH__ 8
+#define __INT_LEAST16_WIDTH__ 16
+#define __INT_LEAST32_WIDTH__ 32
+#define __INT_LEAST64_WIDTH__ 64
+#define __INT_FAST8_WIDTH__ 8
+#define __INT_FAST64_WIDTH__ 64
+#define __FLT_RADIX__ 2
+#define __FLT_MANT_DIG__ 24
+#define __FLT_DIG__ 6
+#define __FLT_DECIMAL_DIG__ 9
+#define __FLT_MIN_EXP__ (-125)
+#define __FLT_MAX_EXP__ 128
+#define __FLT_MIN_10_EXP__ (-37)
+#define __FLT_MAX_10_EXP__ 38
+#define __FLT_MAX__ 3.40282347e+38F
+#define __FLT_MIN__ 1.17549435e-38F
+#define __FLT_EPSILON__ 1.19209290e-7F
+#define __FLT_DENORM_MIN__ 1.40129846e-45F
+#define __FLT_HAS_DENORM__ 1
+#define __FLT_HAS_INFINITY__ 1
+#define __FLT_HAS_QUIET_NAN__ 1
+#define __DBL_MANT_DIG__ 53
+#define __DBL_DIG__ 15
+#define __DBL_DECIMAL_DIG__ 17
+#define __DBL_MIN_EXP__ (-1021)
+#define __DBL_MAX_EXP__ 1024
+#define __DBL_MIN_10_EXP__ (-307)
+#define __DBL_MAX_10_EXP__ 308
+#define __DBL_MAX__ 1.7976931348623157e+308
+#define __DBL_MIN__ 2.2250738585072014e-308
+#define __DBL_EPSILON__ 2.2204460492503131e-16
+#define __DBL_DENORM_MIN__ 4.9406564584124654e-324
+#define __DBL_HAS_DENORM__ 1
+#define __DBL_HAS_INFINITY__ 1
+#define __DBL_HAS_QUIET_NAN__ 1
+#define __LDBL_MANT_DIG__ 53
+#define __LDBL_DIG__ 15
+#define __LDBL_DECIMAL_DIG__ 17
+#define __LDBL_MIN_EXP__ (-1021)
+#define __LDBL_MAX_EXP__ 1024
+#define __LDBL_MIN_10_EXP__ (-307)
+#define __LDBL_MAX_10_EXP__ 308
+#define __LDBL_MAX__ 1.7976931348623157e+308L
+#define __LDBL_MIN__ 2.2250738585072014e-308L
+#define __LDBL_EPSILON__ 2.2204460492503131e-16L
+#define __LDBL_DENORM_MIN__ 4.9406564584124654e-324L
+#define __LDBL_HAS_DENORM__ 1
+#define __LDBL_HAS_INFINITY__ 1
+#define __LDBL_HAS_QUIET_NAN__ 1
+#define __DECIMAL_DIG__ 17
 #define __ORDER_LITTLE_ENDIAN__ 1234
 #define __ORDER_BIG_ENDIAN__ 4321
 #define __ORDER_PDP_ENDIAN__ 3412
@@ -287,6 +397,10 @@ pub fn predefined(target: Target) -> String {
     );
     // The system: what names it, and how it names symbols.
     s.push_str(match os {
+        // The GNU C library renames functions with labels of asm through
+        // `__REDIRECT`, which it defines for GCC and clang only: some of its
+        // headers use it with no other way (`<glob.h>` with
+        // `_FILE_OFFSET_BITS=64`), the others then do as for GCC.
         Os::Linux => {
             "#define __ELF__ 1
 #define __linux__ 1
@@ -295,6 +409,11 @@ pub fn predefined(target: Target) -> String {
 #define __unix__ 1
 #define __unix 1
 #define __USER_LABEL_PREFIX__
+#define __REDIRECT(name, proto, alias) name proto __asm__(__ASMNAME(#alias))
+#define __REDIRECT_NTH(name, proto, alias) name proto __asm__(__ASMNAME(#alias)) __THROW
+#define __REDIRECT_NTHNL(name, proto, alias) name proto __asm__(__ASMNAME(#alias)) __THROWNL
+#define __ASMNAME(cname) __ASMNAME2(__USER_LABEL_PREFIX__, cname)
+#define __ASMNAME2(prefix, cname) __STRING(prefix) cname
 "
         }
         Os::Macos => {
@@ -356,14 +475,21 @@ pub fn predefined(target: Target) -> String {
 #define __INT_FAST16_TYPE__ int
 #define __INT_FAST32_TYPE__ int
 #define __INT_FAST64_TYPE__ long long int
+#define __UINT_FAST16_TYPE__ unsigned int
+#define __UINT_FAST32_TYPE__ unsigned int
 #define __INT_FAST16_MAX__ 0x7fffffff
 #define __INT_FAST32_MAX__ 0x7fffffff
 #define __UINT_FAST16_MAX__ 0xffffffffU
 #define __UINT_FAST32_MAX__ 0xffffffffU
+#define __INT_FAST16_WIDTH__ 32
+#define __INT_FAST32_WIDTH__ 32
+#define __INT64_MAX__ 0x7fffffffffffffffLL
+#define __UINT64_MAX__ 0xffffffffffffffffULL
 #define __INT64_C(c) c##LL
 #define __UINT64_C(c) c##ULL
 #define __INTMAX_C(c) c##LL
 #define __UINTMAX_C(c) c##ULL
+#define __LONG_WIDTH__ 32
 "
         }
         Os::Linux | Os::Macos => {
@@ -385,6 +511,7 @@ pub fn predefined(target: Target) -> String {
 #define __UINTPTR_TYPE__ long unsigned int
 #define __INTMAX_C(c) c##L
 #define __UINTMAX_C(c) c##UL
+#define __LONG_WIDTH__ 64
 "
         }
     });
@@ -396,10 +523,16 @@ pub fn predefined(target: Target) -> String {
 #define __INT_FAST16_TYPE__ short int
 #define __INT_FAST32_TYPE__ int
 #define __INT_FAST64_TYPE__ long long int
+#define __UINT_FAST16_TYPE__ short unsigned int
+#define __UINT_FAST32_TYPE__ unsigned int
 #define __INT_FAST16_MAX__ 0x7fff
 #define __INT_FAST32_MAX__ 0x7fffffff
 #define __UINT_FAST16_MAX__ 0xffff
 #define __UINT_FAST32_MAX__ 0xffffffffU
+#define __INT_FAST16_WIDTH__ 16
+#define __INT_FAST32_WIDTH__ 32
+#define __INT64_MAX__ 0x7fffffffffffffffLL
+#define __UINT64_MAX__ 0xffffffffffffffffULL
 #define __INT64_C(c) c##LL
 #define __UINT64_C(c) c##ULL
 "
@@ -410,10 +543,16 @@ pub fn predefined(target: Target) -> String {
 #define __INT_FAST16_TYPE__ long int
 #define __INT_FAST32_TYPE__ long int
 #define __INT_FAST64_TYPE__ long int
+#define __UINT_FAST16_TYPE__ long unsigned int
+#define __UINT_FAST32_TYPE__ long unsigned int
 #define __INT_FAST16_MAX__ 0x7fffffffffffffffL
 #define __INT_FAST32_MAX__ 0x7fffffffffffffffL
 #define __UINT_FAST16_MAX__ 0xffffffffffffffffUL
 #define __UINT_FAST32_MAX__ 0xffffffffffffffffUL
+#define __INT_FAST16_WIDTH__ 64
+#define __INT_FAST32_WIDTH__ 64
+#define __INT64_MAX__ 0x7fffffffffffffffL
+#define __UINT64_MAX__ 0xffffffffffffffffUL
 #define __INT64_C(c) c##L
 #define __UINT64_C(c) c##UL
 "
@@ -434,6 +573,8 @@ pub fn predefined(target: Target) -> String {
 #define __WINT_MAX__ 0xffff
 #define __WINT_MIN__ 0
 #define __WINT_UNSIGNED__ 1
+#define __WCHAR_WIDTH__ 16
+#define __WINT_WIDTH__ 16
 "
         }
         (Os::Macos, _) => {
@@ -445,6 +586,8 @@ pub fn predefined(target: Target) -> String {
 #define __WINT_TYPE__ int
 #define __WINT_MAX__ 0x7fffffff
 #define __WINT_MIN__ (-__WINT_MAX__ - 1)
+#define __WCHAR_WIDTH__ 32
+#define __WINT_WIDTH__ 32
 "
         }
         (Os::Linux, Arch::Aarch64) => {
@@ -453,9 +596,13 @@ pub fn predefined(target: Target) -> String {
 #define __WCHAR_TYPE__ unsigned int
 #define __WCHAR_MAX__ 0xffffffffU
 #define __WCHAR_MIN__ 0U
+#define __WCHAR_UNSIGNED__ 1
 #define __WINT_TYPE__ unsigned int
 #define __WINT_MAX__ 0xffffffffU
 #define __WINT_MIN__ 0U
+#define __WINT_UNSIGNED__ 1
+#define __WCHAR_WIDTH__ 32
+#define __WINT_WIDTH__ 32
 "
         }
         (Os::Linux, _) => {
@@ -467,6 +614,9 @@ pub fn predefined(target: Target) -> String {
 #define __WINT_TYPE__ unsigned int
 #define __WINT_MAX__ 0xffffffffU
 #define __WINT_MIN__ 0U
+#define __WINT_UNSIGNED__ 1
+#define __WCHAR_WIDTH__ 32
+#define __WINT_WIDTH__ 32
 "
         }
     });
@@ -697,7 +847,11 @@ impl Preprocessor {
             search,
             libc: libc_headers(opts.os),
             counter: 0,
-            chars_unsigned: opts.os == Os::Linux && matches!(opts.arch, Arch::Ppc64le | Arch::S390x),
+            chars_unsigned: !crate::parse::char_is_signed(opts.target()),
+            pack: 0,
+            pack_stack: vec![],
+            emitted: 0,
+            packs: vec![],
         };
         for (name, m) in [
             ("__FILE__", Macro::File),
@@ -736,6 +890,7 @@ impl Preprocessor {
         self.push_file(pre, Rc::new(tokenize(&builtin, pre)), None);
         let mut out = vec![];
         loop {
+            self.emitted = out.len();
             let t = self.next()?;
             if t.kind == Kind::Eof {
                 return Ok(out);
@@ -787,10 +942,13 @@ impl Preprocessor {
             if tok.kind == Kind::Ident {
                 if &*tok.text == "_Pragma" && self.peek_is("(") {
                     self.input.pop();
-                    if self.input.pop().is_none_or(|t| t.kind != Kind::Str) || !self.peek_is(")") {
+                    let Some(text) = self.input.pop().filter(|t| t.kind == Kind::Str && self.peek_is(")")) else {
                         return err(tok.loc, "_Pragma takes a string literal");
-                    }
+                    };
                     self.input.pop();
+                    let inner = text.text.trim_start_matches('L').trim_matches('"');
+                    let inner = String::from_utf8_lossy(&unescape(inner.as_bytes())).into_owned();
+                    self.pragma(&tokenize(&inner, tok.loc.file));
                     continue;
                 }
                 if self.expand(&tok)? {
@@ -898,14 +1056,58 @@ impl Preprocessor {
             "error" => err(loc, format!("#error {}", spell(&line[1..]))),
             "warning" | "line" | "ident" | "sccs" | "assert" | "unassert" => Ok(()),
             "pragma" => {
-                if line.get(1).is_some_and(|t| t.is("once"))
-                    && let Some(p) = &self.map.files[self.current_file() as usize].path
-                {
-                    self.once.insert(p.clone());
-                }
+                self.pragma(&line[1..]);
                 Ok(())
             }
             _ => err(loc, format!("invalid preprocessing directive #{}", name.text)),
+        }
+    }
+
+    /// A pragma, by its tokens: `once` and `pack` are followed, the others
+    /// left.
+    fn pragma(&mut self, line: &[Token]) {
+        let Some(name) = line.first() else { return };
+        if name.is("once") {
+            if let Some(p) = &self.map.files[self.current_file() as usize].path {
+                self.once.insert(p.clone());
+            }
+        } else if name.is("pack") {
+            self.pragma_pack(&line[1..]);
+        }
+    }
+
+    /// `#pragma pack`: `(n)` sets the packing and `()` ends it; `(push)`
+    /// saves the one in force, `(push, n)` then sets another, `(pop)` takes
+    /// the last one saved back. A macro that is a number stands for it (the
+    /// headers of Windows have one); the names `push` and `pop` may carry
+    /// are not kept, and a number that is not a power of two up to 16
+    /// changes nothing.
+    fn pragma_pack(&mut self, args: &[Token]) {
+        let mut pack = self.pack;
+        let mut empty = true;
+        for t in args.iter().filter(|t| t.kind != Kind::Punct) {
+            empty = false;
+            let number = match (t.kind, self.macros.get(&t.text)) {
+                (Kind::Number, _) => Some(t.text.clone()),
+                (Kind::Ident, Some(Macro::Object(body))) if body.len() == 1 && body[0].kind == Kind::Number => {
+                    Some(body[0].text.clone())
+                }
+                _ => None,
+            };
+            match (&*t.text, number.and_then(|n| parse_int(&n))) {
+                ("push", _) => self.pack_stack.push(pack),
+                ("pop", _) => pack = self.pack_stack.pop().unwrap_or(0),
+                (_, Some((0, ..))) => pack = 0,
+                (_, Some((n, ..))) if n <= 16 && n.is_power_of_two() => pack = n,
+                _ => {}
+            }
+        }
+        if empty {
+            pack = 0;
+        }
+        if pack != self.pack {
+            self.pack = pack;
+            self.packs.push((self.emitted, pack));
         }
     }
 
@@ -985,6 +1187,15 @@ impl Preprocessor {
         } else {
             Macro::Object(Rc::new(line[2..].to_vec()))
         };
+        // The headers of the GNU C library define `__attribute__(x)` as
+        // nothing for a compiler that is not GCC, and every attribute after
+        // them would be lost: those that pack or align a structure with
+        // them. The parser reads attributes, so they stay.
+        if matches!(&*name.text, "__attribute__" | "__attribute")
+            && matches!(&m, Macro::Function(f) if f.body.is_empty())
+        {
+            return Ok(());
+        }
         self.macros.insert(name.text.clone(), m);
         Ok(())
     }

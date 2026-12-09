@@ -1,5 +1,5 @@
-//! C for Linux on LoongArch64, PowerPC64 (little-endian), MIPS64 (both byte
-//! orders) and s390x, run under qemu:
+//! C for Linux on RISC-V, LoongArch64, PowerPC64 (little-endian), MIPS64
+//! (both byte orders) and s390x, run under qemu:
 //!
 //! - the calling convention of each at work between ryvex-c and clang: the
 //!   two sides of `abi/abi.c` and of `abi/registers.c`, compiled by ryvex-c
@@ -7,6 +7,9 @@
 //!   `ld.lld` with a program that needs no C library. Whatever compiles a
 //!   side, the program prints the same: each compiler is the caller and the
 //!   callee of every case;
+//! - the structures among variable arguments on x86-64 and AArch64, where
+//!   `va_list` is not a pointer: the two sides of `abi/variable.c` in the
+//!   same way, with the structures ryvex-c passes as the convention does;
 //! - what the headers and the predefined macros say of each target: the
 //!   byte order of `<endian.h>`, the sign of `char`, the sizes.
 //!
@@ -51,6 +54,17 @@ struct Machine {
     link: &'static [&'static str],
 }
 
+const RISCV64: Machine = Machine {
+    arch: Arch::Riscv64,
+    triple: "riscv64-linux-gnu",
+    qemu: "qemu-riscv64",
+    flags: &["-fno-pic", "-mno-relax"],
+    link: &[],
+};
+const AARCH64: Machine =
+    Machine { arch: Arch::Aarch64, triple: "aarch64-linux-gnu", qemu: "qemu-aarch64", flags: &["-fno-pic"], link: &[] };
+const X86_64: Machine =
+    Machine { arch: Arch::X86_64, triple: "x86_64-linux-gnu", qemu: "qemu-x86_64", flags: &["-fno-pic"], link: &[] };
 const LOONGARCH64: Machine = Machine {
     arch: Arch::Loongarch64,
     triple: "loongarch64-linux-gnu",
@@ -104,6 +118,9 @@ impl Machine {
 
     fn backend(self, m: &ryvex_ir::Module) -> Object {
         match self.arch {
+            Arch::X86_64 => ryvex_x64::X64.compile(m),
+            Arch::Aarch64 => ryvex_a64::A64.compile(m),
+            Arch::Riscv64 => ryvex_rv64::Rv64.compile(m),
             Arch::Loongarch64 => ryvex_la64::La64.compile(m),
             Arch::Ppc64le => ryvex_ppc64::Ppc64.compile(m),
             Arch::Mips64el => ryvex_mips64::Mips64el.compile(m),
@@ -116,6 +133,9 @@ impl Machine {
     /// The entry of a program whose `main` returns its status.
     fn start(self) -> ryvex_codegen::CompiledFunction {
         match self.arch {
+            Arch::X86_64 => ryvex_x64::start(true),
+            Arch::Aarch64 => ryvex_a64::start(true),
+            Arch::Riscv64 => ryvex_rv64::start(true),
             Arch::Loongarch64 => ryvex_la64::start(true),
             Arch::Ppc64le => ryvex_ppc64::start(true),
             Arch::Mips64el => ryvex_mips64::start_in(ByteOrder::Little, true),
@@ -327,6 +347,7 @@ _Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "
 "#;
     // (target, big-endian, signed char)
     for (m, big, signed) in [
+        (RISCV64, false, false),
         (LOONGARCH64, false, true),
         (PPC64LE, false, false),
         (MIPS64EL, false, true),
@@ -338,6 +359,29 @@ _Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "
         ryvex_c::compile_str("headers.c", text, &m.options(Level::O0, &defines))
             .unwrap_or_else(|e| panic!("{}: {e}", m.name()));
     }
+}
+
+/// The structures `va_arg` reads out of the save areas of x86-64 and
+/// AArch64, and the ones a call puts there or on the stack.
+fn variable_structures(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "variable.c", 150);
+    eprintln!("{}: {checks} checks, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_variable_structures_on_x86_64() {
+    variable_structures(X86_64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_variable_structures_on_aarch64() {
+    variable_structures(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_riscv64() {
+    calling_convention(RISCV64);
 }
 
 #[test]

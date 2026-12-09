@@ -2,7 +2,10 @@
 //!
 //! A call is inlined when the callee is small, or when it is a local function
 //! called from a single place whose address is never taken (it then becomes
-//! dead, for `globaldce`). Functions that can reach themselves through direct
+//! dead, for `globaldce`). A function says otherwise with
+//! [`Function::inline`]: one marked `noinline` is never inlined, so that
+//! each call of it stays a call, and one marked `alwaysinline` is inlined
+//! whatever its size. Functions that can reach themselves through direct
 //! calls are never inlined, so the process ends; nor are those that call
 //! `setjmp`, in which nothing is inlined either (see
 //! [`crate::calls_returns_twice`]). Callers are visited callees
@@ -29,7 +32,7 @@
 
 use crate::util::{insert_in_entry, rename_phi_pred, unique_succs};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
-use ryvex_ir::{Block, Function, Inst, Linkage, Module, Term, Type, Value};
+use ryvex_ir::{Block, Function, Inline, Inst, Linkage, Module, Term, Type, Value};
 use std::collections::HashMap;
 
 /// A callee at most this big (instructions and terminators) is inlined
@@ -184,7 +187,7 @@ fn find_site(
             let Inst::Call(name, args, _) = f.inst(v) else { continue };
             let Some(&j) = index.get(name) else { continue };
             let g = &m.functions[j];
-            if j == i || recursive[j] || g.blocks.is_empty() {
+            if j == i || recursive[j] || g.blocks.is_empty() || g.inline == Inline::Never {
                 continue;
             }
             if f.invoke_call(b) == Some(v)
@@ -198,7 +201,8 @@ fn find_site(
                 continue;
             }
             let once = calls[j] == 1 && g.linkage == Linkage::Local && !address_taken[j];
-            if !(g.size() <= SMALL || once) || size + g.size() > CALLER_LIMIT {
+            let wanted = g.size() <= SMALL || once || g.inline == Inline::Always;
+            if !wanted || size + g.size() > CALLER_LIMIT {
                 continue;
             }
             let looped = in_loop.get_or_insert_with(|| {

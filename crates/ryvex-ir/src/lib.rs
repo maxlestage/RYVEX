@@ -455,6 +455,18 @@ pub enum Conv {
     Swift,
 }
 
+/// What the inliner is told of a function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Inline {
+    /// Nothing: the optimizer decides.
+    #[default]
+    Auto,
+    /// Never inlined: every call of the function stays a call.
+    Never,
+    /// Inlined wherever a call of it can be, whatever its size.
+    Always,
+}
+
 /// What a call in the Swift convention calls.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Callee {
@@ -774,6 +786,9 @@ pub struct Function {
     /// stop (`__gxx_personality_v0` for C++); a function with landing pads
     /// has one.
     pub personality: Option<String>,
+    /// What the inliner is told: `noinline` or `alwaysinline` after the
+    /// signature in the text format, nothing for most functions.
+    pub inline: Inline,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -791,6 +806,7 @@ impl Function {
             sret: false,
             conv: Conv::C,
             personality: None,
+            inline: Inline::Auto,
             insts: vec![],
             blocks: vec![],
         }

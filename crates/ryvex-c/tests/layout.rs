@@ -24,6 +24,21 @@ enum small { SMALL = 1 };
 enum negative { NEGATIVE = -1 };
 enum large { LARGE = 0x7fffffff };
 enum huge { HUGE = 0x80000000 };
+
+#pragma pack(push, 2)
+struct pack2 { char a; int b; char c; long long d; };
+struct pack2_bits { char a; int b : 20; int c : 20; char d; };
+#pragma pack(4)
+struct pack4 { char a; double b; short c; };
+#pragma pack(pop)
+struct pack_none { char a; long long b; };
+#pragma pack(1)
+struct pack1 { short a; char b; int c; };
+struct pack1_aligned { char a; _Alignas(8) int b; };
+#pragma pack()
+_Pragma("pack(push, 2)") struct pack_operator { char a; long b; }; _Pragma("pack(pop)")
+struct packed_members { char a; int b __attribute__((packed)); char c; long d __attribute__((packed, aligned(2))); };
+struct __attribute__((packed)) packed_bits { char a; int b : 30; char c; };
 "#;
 
 /// Structures and unions: (name, members, a member whose offset is probed).
@@ -90,6 +105,27 @@ const RECORDS: &[(&str, &str, &str)] = &[
 
 /// The other probes.
 const PROBES: &[&str] = &[
+    // `#pragma pack` and members that are packed.
+    "sizeof(struct pack2)",
+    "_Alignof(struct pack2)",
+    "offsetof(struct pack2, d)",
+    "sizeof(struct pack2_bits)",
+    "offsetof(struct pack2_bits, d)",
+    "sizeof(struct pack4)",
+    "offsetof(struct pack4, c)",
+    "sizeof(struct pack_none)",
+    "sizeof(struct pack1)",
+    "offsetof(struct pack1, c)",
+    "sizeof(struct pack1_aligned)",
+    "offsetof(struct pack1_aligned, b)",
+    "sizeof(struct pack_operator)",
+    "_Alignof(struct pack_operator)",
+    "sizeof(struct packed_members)",
+    "offsetof(struct packed_members, c)",
+    "offsetof(struct packed_members, d)",
+    "_Alignof(struct packed_members)",
+    "sizeof(struct packed_bits)",
+    "offsetof(struct packed_bits, c)",
     // Sizes and alignments.
     "sizeof(char)",
     "sizeof(short)",
@@ -473,16 +509,6 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
             linux && target.arch == Arch::Aarch64,
             &["sizeof(struct r33)", "_Alignof(struct r33)", "sizeof(struct r34)", "_Alignof(struct r34)"][..],
             "known fault: on AArch64 a bit-field without a name aligns its structure",
-        ),
-        (
-            linux && matches!(target.arch, Arch::Aarch64 | Arch::Riscv64),
-            &["'\\xff'", "'\\377' < 0"][..],
-            "known fault: a character constant is signed where char is not",
-        ),
-        (
-            linux && target.arch == Arch::Aarch64,
-            &["defined(__WCHAR_UNSIGNED__)"][..],
-            "known fault: the macro is missing",
         ),
     ];
     lists.iter().find(|(applies, probes, _)| *applies && probes.contains(&probe)).map(|l| l.2)

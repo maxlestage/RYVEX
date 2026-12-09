@@ -549,7 +549,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
             if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }
         } else {
-            link_with_cc(&m, arch, &out)?;
+            link_with_cc(&m, arch, &out, "--object")?;
             if m.functions.iter().any(|f| f.uses_swift()) {
                 "swiftc"
             } else if uses_cxx(&m) {
@@ -642,9 +642,19 @@ fn uses_cxx(m: &ryvex_ir::Module) -> bool {
 /// program from an LLVM front-end expects (libc, libm, its start files); with
 /// the C++ compiler (`c++`, or the one `CXX` names) when the module needs
 /// the C++ runtime. The object is written in a directory destroyed at the end.
-pub(crate) fn link_with_cc(m: &ryvex_ir::Module, arch: ryvex_codegen::Arch, out: &Path) -> Result<(), String> {
+/// `object_option` is the option of the command that writes an object
+/// instead, named when this host cannot link for the target.
+pub(crate) fn link_with_cc(
+    m: &ryvex_ir::Module,
+    arch: ryvex_codegen::Arch,
+    out: &Path,
+    object_option: &str,
+) -> Result<(), String> {
     if Some(arch) != ryvex_codegen::Arch::host() || ryvex_codegen::Os::host() != Some(ryvex_codegen::Os::Linux) {
-        return Err(format!("this host cannot link {} executables: use --object and a cross linker", arch.name()));
+        return Err(format!(
+            "this host cannot link {} executables: use {object_option} and a cross linker",
+            arch.name()
+        ));
     }
     let bytes = crate::targets::compile(m, arch, true).map_err(|e| e.0)?;
     let dir = std::env::temp_dir().join(format!("ryvex-link-{}", std::process::id()));
