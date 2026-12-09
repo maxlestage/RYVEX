@@ -374,6 +374,8 @@ pub struct Global {
     /// `section "name"`.
     pub section: Option<String>,
     pub thread_local: bool,
+    /// `dllimport`: a variable of another library of a Windows program.
+    pub dllimport: bool,
     pub line: u32,
 }
 

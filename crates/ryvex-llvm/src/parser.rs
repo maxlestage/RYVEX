@@ -438,6 +438,15 @@ impl Parser {
                 if matches!(ty, Ty::Float | Ty::Double | Ty::Half) { Const::Float(x as f64) } else { Const::Int(x) }
             }
             Tok::Float(s) => Const::Float(s.parse().map_err(|_| Error::new(line, format!("bad float `{s}`")))?),
+            // `f0x...`: the bits of a float in the format of its own type.
+            Tok::HexFloat(s) if s.starts_with('f') => {
+                let bits = u128::from_str_radix(&s[3..], 16).map_err(|_| Error::new(line, format!("bad `{s}`")))?;
+                match ty {
+                    Ty::Float => Const::Float(f32::from_bits(bits as u32) as f64),
+                    Ty::Double => Const::Float(f64::from_bits(bits as u64)),
+                    _ => Const::OtherFloat(s),
+                }
+            }
             Tok::HexFloat(s) => {
                 let digits = &s[2..];
                 if digits.starts_with(['K', 'L', 'M', 'H', 'R']) {
@@ -617,6 +626,7 @@ impl Parser {
         let mut linkage = Linkage::External;
         let mut explicit_external = false;
         let mut thread_local = false;
+        let mut dllimport = false;
         let kind = loop {
             match self.next()? {
                 Tok::Ident(w) => match w.as_str() {
@@ -628,6 +638,7 @@ impl Parser {
                         }
                     }
                     "addrspace" | "partition" => self.skip_group()?,
+                    "dllimport" => dllimport = true,
                     w => {
                         if let Some(l) = Linkage::from_name(w) {
                             linkage = l;
@@ -675,6 +686,7 @@ impl Parser {
                     align,
                     section,
                     thread_local,
+                    dllimport,
                     line,
                 });
             }

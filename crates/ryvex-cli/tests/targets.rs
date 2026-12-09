@@ -1,6 +1,9 @@
 //! `ryvex ir` for the targets whose bytes are not in the order of this
 //! host: `run`, `opt` and `build` follow `--target` at every level of the
 //! optimizer. The executables run under qemu, when it is installed.
+//!
+//! And `ryvex ir build` for LLVM IR: the triple of a module names the
+//! architecture and the system it is built for.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -168,4 +171,97 @@ fn java_follows_the_byte_order_of_the_target() {
         ran += 1;
     }
     assert!(ran > 0, "no executable ran");
+}
+
+/// A module of LLVM IR that prints with the C library.
+fn llvm_module(triple: Option<&str>) -> String {
+    let triple = triple.map(|t| format!("target triple = \"{t}\"\n")).unwrap_or_default();
+    format!(
+        "{triple}@text = private constant [6 x i8] c\"hello\\00\"
+declare i32 @puts(ptr)
+define i32 @main() {{
+  %r = call i32 @puts(ptr @text)
+  ret i32 7
+}}
+"
+    )
+}
+
+/// `ryvex ir build ARGS` in `dir`: what it says, when it succeeds.
+fn build(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_ryvex")).args(["ir", "build"]).args(args).current_dir(dir).output();
+    let out = out.unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.success() { Ok(said) } else { Err(said) }
+}
+
+/// LLVM IR is built for the system its triple names, or the one `--target`
+/// names: a Windows program is linked by RYVEX with msvcrt.dll, objects are
+/// written for macOS (and programs where `ld64.lld` is installed), and
+/// objects for every Linux architecture.
+#[test]
+fn llvm_ir_is_built_for_the_system_of_its_triple() {
+    let dir = TempDir::new("llvm");
+    let write = |name: &str, triple: Option<&str>| std::fs::write(dir.0.join(name), llvm_module(triple)).unwrap();
+    let read = |name: &str| std::fs::read(dir.0.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let contains = |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+
+    // Windows: by the triple, and by --target for a module that has none.
+    write("hello.ll", Some("x86_64-pc-windows-msvc"));
+    write("plain.ll", None);
+    for (file, args) in [("hello", &["hello.ll"][..]), ("plain", &["plain.ll", "--target", "x86_64-windows"])] {
+        let said = build(&dir.0, args).unwrap();
+        assert!(said.contains(&format!("{file}.exe (x86_64-windows, linked by RYVEX with msvcrt.dll)")), "{said}");
+        let exe = read(&format!("{file}.exe"));
+        assert!(exe.starts_with(b"MZ") && contains(&exe, "msvcrt.dll") && contains(&exe, "puts"), "{file}.exe");
+    }
+    build(&dir.0, &["hello.ll", "--object"]).unwrap();
+    assert_eq!(read("hello.obj")[..2], [0x64, 0x86], "a COFF object for x86-64");
+    // The conventions of a module are those of its triple.
+    let refused = build(&dir.0, &["hello.ll", "--target", "x86_64-linux", "--object"]).unwrap_err();
+    assert!(refused.contains("its calling conventions are not those of x86_64-linux"), "{refused}");
+    write("arm.ll", Some("aarch64-pc-windows-msvc"));
+    let refused = build(&dir.0, &["arm.ll"]).unwrap_err();
+    assert!(refused.contains("importing LLVM IR for aarch64-windows is not supported"), "{refused}");
+
+    // macOS: objects, and programs where the linker is installed. Nothing
+    // here runs them.
+    let linker = Command::new("ld64.lld").arg("--version").output().is_ok();
+    for (triple, target, cpu) in
+        [("arm64-apple-macosx14.0.0", "aarch64-macos", 12), ("x86_64-apple-macosx14.0.0", "x86_64-macos", 7)]
+    {
+        write("mac.ll", Some(triple));
+        let said = build(&dir.0, &["mac.ll", "--object", "-o", "mac.o"]).unwrap();
+        assert!(said.contains(&format!("({target})")), "{said}");
+        let object = read("mac.o");
+        assert_eq!(object[..5], [0xcf, 0xfa, 0xed, 0xfe, cpu], "a Mach-O object for {target}");
+        assert!(contains(&object, "_puts"), "{target}");
+        if linker {
+            let said = build(&dir.0, &["mac.ll"]).unwrap();
+            assert!(said.contains(&format!("mac ({target}, linked by ld64.lld)")), "{said}");
+            let program = read("mac");
+            assert_eq!((&program[..4], program[12]), (&[0xcf, 0xfa, 0xed, 0xfe][..], 2), "MH_EXECUTE for {target}");
+        } else {
+            eprintln!("no ld64.lld: no program is linked for {target}");
+        }
+    }
+
+    // Linux: the machine and the byte order of the object.
+    for (triple, machine, big) in [
+        ("x86_64-unknown-linux-gnu", 62, false),
+        ("aarch64-unknown-linux-gnu", 183, false),
+        ("riscv64-unknown-linux-gnu", 243, false),
+        ("loongarch64-unknown-linux-gnu", 258, false),
+        ("powerpc64le-unknown-linux-gnu", 21, false),
+        ("mips64el-unknown-linux-gnuabi64", 8, false),
+        ("mips64-unknown-linux-gnuabi64", 8, true),
+        ("s390x-unknown-linux-gnu", 22, true),
+    ] {
+        write("linux.ll", Some(triple));
+        build(&dir.0, &["linux.ll", "--object", "-o", "linux.o"]).unwrap_or_else(|e| panic!("{triple}: {e}"));
+        let object = read("linux.o");
+        let field = [object[18], object[19]];
+        let found = if big { u16::from_be_bytes(field) } else { u16::from_le_bytes(field) };
+        assert_eq!((&object[..4], object[5], found), (&b"\x7fELF"[..], 1 + big as u8, machine), "{triple}");
+    }
 }

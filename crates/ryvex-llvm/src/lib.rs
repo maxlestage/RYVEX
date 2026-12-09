@@ -6,7 +6,18 @@
 //! The front-ends that write LLVM IR have already lowered their calling
 //! conventions for one target (`byval`, `sret`, `{ i64, i64 }` results, the
 //! layout of `va_list`): the IR is imported for that target only, the one its
-//! `target triple` names.
+//! `target triple` names ([`triple_target`]).
+//!
+//! The targets are those RYVEX has a backend for, but big-endian PowerPC64
+//! and SPARC64: Linux on x86-64, AArch64, RISC-V, LoongArch64, PowerPC64
+//! (little-endian, ELFv2), MIPS64 (n64, both byte orders) and s390x; Windows on x86-64 (the triples of MSVC and of
+//! MinGW); macOS on Apple Silicon and on x86-64. [`import`] imports for
+//! Linux; [`import_for`] for a system too, and tells what the code
+//! generation for Apple Silicon must know about the calls of the module
+//! ([`Imported::variadic`]). What a target cannot have is refused, and
+//! says so: a float of 80 bits (the `long double` of x86-64 outside the
+//! Microsoft convention), and unwinding on the targets whose backend
+//! writes no tables for it.
 //!
 //! ```text
 //! clang -O2 -S -emit-llvm prog.c -o prog.ll
@@ -57,7 +68,7 @@ mod intrinsics;
 mod lexer;
 mod parser;
 
-pub use ryvex_codegen::Arch;
+pub use ryvex_codegen::{Arch, Os, Target};
 
 use std::fmt;
 
@@ -88,14 +99,39 @@ pub fn parse(text: &str) -> Result<llvm::Module, Error> {
     parser::parse(text)
 }
 
-/// Translates a module of LLVM IR into the RYVEX IR, for `target`.
+/// A module imported for a target, and what its code generation must be
+/// told that the IR does not say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Imported {
+    pub module: ryvex_ir::Module,
+    /// For macOS on Apple Silicon: the functions with variable arguments of
+    /// other modules that the module calls by name, with the number of
+    /// values of their named parameters, for `ryvex_a64::darwin::Variadic`
+    /// (the convention puts the variable ones on the stack). Empty for the
+    /// other targets. Sorted by name.
+    pub variadic: Vec<(String, usize)>,
+}
+
+/// Translates a module of LLVM IR into the RYVEX IR, for `target` on Linux.
 pub fn translate(module: &llvm::Module, target: Arch) -> Result<ryvex_ir::Module, Error> {
-    translate::module(module, target)
+    Ok(translate::module(module, Target::new(target, Os::Linux))?.module)
 }
 
 /// Parses and translates: [`parse`], then [`translate`].
 pub fn import(text: &str, target: Arch) -> Result<ryvex_ir::Module, Error> {
     translate(&parse(text)?, target)
+}
+
+/// Translates a module of LLVM IR into the RYVEX IR, for an architecture on
+/// an operating system.
+pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, Error> {
+    let t = translate::module(module, target)?;
+    Ok(Imported { module: t.module, variadic: t.variadic })
+}
+
+/// Parses and translates: [`parse`], then [`translate_for`].
+pub fn import_for(text: &str, target: Target) -> Result<Imported, Error> {
+    translate_for(&parse(text)?, target)
 }
 
 /// The architecture a target triple names (`x86_64-unknown-linux-gnu`...).
@@ -105,7 +141,44 @@ pub fn triple_arch(triple: &str) -> Option<Arch> {
         "x86_64" | "amd64" => Some(Arch::X86_64),
         "aarch64" | "arm64" => Some(Arch::Aarch64),
         "riscv64" => Some(Arch::Riscv64),
+        "loongarch64" => Some(Arch::Loongarch64),
+        "powerpc64le" | "ppc64le" => Some(Arch::Ppc64le),
+        "mips64el" => Some(Arch::Mips64el),
+        "mips64" => Some(Arch::Mips64),
+        "s390x" => Some(Arch::S390x),
+        "powerpc64" | "ppc64" => Some(Arch::Ppc64),
+        "sparc64" | "sparcv9" => Some(Arch::Sparc64),
         "wasm32" => Some(Arch::Wasm32),
         _ => None,
     }
+}
+
+/// The words of the system of a triple, without their versions.
+fn system_words(triple: &str) -> impl Iterator<Item = &str> {
+    triple.split('-').skip(1).map(|part| part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+}
+
+/// The system a triple names when its conventions are none of those the
+/// importer knows: Cygwin (Windows with a `long` of 64 bits) and the
+/// systems of Apple other than macOS.
+pub fn foreign_system(triple: &str) -> Option<&str> {
+    system_words(triple).find(|w| matches!(*w, "cygwin" | "ios" | "tvos" | "watchos" | "xros" | "driverkit"))
+}
+
+/// The target a triple names: its architecture, and Windows
+/// (`x86_64-pc-windows-msvc`, `x86_64-w64-mingw32`), macOS
+/// (`arm64-apple-macosx14.0`, `x86_64-apple-darwin`) or, for any other
+/// system, Linux. `None` for an architecture RYVEX does not know, and for a
+/// [`foreign_system`].
+pub fn triple_target(triple: &str) -> Option<Target> {
+    let arch = triple_arch(triple)?;
+    if foreign_system(triple).is_some() {
+        return None;
+    }
+    let os = system_words(triple).find_map(|word| match word {
+        "windows" | "win" | "mingw" => Some(Os::Windows),
+        "macosx" | "macos" | "darwin" => Some(Os::Macos),
+        _ => None,
+    });
+    Some(Target::new(arch, os.unwrap_or_default()))
 }

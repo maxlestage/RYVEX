@@ -14,21 +14,131 @@
 //! the stack, the signature is reordered: the arguments that go to registers
 //! first, then dummy parameters filling the registers left, then the words of
 //! the stack in order.
+//!
+//! What each convention adds ([`Abi`]):
+//!
+//! - Windows gives every argument one position, in a register or on the
+//!   stack: a function with variable arguments reads the positions after its
+//!   named parameters as 8-byte words, and `byval` is the address of a copy
+//!   (as on LoongArch and s390x). A result in xmm0 (an `i128`, a vector of
+//!   16 bytes) is refused;
+//! - macOS on Apple Silicon passes every variable argument on the stack, 8
+//!   bytes each (an `i128` at a multiple of 16): a call fills the registers left with dummy arguments first,
+//!   unless the backend is told which arguments are variable (a call by name
+//!   to a function of another module, see [`crate::Imported::variadic`]);
+//! - AArch64 keeps whole, in registers or on the stack, a value clang
+//!   passes as an array, and an `i128` ([`settle`]);
+//! - LoongArch passes as RISC-V does;
+//! - PowerPC64 (ELFv2) and MIPS64 (n64) give each argument a doubleword,
+//!   the first eight in registers: `byval` bytes are doublewords like the
+//!   others, and variable floats travel as integers. On big-endian MIPS an
+//!   `inreg` integer narrower than its register (a piece of a structure) is
+//!   in the upper bits;
+//! - s390x has five integer and four float registers, and a `va_list` of
+//!   four fields;
+//! - PowerPC64 and s390x extend an `unsigned int` (`zeroext i32`) to the
+//!   whole register; everywhere but on the three targets imported first, a
+//!   result narrower than `int` is extended as its attribute says.
 
 use crate::Error;
-use crate::layout::{Layout, Leaf};
+use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{ParamAttrs, Ty};
-use ryvex_codegen::Arch;
-use ryvex_ir::Type;
+use ryvex_codegen::{Arch, Os, Target};
+use ryvex_ir::{ByteOrder, Type};
 
 /// Words of stack arguments a variadic function copies into its `va_list`:
 /// the variadic arguments passed on the stack, at most.
 pub const VA_STACK_WORDS: usize = 16;
 
+/// The calling convention a front-end lowered a module for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Abi {
+    /// System V on x86-64: Linux and macOS.
+    SysV,
+    /// The Microsoft convention of x86-64.
+    Win64,
+    /// AAPCS64, as Linux follows it.
+    Aapcs64,
+    /// AAPCS64 as macOS changes it.
+    Apple64,
+    /// RISC-V LP64D.
+    Lp64d,
+    /// LoongArch LP64D.
+    La64,
+    /// PowerPC64 ELFv2.
+    Elfv2,
+    /// MIPS n64, of either byte order.
+    N64,
+    /// The ELF convention of s390x.
+    S390x,
+}
+
+impl Abi {
+    /// The convention of a target; `None` when LLVM IR is not imported for it.
+    pub fn of(target: Target) -> Option<Abi> {
+        Some(match (target.arch, target.os) {
+            (Arch::X86_64, Os::Linux | Os::Macos) => Abi::SysV,
+            (Arch::X86_64, Os::Windows) => Abi::Win64,
+            (Arch::Aarch64, Os::Linux) => Abi::Aapcs64,
+            (Arch::Aarch64, Os::Macos) => Abi::Apple64,
+            (Arch::Riscv64, Os::Linux) => Abi::Lp64d,
+            (Arch::Loongarch64, Os::Linux) => Abi::La64,
+            (Arch::Ppc64le, Os::Linux) => Abi::Elfv2,
+            (Arch::Mips64el | Arch::Mips64, Os::Linux) => Abi::N64,
+            (Arch::S390x, Os::Linux) => Abi::S390x,
+            _ => return None,
+        })
+    }
+
+    /// The conventions that give each argument a position, whatever its
+    /// type: how many positions are registers.
+    pub fn positions(self) -> Option<usize> {
+        match self {
+            Abi::Win64 => Some(4),
+            Abi::Elfv2 | Abi::N64 => Some(8),
+            _ => None,
+        }
+    }
+
+    /// Whether a float goes to an integer register when those of floats are
+    /// taken.
+    fn floats_overflow_to_ints(self) -> bool {
+        matches!(self, Abi::Lp64d | Abi::La64)
+    }
+
+    /// Whether a variable float is passed as an integer.
+    fn variable_floats_as_ints(self) -> bool {
+        matches!(self, Abi::Lp64d | Abi::La64 | Abi::Elfv2 | Abi::N64)
+    }
+
+    /// Whether the address of a `sret` result travels in a register of its
+    /// own (x8): the `sret` flag of the IR.
+    pub fn sret_register(self) -> bool {
+        matches!(self, Abi::Aapcs64 | Abi::Apple64)
+    }
+
+    /// Whether a function gives back the address of its `sret` result.
+    pub fn returns_sret(self) -> bool {
+        matches!(self, Abi::SysV | Abi::Win64 | Abi::N64)
+    }
+
+    /// Whether `va_list` is a pointer that walks 8-byte words.
+    pub fn va_list_is_pointer(self) -> bool {
+        !matches!(self, Abi::SysV | Abi::Aapcs64 | Abi::S390x)
+    }
+
+    /// The conventions imported first, whose results keep the form they
+    /// were given then: a narrow integer in its own type.
+    fn narrow_results(self) -> bool {
+        matches!(self, Abi::SysV | Abi::Aapcs64 | Abi::Lp64d)
+    }
+}
+
 /// Registers of arguments: (integers, floats).
-pub fn arg_regs(arch: Arch) -> (usize, usize) {
-    match arch {
-        Arch::X86_64 => (6, 8),
+pub fn arg_regs(abi: Abi) -> (usize, usize) {
+    match abi {
+        Abi::SysV => (6, 8),
+        Abi::S390x => (5, 4),
         _ => (8, 8),
     }
 }
@@ -36,14 +146,35 @@ pub fn arg_regs(arch: Arch) -> (usize, usize) {
 /// How an LLVM parameter (or argument) is passed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pass {
-    /// Each scalar of the value in a parameter of its own.
+    /// Each scalar of the value in a parameter of its own, in the order of
+    /// [`Layout::wire`].
     Leaves(Vec<Leaf>),
-    /// A narrow integer (`signext` or `zeroext`) widened to an `i32`.
-    Widened { signed: bool, bits: u32 },
-    /// `byval(T)`: the `size` bytes behind the pointer, as words of the stack.
-    ByVal { size: u64 },
+    /// An integer (`signext` or `zeroext`) of `bits` bits widened to `to`.
+    Widened { signed: bool, bits: u32, to: Type },
+    /// `byval(T)`: the `size` bytes behind the pointer, as 8-byte words: of
+    /// the stack, or (`stack` unset) placed as any other argument.
+    ByVal { size: u64, stack: bool },
+    /// `byval(T)` where the convention passes the address of a copy of the
+    /// `size` bytes, aligned to `align`.
+    Copy { size: u64, align: u64 },
     /// A variadic float passed in an integer register (RISC-V).
     FloatAsInt(Type),
+    /// A variadic value passed as the 8-byte words of its `size` bytes of
+    /// memory; with `stack`, they must go to the stack.
+    Words { size: u64, stack: bool },
+    /// A variadic scalar that takes 8 bytes of the stack (Apple Silicon),
+    /// widened to this type; with `stack`, it must be put there here.
+    Slot { ty: Type, stack: bool },
+    /// An `inreg` integer of `bits` bits in the upper bits of a doubleword
+    /// (big-endian MIPS).
+    Upper { bits: u32 },
+    /// A value aligned on 16 bytes that the convention starts at an even
+    /// place (register or word of the stack), after a word that is not
+    /// used: see [`align`].
+    Padded(Box<Pass>),
+    /// A value that goes to the stack while registers are left (AArch64):
+    /// see [`settle`].
+    Stack(Box<Pass>),
 }
 
 /// A parameter of the RYVEX signature, before placement.
@@ -52,39 +183,266 @@ pub struct Piece {
     pub ty: Type,
     /// Whether it must go to the stack (a word of a `byval` value).
     pub stack: bool,
+    /// A `float` of a structure that lies in the second half of a
+    /// doubleword: ELFv2 gives it a register of its own, but the doubleword
+    /// of the parameters it shares with the `float` before it.
+    pub joined: bool,
+}
+
+impl Piece {
+    fn new(ty: Type, stack: bool) -> Piece {
+        Piece { ty, stack, joined: false }
+    }
 }
 
 impl Pass {
     pub fn pieces(&self) -> Vec<Piece> {
+        let words = |size: u64, stack: bool| vec![Piece::new(Type::I64, stack); size.div_ceil(8) as usize];
         match self {
-            Pass::Leaves(l) => l.iter().map(|l| Piece { ty: l.ty, stack: false }).collect(),
-            Pass::Widened { .. } => vec![Piece { ty: Type::I32, stack: false }],
-            Pass::ByVal { size } => vec![Piece { ty: Type::I64, stack: true }; size.div_ceil(8) as usize],
-            Pass::FloatAsInt(_) => vec![Piece { ty: Type::I64, stack: false }],
+            Pass::Leaves(l) => l
+                .iter()
+                .map(|l| Piece { ty: l.ty, stack: false, joined: l.ty == Type::F32 && l.offset % 8 == 4 })
+                .collect(),
+            Pass::Widened { to, .. } => vec![Piece::new(*to, false)],
+            Pass::ByVal { size, stack } | Pass::Words { size, stack } => words(*size, *stack),
+            Pass::Copy { .. } => vec![Piece::new(Type::Ptr, false)],
+            Pass::FloatAsInt(_) | Pass::Upper { .. } => vec![Piece::new(Type::I64, false)],
+            Pass::Slot { ty, stack } => vec![Piece::new(*ty, *stack)],
+            // The word before the value goes where the value goes.
+            Pass::Padded(inner) => {
+                let inner = inner.pieces();
+                let mut pieces = vec![Piece::new(Type::I64, inner.first().is_some_and(|p| p.stack))];
+                pieces.extend(inner);
+                pieces
+            }
+            Pass::Stack(inner) => inner.pieces().into_iter().map(|p| Piece { stack: true, ..p }).collect(),
         }
     }
 }
 
-/// How a parameter or an argument of type `ty` is passed.
-pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: bool) -> Result<Pass, Error> {
+/// The type an integer of `bits` bits with these attributes is widened to
+/// when it crosses a call, if it is.
+fn widened(abi: Abi, bits: u32, attrs: &ParamAttrs) -> Option<Type> {
+    if !attrs.signext && !attrs.zeroext {
+        return None;
+    }
+    match bits {
+        0..=31 => Some(Type::I32),
+        // The backends keep an `i32` sign-extended in its register: an
+        // unsigned one fills it where the callee may count on its zeros.
+        32 if attrs.zeroext && matches!(abi, Abi::Elfv2 | Abi::S390x) => Some(Type::I64),
+        _ => None,
+    }
+}
+
+/// How a parameter or an argument of type `ty` is passed. `variadic` is
+/// `None` for a named one; for a variable argument, whether the backend is
+/// told so (see [`Pass::Slot`]).
+pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -> Result<Pass, Error> {
     if let Some(a) = &attrs.unsupported {
         return Err(Error::new(0, format!("parameters `{a}` are not supported")));
     }
+    let abi = lay.abi;
     if let Some(t) = &attrs.byval {
-        return Ok(Pass::ByVal { size: lay.size(t)? });
+        let size = lay.size(t)?;
+        return Ok(match abi {
+            Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::Lp64d => Pass::ByVal { size, stack: true },
+            Abi::Elfv2 | Abi::N64 => Pass::ByVal { size, stack: false },
+            Abi::Win64 | Abi::La64 | Abi::S390x => Pass::Copy { size, align: lay.align(t)? },
+        });
     }
     let ty = lay.resolve(ty)?;
-    if let Ty::Int(b) = ty
-        && *b < 32
-        && (attrs.signext || attrs.zeroext)
-    {
-        return Ok(Pass::Widened { signed: attrs.signext, bits: *b });
+    if let Ty::Int(b) = ty {
+        if attrs.inreg && *b < 64 && abi == Abi::N64 && lay.order == ByteOrder::Big {
+            return Ok(Pass::Upper { bits: *b });
+        }
+        if let Some(to) = widened(abi, *b, attrs) {
+            return Ok(Pass::Widened { signed: attrs.signext, bits: *b, to });
+        }
     }
     let leaves = lay.leaves(ty)?;
-    if variadic && lay.arch == Arch::Riscv64 && leaves.len() == 1 && leaves[0].ty.is_float() {
-        return Ok(Pass::FloatAsInt(leaves[0].ty));
+    if let Some(told) = variadic {
+        let floats = leaves.iter().any(|l| l.ty.is_float());
+        if abi == Abi::Apple64 {
+            let stack = !told;
+            return Ok(match leaves.as_slice() {
+                [l] if l.ty.is_float() => Pass::Slot { ty: Type::F64, stack },
+                [l] if l.ty == Type::Ptr => Pass::Slot { ty: Type::Ptr, stack },
+                [_] => Pass::Slot { ty: Type::I64, stack },
+                _ => Pass::Words { size: lay.size(ty)?, stack },
+            });
+        }
+        if abi.variable_floats_as_ints() && floats {
+            return Ok(match leaves.as_slice() {
+                [l] => Pass::FloatAsInt(l.ty),
+                // The RISC-V front-ends never write such an argument.
+                _ if abi == Abi::Lp64d => Pass::Leaves(leaves),
+                _ => Pass::Words { size: lay.size(ty)?, stack: false },
+            });
+        }
     }
-    Ok(Pass::Leaves(leaves))
+    let wire = lay.wire(&leaves);
+    Ok(Pass::Leaves(wire.into_iter().map(|i| leaves[i]).collect()))
+}
+
+/// Gives the arguments of a call, or the parameters of a function, the form
+/// that depends on where each lands on AArch64. `types` are their LLVM
+/// types. With `sret`, the first is the address of the result, in x8.
+///
+/// - A value clang passes as an array (a structure of two doublewords, or
+///   of floats of one type) is in consecutive registers or whole on the
+///   stack, and once one went to the stack no later value takes a register
+///   of its kind. On Linux its floats lie on the stack as in memory.
+/// - An `i128` is whole in registers, or on the stack at a multiple of 16
+///   bytes, and then x7 is not used. On Linux it starts at an even
+///   register, after one that is not used; on macOS at any.
+/// - On Apple Silicon an argument on the stack takes the size of its type:
+///   a `char` or a `short` that finds no register left travels in its own
+///   type, not widened to an `int`.
+///
+/// - On Apple Silicon a variable argument aligned on 16 bytes (an `i128`)
+///   starts at a multiple of 16 of the stack, after a word that is not used.
+pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> Result<Settled, Error> {
+    let apple = match lay.abi {
+        Abi::Aapcs64 => false,
+        Abi::Apple64 => true,
+        _ => return Ok(Settled::default()),
+    };
+    // The registers taken, of integers and of floats; whether those left
+    // are closed to the values that follow; the bytes of the stack taken.
+    let (mut taken, mut closed, mut stack) = ([0usize; 2], [false; 2], 0u64);
+    let on_stack = |stack: &mut u64, pieces: &[Piece]| {
+        for p in pieces {
+            let size = if apple { p.ty.bytes() as u64 } else { 8 };
+            *stack = stack.next_multiple_of(size) + size;
+        }
+    };
+    for (i, (ty, pass)) in types.iter().zip(passes.iter_mut()).enumerate() {
+        if sret && i == 0 {
+            continue;
+        }
+        let pieces = pass.pieces();
+        if !matches!(pass, Pass::Leaves(_) | Pass::Widened { .. }) {
+            // Bytes or variable arguments that go to the stack.
+            stack = stack.next_multiple_of(8);
+            if apple && matches!(pass, Pass::Words { .. }) && lay.align(ty)? == 16 && stack % 16 == 8 {
+                *pass = Pass::Padded(Box::new(pass.clone()));
+                stack += 8;
+            }
+            stack += 8 * pieces.len() as u64;
+            continue;
+        }
+        let ty = lay.resolve(ty)?;
+        let kind = pieces.first().is_some_and(|p| p.ty.is_float()) as usize;
+        let free = if closed[kind] { 0 } else { 8 - taken[kind] };
+        if matches!(ty, Ty::Int(65..=128)) {
+            let odd = !apple && taken[0] % 2 == 1;
+            if free >= 2 + odd as usize {
+                if odd {
+                    *pass = Pass::Padded(Box::new(pass.clone()));
+                }
+                taken[0] += 2 + odd as usize;
+                continue;
+            }
+            if stack.next_multiple_of(8) % 16 == 8 {
+                *pass = Pass::Padded(Box::new(pass.clone()));
+            }
+            if taken[0] < 8 {
+                *pass = Pass::Stack(Box::new(pass.clone()));
+            }
+            closed[0] = true;
+            on_stack(&mut stack, &pass.pieces());
+            continue;
+        }
+        if matches!(ty, Ty::Array(..)) && pieces.iter().all(|p| p.ty.is_float() == (kind == 1)) {
+            if pieces.len() <= free {
+                taken[kind] += pieces.len();
+                continue;
+            }
+            if !apple && pieces.len() > 1 && pieces[0].ty == Type::F32 {
+                *pass = Pass::Words { size: lay.size(ty)?, stack: true };
+            } else if taken[kind] < 8 {
+                *pass = Pass::Stack(Box::new(pass.clone()));
+            }
+            closed[kind] = true;
+            on_stack(&mut stack, &pass.pieces());
+            continue;
+        }
+        // Scalars, each where its kind has a place.
+        let mut forced = false;
+        let mut landed = vec![];
+        for p in &pieces {
+            let kind = p.ty.is_float() as usize;
+            if taken[kind] < 8 && !closed[kind] {
+                taken[kind] += 1;
+            } else {
+                forced |= taken[kind] < 8;
+                landed.push(*p);
+            }
+        }
+        if !landed.is_empty()
+            && apple
+            && let Pass::Widened { bits, to: Type::I32, .. } = *pass
+        {
+            *pass = Pass::Leaves(vec![Leaf { ty: container(bits), bits, offset: 0 }]);
+            landed = pass.pieces();
+        }
+        if forced {
+            *pass = Pass::Stack(Box::new(pass.clone()));
+        }
+        on_stack(&mut stack, &landed);
+    }
+    Ok(Settled { closed, stack })
+}
+
+/// What [`settle`] tells of the arguments of AArch64.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Settled {
+    /// Whether the registers left were closed, those of integers and those
+    /// of floats: the variable arguments do not come in them then.
+    pub closed: [bool; 2],
+    /// The bytes of the stack the arguments take.
+    pub stack: u64,
+}
+
+/// Starts the values that the convention aligns on 16 bytes at an even
+/// place, with a word before those that would start at an odd one. The
+/// places are the integer registers and then the words of the stack.
+///
+/// - RISC-V and LoongArch: a variable argument aligned on 16 bytes (an
+///   `i128`), which a `va_list` looks for at an address so aligned. A named
+///   one takes the next two places, whatever they are.
+/// - ELFv2: a structure aligned on 16 bytes, which clang passes as an array
+///   (`[2 x i128]`). An `i128` alone is not aligned.
+///
+/// `types` are the LLVM types of the arguments, of which `named` are not
+/// variable.
+pub fn align(lay: &Layout, types: &[&Ty], passes: &mut [Pass], named: usize) -> Result<(), Error> {
+    let abi = lay.abi;
+    if !matches!(abi, Abi::Lp64d | Abi::La64 | Abi::Elfv2) {
+        return Ok(());
+    }
+    let (_, float_regs) = arg_regs(abi);
+    let (mut places, mut floats) = (0, 0);
+    for (i, (ty, pass)) in types.iter().zip(passes.iter_mut()).enumerate() {
+        let wanted = matches!(pass, Pass::Leaves(_))
+            && match abi {
+                Abi::Elfv2 => matches!(lay.resolve(ty)?, Ty::Array(..)),
+                _ => i >= named,
+            }
+            && lay.align(ty)? == 16;
+        if wanted && places % 2 == 1 {
+            *pass = Pass::Padded(Box::new(pass.clone()));
+        }
+        for piece in pass.pieces() {
+            if abi != Abi::Elfv2 && piece.ty.is_float() && floats < float_regs {
+                floats += 1;
+            } else if !piece.joined {
+                places += 1;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The RYVEX parameters of a list of pieces, in the order that puts each
@@ -101,7 +459,8 @@ pub struct Placed {
     pub int_regs: Vec<usize>,
     pub float_regs: Vec<usize>,
     /// For a variadic function: the words of the stack after the fixed
-    /// parameters.
+    /// parameters; where each argument has a position, the words of the
+    /// positions after them, in registers first.
     pub va_words: Vec<usize>,
 }
 
@@ -109,9 +468,9 @@ pub struct Placed {
 /// words of the stack for the variadic arguments of a definition. With
 /// `sret`, the first piece is the address of the result, which takes no
 /// argument register (AArch64 passes it in x8): it stays first.
-pub fn place(arch: Arch, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
+pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
     if sret {
-        let mut p = place(arch, &pieces[1..], variadic, false);
+        let mut p = place(abi, &pieces[1..], variadic, false);
         p.types.insert(0, pieces[0].ty);
         p.order = std::iter::once(0).chain(p.order.iter().map(|i| i + 1)).collect();
         p.pads.iter_mut().for_each(|(i, _)| *i += 1);
@@ -120,6 +479,9 @@ pub fn place(arch: Arch, pieces: &[Piece], variadic: bool, sret: bool) -> Placed
         }
         return p;
     }
+    if abi == Abi::Elfv2 && !variadic && pieces.iter().any(|p| p.joined) {
+        return place_packed(pieces);
+    }
     if !variadic && pieces.iter().all(|p| !p.stack) {
         return Placed {
             types: pieces.iter().map(|p| p.ty).collect(),
@@ -127,7 +489,21 @@ pub fn place(arch: Arch, pieces: &[Piece], variadic: bool, sret: bool) -> Placed
             ..Placed::default()
         };
     }
-    let (ni_max, nf_max) = arg_regs(arch);
+    if let Some(registers) = abi.positions() {
+        // The named parameters, then a word for each position left in the
+        // registers and for the first ones of the stack.
+        let mut placed = Placed {
+            types: pieces.iter().map(|p| p.ty).collect(),
+            order: (0..pieces.len()).collect(),
+            ..Placed::default()
+        };
+        for _ in 0..registers.saturating_sub(pieces.len()) + VA_STACK_WORDS {
+            placed.va_words.push(placed.types.len());
+            placed.types.push(Type::I64);
+        }
+        return placed;
+    }
+    let (ni_max, nf_max) = arg_regs(abi);
     let (mut ni, mut nf) = (0, 0);
     let in_reg: Vec<bool> = pieces
         .iter()
@@ -137,7 +513,7 @@ pub fn place(arch: Arch, pieces: &[Piece], variadic: bool, sret: bool) -> Placed
             } else if p.ty.is_float() && nf < nf_max {
                 nf += 1;
                 true
-            } else if (!p.ty.is_float() || arch == Arch::Riscv64) && ni < ni_max {
+            } else if (!p.ty.is_float() || abi.floats_overflow_to_ints()) && ni < ni_max {
                 ni += 1;
                 true
             } else {
@@ -171,7 +547,7 @@ pub fn place(arch: Arch, pieces: &[Piece], variadic: bool, sret: bool) -> Placed
         for (i, t) in placed.types.iter().enumerate() {
             if t.is_float() && placed.float_regs.len() < nf_max {
                 placed.float_regs.push(i);
-            } else if (!t.is_float() || arch == Arch::Riscv64) && placed.int_regs.len() < ni_max {
+            } else if (!t.is_float() || abi.floats_overflow_to_ints()) && placed.int_regs.len() < ni_max {
                 placed.int_regs.push(i);
             }
         }
@@ -179,10 +555,91 @@ pub fn place(arch: Arch, pieces: &[Piece], variadic: bool, sret: bool) -> Placed
     placed
 }
 
-/// The results of a function returning `ty`: the first, then the others.
-pub fn results(lay: &Layout, ty: &Ty) -> Result<(Option<Type>, Vec<Type>), Error> {
+/// ELFv2 with structures of `float`s: an integer is in the register or the
+/// doubleword of the stack of its position, counted in the doublewords the
+/// values before it take, two `float`s of a structure taking one; a float
+/// is in the next float register wherever it is in the list. The backend
+/// gives each value of the list one position: the integers are put at
+/// theirs, the floats in the places left, in order.
+fn place_packed(pieces: &[Piece]) -> Placed {
+    let mut slots: Vec<Option<usize>> = vec![];
+    let mut position = 0;
+    for (i, p) in pieces.iter().enumerate() {
+        if p.joined {
+            continue;
+        }
+        if !p.ty.is_float() {
+            slots.resize(slots.len().max(position + 1), None);
+            slots[position] = Some(i);
+        }
+        position += 1;
+    }
+    for (i, _) in pieces.iter().enumerate().filter(|(_, p)| p.ty.is_float()) {
+        match slots.iter().position(|s| s.is_none()) {
+            Some(free) => slots[free] = Some(i),
+            None => slots.push(Some(i)),
+        }
+    }
+    let mut placed = Placed { order: vec![0; pieces.len()], ..Placed::default() };
+    for (at, i) in slots.into_iter().enumerate() {
+        let i = i.expect("as many floats as places left");
+        placed.order[i] = at;
+        placed.types.push(pieces[i].ty);
+    }
+    placed
+}
+
+/// How the result of a function is brought to the form its convention
+/// gives it, when that is not the form of its type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RetForm {
+    /// A narrow integer extended to `to`, as `signext` or `zeroext` says.
+    Widened { signed: bool, bits: u32, to: Type },
+    /// The integers narrower than a doubleword among the results (`inreg`,
+    /// big-endian MIPS) are in the upper bits of theirs.
+    Upper,
+}
+
+/// The form of a result of type `ty` with the attributes `attrs`.
+pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetForm>, Error> {
+    let abi = lay.abi;
+    // RISC-V wants a signed result extended; the backend leaves the zeros
+    // an unsigned one needs.
+    let kept = abi.narrow_results() && !(abi == Abi::Lp64d && attrs.signext);
+    if kept || *ty == Ty::Void {
+        return Ok(None);
+    }
+    if attrs.inreg && abi == Abi::N64 && lay.order == ByteOrder::Big {
+        let narrow = lay.leaves(ty)?.iter().any(|l| l.ty.is_int() && l.ty != Type::Ptr && l.bits < 64);
+        return Ok(narrow.then_some(RetForm::Upper));
+    }
+    if let Ty::Int(b) = lay.resolve(ty)?
+        && let Some(to) = widened(abi, *b, attrs)
+    {
+        return Ok(Some(RetForm::Widened { signed: attrs.signext, bits: *b, to }));
+    }
+    Ok(None)
+}
+
+/// The results of a function returning `ty`, in the form `form`: the first,
+/// then the others, in the order of [`Layout::wire`].
+pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<Type>, Vec<Type>), Error> {
     if *ty == Ty::Void {
         return Ok((None, vec![]));
+    }
+    if let Some(RetForm::Widened { to, .. }) = form {
+        return Ok((Some(to), vec![]));
+    }
+    // The Microsoft convention returns an `i128` and a vector of 16 bytes
+    // whole in xmm0, which no result of RYVEX is.
+    if lay.abi == Abi::Win64 {
+        let resolved = lay.resolve(ty)?;
+        if matches!(resolved, Ty::Int(65..=128)) || (matches!(resolved, Ty::Vector(..)) && lay.size(resolved)? == 16) {
+            return Err(Error::new(
+                0,
+                format!("a result of type {} (returned in xmm0 on Windows) is not supported", show(resolved)),
+            ));
+        }
     }
     let leaves = lay.leaves(ty)?;
     let ints = leaves.iter().filter(|l| !l.ty.is_float()).count();
@@ -191,7 +648,9 @@ pub fn results(lay: &Layout, ty: &Ty) -> Result<(Option<Type>, Vec<Type>), Error
     if ints > max || floats > max {
         return Err(Error::new(0, "a result of more scalars than result registers".to_string()));
     }
-    let mut types = leaves.iter().map(|l| l.ty);
+    let upper = form == Some(RetForm::Upper);
+    let ty_of = |l: &Leaf| if upper && l.ty.is_int() && l.ty != Type::Ptr { Type::I64 } else { l.ty };
+    let mut types = lay.wire(&leaves).into_iter().map(|i| ty_of(&leaves[i]));
     let first = types.next();
     Ok((first, types.collect()))
 }

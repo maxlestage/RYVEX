@@ -1,0 +1,493 @@
+//! LLVM IR for Windows on x86-64, run under wine. The C programs are those
+//! of the tests of ryvex-c; clang compiles them to LLVM IR for
+//! `x86_64-pc-windows-msvc` with the headers RYVEX has for Windows, the IR
+//! is imported, and RYVEX links the executable, the C library imported from
+//! `msvcrt.dll`, as `ryvex ir build` does:
+//!
+//! - whole programs, without optimization and with the optimizers of clang
+//!   and of RYVEX, print and return what the same programs compiled by
+//!   ryvex-c do;
+//! - the programs of the C library (`tests/libc`, one for each header)
+//!   print what C says they must: the text beside each;
+//! - the calling convention between the importer and clang: the two sides
+//!   of `abi/abi.c`, one imported from the IR and the other compiled by
+//!   clang to an object, in the four combinations, linked by `lld-link`.
+//!   Whatever compiles a side, the program prints the same;
+//! - the triples of MinGW, whose `long double` has 80 bits: refused as soon
+//!   as a program computes with one;
+//! - what is refused, and how it is said (these need no tool).
+//!
+//! No test runs on Windows itself. The tests that run programs are skipped,
+//! with a message, without clang, `lld-link`, `llvm-dlltool` or wine.
+//!
+//! `RYVEX_LLVM_ONLY=name` runs only the programs whose file name contains
+//! `name`.
+
+use ryvex_codegen::{Arch, Backend, Os, Target, msvcrt};
+use ryvex_ir::{Module, verify};
+use ryvex_x64::{X64, win64};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+const MSVC: &str = "x86_64-pc-windows-msvc";
+
+/// The levels of clang, and whether the optimizer of RYVEX runs after it.
+const LEVELS: [(&str, bool); 2] = [("-O0", false), ("-O2", true)];
+
+/// The programs of `tests/c` of ryvex-c that are not run for Windows.
+const NOT_FOR_WINDOWS: [(&str, &str); 3] = [
+    ("externs.c", "uses the variables of POSIX (optind, environ)"),
+    ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
+    ("int_arith.c", "shifts a long by more than its 32 bits: any result is right"),
+];
+
+/// What the importer refuses of these programs: the file, the level, and
+/// what it says. Without optimization clang multiplies two `long long`
+/// with a check of overflow in 65 bits.
+const REFUSED: [(&str, &str, &str); 1] = [("builtins.c", "-O0", "i65")];
+
+/// The entry of the programs `lld-link` links, as the one RYVEX gives its
+/// own. `_fltused` is what the objects of the Microsoft convention name
+/// when they use floats.
+const START: &str = "
+int __getmainargs(int *, char ***, char ***, int, int *);
+unsigned _set_output_format(unsigned);
+void exit(int);
+int main(int, char **, char **);
+int _fltused = 0x9875;
+void start(void) {
+    int argc, mode = 0;
+    char **argv, **env;
+    _set_output_format(1);
+    __getmainargs(&argc, &argv, &env, 0, &mode);
+    exit(main(argc, argv, env));
+}
+";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!("ryvex-llvm-windows-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.path(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether a tool is installed (`llvm-dlltool` knows no `--version`, and
+/// fails on it).
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("--version").output().is_ok()
+}
+
+/// Wine, where it is installed: in the path, or where Debian puts it.
+fn wine() -> Option<PathBuf> {
+    ["wine64", "wine", "/usr/lib/wine/wine64"].into_iter().find(|w| have(w)).map(PathBuf::from)
+}
+
+/// Wine, if the tools named are there too; says which one is missing.
+fn tools(test: &str, needed: &[&str]) -> Option<PathBuf> {
+    if let Some(missing) = needed.iter().find(|t| !have(t)) {
+        eprintln!("{test}: no {missing}: skipped");
+        return None;
+    }
+    let wine = wine();
+    if wine.is_none() {
+        eprintln!("{test}: no wine: skipped");
+    }
+    wine
+}
+
+/// Runs a command that must succeed.
+fn run(cmd: &mut Command) {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// What a program printed, on its output and for errors, and its status.
+type Outcome = (String, String, Option<i32>);
+
+/// Runs a Windows program in its directory, with two arguments. One at a
+/// time: the first run sets wine up.
+fn run_wine(wine: &Path, exe: &Path) -> Outcome {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // What the program prints goes to files: the server wine starts on its
+    // first run inherits a pipe, and holds it open for seconds after the
+    // program has ended.
+    let (stdout, stderr) = (exe.with_extension("stdout"), exe.with_extension("stderr"));
+    let file = |path: &Path| std::fs::File::create(path).unwrap();
+    // Wine 9 stops at once when TMPDIR is set.
+    let status = Command::new(wine)
+        .arg(exe)
+        .args(["one", "two words"])
+        .current_dir(exe.parent().unwrap())
+        .stdin(std::process::Stdio::null())
+        .stdout(file(&stdout))
+        .stderr(file(&stderr))
+        .env("WINEDEBUG", "-all")
+        .env_remove("TMPDIR")
+        .status()
+        .unwrap();
+    // The C library ends its lines with a carriage return, `WriteFile` does
+    // not; and what wine says of its own set-up is not the program's.
+    let text = |path: &Path| -> String {
+        let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).replace('\r', "");
+        text.lines().filter(|l| !l.starts_with("wine: ")).map(|l| format!("{l}\n")).collect()
+    };
+    (text(&stdout), text(&stderr), status.code())
+}
+
+/// The tests of ryvex-c, whose C programs these tests compile too.
+fn c_tests() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests")
+}
+
+/// A module of LLVM IR imported for Windows; optimized by RYVEX with
+/// `optimize`.
+fn imported(text: &str, optimize: bool) -> Result<Module, String> {
+    let target = Target::new(Arch::X86_64, Os::Windows);
+    let mut module = ryvex_llvm::import_for(text, target).map_err(|e| e.to_string())?.module;
+    verify::module(&module).map_err(|e| format!("verify: {e}"))?;
+    if optimize {
+        ryvex_opt::optimize(&mut module, ryvex_opt::Level::O2);
+        verify::module(&module).map_err(|e| format!("verify after the optimizer: {e}"))?;
+    }
+    Ok(module)
+}
+
+/// A directory where clang finds the headers RYVEX has for Windows, and no
+/// other.
+struct Clang {
+    dir: TempDir,
+}
+
+impl Clang {
+    fn new(name: &str) -> Clang {
+        let dir = TempDir::new(name);
+        std::fs::create_dir(dir.path("include")).unwrap();
+        for (name, text) in ryvex_c::builtin_headers(Os::Windows) {
+            dir.write(&format!("include/{name}"), text);
+        }
+        Clang { dir }
+    }
+
+    /// Runs clang for a Windows triple on a C file. A large frame is not
+    /// probed by a function of a library the program does not have; and the
+    /// names of POSIX the programs without a C library use are those of
+    /// `msvcrt.dll`.
+    fn clang(&self, triple: &str, source: &Path, out: &str, flags: &[&str], defines: &[&str]) -> PathBuf {
+        let out = self.dir.path(out);
+        run(Command::new("clang")
+            .arg(format!("--target={triple}"))
+            .args(["-ffreestanding", "-fno-builtin", "-mno-stack-arg-probe", "-w", "-Dwrite=_write"])
+            .args(flags)
+            .args(["-nostdinc", "-I"])
+            .arg(self.dir.path("include"))
+            .args(defines.iter().map(|d| format!("-D{d}")))
+            .arg(source)
+            .arg("-o")
+            .arg(&out));
+        out
+    }
+
+    /// The LLVM IR clang writes for a C file.
+    fn ir(&self, triple: &str, source: &Path, level: &str, defines: &[&str]) -> String {
+        let ll = self.clang(triple, source, "program.ll", &[level, "-S", "-emit-llvm"], defines);
+        std::fs::read_to_string(ll).unwrap()
+    }
+
+    /// What is needed to link the objects of clang: the entry, and an
+    /// import library for `msvcrt.dll` made from the tables of RYVEX.
+    fn for_linking(&self) {
+        let mut def = format!("LIBRARY {}\nEXPORTS\n", msvcrt::DLL);
+        for f in msvcrt::functions() {
+            def += &format!("{f}\n");
+        }
+        for v in msvcrt::variables() {
+            def += &format!("{v} DATA\n");
+        }
+        let def = self.dir.write("msvcrt.def", def);
+        run(Command::new("llvm-dlltool")
+            .args(["-m", "i386:x86-64", "-d"])
+            .arg(def)
+            .arg("-l")
+            .arg(self.dir.path("msvcrt.lib")));
+        let start = self.dir.write("start.c", START);
+        self.clang(MSVC, &start, "start.obj", &["-O1", "-c"], &[]);
+    }
+
+    /// Links objects into a program, with the entry and the C library.
+    fn link(&self, objects: &[PathBuf], out: &str) -> PathBuf {
+        let out = self.dir.path(out);
+        let mut cmd = Command::new("lld-link");
+        cmd.args(["/nologo", "/subsystem:console", "/entry:start", "/nodefaultlib"]);
+        cmd.arg(format!("/out:{}", out.display())).args(objects);
+        cmd.args(["start.obj", "msvcrt.lib"].map(|f| self.dir.path(f)));
+        run(&mut cmd);
+        out
+    }
+}
+
+/// The C files of directories of the tests of ryvex-c, sorted.
+fn sources(dirs: &[&str]) -> Vec<PathBuf> {
+    let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
+    let mut all = vec![];
+    for dir in dirs {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(c_tests().join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "c"))
+            .filter(|p| !NOT_FOR_WINDOWS.iter().any(|(name, _)| p.ends_with(name)))
+            .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&only))
+            .collect();
+        found.sort();
+        all.extend(found);
+    }
+    all
+}
+
+fn all_of_them() -> bool {
+    std::env::var("RYVEX_LLVM_ONLY").is_err()
+}
+
+/// Whole programs: imported from the IR of clang and linked by RYVEX, they
+/// print and return what the programs ryvex-c compiles do.
+#[test]
+fn programs_run_like_those_of_ryvex_c() {
+    let Some(wine) = tools("programs", &["clang"]) else { return };
+    let clang = Clang::new("programs");
+    let (mut failures, mut refused, mut runs) = (vec![], 0, 0);
+    for path in sources(&["c", "windows/c"]) {
+        let file = path.file_name().unwrap().to_string_lossy().into_owned();
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let options = ryvex_c::Options::for_target(Target::new(Arch::X86_64, Os::Windows), ryvex_c::Level::O0);
+        let module = ryvex_c::compile(&path, &options).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let exe = win64::compile_c_executable(&module, &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let want = run_wine(&wine, &clang.dir.write(&format!("{name}.ref.exe"), exe));
+        assert!(!want.0.is_empty(), "{name}: the program of reference prints nothing: {want:?}");
+        for (level, optimize) in LEVELS {
+            let module = match imported(&clang.ir(MSVC, &path, level, &[]), optimize) {
+                Ok(m) => m,
+                Err(e) => {
+                    match REFUSED.iter().find(|(f, l, _)| *f == file && *l == level) {
+                        Some((_, _, what)) if e.contains(what) => refused += 1,
+                        _ => failures.push(format!("{name} at {level}: {e}")),
+                    }
+                    continue;
+                }
+            };
+            let exe = win64::compile_c_executable(&module, &[]).unwrap_or_else(|e| panic!("{name} at {level}: {e}"));
+            let got = run_wine(&wine, &clang.dir.write(&format!("{name}{level}.exe"), exe));
+            runs += 1;
+            if got != want {
+                failures.push(format!("{name} at {level}: got {got:?}\nwant {want:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} of {runs} runs differ:\n{}", failures.len(), failures.join("\n"));
+    if all_of_them() {
+        assert!(runs >= 38 && refused == REFUSED.len(), "{runs} runs, {refused} refused");
+    }
+}
+
+/// The C library of Windows through the headers of RYVEX: each program,
+/// compiled by clang and imported, prints what C says, with nothing
+/// imported but `msvcrt.dll`.
+#[test]
+fn programs_of_the_c_library_print_what_c_says() {
+    let Some(wine) = tools("the C library", &["clang"]) else { return };
+    let clang = Clang::new("libc");
+    let (mut failures, mut runs) = (vec![], 0);
+    for path in sources(&["libc"]) {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let want = std::fs::read_to_string(path.with_extension("out")).unwrap();
+        for (level, optimize) in LEVELS {
+            let module = imported(&clang.ir(MSVC, &path, level, &[]), optimize)
+                .unwrap_or_else(|e| panic!("{name} at {level}: {e}"));
+            let exe = win64::compile_c_executable(&module, &[]).unwrap_or_else(|e| panic!("{name} at {level}: {e}"));
+            let (printed, errors, status) = run_wine(&wine, &clang.dir.write(&format!("{name}{level}.exe"), exe));
+            runs += 1;
+            if printed != want || status != Some(0) {
+                failures.push(format!("{name} at {level}: status {status:?}, {errors}\ngot\n{printed}\nwant\n{want}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} of {runs} runs differ:\n{}", failures.len(), failures.join("\n"));
+    if all_of_them() {
+        assert!(runs >= 34, "{runs} runs");
+    }
+}
+
+/// The convention of Windows between the importer and clang, in both
+/// directions: structures of every size and kind as arguments and results
+/// (in a register when they have 1, 2, 4 or 8 bytes, through an address
+/// otherwise), scalars of every type in registers and on the stack,
+/// variable arguments, lists of arguments, calls through addresses.
+#[test]
+fn the_importer_and_clang_call_each_other_with_the_convention_of_windows() {
+    let Some(wine) = tools("calls between the importer and clang", &["clang", "lld-link", "llvm-dlltool"]) else {
+        return;
+    };
+    let clang = Clang::new("abi");
+    clang.for_linking();
+    let abi = c_tests().join("abi/abi.c");
+    let sides = [&["SIDE_A"][..], &[]];
+    let object = ["-O1", "-c"];
+    let by_clang = [
+        clang.clang(MSVC, &abi, "a.clang.obj", &object, sides[0]),
+        clang.clang(MSVC, &abi, "b.clang.obj", &object, sides[1]),
+    ];
+    let around = clang.clang(MSVC, &c_tests().join("abi/windows_support.c"), "support.obj", &object, &[]);
+    // Both sides by clang: what the others must print.
+    let want = run_wine(&wine, &clang.link(&[by_clang[0].clone(), by_clang[1].clone(), around.clone()], "cc.exe"));
+    let lines = want.0.lines().count();
+    assert!(lines > 600, "{lines} lines: {want:?}");
+    assert_eq!(want.2, Some((lines % 100 + 1) as i32));
+    for (level, optimize) in LEVELS {
+        let by_ryvex = [0, 1].map(|i| {
+            let module = imported(&clang.ir(MSVC, &abi, level, sides[i]), optimize)
+                .unwrap_or_else(|e| panic!("side {i} at {level}: {e}"));
+            let object = X64.compile_for(&module, Os::Windows).unwrap();
+            clang.dir.write(&format!("{i}{level}.obj"), ryvex_codegen::write_object(&object).unwrap())
+        });
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
+            let name = format!("{}{}{level}.exe", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let got = run_wine(&wine, &clang.link(&[pick(a, 0), pick(b, 1), around.clone()], &name));
+            let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
+            assert_eq!(got, want, "{name}: side A by {}, side B by {}", who(a), who(b));
+        }
+    }
+}
+
+/// The triples of MinGW name the same convention: programs compiled for
+/// them run the same. Their `long double` has 80 bits, which RYVEX has no
+/// floats for: a program that computes with one is refused, and told why.
+#[test]
+fn the_triples_of_mingw_are_read() {
+    let Some(wine) = tools("the triples of MinGW", &["clang"]) else { return };
+    let clang = Clang::new("mingw");
+    let mut runs = 0;
+    for triple in ["x86_64-w64-windows-gnu", "x86_64-pc-windows-gnu", "x86_64-w64-mingw32"] {
+        assert_eq!(ryvex_llvm::triple_target(triple), Some(Target::new(Arch::X86_64, Os::Windows)));
+        for name in ["stdio_h", "stdlib_h", "math_h", "string_h"] {
+            let path = c_tests().join(format!("libc/{name}.c"));
+            let want = std::fs::read_to_string(path.with_extension("out")).unwrap();
+            let module = imported(&clang.ir(triple, &path, "-O2", &[]), true)
+                .unwrap_or_else(|e| panic!("{name} for {triple}: {e}"));
+            let exe = win64::compile_c_executable(&module, &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (printed, errors, status) = run_wine(&wine, &clang.dir.write(&format!("{name}-{triple}.exe"), exe));
+            assert!(printed == want && status == Some(0), "{name} for {triple}: {status:?}, {errors}\n{printed}");
+            runs += 1;
+        }
+        let long_double = clang.ir(triple, &c_tests().join("libc/long_double.c"), "-O0", &[]);
+        let refusal = imported(&long_double, false).expect_err("long double of 80 bits");
+        assert!(refusal.contains("x86_fp80 (the `long double` of C for this target) is not supported"), "{refusal}");
+    }
+    assert_eq!(runs, 12);
+}
+
+/// What a module for Windows is refused for, and the systems its triple
+/// names.
+#[test]
+fn what_is_refused_says_why() {
+    let windows = Some(Target::new(Arch::X86_64, Os::Windows));
+    assert_eq!(ryvex_llvm::triple_target(MSVC), windows);
+    assert_eq!(ryvex_llvm::triple_target("x86_64-unknown-windows-msvc19.40.0"), windows);
+    assert_eq!(ryvex_llvm::triple_target("x86_64-unknown-linux-gnu"), Some(Target::new(Arch::X86_64, Os::Linux)));
+    // Cygwin has a `long` of 64 bits and a C library of its own.
+    assert_eq!(ryvex_llvm::triple_target("x86_64-pc-cygwin"), None);
+    let cygwin = "target triple = \"x86_64-pc-cygwin\"\n";
+    let e = ryvex_llvm::import_for(cygwin, Target::new(Arch::X86_64, Os::Windows)).map(|_| ()).expect_err("cygwin");
+    assert!(e.to_string().contains("LLVM IR is imported for Linux, Windows and macOS, not for cygwin"), "{e}");
+    // The exceptions of the Microsoft C++ library.
+    let funclets = "
+target triple = \"x86_64-pc-windows-msvc\"
+declare i32 @__CxxFrameHandler3(...)
+declare void @may_throw()
+define i32 @main() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw() to label %done unwind label %dispatch
+dispatch:
+  %cs = catchswitch within none [label %handler] unwind to caller
+handler:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %done
+done:
+  ret i32 0
+}
+";
+    let e = imported(funclets, false).expect_err("funclets");
+    assert!(e.contains("`catchswitch` is not supported (the exceptions of Windows (funclets)"), "{e}");
+    // The `long double` of MinGW.
+    let wide = "
+target triple = \"x86_64-w64-windows-gnu\"
+define x86_fp80 @twice(x86_fp80 %x) {
+  %r = fadd x86_fp80 %x, %x
+  ret x86_fp80 %r
+}
+";
+    let e = imported(wide, false).expect_err("x86_fp80");
+    assert!(e.contains("x86_fp80 (the `long double` of C for this target) is not supported"), "{e}");
+    // An `i128` comes back in xmm0, and its division is a function of a
+    // compiler's library, which msvcrt.dll does not have.
+    let wide = "
+target triple = \"x86_64-pc-windows-msvc\"
+define <2 x i64> @twice(ptr %x) {
+  %v = load <2 x i64>, ptr %x
+  %r = add <2 x i64> %v, %v
+  ret <2 x i64> %r
+}
+";
+    let e = imported(wide, false).expect_err("a result in xmm0");
+    assert!(e.contains("a result of type <2 x i64> (returned in xmm0 on Windows) is not supported"), "{e}");
+    let division = "
+target triple = \"x86_64-pc-windows-msvc\"
+define i64 @third(ptr %x) {
+  %v = load i128, ptr %x
+  %q = sdiv i128 %v, 3
+  %r = trunc i128 %q to i64
+  ret i64 %r
+}
+";
+    let e = imported(division, false).expect_err("__divti3");
+    assert!(e.contains("calls @__divti3 of a compiler's library, which a Windows program does not have"), "{e}");
+    // A module is imported for the system it was compiled for.
+    let small = "
+target triple = \"x86_64-pc-windows-msvc\"
+define i32 @main() {
+  ret i32 0
+}
+";
+    assert!(imported(small, true).is_ok());
+    let e = ryvex_llvm::import_for(small, Target::new(Arch::X86_64, Os::Linux)).map(|_| ()).expect_err("for Linux");
+    assert!(e.to_string().contains("its calling conventions are not those of x86_64-linux"), "{e}");
+    let arm = small.replace("x86_64", "aarch64");
+    let e = ryvex_llvm::import_for(&arm, Target::new(Arch::Aarch64, Os::Windows)).map(|_| ()).expect_err("arm64");
+    assert!(e.to_string().contains("importing LLVM IR for aarch64-windows is not supported"), "{e}");
+}

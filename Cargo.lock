@@ -122,10 +122,15 @@ name = "ryvex-llvm"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-c",
  "ryvex-codegen",
  "ryvex-ir",
+ "ryvex-la64",
+ "ryvex-mips64",
  "ryvex-opt",
+ "ryvex-ppc64",
  "ryvex-rv64",
+ "ryvex-s390x",
  "ryvex-x64",
 ]
 

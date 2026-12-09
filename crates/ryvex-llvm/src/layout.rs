@@ -1,11 +1,12 @@
-//! Sizes, alignments and offsets of LLVM types, as the data layouts of
-//! x86-64, AArch64 and RISC-V 64 give them (LP64, little-endian), and the
-//! scalar elements (leaves) RYVEX keeps of each type.
+//! Sizes, alignments and offsets of LLVM types, as the data layouts of the
+//! 64-bit targets give them (pointers of 64 bits, either byte order), and
+//! the scalar elements (leaves) RYVEX keeps of each type.
 
 use crate::Error;
+use crate::abi::Abi;
 use crate::llvm::Ty;
-use ryvex_codegen::Arch;
-use ryvex_ir::Type;
+use ryvex_codegen::{Arch, Target};
+use ryvex_ir::{ByteOrder, Type};
 use std::collections::HashMap;
 
 /// The most leaves an aggregate kept in registers may have.
@@ -24,8 +25,14 @@ pub struct Leaf {
 pub struct Layout<'m> {
     pub types: &'m HashMap<String, Ty>,
     pub arch: Arch,
+    /// The calling convention the front-end lowered the module for.
+    pub abi: Abi,
+    /// The order of the bytes of a value in memory.
+    pub order: ByteOrder,
     /// The alignment of `i128`: 16 since LLVM 18 (`i128:128`), 8 before.
     i128_align: u64,
+    /// The most a vector is aligned to (`v128:64` on s390x: 8 bytes).
+    vector_align: u64,
 }
 
 /// The RYVEX integer that holds an integer of `bits` bits.
@@ -39,12 +46,26 @@ pub fn container(bits: u32) -> Type {
 }
 
 impl<'m> Layout<'m> {
-    pub fn new(types: &'m HashMap<String, Ty>, arch: Arch, datalayout: Option<&str>) -> Result<Layout<'m>, Error> {
+    pub fn new(types: &'m HashMap<String, Ty>, target: Target, datalayout: Option<&str>) -> Result<Layout<'m>, Error> {
+        let arch = target.arch;
+        let Some(abi) = Abi::of(target) else {
+            return Err(Error::new(0, format!("importing LLVM IR for {} is not supported", target.name())));
+        };
+        let order = arch.byte_order();
         let mut i128_align = 16;
+        let mut vector_align = u64::MAX;
         if let Some(dl) = datalayout {
             for spec in dl.split('-') {
-                if spec == "E" {
-                    return Err(Error::new(0, "big-endian data layouts are not supported"));
+                if (spec == "E") != (order == ByteOrder::Big) && (spec == "E" || spec == "e") {
+                    let (theirs, ours) = if spec == "E" { ("big", "little") } else { ("little", "big") };
+                    return Err(Error::new(
+                        0,
+                        format!("the module has a {theirs}-endian data layout: {} is {ours}-endian", arch.name()),
+                    ));
+                }
+                if let Some(rest) = spec.strip_prefix("v128:") {
+                    vector_align =
+                        rest.split(':').next().and_then(|a| a.parse::<u64>().ok()).map_or(u64::MAX, |a| a / 8);
                 }
                 if let Some(rest) = spec.strip_prefix("p:") {
                     let size = rest.split(':').next().unwrap_or("64");
@@ -60,7 +81,7 @@ impl<'m> Layout<'m> {
                 i128_align = 8;
             }
         }
-        Ok(Layout { types, arch, i128_align })
+        Ok(Layout { types, arch, abi, order, i128_align, vector_align })
     }
 
     /// The type itself, or the body of a named structure.
@@ -91,7 +112,7 @@ impl<'m> Layout<'m> {
             Ty::Double | Ty::Ptr => 8,
             Ty::X86Fp80 | Ty::Fp128 | Ty::PpcFp128 => 16,
             Ty::Array(_, e) => self.align(e)?,
-            Ty::Vector(n, e) => (n * self.size(e)?).next_power_of_two().max(1),
+            Ty::Vector(n, e) => (n * self.size(e)?).next_power_of_two().clamp(1, self.vector_align.max(1)),
             Ty::Struct(fields, packed) => {
                 if *packed {
                     1
@@ -161,23 +182,42 @@ impl<'m> Layout<'m> {
         Ok(out)
     }
 
+    /// The order in which the leaves of a value cross a call: that of their
+    /// addresses, which on a big-endian target puts the high word of an
+    /// `i128` before the low one. For each place, the index of its leaf.
+    pub fn wire(&self, leaves: &[Leaf]) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..leaves.len()).collect();
+        if self.order == ByteOrder::Big {
+            order.sort_by_key(|&i| leaves[i].offset);
+        }
+        order
+    }
+
     fn add_leaves(&self, ty: &Ty, base: u64, out: &mut Vec<Leaf>) -> Result<(), Error> {
         if out.len() > MAX_LEAVES {
             return Err(Error::new(0, format!("a value with more than {MAX_LEAVES} scalars")));
         }
         match self.resolve(ty)? {
             Ty::Int(b @ 1..=64) => out.push(Leaf { ty: container(*b), bits: *b, offset: base }),
+            // The low word, then the high one, wherever each lies.
             Ty::Int(128) => {
-                out.push(Leaf { ty: Type::I64, bits: 64, offset: base });
-                out.push(Leaf { ty: Type::I64, bits: 64, offset: base + 8 });
+                let (low, high) = if self.order == ByteOrder::Big { (8, 0) } else { (0, 8) };
+                out.push(Leaf { ty: Type::I64, bits: 64, offset: base + low });
+                out.push(Leaf { ty: Type::I64, bits: 64, offset: base + high });
             }
             // A wider integer: words of 64 bits, the lowest first, the last
             // one as wide as what is left. It is only read, written,
             // widened and cut.
             Ty::Int(b) if *b > 64 => {
+                let bytes = (*b as u64).div_ceil(8);
                 for i in 0..b.div_ceil(64) {
                     let bits = (*b - 64 * i).min(64);
-                    out.push(Leaf { ty: container(bits), bits, offset: base + 8 * i as u64 });
+                    let low = 8 * i as u64;
+                    let offset = match self.order {
+                        ByteOrder::Little => low,
+                        ByteOrder::Big => bytes - low - (bits as u64).div_ceil(8),
+                    };
+                    out.push(Leaf { ty: container(bits), bits, offset: base + offset });
                 }
             }
             Ty::Float => out.push(Leaf { ty: Type::F32, bits: 0, offset: base }),
@@ -198,10 +238,21 @@ impl<'m> Layout<'m> {
                     self.add_leaves(e, base + i * size, out)?;
                 }
             }
-            t => return Err(Error::new(0, format!("values of type {} are not supported", show(t)))),
+            t => {
+                let why = wide_float(t).unwrap_or_else(|| format!("values of type {} are not supported", show(t)));
+                return Err(Error::new(0, why));
+            }
         }
         Ok(())
     }
+}
+
+/// Why a float wider than 64 bits is refused: the `long double` of C for
+/// most targets, which RYVEX has no arithmetic for.
+pub fn wide_float(ty: &Ty) -> Option<String> {
+    matches!(ty, Ty::X86Fp80 | Ty::Fp128 | Ty::PpcFp128).then(|| {
+        format!("{} (the `long double` of C for this target) is not supported: floats have 32 or 64 bits", show(ty))
+    })
 }
 
 /// A type as LLVM writes it.

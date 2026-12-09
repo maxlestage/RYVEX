@@ -5,7 +5,8 @@
 //! missing.
 //!
 //! `RYVEX_LLVM_ONLY=name` runs only the programs whose file name contains
-//! `name`.
+//! `name`. `RYVEX_LLVM_KEEP=1` keeps the directories of the tests, with
+//! their objects and programs.
 
 use ryvex_codegen::{Arch, Backend};
 use ryvex_ir::{Inst, Module, interp, verify};
@@ -29,7 +30,9 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if std::env::var("RYVEX_LLVM_KEEP").is_err() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -105,7 +108,7 @@ fn import(text: &str, arch: ryvex_llvm::Arch) -> Result<(Module, Module), String
     let m = ryvex_llvm::import(text, arch).map_err(|e| format!("import: {e}"))?;
     verify::module(&m).map_err(|e| format!("verify: {e}"))?;
     let mut opt = m.clone();
-    ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
+    ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, arch.byte_order());
     verify::module(&opt).map_err(|e| format!("verify after the optimizer: {e}"))?;
     Ok((m, opt))
 }
@@ -317,9 +320,420 @@ fn aarch64_structures_returned_through_x8() {
     }
 }
 
+/// A Linux target this machine has no C library for: the target and the
+/// flags of clang, and the emulator its programs run under. They are static
+/// executables linked by `ld.lld`: the code of RYVEX with objects of clang.
+struct Bare {
+    arch: Arch,
+    clang: &'static [&'static str],
+    qemu: &'static str,
+}
+
+const LOONGARCH64: Bare =
+    Bare { arch: Arch::Loongarch64, clang: &["--target=loongarch64-unknown-linux-gnu"], qemu: "qemu-loongarch64" };
+const PPC64LE: Bare =
+    Bare { arch: Arch::Ppc64le, clang: &["--target=powerpc64le-unknown-linux-gnu"], qemu: "qemu-ppc64le" };
+const MIPS64EL: Bare =
+    Bare { arch: Arch::Mips64el, clang: &["--target=mips64el-unknown-linux-gnuabi64"], qemu: "qemu-mips64el" };
+const MIPS64: Bare =
+    Bare { arch: Arch::Mips64, clang: &["--target=mips64-unknown-linux-gnuabi64"], qemu: "qemu-mips64" };
+const S390X: Bare = Bare { arch: Arch::S390x, clang: &["--target=s390x-unknown-linux-gnu"], qemu: "qemu-s390x" };
+// The base ISAs RYVEX generates code for, as in `check_cross`.
+const AARCH64: Bare =
+    Bare { arch: Arch::Aarch64, clang: &["--target=aarch64-linux-gnu", "-march=armv8-a"], qemu: "qemu-aarch64" };
+const RISCV64: Bare =
+    Bare { arch: Arch::Riscv64, clang: &["--target=riscv64-linux-gnu", "-march=rv64gc"], qemu: "qemu-riscv64" };
+
+/// What every C file of these tests is compiled with: no C library, no
+/// function of one called in place of a loop, and a `long double` of 64
+/// bits (the one of these targets has 128, which RYVEX refuses and which
+/// clang computes with a library the tests do not have).
+const BARE_FLAGS: [&str; 6] =
+    ["-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-w", "-Xclang", "-mlong-double-64"];
+
+impl Bare {
+    fn backend(&self) -> &'static dyn Backend {
+        match self.arch {
+            Arch::Loongarch64 => &ryvex_la64::La64,
+            Arch::Ppc64le => &ryvex_ppc64::Ppc64,
+            Arch::Mips64el => &ryvex_mips64::Mips64el,
+            Arch::Mips64 => &ryvex_mips64::Mips64,
+            Arch::S390x => &ryvex_s390x::S390x,
+            Arch::Aarch64 => &ryvex_a64::A64,
+            Arch::Riscv64 => &ryvex_rv64::Rv64,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The entry of a program, which calls `main` and leaves with what it
+    /// returns.
+    fn start(&self) -> ryvex_codegen::CompiledFunction {
+        match self.arch {
+            Arch::Loongarch64 => ryvex_la64::start(true),
+            Arch::Ppc64le => ryvex_ppc64::start(true),
+            Arch::Mips64el | Arch::Mips64 => ryvex_mips64::start_in(self.arch.byte_order(), true),
+            Arch::S390x => ryvex_s390x::start(true),
+            Arch::Aarch64 => ryvex_a64::start(true),
+            Arch::Riscv64 => ryvex_rv64::start(true),
+            _ => unreachable!(),
+        }
+    }
+
+    /// The clang that writes the objects of reference, if it, the linker
+    /// and the emulator are there; says which one is not. A clang built
+    /// without the code generator of a target still writes LLVM IR for it:
+    /// the objects are then those of another clang of this machine.
+    fn tools(&self, test: &str, dir: &TempDir) -> Option<&'static str> {
+        let missing = [C.compiler, "ld.lld", self.qemu].into_iter().find(|t| !works(t, &["--version"]));
+        if let Some(tool) = missing {
+            eprintln!("{test} for {}: no {tool}: skipped", self.arch.name());
+            return None;
+        }
+        let empty = dir.path("empty.c");
+        std::fs::write(&empty, "").unwrap();
+        let generates = |cc: &&str| {
+            works(cc, &[self.clang[0], "-c", empty.to_str().unwrap(), "-o", dir.path("empty.o").to_str().unwrap()])
+        };
+        let cc = [C.compiler, "clang-21", "clang-20", "clang-19", "clang-18"].into_iter().find(generates);
+        if cc.is_none() {
+            eprintln!("{test} for {}: no clang that generates code for it: skipped", self.arch.name());
+        }
+        cc
+    }
+
+    fn clang(&self, cc: &str, src: &Path, level: &str, more: &[&str], out: &Path) -> Result<(), String> {
+        let mut args: Vec<&str> = self.clang.to_vec();
+        args.extend(BARE_FLAGS);
+        args.extend(level.split(' '));
+        args.extend(more);
+        args.extend([src.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+        run_tool(cc, &args)
+    }
+
+    /// A C file compiled into an object by the clang given.
+    fn compiled(&self, cc: &str, src: &Path, level: &str, more: &[&str], out: &Path) -> Result<(), String> {
+        let mut flags = vec!["-c"];
+        flags.extend(more);
+        self.clang(cc, src, level, &flags, out)
+    }
+
+    /// A C file as clang's LLVM IR, imported: the module as it is, and
+    /// optimized.
+    fn imported(&self, src: &Path, level: &str, more: &[&str], ll: &Path) -> Result<(Module, Module), String> {
+        let mut flags = vec!["-S", "-emit-llvm"];
+        flags.extend(more);
+        self.clang(C.compiler, src, level, &flags, ll)?;
+        import(&std::fs::read_to_string(ll).unwrap(), self.arch)
+    }
+
+    /// The object of a module.
+    fn object(&self, m: &Module, out: &Path) -> Result<(), String> {
+        let obj = self.backend().compile(m).map_err(|e| format!("{}: {e}", self.arch.name()))?;
+        let bytes = ryvex_codegen::elf::write_object(&obj).map_err(|e| format!("object: {e}"))?;
+        std::fs::write(out, bytes).map_err(|e| e.to_string())
+    }
+
+    /// What the programs have in place of a system: the entry, `write` and
+    /// `exit` as system calls, and the memory functions a compiler calls
+    /// (`memcpy`...), all compiled by RYVEX.
+    fn system(&self, out: &Path) -> Result<(), String> {
+        let text = r#"
+export fn @write(i32, ptr, i64) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = param 1
+  v2:i64 = param 2
+  v3:i64 = sys write(v0, v1, v2)
+  ret v3
+}
+
+export fn @exit(i32) {
+b0:
+  v0:i32 = param 0
+  sys exit(v0)
+  trap
+}
+"#;
+        let mut m = ryvex_ir::parse::module(text).unwrap();
+        for mut f in ryvex_codegen::runtime::module().functions {
+            f.linkage = ryvex_ir::Linkage::Export;
+            m.functions.push(f);
+        }
+        let mut obj = self.backend().compile(&m).map_err(|e| format!("{}: {e}", self.arch.name()))?;
+        obj.functions.insert(0, self.start());
+        let bytes = ryvex_codegen::elf::write_object(&obj).map_err(|e| format!("object: {e}"))?;
+        std::fs::write(out, bytes).map_err(|e| e.to_string())
+    }
+
+    fn link(&self, objects: &[&Path], exe: &Path) -> Result<(), String> {
+        let entry = self.start().name;
+        let mut args = vec!["-static", "-e", entry.as_str()];
+        if self.arch == Arch::Ppc64le {
+            // The code of RYVEX has no TOC pointer: the linker gives the
+            // callees that want one a stub, which must not be of POWER10
+            // (the emulator is an older machine by default).
+            args.push("--no-power10-stubs");
+        }
+        args.extend(objects.iter().map(|o| o.to_str().unwrap()));
+        args.extend(["-o", exe.to_str().unwrap()]);
+        run_tool("ld.lld", &args)
+    }
+
+    /// Runs a program under the emulator: what it printed and its status.
+    fn run(&self, exe: &Path) -> Result<(String, i32), String> {
+        let out = Command::new(self.qemu).arg(exe).output().map_err(|e| format!("{}: {e}", self.qemu))?;
+        Ok((String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1)))
+    }
+}
+
+/// The programs of `tests/c`, run for a target without a C library: each
+/// one imported from clang's IR and compiled by RYVEX must print and return
+/// what the same program compiled by clang alone does, both linked with
+/// `tests/freestanding/libc.c` compiled by clang, which they call and which
+/// calls them back, and run under the emulator.
+fn run_bare(bare: &Bare) {
+    let dir = TempDir::new(&format!("bare-{}", bare.arch.name()));
+    let Some(cc) = bare.tools("the C programs", &dir) else { return };
+    let (system, libc) = (dir.path("system.o"), dir.path("libc.o"));
+    bare.system(&system).unwrap();
+    let libc_c = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/freestanding/libc.c");
+    bare.compiled(cc, &libc_c, "-O2", &["-fno-math-errno"], &libc).unwrap();
+    let mut failures = vec![];
+    let mut runs = 0;
+    for src in sources("c", "c") {
+        let name = src.file_stem().unwrap().to_string_lossy().into_owned();
+        for level in ["-O0", "-O2", "-O1 -g"] {
+            let r = (|| -> Result<(), String> {
+                let tag = format!("{name}{}", level.replace(' ', ""));
+                let renamed = ["-Dmain=test_main"];
+                let reference = dir.path(&format!("{tag}-ref.o"));
+                bare.compiled(cc, &src, level, &renamed, &reference)?;
+                let exe = dir.path(&format!("{tag}-ref"));
+                bare.link(&[&reference, &libc, &system], &exe)?;
+                let want = bare.run(&exe)?;
+                if want.0.is_empty() {
+                    return Err(format!("the program of clang prints nothing: status {}", want.1));
+                }
+                let (plain, opt) = bare.imported(&src, level, &renamed, &dir.path(&format!("{tag}.ll")))?;
+                for (what, m) in [("", &plain), ("-opt", &opt)] {
+                    let o = dir.path(&format!("{tag}{what}.o"));
+                    bare.object(m, &o)?;
+                    let exe = dir.path(&format!("{tag}{what}"));
+                    bare.link(&[&o, &libc, &system], &exe)?;
+                    let got = bare.run(&exe)?;
+                    if got != want {
+                        return Err(format!("RYVEX{what}: got {got:?}, want {want:?}"));
+                    }
+                }
+                Ok(())
+            })();
+            runs += 1;
+            match r {
+                Ok(()) => eprintln!("ok   {name} {level} ({})", bare.arch.name()),
+                Err(e) => {
+                    eprintln!("FAIL {name} {level} ({}): {e}", bare.arch.name());
+                    failures.push(format!("{name} {level}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}: {} of {runs} fail:\n{}", bare.arch.name(), failures.len(), failures.join("\n"));
+    if std::env::var("RYVEX_LLVM_ONLY").is_err() {
+        assert!(runs >= 51, "{runs} runs");
+    }
+}
+
+/// The calling convention of a target between RYVEX and clang: the two
+/// sides of `abi.c` (the file the tests of ryvex-c use: structures of every
+/// size and kind as arguments and results, scalars of every type in
+/// registers and on the stack, variable arguments, lists of arguments,
+/// calls through addresses), one imported from clang's IR and compiled by
+/// RYVEX, the other compiled by clang, in both orders, then both by RYVEX.
+/// Whatever compiles a side, the program prints the same under the emulator.
+fn calls_bare(bare: &Bare) {
+    let dir = TempDir::new(&format!("abi-{}", bare.arch.name()));
+    let Some(cc) = bare.tools("the calls between RYVEX and clang", &dir) else { return };
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/abi");
+    let (abi, support_c) = (tests.join("abi.c"), tests.join("bare_support.c"));
+    let (system, support) = (dir.path("system.o"), dir.path("support.o"));
+    bare.system(&system).unwrap();
+    bare.compiled(cc, &support_c, "-O1", &[], &support).unwrap();
+    let sides = [&["-DSIDE_A"][..], &[]];
+    let by_clang = [dir.path("a.clang.o"), dir.path("b.clang.o")];
+    for (out, defines) in by_clang.iter().zip(sides) {
+        bare.compiled(cc, &abi, "-O1", defines, out).unwrap();
+    }
+    let run = |a: &Path, b: &Path, name: &str| {
+        let exe = dir.path(name);
+        bare.link(&[&support, a, b, &system], &exe).unwrap();
+        bare.run(&exe).unwrap()
+    };
+    // Both sides by clang: what the others must print.
+    let want = run(&by_clang[0], &by_clang[1], "cc");
+    let lines = want.0.lines().count();
+    assert!(lines > 600, "{lines} lines: {want:?}");
+    assert_eq!(want.1, (lines % 100 + 1) as i32);
+    for level in ["-O0", "-O2"] {
+        let modules = [0, 1].map(|i| {
+            let ll = dir.path(&format!("{}{level}.ll", ["a", "b"][i]));
+            bare.imported(&abi, level, sides[i], &ll).unwrap_or_else(|e| panic!("{}: {e}", bare.arch.name()))
+        });
+        for (what, optimized) in [("", false), ("-opt", true)] {
+            let by_ryvex = [0, 1].map(|i| {
+                let o = dir.path(&format!("{}{level}{what}.o", ["a", "b"][i]));
+                bare.object(if optimized { &modules[i].1 } else { &modules[i].0 }, &o).unwrap();
+                o
+            });
+            for (a, b) in [(true, false), (false, true), (true, true)] {
+                let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
+                let name = format!("{}{}{level}{what}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+                let got = run(pick(a, 0), pick(b, 1), &name);
+                let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
+                assert!(
+                    got == want,
+                    "{} {level}{what}: side A by {}, side B by {}:\n{}",
+                    bare.arch.name(),
+                    who(a),
+                    who(b),
+                    first_difference(&got.0, &want.0)
+                );
+            }
+        }
+    }
+}
+
+/// Integers of 128 bits between RYVEX and clang: the two sides of
+/// `tests/linked/wide.c`, the program and the functions it calls, each
+/// imported from clang's IR and compiled by RYVEX while clang compiles the
+/// other, then both by RYVEX. The values are named and variable arguments,
+/// at even and odd places, alone and in structures, and results.
+fn wide_bare(bare: &Bare) {
+    let dir = TempDir::new(&format!("wide-{}", bare.arch.name()));
+    let Some(cc) = bare.tools("the integers of 128 bits", &dir) else { return };
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let (wide, libc_c) = (tests.join("linked/wide.c"), tests.join("freestanding/libc.c"));
+    let (system, libc) = (dir.path("system.o"), dir.path("libc.o"));
+    bare.system(&system).unwrap();
+    bare.compiled(cc, &libc_c, "-O2", &["-fno-math-errno"], &libc).unwrap();
+    // clang for MIPS passes a variable `__int128` in the next two
+    // registers, and its `va_arg` looks for it in an aligned pair: the two
+    // sides of clang itself do not agree there.
+    let mips = matches!(bare.arch, Arch::Mips64 | Arch::Mips64el);
+    let more: &[&str] = if mips { &["-DNO_VARIABLE"] } else { &[] };
+    let sides = [[&["-DSIDE_A", "-Dmain=test_main"][..], more].concat(), more.to_vec()];
+    let by_clang = [dir.path("a.clang.o"), dir.path("b.clang.o")];
+    for (out, defines) in by_clang.iter().zip(&sides) {
+        bare.compiled(cc, &wide, "-O1", defines, out).unwrap();
+    }
+    let run = |a: &Path, b: &Path, name: &str| {
+        let exe = dir.path(name);
+        bare.link(&[a, b, &libc, &system], &exe).unwrap();
+        bare.run(&exe).unwrap()
+    };
+    let want = run(&by_clang[0], &by_clang[1], "cc");
+    let lines = 9 - mips as usize + (bare.arch == Arch::Aarch64) as usize;
+    assert!(want.0.lines().count() == lines && want.1 == 0, "{}: the program of clang: {want:?}", bare.arch.name());
+    for level in ["-O0", "-O2"] {
+        let modules = [0, 1].map(|i| {
+            let ll = dir.path(&format!("{}{level}.ll", ["a", "b"][i]));
+            bare.imported(&wide, level, &sides[i], &ll).unwrap_or_else(|e| panic!("{}: {e}", bare.arch.name()))
+        });
+        for (what, optimized) in [("", false), ("-opt", true)] {
+            let by_ryvex = [0, 1].map(|i| {
+                let o = dir.path(&format!("{}{level}{what}.o", ["a", "b"][i]));
+                bare.object(if optimized { &modules[i].1 } else { &modules[i].0 }, &o).unwrap();
+                o
+            });
+            for (a, b) in [(true, false), (false, true), (true, true)] {
+                let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
+                let name = format!("{}{}{level}{what}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+                let got = run(pick(a, 0), pick(b, 1), &name);
+                let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
+                assert!(
+                    got == want,
+                    "{} {level}{what}: the program by {}, the functions by {}:\ngot {got:?}\nwant {want:?}",
+                    bare.arch.name(),
+                    who(a),
+                    who(b)
+                );
+            }
+        }
+    }
+}
+
+/// The first line two outputs differ at, with the lines around.
+fn first_difference(got: &str, want: &str) -> String {
+    let (g, w): (Vec<&str>, Vec<&str>) = (got.lines().collect(), want.lines().collect());
+    let at = (0..g.len().max(w.len())).find(|&i| g.get(i) != w.get(i)).unwrap_or(0);
+    let from = at.saturating_sub(2);
+    format!(
+        "line {}: got {:?}, want {:?} ({} and {} lines)",
+        at + 1,
+        &g[from.min(g.len())..(at + 1).min(g.len())],
+        &w[from.min(w.len())..(at + 1).min(w.len())],
+        g.len(),
+        w.len()
+    )
+}
+
 #[test]
 fn c_programs() {
     run_all(&C, "c", "c", Arch::X86_64);
+}
+
+#[test]
+fn c_programs_run_on_loongarch64() {
+    run_bare(&LOONGARCH64);
+}
+
+#[test]
+fn c_programs_run_on_ppc64le() {
+    run_bare(&PPC64LE);
+}
+
+#[test]
+fn c_programs_run_on_mips64el() {
+    run_bare(&MIPS64EL);
+}
+
+#[test]
+fn c_programs_run_on_mips64() {
+    run_bare(&MIPS64);
+}
+
+#[test]
+fn c_programs_run_on_s390x() {
+    run_bare(&S390X);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_loongarch64() {
+    calls_bare(&LOONGARCH64);
+    wide_bare(&LOONGARCH64);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_ppc64le() {
+    calls_bare(&PPC64LE);
+    wide_bare(&PPC64LE);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_mips64el() {
+    calls_bare(&MIPS64EL);
+    wide_bare(&MIPS64EL);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_mips64() {
+    calls_bare(&MIPS64);
+    wide_bare(&MIPS64);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_s390x() {
+    calls_bare(&S390X);
+    wide_bare(&S390X);
 }
 
 #[test]
@@ -425,4 +839,162 @@ fn rust_program() {
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Where a Rust library is built for and how it runs there: the triple of
+/// rustc (the host without one), the architecture, its backend, its emulator.
+type RustTarget<'a> = (Option<&'a str>, Arch, &'a dyn Backend, Option<&'a str>);
+
+/// `tests/rust/library.rs`: a Rust library that uses the standard library,
+/// built with `panic=abort` (a panic that unwinds needs tables only x86-64,
+/// AArch64 and RISC-V have). rustc writes its LLVM IR for the target, RYVEX
+/// compiles it, and rustc links the object with `library_main.rs` and the
+/// standard library of the target: statically with the C library the target
+/// comes with (musl), by `rust-lld`, when it is not the host. The program
+/// runs, under the emulator of the target, and must print and return what
+/// the same library compiled by rustc does there, which is also what it
+/// prints on this machine.
+fn rust_library(target: RustTarget) {
+    let (triple, arch, backend, emulator) = target;
+    if !works("rustc", &["--version"]) {
+        eprintln!("rustc is missing: skipped");
+        return;
+    }
+    let mut cross: Vec<&str> = vec![];
+    if let Some(t) = triple {
+        let libdir = command_output("rustc", &["--print", "target-libdir", "--target", t]).unwrap_or_default();
+        if libdir.is_empty() || !Path::new(&libdir).is_dir() {
+            eprintln!("the Rust target {t} is not installed (rustup target add {t}): skipped");
+            return;
+        }
+        cross.extend(["--target", t, "-C", "linker=rust-lld"]);
+        match arch {
+            // These targets link to a shared C library unless told
+            // otherwise.
+            Arch::Riscv64 | Arch::Loongarch64 => cross.extend(["-C", "target-feature=+crt-static"]),
+            // The stubs between code with and without a TOC pointer must
+            // not be of POWER10: the emulator is an older machine.
+            Arch::Ppc64le => cross.extend(["-C", "link-arg=--no-power10-stubs"]),
+            _ => {}
+        }
+    }
+    if let Some(e) = emulator
+        && !works(e, &["--version"])
+    {
+        eprintln!("{e} is missing: skipped");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/rust");
+    let (library, main) = (src.join("library.rs"), src.join("library_main.rs"));
+    let dir = TempDir::new(&format!("rust-library-{}", arch.name()));
+    let run = |exe: &Path| -> (String, i32) {
+        match emulator {
+            Some(e) => {
+                let o = Command::new(e).arg(exe).output().unwrap();
+                (String::from_utf8_lossy(&o.stdout).into_owned(), o.status.code().unwrap_or(-1))
+            }
+            None => run_exe(exe).unwrap(),
+        }
+    };
+    let common = ["--edition", "2024", "-C", "panic=abort", "-C", "codegen-units=1"];
+    // The library as rustc compiles it, for a target: its IR or its object.
+    let emit = |cross: &[&str], level: &str, kind: &str, out: &Path| {
+        let opt_level = format!("opt-level={level}");
+        let mut args = common.to_vec();
+        args.extend(cross);
+        args.extend([
+            "-C",
+            &opt_level,
+            "--crate-type=lib",
+            kind,
+            library.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+        run_tool("rustc", &args).unwrap();
+    };
+    // rustc links: the object is one more file for its linker.
+    let link = |cross: &[&str], object: &Path, exe: &Path| {
+        let arg = format!("link-arg={}", object.display());
+        let mut args = common.to_vec();
+        args.extend(cross);
+        args.extend(["-C", "relocation-model=static", "-C", &arg, main.to_str().unwrap()]);
+        args.extend(["-o", exe.to_str().unwrap()]);
+        run_tool("rustc", &args).unwrap();
+    };
+    // What the program prints on this machine, compiled by rustc alone.
+    let (native_o, native) = (dir.path("native.o"), dir.path("native"));
+    emit(&[], "2", "--emit=obj", &native_o);
+    link(&[], &native_o, &native);
+    let native = run_exe(&native).unwrap();
+    assert!(
+        native.0.lines().count() >= 20 && native.0.contains("30! = 265252859812191058636308480000000"),
+        "{native:?}"
+    );
+    for level in ["0", "2"] {
+        let (ll, reference_o) = (dir.path(&format!("library{level}.ll")), dir.path(&format!("reference{level}.o")));
+        emit(&cross, level, "--emit=llvm-ir", &ll);
+        emit(&cross, level, "--emit=obj", &reference_o);
+        let reference = dir.path(&format!("reference{level}"));
+        link(&cross, &reference_o, &reference);
+        assert_eq!(run(&reference), native, "{}: opt-level={level}, the program of rustc", arch.name());
+        let text = std::fs::read_to_string(&ll).unwrap();
+        let (plain, opt) = import(&text, arch).unwrap_or_else(|e| panic!("{}: opt-level={level}: {e}", arch.name()));
+        for (what, m) in [("", &plain), ("-opt", &opt)] {
+            let obj = backend.compile(m).unwrap_or_else(|e| panic!("{}: {e}", arch.name()));
+            let o = dir.path(&format!("library{level}{what}.o"));
+            std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+            let exe = dir.path(&format!("library{level}{what}"));
+            link(&cross, &o, &exe);
+            assert_eq!(run(&exe), native, "{}: opt-level={level}, RYVEX{what}", arch.name());
+        }
+    }
+}
+
+#[test]
+fn rust_library_with_the_standard_library() {
+    rust_library((None, Arch::X86_64, &ryvex_x64::X64, None));
+}
+
+#[test]
+fn rust_library_with_the_standard_library_on_aarch64() {
+    rust_library((Some("aarch64-unknown-linux-musl"), Arch::Aarch64, &ryvex_a64::A64, Some("qemu-aarch64")));
+}
+
+#[test]
+fn rust_library_with_the_standard_library_on_riscv64() {
+    rust_library((Some("riscv64gc-unknown-linux-musl"), Arch::Riscv64, &ryvex_rv64::Rv64, Some("qemu-riscv64")));
+}
+
+#[test]
+fn rust_library_with_the_standard_library_on_loongarch64() {
+    let target = "loongarch64-unknown-linux-musl";
+    rust_library((Some(target), Arch::Loongarch64, &ryvex_la64::La64, Some("qemu-loongarch64")));
+}
+
+#[test]
+fn rust_library_with_the_standard_library_on_ppc64le() {
+    rust_library((Some("powerpc64le-unknown-linux-musl"), Arch::Ppc64le, &ryvex_ppc64::Ppc64, Some("qemu-ppc64le")));
+}
+
+#[test]
+fn c_programs_run_on_aarch64() {
+    run_bare(&AARCH64);
+}
+
+#[test]
+fn c_programs_run_on_riscv64() {
+    run_bare(&RISCV64);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_aarch64() {
+    calls_bare(&AARCH64);
+    wide_bare(&AARCH64);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_riscv64() {
+    calls_bare(&RISCV64);
+    wide_bare(&RISCV64);
 }

@@ -22,7 +22,8 @@ pub enum Tok {
     Int(String),
     /// A decimal float, as written.
     Float(String),
-    /// `0x...`, `0xK...`, `0xL...`, `0xH...`: a float written in hexadecimal.
+    /// `0x...`, `0xK...`, `0xL...`, `0xH...`, `f0x...`: a float written in
+    /// hexadecimal.
     HexFloat(String),
     /// `"..."`, unescaped.
     Str(Vec<u8>),
@@ -149,6 +150,15 @@ pub fn lex(text: &str) -> Result<Vec<Token>, Error> {
             b'.' if s[i..].starts_with(b"...") => {
                 push(&mut out, Tok::Ellipsis);
                 i += 3;
+            }
+            // `f0x...`, of newer versions of LLVM: the bits of the float.
+            b'f' if s[i..].starts_with(b"f0x") && s.get(i + 3).is_some_and(|c| c.is_ascii_hexdigit()) => {
+                let mut end = i + 3;
+                while end < s.len() && s[end].is_ascii_hexdigit() {
+                    end += 1;
+                }
+                push(&mut out, Tok::HexFloat(String::from_utf8_lossy(&s[i..end]).into_owned()));
+                i = end;
             }
             b'0' if s.get(i + 1) == Some(&b'x') => {
                 let mut end = i + 2;

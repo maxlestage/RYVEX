@@ -8,10 +8,11 @@
 //! multiplication then an addition.
 
 use crate::Error;
+use crate::abi::Abi;
 use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Sc};
-use ryvex_ir::{BinOp, CastOp, ICond, Inst, Type, Value};
+use ryvex_ir::{BinOp, ByteOrder, CastOp, ICond, Inst, Type, Value};
 
 fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
     Err(Error::new(0, msg))
@@ -109,6 +110,12 @@ impl Fx<'_, '_> {
                 };
                 return Ok(vec![self.push(Inst::TypeId(crate::consts::symbol(n)), Some(Type::I32))]);
             }
+            // An address with some of its bits cleared, to align it.
+            "ptrmask" => {
+                let (p, mask) = (self.arg1(a(0)?)?, self.arg1(a(1)?)?);
+                let mask = self.resize(mask, Type::Ptr);
+                return Ok(vec![self.bin(BinOp::And, p, mask)]);
+            }
             "allow" => return Ok(vec![self.iconst(Type::I8, 1)]),
             "is" if two == "is.constant" => return Ok(vec![self.iconst(Type::I8, 0)]),
             "objectsize" => {
@@ -151,10 +158,20 @@ impl Fx<'_, '_> {
             _ => {}
         }
         let ty = &a(0)?.ty;
-        if self.is_i128(ty) && !matches!(base, "sadd" | "uadd" | "ssub" | "usub" | "smul" | "umul") {
+        const ON_I128: [&str; 12] =
+            ["abs", "sadd", "uadd", "ssub", "usub", "smul", "umul", "ctpop", "ctlz", "cttz", "bswap", "bitreverse"];
+        if self.is_i128(ty) && !ON_I128.contains(&base) {
             return err(format!("the intrinsic @{name} on i128 is not supported"));
         }
         match base {
+            "abs" if self.is_i128(ty) => {
+                // With s the sign in every bit: (x ^ s) - s.
+                let x = self.arg(a(0)?)?;
+                let (lo, hi) = Self::pair(&x)?;
+                let s = self.bin_k(BinOp::AShr, hi, 63);
+                let flipped = [self.bin(BinOp::Xor, lo, s), self.bin(BinOp::Xor, hi, s)];
+                self.i128_bin("sub", &flipped, &[s, s])
+            }
             "abs" => {
                 let x = self.arg(a(0)?)?;
                 let mut out = vec![];
@@ -201,6 +218,13 @@ impl Fx<'_, '_> {
                     out.push(self.select(l, minus, r));
                 }
                 Ok(out)
+            }
+            "is" if two == "is.fpclass" => {
+                let Some(mask) = self.const_arg(a(1)?) else {
+                    return err(format!("@{name} with classes that are not a constant"));
+                };
+                let x = self.arg(a(0)?)?;
+                Ok(x.into_iter().map(|v| self.fpclass(v, mask as u32)).collect())
             }
             "fabs" | "copysign" => {
                 let x = self.arg(a(0)?)?;
@@ -267,6 +291,30 @@ impl Fx<'_, '_> {
                     out.push(self.push(Inst::Call(name, call_args, false), Some(t)));
                 }
                 Ok(out)
+            }
+            "ctpop" | "ctlz" | "cttz" | "bswap" | "bitreverse" if self.is_i128(ty) => {
+                // Word by word; a count is a small number in the low word.
+                let x = self.arg(a(0)?)?;
+                let (lo, hi) = Self::pair(&x)?;
+                let zero = self.iconst(Type::I64, 0);
+                Ok(match base {
+                    "ctpop" => {
+                        let (l, h) = (self.popcount(lo), self.popcount(hi));
+                        vec![self.bin(BinOp::Add, l, h), zero]
+                    }
+                    "ctlz" | "cttz" => {
+                        // The zeros of the first word, and those of the
+                        // second when the first is all zeros.
+                        let (first, second) = if base == "ctlz" { (hi, lo) } else { (lo, hi) };
+                        let count = |fx: &mut Self, v| if base == "ctlz" { fx.ctlz(v, 64) } else { fx.cttz(v, 64) };
+                        let (n, more) = (count(self, first), count(self, second));
+                        let more = self.bin_k(BinOp::Add, more, 64);
+                        let empty = self.icmp(ICond::Eq, first, zero);
+                        vec![self.select(empty, more, n), zero]
+                    }
+                    "bswap" => vec![self.bswap(hi, 64)?, self.bswap(lo, 64)?],
+                    _ => vec![self.bitreverse(hi, 64), self.bitreverse(lo, 64)],
+                })
             }
             "ctpop" | "ctlz" | "cttz" | "bswap" | "bitreverse" => {
                 let x = self.arg(a(0)?)?;
@@ -397,6 +445,59 @@ impl Fx<'_, '_> {
             "threadlocal" => err("thread-local variables are not supported"),
             _ => err(format!("the intrinsic @{name} is not supported")),
         }
+    }
+
+    /// Whether a float is of one of the classes of `mask`, as
+    /// `llvm.is.fpclass` numbers them: signaling and quiet NaN, then
+    /// infinity, normal, subnormal and zero, negative from bit 2 up and
+    /// positive from bit 9 down. Read from the bits of the number: no
+    /// comparison of floats, which a signaling NaN would disturb.
+    fn fpclass(&mut self, v: Value, mask: u32) -> Value {
+        let t = self.ty(v);
+        let (it, inf, quiet, least_normal) = if t == Type::F32 {
+            (Type::I32, 0x7f80_0000u64, 0x0040_0000u64, 0x0080_0000u64)
+        } else {
+            (Type::I64, 0x7ff0u64 << 48, 1u64 << 51, 1u64 << 52)
+        };
+        let sign = 1u64 << (it.bits() - 1);
+        let bits = self.cast(CastOp::Bitcast, v, it);
+        let abs = self.bin_k(BinOp::And, bits, !sign & it.mask());
+        let top = self.bin_k(BinOp::And, bits, sign);
+        let zero = self.zero(it);
+        let negative = self.icmp(ICond::Ne, top, zero);
+        let positive = self.not1(negative);
+        let inf = self.iconst(it, inf);
+        let nan = self.icmp(ICond::Ugt, abs, inf);
+        let quiet = self.bin_k(BinOp::And, abs, quiet);
+        let quiet = self.icmp(ICond::Ne, quiet, zero);
+        let loud = self.not1(quiet);
+        let least = self.iconst(it, least_normal);
+        let below_normal = self.icmp(ICond::Ult, abs, least);
+        let below_inf = self.icmp(ICond::Ult, abs, inf);
+        let is_zero = self.icmp(ICond::Eq, abs, zero);
+        let not_zero = self.not1(is_zero);
+        let not_below = self.not1(below_normal);
+        // Each class, and the classes of `mask` it stands for when the
+        // number is negative and when it is positive.
+        let classes = [
+            (self.bin(BinOp::And, nan, loud), 1 << 0, 1 << 0),
+            (self.bin(BinOp::And, nan, quiet), 1 << 1, 1 << 1),
+            (self.icmp(ICond::Eq, abs, inf), 1 << 2, 1 << 9),
+            (self.bin(BinOp::And, not_below, below_inf), 1 << 3, 1 << 8),
+            (self.bin(BinOp::And, below_normal, not_zero), 1 << 4, 1 << 7),
+            (is_zero, 1 << 5, 1 << 6),
+        ];
+        let mut found = self.iconst(Type::I8, 0);
+        for (class, when_negative, when_positive) in classes {
+            let class = match (mask & when_negative != 0, mask & when_positive != 0) {
+                (true, true) => class,
+                (true, false) => self.bin(BinOp::And, class, negative),
+                (false, true) => self.bin(BinOp::And, class, positive),
+                (false, false) => continue,
+            };
+            found = self.bin(BinOp::Or, found, class);
+        }
+        found
     }
 
     fn int_bits(&self, ty: &Ty) -> Result<u32, Error> {
@@ -768,11 +869,68 @@ impl Fx<'_, '_> {
                     "urem" => "__umodti3",
                     _ => "__modti3",
                 };
-                let lo = self.push(Inst::Call(f.into(), vec![al, ah, bl, bh], false), Some(Type::I64));
+                let mut args = vec![];
+                self.wide_arg(al, ah, &mut args)?;
+                self.wide_arg(bl, bh, &mut args)?;
+                self.wide_call(f, args)?
+            }
+            o => return err(format!("{o} on i128 is not supported")),
+        })
+    }
+
+    /// Refuses a function of the compiler's library on `i128` where the
+    /// program has none: on Windows it is linked with `msvcrt.dll` alone,
+    /// and the library of clang there takes and returns its `i128`s in
+    /// another way (through addresses, and in xmm0).
+    fn wide_library(&self, f: &str) -> Result<(), Error> {
+        if self.cx.abi == Abi::Win64 {
+            return err(format!(
+                "this operation on i128 calls @{f} of a compiler's library, which a Windows program does not have"
+            ));
+        }
+        Ok(())
+    }
+
+    /// An `i128` among the arguments of a function of the compiler's
+    /// library (`__udivti3`...), as the C convention of the target passes
+    /// it: in two registers, the word at the lower address first, or
+    /// through its address (s390x).
+    fn wide_arg(&mut self, lo: Value, hi: Value, args: &mut Vec<Value>) -> Result<(), Error> {
+        match (self.cx.abi, self.lay().order) {
+            (Abi::S390x, _) => {
+                let p = self.slot(16, 8)?;
+                self.store(hi, p, 0);
+                self.store(lo, p, 8);
+                args.push(p);
+            }
+            (_, ByteOrder::Big) => args.extend([hi, lo]),
+            (_, ByteOrder::Little) => args.extend([lo, hi]),
+        }
+        Ok(())
+    }
+
+    /// Calls a function of the compiler's library that returns an `i128`:
+    /// its two words, the low one first. They come back in two registers,
+    /// or where the address given before the arguments says (s390x).
+    fn wide_call(&mut self, f: &str, mut args: Vec<Value>) -> Result<Vec<Value>, Error> {
+        self.wide_library(f)?;
+        Ok(match (self.cx.abi, self.lay().order) {
+            (Abi::S390x, _) => {
+                let to = self.slot(16, 8)?;
+                args.insert(0, to);
+                self.push(Inst::Call(f.into(), args, false), None);
+                vec![self.load(Type::I64, to, 8), self.load(Type::I64, to, 0)]
+            }
+            (_, ByteOrder::Big) => {
+                let hi = self.push(Inst::Call(f.into(), args, false), Some(Type::I64));
+                let lo = self.push(Inst::Result(hi, 1), Some(Type::I64));
+                vec![lo, hi]
+            }
+            (_, ByteOrder::Little) => {
+                let lo = self.push(Inst::Call(f.into(), args, false), Some(Type::I64));
                 let hi = self.push(Inst::Result(lo, 1), Some(Type::I64));
                 vec![lo, hi]
             }
-            o => return err(format!("{o} on i128 is not supported")),
         })
     }
 
@@ -855,7 +1013,11 @@ impl Fx<'_, '_> {
                     ("uitofp", Type::F32) => "__floatuntisf",
                     _ => "__floatuntidf",
                 };
-                Ok(vec![self.push(Inst::Call(f.into(), v, false), Some(t))])
+                self.wide_library(f)?;
+                let (lo, hi) = Self::pair(&v)?;
+                let mut args = vec![];
+                self.wide_arg(lo, hi, &mut args)?;
+                Ok(vec![self.push(Inst::Call(f.into(), args, false), Some(t))])
             }
             ("fptosi" | "fptoui", false, true) => {
                 let t = self.ty(v[0]);
@@ -865,9 +1027,7 @@ impl Fx<'_, '_> {
                     ("fptoui", Type::F32) => "__fixunssfti",
                     _ => "__fixunsdfti",
                 };
-                let lo = self.push(Inst::Call(f.into(), v, false), Some(Type::I64));
-                let hi = self.push(Inst::Result(lo, 1), Some(Type::I64));
-                Ok(vec![lo, hi])
+                self.wide_call(f, v)
             }
             _ => err(format!("{op} from {} to {} is not supported", show(from), show(to))),
         }

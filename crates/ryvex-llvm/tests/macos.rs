@@ -1,0 +1,447 @@
+//! LLVM IR for macOS. No test runs a program on macOS (this machine has
+//! none): what is built for macOS here is linked, never run. The tests check:
+//!
+//! - the calling convention of Apple Silicon at work: the two sides of
+//!   `abi.c` (the file the tests of ryvex-c use), one imported from the IR
+//!   clang writes for `arm64-apple-macos` and compiled by RYVEX for macOS,
+//!   the other compiled by clang for macOS, in the four combinations, call
+//!   each other in an ELF file linked by RYVEX that runs under
+//!   `qemu-aarch64`. The convention does not depend on the system; only
+//!   `write` and `exit` do, which the test provides. Whatever compiles a
+//!   side, the program prints the same. This runs the code generated for
+//!   macOS, on Linux;
+//! - the programs of the C library (`tests/libc` of ryvex-c), compiled by
+//!   clang with the headers RYVEX has for macOS, imported and compiled for
+//!   both architectures, link with libSystem by `ld64.lld`. Without
+//!   optimization their objects need the symbols the objects ryvex-c writes
+//!   for the same sources need, and the importer names to the backend the
+//!   functions with variable arguments ryvex-c names, with the same number
+//!   of named arguments: the calls to them are laid out from that table.
+//!   Whether libSystem has each symbol is only known on macOS.
+//!
+//! The convention of x86-64 for macOS is the one of Linux, which the tests
+//! of `programs.rs` run. The tests are skipped, with a message, when the
+//! tools are missing.
+
+#[path = "../../ryvex-codegen/tests/common/macos.rs"]
+mod support;
+
+use ryvex_a64::darwin::{self, Variadic};
+use ryvex_codegen::macho;
+use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Object, Os, RelocKind, Target, elf};
+use ryvex_ir::{Linkage, Module, parse, verify};
+use ryvex_llvm::Imported;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use support::{TempDir, have};
+
+const QEMU: &str = "qemu-aarch64";
+
+/// The tests of ryvex-c, whose C programs these tests compile too.
+fn c_tests() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests")
+}
+
+/// Runs clang for macOS on a C file: the bytes of what it writes.
+fn clang(dir: &TempDir, arch: Arch, out: &str, path: &Path, flags: &[&str]) -> Vec<u8> {
+    let o = dir.0.join(out);
+    let run = Command::new("clang")
+        .arg(format!("--target={}-apple-macos11", support::clang_arch(arch)))
+        .args(["-fno-builtin", "-fno-stack-protector", "-w"])
+        .args(flags)
+        .arg(path)
+        .arg("-o")
+        .arg(&o)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "clang {out}: {}", String::from_utf8_lossy(&run.stderr));
+    std::fs::read(&o).unwrap()
+}
+
+/// The LLVM IR clang writes for a C file, imported for macOS; optimized by
+/// RYVEX with `optimize`.
+fn imported(text: &[u8], arch: Arch, optimize: bool) -> Result<Imported, String> {
+    let text = String::from_utf8_lossy(text);
+    let mut imported = ryvex_llvm::import_for(&text, Target::new(arch, Os::Macos)).map_err(|e| e.to_string())?;
+    verify::module(&imported.module).map_err(|e| format!("verify: {e}"))?;
+    if optimize {
+        ryvex_opt::optimize(&mut imported.module, ryvex_opt::Level::O2);
+        verify::module(&imported.module).map_err(|e| format!("verify after the optimizer: {e}"))?;
+    }
+    Ok(imported)
+}
+
+/// The object of a module for macOS: on Apple Silicon the backend is told
+/// which calls take variable arguments, as `ryvex ir build` tells it.
+fn object(module: &Module, variadic: &[(String, usize)], arch: Arch) -> Object {
+    if arch == Arch::Aarch64 {
+        let mut table = Variadic::new();
+        for (name, named) in variadic {
+            table.add(name, *named);
+        }
+        darwin::compile(module, &table).unwrap()
+    } else {
+        ryvex_x64::X64.compile_for(module, Os::Macos).unwrap()
+    }
+}
+
+fn word(code: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(code[at..at + 4].try_into().unwrap())
+}
+
+/// `ldr xd, [xn]`, which reads an address from the global offset table,
+/// becomes `add xd, xn, #0`, which computes it: what a linker does when the
+/// symbol is in the same image. The ELF linker of RYVEX builds no table.
+fn without_table(code: &mut [u8], at: usize, what: &str) {
+    let w = word(code, at);
+    assert_eq!(w & 0xffc0_0000, 0xf940_0000, "{what}: not a load from the table");
+    code[at..at + 4].copy_from_slice(&(0x9100_0000 | (w & 0x3ff)).to_le_bytes());
+}
+
+/// The code of a Mach-O object of clang as an object of RYVEX, for RYVEX's
+/// own linker. The code must only name symbols: in calls, and to take the
+/// address of a function.
+fn from_clang(file: &[u8]) -> Object {
+    let info = macho::read(file).unwrap();
+    let index = info.sections.iter().position(|s| s.name == "__text").unwrap();
+    let text = &info.sections[index];
+    let code = info.contents(file, text);
+    let mut symbols: Vec<_> =
+        info.symbols.iter().filter(|s| s.section as usize == index + 1 && s.name.starts_with('_')).collect();
+    symbols.sort_by_key(|s| s.value);
+    let ends = symbols.iter().skip(1).map(|s| s.value).chain([text.addr + text.size]);
+    let mut functions = vec![];
+    for (s, end) in symbols.iter().zip(ends) {
+        let name = s.name[1..].to_string();
+        let (at, end) = ((s.value - text.addr) as usize, (end - text.addr) as usize);
+        let mut code = code[at..end].to_vec();
+        let mut relocs = vec![];
+        for r in text.relocs.iter().filter(|r| (at..end).contains(&(r.address as usize))) {
+            let offset = r.address - at as u32;
+            assert!(r.external, "{name} + {offset:#x}: the code of clang needs data ({r:?})");
+            let symbol = info.symbols[r.symbol as usize].name[1..].to_string();
+            let what = format!("{name} + {offset:#x}: {symbol}");
+            let kind = match r.kind {
+                macho::ARM64_RELOC_BRANCH26 => RelocKind::A64Call26,
+                macho::ARM64_RELOC_PAGE21 | macho::ARM64_RELOC_GOT_LOAD_PAGE21 => RelocKind::A64AdrPage21,
+                macho::ARM64_RELOC_PAGEOFF12 => {
+                    assert_eq!(word(&code, offset as usize) & 0xffc0_0000, 0x9100_0000, "{what}: not an add");
+                    RelocKind::A64AddLo12
+                }
+                macho::ARM64_RELOC_GOT_LOAD_PAGEOFF12 => {
+                    without_table(&mut code, offset as usize, &what);
+                    RelocKind::A64AddLo12
+                }
+                k => panic!("{what}: relocation {k}"),
+            };
+            relocs.push(CodeReloc { offset, kind, symbol, addend: 0 });
+        }
+        let linkage = if s.is_external() { Linkage::Export } else { Linkage::Local };
+        functions.push(CompiledFunction { name, linkage, code, relocs, align: 4 });
+    }
+    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: vec![] }
+}
+
+/// An object of RYVEX for macOS without its reads of the global offset
+/// table, for the same linker.
+fn for_elf(mut obj: Object) -> Object {
+    for f in &mut obj.functions {
+        for r in &mut f.relocs {
+            match r.kind {
+                RelocKind::A64GotPage21 => r.kind = RelocKind::A64AdrPage21,
+                RelocKind::A64GotLo12 => {
+                    without_table(&mut f.code, r.offset as usize, &f.name);
+                    r.kind = RelocKind::A64AddLo12;
+                }
+                _ => {}
+            }
+        }
+    }
+    obj
+}
+
+/// Links objects that follow the convention of macOS into an ELF executable
+/// for Linux and runs it under qemu: `write` and `exit`, which the code
+/// expects from libSystem, make the system calls of Linux, and the entry of
+/// RYVEX's Linux executables calls `main`. What it printed and its status.
+fn run_on_linux(name: &str, objects: Vec<Object>) -> (String, Option<i32>) {
+    let mut system = parse::module(
+        r#"
+export fn @write(i32, ptr, i64) -> i64 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = param 1
+  v2:i64 = param 2
+  v3:i64 = sys write(v0, v1, v2)
+  ret v3
+}
+
+export fn @exit(i32) {
+b0:
+  v0:i32 = param 0
+  sys exit(v0)
+  trap
+}
+"#,
+    )
+    .unwrap();
+    // `memcpy` and the like, which a compiler may call for a structure.
+    for mut f in ryvex_codegen::runtime::module().functions {
+        f.linkage = Linkage::Export;
+        system.functions.push(f);
+    }
+    let mut first = ryvex_a64::A64.compile(&system).unwrap();
+    first.functions.insert(0, ryvex_a64::start(true));
+    let mut all = vec![first];
+    all.extend(objects);
+    let exe = elf::link_executable(&all, "_start").unwrap_or_else(|e| panic!("{name}: {e}"));
+    let dir = TempDir::new(name);
+    let path = dir.0.join(name);
+    std::fs::write(&path, exe).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another test may fork while this file is still open for writing:
+    // running it then fails with ETXTBSY for a moment.
+    let mut tries = 0;
+    let out = loop {
+        match Command::new(QEMU).arg(&path).output() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    };
+    (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
+}
+
+/// A C file compiled by ryvex-c for macOS.
+fn by_ryvex_c(path: &Path, arch: Arch, level: ryvex_c::Level) -> ryvex_c::Compiled {
+    let options = ryvex_c::Options::for_target(Target::new(arch, Os::Macos), level);
+    ryvex_c::compile_unit(path, &options).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The convention of Apple Silicon between the importer and clang, in both
+/// directions: structures of every size and kind as arguments and results,
+/// scalars of every type in registers and on the stack (where they take
+/// their own size), variable arguments (on the stack), lists of arguments,
+/// calls through addresses. The code is the one generated for macOS; it runs
+/// on Linux, under qemu.
+#[test]
+fn the_importer_and_clang_call_each_other_with_the_convention_of_macos() {
+    if !have("clang") || !have(QEMU) {
+        return;
+    }
+    let dir = TempDir::new("llvm-abi");
+    let abi = c_tests().join("abi/abi.c");
+    let sides = [&["-DSIDE_A"][..], &[]];
+    let code = ["-O1", "-ffreestanding", "-fno-jump-tables", "-c"];
+    let by_clang: Vec<Object> = (0..2)
+        .map(|i| from_clang(&clang(&dir, Arch::Aarch64, &format!("{i}.o"), &abi, &[&code[..], sides[i]].concat())))
+        .collect();
+    // The program around the two sides, which needs data: by ryvex-c.
+    let around = || {
+        let c = by_ryvex_c(&c_tests().join("abi/bare_support.c"), Arch::Aarch64, ryvex_c::Level::O0);
+        for_elf(object(&c.module, &c.variadic, Arch::Aarch64))
+    };
+    // Both sides by clang: what the others must print.
+    let (wanted, status) = run_on_linux("llvm-abi-clang", vec![around(), by_clang[0].clone(), by_clang[1].clone()]);
+    let lines = wanted.lines().count();
+    assert!(lines > 600, "{lines} lines:\n{wanted}");
+    assert_eq!(status, Some((lines % 100 + 1) as i32));
+    let mut told = 0;
+    for (level, optimize) in [("-O0", false), ("-O2", false), ("-O2", true)] {
+        let by_ryvex: Vec<Object> = (0..2)
+            .map(|i| {
+                let flags = [&[level, "-ffreestanding", "-S", "-emit-llvm"][..], sides[i]].concat();
+                let ir = clang(&dir, Arch::Aarch64, &format!("{i}{level}.ll"), &abi, &flags);
+                let m = imported(&ir, Arch::Aarch64, optimize).unwrap_or_else(|e| panic!("side {i} at {level}: {e}"));
+                told += m.variadic.len();
+                for_elf(object(&m.module, &m.variadic, Arch::Aarch64))
+            })
+            .collect();
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
+            let name =
+                format!("llvm-abi{level}{}-{}{}", optimize as u8, if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let (got, code) = run_on_linux(&name, vec![around(), pick(a, 0), pick(b, 1)]);
+            let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
+            assert!(
+                got == wanted && code == status,
+                "{name}: side A by {}, side B by {}: status {code:?}, {}",
+                who(a),
+                who(b),
+                first_difference(&got, &wanted)
+            );
+        }
+    }
+    // The functions with variable arguments of the other side were named.
+    assert!(told >= 6, "{told} functions with variable arguments");
+}
+
+/// Integers of 128 bits, which start at an even register or at a multiple
+/// of 16 bytes of the stack, and a structure that finds one register left
+/// before variable arguments: `linked/wide.c`. The program is imported; its
+/// functions are those of clang for macOS, or imported too, and it prints
+/// the same, which is what the program of the C compiler of this host
+/// prints. The code is the one generated for macOS; it runs on Linux, under
+/// qemu, with the small C library of the tests imported for macOS as well.
+/// The variable integers of 128 bits start at a multiple of 16 bytes of
+/// the stack too.
+#[test]
+fn wide_integers_with_the_convention_of_macos() {
+    if !have("clang") || !have(QEMU) {
+        return;
+    }
+    let dir = TempDir::new("llvm-wide");
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let wide = tests.join("linked/wide.c");
+    let by_importer = |path: &Path, out: &str, flags: &[&str]| {
+        let flags = [&["-ffreestanding", "-S", "-emit-llvm"][..], flags].concat();
+        let ir = clang(&dir, Arch::Aarch64, out, path, &flags);
+        let m = imported(&ir, Arch::Aarch64, true).unwrap_or_else(|e| panic!("{out}: {e}"));
+        for_elf(object(&m.module, &m.variadic, Arch::Aarch64))
+    };
+    let library = || by_importer(&tests.join("freestanding/libc.c"), "libc.ll", &["-O0", "-fno-math-errno"]);
+    let functions = from_clang(&clang(&dir, Arch::Aarch64, "b.o", &wide, &["-O1", "-ffreestanding", "-c"]));
+    let mut outputs = vec![];
+    for level in ["-O0", "-O2"] {
+        let program = || by_importer(&wide, "a.ll", &[level, "-DSIDE_A", "-Dmain=test_main"]);
+        let (with_clang, status) =
+            run_on_linux(&format!("llvm-wide{level}-rc"), vec![library(), program(), functions.clone()]);
+        assert_eq!(status, Some(0), "{level}: {with_clang}");
+        assert_eq!(with_clang.lines().count(), 10, "{level}: {with_clang}");
+        let both = run_on_linux(
+            &format!("llvm-wide{level}-rr"),
+            vec![library(), program(), by_importer(&wide, "b.ll", &[level])],
+        );
+        assert_eq!(both, (with_clang.clone(), Some(0)), "{level}: the functions imported too");
+        outputs.push(with_clang);
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    // The program of the C compiler of this host, when it has one, without
+    // the line only AArch64 prints.
+    let host = |defines: &[&str], out: &str| {
+        let out = dir.0.join(out);
+        let mut cc = Command::new("cc");
+        cc.args(["-w", "-O1", "-c"]).args(defines).arg(&wide).arg("-o").arg(&out);
+        cc.status().is_ok_and(|s| s.success()).then_some(out)
+    };
+    let (Some(a), Some(b)) = (host(&["-DSIDE_A"], "host-a.o"), host(&[], "host-b.o")) else {
+        eprintln!("no cc: the output is not compared with the one of this host");
+        return;
+    };
+    let exe = dir.0.join("host");
+    assert!(Command::new("cc").args([&a, &b]).arg("-o").arg(&exe).status().unwrap().success());
+    let wanted = String::from_utf8(Command::new(&exe).output().unwrap().stdout).unwrap();
+    let common = |text: &str| -> Vec<String> {
+        text.lines().filter(|l| !l.starts_with("late real")).map(str::to_string).collect()
+    };
+    assert_eq!(common(&outputs[0]), common(&wanted));
+}
+
+/// The first line two outputs differ at.
+fn first_difference(got: &str, want: &str) -> String {
+    let (g, w): (Vec<&str>, Vec<&str>) = (got.lines().collect(), want.lines().collect());
+    match (0..g.len().max(w.len())).find(|&i| g.get(i) != w.get(i)) {
+        Some(at) => {
+            format!("line {}: got {:?}, want {:?} ({} and {} lines)", at + 1, g.get(at), w.get(at), g.len(), w.len())
+        }
+        None => "the same lines".into(),
+    }
+}
+
+/// The programs of `tests/libc`, one for each header of the C library.
+fn library_programs() -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(c_tests().join("libc"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "c"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The symbols an object needs from other files, sorted.
+fn needs(object: &[u8]) -> Vec<String> {
+    let info = macho::read(object).unwrap();
+    let mut all: Vec<String> = info.undefined().map(str::to_string).collect();
+    all.sort();
+    all
+}
+
+/// The memory functions: the importer copies and fills in line where
+/// ryvex-c calls them, and calls them where clang copied a structure.
+const MEMORY: [&str; 3] = ["_memcpy", "_memmove", "_memset"];
+
+/// The programs that use the C library, compiled by clang with the headers
+/// RYVEX has for macOS and imported, link for both architectures: `ld64.lld`
+/// binds to libSystem what they do not define. Nothing runs them: they are
+/// linked, never run. Without optimization the importer and ryvex-c need
+/// the same symbols for a program and name the same functions with variable
+/// arguments. The `long double` of x86-64 has 80 bits: the programs that
+/// compute with it are refused there, and say so.
+#[test]
+fn programs_of_the_c_library_link_for_macos() {
+    if !have("clang") || !support::have_linker() {
+        return;
+    }
+    let dir = TempDir::new("llvm-libc");
+    let include = dir.0.join("include");
+    std::fs::create_dir(&include).unwrap();
+    for (name, text) in ryvex_c::builtin_headers(Os::Macos) {
+        std::fs::write(include.join(name), text).unwrap();
+    }
+    let (mut links, mut refused, mut compared) = (0, vec![], 0);
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for path in library_programs() {
+            let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+            for (level, optimize) in [("-O0", false), ("-O2", true)] {
+                let what = format!("{name} for {} at {level}", arch.name());
+                let flags = [level, "-S", "-emit-llvm", "-nostdinc", "-I", include.to_str().unwrap()];
+                let ir = clang(&dir, arch, "program.ll", &path, &flags);
+                let m = match imported(&ir, arch, optimize) {
+                    Ok(m) => m,
+                    Err(e) if arch == Arch::X86_64 && e.contains("x86_fp80 (the `long double` of C") => {
+                        refused.push(what);
+                        continue;
+                    }
+                    Err(e) => panic!("{what}: {e}"),
+                };
+                let bytes = ryvex_codegen::write_object(&object(&m.module, &m.variadic, arch)).unwrap();
+                let needed = needs(&bytes);
+                let exe =
+                    ryvex_codegen::ld64::link_executable(arch, &[bytes]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let exe = support::Linked::new(exe);
+                assert_eq!(exe.info.filetype, 2, "{what}: MH_EXECUTE");
+                assert!(exe.address("main").is_some(), "{what}: no main");
+                let bound: Vec<&str> = exe.info.undefined().collect();
+                assert!(needed.iter().all(|n| bound.contains(&n.as_str())), "{what}: {needed:?} and {bound:?}");
+                assert!(needed.iter().any(|n| n == "_printf"), "{what}: {needed:?}");
+                links += 1;
+                if optimize {
+                    continue;
+                }
+                // The same source through ryvex-c.
+                let c = by_ryvex_c(&path, arch, ryvex_c::Level::O0);
+                let theirs = needs(&ryvex_codegen::write_object(&object(&c.module, &c.variadic, arch)).unwrap());
+                let other = |s: &String| !MEMORY.contains(&s.as_str());
+                let (ours, theirs): (Vec<_>, Vec<_>) =
+                    (needed.iter().filter(|s| other(s)).collect(), theirs.iter().filter(|s| other(s)).collect());
+                assert_eq!(ours, theirs, "{what}: the symbols needed");
+                if arch == Arch::Aarch64 {
+                    assert_eq!(m.variadic, c.variadic, "{what}: the functions with variable arguments");
+                }
+                compared += 1;
+            }
+        }
+    }
+    for what in &refused {
+        eprintln!("refused: {what} (long double of 80 bits)");
+    }
+    assert!(
+        links >= 17 * 2 + 20 && compared >= 17 + 10,
+        "{links} links, {compared} compared, {} refused",
+        refused.len()
+    );
+}

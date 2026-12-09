@@ -267,8 +267,8 @@ pub fn write(
         }
         Const::Float(x) => {
             match rty {
-                Ty::Float => bytes[at..at + 4].copy_from_slice(&(*x as f32).to_bits().to_le_bytes()),
-                Ty::Double => bytes[at..at + 8].copy_from_slice(&x.to_bits().to_le_bytes()),
+                Ty::Float => lay.order.write((*x as f32).to_bits() as u64, &mut bytes[at..at + 4]),
+                Ty::Double => lay.order.write(x.to_bits(), &mut bytes[at..at + 8]),
                 t => return Err(Error::new(0, format!("constants of type {} are not supported", show(t)))),
             }
             return Ok(());
@@ -280,9 +280,14 @@ pub fn write(
     }
     let size = lay.store_size(rty)? as usize;
     match eval(lay, aliases, ty, c)? {
+        // The low `size` bytes of the number, in the order of the target.
         Some(CVal::Int(x)) => {
             let le = x.to_le_bytes();
-            bytes[at..at + size].copy_from_slice(&le[..size]);
+            let field = &mut bytes[at..at + size];
+            field.copy_from_slice(&le[..size]);
+            if lay.order == ryvex_ir::ByteOrder::Big {
+                field.reverse();
+            }
             Ok(())
         }
         Some(CVal::Addr(symbol, addend)) => {

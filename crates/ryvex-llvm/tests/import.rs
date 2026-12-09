@@ -474,4 +474,9 @@ define i64 @main() {
         let out = interp::run(&m, "main", &[], 1_000_000).unwrap();
         assert_eq!(out.code, 42, "{}", arch.name());
     }
+    // Big-endian PowerPC64 and SPARC64 have backends, not conventions here.
+    for arch in [Arch::Ppc64, Arch::Sparc64] {
+        let e = ryvex_llvm::import(text, arch).expect_err(arch.name());
+        assert!(e.message.contains(&format!("importing LLVM IR for {}-linux is not supported", arch.name())), "{e}");
+    }
 }

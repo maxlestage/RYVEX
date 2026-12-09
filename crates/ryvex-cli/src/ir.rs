@@ -4,6 +4,7 @@
 //! `.jar`), compiled ahead of time: check, interpret, run in the JIT, compile
 //! to executables and objects.
 
+use ryvex_codegen::Target;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -12,11 +13,18 @@ ryvex ir: the RYVEX toolchain on files of the IR (.ry-ir)
 
 FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
 rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
-optimizer and backends do the rest. An executable built from LLVM IR is
-linked with the system C compiler (cc), so it can use libc; one from C++
-with c++, for the C++ runtime; one from Swift (swiftc -emit-ir, x86-64)
-with swiftc, for the Swift runtime. Exceptions of C++ and panics of Rust
-unwind in the code for x86-64, AArch64 and RISC-V Linux.
+optimizer and backends do the rest. A module is built for the target its
+triple names, whose calling conventions it follows: Linux on every
+architecture below but ppc64 and sparc64, Windows on x86-64 (the triples of MSVC and of MinGW)
+and macOS on both of its architectures. A Linux executable is linked with
+the system C compiler (cc), so it can use libc; one from C++ with c++, for
+the C++ runtime; one from Swift (swiftc -emit-ir, x86-64) with swiftc, for
+the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
+library imported from msvcrt.dll, and a macOS one by ld64.lld with
+libSystem, as ryvex cc links them. Exceptions of C++ and panics of Rust
+unwind in the code for x86-64, AArch64 and RISC-V Linux; they are refused
+elsewhere (Rust: -C panic=abort), as are the 80-bit long double of x86-64
+and the exceptions of the Microsoft C++ library.
 
 FILE may also be a WebAssembly module (.wasm): it is validated and compiled
 ahead of time, with bounds checks and wasm traps, its start function, and
@@ -224,9 +232,11 @@ fn is_llvm(path: &str) -> bool {
     path.ends_with(".ll")
 }
 
-/// The target of a file: the one its LLVM triple names, or this host's.
-fn default_arch(path: &str) -> ryvex_codegen::Arch {
-    let host = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
+/// The target of a file: the one its LLVM triple names (its architecture,
+/// and Windows or macOS when it says so), or this host.
+fn default_target(path: &str) -> Target {
+    let arch = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
+    let host = Target::new(arch, ryvex_codegen::Os::host().unwrap_or_default());
     if !is_llvm(path) {
         return host;
     }
@@ -234,19 +244,29 @@ fn default_arch(path: &str) -> ryvex_codegen::Arch {
     text.lines()
         .find_map(|l| l.strip_prefix("target triple = \""))
         .and_then(|rest| rest.split('"').next())
-        .and_then(ryvex_llvm::triple_arch)
+        .and_then(ryvex_llvm::triple_target)
         .unwrap_or(host)
 }
 
 fn read(path: &str) -> Result<ryvex_ir::Module, String> {
-    read_for(path, default_arch(path))
+    read_for(path, default_target(path))
 }
 
-/// Reads and verifies a module; LLVM IR is imported for `arch`, since its
-/// layout and calling conventions depend on the target, and WebAssembly in
-/// its byte order: the memory of a module is little-endian everywhere. The
-/// data of a Java program is written in the byte order of the target.
-fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, String> {
+/// Imports and verifies a module of LLVM IR for `target`: its layout and
+/// its calling conventions are those of the architecture and of the system.
+fn read_llvm(path: &str, target: Target) -> Result<ryvex_llvm::Imported, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let imported = ryvex_llvm::import_for(&text, target).map_err(|e| format!("{path}: {e}"))?;
+    ryvex_ir::verify::module(&imported.module).map_err(|e| format!("{path}: {e}"))?;
+    Ok(imported)
+}
+
+/// Reads and verifies a module; LLVM IR is imported for `target`, and
+/// WebAssembly in the byte order of its architecture: the memory of a module
+/// is little-endian everywhere. The data of a Java program is written in the
+/// byte order of the target.
+fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, String> {
+    let arch = target.arch;
     if path.ends_with(".wasm") {
         let options = ryvex_wasm_import::Options { byte_order: arch.byte_order(), ..Default::default() };
         return read_wasm(path, &options);
@@ -254,12 +274,11 @@ fn read_for(path: &str, arch: ryvex_codegen::Arch) -> Result<ryvex_ir::Module, S
     if is_java(path) {
         return read_java(path, arch.byte_order());
     }
+    if is_llvm(path) {
+        return Ok(read_llvm(path, target)?.module);
+    }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let m = if is_llvm(path) {
-        ryvex_llvm::import(&text, arch).map_err(|e| format!("{path}: {e}"))?
-    } else {
-        ryvex_ir::parse::module(&text).map_err(|e| format!("{path}: {e}"))?
-    };
+    let m = ryvex_ir::parse::module(&text).map_err(|e| format!("{path}: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
     Ok(m)
 }
@@ -310,27 +329,26 @@ fn take_level(args: &mut Vec<String>, default: ryvex_opt::Level) -> ryvex_opt::L
 
 /// Reads, verifies and optimizes a module.
 fn read_opt(path: &str, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, String> {
-    read_opt_for(path, default_arch(path), level)
+    read_opt_for(path, default_target(path), level)
 }
 
-/// Reads, verifies and optimizes a module for an architecture: the
-/// optimizer reads the bytes of values in its order.
-fn read_opt_for(path: &str, arch: ryvex_codegen::Arch, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, String> {
-    let mut m = read_for(path, arch)?;
-    ryvex_opt::optimize_for(&mut m, level, arch.byte_order());
+/// Reads, verifies and optimizes a module for a target: the optimizer reads
+/// the bytes of values in the order of its architecture.
+fn read_opt_for(path: &str, target: Target, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, String> {
+    let mut m = read_for(path, target)?;
+    ryvex_opt::optimize_for(&mut m, level, target.arch.byte_order());
     Ok(m)
 }
 
-/// Takes `--target TARGET` out of the arguments: the architecture it names.
-fn take_target(args: &mut Vec<String>) -> Result<Option<ryvex_codegen::Arch>, String> {
+/// Takes `--target TARGET` out of the arguments.
+fn take_target(args: &mut Vec<String>) -> Result<Option<Target>, String> {
     let Some(i) = args.iter().position(|a| a == "--target") else { return Ok(None) };
     if i + 1 >= args.len() {
         return Err("--target needs a target".into());
     }
     let name = args.remove(i + 1);
     args.remove(i);
-    let target = ryvex_codegen::Target::parse(&name).ok_or(format!("unknown target {name}"))?;
-    Ok(Some(target.arch))
+    Ok(Some(Target::parse(&name).ok_or(format!("unknown target {name}"))?))
 }
 
 pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
@@ -364,7 +382,8 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         }
         "opt" => {
             let level = take_level(&mut args, ryvex_opt::Level::O2);
-            let arch = take_target(&mut args)?.unwrap_or_else(|| default_arch(&file));
+            let target = take_target(&mut args)?.unwrap_or_else(|| default_target(&file));
+            let arch = target.arch;
             let mut passes: Vec<String> = vec![];
             let mut plugins: Vec<String> = vec![];
             while !args.is_empty() {
@@ -379,7 +398,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
                 let info = registry.load_plugin(p).map_err(|e| e.to_string())?;
                 eprintln!("     ryvex loaded plugin {} {} ({})", info.name, info.version, info.passes.join(", "));
             }
-            let mut m = read_for(&file, arch)?;
+            let mut m = read_for(&file, target)?;
             if passes.is_empty() {
                 // The optimizer, then every pass of the plugins.
                 ryvex_opt::optimize_for(&mut m, level, arch.byte_order());
@@ -394,8 +413,9 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             let trace = args.iter().any(|a| a == "--trace");
             args.retain(|a| a != "--trace");
             let level = take_level(&mut args, ryvex_opt::Level::O0);
-            let arch = take_target(&mut args)?.unwrap_or_else(|| default_arch(&file));
-            let m = read_opt_for(&file, arch, level)?;
+            let target = take_target(&mut args)?.unwrap_or_else(|| default_target(&file));
+            let arch = target.arch;
+            let m = read_opt_for(&file, target, level)?;
             let entry = m.function("main").ok_or("no function @main")?;
             let values: Vec<u64> = args
                 .iter()
@@ -472,8 +492,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         // The lines of the text are those of the module as written.
         level = ryvex_opt::Level::O0;
     }
-    let mut arch = default_arch(file);
-    let mut os = ryvex_codegen::Os::host().unwrap_or_default();
+    let Target { mut arch, mut os } = default_target(file);
     let mut out: Option<PathBuf> = None;
     let mut object = false;
     while !args.is_empty() {
@@ -489,18 +508,22 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    let target = ryvex_codegen::Target::new(arch, os);
+    let target = Target::new(arch, os);
     let linux = os == ryvex_codegen::Os::Linux || arch == ryvex_codegen::Arch::Wasm32;
-    if !linux && is_llvm(file) {
-        // The importer lowers calls with the conventions of Linux.
-        return Err(format!("LLVM IR is compiled for Linux targets, not for {} yet", target.name()));
-    }
+    // What the code generation for macOS is told about the calls of a module
+    // of LLVM IR.
+    let mut variadic = vec![];
     let m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         let mut m = read_wasm(file, &wasm_program_options(object, arch, os))?;
         ryvex_opt::optimize_for(&mut m, level, arch.byte_order());
         m
+    } else if is_llvm(file) {
+        let mut imported = read_llvm(file, target)?;
+        ryvex_opt::optimize_for(&mut imported.module, level, arch.byte_order());
+        variadic = imported.variadic;
+        imported.module
     } else {
-        read_opt_for(file, arch, level)?
+        read_opt_for(file, target, level)?
     };
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let windows = os == ryvex_codegen::Os::Windows;
@@ -519,13 +542,21 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         if debug {
             return Err("-g is for files of the RYVEX IR".into());
         }
-        link_with_cc(&m, arch, &out)?;
-        let linker = if m.functions.iter().any(|f| f.uses_swift()) {
-            "swiftc"
-        } else if uses_cxx(&m) {
-            "c++"
+        let linker = if !linux {
+            let bytes = llvm_program(&m, &variadic, target, false).map_err(|e| e.0)?;
+            std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
+            if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }
         } else {
-            "cc"
+            link_with_cc(&m, arch, &out)?;
+            if m.functions.iter().any(|f| f.uses_swift()) {
+                "swiftc"
+            } else if uses_cxx(&m) {
+                "c++"
+            } else {
+                "cc"
+            }
         };
         eprintln!("     ryvex wrote {} ({}, linked by {linker})", out.display(), target.name());
         return Ok(ExitCode::SUCCESS);
@@ -539,6 +570,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
         ryvex_debug::native::executable(&m, &text, &name, &dir)?
+    } else if is_llvm(file) && !linux {
+        llvm_program(&m, &variadic, target, object).map_err(|e| e.0)?
     } else {
         crate::targets::compile_for(&m, target, object).map_err(|e| e.0)?
     };
@@ -549,6 +582,44 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     eprintln!("     ryvex wrote {} ({})", out.display(), target.name());
     Ok(ExitCode::SUCCESS)
+}
+
+/// The object or the executable of a module imported from LLVM IR for
+/// Windows or macOS: a program from an LLVM front-end expects the C library
+/// of its system. For Windows RYVEX links the executable itself, what the
+/// module does not define imported from msvcrt.dll; for macOS `ld64.lld`
+/// links it with libSystem. `variadic` is what the importer says about the
+/// functions with variable arguments the module calls.
+fn llvm_program(
+    m: &ryvex_ir::Module,
+    variadic: &[(String, usize)],
+    target: Target,
+    object: bool,
+) -> ryvex_codegen::Result<Vec<u8>> {
+    use ryvex_codegen::{Arch, Backend, Os};
+    if !object && m.function("main").is_none() {
+        return Err(ryvex_codegen::Error("no main function".into()));
+    }
+    match (target.os, target.arch) {
+        (Os::Macos, Arch::Aarch64 | Arch::X86_64) => {
+            let obj = if target.arch == Arch::Aarch64 {
+                let mut table = ryvex_a64::darwin::Variadic::new();
+                for (name, named) in variadic {
+                    table.add(name, *named);
+                }
+                ryvex_a64::darwin::compile(m, &table)?
+            } else {
+                ryvex_x64::X64.compile_for(m, Os::Macos)?
+            };
+            let bytes = ryvex_codegen::write_object(&obj)?;
+            if object { Ok(bytes) } else { ryvex_codegen::ld64::link_executable(target.arch, &[bytes]) }
+        }
+        (Os::Windows, Arch::X86_64) if object => {
+            ryvex_codegen::write_object(&ryvex_x64::X64.compile_for(m, Os::Windows)?)
+        }
+        (Os::Windows, Arch::X86_64) => ryvex_x64::win64::compile_c_executable(m, &[]),
+        _ => Err(ryvex_codegen::Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
+    }
 }
 
 /// Whether a module needs the C++ runtime: it names, without defining it,
