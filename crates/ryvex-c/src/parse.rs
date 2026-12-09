@@ -14,7 +14,7 @@ use crate::consteval;
 use crate::diag::{Error, Loc, Result};
 use crate::lex::{Kind, Token};
 use crate::types::*;
-use ryvex_codegen::Arch;
+use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::Linkage;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -165,6 +165,8 @@ struct Attrs {
     packed: bool,
     /// `inline` among the specifiers.
     inline: bool,
+    /// `__declspec(dllimport)`: defined in a library of Windows.
+    dllimport: bool,
 }
 
 /// A declarator: the name, its place, the type, and the names of the
@@ -185,6 +187,7 @@ pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
     arch: Arch,
+    os: Os,
     pub types: Types,
     scopes: Vec<Scope>,
     unit: Unit,
@@ -207,9 +210,15 @@ pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
     Err(Error::new(loc, msg))
 }
 
-/// Parses and checks the tokens of a translation unit.
+/// Parses and checks the tokens of a translation unit, for Linux on `arch`.
 pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Error>> {
-    let mut p = Parser::new(tokens, arch);
+    parse_for(tokens, Target::new(arch, Os::Linux))
+}
+
+/// Parses and checks the tokens of a translation unit, with the types of a
+/// target.
+pub fn parse_for(tokens: Vec<Token>, target: Target) -> std::result::Result<Unit, Vec<Error>> {
+    let mut p = Parser::new(tokens, target);
     match p.unit() {
         Ok(()) => {
             let mut unit = std::mem::take(&mut p.unit);
@@ -221,20 +230,23 @@ pub fn parse(tokens: Vec<Token>, arch: Arch) -> std::result::Result<Unit, Vec<Er
 }
 
 impl Parser {
-    pub fn new(toks: Vec<Token>, arch: Arch) -> Parser {
+    pub fn new(toks: Vec<Token>, target: Target) -> Parser {
         let end = toks.last().map_or(Loc::default(), |t| t.loc);
+        let (arch, os) = (target.arch, target.os);
         let mut p = Parser {
             toks,
             pos: 0,
             arch,
-            types: Types::default(),
+            os,
+            types: Types { ms_layout: os == Os::Windows, ..Types::default() },
             scopes: vec![Scope::default()],
             unit: Unit::default(),
             globals: HashMap::new(),
             fctx: None,
             counter: 0,
             last_params: vec![],
-            char_signed: arch == Arch::X86_64,
+            // Unsigned on Linux except on x86-64; signed on macOS and Windows.
+            char_signed: arch == Arch::X86_64 || os != Os::Linux,
             static_funcs: HashSet::new(),
             external_decls: HashSet::new(),
             eof: Token::eof(Loc::default()),
@@ -350,6 +362,32 @@ impl Parser {
         Type::char_type(self.char_signed)
     }
 
+    /// Whether `long` has 32 bits and pointers 64 (LLP64): Windows.
+    fn llp64(&self) -> bool {
+        self.os == Os::Windows
+    }
+
+    /// `long` on the target.
+    fn long_kind(&self) -> IntKind {
+        if self.llp64() { IntKind::Long32 } else { IntKind::Long }
+    }
+
+    /// `size_t`: the type of `sizeof`.
+    fn size_type(&self) -> Type {
+        if self.llp64() { Type::Int(IntKind::LongLong, false) } else { ULONG }
+    }
+
+    /// `ptrdiff_t`: the type of the difference of two pointers.
+    fn ptrdiff_type(&self) -> Type {
+        if self.llp64() { Type::Int(IntKind::LongLong, true) } else { LONG }
+    }
+
+    /// Whether `va_list` is a pointer to the variable arguments, 8 bytes
+    /// each (Windows, macOS on Apple Silicon), not a structure.
+    fn va_list_is_pointer(&self) -> bool {
+        crate::abi::Conv::of(Target::new(self.arch, self.os)).is_some_and(|c| c.va_list_is_pointer())
+    }
+
     fn size_of(&self, t: &Type) -> u64 {
         self.types.size(t)
     }
@@ -421,8 +459,12 @@ impl Parser {
         loop {
             let d = self.declarator(base.clone())?;
             let (asm_name, more) = self.decl_suffix()?;
-            let attrs =
-                Attrs { align: attrs.align.max(more.align), packed: attrs.packed || more.packed, inline: attrs.inline };
+            let attrs = Attrs {
+                align: attrs.align.max(more.align),
+                packed: attrs.packed || more.packed,
+                inline: attrs.inline,
+                dllimport: attrs.dllimport || more.dllimport,
+            };
             let Some((name, loc)) = d.name.clone() else {
                 return err(self.loc(), "expected the name of a declaration");
             };
@@ -501,6 +543,17 @@ impl Parser {
                 let (bytes, _) = self.string_literal()?;
                 self.expect(")")?;
                 let s = String::from_utf8_lossy(&bytes[..bytes.len() - 1]).into_owned();
+                // A label is the name of the symbol itself, and the writer
+                // of Mach-O puts the underscore of C before every name.
+                let s = match self.os {
+                    Os::Macos => match s.strip_prefix('_') {
+                        Some(rest) => rest.to_string(),
+                        None => {
+                            return err(self.loc(), "a label of asm without a leading underscore on macOS");
+                        }
+                    },
+                    _ => s,
+                };
                 name = Some(s.into());
             } else if self.is("__attribute__") || self.is("__attribute") {
                 self.attribute(&mut attrs)?;
@@ -525,7 +578,8 @@ impl Parser {
             let t = self.next();
             let name = t.text.trim_matches('_').to_string();
             if self.is("(") {
-                if name == "aligned" {
+                // `__declspec(align(n))` is read as an attribute.
+                if name == "aligned" || name == "align" {
                     self.pos += 1;
                     let e = self.cond_expr()?;
                     match consteval::int(&e, &self.types) {
@@ -538,6 +592,8 @@ impl Parser {
                 }
             } else if name == "aligned" {
                 attrs.align = attrs.align.max(16);
+            } else if name == "dllimport" {
+                attrs.dllimport = true;
             } else if name == "packed" {
                 attrs.packed = true;
             }
@@ -697,7 +753,7 @@ impl Parser {
                         }
                         Type::Int(IntKind::Int, is_signed)
                     }
-                    (0, 0, 0, 0, 0 | 1, 1, 0, 0) => Type::Int(IntKind::Long, is_signed),
+                    (0, 0, 0, 0, 0 | 1, 1, 0, 0) => Type::Int(self.long_kind(), is_signed),
                     (0, 0, 0, 0, 0 | 1, 2, 0, 0) => Type::Int(IntKind::LongLong, is_signed),
                     (0, 0, 0, 0, 0, 0, 1, 0) if signed + unsigned == 0 => Type::Float,
                     (0, 0, 0, 0, 0, 0, 0, 1) if signed + unsigned == 0 => Type::Double(false),
@@ -711,6 +767,9 @@ impl Parser {
 
     /// The type of `__builtin_va_list` on the target.
     fn va_list_type(&mut self) -> Type {
+        if self.va_list_is_pointer() {
+            return Type::ptr(Type::char_type(true));
+        }
         match self.arch {
             Arch::X86_64 => {
                 // struct { unsigned gp_offset, fp_offset; void *overflow_arg_area, *reg_save_area; }[1]
@@ -925,7 +984,10 @@ impl Parser {
         // GCC does), else int; long when int is too small.
         let min = values.iter().map(|v| v.1).min().unwrap_or(0);
         let max = values.iter().map(|v| v.1).max().unwrap_or(0);
-        let ty = if min >= 0 {
+        let ty = if self.os == Os::Windows {
+            // Always int, as the Microsoft compiler has it.
+            INT
+        } else if min >= 0 {
             if max <= u32::MAX as i64 { UINT } else { ULONG }
         } else if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
             INT
@@ -1160,6 +1222,9 @@ impl Parser {
         g.align = g.align.max(attrs.align);
         if defines {
             self.globals.get_mut(&sym).expect("added").defined = true;
+            self.unit.dllimports.remove(&sym);
+        } else if attrs.dllimport && self.os == Os::Windows && !self.globals[&sym].defined {
+            self.unit.dllimports.insert(sym.clone());
         }
         if has_init {
             self.pos += 1;
@@ -1316,7 +1381,8 @@ impl Parser {
                 self.declare_function(&name, &sym, f.clone(), loc)?;
             } else if storage == Storage::Extern {
                 let sym = asm_name.unwrap_or(name.clone());
-                self.global_var(name, sym, d.ty, storage, Attrs { align, packed: false, inline: false }, loc)?;
+                let dllimport = attrs.dllimport || more.dllimport;
+                self.global_var(name, sym, d.ty, storage, Attrs { align, dllimport, ..Attrs::default() }, loc)?;
             } else if storage == Storage::Static {
                 // A static local: a global of its own name.
                 let fname = self.fctx().name.clone();

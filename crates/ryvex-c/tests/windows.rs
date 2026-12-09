@@ -1,0 +1,474 @@
+//! C for Windows on x86-64, run under wine:
+//!
+//! - programs compiled by ryvex-c at -O0 and -O2 and linked by RYVEX, the
+//!   C library imported from `msvcrt.dll`, against the same programs
+//!   compiled by clang for Windows and linked by `lld-link` with the same
+//!   library: what they print and their exit status;
+//! - the calling convention between ryvex-c and clang: the two sides of
+//!   `abi/abi.c` compiled by one and the other in the four combinations,
+//!   linked by `lld-link`, and both by ryvex-c linked by RYVEX. Whatever
+//!   compiles a side, the program prints the same;
+//! - what an executable imports, and what is refused when it is linked
+//!   (these need no tool).
+//!
+//! No test runs on Windows itself. The tests that run programs are skipped,
+//! with a message, without clang, `lld-link`, `llvm-dlltool` or wine.
+//!
+//! The headers of `tests/windows/include` stand for those of a Windows SDK,
+//! which RYVEX does not have: they declare what the programs use of
+//! `msvcrt.dll`, and are given to ryvex-c and to clang alike.
+//!
+//! `RYVEX_C_ONLY=name` runs only the programs whose file name contains
+//! `name`.
+
+use ryvex_c::{Arch, Level, Options, Os, Target};
+use ryvex_codegen::{Backend, Object, msvcrt, pe, windows};
+use ryvex_x64::{X64, win64};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+
+const LEVELS: [Level; 2] = [Level::O0, Level::O2];
+
+/// The functions of C99 the programs use that `msvcrt.dll` does not have:
+/// they come from the newer C library of Windows.
+const UCRT: &str = "ucrtbase.dll";
+const UCRT_FUNCTIONS: [&str; 5] = ["round", "trunc", "hypot", "cbrt", "lround"];
+
+/// The programs of `tests/c` that are not run for Windows.
+const NOT_FOR_WINDOWS: [(&str, &str); 3] = [
+    ("externs.c", "uses the variables of POSIX (optind, environ)"),
+    ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
+    ("int_arith.c", "shifts a long by more than its 32 bits: any result is right"),
+];
+
+/// The entry of the programs `lld-link` links, as the one RYVEX gives its
+/// own (see `ryvex_codegen::msvcrt`). `_fltused` is what the objects of the
+/// Microsoft convention name when they use floats.
+const START: &str = "
+int __getmainargs(int *, char ***, char ***, int, int *);
+void exit(int);
+int main(int, char **, char **);
+int _fltused = 0x9875;
+void start(void) {
+    int argc, mode = 0;
+    char **argv, **env;
+    __getmainargs(&argc, &argv, &env, 0, &mode);
+    exit(main(argc, argv, env));
+}
+";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!("ryvex-c-windows-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.path(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Whether a tool is installed (`llvm-dlltool` knows no `--version`, and
+/// fails on it).
+fn have(tool: &str) -> bool {
+    Command::new(tool).arg("--version").output().is_ok()
+}
+
+/// Wine, where it is installed: in the path, or where Debian puts it.
+fn wine() -> Option<PathBuf> {
+    ["wine64", "wine", "/usr/lib/wine/wine64"].into_iter().find(|w| have(w)).map(PathBuf::from)
+}
+
+/// Wine, if the tools that build the programs of reference are there too;
+/// says which one is missing.
+fn tools(test: &str) -> Option<PathBuf> {
+    if let Some(missing) = ["clang", "lld-link", "llvm-dlltool"].into_iter().find(|t| !have(t)) {
+        eprintln!("{test}: no {missing}: skipped");
+        return None;
+    }
+    let wine = wine();
+    if wine.is_none() {
+        eprintln!("{test}: no wine: skipped");
+    }
+    wine
+}
+
+/// Runs a command that must succeed.
+fn run(cmd: &mut Command) {
+    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}\n{}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// What a program printed, on its output and for errors, and its status.
+type Outcome = (String, String, Option<i32>);
+
+/// Runs a Windows program in its directory, with two arguments. One at a
+/// time: the first run sets wine up.
+fn run_wine(wine: &Path, exe: &Path) -> Outcome {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    // What the program prints goes to files: the server wine starts on its
+    // first run inherits a pipe, and holds it open for seconds after the
+    // program has ended.
+    let (stdout, stderr) = (exe.with_extension("stdout"), exe.with_extension("stderr"));
+    let file = |path: &Path| std::fs::File::create(path).unwrap();
+    // Wine 9 stops at once when TMPDIR is set.
+    let status = Command::new(wine)
+        .arg(exe)
+        .args(["one", "two words"])
+        .current_dir(exe.parent().unwrap())
+        .stdin(std::process::Stdio::null())
+        .stdout(file(&stdout))
+        .stderr(file(&stderr))
+        .env("WINEDEBUG", "-all")
+        .env_remove("TMPDIR")
+        .status()
+        .unwrap();
+    // The C library ends its lines with a carriage return, `WriteFile` does
+    // not; and what wine says of its own set-up is not the program's.
+    let text = |path: &Path| -> String {
+        let text = String::from_utf8_lossy(&std::fs::read(path).unwrap()).replace('\r', "");
+        text.lines().filter(|l| !l.starts_with("wine: ")).map(|l| format!("{l}\n")).collect()
+    };
+    (text(&stdout), text(&stderr), status.code())
+}
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests")
+}
+
+fn include() -> PathBuf {
+    root().join("windows/include")
+}
+
+/// A C file compiled by ryvex-c for Windows.
+fn compiled(path: &Path, level: Level, defines: &[&str]) -> ryvex_ir::Module {
+    let mut options = Options::for_target(Target::new(Arch::X86_64, Os::Windows), level);
+    options.include_dirs.push(include());
+    for d in defines {
+        options.define(d);
+    }
+    ryvex_c::compile(path, &options).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn compiled_text(text: &str) -> Result<ryvex_ir::Module, String> {
+    let options = Options::for_target(Target::new(Arch::X86_64, Os::Windows), Level::O2);
+    ryvex_c::compile_str("test.c", text, &options).map_err(|e| e.to_string())
+}
+
+fn object(m: &ryvex_ir::Module) -> Object {
+    let obj = X64.compile_for(m, Os::Windows).unwrap();
+    assert_eq!(obj.os, Os::Windows);
+    obj
+}
+
+/// What `lld-link` links the programs of reference with: the entry, and
+/// import libraries for the two C libraries, made from the tables of RYVEX.
+struct Reference {
+    dir: TempDir,
+}
+
+impl Reference {
+    fn new(name: &str) -> Reference {
+        let dir = TempDir::new(name);
+        let mut def = format!("LIBRARY {}\nEXPORTS\n", msvcrt::DLL);
+        for f in msvcrt::functions() {
+            def += &format!("{f}\n");
+        }
+        for v in msvcrt::variables() {
+            def += &format!("{v} DATA\n");
+        }
+        dir.write("msvcrt.def", def);
+        dir.write("ucrt.def", format!("LIBRARY {UCRT}\nEXPORTS\n{}\n", UCRT_FUNCTIONS.join("\n")));
+        for lib in ["msvcrt", "ucrt"] {
+            let (def, out) = (dir.path(&format!("{lib}.def")), dir.path(&format!("{lib}.lib")));
+            run(Command::new("llvm-dlltool").args(["-m", "i386:x86-64", "-d"]).arg(def).arg("-l").arg(out));
+        }
+        let reference = Reference { dir };
+        let start = reference.dir.write("start.c", START);
+        reference.clang(&start, "start.obj", "-O1", &[]);
+        reference
+    }
+
+    /// Compiles a C file with clang for Windows. It reads no header but its
+    /// own and those of the tests; a large frame is not probed by a function
+    /// of a library the program does not have; and the names of POSIX the
+    /// programs without a C library use are those of `msvcrt.dll`.
+    fn clang(&self, source: &Path, out: &str, level: &str, defines: &[&str]) -> PathBuf {
+        let out = self.dir.path(out);
+        run(Command::new("clang")
+            .args(["--target=x86_64-pc-windows-msvc", "-ffreestanding", "-fno-builtin", "-mno-stack-arg-probe", "-w"])
+            .args(["-Dwrite=_write", level, "-c", "-I"])
+            .arg(include())
+            .args(defines.iter().map(|d| format!("-D{d}")))
+            .arg(source)
+            .arg("-o")
+            .arg(&out));
+        out
+    }
+
+    /// Links objects into a program, with the entry and the C libraries.
+    fn link(&self, objects: &[PathBuf], out: &str) -> PathBuf {
+        let out = self.dir.path(out);
+        let mut cmd = Command::new("lld-link");
+        cmd.args(["/nologo", "/subsystem:console", "/entry:start", "/nodefaultlib"]);
+        cmd.arg(format!("/out:{}", out.display())).args(objects);
+        cmd.args(["start.obj", "ucrt.lib", "msvcrt.lib"].map(|f| self.dir.path(f)));
+        run(&mut cmd);
+        out
+    }
+}
+
+/// The programs of `tests/c` that suit Windows, and those written for it.
+fn programs() -> Vec<PathBuf> {
+    let only = std::env::var("RYVEX_C_ONLY").unwrap_or_default();
+    let mut all = vec![];
+    for dir in ["c", "windows/c"] {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(root().join(dir))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "c"))
+            .filter(|p| !NOT_FOR_WINDOWS.iter().any(|(name, _)| p.ends_with(name)))
+            .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&only))
+            .collect();
+        found.sort();
+        all.extend(found);
+    }
+    all
+}
+
+/// Whole programs: compiled by ryvex-c and linked by RYVEX, they print and
+/// return what the programs of clang and `lld-link` do.
+#[test]
+fn programs_run_like_those_of_clang() {
+    let Some(wine) = tools("programs") else { return };
+    let reference = Reference::new("programs");
+    let ucrt = [pe::Dll { name: UCRT, functions: &UCRT_FUNCTIONS }];
+    let mut failures = vec![];
+    let mut runs = 0;
+    for path in programs() {
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let object = reference.clang(&path, &format!("{name}.ref.obj"), "-O0", &[]);
+        let want = run_wine(&wine, &reference.link(&[object], &format!("{name}.ref.exe")));
+        assert!(!want.0.is_empty(), "{name}: the program of reference prints nothing: {want:?}");
+        for level in LEVELS {
+            let module = compiled(&path, level, &[]);
+            let exe = win64::compile_c_executable(&module, &ucrt).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let got = run_wine(&wine, &reference.dir.write(&format!("{name}-{level:?}.exe"), exe));
+            runs += 1;
+            if got != want {
+                failures.push(format!("{name} at {level:?}: got {got:?}\nwant {want:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} of {runs} runs differ:\n{}", failures.len(), failures.join("\n"));
+    if std::env::var("RYVEX_C_ONLY").is_err() {
+        assert!(runs >= 40, "{runs} runs");
+    }
+}
+
+/// The convention of Windows between ryvex-c and clang, in both directions
+/// and at both levels: structures of every size and kind as arguments and
+/// results (in a register when they have 1, 2, 4 or 8 bytes, through an
+/// address otherwise), scalars of every type in registers and on the stack,
+/// variable arguments, lists of arguments, calls through addresses.
+#[test]
+fn ryvex_c_and_clang_call_each_other_with_the_convention_of_windows() {
+    let Some(wine) = tools("calls between ryvex-c and clang") else { return };
+    let reference = Reference::new("abi");
+    let abi = root().join("abi/abi.c");
+    let support = root().join("abi/windows_support.c");
+    let sides = [&["SIDE_A"][..], &[]];
+    let by_clang =
+        [reference.clang(&abi, "a.clang.obj", "-O1", sides[0]), reference.clang(&abi, "b.clang.obj", "-O1", sides[1])];
+    let around = reference.clang(&support, "support.obj", "-O1", &[]);
+    // Both sides by clang: what the others must print.
+    let want = run_wine(&wine, &reference.link(&[by_clang[0].clone(), by_clang[1].clone(), around.clone()], "cc.exe"));
+    let lines = want.0.lines().count();
+    assert!(lines > 600, "{lines} lines: {want:?}");
+    assert_eq!(want.2, Some((lines % 100 + 1) as i32));
+    for level in LEVELS {
+        let modules = sides.map(|defines| compiled(&abi, level, defines));
+        let by_ryvex = ["a", "b"].map(|side| format!("{side}.{level:?}.obj"));
+        let by_ryvex = [0, 1]
+            .map(|i| reference.dir.write(&by_ryvex[i], ryvex_codegen::write_object(&object(&modules[i])).unwrap()));
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
+            let name = format!("{}{}-{level:?}.exe", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let got = run_wine(&wine, &reference.link(&[pick(a, 0), pick(b, 1), around.clone()], &name));
+            assert_eq!(got, want, "{name}: side A by {}, side B by {}", who(a), who(b));
+        }
+        // Everything by RYVEX, its linker included: three objects, the
+        // entry in the one that has `main`.
+        let mut program = compiled(&support, level, &[]);
+        msvcrt::add_start(&mut program).unwrap();
+        let objects = [object(&program), object(&modules[0]), object(&modules[1])];
+        let exports: Vec<&str> = msvcrt::functions().collect();
+        let dlls = [pe::Dll { name: msvcrt::DLL, functions: &exports }];
+        let exe = pe::link_executable_with(&objects, msvcrt::START, &dlls).unwrap();
+        let got = run_wine(&wine, &reference.dir.write(&format!("ryvex-{level:?}.exe"), exe));
+        assert_eq!(got, want, "all by RYVEX at {level:?}");
+    }
+}
+
+fn who(ryvex: bool) -> &'static str {
+    if ryvex { "ryvex-c" } else { "clang" }
+}
+
+/// The libraries an executable imports and the symbols it takes from each,
+/// as `llvm-readobj` reads them; `None`, with a message, without it.
+fn imports(name: &str, exe: &[u8]) -> Option<Vec<(String, Vec<String>)>> {
+    if !have("llvm-readobj") {
+        eprintln!("{name}: no llvm-readobj: the imports are not read");
+        return None;
+    }
+    let dir = TempDir::new(name);
+    let out = Command::new("llvm-readobj").arg("--coff-imports").arg(dir.write("program.exe", exe)).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "llvm-readobj: {}", String::from_utf8_lossy(&out.stderr));
+    let mut found: Vec<(String, Vec<String>)> = vec![];
+    for line in String::from_utf8_lossy(&out.stdout).lines().map(str::trim) {
+        if let Some(dll) = line.strip_prefix("Name: ") {
+            found.push((dll.to_string(), vec![]));
+        } else if let Some(symbol) = line.strip_prefix("Symbol: ") {
+            let symbol = symbol.split(' ').next().unwrap().to_string();
+            found.last_mut().expect("a library").1.push(symbol);
+        }
+    }
+    for (_, symbols) in &mut found {
+        symbols.sort();
+    }
+    Some(found)
+}
+
+/// An executable imports what its module uses and nothing else: from
+/// `msvcrt.dll`, from the libraries it is given, and from `kernel32.dll`
+/// for the requests to the system.
+#[test]
+fn an_executable_imports_what_the_program_uses() {
+    let hello = compiled_text("int printf(const char *, ...);\nint main(void) { printf(\"hi\\n\"); return 3; }\n");
+    let exe = win64::compile_c_executable(&hello.unwrap(), &[]).unwrap();
+    assert_eq!(&exe[..2], b"MZ");
+    if let Some(found) = imports("imports-hello", &exe) {
+        let wanted = ["__getmainargs", "exit", "printf"].map(String::from).to_vec();
+        assert_eq!(found, [(msvcrt::DLL.to_string(), wanted)]);
+    }
+
+    // A function `msvcrt.dll` does not have, from the library that has it;
+    // a variable, through the address the loader writes; a request to the
+    // system.
+    let text = "
+double round(double);
+double sqrt(double);
+__declspec(dllimport) extern int _fmode;
+int main(int argc, char **argv) {
+    __ryvex_write(1, \"x\", 1);
+    return (int)(round(2.5) + sqrt(argc)) + _fmode;
+}
+";
+    let module = compiled_text(text).unwrap();
+    let ucrt = [pe::Dll { name: UCRT, functions: &["round"] }];
+    let exe = win64::compile_c_executable(&module, &ucrt).unwrap();
+    if let Some(found) = imports("imports-several", &exe) {
+        let names = |symbols: &[&str]| symbols.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                (UCRT.to_string(), names(&["round"])),
+                (msvcrt::DLL.to_string(), names(&["__getmainargs", "_fmode", "exit", "sqrt"])),
+                (windows::KERNEL32.to_string(), names(&["GetStdHandle", "WriteFile"])),
+            ]
+        );
+    }
+    // Without that library the function is refused, here and not when the
+    // program is loaded.
+    let refused = win64::compile_c_executable(&module, &[]).unwrap_err().0;
+    assert!(refused.contains("round") && refused.contains(msvcrt::DLL), "{refused}");
+}
+
+/// What cannot be linked is told when the program is linked.
+#[test]
+fn symbols_no_library_has_are_refused() {
+    let link =
+        |text: &str| win64::compile_c_executable(&compiled_text(text).unwrap(), &[]).map(|_| ()).map_err(|e| e.0);
+    let unknown = link("int frobnicate(int);\nint main(void) { return frobnicate(1); }\n").unwrap_err();
+    assert_eq!(unknown, "undefined symbol frobnicate: msvcrt.dll does not have it");
+    let data = link("extern int missing;\nint main(void) { return missing; }\n").unwrap_err();
+    assert_eq!(data, "undefined symbol missing: msvcrt.dll does not have it");
+    // In the initializer of a variable too.
+    let pointed = link("int frobnicate(int);\nint (*f)(int) = frobnicate;\nint main(void) { return f(1); }\n");
+    assert_eq!(pointed.unwrap_err(), "undefined symbol frobnicate: msvcrt.dll does not have it");
+    // The functions of C99 `msvcrt.dll` lacks.
+    for name in ["snprintf", "strtoll", "round"] {
+        let refused = link(&format!("int {name}();\nint main(void) {{ return {name}(); }}\n")).unwrap_err();
+        assert!(refused.starts_with(&format!("undefined symbol {name}:")), "{refused}");
+    }
+    // A variable of the library is only reached through the address the
+    // loader writes for it.
+    let plain = link("extern int _fmode;\nint main(void) { return _fmode; }\n").unwrap_err();
+    assert_eq!(plain, "_fmode is a variable of msvcrt.dll: it must be declared with __declspec(dllimport)");
+    link("__declspec(dllimport) extern int _fmode;\nint main(void) { return _fmode; }\n").unwrap();
+    // That address is not known before the program is loaded.
+    let constant = compiled_text("__declspec(dllimport) extern int _fmode;\nint *p = &_fmode;\n").unwrap_err();
+    assert!(constant.contains("the address of '_fmode', a variable of a library, is not constant"), "{constant}");
+    // A program has a `main` the entry can call.
+    assert_eq!(link("int f(void) { return 1; }\n").unwrap_err(), "no main function");
+    let odd = link("int main(long long a) { return (int)a; }\n").unwrap_err();
+    assert!(odd.starts_with("main takes"), "{odd}");
+    link("void exit(int);\nvoid main(void) { exit(3); }\n").unwrap();
+    link("int main(int argc, char **argv, char **envp) { return argc + (argv != envp); }\n").unwrap();
+}
+
+/// The names of the tables of `msvcrt.dll` are exported by the library of
+/// the wine installed here, when its file is found and `llvm-readobj` is
+/// there to read it.
+#[test]
+fn the_table_of_msvcrt_names_what_the_library_exports() {
+    let directories = [
+        "/usr/lib/x86_64-linux-gnu/wine/x86_64-windows",
+        "/usr/lib/wine/x86_64-windows",
+        "/usr/lib64/wine/x86_64-windows",
+        "/usr/local/lib/wine/x86_64-windows",
+        "/opt/wine-stable/lib/wine/x86_64-windows",
+        "/opt/wine-devel/lib/wine/x86_64-windows",
+        "/opt/wine-staging/lib/wine/x86_64-windows",
+    ];
+    let Some(dll) = directories.iter().map(|d| Path::new(d).join(msvcrt::DLL)).find(|p| p.is_file()) else {
+        eprintln!("no msvcrt.dll of wine in the directories known: skipped");
+        return;
+    };
+    if !have("llvm-readobj") {
+        eprintln!("no llvm-readobj: skipped");
+        return;
+    }
+    let out = Command::new("llvm-readobj").arg("--coff-exports").arg(&dll).output().unwrap();
+    assert!(out.status.success(), "llvm-readobj: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let exported: std::collections::HashSet<&str> =
+        text.lines().filter_map(|l| l.trim().strip_prefix("Name: ")).collect();
+    assert!(exported.len() > 1000, "{} exports in {}", exported.len(), dll.display());
+    let missing: Vec<&str> = msvcrt::functions().chain(msvcrt::variables()).filter(|n| !exported.contains(n)).collect();
+    assert!(missing.is_empty(), "{} does not export {missing:?}", dll.display());
+}

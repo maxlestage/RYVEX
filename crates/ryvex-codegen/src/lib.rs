@@ -7,6 +7,7 @@ pub mod darwin;
 pub mod elf;
 pub mod ld64;
 pub mod macho;
+pub mod msvcrt;
 pub mod pe;
 pub mod prepare;
 pub mod regalloc;

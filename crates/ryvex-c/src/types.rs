@@ -1,5 +1,7 @@
-//! The types of C, and the layout of structures and unions (LP64, as the
-//! System V ABIs of x86-64, AArch64 and RISC-V lay them out).
+//! The types of C, and the layout of structures and unions: LP64, as the
+//! System V ABIs of x86-64, AArch64 and RISC-V and those of macOS lay them
+//! out, or LLP64 with the layout of the Microsoft compiler for Windows
+//! ([`Types::ms_layout`]).
 //!
 //! Qualifiers (`const`, `volatile`, `restrict`) are accepted and dropped:
 //! they change neither the layout nor the code RYVEX generates. Enumerations
@@ -14,6 +16,9 @@ pub enum IntKind {
     Char,
     Short,
     Int,
+    /// `long` where it has 32 bits: Windows. A type of its own, ranked
+    /// above `int`; [`IntKind::Long`] always has 64 bits.
+    Long32,
     Long,
     LongLong,
 }
@@ -174,6 +179,9 @@ impl Type {
 #[derive(Clone, Debug, Default)]
 pub struct Types {
     pub records: Vec<Record>,
+    /// Structures are laid out as the Microsoft compiler does (Windows):
+    /// see [`Types::layout`].
+    pub ms_layout: bool,
 }
 
 impl Types {
@@ -189,7 +197,7 @@ impl Types {
             Type::Int(k, _) => match k {
                 IntKind::Bool | IntKind::Char => 1,
                 IntKind::Short => 2,
-                IntKind::Int => 4,
+                IntKind::Int | IntKind::Long32 => 4,
                 IntKind::Long | IntKind::LongLong => 8,
             },
             Type::Float => 4,
@@ -241,7 +249,18 @@ impl Types {
     /// Lays out a structure or a union and completes the record `id`.
     /// Members are (name, type, bit-field width, alignment asked with an
     /// attribute or `_Alignas`).
+    ///
+    /// Bit-fields share a storage unit of their declared type. The System V
+    /// layout packs them bit after bit, whatever their types, and starts a
+    /// new unit only when a bit-field would cross a boundary of its type.
+    /// The Microsoft layout ([`Types::ms_layout`]) gives each run of
+    /// bit-fields whose declared types have one size a unit of that size:
+    /// a bit-field of a type of another size, or one that does not fit what
+    /// is left of the unit, starts a new unit, aligned as its type.
     pub fn layout(&mut self, id: u32, members: Vec<Member>, packed: bool, min_align: u64) {
+        if self.ms_layout {
+            return self.layout_ms(id, members, packed, min_align);
+        }
         let union = self.record(id).union;
         let mut fields = vec![];
         let mut bit: u64 = 0;
@@ -287,6 +306,74 @@ impl Types {
         r.complete = true;
     }
 
+    /// The layout of the Microsoft compiler, see [`Types::layout`]. A
+    /// bit-field of width zero ends the unit of the bit-fields before it and
+    /// aligns what follows as its type; anywhere else it does nothing. In a
+    /// union, bit-fields do not raise the alignment. A structure without
+    /// members takes 4 bytes.
+    fn layout_ms(&mut self, id: u32, members: Vec<Member>, packed: bool, min_align: u64) {
+        let union = self.record(id).union;
+        let mut fields = vec![];
+        let mut size: u64 = 0;
+        let mut align: u64 = min_align.max(1);
+        // The unit of the last bit-field: its size in bytes and the bits
+        // left in it; `None` after any other member.
+        let mut unit: Option<(u64, u64)> = None;
+        for (name, ty, width, extra_align) in members {
+            let tsize = self.size(&ty);
+            let talign = if packed { 1 } else { self.align(&ty).max(extra_align) };
+            match width {
+                Some(0) => {
+                    if unit.take().is_some() {
+                        if union {
+                            size = size.max(tsize);
+                        } else {
+                            size = size.next_multiple_of(talign);
+                            align = align.max(talign);
+                        }
+                    }
+                }
+                Some(w) => {
+                    let w = w as u64;
+                    if let (false, Some((usize, left))) = (union, unit)
+                        && usize == tsize
+                        && w <= left
+                    {
+                        let bit = (tsize * 8 - left) as u32;
+                        fields.push(Field { name, ty, offset: size - tsize, bits: Some((bit, w as u32)) });
+                        unit = Some((usize, left - w));
+                        continue;
+                    }
+                    unit = Some((tsize, tsize * 8 - w));
+                    if union {
+                        fields.push(Field { name, ty, offset: 0, bits: Some((0, w as u32)) });
+                        size = size.max(tsize);
+                    } else {
+                        let offset = size.next_multiple_of(talign);
+                        fields.push(Field { name, ty, offset, bits: Some((0, w as u32)) });
+                        size = offset + tsize;
+                        align = align.max(talign);
+                    }
+                }
+                None => {
+                    unit = None;
+                    let offset = if union { 0 } else { size.next_multiple_of(talign) };
+                    fields.push(Field { name, ty, offset, bits: None });
+                    size = size.max(offset + tsize);
+                    align = align.max(talign);
+                }
+            }
+        }
+        if size == 0 {
+            size = 4;
+        }
+        let r = &mut self.records[id as usize];
+        r.fields = fields;
+        r.align = align;
+        r.size = size.next_multiple_of(align);
+        r.complete = true;
+    }
+
     /// A readable name of a type, for messages.
     pub fn name(&self, t: &Type) -> String {
         match t {
@@ -297,7 +384,7 @@ impl Types {
                     IntKind::Char => "char",
                     IntKind::Short => "short",
                     IntKind::Int => "int",
-                    IntKind::Long => "long",
+                    IntKind::Long32 | IntKind::Long => "long",
                     IntKind::LongLong => "long long",
                 };
                 if *s { base.into() } else { format!("unsigned {base}") }
@@ -382,6 +469,10 @@ pub fn common(a: &Type, b: &Type) -> Type {
             let (s, u, rs, ru) = if *sa { (&a, &b, ra, rb) } else { (&b, &a, rb, ra) };
             if ru >= rs {
                 u.clone()
+            } else if rs == IntKind::Long32 {
+                // A 32-bit long does not hold every unsigned int: the
+                // unsigned type of the rank of the signed one.
+                Type::Int(IntKind::Long32, false)
             } else {
                 // The signed type is wider: it holds every value of the other.
                 s.clone()
@@ -410,6 +501,35 @@ mod tests {
         assert_eq!(r.fields.iter().map(|f| f.offset).collect::<Vec<_>>(), [0, 8, 16]);
         let u = record(&mut t, true, vec![("c", Type::char_type(true), None), ("l", LONG, None)]);
         assert_eq!((t.record(u).size, t.record(u).align), (8, 8));
+    }
+
+    #[test]
+    fn bit_fields_of_the_microsoft_compiler() {
+        let mut t = Types { ms_layout: true, ..Types::default() };
+        let char = || Type::char_type(true);
+        let layout = |t: &mut Types, members: Vec<(&str, Type, Option<u32>)>| {
+            let id = record(t, false, members);
+            let r = t.record(id);
+            (r.size, r.align, r.fields.iter().map(|f| f.offset).collect::<Vec<_>>())
+        };
+        // Bit-fields share a unit only with those of a type of the same
+        // size: `char a : 3; int b : 5; char c;` takes three units.
+        let mixed = layout(&mut t, vec![("a", char(), Some(3)), ("b", INT, Some(5)), ("c", char(), None)]);
+        assert_eq!(mixed, (12, 4, vec![0, 4, 8]));
+        // Of the same type, they share one; a field that does not fit
+        // starts the next.
+        let same = layout(&mut t, vec![("a", INT, Some(3)), ("b", INT, Some(5)), ("c", char(), None)]);
+        assert_eq!(same, (8, 4, vec![0, 0, 4]));
+        let full = layout(&mut t, vec![("a", INT, Some(3)), ("b", INT, Some(30)), ("c", char(), None)]);
+        assert_eq!(full, (12, 4, vec![0, 4, 8]));
+        // The unit is whole even when few bits are used.
+        let wide = layout(&mut t, vec![("a", Type::Int(IntKind::LongLong, true), Some(3)), ("c", char(), None)]);
+        assert_eq!(wide, (16, 8, vec![0, 8]));
+        // `long` has 4 bytes there.
+        assert_eq!((t.size(&Type::Int(IntKind::Long32, true)), t.align(&Type::Int(IntKind::Long32, false))), (4, 4));
+        // A union is not aligned by its bit-fields.
+        let u = record(&mut t, true, vec![("a", Type::Int(IntKind::LongLong, true), Some(3)), ("b", char(), None)]);
+        assert_eq!((t.record(u).size, t.record(u).align), (8, 1));
     }
 
     #[test]

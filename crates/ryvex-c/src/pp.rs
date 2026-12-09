@@ -12,7 +12,7 @@
 use crate::Options;
 use crate::diag::{Error, Loc, Result, SourceMap};
 use crate::lex::{HideSet, Kind, Token, tokenize};
-use ryvex_codegen::Arch;
+use ryvex_codegen::{Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -109,8 +109,8 @@ pub struct Preprocessor {
     counter: u64,
 }
 
-/// The directories of the C library's headers for a target: those of a cross
-/// toolchain if one is installed, else those of the host.
+/// The directories of the C library's headers for a Linux target: those of a
+/// cross toolchain if one is installed, else those of the host.
 pub fn system_include_dirs(arch: Arch) -> Vec<PathBuf> {
     system_dirs(arch).0
 }
@@ -143,10 +143,13 @@ fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
 }
 
 /// The macros defined before any file, for a target.
-pub fn predefined(arch: Arch) -> String {
-    let mut s = String::from(
-        "#define __STDC__ 1
-#define __STDC_VERSION__ 201710L
+pub fn predefined(target: Target) -> String {
+    let (arch, os) = (target.arch, target.os);
+    // The Microsoft compiler only defines `__STDC__` when it refuses its
+    // own extensions, and the headers of Windows then leave much out.
+    let mut s = String::from(if os == Os::Windows { "" } else { "#define __STDC__ 1\n" });
+    s.push_str(
+        "#define __STDC_VERSION__ 201710L
 #define __STDC_HOSTED__ 1
 #define __STDC_UTF_16__ 1
 #define __STDC_UTF_32__ 1
@@ -156,64 +159,34 @@ pub fn predefined(arch: Arch) -> String {
 #define __STDC_NO_VLA__ 1
 #define __RYVEX__ 1
 #define __ryvex_c__ 1
-#define __ELF__ 1
-#define __linux__ 1
-#define __linux 1
-#define __gnu_linux__ 1
-#define __unix__ 1
-#define __unix 1
-#define __LP64__ 1
-#define _LP64 1
 #define __CHAR_BIT__ 8
 #define __SIZEOF_SHORT__ 2
 #define __SIZEOF_INT__ 4
-#define __SIZEOF_LONG__ 8
 #define __SIZEOF_LONG_LONG__ 8
 #define __SIZEOF_POINTER__ 8
 #define __SIZEOF_FLOAT__ 4
 #define __SIZEOF_DOUBLE__ 8
 #define __SIZEOF_LONG_DOUBLE__ 8
 #define __SIZEOF_SIZE_T__ 8
-#define __SIZEOF_WCHAR_T__ 4
-#define __SIZEOF_WINT_T__ 4
 #define __SIZEOF_PTRDIFF_T__ 8
 #define __SCHAR_MAX__ 0x7f
 #define __SHRT_MAX__ 0x7fff
 #define __INT_MAX__ 0x7fffffff
-#define __LONG_MAX__ 0x7fffffffffffffffL
 #define __LONG_LONG_MAX__ 0x7fffffffffffffffLL
-#define __SIZE_MAX__ 0xffffffffffffffffUL
-#define __PTRDIFF_MAX__ 0x7fffffffffffffffL
-#define __INTMAX_MAX__ 0x7fffffffffffffffL
-#define __UINTMAX_MAX__ 0xffffffffffffffffUL
-#define __INTPTR_MAX__ 0x7fffffffffffffffL
-#define __UINTPTR_MAX__ 0xffffffffffffffffUL
-#define __WINT_MAX__ 0xffffffffU
-#define __WINT_MIN__ 0U
-#define __SIZE_TYPE__ long unsigned int
-#define __PTRDIFF_TYPE__ long int
-#define __WINT_TYPE__ unsigned int
-#define __INTMAX_TYPE__ long int
-#define __UINTMAX_TYPE__ long unsigned int
 #define __CHAR16_TYPE__ short unsigned int
 #define __CHAR32_TYPE__ unsigned int
 #define __INT8_TYPE__ signed char
 #define __INT16_TYPE__ short int
 #define __INT32_TYPE__ int
-#define __INT64_TYPE__ long int
 #define __UINT8_TYPE__ unsigned char
 #define __UINT16_TYPE__ short unsigned int
 #define __UINT32_TYPE__ unsigned int
-#define __UINT64_TYPE__ long unsigned int
-#define __INTPTR_TYPE__ long int
-#define __UINTPTR_TYPE__ long unsigned int
 #define __ORDER_LITTLE_ENDIAN__ 1234
 #define __ORDER_BIG_ENDIAN__ 4321
 #define __ORDER_PDP_ENDIAN__ 3412
 #define __BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__
 #define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__
 #define __FLT_EVAL_METHOD__ 0
-#define __USER_LABEL_PREFIX__
 #define __REGISTER_PREFIX__
 #define __alignof__ _Alignof
 #define __alignof _Alignof
@@ -234,9 +207,200 @@ pub fn predefined(arch: Arch) -> String {
 #define __TIME__ \"00:00:00\"
 ",
     );
+    // The system: what names it, and how it names symbols.
+    s.push_str(match os {
+        Os::Linux => {
+            "#define __ELF__ 1
+#define __linux__ 1
+#define __linux 1
+#define __gnu_linux__ 1
+#define __unix__ 1
+#define __unix 1
+#define __USER_LABEL_PREFIX__
+"
+        }
+        Os::Macos => {
+            "#define __APPLE__ 1
+#define __MACH__ 1
+#define __DYNAMIC__ 1
+#define __LITTLE_ENDIAN__ 1
+#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 110000
+#define __USER_LABEL_PREFIX__ _
+"
+        }
+        // The words of the Microsoft compiler the headers and programs of
+        // Windows use: the calling conventions are one on x86-64, the sized
+        // integers are those of C, and `__declspec` is read as an attribute.
+        // `_MSC_VER` is not defined: its headers would then use what only
+        // that compiler has.
+        Os::Windows => {
+            "#define _WIN32 1
+#define _WIN64 1
+#define _INTEGRAL_MAX_BITS 64
+#define __LITTLE_ENDIAN__ 1
+#define __USER_LABEL_PREFIX__
+#define __cdecl
+#define __stdcall
+#define __fastcall
+#define _cdecl
+#define _stdcall
+#define __int8 char
+#define __int16 short
+#define __int32 int
+#define __int64 long long
+#define __declspec(a) __attribute__((a))
+#define __forceinline inline
+#define __w64
+#define __ptr64
+#define __unaligned
+"
+        }
+    });
+    // The data model: LP64, with the 64-bit types of each system, or LLP64.
+    s.push_str(match os {
+        Os::Windows => {
+            "#define __SIZEOF_LONG__ 4
+#define __LONG_MAX__ 0x7fffffffL
+#define __SIZE_MAX__ 0xffffffffffffffffULL
+#define __PTRDIFF_MAX__ 0x7fffffffffffffffLL
+#define __INTMAX_MAX__ 0x7fffffffffffffffLL
+#define __UINTMAX_MAX__ 0xffffffffffffffffULL
+#define __INTPTR_MAX__ 0x7fffffffffffffffLL
+#define __UINTPTR_MAX__ 0xffffffffffffffffULL
+#define __SIZE_TYPE__ long long unsigned int
+#define __PTRDIFF_TYPE__ long long int
+#define __INTMAX_TYPE__ long long int
+#define __UINTMAX_TYPE__ long long unsigned int
+#define __INT64_TYPE__ long long int
+#define __UINT64_TYPE__ long long unsigned int
+#define __INTPTR_TYPE__ long long int
+#define __UINTPTR_TYPE__ long long unsigned int
+#define __INT_FAST16_TYPE__ int
+#define __INT_FAST32_TYPE__ int
+#define __INT_FAST64_TYPE__ long long int
+#define __INT_FAST16_MAX__ 0x7fffffff
+#define __INT_FAST32_MAX__ 0x7fffffff
+#define __UINT_FAST16_MAX__ 0xffffffffU
+#define __UINT_FAST32_MAX__ 0xffffffffU
+#define __INT64_C(c) c##LL
+#define __UINT64_C(c) c##ULL
+#define __INTMAX_C(c) c##LL
+#define __UINTMAX_C(c) c##ULL
+"
+        }
+        Os::Linux | Os::Macos => {
+            "#define __LP64__ 1
+#define _LP64 1
+#define __SIZEOF_LONG__ 8
+#define __LONG_MAX__ 0x7fffffffffffffffL
+#define __SIZE_MAX__ 0xffffffffffffffffUL
+#define __PTRDIFF_MAX__ 0x7fffffffffffffffL
+#define __INTMAX_MAX__ 0x7fffffffffffffffL
+#define __UINTMAX_MAX__ 0xffffffffffffffffUL
+#define __INTPTR_MAX__ 0x7fffffffffffffffL
+#define __UINTPTR_MAX__ 0xffffffffffffffffUL
+#define __SIZE_TYPE__ long unsigned int
+#define __PTRDIFF_TYPE__ long int
+#define __INTMAX_TYPE__ long int
+#define __UINTMAX_TYPE__ long unsigned int
+#define __INTPTR_TYPE__ long int
+#define __UINTPTR_TYPE__ long unsigned int
+#define __INTMAX_C(c) c##L
+#define __UINTMAX_C(c) c##UL
+"
+        }
+    });
+    s.push_str(match os {
+        // The 64-bit types of macOS are `long long`, its fast types exact.
+        Os::Macos => {
+            "#define __INT64_TYPE__ long long int
+#define __UINT64_TYPE__ long long unsigned int
+#define __INT_FAST16_TYPE__ short int
+#define __INT_FAST32_TYPE__ int
+#define __INT_FAST64_TYPE__ long long int
+#define __INT_FAST16_MAX__ 0x7fff
+#define __INT_FAST32_MAX__ 0x7fffffff
+#define __UINT_FAST16_MAX__ 0xffff
+#define __UINT_FAST32_MAX__ 0xffffffffU
+#define __INT64_C(c) c##LL
+#define __UINT64_C(c) c##ULL
+"
+        }
+        Os::Linux => {
+            "#define __INT64_TYPE__ long int
+#define __UINT64_TYPE__ long unsigned int
+#define __INT_FAST16_TYPE__ long int
+#define __INT_FAST32_TYPE__ long int
+#define __INT_FAST64_TYPE__ long int
+#define __INT_FAST16_MAX__ 0x7fffffffffffffffL
+#define __INT_FAST32_MAX__ 0x7fffffffffffffffL
+#define __UINT_FAST16_MAX__ 0xffffffffffffffffUL
+#define __UINT_FAST32_MAX__ 0xffffffffffffffffUL
+#define __INT64_C(c) c##L
+#define __UINT64_C(c) c##UL
+"
+        }
+        Os::Windows => "",
+    });
+    // `wchar_t` and `wint_t`: 16 bits of UTF-16 on Windows, a signed int on
+    // macOS; on Linux, an int that AArch64 makes unsigned.
+    s.push_str(match (os, arch) {
+        (Os::Windows, _) => {
+            "#define __SIZEOF_WCHAR_T__ 2
+#define __SIZEOF_WINT_T__ 2
+#define __WCHAR_TYPE__ short unsigned int
+#define __WCHAR_MAX__ 0xffff
+#define __WCHAR_MIN__ 0
+#define __WCHAR_UNSIGNED__ 1
+#define __WINT_TYPE__ short unsigned int
+#define __WINT_MAX__ 0xffff
+#define __WINT_MIN__ 0
+#define __WINT_UNSIGNED__ 1
+"
+        }
+        (Os::Macos, _) => {
+            "#define __SIZEOF_WCHAR_T__ 4
+#define __SIZEOF_WINT_T__ 4
+#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+#define __WINT_TYPE__ int
+#define __WINT_MAX__ 0x7fffffff
+#define __WINT_MIN__ (-__WINT_MAX__ - 1)
+"
+        }
+        (Os::Linux, Arch::Aarch64) => {
+            "#define __SIZEOF_WCHAR_T__ 4
+#define __SIZEOF_WINT_T__ 4
+#define __WCHAR_TYPE__ unsigned int
+#define __WCHAR_MAX__ 0xffffffffU
+#define __WCHAR_MIN__ 0U
+#define __WINT_TYPE__ unsigned int
+#define __WINT_MAX__ 0xffffffffU
+#define __WINT_MIN__ 0U
+"
+        }
+        (Os::Linux, _) => {
+            "#define __SIZEOF_WCHAR_T__ 4
+#define __SIZEOF_WINT_T__ 4
+#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+#define __WINT_TYPE__ unsigned int
+#define __WINT_MAX__ 0xffffffffU
+#define __WINT_MIN__ 0U
+"
+        }
+    });
+    // Plain `char` is unsigned on Linux except on x86-64; macOS and Windows
+    // have it signed on every architecture.
+    if os == Os::Linux && arch != Arch::X86_64 {
+        s.push_str("#define __CHAR_UNSIGNED__ 1\n");
+    }
     match arch {
-        Arch::X86_64 => s.push_str(
-            "#define __x86_64__ 1
+        Arch::X86_64 => {
+            s.push_str(
+                "#define __x86_64__ 1
 #define __x86_64 1
 #define __amd64__ 1
 #define __amd64 1
@@ -244,23 +408,25 @@ pub fn predefined(arch: Arch) -> String {
 #define __SSE2__ 1
 #define __SSE_MATH__ 1
 #define __SSE2_MATH__ 1
-#define __WCHAR_TYPE__ int
-#define __WCHAR_MAX__ 0x7fffffff
-#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
 ",
-        ),
-        Arch::Aarch64 => s.push_str(
-            "#define __aarch64__ 1
+            );
+            if os == Os::Windows {
+                s.push_str("#define _M_X64 100\n#define _M_AMD64 100\n");
+            }
+        }
+        Arch::Aarch64 => {
+            s.push_str(
+                "#define __aarch64__ 1
 #define __AARCH64EL__ 1
 #define __ARM_64BIT_STATE 1
 #define __ARM_ARCH 8
 #define __ARM_PCS_AAPCS64 1
-#define __CHAR_UNSIGNED__ 1
-#define __WCHAR_TYPE__ unsigned int
-#define __WCHAR_MAX__ 0xffffffffU
-#define __WCHAR_MIN__ 0U
 ",
-        ),
+            );
+            if os == Os::Macos {
+                s.push_str("#define __arm64__ 1\n#define __arm64 1\n");
+            }
+        }
         Arch::Riscv64 | Arch::Wasm32 => s.push_str(
             "#define __riscv 1
 #define __riscv_xlen 64
@@ -270,10 +436,6 @@ pub fn predefined(arch: Arch) -> String {
 #define __riscv_div 1
 #define __riscv_fdiv 1
 #define __riscv_fsqrt 1
-#define __CHAR_UNSIGNED__ 1
-#define __WCHAR_TYPE__ int
-#define __WCHAR_MAX__ 0x7fffffff
-#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
 ",
         ),
         Arch::Loongarch64 => s.push_str(
@@ -284,9 +446,6 @@ pub fn predefined(arch: Arch) -> String {
 #define __loongarch_lp64 1
 #define __loongarch_hard_float 1
 #define __loongarch_double_float 1
-#define __WCHAR_TYPE__ int
-#define __WCHAR_MAX__ 0x7fffffff
-#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
 ",
         ),
         Arch::Ppc64le => s.push_str(
@@ -299,10 +458,6 @@ pub fn predefined(arch: Arch) -> String {
 #define _LITTLE_ENDIAN 1
 #define __LITTLE_ENDIAN__ 1
 #define _CALL_ELF 2
-#define __CHAR_UNSIGNED__ 1
-#define __WCHAR_TYPE__ int
-#define __WCHAR_MAX__ 0x7fffffff
-#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
 ",
         ),
     }
@@ -373,6 +528,9 @@ impl Preprocessor {
         search.push(SearchDir::Builtin);
         let (system, foreign) = match &opts.system_include_dirs {
             Some(dirs) => (dirs.clone(), false),
+            // The headers on this machine are those of Linux: another system
+            // only has the headers it is given.
+            None if opts.os != Os::Linux => (vec![], false),
             None => system_dirs(opts.arch),
         };
         if foreign {
@@ -415,7 +573,7 @@ impl Preprocessor {
     /// the options, then the file. Gives the tokens for the parser.
     pub fn run(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
         let main = self.map.add(name.to_string(), path, text.clone());
-        let mut builtin = predefined(opts.arch);
+        let mut builtin = predefined(opts.target());
         for (k, v) in &opts.defines {
             builtin.push_str(&format!("#define {k} {}\n", v.as_deref().unwrap_or("1")));
         }

@@ -5,10 +5,16 @@
 typedef __SIZE_TYPE__ size_t;
 typedef __PTRDIFF_TYPE__ ptrdiff_t;
 typedef __WCHAR_TYPE__ wchar_t;
+#if defined _WIN32
+typedef double max_align_t;
+#elif defined __APPLE__
+typedef long double max_align_t;
+#else
 typedef struct {
     long long __max_align_ll;
     long double __max_align_ld;
 } max_align_t;
+#endif
 
 #define offsetof(type, member) __builtin_offsetof(type, member)
 

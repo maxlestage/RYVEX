@@ -4,7 +4,7 @@
 use crate::diag::Loc;
 use crate::types::{Field, FuncType, Type, Types};
 use ryvex_ir::Linkage;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,4 +248,8 @@ pub struct Unit {
     /// The type of every function declared, by symbol: what calls to it
     /// pass.
     pub func_types: HashMap<Rc<str>, Rc<FuncType>>,
+    /// The variables declared `__declspec(dllimport)` and not defined: those
+    /// of a library of Windows, reached through the address the loader
+    /// writes for each (`__imp_name`).
+    pub dllimports: HashSet<Rc<str>>,
 }

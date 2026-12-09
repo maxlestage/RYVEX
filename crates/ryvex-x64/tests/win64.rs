@@ -1155,6 +1155,62 @@ fn swift_convention_is_refused() {
     assert!(win64::compile_executable(&m).is_err());
 }
 
+/// A program of the C library: the entry RYVEX gives it takes the arguments
+/// of the program from `msvcrt.dll`, calls `main(argc, argv)` and leaves
+/// through `exit`, which writes what `printf` kept. The float among the
+/// variable arguments of `printf` is read by it as an integer. The imports
+/// are those the module names, each from the library that has it.
+#[test]
+fn c_programs_linked_with_msvcrt() {
+    let m = parse::module(
+        r#"
+data @format align 1 = "%s has %d arguments and %.2f\n\x00"
+
+export fn @main(i32, ptr) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = param 1
+  v2:ptr = load v1
+  v3:ptr = addr @format
+  v4:f64 = fconst 2.5
+  v5:i32 = call @printf(v3, v2, v0, v4)
+  v6:f64 = call @round(v4)
+  v7:i32 = fptosi v6
+  v8:i32 = add v7, v0
+  ret v8
+}
+"#,
+    )
+    .unwrap();
+    verify::module(&m).unwrap();
+    // `round` is not in msvcrt.dll: the program is refused without a
+    // library that has it.
+    let refused = win64::compile_c_executable(&m, &[]).unwrap_err().0;
+    assert_eq!(refused, "undefined symbol round: msvcrt.dll does not have it");
+    let ucrt = [pe::Dll { name: "ucrtbase.dll", functions: &["round"] }];
+    let dir = TempDir::new("c-program");
+    let exe = dir.write("program.exe", win64::compile_c_executable(&m, &ucrt).unwrap());
+    if have("llvm-readobj") {
+        let image = readobj(&["--coff-imports"], &exe);
+        let symbols: Vec<&str> = image.lines().filter_map(|l| l.trim().strip_prefix("Symbol: ")).collect();
+        let mut names: Vec<&str> = symbols.iter().map(|s| s.split(' ').next().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["__getmainargs", "exit", "printf", "round"], "{image}");
+        assert!(image.contains("Name: ucrtbase.dll") && image.contains("Name: msvcrt.dll"), "{image}");
+        assert!(!image.contains("kernel32.dll"), "{image}");
+    } else {
+        eprintln!("C programs: no llvm-readobj: not read");
+    }
+    let Some(wine) = wine() else {
+        eprintln!("C programs: no wine: not run");
+        return;
+    };
+    let out = run_wine(&wine, &exe);
+    let printed = String::from_utf8_lossy(&out.stdout).replace('\r', "");
+    assert!(printed.ends_with("program.exe has 1 arguments and 2.50\n"), "{printed:?}");
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+}
+
 /// A program that walks its own stack as Windows does for an exception:
 /// from the deepest of six calls of `deep`, whose frames are larger than a
 /// page, out of each function with the tables of the image, up to the entry.

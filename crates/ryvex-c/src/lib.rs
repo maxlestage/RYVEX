@@ -10,16 +10,27 @@
 //!   conventions of [`abi`]; the module is verified, then optimized by
 //!   `ryvex-opt`.
 //!
-//! Types follow LP64 (x86-64, AArch64 and RISC-V 64 on Linux). `long double`
-//! is `double`. Structures are passed and returned by value as the target's
-//! C convention says where the IR can express it; see [`abi`].
+//! Types follow LP64 (x86-64, AArch64 and RISC-V 64 on Linux; x86-64 and
+//! AArch64 on macOS) or, for Windows on x86-64, LLP64 with the layout of
+//! the Microsoft compiler: [`Options::os`] names the system, and the
+//! predefined macros, the headers RYVEX provides, the layout of types and
+//! the calling convention follow it. `long double` is `double` everywhere
+//! (which is what Windows and macOS on Apple Silicon have; x86-64 Linux and
+//! macOS have an 80-bit type the front-end does not implement). Structures
+//! are passed and returned by value as the target's C convention says where
+//! the IR can express it; see [`abi`].
+//!
+//! The headers of the system's C library are those of Linux: a compilation
+//! for another system only finds the headers RYVEX provides and those of
+//! the directories it is given ([`Options::include_dirs`],
+//! [`Options::system_include_dirs`]).
 //!
 //! Not supported, with an error: variable length arrays, K&R function
-//! definitions, `_Complex`, `__int128`, `_Atomic`, `va_arg` of a structure,
-//! inline assembly; calls to functions of other modules whose structure
-//! arguments or result the IR cannot pass as C does (see [`abi`]). Type
-//! qualifiers are accepted and not checked: writing a `const` object is not
-//! diagnosed.
+//! definitions, `_Complex`, `__int128`, `_Atomic`, inline assembly; `va_arg`
+//! of a structure where `va_list` is not a pointer (Linux); calls to
+//! functions of other modules whose structure arguments or result the IR
+//! cannot pass as C does (see [`abi`]). Type qualifiers are accepted and not
+//! checked: writing a `const` object is not diagnosed.
 
 pub mod abi;
 pub mod ast;
@@ -32,7 +43,7 @@ pub mod pp;
 pub mod types;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};
-pub use ryvex_codegen::Arch;
+pub use ryvex_codegen::{Arch, Os, Target};
 pub use ryvex_opt::Level;
 
 use std::path::{Path, PathBuf};
@@ -51,6 +62,9 @@ pub struct Options {
     /// library of the target ([`pp::system_include_dirs`]).
     pub system_include_dirs: Option<Vec<PathBuf>>,
     pub arch: Arch,
+    /// The system of the target: its data model, its predefined macros and
+    /// its calling convention. Linux unless said.
+    pub os: Os,
     /// How much to optimize the module.
     pub opt: Level,
 }
@@ -63,14 +77,25 @@ impl Default for Options {
             undefines: vec![],
             system_include_dirs: None,
             arch: Arch::host().filter(|a| *a != Arch::Wasm32).unwrap_or(Arch::X86_64),
+            os: Os::Linux,
             opt: Level::O0,
         }
     }
 }
 
 impl Options {
+    /// The options of a compilation for Linux on `arch`.
     pub fn new(arch: Arch, opt: Level) -> Options {
         Options { arch, opt, ..Options::default() }
+    }
+
+    /// The options of a compilation for a target.
+    pub fn for_target(target: Target, opt: Level) -> Options {
+        Options { arch: target.arch, os: target.os, opt, ..Options::default() }
+    }
+
+    pub fn target(&self) -> Target {
+        Target::new(self.arch, self.os)
     }
 
     /// Adds a `-D` option: `name` or `name=value`.
@@ -82,8 +107,27 @@ impl Options {
     }
 }
 
+/// A compiled translation unit: the module, and what the IR does not say of
+/// it that a backend needs.
+#[derive(Clone, Debug)]
+pub struct Compiled {
+    pub module: ryvex_ir::Module,
+    /// The functions with variable arguments of other modules that the
+    /// module calls by name, with the number of values of the IR each call
+    /// passes for the named parameters. On Apple Silicon the arguments after
+    /// them go on the stack, which the IR does not say: the table is for
+    /// `ryvex_a64::darwin::compile`. Sorted by name.
+    pub variadic: Vec<(String, usize)>,
+}
+
 /// Compiles a C file to a verified and optimized module.
 pub fn compile(source_path: &Path, options: &Options) -> Result<ryvex_ir::Module, Diagnostics> {
+    compile_unit(source_path, options).map(|c| c.module)
+}
+
+/// Compiles a C file as [`compile`] does, and keeps what the backend of the
+/// target needs beside the module.
+pub fn compile_unit(source_path: &Path, options: &Options) -> Result<Compiled, Diagnostics> {
     let text = match std::fs::read(source_path) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => {
@@ -99,15 +143,15 @@ pub fn compile(source_path: &Path, options: &Options) -> Result<ryvex_ir::Module
 /// Compiles C source given as text; `name` is the file name shown in
 /// diagnostics, and `#include "..."` looks in the current directory first.
 pub fn compile_str(name: &str, source: &str, options: &Options) -> Result<ryvex_ir::Module, Diagnostics> {
+    compile_source(name, None, source, options).map(|c| c.module)
+}
+
+/// Compiles C source given as text as [`compile_unit`] compiles a file.
+pub fn compile_str_unit(name: &str, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
     compile_source(name, None, source, options)
 }
 
-fn compile_source(
-    name: &str,
-    path: Option<PathBuf>,
-    source: &str,
-    options: &Options,
-) -> Result<ryvex_ir::Module, Diagnostics> {
+fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
     if options.arch == Arch::Wasm32 {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
@@ -123,17 +167,24 @@ fn compile_source(
             ),
         )));
     }
+    let target = options.target();
+    let Some(conv) = abi::Conv::of(target) else {
+        return Err(Diagnostics::single(Diagnostic::new(
+            Severity::Error,
+            format!("{} is not a target of the C front-end yet (its calling convention is not written)", target.name()),
+        )));
+    };
     let mut pp = pp::Preprocessor::new(options);
     let path = path.or_else(|| std::env::current_dir().ok().map(|d| d.join(name)));
     let tokens = match pp.run(name, path, Rc::from(source), options) {
         Ok(t) => t,
         Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
     };
-    let unit = match parse::parse(tokens, options.arch) {
+    let unit = match parse::parse_for(tokens, target) {
         Ok(u) => u,
         Err(errors) => return Err(Diagnostics(errors.iter().map(|e| e.render(&pp.map)).collect())),
     };
-    let mut module = match codegen::generate(&unit, options.arch) {
+    let (mut module, variadic) = match codegen::generate_for(&unit, conv) {
         Ok(m) => m,
         Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
     };
@@ -144,7 +195,7 @@ fn compile_source(
         )));
     }
     ryvex_opt::optimize(&mut module, options.opt);
-    Ok(module)
+    Ok(Compiled { module, variadic })
 }
 
 /// Preprocesses C source and gives the text of its tokens, one line of

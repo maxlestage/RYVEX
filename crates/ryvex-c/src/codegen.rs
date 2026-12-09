@@ -7,26 +7,36 @@
 //! arithmetic on pointers goes through `i64`. Structures are handled by
 //! address and copied with loads and stores, or `memcpy` when large.
 
-use crate::abi::{self, Class, Slot, VA_STACK_WORDS};
+use crate::abi::{self, Class, Conv, Pass, Slot, VA_STACK_WORDS};
 use crate::ast::{self, *};
 use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
 use crate::types::{FuncType, Type, Types, promote};
-use ryvex_codegen::Arch;
+use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
     BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inst, Linkage, Module, Reloc, SysOp, Term, Type as T,
     UnOp as IrUn, Value,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 fn err<X>(loc: Loc, msg: impl Into<String>) -> Result<X> {
     Err(Error::new(loc, msg))
 }
 
-/// Lowers a translation unit.
+/// Lowers a translation unit, for Linux on `arch`.
 pub fn generate(unit: &Unit, arch: Arch) -> Result<Module> {
+    let conv = Conv::of(Target::new(arch, Os::Linux)).expect("an architecture of the front-end");
+    Ok(generate_for(unit, conv)?.0)
+}
+
+/// Lowers a translation unit with a calling convention. Also gives the
+/// functions with variable arguments of other modules that are called by
+/// name, with the number of values each call passes for the named
+/// parameters (see [`crate::Compiled::variadic`]).
+pub fn generate_for(unit: &Unit, conv: Conv) -> Result<(Module, Vec<(String, usize)>)> {
     let mut module = Module::default();
+    let mut variadic = BTreeMap::new();
     let defined: HashSet<Rc<str>> = unit.functions.iter().map(|f| f.name.clone()).collect();
     for (i, s) in unit.strings.iter().enumerate() {
         module.data.push(Data {
@@ -41,21 +51,23 @@ pub fn generate(unit: &Unit, arch: Arch) -> Result<Module> {
         });
     }
     for g in &unit.globals {
-        module.data.push(global_data(g, &unit.types)?);
+        module.data.push(global_data(g, unit)?);
     }
     let mut extra = vec![];
     for f in &unit.functions {
-        let mut fg = FnGen::new(unit, arch, f, &defined);
+        let mut fg = FnGen::new(unit, conv, f, &defined);
         fg.run()?;
         extra.append(&mut fg.extra_data);
+        variadic.append(&mut fg.variadic);
         module.functions.push(fg.func);
     }
     module.data.extend(extra);
-    Ok(module)
+    Ok((module, variadic.into_iter().collect()))
 }
 
 /// The bytes and relocations of a variable with static storage.
-fn global_data(g: &GlobalVar, types: &Types) -> Result<Data> {
+fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
+    let types = &unit.types;
     let size = types.size(&g.ty) as usize;
     let mut bytes = vec![0u8; size];
     let mut relocs: Vec<Reloc> = vec![];
@@ -94,6 +106,12 @@ fn global_data(g: &GlobalVar, types: &Types) -> Result<Data> {
                             }
                         }
                         Const::Addr(sym, addend) => {
+                            if unit.dllimports.contains(&sym) {
+                                return err(
+                                    e.loc,
+                                    format!("the address of '{sym}', a variable of a library, is not constant"),
+                                );
+                            }
                             if n != 8 {
                                 return err(e.loc, "an address in an object smaller than a pointer");
                             }
@@ -161,7 +179,7 @@ struct VaSave {
 struct FnGen<'a> {
     unit: &'a Unit,
     types: &'a Types,
-    arch: Arch,
+    conv: Conv,
     def: &'a FuncDef,
     defined: &'a HashSet<Rc<str>>,
     func: Function,
@@ -174,7 +192,13 @@ struct FnGen<'a> {
     sret: Option<Value>,
     ret_class: Class,
     va: Option<VaSave>,
+    /// Where `va_list` is a pointer: the variable arguments the function
+    /// received, saved as 8-byte words.
+    va_words: Option<Value>,
     extra_data: Vec<Data>,
+    /// The functions with variable arguments of other modules called by
+    /// name, with their number of named values.
+    variadic: BTreeMap<String, usize>,
 }
 
 fn icond(op: ast::BinOp, signed: bool) -> ICond {
@@ -208,11 +232,11 @@ fn vt(t: &Type) -> T {
 }
 
 impl<'a> FnGen<'a> {
-    fn new(unit: &'a Unit, arch: Arch, def: &'a FuncDef, defined: &'a HashSet<Rc<str>>) -> FnGen<'a> {
+    fn new(unit: &'a Unit, conv: Conv, def: &'a FuncDef, defined: &'a HashSet<Rc<str>>) -> FnGen<'a> {
         FnGen {
             unit,
             types: &unit.types,
-            arch,
+            conv,
             def,
             defined,
             func: Function::new(def.name.to_string(), vec![], None),
@@ -225,7 +249,9 @@ impl<'a> FnGen<'a> {
             sret: None,
             ret_class: Class::Ignore,
             va: None,
+            va_words: None,
             extra_data: vec![],
+            variadic: BTreeMap::new(),
         }
     }
 
@@ -361,6 +387,16 @@ impl<'a> FnGen<'a> {
 
     fn addr_of_symbol(&mut self, sym: &str) -> Value {
         self.push(Inst::Addr(sym.to_string()), Some(T::Ptr))
+    }
+
+    /// The address of a variable with static storage: one of a library of
+    /// Windows is read where the loader writes it.
+    fn addr_of_global(&mut self, sym: &Rc<str>) -> Value {
+        if self.unit.dllimports.contains(sym) {
+            let slot = self.addr_of_symbol(&format!("__imp_{sym}"));
+            return self.load(T::Ptr, slot, 0);
+        }
+        self.addr_of_symbol(sym)
     }
 
     fn size(&self, t: &Type) -> u64 {
@@ -511,7 +547,7 @@ impl<'a> FnGen<'a> {
         let fty = def.ty.clone();
         let entry = self.func.add_block();
         self.cur = entry;
-        let sig = abi::signature(&fty.params, &fty.ret, self.arch, self.types);
+        let sig = abi::signature(&fty.params, &fty.ret, self.conv, self.types, None, false);
         self.ret_class = sig.ret.clone();
         self.func.linkage = def.linkage;
         self.func.ret = sig.ir_ret;
@@ -522,9 +558,18 @@ impl<'a> FnGen<'a> {
         for l in &def.locals {
             slots.push(Some(self.types.size(&l.ty).next_multiple_of(8).max(1)));
         }
-        self.func.params = if fty.variadic { abi::variadic_params(self.arch) } else { sig.ir_params.clone() };
-        // A variadic function receives the hidden pointer in its first slot.
-        self.func.sret = sig.sret && !fty.variadic;
+        // Where `va_list` is a pointer, the named parameters are received as
+        // those of any function, and the variable arguments as words after
+        // them.
+        let words = (fty.variadic && self.conv.va_list_is_pointer()).then(|| abi::variadic_words(self.conv, &sig));
+        self.func.params = match &words {
+            Some((params, _)) => params.clone(),
+            None if fty.variadic => abi::variadic_params(self.conv),
+            None => sig.ir_params.clone(),
+        };
+        // Elsewhere a variadic function receives the hidden pointer in its
+        // first slot.
+        self.func.sret = sig.sret && (!fty.variadic || words.is_some());
         let incoming: Vec<Value> = (0..self.func.params.len() as u32)
             .map(|i| self.push(Inst::Param(i), Some(self.func.params[i as usize])))
             .collect();
@@ -534,7 +579,7 @@ impl<'a> FnGen<'a> {
             let s = self.slot(size, align);
             self.locals.push(s);
         }
-        if fty.variadic {
+        if fty.variadic && words.is_none() {
             self.variadic_entry(&sig, &incoming)?;
         } else {
             let mut k = 0;
@@ -543,6 +588,7 @@ impl<'a> FnGen<'a> {
                 k = 1;
             }
             for (pi, class) in sig.params.iter().enumerate() {
+                k += sig.pads[pi].len();
                 let local = def.params[pi] as usize;
                 let lty = def.locals[local].ty.clone();
                 let slot = self.locals[local];
@@ -564,6 +610,13 @@ impl<'a> FnGen<'a> {
                         k += 1;
                     }
                 }
+            }
+            if let Some((params, first)) = words {
+                let area = self.slot(8 * (params.len() - first) as u64, 8);
+                for (i, &v) in incoming[first..].iter().enumerate() {
+                    self.store(v, area, 8 * i as i64);
+                }
+                self.va_words = Some(area);
             }
         }
         let body = self.new_block();
@@ -628,10 +681,10 @@ impl<'a> FnGen<'a> {
                 Class::Indirect => pieces.push((T::Ptr, false)),
             }
         }
-        let slots = abi::assign_slots(&pieces, self.arch);
+        let slots = abi::assign_slots(&pieces, self.conv);
         let mut vals = vec![];
         for (&(t, _), &s) in pieces.iter().zip(&slots) {
-            let v = incoming[abi::variadic_index(s, self.arch)];
+            let v = incoming[abi::variadic_index(s, self.conv)];
             let v = match (self.ty(v), t) {
                 (a, b) if a == b => v,
                 (T::I64, T::Ptr) => self.cast_ir(CastOp::Bitcast, v, T::Ptr),
@@ -685,9 +738,9 @@ impl<'a> FnGen<'a> {
         let fixed_gpr = slots.iter().filter(|s| matches!(s, Slot::Gpr(_))).count();
         let fixed_fpr = slots.iter().filter(|s| matches!(s, Slot::Fpr(_))).count();
         let fixed_stack = slots.iter().filter(|s| matches!(s, Slot::Stack(_))).count();
-        let (ng, nf) = (abi::gpr_count(self.arch), abi::fpr_count(self.arch));
-        let save = match self.arch {
-            Arch::X86_64 => {
+        let (ng, nf) = (abi::gpr_count(self.conv), abi::fpr_count(self.conv));
+        let save = match self.conv {
+            Conv::SysV => {
                 let area = self.slot(48 + 16 * 8, 16);
                 for (i, &v) in incoming[..ng].iter().enumerate() {
                     self.store(v, area, 8 * i as i64);
@@ -701,7 +754,7 @@ impl<'a> FnGen<'a> {
                 }
                 VaSave { gpr: area, fpr: area, stack, fixed_gpr, fixed_fpr, fixed_stack }
             }
-            Arch::Aarch64 => {
+            Conv::Aapcs64 => {
                 let gpr = self.slot(8 * ng as u64, 16);
                 for (i, &v) in incoming[..ng].iter().enumerate() {
                     self.store(v, gpr, 8 * i as i64);
@@ -1067,7 +1120,7 @@ impl<'a> FnGen<'a> {
         match &e.kind {
             ExprKind::Local(id) => plain(self.locals[*id as usize]),
             ExprKind::Global(sym) => {
-                let a = self.addr_of_symbol(sym);
+                let a = self.addr_of_global(sym);
                 plain(a)
             }
             ExprKind::Str(id) => {
@@ -1300,13 +1353,13 @@ impl<'a> FnGen<'a> {
                 self.va_start(ap)?;
                 RV::None
             }
-            ExprKind::VaArg(ap) => RV::Val(self.va_arg(ap, ty)?),
+            ExprKind::VaArg(ap) => self.va_arg(ap, ty)?,
             ExprKind::VaCopy(d, s) => {
                 let dst = self.va_list_addr(d)?;
-                match self.arch {
-                    Arch::X86_64 | Arch::Aarch64 => {
+                match self.conv {
+                    Conv::SysV | Conv::Aapcs64 => {
                         let src = self.va_list_addr(s)?;
-                        let n = if self.arch == Arch::X86_64 { 24 } else { 32 };
+                        let n = if self.conv == Conv::SysV { 24 } else { 32 };
                         self.copy(dst, 0, src, 0, n, 8);
                     }
                     _ => {
@@ -1669,22 +1722,33 @@ impl<'a> FnGen<'a> {
         // puts them, the other slots get zeros, and the function pointed to
         // may be of the module or not (on x86-64, the backend sets %al before
         // calls through pointers and calls to other modules).
+        let pointer_va = self.conv.va_list_is_pointer();
         let local_variadic = fty.variadic
             && match &direct {
                 Some(s) => self.defined.contains(s),
-                None => true,
+                // Where `va_list` is a pointer, the arguments of a call
+                // through a pointer are placed by the signature below.
+                None => !pointer_va,
             };
         if local_variadic {
-            return self.call_variadic_def(target, &fty, &vals, ret_ty, loc);
+            return if pointer_va {
+                self.call_variadic_words(target, &fty, &vals, ret_ty, loc)
+            } else {
+                self.call_variadic_def(target, &fty, &vals, ret_ty, loc)
+            };
         }
         let types: Vec<Type> = vals.iter().map(|v| v.1.clone()).collect();
-        let sig = abi::signature(&types, &fty.ret, self.arch, self.types);
+        let named = fty.variadic.then_some(fty.params.len());
+        let sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, direct.is_none());
         let external = direct.as_ref().is_none_or(|s| !self.defined.contains(s));
         if let (true, Some(why), Some(_)) = (external, &sig.c_abi, &direct) {
             return err(
                 loc,
                 format!("cannot call {name} of another module: {why} does not follow the C convention in RYVEX"),
             );
+        }
+        if let (true, Some(callee)) = (fty.variadic && external, &direct) {
+            self.variadic.insert(callee.to_string(), sig.named_values);
         }
         let mut ir_args = vec![];
         let mut sret_slot = None;
@@ -1693,45 +1757,133 @@ impl<'a> FnGen<'a> {
             sret_slot = Some(s);
             ir_args.push(s);
         }
-        for ((v, t, va), class) in vals.iter().zip(&sig.params) {
-            match class {
-                Class::Ignore => {}
-                Class::Scalar(want) => {
-                    let RV::Val(x) = v else { return err(loc, "internal error: a scalar argument") };
-                    let mut x = self.widen_arg(*x, t, *want);
-                    if self.arch == Arch::Riscv64 && *va && fty.variadic && want.is_float() {
-                        // RISC-V passes variable float arguments in integer
-                        // registers.
-                        x = self.cast_ir(CastOp::Bitcast, x, T::I64);
-                    }
-                    ir_args.push(x);
-                }
-                Class::Pieces(ps) => {
-                    let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
-                    let size = self.size(t);
-                    let tmp = self.slot(size.next_multiple_of(8), 8);
-                    self.copy(tmp, 0, *src, 0, size, self.types.align(t));
-                    for &(pt, off) in ps {
-                        let mut x = self.load(pt, tmp, off as i64);
-                        if self.arch == Arch::Riscv64 && *va && fty.variadic && pt.is_float() {
-                            x = self.cast_ir(CastOp::Bitcast, x, if pt == T::F32 { T::I32 } else { T::I64 });
-                        }
-                        ir_args.push(x);
-                    }
-                }
-                Class::Indirect => {
-                    let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
-                    let size = self.size(t);
-                    let align = self.types.align(t);
-                    let tmp = self.slot(size, align);
-                    self.copy(tmp, 0, *src, 0, size, align);
-                    ir_args.push(tmp);
-                }
+        for (i, ((v, t, va), class)) in vals.iter().zip(&sig.params).enumerate() {
+            for &pad in &sig.pads[i] {
+                let zero = self.zero_of(pad);
+                ir_args.push(zero);
             }
+            // RISC-V passes variable float arguments in integer registers.
+            let float_as_int = self.conv == Conv::Lp64d && *va && fty.variadic;
+            self.push_arg(&mut ir_args, v, t, class, float_as_int, loc)?;
         }
         let inst = match target {
             Ok(s) => Inst::Call(s.to_string(), ir_args, sig.sret),
             Err(p) => Inst::CallInd(p, ir_args, sig.sret),
+        };
+        let call = self.push(inst, sig.ir_ret);
+        self.call_result(call, &sig, ret_ty, sret_slot)
+    }
+
+    /// The values of the IR of one argument of a call, as its class says.
+    /// With `float_as_int`, floats travel as the integers of their bits.
+    fn push_arg(
+        &mut self,
+        ir_args: &mut Vec<Value>,
+        v: &RV,
+        t: &Type,
+        class: &Class,
+        float_as_int: bool,
+        loc: Loc,
+    ) -> Result<()> {
+        match class {
+            Class::Ignore => {}
+            Class::Scalar(want) => {
+                let RV::Val(x) = v else { return err(loc, "internal error: a scalar argument") };
+                let mut x = self.widen_arg(*x, t, *want);
+                if float_as_int && want.is_float() {
+                    x = self.cast_ir(CastOp::Bitcast, x, T::I64);
+                }
+                ir_args.push(x);
+            }
+            Class::Pieces(ps) => {
+                let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
+                let size = self.size(t);
+                let tmp = self.slot(size.next_multiple_of(8), 8);
+                self.copy(tmp, 0, *src, 0, size, self.types.align(t));
+                for &(pt, off) in ps {
+                    let mut x = self.load(pt, tmp, off as i64);
+                    if float_as_int && pt.is_float() {
+                        x = self.cast_ir(CastOp::Bitcast, x, if pt == T::F32 { T::I32 } else { T::I64 });
+                    }
+                    ir_args.push(x);
+                }
+            }
+            Class::Indirect => {
+                let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
+                let size = self.size(t);
+                let align = self.types.align(t);
+                let tmp = self.slot(size, align);
+                self.copy(tmp, 0, *src, 0, size, align);
+                ir_args.push(tmp);
+            }
+        }
+        Ok(())
+    }
+
+    /// A call by name of a function with variable arguments defined in the
+    /// module, where `va_list` is a pointer: the named arguments, then every
+    /// word of its signature ([`abi::variadic_words`]), the variable
+    /// arguments first.
+    fn call_variadic_words(
+        &mut self,
+        target: std::result::Result<Rc<str>, Value>,
+        fty: &Rc<FuncType>,
+        vals: &[(RV, Type, bool)],
+        ret_ty: &Type,
+        loc: Loc,
+    ) -> Result<RV> {
+        let sig = abi::signature(&fty.params, &fty.ret, self.conv, self.types, None, false);
+        let (params, first) = abi::variadic_words(self.conv, &sig);
+        let mut args = vec![];
+        let mut sret_slot = None;
+        if sig.sret {
+            let s = self.slot(self.size(ret_ty), self.types.align(ret_ty));
+            sret_slot = Some(s);
+            args.push(s);
+        }
+        let named = sig.params.len();
+        for (i, ((v, t, _), class)) in vals.iter().zip(&sig.params).enumerate() {
+            for &pad in &sig.pads[i] {
+                let zero = self.zero_of(pad);
+                args.push(zero);
+            }
+            self.push_arg(&mut args, v, t, class, false, loc)?;
+        }
+        // The registers no variable argument travels in.
+        while args.len() < first {
+            let zero = self.zero_of(params[args.len()]);
+            args.push(zero);
+        }
+        for (v, t, _) in &vals[named.min(vals.len())..] {
+            let (class, _) = abi::classify(t, self.conv, self.types, Pass::Variable);
+            let mut values = vec![];
+            self.push_arg(&mut values, v, t, &class, false, loc)?;
+            for x in values {
+                let word = match self.ty(x) {
+                    T::I64 => x,
+                    T::F64 | T::Ptr => self.cast_ir(CastOp::Bitcast, x, T::I64),
+                    T::F32 => {
+                        let i = self.cast_ir(CastOp::Bitcast, x, T::I32);
+                        self.cast_ir(CastOp::Zext, i, T::I64)
+                    }
+                    _ => self.resize(x, T::I64, t.is_signed()),
+                };
+                args.push(word);
+            }
+        }
+        if args.len() > params.len() {
+            return err(
+                loc,
+                format!("more than {} words of variable arguments for a function of the module", params.len() - first),
+            );
+        }
+        while args.len() < params.len() {
+            let zero = self.iconst(T::I64, 0);
+            args.push(zero);
+        }
+        let inst = match target {
+            Ok(s) => Inst::Call(s.to_string(), args, sig.sret),
+            Err(p) => Inst::CallInd(p, args, sig.sret),
         };
         let call = self.push(inst, sig.ir_ret);
         self.call_result(call, &sig, ret_ty, sret_slot)
@@ -1778,7 +1930,7 @@ impl<'a> FnGen<'a> {
         loc: Loc,
     ) -> Result<RV> {
         let fixed: Vec<Type> = fty.params.clone();
-        let sig = abi::signature(&fixed, &fty.ret, self.arch, self.types);
+        let sig = abi::signature(&fixed, &fty.ret, self.conv, self.types, None, false);
         let mut pieces: Vec<(Value, bool)> = vec![];
         let mut sret_slot = None;
         if sig.sret {
@@ -1787,7 +1939,7 @@ impl<'a> FnGen<'a> {
             pieces.push((s, false));
         }
         for (v, t, va) in vals {
-            let (class, _) = abi::classify(t, self.arch, self.types, false);
+            let (class, _) = abi::classify(t, self.conv, self.types, Pass::Named);
             match (class, v) {
                 (Class::Ignore, _) => {}
                 (Class::Scalar(want), RV::Val(x)) => {
@@ -1814,11 +1966,11 @@ impl<'a> FnGen<'a> {
             }
         }
         let kinds: Vec<(T, bool)> = pieces.iter().map(|&(v, va)| (self.ty(v), va)).collect();
-        let slots = abi::assign_slots(&kinds, self.arch);
-        let params = abi::variadic_params(self.arch);
+        let slots = abi::assign_slots(&kinds, self.conv);
+        let params = abi::variadic_params(self.conv);
         let mut args: Vec<Value> = params.iter().map(|&t| self.zero_of(t)).collect();
         for (&(v, _), s) in pieces.iter().zip(slots) {
-            let i = abi::variadic_index(s, self.arch);
+            let i = abi::variadic_index(s, self.conv);
             if i >= params.len() {
                 return err(
                     loc,
@@ -1854,11 +2006,11 @@ impl<'a> FnGen<'a> {
 
     // --- Variable arguments ---
 
-    /// The address of a `va_list` object: an array on x86-64 (a pointer
-    /// when it is a parameter), a structure on AArch64, a pointer variable
-    /// on RISC-V.
+    /// The address of a `va_list` object: an array with the System V
+    /// convention of x86-64 (a pointer when it is a parameter), a structure
+    /// on AArch64 Linux, a pointer variable elsewhere.
     fn va_list_addr(&mut self, ap: &Expr) -> Result<Value> {
-        if self.arch == Arch::X86_64 && ap.ty.is_pointer() {
+        if self.conv == Conv::SysV && ap.ty.is_pointer() {
             return self.rval(ap);
         }
         if let ExprKind::Decay(x) = &ap.kind {
@@ -1871,12 +2023,16 @@ impl<'a> FnGen<'a> {
 
     fn va_start(&mut self, ap: &Expr) -> Result<()> {
         let addr = self.va_list_addr(ap)?;
+        if let Some(words) = self.va_words {
+            self.store(words, addr, 0);
+            return Ok(());
+        }
         let Some(va) = &self.va else { return err(ap.loc, "va_start outside a function with variable arguments") };
         let (gpr, fpr, stack) = (va.gpr, va.fpr, va.stack);
         let (fg, ff, fs) = (va.fixed_gpr as i64, va.fixed_fpr as i64, va.fixed_stack as i64);
-        let (ng, nf) = (abi::gpr_count(self.arch) as i64, abi::fpr_count(self.arch) as i64);
-        match self.arch {
-            Arch::X86_64 => {
+        let (ng, nf) = (abi::gpr_count(self.conv) as i64, abi::fpr_count(self.conv) as i64);
+        match self.conv {
+            Conv::SysV => {
                 let gp = self.iconst(T::I32, 8 * fg);
                 self.store(gp, addr, 0);
                 let fp = self.iconst(T::I32, 48 + 16 * ff);
@@ -1885,7 +2041,7 @@ impl<'a> FnGen<'a> {
                 self.store(over, addr, 8);
                 self.store(gpr, addr, 16);
             }
-            Arch::Aarch64 => {
+            Conv::Aapcs64 => {
                 let st = self.ptr_add_const(stack, 8 * fs);
                 self.store(st, addr, 0);
                 let gt = self.ptr_add_const(gpr, 8 * ng);
@@ -1905,12 +2061,37 @@ impl<'a> FnGen<'a> {
         Ok(())
     }
 
-    fn va_arg(&mut self, ap: &Expr, ty: &Type) -> Result<Value> {
+    /// Where `va_list` is a pointer: the next argument is at the pointer,
+    /// which moves on by whole 8-byte words. A structure the convention
+    /// passes by address is found through the address in its word.
+    fn va_arg_words(&mut self, addr: Value, ty: &Type) -> RV {
+        let p = self.load(T::Ptr, addr, 0);
+        let inline = ty.is_record() && !abi::va_arg_indirect(ty, self.conv, self.types);
+        let size = if inline { self.size(ty).next_multiple_of(8) } else { 8 };
+        let next = self.ptr_add_const(p, size as i64);
+        self.store(next, addr, 0);
+        if inline {
+            RV::Mem(p)
+        } else if ty.is_record() {
+            RV::Mem(self.load(T::Ptr, p, 0))
+        } else {
+            RV::Val(self.load(vt(ty), p, 0))
+        }
+    }
+
+    fn va_arg(&mut self, ap: &Expr, ty: &Type) -> Result<RV> {
         let addr = self.va_list_addr(ap)?;
+        if self.conv.va_list_is_pointer() {
+            return Ok(self.va_arg_words(addr, ty));
+        }
+        self.va_arg_scalar(addr, ty).map(RV::Val)
+    }
+
+    fn va_arg_scalar(&mut self, addr: Value, ty: &Type) -> Result<Value> {
         let t = vt(ty);
         let float = ty.is_float();
-        match self.arch {
-            Arch::X86_64 => {
+        match self.conv {
+            Conv::SysV => {
                 let (field, limit, step) = if float { (4, 176, 16) } else { (0, 48, 8) };
                 let tmp = self.slot(8, 8);
                 let (reg, mem, end) = (self.new_block(), self.new_block(), self.new_block());
@@ -1937,7 +2118,7 @@ impl<'a> FnGen<'a> {
                 let p = self.load(T::Ptr, tmp, 0);
                 Ok(self.load(t, p, 0))
             }
-            Arch::Aarch64 => {
+            Conv::Aapcs64 => {
                 let (field, top, step) = if float { (28, 16, 16) } else { (24, 8, 8) };
                 let tmp = self.slot(8, 8);
                 let (try_reg, reg, mem, end) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());

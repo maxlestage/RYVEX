@@ -274,8 +274,9 @@ impl Parser {
                 return err(rhs.loc, "invalid operand of pointer arithmetic");
             }
             let size = self.elem_size(&ty);
-            let rhs = self.cast(rhs, &LONG);
-            return Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), LONG, size), ty, loc));
+            let index = self.ptrdiff_type();
+            let rhs = self.cast(rhs, &index);
+            return Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), index, size), ty, loc));
         }
         let integer_only = matches!(op, BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
         if !ty.is_arith() || !rhs.ty.is_arith() || integer_only && (!ty.is_integer() || !rhs.ty.is_integer()) {
@@ -358,7 +359,7 @@ impl Parser {
             "+" | "-" if a.ty.is_pointer() || b.ty.is_pointer() => {
                 if op == "-" && a.ty.is_pointer() && b.ty.is_pointer() {
                     let size = self.elem_size(&a.ty);
-                    return Ok(mk(ExprKind::PtrDiff(bx(a), bx(b), size), LONG, loc));
+                    return Ok(mk(ExprKind::PtrDiff(bx(a), bx(b), size), self.ptrdiff_type(), loc));
                 }
                 let (p, i) = if a.ty.is_pointer() { (a, b) } else { (b, a) };
                 if !i.ty.is_integer() || (op == "-" && !p.ty.is_pointer()) {
@@ -368,10 +369,11 @@ impl Parser {
                     return invalid();
                 }
                 let size = self.elem_size(&p.ty);
-                let mut i = self.cast(i, &LONG);
+                let index = self.ptrdiff_type();
+                let mut i = self.cast(i, &index);
                 if op == "-" {
                     let l = i.loc;
-                    i = mk(ExprKind::Unary(UnOp::Neg, bx(i)), LONG, l);
+                    i = mk(ExprKind::Unary(UnOp::Neg, bx(i)), index, l);
                 }
                 let ty = p.ty.clone();
                 return Ok(mk(ExprKind::PtrAdd(bx(p), bx(i), size), ty, loc));
@@ -572,7 +574,7 @@ impl Parser {
                         }
                         t => self.types.size(t),
                     };
-                    return Ok(Expr::int(size, ULONG, loc));
+                    return Ok(Expr::int(size, self.size_type(), loc));
                 }
                 "_Alignof" => {
                     self.pos += 1;
@@ -584,7 +586,7 @@ impl Parser {
                     } else {
                         self.unary()?.ty
                     };
-                    return Ok(Expr::int(self.types.align(&ty), ULONG, loc));
+                    return Ok(Expr::int(self.types.align(&ty), self.size_type(), loc));
                 }
                 _ => {}
             }
@@ -745,13 +747,19 @@ impl Parser {
             }
             Kind::Char => {
                 self.pos += 1;
-                let Some(v) = crate::pp::char_value(&t.text) else { return err(loc, "invalid character constant") };
+                let Some(mut v) = crate::pp::char_value(&t.text) else { return err(loc, "invalid character constant") };
                 let ty = match t.text.as_bytes()[0] {
                     b'L' => self.wchar_type(),
                     b'u' if !t.text.starts_with("u8") => Type::Int(IntKind::Short, false),
                     b'U' => UINT,
                     _ => INT,
                 };
+                // A wide constant is one code unit, which an escape gives
+                // as a number: `L'\xffff'` is not a character of UTF-8.
+                if t.text.as_bytes()[0] != b'\'' && !t.text.starts_with("u8") {
+                    let inner = &t.text[t.text.find('\'').expect("a quote") + 1..t.text.len() - 1];
+                    v = unescape_wide(inner, 4).first().map_or(0, |&u| u as i64);
+                }
                 Ok(Expr::int(consteval::normalize(v as u64, &ty, &self.types), ty, loc))
             }
             Kind::Str => {
@@ -759,6 +767,8 @@ impl Parser {
                 let ety = match elem {
                     1 => self.char_type(),
                     2 => Type::Int(IntKind::Short, false),
+                    // `U"..."` where wchar_t has 16 bits.
+                    _ if self.types.size(&self.wchar_type()) != 4 => UINT,
                     _ => self.wchar_type(),
                 };
                 let n = bytes.len() as u64 / elem as u64;
@@ -806,8 +816,14 @@ impl Parser {
         }
     }
 
+    /// `wchar_t`: 16 bits on Windows, a signed int on macOS; on Linux, an
+    /// int that AArch64 makes unsigned.
     fn wchar_type(&self) -> Type {
-        if self.arch == Arch::Aarch64 { UINT } else { INT }
+        match (self.os, self.arch) {
+            (Os::Windows, _) => Type::Int(IntKind::Short, false),
+            (Os::Linux, Arch::Aarch64) => UINT,
+            _ => INT,
+        }
     }
 
     fn number(&self, t: &Token) -> Result<Expr> {
@@ -825,7 +841,29 @@ impl Parser {
             let fits_uint = v <= u32::MAX as u64;
             let fits_long = v <= i64::MAX as u64;
             let long_kind = if longs == 2 { IntKind::LongLong } else { IntKind::Long };
-            let ty = if unsigned {
+            let ty = if self.llp64() {
+                // The first type that holds the value: int, a 32-bit long,
+                // long long; their unsigned types for a `u` suffix, and for
+                // a constant that is not decimal.
+                let fits = |bits: u32, signed: bool| bits - signed as u32 == 64 || v >> (bits - signed as u32) == 0;
+                let candidates = [(IntKind::Int, 32, 0), (IntKind::Long32, 32, 1), (IntKind::LongLong, 64, 2)];
+                let mut ty = Type::Int(IntKind::LongLong, false);
+                'found: for (kind, bits, min_longs) in candidates {
+                    if longs > min_longs {
+                        continue;
+                    }
+                    for signed in [true, false] {
+                        if signed && unsigned || !signed && !unsigned && decimal {
+                            continue;
+                        }
+                        if fits(bits, signed) {
+                            ty = Type::Int(kind, signed);
+                            break 'found;
+                        }
+                    }
+                }
+                ty
+            } else if unsigned {
                 if longs == 0 && fits_uint { UINT } else { Type::Int(long_kind, false) }
             } else if longs == 0 && fits_int {
                 INT
@@ -862,12 +900,14 @@ impl Parser {
         if parts.is_empty() {
             return err(loc, "expected a string literal");
         }
+        let wide = self.types.size(&self.wchar_type()) as u32;
         let prefix_of = |s: &str| -> u32 {
             if s.starts_with("u8") {
                 1
             } else {
                 match s.as_bytes()[0] {
-                    b'L' | b'U' => 4,
+                    b'L' => wide,
+                    b'U' => 4,
                     b'u' => 2,
                     _ => 1,
                 }
@@ -972,7 +1012,10 @@ impl Parser {
                     _ => {
                         self.expect(",")?;
                         let ty = self.type_name()?;
-                        if !ty.is_scalar() {
+                        // A structure is read where `va_list` walks 8-byte
+                        // words; not out of the save areas of Linux.
+                        let record = ty.is_record() && self.types.is_complete(&ty) && self.va_list_is_pointer();
+                        if !ty.is_scalar() && !record {
                             return err(loc, "va_arg of a type that is not a scalar is not supported");
                         }
                         mk(ExprKind::VaArg(bx(ap)), ty, loc)
@@ -1014,7 +1057,7 @@ impl Parser {
                     }
                 }
                 self.expect(")")?;
-                return Ok(Expr::int(off, ULONG, loc));
+                return Ok(Expr::int(off, self.size_type(), loc));
             }
             "__builtin_expect" | "__builtin_expect_with_probability" => {
                 self.expect("(")?;
@@ -1105,10 +1148,12 @@ impl Parser {
     /// names.
     fn computed_builtin(&mut self, name: &str, loc: Loc) -> Result<Option<Expr>> {
         let Some(base) = name.strip_prefix("__builtin_") else { return Ok(None) };
-        let ulong_suffix = |b: &str, f: &str| -> Option<bool> {
+        let long = self.long_kind();
+        let int_suffix = |b: &str, f: &str| -> Option<IntKind> {
             match b.strip_prefix(f)? {
-                "" => Some(false),
-                "l" | "ll" => Some(true),
+                "" => Some(IntKind::Int),
+                "l" => Some(long),
+                "ll" => Some(IntKind::Long),
                 _ => None,
             }
         };
@@ -1120,9 +1165,8 @@ impl Parser {
             ("ffs", Builtin::Ffs),
             ("parity", Builtin::Parity),
         ] {
-            if let Some(long) = ulong_suffix(base, f) {
+            if let Some(kind) = int_suffix(base, f) {
                 let signed = op == Builtin::Ffs;
-                let kind = if long { IntKind::Long } else { IntKind::Int };
                 found = Some((op, vec![Type::Int(kind, !signed)], INT));
             }
         }

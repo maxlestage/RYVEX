@@ -1,0 +1,596 @@
+//! The data model of each target, against clang: sizes, alignments and
+//! signs of the types, limits, types of constants, layouts of structures
+//! with and without bit-fields, predefined macros. Each probe is a constant
+//! expression; both compilers evaluate them all in one array, read here in
+//! the module of ryvex-c and in the LLVM IR of clang, so nothing is run and
+//! every target is checked on any machine.
+//!
+//! Skipped, with a message, without clang.
+
+use ryvex_c::{Arch, Level, Options, Os, Target};
+use std::process::Command;
+
+/// The declarations the probes use.
+const PRELUDE: &str = r#"
+#include <limits.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum small { SMALL = 1 };
+enum negative { NEGATIVE = -1 };
+enum large { LARGE = 0x7fffffff };
+enum huge { HUGE = 0x80000000 };
+"#;
+
+/// Structures and unions: (name, members, a member whose offset is probed).
+const RECORDS: &[(&str, &str, &str)] = &[
+    ("struct", "char a; int b;", "b"),
+    ("struct", "char a; long b;", "b"),
+    ("struct", "char a; long long b;", "b"),
+    ("struct", "char a; double b;", "b"),
+    ("struct", "char a; float b; char c;", "c"),
+    ("struct", "char a; void *b; char c;", "c"),
+    ("struct", "char a; short b; char c; long d; char e;", "e"),
+    ("struct", "long a; char b;", "b"),
+    ("struct", "char a; wchar_t b; char c;", "c"),
+    ("struct", "char a; size_t b; ptrdiff_t c; char d;", "d"),
+    ("struct", "char a; intmax_t b; char c;", "c"),
+    ("struct", "char a; _Bool b; enum small c; char d;", "d"),
+    ("struct", "char a; char b[3]; short c[3]; char d;", "d"),
+    ("struct", "char a; struct { char x; double y; } b; char c;", "c"),
+    ("struct", "char a; union { char x; long y; } b; char c;", "c"),
+    ("struct", "int a; char b[];", "b"),
+    ("struct", "char a; _Alignas(16) char b; char c;", "c"),
+    ("struct", "char a; long b; char c;", "c"),
+    ("struct", "char a; va_list b; char c;", "c"),
+    ("union", "char a; int b; double c;", "c"),
+    ("union", "char a[5]; short b;", "b"),
+    ("union", "char a[9]; long b;", "b"),
+    // Packed.
+    ("struct __attribute__((packed))", "char a; int b; char c; long long d;", "d"),
+    ("struct __attribute__((packed))", "char a; double b; short c;", "c"),
+    ("struct", "char a; struct __attribute__((packed)) { char x; int y; } b; char c;", "c"),
+    // Bit-fields: of one type, of several, of several sizes; fields of no
+    // width; what follows them.
+    ("struct", "int a : 3; int b : 5; char c;", "c"),
+    ("struct", "char a : 3; int b : 5; char c;", "c"),
+    ("struct", "int a : 3; char b : 2; int c : 4; char d;", "d"),
+    ("struct", "int a : 3; int b : 30; char c;", "c"),
+    ("struct", "long long a : 3; int b : 3; char c;", "c"),
+    ("struct", "int a : 3; long long b : 40; char c;", "c"),
+    ("struct", "long long a : 40; long long b : 30; char c;", "c"),
+    ("struct", "int a : 1; int : 0; int b : 1; char c;", "c"),
+    ("struct", "char a; int : 0; char b;", "b"),
+    ("struct", "char a; int : 3; char b;", "b"),
+    ("struct", "int a : 1; char : 0; char b;", "b"),
+    ("struct", "int a : 16; short b : 8; char c;", "c"),
+    ("struct", "unsigned short a : 9; unsigned char b : 1; char c;", "c"),
+    ("struct", "char a; int b : 1; char c;", "c"),
+    ("struct", "char a; short b : 4; char c : 4; char d;", "d"),
+    ("struct", "long long a : 40; char b; int c : 10; char d;", "d"),
+    ("struct", "_Bool a : 1; int b : 3; char c;", "c"),
+    ("struct", "short a : 4; short b : 12; short c : 1; char d;", "d"),
+    ("struct", "unsigned a : 31; unsigned b : 2; char c;", "c"),
+    ("struct", "long a : 20; long b : 20; char c;", "c"),
+    ("struct", "char a : 7; char b : 2; char c;", "c"),
+    ("struct", "int a : 8; char b; int c : 8; char d;", "d"),
+    ("struct", "char a; long long b : 1; char c;", "c"),
+    ("struct", "enum small a : 4; int b : 4; char c;", "c"),
+    ("struct", "int a : 4; struct { int x : 4; } b; char c;", "c"),
+    ("struct __attribute__((packed))", "char a; int b : 20; char c;", "c"),
+    ("struct __attribute__((packed))", "int a : 3; long long b : 40; char c;", "c"),
+    ("union", "int a : 3; char b;", "b"),
+    ("union", "long long a : 3; char b;", "b"),
+    ("union", "char a : 3; short b : 9; char c;", "c"),
+];
+
+/// The other probes.
+const PROBES: &[&str] = &[
+    // Sizes and alignments.
+    "sizeof(char)",
+    "sizeof(short)",
+    "sizeof(int)",
+    "sizeof(long)",
+    "sizeof(long long)",
+    "sizeof(float)",
+    "sizeof(double)",
+    "sizeof(void *)",
+    "sizeof(void (*)(void))",
+    "sizeof(_Bool)",
+    "sizeof(size_t)",
+    "sizeof(ptrdiff_t)",
+    "sizeof(wchar_t)",
+    "sizeof(intmax_t)",
+    "sizeof(uintmax_t)",
+    "sizeof(intptr_t)",
+    "sizeof(int_least8_t)",
+    "sizeof(int_least16_t)",
+    "sizeof(int_least32_t)",
+    "sizeof(int_least64_t)",
+    "sizeof(int_fast8_t)",
+    "sizeof(int_fast16_t)",
+    "sizeof(int_fast32_t)",
+    "sizeof(int_fast64_t)",
+    "sizeof(uint_fast16_t)",
+    "sizeof(int64_t)",
+    "sizeof(va_list)",
+    "sizeof(max_align_t)",
+    "sizeof(enum small)",
+    "sizeof(enum negative)",
+    "sizeof(enum large)",
+    "sizeof(SMALL)",
+    "sizeof(enum huge)",
+    "sizeof(HUGE)",
+    "(enum huge)-1 < 0",
+    "HUGE < 0",
+    "LARGE + 1U > 0",
+    "sizeof(long double)",
+    "_Alignof(long double)",
+    "sizeof(1.0L)",
+    "__SIZEOF_LONG_DOUBLE__",
+    "sizeof(bool)",
+    "_Alignof(char)",
+    "_Alignof(short)",
+    "_Alignof(int)",
+    "_Alignof(long)",
+    "_Alignof(long long)",
+    "_Alignof(float)",
+    "_Alignof(double)",
+    "_Alignof(void *)",
+    "_Alignof(wchar_t)",
+    "_Alignof(size_t)",
+    "_Alignof(va_list)",
+    "_Alignof(max_align_t)",
+    "_Alignof(intmax_t)",
+    // Signs.
+    "(char)-1 < 0",
+    "(wchar_t)-1 < 0",
+    "(size_t)-1 < 0",
+    "(ptrdiff_t)-1 < 0",
+    "(enum small)-1 < 0",
+    "(enum negative)-1 < 0",
+    "(int_fast16_t)-1 < 0",
+    "(uintptr_t)-1 < 0",
+    "(intmax_t)-1 < 0",
+    // Limits.
+    "CHAR_BIT",
+    "CHAR_MIN",
+    "CHAR_MAX",
+    "SCHAR_MIN",
+    "UCHAR_MAX",
+    "SHRT_MIN",
+    "SHRT_MAX",
+    "USHRT_MAX",
+    "INT_MIN",
+    "INT_MAX",
+    "UINT_MAX",
+    "LONG_MIN",
+    "LONG_MAX",
+    "ULONG_MAX",
+    "LLONG_MIN",
+    "LLONG_MAX",
+    "ULLONG_MAX",
+    "SIZE_MAX",
+    "PTRDIFF_MIN",
+    "PTRDIFF_MAX",
+    "INTPTR_MIN",
+    "INTPTR_MAX",
+    "UINTPTR_MAX",
+    "INTMAX_MIN",
+    "INTMAX_MAX",
+    "UINTMAX_MAX",
+    "WCHAR_MIN",
+    "WCHAR_MAX",
+    "WINT_MIN",
+    "WINT_MAX",
+    "INT8_MIN",
+    "INT16_MAX",
+    "INT32_MIN",
+    "INT64_MAX",
+    "UINT64_MAX",
+    "INT_LEAST16_MAX",
+    "INT_LEAST64_MIN",
+    "INT_FAST8_MAX",
+    "INT_FAST16_MIN",
+    "INT_FAST16_MAX",
+    "INT_FAST32_MAX",
+    "INT_FAST64_MAX",
+    "UINT_FAST16_MAX",
+    "UINT_FAST32_MAX",
+    "SIG_ATOMIC_MAX",
+    "sizeof(LONG_MAX)",
+    "sizeof(ULONG_MAX)",
+    "sizeof(SIZE_MAX)",
+    "sizeof(INT64_MAX)",
+    "sizeof(WCHAR_MAX)",
+    "sizeof(INT64_C(1))",
+    "sizeof(UINT64_C(1))",
+    "sizeof(INTMAX_C(1))",
+    "sizeof(UINT32_C(1))",
+    "sizeof(INT8_C(1))",
+    "LONG_MAX > INT_MAX",
+    "ULONG_MAX > UINT_MAX",
+    "INT64_C(5000000000) / 2",
+    "UINT64_C(18446744073709551615)",
+    // Constants: their types.
+    "sizeof(1)",
+    "sizeof(1L)",
+    "sizeof(1LL)",
+    "sizeof(1U)",
+    "sizeof(1UL)",
+    "sizeof(1ULL)",
+    "sizeof(2147483647)",
+    "sizeof(2147483648)",
+    "sizeof(4294967295)",
+    "sizeof(4294967296)",
+    "sizeof(0x7fffffff)",
+    "sizeof(0x80000000)",
+    "sizeof(0xffffffff)",
+    "sizeof(0x100000000)",
+    "sizeof(2147483648L)",
+    "sizeof(4294967295L)",
+    "sizeof(0x80000000L)",
+    "sizeof(0xffffffffL)",
+    "sizeof(0x100000000L)",
+    "sizeof(4294967295U)",
+    "sizeof(4294967296U)",
+    "sizeof(4294967295UL)",
+    "sizeof(4294967296UL)",
+    "sizeof(037777777777)",
+    "sizeof(040000000000)",
+    "sizeof(9223372036854775807)",
+    "sizeof(0xffffffffffffffff)",
+    "sizeof(1.0)",
+    "sizeof(1.0f)",
+    "sizeof('a')",
+    "sizeof(L'a')",
+    "sizeof(u'a')",
+    "sizeof(U'a')",
+    "sizeof(\"ab\")",
+    "sizeof(L\"ab\")",
+    "sizeof(u\"ab\")",
+    "sizeof(U\"ab\")",
+    "sizeof(u8\"ab\")",
+    "2147483648 > 0",
+    "-2147483648 < 0",
+    "0x80000000 > 0",
+    "-0x80000000 < 0",
+    "0xffffffff + 1 == 0",
+    "4294967295 + 1 == 0",
+    "0x7fffffffL + 1UL > 0",
+    "-1 < 0U",
+    "-1L < 0U",
+    "-1 < 0UL",
+    "-1L < 0UL",
+    "-1LL < 0UL",
+    "-1LL < 0U",
+    "(1UL + -2LL) < 0",
+    "(1U + -2L) < 0",
+    "1L << 31 < 0",
+    "'\\xff'",
+    "'\\377' < 0",
+    "L'\\xffff'",
+    "L'\\xffff' < 0",
+    "'ab'",
+    "L'\\x20ac'",
+    "u'\\xffff'",
+    "'\\0' == 0",
+    "L'a' - L'b' < 0",
+    "-L'a' < 0",
+    "u'a' - u'b' < 0",
+    "U'a' - U'b' < 0",
+    "sizeof(L'a' + 0)",
+    // Expressions: their types.
+    "sizeof(1 + 1L)",
+    "sizeof(1L + 1U)",
+    "sizeof(1L + 1LL)",
+    "sizeof(1UL + 1LL)",
+    "sizeof(1U + 1LL)",
+    "sizeof(1L << 1)",
+    "sizeof((char)1 + (char)1)",
+    "sizeof((short)1 * 1U)",
+    "sizeof(1.0f + 1)",
+    "sizeof(1.0f + 1.0)",
+    "sizeof((char *)0 - (char *)0)",
+    "sizeof(sizeof(int))",
+    "sizeof(_Alignof(int))",
+    "sizeof(1 ? 1L : 1U)",
+    "sizeof(1 ? (short)1 : (char)1)",
+    "sizeof(-(unsigned char)1)",
+    "sizeof(~1UL)",
+    "sizeof(1L == 1L)",
+    "sizeof(!1L)",
+    "sizeof((long)1 + (wchar_t)1)",
+    "sizeof(L'a' + 1L)",
+    "sizeof((size_t)1 + 1)",
+    "sizeof(offsetof(struct r0, b))",
+    "sizeof((bool)1 + 1)",
+    "sizeof(SMALL + 1L)",
+    "sizeof((enum large)0 + 1U)",
+    "(unsigned char)300",
+    "(signed char)200",
+    "(short)70000",
+    "(_Bool)256",
+    "(long)4294967301",
+    "(unsigned long)-1 > 4294967295",
+    "(wchar_t)65537",
+    "(int)2.9 + (int)-2.9",
+    "(long)-1 >> 1 < 0",
+    "-7 / 2",
+    "-7 % 2",
+    "(unsigned)-7 / 2",
+    "(long)-7 >> 1",
+    "1 << 30",
+    "7ULL << 61",
+    "sizeof(int[3])",
+    "sizeof(long[3])",
+    "sizeof(wchar_t[3])",
+    "sizeof(struct r0[3])",
+    "sizeof(long double) >= 8",
+    // Predefined macros with a value.
+    "__SIZEOF_INT__",
+    "__SIZEOF_LONG__",
+    "__SIZEOF_LONG_LONG__",
+    "__SIZEOF_POINTER__",
+    "__SIZEOF_SIZE_T__",
+    "__SIZEOF_PTRDIFF_T__",
+    "__SIZEOF_WCHAR_T__",
+    "__SIZEOF_WINT_T__",
+    "__SIZEOF_SHORT__",
+    "__SIZEOF_FLOAT__",
+    "__SIZEOF_DOUBLE__",
+    "__CHAR_BIT__",
+    "__SCHAR_MAX__",
+    "__SHRT_MAX__",
+    "__INT_MAX__",
+    "__LONG_MAX__",
+    "__LONG_LONG_MAX__",
+    "__WCHAR_MAX__",
+    "__INTMAX_MAX__",
+    "__UINTMAX_MAX__",
+    "__SIZE_MAX__",
+    "__PTRDIFF_MAX__",
+    "__INTPTR_MAX__",
+    "__UINTPTR_MAX__",
+    "__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__",
+    "sizeof(__SIZE_TYPE__)",
+    "sizeof(__PTRDIFF_TYPE__)",
+    "sizeof(__WCHAR_TYPE__)",
+    "sizeof(__INTMAX_TYPE__)",
+    "sizeof(__INT64_TYPE__)",
+    "sizeof(__INTPTR_TYPE__)",
+    "sizeof(__UINT32_TYPE__)",
+    "sizeof(__INT_FAST16_TYPE__)",
+    "(__WCHAR_TYPE__)-1 < 0",
+    "(__WINT_TYPE__)-1 < 0",
+    "(__SIZE_TYPE__)-1 < 0",
+    "(__INT64_TYPE__)-1 < 0",
+];
+
+/// The predefined macros of which only the presence is probed.
+const MACROS: &[&str] = &[
+    "_WIN32",
+    "_WIN64",
+    "_M_X64",
+    "_M_AMD64",
+    "__x86_64__",
+    "__x86_64",
+    "__amd64__",
+    "__aarch64__",
+    "__arm64__",
+    "__riscv",
+    "__APPLE__",
+    "__MACH__",
+    "__linux__",
+    "__linux",
+    "__unix__",
+    "__unix",
+    "__gnu_linux__",
+    "__ELF__",
+    "__LP64__",
+    "_LP64",
+    "__CHAR_UNSIGNED__",
+    "__LITTLE_ENDIAN__",
+    "__STDC__",
+    "__STDC_HOSTED__",
+    "__WCHAR_UNSIGNED__",
+    "__SIZEOF_INT128__",
+    "__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__",
+    "_INTEGRAL_MAX_BITS",
+    "__DYNAMIC__",
+    "WIN32",
+    "_WIN32_WINNT",
+    "unix",
+    "linux",
+    "__WIN32__",
+    "__MINGW32__",
+    "__CYGWIN__",
+    "__ILP32__",
+];
+
+/// What ryvex-c answers differently from clang, and means to.
+fn deviation(target: Target, probe: &str) -> Option<&'static str> {
+    let (x86_64, linux, windows) = (target.arch == Arch::X86_64, target.os == Os::Linux, target.os == Os::Windows);
+    const FAST16: [&str; 7] = [
+        "sizeof(int_fast16_t)",
+        "sizeof(uint_fast16_t)",
+        "INT_FAST16_MIN",
+        "INT_FAST16_MAX",
+        "UINT_FAST16_MAX",
+        "sizeof(__INT_FAST16_TYPE__)",
+        "(int_fast16_t)-1 < 0",
+    ];
+    const FAST32: [&str; 3] = ["sizeof(int_fast32_t)", "INT_FAST32_MAX", "UINT_FAST32_MAX"];
+    let lists = [
+        (
+            !windows && target != Target::new(Arch::Aarch64, Os::Macos),
+            &[
+                "sizeof(max_align_t)",
+                "_Alignof(max_align_t)",
+                "sizeof(long double)",
+                "_Alignof(long double)",
+                "sizeof(1.0L)",
+                "__SIZEOF_LONG_DOUBLE__",
+            ][..],
+            "long double is the double of the machine, not the 80-bit type of x87 or the 128-bit one",
+        ),
+        (true, &["defined(__SIZEOF_INT128__)"][..], "there is no __int128"),
+        (
+            linux || windows,
+            &FAST16[..6],
+            "the fast types are those of the C library of the system (long with glibc, int with the Microsoft \
+             headers), where the header of clang has the least ones",
+        ),
+        (linux, &FAST32[..], "the same, for the 32-bit ones of glibc"),
+        (
+            linux,
+            &["defined(__LITTLE_ENDIAN__)", "defined(unix)", "defined(linux)"][..],
+            "macros of clang, not of GCC's C17",
+        ),
+        // Not meant: what the Linux targets answered before the other
+        // systems came, kept as it was.
+        (
+            linux && target.arch == Arch::Aarch64,
+            &["sizeof(struct r33)", "_Alignof(struct r33)", "sizeof(struct r34)", "_Alignof(struct r34)"][..],
+            "known fault: on AArch64 a bit-field without a name aligns its structure",
+        ),
+        (
+            linux && !x86_64,
+            &["'\\xff'", "'\\377' < 0"][..],
+            "known fault: a character constant is signed where char is not",
+        ),
+        (
+            linux && target.arch == Arch::Aarch64,
+            &["defined(__WCHAR_UNSIGNED__)"][..],
+            "known fault: the macro is missing",
+        ),
+    ];
+    lists.iter().find(|(applies, probes, _)| *applies && probes.contains(&probe)).map(|l| l.2)
+}
+
+/// The probes, and the C file that evaluates them.
+fn source() -> (Vec<String>, String) {
+    let mut probes: Vec<String> = vec![];
+    let mut text = String::from(PRELUDE);
+    for (i, (kind, members, member)) in RECORDS.iter().enumerate() {
+        text += &format!("{kind} r{i} {{ {members} }};\n");
+        let ty = format!("{} r{i}", kind.split(' ').next().unwrap());
+        // A member of an array without a size has an offset, not a size.
+        probes.push(format!("sizeof({ty})"));
+        probes.push(format!("_Alignof({ty})"));
+        probes.push(format!("offsetof({ty}, {member})"));
+    }
+    probes.extend(PROBES.iter().map(|p| p.to_string()));
+    for (i, name) in MACROS.iter().enumerate() {
+        text += &format!("#ifdef {name}\n#define D{i} 1\n#else\n#define D{i} 0\n#endif\n");
+    }
+    text += "const unsigned long long layout[] = {\n";
+    for p in &probes {
+        text += &format!("    (unsigned long long)({p}),\n");
+    }
+    for (i, name) in MACROS.iter().enumerate() {
+        text += &format!("    D{i},\n");
+        probes.push(format!("defined({name})"));
+    }
+    // clang writes an array that ends with zeros in another form.
+    text += "    0x5a5a,\n};\n";
+    probes.push("0x5a5a".into());
+    (probes, text)
+}
+
+fn have_clang() -> bool {
+    let ok = Command::new("clang").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("no clang: skipped");
+    }
+    ok
+}
+
+/// The array as clang evaluates it for a target: the numbers of
+/// `@layout = ... constant [n x i64] [i64 1, i64 2, ...]` in its LLVM IR.
+fn by_clang(triple: &str, text: &str) -> Vec<u64> {
+    let dir = std::env::temp_dir().join(format!("ryvex-c-layout-{}-{triple}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("layout.c");
+    std::fs::write(&file, text).unwrap();
+    let out = Command::new("clang")
+        .args([&format!("--target={triple}"), "-ffreestanding", "-w", "-S", "-emit-llvm", "-o", "-"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(out.status.success(), "clang for {triple}: {}", String::from_utf8_lossy(&out.stderr));
+    let ir = String::from_utf8_lossy(&out.stdout);
+    let line = ir.lines().find(|l| l.starts_with("@layout =")).expect("the array in the LLVM IR");
+    let values = &line[line.find("] [").expect("its values") + 3..line.rfind(']').unwrap()];
+    let number = |v: &str| v.strip_prefix("i64 ").and_then(|n| n.parse::<i64>().ok());
+    values.split(", ").map(|v| number(v).unwrap_or_else(|| panic!("{triple}: not a number: {v}")) as u64).collect()
+}
+
+/// The array as ryvex-c evaluates it.
+fn by_ryvex(target: Target, text: &str) -> Vec<u64> {
+    // Only the headers of ryvex-c itself, as clang reads only its own.
+    let mut options = Options::for_target(target, Level::O0);
+    options.system_include_dirs = Some(vec![]);
+    let module = ryvex_c::compile_str("layout.c", text, &options).unwrap_or_else(|e| panic!("{}: {e}", target.name()));
+    let data = module.data.iter().find(|d| d.name == "layout").expect("the array in the module");
+    assert!(data.relocs.is_empty());
+    data.bytes.chunks(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+}
+
+fn check(target: &str, triple: &str) {
+    if !have_clang() {
+        return;
+    }
+    let target = Target::parse(target).unwrap();
+    let (probes, text) = source();
+    let (ours, theirs) = (by_ryvex(target, &text), by_clang(triple, &text));
+    assert_eq!((ours.len(), theirs.len()), (probes.len(), probes.len()));
+    let mut wrong = vec![];
+    let mut deviations = 0;
+    for ((probe, ours), theirs) in probes.iter().zip(ours).zip(theirs) {
+        match deviation(target, probe) {
+            Some(why) => {
+                assert_ne!(ours, theirs, "{}: {probe} is said to differ ({why})", target.name());
+                deviations += 1;
+            }
+            None if ours != theirs => {
+                wrong.push(format!("{probe}: ryvex-c {} ({ours:#x}), clang {}", ours as i64, theirs as i64))
+            }
+            None => {}
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}: {} of {} probes differ:\n{}",
+        target.name(),
+        wrong.len(),
+        probes.len(),
+        wrong.join("\n")
+    );
+    assert!(probes.len() > 400 && deviations <= 28, "{} probes, {deviations} deviations", probes.len());
+}
+
+#[test]
+fn windows_on_x86_64() {
+    check("x86_64-windows", "x86_64-pc-windows-msvc");
+}
+
+#[test]
+fn macos_on_apple_silicon() {
+    check("aarch64-macos", "arm64-apple-macos11");
+}
+
+#[test]
+fn macos_on_x86_64() {
+    check("x86_64-macos", "x86_64-apple-macos11");
+}
+
+#[test]
+fn linux() {
+    check("x86_64-linux", "x86_64-unknown-linux-gnu");
+    check("aarch64-linux", "aarch64-unknown-linux-gnu");
+    check("riscv64-linux", "riscv64-unknown-linux-gnu");
+}

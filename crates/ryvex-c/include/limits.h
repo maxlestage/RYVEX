@@ -1,4 +1,5 @@
-/* limits.h: provided by RYVEX for its C front-end (LP64). */
+/* limits.h: provided by RYVEX for its C front-end. long has the size of
+   the target's data model, which the compiler names in predefined macros. */
 #ifndef __RYVEX_LIMITS_H
 #define __RYVEX_LIMITS_H
 
@@ -28,9 +29,9 @@
 #define INT_MIN (-INT_MAX - 1)
 #define INT_MAX 2147483647
 #define UINT_MAX 4294967295U
-#define LONG_MAX 9223372036854775807L
+#define LONG_MAX __LONG_MAX__
 #define LONG_MIN (-LONG_MAX - 1L)
-#define ULONG_MAX 18446744073709551615UL
+#define ULONG_MAX (LONG_MAX * 2UL + 1UL)
 #define LLONG_MAX 9223372036854775807LL
 #define LLONG_MIN (-LLONG_MAX - 1LL)
 #define ULLONG_MAX 18446744073709551615ULL
@@ -44,8 +45,8 @@
 #define USHRT_WIDTH 16
 #define INT_WIDTH 32
 #define UINT_WIDTH 32
-#define LONG_WIDTH 64
-#define ULONG_WIDTH 64
+#define LONG_WIDTH (__SIZEOF_LONG__ * 8)
+#define ULONG_WIDTH (__SIZEOF_LONG__ * 8)
 #define LLONG_WIDTH 64
 #define ULLONG_WIDTH 64
 
