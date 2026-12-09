@@ -67,6 +67,12 @@ pub(crate) struct Tx<'a> {
     /// The text the instruction before this one loaded, and where that
     /// one is: what `Class.forName` is given, when it is a constant.
     last_string: Option<(u32, String)>,
+    /// What is known of values of the operand stack when the code is
+    /// translated: the constants the access to memory of the JDK names
+    /// (see `atomics`).
+    known: HashMap<Value, Known>,
+    /// The same for the local variables, in the block being translated.
+    known_locals: HashMap<u32, Known>,
     pub stack: Vec<V<'a>>,
     locals: HashMap<(u32, Type), V<'a>>,
     dispatch: HashMap<Vec<usize>, Dispatch>,
@@ -146,6 +152,8 @@ fn code<'a>(
         blocks: HashMap::new(),
         work: vec![],
         last_string: None,
+        known: HashMap::new(),
+        known_locals: HashMap::new(),
         stack: vec![],
         locals: HashMap::new(),
         dispatch: HashMap::new(),
@@ -155,6 +163,17 @@ fn code<'a>(
 }
 
 type Res<T> = Result<T, Error>;
+
+/// A value of the operand stack that is a constant: a `Class`, a
+/// `String`, or the field `getDeclaredField` gives for two of them.
+#[derive(Clone)]
+enum Known {
+    Class(String),
+    Str(String),
+    Field(String, String),
+    /// A `MethodHandles.Lookup` of the class.
+    Lookup(String),
+}
 
 impl<'a> Tx<'a> {
     /// An error at the instruction being translated.
@@ -431,6 +450,7 @@ impl<'a> Tx<'a> {
             self.stack = block.phis.iter().map(|&p| f.wrap(p)).collect();
             let mut i = index[&pc];
             self.last_string = None;
+            self.known_locals.clear();
             loop {
                 self.pc = insns[i].pc;
                 if self.insn(&insns[i])? {
@@ -699,14 +719,242 @@ impl<'a> Tx<'a> {
         args.reverse();
         self.pop(Ptr)?;
         let class = self.load_class(class)?;
-        let Some((owner, m)) = self.w.find_method(&class, name, desc).filter(|(c, m)| c.methods[*m].is_static()) else {
-            return self.err(format!("{}.{name}{desc} is not a static method", descriptor::dotted(&class.name)));
-        };
-        self.init(&owner)?;
         let ret = (ret != JType::Void).then(|| ret.stack());
-        let result = self.call(&self.w.method_fn(&owner, m), &args, ret)?;
+        let found = self.w.find_method(&class, name, desc).filter(|(c, m)| c.methods[*m].is_static());
+        let result = if let Some((owner, m)) = found {
+            self.init(&owner)?;
+            self.call(&self.w.method_fn(&owner, m), &args, ret)?
+        } else {
+            // An instance method that no class overrides, of the object
+            // the first argument is: the same descriptor without it.
+            let own = params.first().map(|p| format!("({}", &desc[1 + p.descriptor().len()..]));
+            let Some((owner, m)) =
+                own.and_then(|own| self.w.find_method(&class, name, &own)).filter(|(c, m)| !c.methods[*m].is_static())
+            else {
+                return self.err(format!("{}.{name}{desc} is not a static method", descriptor::dotted(&class.name)));
+            };
+            self.null_check(args[0])?;
+            self.call(&self.w.method_fn(&owner, m), &args, ret)?
+        };
         if ret.is_some() {
             self.push(result);
+        }
+        Ok(())
+    }
+
+    /// Whether the code is that of the JDK: of a class of the JDK, or
+    /// the bytecode the JDK has for a class of the library.
+    fn of_jdk(&self) -> bool {
+        self.class.file.is_none_or(|file| file >= self.w.input.len())
+    }
+
+    /// Pops the arguments of a call of `desc`, the receiver too unless
+    /// `is_static`; gives them in order.
+    fn pop_args(&mut self, desc: &str, is_static: bool) -> Res<Vec<V<'a>>> {
+        let Some((params, _)) = descriptor::method_type(desc) else {
+            return self.err(format!("bad method descriptor {desc}"));
+        };
+        let mut args = vec![];
+        for p in params.iter().rev() {
+            args.push(self.pop(p.stack())?);
+        }
+        if !is_static {
+            args.push(self.pop(Ptr)?);
+        }
+        args.reverse();
+        Ok(args)
+    }
+
+    /// The constant `v` is known to be, if any.
+    fn known(&self, v: V<'a>) -> Option<Known> {
+        self.known.get(&v.v).cloned()
+    }
+
+    /// The offset of the instance field `name` of the class `class`, for
+    /// `Unsafe.objectFieldOffset` and `VarHandle`s.
+    fn field_offset(&mut self, class: &str, name: &str) -> Res<i64> {
+        let c = self.load_class(class)?;
+        let Some(field) = c.field(name) else {
+            return self.err(format!("the class {} has no instance field {name}", descriptor::dotted(class)));
+        };
+        if c.file.is_none() && !crate::subst::same_field(class, name) {
+            return self.err(format!(
+                "the field {name} of {} in the class library is not the one of the JDK: \
+                 the access to it by its offset is not supported",
+                descriptor::dotted(class)
+            ));
+        }
+        Ok(field.offset as i64)
+    }
+
+    /// The calls of the JDK through which it reaches memory (see
+    /// `atomics`): `Unsafe.objectFieldOffset` and what gives the field
+    /// it is asked for, the `VarHandle`s and their access modes. Whether
+    /// the call was one of them, and is translated.
+    fn memory_access(&mut self, op: u8, class: &str, name: &str, desc: &str) -> Res<bool> {
+        let f = self.f;
+        match (class, name, desc) {
+            ("jdk/internal/misc/Unsafe", "objectFieldOffset", _) => {
+                let args = self.pop_args(desc, false)?;
+                let field = match (args.get(1).and_then(|a| self.known(*a)), args.get(2).and_then(|a| self.known(*a))) {
+                    (Some(Known::Field(class, name)), None) => Some((class, name)),
+                    (Some(Known::Class(class)), Some(Known::Str(name))) => Some((class, name)),
+                    _ => None,
+                };
+                let Some((class, name)) = field else {
+                    return self.err(
+                        "Unsafe.objectFieldOffset of a field that is not a constant: fields are not looked for \
+                         while the program runs",
+                    );
+                };
+                let offset = self.field_offset(&class, &name)?;
+                self.push(f.i64(offset));
+            }
+            ("java/lang/Class", "getDeclaredField", "(Ljava/lang/String;)Ljava/lang/reflect/Field;")
+                if self.of_jdk() =>
+            {
+                let args = self.pop_args(desc, false)?;
+                let (Some(Known::Class(class)), Some(Known::Str(name))) = (self.known(args[0]), self.known(args[1]))
+                else {
+                    return self.err("Class.getDeclaredField is not supported: reflection (java.lang.reflect)");
+                };
+                self.field_offset(&class, &name)?;
+                // The field is only given to `Unsafe.objectFieldOffset`:
+                // anything else would be reflection, which is cut.
+                let v = f.null();
+                self.known.insert(v.v, Known::Field(class, name));
+                self.push(v);
+            }
+            (
+                "java/lang/invoke/MethodHandles",
+                "lookup" | "privateLookupIn",
+                "()Ljava/lang/invoke/MethodHandles$Lookup;"
+                | "(Ljava/lang/Class;Ljava/lang/invoke/MethodHandles$Lookup;)Ljava/lang/invoke/MethodHandles$Lookup;",
+            ) if self.of_jdk() => {
+                // A lookup is only asked for its `VarHandle`s, below.
+                let args = self.pop_args(desc, true)?;
+                let class = match args.first() {
+                    Some(class) => match self.known(*class) {
+                        Some(Known::Class(class)) => class,
+                        _ => return self.err("MethodHandles.privateLookupIn of a class that is not a constant"),
+                    },
+                    None => self.class.name.clone(),
+                };
+                let v = f.null();
+                self.known.insert(v.v, Known::Lookup(class));
+                self.push(v);
+            }
+            (
+                "java/lang/invoke/MethodHandles$Lookup" | "jdk/internal/invoke/MhUtil",
+                "findVarHandle" | "findStaticVarHandle",
+                "(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"
+                | "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;"
+                | "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/Class;Ljava/lang/String;Ljava/lang/Class;)\
+                   Ljava/lang/invoke/VarHandle;",
+            ) if self.of_jdk() => {
+                // The lookup, then the class unless it is that of the
+                // lookup (`MhUtil` of JDK 25), the name and the type.
+                let args = self.pop_args(desc, class != "java/lang/invoke/MethodHandles$Lookup")?;
+                let known: Vec<Option<Known>> = args.iter().map(|a| self.known(*a)).collect();
+                let field = match &known[..] {
+                    [_, Some(Known::Class(class)), Some(Known::Str(field)), _] => Some((class.clone(), field.clone())),
+                    [Some(Known::Lookup(class)), Some(Known::Str(field)), _] => Some((class.clone(), field.clone())),
+                    _ => None,
+                };
+                let Some((class, field)) = field else {
+                    return self.err(format!("MethodHandles.Lookup.{name} of a field that is not a constant"));
+                };
+                let handle = if name == "findVarHandle" {
+                    let offset = self.field_offset(&class, &field)?;
+                    self.w.var_handle(&format!("{class}.{field}"), offset, None)
+                } else {
+                    let c = self.load_class(&class)?;
+                    let Some(info) = c.fields.iter().find(|x| x.is_static && x.name == field) else {
+                        return self
+                            .err(format!("the class {} has no static field {field}", descriptor::dotted(&class)));
+                    };
+                    let offset = info.offset as i64;
+                    self.init(&c)?;
+                    self.w.var_handle(&format!("{class}.{field}"), offset, Some(c.statics_symbol()))
+                };
+                let handle = self.at(handle)?;
+                self.push(f.addr(handle));
+            }
+            (
+                "java/lang/invoke/MethodHandles",
+                "arrayElementVarHandle",
+                "(Ljava/lang/Class;)Ljava/lang/invoke/VarHandle;",
+            ) if self.of_jdk() => {
+                let args = self.pop_args(desc, true)?;
+                let Some(Known::Class(class)) = self.known(args[0]) else {
+                    return self.err("MethodHandles.arrayElementVarHandle of a class that is not a constant");
+                };
+                if crate::atomics::element_size(&class) == 0 {
+                    return self.err(format!("{} is not an array class", descriptor::dotted(&class)));
+                }
+                let handle = self.at(self.w.var_handle(&class, ARRAY_DATA as i64, None))?;
+                self.push(f.addr(handle));
+            }
+            ("java/lang/invoke/VarHandle", _, _)
+                if op == bc::INVOKEVIRTUAL
+                    && self.of_jdk()
+                    && let Some(access) = crate::atomics::handle_access(name) =>
+            {
+                self.handle_access(access, name, desc)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// An access mode of a `VarHandle` (see `atomics`): the descriptor of
+    /// the call says what the handle reaches, a static field (no
+    /// coordinate), a field of an object (one) or an element of an array
+    /// (two).
+    fn handle_access(&mut self, access: crate::atomics::Op, name: &str, desc: &str) -> Res<()> {
+        let f = self.f;
+        let Some((params, ret)) = descriptor::method_type(desc) else {
+            return self.err(format!("bad method descriptor {desc}"));
+        };
+        let Some(ty) = crate::atomics::value_type(access, &params, &ret) else {
+            return self.err(format!("VarHandle.{name}{desc} is not supported"));
+        };
+        let coordinates = params.len().checked_sub(access.values()).unwrap_or(usize::MAX);
+        let args = self.pop_args(desc, false)?;
+        let handle = args[0];
+        self.null_check(handle)?;
+        let offset = handle.load(I64, 8);
+        let at = match coordinates {
+            0 => handle.load(Ptr, 16).offset(offset),
+            1 => {
+                self.null_check(args[1])?;
+                args[1].offset(offset)
+            }
+            2 if params[1] == JType::Int => {
+                let JType::Ref(array) = &params[0] else {
+                    return self.err(format!("VarHandle.{name}{desc}: the first coordinate is not an array"));
+                };
+                let size = crate::atomics::element_size(array);
+                if size == 0 {
+                    return self.err(format!("VarHandle.{name}{desc}: the first coordinate is not an array"));
+                }
+                let (array, index) = (args[1], args[2]);
+                self.null_check(array)?;
+                let len = f.len(array);
+                self.guard(index.uge(len), |f| f.h("throw_index", &[index, len]))?;
+                if ty.is_ref() && access != crate::atomics::Op::Get {
+                    let stored = args[args.len() - 1];
+                    self.helper("store_check", &[array, stored], None)?;
+                }
+                array.offset(offset).index(index, size)
+            }
+            _ => return self.err(format!("VarHandle.{name}{desc} is not supported")),
+        };
+        let values = &args[args.len() - access.values()..];
+        if let Some(v) = crate::atomics::access(f, access, &ty, at, values)
+            && ret != JType::Void
+        {
+            self.push(v);
         }
         Ok(())
     }
@@ -716,6 +964,9 @@ impl<'a> Tx<'a> {
         let (class_name, name, desc, _) = self.at(self.file.member_ref(index as u16))?;
         if let Some(target) = crate::subst::shared_secret(&class_name, &name, &desc) {
             return self.shared_secret(target, &class_name, &name, &desc);
+        }
+        if self.memory_access(op, &class_name, &name, &desc)? {
+            return Ok(());
         }
         if op != 0xb8 {
             self.foreign_super(&class_name, &format!("{name}{desc}"))?;
@@ -875,12 +1126,18 @@ impl<'a> Tx<'a> {
             (Constant::Double(x), true) => f.fconst(F64, *x),
             (Constant::String(s), false) => {
                 let units = self.at(self.file.utf16(*s))?;
-                self.last_string = Some((self.pc, String::from_utf16_lossy(&units)));
-                f.addr(self.w.string(&units))
+                let text = String::from_utf16_lossy(&units);
+                self.last_string = Some((self.pc, text.clone()));
+                let v = f.addr(self.w.string(&units));
+                self.known.insert(v.v, Known::Str(text));
+                v
             }
             (Constant::Class(_), false) => {
                 self.load_class("java/lang/Class")?;
-                f.addr(self.class_at(index)?.symbol())
+                let class = self.class_at(index)?;
+                let v = f.addr(class.symbol());
+                self.known.insert(v.v, Known::Class(class.name.clone()));
+                v
             }
             (Constant::MethodHandle(..), false) => return self.err("ldc of a method handle is not supported"),
             (Constant::MethodType(_), false) => return self.err("ldc of a method type is not supported"),
@@ -920,6 +1177,9 @@ impl<'a> Tx<'a> {
                 };
                 let ty = [I32, I64, F32, F64, Ptr][kind as usize];
                 let v = self.local(n, ty).load(ty, 0);
+                if let Some(k) = self.known_locals.get(&n).filter(|_| ty == Ptr) {
+                    self.known.insert(v.v, k.clone());
+                }
                 self.push(v);
             }
             0x36..=0x4e => {
@@ -931,6 +1191,13 @@ impl<'a> Tx<'a> {
                 let ty = [I32, I64, F32, F64, Ptr][kind as usize];
                 let v = self.pop(ty)?;
                 self.local(n, ty).store(0, v);
+                if matches!(ty, I64 | F64) {
+                    self.known_locals.remove(&(n + 1));
+                }
+                match self.known(v).filter(|_| ty == Ptr) {
+                    Some(k) => self.known_locals.insert(n, k),
+                    None => self.known_locals.remove(&n),
+                };
             }
             0x2e => self.array_load(I32, false)?,
             0x2f => self.array_load(I64, false)?,

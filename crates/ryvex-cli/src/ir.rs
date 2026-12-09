@@ -40,9 +40,10 @@ archive with a Main-Class (.jar), as written by javac, kotlinc or any compiler
 for the JVM: the bytecode is compiled ahead of time, with a class library that
 covers java.lang. What a program uses beyond it (the collections and the
 sorting of java.util, String.format, regular expressions, sequential streams,
-StrictMath) is compiled from the classes of the JDK of this machine, that of
+StrictMath, java.util.Random, the atomic and concurrent classes in the one
+thread, Double.parseDouble) is compiled from the classes of the JDK of this machine, that of
 the javac of the PATH or else of JAVA_HOME, or the one --jdk DIR names: JDK 21
-and 25, with their jmods. What cannot be compiled (threads, reflection,
+and 25, with their jmods. What cannot be compiled (a second thread, reflection,
 parallel streams, and Math.sin, exp, log and pow, which java computes with
 machine code) is refused with the method and the way the program reaches it. The classes next to a .class file are read with
 it, and so are those of --classpath A.jar:B (archives and directories, as for

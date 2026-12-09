@@ -76,12 +76,46 @@ fn streams() {
     library("JdkStreams", 4 << 20);
 }
 
+/// The atomic operations of `jdk.internal.misc.Unsafe` and of the
+/// `VarHandle`s of the JDK: `java.util.Random` and the classes of
+/// `java.util.concurrent` in the one thread, its locals and its name.
+#[test]
+fn atomics() {
+    library("JdkAtomics", 4 << 20);
+}
+
+/// Numbers read from text, text as bytes in each charset every JDK has,
+/// and the locales of `Locale` in formats.
+#[test]
+fn text() {
+    library("JdkText", 4 << 20);
+}
+
 /// With a collection at every allocation.
 #[test]
 fn stressed() {
     if let Some(jdk) = jdk("JdkStress") {
         let options = Options { heap_bytes: 1 << 20, gc_stress: true, ..Options::default() };
         differential_jdk("JdkStress-stress", "JdkStress", &options, &jdk, BIG);
+    }
+}
+
+/// With a collection at every allocation: the objects the atomic
+/// operations store are where the collector finds them.
+#[test]
+fn stressed_atomics() {
+    if let Some(jdk) = jdk("JdkAtomicsStress") {
+        let options = Options { heap_bytes: 1 << 20, gc_stress: true, ..Options::default() };
+        differential_jdk("JdkAtomicsStress-stress", "JdkAtomicsStress", &options, &jdk, BIG);
+    }
+}
+
+/// With a collection at every allocation: bytes and text of each charset.
+#[test]
+fn stressed_text() {
+    if let Some(jdk) = jdk("JdkTextStress") {
+        let options = Options { heap_bytes: 1 << 20, gc_stress: true, ..Options::default() };
+        differential_jdk("JdkTextStress-stress", "JdkTextStress", &options, &jdk, BIG);
     }
 }
 
@@ -140,11 +174,9 @@ fn what_is_cut_is_refused_with_its_reason() {
         ),
         ("sines", "System.out.println(Math.sin(1));", "StrictMath has the same function"),
         ("sines by reference", "System.out.println(List.of(1.0).stream().map(Math::sin).toList());", "Math.sin(D)D"),
-        ("random", "System.out.println(new Random(1).nextInt());", "jdk.internal.misc.Unsafe"),
-        ("locales", "System.out.println(String.format(Locale.FRANCE, \"%.2f\", 1.5));", "no field FRANCE"),
-        ("bytes", "System.out.println(\"abc\".getBytes().length);", "java.lang.String.getBytes()[B"),
-        ("thread states", "System.out.println(EnumSet.noneOf(Thread.State.class));", "threads (java.lang.Thread)"),
-        ("threads", "new Thread(() -> {}).start();", "threads (java.lang.Thread)"),
+        ("locales", "System.out.println(String.format(new Locale(\"tr\"), \"%.2f\", 1.5));", "java.util.Locale.<init>"),
+        ("threads", "new Thread(() -> {}).start();", "starting a thread (java.lang.Thread)"),
+        ("sleeping", "try { Thread.sleep(1); } catch (InterruptedException e) {}", "Thread.sleep"),
         ("weak references", "System.out.println(new java.lang.ref.WeakReference<>(\"a\").get());", "java.lang.ref"),
         ("reflection", "System.out.println(String.class.getMethods().length);", "java.lang.Class.getMethods"),
     ];
@@ -173,6 +205,14 @@ fn what_only_the_running_program_tells_ends_it() {
             "Unicode",
         ),
         ("groups of a locale", "System.out.println(String.format(Locale.ROOT, \"%,d\", 1234567));", "the locale data"),
+        ("groups of France", "System.out.println(String.format(Locale.FRANCE, \"%,.2f\", 1234.5));", "the locale data"),
+        (
+            "another charset",
+            "try { System.out.println(\"abc\".getBytes(\"windows-1252\").length); } \
+             catch (java.io.UnsupportedEncodingException e) {}",
+            "a charset other than",
+        ),
+        ("a property of the machine", "System.out.println(System.getProperty(\"java.version\"));", "java.version"),
         (
             "parallel products",
             "var x = java.math.BigInteger.ONE.shiftLeft(100000).subtract(java.math.BigInteger.ONE); \

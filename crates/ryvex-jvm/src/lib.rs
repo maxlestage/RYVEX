@@ -63,15 +63,25 @@
 //! `min`, `max`, `signum`, `floorDiv`, `floorMod`, the `Exact` family;
 //! the others come from the JDK, see below),
 //! `System` (`out`, `err`, `exit`, `arraycopy`, `identityHashCode`,
-//! `lineSeparator`, `gc`, `nanoTime`, `currentTimeMillis`), `Runtime`
+//! `lineSeparator`, `gc`, `nanoTime`, `currentTimeMillis`, and
+//! `getProperty` for the properties whose values do not depend on the
+//! machine: `line.separator`, `file.separator`, `path.separator`,
+//! `file.encoding`), `Runtime`
 //! (`gc`, `maxMemory`, `totalMemory`, `freeMemory`,
 //! `availableProcessors`, `exit`, `halt`), `PrintStream` (`print`,
 //! `println`, `flush`), `Objects`, `Enum`, `Record`, `Throwable` and the
-//! usual exceptions and errors, `StackTraceElement`, `Locale` (`ROOT`,
-//! `ENGLISH` and `US`, as names only), and the interfaces `Comparable`,
+//! usual exceptions and errors, `StackTraceElement`, `Locale` (its
+//! constants, from `ROOT`, `US` and `FRANCE` to `TAIWAN`, with their
+//! names, tags, hash codes and the separators of their formats), and the
+//! interfaces `Comparable`,
 //! `Runnable`, `Iterable`, `AutoCloseable` and those of
 //! `java.util.function` (their abstract method only, not `andThen` and
 //! the like, unless a JDK is given).
+//!
+//! `String.getBytes` and the constructors of `String` from bytes know
+//! UTF-8 (the default), ISO-8859-1, US-ASCII, UTF-16, UTF-16BE and
+//! UTF-16LE, by `Charset` or by name, and replace what is not well formed
+//! as the JDK does.
 //!
 //! `Double.toString` and `Float.toString` give the shortest decimal that
 //! reads back as the same number, the closest one if several are as
@@ -130,12 +140,21 @@
 //! (`IntStream.range`, `stream()`, `map`, `filter`, `sorted`, `reduce`,
 //! `sum`, `collect` with `Collectors.toList`, `joining`, `groupingBy`,
 //! `Stream.toList`, `CharSequence.chars`, `Arrays.stream`; `EnumMap`,
-//! `EnumSet`, `StringJoiner`; `JdkStreams.java`).
+//! `EnumSet`, `StringJoiner`; `JdkStreams.java`); the atomic classes
+//! (`AtomicInteger`, `AtomicReference`, their arrays, `LongAdder`),
+//! `java.util.Random` (the numbers of `java` for a seed),
+//! `Collections.shuffle`, `ConcurrentHashMap` and the other collections
+//! of `java.util.concurrent` in one thread, `ThreadLocal` and
+//! `Thread.currentThread()` (`JdkAtomics.java`); and `Double.parseDouble`,
+//! `Float.parseFloat`, the charsets above and the locales of `Locale` in
+//! formats (`JdkText.java`).
 //!
 //! The default locale is `Locale.US`, as `java` has it with
-//! `LANG=C`: a format uses its symbols (`.` and `,`), and the locale data
-//! of the JDK, which it needs for another locale or for dates, is not
-//! read (see below).
+//! `LANG=C`: a format uses its symbols (`.` and `,`). A format in another
+//! constant of `Locale` uses its decimal separator (`,` for `FRANCE`,
+//! `GERMANY`, `ITALY` and their languages); the locale data of the JDK,
+//! which a format needs to group digits in a locale other than `US` or
+//! for dates, is not read (see below).
 //!
 //! ## Substitutions
 //!
@@ -155,8 +174,13 @@
 //! | the initializers of `jdk.internal.util.ArraysSupport` and `jdk.internal.misc.Unsafe`; those of `java.util.Arrays$LegacyMergeSort`, `BigInteger$RecursiveOp` and the two `Tripwire` | nothing; zeros: the first only serve what is cut below, the others read system properties that are not set |
 //! | `jdk.internal.access.SharedSecrets.getJavaLangAccess`, `getJavaUtilCollectionAccess` | null; the calls of the few methods of these the classes above use (`join`, `newStringNoRepl`, `getEnumConstantsShared`, `listFromTrustedArray`...) are calls of the library, the others are refused |
 //! | `String.COMPACT_STRINGS`, the static fields of `Math` and `StrictMath` | true; the initializer of the JDK's class |
-//! | `java.util.Formatter.getZero`, `getDecimalSeparator`, `getGroupingSeparator`, `getMinusSign` | the symbols of `Locale.US` |
+//! | `java.util.Formatter.getZero`, `getDecimalSeparator`, `getGroupingSeparator`, `getMinusSign` | the symbols of the locale, which the `Locale` of the library keeps |
 //! | `java.nio.charset.Charset.<init>` | the same, without asking the class loader of the charset |
+//! | `Charset.defaultCharset`, `Charset.forName` | `StandardCharsets.UTF_8`; the charset of `StandardCharsets` of that name (the JDK finds the others by reflection) |
+//! | the atomic operations of `jdk.internal.misc.Unsafe` on the fields of objects and the elements of arrays (`compareAndSet*`, `compareAndExchange*`, `get*`/`put*` in every mode, `getAndAdd*`, `getAndSet*`, the bitwise ones), `objectFieldOffset`, `arrayBaseOffset`, `arrayIndexScale`, the fences | loads, stores and their combinations in the one thread; the offsets of this layout, resolved when the field is named by a constant |
+//! | `MethodHandles.lookup`, `privateLookupIn`, `Lookup.findVarHandle`, `findStaticVarHandle`, `MethodHandles.arrayElementVarHandle` in the JDK, with constant classes and names, and the access modes of these `VarHandle`s | a constant handle, and its accesses as above, inlined at each call |
+//! | `Thread.currentThread`, `ThreadLocal` | the main thread, an object made at the first call (named `main`, with the number and the groups `java` gives it); the value of a `ThreadLocal` in two fields of its own |
+//! | `AtomicLong.VMSupportsCS8`, `jdk.internal.misc.VM.initialize`, `VM.getSavedProperty`, `AccessController.doPrivileged` | true; the level of a booted JDK; null, as no option sets a property; the action, run |
 //! | `ForkJoinTask.invoke` and `join`, for the tasks `BigInteger` makes to multiply large numbers | the task, run in the thread of the program |
 //! | `jdk.internal.util.DecimalDigits.uncheckedPutCharLatin1`, `uncheckedPutCharUTF16` | the same stores, without `Unsafe` |
 //!
@@ -166,20 +190,18 @@
 //! the import that names the method, the reason and the way from `main`:
 //!
 //! ```text
-//! java.util.concurrent.atomic.AtomicLong.<init>()V is not supported: atomics (java.util.concurrent.atomic: java.util.Random) need the memory access behind the language of the JDK (jdk.internal.misc.Unsafe)
-//!   reached from java/util/Random.<init>(J)V
-//!   from java/util/Random.<init>()V
-//!   from java/util/Collections.shuffle(Ljava/util/List;)V
+//! java.lang.Thread.<init>(Ljava/lang/Runnable;)V is not supported: starting a thread (java.lang.Thread): a program has one, the main thread
+//!   reached from Main.later(Ljava/lang/Runnable;)V
 //!   from Main.main([Ljava/lang/String;)V
 //! ```
 //!
 //! | Cut | What needs it |
 //! |---|---|
-//! | `jdk.internal.misc.Unsafe`, `java.util.concurrent.atomic` | atomics, `java.util.Random`, `java.util.concurrent`, `Collections.shuffle` |
+//! | `jdk.internal.misc.Unsafe` beyond the substitutions above | the memory outside the heap (`ByteBuffer.allocateDirect`) |
 //! | `jdk.internal.access.SharedSecrets` beyond the two methods above | the inside of `java.lang` of the JDK |
 //! | `Math.sin`, `cos`, `tan`, `exp`, `log`, `log10`, `pow` (and `cbrt`, `tanh` with JDK 25) in the program | `java` computes them with code of the machine (the intrinsics of HotSpot), whose results differ from those of `StrictMath` in the last bit for some arguments; the program is told to use `StrictMath` |
-//! | `java.lang.Thread`, `ThreadLocal` | threads, and `Double.parseDouble` (`FloatingDecimal` keeps a buffer per thread) |
-//! | `java.lang.reflect`, `java.lang.invoke` | reflection and method handles |
+//! | `new Thread`, `Thread.start`, `sleep`, `join` | a thread other than the main one, and waiting: a program has one thread |
+//! | `java.lang.reflect`, `java.lang.invoke` beyond the substitutions above | reflection and method handles |
 //! | `java.lang.ref` | weak references and cleaners |
 //! | `jdk.internal.misc.CDS` beyond the two methods above | the archive of classes |
 //! | `ArraysSupport.vectorizedMismatch`, the other methods of `Preconditions` that take a formatter | not reached by the classes above |
@@ -198,7 +220,12 @@
 //! locale other than `Locale.US` that groups digits (`%,d`), dates and
 //! times (`%t`), `java.text` (`DecimalFormat`), the names of the
 //! characters of Unicode (`\N{...}`) and its normalization
-//! (`Pattern.CANON_EQ`).
+//! (`Pattern.CANON_EQ`). So are a charset other than those above
+//! (`getBytes("windows-1252")`: whether the JDK has it is not known), a
+//! system property whose value is that of the installation of `java` or
+//! of the machine (`java.version`, `user.dir`...), waiting for another
+//! thread (`LockSupport.park`), `Thread.holdsLock` and the seeds of
+//! `SecureRandom`.
 //!
 //! # Other languages
 //!
@@ -228,11 +255,11 @@
 //! Without a JDK, the collections of `java.util` are absent. With or
 //! without one: `Math.pow`, `exp`, `log` and the trigonometric functions
 //! (their results in `java` are those of code of the machine; without a
-//! JDK, `StrictMath` has none either), `Double.parseDouble`, input
-//! (`System.in`), files, threads, reflection, and `switch` patterns over
+//! JDK, `StrictMath` has none either), input (`System.in`), files,
+//! threads other than the main one, reflection, and `switch` patterns over
 //! enum constants or primitive values (`SwitchBootstraps.enumSwitch`).
-//! Without a JDK, `String.format`, `split`, streams and regular
-//! expressions are absent too.
+//! Without a JDK, `String.format`, `split`, streams, regular
+//! expressions and `Double.parseDouble` are absent too.
 //! `Class.forName` is translated for a name that is a constant (the class
 //! if the program, the library or the JDK has it, a
 //! `ClassNotFoundException` if none has; without a JDK, a name in the
@@ -274,9 +301,11 @@
 //! - The `String[]` of `main` is empty.
 //! - Strings are UTF-16, as in Java; output is always UTF-8, an unpaired
 //!   surrogate being written as `?`. `System.out` is not buffered.
-//! - A `Locale` changes nothing in the class library:
-//!   `toUpperCase(Locale)` is `toUpperCase()`, and `Locale.getDefault()`
-//!   is `Locale.US`.
+//! - A `Locale` changes nothing in the class library but the separators
+//!   of formats: `toUpperCase(Locale)` is `toUpperCase()` (the constants
+//!   of `Locale` name no language whose case differs), and
+//!   `Locale.getDefault()` is `Locale.US`. A locale other than its
+//!   constants (`new Locale("tr")`, `Locale.of`) is refused.
 //! - The case and the classes of characters (`toUpperCase`,
 //!   `Character.isLetter`, the digits of `Integer.parseInt`...) are known
 //!   for ASCII only: on a character above U+007F these methods throw an
@@ -286,10 +315,13 @@
 //!   vary from run to run). So is the default `toString`.
 //! - A `NullPointerException` has no message (the "helpful" messages of
 //!   Java 14 name bytecode details).
-//! - There is one thread: `synchronized` only checks its operand.
+//! - There is one thread, the main one: `synchronized` only checks its
+//!   operand, and an atomic operation is the load and the store it
+//!   combines.
 //! - Class files are not verified (JVMS 4.10): code that `javac` would not
 //!   produce is either refused or translated as written.
 
+mod atomics;
 mod bytecode;
 mod bytes;
 pub mod classfile;

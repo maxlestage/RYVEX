@@ -135,23 +135,40 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             })
             .method("getFileName", STRING_DESC, |f| f.ret(f.get(f.param(0), "java/lang/StackTraceElement", "fileName")))
             .method("getLineNumber", "()I", |f| f.ret(f.get(f.param(0), "java/lang/StackTraceElement", "lineNumber"))),
-        // The locales a program names to say "none": text is changed the
-        // same way for all of them.
-        "java/util/Locale" => ClassSpec::new(name, OBJECT)
-            .access(ACC_FINAL)
-            .static_field("ROOT", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.root", "java/util/Locale", 0))
-            .static_field("ENGLISH", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.english", "java/util/Locale", 1))
-            .static_field("US", "Ljava/util/Locale;", |w| constant(w, "jvm.locale.us", "java/util/Locale", 2))
-            // The default locale, of every category, is `US`: the one
-            // `java` has where the system names none, and the one whose
-            // formats `java.util.Formatter` knows without the locale data.
-            .static_method("getDefault", "()Ljava/util/Locale;", |f| {
-                f.ret(f.addr(constant(f.w, "jvm.locale.us", "java/util/Locale", 2)))
-            })
-            .static_method("getDefault", "(Ljava/util/Locale$Category;)Ljava/util/Locale;", |f| {
-                f.ret(f.addr(constant(f.w, "jvm.locale.us", "java/util/Locale", 2)))
-            })
-            .method("equals", "(Ljava/lang/Object;)Z", |f| f.ret(f.param(0).eq(f.param(1)).zext(I32))),
+        // The locales of the constants of `Locale`, with what a format
+        // needs of them: their separators of decimals and of groups.
+        "java/util/Locale" => {
+            let mut spec = ClassSpec::new(name, OBJECT).access(ACC_FINAL);
+            for field in ["language", "country", "name", "tag"] {
+                spec = spec.field(field, "Ljava/lang/String;");
+            }
+            for field in ["hash", "decimal", "grouping"] {
+                spec = spec.field(field, "I");
+            }
+            for (field, n) in LOCALE_FIELDS {
+                spec = spec.static_field(field, "Ljava/util/Locale;", LOCALE_OBJECTS[*n]);
+            }
+            let methods: [(&str, Gen); 6] = [
+                ("getLanguage", |f| f.ret(f.get(f.param(0), LOCALE, "language"))),
+                ("getCountry", |f| f.ret(f.get(f.param(0), LOCALE, "country"))),
+                ("toString", |f| f.ret(f.get(f.param(0), LOCALE, "name"))),
+                ("toLanguageTag", |f| f.ret(f.get(f.param(0), LOCALE, "tag"))),
+                ("getVariant", |f| f.ret(f.lit(""))),
+                ("getScript", |f| f.ret(f.lit(""))),
+            ];
+            for (method, body) in methods {
+                spec = spec.method(method, STRING_DESC, body);
+            }
+            spec
+                // The default locale, of every category, is `US`: the one
+                // `java` has where the system names none.
+                .static_method("getDefault", "()Ljava/util/Locale;", |f| f.ret(f.addr(locale(f.w, US))))
+                .static_method("getDefault", "(Ljava/util/Locale$Category;)Ljava/util/Locale;", |f| {
+                    f.ret(f.addr(locale(f.w, US)))
+                })
+                .method("equals", "(Ljava/lang/Object;)Z", |f| f.ret(f.param(0).eq(f.param(1)).zext(I32)))
+                .method("hashCode", "()I", |f| f.ret(f.get(f.param(0), LOCALE, "hash")))
+        }
         "java/lang/System" => ClassSpec::new(name, OBJECT)
             .access(ACC_FINAL)
             .static_field("out", "Ljava/io/PrintStream;", |w| stream(w, "jvm.stdout", 1))
@@ -174,7 +191,15 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
                 let (seconds, nanos) = clock(f, 0);
                 f.ret(seconds * 1000 + nanos.sdiv(1_000_000))
             })
-            .static_method("arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", arraycopy),
+            .static_method("arraycopy", "(Ljava/lang/Object;ILjava/lang/Object;II)V", arraycopy)
+            // There is no security manager, as in `java` without options.
+            .static_method("getSecurityManager", "()Ljava/lang/SecurityManager;", |f| f.ret(f.null()))
+            .static_method("getProperty", "(Ljava/lang/String;)Ljava/lang/String;", |f| {
+                property(f, f.param(0), f.null())
+            })
+            .static_method("getProperty", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;", |f| {
+                property(f, f.param(0), f.param(1))
+            }),
         // One object, a constant; the memory is the heap, whose size is
         // fixed. What is free counts whole pages only.
         "java/lang/Runtime" => ClassSpec::new(name, OBJECT)
@@ -477,6 +502,230 @@ fn constant(w: &World<'_>, name: &str, class: &str, word: u32) -> String {
         });
     }
     name.into()
+}
+
+const LOCALE: &str = "java/util/Locale";
+
+/// The locales of the constants of `Locale`: language, country, and the
+/// separators of decimals and of groups of digits in formats, as the
+/// locale data of the JDK has them.
+const LOCALES: [(&str, &str, char, char); 19] = [
+    ("", "", '.', ','),
+    ("en", "", '.', ','),
+    ("en", "US", '.', ','),
+    ("en", "GB", '.', ','),
+    ("en", "CA", '.', ','),
+    ("fr", "", ',', '\u{202f}'),
+    ("fr", "FR", ',', '\u{202f}'),
+    ("fr", "CA", ',', '\u{a0}'),
+    ("de", "", ',', '.'),
+    ("de", "DE", ',', '.'),
+    ("it", "", ',', '.'),
+    ("it", "IT", ',', '.'),
+    ("ja", "", '.', ','),
+    ("ja", "JP", '.', ','),
+    ("ko", "", '.', ','),
+    ("ko", "KR", '.', ','),
+    ("zh", "", '.', ','),
+    ("zh", "CN", '.', ','),
+    ("zh", "TW", '.', ','),
+];
+
+/// `Locale.US`, in [`LOCALES`].
+const US: usize = 2;
+
+/// The constants of `Locale`, by their place in [`LOCALES`].
+const LOCALE_FIELDS: &[(&str, usize)] = &[
+    ("ROOT", 0),
+    ("ENGLISH", 1),
+    ("US", US),
+    ("UK", 3),
+    ("CANADA", 4),
+    ("FRENCH", 5),
+    ("FRANCE", 6),
+    ("CANADA_FRENCH", 7),
+    ("GERMAN", 8),
+    ("GERMANY", 9),
+    ("ITALIAN", 10),
+    ("ITALY", 11),
+    ("JAPANESE", 12),
+    ("JAPAN", 13),
+    ("KOREAN", 14),
+    ("KOREA", 15),
+    ("CHINESE", 16),
+    ("SIMPLIFIED_CHINESE", 17),
+    ("CHINA", 17),
+    ("PRC", 17),
+    ("TRADITIONAL_CHINESE", 18),
+    ("TAIWAN", 18),
+];
+
+const LOCALE_OBJECTS: [fn(&World<'_>) -> String; 19] = [
+    |w| locale(w, 0),
+    |w| locale(w, 1),
+    |w| locale(w, 2),
+    |w| locale(w, 3),
+    |w| locale(w, 4),
+    |w| locale(w, 5),
+    |w| locale(w, 6),
+    |w| locale(w, 7),
+    |w| locale(w, 8),
+    |w| locale(w, 9),
+    |w| locale(w, 10),
+    |w| locale(w, 11),
+    |w| locale(w, 12),
+    |w| locale(w, 13),
+    |w| locale(w, 14),
+    |w| locale(w, 15),
+    |w| locale(w, 16),
+    |w| locale(w, 17),
+    |w| locale(w, 18),
+];
+
+/// The `Locale` of [`LOCALES`] at `n`: a static object.
+fn locale(w: &World<'_>, n: usize) -> String {
+    let name = format!("jvm.locale.{n}");
+    if w.has_data(&name) {
+        return name;
+    }
+    let c = match w.class(LOCALE) {
+        Ok(c) => c,
+        Err(e) => {
+            w.fail(e);
+            return name;
+        }
+    };
+    w.instantiate(&c);
+    let (language, country, decimal, grouping) = LOCALES[n];
+    let text = if country.is_empty() { language.to_string() } else { format!("{language}_{country}") };
+    let tag = match (language, country) {
+        ("", _) => "und".to_string(),
+        (_, "") => language.to_string(),
+        _ => format!("{language}-{country}"),
+    };
+    let mut bytes = vec![0u8; c.instance_size.next_multiple_of(8) as usize];
+    let mut relocs = vec![Reloc { offset: 0, symbol: c.symbol(), addend: 0, form: RelocForm::Abs64 }];
+    let at = |field: &str| c.field(field).expect("a field of Locale").offset as usize;
+    for (field, value) in [("language", language), ("country", country), ("name", &text), ("tag", &tag)] {
+        relocs.push(Reloc { offset: at(field) as u32, symbol: w.str(value), addend: 0, form: RelocForm::Abs64 });
+    }
+    let hash = locale_hash(w, language, country);
+    for (field, value) in [("hash", hash), ("decimal", decimal as u32), ("grouping", grouping as u32)] {
+        crate::bytes::put_u32(w.order(), &mut bytes, at(field), value);
+    }
+    w.add_data(Data {
+        name: name.clone(),
+        linkage: Linkage::Local,
+        writable: false,
+        align: 8,
+        bytes,
+        zeros: 0,
+        section: None,
+        relocs,
+    });
+    name
+}
+
+/// `Locale.hashCode`, as the JDK computes it: from the hash codes of the
+/// language and the country (JDK 21), or from their letters in a row,
+/// in lower case, where `BaseLocale.hashCode` lowers the case of each
+/// letter (JDK 25); which one is read from that method.
+fn locale_hash(w: &World<'_>, language: &str, country: &str) -> u32 {
+    let string_hash = |s: &str| s.chars().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
+    let by_letters = w
+        .class("sun/util/locale/BaseLocale")
+        .ok()
+        .and_then(|c| {
+            let file = w.file(c.file?).ok()?;
+            let code = &file.method("hashCode", "()I")?.code.as_ref()?.bytes;
+            Some(code.windows(3).any(|b| {
+                b[0] == crate::bytecode::INVOKESTATIC
+                    && file.member_ref(u16::from_be_bytes([b[1], b[2]])).is_ok_and(|(_, name, _, _)| name == "toLower")
+            }))
+        })
+        .unwrap_or(false);
+    if by_letters {
+        string_hash(&format!("{language}{}", country.to_lowercase()))
+    } else {
+        string_hash(language).wrapping_mul(31 * 31).wrapping_add(string_hash(country)).wrapping_mul(31)
+    }
+}
+
+/// The system properties `java` sets when it starts, whose values are
+/// those of its installation and of the machine it runs on: a program
+/// that asks for one ends there. The others it sets are in
+/// [`FIXED_PROPERTIES`].
+const MACHINE_PROPERTIES: &[&str] = &[
+    "java.version",
+    "java.version.date",
+    "java.vendor",
+    "java.vendor.url",
+    "java.vendor.url.bug",
+    "java.vendor.version",
+    "java.home",
+    "java.vm.specification.version",
+    "java.vm.specification.vendor",
+    "java.vm.specification.name",
+    "java.vm.version",
+    "java.vm.vendor",
+    "java.vm.name",
+    "java.vm.info",
+    "java.vm.compressedOopsMode",
+    "java.specification.version",
+    "java.specification.vendor",
+    "java.specification.name",
+    "java.class.version",
+    "java.class.path",
+    "java.library.path",
+    "java.io.tmpdir",
+    "java.runtime.name",
+    "java.runtime.version",
+    "os.name",
+    "os.arch",
+    "os.version",
+    "user.name",
+    "user.home",
+    "user.dir",
+    "user.language",
+    "user.country",
+    "user.timezone",
+    "native.encoding",
+    "stdout.encoding",
+    "stderr.encoding",
+    "sun.jnu.encoding",
+    "sun.arch.data.model",
+    "sun.boot.library.path",
+    "sun.cpu.endian",
+    "sun.java.command",
+    "sun.java.launcher",
+    "sun.management.compiler",
+    "sun.io.unicode.encoding",
+    "sun.os.patch.level",
+    "jdk.debug",
+];
+
+/// The system properties `java` sets to the same value everywhere this
+/// crate's programs run (Linux), with that value.
+const FIXED_PROPERTIES: &[(&str, &str)] =
+    &[("line.separator", "\n"), ("file.separator", "/"), ("path.separator", ":"), ("file.encoding", "UTF-8")];
+
+/// `System.getProperty(key, otherwise)`: the properties of
+/// [`FIXED_PROPERTIES`]; `otherwise` for those `java` does not set, as
+/// none is given on its command line (those the JDK reads for itself:
+/// `java.util.Arrays.useLegacyMergeSort`...); the end of the program for
+/// those of [`MACHINE_PROPERTIES`].
+fn property<'a>(f: &'a Fb<'a>, key: V<'a>, otherwise: V<'a>) {
+    f.if_(key.eq(0), || f.throw_new("java/lang/NullPointerException", f.lit("key can't be null")));
+    f.if_(f.str_len(key).eq(0), || f.throw_new("java/lang/IllegalArgumentException", f.lit("key can't be empty")));
+    for (name, value) in FIXED_PROPERTIES {
+        f.if_(f.h("str_equal", &[key, f.lit(name)]).ne(0), || f.ret(f.lit(value)));
+    }
+    for name in MACHINE_PROPERTIES {
+        f.if_(f.h("str_equal", &[key, f.lit(name)]).ne(0), || {
+            f.unsupported(&format!("the system property {name}, whose value is that of the java of a machine"))
+        });
+    }
+    f.ret(otherwise)
 }
 
 /// The clock `id` of the system: seconds and nanoseconds.

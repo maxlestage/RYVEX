@@ -19,7 +19,7 @@ use Type::{I8, I16, I32, I64, Ptr};
 const STRING: &str = "java/lang/String";
 const SB: &str = "java/lang/StringBuilder";
 const OBJECT: &str = "java/lang/Object";
-const SIOOBE: &str = "java/lang/StringIndexOutOfBoundsException";
+pub(super) const SIOOBE: &str = "java/lang/StringIndexOutOfBoundsException";
 const TO_STRING: &str = "()Ljava/lang/String;";
 /// `String.$ascii(bytes, charset)`.
 pub(crate) const ASCII: &str = "([BLjava/nio/charset/Charset;)Ljava/lang/String;";
@@ -135,6 +135,28 @@ fn string() -> ClassSpec {
             f.null_check(f.param(1));
             f.ret(f.h("str_index_of", &[f.param(0), f.param(1), f.param(2)]))
         })
+        // Within `[begin, end)`: the first occurrence from `begin` ends
+        // before any other does.
+        .method("indexOf", "(Ljava/lang/String;II)I", |f| {
+            let (s, p, begin, end) = (f.param(0), f.param(1), f.param(2), f.param(3));
+            let len = f.str_len(s);
+            f.if_(begin.slt(0) | begin.sgt(end) | end.sgt(len), || {
+                f.throw(f.h("throw_string_range", &[begin, end, len]))
+            });
+            f.null_check(p);
+            let found = f.h("str_index_of", &[s, p, begin]);
+            f.ret(f.select(found.sge(0) & (found + f.str_len(p)).sle(end), found, f.i32(-1)))
+        })
+        .method("indexOf", "(III)I", |f| {
+            let (s, c, begin, end) = (f.param(0), f.param(1), f.param(2), f.param(3));
+            let len = f.str_len(s);
+            f.if_(begin.slt(0) | begin.sgt(end) | end.sgt(len), || {
+                f.throw(f.h("throw_string_range", &[begin, end, len]))
+            });
+            let found = f.scall(STRING, "indexOf", "(II)I", &[s, c, begin]);
+            let units = f.select(c.uge(0x10000), f.i32(2), f.i32(1));
+            f.ret(f.select(found.sge(0) & (found + units).sle(end), found, f.i32(-1)))
+        })
         .method("lastIndexOf", "(I)I", last_index_of_char)
         .method("contains", "(Ljava/lang/CharSequence;)Z", |f| {
             let other = f.h("char_sequence", &[f.param(1)]);
@@ -148,6 +170,25 @@ fn string() -> ClassSpec {
         })
         .method("trim", TO_STRING, trim)
         .method("toCharArray", "()[C", |f| f.ret(copy_chars(f, f.str_data(f.param(0)), f.str_len(f.param(0)))))
+        .method("getChars", "(II[CI)V", |f| {
+            let (s, begin, end, dst, at) = (f.param(0), f.param(1), f.param(2), f.param(3), f.param(4));
+            let len = f.str_len(s);
+            f.if_(begin.slt(0) | begin.sgt(end) | end.sgt(len), || {
+                f.throw(f.h("throw_string_range", &[begin, end, len]))
+            });
+            f.null_check(dst);
+            let (count, room) = (end - begin, f.len(dst));
+            f.if_((at | count).slt(0) | count.sgt(room - at), || {
+                let message = f.h("sb_new", &[]);
+                for (text, v) in [("Range [", at), (", ", at), (" + ", count), (") out of bounds for length ", room)] {
+                    f.h("sb_str", &[message, f.lit(text)]);
+                    f.h("sb_long", &[message, v.long()]);
+                }
+                f.throw_new(SIOOBE, f.h("sb_string", &[message]))
+            });
+            f.h("move", &[f.data(dst).index(at, 2), f.str_data(s).index(begin, 2), count.long() * 2]);
+            f.ret_void()
+        })
         .method("toUpperCase", TO_STRING, change_case)
         .method("toLowerCase", TO_STRING, change_case)
         .method("toUpperCase", "(Ljava/util/Locale;)Ljava/lang/String;", change_case)
@@ -383,7 +424,7 @@ fn string() -> ClassSpec {
     for ty in ["Z", "C", "I", "J", "F", "D"] {
         spec = spec.static_method("valueOf", &format!("({ty})Ljava/lang/String;"), value_of_primitive);
     }
-    spec
+    super::charsets::methods(spec)
 }
 
 /// `String.valueOf` of a primitive: the `toString` of its box, which has

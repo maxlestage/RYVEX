@@ -223,6 +223,53 @@ impl<'w> World<'w> {
         });
         name
     }
+
+    /// A `VarHandle` the JDK makes in its initializers, named `what`
+    /// (see `atomics`): a constant whose class is `VarHandle`, with the
+    /// offset of what it reaches at 8 and, for a static field, the
+    /// address of the static fields of its class at 16.
+    pub fn var_handle(&self, what: &str, offset: i64, statics: Option<String>) -> Result<String, Error> {
+        const CLASS: &str = "java/lang/invoke/VarHandle";
+        self.class(CLASS)?;
+        let name = format!("jvm.varhandle.{what}");
+        let mut bytes = vec![0u8; 24];
+        crate::bytes::put_u64(self.order(), &mut bytes, 8, offset as u64);
+        let mut relocs =
+            vec![Reloc { offset: 0, symbol: format!("{CLASS}.$class"), addend: 0, form: RelocForm::Abs64 }];
+        relocs.extend(statics.map(|symbol| Reloc { offset: 16, symbol, addend: 0, form: RelocForm::Abs64 }));
+        self.add_data(Data {
+            name: name.clone(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 8,
+            bytes,
+            zeros: 0,
+            section: None,
+            relocs,
+        });
+        Ok(name)
+    }
+
+    /// An object of `class` that is a constant of the module, made once
+    /// under the name `name`, of which the program may call the methods:
+    /// the `Unsafe` of the JDK, which has no fields.
+    pub fn constant_object(&self, name: &str, class: &str) -> Result<String, Error> {
+        let c = self.class(class)?;
+        self.instantiate(&c);
+        if !self.has_data(name) {
+            self.add_data(Data {
+                name: name.into(),
+                linkage: Linkage::Local,
+                writable: false,
+                align: 8,
+                bytes: vec![0; c.instance_size.next_multiple_of(8).max(16) as usize],
+                zeros: 0,
+                section: None,
+                relocs: vec![Reloc { offset: 0, symbol: c.symbol(), addend: 0, form: RelocForm::Abs64 }],
+            });
+        }
+        Ok(name.into())
+    }
 }
 
 impl<'w> Fb<'w> {
@@ -250,6 +297,33 @@ impl<'w> Fb<'w> {
                 (8, Ptr)
             }
         }
+    }
+
+    /// The address of the static field `field` of the class `class`.
+    pub fn static_field(&self, class: &str, field: &str) -> V<'_> {
+        let found = self.w.class(class).and_then(|c| match c.fields.iter().find(|x| x.is_static && x.name == field) {
+            Some(x) => Ok((c.statics_symbol(), x.offset)),
+            None => Err(Error::new(format!("the class {class} has no static field {field}"))),
+        });
+        match found {
+            Ok((symbol, offset)) => self.addr(symbol).offset(offset as i64),
+            Err(e) => {
+                self.w.fail(e);
+                self.null()
+            }
+        }
+    }
+
+    /// Reads a static field of a class, which is initialized first.
+    pub fn get_static(&self, class: &str, field: &str, ty: Type) -> V<'_> {
+        match self.w.class(class) {
+            Ok(c) if c.needs_init => {
+                self.jcall(&self.w.init_fn(&c), &[], None);
+            }
+            Ok(_) => {}
+            Err(e) => self.w.fail(e),
+        }
+        self.static_field(class, field).load(ty, 0)
     }
 
     /// Reads an instance field of an object of a class of the library.
@@ -350,6 +424,18 @@ impl<'w> Fb<'w> {
         let Some(slot) = slot else { return self.zero(ret.unwrap_or(Ptr)) };
         self.w.call_virtual(name, desc);
         let target = args[0].load(Ptr, 0).load(Ptr, CLASS_VTABLE + 8 * slot as i32);
+        self.jcall_virtual(target, args, ret, name, desc)
+    }
+
+    /// Calls the method `name` `desc` of the interface `class` on
+    /// `args[0]`, which is not null.
+    pub fn icall<'a>(&'a self, class: &str, name: &str, desc: &str, args: &[V<'a>]) -> V<'a> {
+        let ret = ir_signature(desc, false).1;
+        if let Err(e) = self.w.class(class) {
+            self.w.fail(e);
+        }
+        let selector = self.w.selector(name, desc);
+        let target = self.h("itable", &[args[0].load(Ptr, 0), self.i64(selector as i64)]);
         self.jcall_virtual(target, args, ret, name, desc)
     }
 

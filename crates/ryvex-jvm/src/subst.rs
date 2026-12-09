@@ -37,12 +37,18 @@ use Subst::{Cut, Native};
 const BI_FUNCTION: &str = "Ljava/util/function/BiFunction;";
 const LOCALE_CHAR: &str = "(Ljava/util/Locale;)C";
 const FORK_JOIN_TASK: &str = "java/util/concurrent/ForkJoinTask";
+const UNSAFE: &str = "jdk/internal/misc/Unsafe";
+const THREAD: &str = "java/lang/Thread";
+const TLR: &str = "java/util/concurrent/ThreadLocalRandom";
+const THREAD_LOCAL: &str = "java/lang/ThreadLocal";
+const ANOTHER_THREAD: &str = "starting a thread (java.lang.Thread): a program has one, the main thread";
+const SECURE_RANDOM: &str = "the random numbers of the system (java.security.SecureRandom)";
 
 /// The static fields of the JDK that have their value here, without the
 /// initializer of their class: where the elements of an array start and
 /// how far apart they are, which `jdk.internal.misc.Unsafe` asks of the
-/// virtual machine. The methods that would use them are cut; the sort of
-/// JDK 25 passes them to methods that do not.
+/// virtual machine: those of the layout of arrays here, which the
+/// accesses of `Unsafe` to the elements of arrays (see `atomics`) take.
 pub(crate) fn static_int(class: &str, name: &str) -> Option<i64> {
     let (ty, what) = name.strip_prefix("ARRAY_").filter(|_| class == "jdk/internal/misc/Unsafe")?.split_once('_')?;
     let size = match ty {
@@ -110,6 +116,16 @@ pub(crate) fn jdk_instance(class: &str) -> bool {
 /// [`World::companion`]: crate::world::World::companion
 pub(crate) fn companion(class: &str) -> bool {
     matches!(class, "java/lang/Math" | "java/lang/StrictMath")
+}
+
+/// The instance fields a class of the JDK is given beside its own, for
+/// what is put in the place of its methods: a `ThreadLocal` holds its
+/// value, there being one thread (see [`method`]).
+pub(crate) fn extra_fields(class: &str) -> &'static [(&'static str, &'static str)] {
+    match class {
+        THREAD_LOCAL => &[("$value", "Ljava/lang/Object;"), ("$present", "Z")],
+        _ => &[],
+    }
 }
 
 /// The substitutions in the classes of a program: those of the runtime
@@ -192,6 +208,27 @@ pub(crate) fn shared_secret(class: &str, name: &str, desc: &str) -> Option<Optio
         ("jdk/internal/access/JavaLangAccess", "uncheckedPutCharUTF16", "([BII)V") => {
             Some(("java/lang/String", "$putUTF16Char"))
         }
+        // The values of `ThreadLocal`s of the carrier of a virtual thread,
+        // which is the thread itself here.
+        (
+            "jdk/internal/access/JavaLangAccess",
+            "getCarrierThreadLocal"
+            | "setCarrierThreadLocal"
+            | "removeCarrierThreadLocal"
+            | "isCarrierThreadLocalPresent",
+            _,
+        ) => Some((
+            "java/lang/ThreadLocal",
+            match name {
+                "getCarrierThreadLocal" => "getCarrierThreadLocal",
+                "setCarrierThreadLocal" => "setCarrierThreadLocal",
+                "removeCarrierThreadLocal" => "removeCarrierThreadLocal",
+                _ => "isCarrierThreadLocalPresent",
+            },
+        )),
+        ("jdk/internal/access/JavaLangAccess", "currentCarrierThread", "()Ljava/lang/Thread;") => {
+            Some(("java/lang/Thread", "currentCarrierThread"))
+        }
         // `EnumMap` and `EnumSet`.
         ("jdk/internal/access/JavaLangAccess", "getEnumConstantsShared", crate::library::ENUM_CONSTANTS) => {
             Some(("java/lang/Enum", "$constants"))
@@ -205,6 +242,14 @@ pub(crate) fn shared_secret(class: &str, name: &str, desc: &str) -> Option<Optio
             "java/util/ImmutableCollections",
             if name == "listFromTrustedArray" { "listFromTrustedArray" } else { "listFromTrustedArrayNullsAllowed" },
         )),
+        // The probe of the thread, by which `LongAdder` (JDK 25) spreads
+        // the threads that contend over cells.
+        ("jdk/internal/access/JavaUtilConcurrentTLRAccess", _, _) => match name {
+            "getThreadLocalRandomProbe" => Some((TLR, "getProbe")),
+            "advanceThreadLocalRandomProbe" => Some((TLR, "advanceProbe")),
+            "nextSecondaryThreadLocalRandomSeed" => Some((TLR, "nextSecondarySeed")),
+            _ => None,
+        },
         ("jdk/internal/access/JavaLangAccess" | "jdk/internal/access/JavaUtilCollectionAccess", _, _) => None,
         _ => return None,
     })
@@ -247,7 +292,9 @@ pub(crate) fn machine_math(class: &str, name: &str, desc: &str, release: u32) ->
 ///   collection that grows calls, does not.
 ///
 /// - `jdk.internal.misc.Unsafe`: only the sizes of arrays have a value
-///   ([`static_int`]); `getUnsafe` gives null, every other method is cut.
+///   ([`static_int`]); `getUnsafe` gives a constant object, whose
+///   accesses to objects and arrays are substituted and whose other
+///   methods are cut.
 const NO_INITIALIZER: &[&str] = &["jdk/internal/util/ArraysSupport", "jdk/internal/misc/Unsafe"];
 
 pub(crate) fn no_initializer(class: &str) -> bool {
@@ -265,6 +312,9 @@ pub(crate) fn no_initializer(class: &str) -> bool {
 ///   one does.
 /// - `java.text.DecimalFormat`: a format makes one for a locale other
 ///   than `Locale.US`, from the locale data of the JDK.
+/// - `java.security.SecureRandom`: the random numbers of the system,
+///   which `ThreadLocalRandom` reaches without using (see
+///   [`ZERO_INITIALIZER`]).
 pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static str> {
     match class.name.as_str() {
         "java/util/DualPivotQuicksort$Sorter"
@@ -274,6 +324,7 @@ pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static s
         "java/math/BigInteger$RecursiveOp$RecursiveMultiply" | "java/math/BigInteger$RecursiveOp$RecursiveSquare" => {
             None
         }
+        "java/security/SecureRandom" => Some(SECURE_RANDOM),
         "java/text/DecimalFormat" => {
             Some("the locale data of the JDK (java.text): a format in a locale other than Locale.US")
         }
@@ -300,10 +351,22 @@ pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static s
 ///   asks `Unsafe`, is not initialized either: the tasks run in the
 ///   calling thread (see `forkOrInvoke` in [`method`]).
 ///
+/// - `java.lang.invoke.VarHandle`: what its initializer sets serves the
+///   handles of the JDK, which are not used here (see `atomics`); its
+///   static methods that are reached are the fences, which do nothing.
+///
+/// - `java.security.SecureRandom`, whose initializer reads the
+///   properties of the security of the JDK: none of its objects is made
+///   (see [`no_instances`]), and its static method `getSeed` ends the
+///   program; `ThreadLocalRandom` calls it only when a property that is
+///   not set asks for it.
+///
 /// - `java.util.Tripwire` and `java.util.stream.Tripwire`: `ENABLED`,
 ///   from the property `org.openjdk.java.util.stream.tripwire`; their
 ///   `trip`, which reports through a logger, is then never called.
 const ZERO_INITIALIZER: &[&str] = &[
+    "java/lang/invoke/VarHandle",
+    "java/security/SecureRandom",
     "java/util/Arrays$LegacyMergeSort",
     "java/math/BigInteger$RecursiveOp",
     "java/util/Tripwire",
@@ -458,16 +521,107 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
         // they are called (see [`shared_secret`]).
         (
             "jdk/internal/access/SharedSecrets",
-            "getJavaLangAccess" | "getJavaUtilCollectionAccess",
-            "()Ljdk/internal/access/JavaLangAccess;" | "()Ljdk/internal/access/JavaUtilCollectionAccess;",
+            "getJavaLangAccess" | "getJavaUtilCollectionAccess" | "getJavaUtilConcurrentTLRAccess",
+            "()Ljdk/internal/access/JavaLangAccess;"
+            | "()Ljdk/internal/access/JavaUtilCollectionAccess;"
+            | "()Ljdk/internal/access/JavaUtilConcurrentTLRAccess;",
         ) => Native(|f| f.ret(f.null())),
         ("jdk/internal/access/SharedSecrets", _, _) => {
             Cut("the access to the inside of java.lang of the JDK (jdk.internal.access.SharedSecrets)")
         }
-        // Atomics, java.util.Random and everything concurrent end here:
-        // every method of `Unsafe` is cut but the one that gives its
-        // object, null here, which a class may keep without using it.
-        ("jdk/internal/misc/Unsafe", "getUnsafe", "()Ljdk/internal/misc/Unsafe;") => Native(|f| f.ret(f.null())),
+        // The access to memory behind atomics, `java.util.Random`,
+        // `ConcurrentHashMap` and `ThreadLocal` (see `atomics`): the
+        // object of `Unsafe` is a constant; the loads, stores and atomic
+        // operations on an object and an offset are those of one thread;
+        // the arrays are laid out as here.
+        ("jdk/internal/misc/Unsafe", "getUnsafe", "()Ljdk/internal/misc/Unsafe;") => {
+            Native(|f| match f.w.constant_object("jvm.unsafe", UNSAFE) {
+                Ok(object) => f.ret(f.addr(object)),
+                Err(e) => {
+                    f.w.fail(e);
+                    f.ret(f.null())
+                }
+            })
+        }
+        (UNSAFE, _, _) if crate::atomics::unsafe_access(name, desc).is_some() => Native(crate::atomics::unsafe_body),
+        (UNSAFE, "arrayBaseOffset", "(Ljava/lang/Class;)I" | "(Ljava/lang/Class;)J") => Native(|f| {
+            f.null_check(f.param(1));
+            f.ret(f.iconst(f.ret.unwrap_or(I32), crate::world::ARRAY_DATA as i64))
+        }),
+        (UNSAFE, "arrayIndexScale", "(Ljava/lang/Class;)I") => Native(|f| {
+            let class = f.param(1);
+            f.null_check(class);
+            f.if_((class.load(I32, crate::world::CLASS_FLAGS) & crate::world::FLAG_ARRAY).eq(0), || {
+                f.throw_new("java/lang/IllegalArgumentException", f.null())
+            });
+            f.ret(class.load(I32, crate::world::CLASS_SIZE))
+        }),
+        (UNSAFE, "fullFence" | "loadFence" | "storeFence" | "storeStoreFence" | "loadLoadFence", "()V") => {
+            Native(|f| f.ret_void())
+        }
+        (UNSAFE, "throwException", "(Ljava/lang/Throwable;)V") => Native(|f| {
+            f.null_check(f.param(1));
+            f.throw(f.param(1))
+        }),
+        // Waiting for another thread, which the locks of
+        // `java.util.concurrent` do only when one holds them.
+        (UNSAFE, "park", "(ZJ)V") => {
+            Native(|f| f.unsupported("waiting for another thread (LockSupport.park): a program has one thread"))
+        }
+        (UNSAFE, "unpark", "(Ljava/lang/Object;)V") => Native(|f| f.ret_void()),
+        ("java/util/concurrent/locks/LockSupport", _, _) if name.starts_with("park") => {
+            Native(|f| f.unsupported("waiting for another thread (LockSupport.park): a program has one thread"))
+        }
+        ("java/util/concurrent/locks/LockSupport", "unpark", "(Ljava/lang/Thread;)V") => Native(|f| f.ret_void()),
+        _ if class == "jdk/internal/misc/VirtualThreads" || class.starts_with("java/lang/VirtualThread") => {
+            Native(|f| f.unsupported("virtual threads"))
+        }
+        // The frames of the stack, of which nothing is kept.
+        ("java/lang/StackWalker", "walk" | "forEach" | "getCallerClass", _) => {
+            Native(|f| f.unsupported("the frames of the stack (java.lang.StackWalker)"))
+        }
+        (
+            "java/lang/invoke/VarHandle",
+            "fullFence" | "acquireFence" | "releaseFence" | "loadLoadFence" | "storeStoreFence",
+            "()V",
+        ) => Native(|f| f.ret_void()),
+        // Whether `compareAndSet` of a `long` is one instruction of the
+        // machine: it is one store here.
+        ("java/util/concurrent/atomic/AtomicLong", "VMSupportsCS8", "()Z") => Native(|f| f.ret(f.i32(1))),
+        // What the virtual machine tells the JDK when it starts: the JDK
+        // has booted (`initLevel` 4, `SYSTEM_BOOTED`) when `main` runs.
+        ("jdk/internal/misc/VM", "initialize", "()V") => Native(|f| {
+            f.static_field("jdk/internal/misc/VM", "initLevel").store(0, f.i32(4));
+            f.ret_void()
+        }),
+        // The system properties the JDK reads for itself, as `java` has
+        // them when it is started without options: none of those it asks
+        // for (`java.util.secureRandomSeed`) is set.
+        ("jdk/internal/misc/VM", "getSavedProperty", "(Ljava/lang/String;)Ljava/lang/String;") => {
+            Native(|f| f.ret(f.null()))
+        }
+        // The charset of the text of `java` (`file.encoding`), UTF-8 since
+        // Java 18.
+        ("java/nio/charset/Charset", "defaultCharset", "()Ljava/nio/charset/Charset;") => {
+            Native(|f| f.ret(f.get_static("java/nio/charset/StandardCharsets", "UTF_8", Ptr)))
+        }
+        // The charsets of `StandardCharsets`, by name: the JDK looks for
+        // the others with reflection, and they are refused.
+        ("java/nio/charset/Charset", "forName", "(Ljava/lang/String;)Ljava/nio/charset/Charset;") => {
+            Native(crate::library::charset_for_name)
+        }
+        // The seeds of the system, which `ThreadLocalRandom` asks for only
+        // when such a property is set.
+        ("java/security/SecureRandom", "getSeed", "(I)[B") => Native(|f| f.unsupported(SECURE_RANDOM)),
+        // What a privileged action of the JDK runs, which asks whose code
+        // calls it: there is no security manager.
+        ("java/security/AccessController", "doPrivileged", "(Ljava/security/PrivilegedAction;)Ljava/lang/Object;") => {
+            Native(|f| {
+                let action = f.param(0);
+                f.null_check(action);
+                f.ret(f.icall("java/security/PrivilegedAction", "run", "()Ljava/lang/Object;", &[action]))
+            })
+        }
         // The two uses `DecimalDigits` of JDK 25 makes of it, for the
         // digits of numbers: a byte, and a unit of UTF-16 in two bytes in
         // the order of the machine (see `String.$putUTF16Char`).
@@ -482,21 +636,19 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
             f.scall("java/lang/String", "$putUTF16Char", "([BII)V", &[f.param(0), f.param(1), f.param(2)]);
             f.ret_void()
         }),
-        _ if class.starts_with("java/util/concurrent/atomic/") => {
-            Cut("atomics (java.util.concurrent.atomic: java.util.Random) need the memory access behind the language \
-             of the JDK (jdk.internal.misc.Unsafe)")
-        }
-        ("jdk/internal/misc/Unsafe", _, _) => Cut(
-            "memory access behind the language (jdk.internal.misc.Unsafe: atomics, java.util.Random, java.util.concurrent)",
+        (UNSAFE, _, _) => Cut(
+            "the memory outside the heap and the classes of jdk.internal.misc.Unsafe: only the access to the fields \
+             of objects and the elements of arrays is supported",
         ),
         // Areas that end in one of the two above, or in the locale data and
         // the reflection of the JDK, named here for a message that says so.
-        // The symbols of numbers in formats (`java.util.Formatter`): those
-        // of `Locale.US`, which are those of the other locales the class
-        // library has (`ROOT`, `ENGLISH`), and the default locale here.
+        // The symbols of numbers in formats (`java.util.Formatter`): the
+        // separators the locales of the class library keep (`Locale.US`
+        // without one), and the digits and the minus sign all of them
+        // share.
         ("java/util/Formatter", "getZero", LOCALE_CHAR) => Native(|f| f.ret(f.i32('0' as i64))),
-        ("java/util/Formatter", "getDecimalSeparator", LOCALE_CHAR) => Native(|f| f.ret(f.i32('.' as i64))),
-        ("java/util/Formatter", "getGroupingSeparator", LOCALE_CHAR) => Native(|f| f.ret(f.i32(',' as i64))),
+        ("java/util/Formatter", "getDecimalSeparator", LOCALE_CHAR) => Native(|f| separator(f, "decimal", '.')),
+        ("java/util/Formatter", "getGroupingSeparator", LOCALE_CHAR) => Native(|f| separator(f, "grouping", ',')),
         ("java/util/Formatter", "getMinusSign", LOCALE_CHAR) => Native(|f| f.ret(f.i32('-' as i64))),
         // The locale data itself, which a format reaches for the size of
         // the groups of digits in a locale other than `US` (`%,d` with
@@ -550,13 +702,57 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
         ("java/util/Formatter$FormatSpecifier", "printDateTime", _) => {
             Native(|f| f.unsupported("dates and times in a format (%t, java.util.Formatter)"))
         }
-        // Classes whose state the virtual machine of the JDK keeps, not
-        // their bytecode.
-        _ if class == "java/lang/Thread"
-            || class.starts_with("java/lang/Thread$")
-            || class == "java/lang/ThreadLocal" =>
-        {
-            Cut("threads (java.lang.Thread): a program has one")
+        // A `ThreadLocal` of the one thread there is: its value is a field
+        // of its own (see [`extra_fields`]), not an entry of a map of the
+        // thread whose keys are weak references. Those of the carrier of
+        // a virtual thread are those of the thread itself.
+        (THREAD_LOCAL, "get" | "getCarrierThreadLocal", "()Ljava/lang/Object;") => Native(|f| {
+            let this = f.param(0);
+            f.if_(f.get(this, THREAD_LOCAL, "$present").ne(0), || f.ret(f.get(this, THREAD_LOCAL, "$value")));
+            let value = f.vcall(THREAD_LOCAL, "initialValue", "()Ljava/lang/Object;", &[this]);
+            f.put(this, THREAD_LOCAL, "$value", value);
+            f.put(this, THREAD_LOCAL, "$present", f.i8(1));
+            f.ret(value)
+        }),
+        (THREAD_LOCAL, "set" | "setCarrierThreadLocal", "(Ljava/lang/Object;)V") => Native(|f| {
+            f.put(f.param(0), THREAD_LOCAL, "$value", f.param(1));
+            f.put(f.param(0), THREAD_LOCAL, "$present", f.i8(1));
+            f.ret_void()
+        }),
+        (THREAD_LOCAL, "remove" | "removeCarrierThreadLocal", "()V") => Native(|f| {
+            f.put(f.param(0), THREAD_LOCAL, "$value", f.null());
+            f.put(f.param(0), THREAD_LOCAL, "$present", f.i8(0));
+            f.ret_void()
+        }),
+        (THREAD_LOCAL, "isPresent" | "isCarrierThreadLocalPresent", "()Z") => {
+            Native(|f| f.ret(f.get(f.param(0), THREAD_LOCAL, "$present").zext(I32)))
+        }
+        // The one thread of a program, the main one, which the virtual
+        // machine makes before `main` runs; no other is made.
+        (THREAD, "currentThread" | "currentCarrierThread", "()Ljava/lang/Thread;") => Native(main_thread),
+        (THREAD, "getThreads", "()[Ljava/lang/Thread;") => Native(|f| {
+            let threads = f.h("array", &[f.class_ptr("[Ljava/lang/Thread;"), f.i32(1)]);
+            let main = f.scall(THREAD, "currentThread", "()Ljava/lang/Thread;", &[]);
+            f.data(threads).store(0, main);
+            f.ret(threads)
+        }),
+        (THREAD, "registerNatives", "()V") => Native(|f| f.ret_void()),
+        (THREAD, "yield" | "onSpinWait" | "yield0" | "clearInterruptEvent", "()V") => Native(|f| f.ret_void()),
+        // What the virtual machine keeps of a thread besides its fields:
+        // its interruption, its priority and its name, which the fields
+        // tell.
+        (THREAD, "interrupt0", "()V")
+        | (THREAD, "setPriority0", "(I)V")
+        | (THREAD, "setNativeName", "(Ljava/lang/String;)V") => Native(|f| f.ret_void()),
+        (THREAD, "holdsLock", _) => Native(|f| f.unsupported("the monitors a thread holds (Thread.holdsLock)")),
+        (THREAD, "getStackTrace0" | "dumpThreads", _) => {
+            Native(|f| f.unsupported("the stack of a thread (Thread.getStackTrace)"))
+        }
+        (THREAD, "<init>" | "start" | "start0", _) => Cut(ANOTHER_THREAD),
+        // What only a virtual thread reaches, of which there are none.
+        (THREAD, "virtualThreadGroup", _) => Native(|f| f.unsupported("virtual threads")),
+        (THREAD, "sleep" | "sleepNanos" | "sleep0" | "join", _) => {
+            Cut("waiting (Thread.sleep, Thread.join): a program has one thread, which does not wait")
         }
         _ if class.starts_with("java/lang/reflect/") || class.starts_with("java/lang/invoke/") => {
             Cut("reflection (java.lang.reflect, java.lang.invoke)")
@@ -608,6 +804,84 @@ fn mismatch(f: &Fb) {
         },
     );
     f.ret(f.i32(-1))
+}
+
+/// A separator of a locale, kept in its field `field`; `us` without one.
+fn separator(f: &Fb<'_>, field: &str, us: char) {
+    let locale = f.param(0);
+    f.if_(locale.eq(0), || f.ret(f.i32(us as i64)));
+    f.ret(f.get(locale, "java/util/Locale", field))
+}
+
+/// `Thread.currentThread()`: the main thread, made the first time it is
+/// asked for, as `java` has it: named `main`, its number 1 (3 in JDK
+/// 25), of the
+/// priority 5, running, in the group `main` of the group `system`.
+fn main_thread(f: &Fb) {
+    const CELL: &str = "jvm.thread.main";
+    const HOLDER: &str = "java/lang/Thread$FieldHolder";
+    const GROUP: &str = "java/lang/ThreadGroup";
+    let w = f.w;
+    if !w.has_data(CELL) {
+        w.root(CELL, 0, 1);
+        w.add_data(ryvex_ir::Data {
+            name: CELL.into(),
+            linkage: ryvex_ir::Linkage::Local,
+            writable: true,
+            align: 8,
+            bytes: vec![0; 8],
+            zeros: 0,
+            section: None,
+            relocs: vec![],
+        });
+    }
+    let cell = f.addr(CELL);
+    let thread = cell.load(Ptr, 0);
+    f.if_(thread.ne(0), || f.ret(thread));
+    // An object of a class of the JDK, made without its constructor.
+    let make = |class: &str| {
+        if let Ok(c) = w.class(class) {
+            w.instantiate(&c);
+        }
+        f.h("new", &[f.class_ptr(class)])
+    };
+    // Sets a field the class has, in the JDK of this release.
+    let set = |object: V, class: &str, field: &str, value: V| {
+        if let Some(x) = w.class(class).ok().and_then(|c| c.field(field).map(|x| x.offset)) {
+            object.store(x as i32, value);
+        }
+    };
+    let thread = make(THREAD);
+    cell.store(0, thread);
+    set(thread, THREAD, "name", f.lit("main"));
+    // The number of the main thread: 1, or the constant of the JDK that
+    // says otherwise (3 in JDK 25).
+    let primordial = w.class(THREAD).ok().and_then(|c| {
+        let field = c.fields.iter().find(|x| x.is_static && x.name == "PRIMORDIAL_TID")?;
+        match w.file(c.file?).ok()?.constant(field.constant?).ok()? {
+            crate::classfile::Constant::Long(tid) => Some(*tid),
+            _ => None,
+        }
+    });
+    set(thread, THREAD, "tid", f.i64(primordial.unwrap_or(1)));
+    set(thread, THREAD, "interruptLock", make("java/lang/Object"));
+    // The thread of the virtual machine, of which the JDK only asks
+    // whether there is one: it is alive.
+    set(thread, THREAD, "eetop", f.i64(1));
+    let system = make(GROUP);
+    set(system, GROUP, "name", f.lit("system"));
+    set(system, GROUP, "maxPriority", f.i32(10));
+    let group = make(GROUP);
+    set(group, GROUP, "parent", system);
+    set(group, GROUP, "name", f.lit("main"));
+    set(group, GROUP, "maxPriority", f.i32(10));
+    let holder = make(HOLDER);
+    set(holder, HOLDER, "group", group);
+    set(holder, HOLDER, "priority", f.i32(5));
+    // Alive and runnable (`JVMTI_THREAD_STATE_ALIVE | RUNNABLE`).
+    set(holder, HOLDER, "threadStatus", f.i32(5));
+    set(thread, THREAD, "holder", holder);
+    f.ret(thread)
 }
 
 /// The classes of the library that are `Comparable` to themselves.

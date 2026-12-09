@@ -728,7 +728,7 @@ impl<'w> World<'w> {
     fn file_spec(&self, index: usize) -> Result<ClassSpec, Error> {
         let c = self.file(index)?;
         let from_jdk = index >= self.input.len();
-        let fields = c
+        let mut fields: Vec<FieldInfo> = c
             .fields
             .iter()
             .map(|f| FieldInfo {
@@ -740,6 +740,19 @@ impl<'w> World<'w> {
                 init: None,
             })
             .collect();
+        if from_jdk {
+            for (name, desc) in crate::subst::extra_fields(&c.name) {
+                let ty = descriptor::field_type(desc).expect("a descriptor of subst");
+                fields.push(FieldInfo {
+                    name: name.to_string(),
+                    ty,
+                    is_static: false,
+                    offset: 0,
+                    constant: None,
+                    init: None,
+                });
+            }
+        }
         let methods = c
             .methods
             .iter()
