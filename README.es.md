@@ -75,8 +75,8 @@ que se autodestruye al final, y las descargas de Cargo se eliminan después.
 No se reconstruyen los cimientos: RYVEX 2.0 parte de este repositorio tal como está.
 Refuerza la alternativa a LLVM (estabilidad, velocidad del código generado,
 compatibilidad con las toolchains) y añade herramientas que hace posibles una
-representación propia. Dos ejes están entregados en una primera forma, Build Predictor
-y Cache Intelligence; los demás son objetivos, no funciones ya entregadas. La segunda
+representación propia. Tres ejes están entregados en una primera forma, Build Predictor,
+Cache Intelligence y ABI Inspector; los demás son objetivos, no funciones ya entregadas. La segunda
 columna dice lo que existe hoy, la tercera lo que queda por hacer.
 
 | Eje | Punto de partida en el repositorio | Objetivo |
@@ -87,7 +87,7 @@ columna dice lo que existe hoy, la tercera lo que queda por hacer.
 | RYVEX Distributed Compilation | nuevo | repartir las funciones de un módulo entre varias máquinas y reunir después los objetos |
 | RYVEX Build Predictor | **hecho para `ryvex ir build`**: una huella por función (su código en forma canónica, las funciones llamadas que pueden insertarse en ella, los datos que lee, el objetivo, el nivel, la versión); `ryvex ir predict` y `ryvex ir build --explain` dicen qué funciones se recompilan y por qué. Los backends ELF (x86-64, AArch64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64) reutilizan el código máquina de las demás: el ejecutable es idéntico, byte a byte, al de un build limpio (ejecutado de forma nativa en x86-64, bajo QEMU en AArch64 y RISC-V). En un módulo de 1 337 funciones, un build tras una modificación tarda 1,2 s en lugar de 2,4 s, sobre todo en leer el texto | el código máquina de cada función para Windows, macOS y WebAssembly (módulos enteros allí); no volver a leer el texto de las funciones sin cambios; una predicción exacta también en `-O2` (el inliner decide sobre el módulo optimizado) |
 | RYVEX Auto-Tuning | `-O1`, `-O2`, las pasadas elegidas una a una, los plugins, `ryvex ir bench` | probar secuencias de pasadas en el propio programa y quedarse con la más rápida |
-| RYVEX ABI Inspector | las convenciones de llamada probadas frente a clang en cada objetivo | un comando que explica y comprueba la convención binaria de una función, para cada objetivo |
+| RYVEX ABI Inspector | hecho: `ryvex abi ARCHIVO.c FUNC` da, para cada argumento y el resultado, el tipo C, el tamaño, la alineación y el lugar (registros por su nombre, posiciones en la pila, por referencia, sret, repartido), argumentos variables incluidos, en los 14 objetivos de 64 bits de `ryvex-c`, uno o todos a la vez (`--all-targets`); `--check` construye un llamador y un llamado con RYVEX y clang, los mezcla y los ejecuta en los 10 objetivos Linux (de forma nativa o bajo QEMU) y en Windows x86-64 (bajo Wine); macOS y Windows en ARM64 solo se comparan (el descenso de clang) y se enlazan, nunca se ejecutan | ejecutar en máquinas reales macOS y Windows en ARM64; `__int128` y el `long double` de 128 bits; corregir las dos diferencias con la convención C que encontró en AArch64 Linux (estructuras empaquetadas de 16 bytes como máximo, los flotantes de un agregado homogéneo en la pila) |
 | RYVEX Differential Testing | `ryvex-fuzz` contra el intérprete; programas comparados con clang | comparar automáticamente también con el código de LLVM, en la integración continua |
 | RYVEX Hot Reload | `ryvex-jit` | sustituir una función en un programa en ejecución, sin reiniciarlo |
 | RYVEX Universal Toolchain | `ryvex cc`, `ryvex build`, `ryvex ir lsp` | una instalación sencilla y la integración en editores, IDE y sistemas de build |

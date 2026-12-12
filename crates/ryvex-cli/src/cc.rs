@@ -49,7 +49,7 @@ fn import(spec: &str) -> Result<(String, Vec<String>), String> {
 }
 
 /// The object or the executable of a C module for macOS or Windows.
-fn compile_for(
+pub(crate) fn compile_for(
     c: &ryvex_c::Compiled,
     target: Target,
     object: bool,

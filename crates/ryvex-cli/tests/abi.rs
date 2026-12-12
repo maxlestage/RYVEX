@@ -1,0 +1,233 @@
+//! `ryvex abi`: where the arguments and the result of C functions travel
+//! on each target, and `--check`, which builds them by ryvex-c and by
+//! clang and runs them where it can.
+//!
+//! The explanations need no tool. The checks need clang, and `ld.lld` and
+//! qemu for Linux, `lld-link` for Windows (wine to run the programs of x86-64),
+//! `ld64.lld` for macOS: without them the command says what it could not
+//! do, and the tests accept it, with a message.
+
+use std::process::Command;
+
+const PAIR: &str = "struct dd { double a, b; }; struct dd two_doubles(struct dd x);";
+const THREE: &str = "struct lll { long a, b, c; }; struct lll three_longs(struct lll x, long n);";
+const MIXED: &str = "struct mix { int i; float f; double d; }; struct mix mixed(struct mix m, float f, char c);";
+const PRINTF: &str = "int say(const char *format, ...);";
+
+/// `ryvex abi ARGS`: its standard output, its errors and its exit code.
+fn abi(args: &[&str]) -> (String, String, Option<i32>) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ryvex")).arg("abi").args(args).output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (text(&out.stdout), text(&out.stderr), out.status.code())
+}
+
+/// The explanation of a source for a target, which must be given.
+fn explained(target: &str, source: &str, more: &[&str]) -> String {
+    let mut args = vec!["--target", target, "-e", source];
+    args.extend(more);
+    let (out, err, code) = abi(&args);
+    assert_eq!(code, Some(0), "ryvex abi {args:?}: {err}");
+    out
+}
+
+fn has(text: &str, wanted: &[&str]) {
+    for w in wanted {
+        assert!(text.contains(w), "no {w:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn two_doubles_travel_in_float_registers() {
+    has(
+        &explained("x86_64", PAIR, &[]),
+        &[
+            "x86_64-linux (System V AMD64)",
+            "p1      struct dd  16 bytes, align 8",
+            "bytes 0-7 in xmm0, bytes 8-15 in xmm1",
+        ],
+    );
+    has(
+        &explained("aarch64", PAIR, &[]),
+        &["homogeneous float aggregate in registers: bytes 0-7 in d0, bytes 8-15 in d1"],
+    );
+    has(&explained("riscv64", PAIR, &[]), &["bytes 0-7 in fa0, bytes 8-15 in fa1"]);
+    // Windows: by reference, the result through an address in rcx.
+    has(
+        &explained("x86_64-windows", PAIR, &[]),
+        &[
+            "by reference: the address of a copy the caller makes: rdx",
+            "the caller passes the address of the result in rcx, returned in rax",
+        ],
+    );
+}
+
+#[test]
+fn three_longs_go_to_memory() {
+    // x86-64: the class MEMORY, copied to the stack; RYVEX says it does
+    // otherwise.
+    has(
+        &explained("x86_64", THREE, &[]),
+        &[
+            "aggregate of the class MEMORY: its bytes copied to the stack: 24 bytes at stack+0",
+            "p2      long        8 bytes, align 8   integer: rsi",
+            "address of the result in rdi",
+            "note: RYVEX does not pass this signature as the C convention does",
+        ],
+    );
+    has(
+        &explained("aarch64", THREE, &[]),
+        &["by reference: the address of a copy the caller makes: x0", "result in x8"],
+    );
+    has(&explained("riscv64", THREE, &[]), &["copy the caller makes: a1", "result in a0"]);
+    // `long` has 32 bits on Windows: twelve bytes, still by reference.
+    has(
+        &explained("x86_64-windows", THREE, &[]),
+        &["struct lll  12 bytes, align 4", "copy the caller makes: rdx", "integer: r8"],
+    );
+}
+
+#[test]
+fn a_mixed_structure_takes_both_kinds_of_registers() {
+    has(
+        &explained("x86_64", MIXED, &[]),
+        &["bytes 0-7 in rdi, bytes 8-15 in xmm0", "floating point: xmm1", "integer: rsi"],
+    );
+    has(&explained("aarch64", MIXED, &[]), &["bytes 0-7 in x0, bytes 8-15 in x1", "floating point: s0"]);
+    has(
+        &explained("riscv64", MIXED, &[]),
+        &["bytes 0-7 in a0, bytes 8-15 in a1", "floating point: fa0", "integer: a2"],
+    );
+    has(
+        &explained("x86_64-windows", MIXED, &[]),
+        &["copy the caller makes: rdx", "floating point: xmm2", "integer: r9"],
+    );
+    // SPARC64 has the float and the integer of the first doubleword in one
+    // register, which RYVEX says it does not do.
+    has(&explained("sparc64", MIXED, &[]), &["bytes 8-15 in %d2", "floating point: %f5", "note: RYVEX does not pass"]);
+}
+
+#[test]
+fn variable_arguments() {
+    let va = ["--va", "double, struct dd, float"];
+    let source = format!("{PAIR} {PRINTF}");
+    has(
+        &explained("x86_64", &source, &va),
+        &["...1    double", "floating point: xmm0", "bytes 0-7 in xmm1, bytes 8-15 in xmm2", "al holds an upper bound"],
+    );
+    // A float is promoted to a double.
+    has(&explained("x86_64", &source, &va), &["...3    double"]);
+    // Apple Silicon: every variable argument on the stack.
+    has(&explained("aarch64-macos", &source, &va), &["pointer: x0", "variable: on the stack: stack+0"]);
+    // Windows: a double in the integer register of its position, and in
+    // its xmm register.
+    has(&explained("x86_64-windows", &source, &va), &["rdx and a copy in xmm1", "copy the caller makes: r8"]);
+    has(&explained("riscv64", &source, &va), &["its bits in an integer register or word", "a1"]);
+    // Without --va, the rule.
+    has(&explained("aarch64", PRINTF, &[]), &["...     where named arguments of their types would go"]);
+}
+
+#[test]
+fn every_target_in_a_table() {
+    let (out, err, code) = abi(&["--all-targets", "-e", PAIR]);
+    assert_eq!(code, Some(0), "{err}");
+    let rows: Vec<&str> =
+        out.lines().filter(|l| l.contains("-linux ") || l.contains("-macos ") || l.contains("-windows ")).collect();
+    assert_eq!(rows.len(), 14, "{out}");
+    has(
+        &out,
+        &["target             p1", "mips64-linux       $f12+$f13  $f0+$f2", "x86_64-windows     &rdx       mem(&rcx)"],
+    );
+}
+
+#[test]
+fn what_is_refused() {
+    let (_, err, code) = abi(&["-e", "__int128 f(__int128 a);"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("__int128 is not supported"), "{err}");
+    let (_, err, code) = abi(&["-e", "int f();"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("without a prototype"), "{err}");
+    let (_, err, code) = abi(&["--target", "wasm32", "-e", PAIR]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("no calling convention for wasm32"), "{err}");
+    let (_, err, _) = abi(&["-e", PAIR, "nothing"]);
+    assert!(err.contains("no function nothing is declared"), "{err}");
+}
+
+#[test]
+fn the_help_names_the_command() {
+    let out = Command::new(env!("CARGO_BIN_EXE_ryvex")).arg("help").output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("abi [--target T | --all-targets] [--check] FILE.c [FUNC]"));
+    let (out, _, code) = abi(&["--help"]);
+    assert_eq!(code, Some(0));
+    has(&out, &["--all-targets", "--check", "--va TYPES"]);
+}
+
+/// A check of a source on a target: what it printed, and whether it ran
+/// the programs. `None` when the tools are missing (with a message).
+fn check(target: &str, source: &str) -> Option<(String, Option<i32>)> {
+    let (out, err, code) = abi(&["--check", "--target", target, "-e", source]);
+    assert!(err.is_empty() || code == Some(1), "{err}");
+    if out.contains("check: not done") || out.contains("programs: not built") {
+        eprintln!("{target}: the tools of the check are missing: skipped\n{out}");
+        return None;
+    }
+    Some((out, code))
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_linux() {
+    for target in ["x86_64", "aarch64", "riscv64"] {
+        for source in [PAIR, MIXED, PRINTF] {
+            let Some((out, code)) = check(target, source) else { continue };
+            assert_eq!(code, Some(0), "{target}:\n{out}");
+            has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+            if out.contains("not executed") {
+                eprintln!("{target}: linked only: {out}");
+                has(&out, &["the programs link"]);
+            } else {
+                has(&out, &["caller ryvex -O2  callee clang      ok", "ryvex-c and clang agree (executed"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_disagreement_is_found_and_announced() {
+    // ryvex-c passes three longs by reference on x86-64, and says so.
+    let Some((out, code)) = check("x86_64", THREE) else { return };
+    assert_eq!(code, Some(1), "{out}");
+    has(
+        &out,
+        &[
+            "p1: clang a copy on the stack, ryvex-c the address of a copy",
+            "FAILED: ryvex-c does not compile the caller",
+            "ryvex-c and clang DISAGREE, as the notes above say",
+        ],
+    );
+}
+
+#[test]
+fn macos_and_windows_on_arm64_are_compared_not_run() {
+    for target in ["aarch64-macos", "x86_64-macos"] {
+        let Some((out, code)) = check(target, MIXED) else { continue };
+        assert_eq!(code, Some(0), "{out}");
+        has(&out, &["linked (not run)", "compared only", "not executed: macOS programs never run here"]);
+    }
+    if let Some((out, code)) = check("aarch64-windows", PAIR) {
+        assert_eq!(code, Some(0), "{out}");
+        has(&out, &["linked by lld-link, not executed: nothing runs Windows on ARM64 programs here"]);
+    }
+}
+
+#[test]
+fn windows_on_x86_64_runs_under_wine() {
+    let Some((out, code)) = check("x86_64-windows", &format!("{MIXED} {PRINTF}")) else { return };
+    assert_eq!(code, Some(0), "{out}");
+    if out.contains("no wine") {
+        eprintln!("no wine: the programs are linked, not run");
+        has(&out, &["linked by lld-link, not executed: no wine on this machine"]);
+    } else {
+        has(&out, &["ryvex-c and clang agree (executed under"]);
+    }
+}

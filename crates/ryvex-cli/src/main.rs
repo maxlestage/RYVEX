@@ -5,6 +5,7 @@
 //! libraries it made to `ryvex-out/` first. RYVEX's own backend replaces LLVM
 //! when it is installed (`ryvex compiler`).
 
+mod abi;
 mod cc;
 mod compiler;
 mod incremental;
@@ -55,6 +56,10 @@ RYVEX's own toolchain:
   ir check|print|opt|run|jit|build|bench FILE
                       on its IR (.ry-ir), LLVM IR (.ll) or WebAssembly (.wasm) (ryvex ir help)
   ir lsp              a language server for .ry-ir files
+  abi [--target T | --all-targets] [--check] FILE.c [FUNC]
+                      how a C function's arguments and result are passed on each target
+                      (registers, stack, by reference, sret), checked against clang with --check
+                      (ryvex abi --help)
 
 Options of the Cargo commands:
   --out-dir DIR       where `build` copies its artifacts (default: ryvex-out)
@@ -120,6 +125,7 @@ fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {
         "clean" => clean(&home, args),
         "compiler" => compiler_command(&home, args),
         "doctor" => doctor(&home),
+        "abi" => abi::command(args),
         "cc" => cc::command(args),
         "ir" => ir::command(args),
         other => Err(format!("unknown command \"{other}\" (ryvex help lists them)")),

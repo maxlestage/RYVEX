@@ -199,7 +199,27 @@ pub fn compile_str_unit(name: &str, source: &str, options: &Options) -> Result<C
     compile_source(name, None, source, options)
 }
 
-fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
+/// Preprocesses and checks C source given as text, without generating
+/// code: the typed tree, with the types of the target and every function
+/// declared (what `ryvex abi` reads signatures from). `path`, when given,
+/// is where `#include "..."` looks first.
+pub fn parse_str_unit(
+    name: &str,
+    path: Option<PathBuf>,
+    source: &str,
+    options: &Options,
+) -> Result<ast::Unit, Diagnostics> {
+    parse_source(name, path, source, options).map(|parsed| parsed.0)
+}
+
+/// The tree of a unit, the convention of its target, and the map of its
+/// sources that diagnostics are rendered with.
+fn parse_source(
+    name: &str,
+    path: Option<PathBuf>,
+    source: &str,
+    options: &Options,
+) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
     if matches!(options.arch, Arch::Wasm32 | Arch::I686) {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
@@ -219,13 +239,17 @@ fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Opt
         Ok(t) => t,
         Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
     };
-    let unit = match parse::parse_packed(tokens, target, std::mem::take(&mut pp.packs)) {
-        Ok(u) => u,
-        Err(errors) => return Err(Diagnostics(errors.iter().map(|e| e.render(&pp.map)).collect())),
-    };
+    match parse::parse_packed(tokens, target, std::mem::take(&mut pp.packs)) {
+        Ok(unit) => Ok((unit, conv, pp.map)),
+        Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&pp.map)).collect())),
+    }
+}
+
+fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
+    let (unit, conv, map) = parse_source(name, path, source, options)?;
     let (mut module, variadic) = match codegen::generate_for(&unit, conv) {
         Ok(m) => m,
-        Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
+        Err(e) => return Err(Diagnostics::single(e.render(&map))),
     };
     if let Err(e) = ryvex_ir::verify::module(&module) {
         return Err(Diagnostics::single(Diagnostic::new(

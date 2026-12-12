@@ -73,8 +73,8 @@ destroys itself at the end, and Cargo's downloads are removed afterwards.
 The foundations are not rebuilt: RYVEX 2.0 starts from this repository as it is. It
 strengthens the alternative to LLVM (stability, speed of the generated code,
 compatibility with toolchains) and adds tools that a representation of its own makes
-possible. Two axes are delivered in a first form, Build Predictor and Cache
-Intelligence; the others are goals, not features delivered yet. The second column says
+possible. Three axes are delivered in a first form, Build Predictor, Cache
+Intelligence and ABI Inspector; the others are goals, not features delivered yet. The second column says
 what exists today, the third what remains to do.
 
 | Axis | Starting point in the repository | Goal |
@@ -85,7 +85,7 @@ what exists today, the third what remains to do.
 | RYVEX Distributed Compilation | new | spread the functions of a module across several machines, then gather the objects |
 | RYVEX Build Predictor | **done for `ryvex ir build`**: a fingerprint per function (its code in a canonical form, the callees that can be inlined into it, the data it reads, the target, the level, the version); `ryvex ir predict` and `ryvex ir build --explain` say which functions are compiled again and why. The ELF backends (x86-64, AArch64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64) reuse the machine code of the others: the executable is the same, byte for byte, as a clean build (run natively on x86-64, under QEMU on AArch64 and RISC-V). On a module of 1 337 functions, a build after one edit takes 1.2 s instead of 2.4 s, most of it reading the text | the machine code of each function for Windows, macOS and WebAssembly (whole modules there); not reading again the text of unchanged functions; a prediction exact at `-O2` too (the inliner decides on the optimized module) |
 | RYVEX Auto-Tuning | `-O1`, `-O2`, passes chosen one by one, plugins, `ryvex ir bench` | try pipelines of passes on the program itself and keep the fastest |
-| RYVEX ABI Inspector | the calling conventions tested against clang on every target | a command that explains and checks the binary convention of a function, for each target |
+| RYVEX ABI Inspector | done: `ryvex abi FILE.c FUNC` gives, for each argument and the result, the C type, size, alignment and place (registers by name, offsets on the stack, by reference, sret, split), the variable arguments included, on the 14 64-bit targets of `ryvex-c`, one or all at once (`--all-targets`); `--check` builds a caller and a callee with RYVEX and clang, mixes them and runs them on the 10 Linux targets (natively or under QEMU) and on Windows x86-64 (under Wine); macOS and Windows on ARM64 are only compared (the lowering of clang) and linked, never run | run on real macOS and Windows on ARM64 machines; `__int128` and the 128-bit `long double`; fix the two differences with the C convention it found on AArch64 Linux (packed structures of up to 16 bytes, the floats of a homogeneous aggregate on the stack) |
 | RYVEX Differential Testing | `ryvex-fuzz` against the interpreter; programs compared with clang | compare automatically with the code of LLVM as well, in continuous integration |
 | RYVEX Hot Reload | `ryvex-jit` | replace a function in a running program, without restarting it |
 | RYVEX Universal Toolchain | `ryvex cc`, `ryvex build`, `ryvex ir lsp` | simple installation, and integration in editors, IDEs and build systems |

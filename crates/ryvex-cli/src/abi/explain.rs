@@ -1,0 +1,862 @@
+//! Where the arguments and the result of a C function travel on a target,
+//! register by register: what `ryvex abi` prints.
+//!
+//! The classes are those of `ryvex_c::abi`, the mapping ryvex-c compiles
+//! calls with ([`abi::signature`] for a call, variable arguments included);
+//! this module follows them to the registers and the stack as the C
+//! convention of the target places them. Where the mapping of RYVEX is not
+//! the C convention ([`abi::Sig::c_abi`]), the place shown is the one of the
+//! C convention, and a note says what RYVEX does instead.
+
+use ryvex_c::abi::{self, Class, Conv, Pass};
+use ryvex_c::types::{Type, Types};
+use ryvex_codegen::{Arch, Os, Target};
+use ryvex_ir::Type as T;
+
+/// A C signature, as read from a declaration.
+#[derive(Clone, Debug)]
+pub struct Signature {
+    pub name: String,
+    pub ret: Type,
+    pub params: Vec<Type>,
+    pub variadic: bool,
+    /// The types of the variable arguments to show (and to pass in a
+    /// check), after the default argument promotions.
+    pub extra: Vec<Type>,
+}
+
+impl Signature {
+    /// The declaration, as C writes it.
+    pub fn text(&self, types: &Types) -> String {
+        let mut params: Vec<String> = self.params.iter().map(|p| types.name(p)).collect();
+        if self.variadic {
+            params.push("...".into());
+        }
+        if params.is_empty() {
+            params.push("void".into());
+        }
+        format!("{} {}({})", types.name(&self.ret), self.name, params.join(", "))
+    }
+}
+
+/// One argument or the result.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    /// `p1`, `p2`... for the named parameters, `...1`, `...2` for the
+    /// variable arguments, `result`.
+    pub label: String,
+    pub ctype: String,
+    pub size: u64,
+    pub align: u64,
+    /// What the convention makes of it.
+    pub class: String,
+    /// Where it travels: a register, a place on the stack, or the pieces of
+    /// an aggregate with theirs.
+    pub places: Vec<String>,
+    /// The same in a few characters, for the table of every target.
+    pub short: String,
+}
+
+/// The explanation of a signature on a target.
+#[derive(Clone, Debug)]
+pub struct Explained {
+    pub target: Target,
+    pub convention: &'static str,
+    /// How the offsets on the stack are counted.
+    pub stack: &'static str,
+    pub items: Vec<Item>,
+    /// The rule for variable arguments, for a function that takes them.
+    pub variadic: Option<&'static str>,
+    /// What RYVEX does otherwise than the C convention, and other remarks.
+    pub notes: Vec<String>,
+}
+
+/// The name of the convention of a target and how its stack offsets count.
+fn convention(conv: Conv) -> (&'static str, &'static str) {
+    match conv {
+        Conv::SysV => ("System V AMD64", "stack+N is N bytes above the stack pointer at the call"),
+        Conv::Win64 => (
+            "Microsoft x64",
+            "stack+N is N bytes above the stack pointer at the call; the caller reserves the first 32 \
+             bytes for the four register arguments, so the fifth argument is at stack+32",
+        ),
+        Conv::Aapcs64 => ("AAPCS64", "stack+N is N bytes above the stack pointer at the call"),
+        Conv::Apple64 => (
+            "AAPCS64 as Apple changes it (arm64 Darwin)",
+            "stack+N is N bytes above the stack pointer at the call; a named argument there takes its own \
+             size and alignment",
+        ),
+        Conv::WinArm64 => {
+            ("AAPCS64 as Windows changes it (ARM64)", "stack+N is N bytes above the stack pointer at the call")
+        }
+        Conv::Lp64d => ("RISC-V LP64D", "stack+N is N bytes above the stack pointer at the call"),
+        Conv::La64 => ("LoongArch LP64D", "stack+N is N bytes above the stack pointer at the call"),
+        Conv::Elfv2 => (
+            "PowerPC64 ELFv2",
+            "stack+N is N bytes above the stack pointer at the call: doubleword d of the parameters is at \
+             stack+32+8d, the first eight in r3 to r10",
+        ),
+        Conv::N64 => (
+            "MIPS n64",
+            "stack+N is N bytes above the stack pointer at the call: eight positions in registers, then \
+             8 bytes each",
+        ),
+        Conv::S390x => (
+            "s390x ELF",
+            "stack+N is N bytes above the stack pointer at the call (r15): the arguments there start at \
+             stack+160, 8 bytes each, the value in the last bytes of its slot",
+        ),
+        Conv::V9 => (
+            "SPARC V9 (64-bit)",
+            "stack+N is %sp+2047+N at the call: doubleword p of the parameters is at stack+128+8p, the first \
+             six in %o0 to %o5",
+        ),
+    }
+}
+
+/// What variable arguments become, for a function that takes them.
+fn variadic_rule(conv: Conv) -> &'static str {
+    match conv {
+        Conv::SysV => {
+            "where named arguments of their types would go (float promoted to double); al holds an upper \
+             bound of the vector registers used"
+        }
+        Conv::Aapcs64 | Conv::S390x => "where named arguments of their types would go (float promoted to double)",
+        Conv::Apple64 => "all on the stack after the named ones, 8 bytes each, none in registers",
+        Conv::WinArm64 => {
+            "the function receives every argument, the named ones too, in x0 to x7 then on the stack, \
+             floats as their bits in integer registers"
+        }
+        Conv::Win64 => {
+            "one position each after the named ones; a double goes in the integer register of its position \
+             (and a copy in its xmm register)"
+        }
+        Conv::Lp64d | Conv::La64 => "in the integer registers left, floats as their bits, then on the stack",
+        Conv::Elfv2 => "in the doublewords after the named ones; a double also goes in the next float register",
+        Conv::N64 => "in the positions left, floats as their bits in integer registers, then on the stack",
+        Conv::V9 => "in the positions left, floats as their bits in integer registers, then on the stack",
+    }
+}
+
+/// The name of a register of a kind, by its number among the argument (or
+/// result) registers and the type of the value it holds.
+type Name = fn(usize, T) -> String;
+
+/// Registers of one kind, taken in order.
+struct Bank {
+    count: usize,
+    used: usize,
+    name: Name,
+}
+
+impl Bank {
+    fn new(count: usize, name: Name) -> Bank {
+        Bank { count, used: 0, name }
+    }
+
+    fn left(&self) -> usize {
+        self.count - self.used
+    }
+
+    fn take(&mut self, t: T) -> Option<String> {
+        (self.used < self.count).then(|| {
+            self.used += 1;
+            (self.name)(self.used - 1, t)
+        })
+    }
+}
+
+/// The argument area of the stack.
+struct Stack {
+    base: u64,
+    at: u64,
+}
+
+impl Stack {
+    fn take(&mut self, size: u64, align: u64) -> String {
+        self.at = self.at.next_multiple_of(align.max(1));
+        let place = format!("stack+{}", self.base + self.at);
+        self.at += size.max(1);
+        place
+    }
+
+    /// An 8-byte slot.
+    fn slot(&mut self) -> String {
+        self.take(8, 8)
+    }
+}
+
+/// What one argument or the result becomes, before its C type is added.
+struct Out {
+    class: String,
+    places: Vec<String>,
+    short: String,
+}
+
+impl Out {
+    fn new(class: impl Into<String>, places: Vec<String>) -> Out {
+        let short = places.join("+");
+        Out { class: class.into(), places, short }
+    }
+
+    fn none(class: &str) -> Out {
+        Out { class: class.into(), places: vec![], short: "-".into() }
+    }
+
+    /// An aggregate in pieces: each piece and its place.
+    fn pieces(class: impl Into<String>, size: u64, pieces: &[(T, u32)], places: Vec<String>) -> Out {
+        let short = places.join("+");
+        let places = pieces
+            .iter()
+            .zip(&places)
+            .map(|((t, off), place)| {
+                let (start, end) = (u64::from(*off), (u64::from(*off) + u64::from(t.bytes())).min(size));
+                format!("bytes {start}-{} in {place}", end.max(start + 1) - 1)
+            })
+            .collect();
+        Out { class: class.into(), places, short }
+    }
+
+    fn by_reference(place: String) -> Out {
+        Out {
+            class: "by reference: the address of a copy the caller makes".into(),
+            short: format!("&{place}"),
+            places: vec![place],
+        }
+    }
+
+    fn on_stack(class: impl Into<String>, place: String, size: u64) -> Out {
+        Out { class: class.into(), short: format!("{place}({size})"), places: vec![format!("{size} bytes at {place}")] }
+    }
+}
+
+fn gpr_x(i: usize, _: T) -> String {
+    format!("x{i}")
+}
+
+fn fpr_v(i: usize, t: T) -> String {
+    match t {
+        T::F32 => format!("s{i}"),
+        T::F64 => format!("d{i}"),
+        _ => format!("v{i}"),
+    }
+}
+
+fn gpr_sysv(i: usize, _: T) -> String {
+    ["rdi", "rsi", "rdx", "rcx", "r8", "r9"][i].into()
+}
+
+fn ret_sysv(i: usize, _: T) -> String {
+    ["rax", "rdx"][i].into()
+}
+
+fn xmm(i: usize, _: T) -> String {
+    format!("xmm{i}")
+}
+
+fn gpr_rv(i: usize, _: T) -> String {
+    format!("a{i}")
+}
+
+fn fpr_rv(i: usize, _: T) -> String {
+    format!("fa{i}")
+}
+
+fn gpr_la(i: usize, _: T) -> String {
+    format!("$a{i}")
+}
+
+fn fpr_la(i: usize, _: T) -> String {
+    format!("$fa{i}")
+}
+
+fn gpr_z(i: usize, _: T) -> String {
+    format!("r{}", i + 2)
+}
+
+fn fpr_z(i: usize, _: T) -> String {
+    format!("f{}", 2 * i)
+}
+
+/// The conventions whose registers are taken kind by kind: x86-64 System V,
+/// the AAPCS64 family, RISC-V, LoongArch and s390x.
+struct Banks {
+    conv: Conv,
+    gpr: Bank,
+    fpr: Bank,
+    ret_gpr: Name,
+    ret_fpr: Name,
+    /// The register of the address of a result in memory when it is not the
+    /// first argument register.
+    sret_apart: Option<&'static str>,
+    stack: Stack,
+    /// Every value goes to the integer registers then the stack, one after
+    /// the other (a function with variable arguments of Windows on ARM64).
+    all_integers: bool,
+    /// Where the mapping of ryvex-c places an argument otherwise than the
+    /// C convention without saying so in [`abi::Sig::c_abi`].
+    notes: Vec<String>,
+}
+
+impl Banks {
+    fn new(conv: Conv, all_integers: bool) -> Banks {
+        let (gpr, fpr, ret_gpr, ret_fpr, sret_apart, base): (Bank, Bank, Name, Name, Option<&str>, u64) = match conv {
+            Conv::SysV => (Bank::new(6, gpr_sysv), Bank::new(8, xmm), ret_sysv, xmm, None, 0),
+            Conv::Lp64d => (Bank::new(8, gpr_rv), Bank::new(8, fpr_rv), gpr_rv, fpr_rv, None, 0),
+            Conv::La64 => (Bank::new(8, gpr_la), Bank::new(8, fpr_la), gpr_la, fpr_la, None, 0),
+            Conv::S390x => (Bank::new(5, gpr_z), Bank::new(4, fpr_z), gpr_z, fpr_z, None, 160),
+            // The AAPCS64 family: x8 holds the address of a result in
+            // memory.
+            _ => (Bank::new(8, gpr_x), Bank::new(8, fpr_v), gpr_x, fpr_v, Some("x8"), 0),
+        };
+        let stack = Stack { base, at: 0 };
+        Banks { conv, gpr, fpr, ret_gpr, ret_fpr, sret_apart, stack, all_integers, notes: vec![] }
+    }
+
+    /// RISC-V and LoongArch place the pieces of an aggregate one by one (the
+    /// second half on the stack when one register is left), and a float
+    /// without a float register in an integer one.
+    fn one_by_one(&self) -> bool {
+        matches!(self.conv, Conv::Lp64d | Conv::La64) || self.all_integers
+    }
+
+    /// An integer, or what travels as one.
+    fn integer(&mut self, t: T) -> String {
+        match self.gpr.take(t) {
+            Some(r) => r,
+            None => self.stack.slot(),
+        }
+    }
+
+    /// A scalar of the IR, named or variable.
+    fn scalar(&mut self, t: T, variable: bool, c_type: &Type, types: &Types) -> String {
+        if self.conv == Conv::Apple64 && !variable {
+            // On the stack, its own size.
+            let bank = if t.is_float() { &mut self.fpr } else { &mut self.gpr };
+            return match bank.take(t) {
+                Some(r) => r,
+                None => {
+                    let size = types.size(c_type).max(1);
+                    self.stack.take(size, size)
+                }
+            };
+        }
+        let as_integer = self.all_integers || (variable && self.conv.variable_floats_as_integers());
+        if t.is_float() && !as_integer {
+            if let Some(r) = self.fpr.take(t) {
+                return r;
+            }
+            if self.one_by_one() && !variable && self.gpr.left() > 0 {
+                return self.integer(t);
+            }
+            return self.stack.slot();
+        }
+        self.integer(t)
+    }
+
+    fn param(&mut self, c: &Class, t: &Type, types: &Types, variable: bool) -> Out {
+        let size = types.size(t);
+        if self.conv == Conv::Apple64 && variable {
+            return self.on_the_stack_8(c, size);
+        }
+        if self.conv == Conv::Aapcs64 && *c == Class::Indirect && t.is_record() && size <= 16 {
+            // A packed structure: AAPCS64 has it in integer registers as any
+            // other of its size.
+            self.notes.push(format!(
+                "RYVEX passes {} (packed) by the address of a copy, where the C convention has it in \
+                 integer registers: calls between ryvex-c and other compilers do not agree on it",
+                types.name(t)
+            ));
+            let pieces: Vec<(T, u32)> = (0..size.div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect();
+            return self.aggregate(&pieces, t, types, variable);
+        }
+        match c {
+            Class::Ignore => Out::none("nothing: an empty aggregate"),
+            Class::Scalar(ir) => {
+                let place = self.scalar(*ir, variable, t, types);
+                let kind =
+                    if variable && ir.is_float() && (self.all_integers || self.conv.variable_floats_as_integers()) {
+                        format!("{} (variable: its bits in an integer register or word)", scalar_kind(t))
+                    } else {
+                        scalar_kind(t)
+                    };
+                Out::new(kind, vec![place])
+            }
+            Class::Pieces(pieces) => self.aggregate(pieces, t, types, variable),
+            Class::Narrow(_) | Class::Right(_) => {
+                Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], vec![self.integer(T::I64)])
+            }
+            Class::Indirect if self.conv == Conv::SysV && t.is_record() => {
+                let place = self.stack.take(size.next_multiple_of(8), types.align(t).max(8));
+                Out::on_stack("aggregate of the class MEMORY: its bytes copied to the stack", place, size)
+            }
+            Class::Indirect => Out::by_reference(self.integer(T::Ptr)),
+        }
+    }
+
+    fn aggregate(&mut self, pieces: &[(T, u32)], t: &Type, types: &Types, variable: bool) -> Out {
+        let size = types.size(t);
+        let floats = pieces.iter().filter(|p| p.0.is_float()).count();
+        let ints = pieces.len() - floats;
+        let what = if floats == pieces.len() && matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64) {
+            "homogeneous float aggregate"
+        } else {
+            "aggregate"
+        };
+        if self.one_by_one() {
+            let places: Vec<String> =
+                pieces.iter().map(|(ir, _)| self.scalar(*ir, variable, &Type::Void, types)).collect();
+            let on_stack = places.iter().filter(|p| p.starts_with("stack")).count();
+            let class = match on_stack {
+                0 => format!("{what} in registers"),
+                n if n == places.len() => format!("{what} on the stack"),
+                _ => format!("{what} split between registers and the stack"),
+            };
+            return Out::pieces(class, size, pieces, places);
+        }
+        if self.gpr.left() >= ints && self.fpr.left() >= floats {
+            let places = pieces
+                .iter()
+                .map(|(ir, _)| if ir.is_float() { self.fpr.take(*ir) } else { self.gpr.take(*ir) }.unwrap_or_default())
+                .collect();
+            return Out::pieces(format!("{what} in registers"), size, pieces, places);
+        }
+        // Whole on the stack; on AArch64 no later argument takes a register
+        // of the kinds it wanted.
+        if self.sret_apart.is_some() {
+            if ints > 0 {
+                self.gpr.used = self.gpr.count;
+            }
+            if floats > 0 {
+                self.fpr.used = self.fpr.count;
+            }
+        }
+        if self.conv == Conv::Aapcs64 && pieces.iter().any(|p| p.0 == T::F32) {
+            self.notes.push(format!(
+                "RYVEX passes the floats of {} as values of their own on the stack, 8 bytes each, where the C \
+                 convention has the bytes of the aggregate: calls between ryvex-c and other compilers do not \
+                 agree on it",
+                types.name(t)
+            ));
+        }
+        let place = self.stack.take(size.next_multiple_of(8), types.align(t).max(8));
+        Out::on_stack(format!("{what} on the stack: too few registers left for all of it"), place, size)
+    }
+
+    /// A variable argument of Apple Silicon: every value in 8 bytes of the
+    /// stack.
+    fn on_the_stack_8(&mut self, c: &Class, size: u64) -> Out {
+        match c {
+            Class::Ignore => Out::none("nothing: an empty aggregate"),
+            Class::Scalar(_) => Out::new("variable: on the stack", vec![self.stack.slot()]),
+            Class::Pieces(pieces) => {
+                let places = pieces.iter().map(|_| self.stack.slot()).collect();
+                Out::pieces("variable aggregate: on the stack", size, pieces, places)
+            }
+            _ => Out::by_reference(self.stack.slot()),
+        }
+    }
+
+    fn result(&mut self, ret: &Type, types: &Types) -> (Out, bool) {
+        let size = types.size(ret);
+        match abi::classify(ret, self.conv, types, Pass::Result).0 {
+            Class::Ignore if ret.is_void() => (Out::none("nothing"), false),
+            Class::Ignore => (Out::none("nothing: an empty aggregate"), false),
+            Class::Scalar(t) => {
+                let place = if t.is_float() { (self.ret_fpr)(0, t) } else { (self.ret_gpr)(0, t) };
+                (Out::new(scalar_kind(ret), vec![place]), false)
+            }
+            Class::Pieces(pieces) => {
+                let (mut i, mut f) = (0, 0);
+                let places = pieces
+                    .iter()
+                    .map(|(t, _)| {
+                        let (n, name) = if t.is_float() { (&mut f, self.ret_fpr) } else { (&mut i, self.ret_gpr) };
+                        *n += 1;
+                        name(*n - 1, *t)
+                    })
+                    .collect();
+                let hfa = pieces.iter().all(|p| p.0.is_float())
+                    && matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64);
+                let class = if hfa { "homogeneous float aggregate in registers" } else { "aggregate in registers" };
+                (Out::pieces(class, size, &pieces, places), false)
+            }
+            Class::Narrow(_) | Class::Right(_) => {
+                (Out::pieces("aggregate as an integer", size, &[(T::I64, 0)], vec![(self.ret_gpr)(0, T::I64)]), false)
+            }
+            Class::Indirect => {
+                let reg = match self.sret_apart {
+                    Some(r) => r.to_string(),
+                    None => self.gpr.take(T::Ptr).unwrap_or_default(),
+                };
+                let back = if self.conv == Conv::SysV { ", returned in rax" } else { "" };
+                (in_memory(&reg, back), true)
+            }
+        }
+    }
+}
+
+/// A result in memory: the caller gives its address.
+fn in_memory(reg: &str, back: &str) -> Out {
+    Out {
+        class: "in memory (sret)".into(),
+        places: vec![format!("the caller passes the address of the result in {reg}{back}")],
+        short: format!("mem(&{reg})"),
+    }
+}
+
+fn scalar_kind(t: &Type) -> String {
+    match t {
+        Type::Float | Type::Double(_) => "floating point".into(),
+        Type::Ptr(_) => "pointer".into(),
+        Type::Int(..) => "integer".into(),
+        _ => "scalar".into(),
+    }
+}
+
+/// The values of the IR of a class, with the offsets of the pieces of an
+/// aggregate.
+fn values(c: &Class) -> Vec<(T, Option<u32>)> {
+    match c {
+        Class::Ignore => vec![],
+        Class::Scalar(t) => vec![(*t, None)],
+        Class::Pieces(p) => p.iter().map(|(t, o)| (*t, Some(*o))).collect(),
+        Class::Narrow(_) | Class::Right(_) => vec![(T::I64, None)],
+        Class::Indirect => vec![(T::Ptr, None)],
+    }
+}
+
+/// What a class makes of an argument, its places given value by value.
+fn out_of(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable_ints: bool) -> Out {
+    let size = types.size(t);
+    match c {
+        Class::Ignore => Out::none("nothing: an empty aggregate"),
+        Class::Scalar(ir) if variable_ints && ir.is_float() => {
+            Out::new(format!("{} (variable: its bits in an integer register or word)", scalar_kind(t)), places)
+        }
+        Class::Scalar(_) => Out::new(scalar_kind(t), places),
+        Class::Pieces(p) => {
+            let on_stack = places.iter().filter(|p| p.starts_with("stack")).count();
+            let class = match on_stack {
+                0 => "aggregate in registers",
+                n if n == places.len() => "aggregate on the stack",
+                _ => "aggregate split between registers and the stack",
+            };
+            Out::pieces(class, size, p, places)
+        }
+        Class::Narrow(_) | Class::Right(_) => {
+            Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], places)
+        }
+        Class::Indirect => Out::by_reference(places.into_iter().next().unwrap_or_default()),
+    }
+}
+
+/// Explains a signature on a target. `None` when the C front-end has no
+/// convention for it.
+pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explained> {
+    let conv = Conv::of(target)?;
+    let (convention, stack) = convention(conv);
+    let mut all = sig.params.clone();
+    all.extend(sig.extra.iter().cloned());
+    let named = sig.variadic.then_some(sig.params.len());
+    let mapped = abi::signature(&all, &sig.ret, conv, types, named, false);
+    let label = |i: usize| {
+        if i < sig.params.len() { format!("p{}", i + 1) } else { format!("...{}", i + 1 - sig.params.len()) }
+    };
+    let mut outs: Vec<Out> = vec![];
+    let result;
+    let mut hidden = vec![];
+    match conv {
+        Conv::Win64 => {
+            let regs = ["rcx", "rdx", "r8", "r9"];
+            let mut position = usize::from(mapped.sret);
+            let place = |p: usize, float: bool| match (p < 4, float) {
+                (true, true) => format!("xmm{p}"),
+                (true, false) => regs[p].to_string(),
+                (false, _) => format!("stack+{}", 32 + 8 * (p - 4)),
+            };
+            for (i, c) in mapped.params.iter().enumerate() {
+                let variable = i >= sig.params.len();
+                let mut places = vec![];
+                if *c != Class::Ignore {
+                    let float = matches!(c, Class::Scalar(t) if t.is_float());
+                    places.push(if float && variable && position < 4 {
+                        format!("{} and a copy in xmm{position}", regs[position])
+                    } else {
+                        place(position, float)
+                    });
+                    position += 1;
+                }
+                let out = match c {
+                    Class::Pieces(_) => Out::pieces(
+                        "aggregate of 1, 2, 4 or 8 bytes: its bytes as an integer",
+                        types.size(&all[i]),
+                        &[(T::I64, 0)],
+                        places,
+                    ),
+                    c => out_of(c, &all[i], types, places, false),
+                };
+                outs.push(out);
+            }
+            result = match &mapped.ret {
+                Class::Indirect => in_memory("rcx", ", returned in rax"),
+                Class::Ignore => Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" }),
+                Class::Scalar(t) if t.is_float() => Out::new(scalar_kind(&sig.ret), vec!["xmm0".into()]),
+                Class::Pieces(_) => Out::pieces(
+                    "aggregate of 1, 2, 4 or 8 bytes: its bytes as an integer",
+                    types.size(&sig.ret),
+                    &[(T::I64, 0)],
+                    vec!["rax".into()],
+                ),
+                _ => Out::new(scalar_kind(&sig.ret), vec!["rax".into()]),
+            };
+        }
+        Conv::N64 | Conv::V9 => {
+            let mut position = usize::from(mapped.sret);
+            for (i, c) in mapped.params.iter().enumerate() {
+                let variable = i >= sig.params.len();
+                let places = values(c)
+                    .into_iter()
+                    .map(|(t, _)| {
+                        let p = position;
+                        position += 1;
+                        let float = t.is_float() && !variable;
+                        match conv {
+                            Conv::N64 if p >= 8 => format!("stack+{}", 8 * (p - 8)),
+                            Conv::N64 if float => format!("$f{}", 12 + p),
+                            Conv::N64 => format!("$a{p}"),
+                            _ if float && p < 16 && t == T::F32 => format!("%f{}", 2 * p + 1),
+                            _ if float && p < 16 => format!("%d{}", 2 * p),
+                            _ if !float && p < 6 => format!("%o{p}"),
+                            _ => format!("stack+{}", 128 + 8 * p),
+                        }
+                    })
+                    .collect();
+                outs.push(out_of(c, &all[i], types, places, variable));
+            }
+            let class = abi::classify(&sig.ret, conv, types, Pass::Result).0;
+            result = match (&class, conv) {
+                (Class::Indirect, Conv::N64) => in_memory("$a0", ", returned in $v0"),
+                (Class::Indirect, _) => in_memory("%o0", ""),
+                (Class::Ignore, _) => {
+                    Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" })
+                }
+                (Class::Scalar(t), Conv::N64) => {
+                    Out::new(scalar_kind(&sig.ret), vec![if t.is_float() { "$f0" } else { "$v0" }.into()])
+                }
+                (Class::Scalar(t), _) => Out::new(
+                    scalar_kind(&sig.ret),
+                    vec![
+                        match t {
+                            T::F32 => "%f0",
+                            T::F64 => "%d0",
+                            _ => "%o0",
+                        }
+                        .into(),
+                    ],
+                ),
+                (Class::Pieces(p), Conv::N64) => {
+                    let all_floats = p.iter().all(|x| x.0.is_float());
+                    let places = (0..p.len())
+                        .map(|i| if all_floats { format!("$f{}", 2 * i) } else { format!("$v{i}") })
+                        .collect();
+                    Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
+                }
+                (Class::Pieces(p), _) => {
+                    let places = p
+                        .iter()
+                        .map(|(t, off)| {
+                            let d = (off / 8) as usize;
+                            if t.is_float() { format!("%d{}", 2 * d) } else { format!("%o{d}") }
+                        })
+                        .collect();
+                    Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
+                }
+                (c, _) => out_of(c, &sig.ret, types, vec!["%o0".into()], false),
+            };
+        }
+        Conv::Elfv2 => {
+            // Each value has its doubleword, or the next float register.
+            let mut k = usize::from(mapped.sret);
+            let mut float = 0;
+            for (i, c) in mapped.params.iter().enumerate() {
+                let places = values(c)
+                    .into_iter()
+                    .map(|_| {
+                        let d = mapped.doublewords.get(k).copied().flatten();
+                        k += 1;
+                        match d {
+                            Some(d) if d < 8 => format!("r{}", 3 + d),
+                            Some(d) => format!("stack+{}", 32 + 8 * d),
+                            None => {
+                                float += 1;
+                                format!("f{float}")
+                            }
+                        }
+                    })
+                    .collect();
+                outs.push(elfv2_out(c, &all[i], types, places, i >= sig.params.len()));
+            }
+            result = match &mapped.ret {
+                Class::Indirect => in_memory("r3", ""),
+                Class::Ignore => Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" }),
+                Class::Scalar(t) => {
+                    Out::new(scalar_kind(&sig.ret), vec![if t.is_float() { "f1" } else { "r3" }.into()])
+                }
+                Class::Pieces(p) => {
+                    let (mut f, mut r) = (0, 0);
+                    let places = p
+                        .iter()
+                        .map(|(t, _)| {
+                            if t.is_float() {
+                                f += 1;
+                                format!("f{f}")
+                            } else {
+                                r += 1;
+                                format!("r{}", 2 + r)
+                            }
+                        })
+                        .collect();
+                    Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
+                }
+                c => out_of(c, &sig.ret, types, vec!["r3".into()], false),
+            };
+        }
+        _ => {
+            let all_integers = conv == Conv::WinArm64 && sig.variadic;
+            let mut banks = Banks::new(conv, all_integers);
+            // The address of a result in memory comes first.
+            let (out, _) = banks.result(&sig.ret, types);
+            result = out;
+            for (i, c) in mapped.params.iter().enumerate() {
+                outs.push(banks.param(c, &all[i], types, i >= sig.params.len()));
+            }
+            hidden = banks.notes;
+        }
+    }
+    let item = |label: String, t: &Type, out: Out| Item {
+        label,
+        ctype: types.name(t),
+        size: types.size(t),
+        align: types.align(t),
+        class: out.class,
+        places: out.places,
+        short: out.short,
+    };
+    let mut items: Vec<Item> = outs.into_iter().enumerate().map(|(i, out)| item(label(i), &all[i], out)).collect();
+    items.push(item("result".into(), &sig.ret, result));
+    let mut notes = hidden;
+    if let Some(why) = &mapped.c_abi {
+        notes.push(format!(
+            "RYVEX does not pass this signature as the C convention does ({why}): ryvex-c refuses to call a \
+             function of another module with it, and code of other compilers cannot call a definition of it"
+        ));
+    }
+    for t in &sig.extra {
+        if let Some(why) = abi::va_arg_refused(t, conv, types) {
+            notes.push(format!("RYVEX: va_arg does not read {} ({why})", types.name(t)));
+        }
+    }
+    let wide_long_double = !matches!(conv, Conv::Win64 | Conv::WinArm64 | Conv::Apple64)
+        && !(target.arch == Arch::Ppc64 && target.os == Os::Linux);
+    if wide_long_double && all.iter().chain([&sig.ret]).any(|t| has_long_double(t, types)) {
+        notes.push(
+            "long double: RYVEX has the double of the machine (64 bits) where the C compilers of this system \
+             have a wider type: this explanation is that of a double"
+                .into(),
+        );
+    }
+    let variadic = (sig.variadic && sig.extra.is_empty()).then(|| variadic_rule(conv));
+    if sig.variadic && !sig.extra.is_empty() {
+        notes.push(format!("variable arguments: {}", variadic_rule(conv)));
+    }
+    Some(Explained { target, convention, stack, items, variadic, notes })
+}
+
+/// ELFv2: a variable float travels both in its doubleword and in a float
+/// register; the members of a homogeneous aggregate that find no float
+/// register are in its doublewords.
+fn elfv2_out(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable: bool) -> Out {
+    match c {
+        Class::Pieces(p) if !t.is_record() => {
+            let class = if variable {
+                "floating point (variable: in its doubleword and in a float register)"
+            } else {
+                "floating point (no float register left: in its doubleword)"
+            };
+            Out {
+                class: class.into(),
+                short: places.join("+"),
+                places: p.iter().zip(&places).map(|(_, pl)| pl.clone()).collect(),
+            }
+        }
+        c => out_of(c, t, types, places, false),
+    }
+}
+
+/// Whether a type has a `long double` in it.
+fn has_long_double(t: &Type, types: &Types) -> bool {
+    match t {
+        Type::Double(true) => true,
+        Type::Array(e, _) => has_long_double(e, types),
+        Type::Record(id) => types.record(*id).fields.iter().any(|f| has_long_double(&f.ty, types)),
+        _ => false,
+    }
+}
+
+/// "16 bytes, align 8"; nothing for `void`.
+fn size_text(item: &Item) -> String {
+    if item.ctype == "void" {
+        return String::new();
+    }
+    format!("{} byte{}, align {}", item.size, if item.size == 1 { "" } else { "s" }, item.align)
+}
+
+/// The explanation as text, for one target.
+pub fn render(e: &Explained, text: &str) -> String {
+    let mut out = format!("{} ({})\n  {text}\n", e.target.name(), e.convention);
+    let width = |f: fn(&Item) -> String| e.items.iter().map(|i| f(i).len()).max().unwrap_or(0);
+    let (lw, tw) = (width(|i| i.label.clone()), width(|i| i.ctype.clone()));
+    let sw = width(size_text);
+    for (n, item) in e.items.iter().enumerate() {
+        if n + 1 == e.items.len()
+            && let Some(rule) = e.variadic
+        {
+            out += &format!("  {:<lw$}  {rule}\n", "...");
+        }
+        let size = size_text(item);
+        let places = if item.places.is_empty() { String::new() } else { format!(": {}", item.places.join(", ")) };
+        out += &format!("  {:<lw$}  {:<tw$}  {:<sw$}  {}{places}\n", item.label, item.ctype, size, item.class);
+    }
+    if e.items.iter().any(|i| i.places.iter().any(|p| p.contains("stack+"))) {
+        out += &format!("  ({})\n", e.stack);
+    }
+    for note in &e.notes {
+        out += &format!("  note: {note}\n");
+    }
+    out
+}
+
+/// A table of the targets, one row each: the places of each argument and
+/// of the result.
+pub fn table(rows: &[Explained]) -> String {
+    let Some(first) = rows.first() else { return String::new() };
+    let mut header = vec!["target".to_string()];
+    header.extend(first.items.iter().map(|i| i.label.clone()));
+    let mut lines = vec![header];
+    for e in rows {
+        let mut line = vec![e.target.name()];
+        line.extend(e.items.iter().map(|i| i.short.clone()));
+        lines.push(line);
+    }
+    let columns = lines.iter().map(Vec::len).max().unwrap_or(0);
+    let widths: Vec<usize> =
+        (0..columns).map(|c| lines.iter().filter_map(|l| l.get(c)).map(String::len).max().unwrap_or(0)).collect();
+    let mut out = String::new();
+    for l in lines {
+        let cells: Vec<String> = l.iter().enumerate().map(|(c, s)| format!("{s:<w$}", w = widths[c])).collect();
+        out += cells.join("  ").trim_end();
+        out.push('\n');
+    }
+    out
+}
