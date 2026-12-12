@@ -1,5 +1,5 @@
-//! C for Linux on RISC-V, LoongArch64, PowerPC64 and MIPS64 (both byte
-//! orders), s390x and SPARC64, run under qemu:
+//! C for Linux on AArch64, RISC-V, LoongArch64, PowerPC64 and MIPS64 (both
+//! byte orders), s390x and SPARC64, run under qemu:
 //!
 //! - the calling convention of each at work between ryvex-c and clang: the
 //!   two sides of `abi/abi.c` and of `abi/registers.c`, compiled by ryvex-c
@@ -300,7 +300,9 @@ fn both_ways(m: Machine, clang: &str, file: &str, least: usize) -> usize {
     let support = |level| m.by_ryvex(&source("bare_support.c"), level, &[]);
     let by_clang: Vec<Vec<u8>> = sides.iter().map(|defines| m.by_clang(clang, &path, defines)).collect();
     // Both sides by clang: what the others must print.
-    let (wanted, status) = m.run("cc", &[&system, &support(Level::O0), &by_clang[0], &by_clang[1]]);
+    // Each file has its own programs: the tests of a target run at once.
+    let stem = file.trim_end_matches(".c");
+    let (wanted, status) = m.run(&format!("{stem}-cc"), &[&system, &support(Level::O0), &by_clang[0], &by_clang[1]]);
     let lines = wanted.lines().count();
     assert!(lines >= least, "{} {file}: {lines} lines:\n{wanted}", m.name());
     assert_eq!(status, Some((lines % 100 + 1) as i32), "{} {file}", m.name());
@@ -309,7 +311,7 @@ fn both_ways(m: Machine, clang: &str, file: &str, least: usize) -> usize {
         for (a, b) in [(true, false), (false, true), (true, true)] {
             let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
             let who = |ryvex: bool| if ryvex { "ryvex-c" } else { "clang" };
-            let name = format!("{level:?}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let name = format!("{stem}-{level:?}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
             let (got, code) = m.run(&name, &[&system, &support(level), pick(a, 0), pick(b, 1)]);
             assert!(
                 got == wanted,
@@ -405,6 +407,11 @@ fn ryvex_c_and_clang_pass_variable_structures_on_x86_64() {
 #[test]
 fn ryvex_c_and_clang_pass_variable_structures_on_aarch64() {
     variable_structures(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_aarch64() {
+    calling_convention(AARCH64);
 }
 
 #[test]

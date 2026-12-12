@@ -13,6 +13,15 @@ const PAIR: &str = "struct dd { double a, b; }; struct dd two_doubles(struct dd 
 const THREE: &str = "struct lll { long a, b, c; }; struct lll three_longs(struct lll x, long n);";
 const MIXED: &str = "struct mix { int i; float f; double d; }; struct mix mixed(struct mix m, float f, char c);";
 const PRINTF: &str = "int say(const char *format, ...);";
+/// AArch64: a packed structure of 13 bytes, in integer registers.
+const PACKED: &str = "struct __attribute__((packed)) pk { char c; int i; long long l; }; \
+                      struct pk packed(struct pk a, int n, struct pk b);";
+/// AArch64: homogeneous aggregates when the float registers run out, on
+/// the stack with their own bytes, and returned in float registers.
+const LATE_FLOATS: &str = "struct f3 { float a, b, c; }; struct d3 { double a, b, c; }; \
+                           struct f3 late(double, double, double, double, double, double, struct f3 x, int n, \
+                           struct f3 y, float z, struct d3 w);";
+const FOUR_FLOATS: &str = "struct f4 { float a[2]; struct { float b, c; } d; }; struct f4 four(struct f4 x, long n);";
 
 /// `ryvex abi ARGS`: its standard output, its errors and its exit code.
 fn abi(args: &[&str]) -> (String, String, Option<i32>) {
@@ -107,6 +116,58 @@ fn a_mixed_structure_takes_both_kinds_of_registers() {
 }
 
 #[test]
+fn packed_structures_and_late_floats_on_arm64() {
+    // A packed structure of 13 bytes: x0 and x1, as an argument and a
+    // result, whatever the system.
+    for target in ["aarch64", "aarch64-macos", "aarch64-windows"] {
+        let out = explained(target, PACKED, &[]);
+        has(
+            &out,
+            &[
+                "p1      struct pk  13 bytes, align 1  aggregate in registers: bytes 0-7 in x0, bytes 8-12 in x1",
+                "p3      struct pk  13 bytes, align 1  aggregate in registers: bytes 0-7 in x3, bytes 8-12 in x4",
+                "result  struct pk  13 bytes, align 1  aggregate in registers: bytes 0-7 in x0, bytes 8-12 in x1",
+            ],
+        );
+        assert!(!out.contains("note:"), "{target}:\n{out}");
+    }
+    // Three floats when two float registers are left: their 12 bytes on
+    // the stack, 8 bytes aligned on Linux and Windows, at their own
+    // alignment on macOS, and no later float in a register.
+    for (target, places) in [
+        (
+            "aarch64",
+            ["12 bytes at stack+0", "12 bytes at stack+16", "floating point: stack+32", "24 bytes at stack+40"],
+        ),
+        (
+            "aarch64-windows",
+            ["12 bytes at stack+0", "12 bytes at stack+16", "floating point: stack+32", "24 bytes at stack+40"],
+        ),
+        (
+            "aarch64-macos",
+            ["12 bytes at stack+0", "12 bytes at stack+12", "floating point: stack+24", "24 bytes at stack+32"],
+        ),
+    ] {
+        let out = explained(target, LATE_FLOATS, &[]);
+        has(&out, &places);
+        has(
+            &out,
+            &[
+                "p7      struct f3  12 bytes, align 4  homogeneous float aggregate on the stack",
+                "p8      int",
+                "integer: x0",
+                "result  struct f3  12 bytes, align 4  homogeneous float aggregate in registers: bytes 0-3 in s0, \
+                 bytes 4-7 in s1, bytes 8-11 in s2",
+            ],
+        );
+        assert!(!out.contains("note:"), "{target}:\n{out}");
+    }
+    let out = explained("aarch64", FOUR_FLOATS, &[]);
+    has(&out, &["result  struct f4  16 bytes, align 4  homogeneous float aggregate in registers: bytes 0-3 in s0"]);
+    assert!(!out.contains("note:"), "{out}");
+}
+
+#[test]
 fn variable_arguments() {
     let va = ["--va", "double, struct dd, float"];
     let source = format!("{PAIR} {PRINTF}");
@@ -187,6 +248,36 @@ fn ryvex_c_and_clang_agree_on_linux() {
                 has(&out, &["the programs link"]);
             } else {
                 has(&out, &["caller ryvex -O2  callee clang      ok", "ryvex-c and clang agree (executed"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_arm64_packed_structures_and_late_floats() {
+    // Linux: run under qemu, each side by ryvex-c at -O0 and -O2 and by
+    // clang. macOS and Windows: the lowerings compared, the programs
+    // linked.
+    for target in ["aarch64", "aarch64-macos", "aarch64-windows"] {
+        for source in [PACKED, LATE_FLOATS, FOUR_FLOATS] {
+            let Some((out, code)) = check(target, source) else { continue };
+            assert_eq!(code, Some(0), "{target}:\n{out}");
+            has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+            assert!(!out.contains("note:") && !out.contains("DIFFER") && !out.contains("FAILED"), "{target}:\n{out}");
+            if target != "aarch64" {
+                has(&out, &["compared only: the lowerings agree and the programs link"]);
+            } else if out.contains("not executed") {
+                eprintln!("{target}: linked only: {out}");
+                has(&out, &["the programs link"]);
+            } else {
+                has(
+                    &out,
+                    &[
+                        "caller ryvex -O0  callee clang      ok",
+                        "caller clang      callee ryvex -O2  ok",
+                        "ryvex-c and clang agree (executed",
+                    ],
+                );
             }
         }
     }

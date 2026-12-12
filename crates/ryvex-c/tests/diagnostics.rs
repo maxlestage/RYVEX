@@ -78,10 +78,19 @@ fn errors_in_headers_name_the_header() {
 /// miscompiled.
 #[test]
 fn unsupported_calls_are_refused() {
+    // x86-64 passes a structure of 24 bytes on the stack, which the IR does
+    // not say.
+    let x64 = Options::new(Arch::X86_64, Level::O0);
+    let src = "struct big { long a, b, c; };\nlong use(struct big);\nlong f(struct big b) { return use(b); }\n";
+    let e = ryvex_c::compile_str("t.c", src, &x64).expect_err("an error").to_string();
+    assert!(e.contains("cannot call use of another module"), "{e}");
+    // AArch64 returns three floats in s0 to s2: results of the call.
     let opts = Options::new(Arch::Aarch64, Level::O0);
-    let src = "struct v3 { float x, y, z; };\nstruct v3 make(void);\nfloat f(void) { return make().x; }\n";
-    let e = ryvex_c::compile_str("t.c", src, &opts).expect_err("an error").to_string();
-    assert!(e.contains("cannot call make of another module"), "{e}");
+    let src = "struct v3 { float x, y, z; };\nstruct v3 make(void);\nfloat f(void) { return make().z; }\n";
+    let m = ryvex_c::compile_str("t.c", src, &opts).unwrap_or_else(|e| panic!("{e}"));
+    let f = m.function("f").unwrap();
+    let results = f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), ryvex_ir::Inst::Result(..)));
+    assert_eq!(results.count(), 2);
     // A structure larger than 16 bytes returns through x8: the call carries
     // the sret flag.
     let src = "struct big { long a, b, c; };\nstruct big make(void);\nlong f(void) { return make().a; }\n";

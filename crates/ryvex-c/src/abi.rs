@@ -4,14 +4,15 @@
 //! The IR passes scalars only: each backend puts integers and floats in the
 //! registers of the target's C convention, in order, then on the stack, 8
 //! bytes each, and returns up to two values (the call's own and one extra
-//! result) in the result registers. A C signature maps onto it as follows:
+//! result) in the result registers, four floats on AArch64. A C signature
+//! maps onto it as follows:
 //!
 //! - integers narrower than `int` travel as `i32`, extended as their type
 //!   says (what the SysV x86-64 convention expects of a caller);
 //! - a structure or union of at most 16 bytes travels in pieces of at most
 //!   8 bytes, each an `i64` or a float, as the target classifies it: SysV
 //!   eightbytes on x86-64, homogeneous float aggregates and the rest on
-//!   AArch64;
+//!   AArch64 (a homogeneous aggregate of 3 or 4 floats in as many);
 //! - a larger structure goes by address of a copy, as AArch64 wants, and is
 //!   returned through a hidden pointer given as the first argument, marked
 //!   `sret` in the IR: AArch64 passes it in x8, the others as the first
@@ -20,14 +21,25 @@
 //! Where the IR cannot say what the C convention wants, the mapping is still
 //! consistent between functions compiled by RYVEX, and [`Sig::c_abi`] says
 //! why it does not match the C convention: the compiler then refuses calls
-//! to functions of other modules with that signature. Those cases are: on
-//! x86-64, structures larger than 16 bytes or packed passed by value (they
-//! go on the stack in the C convention); on AArch64, packed structures of at
-//! most 16 bytes and structures of 3 or 4 floats returned by value; and a
-//! structure of two pieces that would find only one register left (the C
-//! convention then puts it whole on the stack). A call of a function with
-//! variable arguments is not refused for the first and the last: it is made
-//! as below.
+//! to functions of other modules with that signature. Those cases are on
+//! x86-64: structures larger than 16 bytes or packed passed by value (they
+//! go on the stack in the C convention), and a structure of two pieces that
+//! would find only one register left (the C convention then puts it whole
+//! on the stack). A call of a function with variable arguments is not
+//! refused for them: it is made as below.
+//!
+//! On AArch64 (Linux, and Windows but for functions with variable
+//! arguments) the mapping is the C convention: a packed structure of at
+//! most 16 bytes travels in integer registers as any other of its size, as
+//! an argument and as a result; a homogeneous aggregate of 3 or 4 floats is
+//! returned in v0 to v3; and a structure the registers left do not hold
+//! goes whole to the stack, values that the callee ignores filling those
+//! registers ([`Sig::pads`]) so that no later argument takes one. One of
+//! floats goes there as the doublewords of its bytes, `f64` values that
+//! only the stack has left to take: a `float` value would take 8 bytes
+//! there, where the structure has its members 4 bytes apart. On every
+//! AArch64 system, a union of floats of one type is a homogeneous aggregate
+//! of the floats of its largest member, as clang has it.
 //!
 //! Functions with variable arguments defined in C are given a signature that
 //! receives every argument register and the first [`VA_STACK_WORDS`] words of
@@ -42,8 +54,8 @@
 //! AArch64 in the save area of its kind of registers or on the stack, and
 //! through its address when it has more than 16 bytes and is not a
 //! homogeneous float aggregate. The structures the mapping does not pass as
-//! the C convention does are refused there ([`va_arg_refused`]): packed
-//! ones on AArch64, and those aligned to more than 8 bytes.
+//! the C convention does are refused there ([`va_arg_refused`]): those
+//! aligned to more than 8 bytes.
 //!
 //! # Windows on x86-64
 //!
@@ -68,14 +80,8 @@
 //!
 //! # Windows on ARM64
 //!
-//! AAPCS64 as on Linux, the address of a result in memory in x8, with what
-//! the mapping leaves out there: a homogeneous aggregate of 3 or 4 floats
-//! is returned in v0 to v3, a packed structure travels in integer
-//! registers, a union of floats of one type is homogeneous as clang has
-//! it, and a structure the registers left do not hold goes whole to the
-//! stack, values that the callee ignores filling those registers (`pads`);
-//! one of floats goes there as the doublewords of its bytes. All but the
-//! functions with variable arguments. Those receive every argument, the
+//! AAPCS64 as on Linux, the address of a result in memory in x8. All but
+//! the functions with variable arguments. Those receive every argument, the
 //! named ones too, in x0 to x7 then in 8-byte words of the stack, and no
 //! float register: the mapping gives such a signature integers only, a
 //! float as the bits it is (a `float` in the low half of its value), a
@@ -554,6 +560,20 @@ fn is_hfa(ls: &[(Type, u64)]) -> bool {
         && ls.iter().all(|(t, _)| mem_type(t) == mem_type(&ls[0].0))
 }
 
+/// AArch64: the members of a homogeneous floating-point aggregate, 1 to 4
+/// of one float type, with their offsets. `ls` are the leaves of the
+/// aggregate, `packed` whether a member is out of its alignment (which
+/// makes none). With a union, the members of each are counted once, as
+/// clang does: a union of floats of one type is as many floats as its
+/// largest member has.
+fn hfa_a64(t: &Type, types: &Types, ls: &[(Type, u64)], packed: bool) -> Option<Vec<(T, u32)>> {
+    if has_union(t, types) {
+        let (base, n) = homogeneous(t, types).filter(|h| h.1 <= 4)?;
+        return Some((0..n as u32).map(|i| (base, i * base.bytes())).collect());
+    }
+    (!packed && is_hfa(ls)).then(|| ls.iter().map(|(t, o)| (mem_type(t), *o as u32)).collect())
+}
+
 /// Whether a structure read with `va_arg` is found through the address its
 /// word holds, on the targets whose `va_list` is a pointer.
 pub fn va_arg_indirect(t: &Type, conv: Conv, types: &Types) -> bool {
@@ -561,12 +581,10 @@ pub fn va_arg_indirect(t: &Type, conv: Conv, types: &Types) -> bool {
 }
 
 /// Why `va_arg` does not read a structure of this type, if it does not:
-/// the structures the mapping passes by address where the C convention has
-/// them by value, which a function cannot read both ways.
+/// those aligned to more than 8 bytes on x86-64 and AArch64, which the
+/// convention places otherwise than the mapping.
 pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static str> {
-    let by_address = va_arg_indirect(t, conv, types);
     match conv {
-        Conv::Aapcs64 if by_address && types.size(t) <= 16 => Some("a packed structure on AArch64"),
         Conv::SysV | Conv::Aapcs64 if types.align(t) > 8 => Some("a structure aligned to more than 8 bytes"),
         _ => None,
     }
@@ -735,13 +753,13 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             if matches!(size, 1 | 2 | 4 | 8) { (int_pieces(), None) } else { (Class::Indirect, None) }
         }
         Conv::Apple64 => {
-            if !packed && is_hfa(&ls) {
+            if let Some(members) = hfa_a64(t, types, &ls, packed) {
                 // On the stack of variable arguments each value takes 8
                 // bytes: floats of 4 bytes travel packed in integers.
-                if pass == Pass::Variable && ls[0].0 == Type::Float {
+                if pass == Pass::Variable && members[0].0 == T::F32 {
                     return (int_pieces(), None);
                 }
-                return (Class::Pieces(ls.iter().map(|(t, o)| (mem_type(t), *o as u32)).collect()), None);
+                return (Class::Pieces(members), None);
             }
             if size > 16 { (Class::Indirect, None) } else { (int_pieces(), None) }
         }
@@ -772,30 +790,15 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             }
         }
         Conv::Aapcs64 | Conv::WinArm64 => {
-            // A homogeneous floating-point aggregate: 1 to 4 members of one
-            // float type.
-            // With a union, the members of each are counted once, as
-            // clang does for Windows.
-            if conv == Conv::WinArm64 && has_union(t, types) {
-                if let Some((base, n)) = homogeneous(t, types).filter(|h| h.1 <= 4) {
-                    return (Class::Pieces((0..n as u32).map(|i| (base, i * base.bytes())).collect()), None);
-                }
-            } else if !packed && is_hfa(&ls) {
-                return (Class::Pieces(ls.iter().map(|(t, o)| (mem_type(t), *o as u32)).collect()), None);
+            if let Some(members) = hfa_a64(t, types, &ls, packed) {
+                return (Class::Pieces(members), None);
             }
             // Larger structures are returned through x8 (`sret`).
             if size > 16 {
                 return (Class::Indirect, None);
             }
-            // Windows: in integer registers as any other, what a member out
-            // of its alignment makes no homogeneous aggregate of.
-            if packed && conv == Conv::Aapcs64 {
-                return if ret {
-                    (Class::Indirect, Some("a packed structure returned by value on AArch64".into()))
-                } else {
-                    (Class::Indirect, None)
-                };
-            }
+            // The others in integer registers, packed ones too: a member out
+            // of its alignment makes no homogeneous aggregate.
             (int_pieces(), None)
         }
     }
@@ -887,7 +890,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         why = rwhy;
     }
     let mut ir_params = vec![];
-    let (mut ret_class, sret) = match rc {
+    let (ret_class, sret) = match rc {
         Class::Indirect => {
             ir_params.push(T::Ptr);
             (Class::Indirect, true)
@@ -897,22 +900,11 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     let (ir_ret, extra_rets) = match &ret_class {
         Class::Ignore => (None, vec![]),
         Class::Scalar(t) => (Some(*t), vec![]),
-        Class::Pieces(p) => {
-            if p.len() > 2 && conv == Conv::Aapcs64 {
-                // An AArch64 HFA of 3 or 4 members: v0 to v3 are not all
-                // results of the IR; returned through memory instead.
-                // Windows has them in v0 to v3, as macOS does.
-                why = Some("a structure of 3 or 4 floats returned by value on AArch64".into());
-                ret_class = Class::Indirect;
-                ir_params.insert(0, T::Ptr);
-                (Some(T::Ptr), vec![])
-            } else {
-                (Some(p[0].0), p[1..].iter().map(|x| x.0).collect())
-            }
-        }
+        // A homogeneous aggregate of 3 or 4 floats on AArch64 is returned
+        // in v0 to v3: the IR has that many results there.
+        Class::Pieces(p) => (Some(p[0].0), p[1..].iter().map(|x| x.0).collect()),
         Class::Indirect | Class::Narrow(_) | Class::Right(_) => (Some(T::Ptr), vec![]),
     };
-    let sret = sret || ret_class == Class::Indirect;
     let (gprs, fprs) = arg_regs(conv);
     // The hidden pointer takes the first integer register, but x8 on AArch64.
     let (mut ni, mut nf) = (usize::from(sret && !conv.sret_apart()), 0usize);
@@ -924,7 +916,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
             why = w;
         }
         let mut pad = vec![];
-        if conv == Conv::WinArm64 {
+        if matches!(conv, Conv::Aapcs64 | Conv::WinArm64) {
             c = whole_on_the_stack_a64(c, (&mut ni, &mut nf), &mut pad, types.size(p));
             ir_params.extend(&pad);
         }
@@ -1795,8 +1787,68 @@ mod tests {
         assert!(sig.sret);
         assert_eq!(sig.ir_params.len(), 9);
         assert!(sig.c_abi.is_none(), "{:?}", sig.c_abi);
+        // Three floats are returned in s0 to s2.
         let sig = signature(&[], &hfa, Conv::Aapcs64, &t, None, false);
-        assert!(sig.c_abi.is_some());
+        assert_eq!((sig.sret, sig.ir_ret, &sig.extra_rets[..]), (false, Some(T::F32), &[T::F32, T::F32][..]));
+        assert!(sig.c_abi.is_none());
+    }
+
+    #[test]
+    fn aarch64_linux_is_the_c_convention() {
+        let conv = Conv::Aapcs64;
+        let mut t = Types::default();
+        let hfa3 = rec(&mut t, vec![Type::Float; 3]);
+        let d3 = rec(&mut t, vec![DOUBLE; 3]);
+        let pair = rec(&mut t, vec![LONG, LONG]);
+        // A packed structure of 13 bytes: two integer registers, as an
+        // argument, a variable one and a result.
+        let id = t.records.len() as u32;
+        t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        let members = vec![
+            Member::new(Some("c".into()), Type::char_type(true)),
+            Member::new(Some("i".into()), INT),
+            Member::new(Some("l".into()), LONG),
+        ];
+        t.layout(id, members, Packing { packed: true, ..Packing::default() });
+        let packed = Type::Record(id);
+        assert_eq!(t.size(&packed), 13);
+        for pass in [Pass::Named, Pass::Variable, Pass::Result] {
+            assert_eq!(classify(&packed, conv, &t, pass), (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None));
+        }
+        let sig = signature(&[packed.clone(), INT], &packed, conv, &t, None, false);
+        assert_eq!(
+            (sig.sret, &sig.ir_params[..], &sig.extra_rets[..]),
+            (false, &[T::I64, T::I64, T::I32][..], &[T::I64][..])
+        );
+        assert!(sig.c_abi.is_none() && va_arg_refused(&packed, conv, &t).is_none());
+        // Three floats when two float registers are left: whole on the
+        // stack, as the doublewords of their bytes, the two registers
+        // filled; three doubles there are three doublewords too.
+        let mut params = vec![DOUBLE; 6];
+        params.extend([hfa3.clone(), INT, d3.clone(), Type::Float]);
+        let sig = signature(&params, &hfa3, conv, &t, None, false);
+        assert_eq!(sig.pads[6], [T::F64, T::F64]);
+        assert_eq!(sig.params[6], Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]));
+        assert!(sig.pads[8].is_empty());
+        assert_eq!(sig.params[8], Class::Pieces(vec![(T::F64, 0), (T::F64, 8), (T::F64, 16)]));
+        assert_eq!(sig.ir_params.len(), 6 + 2 + 2 + 1 + 3 + 1);
+        assert!(sig.c_abi.is_none());
+        // Two integers when one register is left: whole on the stack too,
+        // no longer split.
+        let mut params = vec![LONG; 7];
+        params.extend([pair.clone(), LONG]);
+        let sig = signature(&params, &INT, conv, &t, None, false);
+        assert_eq!((sig.pads[7].clone(), sig.c_abi), (vec![T::I64], None));
+        // A union of floats of one type: the floats of its largest member.
+        let d2 = rec(&mut t, vec![DOUBLE, DOUBLE]);
+        let id = t.records.len() as u32;
+        t.records.push(Record { tag: None, union: true, fields: vec![], size: 0, align: 1, complete: false });
+        let members = vec![Member::new(Some("a".into()), DOUBLE), Member::new(Some("b".into()), d2)];
+        t.layout(id, members, Packing::default());
+        let union = Type::Record(id);
+        for conv in [Conv::Aapcs64, Conv::Apple64, Conv::WinArm64] {
+            assert_eq!(classify(&union, conv, &t, Pass::Named).0, Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]));
+        }
     }
 
     #[test]

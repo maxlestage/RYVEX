@@ -293,9 +293,6 @@ struct Banks {
     /// Every value goes to the integer registers then the stack, one after
     /// the other (a function with variable arguments of Windows on ARM64).
     all_integers: bool,
-    /// Where the mapping of ryvex-c places an argument otherwise than the
-    /// C convention without saying so in [`abi::Sig::c_abi`].
-    notes: Vec<String>,
 }
 
 impl Banks {
@@ -310,7 +307,7 @@ impl Banks {
             _ => (Bank::new(8, gpr_x), Bank::new(8, fpr_v), gpr_x, fpr_v, Some("x8"), 0),
         };
         let stack = Stack { base, at: 0 };
-        Banks { conv, gpr, fpr, ret_gpr, ret_fpr, sret_apart, stack, all_integers, notes: vec![] }
+        Banks { conv, gpr, fpr, ret_gpr, ret_fpr, sret_apart, stack, all_integers }
     }
 
     /// RISC-V and LoongArch place the pieces of an aggregate one by one (the
@@ -358,17 +355,6 @@ impl Banks {
         let size = types.size(t);
         if self.conv == Conv::Apple64 && variable {
             return self.on_the_stack_8(c, size);
-        }
-        if self.conv == Conv::Aapcs64 && *c == Class::Indirect && t.is_record() && size <= 16 {
-            // A packed structure: AAPCS64 has it in integer registers as any
-            // other of its size.
-            self.notes.push(format!(
-                "RYVEX passes {} (packed) by the address of a copy, where the C convention has it in \
-                 integer registers: calls between ryvex-c and other compilers do not agree on it",
-                types.name(t)
-            ));
-            let pieces: Vec<(T, u32)> = (0..size.div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect();
-            return self.aggregate(&pieces, t, types, variable);
         }
         match c {
             Class::Ignore => Out::none("nothing: an empty aggregate"),
@@ -431,15 +417,13 @@ impl Banks {
                 self.fpr.used = self.fpr.count;
             }
         }
-        if self.conv == Conv::Aapcs64 && pieces.iter().any(|p| p.0 == T::F32) {
-            self.notes.push(format!(
-                "RYVEX passes the floats of {} as values of their own on the stack, 8 bytes each, where the C \
-                 convention has the bytes of the aggregate: calls between ryvex-c and other compilers do not \
-                 agree on it",
-                types.name(t)
-            ));
-        }
-        let place = self.stack.take(size.next_multiple_of(8), types.align(t).max(8));
+        // Apple gives a homogeneous aggregate on the stack its own size and
+        // alignment; the others round it to 8 bytes.
+        let place = if self.conv == Conv::Apple64 && floats == pieces.len() {
+            self.stack.take(size, types.align(t))
+        } else {
+            self.stack.take(size.next_multiple_of(8), types.align(t).max(8))
+        };
         Out::on_stack(format!("{what} on the stack: too few registers left for all of it"), place, size)
     }
 
@@ -565,7 +549,6 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
     };
     let mut outs: Vec<Out> = vec![];
     let result;
-    let mut hidden = vec![];
     match conv {
         Conv::Win64 => {
             let regs = ["rcx", "rdx", "r8", "r9"];
@@ -729,9 +712,18 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
             let (out, _) = banks.result(&sig.ret, types);
             result = out;
             for (i, c) in mapped.params.iter().enumerate() {
+                // AAPCS64 has the class of the argument itself: the mapping
+                // gives the floats of a homogeneous aggregate that goes to
+                // the stack as the doublewords of its bytes.
+                let own;
+                let c = if matches!(conv, Conv::Aapcs64 | Conv::WinArm64) && !all_integers {
+                    own = abi::classify(&all[i], conv, types, Pass::Named).0;
+                    &own
+                } else {
+                    c
+                };
                 outs.push(banks.param(c, &all[i], types, i >= sig.params.len()));
             }
-            hidden = banks.notes;
         }
     }
     let item = |label: String, t: &Type, out: Out| Item {
@@ -745,7 +737,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
     };
     let mut items: Vec<Item> = outs.into_iter().enumerate().map(|(i, out)| item(label(i), &all[i], out)).collect();
     items.push(item("result".into(), &sig.ret, result));
-    let mut notes = hidden;
+    let mut notes = vec![];
     if let Some(why) = &mapped.c_abi {
         notes.push(format!(
             "RYVEX does not pass this signature as the C convention does ({why}): ryvex-c refuses to call a \
