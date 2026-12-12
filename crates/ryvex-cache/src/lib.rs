@@ -477,6 +477,15 @@ fn modified_secs_ago(path: &Path) -> Option<u64> {
     SystemTime::now().duration_since(modified).ok().map(|d| d.as_secs())
 }
 
+/// Whether the session led by `leader` (its process and start time, as
+/// [`session_leader`] gave them) is still open. A session this process
+/// belongs to is open even when its leader has exited (a detached job, a
+/// runner that started the command and returned): the leader alone would
+/// say it ended while one of its processes still uses the cache.
+pub fn session_lives(leader: (u32, Option<u64>)) -> bool {
+    session_leader().is_some_and(|(sid, _)| sid == leader.0) || process_alive(leader.0, leader.1)
+}
+
 /// Whether the process `pid`, started at `start`, still runs.
 pub fn process_alive(pid: u32, start: Option<u64>) -> bool {
     #[cfg(target_os = "linux")]

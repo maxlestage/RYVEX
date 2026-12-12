@@ -100,7 +100,7 @@ impl Meta {
 
     /// Whether the session the entry belongs to has ended.
     pub fn session_ended(&self) -> bool {
-        self.owner.is_some_and(|(pid, start)| !crate::process_alive(pid, start))
+        self.owner.is_some_and(|owner| !crate::session_lives(owner))
     }
 }
 
@@ -309,7 +309,7 @@ impl Store {
         let mut ended: std::collections::HashMap<(u32, Option<u64>), bool> = std::collections::HashMap::new();
         for entry in self.entries() {
             let session_ended =
-                entry.meta.owner.is_some_and(|o| *ended.entry(o).or_insert_with(|| !crate::process_alive(o.0, o.1)));
+                entry.meta.owner.is_some_and(|o| *ended.entry(o).or_insert_with(|| !crate::session_lives(o)));
             if entry.meta.is_dead(now) || session_ended || policy.retention == Retention::Off {
                 let size = dir_size(&entry.path);
                 if remove_all(&entry.path).is_ok() {
@@ -484,6 +484,10 @@ mod tests {
         assert_eq!(meta.owner, crate::session_leader());
         assert!(meta.owner.is_some(), "this process has a session");
         assert!(store.get_bytes(&k, &session, crate::now()).is_some(), "the session of this test lives");
+        // Its leader may have exited (a detached job): while this process
+        // belongs to the session, the session lives.
+        let (sid, _) = meta.owner.unwrap();
+        assert!(crate::session_lives((sid, Some(u64::MAX))), "a session this process belongs to");
         // The same entry, owned by a session whose leader is gone.
         let entry = &store.entries()[0];
         let dead = Meta { owner: Some((999_999_999, None)), ..entry.meta.clone() };
