@@ -85,9 +85,58 @@ fn constant_add(f: &Function, v: Value) -> Option<(Value, i64)> {
     }
 }
 
+/// The instructions that use each slot, in the order of the blocks and of
+/// the instructions in them (an instruction once, however many times it
+/// names the slot), and whether a terminator uses it. Gathered in one walk
+/// of the function, so that each slot is then checked and rewritten through
+/// its own uses only: a function with many slots is not walked once per slot.
+struct Uses {
+    /// The index of each slot in `users`, by value.
+    slot: Vec<Option<u32>>,
+    users: Vec<Vec<Value>>,
+    in_term: Vec<bool>,
+}
+
+impl Uses {
+    fn new(f: &Function, slots: &[Value]) -> Uses {
+        let mut slot = vec![None; f.insts.len()];
+        for (k, &s) in slots.iter().enumerate() {
+            slot[s.index()] = Some(k as u32);
+        }
+        let mut users: Vec<Vec<Value>> = vec![vec![]; slots.len()];
+        let mut in_term = vec![false; slots.len()];
+        for b in &f.blocks {
+            for &v in &b.insts {
+                f.inst(v).for_each_arg(|a| {
+                    if let Some(k) = slot[a.index()] {
+                        let list = &mut users[k as usize];
+                        if list.last() != Some(&v) {
+                            list.push(v);
+                        }
+                    }
+                });
+            }
+            if let Some(k) = b.term.arg().and_then(|a| slot[a.index()]) {
+                in_term[k as usize] = true;
+            }
+        }
+        Uses { slot, users, in_term }
+    }
+
+    /// The instructions that use `slot`, and whether a terminator does.
+    fn of(&self, slot: Value) -> (&[Value], bool) {
+        let k = self.slot[slot.index()].expect("a slot") as usize;
+        (&self.users[k], self.in_term[k])
+    }
+}
+
 /// How a slot is accessed: the distinct (offset, type) pairs, or `None` when
-/// it cannot be split.
-fn fields(f: &Function, slot: Value, size: u32) -> Option<Vec<(i32, Type)>> {
+/// it cannot be split. `users` are the instructions that use the slot, in
+/// the order of the function; `in_term`, whether a terminator uses it.
+fn fields(f: &Function, slot: Value, size: u32, users: &[Value], in_term: bool) -> Option<Vec<(i32, Type)>> {
+    if in_term {
+        return None;
+    }
     let mut fields: Vec<(i32, Type)> = vec![];
     let mut use_of = |off: i32, ty: Type| -> bool {
         let end = off as i64 + ty.bytes() as i64;
@@ -105,25 +154,20 @@ fn fields(f: &Function, slot: Value, size: u32) -> Option<Vec<(i32, Type)>> {
         fields.push((off, ty));
         true
     };
-    for b in &f.blocks {
-        for &v in &b.insts {
-            let fine = match f.inst(v) {
-                Inst::Load(a, off) if *a == slot => match f.ty(v) {
-                    Some(t) => use_of(*off, t),
-                    None => false,
-                },
-                Inst::Store(x, a, off) if *a == slot && *x != slot => use_of(*off, f.value_type(*x)),
-                inst => {
-                    let mut used = false;
-                    inst.for_each_arg(|a| used |= a == slot);
-                    !used
-                }
-            };
-            if !fine {
-                return None;
+    for &v in users {
+        let fine = match f.inst(v) {
+            Inst::Load(a, off) if *a == slot => match f.ty(v) {
+                Some(t) => use_of(*off, t),
+                None => false,
+            },
+            Inst::Store(x, a, off) if *a == slot && *x != slot => use_of(*off, f.value_type(*x)),
+            inst => {
+                let mut used = false;
+                inst.for_each_arg(|a| used |= a == slot);
+                !used
             }
-        }
-        if b.term.arg() == Some(slot) {
+        };
+        if !fine {
             return None;
         }
     }
@@ -143,10 +187,17 @@ pub fn run(f: &mut Function) -> bool {
             _ => None,
         })
         .collect();
+    if slots.is_empty() {
+        return changed;
+    }
+    // Splitting a slot only rewrites its own loads and stores: the uses of
+    // the others stay where they are.
+    let uses = Uses::new(f, &slots.iter().map(|s| s.2).collect::<Vec<_>>());
     // Splits, from the last slot of each block to the first, so that the
     // positions of the ones still to split stay valid.
     for &(bi, i, slot, size, align) in slots.iter().rev() {
-        let Some(mut fields) = fields(f, slot, size) else { continue };
+        let (users, in_term) = uses.of(slot);
+        let Some(mut fields) = fields(f, slot, size, users, in_term) else { continue };
         // Already one field filling the slot at offset 0: `mem2reg` takes it.
         if fields.is_empty() || (fields.len() == 1 && fields[0].0 == 0 && fields[0].1.bytes() == size) {
             continue;
@@ -163,17 +214,14 @@ pub fn run(f: &mut Function) -> bool {
             })
             .collect();
         let at = |o: i32, t: Type| new[fields.iter().position(|&x| x == (o, t)).expect("a field")];
-        for b in 0..f.blocks.len() {
-            for k in 0..f.blocks[b].insts.len() {
-                let v = f.blocks[b].insts[k];
-                let replaced = match f.inst(v) {
-                    Inst::Load(a, off) if *a == slot => Some(Inst::Load(at(*off, f.value_type(v)), 0)),
-                    Inst::Store(x, a, off) if *a == slot => Some(Inst::Store(*x, at(*off, f.value_type(*x)), 0)),
-                    _ => None,
-                };
-                if let Some(inst) = replaced {
-                    f.insts[v.index()].inst = inst;
-                }
+        for &v in users {
+            let replaced = match f.inst(v) {
+                Inst::Load(a, off) if *a == slot => Some(Inst::Load(at(*off, f.value_type(v)), 0)),
+                Inst::Store(x, a, off) if *a == slot => Some(Inst::Store(*x, at(*off, f.value_type(*x)), 0)),
+                _ => None,
+            };
+            if let Some(inst) = replaced {
+                f.insts[v.index()].inst = inst;
             }
         }
         // The new slots take the place of the old one, which is now unused.

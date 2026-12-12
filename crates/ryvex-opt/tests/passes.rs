@@ -1678,6 +1678,69 @@ b0:
     assert!(text_of(&m, "main").contains("store v4, v1+24"), "{f}");
 }
 
+/// A function of `n` pairs in 16-byte slots, each written and read field
+/// by field, and of `n` calls of two results: the sum of the second fields
+/// and of the second results.
+fn many_pairs(n: usize) -> Module {
+    let mut two = Function::new("two", vec![Type::I64], Some(Type::I64));
+    two.extra_rets = vec![Type::I64];
+    let mut b = Builder::new(&mut two);
+    let x = b.params()[0];
+    b.push(Inst::RetExtra(1, x), None);
+    b.ret(Some(x));
+    let mut main = Function::new("main", vec![], Some(Type::I64));
+    let mut b = Builder::new(&mut main);
+    let mut sum = b.iconst(Type::I64, 0);
+    for k in 0..n as i64 {
+        let s = b.slot(16, 8);
+        let (x, y) = (b.iconst(Type::I64, k), b.iconst(Type::I64, k & 7));
+        b.store(x, s, 0);
+        b.store(y, s, 8);
+        let l = b.load(Type::I64, s, 8);
+        let c = b.call("two", vec![l], Some(Type::I64));
+        let r = b.push(Inst::Result(c, 1), Some(Type::I64));
+        let t = b.bin(BinOp::Add, l, r);
+        sum = b.bin(BinOp::Add, sum, t);
+    }
+    b.ret(Some(sum));
+    Module { functions: vec![two, main], ..Default::default() }
+}
+
+#[test]
+fn sroa_gvn_and_the_verifier_take_time_linear_in_many_slots() {
+    // Splitting walked the whole function once per slot, value numbering
+    // walked all the memory known in the block at each store, and the
+    // checker found the positions of all the instructions again for each
+    // result of a call: with 40000 of each, from some twenty seconds to two
+    // minutes per step in a debug build. Each is a walk or two now, well
+    // under a second; the bound is far above that, and below those.
+    const N: usize = 40_000;
+    let mut m = many_pairs(N);
+    verify::module(&m).unwrap_or_else(|e| panic!("the test is broken: {e}"));
+    let f = m.functions.iter_mut().find(|f| f.name == "main").unwrap();
+    let mut step = |what: &str, work: &mut dyn FnMut(&mut Function)| {
+        let start = std::time::Instant::now();
+        work(f);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?} for {what} with {N} slots");
+    };
+    step("sroa", &mut |f| assert!(sroa::run(f)));
+    step("the checker", &mut |f| verify::function(f).unwrap_or_else(|e| panic!("broken after sroa: {e}")));
+    step("gvn", &mut |f| assert!(gvn::run(f)));
+    step("the checker", &mut |f| verify::function(f).unwrap_or_else(|e| panic!("broken after gvn: {e}")));
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Slot { size: 8, .. })), 2 * N);
+    assert_eq!(count(f, |i| matches!(i, Inst::Load(..))), 0);
+    // And the same, small enough to run.
+    let small = many_pairs(3);
+    let mut after = small.clone();
+    for f in &mut after.functions {
+        sroa::run(f);
+        gvn::run(f);
+    }
+    check_same(&small, &after);
+}
+
 #[test]
 fn simplify_cfg_folds_branches_decided_by_a_dominating_branch() {
     // A loop whose body checks again the condition of the loop (a bounds check).

@@ -185,7 +185,7 @@ impl Checker<'_> {
                 if let Some(x) = bad {
                     return self.err(format!("{v} uses {x} where it is not defined on every path"));
                 }
-                self.types(v)?;
+                self.types(&pos, v)?;
             }
             if let Some(x) = data.term.arg()
                 && !self.available_before(&pos, &dom, x, b, data.insts.len())
@@ -325,7 +325,9 @@ impl Checker<'_> {
         }
     }
 
-    fn types(&self, v: Value) -> Result<()> {
+    /// `pos` is where each value stands ([`positions`]), computed once for
+    /// the whole function.
+    fn types(&self, pos: &[Option<(Block, usize)>], v: Value) -> Result<()> {
         let f = self.f;
         let ty = f.ty(v);
         let want = |cond: bool, what: &str| if cond { Ok(()) } else { self.err(format!("{v}: {what}")) };
@@ -428,18 +430,14 @@ impl Checker<'_> {
                 )
             }
             Inst::Copy(a) => want(Some(self.ty(*a)?) == ty, "copy of another type"),
-            Inst::Result(c, 1) if matches!(f.inst(*c), Inst::LandingPad { .. }) => {
-                let pos = positions(f);
-                want(
-                    ty == Some(Type::I32) && pos[c.index()].is_some_and(|(b, i)| pos[v.index()] == Some((b, i + 1))),
-                    "the selector of a landing pad is an i32, read right after it",
-                )
-            }
+            Inst::Result(c, 1) if matches!(f.inst(*c), Inst::LandingPad { .. }) => want(
+                ty == Some(Type::I32) && pos[c.index()].is_some_and(|(b, i)| pos[v.index()] == Some((b, i + 1))),
+                "the selector of a landing pad is an i32, read right after it",
+            ),
             Inst::Result(c, n) => {
                 self.ty(v)?;
                 want(*n >= 1 && f.inst(*c).is_call(), "result of what is not a call")?;
                 // Right after the call, or after other results of it.
-                let pos = positions(f);
                 let (Some((bc, ic)), Some((bv, iv))) = (pos[c.index()], pos[v.index()]) else {
                     return self.err(format!("{v}: result of a call in no block"));
                 };

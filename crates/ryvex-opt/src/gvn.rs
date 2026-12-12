@@ -22,7 +22,7 @@
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, Function, ICond, Inst, Type, UnOp, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A computation, as compared by value numbering.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -97,20 +97,107 @@ fn local_slots(f: &Function) -> Vec<bool> {
     local
 }
 
+/// The widest access of memory, in bytes: an access at most this far below
+/// another may still reach it.
+const WIDEST: i64 = 8;
+
+/// The memory known in a block: for each address, by offset, the types read
+/// or written there and the value they hold. A store forgets the accesses it
+/// may overlap: those of its address whose bytes it touches, and, when it is
+/// not to a local slot, those of every other address that is not a local
+/// slot either (but for two slots, which never overlap). A call forgets all
+/// but the local slots. The addresses that a store or a call may reach are
+/// kept apart, so that neither walks what it cannot touch: a block with many
+/// local slots is not walked at each access.
+#[derive(Default)]
+struct Memory {
+    known: HashMap<Value, BTreeMap<i32, Vec<(Type, Value)>>>,
+    /// The addresses known that are slots, but not local ones.
+    reached_slots: HashSet<Value>,
+    /// The addresses known that are not slots.
+    reached_others: HashSet<Value>,
+}
+
+impl Memory {
+    /// What an access of `ty` at `a + o` reads, when it is known.
+    fn get(&self, a: Value, o: i32, ty: Type) -> Option<Value> {
+        let at = self.known.get(&a)?.get(&o)?;
+        at.iter().find(|&&(t, _)| t == ty).map(|&(_, x)| x)
+    }
+
+    /// The accesses known at `a` from offsets `lo` to `hi` (included), as
+    /// (offset, type, value).
+    fn around(&self, a: Value, lo: i64, hi: i64) -> impl Iterator<Item = (i32, Type, Value)> + '_ {
+        let clamp = |x: i64| x.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        self.known
+            .get(&a)
+            .into_iter()
+            .flat_map(move |m| m.range(clamp(lo)..=clamp(hi)))
+            .flat_map(|(&o, at)| at.iter().map(move |&(t, x)| (o, t, x)))
+    }
+
+    /// Records that `a + o` holds `x`, of `ty`, which is not known there yet.
+    fn insert(&mut self, f: &Function, local: &[bool], (a, o, ty): Access, x: Value) {
+        self.known.entry(a).or_default().entry(o).or_default().push((ty, x));
+        if !is_local(local, a) {
+            if is_slot(f, a) {
+                self.reached_slots.insert(a);
+            } else {
+                self.reached_others.insert(a);
+            }
+        }
+    }
+
+    /// Forgets what a store of `ty` at `a + o` may overwrite.
+    fn store(&mut self, f: &Function, local: &[bool], (a, o, ty): Access) {
+        let end = o as i64 + ty.bytes() as i64;
+        if let Some(m) = self.known.get_mut(&a) {
+            let lo = (o as i64 - WIDEST + 1).max(i32::MIN as i64) as i32;
+            let hi = (end - 1).min(i32::MAX as i64) as i32;
+            let offsets: Vec<i32> = m.range(lo..=hi).map(|(&xo, _)| xo).collect();
+            for xo in offsets {
+                let at = m.get_mut(&xo).expect("an offset known");
+                at.retain(|&(xt, _)| !((o as i64) < xo as i64 + xt.bytes() as i64 && (xo as i64) < end));
+                if at.is_empty() {
+                    m.remove(&xo);
+                }
+            }
+        }
+        if is_local(local, a) {
+            return;
+        }
+        let slot = is_slot(f, a);
+        for b in std::mem::take(&mut self.reached_others) {
+            if b == a {
+                self.reached_others.insert(b);
+            } else {
+                self.known.remove(&b);
+            }
+        }
+        if !slot {
+            for b in std::mem::take(&mut self.reached_slots) {
+                self.known.remove(&b);
+            }
+        }
+    }
+
+    /// Forgets all but what is known of the local slots, as after a call.
+    fn call(&mut self) {
+        for b in self.reached_others.drain().chain(self.reached_slots.drain()) {
+            self.known.remove(&b);
+        }
+    }
+}
+
 /// An access of memory known in a block: its address, offset and type.
 type Access = (Value, i32, Type);
 
-/// Whether two accesses may touch the same bytes.
-fn may_overlap(f: &Function, local: &[bool], x: Access, y: Access) -> bool {
-    let (a, ao, at) = x;
-    let (b, bo, bt) = y;
-    if a == b {
-        let (ae, be) = (ao as i64 + at.bytes() as i64, bo as i64 + bt.bytes() as i64);
-        return (ao as i64) < be && (bo as i64) < ae;
-    }
-    let is_slot = |v: Value| matches!(f.inst(v), Inst::Slot { .. });
-    let is_local = |v: Value| local.get(v.index()).copied().unwrap_or(false);
-    !(is_local(a) || is_local(b) || is_slot(a) && is_slot(b))
+fn is_slot(f: &Function, v: Value) -> bool {
+    matches!(f.inst(v), Inst::Slot { .. })
+}
+
+fn is_local(local: &[bool], v: Value) -> bool {
+    local.get(v.index()).copied().unwrap_or(false)
 }
 
 /// The part of `x` (an integer of `xt`) that a load of `ty` at `delta` bytes
@@ -182,6 +269,7 @@ pub fn run_ilp32_big(f: &mut Function) -> bool {
 /// [`run`], for a target of the byte order (or the [`DataLayout`]) given.
 pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
     let layout = layout.into();
+    debug_assert!(Type::ALL.iter().all(|t| t.bytes() as i64 <= WIDEST));
     let local = local_slots(f);
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
@@ -207,7 +295,7 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
         };
         stack.push(Step::Leave(added.len()));
         // Memory known in this block: (address, offset, type) -> value.
-        let mut memory: HashMap<Access, Value> = HashMap::new();
+        let mut memory = Memory::default();
         let mut i = 0;
         while i < f.block(b).insts.len() {
             let v = f.block(b).insts[i];
@@ -221,43 +309,41 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                 }
                 Inst::Load(a, o) => {
                     let ty = f.value_type(v);
-                    if let Some(&x) = memory.get(&(a, o, ty)) {
+                    if let Some(x) = memory.get(a, o, ty) {
                         repl.set(v, x);
                         dead[v.index()] = true;
                         continue;
                     }
                     // A part of a wider value known at the same address.
                     let wider = memory
-                        .iter()
-                        .filter(|((xa, xo, xt), _)| {
-                            *xa == a
-                                && *xo <= o
+                        .around(a, o as i64 - WIDEST + 1, o as i64)
+                        .filter(|&(xo, xt, _)| {
+                            xo <= o
                                 && xt.bytes() > ty.bytes()
-                                && o as i64 + ty.bytes() as i64 <= *xo as i64 + xt.bytes() as i64
+                                && o as i64 + ty.bytes() as i64 <= xo as i64 + xt.bytes() as i64
                         })
-                        .map(|(&(_, xo, xt), &x)| (xo, xt, x))
                         .min_by_key(|&(xo, xt, x)| (xt.bytes(), xo, x));
-                    if let Some((xo, xt, x)) = wider
-                        && let Some(part) = part_of(f, b, i - 1, x, xt, o - xo, ty, layout)
-                    {
-                        // The new instructions are before the load.
-                        let pos = f.block(b).insts.iter().position(|&y| y == v).expect("the load is placed");
-                        i = pos + 1;
-                        repl.set(v, part);
-                        dead[v.index()] = true;
-                        continue;
+                    if let Some((xo, xt, x)) = wider {
+                        let before = f.block(b).insts.len();
+                        if let Some(part) = part_of(f, b, i - 1, x, xt, o - xo, ty, layout) {
+                            // The new instructions are before the load.
+                            i += f.block(b).insts.len() - before;
+                            repl.set(v, part);
+                            dead[v.index()] = true;
+                            continue;
+                        }
                     }
-                    memory.insert((a, o, ty), v);
+                    memory.insert(f, &local, (a, o, ty), v);
                     continue;
                 }
                 Inst::Store(x, a, o) => {
                     let access = (a, o, f.value_type(x));
-                    memory.retain(|&k, _| !may_overlap(f, &local, k, access));
-                    memory.insert(access, x);
+                    memory.store(f, &local, access);
+                    memory.insert(f, &local, access, x);
                     continue;
                 }
                 Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..) | Inst::Sys(..) => {
-                    memory.retain(|&(a, _, _), _| local.get(a.index()).copied().unwrap_or(false));
+                    memory.call();
                     continue;
                 }
                 _ => {}
