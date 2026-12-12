@@ -12,6 +12,7 @@ mod fuzz;
 mod incremental;
 mod ir;
 mod json;
+mod linkopt;
 mod lsp;
 mod session;
 mod targets;
@@ -58,6 +59,9 @@ RYVEX's own toolchain:
   ir check|print|opt|run|jit|build|bench|tune FILE
                       on its IR (.ry-ir), LLVM IR (.ll) or WebAssembly (.wasm) (ryvex ir help)
   ir lsp              a language server for .ry-ir files
+  link-opt IN -o OUT  optimize again an executable RYVEX linked with --emit-relocs: dead
+                      functions and data out, identical functions folded, the order of the
+                      call graph or of a profile (ryvex link-opt --help)
   abi [--target T | --all-targets] [--check] FILE.c [FUNC]
                       how a C function's arguments and result are passed on each target
                       (registers, stack, by reference, sret), checked against clang with --check
@@ -134,6 +138,7 @@ fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {
         "abi" => abi::command(args),
         "fuzz" => fuzz::command(args),
         "cc" => cc::command(args),
+        "link-opt" => linkopt::command(args),
         "ir" => ir::command(args),
         other => Err(format!("unknown command \"{other}\" (ryvex help lists them)")),
     }

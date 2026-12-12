@@ -620,6 +620,31 @@ pub fn write_data(w: &mut Writer, d: &Data) {
     }
 }
 
+/// Reads a data object [`write_data`] wrote.
+pub fn read_data(r: &mut Reader) -> Result<Data> {
+    let name = r.str()?;
+    let linkage = read_linkage(r)?;
+    let writable = r.bool()?;
+    let align = u32::try_from(r.uint()?).map_err(|_| bad())?;
+    let bytes = r.raw()?.to_vec();
+    let zeros = r.uint()?;
+    let section = r.opt_str()?;
+    let n = r.count()?;
+    let mut relocs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let offset = u32::try_from(r.uint()?).map_err(|_| bad())?;
+        let symbol = r.str()?;
+        let addend = r.int()?;
+        let form = match r.u8()? {
+            0 => RelocForm::Abs64,
+            1 => RelocForm::Rel32,
+            _ => return Err(bad()),
+        };
+        relocs.push(Reloc { offset, symbol, addend, form });
+    }
+    Ok(Data { name, linkage, writable, align, bytes, zeros, section, relocs })
+}
+
 /// The bytes of a function in the form.
 pub fn function(f: &Function) -> Vec<u8> {
     let mut w = Writer::new();
@@ -663,6 +688,25 @@ mod tests {
             for f in &m.functions {
                 let bytes = function(f);
                 assert_eq!(&read(&bytes).unwrap(), f, "@{}", f.name);
+            }
+        }
+    }
+
+    #[test]
+    fn data_come_back_exactly() {
+        let m = parse::module(include_str!("../tests/sample.ry-ir")).unwrap();
+        let mut d = m.data[0].clone();
+        d.section = Some("my_table".into());
+        d.zeros = 1 << 33;
+        d.relocs.push(Reloc { offset: 4, symbol: "f".into(), addend: -8, form: RelocForm::Rel32 });
+        for d in m.data.iter().chain([&d]) {
+            let mut w = Writer::new();
+            write_data(&mut w, d);
+            let mut r = Reader::new(&w.bytes);
+            assert_eq!(&read_data(&mut r).unwrap(), d);
+            assert!(r.at_end());
+            for cut in 0..w.bytes.len() {
+                assert!(read_data(&mut Reader::new(&w.bytes[..cut])).is_err());
             }
         }
     }

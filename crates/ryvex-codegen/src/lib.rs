@@ -28,6 +28,7 @@ pub mod coff;
 pub mod darwin;
 pub mod elf;
 pub mod ld64;
+pub mod linkopt;
 pub mod macho;
 pub mod msvcrt;
 pub mod pe;

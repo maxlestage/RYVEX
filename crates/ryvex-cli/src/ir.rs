@@ -69,6 +69,7 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
   ryvex ir predict FILE          which functions a build would compile again, and why
                [--target ARCH] [-O0|-O1|-O2] [--cache POLICY]
   ryvex ir bench FILE [--runs N] time the interpreter, the JIT and the native executable
+               [--link-opt...]   and the executable of the binary optimizer (below)
   ryvex ir tune FILE [OPTIONS]   search the pipeline of passes that makes FILE fastest
                [--target T] [--budget N|--time S] [--runs R] [--seed N] [--size] [-o OUT]
                                  (ryvex ir tune --help)
@@ -103,6 +104,8 @@ Options of build:
                    (until this terminal session ends; session=4h bounds it too)
   --explain        say which functions the build compiles again and why, then what
                    it really reused
+  --link-opt, --gc-sections, --icf, --order ORDER, --order-file FILE, -Wl,...
+                   the binary optimizer of the static linker (below)
 
 Incremental builds: with a lifetime, the store of RYVEX_HOME keeps the work of
 the optimizer on each function and, for the ELF targets, the machine code of
@@ -410,7 +413,7 @@ fn take_target(args: &mut Vec<String>) -> Result<Option<Target>, String> {
 
 pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
-        print!("{HELP}");
+        print!("{HELP}\n{}\n", crate::linkopt::HELP);
         return Ok(ExitCode::SUCCESS);
     }
     let sub = args.remove(0);
@@ -565,6 +568,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         // The lines of the text are those of the module as written.
         level = ryvex_opt::Level::O0;
     }
+    let link = crate::linkopt::take(&mut args)?;
     let Target { mut arch, mut os } = default_target(file);
     let mut out: Option<PathBuf> = None;
     let mut object = false;
@@ -596,6 +600,13 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let target = Target::new(arch, os);
     let linux = os == ryvex_codegen::Os::Linux || arch == ryvex_codegen::Arch::Wasm32;
+    if object {
+        crate::linkopt::refuse(&link, "--object writes an object for another linker")?;
+    } else if arch == ryvex_codegen::Arch::Wasm32 || !linux {
+        crate::linkopt::refuse(&link, &format!("{} executables are not linked that way", target.name()))?;
+    } else if is_llvm(file) {
+        crate::linkopt::refuse(&link, "a program of LLVM IR is linked by the system C compiler, with libc")?;
+    }
     // What the code generation for macOS is told about the calls of a module
     // of LLVM IR.
     let mut variadic = vec![];
@@ -657,6 +668,21 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         incremental.finish();
         return Ok(ExitCode::SUCCESS);
     }
+    // The options of the binary optimizer, for this module.
+    let link_options = match &link {
+        Some(request) => Some(crate::linkopt::options_for(request, &m, arch.data_layout())?),
+        None => None,
+    };
+    let linked = |compile: &mut dyn FnMut() -> Result<Vec<u8>, String>| -> Result<Vec<u8>, String> {
+        match &link_options {
+            Some(options) => {
+                let (bytes, reports) = ryvex_codegen::linkopt::with(options.clone(), compile);
+                crate::linkopt::print(&reports);
+                bytes
+            }
+            None => compile(),
+        }
+    };
     let bytes = if debug {
         if arch != ryvex_codegen::Arch::X86_64 || object || !linux {
             return Err("-g is for x86-64 Linux executables".into());
@@ -665,7 +691,25 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
-        ryvex_debug::native::executable(&m, &text, &name, &dir)?
+        // The lines are written from the symbols of the executable once it
+        // is linked: they follow the functions that moved or went. Folded
+        // functions would share their addresses, and their lines: with -g,
+        // each keeps its own.
+        if let Some(options) = &link_options
+            && options.icf
+        {
+            eprintln!("     ryvex link-opt: with -g, identical functions are not folded (each keeps its lines)");
+        }
+        let options = link_options.clone().map(|o| ryvex_codegen::linkopt::Options { icf: false, ..o });
+        match options {
+            Some(options) => {
+                let (bytes, reports) =
+                    ryvex_codegen::linkopt::with(options, || ryvex_debug::native::executable(&m, &text, &name, &dir));
+                crate::linkopt::print(&reports);
+                bytes?
+            }
+            None => ryvex_debug::native::executable(&m, &text, &name, &dir)?,
+        }
     } else if is_llvm(file) && !linux {
         // What the module calls with variable arguments is part of its code.
         let mut options = format!("llvm object={object}");
@@ -674,7 +718,11 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         }
         incremental.whole(&m, options.as_bytes(), || llvm_program(&m, &variadic, target, object).map_err(|e| e.0))?
     } else if crate::incremental::per_function(target) {
-        incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0)?
+        linked(&mut || incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0))?
+    } else if link_options.is_some() {
+        // i686: what the module makes whole is kept without the options of
+        // the linker; built again with them.
+        linked(&mut || crate::targets::compile_for(&m, target, object).map_err(|e| e.0))?
     } else {
         let options = format!("object={object}");
         incremental
@@ -851,6 +899,7 @@ pub(crate) fn time_runs(command: impl Fn() -> std::process::Command, runs: usize
 fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     use std::time::Instant;
     let level = take_level(&mut args, ryvex_opt::Level::O2);
+    let link = crate::linkopt::take(&mut args)?;
     let mut runs = 5usize;
     while !args.is_empty() {
         let a = args.remove(0);
@@ -884,12 +933,34 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut opt = m.clone();
     ryvex_opt::optimize_for(&mut opt, level, ryvex_codegen::Arch::X86_64.byte_order());
     let opt_ms = t.elapsed().as_secs_f64() * 1e3;
-    let levels =
-        if level == ryvex_opt::Level::O0 { vec![(&m, 0.0, "-O0")] } else { vec![(&m, 0.0, "-O0"), (&opt, opt_ms, "")] };
-    for (i, (module, before, name)) in levels.into_iter().enumerate() {
-        let name = if name.is_empty() { format!("{level:?}").replace('O', "-O") } else { name.to_string() };
+    let mut levels: Vec<(&ryvex_ir::Module, f64, &str, Option<ryvex_codegen::linkopt::Options>)> =
+        if level == ryvex_opt::Level::O0 {
+            vec![(&m, 0.0, "-O0", None)]
+        } else {
+            vec![(&m, 0.0, "-O0", None), (&opt, opt_ms, "", None)]
+        };
+    // The same executable, through the binary optimizer of the linker.
+    if let Some(request) = &link {
+        let options = crate::linkopt::options_for(request, &opt, ryvex_codegen::Arch::X86_64.data_layout())?;
+        levels.push((&opt, opt_ms, "link-opt", Some(options)));
+    }
+    for (i, (module, before, name, options)) in levels.into_iter().enumerate() {
+        let level_name = format!("{level:?}").replace('O', "-O");
+        let name = match name {
+            "" => level_name,
+            "link-opt" => format!("{level_name} link"),
+            _ => name.to_string(),
+        };
         let t = Instant::now();
-        let exe = crate::targets::compile(module, ryvex_codegen::Arch::X86_64, false).map_err(|e| e.0)?;
+        let compile = || crate::targets::compile(module, ryvex_codegen::Arch::X86_64, false).map_err(|e| e.0);
+        let exe = match options {
+            Some(options) => {
+                let (exe, reports) = ryvex_codegen::linkopt::with(options, compile);
+                crate::linkopt::print(&reports);
+                exe?
+            }
+            None => compile()?,
+        };
         let compile_ms = before + t.elapsed().as_secs_f64() * 1e3;
         let path = dir.path().join(format!("program{i}"));
         std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
@@ -921,10 +992,10 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     drop(dir);
     println!("{file}: parsed and verified in {parse_ms:.2} ms, {runs} runs each (median)");
-    println!("  {:<14} {:>12} {:>12} {:>8}", "", "compile ms", "run ms", "status");
+    println!("  {:<16} {:>12} {:>12} {:>8}", "", "compile ms", "run ms", "status");
     for (name, c, r, code) in rows {
         let c = if c == 0.0 { "-".to_string() } else { format!("{c:.2}") };
-        println!("  {name:<14} {c:>12} {r:>12.3} {:>8}", code & 0xff);
+        println!("  {name:<16} {c:>12} {r:>12.3} {:>8}", code & 0xff);
     }
     Ok(ExitCode::SUCCESS)
 }

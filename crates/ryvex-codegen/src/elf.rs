@@ -13,7 +13,7 @@
 //! bytes of data ([`ryvex_ir::RelocForm::Abs64`]) is an `R_386_32` on the
 //! first 4, the 4 others left zero.
 
-use crate::{Arch, CodeReloc, Error, Object, RelocKind, Result};
+use crate::{Arch, CodeReloc, CompiledFunction, Error, Object, RelocKind, Result};
 use ryvex_ir::{ByteOrder, Data, Linkage};
 use std::collections::{HashMap, HashSet};
 
@@ -913,8 +913,26 @@ fn data_align_of(arch: Arch, d: &Data) -> u64 {
 /// Links objects into a static executable that starts at `entry`.
 ///
 /// The executable has no unwinder, so the unwinding tables of the objects
-/// ([`crate::unwind`]) are left out.
+/// ([`crate::unwind`]) are left out. When options of [`crate::linkopt`] are
+/// installed on this thread, the whole program is optimized as they say
+/// before it is laid out, and what was done is recorded.
 pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
+    let options = crate::linkopt::active();
+    let (bytes, report) = link_executable_with(objs, entry, options.as_ref())?;
+    if let Some(report) = report {
+        crate::linkopt::record(report);
+    }
+    Ok(bytes)
+}
+
+/// [`link_executable`], with the optimizations of [`crate::linkopt`] that
+/// `options` asks for, and what they did.
+pub fn link_executable_with(
+    objs: &[Object],
+    entry: &str,
+    options: Option<&crate::linkopt::Options>,
+) -> Result<(Vec<u8>, Option<crate::linkopt::Report>)> {
+    use crate::linkopt::{Def, Func, Obj, Plan};
     let kept: Vec<Object> = objs
         .iter()
         .map(|o| Object {
@@ -930,101 +948,140 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
         return Err(Error("objects of different architectures".into()));
     }
     let order = arch.byte_order();
-    // Layout: headers and code in the first segment, read-only data in the
-    // second, writable data in the third.
-    let w = wide(arch);
-    let headers = if w { 64 + 56 * 4 } else { 52 + 32 * 4 };
-    let mut text = vec![];
-    let mut addr: HashMap<String, u64> = HashMap::new();
-    let mut code_spans = vec![];
-    for (oi, o) in objs.iter().enumerate() {
-        for (fi, f) in o.functions.iter().enumerate() {
-            let align = f.align.max(1) as usize;
-            let pad = if matches!(arch, Arch::X86_64 | Arch::I686) { 0xcc } else { 0 };
-            text.resize((headers + text.len()).next_multiple_of(align) - headers, pad);
-            let a = BASE + headers as u64 + text.len() as u64;
-            if (f.linkage == Linkage::Export || oi == 0)
-                && addr.insert(f.name.clone(), a).is_some()
-                && f.linkage == Linkage::Export
-            {
-                return Err(Error(format!("{} is defined twice", f.name)));
-            }
-            addr.insert(format!("{oi}:{}", f.name), a);
-            code_spans.push((oi, fi, text.len()));
-            text.extend_from_slice(&f.code);
-        }
-    }
-    let page = segment_align(arch);
-    // Each segment starts where the one before ends, modulo the page: these
-    // ends are aligned as the most aligned data object wants, so that the
-    // offset of an object in its segment gives it its alignment.
-    let data_align =
-        objs.iter().flat_map(|o| &o.data).map(|d| data_align_of(arch, d)).max().unwrap_or(1).clamp(1, 4096) as usize;
-    text.resize((headers + text.len()).next_multiple_of(data_align) - headers, 0);
-    let text_end = BASE + headers as u64 + text.len() as u64;
-    let ro_base = text_end.next_multiple_of(page) + text_end % page;
-    let mut ro = vec![];
-    let mut rw = vec![];
-    let mut data_spans = vec![];
-    for (oi, o) in objs.iter().enumerate() {
-        for (di, d) in o.data.iter().enumerate() {
-            if d.writable {
-                continue;
-            }
-            ro.resize(ro.len().next_multiple_of(data_align_of(arch, d) as usize), 0);
-            data_spans.push((oi, di, false, ro.len()));
-            let a = ro_base + ro.len() as u64;
-            addr.insert(format!("{oi}:{}", d.name), a);
-            if d.linkage == Linkage::Export {
-                addr.insert(d.name.clone(), a);
-            }
-            ro.extend_from_slice(&d.bytes);
-            ro.resize(ro.len() + d.zeros as usize, 0);
-        }
-    }
-    ro.resize(ro.len().next_multiple_of(data_align), 0);
-    let ro_end = ro_base + ro.len() as u64;
-    let rw_base = ro_end.next_multiple_of(page) + ro_end % page;
-    // Writable data: the objects without zeros after their bytes first, the
-    // objects that are only zeros last, so that the zeros that end the
-    // segment are in memory only (`.bss`).
-    let mut writable: Vec<(usize, usize)> = vec![];
-    for (oi, o) in objs.iter().enumerate() {
-        writable.extend(o.data.iter().enumerate().filter(|(_, d)| d.writable).map(|(di, _)| (oi, di)));
-    }
-    writable.sort_by_key(|&(oi, di)| {
-        let d = &objs[oi].data[di];
+    // Every function and data object, with the object it comes from.
+    let funcs: Vec<(usize, &CompiledFunction)> =
+        objs.iter().enumerate().flat_map(|(oi, o)| o.functions.iter().map(move |f| (oi, f))).collect();
+    let datas: Vec<(usize, &Data)> =
+        objs.iter().enumerate().flat_map(|(oi, o)| o.data.iter().map(move |d| (oi, d))).collect();
+    // Read-only data in the order of the objects; writable data with the
+    // objects without zeros after their bytes first, the objects that are
+    // only zeros last, so that the zeros that end the segment are in memory
+    // only (`.bss`).
+    let read_only: Vec<usize> = (0..datas.len()).filter(|&i| !datas[i].1.writable).collect();
+    let mut writable: Vec<usize> = (0..datas.len()).filter(|&i| datas[i].1.writable).collect();
+    writable.sort_by_key(|&i| {
+        let d = datas[i].1;
         match (d.zeros, d.bytes.is_empty()) {
             (0, _) => (0, 0),
             (z, false) => (1, z),
             (_, true) => (2, 0),
         }
     });
+    // The names: `OBJECT:NAME` for every definition, `NAME` for the
+    // exported ones and the functions of the first object.
+    let mut names: HashMap<String, Def> = HashMap::new();
+    for (i, &(oi, f)) in funcs.iter().enumerate() {
+        if (f.linkage == Linkage::Export || oi == 0)
+            && names.insert(f.name.clone(), Def::Func(i)).is_some()
+            && f.linkage == Linkage::Export
+        {
+            return Err(Error(format!("{} is defined twice", f.name)));
+        }
+        names.insert(format!("{oi}:{}", f.name), Def::Func(i));
+    }
+    for &i in read_only.iter().chain(&writable) {
+        let (oi, d) = datas[i];
+        names.insert(format!("{oi}:{}", d.name), Def::Data(i));
+        if d.linkage == Linkage::Export {
+            names.insert(d.name.clone(), Def::Data(i));
+        }
+    }
+    let resolve = |oi: usize, name: &str| -> Option<Def> {
+        names.get(&format!("{oi}:{name}")).or_else(|| names.get(name)).copied()
+    };
+    let entry_def = resolve(0, entry).ok_or_else(|| Error(format!("undefined symbol: {entry}")))?;
+    let (plan, mut report) = match options {
+        Some(options) => {
+            let fs: Vec<Func> = funcs
+                .iter()
+                .map(|&(oi, f)| Func { f, targets: f.relocs.iter().map(|r| resolve(oi, &r.symbol)).collect() })
+                .collect();
+            let ds: Vec<Obj> = datas
+                .iter()
+                .map(|&(oi, d)| Obj { d, targets: d.relocs.iter().map(|r| resolve(oi, &r.symbol)).collect() })
+                .collect();
+            let (plan, report) = crate::linkopt::plan(&fs, &ds, entry_def, options);
+            (plan, Some(report))
+        }
+        None => (Plan::keep_all(funcs.len(), datas.len()), None),
+    };
+    // Layout: headers and code in the first segment, read-only data in the
+    // second, writable data in the third.
+    let w = wide(arch);
+    let headers = if w { 64 + 56 * 4 } else { 52 + 32 * 4 };
+    let pad = if matches!(arch, Arch::X86_64 | Arch::I686) { 0xcc } else { 0 };
+    // The bytes of the code of functions laid out in an order.
+    let text_len = |order: &mut dyn Iterator<Item = usize>| {
+        order.fold(0usize, |len, i| {
+            let f = funcs[i].1;
+            (headers + len).next_multiple_of(f.align.max(1) as usize) - headers + f.code.len()
+        })
+    };
+    let mut text = vec![];
+    let mut func_addr: Vec<u64> = vec![0; funcs.len()];
+    let mut code_spans = vec![];
+    for &i in &plan.order {
+        let f = funcs[i].1;
+        let align = f.align.max(1) as usize;
+        text.resize((headers + text.len()).next_multiple_of(align) - headers, pad);
+        func_addr[i] = BASE + headers as u64 + text.len() as u64;
+        code_spans.push((i, text.len()));
+        text.extend_from_slice(&f.code);
+    }
+    if let Some(report) = &mut report {
+        report.text_before = text_len(&mut (0..funcs.len())) as u64;
+        report.text_after = text.len() as u64;
+    }
+    let page = segment_align(arch);
+    // Each segment starts where the one before ends, modulo the page: these
+    // ends are aligned as the most aligned data object wants, so that the
+    // offset of an object in its segment gives it its alignment.
+    let data_align = (0..datas.len())
+        .filter(|&i| plan.data[i])
+        .map(|i| data_align_of(arch, datas[i].1))
+        .max()
+        .unwrap_or(1)
+        .clamp(1, 4096) as usize;
+    text.resize((headers + text.len()).next_multiple_of(data_align) - headers, 0);
+    let text_end = BASE + headers as u64 + text.len() as u64;
+    let ro_base = text_end.next_multiple_of(page) + text_end % page;
+    let mut ro = vec![];
+    let mut rw = vec![];
+    let mut data_addr: Vec<u64> = vec![0; datas.len()];
+    let mut data_spans = vec![];
+    for &i in read_only.iter().filter(|&&i| plan.data[i]) {
+        let d = datas[i].1;
+        ro.resize(ro.len().next_multiple_of(data_align_of(arch, d) as usize), 0);
+        data_spans.push((i, false, ro.len()));
+        data_addr[i] = ro_base + ro.len() as u64;
+        ro.extend_from_slice(&d.bytes);
+        ro.resize(ro.len() + d.zeros as usize, 0);
+    }
+    ro.resize(ro.len().next_multiple_of(data_align), 0);
+    let ro_end = ro_base + ro.len() as u64;
+    let rw_base = ro_end.next_multiple_of(page) + ro_end % page;
     // Where the segment ends in memory; `rw` holds what the file has of it.
     let mut rw_len = 0u64;
-    for (oi, di) in writable {
-        let d = &objs[oi].data[di];
+    for &i in writable.iter().filter(|&&i| plan.data[i]) {
+        let d = datas[i].1;
         rw_len = rw_len.next_multiple_of(data_align_of(arch, d));
-        data_spans.push((oi, di, true, rw_len as usize));
-        let a = rw_base + rw_len;
-        addr.insert(format!("{oi}:{}", d.name), a);
-        if d.linkage == Linkage::Export {
-            addr.insert(d.name.clone(), a);
-        }
+        data_spans.push((i, true, rw_len as usize));
+        data_addr[i] = rw_base + rw_len;
         if !d.bytes.is_empty() {
             rw.resize(rw_len as usize, 0);
             rw.extend_from_slice(&d.bytes);
         }
         rw_len += d.size();
     }
-    let resolve = |oi: usize, name: &str| -> Result<u64> {
-        addr.get(&format!("{oi}:{name}"))
-            .or_else(|| addr.get(name))
-            .copied()
-            .ok_or_else(|| Error(format!("undefined symbol: {name}")))
+    let address = |def: Def| match def {
+        Def::Func(i) => plan.home[i].map(|h| func_addr[h]),
+        Def::Data(i) => plan.data[i].then_some(data_addr[i]),
     };
-    for &(oi, fi, at) in &code_spans {
-        let f = &objs[oi].functions[fi];
+    let resolve = |oi: usize, name: &str| -> Result<u64> {
+        resolve(oi, name).and_then(address).ok_or_else(|| Error(format!("undefined symbol: {name}")))
+    };
+    for &(i, at) in &code_spans {
+        let (oi, f) = funcs[i];
         let start = BASE + headers as u64 + at as u64;
         for r in &f.relocs {
             let place = start + r.offset as u64;
@@ -1043,8 +1100,8 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
             apply_in(order, r.kind, &mut text, at + r.offset as usize, place, target)?;
         }
     }
-    for &(oi, di, writable, at) in &data_spans {
-        let d = &objs[oi].data[di];
+    for &(i, writable, at) in &data_spans {
+        let (oi, d) = datas[i];
         for r in &d.relocs {
             let target = resolve(oi, &r.symbol)?.wrapping_add(r.addend as u64);
             let (buf, base) = if writable { (&mut rw, rw_base) } else { (&mut ro, ro_base) };
@@ -1063,13 +1120,20 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     // Symbols, for debuggers and disassemblers.
     let mut strtab = Strtab::new();
     let mut syms = vec![];
-    for &(oi, fi, at) in &code_spans {
-        let f = &objs[oi].functions[fi];
+    for &(i, at) in &code_spans {
+        let f = funcs[i].1;
         let value = BASE + headers as u64 + at as u64;
         syms.push(Sym { name: strtab.add(&f.name), info: (1 << 4) | 2, shndx: 1, value, size: f.code.len() as u64 });
     }
-    for &(oi, di, writable, at) in &data_spans {
-        let d = &objs[oi].data[di];
+    // A function folded into another is at the address of that one.
+    for (i, &(_, f)) in funcs.iter().enumerate() {
+        if let Some(h) = plan.home[i].filter(|&h| h != i) {
+            let (value, size) = (func_addr[h], funcs[h].1.code.len() as u64);
+            syms.push(Sym { name: strtab.add(&f.name), info: (1 << 4) | 2, shndx: 1, value, size });
+        }
+    }
+    for &(i, writable, at) in &data_spans {
+        let d = datas[i].1;
         let (shndx, base) = if writable { (3, rw_base) } else { (2, ro_base) };
         syms.push(Sym {
             name: strtab.add(&d.name),
@@ -1107,6 +1171,11 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
         bss_sec.nobits = rw_len - rw_len_file;
         sections.push(bss_sec);
     }
+    // What the linker got, not loaded, for a later optimization.
+    if options.is_some_and(|o| o.emit_relocs) {
+        let kept = crate::linkopt::encode_inputs(objs, entry);
+        sections.push(Section::new(crate::linkopt::LINK_SECTION, SHT_PROGBITS, 0, kept, 1));
+    }
     // Program headers: [type, offset, vaddr, filesz, memsz, align, unused].
     let phdrs = [
         [1, 0, BASE, text_off + text_len, text_off + text_len, page, 0],
@@ -1115,13 +1184,52 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
         [0x6474_e551, 0, 0, 0, 0, 16, 0], // PT_GNU_STACK: not executable
     ];
     let out = write_elf(2, arch, entry_addr, &phdrs, &[5, 4, 6, 6], &sections)?;
-    Ok(out)
+    Ok((out, report))
+}
+
+/// The bytes of the section of an ELF file (of either class and byte
+/// order) that has this name, if it has one.
+pub fn section<'a>(elf: &'a [u8], name: &str) -> Result<Option<&'a [u8]>> {
+    let bad = || Error("not an ELF file, or a damaged one".into());
+    if elf.len() < 52 || elf[..4] != *b"\x7fELF" {
+        return Err(bad());
+    }
+    let (wide, big) = (elf[4] == 2, elf[5] == 2);
+    let int = |at: usize, n: usize| -> Result<u64> {
+        let b = elf.get(at..at + n).ok_or_else(bad)?;
+        Ok(if big {
+            b.iter().fold(0u64, |x, &y| (x << 8) | y as u64)
+        } else {
+            b.iter().rev().fold(0u64, |x, &y| (x << 8) | y as u64)
+        })
+    };
+    let word = if wide { 8 } else { 4 };
+    let (shoff, shentsize, shnum, shstrndx) = if wide {
+        (int(0x28, 8)?, int(0x3a, 2)?, int(0x3c, 2)?, int(0x3e, 2)?)
+    } else {
+        (int(0x20, 4)?, int(0x2e, 2)?, int(0x30, 2)?, int(0x32, 2)?)
+    };
+    // (name, offset, size) of the section header `i`.
+    let header = |i: u64| -> Result<(u64, u64, u64)> {
+        let at = (shoff + i * shentsize) as usize;
+        Ok((int(at, 4)?, int(at + 8 + 2 * word, word)?, int(at + 8 + 3 * word, word)?))
+    };
+    let bytes = |off: u64, size: u64| elf.get(off as usize..(off + size) as usize).ok_or_else(bad);
+    let (_, names_off, names_size) = header(shstrndx)?;
+    let names = bytes(names_off, names_size)?;
+    for i in 1..shnum {
+        let (at, off, size) = header(i)?;
+        let s = names.get(at as usize..).ok_or_else(bad)?;
+        if s.split(|&b| b == 0).next() == Some(name.as_bytes()) {
+            return bytes(off, size).map(Some);
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CompiledFunction;
     use ryvex_ir::Data;
 
     /// The relocations of the `.rela.text` of an object: (offset, type, symbol name).

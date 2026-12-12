@@ -18,6 +18,8 @@ usage: ryvex cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR] [-
   --import ...     Windows: the functions named are taken from that library
   --print-headers DIR
                    write the headers RYVEX has for the target in DIR, and nothing else
+  --link-opt, --gc-sections, --icf, --order ORDER, --order-file FILE, --emit-relocs, -Wl,...
+                   the binary optimizer of RYVEX's static linker (ryvex cc --help)
 
 Linux: the headers are those of the system's C library (the host's where the
 target has none installed). A program that uses nothing from it becomes a
@@ -105,7 +107,8 @@ fn print_headers(dir: &std::path::Path, os: Os) -> Result<(), String> {
     Ok(())
 }
 
-pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
+pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
+    let link = crate::linkopt::take(&mut args)?;
     let mut opts = ryvex_c::Options::default();
     let mut file = None;
     let mut out = None;
@@ -143,7 +146,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             "--import" => imports.push(import(&value("--import", "")?)?),
             "--print-headers" => headers = Some(PathBuf::from(value("--print-headers", "")?)),
             "-h" | "--help" | "help" => {
-                println!("{USAGE}");
+                println!("{USAGE}\n\n{}", crate::linkopt::HELP);
                 return Ok(ExitCode::SUCCESS);
             }
             _ if a.starts_with("-I") => opts.include_dirs.push(PathBuf::from(value("-I", &a[2..])?)),
@@ -185,16 +188,34 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
     };
     if target.os != Os::Linux {
+        crate::linkopt::refuse(&link, &format!("{} executables are not linked that way", target.name()))?;
         write(compile_for(&compiled, target, object, &imports).map_err(|e| e.0)?)?;
         if !object {
             executable();
         }
     } else if object {
+        crate::linkopt::refuse(&link, "-c writes an object for another linker")?;
         write(crate::targets::compile(module, opts.arch, true).map_err(|e| e.0)?)?;
     } else if ryvex_c::is_freestanding(module) {
         // Nothing from the C library: RYVEX writes a static executable alone.
-        write(crate::targets::compile(module, opts.arch, false).map_err(|e| e.0)?)?;
+        let compile = || crate::targets::compile(module, opts.arch, false).map_err(|e| e.0);
+        let bytes = match &link {
+            Some(request) => {
+                // The module is optimized already: as the backend gets it.
+                let options = crate::linkopt::options_for(request, module, opts.arch.data_layout())?;
+                let (bytes, reports) = ryvex_codegen::linkopt::with(options, compile);
+                crate::linkopt::print(&reports);
+                bytes?
+            }
+            None => compile()?,
+        };
+        write(bytes)?;
         executable();
+    } else if link.is_some() {
+        crate::linkopt::refuse(
+            &link,
+            &format!("{} uses the C library: it is linked by the system C compiler", file.display()),
+        )?;
     } else if Some(opts.arch) != Arch::host() {
         // No C library of another architecture to link with.
         let needs = ryvex_c::external_symbols(module);
