@@ -37,6 +37,11 @@
 //! of it, where every variable must be in memory as the code last wrote it
 //! (C asks that of the `volatile` ones, which the IR does not tell apart).
 //!
+//! [`Pipeline`] writes a level out as a sequence of passes by name, and
+//! takes any other sequence of the same passes, which [`optimize_pipeline`]
+//! runs ([`optimize_with`] runs a list of names once, in its order): what
+//! `ryvex ir tune` searches, and `--passes FILE` reuses.
+//!
 //! Both end with [`compact`], which renumbers the values. In debug builds the
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
 //! panics with the name of the pass and the function as it was left.
@@ -61,6 +66,7 @@ pub mod inline;
 pub mod licm;
 pub mod mem2reg;
 pub mod memops;
+pub mod pipeline;
 pub mod sccp;
 pub mod simplify_cfg;
 pub mod sroa;
@@ -68,6 +74,7 @@ mod timing;
 pub mod unroll;
 mod util;
 
+pub use pipeline::Pipeline;
 use ryvex_ir::{ByteOrder, DataLayout, Function, Module, verify};
 use std::collections::HashMap;
 
@@ -371,5 +378,93 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout) {
                 run_pass(f, ("compact", compact::run), check);
             }
         }
+    }
+}
+
+/// Runs the passes named on a module, in this order, once each (a
+/// function pass on every function), for a target of the [`DataLayout`]
+/// given; the functions are compacted at the end. An unknown name is an
+/// error, and nothing runs then.
+pub fn optimize_with<S: AsRef<str>>(m: &mut Module, passes: &[S], layout: impl Into<DataLayout>) -> Result<(), String> {
+    let pipeline = Pipeline::new(passes)?;
+    optimize_pipeline(m, &pipeline, layout);
+    Ok(())
+}
+
+/// Runs a [`Pipeline`] on a module, for a target of the [`DataLayout`] (or
+/// the byte order) given: each stretch of function passes on each function
+/// until nothing changes, at most `rounds` times, each module pass where it
+/// stands, the whole again until nothing changes, at most `module_rounds`
+/// times; then every function is compacted. [`Pipeline::level`] gives what
+/// [`optimize_for`] runs at a level, and the same module comes out.
+pub fn optimize_pipeline(m: &mut Module, pipeline: &Pipeline, layout: impl Into<DataLayout>) {
+    let report = timing::Report::start();
+    let layout = layout.into();
+    util::with_pointer_bits(layout.pointer_bits(), || run_pipeline(m, pipeline, layout));
+    report.finish();
+}
+
+/// A step of a pipeline: a module pass, or a stretch of function passes.
+enum Step {
+    Module(&'static str),
+    Functions(Vec<Pass>),
+}
+
+fn run_pipeline(m: &mut Module, pipeline: &Pipeline, layout: DataLayout) {
+    let mut steps: Vec<Step> = vec![];
+    for &name in &pipeline.passes {
+        if pipeline::is_module_pass(name) {
+            steps.push(Step::Module(name));
+            continue;
+        }
+        let pass = *FUNCTION_PASSES.iter().find(|p| p.0 == name).expect("a pipeline names known passes");
+        match steps.last_mut() {
+            Some(Step::Functions(passes)) => passes.push(pass),
+            _ => steps.push(Step::Functions(vec![pass])),
+        }
+    }
+    let check = cfg!(debug_assertions) && verify::module(m).is_ok();
+    // As at `O2`: the functions a stretch left settled, as they were then,
+    // which it would leave as they are.
+    let mut settled: HashMap<(usize, String), Function> = HashMap::new();
+    for _ in 0..pipeline.module_rounds {
+        let mut changed = false;
+        for (i, step) in steps.iter().enumerate() {
+            match step {
+                Step::Module(name) => {
+                    let pass = |m: &mut Module| match *name {
+                        "constload" => constload::run_for(m, layout.order),
+                        "inline" => inline::run(m),
+                        _ => globaldce::run(m),
+                    };
+                    changed |= run_module_pass(m, name, pass, check);
+                }
+                Step::Functions(passes) => {
+                    let names: Vec<&str> = passes.iter().map(|p| p.0).collect();
+                    let what = format!("pipeline {} x{}", names.join(" "), pipeline.rounds);
+                    for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty() && !calls_returns_twice(f)) {
+                        let key = (i, f.name.clone());
+                        if settled.get(&key) == Some(f) {
+                            continue;
+                        }
+                        let (c, done) =
+                            kept(f, &what, layout, |f| run_passes_settling(f, passes, pipeline.rounds, layout));
+                        changed |= c;
+                        if done {
+                            settled.insert(key, f.clone());
+                        } else {
+                            settled.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
+        let check = checking(f);
+        run_pass(f, ("compact", compact::run), check);
     }
 }

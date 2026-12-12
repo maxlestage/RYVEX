@@ -55,6 +55,7 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
   ryvex ir opt FILE [-O1|-O2]    print the module optimized (-O2 by default)
                [--target ARCH]   for this architecture (its byte order, its pointers)
                [--pass NAME]...  or run only these passes, in this order
+               [--passes FILE]   or run the pipeline of FILE (as ryvex ir tune writes it)
                [--plugin LIB]... load passes from a plugin (.so built with the RYVEX SDK);
                                  without --pass, they run after the optimizer
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
@@ -68,6 +69,9 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
   ryvex ir predict FILE          which functions a build would compile again, and why
                [--target ARCH] [-O0|-O1|-O2] [--cache POLICY]
   ryvex ir bench FILE [--runs N] time the interpreter, the JIT and the native executable
+  ryvex ir tune FILE [OPTIONS]   search the pipeline of passes that makes FILE fastest
+               [--target T] [--budget N|--time S] [--runs R] [--seed N] [--size] [-o OUT]
+                                 (ryvex ir tune --help)
   ryvex ir lsp                   a language server for editors (stdin/stdout)
 
 -O0, -O1, -O2 choose how hard the optimizer works: -O0 for run (the program as
@@ -89,6 +93,8 @@ Options of build:
                    x86_64-linux...;
                    compiler triples such as arm64-apple-macosx14.0 are read too
   -o PATH          output file (default: the file name without extension)
+  --passes FILE    optimize by the pipeline of FILE instead of -O1/-O2 (as ryvex ir
+                   tune writes it: `rounds N`, `module-rounds N`, `passes NAME...`)
   --object         write a relocatable object for a system linker
   -g               DWARF line information for gdb (x86-64 executables, implies -O0)
   --cache POLICY   what the build keeps for the next ones, instead of RYVEX_CACHE:
@@ -256,7 +262,7 @@ fn is_llvm(path: &str) -> bool {
 
 /// The target of a file: the one its LLVM triple names (its architecture,
 /// and Windows or macOS when it says so), or this host.
-fn default_target(path: &str) -> Target {
+pub(crate) fn default_target(path: &str) -> Target {
     let arch = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
     let host = Target::new(arch, ryvex_codegen::Os::host().unwrap_or_default());
     if !is_llvm(path) {
@@ -287,7 +293,7 @@ fn read_llvm(path: &str, target: Target) -> Result<ryvex_llvm::Imported, String>
 /// WebAssembly in the byte order of its architecture: the memory of a module
 /// is little-endian everywhere. The data of a Java program is written in the
 /// byte order of the target.
-fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, String> {
+pub(crate) fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, String> {
     let arch = target.arch;
     refuse_import(path, arch)?;
     if path.ends_with(".wasm") {
@@ -385,6 +391,12 @@ fn read_opt_for(path: &str, target: Target, level: ryvex_opt::Level) -> Result<r
     Ok(m)
 }
 
+/// Reads a pipeline of passes from a file, as `ryvex ir tune` writes it.
+fn read_pipeline(path: &str) -> Result<ryvex_opt::Pipeline, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    ryvex_opt::Pipeline::parse(&text).map_err(|e| format!("{path}: {e}"))
+}
+
 /// Takes `--target TARGET` out of the arguments.
 fn take_target(args: &mut Vec<String>) -> Result<Option<Target>, String> {
     let Some(i) = args.iter().position(|a| a == "--target") else { return Ok(None) };
@@ -431,12 +443,17 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             let arch = target.arch;
             let mut passes: Vec<String> = vec![];
             let mut plugins: Vec<String> = vec![];
+            let mut pipeline = None;
             while !args.is_empty() {
                 match args.remove(0).as_str() {
                     "--pass" if !args.is_empty() => passes.push(args.remove(0)),
+                    "--passes" if !args.is_empty() => pipeline = Some(read_pipeline(&args.remove(0))?),
                     "--plugin" if !args.is_empty() => plugins.push(args.remove(0)),
                     a => return Err(format!("unknown option {a}")),
                 }
+            }
+            if pipeline.is_some() && !passes.is_empty() {
+                return Err("--pass and --passes: choose one".into());
             }
             let mut registry = ryvex_sdk::plugin::Registry::with_builtins_for(arch.data_layout());
             for p in &plugins {
@@ -446,7 +463,10 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             let mut m = read_for(&file, target)?;
             if passes.is_empty() {
                 // The optimizer, then every pass of the plugins.
-                ryvex_opt::optimize_for(&mut m, level, arch.data_layout());
+                match &pipeline {
+                    Some(p) => ryvex_opt::optimize_pipeline(&mut m, p, arch.data_layout()),
+                    None => ryvex_opt::optimize_for(&mut m, level, arch.data_layout()),
+                }
                 passes = registry.plugins().iter().flat_map(|p| p.passes.clone()).collect();
             }
             registry.run_pipeline(&passes, &mut m).map_err(|e| e.to_string())?;
@@ -525,6 +545,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         "build" => build(&file, args),
         "predict" => predict(&file, args),
         "bench" => bench(&file, args),
+        "tune" => crate::tune::tune(&file, args),
         other => Err(format!("unknown command \"ryvex ir {other}\" (ryvex ir help lists them)")),
     }
 }
@@ -547,9 +568,11 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let Target { mut arch, mut os } = default_target(file);
     let mut out: Option<PathBuf> = None;
     let mut object = false;
+    let mut pipeline = None;
     while !args.is_empty() {
         let a = args.remove(0);
         match a.as_str() {
+            "--passes" if !args.is_empty() => pipeline = Some(read_pipeline(&args.remove(0))?),
             "--target" if !args.is_empty() => {
                 let t = args.remove(0);
                 let target = ryvex_codegen::Target::parse(&t).ok_or(format!("unknown target {t}"))?;
@@ -559,6 +582,17 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             "--object" => object = true,
             _ => return Err(format!("unknown option {a}")),
         }
+    }
+    if pipeline.is_some() {
+        if debug {
+            return Err("-g builds the module as written (-O0): not with --passes".into());
+        }
+        if explain {
+            return Err("--explain: the predictor knows the levels, not the pipelines of --passes".into());
+        }
+        // The fingerprints of the predictor are those of a level: a build by
+        // a pipeline keeps nothing.
+        policy.retention = ryvex_cache::Retention::Ephemeral;
     }
     let target = Target::new(arch, os);
     let linux = os == ryvex_codegen::Os::Linux || arch == ryvex_codegen::Arch::Wasm32;
@@ -581,7 +615,10 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // the same functions is reused (see `incremental`).
     let incremental =
         crate::incremental::Incremental::start(crate::incremental::Build { file, target, level }, &m, policy, explain);
-    incremental.run(|| ryvex_opt::optimize_for(&mut m, level, arch.data_layout()));
+    incremental.run(|| match &pipeline {
+        Some(p) => ryvex_opt::optimize_pipeline(&mut m, p, arch.data_layout()),
+        None => ryvex_opt::optimize_for(&mut m, level, arch.data_layout()),
+    });
     let m = m;
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let windows = os == ryvex_codegen::Os::Windows;
@@ -777,9 +814,36 @@ pub(crate) fn link_with_cc(
     result
 }
 
-fn median(mut v: Vec<f64>) -> f64 {
+pub(crate) fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
+}
+
+/// What runs of a program gave: the time of each, in milliseconds, from the
+/// start of the process to its end; what the last one wrote on stdout, and
+/// its status (-1 when a signal ended it).
+pub(crate) struct Timed {
+    pub times: Vec<f64>,
+    pub stdout: Vec<u8>,
+    pub code: i64,
+}
+
+/// Runs a program `runs` times, one after the other, and times each run:
+/// the measure of `ryvex ir bench` and `ryvex ir tune`. `command` makes the
+/// command of a run (the executable, or an emulator and the executable).
+pub(crate) fn time_runs(command: impl Fn() -> std::process::Command, runs: usize) -> Result<Timed, String> {
+    use std::time::Instant;
+    let mut timed = Timed { times: vec![], stdout: vec![], code: 0 };
+    for _ in 0..runs.max(1) {
+        let mut cmd = command();
+        cmd.stdin(std::process::Stdio::null());
+        let t = Instant::now();
+        let out = cmd.output().map_err(|e| e.to_string())?;
+        timed.times.push(t.elapsed().as_secs_f64() * 1e3);
+        timed.code = out.status.code().unwrap_or(-1) as i64;
+        timed.stdout = out.stdout;
+    }
+    Ok(timed)
 }
 
 /// Times each way RYVEX runs a program: the interpreter, the JIT, and a
@@ -831,15 +895,8 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        let mut native = vec![];
-        let mut code = 0;
-        for _ in 0..runs {
-            let t = Instant::now();
-            let out = std::process::Command::new(&path).output().map_err(|e| e.to_string())?;
-            native.push(t.elapsed().as_secs_f64() * 1e3);
-            code = out.status.code().unwrap_or(-1) as i64;
-        }
-        rows.push((format!("native {name}"), compile_ms, median(native), code));
+        let timed = time_runs(|| std::process::Command::new(&path), runs)?;
+        rows.push((format!("native {name}"), compile_ms, median(timed.times), timed.code));
     }
     let m = &opt;
     if main.ret.is_none_or(|t| t.is_int()) {

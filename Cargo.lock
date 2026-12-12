@@ -47,6 +47,7 @@ dependencies = [
  "ryvex-cache",
  "ryvex-codegen",
  "ryvex-debug",
+ "ryvex-fuzz",
  "ryvex-ir",
  "ryvex-jit",
  "ryvex-jvm",

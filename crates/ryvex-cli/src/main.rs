@@ -14,6 +14,7 @@ mod json;
 mod lsp;
 mod session;
 mod targets;
+mod tune;
 
 use ryvex_cache::rust::{CargoHome, find_targets};
 use ryvex_cache::store::Store;
@@ -53,7 +54,7 @@ Compiler:
 RYVEX's own toolchain:
   cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target ARCH] [-I DIR] [-D NAME[=VALUE]]
                       compile C with RYVEX's C front-end (ryvex cc --help)
-  ir check|print|opt|run|jit|build|bench FILE
+  ir check|print|opt|run|jit|build|bench|tune FILE
                       on its IR (.ry-ir), LLVM IR (.ll) or WebAssembly (.wasm) (ryvex ir help)
   ir lsp              a language server for .ry-ir files
   abi [--target T | --all-targets] [--check] FILE.c [FUNC]

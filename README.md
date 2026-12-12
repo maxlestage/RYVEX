@@ -52,6 +52,7 @@ cargo run -p ryvex-cli -- ir jit   crates/ryvex-ir/tests/sample.ry-ir
 cargo run -p ryvex-cli -- ir build crates/ryvex-ir/tests/sample.ry-ir --cache session --explain
 cargo run -p ryvex-cli -- ir predict crates/ryvex-ir/tests/sample.ry-ir # what a build would compile again
 cargo run -p ryvex-cli -- ir bench bench/loop.ry-ir                       # interpreter, native, JIT
+cargo run -p ryvex-cli -- ir tune  bench/loop.ry-ir --budget 10           # search the fastest pipeline
 cargo run -p ryvex-cli -- build    # any Cargo project, in a target destroyed at the end
 ```
 
@@ -73,8 +74,8 @@ destroys itself at the end, and Cargo's downloads are removed afterwards.
 The foundations are not rebuilt: RYVEX 2.0 starts from this repository as it is. It
 strengthens the alternative to LLVM (stability, speed of the generated code,
 compatibility with toolchains) and adds tools that a representation of its own makes
-possible. Three axes are delivered in a first form, Build Predictor, Cache
-Intelligence and ABI Inspector; the others are goals, not features delivered yet. The second column says
+possible. Four axes are delivered in a first form, Build Predictor, Cache
+Intelligence, ABI Inspector and Auto-Tuning; the others are goals, not features delivered yet. The second column says
 what exists today, the third what remains to do.
 
 | Axis | Starting point in the repository | Goal |
@@ -84,7 +85,7 @@ what exists today, the third what remains to do.
 | RYVEX Universal Debugger | `ryvex-debug`: debugger on the interpreter, DWARF lines | one debugger that follows the values of the IR on every architecture |
 | RYVEX Distributed Compilation | new | spread the functions of a module across several machines, then gather the objects |
 | RYVEX Build Predictor | **done for `ryvex ir build`**: a fingerprint per function (its code in a canonical form, the callees that can be inlined into it, the data it reads, the target, the level, the version); `ryvex ir predict` and `ryvex ir build --explain` say which functions are compiled again and why. The ELF backends (x86-64, AArch64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64) reuse the machine code of the others: the executable is the same, byte for byte, as a clean build (run natively on x86-64, under QEMU on AArch64 and RISC-V). On a module of 1 337 functions, a build after one edit takes 1.2 s instead of 2.4 s, most of it reading the text | the machine code of each function for Windows, macOS and WebAssembly (whole modules there); not reading again the text of unchanged functions; a prediction exact at `-O2` too (the inliner decides on the optimized module) |
-| RYVEX Auto-Tuning | `-O1`, `-O2`, passes chosen one by one, plugins, `ryvex ir bench` | try pipelines of passes on the program itself and keep the fastest |
+| RYVEX Auto-Tuning | **done for the Linux targets**: `ryvex ir tune FILE` searches pipelines of passes on the program itself, from `-O1` and `-O2` then by mutations (a pass dropped, inserted, moved, repeated or replaced, rounds changed), deterministic for a seed, within `--budget N` programs or `--time S`. Each is compiled for the target and run, natively or under QEMU (times then relative); a pipeline whose output or status differs from the interpreter's is rejected and written as a reduced reproduction (a bug finder). The others are timed (median of `--runs`, noise); the winner is timed again against `-O2`, runs interleaved, and kept only beyond the noise; `--size` aims at the smallest code. `ryvex ir build --passes` and `ryvex ir opt --passes` reuse the file it writes. On three programs on x86-64 (`bench/loop.ry-ir`, a sieve and a matrix product from clang `-O0`), no pipeline beat `-O2` beyond the noise: the gain measured is 0 % | one pipeline per function instead of one per module; programs that read input or are linked with libc; Windows, macOS and WebAssembly; a quieter measure (performance counters) for gains smaller than the noise of a loaded machine |
 | RYVEX ABI Inspector | done: `ryvex abi FILE.c FUNC` gives, for each argument and the result, the C type, size, alignment and place (registers by name, offsets on the stack, by reference, sret, split), the variable arguments included, on the 14 64-bit targets of `ryvex-c`, one or all at once (`--all-targets`); `--check` builds a caller and a callee with RYVEX and clang, mixes them and runs them on the 10 Linux targets (natively or under QEMU) and on Windows x86-64 (under Wine); macOS and Windows on ARM64 are only compared (the lowering of clang) and linked, never run; the two differences with the C convention it found on AArch64 Linux are fixed in `ryvex-c` (packed structures of up to 16 bytes in integer registers, a homogeneous aggregate on the stack with its own bytes, 3 or 4 floats returned in registers) and run against clang under QEMU | run on real macOS and Windows on ARM64 machines; `__int128` and the 128-bit `long double` |
 | RYVEX Differential Testing | `ryvex-fuzz` against the interpreter; programs compared with clang | compare automatically with the code of LLVM as well, in continuous integration |
 | RYVEX Hot Reload | `ryvex-jit` | replace a function in a running program, without restarting it |
@@ -118,7 +119,7 @@ tests/            the tests of the site (facile test)
 public/           site.css, logo, favicon, Open Graph image, PWA icons
 app.json          the former Heroku app (RYFORGE buildpack), no longer deployed
 crates/           the RYVEX toolchain, in Rust (see above)
-bench/            programs for `ryvex ir bench`
+bench/            programs for `ryvex ir bench` and `ryvex ir tune`
 scripts/pages.sh  the static copy of the site for GitHub Pages
 .github/workflows/pages.yml   the site published on GitHub Pages
 .github/workflows/ci.yml   check, tests, auto-merge into master, cache cleanup

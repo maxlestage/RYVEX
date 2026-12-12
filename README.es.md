@@ -53,6 +53,7 @@ cargo run -p ryvex-cli -- ir jit   crates/ryvex-ir/tests/sample.ry-ir
 cargo run -p ryvex-cli -- ir build crates/ryvex-ir/tests/sample.ry-ir --cache session --explain
 cargo run -p ryvex-cli -- ir predict crates/ryvex-ir/tests/sample.ry-ir # lo que un build recompilaría
 cargo run -p ryvex-cli -- ir bench bench/loop.ry-ir                       # intérprete, nativo, JIT
+cargo run -p ryvex-cli -- ir tune  bench/loop.ry-ir --budget 10           # buscar la secuencia de pasadas más rápida
 cargo run -p ryvex-cli -- build    # cualquier proyecto Cargo, en un target destruido al final
 ```
 
@@ -75,8 +76,8 @@ que se autodestruye al final, y las descargas de Cargo se eliminan después.
 No se reconstruyen los cimientos: RYVEX 2.0 parte de este repositorio tal como está.
 Refuerza la alternativa a LLVM (estabilidad, velocidad del código generado,
 compatibilidad con las toolchains) y añade herramientas que hace posibles una
-representación propia. Tres ejes están entregados en una primera forma, Build Predictor,
-Cache Intelligence y ABI Inspector; los demás son objetivos, no funciones ya entregadas. La segunda
+representación propia. Cuatro ejes están entregados en una primera forma, Build Predictor,
+Cache Intelligence, ABI Inspector y Auto-Tuning; los demás son objetivos, no funciones ya entregadas. La segunda
 columna dice lo que existe hoy, la tercera lo que queda por hacer.
 
 | Eje | Punto de partida en el repositorio | Objetivo |
@@ -86,7 +87,7 @@ columna dice lo que existe hoy, la tercera lo que queda por hacer.
 | RYVEX Universal Debugger | `ryvex-debug`: depurador sobre el intérprete, líneas DWARF | un solo depurador que sigue los valores de la IR en cada arquitectura |
 | RYVEX Distributed Compilation | nuevo | repartir las funciones de un módulo entre varias máquinas y reunir después los objetos |
 | RYVEX Build Predictor | **hecho para `ryvex ir build`**: una huella por función (su código en forma canónica, las funciones llamadas que pueden insertarse en ella, los datos que lee, el objetivo, el nivel, la versión); `ryvex ir predict` y `ryvex ir build --explain` dicen qué funciones se recompilan y por qué. Los backends ELF (x86-64, AArch64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64) reutilizan el código máquina de las demás: el ejecutable es idéntico, byte a byte, al de un build limpio (ejecutado de forma nativa en x86-64, bajo QEMU en AArch64 y RISC-V). En un módulo de 1 337 funciones, un build tras una modificación tarda 1,2 s en lugar de 2,4 s, sobre todo en leer el texto | el código máquina de cada función para Windows, macOS y WebAssembly (módulos enteros allí); no volver a leer el texto de las funciones sin cambios; una predicción exacta también en `-O2` (el inliner decide sobre el módulo optimizado) |
-| RYVEX Auto-Tuning | `-O1`, `-O2`, las pasadas elegidas una a una, los plugins, `ryvex ir bench` | probar secuencias de pasadas en el propio programa y quedarse con la más rápida |
+| RYVEX Auto-Tuning | **hecho para los objetivos Linux**: `ryvex ir tune FILE` busca secuencias de pasadas en el propio programa, a partir de `-O1` y `-O2` y luego por mutaciones (una pasada quitada, insertada, movida, repetida o sustituida, las rondas cambiadas), determinista para una semilla, dentro de `--budget N` programas o de `--time S`. Cada una se compila para el objetivo y se ejecuta, en nativo o bajo QEMU (los tiempos son entonces relativos); una secuencia cuya salida o estado difiere de los del intérprete se rechaza y se escribe como reproducción reducida (un buscador de errores). Las demás se cronometran (mediana de `--runs`, ruido); la ganadora se cronometra de nuevo frente a `-O2`, las ejecuciones intercaladas, y solo se conserva más allá del ruido; `--size` busca el código más pequeño. `ryvex ir build --passes` y `ryvex ir opt --passes` reutilizan el archivo que escribe. En tres programas en x86-64 (`bench/loop.ry-ir`, una criba y un producto de matrices salidos de clang `-O0`), ninguna secuencia superó a `-O2` más allá del ruido: la ganancia medida es del 0 % | una secuencia por función en lugar de una por módulo; los programas que leen una entrada o se enlazan con la libc; Windows, macOS y WebAssembly; una medida más tranquila (contadores de rendimiento) para ganancias menores que el ruido de una máquina cargada |
 | RYVEX ABI Inspector | hecho: `ryvex abi ARCHIVO.c FUNC` da, para cada argumento y el resultado, el tipo C, el tamaño, la alineación y el lugar (registros por su nombre, posiciones en la pila, por referencia, sret, repartido), argumentos variables incluidos, en los 14 objetivos de 64 bits de `ryvex-c`, uno o todos a la vez (`--all-targets`); `--check` construye un llamador y un llamado con RYVEX y clang, los mezcla y los ejecuta en los 10 objetivos Linux (de forma nativa o bajo QEMU) y en Windows x86-64 (bajo Wine); macOS y Windows en ARM64 solo se comparan (el descenso de clang) y se enlazan, nunca se ejecutan; las dos diferencias con la convención C que encontró en AArch64 Linux están corregidas en `ryvex-c` (estructuras empaquetadas de 16 bytes como máximo en registros enteros, un agregado homogéneo en la pila con sus propios bytes, 3 o 4 flotantes devueltos en registros) y se ejecutan frente a clang bajo QEMU | ejecutar en máquinas reales macOS y Windows en ARM64; `__int128` y el `long double` de 128 bits |
 | RYVEX Differential Testing | `ryvex-fuzz` contra el intérprete; programas comparados con clang | comparar automáticamente también con el código de LLVM, en la integración continua |
 | RYVEX Hot Reload | `ryvex-jit` | sustituir una función en un programa en ejecución, sin reiniciarlo |
@@ -120,7 +121,7 @@ tests/            las pruebas del sitio (facile test)
 public/           site.css, logotipo, favicon, imagen Open Graph, iconos de la PWA
 app.json          la antigua aplicación de Heroku (buildpack RYFORGE), ya no se despliega
 crates/           la cadena de herramientas de RYVEX, en Rust (ver arriba)
-bench/            programas para `ryvex ir bench`
+bench/            programas para `ryvex ir bench` y `ryvex ir tune`
 scripts/pages.sh  la copia estática del sitio para GitHub Pages
 .github/workflows/pages.yml   el sitio publicado en GitHub Pages
 .github/workflows/ci.yml   comprobación, pruebas, fusión automática en master, limpieza de cachés
