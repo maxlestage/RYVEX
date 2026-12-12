@@ -220,7 +220,7 @@ fn parse_source(
     source: &str,
     options: &Options,
 ) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
-    if matches!(options.arch, Arch::Wasm32 | Arch::I686) {
+    if matches!(options.arch, Arch::Wasm32 | Arch::I686 | Arch::Riscv32) {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
             format!("{} is not a target of the C front-end (it needs an ILP32 layout)", options.arch.name()),

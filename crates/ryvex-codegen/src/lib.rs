@@ -4,29 +4,33 @@
 //!
 //! # The width of a pointer
 //!
-//! Every architecture but one has 64-bit addresses. i686 has 32-bit ones:
-//! [`Arch::pointer_bits`] says which, and [`Arch::data_layout`] gives what
+//! Most architectures have 64-bit addresses; i686 and RISC-V 32 have 32-bit
+//! ones: [`Arch::pointer_bits`] says which, and [`Arch::data_layout`] gives what
 //! the interpreter and the optimizer are told of the memory of the target
 //! (its byte order, and that a `ptr` takes 4 bytes there; see
 //! [`ryvex_ir::DataLayout`]). The IR is the same for every target: a module
 //! laid out for 64-bit pointers (8-byte fields, [`ryvex_ir::RelocForm::Abs64`]
-//! in its data) runs on i686, where each 8-byte field holds the 4 bytes of an
-//! address and 4 zeros. Its object files and executables are of class 32
-//! (`ELFCLASS32`, `EM_386`, `R_386_*` relocations in `.rel` sections, the
-//! addends in the bytes they patch), written and linked by [`elf`] as those
-//! of the 64-bit targets are.
+//! in its data) runs on these, where each 8-byte field holds the 4 bytes of
+//! an address and 4 zeros. Their object files and executables are of class
+//! 32 (`ELFCLASS32`): for i686, `EM_386` and `R_386_*` relocations in `.rel`
+//! sections, the addends in the bytes they patch; for RISC-V 32, `EM_RISCV`
+//! and the `R_RISCV_*` relocations of RISC-V 64 in `.rela` sections. [`elf`]
+//! writes and links them as those of the 64-bit targets.
 //!
 //! WebAssembly is apart: its addresses are 32 bits, but its backend keeps the
 //! 8 bytes of the IR for a `ptr` in memory (it widens and narrows them at
 //! loads and stores), so that its layout is that of the 64-bit targets.
 //!
-//! An `i64` does not fit a register of i686: its backend keeps one in a pair
-//! of 32-bit registers, and calls functions it adds to the object for what
-//! the instruction set cannot do on such pairs (division).
+//! An `i64` does not fit a register of i686 or RISC-V 32: their backends
+//! keep one in a pair of 32-bit registers, and call functions they add to the
+//! object for what the instruction set cannot do on such pairs (division,
+//! and on RISC-V 32 the conversions between `i64` and floats; see
+//! [`int64`]).
 
 pub mod coff;
 pub mod darwin;
 pub mod elf;
+pub mod int64;
 pub mod ld64;
 pub mod linkopt;
 pub mod macho;
@@ -65,10 +69,13 @@ pub enum Arch {
     /// 32-bit x86 (the P6 generation, with SSE2): the System V i386
     /// conventions, 32-bit addresses.
     I686,
+    /// RISC-V of 32 bits (RV32IMAFD): the ILP32D conventions, 32-bit
+    /// addresses.
+    Riscv32,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 12] = [
+    pub const ALL: [Arch; 13] = [
         Arch::X86_64,
         Arch::Aarch64,
         Arch::Riscv64,
@@ -81,6 +88,7 @@ impl Arch {
         Arch::Ppc64,
         Arch::Sparc64,
         Arch::I686,
+        Arch::Riscv32,
     ];
 
     pub fn name(self) -> &'static str {
@@ -97,6 +105,7 @@ impl Arch {
             Arch::Ppc64 => "ppc64",
             Arch::Sparc64 => "sparc64",
             Arch::I686 => "i686",
+            Arch::Riscv32 => "riscv32",
         }
     }
 
@@ -114,6 +123,7 @@ impl Arch {
             "ppc64" | "powerpc64" => Some(Arch::Ppc64),
             "sparc64" | "sparcv9" => Some(Arch::Sparc64),
             "i686" | "i586" | "i486" | "i386" | "x86" => Some(Arch::I686),
+            "riscv32" | "riscv32gc" | "riscv32imafd" | "riscv32imafdc" => Some(Arch::Riscv32),
             _ => None,
         }
     }
@@ -138,12 +148,12 @@ impl Arch {
     }
 
     /// The bits of an address of the architecture, which a `ptr` holds and
-    /// takes in memory: 32 on i686, 64 elsewhere. WebAssembly counts as 64:
+    /// takes in memory: 32 on i686 and RISC-V 32, 64 elsewhere. WebAssembly counts as 64:
     /// its addresses are 32 bits, but a `ptr` keeps its 8 bytes in memory
     /// there.
     pub fn pointer_bits(self) -> u32 {
         match self {
-            Arch::I686 => 32,
+            Arch::I686 | Arch::Riscv32 => 32,
             _ => 64,
         }
     }
@@ -569,6 +579,8 @@ mod tests {
         assert_eq!(t("wasm32").as_deref(), Some("wasm32"));
         assert_eq!(t("i686-unknown-linux-gnu").as_deref(), Some("i686-linux"));
         assert_eq!(t("i386").as_deref(), Some("i686-linux"));
+        assert_eq!(t("riscv32-unknown-linux-gnu").as_deref(), Some("riscv32-linux"));
+        assert_eq!(t("riscv32gc-linux").as_deref(), Some("riscv32-linux"));
         assert_eq!(t("sparc-linux"), None);
     }
 }

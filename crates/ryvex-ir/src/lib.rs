@@ -129,7 +129,7 @@ impl ByteOrder {
 /// The IR text does not change with the layout: a `ptr` is the same type on
 /// every target, an address that verification treats as 64 bits wide (it is
 /// `bitcast` to and from `i64`, `zext`ed from and `trunc`ated to narrower
-/// integers). On a target whose addresses are 32 bits (i686), a `ptr` holds
+/// integers). On a target whose addresses are 32 bits (i686, RISC-V 32), a `ptr` holds
 /// 32 bits:
 ///
 /// - it takes 4 bytes in memory: a `load` or a `store` of a `ptr` reads or
@@ -165,7 +165,7 @@ impl DataLayout {
     pub const LP64: DataLayout = DataLayout { order: ByteOrder::Little, pointer_bytes: 8 };
     /// Big-endian, 64-bit pointers: s390x, SPARC64, MIPS64, PowerPC64.
     pub const LP64_BIG: DataLayout = DataLayout { order: ByteOrder::Big, pointer_bytes: 8 };
-    /// Little-endian, 32-bit pointers: i686.
+    /// Little-endian, 32-bit pointers: i686, RISC-V 32.
     pub const ILP32: DataLayout = DataLayout { order: ByteOrder::Little, pointer_bytes: 4 };
 
     pub const fn new(order: ByteOrder, pointer_bytes: u32) -> DataLayout {

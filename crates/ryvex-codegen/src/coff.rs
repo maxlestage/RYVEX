@@ -120,7 +120,8 @@ pub fn machine(arch: Arch) -> Result<u16> {
         | Arch::Mips64
         | Arch::Ppc64
         | Arch::Sparc64
-        | Arch::I686 => Err(Error(format!("no PE/COFF objects for {}", arch.name()))),
+        | Arch::I686
+        | Arch::Riscv32 => Err(Error(format!("no PE/COFF objects for {}", arch.name()))),
     }
 }
 

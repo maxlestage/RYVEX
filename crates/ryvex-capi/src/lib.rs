@@ -124,6 +124,7 @@ pub mod consts {
     pub const RYVEX_ARCH_PPC64: u32 = 9;
     pub const RYVEX_ARCH_SPARC64: u32 = 10;
     pub const RYVEX_ARCH_I686: u32 = 11;
+    pub const RYVEX_ARCH_RISCV32: u32 = 12;
     // ryvex_opt_level_t
     pub const RYVEX_O0: u32 = 0;
     pub const RYVEX_O1: u32 = 1;

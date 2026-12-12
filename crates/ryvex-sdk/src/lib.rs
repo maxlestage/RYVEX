@@ -165,6 +165,7 @@ pub mod backend {
             Arch::Ppc64 => Some(&ryvex_ppc64::Ppc64be),
             Arch::Sparc64 => Some(&ryvex_sparc64::Sparc64),
             Arch::I686 => Some(&ryvex_x86::I686),
+            Arch::Riscv32 => Some(&ryvex_rv32::Rv32),
             Arch::Wasm32 => None,
         }
     }

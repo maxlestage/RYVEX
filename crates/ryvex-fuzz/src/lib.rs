@@ -6,7 +6,8 @@
 //! them with each Linux backend at each level asked, run natively or under
 //! qemu-user, and to WebAssembly, run in Node.js: every run must write the
 //! same bytes and end with the same
-//! status as the interpreter. A program that does not is reduced
+//! status as the interpreter, told the byte order and the width of the
+//! pointers of the target (4 bytes on RISC-V 32). A program that does not is reduced
 //! ([`reduce`]) and reported with its seed.
 //!
 //! [`llvm`] compares RYVEX with LLVM itself: random C programs
@@ -70,24 +71,33 @@ impl fmt::Display for Behavior {
 /// Where a program is run besides the plain interpreter.
 #[derive(Clone, Copy, Debug)]
 pub enum Stage {
-    /// The interpreter, after the optimizer for a target of this byte order.
-    Optimizer(Level, ByteOrder),
+    /// The interpreter, after the optimizer for a target of this byte order
+    /// and width of pointers.
+    Optimizer(Level, DataLayout),
     /// An executable of a backend, after the optimizer.
     Native(&'static Target, Level),
 }
 
 impl Stage {
     pub fn order(&self) -> ByteOrder {
+        self.layout().order
+    }
+
+    /// The memory the interpreter is told of, for what the stage must do.
+    pub fn layout(&self) -> DataLayout {
         match self {
-            Stage::Optimizer(_, order) => *order,
-            Stage::Native(t, _) => t.order,
+            Stage::Optimizer(_, layout) => *layout,
+            Stage::Native(t, _) => t.layout,
         }
     }
 
     pub fn name(&self) -> String {
         match self {
-            Stage::Optimizer(level, ByteOrder::Little) => format!("interpreter {level:?}"),
-            Stage::Optimizer(level, ByteOrder::Big) => format!("interpreter {level:?} big-endian"),
+            Stage::Optimizer(level, layout) => {
+                let order = if layout.order == ByteOrder::Big { " big-endian" } else { "" };
+                let width = if layout.pointer_bytes == 4 { " 32-bit pointers" } else { "" };
+                format!("interpreter {level:?}{order}{width}")
+            }
             Stage::Native(t, level) => format!("{} {level:?}", t.name),
         }
     }
@@ -105,10 +115,10 @@ fn catching<T>(what: &str, f: impl FnOnce() -> T) -> Result<T, String> {
     })
 }
 
-/// What the interpreter makes of `main`, memory in the byte order given; an
-/// error when it cannot run the program to its end.
-pub fn interpret(m: &Module, order: ByteOrder, fuel: u64) -> Result<Behavior, String> {
-    let out = interp::run_in(order, m, "main", &[], fuel).map_err(|e| e.message)?;
+/// What the interpreter makes of `main`, memory in the byte order (or the
+/// data layout) given; an error when it cannot run the program to its end.
+pub fn interpret(m: &Module, layout: impl Into<DataLayout>, fuel: u64) -> Result<Behavior, String> {
+    let out = interp::run_in(layout, m, "main", &[], fuel).map_err(|e| e.message)?;
     Ok(Behavior { stdout: out.stdout, status: Ok(out.code as u8) })
 }
 
@@ -125,15 +135,15 @@ pub fn optimized(m: &Module, level: Level, layout: impl Into<DataLayout>) -> Res
 /// Runs `m` as `stage` says.
 pub fn run_stage(m: &Module, stage: Stage, fuel: u64, limit: Duration) -> Behavior {
     let o = match stage {
-        Stage::Optimizer(level, order) | Stage::Native(&Target { order, .. }, level) => {
-            match optimized(m, level, order) {
+        Stage::Optimizer(level, layout) | Stage::Native(&Target { layout, .. }, level) => {
+            match optimized(m, level, layout) {
                 Ok(o) => o,
                 Err(e) => return Behavior::failed(e),
             }
         }
     };
     match stage {
-        Stage::Optimizer(_, order) => interpret(&o, order, fuel)
+        Stage::Optimizer(_, layout) => interpret(&o, layout, fuel)
             .unwrap_or_else(|e| Behavior::failed(format!("interpreter: on the optimized program: {e}"))),
         Stage::Native(t, _) => {
             let exe = match catching("compile", || t.compile(&o)) {
@@ -292,9 +302,17 @@ impl Options {
     /// The stages to check, the cheapest first.
     pub fn stages(&self) -> Vec<Stage> {
         let mut stages = vec![];
-        for order in [ByteOrder::Little, ByteOrder::Big] {
+        // The layouts of 64-bit pointers in both orders, and those of the
+        // targets.
+        let mut layouts = vec![DataLayout::LP64, DataLayout::LP64_BIG];
+        for t in &self.targets {
+            if !layouts.contains(&t.layout) {
+                layouts.push(t.layout);
+            }
+        }
+        for layout in layouts {
             for level in [Level::O1, Level::O2] {
-                stages.push(Stage::Optimizer(level, order));
+                stages.push(Stage::Optimizer(level, layout));
             }
         }
         for &level in &self.levels {
@@ -355,14 +373,14 @@ fn par_map<T: Sync, R: Send>(items: &[T], jobs: usize, f: impl Fn(&T) -> R + Syn
 /// Reduces a program that differs on `stage`: smaller programs that the
 /// interpreter runs to the end and that still differ there in the same way.
 pub fn reduce_for(m: &Module, stage: Stage, limit: Duration) -> Module {
-    let order = stage.order();
-    if interpret(m, order, FUEL).is_err() {
+    let layout = stage.layout();
+    if interpret(m, layout, FUEL).is_err() {
         return m.clone();
     }
     let original = run_stage(m, stage, FUEL, limit).class().to_string();
     let budget = if matches!(stage, Stage::Optimizer(..)) { 20_000 } else { 3_000 };
     let fails = |cand: &Module| {
-        let Ok(want) = interpret(cand, order, FUEL) else { return false };
+        let Ok(want) = interpret(cand, layout, FUEL) else { return false };
         let got = run_stage(cand, stage, FUEL, limit);
         got != want && got.class() == original
     };
@@ -373,6 +391,14 @@ pub fn reduce_for(m: &Module, stage: Stage, limit: Duration) -> Module {
 pub fn fuzz(opts: &Options) -> Report {
     let mut report = Report::default();
     let stages = opts.stages();
+    // The layouts the stages run in, each program interpreted in each.
+    let mut layouts: Vec<DataLayout> = vec![];
+    for stage in &stages {
+        if !layouts.contains(&stage.layout()) {
+            layouts.push(stage.layout());
+        }
+    }
+    let layout_index = |layout: DataLayout| layouts.iter().position(|&l| l == layout).expect("a layout of a stage");
     let seeds: Vec<u64> = opts.seeds.clone().collect();
     for chunk in seeds.chunks(opts.batch) {
         let mut batch: Vec<(u64, Module)> = vec![];
@@ -391,15 +417,16 @@ pub fn fuzz(opts: &Options) -> Report {
             }
             batch.push((seed, m));
         }
-        // The programs the interpreter finishes, with what they do.
+        // The programs the interpreter finishes, with what they do in each
+        // layout.
         let wants = par_map(&batch, opts.jobs, |(_, m)| {
-            (interpret(m, ByteOrder::Little, FUEL), interpret(m, ByteOrder::Big, FUEL))
+            layouts.iter().map(|&layout| interpret(m, layout, FUEL)).collect::<Result<Vec<_>, _>>()
         });
         let mut kept = vec![];
         for ((seed, m), want) in batch.into_iter().zip(wants) {
             match want {
-                (Ok(little), Ok(big)) => kept.push((seed, m, little, big)),
-                (Err(e), _) | (_, Err(e)) => {
+                Ok(wants) => kept.push((seed, m, wants)),
+                Err(e) => {
                     if !e.contains("out of fuel") && !e.contains("nested calls") {
                         report.failures.push(Failure {
                             seeds: vec![seed],
@@ -421,19 +448,19 @@ pub fn fuzz(opts: &Options) -> Report {
         report.programs += kept.len() as u64;
         let combined = combine(&kept.iter().map(|p| &p.1).collect::<Vec<_>>());
         let fuel = FUEL * kept.len() as u64;
-        let want_little = interpret(&combined, ByteOrder::Little, fuel);
-        let want_big = interpret(&combined, ByteOrder::Big, fuel);
+        let combined_wants: Vec<_> = layouts.iter().map(|&layout| interpret(&combined, layout, fuel)).collect();
         // Each stage on the whole batch, then on each program of a batch
         // that differs.
         let found: Vec<Vec<(u64, Behavior, Behavior)>> = par_map(&stages, opts.jobs, |&stage| {
-            let want = if stage.order() == ByteOrder::Big { &want_big } else { &want_little };
+            let at = layout_index(stage.layout());
+            let want = &combined_wants[at];
             let got = run_stage(&combined, stage, fuel, opts.limit);
             if want.as_ref().is_ok_and(|w| *w == got) {
                 return vec![];
             }
             let mut bad = vec![];
-            for (seed, m, little, big) in &kept {
-                let want = if stage.order() == ByteOrder::Big { big } else { little };
+            for (seed, m, wants) in &kept {
+                let want = &wants[at];
                 let got = run_stage(m, stage, FUEL, opts.limit);
                 if got != *want {
                     bad.push((*seed, want.clone(), got));
@@ -471,7 +498,7 @@ pub fn fuzz(opts: &Options) -> Report {
             let m = &kept.iter().find(|p| p.0 == *seed).expect("a program of the batch").1;
             let limit = opts.limit.min(Duration::from_secs(10));
             let module = if opts.reduce { reduce_for(m, stage, limit) } else { m.clone() };
-            let expected = interpret(&module, stage.order(), FUEL).unwrap_or(want);
+            let expected = interpret(&module, stage.layout(), FUEL).unwrap_or(want);
             let actual = run_stage(&module, stage, FUEL, limit);
             Failure { seeds: vec![*seed], stages, stage: stage.name(), expected, actual, module }
         });

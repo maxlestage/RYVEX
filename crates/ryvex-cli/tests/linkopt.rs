@@ -79,6 +79,7 @@ fn runner(target: &str) -> Option<Option<String>> {
     }
     let qemu = match target {
         "i686" => "qemu-i386".to_string(),
+        "riscv32" => "qemu-riscv32".to_string(),
         "ppc64le" => "qemu-ppc64le".to_string(),
         _ => format!("qemu-{target}"),
     };
@@ -250,9 +251,15 @@ fn the_executable_is_optimized_after_linking() {
         "export fn @unused(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = add v0, v0\n  ret v1\n}\n\
          export fn @main() -> i32 {\nb0:\n  v0:i32 = iconst 7\n  ret v0\n}\n",
     );
-    for (target, file) in
-        [("x86_64", &src), ("s390x", &src), ("mips64el", &src), ("i686", &ir), ("ppc64", &src), ("x86_64", &ir)]
-    {
+    for (target, file) in [
+        ("x86_64", &src),
+        ("s390x", &src),
+        ("mips64el", &src),
+        ("i686", &ir),
+        ("riscv32", &ir),
+        ("ppc64", &src),
+        ("x86_64", &ir),
+    ] {
         let p = |name: &str| dir.path(&format!("{target}-{name}")).to_str().unwrap().to_string();
         let command = if file == &ir { vec!["ir", "build"] } else { vec!["cc"] };
         let build = |extra: &[&str], out: &str| {

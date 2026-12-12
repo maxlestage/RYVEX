@@ -60,7 +60,7 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
                                  without --pass, they run after the optimizer
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
                [--target ARCH]   with memory as this architecture has it (its byte order,
-                                 4-byte pointers on i686)
+                                 4-byte pointers on i686 and riscv32)
                [--trace]         print each instruction executed and its value
   ryvex ir debug FILE            debug in the reference interpreter (breakpoints, step,
                                  print, backtrace, memory; `help` lists the commands)
@@ -107,7 +107,9 @@ big-endian target its loads and stores reverse the bytes.
 Options of build:
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
                    loongarch64, ppc64le, ppc64, mips64el, mips64, s390x, sparc64,
-                   i686 (32-bit x86, ELF32; files of the RYVEX IR only), wasm32; or an architecture and a system:
+                   i686 (32-bit x86, ELF32; files of the RYVEX IR only),
+                   riscv32 (RV32IMAFD, ELF32; files of the RYVEX IR only), wasm32;
+                   or an architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),
                    x86_64-linux...;
@@ -342,7 +344,7 @@ pub(crate) fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, S
 }
 
 /// The importers write modules for targets of 64-bit pointers: a file of
-/// another language is refused for i686.
+/// another language is refused for i686 and RISC-V 32.
 fn refuse_import(path: &str, arch: ryvex_codegen::Arch) -> Result<(), String> {
     let language = if path.ends_with(".wasm") {
         "a WebAssembly module"
@@ -773,7 +775,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     } else if crate::incremental::per_function(target) {
         linked(&mut || incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0))?
     } else if link_options.is_some() {
-        // i686: what the module makes whole is kept without the options of
+        // i686, RISC-V 32: what the module makes whole is kept without the options of
         // the linker; built again with them.
         linked(&mut || crate::targets::compile_for(&m, target, object).map_err(|e| e.0))?
     } else {

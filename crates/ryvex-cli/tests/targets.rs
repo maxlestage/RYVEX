@@ -371,3 +371,59 @@ b0:
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("LLVM IR is not imported for i686"), "{err}");
 }
+
+/// riscv32: `run`, `opt` and `build` with 32-bit pointers, ELF32 executables
+/// that run under qemu-riscv32; files of other languages are refused for it.
+#[test]
+fn riscv32_has_pointers_of_32_bits() {
+    let dir = TempDir::new("riscv32");
+    // A `ptr` stored over 8 bytes of ones takes 4 of them; 2^32 - 1 + 1
+    // wraps to 0.
+    let text = "export fn @main() -> i32 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i64 = iconst -1
+  store v1, v0
+  v2:ptr = iconst 4294967295
+  v3:ptr = iconst 1
+  v4:ptr = add v2, v3
+  store v4, v0
+  v5:i64 = load v0
+  v6:i64 = iconst 32
+  v7:i64 = lshr v5, v6
+  v8:i32 = trunc v7
+  v9:i64 = bitcast v4
+  v10:i32 = trunc v9
+  v11:i32 = iconst 7
+  v12:i32 = and v8, v11
+  v13:i32 = add v12, v10
+  ret v13
+}
+";
+    std::fs::write(dir.0.join("p.ry-ir"), text).unwrap();
+    let qemu = Command::new("qemu-riscv32").arg("-version").output().is_ok_and(|o| o.status.success());
+    for level in ["-O0", "-O1", "-O2"] {
+        assert_eq!(ryvex(&dir.0, &["run", "p.ry-ir", "--target", "riscv32", level]).1, Some(7), "run {level}");
+        assert_eq!(ryvex(&dir.0, &["run", "p.ry-ir", "--target", "x86_64", level]).1, Some(1), "run {level}");
+        let exe = format!("p{level}");
+        assert_eq!(ryvex(&dir.0, &["build", "p.ry-ir", "--target", "riscv32", level, "-o", &exe]).1, Some(0));
+        let bytes = std::fs::read(dir.0.join(&exe)).unwrap();
+        // ELFCLASS32, EM_RISCV, the double-float ABI.
+        assert_eq!((bytes[4], u16::from_le_bytes([bytes[18], bytes[19]])), (1, 243));
+        assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 4);
+        if qemu {
+            let out = Command::new("qemu-riscv32").arg(dir.0.join(&exe)).output().unwrap();
+            assert_eq!(out.status.code(), Some(7), "built at {level}");
+        }
+    }
+    let (text, status) = ryvex(&dir.0, &["opt", "p.ry-ir", "--target", "riscv32"]);
+    assert_eq!(status, Some(0));
+    // The sum of the two addresses is folded modulo 2^32.
+    assert!(!text.contains("4294967296"), "{text}");
+    // Other languages are refused, with the reason.
+    std::fs::write(dir.0.join("m.ll"), "target triple = \"riscv32-unknown-linux-gnu\"\n").unwrap();
+    let out =
+        Command::new(env!("CARGO_BIN_EXE_ryvex")).args(["ir", "build", "m.ll"]).current_dir(&dir.0).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("LLVM IR is not imported for riscv32"), "{err}");
+}

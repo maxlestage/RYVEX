@@ -1,6 +1,6 @@
 //! DWARF line information on every ELF target of RYVEX: x86-64, AArch64,
 //! RISC-V 64, LoongArch64, PowerPC64 (both byte orders), MIPS64 (both),
-//! s390x, SPARC64 and i686.
+//! s390x, SPARC64, i686 and RISC-V 32.
 //!
 //! For each target, the sample program is compiled with its lines, and:
 //!
@@ -385,4 +385,6 @@ targets! {
         Some("qemu-sparc64"), 43, None;
     i686: Arch::I686, ryvex_x86::compile_executable, |m| ryvex_x86::I686.compile(m), Some("qemu-i386"), 3,
         Some(Lldb::Unwinds);
+    riscv32: Arch::Riscv32, ryvex_rv32::compile_executable, |m| ryvex_rv32::Rv32.compile(m), Some("qemu-riscv32"), 243,
+        None;
 }

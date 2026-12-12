@@ -255,7 +255,7 @@ pub fn run_big(f: &mut Function) -> bool {
     run_for(f, ByteOrder::Big)
 }
 
-/// [`run`], for a little-endian target of 32-bit pointers (i686): the entry
+/// [`run`], for a little-endian target of 32-bit pointers (i686, RISC-V 32): the entry
 /// the pass lists use.
 pub fn run_ilp32(f: &mut Function) -> bool {
     run_for(f, DataLayout::ILP32)

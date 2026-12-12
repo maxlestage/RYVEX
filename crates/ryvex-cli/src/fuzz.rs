@@ -32,8 +32,8 @@ usage: ryvex fuzz [--against interpreter|llvm] [--seeds A..B|N] [--target T,...|
 
   --seeds A..B     the programs of the seeds A to B-1 (N: 0..N; default 0..100)
   --target T,...   targets by name (x86_64, aarch64, riscv64, loongarch64, powerpc64le,
-                   powerpc64, mips64el, mips64, s390x, sparc64, and wasm32 against the
-                   interpreter), or all; default: all against the interpreter, x86_64 against llvm
+                   powerpc64, mips64el, mips64, s390x, sparc64, and riscv32 and wasm32 against
+                   the interpreter), or all; default: all against the interpreter, x86_64 against llvm
   --levels 0,2     the levels of RYVEX (default 0,1,2 against the interpreter, 0,2 against llvm)
   --batch N        programs per executable
   --time SECS      start no new batch after SECS seconds

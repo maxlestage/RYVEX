@@ -1,6 +1,12 @@
 //! RISC-V 64 machine instructions (RV64IMAFD, without compressed forms), and
 //! their encoding.
 //!
+//! The RISC-V 32 backend (`ryvex-rv32`) writes its code with the same
+//! instructions and the same [`Asm`], made by [`Asm::rv32`]: there an integer
+//! register has 32 bits, a constant is one of 32 bits, [`Width::X`] reads and
+//! writes 4 bytes, and the instructions only RV64 has (`ld`, `sd`, the `*w`
+//! operations, the conversions of 64-bit integers) are never asked for.
+//!
 //! Registers are numbered 0 to 31 for `x0` to `x31` and 32 to 63 for `f0` to
 //! `f31`. Two integer registers, `t3` and `t4`, are never given by the
 //! allocator: pseudo-instructions and far addresses use them as temporaries.
@@ -91,6 +97,9 @@ pub enum AluOp {
     Or,
     And,
     Mul,
+    /// The upper half of the unsigned product (RISC-V 32 multiplies the
+    /// halves of 64-bit integers with it).
+    Mulhu,
     Addw,
     Subw,
     Sllw,
@@ -114,6 +123,7 @@ impl AluOp {
             AluOp::Or => (0x33, 6, 0),
             AluOp::And => (0x33, 7, 0),
             AluOp::Mul => (0x33, 0, 1),
+            AluOp::Mulhu => (0x33, 3, 1),
             AluOp::Addw => (0x3b, 0, 0),
             AluOp::Subw => (0x3b, 0, 0x20),
             AluOp::Sllw => (0x3b, 1, 0),
@@ -273,7 +283,8 @@ const RNE: u32 = 0;
 /// Round towards zero.
 const RTZ: u32 = 1;
 
-/// How a value of the frame is read or written: 64-bit integer, `f32`, `f64`.
+/// How a value of the frame is read or written: an integer register (64
+/// bits, or 32 on RISC-V 32), `f32`, `f64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {
     X,
@@ -288,6 +299,9 @@ pub enum FrameRef {
     Spill(u32),
     /// The n-th 8-byte argument passed on the stack to this function.
     InArg(u32),
+    /// The bytes of the arguments passed on the stack to this function,
+    /// this many from the first (RISC-V 32, whose words are of 4 bytes).
+    InArgAt(u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -570,6 +584,7 @@ impl Frame {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
             FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
             FrameRef::InArg(i) => 8 * i as i32,
+            FrameRef::InArgAt(b) => b as i32,
         }
     }
 
@@ -679,6 +694,8 @@ pub struct Asm {
     /// index of their landing block in place of a landing pad) and the
     /// rules, in DWARF numbers (those of the registers here).
     pub unwind: Unwind,
+    /// Code for RISC-V 32: registers and constants of 32 bits.
+    pub xlen32: bool,
 }
 
 impl Asm {
@@ -691,7 +708,18 @@ impl Asm {
             forms,
             site: 0,
             unwind: Unwind::default(),
+            xlen32: false,
         }
+    }
+
+    /// An assembler for RISC-V 32 (RV32IMAFD).
+    pub fn rv32(blocks: usize, forms: Vec<u8>) -> Asm {
+        Asm { xlen32: true, ..Asm::new(blocks, forms) }
+    }
+
+    /// The bits of an integer register.
+    fn xlen(&self) -> i32 {
+        if self.xlen32 { 32 } else { 64 }
     }
 
     /// A rule of the unwinder that holds from the next instruction.
@@ -719,7 +747,7 @@ impl Asm {
     fn alu_imm(&mut self, op: ImmOp, rd: u8, rs: u8, imm: i32) {
         let (opc, f3, extra) = op.code();
         if op.is_shift() {
-            let max = if opc == 0x1b { 32 } else { 64 };
+            let max = if opc == 0x1b { 32 } else { self.xlen() };
             assert!((0..max).contains(&imm), "shift by {imm}");
             self.word(enc_i(opc, rd, f3, rs, 0) | (((imm | extra) as u32) << 20))
         } else {
@@ -734,10 +762,20 @@ impl Asm {
     }
 
     /// Any 64-bit constant into `rd`: `lui` and `addiw` for 32 bits, and
-    /// above, the constant without its low 12 bits, shifted into place.
+    /// above, the constant without its low 12 bits, shifted into place. On
+    /// RISC-V 32, the low 32 bits of `x`, by `lui` and `addi`.
     pub fn li(&mut self, rd: u8, x: i64) {
+        let x = if self.xlen32 { x as i32 as i64 } else { x };
         if fits12(x) {
             return self.addi(rd, ZERO, x as i32);
+        }
+        if self.xlen32 {
+            let (hi, lo) = hi_lo(x);
+            self.word(enc_u(0x37, rd, hi));
+            if lo != 0 {
+                self.addi(rd, rd, lo);
+            }
+            return;
         }
         if i32::try_from(x).is_ok() {
             let (hi, lo) = hi_lo(x);
@@ -787,7 +825,10 @@ impl Asm {
 
     pub fn load_w(&mut self, w: Width, rd: u8, base: u8, off: i32) {
         match w {
-            Width::X => self.mem(base, off, |b, o| enc_i(0x03, rd, LoadOp::Ld as u32, b, o)),
+            Width::X => {
+                let op = if self.xlen32 { LoadOp::Lw } else { LoadOp::Ld };
+                self.mem(base, off, |b, o| enc_i(0x03, rd, op as u32, b, o))
+            }
             Width::S => self.mem(base, off, |b, o| enc_i(0x07, rd, 2, b, o)),
             Width::D => self.mem(base, off, |b, o| enc_i(0x07, rd, 3, b, o)),
         }
@@ -795,7 +836,10 @@ impl Asm {
 
     pub fn store_w(&mut self, w: Width, rs: u8, base: u8, off: i32) {
         match w {
-            Width::X => self.mem(base, off, |b, o| enc_s(0x23, StoreOp::Sd as u32, b, rs, o)),
+            Width::X => {
+                let op = if self.xlen32 { StoreOp::Sw } else { StoreOp::Sd };
+                self.mem(base, off, |b, o| enc_s(0x23, op as u32, b, rs, o))
+            }
             Width::S => self.mem(base, off, |b, o| enc_s(0x27, 2, b, rs, o)),
             Width::D => self.mem(base, off, |b, o| enc_s(0x27, 3, b, rs, o)),
         }
@@ -875,11 +919,12 @@ impl Asm {
 
     /// The zero-extension of the low `bits` of `rd`.
     fn zext(&mut self, rd: u8, bits: u32) {
+        let xlen = self.xlen();
         match bits {
             8 => self.alu_imm(ImmOp::Andi, rd, rd, 255),
-            16 | 32 => {
-                self.alu_imm(ImmOp::Slli, rd, rd, 64 - bits as i32);
-                self.alu_imm(ImmOp::Srli, rd, rd, 64 - bits as i32);
+            16 | 32 if (bits as i32) < xlen => {
+                self.alu_imm(ImmOp::Slli, rd, rd, xlen - bits as i32);
+                self.alu_imm(ImmOp::Srli, rd, rd, xlen - bits as i32);
             }
             _ => {}
         }
@@ -1022,15 +1067,19 @@ impl Asm {
 
     /// Float to integer: `fcvt` towards zero saturates, but gives the maximum
     /// for NaN; a mask from `feq src, src` makes it 0. Below 32 bits, the
-    /// 64-bit result is clamped to the range of the type.
+    /// 64-bit result (32-bit on RISC-V 32) is clamped to the range of the
+    /// type.
     fn f_to_i(&mut self, double: bool, signed: bool, bits: u32, dst: u8, src: u8) {
         self.word(enc_fp(0x14, double, AT, src, src, FCmpOp::Eq as u32));
         let kind = match (bits, signed) {
             (32, true) => IntKind::W,
             (32, false) => IntKind::Wu,
+            (b, true) if self.xlen32 && b < 32 => IntKind::W,
+            (b, false) if self.xlen32 && b < 32 => IntKind::Wu,
             (_, true) => IntKind::L,
             (_, false) => IntKind::Lu,
         };
+        assert!(!self.xlen32 || bits <= 32, "a conversion to {bits} bits on RISC-V 32");
         self.word(enc_fp(0x18, double, dst, src, kind as u8, RTZ));
         if bits < 32 {
             let max = if signed { (1i64 << (bits - 1)) - 1 } else { (1i64 << bits) - 1 };

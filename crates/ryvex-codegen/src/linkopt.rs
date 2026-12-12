@@ -724,7 +724,9 @@ mod tests {
         assert!(again.len() < exe.len());
         let plain = crate::elf::link_executable(&[obj], "start").unwrap();
         assert!(relink(&plain, &Options::all()).unwrap_err().0.contains("--emit-relocs"));
-        for arch in [crate::Arch::I686, crate::Arch::S390x, crate::Arch::Mips64, crate::Arch::Aarch64] {
+        for arch in
+            [crate::Arch::I686, crate::Arch::Riscv32, crate::Arch::S390x, crate::Arch::Mips64, crate::Arch::Aarch64]
+        {
             let functions = vec![function("start", &[0; 8], &[]), function("unused", &[0; 8], &[])];
             let obj = Object { arch, os: crate::Os::Linux, functions, data: vec![table()] };
             let (exe, _) = crate::elf::link_executable_with(&[obj], "start", Some(&keep)).unwrap();

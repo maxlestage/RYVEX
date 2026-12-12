@@ -2,7 +2,7 @@
 //! natively on the machine that runs the tests when it is the target,
 //! under qemu-user otherwise; WebAssembly modules in Node.js.
 
-use ryvex_ir::{ByteOrder, Module};
+use ryvex_ir::{ByteOrder, DataLayout, Module};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,7 +14,9 @@ pub struct Target {
     pub name: &'static str,
     /// What runs its executables: a qemu-user emulator, or `node`.
     pub runner: &'static str,
-    pub order: ByteOrder,
+    /// Its byte order and the width of its pointers, which the interpreter
+    /// and the optimizer are told.
+    pub layout: DataLayout,
     compile: fn(&Module) -> Result<Vec<u8>, String>,
 }
 
@@ -27,43 +29,36 @@ impl std::fmt::Debug for Target {
 const fn target(
     name: &'static str,
     runner: &'static str,
-    order: ByteOrder,
+    layout: DataLayout,
     compile: fn(&Module) -> Result<Vec<u8>, String>,
 ) -> Target {
-    Target { name, runner, order, compile }
+    Target { name, runner, layout, compile }
 }
 
-/// Every Linux target, x86-64 first, and WebAssembly.
-pub static TARGETS: [Target; 11] = [
-    target("x86_64", "qemu-x86_64", ByteOrder::Little, |m| ryvex_x64::compile_executable(m).map_err(|e| e.to_string())),
-    target("aarch64", "qemu-aarch64", ByteOrder::Little, |m| {
-        ryvex_a64::compile_executable(m).map_err(|e| e.to_string())
-    }),
-    target("riscv64", "qemu-riscv64", ByteOrder::Little, |m| {
-        ryvex_rv64::compile_executable(m).map_err(|e| e.to_string())
-    }),
-    target("loongarch64", "qemu-loongarch64", ByteOrder::Little, |m| {
-        ryvex_la64::compile_executable(m).map_err(|e| e.to_string())
-    }),
-    target("powerpc64le", "qemu-ppc64le", ByteOrder::Little, |m| {
-        ryvex_ppc64::compile_executable(m).map_err(|e| e.to_string())
-    }),
-    target("powerpc64", "qemu-ppc64", ByteOrder::Big, |m| {
+const LITTLE: DataLayout = DataLayout::LP64;
+const BIG: DataLayout = DataLayout::LP64_BIG;
+
+/// Every Linux target, x86-64 first, and WebAssembly. The 32-bit targets
+/// (RISC-V 32) are checked against the interpreter of 32-bit pointers.
+pub static TARGETS: [Target; 12] = [
+    target("x86_64", "qemu-x86_64", LITTLE, |m| ryvex_x64::compile_executable(m).map_err(|e| e.to_string())),
+    target("aarch64", "qemu-aarch64", LITTLE, |m| ryvex_a64::compile_executable(m).map_err(|e| e.to_string())),
+    target("riscv64", "qemu-riscv64", LITTLE, |m| ryvex_rv64::compile_executable(m).map_err(|e| e.to_string())),
+    target("loongarch64", "qemu-loongarch64", LITTLE, |m| ryvex_la64::compile_executable(m).map_err(|e| e.to_string())),
+    target("powerpc64le", "qemu-ppc64le", LITTLE, |m| ryvex_ppc64::compile_executable(m).map_err(|e| e.to_string())),
+    target("powerpc64", "qemu-ppc64", BIG, |m| {
         ryvex_ppc64::compile_executable_in(ByteOrder::Big, m).map_err(|e| e.to_string())
     }),
-    target("mips64el", "qemu-mips64el", ByteOrder::Little, |m| {
-        ryvex_mips64::compile_executable(m).map_err(|e| e.to_string())
-    }),
-    target("mips64", "qemu-mips64", ByteOrder::Big, |m| {
+    target("mips64el", "qemu-mips64el", LITTLE, |m| ryvex_mips64::compile_executable(m).map_err(|e| e.to_string())),
+    target("mips64", "qemu-mips64", BIG, |m| {
         ryvex_mips64::compile_executable_in(ByteOrder::Big, m).map_err(|e| e.to_string())
     }),
-    target("s390x", "qemu-s390x", ByteOrder::Big, |m| ryvex_s390x::compile_executable(m).map_err(|e| e.to_string())),
-    target("sparc64", "qemu-sparc64", ByteOrder::Big, |m| {
-        ryvex_sparc64::compile_executable(m).map_err(|e| e.to_string())
+    target("s390x", "qemu-s390x", BIG, |m| ryvex_s390x::compile_executable(m).map_err(|e| e.to_string())),
+    target("sparc64", "qemu-sparc64", BIG, |m| ryvex_sparc64::compile_executable(m).map_err(|e| e.to_string())),
+    target("riscv32", "qemu-riscv32", DataLayout::ILP32, |m| {
+        ryvex_rv32::compile_executable(m).map_err(|e| e.to_string())
     }),
-    target("wasm32", "node", ByteOrder::Little, |m| {
-        ryvex_wasm::compile_module(&with_host_read(m)).map_err(|e| e.to_string())
-    }),
+    target("wasm32", "node", LITTLE, |m| ryvex_wasm::compile_module(&with_host_read(m)).map_err(|e| e.to_string())),
 ];
 
 /// The name of the host function that reads the input in WebAssembly, which
@@ -153,7 +148,8 @@ impl Target {
         cfg!(target_os = "linux")
             && self.runner.starts_with("qemu-")
             && self.name.trim_end_matches("le") == std::env::consts::ARCH
-            && (self.order == ByteOrder::Little) == cfg!(target_endian = "little")
+            && (self.layout.order == ByteOrder::Little) == cfg!(target_endian = "little")
+            && self.layout.pointer_bytes as usize == std::mem::size_of::<usize>()
     }
 
     /// Whether its executables can run here.

@@ -211,6 +211,7 @@ fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
         Arch::Ppc64 => "powerpc64-linux-gnu",
         Arch::Sparc64 => "sparc64-linux-gnu",
         Arch::I686 => "i386-linux-gnu",
+        Arch::Riscv32 => "riscv32-linux-gnu",
         Arch::Wasm32 => "wasm32",
     };
     let mut dirs = vec![PathBuf::from("/usr/local/include")];
@@ -662,6 +663,7 @@ pub fn predefined(target: Target) -> String {
         }
         // Refused before the preprocessor runs (an ILP32 layout).
         Arch::I686 => s.push_str("#define __i386__ 1\n#define __i386 1\n#define __i686__ 1\n"),
+        Arch::Riscv32 => s.push_str("#define __riscv 1\n#define __riscv_xlen 32\n#define __riscv_flen 64\n"),
         Arch::Riscv64 | Arch::Wasm32 => s.push_str(
             "#define __riscv 1
 #define __riscv_xlen 64

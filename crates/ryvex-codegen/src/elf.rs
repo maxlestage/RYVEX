@@ -6,12 +6,14 @@
 //! the addresses written into data, and the instructions a relocation
 //! patches.
 //!
-//! The files of i686 are of class 32 ([`Arch::pointer_bits`]): headers,
-//! symbols and records of 32-bit fields, and relocations without addends
-//! (`.rel` sections of `Elf32_Rel`, as the i386 ABI has them): the addend
-//! of each is written in the bytes it patches. An address the IR writes in 8
-//! bytes of data ([`ryvex_ir::RelocForm::Abs64`]) is an `R_386_32` on the
-//! first 4, the 4 others left zero.
+//! The files of i686 and RISC-V 32 are of class 32 ([`Arch::pointer_bits`]):
+//! headers, symbols and records of 32-bit fields. Those of i686 have
+//! relocations without addends (`.rel` sections of `Elf32_Rel`, as the i386
+//! ABI has them): the addend of each is written in the bytes it patches.
+//! Those of RISC-V 32 keep the addends in the records (`.rela` sections of
+//! `Elf32_Rela`), the relocations being those of RISC-V 64. An address the
+//! IR writes in 8 bytes of data ([`ryvex_ir::RelocForm::Abs64`]) is an
+//! `R_386_32` or an `R_RISCV_32` on the first 4, the 4 others left zero.
 
 use crate::{Arch, CodeReloc, CompiledFunction, Error, Object, RelocKind, Result};
 use ryvex_ir::{ByteOrder, Data, Linkage};
@@ -37,8 +39,9 @@ fn machine(arch: Arch) -> Result<(u16, u32)> {
     match arch {
         Arch::X86_64 => Ok((62, 0)),
         Arch::Aarch64 => Ok((183, 0)),
-        // Double-precision float ABI, no compressed instructions.
-        Arch::Riscv64 => Ok((243, 0x4)),
+        // Double-precision float ABI, no compressed instructions: LP64D
+        // for a file of class 64, ILP32D for one of class 32.
+        Arch::Riscv64 | Arch::Riscv32 => Ok((243, 0x4)),
         // The LP64D ABI, objects of version 1 (relocations without a stack machine).
         Arch::Loongarch64 => Ok((258, 0x43)),
         // The ELFv2 ABI, in both byte orders.
@@ -128,6 +131,13 @@ fn wide(arch: Arch) -> bool {
     arch.pointer_bits() == 64
 }
 
+/// Whether the relocations of an architecture keep their addends in the
+/// bytes they patch (`Elf32_Rel`): i686 only; the others have records with
+/// addends (`Elf64_Rela`, `Elf32_Rela`).
+fn implicit_addends(arch: Arch) -> bool {
+    arch == Arch::I686
+}
+
 impl Enc {
     fn of(arch: Arch) -> Enc {
         Enc(arch.byte_order())
@@ -196,11 +206,17 @@ fn sym_size(wide: bool) -> u64 {
     if wide { 24 } else { 16 }
 }
 
-/// A section of relocations: `.rela*` of `Elf64_Rela` for class 64, `.rel*`
-/// of `Elf32_Rel` for class 32, linked to the symbol table (section 4).
-fn reloc_section(wide: bool, target: &str, info: u32, bytes: Vec<u8>) -> Section {
-    let (name, kind, entsize, align) =
-        if wide { (format!(".rela{target}"), SHT_RELA, 24, 8) } else { (format!(".rel{target}"), SHT_REL, 8, 4) };
+/// A section of relocations, linked to the symbol table (section 4):
+/// `.rela*` of `Elf64_Rela` for class 64; for class 32, `.rel*` of
+/// `Elf32_Rel` (i686) or `.rela*` of `Elf32_Rela`.
+fn reloc_section(arch: Arch, target: &str, info: u32, bytes: Vec<u8>) -> Section {
+    let (name, kind, entsize, align) = if wide(arch) {
+        (format!(".rela{target}"), SHT_RELA, 24, 8)
+    } else if implicit_addends(arch) {
+        (format!(".rel{target}"), SHT_REL, 8, 4)
+    } else {
+        (format!(".rela{target}"), SHT_RELA, 12, 4)
+    };
     let mut s = Section::new(&name, kind, SHF_INFO_LINK, bytes, align);
     s.link = 4;
     s.info = info;
@@ -384,6 +400,16 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // position-independent).
         (Arch::I686, RelocKind::Abs32 | RelocKind::Abs64) => 1,
         (Arch::I686, RelocKind::PcRel32 | RelocKind::Call32) => 2,
+        // RISC-V 32: R_RISCV_32 (an address of 8 bytes in data is one of 4,
+        // as on i686), R_RISCV_32_PCREL, and the relocations of the code of
+        // RISC-V 64.
+        (Arch::Riscv32, RelocKind::Abs32 | RelocKind::Abs64) => 1,
+        (Arch::Riscv32, RelocKind::PcRel32) => 57,
+        (Arch::Riscv32, RelocKind::RvCall) => 19,
+        (Arch::Riscv32, RelocKind::RvPcrelHi20) => 23,
+        (Arch::Riscv32, RelocKind::RvPcrelLo12I) => 24,
+        (Arch::Riscv32, RelocKind::RvTprelHi20) => 29,
+        (Arch::Riscv32, RelocKind::RvTprelLo12I) => 30,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -613,9 +639,13 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             ty = 54;
         }
         if !w {
-            // Elf32_Rel: the addend is in the bytes patched.
+            // Elf32_Rel: the addend is in the bytes patched; Elf32_Rela: it
+            // follows.
             relocs.extend_from_slice(&enc.u32(offset as u32));
             relocs.extend_from_slice(&enc.u32(((sym as u32) << 8) | ty));
+            if !implicit_addends(arch) {
+                relocs.extend_from_slice(&enc.u32(addend as u32));
+            }
             return Ok::<(), Error>(());
         }
         relocs.extend_from_slice(&enc.u64(offset));
@@ -655,7 +685,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             // No R_RISCV_RELAX: the branches inside a function are resolved
             // without relocations, so the linker must not move code.
             rela(&mut rela_text, at, r.kind, &r.symbol, addend)?;
-            if !w {
+            if implicit_addends(arch) {
                 implicit_addend(&mut text, at as usize, r.kind, addend);
             }
         }
@@ -663,7 +693,9 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut rela_ro = vec![];
     let mut rela_data = vec![];
     let mut rela_tdata = vec![];
-    // The addends of a file of class 32, written in the data after.
+    // The fields of the addresses of a file of class 32, written in the data
+    // after: the addend in the first 4 bytes, or zeros where the record
+    // holds it; zeros in the 4 others of an address of 8 bytes.
     let mut patches = vec![];
     for (i, d) in obj.data.iter().enumerate() {
         for r in &d.relocs {
@@ -688,7 +720,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             3 => &mut data,
             _ => &mut rodata,
         };
-        implicit_addend(bytes, at, kind, addend);
+        implicit_addend(bytes, at, kind, if implicit_addends(arch) { addend } else { 0 });
     }
     let code_align = obj.functions.iter().map(|f| f.align).max().unwrap_or(1).max(1) as u64;
     // The unwinding tables have sections of their own.
@@ -706,7 +738,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     sections.push(symtab);
     sections.push(Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes.clone(), 1));
     for (name, target, bytes) in [(".text", 1, rela_text), (".rodata", 2, rela_ro), (".data", 3, rela_data)] {
-        sections.push(reloc_section(w, name, target, bytes));
+        sections.push(reloc_section(arch, name, target, bytes));
     }
     // No executable stack.
     sections.push(Section::new(".note.GNU-stack", SHT_PROGBITS, 0, vec![], 1));
@@ -714,7 +746,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     if has_tls {
         let align = obj.data.iter().filter(|d| is_tls(&d.name)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
         sections.push(Section::new(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata, align));
-        sections.push(reloc_section(w, ".tdata", TDATA as u32, rela_tdata));
+        sections.push(reloc_section(arch, ".tdata", TDATA as u32, rela_tdata));
     }
     if has_bss {
         let align = obj.data.iter().filter(|d| in_bss(d)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
@@ -734,14 +766,14 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         sections.push(Section::new(&s.name, SHT_PROGBITS, flags, s.bytes, s.align));
     }
     for (name, target, bytes) in relas {
-        sections.push(reloc_section(w, &name, target, bytes));
+        sections.push(reloc_section(arch, &name, target, bytes));
     }
     write_elf(1, arch, 0, &[], &[], &sections)
 }
 
 /// Writes the addend of a relocation of a file of class 32 in the bytes it
-/// patches (little-endian: i686). An address of 8 bytes in data is one of 4
-/// followed by 4 zeros.
+/// patches (little-endian: i686 and RISC-V 32). An address of 8 bytes in
+/// data is one of 4 followed by 4 zeros.
 fn implicit_addend(bytes: &mut [u8], at: usize, kind: RelocKind, addend: i64) {
     bytes[at..at + 4].copy_from_slice(&(addend as u32).to_le_bytes());
     if kind == RelocKind::Abs64 {

@@ -200,11 +200,11 @@ impl Build<'_> {
 }
 
 /// Whether the backend of a target keeps the machine code of each function
-/// ([`ryvex_codegen::reuse`]): the ELF targets of 64 bits (i686 keeps the
-/// whole module for now).
+/// ([`ryvex_codegen::reuse`]): the ELF targets of 64 bits (i686 and RISC-V 32
+/// keep the whole module for now).
 pub fn per_function(target: ryvex_codegen::Target) -> bool {
     use ryvex_codegen::Arch;
-    target.os == ryvex_codegen::Os::Linux && !matches!(target.arch, Arch::Wasm32 | Arch::I686)
+    target.os == ryvex_codegen::Os::Linux && !matches!(target.arch, Arch::Wasm32 | Arch::I686 | Arch::Riscv32)
 }
 
 /// What the last build kept: its fingerprints, and the key of the machine

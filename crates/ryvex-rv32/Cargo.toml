@@ -1,0 +1,21 @@
+[package]
+name = "ryvex-rv32"
+description = "The RISC-V 32 backend of RYVEX: RV32IMAFD, the ILP32D conventions, machine code and ELF32 files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+ryvex-rv64 = { path = "../ryvex-rv64" }
+
+[dev-dependencies]
+ryvex-opt = { path = "../ryvex-opt" }
+
+[lints]
+workspace = true

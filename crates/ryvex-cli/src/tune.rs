@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn code_size_counts_the_executable_segments() {
         let m = ryvex_ir::parse::module(SMALL).unwrap();
-        for arch in [Arch::X86_64, Arch::Aarch64, Arch::S390x, Arch::I686] {
+        for arch in [Arch::X86_64, Arch::Aarch64, Arch::S390x, Arch::I686, Arch::Riscv32] {
             let exe = crate::targets::compile(&m, arch, false).unwrap();
             let code = code_size(&exe);
             assert!(code > 0 && code <= exe.len(), "{arch:?}: {code} of {}", exe.len());
