@@ -65,6 +65,13 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
   ryvex ir debug FILE            debug in the reference interpreter (breakpoints, step,
                                  print, backtrace, memory; `help` lists the commands)
   ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
+               [--watch]         and, while it runs, compile again the functions of FILE
+                                 that change and swap them in (hot reload, x86-64 Linux;
+                                 FILE may also be C; ryvex ir run --watch is the same)
+               [--poll MS]       how often FILE is looked at (100 ms by default)
+               [--reinit]        give a changed global its new initial value instead of
+                                 keeping its running value (and new memory if its size
+                                 changed, which is refused otherwise)
   ryvex ir build FILE [OPTIONS]  compile to a static executable (or an object)
   ryvex ir predict FILE          which functions a build would compile again, and why
                [--target ARCH] [-O0|-O1|-O2] [--cache POLICY]
@@ -76,7 +83,19 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
   ryvex ir lsp                   a language server for editors (stdin/stdout)
 
 -O0, -O1, -O2 choose how hard the optimizer works: -O0 for run (the program as
-written), -O2 for opt, jit, build and bench.
+written), -O2 for opt, jit, build and bench. With --watch, each function is
+optimized alone (nothing is inlined), so that a change stays in the functions
+it is made in.
+
+Hot reload: every call between the functions of the module goes through a
+table of addresses. When FILE changes, the fingerprints of the Build Predictor
+say which functions changed and why; only those are compiled, in new memory,
+and their entries of the table are replaced, each in one store: a function
+changes at its next call, and a frame already running finishes in the code it
+started with (old code stays mapped). Globals keep their address and their
+value; a global whose size, alignment or writability changed is refused
+without --reinit. A function whose signature changed gets a new entry, for
+its callers compiled again; refused when its address is taken.
 
 The bytes of a value in memory are in the order of the target: s390x,
 mips64, ppc64 and sparc64 are big-endian, every other target little-endian.
@@ -421,6 +440,10 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         crate::lsp::serve()?;
         return Ok(ExitCode::SUCCESS);
     }
+    // `ryvex ir jit --watch FILE`: the option before the file.
+    if matches!(sub.as_str(), "run" | "jit") && args.first().is_some_and(|a| a == "--watch") {
+        args.rotate_left(1);
+    }
     let file = if args.is_empty() { return Err(format!("ryvex ir {sub}: which file?")) } else { args.remove(0) };
     if is_java(&file) {
         take_java_options(&mut args)?;
@@ -476,6 +499,10 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             ryvex_ir::verify::module(&m).map_err(|e| format!("after the optimizer: {e}"))?;
             print!("{m}");
             Ok(ExitCode::SUCCESS)
+        }
+        "run" | "jit" if args.iter().any(|a| a == "--watch") => {
+            let level = take_level(&mut args, ryvex_opt::Level::O2);
+            crate::watch::command(&file, level, args)
         }
         "run" => {
             let trace = args.iter().any(|a| a == "--trace");

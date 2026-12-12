@@ -8,7 +8,13 @@
 //!
 //! Calls to functions outside the module are resolved by [`Jit::define`]
 //! (an address of this process) or by the RYVEX runtime (memcpy, memset...).
+//!
+//! [`HotJit`] runs a module whose functions can be replaced while it runs:
+//! hot reload (see [`hot`]).
 
+pub mod hot;
+
+pub use hot::{HotBuilder, HotJit, ReloadOptions, Report};
 use ryvex_codegen::{Backend, CodeReloc, elf};
 use ryvex_ir::Module;
 use std::collections::HashMap;

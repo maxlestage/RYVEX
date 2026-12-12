@@ -17,6 +17,7 @@ mod lsp;
 mod session;
 mod targets;
 mod tune;
+mod watch;
 
 use ryvex_cache::rust::{CargoHome, find_targets};
 use ryvex_cache::store::Store;
