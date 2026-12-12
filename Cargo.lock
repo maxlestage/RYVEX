@@ -87,8 +87,11 @@ name = "ryvex-fuzz"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-c",
+ "ryvex-codegen",
  "ryvex-ir",
  "ryvex-la64",
+ "ryvex-llvm",
  "ryvex-mips64",
  "ryvex-opt",
  "ryvex-ppc64",

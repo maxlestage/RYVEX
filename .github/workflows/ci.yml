@@ -8,6 +8,11 @@
 #   at -C opt-level=0 and 2, their outputs compared, for x86-64 and, under QEMU,
 #   AArch64, RISC-V, LoongArch and PowerPC; then, on the same five targets, the
 #   same and 7 more with -C panic=unwind; the target destroyed after;
+# - differential: RYVEX against LLVM: `ryvex fuzz --against llvm` builds random C
+#   programs with clang -O0/-O2 and with RYVEX -O0/-O2 (ryvex cc, and clang's LLVM IR
+#   imported) and runs them on x86-64 and, under QEMU, AArch64: seeds 0..400 on every
+#   run, then 150 that change with the run number, time-boxed; a difference is reduced
+#   and its reproduction uploaded as an artifact;
 # - check: installs the latest Facile (its archive verified against SHA256SUMS), then
 #   `facile check` (every route, page and island) and `facile test`;
 # - merge: when the check is green, the branch is merged into master (except master
@@ -137,9 +142,56 @@ jobs:
         if: always()
         run: rm -rf "$CARGO_TARGET_DIR"
 
+  differential:
+    name: Differential testing against LLVM (clang)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Latest stable Rust, clang, ld.lld and QEMU
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/ryvex-fuzz-target" >> "$GITHUB_ENV"
+          echo "RYVEX_FUZZ_OUT=$RUNNER_TEMP/ryvex-fuzz-llvm" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          rustup default stable
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-user lld clang
+          clang --version && ld.lld --version && qemu-aarch64 -version
+      - name: Build ryvex
+        run: cargo build --release --locked -p ryvex-cli
+      # Random C programs built by clang -O0 and -O2 and by RYVEX at -O0 and -O2
+      # (ryvex cc, and clang's LLVM IR imported by ryvex-llvm), run natively on
+      # x86-64 and under QEMU on AArch64: the same seeds on every run, then 150
+      # seeds that change with the run number. A program RYVEX builds wrong is
+      # reduced and written to $RYVEX_FUZZ_OUT, uploaded when the job fails.
+      - name: Fixed seeds 0..400, x86-64 and AArch64
+        timeout-minutes: 15
+        run: |
+          "$CARGO_TARGET_DIR/release/ryvex" fuzz --against llvm --seeds 0..400 --target x86_64,aarch64 \
+            --levels 0,2 --time 600 --out "$RYVEX_FUZZ_OUT"
+      - name: Rotating seeds (by run number), x86-64 and AArch64
+        timeout-minutes: 8
+        run: |
+          start=$(( 1000000 + GITHUB_RUN_NUMBER * 150 ))
+          echo "seeds $start..$(( start + 150 ))"
+          "$CARGO_TARGET_DIR/release/ryvex" fuzz --against llvm --seeds "$start..$(( start + 150 ))" \
+            --target x86_64,aarch64 --levels 0,2 --time 300 --out "$RYVEX_FUZZ_OUT"
+      - name: Upload the reproductions
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ryvex-fuzz-llvm-reproductions
+          path: ${{ env.RYVEX_FUZZ_OUT }}
+          if-no-files-found: ignore
+      - name: Destroy the target
+        if: always()
+        run: rm -rf "$CARGO_TARGET_DIR"
+
   merge:
     name: Merge into master
-    needs: [check, rust, rustc-backend]
+    needs: [check, rust, rustc-backend, differential]
     if: >-
       github.event_name == 'push' && github.ref_name != 'master' &&
       !startsWith(github.ref_name, 'wip/')
@@ -172,7 +224,7 @@ jobs:
 
   clean:
     name: Clear the caches
-    needs: [check, rust, rustc-backend, merge]
+    needs: [check, rust, rustc-backend, differential, merge]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -182,7 +234,8 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/ryvex-target" "$HOME/.cargo/registry" "$HOME/.cargo/git" "$HOME/.cargo/.package-cache" \
             "$HOME/.rustup/downloads" "$HOME/.rustup/tmp" "$GITHUB_WORKSPACE/target" \
-            "$RUNNER_TEMP/ryvex-rustc-target" "$GITHUB_WORKSPACE/rustc_codegen_ryvex/target"
+            "$RUNNER_TEMP/ryvex-rustc-target" "$GITHUB_WORKSPACE/rustc_codegen_ryvex/target" \
+            "$RUNNER_TEMP/ryvex-fuzz-target"
           echo "Rust caches cleared."
       - name: GitHub Actions caches of the repository
         env:

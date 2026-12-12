@@ -8,6 +8,7 @@
 mod abi;
 mod cc;
 mod compiler;
+mod fuzz;
 mod incremental;
 mod ir;
 mod json;
@@ -61,6 +62,10 @@ RYVEX's own toolchain:
                       how a C function's arguments and result are passed on each target
                       (registers, stack, by reference, sret), checked against clang with --check
                       (ryvex abi --help)
+  fuzz [--against interpreter|llvm] [--seeds A..B] [--target T,...]
+                      differential testing: random programs of the IR against the
+                      interpreter, or random C programs built by clang and by RYVEX,
+                      run natively or under QEMU (ryvex fuzz --help)
 
 Options of the Cargo commands:
   --out-dir DIR       where `build` copies its artifacts (default: ryvex-out)
@@ -127,6 +132,7 @@ fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {
         "compiler" => compiler_command(&home, args),
         "doctor" => doctor(&home),
         "abi" => abi::command(args),
+        "fuzz" => fuzz::command(args),
         "cc" => cc::command(args),
         "ir" => ir::command(args),
         other => Err(format!("unknown command \"{other}\" (ryvex help lists them)")),

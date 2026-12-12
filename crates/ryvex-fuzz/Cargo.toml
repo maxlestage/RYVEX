@@ -1,6 +1,6 @@
 [package]
 name = "ryvex-fuzz"
-description = "Differential testing of RYVEX: random programs run by the interpreter, after the optimizer, and compiled by every backend"
+description = "Differential testing of RYVEX: random programs run by the interpreter, after the optimizer, and compiled by every backend; random C programs built by clang and by RYVEX"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,9 @@ repository.workspace = true
 [dependencies]
 ryvex-ir = { path = "../ryvex-ir" }
 ryvex-opt = { path = "../ryvex-opt" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+ryvex-c = { path = "../ryvex-c" }
+ryvex-llvm = { path = "../ryvex-llvm" }
 ryvex-x64 = { path = "../ryvex-x64" }
 ryvex-a64 = { path = "../ryvex-a64" }
 ryvex-rv64 = { path = "../ryvex-rv64" }

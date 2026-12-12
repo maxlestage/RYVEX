@@ -122,12 +122,24 @@ fn push_unit(out: &mut Vec<u32>, v: u32, elem: u32) {
     }
 }
 
+/// Whether an expression is a bit-field of `unsigned int` narrower than
+/// `int` (32 bits on every target): `int` holds all its values, so the
+/// integer promotions make its value an `int`, not an `unsigned int`
+/// (C17 6.3.1.1p2), as clang and GCC do (`-1 < s.f` is true).
+fn promoted_to_int(e: &Expr) -> bool {
+    matches!(&e.kind, ExprKind::Member(_, f) if matches!(f.bits, Some((_, w)) if w < 32))
+        && e.ty == Type::Int(IntKind::Int, false)
+}
+
 impl Parser {
     // --- Conversions ---
 
     /// An expression used for its value: arrays and functions decay to
-    /// pointers.
+    /// pointers; a narrow bit-field of `unsigned int` becomes an `int`.
     pub(super) fn rvalue(&self, e: Expr) -> Expr {
+        if promoted_to_int(&e) {
+            return self.cast(e, &INT);
+        }
         match &e.ty {
             // The elements of a volatile array are volatile.
             Type::Array(elem, _) if e.volatile => {
@@ -288,7 +300,10 @@ impl Parser {
         if !ty.is_arith() || !rhs.ty.is_arith() || integer_only && (!ty.is_integer() || !rhs.ty.is_integer()) {
             return err(loc, format!("invalid operands to '{optext}'"));
         }
-        let comp = if matches!(op, BinOp::Shl | BinOp::Shr) { promote(&ty) } else { common(&ty, &rhs.ty) };
+        // The value of the place, promoted: a narrow bit-field of `unsigned
+        // int` is an `int` (see `promoted_to_int`).
+        let value_ty = if promoted_to_int(&lhs) { INT } else { ty.clone() };
+        let comp = if matches!(op, BinOp::Shl | BinOp::Shr) { promote(&value_ty) } else { common(&value_ty, &rhs.ty) };
         let rhs = self.cast(rhs, &comp);
         Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), comp, 0), ty, loc))
     }

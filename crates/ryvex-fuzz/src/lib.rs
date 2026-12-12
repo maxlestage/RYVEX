@@ -9,10 +9,16 @@
 //! status as the interpreter. A program that does not is reduced
 //! ([`reduce`]) and reported with its seed.
 //!
+//! [`llvm`] compares RYVEX with LLVM itself: random C programs
+//! ([`cprog`]) built by clang and by RYVEX (`ryvex cc`, and clang's LLVM IR
+//! imported by `ryvex-llvm`) for the same target must print the same.
+//!
 //! Programs are checked in batches: one module calls the `main` of each, so
 //! that one executable runs many programs. A batch that differs is taken
 //! apart to find the programs that do.
 
+pub mod cprog;
+pub mod llvm;
 pub mod program;
 pub mod reduce;
 pub mod run;
@@ -20,7 +26,7 @@ pub mod run;
 pub use program::{Rng, generate};
 pub use run::{TARGETS, Target};
 
-use ryvex_ir::{BinOp, Builder, ByteOrder, Function, Inst, Linkage, Module, Type, interp, verify};
+use ryvex_ir::{BinOp, Builder, ByteOrder, DataLayout, Function, Inst, Linkage, Module, Type, interp, verify};
 use ryvex_opt::Level;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -106,10 +112,12 @@ pub fn interpret(m: &Module, order: ByteOrder, fuel: u64) -> Result<Behavior, St
     Ok(Behavior { stdout: out.stdout, status: Ok(out.code as u8) })
 }
 
-/// A copy of `m` optimized at `level`, checked by the verifier.
-pub fn optimized(m: &Module, level: Level, order: ByteOrder) -> Result<Module, String> {
+/// A copy of `m` optimized at `level` for a byte order (or a data layout),
+/// checked by the verifier.
+pub fn optimized(m: &Module, level: Level, layout: impl Into<DataLayout>) -> Result<Module, String> {
     let mut o = m.clone();
-    catching("optimizer", || ryvex_opt::optimize_for(&mut o, level, order))?;
+    let layout = layout.into();
+    catching("optimizer", || ryvex_opt::optimize_for(&mut o, level, layout))?;
     verify::module(&o).map_err(|e| format!("optimizer: broken module: {e}"))?;
     Ok(o)
 }
