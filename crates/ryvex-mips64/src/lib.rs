@@ -226,8 +226,13 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
 /// The object of a module for one of the two targets.
 fn object(arch: Arch, module: &Module) -> Result<Object> {
     let known = known(module);
-    let functions =
-        module.functions.iter().map(|f| compile(f, &known, 0, arch.byte_order())).collect::<Result<Vec<_>>>()?;
+    let backend = if arch == Arch::Mips64 { "mips64-linux" } else { "mips64el-linux" };
+    let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
+    let functions = module
+        .functions
+        .iter()
+        .map(|f| reuse.plain(f, || compile(f, &known, 0, arch.byte_order())))
+        .collect::<Result<Vec<_>>>()?;
     Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
 }
 

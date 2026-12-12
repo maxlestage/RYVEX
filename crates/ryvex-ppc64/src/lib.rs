@@ -225,10 +225,12 @@ fn compile(
 /// [`ryvex_codegen::unwind`]).
 fn object(arch: Arch, module: &Module) -> Result<Object> {
     let signatures = signatures(module);
+    let backend = if arch == Arch::Ppc64 { "ppc64-linux" } else { "ppc64le-linux" };
+    let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
     let (functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
-        .map(|f| compile(f, &signatures, 0, arch.byte_order()))
+        .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, arch.byte_order())))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .unzip();

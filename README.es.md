@@ -19,7 +19,7 @@ dependencia externa. El sitio está escrito en
 
 | Crate | Qué es |
 | --- | --- |
-| `ryvex-ir` | la representación intermedia SSA: constructor, formato de texto (`.ry-ir`), verificador, intérprete de referencia |
+| `ryvex-ir` | la representación intermedia SSA: constructor, formato de texto (`.ry-ir`), verificador, intérprete de referencia, y la huella de cada función (RYVEX Build Predictor) |
 | `ryvex-opt` | el optimizador: `-O1` (simplify_cfg, mem2reg, fold, dce), `-O2` (+ sccp, gvn, licm, desenrollado, inlining, globaldce) |
 | `ryvex-codegen` | lo que comparten los backends: asignación de registros, objetos ELF y enlazador estático para Linux, objetos Mach-O para macOS (`--target aarch64-macos`, `x86_64-macos`; ejecutables enlazados por `ld64.lld`, aún no ejecutados en un Mac), objetos COFF y ejecutables PE32+ para Windows (`--target x86_64-windows`, `aarch64-windows`; RYVEX los enlaza él mismo contra `kernel32.dll`, y `bcrypt.dll` para los bytes aleatorios, con las tablas de desenrollado, `.pdata` compacta o `.xdata` en ARM64; x86-64 se ejecuta bajo wine, ARM64 lo lee `llvm-readobj` y lo enlaza `lld-link`, su código se ejecuta bajo QEMU en Linux; ninguno aún en una máquina Windows), runtime (`memcpy`, ...) |
 | `ryvex-x64` | backend x86-64 (System V; la convención Windows x64 para `x86_64-windows`) |
@@ -40,7 +40,7 @@ dependencia externa. El sitio está escrito en
 | `ryvex-c` | el front-end C17 propio de RYVEX (preprocesador, analizador, tipos, convenciones de llamada C de x86-64, AArch64, RISC-V, LoongArch64, PowerPC64 ELFv2 y MIPS n64 en los dos órdenes de bytes, s390x y SPARC64 V9), que lee las cabeceras glibc del sistema en Linux: `ryvex cc archivo.c`, `--target s390x` (las siete últimas se comprueban frente a clang bajo QEMU, clang 18 para SPARC64; `long double` es allí el `double` de 64 bits, y un programa que usa la biblioteca C necesita la del destino para enlazarse). Para Windows en x64 y ARM64 (LLP64, disposición y convenciones de Microsoft, ejecutables enlazados por RYVEX con `msvcrt.dll`; en ARM64 la convención se comprueba frente a clang bajo QEMU) y para macOS en arm64 y x86-64 (convenciones de Apple, Mach-O, enlazado por `ld64.lld`): `--target x86_64-windows`, `--target aarch64-windows`, `--target aarch64-macos`, con las cabeceras de la biblioteca estándar C17 propias de RYVEX para ambos sistemas (sin SDK; `--sysroot` da otras) |
 | `ryvex-jvm` | el bytecode de Java compilado por adelantado: los archivos de clases y los jar de javac (Java 25 y anteriores) se convierten en programas nativos sin JVM, en todos los destinos: `ryvex ir build Main.class`. Objetos, interfaces, lambdas, records, excepciones, una biblioteca `java.lang` escrita en IR y un recolector de basura. Las colecciones y las ordenaciones de `java.util`, `String.format` y `printf`, las expresiones regulares, los streams secuenciales, `StrictMath`, `java.util.Random`, las clases atómicas y concurrentes en el único hilo, `ThreadLocal` y `Double.parseDouble` se compilan bajo demanda desde el JDK del usuario (21 o 25); `String.getBytes` conoce UTF-8, ISO-8859-1, US-ASCII y UTF-16, los formatos las constantes de `Locale`; los programas en Kotlin funcionan con `--classpath kotlin-stdlib.jar`. Rechazados con un mensaje: lanzar un hilo, la reflexión, las referencias débiles, los streams paralelos, los demás charsets, y `Math.sin`, `exp`, `log`, `pow` (código máquina en `java`, cuyo último bit `StrictMath` no siempre da) |
 | `rustc_codegen_ryvex` | un backend para rustc: Rust compilado por RYVEX en lugar de LLVM (nightly; x86-64, y AArch64, RISC-V, LoongArch y PowerPC con musl, ejecutados con QEMU; los pánicos desenrollan la pila en los cinco; ver su [README](rustc_codegen_ryvex/README.md)) |
-| `ryvex-cache` | targets y cachés que se autodestruyen |
+| `ryvex-cache` | targets y cachés que se autodestruyen: efímeros por defecto, durante una sesión de terminal o un plazo de 7 días como máximo, dentro de un presupuesto, barridos por cada comando; su almacén direccionado por contenido guarda el trabajo de `ryvex ir build` función por función (RYVEX Cache Intelligence) |
 | `ryvex-cli` | el comando `ryvex` |
 | `ryvex-fuzz` | las pruebas diferenciales: programas aleatorios a partir de una semilla (enteros de todos los anchos, flotantes, memoria, bucles, llamadas con argumentos en la pila), ejecutados por el intérprete, tras el optimizador en O1 y O2, y compilados por cada backend de Linux, de forma nativa o con QEMU, y a WebAssembly, ejecutado por Node.js; un programa que difiere se reduce y se muestra con su semilla (`RYVEX_FUZZ_SEEDS=5000 cargo test -p ryvex-fuzz` para una serie larga) |
 
@@ -49,6 +49,8 @@ cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # el i
 cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # el módulo en -O2
 cargo run -p ryvex-cli -- ir build crates/ryvex-ir/tests/sample.ry-ir --target aarch64
 cargo run -p ryvex-cli -- ir jit   crates/ryvex-ir/tests/sample.ry-ir
+cargo run -p ryvex-cli -- ir build crates/ryvex-ir/tests/sample.ry-ir --cache session --explain
+cargo run -p ryvex-cli -- ir predict crates/ryvex-ir/tests/sample.ry-ir # lo que un build recompilaría
 cargo run -p ryvex-cli -- ir bench bench/loop.ry-ir                       # intérprete, nativo, JIT
 cargo run -p ryvex-cli -- build    # cualquier proyecto Cargo, en un target destruido al final
 ```
@@ -72,16 +74,17 @@ que se autodestruye al final, y las descargas de Cargo se eliminan después.
 No se reconstruyen los cimientos: RYVEX 2.0 parte de este repositorio tal como está.
 Refuerza la alternativa a LLVM (estabilidad, velocidad del código generado,
 compatibilidad con las toolchains) y añade herramientas que hace posibles una
-representación propia. Son objetivos, no funciones ya entregadas: la segunda columna
-dice lo que existe hoy.
+representación propia. Dos ejes están entregados en una primera forma, Build Predictor
+y Cache Intelligence; los demás son objetivos, no funciones ya entregadas. La segunda
+columna dice lo que existe hoy, la tercera lo que queda por hacer.
 
 | Eje | Punto de partida en el repositorio | Objetivo |
 | --- | --- | --- |
-| RYVEX Cache Intelligence | `ryvex-cache`: targets y cachés que se autodestruyen | una caché de objetos compilados, direccionada por su contenido, compartida entre proyectos durante una sesión y destruida después |
+| RYVEX Cache Intelligence | **hecho para `ryvex ir build`**: el almacén direccionado por contenido de `ryvex-cache` guarda el trabajo del optimizador y el código máquina de cada función, con una clave hecha exactamente de lo que ese trabajo lee, y sirve a todos los proyectos de una misma sesión. Efímero por defecto (nada se guarda, nada se reutiliza); `RYVEX_CACHE=session` vive hasta el final de la sesión del terminal, `ttl=2h` tras el último uso, nunca más de 7 días, dentro de un presupuesto, barrido por cada comando; `ryvex clean` lo destruye | la misma caché para los builds de Cargo (`ryvex build`), `ryvex cc` y el backend de rustc; una caché compartida entre máquinas |
 | RYVEX Binary Optimizer | el enlazador estático de `ryvex-codegen` | optimizar el ejecutable después del enlazado: orden de las funciones, secciones muertas, binarios más pequeños |
 | RYVEX Universal Debugger | `ryvex-debug`: depurador sobre el intérprete, líneas DWARF | un solo depurador que sigue los valores de la IR en cada arquitectura |
 | RYVEX Distributed Compilation | nuevo | repartir las funciones de un módulo entre varias máquinas y reunir después los objetos |
-| RYVEX Build Predictor | nuevo | una huella por función, para recompilar solo lo que un cambio toca de verdad |
+| RYVEX Build Predictor | **hecho para `ryvex ir build`**: una huella por función (su código en forma canónica, las funciones llamadas que pueden insertarse en ella, los datos que lee, el objetivo, el nivel, la versión); `ryvex ir predict` y `ryvex ir build --explain` dicen qué funciones se recompilan y por qué. Los backends ELF (x86-64, AArch64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64) reutilizan el código máquina de las demás: el ejecutable es idéntico, byte a byte, al de un build limpio (ejecutado de forma nativa en x86-64, bajo QEMU en AArch64 y RISC-V). En un módulo de 1 337 funciones, un build tras una modificación tarda 1,2 s en lugar de 2,4 s, sobre todo en leer el texto | el código máquina de cada función para Windows, macOS y WebAssembly (módulos enteros allí); no volver a leer el texto de las funciones sin cambios; una predicción exacta también en `-O2` (el inliner decide sobre el módulo optimizado) |
 | RYVEX Auto-Tuning | `-O1`, `-O2`, las pasadas elegidas una a una, los plugins, `ryvex ir bench` | probar secuencias de pasadas en el propio programa y quedarse con la más rápida |
 | RYVEX ABI Inspector | las convenciones de llamada probadas frente a clang en cada objetivo | un comando que explica y comprueba la convención binaria de una función, para cada objetivo |
 | RYVEX Differential Testing | `ryvex-fuzz` contra el intérprete; programas comparados con clang | comparar automáticamente también con el código de LLVM, en la integración continua |

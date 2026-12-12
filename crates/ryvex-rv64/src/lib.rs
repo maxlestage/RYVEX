@@ -192,8 +192,14 @@ impl Backend for Rv64 {
     /// The object has, after the data of the module, the unwinding tables
     /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
-        let (functions, unwind): (Vec<_>, Vec<_>) =
-            module.functions.iter().map(compile_function_unwind).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+        let reuse = ryvex_codegen::reuse::Reuse::new(module, "riscv64-linux");
+        let (functions, unwind): (Vec<_>, Vec<_>) = module
+            .functions
+            .iter()
+            .map(|f| reuse.unwinding(f, || compile_function_unwind(f)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::Riscv64, &functions, &unwind)?);
         Ok(Object { arch: Arch::Riscv64, os: ryvex_codegen::Os::Linux, functions, data })

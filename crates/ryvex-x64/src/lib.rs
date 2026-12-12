@@ -179,10 +179,11 @@ impl Backend for X64 {
     /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
         let defined = defined_symbols(module);
+        let reuse = ryvex_codegen::reuse::Reuse::new(module, "x86_64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| compile_function_unwind(f, &|name| defined.contains(name), &|_| {}))
+            .map(|f| reuse.unwinding(f, || compile_function_unwind(f, &|name| defined.contains(name), &|_| {})))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();

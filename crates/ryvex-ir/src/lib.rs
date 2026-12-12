@@ -59,10 +59,14 @@
 //! ```
 
 pub mod analysis;
+pub mod binary;
 pub mod builder;
+pub mod fingerprint;
 pub mod interp;
 pub mod parse;
 pub mod print;
+pub mod reuse;
+pub mod sha256;
 pub mod verify;
 
 pub use builder::Builder;

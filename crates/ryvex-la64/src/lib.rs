@@ -211,10 +211,11 @@ impl Backend for La64 {
     /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
         let signatures = signatures(module);
+        let reuse = ryvex_codegen::reuse::Reuse::new(module, "loongarch64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| compile(f, &signatures, 0))
+            .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();

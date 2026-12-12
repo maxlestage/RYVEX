@@ -1,0 +1,345 @@
+//! The machine code of a function kept from one build to the next.
+//!
+//! When a build installs a cache ([`ryvex_ir::reuse`]), the ELF backends
+//! (x86-64, AArch64, RISC-V, LoongArch64, PowerPC64 in both byte orders,
+//! MIPS64 in both, s390x, SPARC64) look up each function there before they
+//! compile it, and keep what they made: its code, its relocations and what
+//! the unwinder needs of it. The key is the function exactly as the backend
+//! gets it (after the optimizer), the backend, and what the backend reads
+//! of the module for it: for each symbol the function names, whether the
+//! module defines it, as a function (its signature and attributes) or as
+//! data (its size, alignment, section, whether it is writable). Nothing else
+//! of the module reaches the code of a function; the object is then made
+//! from the functions as always (the tables of unwinding of the whole module
+//! included), and is the same, byte for byte, as without a cache.
+//!
+//! The backends of Windows, macOS and WebAssembly compile whole modules: a
+//! build keeps what they make module by module.
+
+use crate::unwind::{CallSite, Cfi, Pad, Unwind};
+use crate::{CompiledFunction, Error, RelocKind, Result};
+use ryvex_ir::binary::{self, Reader, Writer};
+use ryvex_ir::reuse::{self, Cache, Stage};
+use ryvex_ir::{Callee, Clause, Data, Function, Inst, Module};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+/// The code of a function, and what the unwinder needs of it when its
+/// backend writes tables of unwinding.
+pub type Kept = (CompiledFunction, Option<Unwind>);
+
+/// What a backend needs to keep the code of the functions of one module.
+pub struct Reuse<'m> {
+    cache: Option<Rc<dyn Cache>>,
+    backend: &'static str,
+    functions: HashMap<&'m str, &'m Function>,
+    data: HashMap<&'m str, &'m Data>,
+}
+
+/// The symbols a function names, in the order it names them.
+fn symbols(f: &Function) -> Vec<&str> {
+    let mut out = vec![];
+    for d in &f.insts {
+        match &d.inst {
+            Inst::Call(s, ..) | Inst::Addr(s) | Inst::TypeId(s) | Inst::SwiftCall(Callee::Symbol(s), ..) => {
+                out.push(s.as_str())
+            }
+            Inst::LandingPad { clauses, .. } => {
+                for c in clauses {
+                    match c {
+                        Clause::Catch(t) => out.extend(t.as_deref()),
+                        Clause::Filter(list) => out.extend(list.iter().map(String::as_str)),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.extend(f.personality.as_deref());
+    out
+}
+
+impl<'m> Reuse<'m> {
+    /// For the functions of `module`, compiled by `backend` (a name that
+    /// tells it from every other backend, its system and byte order
+    /// included).
+    pub fn new(module: &'m Module, backend: &'static str) -> Reuse<'m> {
+        let cache = reuse::active();
+        let (mut functions, mut data) = (HashMap::new(), HashMap::new());
+        if cache.is_some() {
+            for f in &module.functions {
+                functions.entry(f.name.as_str()).or_insert(f);
+            }
+            for d in &module.data {
+                data.entry(d.name.as_str()).or_insert(d);
+            }
+        }
+        Reuse { cache, backend, functions, data }
+    }
+
+    /// The key of the code of `f`.
+    fn key(&self, f: &Function) -> String {
+        let mut w = Writer::new();
+        let mut names = symbols(f);
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            w.str(name);
+            match (self.functions.get(name), self.data.get(name)) {
+                (Some(g), _) => {
+                    w.u8(b'F');
+                    binary::write_signature(&mut w, g);
+                    w.bool(!g.blocks.is_empty());
+                }
+                (None, Some(d)) => {
+                    w.u8(b'D');
+                    binary::write_linkage(&mut w, d.linkage);
+                    w.bool(d.writable);
+                    w.uint(d.align as u64);
+                    w.uint(d.size());
+                    w.opt_str(d.section.as_deref());
+                }
+                (None, None) => w.u8(b'U'),
+            }
+        }
+        reuse::key(&[b"ryvex-codegen", self.backend.as_bytes(), &binary::function(f), &w.bytes])
+    }
+
+    /// The key of `f`, and its code if an earlier build kept it; `None`
+    /// without a cache.
+    fn lookup(&self, f: &Function) -> Option<(String, Option<Kept>)> {
+        let cache = self.cache.as_ref()?;
+        let key = self.key(f);
+        let found = cache.get(Stage::Code, &f.name, &key).and_then(|bytes| decode(&bytes).ok());
+        Some((key, found))
+    }
+
+    fn keep(&self, key: &str, f: &Function, code: &CompiledFunction, unwind: Option<&Unwind>) {
+        if let Some(cache) = &self.cache {
+            cache.put(Stage::Code, &f.name, key, &encode(code, unwind));
+        }
+    }
+
+    /// The code of `f` and what the unwinder needs of it: kept by an earlier
+    /// build, or made by `compile` (and kept).
+    pub fn unwinding(
+        &self,
+        f: &Function,
+        compile: impl FnOnce() -> Result<(CompiledFunction, Unwind)>,
+    ) -> Result<(CompiledFunction, Unwind)> {
+        let Some((key, found)) = self.lookup(f) else { return compile() };
+        if let Some((code, Some(unwind))) = found {
+            return Ok((code, unwind));
+        }
+        let (code, unwind) = compile()?;
+        self.keep(&key, f, &code, Some(&unwind));
+        Ok((code, unwind))
+    }
+
+    /// The code of `f`, for a backend without tables of unwinding.
+    pub fn plain(&self, f: &Function, compile: impl FnOnce() -> Result<CompiledFunction>) -> Result<CompiledFunction> {
+        let Some((key, found)) = self.lookup(f) else { return compile() };
+        if let Some((code, None)) = found {
+            return Ok(code);
+        }
+        let code = compile()?;
+        self.keep(&key, f, &code, None);
+        Ok(code)
+    }
+}
+
+fn write_cfi(w: &mut Writer, c: &Cfi) {
+    match *c {
+        Cfi::DefCfa(r, off) => {
+            w.u8(0);
+            w.u8(r);
+            w.uint(off as u64);
+        }
+        Cfi::DefCfaRegister(r) => {
+            w.u8(1);
+            w.u8(r);
+        }
+        Cfi::DefCfaOffset(off) => {
+            w.u8(2);
+            w.uint(off as u64);
+        }
+        Cfi::Saved(r, off) => {
+            w.u8(3);
+            w.u8(r);
+            w.uint(off as u64);
+        }
+        Cfi::SavedAbove(r, off) => {
+            w.u8(4);
+            w.u8(r);
+            w.uint(off as u64);
+        }
+        Cfi::Restored(r) => {
+            w.u8(5);
+            w.u8(r);
+        }
+        Cfi::Remember => w.u8(6),
+        Cfi::Restore => w.u8(7),
+    }
+}
+
+fn bad() -> Error {
+    Error("not machine code kept by this version of RYVEX".into())
+}
+
+fn u32_of(r: &mut Reader) -> Result<u32> {
+    u32::try_from(r.uint()?).map_err(|_| bad())
+}
+
+fn read_cfi(r: &mut Reader) -> Result<Cfi> {
+    Ok(match r.u8()? {
+        0 => Cfi::DefCfa(r.u8()?, u32_of(r)?),
+        1 => Cfi::DefCfaRegister(r.u8()?),
+        2 => Cfi::DefCfaOffset(u32_of(r)?),
+        3 => Cfi::Saved(r.u8()?, u32_of(r)?),
+        4 => Cfi::SavedAbove(r.u8()?, u32_of(r)?),
+        5 => Cfi::Restored(r.u8()?),
+        6 => Cfi::Remember,
+        7 => Cfi::Restore,
+        _ => return Err(bad()),
+    })
+}
+
+/// The bytes kept for the code of a function.
+pub fn encode(code: &CompiledFunction, unwind: Option<&Unwind>) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.str(&code.name);
+    binary::write_linkage(&mut w, code.linkage);
+    w.raw(&code.code);
+    w.uint(code.align as u64);
+    w.uint(code.relocs.len() as u64);
+    for r in &code.relocs {
+        w.uint(r.offset as u64);
+        w.u8(r.kind.index());
+        w.str(&r.symbol);
+        w.int(r.addend);
+    }
+    match unwind {
+        None => w.u8(0),
+        Some(u) => {
+            w.u8(1);
+            w.uint(u.cfi.len() as u64);
+            for (at, c) in &u.cfi {
+                w.uint(*at as u64);
+                write_cfi(&mut w, c);
+            }
+            w.uint(u.calls.len() as u64);
+            for c in &u.calls {
+                w.uint(c.start as u64);
+                w.uint(c.end as u64);
+                match c.pad {
+                    None => w.u8(0),
+                    Some(p) => {
+                        w.u8(1);
+                        w.uint(p as u64);
+                    }
+                }
+            }
+            w.uint(u.pads.len() as u64);
+            for p in &u.pads {
+                w.uint(p.at as u64);
+                w.bool(p.cleanup);
+                binary::write_clauses(&mut w, &p.clauses);
+            }
+            w.opt_str(u.personality.as_deref());
+            w.uint(u.types.len() as u64);
+            for t in &u.types {
+                w.opt_str(t.as_deref());
+            }
+        }
+    }
+    w.bytes
+}
+
+/// The code [`encode`] kept.
+pub fn decode(bytes: &[u8]) -> Result<Kept> {
+    let r = &mut Reader::new(bytes);
+    let name = r.str()?;
+    let linkage = binary::read_linkage(r)?;
+    let code = r.raw()?.to_vec();
+    let align = u32_of(r)?;
+    let n = r.count()?;
+    let mut relocs = Vec::with_capacity(n);
+    for _ in 0..n {
+        let offset = u32_of(r)?;
+        let kind = *RelocKind::ALL.get(r.u8()? as usize).ok_or_else(bad)?;
+        relocs.push(crate::CodeReloc { offset, kind, symbol: r.str()?, addend: r.int()? });
+    }
+    let function = CompiledFunction { name, linkage, code, relocs, align };
+    let unwind = match r.u8()? {
+        0 => None,
+        1 => {
+            let mut u = Unwind::default();
+            let n = r.count()?;
+            for _ in 0..n {
+                let at = u32_of(r)?;
+                u.cfi.push((at, read_cfi(r)?));
+            }
+            let n = r.count()?;
+            for _ in 0..n {
+                let (start, end) = (u32_of(r)?, u32_of(r)?);
+                let pad = match r.u8()? {
+                    0 => None,
+                    1 => Some(r.uint()? as usize),
+                    _ => return Err(bad()),
+                };
+                u.calls.push(CallSite { start, end, pad });
+            }
+            let n = r.count()?;
+            for _ in 0..n {
+                u.pads.push(Pad { at: u32_of(r)?, cleanup: r.bool()?, clauses: binary::read_clauses(r)? });
+            }
+            u.personality = r.opt_str()?;
+            let n = r.count()?;
+            for _ in 0..n {
+                u.types.push(r.opt_str()?);
+            }
+            Some(u)
+        }
+        _ => return Err(bad()),
+    };
+    if !r.at_end() {
+        return Err(bad());
+    }
+    Ok((function, unwind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CodeReloc;
+    use ryvex_ir::Linkage;
+
+    #[test]
+    fn code_comes_back_exactly() {
+        let code = CompiledFunction {
+            name: "f".into(),
+            linkage: Linkage::Local,
+            code: vec![0x55, 0x48, 0x89, 0xe5, 0xc3],
+            relocs: vec![
+                CodeReloc { offset: 1, kind: RelocKind::Call32, symbol: "g".into(), addend: -4 },
+                CodeReloc { offset: 3, kind: RelocKind::SparcL44, symbol: "d".into(), addend: 1 << 40 },
+            ],
+            align: 16,
+        };
+        let unwind = Unwind {
+            cfi: vec![(1, Cfi::DefCfaOffset(16)), (1, Cfi::Saved(6, 16)), (4, Cfi::DefCfa(7, 8)), (5, Cfi::Restore)],
+            calls: vec![CallSite { start: 1, end: 5, pad: Some(0) }, CallSite { start: 6, end: 9, pad: None }],
+            pads: vec![Pad {
+                at: 12,
+                cleanup: true,
+                clauses: vec![Clause::Catch(None), Clause::Filter(vec!["_ZTIi".into()])],
+            }],
+            personality: Some("__gxx_personality_v0".into()),
+            types: vec![None, Some("_ZTIi".into())],
+        };
+        assert_eq!(decode(&encode(&code, Some(&unwind))).unwrap(), (code.clone(), Some(unwind)));
+        assert_eq!(decode(&encode(&code, None)).unwrap(), (code.clone(), None));
+        let bytes = encode(&code, None);
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+}

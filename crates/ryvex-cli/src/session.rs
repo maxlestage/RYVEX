@@ -72,7 +72,7 @@ impl Session {
     /// inputs: the build is incremental, and the entry dies at the end of its
     /// time like any other.
     pub fn restore(&mut self, workspace: &Path, args: &[String]) {
-        if !matches!(self.policy.retention, Retention::Ttl(_)) {
+        if !self.policy.retention.keeps() {
             return;
         }
         let key = cache_key(workspace, args, &self.compiler);
@@ -226,6 +226,7 @@ impl Drop for Session {
 fn describe_retention(r: Retention) -> String {
     match r {
         Retention::Ttl(d) => format!("{}s", d.as_secs()),
+        Retention::Session(d) => format!("this terminal session ({}s at most)", d.as_secs()),
         Retention::Ephemeral => "this command".into(),
         Retention::Off => "nothing".into(),
     }

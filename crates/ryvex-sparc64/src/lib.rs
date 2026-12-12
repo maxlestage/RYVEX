@@ -191,7 +191,9 @@ impl Backend for Sparc64 {
 
     fn compile(&self, module: &Module) -> Result<Object> {
         let known = known(module);
-        let functions = module.functions.iter().map(|f| compile(f, &known, 0)).collect::<Result<Vec<_>>>()?;
+        let reuse = ryvex_codegen::reuse::Reuse::new(module, "sparc64-linux");
+        let functions =
+            module.functions.iter().map(|f| reuse.plain(f, || compile(f, &known, 0))).collect::<Result<Vec<_>>>()?;
         Ok(Object { arch: Arch::Sparc64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 }

@@ -64,6 +64,8 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
                                  print, backtrace, memory; `help` lists the commands)
   ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
   ryvex ir build FILE [OPTIONS]  compile to a static executable (or an object)
+  ryvex ir predict FILE          which functions a build would compile again, and why
+               [--target ARCH] [-O0|-O1|-O2] [--cache POLICY]
   ryvex ir bench FILE [--runs N] time the interpreter, the JIT and the native executable
   ryvex ir lsp                   a language server for editors (stdin/stdout)
 
@@ -88,6 +90,21 @@ Options of build:
   -o PATH          output file (default: the file name without extension)
   --object         write a relocatable object for a system linker
   -g               DWARF line information for gdb (x86-64 executables, implies -O0)
+  --cache POLICY   what the build keeps for the next ones, instead of RYVEX_CACHE:
+                   ephemeral (the default: nothing outlives the command), off, a
+                   lifetime of 7d at most (ttl=2h, 30m) after the last use, or session
+                   (until this terminal session ends; session=4h bounds it too)
+  --explain        say which functions the build compiles again and why, then what
+                   it really reused
+
+Incremental builds: with a lifetime, the store of RYVEX_HOME keeps the work of
+the optimizer on each function and, for the ELF targets, the machine code of
+each function, keyed by the function exactly as that work got it; the next
+build, of this project or of another, reuses it, and its executable is the
+same, byte for byte, as a clean build. For Windows, macOS and wasm32, whose
+backends compile whole modules, a module that did not change is reused whole.
+Each command sweeps what is past its time or over the budget (RYVEX_CACHE_MAX);
+nothing lives more than 7 days.
 ";
 
 /// The heap of a Java program, when `--heap` gives one.
@@ -483,6 +500,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "build" => build(&file, args),
+        "predict" => predict(&file, args),
         "bench" => bench(&file, args),
         other => Err(format!("unknown command \"ryvex ir {other}\" (ryvex ir help lists them)")),
     }
@@ -492,6 +510,13 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut level = take_level(&mut args, ryvex_opt::Level::O2);
     let debug = args.iter().any(|a| a == "-g");
     args.retain(|a| a != "-g");
+    let explain = args.iter().any(|a| a == "--explain");
+    args.retain(|a| a != "--explain");
+    let mut policy = crate::incremental::take_policy(&mut args)?;
+    if debug {
+        // The lines of the text are part of what -g makes: nothing is kept.
+        policy.retention = ryvex_cache::Retention::Ephemeral;
+    }
     if debug {
         // The lines of the text are those of the module as written.
         level = ryvex_opt::Level::O0;
@@ -517,18 +542,21 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // What the code generation for macOS is told about the calls of a module
     // of LLVM IR.
     let mut variadic = vec![];
-    let m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
-        let mut m = read_wasm(file, &wasm_program_options(object, arch, os))?;
-        ryvex_opt::optimize_for(&mut m, level, arch.byte_order());
-        m
+    let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
+        read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
-        let mut imported = read_llvm(file, target)?;
-        ryvex_opt::optimize_for(&mut imported.module, level, arch.byte_order());
+        let imported = read_llvm(file, target)?;
         variadic = imported.variadic;
         imported.module
     } else {
-        read_opt_for(file, target, level)?
+        read_for(file, target)?
     };
+    // With a cache that outlives the command, the work of earlier builds on
+    // the same functions is reused (see `incremental`).
+    let incremental =
+        crate::incremental::Incremental::start(crate::incremental::Build { file, target, level }, &m, policy, explain);
+    incremental.run(|| ryvex_opt::optimize_for(&mut m, level, arch.byte_order()));
+    let m = m;
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let windows = os == ryvex_codegen::Os::Windows;
     let ext = match (arch, object) {
@@ -553,7 +581,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
             if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }
         } else {
-            link_with_cc(&m, arch, &out, "--object")?;
+            incremental.run(|| link_with_cc(&m, arch, &out, "--object"))?;
             if m.functions.iter().any(|f| f.uses_swift()) {
                 "swiftc"
             } else if uses_cxx(&m) {
@@ -563,6 +591,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             }
         };
         eprintln!("     ryvex wrote {} ({}, linked by {linker})", out.display(), target.name());
+        incremental.finish();
         return Ok(ExitCode::SUCCESS);
     }
     let bytes = if debug {
@@ -575,9 +604,18 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {file}: {e}"))?;
         ryvex_debug::native::executable(&m, &text, &name, &dir)?
     } else if is_llvm(file) && !linux {
-        llvm_program(&m, &variadic, target, object).map_err(|e| e.0)?
+        // What the module calls with variable arguments is part of its code.
+        let mut options = format!("llvm object={object}");
+        for (name, named) in &variadic {
+            options.push_str(&format!(" {name}:{named}"));
+        }
+        incremental.whole(&m, options.as_bytes(), || llvm_program(&m, &variadic, target, object).map_err(|e| e.0))?
+    } else if crate::incremental::per_function(target) {
+        incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0)?
     } else {
-        crate::targets::compile_for(&m, target, object).map_err(|e| e.0)?
+        let options = format!("object={object}");
+        incremental
+            .whole(&m, options.as_bytes(), || crate::targets::compile_for(&m, target, object).map_err(|e| e.0))?
     };
     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     if !object && arch != ryvex_codegen::Arch::Wasm32 {
@@ -585,6 +623,26 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
     }
     eprintln!("     ryvex wrote {} ({})", out.display(), target.name());
+    incremental.finish();
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `ryvex ir predict FILE`: what `ryvex ir build FILE` would compile again,
+/// and why, from the fingerprints of its functions and those the last build
+/// kept.
+fn predict(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
+    let level = take_level(&mut args, ryvex_opt::Level::O2);
+    let policy = crate::incremental::take_policy(&mut args)?;
+    let target = take_target(&mut args)?.unwrap_or_else(|| default_target(file));
+    if let Some(a) = args.first() {
+        return Err(format!("unknown option {a}"));
+    }
+    let m = if file.ends_with(".wasm") && target.arch != ryvex_codegen::Arch::Wasm32 {
+        read_wasm(file, &wasm_program_options(false, target.arch, target.os))?
+    } else {
+        read_for(file, target)?
+    };
+    crate::incremental::predict(crate::incremental::Build { file, target, level }, &m, &policy);
     Ok(ExitCode::SUCCESS)
 }
 

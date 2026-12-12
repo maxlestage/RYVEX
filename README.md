@@ -18,7 +18,7 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 
 | Crate | What it is |
 | --- | --- |
-| `ryvex-ir` | the SSA intermediate representation: builder, text format (`.ry-ir`), verifier, reference interpreter |
+| `ryvex-ir` | the SSA intermediate representation: builder, text format (`.ry-ir`), verifier, reference interpreter, and the fingerprint of each function (RYVEX Build Predictor) |
 | `ryvex-opt` | the optimizer: `-O1` (simplify_cfg, mem2reg, fold, dce), `-O2` (+ sccp, gvn, licm, unrolling, inlining, globaldce) |
 | `ryvex-codegen` | what the backends share: register allocation, ELF objects and the static linker for Linux, Mach-O objects for macOS (`--target aarch64-macos`, `x86_64-macos`; executables linked by `ld64.lld`, not yet run on a Mac), COFF objects and PE32+ executables for Windows (`--target x86_64-windows`, `aarch64-windows`; RYVEX links them itself against `kernel32.dll`, and `bcrypt.dll` for random bytes, with unwind tables, packed `.pdata` or `.xdata` on ARM64; x86-64 runs under wine, ARM64 is read by `llvm-readobj` and linked by `lld-link`, its code run under QEMU on Linux; neither on a Windows machine yet), the runtime (`memcpy`, ...) |
 | `ryvex-x64` | x86-64 backend (System V; the Windows x64 convention for `x86_64-windows`) |
@@ -39,7 +39,7 @@ in **[Rythme](https://github.com/maxlestage/Rythme)**, served by
 | `ryvex-c` | RYVEX's own C17 front-end (preprocessor, parser, types, the C calling conventions of x86-64, AArch64, RISC-V, LoongArch64, PowerPC64 ELFv2 and MIPS n64 in both byte orders, s390x and SPARC64 V9), working with the system's glibc headers on Linux: `ryvex cc file.c`, `--target s390x` (the last seven are checked against clang under QEMU, clang 18 for SPARC64; `long double` is the 64-bit `double` there, and a program that uses the C library needs the one of the target to link). For Windows on x64 and ARM64 (LLP64, Microsoft's layout and conventions, executables linked by RYVEX against `msvcrt.dll`; on ARM64 the convention is checked against clang under QEMU) and for macOS on arm64 and x86-64 (Apple's conventions, Mach-O, linked by `ld64.lld`): `--target x86_64-windows`, `--target aarch64-windows`, `--target aarch64-macos`, with RYVEX's own headers of the C17 standard library for both systems (no SDK needed; `--sysroot` gives others) |
 | `ryvex-jvm` | Java bytecode compiled ahead of time: class files and jar archives from javac (Java 25 and earlier) become native programs with no JVM, on every target: `ryvex ir build Main.class`. Objects, interfaces, lambdas, records, exceptions, a `java.lang` library written as IR and a garbage collector. The collections and the sorts of `java.util`, `String.format` and `printf`, regular expressions, sequential streams, `StrictMath`, `java.util.Random`, the atomic and concurrent classes in the one thread, `ThreadLocal` and `Double.parseDouble` are compiled on demand from the JDK of the user (21 or 25); `String.getBytes` knows UTF-8, ISO-8859-1, US-ASCII and UTF-16, formats the constants of `Locale`; programs in Kotlin run with `--classpath kotlin-stdlib.jar`. Refused with a message: starting a thread, reflection, weak references, parallel streams, other charsets, and `Math.sin`, `exp`, `log`, `pow` (machine code in `java`, whose last bit `StrictMath` does not always give) |
 | `rustc_codegen_ryvex` | a rustc backend: Rust compiled by RYVEX instead of LLVM (nightly; x86-64, and AArch64, RISC-V, LoongArch and PowerPC on musl, run under QEMU; panics unwind on all five; see its [README](rustc_codegen_ryvex/README.md)) |
-| `ryvex-cache` | targets and caches that destroy themselves |
+| `ryvex-cache` | targets and caches that destroy themselves: ephemeral by default, for one terminal session or a lifetime of 7 days at most, within a budget, swept by every command; its content-addressed store keeps the work of `ryvex ir build` function by function (RYVEX Cache Intelligence) |
 | `ryvex-cli` | the `ryvex` command |
 | `ryvex-fuzz` | differential testing: random programs from a seed (integers of every width, floats, memory, loops, calls with arguments on the stack), run by the interpreter, after the optimizer at O1 and O2, and compiled by every Linux backend, natively or under QEMU, and to WebAssembly, run by Node.js; a program that differs is reduced and printed with its seed (`RYVEX_FUZZ_SEEDS=5000 cargo test -p ryvex-fuzz` for a long run) |
 
@@ -48,6 +48,8 @@ cargo run -p ryvex-cli -- ir run   crates/ryvex-ir/tests/sample.ry-ir     # the 
 cargo run -p ryvex-cli -- ir opt   crates/ryvex-ir/tests/sample.ry-ir     # the module at -O2
 cargo run -p ryvex-cli -- ir build crates/ryvex-ir/tests/sample.ry-ir --target aarch64
 cargo run -p ryvex-cli -- ir jit   crates/ryvex-ir/tests/sample.ry-ir
+cargo run -p ryvex-cli -- ir build crates/ryvex-ir/tests/sample.ry-ir --cache session --explain
+cargo run -p ryvex-cli -- ir predict crates/ryvex-ir/tests/sample.ry-ir # what a build would compile again
 cargo run -p ryvex-cli -- ir bench bench/loop.ry-ir                       # interpreter, native, JIT
 cargo run -p ryvex-cli -- build    # any Cargo project, in a target destroyed at the end
 ```
@@ -70,16 +72,17 @@ destroys itself at the end, and Cargo's downloads are removed afterwards.
 The foundations are not rebuilt: RYVEX 2.0 starts from this repository as it is. It
 strengthens the alternative to LLVM (stability, speed of the generated code,
 compatibility with toolchains) and adds tools that a representation of its own makes
-possible. These are goals, not features delivered yet: the second column says what
-exists today.
+possible. Two axes are delivered in a first form, Build Predictor and Cache
+Intelligence; the others are goals, not features delivered yet. The second column says
+what exists today, the third what remains to do.
 
 | Axis | Starting point in the repository | Goal |
 | --- | --- | --- |
-| RYVEX Cache Intelligence | `ryvex-cache`: targets and caches that destroy themselves | a content-addressed cache of compiled objects, shared between projects for one session, then destroyed |
+| RYVEX Cache Intelligence | **done for `ryvex ir build`**: the content-addressed store of `ryvex-cache` keeps the work of the optimizer and the machine code of each function, keyed by exactly what that work reads, and serves every project of the same session. Ephemeral by default (nothing kept, nothing reused); `RYVEX_CACHE=session` lives until the terminal session ends, `ttl=2h` after the last use, never more than 7 days, within a budget, swept by every command; `ryvex clean` destroys it | the same cache for the builds of Cargo (`ryvex build`), `ryvex cc` and the rustc backend; a cache shared between machines |
 | RYVEX Binary Optimizer | the static linker of `ryvex-codegen` | optimize the executable after linking: order of functions, dead sections, smaller binaries |
 | RYVEX Universal Debugger | `ryvex-debug`: debugger on the interpreter, DWARF lines | one debugger that follows the values of the IR on every architecture |
 | RYVEX Distributed Compilation | new | spread the functions of a module across several machines, then gather the objects |
-| RYVEX Build Predictor | new | a fingerprint per function, to recompile only what a change really touches |
+| RYVEX Build Predictor | **done for `ryvex ir build`**: a fingerprint per function (its code in a canonical form, the callees that can be inlined into it, the data it reads, the target, the level, the version); `ryvex ir predict` and `ryvex ir build --explain` say which functions are compiled again and why. The ELF backends (x86-64, AArch64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64) reuse the machine code of the others: the executable is the same, byte for byte, as a clean build (run natively on x86-64, under QEMU on AArch64 and RISC-V). On a module of 1 337 functions, a build after one edit takes 1.2 s instead of 2.4 s, most of it reading the text | the machine code of each function for Windows, macOS and WebAssembly (whole modules there); not reading again the text of unchanged functions; a prediction exact at `-O2` too (the inliner decides on the optimized module) |
 | RYVEX Auto-Tuning | `-O1`, `-O2`, passes chosen one by one, plugins, `ryvex ir bench` | try pipelines of passes on the program itself and keep the fastest |
 | RYVEX ABI Inspector | the calling conventions tested against clang on every target | a command that explains and checks the binary convention of a function, for each target |
 | RYVEX Differential Testing | `ryvex-fuzz` against the interpreter; programs compared with clang | compare automatically with the code of LLVM as well, in continuous integration |

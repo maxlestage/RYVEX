@@ -153,10 +153,11 @@ impl Backend for A64 {
     /// The object has, after the data of the module, the unwinding tables
     /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
+        let reuse = ryvex_codegen::reuse::Reuse::new(module, "aarch64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| compile_function_unwind(f, lower::Conv::Aapcs64))
+            .map(|f| reuse.unwinding(f, || compile_function_unwind(f, lower::Conv::Aapcs64)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();

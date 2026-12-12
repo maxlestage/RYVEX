@@ -33,6 +33,12 @@
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
 //! panics with the name of the pass and the function as it was left.
 //!
+//! When a build installs a cache ([`ryvex_ir::reuse`]), the passes on a
+//! function are looked up there first, under the function exactly as it
+//! is, the level and the byte order: a function that an earlier build
+//! optimized from the same state is not optimized again, and comes out the
+//! same. The module passes always run.
+//!
 //! With `RYVEX_TIME_PASSES` set in the environment (to anything but `0`),
 //! [`optimize_for`] writes on the standard error the time each pass took,
 //! summed over the functions, and how many times it ran.
@@ -204,9 +210,45 @@ pub fn optimize_function_for(f: &mut Function, level: Level, order: ByteOrder) {
     if f.blocks.is_empty() || calls_returns_twice(f) {
         return;
     }
-    let check = checking(f);
-    run_passes(f, passes, FUNCTION_ROUNDS, order);
-    run_pass(f, ("compact", compact::run), check);
+    let what = if level == Level::O1 { "function O1" } else { "function O2" };
+    kept(f, what, order, |f| {
+        let check = checking(f);
+        run_passes(f, passes, FUNCTION_ROUNDS, order);
+        run_pass(f, ("compact", compact::run), check);
+        (true, true)
+    });
+}
+
+/// Does `work` on a function, or takes what an earlier build kept of the
+/// same work: the function as `work` left it, and the two flags it gave.
+/// `what` names the work (the passes, how many rounds), and the key holds it
+/// with the byte order and the function exactly as it is.
+fn kept(
+    f: &mut Function,
+    what: &str,
+    order: ByteOrder,
+    work: impl FnOnce(&mut Function) -> (bool, bool),
+) -> (bool, bool) {
+    use ryvex_ir::{binary, reuse};
+    let Some(cache) = reuse::active() else { return work(f) };
+    let order_name: &[u8] = match order {
+        ByteOrder::Little => b"little",
+        ByteOrder::Big => b"big",
+    };
+    let rounds = FUNCTION_ROUNDS.to_string();
+    let key = reuse::key(&[b"ryvex-opt", what.as_bytes(), rounds.as_bytes(), order_name, &binary::function(f)]);
+    if let Some(bytes) = cache.get(reuse::Stage::Optimize, &f.name, &key)
+        && let [changed @ 0..=1, done @ 0..=1, rest @ ..] = bytes.as_slice()
+        && let Ok(g) = binary::read(rest)
+    {
+        *f = g;
+        return (*changed == 1, *done == 1);
+    }
+    let (changed, done) = work(f);
+    let mut value = vec![changed as u8, done as u8];
+    value.extend(binary::function(f));
+    cache.put(reuse::Stage::Optimize, &f.name, &key, &value);
+    (changed, done)
 }
 
 /// Runs a module pass; in debug builds, checks the module after it (when it was
@@ -254,7 +296,8 @@ fn optimize_module(m: &mut Module, level: Level, order: ByteOrder) {
                     if settled.get(&f.name) == Some(f) {
                         continue;
                     }
-                    let (c, done) = run_passes_settling(f, O2_PASSES, FUNCTION_ROUNDS, order);
+                    let (c, done) =
+                        kept(f, "settle O2", order, |f| run_passes_settling(f, O2_PASSES, FUNCTION_ROUNDS, order));
                     changed |= c;
                     if done {
                         settled.insert(f.name.clone(), f.clone());

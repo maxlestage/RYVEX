@@ -7,6 +7,7 @@
 
 mod cc;
 mod compiler;
+mod incremental;
 mod ir;
 mod json;
 mod lsp;
@@ -36,6 +37,7 @@ Cargo commands (in a target that destroys itself at the end):
 
 Caches and targets:
   cache               what the caches hold, and the policy
+  cache list          every entry of the store
   cache sweep         reclaim what is expired or left by dead processes
   clean               destroy every target and cache of RYVEX
   clean --rust        also empty Cargo's caches (registry, git)
@@ -60,7 +62,10 @@ Options of the Cargo commands:
   --quiet-ryvex       no ryvex lines
 
 Environment:
-  RYVEX_CACHE         ephemeral (default) | off | ttl=2h | 7d ...
+  RYVEX_CACHE         ephemeral (default) | off | ttl=2h | 7d ... (7 days at most)
+                      | session (until the terminal session ends; session=4h);
+                      with a lifetime, ryvex ir build reuses the work of earlier
+                      builds function by function (ryvex ir help)
   RYVEX_CACHE_MAX     the budget of the store (default 2G)
   RYVEX_CACHE_USES    how many uses an entry survives
   RYVEX_KEEP_RUST_DOWNLOADS=1   keep what builds add to Cargo's caches
@@ -245,6 +250,10 @@ fn cache(home: &Home, args: Vec<String>) -> Result<ExitCode, String> {
                     Retention::Ephemeral => "ephemeral: everything is destroyed at the end of each command".to_string(),
                     Retention::Off => "off: nothing is cached".to_string(),
                     Retention::Ttl(d) => format!("ttl {}s after the last use", d.as_secs()),
+                    Retention::Session(d) => format!(
+                        "session: until this terminal session ends, and {}s after the last use at most",
+                        d.as_secs()
+                    ),
                 }
             );
             println!("budget      {}", format_size(policy.max_bytes));
@@ -255,7 +264,31 @@ fn cache(home: &Home, args: Vec<String>) -> Result<ExitCode, String> {
                 format_size(entries.iter().map(|e| e.meta.size).sum())
             );
             let now = ryvex_cache::now();
-            for e in entries {
+            // What the entries are: targets of Cargo, the work of `ryvex ir
+            // build` on functions (opt, code), whole modules, fingerprints.
+            let mut kinds: std::collections::BTreeMap<&str, (usize, u64)> = std::collections::BTreeMap::new();
+            for e in &entries {
+                let kind = kinds.entry(e.meta.label.split(' ').next().unwrap_or("")).or_default();
+                kind.0 += 1;
+                kind.1 += e.meta.size;
+            }
+            for (kind, (count, size)) in &kinds {
+                let what = match *kind {
+                    "opt" => "the work of the optimizer on a function",
+                    "code" => "the machine code of a function",
+                    "module" => "a module compiled whole",
+                    "prints" => "the fingerprints of the last build of a file",
+                    "target" => "a target of Cargo",
+                    _ => "",
+                };
+                println!("  {kind:<8} {count:>7} entries {:>10}  {what}", format_size(*size));
+            }
+            if entries.iter().map(|e| e.meta.label.split(' ').next()).any(|k| k == Some("opt") || k == Some("code")) {
+                println!("  (ryvex cache list shows every entry)");
+            }
+            let list = args.first().map(String::as_str) == Some("list")
+                || entries.iter().all(|e| !e.meta.label.starts_with("opt ") && !e.meta.label.starts_with("code "));
+            for e in entries.into_iter().filter(|_| list) {
                 let left = if e.meta.expires == 0 {
                     "never".to_string()
                 } else {

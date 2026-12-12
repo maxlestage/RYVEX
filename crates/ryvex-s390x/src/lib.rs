@@ -177,7 +177,12 @@ impl Backend for S390x {
 
     fn compile(&self, module: &Module) -> Result<Object> {
         let signatures = signatures(module);
-        let functions = module.functions.iter().map(|f| compile(f, &signatures, 0)).collect::<Result<Vec<_>>>()?;
+        let reuse = ryvex_codegen::reuse::Reuse::new(module, "s390x-linux");
+        let functions = module
+            .functions
+            .iter()
+            .map(|f| reuse.plain(f, || compile(f, &signatures, 0)))
+            .collect::<Result<Vec<_>>>()?;
         Ok(Object { arch: Arch::S390x, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 }

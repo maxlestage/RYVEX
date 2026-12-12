@@ -11,6 +11,7 @@ pub mod msvcrt;
 pub mod pe;
 pub mod prepare;
 pub mod regalloc;
+pub mod reuse;
 pub mod runtime;
 pub mod unwind;
 pub mod windows;
@@ -296,6 +297,93 @@ pub enum RelocKind {
     SparcL44,
 }
 
+impl RelocKind {
+    /// Every kind, in the order of [`RelocKind::index`].
+    pub const ALL: [RelocKind; 37] = [
+        RelocKind::Abs64,
+        RelocKind::PcRel32,
+        RelocKind::GotPcRel32,
+        RelocKind::Call32,
+        RelocKind::A64Call26,
+        RelocKind::A64AdrPage21,
+        RelocKind::A64AddLo12,
+        RelocKind::A64GotPage21,
+        RelocKind::A64GotLo12,
+        RelocKind::RvCall,
+        RelocKind::RvPcrelHi20,
+        RelocKind::RvPcrelLo12I,
+        RelocKind::LaB26,
+        RelocKind::LaPcalaHi20,
+        RelocKind::LaPcalaLo12,
+        RelocKind::PpcRel24,
+        RelocKind::PpcRel16Ha,
+        RelocKind::PpcRel16Lo,
+        RelocKind::A64TlsLeHi12,
+        RelocKind::A64TlsLeLo12,
+        RelocKind::RvTprelHi20,
+        RelocKind::RvTprelLo12I,
+        RelocKind::LaTlsLeHi20,
+        RelocKind::LaTlsLeLo12,
+        RelocKind::PpcTprel16Ha,
+        RelocKind::PpcTprel16Lo,
+        RelocKind::MipsCall26,
+        RelocKind::MipsHighest,
+        RelocKind::MipsHigher,
+        RelocKind::MipsHi16,
+        RelocKind::MipsLo16,
+        RelocKind::S390Pc32Dbl,
+        RelocKind::S390Plt32Dbl,
+        RelocKind::SparcCall30,
+        RelocKind::SparcH44,
+        RelocKind::SparcM44,
+        RelocKind::SparcL44,
+    ];
+
+    /// A number of its own, for the machine code kept between builds (see
+    /// [`reuse`]).
+    pub fn index(self) -> u8 {
+        match self {
+            RelocKind::Abs64 => 0,
+            RelocKind::PcRel32 => 1,
+            RelocKind::GotPcRel32 => 2,
+            RelocKind::Call32 => 3,
+            RelocKind::A64Call26 => 4,
+            RelocKind::A64AdrPage21 => 5,
+            RelocKind::A64AddLo12 => 6,
+            RelocKind::A64GotPage21 => 7,
+            RelocKind::A64GotLo12 => 8,
+            RelocKind::RvCall => 9,
+            RelocKind::RvPcrelHi20 => 10,
+            RelocKind::RvPcrelLo12I => 11,
+            RelocKind::LaB26 => 12,
+            RelocKind::LaPcalaHi20 => 13,
+            RelocKind::LaPcalaLo12 => 14,
+            RelocKind::PpcRel24 => 15,
+            RelocKind::PpcRel16Ha => 16,
+            RelocKind::PpcRel16Lo => 17,
+            RelocKind::A64TlsLeHi12 => 18,
+            RelocKind::A64TlsLeLo12 => 19,
+            RelocKind::RvTprelHi20 => 20,
+            RelocKind::RvTprelLo12I => 21,
+            RelocKind::LaTlsLeHi20 => 22,
+            RelocKind::LaTlsLeLo12 => 23,
+            RelocKind::PpcTprel16Ha => 24,
+            RelocKind::PpcTprel16Lo => 25,
+            RelocKind::MipsCall26 => 26,
+            RelocKind::MipsHighest => 27,
+            RelocKind::MipsHigher => 28,
+            RelocKind::MipsHi16 => 29,
+            RelocKind::MipsLo16 => 30,
+            RelocKind::S390Pc32Dbl => 31,
+            RelocKind::S390Plt32Dbl => 32,
+            RelocKind::SparcCall30 => 33,
+            RelocKind::SparcH44 => 34,
+            RelocKind::SparcM44 => 35,
+            RelocKind::SparcL44 => 36,
+        }
+    }
+}
+
 /// A place in code or data that receives the address of a symbol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeReloc {
@@ -402,6 +490,13 @@ impl Emit for Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_kind_of_relocation_has_its_number() {
+        for (i, k) in RelocKind::ALL.iter().enumerate() {
+            assert_eq!(k.index() as usize, i, "{k:?}");
+        }
+    }
 
     #[test]
     fn targets_are_read_from_short_names_and_triples() {

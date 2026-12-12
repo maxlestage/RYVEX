@@ -5,10 +5,11 @@
 //! options, the sources): the same inputs find the same entry. Every entry has a
 //! lifetime that restarts at each use, an optional number of uses, and a size;
 //! [`Store::sweep`] destroys those past their time or uses, then the least
-//! recently used ones while the store is over its budget.
+//! recently used ones while the store is over its budget. However often it is
+//! used, an entry dies [`MAX_RETENTION`] after it was made.
 
 use crate::sha256::{Sha256, to_hex};
-use crate::{Policy, Retention, dir_size, remove_all};
+use crate::{MAX_RETENTION, Policy, Retention, dir_size, remove_all};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,25 +29,39 @@ pub struct Meta {
     pub max_uses: Option<u32>,
     pub size: u64,
     pub label: String,
+    /// For a `session` entry: the process that leads the session (and when
+    /// it started); the entry dies with it.
+    pub owner: Option<(u32, Option<u64>)>,
 }
 
 impl Meta {
     fn to_text(&self) -> String {
         format!(
-            "created={}\nlast_used={}\nexpires={}\nuses={}\nmax_uses={}\nsize={}\nlabel={}\n",
+            "created={}\nlast_used={}\nexpires={}\nuses={}\nmax_uses={}\nsize={}\nowner={}\nlabel={}\n",
             self.created,
             self.last_used,
             self.expires,
             self.uses,
             self.max_uses.map(|u| u.to_string()).unwrap_or_default(),
             self.size,
+            self.owner
+                .map(|(pid, start)| format!("{pid}:{}", start.map(|s| s.to_string()).unwrap_or_default()))
+                .unwrap_or_default(),
             self.label
         )
     }
 
     fn parse(text: &str) -> Option<Meta> {
-        let mut m =
-            Meta { created: 0, last_used: 0, expires: 0, uses: 0, max_uses: None, size: 0, label: String::new() };
+        let mut m = Meta {
+            created: 0,
+            last_used: 0,
+            expires: 0,
+            uses: 0,
+            max_uses: None,
+            size: 0,
+            label: String::new(),
+            owner: None,
+        };
         for line in text.lines() {
             let (k, v) = line.split_once('=')?;
             match k {
@@ -57,15 +72,35 @@ impl Meta {
                 "max_uses" => m.max_uses = v.parse().ok(),
                 "size" => m.size = v.parse().ok()?,
                 "label" => m.label = v.to_string(),
+                "owner" if !v.is_empty() => {
+                    let (pid, start) = v.split_once(':')?;
+                    m.owner = Some((pid.parse().ok()?, start.parse().ok()));
+                }
                 _ => {}
             }
         }
         Some(m)
     }
 
-    /// Whether the entry must destroy itself.
+    /// When the entry dies whatever happens: [`MAX_RETENTION`] after it was
+    /// made.
+    pub fn deadline(&self) -> u64 {
+        self.created.saturating_add(MAX_RETENTION.as_secs())
+    }
+
+    /// Whether the entry must destroy itself: its time is up, or its uses,
+    /// or it is older than [`MAX_RETENTION`]. An entry that never expires
+    /// (`expires` 0, as earlier versions could write) is dead past the same
+    /// bound.
     pub fn is_dead(&self, now: u64) -> bool {
-        (self.expires != 0 && now >= self.expires) || self.max_uses.is_some_and(|max| self.uses >= max)
+        (self.expires != 0 && now >= self.expires)
+            || now >= self.deadline()
+            || self.max_uses.is_some_and(|max| self.uses >= max)
+    }
+
+    /// Whether the session the entry belongs to has ended.
+    pub fn session_ended(&self) -> bool {
+        self.owner.is_some_and(|(pid, start)| !crate::process_alive(pid, start))
     }
 }
 
@@ -90,10 +125,18 @@ pub fn key(parts: &[&[u8]]) -> String {
 
 fn expiry(policy: &Policy, now: u64) -> u64 {
     match policy.retention {
-        Retention::Ttl(d) => now.saturating_add(d.as_secs().max(1)),
+        Retention::Ttl(d) | Retention::Session(d) => now.saturating_add(d.min(MAX_RETENTION).as_secs().max(1)),
         // An ephemeral entry dies with the next sweep, that is at the end of the
         // command; `Off` stores nothing at all.
         Retention::Ephemeral | Retention::Off => now,
+    }
+}
+
+/// The owner of what a policy puts in the store: the session, for `session`.
+fn owner(policy: &Policy) -> Option<(u32, Option<u64>)> {
+    match policy.retention {
+        Retention::Session(_) => crate::session_leader(),
+        _ => None,
     }
 }
 
@@ -129,6 +172,7 @@ impl Store {
             max_uses: policy.max_uses,
             size: dir_size(&tmp),
             label: label.replace('\n', " "),
+            owner: owner(policy),
         };
         fs::write(tmp.join("meta"), meta.to_text())?;
         remove_all(&dir)?;
@@ -142,18 +186,57 @@ impl Store {
             return None;
         }
         let dir = self.entry_dir(key);
-        let mut meta = Meta::parse(&fs::read_to_string(dir.join("meta")).ok()?)?;
-        if meta.is_dead(now) {
+        let old = fs::read_to_string(dir.join("meta")).ok()?;
+        let mut meta = Meta::parse(&old)?;
+        if meta.is_dead(now) || meta.session_ended() {
             let _ = remove_all(&dir);
             return None;
         }
         meta.uses += 1;
         meta.last_used = now;
-        if meta.expires != 0 {
-            meta.expires = expiry(policy, now).max(meta.expires);
-        }
-        fs::write(dir.join("meta"), meta.to_text()).ok()?;
+        meta.expires = expiry(policy, now).max(meta.expires).min(meta.deadline());
+        rewrite(&dir.join("meta"), meta.to_text().as_bytes(), old.len()).ok()?;
         Some(dir.join("data"))
+    }
+
+    /// Puts bytes in the store under `key`, as [`Store::put`] puts a file.
+    pub fn put_bytes(&self, key: &str, bytes: &[u8], label: &str, policy: &Policy, now: u64) -> io::Result<()> {
+        if policy.retention == Retention::Off || key.len() < 3 {
+            return Ok(());
+        }
+        let dir = self.entry_dir(key);
+        let tmp = dir.with_extension(format!("tmp-{}", std::process::id()));
+        remove_all(&tmp)?;
+        fs::create_dir_all(&tmp)?;
+        fs::write(tmp.join("data"), bytes)?;
+        let meta = Meta {
+            created: now,
+            last_used: now,
+            expires: expiry(policy, now),
+            uses: 0,
+            max_uses: policy.max_uses,
+            size: bytes.len() as u64,
+            label: label.replace('\n', " "),
+            owner: owner(policy),
+        };
+        fs::write(tmp.join("meta"), meta.to_text())?;
+        remove_all(&dir)?;
+        fs::rename(&tmp, &dir)
+    }
+
+    /// The bytes of an entry [`Store::put_bytes`] made, when it is alive (a
+    /// use, as for [`Store::get`]).
+    pub fn get_bytes(&self, key: &str, policy: &Policy, now: u64) -> Option<Vec<u8>> {
+        fs::read(self.get(key, policy, now)?).ok()
+    }
+
+    /// Whether an entry is there and alive, without using it.
+    pub fn contains(&self, key: &str, now: u64) -> bool {
+        key.len() >= 3
+            && fs::read_to_string(self.entry_dir(key).join("meta"))
+                .ok()
+                .and_then(|t| Meta::parse(&t))
+                .is_some_and(|m| !m.is_dead(now) && !m.session_ended())
     }
 
     pub fn entries(&self) -> Vec<Entry> {
@@ -182,6 +265,7 @@ impl Store {
                             max_uses: None,
                             size: 0,
                             label: "damaged".into(),
+                            owner: None,
                         },
                     }),
                 }
@@ -221,8 +305,12 @@ impl Store {
             }
         }
         let mut alive = vec![];
+        // Whether each session is over, asked once per session.
+        let mut ended: std::collections::HashMap<(u32, Option<u64>), bool> = std::collections::HashMap::new();
         for entry in self.entries() {
-            if entry.meta.is_dead(now) || policy.retention == Retention::Off {
+            let session_ended =
+                entry.meta.owner.is_some_and(|o| *ended.entry(o).or_insert_with(|| !crate::process_alive(o.0, o.1)));
+            if entry.meta.is_dead(now) || session_ended || policy.retention == Retention::Off {
                 let size = dir_size(&entry.path);
                 if remove_all(&entry.path).is_ok() {
                     removed += 1;
@@ -246,6 +334,19 @@ impl Store {
         }
         (removed, bytes)
     }
+}
+
+/// Writes over a small file without emptying it first: a file emptied and
+/// written again is written to the disk at once by some file systems (ext4),
+/// which a cache that updates an entry at each use cannot afford.
+fn rewrite(path: &Path, text: &[u8], old_len: usize) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(text)?;
+    if text.len() < old_len {
+        file.set_len(text.len() as u64)?;
+    }
+    Ok(())
 }
 
 /// Copies a file, or a directory and everything under it.
@@ -342,6 +443,53 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(store.get(&key(&[b"old"]), &policy, 201).is_none());
         assert!(store.get(&key(&[b"new"]), &policy, 201).is_some());
+        let _ = remove_all(&dir);
+    }
+
+    #[test]
+    fn bytes_are_kept_and_no_entry_outlives_the_bound() {
+        let dir = temp("bytes");
+        let store = Store::open(dir.join("store"));
+        let day = ttl(86400);
+        let k = key(&[b"code of @f"]);
+        store.put_bytes(&k, b"\x55\xc3", "@f", &day, 1000).unwrap();
+        assert!(store.contains(&k, 1001));
+        assert_eq!(store.get_bytes(&k, &day, 1001).as_deref(), Some(&b"\x55\xc3"[..]));
+        // Used every day, it still dies a week after it was made.
+        let week = MAX_RETENTION.as_secs();
+        let mut t = 1000;
+        while t + 86000 < 1000 + week {
+            t += 86000;
+            assert!(store.get_bytes(&k, &day, t).is_some(), "alive at {t}");
+        }
+        let meta = &store.entries()[0].meta;
+        assert!(meta.expires <= 1000 + week, "{meta:?}");
+        assert!(!store.contains(&k, 1000 + week));
+        assert_eq!(store.sweep(&day, 1000 + week).0, 1);
+        assert!(store.is_empty());
+        // Off keeps nothing.
+        store.put_bytes(&k, b"x", "@f", &Policy { retention: Retention::Off, ..day }, 1).unwrap();
+        assert!(store.is_empty());
+        let _ = remove_all(&dir);
+    }
+
+    #[test]
+    fn a_session_entry_dies_with_its_session() {
+        let dir = temp("session");
+        let store = Store::open(dir.join("store"));
+        let session = Policy { retention: Retention::Session(Duration::from_secs(3600)), ..Policy::default() };
+        let k = key(&[b"session"]);
+        store.put_bytes(&k, b"code", "code @f", &session, crate::now()).unwrap();
+        let meta = store.entries()[0].meta.clone();
+        assert_eq!(meta.owner, crate::session_leader());
+        assert!(meta.owner.is_some(), "this process has a session");
+        assert!(store.get_bytes(&k, &session, crate::now()).is_some(), "the session of this test lives");
+        // The same entry, owned by a session whose leader is gone.
+        let entry = &store.entries()[0];
+        let dead = Meta { owner: Some((999_999_999, None)), ..entry.meta.clone() };
+        fs::write(entry.path.join("meta"), dead.to_text()).unwrap();
+        assert!(!store.contains(&k, crate::now()));
+        assert_eq!(store.sweep(&session, crate::now()).0, 1, "an ended session leaves nothing");
         let _ = remove_all(&dir);
     }
 

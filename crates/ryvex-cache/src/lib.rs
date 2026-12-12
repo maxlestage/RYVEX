@@ -35,15 +35,44 @@ pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The longest anything may outlive the command that made it: a lifetime
+/// longer than this is refused, and an entry of the store is destroyed this
+/// long after it was made, however often it is used.
+pub const MAX_RETENTION: Duration = Duration::from_secs(7 * 86400);
+
 /// How long what a command leaves behind may live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retention {
     /// Destroyed at the end of the command that made it (the default).
     Ephemeral,
-    /// Kept for this long after its last use, then destroyed.
+    /// Kept for this long after its last use, then destroyed; never longer
+    /// than [`MAX_RETENTION`] after it was made.
     Ttl(Duration),
+    /// Kept while the session of the terminal that made it lives (until
+    /// the process that leads it, the shell, exits), and as for `Ttl` at
+    /// most this long after its last use: what the commands of one session
+    /// share, whatever their project, and that ends with it.
+    Session(Duration),
     /// Nothing is cached at all: every build starts from scratch.
     Off,
+}
+
+/// The lifetime of `session` without one: the length of a working day.
+pub const SESSION_DEFAULT: Duration = Duration::from_secs(12 * 3600);
+
+impl Retention {
+    /// Whether what a command makes outlives it: a lifetime, or a session.
+    pub fn keeps(self) -> bool {
+        matches!(self, Retention::Ttl(_) | Retention::Session(_))
+    }
+
+    /// How long after its last use an entry lives, at most.
+    pub fn lifetime(self) -> Option<Duration> {
+        match self {
+            Retention::Ttl(d) | Retention::Session(d) => Some(d),
+            Retention::Ephemeral | Retention::Off => None,
+        }
+    }
 }
 
 /// The rules of the caches.
@@ -68,8 +97,9 @@ impl Default for Policy {
 impl Policy {
     /// The policy of the environment:
     ///
-    /// * `RYVEX_CACHE`: `ephemeral` (default), `off`, or a lifetime (`ttl=2h`,
-    ///   `30m`, `7d`);
+    /// * `RYVEX_CACHE`: `ephemeral` (default), `off`, a lifetime (`ttl=2h`,
+    ///   `30m`, `7d`), or `session` (`session=4h`): until the terminal
+    ///   session ends;
     /// * `RYVEX_CACHE_MAX`: the budget of the store (`500M`, `2G`);
     /// * `RYVEX_CACHE_USES`: how many uses an entry survives;
     /// * `RYVEX_KEEP_RUST_DOWNLOADS=1`: keep what builds add to Cargo's caches.
@@ -91,13 +121,43 @@ impl Policy {
     }
 }
 
-/// `ephemeral`, `off`, `ttl=2h`, `2h`.
+/// `ephemeral`, `off`, `ttl=2h`, `2h`, `session`, `session=4h`. A lifetime is
+/// at most [`MAX_RETENTION`] (7 days).
 pub fn parse_retention(text: &str) -> Result<Retention, String> {
     let t = text.trim();
     match t {
         "" | "ephemeral" => Ok(Retention::Ephemeral),
         "off" | "none" | "0" => Ok(Retention::Off),
-        _ => parse_duration(t.strip_prefix("ttl=").unwrap_or(t)).map(Retention::Ttl),
+        "session" => Ok(Retention::Session(SESSION_DEFAULT)),
+        _ => {
+            let session = t.strip_prefix("session=");
+            let d = parse_duration(session.or(t.strip_prefix("ttl=")).unwrap_or(t))?;
+            if d > MAX_RETENTION {
+                return Err(format!(
+                    "\"{text}\": caches live 7d at most (7d, 24h, 30m...): what outlives a command must destroy itself"
+                ));
+            }
+            Ok(if session.is_some() { Retention::Session(d) } else { Retention::Ttl(d) })
+        }
+    }
+}
+
+/// The process that leads the session of this one (the shell of its
+/// terminal), and when it started: what a `session` entry of the store
+/// lives as long as. `None` where there are no sessions.
+pub fn session_leader() -> Option<(u32, Option<u64>)> {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn getsid(pid: i32) -> i32;
+        }
+        // SAFETY: getsid only reads the session of this process.
+        let sid = unsafe { getsid(0) };
+        (sid > 0).then(|| (sid as u32, process_start_time(sid as u32)))
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
@@ -527,6 +587,12 @@ mod tests {
         assert_eq!(parse_retention("ttl=2h"), Ok(Retention::Ttl(Duration::from_secs(7200))));
         assert_eq!(parse_retention("7d"), Ok(Retention::Ttl(Duration::from_secs(7 * 86400))));
         assert_eq!(parse_retention("off"), Ok(Retention::Off));
+        assert!(parse_retention("8d").is_err(), "a week at most");
+        assert_eq!(parse_retention("session"), Ok(Retention::Session(SESSION_DEFAULT)));
+        assert_eq!(parse_retention("session=4h"), Ok(Retention::Session(Duration::from_secs(4 * 3600))));
+        assert!(parse_retention("session=30d").is_err());
+        assert!(Retention::Session(SESSION_DEFAULT).keeps() && !Retention::Ephemeral.keeps());
+        assert!(parse_retention("ttl=365d").is_err());
         assert!(parse_retention("soon").is_err());
         assert_eq!(parse_size("500M"), Ok(500 << 20));
         assert_eq!(format_size(3 << 20), "3.0 MiB");

@@ -1,0 +1,694 @@
+//! A compact binary form of functions and data objects, exact to the last
+//! bit: what a function is in memory (its arena with the instructions in no
+//! block, the numbers of its values, the bits of its float constants) is
+//! what is read back. Builds that reuse earlier work keep functions in this
+//! form, and their fingerprints ([`crate::fingerprint`]) hash it.
+//!
+//! The form belongs to one version of RYVEX: it is not an exchange format.
+
+use crate::*;
+
+/// Appends the bytes of the form.
+#[derive(Default)]
+pub struct Writer {
+    pub bytes: Vec<u8>,
+}
+
+impl Writer {
+    pub fn new() -> Writer {
+        Writer::default()
+    }
+
+    pub fn u8(&mut self, x: u8) {
+        self.bytes.push(x);
+    }
+
+    pub fn bool(&mut self, x: bool) {
+        self.bytes.push(x as u8);
+    }
+
+    /// An unsigned number, 7 bits per byte (LEB128).
+    pub fn uint(&mut self, mut x: u64) {
+        loop {
+            let byte = (x & 0x7f) as u8;
+            x >>= 7;
+            if x == 0 {
+                self.bytes.push(byte);
+                return;
+            }
+            self.bytes.push(byte | 0x80);
+        }
+    }
+
+    /// A signed number, zigzag then LEB128.
+    pub fn int(&mut self, x: i64) {
+        self.uint(((x << 1) ^ (x >> 63)) as u64);
+    }
+
+    pub fn raw(&mut self, b: &[u8]) {
+        self.uint(b.len() as u64);
+        self.bytes.extend_from_slice(b);
+    }
+
+    pub fn str(&mut self, s: &str) {
+        self.raw(s.as_bytes());
+    }
+
+    pub fn opt_str(&mut self, s: Option<&str>) {
+        match s {
+            None => self.u8(0),
+            Some(s) => {
+                self.u8(1);
+                self.str(s);
+            }
+        }
+    }
+
+    fn ty(&mut self, t: Type) {
+        self.u8(Type::ALL.iter().position(|&x| x == t).expect("every type is in ALL") as u8);
+    }
+
+    pub fn opt_ty(&mut self, t: Option<Type>) {
+        match t {
+            None => self.u8(0xff),
+            Some(t) => self.ty(t),
+        }
+    }
+
+    fn types(&mut self, ts: &[Type]) {
+        self.uint(ts.len() as u64);
+        ts.iter().for_each(|&t| self.ty(t));
+    }
+
+    fn value(&mut self, v: Value) {
+        self.uint(v.0 as u64);
+    }
+
+    fn values(&mut self, vs: &[Value]) {
+        self.uint(vs.len() as u64);
+        vs.iter().for_each(|&v| self.value(v));
+    }
+
+    fn block(&mut self, b: Block) {
+        self.uint(b.0 as u64);
+    }
+}
+
+/// Reads the bytes of the form.
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+/// The bytes are not those of the form: damaged, or of another version.
+fn bad() -> Error {
+    Error::new("not a function in the binary form of this version of RYVEX")
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Reader<'a> {
+        Reader { bytes, pos: 0 }
+    }
+
+    pub fn at_end(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+
+    pub fn u8(&mut self) -> Result<u8> {
+        let b = *self.bytes.get(self.pos).ok_or_else(bad)?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    pub fn bool(&mut self) -> Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(bad()),
+        }
+    }
+
+    pub fn uint(&mut self) -> Result<u64> {
+        let mut x = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            x |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return Ok(x);
+            }
+        }
+        Err(bad())
+    }
+
+    pub fn int(&mut self) -> Result<i64> {
+        let z = self.uint()?;
+        Ok(((z >> 1) as i64) ^ -((z & 1) as i64))
+    }
+
+    /// A count of things that each take a byte at least: never more than
+    /// the bytes left, so that damaged bytes allocate nothing large.
+    pub fn count(&mut self) -> Result<usize> {
+        let n = self.uint()?;
+        if n > (self.bytes.len() - self.pos) as u64 {
+            return Err(bad());
+        }
+        Ok(n as usize)
+    }
+
+    pub fn raw(&mut self) -> Result<&'a [u8]> {
+        let n = self.count()?;
+        let out = &self.bytes[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    pub fn str(&mut self) -> Result<String> {
+        String::from_utf8(self.raw()?.to_vec()).map_err(|_| bad())
+    }
+
+    pub fn opt_str(&mut self) -> Result<Option<String>> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => Ok(Some(self.str()?)),
+            _ => Err(bad()),
+        }
+    }
+
+    fn ty(&mut self) -> Result<Type> {
+        Type::ALL.get(self.u8()? as usize).copied().ok_or_else(bad)
+    }
+
+    fn opt_ty(&mut self) -> Result<Option<Type>> {
+        let b = self.u8()?;
+        if b == 0xff { Ok(None) } else { Type::ALL.get(b as usize).copied().map(Some).ok_or_else(bad) }
+    }
+
+    fn types(&mut self) -> Result<Vec<Type>> {
+        let n = self.count()?;
+        (0..n).map(|_| self.ty()).collect()
+    }
+
+    fn value(&mut self) -> Result<Value> {
+        u32::try_from(self.uint()?).map(Value).map_err(|_| bad())
+    }
+
+    fn values(&mut self) -> Result<Vec<Value>> {
+        let n = self.count()?;
+        (0..n).map(|_| self.value()).collect()
+    }
+
+    fn block(&mut self) -> Result<Block> {
+        u32::try_from(self.uint()?).map(Block).map_err(|_| bad())
+    }
+
+    fn named<T: Copy>(&mut self, all: &[T]) -> Result<T> {
+        all.get(self.u8()? as usize).copied().ok_or_else(bad)
+    }
+}
+
+fn index_of<T: PartialEq>(all: &[T], x: &T) -> u8 {
+    all.iter().position(|y| y == x).expect("every variant is in ALL") as u8
+}
+
+fn write_clause(w: &mut Writer, c: &Clause) {
+    match c {
+        Clause::Catch(t) => {
+            w.u8(0);
+            w.opt_str(t.as_deref());
+        }
+        Clause::Filter(list) => {
+            w.u8(1);
+            w.uint(list.len() as u64);
+            list.iter().for_each(|t| w.str(t));
+        }
+    }
+}
+
+fn read_clause(r: &mut Reader) -> Result<Clause> {
+    match r.u8()? {
+        0 => Ok(Clause::Catch(r.opt_str()?)),
+        1 => {
+            let n = r.count()?;
+            Ok(Clause::Filter((0..n).map(|_| r.str()).collect::<Result<_>>()?))
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// Writes a clause of a landing pad (for the tables of unwinding kept with
+/// machine code).
+pub fn write_clauses(w: &mut Writer, clauses: &[Clause]) {
+    w.uint(clauses.len() as u64);
+    clauses.iter().for_each(|c| write_clause(w, c));
+}
+
+/// Reads what [`write_clauses`] wrote.
+pub fn read_clauses(r: &mut Reader) -> Result<Vec<Clause>> {
+    let n = r.count()?;
+    (0..n).map(|_| read_clause(r)).collect()
+}
+
+/// Writes an instruction (its operands as they are).
+pub fn write_inst(w: &mut Writer, inst: &Inst) {
+    match inst {
+        Inst::Param(n) => {
+            w.u8(0);
+            w.uint(*n as u64);
+        }
+        Inst::Iconst(x) => {
+            w.u8(1);
+            w.uint(*x);
+        }
+        Inst::Fconst(x) => {
+            w.u8(2);
+            // The bits: every NaN is kept as it is.
+            w.bytes.extend_from_slice(&x.to_bits().to_le_bytes());
+        }
+        Inst::Bin(op, a, b) => {
+            w.u8(3);
+            w.u8(index_of(BinOp::ALL, op));
+            w.value(*a);
+            w.value(*b);
+        }
+        Inst::Unary(op, a) => {
+            w.u8(4);
+            w.u8(index_of(UnOp::ALL, op));
+            w.value(*a);
+        }
+        Inst::Icmp(c, a, b) => {
+            w.u8(5);
+            w.u8(index_of(ICond::ALL, c));
+            w.value(*a);
+            w.value(*b);
+        }
+        Inst::Fcmp(c, a, b) => {
+            w.u8(6);
+            w.u8(index_of(FCond::ALL, c));
+            w.value(*a);
+            w.value(*b);
+        }
+        Inst::Cast(op, a) => {
+            w.u8(7);
+            w.u8(index_of(CastOp::ALL, op));
+            w.value(*a);
+        }
+        Inst::Select(c, a, b) => {
+            w.u8(8);
+            w.value(*c);
+            w.value(*a);
+            w.value(*b);
+        }
+        Inst::Load(a, off) => {
+            w.u8(9);
+            w.value(*a);
+            w.int(*off as i64);
+        }
+        Inst::Store(v, a, off) => {
+            w.u8(10);
+            w.value(*v);
+            w.value(*a);
+            w.int(*off as i64);
+        }
+        Inst::Slot { size, align } => {
+            w.u8(11);
+            w.uint(*size as u64);
+            w.uint(*align as u64);
+        }
+        Inst::Addr(s) => {
+            w.u8(12);
+            w.str(s);
+        }
+        Inst::Call(s, args, sret) => {
+            w.u8(13);
+            w.str(s);
+            w.values(args);
+            w.bool(*sret);
+        }
+        Inst::CallInd(p, args, sret) => {
+            w.u8(14);
+            w.value(*p);
+            w.values(args);
+            w.bool(*sret);
+        }
+        Inst::SwiftCall(callee, args, sret) => {
+            w.u8(15);
+            match callee {
+                Callee::Symbol(s) => {
+                    w.u8(0);
+                    w.str(s);
+                }
+                Callee::Value(v) => {
+                    w.u8(1);
+                    w.value(*v);
+                }
+            }
+            w.values(args);
+            w.bool(*sret);
+        }
+        Inst::Phi(incoming) => {
+            w.u8(16);
+            w.uint(incoming.len() as u64);
+            for &(b, v) in incoming {
+                w.block(b);
+                w.value(v);
+            }
+        }
+        Inst::Sys(op, args) => {
+            w.u8(17);
+            w.u8(index_of(SysOp::ALL, op));
+            w.values(args);
+        }
+        Inst::Copy(v) => {
+            w.u8(18);
+            w.value(*v);
+        }
+        Inst::Result(v, n) => {
+            w.u8(19);
+            w.value(*v);
+            w.uint(*n as u64);
+        }
+        Inst::RetExtra(n, v) => {
+            w.u8(20);
+            w.uint(*n as u64);
+            w.value(*v);
+        }
+        Inst::LandingPad { cleanup, clauses } => {
+            w.u8(21);
+            w.bool(*cleanup);
+            write_clauses(w, clauses);
+        }
+        Inst::TypeId(s) => {
+            w.u8(22);
+            w.str(s);
+        }
+        Inst::Nop => w.u8(23),
+    }
+}
+
+fn read_u32(r: &mut Reader) -> Result<u32> {
+    u32::try_from(r.uint()?).map_err(|_| bad())
+}
+
+fn read_i32(r: &mut Reader) -> Result<i32> {
+    i32::try_from(r.int()?).map_err(|_| bad())
+}
+
+fn read_inst(r: &mut Reader) -> Result<Inst> {
+    Ok(match r.u8()? {
+        0 => Inst::Param(read_u32(r)?),
+        1 => Inst::Iconst(r.uint()?),
+        2 => {
+            let mut b = [0u8; 8];
+            for x in &mut b {
+                *x = r.u8()?;
+            }
+            Inst::Fconst(f64::from_bits(u64::from_le_bytes(b)))
+        }
+        3 => Inst::Bin(r.named(BinOp::ALL)?, r.value()?, r.value()?),
+        4 => Inst::Unary(r.named(UnOp::ALL)?, r.value()?),
+        5 => Inst::Icmp(r.named(ICond::ALL)?, r.value()?, r.value()?),
+        6 => Inst::Fcmp(r.named(FCond::ALL)?, r.value()?, r.value()?),
+        7 => Inst::Cast(r.named(CastOp::ALL)?, r.value()?),
+        8 => Inst::Select(r.value()?, r.value()?, r.value()?),
+        9 => Inst::Load(r.value()?, read_i32(r)?),
+        10 => Inst::Store(r.value()?, r.value()?, read_i32(r)?),
+        11 => Inst::Slot { size: read_u32(r)?, align: read_u32(r)? },
+        12 => Inst::Addr(r.str()?),
+        13 => Inst::Call(r.str()?, r.values()?, r.bool()?),
+        14 => Inst::CallInd(r.value()?, r.values()?, r.bool()?),
+        15 => {
+            let callee = match r.u8()? {
+                0 => Callee::Symbol(r.str()?),
+                1 => Callee::Value(r.value()?),
+                _ => return Err(bad()),
+            };
+            Inst::SwiftCall(callee, r.values()?, r.bool()?)
+        }
+        16 => {
+            let n = r.count()?;
+            Inst::Phi((0..n).map(|_| Ok((r.block()?, r.value()?))).collect::<Result<_>>()?)
+        }
+        17 => Inst::Sys(r.named(SysOp::ALL)?, r.values()?),
+        18 => Inst::Copy(r.value()?),
+        19 => Inst::Result(r.value()?, read_u32(r)?),
+        20 => Inst::RetExtra(read_u32(r)?, r.value()?),
+        21 => Inst::LandingPad { cleanup: r.bool()?, clauses: read_clauses(r)? },
+        22 => Inst::TypeId(r.str()?),
+        23 => Inst::Nop,
+        _ => return Err(bad()),
+    })
+}
+
+/// Writes the end of a block.
+pub fn write_term(w: &mut Writer, t: &Term) {
+    match t {
+        Term::Ret(v) => {
+            w.u8(0);
+            match v {
+                None => w.u8(0),
+                Some(v) => {
+                    w.u8(1);
+                    w.value(*v);
+                }
+            }
+        }
+        Term::Jump(b) => {
+            w.u8(1);
+            w.block(*b);
+        }
+        Term::Br(c, a, b) => {
+            w.u8(2);
+            w.value(*c);
+            w.block(*a);
+            w.block(*b);
+        }
+        Term::Switch(v, cases, default) => {
+            w.u8(3);
+            w.value(*v);
+            w.uint(cases.len() as u64);
+            for &(x, b) in cases {
+                w.uint(x);
+                w.block(b);
+            }
+            w.block(*default);
+        }
+        Term::Trap => w.u8(4),
+        Term::Invoke(a, b) => {
+            w.u8(5);
+            w.block(*a);
+            w.block(*b);
+        }
+        Term::Resume(v) => {
+            w.u8(6);
+            w.value(*v);
+        }
+    }
+}
+
+fn read_term(r: &mut Reader) -> Result<Term> {
+    Ok(match r.u8()? {
+        0 => Term::Ret(match r.u8()? {
+            0 => None,
+            1 => Some(r.value()?),
+            _ => return Err(bad()),
+        }),
+        1 => Term::Jump(r.block()?),
+        2 => Term::Br(r.value()?, r.block()?, r.block()?),
+        3 => {
+            let v = r.value()?;
+            let n = r.count()?;
+            let cases = (0..n).map(|_| Ok((r.uint()?, r.block()?))).collect::<Result<_>>()?;
+            Term::Switch(v, cases, r.block()?)
+        }
+        4 => Term::Trap,
+        5 => Term::Invoke(r.block()?, r.block()?),
+        6 => Term::Resume(r.value()?),
+        _ => return Err(bad()),
+    })
+}
+
+pub fn write_linkage(w: &mut Writer, l: Linkage) {
+    w.u8(match l {
+        Linkage::Export => 0,
+        Linkage::Local => 1,
+    });
+}
+
+pub fn read_linkage(r: &mut Reader) -> Result<Linkage> {
+    match r.u8()? {
+        0 => Ok(Linkage::Export),
+        1 => Ok(Linkage::Local),
+        _ => Err(bad()),
+    }
+}
+
+/// The signature and the attributes of a function: everything but its body.
+pub fn write_signature(w: &mut Writer, f: &Function) {
+    w.str(&f.name);
+    write_linkage(w, f.linkage);
+    w.types(&f.params);
+    w.opt_ty(f.ret);
+    w.types(&f.extra_rets);
+    w.bool(f.sret);
+    w.u8(match f.conv {
+        Conv::C => 0,
+        Conv::Swift => 1,
+    });
+    w.opt_str(f.personality.as_deref());
+    w.u8(match f.inline {
+        Inline::Auto => 0,
+        Inline::Never => 1,
+        Inline::Always => 2,
+    });
+}
+
+/// Writes a function, exactly.
+pub fn write_function(w: &mut Writer, f: &Function) {
+    write_signature(w, f);
+    w.uint(f.insts.len() as u64);
+    for d in &f.insts {
+        w.opt_ty(d.ty);
+        write_inst(w, &d.inst);
+    }
+    w.uint(f.blocks.len() as u64);
+    for b in &f.blocks {
+        w.values(&b.insts);
+        write_term(w, &b.term);
+    }
+}
+
+/// Reads what [`write_function`] wrote. The function is not verified: it is
+/// what was written.
+pub fn read_function(r: &mut Reader) -> Result<Function> {
+    let mut f = Function::new(r.str()?, vec![], None);
+    f.linkage = read_linkage(r)?;
+    f.params = r.types()?;
+    f.ret = r.opt_ty()?;
+    f.extra_rets = r.types()?;
+    f.sret = r.bool()?;
+    f.conv = match r.u8()? {
+        0 => Conv::C,
+        1 => Conv::Swift,
+        _ => return Err(bad()),
+    };
+    f.personality = r.opt_str()?;
+    f.inline = match r.u8()? {
+        0 => Inline::Auto,
+        1 => Inline::Never,
+        2 => Inline::Always,
+        _ => return Err(bad()),
+    };
+    let n = r.count()?;
+    f.insts.reserve(n);
+    for _ in 0..n {
+        let ty = r.opt_ty()?;
+        let inst = read_inst(r)?;
+        f.insts.push(InstData { inst, ty });
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        let insts = r.values()?;
+        let term = read_term(r)?;
+        f.blocks.push(BlockData { insts, term });
+    }
+    // Every value a block names is one of the arena.
+    let size = f.insts.len();
+    if f.blocks.iter().flat_map(|b| &b.insts).any(|v| v.index() >= size) {
+        return Err(bad());
+    }
+    Ok(f)
+}
+
+/// Writes a data object, exactly.
+pub fn write_data(w: &mut Writer, d: &Data) {
+    w.str(&d.name);
+    write_linkage(w, d.linkage);
+    w.bool(d.writable);
+    w.uint(d.align as u64);
+    w.raw(&d.bytes);
+    w.uint(d.zeros);
+    w.opt_str(d.section.as_deref());
+    w.uint(d.relocs.len() as u64);
+    for r in &d.relocs {
+        w.uint(r.offset as u64);
+        w.str(&r.symbol);
+        w.int(r.addend);
+        w.u8(match r.form {
+            RelocForm::Abs64 => 0,
+            RelocForm::Rel32 => 1,
+        });
+    }
+}
+
+/// The bytes of a function in the form.
+pub fn function(f: &Function) -> Vec<u8> {
+    let mut w = Writer::new();
+    write_function(&mut w, f);
+    w.bytes
+}
+
+/// The function of [`function`]'s bytes.
+pub fn read(bytes: &[u8]) -> Result<Function> {
+    let mut r = Reader::new(bytes);
+    let f = read_function(&mut r)?;
+    if !r.at_end() {
+        return Err(bad());
+    }
+    Ok(f)
+}
+
+/// The bytes of a whole module: its data objects, then its functions.
+pub fn module(m: &Module) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.uint(m.data.len() as u64);
+    m.data.iter().for_each(|d| write_data(&mut w, d));
+    w.uint(m.functions.len() as u64);
+    m.functions.iter().for_each(|f| write_function(&mut w, f));
+    w.bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn functions_come_back_exactly() {
+        for text in [
+            include_str!("../tests/sample.ry-ir"),
+            include_str!("../tests/unwind.ry-ir"),
+            include_str!("../tests/swift.ry-ir"),
+            include_str!("../tests/system.ry-ir"),
+        ] {
+            let m = parse::module(text).unwrap();
+            for f in &m.functions {
+                let bytes = function(f);
+                assert_eq!(&read(&bytes).unwrap(), f, "@{}", f.name);
+            }
+        }
+    }
+
+    #[test]
+    fn the_bits_of_floats_are_kept() {
+        let mut f = Function::new("f", vec![], Some(Type::F64));
+        let nan = f64::from_bits(0x7ff8_0000_dead_beef);
+        let v = f.add_inst(Inst::Fconst(nan), Some(Type::F64));
+        let b = f.add_block();
+        f.block_mut(b).insts.push(v);
+        f.block_mut(b).term = Term::Ret(Some(v));
+        let back = read(&function(&f)).unwrap();
+        let Inst::Fconst(x) = back.inst(v) else { panic!() };
+        assert_eq!(x.to_bits(), nan.to_bits());
+    }
+
+    #[test]
+    fn damaged_bytes_are_refused() {
+        let m = parse::module(include_str!("../tests/sample.ry-ir")).unwrap();
+        let bytes = function(&m.functions[0]);
+        for cut in 0..bytes.len() {
+            assert!(read(&bytes[..cut]).is_err());
+        }
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(read(&longer).is_err());
+    }
+}
