@@ -76,6 +76,7 @@ fn synthetic() -> Unit {
                     // Out of the function: dropped.
                     Row { address: 0x2000, line: 9 },
                 ],
+                variables: vec![],
             },
             Subprogram {
                 name: "main".into(),
@@ -84,6 +85,7 @@ fn synthetic() -> Unit {
                 low_pc: 0x1040,
                 high_pc: 0x1100,
                 rows: vec![Row { address: 0x1040, line: 400 }, Row { address: 0x10c0, line: 1000 }],
+                variables: vec![],
             },
         ],
     }
@@ -112,6 +114,32 @@ fn line_table_reads_back() {
     assert!(s.str.starts_with(b"RYVEX test\0"));
     assert!(s.line_str.starts_with(b"prog.ry-ir\0/src\0"));
     assert_eq!(*s.abbrev.last().unwrap(), 0);
+}
+
+/// The same table in every class and byte order: the same rows, the
+/// lengths in the byte order of the target, the addresses of its size.
+#[test]
+fn line_table_in_every_format() {
+    use ryvex_debug::dwarf::Format;
+    let unit = synthetic();
+    let rows = decode_lines(&unit.write().line).unwrap();
+    for format in [Format::LE64, Format::BE64, Format::LE32, Format { address_size: 4, big_endian: true }] {
+        let s = unit.write_as(format);
+        assert_eq!(decode_lines(&s.line).unwrap(), rows, "{format:?}");
+        let len = |b: &[u8]| {
+            let b: [u8; 4] = b[..4].try_into().unwrap();
+            if format.big_endian { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+        };
+        assert_eq!(len(&s.info) as usize + 4, s.info.len(), "{format:?}");
+        assert_eq!(len(&s.line) as usize + 4, s.line.len(), "{format:?}");
+        // Version 5 in the byte order of the target; a compile unit, and
+        // the size of an address.
+        let five = if format.big_endian { [0, 5] } else { [5, 0] };
+        assert_eq!((&s.info[4..6], &s.line[4..6]), (&five[..], &five[..]), "{format:?}");
+        assert_eq!(s.info[6..8], [1, format.address_size], "{format:?}");
+        assert_eq!(s.line[6], format.address_size, "{format:?}");
+        assert!(s.loclists.is_empty());
+    }
 }
 
 #[test]
@@ -154,6 +182,7 @@ fn synthetic_sections_in_an_executable() {
             low_pc: s.value,
             high_pc: s.value + s.size,
             rows,
+            variables: vec![],
         });
     }
     let out = elf::add_sections(&exe, &unit.write().named()).unwrap();
@@ -182,27 +211,73 @@ fn synthetic_sections_in_an_executable() {
     }
 }
 
-/// The map of the code follows the backend for every function, the runtime included.
+/// Every backend gives the map of the code of every function it compiles,
+/// the runtime included: one map per function, of the size of its code, its
+/// places in order and inside it, the first of them a block.
 #[test]
-fn code_maps_follow_the_backend() {
+fn every_backend_maps_its_code() {
+    use ryvex_codegen::Backend;
+    use ryvex_codegen::srcmap::{self, Origin};
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut m = parse::module(SAMPLE).unwrap();
     let arith = parse::module(&std::fs::read_to_string(crates.join("ryvex-x64/tests/arith.ry-ir")).unwrap()).unwrap();
     m.functions.extend(arith.functions.into_iter().filter(|f| f.name != "main"));
     ryvex_codegen::runtime::link_into(&mut m).unwrap();
     m.functions.extend(ryvex_codegen::runtime::module().functions);
-    let defined = ryvex_x64::defined_symbols(&m);
-    let defined = |name: &str| defined.contains(name);
-    for f in &m.functions {
-        let cm = native::code_map(f, &defined).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(cm.code, ryvex_x64::compile_function_in(f, &defined).unwrap().code, "@{}", f.name);
-        // Alone, the function calls every other symbol as another module's.
-        let cm = native::code_map(f, &|name| name == f.name).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(cm.code, ryvex_x64::compile_function(f).unwrap().code, "@{}", f.name);
-        assert_eq!(cm.places[0], (0, ryvex_debug::lines::Place::Header));
-        assert!(cm.places.windows(2).all(|w| w[0].0 <= w[1].0), "@{}", f.name);
-        assert!(cm.places.iter().all(|p| (p.0 as usize) < cm.code.len()), "@{}", f.name);
+    let backends: [(&str, &dyn Backend); 11] = [
+        ("x86-64", &ryvex_x64::X64),
+        ("aarch64", &ryvex_a64::A64),
+        ("riscv64", &ryvex_rv64::Rv64),
+        ("loongarch64", &ryvex_la64::La64),
+        ("ppc64le", &ryvex_ppc64::Ppc64),
+        ("ppc64", &ryvex_ppc64::Ppc64be),
+        ("mips64el", &ryvex_mips64::Mips64el),
+        ("mips64", &ryvex_mips64::Mips64),
+        ("s390x", &ryvex_s390x::S390x),
+        ("sparc64", &ryvex_sparc64::Sparc64),
+        ("i686", &ryvex_x86::I686),
+    ];
+    for (name, backend) in backends {
+        let (obj, maps) = srcmap::collect(|| backend.compile(&m));
+        let obj = obj.unwrap_or_else(|e| panic!("{name}: {e}"));
+        // Without collecting, nothing is kept.
+        assert!(!srcmap::active());
+        for f in &m.functions {
+            let code = &obj.functions.iter().find(|c| c.name == f.name).unwrap().code;
+            let fm: Vec<_> = maps.iter().filter(|x| x.name == f.name).collect();
+            // One per function of the name (the sample and the other file
+            // both have a @classify).
+            let named = m.functions.iter().filter(|g| g.name == f.name).count();
+            assert_eq!(fm.len(), named, "{name}: @{}", f.name);
+            if named > 1 {
+                continue;
+            }
+            let fm = fm[0];
+            assert_eq!(fm.size as usize, code.len(), "{name}: @{}", f.name);
+            assert!(matches!(fm.places.first(), Some((_, Origin::Block(_)))), "{name}: @{}", f.name);
+            assert!(fm.places.windows(2).all(|w| w[0].0 <= w[1].0), "{name}: @{}", f.name);
+            assert!(fm.places.iter().all(|p| (p.0 as usize) <= code.len()), "{name}: @{}", f.name);
+            // Every instruction that is not a phi nor an argument has its mark.
+            let marked = |v| fm.places.iter().any(|p| p.1 == Origin::Inst(v));
+            for b in &f.blocks {
+                for &v in &b.insts {
+                    let free = matches!(f.inst(v), ryvex_ir::Inst::Phi(_) | ryvex_ir::Inst::Param(_));
+                    assert!(free || marked(v) || name_fuses(f, v), "{name}: @{} {v:?}", f.name);
+                }
+            }
+            // The places of the values are inside the code.
+            assert!(fm.values.iter().all(|r| r.from < r.to && r.to as usize <= code.len()), "{name}: @{}", f.name);
+            let places = native::places(f, fm);
+            assert_eq!(places[0], (0, ryvex_debug::lines::Place::Header));
+        }
     }
+}
+
+/// A comparison read only by the branch after it is compiled with the
+/// branch: it has no code, nor mark, of its own.
+fn name_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
+    f.blocks.iter().any(|b| matches!(b.term, ryvex_ir::Term::Br(c, ..) if c == v))
+        && matches!(f.inst(v), ryvex_ir::Inst::Icmp(..))
 }
 
 /// The lines of the sample in its executable, and the executable still runs.
@@ -222,12 +297,15 @@ fn executable_with_lines() {
     let line = elf::sections(&exe).unwrap().into_iter().find(|s| s.name == ".debug_line").unwrap();
     let rows = decode_lines(elf::section_data(&exe, &line).unwrap()).unwrap();
     let line_at = |addr: u64| rows.iter().rfind(|r| !r.2 && r.0 <= addr).map(|r| r.1);
-    // Each function starts at its `fn` line; its first block at the first instruction.
-    for name in ["square", "fact", "fib", "classify", "main"] {
-        let fl = map.function(name).unwrap();
+    // Each function starts at its `fn` line; its first block at its first
+    // instruction that is not an argument.
+    for f in &m.functions {
+        let (name, fl) = (&f.name, map.function(&f.name).unwrap());
         assert_eq!(line_at(sym(name).value), Some(fl.line), "@{name}");
         let after = rows.iter().find(|r| r.0 > sym(name).value).unwrap();
-        assert_eq!(after.1, fl.value_line(Value(0)).unwrap(), "@{name}");
+        let first = f.blocks[0].insts.iter().find(|&&v| !matches!(f.inst(v), ryvex_ir::Inst::Param(_)));
+        let first = first.map_or(fl.term_line(ryvex_ir::Block(0)), |&v| fl.value_line(v));
+        assert_eq!(Some(after.1), first, "@{name}");
     }
     // The return address of the call of @fact in @main is on the line of the call.
     let main = map.function("main").unwrap();
@@ -281,14 +359,66 @@ fn gdb_shows_the_lines() {
         eprintln!("gdb cannot run programs here: skipped\n{text}");
         return;
     }
-    let first = fact.value_line(Value(0)).unwrap();
+    // `next` goes to the first instruction after the argument; `finish`
+    // back to the instruction after the call.
+    let first = fact.value_line(Value(1)).unwrap();
+    let after = map.function("main").unwrap().value_line(Value(6)).unwrap();
     for want in [
         format!("file sample.ry-ir, line {}.", fact.line),
         format!("fact () at sample.ry-ir:{}", fact.line),
         format!("in main () at sample.ry-ir:{call}"),
-        format!("{first}\t  v0:i64 = param 0"),
-        format!("{call}\t  v5:i64 = call @fact(v4)"),
+        format!("{first}\t  v1:i64 = iconst 1"),
+        format!("main () at sample.ry-ir:{after}"),
+        format!("{after}\t  v6:ptr = slot 16, 8"),
     ] {
         assert!(text.contains(&want), "gdb printed no {want:?}:\n{text}");
+    }
+}
+
+/// gdb prints the values of the IR where they are, by their names in the
+/// text, and says a value is not there before its instruction or after its
+/// last use.
+#[test]
+fn gdb_prints_the_values() {
+    if !tool("gdb") {
+        eprintln!("gdb is not installed: skipped");
+        return;
+    }
+    let m = parse::module(SAMPLE).unwrap();
+    let dir = TempDir::new("gdb-values");
+    std::fs::write(dir.0.join("sample.ry-ir"), SAMPLE).unwrap();
+    let exe = native::executable(&m, SAMPLE, "sample.ry-ir", dir.0.to_str().unwrap()).unwrap();
+    let path = dir.0.join("sample");
+    write_exe(&path, &exe);
+    let map = LineMap::scan(SAMPLE).unwrap();
+    // In @fact, at `v5 = sub v2, v1` of the first turn: v2 is 5, v4 is 1 * 5.
+    let sub = map.function("fact").unwrap().value_line(Value(5)).unwrap();
+    // In @main, at `v12 = add v7, v11`: v7 is fact(5), v11 square(3).
+    let add = map.function("main").unwrap().value_line(Value(12)).unwrap();
+    let o = Command::new("gdb")
+        .args(["-nx", "-batch"])
+        .args(["-ex", &format!("break sample.ry-ir:{sub}"), "-ex", &format!("break sample.ry-ir:{add}"), "-ex", "run"])
+        .args(["-ex", "print v2", "-ex", "print v4", "-ex", "print v5", "-ex", "info locals", "-ex", "delete 1"])
+        .args(["-ex", "continue", "-ex", "print v7", "-ex", "print v11", "-ex", "print v12", "-ex", "ptype v7"])
+        .arg(&path)
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    if text.contains("ptrace") || text.contains("Operation not permitted") || !text.contains("Breakpoint 1,") {
+        eprintln!("gdb cannot run programs here: skipped\n{text}");
+        return;
+    }
+    for want in [
+        "$1 = 5\n",
+        "$2 = 5\n",
+        "$3 = <optimized out>\n",
+        "v2 = 5\n",
+        "$4 = 120\n",
+        "$5 = 9\n",
+        "$6 = <optimized out>\n",
+        "type = i64\n",
+    ] {
+        assert!(text.contains(want), "gdb printed no {want:?}:\n{text}");
     }
 }

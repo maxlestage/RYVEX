@@ -6,10 +6,16 @@
 //!   interpreter, driven by a line-oriented command protocol (`break`, `run`,
 //!   `step`, `next`, `finish`, `print`, `backtrace`, `x`, `list`...). [`repl`]
 //!   puts it on a terminal.
-//! - [`dwarf`]: DWARF line information for native x86-64 executables, so that
-//!   gdb shows the lines of the `.ry-ir` file: a writer of `.debug_line`,
-//!   `.debug_info`, `.debug_abbrev`, `.debug_str` and `.debug_line_str`, and
-//!   [`native::executable`], which compiles a module and adds them.
+//! - [`dwarf`]: DWARF line information for the native executables of every
+//!   ELF backend (x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 and
+//!   MIPS64 in both byte orders, s390x, SPARC64, i686), so that a debugger
+//!   shows the lines of the `.ry-ir` file: a writer of `.debug_line`,
+//!   `.debug_info`, `.debug_abbrev`, `.debug_str` and `.debug_line_str` for
+//!   both ELF classes and byte orders, and [`native::executable_with`], which
+//!   compiles a module with any backend and adds them from the map of the
+//!   code each backend gives ([`ryvex_codegen::srcmap`]). On x86-64 the
+//!   values of the IR are variables too (`.debug_loclists`): a debugger
+//!   prints `v7` where it is, in a register or a spill slot.
 //!
 //! [`lines`] finds the line of every instruction in the text, which the parser
 //! of the IR does not keep.

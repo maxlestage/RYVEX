@@ -35,6 +35,7 @@ use inst::*;
 use lower::Known;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::srcmap::Recorder;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -162,15 +163,19 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<CompiledFuncti
     loop {
         let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(2));
         asm.prologue(&frame);
+        let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
             let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-            for inst in &block.insts {
+            for (i, inst) in block.insts.iter().enumerate() {
+                map.at(block, i, asm.code.len());
                 asm.emit(inst, &frame, next);
             }
+            map.at(block, block.insts.len(), asm.code.len());
         }
         match asm.finish() {
             Ok(()) => {
+                map.report(&f.name, asm.code.len());
                 return Ok(CompiledFunction {
                     name: f.name.clone(),
                     linkage: f.linkage,

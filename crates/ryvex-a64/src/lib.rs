@@ -11,6 +11,7 @@ pub mod windows;
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::srcmap::Recorder;
 use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Object, Os, RelocKind, Result};
 use ryvex_ir::{Function, Linkage, Module};
@@ -118,14 +119,18 @@ fn compile_function_unwind(f: &Function, conv: lower::Conv) -> Result<(CompiledF
         let below = 16 + frame.size - frame.save_base - 8 * i as u32;
         asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), below)));
     }
+    let mut map = Recorder::new();
     for (bi, block) in lowered.code.blocks.iter().enumerate() {
         asm.block_at[bi] = asm.code.len();
         let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-        for inst in &block.insts {
+        for (i, inst) in block.insts.iter().enumerate() {
+            map.at(block, i, asm.code.len());
             asm.emit(inst, &frame, next);
         }
+        map.at(block, block.insts.len(), asm.code.len());
     }
     asm.finish().map_err(|e| ryvex_codegen::Error(format!("@{}: {e}", f.name)))?;
+    map.report(&f.name, asm.code.len());
     // The landing blocks, now that they have their place.
     let mut unwind = std::mem::take(&mut asm.unwind);
     unwind.finish(asm.code.len());

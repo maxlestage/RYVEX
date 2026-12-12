@@ -116,7 +116,7 @@ Options of build:
   --passes FILE    optimize by the pipeline of FILE instead of -O1/-O2 (as ryvex ir
                    tune writes it: `rounds N`, `module-rounds N`, `passes NAME...`)
   --object         write a relocatable object for a system linker
-  -g               DWARF line information for gdb (x86-64 executables, implies -O0)
+  -g               DWARF lines on every Linux ELF target, values on x86-64 (implies -O0)
   --cache POLICY   what the build keeps for the next ones, instead of RYVEX_CACHE:
                    ephemeral (the default: nothing outlives the command), off, a
                    lifetime of 7d at most (ttl=2h, 30m) after the last use, or session
@@ -711,8 +711,10 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         }
     };
     let bytes = if debug {
-        if arch != ryvex_codegen::Arch::X86_64 || object || !linux {
-            return Err("-g is for x86-64 Linux executables".into());
+        if arch == ryvex_codegen::Arch::Wasm32 || object || !linux {
+            return Err(
+                "-g is for Linux executables of the ELF targets: not objects, WebAssembly, macOS or Windows".into()
+            );
         }
         let path = std::fs::canonicalize(file).map_err(|e| format!("{file}: {e}"))?;
         let dir = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
@@ -728,14 +730,19 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             eprintln!("     ryvex link-opt: with -g, identical functions are not folded (each keeps its lines)");
         }
         let options = link_options.clone().map(|o| ryvex_codegen::linkopt::Options { icf: false, ..o });
+        // Each backend gives the map of its code while it compiles.
+        let with_lines = || {
+            ryvex_debug::native::executable_with(&m, &text, &name, &dir, &mut |m| {
+                crate::targets::compile_for(m, target, false).map_err(|e| e.0)
+            })
+        };
         match options {
             Some(options) => {
-                let (bytes, reports) =
-                    ryvex_codegen::linkopt::with(options, || ryvex_debug::native::executable(&m, &text, &name, &dir));
+                let (bytes, reports) = ryvex_codegen::linkopt::with(options, with_lines);
                 crate::linkopt::print(&reports);
                 bytes?
             }
-            None => ryvex_debug::native::executable(&m, &text, &name, &dir)?,
+            None => with_lines()?,
         }
     } else if is_llvm(file) && !linux {
         // What the module calls with variable arguments is part of its code.

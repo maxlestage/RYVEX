@@ -58,6 +58,7 @@ pub mod lower;
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
+use ryvex_codegen::srcmap::Recorder;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -129,14 +130,18 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     asm.prologue(&frame);
+    let mut map = Recorder::new();
     for (bi, block) in lowered.code.blocks.iter().enumerate() {
         asm.block_at[bi] = asm.code.len();
         let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-        for inst in &block.insts {
+        for (i, inst) in block.insts.iter().enumerate() {
+            map.at(block, i, asm.code.len());
             asm.emit(inst, &frame, next);
         }
+        map.at(block, block.insts.len(), asm.code.len());
     }
     asm.finish();
+    map.report(&f.name, asm.code.len());
     Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 })
 }
 

@@ -110,6 +110,10 @@ pub struct VBlock<I> {
     pub insts: Vec<I>,
     /// Indices of the successors in [`VCode::blocks`].
     pub succs: Vec<usize>,
+    /// Where the code of each instruction of the IR starts: (index in
+    /// `insts`, origin), by index (see [`crate::srcmap`]). The allocator
+    /// moves them with the instructions.
+    pub marks: Vec<(u32, crate::srcmap::Origin)>,
 }
 
 /// A function on virtual registers, its blocks in the order of the code.
@@ -136,6 +140,31 @@ pub struct Allocation {
     pub spill_slots: u32,
     /// Virtual registers that went to memory.
     pub spilled: u32,
+    /// Where each virtual register lives, for a debugger: kept only while
+    /// the maps of the code are collected ([`crate::srcmap::active`]).
+    pub homes: Option<Homes>,
+}
+
+/// Where a virtual register was put.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Location {
+    Reg(u8),
+    /// A spill slot.
+    Slot(u32),
+}
+
+/// Where each virtual register lives, and where its value is there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Homes {
+    /// The place of each virtual register; none for one never live.
+    pub places: Vec<Option<Location>>,
+    /// Where its value is in that place: ranges of positions (instruction
+    /// `i` of the code before allocation, counted through the blocks in
+    /// order, reads at `2i` and writes at `2i + 1`), in order, inclusive.
+    pub ranges: Vec<Vec<(u32, u32)>>,
+    /// For each block, the index in the code after allocation of each of
+    /// its instructions of before, and its number of instructions last.
+    pub starts: Vec<Vec<u32>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -362,12 +391,27 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         }
     }
 
+    let mut homes = crate::srcmap::active().then(|| Homes {
+        places: home
+            .iter()
+            .map(|h| match *h {
+                Home::Reg(p) => Some(Location::Reg(p)),
+                Home::Slot(k) => Some(Location::Slot(k)),
+                Home::Unset => None,
+            })
+            .collect(),
+        ranges: ranges.clone(),
+        starts: vec![],
+    });
     // Rewriting.
     let mut written: u128 = 0;
     for b in code.blocks.iter_mut() {
         let old = std::mem::take(&mut b.insts);
         let mut out = Vec::with_capacity(old.len());
+        // Where each instruction of before starts now, reloads included.
+        let mut starts = Vec::with_capacity(old.len() + 1);
         for mut inst in old {
+            starts.push(out.len() as u32);
             // A copy from or to memory is the reload or the spill itself,
             // not a reload into a scratch register then a copy (or a copy
             // then a spill); a copy of a register to itself is nothing.
@@ -483,9 +527,16 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 }
             }
         }
+        starts.push(out.len() as u32);
+        for m in &mut b.marks {
+            m.0 = starts[(m.0 as usize).min(starts.len() - 1)];
+        }
         b.insts = out;
+        if let Some(h) = homes.as_mut() {
+            h.starts.push(starts);
+        }
     }
-    Allocation { written, spill_slots: slots, spilled }
+    Allocation { written, spill_slots: slots, spilled, homes }
 }
 
 /// Whether two lists of ranges (in order, each inclusive) have a position
@@ -695,11 +746,11 @@ mod tests {
     }
 
     fn code(insts: Vec<T>, nv: u32) -> VCode<T> {
-        VCode { blocks: vec![VBlock { insts, succs: vec![] }], classes: vec![Class::Int; nv as usize] }
+        VCode { blocks: vec![VBlock { insts, succs: vec![], marks: vec![] }], classes: vec![Class::Int; nv as usize] }
     }
 
     fn blocks(succs: &[&[usize]]) -> Vec<VBlock<T>> {
-        succs.iter().map(|s| VBlock { insts: vec![], succs: s.to_vec() }).collect()
+        succs.iter().map(|s| VBlock { insts: vec![], succs: s.to_vec(), marks: vec![] }).collect()
     }
 
     #[test]
@@ -775,9 +826,9 @@ mod tests {
         // v0 is dead between its read and the copy back, where v1 lives.
         let mut c = VCode {
             blocks: vec![
-                VBlock { insts: vec![T::Def(v(0)), T::Def(v(2))], succs: vec![1] },
-                VBlock { insts: vec![T::Op(v(1), v(0), v(2)), T::Mov(v(0), v(1))], succs: vec![1, 2] },
-                VBlock { insts: vec![T::Use(v(0))], succs: vec![] },
+                VBlock { insts: vec![T::Def(v(0)), T::Def(v(2))], succs: vec![1], marks: vec![] },
+                VBlock { insts: vec![T::Op(v(1), v(0), v(2)), T::Mov(v(0), v(1))], succs: vec![1, 2], marks: vec![] },
+                VBlock { insts: vec![T::Use(v(0))], succs: vec![], marks: vec![] },
             ],
             classes: vec![Class::Int; 3],
         };
@@ -847,7 +898,11 @@ mod tests {
             let v = |i: usize| Reg::virt(i as u32);
             // The entry block gives every register a value; the others read
             // and write them in any order, and jump anywhere.
-            let mut blocks = vec![VBlock { insts: (0..nv).map(|i| T::Def(v(i))).collect(), succs: vec![1 % (nb + 1)] }];
+            let mut blocks = vec![VBlock {
+                insts: (0..nv).map(|i| T::Def(v(i))).collect(),
+                succs: vec![1 % (nb + 1)],
+                marks: vec![],
+            }];
             for b in 1..=nb {
                 let insts = (0..next(8))
                     .map(|_| match next(10) {
@@ -859,7 +914,7 @@ mod tests {
                     })
                     .collect();
                 let succs = if b == nb { vec![] } else { vec![1 + next(nb), b + 1] };
-                blocks.push(VBlock { insts, succs });
+                blocks.push(VBlock { insts, succs, marks: vec![] });
             }
             // Every register is read at the end, so all are live throughout.
             if next(2) == 0 {

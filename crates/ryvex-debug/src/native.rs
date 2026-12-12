@@ -1,159 +1,71 @@
-//! Native x86-64 executables with DWARF line information.
+//! Native executables with DWARF line information, for every ELF target.
 //!
-//! The backend does not tell where the code of each instruction of the IR
-//! starts. [`code_map`] compiles a function again with the public pieces of
-//! `ryvex-x64` and `ryvex-codegen`, as `ryvex_x64::compile_function` does, and
-//! notes on the way where each block starts, where each call and system call
-//! is, and where each terminator starts. The code it gives is checked against
-//! the one of the backend: if they ever differ, the map is refused rather
-//! than wrong. Inside a block, the code between two of those points belongs to
-//! the line of the first.
+//! The backends tell where the code of each instruction of the IR starts
+//! ([`ryvex_codegen::srcmap`]): the executable is compiled while their maps
+//! are collected, and each map is placed at the address of its function in
+//! the symbol table of the executable. A map whose size is not that of the
+//! symbol is refused rather than written wrong. Between two marks, the code
+//! belongs to the line of the first; of marks at one address, the last
+//! (the instruction whose code is there) wins.
+//!
+//! Where a backend also tells where the values of the IR are (x86-64 does),
+//! each value becomes a variable of its function, named as in the text.
+//!
+//! The sections follow the class and the byte order of the executable:
+//! x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 (both byte orders),
+//! MIPS64 (both), s390x, SPARC64 and i686 get the same information.
 
-use crate::dwarf::{Row, Subprogram, Unit};
+use crate::dwarf::{self, BaseType, Row, Subprogram, Unit, Variable};
 use crate::elf;
-use crate::lines::{LineMap, Place};
+use crate::lines::{FunctionLines, LineMap, Place};
 use ryvex_codegen::prepare::Prepared;
-use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_ir::{Function, Inst as I, Linkage, Module, Term};
-use ryvex_x64::inst::*;
+use ryvex_codegen::srcmap::{self, FunctionMap, Loc, Origin};
+use ryvex_ir::{Block, Function, Inst as I, Linkage, Module, Term, Type};
 
-/// Where the code of a function comes from: (offset, place in the IR), by offset.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CodeMap {
-    pub code: Vec<u8>,
-    pub places: Vec<(u32, Place)>,
+/// What turns the origins of the code of a function into places of its text.
+struct Places<'f> {
+    f: &'f Function,
+    /// The block of each instruction.
+    block_of: Vec<Option<Block>>,
+    /// The function as prepared for the backends, for the blocks the
+    /// preparation adds; made when one is met (most functions have none).
+    prepared: Option<Prepared>,
 }
 
-/// The registers of `ryvex_x64`, which keeps its own description private.
-struct Regs;
-
-const INT_REGS: [u8; 12] = [RAX, RCX, RDX, RSI, RDI, R8, R9, RBX, R12, R13, R14, R15];
-const FLOAT_REGS: [u8; 14] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
-
-impl RegInfo for Regs {
-    type Inst = Inst;
-
-    fn allocatable(&self, class: Class) -> &[u8] {
-        match class {
-            Class::Int => &INT_REGS,
-            Class::Float => &FLOAT_REGS,
-        }
-    }
-
-    fn scratch(&self, class: Class) -> [u8; 2] {
-        match class {
-            Class::Int => [R10, R11],
-            Class::Float => [30, 31],
-        }
-    }
-
-    fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
-        Inst::StoreFrame { float: class == Class::Float, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
-    }
-
-    fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
-        Inst::LoadFrame { float: class == Class::Float, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
-    }
-}
-
-/// Compiles a function as the x86-64 backend does, and notes where its code
-/// comes from. `defined` tells which symbols the module of the function
-/// defines, as for `ryvex_x64::compile_function_in`.
-pub fn code_map(f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<CodeMap, String> {
-    let prepared = Prepared::new(f);
-    let mut lowered = ryvex_x64::lower::lower(&prepared, defined);
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
-    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
-    let mut off = -8 * saved.len() as i32;
-    let mut slot_offsets = vec![];
-    for &(size, align) in &lowered.slots {
-        off -= size as i32;
-        off &= !(align.clamp(1, 16) as i32 - 1);
-        slot_offsets.push(off);
-    }
-    off &= !7;
-    let spill_base = off;
-    off -= 8 * alloc.spill_slots as i32;
-    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size };
-
-    let mut places = vec![(0u32, Place::Header)];
-    let mut asm = Asm::new(lowered.code.blocks.len());
-    asm.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
-    if frame.size > 0 {
-        let sub = Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: regalloc::Reg::phys(RSP), imm: frame.size as i32 };
-        asm.emit(&sub, &frame, None);
-    }
-    for (i, &r) in frame.saved.iter().enumerate() {
-        let store = Inst::Store {
-            s: Size::Q,
-            src: regalloc::Reg::phys(r),
-            base: regalloc::Reg::phys(RBP),
-            off: -8 * (i as i32 + 1),
-        };
-        asm.emit(&store, &frame, None);
-    }
-    let func = &prepared.func;
-    for (bi, block) in lowered.code.blocks.iter().enumerate() {
-        asm.block_at[bi] = asm.code.len();
-        let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-        let b = prepared.order[bi];
-        let at = asm.code.len() as u32;
-        if b.index() < f.blocks.len() {
-            // The first instruction that is not a phi: phis are copies made
-            // at the end of the predecessors.
-            let data = f.block(b);
-            match data.insts.iter().find(|&&v| !matches!(f.inst(v), I::Phi(_))) {
-                Some(&v) => places.push((at, Place::Inst(b, v))),
-                None => places.push((at, Place::Term(b))),
+impl Places<'_> {
+    fn place(&mut self, origin: Origin) -> Option<Place> {
+        let f = self.f;
+        match origin {
+            Origin::Block(b) if b.index() < f.blocks.len() => {
+                // The first instruction with code of its own: phis are
+                // copies made at the end of the predecessors, and the code
+                // that reads the arguments is the start of the body.
+                match f.block(b).insts.iter().find(|&&v| !matches!(f.inst(v), I::Phi(_) | I::Param(_))) {
+                    Some(&v) => Some(Place::Inst(b, v)),
+                    None => Some(Place::Term(b)),
+                }
             }
-        } else if let Term::Jump(target) = func.block(b).term {
-            // A block of copies on an edge, added by the preparation.
-            places.push((at, Place::Label(target)));
-        }
-        let calls: Vec<_> = if b.index() < f.blocks.len() {
-            f.block(b)
-                .insts
-                .iter()
-                .copied()
-                .filter(|&v| f.inst(v).is_call() || matches!(f.inst(v), I::Sys(..)))
-                .collect()
-        } else {
-            vec![]
-        };
-        let trap = b.index() < f.blocks.len() && f.block(b).term == Term::Trap;
-        let mut call_places = vec![];
-        let mut term_at = None;
-        for inst in &block.insts {
-            let at = asm.code.len() as u32;
-            match inst {
-                Inst::CallSym { .. } | Inst::CallReg { .. } | Inst::Syscall { .. } => call_places.push(at),
-                Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ret { .. } if term_at.is_none() => term_at = Some(at),
-                Inst::Ud2 if trap && term_at.is_none() => term_at = Some(at),
-                _ => {}
+            // A block of copies on an edge, added by the preparation: the
+            // label it jumps to.
+            Origin::Block(b) | Origin::Term(b) if b.index() >= f.blocks.len() => {
+                let p = self.prepared.get_or_insert_with(|| Prepared::new(f));
+                match p.func.blocks.get(b.index()).map(|d| &d.term) {
+                    Some(Term::Jump(target)) => Some(Place::Label(*target)),
+                    _ => None,
+                }
             }
-            asm.emit(inst, &frame, next);
-        }
-        if b.index() < f.blocks.len() {
-            if call_places.len() == calls.len() {
-                places.extend(call_places.into_iter().zip(calls).map(|(at, v)| (at, Place::Inst(b, v))));
-            }
-            if let Some(at) = term_at {
-                places.push((at, Place::Term(b)));
-            }
+            Origin::Block(_) => None,
+            Origin::Term(b) => Some(Place::Term(b)),
+            // The arguments are read at the start of the entry block, and
+            // phis are copied in the predecessors: neither has code of its own.
+            Origin::Inst(v) if matches!(f.inst(v), I::Phi(_) | I::Param(_)) => None,
+            Origin::Inst(v) => Some(Place::Inst(self.block_of.get(v.index()).copied().flatten()?, v)),
         }
     }
-    asm.finish();
-    let compiled = ryvex_x64::compile_function_in(f, defined).map_err(|e| e.0)?;
-    if compiled.code != asm.code {
-        return Err(format!("@{}: the code map does not follow the x86-64 backend any more", f.name));
-    }
-    places.sort_by_key(|p| p.0);
-    Ok(CodeMap { code: asm.code, places })
 }
 
 /// The line of a place of a function.
-fn place_line(fl: &crate::lines::FunctionLines, p: Place) -> Option<u32> {
+fn place_line(fl: &FunctionLines, p: Place) -> Option<u32> {
     match p {
         Place::Header => Some(fl.line),
         Place::Label(b) => fl.label_line(b),
@@ -163,31 +75,94 @@ fn place_line(fl: &crate::lines::FunctionLines, p: Place) -> Option<u32> {
     }
 }
 
+/// The places of the code of `f`, by offset, from the map its backend gave:
+/// the `fn` line at offset 0 (the prologue), then the marks.
+pub fn places(f: &Function, map: &FunctionMap) -> Vec<(u32, Place)> {
+    let mut block_of = vec![None; f.insts.len()];
+    for (b, data) in f.blocks.iter().enumerate() {
+        for &v in &data.insts {
+            block_of[v.index()] = Some(Block(b as u32));
+        }
+    }
+    let mut p = Places { f, block_of, prepared: None };
+    let mut out = vec![(0, Place::Header)];
+    out.extend(map.places.iter().filter_map(|&(at, o)| p.place(o).map(|place| (at, place))));
+    out
+}
+
+/// The type of a value of the IR, for a target of addresses of
+/// `address_size` bytes.
+fn base_type(ty: Type, address_size: u8) -> BaseType {
+    let (size, encoding) = match ty {
+        Type::I8 => (1, dwarf::DW_ATE_SIGNED),
+        Type::I16 => (2, dwarf::DW_ATE_SIGNED),
+        Type::I32 => (4, dwarf::DW_ATE_SIGNED),
+        Type::I64 => (8, dwarf::DW_ATE_SIGNED),
+        Type::F32 => (4, dwarf::DW_ATE_FLOAT),
+        Type::F64 => (8, dwarf::DW_ATE_FLOAT),
+        Type::Ptr => (address_size, dwarf::DW_ATE_UNSIGNED),
+    };
+    BaseType { name: ty.to_string(), size, encoding }
+}
+
+/// The variables of a function at `base`: its values the backend told the
+/// places of, named as in the text (`v5`), in the order of their numbers.
+pub fn variables(f: &Function, fl: &FunctionLines, map: &FunctionMap, base: u64, address_size: u8) -> Vec<Variable> {
+    let mut out: Vec<Variable> = vec![];
+    let mut ranges = map.values.clone();
+    ranges.sort_by_key(|r| (r.value, r.from));
+    for r in ranges {
+        let Some(line) = fl.value_line(r.value) else { continue };
+        let expr = match r.loc {
+            Loc::Reg(n) => dwarf::in_register(n),
+            Loc::Mem(n, offset) => dwarf::in_memory(n, offset),
+        };
+        let name = r.value.to_string();
+        if out.last().is_none_or(|v| v.name != name) {
+            let ty = base_type(f.value_type(r.value), address_size);
+            out.push(Variable { name, line, ty, locations: vec![] });
+        }
+        out.last_mut().expect("pushed").locations.push((base + r.from as u64, base + r.to as u64, expr));
+    }
+    out
+}
+
 /// The debugging information of an executable built from `module`: the
-/// addresses come from its symbol table, the lines from `source`.
-pub fn unit(module: &Module, source: &str, exe: &[u8], file: &str, dir: &str) -> Result<Unit, String> {
+/// addresses come from its symbol table, the places of the code from `maps`
+/// (as [`srcmap::collect`] gives them while it is compiled), the lines from
+/// `source`.
+pub fn unit(
+    module: &Module,
+    source: &str,
+    exe: &[u8],
+    maps: &[FunctionMap],
+    file: &str,
+    dir: &str,
+) -> Result<Unit, String> {
     let symbols = elf::symbols(exe)?;
-    let map = LineMap::scan(source)?;
-    // The executable holds the runtime functions the module calls.
-    let mut linked = module.clone();
-    ryvex_codegen::runtime::link_into(&mut linked).map_err(|e| e.0)?;
-    let defined = ryvex_x64::defined_symbols(&linked);
+    let address_size = elf::ident(exe)?.format().address_size;
+    let lines = LineMap::scan(source)?;
     let mut functions = vec![];
     for f in &module.functions {
         let Some(sym) = symbols.iter().find(|s| s.is_func && s.name == f.name) else { continue };
-        let Some(fl) = map.function(&f.name) else { continue };
+        let Some(fl) = lines.function(&f.name) else { continue };
         let mut rows = vec![Row { address: sym.value, line: fl.line }];
+        let mut vars = vec![];
         // A function whose text differs from the module gets only its first line.
-        if map.check_function(fl, f).is_ok() {
-            let cm = code_map(f, &|name| defined.contains(name))?;
-            if cm.code.len() as u64 != sym.size {
-                return Err(format!("@{}: {} bytes in the executable, {} in the map", f.name, sym.size, cm.code.len()));
-            }
-            rows = cm
-                .places
-                .iter()
-                .filter_map(|&(at, p)| place_line(fl, p).map(|line| Row { address: sym.value + at as u64, line }))
+        if lines.check_function(fl, f).is_ok() {
+            // The last compiled, if the function was compiled more than once.
+            let named: Vec<&FunctionMap> = maps.iter().filter(|m| m.name == f.name).collect();
+            let Some(map) = named.iter().rev().find(|m| m.size as u64 == sym.size) else {
+                return Err(match named.last() {
+                    Some(m) => format!("@{}: {} bytes in the executable, {} in the map", f.name, sym.size, m.size),
+                    None => format!("@{}: the backend gave no map of its code", f.name),
+                });
+            };
+            rows = places(f, map)
+                .into_iter()
+                .filter_map(|(at, p)| place_line(fl, p).map(|line| Row { address: sym.value + at as u64, line }))
                 .collect();
+            vars = variables(f, fl, map, sym.value, address_size);
         }
         functions.push(Subprogram {
             name: f.name.clone(),
@@ -196,21 +171,39 @@ pub fn unit(module: &Module, source: &str, exe: &[u8], file: &str, dir: &str) ->
             low_pc: sym.value,
             high_pc: sym.value + sym.size,
             rows,
+            variables: vars,
         });
     }
     functions.sort_by_key(|f| f.low_pc);
     Ok(Unit { file: file.into(), dir: dir.into(), producer: format!("RYVEX {}", env!("CARGO_PKG_VERSION")), functions })
 }
 
-/// Compiles a module into a static x86-64 executable, as
-/// `ryvex_x64::compile_executable` does, with the DWARF line information of
-/// `source`, the text of the module. `file` is the name of the text as the
-/// debugger will look for it, `dir` the directory it is relative to.
+/// Compiles a module into an executable with `compile` (the static ELF
+/// executable of any backend of RYVEX), and adds the DWARF line information
+/// of `source`, the text of the module, in the class and byte order of the
+/// executable. `file` is the name of the text as the debugger will look for
+/// it, `dir` the directory it is relative to.
 ///
 /// The lines follow the module as given: compile it without optimizing, or
-/// the code no longer matches the text.
+/// the code no longer matches the text. Compile it outside of a cache of
+/// machine code ([`ryvex_ir::reuse`]): a function taken from one comes
+/// without its map, and is refused.
+pub fn executable_with(
+    module: &Module,
+    source: &str,
+    file: &str,
+    dir: &str,
+    compile: &mut dyn FnMut(&Module) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    let (exe, maps) = srcmap::collect(|| compile(module));
+    let exe = exe?;
+    let unit = unit(module, source, &exe, &maps, file, dir)?;
+    let format = elf::ident(&exe)?.format();
+    elf::add_sections(&exe, &unit.write_as(format).named())
+}
+
+/// [`executable_with`] the x86-64 backend: a static x86-64 executable, as
+/// `ryvex_x64::compile_executable` makes it.
 pub fn executable(module: &Module, source: &str, file: &str, dir: &str) -> Result<Vec<u8>, String> {
-    let exe = ryvex_x64::compile_executable(module).map_err(|e| e.0)?;
-    let unit = unit(module, source, &exe, file, dir)?;
-    elf::add_sections(&exe, &unit.write().named())
+    executable_with(module, source, file, dir, &mut |m| ryvex_x64::compile_executable(m).map_err(|e| e.0))
 }

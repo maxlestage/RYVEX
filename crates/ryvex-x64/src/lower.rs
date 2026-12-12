@@ -8,6 +8,7 @@
 use crate::inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
+use ryvex_codegen::srcmap::{Marks, Origin};
 use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub struct Lowered {
@@ -16,6 +17,8 @@ pub struct Lowered {
     pub slots: Vec<(u32, u32)>,
     /// Bytes of arguments passed on the stack by the calls of the function.
     pub outgoing: u32,
+    /// The virtual register of each value of the IR that has one.
+    pub values: Vec<Option<Reg>>,
 }
 
 /// A calling convention: where arguments and results are, and what a call
@@ -212,6 +215,7 @@ pub fn lower_for(p: &Prepared, defined: &dyn Fn(&str) -> bool, conv: Conv) -> Lo
         sret: None,
     };
     for (bi, &b) in p.order.iter().enumerate() {
+        let mut marks = Marks::of(b);
         if bi == 0 {
             l.params();
         }
@@ -225,15 +229,17 @@ pub fn lower_for(p: &Prepared, defined: &dyn Fn(&str) -> bool, conv: Conv) -> Lo
         }
         for &v in &data.insts {
             if !l.fused[v.index()] {
+                marks.mark(&l.out, Origin::Inst(v));
                 l.inst(v);
             }
         }
+        marks.mark(&l.out, Origin::Term(b));
         l.term(b);
         let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
         let insts = std::mem::take(&mut l.out);
-        l.code.blocks.push(VBlock { insts, succs });
+        l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
-    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing }
+    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing, values: l.vregs }
 }
 
 impl Lower<'_> {

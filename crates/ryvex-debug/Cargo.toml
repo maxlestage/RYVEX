@@ -1,6 +1,6 @@
 [package]
 name = "ryvex-debug"
-description = "The RYVEX debugger: source-level debugging on the reference interpreter, and DWARF line information for native executables"
+description = "The RYVEX debugger: source-level debugging on the reference interpreter, and DWARF line information for the native executables of every ELF backend"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,16 @@ repository.workspace = true
 ryvex-ir = { path = "../ryvex-ir" }
 ryvex-codegen = { path = "../ryvex-codegen" }
 ryvex-x64 = { path = "../ryvex-x64" }
+
+[dev-dependencies]
+ryvex-a64 = { path = "../ryvex-a64" }
+ryvex-rv64 = { path = "../ryvex-rv64" }
+ryvex-la64 = { path = "../ryvex-la64" }
+ryvex-ppc64 = { path = "../ryvex-ppc64" }
+ryvex-mips64 = { path = "../ryvex-mips64" }
+ryvex-s390x = { path = "../ryvex-s390x" }
+ryvex-sparc64 = { path = "../ryvex-sparc64" }
+ryvex-x86 = { path = "../ryvex-x86" }
 
 [lints]
 workspace = true

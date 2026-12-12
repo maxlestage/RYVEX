@@ -1,0 +1,259 @@
+//! Where the machine code of a function comes from in the IR: the map a
+//! debugger needs to give each address the line of its instruction.
+//!
+//! Every backend with registers follows the same steps, and each keeps the
+//! map on the way:
+//!
+//! 1. the instruction selection marks, in each [`VBlock`], the machine
+//!    instruction where the code of each instruction of the IR starts, and
+//!    where the code of the terminator starts ([`VBlock::marks`]); the first
+//!    mark of a block is the block itself;
+//! 2. the register allocator moves the marks with the instructions when it
+//!    adds reloads and spills ([`crate::regalloc::allocate`]);
+//! 3. the assembler tells a [`Recorder`] the offset of each machine
+//!    instruction of each block; the recorder turns the marks into offsets,
+//!    and [`Recorder::report`] gives them to whoever collects them on this
+//!    thread ([`collect`]).
+//!
+//! A backend may also tell where the values of the IR are while the code
+//! runs ([`Recorder::values`]): the register or the spill slot the
+//! allocator gave each, over the code where the value is there.
+//!
+//! Nothing is kept when nobody collects: a build without debugging
+//! information pays for a few pushes in the selection and nothing more.
+//!
+//! The blocks are those of the prepared function
+//! ([`crate::prepare::Prepared`]): those of the IR, then the blocks of copies
+//! it adds on the edges to blocks with phis, numbered after them.
+
+use crate::regalloc::{Allocation, Location, Reg, VBlock};
+use ryvex_ir::{Block, Value};
+use std::cell::RefCell;
+
+/// What the code at an offset is the code of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Origin {
+    /// The start of a block: the code that comes before its first
+    /// instruction (the arguments, read at the entry).
+    Block(Block),
+    /// An instruction, with a value or not.
+    Inst(Value),
+    /// The terminator of a block, with the copies of the phis of its
+    /// successors that come before it.
+    Term(Block),
+}
+
+/// The map of one compiled function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionMap {
+    pub name: String,
+    /// The size of its code, in bytes.
+    pub size: u32,
+    /// (offset in its code, origin), by offset; an origin whose code is
+    /// empty shares its offset with the next one.
+    pub places: Vec<(u32, Origin)>,
+    /// Where values of the IR are, over which code; empty when the backend
+    /// does not tell.
+    pub values: Vec<ValueRange>,
+}
+
+/// Where a value is, in the numbering of registers of DWARF for the target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Loc {
+    /// In a register.
+    Reg(u16),
+    /// In memory, at a register plus an offset (a spill slot in the frame).
+    Mem(u16, i32),
+}
+
+/// A value of the IR, in one place over the code from `from` (included) to
+/// `to` (excluded), offsets in the code of its function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueRange {
+    pub value: Value,
+    pub from: u32,
+    pub to: u32,
+    pub loc: Loc,
+}
+
+thread_local! {
+    static COLLECTED: RefCell<Option<Vec<FunctionMap>>> = const { RefCell::new(None) };
+}
+
+/// Whether the maps of the functions compiled on this thread are kept.
+pub fn active() -> bool {
+    COLLECTED.with(|c| c.borrow().is_some())
+}
+
+/// Runs `body`, and returns with what it returned the maps of the functions
+/// compiled on this thread meanwhile, in the order they were compiled (a
+/// function compiled twice is there twice).
+pub fn collect<R>(body: impl FnOnce() -> R) -> (R, Vec<FunctionMap>) {
+    struct Restore(Option<Vec<FunctionMap>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let old = self.0.take();
+            COLLECTED.with(|c| *c.borrow_mut() = old);
+        }
+    }
+    let old = COLLECTED.with(|c| c.borrow_mut().replace(vec![]));
+    let restore = Restore(old);
+    let result = body();
+    let maps = COLLECTED.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    drop(restore);
+    (result, maps)
+}
+
+/// Turns the marks of the blocks into offsets while a function is
+/// assembled. Make one per attempt of assembly (a backend that assembles a
+/// function again with longer jumps makes a new one each time).
+#[derive(Debug)]
+pub struct Recorder {
+    on: bool,
+    places: Vec<(u32, Origin)>,
+    /// The offset of each instruction of each block, and of its end.
+    offsets: Vec<Vec<u32>>,
+    values: Vec<ValueRange>,
+}
+
+impl Default for Recorder {
+    fn default() -> Recorder {
+        Recorder::new()
+    }
+}
+
+impl Recorder {
+    /// A recorder that keeps something only when maps are collected.
+    pub fn new() -> Recorder {
+        Recorder { on: active(), places: vec![], offsets: vec![], values: vec![] }
+    }
+
+    /// Instruction `i` of `block` starts at `offset` in the code; with `i`
+    /// the number of its instructions, the block ends there.
+    pub fn at<I>(&mut self, block: &VBlock<I>, i: usize, offset: usize) {
+        if !self.on {
+            return;
+        }
+        if i == 0 {
+            self.offsets.push(vec![]);
+        }
+        if let Some(o) = self.offsets.last_mut() {
+            o.push(offset as u32);
+        }
+        let from = block.marks.partition_point(|m| (m.0 as usize) < i);
+        for &(_, origin) in block.marks[from..].iter().take_while(|m| m.0 as usize == i) {
+            self.places.push((offset as u32, origin));
+        }
+    }
+
+    /// Where the values of the IR are, once the function is assembled:
+    /// `vregs` gives the virtual register of each value (by its index),
+    /// `alloc` where the allocator put them, `loc` how a debugger names
+    /// that place (none: it cannot).
+    pub fn values(&mut self, vregs: &[Option<Reg>], alloc: &Allocation, loc: impl Fn(Location) -> Option<Loc>) {
+        let Some(homes) = alloc.homes.as_ref().filter(|_| self.on) else { return };
+        // The first position of each block, before allocation.
+        let mut block_start = vec![];
+        let mut n = 0u32;
+        for s in &homes.starts {
+            block_start.push(n);
+            n += s.len() as u32 - 1;
+        }
+        // The block of instruction `g` of before, and its index there.
+        let place = |g: u32| -> Option<(usize, usize)> {
+            let b = block_start.partition_point(|&s| s <= g).checked_sub(1)?;
+            Some((b, (g - block_start[b]) as usize))
+        };
+        // The offsets where instruction `i` of block `b` of before starts
+        // and ends: its code, with its reloads and spills.
+        let bounds = |b: usize, i: usize| -> Option<(u32, u32)> {
+            let (starts, offsets) = (homes.starts.get(b)?, self.offsets.get(b)?);
+            Some((*offsets.get(*starts.get(i)? as usize)?, *offsets.get(*starts.get(i + 1)? as usize)?))
+        };
+        // The code of each instruction of the IR: its value is not there
+        // before its end, even when its register already is (the copy of an
+        // operand into it, which the allocator may have removed). A phi gets
+        // its value before, at the end of the predecessors.
+        let code_end = self.offsets.last().and_then(|o| o.last()).copied().unwrap_or(0);
+        let mut code = std::collections::HashMap::new();
+        for (j, &(at, origin)) in self.places.iter().enumerate() {
+            if let Origin::Inst(v) = origin {
+                code.insert(v, (at, self.places.get(j + 1).map_or(code_end, |p| p.0.max(at))));
+            }
+        }
+        let mut out = vec![];
+        for (v, r) in vregs.iter().enumerate() {
+            let Some(r) = r.filter(|r| r.is_virt()) else { continue };
+            let Some(Some(home)) = homes.places.get(r.vindex()) else { continue };
+            let Some(loc) = loc(*home) else { continue };
+            let value = Value(v as u32);
+            for &(s, e) in &homes.ranges[r.vindex()] {
+                let (Some((sb, si)), Some((eb, mut ei))) = (place(s / 2), place(e / 2)) else { continue };
+                // Written at an odd position: there once its instruction
+                // (and the spill after it) is done; read at an even one.
+                let Some((start, end)) = bounds(sb, si) else { continue };
+                let mut from = if s % 2 == 1 { end } else { start };
+                if let Some(&(at, done)) = code.get(&value)
+                    && (at..done).contains(&from)
+                {
+                    from = done;
+                }
+                // Read last by a copy the allocator removed: the register
+                // keeps the value until the next instruction with code.
+                let Some((mut a, mut to)) = bounds(eb, ei) else { continue };
+                while a == to && ei + 2 < homes.starts[eb].len() {
+                    ei += 1;
+                    let Some(next) = bounds(eb, ei) else { break };
+                    (a, to) = next;
+                }
+                if from >= to {
+                    continue;
+                }
+                out.push(ValueRange { value, from, to, loc });
+            }
+        }
+        // In order, the ranges of one place that touch made one.
+        out.sort_by_key(|r| (r.value, r.from));
+        for r in out {
+            match self.values.last_mut() {
+                Some(last) if last.value == r.value && last.loc == r.loc && last.to >= r.from => {
+                    last.to = last.to.max(r.to)
+                }
+                _ => self.values.push(r),
+            }
+        }
+    }
+
+    /// Gives the map of the function named `name`, of `size` bytes, to
+    /// whoever collects them.
+    pub fn report(mut self, name: &str, size: usize) {
+        if !self.on {
+            return;
+        }
+        // Stable: the marks of one offset stay in the order of the code.
+        self.places.sort_by_key(|p| p.0);
+        let map = FunctionMap { name: name.to_string(), size: size as u32, places: self.places, values: self.values };
+        COLLECTED.with(|c| {
+            if let Some(maps) = c.borrow_mut().as_mut() {
+                maps.push(map);
+            }
+        });
+    }
+}
+
+/// The marks of one block during instruction selection: `out` is the list
+/// the selection pushes the machine instructions of the block to.
+#[derive(Clone, Debug, Default)]
+pub struct Marks(pub Vec<(u32, Origin)>);
+
+impl Marks {
+    /// The marks of a block, which starts with the block itself.
+    pub fn of(b: Block) -> Marks {
+        Marks(vec![(0, Origin::Block(b))])
+    }
+
+    /// The code of `origin` starts with the next instruction pushed to `out`.
+    pub fn mark<I>(&mut self, out: &[I], origin: Origin) {
+        self.0.push((out.len() as u32, origin));
+    }
+}

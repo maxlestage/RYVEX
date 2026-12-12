@@ -36,6 +36,7 @@ pub mod prepare;
 pub mod regalloc;
 pub mod reuse;
 pub mod runtime;
+pub mod srcmap;
 pub mod unwind;
 pub mod windows;
 
