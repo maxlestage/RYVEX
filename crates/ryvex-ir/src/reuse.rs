@@ -11,6 +11,7 @@
 //!
 //! Without a cache (the default), nothing is looked up, nothing is kept.
 
+use crate::Module;
 use crate::sha256::{Sha256, to_hex};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -45,6 +46,23 @@ impl Stage {
 pub trait Cache {
     fn get(&self, stage: Stage, name: &str, key: &str) -> Option<Vec<u8>>;
     fn put(&self, stage: Stage, name: &str, key: &str, value: &[u8]);
+
+    /// Whether the cache wants to be told, before a backend compiles the
+    /// functions of a module, what it is about to look up
+    /// ([`Cache::prefetch`]): a cache that gets the machine code of
+    /// functions from elsewhere (other machines) asks for it all at once.
+    fn wants_prefetch(&self) -> bool {
+        false
+    }
+
+    /// A backend is about to compile the functions of `module` and to look
+    /// up the code of each in the cache ([`Stage::Code`]): `wanted` holds,
+    /// for each, its index in `module.functions` and its key. `backend` is
+    /// the name of the backend, as its keys include it. Called only when
+    /// [`Cache::wants_prefetch`] says so.
+    fn prefetch(&self, module: &Module, backend: &str, wanted: &[(usize, String)]) {
+        let _ = (module, backend, wanted);
+    }
 }
 
 thread_local! {

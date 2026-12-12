@@ -41,7 +41,7 @@ impl std::ops::Index<usize> for BlockLists {
 
 /// Calls `f` on each successor of a terminator, in the order of
 /// [`crate::Term::successors`], without making a vector of them.
-fn for_each_successor(term: &crate::Term, mut f: impl FnMut(Block)) {
+pub(crate) fn for_each_successor(term: &crate::Term, mut f: impl FnMut(Block)) {
     use crate::Term;
     match term {
         Term::Ret(_) | Term::Trap | Term::Resume(_) => {}

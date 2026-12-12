@@ -90,6 +90,66 @@ impl Cache for StoreCache {
     }
 }
 
+/// The cache of a distributed build ([`crate::dist`]): the code the workers
+/// return, over the store of an incremental build when there is one.
+struct DistCache {
+    store: Option<Rc<StoreCache>>,
+    client: crate::dist::Client,
+    /// The code the workers returned, by key.
+    remote: RefCell<std::collections::HashMap<String, Vec<u8>>>,
+}
+
+impl Cache for DistCache {
+    fn get(&self, stage: Stage, name: &str, key: &str) -> Option<Vec<u8>> {
+        if stage == Stage::Code
+            && let Some(bytes) = self.remote.borrow().get(key)
+        {
+            self.client.report.borrow_mut().used += 1;
+            if let Some(store) = &self.store {
+                // Compiled for this build (elsewhere), and kept for the next.
+                let full = store.full_key(stage, key);
+                store.stats.borrow_mut().code.insert(name.to_string(), (full, false));
+                store.put(stage, name, key, bytes);
+            }
+            return Some(bytes.clone());
+        }
+        self.store.as_ref().and_then(|s| s.get(stage, name, key))
+    }
+
+    fn put(&self, stage: Stage, name: &str, key: &str, value: &[u8]) {
+        if stage == Stage::Code {
+            self.client.report.borrow_mut().here += 1;
+        }
+        if let Some(store) = &self.store {
+            store.put(stage, name, key, value);
+        }
+    }
+
+    fn wants_prefetch(&self) -> bool {
+        true
+    }
+
+    fn prefetch(&self, module: &ryvex_ir::Module, backend: &str, wanted: &[(usize, String)]) {
+        let mut send = vec![];
+        let mut cached = 0;
+        {
+            let remote = self.remote.borrow();
+            for (i, key) in wanted {
+                let kept = remote.contains_key(key)
+                    || self.store.as_ref().is_some_and(|s| s.store.contains(&s.full_key(Stage::Code, key), s.now));
+                if kept {
+                    cached += 1;
+                } else {
+                    send.push((*i, key.clone()));
+                }
+            }
+        }
+        self.client.report.borrow_mut().cached += cached;
+        let found = self.client.dispatch(module, backend, &send);
+        self.remote.borrow_mut().extend(found);
+    }
+}
+
 /// What a build of RYVEX is: its version, and its executable (a RYVEX built
 /// again from other sources, under the same version, does not reuse the
 /// work of the one before).
@@ -280,6 +340,7 @@ pub struct Incremental<'a> {
     forecast: Option<Forecast>,
     explain: bool,
     started: Instant,
+    dist: Option<Rc<DistCache>>,
 }
 
 impl<'a> Incremental<'a> {
@@ -302,11 +363,22 @@ impl<'a> Incremental<'a> {
         }
         let cache = keeps
             .then(|| Rc::new(StoreCache { store, policy, salt: salt(), now, stats: RefCell::new(Stats::default()) }));
-        Incremental { build, policy, cache, prints, forecast: expected, explain, started: Instant::now() }
+        Incremental { build, policy, cache, prints, forecast: expected, explain, started: Instant::now(), dist: None }
+    }
+
+    /// Compiles the functions on workers ([`crate::dist`]): what the cache
+    /// does not hold is sent to them before the backend compiles it.
+    pub fn distribute(&mut self, options: crate::dist::Options) {
+        let client = crate::dist::Client::new(options, self.build.target, self.build.level);
+        self.dist =
+            Some(Rc::new(DistCache { store: self.cache.clone(), client, remote: RefCell::new(Default::default()) }));
     }
 
     /// Runs work of the build with the cache installed.
     pub fn run<R>(&self, work: impl FnOnce() -> R) -> R {
+        if let Some(dist) = &self.dist {
+            return reuse::with(dist.clone(), work);
+        }
         match &self.cache {
             Some(cache) => reuse::with(cache.clone(), work),
             None => work(),
@@ -335,6 +407,9 @@ impl<'a> Incremental<'a> {
     /// Ends the build: keeps the fingerprints for the next one, says what
     /// was reused, sweeps the store.
     pub fn finish(self) {
+        if let Some(dist) = &self.dist {
+            dist.client.print_report();
+        }
         let Some(cache) = self.cache else {
             if self.explain {
                 eprintln!("ryvex compiled every function (the cache of this command keeps nothing)");

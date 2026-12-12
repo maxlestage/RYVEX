@@ -10,7 +10,7 @@ pub const USAGE: &str = "\
 usage: ryvex fuzz [--against interpreter|llvm] [--seeds A..B|N] [--target T,...|all] [--levels 0,2]
                   [--batch N] [--jobs N] [--time SECS] [--out DIR] [--no-reduce] [--budget N]
        ryvex fuzz --against llvm --file FILE.c [--target T,...|all] [--levels 0,2]
-       ryvex fuzz --emit-c SEED | --emit-ir SEED
+       ryvex fuzz --emit-c SEED | --emit-ir SEED | --emit-ir A..B (the programs in one module)
 
 --against interpreter (the default): random programs of the IR run by the
   interpreter, after the optimizer at -O1 and -O2, and compiled by every
@@ -91,8 +91,14 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 return Ok(ExitCode::SUCCESS);
             }
             "--emit-ir" => {
-                let seed = number("--emit-ir", value("--emit-ir")?)?;
-                print!("{}", ryvex_fuzz::generate(seed));
+                let v = value("--emit-ir")?;
+                if v.contains("..") {
+                    // Programs of a range in one module, a large one to build.
+                    let programs: Vec<_> = seeds(&v)?.map(ryvex_fuzz::generate).collect();
+                    print!("{}", ryvex_fuzz::combine(&programs.iter().collect::<Vec<_>>()));
+                } else {
+                    print!("{}", ryvex_fuzz::generate(number("--emit-ir", v)?));
+                }
                 return Ok(ExitCode::SUCCESS);
             }
             "-h" | "--help" | "help" => {

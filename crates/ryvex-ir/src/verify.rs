@@ -92,6 +92,20 @@ fn names_of(types: &[Type]) -> String {
 }
 
 pub fn function(f: &Function) -> Result<()> {
+    // The graph of the blocks is built on the blocks the terminators name:
+    // a function read from bytes ([`crate::binary`]), not from the text,
+    // may name blocks that do not exist.
+    for (i, b) in f.blocks.iter().enumerate() {
+        let mut missing = None;
+        crate::analysis::for_each_successor(&b.term, |s| {
+            if s.index() >= f.blocks.len() {
+                missing = Some(s);
+            }
+        });
+        if let Some(s) = missing {
+            return Err(Error::new(format!("@{}: b{i} goes to {s}, which does not exist", f.name)));
+        }
+    }
     Checker { f, cfg: Cfg::new(f) }.run()
 }
 
@@ -158,6 +172,9 @@ impl Checker<'_> {
                 let mut bad = None;
                 if let Inst::Phi(incoming) = inst {
                     let mut from: Vec<Block> = incoming.iter().map(|x| x.0).collect();
+                    if let Some(p) = from.iter().find(|p| p.index() >= f.blocks.len()) {
+                        return self.err(format!("{v}: the phi names {p}, which does not exist"));
+                    }
                     from.sort();
                     if from.windows(2).any(|w| w[0] == w[1]) {
                         return self.err(format!("{v}: a predecessor appears twice in the phi"));

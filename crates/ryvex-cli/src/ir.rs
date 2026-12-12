@@ -123,6 +123,13 @@ Options of build:
                    (until this terminal session ends; session=4h bounds it too)
   --explain        say which functions the build compiles again and why, then what
                    it really reused
+  --workers ADDR,ADDR...
+                   compile the machine code of the functions on workers (ryvex worker
+                   --listen ADDR), the module optimized here; the output is the same,
+                   byte for byte; what a worker does not return is compiled here
+  --jobs N         and on N workers in threads of this build
+  --worker-timeout S
+                   how long a worker may take (120 s by default)
   --link-opt, --gc-sections, --icf, --order ORDER, --order-file FILE, -Wl,...
                    the binary optimizer of the static linker (below)
 
@@ -596,6 +603,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         level = ryvex_opt::Level::O0;
     }
     let link = crate::linkopt::take(&mut args)?;
+    let distributed = crate::dist::take_options(&mut args)?;
     let Target { mut arch, mut os } = default_target(file);
     let mut out: Option<PathBuf> = None;
     let mut object = false;
@@ -651,8 +659,19 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     };
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
-    let incremental =
+    let mut incremental =
         crate::incremental::Incremental::start(crate::incremental::Build { file, target, level }, &m, policy, explain);
+    if let Some(options) = distributed {
+        if debug || !crate::incremental::per_function(target) {
+            eprintln!(
+                "     ryvex distributed: {}: compiled here (workers compile the functions of the ELF targets of 64 \
+                 bits, without -g)",
+                target.name()
+            );
+        } else {
+            incremental.distribute(options);
+        }
+    }
     incremental.run(|| match &pipeline {
         Some(p) => ryvex_opt::optimize_pipeline(&mut m, p, arch.data_layout()),
         None => ryvex_opt::optimize_for(&mut m, level, arch.data_layout()),

@@ -33,6 +33,26 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
     }
 }
 
+/// Compiles the functions of a module for Linux on `arch`, as an object
+/// would hold them, without writing the object: what a worker of a
+/// distributed build does ([`crate::dist`]), for the backends that compile
+/// function by function.
+pub fn compile_functions(m: &Module, arch: Arch) -> Result<ryvex_codegen::Object> {
+    match arch {
+        Arch::X86_64 => ryvex_x64::X64.compile(m),
+        Arch::Aarch64 => ryvex_a64::A64.compile(m),
+        Arch::Riscv64 => ryvex_rv64::Rv64.compile(m),
+        Arch::Loongarch64 => ryvex_la64::La64.compile(m),
+        Arch::Ppc64le => ryvex_ppc64::Ppc64.compile(m),
+        Arch::Ppc64 => ryvex_ppc64::Ppc64be.compile(m),
+        Arch::Mips64el => ryvex_mips64::Mips64el.compile(m),
+        Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
+        Arch::S390x => ryvex_s390x::S390x.compile(m),
+        Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
+        Arch::I686 | Arch::Wasm32 => Err(Error(format!("{}: not compiled function by function", arch.name()))),
+    }
+}
+
 /// Compiles a module for a target: an architecture on an operating system.
 /// Linux gets ELF and RYVEX's own static executables; macOS gets Mach-O, its
 /// executables linked by `ld64.lld` against libSystem; Windows, on x86-64

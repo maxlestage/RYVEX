@@ -34,10 +34,14 @@ pub struct Reuse<'m> {
     backend: &'static str,
     functions: HashMap<&'m str, &'m Function>,
     data: HashMap<&'m str, &'m Data>,
+    /// The keys computed for [`Cache::prefetch`], by the address of their
+    /// function in the module.
+    keys: HashMap<*const Function, String>,
 }
 
-/// The symbols a function names, in the order it names them.
-fn symbols(f: &Function) -> Vec<&str> {
+/// The symbols a function names, in the order it names them: all that the
+/// key of its code reads of the module is what the module says of them.
+pub fn symbols(f: &Function) -> Vec<&str> {
     let mut out = vec![];
     for d in &f.insts {
         match &d.inst {
@@ -74,7 +78,16 @@ impl<'m> Reuse<'m> {
                 data.entry(d.name.as_str()).or_insert(d);
             }
         }
-        Reuse { cache, backend, functions, data }
+        let mut reuse = Reuse { cache, backend, functions, data, keys: HashMap::new() };
+        if let Some(cache) = reuse.cache.clone().filter(|c| c.wants_prefetch()) {
+            let wanted: Vec<(usize, String)> =
+                module.functions.iter().enumerate().map(|(i, f)| (i, reuse.key(f))).collect();
+            cache.prefetch(module, backend, &wanted);
+            for (i, key) in wanted {
+                reuse.keys.insert(&module.functions[i] as *const Function, key);
+            }
+        }
+        reuse
     }
 
     /// The key of the code of `f`.
@@ -109,7 +122,10 @@ impl<'m> Reuse<'m> {
     /// without a cache.
     fn lookup(&self, f: &Function) -> Option<(String, Option<Kept>)> {
         let cache = self.cache.as_ref()?;
-        let key = self.key(f);
+        let key = match self.keys.get(&(f as *const Function)) {
+            Some(key) => key.clone(),
+            None => self.key(f),
+        };
         let found = cache.get(Stage::Code, &f.name, &key).and_then(|bytes| decode(&bytes).ok());
         Some((key, found))
     }

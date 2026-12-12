@@ -8,6 +8,7 @@
 mod abi;
 mod cc;
 mod compiler;
+mod dist;
 mod fuzz;
 mod incremental;
 mod ir;
@@ -60,6 +61,9 @@ RYVEX's own toolchain:
   ir check|print|opt|run|jit|build|bench|tune FILE
                       on its IR (.ry-ir), LLVM IR (.ll) or WebAssembly (.wasm) (ryvex ir help)
   ir lsp              a language server for .ry-ir files
+  worker --listen ADDR
+                      compile functions for the distributed builds of other machines
+                      (ryvex ir build FILE --workers ADDR,...; ryvex worker --help)
   link-opt IN -o OUT  optimize again an executable RYVEX linked with --emit-relocs: dead
                       functions and data out, identical functions folded, the order of the
                       call graph or of a profile (ryvex link-opt --help)
@@ -141,6 +145,7 @@ fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {
         "cc" => cc::command(args),
         "link-opt" => linkopt::command(args),
         "ir" => ir::command(args),
+        "worker" => dist::command(args),
         other => Err(format!("unknown command \"{other}\" (ryvex help lists them)")),
     }
 }

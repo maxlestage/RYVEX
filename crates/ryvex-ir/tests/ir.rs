@@ -478,3 +478,19 @@ b0:
     let big = interp::run_in(DataLayout::new(ByteOrder::Big, 4), &m, "main", &[], 1000).unwrap();
     assert_eq!(big.code, -1);
 }
+
+/// A function read from bytes may name blocks that do not exist, which the
+/// text cannot: the verifier refuses it, without a panic.
+#[test]
+fn blocks_that_do_not_exist_are_refused() {
+    let text = "fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  jump b1\nb1:\n  v1:i64 = phi [b0: v0]\n  ret v1\n}\n";
+    let m = ryvex_ir::parse::module(text).unwrap();
+    ryvex_ir::verify::module(&m).unwrap();
+    let mut jumps = m.clone();
+    jumps.functions[0].blocks[0].term = ryvex_ir::Term::Jump(ryvex_ir::Block(7));
+    assert!(ryvex_ir::verify::module(&jumps).unwrap_err().to_string().contains("does not exist"));
+    let mut phi = m.clone();
+    let v1 = phi.functions[0].blocks[1].insts[0];
+    phi.functions[0].insts[v1.index()].inst = ryvex_ir::Inst::Phi(vec![(ryvex_ir::Block(9), ryvex_ir::Value(0))]);
+    assert!(ryvex_ir::verify::module(&phi).unwrap_err().to_string().contains("does not exist"));
+}

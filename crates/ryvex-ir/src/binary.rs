@@ -672,6 +672,25 @@ pub fn module(m: &Module) -> Vec<u8> {
     w.bytes
 }
 
+/// Reads the module [`module`] wrote. The module is not verified: it is
+/// what was written.
+pub fn read_module(bytes: &[u8]) -> Result<Module> {
+    let r = &mut Reader::new(bytes);
+    let mut m = Module::default();
+    let n = r.count()?;
+    for _ in 0..n {
+        m.data.push(read_data(r)?);
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        m.functions.push(read_function(r)?);
+    }
+    if !r.at_end() {
+        return Err(bad());
+    }
+    Ok(m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,6 +726,18 @@ mod tests {
             assert!(r.at_end());
             for cut in 0..w.bytes.len() {
                 assert!(read_data(&mut Reader::new(&w.bytes[..cut])).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn modules_come_back_exactly() {
+        for text in [include_str!("../tests/sample.ry-ir"), include_str!("../tests/unwind.ry-ir")] {
+            let m = parse::module(text).unwrap();
+            let bytes = module(&m);
+            assert_eq!(read_module(&bytes).unwrap(), m);
+            for cut in 0..bytes.len() {
+                assert!(read_module(&bytes[..cut]).is_err());
             }
         }
     }
