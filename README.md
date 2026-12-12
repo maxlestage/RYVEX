@@ -63,7 +63,28 @@ destroys itself at the end, and Cargo's downloads are removed afterwards.
 | 3. Optimizer | done |
 | 4. Multi-platform: ARM64, RISC-V, WebAssembly | done |
 | 5. Ecosystem: JIT, linker, language server, SDK, plugins, debugger | done |
-| 6. LLVM alternative: rustc backend (x86-64), benchmarks against LLVM, releases (done); rustc on the other targets, the speed of the generated code | in progress |
+| 6. LLVM alternative: rustc backend on x86-64, AArch64, RISC-V, LoongArch64 and PowerPC64 LE with panics that unwind, the C, LLVM IR, Java, Kotlin and wasm front-ends, benchmarks against LLVM, differential testing, releases (done); 32-bit targets, the speed of the generated code against LLVM, runs on real Windows and macOS machines | in progress |
+
+## After phase 6: RYVEX 2.0
+
+The foundations are not rebuilt: RYVEX 2.0 starts from this repository as it is. It
+strengthens the alternative to LLVM (stability, speed of the generated code,
+compatibility with toolchains) and adds tools that a representation of its own makes
+possible. These are goals, not features delivered yet: the second column says what
+exists today.
+
+| Axis | Starting point in the repository | Goal |
+| --- | --- | --- |
+| RYVEX Cache Intelligence | `ryvex-cache`: targets and caches that destroy themselves | a content-addressed cache of compiled objects, shared between projects for one session, then destroyed |
+| RYVEX Binary Optimizer | the static linker of `ryvex-codegen` | optimize the executable after linking: order of functions, dead sections, smaller binaries |
+| RYVEX Universal Debugger | `ryvex-debug`: debugger on the interpreter, DWARF lines | one debugger that follows the values of the IR on every architecture |
+| RYVEX Distributed Compilation | new | spread the functions of a module across several machines, then gather the objects |
+| RYVEX Build Predictor | new | a fingerprint per function, to recompile only what a change really touches |
+| RYVEX Auto-Tuning | `-O1`, `-O2`, passes chosen one by one, plugins, `ryvex ir bench` | try pipelines of passes on the program itself and keep the fastest |
+| RYVEX ABI Inspector | the calling conventions tested against clang on every target | a command that explains and checks the binary convention of a function, for each target |
+| RYVEX Differential Testing | `ryvex-fuzz` against the interpreter; programs compared with clang | compare automatically with the code of LLVM as well, in continuous integration |
+| RYVEX Hot Reload | `ryvex-jit` | replace a function in a running program, without restarting it |
+| RYVEX Universal Toolchain | `ryvex cc`, `ryvex build`, `ryvex ir lsp` | simple installation, and integration in editors, IDEs and build systems |
 
 ## The site
 

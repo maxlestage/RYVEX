@@ -225,6 +225,16 @@ fn feuille(t) = section({class: "section", id: "feuille"}, [
         ]),
       ])
     }),
+    div({class: "suite"}, [
+      h3({class: "suite-titre reveal"}, t.suite_titre),
+      p({class: "suite-lead reveal"}, t.suite_lead),
+      ul({class: "eco suite-list"}, enumerate(t.suite).map { |[i, s]|
+        li({class: "eco-tile reveal", style: "--i: {i}"}, [
+          span({class: "eco-mark", "aria-hidden": "true"}, "2.0"),
+          div([h3(s.t), p(s.d), p({class: "suite-base"}, [span({class: "suite-k"}, t.suite_depart), " — " s.b])]),
+        ])
+      }),
+    ]),
   ]),
 ])
 

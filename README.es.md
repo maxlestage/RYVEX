@@ -65,7 +65,28 @@ que se autodestruye al final, y las descargas de Cargo se eliminan después.
 | 3. Optimizador | hecha |
 | 4. Multiplataforma: ARM64, RISC-V, WebAssembly | hecha |
 | 5. Ecosistema: JIT, enlazador, servidor de lenguaje, SDK, plugins, depurador | hecha |
-| 6. Alternativa a LLVM: backend de rustc (x86-64), benchmarks contra LLVM, versiones publicadas (hechos); rustc en los otros objetivos, la velocidad del código generado | en curso |
+| 6. Alternativa a LLVM: backend de rustc en x86-64, AArch64, RISC-V, LoongArch64 y PowerPC64 LE con pánicos que desenrollan la pila, los front-ends de C, LLVM IR, Java, Kotlin y wasm, benchmarks contra LLVM, pruebas diferenciales, versiones publicadas (hechos); los objetivos de 32 bits, la velocidad del código generado frente a LLVM, la ejecución en máquinas Windows y macOS reales | en curso |
+
+## Después de la fase 6: RYVEX 2.0
+
+No se reconstruyen los cimientos: RYVEX 2.0 parte de este repositorio tal como está.
+Refuerza la alternativa a LLVM (estabilidad, velocidad del código generado,
+compatibilidad con las toolchains) y añade herramientas que hace posibles una
+representación propia. Son objetivos, no funciones ya entregadas: la segunda columna
+dice lo que existe hoy.
+
+| Eje | Punto de partida en el repositorio | Objetivo |
+| --- | --- | --- |
+| RYVEX Cache Intelligence | `ryvex-cache`: targets y cachés que se autodestruyen | una caché de objetos compilados, direccionada por su contenido, compartida entre proyectos durante una sesión y destruida después |
+| RYVEX Binary Optimizer | el enlazador estático de `ryvex-codegen` | optimizar el ejecutable después del enlazado: orden de las funciones, secciones muertas, binarios más pequeños |
+| RYVEX Universal Debugger | `ryvex-debug`: depurador sobre el intérprete, líneas DWARF | un solo depurador que sigue los valores de la IR en cada arquitectura |
+| RYVEX Distributed Compilation | nuevo | repartir las funciones de un módulo entre varias máquinas y reunir después los objetos |
+| RYVEX Build Predictor | nuevo | una huella por función, para recompilar solo lo que un cambio toca de verdad |
+| RYVEX Auto-Tuning | `-O1`, `-O2`, las pasadas elegidas una a una, los plugins, `ryvex ir bench` | probar secuencias de pasadas en el propio programa y quedarse con la más rápida |
+| RYVEX ABI Inspector | las convenciones de llamada probadas frente a clang en cada objetivo | un comando que explica y comprueba la convención binaria de una función, para cada objetivo |
+| RYVEX Differential Testing | `ryvex-fuzz` contra el intérprete; programas comparados con clang | comparar automáticamente también con el código de LLVM, en la integración continua |
+| RYVEX Hot Reload | `ryvex-jit` | sustituir una función en un programa en ejecución, sin reiniciarlo |
+| RYVEX Universal Toolchain | `ryvex cc`, `ryvex build`, `ryvex ir lsp` | una instalación sencilla y la integración en editores, IDE y sistemas de build |
 
 ## El sitio
 

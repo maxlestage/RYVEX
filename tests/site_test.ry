@@ -12,7 +12,7 @@ test "the three languages have the same texts"
 end
 
 test "the lists of texts have the same length in every language"
-  ["objectifs" "composants" "niveaux" "cibles" "fonctions" "eco" "phases" "principes" "axes" "famille" "mentions" "vie_privee" "chiffres"].each do |champ|
+  ["objectifs" "composants" "niveaux" "cibles" "fonctions" "eco" "phases" "principes" "suite" "axes" "famille" "mentions" "vie_privee" "chiffres"].each do |champ|
     n = len(unwrap_or(get(textes.en champ) []))
     assert_eq(len(unwrap_or(get(textes.fr champ) [])) n)
     assert_eq(len(unwrap_or(get(textes.es champ) [])) n)
@@ -46,6 +46,7 @@ test "the home page shows every section, and its islands"
   assert(corps.contains("data-component=\"terminal\"") "the island of the terminal")
   assert(corps.contains("data-component=\"passes\"") "the island of the optimizer")
   assert(corps.contains("Beyond LLVM. Built in Rust.") "the slogan")
+  assert(corps.contains("RYVEX 2.0 : après la phase 6") "the roadmap after phase 6")
   assert(corps.contains("hreflang=\"es\"") "the other languages")
 end
 

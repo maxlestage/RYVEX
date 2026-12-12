@@ -17,7 +17,7 @@ en = {
   locale: "en_US"
   nom_langue: "English"
   titre: "RYVEX — The next-generation compiler infrastructure"
-  description: "RYVEX is a native Rust compiler infrastructure built to become a serious alternative to LLVM: a proprietary IR, an adaptive optimizer, modular backends for x86-64, ARM64, RISC-V and WebAssembly. Beyond LLVM. Built in Rust."
+  description: "RYVEX is a native Rust compiler infrastructure built to become a serious alternative to LLVM: a proprietary IR, an adaptive optimizer, modular backends for nine architectures, from x86-64 and ARM64 to WebAssembly. Beyond LLVM. Built in Rust."
   aller_au_contenu: "Skip to content"
   menu: "Menu"
   fermer: "Close"
@@ -178,7 +178,7 @@ en = {
   ]
   feuille_eyebrow: "Roadmap"
   feuille_titre: "Six phases, from the foundation to the alternative."
-  feuille_lead: "The development is organized in six phases. The first five are done; the sixth is under way."
+  feuille_lead: "The development is organized in six phases. The first five are done; the sixth is under way, and RYVEX 2.0 comes next."
   en_cours: "In progress"
   a_venir: "Next"
   fait: "Done"
@@ -186,9 +186,24 @@ en = {
     {t: "Foundation" d: "Rust architecture, system of crates, proprietary IR, CLI and test system."}
     {t: "First compiler" d: "A minimal frontend, x86-64 code generation and the first native executables."}
     {t: "Optimizer" d: "Passes on the SSA form: constants, dead code, value numbering, loop-invariant code, unrolling and inlining."}
-    {t: "Multi-platform" d: "ARM64, RISC-V, WebAssembly and a system of extensible backends."}
+    {t: "Multi-platform" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 and WebAssembly; Linux, macOS and Windows; extensible backends."}
     {t: "Ecosystem" d: "JIT, SDK, plugins, linker, debugger and IDE integration."}
-    {t: "Alternative to LLVM" d: "Compatibility with existing toolchains, independent benchmarks, stability and distribution."}
+    {t: "Alternative to LLVM" d: "Done: the rustc backend on five architectures, with panics that unwind; C, LLVM IR, Java, Kotlin and wasm front-ends; benchmarks against LLVM; differential testing. Remaining: 32-bit targets, the speed of the generated code, real Windows and macOS machines."}
+  ]
+  suite_titre: "RYVEX 2.0: after phase 6"
+  suite_lead: "The foundations are not rebuilt: RYVEX 2.0 starts from what exists. It strengthens the alternative to LLVM (stability, speed of the generated code, compatibility with toolchains) and adds tools that a representation of its own makes possible. These are goals, not features delivered yet: each card says where it starts from in the repository."
+  suite_depart: "Starting point"
+  suite: [
+    {t: "RYVEX Cache Intelligence" b: "ryvex-cache, targets that destroy themselves" d: "A content-addressed cache of compiled objects, shared between projects for one session, then destroyed."}
+    {t: "RYVEX Binary Optimizer" b: "The static linker of RYVEX" d: "Optimize the executable after linking: order of functions, dead sections, smaller binaries."}
+    {t: "RYVEX Universal Debugger" b: "ryvex-debug: the interpreter, DWARF lines" d: "One debugger that follows the values of the IR on every architecture."}
+    {t: "RYVEX Distributed Compilation" b: "New" d: "Spread the functions of a module across several machines, then gather the objects."}
+    {t: "RYVEX Build Predictor" b: "New" d: "A fingerprint per function, to recompile only what a change really touches."}
+    {t: "RYVEX Auto-Tuning" b: "-O1, -O2, passes one by one, ryvex ir bench" d: "Try pipelines of passes on the program itself and keep the fastest."}
+    {t: "RYVEX ABI Inspector" b: "Calling conventions tested against clang on every target" d: "A command that explains and checks the binary convention of a function, for each target."}
+    {t: "RYVEX Differential Testing" b: "ryvex-fuzz against the interpreter; programs compared with clang" d: "Compare automatically with the code of LLVM as well, in continuous integration."}
+    {t: "RYVEX Hot Reload" b: "ryvex-jit" d: "Replace a function in a running program, without restarting it."}
+    {t: "RYVEX Universal Toolchain" b: "ryvex cc, ryvex build, the language server" d: "Simple installation, and integration in editors, IDEs and build systems."}
   ]
   principes_eyebrow: "Locked from day one"
   principes_titre: "Technological principles."
@@ -273,7 +288,7 @@ fr = {
   locale: "fr_FR"
   nom_langue: "Français"
   titre: "RYVEX — L'infrastructure de compilation nouvelle génération"
-  description: "RYVEX est une infrastructure de compilation native en Rust, conçue pour devenir une alternative sérieuse à LLVM : une IR propriétaire, un optimiseur adaptatif, des backends modulaires pour x86-64, ARM64, RISC-V et WebAssembly. Beyond LLVM. Built in Rust."
+  description: "RYVEX est une infrastructure de compilation native en Rust, conçue pour devenir une alternative sérieuse à LLVM : une IR propriétaire, un optimiseur adaptatif, des backends modulaires pour neuf architectures, de x86-64 et ARM64 à WebAssembly. Beyond LLVM. Built in Rust."
   aller_au_contenu: "Aller au contenu"
   menu: "Menu"
   fermer: "Fermer"
@@ -434,7 +449,7 @@ fr = {
   ]
   feuille_eyebrow: "Feuille de route"
   feuille_titre: "Six phases, de la fondation à l'alternative."
-  feuille_lead: "Le développement s'organise en six phases. Les cinq premières sont faites ; la sixième est en cours."
+  feuille_lead: "Le développement s'organise en six phases. Les cinq premières sont faites ; la sixième est en cours, et RYVEX 2.0 suivra."
   en_cours: "En cours"
   a_venir: "À venir"
   fait: "Faite"
@@ -442,9 +457,24 @@ fr = {
     {t: "Fondation" d: "Architecture Rust, système de crates, IR propriétaire, CLI et système de tests."}
     {t: "Premier compilateur" d: "Frontend minimal, génération de code x86-64 et premiers exécutables natifs."}
     {t: "Optimiseur" d: "Passes sur la forme SSA : constantes, code mort, numérotation des valeurs, code invariant des boucles, déroulage et inlining."}
-    {t: "Multiplateforme" d: "ARM64, RISC-V, WebAssembly et système de backends extensibles."}
+    {t: "Multiplateforme" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 et WebAssembly ; Linux, macOS et Windows ; des backends extensibles."}
     {t: "Écosystème" d: "JIT, SDK, plugins, linker, débogueur et intégration aux IDE."}
-    {t: "Alternative à LLVM" d: "Compatibilité avec les toolchains existantes, benchmarks indépendants, stabilité et distribution."}
+    {t: "Alternative à LLVM" d: "Faits : le backend rustc sur cinq architectures, avec des paniques qui déroulent la pile ; les front-ends C, LLVM IR, Java, Kotlin et wasm ; les benchmarks contre LLVM ; le test différentiel. Restent : les cibles 32 bits, la vitesse du code généré, de vraies machines Windows et macOS."}
+  ]
+  suite_titre: "RYVEX 2.0 : après la phase 6"
+  suite_lead: "On ne reconstruit pas les fondations : RYVEX 2.0 part de ce qui existe. Il renforce l'alternative à LLVM (stabilité, vitesse du code généré, compatibilité avec les toolchains) et ajoute des outils que rend possibles une représentation propre à RYVEX. Ce sont des objectifs, pas des fonctions déjà livrées : chaque carte dit d'où elle part dans le dépôt."
+  suite_depart: "Point de départ"
+  suite: [
+    {t: "RYVEX Cache Intelligence" b: "ryvex-cache, des targets qui s'autodétruisent" d: "Un cache d'objets compilés, adressé par leur contenu, partagé entre projets le temps d'une session, puis détruit."}
+    {t: "RYVEX Binary Optimizer" b: "L'éditeur de liens statique de RYVEX" d: "Optimiser l'exécutable après l'édition de liens : ordre des fonctions, sections mortes, binaires plus petits."}
+    {t: "RYVEX Universal Debugger" b: "ryvex-debug : l'interpréteur, les lignes DWARF" d: "Un seul débogueur qui suit les valeurs de l'IR sur chaque architecture."}
+    {t: "RYVEX Distributed Compilation" b: "Nouveau" d: "Répartir les fonctions d'un module entre plusieurs machines, puis rassembler les objets."}
+    {t: "RYVEX Build Predictor" b: "Nouveau" d: "Une empreinte par fonction, pour ne recompiler que ce qu'un changement touche vraiment."}
+    {t: "RYVEX Auto-Tuning" b: "-O1, -O2, les passes une à une, ryvex ir bench" d: "Essayer des suites de passes sur le programme lui-même et garder la plus rapide."}
+    {t: "RYVEX ABI Inspector" b: "Les conventions d'appel testées face à clang sur chaque cible" d: "Une commande qui explique et vérifie la convention binaire d'une fonction, pour chaque cible."}
+    {t: "RYVEX Differential Testing" b: "ryvex-fuzz contre l'interpréteur ; des programmes comparés à clang" d: "Comparer automatiquement avec le code de LLVM aussi, dans l'intégration continue."}
+    {t: "RYVEX Hot Reload" b: "ryvex-jit" d: "Remplacer une fonction dans un programme qui tourne, sans le redémarrer."}
+    {t: "RYVEX Universal Toolchain" b: "ryvex cc, ryvex build, le serveur de langage" d: "Une installation simple, et l'intégration aux éditeurs, aux IDE et aux systèmes de build."}
   ]
   principes_eyebrow: "Verrouillés dès le départ"
   principes_titre: "Principes technologiques."
@@ -529,7 +559,7 @@ es = {
   locale: "es_ES"
   nom_langue: "Español"
   titre: "RYVEX — La infraestructura de compilación de nueva generación"
-  description: "RYVEX es una infraestructura de compilación nativa en Rust, diseñada para convertirse en una alternativa seria a LLVM: una IR propia, un optimizador adaptativo y backends modulares para x86-64, ARM64, RISC-V y WebAssembly. Beyond LLVM. Built in Rust."
+  description: "RYVEX es una infraestructura de compilación nativa en Rust, diseñada para convertirse en una alternativa seria a LLVM: una IR propia, un optimizador adaptativo y backends modulares para nueve arquitecturas, de x86-64 y ARM64 a WebAssembly. Beyond LLVM. Built in Rust."
   aller_au_contenu: "Ir al contenido"
   menu: "Menú"
   fermer: "Cerrar"
@@ -690,7 +720,7 @@ es = {
   ]
   feuille_eyebrow: "Hoja de ruta"
   feuille_titre: "Seis fases, de la fundación a la alternativa."
-  feuille_lead: "El desarrollo se organiza en seis fases. Las cinco primeras están hechas; la sexta está en curso."
+  feuille_lead: "El desarrollo se organiza en seis fases. Las cinco primeras están hechas; la sexta está en curso, y después vendrá RYVEX 2.0."
   en_cours: "En curso"
   a_venir: "Próximamente"
   fait: "Hecha"
@@ -698,9 +728,24 @@ es = {
     {t: "Fundación" d: "Arquitectura Rust, sistema de crates, IR propia, CLI y sistema de pruebas."}
     {t: "Primer compilador" d: "Frontend mínimo, generación de código x86-64 y primeros ejecutables nativos."}
     {t: "Optimizador" d: "Pasadas sobre la forma SSA: constantes, código muerto, numeración de valores, código invariante de bucles, desenrollado e inlining."}
-    {t: "Multiplataforma" d: "ARM64, RISC-V, WebAssembly y un sistema de backends ampliables."}
+    {t: "Multiplataforma" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 y WebAssembly; Linux, macOS y Windows; backends ampliables."}
     {t: "Ecosistema" d: "JIT, SDK, plugins, enlazador, depurador e integración con los IDE."}
-    {t: "Alternativa a LLVM" d: "Compatibilidad con las toolchains existentes, benchmarks independientes, estabilidad y distribución."}
+    {t: "Alternativa a LLVM" d: "Hechos: el backend de rustc en cinco arquitecturas, con pánicos que desenrollan la pila; los front-ends de C, LLVM IR, Java, Kotlin y wasm; los benchmarks contra LLVM; las pruebas diferenciales. Quedan: los objetivos de 32 bits, la velocidad del código generado, máquinas Windows y macOS reales."}
+  ]
+  suite_titre: "RYVEX 2.0: después de la fase 6"
+  suite_lead: "No se reconstruyen los cimientos: RYVEX 2.0 parte de lo que existe. Refuerza la alternativa a LLVM (estabilidad, velocidad del código generado, compatibilidad con las toolchains) y añade herramientas que hace posibles una representación propia. Son objetivos, no funciones ya entregadas: cada tarjeta dice de dónde parte en el repositorio."
+  suite_depart: "Punto de partida"
+  suite: [
+    {t: "RYVEX Cache Intelligence" b: "ryvex-cache, targets que se autodestruyen" d: "Una caché de objetos compilados, direccionada por su contenido, compartida entre proyectos durante una sesión y destruida después."}
+    {t: "RYVEX Binary Optimizer" b: "El enlazador estático de RYVEX" d: "Optimizar el ejecutable después del enlazado: orden de las funciones, secciones muertas, binarios más pequeños."}
+    {t: "RYVEX Universal Debugger" b: "ryvex-debug: el intérprete, las líneas DWARF" d: "Un solo depurador que sigue los valores de la IR en cada arquitectura."}
+    {t: "RYVEX Distributed Compilation" b: "Nuevo" d: "Repartir las funciones de un módulo entre varias máquinas y reunir después los objetos."}
+    {t: "RYVEX Build Predictor" b: "Nuevo" d: "Una huella por función, para recompilar solo lo que un cambio toca de verdad."}
+    {t: "RYVEX Auto-Tuning" b: "-O1, -O2, las pasadas una a una, ryvex ir bench" d: "Probar secuencias de pasadas en el propio programa y quedarse con la más rápida."}
+    {t: "RYVEX ABI Inspector" b: "Las convenciones de llamada probadas frente a clang en cada objetivo" d: "Un comando que explica y comprueba la convención binaria de una función, para cada objetivo."}
+    {t: "RYVEX Differential Testing" b: "ryvex-fuzz contra el intérprete; programas comparados con clang" d: "Comparar automáticamente también con el código de LLVM, en la integración continua."}
+    {t: "RYVEX Hot Reload" b: "ryvex-jit" d: "Sustituir una función en un programa en ejecución, sin reiniciarlo."}
+    {t: "RYVEX Universal Toolchain" b: "ryvex cc, ryvex build, el servidor de lenguaje" d: "Una instalación sencilla y la integración en editores, IDE y sistemas de build."}
   ]
   principes_eyebrow: "Fijados desde el principio"
   principes_titre: "Principios tecnológicos."
