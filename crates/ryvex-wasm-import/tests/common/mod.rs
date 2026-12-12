@@ -60,7 +60,7 @@ pub fn runner(arch: Arch) -> Option<Option<&'static str>> {
         Arch::Ppc64 => "qemu-ppc64",
         Arch::Sparc64 => "qemu-sparc64",
         // Not a target of these tests.
-        Arch::Wasm32 => return None,
+        Arch::Wasm32 | Arch::I686 => return None,
     };
     have(q).then_some(Some(q))
 }
@@ -94,7 +94,7 @@ pub fn executable(m: &Module, arch: Arch) -> Vec<u8> {
         Arch::Ppc64 => ryvex_ppc64::compile_executable_in(ryvex_ir::ByteOrder::Big, m),
         Arch::Sparc64 => ryvex_sparc64::compile_executable(m),
         // Not a target of these tests.
-        Arch::Wasm32 => unreachable!(),
+        Arch::Wasm32 | Arch::I686 => unreachable!(),
     };
     r.unwrap_or_else(|e| panic!("{}: {e}", arch.name()))
 }

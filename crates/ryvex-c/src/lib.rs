@@ -200,10 +200,10 @@ pub fn compile_str_unit(name: &str, source: &str, options: &Options) -> Result<C
 }
 
 fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
-    if options.arch == Arch::Wasm32 {
+    if matches!(options.arch, Arch::Wasm32 | Arch::I686) {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
-            "wasm32 is not a target of the C front-end (it needs an ILP32 layout)",
+            format!("{} is not a target of the C front-end (it needs an ILP32 layout)", options.arch.name()),
         )));
     }
     let target = options.target();

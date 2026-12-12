@@ -119,7 +119,8 @@ pub fn machine(arch: Arch) -> Result<u16> {
         | Arch::S390x
         | Arch::Mips64
         | Arch::Ppc64
-        | Arch::Sparc64 => Err(Error(format!("no PE/COFF objects for {}", arch.name()))),
+        | Arch::Sparc64
+        | Arch::I686 => Err(Error(format!("no PE/COFF objects for {}", arch.name()))),
     }
 }
 

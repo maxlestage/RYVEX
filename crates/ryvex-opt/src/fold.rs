@@ -54,7 +54,7 @@ pub(crate) fn eval(f: &Function, inst: &Inst, ty: Option<Type>, get: impl Fn(Val
         Inst::Copy(a) => get(*a)?,
         _ => return None,
     };
-    let r = r & t.mask();
+    let r = r & crate::util::mask(t);
     if t.is_float() && float_of(t, r).is_nan() {
         return None;
     }
@@ -167,7 +167,7 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
 /// The bits `v` may have set: a clear bit is known to be 0.
 fn possible_bits(f: &Function, v: Value, depth: u32) -> u64 {
     let Some(ty) = f.ty(v) else { return u64::MAX };
-    let all = ty.mask();
+    let all = crate::util::mask(ty);
     if depth == 0 || !ty.is_int() {
         return all;
     }

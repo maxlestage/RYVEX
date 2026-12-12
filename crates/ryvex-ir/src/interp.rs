@@ -10,6 +10,11 @@
 //! unless the interpreter is made with [`Interpreter::with_byte_order`] (or
 //! run by [`run_in`]), which is how a program is checked against a big-endian
 //! target. Nothing else depends on the order.
+//!
+//! The width of a `ptr` is that of a [`DataLayout`] as well, 64 bits unless
+//! the interpreter is made with [`Interpreter::with_layout`]: with 32-bit
+//! pointers a `ptr` takes 4 bytes in memory and its values are kept modulo
+//! 2^32, and every address (those of functions included) is below 2^32.
 
 use crate::analysis::Cfg;
 use crate::*;
@@ -17,6 +22,8 @@ use std::collections::HashMap;
 
 const DATA_BASE: u64 = 0x1000;
 const FUNC_BASE: u64 = 0x7f00_0000_0000;
+/// Where the functions are with 32-bit pointers.
+const FUNC_BASE_32: u64 = 0xf000_0000;
 const STACK_SIZE: u64 = 8 << 20;
 const MAX_DEPTH: usize = 10_000;
 
@@ -39,6 +46,7 @@ pub struct Interpreter<'m> {
     module: &'m Module,
     mem: Vec<u8>,
     order: ByteOrder,
+    layout: DataLayout,
     symbols: HashMap<&'m str, u64>,
     funcs_by_addr: HashMap<u64, usize>,
     cfgs: Vec<Option<Cfg>>,
@@ -82,9 +90,10 @@ pub fn run(module: &Module, entry: &str, args: &[u64], fuel: u64) -> Result<Outc
     run_in(ByteOrder::Little, module, entry, args, fuel)
 }
 
-/// [`run`], with memory in the byte order given.
-pub fn run_in(order: ByteOrder, module: &Module, entry: &str, args: &[u64], fuel: u64) -> Result<Outcome> {
-    let mut it = Interpreter::with_byte_order(module, order)?;
+/// [`run`], with memory in the byte order given, or as a [`DataLayout`]
+/// has it (32-bit pointers).
+pub fn run_in(layout: impl Into<DataLayout>, module: &Module, entry: &str, args: &[u64], fuel: u64) -> Result<Outcome> {
+    let mut it = Interpreter::with_layout(module, layout.into())?;
     it.fuel = fuel;
     it.run(entry, args)
 }
@@ -97,6 +106,13 @@ impl<'m> Interpreter<'m> {
 
     /// An interpreter whose memory holds values in `order`.
     pub fn with_byte_order(module: &'m Module, order: ByteOrder) -> Result<Interpreter<'m>> {
+        Interpreter::with_layout(module, order.into())
+    }
+
+    /// An interpreter whose memory is as `layout` says: its byte order, and
+    /// the width of a `ptr`.
+    pub fn with_layout(module: &'m Module, layout: DataLayout) -> Result<Interpreter<'m>> {
+        let order = layout.order;
         // The addresses first, then one allocation of zeros: the pages of a
         // large reservation ([`Data::zeros`]) are not touched until used.
         let mut at = DATA_BASE;
@@ -113,8 +129,9 @@ impl<'m> Interpreter<'m> {
             mem[base..base + d.bytes.len()].copy_from_slice(&d.bytes);
         }
         let mut funcs_by_addr = HashMap::new();
+        let func_base = if layout.wide_pointers() { FUNC_BASE } else { FUNC_BASE_32 };
         for (i, f) in module.functions.iter().enumerate() {
-            let addr = FUNC_BASE + 16 * i as u64;
+            let addr = func_base + 16 * i as u64;
             symbols.insert(f.name.as_str(), addr);
             funcs_by_addr.insert(addr, i);
         }
@@ -138,6 +155,7 @@ impl<'m> Interpreter<'m> {
             module,
             mem,
             order,
+            layout,
             symbols,
             funcs_by_addr,
             cfgs: vec![None; module.functions.len()],
@@ -156,7 +174,7 @@ impl<'m> Interpreter<'m> {
             return Err(Error::new(format!("@{entry} is not defined")));
         };
         let f = &self.module.functions[idx];
-        let args: Vec<u64> = args.iter().zip(&f.params).map(|(a, t)| a & t.mask()).collect();
+        let args: Vec<u64> = args.iter().zip(&f.params).map(|(a, t)| a & self.layout.mask(*t)).collect();
         match self.call(idx, &args).map(|r| r.0) {
             Ok(ret) => {
                 let ty = f.ret.unwrap_or(Type::I64);
@@ -176,13 +194,18 @@ impl<'m> Interpreter<'m> {
         }
     }
 
+    /// An address plus an offset, at the width of a `ptr`.
+    fn address(&self, base: u64, off: i32) -> u64 {
+        base.wrapping_add(off as i64 as u64) & self.layout.mask(Type::Ptr)
+    }
+
     fn read(&self, addr: u64, ty: Type) -> Run<u64> {
-        let r = self.mem_range(addr, ty.bytes() as u64)?;
+        let r = self.mem_range(addr, self.layout.size(ty) as u64)?;
         Ok(self.order.read(&self.mem[r]))
     }
 
     fn write(&mut self, addr: u64, ty: Type, x: u64) -> Run<()> {
-        let r = self.mem_range(addr, ty.bytes() as u64)?;
+        let r = self.mem_range(addr, self.layout.size(ty) as u64)?;
         self.order.write(x, &mut self.mem[r]);
         Ok(())
     }
@@ -278,9 +301,9 @@ impl<'m> Interpreter<'m> {
                             g(*b)
                         }
                     }
-                    Inst::Load(a, o) => self.read(g(*a).wrapping_add(*o as i64 as u64), t)?,
+                    Inst::Load(a, o) => self.read(self.address(g(*a), *o), t)?,
                     Inst::Store(x, a, o) => {
-                        self.write(g(*a).wrapping_add(*o as i64 as u64), f.value_type(*x), g(*x))?;
+                        self.write(self.address(g(*a), *o), f.value_type(*x), g(*x))?;
                         0
                     }
                     Inst::Slot { size, align } => {
@@ -345,7 +368,7 @@ impl<'m> Interpreter<'m> {
                     }
                     Inst::Nop => 0,
                 };
-                vals[v.index()] = r & t.mask();
+                vals[v.index()] = r & self.layout.mask(t);
                 if ty.is_some()
                     && let Some(trace) = self.trace.as_mut()
                 {

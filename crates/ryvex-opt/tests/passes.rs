@@ -1747,3 +1747,74 @@ b0:
     let calls = count(f, |i| matches!(i, Inst::Call(n, ..) if n.starts_with("mem")));
     assert_eq!(calls, 1, "the 33-byte copy stays a call\n{f}");
 }
+
+// --- targets of 32-bit pointers ---
+
+/// For a target of 32-bit pointers, a `ptr` is computed modulo 2^32 and is
+/// 4 bytes in memory: the optimized program does what the interpreter does
+/// with that layout, and the folders give `ptr` constants of 32 bits.
+#[test]
+fn a_ptr_of_32_bits_is_folded_and_forwarded_as_the_target_has_it() {
+    let text = "export fn @main() -> i64 {
+b0:
+  v0:ptr = iconst 4294967280
+  v1:ptr = iconst 32
+  v2:ptr = add v0, v1
+  v3:ptr = sdiv v0, v1
+  v4:i8 = icmp slt v0, v1
+  v5:i64 = iconst -1
+  v6:ptr = bitcast v5
+  v23:ptr = iconst 4294967295
+  v7:i8 = icmp eq v6, v23
+  v8:ptr = slot 16, 8
+  v9:i64 = iconst 72623859790382856
+  store v9, v8
+  store v0, v8
+  v10:i64 = load v8
+  v11:i64 = bitcast v2
+  v12:i64 = bitcast v3
+  v13:i64 = zext v4
+  v14:i64 = zext v7
+  v15:i64 = add v11, v12
+  v16:i64 = iconst 10
+  v17:i64 = mul v13, v16
+  v18:i64 = add v15, v17
+  v19:i64 = mul v14, v16
+  v20:i64 = mul v19, v16
+  v21:i64 = add v18, v20
+  v22:i64 = xor v21, v10
+  ret v22
+}";
+    let before = parse::module(text).unwrap();
+    verify::module(&before).unwrap();
+    let want = interp::run_in(DataLayout::ILP32, &before, "main", &[], FUEL).unwrap();
+    // 16 + 0x07ffffff, 0 for the signed comparison (unsigned), 100 for the
+    // -1 that is all ones of 32 bits, xor the 4 bytes of v0 over those of
+    // v9.
+    let low = 0x0102_0304_0506_0708u64 & !0xffff_ffff | 0xffff_fff0;
+    assert_eq!(want.code as u64, (16 + 0x07ff_ffff + 100) ^ low);
+    for level in [Level::O1, Level::O2] {
+        let mut after = before.clone();
+        optimize_for(&mut after, level, DataLayout::ILP32);
+        verify::module(&after).unwrap();
+        let got = interp::run_in(DataLayout::ILP32, &after, "main", &[], FUEL).unwrap();
+        assert_eq!(got.code, want.code, "{level:?}\n{after}");
+        let f = main_of(&after);
+        assert!(
+            f.blocks.iter().flat_map(|b| &b.insts).all(|&v| match f.inst(v) {
+                Inst::Iconst(x) => f.ty(v) != Some(Type::Ptr) || *x <= u32::MAX as u64,
+                _ => true,
+            }),
+            "{after}"
+        );
+    }
+    // Each pass of the registry entries for the layout, alone.
+    for (name, pass) in function_passes_for(DataLayout::ILP32) {
+        let mut after = before.clone();
+        for f in &mut after.functions {
+            pass(f);
+        }
+        let got = interp::run_in(DataLayout::ILP32, &after, "main", &[], FUEL).unwrap();
+        assert_eq!(got.code, want.code, "{name}\n{after}");
+    }
+}

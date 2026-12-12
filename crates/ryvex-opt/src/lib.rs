@@ -17,9 +17,17 @@
 //! Two passes read bytes inside wider values, which depends on the byte order
 //! of the target: [`constload`] (the bytes of a constant) and [`gvn`] (a
 //! narrow load inside a wider store). [`optimize`] and [`optimize_function`]
-//! are for little-endian targets; [`optimize_for`] and
-//! [`optimize_function_for`] take a [`ByteOrder`] and must be used for a
-//! big-endian one. The other passes never look inside a value: [`memops`]
+//! are for little-endian targets of 64-bit pointers; [`optimize_for`] and
+//! [`optimize_function_for`] take a [`DataLayout`] (or a [`ByteOrder`]) and
+//! must be used for a big-endian one, or one of 32-bit pointers: there, a
+//! `ptr` takes 4 bytes of memory, and [`gvn`] reads no part of a stored
+//! `ptr`, nor a `ptr` out of a wider store; and the folders compute a `ptr`
+//! modulo 2^32, as the target does (every pass is run with the width of
+//! the target's pointers, see [`function_passes_for`]). Elsewhere the width of a `ptr` in
+//! memory does not matter: [`gvn`] and [`sroa`] count 8 bytes for it, which
+//! only makes them take more bytes as touched than are, [`mem2reg`] moves a
+//! slot read and written whole through one type, and [`constload`] reads no
+//! `ptr` (nor the bytes of a relocation). The other passes never look inside a value: [`memops`]
 //! copies and fills at the offsets and widths of the bytes themselves,
 //! [`sroa`] and [`mem2reg`] only move accesses of one offset and one type, and
 //! the folders work on values, not on memory.
@@ -60,7 +68,7 @@ mod timing;
 pub mod unroll;
 mod util;
 
-use ryvex_ir::{ByteOrder, Function, Module, verify};
+use ryvex_ir::{ByteOrder, DataLayout, Function, Module, verify};
 use std::collections::HashMap;
 
 /// How hard to optimize.
@@ -124,20 +132,53 @@ const FUNCTION_ROUNDS: usize = 4;
 /// Rounds of the module pipeline, at most, at `O2`.
 const MODULE_ROUNDS: usize = 6;
 
-/// [`FUNCTION_PASSES`] as they are run for a target of the byte order
-/// given: the same names, with the entry for big-endian targets of the
-/// passes that have one.
-pub fn function_passes_for(order: ByteOrder) -> Vec<Pass> {
-    FUNCTION_PASSES.iter().map(|&p| pass_for(p, order)).collect()
+/// [`FUNCTION_PASSES`] as they are run for a target of the byte order (or
+/// the [`DataLayout`]) given: the same names, with the entry for big-endian
+/// targets, or targets of 32-bit pointers, of the passes that have one.
+pub fn function_passes_for(layout: impl Into<DataLayout>) -> Vec<Pass> {
+    let layout = layout.into();
+    FUNCTION_PASSES.iter().map(|&p| pass_for(p, layout)).collect()
 }
 
-/// The pass as it is run for a target of `order`: the passes that read bytes
-/// inside values have another entry for big-endian targets.
-fn pass_for((name, pass): Pass, order: ByteOrder) -> Pass {
-    match (order, name) {
+/// The pass as it is run for a target of `layout`: the passes that read
+/// bytes inside values have other entries for big-endian targets and for
+/// targets of 32-bit pointers.
+fn pass_for((name, pass): Pass, layout: DataLayout) -> Pass {
+    if !layout.wide_pointers() {
+        return narrow(name, layout.order).map_or((name, pass), |run| (name, run));
+    }
+    match (layout.order, name) {
         (ByteOrder::Big, "gvn") => (name, gvn::run_big),
         _ => (name, pass),
     }
+}
+
+/// The entry of a function pass for a target of 32-bit pointers: the pass
+/// folds a `ptr` modulo 2^32, and [`gvn`] reads a stored `ptr` as 4 bytes.
+fn narrow(name: &str, order: ByteOrder) -> Option<fn(&mut Function) -> bool> {
+    macro_rules! narrow {
+        ($run:path) => {{
+            fn run(f: &mut Function) -> bool {
+                util::with_pointer_bits(32, || $run(f))
+            }
+            run as fn(&mut Function) -> bool
+        }};
+    }
+    Some(match name {
+        "simplify_cfg" => narrow!(simplify_cfg::run),
+        "fold" => narrow!(fold::run),
+        "sccp" => narrow!(sccp::run),
+        "dce" => narrow!(dce::run),
+        "mem2reg" => narrow!(mem2reg::run),
+        "sroa" => narrow!(sroa::run),
+        "memops" => narrow!(memops::run),
+        "gvn" if order == ByteOrder::Big => narrow!(gvn::run_ilp32_big),
+        "gvn" => narrow!(gvn::run_ilp32),
+        "licm" => narrow!(licm::run),
+        "unroll" => narrow!(unroll::run),
+        "compact" => narrow!(compact::run),
+        _ => return None,
+    })
 }
 
 /// Runs one function pass; in debug builds, checks the function after it
@@ -157,19 +198,19 @@ fn checking(f: &Function) -> bool {
 }
 
 /// Runs a list of passes until nothing changes, at most `rounds` times.
-fn run_passes(f: &mut Function, passes: &[Pass], rounds: usize, order: ByteOrder) -> bool {
-    run_passes_settling(f, passes, rounds, order).0
+fn run_passes(f: &mut Function, passes: &[Pass], rounds: usize, layout: DataLayout) -> bool {
+    run_passes_settling(f, passes, rounds, layout).0
 }
 
 /// As [`run_passes`]; also tells whether the function settled: the last
 /// round changed nothing, so that the passes would leave it as it is.
-fn run_passes_settling(f: &mut Function, passes: &[Pass], rounds: usize, order: ByteOrder) -> (bool, bool) {
+fn run_passes_settling(f: &mut Function, passes: &[Pass], rounds: usize, layout: DataLayout) -> (bool, bool) {
     let check = checking(f);
     let mut changed = false;
     for _ in 0..rounds {
         let mut round = false;
         for &p in passes {
-            round |= run_pass(f, pass_for(p, order), check);
+            round |= run_pass(f, pass_for(p, layout), check);
         }
         if !round {
             return (changed, true);
@@ -200,8 +241,10 @@ pub fn optimize_function(f: &mut Function, level: Level) {
     optimize_function_for(f, level, ByteOrder::Little)
 }
 
-/// [`optimize_function`], for a target of the byte order given.
-pub fn optimize_function_for(f: &mut Function, level: Level, order: ByteOrder) {
+/// [`optimize_function`], for a target of the byte order (or the
+/// [`DataLayout`]) given.
+pub fn optimize_function_for(f: &mut Function, level: Level, layout: impl Into<DataLayout>) {
+    let layout = layout.into();
     let passes = match level {
         Level::O0 => return,
         Level::O1 => O1_PASSES,
@@ -211,10 +254,12 @@ pub fn optimize_function_for(f: &mut Function, level: Level, order: ByteOrder) {
         return;
     }
     let what = if level == Level::O1 { "function O1" } else { "function O2" };
-    kept(f, what, order, |f| {
+    kept(f, what, layout, |f| {
         let check = checking(f);
-        run_passes(f, passes, FUNCTION_ROUNDS, order);
-        run_pass(f, ("compact", compact::run), check);
+        util::with_pointer_bits(layout.pointer_bits(), || {
+            run_passes(f, passes, FUNCTION_ROUNDS, layout);
+            run_pass(f, ("compact", compact::run), check);
+        });
         (true, true)
     });
 }
@@ -222,21 +267,29 @@ pub fn optimize_function_for(f: &mut Function, level: Level, order: ByteOrder) {
 /// Does `work` on a function, or takes what an earlier build kept of the
 /// same work: the function as `work` left it, and the two flags it gave.
 /// `what` names the work (the passes, how many rounds), and the key holds it
-/// with the byte order and the function exactly as it is.
+/// with the byte order, the pointer width and the function exactly as it is.
 fn kept(
     f: &mut Function,
     what: &str,
-    order: ByteOrder,
+    layout: DataLayout,
     work: impl FnOnce(&mut Function) -> (bool, bool),
 ) -> (bool, bool) {
     use ryvex_ir::{binary, reuse};
     let Some(cache) = reuse::active() else { return work(f) };
-    let order_name: &[u8] = match order {
+    let order_name: &[u8] = match layout.order {
         ByteOrder::Little => b"little",
         ByteOrder::Big => b"big",
     };
+    let pointer_bits = layout.pointer_bits().to_string();
     let rounds = FUNCTION_ROUNDS.to_string();
-    let key = reuse::key(&[b"ryvex-opt", what.as_bytes(), rounds.as_bytes(), order_name, &binary::function(f)]);
+    let key = reuse::key(&[
+        b"ryvex-opt",
+        what.as_bytes(),
+        rounds.as_bytes(),
+        order_name,
+        pointer_bits.as_bytes(),
+        &binary::function(f),
+    ]);
     if let Some(bytes) = cache.get(reuse::Stage::Optimize, &f.name, &key)
         && let [changed @ 0..=1, done @ 0..=1, rest @ ..] = bytes.as_slice()
         && let Ok(g) = binary::read(rest)
@@ -267,21 +320,23 @@ pub fn optimize(m: &mut Module, level: Level) {
 }
 
 /// Optimizes a module for a target of the byte order given
-/// (`Arch::byte_order` in `ryvex-codegen`).
-pub fn optimize_for(m: &mut Module, level: Level, order: ByteOrder) {
+/// (`Arch::byte_order` in `ryvex-codegen`), or of the [`DataLayout`] given
+/// (`Arch::data_layout`), which a target of 32-bit pointers needs.
+pub fn optimize_for(m: &mut Module, level: Level, layout: impl Into<DataLayout>) {
     let report = timing::Report::start();
-    optimize_module(m, level, order);
+    let layout = layout.into();
+    util::with_pointer_bits(layout.pointer_bits(), || optimize_module(m, level, layout));
     report.finish();
 }
 
-fn optimize_module(m: &mut Module, level: Level, order: ByteOrder) {
-    let constload = |m: &mut Module| constload::run_for(m, order);
+fn optimize_module(m: &mut Module, level: Level, layout: DataLayout) {
+    let constload = |m: &mut Module| constload::run_for(m, layout.order);
     match level {
         Level::O0 => {}
         Level::O1 => {
             constload(m);
             for f in &mut m.functions {
-                optimize_function_for(f, Level::O1, order);
+                optimize_function_for(f, Level::O1, layout);
             }
         }
         Level::O2 => {
@@ -297,7 +352,7 @@ fn optimize_module(m: &mut Module, level: Level, order: ByteOrder) {
                         continue;
                     }
                     let (c, done) =
-                        kept(f, "settle O2", order, |f| run_passes_settling(f, O2_PASSES, FUNCTION_ROUNDS, order));
+                        kept(f, "settle O2", layout, |f| run_passes_settling(f, O2_PASSES, FUNCTION_ROUNDS, layout));
                     changed |= c;
                     if done {
                         settled.insert(f.name.clone(), f.clone());

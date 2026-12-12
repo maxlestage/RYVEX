@@ -152,6 +152,7 @@ pub fn triple_arch(triple: &str) -> Option<Arch> {
         "s390x" => Some(Arch::S390x),
         "powerpc64" | "ppc64" => Some(Arch::Ppc64),
         "sparc64" | "sparcv9" => Some(Arch::Sparc64),
+        "i386" | "i486" | "i586" | "i686" => Some(Arch::I686),
         "wasm32" => Some(Arch::Wasm32),
         _ => None,
     }

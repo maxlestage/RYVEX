@@ -29,6 +29,7 @@ par **[Facile](https://github.com/maxlestage/Facile)** et publié sur GitHub Pag
 | `ryvex-mips64` | backend MIPS64 (n64, révision 2), pour les deux ordres d'octets : `mips64el` et `mips64`, gros-boutiste |
 | `ryvex-s390x` | backend s390x (z/Architecture, instructions z196 ; gros-boutiste) |
 | `ryvex-sparc64` | backend SPARC64 (SPARC V9, fenêtres de registres ; gros-boutiste) |
+| `ryvex-x86` | backend i686, le premier de 32 bits (`--target i686` : P6 avec SSE2, la convention System V i386, objets et exécutables statiques ELF32) : un `ptr` occupe 4 octets en mémoire et se calcule modulo 2^32 (l'interpréteur et l'optimiseur suivent la disposition des données de la cible), un `i64` est une paire de registres ; vérifié contre les objets de clang sous QEMU. Pour l'instant, fichiers de l'IR RYVEX seulement : C, LLVM IR, WebAssembly, Java et Rust sont refusés pour lui |
 | `ryvex-wasm` | backend WebAssembly (wasm32, multi-valeurs) |
 | `ryvex-jit` | compile en mémoire et exécute aussitôt |
 | `ryvex-sdk` | le point d'entrée stable vers tout ce qui précède, et des plugins de passes d'optimisation chargés à l'exécution |
@@ -55,7 +56,7 @@ cargo run -p ryvex-cli -- build    # n'importe quel projet Cargo, dans un target
 ```
 
 Chaque backend est testé contre l'interpréteur : x86-64 en natif, AArch64, RISC-V,
-LoongArch64, PowerPC64 (les deux ordres d'octets), MIPS64, s390x et SPARC64
+LoongArch64, PowerPC64 (les deux ordres d'octets), MIPS64, s390x, SPARC64 et i686
 sous QEMU, WebAssembly dans Node. Chaque build de `ryvex` tourne dans un répertoire
 target qui s'autodétruit à la fin, et les téléchargements de Cargo sont supprimés
 ensuite.
@@ -67,7 +68,7 @@ ensuite.
 | 3. Optimiseur | faite |
 | 4. Multi-plateforme : ARM64, RISC-V, WebAssembly | faite |
 | 5. Écosystème : JIT, éditeur de liens, serveur de langage, SDK, plugins, débogueur | faite |
-| 6. Alternative à LLVM : backend rustc sur x86-64, AArch64, RISC-V, LoongArch64 et PowerPC64 LE avec des paniques qui déroulent la pile, les front-ends C, LLVM IR, Java, Kotlin et wasm, benchmarks contre LLVM, test différentiel, versions publiées (faits) ; les cibles 32 bits, la vitesse du code généré face à LLVM, l'exécution sur de vraies machines Windows et macOS | en cours |
+| 6. Alternative à LLVM : backend rustc sur x86-64, AArch64, RISC-V, LoongArch64 et PowerPC64 LE avec des paniques qui déroulent la pile, les front-ends C, LLVM IR, Java, Kotlin et wasm, benchmarks contre LLVM, test différentiel, versions publiées, la première cible 32 bits, i686 (faits) ; ARM et RISC-V de 32 bits, la vitesse du code généré face à LLVM, l'exécution sur de vraies machines Windows et macOS | en cours |
 
 ## Après la phase 6 : RYVEX 2.0
 

@@ -2,7 +2,7 @@
 
 use super::{FnPass, Origin, Pass, Plugin, PluginInfo, run_checked};
 use crate::{Error, Result};
-use ryvex_ir::{ByteOrder, Function, Module};
+use ryvex_ir::{ByteOrder, DataLayout, Function, Module};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,11 +52,12 @@ impl Registry {
     }
 
     /// [`Registry::with_builtins`], for targets of the byte order given
-    /// (`Arch::byte_order`): the passes that read bytes inside values
-    /// (`gvn`) depend on it.
-    pub fn with_builtins_for(order: ByteOrder) -> Registry {
+    /// (`Arch::byte_order`), or of the data layout (`Arch::data_layout`,
+    /// the byte order and the width of a pointer): the passes that read
+    /// bytes inside values (`gvn`) depend on it.
+    pub fn with_builtins_for(layout: impl Into<DataLayout>) -> Registry {
         let mut r = Registry::new();
-        for (name, run) in ryvex_opt::function_passes_for(order) {
+        for (name, run) in ryvex_opt::function_passes_for(layout) {
             r.passes.push(Entry { pass: Arc::new(FnPass::new(name, run)), origin: Origin::Builtin });
         }
         r

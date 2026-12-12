@@ -53,12 +53,13 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it
   ryvex ir opt FILE [-O1|-O2]    print the module optimized (-O2 by default)
-               [--target ARCH]   for this architecture (its byte order)
+               [--target ARCH]   for this architecture (its byte order, its pointers)
                [--pass NAME]...  or run only these passes, in this order
                [--plugin LIB]... load passes from a plugin (.so built with the RYVEX SDK);
                                  without --pass, they run after the optimizer
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
-               [--target ARCH]   with memory as this architecture has it (its byte order)
+               [--target ARCH]   with memory as this architecture has it (its byte order,
+                                 4-byte pointers on i686)
                [--trace]         print each instruction executed and its value
   ryvex ir debug FILE            debug in the reference interpreter (breakpoints, step,
                                  print, backtrace, memory; `help` lists the commands)
@@ -82,7 +83,7 @@ big-endian target its loads and stores reverse the bytes.
 Options of build:
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
                    loongarch64, ppc64le, ppc64, mips64el, mips64, s390x, sparc64,
-                   wasm32; or an architecture and a system:
+                   i686 (32-bit x86, ELF32; files of the RYVEX IR only), wasm32; or an architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),
                    x86_64-linux...;
@@ -288,6 +289,7 @@ fn read_llvm(path: &str, target: Target) -> Result<ryvex_llvm::Imported, String>
 /// byte order of the target.
 fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, String> {
     let arch = target.arch;
+    refuse_import(path, arch)?;
     if path.ends_with(".wasm") {
         let options = ryvex_wasm_import::Options { byte_order: arch.byte_order(), ..Default::default() };
         return read_wasm(path, &options);
@@ -302,6 +304,28 @@ fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, String> {
     let m = ryvex_ir::parse::module(&text).map_err(|e| format!("{path}: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
     Ok(m)
+}
+
+/// The importers write modules for targets of 64-bit pointers: a file of
+/// another language is refused for i686.
+fn refuse_import(path: &str, arch: ryvex_codegen::Arch) -> Result<(), String> {
+    let language = if path.ends_with(".wasm") {
+        "a WebAssembly module"
+    } else if is_java(path) {
+        "Java bytecode"
+    } else if is_llvm(path) {
+        "LLVM IR"
+    } else {
+        return Ok(());
+    };
+    if arch.pointer_bits() == 32 && arch != ryvex_codegen::Arch::Wasm32 {
+        return Err(format!(
+            "{path}: {language} is not imported for {} yet (its pointers are 32-bit): \
+             only files of the RYVEX IR are compiled for it",
+            arch.name()
+        ));
+    }
+    Ok(())
 }
 
 fn read_wasm(path: &str, options: &ryvex_wasm_import::Options) -> Result<ryvex_ir::Module, String> {
@@ -357,7 +381,7 @@ fn read_opt(path: &str, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, Str
 /// the bytes of values in the order of its architecture.
 fn read_opt_for(path: &str, target: Target, level: ryvex_opt::Level) -> Result<ryvex_ir::Module, String> {
     let mut m = read_for(path, target)?;
-    ryvex_opt::optimize_for(&mut m, level, target.arch.byte_order());
+    ryvex_opt::optimize_for(&mut m, level, target.arch.data_layout());
     Ok(m)
 }
 
@@ -414,7 +438,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
                     a => return Err(format!("unknown option {a}")),
                 }
             }
-            let mut registry = ryvex_sdk::plugin::Registry::with_builtins_for(arch.byte_order());
+            let mut registry = ryvex_sdk::plugin::Registry::with_builtins_for(arch.data_layout());
             for p in &plugins {
                 let info = registry.load_plugin(p).map_err(|e| e.to_string())?;
                 eprintln!("     ryvex loaded plugin {} {} ({})", info.name, info.version, info.passes.join(", "));
@@ -422,7 +446,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             let mut m = read_for(&file, target)?;
             if passes.is_empty() {
                 // The optimizer, then every pass of the plugins.
-                ryvex_opt::optimize_for(&mut m, level, arch.byte_order());
+                ryvex_opt::optimize_for(&mut m, level, arch.data_layout());
                 passes = registry.plugins().iter().flat_map(|p| p.passes.clone()).collect();
             }
             registry.run_pipeline(&passes, &mut m).map_err(|e| e.to_string())?;
@@ -445,8 +469,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             if values.len() != entry.params.len() {
                 return Err(format!("@main takes {} arguments", entry.params.len()));
             }
-            let mut it =
-                ryvex_ir::interp::Interpreter::with_byte_order(&m, arch.byte_order()).map_err(|e| e.message)?;
+            let mut it = ryvex_ir::interp::Interpreter::with_layout(&m, arch.data_layout()).map_err(|e| e.message)?;
             it.fuel = 10_000_000_000;
             if trace {
                 it.trace = Some(Box::new(|f, b, v, x, depth| {
@@ -542,6 +565,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // What the code generation for macOS is told about the calls of a module
     // of LLVM IR.
     let mut variadic = vec![];
+    if arch != ryvex_codegen::Arch::Wasm32 {
+        refuse_import(file, arch)?;
+    }
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
@@ -555,7 +581,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // the same functions is reused (see `incremental`).
     let incremental =
         crate::incremental::Incremental::start(crate::incremental::Build { file, target, level }, &m, policy, explain);
-    incremental.run(|| ryvex_opt::optimize_for(&mut m, level, arch.byte_order()));
+    incremental.run(|| ryvex_opt::optimize_for(&mut m, level, arch.data_layout()));
     let m = m;
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let windows = os == ryvex_codegen::Os::Windows;

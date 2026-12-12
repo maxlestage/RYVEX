@@ -21,7 +21,7 @@
 
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, FCond, Function, ICond, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, Function, ICond, Inst, Type, UnOp, Value};
 use std::collections::HashMap;
 
 /// A computation, as compared by value numbering.
@@ -125,13 +125,18 @@ fn part_of(
     xt: Type,
     delta: i32,
     ty: Type,
-    order: ByteOrder,
+    layout: DataLayout,
 ) -> Option<Value> {
     if !xt.is_int() || !ty.is_int() || delta < 0 || delta as u32 + ty.bytes() > xt.bytes() {
         return None;
     }
+    // A `ptr` of 4 bytes is not the low half of an 8-byte value, nor are the
+    // bytes after it its upper half.
+    if !layout.wide_pointers() && (xt == Type::Ptr || ty == Type::Ptr) {
+        return None;
+    }
     // The bytes of `x` below the part read.
-    let below = match order {
+    let below = match layout.order {
         ByteOrder::Little => delta as u32,
         ByteOrder::Big => xt.bytes() - ty.bytes() - delta as u32,
     };
@@ -163,8 +168,20 @@ pub fn run_big(f: &mut Function) -> bool {
     run_for(f, ByteOrder::Big)
 }
 
-/// [`run`], for a target of the byte order given.
-pub fn run_for(f: &mut Function, order: ByteOrder) -> bool {
+/// [`run`], for a little-endian target of 32-bit pointers (i686): the entry
+/// the pass lists use.
+pub fn run_ilp32(f: &mut Function) -> bool {
+    run_for(f, DataLayout::ILP32)
+}
+
+/// [`run`], for a big-endian target of 32-bit pointers.
+pub fn run_ilp32_big(f: &mut Function) -> bool {
+    run_for(f, DataLayout::new(ByteOrder::Big, 4))
+}
+
+/// [`run`], for a target of the byte order (or the [`DataLayout`]) given.
+pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
+    let layout = layout.into();
     let local = local_slots(f);
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
@@ -221,7 +238,7 @@ pub fn run_for(f: &mut Function, order: ByteOrder) -> bool {
                         .map(|(&(_, xo, xt), &x)| (xo, xt, x))
                         .min_by_key(|&(xo, xt, x)| (xt.bytes(), xo, x));
                     if let Some((xo, xt, x)) = wider
-                        && let Some(part) = part_of(f, b, i - 1, x, xt, o - xo, ty, order)
+                        && let Some(part) = part_of(f, b, i - 1, x, xt, o - xo, ty, layout)
                     {
                         // The new instructions are before the load.
                         let pos = f.block(b).insts.iter().position(|&y| y == v).expect("the load is placed");

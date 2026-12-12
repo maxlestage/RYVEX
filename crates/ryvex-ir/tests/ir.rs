@@ -442,3 +442,39 @@ fn byte_orders_read_and_write() {
         }
     }
 }
+
+/// With the layout of 32-bit pointers, a `ptr` takes 4 bytes of memory and
+/// its arithmetic is modulo 2^32; the program of 64-bit pointers is the same.
+#[test]
+fn the_interpreter_of_32_bit_pointers() {
+    let text = "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst -1
+  store v1, v0
+  v2:ptr = iconst 4294967295
+  store v2, v0
+  v3:i64 = load v0
+  v4:ptr = iconst 1
+  v5:ptr = add v2, v4
+  v6:i64 = bitcast v5
+  v7:i64 = add v3, v6
+  v8:i64 = bitcast v0
+  v9:i64 = iconst 32
+  v10:i64 = lshr v8, v9
+  v11:i64 = add v7, v10
+  ret v11
+}";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    // 64 bits: the address is stored whole, and 2^32 is a value (plus the
+    // upper half of the address of the slot).
+    let wide = interp::run(&m, "main", &[], 1000).unwrap();
+    assert!(wide.code >= 4294967295 + 4294967296, "{}", wide.code);
+    // 32 bits: 4 bytes over the -1, 1 + 0xffffffff wraps, and every
+    // address is below 2^32.
+    let narrow = interp::run_in(DataLayout::ILP32, &m, "main", &[], 1000).unwrap();
+    assert_eq!(narrow.code, -1);
+    let big = interp::run_in(DataLayout::new(ByteOrder::Big, 4), &m, "main", &[], 1000).unwrap();
+    assert_eq!(big.code, -1);
+}

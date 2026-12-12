@@ -2,7 +2,34 @@
 //! values, removal of instructions, edits of phis.
 
 use ryvex_ir::{Block, Function, Inst, Type, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
+
+thread_local! {
+    /// The bits of a `ptr` on the target being optimized for.
+    static POINTER_MASK: Cell<u64> = const { Cell::new(u64::MAX) };
+}
+
+/// The bits a value of type `ty` holds, the others cleared: those of
+/// [`Type::mask`], but for a `ptr` those of the target's pointers, so that
+/// the folders compute addresses as the target does (modulo 2^32 for 32-bit
+/// pointers).
+pub(crate) fn mask(ty: Type) -> u64 {
+    if ty == Type::Ptr { POINTER_MASK.get() } else { ty.mask() }
+}
+
+/// Runs `f` for a target whose pointers have `bits` bits.
+pub(crate) fn with_pointer_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            POINTER_MASK.set(self.0);
+        }
+    }
+    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let _restore = Restore(POINTER_MASK.replace(mask));
+    f()
+}
 
 /// Reads the canonical bits of `bits` as a float of type `ty`, as the
 /// interpreter does.
@@ -21,7 +48,7 @@ pub(crate) fn bits_of_float(ty: Type, x: f64) -> u64 {
 /// that no pass has to reason about their payloads.
 pub(crate) fn const_bits(f: &Function, v: Value) -> Option<u64> {
     match f.inst(v) {
-        Inst::Iconst(x) => Some(*x & f.ty(v)?.mask()),
+        Inst::Iconst(x) => Some(*x & mask(f.ty(v)?)),
         Inst::Fconst(x) if !x.is_nan() => {
             let ty = f.ty(v)?;
             ty.is_float().then(|| bits_of_float(ty, *x))
@@ -45,7 +72,7 @@ pub(crate) fn const_inst(ty: Type, bits: u64) -> Option<Inst> {
         let x = float_of(ty, bits);
         (!x.is_nan()).then_some(Inst::Fconst(x))
     } else {
-        Some(Inst::Iconst(bits & ty.mask()))
+        Some(Inst::Iconst(bits & mask(ty)))
     }
 }
 
@@ -77,7 +104,7 @@ pub(crate) struct ConstPool {
 impl ConstPool {
     /// A constant of type `ty` with the given bits; `None` for a NaN float.
     pub(crate) fn get(&mut self, f: &mut Function, ty: Type, bits: u64) -> Option<Value> {
-        let bits = bits & ty.mask();
+        let bits = bits & mask(ty);
         let key = (self.anchor.map(|a| a.0), ty, bits);
         if let Some(&v) = self.made.get(&key) {
             return Some(v);

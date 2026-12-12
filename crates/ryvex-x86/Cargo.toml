@@ -1,0 +1,20 @@
+[package]
+name = "ryvex-x86"
+description = "The i686 backend of RYVEX: 32-bit x86, the System V i386 conventions, machine code and ELF32 files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
+ryvex-codegen = { path = "../ryvex-codegen" }
+
+[dev-dependencies]
+ryvex-opt = { path = "../ryvex-opt" }
+
+[lints]
+workspace = true

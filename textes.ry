@@ -105,6 +105,7 @@ en = {
     {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
     {t: "s390x" s: "Linux" k: "prevu"}
     {t: "SPARC64" s: "Linux" k: "prevu"}
+    {t: "x86 32-bit (i686)" s: "Linux" k: "prevu"}
     {t: "WebAssembly" s: ".wasm modules" k: "prevu"}
     {t: "ARM 32-bit" s: "Planned" k: "ext"}
     {t: "Other architectures" s: "Plugins" k: "plugin"}
@@ -188,7 +189,7 @@ en = {
     {t: "Optimizer" d: "Passes on the SSA form: constants, dead code, value numbering, loop-invariant code, unrolling and inlining."}
     {t: "Multi-platform" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 and WebAssembly; Linux, macOS and Windows; extensible backends."}
     {t: "Ecosystem" d: "JIT, SDK, plugins, linker, debugger and IDE integration."}
-    {t: "Alternative to LLVM" d: "Done: the rustc backend on five architectures, with panics that unwind; C, LLVM IR, Java, Kotlin and wasm front-ends; benchmarks against LLVM; differential testing. Remaining: 32-bit targets, the speed of the generated code, real Windows and macOS machines."}
+    {t: "Alternative to LLVM" d: "Done: the rustc backend on five architectures, with panics that unwind; C, LLVM IR, Java, Kotlin and wasm front-ends; benchmarks against LLVM; differential testing; i686, the first 32-bit target. Remaining: ARM and RISC-V of 32 bits, the speed of the generated code, real Windows and macOS machines."}
   ]
   suite_titre: "RYVEX 2.0: after phase 6"
   suite_lead: "The foundations are not rebuilt: RYVEX 2.0 starts from what exists. It strengthens the alternative to LLVM (stability, speed of the generated code, compatibility with toolchains) and adds tools that a representation of its own makes possible. Two axes are delivered in a first form, Build Predictor and Cache Intelligence; the others are goals, not features delivered yet. Each card says where it starts from in the repository."
@@ -376,6 +377,7 @@ fr = {
     {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
     {t: "s390x" s: "Linux" k: "prevu"}
     {t: "SPARC64" s: "Linux" k: "prevu"}
+    {t: "x86 32 bits (i686)" s: "Linux" k: "prevu"}
     {t: "WebAssembly" s: "Modules .wasm" k: "prevu"}
     {t: "ARM 32 bits" s: "Prévu" k: "ext"}
     {t: "Autres architectures" s: "Plugins" k: "plugin"}
@@ -459,7 +461,7 @@ fr = {
     {t: "Optimiseur" d: "Passes sur la forme SSA : constantes, code mort, numérotation des valeurs, code invariant des boucles, déroulage et inlining."}
     {t: "Multiplateforme" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 et WebAssembly ; Linux, macOS et Windows ; des backends extensibles."}
     {t: "Écosystème" d: "JIT, SDK, plugins, linker, débogueur et intégration aux IDE."}
-    {t: "Alternative à LLVM" d: "Faits : le backend rustc sur cinq architectures, avec des paniques qui déroulent la pile ; les front-ends C, LLVM IR, Java, Kotlin et wasm ; les benchmarks contre LLVM ; le test différentiel. Restent : les cibles 32 bits, la vitesse du code généré, de vraies machines Windows et macOS."}
+    {t: "Alternative à LLVM" d: "Faits : le backend rustc sur cinq architectures, avec des paniques qui déroulent la pile ; les front-ends C, LLVM IR, Java, Kotlin et wasm ; les benchmarks contre LLVM ; le test différentiel ; i686, la première cible 32 bits. Restent : ARM et RISC-V de 32 bits, la vitesse du code généré, de vraies machines Windows et macOS."}
   ]
   suite_titre: "RYVEX 2.0 : après la phase 6"
   suite_lead: "On ne reconstruit pas les fondations : RYVEX 2.0 part de ce qui existe. Il renforce l'alternative à LLVM (stabilité, vitesse du code généré, compatibilité avec les toolchains) et ajoute des outils que rend possibles une représentation propre à RYVEX. Deux axes sont livrés dans une première forme, Build Predictor et Cache Intelligence ; les autres sont des objectifs, pas des fonctions déjà livrées. Chaque carte dit d'où elle part dans le dépôt."
@@ -647,6 +649,7 @@ es = {
     {t: "MIPS64 LE · BE" s: "Linux" k: "prevu"}
     {t: "s390x" s: "Linux" k: "prevu"}
     {t: "SPARC64" s: "Linux" k: "prevu"}
+    {t: "x86 de 32 bits (i686)" s: "Linux" k: "prevu"}
     {t: "WebAssembly" s: "Módulos .wasm" k: "prevu"}
     {t: "ARM de 32 bits" s: "Previsto" k: "ext"}
     {t: "Otras arquitecturas" s: "Plugins" k: "plugin"}
@@ -730,7 +733,7 @@ es = {
     {t: "Optimizador" d: "Pasadas sobre la forma SSA: constantes, código muerto, numeración de valores, código invariante de bucles, desenrollado e inlining."}
     {t: "Multiplataforma" d: "ARM64, RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 y WebAssembly; Linux, macOS y Windows; backends ampliables."}
     {t: "Ecosistema" d: "JIT, SDK, plugins, enlazador, depurador e integración con los IDE."}
-    {t: "Alternativa a LLVM" d: "Hechos: el backend de rustc en cinco arquitecturas, con pánicos que desenrollan la pila; los front-ends de C, LLVM IR, Java, Kotlin y wasm; los benchmarks contra LLVM; las pruebas diferenciales. Quedan: los objetivos de 32 bits, la velocidad del código generado, máquinas Windows y macOS reales."}
+    {t: "Alternativa a LLVM" d: "Hechos: el backend de rustc en cinco arquitecturas, con pánicos que desenrollan la pila; los front-ends de C, LLVM IR, Java, Kotlin y wasm; los benchmarks contra LLVM; las pruebas diferenciales; i686, el primer objetivo de 32 bits. Quedan: ARM y RISC-V de 32 bits, la velocidad del código generado, máquinas Windows y macOS reales."}
   ]
   suite_titre: "RYVEX 2.0: después de la fase 6"
   suite_lead: "No se reconstruyen los cimientos: RYVEX 2.0 parte de lo que existe. Refuerza la alternativa a LLVM (estabilidad, velocidad del código generado, compatibilidad con las toolchains) y añade herramientas que hace posibles una representación propia. Dos ejes están entregados en una primera forma, Build Predictor y Cache Intelligence; los demás son objetivos, no funciones ya entregadas. Cada tarjeta dice de dónde parte en el repositorio."

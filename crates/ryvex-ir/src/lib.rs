@@ -7,8 +7,9 @@
 //! a [`Value`] is the index of the instruction that defines it.
 //!
 //! Integers have no sign: operations say how they read their operands (`sdiv`,
-//! `udiv`, `slt`, `ult`...). Pointers are 64-bit addresses. Memory is reached
-//! through `load` and `store`, at an address plus a constant offset; `slot`
+//! `udiv`, `slt`, `ult`...). Pointers are 64-bit addresses, or 32-bit ones on
+//! a target that has them, the IR being the same (see [`DataLayout`]). Memory
+//! is reached through `load` and `store`, at an address plus a constant offset; `slot`
 //! reserves memory in the frame of the function. That memory holds nothing a
 //! program may count on until the function writes it: compiled code finds what
 //! earlier calls left there, the interpreter finds zeros.
@@ -121,6 +122,92 @@ impl ByteOrder {
     }
 }
 
+/// What the machine a module is compiled for does with its memory, as far
+/// as the IR can tell: the order of the bytes of a value ([`ByteOrder`]),
+/// and the width of a `ptr`.
+///
+/// The IR text does not change with the layout: a `ptr` is the same type on
+/// every target, an address that verification treats as 64 bits wide (it is
+/// `bitcast` to and from `i64`, `zext`ed from and `trunc`ated to narrower
+/// integers). On a target whose addresses are 32 bits (i686), a `ptr` holds
+/// 32 bits:
+///
+/// - it takes 4 bytes in memory: a `load` or a `store` of a `ptr` reads or
+///   writes 4 bytes ([`DataLayout::size`]);
+/// - its value is taken modulo 2^32: arithmetic on `ptr` wraps at 32 bits,
+///   a `bitcast` to `i64` gives the address with the upper half clear, and a
+///   `bitcast` of an `i64` keeps its lower half;
+/// - an address written in a data object by a relocation of 8 bytes
+///   ([`RelocForm::Abs64`]) fills the first 4 bytes of the field in the
+///   byte order of the target, the 4 others staying zero: a module laid out
+///   for 64-bit pointers runs unchanged, a `load` of the `ptr` reading its
+///   address.
+///
+/// A module compiled for such a target is meant to keep its addresses below
+/// 2^32: the optimizer folds `ptr` arithmetic on constants as on 64 bits,
+/// which gives the same address modulo 2^32, and only differs where a
+/// program reads bits of an address above 32 (a `ptr` computed past 2^32
+/// then shifted right, divided or `bitcast` to `i64`).
+///
+/// What reads memory through more than one type (the interpreter, the
+/// optimizer) is given the layout of the target; a [`ByteOrder`] converts
+/// into the layout of 64-bit pointers in that order, so that code written
+/// for the byte order alone keeps working.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DataLayout {
+    pub order: ByteOrder,
+    /// The bytes of a `ptr` in memory: 8, or 4 on a 32-bit target.
+    pub pointer_bytes: u32,
+}
+
+impl DataLayout {
+    /// Little-endian, 64-bit pointers: x86-64, AArch64, RISC-V 64...
+    pub const LP64: DataLayout = DataLayout { order: ByteOrder::Little, pointer_bytes: 8 };
+    /// Big-endian, 64-bit pointers: s390x, SPARC64, MIPS64, PowerPC64.
+    pub const LP64_BIG: DataLayout = DataLayout { order: ByteOrder::Big, pointer_bytes: 8 };
+    /// Little-endian, 32-bit pointers: i686.
+    pub const ILP32: DataLayout = DataLayout { order: ByteOrder::Little, pointer_bytes: 4 };
+
+    pub const fn new(order: ByteOrder, pointer_bytes: u32) -> DataLayout {
+        DataLayout { order, pointer_bytes }
+    }
+
+    /// The bits of a `ptr`: 64 or 32.
+    pub fn pointer_bits(self) -> u32 {
+        self.pointer_bytes * 8
+    }
+
+    /// The bytes a value of the type takes in memory.
+    pub fn size(self, t: Type) -> u32 {
+        if t == Type::Ptr { self.pointer_bytes } else { t.bytes() }
+    }
+
+    /// The bits a value of the type holds, the others cleared: those of
+    /// [`Type::mask`], but for a `ptr` on a 32-bit target.
+    pub fn mask(self, t: Type) -> u64 {
+        if t == Type::Ptr && self.pointer_bytes < 8 { (1u64 << self.pointer_bits()) - 1 } else { t.mask() }
+    }
+
+    /// Whether a `ptr` is as wide in memory as an `i64`, as the IR alone
+    /// takes it to be.
+    pub fn wide_pointers(self) -> bool {
+        self.pointer_bytes == 8
+    }
+}
+
+impl Default for DataLayout {
+    fn default() -> DataLayout {
+        DataLayout::LP64
+    }
+}
+
+impl From<ByteOrder> for DataLayout {
+    /// The layout of 64-bit pointers in this byte order.
+    fn from(order: ByteOrder) -> DataLayout {
+        DataLayout { order, pointer_bytes: 8 }
+    }
+}
+
 /// The type of a value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Type {
@@ -130,13 +217,16 @@ pub enum Type {
     I64,
     F32,
     F64,
-    /// An address, 64 bits wide.
+    /// An address: 64 bits wide, or 32 on a target of 32-bit addresses
+    /// (see [`DataLayout`]).
     Ptr,
 }
 
 impl Type {
     pub const ALL: [Type; 7] = [Type::I8, Type::I16, Type::I32, Type::I64, Type::F32, Type::F64, Type::Ptr];
 
+    /// The bytes of a value in memory, a `ptr` taking 8: on a target of
+    /// 32-bit addresses, [`DataLayout::size`] gives 4 for it.
     pub fn bytes(self) -> u32 {
         match self {
             Type::I8 => 1,

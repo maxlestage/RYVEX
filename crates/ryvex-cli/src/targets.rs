@@ -27,6 +27,8 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
         (Arch::Ppc64, true) => ryvex_codegen::elf::write_object(&ryvex_ppc64::Ppc64be.compile(m)?),
         (Arch::Sparc64, false) => ryvex_sparc64::compile_executable(m),
         (Arch::Sparc64, true) => ryvex_codegen::elf::write_object(&ryvex_sparc64::Sparc64.compile(m)?),
+        (Arch::I686, false) => ryvex_x86::compile_executable(m),
+        (Arch::I686, true) => ryvex_codegen::elf::write_object(&ryvex_x86::I686.compile(m)?),
         (Arch::Wasm32, _) => ryvex_wasm::compile_module(m),
     }
 }

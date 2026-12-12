@@ -1,6 +1,28 @@
 //! What every RYVEX backend shares: the object model (machine code,
 //! relocations, data), the register allocator, the preparation of the IR for
 //! instruction selection, and the writers of ELF objects and executables.
+//!
+//! # The width of a pointer
+//!
+//! Every architecture but one has 64-bit addresses. i686 has 32-bit ones:
+//! [`Arch::pointer_bits`] says which, and [`Arch::data_layout`] gives what
+//! the interpreter and the optimizer are told of the memory of the target
+//! (its byte order, and that a `ptr` takes 4 bytes there; see
+//! [`ryvex_ir::DataLayout`]). The IR is the same for every target: a module
+//! laid out for 64-bit pointers (8-byte fields, [`ryvex_ir::RelocForm::Abs64`]
+//! in its data) runs on i686, where each 8-byte field holds the 4 bytes of an
+//! address and 4 zeros. Its object files and executables are of class 32
+//! (`ELFCLASS32`, `EM_386`, `R_386_*` relocations in `.rel` sections, the
+//! addends in the bytes they patch), written and linked by [`elf`] as those
+//! of the 64-bit targets are.
+//!
+//! WebAssembly is apart: its addresses are 32 bits, but its backend keeps the
+//! 8 bytes of the IR for a `ptr` in memory (it widens and narrows them at
+//! loads and stores), so that its layout is that of the 64-bit targets.
+//!
+//! An `i64` does not fit a register of i686: its backend keeps one in a pair
+//! of 32-bit registers, and calls functions it adds to the object for what
+//! the instruction set cannot do on such pairs (division).
 
 pub mod coff;
 pub mod darwin;
@@ -16,7 +38,7 @@ pub mod runtime;
 pub mod unwind;
 pub mod windows;
 
-use ryvex_ir::{ByteOrder, Data, Linkage};
+use ryvex_ir::{ByteOrder, Data, DataLayout, Linkage};
 
 /// The instruction sets RYVEX generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -38,10 +60,13 @@ pub enum Arch {
     Ppc64,
     /// SPARC V9, big-endian, with the conventions of its 64-bit ABI.
     Sparc64,
+    /// 32-bit x86 (the P6 generation, with SSE2): the System V i386
+    /// conventions, 32-bit addresses.
+    I686,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 11] = [
+    pub const ALL: [Arch; 12] = [
         Arch::X86_64,
         Arch::Aarch64,
         Arch::Riscv64,
@@ -53,6 +78,7 @@ impl Arch {
         Arch::Mips64,
         Arch::Ppc64,
         Arch::Sparc64,
+        Arch::I686,
     ];
 
     pub fn name(self) -> &'static str {
@@ -68,6 +94,7 @@ impl Arch {
             Arch::Mips64 => "mips64",
             Arch::Ppc64 => "ppc64",
             Arch::Sparc64 => "sparc64",
+            Arch::I686 => "i686",
         }
     }
 
@@ -84,6 +111,7 @@ impl Arch {
             "mips64" | "mips64eb" => Some(Arch::Mips64),
             "ppc64" | "powerpc64" => Some(Arch::Ppc64),
             "sparc64" | "sparcv9" => Some(Arch::Sparc64),
+            "i686" | "i586" | "i486" | "i386" | "x86" => Some(Arch::I686),
             _ => None,
         }
     }
@@ -105,6 +133,23 @@ impl Arch {
             Arch::S390x | Arch::Mips64 | Arch::Ppc64 | Arch::Sparc64 => ByteOrder::Big,
             _ => ByteOrder::Little,
         }
+    }
+
+    /// The bits of an address of the architecture, which a `ptr` holds and
+    /// takes in memory: 32 on i686, 64 elsewhere. WebAssembly counts as 64:
+    /// its addresses are 32 bits, but a `ptr` keeps its 8 bytes in memory
+    /// there.
+    pub fn pointer_bits(self) -> u32 {
+        match self {
+            Arch::I686 => 32,
+            _ => 64,
+        }
+    }
+
+    /// What the interpreter and the optimizer are told of the memory of the
+    /// architecture: its byte order, and the width of a `ptr`.
+    pub fn data_layout(self) -> DataLayout {
+        DataLayout::new(self.byte_order(), self.pointer_bits() / 8)
     }
 }
 
@@ -198,6 +243,9 @@ impl Target {
 pub enum RelocKind {
     /// 8 bytes: the absolute address.
     Abs64,
+    /// 4 bytes: the absolute address, which must fit (i686, whose
+    /// addresses are 32 bits: an `R_386_32`).
+    Abs32,
     /// 4 bytes: the address minus the address of the field (x86-64
     /// `lea [rip + ...]`; the addend usually is -4).
     PcRel32,
@@ -299,7 +347,7 @@ pub enum RelocKind {
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 37] = [
+    pub const ALL: [RelocKind; 38] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -337,6 +385,7 @@ impl RelocKind {
         RelocKind::SparcH44,
         RelocKind::SparcM44,
         RelocKind::SparcL44,
+        RelocKind::Abs32,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -380,6 +429,7 @@ impl RelocKind {
             RelocKind::SparcH44 => 34,
             RelocKind::SparcM44 => 35,
             RelocKind::SparcL44 => 36,
+            RelocKind::Abs32 => 37,
         }
     }
 }
@@ -515,6 +565,8 @@ mod tests {
         assert_eq!(t("s390x-unknown-linux-gnu").as_deref(), Some("s390x-linux"));
         assert_eq!(t("s390x-ibm-linux-gnu").as_deref(), Some("s390x-linux"));
         assert_eq!(t("wasm32").as_deref(), Some("wasm32"));
+        assert_eq!(t("i686-unknown-linux-gnu").as_deref(), Some("i686-linux"));
+        assert_eq!(t("i386").as_deref(), Some("i686-linux"));
         assert_eq!(t("sparc-linux"), None);
     }
 }

@@ -5,6 +5,13 @@
 //! ([`Arch::byte_order`]): the headers, the symbols, the relocation records,
 //! the addresses written into data, and the instructions a relocation
 //! patches.
+//!
+//! The files of i686 are of class 32 ([`Arch::pointer_bits`]): headers,
+//! symbols and records of 32-bit fields, and relocations without addends
+//! (`.rel` sections of `Elf32_Rel`, as the i386 ABI has them): the addend
+//! of each is written in the bytes it patches. An address the IR writes in 8
+//! bytes of data ([`ryvex_ir::RelocForm::Abs64`]) is an `R_386_32` on the
+//! first 4, the 4 others left zero.
 
 use crate::{Arch, CodeReloc, Error, Object, RelocKind, Result};
 use ryvex_ir::{ByteOrder, Data, Linkage};
@@ -14,6 +21,7 @@ const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
+const SHT_REL: u32 = 9;
 const SHT_NOBITS: u32 = 8;
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
@@ -44,6 +52,8 @@ fn machine(arch: Arch) -> Result<(u16, u32)> {
         Arch::S390x => Ok((22, 0)),
         // EM_SPARCV9.
         Arch::Sparc64 => Ok((43, 0)),
+        // EM_386.
+        Arch::I686 => Ok((3, 0)),
         Arch::Wasm32 => Err(Error("WebAssembly has no ELF files".into())),
     }
 }
@@ -113,9 +123,20 @@ impl Section {
 #[derive(Clone, Copy)]
 struct Enc(ByteOrder);
 
+/// Whether the files of an architecture are of class 64 (or 32).
+fn wide(arch: Arch) -> bool {
+    arch.pointer_bits() == 64
+}
+
 impl Enc {
     fn of(arch: Arch) -> Enc {
         Enc(arch.byte_order())
+    }
+
+    /// An address, a size or an offset: 8 bytes in a file of class 64, 4 in
+    /// one of class 32.
+    fn word(self, wide: bool, x: u64) -> Vec<u8> {
+        if wide { self.u64(x).to_vec() } else { self.u32(x as u32).to_vec() }
     }
 
     fn u16(self, x: u16) -> [u8; 2] {
@@ -148,17 +169,43 @@ struct Sym {
     size: u64,
 }
 
-fn sym_bytes(e: Enc, syms: &[Sym]) -> Vec<u8> {
-    let mut out = vec![0u8; 24]; // the null symbol
+/// The bytes of a symbol table (`Elf64_Sym` or `Elf32_Sym`).
+fn sym_bytes(e: Enc, wide: bool, syms: &[Sym]) -> Vec<u8> {
+    let mut out = vec![0u8; sym_size(wide) as usize]; // the null symbol
     for s in syms {
         out.extend_from_slice(&e.u32(s.name));
-        out.push(s.info);
-        out.push(0);
-        out.extend_from_slice(&e.u16(s.shndx));
-        out.extend_from_slice(&e.u64(s.value));
-        out.extend_from_slice(&e.u64(s.size));
+        if wide {
+            out.push(s.info);
+            out.push(0);
+            out.extend_from_slice(&e.u16(s.shndx));
+            out.extend_from_slice(&e.u64(s.value));
+            out.extend_from_slice(&e.u64(s.size));
+        } else {
+            out.extend_from_slice(&e.u32(s.value as u32));
+            out.extend_from_slice(&e.u32(s.size as u32));
+            out.push(s.info);
+            out.push(0);
+            out.extend_from_slice(&e.u16(s.shndx));
+        }
     }
     out
+}
+
+/// The bytes of a symbol.
+fn sym_size(wide: bool) -> u64 {
+    if wide { 24 } else { 16 }
+}
+
+/// A section of relocations: `.rela*` of `Elf64_Rela` for class 64, `.rel*`
+/// of `Elf32_Rel` for class 32, linked to the symbol table (section 4).
+fn reloc_section(wide: bool, target: &str, info: u32, bytes: Vec<u8>) -> Section {
+    let (name, kind, entsize, align) =
+        if wide { (format!(".rela{target}"), SHT_RELA, 24, 8) } else { (format!(".rel{target}"), SHT_REL, 8, 4) };
+    let mut s = Section::new(&name, kind, SHF_INFO_LINK, bytes, align);
+    s.link = 4;
+    s.info = info;
+    s.entsize = entsize;
+    s
 }
 
 /// Writes the header, the program headers, the sections and their table.
@@ -172,10 +219,14 @@ fn write_elf(
 ) -> Result<Vec<u8>> {
     let (mach, flags) = machine(arch)?;
     let enc = Enc::of(arch);
+    let w = wide(arch);
+    // The sizes of the header, of a program header, of a section header.
+    let (ehsize, phentsize, shentsize) = if w { (64, 56, 64) } else { (52, 32, 40) };
+    let word = |x: u64| enc.word(w, x);
     let mut shstr = Strtab::new();
     let names: Vec<u32> = sections.iter().map(|s| shstr.add(&s.name)).collect();
     let shstr_name = shstr.add(".shstrtab");
-    let mut out = vec![0u8; 64 + 56 * phdrs.len()];
+    let mut out = vec![0u8; ehsize + phentsize * phdrs.len()];
     let mut offsets = vec![];
     for s in sections {
         let align = s.align.max(1) as usize;
@@ -194,63 +245,63 @@ fn write_elf(
     out.resize(out.len().next_multiple_of(8), 0);
     let shoff = out.len() as u64;
     let shnum = sections.len() + 2;
-    out.extend_from_slice(&[0u8; 64]); // the null section
-    for (i, s) in sections.iter().enumerate() {
+    out.extend_from_slice(&vec![0u8; shentsize]); // the null section
+    let mut header = |name: u32, kind: u32, flags: u64, addr: u64, offset: u64, size: u64, s: Option<&Section>| {
         let mut h = vec![];
-        h.extend_from_slice(&enc.u32(names[i]));
-        h.extend_from_slice(&enc.u32(s.kind));
-        h.extend_from_slice(&enc.u64(s.flags));
-        h.extend_from_slice(&enc.u64(s.addr));
-        h.extend_from_slice(&enc.u64(offsets[i]));
-        h.extend_from_slice(&enc.u64(s.data.len() as u64 + s.nobits));
-        h.extend_from_slice(&enc.u32(s.link));
-        h.extend_from_slice(&enc.u32(s.info));
-        h.extend_from_slice(&enc.u64(s.align));
-        h.extend_from_slice(&enc.u64(s.entsize));
+        h.extend_from_slice(&enc.u32(name));
+        h.extend_from_slice(&enc.u32(kind));
+        h.extend_from_slice(&word(flags));
+        h.extend_from_slice(&word(addr));
+        h.extend_from_slice(&word(offset));
+        h.extend_from_slice(&word(size));
+        h.extend_from_slice(&enc.u32(s.map_or(0, |s| s.link)));
+        h.extend_from_slice(&enc.u32(s.map_or(0, |s| s.info)));
+        h.extend_from_slice(&word(s.map_or(1, |s| s.align)));
+        h.extend_from_slice(&word(s.map_or(0, |s| s.entsize)));
+        debug_assert_eq!(h.len(), shentsize);
         out.extend_from_slice(&h);
+    };
+    for (i, s) in sections.iter().enumerate() {
+        header(names[i], s.kind, s.flags, s.addr, offsets[i], s.data.len() as u64 + s.nobits, Some(s));
     }
-    let mut h = vec![];
-    h.extend_from_slice(&enc.u32(shstr_name));
-    h.extend_from_slice(&enc.u32(SHT_STRTAB));
-    h.extend_from_slice(&enc.u64(0u64));
-    h.extend_from_slice(&enc.u64(0u64));
-    h.extend_from_slice(&enc.u64(shstr_off));
-    h.extend_from_slice(&enc.u64(shstr.bytes.len() as u64));
-    h.extend_from_slice(&[0u8; 8]);
-    h.extend_from_slice(&enc.u64(1u64));
-    h.extend_from_slice(&enc.u64(0u64));
-    out.extend_from_slice(&h);
+    header(shstr_name, SHT_STRTAB, 0, 0, shstr_off, shstr.bytes.len() as u64, None);
 
     // The ELF header.
     let data = if enc.0 == ByteOrder::Big { 2 } else { 1 };
-    let mut e = vec![0x7f, b'E', b'L', b'F', 2, data, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let class = if w { 2 } else { 1 };
+    let mut e = vec![0x7f, b'E', b'L', b'F', class, data, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     e.extend_from_slice(&enc.u16(kind));
     e.extend_from_slice(&enc.u16(mach));
     e.extend_from_slice(&enc.u32(1u32));
-    e.extend_from_slice(&enc.u64(entry));
-    e.extend_from_slice(&enc.u64(if phdrs.is_empty() { 0u64 } else { 64 }));
-    e.extend_from_slice(&enc.u64(shoff));
+    e.extend_from_slice(&word(entry));
+    e.extend_from_slice(&word(if phdrs.is_empty() { 0 } else { ehsize as u64 }));
+    e.extend_from_slice(&word(shoff));
     e.extend_from_slice(&enc.u32(flags));
-    e.extend_from_slice(&enc.u16(64u16));
-    e.extend_from_slice(&enc.u16(if phdrs.is_empty() { 0u16 } else { 56 }));
+    e.extend_from_slice(&enc.u16(ehsize as u16));
+    e.extend_from_slice(&enc.u16(if phdrs.is_empty() { 0 } else { phentsize as u16 }));
     e.extend_from_slice(&enc.u16(phdrs.len() as u16));
-    e.extend_from_slice(&enc.u16(64u16));
+    e.extend_from_slice(&enc.u16(shentsize as u16));
     e.extend_from_slice(&enc.u16(shnum as u16));
     e.extend_from_slice(&enc.u16((shnum - 1) as u16));
-    out[..64].copy_from_slice(&e);
+    out[..ehsize].copy_from_slice(&e);
     for (i, (p, &fl)) in phdrs.iter().zip(phdr_flags).enumerate() {
-        let at = 64 + 56 * i;
+        let at = ehsize + phentsize * i;
         let [kind, off, vaddr, filesz, memsz, align, _] = *p;
         let mut h = vec![];
         h.extend_from_slice(&enc.u32(kind as u32));
-        h.extend_from_slice(&enc.u32(fl));
-        h.extend_from_slice(&enc.u64(off));
-        h.extend_from_slice(&enc.u64(vaddr));
-        h.extend_from_slice(&enc.u64(vaddr));
-        h.extend_from_slice(&enc.u64(filesz));
-        h.extend_from_slice(&enc.u64(memsz));
-        h.extend_from_slice(&enc.u64(align));
-        out[at..at + 56].copy_from_slice(&h);
+        // The flags come second in a header of class 64, seventh in one of
+        // class 32.
+        if w {
+            h.extend_from_slice(&enc.u32(fl));
+        }
+        for x in [off, vaddr, vaddr, filesz, memsz] {
+            h.extend_from_slice(&word(x));
+        }
+        if !w {
+            h.extend_from_slice(&enc.u32(fl));
+        }
+        h.extend_from_slice(&word(align));
+        out[at..at + phentsize].copy_from_slice(&h);
     }
     Ok(out)
 }
@@ -328,6 +379,11 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Sparc64, RelocKind::SparcH44) => 50,
         (Arch::Sparc64, RelocKind::SparcM44) => 51,
         (Arch::Sparc64, RelocKind::SparcL44) => 52,
+        // R_386_32 (an address of 8 bytes in data is one of 4, the upper
+        // half left zero), R_386_PC32 (calls included: the code is not
+        // position-independent).
+        (Arch::I686, RelocKind::Abs32 | RelocKind::Abs64) => 1,
+        (Arch::I686, RelocKind::PcRel32 | RelocKind::Call32) => 2,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -384,7 +440,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut func_at = vec![];
     for f in &obj.functions {
         let align = f.align.max(1) as usize;
-        let pad = if arch == Arch::X86_64 { 0xcc } else { 0 };
+        let pad = if matches!(arch, Arch::X86_64 | Arch::I686) { 0xcc } else { 0 };
         text.resize(text.len().next_multiple_of(align), pad);
         func_at.push(text.len() as u64);
         text.extend_from_slice(&f.code);
@@ -546,6 +602,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(0)];
         index.insert(String::from_utf8_lossy(name).into_owned(), i + 1);
     }
+    let w = wide(arch);
     // `exact`: the address of the function itself, never of a stub of the
     // linker: what the unwinding tables hold.
     let rela_as = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64, exact: bool| {
@@ -554,6 +611,12 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         if arch == Arch::Sparc64 && kind == RelocKind::Abs64 && !offset.is_multiple_of(8) {
             // R_SPARC_UA64: the address is not on a multiple of 8 bytes.
             ty = 54;
+        }
+        if !w {
+            // Elf32_Rel: the addend is in the bytes patched.
+            relocs.extend_from_slice(&enc.u32(offset as u32));
+            relocs.extend_from_slice(&enc.u32(((sym as u32) << 8) | ty));
+            return Ok::<(), Error>(());
         }
         relocs.extend_from_slice(&enc.u64(offset));
         if arch == Arch::Mips64el {
@@ -592,11 +655,16 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             // No R_RISCV_RELAX: the branches inside a function are resolved
             // without relocations, so the linker must not move code.
             rela(&mut rela_text, at, r.kind, &r.symbol, addend)?;
+            if !w {
+                implicit_addend(&mut text, at as usize, r.kind, addend);
+            }
         }
     }
     let mut rela_ro = vec![];
     let mut rela_data = vec![];
     let mut rela_tdata = vec![];
+    // The addends of a file of class 32, written in the data after.
+    let mut patches = vec![];
     for (i, d) in obj.data.iter().enumerate() {
         for r in &d.relocs {
             let sec = match data_shndx[i] {
@@ -606,8 +674,21 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
                 _ => &mut rela_ro,
             };
             let exact = crate::unwind::is_table(d);
-            rela_as(sec, data_at[i] + r.offset as u64, data_reloc_kind(r.form), &r.symbol, r.addend, exact)?;
+            let at = data_at[i] + r.offset as u64;
+            rela_as(sec, at, data_reloc_kind(r.form), &r.symbol, r.addend, exact)?;
+            if !w {
+                patches.push((data_shndx[i], at as usize, data_reloc_kind(r.form), r.addend));
+            }
         }
+    }
+    for (shndx, at, kind, addend) in patches {
+        let bytes = match shndx {
+            n if n >= first_named => &mut named[(n - first_named) as usize].bytes,
+            TDATA if has_tls => &mut tdata,
+            3 => &mut data,
+            _ => &mut rodata,
+        };
+        implicit_addend(bytes, at, kind, addend);
     }
     let code_align = obj.functions.iter().map(|f| f.align).max().unwrap_or(1).max(1) as u64;
     // The unwinding tables have sections of their own.
@@ -618,20 +699,14 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         Section::new(".rodata", SHT_PROGBITS, SHF_ALLOC, rodata, data_align),
         Section::new(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, data, data_align),
     ];
-    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(enc, &all), 8);
+    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(enc, w, &all), if w { 8 } else { 4 });
     symtab.link = 5;
     symtab.info = first_global;
-    symtab.entsize = 24;
+    symtab.entsize = sym_size(w);
     sections.push(symtab);
     sections.push(Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes.clone(), 1));
-    for (name, target, bytes) in
-        [(".rela.text", 1, rela_text), (".rela.rodata", 2, rela_ro), (".rela.data", 3, rela_data)]
-    {
-        let mut s = Section::new(name, SHT_RELA, SHF_INFO_LINK, bytes, 8);
-        s.link = 4;
-        s.info = target;
-        s.entsize = 24;
-        sections.push(s);
+    for (name, target, bytes) in [(".text", 1, rela_text), (".rodata", 2, rela_ro), (".data", 3, rela_data)] {
+        sections.push(reloc_section(w, name, target, bytes));
     }
     // No executable stack.
     sections.push(Section::new(".note.GNU-stack", SHT_PROGBITS, 0, vec![], 1));
@@ -639,11 +714,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     if has_tls {
         let align = obj.data.iter().filter(|d| is_tls(&d.name)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
         sections.push(Section::new(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata, align));
-        let mut s = Section::new(".rela.tdata", SHT_RELA, SHF_INFO_LINK, rela_tdata, 8);
-        s.link = 4;
-        s.info = TDATA as u32;
-        s.entsize = 24;
-        sections.push(s);
+        sections.push(reloc_section(w, ".tdata", TDATA as u32, rela_tdata));
     }
     if has_bss {
         let align = obj.data.iter().filter(|d| in_bss(d)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
@@ -656,20 +727,26 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         .iter_mut()
         .enumerate()
         .filter(|(_, s)| !s.rela.is_empty())
-        .map(|(k, s)| (format!(".rela{}", s.name), first_named as u32 + k as u32, std::mem::take(&mut s.rela)))
+        .map(|(k, s)| (s.name.clone(), first_named as u32 + k as u32, std::mem::take(&mut s.rela)))
         .collect();
     for s in named {
         let flags = SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 };
         sections.push(Section::new(&s.name, SHT_PROGBITS, flags, s.bytes, s.align));
     }
     for (name, target, bytes) in relas {
-        let mut s = Section::new(&name, SHT_RELA, SHF_INFO_LINK, bytes, 8);
-        s.link = 4;
-        s.info = target;
-        s.entsize = 24;
-        sections.push(s);
+        sections.push(reloc_section(w, &name, target, bytes));
     }
     write_elf(1, arch, 0, &[], &[], &sections)
+}
+
+/// Writes the addend of a relocation of a file of class 32 in the bytes it
+/// patches (little-endian: i686). An address of 8 bytes in data is one of 4
+/// followed by 4 zeros.
+fn implicit_addend(bytes: &mut [u8], at: usize, kind: RelocKind, addend: i64) {
+    bytes[at..at + 4].copy_from_slice(&(addend as u32).to_le_bytes());
+    if kind == RelocKind::Abs64 {
+        bytes[at + 4..at + 8].fill(0);
+    }
 }
 
 /// Writes a value computed for a relocation into little-endian code or
@@ -690,6 +767,10 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
     let range = |ok: bool| if ok { Ok(()) } else { Err(Error(format!("relocation {kind:?} out of range"))) };
     match kind {
         RelocKind::Abs64 => buf[at..at + 8].copy_from_slice(&enc.u64(target)),
+        RelocKind::Abs32 => {
+            range(u32::try_from(target).is_ok())?;
+            buf[at..at + 4].copy_from_slice(&enc.u32(target as u32))
+        }
         RelocKind::PcRel32 | RelocKind::Call32 => {
             range(i32::try_from(rel).is_ok())?;
             buf[at..at + 4].copy_from_slice(&enc.u32(rel as u32))
@@ -851,14 +932,15 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let order = arch.byte_order();
     // Layout: headers and code in the first segment, read-only data in the
     // second, writable data in the third.
-    let headers = 64 + 56 * 4;
+    let w = wide(arch);
+    let headers = if w { 64 + 56 * 4 } else { 52 + 32 * 4 };
     let mut text = vec![];
     let mut addr: HashMap<String, u64> = HashMap::new();
     let mut code_spans = vec![];
     for (oi, o) in objs.iter().enumerate() {
         for (fi, f) in o.functions.iter().enumerate() {
             let align = f.align.max(1) as usize;
-            let pad = if arch == Arch::X86_64 { 0xcc } else { 0 };
+            let pad = if matches!(arch, Arch::X86_64 | Arch::I686) { 0xcc } else { 0 };
             text.resize((headers + text.len()).next_multiple_of(align) - headers, pad);
             let a = BASE + headers as u64 + text.len() as u64;
             if (f.linkage == Linkage::Export || oi == 0)
@@ -967,7 +1049,13 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
             let target = resolve(oi, &r.symbol)?.wrapping_add(r.addend as u64);
             let (buf, base) = if writable { (&mut rw, rw_base) } else { (&mut ro, ro_base) };
             let at = at + r.offset as usize;
-            apply_in(order, data_reloc_kind(r.form), buf, at, base + at as u64, target)
+            let mut kind = data_reloc_kind(r.form);
+            if !w && kind == RelocKind::Abs64 {
+                // 4 bytes of address, 4 of zeros.
+                buf[at + 4..at + 8].fill(0);
+                kind = RelocKind::Abs32;
+            }
+            apply_in(order, kind, buf, at, base + at as u64, target)
                 .map_err(|e| Error(format!("@{}: {}", d.name, e.0)))?;
         }
     }
@@ -1006,10 +1094,10 @@ pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let mut rw_sec = Section::new(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, rw, 8);
     rw_sec.addr = rw_base;
     rw_sec.offset = Some(rw_off);
-    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(Enc::of(arch), &syms), 8);
+    let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(Enc::of(arch), w, &syms), 8);
     symtab.link = 5;
     symtab.info = 1;
-    symtab.entsize = 24;
+    symtab.entsize = sym_size(w);
     let mut sections = vec![text_sec, ro_sec, rw_sec, symtab, Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes, 1)];
     // The zeros after the bytes of the file, when there are some; a symbol
     // of `.data` may run into them.

@@ -5,7 +5,7 @@
 
 [workspace]
 resolver = "3"
-members = ["crates/ryvex-cache", "crates/ryvex-cli", "crates/ryvex-ir", "crates/ryvex-codegen", "crates/ryvex-x64", "crates/ryvex-jit", "crates/ryvex-opt", "crates/ryvex-a64", "crates/ryvex-rv64", "crates/ryvex-la64", "crates/ryvex-ppc64", "crates/ryvex-mips64", "crates/ryvex-s390x", "crates/ryvex-sparc64", "crates/ryvex-wasm", "crates/ryvex-sdk", "crates/ryvex-plugin-example", "crates/ryvex-debug", "crates/ryvex-capi", "crates/ryvex-llvm", "crates/ryvex-wasm-import", "crates/ryvex-c", "crates/ryvex-jvm", "crates/ryvex-fuzz"]
+members = ["crates/ryvex-cache", "crates/ryvex-cli", "crates/ryvex-ir", "crates/ryvex-codegen", "crates/ryvex-x64", "crates/ryvex-x86", "crates/ryvex-jit", "crates/ryvex-opt", "crates/ryvex-a64", "crates/ryvex-rv64", "crates/ryvex-la64", "crates/ryvex-ppc64", "crates/ryvex-mips64", "crates/ryvex-s390x", "crates/ryvex-sparc64", "crates/ryvex-wasm", "crates/ryvex-sdk", "crates/ryvex-plugin-example", "crates/ryvex-debug", "crates/ryvex-capi", "crates/ryvex-llvm", "crates/ryvex-wasm-import", "crates/ryvex-c", "crates/ryvex-jvm", "crates/ryvex-fuzz"]
 
 [workspace.package]
 version = "0.6.0"
@@ -33,6 +33,8 @@ opt-level = 2
 [profile.dev.package.ryvex-codegen]
 opt-level = 2
 [profile.dev.package.ryvex-x64]
+opt-level = 2
+[profile.dev.package.ryvex-x86]
 opt-level = 2
 [profile.dev.package.ryvex-a64]
 opt-level = 2

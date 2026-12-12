@@ -171,17 +171,25 @@ impl Compiler {
         self.arch
     }
 
-    /// Verifies the module, optimizes it for the byte order of the target,
-    /// then runs the passes added, each one checked by the verifier.
+    /// Verifies the module, optimizes it for the data layout of the target
+    /// (its byte order, the width of its pointers), then runs the passes
+    /// added, each one checked by the verifier.
     pub fn optimize(&self, module: &mut Module) -> Result<()> {
         ryvex_ir::verify::module(module)?;
-        let order = self.arch.byte_order();
-        ryvex_opt::optimize_for(module, self.level, order);
-        // The `gvn` of the registry is the little-endian one.
-        let gvn_big = FnPass::new("gvn", ryvex_opt::gvn::run_big);
+        let layout = self.arch.data_layout();
+        ryvex_opt::optimize_for(module, self.level, layout);
+        // The `gvn` of the registry is the one of 64-bit little-endian
+        // targets.
+        let gvn = ryvex_opt::function_passes_for(layout)
+            .into_iter()
+            .find(|p| p.0 == "gvn")
+            .map(|(name, run)| FnPass::new(name, run));
         for (pass, origin) in &self.passes {
-            let big = order == ByteOrder::Big && *origin == Origin::Builtin && pass.name() == "gvn";
-            let pass: &dyn Pass = if big { &gvn_big } else { pass.as_ref() };
+            let other = layout != ryvex_ir::DataLayout::LP64 && *origin == Origin::Builtin && pass.name() == "gvn";
+            let pass: &dyn Pass = match &gvn {
+                Some(gvn) if other => gvn,
+                _ => pass.as_ref(),
+            };
             for f in &mut module.functions {
                 run_checked(pass, origin, f)?;
             }
@@ -208,6 +216,7 @@ impl Compiler {
             (Arch::Mips64, Output::Executable) => ryvex_mips64::compile_executable_in(ByteOrder::Big, &m)?,
             (Arch::Ppc64, Output::Executable) => ryvex_ppc64::compile_executable_in(ByteOrder::Big, &m)?,
             (Arch::Sparc64, Output::Executable) => ryvex_sparc64::compile_executable(&m)?,
+            (Arch::I686, Output::Executable) => ryvex_x86::compile_executable(&m)?,
             (Arch::Wasm32, _) => ryvex_wasm::compile_module(&m)?,
             (arch, Output::Object) => {
                 let backend = crate::backend::for_arch(arch).expect("every native architecture has a backend");
