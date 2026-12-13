@@ -389,6 +389,9 @@ pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8
     let arch = if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le };
     let mut obj = object(arch, Abi::Elfv2, &module)?;
     obj.functions.insert(0, start_in(order, returns));
+    if order == ByteOrder::Little {
+        helpers::add_needed(order, &module, &mut obj)?;
+    }
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
 

@@ -12,6 +12,14 @@
 //! results are 64-bit integers; an operation on 1, 2 or 4 bytes reads the low
 //! bytes of its operands and clears the bits above its result.
 //!
+//! [`helper`] gives these, and the other functions of
+//! [`ryvex_codegen::threads`] a module that starts threads calls: the
+//! thread pointer is `r13`, the system calls those of PowerPC64 Linux,
+//! whose errors come back with the summary overflow bit of `cr0` and are
+//! made negative here. [`crate::compile_executable`] adds those the module
+//! calls, for `ppc64le` only (the threads of big-endian PowerPC64 are not
+//! tested and are refused).
+//!
 //! As the rest of the backend, each function exists for both byte orders:
 //! the one without a parameter is for `ppc64le`.
 
@@ -223,6 +231,124 @@ pub fn tls_address_in(order: ByteOrder, name: &str, symbol: &str) -> CompiledFun
     function(order, name.into(), &words, vec![reloc(0, RelocKind::PpcTprel16Ha), reloc(4, RelocKind::PpcTprel16Lo)])
 }
 
+const SC: u32 = 0x4400_0002;
+const TRAP: u32 = 0x7fe0_0008;
+const MTCTR_R12: u32 = 0x7d89_03a6;
+const BCTRL: u32 = 0x4e80_0421;
+/// `neg r3, r3`.
+const NEG_R3: u32 = 0x7c63_00d0;
+/// `bns cr0`, without its offset: the system call did not fail.
+const BNS: u32 = 0x4083_0000;
+
+/// `std s, d(a)`.
+fn std(s: u8, a: u8, d: i32) -> u32 {
+    enc_d(0xf800_0000, s, a, d)
+}
+
+/// `ld t, d(a)`.
+fn ld(t: u8, a: u8, d: i32) -> u32 {
+    enc_d(0xe800_0000, t, a, d)
+}
+
+/// The system call `nr`, with its arguments where the system takes them:
+/// an error comes as its positive number, with the summary overflow bit
+/// of `cr0`, and is given back negative.
+fn syscall_words(nr: i32) -> [u32; 5] {
+    [li(0, nr), SC, with_offset(BNS, 8), NEG_R3, BLR]
+}
+
+/// The bytes of the new thread's first frame: the header of ELFv2, the
+/// place of the eight arguments its callee may save, and the entry and
+/// its argument above them, at the top of the stack.
+const FIRST_FRAME: i32 = 112;
+
+/// `__ryvex_thread_spawn(stack_top, entry, arg, tls, ctid)`: `clone`
+/// (flags, stack, parent's tid, tls, ctid). The entry and its argument
+/// are written at the top of the new stack, below which a first frame
+/// starts, without a frame before it; the new thread takes them from
+/// there and calls the entry as a function pointer is called (`r12` and
+/// `ctr`).
+fn spawn_words() -> Vec<u32> {
+    let flags = ryvex_codegen::threads::CLONE_FLAGS;
+    vec![
+        std(R4, R3, -16), // the entry
+        std(R5, R3, -8),  // its argument
+        enc_d(ADDI, R9, R3, -FIRST_FRAME),
+        li(0, 0),
+        std(0, R9, 0), // no frame before
+        mr(R4, R9),
+        enc_d(ADDIS, R3, 0, (flags >> 16) as i32),           // lis r3, flags@h
+        enc_d(0x6000_0000, R3, R3, (flags & 0xffff) as i32), // ori r3, r3, flags@l
+        li(R5, 0),                                           // no parent's tid
+        li(0, 120),                                          // clone
+        SC,
+        with_offset(BNS, 12),
+        NEG_R3,
+        BLR,
+        0x2c23_0000, // cmpdi r3, 0
+        0x4182_0008, // beq, the new thread
+        BLR,
+        // The new thread, on its stack.
+        ld(12, 1, FIRST_FRAME - 16),
+        ld(R3, 1, FIRST_FRAME - 8),
+        MTCTR_R12,
+        BCTRL,
+        li(R3, 0),
+        li(0, 1), // exit, of this thread
+        SC,
+        TRAP,
+    ]
+}
+
+/// The functions of [`ryvex_codegen::threads`] in the machine code of
+/// PowerPC64 LE Linux, if `name` is one: the atomic operations are those
+/// of [`atomic`], the thread pointer is `r13`.
+pub fn helper(name: &str) -> Option<CompiledFunction> {
+    helper_in(ByteOrder::Little, name)
+}
+
+/// [`helper`], for the target of the byte order given.
+pub fn helper_in(order: ByteOrder, name: &str) -> Option<CompiledFunction> {
+    if let Some((op, size)) = ryvex_codegen::threads::atomic_of_name(name) {
+        let op = *Atomic::ALL.iter().find(|a| a.name() == op)?;
+        return Some(atomic_in(order, op, size));
+    }
+    let words = match name.strip_prefix("__ryvex_thread_")? {
+        "self" => vec![mr(R3, TP), BLR],
+        "set_self" => vec![mr(TP, R3), li(R3, 0), BLR],
+        "spawn" => spawn_words(),
+        "futex" => syscall_words(221).to_vec(),
+        "map" => {
+            // mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0),
+            // MAP_NORESERVE being 0x40 on PowerPC.
+            let mut w = vec![mr(R4, R3), li(R3, 0), li(R5, 3), li(6, 0x62), li(7, -1), li(8, 0)];
+            w.extend(syscall_words(90));
+            w
+        }
+        "protect" => syscall_words(125).to_vec(),
+        "yield" => syscall_words(158).to_vec(),
+        // The stores before it are seen before those after it.
+        "publish" => vec![LWSYNC, BLR],
+        _ => return None,
+    };
+    Some(function(order, name.into(), &words, vec![]))
+}
+
+/// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
+/// `module` calls, for the target of the byte order given.
+pub fn add_needed(
+    order: ByteOrder,
+    module: &ryvex_ir::Module,
+    obj: &mut ryvex_codegen::Object,
+) -> ryvex_codegen::Result<()> {
+    for name in ryvex_codegen::threads::needed(module) {
+        let f = helper_in(order, &name)
+            .ok_or_else(|| ryvex_codegen::Error(format!("{name} is not a function RYVEX knows")))?;
+        obj.functions.push(f);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +379,57 @@ mod tests {
         let little = atomic(Atomic::CompareSwap, 4);
         let big = atomic_in(ByteOrder::Big, Atomic::CompareSwap, 4);
         let swapped: Vec<u8> = little.code.chunks(4).flat_map(|c| [c[3], c[2], c[1], c[0]]).collect();
+        assert_eq!(big.code, swapped);
+    }
+
+    /// The words an assembler gives for the functions of threads.
+    #[test]
+    fn threads() {
+        let w = |name: &str| words(&helper(name).unwrap());
+        // mr 3, 13; mr 13, 3; li 3, 0
+        assert_eq!(w("__ryvex_thread_self"), [0x7da36b78, BLR]);
+        assert_eq!(w("__ryvex_thread_set_self"), [0x7c6d1b78, 0x38600000, BLR]);
+        // li 0, 221; sc; bns 0, 8; neg 3, 3
+        assert_eq!(w("__ryvex_thread_futex"), [0x380000dd, 0x44000002, 0x40830008, 0x7c6300d0, BLR]);
+        // mr 4, 3; li 3, 0; li 5, 3; li 6, 0x62; li 7, -1; li 8, 0; li 0, 90
+        assert_eq!(
+            w("__ryvex_thread_map")[..7],
+            [0x7c641b78, 0x38600000, 0x38a00003, 0x38c00062, 0x38e0ffff, 0x39000000, 0x3800005a]
+        );
+        assert_eq!(w("__ryvex_thread_publish"), [0x7c2004ac, BLR]);
+        assert_eq!(
+            w("__ryvex_thread_spawn"),
+            [
+                0xf883fff0, // std 4, -16(3)
+                0xf8a3fff8, // std 5, -8(3)
+                0x3923ff90, // addi 9, 3, -112
+                0x38000000, // li 0, 0
+                0xf8090000, // std 0, 0(9)
+                0x7d244b78, // mr 4, 9
+                0x3c60002d, // lis 3, 0x2d
+                0x60630f00, // ori 3, 3, 0xf00
+                0x38a00000, // li 5, 0
+                0x38000078, // li 0, 120
+                0x44000002, // sc
+                0x4083000c, // bns 0, 12
+                0x7c6300d0, // neg 3, 3
+                BLR, 0x2c230000, // cmpdi 3, 0
+                0x41820008, // beq 0, 8
+                BLR, 0xe9810060, // ld 12, 96(1)
+                0xe8610068, // ld 3, 104(1)
+                0x7d8903a6, // mtctr 12
+                0x4e800421, // bctrl
+                0x38600000, // li 3, 0
+                0x38000001, // li 0, 1
+                0x44000002, // sc
+                0x7fe00008, // trap
+            ]
+        );
+        assert_eq!(w("__ryvex_atomic_cas_8"), words(&atomic(Atomic::CompareSwap, 8)));
+        assert!(helper("__ryvex_thread_other").is_none());
+        let big = helper_in(ByteOrder::Big, "__ryvex_thread_spawn").unwrap();
+        let swapped: Vec<u8> =
+            helper("__ryvex_thread_spawn").unwrap().code.chunks(4).flat_map(|c| [c[3], c[2], c[1], c[0]]).collect();
         assert_eq!(big.code, swapped);
     }
 

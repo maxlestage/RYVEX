@@ -1,9 +1,13 @@
 //! Programs that start threads, against `java`: they run as executables
-//! of x86-64 on this machine and of AArch64 under `qemu-aarch64` where it
-//! is installed, unoptimized and optimized, each several times, as the
+//! of x86-64 on this machine and of AArch64, RISC-V 64, LoongArch64,
+//! PowerPC64 LE and s390x under their `qemu` (`qemu-aarch64`,
+//! `qemu-riscv64`, `qemu-loongarch64`, `qemu-ppc64le`, `qemu-s390x`) where
+//! it is installed, unoptimized and optimized, each several times, as the
 //! order in which threads run changes from run to run. Their output does
-//! not depend on that order. The interpreter has no threads: a module
-//! that starts some does not run there.
+//! not depend on that order. The user mode of qemu runs the threads of
+//! the program as threads of this machine, so that they do run at the
+//! same time. The interpreter has no threads: a module that starts some
+//! does not run there.
 //!
 //! The JDK is the one of the `javac` of the `PATH` (see `jdk.rs`).
 
@@ -11,6 +15,7 @@ mod common;
 
 use common::{TempDir, have_jdk, java, javac, parse, run_executable, runner, source};
 use ryvex_codegen::Arch;
+use ryvex_ir::ByteOrder;
 use ryvex_jvm::{Jdk, Options, import_with};
 
 /// The runs of each executable: 5, or `RYVEX_THREAD_RUNS`.
@@ -40,26 +45,46 @@ fn has_threads(m: &ryvex_ir::Module) -> bool {
     !ryvex_codegen::threads::needed(m).is_empty()
 }
 
+/// The targets whose executables run threads, or those of them that
+/// `RYVEX_THREAD_TARGETS` names (`riscv64,s390x`), for a look at one.
+fn targets() -> Vec<Arch> {
+    let only = std::env::var("RYVEX_THREAD_TARGETS").ok();
+    ryvex_codegen::threads::ARCHES
+        .into_iter()
+        .filter(|a| only.as_deref().is_none_or(|o| o.split(',').any(|n| n.trim() == a.name())))
+        .collect()
+}
+
 /// The program `tests/java/<name>.java`, with a heap of `heap` bytes.
 fn threaded(name: &str, heap: u64) {
     let Some(jdk) = jdk(name) else { return };
     let dir = TempDir::new(name);
     let classes = parse(&javac(&dir, &[(&format!("{name}.java"), &source(name))]));
     let want = java(&dir, name, &[]);
-    let options = Options { heap_bytes: heap, ..Options::default() };
-    let m = import_with(&classes, name, &options, Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
-    assert!(has_threads(&m), "{name}: the module is not made for threads");
-    let mut optimized = m.clone();
-    ryvex_opt::optimize(&mut optimized, ryvex_opt::Level::O2);
-    ryvex_ir::verify::module(&optimized).unwrap_or_else(|e| panic!("{name}, optimized: {e}"));
+    // The module, unoptimized and optimized, for each byte order.
+    let modules = |byte_order: ByteOrder| {
+        let options = Options { heap_bytes: heap, byte_order, ..Options::default() };
+        let m = import_with(&classes, name, &options, Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        ryvex_ir::verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(has_threads(&m), "{name}: the module is not made for threads");
+        let mut optimized = m.clone();
+        ryvex_opt::optimize_for(&mut optimized, ryvex_opt::Level::O2, byte_order);
+        ryvex_ir::verify::module(&optimized).unwrap_or_else(|e| panic!("{name}, optimized: {e}"));
+        [("O0", m), ("O2", optimized)]
+    };
+    let mut made: Vec<(ByteOrder, [(&str, ryvex_ir::Module); 2])> = vec![];
     let mut ways = vec![];
-    for (level, module) in [("O0", &m), ("O2", &optimized)] {
-        for arch in [Arch::X86_64, Arch::Aarch64] {
+    for level in 0..2 {
+        for arch in targets() {
             let Some(qemu) = runner(arch) else {
                 eprintln!("{name}: {} not run, no qemu for it", arch.name());
                 continue;
             };
+            let order = arch.byte_order();
+            if !made.iter().any(|(o, _)| *o == order) {
+                made.push((order, modules(order)));
+            }
+            let (level, module) = &made.iter().find(|(o, _)| *o == order).unwrap().1[level];
             let exe = common::executable(module, arch);
             let path = dir.path(&format!("{name}-{}-{level}", arch.name()));
             for run in 1..=runs() {
@@ -126,9 +151,10 @@ fn collections() {
     threaded("ThreadsGc", 12 << 20);
 }
 
-/// A module that starts threads is linked for x86-64 and AArch64 Linux
-/// only: the other targets refuse it with a message, the executables of
-/// the other backends as the objects of every target.
+/// A module that starts threads is linked for x86-64, AArch64, RISC-V 64,
+/// LoongArch64, PowerPC64 LE and s390x Linux only: the other targets
+/// refuse it with a message, the executables of the other backends as the
+/// objects of every target.
 #[test]
 fn other_targets_refuse_threads() {
     use ryvex_codegen::{Os, Target};
@@ -137,23 +163,33 @@ fn other_targets_refuse_threads() {
     let dir = TempDir::new("refusals");
     let classes = parse(&javac(&dir, &[(&format!("{name}.java"), &source(name))]));
     let m = import_with(&classes, name, &Options::default(), Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let only = "which RYVEX supports on x86-64 and AArch64 Linux only";
+    let only =
+        "which RYVEX supports on Linux only, for x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and s390x";
     let results = [
-        (Arch::Riscv64, ryvex_rv64::compile_executable(&m)),
-        (Arch::Loongarch64, ryvex_la64::compile_executable(&m)),
-        (Arch::Ppc64le, ryvex_ppc64::compile_executable(&m)),
         (Arch::Mips64el, ryvex_mips64::compile_executable_in(Arch::Mips64el.byte_order(), &m)),
-        (Arch::S390x, ryvex_s390x::compile_executable(&m)),
+        (Arch::Mips64, ryvex_mips64::compile_executable_in(Arch::Mips64.byte_order(), &m)),
+        (Arch::Ppc64, ryvex_ppc64::compile_executable_in(Arch::Ppc64.byte_order(), &m)),
     ];
     for (arch, r) in results {
         let e = r.err().unwrap_or_else(|| panic!("{}: the module was linked", arch.name())).to_string();
         assert!(e.contains(only) && e.contains("__ryvex_"), "{}: {e}", arch.name());
     }
-    for (arch, os) in [(Arch::X86_64, Os::Macos), (Arch::Aarch64, Os::Windows), (Arch::Wasm32, Os::Linux)] {
+    let others = [
+        (Arch::X86_64, Os::Macos),
+        (Arch::Aarch64, Os::Windows),
+        (Arch::Wasm32, Os::Linux),
+        (Arch::Mips64el, Os::Linux),
+        (Arch::Ppc64, Os::Linux),
+        (Arch::Sparc64, Os::Linux),
+        (Arch::Riscv32, Os::Linux),
+    ];
+    for (arch, os) in others {
         let e = ryvex_codegen::threads::check(&m, Target::new(arch, os), true).unwrap_err().to_string();
         assert!(e.contains(only), "{}: {e}", Target::new(arch, os).name());
     }
     let e = ryvex_codegen::threads::check(&m, Target::new(Arch::X86_64, Os::Linux), false).unwrap_err().to_string();
     assert!(e.contains("not an object file"), "{e}");
-    assert!(ryvex_codegen::threads::check(&m, Target::new(Arch::Aarch64, Os::Linux), true).is_ok());
+    for arch in ryvex_codegen::threads::ARCHES {
+        assert!(ryvex_codegen::threads::check(&m, Target::new(arch, Os::Linux), true).is_ok(), "{}", arch.name());
+    }
 }

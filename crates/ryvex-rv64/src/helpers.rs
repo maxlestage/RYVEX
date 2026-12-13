@@ -11,6 +11,12 @@
 //! of sequential consistency, whatever ordering the program asked for.
 //! Operands and results are 64-bit integers; an operation on 1, 2 or 4 bytes
 //! reads the low bytes of its operands and clears the bits above its result.
+//!
+//! [`helper`] gives these, and the other functions of
+//! [`ryvex_codegen::threads`] a module that starts threads calls:
+//! the thread pointer is `tp`, the system calls those of RISC-V 64 Linux
+//! (`clone` takes `tls` before `ctid`); [`crate::compile_executable`]
+//! adds those the module calls.
 
 use crate::inst::*;
 use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind};
@@ -253,6 +259,106 @@ pub fn tls_address(name: &str, symbol: &str) -> CompiledFunction {
     function(name.into(), &words, vec![reloc(0, RelocKind::RvTprelHi20), reloc(8, RelocKind::RvTprelLo12I)])
 }
 
+const A3: u8 = A0 + 3;
+const A4: u8 = A0 + 4;
+const A5: u8 = A0 + 5;
+/// `fence w, w`: the stores before it are seen before those after it.
+const FENCE_W_W: u32 = 0x0110_000f;
+
+/// `sd rs2, imm(rs1)`.
+fn sd(rs2: u8, rs1: u8, imm: i32) -> u32 {
+    enc_s(0x23, 3, rs1, rs2, imm)
+}
+
+/// `ld rd, imm(rs1)`.
+fn ld(rd: u8, rs1: u8, imm: i32) -> u32 {
+    enc_i(0x03, rd, 3, rs1, imm)
+}
+
+/// A function that makes the system call `nr` with its arguments, which
+/// are where the system takes them.
+fn syscall(name: &str, nr: i32) -> CompiledFunction {
+    function(name.into(), &[addi(A7, ZERO, nr), ECALL, RET], vec![])
+}
+
+/// `__ryvex_thread_spawn(stack_top, entry, arg, tls, ctid)`: `clone`
+/// (flags, stack, parent's tid, tls, ctid). The entry and its argument
+/// are written at the top of the new stack, from which the new thread
+/// takes them: the system call keeps no register for it but `sp`.
+fn spawn(name: &str) -> CompiledFunction {
+    let flags = ryvex_codegen::threads::CLONE_FLAGS as i64;
+    let (hi, lo) = hi_lo(flags);
+    let words = [
+        addi(T0, A0, -16),
+        sd(A1, T0, 0), // the entry
+        sd(A2, T0, 8), // its argument
+        addi(A1, T0, 0),
+        enc_u(0x37, A0, hi),        // lui a0, %hi(flags)
+        enc_i(0x1b, A0, 0, A0, lo), // addiw a0, a0, %lo(flags)
+        addi(A2, ZERO, 0),          // no parent's tid
+        addi(A7, ZERO, 220),        // clone
+        ECALL,
+        enc_b(0, A0, ZERO, 8), // beqz a0, the new thread
+        RET,
+        // The new thread, on its stack.
+        ld(T0, SP, 0),
+        ld(A0, SP, 8),
+        addi(S0, ZERO, 0),
+        enc_i(0x67, RA, 0, T0, 0), // jalr ra, 0(t0)
+        addi(A0, ZERO, 0),
+        addi(A7, ZERO, 93), // exit, of this thread
+        ECALL,
+        UNIMP,
+    ];
+    function(name.into(), &words, vec![])
+}
+
+/// The functions of [`ryvex_codegen::threads`] in the machine code of
+/// RISC-V 64 Linux, if `name` is one: the atomic operations are those of
+/// [`atomic`], the thread pointer is `tp`.
+pub fn helper(name: &str) -> Option<CompiledFunction> {
+    if let Some((op, size)) = ryvex_codegen::threads::atomic_of_name(name) {
+        let op = *Atomic::ALL.iter().find(|a| a.name() == op)?;
+        return Some(atomic(op, size));
+    }
+    Some(match name.strip_prefix("__ryvex_thread_")? {
+        "self" => function(name.into(), &[addi(A0, TP, 0), RET], vec![]),
+        "set_self" => function(name.into(), &[addi(TP, A0, 0), addi(A0, ZERO, 0), RET], vec![]),
+        "spawn" => spawn(name),
+        "futex" => syscall(name, 98),
+        "map" => {
+            // mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+            let words = [
+                addi(A1, A0, 0),
+                addi(A0, ZERO, 0),
+                addi(A2, ZERO, 3),
+                enc_u(0x37, A3, 4), // lui a3, 4
+                addi(A3, A3, 0x22),
+                addi(A4, ZERO, -1),
+                addi(A5, ZERO, 0),
+                addi(A7, ZERO, 222),
+                ECALL,
+                RET,
+            ];
+            function(name.into(), &words, vec![])
+        }
+        "protect" => syscall(name, 226),
+        "yield" => syscall(name, 124),
+        "publish" => function(name.into(), &[FENCE_W_W, RET], vec![]),
+        _ => return None,
+    })
+}
+
+/// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
+/// `module` calls.
+pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> ryvex_codegen::Result<()> {
+    for name in ryvex_codegen::threads::needed(module) {
+        let f = helper(&name).ok_or_else(|| ryvex_codegen::Error(format!("{name} is not a function RYVEX knows")))?;
+        obj.functions.push(f);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +391,44 @@ mod tests {
         assert_eq!(words(&atomic(Atomic::Swap, 2))[..5], [0x00357293, 0xffc57513, 0x00329293, 0x00010337, 0xfff3031b]);
         // xori t4, t1, -1
         assert_eq!(words(&atomic(Atomic::Swap, 1))[5], 0xfff34e93);
+    }
+
+    /// The words an assembler gives for the functions of threads.
+    #[test]
+    fn threads() {
+        let w = |name: &str| words(&helper(name).unwrap());
+        // mv a0, tp; mv tp, a0; li a0, 0
+        assert_eq!(w("__ryvex_thread_self"), [0x00020513, RET]);
+        assert_eq!(w("__ryvex_thread_set_self"), [0x00050213, 0x00000513, RET]);
+        // li a7, 98; ecall
+        assert_eq!(w("__ryvex_thread_futex"), [0x06200893, ECALL, RET]);
+        // lui a3, 4; addi a3, a3, 0x22; li a4, -1
+        assert_eq!(w("__ryvex_thread_map")[3..6], [0x000046b7, 0x02268693, 0xfff00713]);
+        // fence w, w
+        assert_eq!(w("__ryvex_thread_publish"), [0x0110000f, RET]);
+        assert_eq!(
+            w("__ryvex_thread_spawn"),
+            [
+                0xff050293, // addi t0, a0, -16
+                0x00b2b023, // sd a1, 0(t0)
+                0x00c2b423, // sd a2, 8(t0)
+                0x00028593, // mv a1, t0
+                0x002d1537, // lui a0, 0x2d1
+                0xf005051b, // addiw a0, a0, -256: 0x2d0f00
+                0x00000613, // li a2, 0
+                0x0dc00893, // li a7, 220
+                ECALL, 0x00050463, // beqz a0, 8
+                RET, 0x00013283, // ld t0, 0(sp)
+                0x00813503, // ld a0, 8(sp)
+                0x00000413, // li s0, 0
+                0x000280e7, // jalr ra, 0(t0)
+                0x00000513, // li a0, 0
+                0x05d00893, // li a7, 93
+                ECALL, UNIMP,
+            ]
+        );
+        assert_eq!(w("__ryvex_atomic_cas_8"), words(&atomic(Atomic::CompareSwap, 8)));
+        assert!(helper("__ryvex_thread_other").is_none());
     }
 
     #[test]

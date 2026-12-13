@@ -12,8 +12,17 @@
 //! program asked for. Operands and results are 64-bit integers; an operation
 //! on 1, 2 or 4 bytes reads the low bytes of its operands and clears the
 //! bits above its result.
+//!
+//! [`helper`] gives these, and the other functions of
+//! [`ryvex_codegen::threads`] a module that starts threads calls:
+//! the thread pointer is `tp`, the system calls those of LoongArch64
+//! Linux (`clone` takes `ctid` before `tls`, as the generic ones do);
+//! [`crate::compile_executable`] adds those the module calls.
 
-use crate::inst::{A0, A1, A2, LoadOp, RA, StoreOp, T0, ZERO, enc_2r, enc_3r, enc_i12, enc_i20, with_offset};
+use crate::inst::{
+    A0, A1, A2, A7, BREAK, FP, LoadOp, RA, SP, SYSCALL, StoreOp, T0, ZERO, enc_2r, enc_3r, enc_i12, enc_i20,
+    with_offset,
+};
 use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind};
 use ryvex_ir::Linkage;
 
@@ -282,6 +291,102 @@ pub fn tls_address(name: &str, symbol: &str) -> CompiledFunction {
     function(name.into(), &words, vec![reloc(0, RelocKind::LaTlsLeHi20), reloc(4, RelocKind::LaTlsLeLo12)])
 }
 
+const A3: u8 = A0 + 3;
+const A4: u8 = A0 + 4;
+const A5: u8 = A0 + 5;
+const ADDI_D: u32 = 0x02c0_0000;
+const JIRL: u32 = 0x4c00_0000;
+
+/// A function that makes the system call `nr` with its arguments, which
+/// are where the system takes them.
+fn syscall(name: &str, nr: i32) -> CompiledFunction {
+    function(name.into(), &[enc_i12(ORI, A7, ZERO, nr), SYSCALL, RET], vec![])
+}
+
+/// `__ryvex_thread_spawn(stack_top, entry, arg, tls, ctid)`: `clone`
+/// (flags, stack, parent's tid, ctid, tls: LoongArch keeps the order of
+/// the generic system calls, where RISC-V and AArch64 put `tls` before
+/// `ctid`). The entry and its argument
+/// are written at the top of the new stack, from which the new thread
+/// takes them: a system call keeps neither `t0` to `t8` nor, in the new
+/// thread, any register but `sp` and `tp` that the code could count on.
+fn spawn(name: &str) -> CompiledFunction {
+    let flags = ryvex_codegen::threads::CLONE_FLAGS;
+    let words = [
+        enc_i12(ADDI_D, T0, A0, -16),
+        enc_i12(StoreOp::D as u32, A1, T0, 0), // the entry
+        enc_i12(StoreOp::D as u32, A2, T0, 8), // its argument
+        mv(A1, T0),
+        enc_i20(LU12I_W, A0, (flags >> 12) as i32),
+        enc_i12(ORI, A0, A0, (flags & 0xfff) as i32),
+        mv(A2, ZERO), // no parent's tid
+        mv(T1, A3),
+        mv(A3, A4),                  // ctid
+        mv(A4, T1),                  // tls
+        enc_i12(ORI, A7, ZERO, 220), // clone
+        SYSCALL,
+        beqz(A0, 2), // the new thread
+        RET,
+        // The new thread, on its stack.
+        enc_i12(LoadOp::D as u32, T0, SP, 0),
+        enc_i12(LoadOp::D as u32, A0, SP, 8),
+        mv(FP, ZERO),
+        enc_2r(JIRL, RA, T0), // jirl ra, t0, 0
+        mv(A0, ZERO),
+        enc_i12(ORI, A7, ZERO, 93), // exit, of this thread
+        SYSCALL,
+        BREAK,
+    ];
+    function(name.into(), &words, vec![])
+}
+
+/// The functions of [`ryvex_codegen::threads`] in the machine code of
+/// LoongArch64 Linux, if `name` is one: the atomic operations are those
+/// of [`atomic`], the thread pointer is `tp`.
+pub fn helper(name: &str) -> Option<CompiledFunction> {
+    if let Some((op, size)) = ryvex_codegen::threads::atomic_of_name(name) {
+        let op = *Atomic::ALL.iter().find(|a| a.name() == op)?;
+        return Some(atomic(op, size));
+    }
+    Some(match name.strip_prefix("__ryvex_thread_")? {
+        "self" => function(name.into(), &[mv(A0, TP), RET], vec![]),
+        "set_self" => function(name.into(), &[mv(TP, A0), mv(A0, ZERO), RET], vec![]),
+        "spawn" => spawn(name),
+        "futex" => syscall(name, 98),
+        "map" => {
+            // mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+            let words = [
+                mv(A1, A0),
+                mv(A0, ZERO),
+                enc_i12(ORI, A2, ZERO, 3),
+                enc_i20(LU12I_W, A3, 4),
+                enc_i12(ORI, A3, A3, 0x22),
+                enc_i12(ADDI_D, A4, ZERO, -1),
+                mv(A5, ZERO),
+                enc_i12(ORI, A7, ZERO, 222),
+                SYSCALL,
+                RET,
+            ];
+            function(name.into(), &words, vec![])
+        }
+        "protect" => syscall(name, 226),
+        "yield" => syscall(name, 124),
+        // A full barrier: the stores before it are seen before those after.
+        "publish" => function(name.into(), &[DBAR, RET], vec![]),
+        _ => return None,
+    })
+}
+
+/// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
+/// `module` calls.
+pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> ryvex_codegen::Result<()> {
+    for name in ryvex_codegen::threads::needed(module) {
+        let f = helper(&name).ok_or_else(|| ryvex_codegen::Error(format!("{name} is not a function RYVEX knows")))?;
+        obj.functions.push(f);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +422,48 @@ mod tests {
         assert_eq!(words(&atomic(Atomic::Swap, 2))[..5], [0x03400c8c, 0x00810004, 0x00410d8c, 0x140001ed, 0x03bffdad]);
         // sll.w t1, t1, t0; nor t4, t1, zero
         assert_eq!(words(&atomic(Atomic::Swap, 1))[4..6], [0x001731ad, 0x001401b0]);
+    }
+
+    /// The words an assembler gives for the functions of threads.
+    #[test]
+    fn threads() {
+        let w = |name: &str| words(&helper(name).unwrap());
+        // move a0, tp; move tp, a0; move a0, zero
+        assert_eq!(w("__ryvex_thread_self"), [0x00150044, RET]);
+        assert_eq!(w("__ryvex_thread_set_self"), [0x00150082, 0x00150004, RET]);
+        // ori a7, zero, 98; syscall 0
+        assert_eq!(w("__ryvex_thread_futex"), [0x0381880b, 0x002b0000, RET]);
+        // lu12i.w a3, 4; ori a3, a3, 0x22; addi.d a4, zero, -1
+        assert_eq!(w("__ryvex_thread_map")[3..6], [0x14000087, 0x038088e7, 0x02fffc08]);
+        assert_eq!(w("__ryvex_thread_publish"), [DBAR, RET]);
+        assert_eq!(
+            w("__ryvex_thread_spawn"),
+            [
+                0x02ffc08c, // addi.d t0, a0, -16
+                0x29c00185, // st.d a1, t0, 0
+                0x29c02186, // st.d a2, t0, 8
+                0x00150185, // move a1, t0
+                0x14005a04, // lu12i.w a0, 0x2d0
+                0x03bc0084, // ori a0, a0, 0xf00
+                0x00150006, // move a2, zero
+                0x001500ed, // move t1, a3
+                0x00150107, // move a3, a4
+                0x001501a8, // move a4, t1
+                0x0383700b, // ori a7, zero, 220
+                0x002b0000, // syscall 0
+                0x40000880, // beqz a0, 8
+                RET, 0x28c0006c, // ld.d t0, sp, 0
+                0x28c02064, // ld.d a0, sp, 8
+                0x00150016, // move fp, zero
+                0x4c000181, // jirl ra, t0, 0
+                0x00150004, // move a0, zero
+                0x0381740b, // ori a7, zero, 93
+                0x002b0000, // syscall 0
+                0x002a0000, // break 0
+            ]
+        );
+        assert_eq!(w("__ryvex_atomic_cas_8"), words(&atomic(Atomic::CompareSwap, 8)));
+        assert!(helper("__ryvex_thread_other").is_none());
     }
 
     #[test]

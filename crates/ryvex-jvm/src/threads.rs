@@ -4,8 +4,9 @@
 //! reaches what starts a thread or waits for one (`Thread.start`,
 //! `Object.wait`, `Thread.sleep`...), the program is translated again,
 //! for several (`World::threads`); the module then calls the functions of
-//! `ryvex_codegen::threads`, which only the backends of x86-64 and AArch64
-//! Linux have: there are no threads elsewhere. A program that starts no
+//! `ryvex_codegen::threads`, which only the backends of x86-64, AArch64,
+//! RISC-V 64, LoongArch64, PowerPC64 LE and s390x Linux have: there are
+//! no threads elsewhere. A program that starts no
 //! thread gets the module it had before threads were supported.
 //!
 //! # The threads
@@ -13,7 +14,9 @@
 //! Each thread of Java is a thread of Linux, made with `clone` (there is
 //! no C library): one mapping holds a guard page, its stack of 8 MiB, its
 //! stack of roots (see `roots`) and its block, which describes it and
-//! which is its thread pointer (`fs` on x86-64, `tpidr_el0` on AArch64).
+//! which is its thread pointer (`fs` on x86-64, `tpidr_el0` on AArch64,
+//! `tp` on RISC-V and LoongArch, `r13` on PowerPC64, `a0` and `a1` on
+//! s390x).
 //! The main thread has a block in the data of the module, set as its
 //! thread pointer by `main`. The blocks of the threads alive are linked
 //! from `jvm.threads`; that of a thread that has ended is used again by
@@ -62,10 +65,12 @@
 //!
 //! A `volatile` field, the access modes of `VarHandle`s and `Unsafe` and
 //! the atomic classes are the operations of `ryvex_codegen::threads`,
-//! sequentially consistent (with the barriers of AArch64); so are monitors
-//! and the start and end of threads. The fields a constructor writes are
-//! published (a barrier between stores) before its object can be seen by
-//! another thread, for the classes with final fields.
+//! sequentially consistent (with the barriers of the weaker orders of
+//! AArch64, RISC-V, LoongArch and POWER, and the serialization of s390x
+//! after a store); so are monitors and the start and end of threads. The
+//! fields a constructor writes are published (a barrier between stores)
+//! before its object can be seen by another thread, for the classes with
+//! final fields.
 
 use crate::emit::{Fb, V};
 use crate::runtime::{Helper, java, plain};

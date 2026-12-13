@@ -3,8 +3,10 @@
 //! pointer, and the requests to Linux that start threads, map their
 //! stacks and make them wait. A backend that supports threads writes them
 //! in machine code and adds those a module calls, and does not define,
-//! to its executable (`ryvex_x64::helpers`, `ryvex_a64::helpers`); for
-//! the others, a module that calls them is refused when it is linked.
+//! to its executable (the `helpers` of `ryvex_x64`, `ryvex_a64`,
+//! `ryvex_rv64`, `ryvex_la64`, `ryvex_ppc64` and `ryvex_s390x`, for the
+//! Linux targets of [`ARCHES`]); for the others, a module that calls them
+//! is refused when it is linked.
 //!
 //! Every operand and result is a 64-bit integer or an address, in the C
 //! convention of the target; an operation on 1, 2 or 4 bytes reads the
@@ -19,7 +21,8 @@
 //!   order a program asks for.
 //! - `__ryvex_thread_self() -> ptr`: the thread pointer, the address the
 //!   thread was started with (`fs:0` on x86-64, whose first word must hold
-//!   that address; `tpidr_el0` on AArch64).
+//!   that address; `tpidr_el0` on AArch64, `tp` on RISC-V and LoongArch,
+//!   `r13` on PowerPC64, the access registers `a0` and `a1` on s390x).
 //! - `__ryvex_thread_set_self(ptr) -> i64`: sets it for the running thread,
 //!   the first one (the others get it from `spawn`).
 //! - `__ryvex_thread_spawn(stack_top, entry, arg, tls, ctid) -> i64`: a new
@@ -38,7 +41,7 @@
 //! - `__ryvex_thread_yield() -> i64`: `sched_yield`.
 //! - `__ryvex_thread_publish()`: the stores before it are seen by other
 //!   threads before those after it (a barrier between stores; nothing on
-//!   x86-64).
+//!   x86-64 and s390x, which keep stores in order).
 
 use ryvex_ir::{Inst, Module};
 
@@ -57,6 +60,16 @@ pub const CLONE_FLAGS: u32 = 0x100 // CLONE_VM
     | 0x4_0000 // CLONE_SYSVSEM
     | 0x8_0000 // CLONE_SETTLS
     | 0x20_0000; // CLONE_CHILD_CLEARTID
+
+/// The architectures whose backends have these functions, on Linux.
+pub const ARCHES: [crate::Arch; 6] = [
+    crate::Arch::X86_64,
+    crate::Arch::Aarch64,
+    crate::Arch::Riscv64,
+    crate::Arch::Loongarch64,
+    crate::Arch::Ppc64le,
+    crate::Arch::S390x,
+];
 
 /// Whether `name` is one of these functions.
 pub fn is_helper(name: &str) -> bool {
@@ -84,16 +97,17 @@ pub fn needed(module: &Module) -> Vec<String> {
 pub fn unsupported(name: &str, target: &str) -> crate::Error {
     crate::Error(format!(
         "{name} is not defined: the module runs in several threads (a Java program that starts threads), \
-         which RYVEX supports on x86-64 and AArch64 Linux only, not on {target}"
+         which RYVEX supports on Linux only, for x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and s390x, \
+         not on {target}"
     ))
 }
 
 /// Refuses a module that starts threads (it calls the functions of
 /// threads, not only the atomic operations) for anything but an
-/// executable of x86-64 or AArch64 Linux, whose backends add them.
+/// executable of Linux on one of [`ARCHES`], whose backends add them.
 pub fn check(module: &Module, target: crate::Target, executable: bool) -> crate::Result<()> {
     let Some(name) = needed(module).into_iter().find(|n| n.starts_with(PREFIXES[1])) else { return Ok(()) };
-    let linux = target.os == crate::Os::Linux && matches!(target.arch, crate::Arch::X86_64 | crate::Arch::Aarch64);
+    let linux = target.os == crate::Os::Linux && ARCHES.contains(&target.arch);
     if !linux {
         return Err(unsupported(&name, &target.name()));
     }

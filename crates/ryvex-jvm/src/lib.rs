@@ -240,9 +240,10 @@
 //! a pool of `Executors`...), or waits (`Object.wait`, `Thread.sleep`),
 //! is translated for several threads; the import finds it by itself.
 //! Each `Thread` is a thread of Linux, made with `clone` without a C
-//! library, on x86-64 and AArch64 (natively, and under `qemu-aarch64` in
-//! the tests); the linking of such a module for another target is
-//! refused with a message. What a thread has of its own, the collector
+//! library, on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and
+//! s390x (natively on x86-64; the others under the user mode of `qemu` in
+//! the tests, the only place they have run); the linking of such a module
+//! for another target is refused with a message. What a thread has of its own, the collector
 //! that stops them all at safepoints, the monitors and the order of
 //! memory are described in the module `threads`:
 //!
@@ -296,8 +297,8 @@
 //! without one: `Math.pow`, `exp`, `log` and the trigonometric functions
 //! (their results in `java` are those of code of the machine; without a
 //! JDK, `StrictMath` has none either), input (`System.in`), files,
-//! threads on targets other than x86-64 and AArch64 Linux (the linking of
-//! the module refuses them), reflection, and `switch` patterns over
+//! threads on targets other than x86-64, AArch64, RISC-V 64, LoongArch64,
+//! PowerPC64 LE and s390x Linux (the linking of the module refuses them), reflection, and `switch` patterns over
 //! enum constants or primitive values (`SwitchBootstraps.enumSwitch`).
 //! Without a JDK, `String.format`, `split`, streams, regular
 //! expressions and `Double.parseDouble` are absent too.

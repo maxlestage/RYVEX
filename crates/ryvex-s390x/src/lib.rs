@@ -29,6 +29,7 @@
 //! there; a landing block finds the exception in `%r6` and the selector in
 //! `%r7`, which the function saves.
 
+pub mod helpers;
 pub mod inst;
 pub mod lower;
 
@@ -256,6 +257,7 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let returns = main.ret.is_some();
     let mut obj = S390x.compile(&module)?;
     obj.functions.insert(0, start(returns));
+    helpers::add_needed(&module, &mut obj)?;
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
 

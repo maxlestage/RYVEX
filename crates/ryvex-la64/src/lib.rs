@@ -272,6 +272,7 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let returns = main.ret.is_some();
     let mut obj = La64.compile(&module)?;
     obj.functions.insert(0, start(returns));
+    helpers::add_needed(&module, &mut obj)?;
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
 
