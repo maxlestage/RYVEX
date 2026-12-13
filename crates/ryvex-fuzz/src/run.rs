@@ -39,8 +39,8 @@ const LITTLE: DataLayout = DataLayout::LP64;
 const BIG: DataLayout = DataLayout::LP64_BIG;
 
 /// Every Linux target, x86-64 first, and WebAssembly. The 32-bit targets
-/// (RISC-V 32) are checked against the interpreter of 32-bit pointers.
-pub static TARGETS: [Target; 12] = [
+/// (RISC-V 32, ARMv7) are checked against the interpreter of 32-bit pointers.
+pub static TARGETS: [Target; 13] = [
     target("x86_64", "qemu-x86_64", LITTLE, |m| ryvex_x64::compile_executable(m).map_err(|e| e.to_string())),
     target("aarch64", "qemu-aarch64", LITTLE, |m| ryvex_a64::compile_executable(m).map_err(|e| e.to_string())),
     target("riscv64", "qemu-riscv64", LITTLE, |m| ryvex_rv64::compile_executable(m).map_err(|e| e.to_string())),
@@ -58,6 +58,7 @@ pub static TARGETS: [Target; 12] = [
     target("riscv32", "qemu-riscv32", DataLayout::ILP32, |m| {
         ryvex_rv32::compile_executable(m).map_err(|e| e.to_string())
     }),
+    target("armv7", "qemu-arm", DataLayout::ILP32, |m| ryvex_armv7::compile_executable(m).map_err(|e| e.to_string())),
     target("wasm32", "node", LITTLE, |m| ryvex_wasm::compile_module(&with_host_read(m)).map_err(|e| e.to_string())),
 ];
 

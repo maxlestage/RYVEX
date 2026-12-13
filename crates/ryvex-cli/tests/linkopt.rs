@@ -80,6 +80,7 @@ fn runner(target: &str) -> Option<Option<String>> {
     let qemu = match target {
         "i686" => "qemu-i386".to_string(),
         "riscv32" => "qemu-riscv32".to_string(),
+        "armv7" => "qemu-arm".to_string(),
         "ppc64le" => "qemu-ppc64le".to_string(),
         _ => format!("qemu-{target}"),
     };
@@ -257,6 +258,7 @@ fn the_executable_is_optimized_after_linking() {
         ("mips64el", &src),
         ("i686", &ir),
         ("riscv32", &ir),
+        ("armv7", &ir),
         ("ppc64", &src),
         ("x86_64", &ir),
     ] {

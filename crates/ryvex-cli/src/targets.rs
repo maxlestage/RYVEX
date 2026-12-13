@@ -31,6 +31,8 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
         (Arch::I686, true) => ryvex_codegen::elf::write_object(&ryvex_x86::I686.compile(m)?),
         (Arch::Riscv32, false) => ryvex_rv32::compile_executable(m),
         (Arch::Riscv32, true) => ryvex_codegen::elf::write_object(&ryvex_rv32::Rv32.compile(m)?),
+        (Arch::Armv7, false) => ryvex_armv7::compile_executable(m),
+        (Arch::Armv7, true) => ryvex_codegen::elf::write_object(&ryvex_armv7::Armv7.compile(m)?),
         (Arch::Wasm32, _) => ryvex_wasm::compile_module(m),
     }
 }
@@ -51,7 +53,7 @@ pub fn compile_functions(m: &Module, arch: Arch) -> Result<ryvex_codegen::Object
         Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
         Arch::S390x => ryvex_s390x::S390x.compile(m),
         Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
-        Arch::I686 | Arch::Riscv32 | Arch::Wasm32 => {
+        Arch::I686 | Arch::Riscv32 | Arch::Armv7 | Arch::Wasm32 => {
             Err(Error(format!("{}: not compiled function by function", arch.name())))
         }
     }

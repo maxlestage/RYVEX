@@ -154,7 +154,9 @@ fn backend(arch: Arch, m: &ryvex_ir::Module) -> ryvex_codegen::Result<ryvex_code
         Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
         Arch::S390x => ryvex_s390x::S390x.compile(m),
         Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
-        Arch::Wasm32 | Arch::I686 | Arch::Riscv32 => Err(ryvex_codegen::Error(format!("no C for {}", arch.name()))),
+        Arch::Wasm32 | Arch::I686 | Arch::Riscv32 | Arch::Armv7 => {
+            Err(ryvex_codegen::Error(format!("no C for {}", arch.name())))
+        }
     }
 }
 

@@ -291,7 +291,11 @@ pub fn reduce(m: &Module, mut fails: impl FnMut(&Module) -> bool, budget: usize)
             fi += 1;
         }
         for fi in 0..best.functions.len() {
-            // Branches, then instructions in chunks, then operands.
+            // Branches, then instructions in chunks, then operands; the
+            // edits of an earlier function may have removed this one.
+            if fi >= best.functions.len() {
+                break;
+            }
             let f = &best.functions[fi];
             let edits: Vec<Edit> = f
                 .block_ids()

@@ -7,7 +7,7 @@
 //! qemu-user, and to WebAssembly, run in Node.js: every run must write the
 //! same bytes and end with the same
 //! status as the interpreter, told the byte order and the width of the
-//! pointers of the target (4 bytes on RISC-V 32). A program that does not is reduced
+//! pointers of the target (4 bytes on RISC-V 32 and ARMv7). A program that does not is reduced
 //! ([`reduce`]) and reported with its seed.
 //!
 //! [`llvm`] compares RYVEX with LLVM itself: random C programs

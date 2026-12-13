@@ -1,6 +1,6 @@
 //! DWARF line information on every ELF target of RYVEX: x86-64, AArch64,
 //! RISC-V 64, LoongArch64, PowerPC64 (both byte orders), MIPS64 (both),
-//! s390x, SPARC64, i686 and RISC-V 32.
+//! s390x, SPARC64, i686, RISC-V 32 and ARMv7.
 //!
 //! For each target, the sample program is compiled with its lines, and:
 //!
@@ -18,7 +18,7 @@
 //!   returns what the interpreter gives;
 //! - where LLDB debugs programs under the stub of QEMU (`qemu-ARCH -g PORT`,
 //!   then `gdb-remote PORT`): AArch64, RISC-V 64, PowerPC64 in both byte
-//!   orders, s390x and i686, a breakpoint on a function stops on its first
+//!   orders, s390x, i686 and ARMv7, a breakpoint on a function stops on its first
 //!   line of code, `next` goes on to the next line of the text, and the
 //!   backtrace shows the line of the call where LLDB unwinds the frames.
 //!   (LLDB does not debug LoongArch, MIPS nor SPARC programs there.)
@@ -387,4 +387,6 @@ targets! {
         Some(Lldb::Unwinds);
     riscv32: Arch::Riscv32, ryvex_rv32::compile_executable, |m| ryvex_rv32::Rv32.compile(m), Some("qemu-riscv32"), 243,
         None;
+    armv7: Arch::Armv7, ryvex_armv7::compile_executable, |m| ryvex_armv7::Armv7.compile(m), Some("qemu-arm"), 40,
+        Some(Lldb::Unwinds);
 }

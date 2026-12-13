@@ -224,7 +224,7 @@ fn every_backend_maps_its_code() {
     m.functions.extend(arith.functions.into_iter().filter(|f| f.name != "main"));
     ryvex_codegen::runtime::link_into(&mut m).unwrap();
     m.functions.extend(ryvex_codegen::runtime::module().functions);
-    let backends: [(&str, &dyn Backend); 12] = [
+    let backends: [(&str, &dyn Backend); 13] = [
         ("x86-64", &ryvex_x64::X64),
         ("aarch64", &ryvex_a64::A64),
         ("riscv64", &ryvex_rv64::Rv64),
@@ -237,6 +237,7 @@ fn every_backend_maps_its_code() {
         ("sparc64", &ryvex_sparc64::Sparc64),
         ("i686", &ryvex_x86::I686),
         ("riscv32", &ryvex_rv32::Rv32),
+        ("armv7", &ryvex_armv7::Armv7),
     ];
     for (name, backend) in backends {
         let (obj, maps) = srcmap::collect(|| backend.compile(&m));

@@ -4,8 +4,8 @@
 //!
 //! # The width of a pointer
 //!
-//! Most architectures have 64-bit addresses; i686 and RISC-V 32 have 32-bit
-//! ones: [`Arch::pointer_bits`] says which, and [`Arch::data_layout`] gives what
+//! Most architectures have 64-bit addresses; i686, RISC-V 32 and ARMv7 have
+//! 32-bit ones: [`Arch::pointer_bits`] says which, and [`Arch::data_layout`] gives what
 //! the interpreter and the optimizer are told of the memory of the target
 //! (its byte order, and that a `ptr` takes 4 bytes there; see
 //! [`ryvex_ir::DataLayout`]). The IR is the same for every target: a module
@@ -14,18 +14,20 @@
 //! an address and 4 zeros. Their object files and executables are of class
 //! 32 (`ELFCLASS32`): for i686, `EM_386` and `R_386_*` relocations in `.rel`
 //! sections, the addends in the bytes they patch; for RISC-V 32, `EM_RISCV`
-//! and the `R_RISCV_*` relocations of RISC-V 64 in `.rela` sections. [`elf`]
-//! writes and links them as those of the 64-bit targets.
+//! and the `R_RISCV_*` relocations of RISC-V 64 in `.rela` sections; for
+//! ARMv7, `EM_ARM` and `R_ARM_*` relocations in `.rel` sections, the addends
+//! in the bytes or the fields of the instructions they patch. [`elf`] writes
+//! and links them as those of the 64-bit targets.
 //!
 //! WebAssembly is apart: its addresses are 32 bits, but its backend keeps the
 //! 8 bytes of the IR for a `ptr` in memory (it widens and narrows them at
 //! loads and stores), so that its layout is that of the 64-bit targets.
 //!
-//! An `i64` does not fit a register of i686 or RISC-V 32: their backends
-//! keep one in a pair of 32-bit registers, and call functions they add to the
-//! object for what the instruction set cannot do on such pairs (division,
-//! and on RISC-V 32 the conversions between `i64` and floats; see
-//! [`int64`]).
+//! An `i64` does not fit a register of i686, RISC-V 32 or ARMv7: their
+//! backends keep one in a pair of 32-bit registers, and call functions they
+//! add to the object for what the instruction set cannot do on such pairs
+//! (division, and on RISC-V 32 and ARMv7 the conversions between `i64` and
+//! floats; see [`int64`]).
 
 pub mod coff;
 pub mod darwin;
@@ -72,10 +74,13 @@ pub enum Arch {
     /// RISC-V of 32 bits (RV32IMAFD): the ILP32D conventions, 32-bit
     /// addresses.
     Riscv32,
+    /// ARMv7-A in the A32 instruction set, with VFPv3-D16: the AAPCS-VFP
+    /// conventions (hard float, EABI), 32-bit addresses.
+    Armv7,
 }
 
 impl Arch {
-    pub const ALL: [Arch; 13] = [
+    pub const ALL: [Arch; 14] = [
         Arch::X86_64,
         Arch::Aarch64,
         Arch::Riscv64,
@@ -89,6 +94,7 @@ impl Arch {
         Arch::Sparc64,
         Arch::I686,
         Arch::Riscv32,
+        Arch::Armv7,
     ];
 
     pub fn name(self) -> &'static str {
@@ -106,6 +112,7 @@ impl Arch {
             Arch::Sparc64 => "sparc64",
             Arch::I686 => "i686",
             Arch::Riscv32 => "riscv32",
+            Arch::Armv7 => "armv7",
         }
     }
 
@@ -124,6 +131,7 @@ impl Arch {
             "sparc64" | "sparcv9" => Some(Arch::Sparc64),
             "i686" | "i586" | "i486" | "i386" | "x86" => Some(Arch::I686),
             "riscv32" | "riscv32gc" | "riscv32imafd" | "riscv32imafdc" => Some(Arch::Riscv32),
+            "armv7" | "armv7a" | "armv7l" | "armv7hl" | "arm" | "armhf" => Some(Arch::Armv7),
             _ => None,
         }
     }
@@ -148,12 +156,12 @@ impl Arch {
     }
 
     /// The bits of an address of the architecture, which a `ptr` holds and
-    /// takes in memory: 32 on i686 and RISC-V 32, 64 elsewhere. WebAssembly counts as 64:
+    /// takes in memory: 32 on i686, RISC-V 32 and ARMv7, 64 elsewhere. WebAssembly counts as 64:
     /// its addresses are 32 bits, but a `ptr` keeps its 8 bytes in memory
     /// there.
     pub fn pointer_bits(self) -> u32 {
         match self {
-            Arch::I686 | Arch::Riscv32 => 32,
+            Arch::I686 | Arch::Riscv32 | Arch::Armv7 => 32,
             _ => 64,
         }
     }
@@ -355,11 +363,18 @@ pub enum RelocKind {
     SparcM44,
     /// SPARC `or` after a shift by 12: the low 12 bits.
     SparcL44,
+    /// ARM `bl`: 24 bits of words, relative to the address of the
+    /// instruction plus 8 (the addend usually is -8).
+    ArmCall,
+    /// ARM `movw`: the low 16 bits of an absolute address.
+    ArmMovwAbs,
+    /// ARM `movt` after it: the high 16 bits.
+    ArmMovtAbs,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 38] = [
+    pub const ALL: [RelocKind; 41] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -398,6 +413,9 @@ impl RelocKind {
         RelocKind::SparcM44,
         RelocKind::SparcL44,
         RelocKind::Abs32,
+        RelocKind::ArmCall,
+        RelocKind::ArmMovwAbs,
+        RelocKind::ArmMovtAbs,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -442,6 +460,9 @@ impl RelocKind {
             RelocKind::SparcM44 => 35,
             RelocKind::SparcL44 => 36,
             RelocKind::Abs32 => 37,
+            RelocKind::ArmCall => 38,
+            RelocKind::ArmMovwAbs => 39,
+            RelocKind::ArmMovtAbs => 40,
         }
     }
 }
@@ -581,6 +602,8 @@ mod tests {
         assert_eq!(t("i386").as_deref(), Some("i686-linux"));
         assert_eq!(t("riscv32-unknown-linux-gnu").as_deref(), Some("riscv32-linux"));
         assert_eq!(t("riscv32gc-linux").as_deref(), Some("riscv32-linux"));
+        assert_eq!(t("armv7-unknown-linux-gnueabihf").as_deref(), Some("armv7-linux"));
+        assert_eq!(t("arm-linux").as_deref(), Some("armv7-linux"));
         assert_eq!(t("sparc-linux"), None);
     }
 }

@@ -82,7 +82,7 @@ pub(crate) const SYSOPS: [SysOp; 6] =
 pub(crate) const LINKAGES: [Linkage; 2] = [Linkage::Export, Linkage::Local];
 
 /// `ryvex_arch_t`.
-pub(crate) const ARCHS: [Arch; 13] = [
+pub(crate) const ARCHS: [Arch; 14] = [
     Arch::X86_64,
     Arch::Aarch64,
     Arch::Riscv64,
@@ -96,6 +96,7 @@ pub(crate) const ARCHS: [Arch; 13] = [
     Arch::Sparc64,
     Arch::I686,
     Arch::Riscv32,
+    Arch::Armv7,
 ];
 
 /// `ryvex_opt_level_t`.

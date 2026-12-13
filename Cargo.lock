@@ -11,6 +11,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ryvex-armv7"
+version = "0.6.0"
+dependencies = [
+ "ryvex-codegen",
+ "ryvex-ir",
+ "ryvex-opt",
+]
+
+[[package]]
 name = "ryvex-c"
 version = "0.6.0"
 dependencies = [
@@ -43,6 +52,7 @@ name = "ryvex-cli"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-armv7",
  "ryvex-c",
  "ryvex-cache",
  "ryvex-codegen",
@@ -79,6 +89,7 @@ name = "ryvex-debug"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-armv7",
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-la64",
@@ -97,6 +108,7 @@ name = "ryvex-fuzz"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-armv7",
  "ryvex-c",
  "ryvex-codegen",
  "ryvex-ir",
@@ -234,6 +246,7 @@ name = "ryvex-sdk"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-armv7",
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-jit",

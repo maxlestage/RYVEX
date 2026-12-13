@@ -1,0 +1,328 @@
+//! The ARMv7 backend of RYVEX: ARMv7-A in the A32 instruction set (words of
+//! 4 bytes, never Thumb), with the floats of VFPv3-D16, the AAPCS-VFP
+//! calling convention of the hard-float EABI, ELF32 objects and static Linux
+//! executables without any other tool.
+//!
+//! # What the code needs of the processor
+//!
+//! ARMv7-A and VFPv3 with 16 `d` registers, nothing more: no integer
+//! division (a division of 32 bits goes through `f64`, see [`lower`]), no
+//! NEON, no `d16` to `d31`. The integer loads and stores of the IR take any
+//! address (ARMv7 does them unaligned, as Linux sets it up); those of floats
+//! go through integer registers.
+//!
+//! # Values
+//!
+//! A `ptr` is a 32-bit address ([`ryvex_codegen::Arch::data_layout`] says so
+//! to the optimizer and the interpreter): 4 bytes in memory, operations
+//! modulo 2^32, never negative. An `i64` is a pair of registers, its low half
+//! and its high half; its division and its conversions to and from floats
+//! call the functions of [`ryvex_codegen::int64`], added to the module that
+//! needs them under the names of [`NAMES`]. Floats are in `d` registers, an
+//! `f32` in the low half of one ([`inst`]).
+//!
+//! # The frame
+//!
+//! `push {fp, lr}`, then `fp` (r11) holds the stack pointer of after the
+//! push: the caller's `fp` at `[fp]`, the return address at `[fp + 4]`, the
+//! arguments on the stack from `[fp + 8]`. Below `fp`, the registers saved
+//! (8 bytes each), the slots and the spill slots (8 bytes each), the
+//! outgoing arguments at the bottom. The stack stays aligned to 8 bytes, as
+//! the AAPCS wants; a slot is aligned to 8 at most.
+//!
+//! # Relocations
+//!
+//! A call is a `bl` (`R_ARM_CALL`, 32 MiB either way), the address of a
+//! symbol a `movw` and a `movt` (`R_ARM_MOVW_ABS_NC`, `R_ARM_MOVT_ABS`): the
+//! executables are not position-independent. The branches inside a function
+//! reach 32 MiB: they never grow.
+//!
+//! # System requests
+//!
+//! `svc #0`, the number in r7: `write`, `read`, `exit_group`, and the 64-bit
+//! time calls (`clock_gettime64`, `clock_nanosleep_time64`), whose structure
+//! is the two `i64` the IR writes and reads; `getrandom`.
+//!
+//! Neither the Swift convention nor unwinding is compiled for ARMv7, and the
+//! machine code of a function is not kept between builds.
+
+pub mod inst;
+pub mod lower;
+
+use inst::*;
+use ryvex_codegen::int64::{Helper, Names};
+use ryvex_codegen::prepare::Prepared;
+use ryvex_codegen::regalloc::{self, Access, Class, MachInst, RegInfo};
+use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
+use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
+
+pub struct Armv7;
+
+/// The names of the functions of [`ryvex_codegen::int64`] on ARMv7.
+pub const NAMES: Names = Names {
+    udivmod: "__ryvex_armv7_udivmod",
+    sdivmod: "__ryvex_armv7_sdivmod",
+    to_f64: "__ryvex_armv7_i64_to_f64",
+    to_f32: "__ryvex_armv7_i64_to_f32",
+    from_f64: "__ryvex_armv7_f64_to_i64",
+};
+
+/// What the allocator may use: the arguments registers first, then the
+/// saved ones (r4 to r10, d8 to d13). r12 and lr, d14 and d15 are kept for
+/// values in memory; r11 is the frame pointer.
+struct Regs;
+
+const INT_REGS: [u8; 11] = [R0, R1, R2, R3, R4, 5, 6, 7, 8, 9, 10];
+
+/// d0 to d13: the arguments registers first.
+const FLOAT_REGS: [u8; 14] =
+    [D0, D0 + 1, D0 + 2, D0 + 3, D0 + 4, D0 + 5, D0 + 6, D0 + 7, D0 + 8, D0 + 9, D0 + 10, D0 + 11, D0 + 12, D0 + 13];
+
+impl RegInfo for Regs {
+    type Inst = Inst;
+
+    fn allocatable(&self, class: Class) -> &[u8] {
+        match class {
+            Class::Int => &INT_REGS,
+            Class::Float => &FLOAT_REGS,
+        }
+    }
+
+    fn scratch(&self, class: Class) -> [u8; 2] {
+        match class {
+            Class::Int => [IP, LR],
+            Class::Float => [D0 + 14, D0 + 15],
+        }
+    }
+
+    fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        let w = if class == Class::Float { Width::D } else { Width::W };
+        Inst::StoreFrame { w, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+
+    fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        let w = if class == Class::Float { Width::D } else { Width::W };
+        Inst::LoadFrame { w, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+}
+
+/// Refuses the results that do not fit in the registers of the convention,
+/// those of `f` and those it reads from its calls (see
+/// [`lower::result_locs`]).
+fn refuse_results(f: &Function) -> Result<()> {
+    let too_many = |types: &[Type]| lower::result_locs(types).is_none();
+    let own: Vec<Type> = f.ret.iter().chain(&f.extra_rets).copied().collect();
+    if too_many(&own) {
+        return Err(Error(format!("@{}: more results than the registers of ARMv7 hold", f.name)));
+    }
+    for b in &f.blocks {
+        for (i, &v) in b.insts.iter().enumerate() {
+            let Some(t) = f.ty(v).filter(|_| f.inst(v).is_call()) else { continue };
+            let mut types = vec![t];
+            types.extend(b.insts[i + 1..].iter().map_while(|&x| match f.inst(x) {
+                I::Result(c, _) if *c == v => f.ty(x),
+                _ => None,
+            }));
+            if too_many(&types) {
+                return Err(Error(format!("@{}: {v} reads more results than the registers of ARMv7 hold", f.name)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compiles one function. A division of `i64`, or a conversion between
+/// `i64` and a float, calls a function of [`ryvex_codegen::int64`], which
+/// [`Armv7`] adds to the object of the module (a function compiled alone
+/// must find it elsewhere).
+pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    if f.uses_swift() {
+        return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
+    }
+    ryvex_codegen::unwind::refuse(f, "ARMv7")?;
+    refuse_results(f)?;
+    let prepared = Prepared::new(f);
+    let mut lowered = lower::lower(&prepared);
+    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    // Every register the code names: the allocator counts those it writes,
+    // not the scratch registers it only reloads into (d14 and d15 are saved
+    // ones).
+    let mut named = alloc.written;
+    for block in &mut lowered.code.blocks {
+        for inst in &mut block.insts {
+            inst.regs(&mut |r, _: Access| named |= 1u128 << r.num());
+        }
+    }
+    // The frame, below fp: the saved registers, slots, spills, each in 8
+    // bytes; the outgoing arguments at the bottom.
+    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| named & (1 << r) != 0).collect();
+    let mut off = -8 * saved.len() as i32;
+    let mut slot_offsets = vec![];
+    for &(size, align) in &lowered.slots {
+        off -= size as i32;
+        off &= !(align.clamp(1, 8) as i32 - 1);
+        slot_offsets.push(off);
+    }
+    off &= !7;
+    let spill_base = off;
+    off -= 8 * alloc.spill_slots as i32;
+    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(8);
+    let frame = Frame { slot_offsets, spill_base, saved, size };
+
+    let mut asm = Asm::new(lowered.code.blocks.len());
+    // Prologue: push {fp, lr}; fp = sp; the frame; the saved registers.
+    asm.word(PUSH_FP_LR);
+    asm.mov(FP, SP);
+    asm.add_imm(SP, SP, -(frame.size as i64));
+    for (i, &r) in frame.saved.iter().enumerate() {
+        let w = if r >= D0 { Width::D } else { Width::W };
+        asm.store_frame(w, r, Frame::saved_offset(i));
+    }
+    let mut map = Recorder::new();
+    for (bi, block) in lowered.code.blocks.iter().enumerate() {
+        asm.block_at[bi] = asm.code.len();
+        let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
+        for (i, inst) in block.insts.iter().enumerate() {
+            map.at(block, i, asm.code.len());
+            asm.emit(inst, &frame, next);
+        }
+        map.at(block, block.insts.len(), asm.code.len());
+    }
+    asm.finish().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
+    map.report(&f.name, asm.code.len());
+    Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 4 })
+}
+
+/// The functions of [`ryvex_codegen::int64`] a function calls.
+fn helpers_of(f: &Function, needed: &mut Vec<Helper>) {
+    for d in &f.insts {
+        let h =
+            match &d.inst {
+                I::Bin(BinOp::SDiv | BinOp::SRem, ..) if d.ty == Some(Type::I64) => Helper::SDivMod,
+                I::Bin(BinOp::UDiv | BinOp::URem, ..) if d.ty == Some(Type::I64) => Helper::UDivMod,
+                I::Cast(CastOp::SIToF | CastOp::UIToF, a) if f.value_type(*a) == Type::I64 => {
+                    if d.ty == Some(Type::F32) { Helper::ToF32 } else { Helper::ToF64 }
+                }
+                I::Cast(CastOp::FToSI | CastOp::FToUI, _) if matches!(d.ty, Some(Type::I64 | Type::Ptr)) => {
+                    Helper::FromF64
+                }
+                _ => continue,
+            };
+        if !needed.contains(&h) {
+            needed.push(h);
+        }
+    }
+}
+
+/// The module with the functions of [`ryvex_codegen::int64`] its functions
+/// call, if any (local to it); `None` when it needs none.
+pub fn with_helpers(module: &Module) -> Option<Module> {
+    let mut needed = vec![];
+    for f in &module.functions {
+        helpers_of(f, &mut needed);
+    }
+    if needed.is_empty() {
+        return None;
+    }
+    NAMES.add_to(module, &needed)
+}
+
+impl Backend for Armv7 {
+    fn arch(&self) -> Arch {
+        Arch::Armv7
+    }
+
+    /// The object has, after the functions of the module, the functions of
+    /// [`ryvex_codegen::int64`] they call.
+    fn compile(&self, module: &Module) -> Result<Object> {
+        let with = with_helpers(module);
+        let module = with.as_ref().unwrap_or(module);
+        let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
+        Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+    }
+}
+
+/// The entry of an executable: calls `main(argc, argv)` with the stack
+/// aligned to 16 bytes, then exits with what it returned.
+pub fn start(main_returns: bool) -> CompiledFunction {
+    let mut asm = Asm::new(0);
+    asm.word(0xe59d_0000); // ldr r0, [sp]: argc
+    asm.word(0xe28d_1004); // add r1, sp, #4: argv
+    asm.word(0xe3cd_d00f); // bic sp, sp, #15
+    asm.li(FP, 0); // no caller frame
+    let call_at = asm.code.len() as u32;
+    asm.word(0xebff_fffe); // bl main
+    if !main_returns {
+        asm.li(R0, 0);
+    }
+    asm.li(R7, 248); // exit_group
+    asm.word(SVC0);
+    asm.word(UDF);
+    CompiledFunction {
+        name: "_start".into(),
+        linkage: Linkage::Export,
+        code: asm.code,
+        relocs: vec![ryvex_codegen::CodeReloc {
+            offset: call_at,
+            kind: ryvex_codegen::RelocKind::ArmCall,
+            symbol: "main".into(),
+            addend: -8,
+        }],
+        align: 4,
+    }
+}
+
+/// Compiles a module that defines `main` into a static Linux executable
+/// (ELF32, for ARM).
+pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
+    let mut module = module.clone();
+    ryvex_codegen::runtime::link_into(&mut module)?;
+    let main = module.function("main").ok_or_else(|| Error("no main function".into()))?;
+    let returns = main.ret.is_some();
+    let mut obj = Armv7.compile(&module)?;
+    obj.functions.insert(0, start(returns));
+    ryvex_codegen::elf::link_executable(&[obj], "_start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helpers_are_added_once() {
+        let m = ryvex_ir::parse::module(
+            "fn @f(i64, i64, f64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:f64 = param 2
+  v3:i64 = sdiv v0, v1
+  v4:f32 = uitofp v3
+  v5:i64 = fptosi v2
+  v6:f64 = fpext v4
+  v7:i64 = fptoui v6
+  v8:i64 = add v5, v7
+  ret v8
+}",
+        )
+        .unwrap();
+        let with = with_helpers(&m).unwrap();
+        let names: Vec<&str> = with.functions.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["f", NAMES.sdivmod, NAMES.to_f32, NAMES.from_f64, NAMES.udivmod]);
+        assert!(with_helpers(&with).is_none());
+        let obj = Armv7.compile(&m).unwrap();
+        assert_eq!(obj.functions.len(), 5);
+    }
+
+    /// The prologue and the epilogue of a function without a frame.
+    #[test]
+    fn prologue_and_epilogue() {
+        let m = ryvex_ir::parse::module("fn @f(i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  ret v0\n}").unwrap();
+        let f = compile_function(&m.functions[0]).unwrap();
+        let words: Vec<u32> = f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // push {fp, lr}; mov fp, sp; ...; mov sp, fp; pop {fp, pc}
+        assert_eq!(words[..2], [PUSH_FP_LR, 0xe1a0_b00d]);
+        assert_eq!(words[words.len() - 2..], [0xe1a0_d00b, POP_FP_PC]);
+    }
+}

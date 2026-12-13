@@ -235,7 +235,11 @@ typedef enum ryvex_arch {
     RYVEX_ARCH_I686 = 11,
     /* 32-bit RISC-V (RV32IMAFD, ELF32, the ILP32D convention): pointers are
      * 4 bytes in memory and addresses are computed modulo 2^32. */
-    RYVEX_ARCH_RISCV32 = 12
+    RYVEX_ARCH_RISCV32 = 12,
+    /* ARMv7-A (A32, VFPv3-D16, ELF32, the AAPCS-VFP convention of the
+     * hard-float EABI): pointers are 4 bytes in memory and addresses are
+     * computed modulo 2^32. */
+    RYVEX_ARCH_ARMV7 = 13
 } ryvex_arch_t;
 
 /* How hard the optimizer works. */
@@ -346,8 +350,8 @@ ryvex_status_t ryvex_module_verify(const ryvex_module_t *m);
  * longer valid (see IDS above). The optimizer reads the bytes of constant
  * data as a little-endian target does: a module meant for a big-endian
  * target (RYVEX_ARCH_S390X, RYVEX_ARCH_MIPS64, RYVEX_ARCH_PPC64 or
- * RYVEX_ARCH_SPARC64), or for one of 32-bit pointers (RYVEX_ARCH_I686 or
- * RYVEX_ARCH_RISCV32), is given to ryvex_compile as it is, which optimizes a copy for the byte order
+ * RYVEX_ARCH_SPARC64), or for one of 32-bit pointers (RYVEX_ARCH_I686,
+ * RYVEX_ARCH_RISCV32 or RYVEX_ARCH_ARMV7), is given to ryvex_compile as it is, which optimizes a copy for the byte order
  * and the pointers of its target. */
 ryvex_status_t ryvex_module_optimize(ryvex_module_t *m, ryvex_opt_level_t level);
 

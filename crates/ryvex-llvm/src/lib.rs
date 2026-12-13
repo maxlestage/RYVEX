@@ -146,6 +146,7 @@ pub fn triple_arch(triple: &str) -> Option<Arch> {
         "aarch64" | "arm64" => Some(Arch::Aarch64),
         "riscv64" => Some(Arch::Riscv64),
         "riscv32" => Some(Arch::Riscv32),
+        "armv7" | "armv7a" | "armv7l" => Some(Arch::Armv7),
         "loongarch64" => Some(Arch::Loongarch64),
         "powerpc64le" | "ppc64le" => Some(Arch::Ppc64le),
         "mips64el" => Some(Arch::Mips64el),

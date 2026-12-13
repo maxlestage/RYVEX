@@ -1,0 +1,1634 @@
+//! Instruction selection: from the IR to ARMv7 instructions on virtual
+//! registers.
+//!
+//! How values live in registers:
+//!
+//! - `i8` and `i16` are zero-extended in a 32-bit register: operations that
+//!   could set the upper bits (add, sub, mul, shl, neg, not, signed
+//!   division) clear them after;
+//! - `i32` and `ptr` fill a register (a `ptr` is a 32-bit address, never
+//!   negative: its signed operations are unsigned ones, and a shift by 32 or
+//!   more leaves 0, as the shifts by a register do);
+//! - `i64` is a pair of registers, the low half and the high half: carries
+//!   by the flags (`adds`/`adc`, `subs`/`sbc`), products by `umull`, shifts
+//!   by a variable count without branches (a shift by a register of 32 or
+//!   more gives 0). Its divisions and its conversions to and from floats call
+//!   functions of [`ryvex_codegen::int64`];
+//! - `f32` and `f64` are in `d` registers, an `f32` in the low half.
+//!
+//! ARMv7-A has no integer division (only some of its processors do): a
+//! division of 32 bits divides the two integers converted to `f64`, exactly,
+//! and truncates the quotient (an integer of 32 bits over another, the
+//! error of the rounding is below the distance to the next integer); the
+//! remainder is `a - q * b`. Division by zero and `MIN / -1` trap first.
+//!
+//! The loads and stores of floats go through integer registers: `ldr` and
+//! `str` take any address, `vldr` and `vstr` a multiple of 4 only.
+//!
+//! The AAPCS-VFP convention: integers in r0 to r3, an `i64` in an even pair
+//! (r0:r1 or r2:r3) or on the stack aligned to 8, never split; an `f32` in
+//! the first free `s` register of s0 to s15 (filling a hole left by an
+//! `f64`), an `f64` in the first free `d` of d0 to d7; once a float does not
+//! fit, every other float goes on the stack. A result is in r0 (r0 and r1
+//! for an `i64`), s0 or d0. Further results (the IR's `result`), which C
+//! does not have, follow in the registers left of r0 to r3 and in d1 to d7
+//! (one `d` each, an `f32` in its low half), then on the stack after the
+//! arguments, where the caller leaves room for them.
+
+use crate::NAMES;
+use crate::inst::*;
+use ryvex_codegen::int64::Helper;
+use ryvex_codegen::prepare::Prepared;
+use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
+use ryvex_codegen::srcmap::{Marks, Origin};
+use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+
+pub struct Lowered {
+    pub code: VCode<Inst>,
+    /// (size, alignment) of the slots of the IR.
+    pub slots: Vec<(u32, u32)>,
+    /// Bytes of arguments, and of results on the stack, of the calls of the
+    /// function.
+    pub outgoing: u32,
+}
+
+fn class(t: Type) -> Class {
+    if t.is_float() { Class::Float } else { Class::Int }
+}
+
+/// Where a part of an argument or a result is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// An integer register: the whole value, or one of the words of an
+    /// `i64`.
+    Gpr(u8),
+    /// An `s` register (0 to 15): an `f32`.
+    S(u8),
+    /// A `d` register (0 to 7): an `f64`.
+    D(u8),
+    /// The stack, this many bytes above the stack pointer of the call: the
+    /// whole value (a float), or a word.
+    Stack(u32),
+}
+
+/// The AAPCS-VFP convention: where each argument goes (the words of an
+/// `i64`, low first), and the bytes they take on the stack.
+pub fn classify(types: &[Type]) -> (Vec<Vec<Part>>, u32) {
+    let (mut ncrn, mut stack) = (0u8, 0u32);
+    // The `s` registers taken; all once a float went to the stack.
+    let mut taken = [false; 16];
+    let locs = types
+        .iter()
+        .map(|&t| match t {
+            Type::F32 => match taken.iter().position(|&x| !x) {
+                Some(s) => {
+                    taken[s] = true;
+                    vec![Part::S(s as u8)]
+                }
+                None => {
+                    stack += 4;
+                    vec![Part::Stack(stack - 4)]
+                }
+            },
+            Type::F64 => match (0..8).find(|&d| !taken[2 * d] && !taken[2 * d + 1]) {
+                Some(d) => {
+                    taken[2 * d] = true;
+                    taken[2 * d + 1] = true;
+                    vec![Part::D(d as u8)]
+                }
+                None => {
+                    taken = [true; 16];
+                    stack = stack.next_multiple_of(8) + 8;
+                    vec![Part::Stack(stack - 8)]
+                }
+            },
+            Type::I64 => {
+                ncrn = ncrn.next_multiple_of(2);
+                if ncrn <= 2 {
+                    ncrn += 2;
+                    vec![Part::Gpr(R0 + ncrn - 2), Part::Gpr(R0 + ncrn - 1)]
+                } else {
+                    ncrn = 4;
+                    stack = stack.next_multiple_of(8) + 8;
+                    vec![Part::Stack(stack - 8), Part::Stack(stack - 4)]
+                }
+            }
+            _ if ncrn < 4 => {
+                ncrn += 1;
+                vec![Part::Gpr(R0 + ncrn - 1)]
+            }
+            _ => {
+                stack += 4;
+                vec![Part::Stack(stack - 4)]
+            }
+        })
+        .collect();
+    (locs, stack)
+}
+
+/// Where the results of a function are: integers in r0 to r3 (an `i64` in
+/// two of them), then each float, or each integer left, in the next of d0 to
+/// d7 (an `f32` or a word in the low half, an `i64` in the whole register).
+/// `None` when they do not fit: such a function is refused, since a caller
+/// that reads only the first results could not reserve the place of the
+/// others on its stack.
+pub fn result_locs(types: &[Type]) -> Option<Vec<Vec<Part>>> {
+    let (mut ni, mut nd) = (0u8, 0u8);
+    let mut next_d = || {
+        nd += 1;
+        (nd <= 8).then_some(nd - 1)
+    };
+    types
+        .iter()
+        .map(|&t| match t {
+            Type::I64 if ni <= 2 => {
+                ni += 2;
+                Some(vec![Part::Gpr(R0 + ni - 2), Part::Gpr(R0 + ni - 1)])
+            }
+            Type::I64 | Type::F64 => next_d().map(|d| vec![Part::D(d)]),
+            Type::F32 => next_d().map(|d| vec![Part::S(2 * d)]),
+            _ if ni < 4 => {
+                ni += 1;
+                Some(vec![Part::Gpr(R0 + ni - 1)])
+            }
+            _ => next_d().map(|d| vec![Part::S(2 * d)]),
+        })
+        .collect()
+}
+
+/// A value at a call: a word (an integer of 32 bits or less, or a `ptr`),
+/// the two words of an `i64`, a float.
+#[derive(Clone, Copy, Debug)]
+enum Opnd {
+    Word(Reg),
+    Pair(Reg, Reg),
+    F32(Reg),
+    F64(Reg),
+}
+
+impl Opnd {
+    /// The type the convention places it as.
+    fn ty(self) -> Type {
+        match self {
+            Opnd::Word(_) => Type::I32,
+            Opnd::Pair(..) => Type::I64,
+            Opnd::F32(_) => Type::F32,
+            Opnd::F64(_) => Type::F64,
+        }
+    }
+}
+
+/// The physical `d` register of a part in float registers.
+fn dphys(p: Part) -> Reg {
+    match p {
+        Part::S(s) => Reg::phys(D0 + s / 2),
+        Part::D(d) => Reg::phys(D0 + d),
+        _ => unreachable!("a part in a float register"),
+    }
+}
+
+struct Lower<'a> {
+    p: &'a Prepared,
+    code: VCode<Inst>,
+    lo: Vec<Option<Reg>>,
+    hi: Vec<Option<Reg>>,
+    slots: Vec<(u32, u32)>,
+    out: Vec<Inst>,
+    outgoing: u32,
+    /// Comparisons folded into the branch that reads them.
+    fused: Vec<bool>,
+}
+
+pub fn lower(p: &Prepared) -> Lowered {
+    let f = &p.func;
+    let mut l = Lower {
+        p,
+        code: VCode { blocks: vec![], classes: vec![] },
+        lo: vec![None; f.insts.len()],
+        hi: vec![None; f.insts.len()],
+        slots: vec![],
+        out: vec![],
+        outgoing: 0,
+        fused: vec![false; f.insts.len()],
+    };
+    for (bi, &b) in p.order.iter().enumerate() {
+        let mut marks = Marks::of(b);
+        if bi == 0 {
+            l.params();
+        }
+        let data = f.block(b);
+        if let Term::Br(c, ..) = data.term
+            && let I::Icmp(..) = f.inst(c)
+            && p.uses[c.index()] == 1
+            && data.insts.contains(&c)
+        {
+            l.fused[c.index()] = true;
+        }
+        for &v in &data.insts {
+            if !l.fused[v.index()] {
+                marks.mark(&l.out, Origin::Inst(v));
+                l.inst(v);
+            }
+        }
+        marks.mark(&l.out, Origin::Term(b));
+        l.term(b);
+        let succs = data.term.successors().iter().map(|s| p.cfg.order[s.index()]).collect();
+        let insts = std::mem::take(&mut l.out);
+        l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
+    }
+    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing }
+}
+
+impl Lower<'_> {
+    fn ty(&self, v: Value) -> Type {
+        self.p.func.value_type(v)
+    }
+
+    /// The register of a value; the low half of an `i64`.
+    fn reg(&mut self, v: Value) -> Reg {
+        if let Some(r) = self.lo[v.index()] {
+            return r;
+        }
+        let r = self.code.new_reg(class(self.ty(v)));
+        self.lo[v.index()] = Some(r);
+        r
+    }
+
+    /// The two halves of an `i64`.
+    fn pair(&mut self, v: Value) -> (Reg, Reg) {
+        let lo = self.reg(v);
+        if let Some(r) = self.hi[v.index()] {
+            return (lo, r);
+        }
+        let r = self.code.new_reg(Class::Int);
+        self.hi[v.index()] = Some(r);
+        (lo, r)
+    }
+
+    fn itmp(&mut self) -> Reg {
+        self.code.new_reg(Class::Int)
+    }
+
+    fn ftmp(&mut self) -> Reg {
+        self.code.new_reg(Class::Float)
+    }
+
+    fn e(&mut self, i: Inst) {
+        self.out.push(i)
+    }
+
+    fn block_index(&self, b: Block) -> usize {
+        self.p.cfg.order[b.index()]
+    }
+
+    /// The bits a value of type `t` holds: those of the type, 32 for a
+    /// `ptr`.
+    fn mask(t: Type) -> u64 {
+        if t == Type::Ptr { 0xffff_ffff } else { t.mask() }
+    }
+
+    /// The constant of a value, its bits above the type cleared.
+    fn konst(&self, v: Value) -> Option<u64> {
+        match self.p.func.inst(v) {
+            I::Iconst(x) => Some(x & Lower::mask(self.ty(v))),
+            _ => None,
+        }
+    }
+
+    fn li(&mut self, dst: Reg, k: u32) {
+        self.e(Inst::LoadImm { dst, imm: k })
+    }
+
+    /// A register holding `k`.
+    fn const_reg(&mut self, k: u32) -> Reg {
+        let r = self.itmp();
+        self.li(r, k);
+        r
+    }
+
+    /// A second operand of `k`: the constant when an instruction holds it.
+    fn op2_const(&mut self, k: u32) -> Op2 {
+        if imm_fits(k).is_some() { Op2::Imm(k) } else { Op2::Reg(self.const_reg(k)) }
+    }
+
+    /// The second operand of a value of 32 bits or less.
+    fn op2(&mut self, v: Value) -> Op2 {
+        match self.konst(v) {
+            Some(k) if imm_fits(k as u32).is_some() => Op2::Imm(k as u32),
+            _ => Op2::Reg(self.reg(v)),
+        }
+    }
+
+    fn alu(&mut self, op: AluOp, dst: Reg, a: Reg, b: Op2) {
+        self.e(Inst::Alu { op, s: false, dst, a, b })
+    }
+
+    /// `op` into a new register.
+    fn alu_t(&mut self, op: AluOp, a: Reg, b: Op2) -> Reg {
+        let d = self.itmp();
+        self.alu(op, d, a, b);
+        d
+    }
+
+    fn mov(&mut self, dst: Reg, src: Reg) {
+        self.e(Inst::Mov { dst, src })
+    }
+
+    fn mov_t(&mut self, t: Type, dst: Reg, src: Reg) {
+        if t.is_float() { self.e(Inst::FMov { dst, src }) } else { self.mov(dst, src) }
+    }
+
+    /// `dst = src` shifted by a constant (0 is a copy).
+    fn shift_imm(&mut self, dst: Reg, src: Reg, sh: Shift, k: u32) {
+        if k == 0 {
+            self.mov(dst, src)
+        } else {
+            self.e(Inst::MovOp { not: false, dst, src: Op2::Shifted(src, sh, k as u8) })
+        }
+    }
+
+    fn shift_imm_t(&mut self, src: Reg, sh: Shift, k: u32) -> Reg {
+        let d = self.itmp();
+        self.shift_imm(d, src, sh, k);
+        d
+    }
+
+    fn shift_reg_t(&mut self, op: Shift, src: Reg, amount: Reg) -> Reg {
+        let d = self.itmp();
+        self.e(Inst::ShiftReg { op, dst: d, src, amount });
+        d
+    }
+
+    /// Clears the bits of `src` above `bits`, into `dst`.
+    fn zext(&mut self, dst: Reg, src: Reg, bits: u32) {
+        match bits {
+            8 => self.e(Inst::Ext { op: Ext::Uxtb, dst, src }),
+            16 => self.e(Inst::Ext { op: Ext::Uxth, dst, src }),
+            _ => self.mov(dst, src),
+        }
+    }
+
+    /// The low `bits` of `src` sign-extended to 32 bits, into `dst`.
+    fn sext(&mut self, dst: Reg, src: Reg, bits: u32) {
+        match bits {
+            8 => self.e(Inst::Ext { op: Ext::Sxtb, dst, src }),
+            16 => self.e(Inst::Ext { op: Ext::Sxth, dst, src }),
+            _ => self.mov(dst, src),
+        }
+    }
+
+    fn sext_t(&mut self, src: Reg, bits: u32) -> Reg {
+        let d = self.itmp();
+        self.sext(d, src, bits);
+        d
+    }
+
+    /// Clears the bits above an `i8` or an `i16` in `d`.
+    fn narrow(&mut self, d: Reg, t: Type) {
+        if matches!(t, Type::I8 | Type::I16) {
+            self.zext(d, d, t.bits())
+        }
+    }
+
+    /// `base + off` as a base and an offset that a load or a store of
+    /// `op` holds, as for the offsets `off` and `off + extra`.
+    fn address(&mut self, base: Reg, off: i32, op: MemOp, extra: i32) -> (Reg, i32) {
+        if op.fits(off) && op.fits(off.wrapping_add(extra)) {
+            return (base, off);
+        }
+        let k = self.op2_add(off as u32);
+        let d = self.itmp();
+        match k {
+            (true, b) => self.alu(AluOp::Sub, d, base, b),
+            (false, b) => self.alu(AluOp::Add, d, base, b),
+        }
+        (d, 0)
+    }
+
+    /// `k` as an operand to add, or (true) to subtract.
+    fn op2_add(&mut self, k: u32) -> (bool, Op2) {
+        if imm_fits(k).is_some() {
+            (false, Op2::Imm(k))
+        } else if imm_fits(k.wrapping_neg()).is_some() {
+            (true, Op2::Imm(k.wrapping_neg()))
+        } else {
+            (false, Op2::Reg(self.const_reg(k)))
+        }
+    }
+
+    fn load(&mut self, op: MemOp, dst: Reg, base: Reg, off: i32) {
+        self.e(Inst::Load { op, dst, base, off })
+    }
+
+    fn store(&mut self, op: MemOp, src: Reg, base: Reg, off: i32) {
+        self.e(Inst::Store { op, src, base, off })
+    }
+
+    /// The bits of an `f64`, as two words.
+    fn f64_to_words(&mut self, src: Reg) -> (Reg, Reg) {
+        let (lo, hi) = (self.itmp(), self.itmp());
+        self.e(Inst::MovFI { high: false, dst: lo, src });
+        self.e(Inst::MovFI { high: true, dst: hi, src });
+        (lo, hi)
+    }
+
+    /// A value as a call passes it.
+    fn opnd(&mut self, v: Value) -> Opnd {
+        match self.ty(v) {
+            Type::I64 => {
+                let (lo, hi) = self.pair(v);
+                Opnd::Pair(lo, hi)
+            }
+            Type::F32 => Opnd::F32(self.reg(v)),
+            Type::F64 => Opnd::F64(self.reg(v)),
+            _ => Opnd::Word(self.reg(v)),
+        }
+    }
+
+    /// A float into a part in float registers, where the part is:
+    /// the whole `d` register, or its high half.
+    fn put_in_float_part(&mut self, p: Part, src: Reg) -> Reg {
+        let d = dphys(p);
+        match p {
+            Part::S(s) if s % 2 == 1 => self.e(Inst::FInsertHigh { dst: d, src }),
+            _ => self.e(Inst::FMov { dst: d, src }),
+        }
+        d
+    }
+
+    /// A float from a part in float registers.
+    fn take_from_float_part(&mut self, dst: Reg, p: Part) {
+        let src = dphys(p);
+        match p {
+            Part::S(s) if s % 2 == 1 => self.e(Inst::FExtractHigh { dst, src }),
+            _ => self.e(Inst::FMov { dst, src }),
+        }
+    }
+
+    fn params(&mut self) {
+        let f = &self.p.func;
+        let (locs, _) = classify(&f.params);
+        let params: Vec<(Value, u32)> = f
+            .block(f.entry())
+            .insts
+            .iter()
+            .filter_map(|&v| match f.inst(v) {
+                I::Param(i) => Some((v, *i)),
+                _ => None,
+            })
+            .collect();
+        // Every parameter leaves its register before anything else runs.
+        for (v, i) in params {
+            let t = self.ty(v);
+            let parts = locs[i as usize].clone();
+            match (t, &parts[..]) {
+                (Type::F32 | Type::F64, &[p @ (Part::S(_) | Part::D(_))]) => {
+                    let d = self.reg(v);
+                    self.take_from_float_part(d, p);
+                }
+                (Type::F32 | Type::F64, &[Part::Stack(at)]) => {
+                    let w = if t == Type::F64 { Width::D } else { Width::S };
+                    let d = self.reg(v);
+                    self.e(Inst::LoadFrame { w, dst: d, at: FrameRef::InArgAt(at) });
+                }
+                _ => {
+                    let words: Vec<Reg> = parts
+                        .iter()
+                        .map(|&p| {
+                            let w = self.itmp();
+                            match p {
+                                Part::Gpr(r) => self.mov(w, Reg::phys(r)),
+                                Part::Stack(at) => {
+                                    self.e(Inst::LoadFrame { w: Width::W, dst: w, at: FrameRef::InArgAt(at) })
+                                }
+                                _ => unreachable!("a word in a float register"),
+                            }
+                            w
+                        })
+                        .collect();
+                    if t == Type::I64 {
+                        let (lo, hi) = self.pair(v);
+                        self.mov(lo, words[0]);
+                        self.mov(hi, words[1]);
+                    } else {
+                        let d = self.reg(v);
+                        self.mov(d, words[0]);
+                        self.narrow(d, t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A call: the arguments in their registers and on the stack, then the
+    /// results taken from theirs, each with the type of its value.
+    fn call(&mut self, args: Vec<Opnd>, target: Result<String, Reg>, results: &[(Opnd, Type)]) {
+        let types: Vec<Type> = args.iter().map(|a| a.ty()).collect();
+        let (locs, args_bytes) = classify(&types);
+        let rtypes: Vec<Type> = results.iter().map(|r| r.0.ty()).collect();
+        let rlocs = result_locs(&rtypes).expect("results refused before lowering");
+        self.outgoing = self.outgoing.max(args_bytes);
+        // The stack first, then the registers: nothing runs between these
+        // moves and the call. The `d` registers are written whole before the
+        // high halves of some take an `f32`.
+        let mut moves: Vec<(Part, Reg)> = vec![];
+        for (&a, parts) in args.iter().zip(&locs) {
+            match (a, &parts[..]) {
+                (Opnd::F32(r) | Opnd::F64(r), &[p]) => moves.push((p, r)),
+                (Opnd::Pair(lo, hi), &[p, q]) => moves.extend([(p, lo), (q, hi)]),
+                (Opnd::Word(r), &[p]) => moves.push((p, r)),
+                _ => unreachable!("the place of an argument"),
+            }
+        }
+        for (&(p, src), a) in moves.iter().zip(args.iter().flat_map(|&a| match a {
+            Opnd::Pair(..) => vec![a, a],
+            _ => vec![a],
+        })) {
+            if let Part::Stack(off) = p {
+                let w = match a {
+                    Opnd::F32(_) => Width::S,
+                    Opnd::F64(_) => Width::D,
+                    _ => Width::W,
+                };
+                self.e(Inst::StoreFrame { w, src, at: FrameRef::OutArg(off) });
+            }
+        }
+        let mut arg_regs = vec![];
+        let high_halves = |p: &Part| matches!(p, Part::S(s) if s % 2 == 1);
+        for &(p, src) in moves.iter().filter(|m| !high_halves(&m.0)).chain(moves.iter().filter(|m| high_halves(&m.0))) {
+            let r = match p {
+                Part::Gpr(g) => {
+                    self.mov(Reg::phys(g), src);
+                    Reg::phys(g)
+                }
+                Part::S(_) | Part::D(_) => self.put_in_float_part(p, src),
+                Part::Stack(_) => continue,
+            };
+            if !arg_regs.contains(&r) {
+                arg_regs.push(r);
+            }
+        }
+        let mut rets: Vec<Reg> = vec![];
+        for p in rlocs.iter().flatten() {
+            let r = match *p {
+                Part::Gpr(r) => Reg::phys(r),
+                Part::S(_) | Part::D(_) => dphys(*p),
+                Part::Stack(_) => unreachable!("results are in registers"),
+            };
+            if !rets.contains(&r) {
+                rets.push(r);
+            }
+        }
+        match target {
+            Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets }),
+            Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets }),
+        }
+        for (&(o, t), parts) in results.iter().zip(&rlocs) {
+            self.take_result(o, t, parts);
+        }
+    }
+
+    /// A result of a call, from where the convention leaves it.
+    fn take_result(&mut self, o: Opnd, t: Type, parts: &[Part]) {
+        match (o, parts) {
+            (Opnd::F32(d) | Opnd::F64(d), &[p @ (Part::S(_) | Part::D(_))]) => self.take_from_float_part(d, p),
+            (Opnd::Pair(lo, hi), &[Part::Gpr(a), Part::Gpr(b)]) => {
+                self.mov(lo, Reg::phys(a));
+                self.mov(hi, Reg::phys(b));
+            }
+            (Opnd::Pair(lo, hi), &[p @ Part::D(_)]) => {
+                self.e(Inst::MovFI { high: false, dst: lo, src: dphys(p) });
+                self.e(Inst::MovFI { high: true, dst: hi, src: dphys(p) });
+            }
+            (Opnd::Word(d), &[p]) => {
+                match p {
+                    Part::Gpr(r) => self.mov(d, Reg::phys(r)),
+                    _ => self.e(Inst::MovFI { high: false, dst: d, src: dphys(p) }),
+                }
+                self.narrow(d, t);
+            }
+            _ => unreachable!("the place of a result"),
+        }
+    }
+
+    /// The results of a call: its own value, then those `result` reads
+    /// after it.
+    fn call_results(&mut self, v: Value, ret: Option<Type>) -> Vec<(Opnd, Type)> {
+        let f = &self.p.func;
+        let mut values: Vec<Value> = vec![];
+        if ret.is_some() {
+            values.push(v);
+            let block = f.blocks.iter().find(|b| b.insts.contains(&v)).expect("placed");
+            let at = block.insts.iter().position(|&x| x == v).expect("placed");
+            let mut extra: Vec<(u32, Value)> = block.insts[at + 1..]
+                .iter()
+                .map_while(|&x| match f.inst(x) {
+                    I::Result(c, n) if *c == v => Some((*n, x)),
+                    _ => None,
+                })
+                .collect();
+            extra.sort();
+            values.extend(extra.into_iter().map(|(_, x)| x));
+        }
+        values.into_iter().map(|x| (self.opnd(x), self.ty(x))).collect()
+    }
+
+    /// Calls a function of [`ryvex_codegen::int64`].
+    fn helper(&mut self, h: Helper, args: Vec<Opnd>, result: Opnd, t: Type) {
+        self.call(args, Ok(NAMES.name(h).into()), &[(result, t)])
+    }
+
+    fn inst(&mut self, v: Value) {
+        let f = &self.p.func;
+        let t = f.ty(v);
+        match f.inst(v).clone() {
+            // Results are taken with their call, extra results at `ret`.
+            I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
+            I::LandingPad { .. } | I::TypeId(_) | I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::Iconst(x) => {
+                let t = t.expect("typed");
+                let x = x & Lower::mask(t);
+                if t == Type::I64 {
+                    let (lo, hi) = self.pair(v);
+                    self.li(lo, x as u32);
+                    self.li(hi, (x >> 32) as u32);
+                } else {
+                    let d = self.reg(v);
+                    self.li(d, x as u32)
+                }
+            }
+            I::Fconst(x) => {
+                let d = self.reg(v);
+                if t == Some(Type::F64) {
+                    let bits = x.to_bits();
+                    let (lo, hi) = (self.const_reg(bits as u32), self.const_reg((bits >> 32) as u32));
+                    self.e(Inst::MovIF64 { dst: d, lo, hi })
+                } else {
+                    let src = self.const_reg((x as f32).to_bits());
+                    self.e(Inst::MovIF { dst: d, src })
+                }
+            }
+            I::Copy(a) => {
+                let t = t.expect("typed");
+                if t == Type::I64 {
+                    let ((dl, dh), (al, ah)) = (self.pair(v), self.pair(a));
+                    self.mov(dl, al);
+                    self.mov(dh, ah);
+                } else {
+                    let (d, a) = (self.reg(v), self.reg(a));
+                    self.mov_t(t, d, a)
+                }
+            }
+            I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Unary(op, a) => self.unary(v, op, a),
+            I::Icmp(c, a, b) => {
+                let cond = self.compare(c, a, b);
+                let d = self.reg(v);
+                self.set_cond(d, cond)
+            }
+            I::Fcmp(c, a, b) => {
+                let double = self.ty(a) == Type::F64;
+                let (ra, rb) = (self.reg(a), self.reg(b));
+                self.e(Inst::FCmp { double, a: ra, b: rb });
+                // An unordered comparison sets C and V: false but for `ne`.
+                let cond = match c {
+                    FCond::Eq => Cond::Eq,
+                    FCond::Ne => Cond::Ne,
+                    FCond::Lt => Cond::Mi,
+                    FCond::Le => Cond::Ls,
+                    FCond::Gt => Cond::Gt,
+                    FCond::Ge => Cond::Ge,
+                };
+                let d = self.reg(v);
+                self.set_cond(d, cond)
+            }
+            I::Cast(op, a) => self.cast(v, op, a),
+            I::Select(c, a, b) => self.select(v, c, a, b),
+            I::Load(a, off) => {
+                let t = t.expect("typed");
+                let base = self.reg(a);
+                match t {
+                    Type::I64 | Type::F64 => {
+                        let (base, off) = self.address(base, off, MemOp::Word, 4);
+                        let (lo, hi) = if t == Type::I64 { self.pair(v) } else { (self.itmp(), self.itmp()) };
+                        self.load(MemOp::Word, lo, base, off);
+                        self.load(MemOp::Word, hi, base, off + 4);
+                        if t == Type::F64 {
+                            let d = self.reg(v);
+                            self.e(Inst::MovIF64 { dst: d, lo, hi })
+                        }
+                    }
+                    Type::F32 => {
+                        let (base, off) = self.address(base, off, MemOp::Word, 0);
+                        let w = self.itmp();
+                        self.load(MemOp::Word, w, base, off);
+                        let d = self.reg(v);
+                        self.e(Inst::MovIF { dst: d, src: w })
+                    }
+                    _ => {
+                        let op = match t {
+                            Type::I8 => MemOp::Byte,
+                            Type::I16 => MemOp::Half,
+                            _ => MemOp::Word,
+                        };
+                        let (base, off) = self.address(base, off, op, 0);
+                        let d = self.reg(v);
+                        self.load(op, d, base, off)
+                    }
+                }
+            }
+            I::Store(x, a, off) => {
+                let tx = self.ty(x);
+                let base = self.reg(a);
+                match tx {
+                    Type::I64 | Type::F64 => {
+                        let (lo, hi) = if tx == Type::I64 {
+                            self.pair(x)
+                        } else {
+                            let r = self.reg(x);
+                            self.f64_to_words(r)
+                        };
+                        let (base, off) = self.address(base, off, MemOp::Word, 4);
+                        self.store(MemOp::Word, lo, base, off);
+                        self.store(MemOp::Word, hi, base, off + 4);
+                    }
+                    Type::F32 => {
+                        let r = self.reg(x);
+                        let w = self.itmp();
+                        self.e(Inst::MovFI { high: false, dst: w, src: r });
+                        let (base, off) = self.address(base, off, MemOp::Word, 0);
+                        self.store(MemOp::Word, w, base, off)
+                    }
+                    _ => {
+                        let op = match tx {
+                            Type::I8 => MemOp::Byte,
+                            Type::I16 => MemOp::Half,
+                            _ => MemOp::Word,
+                        };
+                        let src = self.reg(x);
+                        let (base, off) = self.address(base, off, op, 0);
+                        self.store(op, src, base, off)
+                    }
+                }
+            }
+            I::Slot { size, align } => {
+                self.slots.push((size, align));
+                let d = self.reg(v);
+                self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(self.slots.len() as u32 - 1) })
+            }
+            I::Addr(sym) => {
+                let d = self.reg(v);
+                self.e(Inst::LeaSym { dst: d, sym })
+            }
+            I::Call(callee, args, _) => {
+                let args = args.iter().map(|&a| self.opnd(a)).collect();
+                let results = self.call_results(v, t);
+                self.call(args, Ok(callee), &results)
+            }
+            I::CallInd(p, args, _) => {
+                let target = self.reg(p);
+                let args = args.iter().map(|&a| self.opnd(a)).collect();
+                let results = self.call_results(v, t);
+                self.call(args, Err(target), &results)
+            }
+            I::Sys(op, args) => self.sys(v, op, &args),
+        }
+    }
+
+    /// `d` = 1 when the flags say `cond`, else 0.
+    fn set_cond(&mut self, d: Reg, cond: Cond) {
+        self.li(d, 0);
+        self.e(Inst::MovCond { cond, dst: d, src: Op2::Imm(1) })
+    }
+
+    fn sys(&mut self, v: Value, op: SysOp, args: &[Value]) {
+        // Linux on ARM (EABI): the number in r7, the arguments from r0 (the
+        // low half of an `i64`), the result in r0. The clock and the sleep
+        // are those of 64-bit times (`clock_gettime64`,
+        // `clock_nanosleep_time64`), whose structure is two `i64`, as the IR
+        // has it.
+        let regs: Vec<Reg> = args.iter().map(|&a| self.reg(a)).collect();
+        let (nr, dests, consts): (u32, &[u8], &[(u8, u32)]) = match op {
+            SysOp::Write => (4, &[R0, R1, R2], &[]),
+            SysOp::Exit => (248, &[R0], &[]),
+            SysOp::Read => (3, &[R0, R1, R2], &[]),
+            SysOp::Clock => (403, &[R0, R1], &[]),
+            // The monotonic clock, a relative time, no time left asked.
+            SysOp::Sleep => (407, &[R2], &[(R0, 1), (R1, 0), (R3, 0)]),
+            // getrandom, without flags.
+            SysOp::Random => (384, &[R0, R1], &[(R2, 0)]),
+        };
+        let mut used = vec![];
+        for (&r, &p) in regs.iter().zip(dests) {
+            self.mov(Reg::phys(p), r);
+            used.push(Reg::phys(p));
+        }
+        for &(p, k) in consts {
+            self.li(Reg::phys(p), k);
+            used.push(Reg::phys(p));
+        }
+        self.li(Reg::phys(R7), nr);
+        used.push(Reg::phys(R7));
+        self.e(Inst::Svc { args: used, rets: vec![Reg::phys(R0)] });
+        if op == SysOp::Exit {
+            return self.e(Inst::Trap);
+        }
+        let (lo, hi) = self.pair(v);
+        self.mov(lo, Reg::phys(R0));
+        self.shift_imm(hi, lo, Shift::Asr, 31);
+    }
+
+    /// An operand of a signed comparison: `i8` and `i16` sign-extended first.
+    fn signed_operand(&mut self, v: Value) -> Reg {
+        let t = self.ty(v);
+        let r = self.reg(v);
+        if t.bits() >= 32 { r } else { self.sext_t(r, t.bits()) }
+    }
+
+    /// Sets the flags for `a c b`; the condition to read them with.
+    fn compare(&mut self, c: ICond, a: Value, b: Value) -> Cond {
+        let t = self.ty(a);
+        if t == Type::I64 {
+            return self.compare64(c, a, b);
+        }
+        // A `ptr` is never negative.
+        let c = if t == Type::Ptr { unsigned(c) } else { c };
+        let signed = matches!(c, ICond::Slt | ICond::Sle | ICond::Sgt | ICond::Sge);
+        let ra = if signed { self.signed_operand(a) } else { self.reg(a) };
+        // The constant as the register of `b` holds it, sign-extended for a
+        // signed comparison of a narrow type.
+        let k = self.konst(b).map(|k| if signed { t.sext(k) as u32 } else { k as u32 });
+        let (neg, rb) = match k {
+            Some(k) if imm_fits(k).is_some() => (false, Op2::Imm(k)),
+            Some(k) if imm_fits(k.wrapping_neg()).is_some() => (true, Op2::Imm(k.wrapping_neg())),
+            _ => (false, Op2::Reg(if signed { self.signed_operand(b) } else { self.reg(b) })),
+        };
+        self.e(Inst::Cmp { cond: Cond::Al, neg, a: ra, b: rb });
+        match c {
+            ICond::Eq => Cond::Eq,
+            ICond::Ne => Cond::Ne,
+            ICond::Slt => Cond::Lt,
+            ICond::Sle => Cond::Le,
+            ICond::Sgt => Cond::Gt,
+            ICond::Sge => Cond::Ge,
+            ICond::Ult => Cond::Lo,
+            ICond::Ule => Cond::Ls,
+            ICond::Ugt => Cond::Hi,
+            ICond::Uge => Cond::Hs,
+        }
+    }
+
+    /// A comparison of two `i64`: equality by the two halves, the others by
+    /// the flags of the subtraction of 64 bits.
+    fn compare64(&mut self, c: ICond, a: Value, b: Value) -> Cond {
+        let ((al, ah), (bl, bh)) = (self.pair(a), self.pair(b));
+        if matches!(c, ICond::Eq | ICond::Ne) {
+            self.e(Inst::Cmp { cond: Cond::Al, neg: false, a: al, b: Op2::Reg(bl) });
+            self.e(Inst::Cmp { cond: Cond::Eq, neg: false, a: ah, b: Op2::Reg(bh) });
+            return if c == ICond::Eq { Cond::Eq } else { Cond::Ne };
+        }
+        // a < b, b < a, a >= b, b >= a.
+        let swap = matches!(c, ICond::Sgt | ICond::Ugt | ICond::Sle | ICond::Ule);
+        let ((xl, xh), (yl, yh)) = if swap { ((bl, bh), (al, ah)) } else { ((al, ah), (bl, bh)) };
+        self.e(Inst::Cmp { cond: Cond::Al, neg: false, a: xl, b: Op2::Reg(yl) });
+        let junk = self.itmp();
+        self.e(Inst::Alu { op: AluOp::Sbc, s: true, dst: junk, a: xh, b: Op2::Reg(yh) });
+        match c {
+            ICond::Slt | ICond::Sgt => Cond::Lt,
+            ICond::Sge | ICond::Sle => Cond::Ge,
+            ICond::Ult | ICond::Ugt => Cond::Lo,
+            _ => Cond::Hs,
+        }
+    }
+
+    /// Sets the flags for `v != 0`: the condition `ne`.
+    fn test(&mut self, v: Value) {
+        if self.ty(v) == Type::I64 {
+            let (lo, hi) = self.pair(v);
+            let junk = self.itmp();
+            self.e(Inst::Alu { op: AluOp::Orr, s: true, dst: junk, a: lo, b: Op2::Reg(hi) });
+        } else {
+            let r = self.reg(v);
+            self.e(Inst::Cmp { cond: Cond::Al, neg: false, a: r, b: Op2::Imm(0) });
+        }
+    }
+
+    fn select(&mut self, v: Value, c: Value, a: Value, b: Value) {
+        let t = self.ty(v);
+        let halves: Vec<(Reg, Reg, Reg)> = if t == Type::I64 {
+            let ((dl, dh), (al, ah), (bl, bh)) = (self.pair(v), self.pair(a), self.pair(b));
+            vec![(dl, al, bl), (dh, ah, bh)]
+        } else {
+            let (d, ra, rb) = (self.reg(v), self.reg(a), self.reg(b));
+            vec![(d, ra, rb)]
+        };
+        self.test(c);
+        for (d, ra, rb) in halves {
+            if t.is_float() {
+                self.e(Inst::FMov { dst: d, src: rb });
+                self.e(Inst::FMovCond { cond: Cond::Ne, dst: d, src: ra });
+            } else {
+                self.mov(d, rb);
+                self.e(Inst::MovCond { cond: Cond::Ne, dst: d, src: Op2::Reg(ra) });
+            }
+        }
+    }
+
+    fn unary(&mut self, v: Value, op: UnOp, a: Value) {
+        let t = self.ty(v);
+        if t == Type::I64 {
+            let ((dl, dh), (al, ah)) = (self.pair(v), self.pair(a));
+            if op == UnOp::Neg {
+                // 0 - a, with the borrow.
+                self.e(Inst::Alu { op: AluOp::Rsb, s: true, dst: dl, a: al, b: Op2::Imm(0) });
+                self.alu(AluOp::Rsc, dh, ah, Op2::Imm(0));
+            } else {
+                self.e(Inst::MovOp { not: true, dst: dl, src: Op2::Reg(al) });
+                self.e(Inst::MovOp { not: true, dst: dh, src: Op2::Reg(ah) });
+            }
+            return;
+        }
+        let (d, ra) = (self.reg(v), self.reg(a));
+        let double = t == Type::F64;
+        match op {
+            UnOp::Neg => {
+                self.alu(AluOp::Rsb, d, ra, Op2::Imm(0));
+                self.narrow(d, t);
+            }
+            UnOp::Not => {
+                if t == Type::I8 {
+                    self.alu(AluOp::Eor, d, ra, Op2::Imm(255))
+                } else {
+                    self.e(Inst::MovOp { not: true, dst: d, src: Op2::Reg(ra) });
+                    self.narrow(d, t);
+                }
+            }
+            UnOp::FNeg => self.e(Inst::FUn { op: FUnOp::Neg, double, dst: d, src: ra }),
+            UnOp::FSqrt => self.e(Inst::FUn { op: FUnOp::Sqrt, double, dst: d, src: ra }),
+        }
+    }
+
+    fn bin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
+        let t = self.ty(v);
+        if t == Type::I64 {
+            return self.bin64(v, op, a, b);
+        }
+        if t.is_float() {
+            let (d, ra, rb) = (self.reg(v), self.reg(a), self.reg(b));
+            let fop = match op {
+                BinOp::FAdd => FOp::Add,
+                BinOp::FSub => FOp::Sub,
+                BinOp::FMul => FOp::Mul,
+                _ => FOp::Div,
+            };
+            return self.e(Inst::FAlu { op: fop, double: t == Type::F64, dst: d, a: ra, b: rb });
+        }
+        // A `ptr` is never negative.
+        let op = match (t, op) {
+            (Type::Ptr, BinOp::SDiv) => BinOp::UDiv,
+            (Type::Ptr, BinOp::SRem) => BinOp::URem,
+            (Type::Ptr, BinOp::AShr) => BinOp::LShr,
+            (_, op) => op,
+        };
+        let bits = t.bits().min(32);
+        let narrow = bits < 32;
+        let d = self.reg(v);
+        let ra = self.reg(a);
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                let k = self.konst(b).map(|k| if op == BinOp::Sub { (k as u32).wrapping_neg() } else { k as u32 });
+                match k {
+                    Some(k) => {
+                        let (sub, kb) = self.op2_add(k);
+                        self.alu(if sub { AluOp::Sub } else { AluOp::Add }, d, ra, kb)
+                    }
+                    None => {
+                        let rb = self.reg(b);
+                        self.alu(if op == BinOp::Add { AluOp::Add } else { AluOp::Sub }, d, ra, Op2::Reg(rb))
+                    }
+                }
+                self.narrow(d, t);
+            }
+            BinOp::And | BinOp::Or | BinOp::Xor => {
+                let alu = match op {
+                    BinOp::And => AluOp::And,
+                    BinOp::Or => AluOp::Orr,
+                    _ => AluOp::Eor,
+                };
+                match self.konst(b).map(|k| k as u32) {
+                    Some(k) if op == BinOp::And && imm_fits(k).is_none() && imm_fits(!k).is_some() => {
+                        self.alu(AluOp::Bic, d, ra, Op2::Imm(!k))
+                    }
+                    _ => {
+                        let rb = self.op2(b);
+                        self.alu(alu, d, ra, rb)
+                    }
+                }
+            }
+            BinOp::Mul => {
+                let rb = self.reg(b);
+                self.e(Inst::Mul { dst: d, a: ra, b: rb });
+                self.narrow(d, t);
+            }
+            BinOp::Shl | BinOp::LShr | BinOp::AShr if t == Type::Ptr => self.shift_ptr(d, op, ra, b),
+            BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+                let sh = match op {
+                    BinOp::Shl => Shift::Lsl,
+                    BinOp::LShr => Shift::Lsr,
+                    _ => Shift::Asr,
+                };
+                // An `i8` or `i16` to shift right arithmetically: its sign first.
+                let src = if op == BinOp::AShr && narrow { self.sext_t(ra, bits) } else { ra };
+                match self.konst(b) {
+                    Some(k) => self.shift_imm(d, src, sh, (k % bits as u64) as u32),
+                    None => {
+                        let rb = self.reg(b);
+                        let count = self.alu_t(AluOp::And, rb, Op2::Imm(bits - 1));
+                        self.e(Inst::ShiftReg { op: sh, dst: d, src, amount: count })
+                    }
+                }
+                if narrow && op != BinOp::LShr {
+                    self.narrow(d, t);
+                }
+            }
+            BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+                let rem = matches!(op, BinOp::SRem | BinOp::URem);
+                let rb = self.reg(b);
+                let (xa, xb) = if signed && narrow { (self.sext_t(ra, bits), self.sext_t(rb, bits)) } else { (ra, rb) };
+                self.div32(d, signed, rem, xa, xb, bits);
+                if signed && narrow {
+                    self.narrow(d, t);
+                }
+            }
+            _ => unreachable!("float operations are handled above"),
+        }
+    }
+
+    /// A division of 32 bits (or fewer, the operands extended): in `f64`,
+    /// truncated. Traps on a division by zero, and on `MIN / -1` when
+    /// signed.
+    fn div32(&mut self, d: Reg, signed: bool, rem: bool, a: Reg, b: Reg, bits: u32) {
+        self.e(Inst::Cmp { cond: Cond::Al, neg: false, a: b, b: Op2::Imm(0) });
+        self.e(Inst::TrapIf { cond: Cond::Eq });
+        if signed {
+            // b == -1, then a == MIN: `cmn` with the magnitude of each.
+            self.e(Inst::Cmp { cond: Cond::Al, neg: true, a: b, b: Op2::Imm(1) });
+            let min = 1u32 << (bits - 1);
+            let (neg, k) = if bits == 32 { (false, min) } else { (true, min) };
+            self.e(Inst::Cmp { cond: Cond::Eq, neg, a, b: Op2::Imm(k) });
+            self.e(Inst::TrapIf { cond: Cond::Eq });
+        }
+        let to_f64 = |l: &mut Lower, x: Reg| {
+            let bits = l.ftmp();
+            l.e(Inst::MovIF { dst: bits, src: x });
+            let f = l.ftmp();
+            l.e(Inst::CvtIF { double: true, signed, dst: f, src: bits });
+            f
+        };
+        let (fa, fb) = (to_f64(self, a), to_f64(self, b));
+        let fq = self.ftmp();
+        self.e(Inst::FAlu { op: FOp::Div, double: true, dst: fq, a: fa, b: fb });
+        let qbits = self.ftmp();
+        self.e(Inst::CvtFI { double: true, signed, dst: qbits, src: fq });
+        if !rem {
+            return self.e(Inst::MovFI { high: false, dst: d, src: qbits });
+        }
+        let q = self.itmp();
+        self.e(Inst::MovFI { high: false, dst: q, src: qbits });
+        let m = self.itmp();
+        self.e(Inst::Mul { dst: m, a: q, b });
+        self.alu(AluOp::Sub, d, a, Op2::Reg(m))
+    }
+
+    /// A shift of a `ptr`: by its count modulo 64, 0 from 32 on (as a shift
+    /// by a register does).
+    fn shift_ptr(&mut self, d: Reg, op: BinOp, ra: Reg, b: Value) {
+        let sh = if op == BinOp::Shl { Shift::Lsl } else { Shift::Lsr };
+        match self.konst(b).map(|k| k % 64) {
+            Some(k) if k >= 32 => self.li(d, 0),
+            Some(k) => self.shift_imm(d, ra, sh, k as u32),
+            None => {
+                let rb = self.reg(b);
+                let count = self.alu_t(AluOp::And, rb, Op2::Imm(63));
+                self.e(Inst::ShiftReg { op: sh, dst: d, src: ra, amount: count })
+            }
+        }
+    }
+
+    /// The second operands of the two halves of an `i64`: constants when
+    /// the instructions hold them.
+    fn pair_op2(&mut self, v: Value) -> (Op2, Op2) {
+        match self.konst(v) {
+            Some(k) => {
+                let (lo, hi) = (k as u32, (k >> 32) as u32);
+                if imm_fits(lo).is_some() && imm_fits(hi).is_some() {
+                    return (Op2::Imm(lo), Op2::Imm(hi));
+                }
+                let (bl, bh) = self.pair(v);
+                (Op2::Reg(bl), Op2::Reg(bh))
+            }
+            None => {
+                let (bl, bh) = self.pair(v);
+                (Op2::Reg(bl), Op2::Reg(bh))
+            }
+        }
+    }
+
+    fn bin64(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
+        let (dl, dh) = self.pair(v);
+        let (al, ah) = self.pair(a);
+        match op {
+            BinOp::Add | BinOp::Sub => {
+                let (bl, bh) = self.pair_op2(b);
+                let (low, high) = if op == BinOp::Add { (AluOp::Add, AluOp::Adc) } else { (AluOp::Sub, AluOp::Sbc) };
+                self.e(Inst::Alu { op: low, s: true, dst: dl, a: al, b: bl });
+                self.alu(high, dh, ah, bh);
+            }
+            BinOp::And | BinOp::Or | BinOp::Xor => {
+                let alu = match op {
+                    BinOp::And => AluOp::And,
+                    BinOp::Or => AluOp::Orr,
+                    _ => AluOp::Eor,
+                };
+                let (bl, bh) = self.pair_op2(b);
+                self.alu(alu, dl, al, bl);
+                self.alu(alu, dh, ah, bh);
+            }
+            BinOp::Mul => {
+                // lo(a) * lo(b) on 64 bits, plus the cross products in the
+                // high half.
+                let (bl, bh) = self.pair(b);
+                let (lo, hi) = (self.itmp(), self.itmp());
+                self.e(Inst::Umull { lo, hi, a: al, b: bl });
+                let (c1, c2) = (self.itmp(), self.itmp());
+                self.e(Inst::Mul { dst: c1, a: al, b: bh });
+                self.e(Inst::Mul { dst: c2, a: ah, b: bl });
+                let s = self.alu_t(AluOp::Add, hi, Op2::Reg(c1));
+                self.mov(dl, lo);
+                self.alu(AluOp::Add, dh, s, Op2::Reg(c2));
+            }
+            BinOp::Shl | BinOp::LShr | BinOp::AShr => match self.konst(b).map(|k| (k % 64) as u32) {
+                Some(k) => self.shift64_const(op, (dl, dh), (al, ah), k),
+                None => {
+                    let n = self.reg(b);
+                    self.shift64(op, (dl, dh), (al, ah), n)
+                }
+            },
+            BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+                let rem = matches!(op, BinOp::SRem | BinOp::URem);
+                let (bl, bh) = self.pair(b);
+                let flag = self.const_reg(rem as u32);
+                let h = if signed { Helper::SDivMod } else { Helper::UDivMod };
+                let args = vec![Opnd::Pair(al, ah), Opnd::Pair(bl, bh), Opnd::Word(flag)];
+                self.helper(h, args, Opnd::Pair(dl, dh), Type::I64)
+            }
+            _ => unreachable!("float operations are not on i64"),
+        }
+    }
+
+    /// A shift of an `i64` by a constant below 64.
+    fn shift64_const(&mut self, op: BinOp, (dl, dh): (Reg, Reg), (al, ah): (Reg, Reg), k: u32) {
+        if k == 0 {
+            self.mov(dl, al);
+            return self.mov(dh, ah);
+        }
+        match (op, k < 32) {
+            (BinOp::Shl, true) => {
+                let x = self.shift_imm_t(ah, Shift::Lsl, k);
+                self.alu(AluOp::Orr, dh, x, Op2::Shifted(al, Shift::Lsr, (32 - k) as u8));
+                self.shift_imm(dl, al, Shift::Lsl, k);
+            }
+            (BinOp::Shl, false) => {
+                self.shift_imm(dh, al, Shift::Lsl, k - 32);
+                self.li(dl, 0);
+            }
+            (_, true) => {
+                let x = self.shift_imm_t(al, Shift::Lsr, k);
+                self.alu(AluOp::Orr, dl, x, Op2::Shifted(ah, Shift::Lsl, (32 - k) as u8));
+                let sh = if op == BinOp::LShr { Shift::Lsr } else { Shift::Asr };
+                self.shift_imm(dh, ah, sh, k);
+            }
+            (BinOp::LShr, false) => {
+                self.shift_imm(dl, ah, Shift::Lsr, k - 32);
+                self.li(dh, 0);
+            }
+            (_, false) => {
+                self.shift_imm(dl, ah, Shift::Asr, k - 32);
+                self.shift_imm(dh, ah, Shift::Asr, 31);
+            }
+        }
+    }
+
+    /// A shift of an `i64` by the count in `n` (modulo 64), without
+    /// branches. A shift by a register reads its low byte, and gives 0 (or
+    /// the sign, for `asr`) for 32 or more: `32 - n` and `n - 32` are each
+    /// that for the counts where their part of the result is 0 (a count of
+    /// 32 gives the same word twice, which `orr` keeps).
+    fn shift64(&mut self, op: BinOp, (dl, dh): (Reg, Reg), (al, ah): (Reg, Reg), n: Reg) {
+        let n = self.alu_t(AluOp::And, n, Op2::Imm(63));
+        let up = self.alu_t(AluOp::Rsb, n, Op2::Imm(32));
+        if op == BinOp::Shl {
+            let down = self.alu_t(AluOp::Sub, n, Op2::Imm(32));
+            let h1 = self.shift_reg_t(Shift::Lsl, ah, n);
+            let h2 = self.shift_reg_t(Shift::Lsr, al, up);
+            let h3 = self.shift_reg_t(Shift::Lsl, al, down);
+            let h = self.alu_t(AluOp::Orr, h1, Op2::Reg(h2));
+            self.alu(AluOp::Orr, dh, h, Op2::Reg(h3));
+            self.e(Inst::ShiftReg { op: Shift::Lsl, dst: dl, src: al, amount: n });
+            return;
+        }
+        let sh = if op == BinOp::LShr { Shift::Lsr } else { Shift::Asr };
+        let down = self.itmp();
+        // The flags of `n - 32`: negative below 32.
+        self.e(Inst::Alu { op: AluOp::Sub, s: true, dst: down, a: n, b: Op2::Imm(32) });
+        let l1 = self.shift_reg_t(Shift::Lsr, al, n);
+        let l2 = self.shift_reg_t(Shift::Lsl, ah, up);
+        let l3 = self.shift_reg_t(sh, ah, down);
+        if sh == Shift::Asr {
+            // Below 32, `asr` by a negative count gives the sign, not 0.
+            self.e(Inst::MovCond { cond: Cond::Mi, dst: l3, src: Op2::Imm(0) });
+        }
+        let l = self.alu_t(AluOp::Orr, l1, Op2::Reg(l2));
+        self.alu(AluOp::Orr, dl, l, Op2::Reg(l3));
+        self.e(Inst::ShiftReg { op: sh, dst: dh, src: ah, amount: n });
+    }
+
+    fn cast(&mut self, v: Value, op: CastOp, a: Value) {
+        let (from, to) = (self.ty(a), self.ty(v));
+        match op {
+            CastOp::Zext => {
+                let ra = self.reg(a);
+                if to == Type::I64 {
+                    let (dl, dh) = self.pair(v);
+                    self.mov(dl, ra);
+                    self.li(dh, 0);
+                } else {
+                    let d = self.reg(v);
+                    self.mov(d, ra)
+                }
+            }
+            CastOp::Sext => {
+                let ra = self.reg(a);
+                if to == Type::I64 && from == Type::Ptr {
+                    // An address is never negative.
+                    let (dl, dh) = self.pair(v);
+                    self.mov(dl, ra);
+                    self.li(dh, 0);
+                } else if to == Type::I64 {
+                    let (dl, dh) = self.pair(v);
+                    self.sext(dl, ra, from.bits());
+                    self.shift_imm(dh, dl, Shift::Asr, 31);
+                } else {
+                    let d = self.reg(v);
+                    self.sext(d, ra, from.bits());
+                    self.narrow(d, to)
+                }
+            }
+            CastOp::Trunc => {
+                let ra = self.reg(a);
+                let d = self.reg(v);
+                self.zext(d, ra, to.bits().min(32))
+            }
+            CastOp::Bitcast => self.bitcast(v, from, to, a),
+            CastOp::SIToF | CastOp::UIToF => {
+                let double = to == Type::F64;
+                let signed = op == CastOp::SIToF;
+                let d = self.reg(v);
+                if from == Type::I64 {
+                    let (lo, hi) = self.pair(a);
+                    let flag = self.const_reg(!signed as u32);
+                    let (h, result) =
+                        if double { (Helper::ToF64, Opnd::F64(d)) } else { (Helper::ToF32, Opnd::F32(d)) };
+                    return self.helper(h, vec![Opnd::Pair(lo, hi), Opnd::Word(flag)], result, to);
+                }
+                let ra = self.reg(a);
+                let (signed, src) = match from {
+                    // An address is never negative.
+                    Type::Ptr => (false, ra),
+                    Type::I32 => (signed, ra),
+                    // A narrow integer is zero-extended: signed, its sign
+                    // first; unsigned, it is a positive `i32`.
+                    _ if signed => (true, self.sext_t(ra, from.bits())),
+                    _ => (true, ra),
+                };
+                let bits = self.ftmp();
+                self.e(Inst::MovIF { dst: bits, src });
+                self.e(Inst::CvtIF { double, signed, dst: d, src: bits })
+            }
+            CastOp::FToSI | CastOp::FToUI => {
+                let double = from == Type::F64;
+                let signed = op == CastOp::FToSI;
+                let src = self.reg(a);
+                if matches!(to, Type::I64 | Type::Ptr) {
+                    // As 64 bits; an address holds the low half.
+                    let x = if double {
+                        src
+                    } else {
+                        let x = self.ftmp();
+                        self.e(Inst::CvtFF { to_double: true, dst: x, src });
+                        x
+                    };
+                    let flag = self.const_reg(!signed as u32);
+                    let result = if to == Type::I64 {
+                        let (lo, hi) = self.pair(v);
+                        Opnd::Pair(lo, hi)
+                    } else {
+                        let lo = self.reg(v);
+                        Opnd::Pair(lo, self.itmp())
+                    };
+                    return self.helper(Helper::FromF64, vec![Opnd::F64(x), Opnd::Word(flag)], result, Type::I64);
+                }
+                let d = self.reg(v);
+                let bits = to.bits();
+                // `vcvt` saturates to 32 bits, NaN giving 0; a narrow
+                // integer from the signed conversion, clamped by `ssat` or
+                // `usat` (which reads a negative number as one).
+                let fbits = self.ftmp();
+                self.e(Inst::CvtFI { double, signed: signed || bits < 32, dst: fbits, src });
+                if bits >= 32 {
+                    return self.e(Inst::MovFI { high: false, dst: d, src: fbits });
+                }
+                let w = self.itmp();
+                self.e(Inst::MovFI { high: false, dst: w, src: fbits });
+                if signed {
+                    let s = self.itmp();
+                    self.e(Inst::Sat { signed: true, bits: bits as u8, dst: s, src: w });
+                    self.zext(d, s, bits)
+                } else {
+                    self.e(Inst::Sat { signed: false, bits: bits as u8, dst: d, src: w })
+                }
+            }
+            CastOp::FExt | CastOp::FTrunc => {
+                let (d, ra) = (self.reg(v), self.reg(a));
+                self.e(Inst::CvtFF { to_double: op == CastOp::FExt, dst: d, src: ra })
+            }
+        }
+    }
+
+    fn bitcast(&mut self, v: Value, from: Type, to: Type, a: Value) {
+        match (from, to) {
+            (Type::I64 | Type::Ptr, Type::F64) => {
+                let (lo, hi) = if from == Type::I64 { self.pair(a) } else { (self.reg(a), self.const_reg(0)) };
+                let d = self.reg(v);
+                self.e(Inst::MovIF64 { dst: d, lo, hi })
+            }
+            (Type::F64, Type::I64) => {
+                let ra = self.reg(a);
+                let (dl, dh) = self.pair(v);
+                self.e(Inst::MovFI { high: false, dst: dl, src: ra });
+                self.e(Inst::MovFI { high: true, dst: dh, src: ra });
+            }
+            (Type::F64, Type::Ptr) | (Type::F32, _) if !to.is_float() => {
+                let (d, ra) = (self.reg(v), self.reg(a));
+                self.e(Inst::MovFI { high: false, dst: d, src: ra });
+                if to == Type::I64 {
+                    let (_, dh) = self.pair(v);
+                    self.li(dh, 0);
+                }
+            }
+            (Type::F32, Type::F32) | (Type::F64, Type::F64) => {
+                let (d, ra) = (self.reg(v), self.reg(a));
+                self.e(Inst::FMov { dst: d, src: ra })
+            }
+            (_, Type::F32) => {
+                let (d, ra) = (self.reg(v), self.reg(a));
+                self.e(Inst::MovIF { dst: d, src: ra })
+            }
+            (Type::I64, Type::I64) => {
+                let ((dl, dh), (al, ah)) = (self.pair(v), self.pair(a));
+                self.mov(dl, al);
+                self.mov(dh, ah);
+            }
+            // An address as an `i64`: the upper half clear.
+            (_, Type::I64) => {
+                let ra = self.reg(a);
+                let (dl, dh) = self.pair(v);
+                self.mov(dl, ra);
+                self.li(dh, 0);
+            }
+            // `i64` to `ptr`: the low half; the others are of the same
+            // width.
+            _ => {
+                let (d, ra) = (self.reg(v), self.reg(a));
+                self.mov(d, ra)
+            }
+        }
+    }
+
+    fn term(&mut self, b: Block) {
+        let f = &self.p.func;
+        let next = self.p.next_block(b);
+        match f.block(b).term.clone() {
+            Term::Ret(v) => {
+                let mut values: Vec<Value> = v.into_iter().collect();
+                let mut extra: Vec<(u32, Value)> = f
+                    .block(b)
+                    .insts
+                    .iter()
+                    .filter_map(|&x| match f.inst(x) {
+                        I::RetExtra(n, y) => Some((*n, *y)),
+                        _ => None,
+                    })
+                    .collect();
+                extra.sort();
+                values.extend(extra.into_iter().map(|e| e.1));
+                let opnds: Vec<Opnd> = values.iter().map(|&x| self.opnd(x)).collect();
+                let types: Vec<Type> = opnds.iter().map(|o| o.ty()).collect();
+                let locs = result_locs(&types).expect("results refused before lowering");
+                let mut rets = vec![];
+                for (o, parts) in opnds.into_iter().zip(locs) {
+                    let words = match o {
+                        Opnd::F32(r) | Opnd::F64(r) => {
+                            match parts[..] {
+                                [p @ (Part::S(_) | Part::D(_))] => {
+                                    let d = self.put_in_float_part(p, r);
+                                    if !rets.contains(&d) {
+                                        rets.push(d);
+                                    }
+                                }
+                                _ => unreachable!("the place of a float result"),
+                            }
+                            continue;
+                        }
+                        Opnd::Word(r) => vec![r],
+                        Opnd::Pair(lo, hi) => vec![lo, hi],
+                    };
+                    match (&parts[..], &words[..]) {
+                        (&[p @ (Part::S(_) | Part::D(_))], &[lo]) => {
+                            self.e(Inst::MovIF { dst: dphys(p), src: lo });
+                            rets.push(dphys(p));
+                        }
+                        (&[p @ Part::D(_)], &[lo, hi]) => {
+                            self.e(Inst::MovIF64 { dst: dphys(p), lo, hi });
+                            rets.push(dphys(p));
+                        }
+                        _ => {
+                            for (p, w) in parts.into_iter().zip(words) {
+                                let Part::Gpr(g) = p else { unreachable!("the place of an integer result") };
+                                self.mov(Reg::phys(g), w);
+                                rets.push(Reg::phys(g));
+                            }
+                        }
+                    }
+                }
+                self.e(Inst::Ret { rets })
+            }
+            Term::Jump(to) => {
+                let moves = self.p.phi_moves(b, to);
+                let mut temps = vec![];
+                for (phi, src) in moves {
+                    let t = self.ty(phi);
+                    if t == Type::I64 {
+                        let (sl, sh) = self.pair(src);
+                        let (tl, th) = (self.itmp(), self.itmp());
+                        self.mov(tl, sl);
+                        self.mov(th, sh);
+                        temps.push((phi, t, tl, Some(th)));
+                    } else {
+                        let s = self.reg(src);
+                        let tmp = self.code.new_reg(class(t));
+                        self.mov_t(t, tmp, s);
+                        temps.push((phi, t, tmp, None));
+                    }
+                }
+                for (phi, t, tl, th) in temps {
+                    match th {
+                        Some(th) => {
+                            let (dl, dh) = self.pair(phi);
+                            self.mov(dl, tl);
+                            self.mov(dh, th);
+                        }
+                        None => {
+                            let d = self.reg(phi);
+                            self.mov_t(t, d, tl);
+                        }
+                    }
+                }
+                let target = self.block_index(to);
+                self.e(Inst::Jump { target })
+            }
+            Term::Br(c, then, other) => {
+                let cond = if self.fused[c.index()] {
+                    let I::Icmp(cond, a, b) = f.inst(c).clone() else { unreachable!() };
+                    self.compare(cond, a, b)
+                } else {
+                    self.test(c);
+                    Cond::Ne
+                };
+                let (ti, ei) = (self.block_index(then), self.block_index(other));
+                if next == Some(then) {
+                    self.e(Inst::Branch { cond: cond.invert(), target: ei });
+                    self.e(Inst::Jump { target: ti })
+                } else {
+                    self.e(Inst::Branch { cond, target: ti });
+                    self.e(Inst::Jump { target: ei })
+                }
+            }
+            Term::Switch(x, cases, default) => {
+                let t = self.ty(x);
+                for (k, to) in cases {
+                    // A case with bits above the type never matches a value.
+                    if k & !Lower::mask(t) != 0 {
+                        continue;
+                    }
+                    let target = self.block_index(to);
+                    if t == Type::I64 {
+                        let (xl, xh) = self.pair(x);
+                        let (kl, kh) = (self.op2_const(k as u32), self.op2_const((k >> 32) as u32));
+                        self.e(Inst::Cmp { cond: Cond::Al, neg: false, a: xl, b: kl });
+                        self.e(Inst::Cmp { cond: Cond::Eq, neg: false, a: xh, b: kh });
+                    } else {
+                        let r = self.reg(x);
+                        let rk = self.op2_const(k as u32);
+                        self.e(Inst::Cmp { cond: Cond::Al, neg: false, a: r, b: rk });
+                    }
+                    self.e(Inst::Branch { cond: Cond::Eq, target });
+                }
+                let target = self.block_index(default);
+                self.e(Inst::Jump { target })
+            }
+            Term::Trap => self.e(Inst::Trap),
+            Term::Invoke(..) | Term::Resume(_) => unreachable!("refused before lowering"),
+        }
+    }
+}
+
+/// The unsigned condition of a signed one.
+fn unsigned(c: ICond) -> ICond {
+    match c {
+        ICond::Slt => ICond::Ult,
+        ICond::Sle => ICond::Ule,
+        ICond::Sgt => ICond::Ugt,
+        ICond::Sge => ICond::Uge,
+        c => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The examples of the AAPCS: an `f32` fills the hole an `f64` leaves,
+    /// an `i64` takes an even pair, nothing is split.
+    #[test]
+    fn arguments_of_the_convention() {
+        use Part::*;
+        use Type::*;
+        let (locs, stack) = classify(&[F32, F64, F32, I32, I64, I32, I64]);
+        assert_eq!(
+            locs,
+            [
+                vec![S(0)],
+                vec![D(1)],
+                vec![S(1)],
+                vec![Gpr(R0)],
+                vec![Gpr(R2), Gpr(R3)],
+                vec![Stack(0)],
+                vec![Stack(8), Stack(12)],
+            ]
+        );
+        assert_eq!(stack, 16);
+        // Once a float goes to the stack, the others follow it there, even
+        // where an `f32` would have fit.
+        let mut types = vec![F32];
+        types.extend([F64; 7]);
+        types.extend([F64, F32]);
+        let (locs, stack) = classify(&types);
+        assert_eq!(locs[0], [S(0)]);
+        assert_eq!(locs[7], [D(7)]);
+        assert_eq!(locs[8], [Stack(0)]);
+        assert_eq!(locs[9], [Stack(8)]);
+        assert_eq!(stack, 12);
+        // An i64 is never split between r3 and the stack.
+        let (locs, _) = classify(&[I32, I32, I32, I64, I32]);
+        assert_eq!((&locs[3], &locs[4]), (&vec![Stack(0), Stack(4)], &vec![Stack(8)]));
+    }
+
+    #[test]
+    fn results_beyond_the_registers() {
+        use Part::*;
+        use Type::*;
+        let locs = result_locs(&[I64, F64, I64, I32, F32, I64, I8]).expect("they fit");
+        assert_eq!(
+            locs,
+            [
+                vec![Gpr(R0), Gpr(R1)],
+                vec![D(0)],
+                vec![Gpr(R2), Gpr(R3)],
+                vec![S(2)],
+                vec![S(4)],
+                vec![D(3)],
+                vec![S(8)],
+            ]
+        );
+        assert_eq!(result_locs(&[F64; 8]).map(|l| l.len()), Some(8));
+        assert_eq!(result_locs(&[F64; 9]), None);
+        assert_eq!(
+            result_locs(&[I32, I32, I32, I32, I64, F32, F32, F32, F32, F32, F32, F32]).map(|l| l.len()),
+            Some(12)
+        );
+        assert_eq!(result_locs(&[I32, I32, I32, I32, I64, F32, F32, F32, F32, F32, F32, F32, F32]), None);
+    }
+}

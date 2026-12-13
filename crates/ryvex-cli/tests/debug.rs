@@ -22,7 +22,7 @@ b0:
 ";
 
 /// The targets, and the emulator of each (none: this host runs it).
-const TARGETS: [(&str, &str); 12] = [
+const TARGETS: [(&str, &str); 13] = [
     ("x86_64", ""),
     ("aarch64", "qemu-aarch64"),
     ("riscv64", "qemu-riscv64"),
@@ -35,6 +35,7 @@ const TARGETS: [(&str, &str); 12] = [
     ("sparc64", "qemu-sparc64"),
     ("i686", "qemu-i386"),
     ("riscv32", "qemu-riscv32"),
+    ("armv7", "qemu-arm"),
 ];
 
 /// A directory of its own for a test, removed when the test ends.

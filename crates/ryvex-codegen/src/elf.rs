@@ -6,14 +6,17 @@
 //! the addresses written into data, and the instructions a relocation
 //! patches.
 //!
-//! The files of i686 and RISC-V 32 are of class 32 ([`Arch::pointer_bits`]):
-//! headers, symbols and records of 32-bit fields. Those of i686 have
-//! relocations without addends (`.rel` sections of `Elf32_Rel`, as the i386
-//! ABI has them): the addend of each is written in the bytes it patches.
-//! Those of RISC-V 32 keep the addends in the records (`.rela` sections of
-//! `Elf32_Rela`), the relocations being those of RISC-V 64. An address the
-//! IR writes in 8 bytes of data ([`ryvex_ir::RelocForm::Abs64`]) is an
-//! `R_386_32` or an `R_RISCV_32` on the first 4, the 4 others left zero.
+//! The files of i686, RISC-V 32 and ARMv7 are of class 32
+//! ([`Arch::pointer_bits`]): headers, symbols and records of 32-bit fields.
+//! Those of i686 and ARMv7 have relocations without addends (`.rel` sections
+//! of `Elf32_Rel`, as the i386 ABI and the ARM ELF ABI have them): the
+//! addend of each is written in what it patches, the bytes of data, the
+//! field of an ARM instruction (the 24 bits of a `bl`, the 16 of a `movw` or
+//! a `movt`). Those of RISC-V 32 keep the addends in the records (`.rela`
+//! sections of `Elf32_Rela`), the relocations being those of RISC-V 64. An
+//! address the IR writes in 8 bytes of data ([`ryvex_ir::RelocForm::Abs64`])
+//! is an `R_386_32`, an `R_RISCV_32` or an `R_ARM_ABS32` on the first 4, the
+//! 4 others left zero.
 
 use crate::{Arch, CodeReloc, CompiledFunction, Error, Object, RelocKind, Result};
 use ryvex_ir::{ByteOrder, Data, Linkage};
@@ -57,6 +60,9 @@ fn machine(arch: Arch) -> Result<(u16, u32)> {
         Arch::Sparc64 => Ok((43, 0)),
         // EM_386.
         Arch::I686 => Ok((3, 0)),
+        // EM_ARM: version 5 of the EABI, the hard-float conventions
+        // (EF_ARM_ABI_FLOAT_HARD).
+        Arch::Armv7 => Ok((40, 0x0500_0400)),
         Arch::Wasm32 => Err(Error("WebAssembly has no ELF files".into())),
     }
 }
@@ -132,10 +138,10 @@ fn wide(arch: Arch) -> bool {
 }
 
 /// Whether the relocations of an architecture keep their addends in the
-/// bytes they patch (`Elf32_Rel`): i686 only; the others have records with
-/// addends (`Elf64_Rela`, `Elf32_Rela`).
+/// bytes they patch (`Elf32_Rel`): i686 and ARMv7; the others have records
+/// with addends (`Elf64_Rela`, `Elf32_Rela`).
 fn implicit_addends(arch: Arch) -> bool {
-    arch == Arch::I686
+    matches!(arch, Arch::I686 | Arch::Armv7)
 }
 
 impl Enc {
@@ -208,7 +214,7 @@ fn sym_size(wide: bool) -> u64 {
 
 /// A section of relocations, linked to the symbol table (section 4):
 /// `.rela*` of `Elf64_Rela` for class 64; for class 32, `.rel*` of
-/// `Elf32_Rel` (i686) or `.rela*` of `Elf32_Rela`.
+/// `Elf32_Rel` (i686, ARMv7) or `.rela*` of `Elf32_Rela`.
 fn reloc_section(arch: Arch, target: &str, info: u32, bytes: Vec<u8>) -> Section {
     let (name, kind, entsize, align) = if wide(arch) {
         (format!(".rela{target}"), SHT_RELA, 24, 8)
@@ -410,6 +416,13 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv32, RelocKind::RvPcrelLo12I) => 24,
         (Arch::Riscv32, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv32, RelocKind::RvTprelLo12I) => 30,
+        // ARMv7: R_ARM_ABS32 (an address of 8 bytes in data is one of 4),
+        // R_ARM_REL32, R_ARM_CALL, R_ARM_MOVW_ABS_NC, R_ARM_MOVT_ABS.
+        (Arch::Armv7, RelocKind::Abs32 | RelocKind::Abs64) => 2,
+        (Arch::Armv7, RelocKind::PcRel32) => 3,
+        (Arch::Armv7, RelocKind::ArmCall) => 28,
+        (Arch::Armv7, RelocKind::ArmMovwAbs) => 43,
+        (Arch::Armv7, RelocKind::ArmMovtAbs) => 44,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -772,13 +785,26 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
 }
 
 /// Writes the addend of a relocation of a file of class 32 in the bytes it
-/// patches (little-endian: i686 and RISC-V 32). An address of 8 bytes in
-/// data is one of 4 followed by 4 zeros.
+/// patches (little-endian: i686, RISC-V 32 and ARMv7). An address of 8 bytes
+/// in data is one of 4 followed by 4 zeros. In an ARM instruction, the
+/// addend is its field: the words of a `bl`, the 16 bits of a `movw` or a
+/// `movt` (`imm4:imm12`).
 fn implicit_addend(bytes: &mut [u8], at: usize, kind: RelocKind, addend: i64) {
-    bytes[at..at + 4].copy_from_slice(&(addend as u32).to_le_bytes());
+    let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+    let patched = match kind {
+        RelocKind::ArmCall => (word & 0xff00_0000) | ((addend >> 2) as u32 & 0x00ff_ffff),
+        RelocKind::ArmMovwAbs | RelocKind::ArmMovtAbs => arm_imm16(word, addend as u32),
+        _ => addend as u32,
+    };
+    bytes[at..at + 4].copy_from_slice(&patched.to_le_bytes());
     if kind == RelocKind::Abs64 {
         bytes[at + 4..at + 8].fill(0);
     }
+}
+
+/// An ARM `movw` or `movt` with the 16 bits `x` in its fields `imm4:imm12`.
+fn arm_imm16(w: u32, x: u32) -> u32 {
+    (w & 0xfff0_f000) | ((x & 0xf000) << 4) | (x & 0xfff)
 }
 
 /// Writes a value computed for a relocation into little-endian code or
@@ -906,6 +932,17 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         }
         RelocKind::SparcM44 => word(buf, &|w| (w & 0xffff_fc00) | ((target >> 12) as u32 & 0x3ff)),
         RelocKind::SparcL44 => word(buf, &|w| (w & 0xffff_e000) | (target as u32 & 0xfff)),
+        // `target` holds the addend (-8: the processor reads the address
+        // of the instruction plus 8).
+        RelocKind::ArmCall => {
+            range(rel % 4 == 0 && (-(1 << 25)..(1 << 25)).contains(&rel))?;
+            word(buf, &|w| (w & 0xff00_0000) | ((rel >> 2) as u32 & 0x00ff_ffff))
+        }
+        RelocKind::ArmMovwAbs => word(buf, &|w| arm_imm16(w, target as u32)),
+        RelocKind::ArmMovtAbs => {
+            range(u32::try_from(target).is_ok())?;
+            word(buf, &|w| arm_imm16(w, (target >> 16) as u32))
+        }
     }
     Ok(())
 }
