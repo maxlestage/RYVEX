@@ -35,7 +35,12 @@ struct __attribute__((packed)) p3 { signed char a; short b; };
 /* Every member where it would be: in registers. */
 struct __attribute__((packed)) a8 { int a; int b; };
 struct __attribute__((packed)) a16 { float a; float b; double c; };
+struct __attribute__((packed)) a16r { double a; float b; float c; };
 struct __attribute__((packed)) a6 { short a; short b; short c; };
+/* The same unpacked: in registers too. On x86-64 clang gives the two
+   floats of an eightbyte as a <2 x float>, in one register of SSE. */
+struct u16 { float a; float b; double c; };
+struct u16r { double a; float b; float c; };
 /* Only bit-fields out of place: in registers, the bits of the last one in
    the second eightbyte. */
 struct __attribute__((packed)) bf { signed char a; int b : 20; signed char c; i64 d : 40; };
@@ -54,7 +59,8 @@ struct k12 { short a; double b; short c; };
 
 #define TYPES(T) \
     T(p5, F_AB) T(p7, F_ABC) T(p13, F_ABC) T(p12, F_ABC) T(p9, F_ABC) T(p19, F_ABCD) T(p3, F_AB) T(a8, F_AB) \
-    T(a16, F_ABC) T(a6, F_ABC) T(bf, F_ABCD) T(n6, F_N) T(n9, F_N) T(k6, F_AB) T(k12, F_ABC)
+    T(a16, F_ABC) T(a16r, F_ABC) T(a6, F_ABC) T(bf, F_ABCD) T(n6, F_N) T(n9, F_N) T(k6, F_AB) T(k12, F_ABC) \
+    T(u16, F_ABC) T(u16r, F_ABC)
 
 #define SET(f) v.f = (n = 5 - 2 * n);
 #define ADD(f) h = h * 31 + (u64)(i64)v.f;

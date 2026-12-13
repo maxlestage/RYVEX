@@ -237,6 +237,10 @@ pub enum Pass {
     /// integers of their bits (a variable argument of RISC-V 32, any
     /// argument of a function with variable arguments of ARMv7).
     Bits(Vec<Type>),
+    /// x86-64 System V: a `<2 x float>`, in one register of SSE, as the
+    /// `f64` of the bits of its two floats, the first in the low half (see
+    /// [`float_pairs`]).
+    FloatPair,
 }
 
 /// A parameter of the RYVEX signature, before placement.
@@ -282,8 +286,60 @@ impl Pass {
             Pass::Stack(inner) => inner.pieces().into_iter().map(|p| Piece { stack: true, ..p }).collect(),
             Pass::ByVal32 { size, .. } => vec![Piece::new(Type::I32, false); size.div_ceil(4) as usize],
             Pass::Bits(types) => types.iter().map(|&t| Piece::new(bits_of(t), false)).collect(),
+            Pass::FloatPair => vec![Piece::new(Type::F64, false)],
         }
     }
+}
+
+/// x86-64 System V: the offsets of the `<2 x float>` in a value of type
+/// `ty`. The backend of LLVM passes and returns such a vector in one
+/// register of SSE, its first float in the low half, and that is how clang
+/// writes an eightbyte of a structure that holds two floats: `<2 x float>`
+/// alone, `{ <2 x float>, double }`, `{ double, <2 x float> }`,
+/// `{ <2 x float>, <2 x float> }`, `{ <2 x float>, float }`... Empty for
+/// the other conventions, where it is two floats.
+pub fn float_pairs(lay: &Layout, ty: &Ty) -> Result<Vec<u64>, Error> {
+    let mut out = vec![];
+    if lay.abi == Abi::SysV {
+        add_float_pairs(lay, ty, 0, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn add_float_pairs(lay: &Layout, ty: &Ty, base: u64, out: &mut Vec<u64>) -> Result<(), Error> {
+    match lay.resolve(ty)? {
+        Ty::Vector(2, e) if *lay.resolve(e)? == Ty::Float => out.push(base),
+        Ty::Struct(fields, packed) => {
+            let (offsets, _) = lay.offsets(fields, *packed)?;
+            for (f, o) in fields.iter().zip(offsets) {
+                add_float_pairs(lay, f, base + o, out)?;
+            }
+        }
+        Ty::Array(n, e) => {
+            let size = lay.size(e)?;
+            for i in 0..*n {
+                add_float_pairs(lay, e, base + i * size, out)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The values a result of type `ty` crosses a call as, on x86-64 System
+/// V: for each, the indices of the leaves it holds, one, or the two floats
+/// of a `<2 x float>` ([`float_pairs`]) in one `f64`.
+pub fn sse_values(lay: &Layout, ty: &Ty) -> Result<Vec<Vec<usize>>, Error> {
+    let pairs = float_pairs(lay, ty)?;
+    let leaves = lay.leaves(ty)?;
+    let mut out = vec![];
+    let mut i = 0;
+    while i < leaves.len() {
+        let paired = leaves[i].ty == Type::F32 && pairs.contains(&leaves[i].offset) && i + 1 < leaves.len();
+        out.push(if paired { vec![i, i + 1] } else { vec![i] });
+        i += 1 + paired as usize;
+    }
+    Ok(out)
 }
 
 /// The integer that holds the bits of a float; any other type itself.
@@ -342,6 +398,15 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         if let Some(to) = widened(abi, *b, attrs) {
             return Ok(Pass::Widened { signed: attrs.signext, bits: *b, to });
         }
+    }
+    if !float_pairs(lay, ty)?.is_empty() {
+        if matches!(ty, Ty::Vector(..)) {
+            return Ok(Pass::FloatPair);
+        }
+        return Err(Error::new(
+            0,
+            format!("an argument of type {} (an aggregate with a <2 x float> in it) is not supported", show(ty)),
+        ));
     }
     let leaves = lay.leaves(ty)?;
     if let Some(told) = variadic {
@@ -793,6 +858,9 @@ pub enum RetForm {
     /// backend returns two by two as the `double` of their bits (s0 and s1
     /// are d0), the last one alone as a `float`.
     FloatPairs,
+    /// x86-64 System V: a value with a `<2 x float>` in it, whose two
+    /// floats are one `f64` of their bits (see [`sse_values`]).
+    FloatVectors,
     /// Windows on x86-64: a vector of 16 bytes, whole in xmm0. The results are the two `f64` of the bits of its two
     /// quadwords, the low one first, which the backend puts in the two
     /// halves of xmm0 (`ryvex_x64::lower::xmm0_whole`).
@@ -813,6 +881,9 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     let abi = lay.abi;
     if abi.words32() {
         return crate::abi32::ret_form(lay, ty, attrs, false);
+    }
+    if *ty != Ty::Void && !float_pairs(lay, ty)?.is_empty() {
+        return Ok(Some(RetForm::FloatVectors));
     }
     // RISC-V wants a signed result extended; the backend leaves the zeros
     // an unsigned one needs.
@@ -868,6 +939,15 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
         let mut types = (0..n.div_ceil(2)).map(|i| if 2 * i + 1 < n { Type::F64 } else { Type::F32 });
         let first = types.next();
         return Ok((first, types.collect()));
+    }
+    if form == Some(RetForm::FloatVectors) {
+        let types: Vec<Type> =
+            sse_values(lay, ty)?.iter().map(|v| if v.len() == 2 { Type::F64 } else { leaves[v[0]].ty }).collect();
+        let ints = types.iter().filter(|t| !t.is_float()).count();
+        if ints > 2 || types.len() - ints > 2 {
+            return Err(Error::new(0, "a result of more scalars than result registers".to_string()));
+        }
+        return Ok((types.first().copied(), types[1..].to_vec()));
     }
     let ints = leaves.iter().filter(|l| !l.ty.is_float()).count();
     let floats = leaves.len() - ints;

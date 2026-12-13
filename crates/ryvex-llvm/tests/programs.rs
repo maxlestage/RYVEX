@@ -345,6 +345,8 @@ const MIPS64EL: Bare =
 const MIPS64: Bare =
     Bare { arch: Arch::Mips64, clang: &["--target=mips64-unknown-linux-gnuabi64"], qemu: "qemu-mips64" };
 const S390X: Bare = Bare { arch: Arch::S390x, clang: &["--target=s390x-unknown-linux-gnu"], qemu: "qemu-s390x" };
+// x86-64 itself, which runs its programs: static ones, as for the others.
+const X86_64: Bare = Bare { arch: Arch::X86_64, clang: &["--target=x86_64-linux-gnu"], qemu: "qemu-x86_64" };
 // The base ISAs RYVEX generates code for, as in `check_cross`.
 const AARCH64: Bare =
     Bare { arch: Arch::Aarch64, clang: &["--target=aarch64-linux-gnu", "-march=armv8-a"], qemu: "qemu-aarch64" };
@@ -387,6 +389,7 @@ impl Bare {
             Arch::I686 => &ryvex_x86::I686,
             Arch::Riscv32 => &ryvex_rv32::Rv32,
             Arch::Armv7 => &ryvex_armv7::Armv7,
+            Arch::X86_64 => &ryvex_x64::X64,
             _ => unreachable!(),
         }
     }
@@ -396,10 +399,11 @@ impl Bare {
         self.arch.pointer_bits() == 32
     }
 
-    /// The emulator its programs run under: none for i686 on an x86-64
-    /// Linux host, which runs them itself.
+    /// The emulator its programs run under: none for x86-64 and i686 on an
+    /// x86-64 Linux host, which runs them itself.
     fn emulator(&self) -> Option<&'static str> {
-        let native = self.arch == Arch::I686 && cfg!(all(target_arch = "x86_64", target_os = "linux"));
+        let native =
+            matches!(self.arch, Arch::I686 | Arch::X86_64) && cfg!(all(target_arch = "x86_64", target_os = "linux"));
         (!native).then_some(self.qemu)
     }
 
@@ -418,6 +422,7 @@ impl Bare {
             Arch::I686 => ryvex_x86::start(true),
             Arch::Riscv32 => ryvex_rv32::start(true),
             Arch::Armv7 => ryvex_armv7::start(true),
+            Arch::X86_64 => ryvex_x64::start(true),
             _ => unreachable!(),
         }
     }
@@ -1181,6 +1186,17 @@ fn c_programs_run_on_aarch64() {
 #[test]
 fn c_programs_run_on_riscv64() {
     run_bare(&RISCV64);
+}
+
+/// The System V convention of x86-64 between RYVEX and clang, natively:
+/// the arguments and results of `abi.c`, and the structures of `packed.c`,
+/// among which those whose eightbytes hold two floats, which clang writes
+/// as `<2 x float>` (alone, `{ <2 x float>, double }`, `{ double, <2 x
+/// float> }`, `{ <2 x float>, <2 x float> }`, `{ <2 x float>, float }`).
+#[test]
+fn ryvex_and_clang_call_each_other_on_x86_64() {
+    calls_bare_in(&X86_64, "abi.c", 600);
+    calls_bare_in(&X86_64, "packed.c", 400);
 }
 
 #[test]

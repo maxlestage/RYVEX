@@ -1146,6 +1146,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                     }
                     vals
                 }
+                Pass::FloatPair => self.float_halves(mine[0]).to_vec(),
             };
             if p.attrs.sret.is_some() && sig.sret_ret {
                 self.sret = Some(vals[0]);
@@ -2573,6 +2574,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                 })
                 .collect(),
             RetForm::FloatPairs => vals.chunks(2).map(|c| self.float_pair(c)).collect(),
+            RetForm::FloatVectors => {
+                let groups = abi::sse_values(self.lay(), ty)?;
+                groups
+                    .iter()
+                    .map(|g| if g.len() == 2 { self.float_pair(&[vals[g[0]], vals[g[1]]]) } else { vals[g[0]] })
+                    .collect()
+            }
             RetForm::Xmm0 => {
                 let leaves = self.leaves(ty)?;
                 let mut out = vec![];
@@ -2604,8 +2612,20 @@ impl<'a, 'm> Fx<'a, 'm> {
         })
     }
 
+    /// The two `float`s of the bits of a `double`, the one of its low half
+    /// first: the opposite of [`Fx::float_pair`].
+    fn float_halves(&mut self, v: Value) -> [Value; 2] {
+        let w = self.cast(CastOp::Bitcast, v, Type::I64);
+        let h = self.bin_k(BinOp::LShr, w, 32);
+        [w, h].map(|x| {
+            let i = self.resize(x, Type::I32);
+            self.cast(CastOp::Bitcast, i, Type::F32)
+        })
+    }
+
     /// Two `float`s as the `double` of their bits, the first in its low
-    /// half (s0 and s1 in d0); one alone as itself.
+    /// half (s0 and s1 in d0; the low half of an xmm register); one alone
+    /// as itself.
     fn float_pair(&mut self, c: &[Value]) -> Value {
         let [lo, hi] = c[..] else { return c[0] };
         let bits = |s: &mut Self, v: Value| {
@@ -2668,6 +2688,17 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
+            RetForm::FloatVectors => {
+                let mut out = vec![];
+                for (g, &v) in abi::sse_values(self.lay(), ty)?.iter().zip(&vals) {
+                    if g.len() == 2 {
+                        out.extend(self.float_halves(v));
+                    } else {
+                        out.push(v);
+                    }
+                }
+                out
+            }
             RetForm::Xmm0 => {
                 let mut out = vec![];
                 for l in self.leaves(ty)? {
@@ -2697,12 +2728,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         out.push(v);
                         continue;
                     }
-                    let w = self.cast(CastOp::Bitcast, v, Type::I64);
-                    let h = self.bin_k(BinOp::LShr, w, 32);
-                    for x in [w, h] {
-                        let i = self.resize(x, Type::I32);
-                        out.push(self.cast(CastOp::Bitcast, i, Type::F32));
-                    }
+                    out.extend(self.float_halves(v));
                 }
                 out
             }
@@ -2876,6 +2902,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                     if t.is_float() { self.cast(CastOp::Bitcast, v, abi::bits_of(t)) } else { v }
                 })
                 .collect(),
+            Pass::FloatPair => vec![self.float_pair(&vs)],
             Pass::FloatAsInt(t) => {
                 let v = vs[0];
                 if *t == Type::F32 {
