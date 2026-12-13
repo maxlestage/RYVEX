@@ -84,9 +84,10 @@
 //!   words; a structure of another size than 1, 2, 4 or 8 bytes is read
 //!   through the address its word holds.
 //!
-//! Every signature maps onto the convention but one that returns an
-//! `__int128`, which clang returns in xmm0 and the IR cannot: RYVEX returns
-//! it through a hidden pointer, and [`Sig::c_abi`] says so.
+//! An `__int128` result is in xmm0, as clang and GCC return it: two `f64`
+//! that hold its two doublewords, which the backend puts in the two halves
+//! of xmm0 (an argument goes by the address of a copy, as any value of 16
+//! bytes). Every signature maps onto the convention.
 //!
 //! # Windows on ARM64
 //!
@@ -275,8 +276,8 @@
 //! IR has no integer of 128 bits: an `__int128` is two `i64`, its low and
 //! its high doublewords, in the order of its bytes in memory, as an
 //! argument and as a result ([`Class::Pieces`]); a result comes in two
-//! registers (rax and rdx, x0 and x1, a0 and a1...) but on s390x and
-//! Windows on x86-64.
+//! registers (rax and rdx, x0 and x1, a0 and a1...) but on s390x (in
+//! memory) and Windows on x86-64 (in xmm0, two `f64` of its bits).
 //! Where the two travel:
 //!
 //! - x86-64 System V: two registers, or the whole value on the stack at a
@@ -295,7 +296,8 @@
 //!   the next ones);
 //! - s390x: by the address of a copy, returned in memory; aligned to 8
 //!   bytes there, as clang lays it out;
-//! - Windows on x86-64: by the address of a copy; on ARM64, a variable one
+//! - Windows on x86-64: by the address of a copy, returned in xmm0 (as two
+//!   `f64` of its bits, the low doubleword first); on ARM64, a variable one
 //!   from an even word ([`va_even`], where clang's caller puts it).
 //!
 //! # `long double`
@@ -1275,12 +1277,12 @@ fn quad(conv: Conv, pass: Pass) -> (Class, Option<String>) {
 /// The class of an `__int128`: by the address of a copy on s390x, and as
 /// an argument on Windows on x86-64; elsewhere the two doublewords of its
 /// bytes, the high one first in big-endian as in memory. Windows returns
-/// one in xmm0, which the IR cannot say: the mapping returns it through a
-/// hidden pointer.
+/// one in xmm0: two `f64` of its bits, which the backend puts in the two
+/// halves of xmm0.
 fn int128(conv: Conv, pass: Pass) -> (Class, Option<String>) {
     match (conv, pass) {
         (Conv::S390x, _) | (Conv::Win64, Pass::Named | Pass::Variable) => (Class::Indirect, None),
-        (Conv::Win64, Pass::Result) => (Class::Indirect, Some("an __int128 result (in xmm0 on Windows)".into())),
+        (Conv::Win64, Pass::Result) => (Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]), None),
         _ => (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None),
     }
 }

@@ -430,6 +430,18 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `movhlps`: the high quadword of `src` to the low one of `dst`, whose
+    /// high one is left as it was (and is not counted as a value).
+    MovHigh {
+        dst: Reg,
+        src: Reg,
+    },
+    /// `movlhps`: the low quadword of `src` to the high one of `dst`, whose
+    /// low one is kept.
+    MovToHigh {
+        dst: Reg,
+        src: Reg,
+    },
     /// Unsigned 64-bit integer to float. `src` is kept (read and written).
     CvtU64F {
         double: bool,
@@ -460,9 +472,14 @@ impl MachInst for Inst {
             | Inst::CvtFI { dst, src, .. }
             | Inst::CvtFF { dst, src, .. }
             | Inst::MovIF { dst, src, .. }
-            | Inst::MovFI { dst, src, .. } => {
+            | Inst::MovFI { dst, src, .. }
+            | Inst::MovHigh { dst, src } => {
                 f(src, Use);
                 f(dst, Def)
+            }
+            Inst::MovToHigh { dst, src } => {
+                f(src, Use);
+                f(dst, UseDef)
             }
             Inst::MovImm { dst, .. }
             | Inst::MovImmKeepFlags { dst, .. }
@@ -1163,6 +1180,12 @@ impl Asm {
                     self.code.extend_from_slice(&[0x0f, 0x28]);
                     self.modrm_rr(xmm(*dst), xmm(*src));
                 }
+            }
+            Inst::MovHigh { dst, src } | Inst::MovToHigh { dst, src } => {
+                let op = if matches!(inst, Inst::MovHigh { .. }) { 0x12 } else { 0x16 };
+                self.rex(false, xmm(*dst), xmm(*src), false);
+                self.code.extend_from_slice(&[0x0f, op]);
+                self.modrm_rr(xmm(*dst), xmm(*src));
             }
             Inst::CmovF { cc, dst, src } => {
                 let j = self.jcc8(cc.invert());

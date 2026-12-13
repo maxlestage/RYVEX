@@ -663,9 +663,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
     match conv {
         Conv::Win64 => {
             let regs = ["rcx", "rdx", "r8", "r9"];
-            // An `__int128` result is in xmm0 in the C convention, where
-            // RYVEX passes the address of one (see the note).
-            let mut position = usize::from(mapped.sret && !sig.ret.is_int128());
+            let mut position = usize::from(mapped.sret);
             let place = |p: usize, float: bool| match (p < 4, float) {
                 (true, true) => format!("xmm{p}"),
                 (true, false) => regs[p].to_string(),
@@ -695,8 +693,8 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                 outs.push(out);
             }
             result = match &mapped.ret {
-                // In xmm0, which RYVEX does not do (see the note).
-                Class::Indirect if sig.ret.is_int128() => Out::new(INT128, vec!["xmm0".into()]),
+                // Whole in xmm0, the low doubleword in its low half.
+                Class::Pieces(_) if sig.ret.is_int128() => Out::new(INT128, vec!["xmm0".into()]),
                 Class::Indirect => in_memory("rcx", ", returned in rax"),
                 Class::Ignore => Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" }),
                 Class::Scalar(t) if t.is_float() => Out::new(scalar_kind(&sig.ret), vec!["xmm0".into()]),

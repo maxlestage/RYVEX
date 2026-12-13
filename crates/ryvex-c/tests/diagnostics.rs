@@ -136,10 +136,10 @@ fn int128_limits_are_refused() {
         assert!(e.to_string().contains("t.c:1:1: error: __int128 is not supported on this target"), "{e}");
     }
     let windows = Options::for_target(Target::new(Arch::X86_64, Os::Windows), Level::O0);
+    // Its result comes in xmm0 and its arguments go by reference, as the
+    // convention says.
     let src = "__int128 g(__int128);\n__int128 f(__int128 x) { return g(x) + 1; }\n";
-    let e = ryvex_c::compile_str("t.c", src, &windows).expect_err("an error").to_string();
-    assert!(e.contains("cannot call g of another module: an __int128 result (in xmm0 on Windows)"), "{e}");
-    // Its arguments go by reference, as the convention says.
+    ryvex_c::compile_str("t.c", src, &windows).unwrap_or_else(|e| panic!("{e}"));
     let src = "void g(__int128, long);\nvoid f(__int128 x) { g(x, 1); }\n";
     ryvex_c::compile_str("t.c", src, &windows).unwrap_or_else(|e| panic!("{e}"));
 }

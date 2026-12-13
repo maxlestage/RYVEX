@@ -164,13 +164,18 @@ pub fn classify_for(conv: ryvex_ir::Conv, sret: bool, types: &[Type]) -> (Vec<Ar
 
 /// The registers of the results of a call: integers in rax, rdx, rcx and
 /// r8, then `floats` floats from xmm0. `None` when they do not fit: results
-/// are never in memory (see [`ryvex_codegen::results`]).
-fn result_regs(types: &[Type], floats: u8) -> Option<Vec<u8>> {
+/// are never in memory (see [`ryvex_codegen::results`]). With `whole`, a
+/// second result that is an `f64` after a first one is the high half of
+/// xmm0: its register is xmm0 again (see [`xmm0_whole`]).
+fn result_regs(types: &[Type], floats: u8, whole: bool) -> Option<Vec<u8>> {
     let (mut ni, mut nf) = (0, 0u8);
     types
         .iter()
-        .map(|t| {
-            if t.is_float() {
+        .enumerate()
+        .map(|(i, t)| {
+            if i == 1 && whole {
+                Some(XMM0)
+            } else if t.is_float() {
                 nf += 1;
                 (nf <= floats).then_some(XMM0 + nf - 1)
             } else {
@@ -181,15 +186,29 @@ fn result_regs(types: &[Type], floats: u8) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Whether the first two results of a function of the convention `ir`, on
+/// a system of the convention `conv`, are the two halves of xmm0, the low
+/// one first: on Windows, results that begin with two `f64`. That is where
+/// the convention returns a value of 16 bytes (an `__int128`, a vector of
+/// SSE), which the front-ends give as the two `f64` of its bits. Windows
+/// has no function of two results otherwise, so nothing else is in xmm1.
+/// A caller that reads the first result only finds it in xmm0 all the same.
+pub fn xmm0_whole(ir: ryvex_ir::Conv, conv: Conv, types: &[Type]) -> bool {
+    conv == Conv::Win64 && ir == ryvex_ir::Conv::C && types.len() >= 2 && types[..2] == [Type::F64, Type::F64]
+}
+
 /// The registers of the results of a function of the convention `ir`, on a
 /// system of the convention `conv`: integers in rax, rdx, rcx and r8, floats
 /// in xmm0 to xmm7, the registers of the arguments (xmm0 to xmm5 on Windows,
-/// where a call keeps the others). For Swift, the first (the error) in r12,
-/// then up to four integers and four floats. `None` when they do not fit.
+/// where a call keeps the others, and two `f64` first in xmm0 whole, see
+/// [`xmm0_whole`]). For Swift, the first (the error) in r12, then up to four
+/// integers and four floats. `None` when they do not fit.
 pub fn result_regs_for(ir: ryvex_ir::Conv, conv: Conv, types: &[Type]) -> Option<Vec<u8>> {
     match (ir, types.split_first()) {
-        (ryvex_ir::Conv::Swift, Some((_, rest))) => Some(std::iter::once(R12).chain(result_regs(rest, 4)?).collect()),
-        _ => result_regs(types, if conv == Conv::Win64 { 6 } else { 8 }),
+        (ryvex_ir::Conv::Swift, Some((_, rest))) => {
+            Some(std::iter::once(R12).chain(result_regs(rest, 4, false)?).collect())
+        }
+        _ => result_regs(types, if conv == Conv::Win64 { 6 } else { 8 }, xmm0_whole(ir, conv, types)),
     }
 }
 
@@ -447,14 +466,21 @@ impl Lower<'_> {
         }
         let types: Vec<Type> = results.iter().map(|r| r.1).collect();
         let regs = result_regs_for(conv, self.conv, &types).expect("results refused before lowering");
+        let whole = xmm0_whole(conv, self.conv, &types);
         let rets: Vec<Reg> = regs.iter().map(|&r| Reg::phys(r)).collect();
+        // xmm0 is defined once, for both of its halves.
+        let defined: Vec<Reg> = rets.iter().enumerate().filter(|&(i, _)| !(whole && i == 1)).map(|(_, &r)| r).collect();
         let clobbers = self.conv.caller_saved();
         match target {
-            Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: rets.clone(), clobbers }),
-            Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: rets.clone(), clobbers }),
+            Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: defined, clobbers }),
+            Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: defined, clobbers }),
         }
-        for ((v, t), r) in results.into_iter().zip(rets) {
+        for (i, ((v, t), r)) in results.into_iter().zip(rets).enumerate() {
             let d = self.reg(v);
+            if whole && i == 1 {
+                self.e(Inst::MovHigh { dst: d, src: r });
+                continue;
+            }
             self.mov(t, d, r);
             match t {
                 Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
@@ -1060,9 +1086,14 @@ impl Lower<'_> {
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
                 let regs = result_regs_for(f.conv, self.conv, &types).expect("results refused before lowering");
+                let whole = xmm0_whole(f.conv, self.conv, &types);
                 let mut rets = vec![];
-                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(regs) {
+                for (i, ((x, t), r)) in values.into_iter().zip(types.clone()).zip(regs).enumerate() {
                     let src = self.reg(x);
+                    if whole && i == 1 {
+                        self.e(Inst::MovToHigh { dst: Reg::phys(r), src });
+                        continue;
+                    }
                     self.mov(t, Reg::phys(r), src);
                     rets.push(Reg::phys(r));
                 }

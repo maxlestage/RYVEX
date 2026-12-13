@@ -11,9 +11,9 @@
 //!   directory of headers, and compiled by clang with the same headers
 //!   written to a directory;
 //! - the calling convention between ryvex-c and clang: the two sides of
-//!   `abi/abi.c` compiled by one and the other in the four combinations,
-//!   linked by `lld-link`, and both by ryvex-c linked by RYVEX. Whatever
-//!   compiles a side, the program prints the same;
+//!   `abi/abi.c`, and of `abi/int128.c`, compiled by one and the other in
+//!   the four combinations, linked by `lld-link`, and both by ryvex-c linked
+//!   by RYVEX. Whatever compiles a side, the program prints the same;
 //! - what an executable imports, and what is refused when it is linked
 //!   (these need no tool).
 //!
@@ -407,18 +407,34 @@ int main(int argc, char **argv) {
 #[test]
 fn ryvex_c_and_clang_call_each_other_with_the_convention_of_windows() {
     let Some(wine) = tools("calls between ryvex-c and clang") else { return };
-    let reference = Reference::new("abi");
-    let abi = root().join("abi/abi.c");
+    both_ways(&wine, "abi", 600);
+}
+
+/// `__int128` between ryvex-c and clang, in both directions and at both
+/// levels: arguments by the address of a copy, named and variable, and
+/// results whole in xmm0, as clang (since LLVM 18) and GCC return them.
+#[test]
+fn ryvex_c_and_clang_pass_int128_with_the_convention_of_windows() {
+    let Some(wine) = tools("__int128 between ryvex-c and clang") else { return };
+    both_ways(&wine, "int128", 100);
+}
+
+/// The two sides of `abi/{name}.c`, compiled by ryvex-c and by clang in
+/// the four combinations, linked by `lld-link`, and both by ryvex-c linked
+/// by RYVEX: what each prints, more than `lines` lines, must be the same.
+fn both_ways(wine: &Path, name: &str, lines: usize) {
+    let reference = Reference::new(name);
+    let abi = root().join(format!("abi/{name}.c"));
     let support = root().join("abi/windows_support.c");
     let sides = [&["SIDE_A"][..], &[]];
     let by_clang =
         [reference.clang(&abi, "a.clang.obj", "-O1", sides[0]), reference.clang(&abi, "b.clang.obj", "-O1", sides[1])];
     let around = reference.clang(&support, "support.obj", "-O1", &[]);
     // Both sides by clang: what the others must print.
-    let want = run_wine(&wine, &reference.link(&[by_clang[0].clone(), by_clang[1].clone(), around.clone()], "cc.exe"));
-    let lines = want.0.lines().count();
-    assert!(lines > 600, "{lines} lines: {want:?}");
-    assert_eq!(want.2, Some((lines % 100 + 1) as i32));
+    let want = run_wine(wine, &reference.link(&[by_clang[0].clone(), by_clang[1].clone(), around.clone()], "cc.exe"));
+    let printed = want.0.lines().count();
+    assert!(printed > lines, "{printed} lines: {want:?}");
+    assert_eq!(want.2, Some((printed % 100 + 1) as i32));
     for level in LEVELS {
         let modules = sides.map(|defines| compiled(&abi, level, defines));
         let by_ryvex = ["a", "b"].map(|side| format!("{side}.{level:?}.obj"));
@@ -427,7 +443,7 @@ fn ryvex_c_and_clang_call_each_other_with_the_convention_of_windows() {
         for (a, b) in [(true, false), (false, true), (true, true)] {
             let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
             let name = format!("{}{}-{level:?}.exe", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
-            let got = run_wine(&wine, &reference.link(&[pick(a, 0), pick(b, 1), around.clone()], &name));
+            let got = run_wine(wine, &reference.link(&[pick(a, 0), pick(b, 1), around.clone()], &name));
             assert_eq!(got, want, "{name}: side A by {}, side B by {}", who(a), who(b));
         }
         // Everything by RYVEX, its linker included: three objects, the
@@ -438,7 +454,7 @@ fn ryvex_c_and_clang_call_each_other_with_the_convention_of_windows() {
         let exports: Vec<&str> = msvcrt::functions().collect();
         let dlls = [pe::Dll { name: msvcrt::DLL, functions: &exports }];
         let exe = pe::link_executable_with(&objects, msvcrt::START, &dlls).unwrap();
-        let got = run_wine(&wine, &reference.dir.write(&format!("ryvex-{level:?}.exe"), exe));
+        let got = run_wine(wine, &reference.dir.write(&format!("ryvex-{level:?}.exe"), exe));
         assert_eq!(got, want, "all by RYVEX at {level:?}");
     }
 }

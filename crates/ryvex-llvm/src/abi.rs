@@ -20,8 +20,9 @@
 //! - Windows gives every argument one position, in a register or on the
 //!   stack: a function with variable arguments reads the positions after its
 //!   named parameters as 8-byte words, and `byval` is the address of a copy
-//!   (as on LoongArch and s390x). A result in xmm0 (an `i128`, a vector of
-//!   16 bytes) is refused;
+//!   (as on LoongArch and s390x). A vector of 16 bytes (`<2 x i64>` is how
+//!   clang returns an `__int128`) is a result whole in xmm0, as the two
+//!   `f64` of its quadwords ([`RetForm::Xmm0`]);
 //! - macOS on Apple Silicon passes every variable argument on the stack, 8
 //!   bytes each (an `i128` at a multiple of 16): a call fills the registers left with dummy arguments first,
 //!   unless the backend is told which arguments are variable (a call by name
@@ -792,6 +793,19 @@ pub enum RetForm {
     /// backend returns two by two as the `double` of their bits (s0 and s1
     /// are d0), the last one alone as a `float`.
     FloatPairs,
+    /// Windows on x86-64: a vector of 16 bytes, whole in xmm0. The results are the two `f64` of the bits of its two
+    /// quadwords, the low one first, which the backend puts in the two
+    /// halves of xmm0 (`ryvex_x64::lower::xmm0_whole`).
+    Xmm0,
+}
+
+/// Whether a result of this type is whole in xmm0 on Windows on x86-64: a
+/// vector of 16 bytes, as the backend of LLVM returns it. clang returns an
+/// `__int128` so, as a `<2 x i64>`; an `i128` of the IR itself the backend
+/// returns in rax and rdx, as RYVEX does two `i64`.
+fn in_xmm0(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
+    let resolved = lay.resolve(ty)?;
+    Ok(lay.abi == Abi::Win64 && matches!(resolved, Ty::Vector(..)) && lay.size(resolved)? == 16)
 }
 
 /// The form of a result of type `ty` with the attributes `attrs`.
@@ -805,6 +819,9 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     let kept = abi.narrow_results() && !(abi == Abi::Lp64d && attrs.signext);
     if kept || *ty == Ty::Void {
         return Ok(None);
+    }
+    if in_xmm0(lay, ty)? {
+        return Ok(Some(RetForm::Xmm0));
     }
     if attrs.inreg && abi == Abi::V9 {
         let halves = lay.leaves(ty)?.iter().any(|l| is_half(l.ty));
@@ -831,15 +848,13 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     if let Some(RetForm::Widened { to, .. }) = form {
         return Ok((Some(to), vec![]));
     }
-    // The Microsoft convention returns an `i128` and a vector of 16 bytes
-    // whole in xmm0, which no result of RYVEX is.
+    if form == Some(RetForm::Xmm0) {
+        return Ok((Some(Type::F64), vec![Type::F64]));
+    }
     if lay.abi == Abi::Win64 {
         let resolved = lay.resolve(ty)?;
-        if matches!(resolved, Ty::Int(65..=128)) || (matches!(resolved, Ty::Vector(..)) && lay.size(resolved)? == 16) {
-            return Err(Error::new(
-                0,
-                format!("a result of type {} (returned in xmm0 on Windows) is not supported", show(resolved)),
-            ));
+        if matches!(resolved, Ty::Int(65..=127) | Ty::Int(129..)) {
+            return Err(Error::new(0, format!("a result of type {} is not supported on Windows", show(resolved))));
         }
     }
     let leaves = lay.leaves(ty)?;

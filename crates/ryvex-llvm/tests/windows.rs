@@ -10,9 +10,10 @@
 //! - the programs of the C library (`tests/libc`, one for each header)
 //!   print what C says they must: the text beside each;
 //! - the calling convention between the importer and clang: the two sides
-//!   of `abi/abi.c`, one imported from the IR and the other compiled by
-//!   clang to an object, in the four combinations, linked by `lld-link`.
-//!   Whatever compiles a side, the program prints the same;
+//!   of `abi/abi.c` and of `abi/int128.c`, and of `tests/linked/vectors.c`
+//!   (results of 16 bytes in xmm0), one imported from the IR and the other
+//!   compiled by clang to an object, in the four combinations, linked by
+//!   `lld-link`. Whatever compiles a side, the program prints the same;
 //! - the triples of MinGW, whose `long double` has 80 bits: refused as soon
 //!   as a program computes with one;
 //! - what is refused, and how it is said (these need no tool).
@@ -357,9 +358,41 @@ fn the_importer_and_clang_call_each_other_with_the_convention_of_windows() {
     let Some(wine) = tools("calls between the importer and clang", &["clang", "lld-link", "llvm-dlltool"]) else {
         return;
     };
-    let clang = Clang::new("abi");
+    both_ways(&wine, &c_tests().join("abi/abi.c"), 600);
+}
+
+/// `i128` between the importer and clang, in both directions: arguments by
+/// the address of a copy, and results whole in xmm0 (`<2 x i64>` in the IR
+/// of clang), with and without the optimizers.
+#[test]
+fn the_importer_and_clang_pass_i128_with_the_convention_of_windows() {
+    let Some(wine) = tools("i128 between the importer and clang", &["clang", "lld-link", "llvm-dlltool"]) else {
+        return;
+    };
+    both_ways(&wine, &c_tests().join("abi/int128.c"), 100);
+}
+
+/// Vectors of 16 bytes as results between the importer and clang, in both
+/// directions: whole in xmm0, of floats, doubles and integers of each
+/// size, `tests/linked/vectors.c`.
+#[test]
+fn the_importer_and_clang_return_vectors_with_the_convention_of_windows() {
+    let Some(wine) = tools("vectors between the importer and clang", &["clang", "lld-link", "llvm-dlltool"]) else {
+        return;
+    };
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked/vectors.c");
+    both_ways(&wine, &vectors, 50);
+}
+
+/// The two sides of a C file written as `abi/abi.c` of ryvex-c, one
+/// imported from the IR of clang and the other compiled by clang to an
+/// object, in the four combinations, linked by `lld-link` with
+/// `abi/windows_support.c`: what each prints, more than `lines` lines,
+/// must be the same.
+fn both_ways(wine: &Path, abi: &Path, lines: usize) {
+    let clang = Clang::new(&abi.file_stem().unwrap().to_string_lossy());
     clang.for_linking();
-    let abi = c_tests().join("abi/abi.c");
+    let abi = abi.to_path_buf();
     let sides = [&["SIDE_A"][..], &[]];
     let object = ["-O1", "-c"];
     let by_clang = [
@@ -368,10 +401,10 @@ fn the_importer_and_clang_call_each_other_with_the_convention_of_windows() {
     ];
     let around = clang.clang(MSVC, &c_tests().join("abi/windows_support.c"), "support.obj", &object, &[]);
     // Both sides by clang: what the others must print.
-    let want = run_wine(&wine, &clang.link(&[by_clang[0].clone(), by_clang[1].clone(), around.clone()], "cc.exe"));
-    let lines = want.0.lines().count();
-    assert!(lines > 600, "{lines} lines: {want:?}");
-    assert_eq!(want.2, Some((lines % 100 + 1) as i32));
+    let want = run_wine(wine, &clang.link(&[by_clang[0].clone(), by_clang[1].clone(), around.clone()], "cc.exe"));
+    let printed = want.0.lines().count();
+    assert!(printed > lines, "{printed} lines: {want:?}");
+    assert_eq!(want.2, Some((printed % 100 + 1) as i32));
     for (level, optimize) in LEVELS {
         let by_ryvex = [0, 1].map(|i| {
             let module = imported(&clang.ir(MSVC, &abi, level, sides[i]), optimize)
@@ -382,7 +415,7 @@ fn the_importer_and_clang_call_each_other_with_the_convention_of_windows() {
         for (a, b) in [(true, false), (false, true), (true, true)] {
             let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
             let name = format!("{}{}{level}.exe", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
-            let got = run_wine(&wine, &clang.link(&[pick(a, 0), pick(b, 1), around.clone()], &name));
+            let got = run_wine(wine, &clang.link(&[pick(a, 0), pick(b, 1), around.clone()], &name));
             let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
             assert_eq!(got, want, "{name}: side A by {}, side B by {}", who(a), who(b));
         }
@@ -458,18 +491,8 @@ define x86_fp80 @twice(x86_fp80 %x) {
 ";
     let e = imported(wide, false).expect_err("x86_fp80");
     assert!(e.contains("x86_fp80 (the `long double` of C for this target) is not supported"), "{e}");
-    // An `i128` comes back in xmm0, and its division is a function of a
-    // compiler's library, which msvcrt.dll does not have.
-    let wide = "
-target triple = \"x86_64-pc-windows-msvc\"
-define <2 x i64> @twice(ptr %x) {
-  %v = load <2 x i64>, ptr %x
-  %r = add <2 x i64> %v, %v
-  ret <2 x i64> %r
-}
-";
-    let e = imported(wide, false).expect_err("a result in xmm0");
-    assert!(e.contains("a result of type <2 x i64> (returned in xmm0 on Windows) is not supported"), "{e}");
+    // The division of an `i128` is a function of a compiler's library,
+    // which msvcrt.dll does not have.
     let division = "
 target triple = \"x86_64-pc-windows-msvc\"
 define i64 @third(ptr %x) {
@@ -480,6 +503,19 @@ define i64 @third(ptr %x) {
 }
 ";
     let e = imported(division, false).expect_err("__divti3");
+    // A vector of 16 bytes comes back whole in xmm0, as clang returns an
+    // `__int128`; an `i128` of the IR itself in rax and rdx, as the backend
+    // of LLVM returns it.
+    for result in ["<2 x i64>", "<4 x float>", "i128"] {
+        let text = format!(
+            "target triple = \"x86_64-pc-windows-msvc\"\ndefine {result} @twice(ptr %x) {{\n  %v = load {result}, ptr %x\n  \
+             ret {result} %v\n}}\n"
+        );
+        let m = imported(&text, false).unwrap_or_else(|e| panic!("{result}: {e}"));
+        let f = m.function("twice").unwrap();
+        let want = if result == "i128" { [ryvex_ir::Type::I64; 2] } else { [ryvex_ir::Type::F64; 2] };
+        assert_eq!((f.ret, &f.extra_rets[..]), (Some(want[0]), &want[1..]), "{result}");
+    }
     assert!(e.contains("calls @__divti3 of a compiler's library, which a Windows program does not have"), "{e}");
     // A module is imported for the system it was compiled for.
     let small = "

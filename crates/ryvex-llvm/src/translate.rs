@@ -2573,6 +2573,34 @@ impl<'a, 'm> Fx<'a, 'm> {
                 })
                 .collect(),
             RetForm::FloatPairs => vals.chunks(2).map(|c| self.float_pair(c)).collect(),
+            RetForm::Xmm0 => {
+                let leaves = self.leaves(ty)?;
+                let mut out = vec![];
+                for q in 0..2 {
+                    let inside: Vec<(Leaf, Value)> =
+                        leaves.iter().copied().zip(vals.iter().copied()).filter(|(l, _)| l.offset / 8 == q).collect();
+                    if let [(l, v)] = inside[..]
+                        && l.ty == Type::F64
+                    {
+                        out.push(v);
+                        continue;
+                    }
+                    let mut word = self.iconst(Type::I64, 0);
+                    for (l, v) in inside {
+                        let v = match l.ty {
+                            Type::F32 => self.cast(CastOp::Bitcast, v, Type::I32),
+                            Type::F64 => self.cast(CastOp::Bitcast, v, Type::I64),
+                            Type::Ptr => v,
+                            _ => self.canon(v, l.bits),
+                        };
+                        let v = self.resize(v, Type::I64);
+                        let v = if l.offset % 8 == 0 { v } else { self.bin_k(BinOp::Shl, v, l.offset % 8 * 8) };
+                        word = self.bin(BinOp::Or, word, v);
+                    }
+                    out.push(self.cast(CastOp::Bitcast, word, Type::F64));
+                }
+                out
+            }
         })
     }
 
@@ -2637,6 +2665,28 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let mut out = vec![];
                 for (v, l) in vals.into_iter().zip(leaves) {
                     out.push(if l.ty.is_float() { self.cast(CastOp::Bitcast, v, l.ty) } else { v });
+                }
+                out
+            }
+            RetForm::Xmm0 => {
+                let mut out = vec![];
+                for l in self.leaves(ty)? {
+                    let word = vals[(l.offset / 8) as usize];
+                    if l.ty == Type::F64 {
+                        out.push(word);
+                        continue;
+                    }
+                    let w = self.cast(CastOp::Bitcast, word, Type::I64);
+                    let w = if l.offset % 8 == 0 { w } else { self.bin_k(BinOp::LShr, w, l.offset % 8 * 8) };
+                    out.push(if l.ty == Type::F32 {
+                        let i = self.resize(w, Type::I32);
+                        self.cast(CastOp::Bitcast, i, Type::F32)
+                    } else if l.ty == Type::Ptr {
+                        self.resize(w, l.ty)
+                    } else {
+                        let v = self.resize(w, l.ty);
+                        self.canon(v, l.bits)
+                    });
                 }
                 out
             }

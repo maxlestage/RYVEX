@@ -240,8 +240,9 @@ fn int128_travels_as_two_doublewords() {
     has(&explained("aarch64", "void f(long a, __int128 b);", &[]), &["an even pair of registers: bytes 0-7 in x2"]);
     has(
         &explained("x86_64-windows", "__int128 f(__int128 b);", &[]),
-        &["by reference: the address of a copy the caller makes: rcx", "note: RYVEX does not pass this signature"],
+        &["by reference: the address of a copy the caller makes: rcx", "integer of 128 bits, as its two doublewords"],
     );
+    assert!(!explained("x86_64-windows", "__int128 f(__int128 b);", &[]).contains("note: RYVEX does not pass"));
 }
 
 #[test]
@@ -252,16 +253,15 @@ fn ryvex_c_and_clang_agree_on_int128() {
         has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
         assert!(!out.contains("DIFFER") && !out.contains("FAILED"), "{target}:\n{out}");
     }
-    // Windows on x86-64: the arguments by reference agree; clang returns
-    // an __int128 in xmm0, which RYVEX cannot, and the check says so.
+    // Windows on x86-64: the arguments by reference, the result whole in
+    // xmm0.
     let void = WIDE.replacen("__int128 f", "void f", 1);
-    if let Some((out, code)) = check("x86_64-windows", &void) {
-        assert_eq!(code, Some(0), "{out}");
-        assert!(!out.contains("DIFFER") && !out.contains("FAILED"), "{out}");
-    }
-    if let Some((out, code)) = check("x86_64-windows", "__int128 f(__int128 b);") {
-        assert_eq!(code, Some(1), "{out}");
-        has(&out, &["result: clang 1 value (integer), ryvex-c in memory (sret)", "cannot call abi_callee", "DISAGREE"]);
+    for signature in [void.as_str(), WIDE, "__int128 f(__int128 b);"] {
+        if let Some((out, code)) = check("x86_64-windows", signature) {
+            assert_eq!(code, Some(0), "{signature}:\n{out}");
+            has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+            assert!(!out.contains("DIFFER") && !out.contains("FAILED") && !out.contains("DISAGREE"), "{out}");
+        }
     }
 }
 

@@ -403,6 +403,11 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
         Shape::Nothing
     } else if ret == LType::Int(128) {
         Shape::Values(vec![Kind::Int; 2])
+    } else if conv == Conv::Win64 && sig.ret.is_int128() && ret == LType::Vector(2, Box::new(LType::Int(64))) {
+        // Windows on x86-64: an `__int128` comes back whole in xmm0, a
+        // vector of the IR, which ryvex-c gives as the two `f64` of its
+        // doublewords.
+        Shape::Values(vec![Kind::Float; 2])
     } else if ret == LType::Float(16) && types.quad {
         Shape::Values(vec![quad; 2])
     } else {
