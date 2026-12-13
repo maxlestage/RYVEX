@@ -69,7 +69,7 @@ A build sends the functions of a module to workers:
 
 --jobs N adds N workers in threads of the build itself. The module is
 optimized where the build runs; the workers compile the machine code of its
-functions (the ELF targets of 64 bits), in batches balanced by size, and the
+functions (every target but wasm32), in batches balanced by size, and the
 build gathers it: the executable is the same, byte for byte, as a build
 without workers. What no worker returns (refused, failed, too slow: 120 s by
 default) is compiled where the build runs. Functions an earlier build kept in
@@ -402,7 +402,7 @@ pub fn compile_request(req: &Request) -> Result<Vec<Compiled>, String> {
     }
     let recording = Rc::new(Recording { names, backend: RefCell::new(None), code: RefCell::new(HashMap::new()) });
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        reuse::with(recording.clone(), || crate::targets::compile_functions(&m, target.arch))
+        reuse::with(recording.clone(), || crate::targets::compile_functions(&m, target))
     }));
     match compiled {
         Err(_) => return Err("the backend failed (a panic) on the module of the request".into()),

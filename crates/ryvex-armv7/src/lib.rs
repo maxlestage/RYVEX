@@ -48,8 +48,18 @@
 //! time calls (`clock_gettime64`, `clock_nanosleep_time64`), whose structure
 //! is the two `i64` the IR writes and reads; `getrandom`.
 //!
-//! Neither the Swift convention nor unwinding is compiled for ARMv7, and the
-//! machine code of a function is not kept between builds.
+//! Neither the Swift convention nor unwinding is compiled for ARMv7.
+//!
+//! # Builds that reuse
+//!
+//! The machine code of each function is kept between builds, and compiled
+//! by the workers of a distributed build ([`ryvex_codegen::reuse`]): it
+//! reads the function alone, after the module is made ready for the backend
+//! (the sizes of the memory functions narrowed, the functions of
+//! [`ryvex_codegen::int64`] added), which every build does the same way.
+//! The relocations are kept with their addends; the ELF32 writer puts the
+//! addends in the bytes they patch when the object is written, as it always
+//! does.
 
 pub mod inst;
 pub mod lower;
@@ -242,7 +252,11 @@ impl Backend for Armv7 {
         let module = narrowed.as_ref().unwrap_or(module);
         let with = with_helpers(module);
         let module = with.as_ref().unwrap_or(module);
-        let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
+        // The code of each function is kept between builds: it reads the
+        // function alone, as the narrowing of the sizes and the helpers made it.
+        let reuse = ryvex_codegen::reuse::Reuse::new(module, "armv7-linux");
+        let functions =
+            module.functions.iter().map(|f| reuse.plain(f, || compile_function(f))).collect::<Result<Vec<_>>>()?;
         Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 }

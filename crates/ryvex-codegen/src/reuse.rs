@@ -1,8 +1,9 @@
 //! The machine code of a function kept from one build to the next.
 //!
 //! When a build installs a cache ([`ryvex_ir::reuse`]), the ELF backends
-//! (x86-64, AArch64, RISC-V, LoongArch64, PowerPC64 in both byte orders,
-//! MIPS64 in both, s390x, SPARC64) look up each function there before they
+//! (x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 in both byte orders,
+//! MIPS64 in both, s390x, SPARC64, and those of 32 bits: i686, RISC-V 32,
+//! ARMv7) look up each function there before they
 //! compile it, and keep what they made: its code, its relocations and what
 //! the unwinder needs of it. The key is the function exactly as the backend
 //! gets it (after the optimizer), the backend, and what the backend reads
@@ -13,8 +14,30 @@
 //! from the functions as always (the tables of unwinding of the whole module
 //! included), and is the same, byte for byte, as without a cache.
 //!
-//! The backends of Windows, macOS and WebAssembly compile whole modules: a
-//! build keeps what they make module by module.
+//! The backends of 32 bits make the module ready before they compile its
+//! functions (the sizes of the memory functions narrowed to 32 bits, the
+//! functions that divide and convert 64-bit integers added): the key is that
+//! of each function as the module ready has it. Their relocations are kept
+//! with their addends, as the others: an ELF32 object of `Elf32_Rel` (i686,
+//! ARMv7) has its addends written in the bytes they patch by the writer of
+//! the object, from the relocations, so the code kept is the code made.
+//!
+//! While the map of the code is collected for a debugger
+//! ([`crate::srcmap::collect`]), nothing is looked up or kept: the map is
+//! made while the code is, and code kept would have none.
+//!
+//! The backends of macOS and Windows (x86-64 and ARM64) keep the code of
+//! each function too, after the module is made ready for the system (its
+//! requests to the system become calls to libSystem or to kernel32): their
+//! keys add what else the code reads (the table of the functions with
+//! variable arguments of ARM64, [`Reuse::with_context`]), and on Windows,
+//! the unwinding information of each function, a data object of its own,
+//! is kept with its code ([`Reuse::with_data`]).
+//!
+//! The backend of WebAssembly compiles whole modules (the code of a function
+//! holds the indices of the functions it calls and the addresses of the data
+//! in the memory of the module): a build keeps what it makes module by
+//! module.
 
 use crate::unwind::{CallSite, Cfi, Pad, Unwind};
 use crate::{CompiledFunction, Error, RelocKind, Result};
@@ -28,12 +51,26 @@ use std::rc::Rc;
 /// backend writes tables of unwinding.
 pub type Kept = (CompiledFunction, Option<Unwind>);
 
+/// What is kept of a function besides its code.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Extra {
+    None,
+    /// What the unwinder needs of it ([`crate::unwind::tables`]).
+    Unwind(Unwind),
+    /// A data object of its own that its backend makes with it (the
+    /// unwinding information of Windows).
+    Data(Data),
+}
+
 /// What a backend needs to keep the code of the functions of one module.
 pub struct Reuse<'m> {
     cache: Option<Rc<dyn Cache>>,
     backend: &'static str,
     functions: HashMap<&'m str, &'m Function>,
     data: HashMap<&'m str, &'m Data>,
+    /// What else than the module the code of every function reads
+    /// ([`Reuse::with_context`]).
+    context: Vec<u8>,
     /// The keys computed for [`Cache::prefetch`], by the address of their
     /// function in the module.
     keys: HashMap<*const Function, String>,
@@ -68,7 +105,15 @@ impl<'m> Reuse<'m> {
     /// tells it from every other backend, its system and byte order
     /// included).
     pub fn new(module: &'m Module, backend: &'static str) -> Reuse<'m> {
-        let cache = reuse::active();
+        Reuse::with_context(module, backend, vec![])
+    }
+
+    /// [`Reuse::new`] for a backend whose code reads something else than
+    /// the module: `context` is that, in bytes (the same for every build
+    /// that would make the same code), which every key includes.
+    pub fn with_context(module: &'m Module, backend: &'static str, context: Vec<u8>) -> Reuse<'m> {
+        // The map a debugger needs is made with the code: not kept.
+        let cache = reuse::active().filter(|_| !crate::srcmap::active());
         let (mut functions, mut data) = (HashMap::new(), HashMap::new());
         if cache.is_some() {
             for f in &module.functions {
@@ -78,7 +123,7 @@ impl<'m> Reuse<'m> {
                 data.entry(d.name.as_str()).or_insert(d);
             }
         }
-        let mut reuse = Reuse { cache, backend, functions, data, keys: HashMap::new() };
+        let mut reuse = Reuse { cache, backend, functions, data, context, keys: HashMap::new() };
         if let Some(cache) = reuse.cache.clone().filter(|c| c.wants_prefetch()) {
             let wanted: Vec<(usize, String)> =
                 module.functions.iter().enumerate().map(|(i, f)| (i, reuse.key(f))).collect();
@@ -115,24 +160,30 @@ impl<'m> Reuse<'m> {
                 (None, None) => w.u8(b'U'),
             }
         }
-        reuse::key(&[b"ryvex-codegen", self.backend.as_bytes(), &binary::function(f), &w.bytes])
+        let parts: &[&[u8]] = &[b"ryvex-codegen", self.backend.as_bytes(), &binary::function(f), &w.bytes];
+        if self.context.is_empty() {
+            reuse::key(parts)
+        } else {
+            reuse::key(&[parts, &[b"context".as_slice(), &self.context]].concat())
+        }
     }
 
     /// The key of `f`, and its code if an earlier build kept it; `None`
     /// without a cache.
-    fn lookup(&self, f: &Function) -> Option<(String, Option<Kept>)> {
+    fn lookup(&self, f: &Function) -> Option<(String, Option<(CompiledFunction, Extra)>)> {
         let cache = self.cache.as_ref()?;
         let key = match self.keys.get(&(f as *const Function)) {
             Some(key) => key.clone(),
             None => self.key(f),
         };
-        let found = cache.get(Stage::Code, &f.name, &key).and_then(|bytes| decode(&bytes).ok());
+        let found = cache.get(Stage::Code, &f.name, &key).and_then(|bytes| decode_extra(&bytes).ok());
         Some((key, found))
     }
 
-    fn keep(&self, key: &str, f: &Function, code: &CompiledFunction, unwind: Option<&Unwind>) {
+    /// Keeps the bytes of [`encode_parts`] for `f`.
+    fn keep(&self, key: &str, f: &Function, bytes: &[u8]) {
         if let Some(cache) = &self.cache {
-            cache.put(Stage::Code, &f.name, key, &encode(code, unwind));
+            cache.put(Stage::Code, &f.name, key, bytes);
         }
     }
 
@@ -144,22 +195,38 @@ impl<'m> Reuse<'m> {
         compile: impl FnOnce() -> Result<(CompiledFunction, Unwind)>,
     ) -> Result<(CompiledFunction, Unwind)> {
         let Some((key, found)) = self.lookup(f) else { return compile() };
-        if let Some((code, Some(unwind))) = found {
+        if let Some((code, Extra::Unwind(unwind))) = found {
             return Ok((code, unwind));
         }
         let (code, unwind) = compile()?;
-        self.keep(&key, f, &code, Some(&unwind));
+        self.keep(&key, f, &encode_parts(&code, Some(&unwind), None));
         Ok((code, unwind))
+    }
+
+    /// The code of `f` and the data object its backend makes with it: kept
+    /// by an earlier build, or made by `compile` (and kept).
+    pub fn with_data(
+        &self,
+        f: &Function,
+        compile: impl FnOnce() -> Result<(CompiledFunction, Data)>,
+    ) -> Result<(CompiledFunction, Data)> {
+        let Some((key, found)) = self.lookup(f) else { return compile() };
+        if let Some((code, Extra::Data(data))) = found {
+            return Ok((code, data));
+        }
+        let (code, data) = compile()?;
+        self.keep(&key, f, &encode_parts(&code, None, Some(&data)));
+        Ok((code, data))
     }
 
     /// The code of `f`, for a backend without tables of unwinding.
     pub fn plain(&self, f: &Function, compile: impl FnOnce() -> Result<CompiledFunction>) -> Result<CompiledFunction> {
         let Some((key, found)) = self.lookup(f) else { return compile() };
-        if let Some((code, None)) = found {
+        if let Some((code, Extra::None)) = found {
             return Ok(code);
         }
         let code = compile()?;
-        self.keep(&key, f, &code, None);
+        self.keep(&key, f, &encode_parts(&code, None, None));
         Ok(code)
     }
 }
@@ -236,6 +303,21 @@ fn read_cfi(r: &mut Reader) -> Result<Cfi> {
 
 /// The bytes kept for the code of a function.
 pub fn encode(code: &CompiledFunction, unwind: Option<&Unwind>) -> Vec<u8> {
+    encode_parts(code, unwind, None)
+}
+
+/// The bytes kept for the code of a function and what else is kept of it.
+pub fn encode_extra(code: &CompiledFunction, extra: &Extra) -> Vec<u8> {
+    match extra {
+        Extra::None => encode_parts(code, None, None),
+        Extra::Unwind(u) => encode_parts(code, Some(u), None),
+        Extra::Data(d) => encode_parts(code, None, Some(d)),
+    }
+}
+
+/// The bytes of the code of a function, with what the unwinder needs of it
+/// or the data object made with it (one at most).
+fn encode_parts(code: &CompiledFunction, unwind: Option<&Unwind>, data: Option<&Data>) -> Vec<u8> {
     let mut w = Writer::new();
     w.str(&code.name);
     binary::write_linkage(&mut w, code.linkage);
@@ -248,9 +330,13 @@ pub fn encode(code: &CompiledFunction, unwind: Option<&Unwind>) -> Vec<u8> {
         w.str(&r.symbol);
         w.int(r.addend);
     }
-    match unwind {
-        None => w.u8(0),
-        Some(u) => {
+    match (unwind, data) {
+        (None, None) => w.u8(0),
+        (_, Some(d)) => {
+            w.u8(2);
+            binary::write_data(&mut w, d);
+        }
+        (Some(u), None) => {
             w.u8(1);
             w.uint(u.cfi.len() as u64);
             for (at, c) in &u.cfi {
@@ -285,8 +371,18 @@ pub fn encode(code: &CompiledFunction, unwind: Option<&Unwind>) -> Vec<u8> {
     w.bytes
 }
 
-/// The code [`encode`] kept.
+/// The code [`encode`] kept (or [`encode_extra`]: without the data object
+/// it kept besides, if any).
 pub fn decode(bytes: &[u8]) -> Result<Kept> {
+    let (function, extra) = decode_extra(bytes)?;
+    Ok(match extra {
+        Extra::Unwind(u) => (function, Some(u)),
+        Extra::None | Extra::Data(_) => (function, None),
+    })
+}
+
+/// The code [`encode_extra`] kept, and what else.
+pub fn decode_extra(bytes: &[u8]) -> Result<(CompiledFunction, Extra)> {
     let r = &mut Reader::new(bytes);
     let name = r.str()?;
     let linkage = binary::read_linkage(r)?;
@@ -300,8 +396,9 @@ pub fn decode(bytes: &[u8]) -> Result<Kept> {
         relocs.push(crate::CodeReloc { offset, kind, symbol: r.str()?, addend: r.int()? });
     }
     let function = CompiledFunction { name, linkage, code, relocs, align };
-    let unwind = match r.u8()? {
-        0 => None,
+    let extra = match r.u8()? {
+        0 => Extra::None,
+        2 => Extra::Data(binary::read_data(r)?),
         1 => {
             let mut u = Unwind::default();
             let n = r.count()?;
@@ -328,14 +425,14 @@ pub fn decode(bytes: &[u8]) -> Result<Kept> {
             for _ in 0..n {
                 u.types.push(r.opt_str()?);
             }
-            Some(u)
+            Extra::Unwind(u)
         }
         _ => return Err(bad()),
     };
     if !r.at_end() {
         return Err(bad());
     }
-    Ok((function, unwind))
+    Ok((function, extra))
 }
 
 #[cfg(test)]
@@ -371,5 +468,24 @@ mod tests {
         assert_eq!(decode(&encode(&code, None)).unwrap(), (code.clone(), None));
         let bytes = encode(&code, None);
         assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+        let data = Data {
+            name: "$unwind$f".into(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 4,
+            bytes: vec![1, 4, 1, 0, 4, 2, 0, 0],
+            zeros: 0,
+            section: Some(".xdata".into()),
+            relocs: vec![ryvex_ir::Reloc {
+                offset: 4,
+                symbol: "f".into(),
+                addend: 0,
+                form: ryvex_ir::RelocForm::Abs32,
+            }],
+        };
+        let bytes = encode_extra(&code, &Extra::Data(data.clone()));
+        assert_eq!(decode_extra(&bytes).unwrap(), (code.clone(), Extra::Data(data)));
+        assert_eq!(decode(&bytes).unwrap(), (code.clone(), None));
+        assert!(decode_extra(&bytes[..bytes.len() - 1]).is_err());
     }
 }

@@ -1,10 +1,11 @@
 //! Distributed builds: `ryvex ir build --workers` with workers on
 //! 127.0.0.1, processes of `ryvex worker` and threads of the build. The
 //! output is the same, byte for byte, as a build without workers, for
-//! x86-64, AArch64 and RISC-V, at -O0 and -O2, and the executables run
-//! (natively, or under qemu when it is installed). Workers that are gone,
-//! that die in the middle of an answer, that answer garbage or do not
-//! answer in time change nothing but where the functions are compiled. A
+//! x86-64, AArch64, RISC-V 64, i686, RISC-V 32 and ARMv7, at -O0 and -O2,
+//! and the executables run (natively, or under qemu when it is installed);
+//! for macOS and Windows too, compared, not run.
+//! Workers that are gone, that die in the middle of an answer, that answer
+//! garbage or do not answer in time change nothing but where the functions are compiled. A
 //! function an earlier build kept in the cache is not sent.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -83,13 +84,25 @@ fn ryvex(dir: &Path, home: &Path, args: &[&str]) -> String {
 
 /// Runs an executable of `arch`: natively on this host, else under qemu.
 /// Its status and output; `None` when nothing here runs it.
+/// i686 runs natively on x86-64 too, when the kernel has the 32-bit system
+/// calls.
 fn execute(exe: &Path, arch: &str) -> Option<(Option<i32>, Vec<u8>)> {
-    let host = std::env::consts::ARCH == arch && cfg!(target_os = "linux");
-    let qemu = format!("qemu-{arch}");
-    if !host && !Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
-        return None;
-    }
-    let out = if host { Command::new(exe).output() } else { Command::new(&qemu).arg(exe).output() }.unwrap();
+    let here = std::env::consts::ARCH;
+    let host = cfg!(target_os = "linux") && (here == arch || (arch == "i686" && here == "x86_64"));
+    let out = match host.then(|| Command::new(exe).stdin(Stdio::null()).output()) {
+        Some(Ok(out)) => out,
+        _ => {
+            let qemu = match arch {
+                "i686" => "qemu-i386".to_string(),
+                "armv7" => "qemu-arm".to_string(),
+                _ => format!("qemu-{arch}"),
+            };
+            if !Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
+                return None;
+            }
+            Command::new(&qemu).arg(exe).stdin(Stdio::null()).output().unwrap()
+        }
+    };
     assert!(out.status.code().is_some(), "{} was killed: {:?}", exe.display(), out.status);
     Some((out.status.code(), out.stdout))
 }
@@ -171,6 +184,33 @@ fn distributed_builds_are_local_builds_x86_64() {
 #[test]
 fn distributed_builds_are_local_builds_aarch64() {
     same_as_local("aarch64");
+}
+
+#[test]
+fn distributed_builds_are_local_builds_i686() {
+    same_as_local("i686");
+}
+
+#[test]
+fn distributed_builds_are_local_builds_riscv32() {
+    same_as_local("riscv32");
+}
+
+#[test]
+fn distributed_builds_are_local_builds_armv7() {
+    same_as_local("armv7");
+}
+
+/// macOS (linked by ld64.lld, when it is here) and Windows: compared, not run.
+#[test]
+fn distributed_builds_are_local_builds_macos_and_windows() {
+    for target in ["x86_64-windows", "aarch64-windows", "x86_64-macos", "aarch64-macos"] {
+        if target.ends_with("macos") && ryvex_codegen::ld64::linker().is_none() {
+            eprintln!("no ld64.lld that links for macOS: {target} is not built");
+            continue;
+        }
+        same_as_local(target);
+    }
 }
 
 #[test]

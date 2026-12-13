@@ -40,8 +40,8 @@ Incremental builds: with a lifetime or a session, the store of RYVEX_HOME
 keeps what the front-end makes of each translation unit (under the key of
 its preprocessed tokens and the target: an edit of a comment changes
 nothing), the work of the optimizer on each function and the machine code
-of each function (the ELF targets of 64 bits; the whole module for i686,
-RISC-V 32, Windows and macOS). An edit of one function compiles that
+of each function (every target: the ELF ones of 64 and 32 bits, macOS,
+Windows). An edit of one function compiles that
 function again (and those it is inlined into); every object and executable
 is the same, byte for byte, as a clean build. `ryvex clean` destroys the
 store.
@@ -458,21 +458,16 @@ impl Unit<'_> {
             let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
         };
         // What else than the module the output of a backend that works
-        // module by module depends on.
-        let mut options = format!("cc object={object}");
-        if target.os != Os::Linux {
-            for (name, named) in &compiled.variadic {
-                options.push_str(&format!(" {name}:{named}"));
-            }
-            for (dll, functions) in self.imports {
-                options.push_str(&format!(" import {dll}:{}", functions.join(",")));
-            }
-        }
+        // module by module (wasm32) depends on.
+        let options = format!("cc object={object}");
         let options = options.as_bytes();
         if target.os != Os::Linux {
             crate::linkopt::refuse(link, &format!("{} executables are not linked that way", target.name()))?;
-            let bytes = incremental
-                .whole(module, options, || compile_for(compiled, target, object, self.imports).map_err(|e| e.0))?;
+            // The backends of macOS and Windows keep the code of each
+            // function; the table of the functions with variable arguments
+            // is in their keys, the libraries of the imports only in the
+            // linking that follows.
+            let bytes = incremental.run(|| compile_for(compiled, target, object, self.imports)).map_err(|e| e.0)?;
             write(bytes)?;
             if !object {
                 executable();

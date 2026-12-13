@@ -95,6 +95,20 @@ impl Variadic {
     pub fn named(&self, name: &str) -> Option<usize> {
         self.named.get(name).copied()
     }
+
+    /// The table in bytes, in the order of the names: what the keys of the
+    /// code kept between builds include ([`ryvex_codegen::reuse`]).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut all: Vec<(&String, &usize)> = self.named.iter().collect();
+        all.sort();
+        let mut w = ryvex_ir::binary::Writer::new();
+        w.uint(all.len() as u64);
+        for (name, named) in all {
+            w.str(name);
+            w.uint(*named as u64);
+        }
+        w.bytes
+    }
 }
 
 /// Compiles a module for macOS. `variadic` names the functions with variable
@@ -105,7 +119,14 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
     let defined: HashSet<&str> =
         module.functions.iter().map(|f| f.name.as_str()).chain(module.data.iter().map(|d| d.name.as_str())).collect();
     let conv = Conv::Darwin { defined: &|name| defined.contains(name), variadic: &|name| variadic.named(name) };
-    let functions = module.functions.iter().map(|f| compile_function_for(f, conv)).collect::<Result<Vec<_>>>()?;
+    // The code of each function is kept between builds, under a key that
+    // includes the table of the functions with variable arguments.
+    let reuse = ryvex_codegen::reuse::Reuse::with_context(&module, "aarch64-macos", variadic.to_bytes());
+    let functions = module
+        .functions
+        .iter()
+        .map(|f| reuse.plain(f, || compile_function_for(f, conv)))
+        .collect::<Result<Vec<_>>>()?;
     Ok(Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: module.data.clone() })
 }
 

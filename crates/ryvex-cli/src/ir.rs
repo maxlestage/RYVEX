@@ -141,11 +141,12 @@ Options of build:
                    the binary optimizer of the static linker (below)
 
 Incremental builds: with a lifetime, the store of RYVEX_HOME keeps the work of
-the optimizer on each function and, for the ELF targets, the machine code of
-each function, keyed by the function exactly as that work got it; the next
-build, of this project or of another, reuses it, and its executable is the
-same, byte for byte, as a clean build. For Windows, macOS and wasm32, whose
-backends compile whole modules, a module that did not change is reused whole.
+the optimizer on each function and the machine code of each function (every
+target: the ELF ones of 64 and 32 bits, macOS, Windows), keyed by the function
+exactly as that work got it; the next build, of this project or of another,
+reuses it, and its executable is the same, byte for byte, as a clean build.
+For wasm32, whose backend compiles whole modules, a module that did not change
+is reused whole.
 A build sweeps what is past its time or over the budget (RYVEX_CACHE_MAX), once
 a minute at most (ryvex cache sweep at once); nothing past its time is reused,
 and nothing lives more than 7 days.
@@ -681,8 +682,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     if let Some(options) = distributed {
         if debug || !crate::incremental::per_function(target) {
             eprintln!(
-                "     ryvex distributed: {}: compiled here (workers compile the functions of the ELF targets of 64 \
-                 bits, without -g)",
+                "     ryvex distributed: {}: compiled here (workers compile the functions of every target but \
+                 wasm32, without -g)",
                 target.name()
             );
         } else {
@@ -712,7 +713,10 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             return Err("-g is for files of the RYVEX IR".into());
         }
         let linker = if !linux {
-            let bytes = llvm_program(&m, &variadic, target, false).map_err(|e| e.0)?;
+            // The backends of macOS and Windows keep the code of each
+            // function (the table of the functions with variable arguments
+            // in their keys).
+            let bytes = incremental.run(|| llvm_program(&m, &variadic, target, false)).map_err(|e| e.0)?;
             std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
@@ -781,18 +785,11 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             None => with_lines()?,
         }
     } else if is_llvm(file) && !linux {
-        // What the module calls with variable arguments is part of its code.
-        let mut options = format!("llvm object={object}");
-        for (name, named) in &variadic {
-            options.push_str(&format!(" {name}:{named}"));
-        }
-        incremental.whole(&m, options.as_bytes(), || llvm_program(&m, &variadic, target, object).map_err(|e| e.0))?
+        // What the module calls with variable arguments is in the keys of
+        // the code of its functions.
+        incremental.run(|| llvm_program(&m, &variadic, target, object)).map_err(|e| e.0)?
     } else if crate::incremental::per_function(target) {
         linked(&mut || incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0))?
-    } else if link_options.is_some() {
-        // i686, RISC-V 32, ARMv7: what the module makes whole is kept without the options of
-        // the linker; built again with them.
-        linked(&mut || crate::targets::compile_for(&m, target, object).map_err(|e| e.0))?
     } else {
         let options = format!("object={object}");
         incremental

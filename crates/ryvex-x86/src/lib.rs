@@ -60,6 +60,17 @@
 //! `i64` the IR writes and reads; `getrandom`.
 //!
 //! The Swift convention is not compiled for i686.
+//!
+//! # Builds that reuse
+//!
+//! The machine code of each function, with what the unwinder needs of it, is
+//! kept between builds, and compiled by the workers of a distributed build
+//! ([`ryvex_codegen::reuse`]): it reads the function alone, after the module
+//! is made ready for the backend (the sizes of the memory functions narrowed,
+//! the functions of [`ryvex_codegen::int64`] added), which every build does
+//! the same way. The relocations are kept with their addends; the ELF32
+//! writer puts the addends in the bytes they patch when the object is
+//! written, as it always does.
 
 pub mod helpers;
 pub mod inst;
@@ -192,8 +203,16 @@ impl Backend for I686 {
         let module = narrowed.as_ref().unwrap_or(module);
         let with = helpers::with_helpers(module);
         let module = with.as_ref().unwrap_or(module);
-        let (functions, unwind): (Vec<_>, Vec<_>) =
-            module.functions.iter().map(compile).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+        // The code of each function is kept between builds: it reads the
+        // function alone, as the narrowing of the sizes and the helpers made it.
+        let reuse = ryvex_codegen::reuse::Reuse::new(module, "i686-linux");
+        let (functions, unwind): (Vec<_>, Vec<_>) = module
+            .functions
+            .iter()
+            .map(|f| reuse.unwinding(f, || compile(f)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::I686, &functions, &unwind)?);
         Ok(Object { arch: Arch::I686, os: ryvex_codegen::Os::Linux, functions, data })

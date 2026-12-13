@@ -12,12 +12,12 @@
 //! the store keeps, for that long and within its budget:
 //!
 //! - the work of the optimizer on each function (`opt` entries), and the
-//!   machine code of each function for the ELF targets (`code` entries),
-//!   keyed by the function exactly as it is given to that work (see
+//!   machine code of each function for every target but WebAssembly (`code`
+//!   entries), keyed by the function exactly as it is given to that work (see
 //!   [`ryvex_ir::reuse`]): a build reuses only what it would have computed,
 //!   and the executable is the same, byte for byte, as a clean build;
-//! - what a whole module becomes, for the targets whose backend works module
-//!   by module (Windows, macOS, WebAssembly: `module` entries);
+//! - what a whole module becomes, for the target whose backend works module
+//!   by module (WebAssembly: `module` entries);
 //! - the fingerprints of the last build of each file, for each target and
 //!   level (`prints` entries), against which the next build predicts what it
 //!   will compile again (see [`ryvex_ir::fingerprint`]).
@@ -229,12 +229,15 @@ impl Build<'_> {
 }
 
 /// Whether the backend of a target keeps the machine code of each function
-/// ([`ryvex_codegen::reuse`]): the ELF targets of 64 bits (i686, RISC-V 32 and
-/// ARMv7 keep the whole module for now).
+/// ([`ryvex_codegen::reuse`]): every target but wasm32, whose backend
+/// compiles whole modules: the ELF targets of 64 bits and of 32 (i686,
+/// RISC-V 32, ARMv7), macOS and Windows (x86-64, ARM64).
 pub fn per_function(target: ryvex_codegen::Target) -> bool {
-    use ryvex_codegen::Arch;
-    target.os == ryvex_codegen::Os::Linux
-        && !matches!(target.arch, Arch::Wasm32 | Arch::I686 | Arch::Riscv32 | Arch::Armv7)
+    use ryvex_codegen::{Arch, Os};
+    match target.os {
+        Os::Linux => target.arch != Arch::Wasm32,
+        Os::Macos | Os::Windows => matches!(target.arch, Arch::X86_64 | Arch::Aarch64),
+    }
 }
 
 /// What the last build kept: its fingerprints, and the key of the machine

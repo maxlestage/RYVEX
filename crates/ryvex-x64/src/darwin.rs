@@ -25,18 +25,22 @@ pub fn compile(module: &Module) -> Result<Object> {
     }
     let module = ryvex_codegen::darwin::prepare(module)?;
     let defined = defined_symbols(&module);
+    // The code of each function is kept between builds.
+    let reuse = ryvex_codegen::reuse::Reuse::new(&module, "x86_64-macos");
     let functions = module
         .functions
         .iter()
         .map(|f| {
-            compile_function_with(f, &|name| defined.contains(name), &|lowered| {
-                for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-                    if let Inst::LeaSym { dst, sym } = inst
-                        && !defined.contains(sym.as_str())
-                    {
-                        *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+            reuse.plain(f, || {
+                compile_function_with(f, &|name| defined.contains(name), &|lowered| {
+                    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                        if let Inst::LeaSym { dst, sym } = inst
+                            && !defined.contains(sym.as_str())
+                        {
+                            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+                        }
                     }
-                }
+                })
             })
         })
         .collect::<Result<Vec<_>>>()?;

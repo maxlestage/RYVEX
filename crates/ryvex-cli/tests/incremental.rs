@@ -3,7 +3,8 @@
 //! names the functions to compile again, the build reuses the machine code
 //! of the others, and the executable is the same, byte for byte, as a clean
 //! build of the edited module, and gives the same result when it runs
-//! (x86-64 natively; AArch64 and RISC-V under qemu, when it is installed).
+//! (x86-64 and i686 natively; AArch64, RISC-V, ARMv7 under qemu, when it is
+//! installed).
 //! And the caches destroy themselves: the default keeps nothing, a lifetime
 //! ends, nothing lives more than 7 days.
 
@@ -94,17 +95,44 @@ fn ryvex(dir: &Path, home: &Path, args: &[&str]) -> (bool, String) {
     (out.status.success(), err)
 }
 
-/// Runs an executable of `arch`: natively on this host, else under qemu.
-/// `None` when nothing here runs it.
-fn execute(exe: &Path, arch: &str) -> Option<Vec<u8>> {
-    let host = std::env::consts::ARCH == arch && cfg!(target_os = "linux");
-    let qemu = format!("qemu-{arch}");
-    if !host && !Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
-        return None;
+/// The emulator of `arch` in qemu-user.
+fn qemu_of(arch: &str) -> String {
+    match arch {
+        "i686" => "qemu-i386".into(),
+        "armv7" => "qemu-arm".into(),
+        _ => format!("qemu-{arch}"),
     }
-    let out = if host { Command::new(exe).output() } else { Command::new(&qemu).arg(exe).output() }.unwrap();
-    assert!(out.status.success(), "{} failed: {:?}", exe.display(), out.status);
-    Some(out.stdout)
+}
+
+/// Runs an executable of `arch` (its standard input empty): natively on this
+/// host (i686 on x86-64 too), else under qemu. `None` when nothing here runs
+/// it.
+fn execute(exe: &Path, arch: &str) -> Option<Vec<u8>> {
+    let linux = cfg!(target_os = "linux");
+    let here = std::env::consts::ARCH;
+    let native = linux && (here == arch || (arch == "i686" && here == "x86_64"));
+    let out = match native.then(|| Command::new(exe).stdin(std::process::Stdio::null()).output()) {
+        // A kernel without the 32-bit system calls does not start it: qemu does.
+        Some(Ok(out)) => out,
+        _ => {
+            let qemu = qemu_of(arch);
+            if !Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
+                return None;
+            }
+            Command::new(&qemu).arg(exe).stdin(std::process::Stdio::null()).output().unwrap()
+        }
+    };
+    assert!(out.status.code().is_some(), "{} was killed: {:?}", exe.display(), out.status);
+    let mut ran = out.stdout;
+    ran.extend_from_slice(format!("\nstatus {:?}", out.status.code()).as_bytes());
+    Some(ran)
+}
+
+/// What an executable of the program of [`program`] writes, without its status.
+fn written(mut ran: Vec<u8>) -> Vec<u8> {
+    let at = ran.windows(8).rposition(|w| w == b"\nstatus ").unwrap();
+    ran.truncate(at);
+    ran
 }
 
 /// What the program writes, computed here.
@@ -190,9 +218,10 @@ fn incremental_build(arch: &str) {
 
     match execute(&d.join("rebuilt"), arch) {
         Some(out) => {
-            assert_eq!(out, expected(5), "{arch}: the rebuilt executable");
+            assert_eq!(written(out.clone()), expected(5), "{arch}: the rebuilt executable");
             assert_eq!(execute(&d.join("clean"), arch).unwrap(), out);
-            assert_eq!(execute(&d.join("first"), arch).unwrap(), expected(3), "{arch}: the first executable");
+            let first = execute(&d.join("first"), arch).unwrap();
+            assert_eq!(written(first), expected(3), "{arch}: the first executable");
         }
         None => eprintln!("{arch}: no qemu here, the executables are compared, not run"),
     }
@@ -225,6 +254,123 @@ fn an_edit_recompiles_only_what_it_touches_aarch64() {
 #[test]
 fn an_edit_recompiles_only_what_it_touches_riscv64() {
     incremental_build("riscv64");
+}
+
+#[test]
+fn an_edit_recompiles_only_what_it_touches_i686() {
+    incremental_build("i686");
+}
+
+#[test]
+fn an_edit_recompiles_only_what_it_touches_riscv32() {
+    incremental_build("riscv32");
+}
+
+#[test]
+fn an_edit_recompiles_only_what_it_touches_armv7() {
+    incremental_build("armv7");
+}
+
+/// macOS (linked by ld64.lld, when it is here) and Windows keep the code of
+/// each function: compared, not run.
+#[test]
+fn an_edit_recompiles_only_what_it_touches_macos_and_windows() {
+    for target in ["x86_64-macos", "aarch64-macos", "x86_64-windows", "aarch64-windows"] {
+        if target.ends_with("macos") && ryvex_codegen::ld64::linker().is_none() {
+            eprintln!("no ld64.lld that links for macOS: {target} is not built");
+            continue;
+        }
+        incremental_build(target);
+    }
+}
+
+/// Functions that make the backends of 32 bits add to the module what is
+/// not a function of the module: the division of `i64` and its conversions
+/// to and from `f64` call functions of `ryvex_codegen::int64`, a `memcpy`
+/// of an `i64` size is narrowed to 32 bits. `@divide` adds `bias`.
+fn helpers(bias: u64) -> String {
+    format!(
+        "export fn @divide(i64, i64) -> i64 noinline {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  \
+         v2:i64 = sdiv v0, v1\n  v3:i64 = udiv v0, v1\n  v4:i64 = srem v2, v1\n  v5:i64 = add v3, v4\n  \
+         v6:i64 = iconst {bias}\n  v7:i64 = add v5, v6\n  ret v7\n}}\n\n\
+         export fn @convert(i64) -> i64 noinline {{\nb0:\n  v0:i64 = param 0\n  v1:f64 = sitofp v0\n  \
+         v2:f64 = fconst 0.5\n  v3:f64 = fmul v1, v2\n  v4:i64 = fptosi v3\n  ret v4\n}}\n\n\
+         export fn @copy(ptr, ptr, i64) noinline {{\nb0:\n  v0:ptr = param 0\n  v1:ptr = param 1\n  \
+         v2:i64 = param 2\n  v3:ptr = call @memcpy(v0, v1, v2)\n  ret\n}}\n\n\
+         export fn @check() -> i64 noinline {{\nb0:\n  v0:i64 = iconst 100000000007\n  v1:i64 = iconst 13\n  \
+         v2:i64 = call @divide(v0, v1)\n  v3:i64 = call @convert(v2)\n  v4:ptr = slot 8, 8\n  \
+         v5:ptr = slot 8, 8\n  store v3, v4\n  v6:i64 = iconst 8\n  call @copy(v5, v4, v6)\n  \
+         v7:i64 = load v5\n  ret v7\n}}\n"
+    )
+}
+
+/// The random programs of `ryvex-fuzz` (in one module, which runs them all)
+/// and [`helpers`].
+fn fuzzed(bias: u64) -> String {
+    let programs: Vec<_> = (0..12u64).map(ryvex_fuzz::generate).collect();
+    let m = ryvex_fuzz::combine(&programs.iter().collect::<Vec<_>>());
+    format!("{m}\n{}", helpers(bias))
+}
+
+/// i686, RISC-V 32 and ARMv7 keep the code of each function, the functions
+/// the backend adds included: a clean build, the first build with a cache,
+/// the next and the build after an edit of one function give the same
+/// objects and executables, byte for byte, at -O0 and -O2, and the
+/// executables do the same.
+#[test]
+fn the_targets_of_32_bits_reuse_function_by_function() {
+    for arch in ["i686", "riscv32", "armv7"] {
+        let dir = TempDir::new(&format!("fuzz-{arch}"));
+        let d = &dir.0;
+        for level in ["-O0", "-O2"] {
+            for object in [false, true] {
+                let home = d.join(format!("home{level}{object}"));
+                let clean_home = d.join("clean-home");
+                let build = |home: &Path, out: &str, cache: bool| {
+                    let mut args = vec!["ir", "build", "prog.ry-ir", level, "--target", arch, "-o", out];
+                    if object {
+                        args.push("--object");
+                    }
+                    if cache {
+                        args.extend(["--cache", "ttl=10m"]);
+                    }
+                    let (_, err) = ryvex(d, home, &args);
+                    (std::fs::read(d.join(out)).unwrap(), err)
+                };
+                let what = format!("{arch} {level} object={object}");
+                std::fs::write(d.join("prog.ry-ir"), fuzzed(1)).unwrap();
+                let (clean, _) = build(&clean_home, "clean", false);
+                let (cold, err) = build(&home, "cold", true);
+                let (reused, total) = reuse_counts(&err);
+                assert_eq!(reused, 0, "{what}: {err}");
+                assert!(total > 10, "{what}: {err}");
+                assert!(cold == clean, "{what}: the first build with a cache is the clean one");
+                let (warm, err) = build(&home, "warm", true);
+                assert_eq!(reuse_counts(&err), (total, 0), "{what}: {err}");
+                assert!(warm == clean, "{what}: the build that reuses everything is the clean one");
+
+                std::fs::write(d.join("prog.ry-ir"), fuzzed(2)).unwrap();
+                let (edited_clean, _) = build(&clean_home, "edited-clean", false);
+                let (edited, err) = build(&home, "edited", true);
+                let (reused, compiled) = reuse_counts(&err);
+                assert!((1..=2).contains(&compiled), "{what}: only the edited function is compiled\n{err}");
+                assert_eq!(reused + compiled, total, "{what}: {err}");
+                assert!(edited == edited_clean, "{what}: the edited build is the clean one");
+                assert!(edited != clean, "{what}: the edit changed the code");
+
+                if !object {
+                    let runs: Vec<_> = ["clean", "warm", "edited", "edited-clean"]
+                        .iter()
+                        .map(|exe| execute(&d.join(exe), arch))
+                        .collect();
+                    match &runs[0] {
+                        Some(_) => assert!(runs.iter().all(|r| r == &runs[0]), "{what}: {runs:?}"),
+                        None => eprintln!("{arch}: no qemu here, the executables are compared, not run"),
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -267,9 +267,15 @@ pub fn compile(module: &Module) -> Result<Object> {
     let defined = crate::defined_symbols(&module);
     let mut functions = vec![];
     let mut data = module.data.clone();
+    // The code of each function and its unwinding information are kept
+    // between builds.
+    let reuse = ryvex_codegen::reuse::Reuse::new(&module, "x86_64-windows");
     for f in &module.functions {
-        let (compiled, unwind) = compile_function_unwind(f, &|name| defined.contains(name))?;
-        data.push(unwind.data(&f.name));
+        let (compiled, info) = reuse.with_data(f, || {
+            let (compiled, unwind) = compile_function_unwind(f, &|name| defined.contains(name))?;
+            Ok((compiled, unwind.data(&f.name)))
+        })?;
+        data.push(info);
         functions.push(compiled);
     }
     Ok(Object { arch: Arch::X86_64, os: Os::Windows, functions, data })

@@ -4,8 +4,9 @@
 //! function compiles that function again and reuses the rest, an edit of a
 //! header, of a macro given by `-D`, of the level or of the target compiles
 //! what it changes. Every object and executable is the same, byte for byte,
-//! as a clean build, and runs (x86-64 natively; AArch64 and RISC-V 64 under
-//! qemu, when it is installed). The default keeps nothing, and `ryvex clean`
+//! as a clean build, and runs (x86-64 and i686 natively; AArch64, RISC-V and
+//! ARMv7 under qemu, when it is installed; macOS and Windows are compared,
+//! not run). The default keeps nothing, and `ryvex clean`
 //! destroys what a lifetime kept.
 
 use std::path::{Path, PathBuf};
@@ -100,13 +101,21 @@ fn ryvex(dir: &Path, home: &Path, args: &[&str]) -> String {
 
 /// Runs an executable of `arch`: natively on this host, else under qemu.
 /// `None` when nothing here runs it.
+/// i686 runs natively on x86-64 too; macOS and Windows executables are
+/// compared, not run.
 fn execute(exe: &Path, arch: &str) -> Option<String> {
-    let host = std::env::consts::ARCH == arch && cfg!(target_os = "linux");
-    let qemu = format!("qemu-{arch}");
-    if !host && !Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
-        return None;
-    }
-    let out = if host { Command::new(exe).output() } else { Command::new(&qemu).arg(exe).output() }.unwrap();
+    let here = std::env::consts::ARCH;
+    let host = cfg!(target_os = "linux") && (here == arch || (arch == "i686" && here == "x86_64"));
+    let qemu = match arch {
+        "i686" => "qemu-i386".to_string(),
+        "armv7" => "qemu-arm".to_string(),
+        _ => format!("qemu-{arch}"),
+    };
+    let out = match host.then(|| Command::new(exe).output()) {
+        Some(Ok(out)) => out,
+        _ if !Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) => return None,
+        _ => Command::new(&qemu).arg(exe).output().unwrap(),
+    };
     assert!(out.status.success(), "{} failed: {:?}", exe.display(), out.status);
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -227,6 +236,35 @@ fn c_edits_recompile_only_what_they_touch_aarch64() {
 #[test]
 fn c_edits_recompile_only_what_they_touch_riscv64() {
     edits("riscv64");
+}
+
+#[test]
+fn c_edits_recompile_only_what_they_touch_i686() {
+    edits("i686");
+}
+
+#[test]
+fn c_edits_recompile_only_what_they_touch_riscv32() {
+    edits("riscv32");
+}
+
+#[test]
+fn c_edits_recompile_only_what_they_touch_armv7() {
+    edits("armv7");
+}
+
+/// macOS and Windows keep the code of each function too: their objects and
+/// executables (linked by ld64.lld, or by RYVEX against kernel32) are those
+/// of clean builds.
+#[test]
+fn c_edits_recompile_only_what_they_touch_macos_and_windows() {
+    for target in ["x86_64-macos", "aarch64-macos", "x86_64-windows", "aarch64-windows"] {
+        if target.ends_with("macos") && ryvex_codegen::ld64::linker().is_none() {
+            eprintln!("no ld64.lld that links for macOS: {target} is not built");
+            continue;
+        }
+        edits(target);
+    }
 }
 
 /// Another target does not take the work of the first: the same unit for

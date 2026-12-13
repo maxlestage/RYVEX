@@ -426,8 +426,12 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
     let conv = Conv::Windows { defined: &|name| defined.contains(name), variadic: &|name| variadic.named(name) };
     let mut functions = vec![];
     let mut data = module.data.clone();
+    // The code of each function and its unwinding information are kept
+    // between builds, under a key that includes the table of the functions
+    // with variable arguments.
+    let reuse = ryvex_codegen::reuse::Reuse::with_context(&module, "aarch64-windows", variadic.to_bytes());
     for f in &module.functions {
-        let (compiled, info) = compile_function_unwind(f, conv)?;
+        let (compiled, info) = reuse.with_data(f, || compile_function_unwind(f, conv))?;
         functions.push(compiled);
         data.push(info);
     }
