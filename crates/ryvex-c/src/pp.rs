@@ -1036,6 +1036,43 @@ impl Preprocessor {
 
     /// Preprocesses a file given by its text: the predefined macros, those of
     /// the options, then the file. Gives the tokens for the parser.
+    /// The macros defined (after [`Preprocessor::run`]), as `cc -dM -E`
+    /// writes them: a `#define` line each, sorted by name. The macros
+    /// computed where they are used (`__FILE__`, `__LINE__`...) are left
+    /// out, as GCC does.
+    pub fn definitions(&self) -> String {
+        let text = |body: &[Token]| {
+            let mut out = String::new();
+            for (i, t) in body.iter().enumerate() {
+                if i > 0 && t.space {
+                    out.push(' ');
+                }
+                out.push_str(&t.text);
+            }
+            out
+        };
+        let mut lines = vec![];
+        for (name, m) in &self.macros {
+            let line = match m {
+                Macro::Object(body) if body.is_empty() => format!("#define {name}"),
+                Macro::Object(body) => format!("#define {name} {}", text(body)),
+                Macro::Function(f) => {
+                    let mut params: Vec<String> = f.params.iter().map(|p| p.to_string()).collect();
+                    if f.variadic
+                        && let Some(last) = params.last_mut()
+                    {
+                        *last = if last == "__VA_ARGS__" { "...".into() } else { format!("{last}...") };
+                    }
+                    format!("#define {name}({}) {}", params.join(", "), text(&f.body)).trim_end().to_string()
+                }
+                _ => continue,
+            };
+            lines.push((name.clone(), line));
+        }
+        lines.sort();
+        lines.into_iter().map(|(_, l)| l + "\n").collect()
+    }
+
     pub fn run(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
         let main = self.map.add(name.to_string(), path, text.clone());
         let mut builtin = predefined(opts.target());
@@ -2190,5 +2227,32 @@ mod tests {
         assert_eq!(parse_int("1.5"), None);
         assert_eq!(char_value("'\\n'"), Some(10));
         assert_eq!(char_value("'\\377'"), Some(-1));
+    }
+
+    #[test]
+    fn the_definitions_as_gcc_lists_them() {
+        let opts = Options::default();
+        let mut p = Preprocessor::new(&opts);
+        let src = "#define EMPTY\n#define N (1 +  2)\n#define F(a,b) a##b\n#define V(x, ...) g(x, __VA_ARGS__)\n\
+                   #define W(args...) h(args)\n#define G()\n#define GONE 1\n#undef GONE\n";
+        p.run("t.c", None, src.into(), &opts).unwrap();
+        let text = p.definitions();
+        let lines: Vec<&str> = text.lines().collect();
+        for line in [
+            "#define EMPTY",
+            "#define N (1 + 2)",
+            "#define F(a, b) a##b",
+            "#define V(x, ...) g(x, __VA_ARGS__)",
+            "#define W(args...) h(args)",
+            "#define G()",
+            "#define __STDC__ 1",
+        ] {
+            assert!(lines.contains(&line), "{line}: {text}");
+        }
+        assert!(!text.contains("GONE") && !text.contains("__FILE__") && !text.contains("__LINE__"), "{text}");
+        let mut sorted = lines.clone();
+        sorted.sort();
+        assert_eq!(lines, sorted);
+        assert!(text.ends_with('\n'));
     }
 }

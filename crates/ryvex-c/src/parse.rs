@@ -583,7 +583,9 @@ impl Parser {
                 if !attrs.inline || storage == Storage::Extern {
                     self.external_decls.insert(sym.clone());
                 }
-                if first && self.is("{") {
+                let knr = !f.prototyped && !d.params.is_empty() && d.params.iter().all(|p| p.ty.is_void());
+                if first && (self.is("{") || knr) {
+                    let (f, params) = if knr { self.knr_params(f, d.params)? } else { (f.clone(), d.params) };
                     // An inline definition with no declaration that is not
                     // inline, or extern, is not an external definition (C17
                     // 6.7.4): the module keeps its own copy.
@@ -592,7 +594,7 @@ impl Parser {
                     } else {
                         storage
                     };
-                    return self.function_def(name, sym, f.clone(), d.params, storage, loc);
+                    return self.function_def(name, sym, f, params, storage, loc);
                 }
                 if storage == Storage::Static {
                     self.static_functions_insert(&sym);
@@ -1311,8 +1313,20 @@ impl Parser {
             self.pos += 2;
             prototyped = true;
         } else if self.is_ident() && !self.is_type_start() {
-            // Identifiers of an old-style definition: their types follow.
-            return err(self.loc(), "old-style (K&R) function definitions are not supported");
+            // The identifiers of an old-style (K&R) definition: their types
+            // follow the declarator ([`Parser::knr_params`]); `void` until
+            // then.
+            loop {
+                let ploc = self.loc();
+                let (name, _) = self.ident()?;
+                list.push(Param { name: Some(name), ty: Type::Void, loc: ploc, volatile: false });
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(")")?;
+            self.last_params = list;
+            return Ok(Type::Func(Rc::new(FuncType { ret, params: vec![], variadic: false, prototyped: false })));
         } else {
             prototyped = true;
             self.scopes.push(Scope::default());
@@ -1471,6 +1485,52 @@ impl Parser {
     }
 
     // --- Functions ---
+
+    /// The declarations of the parameters of an old-style (K&R) definition,
+    /// between its declarator and its body: `int f(a, s) char *s; { ... }`.
+    /// A parameter not declared is an `int`. The function takes the
+    /// arguments as C passes them to a function without a prototype (a
+    /// `float` as a `double`, the integers narrower than `int` as an `int`),
+    /// and converts each to the type of its parameter.
+    fn knr_params(&mut self, f: &Rc<FuncType>, mut params: Vec<Param>) -> Result<(Rc<FuncType>, Vec<Param>)> {
+        while !self.is("{") {
+            let (base, _, attrs) = self.declspec()?;
+            loop {
+                let d = self.declarator(base.clone(), attrs.quals)?;
+                let Some((name, loc)) = d.name else { return err(self.loc(), "expected the name of a parameter") };
+                let Some(p) = params.iter_mut().find(|p| p.name.as_ref() == Some(&name)) else {
+                    return err(loc, format!("declaration of '{name}', which is not a parameter"));
+                };
+                if !p.ty.is_void() {
+                    return err(loc, format!("redefinition of the parameter '{name}'"));
+                }
+                (p.ty, p.volatile) = match d.ty {
+                    Type::Array(e, _) => (Type::Ptr(e), false),
+                    t @ Type::Func(_) => (Type::ptr(t), false),
+                    t if t.is_void() => return err(loc, "a parameter cannot be void"),
+                    t => (t, d.quals.volatile),
+                };
+                p.loc = loc;
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.expect(";")?;
+        }
+        let mut promoted = vec![];
+        for p in &mut params {
+            if p.ty.is_void() {
+                p.ty = INT;
+            }
+            promoted.push(match &p.ty {
+                Type::Float => DOUBLE,
+                Type::Int(k, _) if *k < IntKind::Int => INT,
+                t => t.clone(),
+            });
+        }
+        let ty = FuncType { ret: f.ret.clone(), params: promoted, variadic: false, prototyped: true };
+        Ok((Rc::new(ty), params))
+    }
 
     fn function_def(
         &mut self,
@@ -2331,5 +2391,37 @@ mod tests {
         assert_eq!(linkage(&u, "sq"), Linkage::Export);
         let u = parse_src("extern inline int sq(int x) { return x * x; }").unwrap();
         assert_eq!(linkage(&u, "sq"), Linkage::Export);
+    }
+
+    #[test]
+    fn old_style_definitions() {
+        let def = |u: &Unit, name: &str| u.functions.iter().find(|f| &*f.name == name).unwrap().clone();
+        let u =
+            parse_src("double h(x, c, n, v, g) char c; float x; int v[]; int g(); { return x + c + n + v[0] + g(); }")
+                .unwrap();
+        let h = def(&u, "h");
+        // The types of the calls: those the arguments are promoted to.
+        assert!(h.ty.prototyped && !h.ty.variadic);
+        let names: Vec<String> = h.ty.params.iter().map(|t| u.types.name(t)).collect();
+        assert_eq!(names, ["double", "int", "int", "int *", "int (*)()"]);
+        // The types of the parameters in the body: those declared, in the
+        // order of the identifier list; `n` is an int.
+        let locals: Vec<String> = h.params.iter().map(|&l| u.types.name(&h.locals[l as usize].ty)).collect();
+        assert_eq!(locals, ["float", "char", "int", "int *", "int (*)()"]);
+        assert!(parse_src("int f(a) int b; { return a; }").unwrap_err().contains("not a parameter"));
+        assert!(parse_src("int f(a) int a; long a; { return a; }").unwrap_err().contains("redefinition"));
+        // A list of identifiers declares nothing but in a definition.
+        assert!(parse_src("int f(a, b);").is_err());
+    }
+
+    #[test]
+    fn implicit_declarations() {
+        // A call of an undeclared function declares `extern int f()`, as C89
+        // and GCC up to 13 do.
+        let u = parse_src("int g(void) { return f(1, 2.5) + f(); }").unwrap();
+        let f = &u.func_types["f"];
+        assert!(!f.prototyped && f.ret == INT);
+        assert!(parse_src("int g(void) { return __builtin_nothing(1); }").unwrap_err().contains("undeclared function"));
+        assert!(parse_src("int g(void) { return f + 1; }").unwrap_err().contains("undeclared identifier"));
     }
 }

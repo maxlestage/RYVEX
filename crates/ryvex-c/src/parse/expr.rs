@@ -1196,6 +1196,14 @@ impl Parser {
         {
             return Ok(mk(ExprKind::Global(sym), ty, loc));
         }
+        if self.is("(") && !name.starts_with("__builtin_") {
+            // An implicit declaration, as C89 has it and GCC up to 13
+            // accepts it: `extern int name();`, for the rest of the unit.
+            let f = Rc::new(FuncType { ret: INT, params: vec![], variadic: false, prototyped: false });
+            let name: Rc<str> = name.into();
+            self.declare_function(&name, &name, f.clone(), loc)?;
+            return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
+        }
         if self.is("(") {
             return err(loc, format!("call to undeclared function '{name}'"));
         }

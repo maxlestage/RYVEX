@@ -104,13 +104,19 @@
 //! A function that calls `setjmp` is compiled without optimization, so that
 //! every variable is in memory when `longjmp` comes back to it.
 //!
-//! Not supported, with an error: variable length arrays, K&R function
-//! definitions, `_Complex`, `_Atomic`, inline assembly; `va_arg`
-//! of a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is
-//! not a pointer; calls to functions of other modules whose structure
-//! arguments or result the IR cannot pass as C does (see [`abi`]). Type
-//! qualifiers are accepted and not checked: writing a `const` object is not
-//! diagnosed.
+//! Old-style (K&R) definitions are compiled as C89 has them: the
+//! parameters declared after the declarator (an `int` when not), the
+//! arguments of a call promoted to `int` or `double` and converted to the
+//! declared types on entry. A call of a function never declared declares
+//! it `extern int f()`, as C89 and GCC up to 13 do (a builtin aside,
+//! `__builtin_...`, which stays an error).
+//!
+//! Not supported, with an error: variable length arrays, `_Complex`,
+//! `_Atomic`, inline assembly; `va_arg` of a structure on x86-64, AArch64
+//! and RISC-V Linux, where `va_list` is not a pointer; calls to functions
+//! of other modules whose structure arguments or result the IR cannot pass
+//! as C does (see [`abi`]). Type qualifiers are accepted and not checked:
+//! writing a `const` object is not diagnosed.
 
 pub mod abi;
 pub mod ast;
@@ -385,6 +391,31 @@ pub fn preprocess_unit(source_path: &Path, options: &Options) -> Result<Preproce
 /// `#include "..."` looks in the current directory first.
 pub fn preprocess_unit_str(name: &str, source: &str, options: &Options) -> Result<Preprocessed, Diagnostics> {
     preprocess_source(name, None, source, options)
+}
+
+/// Preprocesses a C file, or C source given by its text (`path` none), and
+/// gives the macros defined at its end, as `cc -dM -E` writes them.
+pub fn macro_definitions(name: &str, path: Option<&Path>, options: &Options) -> Result<String, Diagnostics> {
+    let source = match path {
+        Some(p) => read_source(p)?,
+        None => String::new(),
+    };
+    macro_definitions_of(name, path.map(Path::to_path_buf), &source, options)
+}
+
+/// [`macro_definitions`] of C source given as text.
+pub fn macro_definitions_of(
+    name: &str,
+    path: Option<PathBuf>,
+    source: &str,
+    options: &Options,
+) -> Result<String, Diagnostics> {
+    let mut pp = pp::Preprocessor::new(options);
+    let path = path.or_else(|| std::env::current_dir().ok().map(|d| d.join(name)));
+    match pp.run(name, path, Rc::from(source), options) {
+        Ok(_) => Ok(pp.definitions()),
+        Err(e) => Err(Diagnostics::single(e.render(&pp.map))),
+    }
 }
 
 /// The text of a source file.

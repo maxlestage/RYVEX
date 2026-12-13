@@ -28,7 +28,7 @@ gcc, clang or ryvex-cc to the ryvex executable):
   -S               refused: RYVEX writes machine code, not assembly
   -o FILE, -x c, -x none, - (the standard input), @FILE (more arguments, from FILE)
   -I DIR, -iquote DIR, -isystem DIR, -idirafter DIR, -include FILE, -nostdinc,
-  -D NAME[=VALUE], -U NAME, -P, -Wp,OPTIONS
+  -D NAME[=VALUE], -U NAME, -P, -Wp,OPTIONS, -dM (with -E: the macros defined)
   -M, -MM, -MD, -MMD, -MF FILE, -MT TARGET, -MQ TARGET, -MP
                    the rules of make (-MG is refused)
   -std=c89|c90|c99|c11|c17|c18|gnu89...gnu18, -ansi
@@ -147,6 +147,9 @@ pub struct Line {
     /// Line markers in the output of `-E` (not with `-P`).
     pub markers: bool,
     pub help: bool,
+    /// `-dM` (with `-E`): the macros defined at the end, instead of the
+    /// text.
+    pub dump_macros: bool,
 }
 
 impl Line {
@@ -472,6 +475,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         verbose: false,
         markers: true,
         help: false,
+        dump_macros: false,
     };
     let mut args: std::collections::VecDeque<String> = args.into();
     // `-x c` until `-x none`.
@@ -504,6 +508,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-pipe" | "-pedantic" | "-pedantic-errors" | "-w" | "-W" | "-Qunused-arguments" | "-no-integrated-as" => {}
             "-ansi" => standard = Some("c90".into()),
             "-P" => line.markers = false,
+            "-dM" => line.dump_macros = true,
             "-nostdinc" => o.system_include_dirs = Some(vec![]),
             "-pthread" => {
                 o.define("_REENTRANT");
@@ -936,6 +941,13 @@ mod tests {
             assert!(parse(args(refused)).is_err(), "{refused:?}");
         }
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
+    }
+
+    #[test]
+    fn the_macros_defined() {
+        let l = parse(args(&["-dM", "-E", "a.c"])).unwrap();
+        assert!(l.dump_macros && l.stage == Stage::Preprocess);
+        assert!(!parse(args(&["-E", "a.c"])).unwrap().dump_macros);
     }
 
     #[test]

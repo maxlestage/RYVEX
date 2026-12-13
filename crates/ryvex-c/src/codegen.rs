@@ -1209,7 +1209,15 @@ impl<'a> FnGen<'a> {
                 match class {
                     Class::Ignore => {}
                     Class::Scalar(_) => {
-                        let v = self.resize_param(incoming[k], &lty);
+                        // A parameter of an old-style definition comes
+                        // promoted, and is converted to its type.
+                        let pty = &fty.params[pi];
+                        let v = if *pty != lty && pty.is_arith() && lty.is_arith() {
+                            let v = self.resize_param(incoming[k], pty);
+                            self.conv(v, pty, &lty)
+                        } else {
+                            self.resize_param(incoming[k], &lty)
+                        };
                         self.store(v, slot, 0);
                         k += 1;
                     }

@@ -288,6 +288,20 @@ fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
     let only = line.deps.as_ref().is_some_and(|d| d.only);
     let mut text = String::new();
     for source in sources {
+        if line.dump_macros && !only {
+            let defined = match source {
+                Source::File(p) => ryvex_c::macro_definitions(&source.name(), Some(p), &line.opts),
+                Source::Stdin(t) => ryvex_c::macro_definitions_of("<stdin>", None, t, &line.opts),
+            };
+            match defined {
+                Ok(d) => text.push_str(&d),
+                Err(diags) => {
+                    eprintln!("{diags}");
+                    return Ok(ExitCode::from(1));
+                }
+            }
+            continue;
+        }
         let pre = match source {
             Source::File(p) => ryvex_c::preprocess_unit(p, &line.opts),
             Source::Stdin(t) => ryvex_c::preprocess_unit_str("<stdin>", t, &line.opts),
