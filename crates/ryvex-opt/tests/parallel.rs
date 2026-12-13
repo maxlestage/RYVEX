@@ -8,7 +8,7 @@ mod common;
 
 use ryvex_ir::reuse::{self, Cache, Stage};
 use ryvex_ir::*;
-use ryvex_opt::{Level, Pipeline, optimize_for_jobs, optimize_pipeline_jobs};
+use ryvex_opt::{Level, Pipeline, Plan, optimize_for_jobs, optimize_pipeline_jobs, optimize_plan_jobs};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -60,6 +60,35 @@ fn threads_change_nothing_in_a_pipeline() {
         let mut parallel = m.clone();
         optimize_pipeline_jobs(&mut parallel, &pipeline, layout, 4);
         assert!(binary::module(&parallel) == binary::module(&serial), "{layout:?}");
+    }
+}
+
+/// A plan of pipelines per function: the same module, byte for byte,
+/// whatever the threads, and the same as its text read again gives.
+#[test]
+fn threads_change_nothing_in_a_plan() {
+    let m = large(500..560);
+    // Functions of every size: the largest, one in the middle, a small one,
+    // and a name the module does not have.
+    let mut by_size: Vec<&Function> = m.functions.iter().filter(|f| !f.blocks.is_empty()).collect();
+    by_size.sort_by_key(|f| (std::cmp::Reverse(f.size()), f.name.clone()));
+    let pick = [by_size[0], by_size[by_size.len() / 2], by_size[by_size.len() - 1]];
+    let mut plan = Plan::from(Pipeline::level(Level::O2));
+    plan = plan.with(&pick[0].name, Pipeline::parse("rounds 2\npasses sroa mem2reg sccp unroll fold dce\n").unwrap());
+    plan = plan.with(&pick[1].name, Pipeline::parse("rounds 1\npasses\n").unwrap());
+    plan = plan.with(&pick[2].name, Pipeline::function_level(Level::O1));
+    plan = plan.with("not_in_the_module", Pipeline::function_level(Level::O1));
+    assert_eq!(plan.missing(&m), ["not_in_the_module"]);
+    let text = plan.to_string();
+    for layout in layouts() {
+        let mut serial = m.clone();
+        optimize_plan_jobs(&mut serial, &plan, layout, 1);
+        let expected = binary::module(&serial);
+        for jobs in [2, 3, 8] {
+            let mut parallel = m.clone();
+            optimize_plan_jobs(&mut parallel, &Plan::parse(&text).unwrap(), layout, jobs);
+            assert!(binary::module(&parallel) == expected, "{layout:?}: {jobs} threads differ from one");
+        }
     }
 }
 

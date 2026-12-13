@@ -8,6 +8,7 @@
 mod abi;
 mod cc;
 mod compiler;
+mod counters;
 mod dist;
 mod driver;
 mod fuzz;

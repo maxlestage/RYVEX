@@ -40,7 +40,10 @@
 //! [`Pipeline`] writes a level out as a sequence of passes by name, and
 //! takes any other sequence of the same passes, which [`optimize_pipeline`]
 //! runs ([`optimize_with`] runs a list of names once, in its order): what
-//! `ryvex ir tune` searches, and `--passes FILE` reuses.
+//! `ryvex ir tune` searches, and `--passes FILE` reuses. A [`Plan`] adds
+//! pipelines of their own for some functions, by name, which
+//! [`optimize_plan`] runs: the module passes stay those of the module, and
+//! a function's pipeline runs where the module's runs its function passes.
 //!
 //! Both end with [`compact`], which renumbers the values. In debug builds the
 //! function is checked by [`ryvex_ir::verify`] after every pass, and a failure
@@ -86,7 +89,7 @@ pub mod unroll;
 mod util;
 
 pub use parallel::{jobs, set_jobs};
-pub use pipeline::Pipeline;
+pub use pipeline::{Pipeline, Plan};
 use ryvex_ir::{ByteOrder, DataLayout, Function, Module, binary, reuse, verify};
 use std::collections::HashMap;
 
@@ -405,13 +408,14 @@ fn names_unique(functions: &[Function]) -> bool {
     functions.iter().all(|f| seen.insert(f.name.as_str()))
 }
 
-/// One round of `passes` on the functions that have a body, call no
-/// `setjmp`, and did not settle as they are, under the name `settled` knows
-/// them by (`name_of`): whether a function changed. A function the passes
-/// leave settled is noted in `settled`, as it is then.
+/// One round of `passes` on the functions that `select` takes, have a
+/// body, call no `setjmp`, and did not settle as they are, under the name
+/// `settled` knows them by (`name_of`): whether a function changed. A
+/// function the passes leave settled is noted in `settled`, as it is then.
 #[allow(clippy::too_many_arguments)]
 fn settle_round<K: std::hash::Hash + Eq>(
     functions: &mut [Function],
+    select: impl Fn(&Function) -> bool,
     settled: &mut HashMap<K, Function>,
     name_of: impl Fn(&Function) -> K,
     what: &str,
@@ -425,7 +429,7 @@ fn settle_round<K: std::hash::Hash + Eq>(
     if jobs <= 1 || !names_unique(functions) {
         // One after the other: a function sees what the one before it, of
         // the same name, left in `settled`.
-        for f in functions.iter_mut().filter(|f| !f.blocks.is_empty() && !calls_returns_twice(f)) {
+        for f in functions.iter_mut().filter(|f| select(f) && !f.blocks.is_empty() && !calls_returns_twice(f)) {
             let name = name_of(f);
             if settled.get(&name) == Some(f) {
                 continue;
@@ -443,7 +447,7 @@ fn settle_round<K: std::hash::Hash + Eq>(
     let chosen: Vec<usize> = (0..functions.len())
         .filter(|&i| {
             let f = &functions[i];
-            !f.blocks.is_empty() && !calls_returns_twice(f) && settled.get(&name_of(f)) != Some(f)
+            select(f) && !f.blocks.is_empty() && !calls_returns_twice(f) && settled.get(&name_of(f)) != Some(f)
         })
         .collect();
     let results = kept_all(functions, &chosen, what, layout, jobs, work);
@@ -522,6 +526,7 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
                 let name = |f: &Function| f.name.clone();
                 changed |= settle_round(
                     &mut m.functions,
+                    |_| true,
                     &mut settled,
                     name,
                     "settle O2",
@@ -566,7 +571,28 @@ pub fn optimize_pipeline(m: &mut Module, pipeline: &Pipeline, layout: impl Into<
 pub fn optimize_pipeline_jobs(m: &mut Module, pipeline: &Pipeline, layout: impl Into<DataLayout>, jobs: usize) {
     let report = timing::Report::start();
     let layout = layout.into();
-    util::with_pointer_bits(layout.pointer_bits(), || run_pipeline(m, pipeline, layout, jobs.max(1)));
+    let alone = std::collections::BTreeMap::new();
+    util::with_pointer_bits(layout.pointer_bits(), || run_plan(m, pipeline, &alone, layout, jobs.max(1)));
+    report.finish();
+}
+
+/// Runs a [`Plan`] on a module, for a target of the [`DataLayout`] (or the
+/// byte order) given: as [`optimize_pipeline`] runs the pipeline of the
+/// module, but where it runs a stretch of function passes, a function the
+/// plan names runs its own pipeline instead (at the end of each module
+/// round when the module's has no function pass). The module passes and
+/// the module rounds are those of the module's pipeline. A plan without
+/// functions gives what [`optimize_pipeline`] gives with its pipeline.
+pub fn optimize_plan(m: &mut Module, plan: &Plan, layout: impl Into<DataLayout>) {
+    optimize_plan_jobs(m, plan, layout, parallel::jobs())
+}
+
+/// [`optimize_plan`], the function passes in `jobs` threads at most: the
+/// same module comes out whatever `jobs` is.
+pub fn optimize_plan_jobs(m: &mut Module, plan: &Plan, layout: impl Into<DataLayout>, jobs: usize) {
+    let report = timing::Report::start();
+    let layout = layout.into();
+    util::with_pointer_bits(layout.pointer_bits(), || run_plan(m, &plan.module, &plan.functions, layout, jobs.max(1)));
     report.finish();
 }
 
@@ -576,19 +602,57 @@ enum Step {
     Functions(Vec<Pass>),
 }
 
-fn run_pipeline(m: &mut Module, pipeline: &Pipeline, layout: DataLayout, jobs: usize) {
+/// The function passes of a pipeline, as the optimizer runs them.
+fn function_passes(names: &[&'static str]) -> Vec<Pass> {
+    names
+        .iter()
+        .filter(|n| !pipeline::is_module_pass(n))
+        .map(|&name| *FUNCTION_PASSES.iter().find(|p| p.0 == name).expect("a pipeline names known passes"))
+        .collect()
+}
+
+/// What the cache knows a stretch of function passes by.
+fn stretch_name(passes: &[Pass], rounds: usize) -> String {
+    let names: Vec<&str> = passes.iter().map(|p| p.0).collect();
+    format!("pipeline {} x{}", names.join(" "), rounds)
+}
+
+/// Runs the pipeline of a module, the functions named in `own` by their
+/// own pipelines (function passes only) in place of its stretches of
+/// function passes.
+fn run_plan(
+    m: &mut Module,
+    pipeline: &Pipeline,
+    own: &std::collections::BTreeMap<String, Pipeline>,
+    layout: DataLayout,
+    jobs: usize,
+) {
     let mut steps: Vec<Step> = vec![];
     for &name in &pipeline.passes {
         if pipeline::is_module_pass(name) {
             steps.push(Step::Module(name));
             continue;
         }
-        let pass = *FUNCTION_PASSES.iter().find(|p| p.0 == name).expect("a pipeline names known passes");
+        let pass = function_passes(&[name]);
         match steps.last_mut() {
-            Some(Step::Functions(passes)) => passes.push(pass),
-            _ => steps.push(Step::Functions(vec![pass])),
+            Some(Step::Functions(passes)) => passes.extend(pass),
+            _ => steps.push(Step::Functions(pass)),
         }
     }
+    if !own.is_empty() && !steps.iter().any(|s| matches!(s, Step::Functions(_))) {
+        // The functions of their own pipelines run it at the end of each
+        // module round; the others run nothing there.
+        steps.push(Step::Functions(vec![]));
+    }
+    // The pipelines of the functions named, in the order of their names.
+    let own: Vec<(&str, Vec<Pass>, usize, String)> = own
+        .iter()
+        .map(|(name, p)| {
+            let passes = function_passes(&p.passes);
+            let what = stretch_name(&passes, p.rounds);
+            (name.as_str(), passes, p.rounds, what)
+        })
+        .collect();
     let check = cfg!(debug_assertions) && verify::module(m).is_ok();
     // As at `O2`: the functions a stretch left settled, as they were then,
     // which it would leave as they are.
@@ -606,11 +670,12 @@ fn run_pipeline(m: &mut Module, pipeline: &Pipeline, layout: DataLayout, jobs: u
                     changed |= run_module_pass(m, name, pass, check);
                 }
                 Step::Functions(passes) => {
-                    let names: Vec<&str> = passes.iter().map(|p| p.0).collect();
-                    let what = format!("pipeline {} x{}", names.join(" "), pipeline.rounds);
+                    let what = stretch_name(passes, pipeline.rounds);
                     let name = |f: &Function| (i, f.name.clone());
+                    let others = |f: &Function| own.iter().all(|o| o.0 != f.name);
                     changed |= settle_round(
                         &mut m.functions,
+                        others,
                         &mut settled,
                         name,
                         &what,
@@ -619,6 +684,21 @@ fn run_pipeline(m: &mut Module, pipeline: &Pipeline, layout: DataLayout, jobs: u
                         layout,
                         jobs,
                     );
+                    // Then the functions of their own pipelines, one name
+                    // after the other.
+                    for (own_name, passes, rounds, what) in &own {
+                        changed |= settle_round(
+                            &mut m.functions,
+                            |f| f.name == *own_name,
+                            &mut settled,
+                            name,
+                            what,
+                            passes,
+                            *rounds,
+                            layout,
+                            jobs,
+                        );
+                    }
                 }
             }
         }

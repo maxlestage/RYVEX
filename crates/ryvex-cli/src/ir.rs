@@ -60,7 +60,8 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
   ryvex ir opt FILE [-O1|-O2]    print the module optimized (-O2 by default)
                [--target ARCH]   for this architecture (its byte order, its pointers)
                [--pass NAME]...  or run only these passes, in this order
-               [--passes FILE]   or run the pipeline of FILE (as ryvex ir tune writes it)
+               [--passes FILE]   or run the pipelines of FILE (as ryvex ir tune writes it:
+                                 one for the module, one per function named)
                [--plugin LIB]... load passes from a plugin (.so built with the RYVEX SDK);
                                  without --pass, they run after the optimizer
   ryvex ir run FILE [ARG...]     run `main` in the reference interpreter
@@ -131,8 +132,9 @@ Options of build:
                    powerpc64-linux-gnu, even with -mabi=elfv2) is taken as ELFv1:
                    give --target ppc64 for ELFv2
   -o PATH          output file (default: the file name without extension)
-  --passes FILE    optimize by the pipeline of FILE instead of -O1/-O2 (as ryvex ir
-                   tune writes it: `rounds N`, `module-rounds N`, `passes NAME...`)
+  --passes FILE    optimize by the pipelines of FILE instead of -O1/-O2 (as ryvex ir
+                   tune writes it: `rounds N`, `module-rounds N`, `passes NAME...` for
+                   the module, then `function NAME` and its own `rounds` and `passes`)
   --object         write a relocatable object for a system linker
   -g               DWARF lines, values and call frames on every Linux ELF target
                    (implies -O0; with -O1/-O2, approximate lines where the optimizer
@@ -447,10 +449,21 @@ fn read_opt_for(path: &str, target: Target, level: ryvex_opt::Level) -> Result<r
     Ok(m)
 }
 
-/// Reads a pipeline of passes from a file, as `ryvex ir tune` writes it.
-fn read_pipeline(path: &str) -> Result<ryvex_opt::Pipeline, String> {
+/// Reads the pipelines of passes of a file, as `ryvex ir tune` writes it:
+/// that of the module, and those of functions by name.
+fn read_pipeline(path: &str) -> Result<ryvex_opt::Plan, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    ryvex_opt::Pipeline::parse(&text).map_err(|e| format!("{path}: {e}"))
+    ryvex_opt::Plan::parse(&text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Says which functions a plan names that the module does not have: their
+/// pipelines do nothing.
+fn warn_missing(plan: &ryvex_opt::Plan, m: &ryvex_ir::Module) {
+    let missing = plan.missing(m);
+    if !missing.is_empty() {
+        let names: Vec<String> = missing.iter().map(|n| format!("@{n}")).collect();
+        eprintln!("     ryvex --passes: no function {} in the module: its pipeline is not used", names.join(", "));
+    }
 }
 
 /// Takes `--target TARGET` out of the arguments.
@@ -524,7 +537,10 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
             if passes.is_empty() {
                 // The optimizer, then every pass of the plugins.
                 match &pipeline {
-                    Some(p) => ryvex_opt::optimize_pipeline(&mut m, p, arch.data_layout()),
+                    Some(p) => {
+                        warn_missing(p, &m);
+                        ryvex_opt::optimize_plan(&mut m, p, arch.data_layout())
+                    }
                     None => ryvex_opt::optimize_for(&mut m, level, arch.data_layout()),
                 }
                 passes = registry.plugins().iter().flat_map(|p| p.passes.clone()).collect();
@@ -711,8 +727,11 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             incremental.distribute(options);
         }
     }
+    if let Some(p) = &pipeline {
+        warn_missing(p, &m);
+    }
     incremental.run(|| match &pipeline {
-        Some(p) => ryvex_opt::optimize_pipeline(&mut m, p, arch.data_layout()),
+        Some(p) => ryvex_opt::optimize_plan(&mut m, p, arch.data_layout()),
         None => ryvex_opt::optimize_for(&mut m, level, arch.data_layout()),
     });
     let m = m;

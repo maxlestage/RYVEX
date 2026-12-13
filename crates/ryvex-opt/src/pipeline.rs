@@ -22,8 +22,38 @@
 //! In the text, `#` starts a comment, `passes` lines add to the sequence (the
 //! names separated by spaces or commas), and `rounds` and `module-rounds`
 //! take a number from 1 to [`MAX_ROUNDS`] (4 and 1 when absent).
+//!
+//! A [`Plan`] adds pipelines of their own for some functions, by name: a
+//! `function NAME` line starts the pipeline of that function (`rounds` and
+//! `passes` lines, function passes only), up to the next `function` line;
+//! what comes before the first one is the pipeline of the module, which the
+//! other functions follow. A text without `function` lines is a plan of one
+//! pipeline, read as [`Pipeline::parse`] reads it:
+//!
+//! ```text
+//! rounds 4
+//! module-rounds 6
+//! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
+//! passes fold gvn licm fold dce simplify_cfg inline globaldce
+//!
+//! function @kernel
+//! rounds 6
+//! passes simplify_cfg sroa mem2reg sccp unroll fold gvn licm licm dce
+//! ```
+//!
+//! The module passes, and the module rounds, stay those of the module: a
+//! function's pipeline names neither. Where the pipeline of the module runs
+//! a stretch of function passes, a function of its own pipeline runs that
+//! pipeline instead (at each stretch, in each module round; at the end of
+//! each module round when the pipeline of the module has no function pass).
+//! So a function's pipeline sees the code inlined into it, and the code of
+//! a function inlined into others is what its own pipeline made of it, then
+//! that of the function it went into. A name that no function of the module
+//! has is ignored ([`Plan::missing`] tells which). The module that comes out
+//! does not depend on the threads of the optimizer, as for a pipeline.
 
 use crate::{FUNCTION_PASSES, FUNCTION_ROUNDS, Level, MODULE_ROUNDS, O1_PASSES, O2_PASSES};
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// The passes on the whole module, by name: [`crate::constload`] (in the byte
@@ -89,37 +119,187 @@ impl Pipeline {
 
     /// Reads a pipeline from its text (see the [module](self)).
     pub fn parse(text: &str) -> Result<Pipeline, String> {
-        let mut p = Pipeline { passes: vec![], rounds: FUNCTION_ROUNDS, module_rounds: 1 };
-        let mut any = false;
-        for (n, line) in text.lines().enumerate() {
-            let line = line.split('#').next().unwrap_or("").trim();
-            if line.is_empty() {
-                continue;
-            }
-            let at = |e: String| format!("line {}: {e}", n + 1);
-            let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-            let rest = rest.trim();
-            match word {
-                "passes" => {
-                    for name in rest.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()) {
-                        p.passes.push(lookup(name).map_err(at)?);
-                    }
-                    any = true;
-                }
-                "rounds" => p.rounds = rounds(word, rest).map_err(at)?,
-                "module-rounds" => p.module_rounds = rounds(word, rest).map_err(at)?,
-                _ => return Err(at(format!("expected passes, rounds or module-rounds, not {word:?}"))),
-            }
+        parse_lines(text.lines().enumerate(), FUNCTION_ROUNDS, true)
+    }
+
+    /// The function passes of a level, as the pipeline of one function in a
+    /// [`Plan`]: what the level runs on each function, without the module
+    /// passes.
+    pub fn function_level(level: Level) -> Pipeline {
+        let mut p = Pipeline::level(level);
+        p.passes.retain(|n| !is_module_pass(n));
+        p.module_rounds = 1;
+        p
+    }
+
+    /// Whether the pipeline can be that of one function: function passes
+    /// only, one module round.
+    pub fn check_function(&self) -> Result<(), String> {
+        if let Some(name) = self.passes.iter().find(|n| is_module_pass(n)) {
+            return Err(format!("{name} works on the whole module: not in the pipeline of a function"));
         }
-        if !any {
-            return Err("no passes line: a pipeline names its passes (an empty `passes` line for none)".into());
+        if self.module_rounds != 1 {
+            return Err("module-rounds is for the whole module: not in the pipeline of a function".into());
         }
-        Ok(p)
+        Ok(())
     }
 
     /// The pipeline on one line, as a table shows it: `4x6: a b c`.
     pub fn summary(&self) -> String {
         format!("{}x{}: {}", self.rounds, self.module_rounds, self.passes.join(" "))
+    }
+
+    /// The text of the pipeline as that of a function: `rounds`, then the
+    /// passes, eight to a line.
+    fn write_passes(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.passes.is_empty() {
+            return writeln!(f, "passes");
+        }
+        for line in self.passes.chunks(8) {
+            writeln!(f, "passes {}", line.join(" "))?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads the lines of a pipeline (numbered from 0), its `rounds` being
+/// `rounds_default` when no line gives them; refuses `module-rounds` unless
+/// `module`.
+fn parse_lines<'a>(
+    lines: impl Iterator<Item = (usize, &'a str)>,
+    rounds_default: usize,
+    module: bool,
+) -> Result<Pipeline, String> {
+    let mut p = Pipeline { passes: vec![], rounds: rounds_default, module_rounds: 1 };
+    let mut any = false;
+    for (n, line) in lines {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let at = |e: String| format!("line {}: {e}", n + 1);
+        let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let rest = rest.trim();
+        match word {
+            "passes" => {
+                for name in rest.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+                    p.passes.push(lookup(name).map_err(at)?);
+                }
+                any = true;
+            }
+            "rounds" => p.rounds = rounds(word, rest).map_err(at)?,
+            "module-rounds" if module => p.module_rounds = rounds(word, rest).map_err(at)?,
+            "module-rounds" => {
+                return Err(at("module-rounds is for the whole module: not in the pipeline of a function".into()));
+            }
+            _ => return Err(at(format!("expected passes, rounds, module-rounds or function, not {word:?}"))),
+        }
+    }
+    if !any {
+        return Err("no passes line: a pipeline names its passes (an empty `passes` line for none)".into());
+    }
+    Ok(p)
+}
+
+/// The pipeline of a module and pipelines of their own for some functions,
+/// by name (see the [module](self)): what `ryvex ir tune` writes, and
+/// [`crate::optimize_plan`] runs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Plan {
+    /// The pipeline of the module: its module passes, its module rounds, and
+    /// the function passes of every function not named in `functions`.
+    pub module: Pipeline,
+    /// The pipelines of the functions named, without the `@`: function
+    /// passes only, one module round ([`Pipeline::check_function`]).
+    pub functions: BTreeMap<String, Pipeline>,
+}
+
+impl From<Pipeline> for Plan {
+    fn from(module: Pipeline) -> Plan {
+        Plan { module, functions: BTreeMap::new() }
+    }
+}
+
+impl Plan {
+    /// The plan with `p` as the pipeline of the function `name` (without
+    /// the `@`), in place of the one it had.
+    pub fn with(&self, name: &str, p: Pipeline) -> Plan {
+        let mut plan = self.clone();
+        plan.functions.insert(name.to_string(), p);
+        plan
+    }
+
+    /// The pipeline the function `name` follows: its own, or the function
+    /// passes of the module's.
+    pub fn function(&self, name: &str) -> Pipeline {
+        self.functions.get(name).cloned().unwrap_or_else(|| {
+            let mut p = self.module.clone();
+            p.passes.retain(|n| !is_module_pass(n));
+            p.module_rounds = 1;
+            p
+        })
+    }
+
+    /// Reads a plan from its text (see the [module](self)): a text without
+    /// `function` lines is read as [`Pipeline::parse`] reads it. A
+    /// function's `rounds` are those of the module when it gives none.
+    pub fn parse(text: &str) -> Result<Plan, String> {
+        let lines: Vec<(usize, &str)> = text.lines().enumerate().collect();
+        let header = |line: &str| {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let (word, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+            (word == "function").then(|| rest.trim().trim_start_matches('@').to_string())
+        };
+        let starts: Vec<usize> = (0..lines.len()).filter(|&k| header(lines[k].1).is_some()).collect();
+        let end = |k: usize| starts.iter().copied().find(|&s| s > k).unwrap_or(lines.len());
+        let first = starts.first().copied().unwrap_or(lines.len());
+        let module = parse_lines(lines[..first].iter().copied(), FUNCTION_ROUNDS, true)?;
+        let mut functions = BTreeMap::new();
+        for &s in &starts {
+            let n = lines[s].0 + 1;
+            let name = header(lines[s].1).unwrap_or_default();
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                return Err(format!("line {n}: function takes the name of one function, not {:?}", name));
+            }
+            let p = parse_lines(lines[s + 1..end(s)].iter().copied(), module.rounds, false)
+                .map_err(|e| if e.starts_with("line ") { e } else { format!("function @{name} (line {n}): {e}") })?;
+            p.check_function().map_err(|e| format!("function @{name} (line {n}): {e}"))?;
+            if functions.insert(name.clone(), p).is_some() {
+                return Err(format!("line {n}: a second pipeline for @{name}"));
+            }
+        }
+        Ok(Plan { module, functions })
+    }
+
+    /// The names of the plan's functions that no function of `m` has: their
+    /// pipelines do nothing there.
+    pub fn missing(&self, m: &ryvex_ir::Module) -> Vec<String> {
+        self.functions.keys().filter(|n| m.function(n).is_none()).cloned().collect()
+    }
+
+    /// The plan on one line: the module's pipeline, then each function's,
+    /// `@name 4: a b c`.
+    pub fn summary(&self) -> String {
+        let mut s = self.module.summary();
+        for (name, p) in &self.functions {
+            s.push_str(&format!("; @{name} {}: {}", p.rounds, p.passes.join(" ")));
+        }
+        s
+    }
+}
+
+/// The text [`Plan::parse`] reads: the pipeline of the module, then each
+/// function's after a `function` line, in the order of their names.
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.module)?;
+        for (name, p) in &self.functions {
+            writeln!(f)?;
+            writeln!(f, "function @{name}")?;
+            writeln!(f, "rounds {}", p.rounds)?;
+            p.write_passes(f)?;
+        }
+        Ok(())
     }
 }
 
@@ -140,13 +320,7 @@ impl fmt::Display for Pipeline {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f, "rounds {}", self.rounds)?;
         writeln!(f, "module-rounds {}", self.module_rounds)?;
-        if self.passes.is_empty() {
-            return writeln!(f, "passes");
-        }
-        for line in self.passes.chunks(8) {
-            writeln!(f, "passes {}", line.join(" "))?;
-        }
-        Ok(())
+        self.write_passes(f)
     }
 }
 
@@ -196,5 +370,56 @@ mod tests {
         assert_eq!(p.summary(), "1x1: fold dce");
         assert!(is_module_pass("inline") && !is_module_pass("fold"));
         assert_eq!(pass_names().len(), FUNCTION_PASSES.len() + MODULE_PASSES.len());
+    }
+
+    #[test]
+    fn plans_read_old_files_and_function_sections() {
+        // A file of one pipeline is a plan without functions.
+        let o2 = Pipeline::level(Level::O2);
+        let plan = Plan::parse(&format!("# tuned\n{o2}")).unwrap();
+        assert_eq!(plan, Plan::from(o2.clone()));
+        assert_eq!(plan.to_string(), o2.to_string(), "an old file is written back as it was");
+
+        let text = "rounds 3\nmodule-rounds 2\npasses constload sroa mem2reg fold inline\n\n\
+                    function @hot # the loop\nrounds 6\npasses sroa, mem2reg unroll\npasses fold\n\
+                    function cold\npasses\n";
+        let plan = Plan::parse(text).unwrap();
+        assert_eq!(plan.module.passes, ["constload", "sroa", "mem2reg", "fold", "inline"]);
+        assert_eq!((plan.module.rounds, plan.module.module_rounds), (3, 2));
+        let hot = &plan.functions["hot"];
+        assert_eq!(
+            (hot.passes.as_slice(), hot.rounds, hot.module_rounds),
+            (&["sroa", "mem2reg", "unroll", "fold"][..], 6, 1)
+        );
+        // Without rounds of its own, a function has those of the module.
+        assert_eq!((plan.functions["cold"].passes.len(), plan.functions["cold"].rounds), (0, 3));
+        assert_eq!(Plan::parse(&plan.to_string()), Ok(plan.clone()), "{plan}");
+        assert!(plan.summary().contains("; @cold 3: ; @hot 6: sroa mem2reg unroll fold"), "{}", plan.summary());
+        // What a function follows: its own pipeline, else the function
+        // passes of the module's.
+        assert_eq!(plan.function("other").passes, ["sroa", "mem2reg", "fold"]);
+        assert_eq!(plan.function("hot"), *hot);
+        assert_eq!(Pipeline::function_level(Level::O2).passes.len(), O2_PASSES.len());
+        let p = plan.with("other", Pipeline::new(&["dce"]).unwrap());
+        assert_eq!(p.functions.len(), 3);
+    }
+
+    #[test]
+    fn plans_refuse_module_work_in_a_function() {
+        let base = "passes fold\n";
+        let e = Plan::parse(&format!("{base}function f\npasses fold inline\n")).unwrap_err();
+        assert!(e.contains("@f") && e.contains("inline works on the whole module"), "{e}");
+        let e = Plan::parse(&format!("{base}function f\nmodule-rounds 2\npasses fold\n")).unwrap_err();
+        assert!(e.contains("line 3") && e.contains("module-rounds is for the whole module"), "{e}");
+        let e = Plan::parse(&format!("{base}function f\npasses fold\nfunction @f\npasses dce\n")).unwrap_err();
+        assert!(e.contains("line 4") && e.contains("a second pipeline for @f"), "{e}");
+        let e = Plan::parse(&format!("{base}function\npasses fold\n")).unwrap_err();
+        assert!(e.contains("line 2") && e.contains("the name of one function"), "{e}");
+        let e = Plan::parse(&format!("{base}function f\nrounds 2\n")).unwrap_err();
+        assert!(e.contains("@f") && e.contains("no passes line"), "{e}");
+        let e = Plan::parse("function f\npasses fold\n").unwrap_err();
+        assert!(e.contains("no passes line"), "the module's pipeline comes first: {e}");
+        let e = Plan::parse(&format!("{base}function f\npasses vectorize\n")).unwrap_err();
+        assert!(e.contains("line 3") && e.contains("unknown pass"), "{e}");
     }
 }
