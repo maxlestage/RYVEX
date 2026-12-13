@@ -17,10 +17,38 @@
 //!   action; the action table chains the clauses of each landing pad; the
 //!   type table holds the types caught, the lists of types of exception
 //!   specifications after it.
-//! - `DW.ref.<symbol>`: 8 writable bytes (4 on i686) that hold the address
-//!   of a type or of the personality. The tables point at them (`indirect |
-//!   pcrel | sdata4`), so that the tables themselves need no dynamic
-//!   relocation, whether the executable is position-independent or not.
+//! - `DW.ref.<symbol>`: 8 writable bytes (4 on i686 and ARMv7) that hold
+//!   the address of a type or of the personality. The tables point at them
+//!   (`indirect | pcrel | sdata4`), so that the tables themselves need no
+//!   dynamic relocation, whether the executable is position-independent or
+//!   not.
+//!
+//! ARM does not read `.eh_frame`: its unwinder follows the exception
+//! handling ABI of ARM (EHABI), and [`tables`] writes for it, from the same
+//! description of each function:
+//!
+//! - one object in `.ARM.exidx`: the index, an entry of two words per
+//!   function, in the order of the code: the function (`R_ARM_PREL31`), then
+//!   either its unwinding instructions themselves (the compact model with
+//!   the routine `__aeabi_unwind_cpp_pr0`, three bytes of instructions at
+//!   most), or where its entry of `.ARM.extab` is (`R_ARM_PREL31`), or 1
+//!   for a function that calls nothing (`EXIDX_CANTUNWIND`: nothing is
+//!   unwound from it).
+//! - one in `.ARM.extab`: the entries of the functions whose instructions
+//!   do not fit in the index (`__aeabi_unwind_cpp_pr1`, the compact model
+//!   with more words, then a zero word: no descriptors of handlers for that
+//!   routine), and of those with landing pads: the personality
+//!   (`R_ARM_PREL31`), the words of their instructions, then the
+//!   language-specific data, as above but for the lists of the exception
+//!   specifications, whose entries are words that point at the types as
+//!   those of the type table do (`R_ARM_REL32` to the `DW.ref` objects of 4
+//!   bytes: the `pcrel | indirect` the C++ libraries of ARM Linux read).
+//!
+//! The instructions of ARM are not rules at each address of the code: they
+//! undo the prologue at once, so the rules must be the same at every call of
+//! the function, which is what they unwind from. The routines of the compact
+//! model are named in the index (`R_ARM_NONE`) so that a static link takes
+//! them from the library of the unwinder (`libgcc_eh.a`).
 //!
 //! The executables RYVEX links itself have no unwinder: [`is_table`] tells
 //! its linker which objects to leave out.
@@ -33,6 +61,10 @@ use std::collections::HashMap;
 pub const EH_FRAME: &str = ".eh_frame";
 /// The section of the tables of landing pads.
 pub const EXCEPT_TABLE: &str = ".gcc_except_table";
+/// The section of the index of the unwinding tables of ARM.
+pub const ARM_EXIDX: &str = ".ARM.exidx";
+/// The section of the entries of the unwinding tables of ARM.
+pub const ARM_EXTAB: &str = ".ARM.extab";
 
 /// A change of the rules that give the frame of the caller. Registers have
 /// their DWARF numbers; the CFA is the value of the stack pointer before the
@@ -140,7 +172,7 @@ impl Unwind {
 
 /// Whether a data object is one of the tables of unwinding.
 pub fn is_table(d: &Data) -> bool {
-    matches!(d.section.as_deref(), Some(EH_FRAME | EXCEPT_TABLE))
+    matches!(d.section.as_deref(), Some(EH_FRAME | EXCEPT_TABLE | ARM_EXIDX | ARM_EXTAB))
 }
 
 /// The error of a backend that does not compile unwinding, for a function
@@ -149,7 +181,7 @@ pub fn refuse(f: &Function, target: &str) -> Result<()> {
     if f.uses_unwind() {
         return Err(Error(format!(
             "@{}: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
-             s390x, SPARC64 and i686, not for {target}",
+             s390x, SPARC64, i686 and ARMv7, not for {target}",
             f.name
         )));
     }
@@ -162,6 +194,9 @@ const DW_EH_PE_ULEB128: u8 = 0x01;
 const PCREL: u8 = 0x1b;
 /// `indirect | pcrel | sdata4`.
 const INDIRECT: u8 = 0x9b;
+/// `indirect | pcrel`: the encoding of the type table on ARM Linux (that of
+/// `R_ARM_TARGET2` there), which its C++ libraries expect.
+const ARM_TTYPE: u8 = 0x90;
 
 fn uleb(out: &mut Vec<u8>, mut x: u64) {
     loop {
@@ -373,12 +408,17 @@ fn close(order: ByteOrder, out: &mut Vec<u8>, start: usize) {
 }
 
 /// The language-specific data of a function with landing pads, and the
-/// relocations of its type table.
-fn lsda(u: &Unwind) -> (Vec<u8>, Vec<Reloc>) {
+/// relocations of its type table. On ARM (`arm`), the lists of the
+/// exception specifications are words that point at the types, as the type
+/// table does, and the encoding of the type table is `pcrel | indirect`.
+fn lsda(u: &Unwind, arm: bool) -> (Vec<u8>, Vec<Reloc>) {
     let type_index = |t: &Option<String>| u.types.iter().position(|x| x == t).expect("a type of the function") + 1;
     // The lists of exception specifications, after the type table: type
     // numbers, then 0. A filter is minus one, minus the offset of its list.
+    // On ARM, the types themselves (`None` ends a list), a filter minus one
+    // minus the number of words before its list.
     let mut specs: Vec<u8> = vec![];
+    let mut spec_words: Vec<Option<&str>> = vec![];
     let mut spec_at: HashMap<&Vec<String>, i64> = HashMap::new();
     // The action table: (filter, displacement to the next record) records,
     // each chain written from its end. An action is one plus the offset of
@@ -402,6 +442,12 @@ fn lsda(u: &Unwind) -> (Vec<u8>, Vec<Reloc>) {
             .map(|c| match c {
                 Clause::Catch(t) => type_index(t) as i64,
                 Clause::Filter(list) => *spec_at.entry(list).or_insert_with(|| {
+                    if arm {
+                        let at = spec_words.len() as i64;
+                        spec_words.extend(list.iter().map(|t| Some(t.as_str())));
+                        spec_words.push(None);
+                        return -(at + 1);
+                    }
                     let at = specs.len() as i64;
                     for t in list {
                         uleb(&mut specs, type_index(&Some(t.clone())) as u64);
@@ -435,7 +481,7 @@ fn lsda(u: &Unwind) -> (Vec<u8>, Vec<Reloc>) {
     }
     let mut out = vec![DW_EH_PE_OMIT];
     let mut relocs = vec![];
-    if u.types.is_empty() && specs.is_empty() {
+    if u.types.is_empty() && specs.is_empty() && spec_words.is_empty() {
         out.extend([DW_EH_PE_OMIT, DW_EH_PE_ULEB128]);
         uleb(&mut out, sites.len() as u64);
         out.extend(sites);
@@ -449,15 +495,14 @@ fn lsda(u: &Unwind) -> (Vec<u8>, Vec<Reloc>) {
     let pad = (0..8)
         .find(|&pad| (2 + uleb_len((after + pad + types_len) as u64) + after + pad).is_multiple_of(4))
         .unwrap_or(0);
-    out.push(INDIRECT);
+    out.push(if arm { ARM_TTYPE } else { INDIRECT });
     uleb(&mut out, (after + pad + types_len) as u64);
     out.push(DW_EH_PE_ULEB128);
     uleb(&mut out, sites.len() as u64);
     out.extend(sites);
     out.extend(actions);
     out.resize(out.len() + pad, 0);
-    // Type `n` is `4 n` bytes before the base: the last one first.
-    for t in u.types.iter().rev() {
+    let mut word = |out: &mut Vec<u8>, t: Option<&str>| {
         if let Some(symbol) = t {
             relocs.push(Reloc {
                 offset: out.len() as u32,
@@ -467,14 +512,24 @@ fn lsda(u: &Unwind) -> (Vec<u8>, Vec<Reloc>) {
             });
         }
         out.extend([0; 4]);
+    };
+    // Type `n` is `4 n` bytes before the base: the last one first.
+    for t in u.types.iter().rev() {
+        word(&mut out, t.as_deref());
     }
     out.extend(specs);
+    for t in spec_words {
+        word(&mut out, t);
+    }
     (out, relocs)
 }
 
 /// The data objects that hold the unwinding tables of the functions of an
 /// object: `u[i]` describes `functions[i]`.
 pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Result<Vec<Data>> {
+    if arch == Arch::Armv7 {
+        return arm_tables(functions, u);
+    }
     let (factor, return_register, initial) = common(arch)?;
     let order = arch.byte_order();
     let mut frames: Vec<u8> = vec![];
@@ -544,7 +599,7 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
                 form: RelocForm::Rel32,
             });
             frames.extend([0; 4]);
-            let (bytes, relocs) = lsda(u);
+            let (bytes, relocs) = lsda(u, false);
             for t in u.types.iter().flatten() {
                 if !slots.contains(&t.as_str()) {
                     slots.push(t);
@@ -581,10 +636,17 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
             },
         );
     }
-    // An address: 8 bytes, or 4 on the targets of 32 bits.
+    out.extend(slot_objects(arch, &slots));
+    Ok(out)
+}
+
+/// The objects that hold the addresses of `symbols`: 8 bytes, or 4 on the
+/// targets of 32 bits.
+fn slot_objects(arch: Arch, symbols: &[&str]) -> Vec<Data> {
     let (size, form) = if arch.pointer_bits() == 32 { (4, RelocForm::Abs32) } else { (8, RelocForm::Abs64) };
-    for symbol in slots {
-        out.push(Data {
+    symbols
+        .iter()
+        .map(|&symbol| Data {
             name: slot_name(symbol),
             linkage: Linkage::Local,
             writable: true,
@@ -593,8 +655,247 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
             zeros: 0,
             section: None,
             relocs: vec![Reloc { offset: 0, symbol: symbol.into(), addend: 0, form }],
-        });
+        })
+        .collect()
+}
+
+/// The unwinding instruction of ARM that ends the others.
+const ARM_FINISH: u8 = 0xb0;
+
+/// The register (by its DWARF number) and the offset the frame address is
+/// found from, and where each register saved is, in bytes below it.
+type ArmFrame = (u16, u32, Vec<(u16, u32)>);
+
+/// The frame of a function of ARM: the rules of `u` at each of its calls,
+/// which must agree.
+fn arm_frame(u: &Unwind, name: &str) -> Result<ArmFrame> {
+    type State = ArmFrame;
+    let entry = entry(Arch::Armv7).expect("ARM has registers");
+    let mut state: State = (0, 0, vec![]);
+    let apply = |state: &mut State, rule: Cfi, kept: &mut Vec<State>| -> Result<()> {
+        let mut save = |reg: u16, below: u32| {
+            state.2.retain(|s| s.0 != reg);
+            state.2.push((reg, below));
+        };
+        match rule {
+            Cfi::DefCfa(reg, off) => (state.0, state.1) = (reg as u16, off),
+            Cfi::DefCfaRegister(reg) => state.0 = reg as u16,
+            Cfi::DefCfaOffset(off) => state.1 = off,
+            Cfi::Saved(reg, below) => save(reg as u16, below),
+            Cfi::SavedHigh(reg, below) => save(reg, below),
+            Cfi::Restored(reg) => state.2.retain(|s| s.0 != reg as u16),
+            Cfi::Remember => kept.push(state.clone()),
+            Cfi::Restore => *state = kept.pop().ok_or_else(|| Error(format!("@{name}: a restore of no rules")))?,
+            Cfi::SavedAbove(..) | Cfi::WindowSave | Cfi::InRegister(..) => {
+                return Err(Error(format!("@{name}: the rule {rule:?} has no unwinding instruction on ARM")));
+            }
+        }
+        Ok(())
+    };
+    let mut kept = vec![];
+    for &rule in &entry.rules {
+        apply(&mut state, rule, &mut kept)?;
     }
+    let mut rules = u.cfi.iter().peekable();
+    let mut at_calls: Option<State> = None;
+    for c in &u.calls {
+        while let Some(&(_, rule)) = rules.next_if(|r| r.0 <= c.start) {
+            apply(&mut state, rule, &mut kept)?;
+        }
+        match &at_calls {
+            Some(s) if *s != state => {
+                return Err(Error(format!("@{name}: the frame differs between two calls, which ARM cannot unwind")));
+            }
+            Some(_) => {}
+            None => at_calls = Some(state.clone()),
+        }
+    }
+    at_calls.ok_or_else(|| Error(format!("@{name}: no call to unwind from")))
+}
+
+/// Moves the virtual stack pointer of the unwinder of ARM by `delta` bytes.
+fn arm_adjust(ops: &mut Vec<u8>, mut delta: i64) {
+    while delta > 0 {
+        // vsp = vsp + 4 + 4 x (0 to 63)
+        let k = delta.min(0x100);
+        ops.push(((k - 4) >> 2) as u8);
+        delta -= k;
+    }
+    while delta < 0 {
+        // vsp = vsp - 4 - 4 x (0 to 63)
+        let k = (-delta).min(0x100);
+        ops.push(0x40 | ((k - 4) >> 2) as u8);
+        delta += k;
+    }
+}
+
+/// The unwinding instructions of ARM that undo the frame of a function:
+/// the virtual stack pointer of the unwinder from the register the frame
+/// address is found from, then each register read back from where it was
+/// saved, from the lowest address up (those that are next to each other in
+/// one instruction), the stack pointer of the caller last. Without `pc`
+/// among them, the return address is `lr`.
+fn arm_opcodes(u: &Unwind, name: &str) -> Result<Vec<u8>> {
+    let (reg, offset, mut saved) = arm_frame(u, name)?;
+    let mut ops = vec![];
+    match reg {
+        13 => {}
+        // vsp = r[reg]
+        0..=12 | 14 => ops.push(0x90 | reg as u8),
+        _ => return Err(Error(format!("@{name}: a frame address from the register {reg}"))),
+    }
+    // Where the virtual stack pointer is, from the frame address.
+    let mut vsp = -(offset as i64);
+    saved.sort_by_key(|&(reg, below)| (std::cmp::Reverse(below), reg));
+    let mut i = 0;
+    while i < saved.len() {
+        let (first, below) = saved[i];
+        let at = -(below as i64);
+        let wide = (256..288).contains(&first);
+        if !wide && first > 15 || first == 13 || first == 15 {
+            return Err(Error(format!("@{name}: the register {first} has no unwinding instruction on ARM")));
+        }
+        let size = if wide { 8 } else { 4 };
+        // The registers after it, each the next one up in memory: of the
+        // same group for an integer one (r0-r3, r4-r15), the next `d` for a
+        // `d` one (in the same half of the 32).
+        let mut last = i;
+        while let Some(&(next, b)) = saved.get(last + 1) {
+            let (prev, pb) = saved[last];
+            let follows = pb as i64 - b as i64 == size;
+            let same = if wide {
+                next == prev + 1 && (next - 256) / 16 == (first - 256) / 16
+            } else {
+                next > prev && next < 15 && next != 13 && (next >= 4) == (first >= 4)
+            };
+            if !(follows && same) {
+                break;
+            }
+            last += 1;
+        }
+        arm_adjust(&mut ops, at - vsp);
+        if wide {
+            // Pop d[s]-d[s+c] saved by vpush (d16-d31: 0xc8).
+            let s = (first - 256) % 16;
+            let c = saved[last].0 - first;
+            ops.extend([if first >= 272 { 0xc8 } else { 0xc9 }, (s << 4 | c) as u8]);
+        } else if first < 4 {
+            // Pop r0-r3 under a mask.
+            let mask: u16 = saved[i..=last].iter().map(|s| 1 << s.0).sum();
+            ops.extend([0xb1, mask as u8]);
+        } else {
+            // Pop r4-r15 under a mask.
+            let mask: u16 = saved[i..=last].iter().map(|s| 1 << (s.0 - 4)).sum();
+            ops.extend([0x80 | (mask >> 8) as u8, mask as u8]);
+        }
+        vsp = at + size * (last - i + 1) as i64;
+        i = last + 1;
+    }
+    arm_adjust(&mut ops, -vsp);
+    Ok(ops)
+}
+
+/// `bytes` in words of 4, the first byte the high one of its word, written
+/// in the order of ARM (little-endian); the rest of the last word filled
+/// with [`ARM_FINISH`].
+fn arm_words(out: &mut Vec<u8>, bytes: &[u8]) {
+    for chunk in bytes.chunks(4) {
+        let mut w = [ARM_FINISH; 4];
+        w[..chunk.len()].copy_from_slice(chunk);
+        out.extend(u32::from_be_bytes(w).to_le_bytes());
+    }
+}
+
+/// The index and the entries of the unwinding tables of ARM (see the top of
+/// this module), and the objects of the types the entries read.
+fn arm_tables(functions: &[CompiledFunction], u: &[Unwind]) -> Result<Vec<Data>> {
+    const EXTAB: &str = "__ryvex_arm_extab";
+    let (mut index, mut index_relocs) = (vec![], vec![]);
+    let (mut extab, mut extab_relocs) = (vec![], vec![]);
+    let mut slots: Vec<&str> = vec![];
+    let reloc = |offset: usize, symbol: &str, addend: i64, form: RelocForm| Reloc {
+        offset: offset as u32,
+        symbol: symbol.into(),
+        addend,
+        form,
+    };
+    for (f, u) in functions.iter().zip(u) {
+        let at = index.len();
+        index_relocs.push(reloc(at, &f.name, 0, RelocForm::Prel31));
+        index.extend([0; 4]);
+        if u.calls.is_empty() {
+            // Nothing is unwound from a function that calls nothing: the
+            // exceptions of ARM come from calls (EXIDX_CANTUNWIND).
+            index.extend(1u32.to_le_bytes());
+            continue;
+        }
+        let ops = arm_opcodes(u, &f.name)?;
+        // A function without landing pads needs no personality.
+        let personality = u.personality.as_deref().filter(|_| !u.pads.is_empty());
+        if personality.is_none() && ops.len() <= 3 {
+            // The compact model in the index: 0x80, then the instructions.
+            index_relocs.push(reloc(at, "__aeabi_unwind_cpp_pr0", 0, RelocForm::Needs));
+            let mut w = vec![0x80];
+            w.extend(&ops);
+            arm_words(&mut index, &w);
+            continue;
+        }
+        let start = extab.len();
+        index_relocs.push(reloc(at + 4, EXTAB, start as i64, RelocForm::Prel31));
+        index.extend([0; 4]);
+        let Some(p) = personality else {
+            // The compact model with more words: 0x81, the number of words
+            // after the first, the instructions; then the descriptors of the
+            // routine, none here, which a zero word ends.
+            index_relocs.push(reloc(at, "__aeabi_unwind_cpp_pr1", 0, RelocForm::Needs));
+            let words = (ops.len() + 1) / 4;
+            let mut w = vec![0x81, words as u8];
+            w.extend(&ops);
+            arm_words(&mut extab, &w);
+            extab.extend([0; 4]);
+            continue;
+        };
+        // The personality, then the number of words of the instructions
+        // after the first and the instructions; then the data of the
+        // language.
+        extab_relocs.push(reloc(start, p, 0, RelocForm::Prel31));
+        extab.extend([0; 4]);
+        let words = (ops.len() + 1).div_ceil(4) - 1;
+        if words > 255 {
+            return Err(Error(format!("@{}: too many unwinding instructions", f.name)));
+        }
+        let mut w = vec![words as u8];
+        w.extend(&ops);
+        arm_words(&mut extab, &w);
+        let (bytes, relocs) = lsda(u, true);
+        let base = extab.len();
+        extab_relocs.extend(relocs.into_iter().map(|r| Reloc { offset: r.offset + base as u32, ..r }));
+        extab.extend(bytes);
+        extab.resize(extab.len().next_multiple_of(4), 0);
+        for t in u.types.iter().flatten() {
+            if !slots.contains(&t.as_str()) {
+                slots.push(t);
+            }
+        }
+    }
+    let mut out = vec![];
+    let table = |name: &str, section: &str, bytes: Vec<u8>, relocs: Vec<Reloc>| Data {
+        name: name.into(),
+        linkage: Linkage::Local,
+        writable: false,
+        align: 4,
+        bytes,
+        zeros: 0,
+        section: Some(section.into()),
+        relocs,
+    };
+    if !index.is_empty() {
+        out.push(table("__ryvex_arm_exidx", ARM_EXIDX, index, index_relocs));
+    }
+    if !extab.is_empty() {
+        out.push(table(EXTAB, ARM_EXTAB, extab, extab_relocs));
+    }
+    out.extend(slot_objects(Arch::Armv7, &slots));
     Ok(out)
 }
 
@@ -790,6 +1091,104 @@ mod tests {
             0x44, 0x0d, 30, 0x2d, 0x09, 15, 31,
         ];
         assert_eq!(data[0].bytes, want);
+    }
+
+    /// The tables of ARM for four functions with the prologue of the
+    /// backend (`push {fp, lr}; mov fp, sp`, the other registers stored
+    /// below `fp`): one that saves nothing else (its three instructions in
+    /// the index), one that saves r4 and d8 (in `.ARM.extab`, the second
+    /// compact routine, a zero word after), one with a landing pad (the
+    /// personality, its instructions, its data: the list of its exception
+    /// specification in words), one that calls nothing.
+    #[test]
+    fn the_index_and_the_entries_of_arm() {
+        let prologue = vec![
+            (4, Cfi::DefCfaOffset(8)),
+            (4, Cfi::Saved(14, 4)),
+            (4, Cfi::Saved(11, 8)),
+            (8, Cfi::DefCfaRegister(11)),
+        ];
+        let call = CallSite { start: 12, end: 16, pad: None };
+        let plain = Unwind { cfi: prologue.clone(), calls: vec![call], ..Unwind::default() };
+        let mut saving = plain.clone();
+        saving.cfi.extend([(12, Cfi::Saved(4, 16)), (16, Cfi::SavedHigh(264, 24))]);
+        saving.calls = vec![CallSite { start: 20, end: 24, pad: None }, CallSite { start: 28, end: 32, pad: None }];
+        let int = || Some("_ZTIi".to_string());
+        let guarded = Unwind {
+            calls: vec![CallSite { pad: Some(0), ..call }],
+            pads: vec![Pad {
+                at: 20,
+                cleanup: false,
+                clauses: vec![Clause::Catch(int()), Clause::Filter(vec!["_ZTIi".into()])],
+            }],
+            personality: Some("__gxx_personality_v0".into()),
+            types: vec![int()],
+            ..plain.clone()
+        };
+        let leaf = Unwind { cfi: prologue, ..Unwind::default() };
+        let functions = [function("f", 40), function("g", 40), function("h", 40), function("k", 16)];
+        let data = tables(Arch::Armv7, &functions, &[plain, saving, guarded, leaf]).unwrap();
+        let names: Vec<&str> = data.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["__ryvex_arm_exidx", "__ryvex_arm_extab", "DW.ref._ZTIi"]);
+        let (index, extab) = (&data[0], &data[1]);
+        assert_eq!((index.section.as_deref(), extab.section.as_deref()), (Some(".ARM.exidx"), Some(".ARM.extab")));
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            0, 0, 0, 0, 0x80, 0x84, 0x9b, 0x80, // f: vsp = fp; pop {fp, lr}
+            0, 0, 0, 0, 0, 0, 0, 0, // g: in .ARM.extab
+            0, 0, 0, 0, 0, 0, 0, 0, // h: in .ARM.extab
+            0, 0, 0, 0, 1, 0, 0, 0, // k: EXIDX_CANTUNWIND
+        ];
+        assert_eq!(index.bytes, want);
+        let relocs: Vec<(u32, &str, i64, RelocForm)> =
+            index.relocs.iter().map(|r| (r.offset, r.symbol.as_str(), r.addend, r.form)).collect();
+        assert_eq!(
+            relocs,
+            [
+                (0, "f", 0, RelocForm::Prel31),
+                (0, "__aeabi_unwind_cpp_pr0", 0, RelocForm::Needs),
+                (8, "g", 0, RelocForm::Prel31),
+                (12, "__ryvex_arm_extab", 0, RelocForm::Prel31),
+                (8, "__aeabi_unwind_cpp_pr1", 0, RelocForm::Needs),
+                (16, "h", 0, RelocForm::Prel31),
+                (20, "__ryvex_arm_extab", 16, RelocForm::Prel31),
+                (24, "k", 0, RelocForm::Prel31),
+            ]
+        );
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            // g: 0x81, 2 more words; vsp = fp; vsp -= 16; pop d8; pop r4;
+            // vsp += 4; pop {fp, lr}; finish; no descriptors.
+            0x43, 0x9b, 0x02, 0x81, 0x01, 0x80, 0x80, 0xc9, 0xb0, 0x80, 0x84, 0x00, 0, 0, 0, 0,
+            // h: the personality, no more words, its instructions.
+            0, 0, 0, 0, 0x80, 0x84, 0x9b, 0x00,
+            // The data: no landing pad base, the type table 17 bytes after
+            // its offset, a call-site table of 4 bytes: the call at 12, 4
+            // bytes, its pad at 20, action 3.
+            0xff, 0x90, 17, 0x01, 4, 12, 4, 20, 3,
+            0x7f, 0, // the filter: the list at word 0, the end
+            1, 0x7d, // catch type 1, then the filter
+            0, 0, 0, // padding
+            0, 0, 0, 0, // type 1: _ZTIi
+            0, 0, 0, 0, 0, 0, 0, 0, // the list: _ZTIi, then 0
+        ];
+        assert_eq!(extab.bytes, want);
+        let relocs: Vec<(u32, &str)> = extab.relocs.iter().map(|r| (r.offset, r.symbol.as_str())).collect();
+        assert_eq!(relocs, [(16, "__gxx_personality_v0"), (40, "DW.ref._ZTIi"), (44, "DW.ref._ZTIi")]);
+        assert_eq!(extab.relocs[0].form, RelocForm::Prel31);
+        assert!(extab.relocs[1..].iter().all(|r| r.form == RelocForm::Rel32));
+        assert!(data[2].writable && data[2].bytes.len() == 4 && data[2].relocs[0].form == RelocForm::Abs32);
+    }
+
+    /// The instructions of ARM undo the frame at once: the rules must be
+    /// the same at every call.
+    #[test]
+    fn the_frame_of_arm_is_the_same_at_every_call() {
+        let calls = vec![CallSite { start: 8, end: 12, pad: None }, CallSite { start: 20, end: 24, pad: None }];
+        let moved =
+            Unwind { cfi: vec![(4, Cfi::DefCfaOffset(8)), (16, Cfi::DefCfaOffset(16))], calls, ..Unwind::default() };
+        let e = tables(Arch::Armv7, &[function("f", 32)], &[moved]).unwrap_err();
+        assert!(e.0.contains("differs between two calls"), "{}", e.0);
     }
 
     #[test]

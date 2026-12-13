@@ -378,6 +378,9 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
                 ryvex_ir::RelocForm::Abs32 => {
                     return Err(Error(format!("@{}: an address of 4 bytes, which a 64-bit target has not", d.name)));
                 }
+                ryvex_ir::RelocForm::Prel31 | ryvex_ir::RelocForm::Needs => {
+                    return Err(Error(format!("@{}: a relocation of the unwinding tables of ARM", d.name)));
+                }
                 // Relative to the field: nothing for the loader to move.
                 ryvex_ir::RelocForm::Rel32 => {
                     let place = IMAGE_BASE + section_rva[section] as u64 + field as u64;

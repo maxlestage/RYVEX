@@ -494,3 +494,20 @@ fn blocks_that_do_not_exist_are_refused() {
     phi.functions[0].insts[v1.index()].inst = ryvex_ir::Inst::Phi(vec![(ryvex_ir::Block(9), ryvex_ir::Value(0))]);
     assert!(ryvex_ir::verify::module(&phi).unwrap_err().to_string().contains("does not exist"));
 }
+
+/// The relocations of the unwinding index of ARM, which only its backend
+/// writes: the text and the binary form keep them; `needs` takes no bytes.
+#[test]
+fn the_relocations_of_the_index_of_arm() {
+    let text = "data @t align 4 = \"abcd\"\n\
+                data @index align 4 = \"\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\" { 0: prel31 @t+4, 4: needs @t }\n";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    let index = &m.data[1];
+    assert_eq!((index.relocs[0].form, index.relocs[1].form), (RelocForm::Prel31, RelocForm::Needs));
+    assert_eq!((RelocForm::Prel31.bytes(), RelocForm::Needs.bytes()), (4, 0));
+    let printed = m.to_string();
+    assert!(printed.contains("{ 0: prel31 @t+4, 4: needs @t }"), "{printed}");
+    assert_eq!(parse::module(&printed).unwrap(), m);
+    assert_eq!(ryvex_ir::binary::read_module(&ryvex_ir::binary::module(&m)).unwrap(), m);
+}

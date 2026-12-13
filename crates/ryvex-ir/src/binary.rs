@@ -617,6 +617,8 @@ pub fn write_data(w: &mut Writer, d: &Data) {
             RelocForm::Abs64 => 0,
             RelocForm::Rel32 => 1,
             RelocForm::Abs32 => 2,
+            RelocForm::Prel31 => 3,
+            RelocForm::Needs => 4,
         });
     }
 }
@@ -640,6 +642,8 @@ pub fn read_data(r: &mut Reader) -> Result<Data> {
             0 => RelocForm::Abs64,
             1 => RelocForm::Rel32,
             2 => RelocForm::Abs32,
+            3 => RelocForm::Prel31,
+            4 => RelocForm::Needs,
             _ => return Err(bad()),
         };
         relocs.push(Reloc { offset, symbol, addend, form });

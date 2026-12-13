@@ -28,10 +28,13 @@ const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 const SHT_REL: u32 = 9;
 const SHT_NOBITS: u32 = 8;
+/// The index of the unwinding tables of ARM.
+const SHT_ARM_EXIDX: u32 = 0x7000_0001;
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
 const SHF_INFO_LINK: u64 = 0x40;
+const SHF_LINK_ORDER: u64 = 0x80;
 const SHF_TLS: u64 = 0x400;
 const STT_TLS: u8 = 6;
 /// The index of `.tdata` in an object that has thread-local variables: after
@@ -423,6 +426,9 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Armv7, RelocKind::ArmCall) => 28,
         (Arch::Armv7, RelocKind::ArmMovwAbs) => 43,
         (Arch::Armv7, RelocKind::ArmMovtAbs) => 44,
+        // The unwinding tables: R_ARM_PREL31, R_ARM_NONE.
+        (Arch::Armv7, RelocKind::ArmPrel31) => 42,
+        (Arch::Armv7, RelocKind::ArmNone) => 0,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -458,6 +464,8 @@ pub fn data_reloc_kind(form: ryvex_ir::RelocForm) -> RelocKind {
         ryvex_ir::RelocForm::Abs64 => RelocKind::Abs64,
         ryvex_ir::RelocForm::Rel32 => RelocKind::PcRel32,
         ryvex_ir::RelocForm::Abs32 => RelocKind::Abs32,
+        ryvex_ir::RelocForm::Prel31 => RelocKind::ArmPrel31,
+        ryvex_ir::RelocForm::Needs => RelocKind::ArmNone,
     }
 }
 
@@ -777,6 +785,15 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         .collect();
     for s in named {
         let flags = SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 };
+        if arch == Arch::Armv7 && s.name == crate::unwind::ARM_EXIDX {
+            // The index of the unwinding tables of ARM: its entries follow
+            // the order of the code of `.text`, which the linker keeps
+            // when it sorts the indices of every object.
+            let mut exidx = Section::new(&s.name, SHT_ARM_EXIDX, flags | SHF_LINK_ORDER, s.bytes, s.align);
+            exidx.link = 1;
+            sections.push(exidx);
+            continue;
+        }
         sections.push(Section::new(&s.name, SHT_PROGBITS, flags, s.bytes, s.align));
     }
     for (name, target, bytes) in relas {
@@ -791,10 +808,14 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
 /// addend is its field: the words of a `bl`, the 16 bits of a `movw` or a
 /// `movt` (`imm4:imm12`).
 fn implicit_addend(bytes: &mut [u8], at: usize, kind: RelocKind, addend: i64) {
+    if kind == RelocKind::ArmNone {
+        return;
+    }
     let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
     let patched = match kind {
         RelocKind::ArmCall => (word & 0xff00_0000) | ((addend >> 2) as u32 & 0x00ff_ffff),
         RelocKind::ArmMovwAbs | RelocKind::ArmMovtAbs => arm_imm16(word, addend as u32),
+        RelocKind::ArmPrel31 => (word & 0x8000_0000) | (addend as u32 & 0x7fff_ffff),
         _ => addend as u32,
     };
     bytes[at..at + 4].copy_from_slice(&patched.to_le_bytes());
@@ -944,6 +965,11 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             range(u32::try_from(target).is_ok())?;
             word(buf, &|w| arm_imm16(w, (target >> 16) as u32))
         }
+        RelocKind::ArmPrel31 => {
+            range((-(1 << 30)..(1 << 30)).contains(&rel))?;
+            word(buf, &|w| (w & 0x8000_0000) | (rel as u32 & 0x7fff_ffff))
+        }
+        RelocKind::ArmNone => {}
     }
     Ok(())
 }
@@ -1500,5 +1526,64 @@ mod tests {
         let got = relocs_of(&bytes, ".relaswift5_types");
         let got: Vec<(u64, u32, &str)> = got.iter().map(|(o, t, s)| (*o, *t, s.as_str())).collect();
         assert_eq!(got, [(0, 2, "plain"), (4, 2, "first")]);
+    }
+
+    /// The unwinding tables of ARM in an object: `.ARM.exidx` of its own
+    /// type, linked to `.text` and kept in its order; the addends of
+    /// `R_ARM_PREL31` in the 31 low bits of their words, nothing written for
+    /// `R_ARM_NONE`.
+    #[test]
+    fn the_index_of_arm() {
+        use crate::unwind::{CallSite, Cfi, Unwind};
+        let rules = vec![
+            (4, Cfi::DefCfaOffset(8)),
+            (4, Cfi::Saved(14, 4)),
+            (4, Cfi::Saved(11, 8)),
+            (8, Cfi::DefCfaRegister(11)),
+        ];
+        let calls = vec![CallSite { start: 8, end: 12, pad: None }];
+        let u = Unwind { cfi: rules, calls, ..Unwind::default() };
+        let mut saving = u.clone();
+        saving.cfi.push((4, Cfi::Saved(4, 16)));
+        let f = |name: &str| CompiledFunction {
+            name: name.into(),
+            linkage: Linkage::Export,
+            code: vec![0; 16],
+            relocs: vec![],
+            align: 4,
+        };
+        let functions = vec![f("f"), f("g"), f("h")];
+        let data = crate::unwind::tables(Arch::Armv7, &functions, &[u.clone(), saving.clone(), saving]).unwrap();
+        let obj = Object { arch: Arch::Armv7, os: crate::Os::Linux, functions, data };
+        let bytes = write_object(&obj).unwrap();
+        let u16_at = |o: usize| u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap()) as usize;
+        let u32_at = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+        let (shoff, shnum, shstrndx) = (u32_at(0x20) as usize, u16_at(0x30), u16_at(0x32));
+        let header = |i: usize| shoff + 40 * i;
+        let names = u32_at(header(shstrndx) + 16) as usize;
+        let named = |wanted: &str| {
+            (0..shnum)
+                .find(|&i| bytes[names + u32_at(header(i)) as usize..].starts_with(format!("{wanted}\0").as_bytes()))
+                .unwrap()
+        };
+        let exidx = header(named(".ARM.exidx"));
+        // SHT_ARM_EXIDX, SHF_ALLOC | SHF_LINK_ORDER, linked to `.text`.
+        assert_eq!((u32_at(exidx + 4), u32_at(exidx + 8), u32_at(exidx + 24)), (SHT_ARM_EXIDX, 0x82, 1));
+        assert_eq!(named(".text"), 1);
+        let words: Vec<u32> = super::section(&bytes, ".ARM.exidx")
+            .unwrap()
+            .unwrap()
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        // f in the index; g and h in .ARM.extab, h 16 bytes after g (three
+        // words and the zero word).
+        assert_eq!(words, [0, 0x809b_8480, 0, 0, 0, 16]);
+        assert_eq!(super::section(&bytes, ".ARM.extab").unwrap().unwrap().len(), 32);
+        let rel = header(named(".rel.ARM.exidx"));
+        let types: Vec<u32> =
+            (0..u32_at(rel + 20) as usize / 8).map(|k| u32_at(u32_at(rel + 16) as usize + 8 * k + 4) & 0xff).collect();
+        // R_ARM_PREL31 (42) and R_ARM_NONE (0).
+        assert_eq!(types, [42, 0, 42, 42, 0, 42, 42, 0]);
     }
 }

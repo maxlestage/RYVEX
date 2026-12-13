@@ -118,6 +118,9 @@ pub fn layout(m: &Module) -> Result<Layout> {
             let Some(&target) = symbols.get(&r.symbol) else {
                 return Err(Error(format!("@{}: @{} is not defined", d.name, r.symbol)));
             };
+            if matches!(r.form, ryvex_ir::RelocForm::Prel31 | ryvex_ir::RelocForm::Needs) {
+                return Err(Error(format!("@{}: a relocation of the unwinding tables of ARM", d.name)));
+            }
             let p = off + r.offset as usize;
             let size = r.form.bytes() as usize;
             if p + size > off + d.bytes.len() {

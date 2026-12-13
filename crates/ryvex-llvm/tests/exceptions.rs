@@ -178,6 +178,9 @@ fn link(objects: &[&Path], exe: &Path) -> Result<(), String> {
 /// complaint, and find one entry per function.
 fn check_tables(object: &Path, functions: usize) -> Result<(), String> {
     let o = object.to_str().unwrap();
+    if std::fs::read(object).map_err(|e| e.to_string())?.get(18) == Some(&40) {
+        return check_arm_tables(o, functions);
+    }
     for (tool, args) in [("llvm-dwarfdump", ["--eh-frame", o]), ("readelf", ["--debug-dump=frames", o])] {
         if !works(tool, &["--version"]) {
             continue;
@@ -200,6 +203,24 @@ fn check_tables(object: &Path, functions: usize) -> Result<(), String> {
         if entries != functions {
             return Err(format!("{tool} on {o}: {entries} entries for {functions} functions"));
         }
+    }
+    Ok(())
+}
+
+/// The same for the index of ARM (EM_ARM), which `llvm-readelf --unwind`
+/// decodes: an entry per function, read without a complaint.
+fn check_arm_tables(o: &str, functions: usize) -> Result<(), String> {
+    if !works("llvm-readelf", &["--version"]) {
+        return Ok(());
+    }
+    let out = Command::new("llvm-readelf").args(["--unwind", o]).output().map_err(|e| format!("llvm-readelf: {e}"))?;
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() || !stderr.trim().is_empty() {
+        return Err(format!("llvm-readelf --unwind on {o}: {stderr}"));
+    }
+    let entries = stdout.matches("Entry {").count();
+    if entries != functions {
+        return Err(format!("llvm-readelf --unwind on {o}: {entries} entries for {functions} functions"));
     }
     Ok(())
 }
@@ -534,25 +555,40 @@ fn clang_for(flags: &[&str], dir: &TempDir) -> Option<&'static str> {
     ["clang++", "clang++-21", "clang++-20", "clang++-19", "clang++-18"].into_iter().find(|cc| works(cc, &args))
 }
 
+/// The same for ARM, from `llvm-readelf --unwind`: no rules to start from,
+/// and the functions with landing pads are those of the generic model (an
+/// entry of `.ARM.extab` that names the personality, with its data).
+fn arm_summary(object: &Path) -> (Vec<String>, usize) {
+    let out = Command::new("llvm-readelf").args(["--unwind", object.to_str().unwrap()]).output().unwrap();
+    (vec![], String::from_utf8_lossy(&out.stdout).matches("Model: Generic").count())
+}
+
 /// `tests/cpp/exceptions/noheader.cpp` for AArch64, RISC-V, s390x, MIPS64
-/// (both byte orders), SPARC64 and i686, without running it (the same file
-/// runs on x86-64 with the other programs; `rust_panics_that_unwind_on_*`
-/// run AArch64 and RISC-V under qemu, `cpp_programs_with_exceptions_on_*`
-/// the others where their C++ library is installed): the IR of clang++ is
+/// (both byte orders), SPARC64, i686 and ARMv7, without running it (the
+/// same file runs on x86-64 with the other programs;
+/// `rust_panics_that_unwind_on_*` run AArch64 and RISC-V under qemu,
+/// `cpp_programs_with_exceptions_on_*` the others where their C++ library
+/// is installed): the IR of clang++ is
 /// imported and compiled, the tools read the tables without a complaint and
 /// find an entry per function, and the tables agree with those of the
 /// object clang++ itself writes on what they must: the rules every function
 /// starts from, the register of the return address, the functions that
-/// have landing pads.
+/// have landing pads (on ARM, which has no rules of DWARF to start from,
+/// those of its generic model).
 #[test]
 fn cpp_exception_tables_of_other_targets() {
-    if !works("clang++", &["--version"]) || !works("llvm-dwarfdump", &["--version"]) {
-        eprintln!("clang++ or llvm-dwarfdump is missing: skipped");
+    if !works("clang++", &["--version"])
+        || !works("llvm-dwarfdump", &["--version"])
+        || !works("llvm-readelf", &["--version"])
+    {
+        eprintln!("clang++, llvm-dwarfdump or llvm-readelf is missing: skipped");
         return;
     }
     let src = root().join("noheader.cpp");
     let dir = TempDir::new("cross-tables");
-    let targets: [(&[&str], Arch, &dyn Backend); 7] = [
+    let armv7: &[&str] =
+        &["--target=armv7a-linux-gnueabihf", "-mfpu=vfpv3-d16", "-mfloat-abi=hard", "-marm", "-fno-pic"];
+    let targets: [(&[&str], Arch, &dyn Backend); 8] = [
         (&["--target=aarch64-linux-gnu", "-march=armv8-a"], Arch::Aarch64, &ryvex_a64::A64),
         (&["--target=riscv64-linux-gnu", "-march=rv64gc"], Arch::Riscv64, &ryvex_rv64::Rv64),
         (&["--target=s390x-linux-gnu"], Arch::S390x, &ryvex_s390x::S390x),
@@ -560,7 +596,9 @@ fn cpp_exception_tables_of_other_targets() {
         (&["--target=mips64el-linux-gnuabi64"], Arch::Mips64el, &ryvex_mips64::Mips64el),
         (&["--target=sparc64-linux-gnu"], Arch::Sparc64, &ryvex_sparc64::Sparc64),
         (&["--target=i686-linux-gnu", "-fno-pic"], Arch::I686, &ryvex_x86::I686),
+        (armv7, Arch::Armv7, &ryvex_armv7::Armv7),
     ];
+    let summary = |arch: Arch, o: &Path| if arch == Arch::Armv7 { arm_summary(o) } else { frames_summary(o) };
     for (target, arch, backend) in targets {
         let Some(cc) = clang_for(target, &dir) else {
             eprintln!("no clang++ generates code for {}: skipped", arch.name());
@@ -585,14 +623,15 @@ fn cpp_exception_tables_of_other_targets() {
             let mut opt = plain.clone();
             ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, arch.data_layout());
             verify::module(&opt).unwrap();
-            let (initial, with_pads) = frames_summary(&theirs);
-            assert!(with_pads >= 1 && initial.len() == 2, "{name}: clang++: {initial:?}, {with_pads}");
+            let (initial, with_pads) = summary(arch, &theirs);
+            let rules = if arch == Arch::Armv7 { 0 } else { 2 };
+            assert!(with_pads >= 1 && initial.len() == rules, "{name}: clang++: {initial:?}, {with_pads}");
             for (what, m) in [("", &plain), ("-opt", &opt)] {
                 let obj = backend.compile(m).unwrap_or_else(|e| panic!("{name}: {e}"));
                 let o = dir.path(&format!("{name}{what}.o"));
                 std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
                 check_tables(&o, m.functions.len()).unwrap();
-                let ours = frames_summary(&o);
+                let ours = summary(arch, &o);
                 assert_eq!(ours.0, initial, "{name}{what}: the rules at the entry of a function");
                 let landing =
                     |f: &&ryvex_ir::Function| f.blocks.iter().any(|b| matches!(b.term, ryvex_ir::Term::Invoke(..)));
@@ -684,6 +723,16 @@ const I686: Cross = Cross {
     gnu_ld: false,
     backend: &ryvex_x86::I686,
 };
+/// ARMv7-A with VFPv3-D16 in the A32 instructions, as the backend compiles
+/// it, for the libraries of Debian's armhf.
+const ARMV7: Cross = Cross {
+    arch: Arch::Armv7,
+    triple: "arm-linux-gnueabihf",
+    flags: &["-march=armv7-a", "-mfpu=vfpv3-d16", "-mfloat-abi=hard", "-marm", "-fno-pic"],
+    link: &[],
+    gnu_ld: false,
+    backend: &ryvex_armv7::Armv7,
+};
 
 impl Cross {
     /// The clang++, the flags and the linker for the target and its
@@ -750,6 +799,7 @@ impl Cross {
             Arch::S390x => Some("qemu-s390x"),
             Arch::Sparc64 => Some("qemu-sparc64"),
             Arch::Mips64 => Some("qemu-mips64"),
+            Arch::Armv7 => Some("qemu-arm"),
             _ => Some("qemu-mips64el"),
         }
     }
@@ -953,4 +1003,10 @@ fn cpp_programs_with_exceptions_on_sparc64() {
 #[test]
 fn cpp_programs_with_exceptions_on_i686() {
     cpp_programs_on(&I686);
+}
+
+/// The programs on ARMv7, under qemu-arm: the unwinding tables of ARM.
+#[test]
+fn cpp_programs_with_exceptions_on_armv7() {
+    cpp_programs_on(&ARMV7);
 }

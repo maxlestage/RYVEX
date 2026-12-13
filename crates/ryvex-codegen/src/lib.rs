@@ -371,11 +371,17 @@ pub enum RelocKind {
     ArmMovwAbs,
     /// ARM `movt` after it: the high 16 bits.
     ArmMovtAbs,
+    /// 4 bytes of the unwinding tables of ARM: the address minus the
+    /// address of the field, in its 31 low bits, the high bit kept
+    /// (`R_ARM_PREL31`).
+    ArmPrel31,
+    /// No bytes: the symbol is only needed (`R_ARM_NONE`).
+    ArmNone,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 41] = [
+    pub const ALL: [RelocKind; 43] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -417,6 +423,8 @@ impl RelocKind {
         RelocKind::ArmCall,
         RelocKind::ArmMovwAbs,
         RelocKind::ArmMovtAbs,
+        RelocKind::ArmPrel31,
+        RelocKind::ArmNone,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -464,6 +472,8 @@ impl RelocKind {
             RelocKind::ArmCall => 38,
             RelocKind::ArmMovwAbs => 39,
             RelocKind::ArmMovtAbs => 40,
+            RelocKind::ArmPrel31 => 41,
+            RelocKind::ArmNone => 42,
         }
     }
 }

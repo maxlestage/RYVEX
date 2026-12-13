@@ -291,6 +291,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                 ryvex_ir::RelocForm::Abs32 => {
                     return Err(Error(format!("{}: an address of 4 bytes, which a 64-bit target has not", d.name)));
                 }
+                ryvex_ir::RelocForm::Prel31 | ryvex_ir::RelocForm::Needs => {
+                    return Err(Error(format!("{}: a relocation of the unwinding tables of ARM", d.name)));
+                }
             };
             let (offset, addend) = (offset as u32 + r.offset, r.addend);
             sec.relocs.push(Pending { offset, kind, symbol: &r.symbol, addend, from });

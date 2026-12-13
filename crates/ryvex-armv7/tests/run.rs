@@ -1238,14 +1238,84 @@ b3:
     );
 }
 
-/// Unwinding is not compiled for ARMv7: a function that needs it is
-/// refused.
+/// A module whose functions unwind: an entry of the index of ARM per
+/// function, those without landing pads in the compact model (in the index
+/// itself when their instructions fit in it), those with landing pads with
+/// the personality and their data in `.ARM.extab`; the addresses of the
+/// types in objects of 4 bytes. `llvm-readelf --unwind` decodes the tables
+/// when it is there, the relocations are those of ARM. The executables
+/// RYVEX links have no unwinder: such programs run in the tests of
+/// `ryvex-llvm`, linked with the C++ library.
 #[test]
-fn unwinding_is_refused() {
+fn unwinding_tables() {
     let m = parse::module(include_str!("../../ryvex-ir/tests/unwind.ry-ir")).unwrap();
     use ryvex_codegen::Backend;
-    let e = ryvex_armv7::Armv7.compile(&m).unwrap_err();
-    assert!(e.0.contains("unwinding is compiled for") && e.0.contains("not for ARMv7"), "{}", e.0);
+    let obj = ryvex_armv7::Armv7.compile(&m).unwrap();
+    let section = |name: &str| obj.data.iter().filter(|d| d.section.as_deref() == Some(name)).collect::<Vec<_>>();
+    let (index, extab) = (section(".ARM.exidx"), section(".ARM.extab"));
+    assert_eq!((index.len(), extab.len()), (1, 1));
+    // Two words per function, the first one to the function.
+    assert_eq!(index[0].bytes.len(), 8 * obj.functions.len());
+    let to_functions: Vec<&str> = index[0]
+        .relocs
+        .iter()
+        .filter(|r| r.offset % 8 == 0 && r.form == ryvex_ir::RelocForm::Prel31)
+        .map(|r| r.symbol.as_str())
+        .collect();
+    let names: Vec<&str> = obj.functions.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(to_functions, names);
+    // @may_throw and @write_all call nothing: nothing is unwound from them.
+    // @half saves registers around the call of the division of `i64`: its
+    // instructions are in `.ARM.extab`, with the second compact routine.
+    let word = |name: &str| {
+        let i = names.iter().position(|n| *n == name).unwrap();
+        u32::from_le_bytes(index[0].bytes[8 * i + 4..8 * i + 8].try_into().unwrap())
+    };
+    assert_eq!((word("may_throw"), word("write_all")), (1, 1));
+    let routines: Vec<&str> =
+        index[0].relocs.iter().filter(|r| r.form == ryvex_ir::RelocForm::Needs).map(|r| r.symbol.as_str()).collect();
+    assert_eq!(routines, ["__aeabi_unwind_cpp_pr1"; 2], "@half and the division it calls");
+    let personality = extab[0].relocs.iter().filter(|r| r.symbol == "__gxx_personality_v0").count();
+    assert_eq!(personality, 2, "@guarded and @main");
+    let slots: Vec<_> = obj.data.iter().filter(|d| d.name.starts_with("DW.ref.")).collect();
+    assert_eq!(slots.len(), 2, "_ZTIi and _ZTId");
+    assert!(slots.iter().all(|d| d.writable && d.bytes.len() == 4 && d.align == 4));
+    let dir = TempDir::new("tables");
+    let path = dir.0.join("unwind.o");
+    std::fs::write(&path, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+    let Ok(out) = Command::new("llvm-readelf").arg("-r").arg("--unwind").arg(&path).output() else {
+        eprintln!("llvm-readelf is missing: the tables are not decoded");
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    let count = |what: &str| text.matches(what).count();
+    assert_eq!(count("Entry {"), obj.functions.len(), "{text}");
+    assert_eq!((count("Model: CantUnwind"), count("Model: Generic"), count("PersonalityIndex: 1")), (3, 2, 2));
+    // @half: `vsp = fp`, down to r4, r4, up to fp, fp and lr.
+    assert!(
+        text.contains("0x9B      ; vsp = r11\n          0x41      ; vsp = vsp - 8\n          0x80 0x01 ; pop {r4}")
+    );
+    let (mut section, mut seen) = ("", 0);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Relocation section '") {
+            section = rest.split('\'').next().unwrap();
+        } else if line.starts_with("0000") {
+            let kind = line.split_whitespace().nth(2).unwrap();
+            let allowed: &[&str] = match section {
+                ".rel.ARM.exidx" => &["R_ARM_PREL31", "R_ARM_NONE"],
+                ".rel.ARM.extab" => &["R_ARM_PREL31", "R_ARM_REL32"],
+                ".rel.data" => &["R_ARM_ABS32"],
+                _ => continue,
+            };
+            assert!(allowed.contains(&kind), "{section}: {line}");
+            seen += 1;
+        }
+    }
+    // Two words per function but one for those that call nothing, the
+    // routines, the personality twice, the four types of @guarded (two of
+    // its lists of exception specifications), the two objects.
+    assert_eq!(seen, 2 * obj.functions.len() - 3 + 2 + 2 + 4 + 2, "{text}");
 }
 
 /// The programs of `bench`: with their large counts divided by 1000 against

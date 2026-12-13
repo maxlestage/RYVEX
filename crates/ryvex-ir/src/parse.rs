@@ -341,6 +341,10 @@ impl Parser {
                     RelocForm::Rel32
                 } else if self.eat_word("abs32") {
                     RelocForm::Abs32
+                } else if self.eat_word("prel31") {
+                    RelocForm::Prel31
+                } else if self.eat_word("needs") {
+                    RelocForm::Needs
                 } else {
                     RelocForm::Abs64
                 };

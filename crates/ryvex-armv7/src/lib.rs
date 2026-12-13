@@ -48,7 +48,21 @@
 //! time calls (`clock_gettime64`, `clock_nanosleep_time64`), whose structure
 //! is the two `i64` the IR writes and reads; `getrandom`.
 //!
-//! Neither the Swift convention nor unwinding is compiled for ARMv7.
+//! The Swift convention is not compiled for ARMv7.
+//!
+//! # Unwinding
+//!
+//! An object has the unwinding tables of ARM (`.ARM.exidx`, `.ARM.extab`,
+//! see [`ryvex_codegen::unwind`]), made from the rules the backend records
+//! for the debugger: at every call, the frame address is `fp + 8`, `fp` and
+//! `lr` are just below it, the other registers saved below `fp`. Their
+//! instructions say so: the virtual stack pointer of the unwinder set from
+//! `fp`, moved down to the lowest register saved, each register popped
+//! from there up to `fp`, then `fp` and `lr`: three bytes for a function
+//! that saves no other register (`0x9b 0x84 0x80`, in the index itself). A
+//! function that calls nothing is never unwound from. A landing block finds
+//! the exception in r0 and the selector in r1; `resume` calls
+//! `__cxa_end_cleanup`, as clang does on ARM.
 //!
 //! # Builds that reuse
 //!
@@ -57,6 +71,7 @@
 //! reads the function alone, after the module is made ready for the backend
 //! (the sizes of the memory functions narrowed, the functions of
 //! [`ryvex_codegen::int64`] added), which every build does the same way.
+//! What the unwinder needs of each function is kept with its code.
 //! The relocations are kept with their addends; the ELF32 writer puts the
 //! addends in the bytes they patch when the object is written, as it always
 //! does.
@@ -69,7 +84,7 @@ use ryvex_codegen::int64::{Helper, Names};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Access, Class, MachInst, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
-use ryvex_codegen::unwind::Cfi;
+use ryvex_codegen::unwind::{Cfi, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
 
@@ -128,10 +143,16 @@ impl RegInfo for Regs {
 /// [`Armv7`] adds to the object of the module (a function compiled alone
 /// must find it elsewhere).
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    Ok(compile(f)?.0)
+}
+
+/// Compiles one function; also gives what the unwinder needs to know of it:
+/// the rules of its prologue and of its epilogues, its calls and its
+/// landing blocks.
+fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
     }
-    ryvex_codegen::unwind::refuse(f, "ARMv7")?;
     // See [`lower::result_locs`].
     ryvex_codegen::results::refuse(f, "ARMv7", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
@@ -201,7 +222,13 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     });
     map.frame(Arch::Armv7, &asm.cfi);
     map.report(&f.name, asm.code.len());
-    Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 4 })
+    let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };
+    unwind.calls = std::mem::take(&mut asm.calls);
+    unwind.finish(asm.code.len());
+    unwind.place_pads(&prepared.func, &prepared.order, &asm.block_at);
+    let compiled =
+        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 4 };
+    Ok((compiled, unwind))
 }
 
 /// The functions of [`ryvex_codegen::int64`] a function calls.
@@ -246,7 +273,9 @@ impl Backend for Armv7 {
     /// The object has, after the functions of the module, the functions of
     /// [`ryvex_codegen::int64`] they call. The memory functions of the C
     /// library are called with the size of 32 bits it takes
-    /// ([`ryvex_codegen::runtime::narrow_sizes`]).
+    /// ([`ryvex_codegen::runtime::narrow_sizes`]). After the data of the
+    /// module come the unwinding tables of its functions (see
+    /// [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
         let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
         let module = narrowed.as_ref().unwrap_or(module);
@@ -255,9 +284,16 @@ impl Backend for Armv7 {
         // The code of each function is kept between builds: it reads the
         // function alone, as the narrowing of the sizes and the helpers made it.
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "armv7-linux");
-        let functions =
-            module.functions.iter().map(|f| reuse.plain(f, || compile_function(f))).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+        let (functions, unwind): (Vec<_>, Vec<_>) = module
+            .functions
+            .iter()
+            .map(|f| reuse.unwinding(f, || compile(f)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let mut data = module.data.clone();
+        data.extend(ryvex_codegen::unwind::tables(Arch::Armv7, &functions, &unwind)?);
+        Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }
 
@@ -392,6 +428,54 @@ b0:
         ryvex_ir::verify::module(&m).unwrap();
         assert_eq!(m.functions.len(), 14);
         assert!(Armv7.compile(&m).is_ok());
+    }
+
+    const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:i64 = add v4, v2
+  ret v5
+b2:
+  v6:ptr = landingpad cleanup, catch null
+  v7:i64 = call @second(v1, v2)
+  v8:i8 = icmp eq v7, v1
+  br v8, b3, b4
+b3:
+  ret v2
+b4:
+  resume v6
+}";
+
+    /// What the unwinder is told of a function, checked against its code:
+    /// each call is a `bl`, the first one unwinds to the landing block,
+    /// `resume` calls `__cxa_end_cleanup`; the frame address is `fp + 8`
+    /// at every call.
+    #[test]
+    fn calls_and_landing_blocks() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile(&f).unwrap();
+        // @first, @second, __cxa_end_cleanup.
+        assert_eq!(u.calls.len(), 3);
+        for c in &u.calls {
+            assert_eq!((compiled.code[c.start as usize + 3], c.end - c.start), (0xeb, 4));
+        }
+        let called: Vec<&str> = compiled.relocs.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(called, ["first", "second", "__cxa_end_cleanup"]);
+        assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+        assert_eq!(u.pads.len(), 1);
+        assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at <= u.calls[1].start);
+        // push {fp, lr}; mov fp, sp: the frame address from fp from then on.
+        assert_eq!(
+            u.cfi[..4],
+            [(4, Cfi::DefCfaOffset(8)), (4, Cfi::Saved(LR, 4)), (4, Cfi::Saved(FP, 8)), (8, Cfi::DefCfaRegister(FP))]
+        );
     }
 
     /// The prologue and the epilogue of a function without a frame.

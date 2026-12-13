@@ -650,7 +650,23 @@ impl Lower<'_> {
         match f.inst(v).clone() {
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
-            I::LandingPad { .. } | I::TypeId(_) | I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::SwiftCall(..) => unreachable!("refused before lowering"),
+            // The exception leaves r0, and the selector r1 when it is read.
+            I::LandingPad { .. } => {
+                self.e(Inst::Landing);
+                let d = self.reg(v);
+                self.mov(d, Reg::phys(R0));
+                let selector = f.blocks.iter().flat_map(|b| &b.insts).find(|&&x| *f.inst(x) == I::Result(v, 1));
+                if let Some(&x) = selector {
+                    let d = self.reg(x);
+                    self.mov(d, Reg::phys(R1));
+                }
+            }
+            I::TypeId(sym) => {
+                let at = f.catch_types().iter().position(|t| t.as_deref() == Some(&sym)).expect("counted");
+                let d = self.reg(v);
+                self.li(d, at as u32 + 1)
+            }
             I::Iconst(x) => {
                 let t = t.expect("typed");
                 let x = x & Lower::mask(t);
@@ -1556,7 +1572,20 @@ impl Lower<'_> {
                 self.e(Inst::Jump { target })
             }
             Term::Trap => self.e(Inst::Trap),
-            Term::Invoke(..) | Term::Resume(_) => unreachable!("refused before lowering"),
+            // The call is the last of the block, its results are copied.
+            Term::Invoke(to, landing) => {
+                let block = self.block_index(landing);
+                self.e(Inst::UnwindTo { block });
+                let target = self.block_index(to);
+                self.e(Inst::Jump { target })
+            }
+            // As clang does on ARM: `__cxa_end_cleanup` takes the exception
+            // back from the C++ library (which kept it when the cleanup
+            // started) and goes on unwinding; it does not return.
+            Term::Resume(_) => {
+                self.call(vec![], Ok("__cxa_end_cleanup".into()), &[]);
+                self.e(Inst::Trap)
+            }
         }
     }
 }

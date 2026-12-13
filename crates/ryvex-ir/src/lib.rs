@@ -1090,6 +1090,15 @@ pub enum RelocForm {
     /// the size of a `ptr` on a target of 32-bit addresses (i686, RISC-V
     /// 32): what a C structure laid out for that target holds.
     Abs32,
+    /// 4 bytes: the address of the symbol plus the addend, minus the address
+    /// of the field, in its 31 low bits (the distance must fit a signed
+    /// 31-bit integer); the high bit of the field is kept. The index of the
+    /// unwinding tables of ARM (`R_ARM_PREL31`).
+    Prel31,
+    /// No bytes: the object only needs the symbol to be linked in, without
+    /// its address anywhere (`R_ARM_NONE`: the unwinding routines of ARM
+    /// that the index of its tables names by a number).
+    Needs,
 }
 
 impl RelocForm {
@@ -1097,7 +1106,8 @@ impl RelocForm {
     pub fn bytes(self) -> u32 {
         match self {
             RelocForm::Abs64 => 8,
-            RelocForm::Rel32 | RelocForm::Abs32 => 4,
+            RelocForm::Rel32 | RelocForm::Abs32 | RelocForm::Prel31 => 4,
+            RelocForm::Needs => 0,
         }
     }
 }

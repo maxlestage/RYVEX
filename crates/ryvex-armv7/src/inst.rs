@@ -23,7 +23,7 @@
 //! stores.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
-use ryvex_codegen::unwind::Cfi;
+use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 pub const R0: u8 = 0;
@@ -347,6 +347,14 @@ pub enum Inst {
     TrapIf {
         cond: Cond,
     },
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in r0 and the selector in r1.
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     FAlu {
         op: FOp,
         double: bool,
@@ -522,7 +530,11 @@ impl MachInst for Inst {
                 f(b, Use)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::Jump { .. } | Inst::Branch { .. } | Inst::Trap | Inst::TrapIf { .. } => {}
+            Inst::Jump { .. } | Inst::Branch { .. } | Inst::Trap | Inst::TrapIf { .. } | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(R0), Def);
+                f(&mut Reg::phys(R1), Def)
+            }
         }
     }
 
@@ -669,11 +681,19 @@ pub struct Asm {
     /// The rules of call frame information of the code, each from its
     /// offset (the numbers of the registers are those of DWARF).
     pub cfi: Vec<(u32, Cfi)>,
+    /// Every call of the code, with the block it unwinds to (by its index).
+    pub calls: Vec<CallSite>,
 }
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], cfi: vec![] }
+        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], cfi: vec![], calls: vec![] }
+    }
+
+    /// A call of 4 bytes, just written.
+    fn call_site(&mut self) {
+        let end = self.code.len() as u32;
+        self.calls.push(CallSite { start: end - 4, end, pad: None });
     }
 
     /// A rule of call frame information that holds from the next
@@ -899,8 +919,16 @@ impl Asm {
                 // The processor reads the address of the `bl` plus 8.
                 self.relocs.push(CodeReloc { offset: at, kind: RelocKind::ArmCall, symbol: sym.clone(), addend: -8 });
                 self.word(0xebff_fffe);
+                self.call_site();
             }
-            Inst::CallReg { target, .. } => self.word(0xe12f_ff30 | n(r(target))),
+            Inst::CallReg { target, .. } => {
+                self.word(0xe12f_ff30 | n(r(target)));
+                self.call_site();
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.calls.last_mut().expect("after a call").pad = Some(*block);
+            }
             Inst::Svc { .. } => self.word(SVC0),
             Inst::Jump { target } => {
                 if next_block != Some(*target) {

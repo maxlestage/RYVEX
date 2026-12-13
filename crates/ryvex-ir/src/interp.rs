@@ -148,6 +148,11 @@ impl<'m> Interpreter<'m> {
                     RelocForm::Abs64 => order.write(value, &mut mem[at..at + 8]),
                     RelocForm::Rel32 => order.write(value.wrapping_sub(place), &mut mem[at..at + 4]),
                     RelocForm::Abs32 => order.write(value, &mut mem[at..at + 4]),
+                    RelocForm::Prel31 => {
+                        let high = order.read(&mem[at..at + 4]) & 0x8000_0000;
+                        order.write(high | (value.wrapping_sub(place) & 0x7fff_ffff), &mut mem[at..at + 4])
+                    }
+                    RelocForm::Needs => {}
                 }
             }
         }
