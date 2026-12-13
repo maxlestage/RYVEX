@@ -1219,7 +1219,12 @@ impl Writer<'_> {
                 let ty = if a.ty.is_float() { a.ty } else { a.ty.promote() };
                 match op {
                     UnOp::LNot => Written { text: format!("(!{})", a.text), ty: I32, mag: 1 },
-                    UnOp::Not => Written { text: format!("(~{})", a.text), ty, mag: (a.mag + 1).min(ty.mag()) },
+                    // ~v is -v - 1 in a signed type, but 2^n - 1 - v in an
+                    // unsigned one: ~0u is as large as the type allows.
+                    UnOp::Not => {
+                        let mag = if ty.signed() { (a.mag + 1).min(ty.mag()) } else { ty.mag() };
+                        Written { text: format!("(~{})", a.text), ty, mag }
+                    }
                     UnOp::Neg if ty.is_float() || !ty.signed() || a.mag < ty.bits() - 1 => {
                         Written { text: format!("(-{})", a.text), ty, mag: if ty.signed() { a.mag } else { ty.mag() } }
                     }
@@ -2070,6 +2075,26 @@ mod tests {
         assert_eq!(const_mag(I8, 0x80), 8);
         assert_eq!(const_mag(U8, 0x80), 8);
         assert_eq!(const_mag(I32, 3), 2);
+    }
+
+    #[test]
+    fn the_complement_of_an_unsigned_value_is_large() {
+        // ~0u converted to long long, times 2^52 (a program of seed 1010666):
+        // ~0u is 2^32 - 1, so the product overflows and must be computed in
+        // the unsigned type.
+        let p = Program { seed: 0, structs: vec![], vars: vec![], funcs: vec![], main: vec![], removed: vec![] };
+        let w = Writer { p: &p, prefix: String::new(), ret: std::cell::Cell::new(I32) };
+        let not = w.expr(&Expr::Un(UnOp::Not, Box::new(Expr::Int(U32, 0))));
+        assert_eq!(not.mag, 32);
+        let product = Expr::Bin(
+            BinOp::Mul,
+            Box::new(Expr::Un(UnOp::Not, Box::new(Expr::Int(U32, 0)))),
+            Box::new(Expr::Int(I64, 1 << 52)),
+        );
+        let text = w.expr(&product).text;
+        assert!(text.contains("(unsigned long long)"), "{text}");
+        // In a signed type, ~v is -v - 1: as small as v.
+        assert_eq!(w.expr(&Expr::Un(UnOp::Not, Box::new(Expr::Int(I32, 3)))).mag, 3);
     }
 
     #[test]
