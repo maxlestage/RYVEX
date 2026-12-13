@@ -120,6 +120,7 @@ impl Memory {
                 match r.form {
                     ryvex_ir::RelocForm::Abs64 => mem.write(place, &value.to_le_bytes()),
                     ryvex_ir::RelocForm::Rel32 => mem.write(place, &(value.wrapping_sub(place) as u32).to_le_bytes()),
+                    ryvex_ir::RelocForm::Abs32 => mem.write(place, &(value as u32).to_le_bytes()),
                 }
             }
         }

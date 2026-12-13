@@ -318,8 +318,10 @@ fn function(ir: &str, name: &str) -> Option<(LType, String, Vec<Param>)> {
 }
 
 /// What clang made of the callee: the shape of each named parameter and
-/// of the result. `None` when the IR could not be read.
-pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, sparc: bool) -> Option<(Vec<Shape>, Shape)> {
+/// of the result. `None` when the IR could not be read. On i386 (`i386`)
+/// an aggregate clang passes as its members, each a word or two of the
+/// stack, is a copy on the stack as one passed `byval` is.
+pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, sparc: bool, i386: bool) -> Option<(Vec<Shape>, Shape)> {
     let named = named_types(ir);
     let (ret, head, params) = function(ir, "abi_callee")?;
     let mut groups: Vec<Vec<&Param>> = vec![vec![]; sig.params.len()];
@@ -366,6 +368,7 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, sparc: bool) -> Op
         .map(|(group, c)| match &group[..] {
             [] => Shape::Nothing,
             [p] if p.ty == LType::Ptr && p.attributes.contains("byval(") => Shape::StackCopy,
+            _ if i386 && c.is_record() => Shape::StackCopy,
             [p] if p.ty == LType::Ptr && c.is_record() => Shape::Reference,
             ps => {
                 let by_word = sparc && ps.iter().any(|p| p.attributes.contains("inreg"));
@@ -404,7 +407,7 @@ fn shape_of(c: &Class) -> Shape {
 /// backend what happens when registers run out (AArch64, PowerPC, MIPS,
 /// SPARC, s390x, Windows), each parameter is taken alone; where it decides
 /// it in the IR (x86-64 System V, RISC-V, LoongArch), in its place in the
-/// list. `None` for a function with variable arguments of Windows on ARM64,
+/// list. On i386 every aggregate is a copy on the stack, in words. `None` for a function with variable arguments of Windows on ARM64,
 /// whose named parameters ryvex-c passes as integers where clang leaves
 /// that to its backend.
 pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<Shape>, Shape)> {
@@ -413,7 +416,7 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
     }
     let named = sig.variadic.then_some(sig.params.len());
     let mapped = abi::signature(&sig.params, &sig.ret, conv, types, named, false);
-    let in_place = matches!(conv, Conv::SysV | Conv::Lp64d | Conv::La64);
+    let in_place = matches!(conv, Conv::SysV | Conv::Lp64d | Conv::La64 | Conv::Ilp32d);
     // x86-64: an aggregate that finds no register of the kinds it wants
     // has its pieces on the stack one after the other, which is the copy
     // clang puts there.
@@ -423,6 +426,9 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
         .iter()
         .zip(&mapped.params)
         .map(|(t, c)| {
+            if conv == Conv::I386 && t.is_record() && *c != Class::Ignore {
+                return Shape::StackCopy;
+            }
             if !in_place {
                 return shape_of(&abi::classify(t, conv, types, Pass::Named).0);
             }

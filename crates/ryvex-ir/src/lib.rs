@@ -1084,6 +1084,10 @@ pub enum RelocForm {
     /// of the field itself (a relative pointer; the distance must fit a
     /// signed 32-bit integer).
     Rel32,
+    /// 4 bytes: the address of the symbol plus the addend, for a field of
+    /// the size of a `ptr` on a target of 32-bit addresses (i686, RISC-V
+    /// 32): what a C structure laid out for that target holds.
+    Abs32,
 }
 
 impl RelocForm {
@@ -1091,7 +1095,7 @@ impl RelocForm {
     pub fn bytes(self) -> u32 {
         match self {
             RelocForm::Abs64 => 8,
-            RelocForm::Rel32 => 4,
+            RelocForm::Rel32 | RelocForm::Abs32 => 4,
         }
     }
 }

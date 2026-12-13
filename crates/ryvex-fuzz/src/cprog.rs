@@ -40,7 +40,8 @@
 //!   body does not write, nothing recursive, and the steps of a run are
 //!   bounded by an estimate.
 //! - What depends on the target: plain `char` (only `signed char` and
-//!   `unsigned char`), `long double`. Byte order and bit-field layout do
+//!   `unsigned char`), `long` (the 64-bit types are `long long`, as on the
+//!   targets of 32 bits), `long double`. Byte order and bit-field layout do
 //!   matter (a structure is never read as bytes), but the reference is
 //!   clang for the same target anyway.
 //!
@@ -79,7 +80,7 @@ impl CType {
             I32 => "int",
             U32 => "unsigned int",
             I64 => "long long",
-            U64 => "unsigned long",
+            U64 => "unsigned long long",
             F32 => "float",
             F64 => "double",
         }
@@ -1028,12 +1029,12 @@ fn prelude() -> String {
          long write(int, const void *, unsigned long);\n\
          #define WRITE(p, n) write(1, p, n)\n\
          #endif\n\
-         static unsigned long crc;\n\
-         static void mix(unsigned long v) { crc = (crc ^ v) * 1099511628211ul; crc ^= crc >> 29; }\n\
+         static unsigned long long crc;\n\
+         static void mix(unsigned long long v) { crc = (crc ^ v) * 1099511628211ull; crc ^= crc >> 29; }\n\
          static void mixf(double x) {\n\
-         \x20 union { double d; unsigned long u; } c;\n\
+         \x20 union { double d; unsigned long long u; } c;\n\
          \x20 c.d = x;\n\
-         \x20 mix(x != x ? 7ul : c.u);\n\
+         \x20 mix(x != x ? 7ull : c.u);\n\
          }\n\
          static void out(int p, int k) {\n\
          \x20 char b[24];\n\
@@ -1117,7 +1118,7 @@ fn int_text(ty: CType, bits: u64) -> String {
         I32 => format!("{v}"),
         I64 => format!("{v}LL"),
         U32 => format!("{}u", bits as u32),
-        U64 => format!("{bits:#x}ul"),
+        U64 => format!("{bits:#x}ull"),
         _ => format!("(({}){v})", ty.name()),
     };
     if t.starts_with('-') { format!("({t})") } else { t }
@@ -1571,7 +1572,7 @@ impl Writer<'_> {
             let _ = if ty.is_float() {
                 writeln!(out, "{pad}mixf({text});")
             } else {
-                writeln!(out, "{pad}mix((unsigned long){text});")
+                writeln!(out, "{pad}mix((unsigned long long){text});")
             };
         };
         match var.shape {
@@ -1663,14 +1664,14 @@ impl Writer<'_> {
             }
             let _ = writeln!(out, "}}");
         }
-        let _ = writeln!(out, "static int {}main(void) {{\n  crc = {:#x}ul;", self.prefix, p.seed);
+        let _ = writeln!(out, "static int {}main(void) {{\n  crc = {:#x}ull;", self.prefix, p.seed);
         for (k, (f, args)) in p.main.iter().enumerate() {
             let ret = p.funcs.get(*f).map_or(I32, |f| f.ret);
             let call = self.call(*f, args);
             if ret.is_float() {
                 let _ = writeln!(out, "  mixf({call});");
             } else {
-                let _ = writeln!(out, "  mix((unsigned long){call});");
+                let _ = writeln!(out, "  mix((unsigned long long){call});");
             }
             for v in 0..p.vars.len() {
                 if p.vars[v].scope == Scope::Global && !p.vars[v].constant && !p.removed.contains(&v) {
@@ -2063,7 +2064,7 @@ mod tests {
         assert_eq!(int_text(I32, 0x8000_0000), "(-2147483647 - 1)");
         assert_eq!(int_text(I8, 0xff), "((signed char)-1)");
         assert_eq!(int_text(I32, 0xffff_fffe), "(-2)");
-        assert_eq!(int_text(U64, 5), "0x5ul");
+        assert_eq!(int_text(U64, 5), "0x5ull");
         assert_eq!(float_text(F32, 1.0), "1.0f");
         assert_eq!(float_text(F64, -0.0), "(-0.0)");
         assert_eq!(const_mag(I8, 0x80), 8);

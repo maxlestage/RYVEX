@@ -457,6 +457,7 @@ pub fn data_reloc_kind(form: ryvex_ir::RelocForm) -> RelocKind {
     match form {
         ryvex_ir::RelocForm::Abs64 => RelocKind::Abs64,
         ryvex_ir::RelocForm::Rel32 => RelocKind::PcRel32,
+        ryvex_ir::RelocForm::Abs32 => RelocKind::Abs32,
     }
 }
 

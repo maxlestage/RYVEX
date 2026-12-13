@@ -107,8 +107,8 @@ big-endian target its loads and stores reverse the bytes.
 Options of build:
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
                    loongarch64, ppc64le, ppc64, mips64el, mips64, s390x, sparc64,
-                   i686 (32-bit x86, ELF32; files of the RYVEX IR only),
-                   riscv32 (RV32IMAFD, ELF32; files of the RYVEX IR only),
+                   i686 (32-bit x86, ELF32; files of the RYVEX IR only, C through ryvex cc),
+                   riscv32 (RV32IMAFD, ELF32; files of the RYVEX IR only, C through ryvex cc),
                    armv7 (ARMv7-A, VFPv3-D16, hard float, ELF32; files of the RYVEX
                    IR only), wasm32;
                    or an architecture and a system:
@@ -362,7 +362,7 @@ fn refuse_import(path: &str, arch: ryvex_codegen::Arch) -> Result<(), String> {
     if arch.pointer_bits() == 32 && arch != ryvex_codegen::Arch::Wasm32 {
         return Err(format!(
             "{path}: {language} is not imported for {} yet (its pointers are 32-bit): \
-             only files of the RYVEX IR are compiled for it",
+             only files of the RYVEX IR are built for it here (C goes through ryvex cc)",
             arch.name()
         ));
     }

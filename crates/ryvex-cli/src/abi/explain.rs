@@ -106,6 +106,17 @@ fn convention(conv: Conv) -> (&'static str, &'static str) {
             "stack+N is N bytes above the stack pointer at the call (r15): the arguments there start at \
              stack+160, 8 bytes each, the value in the last bytes of its slot",
         ),
+        Conv::I386 => (
+            "System V i386",
+            "stack+N is byte N of the arguments, which start just above the return address (at esp+4 in \
+             the function): every argument is on the stack, in words of 4 bytes; a value of 8 bytes in two \
+             words is written low:high",
+        ),
+        Conv::Ilp32d => (
+            "RISC-V ILP32D",
+            "stack+N is N bytes above the stack pointer at the call; a value of 8 bytes in two words is \
+             written low:high",
+        ),
         Conv::V9 => (
             "SPARC V9 (64-bit)",
             "stack+N is %sp+2047+N at the call: doubleword p of the parameters is at stack+128+8p, the first \
@@ -135,6 +146,11 @@ fn variadic_rule(conv: Conv) -> &'static str {
         Conv::Elfv2 => "in the doublewords after the named ones; a double also goes in the next float register",
         Conv::N64 => "in the positions left, floats as their bits in integer registers, then on the stack",
         Conv::V9 => "in the positions left, floats as their bits in integer registers, then on the stack",
+        Conv::I386 => "on the stack after the named ones, as named arguments of their types (float promoted to double)",
+        Conv::Ilp32d => {
+            "in the integer registers left, floats as their bits, those of 8 bytes in an even pair of registers \
+             (or 8 bytes of the stack at a multiple of 8), then on the stack"
+        }
     }
 }
 
@@ -656,6 +672,76 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                     Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
                 }
                 (c, _) => out_of(c, &sig.ret, types, vec!["%o0".into()], false),
+            };
+        }
+        Conv::I386 | Conv::Ilp32d => {
+            // The words of the argument area each value is in, as the
+            // backends place them: a0 to a7 then the stack on RISC-V 32, the
+            // stack alone on i686; none for a float register.
+            let words = abi::area_words(conv, &mapped.ir_params);
+            let rv = conv == Conv::Ilp32d;
+            let word = |w: &u32| match (rv, *w) {
+                (true, w) if w < 32 => format!("a{}", w / 4),
+                (true, w) => format!("stack+{}", w - 32),
+                (false, w) => format!("stack+{w}"),
+            };
+            let mut float = 0;
+            let mut k = usize::from(mapped.sret);
+            for (i, c) in mapped.params.iter().enumerate() {
+                let variable = i >= sig.params.len();
+                k += mapped.pads.get(i).map_or(0, Vec::len);
+                let places = values(c)
+                    .into_iter()
+                    .map(|_| {
+                        let w = &words[k];
+                        k += 1;
+                        if w.is_empty() {
+                            float += 1;
+                            format!("fa{}", float - 1)
+                        } else {
+                            w.iter().map(word).collect::<Vec<_>>().join(":")
+                        }
+                    })
+                    .collect::<Vec<String>>();
+                outs.push(match c {
+                    Class::Pieces(_) if !rv => Out::on_stack(
+                        "aggregate: its bytes copied to the stack",
+                        places[0].clone(),
+                        types.size(&all[i]),
+                    ),
+                    c => out_of(c, &all[i], types, places, rv && variable),
+                });
+            }
+            let (int, wide, fp) = if rv { ("a0", "a0:a1", "fa0") } else { ("eax", "eax:edx", "st0") };
+            result = match &mapped.ret {
+                Class::Indirect if rv => in_memory("a0", ""),
+                Class::Indirect => in_memory(
+                    "stack+0",
+                    ", returned in eax; the function takes the address off the stack itself (ret 4)",
+                ),
+                Class::Ignore => Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" }),
+                Class::Scalar(t) if t.is_float() => Out::new(scalar_kind(&sig.ret), vec![fp.into()]),
+                Class::Scalar(T::I64) => Out::new(scalar_kind(&sig.ret), vec![wide.into()]),
+                Class::Pieces(p) => {
+                    let (mut f, mut r) = (0, 0);
+                    let places = p
+                        .iter()
+                        .map(|(t, _)| {
+                            if t.is_float() {
+                                f += 1;
+                                format!("fa{}", f - 1)
+                            } else if *t == T::I64 {
+                                r += 2;
+                                format!("a{}:a{}", r - 2, r - 1)
+                            } else {
+                                r += 1;
+                                format!("a{}", r - 1)
+                            }
+                        })
+                        .collect();
+                    Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
+                }
+                c => out_of(c, &sig.ret, types, vec![int.into()], false),
             };
         }
         Conv::Elfv2 => {

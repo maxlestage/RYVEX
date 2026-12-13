@@ -67,8 +67,9 @@ const fn machine(
 /// The Linux targets, x86-64 first. Big-endian PowerPC64 follows ELFv2
 /// with a `long double` of 64 bits, as RYVEX does; the code of clang wants
 /// a TOC pointer on PowerPC, which the linker gives each call without the
-/// instructions of POWER10 that qemu lacks.
-pub static MACHINES: [Machine; 10] = [
+/// instructions of POWER10 that qemu lacks. RISC-V 32 has the ILP32D
+/// convention.
+pub static MACHINES: [Machine; 12] = [
     machine("x86_64", Arch::X86_64, "x86_64-linux-gnu", &["-fno-pic"], &[]),
     machine("aarch64", Arch::Aarch64, "aarch64-linux-gnu", &["-fno-pic"], &[]),
     machine("riscv64", Arch::Riscv64, "riscv64-linux-gnu", &["-fno-pic", "-mno-relax"], &[]),
@@ -85,6 +86,14 @@ pub static MACHINES: [Machine; 10] = [
     machine("mips64", Arch::Mips64, "mips64-linux-gnuabi64", &["-mcpu=mips64r2"], &[]),
     machine("s390x", Arch::S390x, "s390x-linux-gnu", &[], &[]),
     machine("sparc64", Arch::Sparc64, "sparc64-linux-gnu", &["-fno-pic"], &[]),
+    machine("i686", Arch::I686, "i686-linux-gnu", &["-fno-pic"], &[]),
+    machine(
+        "riscv32",
+        Arch::Riscv32,
+        "riscv32-unknown-linux-gnu",
+        &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"],
+        &[],
+    ),
 ];
 
 impl Machine {
@@ -95,6 +104,7 @@ impl Machine {
             "ppc64le" => "powerpc64le",
             "ppc64" => "powerpc64",
             "loong64" => "loongarch64",
+            "i386" | "x86" => "i686",
             n => n,
         };
         MACHINES.iter().find(|m| m.name == name)
@@ -106,6 +116,12 @@ impl Machine {
 
     pub fn is_host(&self) -> bool {
         self.target().is_host()
+    }
+
+    /// Whether its pointers have 32 bits (i686, RISC-V 32): `long` and
+    /// `size_t` too, and LLVM IR is not imported for it.
+    pub fn ilp32(&self) -> bool {
+        self.arch.pointer_bits() == 32
     }
 
     /// The backend of RYVEX for it.
@@ -120,6 +136,8 @@ impl Machine {
             Arch::Mips64el => ryvex_mips64::Mips64el.compile(m),
             Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
             Arch::S390x => ryvex_s390x::S390x.compile(m),
+            Arch::I686 => ryvex_x86::I686.compile(m),
+            Arch::Riscv32 => ryvex_rv32::Rv32.compile(m),
             _ => ryvex_sparc64::Sparc64.compile(m),
         }
     }
@@ -136,22 +154,27 @@ impl Machine {
             Arch::Mips64el => ryvex_mips64::start_in(ByteOrder::Little, true),
             Arch::Mips64 => ryvex_mips64::start_in(ByteOrder::Big, true),
             Arch::S390x => ryvex_s390x::start(true),
+            Arch::I686 => ryvex_x86::start(true),
+            Arch::Riscv32 => ryvex_rv32::start(true),
             _ => ryvex_sparc64::start(true),
         }
     }
 
     /// What the programs of clang are linked with: the entry, which calls
     /// `main` and exits with what it returns, `write` as a request to the
-    /// system, and the functions of the runtime of RYVEX (`memcpy`...).
+    /// system, and the functions of the runtime of RYVEX (`memcpy`...). On
+    /// the targets of 32 bits, `write` and the runtime take a `size_t` of 32
+    /// bits, and the functions of 64-bit integers clang calls there (those
+    /// of compiler-rt or libgcc) are written in the IR.
     fn support(&self) -> Result<Vec<u8>, String> {
-        let mut system = system();
-        for f in ryvex_codegen::runtime::module().functions {
+        let mut system = if self.ilp32() { system32() } else { system() };
+        let rt = if self.ilp32() { ryvex_codegen::runtime::module_32() } else { ryvex_codegen::runtime::module() };
+        for f in rt.functions {
             if !system.defines(&f.name) {
                 system.functions.push(f);
             }
         }
         let e = |e: ryvex_codegen::Error| format!("the support object: {}", e.0);
-        ryvex_codegen::runtime::link_into(&mut system).map_err(e)?;
         let mut obj = self.backend(&system).map_err(e)?;
         for f in &mut obj.functions {
             f.linkage = Linkage::Export;
@@ -169,6 +192,46 @@ fn system() -> Module {
          export fn @exit(i32) {\nb0:\n  v0:i32 = param 0\n  sys exit(v0)\n  trap\n}\n",
     )
     .expect("the system functions parse")
+}
+
+/// [`system`] for a target of 32 bits, `write` taking and giving an `int`
+/// (its `size_t` and `long`), and the division and conversions of 64-bit
+/// integers that clang calls there.
+fn system32() -> Module {
+    let mut text = String::from(
+        "export fn @write(i32, ptr, i32) -> i32 {\n\
+         b0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  v2:i32 = param 2\n  v3:i64 = zext v2\n  \
+         v4:i64 = sys write(v0, v1, v3)\n  v5:i32 = trunc v4\n  ret v5\n}\n\
+         export fn @exit(i32) {\nb0:\n  v0:i32 = param 0\n  sys exit(v0)\n  trap\n}\n",
+    );
+    for (name, op) in [("__divdi3", "sdiv"), ("__udivdi3", "udiv"), ("__moddi3", "srem"), ("__umoddi3", "urem")] {
+        text += &format!(
+            "export fn @{name}(i64, i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  \
+             v2:i64 = {op} v0, v1\n  ret v2\n}}\n"
+        );
+    }
+    let conversions = [
+        ("__fixsfdi", "f32", "fptosi", "i64"),
+        ("__fixdfdi", "f64", "fptosi", "i64"),
+        ("__fixunssfdi", "f32", "fptoui", "i64"),
+        ("__fixunsdfdi", "f64", "fptoui", "i64"),
+        ("__floatdisf", "i64", "sitofp", "f32"),
+        ("__floatdidf", "i64", "sitofp", "f64"),
+        ("__floatundisf", "i64", "uitofp", "f32"),
+        ("__floatundidf", "i64", "uitofp", "f64"),
+    ];
+    for (name, from, op, to) in conversions {
+        text += &format!(
+            "export fn @{name}({from}) -> {to} {{\nb0:\n  v0:{from} = param 0\n  v1:{to} = {op} v0\n  ret v1\n}}\n"
+        );
+    }
+    parse::module(&text).expect("the system functions of 32 bits parse")
+}
+
+/// The builds of a machine among `builds`: no import of LLVM IR for the
+/// targets of 32 bits, whose modules the importer does not write.
+fn builds_on(builds: &[Build], m: &Machine) -> Vec<Build> {
+    builds.iter().copied().filter(|b| !(m.ilp32() && matches!(b, Build::Imported(_)))).collect()
 }
 
 /// How a program is built.
@@ -710,10 +773,10 @@ pub fn fuzz(opts: &Options) -> Report {
         let source = cprog::render(&refs);
         // Every build of every machine, and the sanitized build.
         let mut jobs: Vec<(usize, Build)> = vec![];
-        for (i, _) in machines.iter().enumerate() {
+        for (i, (m, _)) in machines.iter().enumerate() {
             jobs.push((i, Build::Clang(Level::O0)));
             jobs.push((i, Build::Clang(Level::O2)));
-            jobs.extend(builds.iter().map(|&b| (i, b)));
+            jobs.extend(builds_on(&builds, m).into_iter().map(|b| (i, b)));
         }
         let results = par_map(&jobs, opts.jobs, |&(i, b)| {
             let (m, tools) = &machines[i];
@@ -727,7 +790,7 @@ pub fn fuzz(opts: &Options) -> Report {
         // The programs to look at one by one: those whose references
         // disagree (the generator), those a build of RYVEX makes differ.
         let mut suspects: Vec<(usize, Option<Build>, usize)> = vec![];
-        for (i, _) in machines.iter().enumerate() {
+        for (i, (m, _)) in machines.iter().enumerate() {
             let get = |b: Build| &results[jobs.iter().position(|j| *j == (i, b)).expect("a job")];
             let (o0, o2) = (get(Build::Clang(Level::O0)), get(Build::Clang(Level::O2)));
             let all = || (0..programs.len()).collect::<Vec<usize>>();
@@ -748,7 +811,7 @@ pub fn fuzz(opts: &Options) -> Report {
             bad_refs.sort();
             bad_refs.dedup();
             suspects.extend(bad_refs.iter().map(|&p| (i, None, p)));
-            for &b in &builds {
+            for b in builds_on(&builds, m) {
                 let got = get(b);
                 if got == o0 {
                     continue;
@@ -780,7 +843,7 @@ pub fn fuzz(opts: &Options) -> Report {
         }
         // A build whose batch differs while no program alone does.
         for (i, (m, _)) in machines.iter().enumerate() {
-            for &b in &builds {
+            for b in builds_on(&builds, m) {
                 let get = |b: Build| &results[jobs.iter().position(|j| *j == (i, b)).expect("a job")];
                 let found =
                     new.iter().any(|f| f.machine == m.name && (f.build == b || f.culprit == Culprit::Generator));
@@ -805,7 +868,7 @@ pub fn fuzz(opts: &Options) -> Report {
         }
         // The programs that agree, by machine and build.
         for (m, _) in &machines {
-            for &b in &builds {
+            for b in builds_on(&builds, m) {
                 let bad = chunk
                     .iter()
                     .filter(|&&seed| {
@@ -1033,7 +1096,7 @@ pub fn compare_file(source: &str, m: &'static Machine, opts: &Options) -> Result
     if host.is_some() {
         builds.push(Build::Sanitized);
     }
-    builds.extend(opts.builds());
+    builds.extend(builds_on(&opts.builds(), m));
     Ok(builds
         .into_iter()
         .map(|b| {

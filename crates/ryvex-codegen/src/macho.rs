@@ -288,6 +288,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             let (kind, from) = match r.form {
                 ryvex_ir::RelocForm::Abs64 => (RelocKind::Abs64, None),
                 ryvex_ir::RelocForm::Rel32 => (RelocKind::PcRel32, Some((d.name.as_str(), r.offset))),
+                ryvex_ir::RelocForm::Abs32 => {
+                    return Err(Error(format!("{}: an address of 4 bytes, which a 64-bit target has not", d.name)));
+                }
             };
             let (offset, addend) = (offset as u32 + r.offset, r.addend);
             sec.relocs.push(Pending { offset, kind, symbol: &r.symbol, addend, from });

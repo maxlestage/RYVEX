@@ -9,6 +9,12 @@ typedef __WCHAR_TYPE__ wchar_t;
 typedef double max_align_t;
 #elif defined __APPLE__
 typedef long double max_align_t;
+#elif defined __i386__
+/* long long and double are aligned to 4 bytes in structures there. */
+typedef struct {
+    long long __max_align_ll __attribute__((__aligned__(8)));
+    long double __max_align_ld __attribute__((__aligned__(8)));
+} max_align_t;
 #else
 typedef struct {
     long long __max_align_ll;

@@ -45,8 +45,8 @@ struct Leaf {
 /// Writes C types and values.
 struct Writer<'a> {
     types: &'a Types,
-    /// `long` has 32 bits (Windows): ryvex-c's 64-bit `long` is written
-    /// `long long`.
+    /// `long` has 32 bits (Windows, i686, RISC-V 32): ryvex-c's 64-bit
+    /// `long` is written `long long`.
     llp64: bool,
 }
 
@@ -287,7 +287,7 @@ impl Writer<'_> {
 /// The two files of a check of a signature, with the layout of `types`.
 /// `llp64`: the target is Windows, where `long` has 32 bits.
 pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
-    let w = Writer { types, llp64 };
+    let w = Writer { types, llp64: llp64 || types.ilp32 };
     let declarations = w.declarations(sig);
     let all: Vec<&Type> = sig.params.iter().chain(&sig.extra).collect();
     let returns = !sig.ret.is_void();

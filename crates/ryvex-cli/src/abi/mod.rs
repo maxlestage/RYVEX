@@ -28,7 +28,8 @@ a note says where RYVEX does not follow the C convention.
                  -e 'struct p { double x, y; }; struct p f(struct p, long);'
   FUNCTION       the function to explain (default: each function the source itself names)
   --target T     x86_64, aarch64, riscv64, loongarch64, ppc64le, ppc64, mips64el, mips64, s390x,
-                 sparc64 (Linux), x86_64-macos, aarch64-macos, x86_64-windows, aarch64-windows
+                 sparc64, i686, riscv32 (Linux), x86_64-macos, aarch64-macos, x86_64-windows,
+                 aarch64-windows
                  (default: this machine)
   --all-targets  every target: a table, one row for each, one column for each argument
   --va TYPES     the types of the variable arguments of a function with `...`, separated by commas,
@@ -45,7 +46,7 @@ a note says where RYVEX does not follow the C convention.
 const VA_PROBE: &str = "__ryvex_abi_variable_arguments";
 
 /// Every target the C front-end has a convention for.
-const ALL_TARGETS: [Target; 14] = [
+const ALL_TARGETS: [Target; 16] = [
     Target::new(Arch::X86_64, Os::Linux),
     Target::new(Arch::Aarch64, Os::Linux),
     Target::new(Arch::Riscv64, Os::Linux),
@@ -56,6 +57,8 @@ const ALL_TARGETS: [Target; 14] = [
     Target::new(Arch::Mips64, Os::Linux),
     Target::new(Arch::S390x, Os::Linux),
     Target::new(Arch::Sparc64, Os::Linux),
+    Target::new(Arch::I686, Os::Linux),
+    Target::new(Arch::Riscv32, Os::Linux),
     Target::new(Arch::X86_64, Os::Macos),
     Target::new(Arch::Aarch64, Os::Macos),
     Target::new(Arch::X86_64, Os::Windows),

@@ -116,7 +116,7 @@
 //! - a homogeneous aggregate of 3 or 4 floats is returned in v0 to v3: the
 //!   IR has that many results on AArch64.
 //!
-//! # Linux on RISC-V, LoongArch64, PowerPC64, MIPS64, s390x and SPARC64
+//! # Linux on RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 and i686
 //!
 //! The mapping is the C convention itself, checked against clang in both
 //! directions under qemu (`tests/cross.rs`). What is left out is named by
@@ -136,6 +136,40 @@
 //! enough of both, packed or not; a union is never taken apart. A larger
 //! one goes by the address of a copy. Variable arguments are integers,
 //! floats included; `va_list` is a pointer.
+//!
+//! **i686 (System V i386).** Every argument is on the stack, in order, in
+//! words of 4 bytes: `long long` and `double` take two, with no hole
+//! before them, and a structure or union its bytes rounded up to a word.
+//! Integers are returned in eax (and edx), floats in st0. Every aggregate
+//! is returned through a hidden pointer, the first argument, which the
+//! function takes off the stack itself (`ret 4`, the `sret` flag of the
+//! IR), an empty one too; an empty argument takes no room. Variable
+//! arguments are passed as named ones are; `va_list` is a pointer that
+//! walks the words of the stack. A function with variable arguments
+//! receives the first 256 bytes of them.
+//!
+//! **RISC-V 32 (ILP32D).** Integers in a0 to a7, floats in fa0 to fa7, then
+//! in the integer registers left (a `double` in two), then the stack, in
+//! words of 4 bytes. A `long long` or a `double` in integer registers takes
+//! two of them, its low half in a7 and its high half on the stack when only
+//! a7 is left. An aggregate of at most 8 bytes travels in one or two
+//! integer registers (one pair for one aligned to 8 bytes), or, when it is
+//! one float, two floats, or a float and an integer of at most 4 bytes, in
+//! the registers of their kinds if there are enough of both; a larger one
+//! goes by the address of a copy and is returned through a hidden pointer
+//! in a0. Variable arguments are integers, floats as their bits; one of 8
+//! bytes aligned to 8 takes an even pair of registers, or 8 bytes of the
+//! stack at a multiple of 8. `va_list` is a pointer: a function with
+//! variable arguments receives the integer registers its named parameters
+//! leave and 128 bytes of the stack. What is left out is that of RISC-V 64:
+//! an aggregate aligned to more than 8 bytes passed by value, a structure
+//! of a float and a bit-field.
+//!
+//! On both, `long double` is the `double` of the machine: the C compilers of
+//! the system have one of 80 bits in 12 bytes on i686 and one of 128 bits on
+//! RISC-V 32. The checks of `tests/cross.rs` run these conventions between
+//! ryvex-c and clang in both directions, natively on an x86-64 host for
+//! i686 and under qemu for RISC-V 32.
 //!
 //! **PowerPC64 (ELFv2, both byte orders).** Each argument has its doublewords
 //! in the list of parameters, the first eight in r3 to r10; a float also
@@ -228,6 +262,10 @@ pub enum Conv {
     S390x,
     /// SPARC V9, 64 bits.
     V9,
+    /// System V on i386 (i686 Linux).
+    I386,
+    /// RISC-V ILP32D (RISC-V 32 Linux).
+    Ilp32d,
 }
 
 impl Conv {
@@ -245,13 +283,16 @@ impl Conv {
             (Arch::Mips64el | Arch::Mips64, Os::Linux) => Some(Conv::N64),
             (Arch::S390x, Os::Linux) => Some(Conv::S390x),
             (Arch::Sparc64, Os::Linux) => Some(Conv::V9),
+            (Arch::I686, Os::Linux) => Some(Conv::I386),
+            (Arch::Riscv32, Os::Linux) => Some(Conv::Ilp32d),
             _ => None,
         }
     }
 
-    /// Whether `va_list` is a pointer to 8-byte words, the variable
-    /// arguments in order (Windows, macOS on Apple Silicon, RISC-V,
-    /// LoongArch, PowerPC, MIPS, SPARC).
+    /// Whether `va_list` is a pointer to the variable arguments in order:
+    /// 8-byte words on Windows, macOS on Apple Silicon, RISC-V 64,
+    /// LoongArch, PowerPC, MIPS and SPARC; 4-byte words on i686 and
+    /// RISC-V 32 ([`Conv::words32`]).
     pub fn va_list_is_pointer(self) -> bool {
         matches!(
             self,
@@ -263,7 +304,15 @@ impl Conv {
                 | Conv::Elfv2
                 | Conv::N64
                 | Conv::V9
+                | Conv::I386
+                | Conv::Ilp32d
         )
+    }
+
+    /// Whether the variable arguments are in 4-byte words, with the
+    /// pointers of 4 bytes: i686 and RISC-V 32.
+    pub fn words32(self) -> bool {
+        matches!(self, Conv::I386 | Conv::Ilp32d)
     }
 
     /// Whether every argument of a function with variable arguments, the
@@ -282,7 +331,7 @@ impl Conv {
     /// Whether the floats among the variable arguments of a call travel as
     /// integers, in the integer registers (RISC-V, LoongArch, MIPS, SPARC).
     pub fn variable_floats_as_integers(self) -> bool {
-        matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
+        matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9 | Conv::Ilp32d)
     }
 
     /// Whether the mapping of [`signature`] is the C convention itself for
@@ -367,6 +416,10 @@ pub struct Sig {
     /// ELFv2: for each value in the order of the parameters, its doubleword;
     /// none for a value in a float register.
     pub doublewords: Vec<Option<usize>>,
+    /// i686 and RISC-V 32: the bytes of the stack the named parameters
+    /// take, the address of the result included, after which the variable
+    /// arguments are. 0 elsewhere.
+    pub stack_bytes: u32,
 }
 
 /// The type in registers of a scalar C type, for a call.
@@ -454,6 +507,7 @@ fn arg_regs(conv: Conv) -> (usize, usize) {
         Conv::Elfv2 => (8, 13),
         Conv::S390x => (5, 4),
         Conv::V9 => (6, 16),
+        Conv::I386 => (0, 0),
         _ => (8, 8),
     }
 }
@@ -609,6 +663,10 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
     let ret = pass == Pass::Result;
     let size = types.size(t);
     if size == 0 {
+        // i386 returns even an empty structure in memory.
+        if conv == Conv::I386 && ret {
+            return (Class::Indirect, None);
+        }
         // SPARC gives an empty structure the doubleword of an argument.
         let why = (conv == Conv::V9 && !ret).then(|| "an empty structure passed by value on SPARC64".to_string());
         return (Class::Ignore, why);
@@ -622,6 +680,22 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
     let aligned =
         || (types.align(t) > 8).then(|| "a structure aligned to more than 8 bytes passed by value".to_string());
     match conv {
+        Conv::I386 => {
+            // Returned in memory, passed on the stack in words of 4 bytes,
+            // whatever the members and the size.
+            if ret {
+                return (Class::Indirect, None);
+            }
+            (Class::Pieces((0..size.div_ceil(4) as u32).map(|i| (T::I32, i * 4)).collect()), None)
+        }
+        Conv::Ilp32d => {
+            if pass != Pass::Variable
+                && let Some(c) = ilp32d_floats(t, types)
+            {
+                return c;
+            }
+            (ilp32d_integers(t, types), None)
+        }
         Conv::La64 | Conv::Lp64d => {
             if size > 16 {
                 return (Class::Indirect, None);
@@ -856,6 +930,47 @@ fn sparc_parts(t: &Type, off: u64, types: &Types, out: &mut Vec<(u64, u64, bool)
     }
 }
 
+/// RISC-V ILP32D: an aggregate in the integer registers, as the integer
+/// convention has it: of at most 8 bytes, one word, two, or the `i64` of a
+/// pair when it is aligned to 8 bytes (which an even pair holds among
+/// variable arguments, and the stack at a multiple of 8); a larger one by
+/// the address of a copy.
+fn ilp32d_integers(t: &Type, types: &Types) -> Class {
+    let size = types.size(t);
+    if size > 8 {
+        Class::Indirect
+    } else if types.align(t) == 8 {
+        Class::Pieces(vec![(T::I64, 0)])
+    } else {
+        Class::Pieces((0..size.div_ceil(4) as u32).map(|i| (T::I32, i * 4)).collect())
+    }
+}
+
+/// RISC-V ILP32D: the structures of the floating-point convention, one
+/// float, two, or a float and an integer of at most 4 bytes (not a pointer),
+/// through structures and arrays but not unions: their members in the
+/// registers of their kinds, packed or not. `None` for the others.
+fn ilp32d_floats(t: &Type, types: &Types) -> Option<(Class, Option<String>)> {
+    if has_union(t, types) {
+        return None;
+    }
+    let mut ls = vec![];
+    let _ = scalars(t, 0, types, false, &mut ls);
+    let floats = ls.iter().filter(|(t, _)| t.is_float()).count();
+    let small_int = |t: &Type| matches!(t, Type::Int(..)) && types.size(t) <= 4;
+    if floats == 0 || ls.len() > 2 || !ls.iter().all(|(t, _)| t.is_float() || small_int(t)) {
+        return None;
+    }
+    if has_bit_field(t, types) {
+        return Some((
+            ilp32d_integers(t, types),
+            Some("a structure of a float and a bit-field passed by value".into()),
+        ));
+    }
+    let pieces = ls.iter().map(|(t, o)| (if t.is_float() { mem_type(t) } else { T::I32 }, *o as u32)).collect();
+    Some((Class::Pieces(pieces), None))
+}
+
 /// The integer piece of a float-and-integer aggregate of LP64D.
 fn mem_int(t: &Type, types: &Types) -> T {
     if types.size(t) == 8 { T::I64 } else { T::I32 }
@@ -881,6 +996,8 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         Conv::Win64 => return signature_win64(params, ret, types),
         Conv::WinArm64 if named.is_some() => return signature_win_arm64_variadic(params, ret, types),
         Conv::Apple64 => return signature_apple64(params, ret, types, named, fill),
+        Conv::I386 => return signature_i386(params, ret, types),
+        Conv::Ilp32d => return signature_ilp32d(params, ret, types, named),
         _ if conv.exact() => return signature_exact(params, ret, conv, types, named),
         _ => {}
     }
@@ -969,6 +1086,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         regs_used: (ni, nf),
         order: vec![],
         doublewords: vec![],
+        stack_bytes: 0,
     }
 }
 
@@ -1193,6 +1311,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
         regs_used: (ni, nf),
         order,
         doublewords,
+        stack_bytes: 0,
     }
 }
 
@@ -1234,6 +1353,184 @@ fn result(ret: &Type, conv: Conv, types: &Types) -> (Class, Option<T>, Vec<T>) {
     }
 }
 
+/// System V on i386: every argument on the stack, in order, in words of 4
+/// bytes (8 for `long long` and `double`, with no hole before them); every
+/// aggregate is returned through a hidden pointer, the first argument,
+/// which the function takes off the stack itself (the backend does, for
+/// the `sret` flag). Variable arguments are passed as named ones are.
+fn signature_i386(params: &[Type], ret: &Type, types: &Types) -> Sig {
+    let conv = Conv::I386;
+    let (ret_class, ir_ret, extra_rets) = result(ret, conv, types);
+    let sret = ret_class == Class::Indirect;
+    let mut ir_params = if sret { vec![T::Ptr] } else { vec![] };
+    let mut classes = vec![];
+    for p in params {
+        let c = classify(p, conv, types, Pass::Named).0;
+        match &c {
+            Class::Scalar(t) => ir_params.push(*t),
+            Class::Pieces(pieces) => ir_params.extend(pieces.iter().map(|x| x.0)),
+            _ => {}
+        }
+        classes.push(c);
+    }
+    let named_values = ir_params.len() - usize::from(sret);
+    let stack_bytes = ir_params.iter().map(|&t| if matches!(t, T::I64 | T::F64) { 8 } else { 4 }).sum();
+    Sig {
+        pads: vec![vec![]; classes.len()],
+        params: classes,
+        ret: ret_class,
+        sret,
+        ir_params,
+        ir_ret,
+        extra_rets,
+        c_abi: None,
+        named_values,
+        regs_used: (0, 0),
+        order: vec![],
+        doublewords: vec![],
+        stack_bytes,
+    }
+}
+
+/// Where the RISC-V 32 backend puts the values of an argument list, as the
+/// ILP32D convention does: integers in a0 to a7, an `i64` in two of them
+/// (its low half in a7 and its high half on the stack when only a7 is
+/// left), floats in fa0 to fa7, then in the integer registers left (an
+/// `f64` as two words), then the stack in words of 4 bytes, those of 8
+/// bytes at a multiple of 8.
+#[derive(Clone, Copy, Debug, Default)]
+struct Rv32Place {
+    ni: usize,
+    nf: usize,
+    stack: u32,
+}
+
+impl Rv32Place {
+    /// Places a value: the words of the save area it is in, a0 at 0 and
+    /// the stack from 32 (none for a float register).
+    fn place(&mut self, t: T) -> Vec<u32> {
+        if t.is_float() && self.nf < 8 {
+            self.nf += 1;
+            return vec![];
+        }
+        let reg = |k: usize| 4 * k as u32;
+        if !matches!(t, T::I64 | T::F64) {
+            if self.ni < 8 {
+                self.ni += 1;
+                return vec![reg(self.ni - 1)];
+            }
+            self.stack += 4;
+            return vec![32 + self.stack - 4];
+        }
+        if self.ni <= 6 {
+            self.ni += 2;
+            vec![reg(self.ni - 2), reg(self.ni - 1)]
+        } else if self.ni == 7 {
+            self.ni = 8;
+            self.stack += 4;
+            vec![reg(7), 32 + self.stack - 4]
+        } else {
+            self.stack = self.stack.next_multiple_of(8) + 8;
+            vec![32 + self.stack - 8, 32 + self.stack - 4]
+        }
+    }
+}
+
+/// i686 and RISC-V 32: the 4-byte words of the area of the arguments each
+/// value of an argument list is in, low half first, as byte offsets: the
+/// stack on i686; on RISC-V 32, a0 to a7 at 0 to 28 and the stack from 32,
+/// none for a value in a float register. This is the area a function with
+/// variable arguments sees, the words of a variable argument of 8 bytes
+/// aligned to 8 bytes at a multiple of 8.
+pub fn area_words(conv: Conv, values: &[T]) -> Vec<Vec<u32>> {
+    if conv == Conv::Ilp32d {
+        let mut at = Rv32Place::default();
+        return values.iter().map(|&t| at.place(t)).collect();
+    }
+    let mut stack = 0;
+    values
+        .iter()
+        .map(|&t| {
+            let n = if matches!(t, T::I64 | T::F64) { 2 } else { 1 };
+            stack += 4 * n;
+            (0..n).map(|i| stack - 4 * n + 4 * i).collect()
+        })
+        .collect()
+}
+
+/// RISC-V ILP32D: integers in a0 to a7, floats in fa0 to fa7, then the
+/// stack, as [`Rv32Place`] has it, which the backend does. A `long long` and
+/// a `double` take two integer registers when they are there; an aggregate
+/// of the floating-point convention ([`ilp32d_floats`]) that does not find
+/// the registers it needs travels as one of integers ([`ilp32d_integers`]).
+/// The variable arguments are integers, floats as their bits; those of 8
+/// bytes aligned to 8 take an even pair of registers: a value the callee
+/// ignores fills the odd one before ([`Sig::pads`]).
+fn signature_ilp32d(params: &[Type], ret: &Type, types: &Types, named: Option<usize>) -> Sig {
+    let conv = Conv::Ilp32d;
+    let mut why = classify(ret, conv, types, Pass::Result).1;
+    let (ret_class, ir_ret, extra_rets) = result(ret, conv, types);
+    let sret = ret_class == Class::Indirect;
+    let mut ir_params = if sret { vec![T::Ptr] } else { vec![] };
+    let mut at = Rv32Place::default();
+    if sret {
+        at.place(T::Ptr);
+    }
+    let (mut classes, mut pads) = (vec![], vec![]);
+    let mut named_part = None;
+    for (i, p) in params.iter().enumerate() {
+        if named == Some(i) {
+            named_part = Some((ir_params.len(), at));
+        }
+        let variable = named.is_some_and(|n| i >= n);
+        let (mut c, w) = classify(p, conv, types, if variable { Pass::Variable } else { Pass::Named });
+        if why.is_none() {
+            why = w;
+        }
+        if let Class::Pieces(pieces) = &c {
+            let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
+            let need_i = pieces.len() - need_f;
+            if need_f > 0 && (at.nf + need_f > 8 || at.ni + need_i > 8) {
+                c = ilp32d_integers(p, types);
+            }
+        }
+        let values: Vec<T> = match &c {
+            Class::Ignore => vec![],
+            Class::Scalar(t) if variable && t.is_float() => vec![if *t == T::F32 { T::I32 } else { T::I64 }],
+            Class::Scalar(t) => vec![*t],
+            Class::Pieces(pieces) => pieces.iter().map(|x| x.0).collect(),
+            Class::Indirect | Class::Narrow(_) | Class::Right(_) => vec![T::Ptr],
+        };
+        let mut pad = vec![];
+        if variable && values == [T::I64] && at.ni < 8 && at.ni % 2 == 1 {
+            pad.push(T::I32);
+        }
+        for &t in pad.iter().chain(&values) {
+            at.place(t);
+        }
+        ir_params.extend(&pad);
+        ir_params.extend(&values);
+        classes.push(c);
+        pads.push(pad);
+    }
+    let (values, named_at) = named_part.unwrap_or((ir_params.len(), at));
+    Sig {
+        pads,
+        params: classes,
+        ret: ret_class,
+        sret,
+        ir_params,
+        ir_ret,
+        extra_rets,
+        c_abi: why,
+        named_values: values - usize::from(sret),
+        regs_used: (named_at.ni, named_at.nf),
+        order: vec![],
+        doublewords: vec![],
+        stack_bytes: named_at.stack,
+    }
+}
+
 /// The Microsoft convention: one value for each argument.
 fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
     let (ret_class, ir_ret, extra_rets) = result(ret, Conv::Win64, types);
@@ -1264,6 +1561,7 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
         named_values,
         order: vec![],
         doublewords: vec![],
+        stack_bytes: 0,
     }
 }
 
@@ -1372,6 +1670,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
         regs_used,
         order: vec![],
         doublewords: vec![],
+        stack_bytes: 0,
     }
 }
 
@@ -1485,6 +1784,14 @@ pub struct Words {
     /// The index of each value of the named parameters, taken in their
     /// order (as [`Sig::order`]).
     pub order: Vec<usize>,
+    /// The type of a word: `i64`, or `i32` on i686 and RISC-V 32.
+    pub word: T,
+    /// Where each word is kept in the area the function saves them to, in
+    /// bytes from its start, which is aligned to 8 bytes.
+    pub layout: Vec<u32>,
+    /// The size of that area, and where `va_start` points in it.
+    pub size: u32,
+    pub start: u32,
 }
 
 /// The signature of the IR of a function with variable arguments on the
@@ -1501,8 +1808,31 @@ pub struct Words {
 /// after those of the named parameters, in registers up to the eighth; the
 /// floats of the named parameters that have no index among their own
 /// doublewords come after the words.
+///
+/// i686 and RISC-V 32: the words have 4 bytes, and the area is that of
+/// [`area_words`], the place of each word in it that of the word of the
+/// arguments it receives: on i686, `4 * VA_STACK_WORDS` words of the stack
+/// after the named parameters (256 bytes); on RISC-V 32, the integer
+/// registers they leave then `2 * VA_STACK_WORDS` words of the stack, so
+/// that a variable argument of 8 bytes is at a multiple of 8.
 pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
     let values = named.ir_params.len();
+    if conv.words32() {
+        let mut layout = vec![];
+        let mut base = named.stack_bytes;
+        if conv == Conv::Ilp32d {
+            layout.extend((named.regs_used.0..8).map(|k| 4 * k as u32));
+            base += 32;
+        }
+        // i686 has every argument on the stack: 256 bytes of them.
+        let stack = if conv == Conv::I386 { 4 * VA_STACK_WORDS } else { 2 * VA_STACK_WORDS };
+        layout.extend((0..stack as u32).map(|j| base + 4 * j));
+        let count = layout.len();
+        let mut params = named.ir_params.clone();
+        params.extend(std::iter::repeat_n(T::I32, count));
+        let (start, size) = (layout[0], layout[count - 1] + 4);
+        return Words { params, first: values, count, order: (0..values).collect(), word: T::I32, layout, size, start };
+    }
     if conv == Conv::Elfv2 {
         let first = named.regs_used.0;
         let end = first.max(8) + VA_STACK_WORDS;
@@ -1511,7 +1841,9 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
         for (k, &at) in order.iter().enumerate() {
             params[at] = named.ir_params[named.order[k]];
         }
-        return Words { params, first, count: end - first, order };
+        let count = end - first;
+        let layout = (0..count as u32).map(|i| 8 * i).collect();
+        return Words { params, first, count, order, word: T::I64, layout, size: 8 * count as u32, start: 0 };
     }
     let mut v = named.ir_params.clone();
     if conv == Conv::Apple64 {
@@ -1530,13 +1862,23 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
             _ => 0,
         };
     v.extend(std::iter::repeat_n(T::I64, count));
-    Words { params: v, first, count, order: (0..values).collect() }
+    let layout = (0..count as u32).map(|i| 8 * i).collect();
+    Words {
+        params: v,
+        first,
+        count,
+        order: (0..values).collect(),
+        word: T::I64,
+        layout,
+        size: 8 * count as u32,
+        start: 0,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{DOUBLE, INT, LONG, Member, Packing, Record};
+    use crate::types::{DOUBLE, INT, IntKind, LONG, Member, Packing, Record};
 
     fn rec(types: &mut Types, members: Vec<Type>) -> Type {
         let id = types.records.len() as u32;
@@ -1544,6 +1886,49 @@ mod tests {
         let members = members.into_iter().map(|t| Member::new(Some("m".into()), t)).collect();
         types.layout(id, members, Packing::default());
         Type::Record(id)
+    }
+
+    #[test]
+    fn i386() {
+        let mut t = Types { ilp32: true, align_cap: 4, ..Types::default() };
+        let conv = Conv::I386;
+        let llong = Type::Int(IntKind::LongLong, true);
+        // 12 bytes: three words on the stack, returned in memory.
+        let mixed = rec(&mut t, vec![INT, DOUBLE]);
+        assert_eq!(t.size(&mixed), 12);
+        assert_eq!(
+            classify(&mixed, conv, &t, Pass::Named).0,
+            Class::Pieces(vec![(T::I32, 0), (T::I32, 4), (T::I32, 8)])
+        );
+        assert_eq!(classify(&mixed, conv, &t, Pass::Result).0, Class::Indirect);
+        // Even an empty structure is returned in memory; as an argument it
+        // takes no room.
+        let empty = rec(&mut t, vec![]);
+        assert_eq!(classify(&empty, conv, &t, Pass::Result).0, Class::Indirect);
+        assert_eq!(classify(&empty, conv, &t, Pass::Named).0, Class::Ignore);
+        let sig = signature(&[INT, llong, DOUBLE, empty], &mixed, conv, &t, None, false);
+        assert!(sig.sret);
+        assert_eq!(sig.ir_params, vec![T::Ptr, T::I32, T::I64, T::F64]);
+        // The address of the result included.
+        assert_eq!(sig.stack_bytes, 24);
+    }
+
+    #[test]
+    fn riscv32() {
+        let mut t = Types { ilp32: true, ..Types::default() };
+        let conv = Conv::Ilp32d;
+        // A float and an integer: in a float and an integer register when
+        // named, in two integer ones when variable.
+        let pair = rec(&mut t, vec![Type::Float, INT]);
+        assert_eq!(classify(&pair, conv, &t, Pass::Named).0, Class::Pieces(vec![(T::F32, 0), (T::I32, 4)]));
+        assert_eq!(classify(&pair, conv, &t, Pass::Variable).0, Class::Pieces(vec![(T::I32, 0), (T::I32, 4)]));
+        let double = rec(&mut t, vec![DOUBLE]);
+        assert_eq!(classify(&double, conv, &t, Pass::Result).0, Class::Pieces(vec![(T::F64, 0)]));
+        // More than 8 bytes: by address, returned in memory.
+        let three = rec(&mut t, vec![INT, INT, INT]);
+        assert_eq!(classify(&three, conv, &t, Pass::Named).0, Class::Indirect);
+        assert_eq!(classify(&three, conv, &t, Pass::Result).0, Class::Indirect);
+        assert!(signature(&[INT], &three, conv, &t, None, false).sret);
     }
 
     #[test]

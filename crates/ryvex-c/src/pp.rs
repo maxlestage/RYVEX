@@ -456,8 +456,65 @@ pub fn predefined(target: Target) -> String {
 "
         }
     });
-    // The data model: LP64, with the 64-bit types of each system, or LLP64.
+    // The data model: LP64, with the 64-bit types of each system, LLP64, or
+    // ILP32 for the 32-bit Linux targets, whose fast types are those of the
+    // GNU C library there.
+    let ilp32 = matches!(arch, Arch::I686 | Arch::Riscv32);
+    if ilp32 {
+        for (from, to) in [
+            ("__SIZEOF_POINTER__ 8", "__SIZEOF_POINTER__ 4"),
+            ("__SIZEOF_SIZE_T__ 8", "__SIZEOF_SIZE_T__ 4"),
+            ("__SIZEOF_PTRDIFF_T__ 8", "__SIZEOF_PTRDIFF_T__ 4"),
+            ("__POINTER_WIDTH__ 64", "__POINTER_WIDTH__ 32"),
+            ("__SIZE_WIDTH__ 64", "__SIZE_WIDTH__ 32"),
+            ("__PTRDIFF_WIDTH__ 64", "__PTRDIFF_WIDTH__ 32"),
+            ("__INTPTR_WIDTH__ 64", "__INTPTR_WIDTH__ 32"),
+            ("__UINTPTR_WIDTH__ 64", "__UINTPTR_WIDTH__ 32"),
+        ] {
+            s = s.replace(&format!("#define {from}\n"), &format!("#define {to}\n"));
+        }
+        s.push_str(
+            "#define _ILP32 1
+#define __ILP32__ 1
+#define __SIZEOF_LONG__ 4
+#define __LONG_MAX__ 0x7fffffffL
+#define __SIZE_MAX__ 0xffffffffU
+#define __PTRDIFF_MAX__ 0x7fffffff
+#define __INTMAX_MAX__ 0x7fffffffffffffffLL
+#define __UINTMAX_MAX__ 0xffffffffffffffffULL
+#define __INTPTR_MAX__ 0x7fffffff
+#define __UINTPTR_MAX__ 0xffffffffU
+#define __SIZE_TYPE__ unsigned int
+#define __PTRDIFF_TYPE__ int
+#define __INTMAX_TYPE__ long long int
+#define __UINTMAX_TYPE__ long long unsigned int
+#define __INTPTR_TYPE__ int
+#define __UINTPTR_TYPE__ unsigned int
+#define __INTMAX_C(c) c##LL
+#define __UINTMAX_C(c) c##ULL
+#define __LONG_WIDTH__ 32
+#define __INT64_TYPE__ long long int
+#define __UINT64_TYPE__ long long unsigned int
+#define __INT_FAST16_TYPE__ int
+#define __INT_FAST32_TYPE__ int
+#define __INT_FAST64_TYPE__ long long int
+#define __UINT_FAST16_TYPE__ unsigned int
+#define __UINT_FAST32_TYPE__ unsigned int
+#define __INT_FAST16_MAX__ 0x7fffffff
+#define __INT_FAST32_MAX__ 0x7fffffff
+#define __UINT_FAST16_MAX__ 0xffffffffU
+#define __UINT_FAST32_MAX__ 0xffffffffU
+#define __INT_FAST16_WIDTH__ 32
+#define __INT_FAST32_WIDTH__ 32
+#define __INT64_MAX__ 0x7fffffffffffffffLL
+#define __UINT64_MAX__ 0xffffffffffffffffULL
+#define __INT64_C(c) c##LL
+#define __UINT64_C(c) c##ULL
+",
+        );
+    }
     s.push_str(match os {
+        _ if ilp32 => "",
         Os::Windows => {
             "#define __SIZEOF_LONG__ 4
 #define __LONG_MAX__ 0x7fffffffL
@@ -519,6 +576,7 @@ pub fn predefined(target: Target) -> String {
         }
     });
     s.push_str(match os {
+        _ if ilp32 => "",
         // The 64-bit types of macOS are `long long`, its fast types exact.
         Os::Macos => {
             "#define __INT64_TYPE__ long long int
@@ -662,9 +720,31 @@ pub fn predefined(target: Target) -> String {
                 s.push_str("#define _M_ARM64 1\n");
             }
         }
-        // Refused before the preprocessor runs (an ILP32 layout).
-        Arch::I686 => s.push_str("#define __i386__ 1\n#define __i386 1\n#define __i686__ 1\n"),
-        Arch::Riscv32 => s.push_str("#define __riscv 1\n#define __riscv_xlen 32\n#define __riscv_flen 64\n"),
+        // The P6 generation with SSE2, which the backend computes floats with.
+        Arch::I686 => s.push_str(
+            "#define __i386__ 1
+#define __i386 1
+#define __i686__ 1
+#define __i686 1
+#define __SSE__ 1
+#define __SSE2__ 1
+#define __SSE_MATH__ 1
+#define __SSE2_MATH__ 1
+",
+        ),
+        Arch::Riscv32 => s.push_str(
+            "#define __riscv 1
+#define __riscv_xlen 32
+#define __riscv_flen 64
+#define __riscv_float_abi_double 1
+#define __riscv_mul 1
+#define __riscv_div 1
+#define __riscv_muldiv 1
+#define __riscv_fdiv 1
+#define __riscv_fsqrt 1
+",
+        ),
+        // Refused before the preprocessor runs (no C convention of ARMv7 yet).
         Arch::Armv7 => s.push_str("#define __arm__ 1\n#define __ARM_ARCH 7\n#define __ARM_PCS_VFP 1\n"),
         Arch::Riscv64 | Arch::Wasm32 => s.push_str(
             "#define __riscv 1

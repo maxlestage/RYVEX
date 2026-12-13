@@ -193,10 +193,16 @@ fn every_target_in_a_table() {
     assert_eq!(code, Some(0), "{err}");
     let rows: Vec<&str> =
         out.lines().filter(|l| l.contains("-linux ") || l.contains("-macos ") || l.contains("-windows ")).collect();
-    assert_eq!(rows.len(), 14, "{out}");
+    assert_eq!(rows.len(), 16, "{out}");
     has(
         &out,
-        &["target             p1", "mips64-linux       $f12+$f13  $f0+$f2", "x86_64-windows     &rdx       mem(&rcx)"],
+        &[
+            "target             p1",
+            "mips64-linux       $f12+$f13    $f0+$f2",
+            "i686-linux         stack+4(16)  mem(&stack+0)",
+            "riscv32-linux      fa0+fa1      fa0+fa1",
+            "x86_64-windows     &rdx         mem(&rcx)",
+        ],
     );
 }
 
@@ -320,5 +326,57 @@ fn windows_on_x86_64_runs_under_wine() {
         has(&out, &["linked by lld-link, not executed: no wine on this machine"]);
     } else {
         has(&out, &["ryvex-c and clang agree (executed under"]);
+    }
+}
+
+#[test]
+fn the_targets_of_32_bits() {
+    // i686: every argument on the stack, every aggregate returned through
+    // a hidden pointer the function takes off the stack.
+    has(
+        &explained("i686", PAIR, &[]),
+        &[
+            "i686-linux (System V i386)",
+            "p1      struct dd  16 bytes, align 4  aggregate: its bytes copied to the stack: 16 bytes at stack+4",
+            "the address of the result in stack+0, returned in eax",
+        ],
+    );
+    has(
+        &explained("i686", THREE, &[]),
+        &["struct lll  12 bytes, align 4", "long        4 bytes, align 4   integer: stack+16"],
+    );
+    // RISC-V 32: two doubles in float registers; more than 8 bytes of
+    // integers by reference.
+    has(&explained("riscv32", PAIR, &[]), &["riscv32-linux (RISC-V ILP32D)", "bytes 0-7 in fa0, bytes 8-15 in fa1"]);
+    has(&explained("riscv32", THREE, &[]), &["copy the caller makes: a1", "integer: a2", "result in a0"]);
+    // A long long in a pair of registers; variable ones of 8 bytes in an
+    // even pair, the odd register before them left empty.
+    has(
+        &explained("riscv32", "int f(int a, long long b, ...);", &["--va", "int, long long, double"]),
+        &["integer: a1:a2", "integer: a3", "integer: a4:a5", "a6:a7"],
+    );
+    has(
+        &explained("i686", "long long f(int a, long long b, double c);", &[]),
+        &["stack+4:stack+8", "stack+12:stack+16", "eax:edx"],
+    );
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_the_targets_of_32_bits() {
+    let va = "int f(const char *format, ...); int g(void) { return f(\"\", 1, 2LL, 3.0, 4, 5LL, 6.0, 7LL); }";
+    let structs = "struct s { char c; long long l; }; struct t { float a, b; }; struct p { double x; int y; }; \
+                   struct p f(struct p, long long, float, struct s, double, char, struct t, int, long long);";
+    for target in ["i686", "riscv32"] {
+        for source in [PAIR, THREE, MIXED, PRINTF, va, structs] {
+            let Some((out, code)) = check(target, source) else { continue };
+            assert_eq!(code, Some(0), "{target}:\n{out}");
+            has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+            if out.contains("not executed") {
+                eprintln!("{target}: linked only: {out}");
+                has(&out, &["the programs link"]);
+            } else {
+                has(&out, &["caller ryvex -O2  callee clang      ok", "ryvex-c and clang agree (executed"]);
+            }
+        }
     }
 }

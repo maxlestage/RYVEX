@@ -39,8 +39,9 @@ const LITTLE: DataLayout = DataLayout::LP64;
 const BIG: DataLayout = DataLayout::LP64_BIG;
 
 /// Every Linux target, x86-64 first, and WebAssembly. The 32-bit targets
-/// (RISC-V 32, ARMv7) are checked against the interpreter of 32-bit pointers.
-pub static TARGETS: [Target; 13] = [
+/// (RISC-V 32, ARMv7, i686) are checked against the interpreter of 32-bit
+/// pointers; an x86-64 Linux host runs the programs of i686 itself.
+pub static TARGETS: [Target; 14] = [
     target("x86_64", "qemu-x86_64", LITTLE, |m| ryvex_x64::compile_executable(m).map_err(|e| e.to_string())),
     target("aarch64", "qemu-aarch64", LITTLE, |m| ryvex_a64::compile_executable(m).map_err(|e| e.to_string())),
     target("riscv64", "qemu-riscv64", LITTLE, |m| ryvex_rv64::compile_executable(m).map_err(|e| e.to_string())),
@@ -59,6 +60,7 @@ pub static TARGETS: [Target; 13] = [
         ryvex_rv32::compile_executable(m).map_err(|e| e.to_string())
     }),
     target("armv7", "qemu-arm", DataLayout::ILP32, |m| ryvex_armv7::compile_executable(m).map_err(|e| e.to_string())),
+    target("i686", "qemu-i386", DataLayout::ILP32, |m| ryvex_x86::compile_executable(m).map_err(|e| e.to_string())),
     target("wasm32", "node", LITTLE, |m| ryvex_wasm::compile_module(&with_host_read(m)).map_err(|e| e.to_string())),
 ];
 
@@ -153,10 +155,16 @@ impl Target {
             && self.layout.pointer_bytes as usize == std::mem::size_of::<usize>()
     }
 
+    /// Whether the machine running this runs its executables itself: the
+    /// target, or i686 on x86-64 Linux.
+    pub fn native(&self) -> bool {
+        self.is_host() || (self.name == "i686" && cfg!(all(target_os = "linux", target_arch = "x86_64")))
+    }
+
     /// Whether its executables can run here.
     pub fn available(&self) -> bool {
         let flag = if self.runner == "node" { "--version" } else { "-version" };
-        self.is_host() || Command::new(self.runner).arg(flag).output().is_ok_and(|o| o.status.success())
+        self.native() || Command::new(self.runner).arg(flag).output().is_ok_and(|o| o.status.success())
     }
 
     pub fn compile(&self, m: &Module) -> Result<Vec<u8>, String> {
@@ -178,11 +186,11 @@ impl Target {
     }
 
     fn spawn_and_wait(&self, file: &Path, limit: Duration) -> (Vec<u8>, Result<u8, String>) {
-        let mut cmd = if self.is_host() { Command::new(file) } else { Command::new(self.runner) };
+        let mut cmd = if self.native() { Command::new(file) } else { Command::new(self.runner) };
         if self.runner == "node" {
             cmd.arg(harness());
         }
-        if !self.is_host() {
+        if !self.native() {
             cmd.arg(file);
         }
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());

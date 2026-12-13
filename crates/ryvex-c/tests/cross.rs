@@ -1,5 +1,6 @@
 //! C for Linux on AArch64, RISC-V, LoongArch64, PowerPC64 and MIPS64 (both
-//! byte orders), s390x and SPARC64, run under qemu:
+//! byte orders), s390x and SPARC64, run under qemu, and on i686 (natively
+//! on an x86-64 host, else under qemu) and RISC-V 32:
 //!
 //! - the calling convention of each at work between ryvex-c and clang: the
 //!   two sides of `abi/abi.c` and of `abi/registers.c`, compiled by ryvex-c
@@ -32,7 +33,10 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> TempDir {
-        let p = std::env::temp_dir().join(format!("ryvex-c-cross-{name}-{}", std::process::id()));
+        // Each its own: the tests of a target run at once.
+        static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("ryvex-c-cross-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
@@ -113,6 +117,17 @@ const PPC64: Machine = Machine {
 };
 const SPARC64: Machine =
     Machine { arch: Arch::Sparc64, triple: "sparc64-linux-gnu", qemu: "qemu-sparc64", flags: &["-fno-pic"], link: &[] };
+/// System V i386; an x86-64 Linux host runs its programs itself.
+const I686: Machine =
+    Machine { arch: Arch::I686, triple: "i686-linux-gnu", qemu: "qemu-i386", flags: &["-fno-pic"], link: &[] };
+/// RISC-V 32 with the ILP32D convention.
+const RISCV32: Machine = Machine {
+    arch: Arch::Riscv32,
+    triple: "riscv32-unknown-linux-gnu",
+    qemu: "qemu-riscv32",
+    flags: &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"],
+    link: &[],
+};
 
 fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
@@ -142,6 +157,8 @@ impl Machine {
             Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
             Arch::Ppc64 => ryvex_ppc64::Ppc64be.compile(m),
             Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
+            Arch::I686 => ryvex_x86::I686.compile(m),
+            Arch::Riscv32 => ryvex_rv32::Rv32.compile(m),
             _ => ryvex_s390x::S390x.compile(m),
         }
         .unwrap_or_else(|e| panic!("{}: backend: {e}", self.name()))
@@ -159,6 +176,8 @@ impl Machine {
             Arch::Mips64 => ryvex_mips64::start_in(ByteOrder::Big, true),
             Arch::Ppc64 => ryvex_ppc64::start_in(ByteOrder::Big, true),
             Arch::Sparc64 => ryvex_sparc64::start(true),
+            Arch::I686 => ryvex_x86::start(true),
+            Arch::Riscv32 => ryvex_rv32::start(true),
             _ => ryvex_s390x::start(true),
         }
     }
@@ -204,38 +223,46 @@ impl Machine {
         std::fs::read(&o).unwrap()
     }
 
+    /// Whether pointers have 32 bits: `long` and `size_t` too.
+    fn ilp32(self) -> bool {
+        matches!(self.arch, Arch::I686 | Arch::Riscv32)
+    }
+
     /// What a program needs where there is no C library: the entry, which
     /// calls `main`, `write` and `exit` as requests to the system, `memcpy`
-    /// and the like, which a compiler may call for a structure.
+    /// and the like, which a compiler may call for a structure (with the
+    /// `size_t` of the target).
     fn system(self) -> Vec<u8> {
-        let mut system = parse::module(
-            r#"
-export fn @write(i32, ptr, i64) -> i64 {
-b0:
-  v0:i32 = param 0
-  v1:ptr = param 1
-  v2:i64 = param 2
-  v3:i64 = sys write(v0, v1, v2)
-  ret v3
-}
-
-export fn @exit(i32) {
+        let write = if self.ilp32() {
+            "export fn @write(i32, ptr, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
+             v2:i32 = param 2\n  v3:i64 = zext v2\n  v4:i64 = sys write(v0, v1, v3)\n  v5:i32 = trunc v4\n  \
+             ret v5\n}\n"
+        } else {
+            "export fn @write(i32, ptr, i64) -> i64 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
+             v2:i64 = param 2\n  v3:i64 = sys write(v0, v1, v2)\n  ret v3\n}\n"
+        };
+        let mut system = parse::module(&format!(
+            r#"{write}
+export fn @exit(i32) {{
 b0:
   v0:i32 = param 0
   sys exit(v0)
   trap
-}
+}}
 "#,
-        )
+        ))
         .unwrap();
+        if self.ilp32() {
+            system.functions.extend(parse::module(&int64_support()).unwrap().functions);
+        }
         // Every function of the runtime, whether this module calls it or
         // not: the code of clang may.
-        for f in ryvex_codegen::runtime::module().functions {
+        let rt = if self.ilp32() { ryvex_codegen::runtime::module_32() } else { ryvex_codegen::runtime::module() };
+        for f in rt.functions {
             if !system.defines(&f.name) {
                 system.functions.push(f);
             }
         }
-        ryvex_codegen::runtime::link_into(&mut system).unwrap();
         let mut obj = self.backend(&system);
         for f in &mut obj.functions {
             f.linkage = Linkage::Export;
@@ -257,14 +284,25 @@ b0:
         }
         let out = lld.args(self.link).args(["-o", "program"]).output().unwrap();
         assert!(out.status.success(), "{} {name}: ld.lld: {}", self.name(), String::from_utf8_lossy(&out.stderr));
-        let out = Command::new(self.qemu).arg(dir.0.join("program")).output().unwrap();
+        let program = dir.0.join("program");
+        let out = match self.qemu() {
+            Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
+            None => Command::new(&program).output().unwrap(),
+        };
 
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
     }
 
+    /// The emulator that runs the programs; none for those of i686 on an
+    /// x86-64 Linux host, which runs them itself.
+    fn qemu(self) -> Option<&'static str> {
+        let native = self.arch == Arch::I686 && cfg!(all(target_arch = "x86_64", target_os = "linux"));
+        (!native).then_some(self.qemu)
+    }
+
     /// False, with a message, when the tools of the target are missing.
     fn tools(self) -> Option<&'static str> {
-        if !have("ld.lld") || !have(self.qemu) {
+        if !have("ld.lld") || self.qemu().is_some_and(|q| !have(q)) {
             eprintln!("no ld.lld or no {}: skipped", self.qemu);
             return None;
         }
@@ -274,6 +312,36 @@ b0:
         }
         clang
     }
+}
+
+/// The functions of 64-bit integers clang calls on the targets of 32 bits,
+/// which its library (compiler-rt or libgcc) has: written in the IR, which
+/// the backends of RYVEX compile with their own.
+fn int64_support() -> String {
+    let mut text = String::new();
+    let two = [("__divdi3", "sdiv"), ("__udivdi3", "udiv"), ("__moddi3", "srem"), ("__umoddi3", "urem")];
+    for (name, op) in two {
+        text += &format!(
+            "export fn @{name}(i64, i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  \
+             v2:i64 = {op} v0, v1\n  ret v2\n}}\n"
+        );
+    }
+    let one = [
+        ("__fixsfdi", "f32", "fptosi", "i64"),
+        ("__fixdfdi", "f64", "fptosi", "i64"),
+        ("__fixunssfdi", "f32", "fptoui", "i64"),
+        ("__fixunsdfdi", "f64", "fptoui", "i64"),
+        ("__floatdisf", "i64", "sitofp", "f32"),
+        ("__floatdidf", "i64", "sitofp", "f64"),
+        ("__floatundisf", "i64", "uitofp", "f32"),
+        ("__floatundidf", "i64", "uitofp", "f64"),
+    ];
+    for (name, from, op, to) in one {
+        text += &format!(
+            "export fn @{name}({from}) -> {to} {{\nb0:\n  v0:{from} = param 0\n  v1:{to} = {op} v0\n  ret v1\n}}\n"
+        );
+    }
+    text
 }
 
 fn source(name: &str) -> PathBuf {
@@ -359,10 +427,17 @@ _Static_assert((__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__) == BIG, "__BYTE_ORDER__"
 _Static_assert((CHAR_MIN < 0) == SIGNED && ((char)-1 < 0) == SIGNED, "char");
 _Static_assert(('\xff' < 0) == SIGNED && '\xff' == (char)0xff, "a character");
 _Static_assert(CHAR_MAX == (SIGNED ? 127 : 255) && SCHAR_MIN == -128, "limits");
+#if ILP32
+_Static_assert(sizeof(long) == 4 && sizeof(void *) == 4 && sizeof(size_t) == 4, "ILP32");
+_Static_assert(sizeof(ptrdiff_t) == 4 && sizeof(intptr_t) == 4 && sizeof(intmax_t) == 8, "ILP32");
+_Static_assert(__WORDSIZE == 32 && sizeof(int64_t) == 8 && _Alignof(max_align_t) == 8, "words");
+_Static_assert(INT64_MAX == 0x7fffffffffffffffLL && SIZE_MAX == 0xffffffffu && LONG_MAX == 0x7fffffffL, "limits");
+#else
 _Static_assert(sizeof(long) == 8 && sizeof(void *) == 8 && sizeof(size_t) == 8, "LP64");
+_Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "words");
+#endif
 _Static_assert(sizeof(wchar_t) == 4 && (wchar_t)-1 < 0, "wchar_t");
 _Static_assert(sizeof(long double) == 8, "long double");
-_Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "words");
 #if ('\xff' < 0) != SIGNED || ('\377' < 0) != SIGNED || 'a' != 97
 #error a character constant in the preprocessor
 #endif
@@ -375,6 +450,8 @@ _Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "
 "#;
     // (target, big-endian, signed char)
     for (m, big, signed) in [
+        (I686, false, true),
+        (RISCV32, false, false),
         (RISCV64, false, false),
         (LOONGARCH64, false, true),
         (PPC64LE, false, false),
@@ -384,7 +461,11 @@ _Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "
         (PPC64, true, false),
         (SPARC64, true, true),
     ] {
-        let defines = [format!("BIG={}", u8::from(big)), format!("SIGNED={}", u8::from(signed))];
+        let defines = [
+            format!("BIG={}", u8::from(big)),
+            format!("SIGNED={}", u8::from(signed)),
+            format!("ILP32={}", u8::from(m.ilp32())),
+        ];
         let defines: Vec<&str> = defines.iter().map(String::as_str).collect();
         ryvex_c::compile_str("headers.c", text, &m.options(Level::O0, &defines))
             .unwrap_or_else(|e| panic!("{}: {e}", m.name()));
@@ -392,7 +473,9 @@ _Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "
 }
 
 /// The structures `va_arg` reads out of the save areas of x86-64 and
-/// AArch64, and the ones a call puts there or on the stack.
+/// AArch64, and the ones a call puts there or on the stack; on i686 and
+/// RISC-V 32, out of the words of the stack and of the registers saved
+/// next to them.
 fn variable_structures(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let checks = both_ways(m, clang, "variable.c", 150);
@@ -407,6 +490,16 @@ fn ryvex_c_and_clang_pass_variable_structures_on_x86_64() {
 #[test]
 fn ryvex_c_and_clang_pass_variable_structures_on_aarch64() {
     variable_structures(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_variable_structures_on_i686() {
+    variable_structures(I686);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_variable_structures_on_riscv32() {
+    variable_structures(RISCV32);
 }
 
 #[test]
@@ -452,4 +545,14 @@ fn ryvex_c_and_clang_call_each_other_on_ppc64() {
 #[test]
 fn ryvex_c_and_clang_call_each_other_on_sparc64() {
     calling_convention(SPARC64);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_i686() {
+    calling_convention(I686);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_riscv32() {
+    calling_convention(RISCV32);
 }

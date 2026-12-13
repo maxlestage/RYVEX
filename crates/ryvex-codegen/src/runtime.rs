@@ -144,10 +144,78 @@ pub fn module() -> Module {
     m
 }
 
+/// The functions whose last argument is a size: an `i64` in the IR, a
+/// `size_t` in C.
+const SIZED: [&str; 5] = ["memcpy", "memmove", "memset", "memcmp", "bcmp"];
+
+/// The runtime of a target of 32-bit addresses, as its C library has it:
+/// the size a `size_t` of 32 bits, as code of C compilers passes it.
+pub fn module_32() -> Module {
+    let mut text = RUNTIME.replace(", i64) ->", ", i32) ->");
+    text = text.replace("v2:i64 = param 2", "v99:i32 = param 2\n  v2:i64 = zext v99");
+    text = text.replace("(v0, v1, v2)", "(v0, v1, v99)");
+    let mut m = parse::module(&text).expect("the runtime of 32 bits parses");
+    for f in &mut m.functions {
+        f.linkage = Linkage::Local;
+    }
+    m
+}
+
+/// For a target of 32-bit addresses: the calls of a module to the memory
+/// functions it does not define, the size an `i64` as the IR has it, given
+/// the low 32 bits of it instead, the `size_t` of the C library of the
+/// target and of [`module_32`]. `None` when there is no such call.
+pub fn narrow_sizes(m: &Module) -> Option<Module> {
+    let narrow = |f: &ryvex_ir::Function, v: ryvex_ir::Value| match f.inst(v) {
+        ryvex_ir::Inst::Call(name, args, _) => {
+            SIZED.contains(&name.as_str())
+                && args.len() == 3
+                && f.ty(args[2]) == Some(ryvex_ir::Type::I64)
+                && m.function(name).is_none_or(|callee| callee.params.get(2) == Some(&ryvex_ir::Type::I32))
+        }
+        _ => false,
+    };
+    if !m.functions.iter().any(|f| f.blocks.iter().any(|b| b.insts.iter().any(|&v| narrow(f, v)))) {
+        return None;
+    }
+    let mut out = m.clone();
+    for (n, f) in out.functions.iter_mut().enumerate() {
+        let original = &m.functions[n];
+        for b in 0..f.blocks.len() {
+            let mut insts = Vec::with_capacity(f.blocks[b].insts.len());
+            for v in std::mem::take(&mut f.blocks[b].insts) {
+                if narrow(original, v)
+                    && let ryvex_ir::Inst::Call(name, args, tail) = f.inst(v).clone()
+                {
+                    let low =
+                        f.add_inst(ryvex_ir::Inst::Cast(ryvex_ir::CastOp::Trunc, args[2]), Some(ryvex_ir::Type::I32));
+                    insts.push(low);
+                    *f.inst_mut(v) = ryvex_ir::Inst::Call(name, vec![args[0], args[1], low], tail);
+                }
+                insts.push(v);
+            }
+            f.blocks[b].insts = insts;
+        }
+    }
+    Some(out)
+}
+
 /// Adds to a module the functions of the runtime it calls without defining
 /// them (and those they call in turn).
 pub fn link_into(m: &mut Module) -> crate::Result<()> {
-    let rt = module();
+    link_from(m, &module())
+}
+
+/// [`link_into`] for a target of 32-bit addresses: the functions of
+/// [`module_32`], after [`narrow_sizes`] gives the calls a size of 32 bits.
+pub fn link_into_32(m: &mut Module) -> crate::Result<()> {
+    if let Some(narrowed) = narrow_sizes(m) {
+        *m = narrowed;
+    }
+    link_from(m, &module_32())
+}
+
+fn link_from(m: &mut Module, rt: &Module) -> crate::Result<()> {
     loop {
         let mut wanted = vec![];
         for f in &m.functions {
@@ -171,5 +239,34 @@ pub fn link_into(m: &mut Module) -> crate::Result<()> {
         for name in wanted {
             m.functions.push(rt.function(&name).expect("checked").clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_runtime_of_32_bits_takes_a_size_of_32_bits() {
+        let m = module_32();
+        ryvex_ir::verify::module(&m).unwrap();
+        for name in SIZED {
+            assert_eq!(m.function(name).unwrap().params[2], ryvex_ir::Type::I32, "{name}");
+        }
+        let caller = parse::module(
+            "fn @f(ptr, ptr) -> i32 {\nb0:\n  v0:ptr = param 0\n  v1:ptr = param 1\n  v2:i64 = iconst 5\n  \
+             v3:ptr = call @memcpy(v0, v1, v2)\n  v4:i32 = call @memcmp(v0, v1, v2)\n  ret v4\n}\n",
+        )
+        .unwrap();
+        let mut linked = caller.clone();
+        link_into_32(&mut linked).unwrap();
+        ryvex_ir::verify::module(&linked).unwrap();
+        let text = linked.to_string();
+        assert!(text.contains("trunc v2"), "{text}");
+        assert!(text.contains("fn @memcpy(ptr, ptr, i32)"), "{text}");
+        // A module that defines them with a size of 64 bits keeps its calls.
+        let mut own = caller;
+        own.functions.extend(module().functions);
+        assert!(narrow_sizes(&own).is_none());
     }
 }

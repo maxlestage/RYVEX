@@ -147,6 +147,8 @@ double floor(double x) {
     return whole > x ? whole - 1 : whole;
 }
 
+/* The targets of 32 bits have no integers of 128 bits. */
+#ifdef __SIZEOF_INT128__
 /* Divisions of 128 bits, which a compiler calls by these names: one bit
    of the quotient at a time. */
 typedef unsigned __int128 u128;
@@ -203,6 +205,8 @@ u128 __multi3(u128 a, u128 b) {
     return ((u128)hi << 64) | lo;
 }
 
+#endif
+
 /* Counts of bits, which a compiler calls by these names where the machine
    has no instruction for them (SPARC64 with LLVM 20 and later). Written
    with tests and a table, no loop a compiler would turn back into the
@@ -249,12 +253,14 @@ int __paritydi2(unsigned long long x) { return __popcountdi2(x) & 1; }
 
 int __paritysi2(unsigned x) { return __popcountdi2(x) & 1; }
 
+#ifdef __SIZEOF_INT128__
 /* An integer of 128 bits as a float: its two halves, added. */
 double __floatuntidf(u128 x) {
     return (double)(unsigned long long)(x >> 64) * 18446744073709551616.0 + (double)(unsigned long long)x;
 }
 
 double __floattidf(i128 x) { return x < 0 ? -__floatuntidf(-(u128)x) : __floatuntidf((u128)x); }
+#endif
 
 /* --- printf ----------------------------------------------------------- */
 

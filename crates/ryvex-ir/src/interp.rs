@@ -147,6 +147,7 @@ impl<'m> Interpreter<'m> {
                 match r.form {
                     RelocForm::Abs64 => order.write(value, &mut mem[at..at + 8]),
                     RelocForm::Rel32 => order.write(value.wrapping_sub(place), &mut mem[at..at + 4]),
+                    RelocForm::Abs32 => order.write(value, &mut mem[at..at + 4]),
                 }
             }
         }

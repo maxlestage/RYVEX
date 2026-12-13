@@ -4,8 +4,11 @@
 //! status. The programs that need no C library also run as static
 //! executables of RYVEX and in its interpreter, and, for the other
 //! architectures (AArch64, RISC-V, LoongArch64, PowerPC64 and MIPS64 in
-//! both byte orders, s390x, SPARC64), under the `qemu` of each. The tests are skipped,
-//! with a message, when the tools are missing.
+//! both byte orders, s390x, SPARC64), under the `qemu` of each. On i686
+//! (run natively on an x86-64 host) and RISC-V 32, whose `long` and
+//! pointers have 32 bits, the reference is the program compiled by clang
+//! for the target, linked by `ld.lld` without a C library. The tests are
+//! skipped, with a message, when the tools are missing.
 //!
 //! The programs are those of `tests/c` and `tests/real`, and those of
 //! `crates/ryvex-llvm/tests/c`, written for clang (which evaluates arguments
@@ -452,6 +455,186 @@ fn c_programs_for_ppc64() {
 #[test]
 fn c_programs_for_sparc64() {
     run_all("sparc64", |p, dir| check_cross(p, Arch::Sparc64, dir));
+}
+
+/// The programs whose output depends on a `long` of 64 bits: compiled
+/// only, for the targets of 32 bits. (`varargs` prints a `long long`
+/// constant with `%ld`.)
+const LP64_ONLY: &[&str] = &["llvm-varargs"];
+
+/// A target of 32-bit pointers: how clang names it and runs its programs.
+struct Target32 {
+    arch: Arch,
+    triple: &'static str,
+    flags: &'static [&'static str],
+    /// None: this host runs the programs itself.
+    qemu: Option<&'static str>,
+}
+
+const I686: Target32 = Target32 {
+    arch: Arch::I686,
+    triple: "i686-linux-gnu",
+    flags: &["-fno-pic"],
+    qemu: if cfg!(all(target_arch = "x86_64", target_os = "linux")) { None } else { Some("qemu-i386") },
+};
+const RISCV32: Target32 = Target32 {
+    arch: Arch::Riscv32,
+    triple: "riscv32-unknown-linux-gnu",
+    flags: &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"],
+    qemu: Some("qemu-riscv32"),
+};
+
+/// What a program of clang needs without a C library, built by RYVEX: the
+/// entry, `write` (whose size is an `unsigned long` of 32 bits), the memory
+/// functions and those of 64-bit integers clang calls (those of compiler-rt
+/// or libgcc).
+fn support32(arch: Arch) -> Vec<u8> {
+    let mut text = String::from(
+        "export fn @write(i32, ptr, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
+         v2:i32 = param 2\n  v3:i64 = zext v2\n  v4:i64 = sys write(v0, v1, v3)\n  v5:i32 = trunc v4\n  ret v5\n}\n",
+    );
+    for (name, op) in [("__divdi3", "sdiv"), ("__udivdi3", "udiv"), ("__moddi3", "srem"), ("__umoddi3", "urem")] {
+        text += &format!(
+            "export fn @{name}(i64, i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  \
+             v2:i64 = {op} v0, v1\n  ret v2\n}}\n"
+        );
+    }
+    let conversions = [
+        ("__fixsfdi", "f32", "fptosi", "i64"),
+        ("__fixdfdi", "f64", "fptosi", "i64"),
+        ("__fixunssfdi", "f32", "fptoui", "i64"),
+        ("__fixunsdfdi", "f64", "fptoui", "i64"),
+        ("__floatdisf", "i64", "sitofp", "f32"),
+        ("__floatdidf", "i64", "sitofp", "f64"),
+        ("__floatundisf", "i64", "uitofp", "f32"),
+        ("__floatundidf", "i64", "uitofp", "f64"),
+    ];
+    for (name, from, op, to) in conversions {
+        text += &format!(
+            "export fn @{name}({from}) -> {to} {{\nb0:\n  v0:{from} = param 0\n  v1:{to} = {op} v0\n  ret v1\n}}\n"
+        );
+    }
+    let mut m = ryvex_ir::parse::module(&text).unwrap();
+    for mut f in ryvex_codegen::runtime::module_32().functions {
+        f.linkage = ryvex_ir::Linkage::Export;
+        m.functions.push(f);
+    }
+    let mut obj = match arch {
+        Arch::I686 => ryvex_x86::I686.compile(&m),
+        _ => ryvex_rv32::Rv32.compile(&m),
+    }
+    .unwrap();
+    obj.functions.insert(0, if arch == Arch::I686 { ryvex_x86::start(true) } else { ryvex_rv32::start(true) });
+    elf::write_object(&obj).unwrap()
+}
+
+/// The program for a target of 32-bit pointers: objects at each level, run
+/// and compared with the program compiled by clang for the target. Those
+/// that need no C library are static executables of RYVEX; those of
+/// ryvex-llvm (whose reference is clang) are linked with the small C
+/// library of its tests, compiled by clang (`libc`), their `main` renamed
+/// `test_main` as it wants.
+fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDir) -> Result<String, String> {
+    let name = t.arch.name();
+    let with_libc = p.reference == "clang";
+    let runs = !LP64_ONLY.contains(&p.name.as_str());
+    let mut want = None;
+    let mut notes = String::new();
+    // The program by clang, linked with what it needs.
+    let reference = |extra: &[&str]| -> Result<Outcome, String> {
+        let o = dir.path(&format!("{}.{name}.clang.o", p.name));
+        let exe = dir.path(&format!("{}.{name}.clang", p.name));
+        let target = format!("--target={}", t.triple);
+        let mut args = vec![target.as_str()];
+        args.extend(t.flags);
+        args.extend(["-O0", "-w", "-ffreestanding", "-fno-stack-protector", "-fno-math-errno", "-c"]);
+        args.extend(extra);
+        args.extend([p.path.to_str().unwrap(), "-o", o.to_str().unwrap()]);
+        run_tool("clang", &args)?;
+        let mut objects = vec![support.to_str().unwrap(), o.to_str().unwrap()];
+        objects.extend(with_libc.then(|| libc.to_str().unwrap()));
+        run_tool("ld.lld", &[&objects[..], &["-o", exe.to_str().unwrap()]].concat())?;
+        run_exe(t.qemu, &exe)
+    };
+    let how = t.qemu.map_or("natively".to_string(), |q| format!("under {q}"));
+    for (level, lname) in LEVELS {
+        let mut options = Options::new(t.arch, level);
+        if with_libc {
+            options.define("main=test_main");
+        }
+        let m = ryvex_c::compile(&p.path, &options).map_err(|e| format!("ryvex-c:\n{e}"))?;
+        let obj = match t.arch {
+            Arch::I686 => ryvex_x86::I686.compile(&m),
+            _ => ryvex_rv32::Rv32.compile(&m),
+        }
+        .map_err(|e| format!("{lname}: backend: {e}"))?;
+        let bytes = elf::write_object(&obj).map_err(|e| format!("{lname}: object: {e}"))?;
+        notes.push_str(&format!(" {lname}:object"));
+        if !runs {
+            continue;
+        }
+        if with_libc {
+            if want.is_none() {
+                want = Some(reference(&["-Dmain=test_main"])?);
+            }
+            let o = dir.path(&format!("{}.{lname}.{name}.o", p.name));
+            let exe = dir.path(&format!("{}.{lname}.{name}", p.name));
+            std::fs::write(&o, bytes).unwrap();
+            let objects = [support.to_str().unwrap(), o.to_str().unwrap(), libc.to_str().unwrap()];
+            run_tool("ld.lld", &[&objects[..], &["-o", exe.to_str().unwrap()]].concat())?;
+            let what = format!("{lname}, linked with the C library of the tests, {how}");
+            compare(&what, &run_exe(t.qemu, &exe)?, want.as_ref().expect("set"))?;
+            notes.push_str("+libc");
+            continue;
+        }
+        if !ryvex_c::is_freestanding(&m) {
+            continue;
+        }
+        if want.is_none() {
+            want = Some(reference(&[])?);
+        }
+        let bytes = match t.arch {
+            Arch::I686 => ryvex_x86::compile_executable(&m),
+            _ => ryvex_rv32::compile_executable(&m),
+        }
+        .map_err(|e| format!("{lname}: executable: {e}"))?;
+        let exe = dir.path(&format!("{}.{lname}.{name}.static", p.name));
+        write_exe(&exe, &bytes)?;
+        compare(&format!("{lname}, static executable {how}"), &run_exe(t.qemu, &exe)?, want.as_ref().expect("set"))?;
+        notes.push_str("+run");
+    }
+    Ok(notes)
+}
+
+fn programs_32(t: &Target32) {
+    let name = t.arch.name();
+    let tools = ["clang", "ld.lld"].into_iter().chain(t.qemu);
+    if let Some(missing) = tools.into_iter().find(|tool| !works(tool, &["--version"])) {
+        eprintln!("skipped: no {missing}");
+        return;
+    }
+    let dir = TempDir::new(&format!("{name}-support"));
+    let support = dir.path("support.o");
+    std::fs::write(&support, support32(t.arch)).unwrap();
+    let libc = dir.path("libc.o");
+    let libc_c = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-llvm/tests/freestanding/libc.c");
+    let target = format!("--target={}", t.triple);
+    let mut args = vec![target.as_str()];
+    args.extend(t.flags);
+    args.extend(["-O2", "-w", "-ffreestanding", "-fno-stack-protector", "-fno-math-errno", "-c"]);
+    args.extend([libc_c.to_str().unwrap(), "-o", libc.to_str().unwrap()]);
+    run_tool("clang", &args).unwrap();
+    run_all(name, |p, d| check_32(p, t, &support, &libc, d));
+}
+
+#[test]
+fn c_programs_for_i686() {
+    programs_32(&I686);
+}
+
+#[test]
+fn c_programs_for_riscv32() {
+    programs_32(&RISCV32);
 }
 
 /// `__int128` is refused with a diagnostic, not miscompiled.

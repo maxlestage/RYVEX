@@ -337,7 +337,13 @@ impl Parser {
             while !self.eat_punct('}') {
                 let offset = self.u32()?;
                 self.expect(':')?;
-                let form = if self.eat_word("rel32") { RelocForm::Rel32 } else { RelocForm::Abs64 };
+                let form = if self.eat_word("rel32") {
+                    RelocForm::Rel32
+                } else if self.eat_word("abs32") {
+                    RelocForm::Abs32
+                } else {
+                    RelocForm::Abs64
+                };
                 let symbol = self.symbol()?;
                 let addend = self.offset()?;
                 relocs.push(Reloc { offset, symbol, addend, form });

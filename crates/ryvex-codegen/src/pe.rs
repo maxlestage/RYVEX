@@ -375,6 +375,9 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
                     sections[s].data[field..field + 8].copy_from_slice(&target.to_le_bytes());
                     based.push(section_rva[section] + field as u32);
                 }
+                ryvex_ir::RelocForm::Abs32 => {
+                    return Err(Error(format!("@{}: an address of 4 bytes, which a 64-bit target has not", d.name)));
+                }
                 // Relative to the field: nothing for the loader to move.
                 ryvex_ir::RelocForm::Rel32 => {
                     let place = IMAGE_BASE + section_rva[section] as u64 + field as u64;

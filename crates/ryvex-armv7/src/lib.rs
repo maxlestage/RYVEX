@@ -258,8 +258,12 @@ impl Backend for Armv7 {
     }
 
     /// The object has, after the functions of the module, the functions of
-    /// [`ryvex_codegen::int64`] they call.
+    /// [`ryvex_codegen::int64`] they call. The memory functions of the C
+    /// library are called with the size of 32 bits it takes
+    /// ([`ryvex_codegen::runtime::narrow_sizes`]).
     fn compile(&self, module: &Module) -> Result<Object> {
+        let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
+        let module = narrowed.as_ref().unwrap_or(module);
         let with = with_helpers(module);
         let module = with.as_ref().unwrap_or(module);
         let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
@@ -301,7 +305,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
 /// (ELF32, for ARM).
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut module = module.clone();
-    ryvex_codegen::runtime::link_into(&mut module)?;
+    ryvex_codegen::runtime::link_into_32(&mut module)?;
     let main = module.function("main").ok_or_else(|| Error("no main function".into()))?;
     let returns = main.ret.is_some();
     let mut obj = Armv7.compile(&module)?;

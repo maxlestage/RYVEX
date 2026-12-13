@@ -616,6 +616,7 @@ pub fn write_data(w: &mut Writer, d: &Data) {
         w.u8(match r.form {
             RelocForm::Abs64 => 0,
             RelocForm::Rel32 => 1,
+            RelocForm::Abs32 => 2,
         });
     }
 }
@@ -638,6 +639,7 @@ pub fn read_data(r: &mut Reader) -> Result<Data> {
         let form = match r.u8()? {
             0 => RelocForm::Abs64,
             1 => RelocForm::Rel32,
+            2 => RelocForm::Abs32,
             _ => return Err(bad()),
         };
         relocs.push(Reloc { offset, symbol, addend, form });

@@ -500,6 +500,10 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 if a != Access::Def {
                     let Home::Slot(s) = home[v] else { unreachable!() };
                     let r = scratch_of.iter().find(|x| x.0 == v).expect("given").1;
+                    // A reload writes its register, a value only read too:
+                    // a function gives back those the convention says it
+                    // keeps (esi and edi, the scratch registers of i686).
+                    written |= 1u128 << r;
                     out.push(info.reload(r, code.classes[v], s));
                 }
             }

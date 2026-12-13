@@ -226,8 +226,12 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
             }
         }
         Const::Addr(s, o) => {
-            // An address fits only in a pointer or a 64-bit integer.
-            if to.is_pointer() || (to.is_integer() && types.size(to) == 8) { Some(Const::Addr(s, o)) } else { None }
+            // An address fits only in a pointer or an integer of its size.
+            if to.is_pointer() || (to.is_integer() && types.size(to) == types.pointer_size()) {
+                Some(Const::Addr(s, o))
+            } else {
+                None
+            }
         }
     }
 }

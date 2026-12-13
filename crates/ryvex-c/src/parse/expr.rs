@@ -877,7 +877,7 @@ impl Parser {
             let fits_uint = v <= u32::MAX as u64;
             let fits_long = v <= i64::MAX as u64;
             let long_kind = if longs == 2 { IntKind::LongLong } else { IntKind::Long };
-            let ty = if self.llp64() {
+            let ty = if self.long32() {
                 // The first type that holds the value: int, a 32-bit long,
                 // long long; their unsigned types for a `u` suffix, and for
                 // a constant that is not decimal.

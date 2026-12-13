@@ -1,9 +1,11 @@
 //! The types of C, and the layout of structures and unions: LP64, as the
-//! System V ABIs of the Linux targets and those of macOS lay them out, or
+//! System V ABIs of the Linux targets and those of macOS lay them out,
 //! LLP64 with the layout of the Microsoft compiler for Windows
-//! ([`Types::ms_layout`]). The big-endian targets (s390x, mips64, ppc64,
-//! sparc64) differ by the bits of a bit-field in its unit only
-//! ([`Types::big_endian`]).
+//! ([`Types::ms_layout`]), or ILP32 for the 32-bit Linux targets (i686 and
+//! RISC-V 32: [`Types::ilp32`]), where i686 aligns `long long` and
+//! `double` to 4 bytes ([`Types::align_cap`]). The big-endian targets
+//! (s390x, mips64, ppc64, sparc64) differ by the bits of a bit-field in its
+//! unit only ([`Types::big_endian`]).
 //!
 //! `const` and `restrict` are not part of a type: they change neither the
 //! layout nor the code RYVEX generates (the parser remembers `const` for the
@@ -22,8 +24,8 @@ pub enum IntKind {
     Char,
     Short,
     Int,
-    /// `long` where it has 32 bits: Windows. A type of its own, ranked
-    /// above `int`; [`IntKind::Long`] always has 64 bits.
+    /// `long` where it has 32 bits: Windows, i686, RISC-V 32. A type of its
+    /// own, ranked above `int`; [`IntKind::Long`] always has 64 bits.
     Long32,
     Long,
     LongLong,
@@ -245,11 +247,22 @@ pub struct Types {
     /// The target is big-endian: bit-fields take their unit from its most
     /// significant bit.
     pub big_endian: bool,
+    /// Pointers have 4 bytes (ILP32: i686, RISC-V 32), not 8.
+    pub ilp32: bool,
+    /// The alignment of a scalar is at most this many bytes, 0 for no
+    /// limit: 4 on i686, where `long long` and `double` are aligned to 4
+    /// bytes in structures, as the System V i386 ABI has them.
+    pub align_cap: u64,
 }
 
 impl Types {
     pub fn record(&self, id: u32) -> &Record {
         &self.records[id as usize]
+    }
+
+    /// The bytes of a pointer: 8, or 4 on an ILP32 target.
+    pub fn pointer_size(&self) -> u64 {
+        if self.ilp32 { 4 } else { 8 }
     }
 
     /// The size in bytes; 0 for void, functions and incomplete types (and
@@ -264,7 +277,8 @@ impl Types {
                 IntKind::Long | IntKind::LongLong => 8,
             },
             Type::Float => 4,
-            Type::Double(_) | Type::Ptr(_) => 8,
+            Type::Double(_) => 8,
+            Type::Ptr(_) => self.pointer_size(),
             Type::Array(e, n) => self.size(e) * n.unwrap_or(0),
             Type::Record(id) => self.record(*id).size,
             Type::Volatile(t) => self.size(t),
@@ -277,7 +291,10 @@ impl Types {
             Type::Array(e, _) => self.align(e),
             Type::Record(id) => self.record(*id).align,
             Type::Volatile(t) => self.align(t),
-            t => self.size(t).max(1),
+            t => match self.size(t).max(1) {
+                n if self.align_cap > 0 => n.min(self.align_cap),
+                n => n,
+            },
         }
     }
 
@@ -336,7 +353,12 @@ impl Types {
     /// a big-endian target ([`Types::big_endian`]). Under `#pragma pack`
     /// the boundaries are those of the packing when they are closer. In a
     /// packed structure a bit-field crosses any boundary: it starts at the
-    /// bit after the member before it.
+    /// bit after the member before it. Where a type is aligned to less than
+    /// its size (`long long` on i686), a bit-field that does not fit what
+    /// is left of its type from the last boundary of its alignment starts
+    /// at the next one, as GCC and clang have it, and its unit is the
+    /// lowest one so aligned that holds it: a unit that would run past the
+    /// end of the structure makes it unreadable.
     /// The Microsoft layout ([`Types::ms_layout`]) gives each run of
     /// bit-fields whose declared types have one size a unit of that size:
     /// a bit-field of a type of another size, or one that does not fit what
@@ -352,9 +374,13 @@ impl Types {
         let mut size: u64 = 0;
         let mut align: u64 = packing.align.max(1);
         let mut readable = true;
+        // The bit-fields whose unit is aligned to less than its size: where
+        // each unit ends.
+        let mut unit_ends = vec![];
         for m in members {
             let tsize = self.size(&m.ty);
             let talign = self.member_align(&m, packing);
+            let capped = self.align(&m.ty) < tsize && packing.pack == 0;
             let Member { name, ty, width, volatile, .. } = m;
             if union {
                 bit = 0;
@@ -367,6 +393,7 @@ impl Types {
                     // type, or of `#pragma pack` when that is closer.
                     let step = match packing.pack {
                         _ if tight => 8,
+                        0 if capped => self.align(&ty) * 8,
                         0 => unit,
                         pack => unit.min(pack * 8),
                     };
@@ -377,7 +404,11 @@ impl Types {
                     if !tight && bit % step + w as u64 > unit {
                         bit = bit.next_multiple_of(step);
                     }
-                    let offset = bit / step * (step / 8);
+                    let mut offset = bit / step * (step / 8);
+                    if capped && !tight {
+                        offset = (bit + w as u64).saturating_sub(unit).div_ceil(step) * (step / 8);
+                        unit_ends.push(offset + tsize);
+                    }
                     // The bits in the order of memory; a big-endian unit
                     // has its first bit at the top.
                     let first = (bit - offset * 8) as u32;
@@ -398,10 +429,12 @@ impl Types {
             }
             size = size.max(bit.div_ceil(8));
         }
+        let size = size.next_multiple_of(align);
+        readable &= unit_ends.iter().all(|&end| end <= size);
         let r = &mut self.records[id as usize];
         r.fields = fields;
         r.align = align;
-        r.size = size.next_multiple_of(align);
+        r.size = size;
         r.complete = true;
         readable
     }
@@ -604,6 +637,36 @@ mod tests {
         assert_eq!(r.fields.iter().map(|f| f.offset).collect::<Vec<_>>(), [0, 8, 16]);
         let u = record(&mut t, true, vec![("c", Type::char_type(true), None), ("l", LONG, None)]);
         assert_eq!((t.record(u).size, t.record(u).align), (8, 8));
+    }
+
+    #[test]
+    fn the_layout_of_i686() {
+        let mut t = Types { ilp32: true, align_cap: 4, ..Types::default() };
+        let ll = Type::Int(IntKind::LongLong, true);
+        let layout = |t: &mut Types, members: Vec<(&str, Type, Option<u32>)>| {
+            let id = t.records.len() as u32;
+            t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+            let members = members.into_iter().map(|(n, ty, width)| Member { width, ..Member::new(Some(n.into()), ty) });
+            let readable = t.layout(id, members.collect(), Packing::default());
+            let r = t.record(id);
+            (r.size, r.align, r.fields.iter().map(|f| (f.offset, f.bits)).collect::<Vec<_>>(), readable)
+        };
+        // `long long`, `double` and pointers: aligned to 4 bytes.
+        let s = layout(&mut t, vec![("c", Type::char_type(true), None), ("l", ll.clone(), None), ("d", DOUBLE, None)]);
+        assert_eq!((s.0, s.1, s.2[1].0, s.2[2].0), (20, 4, 4, 12));
+        assert_eq!((t.size(&Type::ptr(INT)), t.align(&Type::ptr(INT))), (4, 4));
+        // A bit-field of `long long` does not cross a boundary of 4 bytes
+        // when it does not fit the 8 bytes from the last one: as clang,
+        // `int a : 30; long long b : 40;` takes 12 bytes, `b` from bit 32.
+        let s = layout(&mut t, vec![("a", INT, Some(30)), ("b", ll.clone(), Some(40))]);
+        assert_eq!((s.0, s.1, s.2[1], s.3), (12, 4, (4, Some((0, 40))), true));
+        let s = layout(
+            &mut t,
+            vec![("c", Type::char_type(true), None), ("x", ll.clone(), Some(3)), ("y", ll.clone(), Some(40))],
+        );
+        assert_eq!((s.0, s.2[1], s.2[2], s.3), (8, (0, Some((8, 3))), (0, Some((11, 40))), true));
+        // Its unit of 8 bytes past the end of a structure of 4: refused.
+        assert!(!layout(&mut t, vec![("b", ll, Some(3))]).3);
     }
 
     #[test]

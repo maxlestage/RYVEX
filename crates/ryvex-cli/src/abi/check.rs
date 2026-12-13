@@ -76,6 +76,10 @@ fn triple(target: Target) -> (&'static str, &'static [&'static str]) {
         (_, Arch::Mips64) => ("mips64-linux-gnuabi64", &["-mcpu=mips64r2"]),
         (_, Arch::S390x) => ("s390x-linux-gnu", &[]),
         (_, Arch::Sparc64) => ("sparc64-linux-gnu", &["-fno-pic"]),
+        (_, Arch::I686) => ("i686-linux-gnu", &["-fno-pic"]),
+        (_, Arch::Riscv32) => {
+            ("riscv32-unknown-linux-gnu", &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"])
+        }
         _ => ("x86_64-linux-gnu", &["-fno-pic"]),
     }
 }
@@ -154,9 +158,9 @@ fn backend(arch: Arch, m: &ryvex_ir::Module) -> ryvex_codegen::Result<ryvex_code
         Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
         Arch::S390x => ryvex_s390x::S390x.compile(m),
         Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
-        Arch::Wasm32 | Arch::I686 | Arch::Riscv32 | Arch::Armv7 => {
-            Err(ryvex_codegen::Error(format!("no C for {}", arch.name())))
-        }
+        Arch::I686 => ryvex_x86::I686.compile(m),
+        Arch::Riscv32 => ryvex_rv32::Rv32.compile(m),
+        Arch::Wasm32 | Arch::Armv7 => Err(ryvex_codegen::Error(format!("no C for {}", arch.name()))),
     }
 }
 
@@ -172,15 +176,22 @@ fn start(arch: Arch) -> ryvex_codegen::CompiledFunction {
         Arch::Mips64 => ryvex_mips64::start_in(ryvex_ir::ByteOrder::Big, true),
         Arch::S390x => ryvex_s390x::start(true),
         Arch::Sparc64 => ryvex_sparc64::start(true),
+        Arch::I686 => ryvex_x86::start(true),
+        Arch::Riscv32 => ryvex_rv32::start(true),
         _ => ryvex_x64::start(true),
     }
 }
 
 /// What the programs need besides the two sides, which no C library gives
-/// them: the copies of memory a compiler may call (the runtime of RYVEX),
+/// them: the copies of memory a compiler may call (the runtime of RYVEX,
+/// with the `size_t` of 32 bits of the C library on i686 and RISC-V 32),
 /// and on Linux the entry.
 fn support(target: Target) -> Result<Option<Vec<u8>>, String> {
-    let mut rt = ryvex_codegen::runtime::module();
+    let mut rt = if target.arch.data_layout().pointer_bytes == 4 {
+        ryvex_codegen::runtime::module_32()
+    } else {
+        ryvex_codegen::runtime::module()
+    };
     for f in &mut rt.functions {
         f.linkage = Linkage::Export;
     }
@@ -226,10 +237,16 @@ fn runner(target: Target) -> Result<Runner, String> {
             if !have("ld.lld") {
                 return Err("no ld.lld to link the programs".into());
             }
-            if Target::host() == Some(target) {
+            // x86-64 Linux runs the programs of i386 itself.
+            let host = Target::host();
+            if host == Some(target) || (target.arch == Arch::I686 && host == Some(Target::new(Arch::X86_64, Os::Linux)))
+            {
                 return Ok(Runner::Linux(None));
             }
-            let qemu = format!("qemu-{}", target.arch.name());
+            let qemu = match target.arch {
+                Arch::I686 => "qemu-i386".to_string(),
+                arch => format!("qemu-{}", arch.name()),
+            };
             Ok(if have(&qemu) { Runner::Linux(Some(qemu)) } else { Runner::LinuxLinkOnly(format!("no {qemu}")) })
         }
         Os::Windows => {
@@ -327,7 +344,7 @@ pub fn check(target: Target, types: &Types, sig: &Signature, notes: &[String]) -
         .map_err(|e| format!("clang does not compile the callee written for the check: {e}"))?;
     let ir = String::from_utf8_lossy(&ir);
     let sparc = target.arch == Arch::Sparc64;
-    let theirs = lowering::clang_shapes(&ir, sig, types, sparc);
+    let theirs = lowering::clang_shapes(&ir, sig, types, sparc, target.arch == Arch::I686);
     let ours = lowering::ryvex_shapes(sig, conv, types);
     let lowering_line: String;
     match (theirs, ours) {

@@ -21,20 +21,22 @@ usage: ryvex fuzz [--against interpreter|llvm] [--seeds A..B|N] [--target T,...|
   is written), built for each target by clang -O0 and -O2 (the references)
   and by RYVEX at each level: `ryvex cc` (ryvex-c, ryvex-opt, the backend),
   and clang's LLVM IR at that level imported by ryvex-llvm then compiled by
-  RYVEX (--no-import leaves it out). They run natively on the target of this
-  machine and under qemu-user for the others; every build must print what
-  clang prints. On x86-64, clang -fsanitize=undefined runs too. When the
-  references disagree, the generator is reported, not RYVEX. A program RYVEX
-  builds wrong is reduced, the interpreter of RYVEX tells which part is wrong
-  (front-end or import, optimizer, backend), and the reproduction is written
-  in --out (default: ryvex-fuzz-llvm): the C file, and the module of RYVEX
-  reduced when it can be. --file builds and compares one C file that way.
+  RYVEX (--no-import leaves it out; never on i686 and riscv32, whose modules
+  the importer does not write). They run natively on the target of this
+  machine (and i686 on x86-64) and under qemu-user for the others; every
+  build must print what clang prints. On x86-64, clang -fsanitize=undefined
+  runs too. When the references disagree, the generator is reported, not
+  RYVEX. A program RYVEX builds wrong is reduced, the interpreter of RYVEX
+  tells which part is wrong (front-end or import, optimizer, backend), and
+  the reproduction is written in --out (default: ryvex-fuzz-llvm): the C
+  file, and the module of RYVEX reduced when it can be. --file builds and
+  compares one C file that way.
 
   --seeds A..B     the programs of the seeds A to B-1 (N: 0..N; default 0..100)
   --target T,...   targets by name (x86_64, aarch64, riscv64, loongarch64, powerpc64le,
-                   powerpc64, mips64el, mips64, s390x, sparc64, and riscv32, armv7 and wasm32
-                   against the interpreter), or all; default: all against the interpreter, x86_64
-                   against llvm
+                   powerpc64, mips64el, mips64, s390x, sparc64, i686, riscv32, and armv7 and
+                   wasm32 against the interpreter), or all; default: all against the interpreter,
+                   x86_64 against llvm
   --levels 0,2     the levels of RYVEX (default 0,1,2 against the interpreter, 0,2 against llvm)
   --batch N        programs per executable
   --time SECS      start no new batch after SECS seconds

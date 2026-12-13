@@ -139,16 +139,13 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                                     format!("the address of '{sym}', a variable of a library, is not constant"),
                                 );
                             }
-                            if n != 8 {
+                            if n as u64 != types.pointer_size() {
                                 return err(e.loc, "an address in an object smaller than a pointer");
                             }
-                            bytes[off..off + 8].fill(0);
-                            relocs.push(Reloc {
-                                offset: off as u32,
-                                symbol: sym.to_string(),
-                                addend,
-                                form: ryvex_ir::RelocForm::Abs64,
-                            });
+                            bytes[off..off + n].fill(0);
+                            // A pointer of 4 bytes on the 32-bit targets.
+                            let form = if n == 4 { ryvex_ir::RelocForm::Abs32 } else { ryvex_ir::RelocForm::Abs64 };
+                            relocs.push(Reloc { offset: off as u32, symbol: sym.to_string(), addend, form });
                         }
                     }
                 }
@@ -200,7 +197,8 @@ struct LV {
 enum Access {
     Load(T),
     Store(T),
-    Copy,
+    /// The size is a `size_t`, of the type given.
+    Copy(T),
 }
 
 impl Access {
@@ -209,7 +207,7 @@ impl Access {
         match self {
             Access::Load(t) => format!("volatile.load.{t}"),
             Access::Store(t) => format!("volatile.store.{t}"),
-            Access::Copy => "volatile.copy".to_string(),
+            Access::Copy(_) => "volatile.copy".to_string(),
         }
     }
 
@@ -219,7 +217,7 @@ impl Access {
         let (params, ret) = match self {
             Access::Load(t) => (vec![T::Ptr], Some(t)),
             Access::Store(t) => (vec![t, T::Ptr], None),
-            Access::Copy => (vec![T::Ptr, T::Ptr, T::I64], None),
+            Access::Copy(t) => (vec![T::Ptr, T::Ptr, t], None),
         };
         let mut f = Function::new(self.symbol(), params, ret);
         f.linkage = Linkage::Local;
@@ -239,7 +237,7 @@ impl Access {
                 insts.push(f.add_inst(Inst::Store(args[0], args[1], 0), None));
                 None
             }
-            Access::Copy => {
+            Access::Copy(_) => {
                 insts.push(f.add_inst(Inst::Call("memcpy".into(), args, false), Some(T::Ptr)));
                 None
             }
@@ -281,7 +279,8 @@ struct FnGen<'a> {
     ret_class: Class,
     va: Option<VaSave>,
     /// Where `va_list` is a pointer: the variable arguments the function
-    /// received, saved as 8-byte words.
+    /// received, saved as 8-byte words (4-byte ones on i686 and RISC-V 32):
+    /// where `va_start` points.
     va_words: Option<Value>,
     extra_data: Vec<Data>,
     /// The functions with variable arguments of other modules called by
@@ -501,6 +500,12 @@ impl<'a> FnGen<'a> {
     }
 
     /// Calls the function that does an access of a volatile object.
+    /// The type of the IR of a `size_t`, the size the memory functions of the
+    /// C library take.
+    fn size_t(&self) -> T {
+        if self.types.ilp32 { T::I32 } else { T::I64 }
+    }
+
     fn access(&mut self, a: Access, args: Vec<Value>, ty: Option<T>) -> Option<Value> {
         if !self.accesses.contains(&a) {
             self.accesses.push(a);
@@ -533,8 +538,9 @@ impl<'a> FnGen<'a> {
             return self.copy(dst.base, dst.off, src.base, src.off, size, align);
         }
         let (d, s) = (self.lv_addr(dst), self.lv_addr(src));
-        let n = self.iconst(T::I64, size as i64);
-        self.access(Access::Copy, vec![d, s, n], None);
+        let t = self.size_t();
+        let n = self.iconst(t, size as i64);
+        self.access(Access::Copy(t), vec![d, s, n], None);
     }
 
     /// The value a bit-field of `w` bits holds once `v` is written to it.
@@ -587,7 +593,7 @@ impl<'a> FnGen<'a> {
         if size > 128 {
             let d = self.ptr_add_const(dst, doff);
             let s = self.ptr_add_const(src, soff);
-            let n = self.iconst(T::I64, size as i64);
+            let n = self.iconst(self.size_t(), size as i64);
             self.push(Inst::Call("memcpy".into(), vec![d, s, n], false), Some(T::Ptr));
             return;
         }
@@ -611,7 +617,7 @@ impl<'a> FnGen<'a> {
         if size > 128 {
             let d = self.ptr_add_const(dst, off);
             let z = self.iconst(T::I32, 0);
-            let n = self.iconst(T::I64, size as i64);
+            let n = self.iconst(self.size_t(), size as i64);
             self.push(Inst::Call("memset".into(), vec![d, z, n], false), Some(T::Ptr));
             return;
         }
@@ -780,11 +786,11 @@ impl<'a> FnGen<'a> {
                 }
             }
             if let Some(w) = words {
-                let area = self.slot(8 * w.count as u64, 8);
+                let area = self.slot(w.size as u64, 8);
                 for (i, &v) in received[w.first..w.first + w.count].iter().enumerate() {
-                    self.store(v, area, 8 * i as i64);
+                    self.store(v, area, w.layout[i] as i64);
                 }
-                self.va_words = Some(area);
+                self.va_words = Some(self.ptr_add_const(area, w.start as i64));
             }
         }
         let body = self.new_block();
@@ -1491,12 +1497,14 @@ impl<'a> FnGen<'a> {
                 let x = self.cast_ir(CastOp::Bitcast, x, T::I64);
                 let y = self.cast_ir(CastOp::Bitcast, y, T::I64);
                 let d = self.bin(IrBin::Sub, x, y);
-                RV::Val(if *scale > 1 {
+                let d = if *scale > 1 {
                     let s = self.iconst(T::I64, *scale as i64);
                     self.bin(IrBin::SDiv, d, s)
                 } else {
                     d
-                })
+                };
+                // `ptrdiff_t` is an `int` on the 32-bit targets.
+                RV::Val(self.resize(d, vt(ty), true))
             }
             ExprKind::LogAnd(..) | ExprKind::LogOr(..) => {
                 let tmp = self.slot(4, 4);
@@ -2156,6 +2164,9 @@ impl<'a> FnGen<'a> {
             values.push(s);
         }
         let named = sig.params.len();
+        if self.conv.words32() {
+            return self.call_words32(target, fty, vals, ret_ty, (&sig, &words), values, sret_slot, loc);
+        }
         for (i, ((v, t, _), class)) in vals.iter().zip(&sig.params).enumerate() {
             for &pad in &sig.pads[i] {
                 let zero = self.zero_of(pad);
@@ -2210,6 +2221,83 @@ impl<'a> FnGen<'a> {
         };
         let call = self.push(inst, sig.ir_ret);
         self.call_result(call, &sig, ret_ty, sret_slot)
+    }
+
+    /// [`Self::call_variadic_words`] on i686 and RISC-V 32: every argument
+    /// as the convention passes it to a function of another module
+    /// ([`abi::signature`] with the variable arguments), the named ones as
+    /// the parameters of the function, the others as the 4-byte words of
+    /// the area they are in ([`abi::area_words`]), at the place of the word
+    /// of the function that receives each, zeros in the others.
+    #[allow(clippy::too_many_arguments)]
+    fn call_words32(
+        &mut self,
+        target: std::result::Result<Rc<str>, Value>,
+        fty: &Rc<FuncType>,
+        vals: &[(RV, Type, bool)],
+        ret_ty: &Type,
+        (sig, words): (&abi::Sig, &abi::Words),
+        mut values: Vec<Value>,
+        sret_slot: Option<Value>,
+        loc: Loc,
+    ) -> Result<RV> {
+        let named = fty.params.len();
+        let types: Vec<Type> = vals.iter().map(|v| v.1.clone()).collect();
+        let all = abi::signature(&types, &fty.ret, self.conv, self.types, Some(named), false);
+        for (i, ((v, t, _), class)) in vals.iter().zip(&all.params).enumerate() {
+            for &pad in &all.pads[i] {
+                let zero = self.zero_of(pad);
+                values.push(zero);
+            }
+            let float_as_int = i >= named && self.conv.variable_floats_as_integers();
+            self.push_arg(&mut values, v, t, class, float_as_int, loc)?;
+        }
+        let places = abi::area_words(self.conv, &all.ir_params);
+        let first = words.first;
+        let mut args = values[..first].to_vec();
+        let mut at: HashMap<u32, Value> = HashMap::new();
+        for (k, &x) in values.iter().enumerate().skip(first) {
+            let halves = self.halves(x);
+            if halves.len() != places[k].len() {
+                return err(loc, "internal error: a variable argument in a float register");
+            }
+            at.extend(places[k].iter().copied().zip(halves));
+        }
+        for &place in &words.layout {
+            let w = match at.remove(&place) {
+                Some(w) => w,
+                None => self.iconst(T::I32, 0),
+            };
+            args.push(w);
+        }
+        if !at.is_empty() {
+            return err(
+                loc,
+                format!("more than {} words of variable arguments for a function of the module", words.count),
+            );
+        }
+        let inst = match target {
+            Ok(s) => Inst::Call(s.to_string(), args, sig.sret),
+            Err(p) => Inst::CallInd(p, args, sig.sret),
+        };
+        let call = self.push(inst, sig.ir_ret);
+        self.call_result(call, sig, ret_ty, sret_slot)
+    }
+
+    /// The 4-byte words of a value, its low half first.
+    fn halves(&mut self, x: Value) -> Vec<Value> {
+        match self.ty(x) {
+            T::I64 | T::F64 => {
+                let i = self.cast_ir(CastOp::Bitcast, x, T::I64);
+                let lo = self.cast_ir(CastOp::Trunc, i, T::I32);
+                let k = self.iconst(T::I64, 32);
+                let up = self.bin(IrBin::LShr, i, k);
+                let hi = self.cast_ir(CastOp::Trunc, up, T::I32);
+                vec![lo, hi]
+            }
+            T::F32 => vec![self.cast_ir(CastOp::Bitcast, x, T::I32)],
+            _ => vec![self.resize(x, T::I32, false)],
+        }
     }
 
     /// The value of a call, from the values the IR gives.
@@ -2465,8 +2553,39 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// i686 and RISC-V 32: the next argument is at the pointer, which moves
+    /// on by whole 4-byte words. On RISC-V 32, one of 8 bytes aligned to 8
+    /// is at the next multiple of 8, and an aggregate of more than 8 bytes
+    /// is found through the address in its word.
+    fn va_arg_words32(&mut self, addr: Value, ty: &Type) -> RV {
+        let mut p = self.load(T::Ptr, addr, 0);
+        let (size, align) = (self.size(ty), self.types.align(ty));
+        let indirect = self.conv == Conv::Ilp32d && ty.is_record() && size > 8;
+        if self.conv == Conv::Ilp32d && !indirect && align == 8 {
+            let i = self.cast_ir(CastOp::Bitcast, p, T::I64);
+            let seven = self.iconst(T::I64, 7);
+            let up = self.bin(IrBin::Add, i, seven);
+            let mask = self.iconst(T::I64, -8);
+            let aligned = self.bin(IrBin::And, up, mask);
+            p = self.cast_ir(CastOp::Bitcast, aligned, T::Ptr);
+        }
+        let step = if indirect { 4 } else { size.max(4).next_multiple_of(4) };
+        let next = self.ptr_add_const(p, step as i64);
+        self.store(next, addr, 0);
+        if indirect {
+            RV::Mem(self.load(T::Ptr, p, 0))
+        } else if ty.is_record() {
+            RV::Mem(p)
+        } else {
+            RV::Val(self.load(vt(ty), p, 0))
+        }
+    }
+
     fn va_arg(&mut self, ap: &Expr, ty: &Type) -> Result<RV> {
         let addr = self.va_list_addr(ap)?;
+        if self.conv.words32() {
+            return Ok(self.va_arg_words32(addr, ty));
+        }
         if self.conv.va_list_is_pointer() {
             return Ok(self.va_arg_words(addr, ty));
         }

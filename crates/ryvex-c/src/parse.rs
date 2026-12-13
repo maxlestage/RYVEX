@@ -258,11 +258,14 @@ pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
 }
 
 /// Whether plain `char` is signed: on macOS and Windows, and on Linux for
-/// x86-64, LoongArch, MIPS and SPARC. AArch64, RISC-V, PowerPC and s390x
-/// have it unsigned there.
+/// x86-64, i686, LoongArch, MIPS and SPARC. AArch64, RISC-V, PowerPC and
+/// s390x have it unsigned there.
 pub fn char_is_signed(target: Target) -> bool {
     target.os != Os::Linux
-        || matches!(target.arch, Arch::X86_64 | Arch::Loongarch64 | Arch::Mips64el | Arch::Mips64 | Arch::Sparc64)
+        || matches!(
+            target.arch,
+            Arch::X86_64 | Arch::I686 | Arch::Loongarch64 | Arch::Mips64el | Arch::Mips64 | Arch::Sparc64
+        )
 }
 
 /// Parses and checks the tokens of a translation unit, for Linux on `arch`.
@@ -308,6 +311,8 @@ impl Parser {
             types: Types {
                 ms_layout: os == Os::Windows,
                 big_endian: arch.byte_order() == ryvex_ir::ByteOrder::Big,
+                ilp32: matches!(arch, Arch::I686 | Arch::Riscv32),
+                align_cap: if arch == Arch::I686 { 4 } else { 0 },
                 ..Types::default()
             },
             scopes: vec![Scope::default()],
@@ -439,19 +444,37 @@ impl Parser {
         self.os == Os::Windows
     }
 
+    /// Whether `long` has 32 bits: LLP64, and ILP32 (i686, RISC-V 32), where
+    /// pointers have 32 bits too.
+    fn long32(&self) -> bool {
+        self.llp64() || self.types.ilp32
+    }
+
     /// `long` on the target.
     fn long_kind(&self) -> IntKind {
-        if self.llp64() { IntKind::Long32 } else { IntKind::Long }
+        if self.long32() { IntKind::Long32 } else { IntKind::Long }
     }
 
     /// `size_t`: the type of `sizeof`.
     fn size_type(&self) -> Type {
-        if self.llp64() { Type::Int(IntKind::LongLong, false) } else { ULONG }
+        if self.types.ilp32 {
+            UINT
+        } else if self.llp64() {
+            Type::Int(IntKind::LongLong, false)
+        } else {
+            ULONG
+        }
     }
 
     /// `ptrdiff_t`: the type of the difference of two pointers.
     fn ptrdiff_type(&self) -> Type {
-        if self.llp64() { Type::Int(IntKind::LongLong, true) } else { LONG }
+        if self.types.ilp32 {
+            INT
+        } else if self.llp64() {
+            Type::Int(IntKind::LongLong, true)
+        } else {
+            LONG
+        }
     }
 
     /// Whether `va_list` is a pointer to the variable arguments, 8 bytes
@@ -1060,7 +1083,11 @@ impl Parser {
             self.attribute(&mut attrs)?;
         }
         if !self.types.layout(id, members, Packing { packed: attrs.packed, align: attrs.align.max(1), pack }) {
-            return err(open, "a packed bit-field that takes more bytes than its type has is not supported");
+            return err(
+                open,
+                "a bit-field the front-end cannot read in one unit of its type is not supported \
+                 (packed, taking more bytes than its type has, or a `long long` one at the end of a structure on i686)",
+            );
         }
         Ok(Type::Record(id))
     }
@@ -1111,18 +1138,20 @@ impl Parser {
             self.attribute(&mut attrs)?;
         }
         // The underlying type: unsigned int without negative values (as
-        // GCC does), else int; long when int is too small.
+        // GCC does), else int; long (long long where long has 32 bits) when
+        // int is too small.
         let min = values.iter().map(|v| v.1).min().unwrap_or(0);
         let max = values.iter().map(|v| v.1).max().unwrap_or(0);
+        let wide = if self.long32() { IntKind::LongLong } else { IntKind::Long };
         let ty = if self.os == Os::Windows {
             // Always int, as the Microsoft compiler has it.
             INT
         } else if min >= 0 {
-            if max <= u32::MAX as i64 { UINT } else { ULONG }
+            if max <= u32::MAX as i64 { UINT } else { Type::Int(wide, false) }
         } else if min >= i32::MIN as i64 && max <= i32::MAX as i64 {
             INT
         } else {
-            LONG
+            Type::Int(wide, true)
         };
         for (name, v, _) in values {
             // The constants themselves are ints when they fit.
