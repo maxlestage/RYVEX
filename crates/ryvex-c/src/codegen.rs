@@ -439,6 +439,9 @@ struct FnGen<'a> {
     scope: u32,
     /// Whether the code gets marks for a debugger ([`DebugMarks`]).
     marks: bool,
+    /// The place of the call of the source being lowered, once its
+    /// arguments are: that of the marks of the calls of the IR it makes.
+    call_at: Option<Loc>,
 }
 
 impl Emit for FnGen<'_> {
@@ -523,6 +526,7 @@ impl<'a> FnGen<'a> {
             lines: Lines { parents: vec![0], ..Lines::default() },
             scope: 0,
             marks: false,
+            call_at: None,
         }
     }
 
@@ -541,7 +545,7 @@ impl<'a> FnGen<'a> {
         if self.marks {
             let inner = self.scope;
             for (i, &s) in self.lines.local_scopes.clone().iter().enumerate() {
-                if s == inner && self.declared(i) {
+                if s == inner && self.declared(i) && i < ryvex_ir::DEBUG_CALL_MARK as usize {
                     self.push(Inst::Debug(i as u32, ryvex_ir::DebugValue::Out), None);
                 }
             }
@@ -563,7 +567,8 @@ impl<'a> FnGen<'a> {
         }
         self.lines.local_scopes[i] = self.scope;
         let l = &self.def.locals[i];
-        if !self.marks || l.name.is_empty() || l.name.starts_with('.') {
+        // The marks number the locals below those of the scope.
+        if !self.marks || l.name.is_empty() || l.name.starts_with('.') || i >= ryvex_ir::DEBUG_CALL_MARK as usize {
             return;
         }
         let at = self.locals[i];
@@ -579,11 +584,25 @@ impl<'a> FnGen<'a> {
         if loc.file == self.def.loc.file && loc.line > 0 {
             self.line = loc.line;
         }
+        self.call_at = None;
     }
 
     // --- Building blocks ---
 
     fn push(&mut self, inst: Inst, ty: Option<T>) -> Value {
+        if self.marks && matches!(inst, Inst::Call(..) | Inst::CallInd(..)) {
+            // The place of the call, for a debugger: that of the call of
+            // the source when it is in the file of the function, else the
+            // line of the statement.
+            let (line, column) = match self.call_at {
+                Some(at) if at.file == self.def.loc.file && at.line > 0 => (at.line, at.col),
+                _ => (self.line, 0),
+            };
+            if line > 0 {
+                let var = ryvex_ir::debug_var(0, ryvex_ir::DEBUG_CALL_MARK).expect("fits");
+                self.push(Inst::Debug(var, ryvex_ir::DebugValue::Line(line, column)), None);
+            }
+        }
         let v = self.func.add_inst(inst, ty);
         self.func.blocks[self.cur.index()].insts.push(v);
         if self.scope > 0 {
@@ -3289,6 +3308,9 @@ impl<'a> FnGen<'a> {
             Some(s) => Ok(s.clone()),
             None => Err(self.rval(callee)?),
         };
+        // Where the call is, for a debugger: at its callee, as other
+        // compilers give it.
+        self.call_at = Some(if callee.loc.line > 0 { callee.loc } else { loc });
         let name = direct.as_deref().unwrap_or("a function pointer").to_string();
         // Variadic functions of the module take every register and stack
         // slot of variable arguments, see [`abi::variadic_params`]. So do

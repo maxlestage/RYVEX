@@ -672,7 +672,57 @@ pub enum Inst {
     /// constant; [`DebugValue::Declared`] for the address of the variable):
     /// a debugger then says the variable was optimized out rather than show
     /// a wrong value.
+    ///
+    /// `var` numbers the variable in its scope, and the scope: the function
+    /// itself, or a call the inliner replaced by the body of the function it
+    /// called ([`Function::inlined`], [`debug_var`]). Two numbers of each
+    /// scope are not variables: [`DEBUG_SCOPE_MARK`], whose marks say where
+    /// the code of an inlined call starts ([`DebugValue::Declared`]) and
+    /// ends ([`DebugValue::Out`]), and [`DEBUG_CALL_MARK`], whose marks give
+    /// the place in the source of the next call of their block
+    /// ([`DebugValue::Line`]).
     Debug(u32, DebugValue),
+}
+
+/// The bits of the number of a mark for a debugger ([`Inst::Debug`]) that
+/// number the variable in its scope; those above number the scope (0: the
+/// function; `k`: the inlined call `k - 1` of [`Function::inlined`]).
+pub const DEBUG_SCOPE_SHIFT: u32 = 20;
+/// The scopes a function can have: itself and its inlined calls.
+pub const DEBUG_SCOPES: u32 = 1 << (32 - DEBUG_SCOPE_SHIFT);
+/// The number, in a scope, of the marks of the scope itself: an inlined
+/// call starts with [`DebugValue::Declared`] and ends with
+/// [`DebugValue::Out`].
+pub const DEBUG_SCOPE_MARK: u32 = (1 << DEBUG_SCOPE_SHIFT) - 1;
+/// The number, in a scope, of the marks of the place of a call
+/// ([`DebugValue::Line`]).
+pub const DEBUG_CALL_MARK: u32 = (1 << DEBUG_SCOPE_SHIFT) - 2;
+
+/// The number of the marks of variable (or mark) `n` of scope `scope`
+/// ([`DEBUG_SCOPE_SHIFT`]); none when either does not fit.
+pub fn debug_var(scope: u32, n: u32) -> Option<u32> {
+    (scope < DEBUG_SCOPES && n < 1 << DEBUG_SCOPE_SHIFT).then_some(scope << DEBUG_SCOPE_SHIFT | n)
+}
+
+/// The scope and the number in it of the variable of a mark ([`debug_var`]).
+pub fn debug_var_parts(var: u32) -> (u32, u32) {
+    (var >> DEBUG_SCOPE_SHIFT, var & ((1 << DEBUG_SCOPE_SHIFT) - 1))
+}
+
+/// A call the inliner replaced by the body of the function it called, for
+/// a debugger (`cc -g`): the marks of that body name its variables in a
+/// scope of their own ([`Inst::Debug`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InlinedCall {
+    /// The function called.
+    pub callee: String,
+    /// The scope the call was in: 0 for the function, `k` for the inlined
+    /// call `k - 1`.
+    pub parent: u32,
+    /// The line and the column of the call in the source of that scope (0:
+    /// not known).
+    pub line: u32,
+    pub column: u32,
 }
 
 /// What a variable holds from an [`Inst::Debug`] on. A variable comes into
@@ -695,6 +745,10 @@ pub enum DebugValue {
     Unknown,
     /// It is out of scope (the end of its block).
     Out,
+    /// For [`DEBUG_CALL_MARK`] only, and no variable: the next call of the
+    /// block, with no other call before it, is on this line and at this
+    /// column (0: not known) of the source of the scope.
+    Line(u32, u32),
 }
 
 impl DebugValue {
@@ -760,7 +814,14 @@ impl Inst {
             | Inst::LandingPad { .. }
             | Inst::TypeId(_)
             | Inst::Nop
-            | Inst::Debug(_, DebugValue::Const(..) | DebugValue::Declared | DebugValue::Unknown | DebugValue::Out) => {}
+            | Inst::Debug(
+                _,
+                DebugValue::Const(..)
+                | DebugValue::Declared
+                | DebugValue::Unknown
+                | DebugValue::Out
+                | DebugValue::Line(..),
+            ) => {}
             Inst::Debug(_, DebugValue::Addr(a) | DebugValue::Value(a)) => f(a),
             Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
                 f(a);
@@ -977,6 +1038,9 @@ pub struct Function {
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
     pub blocks: Vec<BlockData>,
+    /// The calls the inliner replaced by the body of their callee, for the
+    /// marks for a debugger ([`Inst::Debug`]); empty without them.
+    pub inlined: Vec<InlinedCall>,
 }
 
 impl Function {
@@ -1007,6 +1071,7 @@ impl Function {
             inline: Inline::Auto,
             insts: vec![],
             blocks: vec![],
+            inlined: vec![],
         }
     }
 
@@ -1162,13 +1227,14 @@ impl Function {
         }
     }
 
-    /// Whether the function holds marks for a debugger ([`Inst::Debug`]).
+    /// Whether the function holds marks for a debugger ([`Inst::Debug`]),
+    /// or the inlined calls they name.
     pub fn has_debug(&self) -> bool {
-        self.blocks.iter().flat_map(|b| &b.insts).any(|&v| self.inst(v).is_debug())
+        !self.inlined.is_empty() || self.blocks.iter().flat_map(|b| &b.insts).any(|&v| self.inst(v).is_debug())
     }
 
     /// The function without its marks for a debugger ([`Inst::Debug`]),
-    /// placed or not, the values after each numbered one less for each mark
+    /// placed or not, and without the inlined calls they name, the values after each numbered one less for each mark
     /// before it, and the value each of its values was (by index): what a
     /// backend compiles, the same function the passes give without the
     /// marks.
@@ -1182,6 +1248,7 @@ impl Function {
             }
         }
         let mut g = self.clone();
+        g.inlined.clear();
         if old.len() == self.insts.len() {
             return (g, old);
         }

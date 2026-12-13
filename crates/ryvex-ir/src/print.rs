@@ -133,6 +133,9 @@ impl fmt::Display for Function {
             Inline::Always => write!(f, " alwaysinline")?,
         }
         writeln!(f, " {{")?;
+        for c in &self.inlined {
+            writeln!(f, "  inlined {} in {} at {}:{}", sym(&c.callee), c.parent, c.line, c.column)?;
+        }
         for b in self.block_ids() {
             writeln!(f, "{b}:")?;
             for &v in &self.block(b).insts {
@@ -229,6 +232,7 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
             DebugValue::Declared => format!("debug {var}, declared"),
             DebugValue::Unknown => format!("debug {var}, unknown"),
             DebugValue::Out => format!("debug {var}, out"),
+            DebugValue::Line(line, column) => format!("debug {var}, line {line}:{column}"),
         },
     }
 }

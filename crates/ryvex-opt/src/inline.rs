@@ -24,6 +24,13 @@
 //! loop, nor in a recursive caller (whose frames would all grow); a large slot
 //! in a loop of the callee stays where it is.
 //!
+//! For a debugger (`cc -g`), the marks of the callee ([`Inst::Debug`]) are
+//! kept, in a scope of their own ([`Function::inlined`]): the call, the
+//! scope it was in and its place in the source (the mark of the call
+//! before it, [`ryvex_ir::DEBUG_CALL_MARK`]). The marks of the scope say
+//! where its code starts and ends, and the variables of the callee are out
+//! of scope where it returns. Without marks, nothing of this is added.
+//!
 //! Unwinding: the call of an `invoke` is not inlined (the calls of the body
 //! would have to unwind to its landing block). A callee with landing pads is
 //! inlined at other calls, into a caller without a personality or with the
@@ -32,7 +39,10 @@
 
 use crate::util::{insert_in_entry, rename_phi_pred, unique_succs};
 use ryvex_ir::analysis::{Cfg, DomTree, loops};
-use ryvex_ir::{Block, Function, Inline, Inst, Linkage, Module, Term, Type, Value};
+use ryvex_ir::{
+    Block, DEBUG_CALL_MARK, DEBUG_SCOPE_MARK, DEBUG_SCOPES, DebugValue, Function, Inline, InlinedCall, Inst, Linkage,
+    Module, Term, Type, Value, debug_var, debug_var_parts,
+};
 use std::collections::HashMap;
 
 /// A callee at most this big (instructions and terminators) is inlined
@@ -346,6 +356,49 @@ fn zero_stores(f: &mut Function, slot: Value, size: u32, align: u32, consts: &mu
     out
 }
 
+/// The scope the marks for a debugger of `callee` get when it is inlined
+/// at `caller.block(b).insts[at]`, its inlined call and those of the
+/// callee added to [`Function::inlined`] of the caller; the mark of the
+/// place of the call before it, if any, is taken out (it says the place of
+/// the scope now). None without marks, or when the scopes do not fit.
+fn debug_scope(caller: &mut Function, b: Block, at: usize, callee: &Function) -> Option<u32> {
+    if !caller.has_debug() && !callee.has_debug() {
+        return None;
+    }
+    let base = caller.inlined.len() as u32 + 1;
+    if base + callee.inlined.len() as u32 >= DEBUG_SCOPES {
+        return None;
+    }
+    // The mark of the call: the last before it in its block, no other
+    // call between.
+    let insts = &caller.block(b).insts;
+    let mut site = None;
+    for (i, &v) in insts[..at].iter().enumerate().rev() {
+        match caller.inst(v) {
+            Inst::Debug(var, DebugValue::Line(line, column)) if debug_var_parts(*var).1 == DEBUG_CALL_MARK => {
+                site = Some((i, debug_var_parts(*var).0, *line, *column));
+                break;
+            }
+            inst if inst.is_call() => break,
+            _ => {}
+        }
+    }
+    let (parent, line, column) = match site {
+        Some((i, parent, line, column)) => {
+            let v = caller.block_mut(b).insts.remove(i);
+            *caller.inst_mut(v) = Inst::Nop;
+            (parent, line, column)
+        }
+        None => (0, 0, 0),
+    };
+    caller.inlined.push(InlinedCall { callee: callee.name.clone(), parent, line, column });
+    for c in &callee.inlined {
+        let parent = base + c.parent;
+        caller.inlined.push(InlinedCall { parent, ..c.clone() });
+    }
+    Some(base)
+}
+
 /// Inlines the call at `caller.block(b).insts[at]`.
 fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in_loop: bool) {
     let call = caller.block(b).insts[at];
@@ -353,6 +406,10 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     if callee.uses_unwind() && callee.personality.is_some() {
         caller.personality = callee.personality.clone();
     }
+    // The scope of the marks of the callee, when there are marks (the mark
+    // of the call taken out of its block).
+    let scope = debug_scope(caller, b, at, callee);
+    let at = caller.block(b).insts.iter().position(|&v| v == call).expect("the call is in its block");
 
     // Split the block after the call.
     let cont = caller.add_block();
@@ -377,6 +434,23 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     for &cb in &ccfg.rpo {
         bmap[cb.index()] = Some(caller.add_block());
     }
+    // The variables the marks of the callee name, in the caller.
+    let renumber = |var: u32| {
+        let (s, n) = debug_var_parts(var);
+        let base = scope.expect("marks are kept with a scope");
+        debug_var(base + s, n).expect("the scopes fit")
+    };
+    let mut callee_vars: Vec<u32> = vec![];
+    if scope.is_some() {
+        for &v in callee.blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Debug(var, _) = *callee.inst(v)
+                && debug_var_parts(var).1 != DEBUG_CALL_MARK
+                && !callee_vars.contains(&renumber(var))
+            {
+                callee_vars.push(renumber(var));
+            }
+        }
+    }
     let mut vmap: Vec<Option<Value>> = vec![None; callee.insts.len()];
     for &cb in &ccfg.rpo {
         for &v in &callee.block(cb).insts {
@@ -398,9 +472,28 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
         let mut set_extra: Vec<(u32, Value)> = vec![];
         for &v in &callee.block(cb).insts {
             let mut inst = callee.inst(v).clone();
-            // The marks for a debugger name variables of the callee: none
-            // of the caller's.
-            if matches!(inst, Inst::Param(_) | Inst::Debug(..)) {
+            if matches!(inst, Inst::Param(_)) {
+                continue;
+            }
+            // The marks for a debugger: in the scope of the call, of what
+            // its values became (a value the callee no longer has is not
+            // known, but a constant).
+            if let Inst::Debug(var, what) = inst {
+                if scope.is_none() {
+                    continue;
+                }
+                let what = match what.operand() {
+                    Some(x) => match (vmap.get(x.index()).copied().flatten(), what) {
+                        (Some(y), DebugValue::Addr(_)) => DebugValue::Addr(y),
+                        (Some(y), _) => DebugValue::Value(y),
+                        (None, DebugValue::Addr(_)) => DebugValue::Declared,
+                        (None, _) => callee.debug_constant(x).unwrap_or(DebugValue::Unknown),
+                    },
+                    None => what,
+                };
+                let nv = map_value(v);
+                *caller.inst_mut(nv) = Inst::Debug(renumber(var), what);
+                insts.push(nv);
                 continue;
             }
             if let Inst::RetExtra(n, x) = inst {
@@ -436,10 +529,28 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
             }
             *caller.inst_mut(nv) = inst;
         }
+        if cb == callee.entry()
+            && let Some(s) = scope
+        {
+            // Where the code of the call starts (after the phis).
+            let var = debug_var(s, DEBUG_SCOPE_MARK).expect("the scopes fit");
+            let mark = caller.add_inst(Inst::Debug(var, DebugValue::Declared), None);
+            let at = insts.iter().position(|&v| !matches!(caller.inst(v), Inst::Phi(_))).unwrap_or(insts.len());
+            insts.insert(at, mark);
+        }
         let mut term = callee.block(cb).term.clone();
         term.map_arg(|a| *a = map_value(*a));
         term.map_successors(|s| *s = bmap[s.index()].expect("a reachable block goes to reachable blocks"));
         if let Term::Ret(x) = term {
+            // The variables of the callee leave their scope, then the
+            // call ends.
+            if let Some(s) = scope {
+                for &var in &callee_vars {
+                    insts.push(caller.add_inst(Inst::Debug(var, DebugValue::Out), None));
+                }
+                let var = debug_var(s, DEBUG_SCOPE_MARK).expect("the scopes fit");
+                insts.push(caller.add_inst(Inst::Debug(var, DebugValue::Out), None));
+            }
             rets.push((nb, x));
             let mut set = vec![None; callee.extra_rets.len()];
             for (n, x) in set_extra {

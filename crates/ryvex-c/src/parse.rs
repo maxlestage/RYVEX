@@ -136,6 +136,8 @@ struct Quals {
     restrict: bool,
     /// Those of what the object points to, as [`Qualifiers`] of an object.
     below: Qualifiers,
+    /// The name of a type the declaration was written with.
+    name: Option<TypeName>,
 }
 
 impl Quals {
@@ -145,6 +147,7 @@ impl Quals {
             constant: self.constant as u32,
             volatile: self.volatile as u32,
             restrict: self.restrict as u32,
+            name: self.name,
         };
         top.or(self.below.above())
     }
@@ -155,14 +158,16 @@ impl Quals {
             volatile: self.volatile || o.volatile,
             restrict: self.restrict || o.restrict,
             below: self.below.or(o.below),
+            name: self.name.or(o.name),
         }
     }
 }
 
 #[derive(Clone, Debug)]
 enum Sym {
-    /// A type name, with the qualifiers the typedef gave it.
-    Typedef(Type, Quals),
+    /// A type name, with the qualifiers the typedef gave it, and its index
+    /// in [`Types::typedefs`] (none for those of the compiler).
+    Typedef(Type, Quals, Option<u32>),
     Local(u32, Type),
     /// A variable or function with static storage, by symbol.
     Global(Rc<str>, Type),
@@ -387,7 +392,7 @@ impl Parser {
         // The names GCC and clang give the 128-bit integers.
         if !p.types.ilp32 {
             for (name, signed) in [("__int128_t", true), ("__uint128_t", false)] {
-                p.declare(name.into(), Sym::Typedef(Type::Int(IntKind::Int128, signed), Quals::default()));
+                p.declare(name.into(), Sym::Typedef(Type::Int(IntKind::Int128, signed), Quals::default(), None));
             }
         }
         p
@@ -481,6 +486,19 @@ impl Parser {
 
     fn declare(&mut self, name: Rc<str>, sym: Sym) {
         self.scopes.last_mut().expect("a scope").syms.insert(name, sym);
+    }
+
+    /// Declares the name of a type, kept for a debugger.
+    fn declare_typedef(&mut self, name: Rc<str>, (ty, quals): (Type, Quals), loc: Loc) {
+        let id = self.types.typedefs.len() as u32;
+        self.types.typedefs.push(Typedef {
+            name: name.clone(),
+            ty: ty.clone(),
+            quals: quals.chain(),
+            file: loc.file,
+            line: loc.line,
+        });
+        self.declare(name, Sym::Typedef(ty, quals, Some(id)));
     }
 
     fn is_typedef_name(&self, t: &Token) -> bool {
@@ -620,7 +638,7 @@ impl Parser {
                 return err(self.loc(), "expected the name of a declaration");
             };
             if storage == Storage::Typedef {
-                self.declare(name, Sym::Typedef(d.ty, d.quals));
+                self.declare_typedef(name, (d.ty, d.quals), loc);
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;
@@ -849,6 +867,10 @@ impl Parser {
         let mut int128 = 0;
         let (mut signed, mut unsigned) = (0, 0);
         let mut other: Option<Type> = None;
+        // The name of a type among the specifiers, and the qualifiers
+        // written (for a debugger).
+        let mut name: Option<u32> = None;
+        let mut spelled = 0u8;
         loop {
             if self.at_end() {
                 break;
@@ -870,9 +892,18 @@ impl Parser {
                 "static" => set_storage(Storage::Static, &mut storage)?,
                 "auto" | "register" | "_Thread_local" => {}
                 "inline" => attrs.inline = true,
-                "const" => attrs.quals.constant = true,
-                "volatile" => attrs.quals.volatile = true,
-                "restrict" => attrs.quals.restrict = true,
+                "const" => {
+                    attrs.quals.constant = true;
+                    spelled |= 1;
+                }
+                "volatile" => {
+                    attrs.quals.volatile = true;
+                    spelled |= 2;
+                }
+                "restrict" => {
+                    attrs.quals.restrict = true;
+                    spelled |= 4;
+                }
                 "_Noreturn" => {}
                 "_Atomic" => {
                     if self.is_at(1, "(") {
@@ -935,10 +966,11 @@ impl Parser {
                         void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
                     if counted == 0
                         && other.is_none()
-                        && let Some(Sym::Typedef(ty, quals)) = self.lookup(&t.text)
+                        && let Some(Sym::Typedef(ty, quals, id)) = self.lookup(&t.text)
                     {
                         other = Some(ty.clone());
                         attrs.quals = attrs.quals.or(*quals);
+                        name = *id;
                         self.pos += 1;
                         continue;
                     }
@@ -948,6 +980,9 @@ impl Parser {
             self.pos += 1;
         }
         let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
+        if let Some(id) = name {
+            attrs.quals.name = Some(TypeName { id, quals: spelled });
+        }
         let ty = match other {
             Some(t) => {
                 if counted > 0 {
@@ -1858,7 +1893,7 @@ impl Parser {
                 return err(loc, format!("'{name}' has a variable length and static storage"));
             }
             if storage == Storage::Typedef {
-                self.declare(name, Sym::Typedef(d.ty, d.quals));
+                self.declare_typedef(name, (d.ty, d.quals), loc);
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;

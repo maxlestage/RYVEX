@@ -18,8 +18,18 @@
 //! scopes ([`Scope`]), over the code of each (one range, or a list of
 //! `.debug_rnglists`), so that a name hides the same name of a scope
 //! around it, as in the source.
+//!
+//! A function inlined in another has an abstract entry
+//! (`DW_TAG_subprogram` with `DW_AT_inline`) of its name, its type and its
+//! variables ([`Abstract`]); each call inlined is an entry
+//! (`DW_TAG_inlined_subroutine`) in the function it was inlined in, or in
+//! the call it was inlined in, over its code, with the place of the call,
+//! and the variables of the callee in it with their places there, each
+//! naming its abstract entry (`DW_AT_abstract_origin`). Its code is on the
+//! lines of the file of the callee ([`Function::files`]).
 
 use crate::dwarf::{Format, sleb, uleb};
+use std::collections::HashMap;
 
 /// A type, by its index in [`Unit::types`].
 pub type TypeId = usize;
@@ -35,12 +45,15 @@ pub enum Type {
     Record { name: Option<String>, union: bool, size: u64, members: Vec<Member>, declaration: bool },
     /// An array, of a number of elements or of none known.
     Array { of: TypeId, count: Option<u64> },
-    /// A function, what a pointer to a function points to (its parameters
-    /// are not written).
-    Function { ret: Option<TypeId> },
+    /// A function, what a pointer to a function points to: what it returns,
+    /// the types of its parameters, whether it takes more (`...`).
+    Function { ret: Option<TypeId>, params: Vec<TypeId>, variadic: bool },
     /// A type with a qualifier (`const`, `volatile`, `restrict`); of
     /// nothing known for `void`.
     Qualified { qualifier: Qualifier, of: Option<TypeId> },
+    /// The name of a type (`typedef`), declared in a file (by its index in
+    /// [`Unit::files`]) on a line; of nothing known for `void`.
+    Typedef { name: String, of: Option<TypeId>, file: u32, line: u32 },
 }
 
 /// A qualifier of a type.
@@ -96,6 +109,12 @@ pub struct Variable {
     pub location: Location,
     /// Seen from other files (the variables with static storage).
     pub external: bool,
+    /// For a variable of an inlined call ([`Inlined`]): the abstract entry
+    /// of its function ([`Unit::abstracts`]) and its index in the variables
+    /// of that entry (its parameters, then its other variables), which give
+    /// its name, its type and its line; those of the variable itself are
+    /// not written.
+    pub origin: Option<(usize, usize)>,
 }
 
 /// A function of the unit.
@@ -122,6 +141,56 @@ pub struct Function {
     pub locals: Vec<Variable>,
     /// The scopes of its blocks that declare variables, outermost first.
     pub scopes: Vec<Scope>,
+    /// The calls inlined in it.
+    pub inlined: Vec<Inlined>,
+    /// (offset in its code, index of a file in [`Unit::files`]): from there
+    /// on, the rows are of lines of that file (the code of a function
+    /// inlined from another file), until the next; before the first, of
+    /// `file`. Empty for most functions.
+    pub files: Vec<(u64, u32)>,
+}
+
+/// A function inlined somewhere in the unit, as its inlined calls name it:
+/// its name, its type and its variables, without code.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Abstract {
+    pub name: String,
+    pub external: bool,
+    pub file: u32,
+    pub line: u32,
+    pub ret: Option<TypeId>,
+    /// Their locations are not written.
+    pub params: Vec<Variable>,
+    /// Its other variables, each with the scope it is declared in (0: its
+    /// body, else a number of [`Abstract::scopes`]).
+    pub locals: Vec<(u32, Variable)>,
+    /// The scopes of its blocks (lexical blocks without code), each a
+    /// number and the scope it is in (0: the body), an outer one before
+    /// those inside it. The scopes of its inlined calls name them
+    /// ([`Scope::origin`]).
+    pub scopes: Vec<(u32, u32)>,
+}
+
+/// A call inlined in a function (or in a call inlined in it): the code of
+/// the body of the callee there, its variables there, the calls inlined in
+/// it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inlined {
+    /// The abstract entry of the callee ([`Unit::abstracts`]).
+    pub origin: usize,
+    /// (first offset, the offset after the last) in the code of the
+    /// function, in order; one at least.
+    pub ranges: Vec<(u64, u64)>,
+    /// The place of the call: the index of its file in [`Unit::files`], its
+    /// line and its column (0: not known).
+    pub call_file: u32,
+    pub call_line: u32,
+    pub call_column: u32,
+    /// Its variables, each with its [`Variable::origin`].
+    pub params: Vec<Variable>,
+    pub locals: Vec<Variable>,
+    pub scopes: Vec<Scope>,
+    pub inlined: Vec<Inlined>,
 }
 
 /// A scope of a function (a lexical block): the code it covers, its
@@ -133,6 +202,11 @@ pub struct Scope {
     pub ranges: Vec<(u64, u64)>,
     pub locals: Vec<Variable>,
     pub scopes: Vec<Scope>,
+    /// In an inlined call: the abstract entry of its function and the
+    /// number of the scope there ([`Abstract::scopes`]).
+    pub origin: Option<(usize, u32)>,
+    /// The calls inlined in it, whose code is in its own.
+    pub inlined: Vec<Inlined>,
 }
 
 /// A unit of C.
@@ -147,6 +221,8 @@ pub struct Unit {
     pub types: Vec<Type>,
     pub functions: Vec<Function>,
     pub globals: Vec<Variable>,
+    /// The functions inlined in those of the unit.
+    pub abstracts: Vec<Abstract>,
     /// The symbol at the start of the code of the unit, and its size: the
     /// range of the unit.
     pub code: Option<(String, u64)>,
@@ -195,6 +271,9 @@ const DW_TAG_SUBPROGRAM: u64 = 0x2e;
 const DW_TAG_VARIABLE: u64 = 0x34;
 const DW_TAG_VOLATILE_TYPE: u64 = 0x35;
 const DW_TAG_RESTRICT_TYPE: u64 = 0x37;
+const DW_TAG_TYPEDEF: u64 = 0x16;
+const DW_TAG_INLINED_SUBROUTINE: u64 = 0x1d;
+const DW_TAG_UNSPECIFIED_PARAMETERS: u64 = 0x18;
 // Attributes.
 const DW_AT_LOCATION: u64 = 0x02;
 const DW_AT_NAME: u64 = 0x03;
@@ -218,10 +297,16 @@ const DW_AT_TYPE: u64 = 0x49;
 const DW_AT_RANGES: u64 = 0x55;
 const DW_AT_DATA_BIT_OFFSET: u64 = 0x6b;
 const DW_AT_BIT_SIZE: u64 = 0x0d;
+const DW_AT_INLINE: u64 = 0x20;
+const DW_AT_ABSTRACT_ORIGIN: u64 = 0x31;
+const DW_AT_CALL_COLUMN: u64 = 0x57;
+const DW_AT_CALL_FILE: u64 = 0x58;
+const DW_AT_CALL_LINE: u64 = 0x59;
 // Forms.
 const DW_FORM_ADDR: u64 = 0x01;
 const DW_FORM_DATA2: u64 = 0x05;
 const DW_FORM_DATA8: u64 = 0x07;
+const DW_FORM_DATA1: u64 = 0x0b;
 const DW_FORM_FLAG: u64 = 0x0c;
 const DW_FORM_STRP: u64 = 0x0e;
 const DW_FORM_UDATA: u64 = 0x0f;
@@ -231,6 +316,7 @@ const DW_FORM_EXPRLOC: u64 = 0x18;
 const DW_FORM_FLAG_PRESENT: u64 = 0x19;
 const DW_FORM_LINE_STRP: u64 = 0x1f;
 const DW_UT_COMPILE: u8 = 0x01;
+const DW_INL_INLINED: u8 = 0x01;
 const DW_LANG_C11: u16 = 0x001d;
 const DW_OP_ADDR: u8 = 0x03;
 const DW_OP_CALL_FRAME_CFA: u8 = 0x9c;
@@ -288,6 +374,25 @@ const AB_CONST_VOID: u64 = 31;
 const AB_VOLATILE: u64 = 32;
 const AB_VOLATILE_VOID: u64 = 33;
 const AB_RESTRICT: u64 = 34;
+const AB_TYPEDEF: u64 = 35;
+const AB_TYPEDEF_VOID: u64 = 36;
+const AB_ABSTRACT: u64 = 37;
+const AB_ABSTRACT_VOID: u64 = 38;
+const AB_INLINED: u64 = 39;
+const AB_INLINED_RANGES: u64 = 40;
+const AB_PARAM_ORIGIN: u64 = 41;
+const AB_PARAM_ORIGIN_NOWHERE: u64 = 42;
+const AB_PARAM_ORIGIN_LIST: u64 = 43;
+const AB_LOCAL_ORIGIN: u64 = 44;
+const AB_LOCAL_ORIGIN_NOWHERE: u64 = 45;
+const AB_LOCAL_ORIGIN_LIST: u64 = 46;
+const AB_FUNCTION_TYPE_PARAMS: u64 = 47;
+const AB_FUNCTION_TYPE_VOID_PARAMS: u64 = 48;
+const AB_TYPE_PARAM: u64 = 49;
+const AB_MORE_PARAMS: u64 = 50;
+const AB_ABSTRACT_BLOCK: u64 = 51;
+const AB_BLOCK_ORIGIN: u64 = 52;
+const AB_BLOCK_RANGES_ORIGIN: u64 = 53;
 
 /// An abbreviation: its code, its tag, whether it has children, and its
 /// attributes with their forms.
@@ -322,6 +427,40 @@ fn abbreviations() -> Vec<Abbreviation> {
             a.push((DW_AT_TYPE, DW_FORM_REF4));
         }
         a.extend([(DW_AT_LOW_PC, DW_FORM_ADDR), (DW_AT_HIGH_PC, DW_FORM_DATA8), (DW_AT_FRAME_BASE, DW_FORM_EXPRLOC)]);
+        a
+    };
+    // A function inlined: what its calls name.
+    let abstract_function = |ret: bool| {
+        let mut a = vec![
+            (DW_AT_NAME, DW_FORM_STRP),
+            (DW_AT_EXTERNAL, DW_FORM_FLAG),
+            (DW_AT_DECL_FILE, DW_FORM_UDATA),
+            (DW_AT_DECL_LINE, DW_FORM_UDATA),
+            (DW_AT_PROTOTYPED, DW_FORM_FLAG_PRESENT),
+        ];
+        if ret {
+            a.push((DW_AT_TYPE, DW_FORM_REF4));
+        }
+        a.push((DW_AT_INLINE, DW_FORM_DATA1));
+        a
+    };
+    // A call inlined: its function, its code, its place.
+    let inlined = |code: &[(u64, u64)]| {
+        let mut a = vec![(DW_AT_ABSTRACT_ORIGIN, DW_FORM_REF4)];
+        a.extend_from_slice(code);
+        a.extend([
+            (DW_AT_CALL_FILE, DW_FORM_UDATA),
+            (DW_AT_CALL_LINE, DW_FORM_UDATA),
+            (DW_AT_CALL_COLUMN, DW_FORM_UDATA),
+        ]);
+        a
+    };
+    // A variable of a call inlined: its abstract entry, and its place.
+    let origin = |location: Option<u64>| {
+        let mut a = vec![(DW_AT_ABSTRACT_ORIGIN, DW_FORM_REF4)];
+        if let Some(form) = location {
+            a.push((DW_AT_LOCATION, form));
+        }
         a
     };
     let record = |named: bool| {
@@ -407,6 +546,28 @@ fn abbreviations() -> Vec<Abbreviation> {
         ),
         (AB_FUNCTION_TYPE_VOID, DW_TAG_SUBROUTINE_TYPE, false, vec![(DW_AT_PROTOTYPED, DW_FORM_FLAG_PRESENT)]),
         (
+            AB_FUNCTION_TYPE_PARAMS,
+            DW_TAG_SUBROUTINE_TYPE,
+            true,
+            vec![(DW_AT_PROTOTYPED, DW_FORM_FLAG_PRESENT), (DW_AT_TYPE, DW_FORM_REF4)],
+        ),
+        (AB_FUNCTION_TYPE_VOID_PARAMS, DW_TAG_SUBROUTINE_TYPE, true, vec![(DW_AT_PROTOTYPED, DW_FORM_FLAG_PRESENT)]),
+        (AB_TYPE_PARAM, DW_TAG_FORMAL_PARAMETER, false, vec![(DW_AT_TYPE, DW_FORM_REF4)]),
+        (AB_MORE_PARAMS, DW_TAG_UNSPECIFIED_PARAMETERS, false, vec![]),
+        (AB_ABSTRACT_BLOCK, DW_TAG_LEXICAL_BLOCK, true, vec![]),
+        (
+            AB_BLOCK_ORIGIN,
+            DW_TAG_LEXICAL_BLOCK,
+            true,
+            vec![(DW_AT_ABSTRACT_ORIGIN, DW_FORM_REF4), (DW_AT_LOW_PC, DW_FORM_ADDR), (DW_AT_HIGH_PC, DW_FORM_DATA8)],
+        ),
+        (
+            AB_BLOCK_RANGES_ORIGIN,
+            DW_TAG_LEXICAL_BLOCK,
+            true,
+            vec![(DW_AT_ABSTRACT_ORIGIN, DW_FORM_REF4), (DW_AT_RANGES, DW_FORM_SEC_OFFSET)],
+        ),
+        (
             AB_RECORD_DECLARATION,
             DW_TAG_STRUCTURE_TYPE,
             false,
@@ -429,6 +590,38 @@ fn abbreviations() -> Vec<Abbreviation> {
         (AB_VOLATILE, DW_TAG_VOLATILE_TYPE, false, vec![(DW_AT_TYPE, DW_FORM_REF4)]),
         (AB_VOLATILE_VOID, DW_TAG_VOLATILE_TYPE, false, vec![]),
         (AB_RESTRICT, DW_TAG_RESTRICT_TYPE, false, vec![(DW_AT_TYPE, DW_FORM_REF4)]),
+        (
+            AB_TYPEDEF,
+            DW_TAG_TYPEDEF,
+            false,
+            vec![
+                (DW_AT_NAME, DW_FORM_STRP),
+                (DW_AT_TYPE, DW_FORM_REF4),
+                (DW_AT_DECL_FILE, DW_FORM_UDATA),
+                (DW_AT_DECL_LINE, DW_FORM_UDATA),
+            ],
+        ),
+        (
+            AB_TYPEDEF_VOID,
+            DW_TAG_TYPEDEF,
+            false,
+            vec![(DW_AT_NAME, DW_FORM_STRP), (DW_AT_DECL_FILE, DW_FORM_UDATA), (DW_AT_DECL_LINE, DW_FORM_UDATA)],
+        ),
+        (AB_ABSTRACT, DW_TAG_SUBPROGRAM, true, abstract_function(true)),
+        (AB_ABSTRACT_VOID, DW_TAG_SUBPROGRAM, true, abstract_function(false)),
+        (
+            AB_INLINED,
+            DW_TAG_INLINED_SUBROUTINE,
+            true,
+            inlined(&[(DW_AT_LOW_PC, DW_FORM_ADDR), (DW_AT_HIGH_PC, DW_FORM_DATA8)]),
+        ),
+        (AB_INLINED_RANGES, DW_TAG_INLINED_SUBROUTINE, true, inlined(&[(DW_AT_RANGES, DW_FORM_SEC_OFFSET)])),
+        (AB_PARAM_ORIGIN, DW_TAG_FORMAL_PARAMETER, false, origin(Some(DW_FORM_EXPRLOC))),
+        (AB_PARAM_ORIGIN_NOWHERE, DW_TAG_FORMAL_PARAMETER, false, origin(None)),
+        (AB_PARAM_ORIGIN_LIST, DW_TAG_FORMAL_PARAMETER, false, origin(Some(DW_FORM_SEC_OFFSET))),
+        (AB_LOCAL_ORIGIN, DW_TAG_VARIABLE, false, origin(Some(DW_FORM_EXPRLOC))),
+        (AB_LOCAL_ORIGIN_NOWHERE, DW_TAG_VARIABLE, false, origin(None)),
+        (AB_LOCAL_ORIGIN_LIST, DW_TAG_VARIABLE, false, origin(Some(DW_FORM_SEC_OFFSET))),
     ]
 }
 
@@ -535,6 +728,181 @@ impl Strings {
         self.bytes.push(0);
         self.at.insert(s.to_string(), i);
         i
+    }
+}
+
+/// The entries of the unit being written (`.debug_info`), with the lists
+/// they name.
+struct Entries {
+    info: Out,
+    /// The references to types to patch: (offset, type).
+    refs: Vec<(usize, TypeId)>,
+    strs: Strings,
+    loclists: Out,
+    rnglists: Out,
+    /// The lists of places and of ranges written.
+    lists: usize,
+    ranges_lists: usize,
+    /// The offset of the entry of each abstract function, of each of its
+    /// variables, and of each of its scopes (by number).
+    abstracts: Vec<(u32, Vec<u32>, HashMap<u32, u32>)>,
+}
+
+impl Entries {
+    /// A reference to a type, patched when every type is written.
+    fn reference(&mut self, ty: TypeId) {
+        self.refs.push((self.info.bytes.len(), ty));
+        self.info.u32(0);
+    }
+
+    /// A reference to an entry already written.
+    fn entry(&mut self, at: u32) {
+        self.info.u32(at);
+    }
+
+    /// What a variable is, where it is (`symbol`: of its function): with
+    /// the abbreviation `code`.
+    fn variable(&mut self, v: &Variable, code: u64, symbol: &str) {
+        let format = self.info.format;
+        self.info.uleb(code);
+        match v.origin {
+            Some((a, k)) => {
+                let at = self.abstracts[a].1[k];
+                self.entry(at);
+            }
+            None => {
+                self.info.offset_in(".debug_str", self.strs.add(&v.name));
+                self.info.uleb(v.file as u64 + 1);
+                self.info.uleb(v.line as u64);
+                self.reference(v.ty);
+                if code == AB_GLOBAL {
+                    self.info.u8(v.external as u8);
+                }
+            }
+        }
+        if matches!(code, AB_PARAM_NOWHERE | AB_LOCAL_NOWHERE | AB_PARAM_ORIGIN_NOWHERE | AB_LOCAL_ORIGIN_NOWHERE) {
+            return;
+        }
+        match &v.location {
+            Location::Expr(e) => {
+                self.info.uleb(e.len() as u64);
+                self.info.bytes.extend_from_slice(e);
+            }
+            Location::Symbol(s) => {
+                self.info.uleb(1 + format.address_size as u64);
+                self.info.u8(DW_OP_ADDR);
+                self.info.addr(s, 0);
+            }
+            Location::List(ranges) => {
+                self.info.offset_in(".debug_loclists", self.loclists.bytes.len() as u32);
+                for (from, to, expr) in ranges {
+                    self.loclists.u8(DW_LLE_START_LENGTH);
+                    self.loclists.addr(symbol, *from as i64);
+                    self.loclists.uleb(to - from);
+                    self.loclists.uleb(expr.len() as u64);
+                    self.loclists.bytes.extend_from_slice(expr);
+                }
+                self.loclists.u8(DW_LLE_END_OF_LIST);
+                self.lists += 1;
+            }
+            Location::None => {}
+        }
+    }
+
+    /// Parameters (`params`) or other variables of a function, of a scope
+    /// or of an inlined call, each with the abbreviation of its place.
+    fn variables(&mut self, vars: &[Variable], params: bool, symbol: &str) {
+        for v in vars {
+            let nowhere = match &v.location {
+                Location::None => true,
+                Location::List(ranges) => ranges.is_empty(),
+                _ => false,
+            };
+            let list = matches!(v.location, Location::List(_));
+            let code = match (params, v.origin.is_some(), nowhere, list) {
+                (true, false, true, _) => AB_PARAM_NOWHERE,
+                (true, false, false, true) => AB_PARAM_LIST,
+                (true, false, false, false) => AB_PARAM,
+                (false, false, true, _) => AB_LOCAL_NOWHERE,
+                (false, false, false, true) => AB_LOCAL_LIST,
+                (false, false, false, false) => AB_LOCAL,
+                (true, true, true, _) => AB_PARAM_ORIGIN_NOWHERE,
+                (true, true, false, true) => AB_PARAM_ORIGIN_LIST,
+                (true, true, false, false) => AB_PARAM_ORIGIN,
+                (false, true, true, _) => AB_LOCAL_ORIGIN_NOWHERE,
+                (false, true, false, true) => AB_LOCAL_ORIGIN_LIST,
+                (false, true, false, false) => AB_LOCAL_ORIGIN,
+            };
+            self.variable(v, code, symbol);
+        }
+    }
+
+    /// The code of an entry: its start and its size for one range, else
+    /// its list of `.debug_rnglists` (the abbreviation says which).
+    fn ranges(&mut self, ranges: &[(u64, u64)], symbol: &str) {
+        match ranges {
+            [(from, to)] => {
+                self.info.addr(symbol, *from as i64);
+                self.info.u64(to - from);
+            }
+            _ => {
+                self.info.offset_in(".debug_rnglists", self.rnglists.bytes.len() as u32);
+                for &(from, to) in ranges {
+                    self.rnglists.u8(DW_RLE_START_LENGTH);
+                    self.rnglists.addr(symbol, from as i64);
+                    self.rnglists.uleb(to - from);
+                }
+                self.rnglists.u8(DW_RLE_END_OF_LIST);
+                self.ranges_lists += 1;
+            }
+        }
+    }
+
+    /// The scopes, depth first: each opened, its variables, the scopes
+    /// inside it, then closed. A scope without code is not written.
+    fn scopes(&mut self, scopes: &[Scope], symbol: &str) {
+        for scope in scopes {
+            if scope.ranges.is_empty() {
+                continue;
+            }
+            let one = scope.ranges.len() == 1;
+            match scope.origin.and_then(|(a, n)| self.abstracts[a].2.get(&n).copied()) {
+                Some(at) => {
+                    self.info.uleb(if one { AB_BLOCK_ORIGIN } else { AB_BLOCK_RANGES_ORIGIN });
+                    self.entry(at);
+                }
+                None => self.info.uleb(if one { AB_BLOCK } else { AB_BLOCK_RANGES }),
+            }
+            self.ranges(&scope.ranges, symbol);
+            self.variables(&scope.locals, false, symbol);
+            self.scopes(&scope.scopes, symbol);
+            for i in &scope.inlined {
+                self.inlined(i, symbol);
+            }
+            self.info.u8(0);
+        }
+    }
+
+    /// A call inlined, its variables, its scopes and the calls inlined in
+    /// it. One without code is not written.
+    fn inlined(&mut self, i: &Inlined, symbol: &str) {
+        if i.ranges.is_empty() {
+            return;
+        }
+        self.info.uleb(if i.ranges.len() == 1 { AB_INLINED } else { AB_INLINED_RANGES });
+        let at = self.abstracts[i.origin].0;
+        self.entry(at);
+        self.ranges(&i.ranges, symbol);
+        self.info.uleb(i.call_file as u64 + 1);
+        self.info.uleb(i.call_line as u64);
+        self.info.uleb(i.call_column as u64);
+        self.variables(&i.params, true, symbol);
+        self.variables(&i.locals, false, symbol);
+        self.scopes(&i.scopes, symbol);
+        for inner in &i.inlined {
+            self.inlined(inner, symbol);
+        }
+        self.info.u8(0);
     }
 }
 
@@ -663,10 +1031,26 @@ impl Unit {
                     }
                     info.u8(0);
                 }
-                Type::Function { ret } => {
-                    info.uleb(if ret.is_some() { AB_FUNCTION_TYPE } else { AB_FUNCTION_TYPE_VOID });
+                Type::Function { ret, params, variadic } => {
+                    let children = !params.is_empty() || *variadic;
+                    info.uleb(match (ret.is_some(), children) {
+                        (true, false) => AB_FUNCTION_TYPE,
+                        (false, false) => AB_FUNCTION_TYPE_VOID,
+                        (true, true) => AB_FUNCTION_TYPE_PARAMS,
+                        (false, true) => AB_FUNCTION_TYPE_VOID_PARAMS,
+                    });
                     if let Some(ret) = ret {
                         reference(&mut info, &mut refs, *ret);
+                    }
+                    if children {
+                        for &p in params {
+                            info.uleb(AB_TYPE_PARAM);
+                            reference(&mut info, &mut refs, p);
+                        }
+                        if *variadic {
+                            info.uleb(AB_MORE_PARAMS);
+                        }
+                        info.u8(0);
                     }
                 }
                 Type::Qualified { qualifier, of } => {
@@ -683,6 +1067,15 @@ impl Unit {
                         reference(&mut info, &mut refs, *of);
                     }
                 }
+                Type::Typedef { name, of, file, line } => {
+                    info.uleb(if of.is_some() { AB_TYPEDEF } else { AB_TYPEDEF_VOID });
+                    info.offset_in(".debug_str", strs.add(name));
+                    if let Some(of) = of {
+                        reference(&mut info, &mut refs, *of);
+                    }
+                    info.uleb(*file as u64 + 1);
+                    info.uleb(*line as u64);
+                }
             }
         }
         // The lists of places: a header, then each list, its ranges from
@@ -693,126 +1086,82 @@ impl Unit {
         loclists.u8(format.address_size);
         loclists.u8(0); // segment selector size
         loclists.u32(0); // no table of offsets
-        let mut lists = 0;
-        // The lists of ranges of the scopes split in several.
+        // The lists of ranges of the scopes and the inlined calls split in
+        // several.
         let mut rnglists = Out::new(format);
         rnglists.u32(0);
         rnglists.u16(5);
         rnglists.u8(format.address_size);
         rnglists.u8(0); // segment selector size
         rnglists.u32(0); // no table of offsets
-        let mut ranges_lists = 0;
-        // What a variable is, where it is (`symbol`: of its function).
-        let variable = |info: &mut Out,
-                        refs: &mut Vec<(usize, TypeId)>,
-                        strs: &mut Strings,
-                        loclists: &mut Out,
-                        v: &Variable,
-                        code,
-                        symbol: &str| {
-            info.uleb(code);
-            info.offset_in(".debug_str", strs.add(&v.name));
-            info.uleb(v.file as u64 + 1);
-            info.uleb(v.line as u64);
-            reference(info, refs, v.ty);
-            if code == AB_GLOBAL {
-                info.u8(v.external as u8);
-            }
-            if code == AB_PARAM_NOWHERE || code == AB_LOCAL_NOWHERE {
-                return;
-            }
-            match &v.location {
-                Location::Expr(e) => {
-                    info.uleb(e.len() as u64);
-                    info.bytes.extend_from_slice(e);
-                }
-                Location::Symbol(s) => {
-                    info.uleb(1 + format.address_size as u64);
-                    info.u8(DW_OP_ADDR);
-                    info.addr(s, 0);
-                }
-                Location::List(ranges) => {
-                    info.offset_in(".debug_loclists", loclists.bytes.len() as u32);
-                    for (from, to, expr) in ranges {
-                        loclists.u8(DW_LLE_START_LENGTH);
-                        loclists.addr(symbol, *from as i64);
-                        loclists.uleb(to - from);
-                        loclists.uleb(expr.len() as u64);
-                        loclists.bytes.extend_from_slice(expr);
-                    }
-                    loclists.u8(DW_LLE_END_OF_LIST);
-                }
-                Location::None => {}
-            }
-        };
+        let mut w = Entries { info, refs, strs, loclists, rnglists, lists: 0, ranges_lists: 0, abstracts: vec![] };
         for g in &self.globals {
             if matches!(g.location, Location::Expr(_) | Location::Symbol(_)) {
-                variable(&mut info, &mut refs, &mut strs, &mut loclists, g, AB_GLOBAL, "");
+                w.variable(g, AB_GLOBAL, "");
             }
         }
-        for f in &self.functions {
-            info.uleb(if f.ret.is_some() { AB_FUNCTION } else { AB_FUNCTION_VOID });
-            info.offset_in(".debug_str", strs.add(&f.name));
-            info.u8(f.external as u8);
-            info.uleb(f.file as u64 + 1);
-            info.uleb(f.line as u64);
-            if let Some(ret) = f.ret {
-                reference(&mut info, &mut refs, ret);
+        // The functions inlined, before the entries that name them.
+        for a in &self.abstracts {
+            let at = w.info.bytes.len() as u32;
+            w.info.uleb(if a.ret.is_some() { AB_ABSTRACT } else { AB_ABSTRACT_VOID });
+            w.info.offset_in(".debug_str", w.strs.add(&a.name));
+            w.info.u8(a.external as u8);
+            w.info.uleb(a.file as u64 + 1);
+            w.info.uleb(a.line as u64);
+            if let Some(ret) = a.ret {
+                w.reference(ret);
             }
-            info.addr(&f.symbol, 0);
-            info.u64(f.size);
-            info.uleb(1);
-            info.u8(DW_OP_CALL_FRAME_CFA);
-            let mut put = |info: &mut Out, vars: &[Variable], (code, nowhere, list): (u64, u64, u64)| {
-                for v in vars {
-                    let code = match &v.location {
-                        Location::None => nowhere,
-                        Location::List(ranges) if ranges.is_empty() => nowhere,
-                        Location::List(_) => {
-                            lists += 1;
-                            list
-                        }
-                        _ => code,
-                    };
-                    variable(info, &mut refs, &mut strs, &mut loclists, v, code, &f.symbol);
-                }
-            };
-            put(&mut info, &f.params, (AB_PARAM, AB_PARAM_NOWHERE, AB_PARAM_LIST));
-            put(&mut info, &f.locals, (AB_LOCAL, AB_LOCAL_NOWHERE, AB_LOCAL_LIST));
-            // The scopes, depth first: each opened, its variables, the
-            // scopes inside it, then closed.
-            let mut stack: Vec<Option<&Scope>> = f.scopes.iter().rev().map(Some).collect();
+            w.info.u8(DW_INL_INLINED);
+            let mut vars = vec![0u32; a.params.len() + a.locals.len()];
+            for (k, v) in a.params.iter().enumerate() {
+                vars[k] = w.info.bytes.len() as u32;
+                w.variable(v, AB_PARAM_NOWHERE, "");
+            }
+            // The variables of each scope, then the scopes inside it.
+            let mut blocks = HashMap::new();
+            let mut stack: Vec<Option<u32>> = vec![Some(0)];
             while let Some(item) = stack.pop() {
                 let Some(scope) = item else {
-                    info.u8(0);
+                    w.info.u8(0);
                     continue;
                 };
-                match scope.ranges[..] {
-                    [] => continue,
-                    [(from, to)] => {
-                        info.uleb(AB_BLOCK);
-                        info.addr(&f.symbol, from as i64);
-                        info.u64(to - from);
-                    }
-                    _ => {
-                        info.uleb(AB_BLOCK_RANGES);
-                        info.offset_in(".debug_rnglists", rnglists.bytes.len() as u32);
-                        for &(from, to) in &scope.ranges {
-                            rnglists.u8(DW_RLE_START_LENGTH);
-                            rnglists.addr(&f.symbol, from as i64);
-                            rnglists.uleb(to - from);
-                        }
-                        rnglists.u8(DW_RLE_END_OF_LIST);
-                        ranges_lists += 1;
-                    }
+                if scope != 0 {
+                    blocks.insert(scope, w.info.bytes.len() as u32);
+                    w.info.uleb(AB_ABSTRACT_BLOCK);
+                    stack.push(None);
                 }
-                put(&mut info, &scope.locals, (AB_LOCAL, AB_LOCAL_NOWHERE, AB_LOCAL_LIST));
-                stack.push(None);
-                stack.extend(scope.scopes.iter().rev().map(Some));
+                for (k, (_, v)) in a.locals.iter().enumerate().filter(|(_, (s, _))| *s == scope) {
+                    vars[a.params.len() + k] = w.info.bytes.len() as u32;
+                    w.variable(v, AB_LOCAL_NOWHERE, "");
+                }
+                stack.extend(a.scopes.iter().rev().filter(|(_, p)| *p == scope).map(|(n, _)| Some(*n)));
             }
-            info.u8(0);
+            w.info.u8(0);
+            w.abstracts.push((at, vars, blocks));
         }
-        info.u8(0);
+        for f in &self.functions {
+            w.info.uleb(if f.ret.is_some() { AB_FUNCTION } else { AB_FUNCTION_VOID });
+            w.info.offset_in(".debug_str", w.strs.add(&f.name));
+            w.info.u8(f.external as u8);
+            w.info.uleb(f.file as u64 + 1);
+            w.info.uleb(f.line as u64);
+            if let Some(ret) = f.ret {
+                w.reference(ret);
+            }
+            w.info.addr(&f.symbol, 0);
+            w.info.u64(f.size);
+            w.info.uleb(1);
+            w.info.u8(DW_OP_CALL_FRAME_CFA);
+            w.variables(&f.params, true, &f.symbol);
+            w.variables(&f.locals, false, &f.symbol);
+            w.scopes(&f.scopes, &f.symbol);
+            for i in &f.inlined {
+                w.inlined(i, &f.symbol);
+            }
+            w.info.u8(0);
+        }
+        w.info.u8(0);
+        let Entries { mut info, refs, strs, mut loclists, mut rnglists, lists, ranges_lists, .. } = w;
         for (at, ty) in refs {
             info.patch(at, type_at[ty] as u64, 4);
         }
@@ -881,12 +1230,17 @@ impl Unit {
                 out.u8(DW_LNS_SET_FILE);
                 out.uleb(f.file as u64 + 1);
             }
-            let (mut addr, mut line) = (0u64, 1i64);
+            let (mut addr, mut line, mut file) = (0u64, 1i64, f.file);
             for (at, l) in rows(f) {
                 if at > addr {
                     out.u8(DW_LNS_ADVANCE_PC);
                     out.uleb(at - addr);
                     addr = at;
+                }
+                if file_at(f, at) != file {
+                    file = file_at(f, at);
+                    out.u8(DW_LNS_SET_FILE);
+                    out.uleb(file as u64 + 1);
                 }
                 if l as i64 != line {
                     out.u8(DW_LNS_ADVANCE_LINE);
@@ -922,8 +1276,14 @@ pub fn rows(f: &Function) -> Vec<(u64, u32)> {
             _ => out.push(r),
         }
     }
-    out.dedup_by(|b, a| a.1 == b.1 && f.prologue_end != Some(b.0));
+    out.dedup_by(|b, a| a.1 == b.1 && file_at(f, a.0) == file_at(f, b.0) && f.prologue_end != Some(b.0));
     out
+}
+
+/// The file of the row of a function at an offset of its code
+/// ([`Function::files`]).
+fn file_at(f: &Function, at: u64) -> u32 {
+    f.files.iter().rev().find(|x| x.0 <= at).map_or(f.file, |x| x.1)
 }
 
 /// The call frame information of a function of the object: the rules of
@@ -1036,6 +1396,7 @@ mod tests {
             line,
             location,
             external: false,
+            origin: None,
         };
         Unit {
             files: vec!["a.c".into(), "/usr/include/b.h".into()],
@@ -1055,9 +1416,11 @@ mod tests {
                 params: vec![var("a", 3, Location::Expr(vec![0x76, 0x7c]))],
                 locals: vec![var("s", 5, Location::Symbol("f.s.1".into())), var("gone", 4, Location::None)],
                 scopes: vec![],
+                ..Function::default()
             }],
             globals: vec![Variable { external: true, ..var("g", 1, Location::Symbol("g".into())) }],
             code: Some(("f".into(), 32)),
+            abstracts: vec![],
         }
     }
 
@@ -1147,8 +1510,11 @@ mod tests {
                 line: 6,
                 location: Location::None,
                 external: false,
+                origin: None,
             }],
             scopes,
+            origin: None,
+            inlined: vec![],
         };
         let inner = block(vec![(12, 16), (24, 28)], "y", vec![]);
         u.functions[0].scopes = vec![block(vec![(8, 30)], "x", vec![inner]), block(vec![], "z", vec![])];
@@ -1183,6 +1549,72 @@ mod tests {
         // Without blocks of several ranges: no list.
         u.functions[0].scopes[0].scopes.clear();
         assert!(u.write(Format::LE64).iter().all(|s| s.name != ".debug_rnglists"));
+    }
+
+    /// A name of a type, and a call inlined in a block: the function it
+    /// calls written once (its name, its variables, its block), the call
+    /// with its ranges and its place, its variables and its block naming
+    /// those of the function.
+    #[test]
+    fn names_of_types_and_inlined_calls() {
+        let mut u = unit();
+        u.types.push(Type::Typedef { name: "count".into(), of: Some(0), file: 0, line: 1 });
+        u.functions[0].params[0].ty = 3;
+        let var = |name: &str, origin, location| Variable {
+            name: name.into(),
+            ty: 0,
+            file: 0,
+            line: 2,
+            location,
+            external: false,
+            origin,
+        };
+        u.abstracts = vec![Abstract {
+            name: "inner".into(),
+            external: false,
+            file: 0,
+            line: 2,
+            ret: Some(0),
+            params: vec![var("v", None, Location::None)],
+            locals: vec![(1, var("r", None, Location::None))],
+            scopes: vec![(1, 0)],
+        }];
+        let call = Inlined {
+            origin: 0,
+            ranges: vec![(10, 14), (20, 24)],
+            call_file: 0,
+            call_line: 5,
+            call_column: 3,
+            params: vec![var("v", Some((0, 0)), Location::Expr(vec![0x50]))],
+            locals: vec![],
+            scopes: vec![Scope {
+                ranges: vec![(10, 12)],
+                locals: vec![var("r", Some((0, 1)), Location::None)],
+                origin: Some((0, 1)),
+                ..Scope::default()
+            }],
+            inlined: vec![],
+        };
+        u.functions[0].scopes = vec![Scope { ranges: vec![(8, 30)], inlined: vec![call], ..Scope::default() }];
+        let sections = u.write(Format::LE64);
+        let abbrev = &sections[0].bytes;
+        for tag in [DW_TAG_TYPEDEF, DW_TAG_INLINED_SUBROUTINE, DW_TAG_LEXICAL_BLOCK] {
+            assert!(abbrev.windows(2).any(|w| w[0] as u64 == tag && w[1] <= 1), "{tag:#x}");
+        }
+        for at in [DW_AT_INLINE, DW_AT_ABSTRACT_ORIGIN, DW_AT_CALL_LINE] {
+            assert!(abbrev.windows(2).any(|w| w[0] as u64 == at), "{at:#x}");
+        }
+        // The names: once each, those of the function.
+        let strs = &sections[3].bytes;
+        let times = |n: &str| strs.split(|&b| b == 0).filter(|w| *w == n.as_bytes()).count();
+        for name in ["count", "inner", "v", "r"] {
+            assert_eq!(times(name), 1, "{name}");
+        }
+        // The ranges of the call, from the symbol of the function.
+        let lists = sections.iter().find(|s| s.name == ".debug_rnglists").unwrap();
+        let relocs: Vec<(&Target, i64)> = lists.relocs.iter().map(|r| (&r.target, r.addend)).collect();
+        let f = Target::Symbol("f".into());
+        assert_eq!(relocs, [(&f, 10), (&f, 20)]);
     }
 
     /// `.debug_frame` of an object: the common entry and the entries padded

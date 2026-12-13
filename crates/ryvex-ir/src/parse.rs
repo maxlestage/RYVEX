@@ -435,6 +435,22 @@ impl Parser {
                 current = Some(b);
                 continue;
             }
+            // An inlined call, before the blocks: `inlined @g in 0 at 12:5`.
+            if current.is_none() && defined_blocks.is_empty() && self.eat_word("inlined") {
+                let callee = self.symbol()?;
+                if !self.eat_word("in") {
+                    return self.err("expected `in` and the scope of the call");
+                }
+                let parent = self.u32()?;
+                if !self.eat_word("at") {
+                    return self.err("expected `at` and the place of the call");
+                }
+                let line = self.u32()?;
+                self.expect(':')?;
+                let column = self.u32()?;
+                f.inlined.push(InlinedCall { callee, parent, line, column });
+                continue;
+            }
             let Some(b) = current else {
                 return self.err("an instruction is outside a block");
             };
@@ -696,6 +712,10 @@ impl Parser {
                     DebugValue::Unknown
                 } else if self.eat_word("out") {
                     DebugValue::Out
+                } else if self.eat_word("line") {
+                    let line = self.u32()?;
+                    self.expect(':')?;
+                    DebugValue::Line(line, self.u32()?)
                 } else {
                     DebugValue::Value(self.value()?)
                 };

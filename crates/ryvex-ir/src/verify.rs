@@ -188,6 +188,11 @@ impl Checker<'_> {
         if f.quads.windows(2).any(|w| w[1] < w[0] + 2) {
             return self.err("quad parameters that overlap or are not in order");
         }
+        // An inlined call is in the function or in an inlined call before it.
+        if f.inlined.len() >= DEBUG_SCOPES as usize || f.inlined.iter().enumerate().any(|(k, c)| c.parent as usize > k)
+        {
+            return self.err("an inlined call in a scope that is not before it");
+        }
         if f.quad_ret {
             let results: Vec<Type> = f.ret.into_iter().chain(f.extra_rets.iter().copied()).collect();
             if results.is_empty() || results.len() % 2 == 1 || results.iter().any(|&t| t != Type::F64) {
@@ -554,8 +559,10 @@ impl Checker<'_> {
             }
             // Its operand is no use: a value the passes removed, or one
             // that does not dominate it, is not checked; it must exist.
-            Inst::Debug(_, what) => {
+            Inst::Debug(var, what) => {
                 want(ty.is_none(), "debug has no value")?;
+                let (scope, _) = debug_var_parts(*var);
+                want(scope as usize <= f.inlined.len(), "debug names a scope the function does not have")?;
                 match *what {
                     DebugValue::Addr(x) | DebugValue::Value(x) => {
                         want(x.index() < f.insts.len(), "debug names a value the function does not have")
@@ -565,6 +572,10 @@ impl Checker<'_> {
                         want(fits, "bad constant of debug")
                     }
                     DebugValue::Declared | DebugValue::Unknown | DebugValue::Out => Ok(()),
+                    DebugValue::Line(..) => {
+                        let (_, n) = debug_var_parts(*var);
+                        want(n == DEBUG_CALL_MARK, "debug line is for the mark of a call only")
+                    }
                 }
             }
         }

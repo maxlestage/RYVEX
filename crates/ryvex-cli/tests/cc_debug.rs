@@ -33,6 +33,16 @@
 //! variable is shown with its value or optimized out, never with another
 //! value, and not shown out of its block.
 //!
+//! A third program has functions inlined with the optimizer, one in
+//! another, one with a loop, one from a header. A debugger stopped in a
+//! function they call shows the inlined calls as frames of their own, with
+//! the line of the code of each and of the call, their parameters and
+//! their variables, as with clang; without the optimizer, nothing is
+//! inlined. A fourth names its types (`typedef`): the variables, members,
+//! parameters and results have the names of the types they were declared
+//! with, qualified as written, and a debugger gives the same types as for
+//! clang.
+//!
 //! A tool that is not installed skips its part, with a message.
 
 use std::path::{Path, PathBuf};
@@ -107,6 +117,79 @@ __attribute__((noinline)) int work(int n, const char *const name)
 }
 
 int main(void) { return work(3, \"abc\") & 0x7f; }
+";
+
+/// The program of the inlined calls (with [`HEADER`]): it returns 9.
+const INLINED: &str = "static int sink;
+__attribute__((noinline)) int twice(int v) { sink += v; return v * 2; }
+#include \"inl.h\"
+
+static inline int scale(int v)
+{
+    int r = v * 3;
+    return twice(r) + 1;
+}
+
+static inline int both(int a, int b)
+{
+    int s = scale(a) + scale(b);
+    return s;
+}
+
+static inline int accumulate(int n)
+{
+    int total = 0;
+    for (int i = 0; i < n; i++)
+        total += twice(i + n);
+    return total;
+}
+
+int main(void)
+{
+    int t = both(1, 2);
+    t += accumulate(t / 10);
+    t += from_header(t);
+    return (t + sink) & 0x7f;
+}
+";
+
+/// The header of [`INLINED`].
+const HEADER: &str = "static inline int from_header(int x)
+{
+    int y = x + 1;
+    return twice(y);
+}
+";
+
+/// The program of the names of types: it returns 10.
+const TYPEDEFS: &str = "typedef char *cstr;
+typedef const int cint;
+typedef struct pt { int x, y; } pt_t;
+typedef pt_t *pt_ptr;
+typedef unsigned long size;
+typedef int (*binop)(int, int);
+typedef size count;
+struct holder { cstr name; pt_t where; count n; binop op; const cstr label; };
+
+static int add(int a, int b) { return a + b; }
+
+__attribute__((noinline)) size measure(const cstr *names, pt_ptr p, cint k, struct holder *h)
+{
+    count n = 0;
+    cstr first = names[0];
+    for (cint *q = &k; *q > n; n++)
+        ;
+    return n + p->x + (size)first[0] + h->op(1, 2);
+}
+
+int main(void)
+{
+    char a[] = \"ab\";
+    cstr names[1] = {a};
+    pt_t where = {1, 2};
+    struct holder h = {a, {3, 4}, 5, add, a};
+    return (int)(measure((const cstr *)names, &where, 3, &h) - 97) + h.where.x;
+}
 ";
 
 /// The entry of the executables: calls `main`, then exits with what it
@@ -487,6 +570,172 @@ fn check(t: &Target) {
         }
     }
     scopes(t, &dir.0, &start);
+    inlined(t, &dir.0, &start);
+    typedefs(t, &dir.0, &start);
+}
+
+/// A program of `dir` built at `-O0` and `-O2` for a target, its objects
+/// and executables read by `llvm-dwarfdump`, and run (with the status it
+/// must exit with): the executables.
+fn build(t: &Target, dir: &Path, start: &Path, source: &str, status: i32) -> Vec<PathBuf> {
+    let name = t.triple;
+    let stem = source.trim_end_matches(".c");
+    let mut programs = vec![];
+    for level in ["-O0", "-O2"] {
+        let object = format!("{stem}{level}.o");
+        let target = format!("--target={name}");
+        let out = Command::new(RYVEX)
+            .args(["cc", "-g", "-c", &target, level, source, "-o", &object])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name} {level}: {}", text(&out));
+        verify(&dir.join(&object), &format!("{name} {level}: {source}"));
+        let program = dir.join(format!("{stem}{level}"));
+        let out = Command::new("ld.lld")
+            .args(["-static", "-e", "_start"])
+            .arg(start)
+            .arg(dir.join(&object))
+            .arg("-o")
+            .arg(&program)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: ld.lld {object}: {}", text(&out));
+        verify(&program, &format!("{name}: the program of {object}"));
+        if native(t) || installed(t.qemu, "-version") {
+            let out = if native(t) {
+                output(&mut Command::new(&program)).unwrap()
+            } else {
+                output(Command::new(t.qemu).arg(&program)).unwrap()
+            };
+            assert_eq!(out.status.code(), Some(status), "{name}: {object}");
+        }
+        programs.push(program);
+    }
+    programs
+}
+
+/// Whether a debugger printed a variable with its value, or optimized out
+/// when `optimized`.
+fn printed(out: &str, name: &str, value: &str, optimized: bool) -> bool {
+    out.contains(&format!("{name} = {value}\n")) || optimized && out.contains(&format!("{name} = <optimized out>\n"))
+}
+
+/// The program of the inlined calls on a target.
+fn inlined(t: &Target, dir: &Path, start: &Path) {
+    let name = t.triple;
+    std::fs::write(dir.join("inl.c"), INLINED).unwrap();
+    std::fs::write(dir.join("inl.h"), HEADER).unwrap();
+    let programs = build(t, dir, start, "inl.c", 9);
+
+    // Without the optimizer, nothing is inlined.
+    if let Some(out) = debug(t, &programs[0], &["break scale", "bt"]) {
+        assert!(out.contains("Breakpoint 1, scale (v=1) at inl.c:7"), "{name} -O0:\n{out}");
+        assert!(!out.contains("inlined"), "{name} -O0:\n{out}");
+    }
+
+    // With it: the frames of the inlined calls, as clang gives them.
+    if !t.unwinds {
+        return;
+    }
+    let commands = [
+        "break twice",
+        "bt",
+        "up",
+        "info args",
+        "info locals",
+        "up",
+        "info args",
+        "info locals",
+        "continue",
+        "bt",
+        "continue",
+        "bt",
+        "up",
+        "info locals",
+        "continue",
+        "up",
+        "info locals",
+        "continue",
+        "bt",
+        "up",
+        "info args",
+    ];
+    if let Some(out) = debug(t, &programs[1], &commands) {
+        let what = format!("{name} -O2");
+        let stops: Vec<&str> = out.split("Breakpoint 1, ").skip(1).collect();
+        assert_eq!(stops.len(), 5, "{what}:\n{out}");
+        // In `scale`, inlined in `both`, inlined in `main`.
+        let first = stops[0];
+        assert!(first.starts_with("twice (v=3) at inl.c:2"), "{what}:\n{out}");
+        assert!(first.contains(" in scale (v=1) at inl.c:8\n"), "{what}:\n{out}");
+        assert!(first.contains("#2  both (a=1, b=2) at inl.c:13\n"), "{what}:\n{out}");
+        assert!(first.contains("#3  main () at inl.c:27\n"), "{what}:\n{out}");
+        assert!(printed(first, "v", "1", false) && printed(first, "r", "3", true), "{what}:\n{out}");
+        assert!(printed(first, "a", "1", false) && printed(first, "b", "2", false), "{what}:\n{out}");
+        assert!(printed(first, "s", "<optimized out>", false), "{what}:\n{out}");
+        // The second call of `scale`.
+        assert!(stops[1].starts_with("twice (v=6)") && stops[1].contains(" in scale (v=2) at inl.c:8\n"), "{out}");
+        // In the loop of `accumulate`, at each turn.
+        let third = stops[2];
+        assert!(third.starts_with("twice (v=2)"), "{what}:\n{out}");
+        assert!(third.contains(" in accumulate (n=2) at inl.c:21\n"), "{what}:\n{out}");
+        assert!(third.contains("#2  main () at inl.c:28\n"), "{what}:\n{out}");
+        assert!(printed(third, "i", "0", true) && printed(third, "total", "0", true), "{what}:\n{out}");
+        assert!(printed(stops[3], "i", "1", true) && printed(stops[3], "total", "4", true), "{what}:\n{out}");
+        // From the header.
+        let last = stops[4];
+        assert!(last.starts_with("twice (v=31)"), "{what}:\n{out}");
+        assert!(last.contains(" in from_header (x=30) at ") && last.contains("inl.h:4\n"), "{what}:\n{out}");
+        assert!(last.contains("#2  main () at inl.c:29\n"), "{what}:\n{out}");
+        assert!(printed(last, "x", "30", false), "{what}:\n{out}");
+    }
+}
+
+/// The program of the names of types on a target: the types a debugger
+/// gives, as clang has them, with the optimizer and without.
+fn typedefs(t: &Target, dir: &Path, start: &Path) {
+    let name = t.triple;
+    std::fs::write(dir.join("tdef.c"), TYPEDEFS).unwrap();
+    let programs = build(t, dir, start, "tdef.c", 10);
+    let commands = [
+        "break measure",
+        "whatis names",
+        "whatis p",
+        "ptype p",
+        "whatis k",
+        "ptype k",
+        "ptype h",
+        "whatis h->op",
+        "ptype h->op",
+        "ptype h->label",
+        "whatis n",
+        "ptype n",
+        "whatis first",
+        "whatis measure",
+    ];
+    for (program, level) in programs.iter().zip(["-O0", "-O2"]) {
+        let Some(out) = debug(t, program, &commands) else { continue };
+        let what = format!("{name} {level}");
+        assert!(out.contains("Breakpoint 1, measure ("), "{what}:\n{out}");
+        for printed in [
+            "type = const cstr *\n",
+            "type = pt_ptr\n",
+            "type = struct pt {\n    int x;\n    int y;\n} *\n",
+            "type = cint\n",
+            "type = const int\n",
+            "    cstr name;\n    pt_t where;\n    count n;\n    binop op;\n    const cstr label;\n",
+            "type = binop\n",
+            "type = int (*)(int, int)\n",
+            "type = char * const\n",
+            "type = count\n",
+            "type = unsigned long\n",
+            "type = cstr\n",
+            "type = size (const cstr *, pt_ptr, cint, struct holder *)\n",
+        ] {
+            assert!(out.contains(printed), "{what}: {printed}:\n{out}");
+        }
+    }
 }
 
 /// The variables a debugger lists after `info locals` in the `n`-th stop

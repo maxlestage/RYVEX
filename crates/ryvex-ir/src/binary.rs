@@ -412,6 +412,11 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
                 DebugValue::Unknown => w.u8(3),
                 DebugValue::Out => w.u8(4),
                 DebugValue::Declared => w.u8(5),
+                DebugValue::Line(line, column) => {
+                    w.u8(6);
+                    w.uint(*line as u64);
+                    w.uint(*column as u64);
+                }
             }
         }
     }
@@ -479,6 +484,7 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
                 3 => DebugValue::Unknown,
                 4 => DebugValue::Out,
                 5 => DebugValue::Declared,
+                6 => DebugValue::Line(read_u32(r)?, read_u32(r)?),
                 _ => return Err(bad()),
             };
             Inst::Debug(var, what)
@@ -608,6 +614,13 @@ pub fn write_function(w: &mut Writer, f: &Function) {
         w.values(&b.insts);
         write_term(w, &b.term);
     }
+    w.uint(f.inlined.len() as u64);
+    for c in &f.inlined {
+        w.str(&c.callee);
+        for x in [c.parent, c.line, c.column] {
+            w.uint(x as u64);
+        }
+    }
 }
 
 /// Reads what [`write_function`] wrote. The function is not verified: it is
@@ -648,6 +661,12 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
         let insts = r.values()?;
         let term = read_term(r)?;
         f.blocks.push(BlockData { insts, term });
+    }
+    let n = r.count()?;
+    for _ in 0..n {
+        let callee = r.str()?;
+        let (parent, line, column) = (read_u32(r)?, read_u32(r)?, read_u32(r)?);
+        f.inlined.push(InlinedCall { callee, parent, line, column });
     }
     // Every value a block names is one of the arena.
     let size = f.insts.len();

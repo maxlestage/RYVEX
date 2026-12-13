@@ -90,26 +90,55 @@ pub struct FuncType {
 /// points to). An array has the qualifiers of its elements, at the same
 /// level; the type of a function has none (those of what it returns are
 /// not counted).
+///
+/// They also keep the name of a type (`typedef`) the declaration used, for
+/// a debugger too ([`Qualifiers::name`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Qualifiers {
     pub constant: u32,
     pub volatile: u32,
     pub restrict: u32,
+    /// The name of a type the declaration was written with: the type the
+    /// name stands for is the innermost part of the type of the object
+    /// (what its pointers, arrays and functions end with), at the depth
+    /// where the rest has as many levels as that type ([`Type::depth`]).
+    pub name: Option<TypeName>,
+}
+
+/// The use of the name of a type ([`Types::typedefs`]) in a declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TypeName {
+    /// The index of the name in [`Types::typedefs`].
+    pub id: u32,
+    /// The qualifiers written with it: `const` (1), `volatile` (2),
+    /// `restrict` (4); those its type has of itself are not counted.
+    pub quals: u8,
 }
 
 impl Qualifiers {
+    /// Neither qualifiers nor the name of a type.
     pub fn is_empty(self) -> bool {
-        self.constant | self.volatile | self.restrict == 0
+        self.constant | self.volatile | self.restrict == 0 && self.name.is_none()
     }
 
     /// Those of what the object points to, as those of an object.
     pub fn below(self) -> Qualifiers {
-        Qualifiers { constant: self.constant >> 1, volatile: self.volatile >> 1, restrict: self.restrict >> 1 }
+        Qualifiers {
+            constant: self.constant >> 1,
+            volatile: self.volatile >> 1,
+            restrict: self.restrict >> 1,
+            name: self.name,
+        }
     }
 
     /// Those of a pointer without qualifiers to an object that has these.
     pub fn above(self) -> Qualifiers {
-        Qualifiers { constant: self.constant << 1, volatile: self.volatile << 1, restrict: self.restrict << 1 }
+        Qualifiers {
+            constant: self.constant << 1,
+            volatile: self.volatile << 1,
+            restrict: self.restrict << 1,
+            name: self.name,
+        }
     }
 
     pub fn or(self, o: Qualifiers) -> Qualifiers {
@@ -117,8 +146,21 @@ impl Qualifiers {
             constant: self.constant | o.constant,
             volatile: self.volatile | o.volatile,
             restrict: self.restrict | o.restrict,
+            name: self.name.or(o.name),
         }
     }
+}
+
+/// A name of a type (`typedef`), for a debugger.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typedef {
+    pub name: Rc<str>,
+    pub ty: Type,
+    /// The qualifiers of the type, and the name it was written with.
+    pub quals: Qualifiers,
+    /// Where it is declared: the file and the line.
+    pub file: u32,
+    pub line: u32,
 }
 
 /// A member of a structure or a union.
@@ -200,6 +242,18 @@ impl Type {
     /// A pointer to `to`, volatile or not.
     pub fn ptr_to(to: Type, volatile: bool) -> Type {
         Type::ptr(if volatile { Type::Volatile(Rc::new(to)) } else { to })
+    }
+
+    /// The levels of pointers, arrays and functions (what they return) the
+    /// type is made of, around a type that has none: the depth of the name
+    /// of a type in a declaration ([`Qualifiers::name`]).
+    pub fn depth(&self) -> u32 {
+        match self {
+            Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => 1 + t.depth(),
+            Type::Func(f) => 1 + f.ret.depth(),
+            Type::Volatile(t) => t.depth(),
+            _ => 0,
+        }
     }
 
     /// The type without the mark of [`Type::Volatile`].
@@ -355,6 +409,8 @@ pub struct Types {
     /// `double` for it and C another type: see
     /// [`crate::abi::long_double_refused`].
     pub long_double_refused: Option<&'static str>,
+    /// The names of types the unit declares (`typedef`), for a debugger.
+    pub typedefs: Vec<Typedef>,
 }
 
 impl Types {

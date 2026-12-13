@@ -305,4 +305,52 @@ mod tests {
         // d, a char, is the low byte of its register.
         assert_eq!(steady, [("a", Some(0)), ("b", None), ("c", None), ("d", Some(3))]);
     }
+
+    /// The names of types stay with the declarations written with them:
+    /// the name, where it stands in the type (pointers to it), and the
+    /// qualifiers written with it; a name of a name keeps its own.
+    #[test]
+    fn names_of_types() {
+        let src = "typedef char *cstr;
+typedef const int cint;
+typedef unsigned long size;
+typedef size count;
+int f(const cstr *names, cint k)
+{
+    count n = k;
+    volatile size s = 1;
+    cstr *p = (cstr *)names;
+    return (int)(n + s) + (p != 0);
+}
+";
+        let (_, info) = lower_debug(preprocess_unit_str("t.c", src, &Options::default()).unwrap()).unwrap();
+        let typedefs: Vec<(&str, u32)> = info.types.typedefs.iter().map(|t| (&*t.name, t.line)).collect();
+        assert_eq!(typedefs, [("cstr", 1), ("cint", 2), ("size", 3), ("count", 4)]);
+        // count is size, by its name.
+        let count = &info.types.typedefs[3];
+        assert_eq!(count.quals.name, Some(crate::types::TypeName { id: 2, quals: 0 }));
+        assert_eq!(info.types.typedefs[1].quals.constant, 1);
+        let f = info.functions.iter().find(|f| f.name == "f").unwrap();
+        // Each variable: the name of its type and the qualifiers written
+        // with it, and the levels of its type around it.
+        type Named<'a> = (&'a str, Option<(&'a str, u8)>, u32);
+        let named: Vec<Named> = f
+            .vars
+            .iter()
+            .map(|v| {
+                let name = v.quals.name.map(|n| (&*info.types.typedefs[n.id as usize].name, n.quals));
+                (v.name.as_str(), name, v.ty.depth())
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("names", Some(("cstr", 1)), 2),
+                ("k", Some(("cint", 0)), 0),
+                ("n", Some(("count", 0)), 0),
+                ("s", Some(("size", 2)), 0),
+                ("p", Some(("cstr", 0)), 2),
+            ]
+        );
+    }
 }

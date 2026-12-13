@@ -371,8 +371,16 @@ fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
 /// went through them (`alone`); else each variable they name is out of
 /// scope there if they left it so, and of a value not known otherwise
 /// (its value on the other ways may not be the one they gave; its scope is
-/// what the ways that meet there say).
-fn carry_marks(f: &mut Function, t: Block, marks: Vec<Value>, alone: bool) {
+/// what the ways that meet there say). The marks of the place of a call
+/// are left: the block holds no call.
+fn carry_marks(f: &mut Function, t: Block, mut marks: Vec<Value>, alone: bool) {
+    marks.retain(|&m| {
+        let call = matches!(f.inst(m), Inst::Debug(_, DebugValue::Line(..)));
+        if call {
+            *f.inst_mut(m) = Inst::Nop;
+        }
+        !call
+    });
     if marks.is_empty() {
         return;
     }

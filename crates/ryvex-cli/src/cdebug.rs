@@ -169,8 +169,16 @@ fn unit(
     target: Target,
     optimized: bool,
 ) -> dw::Unit {
-    let mut types =
-        TypeTable { c: &info.types, target, out: vec![], records: HashMap::new(), others: vec![], qualified: vec![] };
+    let mut types = TypeTable {
+        c: &info.types,
+        target,
+        out: vec![],
+        records: HashMap::new(),
+        others: vec![],
+        qualified: vec![],
+        typedefs: HashMap::new(),
+    };
+    let mut abstracts = Abstracts::default();
     let dir = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
     let mut functions = vec![];
     for compiled in &obj.functions {
@@ -178,7 +186,16 @@ fn unit(
         let size = compiled.code.len() as u64;
         let Some(map) = maps.iter().rev().find(|m| m.name == compiled.name && m.size as u64 == size) else { continue };
         let Some(f) = module.function(&compiled.name) else { continue };
-        let mut rows = if optimized { approximate_rows(f, fd, map) } else { rows(f, fd, map) };
+        // The function of each scope of the marks: the function itself,
+        // then the callee of each inlined call.
+        let scope_fds: Vec<Option<&FunctionDebug>> = std::iter::once(Some(fd))
+            .chain(f.inlined.iter().map(|c| info.functions.iter().find(|g| g.name == c.callee)))
+            .collect();
+        let mut rows = if optimized {
+            approximate_rows(f, fd, map, |s| scope_fds.get(s as usize).copied().flatten().map(|g| g.file))
+        } else {
+            rows(f, fd, map).into_iter().map(|(at, line)| (at, 0, fd.file, line)).collect()
+        };
         let prologue_end = prologue_end(f, &mut rows, fd, map, optimized);
         // With the optimizer, where the marks for the debugger say each
         // variable is, over the code.
@@ -220,6 +237,7 @@ fn unit(
                 line: v.line,
                 location,
                 external: false,
+                origin: None,
             };
             if v.param {
                 params.push(var);
@@ -228,7 +246,16 @@ fn unit(
                 in_scope.push((v.scope, var, code));
             }
         }
-        let (locals, scopes) = scopes(f, fd, map, in_scope, optimized);
+        let (locals, mut scopes) = scopes(f, fd, map, in_scope, optimized, None);
+        // The calls inlined in it, and the rows of their code.
+        let inlined = if optimized && !f.inlined.is_empty() {
+            let cx = Inlining { info, module, f, map, place: &place, tracked: &tracked, scope_fds: &scope_fds };
+            let calls = cx.calls(0, None, 0, &mut types, &mut abstracts, &mut rows);
+            nested(&mut scopes, calls)
+        } else {
+            vec![]
+        };
+        let (rows, files) = settled_rows(rows, fd.file);
         let ret = types.with(&fd.ret, fd.ret_quals);
         functions.push(dw::Function {
             name: fd.name.clone(),
@@ -243,6 +270,8 @@ fn unit(
             params,
             locals,
             scopes,
+            inlined,
+            files,
         });
     }
     let globals = info
@@ -256,6 +285,7 @@ fn unit(
             line: g.line,
             location: dw::Location::Symbol(g.name.clone()),
             external: g.external,
+            origin: None,
         })
         .collect();
     // The code of the unit: its functions one after the other, each aligned.
@@ -272,7 +302,332 @@ fn unit(
         functions,
         globals,
         code,
+        abstracts: abstracts.list,
     }
+}
+
+/// A row of the lines of a function: from an offset of its code on, the
+/// code is that of a line of a file; of several rows at one offset, that
+/// of the highest priority counts (the last given of the same).
+type Row = (u64, i32, u32, u32);
+
+/// The priorities of the rows: the end of an inlined call (the deepest
+/// first), its start (the deepest last), a call.
+const ROW_END: i32 = 0;
+const ROW_START: i32 = 1 << 12;
+const ROW_CALL: i32 = 1 << 24;
+
+/// The rows of a function for its entry: (offset, line) in order, one at
+/// an offset, and the offsets where the file of the rows changes, if any
+/// is not `file`.
+fn settled_rows(mut rows: Vec<Row>, file: u32) -> (Vec<Settled>, Vec<Settled>) {
+    rows.sort_by_key(|r| (r.0, r.1));
+    let mut out: Vec<(u64, u32, u32)> = vec![];
+    for (at, _, f, line) in rows {
+        match out.last_mut() {
+            Some(last) if last.0 == at => *last = (at, f, line),
+            _ => out.push((at, f, line)),
+        }
+    }
+    let files = if out.iter().all(|r| r.1 == file) { vec![] } else { out.iter().map(|r| (r.0, r.1)).collect() };
+    (out.into_iter().map(|r| (r.0, r.2)).collect(), files)
+}
+
+/// An offset of the code and a line, or the index of a file.
+type Settled = (u64, u32);
+
+/// The functions inlined in the unit, each written once.
+#[derive(Default)]
+struct Abstracts {
+    list: Vec<dw::Abstract>,
+    of: HashMap<String, usize>,
+}
+
+impl Abstracts {
+    /// The abstract entry of a function: its name, its type, its
+    /// variables (parameters, then the others, as [`FunctionDebug::vars`]).
+    fn of(&mut self, fd: &FunctionDebug, types: &mut TypeTable) -> usize {
+        if let Some(&i) = self.of.get(&fd.name) {
+            return i;
+        }
+        let mut a = dw::Abstract {
+            name: fd.name.clone(),
+            external: fd.external,
+            file: fd.file,
+            line: fd.line,
+            ret: types.with(&fd.ret, fd.ret_quals),
+            ..Default::default()
+        };
+        // The scopes, as those of its inlined calls ([`scopes`]).
+        let written = written_scopes(fd, fd.vars.iter().filter(|v| !v.param).map(|v| v.scope));
+        let parent = |s: usize| fd.lines.parents.get(s).map_or(0, |&p| p as usize);
+        for (s, &w) in written.iter().enumerate().skip(1) {
+            if w == s {
+                a.scopes.push((s as u32, written[parent(s)] as u32));
+            }
+        }
+        for v in &fd.vars {
+            let var = dw::Variable {
+                name: v.name.clone(),
+                ty: types.with(&v.ty, v.quals).unwrap_or_else(|| types.plain(&v.ty)),
+                file: fd.file,
+                line: v.line,
+                location: dw::Location::None,
+                external: false,
+                origin: None,
+            };
+            if v.param {
+                a.params.push(var)
+            } else {
+                let scope = written.get(v.scope as usize).copied().unwrap_or(0);
+                a.locals.push((scope as u32, var))
+            }
+        }
+        self.list.push(a);
+        self.of.insert(fd.name.clone(), self.list.len() - 1);
+        self.list.len() - 1
+    }
+}
+
+/// What the entries of the calls inlined in a compiled function are made
+/// of ([`Function::inlined`]).
+struct Inlining<'a> {
+    info: &'a UnitDebug,
+    module: &'a ryvex_ir::Module,
+    f: &'a Function,
+    map: &'a FunctionMap,
+    place: &'a Places<'a>,
+    tracked: &'a HashMap<u32, Track>,
+    /// The function of each scope of the marks.
+    scope_fds: &'a [Option<&'a FunctionDebug>],
+}
+
+impl Inlining<'_> {
+    /// The calls inlined in scope `parent` (over `within`, the code of an
+    /// inlined call), at a depth of `depth` calls, with the rows of their
+    /// code: on the line of the callee from the start of each range, on
+    /// that of the call after it. A call without code is left out.
+    fn calls(
+        &self,
+        parent: u32,
+        within: Option<&[(u64, u64)]>,
+        depth: i32,
+        types: &mut TypeTable,
+        abstracts: &mut Abstracts,
+        rows: &mut Vec<Row>,
+    ) -> Vec<dw::Inlined> {
+        let mut out = vec![];
+        for (k, call) in self.f.inlined.iter().enumerate() {
+            let scope = k as u32 + 1;
+            if call.parent != parent {
+                continue;
+            }
+            let (Some(callee), Some(around)) =
+                (self.scope_fds.get(scope as usize).copied().flatten(), self.scope_fds[parent as usize])
+            else {
+                continue;
+            };
+            let mark = ryvex_ir::debug_var(scope, ryvex_ir::DEBUG_SCOPE_MARK).expect("a scope of the function");
+            let mut ranges: Vec<(u64, u64)> =
+                self.tracked.get(&mark).map(|t| t.iter().map(|s| (s.0, s.1)).collect()).unwrap_or_default();
+            if let Some(within) = within {
+                ranges = intersect(&ranges, within);
+            }
+            let ranges = merged(ranges);
+            if ranges.is_empty() {
+                continue;
+            }
+            for &(from, to) in &ranges {
+                rows.push((from, ROW_START + depth, callee.file, callee.line));
+                if to < self.map.size as u64 && call.line > 0 {
+                    rows.push((to, ROW_END - depth, around.file, call.line));
+                }
+            }
+            let origin = abstracts.of(callee, types);
+            let mut params = vec![];
+            let mut in_scope: Vec<ScopedVar> = vec![];
+            for (j, v) in callee.vars.iter().enumerate() {
+                let size = self.info.types.size(&v.ty);
+                let track = v
+                    .local
+                    .and_then(|l| ryvex_ir::debug_var(scope, l))
+                    .and_then(|var| self.tracked.get(&var))
+                    .map(|t| clipped(t, &ranges));
+                let location = match &v.place {
+                    Place::Slot(_) => match &track {
+                        Some(track) => dw::Location::List(self.place.list(track, size)),
+                        None => dw::Location::None,
+                    },
+                    Place::Symbol(s) if self.module.data.iter().any(|d| d.name == *s) => {
+                        dw::Location::Symbol(s.clone())
+                    }
+                    _ => dw::Location::None,
+                };
+                let var = dw::Variable {
+                    name: v.name.clone(),
+                    ty: 0,
+                    file: callee.file,
+                    line: v.line,
+                    location,
+                    external: false,
+                    origin: Some((origin, j)),
+                };
+                if v.param {
+                    params.push(var);
+                } else {
+                    let code = track.map(|t| t.iter().map(|s| (s.0, s.1)).collect()).unwrap_or_default();
+                    in_scope.push((v.scope, var, code));
+                }
+            }
+            let (locals, mut scopes) = scopes(self.f, callee, self.map, in_scope, true, Some(origin));
+            for s in &mut scopes {
+                cut_scope(s, &ranges);
+            }
+            let calls = self.calls(scope, Some(&ranges), depth + 1, types, abstracts, rows);
+            let inlined = nested(&mut scopes, calls);
+            out.push(dw::Inlined {
+                origin,
+                ranges,
+                call_file: around.file,
+                call_line: call.line,
+                call_column: call.column,
+                params,
+                locals,
+                scopes,
+                inlined,
+            });
+        }
+        out
+    }
+}
+
+/// The calls inlined in a function or in a call, each put in the scope of
+/// it, the deepest, that has the most of its code, cut to the code of that
+/// scope, and cut not to overlap those before it there: the entries of the
+/// code of a function make a tree, as debuggers read them.
+fn nested(scopes: &mut [dw::Scope], calls: Vec<dw::Inlined>) -> Vec<dw::Inlined> {
+    let mut out = vec![];
+    for call in calls {
+        if let Some(call) = placed(scopes, call) {
+            add_call(&mut out, call);
+        }
+    }
+    out
+}
+
+/// A call put in the deepest of scopes that has the most of its code;
+/// the call, if none has any.
+fn placed(scopes: &mut [dw::Scope], mut call: dw::Inlined) -> Option<dw::Inlined> {
+    let size = |r: &[(u64, u64)]| r.iter().map(|x| x.1 - x.0).sum::<u64>();
+    let best = scopes
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (size(&intersect(&call.ranges, &s.ranges)), std::cmp::Reverse(i)))
+        .max()
+        .filter(|b| b.0 > 0);
+    let Some(best) = best else {
+        return Some(call);
+    };
+    let scope = &mut scopes[best.1.0];
+    cut_call(&mut call, &scope.ranges);
+    if let Some(call) = placed(&mut scope.scopes, call) {
+        add_call(&mut scope.inlined, call);
+    }
+    None
+}
+
+/// A call added to those of a scope, without the code of those.
+fn add_call(calls: &mut Vec<dw::Inlined>, mut call: dw::Inlined) {
+    for other in calls.iter() {
+        let rest = without_ranges(&call.ranges, &other.ranges);
+        cut_call(&mut call, &rest);
+    }
+    if !call.ranges.is_empty() {
+        calls.push(call);
+    }
+}
+
+/// A call inlined, its scopes and the calls inside it, cut to ranges.
+fn cut_call(call: &mut dw::Inlined, within: &[(u64, u64)]) {
+    call.ranges = merged(intersect(&call.ranges, within));
+    for s in &mut call.scopes {
+        cut_scope(s, within);
+    }
+    for c in &mut call.inlined {
+        cut_call(c, within);
+    }
+}
+
+/// A scope, the scopes and the calls inside it, cut to ranges.
+fn cut_scope(scope: &mut dw::Scope, within: &[(u64, u64)]) {
+    scope.ranges = merged(intersect(&scope.ranges, within));
+    for s in &mut scope.scopes {
+        cut_scope(s, within);
+    }
+    for c in &mut scope.inlined {
+        cut_call(c, within);
+    }
+}
+
+/// The parts of ranges outside others (both in order).
+fn without_ranges(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = vec![];
+    for &(mut x, y) in a {
+        for &(u, v) in b {
+            if v <= x || u >= y {
+                continue;
+            }
+            if u > x {
+                out.push((x, u));
+            }
+            x = x.max(v);
+            if x >= y {
+                break;
+            }
+        }
+        if x < y {
+            out.push((x, y));
+        }
+    }
+    out
+}
+
+/// The parts of ranges inside others (both in order).
+fn intersect(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = vec![];
+    for &(x, y) in a {
+        for &(u, v) in b {
+            let (from, to) = (x.max(u), y.min(v));
+            if from < to {
+                out.push((from, to));
+            }
+        }
+    }
+    out
+}
+
+/// Ranges in order, those that touch or overlap made one.
+fn merged(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort();
+    let mut out: Vec<(u64, u64)> = vec![];
+    for (a, z) in ranges {
+        match out.last_mut() {
+            Some(m) if a <= m.1 => m.1 = m.1.max(z),
+            _ => out.push((a, z)),
+        }
+    }
+    out
+}
+
+/// The parts of a track inside ranges.
+fn clipped(track: &Track, ranges: &[(u64, u64)]) -> Track {
+    let mut out = vec![];
+    for &(x, y, what) in track {
+        for &(from, to) in intersect(&[(x, y)], ranges).iter() {
+            out.push((from, to, what));
+        }
+    }
+    out
 }
 
 /// Where the variable of the `size` low bytes of the value of parameter
@@ -365,6 +720,8 @@ impl State {
             DebugValue::Out => State::OUT,
             DebugValue::Unknown => State { value: Some(None), ..self },
             DebugValue::Value(_) | DebugValue::Const(..) => State { value: Some(Some(what)), ..self },
+            // The place of a call: no variable.
+            DebugValue::Line(..) => self,
         }
     }
 
@@ -394,7 +751,8 @@ fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Tr
     use ryvex_ir::analysis::Cfg;
     let mut vars: Vec<u32> = vec![];
     for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-        if let Inst::Debug(var, _) = f.inst(v)
+        if let Inst::Debug(var, what) = f.inst(v)
+            && !matches!(what, DebugValue::Line(..))
             && !vars.contains(var)
         {
             vars.push(*var);
@@ -414,7 +772,9 @@ fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Tr
     let at_end = |b: ryvex_ir::Block, start: &[State]| {
         let mut s = start.to_vec();
         for &v in &f.block(b).insts {
-            if let Inst::Debug(var, what) = *f.inst(v) {
+            if let Inst::Debug(var, what) = *f.inst(v)
+                && !matches!(what, DebugValue::Line(..))
+            {
                 let k = index(var);
                 s[k] = s[k].after(what);
             }
@@ -479,6 +839,9 @@ fn tracks(f: &Function, map: &FunctionMap, body: Option<u64>) -> HashMap<u32, Tr
         let mut last = from;
         for (i, &v) in insts.iter().enumerate() {
             let Inst::Debug(var, what) = *f.inst(v) else { continue };
+            if matches!(what, DebugValue::Line(..)) {
+                continue;
+            }
             let next = insts[i + 1..].iter().filter(|&&w| !f.inst(w).is_debug()).find_map(|w| inst_at.get(w));
             let at = next.or_else(|| term_at.get(&b)).copied().unwrap_or(to).clamp(last, to);
             last = at;
@@ -639,48 +1002,62 @@ type ScopedVar = (u32, dw::Variable, Vec<(u64, u64)>);
 
 /// The parts of the range from `a` to `z` outside the ranges `cut`.
 fn without(a: u64, z: u64, cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut parts = vec![(a, z)];
+    let mut parts = if a < z { vec![(a, z)] } else { vec![] };
     for &(x, y) in cut {
         parts = parts.into_iter().flat_map(|(a, z)| [(a, z.min(x)), (a.max(y), z)]).filter(|(a, z)| a < z).collect();
     }
     parts
 }
 
-/// A variable of a function: the scope it is declared in, its entry, and as lexical blocks of
-/// the variables given (with the scope each is declared in, and the code
-/// where it is in scope, with the optimizer), and the variables of its
-/// body. A scope that declares none is part of the scope around it. The
-/// code of a scope: without the optimizer, that of its instructions (and
-/// of the scopes inside it); with it, where one of its variables (or of
-/// the scopes inside it) is in scope, as the marks for the debugger say.
+/// For each scope of a function, the nearest scope around it (itself
+/// included) that is written: the body, or one that declares variables
+/// (`declared`: the scopes of its variables). A scope that declares none
+/// is part of the scope around it.
+fn written_scopes(fd: &FunctionDebug, declared: impl Iterator<Item = u32>) -> Vec<usize> {
+    let parents = &fd.lines.parents;
+    let n = parents.len().max(1);
+    let parent = |s: usize| parents.get(s).map_or(0, |&p| p as usize);
+    let mut kept = vec![false; n];
+    kept[0] = true;
+    for s in declared {
+        if (s as usize) < n {
+            kept[s as usize] = true;
+        }
+    }
+    (0..n)
+        .map(|mut s| {
+            while !kept[s] {
+                s = parent(s);
+            }
+            s
+        })
+        .collect()
+}
+
+/// The variables of the body of a function (or of an inlined call, whose
+/// scopes name those of the abstract entry `origin`), and as lexical
+/// blocks of the variables given (with the scope each is declared in, and
+/// the code where it is in scope, with the optimizer), and the variables
+/// of its body. The code of a scope: without the optimizer, that of its
+/// instructions (and of the scopes inside it); with it, where one of its
+/// variables (or of the scopes inside it) is in scope, as the marks for the
+/// debugger say.
 fn scopes(
     f: &Function,
     fd: &FunctionDebug,
     map: &FunctionMap,
     vars: Vec<ScopedVar>,
     optimized: bool,
+    origin: Option<usize>,
 ) -> (Vec<dw::Variable>, Vec<dw::Scope>) {
     let parents = &fd.lines.parents;
     let n = parents.len().max(1);
     let parent = |s: usize| parents.get(s).map_or(0, |&p| p as usize);
+    let written_scope = written_scopes(fd, vars.iter().map(|v| v.0));
     // The scopes written: those with variables, and the body.
-    let mut kept = vec![false; n];
-    kept[0] = true;
-    for (s, _, _) in &vars {
-        if (*s as usize) < n {
-            kept[*s as usize] = true;
-        }
-    }
+    let kept: Vec<bool> = (0..n).map(|s| written_scope[s] == s).collect();
     // The nearest scope written around a scope (itself included).
-    let written = |mut s: usize| {
-        while s >= n || !kept[s] {
-            if s >= n {
-                return 0;
-            }
-            s = parent(s);
-        }
-        s
-    };
+    let written = |s: usize| written_scope.get(s).copied().unwrap_or(0);
     let mut ranges: Vec<Vec<(u64, u64)>> = vec![vec![]; n];
     // A range of code in scope `s` is in each scope written around it.
     let add = |ranges: &mut Vec<Vec<(u64, u64)>>, s: usize, from: u64, to: u64| {
@@ -751,6 +1128,8 @@ fn scopes(
             ranges: std::mem::take(&mut ranges[s]),
             locals: std::mem::take(&mut locals[s]),
             scopes: inner.into_iter().map(|x| x.1).collect(),
+            origin: origin.map(|a| (a, s as u32)),
+            inlined: vec![],
         };
         built[s] = Some(scope);
     }
@@ -796,39 +1175,52 @@ fn rows(f: &Function, fd: &FunctionDebug, map: &FunctionMap) -> Vec<(u64, u32)> 
 /// first statement, after the code that stores its parameters in their
 /// slots (on the line of its name), as other compilers put it; with it,
 /// after the prologue and the code that receives the parameters (where
-/// their values are in the places the backend gave them), which gets a row
+/// their values are in the places the backend gave them, and the constants
+/// the optimizer put before the marks of the parameters), which gets a row
 /// on the line of the function when it has none of its own.
 fn prologue_end(
     f: &Function,
-    rows: &mut Vec<(u64, u32)>,
+    rows: &mut Vec<Row>,
     fd: &FunctionDebug,
     map: &FunctionMap,
     optimized: bool,
 ) -> Option<u64> {
     if !optimized {
-        let f = dw::Function { rows: rows.clone(), size: map.size as u64, ..Default::default() };
+        let rows = rows.iter().map(|r| (r.0, r.3)).collect();
+        let f = dw::Function { rows, size: map.size as u64, ..Default::default() };
         return dw::rows(&f).iter().map(|r| r.0).find(|&at| at > 0);
     }
     let received = |o: Origin| match o {
         Origin::Block(_) => true,
-        Origin::Inst(v) => v.index() < f.insts.len() && matches!(f.inst(v), Inst::Param(_) | Inst::Phi(_)),
+        Origin::Inst(v) => {
+            v.index() < f.insts.len()
+                && matches!(f.inst(v), Inst::Param(_) | Inst::Phi(_) | Inst::Iconst(_) | Inst::Fconst(_))
+        }
         Origin::Term(_) => false,
     };
     let body = map.places.iter().find(|p| !received(p.1)).or(map.places.first()).map(|p| p.0 as u64);
     let body = body.filter(|&at| at > 0 && at < map.size as u64)?;
     if !rows.iter().any(|r| r.0 == body) {
-        rows.push((body, fd.line));
+        rows.push((body, i32::MIN, fd.file, fd.line));
     }
     Some(body)
 }
 
 /// The rows of a function the optimizer changed: its line from its start,
-/// then each call on the line of a call of the source to the same function
-/// (the n-th in the order of the blocks of the IR on the n-th, the last
-/// when the optimizer added some), so that a backtrace shows the line of
-/// the call. The blocks of the IR keep the order of the source better than
-/// the code, where the backend may put the body of a loop after its exit.
-fn approximate_rows(f: &Function, fd: &FunctionDebug, map: &FunctionMap) -> Vec<(u64, u32)> {
+/// then each call on the line the mark of its place gives
+/// ([`ryvex_ir::DEBUG_CALL_MARK`]), in the file of the function of its scope
+/// (`file_of`: that of each scope of the marks). A call without such a mark
+/// is on the line of a call of the source to the same function (the n-th
+/// in the order of the blocks of the IR on the n-th, the last when the
+/// optimizer added some), so that a backtrace shows the line of the call.
+/// The blocks of the IR keep the order of the source better than the code,
+/// where the backend may put the body of a loop after its exit.
+fn approximate_rows(
+    f: &Function,
+    fd: &FunctionDebug,
+    map: &FunctionMap,
+    file_of: impl Fn(u32) -> Option<u32>,
+) -> Vec<Row> {
     let callee = |v: ryvex_ir::Value| match f.inst(v) {
         Inst::Call(name, ..) => Some(Some(name.as_str())),
         Inst::CallInd(..) => Some(None),
@@ -836,6 +1228,25 @@ fn approximate_rows(f: &Function, fd: &FunctionDebug, map: &FunctionMap) -> Vec<
     };
     let order: HashMap<ryvex_ir::Value, usize> =
         f.blocks.iter().flat_map(|b| &b.insts).enumerate().map(|(i, &v)| (v, i)).collect();
+    // The place each call has from the mark before it in its block, no
+    // other call between.
+    let mut sites: HashMap<ryvex_ir::Value, (u32, u32)> = HashMap::new();
+    for b in &f.blocks {
+        let mut last = None;
+        for &v in &b.insts {
+            match f.inst(v) {
+                Inst::Debug(var, DebugValue::Line(line, _)) => {
+                    last = Some((ryvex_ir::debug_var_parts(*var).0, *line));
+                }
+                inst if inst.is_call() => {
+                    if let Some(site) = last.take() {
+                        sites.insert(v, site);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // Where the code of each call starts.
     let mut first: HashMap<ryvex_ir::Value, u32> = HashMap::new();
     for &(at, origin) in &map.places {
@@ -849,18 +1260,22 @@ fn approximate_rows(f: &Function, fd: &FunctionDebug, map: &FunctionMap) -> Vec<
     let mut calls: Vec<(usize, u32, ryvex_ir::Value)> =
         first.into_iter().filter_map(|(v, at)| Some((*order.get(&v)?, at, v))).collect();
     calls.sort();
-    let mut out = vec![(0, fd.line)];
+    let mut out = vec![(0, i32::MIN, fd.file, fd.line)];
     let mut seen: HashMap<Option<&str>, usize> = HashMap::new();
     for (_, at, v) in calls {
         let Some(c) = callee(v) else { continue };
         let n = seen.entry(c).or_insert(0);
-        let same: Vec<u32> = fd.calls.iter().filter(|(name, _)| name.as_deref() == c).map(|(_, l)| *l).collect();
-        if let Some(&line) = same.get(*n).or(same.last()) {
-            out.push((at as u64, line));
+        let site = sites.get(&v).and_then(|&(scope, line)| Some((file_of(scope)?, line)));
+        if let Some((file, line)) = site {
+            out.push((at as u64, ROW_CALL, file, line));
+        } else {
+            let same: Vec<u32> = fd.calls.iter().filter(|(name, _)| name.as_deref() == c).map(|(_, l)| *l).collect();
+            if let Some(&line) = same.get(*n).or(same.last()) {
+                out.push((at as u64, ROW_CALL, fd.file, line));
+            }
         }
         *n += 1;
     }
-    out.sort_by_key(|r| r.0);
     out
 }
 
@@ -875,6 +1290,8 @@ struct TypeTable<'a> {
     others: Vec<(CType, TypeId)>,
     /// The types with qualifiers already written.
     qualified: Vec<((CType, Qualifiers), TypeId)>,
+    /// The names of types (`typedef`), by their index in the unit.
+    typedefs: HashMap<u32, TypeId>,
 }
 
 impl TypeTable<'_> {
@@ -902,6 +1319,22 @@ impl TypeTable<'_> {
         let key = (t.clone(), q);
         if let Some((_, id)) = self.qualified.iter().find(|(k, _)| *k == key) {
             return Some(*id);
+        }
+        // The name of a type, where the type it stands for is, with the
+        // qualifiers written with it.
+        if let Some(name) = q.name
+            && self.c.typedefs.get(name.id as usize).is_some_and(|d| d.ty.depth() == t.depth())
+        {
+            let mut id = self.typedef(name.id);
+            for (bit, qualifier) in
+                [(2, dw::Qualifier::Volatile), (1, dw::Qualifier::Const), (4, dw::Qualifier::Restrict)]
+            {
+                if name.quals & bit != 0 {
+                    id = self.add(dw::Type::Qualified { qualifier, of: Some(id) });
+                }
+            }
+            self.qualified.push((key, id));
+            return Some(id);
         }
         let mut id = match t {
             CType::Ptr(to) => {
@@ -934,6 +1367,22 @@ impl TypeTable<'_> {
         id
     }
 
+    /// The entry of the name of a type (`typedef`): what it stands for,
+    /// with its qualifiers and the name it was written with.
+    fn typedef(&mut self, id: u32) -> TypeId {
+        if let Some(&t) = self.typedefs.get(&id) {
+            return t;
+        }
+        let d = self.c.typedefs[id as usize].clone();
+        let name = d.name.to_string();
+        // Its place first: what it stands for may point to it.
+        let at = self.add(dw::Type::Typedef { name: name.clone(), of: None, file: d.file, line: d.line });
+        self.typedefs.insert(id, at);
+        let of = self.with(&d.ty, d.quals);
+        self.out[at] = dw::Type::Typedef { name, of, file: d.file, line: d.line };
+        at
+    }
+
     /// A type without qualifiers.
     fn plain(&mut self, t: &CType) -> TypeId {
         let t = t.unqualified();
@@ -954,7 +1403,8 @@ impl TypeTable<'_> {
             CType::Vla(of, _) => dw::Type::Array { of: self.of(of), count: None },
             CType::Func(f) => {
                 let ret = (!f.ret.is_void()).then(|| self.of(&f.ret));
-                dw::Type::Function { ret }
+                let params = f.params.iter().map(|p| self.of(p)).collect();
+                dw::Type::Function { ret, params, variadic: f.variadic }
             }
             // `void` as a type of its own: a byte, which no variable has.
             CType::Void => dw::Type::Base { name: "void".into(), size: 1, encoding: dw::DW_ATE_SIGNED },
@@ -1161,5 +1611,31 @@ mod tests {
         // The start of the function and its calls, on the lines of the
         // source that call the same function, in their order.
         assert_eq!(lines(SRC, ryvex_c::Level::O2), [2, 6, 8]);
+    }
+
+    /// The calls inlined make a tree with the blocks: each in the deepest
+    /// block with the most of its code, cut to it, the calls of a block
+    /// without the code of those before them.
+    #[test]
+    fn inlined_calls_in_blocks() {
+        assert_eq!(
+            without_ranges(&[(0, 10), (20, 30)], &[(2, 4), (8, 22), (25, 26)]),
+            [(0, 2), (4, 8), (22, 25), (26, 30)]
+        );
+        let call = |ranges: Vec<(u64, u64)>| dw::Inlined { ranges, ..Default::default() };
+        let block = |ranges: Vec<(u64, u64)>, scopes| dw::Scope { ranges, scopes, ..Default::default() };
+        let mut scopes = vec![block(vec![(0, 40)], vec![block(vec![(10, 20)], vec![])]), block(vec![(50, 60)], vec![])];
+        let calls = vec![call(vec![(12, 25)]), call(vec![(14, 18)]), call(vec![(45, 48)]), call(vec![(30, 52)])];
+        let out = nested(&mut scopes, calls);
+        let ranges = |calls: &[dw::Inlined]| calls.iter().map(|c| c.ranges.clone()).collect::<Vec<_>>();
+        assert_eq!(ranges(&out), [vec![(45, 48)]]);
+        assert_eq!(ranges(&scopes[0].scopes[0].inlined), [vec![(12, 20)]]);
+        assert_eq!(ranges(&scopes[0].inlined), [vec![(30, 40)]]);
+        assert!(scopes[1].inlined.is_empty());
+        // Inside the first, the second, cut out of it.
+        let mut scopes = vec![block(vec![(10, 20)], vec![])];
+        let out = nested(&mut scopes, vec![call(vec![(12, 18)]), call(vec![(14, 19)])]);
+        assert!(out.is_empty());
+        assert_eq!(ranges(&scopes[0].inlined), [vec![(12, 18)], vec![(18, 19)]]);
     }
 }

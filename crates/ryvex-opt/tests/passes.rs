@@ -790,6 +790,75 @@ b0:
     assert!(m2.function("max").is_none());
 }
 
+/// The marks for the debugger of an inlined function stay, in a scope of
+/// their own: the call it was is listed with the place of the call (from
+/// the mark before it, which goes), its variables are numbered in that
+/// scope, and the scope opens at the start of its code and closes, with
+/// its variables, where it returned. The text and the binary form keep
+/// them, and the code is that of the same program without marks.
+#[test]
+fn inline_keeps_the_marks_of_the_callee() {
+    let text = |marks: bool| {
+        let m = |s: &str| if marks { format!("  {s}\n") } else { String::new() };
+        format!(
+            "fn @twice(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+{}{}  v1:i64 = add v0, v0
+{}  ret v1
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:i64 = iconst 4
+{}  v1:i64 = call @twice(v0)
+  ret v1
+}}",
+            m("debug 0, declared"),
+            m("debug 0, v0"),
+            m("debug 1, v1"),
+            m(&format!("debug {}, line 7:12", DEBUG_CALL_MARK)),
+        )
+    };
+    let m = apply_module(&text(true), inline::run);
+    let f = main_of(&m);
+    assert_eq!(count(f, |i| matches!(i, Inst::Call(..))), 0, "{f}");
+    assert_eq!(f.inlined, vec![InlinedCall { callee: "twice".into(), parent: 0, line: 7, column: 12 }], "{f}");
+    let marks: Vec<(u32, u32, DebugValue)> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|&v| match f.inst(v) {
+            Inst::Debug(var, what) => {
+                let (scope, n) = debug_var_parts(*var);
+                Some((scope, n, *what))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!marks.iter().any(|m| matches!(m.2, DebugValue::Line(..))), "{f}");
+    assert_eq!(marks.first().copied(), Some((1, DEBUG_SCOPE_MARK, DebugValue::Declared)), "{f}");
+    assert_eq!(marks.last().copied(), Some((1, DEBUG_SCOPE_MARK, DebugValue::Out)), "{f}");
+    for n in [0, 1] {
+        assert!(marks.iter().any(|m| (m.0, m.1) == (1, n) && matches!(m.2, DebugValue::Value(_))), "{f}");
+        assert!(marks.contains(&(1, n, DebugValue::Out)), "{f}");
+    }
+    verify::module(&m).unwrap();
+    let again = parse::module(&m.to_string()).unwrap();
+    assert_eq!(again.function("main").unwrap().inlined, f.inlined);
+    assert_eq!(again.to_string(), m.to_string());
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 8);
+    // The pipeline: the same code as without marks.
+    let mut with = parse::module(&text(true)).unwrap();
+    let mut without = parse::module(&text(false)).unwrap();
+    optimize(&mut with, Level::O2);
+    optimize(&mut without, Level::O2);
+    assert_eq!(with.functions.len(), without.functions.len());
+    for (a, b) in with.functions.iter().zip(&without.functions) {
+        assert_eq!(a.without_debug().0.to_string(), b.to_string(), "{with}");
+    }
+}
+
 /// A function says whether it may be inlined: `noinline` keeps every call
 /// of a small function, at every round of `optimize`; `alwaysinline` has a
 /// large one inlined where its size alone would keep the calls.
