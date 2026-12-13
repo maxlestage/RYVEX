@@ -154,6 +154,7 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
     }
     // See [`lower::result_locs`].
+    ryvex_codegen::prepare::refuse_dynamic_stack(f, "ARMv7")?;
     ryvex_codegen::results::refuse(f, "ARMv7", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);

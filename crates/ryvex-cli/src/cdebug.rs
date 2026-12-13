@@ -388,6 +388,8 @@ impl TypeTable<'_> {
                 dw::Type::Pointer { size: pointer, to }
             }
             CType::Array(of, count) => dw::Type::Array { of: self.of(of), count: *count },
+            // An array of variable length: its length is not described.
+            CType::Vla(of, _) => dw::Type::Array { of: self.of(of), count: None },
             CType::Func(f) => {
                 let ret = (!f.ret.is_void()).then(|| self.of(&f.ret));
                 dw::Type::Function { ret }

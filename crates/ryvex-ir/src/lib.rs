@@ -605,6 +605,19 @@ pub enum Inst {
         size: u32,
         align: u32,
     },
+    /// The address of `size` bytes of the stack (an `i64` known when the
+    /// program runs), aligned to `align` (a power of two): reserved each
+    /// time the instruction runs, they live until the function returns or a
+    /// `stackrestore` gives back a level saved before them. Their contents
+    /// are unspecified until they are written. The C of variable length
+    /// arrays and of `alloca` (see [`Inst::StackSave`]).
+    Alloca(Value, u32),
+    /// The level of the stack, a `ptr`: what [`Inst::StackRestore`] gives
+    /// back.
+    StackSave,
+    /// Frees the memory of the `alloca`s run since the `stacksave` that gave
+    /// this level (the end of the scope of a variable length array).
+    StackRestore(Value),
     /// The address of a function or a data object.
     Addr(String),
     /// A call by name; the result type is the instruction's. When the flag
@@ -659,6 +672,7 @@ impl Inst {
             | Inst::Iconst(_)
             | Inst::Fconst(_)
             | Inst::Slot { .. }
+            | Inst::StackSave
             | Inst::Addr(_)
             | Inst::LandingPad { .. }
             | Inst::TypeId(_)
@@ -672,6 +686,8 @@ impl Inst {
             | Inst::Load(a, _)
             | Inst::Copy(a)
             | Inst::Result(a, _)
+            | Inst::Alloca(a, _)
+            | Inst::StackRestore(a)
             | Inst::RetExtra(_, a) => f(*a),
             Inst::Select(a, b, c) => {
                 f(*a);
@@ -695,6 +711,7 @@ impl Inst {
             | Inst::Iconst(_)
             | Inst::Fconst(_)
             | Inst::Slot { .. }
+            | Inst::StackSave
             | Inst::Addr(_)
             | Inst::LandingPad { .. }
             | Inst::TypeId(_)
@@ -708,6 +725,8 @@ impl Inst {
             | Inst::Load(a, _)
             | Inst::Copy(a)
             | Inst::Result(a, _)
+            | Inst::Alloca(a, _)
+            | Inst::StackRestore(a)
             | Inst::RetExtra(_, a) => f(a),
             Inst::Select(a, b, c) => {
                 f(a);
@@ -731,7 +750,9 @@ impl Inst {
     }
 
     /// Whether the instruction does more than compute its result: removing it
-    /// or moving it could change what the program does.
+    /// or moving it could change what the program does. The instructions of
+    /// the stack (`alloca`, `stacksave`, `stackrestore`) move the stack
+    /// pointer: none is moved across another, nor taken out of a loop.
     pub fn has_side_effects(&self) -> bool {
         matches!(
             self,
@@ -742,6 +763,9 @@ impl Inst {
                 | Inst::Sys(..)
                 | Inst::RetExtra(..)
                 | Inst::LandingPad { .. }
+                | Inst::Alloca(..)
+                | Inst::StackSave
+                | Inst::StackRestore(_)
         )
     }
 
@@ -892,6 +916,18 @@ pub struct Function {
 }
 
 impl Function {
+    /// Whether the function moves its stack pointer while it runs: it
+    /// has an `alloca` (memory of the stack of a size known when the program
+    /// runs) or a `stackrestore`. A backend gives such a function a frame
+    /// that does not depend on the stack pointer, and the inliner leaves it
+    /// a function of its own.
+    pub fn uses_dynamic_stack(&self) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|&v| matches!(self.inst(v), Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_)))
+    }
+
     pub fn new(name: impl Into<String>, params: Vec<Type>, ret: Option<Type>) -> Function {
         Function {
             name: name.into(),

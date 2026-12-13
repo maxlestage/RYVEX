@@ -5,11 +5,14 @@
 //! `ryvex cc`).
 //!
 //! Every option is honoured, or accepted where it changes nothing RYVEX
-//! does (the warnings, `-fPIC` on code linked without PIE...), or refused
-//! with its name: none is dropped in a way that would change the program.
-//! What the C library and the other objects need at link time is the
-//! business of the system C compiler, which links (RYVEX writes alone the
-//! executables of a single C file that use nothing from the C library).
+//! does (the warnings, `-march=`...), or refused with its name: none is
+//! dropped in a way that would change the program. What the C library and
+//! the other objects need at link time is the business of the system C
+//! compiler, which links (RYVEX writes alone the executables of a single C
+//! file that use nothing from the C library). `-fPIC` and `-fPIE` make
+//! position-independent code on x86-64 and AArch64 Linux
+//! ([`ryvex_codegen::pic`]), which `-shared` and `-pie` link into a shared
+//! library and an executable of position.
 //!
 //! RYVEX does not define `__GNUC__` (nor `__clang__`): a compiler that
 //! defines it is expected to have the extensions of GNU C, and the headers
@@ -22,6 +25,7 @@
 //! try-compile work but that has no compile features (`C_STANDARD` passes
 //! no option, `target_compile_features` is refused by CMake).
 
+use ryvex_codegen::pic::Model;
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::path::{Path, PathBuf};
 
@@ -53,10 +57,14 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    function in its frame (-O1 and above: the lines of the calls);
                    -g0 none; accepted with no effect on the other targets
   -w, -W..., -pedantic...  accepted: RYVEX gives errors, no warnings
-  -fPIC, -fpic, -fPIE, -fpie
-                   accepted for the objects of executables (linked without PIE):
-                   the code is not position-independent, -shared and -pie are refused
-  -fno-common, -fcommon, -fvisibility=..., -ffunction-sections, -fdata-sections,
+  -fPIC, -fpic     position-independent code for a shared library (x86-64 and
+                   AArch64 Linux): what another module may define is reached through
+                   the GOT, calls through the PLT, no relocation of text
+  -fPIE, -fpie     position-independent code for an executable of position (-pie)
+  -fno-pic, -fno-PIE...   code of a fixed address (the default)
+  -fvisibility=hidden|default   the symbols a unit defines are hidden (STV_HIDDEN)
+                   unless __attribute__((visibility(\"default\"))) says otherwise
+  -fno-common, -fcommon, -ffunction-sections, -fdata-sections,
   -fno-strict-aliasing, -fwrapv, -fno-strict-overflow (RYVEX's IR wraps and has no
   type-based aliasing), -fno-omit-frame-pointer, -fstack-protector..., -fcf-protection...,
   -fstack-clash-protection, -fno-plt, -flto, -ffast-math, -fno-math-errno,
@@ -73,7 +81,10 @@ gcc, clang or ryvex-cc to the ryvex executable):
   -T SCRIPT, -nostdlib, -nostartfiles, -nodefaultlibs, objects, archives
                    to the system C compiler, which links (CC unless it is RYVEX,
                    else cc, gcc or clang of the path; RYVEX_SYSTEM_CC chooses)
-  -shared, -pie, -static-pie   refused: RYVEX's code is not position-independent
+  -shared, -pie    a shared library, an executable of position: linked by the system
+                   C compiler, the C files of the command compiled as with -fPIC
+                   (-fPIE for -pie); -no-pie (the default) an executable of fixed
+                   address; -static-pie is refused
   --version, -v, -dumpmachine, -dumpversion
   -print-...       asked of the system C compiler (the files of the link are its own)
 
@@ -168,6 +179,38 @@ pub struct Line {
     /// `-dM` (with `-E`): the macros defined at the end, instead of the
     /// text.
     pub dump_macros: bool,
+    /// `-fPIC`, `-fpic`: code for a shared library; `-fPIE`, `-fpie`: for an
+    /// executable of position; the last one counts, `-fno-pic`... undo it.
+    pub model: Model,
+    /// `-fvisibility=hidden`: the symbols a unit defines are hidden unless
+    /// it says otherwise.
+    pub hidden_by_default: bool,
+    /// What the link makes: `-shared`, `-pie`, or an executable of fixed
+    /// address (the default, and `-no-pie`).
+    pub output: Output,
+}
+
+/// What a link makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Output {
+    /// An executable of fixed address (`-no-pie`).
+    #[default]
+    Executable,
+    /// An executable of position (`-pie`), loaded at a random address.
+    Pie,
+    /// A shared library (`-shared`).
+    Shared,
+}
+
+impl Output {
+    /// The option of the system C compiler that links it.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Output::Executable => "-no-pie",
+            Output::Pie => "-pie",
+            Output::Shared => "-shared",
+        }
+    }
 }
 
 impl Line {
@@ -372,14 +415,6 @@ fn value(args: &mut std::collections::VecDeque<String>, flag: &str, joined: &str
 
 /// The options `-f...` accepted because they change nothing RYVEX does.
 const NO_EFFECT_F: &[&str] = &[
-    "PIC",
-    "pic",
-    "PIE",
-    "pie",
-    "no-PIC",
-    "no-pic",
-    "no-PIE",
-    "no-pie",
     "common",
     "no-common",
     "function-sections",
@@ -458,7 +493,6 @@ const NO_EFFECT_F: &[&str] = &[
 /// The options `-f...=VALUE` (or `-f...` with a prefix) accepted with no
 /// effect.
 const NO_EFFECT_F_PREFIX: &[&str] = &[
-    "visibility=",
     "lto=",
     "cf-protection=",
     "diagnostics-",
@@ -495,6 +529,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         help: false,
         debug: false,
         dump_macros: false,
+        model: Model::Static,
+        hidden_by_default: false,
+        output: Output::Executable,
     };
     let mut args: std::collections::VecDeque<String> = args.into();
     // `-x c` until `-x none`.
@@ -533,14 +570,20 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 o.define("_REENTRANT");
                 line.inputs.push(Input::Link(a));
             }
-            "-static" | "-rdynamic" | "-s" | "-nostdlib" | "-nostartfiles" | "-nodefaultlibs" | "-static-libgcc"
-            | "-no-pie" | "-nopie" => line.inputs.push(Input::Link(a)),
-            "-shared" | "-pie" | "-static-pie" => {
-                return Err(format!(
-                    "{a}: RYVEX's code is not position-independent; it makes objects and executables, not shared \
-                     libraries or PIE"
-                ));
+            "-static" | "-rdynamic" | "-s" | "-nostdlib" | "-nostartfiles" | "-nodefaultlibs" | "-static-libgcc" => {
+                line.inputs.push(Input::Link(a))
             }
+            "-no-pie" | "-nopie" => line.output = Output::Executable,
+            "-pie" => line.output = Output::Pie,
+            "-shared" => line.output = Output::Shared,
+            "-static-pie" => {
+                return Err("-static-pie: RYVEX links executables of position with the dynamic linker (-pie), \
+                            not without it"
+                    .into());
+            }
+            "-fPIC" | "-fpic" => line.model = Model::Pic,
+            "-fPIE" | "-fpie" => line.model = Model::Pie,
+            "-fno-PIC" | "-fno-pic" | "-fno-PIE" | "-fno-pie" => line.model = Model::Static,
             "-Xlinker" | "-u" | "-T" | "-e" => {
                 let v = value(&mut args, &a, "")?;
                 line.inputs.push(Input::Link(a));
@@ -691,6 +734,13 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             _ if a.starts_with("-march=") || a.starts_with("-mtune=") || a.starts_with("-mcpu=") => {}
             "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             _ if a.starts_with("-ffreestanding") => freestanding = true,
+            _ if a.starts_with("-fvisibility=") => {
+                line.hidden_by_default = match &a["-fvisibility=".len()..] {
+                    "hidden" | "internal" => true,
+                    "default" | "protected" => false,
+                    _ => return Err(format!("{a}: the visibility is default, hidden, internal or protected")),
+                }
+            }
             "-fsigned-char" | "-funsigned-char" | "-fno-signed-char" | "-fno-unsigned-char" => {
                 let signed = matches!(a.as_str(), "-fsigned-char" | "-fno-unsigned-char");
                 if signed != ryvex_c::parse::char_is_signed(o.target()) {
@@ -963,11 +1013,28 @@ mod tests {
         let link: Vec<&str> = l.link_args().collect();
         assert_eq!(link, ["a.o", "-L.", "-lz", "-Wl,--as-needed", "-pthread"]);
         for refused in
-            [&["-S", "a.c"][..], &["-shared", "a.o"], &["-fsanitize=address"], &["-mavx2"], &["x.s"], &["-std=c23"]]
+            [&["-S", "a.c"][..], &["-static-pie", "a.o"], &["-fsanitize=address"], &["-mavx2"], &["x.s"], &["-std=c23"]]
         {
             assert!(parse(args(refused)).is_err(), "{refused:?}");
         }
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
+        assert!(parse(args(&["-fvisibility=secret", "a.c"])).is_err());
+    }
+
+    #[test]
+    fn position_independent_code_and_outputs() {
+        use ryvex_codegen::pic::Model;
+        let l = parse(args(&["-c", "-fPIC", "-fvisibility=hidden", "a.c"])).unwrap();
+        assert_eq!((l.model, l.hidden_by_default, l.output), (Model::Pic, true, Output::Executable));
+        let l = parse(args(&["-fPIC", "-fno-pic", "-fvisibility=default", "a.c"])).unwrap();
+        assert_eq!((l.model, l.hidden_by_default), (Model::Static, false));
+        assert_eq!(parse(args(&["-fpie", "-c", "a.c"])).unwrap().model, Model::Pie);
+        assert_eq!(parse(args(&["-shared", "a.o", "-o", "liba.so"])).unwrap().output, Output::Shared);
+        let l = parse(args(&["-pie", "a.c"])).unwrap();
+        assert_eq!(l.output, Output::Pie);
+        assert_eq!(l.link_args().count(), 0);
+        assert_eq!(parse(args(&["-pie", "-no-pie", "a.c"])).unwrap().output, Output::Executable);
+        assert_eq!(Output::Shared.flag(), "-shared");
     }
 
     #[test]

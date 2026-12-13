@@ -118,7 +118,18 @@ pub(crate) fn of_unit(
                 (Place::Slot(s), Some(f)) if param && l.ty.is_scalar() => steady(f, *s, unit.types.size(&l.ty)),
                 _ => None,
             };
-            vars.push(VarDebug { name: l.name.to_string(), ty: l.ty.clone(), line: l.loc.line, param, place, steady });
+            vars.push(VarDebug {
+                name: l.name.to_string(),
+                // An array of variable length: its slot holds its address.
+                ty: match &l.ty {
+                    Type::Vla(e, _) => Type::Ptr(e.clone()),
+                    t => t.clone(),
+                },
+                line: l.loc.line,
+                param,
+                place,
+                steady,
+            });
         }
         for g in &unit.globals {
             if let Some(name) = static_local(g, &def.name) {

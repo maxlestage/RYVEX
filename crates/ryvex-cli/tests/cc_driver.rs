@@ -339,8 +339,9 @@ fn queries_and_refusals() {
     dir.write("a.c", "int main(void) { return 0; }\n");
     for (args, named) in [
         (&["-S", "a.c"][..], "-S"),
-        (&["-shared", "a.c"], "-shared"),
-        (&["-pie", "a.c"], "-pie"),
+        (&["-static-pie", "a.c"], "-static-pie"),
+        (&["--target=riscv64-linux-gnu", "-shared", "a.c"], "-shared"),
+        (&["-fvisibility=secret", "a.c"], "-fvisibility=secret"),
         (&["-fsanitize=address", "a.c"], "-fsanitize=address"),
         (&["-mavx2", "a.c"], "-mavx2"),
         (&["-std=c23", "a.c"], "-std=c23"),
@@ -372,9 +373,7 @@ fn queries_and_refusals() {
             "-Wno-unused",
             "-w",
             "-pedantic",
-            "-fPIC",
             "-fno-common",
-            "-fvisibility=hidden",
             "-ffunction-sections",
             "-fdata-sections",
             "-fstack-protector-strong",
@@ -392,6 +391,180 @@ fn queries_and_refusals() {
     // -fsyntax-only writes nothing.
     done(&dir, &["-fsyntax-only", "a.c"]);
     assert!(!dir.path("a.out").exists());
+}
+
+const SHARED_LIB: &str = r#"#include <stdio.h>
+#include <string.h>
+int counter = 1;
+/* Run when the library is loaded. */
+__attribute__((constructor)) static void setup(void) { counter = 5; }
+static int hidden_static = 7;
+__attribute__((visibility("hidden"))) int helper(int x) { return x * 2; }
+static int (*fp)(int) = helper;
+const char *const names[] = {"zero", "one", "two"};
+int lib_add(int a, int b) { counter++; return a + b + hidden_static + fp(1); }
+const char *lib_name(int i) { return names[i]; }
+int lib_strlen(const char *s) { return (int)strlen(s); }
+int *lib_counter(void) { return &counter; }
+int (*lib_fn(void))(int, int) { return lib_add; }
+void lib_print(const char *s) { printf("lib: %s %d\n", s, counter); fflush(stdout); }
+"#;
+
+const SHARED_MAIN: &str = r#"#include <stdio.h>
+int lib_add(int, int);
+const char *lib_name(int);
+int lib_strlen(const char *);
+int *lib_counter(void);
+int (*lib_fn(void))(int, int);
+void lib_print(const char *);
+extern int counter;
+int main(void) {
+    int sum = lib_add(1, 2);
+    printf("%d %s %d %d\n", sum, lib_name(2), lib_strlen("hello"), *lib_counter());
+    int same = lib_fn() == lib_add;
+    int more = lib_fn()(3, 4);
+    printf("%d %d %d\n", counter, same, more);
+    lib_print("x");
+    return 0;
+}
+"#;
+
+const SHARED_DLOPEN: &str = r#"#include <dlfcn.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { printf("dlopen: %s\n", dlerror()); return 1; }
+    int (*add)(int, int) = (int (*)(int, int))dlsym(h, "lib_add");
+    const char *(*name)(int) = (const char *(*)(int))dlsym(h, "lib_name");
+    int *counter = (int *)dlsym(h, "counter");
+    void *helper = dlsym(h, "helper");
+    int sum = add(2, 3);
+    printf("%d %s %d %s\n", sum, name(1), *counter, helper ? "visible" : "hidden");
+    return dlclose(h);
+}
+"#;
+
+/// What `readelf` says of a file.
+fn readelf(dir: &TempDir, args: &[&str]) -> String {
+    let out = Command::new("readelf").args(args).current_dir(&dir.0).output().unwrap();
+    assert!(out.status.success(), "readelf {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Runs a program of the directory with its libraries beside it.
+fn run_with_libs(dir: &TempDir, exe: &str, args: &[&str]) -> (i32, String) {
+    let out =
+        Command::new(dir.path(exe)).args(args).env("LD_LIBRARY_PATH", &dir.0).current_dir(&dir.0).output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Shared libraries and executables of position (-fPIC, -shared, -pie,
+/// visibility): a library of RYVEX used by a program of the system's
+/// compiler and the other way round, opened by dlopen, without relocations
+/// of the text, and a program of position that ASLR moves.
+#[test]
+fn shared_libraries_and_executables_of_position() {
+    if !can_build() || !installed("readelf") {
+        eprintln!("skipped: needs the system's C compiler and readelf");
+        return;
+    }
+    if std::env::consts::ARCH != "x86_64" {
+        eprintln!("skipped: checked on x86-64");
+        return;
+    }
+    let dir = TempDir::new("shared");
+    dir.write("lib.c", SHARED_LIB);
+    dir.write("main.c", SHARED_MAIN);
+    dir.write("dl.c", SHARED_DLOPEN);
+    let want = "12 two 5 6\n7 1 16\nlib: x 7\n";
+    // The relocations the linkers expect of position-independent code.
+    done(&dir, &["-fPIC", "-O2", "-c", "lib.c", "-o", "lib.o"]);
+    let relocs = readelf(&dir, &["-rW", "lib.o"]);
+    for (kind, symbol) in
+        [("R_X86_64_REX_GOTPCRELX", "counter"), ("R_X86_64_PLT32", "printf"), ("R_X86_64_REX_GOTPCRELX", "stdout")]
+    {
+        assert!(relocs.lines().any(|l| l.contains(kind) && l.contains(symbol)), "{kind} {symbol}:\n{relocs}");
+    }
+    assert!(!relocs.contains("R_X86_64_32"), "{relocs}");
+    let symbols = readelf(&dir, &["-sW", "lib.o"]);
+    assert!(symbols.lines().any(|l| l.contains("HIDDEN") && l.ends_with(" helper")), "{symbols}");
+    // A library of RYVEX, a program of cc.
+    done(&dir, &["-shared", "lib.o", "-o", "libryvex.so"]);
+    let dynamic = readelf(&dir, &["-dW", "libryvex.so"]);
+    assert!(!dynamic.contains("TEXTREL"), "{dynamic}");
+    let exported = readelf(&dir, &["--dyn-syms", "-W", "libryvex.so"]);
+    assert!(exported.contains(" lib_add") && !exported.contains(" helper"), "{exported}");
+    let gcc = Command::new("cc").args(["main.c", "-L.", "-lryvex", "-o", "main_cc"]).current_dir(&dir.0).status();
+    assert!(gcc.unwrap().success());
+    assert_eq!(run_with_libs(&dir, "main_cc", &[]), (0, want.to_string()));
+    // A library of cc, a program of position of RYVEX.
+    let lib = Command::new("cc").args(["-fPIC", "-shared", "lib.c", "-o", "libcc.so"]).current_dir(&dir.0).status();
+    assert!(lib.unwrap().success());
+    done(&dir, &["-pie", "-O2", "main.c", "-L.", "-lcc", "-o", "main_pie"]);
+    let header = readelf(&dir, &["-hW", "main_pie"]);
+    assert!(header.contains("DYN"), "{header}");
+    assert!(!readelf(&dir, &["-dW", "main_pie"]).contains("TEXTREL"));
+    assert_eq!(run_with_libs(&dir, "main_pie", &[]), (0, want.to_string()));
+    // -shared compiles its C files as -fPIC; -fvisibility=hidden hides
+    // what the attributes do not show.
+    done(&dir, &["-shared", "-fvisibility=hidden", "lib.c", "-o", "libhidden.so"]);
+    let exported = readelf(&dir, &["--dyn-syms", "-W", "libhidden.so"]);
+    assert!(!exported.contains(" lib_add") && !exported.contains(" counter"), "{exported}");
+    // dlopen and dlsym, from programs of both.
+    done(&dir, &["dl.c", "-ldl", "-o", "dl_ryvex"]);
+    let gcc = Command::new("cc").args(["dl.c", "-ldl", "-o", "dl_cc"]).current_dir(&dir.0).status();
+    assert!(gcc.unwrap().success());
+    for exe in ["dl_ryvex", "dl_cc"] {
+        for lib in ["./libryvex.so", "./libcc.so"] {
+            assert_eq!(run_with_libs(&dir, exe, &[lib]), (0, "14 one 6 hidden\n".to_string()), "{exe} {lib}");
+        }
+    }
+    // Constructors and destructors.
+    dir.write(
+        "init.c",
+        "#include <stdio.h>\nstatic int ready;\n__attribute__((constructor(101))) static void setup(void) { ready = 42; }\n\
+         __attribute__((destructor)) static void done(void) { printf(\"bye\\n\"); }\n\
+         int main(void) { printf(\"%d\\n\", ready); return 0; }\n",
+    );
+    done(&dir, &["-pie", "init.c", "-o", "init"]);
+    assert_eq!(run(&dir, "init"), (0, "42\nbye\n".to_string()));
+    // ASLR moves a program of position at each run, where the system
+    // randomizes.
+    dir.write("where.c", "#include <stdio.h>\nint main(void) { printf(\"%p\\n\", (void *)main); return 0; }\n");
+    done(&dir, &["-pie", "where.c", "-o", "where"]);
+    let randomized = std::fs::read_to_string("/proc/sys/kernel/randomize_va_space").is_ok_and(|s| s.trim() != "0");
+    let places: std::collections::HashSet<String> = (0..4).map(|_| run(&dir, "where").1).collect();
+    if randomized {
+        assert!(places.len() > 1, "{places:?}");
+    }
+}
+
+/// Position-independent code for AArch64: the relocations of the global
+/// offset table, and a shared library that `ld.lld` links without
+/// relocations of the text.
+#[test]
+fn aarch64_position_independent_code() {
+    if !installed("readelf") || !installed("ld.lld") {
+        return;
+    }
+    let dir = TempDir::new("pic-a64");
+    dir.write("lib.c", SHARED_LIB);
+    done(&dir, &["--target=aarch64-linux-gnu", "-fPIC", "-O2", "-c", "lib.c", "-o", "lib.o"]);
+    let relocs = readelf(&dir, &["-rW", "lib.o"]);
+    for (kind, symbol) in [
+        ("R_AARCH64_ADR_GOT_PAGE", "counter"),
+        ("R_AARCH64_LD64_GOT_LO12_NC", "counter"),
+        ("R_AARCH64_ADR_GOT_PAGE", "stdout"),
+        ("R_AARCH64_CALL26", "printf"),
+    ] {
+        assert!(relocs.lines().any(|l| l.contains(kind) && l.contains(symbol)), "{kind} {symbol}:\n{relocs}");
+    }
+    assert!(!relocs.contains("R_AARCH64_ABS64") || relocs.contains(".rela.data.rel.ro"), "{relocs}");
+    let lld = Command::new("ld.lld").args(["-shared", "lib.o", "-o", "lib.so"]).current_dir(&dir.0).output().unwrap();
+    assert!(lld.status.success(), "{}", String::from_utf8_lossy(&lld.stderr));
+    assert!(!readelf(&dir, &["-dW", "lib.so"]).contains("TEXTREL"));
+    let exported = readelf(&dir, &["--dyn-syms", "-W", "lib.so"]);
+    assert!(exported.contains(" lib_add") && !exported.contains(" helper"), "{exported}");
 }
 
 /// Real projects, when `RYVEX_TOOLCHAIN_SRC` names where their sources are:

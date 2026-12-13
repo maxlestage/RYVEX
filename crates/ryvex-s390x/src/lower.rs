@@ -385,6 +385,7 @@ impl Lower<'_> {
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             // The exception leaves %r6, and the selector %r7 when it is read.
+            I::Alloca(..) | I::StackSave | I::StackRestore(_) => unreachable!("refused before lowering"),
             I::LandingPad { .. } => {
                 self.e(Inst::Landing);
                 let d = self.reg(v);

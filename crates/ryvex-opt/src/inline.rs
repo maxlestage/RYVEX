@@ -128,12 +128,21 @@ struct Facts {
     slot_bytes: u32,
     /// Whether it has slots (of any size).
     slots: bool,
+    /// [`Function::uses_dynamic_stack`]: such a callee is not inlined, the
+    /// memory it takes from the stack is given back only when it returns.
+    dynamic_stack: bool,
 }
 
 impl Facts {
     fn of(f: &Function) -> Facts {
         let slots = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Slot { .. }));
-        Facts { size: f.size(), uses_unwind: f.uses_unwind(), slot_bytes: slot_bytes(f), slots }
+        Facts {
+            size: f.size(),
+            uses_unwind: f.uses_unwind(),
+            slot_bytes: slot_bytes(f),
+            slots,
+            dynamic_stack: f.uses_dynamic_stack(),
+        }
     }
 }
 
@@ -259,7 +268,7 @@ fn find_site(
         let Inst::Call(name, args, _) = f.inst(v) else { return None };
         let &j = index.get(name)?;
         let g = &m.functions[j];
-        if j == i || recursive[j] || g.blocks.is_empty() || g.inline == Inline::Never {
+        if j == i || recursive[j] || g.blocks.is_empty() || g.inline == Inline::Never || facts[j].dynamic_stack {
             return None;
         }
         if f.invoke_call(b) == Some(v)

@@ -200,6 +200,7 @@ fn narrow(t: Type) -> bool {
 pub(crate) fn compile<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Function) -> Result<CompiledFunction> {
     let exported = f.linkage == Linkage::Export || f.name == "main";
     ryvex_codegen::unwind::refuse(f, "WebAssembly")?;
+    ryvex_codegen::prepare::refuse_dynamic_stack(f, "WebAssembly")?;
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
     let n = f.blocks.len();
@@ -744,6 +745,7 @@ impl Emitter<'_, '_> {
         match f.inst(v) {
             Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop => return,
             Inst::LandingPad { .. } | Inst::TypeId(_) => unreachable!("refused"),
+            Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) => unreachable!("refused"),
             Inst::Iconst(x) => match valtype(t) {
                 ValType::I64 => self.i64c(*x as i64),
                 _ => self.i32c(*x as u32 as i32),

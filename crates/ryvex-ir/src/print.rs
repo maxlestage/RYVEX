@@ -213,6 +213,9 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         }
         Inst::TypeId(t) => format!("typeid {}", sym(t)),
         Inst::Nop => "nop".into(),
+        Inst::Alloca(size, align) => format!("alloca {size}, {align}"),
+        Inst::StackSave => "stacksave".into(),
+        Inst::StackRestore(level) => format!("stackrestore {level}"),
     }
 }
 

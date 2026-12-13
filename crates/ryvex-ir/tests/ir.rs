@@ -528,3 +528,57 @@ fn the_relocations_relative_to_the_image() {
     assert_eq!(parse::module(&printed).unwrap(), m);
     assert_eq!(ryvex_ir::binary::read_module(&ryvex_ir::binary::module(&m)).unwrap(), m);
 }
+
+/// Memory of the stack of a size known when the program runs: `alloca`,
+/// and the level of the stack kept and set back around a loop. The text
+/// and the binary form keep them, the verifier checks their types, and the
+/// interpreter gives the memory back at `stackrestore`.
+const DYNAMIC_STACK: &str = "fn @sum(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v2:i64 = iconst 8
+  v12:i64 = iconst 1
+  v3:ptr = stacksave
+  jump b1
+b1:
+  v4:i64 = phi [b0: v1], [b2: v9]
+  v5:i64 = phi [b0: v1], [b2: v10]
+  stackrestore v3
+  v6:i8 = icmp slt v4, v0
+  br v6, b2, b3
+b2:
+  v7:i64 = mul v4, v2
+  v8:ptr = alloca v7, 32
+  store v4, v8
+  v11:i64 = load v8
+  v9:i64 = add v4, v12
+  v10:i64 = add v5, v11
+  jump b1
+b3:
+  ret v5
+}
+";
+
+#[test]
+fn memory_of_the_stack_taken_when_the_program_runs() {
+    let m = parse::module(DYNAMIC_STACK).unwrap();
+    verify::module(&m).unwrap();
+    let text = m.to_string();
+    assert!(text.contains("v8:ptr = alloca v7, 32\n") && text.contains("stackrestore v3\n"), "{text}");
+    assert_eq!(parse::module(&text).unwrap(), m);
+    let f = &m.functions[0];
+    assert!(f.uses_dynamic_stack());
+    assert_eq!(&binary::read(&binary::function(f)).unwrap(), f);
+    // 0 + 1 + 2 + ... : each turn takes 8 * i bytes and gives them back.
+    let out = interp::run(&m, "sum", &[1000], 10_000_000).unwrap();
+    assert_eq!(out.code, (0..1000).sum::<i64>());
+    for (bad, why) in [
+        ("v8:ptr = alloca v7, 32", "v8:ptr = alloca v7, 24"),
+        ("v8:ptr = alloca v7, 32", "v8:i64 = alloca v7, 32"),
+        ("v3:ptr = stacksave", "v3:i64 = stacksave"),
+    ] {
+        let wrong = parse::module(&DYNAMIC_STACK.replace(bad, why)).unwrap();
+        assert!(verify::module(&wrong).is_err(), "{why}");
+    }
+}

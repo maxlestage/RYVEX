@@ -116,6 +116,11 @@ pub enum ExprKind {
     SysExit(Box<Expr>),
     /// Stops the program (`__builtin_trap`, `__builtin_unreachable`).
     Trap,
+    /// `alloca(size)`, `__builtin_alloca` and
+    /// `__builtin_alloca_with_align`: memory of the stack, of the size given
+    /// (an `unsigned long`), aligned to the bytes given (16 at least), until
+    /// the function returns.
+    Alloca(Box<Expr>, u64),
     /// A builtin function computed in place, its operands converted to the
     /// types it wants.
     Builtin(Builtin, Vec<Expr>),
@@ -185,8 +190,18 @@ pub enum Stmt {
     Expr(Expr),
     /// Initializations of locals, in order: the local, and its initializer
     /// (the object is zeroed first when it has one).
+    /// A local of an array type of variable length ([`Type::Vla`])
+    /// declared there takes its memory from the stack, of the size its
+    /// hidden local holds by then: until the end of the block that declares
+    /// it, or the next turn of a loop around it.
+    ///
+    /// [`Type::Vla`]: crate::types::Type::Vla
     Decl(Vec<(u32, Option<Init>)>),
     Block(Vec<Stmt>),
+    /// Statements in order, in the scope of the statement around: a
+    /// declaration whose types have sizes computed when the program runs
+    /// (those computations, then the locals).
+    Seq(Vec<Stmt>),
     If(Expr, Box<Stmt>, Option<Box<Stmt>>),
     While(Expr, Box<Stmt>),
     DoWhile(Box<Stmt>, Expr),
@@ -267,4 +282,14 @@ pub struct Unit {
     /// of a library of Windows, reached through the address the loader
     /// writes for each (`__imp_name`).
     pub dllimports: HashSet<Rc<str>>,
+    /// The functions and variables of file scope whose declarations say
+    /// their visibility, by symbol: `true` for `hidden` (and `internal`),
+    /// `false` for `default` (and `protected`). The others have the
+    /// visibility of the command line (`-fvisibility=`).
+    pub visibility: HashMap<Rc<str>, bool>,
+    /// The functions declared `__attribute__((constructor))` (`false`) or
+    /// `destructor` (`true`), by symbol: their addresses go to
+    /// `.init_array` or `.fini_array`, which the C library runs before
+    /// `main` and after it.
+    pub inits: Vec<(Rc<str>, bool)>,
 }

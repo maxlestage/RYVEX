@@ -343,6 +343,24 @@ pub enum Inst {
         rets: Vec<Reg>,
     },
     Brk,
+    /// Memory of the stack of `size` bytes (a register the instruction
+    /// overwrites), aligned to `align`: sp goes down by the size rounded to
+    /// 16 bytes (and more for an alignment above 16), and `dst` is the
+    /// address above the outgoing arguments, which stay at sp. The frame of
+    /// such a function is reached through x29 ([`Frame::fp_based`]).
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `mov dst, sp`: the level of the stack.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `mov sp, src`: the stack back to a level read before.
+    WriteSp {
+        src: Reg,
+    },
     /// The start of a landing block: no code. The unwinder comes here with
     /// the exception in x0 and the selector in x1.
     Landing,
@@ -490,6 +508,12 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(X0), Def);
                 f(&mut Reg::phys(X1), Def)
             }
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
         }
     }
 
@@ -535,22 +559,44 @@ pub struct Frame {
     /// The block the epilogue starts, after the last block of the function,
     /// where every `ret` goes (Windows); `None` when each `ret` has its own.
     pub epilogue: Option<usize>,
+    /// The function moves sp ([`Inst::StackAlloc`]): its frame is reached
+    /// from x29, which points `size` bytes above where sp was after the
+    /// prologue, and its outgoing arguments take `outgoing` bytes at sp.
+    pub fp_based: bool,
+    pub outgoing: u32,
 }
 
 impl Frame {
     /// A frame with nothing in it.
     pub fn empty() -> Frame {
-        Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], save_base: 0, size: 0, args_at: 16, epilogue: None }
+        Frame {
+            slot_offsets: vec![],
+            spill_base: 0,
+            saved: vec![],
+            save_base: 0,
+            size: 0,
+            args_at: 16,
+            epilogue: None,
+            fp_based: false,
+            outgoing: 0,
+        }
     }
 }
 
 impl Frame {
     /// The base register and offset of a place of the frame.
     pub fn place(&self, at: FrameRef) -> (u8, i64) {
-        match at {
-            FrameRef::Slot(i) => (SP, self.slot_offsets[i as usize] as i64),
-            FrameRef::Spill(i) => (SP, self.spill_base as i64 + 8 * i as i64),
-        }
+        let off = match at {
+            FrameRef::Slot(i) => self.slot_offsets[i as usize] as i64,
+            FrameRef::Spill(i) => self.spill_base as i64 + 8 * i as i64,
+        };
+        self.from_base(off)
+    }
+
+    /// The base register and offset of what is `off` bytes above sp after
+    /// the prologue: sp, or x29 in a function that moves sp.
+    pub fn from_base(&self, off: i64) -> (u8, i64) {
+        if self.fp_based { (FP, off - self.size as i64) } else { (SP, off) }
     }
 }
 
@@ -734,7 +780,8 @@ impl Asm {
         for (i, &r) in frame.saved.iter().enumerate() {
             let m = if r >= V0 { Mem::D } else { Mem::X };
             let rt = Asm::reg_num(Reg::phys(r));
-            self.mem(m, true, rt, SP as u32, frame.save_base as i64 + 8 * i as i64);
+            let (base, off) = frame.from_base(frame.save_base as i64 + 8 * i as i64);
+            self.mem(m, true, rt, base as u32, off);
         }
         let at = self.code.len() as u32;
         self.unwind.cfi.push((at, Cfi::Remember));
@@ -790,8 +837,27 @@ impl Asm {
             Inst::Store { m, src, base, off } => self.mem(*m, false, Asm::reg_num(*src), gpr(*base), *off as i64),
             Inst::AddrFrame { dst, at } => {
                 let (base, off) = frame.place(*at);
-                self.add_any(false, gpr(*dst), base as u32, off as u64)
+                self.add_any(off < 0, gpr(*dst), base as u32, off.unsigned_abs())
             }
+            Inst::StackAlloc { size, align, dst } => {
+                let (n, d) = (gpr(*size), gpr(*dst));
+                // The size rounded to 16, with room to align above 16.
+                let extra = (*align).max(16) as u64 - 16;
+                self.add_any(false, n, n, 15 + extra);
+                self.w(bfm(false, true, n, n, 4, 63)); // lsr n, n, #4
+                self.w(bfm(false, true, n, n, 60, 59)); // lsl n, n, #4
+                self.w(add_ext(true, SP as u32, SP as u32, n)); // sub sp, sp, n
+                self.add_any(false, d, SP as u32, frame.outgoing as u64);
+                if *align > 16 {
+                    let k = align.trailing_zeros();
+                    self.add_any(false, d, d, *align as u64 - 1);
+                    self.w(bfm(false, true, d, d, k, 63)); // lsr d, d, #k
+                    self.w(bfm(false, true, d, d, 64 - k, 63 - k)); // lsl d, d, #k
+                }
+            }
+            // mov dst, sp; mov sp, src.
+            Inst::ReadSp { dst } => self.w(add_imm(true, false, gpr(*dst), SP as u32, 0, false)),
+            Inst::WriteSp { src } => self.w(add_imm(true, false, SP as u32, gpr(*src), 0, false)),
             Inst::LoadFrame { float, dst, at } => {
                 let (base, off) = frame.place(*at);
                 self.mem(if *float { Mem::D } else { Mem::X }, true, Asm::reg_num(*dst), base as u32, off)

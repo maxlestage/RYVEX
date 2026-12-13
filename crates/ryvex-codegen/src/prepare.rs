@@ -48,6 +48,20 @@ impl Prepared {
     }
 }
 
+/// Refuses a function that moves its stack pointer while it runs
+/// ([`Function::uses_dynamic_stack`]: `alloca`, `stacksave`,
+/// `stackrestore`), for a backend that does not compile those.
+pub fn refuse_dynamic_stack(f: &Function, target: &str) -> crate::Result<()> {
+    if f.uses_dynamic_stack() {
+        return Err(crate::Error(format!(
+            "@{}: memory of the stack of a size known when the program runs (alloca, variable length arrays) \
+             is not compiled for {target}",
+            f.name
+        )));
+    }
+    Ok(())
+}
+
 /// Splits every edge from a block with several successors to a block with phis.
 pub fn split_phi_edges(f: &mut Function) {
     let n = f.blocks.len();

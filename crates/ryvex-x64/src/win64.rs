@@ -280,6 +280,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         }
         None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
     };
+    ryvex_codegen::prepare::refuse_dynamic_stack(f, "x86-64 Windows")?;
     ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {
         lower::result_regs_for(conv, Conv::Win64, types).is_some()
     })?;
@@ -290,7 +291,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     // The frame, below rbp: saved registers, slots, spills; at the bottom,
     // the arguments of the calls, and the 32 bytes each call leaves its callee.
     let saved: Vec<u8> = WIN64_CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
-    let mut frame = Frame { slot_offsets: vec![], spill_base: 0, saved, size: 0 };
+    let mut frame = Frame { slot_offsets: vec![], spill_base: 0, saved, size: 0, outgoing: lowered.outgoing };
     let mut off = -(frame.saved_size() as i64);
     for &(size, align) in &lowered.slots {
         off -= size as i64;

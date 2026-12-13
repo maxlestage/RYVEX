@@ -443,6 +443,24 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// Memory of the stack of `size` bytes (a register the instruction
+    /// overwrites), aligned to `align`: rsp goes down by the size rounded to
+    /// 16 bytes (and more for an alignment above 16), and `dst` is the
+    /// address above the outgoing arguments, which stay at rsp. The frame
+    /// of the function is reached through rbp, which does not move.
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `mov dst, rsp`: the level of the stack.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `mov rsp, src`: the stack back to a level read before.
+    WriteSp {
+        src: Reg,
+    },
     /// Unsigned 64-bit integer to float. `src` is kept (read and written).
     CvtU64F {
         double: bool,
@@ -577,6 +595,12 @@ impl MachInst for Inst {
                 f(t1, Def);
                 f(t2, Def)
             }
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
         }
     }
 
@@ -655,6 +679,9 @@ pub struct Frame {
     /// (which only the Windows convention wants saved).
     pub saved: Vec<u8>,
     pub size: u32,
+    /// The bytes of the outgoing arguments at rsp, a multiple of 16 in a
+    /// function that moves rsp ([`Inst::StackAlloc`]).
+    pub outgoing: u32,
 }
 
 impl Frame {
@@ -1230,6 +1257,22 @@ impl Asm {
                 }
             }
             Inst::Ud2 => self.code.extend_from_slice(&[0x0f, 0x0b]),
+            Inst::StackAlloc { size, align, dst } => {
+                // The size rounded to 16, with room to align above 16.
+                let extra = (*align).max(16) as i32 - 16;
+                self.alu_imm(Alu::Add as u8, Size::Q, *size, 15 + extra);
+                self.alu_imm(Alu::And as u8, Size::Q, *size, -16);
+                // sub rsp, size
+                self.rr(None, true, &[0x29], *size, Reg::phys(RSP), false);
+                self.lea(Size::Q, *dst, Reg::phys(RSP), None, frame.outgoing as i32);
+                if *align > 16 {
+                    self.alu_imm(Alu::Add as u8, Size::Q, *dst, *align as i32 - 1);
+                    self.alu_imm(Alu::And as u8, Size::Q, *dst, -(*align as i32));
+                }
+            }
+            // mov dst, rsp; mov rsp, src.
+            Inst::ReadSp { dst } => self.rr(None, true, &[0x89], Reg::phys(RSP), *dst, false),
+            Inst::WriteSp { src } => self.rr(None, true, &[0x89], *src, Reg::phys(RSP), false),
             Inst::MovF { dst, src } => {
                 if dst != src {
                     self.rex(false, xmm(*dst), xmm(*src), false);
@@ -1482,7 +1525,7 @@ mod tests {
 
     fn one(inst: Inst) -> Vec<u8> {
         let mut asm = Asm::new(0);
-        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0 };
+        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
         asm.emit(&inst, &frame, None);
         asm.code
     }
@@ -1523,7 +1566,7 @@ mod tests {
     /// are where the code before puts them.
     #[test]
     fn jumps_off_the_boundaries_of_32_bytes() {
-        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0 };
+        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
         let r = Reg::phys;
         let pair = [Inst::Cmp { s: Size::Q, a: r(R8), b: r(RCX) }, Inst::Jcc { cc: Cc::B, target: 0 }];
         let jump = [Inst::Jmp { target: 0 }];
@@ -1558,7 +1601,7 @@ mod tests {
     /// jump that grows may make another one grow.
     #[test]
     fn short_jumps_where_they_reach() {
-        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0 };
+        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
         // Block 0: `jmp` to block 2 (forward), block 1: `gap` bytes of NOPs,
         // then `jne` back to block 0; block 2: `ret`.
         let write = |gap: usize, long: Vec<bool>| {

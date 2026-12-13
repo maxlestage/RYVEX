@@ -115,8 +115,11 @@ fn compile_function_unwind(
     off &= !7;
     let spill_base = off;
     off -= 8 * alloc.spill_slots as i32;
-    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size };
+    // A function that moves rsp keeps its outgoing arguments at rsp, the
+    // memory of its `alloca`s above them: 16 bytes of them at a time.
+    let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
+    let size = ((-off) as u32 + outgoing).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing };
 
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map, ()) = assemble(&lowered.code.blocks, &placement, &frame, |asm| {
@@ -277,13 +280,34 @@ impl Backend for X64 {
 
     /// The object has, after the data of the module, the unwinding tables
     /// of its functions (see [`ryvex_codegen::unwind`]).
+    ///
+    /// Position-independent code ([`ryvex_codegen::pic`]) reads the address
+    /// of each symbol that another module may define from the global offset
+    /// table: a `lea` of it becomes a `mov` from its entry.
     fn compile(&self, module: &Module) -> Result<Object> {
         let defined = defined_symbols(module);
+        let position = ryvex_codegen::pic::current();
+        let local: HashSet<&str> = module
+            .functions
+            .iter()
+            .filter(|f| f.linkage == Linkage::Local)
+            .map(|f| f.name.as_str())
+            .chain(module.data.iter().filter(|d| d.linkage == Linkage::Local).map(|d| d.name.as_str()))
+            .collect();
+        let through_got = |lowered: &mut lower::Lowered| {
+            for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                if let Inst::LeaSym { dst, sym } = inst
+                    && position.through_got(sym, defined.contains(sym.as_str()), local.contains(sym.as_str()))
+                {
+                    *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+                }
+            }
+        };
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "x86_64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile_function_unwind(f, &|name| defined.contains(name), &|_| {})))
+            .map(|f| reuse.unwinding(f, || compile_function_unwind(f, &|name| defined.contains(name), &through_got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();

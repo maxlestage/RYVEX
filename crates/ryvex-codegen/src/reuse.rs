@@ -10,7 +10,9 @@
 //! of the module for it: for each symbol the function names, whether the
 //! module defines it, as a function (its signature and attributes) or as
 //! data (its size, alignment, section, whether it is writable), and the
-//! layout of the code the build asks for ([`crate::layout`]). Nothing else
+//! layout of the code the build asks for ([`crate::layout`]) and, for
+//! position-independent code, its model and the symbols hidden
+//! ([`crate::pic`]). Nothing else
 //! of the module reaches the code of a function; the object is then made
 //! from the functions as always (the tables of unwinding of the whole module
 //! included), and is the same, byte for byte, as without a cache.
@@ -168,10 +170,15 @@ impl<'m> Reuse<'m> {
         // last or not, as the level of the build says.
         let layout = [crate::layout::current().key()];
         let parts: &[&[u8]] = &[b"ryvex-codegen", self.backend.as_bytes(), &binary::function(f), &w.bytes, &layout];
+        // Position-independent code, and the symbols hidden: nothing for
+        // the code of a fixed address, whose keys stay those of before.
+        let position = crate::pic::current().key();
+        let position: &[&[u8]] = if position.is_empty() { &[] } else { &[b"position", &position] };
+        let parts = [parts, position].concat();
         if self.context.is_empty() {
-            reuse::key(parts)
+            reuse::key(&parts)
         } else {
-            reuse::key(&[parts, &[b"context".as_slice(), &self.context]].concat())
+            reuse::key(&[&parts[..], &[b"context".as_slice(), &self.context]].concat())
         }
     }
 

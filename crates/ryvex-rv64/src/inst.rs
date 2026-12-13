@@ -326,6 +326,23 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// Memory from the stack: `size` bytes (rounded up to 16; the register
+    /// is written), above the outgoing arguments, its address in `dst`
+    /// aligned to `align` (16 at least). The frame is addressed from s0,
+    /// which the function keeps.
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `dst = sp`.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `sp = src`.
+    WriteSp {
+        src: Reg,
+    },
     /// Any 64-bit constant, in up to 8 instructions.
     LoadImm {
         dst: Reg,
@@ -520,6 +537,12 @@ impl MachInst for Inst {
             Inst::LoadImm { dst, .. } | Inst::LeaFrame { dst, .. } | Inst::LeaSym { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
             Inst::Load { dst, base, .. } | Inst::FLoad { dst, base, .. } => {
                 f(base, Use);
                 f(dst, Def)
@@ -586,6 +609,9 @@ pub struct Frame {
     /// Saved registers, at `s0 - 24 - 8 * i` (ra and s0 are above them).
     pub saved: Vec<u8>,
     pub size: u32,
+    /// The bytes of the outgoing arguments, at the bottom of the stack:
+    /// memory taken from the stack when the program runs is above them.
+    pub outgoing: u32,
 }
 
 impl Frame {
@@ -962,6 +988,21 @@ impl Asm {
                 self.store_w(if *double { Width::D } else { Width::S }, r(src), r(base), *off)
             }
             Inst::LeaFrame { dst, at } => self.add_off(r(dst), S0, frame.offset(*at)),
+            Inst::StackAlloc { size, align, dst } => {
+                let (n, d) = (r(size), r(dst));
+                let extra = align.saturating_sub(16) as i32;
+                self.add_off(n, n, 15 + extra);
+                self.alu_imm(ImmOp::Andi, n, n, -16);
+                self.alu(AluOp::Sub, SP, SP, n);
+                self.add_off(d, SP, frame.outgoing as i32);
+                if *align > 16 {
+                    self.add_off(d, d, *align as i32 - 1);
+                    self.li(AT, -(*align as i64));
+                    self.alu(AluOp::And, d, d, AT);
+                }
+            }
+            Inst::ReadSp { dst } => self.mv(r(dst), SP),
+            Inst::WriteSp { src } => self.mv(SP, r(src)),
             Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), S0, frame.offset(*at)),
             Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), S0, frame.offset(*at)),
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, *off),

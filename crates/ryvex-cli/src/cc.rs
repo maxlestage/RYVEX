@@ -187,8 +187,11 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         return Err("-o names one object: with -c, one C file (each of several gets FILE.o)".into());
     }
     // A program of several files, or with other objects, libraries or
-    // options of the linker, is linked by the system C compiler.
-    let system_link = line.stage == Stage::Link && (sources.len() > 1 || !link_args.is_empty());
+    // options of the linker, is linked by the system C compiler; so are
+    // shared libraries and executables of position.
+    let system_link = line.stage == Stage::Link
+        && (sources.len() > 1 || !link_args.is_empty() || line.output != driver::Output::Executable);
+    let model = position_model(&line, target)?;
     if system_link {
         if link.as_ref().is_some_and(|r| r.direct) {
             crate::linkopt::refuse(&link, "the C files of a program are linked by the system C compiler")?;
@@ -251,6 +254,10 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         } else {
             optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
             let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
+            // Position-independent code, and the symbols hidden, for the
+            // objects of Linux.
+            let position = ryvex_codegen::pic::Position::new(model, compiled.hidden(line.hidden_by_default));
+            let _position = Positioned::new(position);
             if system_link {
                 objects.push(object_of(&compiled, target, &incremental, debug)?);
             } else {
@@ -369,15 +376,66 @@ fn unit_files(pre: &ryvex_c::Preprocessed) -> Vec<(String, PathBuf)> {
     pre.files().filter(|(name, _)| !name.starts_with('<')).map(|(n, p)| (n.to_string(), p.to_path_buf())).collect()
 }
 
+/// The model of the code of the C files of a command: that of `-fPIC` or
+/// `-fPIE`, or the one a link asks (`-shared`: a shared library, `-pie`: an
+/// executable of position) when it asks more. RYVEX makes
+/// position-independent code for x86-64 and AArch64 Linux; elsewhere
+/// `-fPIC` and `-fPIE` stay without effect (the objects are for
+/// executables of fixed address), and a link that needs them is refused.
+fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Model, String> {
+    use ryvex_codegen::pic::Model;
+    let needed = match (line.stage, line.output) {
+        (Stage::Link, driver::Output::Shared) => Model::Pic,
+        (Stage::Link, driver::Output::Pie) => Model::Pie,
+        _ => Model::Static,
+    };
+    let model = match (line.model, needed) {
+        (Model::Pic, _) | (_, Model::Pic) => Model::Pic,
+        (Model::Pie, _) | (_, Model::Pie) => Model::Pie,
+        _ => Model::Static,
+    };
+    let supported = target.os == Os::Linux && matches!(target.arch, Arch::X86_64 | Arch::Aarch64);
+    if supported {
+        return Ok(model);
+    }
+    if needed != Model::Static {
+        return Err(format!(
+            "{}: RYVEX makes position-independent code for x86-64 and AArch64 Linux, not for {}",
+            line.output.flag(),
+            target.name()
+        ));
+    }
+    Ok(Model::Static)
+}
+
+/// [`ryvex_codegen::pic::with`] for the rest of a scope: the position of
+/// the code compiled on this thread until it is dropped.
+struct Positioned(std::rc::Rc<ryvex_codegen::pic::Position>);
+
+impl Positioned {
+    fn new(position: ryvex_codegen::pic::Position) -> Positioned {
+        let before = ryvex_codegen::pic::current();
+        ryvex_codegen::pic::set(position);
+        Positioned(before)
+    }
+}
+
+impl Drop for Positioned {
+    fn drop(&mut self) {
+        ryvex_codegen::pic::set((*self.0).clone());
+    }
+}
+
 /// Links a program with the system C compiler: the objects of the C files
 /// where the files were on the command line, the other objects, archives
-/// and options of the linker where they were. RYVEX's code is not
-/// position-independent: the executable is not a PIE.
+/// and options of the linker where they were. The output is what the
+/// command asks: an executable of fixed address (`-no-pie`), an executable
+/// of position (`-pie`) or a shared library (`-shared`).
 fn link_system(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::Request>) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("ryvex-cc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let result = (|| {
-        let mut args: Vec<std::ffi::OsString> = vec!["-no-pie".into()];
+        let mut args: Vec<std::ffi::OsString> = vec![line.output.flag().into()];
         let mut objects = objects.iter().enumerate();
         for input in &line.inputs {
             match input {
@@ -510,6 +568,11 @@ fn encode_unit(c: &ryvex_c::Compiled) -> Vec<u8> {
         w.str(name);
         w.uint(*named as u64);
     }
+    w.uint(c.visibility.len() as u64);
+    for (name, hidden) in &c.visibility {
+        w.str(name);
+        w.bool(*hidden);
+    }
     w.bytes
 }
 
@@ -521,7 +584,12 @@ fn decode_unit(bytes: &[u8]) -> Option<ryvex_c::Compiled> {
     for _ in 0..n {
         variadic.push((r.str().ok()?, r.uint().ok()? as usize));
     }
-    r.at_end().then_some(ryvex_c::Compiled { module, variadic })
+    let n = r.count().ok()?;
+    let mut visibility = Vec::with_capacity(n);
+    for _ in 0..n {
+        visibility.push((r.str().ok()?, r.bool().ok()?));
+    }
+    r.at_end().then_some(ryvex_c::Compiled { module, variadic, visibility })
 }
 
 /// The options of the preprocessor and the files it read for a unit, by

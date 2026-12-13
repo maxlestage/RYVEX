@@ -142,12 +142,12 @@ impl Parser {
         }
         match &e.ty {
             // The elements of a volatile array are volatile.
-            Type::Array(elem, _) if e.volatile => {
+            Type::Array(elem, _) | Type::Vla(elem, _) if e.volatile => {
                 let ty = Type::ptr_to((**elem).clone(), true);
                 let loc = e.loc;
                 mk(ExprKind::Decay(bx(e)), ty, loc)
             }
-            Type::Array(..) | Type::Func(_) => {
+            Type::Array(..) | Type::Vla(..) | Type::Func(_) => {
                 let ty = e.ty.decay();
                 let loc = e.loc;
                 mk(ExprKind::Decay(bx(e)), ty, loc)
@@ -248,6 +248,36 @@ impl Parser {
         }
     }
 
+    /// The size of what a pointer points to when it is an array of
+    /// variable length: its hidden local, as a value of the type of the
+    /// differences of pointers.
+    fn elem_size_at_run(&self, ptr: &Type, loc: Loc) -> Option<Expr> {
+        let Some(Type::Vla(_, id)) = ptr.pointee() else { return None };
+        let local = mk(ExprKind::Local(*id), self.size_type(), loc);
+        Some(self.cast(local, &self.ptrdiff_type()))
+    }
+
+    /// An index scaled by the size of what a pointer points to, when only
+    /// the program knows it: the index times it, and 1 for the scale.
+    fn scaled(&self, ptr: &Type, i: Expr, size: u64) -> (Expr, u64) {
+        match self.elem_size_at_run(ptr, i.loc) {
+            Some(s) => {
+                let (ty, loc) = (i.ty.clone(), i.loc);
+                (mk(ExprKind::Binary(BinOp::Mul, bx(i), bx(s)), ty, loc), 1)
+            }
+            None => (i, size),
+        }
+    }
+
+    /// Evaluates the sizes of the types read since `mark` before `e`.
+    pub(super) fn with_sizes(&mut self, mark: usize, e: Expr) -> Expr {
+        let sizes: Vec<Expr> = self.pending_sizes.drain(mark..).collect();
+        sizes.into_iter().rev().fold(e, |e, size| {
+            let (ty, loc) = (e.ty.clone(), e.loc);
+            mk(ExprKind::Comma(bx(size), bx(e)), ty, loc)
+        })
+    }
+
     // --- Expressions by precedence ---
 
     pub(super) fn expr(&mut self) -> Result<Expr> {
@@ -294,6 +324,7 @@ impl Parser {
             let size = self.elem_size(&ty);
             let index = self.ptrdiff_type();
             let rhs = self.cast(rhs, &index);
+            let (rhs, size) = self.scaled(&ty, rhs, size);
             return Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), index, size), ty, loc));
         }
         let integer_only = matches!(op, BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
@@ -380,6 +411,10 @@ impl Parser {
             "+" | "-" if a.ty.is_pointer() || b.ty.is_pointer() => {
                 if op == "-" && a.ty.is_pointer() && b.ty.is_pointer() {
                     let size = self.elem_size(&a.ty);
+                    if let Some(s) = self.elem_size_at_run(&a.ty, loc) {
+                        let bytes = mk(ExprKind::PtrDiff(bx(a), bx(b), 1), self.ptrdiff_type(), loc);
+                        return Ok(mk(ExprKind::Binary(BinOp::Div, bx(bytes), bx(s)), self.ptrdiff_type(), loc));
+                    }
                     return Ok(mk(ExprKind::PtrDiff(bx(a), bx(b), size), self.ptrdiff_type(), loc));
                 }
                 let (p, i) = if a.ty.is_pointer() { (a, b) } else { (b, a) };
@@ -397,6 +432,7 @@ impl Parser {
                     i = mk(ExprKind::Unary(UnOp::Neg, bx(i)), index, l);
                 }
                 let ty = p.ty.clone();
+                let (i, size) = self.scaled(&ty, i, size);
                 return Ok(mk(ExprKind::PtrAdd(bx(p), bx(i), size), ty, loc));
             }
             _ => {}
@@ -449,6 +485,16 @@ impl Parser {
 
     fn cast_expr(&mut self) -> Result<Expr> {
         if self.is("(") && self.type_start_at(1) {
+            let mark = self.pending_sizes.len();
+            let e = self.cast_expr_typed()?;
+            return Ok(self.with_sizes(mark, e));
+        }
+        self.unary()
+    }
+
+    /// A cast or a compound literal, from its `(`.
+    fn cast_expr_typed(&mut self) -> Result<Expr> {
+        {
             let loc = self.loc();
             self.pos += 1;
             let ty = self.type_name()?;
@@ -472,9 +518,8 @@ impl Parser {
             }
             let mut c = self.cast(e, &ty);
             c.loc = loc;
-            return Ok(c);
+            Ok(c)
         }
-        self.unary()
     }
 
     fn type_start_at(&self, k: usize) -> bool {
@@ -485,6 +530,9 @@ impl Parser {
     }
 
     fn compound_literal(&mut self, ty: Type, loc: Loc) -> Result<Expr> {
+        if ty.is_vla() {
+            return err(loc, "a compound literal of variable length");
+        }
         if self.fctx.is_none() {
             let sym = self.fresh(".L.compound");
             let (init, ty) = self.initializer(ty)?;
@@ -577,6 +625,7 @@ impl Parser {
             match &*t.text {
                 "sizeof" => {
                     self.pos += 1;
+                    let mark = self.pending_sizes.len();
                     let ty = if self.is("(") && self.type_start_at(1) {
                         self.pos += 1;
                         let ty = self.type_name()?;
@@ -595,8 +644,13 @@ impl Parser {
                         t if !self.types.is_complete(t) => {
                             return err(loc, format!("sizeof of an incomplete type '{}'", self.types.name(t)));
                         }
+                        Type::Vla(..) => {
+                            let size = self.size_expr(&ty, loc);
+                            return Ok(self.with_sizes(mark, size));
+                        }
                         t => self.types.size(t),
                     };
+                    self.pending_sizes.truncate(mark);
                     return Ok(Expr::int(size as u128, self.size_type(), loc));
                 }
                 "_Alignof" => {
@@ -651,6 +705,18 @@ impl Parser {
         }
         let step = if e.ty.is_pointer() { self.elem_size(&e.ty) } else { 1 };
         let ty = e.ty.clone();
+        // A pointer to arrays of variable length moves by `+=` (and back
+        // by the same size after it).
+        if let Some(s) = self.elem_size_at_run(&e.ty, loc) {
+            let op = if inc { BinOp::Add } else { BinOp::Sub };
+            let index = self.ptrdiff_type();
+            let moved = mk(ExprKind::CompoundAssign(op, bx(e), bx(s.clone()), index.clone(), 1), ty.clone(), loc);
+            if prefix {
+                return Ok(moved);
+            }
+            let back = if inc { mk(ExprKind::Unary(UnOp::Neg, bx(s)), index, loc) } else { s };
+            return Ok(mk(ExprKind::PtrAdd(bx(moved), bx(back), 1), ty, loc));
+        }
         Ok(mk(ExprKind::IncDec(prefix, inc, bx(e), step), ty, loc))
     }
 
@@ -708,6 +774,10 @@ impl Parser {
     }
 
     fn call(&mut self, callee: Expr, loc: Loc) -> Result<Expr> {
+        // `alloca`, which the C library declares and does not define.
+        if matches!(&callee.kind, ExprKind::Global(s) if &**s == "alloca") && callee.ty.is_func() {
+            return self.alloca(false, loc);
+        }
         let callee = self.rvalue(callee);
         let Some(f) = callee.ty.func().cloned() else {
             return err(loc, format!("called object of type '{}' is not a function", self.types.name(&callee.ty)));
@@ -830,6 +900,11 @@ impl Parser {
                 match self.lookup(&name).cloned() {
                     Some(Sym::Local(id, ty)) => {
                         if id == u32::MAX {
+                            // The length of an array parameter, which
+                            // becomes a pointer: not evaluated.
+                            if self.in_params > 0 {
+                                return Ok(mk(ExprKind::Local(id), ty, loc));
+                            }
                             return err(loc, format!("'{name}' is a parameter of a prototype"));
                         }
                         let volatile = self.fctx.as_ref().is_some_and(|f| f.locals[id as usize].volatile);
@@ -1178,6 +1253,14 @@ impl Parser {
                 self.expect(")")?;
                 return Ok(mk(ExprKind::SysWrite(args), LONG, loc));
             }
+            "__builtin_alloca" | "__builtin_alloca_with_align" => {
+                self.expect("(")?;
+                return self.alloca(name.ends_with("align"), loc);
+            }
+            "alloca" if self.is("(") => {
+                self.pos += 1;
+                return self.alloca(false, loc);
+            }
             "__ryvex_exit" => {
                 self.expect("(")?;
                 let a = self.assign_expr()?;
@@ -1212,6 +1295,34 @@ impl Parser {
 }
 
 impl Parser {
+    /// The arguments of `alloca` (after its `(`): the size, and with
+    /// `align`, the alignment in bits, a constant.
+    fn alloca(&mut self, align: bool, loc: Loc) -> Result<Expr> {
+        if self.fctx.is_none() {
+            return err(loc, "alloca outside a function");
+        }
+        let size = self.assign_expr()?;
+        let size = self.assign_conv(size, &self.size_type(), "argument passing")?;
+        let mut bytes = 16;
+        if align {
+            self.expect(",")?;
+            let a = self.assign_expr()?;
+            match consteval::int(&a, &self.types) {
+                Some(bits) if bits >= 8 && (bits as u64).is_power_of_two() && bits <= 4096 * 8 => {
+                    bytes = (bits as u64 / 8).max(16);
+                }
+                _ => {
+                    return err(
+                        a.loc,
+                        "the alignment of __builtin_alloca_with_align is not a power of 2 of 8 to 32768 bits",
+                    );
+                }
+            }
+        }
+        self.expect(")")?;
+        Ok(mk(ExprKind::Alloca(bx(size), bytes), Type::ptr(Type::Void), loc))
+    }
+
     /// The builtins computed in place, see [`Builtin`]; `None` for other
     /// names.
     fn computed_builtin(&mut self, name: &str, loc: Loc) -> Result<Option<Expr>> {

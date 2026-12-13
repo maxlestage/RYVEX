@@ -597,6 +597,21 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::AddrFrame { dst: d, at: FrameRef::Slot(self.slots.len() as u32 - 1) })
             }
+            // The size is copied: the instruction rounds it in place.
+            I::Alloca(size, align) => {
+                let (s, tmp) = (self.reg(size), self.tmp(Class::Int));
+                self.e(Inst::Mov { wide: true, dst: tmp, src: s });
+                let d = self.reg(v);
+                self.e(Inst::StackAlloc { size: tmp, align, dst: d })
+            }
+            I::StackSave => {
+                let d = self.reg(v);
+                self.e(Inst::ReadSp { dst: d })
+            }
+            I::StackRestore(level) => {
+                let r = self.reg(level);
+                self.e(Inst::WriteSp { src: r })
+            }
             I::Addr(sym) => {
                 let d = self.reg(v);
                 match self.conv {

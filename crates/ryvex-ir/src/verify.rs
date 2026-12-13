@@ -529,6 +529,14 @@ impl Checker<'_> {
             }
             Inst::TypeId(_) => want(ty == Some(Type::I32), "typeid gives an i32"),
             Inst::Nop => want(ty.is_none(), "nop has no value"),
+            Inst::Alloca(size, align) => want(
+                ty == Some(Type::Ptr) && self.ty(*size)? == Type::I64 && align.is_power_of_two() && *align <= 4096,
+                "bad alloca: an i64 of bytes, an alignment of a power of two up to 4096, a ptr",
+            ),
+            Inst::StackSave => want(ty == Some(Type::Ptr), "stacksave gives a ptr"),
+            Inst::StackRestore(level) => {
+                want(ty.is_none() && self.ty(*level)? == Type::Ptr, "stackrestore takes a ptr and has no value")
+            }
         }
     }
 

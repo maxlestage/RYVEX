@@ -254,8 +254,40 @@ b0:
     kinds.sort();
     use macho::{X86_64_RELOC_GOT_LOAD as GOT, X86_64_RELOC_SIGNED as SIGNED};
     assert_eq!(kinds, [(SIGNED, "_both"), (SIGNED, "_here"), (GOT, "_environ"), (GOT, "_puts")]);
-    // An ELF object has no such relocation.
-    assert!(elf::write_object(&obj).is_err());
+    // An ELF object writes them as R_X86_64_REX_GOTPCRELX, as for code
+    // independent of its position; the function is R_X86_64_PLT32.
+    let elf = elf::write_object(&obj).unwrap();
+    let mut kinds = elf_relocs(&elf);
+    kinds.sort();
+    assert_eq!(kinds, [(2, "here".into()), (4, "both".into()), (42, "environ".into()), (42, "puts".into())]);
+}
+
+/// The relocations of an ELF object of 64 bits: their type and the name of
+/// their symbol.
+fn elf_relocs(file: &[u8]) -> Vec<(u32, String)> {
+    let u16_at = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().unwrap()) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+    let (shoff, shnum) = (u64_at(0x28), u16_at(0x3c));
+    let section = |i: usize| shoff + i * 64;
+    let mut found = Vec::new();
+    for i in 0..shnum {
+        let sh = section(i);
+        if u32_at(sh + 4) != 4 {
+            continue;
+        }
+        let symtab = section(u32_at(sh + 40) as usize);
+        let strtab = section(u32_at(symtab + 40) as usize);
+        let (syms, strs) = (u64_at(symtab + 24), u64_at(strtab + 24));
+        let (at, size) = (u64_at(sh + 24), u64_at(sh + 32));
+        for rela in (at..at + size).step_by(24) {
+            let info = u64_at(rela + 8);
+            let name = strs + u32_at(syms + (info >> 32) * 24) as usize;
+            let end = name + file[name..].iter().position(|&b| b == 0).unwrap();
+            found.push((info as u32, String::from_utf8_lossy(&file[name..end]).into_owned()));
+        }
+    }
+    found
 }
 
 /// `sys write` and `sys exit` call libSystem; a `main` without a result

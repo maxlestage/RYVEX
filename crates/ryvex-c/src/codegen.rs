@@ -125,6 +125,27 @@ pub fn generate_with_lines(unit: &Unit, conv: Conv) -> Result<Generated> {
         module.functions.push(fg.func);
     }
     module.data.extend(extra);
+    // The constructors and destructors: their addresses, in the sections
+    // the C library reads.
+    let pointer = unit.types.pointer_size();
+    for (i, (sym, fini)) in unit.inits.iter().enumerate() {
+        let section = if *fini { ".fini_array" } else { ".init_array" };
+        module.data.push(Data {
+            name: format!("{section}.{i}"),
+            linkage: Linkage::Local,
+            writable: true,
+            align: pointer as u32,
+            bytes: vec![0; pointer as usize],
+            zeros: 0,
+            section: Some(section.to_string()),
+            relocs: vec![ryvex_ir::Reloc {
+                offset: 0,
+                symbol: sym.to_string(),
+                addend: 0,
+                form: if pointer == 8 { ryvex_ir::RelocForm::Abs64 } else { ryvex_ir::RelocForm::Abs32 },
+            }],
+        });
+    }
     module.functions.extend(accesses.iter().map(|a| a.function()));
     module.functions.extend(helpers.iter().map(|h| h.function(&helper_name(*h), helper_name)));
     Ok((module, variadic.into_iter().collect(), lines))
@@ -399,6 +420,21 @@ fn fcond(op: ast::BinOp) -> FCond {
         ast::BinOp::Le => FCond::Le,
         ast::BinOp::Gt => FCond::Gt,
         _ => FCond::Ge,
+    }
+}
+
+/// Whether a statement holds a label a `goto` can reach, or with `cases`,
+/// a `case` or a `default` of a switch around it.
+fn has_label(s: &Stmt, cases: bool) -> bool {
+    match s {
+        Stmt::Label(..) => true,
+        Stmt::Case(_, s) | Stmt::Default(s) => cases || has_label(s, cases),
+        Stmt::Block(v) | Stmt::Seq(v) => v.iter().any(|s| has_label(s, cases)),
+        Stmt::If(_, a, b) => has_label(a, cases) || b.as_ref().is_some_and(|b| has_label(b, cases)),
+        Stmt::While(_, b) | Stmt::DoWhile(b, _) => has_label(b, cases),
+        Stmt::For(i, _, _, b) => i.as_ref().is_some_and(|i| has_label(i, cases)) || has_label(b, cases),
+        Stmt::Switch(_, b, ..) => has_label(b, false),
+        _ => false,
     }
 }
 
@@ -1215,8 +1251,10 @@ impl<'a> FnGen<'a> {
         // Every local gets its slot first; parameters passed by address use
         // the caller's copy.
         let mut slots = vec![];
+        // An array of variable length has a slot for its address.
         for l in &def.locals {
-            slots.push(Some(self.types.size(&l.ty).next_multiple_of(8).max(1)));
+            let size = if l.ty.is_vla() { 8 } else { self.types.size(&l.ty) };
+            slots.push(Some(size.next_multiple_of(8).max(1)));
         }
         // Where `va_list` is a pointer, the named parameters are received as
         // those of any function, and the variable arguments as words after
@@ -1248,7 +1286,7 @@ impl<'a> FnGen<'a> {
             if order.is_empty() { received.clone() } else { order.iter().map(|&i| received[i]).collect() };
         for (i, l) in def.locals.iter().enumerate() {
             let size = slots[i].expect("set");
-            let align = self.types.align(&l.ty).max(l.align);
+            let align = if l.ty.is_vla() { 8 } else { self.types.align(&l.ty).max(l.align) };
             let s = self.slot(size, align);
             self.locals.push(s);
         }
@@ -1559,6 +1597,18 @@ impl<'a> FnGen<'a> {
             }
             Stmt::Decl(items) => {
                 for (id, init) in items {
+                    if let Type::Vla(elem, size) = &self.def.locals[*id as usize].ty {
+                        // Its memory, from the stack.
+                        let local = &self.def.locals[*id as usize];
+                        self.at(local.loc);
+                        let align = self.types.align(elem).max(local.align).clamp(16, 4096);
+                        let t = self.size_t();
+                        let n = self.load(t, self.locals[*size as usize], 0);
+                        let n = if t == T::I64 { n } else { self.cast_ir(CastOp::Zext, n, T::I64) };
+                        let p = self.push(Inst::Alloca(n, align as u32), Some(T::Ptr));
+                        self.store(p, self.locals[*id as usize], 0);
+                        continue;
+                    }
                     if let Some(init) = init {
                         self.at(self.def.locals[*id as usize].loc);
                         let base = self.locals[*id as usize];
@@ -1573,6 +1623,21 @@ impl<'a> FnGen<'a> {
                 }
             }
             Stmt::Block(stmts) => {
+                // The arrays of variable length of the block give back
+                // their memory at its end.
+                let first = stmts.iter().position(|s| self.declares_vla(s, false));
+                let mut saved = None;
+                for (i, s) in stmts.iter().enumerate() {
+                    if Some(i) == first && !stmts[i..].iter().any(|s| has_label(s, true)) {
+                        saved = Some(self.push(Inst::StackSave, Some(T::Ptr)));
+                    }
+                    self.stmt(s)?;
+                }
+                if let Some(sp) = saved {
+                    self.push(Inst::StackRestore(sp), None);
+                }
+            }
+            Stmt::Seq(stmts) => {
                 for s in stmts {
                     self.stmt(s)?;
                 }
@@ -1592,32 +1657,40 @@ impl<'a> FnGen<'a> {
             }
             Stmt::While(c, body) => {
                 let (head, bb, end) = (self.new_block(), self.new_block(), self.new_block());
+                let saved = self.save_stack_for(body);
                 self.at(c.loc);
                 self.enter(head);
+                self.restore_stack(saved);
                 self.cond_branch(c, bb, end)?;
                 self.switch_to(bb);
                 self.loop_body(body, end, head)?;
                 self.jump(head);
                 self.switch_to(end);
+                self.restore_stack(saved);
             }
             Stmt::DoWhile(body, c) => {
                 let (bb, test, end) = (self.new_block(), self.new_block(), self.new_block());
+                let saved = self.save_stack_for(body);
                 self.enter(bb);
+                self.restore_stack(saved);
                 self.loop_body(body, end, test)?;
                 self.at(c.loc);
                 self.enter(test);
                 self.cond_branch(c, bb, end)?;
                 self.switch_to(end);
+                self.restore_stack(saved);
             }
             Stmt::For(init, c, step, body) => {
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
                 let (head, bb, next, end) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());
+                let saved = self.save_stack_for(body);
                 if let Some(c) = c {
                     self.at(c.loc);
                 }
                 self.enter(head);
+                self.restore_stack(saved);
                 match c {
                     Some(c) => self.cond_branch(c, bb, end)?,
                     None => self.jump(bb),
@@ -1633,6 +1706,7 @@ impl<'a> FnGen<'a> {
                 }
                 self.jump(head);
                 self.switch_to(end);
+                self.restore_stack(saved);
             }
             Stmt::Switch(e, body, cases, has_default) => {
                 let end = self.new_block();
@@ -1670,6 +1744,9 @@ impl<'a> FnGen<'a> {
                         list.push(((lo as u64).wrapping_add(k) & t.mask(), blocks[n]));
                     }
                 }
+                // The memory of the arrays of variable length of the body
+                // is given back at its end (after a `break` too).
+                let saved = self.save_stack_for(body);
                 self.term(Term::Switch(v, list, default.unwrap_or(end)));
                 self.switches.push((blocks, default));
                 self.breaks.push(end);
@@ -1678,6 +1755,7 @@ impl<'a> FnGen<'a> {
                 self.switches.pop();
                 r?;
                 self.enter(end);
+                self.restore_stack(saved);
             }
             Stmt::Case(n, s) => {
                 let b = self.switches.last().expect("in a switch").0[*n];
@@ -1709,6 +1787,38 @@ impl<'a> FnGen<'a> {
             Stmt::Return(e, _) => self.ret(e.as_ref())?,
         }
         Ok(())
+    }
+
+    /// Whether a statement declares an array of variable length: itself, or
+    /// with `deep`, in the statements it holds.
+    fn declares_vla(&self, s: &Stmt, deep: bool) -> bool {
+        match s {
+            Stmt::Decl(items) => items.iter().any(|(id, _)| self.def.locals[*id as usize].ty.is_vla()),
+            Stmt::Seq(v) => v.iter().any(|s| self.declares_vla(s, deep)),
+            _ if !deep => false,
+            Stmt::Block(v) => v.iter().any(|s| self.declares_vla(s, true)),
+            Stmt::If(_, a, b) => self.declares_vla(a, true) || b.as_ref().is_some_and(|b| self.declares_vla(b, true)),
+            Stmt::While(_, b) | Stmt::DoWhile(b, _) | Stmt::Switch(_, b, ..) => self.declares_vla(b, true),
+            Stmt::For(i, _, _, b) => {
+                i.as_ref().is_some_and(|i| self.declares_vla(i, true)) || self.declares_vla(b, true)
+            }
+            Stmt::Case(_, s) | Stmt::Default(s) | Stmt::Label(_, s, _) => self.declares_vla(s, true),
+            _ => false,
+        }
+    }
+
+    /// The stack pointer before a loop or a switch whose body declares
+    /// arrays of variable length, to give their memory back at each turn
+    /// and at the end; none when the body has labels (a `goto` from
+    /// outside would not pass by this point).
+    fn save_stack_for(&mut self, body: &Stmt) -> Option<Value> {
+        (self.declares_vla(body, true) && !has_label(body, false)).then(|| self.push(Inst::StackSave, Some(T::Ptr)))
+    }
+
+    fn restore_stack(&mut self, saved: Option<Value>) {
+        if let Some(sp) = saved {
+            self.push(Inst::StackRestore(sp), None);
+        }
     }
 
     fn loop_body(&mut self, body: &Stmt, brk: Block, cont: Block) -> Result<()> {
@@ -1979,6 +2089,11 @@ impl<'a> FnGen<'a> {
     fn place(&mut self, e: &Expr) -> Result<LV> {
         let plain = |base| Ok(LV { base, off: 0, bits: None, volatile: false });
         match &e.kind {
+            // An array of variable length is where its slot says.
+            ExprKind::Local(id) if self.def.locals[*id as usize].ty.is_vla() => {
+                let p = self.load(T::Ptr, self.locals[*id as usize], 0);
+                plain(p)
+            }
             ExprKind::Local(id) => plain(self.locals[*id as usize]),
             ExprKind::Global(sym) => {
                 let a = self.addr_of_global(sym);
@@ -2413,6 +2528,11 @@ impl<'a> FnGen<'a> {
                 RV::None
             }
             ExprKind::Builtin(op, args) => RV::Val(self.builtin(*op, args, ty)?),
+            ExprKind::Alloca(size, align) => {
+                let n = self.rval(size)?;
+                let n = if self.ty(n) == T::I64 { n } else { self.cast_ir(CastOp::Zext, n, T::I64) };
+                RV::Val(self.push(Inst::Alloca(n, *align as u32), Some(T::Ptr)))
+            }
         })
     }
 

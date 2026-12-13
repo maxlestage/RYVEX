@@ -184,6 +184,11 @@ struct Attrs {
     dllimport: bool,
     /// `noinline` or `always_inline` among the attributes.
     hint: Inline,
+    /// `visibility("hidden")` (or `"internal"`): `Some(true)`;
+    /// `visibility("default")` (or `"protected"`): `Some(false)`.
+    hidden: Option<bool>,
+    /// `constructor`: `Some(false)`; `destructor`: `Some(true)`.
+    init: Option<bool>,
     /// The qualifiers among the specifiers: those of the base type.
     quals: Quals,
 }
@@ -197,6 +202,8 @@ impl Attrs {
             inline: self.inline,
             dllimport: self.dllimport || more.dllimport,
             hint: if more.hint == Inline::Auto { self.hint } else { more.hint },
+            hidden: more.hidden.or(self.hidden),
+            init: more.init.or(self.init),
             quals: self.quals,
         }
     }
@@ -252,6 +259,14 @@ pub struct Parser {
     packs: Vec<(usize, u64)>,
     /// What `peek` gives at the end.
     eof: Token,
+    /// The sizes of the arrays of variable length of the types parsed and
+    /// not yet computed: assignments of their hidden locals
+    /// ([`Type::Vla`]), which the statement or the expression that holds
+    /// the type evaluates first.
+    pending_sizes: Vec<Expr>,
+    /// The depth of the lists of parameters being parsed: an array of
+    /// variable length there is a pointer, its length not evaluated.
+    in_params: u32,
 }
 
 pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
@@ -335,6 +350,8 @@ impl Parser {
             hints: HashMap::new(),
             packs: vec![],
             eof: Token::eof(Loc::default()),
+            pending_sizes: vec![],
+            in_params: 0,
         };
         p.eof.loc = end;
         // The names GCC and clang give the 128-bit integers.
@@ -577,8 +594,19 @@ impl Parser {
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;
+                if let Some(hidden) = attrs.hidden {
+                    self.unit.visibility.insert(sym.clone(), hidden);
+                }
                 if attrs.hint != Inline::Auto {
                     self.hints.insert(sym.clone(), attrs.hint);
+                }
+                if let Some(fini) = attrs.init {
+                    if self.os != Os::Linux {
+                        return err(loc, "the constructors and destructors of a unit are run on Linux only");
+                    }
+                    if !self.unit.inits.contains(&(sym.clone(), fini)) {
+                        self.unit.inits.push((sym.clone(), fini));
+                    }
                 }
                 if !attrs.inline || storage == Storage::Extern {
                     self.external_decls.insert(sym.clone());
@@ -601,6 +629,9 @@ impl Parser {
                 }
             } else {
                 let sym = self.symbol_of(&name, asm_name);
+                if let Some(hidden) = attrs.hidden {
+                    self.unit.visibility.insert(sym.clone(), hidden);
+                }
                 self.global_var(name, sym, d.ty, d.quals, storage, attrs, loc)?;
             }
             first = false;
@@ -697,8 +728,9 @@ impl Parser {
         }
     }
 
-    /// `__attribute__((...))`: keeps `aligned`, `packed`, `dllimport` and
-    /// what is said to the inliner.
+    /// `__attribute__((...))`: keeps `aligned`, `packed`, `dllimport`,
+    /// `visibility`, `constructor` and `destructor` (their priority is
+    /// not kept) and what is said to the inliner.
     fn attribute(&mut self, attrs: &mut Attrs) -> Result<()> {
         self.pos += 1;
         self.expect("(")?;
@@ -722,9 +754,24 @@ impl Parser {
                         _ => return err(e.loc, "the alignment must be a power of two"),
                     }
                     self.expect(")")?;
+                } else if name == "visibility" {
+                    self.pos += 1;
+                    let loc = self.loc();
+                    let (bytes, _) = self.string_literal()?;
+                    attrs.hidden = Some(match &bytes[..bytes.len() - 1] {
+                        b"hidden" | b"internal" => true,
+                        b"default" | b"protected" => false,
+                        _ => return err(loc, "the visibility is default, hidden, internal or protected"),
+                    });
+                    self.expect(")")?;
                 } else {
+                    if name == "constructor" || name == "destructor" {
+                        attrs.init = Some(name == "destructor");
+                    }
                     self.skip_parens()?;
                 }
+            } else if name == "constructor" || name == "destructor" {
+                attrs.init = Some(name == "destructor");
             } else if name == "aligned" {
                 attrs.align = attrs.align.max(16);
             } else if name == "dllimport" {
@@ -1088,6 +1135,9 @@ impl Parser {
                     if ty.is_func() {
                         return err(self.loc(), "a member cannot be a function");
                     }
+                    if ty.is_variably_modified() {
+                        return err(self.loc(), "a member cannot have a variable length");
+                    }
                     let flexible = matches!(ty, Type::Array(_, None));
                     if !flexible && !self.types.is_complete(&ty) {
                         return err(self.loc(), format!("member of incomplete type '{}'", self.types.name(&ty)));
@@ -1274,17 +1324,28 @@ impl Parser {
                 }
                 break;
             }
+            // The length: none, a constant, or an expression evaluated
+            // when the program runs (`[*]` in a prototype: unknown).
+            let mut variable = None;
             let len = if self.eat("]") {
                 None
             } else if self.is("*") && self.is_at(1, "]") {
-                return err(loc, "variable length arrays are not supported");
+                if self.in_params == 0 {
+                    return err(loc, "'[*]' outside the parameters of a prototype");
+                }
+                self.pos += 2;
+                variable = Some(None);
+                None
             } else {
                 let e = self.assign_expr()?;
                 self.expect("]")?;
                 match consteval::int(&e, &self.types) {
                     Some(n) if n >= 0 => Some(n as u64),
                     Some(_) => return err(e.loc, "the size of an array is negative"),
-                    None => return err(e.loc, "variable length arrays are not supported"),
+                    None => {
+                        variable = Some(Some(e));
+                        None
+                    }
                 }
             };
             let elem = self.type_suffix(ty)?;
@@ -1294,9 +1355,52 @@ impl Parser {
             if !self.types.is_complete(&elem) && !elem.is_record() {
                 return err(loc, format!("array of incomplete type '{}'", self.types.name(&elem)));
             }
+            if variable.is_some() || elem.is_vla() {
+                let len = match (variable, len) {
+                    (Some(e), _) => e,
+                    (None, Some(n)) => Some(Expr::int(n as u128, self.size_type(), loc)),
+                    (None, None) => return err(loc, "an array of unknown size of arrays of variable length"),
+                };
+                return self.variable_array(elem, len, loc);
+            }
             return Ok(Type::Array(Rc::new(elem), len));
         }
         Ok(ty)
+    }
+
+    /// An array of variable length of `elem`, of `len` elements: in a list
+    /// of parameters, where only its elements matter, without a size; in a
+    /// function, with a hidden local for its size and the computation of
+    /// it pending ([`Parser::pending_sizes`]).
+    fn variable_array(&mut self, elem: Type, len: Option<Expr>, loc: Loc) -> Result<Type> {
+        if self.in_params > 0 {
+            return Ok(Type::Vla(Rc::new(elem), u32::MAX));
+        }
+        if self.fctx.is_none() {
+            return err(loc, "an array of variable length outside a function");
+        }
+        let len = len.expect("a length outside the parameters");
+        let len = self.rvalue(len);
+        if !len.ty.is_integer() {
+            return err(len.loc, "the length of an array is not an integer");
+        }
+        let st = self.size_type();
+        let len = self.cast(len, &st);
+        let elem_size = self.size_expr(&elem, loc);
+        let id = self.add_local(".vla.size".into(), st.clone(), 1, false, loc);
+        let total = Expr::new(ExprKind::Binary(BinOp::Mul, Box::new(len), Box::new(elem_size)), st.clone(), loc);
+        let local = Expr::new(ExprKind::Local(id), st.clone(), loc);
+        self.pending_sizes.push(Expr::new(ExprKind::Assign(Box::new(local), Box::new(total)), st, loc));
+        Ok(Type::Vla(Rc::new(elem), id))
+    }
+
+    /// The size of a type, as an `unsigned long` expression: a constant, or
+    /// the hidden local of an array of variable length.
+    fn size_expr(&self, t: &Type, loc: Loc) -> Expr {
+        match t {
+            Type::Vla(_, id) => Expr::new(ExprKind::Local(*id), self.size_type(), loc),
+            t => Expr::int(self.types.size(t) as u128, self.size_type(), loc),
+        }
     }
 
     /// The parameters of a function declarator, after its `(`.
@@ -1330,9 +1434,24 @@ impl Parser {
         } else {
             prototyped = true;
             self.scopes.push(Scope::default());
+            self.in_params += 1;
+            let list_result = self.param_list(&mut list, &mut variadic);
+            self.in_params -= 1;
+            list_result?;
+            self.scopes.pop();
+            self.expect(")")?;
+        }
+        let params: Vec<Type> = list.iter().map(|p| p.ty.clone()).collect();
+        self.last_params = list;
+        Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped })))
+    }
+
+    /// The declarations of a list of parameters, up to its `)`.
+    fn param_list(&mut self, list: &mut Vec<Param>, variadic: &mut bool) -> Result<()> {
+        {
             loop {
                 if self.eat("...") {
-                    variadic = true;
+                    *variadic = true;
                     break;
                 }
                 let ploc = self.loc();
@@ -1346,13 +1465,21 @@ impl Parser {
                 // An array is a pointer to its elements, which have the
                 // qualifiers; the parameter itself has none then.
                 let (ty, volatile) = match d.ty {
-                    Type::Array(e, _) if d.quals.volatile => (Type::ptr_to((*e).clone(), true), false),
-                    Type::Array(e, _) => (Type::Ptr(e), false),
+                    Type::Array(e, _) | Type::Vla(e, _) if d.quals.volatile => {
+                        (Type::ptr_to((*e).clone(), true), false)
+                    }
+                    Type::Array(e, _) | Type::Vla(e, _) => (Type::Ptr(e), false),
                     t @ Type::Func(_) => (Type::ptr(t), false),
                     t => (t, d.quals.volatile),
                 };
                 if ty.is_void() {
                     return err(ploc, "a parameter cannot be void");
+                }
+                if ty.is_variably_modified() {
+                    return err(
+                        ploc,
+                        "a parameter that points to arrays of variable length is not supported (only its first length may vary)",
+                    );
                 }
                 let name = d.name.map(|n| n.0);
                 if let Some(n) = &name {
@@ -1363,12 +1490,8 @@ impl Parser {
                     break;
                 }
             }
-            self.scopes.pop();
-            self.expect(")")?;
         }
-        let params: Vec<Type> = list.iter().map(|p| p.ty.clone()).collect();
-        self.last_params = list;
-        Ok(Type::Func(Rc::new(FuncType { ret, params, variadic, prototyped })))
+        Ok(())
     }
 
     /// A type name, as in casts and `sizeof`.
@@ -1504,6 +1627,9 @@ impl Parser {
                 if !p.ty.is_void() {
                     return err(loc, format!("redefinition of the parameter '{name}'"));
                 }
+                if d.ty.is_variably_modified() {
+                    return err(loc, "an array of variable length in an old-style parameter list");
+                }
                 (p.ty, p.volatile) = match d.ty {
                     Type::Array(e, _) => (Type::Ptr(e), false),
                     t @ Type::Func(_) => (Type::ptr(t), false),
@@ -1636,10 +1762,16 @@ impl Parser {
             return Ok(Stmt::Empty);
         }
         // A label is not a declaration even if it names a type.
-        if self.is_type_start() && !self.is_at(1, ":") {
-            return self.local_decl();
+        let item = if self.is_type_start() && !self.is_at(1, ":") { self.local_decl()? } else { self.stmt()? };
+        // Sizes of types that no expression took (as in `_Alignof`), and
+        // those of a statement that is not a declaration: computed before
+        // it.
+        if self.pending_sizes.is_empty() {
+            return Ok(item);
         }
-        self.stmt()
+        let mut stmts: Vec<Stmt> = self.pending_sizes.drain(..).map(Stmt::Expr).collect();
+        stmts.push(item);
+        Ok(Stmt::Seq(stmts))
     }
 
     /// Attributes alone before a `;`, as `__attribute__((fallthrough));`:
@@ -1660,6 +1792,9 @@ impl Parser {
     fn local_decl(&mut self) -> Result<Stmt> {
         let (base, storage, attrs) = self.declspec()?;
         let mut items = vec![];
+        // The declarations whose types compute sizes split the list: those
+        // before, the sizes, and those after.
+        let mut stmts = vec![];
         if self.eat(";") {
             return Ok(Stmt::Empty);
         }
@@ -1668,6 +1803,15 @@ impl Parser {
             let (asm_name, more) = self.decl_suffix()?;
             let align = attrs.align.max(more.align);
             let Some((name, loc)) = d.name else { return err(self.loc(), "expected the name of a declaration") };
+            if !self.pending_sizes.is_empty() {
+                if !items.is_empty() {
+                    stmts.push(Stmt::Decl(std::mem::take(&mut items)));
+                }
+                stmts.extend(self.pending_sizes.drain(..).map(Stmt::Expr));
+            }
+            if d.ty.is_variably_modified() && matches!(storage, Storage::Static | Storage::Extern) {
+                return err(loc, format!("'{name}' has a variable length and static storage"));
+            }
             if storage == Storage::Typedef {
                 self.declare(name, Sym::Typedef(d.ty, d.quals));
             } else if let Type::Func(f) = &d.ty {
@@ -1713,6 +1857,9 @@ impl Parser {
                 }
                 let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile, loc);
                 self.declare(name.clone(), Sym::Local(id, d.ty.clone()));
+                if d.ty.is_vla() && self.is("=") {
+                    return err(self.loc(), "an array of variable length cannot be initialized");
+                }
                 let init = if self.eat("=") {
                     let (init, ty) = self.initializer(d.ty.clone())?;
                     self.fctx().locals[id as usize].ty = ty.clone();
@@ -1732,7 +1879,13 @@ impl Parser {
             }
         }
         self.expect(";")?;
-        Ok(Stmt::Decl(items))
+        if stmts.is_empty() {
+            return Ok(Stmt::Decl(items));
+        }
+        if !items.is_empty() {
+            stmts.push(Stmt::Decl(items));
+        }
+        Ok(Stmt::Seq(stmts))
     }
 
     fn stmt(&mut self) -> Result<Stmt> {

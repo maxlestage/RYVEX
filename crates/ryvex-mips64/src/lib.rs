@@ -176,6 +176,7 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
             f.name
         )));
     }
+    ryvex_codegen::prepare::refuse_dynamic_stack(f, "MIPS64")?;
     ryvex_codegen::results::refuse(f, "MIPS64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, known);

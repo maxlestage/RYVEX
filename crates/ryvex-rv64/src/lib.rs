@@ -126,8 +126,11 @@ fn compile_function_unwind(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     off &= !7;
     let spill_base = off;
     off -= 8 * alloc.spill_slots as i32;
-    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size };
+    // Memory taken from the stack is above the outgoing arguments, which
+    // keep sp aligned to 16.
+    let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
+    let size = ((-off) as u32 + outgoing).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];

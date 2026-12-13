@@ -449,6 +449,7 @@ impl Lower<'_> {
             I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             I::SwiftCall(..) => unreachable!("refused before lowering"),
             // The exception leaves eax, and the selector edx when it is read.
+            I::Alloca(..) | I::StackSave | I::StackRestore(_) => unreachable!("refused before lowering"),
             I::LandingPad { .. } => {
                 self.e(Inst::Landing);
                 let d = self.reg(v);

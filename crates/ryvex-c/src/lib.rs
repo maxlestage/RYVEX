@@ -113,7 +113,19 @@
 //! [`lower_debug`], what `cc -g` writes: the line of each instruction and
 //! the variables of each function.
 //!
-//! Not supported, with an error: variable length arrays, `_Complex`,
+//! Arrays of variable length take their memory from the stack where they
+//! are declared and give it back at the end of their block, at each turn
+//! of a loop around them and after a `break` out of it (not after a `goto`
+//! out of the block: the function gives it back when it returns); `sizeof`
+//! of them is computed when the program runs. `alloca`,
+//! `__builtin_alloca` and `__builtin_alloca_with_align` take memory until
+//! the function returns. A parameter can be an array of variable length
+//! (a pointer, its length not evaluated), not a pointer to such arrays
+//! (`int a[n][m]`): refused, as such arrays in structures or with static
+//! storage. Only the backends of x86-64 and AArch64 (Linux and macOS)
+//! compile them.
+//!
+//! Not supported, with an error: `_Complex`,
 //! `_Atomic`, inline assembly; `va_arg` of a structure on x86-64, AArch64
 //! and RISC-V Linux, where `va_list` is not a pointer; calls to functions
 //! of other modules whose structure arguments or result the IR cannot pass
@@ -233,6 +245,37 @@ pub struct Compiled {
     /// them go on the stack, which the IR does not say: the table is for
     /// `ryvex_a64::darwin::compile`. Sorted by name.
     pub variadic: Vec<(String, usize)>,
+    /// The symbols whose declarations say their visibility (C's
+    /// `__attribute__((visibility(...)))`): `true` for those hidden, `false`
+    /// for those of the default visibility. Sorted by name. What the
+    /// command line says (`-fvisibility=hidden`) applies to the others.
+    pub visibility: Vec<(String, bool)>,
+}
+
+impl Compiled {
+    /// The symbols of the unit that are hidden: those said so, and with
+    /// `hidden_by_default` (`-fvisibility=hidden`) those it defines and
+    /// exports that are not said to have the default visibility. What the
+    /// object of the unit gives [`ryvex_codegen::pic`].
+    pub fn hidden(&self, hidden_by_default: bool) -> Vec<String> {
+        let said: std::collections::HashMap<&str, bool> =
+            self.visibility.iter().map(|(name, hidden)| (name.as_str(), *hidden)).collect();
+        let mut out: Vec<String> =
+            self.visibility.iter().filter(|(_, hidden)| *hidden).map(|(name, _)| name.clone()).collect();
+        if hidden_by_default {
+            let m = &self.module;
+            let defined = m
+                .functions
+                .iter()
+                .filter(|f| f.linkage == ryvex_ir::Linkage::Export && !f.blocks.is_empty())
+                .map(|f| &f.name)
+                .chain(m.data.iter().filter(|d| d.linkage == ryvex_ir::Linkage::Export).map(|d| &d.name));
+            out.extend(defined.filter(|name| !said.contains_key(name.as_str())).cloned());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 /// Compiles a C file to a verified and optimized module.
@@ -507,7 +550,9 @@ pub fn lower_debug(p: Preprocessed) -> Result<(Compiled, debug::UnitDebug), Diag
     // they call is not asked of the C library.
     ryvex_opt::globaldce::run(&mut module);
     let info = debug::of_unit(&unit, &map, &module, lines);
-    Ok((Compiled { module, variadic }, info))
+    let mut visibility: Vec<(String, bool)> = unit.visibility.iter().map(|(s, h)| (s.to_string(), *h)).collect();
+    visibility.sort();
+    Ok((Compiled { module, variadic, visibility }, info))
 }
 
 /// The last step of [`compile_unit`]: the optimizer, at the level of the
@@ -574,8 +619,10 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
 
 /// Whether a module can be linked by RYVEX alone into a static executable:
 /// every symbol it uses is defined in it or by the runtime of RYVEX
-/// (`memcpy`, `memmove`, `memset`, `memcmp`).
+/// (`memcpy`, `memmove`, `memset`, `memcmp`), and it has no constructors or
+/// destructors (the C library runs them).
 pub fn is_freestanding(m: &ryvex_ir::Module) -> bool {
     let rt = ryvex_codegen::runtime::module();
     external_symbols(m).iter().all(|s| rt.function(s).is_some())
+        && !m.data.iter().any(|d| matches!(d.section.as_deref(), Some(".init_array" | ".fini_array")))
 }

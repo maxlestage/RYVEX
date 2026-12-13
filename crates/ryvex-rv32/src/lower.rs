@@ -623,6 +623,7 @@ impl Lower<'_> {
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             I::LandingPad { .. } | I::TypeId(_) | I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::Alloca(..) | I::StackSave | I::StackRestore(_) => unreachable!("refused before lowering"),
             I::Iconst(x) => {
                 let t = t.expect("typed");
                 let x = x & Lower::mask(t);

@@ -663,6 +663,13 @@ impl Parser {
             }
             "typeid" => Inst::TypeId(self.symbol()?),
             "nop" => Inst::Nop,
+            "alloca" => {
+                let size = self.value()?;
+                self.expect(',')?;
+                Inst::Alloca(size, self.u32()?)
+            }
+            "stacksave" => Inst::StackSave,
+            "stackrestore" => Inst::StackRestore(self.value()?),
             _ => return self.err(format!("unknown instruction {op}")),
         })
     }

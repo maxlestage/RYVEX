@@ -345,6 +345,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for AArch64", f.name)));
     }
     ryvex_codegen::unwind::refuse(f, "Windows on ARM64")?;
+    ryvex_codegen::prepare::refuse_dynamic_stack(f, "Windows on ARM64")?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);
@@ -377,6 +378,8 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         size: locals,
         args_at: shape.locals + shape.saved,
         epilogue: Some(blocks),
+        fp_based: false,
+        outgoing,
     };
     let (prologue, epilogue) = shape.steps().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
     let mut asm = Asm::new(blocks + 1);

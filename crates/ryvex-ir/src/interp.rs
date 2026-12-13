@@ -321,6 +321,27 @@ impl<'m> Interpreter<'m> {
                         self.mem[at as usize..self.sp as usize].fill(0);
                         at
                     }
+                    // The stack of the interpreter grows up: an `alloca`
+                    // takes what follows, a `stackrestore` comes back.
+                    Inst::Alloca(size, align) => {
+                        let at = self.sp.next_multiple_of(*align as u64);
+                        let size = g(*size);
+                        if size > STACK_SIZE || at + size > self.stack_base + STACK_SIZE {
+                            return fail("stack overflow");
+                        }
+                        self.sp = at + size;
+                        self.mem[at as usize..self.sp as usize].fill(0);
+                        at
+                    }
+                    Inst::StackSave => self.sp,
+                    Inst::StackRestore(level) => {
+                        let level = g(*level);
+                        if level < self.stack_base || level > self.sp {
+                            return fail(format!("@{}: {v}: stackrestore to a level not saved", f.name));
+                        }
+                        self.sp = level;
+                        0
+                    }
                     Inst::Addr(s) => match self.symbols.get(s.as_str()) {
                         Some(&a) => a,
                         None => return fail(format!("@{}: @{s} is not defined", f.name)),

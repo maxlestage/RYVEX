@@ -127,6 +127,7 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(Com
             f.name
         )));
     }
+    ryvex_codegen::prepare::refuse_dynamic_stack(f, "LoongArch64")?;
     ryvex_codegen::results::refuse(f, "LoongArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);

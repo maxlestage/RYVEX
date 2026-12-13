@@ -57,7 +57,16 @@ fn type_errors() {
     );
     check("int f(void) { return \"x\" + 1.0; }\n", 1, 26, "invalid operands to '+' ('char *' and 'double')");
     check("int a; double a;\n", 1, 15, "conflicting types for 'a'");
-    check("int f(int n) { int a[n]; return a[0]; }\n", 1, 22, "variable length arrays are not supported");
+    check("int n = 3; int a[n];\n", 1, 18, "an array of variable length outside a function");
+    check("void f(int n) { int a[n] = {1}; }\n", 1, 26, "an array of variable length cannot be initialized");
+    check("void f(int n) { static int a[n]; }\n", 1, 28, "'a' has a variable length and static storage");
+    check(
+        "void f(int n, int a[n][n]);\n",
+        1,
+        15,
+        "a parameter that points to arrays of variable length is not supported (only its first length may vary)",
+    );
+    check("void f(int n) { struct s { int a[n]; }; }\n", 1, 36, "a member cannot have a variable length");
 }
 
 #[test]

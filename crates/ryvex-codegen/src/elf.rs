@@ -29,6 +29,8 @@ use ryvex_ir::{ByteOrder, Data, Linkage};
 use std::collections::{HashMap, HashSet};
 
 const SHT_PROGBITS: u32 = 1;
+const SHT_INIT_ARRAY: u32 = 14;
+const SHT_FINI_ARRAY: u32 = 15;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
@@ -43,6 +45,10 @@ const SHF_INFO_LINK: u64 = 0x40;
 const SHF_LINK_ORDER: u64 = 0x80;
 const SHF_TLS: u64 = 0x400;
 const STT_TLS: u8 = 6;
+const STV_HIDDEN: u8 = 2;
+/// The section of the read-only data that holds addresses, in
+/// position-independent code (see [`crate::pic`]).
+const DATA_REL_RO: &str = ".data.rel.ro";
 
 /// The section of the function descriptors of PowerPC64 ELFv1.
 pub const OPD: &str = ".opd";
@@ -211,6 +217,8 @@ impl Enc {
 struct Sym {
     name: u32,
     info: u8,
+    /// The visibility: 0 (default) or 2 (`STV_HIDDEN`).
+    other: u8,
     shndx: u16,
     value: u64,
     size: u64,
@@ -223,7 +231,7 @@ fn sym_bytes(e: Enc, wide: bool, syms: &[Sym]) -> Vec<u8> {
         out.extend_from_slice(&e.u32(s.name));
         if wide {
             out.push(s.info);
-            out.push(0);
+            out.push(s.other);
             out.extend_from_slice(&e.u16(s.shndx));
             out.extend_from_slice(&e.u64(s.value));
             out.extend_from_slice(&e.u64(s.size));
@@ -231,7 +239,7 @@ fn sym_bytes(e: Enc, wide: bool, syms: &[Sym]) -> Vec<u8> {
             out.extend_from_slice(&e.u32(s.value as u32));
             out.extend_from_slice(&e.u32(s.size as u32));
             out.push(s.info);
-            out.push(0);
+            out.push(s.other);
             out.extend_from_slice(&e.u16(s.shndx));
         }
     }
@@ -373,6 +381,10 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::X86_64, RelocKind::Abs32) => 10,
         // R_X86_64_PLT32 for functions, R_X86_64_PC32 for data.
         (Arch::X86_64, RelocKind::Call32) => 4,
+        // R_X86_64_REX_GOTPCRELX: the `mov` of position-independent code
+        // that reads an address from the GOT, which the linker may turn
+        // into a `lea` (see `crate::pic`).
+        (Arch::X86_64, RelocKind::GotPcRel32) => 42,
         (Arch::X86_64, RelocKind::PcRel32) => {
             if to_function {
                 4
@@ -387,6 +399,10 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Aarch64, RelocKind::A64Call26) => 283,
         (Arch::Aarch64, RelocKind::A64AdrPage21) => 275,
         (Arch::Aarch64, RelocKind::A64AddLo12) => 277,
+        // R_AARCH64_ADR_GOT_PAGE and R_AARCH64_LD64_GOT_LO12_NC: an
+        // address read from the GOT (see `crate::pic`).
+        (Arch::Aarch64, RelocKind::A64GotPage21) => 311,
+        (Arch::Aarch64, RelocKind::A64GotLo12) => 312,
         // R_AARCH64_TLSLE_ADD_TPREL_HI12, R_AARCH64_TLSLE_ADD_TPREL_LO12_NC.
         (Arch::Aarch64, RelocKind::A64TlsLeHi12) => 549,
         (Arch::Aarch64, RelocKind::A64TlsLeLo12) => 551,
@@ -526,9 +542,18 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
 /// symbols of that set the object only refers to. Their addresses are
 /// reached through the thread pointer, with the relocations of the
 /// local-exec model (`A64TlsLe*`, `RvTprel*`, `LaTlsLe*`, `PpcTprel16*`).
+///
+/// For position-independent code ([`crate::pic`]), the read-only data that
+/// holds absolute addresses goes to `.data.rel.ro`, the data's relative
+/// addresses of symbols the object exports (those of its unwinding tables)
+/// name local symbols at the same place, and the symbols hidden have the
+/// visibility `STV_HIDDEN`.
 pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Result<Vec<u8>> {
     let arch = obj.arch;
     let enc = Enc::of(arch);
+    let position = crate::pic::current();
+    let relocatable = position.model.is_relocatable();
+    let visibility = |name: &str| if position.hidden.contains(name) { STV_HIDDEN } else { 0 };
     // Code: the functions one after the other.
     let mut text = vec![];
     let mut func_at = vec![];
@@ -569,7 +594,15 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             bss_len += d.zeros;
             continue;
         }
-        let sec = match &d.section {
+        // Addresses the dynamic linker writes, in data that is read-only
+        // once it has: no relocation of text.
+        let relro = relocatable
+            && d.section.is_none()
+            && !d.writable
+            && !is_tls(&d.name)
+            && d.relocs.iter().any(|r| matches!(r.form, ryvex_ir::RelocForm::Abs64 | ryvex_ir::RelocForm::Abs32));
+        let section = if relro { Some(DATA_REL_RO.to_string()) } else { d.section.clone() };
+        let sec = match &section {
             // The block of a thread is one section: `.tdata`.
             Some(name) if is_tls(&d.name) => {
                 return Err(Error(format!(
@@ -588,7 +621,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
                     });
                     named.len() - 1
                 });
-                named[k].writable |= d.writable;
+                named[k].writable |= d.writable || relro;
                 named[k].align = named[k].align.max(align);
                 data_shndx.push(first_named + k as u16);
                 &mut named[k].bytes
@@ -625,7 +658,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     // `kind`: 1 for data, 2 for a function, `STT_TLS` for a thread-local.
     let mut add = |name: &str, linkage: Linkage, shndx: u16, value: u64, size: u64, kind: u8| {
         let info = (if linkage == Linkage::Export { 1 << 4 } else { 0 }) | kind;
-        let s = Sym { name: strtab.add(name), info, shndx, value, size };
+        let other = if linkage == Linkage::Export { visibility(name) } else { 0 };
+        let s = Sym { name: strtab.add(name), info, other, shndx, value, size };
         if linkage == Linkage::Export { globals.push(s) } else { locals.push(s) }
     };
     // Section symbols first, to keep them local.
@@ -644,6 +678,37 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             1
         };
         add(&d.name, d.linkage, data_shndx[i], data_at[i], d.size(), kind);
+    }
+    // Position-independent code: a local symbol at the place of each
+    // exported one that data names by a relative address (the unwinding
+    // tables name the code that way), which no other module can take the
+    // place of, as an assembler names a local label.
+    let mut local_alias: HashMap<String, String> = HashMap::new();
+    if relocatable {
+        let place: HashMap<&str, (u16, u64)> = obj
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.linkage == Linkage::Export)
+            .map(|(i, f)| (f.name.as_str(), (1, func_at[i])))
+            .chain(
+                obj.data
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.linkage == Linkage::Export && !is_tls(&d.name))
+                    .map(|(i, d)| (d.name.as_str(), (data_shndx[i], data_at[i]))),
+            )
+            .collect();
+        for r in obj.data.iter().flat_map(|d| &d.relocs) {
+            let relative = matches!(r.form, ryvex_ir::RelocForm::Rel32 | ryvex_ir::RelocForm::Prel31);
+            if let (true, Some(&(shndx, value))) = (relative, place.get(r.symbol.as_str()))
+                && !local_alias.contains_key(&r.symbol)
+            {
+                let name = format!(".L{}$local", r.symbol);
+                add(&name, Linkage::Local, shndx, value, 0, 0);
+                local_alias.insert(r.symbol.clone(), name);
+            }
+        }
     }
     // Labels for the RISC-V pairs `auipc` + `addi`.
     let mut pcrel_labels: HashMap<(usize, u32), String> = HashMap::new();
@@ -694,7 +759,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     undefined.dedup();
     for u in &undefined {
         let kind = if is_tls(u) { STT_TLS } else { 0 };
-        globals.push(Sym { name: strtab.add(u), info: 1 << 4 | kind, shndx: 0, value: 0, size: 0 });
+        let other = visibility(u);
+        globals.push(Sym { name: strtab.add(u), info: 1 << 4 | kind, other, shndx: 0, value: 0, size: 0 });
     }
     let first_global = locals.len() as u32 + 1;
     let all: Vec<Sym> = locals.into_iter().chain(globals).collect();
@@ -789,7 +855,13 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
                 sec.extend_from_slice(&enc.u64(r.addend as u64));
                 continue;
             }
-            rela_as(sec, at, data_reloc_kind(r.form), &r.symbol, r.addend, exact)?;
+            let symbol = match r.form {
+                ryvex_ir::RelocForm::Rel32 | ryvex_ir::RelocForm::Prel31 => {
+                    local_alias.get(&r.symbol).unwrap_or(&r.symbol)
+                }
+                _ => &r.symbol,
+            };
+            rela_as(sec, at, data_reloc_kind(r.form), symbol, r.addend, exact)?;
             if !w {
                 patches.push((data_shndx[i], at as usize, data_reloc_kind(r.form), r.addend));
             }
@@ -855,7 +927,14 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             sections.push(exidx);
             continue;
         }
-        sections.push(Section::new(&s.name, SHT_PROGBITS, flags, s.bytes, s.align));
+        // The addresses of the functions the C library runs before `main`
+        // and after it.
+        let kind = match s.name.as_str() {
+            ".init_array" => SHT_INIT_ARRAY,
+            ".fini_array" => SHT_FINI_ARRAY,
+            _ => SHT_PROGBITS,
+        };
+        sections.push(Section::new(&s.name, kind, flags, s.bytes, s.align));
     }
     for (name, target, bytes) in relas {
         sections.push(reloc_section(arch, &name, target, bytes));
@@ -1306,13 +1385,20 @@ pub fn link_executable_with(
     for &(i, at) in &code_spans {
         let f = funcs[i].1;
         let value = BASE + headers as u64 + at as u64;
-        syms.push(Sym { name: strtab.add(&f.name), info: (1 << 4) | 2, shndx: 1, value, size: f.code.len() as u64 });
+        syms.push(Sym {
+            name: strtab.add(&f.name),
+            info: (1 << 4) | 2,
+            other: 0,
+            shndx: 1,
+            value,
+            size: f.code.len() as u64,
+        });
     }
     // A function folded into another is at the address of that one.
     for (i, &(_, f)) in funcs.iter().enumerate() {
         if let Some(h) = plan.home[i].filter(|&h| h != i) {
             let (value, size) = (func_addr[h], funcs[h].1.code.len() as u64);
-            syms.push(Sym { name: strtab.add(&f.name), info: (1 << 4) | 2, shndx: 1, value, size });
+            syms.push(Sym { name: strtab.add(&f.name), info: (1 << 4) | 2, other: 0, shndx: 1, value, size });
         }
     }
     for &(i, writable, at) in &data_spans {
@@ -1321,6 +1407,7 @@ pub fn link_executable_with(
         syms.push(Sym {
             name: strtab.add(&d.name),
             info: (1 << 4) | 1,
+            other: 0,
             shndx,
             value: base + at as u64,
             size: d.size(),

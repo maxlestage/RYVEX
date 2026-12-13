@@ -41,6 +41,7 @@ pub mod linkopt;
 pub mod macho;
 pub mod msvcrt;
 pub mod pe;
+pub mod pic;
 pub mod prepare;
 pub mod regalloc;
 pub mod results;

@@ -382,6 +382,16 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             w.str(s);
         }
         Inst::Nop => w.u8(23),
+        Inst::Alloca(size, align) => {
+            w.u8(24);
+            w.value(*size);
+            w.uint(*align as u64);
+        }
+        Inst::StackSave => w.u8(25),
+        Inst::StackRestore(level) => {
+            w.u8(26);
+            w.value(*level);
+        }
     }
 }
 
@@ -435,6 +445,9 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
         21 => Inst::LandingPad { cleanup: r.bool()?, clauses: read_clauses(r)? },
         22 => Inst::TypeId(r.str()?),
         23 => Inst::Nop,
+        24 => Inst::Alloca(r.value()?, read_u32(r)?),
+        25 => Inst::StackSave,
+        26 => Inst::StackRestore(r.value()?),
         _ => return Err(bad()),
     })
 }

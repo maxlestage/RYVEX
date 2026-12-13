@@ -65,7 +65,7 @@ pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledF
     if !matches!(conv, lower::Conv::Aapcs64) {
         ryvex_codegen::unwind::refuse(f, "macOS")?;
     }
-    Ok(compile_function_unwind(f, conv)?.0)
+    Ok(compile_function_unwind(f, conv, &|_| false)?.0)
 }
 
 /// As [`compile_function_for`]; also gives what the unwinder of Linux
@@ -77,7 +77,14 @@ pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledF
 /// then x29 + 16 until the epilogue: the body may move sp as it likes. x29
 /// and x30 are saved at CFA - 16 and CFA - 8, the other registers below,
 /// from the instruction after the one that writes each.
-fn compile_function_unwind(f: &Function, conv: lower::Conv) -> Result<(CompiledFunction, Unwind)> {
+///
+/// The address of a symbol for which `got` is true is read from the global
+/// offset table (position-independent code, see [`ryvex_codegen::pic`]).
+fn compile_function_unwind(
+    f: &Function,
+    conv: lower::Conv,
+    got: &dyn Fn(&str) -> bool,
+) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for AArch64",
@@ -87,11 +94,22 @@ fn compile_function_unwind(f: &Function, conv: lower::Conv) -> Result<(CompiledF
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::AddrSym { dst, sym } = inst
+            && got(sym)
+        {
+            *inst = Inst::AddrGot { dst: *dst, sym: std::mem::take(sym) };
+        }
+    }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, from sp up: outgoing arguments, spills, slots, saved
     // registers; then x29 and x30.
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
-    let spill_base = lowered.outgoing;
+    // A function that moves sp keeps its outgoing arguments at sp, the
+    // memory of its `alloca`s above them, and its frame from x29.
+    let fp_based = f.uses_dynamic_stack();
+    let outgoing = if fp_based { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
+    let spill_base = outgoing;
     let mut off = spill_base + 8 * alloc.spill_slots;
     let mut slot_offsets = vec![];
     for &(size, align) in &lowered.slots {
@@ -101,7 +119,8 @@ fn compile_function_unwind(f: &Function, conv: lower::Conv) -> Result<(CompiledF
     }
     let save_base = off.next_multiple_of(8);
     let size = (save_base + 8 * saved.len() as u32).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, save_base, size, args_at: 16, epilogue: None };
+    let frame =
+        Frame { slot_offsets, spill_base, saved, save_base, size, args_at: 16, epilogue: None, fp_based, outgoing };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     asm.unwind = Unwind::of(&prepared.func);
@@ -172,12 +191,31 @@ impl Backend for A64 {
 
     /// The object has, after the data of the module, the unwinding tables
     /// of its functions (see [`ryvex_codegen::unwind`]).
+    ///
+    /// Position-independent code ([`ryvex_codegen::pic`]) reads the address
+    /// of each symbol that another module may define from the global offset
+    /// table: an `adrp` and an `ldr` of its entry.
     fn compile(&self, module: &Module) -> Result<Object> {
+        let position = ryvex_codegen::pic::current();
+        let defined: std::collections::HashSet<&str> = module
+            .functions
+            .iter()
+            .map(|f| f.name.as_str())
+            .chain(module.data.iter().map(|d| d.name.as_str()))
+            .collect();
+        let local: std::collections::HashSet<&str> = module
+            .functions
+            .iter()
+            .filter(|f| f.linkage == Linkage::Local)
+            .map(|f| f.name.as_str())
+            .chain(module.data.iter().filter(|d| d.linkage == Linkage::Local).map(|d| d.name.as_str()))
+            .collect();
+        let got = |sym: &str| position.through_got(sym, defined.contains(sym), local.contains(sym));
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "aarch64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile_function_unwind(f, lower::Conv::Aapcs64)))
+            .map(|f| reuse.unwinding(f, || compile_function_unwind(f, lower::Conv::Aapcs64, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -281,7 +319,7 @@ b4:
     fn the_rules_follow_the_code() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile_function_unwind(&f, lower::Conv::Aapcs64).unwrap();
+        let (compiled, u) = compile_function_unwind(&f, lower::Conv::Aapcs64, &|_| false).unwrap();
         let word = |at: u32| u32::from_le_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
         // stp x29, x30, [sp, #-16]!; mov x29, sp.
         assert_eq!((word(0), word(4)), (PUSH_FP_LR, 0x9100_03fd));

@@ -54,6 +54,12 @@ pub enum Type {
     Ptr(Rc<Type>),
     /// An array; no length for an array of unknown size.
     Array(Rc<Type>, Option<u64>),
+    /// An array whose length is known when the program runs, in a function
+    /// only: its elements, and the local (an `unsigned long` of the
+    /// function, hidden) that holds its size in bytes once its declaration
+    /// is reached. [`Types::size`] gives 0 for it: the parser reads the
+    /// local wherever the size is used.
+    Vla(Rc<Type>, u32),
     Func(Rc<FuncType>),
     /// A structure or a union, by its index in the table of records.
     Record(u32),
@@ -186,8 +192,25 @@ impl Type {
         self.is_arith() || self.is_pointer()
     }
 
+    /// An array, of a length known when the program is compiled or not.
     pub fn is_array(&self) -> bool {
-        matches!(self, Type::Array(..))
+        matches!(self, Type::Array(..) | Type::Vla(..))
+    }
+
+    /// Whether the size of the type is known only when the program runs:
+    /// an array of variable length, or an array of such arrays.
+    pub fn is_vla(&self) -> bool {
+        matches!(self, Type::Vla(..))
+    }
+
+    /// Whether the type names an array of variable length, itself or
+    /// through pointers and arrays (C17 6.7.6: variably modified).
+    pub fn is_variably_modified(&self) -> bool {
+        match self {
+            Type::Vla(..) => true,
+            Type::Ptr(t) | Type::Array(t, _) | Type::Volatile(t) => t.is_variably_modified(),
+            _ => false,
+        }
     }
 
     pub fn is_func(&self) -> bool {
@@ -214,7 +237,7 @@ impl Type {
     /// What a pointer or an array points to, volatile or not.
     pub fn pointee(&self) -> Option<&Type> {
         match self {
-            Type::Ptr(t) | Type::Array(t, _) => Some(t.unqualified()),
+            Type::Ptr(t) | Type::Array(t, _) | Type::Vla(t, _) => Some(t.unqualified()),
             _ => None,
         }
     }
@@ -239,7 +262,7 @@ impl Type {
     /// to their first element, functions pointers to them.
     pub fn decay(&self) -> Type {
         match self {
-            Type::Array(t, _) => Type::Ptr(t.clone()),
+            Type::Array(t, _) | Type::Vla(t, _) => Type::Ptr(t.clone()),
             Type::Func(_) => Type::ptr(self.clone()),
             t => t.clone(),
         }
@@ -318,6 +341,7 @@ impl Types {
             Type::Double(_) => 8,
             Type::Ptr(_) => self.pointer_size(),
             Type::Array(e, n) => self.size(e) * n.unwrap_or(0),
+            Type::Vla(..) => 0,
             Type::Record(id) => self.record(*id).size,
             Type::Volatile(t) => self.size(t),
         }
@@ -326,7 +350,7 @@ impl Types {
     pub fn align(&self, t: &Type) -> u64 {
         match t {
             Type::Void | Type::Func(_) => 1,
-            Type::Array(e, _) => self.align(e),
+            Type::Array(e, _) | Type::Vla(e, _) => self.align(e),
             Type::Record(id) => self.record(*id).align,
             Type::Volatile(t) => self.align(t),
             t => match self.size(t).max(1) {
@@ -341,6 +365,7 @@ impl Types {
         match t {
             Type::Void | Type::Func(_) => false,
             Type::Array(e, n) => n.is_some() && self.is_complete(e),
+            Type::Vla(e, _) => self.is_complete(e),
             Type::Record(id) => self.record(*id).complete,
             Type::Volatile(t) => self.is_complete(t),
             _ => true,
@@ -574,6 +599,7 @@ impl Types {
                 Some(n) => format!("{}[{n}]", self.name(e)),
                 None => format!("{}[]", self.name(e)),
             },
+            Type::Vla(e, _) => format!("{}[*]", self.name(e)),
             Type::Func(f) => format!("{} ({})", self.name(&f.ret), self.params(f)),
             Type::Record(id) => {
                 let r = self.record(*id);
@@ -604,6 +630,9 @@ impl Types {
         match (a.unqualified(), b.unqualified()) {
             (Type::Ptr(x), Type::Ptr(y)) => self.compatible(x, y),
             (Type::Array(x, n), Type::Array(y, m)) => self.compatible(x, y) && (n.is_none() || m.is_none() || n == m),
+            (Type::Vla(x, _), Type::Array(y, _) | Type::Vla(y, _)) | (Type::Array(x, _), Type::Vla(y, _)) => {
+                self.compatible(x, y)
+            }
             (Type::Func(f), Type::Func(g)) => {
                 self.compatible(&f.ret, &g.ret)
                     && (!f.prototyped
