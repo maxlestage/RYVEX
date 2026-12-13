@@ -133,6 +133,13 @@ fn swift_convention_is_refused() {
     assert!(e.0.contains("the Swift convention is compiled for x86-64 only"), "{}", e.0);
 }
 
+/// Divisions and remainders by constants of every width, signed and
+/// unsigned: multiplications and shifts instead of divisions.
+#[test]
+fn division_by_constants() {
+    check("divconst", &ryvex_codegen::divconst::sample_program());
+}
+
 #[test]
 fn arithmetic() {
     check("arith", include_str!("../../ryvex-x64/tests/arith.ry-ir"));

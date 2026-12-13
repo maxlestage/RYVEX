@@ -563,6 +563,19 @@ impl MachInst for Inst {
         }
     }
 
+    /// A constant that one instruction loads, or two that leave the
+    /// condition code (`llihf` alone): emitted again where it is read rather
+    /// than kept in a register or spilled. Those that need `oilf`, which sets
+    /// the condition code, are not.
+    fn remat(&self) -> Option<Inst> {
+        match *self {
+            Inst::LoadImm { imm, .. } if imm as i64 == imm as i32 as i64 || imm >> 32 == 0 || imm as u32 == 0 => {
+                Some(self.clone())
+            }
+            _ => None,
+        }
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,

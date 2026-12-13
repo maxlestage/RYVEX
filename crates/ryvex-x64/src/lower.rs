@@ -6,6 +6,7 @@
 //! `i8` and `i16`) clear them after.
 
 use crate::inst::*;
+use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
@@ -231,6 +232,15 @@ pub fn lower_for(p: &Prepared, defined: &dyn Fn(&str) -> bool, conv: Conv) -> Lo
         {
             l.fused[c.index()] = true;
         }
+        // A shift by 1 to 3 that only an addition of the block reads is the
+        // scaled index of a `lea`.
+        for &v in &data.insts {
+            if let Some((_, shl)) = l.scaled_add(v)
+                && data.insts.contains(&shl)
+            {
+                l.fused[shl.index()] = true;
+            }
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -280,6 +290,28 @@ impl Lower<'_> {
                 _ => Some(*x as u32 as i32),
             },
             _ => None,
+        }
+    }
+
+    /// For `v = add a, (shl x, k)` of 32 or 64 bits (or of the other order),
+    /// with `k` from 1 to 3 and the shift read only there: the other operand
+    /// and the shift.
+    fn scaled_add(&self, v: Value) -> Option<(Value, Value)> {
+        let f = &self.p.func;
+        let I::Bin(BinOp::Add, a, b) = *f.inst(v) else { return None };
+        if !matches!(f.ty(v), Some(Type::I32 | Type::I64 | Type::Ptr)) {
+            return None;
+        }
+        let is_shl = |x: Value| {
+            self.p.uses[x.index()] == 1
+                && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k) if matches!(f.inst(*k), I::Iconst(1..=3)))
+        };
+        if is_shl(b) {
+            Some((a, b))
+        } else if is_shl(a) {
+            Some((b, a))
+        } else {
+            None
         }
     }
 
@@ -541,6 +573,20 @@ impl Lower<'_> {
             }
             I::Store(x, a, off) => {
                 let tx = self.ty(x);
+                // A constant as an immediate: an integer of 32 bits or less,
+                // or of 64 bits that a sign-extended 32 bits give; a float by
+                // its bits, under the same rule.
+                let imm = match *f.inst(x) {
+                    I::Iconst(_) => self.imm(x, op_size(tx)),
+                    I::Fconst(z) if tx == Type::F32 => Some((z as f32).to_bits() as i32),
+                    I::Fconst(z) => i32::try_from(z.to_bits() as i64).ok(),
+                    _ => None,
+                };
+                if let Some(imm) = imm {
+                    let base = self.reg(a);
+                    self.e(Inst::StoreImm { s: mem_size(tx), imm, base, off });
+                    return;
+                }
                 let (src, base) = (self.reg(x), self.reg(a));
                 if tx.is_float() {
                     self.e(Inst::StoreF { double: tx == Type::F64, src, base, off })
@@ -658,6 +704,16 @@ impl Lower<'_> {
             BinOp::Xor => Some(Alu::Xor),
             _ => None,
         };
+        if op == BinOp::Add
+            && let Some((base, shl)) = self.scaled_add(v)
+            && self.fused[shl.index()]
+        {
+            let I::Bin(_, x, k) = *self.p.func.inst(shl) else { unreachable!() };
+            let I::Iconst(k) = *self.p.func.inst(k) else { unreachable!() };
+            let (base, index) = (self.reg(base), self.reg(x));
+            self.e(Inst::Lea { s, dst: d, base, index: Some((index, 1 << k)), disp: 0 });
+            return;
+        }
         if let Some(alu) = alu {
             self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
             match self.imm(b, s) {
@@ -674,9 +730,15 @@ impl Lower<'_> {
         }
         match op {
             BinOp::Mul => {
-                let rb = self.reg(b);
-                self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
-                self.e(Inst::Imul { s, dst: d, src: rb });
+                match self.imm(b, s) {
+                    // imul d, a, imm: no copy.
+                    Some(imm) => self.e(Inst::ImulImm { s, dst: d, src: ra, imm }),
+                    None => {
+                        let rb = self.reg(b);
+                        self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
+                        self.e(Inst::Imul { s, dst: d, src: rb });
+                    }
+                }
                 self.narrow(d, t)
             }
             BinOp::Shl | BinOp::LShr | BinOp::AShr => {
@@ -713,6 +775,11 @@ impl Lower<'_> {
                 }
             }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                if let I::Iconst(c) = *self.p.func.inst(b)
+                    && self.div_const(op, t, d, ra, c)
+                {
+                    return;
+                }
                 let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
                 let (mut xa, mut xb) = (ra, self.reg(b));
                 if signed && t.bits() < 32 {
@@ -740,6 +807,170 @@ impl Lower<'_> {
                 }
             }
             _ => unreachable!("handled above"),
+        }
+    }
+
+    /// A division or a remainder of `ra` by the constant `c`, into `d`,
+    /// by a multiplication and shifts (see [`divconst`]): `i8`, `i16` and
+    /// `i32` as divisions of 32 bits, in 64-bit registers. `false`: the
+    /// divisor is 0, or -1 for a signed division, which stay divisions
+    /// (they stop the program as the IR says, `MIN / -1` included).
+    fn div_const(&mut self, op: BinOp, t: Type, d: Reg, ra: Reg, c: u64) -> bool {
+        let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+        let rem = matches!(op, BinOp::SRem | BinOp::URem);
+        let bits = if t.bits() == 64 { 64 } else { 32 };
+        let c = if signed { t.sext(c) as u64 } else { c };
+        let Some(plan) = divconst::plan(c, bits, signed) else { return false };
+        let s = if bits == 64 { Size::Q } else { Size::D };
+        let c = c & if bits == 64 { u64::MAX } else { u32::MAX as u64 };
+        // The dividend; sign-extended to 64 bits for a signed division of
+        // 32 bits, as the multiplications by a 32-bit factor want it.
+        let x = if signed && bits == 32 {
+            let x = self.tmp(Class::Int);
+            self.e(Inst::Ext { signed: true, from: mem_size(t), dst: x, src: ra });
+            x
+        } else {
+            ra
+        };
+        let q = self.tmp(Class::Int);
+        match plan {
+            Plan::One => self.e(Inst::Mov { s: if signed { s } else { Size::Q }, dst: q, src: x }),
+            Plan::UPow2(k) => {
+                self.e(Inst::Mov { s: Size::Q, dst: q, src: x });
+                if rem {
+                    self.and_imm(s, q, (1u64 << k) - 1);
+                    self.e(Inst::Mov { s: Size::Q, dst: d, src: q });
+                    return true;
+                }
+                self.e(Inst::ShiftImm { op: Shift::Shr, s, dst: q, imm: k as u8 });
+            }
+            Plan::SPow2 { k, neg } => {
+                // q = x + (2^k - 1 if x is negative)
+                self.e(Inst::Mov { s: Size::Q, dst: q, src: x });
+                if k == 1 {
+                    self.e(Inst::ShiftImm { op: Shift::Shr, s, dst: q, imm: bits as u8 - 1 });
+                } else {
+                    self.e(Inst::ShiftImm { op: Shift::Sar, s, dst: q, imm: bits as u8 - 1 });
+                    self.e(Inst::ShiftImm { op: Shift::Shr, s, dst: q, imm: (bits - k) as u8 });
+                }
+                self.e(Inst::Alu { op: Alu::Add, s, dst: q, src: x });
+                if rem {
+                    // x - (q & -2^k)
+                    self.and_imm(s, q, (1u64 << k).wrapping_neg());
+                    self.e(Inst::Mov { s: Size::Q, dst: d, src: x });
+                    self.e(Inst::Alu { op: Alu::Sub, s, dst: d, src: q });
+                    self.narrow(d, t);
+                    return true;
+                }
+                self.e(Inst::ShiftImm { op: Shift::Sar, s, dst: q, imm: k as u8 });
+                if neg {
+                    self.e(Inst::Neg { s, dst: q });
+                }
+            }
+            Plan::Unsigned(u) if bits == 32 => {
+                // The whole product of 64 bits, its high half shifted.
+                match i32::try_from(u.magic) {
+                    Ok(imm) => self.e(Inst::ImulImm { s: Size::Q, dst: q, src: x, imm }),
+                    Err(_) => {
+                        self.e(Inst::MovImm { dst: q, imm: u.magic });
+                        self.e(Inst::Imul { s: Size::Q, dst: q, src: x });
+                    }
+                }
+                if u.add {
+                    self.e(Inst::ShiftImm { op: Shift::Shr, s: Size::Q, dst: q, imm: 32 });
+                    self.e(Inst::Alu { op: Alu::Add, s: Size::Q, dst: q, src: x });
+                    self.e(Inst::ShiftImm { op: Shift::Shr, s: Size::Q, dst: q, imm: u.shift as u8 + 1 });
+                } else {
+                    self.e(Inst::ShiftImm { op: Shift::Shr, s: Size::Q, dst: q, imm: 32 + u.shift as u8 });
+                }
+            }
+            Plan::Unsigned(u) => {
+                let h = self.mul_high(false, x, u.magic);
+                if u.add {
+                    // ((x - h) >> 1) + h
+                    self.e(Inst::Mov { s: Size::Q, dst: q, src: x });
+                    self.e(Inst::Alu { op: Alu::Sub, s, dst: q, src: h });
+                    self.e(Inst::ShiftImm { op: Shift::Shr, s, dst: q, imm: 1 });
+                    self.e(Inst::Alu { op: Alu::Add, s, dst: q, src: h });
+                } else {
+                    self.e(Inst::Mov { s: Size::Q, dst: q, src: h });
+                }
+                if u.shift > 0 {
+                    self.e(Inst::ShiftImm { op: Shift::Shr, s, dst: q, imm: u.shift as u8 });
+                }
+            }
+            Plan::Signed(m) => {
+                if bits == 32 {
+                    // The magic number fits 32 bits, signed: the whole
+                    // product of the sign-extended operands.
+                    self.e(Inst::ImulImm { s: Size::Q, dst: q, src: x, imm: m.magic as i32 });
+                    if m.add || m.sub {
+                        self.e(Inst::ShiftImm { op: Shift::Sar, s: Size::Q, dst: q, imm: 32 });
+                    } else {
+                        self.e(Inst::ShiftImm { op: Shift::Sar, s: Size::Q, dst: q, imm: 32 + m.shift as u8 });
+                    }
+                } else {
+                    let h = self.mul_high(true, x, m.magic as u64);
+                    self.e(Inst::Mov { s: Size::Q, dst: q, src: h });
+                }
+                if m.add || m.sub {
+                    let op = if m.add { Alu::Add } else { Alu::Sub };
+                    self.e(Inst::Alu { op, s, dst: q, src: x });
+                }
+                if (bits == 64 || m.add || m.sub) && m.shift > 0 {
+                    self.e(Inst::ShiftImm { op: Shift::Sar, s, dst: q, imm: m.shift as u8 });
+                }
+                // One more for a negative quotient.
+                let sign = self.tmp(Class::Int);
+                self.e(Inst::Mov { s, dst: sign, src: q });
+                self.e(Inst::ShiftImm { op: Shift::Shr, s, dst: sign, imm: bits as u8 - 1 });
+                self.e(Inst::Alu { op: Alu::Add, s, dst: q, src: sign });
+            }
+        }
+        if rem {
+            // x - q * c
+            match i32::try_from(if bits == 64 { c as i64 } else { c as u32 as i32 as i64 }) {
+                Ok(imm) => self.e(Inst::ImulImm { s, dst: q, src: q, imm }),
+                Err(_) => {
+                    let k = self.tmp(Class::Int);
+                    self.e(Inst::MovImm { dst: k, imm: c });
+                    self.e(Inst::Imul { s, dst: q, src: k });
+                }
+            }
+            self.e(Inst::Mov { s: Size::Q, dst: d, src: x });
+            self.e(Inst::Alu { op: Alu::Sub, s, dst: d, src: q });
+        } else {
+            self.e(Inst::Mov { s: Size::Q, dst: d, src: q });
+        }
+        if signed {
+            self.narrow(d, t);
+        }
+        true
+    }
+
+    /// The high half of the 64-bit product of `x` and a constant, signed or
+    /// not: `mul` of rdx:rax.
+    fn mul_high(&mut self, signed: bool, x: Reg, magic: u64) -> Reg {
+        let m = self.tmp(Class::Int);
+        self.e(Inst::MovImm { dst: m, imm: magic });
+        self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RAX), src: x });
+        self.e(Inst::MulWide { signed, s: Size::Q, src: m });
+        let h = self.tmp(Class::Int);
+        self.e(Inst::Mov { s: Size::Q, dst: h, src: Reg::phys(RDX) });
+        h
+    }
+
+    /// `and dst, mask`, through a register when the mask does not fit an
+    /// immediate.
+    fn and_imm(&mut self, s: Size, dst: Reg, mask: u64) {
+        let imm = if s == Size::Q { i32::try_from(mask as i64).ok() } else { Some(mask as u32 as i32) };
+        match imm {
+            Some(imm) => self.e(Inst::AluImm { op: Alu::And, s, dst, imm }),
+            None => {
+                let k = self.tmp(Class::Int);
+                self.e(Inst::MovImm { dst: k, imm: mask });
+                self.e(Inst::Alu { op: Alu::And, s, dst, src: k });
+            }
         }
     }
 

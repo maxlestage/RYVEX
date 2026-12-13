@@ -552,6 +552,12 @@ impl MachInst for Inst {
         }
     }
 
+    /// A constant: emitted again where it is read rather than kept in a
+    /// register or spilled (`mov r32, imm32`, which leaves the flags).
+    fn remat(&self) -> Option<Inst> {
+        matches!(self, Inst::MovImm { .. }).then(|| self.clone())
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,

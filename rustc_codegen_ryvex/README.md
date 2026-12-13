@@ -201,6 +201,20 @@ gap comes from what the optimizer does not do yet: no alias analysis (loads
 stay in memory across blocks), no vectorization (`core::arch` SIMD runs lane
 by lane), no inlining across crates.
 
+Measured again on a shared machine of 4 cores, before and after division by
+a constant through a multiplication, `lea`, immediates stored straight into
+memory and constants computed again rather than spilled (the same day, the
+three builds of each program run in turn, medians of 11 runs): at -O2,
+nbody runs 1.04 times as long as LLVM's code (1.16 before), sort 1.9 (2.0),
+words 3.1 (3.15), and sieve 1.45 (1.32). The sieve is slower although its
+inner loop is the same instructions: the comparison and the branch at the
+head of its outer loop now cross a boundary of 32 bytes, which this Intel
+processor pays for on each turn, and RYVEX aligns neither loops nor
+branches yet. At -O0, where the constants of a long function were spilled
+and reloaded, the code of RYVEX runs 1 to 40 % faster (sort 10.1 s instead of
+13.4 to 17.4 s, words 2.4 to 2.5 s instead of 3.6 to 3.7 s, two runs of
+`bench/run.sh` with `RUNS=7`).
+
 `RYVEX_TARGET` works as in `tests/run.sh`; the times are then those of the
 emulator, where the O2 code of RYVEX runs 1.2 to 3.1 times slower than LLVM's
 on AArch64.

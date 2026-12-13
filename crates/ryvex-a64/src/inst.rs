@@ -77,6 +77,14 @@ pub enum AluOp {
     Lsl,
     Lsr,
     Asr,
+    /// The high 64 bits of the product of two 64-bit registers, unsigned or
+    /// signed (64 bits whatever `wide` says).
+    UMulH,
+    SMulH,
+    /// The 64-bit product of two 32-bit registers, unsigned or signed
+    /// (`umull`, `smull`; 64 bits whatever `wide` says).
+    UMull,
+    SMull,
 }
 
 impl AluOp {
@@ -95,6 +103,11 @@ impl AluOp {
             AluOp::Lsl => 0x1ac0_2000,
             AluOp::Lsr => 0x1ac0_2400,
             AluOp::Asr => 0x1ac0_2800,
+            AluOp::UMulH => 0x9bc0_7c00,
+            AluOp::SMulH => 0x9b40_7c00,
+            // umaddl / smaddl xd, wn, wm, xzr
+            AluOp::UMull => 0x9ba0_7c00,
+            AluOp::SMull => 0x9b20_7c00,
         }
     }
 }
@@ -173,6 +186,15 @@ pub enum Inst {
         dst: Reg,
         a: Reg,
         b: Reg,
+    },
+    /// `add` / `sub` of a register shifted left: `dst = a ± (b << shift)`.
+    AluShift {
+        sub: bool,
+        wide: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        shift: u8,
     },
     /// `add` / `sub` of a 12-bit immediate.
     AddImm {
@@ -428,6 +450,7 @@ impl MachInst for Inst {
             | Inst::AddrSym { dst, .. }
             | Inst::AddrGot { dst, .. } => f(dst, Def),
             Inst::Alu { dst, a, b, .. }
+            | Inst::AluShift { dst, a, b, .. }
             | Inst::Csel { dst, a, b, .. }
             | Inst::FAlu { dst, a, b, .. }
             | Inst::FCsel { dst, a, b, .. } => {
@@ -473,6 +496,16 @@ impl MachInst for Inst {
     fn as_move(&self) -> Option<(Reg, Reg)> {
         match self {
             Inst::Mov { wide: true, dst, src } | Inst::MovF { dst, src } => Some((*dst, *src)),
+            _ => None,
+        }
+    }
+
+    /// A constant, the address of a symbol or of the frame: emitted again
+    /// where it is read rather than kept in a register or spilled (none of
+    /// them touches the flags).
+    fn remat(&self) -> Option<Inst> {
+        match self {
+            Inst::MovImm { .. } | Inst::AddrFrame { .. } | Inst::AddrSym { .. } => Some(self.clone()),
             _ => None,
         }
     }
@@ -725,6 +758,10 @@ impl Asm {
             Inst::Alu { op, wide, dst, a, b } => {
                 self.w(sf(*wide) | op.base() | gpr(*b) << 16 | gpr(*a) << 5 | gpr(*dst))
             }
+            Inst::AluShift { sub, wide, dst, a, b, shift } => {
+                let op = if *sub { AluOp::Sub } else { AluOp::Add };
+                self.w(sf(*wide) | op.base() | gpr(*b) << 16 | (*shift as u32) << 10 | gpr(*a) << 5 | gpr(*dst))
+            }
             Inst::AddImm { sub, wide, dst, a, imm } => self.w(add_imm(*wide, *sub, gpr(*dst), gpr(*a), *imm, false)),
             Inst::Bfm { signed, wide, dst, src, immr, imms } => {
                 self.w(bfm(*signed, *wide, gpr(*dst), gpr(*src), *immr as u32, *imms as u32))
@@ -928,6 +965,18 @@ mod tests {
         assert_eq!(one(Inst::Alu { op: AluOp::Mul, wide: false, dst: x(0), a: x(1), b: x(2) }), [0x1b027c20]);
         // sdiv x0, x1, x2
         assert_eq!(one(Inst::Alu { op: AluOp::SDiv, wide: true, dst: x(0), a: x(1), b: x(2) }), [0x9ac20c20]);
+        // umulh x0, x1, x2 / smulh x3, x4, x5
+        assert_eq!(one(Inst::Alu { op: AluOp::UMulH, wide: true, dst: x(0), a: x(1), b: x(2) }), [0x9bc27c20]);
+        assert_eq!(one(Inst::Alu { op: AluOp::SMulH, wide: true, dst: x(3), a: x(4), b: x(5) }), [0x9b457c83]);
+        // umull x0, w1, w2 / smull x0, w1, w2
+        assert_eq!(one(Inst::Alu { op: AluOp::UMull, wide: true, dst: x(0), a: x(1), b: x(2) }), [0x9ba27c20]);
+        assert_eq!(one(Inst::Alu { op: AluOp::SMull, wide: true, dst: x(0), a: x(1), b: x(2) }), [0x9b227c20]);
+        // add x0, x1, x2, lsl #3 / sub w3, w4, w5, lsl #2
+        assert_eq!(one(Inst::AluShift { sub: false, wide: true, dst: x(0), a: x(1), b: x(2), shift: 3 }), [0x8b020c20]);
+        assert_eq!(one(Inst::AluShift { sub: true, wide: false, dst: x(3), a: x(4), b: x(5), shift: 2 }), [0x4b050883]);
+        // str xzr, [x1, #8] / strh wzr, [x2]
+        assert_eq!(one(Inst::Store { m: Mem::X, src: x(ZR), base: x(1), off: 8 }), [0xf900043f]);
+        assert_eq!(one(Inst::Store { m: Mem::H, src: x(ZR), base: x(2), off: 0 }), [0x7900005f]);
         // mov x0, x1
         assert_eq!(one(Inst::Mov { wide: true, dst: x(0), src: x(1) }), [0xaa0103e0]);
         // cmp x0, x1

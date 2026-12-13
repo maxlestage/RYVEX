@@ -89,6 +89,13 @@ fn swift_convention() {
     check("swift", include_str!("../../ryvex-ir/tests/swift.ry-ir"));
 }
 
+/// Divisions and remainders by constants of every width, signed and
+/// unsigned: multiplications and shifts instead of divisions.
+#[test]
+fn division_by_constants() {
+    check("divconst", &ryvex_codegen::divconst::sample_program());
+}
+
 #[test]
 fn arithmetic() {
     check("arith", include_str!("arith.ry-ir"));

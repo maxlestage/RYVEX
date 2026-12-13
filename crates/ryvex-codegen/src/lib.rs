@@ -31,6 +31,7 @@
 
 pub mod coff;
 pub mod darwin;
+pub mod divconst;
 pub mod elf;
 pub mod int128;
 pub mod int64;

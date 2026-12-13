@@ -283,6 +283,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    three_operand_adds(&mut lowered.code.blocks);
     // The frame, below rbp: saved registers, slots, spills; at the bottom,
     // the arguments of the calls, and the 32 bytes each call leaves its callee.
     let saved: Vec<u8> = WIN64_CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();

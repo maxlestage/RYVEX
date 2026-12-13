@@ -162,6 +162,13 @@ pub enum Inst {
         dst: Reg,
         imm: u64,
     },
+    /// As `MovImm`, but never by `xor`: the flags are kept. The allocator
+    /// emits it again before an instruction that reads a constant
+    /// ([`MachInst::remat`]), which may be one that reads the flags.
+    MovImmKeepFlags {
+        dst: Reg,
+        imm: u64,
+    },
     Alu {
         op: Alu,
         s: Size,
@@ -193,6 +200,30 @@ pub enum Inst {
         s: Size,
         dst: Reg,
         src: Reg,
+    },
+    /// `imul dst, src, imm`: the three-operand form.
+    ImulImm {
+        s: Size,
+        dst: Reg,
+        src: Reg,
+        imm: i32,
+    },
+    /// `mul` / `imul` of one operand: rdx:rax = rax * src, the high half of
+    /// the product in rdx.
+    MulWide {
+        signed: bool,
+        s: Size,
+        src: Reg,
+    },
+    /// `lea dst, [base + index * scale + disp]` (`scale` a power of two up
+    /// to 8): an addition of three operands that leaves the flags. Of 32
+    /// bits (`s` is `D`), the sum is zero-extended.
+    Lea {
+        s: Size,
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        disp: i32,
     },
     /// `setcc` then `movzx`: 0 or 1 in the whole register.
     Setcc {
@@ -263,6 +294,14 @@ pub enum Inst {
     StoreF {
         double: bool,
         src: Reg,
+        base: Reg,
+        off: i32,
+    },
+    /// `mov [base + off], imm`: a constant stored without a register (of 8
+    /// bytes, the immediate is sign-extended).
+    StoreImm {
+        s: Size,
+        imm: i32,
         base: Reg,
         off: i32,
     },
@@ -426,6 +465,7 @@ impl MachInst for Inst {
                 f(dst, Def)
             }
             Inst::MovImm { dst, .. }
+            | Inst::MovImmKeepFlags { dst, .. }
             | Inst::Setcc { dst, .. }
             | Inst::LeaFrame { dst, .. }
             | Inst::LeaSym { dst, .. }
@@ -464,10 +504,23 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RAX), UseDef);
                 f(&mut Reg::phys(RDX), UseDef)
             }
-            Inst::Load { dst, base, .. } | Inst::LoadF { dst, base, .. } => {
+            Inst::Load { dst, base, .. } | Inst::LoadF { dst, base, .. } | Inst::ImulImm { dst, src: base, .. } => {
                 f(base, Use);
                 f(dst, Def)
             }
+            Inst::Lea { dst, base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+                f(dst, Def)
+            }
+            Inst::MulWide { src, .. } => {
+                f(src, Use);
+                f(&mut Reg::phys(RAX), UseDef);
+                f(&mut Reg::phys(RDX), Def)
+            }
+            Inst::StoreImm { base, .. } => f(base, Use),
             Inst::Store { src, base, .. } | Inst::StoreF { src, base, .. } => {
                 f(src, Use);
                 f(base, Use)
@@ -516,12 +569,62 @@ impl MachInst for Inst {
         }
     }
 
+    /// A constant, the address of a symbol or of the frame: emitted again
+    /// where it is read rather than kept in a register or spilled.
+    fn remat(&self) -> Option<Inst> {
+        match self {
+            Inst::MovImm { dst, imm } | Inst::MovImmKeepFlags { dst, imm } => {
+                Some(Inst::MovImmKeepFlags { dst: *dst, imm: *imm })
+            }
+            Inst::LeaFrame { .. } | Inst::LeaSym { .. } => Some(self.clone()),
+            _ => None,
+        }
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { clobbers, .. } | Inst::CallReg { clobbers, .. } => *clobbers,
             Inst::Syscall { .. } => (1 << RCX) | (1 << R11),
             Inst::FNeg { .. } => 0,
             _ => 0,
+        }
+    }
+}
+
+/// After allocation: a copy followed by an addition to the copy, `mov d,
+/// s; add d, x` (or of a constant, or a subtraction of one), becomes `lea
+/// d, [s + x]`, an addition of three operands, when the allocator could not
+/// give `d` the register of `s`. The addition is left as a copy of `d` to
+/// itself, which is no code, so that the instructions keep their places.
+/// The flags differ, but the code never reads those of an addition.
+pub fn three_operand_adds(blocks: &mut [ryvex_codegen::regalloc::VBlock<Inst>]) {
+    for b in blocks {
+        for i in 1..b.insts.len() {
+            let Inst::Mov { s: Size::Q, dst, src } = b.insts[i - 1] else { continue };
+            if dst == src {
+                continue;
+            }
+            let lea = match b.insts[i] {
+                Inst::Alu { op: Alu::Add, s: s @ (Size::D | Size::Q), dst: d, src: x } if d == dst && x != dst => {
+                    Inst::Lea { s, dst, base: src, index: Some((x, 1)), disp: 0 }
+                }
+                Inst::AluImm { op: op @ (Alu::Add | Alu::Sub), s: s @ (Size::D | Size::Q), dst: d, imm }
+                    if d == dst && imm != i32::MIN =>
+                {
+                    let disp = if op == Alu::Add { imm } else { -imm };
+                    Inst::Lea { s, dst, base: src, index: None, disp }
+                }
+                _ => continue,
+            };
+            // rsp is never an index; as a base it is.
+            let lea = match lea {
+                Inst::Lea { s, dst, base, index: Some((x, 1)), disp } if x.num() == RSP => {
+                    Inst::Lea { s, dst, base: x, index: Some((base, 1)), disp }
+                }
+                l => l,
+            };
+            b.insts[i - 1] = lea;
+            b.insts[i] = Inst::Mov { s: Size::Q, dst, src: dst };
         }
     }
 }
@@ -674,6 +777,34 @@ impl Asm {
         self.modrm_mem(reg.num(), base, off);
     }
 
+    /// `lea dst, [base + index * scale + disp]`, of 64 bits or of 32.
+    fn lea(&mut self, s: Size, dst: Reg, base: Reg, index: Option<(Reg, u8)>, disp: i32) {
+        let Some((index, scale)) = index else {
+            return self.rm(None, s == Size::Q, &[0x8d], dst, base, disp, false);
+        };
+        debug_assert!(index.num() != RSP, "rsp is never an index");
+        debug_assert!(matches!(scale, 1 | 2 | 4 | 8));
+        let rex =
+            0x40 | (((s == Size::Q) as u8) << 3) | ((hi(dst) as u8) << 2) | ((hi(index) as u8) << 1) | hi(base) as u8;
+        if rex != 0x40 {
+            self.b(rex);
+        }
+        self.b(0x8d);
+        // rbp and r13 as a base need a displacement, even of 0.
+        let (md, small) = match disp {
+            0 if low(base) != 5 => (0x00, None),
+            -128..=127 => (0x40, Some(true)),
+            _ => (0x80, Some(false)),
+        };
+        self.b(md | (low(dst) << 3) | 4);
+        self.b((scale.trailing_zeros() as u8) << 6 | (low(index) << 3) | low(base));
+        match small {
+            Some(true) => self.b(disp as i8 as u8),
+            Some(false) => self.d(disp),
+            None => {}
+        }
+    }
+
     fn size_prefix(s: Size) -> (Option<u8>, bool) {
         match s {
             Size::W => (Some(0x66), false),
@@ -799,6 +930,16 @@ impl Asm {
         match inst {
             Inst::Mov { s, dst, src } => self.mov_rr(*s, *dst, *src),
             Inst::MovImm { dst, imm } => self.mov_imm(*dst, *imm),
+            Inst::MovImmKeepFlags { dst, imm } => {
+                if *imm == 0 {
+                    // mov r32, 0
+                    self.rex(false, Reg::phys(0), *dst, false);
+                    self.b(0xb8 + low(*dst));
+                    self.d(0);
+                } else {
+                    self.mov_imm(*dst, *imm)
+                }
+            }
             Inst::Alu { op, s, dst, src } => {
                 let (p, w) = Asm::size_prefix(*s);
                 let opc = (*op as u8) * 8 + if *s == Size::B { 0 } else { 1 };
@@ -820,6 +961,21 @@ impl Asm {
                 let (p, w) = Asm::size_prefix(*s);
                 self.rr(p, w, &[0x0f, 0xaf], *dst, *src, false)
             }
+            Inst::ImulImm { s, dst, src, imm } => {
+                let (p, w) = Asm::size_prefix(*s);
+                if (-128..128).contains(imm) {
+                    self.rr(p, w, &[0x6b], *dst, *src, false);
+                    self.b(*imm as i8 as u8);
+                } else {
+                    self.rr(p, w, &[0x69], *dst, *src, false);
+                    self.d(*imm);
+                }
+            }
+            Inst::MulWide { signed, s, src } => {
+                let (p, w) = Asm::size_prefix(*s);
+                self.rr(p, w, &[0xf7], Reg::phys(if *signed { 5 } else { 4 }), *src, false)
+            }
+            Inst::Lea { s, dst, base, index, disp } => self.lea(*s, *dst, *base, *index, *disp),
             Inst::Setcc { cc, dst } => {
                 self.rr(None, false, &[0x0f, 0x90 + *cc as u8], Reg::phys(0), *dst, true);
                 // movzx r32, r8
@@ -875,6 +1031,19 @@ impl Asm {
                 Size::D => self.rm(None, false, &[0x89], *src, *base, *off, false),
                 Size::Q => self.rm(None, true, &[0x89], *src, *base, *off, false),
             },
+            Inst::StoreImm { s, imm, base, off } => {
+                match s {
+                    Size::B => self.rm(None, false, &[0xc6], Reg::phys(0), *base, *off, false),
+                    Size::W => self.rm(Some(0x66), false, &[0xc7], Reg::phys(0), *base, *off, false),
+                    Size::D => self.rm(None, false, &[0xc7], Reg::phys(0), *base, *off, false),
+                    Size::Q => self.rm(None, true, &[0xc7], Reg::phys(0), *base, *off, false),
+                }
+                match s {
+                    Size::B => self.b(*imm as u8),
+                    Size::W => self.code.extend_from_slice(&(*imm as i16).to_le_bytes()),
+                    _ => self.d(*imm),
+                }
+            }
             Inst::LoadF { double, dst, base, off } => {
                 self.rm(Some(Asm::fp(*double)), false, &[0x0f, 0x10], xmm(*dst), *base, *off, false)
             }
@@ -1139,5 +1308,77 @@ impl Asm {
             let rel = self.block_at[b] as i64 - (at as i64 + 4);
             self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(inst: Inst) -> Vec<u8> {
+        let mut asm = Asm::new(0);
+        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0 };
+        asm.emit(&inst, &frame, None);
+        asm.code
+    }
+
+    /// The encodings llvm-mc gives (with a displacement of one byte where
+    /// it gives none: `[rax + 0]`).
+    #[test]
+    fn encodings_of_lea_multiplications_and_stores_of_constants() {
+        let r = Reg::phys;
+        let lea = |s, dst, base, index, disp| one(Inst::Lea { s, dst: r(dst), base: r(base), index, disp });
+        // lea rax, [r13 + r12 * 8]
+        assert_eq!(lea(Size::Q, RAX, R13, Some((r(R12), 8)), 0), [0x4b, 0x8d, 0x44, 0xe5, 0x00]);
+        // lea ecx, [rsp + rax]
+        assert_eq!(lea(Size::D, RCX, RSP, Some((r(RAX), 1)), 0), [0x8d, 0x0c, 0x04]);
+        // lea r10, [rbp - 300]
+        assert_eq!(lea(Size::Q, R10, RBP, None, -300), [0x4c, 0x8d, 0x95, 0xd4, 0xfe, 0xff, 0xff]);
+        // imul rax, rcx, 7 / imul r11d, r9d, -1000
+        assert_eq!(one(Inst::ImulImm { s: Size::Q, dst: r(RAX), src: r(RCX), imm: 7 }), [0x48, 0x6b, 0xc1, 0x07]);
+        assert_eq!(
+            one(Inst::ImulImm { s: Size::D, dst: r(R11), src: r(R9), imm: -1000 }),
+            [0x45, 0x69, 0xd9, 0x18, 0xfc, 0xff, 0xff]
+        );
+        // mul r10 / imul rbx
+        assert_eq!(one(Inst::MulWide { signed: false, s: Size::Q, src: r(R10) }), [0x49, 0xf7, 0xe2]);
+        assert_eq!(one(Inst::MulWide { signed: true, s: Size::Q, src: r(RBX) }), [0x48, 0xf7, 0xeb]);
+        // mov qword [r12 + 16], -5 / mov byte [rsi - 1], 200 / mov word [rbp + 8], 1000
+        // / mov dword [rax + 0], 300000
+        let store = |s, imm, base, off| one(Inst::StoreImm { s, imm, base: r(base), off });
+        assert_eq!(store(Size::Q, -5, R12, 16), [0x49, 0xc7, 0x44, 0x24, 0x10, 0xfb, 0xff, 0xff, 0xff]);
+        assert_eq!(store(Size::B, 200, RSI, -1), [0xc6, 0x46, 0xff, 0xc8]);
+        assert_eq!(store(Size::W, 1000, RBP, 8), [0x66, 0xc7, 0x45, 0x08, 0xe8, 0x03]);
+        assert_eq!(store(Size::D, 300_000, RAX, 0), [0xc7, 0x40, 0x00, 0xe0, 0x93, 0x04, 0x00]);
+        // mov r10d, 0, which keeps the flags (not `xor`)
+        assert_eq!(one(Inst::MovImmKeepFlags { dst: r(R10), imm: 0 }), [0x41, 0xba, 0, 0, 0, 0]);
+    }
+
+    /// `mov d, s` then `add d, x` is `lea d, [s + x]`, and the addition no
+    /// code; not when `d` is `s`.
+    #[test]
+    fn copies_and_additions_become_lea() {
+        use ryvex_codegen::regalloc::VBlock;
+        let r = Reg::phys;
+        let insts = vec![
+            Inst::Mov { s: Size::Q, dst: r(RAX), src: r(RCX) },
+            Inst::Alu { op: Alu::Add, s: Size::D, dst: r(RAX), src: r(RDX) },
+            Inst::Mov { s: Size::Q, dst: r(RBX), src: r(RSI) },
+            Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: r(RBX), imm: 8 },
+            Inst::Mov { s: Size::Q, dst: r(RDI), src: r(RDI) },
+            Inst::Alu { op: Alu::Add, s: Size::Q, dst: r(RDI), src: r(RDX) },
+        ];
+        let mut blocks = vec![VBlock { insts, succs: vec![], marks: vec![] }];
+        three_operand_adds(&mut blocks);
+        assert_eq!(
+            blocks[0].insts[..4],
+            [
+                Inst::Lea { s: Size::D, dst: r(RAX), base: r(RCX), index: Some((r(RDX), 1)), disp: 0 },
+                Inst::Mov { s: Size::Q, dst: r(RAX), src: r(RAX) },
+                Inst::Lea { s: Size::Q, dst: r(RBX), base: r(RSI), index: None, disp: -8 },
+                Inst::Mov { s: Size::Q, dst: r(RBX), src: r(RBX) },
+            ]
+        );
+        assert!(matches!(blocks[0].insts[5], Inst::Alu { op: Alu::Add, .. }));
     }
 }

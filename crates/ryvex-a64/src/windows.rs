@@ -260,9 +260,11 @@ impl Shape {
                 i += if two { 2 } else { 1 };
             }
         }
-        // x29 and x30 below the slots.
+        // x29 and x30 below the slots, with the move of sp when the `ldp`
+        // of the epilogue can give it back: its offset is 504 at most (the
+        // `stp` of the prologue would reach -512, the `ldp` not +512).
         let locals = self.locals;
-        if locals <= 512 {
+        if locals <= 504 {
             let (pro, epi) = pair(false, FP as u32, -(locals as i32), true);
             both(&mut prologue, &mut back, (pro, epi, vec![0x80 | (locals / 8 - 1) as u8]));
         } else {
@@ -285,11 +287,14 @@ impl Shape {
     /// The packed information of a function of `length` bytes with this
     /// frame, if the form can describe it: no pages read first, no
     /// arguments on the stack, 4080 bytes of locals at most, 8176 in all,
-    /// 8188 bytes of code.
+    /// 8188 bytes of code. Not 512 bytes of locals: the packed form saves
+    /// x29 and x30 with the move of sp up to 512 bytes, which no `ldp` gives
+    /// back (see [`Shape::steps`]).
     pub fn packed(&self, length: u32) -> Option<u32> {
         let fits = self.total() < PROBED_FRAME
             && self.outgoing == 0
             && self.locals <= 4080
+            && self.locals != 512
             && self.saved + self.locals <= 8176
             && self.floats != 1
             && self.ints <= 10
@@ -554,6 +559,27 @@ mod tests {
         let x = xdata(40, 24, &prologue, &epilogue).unwrap();
         assert_eq!(x[..8], [10, 0, 0x40, 0x10, 6, 0, 0, 0]);
         assert_eq!(x[8..], [SET_FP, 0x83, 0xcc, 0x01, END, END, END, END]);
+    }
+
+    /// 512 bytes of locals: the `stp` of x29 and x30 could move sp by -512,
+    /// but the `ldp` of the epilogue cannot move it back by 512 (its offset
+    /// would wrap to -512): sp moves apart, and the frame is not packed.
+    #[test]
+    fn locals_of_512_bytes_move_sp_apart() {
+        let shape = Shape { ints: 2, floats: 0, saved: 16, locals: 512, outgoing: 0 };
+        assert_eq!(shape.packed(40), None);
+        let (prologue, epilogue) = shape.steps().unwrap();
+        // stp x19, x20, [sp, #-16]!; sub sp, sp, #512; stp x29, x30, [sp];
+        // mov x29, sp
+        assert_eq!(words(&prologue), [0xa9bf_53f3, 0xd108_03ff, 0xa900_7bfd, 0x9100_03fd]);
+        assert_eq!(codes(&prologue), [0xcc, 0x01, 0xc0, 0x20, 0x40, SET_FP]);
+        // mov sp, x29; ldp x29, x30, [sp]; add sp, sp, #512;
+        // ldp x19, x20, [sp], #16; ret
+        assert_eq!(words(&epilogue), [0x9100_03bf, 0xa940_7bfd, 0x9108_03ff, 0xa8c1_53f3, RET]);
+        // 504 bytes still in one step.
+        let (prologue, epilogue) = Shape { locals: 496, ..shape }.steps().unwrap();
+        assert_eq!(words(&prologue)[1], 0xa9a1_7bfd); // stp x29, x30, [sp, #-496]!
+        assert_eq!(words(&epilogue)[1], 0xa8df_7bfd); // ldp x29, x30, [sp], #496
     }
 
     /// An odd number of registers, floats, and arguments on the stack: not

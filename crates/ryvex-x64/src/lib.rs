@@ -95,6 +95,7 @@ fn compile_function_unwind(
     let mut lowered = lower::lower(&prepared, defined);
     rewrite(&mut lowered);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    three_operand_adds(&mut lowered.code.blocks);
     // The frame, below rbp: saved registers, slots, spills; the outgoing
     // arguments at the bottom.
     // A function of the Swift convention gives its error back in r12.

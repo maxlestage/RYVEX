@@ -147,14 +147,19 @@ fn check(name: &str, t: &Target) {
         assert!((fl.line..=fl.end).contains(&r.1), "{name}: row {r:?} out of @{}", f.name);
     }
     // Each function starts on its `fn` line; its code after the prologue on
-    // its first instruction that is not an argument.
+    // its first instruction that is not an argument and has code (a
+    // constant only read as an immediate, or a comparison folded into its
+    // branch, has none).
     for f in &m.functions {
         let fl = map.function(&f.name).unwrap();
         let s = sym(&f.name);
         assert_eq!(line_at(s.value), Some(fl.line), "{name}: @{}", f.name);
         let after = rows.iter().find(|r| r.0 > s.value).unwrap();
-        let first = f.blocks[0].insts.iter().find(|&&v| !matches!(f.inst(v), I::Param(_)));
-        let first = first.map_or(fl.term_line(ryvex_ir::Block(0)), |&v| fl.value_line(v));
+        let has_code =
+            |line: u32| rows.iter().any(|r| !r.2 && (s.value + 1..s.value + s.size).contains(&r.0) && r.1 == line);
+        let entry = f.blocks[0].insts.iter().filter(|&&v| !matches!(f.inst(v), I::Param(_)));
+        let first = entry.filter_map(|&v| fl.value_line(v)).find(|&l| has_code(l));
+        let first = first.or(fl.term_line(ryvex_ir::Block(0)));
         assert_eq!(Some(after.1), first, "{name}: @{}", f.name);
     }
 

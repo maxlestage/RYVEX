@@ -560,6 +560,13 @@ impl MachInst for Inst {
         }
     }
 
+    /// A constant: emitted again where it is read rather than kept in a
+    /// register or spilled (its instructions write no other register and
+    /// leave the flags, where there are some).
+    fn remat(&self) -> Option<Inst> {
+        matches!(self, Inst::LoadImm { .. }).then(|| self.clone())
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,

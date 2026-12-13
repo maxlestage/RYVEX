@@ -7,6 +7,7 @@
 //! (add, sub, mul, shl, neg, not, signed division) clear them after.
 
 use crate::inst::*;
+use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
@@ -262,6 +263,15 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         {
             l.fused[c.index()] = true;
         }
+        // A shift that only an addition or a subtraction of the block reads
+        // is the shifted operand of that instruction.
+        for &v in &data.insts {
+            if let Some((_, shl)) = l.shifted_operand(v)
+                && data.insts.contains(&shl)
+            {
+                l.fused[shl.index()] = true;
+            }
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -308,6 +318,30 @@ impl Lower<'_> {
         match self.p.func.inst(v) {
             I::Iconst(x) => Some(*x),
             _ => None,
+        }
+    }
+
+    /// For `v = add a, (shl x, k)` (or of the other order) or `v = sub a,
+    /// (shl x, k)` of 32 or 64 bits, with a constant `k` below the width and
+    /// the shift read only there: the other operand and the shift.
+    fn shifted_operand(&self, v: Value) -> Option<(Value, Value)> {
+        let f = &self.p.func;
+        let I::Bin(op @ (BinOp::Add | BinOp::Sub), a, b) = *f.inst(v) else { return None };
+        let t = f.ty(v)?;
+        if !matches!(t, Type::I32 | Type::I64 | Type::Ptr) {
+            return None;
+        }
+        let is_shl = |x: Value| {
+            self.p.uses[x.index()] == 1
+                && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k)
+                    if matches!(f.inst(*k), I::Iconst(k) if (1..t.bits() as u64).contains(k)))
+        };
+        if is_shl(b) {
+            Some((a, b))
+        } else if op == BinOp::Add && is_shl(a) {
+            Some((b, a))
+        } else {
+            None
         }
     }
 
@@ -531,7 +565,24 @@ impl Lower<'_> {
             }
             I::Store(x, a, off) => {
                 let tx = self.ty(x);
-                let (src, base) = (self.reg(x), self.reg(a));
+                let base = self.reg(a);
+                // Zero, of an integer or a float, from the zero register.
+                let zero = match *f.inst(x) {
+                    I::Iconst(0) => true,
+                    I::Fconst(z) => z.to_bits() == 0,
+                    _ => false,
+                };
+                if zero {
+                    let m = match tx.bytes() {
+                        1 => Mem::B,
+                        2 => Mem::H,
+                        4 => Mem::W,
+                        _ => Mem::X,
+                    };
+                    self.e(Inst::Store { m, src: Reg::phys(ZR), base, off });
+                    return;
+                }
+                let src = self.reg(x);
                 self.e(Inst::Store { m: mem_kind(tx), src, base, off })
             }
             I::Slot { size, align } => {
@@ -636,6 +687,15 @@ impl Lower<'_> {
             return;
         }
         match op {
+            BinOp::Add | BinOp::Sub
+                if let Some((other, shl)) = self.shifted_operand(v)
+                    && self.fused[shl.index()] =>
+            {
+                let I::Bin(_, x, k) = *self.p.func.inst(shl) else { unreachable!() };
+                let Some(k) = self.constant(k) else { unreachable!() };
+                let (a, b) = (self.reg(other), self.reg(x));
+                self.e(Inst::AluShift { sub: op == BinOp::Sub, wide: w, dst: d, a, b, shift: k as u8 });
+            }
             BinOp::Add | BinOp::Sub => {
                 let sub = op == BinOp::Sub;
                 // A constant, or its negation, that fits 12 bits.
@@ -670,6 +730,11 @@ impl Lower<'_> {
             }
             BinOp::Shl | BinOp::LShr | BinOp::AShr => self.shift(op, t, d, ra, b),
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                if let Some(c) = self.constant(b)
+                    && self.div_const(op, t, d, ra, c)
+                {
+                    return;
+                }
                 let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
                 let rb = self.reg(b);
                 // A64 gives 0 for a division by zero; the IR stops the program.
@@ -697,6 +762,137 @@ impl Lower<'_> {
             }
             _ => unreachable!("float operations are handled above"),
         }
+    }
+
+    /// A division or a remainder of `ra` by the constant `c`, into `d`,
+    /// by a multiplication and shifts (see [`divconst`]): `i8`, `i16` and
+    /// `i32` as divisions of 32 bits. `false`: the divisor is 0, or -1 for a
+    /// signed division, which stay divisions.
+    fn div_const(&mut self, op: BinOp, t: Type, d: Reg, ra: Reg, c: u64) -> bool {
+        let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+        let rem = matches!(op, BinOp::SRem | BinOp::URem);
+        let w = wide(t);
+        let bits: u8 = if w { 64 } else { 32 };
+        let c = if signed { t.sext(c) as u64 } else { c };
+        let Some(plan) = divconst::plan(c, bits as u32, signed) else { return false };
+        let c = c & if w { u64::MAX } else { u32::MAX as u64 };
+        // Shifts by a constant, of the width of the operation.
+        let lsr = |dst, src, k: u8| Inst::Bfm { signed: false, wide: w, dst, src, immr: k, imms: bits - 1 };
+        let asr = |dst, src, k: u8| Inst::Bfm { signed: true, wide: w, dst, src, immr: k, imms: bits - 1 };
+        let x = if signed && t.bits() < 32 {
+            let x = self.tmp(Class::Int);
+            self.sext32(x, ra, t);
+            x
+        } else {
+            ra
+        };
+        let q = self.tmp(Class::Int);
+        match plan {
+            Plan::One => self.e(Inst::Mov { wide: true, dst: q, src: x }),
+            Plan::UPow2(k) => {
+                if rem {
+                    let m = self.tmp(Class::Int);
+                    self.e(Inst::MovImm { dst: m, imm: (1u64 << k) - 1 });
+                    self.e(Inst::Alu { op: AluOp::And, wide: w, dst: d, a: x, b: m });
+                    return true;
+                }
+                self.e(lsr(q, x, k as u8));
+            }
+            Plan::SPow2 { k, neg } => {
+                // q = x + (2^k - 1 if x is negative)
+                if k == 1 {
+                    self.e(lsr(q, x, bits - 1));
+                } else {
+                    self.e(asr(q, x, bits - 1));
+                    self.e(lsr(q, q, bits - k as u8));
+                }
+                self.e(Inst::Alu { op: AluOp::Add, wide: w, dst: q, a: q, b: x });
+                if rem {
+                    // x - (q with its low k bits cleared)
+                    let k = k as u8;
+                    self.e(lsr(q, q, k));
+                    self.e(Inst::Bfm { signed: false, wide: w, dst: q, src: q, immr: bits - k, imms: bits - 1 - k });
+                    self.e(Inst::Alu { op: AluOp::Sub, wide: w, dst: d, a: x, b: q });
+                    self.narrow(d, t);
+                    return true;
+                }
+                self.e(asr(q, q, k as u8));
+                if neg {
+                    self.e(Inst::Neg { wide: w, dst: q, src: q });
+                }
+            }
+            Plan::Unsigned(u) => {
+                let m = self.tmp(Class::Int);
+                self.e(Inst::MovImm { dst: m, imm: u.magic });
+                let shift = u.shift as u8;
+                if !w {
+                    // The whole product of 64 bits, its high half shifted.
+                    self.e(Inst::Alu { op: AluOp::UMull, wide: true, dst: q, a: x, b: m });
+                    let all = |dst, src, k: u8| Inst::Bfm { signed: false, wide: true, dst, src, immr: k, imms: 63 };
+                    if u.add {
+                        self.e(all(q, q, 32));
+                        self.e(Inst::Alu { op: AluOp::Add, wide: true, dst: q, a: q, b: x });
+                        self.e(all(q, q, shift + 1));
+                    } else {
+                        self.e(all(q, q, 32 + shift));
+                    }
+                } else {
+                    let h = self.tmp(Class::Int);
+                    self.e(Inst::Alu { op: AluOp::UMulH, wide: true, dst: h, a: x, b: m });
+                    if u.add {
+                        // ((x - h) >> 1) + h
+                        self.e(Inst::Alu { op: AluOp::Sub, wide: true, dst: q, a: x, b: h });
+                        self.e(lsr(q, q, 1));
+                        self.e(Inst::Alu { op: AluOp::Add, wide: true, dst: q, a: q, b: h });
+                        self.e(lsr(q, q, shift));
+                    } else {
+                        self.e(lsr(q, h, shift));
+                    }
+                }
+            }
+            Plan::Signed(s) => {
+                let m = self.tmp(Class::Int);
+                let shift = s.shift as u8;
+                let mul = if w { AluOp::SMulH } else { AluOp::SMull };
+                self.e(Inst::MovImm { dst: m, imm: s.magic as u64 & if w { u64::MAX } else { u32::MAX as u64 } });
+                self.e(Inst::Alu { op: mul, wide: true, dst: q, a: x, b: m });
+                let shifted = if w {
+                    false
+                } else if s.add || s.sub {
+                    self.e(Inst::Bfm { signed: true, wide: true, dst: q, src: q, immr: 32, imms: 63 });
+                    false
+                } else {
+                    self.e(Inst::Bfm { signed: true, wide: true, dst: q, src: q, immr: 32 + shift, imms: 63 });
+                    true
+                };
+                if s.add || s.sub {
+                    let op = if s.add { AluOp::Add } else { AluOp::Sub };
+                    self.e(Inst::Alu { op, wide: w, dst: q, a: q, b: x });
+                }
+                if !shifted {
+                    self.e(asr(q, q, shift));
+                }
+                // One more for a negative quotient.
+                let sign = self.tmp(Class::Int);
+                self.e(lsr(sign, q, bits - 1));
+                self.e(Inst::Alu { op: AluOp::Add, wide: w, dst: q, a: q, b: sign });
+            }
+        }
+        if rem {
+            // x - q * c
+            // (not `msub`: an instruction reads two values at most, which
+            // may be in memory)
+            let k = self.tmp(Class::Int);
+            self.e(Inst::MovImm { dst: k, imm: c });
+            self.e(Inst::Alu { op: AluOp::Mul, wide: w, dst: q, a: q, b: k });
+            self.e(Inst::Alu { op: AluOp::Sub, wide: w, dst: d, a: x, b: q });
+        } else {
+            self.e(Inst::Mov { wide: true, dst: d, src: q });
+        }
+        if signed {
+            self.narrow(d, t);
+        }
+        true
     }
 
     /// Shifts, the count taken modulo the width of `t`.
