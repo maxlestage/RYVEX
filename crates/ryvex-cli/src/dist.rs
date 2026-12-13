@@ -4,8 +4,9 @@
 //!
 //! The build reads and optimizes the whole module here: the optimizer works
 //! on the module (inlining decides on all of it at -O2), so it stays in one
-//! place. What is spread is what comes next, the machine code of each
-//! function. The backends already look up the code of each function in
+//! place, where its passes on each function run in threads of the build
+//! ([`ryvex_opt::parallel`], `--jobs N`). What is spread is what comes
+//! next, the machine code of each function. The backends already look up the code of each function in
 //! the cache of an incremental build ([`ryvex_codegen::reuse`]), under a key
 //! that is everything its compilation reads; before they compile, they now
 //! say which keys they will look up ([`ryvex_ir::reuse::Cache::prefetch`]).
@@ -44,6 +45,7 @@
 //! another version, a length over the limit, a payload cut short or
 //! damaged) is an error, never a panic, on both sides.
 
+use crate::worker_cache::{self, WorkerCache};
 use ryvex_codegen::Target;
 use ryvex_ir::binary::{self, Reader, Writer};
 use ryvex_ir::reuse::{self, Cache, Stage};
@@ -64,18 +66,37 @@ ryvex worker: compile functions for the distributed builds of other machines
   ryvex worker --listen ADDR      wait for builds on ADDR (such as 0.0.0.0:7070, or
                                   127.0.0.1:0 for a free port, which it prints)
                [--threads N]      compile N batches at once (default: the cores)
+               [--cache DIR]      keep what it compiled in DIR too (below)
 
 A build sends the functions of a module to workers:
 
   ryvex ir build FILE --workers HOST:PORT,HOST:PORT [--jobs N] [--worker-timeout S]
 
---jobs N adds N workers in threads of the build itself. The module is
+--jobs N adds N workers in threads of the build itself (and reads, verifies
+and optimizes the module in N threads). The module is
 optimized where the build runs; the workers compile the machine code of its
 functions (for wasm32, their bodies), in batches balanced by size, and the
 build gathers it: the executable is the same, byte for byte, as a build
 without workers. What no worker returns (refused, failed, too slow: 120 s by
 default) is compiled where the build runs. Functions an earlier build kept in
 the cache (RYVEX_CACHE) are not sent.
+
+A worker keeps the code it compiled, under the key the build computes for
+each function: a build that sends the same functions again is answered
+without compiling them again.
+
+  --cache-memory SIZE             what it keeps in memory (256M by default; 0: nothing)
+  --cache DIR                     keep it in DIR too: an empty or new directory, or
+                                  one a worker kept before; swept when the worker
+                                  starts, once a minute and when it stops
+  --cache-life POLICY             how long DIR keeps it, as RYVEX_CACHE: ephemeral
+                                  (default: DIR is destroyed when the worker stops),
+                                  a lifetime of 7d at most after the last use (ttl=2h),
+                                  session, or off (nothing kept, in memory neither)
+  --cache-max SIZE                the budget of DIR (RYVEX_CACHE_MAX, 2G by default)
+
+What DIR gives is checked (a SHA-256 of each entry, and the code must be that
+of the function asked for): a damaged entry is compiled again.
 
 A worker compiles only for its own build of RYVEX: same version, same
 executable, and the target and the level of the request. It trusts the
@@ -95,6 +116,8 @@ const HEADER: usize = 16;
 const WORKER_TIMEOUT: Duration = Duration::from_secs(120);
 /// How many connections a worker serves at once; more are refused.
 const MAX_CONNECTIONS: usize = 64;
+/// How long a worker that is stopped waits for the requests under way.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 /// The stack of a thread that compiles (deep functions recurse).
 const STACK: usize = 256 << 20;
 
@@ -338,22 +361,48 @@ pub fn prune(module: &Module, chosen: &[usize]) -> Module {
     out
 }
 
-/// The cache of a worker: nothing is found, and what the backend compiles
-/// for the functions of the request is kept.
+/// The code of a function of a request: its key, its bytes, and whether
+/// the worker had kept it.
+type Gathered = (String, Vec<u8>, bool);
+
+/// The cache of a worker for one request: the code of the functions of the
+/// request is looked up in what the worker keeps ([`WorkerCache`]), and what
+/// the backend finds there or compiles for them is gathered for the answer.
 struct Recording {
     names: HashSet<String>,
     backend: RefCell<Option<String>>,
-    code: RefCell<HashMap<String, (String, Vec<u8>)>>,
+    /// The code of each function of the request, by name.
+    code: RefCell<HashMap<String, Gathered>>,
+    kept: Arc<WorkerCache>,
+    fingerprint: String,
 }
 
 impl Cache for Recording {
-    fn get(&self, _: Stage, _: &str, _: &str) -> Option<Vec<u8>> {
-        None
+    fn get(&self, stage: Stage, name: &str, key: &str) -> Option<Vec<u8>> {
+        if stage != Stage::Code || !self.names.contains(name) {
+            return None;
+        }
+        let bytes = self.kept.get(&worker_cache::entry_key(&self.fingerprint, key))?;
+        // Only code, and the code of that function: anything else is
+        // compiled again.
+        if !ryvex_codegen::reuse::decode(&bytes).is_ok_and(|(f, _)| f.name == name) {
+            return None;
+        }
+        self.code.borrow_mut().entry(name.to_string()).or_insert_with(|| (key.to_string(), bytes.clone(), true));
+        Some(bytes)
     }
 
     fn put(&self, stage: Stage, name: &str, key: &str, value: &[u8]) {
         if stage == Stage::Code && self.names.contains(name) {
-            self.code.borrow_mut().entry(name.to_string()).or_insert_with(|| (key.to_string(), value.to_vec()));
+            let mut code = self.code.borrow_mut();
+            // What the backend compiles wins over what it was given and
+            // did not take.
+            match code.get(name) {
+                Some((_, _, false)) => {}
+                _ => {
+                    code.insert(name.to_string(), (key.to_string(), value.to_vec(), false));
+                }
+            }
         }
     }
 
@@ -375,8 +424,17 @@ fn level_of(b: u8) -> Option<ryvex_opt::Level> {
     }
 }
 
-/// What a worker does with a request.
+/// What a worker that keeps nothing does with a request.
+#[cfg(test)]
 pub fn compile_request(req: &Request) -> Result<Vec<Compiled>, String> {
+    compile_request_with(req, &Arc::new(WorkerCache::none())).map(|(all, _)| all)
+}
+
+/// What a worker does with a request, with what it keeps: the code of the
+/// functions, and for each, whether the worker had kept it (what it
+/// compiled is kept in memory now; [`answer_with`] says what to write to
+/// its directory).
+pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(Vec<Compiled>, Vec<bool>), String> {
     let target = Target::parse(&req.target).ok_or(format!("unknown target {}", req.target))?;
     if !crate::incremental::per_function(target) {
         return Err(format!("{}: its backend does not compile function by function", target.name()));
@@ -402,7 +460,13 @@ pub fn compile_request(req: &Request) -> Result<Vec<Compiled>, String> {
             _ => return Err(format!("the request asks for @{name}, which its module does not define")),
         }
     }
-    let recording = Rc::new(Recording { names, backend: RefCell::new(None), code: RefCell::new(HashMap::new()) });
+    let recording = Rc::new(Recording {
+        names,
+        backend: RefCell::new(None),
+        code: RefCell::new(HashMap::new()),
+        kept: kept.clone(),
+        fingerprint: req.fingerprint.clone(),
+    });
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         reuse::with(recording.clone(), || crate::targets::compile_functions(&m, target))
     }));
@@ -416,25 +480,45 @@ pub fn compile_request(req: &Request) -> Result<Vec<Compiled>, String> {
         return Err(format!("the backend of {} here is {backend}, not {}", req.target, req.backend));
     }
     let mut code = recording.code.borrow_mut();
-    let mut out = vec![];
+    let (mut out, mut from_cache) = (vec![], vec![]);
     for name in &req.names {
-        if let Some((key, bytes)) = code.remove(name) {
+        if let Some((key, bytes, was_kept)) = code.remove(name) {
+            if !was_kept {
+                kept.put(&worker_cache::entry_key(&req.fingerprint, &key), &bytes);
+            }
             out.push(Compiled { name: name.clone(), key, code: bytes });
+            from_cache.push(was_kept);
         }
     }
-    Ok(out)
+    Ok((out, from_cache))
 }
 
 fn short(s: &str) -> &str {
     &s[..s.len().min(12)]
 }
 
-/// The answer of a worker to a frame: never a panic.
+/// The answer of a worker that keeps nothing to a frame: never a panic.
+#[cfg(test)]
 pub fn answer(kind: Kind, payload: &[u8]) -> (Kind, Vec<u8>) {
+    let (kind, payload, _) = answer_with(kind, payload, &Arc::new(WorkerCache::none()));
+    (kind, payload)
+}
+
+/// What a worker compiled for a request, to write to the directory of its
+/// cache once it has answered, and how many functions it had kept.
+#[derive(Default)]
+pub struct ToKeep {
+    /// The key of the entry, the name of the function, its code.
+    pub entries: Vec<(String, String, Vec<u8>)>,
+    pub from_cache: usize,
+}
+
+/// The answer of a worker to a frame, with what it keeps: never a panic.
+pub fn answer_with(kind: Kind, payload: &[u8], kept: &Arc<WorkerCache>) -> (Kind, Vec<u8>, ToKeep) {
     let refuse = |message: String| {
         let mut w = Writer::new();
         w.str(&message);
-        (Kind::Refused, w.bytes)
+        (Kind::Refused, w.bytes, ToKeep::default())
     };
     if kind != Kind::Request {
         return refuse(format!("a worker answers requests, not frames of kind {kind:?}"));
@@ -443,8 +527,20 @@ pub fn answer(kind: Kind, payload: &[u8]) -> (Kind, Vec<u8>) {
         Ok(req) => req,
         Err(e) => return refuse(e),
     };
-    match compile_request(&req) {
-        Ok(all) => (Kind::Compiled, compiled_to_bytes(&all)),
+    match compile_request_with(&req, kept) {
+        Ok((all, from_cache)) => {
+            let mut keep = ToKeep { from_cache: from_cache.iter().filter(|&&k| k).count(), ..ToKeep::default() };
+            for (c, &was_kept) in all.iter().zip(&from_cache) {
+                if !was_kept && kept.keeps() {
+                    keep.entries.push((
+                        worker_cache::entry_key(&req.fingerprint, &c.key),
+                        c.name.clone(),
+                        c.code.clone(),
+                    ));
+                }
+            }
+            (Kind::Compiled, compiled_to_bytes(&all), keep)
+        }
         Err(e) => refuse(e),
     }
 }
@@ -471,7 +567,7 @@ impl Slots {
 }
 
 /// Serves one connection: one request, one answer.
-fn serve_connection(mut stream: TcpStream, slots: &Slots, quiet: bool) {
+fn serve_connection(mut stream: TcpStream, slots: &Slots, kept: &Arc<WorkerCache>, quiet: bool) {
     let _ = stream.set_write_timeout(Some(WORKER_TIMEOUT));
     let _ = stream.set_nodelay(true);
     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "?".into());
@@ -479,17 +575,17 @@ fn serve_connection(mut stream: TcpStream, slots: &Slots, quiet: bool) {
     // A deadline for the whole request: a client that sends a byte now and
     // then does not hold a connection for long.
     let deadline = Instant::now() + WORKER_TIMEOUT;
-    let (kind, payload) = match read_frame(&mut Deadlined { stream: &stream, deadline }, MAX_FRAME) {
+    let (kind, payload, keep) = match read_frame(&mut Deadlined { stream: &stream, deadline }, MAX_FRAME) {
         Ok((kind, payload)) => {
             slots.take();
-            let answer = answer(kind, &payload);
+            let answer = answer_with(kind, &payload, kept);
             slots.give();
             answer
         }
         Err(e) => {
             let mut w = Writer::new();
             w.str(&e);
-            (Kind::Refused, w.bytes)
+            (Kind::Refused, w.bytes, ToKeep::default())
         }
     };
     if !quiet {
@@ -498,14 +594,21 @@ fn serve_connection(mut stream: TcpStream, slots: &Slots, quiet: bool) {
             eprintln!("     ryvex worker: refused {peer}: {why}");
         } else {
             let n = compiled_from_bytes(&payload).map(|c| c.len()).unwrap_or(0);
-            eprintln!("     ryvex worker: {n} functions for {peer} in {:.2}s", started.elapsed().as_secs_f64());
+            let seconds = started.elapsed().as_secs_f64();
+            eprintln!(
+                "     ryvex worker: {n} functions for {peer} in {seconds:.2}s, {} from its cache",
+                keep.from_cache
+            );
         }
     }
     let _ = write_frame(&mut stream, kind, &payload);
+    // Written once the build has its answer.
+    kept.write(&keep.entries);
 }
 
-/// Serves the connections of `listener`, `threads` compiling at once.
-pub fn serve(listener: TcpListener, threads: usize, quiet: bool) {
+/// Serves the connections of `listener`, `threads` compiling at once, with
+/// what the worker keeps.
+pub fn serve(listener: TcpListener, threads: usize, kept: Arc<WorkerCache>, quiet: bool) {
     let slots = Arc::new(Slots { free: Mutex::new(threads.max(1)), freed: Condvar::new() });
     let open = Arc::new(AtomicUsize::new(0));
     // The listener is polled, so that a stop signal (Ctrl-C, SIGTERM) ends
@@ -513,8 +616,15 @@ pub fn serve(listener: TcpListener, threads: usize, quiet: bool) {
     let _ = listener.set_nonblocking(true);
     loop {
         if ryvex_cache::interrupt::interrupted() {
+            // The requests under way are answered (and what they compiled
+            // kept), for a while.
+            let started = Instant::now();
+            while open.load(Ordering::SeqCst) > 0 && started.elapsed() < STOP_GRACE {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             return;
         }
+        kept.sweep_if_due();
         let Ok((mut stream, _)) = listener.accept() else {
             // Nothing yet (or a connection that failed before it was
             // accepted).
@@ -532,9 +642,9 @@ pub fn serve(listener: TcpListener, threads: usize, quiet: bool) {
             let _ = write_frame(&mut stream, Kind::Refused, &w.bytes);
             continue;
         }
-        let (slots, still_open) = (slots.clone(), open.clone());
+        let (slots, still_open, kept) = (slots.clone(), open.clone(), kept.clone());
         let spawned = std::thread::Builder::new().name("ryvex-worker".into()).stack_size(STACK).spawn(move || {
-            serve_connection(stream, &slots, quiet);
+            serve_connection(stream, &slots, &kept, quiet);
             still_open.fetch_sub(1, Ordering::SeqCst);
         });
         if spawned.is_err() {
@@ -553,13 +663,14 @@ pub fn spawn_local(n: usize) -> Result<Vec<String>, String> {
         addresses.push(listener.local_addr().map_err(|e| e.to_string())?.to_string());
         std::thread::Builder::new()
             .name("ryvex-local-worker".into())
-            .spawn(move || serve(listener, 1, true))
+            .spawn(move || serve(listener, 1, Arc::new(WorkerCache::none()), true))
             .map_err(|e| format!("a local worker: {e}"))?;
     }
     Ok(addresses)
 }
 
-/// `ryvex worker --listen ADDR [--threads N]`.
+/// `ryvex worker --listen ADDR [--threads N] [--cache DIR] [--cache-life POLICY]
+/// [--cache-max SIZE] [--cache-memory SIZE]`.
 pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     if args.is_empty() || matches!(args[0].as_str(), "help" | "-h" | "--help") {
         print!("{HELP}");
@@ -567,6 +678,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let mut listen = None;
     let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let mut cache = worker_cache::Options::default();
     while !args.is_empty() {
         let a = args.remove(0);
         match a.as_str() {
@@ -575,16 +687,25 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
                 let t = args.remove(0);
                 threads = t.parse().ok().filter(|&n| n > 0).ok_or(format!("--threads: {t} is not a count"))?;
             }
+            "--cache" if !args.is_empty() => cache.dir = Some(args.remove(0).into()),
+            "--cache-life" if !args.is_empty() => {
+                cache.retention = Some(ryvex_cache::parse_retention(&args.remove(0))?);
+            }
+            "--cache-max" if !args.is_empty() => cache.max_bytes = Some(ryvex_cache::parse_size(&args.remove(0))?),
+            "--cache-memory" if !args.is_empty() => cache.memory = Some(ryvex_cache::parse_size(&args.remove(0))?),
             _ => return Err(format!("unknown option {a} (ryvex worker --help)")),
         }
     }
     let listen = listen.ok_or("ryvex worker: --listen ADDR, such as 127.0.0.1:7070")?;
     let listener = TcpListener::bind(&listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let kept = Arc::new(WorkerCache::open(&cache, ryvex_cache::Policy::from_env()?)?);
     // Computed now, so that the first request does not wait for it.
     let _ = executable_digest();
     eprintln!("     ryvex worker listening on {addr} ({threads} at once, ryvex {})", reuse::VERSION);
-    serve(listener, threads, false);
+    eprintln!("     ryvex worker: {}", kept.describe());
+    serve(listener, threads, kept.clone(), false);
+    kept.close();
     eprintln!("     ryvex worker stopped");
     Ok(ExitCode::from(130))
 }

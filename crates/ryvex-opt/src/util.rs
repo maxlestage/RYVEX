@@ -20,13 +20,23 @@ pub(crate) fn mask(ty: Type) -> u64 {
 
 /// Runs `f` for a target whose pointers have `bits` bits.
 pub(crate) fn with_pointer_bits<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+    with_pointer_mask(if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }, f)
+}
+
+/// The bits of a `ptr` this thread optimizes for: what a thread that works
+/// for it is given ([`with_pointer_mask`]).
+pub(crate) fn pointer_mask() -> u64 {
+    POINTER_MASK.get()
+}
+
+/// Runs `f` for a target whose pointers hold the bits of `mask`.
+pub(crate) fn with_pointer_mask<R>(mask: u64, f: impl FnOnce() -> R) -> R {
     struct Restore(u64);
     impl Drop for Restore {
         fn drop(&mut self) {
             POINTER_MASK.set(self.0);
         }
     }
-    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
     let _restore = Restore(POINTER_MASK.replace(mask));
     f()
 }

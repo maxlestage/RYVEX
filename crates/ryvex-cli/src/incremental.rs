@@ -209,6 +209,10 @@ impl Cache for DistCache {
         }
     }
 
+    fn keeps(&self, stage: Stage) -> bool {
+        stage == Stage::Code || self.store.is_some()
+    }
+
     fn wants_prefetch(&self) -> bool {
         true
     }

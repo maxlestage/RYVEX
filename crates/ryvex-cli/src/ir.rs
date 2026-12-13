@@ -147,7 +147,9 @@ Options of build:
                    compile the machine code of the functions on workers (ryvex worker
                    --listen ADDR), the module optimized here; the output is the same,
                    byte for byte; what a worker does not return is compiled here
-  --jobs N         and on N workers in threads of this build
+  --jobs N         N threads read, verify and optimize the functions here (default:
+                   RYVEX_JOBS, or the cores; the output is the same whatever N is);
+                   and N workers in threads of this build compile them
   --worker-timeout S
                    how long a worker may take (120 s by default)
   --link-opt, --gc-sections, --icf, --order ORDER, --order-file FILE, -Wl,...
@@ -301,7 +303,7 @@ fn read_java(path: &str, byte_order: ryvex_ir::ByteOrder) -> Result<ryvex_ir::Mo
              no javac is in the PATH, JAVA_HOME names none and there is no --jdk DIR"
         ),
     })?;
-    ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
+    ryvex_ir::verify::module_jobs(&m, ryvex_opt::jobs()).map_err(|e| format!("{path}: {e}"))?;
     Ok(m)
 }
 
@@ -340,7 +342,7 @@ fn read(path: &str) -> Result<ryvex_ir::Module, String> {
 fn read_llvm(path: &str, target: Target) -> Result<ryvex_llvm::Imported, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let imported = ryvex_llvm::import_for(&text, target).map_err(|e| format!("{path}: {e}"))?;
-    ryvex_ir::verify::module(&imported.module).map_err(|e| format!("{path}: {e}"))?;
+    ryvex_ir::verify::module_jobs(&imported.module, ryvex_opt::jobs()).map_err(|e| format!("{path}: {e}"))?;
     Ok(imported)
 }
 
@@ -362,8 +364,8 @@ pub(crate) fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, S
         return Ok(read_llvm(path, target)?.module);
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    let m = ryvex_ir::parse::module(&text).map_err(|e| format!("{path}: {e}"))?;
-    ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
+    let m = ryvex_ir::parse::module_jobs(&text, ryvex_opt::jobs()).map_err(|e| format!("{path}: {e}"))?;
+    ryvex_ir::verify::module_jobs(&m, ryvex_opt::jobs()).map_err(|e| format!("{path}: {e}"))?;
     Ok(m)
 }
 
@@ -391,7 +393,7 @@ fn refuse_import(path: &str, arch: ryvex_codegen::Arch) -> Result<(), String> {
 fn read_wasm(path: &str, options: &ryvex_wasm_import::Options) -> Result<ryvex_ir::Module, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let m = ryvex_wasm_import::import(&bytes, options).map_err(|e| format!("{path}: {e}"))?;
-    ryvex_ir::verify::module(&m).map_err(|e| format!("{path}: {e}"))?;
+    ryvex_ir::verify::module_jobs(&m, ryvex_opt::jobs()).map_err(|e| format!("{path}: {e}"))?;
     Ok(m)
 }
 
@@ -528,7 +530,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
                 passes = registry.plugins().iter().flat_map(|p| p.passes.clone()).collect();
             }
             registry.run_pipeline(&passes, &mut m).map_err(|e| e.to_string())?;
-            ryvex_ir::verify::module(&m).map_err(|e| format!("after the optimizer: {e}"))?;
+            ryvex_ir::verify::module_jobs(&m, ryvex_opt::jobs()).map_err(|e| format!("after the optimizer: {e}"))?;
             print!("{m}");
             Ok(ExitCode::SUCCESS)
         }
@@ -636,6 +638,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let link = crate::linkopt::take(&mut args)?;
     let distributed = crate::dist::take_options(&mut args)?;
+    if let Some(jobs) = distributed.as_ref().map(|o| o.jobs).filter(|&n| n > 0) {
+        ryvex_opt::set_jobs(jobs);
+    }
     let mut target = default_target(file);
     let mut out: Option<PathBuf> = None;
     let mut object = false;

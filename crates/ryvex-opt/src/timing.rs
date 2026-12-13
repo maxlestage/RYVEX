@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 /// The time of a pass: its name, the time it took, the times it ran.
-type Entry = (&'static str, Duration, usize);
+pub(crate) type Entry = (&'static str, Duration, usize);
 
 thread_local! {
     /// The passes timed in this thread, in the order of their first run.
@@ -40,6 +40,41 @@ pub(crate) fn time<T>(name: &'static str, pass: impl FnOnce() -> T) -> T {
         }
     });
     out
+}
+
+/// Whether this thread keeps the times of the passes: a thread that works
+/// for it keeps them too ([`in_thread`]), and gives them back ([`add`]).
+pub(crate) fn active() -> bool {
+    TIMES.with(|t| t.borrow().is_some())
+}
+
+/// The times of what `work` runs on this thread, when `keep` asks for
+/// them: for a thread that works for one that keeps them.
+pub(crate) fn in_thread<T>(keep: bool, work: impl FnOnce() -> T) -> (T, Vec<Entry>) {
+    if !keep {
+        return (work(), vec![]);
+    }
+    let outer = TIMES.with(|t| t.borrow_mut().replace(vec![]));
+    let out = work();
+    let times = TIMES.with(|t| std::mem::replace(&mut *t.borrow_mut(), outer)).unwrap_or_default();
+    (out, times)
+}
+
+/// Adds the times another thread kept ([`in_thread`]) to those of this one.
+pub(crate) fn add(entries: Vec<Entry>) {
+    TIMES.with(|t| {
+        if let Some(times) = t.borrow_mut().as_mut() {
+            for (name, spent, runs) in entries {
+                match times.iter_mut().find(|e| e.0 == name) {
+                    Some(e) => {
+                        e.1 += spent;
+                        e.2 += runs;
+                    }
+                    None => times.push((name, spent, runs)),
+                }
+            }
+        }
+    });
 }
 
 /// The times of one run of the optimizer: started when it starts, written

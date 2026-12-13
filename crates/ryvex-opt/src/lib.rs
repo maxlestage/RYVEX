@@ -52,9 +52,19 @@
 //! optimized from the same state is not optimized again, and comes out the
 //! same. The module passes always run.
 //!
+//! The function passes run on the functions of a module in threads
+//! ([`parallel`]), between the module passes, which see the whole module:
+//! [`set_jobs`] says how many (the cores of the machine by default), and
+//! the module that comes out is the same, byte for byte, whatever the
+//! number. Each function is changed in its place by the same passes as
+//! with one thread, and what concerns the whole module (the functions that
+//! settled, what the cache keeps, the module passes) is decided on the
+//! thread of the optimizer, in the order of the functions.
+//!
 //! With `RYVEX_TIME_PASSES` set in the environment (to anything but `0`),
 //! [`optimize_for`] writes on the standard error the time each pass took,
-//! summed over the functions, and how many times it ran.
+//! summed over the functions (and over the threads), and how many times it
+//! ran.
 
 pub mod compact;
 pub mod constload;
@@ -66,6 +76,7 @@ pub mod inline;
 pub mod licm;
 pub mod mem2reg;
 pub mod memops;
+pub mod parallel;
 pub mod pipeline;
 pub mod sccp;
 pub mod simplify_cfg;
@@ -74,8 +85,9 @@ mod timing;
 pub mod unroll;
 mod util;
 
+pub use parallel::{jobs, set_jobs};
 pub use pipeline::Pipeline;
-use ryvex_ir::{ByteOrder, DataLayout, Function, Module, verify};
+use ryvex_ir::{ByteOrder, DataLayout, Function, Module, binary, reuse, verify};
 use std::collections::HashMap;
 
 /// How hard to optimize.
@@ -261,14 +273,18 @@ pub fn optimize_function_for(f: &mut Function, level: Level, layout: impl Into<D
         return;
     }
     let what = if level == Level::O1 { "function O1" } else { "function O2" };
-    kept(f, what, layout, |f| {
-        let check = checking(f);
-        util::with_pointer_bits(layout.pointer_bits(), || {
-            run_passes(f, passes, FUNCTION_ROUNDS, layout);
-            run_pass(f, ("compact", compact::run), check);
-        });
-        (true, true)
+    kept(f, what, layout, |f| function_work(f, passes, layout));
+}
+
+/// The work of [`optimize_function_for`] on a function, once it is known to
+/// be done: the passes to a fixed point, then [`compact`].
+fn function_work(f: &mut Function, passes: &[Pass], layout: DataLayout) -> (bool, bool) {
+    let check = checking(f);
+    util::with_pointer_bits(layout.pointer_bits(), || {
+        run_passes(f, passes, FUNCTION_ROUNDS, layout);
+        run_pass(f, ("compact", compact::run), check);
     });
+    (true, true)
 }
 
 /// Does `work` on a function, or takes what an earlier build kept of the
@@ -281,34 +297,176 @@ fn kept(
     layout: DataLayout,
     work: impl FnOnce(&mut Function) -> (bool, bool),
 ) -> (bool, bool) {
-    use ryvex_ir::{binary, reuse};
-    let Some(cache) = reuse::active() else { return work(f) };
+    let Some(cache) = optimize_cache() else { return work(f) };
+    let key = kept_key(f, what, layout);
+    if let Some((g, changed, done)) = cache.get(reuse::Stage::Optimize, &f.name, &key).and_then(|b| kept_value(&b)) {
+        *f = g;
+        return (changed, done);
+    }
+    let (changed, done) = work(f);
+    cache.put(reuse::Stage::Optimize, &f.name, &key, &keep_value(f, changed, done));
+    (changed, done)
+}
+
+/// The cache installed, if it keeps the work of the optimizer.
+fn optimize_cache() -> Option<std::rc::Rc<dyn reuse::Cache>> {
+    reuse::active().filter(|c| c.keeps(reuse::Stage::Optimize))
+}
+
+/// The key under which [`kept`] keeps the work `what` on `f`.
+fn kept_key(f: &Function, what: &str, layout: DataLayout) -> String {
     let order_name: &[u8] = match layout.order {
         ByteOrder::Little => b"little",
         ByteOrder::Big => b"big",
     };
     let pointer_bits = layout.pointer_bits().to_string();
     let rounds = FUNCTION_ROUNDS.to_string();
-    let key = reuse::key(&[
+    reuse::key(&[
         b"ryvex-opt",
         what.as_bytes(),
         rounds.as_bytes(),
         order_name,
         pointer_bits.as_bytes(),
         &binary::function(f),
-    ]);
-    if let Some(bytes) = cache.get(reuse::Stage::Optimize, &f.name, &key)
-        && let [changed @ 0..=1, done @ 0..=1, rest @ ..] = bytes.as_slice()
-        && let Ok(g) = binary::read(rest)
-    {
-        *f = g;
-        return (*changed == 1, *done == 1);
-    }
-    let (changed, done) = work(f);
+    ])
+}
+
+/// What [`kept`] keeps: the two flags, then the function.
+fn keep_value(f: &Function, changed: bool, done: bool) -> Vec<u8> {
     let mut value = vec![changed as u8, done as u8];
     value.extend(binary::function(f));
-    cache.put(reuse::Stage::Optimize, &f.name, &key, &value);
-    (changed, done)
+    value
+}
+
+/// The function and the flags of what [`keep_value`] made; `None` for
+/// anything else.
+fn kept_value(bytes: &[u8]) -> Option<(Function, bool, bool)> {
+    match bytes {
+        [changed @ 0..=1, done @ 0..=1, rest @ ..] => Some((binary::read(rest).ok()?, *changed == 1, *done == 1)),
+        _ => None,
+    }
+}
+
+/// [`kept`] on each function at `chosen` (in increasing order), in `jobs`
+/// threads at most ([`parallel`]): the flags of each, in the order of
+/// `chosen`. The cache is that of this thread: the keys are computed in the
+/// threads, the cache is asked here, the work it does not hold is done in
+/// the threads, and kept here, in the order of the functions.
+fn kept_all(
+    functions: &mut [Function],
+    chosen: &[usize],
+    what: &str,
+    layout: DataLayout,
+    jobs: usize,
+    work: impl Fn(&mut Function) -> (bool, bool) + Sync,
+) -> Vec<(bool, bool)> {
+    if !parallel::worth(functions, chosen, jobs) {
+        return chosen.iter().map(|&i| kept(&mut functions[i], what, layout, &work)).collect();
+    }
+    let Some(cache) = optimize_cache() else { return parallel::map(functions, chosen, jobs, work) };
+    let keys = parallel::map(functions, chosen, jobs, |f| kept_key(f, what, layout));
+    let mut out = vec![(false, false); chosen.len()];
+    let mut missing = vec![];
+    for (k, (&i, key)) in chosen.iter().zip(&keys).enumerate() {
+        match cache.get(reuse::Stage::Optimize, &functions[i].name, key).and_then(|b| kept_value(&b)) {
+            Some((g, changed, done)) => {
+                functions[i] = g;
+                out[k] = (changed, done);
+            }
+            None => missing.push(k),
+        }
+    }
+    let at: Vec<usize> = missing.iter().map(|&k| chosen[k]).collect();
+    let done = parallel::map(functions, &at, jobs, &work);
+    for (&k, (changed, done)) in missing.iter().zip(done) {
+        let f = &functions[chosen[k]];
+        cache.put(reuse::Stage::Optimize, &f.name, &keys[k], &keep_value(f, changed, done));
+        out[k] = (changed, done);
+    }
+    out
+}
+
+/// Runs `work` on each function at `chosen`, in `jobs` threads at most when
+/// they are worth it.
+fn each_function(functions: &mut [Function], chosen: &[usize], jobs: usize, work: impl Fn(&mut Function) + Sync) {
+    if parallel::worth(functions, chosen, jobs) {
+        parallel::map(functions, chosen, jobs, work);
+    } else {
+        for &i in chosen {
+            work(&mut functions[i]);
+        }
+    }
+}
+
+/// Whether no two functions of the module have one name: the functions
+/// that settled are known by their names.
+fn names_unique(functions: &[Function]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(functions.len());
+    functions.iter().all(|f| seen.insert(f.name.as_str()))
+}
+
+/// One round of `passes` on the functions that have a body, call no
+/// `setjmp`, and did not settle as they are, under the name `settled` knows
+/// them by (`name_of`): whether a function changed. A function the passes
+/// leave settled is noted in `settled`, as it is then.
+#[allow(clippy::too_many_arguments)]
+fn settle_round<K: std::hash::Hash + Eq>(
+    functions: &mut [Function],
+    settled: &mut HashMap<K, Function>,
+    name_of: impl Fn(&Function) -> K,
+    what: &str,
+    passes: &[Pass],
+    rounds: usize,
+    layout: DataLayout,
+    jobs: usize,
+) -> bool {
+    let work = |f: &mut Function| run_passes_settling(f, passes, rounds, layout);
+    let mut changed = false;
+    if jobs <= 1 || !names_unique(functions) {
+        // One after the other: a function sees what the one before it, of
+        // the same name, left in `settled`.
+        for f in functions.iter_mut().filter(|f| !f.blocks.is_empty() && !calls_returns_twice(f)) {
+            let name = name_of(f);
+            if settled.get(&name) == Some(f) {
+                continue;
+            }
+            let (c, done) = kept(f, what, layout, work);
+            changed |= c;
+            if done {
+                settled.insert(name, f.clone());
+            } else {
+                settled.remove(&name);
+            }
+        }
+        return changed;
+    }
+    let chosen: Vec<usize> = (0..functions.len())
+        .filter(|&i| {
+            let f = &functions[i];
+            !f.blocks.is_empty() && !calls_returns_twice(f) && settled.get(&name_of(f)) != Some(f)
+        })
+        .collect();
+    let results = kept_all(functions, &chosen, what, layout, jobs, work);
+    for (&i, (c, done)) in chosen.iter().zip(results) {
+        changed |= c;
+        let f = &functions[i];
+        if done {
+            settled.insert(name_of(f), f.clone());
+        } else {
+            settled.remove(&name_of(f));
+        }
+    }
+    changed
+}
+
+/// [`compact`] on every function that has a body, the last step of the
+/// optimizer.
+fn compact_all(functions: &mut [Function], jobs: usize) {
+    let chosen: Vec<usize> = (0..functions.len()).filter(|&i| !functions[i].blocks.is_empty()).collect();
+    each_function(functions, &chosen, jobs, |f| {
+        let check = checking(f);
+        run_pass(f, ("compact", compact::run), check);
+    });
 }
 
 /// Runs a module pass; in debug builds, checks the module after it (when it was
@@ -330,21 +488,28 @@ pub fn optimize(m: &mut Module, level: Level) {
 /// (`Arch::byte_order` in `ryvex-codegen`), or of the [`DataLayout`] given
 /// (`Arch::data_layout`), which a target of 32-bit pointers needs.
 pub fn optimize_for(m: &mut Module, level: Level, layout: impl Into<DataLayout>) {
+    optimize_for_jobs(m, level, layout, parallel::jobs())
+}
+
+/// [`optimize_for`], the function passes in `jobs` threads at most (1: on
+/// this thread alone): the same module comes out whatever `jobs` is.
+pub fn optimize_for_jobs(m: &mut Module, level: Level, layout: impl Into<DataLayout>, jobs: usize) {
     let report = timing::Report::start();
     let layout = layout.into();
-    util::with_pointer_bits(layout.pointer_bits(), || optimize_module(m, level, layout));
+    util::with_pointer_bits(layout.pointer_bits(), || optimize_module(m, level, layout, jobs.max(1)));
     report.finish();
 }
 
-fn optimize_module(m: &mut Module, level: Level, layout: DataLayout) {
+fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize) {
     let constload = |m: &mut Module| constload::run_for(m, layout.order);
     match level {
         Level::O0 => {}
         Level::O1 => {
             constload(m);
-            for f in &mut m.functions {
-                optimize_function_for(f, Level::O1, layout);
-            }
+            let fs = &mut m.functions;
+            let chosen: Vec<usize> =
+                (0..fs.len()).filter(|&i| !fs[i].blocks.is_empty() && !calls_returns_twice(&fs[i])).collect();
+            kept_all(fs, &chosen, "function O1", layout, jobs, |f| function_work(f, O1_PASSES, layout));
         }
         Level::O2 => {
             let check = cfg!(debug_assertions) && verify::module(m).is_ok();
@@ -354,29 +519,24 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout) {
             let mut settled: HashMap<String, Function> = HashMap::new();
             for _ in 0..MODULE_ROUNDS {
                 let mut changed = run_module_pass(m, "constload", constload, check);
-                for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty() && !calls_returns_twice(f)) {
-                    if settled.get(&f.name) == Some(f) {
-                        continue;
-                    }
-                    let (c, done) =
-                        kept(f, "settle O2", layout, |f| run_passes_settling(f, O2_PASSES, FUNCTION_ROUNDS, layout));
-                    changed |= c;
-                    if done {
-                        settled.insert(f.name.clone(), f.clone());
-                    } else {
-                        settled.remove(&f.name);
-                    }
-                }
+                let name = |f: &Function| f.name.clone();
+                changed |= settle_round(
+                    &mut m.functions,
+                    &mut settled,
+                    name,
+                    "settle O2",
+                    O2_PASSES,
+                    FUNCTION_ROUNDS,
+                    layout,
+                    jobs,
+                );
                 changed |= run_module_pass(m, "inline", inline::run, check);
                 changed |= run_module_pass(m, "globaldce", globaldce::run, check);
                 if !changed {
                     break;
                 }
             }
-            for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
-                let check = checking(f);
-                run_pass(f, ("compact", compact::run), check);
-            }
+            compact_all(&mut m.functions, jobs);
         }
     }
 }
@@ -398,9 +558,15 @@ pub fn optimize_with<S: AsRef<str>>(m: &mut Module, passes: &[S], layout: impl I
 /// times; then every function is compacted. [`Pipeline::level`] gives what
 /// [`optimize_for`] runs at a level, and the same module comes out.
 pub fn optimize_pipeline(m: &mut Module, pipeline: &Pipeline, layout: impl Into<DataLayout>) {
+    optimize_pipeline_jobs(m, pipeline, layout, parallel::jobs())
+}
+
+/// [`optimize_pipeline`], the function passes in `jobs` threads at most:
+/// the same module comes out whatever `jobs` is.
+pub fn optimize_pipeline_jobs(m: &mut Module, pipeline: &Pipeline, layout: impl Into<DataLayout>, jobs: usize) {
     let report = timing::Report::start();
     let layout = layout.into();
-    util::with_pointer_bits(layout.pointer_bits(), || run_pipeline(m, pipeline, layout));
+    util::with_pointer_bits(layout.pointer_bits(), || run_pipeline(m, pipeline, layout, jobs.max(1)));
     report.finish();
 }
 
@@ -410,7 +576,7 @@ enum Step {
     Functions(Vec<Pass>),
 }
 
-fn run_pipeline(m: &mut Module, pipeline: &Pipeline, layout: DataLayout) {
+fn run_pipeline(m: &mut Module, pipeline: &Pipeline, layout: DataLayout, jobs: usize) {
     let mut steps: Vec<Step> = vec![];
     for &name in &pipeline.passes {
         if pipeline::is_module_pass(name) {
@@ -442,20 +608,17 @@ fn run_pipeline(m: &mut Module, pipeline: &Pipeline, layout: DataLayout) {
                 Step::Functions(passes) => {
                     let names: Vec<&str> = passes.iter().map(|p| p.0).collect();
                     let what = format!("pipeline {} x{}", names.join(" "), pipeline.rounds);
-                    for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty() && !calls_returns_twice(f)) {
-                        let key = (i, f.name.clone());
-                        if settled.get(&key) == Some(f) {
-                            continue;
-                        }
-                        let (c, done) =
-                            kept(f, &what, layout, |f| run_passes_settling(f, passes, pipeline.rounds, layout));
-                        changed |= c;
-                        if done {
-                            settled.insert(key, f.clone());
-                        } else {
-                            settled.remove(&key);
-                        }
-                    }
+                    let name = |f: &Function| (i, f.name.clone());
+                    changed |= settle_round(
+                        &mut m.functions,
+                        &mut settled,
+                        name,
+                        &what,
+                        passes,
+                        pipeline.rounds,
+                        layout,
+                        jobs,
+                    );
                 }
             }
         }
@@ -463,8 +626,5 @@ fn run_pipeline(m: &mut Module, pipeline: &Pipeline, layout: DataLayout) {
             break;
         }
     }
-    for f in m.functions.iter_mut().filter(|f| !f.blocks.is_empty()) {
-        let check = checking(f);
-        run_pass(f, ("compact", compact::run), check);
-    }
+    compact_all(&mut m.functions, jobs);
 }

@@ -237,6 +237,14 @@ impl Store {
         fs::read(self.get(key, policy, now)?).ok()
     }
 
+    /// Destroys the entry of `key`, if there is one (an entry its user
+    /// found damaged).
+    pub fn remove(&self, key: &str) {
+        if key.len() >= 3 {
+            let _ = remove_all(&self.entry_dir(key));
+        }
+    }
+
     /// Whether an entry is there and alive, without using it.
     pub fn contains(&self, key: &str, now: u64) -> bool {
         key.len() >= 3

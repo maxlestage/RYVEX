@@ -6,6 +6,17 @@ use crate::*;
 
 /// Checks every function of a module, and that the names it defines are unique.
 pub fn module(m: &Module) -> Result<()> {
+    module_jobs(m, 1)
+}
+
+/// The instructions, at least, of the functions of a module for
+/// [`module_jobs`] to check them in threads.
+const MIN_PARALLEL: usize = 4096;
+
+/// [`module`], the functions checked in `jobs` threads at most (the calling
+/// one included): the same answer, and for a module of several broken
+/// functions, the error of the first of them, as [`module`] gives it.
+pub fn module_jobs(m: &Module, jobs: usize) -> Result<()> {
     let mut names: Vec<&str> = m.functions.iter().map(|f| f.name.as_str()).collect();
     names.extend(m.data.iter().map(|d| d.name.as_str()));
     names.sort_unstable();
@@ -28,53 +39,94 @@ pub fn module(m: &Module) -> Result<()> {
     for f in &m.functions {
         by_name.entry(f.name.as_str()).or_insert(f);
     }
-    for f in &m.functions {
-        function(f)?;
-        // A call to a function of the module passes what it takes.
-        for (v, after) in f.blocks.iter().flat_map(|b| b.insts.iter().enumerate().map(|(i, &v)| (v, &b.insts[i + 1..])))
-        {
-            let (callee, args, sret, conv) = match f.inst(v) {
-                Inst::Call(callee, args, sret) => (callee, args, sret, Conv::C),
-                Inst::SwiftCall(Callee::Symbol(callee), args, sret) => (callee, args, sret, Conv::Swift),
-                _ => continue,
-            };
-            if let Some(&g) = by_name.get(callee.as_str()) {
-                if conv != g.conv {
-                    return Err(Error::new(format!(
-                        "@{}: {v} calls @{callee}, {}, {}",
-                        f.name,
-                        if g.conv == Conv::Swift { "a swift fn" } else { "which is not a swift fn" },
-                        if conv == Conv::Swift { "with swiftcall" } else { "with call" },
-                    )));
-                }
-                if *sret != g.sret {
-                    return Err(Error::new(format!(
-                        "@{}: {v} calls @{callee} {} the sret flag of its definition",
-                        f.name,
-                        if *sret { "with" } else { "without" }
-                    )));
-                }
-                let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
-                for &r in after {
-                    match f.inst(r) {
-                        Inst::Result(c, n) if *c == v => {
-                            if g.extra_rets.get(*n as usize - 1).copied() != f.ty(r) {
-                                return Err(Error::new(format!("@{}: {r} is not a result of @{callee}", f.name)));
-                            }
+    let fs = &m.functions;
+    if jobs <= 1 || fs.len() < 2 || fs.iter().map(Function::size).sum::<usize>() < MIN_PARALLEL {
+        return fs.iter().try_for_each(|f| in_module(f, &by_name));
+    }
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // The functions are taken in their order; past a function found broken,
+    // the next ones are not checked. Those before it were all taken, and
+    // are checked to the end: the error is that of the first broken one.
+    let (next, first_bad) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+    let by_name = &by_name;
+    let run = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= fs.len() || i > first_bad.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Err(e) = in_module(&fs[i], by_name) {
+                first_bad.fetch_min(i, Ordering::Relaxed);
+                return Some((i, e));
+            }
+        }
+    };
+    let found = std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..jobs.min(fs.len()))
+            .filter_map(|_| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, run).ok())
+            .collect();
+        let mut found: Vec<(usize, Error)> = run().into_iter().collect();
+        for h in helpers {
+            match h.join() {
+                Ok(f) => found.extend(f),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        found
+    });
+    match found.into_iter().min_by_key(|e| e.0) {
+        Some((_, e)) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Checks a function of a module, and its calls to the functions of the
+/// module (`by_name`, the first function of each name).
+fn in_module(f: &Function, by_name: &std::collections::HashMap<&str, &Function>) -> Result<()> {
+    function(f)?;
+    // A call to a function of the module passes what it takes.
+    for (v, after) in f.blocks.iter().flat_map(|b| b.insts.iter().enumerate().map(|(i, &v)| (v, &b.insts[i + 1..]))) {
+        let (callee, args, sret, conv) = match f.inst(v) {
+            Inst::Call(callee, args, sret) => (callee, args, sret, Conv::C),
+            Inst::SwiftCall(Callee::Symbol(callee), args, sret) => (callee, args, sret, Conv::Swift),
+            _ => continue,
+        };
+        if let Some(&g) = by_name.get(callee.as_str()) {
+            if conv != g.conv {
+                return Err(Error::new(format!(
+                    "@{}: {v} calls @{callee}, {}, {}",
+                    f.name,
+                    if g.conv == Conv::Swift { "a swift fn" } else { "which is not a swift fn" },
+                    if conv == Conv::Swift { "with swiftcall" } else { "with call" },
+                )));
+            }
+            if *sret != g.sret {
+                return Err(Error::new(format!(
+                    "@{}: {v} calls @{callee} {} the sret flag of its definition",
+                    f.name,
+                    if *sret { "with" } else { "without" }
+                )));
+            }
+            let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
+            for &r in after {
+                match f.inst(r) {
+                    Inst::Result(c, n) if *c == v => {
+                        if g.extra_rets.get(*n as usize - 1).copied() != f.ty(r) {
+                            return Err(Error::new(format!("@{}: {r} is not a result of @{callee}", f.name)));
                         }
-                        _ => break,
                     }
+                    _ => break,
                 }
-                if types != g.params || f.ty(v) != g.ret {
-                    return Err(Error::new(format!(
-                        "@{}: {v} calls @{callee} with ({}) -> {:?}, which takes ({}) -> {:?}",
-                        f.name,
-                        names_of(&types),
-                        f.ty(v),
-                        names_of(&g.params),
-                        g.ret
-                    )));
-                }
+            }
+            if types != g.params || f.ty(v) != g.ret {
+                return Err(Error::new(format!(
+                    "@{}: {v} calls @{callee} with ({}) -> {:?}, which takes ({}) -> {:?}",
+                    f.name,
+                    names_of(&types),
+                    f.ty(v),
+                    names_of(&g.params),
+                    g.ret
+                )));
             }
         }
     }

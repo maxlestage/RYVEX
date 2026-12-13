@@ -20,6 +20,7 @@ mod session;
 mod targets;
 mod tune;
 mod watch;
+mod worker_cache;
 
 use ryvex_cache::rust::{CargoHome, find_targets};
 use ryvex_cache::store::Store;
@@ -92,6 +93,8 @@ Environment:
   RYVEX_CACHE_USES    how many uses an entry survives
   RYVEX_KEEP_RUST_DOWNLOADS=1   keep what builds add to Cargo's caches
   RYVEX_HOME          where RYVEX keeps its directories (default ~/.ryvex)
+  RYVEX_JOBS          threads that read, verify and optimize the functions of a module
+                      (default: the cores; the output is the same whatever the number)
   RYVEX_COMPILER      ryvex | llvm, for one command
 ";
 
@@ -101,7 +104,8 @@ fn main() -> ExitCode {
     let argv0 = if args.is_empty() { String::new() } else { args.remove(0) };
     // Named cc, gcc, clang or ryvex-cc (a link to this executable): the C
     // compiler of a build.
-    let result = if driver::invoked_as_cc(&argv0) { cc::command(args) } else { dispatch(args) };
+    let result = jobs_of_environment()
+        .and_then(|()| if driver::invoked_as_cc(&argv0) { cc::command(args) } else { dispatch(args) });
     match result {
         Ok(code) => code,
         Err(message) => {
@@ -109,6 +113,18 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// The threads of the work on the functions of a module (reading,
+/// verification, optimizer), when `RYVEX_JOBS` says it; `--jobs N` of a
+/// build says it for that build.
+fn jobs_of_environment() -> Result<(), String> {
+    if let Ok(v) = std::env::var("RYVEX_JOBS")
+        && !v.is_empty()
+    {
+        ryvex_opt::set_jobs(v.trim().parse().ok().filter(|&n| n > 0).ok_or(format!("RYVEX_JOBS: {v} is not a count"))?);
+    }
+    Ok(())
 }
 
 fn dispatch(mut args: Vec<String>) -> Result<ExitCode, String> {

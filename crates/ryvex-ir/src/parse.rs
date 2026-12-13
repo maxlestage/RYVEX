@@ -674,6 +674,90 @@ pub fn module(text: &str) -> Result<Module> {
     Parser { toks, pos: 0 }.module()
 }
 
+/// The bytes, at least, of a text for [`module_jobs`] to read it in threads.
+const MIN_PARALLEL: usize = 1 << 20;
+
+/// [`module`], the text read in pieces by `jobs` threads at most (the
+/// calling one included): the same module, or the same error.
+///
+/// No token runs past the end of its line (a string that does is an
+/// error), so a line that begins with `fn `, `export `, `swift ` or
+/// `data ` begins with a token, outside any string or comment: the text is
+/// cut there, near even sizes, and each piece read as a module. When every
+/// piece reads, each ended on an item it had read whole (a function ends
+/// with its `}`, and the end of a data object, at the end of a piece, is
+/// read as before a `fn` or a `data`): the pieces, one after the other, are
+/// the items of the whole text. When a piece does not read, the whole text
+/// is read on this thread, for the error and its line as [`module`] gives
+/// them.
+pub fn module_jobs(text: &str, jobs: usize) -> Result<Module> {
+    if jobs <= 1 || text.len() < MIN_PARALLEL {
+        return module(text);
+    }
+    let bytes = text.as_bytes();
+    let starts_item =
+        |at: usize| ["fn ", "export ", "swift ", "data "].iter().any(|w| bytes[at..].starts_with(w.as_bytes()));
+    let pieces = (jobs * 4).min(text.len() / (MIN_PARALLEL / 4)).max(1);
+    let mut cuts = vec![0];
+    for k in 1..pieces {
+        let mut at = (text.len() * k / pieces).max(*cuts.last().unwrap_or(&0));
+        let found = loop {
+            match bytes[at..].iter().position(|&c| c == b'\n') {
+                Some(n) if at + n + 1 < bytes.len() => {
+                    at += n + 1;
+                    if starts_item(at) {
+                        break Some(at);
+                    }
+                }
+                _ => break None,
+            }
+        };
+        match found {
+            Some(at) if at > *cuts.last().unwrap_or(&0) => cuts.push(at),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    cuts.push(text.len());
+    if cuts.len() < 3 {
+        return module(text);
+    }
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let next = AtomicUsize::new(0);
+    let read: Vec<Mutex<Option<Result<Module>>>> = (1..cuts.len()).map(|_| Mutex::new(None)).collect();
+    let run = || {
+        loop {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = read.get(k) else { break };
+            let piece = module(&text[cuts[k]..cuts[k + 1]]);
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(piece);
+        }
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..jobs.min(read.len()))
+            .filter_map(|_| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, run).ok())
+            .collect();
+        run();
+        for h in helpers {
+            if let Err(panic) = h.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    });
+    let mut m = Module::default();
+    for slot in read {
+        match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(Ok(piece)) => {
+                m.functions.extend(piece.functions);
+                m.data.extend(piece.data);
+            }
+            _ => return module(text),
+        }
+    }
+    Ok(m)
+}
+
 /// Reads a module holding a single function, and gives the function.
 pub fn function(text: &str) -> Result<Function> {
     let mut m = module(text)?;

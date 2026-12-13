@@ -1,18 +1,24 @@
 //! Distributed builds: `ryvex ir build --workers` with workers on
 //! 127.0.0.1, processes of `ryvex worker` and threads of the build. The
-//! output is the same, byte for byte, as a build without workers, for
-//! x86-64, AArch64, RISC-V 64, i686, RISC-V 32, ARMv7 and wasm32, at -O0
-//! and -O2, and the executables run (natively, or under qemu or in Node.js
-//! when they are installed); for macOS and Windows too, compared, not run.
-//! Workers that are gone, that die in the middle of an answer, that answer
-//! garbage or do not answer in time change nothing but where the functions are compiled. A
-//! function an earlier build kept in the cache is not sent.
+//! output is the same, byte for byte, as a build without workers and with
+//! one thread (`RYVEX_JOBS=1`), and as a build whose optimizer runs in
+//! threads, for x86-64, AArch64, RISC-V 64, i686, RISC-V 32, ARMv7 and
+//! wasm32, at -O0, -O1 and -O2, and the executables run (natively, or under
+//! qemu or in Node.js when they are installed); for macOS and Windows too,
+//! compared, not run. Workers that are gone, that die in the middle of an
+//! answer, that answer garbage or do not answer in time change nothing but
+//! where the functions are compiled. A function an earlier build kept in
+//! the cache is not sent. A worker keeps what it compiled, in memory and in
+//! a directory, and answers a second build from it; a damaged entry of the
+//! directory is compiled again; the directory keeps its budget and is
+//! destroyed with an ephemeral worker.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// A directory of its own for a test, removed when the test ends.
 struct TempDir(PathBuf);
@@ -36,12 +42,24 @@ impl Drop for TempDir {
 struct Worker {
     child: Child,
     address: String,
+    /// What it said after its first line.
+    said: Arc<Mutex<Vec<String>>>,
 }
 
 impl Worker {
     fn start() -> Worker {
+        Worker::start_with(&[])
+    }
+
+    /// A worker with these options too, and none of the policy of the
+    /// caches of the environment.
+    fn start_with(options: &[&str]) -> Worker {
         let mut child = Command::new(env!("CARGO_BIN_EXE_ryvex"))
             .args(["worker", "--listen", "127.0.0.1:0", "--threads", "2"])
+            .args(options)
+            .env_remove("RYVEX_CACHE")
+            .env_remove("RYVEX_CACHE_MAX")
+            .env_remove("RYVEX_CACHE_USES")
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -53,9 +71,45 @@ impl Worker {
             .nth(1)
             .unwrap_or_else(|| panic!("no address in {first:?}"))
             .to_string();
-        // What it says next is not read: let it go nowhere.
-        std::thread::spawn(move || for _ in lines {});
-        Worker { child, address }
+        let said = Arc::new(Mutex::new(vec![]));
+        let keep = said.clone();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                keep.lock().unwrap().push(line);
+            }
+        });
+        Worker { child, address, said }
+    }
+
+    /// How many functions the worker answered its `n`th request with, and
+    /// how many of them it had kept.
+    fn answered(&self, n: usize) -> (usize, usize) {
+        let started = Instant::now();
+        loop {
+            let said = self.said.lock().unwrap().clone();
+            if let Some(line) = said.iter().filter(|l| l.contains(" functions for ")).nth(n) {
+                let number = |before: &str| -> usize {
+                    let at = line.find(before).unwrap_or_else(|| panic!("{before} in {line}"));
+                    let digits: String =
+                        line[..at].trim_end().chars().rev().take_while(|c| c.is_ascii_digit()).collect();
+                    digits.chars().rev().collect::<String>().parse().unwrap()
+                };
+                return (number(" functions for "), number(" from its cache"));
+            }
+            assert!(started.elapsed() < Duration::from_secs(30), "no answer {n} in {said:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stops the worker as Ctrl-C does, and waits for it.
+    fn stop(mut self) {
+        let pid = self.child.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        let started = Instant::now();
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(30), "the worker does not stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
@@ -68,15 +122,25 @@ impl Drop for Worker {
 
 /// `ryvex ARGS` in `dir` with its own `RYVEX_HOME`: its stderr.
 fn ryvex(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
+    ryvex_jobs(dir, home, None, args)
+}
+
+/// [`ryvex`], with `RYVEX_JOBS` set when `jobs` is given (the threads that
+/// read, verify and optimize).
+fn ryvex_jobs(dir: &Path, home: &Path, jobs: Option<usize>, args: &[&str]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ryvex"));
+    command
         .args(args)
         .current_dir(dir)
         .env("RYVEX_HOME", home)
         .env_remove("RYVEX_CACHE")
         .env_remove("RYVEX_CACHE_MAX")
         .env_remove("RYVEX_CACHE_USES")
-        .output()
-        .unwrap();
+        .env_remove("RYVEX_JOBS");
+    if let Some(jobs) = jobs {
+        command.env("RYVEX_JOBS", jobs.to_string());
+    }
+    let out = command.output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "ryvex {args:?}:\n{err}");
     err
@@ -154,15 +218,26 @@ fn same_as_local(arch: &str) {
     let workers = [Worker::start(), Worker::start()];
     let list = format!("{},{}", workers[0].address, workers[1].address);
     for file in modules(d, arch) {
-        for level in ["-O0", "-O2"] {
+        for level in ["-O0", "-O1", "-O2"] {
             let local = format!("{file}{level}-local");
             let remote = format!("{file}{level}-remote");
-            let err = ryvex(d, &home, &["ir", "build", &file, level, "--target", arch, "-o", &local]);
+            // One thread reads, verifies and optimizes.
+            let err = ryvex_jobs(d, &home, Some(1), &["ir", "build", &file, level, "--target", arch, "-o", &local]);
             assert!(!err.contains("distributed"), "{err}");
+            if level != "-O0" {
+                // The optimizer in threads, the code compiled here.
+                let threads = format!("{file}{level}-threads");
+                let args = ["ir", "build", &file, level, "--target", arch, "-o", &threads];
+                ryvex_jobs(d, &home, Some(4), &args);
+                let (a, b) = (std::fs::read(d.join(&local)).unwrap(), std::fs::read(d.join(&threads)).unwrap());
+                assert!(a == b, "{file} {level} {arch}: the optimizer in threads differs from one thread");
+            }
+            // The optimizer in 2 threads, and 2 workers in threads of the
+            // build besides those of `ryvex worker`.
             let err = ryvex(
                 d,
                 &home,
-                &["ir", "build", &file, level, "--target", arch, "-o", &remote, "--workers", &list, "--jobs", "1"],
+                &["ir", "build", &file, level, "--target", arch, "-o", &remote, "--workers", &list, "--jobs", "2"],
             );
             assert_eq!(count(&err, "compiled here"), 0, "{file} {level} {arch}: every function from a worker\n{err}");
             assert!(count(&err, "functions sent") > 0, "{err}");
@@ -405,4 +480,147 @@ fn what_the_cache_holds_is_not_sent() {
     ryvex(d, &clean_home, &["ir", "build", "more.ry-ir", "-O2", "-o", "clean"]);
     assert!(std::fs::read(d.join("edited")).unwrap() == std::fs::read(d.join("clean")).unwrap());
     assert!(std::fs::read(d.join("first")).unwrap() == std::fs::read(d.join("again")).unwrap());
+}
+
+/// The data files of the entries a worker kept in `dir`, in order.
+fn kept_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().is_some_and(|n| n == "data") {
+                found.push(p);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Waits for the worker to have written `n` entries to `dir` (it writes
+/// them once it has answered).
+fn wait_for_entries(dir: &Path, n: usize) {
+    let started = Instant::now();
+    while kept_files(dir).len() != n {
+        assert!(started.elapsed() < Duration::from_secs(30), "{} entries, not {n}", kept_files(dir).len());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_worker_keeps_what_it_compiled() {
+    let dir = TempDir::new("worker-cache");
+    let d = &dir.0;
+    let home = d.join("home");
+    modules(d, "x86_64");
+    let kept = d.join("kept");
+    let kept_arg = kept.to_str().unwrap();
+    let options = ["--cache", kept_arg, "--cache-life", "ttl=1h"];
+    ryvex_jobs(d, &home, Some(1), &["ir", "build", "many.ry-ir", "-O2", "-o", "local"]);
+    let same = |out: &str| std::fs::read(d.join(out)).unwrap() == std::fs::read(d.join("local")).unwrap();
+    let first = Worker::start_with(&options);
+    let build = |out: &str, worker: &Worker| {
+        ryvex(d, &home, &["ir", "build", "many.ry-ir", "-O2", "-o", out, "--workers", &worker.address])
+    };
+    let err = build("first", &first);
+    let sent = count(&err, "functions sent");
+    assert!(sent >= 6, "{err}");
+    assert_eq!(count(&err, "used"), sent, "{err}");
+    assert_eq!(first.answered(0), (sent, 0));
+    wait_for_entries(&kept, sent);
+    // The same functions again: answered from what the worker kept.
+    let err = build("second", &first);
+    assert_eq!(count(&err, "used"), sent, "{err}");
+    assert_eq!(first.answered(1), (sent, sent));
+    assert!(same("first") && same("second"));
+    // Killed: what it kept in the directory outlives it (ttl=1h).
+    drop(first);
+    let files = kept_files(&kept);
+    assert_eq!(files.len(), sent, "{files:?}");
+    // Damaged: a byte changed in a third of the entries, a third cut short.
+    let mut whole = 0;
+    for (i, f) in files.iter().enumerate() {
+        let mut bytes = std::fs::read(f).unwrap();
+        match i % 3 {
+            0 => {
+                let at = bytes.len() / 2;
+                bytes[at] ^= 0x40;
+            }
+            1 => bytes.truncate(bytes.len() / 3),
+            _ => whole += 1,
+        }
+        std::fs::write(f, bytes).unwrap();
+    }
+    let second = Worker::start_with(&options);
+    let err = build("third", &second);
+    assert_eq!(count(&err, "used"), sent, "{err}");
+    assert_eq!(second.answered(0), (sent, whole), "the damaged entries are compiled again");
+    assert!(same("third"));
+    wait_for_entries(&kept, sent);
+    if let Some(ran) = execute(&d.join("third"), "x86_64") {
+        assert_eq!(Some(ran), execute(&d.join("local"), "x86_64"));
+    }
+    // Stopped: the directory is swept, and kept with what it holds, which
+    // a later worker takes up whole.
+    second.stop();
+    assert_eq!(kept_files(&kept).len(), sent);
+    let third = Worker::start_with(&options);
+    build("fourth", &third);
+    assert_eq!(third.answered(0), (sent, sent));
+    assert!(same("fourth"));
+    third.stop();
+    // A smaller budget: the directory holds no more once swept.
+    let total: u64 = kept_files(&kept).iter().map(|f| f.metadata().unwrap().len()).sum();
+    let budget = total / 3;
+    let budget_arg = budget.to_string();
+    let small = Worker::start_with(&["--cache", kept_arg, "--cache-life", "ttl=1h", "--cache-max", &budget_arg]);
+    small.stop();
+    let left: u64 = kept_files(&kept).iter().map(|f| f.metadata().unwrap().len()).sum();
+    assert!(left <= budget && left > 0, "{left} bytes kept, budget {budget}");
+}
+
+#[test]
+fn an_ephemeral_worker_cache_goes_with_its_worker() {
+    let dir = TempDir::new("worker-ephemeral");
+    let d = &dir.0;
+    let home = d.join("home");
+    modules(d, "x86_64");
+    let kept = d.join("kept");
+    let kept_arg = kept.to_str().unwrap();
+    let build = |out: &str, worker: &Worker| {
+        ryvex(d, &home, &["ir", "build", "more.ry-ir", "-O0", "-o", out, "--workers", &worker.address])
+    };
+    // A directory that holds something else is refused, and left as it is.
+    std::fs::create_dir_all(d.join("mine")).unwrap();
+    std::fs::write(d.join("mine/notes"), "mine").unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_ryvex"))
+        .args(["worker", "--listen", "127.0.0.1:0", "--cache", d.join("mine").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not a cache"));
+    assert!(d.join("mine/notes").is_file());
+    // Stopped: the directory is destroyed.
+    let worker = Worker::start_with(&["--cache", kept_arg]);
+    let err = build("first", &worker);
+    let sent = count(&err, "functions sent");
+    wait_for_entries(&kept, sent);
+    worker.stop();
+    assert!(!kept.exists(), "the directory of an ephemeral worker outlives it");
+    // Killed: the next worker on the directory finds nothing of it, and
+    // destroys it in its turn.
+    let killed = Worker::start_with(&["--cache", kept_arg]);
+    build("second", &killed);
+    wait_for_entries(&kept, sent);
+    drop(killed);
+    let next = Worker::start_with(&["--cache", kept_arg]);
+    build("third", &next);
+    assert_eq!(next.answered(0), (sent, 0));
+    next.stop();
+    assert!(!kept.exists());
+    let first = std::fs::read(d.join("first")).unwrap();
+    assert!(first == std::fs::read(d.join("second")).unwrap() && first == std::fs::read(d.join("third")).unwrap());
 }

@@ -43,6 +43,15 @@ pub trait Cache {
     fn get(&self, stage: Stage, name: &str, key: &str) -> Option<Vec<u8>>;
     fn put(&self, stage: Stage, name: &str, key: &str, value: &[u8]);
 
+    /// Whether the cache keeps the work of `stage` at all. The optimizer
+    /// asks it: for a cache that does not keep its work (that of a
+    /// distributed build without a store keeps the machine code only), it
+    /// computes no key and asks nothing.
+    fn keeps(&self, stage: Stage) -> bool {
+        let _ = stage;
+        true
+    }
+
     /// Whether the cache wants to be told, before a backend compiles the
     /// functions of a module, what it is about to look up
     /// ([`Cache::prefetch`]): a cache that gets the machine code of
