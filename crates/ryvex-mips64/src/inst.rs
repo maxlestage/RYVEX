@@ -45,6 +45,9 @@ pub const S0: u8 = 16;
 pub const S7: u8 = 23;
 pub const T8: u8 = 24;
 pub const T9: u8 = 25;
+/// The global pointer of position-independent code (`$28`): the address
+/// of the global offset table, plus 0x7ff0.
+pub const GP: u8 = 28;
 pub const SP: u8 = 29;
 /// The frame pointer (`$30`).
 pub const FP: u8 = 30;
@@ -75,8 +78,8 @@ pub const INT_RESULTS: [u8; 10] = [V0, V1, A0, A0 + 1, A0 + 2, A0 + 3, A0 + 4, A
 pub const FLOAT_RESULTS: [u8; 12] =
     [F0, F0 + 2, F0 + 1, F0 + 3, F0 + 4, F0 + 5, F0 + 6, F0 + 7, F0 + 8, F0 + 9, F0 + 10, F0 + 11];
 
-/// s0 to s7, f24 to f31 (fp is the frame pointer, saved apart; gp is never
-/// written).
+/// s0 to s7, f24 to f31 (fp is the frame pointer, saved apart; gp is only
+/// written by position-independent code, which saves it first).
 pub const CALLEE_SAVED: [u8; 16] = [
     S0,
     S0 + 1,
@@ -379,13 +382,30 @@ pub enum Inst {
         src: Reg,
     },
     /// The absolute address of a symbol: `lui`, three `daddiu` and two
-    /// shifts.
+    /// shifts; in position-independent code, the entry of its page in the
+    /// global offset table (`R_MIPS_GOT_PAGE`) and its offset in the page
+    /// (`R_MIPS_GOT_OFST`).
     LeaSym {
         dst: Reg,
         sym: String,
     },
-    /// `jal`.
+    /// `ld dst, %got_disp(sym)($gp)`: the address of a symbol read from its
+    /// entry of the global offset table (position-independent code).
+    LoadGot {
+        dst: Reg,
+        sym: String,
+    },
+    /// `jal`; in position-independent code, `jalr $t9` of the address read
+    /// from the global offset table (`R_MIPS_GOT_DISP`).
     CallSym {
+        sym: String,
+        args: Vec<Reg>,
+        rets: Vec<Reg>,
+    },
+    /// `jalr $t9` of the address of a function another module may define,
+    /// read from its entry of the global offset table, which the dynamic
+    /// linker may fill at the first call (`R_MIPS_CALL16`).
+    CallGot {
         sym: String,
         args: Vec<Reg>,
         rets: Vec<Reg>,
@@ -542,7 +562,10 @@ impl MachInst for Inst {
                 f(cond, Use);
                 f(dst, UseDef)
             }
-            Inst::LoadImm { dst, .. } | Inst::LeaFrame { dst, .. } | Inst::LeaSym { dst, .. } => f(dst, Def),
+            Inst::LoadImm { dst, .. }
+            | Inst::LeaFrame { dst, .. }
+            | Inst::LeaSym { dst, .. }
+            | Inst::LoadGot { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::StackAlloc { size, dst, .. } => {
@@ -559,7 +582,7 @@ impl MachInst for Inst {
                 f(src, Use);
                 f(base, Use)
             }
-            Inst::CallSym { args, rets, .. } | Inst::Syscall { args, rets } => {
+            Inst::CallSym { args, rets, .. } | Inst::CallGot { args, rets, .. } | Inst::Syscall { args, rets } => {
                 args.iter_mut().for_each(|r| f(r, Use));
                 rets.iter_mut().for_each(|r| f(r, Def))
             }
@@ -603,7 +626,7 @@ impl MachInst for Inst {
 
     fn clobbers(&self) -> u128 {
         match self {
-            Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
+            Inst::CallSym { .. } | Inst::CallGot { .. } | Inst::CallReg { .. } => CALLER_SAVED,
             Inst::Syscall { .. } => SYSCALL_CLOBBERED,
             _ => 0,
         }
@@ -626,6 +649,10 @@ pub struct Frame {
     /// registers ([`ryvex_ir::Inst::StackArgs`]), a multiple of 16: fp
     /// is below them.
     pub home: u32,
+    /// Position-independent code ([`ryvex_codegen::pic`]): addresses and
+    /// calls go through the global offset table, from `$gp`, which the
+    /// prologue computes (`$gp` is then among the registers saved).
+    pub pic: bool,
 }
 
 impl Frame {
@@ -1173,6 +1200,23 @@ impl Asm {
         self.addi(rd, rd, 0);
     }
 
+    /// A relocation of position-independent code at the next instruction.
+    fn got_reloc(&mut self, kind: RelocKind, sym: &str) {
+        let offset = self.code.len() as u32;
+        self.relocs.push(CodeReloc { offset, kind, symbol: sym.into(), addend: 0 });
+    }
+
+    /// `$gp` from the address of the function, which its caller left in
+    /// `$t9`: `lui` and `daddiu` of the address of `$gp` minus that of the
+    /// function, as clang computes it (`%hi(%neg(%gp_rel(f)))`).
+    pub fn gp_from_t9(&mut self, function: &str) {
+        self.got_reloc(RelocKind::MipsGpHi16, function);
+        self.word(enc_i(LUI, 0, GP, 0));
+        self.alu(AluOp::Daddu, GP, GP, T9);
+        self.got_reloc(RelocKind::MipsGpLo16, function);
+        self.addi(GP, GP, 0);
+    }
+
     /// `jr $ra`.
     pub fn ret(&mut self) {
         self.branch(enc_r(JR, RA, 0, 0, 0))
@@ -1349,8 +1393,28 @@ impl Asm {
             }
             Inst::ReadSp { dst } => self.mv(r(dst), SP),
             Inst::WriteSp { src } => self.mv(SP, r(src)),
+            Inst::LeaSym { dst, sym } if frame.pic => {
+                let d = r(dst);
+                self.got_reloc(RelocKind::MipsGotPage, sym);
+                self.load_w(Width::X, d, GP, 0);
+                self.got_reloc(RelocKind::MipsGotOfst, sym);
+                self.addi(d, d, 0);
+            }
+            Inst::LoadGot { dst, sym } => {
+                self.got_reloc(RelocKind::MipsGotDisp, sym);
+                self.load_w(Width::X, r(dst), GP, 0);
+            }
+            Inst::CallSym { sym, .. } | Inst::CallGot { sym, .. } if frame.pic => {
+                let kind =
+                    if matches!(inst, Inst::CallGot { .. }) { RelocKind::MipsCall16 } else { RelocKind::MipsGotDisp };
+                self.got_reloc(kind, sym);
+                self.load_w(Width::X, T9, GP, 0);
+                let at = self.code.len() as u32;
+                self.branch(enc_r(JALR, T9, 0, RA, 0));
+                self.calls.push(CallSite { start: at, end: at + 8, pad: None });
+            }
             Inst::LeaSym { dst, sym } => self.la(r(dst), sym),
-            Inst::CallSym { sym, .. } => {
+            Inst::CallSym { sym, .. } | Inst::CallGot { sym, .. } => {
                 let at = self.code.len() as u32;
                 self.call(sym);
                 self.calls.push(CallSite { start: at, end: at + 8, pad: None });

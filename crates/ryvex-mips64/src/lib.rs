@@ -10,8 +10,8 @@
 //! trade places. A 32-bit float passed on the stack lies in the first four
 //! bytes of its doubleword in both, an integer fills the doubleword.
 //!
-//! The code uses no global offset table and no `$gp`: it is not
-//! position-independent. The address of a symbol is written in full in the
+//! The code of fixed address (the default) uses no global offset table and
+//! no `$gp`. The address of a symbol is written in full in the
 //! instructions (`lui`, `daddiu` and shifts, 64 bits) and a call is a `jal`,
 //! which reaches the 256 MiB around it. It still follows what
 //! position-independent code expects of its callers, and says so in its
@@ -21,8 +21,19 @@
 //! stub that sets `$t9`; `$gp` is left as it was found, as the n64
 //! convention asks. A function of the backend expects nothing in `$t9` or
 //! `$gp`. Such objects link with position-independent C code into an
-//! executable loaded at a fixed address, not into a shared library or a
-//! position-independent executable.
+//! executable loaded at a fixed address.
+//!
+//! Position-independent code ([`ryvex_codegen::pic`], `EF_MIPS_PIC`), for
+//! shared libraries and executables of position, is that of n64: a function
+//! that reaches a symbol computes `$gp` from its own address, which its
+//! caller left in `$t9` (`R_MIPS_GPREL16`, `R_MIPS_SUB` and `R_MIPS_HI16`
+//! or `R_MIPS_LO16`, in one record of n64), after saving the caller's; it
+//! reads from the global offset table, from `$gp`, the address of a symbol
+//! another module may define (`R_MIPS_GOT_DISP`) and the page of the others
+//! (`R_MIPS_GOT_PAGE`, `R_MIPS_GOT_OFST`), and calls with `jalr $t9` the
+//! address it reads there (`R_MIPS_CALL16`, which the dynamic linker may
+//! bind at the first call, or `R_MIPS_GOT_DISP` for a function of the
+//! module).
 //!
 //! Floats follow the encoding of NaN the processors of release 2 have (the
 //! legacy one, where the first bit of the fraction of a quiet NaN is 0),
@@ -131,7 +142,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
 /// [`compile_function`], for the target of the byte order given.
 pub fn compile_function_in(order: ByteOrder, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &Known::default(), 0, order)?.0)
+    Ok(compile(f, &Known::default(), 0, order, false, &|_| false)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
@@ -141,7 +152,7 @@ pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunc
 
 /// [`compile_function_of`], for the target of the byte order given.
 pub fn compile_function_of_in(order: ByteOrder, module: &Module, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &known(module), 0, order)?.0)
+    Ok(compile(f, &known(module), 0, order, false, &|_| false)?.0)
 }
 
 fn known(module: &Module) -> Known<'_> {
@@ -164,13 +175,31 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// [`compile_function_with_jumps`], for the target of the byte order given.
 #[doc(hidden)]
 pub fn compile_function_with_jumps_in(order: ByteOrder, f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    Ok(compile(f, &Known::default(), first_form, order)?.0)
+    Ok(compile(f, &Known::default(), first_form, order, false, &|_| false)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
 /// the rules of its prologue and of its epilogues, its calls and its
 /// landing blocks.
-fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Result<(CompiledFunction, Unwind)> {
+///
+/// Position-independent code (`pic`, see [`ryvex_codegen::pic`]) follows
+/// the conventions of n64 for it: the prologue computes `$gp` from the
+/// address of the function, which every caller leaves in `$t9`
+/// (`R_MIPS_GPREL16`, `R_MIPS_SUB` and `R_MIPS_HI16` or `R_MIPS_LO16`,
+/// against the function), and saves the caller's; the address of a symbol
+/// for which `got` is true is read from the global offset table
+/// (`R_MIPS_GOT_DISP`), the others are their page and their offset in it
+/// (`R_MIPS_GOT_PAGE`, `R_MIPS_GOT_OFST`); calls are `jalr $t9`, the
+/// address read from the table (`R_MIPS_CALL16` for a function another
+/// module may define, `R_MIPS_GOT_DISP` for the others).
+fn compile(
+    f: &Function,
+    known: &Known,
+    first_form: u8,
+    order: ByteOrder,
+    pic: bool,
+    got: &dyn Fn(&str) -> bool,
+) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for MIPS64",
@@ -180,10 +209,31 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
     ryvex_codegen::results::refuse(f, "MIPS64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, known);
+    // Position-independent code: what reads the global offset table.
+    let mut reads_got = false;
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        match inst {
+            Inst::LeaSym { dst, sym } if pic && got(sym) => {
+                *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+            }
+            Inst::CallSym { sym, args, rets } if pic && got(sym) => {
+                let (sym, args, rets) = (std::mem::take(sym), std::mem::take(args), std::mem::take(rets));
+                *inst = Inst::CallGot { sym, args, rets };
+            }
+            _ => {}
+        }
+        reads_got |= pic
+            && matches!(inst, Inst::LeaSym { .. } | Inst::LoadGot { .. } | Inst::CallSym { .. } | Inst::CallGot { .. });
+    }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, below fp (the stack pointer at the entry): ra, the caller's
-    // fp, saved registers, slots, spills; the outgoing arguments at the bottom.
-    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    // fp, saved registers ($gp first when the function sets it), slots,
+    // spills; the outgoing arguments at the bottom.
+    let saved: Vec<u8> = reads_got
+        .then_some(GP)
+        .into_iter()
+        .chain(CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0))
+        .collect();
     let mut off = -16 - 8 * saved.len() as i32;
     let mut slot_offsets = vec![];
     for &(size, align) in &lowered.slots {
@@ -199,7 +249,7 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
     let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing, home };
+    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing, home, pic };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -222,6 +272,9 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
             let w = if r >= F0 { Width::D } else { Width::X };
             asm.store_w(w, r, FP, Frame::saved_offset(i));
             asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
+        }
+        if reads_got {
+            asm.gp_from_t9(&f.name);
         }
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
@@ -284,10 +337,12 @@ fn object(arch: Arch, module: &Module) -> Result<Object> {
     let known = known(module);
     let backend = if arch == Arch::Mips64 { "mips64-linux" } else { "mips64el-linux" };
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
+    let pic = ryvex_codegen::pic::current().model.is_relocatable();
+    let got = ryvex_codegen::pic::through_got_of(module);
     let (functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
-        .map(|f| reuse.unwinding(f, || compile(f, &known, 0, arch.byte_order())))
+        .map(|f| reuse.unwinding(f, || compile(f, &known, 0, arch.byte_order(), pic, &got)))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .unzip();
@@ -396,7 +451,7 @@ b4:
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
         for order in [ByteOrder::Little, ByteOrder::Big] {
-            let (compiled, u) = compile(&f, &Known::default(), 0, order).unwrap();
+            let (compiled, u) = compile(&f, &Known::default(), 0, order, false, &|_| false).unwrap();
             let word = |at: u32| order.read(&compiled.code[at as usize..at as usize + 4]) as u32;
             // @first, @second, _Unwind_Resume.
             assert_eq!(u.calls.len(), 3);

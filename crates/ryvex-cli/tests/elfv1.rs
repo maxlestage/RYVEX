@@ -255,8 +255,11 @@ fn c_and_llvm_ir_are_built_as_objects_of_elfv1_for_gnu_ld() {
         cross.link(&[&dir.path(&object)], &exe);
         assert_eq!(cross.run(&exe), (format!("{C_OUTPUT}1.25\n"), Some(19)), "ryvex cc {level}");
     }
-    let (said, ok) = ryvex(&dir, &["cc", "prog.c", "--target", TRIPLE, "--sysroot", "sysroot"]);
-    assert!(!ok && said.contains("compile with -c"), "{said}");
+    // Linked by ryvex cc itself: GNU ld, with the C library of the root.
+    let (said, ok) =
+        ryvex(&dir, &["cc", "prog.c", "--target", TRIPLE, "--sysroot", "sysroot", "-static", "-o", "linked"]);
+    assert!(ok, "{said}");
+    assert_eq!(cross.run(&dir.path("linked")), (C_OUTPUT.to_string(), Some(19)), "ryvex cc -static");
     // clang's IR: its data layout says ELFv1 (`Fi64`), and the object is
     // for that convention without --target.
     cross.llvm_ir(&c, &dir.path("prog.ll"), &[]);

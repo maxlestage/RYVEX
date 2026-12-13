@@ -484,11 +484,76 @@ pub enum RelocKind {
     /// `IMAGE_REL_ARM64_ADDR32NB`): the handler of a function in its
     /// unwinding information on Windows.
     ImageRel32,
+    /// i386 `mov reg, [ebx + disp32]`: 4 bytes, the offset, from the global
+    /// offset table, of the entry that holds the address of the symbol
+    /// (`R_386_GOT32X`, which the linker may turn into a `lea` of
+    /// [`RelocKind::I386GotOff`]). Only written to ELF objects, as the four
+    /// that follow.
+    I386Got32X,
+    /// i386: 4 bytes, the address of the symbol minus that of the global
+    /// offset table (`R_386_GOTOFF`).
+    I386GotOff,
+    /// i386: 4 bytes, the address of the global offset table relative to
+    /// the place (`R_386_GOTPC`, against `_GLOBAL_OFFSET_TABLE_`).
+    I386GotPc,
+    /// i386 `call rel32` through the PLT entry of the symbol when another
+    /// module defines it (`R_386_PLT32`).
+    I386Plt32,
+    /// ARM: 4 bytes of data in the code, the address of the entry of the
+    /// global offset table that holds the address of the symbol, relative
+    /// to the place (`R_ARM_GOT_PREL`). Only written to ELF objects, as
+    /// the two that follow.
+    ArmGotPrel,
+    /// ARM `movw`: the low 16 bits of the address relative to the place
+    /// (`R_ARM_MOVW_PREL_NC`).
+    ArmMovwPrel,
+    /// ARM `movt`: the high 16 bits of the address relative to the place
+    /// (`R_ARM_MOVT_PREL`).
+    ArmMovtPrel,
+    /// MIPS `lui` of the prologue of position-independent code: the high
+    /// adjusted 16 bits of the address of `$gp` minus that of the function
+    /// (`R_MIPS_GPREL16`, `R_MIPS_SUB` and `R_MIPS_HI16` in one record of
+    /// n64, against the function). Only written to ELF objects, as the
+    /// five that follow.
+    MipsGpHi16,
+    /// MIPS `daddiu` of that prologue: the low 16 bits (`R_MIPS_GPREL16`,
+    /// `R_MIPS_SUB`, `R_MIPS_LO16`).
+    MipsGpLo16,
+    /// MIPS `ld` from `$gp` of the entry of the global offset table that
+    /// holds the address of the symbol (`R_MIPS_GOT_DISP`).
+    MipsGotDisp,
+    /// MIPS `ld` from `$gp` of the entry of the page of the symbol
+    /// (`R_MIPS_GOT_PAGE`), to which [`RelocKind::MipsGotOfst`] adds the
+    /// rest.
+    MipsGotPage,
+    /// MIPS `daddiu`: the offset of the symbol in its page
+    /// (`R_MIPS_GOT_OFST`).
+    MipsGotOfst,
+    /// MIPS `ld` of the address of a function to call from its entry of
+    /// the global offset table, which the dynamic linker may bind lazily
+    /// (`R_MIPS_CALL16`).
+    MipsCall16,
+    /// SPARC `sethi`: the high 22 bits of the address relative to the place
+    /// (`R_SPARC_PC22`). Only written to ELF objects, as the four that
+    /// follow.
+    SparcPc22,
+    /// SPARC: the low 10 bits of the address relative to the place
+    /// (`R_SPARC_PC10`).
+    SparcPc10,
+    /// SPARC `sethi`: the high 22 bits of the offset of the entry of the
+    /// global offset table that holds the address of the symbol
+    /// (`R_SPARC_GOT22`).
+    SparcGot22,
+    /// SPARC: the low 10 bits of that offset (`R_SPARC_GOT10`).
+    SparcGot10,
+    /// SPARC `call`, through the PLT entry of the symbol when another
+    /// module defines it (`R_SPARC_WPLT30`).
+    SparcWplt30,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 56] = [
+    pub const ALL: [RelocKind; 74] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -545,6 +610,24 @@ impl RelocKind {
         RelocKind::S390GotEnt,
         RelocKind::PpcGot16Ha,
         RelocKind::PpcGot16LoDs,
+        RelocKind::I386Got32X,
+        RelocKind::I386GotOff,
+        RelocKind::I386GotPc,
+        RelocKind::I386Plt32,
+        RelocKind::ArmGotPrel,
+        RelocKind::ArmMovwPrel,
+        RelocKind::ArmMovtPrel,
+        RelocKind::MipsGpHi16,
+        RelocKind::MipsGpLo16,
+        RelocKind::MipsGotDisp,
+        RelocKind::MipsGotPage,
+        RelocKind::MipsGotOfst,
+        RelocKind::MipsCall16,
+        RelocKind::SparcPc22,
+        RelocKind::SparcPc10,
+        RelocKind::SparcGot22,
+        RelocKind::SparcGot10,
+        RelocKind::SparcWplt30,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -607,6 +690,24 @@ impl RelocKind {
             RelocKind::S390GotEnt => 53,
             RelocKind::PpcGot16Ha => 54,
             RelocKind::PpcGot16LoDs => 55,
+            RelocKind::I386Got32X => 56,
+            RelocKind::I386GotOff => 57,
+            RelocKind::I386GotPc => 58,
+            RelocKind::I386Plt32 => 59,
+            RelocKind::ArmGotPrel => 60,
+            RelocKind::ArmMovwPrel => 61,
+            RelocKind::ArmMovtPrel => 62,
+            RelocKind::MipsGpHi16 => 63,
+            RelocKind::MipsGpLo16 => 64,
+            RelocKind::MipsGotDisp => 65,
+            RelocKind::MipsGotPage => 66,
+            RelocKind::MipsGotOfst => 67,
+            RelocKind::MipsCall16 => 68,
+            RelocKind::SparcPc22 => 69,
+            RelocKind::SparcPc10 => 70,
+            RelocKind::SparcGot22 => 71,
+            RelocKind::SparcGot10 => 72,
+            RelocKind::SparcWplt30 => 73,
         }
     }
 }

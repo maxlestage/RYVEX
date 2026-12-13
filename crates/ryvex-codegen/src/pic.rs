@@ -20,8 +20,8 @@
 //!   the GOT too, but those that are hidden (see below), which no other
 //!   module sees.
 //!
-//! Calls are relative in every model: the linker sends those to a symbol of
-//! another module through its PLT entry. On x86-64 the address read from
+//! Calls are relative in every model (but on MIPS64, see below): the linker
+//! sends those to a symbol of another module through its PLT entry. On x86-64 the address read from
 //! the GOT is a `mov reg, [rip + sym@GOTPCREL]` (`R_X86_64_REX_GOTPCRELX`,
 //! which the linker turns into a `lea` when the symbol is in the same
 //! module); on AArch64 an `adrp` to the page of the entry and an `ldr` of it
@@ -29,11 +29,32 @@
 //! `auipc` to the entry and an `ld` (`R_RISCV_GOT_HI20`,
 //! `R_RISCV_PCREL_LO12_I`); on LoongArch64 a `pcalau12i` and an `ld.d`
 //! (`R_LARCH_GOT_PC_HI20`, `R_LARCH_GOT_PC_LO12`); on s390x an `lgrl`
-//! (`R_390_GOTENT`); on PowerPC64 LE, whose code keeps no TOC pointer, the
-//! TOC pointer of the module computed into `r2` from the address of the
-//! instruction, then an `addis` and an `ld` (`R_PPC64_GOT16_HA`,
-//! `R_PPC64_GOT16_LO_DS`). The backends of the other targets have no such
-//! code: [`Model::Static`] only.
+//! (`R_390_GOTENT`); on PowerPC64 with ELFv2 (both byte orders), whose code
+//! keeps no TOC pointer, the TOC pointer of the module computed into `r2`
+//! from the address of the instruction, then an `addis` and an `ld`
+//! (`R_PPC64_GOT16_HA`, `R_PPC64_GOT16_LO_DS`), which ELFv1 reads from the
+//! `r2` its descriptors give (its calls are then `R_PPC64_REL24`, after
+//! which the linker gets `r2` back); on RISC-V 32 an `auipc` and an `lw`.
+//!
+//! Some conventions keep the address of the table, or a pointer near it,
+//! in a register the prologue sets: i686 in ebx, from a `call` to the next
+//! instruction (`R_386_GOTPC`), then `mov reg, [ebx + sym@GOT]`
+//! (`R_386_GOT32X`) or, for a symbol of the module, `lea reg,
+//! [ebx + sym@GOTOFF]`, and the PLT entries of a module of position read it
+//! there too (`R_386_PLT32`); MIPS64 (n64) in `$gp`, from the address of
+//! the function its caller leaves in `$t9` (`R_MIPS_GPREL16`, `R_MIPS_SUB`
+//! and `R_MIPS_HI16` or `R_MIPS_LO16` in one record), then `ld` from it
+//! (`R_MIPS_GOT_DISP`, or `R_MIPS_GOT_PAGE` and `R_MIPS_GOT_OFST` for a
+//! symbol of the module), every call being a `jalr $t9` of an address read
+//! there (`R_MIPS_CALL16`); SPARC64 in `%l7`, from a `call` to the
+//! instruction after its delay slot (`R_SPARC_PC22`, `R_SPARC_PC10`), then
+//! `sethi`, `or` and `ldx` (`R_SPARC_GOT22`, `R_SPARC_GOT10`), calls going
+//! through the PLT (`R_SPARC_WPLT30`). ARMv7 keeps nothing: a word in the
+//! code holds the address of the entry relative to the place
+//! (`R_ARM_GOT_PREL`, as in clang's literal pools), and the address of a
+//! symbol of the module is relative to the instruction
+//! (`R_ARM_MOVW_PREL_NC`, `R_ARM_MOVT_PREL`). Only the backends of
+//! WebAssembly, and those for macOS and Windows, have no such code.
 //!
 //! The data of the module that holds addresses goes, in those models, from
 //! `.rodata` to `.data.rel.ro`: the dynamic linker writes the addresses

@@ -331,8 +331,18 @@ pub enum Inst {
     WriteSp {
         src: Reg,
     },
-    /// `movw` + `movt`: the address of a symbol.
+    /// `movw` + `movt`: the address of a symbol; in position-independent
+    /// code, relative to the place (`R_ARM_MOVW_PREL_NC`,
+    /// `R_ARM_MOVT_PREL`), then `add dst, pc, dst`.
     LeaSym {
+        dst: Reg,
+        sym: String,
+    },
+    /// The address of a symbol read from its entry of the global offset
+    /// table (position-independent code): `ldr dst, [pc]` of the word after
+    /// a `b` over it, the address of the entry relative to the place
+    /// (`R_ARM_GOT_PREL`), then `ldr dst, [pc, dst]`.
+    LoadGot {
         dst: Reg,
         sym: String,
     },
@@ -529,7 +539,10 @@ impl MachInst for Inst {
                 f(src, Use);
                 f(dst, UseDef)
             }
-            Inst::LoadImm { dst, .. } | Inst::LeaFrame { dst, .. } | Inst::LeaSym { dst, .. } => f(dst, Def),
+            Inst::LoadImm { dst, .. }
+            | Inst::LeaFrame { dst, .. }
+            | Inst::LeaSym { dst, .. }
+            | Inst::LoadGot { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } => f(src, Use),
             Inst::StackAlloc { size, dst, .. } => {
@@ -610,6 +623,9 @@ pub struct Frame {
     /// ([`ryvex_ir::Inst::StackArgs`]), a multiple of 8: the return address
     /// and the saved frame pointer are below them.
     pub home: u32,
+    /// Position-independent code ([`ryvex_codegen::pic`]): the addresses
+    /// of symbols are computed from that of the instruction.
+    pub pic: bool,
 }
 
 impl Frame {
@@ -996,6 +1012,29 @@ impl Asm {
             }
             Inst::ReadSp { dst } => self.mov(r(dst), SP),
             Inst::WriteSp { src } => self.mov(SP, r(src)),
+            Inst::LeaSym { dst, sym } if frame.pic => {
+                // The `add` reads its own address plus 8: 16 bytes after
+                // the `movw`, 12 after the `movt`.
+                let (at, d) = (self.code.len() as u32, r(dst));
+                for (i, kind) in [RelocKind::ArmMovwPrel, RelocKind::ArmMovtPrel].into_iter().enumerate() {
+                    let addend = 4 * i as i64 - 16;
+                    self.relocs.push(CodeReloc { offset: at + 4 * i as u32, kind, symbol: sym.clone(), addend });
+                }
+                self.movw(d, 0);
+                self.movt(d, 0);
+                self.word(0xe08f_0000 | (n(d) << 12) | n(d));
+            }
+            Inst::LoadGot { dst, sym } => {
+                // The second `ldr` reads its own address plus 8, 12 bytes
+                // after the word.
+                let (at, d) = (self.code.len() as u32, n(r(dst)));
+                self.word(0xe59f_0000 | (d << 12));
+                self.word(0xea00_0000);
+                let symbol = sym.clone();
+                self.relocs.push(CodeReloc { offset: at + 8, kind: RelocKind::ArmGotPrel, symbol, addend: -12 });
+                self.word(0);
+                self.word(0xe79f_0000 | (d << 12) | d);
+            }
             Inst::LeaSym { dst, sym } => {
                 let at = self.code.len() as u32;
                 for (i, kind) in [RelocKind::ArmMovwAbs, RelocKind::ArmMovtAbs].into_iter().enumerate() {
@@ -1175,6 +1214,7 @@ mod tests {
             dynamic: false,
             outgoing: 0,
             home: 0,
+            pic: false,
         };
         asm.emit(&inst, &frame, None);
         words(&asm.code)

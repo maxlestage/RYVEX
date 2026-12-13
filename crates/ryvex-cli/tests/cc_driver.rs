@@ -340,7 +340,7 @@ fn queries_and_refusals() {
     for (args, named) in [
         (&["-S", "a.c"][..], "-S"),
         (&["-static-pie", "a.c"], "-static-pie"),
-        (&["--target=sparc64-linux-gnu", "-shared", "a.c"], "-shared"),
+        (&["--target=x86_64-apple-darwin", "-shared", "a.c"], "-shared"),
         (&["-fvisibility=secret", "a.c"], "-fvisibility=secret"),
         (&["-fsanitize=address", "a.c"], "-fsanitize=address"),
         (&["-mavx2", "a.c"], "-mavx2"),

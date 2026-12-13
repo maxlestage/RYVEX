@@ -5,8 +5,13 @@
 //! The instructions are those of SPARC V9 (see [`inst`]). The address of a
 //! symbol is written in the code in 44 bits (`sethi`, `or`, `sllx`, `or`),
 //! and a call reaches 2 GiB around it: the code and the data of a program
-//! are below 16 TiB, and its objects link into executables, not into shared
-//! libraries.
+//! are below 16 TiB. Position-independent code ([`ryvex_codegen::pic`]),
+//! for shared libraries and executables of position, keeps the address of
+//! the global offset table in `%l7`, as the conventions of SPARC have it,
+//! computed after the `save` from a `call` to the instruction after its
+//! delay slot (`R_SPARC_PC22`, `R_SPARC_PC10`), and reads the address of
+//! each symbol from the table (`R_SPARC_GOT22`, `R_SPARC_GOT10`); calls go
+//! through the PLT (`R_SPARC_WPLT30`).
 //!
 //! The convention: every function opens a register window, where it finds
 //! in `%i0` to `%i5` what its caller left in `%o0` to `%o5`, and has `%l0`
@@ -55,7 +60,10 @@ pub struct Sparc64;
 /// `%l7` and `%i0` to `%i5`, which the window keeps; no float register
 /// does. `%g4` and `%g5`, `%d28` and `%d30` are kept for values in memory,
 /// `%g1` to `%g3`, `%d32` and `%d34` for the instructions themselves.
-struct Regs;
+struct Regs {
+    /// The function keeps the address of the global offset table in `%l7`.
+    got: bool,
+}
 
 const INT_REGS: [u8; 20] = [
     O5,
@@ -83,11 +91,27 @@ const INT_REGS: [u8; 20] = [
 const FLOAT_REGS: [u8; 14] =
     [D0, D0 + 1, D0 + 2, D0 + 3, D0 + 4, D0 + 5, D0 + 6, D0 + 7, D0 + 8, D0 + 9, D0 + 10, D0 + 11, D0 + 12, D0 + 13];
 
+/// [`INT_REGS`] without `%l7`, for a function that keeps the address of the
+/// global offset table there.
+const INT_REGS_GOT: [u8; INT_REGS.len() - 1] = {
+    let mut r = [0u8; INT_REGS.len() - 1];
+    let (mut i, mut k) = (0, 0);
+    while i < INT_REGS.len() {
+        if INT_REGS[i] != GOT_POINTER {
+            r[k] = INT_REGS[i];
+            k += 1;
+        }
+        i += 1;
+    }
+    r
+};
+
 impl RegInfo for Regs {
     type Inst = Inst;
 
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
+            Class::Int if self.got => &INT_REGS_GOT,
             Class::Int => &INT_REGS,
             Class::Float => &FLOAT_REGS,
         }
@@ -115,12 +139,12 @@ impl RegInfo for Regs {
 /// Compiles one function on its own: its calls read the results they name,
 /// taken to be all those of the callee.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &Known::default(), 0)?.0)
+    Ok(compile(f, &Known::default(), 0, false)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
 pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &known(module), 0)?.0)
+    Ok(compile(f, &known(module), 0, false)?.0)
 }
 
 fn known(module: &Module) -> Known<'_> {
@@ -137,13 +161,18 @@ fn known(module: &Module) -> Known<'_> {
 /// functions of an ordinary size.
 #[doc(hidden)]
 pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    Ok(compile(f, &Known::default(), first_form)?.0)
+    Ok(compile(f, &Known::default(), first_form, false)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
 /// the rules after its `save` (the same for the debugger), its calls and
 /// its landing blocks.
-fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunction, Unwind)> {
+///
+/// Position-independent code (`pic`, see [`ryvex_codegen::pic`]) reads the
+/// address of every symbol from the global offset table, whose address
+/// the function keeps in `%l7`, computed after the `save`
+/// ([`Asm::got_pointer`]); calls go through the PLT (`R_SPARC_WPLT30`).
+fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
     }
@@ -153,7 +182,8 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunct
     if let Some(why) = lowered.refused {
         return Err(Error(format!("sparc64: @{}: {why}", f.name)));
     }
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let reads_got = pic && lowered.code.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::LeaSym { .. }));
+    let alloc = regalloc::allocate(&Regs { got: reads_got }, &mut lowered.code);
     // The frame (see [`Frame`]). From the address of the frame, down: the
     // doubleword of the transfers, the spills, the slots. From the stack
     // pointer, up: the window, then the parameters of the callees.
@@ -172,7 +202,7 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunct
     let size = i32::try_from((callees + below).next_multiple_of(16))
         .map_err(|_| Error(format!("sparc64: @{}: a frame of more than 2 GiB", f.name)))?;
     let slot_offsets = slot_offsets.into_iter().map(|o| o as i32).collect();
-    let frame = Frame { slot_offsets, spill_base, size: size as u32, callees: callees as u32 };
+    let frame = Frame { slot_offsets, spill_base, size: size as u32, callees: callees as u32, pic };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -185,6 +215,9 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunct
         // its delay slot leave together: no other rule.
         let after = asm.code.len() as u32;
         let rules = [Cfi::DefCfaRegister(FP), Cfi::WindowSave, Cfi::InRegister(O7, I7)].map(|r| (after, r));
+        if reads_got {
+            asm.got_pointer();
+        }
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
@@ -263,10 +296,11 @@ impl Backend for Sparc64 {
     fn compile(&self, module: &Module) -> Result<Object> {
         let known = known(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "sparc64-linux");
+        let pic = ryvex_codegen::pic::current().model.is_relocatable();
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile(f, &known, 0)))
+            .map(|f| reuse.unwinding(f, || compile(f, &known, 0, pic)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -345,7 +379,7 @@ b4:
     fn calls_and_landing_blocks() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile(&f, &Known::default(), 0).unwrap();
+        let (compiled, u) = compile(&f, &Known::default(), 0, false).unwrap();
         let word = |at: u32| u32::from_be_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
         // save %sp, -size, %sp
         assert_eq!(word(0) >> 19 & 0x183f, 0x103c);
@@ -381,7 +415,7 @@ b4:
         text += "  ret v29\n}";
         let f = ryvex_ir::parse::function(&text).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile(&f, &Known::default(), 0).unwrap();
+        let (compiled, u) = compile(&f, &Known::default(), 0, false).unwrap();
         let word = |at: usize| u32::from_be_bytes(compiled.code[at..at + 4].try_into().unwrap());
         assert_eq!(u.pads.len(), 1);
         // A read of %i1 as the first or the second operand of an

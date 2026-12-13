@@ -21,8 +21,8 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
   --target TARGET  x86_64 (default on this host), aarch64, riscv64, loongarch64, ppc64le, ppc64 (ELFv2),
                    mips64el, mips64, s390x, sparc64, i686 (System V i386), riscv32 (ILP32D),
                    armv7 (AAPCS-VFP, hard float): Linux; ppc64-elfv1 (or powerpc64-linux-gnu, as
-                   clang reads it: big-endian PowerPC64 with the ELFv1 of glibc; objects only, -c,
-                   for GNU ld); aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows
+                   clang reads it: big-endian PowerPC64 with the ELFv1 of glibc, linked by GNU ld);
+                   aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows
   --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX
   --import ...     Windows: the functions named are taken from that library
   --print-headers DIR
@@ -37,7 +37,8 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
                    the binary optimizer of RYVEX's static linker (ryvex cc --help)
 
 Several C files make one program, linked by the C compiler of this system
-(for its own architecture), or with -c one object each.
+for its own architecture (by RYVEX for the Linux of another, below), or with
+-c one object each.
 
 Incremental builds: with a lifetime or a session, the store of RYVEX_HOME
 keeps what the front-end makes of each translation unit (under the key of
@@ -52,8 +53,12 @@ store.
 Linux: the headers are those of the system's C library (the host's where the
 target has none installed). A program that uses nothing from it becomes a
 static executable written by RYVEX alone; one that uses it is linked by the
-system C compiler, for the architecture of the host only: for another, -c
-gives the object to link with the C library of the target. `long double` is
+system C compiler for the architecture of the host, and for another by
+ld.lld (the ld of the binutils of the target for SPARC64 and ELFv1, which
+ld.lld does not link) with the C library, the start files and libgcc of the
+target under the root of its system: RYVEX_CROSS_ROOT (else /), laid out as
+Debian's cross packages install them. -shared, -pie, -fPIC and -fPIE work on
+every architecture of Linux (position-independent code). `long double` is
 the binary128 of IEEE 754 on RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64
 and RISC-V 32, as there in C (its arithmetic calls libgcc, or the C library
 on SPARC64), the 80-bit extended type of x87 on x86-64 and i686 (16 bytes,
@@ -196,7 +201,8 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         if link.as_ref().is_some_and(|r| r.direct) {
             crate::linkopt::refuse(&link, "the C files of a program are linked by the system C compiler")?;
         }
-        if target.os != Os::Linux || Some(opts.arch) != Arch::host() || Os::host() != Some(Os::Linux) {
+        let host = target.os == Os::Linux && Some(opts.arch) == Arch::host() && Os::host() == Some(Os::Linux);
+        if !host && !crate::crosslink::applies(target) {
             return Err(format!(
                 "a program of several files, or with objects and libraries, is linked by the C compiler of this \
                  system, for its own architecture: for {}, compile each file with -c and link the objects",
@@ -207,7 +213,11 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     // -g: the objects get the lines and the variables of the sources, where
     // the backend tells where they are.
     let debug = line.debug && crate::cdebug::supported(target);
-    if debug && line.stage == Stage::Link && (Some(opts.arch) != Arch::host() || Os::host() != Some(Os::Linux)) {
+    if debug
+        && line.stage == Stage::Link
+        && (Some(opts.arch) != Arch::host() || Os::host() != Some(Os::Linux))
+        && !crate::crosslink::applies(target)
+    {
         return Err(format!(
             "-g: the executable is linked by the C compiler of this system, for its own architecture: for {}, \
              compile with -c and link the object",
@@ -256,7 +266,10 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
             // Position-independent code, and the symbols hidden, for the
             // objects of Linux.
-            let position = ryvex_codegen::pic::Position::new(model, compiled.hidden(line.hidden_by_default));
+            let position = ryvex_codegen::pic::Position::new(
+                unit_model(model, target, &line, system_link || !ryvex_c::is_freestanding(&compiled.module)),
+                compiled.hidden(line.hidden_by_default),
+            );
             let _position = Positioned::new(position);
             if system_link {
                 objects.push(object_of(&compiled, target, &incremental, debug)?);
@@ -379,9 +392,9 @@ fn unit_files(pre: &ryvex_c::Preprocessed) -> Vec<(String, PathBuf)> {
 /// The model of the code of the C files of a command: that of `-fPIC` or
 /// `-fPIE`, or the one a link asks (`-shared`: a shared library, `-pie`: an
 /// executable of position) when it asks more. RYVEX makes
-/// position-independent code for the Linux of [`PIC_TARGETS`]; elsewhere
-/// `-fPIC` and `-fPIE` stay without effect (the objects are for
-/// executables of fixed address), and a link that needs them is refused.
+/// position-independent code for every architecture of Linux; elsewhere
+/// (macOS, Windows) `-fPIC` and `-fPIE` stay without effect, and a link
+/// that needs them is refused.
 fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Model, String> {
     use ryvex_codegen::pic::Model;
     let needed = match (line.stage, line.output) {
@@ -394,14 +407,12 @@ fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Mod
         (Model::Pie, _) | (_, Model::Pie) => Model::Pie,
         _ => Model::Static,
     };
-    let supported = target.os == Os::Linux && PIC_TARGETS.contains(&target.arch);
-    if supported {
+    if target.os == Os::Linux && target.arch != Arch::Wasm32 {
         return Ok(model);
     }
     if needed != Model::Static {
         return Err(format!(
-            "{}: RYVEX makes position-independent code for the Linux of x86-64, AArch64, RISC-V 64, \
-             LoongArch64, PowerPC64 LE and s390x, not for {}",
+            "{}: RYVEX makes position-independent code for Linux, not for {}",
             line.output.flag(),
             target.name()
         ));
@@ -409,10 +420,25 @@ fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Mod
     Ok(Model::Static)
 }
 
-/// The architectures whose Linux code RYVEX makes position-independent
-/// ([`ryvex_codegen::pic`]).
-const PIC_TARGETS: [Arch; 6] =
-    [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le, Arch::S390x];
+/// The model of the code of one C file: that of the command, but for an
+/// executable of MIPS64 that RYVEX links with the C library of the target
+/// (`with_libc`), whose code is position-independent, as GCC and clang make
+/// the code of n64 by default: the linkers bind the calls of code of fixed
+/// address to the functions of a shared library less surely there.
+fn unit_model(
+    model: ryvex_codegen::pic::Model,
+    target: Target,
+    line: &Line,
+    with_libc: bool,
+) -> ryvex_codegen::pic::Model {
+    use ryvex_codegen::pic::Model;
+    let mips = matches!(target.arch, Arch::Mips64 | Arch::Mips64el);
+    if mips && model == Model::Static && line.stage == Stage::Link && with_libc && crate::crosslink::applies(target) {
+        Model::Pie
+    } else {
+        model
+    }
+}
 
 /// [`ryvex_codegen::pic::with`] for the rest of a scope: the position of
 /// the code compiled on this thread until it is dropped.
@@ -436,7 +462,9 @@ impl Drop for Positioned {
 /// where the files were on the command line, the other objects, archives
 /// and options of the linker where they were. The output is what the
 /// command asks: an executable of fixed address (`-no-pie`), an executable
-/// of position (`-pie`) or a shared library (`-shared`).
+/// of position (`-pie`) or a shared library (`-shared`). For the Linux of
+/// another architecture, RYVEX runs the linker itself, with the C library
+/// of the target ([`crate::crosslink`]).
 fn link_system(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::Request>) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("ryvex-cc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -458,6 +486,10 @@ fn link_system(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::R
             args.extend(request.wl.iter().map(Into::into));
         }
         let out = line.out.clone().unwrap_or_else(|| PathBuf::from("a.out"));
+        let target = line.opts.target();
+        if crate::crosslink::applies(target) {
+            return crate::crosslink::link(target, line.output, &args[1..], &out, line.verbose);
+        }
         args.push("-o".into());
         args.push(out.clone().into());
         // What RYVEX's code may call of the C library's mathematics.
@@ -745,10 +777,15 @@ impl Unit<'_> {
             }
             let object = object_of(compiled, target, incremental, self.debug)?;
             let wl: Vec<&str> = link.iter().flat_map(|r| r.wl.iter().map(String::as_str)).collect();
+            if crate::crosslink::applies(target) {
+                let wl: Vec<String> = wl.iter().map(|s| s.to_string()).collect();
+                return crate::crosslink::link_objects(target, driver::Output::Executable, &[object], &wl, out);
+            }
             let flags: Vec<&str> = wl.into_iter().chain(["-no-pie", "-lm"]).collect();
             crate::ir::link_objects(&[object], &driver::system_cc(), &flags, out)?;
-        } else if ryvex_c::is_freestanding(module) {
-            // Nothing from the C library: RYVEX writes a static executable alone.
+        } else if ryvex_c::is_freestanding(module) && target.abi != ryvex_codegen::Abi::Elfv1 {
+            // Nothing from the C library: RYVEX writes a static executable
+            // alone (not of ELFv1, which GNU ld links).
             let compile = || crate::targets::compile_for(module, target, false).map_err(|e| e.0);
             let bytes = match link {
                 Some(request) => {
@@ -767,15 +804,23 @@ impl Unit<'_> {
                 link,
                 &format!("{} uses the C library: it is linked by the system C compiler", self.file),
             )?;
+        } else if crate::crosslink::applies(target) && crate::crosslink::c_library(target).is_ok() {
+            // The linker of the target, with its C library.
+            let object = object_of(compiled, target, incremental, None)?;
+            let wl: Vec<String> = link.iter().flat_map(|r| r.wl.iter().cloned()).collect();
+            crate::crosslink::link_objects(target, driver::Output::Executable, &[object], &wl, out)?;
         } else if Some(arch) != Arch::host() {
             // No C library of another architecture to link with.
             let needs = ryvex_c::external_symbols(module);
             let rt = ryvex_codegen::runtime::module();
             let needs: Vec<&str> =
                 needs.iter().map(String::as_str).filter(|s| rt.function(s).is_none()).take(4).collect();
+            let why = match crate::crosslink::c_library(target) {
+                Err(why) if crate::crosslink::applies(target) => why,
+                _ => "this host links executables for its own architecture only".to_string(),
+            };
             return Err(format!(
-                "{} uses the C library ({}): this host links executables for its own architecture only; \
-                 compile with -c and link the object with the C library of {}",
+                "{} uses the C library ({}): {why}; compile with -c and link the object with the C library of {}",
                 self.file,
                 needs.join(", "),
                 arch.name()

@@ -25,6 +25,12 @@
 //! then saves and gives back, then the entry, relative to it
 //! (`R_PPC64_GOT16_HA`, `R_PPC64_GOT16_LO_DS`): six instructions, for a GOT
 //! of up to 2 GiB. Nothing is expected in `r2` at the entry.
+//!
+//! In ELFv1, `r2` holds the TOC pointer of the module in every function, as
+//! its descriptor gives it: the code leaves it there, its calls say so to
+//! the linker (`R_PPC64_REL24`, whose stubs to another module save it, and
+//! the `nop` after the call gets it back), and an address is read from the
+//! global offset table from `r2` directly.
 
 pub mod helpers;
 pub mod inst;
@@ -225,7 +231,7 @@ fn compile(
         spill_base,
         saved,
         size,
-        calls: lowered.outgoing != 0 || reads_got,
+        calls: lowered.outgoing != 0 || (reads_got && abi == Abi::Elfv2),
         abi,
         toc_slot,
         outgoing,

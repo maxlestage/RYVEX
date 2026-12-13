@@ -59,6 +59,18 @@
 //! (`clock_gettime64`, `clock_nanosleep_time64`), whose structure is the two
 //! `i64` the IR writes and reads; `getrandom`.
 //!
+//! # Position-independent code
+//!
+//! For shared libraries and executables of position
+//! ([`ryvex_codegen::pic`]), a function that names a symbol, or calls one
+//! that another module may define, keeps the address of the global offset
+//! table in ebx (saved, and left to no value): a `call` to the next
+//! instruction, `pop ebx` and an `add` (`R_386_GOTPC`), as clang writes it.
+//! The address of a symbol another module may define is read from the
+//! table (`R_386_GOT32X`), the others are relative to it (`R_386_GOTOFF`);
+//! calls go through the PLT (`R_386_PLT32`), whose entries in such a
+//! module find the table in ebx.
+//!
 //! The Swift convention is not compiled for i686.
 //!
 //! # Builds that reuse
@@ -88,12 +100,16 @@ pub struct I686;
 
 /// What the allocator may use: values that live across calls go to ebx and
 /// ebp; esi and edi, xmm6 and xmm7 are kept for values in memory. A
-/// function that moves esp keeps ebp as its frame pointer.
+/// function that moves esp keeps ebp as its frame pointer; one of
+/// position-independent code that reads the global offset table keeps its
+/// address in ebx.
 struct Regs {
     frame_pointer: bool,
+    got: bool,
 }
 
 const INT_REGS: [u8; 5] = [EAX, ECX, EDX, EBX, EBP];
+const INT_REGS_GOT: [u8; 4] = [EAX, ECX, EDX, EBP];
 const FLOAT_REGS: [u8; 6] = [XMM0, XMM0 + 1, XMM0 + 2, XMM0 + 3, XMM0 + 4, XMM0 + 5];
 
 impl RegInfo for Regs {
@@ -101,6 +117,8 @@ impl RegInfo for Regs {
 
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
+            Class::Int if self.got && self.frame_pointer => &INT_REGS_GOT[..3],
+            Class::Int if self.got => &INT_REGS_GOT,
             Class::Int if self.frame_pointer => &INT_REGS[..4],
             Class::Int => &INT_REGS,
             Class::Float => &FLOAT_REGS,
@@ -129,13 +147,21 @@ impl RegInfo for Regs {
 /// [`helpers`], which [`I686`] adds to the object of the module (a function
 /// compiled alone must find it elsewhere).
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f)?.0)
+    Ok(compile(f, false, &|_| false)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
 /// the rules of its prologue, of its epilogues and of the calls that take
 /// arguments off the stack, its calls and its landing blocks.
-fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
+///
+/// Position-independent code (`pic`, see [`ryvex_codegen::pic`]) reads the
+/// address of a symbol for which `got` is true from the global offset
+/// table (`R_386_GOT32X`), and computes the others from its address
+/// (`R_386_GOTOFF`), which the prologue puts in ebx: a `call` to the next
+/// instruction, a `pop` and an `add` (`R_386_GOTPC`), as clang does. Calls
+/// go through the PLT (`R_386_PLT32`), whose entries in a module of
+/// position read the global offset table from ebx too.
+fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
     }
@@ -143,10 +169,25 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     ryvex_codegen::prepare::refuse_stack_args(f, "i686", 0)?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
+    let mut reads_got = false;
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        match inst {
+            Inst::LeaSym { dst, sym } if pic && got(sym) => {
+                *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+                reads_got = true;
+            }
+            Inst::LeaSym { .. } if pic => reads_got = true,
+            Inst::CallSym { sym, .. } if pic && got(sym) => reads_got = true,
+            _ => {}
+        }
+    }
     let dynamic = f.uses_dynamic_stack();
-    let alloc = regalloc::allocate(&Regs { frame_pointer: dynamic }, &mut lowered.code);
-    let saved: Vec<u8> =
-        CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0 || (dynamic && r == EBP)).collect();
+    let alloc = regalloc::allocate(&Regs { frame_pointer: dynamic, got: reads_got }, &mut lowered.code);
+    let saved: Vec<u8> = CALLEE_SAVED
+        .iter()
+        .copied()
+        .filter(|&r| alloc.written & (1 << r) != 0 || (dynamic && r == EBP) || (reads_got && r == EBX))
+        .collect();
     // From esp up: outgoing arguments, the temporary area, slots, spills.
     let tmp = lowered.outgoing.next_multiple_of(16);
     let mut off = tmp + 16;
@@ -162,7 +203,7 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     // registers are above the frame.
     let above = 4 + 4 * saved.len() as u32;
     let size = (off + above).next_multiple_of(16) - above;
-    let frame = Frame { slot_offsets, tmp, spill_base, size, saved, dynamic };
+    let frame = Frame { slot_offsets, tmp, spill_base, size, saved, dynamic, pic, got: reads_got };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     asm.prologue(&frame);
@@ -217,10 +258,12 @@ impl Backend for I686 {
         // The code of each function is kept between builds: it reads the
         // function alone, as the narrowing of the sizes and the helpers made it.
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "i686-linux");
+        let pic = ryvex_codegen::pic::current().model.is_relocatable();
+        let got = ryvex_codegen::pic::through_got_of(module);
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile(f)))
+            .map(|f| reuse.unwinding(f, || compile(f, pic, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -282,6 +325,7 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ryvex_codegen::RelocKind;
     use ryvex_codegen::unwind::Cfi;
 
     const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
@@ -313,7 +357,7 @@ b4:
     fn calls_and_landing_blocks() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile(&f).unwrap();
+        let (compiled, u) = compile(&f, false, &|_| false).unwrap();
         // @first, @second, _Unwind_Resume.
         assert_eq!(u.calls.len(), 3);
         for c in &u.calls {
@@ -325,5 +369,41 @@ b4:
         // push: the frame address 4 bytes further, the register at it.
         assert_eq!(compiled.code[0], 0x50 + EBX);
         assert_eq!(u.cfi[..2], [(1, Cfi::DefCfaOffset(8)), (1, Cfi::Saved(EBX, 8))]);
+    }
+
+    /// Position-independent code: ebx is saved, then set to the address of
+    /// the global offset table (`call` to the next instruction, `pop ebx`,
+    /// `add ebx` of `R_386_GOTPC` + 3), which the addresses are read from
+    /// or relative to; the call goes through the PLT.
+    #[test]
+    fn the_global_offset_table_in_ebx() {
+        let f = ryvex_ir::parse::function(
+            "fn @f() -> ptr {\nb0:\n  v0:ptr = addr @counter\n  v1:ptr = addr @mine\n  call @ext(v0, v1)\n  ret v0\n}",
+        )
+        .unwrap();
+        let (compiled, _) = compile(&f, true, &|s| s != "mine").unwrap();
+        assert_eq!(compiled.code[0], 0x50 + EBX);
+        let at = compiled.code.windows(8).position(|w| w == [0xe8, 0, 0, 0, 0, 0x58 + EBX, 0x81, 0xc3]).unwrap();
+        let kinds: Vec<(RelocKind, &str, i64)> =
+            compiled.relocs.iter().map(|r| (r.kind, r.symbol.as_str(), r.addend)).collect();
+        assert_eq!(compiled.relocs[0].offset as usize, at + 8);
+        assert_eq!(
+            kinds,
+            [
+                (RelocKind::I386GotPc, GOT_SYMBOL, 3),
+                (RelocKind::I386Got32X, "counter", 0),
+                (RelocKind::I386GotOff, "mine", 0),
+                (RelocKind::I386Plt32, "ext", -4)
+            ]
+        );
+        // Code of fixed address: absolute addresses, relative calls.
+        assert!(
+            compile(&f, false, &|_| true)
+                .unwrap()
+                .0
+                .relocs
+                .iter()
+                .all(|r| r.kind == RelocKind::Abs32 || r.kind == RelocKind::Call32)
+        );
     }
 }

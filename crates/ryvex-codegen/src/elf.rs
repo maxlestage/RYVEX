@@ -283,6 +283,10 @@ fn write_elf(
         // ELFv1.
         flags = 1;
     }
+    if matches!(arch, Arch::Mips64el | Arch::Mips64) && kind == 1 && crate::pic::current().model.is_relocatable() {
+        // Position-independent code (EF_MIPS_PIC), see `crate::pic`.
+        flags |= 2;
+    }
     let enc = Enc::of(arch);
     let w = wide(arch);
     // The sizes of the header, of a program header, of a section header.
@@ -460,6 +464,16 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Mips64el | Arch::Mips64, RelocKind::MipsHigher) => 28,
         (Arch::Mips64el | Arch::Mips64, RelocKind::MipsHi16) => 5,
         (Arch::Mips64el | Arch::Mips64, RelocKind::MipsLo16) => 6,
+        // Position-independent code (see `crate::pic`): R_MIPS_GPREL16,
+        // R_MIPS_SUB and R_MIPS_HI16 or R_MIPS_LO16 in one record of n64
+        // (the first type in the low byte), R_MIPS_GOT_DISP,
+        // R_MIPS_GOT_PAGE, R_MIPS_GOT_OFST, R_MIPS_CALL16.
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsGpHi16) => 7 | 24 << 8 | 5 << 16,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsGpLo16) => 7 | 24 << 8 | 6 << 16,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsGotDisp) => 19,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsGotPage) => 20,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsGotOfst) => 21,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::MipsCall16) => 11,
         // R_390_64, R_390_PC32, R_390_PC32DBL, R_390_PLT32DBL.
         (Arch::S390x, RelocKind::Abs64) => 22,
         (Arch::S390x, RelocKind::Abs32) => 4,
@@ -477,11 +491,25 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Sparc64, RelocKind::SparcH44) => 50,
         (Arch::Sparc64, RelocKind::SparcM44) => 51,
         (Arch::Sparc64, RelocKind::SparcL44) => 52,
+        // R_SPARC_PC22, R_SPARC_PC10, R_SPARC_GOT22, R_SPARC_GOT10,
+        // R_SPARC_WPLT30: those of position-independent code (see
+        // `crate::pic`).
+        (Arch::Sparc64, RelocKind::SparcPc22) => 17,
+        (Arch::Sparc64, RelocKind::SparcPc10) => 16,
+        (Arch::Sparc64, RelocKind::SparcGot22) => 15,
+        (Arch::Sparc64, RelocKind::SparcGot10) => 13,
+        (Arch::Sparc64, RelocKind::SparcWplt30) => 18,
         // R_386_32 (an address of 8 bytes in data is one of 4, the upper
-        // half left zero), R_386_PC32 (calls included: the code is not
-        // position-independent).
+        // half left zero), R_386_PC32 (calls included, but in
+        // position-independent code).
         (Arch::I686, RelocKind::Abs32 | RelocKind::Abs64) => 1,
         (Arch::I686, RelocKind::PcRel32 | RelocKind::Call32) => 2,
+        // R_386_GOT32X, R_386_GOTOFF, R_386_GOTPC, R_386_PLT32: those of
+        // position-independent code (see `crate::pic`).
+        (Arch::I686, RelocKind::I386Got32X) => 43,
+        (Arch::I686, RelocKind::I386GotOff) => 9,
+        (Arch::I686, RelocKind::I386GotPc) => 10,
+        (Arch::I686, RelocKind::I386Plt32) => 4,
         // RISC-V 32: R_RISCV_32 (an address of 8 bytes in data is one of 4,
         // as on i686), R_RISCV_32_PCREL, and the relocations of the code of
         // RISC-V 64.
@@ -492,6 +520,7 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv32, RelocKind::RvPcrelLo12I) => 24,
         (Arch::Riscv32, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv32, RelocKind::RvTprelLo12I) => 30,
+        (Arch::Riscv32, RelocKind::RvGotHi20) => 20,
         // ARMv7: R_ARM_ABS32 (an address of 8 bytes in data is one of 4),
         // R_ARM_REL32, R_ARM_CALL, R_ARM_MOVW_ABS_NC, R_ARM_MOVT_ABS.
         (Arch::Armv7, RelocKind::Abs32 | RelocKind::Abs64) => 2,
@@ -499,6 +528,11 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Armv7, RelocKind::ArmCall) => 28,
         (Arch::Armv7, RelocKind::ArmMovwAbs) => 43,
         (Arch::Armv7, RelocKind::ArmMovtAbs) => 44,
+        // R_ARM_GOT_PREL, R_ARM_MOVW_PREL_NC, R_ARM_MOVT_PREL: those of
+        // position-independent code (see `crate::pic`).
+        (Arch::Armv7, RelocKind::ArmGotPrel) => 96,
+        (Arch::Armv7, RelocKind::ArmMovwPrel) => 45,
+        (Arch::Armv7, RelocKind::ArmMovtPrel) => 46,
         // The unwinding tables: R_ARM_PREL31, R_ARM_NONE.
         (Arch::Armv7, RelocKind::ArmPrel31) => 42,
         (Arch::Armv7, RelocKind::ArmNone) => 0,
@@ -784,11 +818,18 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         index.insert(String::from_utf8_lossy(name).into_owned(), i + 1);
     }
     let w = wide(arch);
+    let v1 = elfv1(arch, &obj.data);
     // `exact`: the address of the function itself, never of a stub of the
     // linker: what the unwinding tables hold.
     let rela_as = |relocs: &mut Vec<u8>, offset: u64, kind: RelocKind, symbol: &str, addend: i64, exact: bool| {
         let sym = *index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
         let mut ty = reloc_type(arch, kind, is_function(symbol) && !exact)?;
+        if kind == RelocKind::PpcRel24 && v1 {
+            // R_PPC64_REL24: in ELFv1, r2 holds the TOC pointer of the
+            // module at each call, which a stub of the linker saves and the
+            // `nop` after the call gets back.
+            ty = 10;
+        }
         if arch == Arch::Sparc64 && kind == RelocKind::Abs64 && !offset.is_multiple_of(8) {
             // R_SPARC_UA64: the address is not on a multiple of 8 bytes.
             ty = 54;
@@ -810,7 +851,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             // Little-endian, that is not the order of the two halves of
             // `r_info` elsewhere; big-endian, it is.
             relocs.extend_from_slice(&enc.u32(sym as u32));
-            relocs.extend_from_slice(&[0, 0, 0, ty as u8]);
+            relocs.extend_from_slice(&[0, (ty >> 16) as u8, (ty >> 8) as u8, ty as u8]);
         } else {
             relocs.extend_from_slice(&enc.u64(((sym as u64) << 32) | ty as u64));
         }
@@ -971,7 +1012,9 @@ fn implicit_addend(bytes: &mut [u8], at: usize, kind: RelocKind, addend: i64) {
     let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
     let patched = match kind {
         RelocKind::ArmCall => (word & 0xff00_0000) | ((addend >> 2) as u32 & 0x00ff_ffff),
-        RelocKind::ArmMovwAbs | RelocKind::ArmMovtAbs => arm_imm16(word, addend as u32),
+        RelocKind::ArmMovwAbs | RelocKind::ArmMovtAbs | RelocKind::ArmMovwPrel | RelocKind::ArmMovtPrel => {
+            arm_imm16(word, addend as u32)
+        }
         RelocKind::ArmPrel31 => (word & 0x8000_0000) | (addend as u32 & 0x7fff_ffff),
         _ => addend as u32,
     };
@@ -1034,7 +1077,25 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::LaGotLo12
         | RelocKind::S390GotEnt
         | RelocKind::PpcGot16Ha
-        | RelocKind::PpcGot16LoDs => {
+        | RelocKind::PpcGot16LoDs
+        | RelocKind::I386Got32X
+        | RelocKind::I386GotOff
+        | RelocKind::I386GotPc
+        | RelocKind::I386Plt32
+        | RelocKind::ArmGotPrel
+        | RelocKind::ArmMovwPrel
+        | RelocKind::ArmMovtPrel
+        | RelocKind::MipsGpHi16
+        | RelocKind::MipsGpLo16
+        | RelocKind::MipsGotDisp
+        | RelocKind::MipsGotPage
+        | RelocKind::MipsGotOfst
+        | RelocKind::MipsCall16
+        | RelocKind::SparcPc22
+        | RelocKind::SparcPc10
+        | RelocKind::SparcGot22
+        | RelocKind::SparcGot10
+        | RelocKind::SparcWplt30 => {
             return Err(Error(format!("relocation {kind:?} is only written to objects for a system linker")));
         }
         // Thread-local variables need the thread pointer a C library sets

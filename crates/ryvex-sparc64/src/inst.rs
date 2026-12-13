@@ -49,6 +49,11 @@ pub const O5: u8 = 13;
 pub const SP: u8 = 14;
 pub const O7: u8 = 15;
 pub const L0: u8 = 16;
+/// `%l7`: the address of the global offset table in position-independent
+/// code, as the SPARC conventions have it.
+pub const GOT_POINTER: u8 = L0 + 7;
+/// The symbol of the global offset table, which the linker defines.
+pub const GOT_SYMBOL: &str = "_GLOBAL_OFFSET_TABLE_";
 pub const I0: u8 = 24;
 pub const I1: u8 = 25;
 pub const I5: u8 = 29;
@@ -426,7 +431,10 @@ pub enum Inst {
     HomeArgs {
         floats: Vec<(u32, Width)>,
     },
-    /// The address of a symbol, which is below 16 TiB.
+    /// The address of a symbol, which is below 16 TiB; in
+    /// position-independent code, read from its entry of the global offset
+    /// table (`R_SPARC_GOT22`, `R_SPARC_GOT10`), whose address `%l7`
+    /// holds.
     LeaSym {
         dst: Reg,
         sym: String,
@@ -713,6 +721,9 @@ pub struct Frame {
     /// program runs is above them, a multiple of 16 in a function that
     /// takes some.
     pub callees: u32,
+    /// Position-independent code ([`ryvex_codegen::pic`]): addresses are
+    /// read from the global offset table, calls go through the PLT.
+    pub pic: bool,
 }
 
 impl Frame {
@@ -1185,6 +1196,24 @@ impl Asm {
         }
     }
 
+    /// `%l7` = the address of the global offset table, as clang computes
+    /// it: a `call` to the instruction after its delay slot, which leaves
+    /// its own address in `%o7`, the distance from it to the table in
+    /// `%l7` (`R_SPARC_PC22` and `R_SPARC_PC10`, each against
+    /// `_GLOBAL_OFFSET_TABLE_` plus its distance from the `call`), then the
+    /// sum.
+    pub fn got_pointer(&mut self) {
+        let at = self.code.len() as u32;
+        self.word(CALL | 2);
+        for (offset, kind) in [(at + 4, RelocKind::SparcPc22), (at + 8, RelocKind::SparcPc10)] {
+            let symbol = GOT_SYMBOL.into();
+            self.relocs.push(CodeReloc { offset, kind, symbol, addend: (offset - at) as i64 });
+        }
+        self.word(sethi(GOT_POINTER, 0));
+        self.ri(OR, GOT_POINTER, GOT_POINTER, 0);
+        self.rr(ADD, GOT_POINTER, GOT_POINTER, O7);
+    }
+
     /// `call` to a symbol, and the `nop` that follows it.
     pub fn call(&mut self, sym: &str) {
         let offset = self.code.len() as u32;
@@ -1404,6 +1433,16 @@ impl Asm {
             Inst::ReadSp { dst } => self.mv(r(dst), SP),
             Inst::WriteSp { src } => self.mv(SP, r(src)),
             Inst::HomeArgs { floats } => self.late_floats(false, floats, FP),
+            Inst::LeaSym { dst, sym } if frame.pic => {
+                let (d, at) = (r(dst), self.code.len() as u32);
+                for (offset, kind) in [(at, RelocKind::SparcGot22), (at + 4, RelocKind::SparcGot10)] {
+                    self.relocs.push(CodeReloc { offset, kind, symbol: sym.clone(), addend: 0 });
+                }
+                self.word(sethi(d, 0));
+                self.ri(OR, d, d, 0);
+                // ldx [%l7 + d], d
+                self.word(0xc000_0000 | (n(d) << 25) | (LDX.op3 << 19) | (n(GOT_POINTER) << 14) | n(d));
+            }
             Inst::LeaSym { dst, sym } => {
                 let d = r(dst);
                 let at = self.code.len() as u32;
@@ -1420,7 +1459,15 @@ impl Asm {
             Inst::CallSym { sym, late, .. } => {
                 self.late_floats(true, late, SP);
                 let at = self.code.len() as u32;
-                self.call(sym);
+                if frame.pic {
+                    // Through the PLT of a module of position.
+                    let symbol = sym.clone();
+                    self.relocs.push(CodeReloc { offset: at, kind: RelocKind::SparcWplt30, symbol, addend: 0 });
+                    self.word(CALL);
+                    self.word(NOP);
+                } else {
+                    self.call(sym);
+                }
                 self.calls.push(CallSite { start: at, end: at + 8, pad: None });
             }
             Inst::CallReg { target, late, .. } => {
@@ -1754,7 +1801,8 @@ mod tests {
     /// the one that reaches anywhere.
     #[test]
     fn jumps_grow_to_the_form_that_reaches() {
-        let frame = Frame { slot_offsets: vec![], spill_base: TRANSFER, size: MIN_FRAME, callees: MIN_FRAME };
+        let frame =
+            Frame { slot_offsets: vec![], spill_base: TRANSFER, size: MIN_FRAME, callees: MIN_FRAME, pic: false };
         let far = 9 << 20;
         let branch = Inst::Branch { cond: Cond::Lt, a: Reg::phys(O0), b: Rhs::Imm(0), target: 1 };
         let mut forms = vec![];

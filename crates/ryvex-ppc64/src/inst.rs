@@ -1400,6 +1400,17 @@ impl Asm {
                 self.word(enc_d(ADDIS, d, d, 0));
                 self.word(enc_d(ADDI, d, d, 0));
             }
+            Inst::LoadGot { dst, sym } if self.abi == Abi::Elfv1 => {
+                // r2 holds the TOC pointer of the module in ELFv1: the
+                // descriptor of each function gives it, and the code
+                // restores it after each call that may change it.
+                let (d, at) = (r(dst), self.code.len() as u32);
+                for (offset, kind) in [(at, RelocKind::PpcGot16Ha), (at + 4, RelocKind::PpcGot16LoDs)] {
+                    self.relocs.push(CodeReloc { offset, kind, symbol: sym.clone(), addend: 0 });
+                }
+                self.word(enc_d(ADDIS, d, TOC, 0));
+                self.load_w(Width::X, d, d, 0);
+            }
             Inst::LoadGot { dst, sym } => {
                 let d = r(dst);
                 self.word(BCL_NEXT);

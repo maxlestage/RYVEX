@@ -292,8 +292,16 @@ pub enum Inst {
     WriteSp {
         src: Reg,
     },
-    /// `mov dst, imm32`: the address of a symbol.
+    /// `mov dst, imm32`: the address of a symbol; in position-independent
+    /// code, `lea dst, [ebx + sym@GOTOFF]`.
     LeaSym {
+        dst: Reg,
+        sym: String,
+    },
+    /// `mov dst, [ebx + sym@GOT]`: the address of a symbol read from its
+    /// entry of the global offset table, whose address ebx holds
+    /// (position-independent code).
+    LoadGot {
         dst: Reg,
         sym: String,
     },
@@ -455,6 +463,7 @@ impl MachInst for Inst {
             | Inst::Setcc { dst, .. }
             | Inst::LeaFrame { dst, .. }
             | Inst::LeaSym { dst, .. }
+            | Inst::LoadGot { dst, .. }
             | Inst::LoadFrame { dst, .. }
             | Inst::FromCall { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
@@ -610,6 +619,13 @@ pub struct Frame {
     /// frame address (CFA) are found from it, and its memory is above the
     /// outgoing arguments (`tmp` bytes from esp).
     pub dynamic: bool,
+    /// Position-independent code ([`ryvex_codegen::pic`]): calls go
+    /// through the PLT, addresses are found from the global offset table.
+    pub pic: bool,
+    /// The prologue sets ebx, saved among the others, to the address of the
+    /// global offset table, which the code reads addresses from and which
+    /// the PLT entries of a module of position expect there.
+    pub got: bool,
 }
 
 impl Frame {
@@ -669,6 +685,9 @@ fn has_byte(r: u8) -> bool {
 }
 
 const ESP_REG: Reg = Reg::phys(ESP);
+
+/// The symbol of the global offset table, which the linker defines.
+pub const GOT_SYMBOL: &str = "_GLOBAL_OFFSET_TABLE_";
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
@@ -952,6 +971,7 @@ impl Asm {
             }
             Inst::ReadSp { dst } => self.mov_rr(n(*dst), ESP),
             Inst::WriteSp { src } => self.mov_rr(ESP, n(*src)),
+            Inst::LeaSym { dst, sym } if frame.pic => self.got_relative(0x8d, n(*dst), RelocKind::I386GotOff, sym),
             Inst::LeaSym { dst, sym } => {
                 self.b(0xb8 + n(*dst));
                 self.relocs.push(CodeReloc {
@@ -962,12 +982,13 @@ impl Asm {
                 });
                 self.d(0);
             }
+            Inst::LoadGot { dst, sym } => self.got_relative(0x8b, n(*dst), RelocKind::I386Got32X, sym),
             Inst::CallSym { sym, pop, x87, .. } => {
                 let at = self.code.len() as u32;
                 self.b(0xe8);
                 self.relocs.push(CodeReloc {
                     offset: self.code.len() as u32,
-                    kind: RelocKind::Call32,
+                    kind: if frame.pic { RelocKind::I386Plt32 } else { RelocKind::Call32 },
                     symbol: sym.clone(),
                     addend: -4,
                 });
@@ -990,6 +1011,10 @@ impl Asm {
                     self.rr(&[0x31], ESI, ESI);
                 }
                 self.code.extend_from_slice(&[0xcd, 0x80]);
+                if frame.got {
+                    // ebx gave the kernel an argument.
+                    self.got_pointer(frame);
+                }
             }
             Inst::Jmp { target } => {
                 if next_block != Some(*target) {
@@ -1236,6 +1261,38 @@ impl Asm {
             self.rule(Cfi::DefCfa(EBP, frame.cfa_offset()));
             self.base = EBP;
         }
+        if frame.got {
+            self.got_pointer(frame);
+        }
+    }
+
+    /// ebx = the address of the global offset table, as clang computes it:
+    /// `call` to the next instruction, `pop ebx` (the address of the
+    /// `pop`), `add ebx, _GLOBAL_OFFSET_TABLE_ + 3` (`R_386_GOTPC`, whose
+    /// field is 3 bytes after the `pop`).
+    fn got_pointer(&mut self, frame: &Frame) {
+        self.code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+        if self.base == ESP {
+            self.rule(Cfi::DefCfaOffset(frame.cfa_offset() + 4));
+        }
+        self.b(0x58 + EBX);
+        if self.base == ESP {
+            self.rule(Cfi::DefCfaOffset(frame.cfa_offset()));
+        }
+        self.rr(&[0x81], Alu::Add as u8, EBX);
+        let offset = self.code.len() as u32;
+        self.relocs.push(CodeReloc { offset, kind: RelocKind::I386GotPc, symbol: GOT_SYMBOL.into(), addend: 3 });
+        self.d(0);
+    }
+
+    /// `op reg, [ebx + disp32]`, the displacement relative to the global
+    /// offset table (`mov` of an entry, `lea` of an address).
+    fn got_relative(&mut self, op: u8, reg: u8, kind: RelocKind, sym: &str) {
+        self.b(op);
+        self.b(0x80 | (reg << 3) | EBX);
+        let offset = self.code.len() as u32;
+        self.relocs.push(CodeReloc { offset, kind, symbol: sym.into(), addend: 0 });
+        self.d(0);
     }
 
     /// Patches the jumps once every block has its place.

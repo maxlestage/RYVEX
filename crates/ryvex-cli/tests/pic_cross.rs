@@ -1,17 +1,22 @@
-//! Position-independent code on the Linux of RISC-V 64, LoongArch64,
-//! PowerPC64 LE and s390x, from the command line: `ryvex cc -fPIC -c` and
-//! `-fPIE -c` write objects with the relocations of the global offset table
-//! that the linkers expect, which ld.lld links (driven by clang) into shared
-//! libraries and executables of position without relocations of the text.
-//! The programs run under QEMU in user mode, with the dynamic loader and
-//! the C library of the target: a library of RYVEX used by a program of
-//! clang and the other way round, and libraries of both opened by
-//! `dlopen` from programs of both. RYVEX does not link for these targets
-//! itself: the system C compiler it links with makes code for this host.
+//! Position-independent code on the Linux of every architecture but x86-64
+//! and AArch64 (which `cc_driver.rs` checks), from the command line:
+//! `ryvex cc -fPIC -c` and `-fPIE -c` write objects with the relocations of
+//! the global offset table that the linkers expect, which ld.lld, or the
+//! `ld` of binutils for SPARC64 and the ELFv1 of PowerPC64, links (driven
+//! by clang) into shared libraries and executables of position without
+//! relocations of the text. The programs run under QEMU in user mode, with
+//! the dynamic loader and the C library of the target: a library of RYVEX
+//! used by a program of clang and the other way round, and libraries of
+//! both opened by `dlopen` from programs of both. Then `ryvex cc` links for
+//! the target itself (`-shared`, `-pie`, and an executable of fixed
+//! address), with the linker and the C library of the target.
 //!
 //! The C library, its headers and its dynamic loader are those of Debian's
 //! cross packages, under `/usr` or `$RYVEX_CROSS_ROOT/usr`; the tests are
-//! skipped, with a message, where something is missing.
+//! skipped, with a message, where something is missing. RISC-V 32 and the
+//! ELFv2 of big-endian PowerPC64 have no such C library: their objects are
+//! linked by ld.lld into a shared library, and into a static executable
+//! with a start of clang that runs under QEMU.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,13 +52,15 @@ fn works(tool: &str, args: &[&str]) -> bool {
 }
 
 /// A target: its triple, its QEMU, the clang to try first, what its
-/// linker needs, and the relocations (kind, symbol) the library must have.
+/// linker needs, the relocations (kind, symbol) the library must have, and
+/// the `ld` of binutils that links it, where ld.lld does not.
 struct Machine {
     triple: &'static str,
     qemu: &'static str,
     clangs: &'static [&'static str],
     link: &'static [&'static str],
     relocs: &'static [(&'static str, &'static str)],
+    gnu_ld: Option<&'static str>,
 }
 
 const CLANGS: &[&str] = &["clang-21", "clang", "clang-20", "clang-19", "clang-18"];
@@ -69,6 +76,7 @@ const RISCV64: Machine = Machine {
         ("R_RISCV_GOT_HI20", "stdout"),
         ("R_RISCV_CALL_PLT", "fflush"),
     ],
+    gnu_ld: None,
 };
 
 const LOONGARCH64: Machine = Machine {
@@ -82,6 +90,7 @@ const LOONGARCH64: Machine = Machine {
         ("R_LARCH_GOT_PC_HI20", "stdout"),
         ("R_LARCH_B26", "fflush"),
     ],
+    gnu_ld: None,
 };
 
 /// ld.lld writes the stubs of calls without a TOC with instructions of
@@ -98,6 +107,7 @@ const PPC64LE: Machine = Machine {
         ("R_PPC64_GOT16_HA", "stdout"),
         ("R_PPC64_REL24_NOTOC", "fflush"),
     ],
+    gnu_ld: None,
 };
 
 const S390X: Machine = Machine {
@@ -106,6 +116,100 @@ const S390X: Machine = Machine {
     clangs: CLANGS,
     link: &[],
     relocs: &[("R_390_GOTENT", "counter"), ("R_390_GOTENT", "stdout"), ("R_390_PLT32DBL", "fflush")],
+    gnu_ld: None,
+};
+
+/// The address of the global offset table in ebx, from a `call` to the
+/// next instruction.
+const I686: Machine = Machine {
+    triple: "i686-linux-gnu",
+    qemu: "qemu-i386",
+    clangs: CLANGS,
+    link: &[],
+    relocs: &[
+        ("R_386_GOTPC", "_GLOBAL_OFFSET_TABLE_"),
+        ("R_386_GOT32X", "counter"),
+        ("R_386_GOTOFF", "hidden_static"),
+        ("R_386_GOT32X", "stdout"),
+        ("R_386_PLT32", "fflush"),
+    ],
+    gnu_ld: None,
+};
+
+const ARMV7: Machine = Machine {
+    triple: "arm-linux-gnueabihf",
+    qemu: "qemu-arm",
+    clangs: CLANGS,
+    link: &[],
+    relocs: &[
+        ("R_ARM_GOT_PREL", "counter"),
+        ("R_ARM_MOVW_PREL_NC", "hidden_static"),
+        ("R_ARM_MOVT_PREL", "hidden_static"),
+        ("R_ARM_GOT_PREL", "stdout"),
+        ("R_ARM_CALL", "fflush"),
+    ],
+    gnu_ld: None,
+};
+
+/// The C library of MIPS asks for an executable stack.
+const MIPS64_RELOCS: &[(&str, &str)] = &[
+    ("R_MIPS_GPREL16", "lib_add"),
+    ("R_MIPS_GOT_DISP", "counter"),
+    ("R_MIPS_GOT_PAGE", "hidden_static"),
+    ("R_MIPS_GOT_OFST", "hidden_static"),
+    ("R_MIPS_GOT_DISP", "stdout"),
+    ("R_MIPS_CALL16", "fflush"),
+];
+
+const MIPS64EL: Machine = Machine {
+    triple: "mips64el-linux-gnuabi64",
+    qemu: "qemu-mips64el",
+    clangs: CLANGS,
+    link: &["-Wl,-z,execstack"],
+    relocs: MIPS64_RELOCS,
+    gnu_ld: None,
+};
+
+const MIPS64: Machine = Machine {
+    triple: "mips64-linux-gnuabi64",
+    qemu: "qemu-mips64",
+    clangs: CLANGS,
+    link: &["-Wl,-z,execstack"],
+    relocs: MIPS64_RELOCS,
+    gnu_ld: None,
+};
+
+/// The ELFv1 of glibc on big-endian PowerPC64 (clang's for the triple):
+/// the TOC pointer in r2, from the descriptor of the function.
+const PPC64_ELFV1: Machine = Machine {
+    triple: "powerpc64-linux-gnu",
+    qemu: "qemu-ppc64",
+    clangs: CLANGS,
+    link: &[],
+    relocs: &[
+        ("R_PPC64_GOT16_HA", "counter"),
+        ("R_PPC64_GOT16_LO_DS", "counter"),
+        ("R_PPC64_GOT16_HA", "stdout"),
+        ("R_PPC64_REL24 ", "fflush"),
+    ],
+    gnu_ld: Some("powerpc64-linux-gnu-ld"),
+};
+
+/// clang 21 has no SPARC; ld.lld does not link it.
+const SPARC64: Machine = Machine {
+    triple: "sparc64-linux-gnu",
+    qemu: "qemu-sparc64",
+    clangs: &["clang-18", "clang-19", "clang-20", "clang"],
+    link: &[],
+    relocs: &[
+        ("R_SPARC_PC22", "_GLOBAL_OFFSET_TABLE_"),
+        ("R_SPARC_PC10", "_GLOBAL_OFFSET_TABLE_"),
+        ("R_SPARC_GOT22", "counter"),
+        ("R_SPARC_GOT10", "counter"),
+        ("R_SPARC_GOT22", "stdout"),
+        ("R_SPARC_WPLT30", "fflush"),
+    ],
+    gnu_ld: Some("sparc64-linux-gnu-ld"),
 };
 
 /// What links and runs the programs of a target.
@@ -116,6 +220,10 @@ struct Cross {
     /// scripts of its C library name files under `/usr/TRIPLE/lib`.
     root: PathBuf,
     usr: PathBuf,
+    /// How clang runs the linker: `-fuse-ld=lld`, or `--ld-path=` the `ld`
+    /// of binutils, with the directory of the libraries it was built with.
+    linker: String,
+    ld_libs: Option<PathBuf>,
 }
 
 impl Cross {
@@ -124,10 +232,13 @@ impl Cross {
         let root = PathBuf::from(std::env::var("RYVEX_CROSS_ROOT").unwrap_or_else(|_| "/".into()));
         let usr = root.join("usr");
         let lib = usr.join(m.triple).join("lib");
+        let gnu_ld = m.gnu_ld.map(|ld| usr.join("bin").join(ld));
         let missing = if !works(m.qemu, &["--version"]) {
             Some(m.qemu.to_string())
         } else if !works("ld.lld", &["--version"]) || !works("readelf", &["--version"]) {
             Some("ld.lld or readelf".to_string())
+        } else if let Some(ld) = gnu_ld.as_ref().filter(|ld| !ld.is_file()) {
+            Some(format!("{} (binutils of the target)", ld.display()))
         } else if !lib.join("libc.so.6").exists()
             || !lib.join("libc.so").exists()
             || !usr.join(m.triple).join("include/stdio.h").exists()
@@ -162,15 +273,22 @@ impl Cross {
         // a sysroot of its own.
         std::fs::create_dir_all(dir.path("sysroot/usr")).unwrap();
         std::os::unix::fs::symlink(usr.join(m.triple).join("include"), dir.path("sysroot/usr/include")).unwrap();
-        Some(Cross { m, clang, root, usr })
+        let ld_libs = Some(usr.join(format!("lib/{}-linux-gnu", std::env::consts::ARCH))).filter(|d| d.is_dir());
+        let linker = match &gnu_ld {
+            Some(ld) => format!("--ld-path={}", ld.display()),
+            None => "-fuse-ld=lld".to_string(),
+        };
+        Some(Cross { m, clang, root, usr, linker, ld_libs })
     }
 
-    /// `ryvex cc --target=TRIPLE ARGS` in `dir`, which must succeed.
+    /// `ryvex cc --target=TRIPLE ARGS` in `dir`, which must succeed: it
+    /// links, where it does, with the C library of the root.
     fn ryvex(&self, dir: &TempDir, args: &[&str]) {
         let target = format!("--target={}", self.m.triple);
         let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
             .args(["cc", &target, "--sysroot", "sysroot"])
             .args(args)
+            .env("RYVEX_CROSS_ROOT", &self.root)
             .current_dir(&dir.0)
             .output()
             .unwrap();
@@ -179,16 +297,19 @@ impl Cross {
 
     /// clang for the target, linking with ld.lld against its C library.
     fn clang(&self, dir: &TempDir, args: &[&str]) {
-        let out = Command::new(self.clang)
+        let mut command = Command::new(self.clang);
+        command
             .arg(format!("--target={}", self.m.triple))
             .arg(format!("--gcc-toolchain={}", self.usr.display()))
             .arg(format!("--sysroot={}", self.root.display()))
-            .args(["-fuse-ld=lld", "-std=gnu17", "-w"])
+            .args([self.linker.as_str(), "-std=gnu17", "-w"])
             .args(self.m.link)
             .args(args)
-            .current_dir(&dir.0)
-            .output()
-            .unwrap();
+            .current_dir(&dir.0);
+        if let Some(libs) = &self.ld_libs {
+            command.env("LD_LIBRARY_PATH", libs);
+        }
+        let out = command.output().unwrap();
         assert!(out.status.success(), "{} {args:?}: {}", self.clang, String::from_utf8_lossy(&out.stderr));
     }
 
@@ -271,6 +392,16 @@ int main(int argc, char **argv) {
 
 const WANT: &str = "12 two 5 6\n7 1 16\nlib: x 7\n";
 
+/// A program of fixed address that calls the functions of a library.
+const PLAIN: &str = r#"#include <stdio.h>
+int lib_add(int, int);
+const char *lib_name(int);
+int main(void) {
+    printf("%d %s\n", lib_add(1, 2), lib_name(0));
+    return 0;
+}
+"#;
+
 fn shared_libraries(m: &'static Machine) {
     let dir = TempDir::new(&format!("pic-{}", m.triple));
     let Some(cross) = Cross::find(m, &dir) else { return };
@@ -319,6 +450,17 @@ fn shared_libraries(m: &'static Machine) {
             assert_eq!(got, (Some(0), "14 one 6 hidden\n".to_string()), "{} {exe} {lib}", m.triple);
         }
     }
+    // RYVEX links for the target itself: a library, a program of position
+    // that uses it, and a program of fixed address.
+    dir.write("plain.c", PLAIN);
+    cross.ryvex(&dir, &["-shared", "-O2", "lib.c", "-o", "libdriver.so"]);
+    assert!(!readelf(&dir, &["-dW", "libdriver.so"]).contains("TEXTREL"));
+    cross.ryvex(&dir, &["-pie", "-O2", "main.c", "-L.", "-ldriver", "-o", "main_driver"]);
+    assert!(readelf(&dir, &["-hW", "main_driver"]).contains("DYN"));
+    assert_eq!(cross.run(&dir, "main_driver", &[]), (Some(0), WANT.to_string()), "{} driver", m.triple);
+    cross.ryvex(&dir, &["-O0", "plain.c", "-L.", "-lclang", "-o", "plain"]);
+    assert!(readelf(&dir, &["-hW", "plain"]).contains("EXEC"));
+    assert_eq!(cross.run(&dir, "plain", &[]), (Some(0), "12 zero\n".to_string()), "{} plain", m.triple);
     eprintln!("{}: shared libraries and programs of position run with {}", m.triple, cross.clang);
 }
 
@@ -340,4 +482,157 @@ fn ppc64le_shared_libraries_and_programs_of_position() {
 #[test]
 fn s390x_shared_libraries_and_programs_of_position() {
     shared_libraries(&S390X);
+}
+
+#[test]
+fn i686_shared_libraries_and_programs_of_position() {
+    shared_libraries(&I686);
+}
+
+#[test]
+fn armv7_shared_libraries_and_programs_of_position() {
+    shared_libraries(&ARMV7);
+}
+
+#[test]
+fn ppc64_elfv1_shared_libraries_and_programs_of_position() {
+    shared_libraries(&PPC64_ELFV1);
+}
+
+#[test]
+fn mips64el_shared_libraries_and_programs_of_position() {
+    shared_libraries(&MIPS64EL);
+}
+
+#[test]
+fn mips64_shared_libraries_and_programs_of_position() {
+    shared_libraries(&MIPS64);
+}
+
+#[test]
+fn sparc64_shared_libraries_and_programs_of_position() {
+    shared_libraries(&SPARC64);
+}
+
+/// A target without a C library here: RYVEX's target, clang's, what clang
+/// needs to make code for it, the start of a program in clang's assembly
+/// (which calls `main`, then exits with what it returned), and the
+/// relocations the library must have.
+struct Bare {
+    ryvex: &'static str,
+    clang: &'static str,
+    flags: &'static [&'static str],
+    qemu: &'static str,
+    start: &'static str,
+    relocs: &'static [(&'static str, &'static str)],
+}
+
+const RISCV32: Bare = Bare {
+    ryvex: "riscv32",
+    clang: "riscv32-unknown-linux-gnu",
+    flags: &["-march=rv32imafd", "-mabi=ilp32d", "-mno-relax"],
+    qemu: "qemu-riscv32",
+    start: ".globl _start\n_start:\n call main\n li a7, 93\n ecall\n",
+    relocs: &[("R_RISCV_GOT_HI20", "counter"), ("R_RISCV_GOT_HI20", "names"), ("R_RISCV_PCREL_HI20", "hidden_static")],
+};
+
+const PPC64_ELFV2: Bare = Bare {
+    ryvex: "ppc64",
+    clang: "powerpc64-linux-gnu",
+    flags: &["-mabi=elfv2"],
+    qemu: "qemu-ppc64",
+    start: ".globl _start\n_start:\n stdu 1, -128(1)\n bl main\n nop\n li 0, 1\n sc\n",
+    relocs: &[("R_PPC64_REL16_HA", ".TOC."), ("R_PPC64_GOT16_HA", "counter"), ("R_PPC64_GOT16_LO_DS", "names")],
+};
+
+/// A library and a program that use no C library.
+const BARE_LIB: &str = r#"int counter = 1;
+static int hidden_static = 7;
+__attribute__((visibility("hidden"))) int helper(int x) { return x * 2; }
+static int (*fp)(int) = helper;
+const char *const names[] = {"zero", "one", "two"};
+int lib_add(int a, int b) { counter++; return a + b + hidden_static + fp(1); }
+const char *lib_name(int i) { return names[i]; }
+int *lib_counter(void) { return &counter; }
+int (*lib_fn(void))(int, int) { return lib_add; }
+"#;
+
+const BARE_MAIN: &str = r#"int lib_add(int, int);
+const char *lib_name(int);
+int *lib_counter(void);
+int (*lib_fn(void))(int, int);
+extern int counter;
+int main(void) {
+    int r = 0;
+    if (lib_add(1, 2) != 12) r |= 1;
+    if (lib_name(2)[0] != 't' || lib_name(1)[2] != 'e') r |= 2;
+    if (*lib_counter() != 2 || counter != 2) r |= 4;
+    if (lib_fn() != lib_add) r |= 8;
+    if (lib_fn()(3, 4) != 16 || counter != 3) r |= 16;
+    return 42 + r;
+}
+"#;
+
+/// Objects of position-independent code for a target without a C library
+/// here: the relocations of the global offset table, a shared library
+/// without relocations of the text, and a static executable that ld.lld
+/// links from them (filling the global offset table itself), which runs.
+fn bare(b: &Bare) {
+    let dir = TempDir::new(&format!("pic-{}", b.ryvex));
+    let target = format!("--target={}", b.clang);
+    let have = works(b.qemu, &["--version"]) && works("ld.lld", &["--version"]) && works("readelf", &["--version"]);
+    dir.write("start.c", &format!("__asm__(\"{}\");\n", b.start.escape_default()));
+    let start = dir.path("start.c");
+    let object = dir.path("start.o");
+    let clang = CLANGS.iter().copied().find(|c| {
+        let args = [target.as_str(), "-ffreestanding", "-fno-pic", "-c", start.to_str().unwrap(), "-o"];
+        Command::new(c).args(args).arg(&object).args(b.flags).output().is_ok_and(|o| o.status.success())
+    });
+    let (true, Some(_)) = (have, clang) else {
+        eprintln!("skipped: no {}, ld.lld, readelf or clang for {}", b.qemu, b.clang);
+        return;
+    };
+    dir.write("lib.c", BARE_LIB);
+    dir.write("main.c", BARE_MAIN);
+    let ryvex = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
+            .args(["cc", &format!("--target={}", b.ryvex)])
+            .args(args)
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ryvex cc {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    let lld = |args: &[&str]| {
+        let out = Command::new("ld.lld").args(args).current_dir(&dir.0).output().unwrap();
+        assert!(out.status.success(), "ld.lld {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    for level in ["-O0", "-O2"] {
+        ryvex(&["-fPIC", level, "-c", "lib.c", "-o", "lib.o"]);
+        ryvex(&["-fPIE", level, "-c", "main.c", "-o", "main.o"]);
+        if level == "-O0" {
+            let relocs = readelf(&dir, &["-rW", "lib.o"]);
+            for (kind, symbol) in b.relocs {
+                assert!(relocs.lines().any(|l| l.contains(kind) && l.contains(symbol)), "{kind} {symbol}:\n{relocs}");
+            }
+        }
+        lld(&["-shared", "lib.o", "-o", "lib.so"]);
+        assert!(!readelf(&dir, &["-dW", "lib.so"]).contains("TEXTREL"));
+        lld(&["-pie", "main.o", "lib.so", "-o", "main_pie"]);
+        assert!(!readelf(&dir, &["-dW", "main_pie"]).contains("TEXTREL"));
+        lld(&["-static", "start.o", "main.o", "lib.o", "-o", "main_static"]);
+        let status = Command::new(b.qemu).arg(dir.path("main_static")).status().unwrap();
+        assert_eq!(status.code(), Some(42), "{} {level}", b.ryvex);
+    }
+    eprintln!("{}: position-independent objects link and run", b.ryvex);
+}
+
+#[test]
+fn riscv32_position_independent_objects() {
+    bare(&RISCV32);
+}
+
+#[test]
+fn ppc64_elfv2_position_independent_objects() {
+    bare(&PPC64_ELFV2);
 }

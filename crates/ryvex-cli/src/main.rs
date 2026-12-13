@@ -10,6 +10,7 @@ mod cc;
 mod cdebug;
 mod compiler;
 mod counters;
+mod crosslink;
 mod dist;
 mod driver;
 mod fuzz;

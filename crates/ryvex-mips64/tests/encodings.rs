@@ -60,7 +60,7 @@ fn r(n: u8) -> Reg {
 
 /// A frame with a slot of 12 bytes and s0 saved.
 fn frame() -> Frame {
-    Frame { slot_offsets: vec![-48], spill_base: -48, saved: vec![S0], size: 64, outgoing: 0, home: 0 }
+    Frame { slot_offsets: vec![-48], spill_base: -48, saved: vec![S0], size: 64, outgoing: 0, home: 0, pic: false }
 }
 
 /// The code of instructions that follow the block 0, with every jump

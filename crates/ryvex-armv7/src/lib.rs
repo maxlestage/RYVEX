@@ -38,9 +38,14 @@
 //! # Relocations
 //!
 //! A call is a `bl` (`R_ARM_CALL`, 32 MiB either way), the address of a
-//! symbol a `movw` and a `movt` (`R_ARM_MOVW_ABS_NC`, `R_ARM_MOVT_ABS`): the
-//! executables are not position-independent. The branches inside a function
-//! reach 32 MiB: they never grow.
+//! symbol a `movw` and a `movt` (`R_ARM_MOVW_ABS_NC`, `R_ARM_MOVT_ABS`). The
+//! branches inside a function reach 32 MiB: they never grow.
+//! Position-independent code ([`ryvex_codegen::pic`], for shared libraries
+//! and executables of position) reads the address of a symbol another
+//! module may define from the global offset table, through a word after a
+//! branch over it that holds the address of its entry relative to the
+//! place (`R_ARM_GOT_PREL`), and computes the others from the address of
+//! the instruction (`R_ARM_MOVW_PREL_NC`, `R_ARM_MOVT_PREL`, `add` of pc).
 //!
 //! # System requests
 //!
@@ -143,13 +148,22 @@ impl RegInfo for Regs {
 /// [`Armv7`] adds to the object of the module (a function compiled alone
 /// must find it elsewhere).
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f)?.0)
+    Ok(compile(f, false, &|_| false)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
 /// the rules of its prologue and of its epilogues, its calls and its
 /// landing blocks.
-fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
+///
+/// Position-independent code (`pic`, see [`ryvex_codegen::pic`]) reads the
+/// address of a symbol for which `got` is true from the global offset
+/// table, through a word in the code that holds the address of its entry
+/// relative to the place (`R_ARM_GOT_PREL`, as clang writes it in its
+/// literal pools), and computes the others from the address of the
+/// instruction (`R_ARM_MOVW_PREL_NC`, `R_ARM_MOVT_PREL`). Calls stay
+/// `R_ARM_CALL`, which the linker sends through the PLT; nothing is kept
+/// in a register for them.
+fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
     }
@@ -157,6 +171,14 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     ryvex_codegen::results::refuse(f, "ARMv7", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaSym { dst, sym } = inst
+            && pic
+            && got(sym)
+        {
+            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+        }
+    }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // Every register the code names: the allocator counts those it writes,
     // not the scratch registers it only reloads into (d14 and d15 are saved
@@ -186,7 +208,7 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     let outgoing = if dynamic { lowered.outgoing.next_multiple_of(8) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(8);
     let home = f.stack_args().unwrap_or(0).next_multiple_of(8);
-    let frame = Frame { slot_offsets, spill_base, saved, size, dynamic, outgoing, home };
+    let frame = Frame { slot_offsets, spill_base, saved, size, dynamic, outgoing, home, pic };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     // Prologue: push {fp, lr}; fp = sp; the frame; the saved registers.
@@ -309,10 +331,12 @@ impl Backend for Armv7 {
         // The code of each function is kept between builds: it reads the
         // function alone, as the narrowing of the sizes and the helpers made it.
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "armv7-linux");
+        let pic = ryvex_codegen::pic::current().model.is_relocatable();
+        let got = ryvex_codegen::pic::through_got_of(module);
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile(f)))
+            .map(|f| reuse.unwinding(f, || compile(f, pic, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -485,7 +509,7 @@ b4:
     fn calls_and_landing_blocks() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile(&f).unwrap();
+        let (compiled, u) = compile(&f, false, &|_| false).unwrap();
         // @first, @second, __cxa_end_cleanup.
         assert_eq!(u.calls.len(), 3);
         for c in &u.calls {

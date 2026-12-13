@@ -45,6 +45,13 @@
 //! architecture), whose structure is the two `i64` the IR writes and reads;
 //! `getrandom`.
 //!
+//! # Position-independent code
+//!
+//! As on RISC-V 64 ([`ryvex_codegen::pic`]): the address of a symbol another
+//! module may define is read from the global offset table (`auipc`,
+//! `R_RISCV_GOT_HI20`, then `lw`); the others are relative to the
+//! instruction in every model, and calls are `R_RISCV_CALL_PLT`.
+//!
 //! Neither the Swift convention nor unwinding is compiled for RISC-V 32.
 //!
 //! # Builds that reuse
@@ -176,6 +183,15 @@ impl RegInfo for Regs {
 /// [`Rv32`] adds to the object of the module (a function compiled alone
 /// must find it elsewhere).
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    compile(f, &|_| false)
+}
+
+/// [`compile_function`]; the address of a symbol for which `got` is true
+/// is read from the global offset table (position-independent code, see
+/// [`ryvex_codegen::pic`]): an `auipc` to its entry (`R_RISCV_GOT_HI20`)
+/// and an `lw`, as on RISC-V 64. The other addresses are relative to the
+/// instruction in every model, and calls are `R_RISCV_CALL_PLT`.
+fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for RISC-V 32", f.name)));
     }
@@ -183,6 +199,13 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     ryvex_codegen::results::refuse(f, "RISC-V 32", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaSym { dst, sym } = inst
+            && got(sym)
+        {
+            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+        }
+    }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, below s0 (the stack pointer at the entry): ra, the caller's
     // s0, saved registers, slots, spills, each in 8 bytes; the outgoing
@@ -308,8 +331,9 @@ impl Backend for Rv32 {
         // The code of each function is kept between builds: it reads the
         // function alone, as the narrowing of the sizes and the helpers made it.
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "riscv32-linux");
+        let got = ryvex_codegen::pic::through_got_of(module);
         let functions =
-            module.functions.iter().map(|f| reuse.plain(f, || compile_function(f))).collect::<Result<Vec<_>>>()?;
+            module.functions.iter().map(|f| reuse.plain(f, || compile(f, &got))).collect::<Result<Vec<_>>>()?;
         Ok(Object { arch: Arch::Riscv32, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
     }
 }

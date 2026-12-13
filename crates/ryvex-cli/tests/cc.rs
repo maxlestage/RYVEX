@@ -316,7 +316,7 @@ int main(void) {
 /// the headers of the host stand in, with the byte order of the target; a
 /// program that uses nothing from the library is a static executable, which
 /// runs under qemu; one that uses it is an object with `-c`, and refused
-/// with the reason otherwise.
+/// with the reason otherwise when the C library of the target is missing.
 #[test]
 fn linux_on_other_architectures() {
     if !Path::new("/usr/include/endian.h").exists() {
@@ -357,8 +357,18 @@ fn linux_on_other_architectures() {
         }
         done(&dir, &["hello.c", "--target", target, "-c"]);
         assert_eq!(&dir.read("hello.o")[..4], b"\x7fELF");
-        let message = refused(&dir, &["hello.c", "--target", target]);
+        // Without the C library of the target (a root of its system that
+        // has none), the reason; with it, `tests/pic_cross.rs` links.
+        let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
+            .args(["cc", "hello.c", "--target", target])
+            .env("RYVEX_CROSS_ROOT", &dir.0)
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{target}: linked without a C library");
+        let message = String::from_utf8_lossy(&out.stderr);
         assert!(message.contains("hello.c uses the C library (printf)"), "{target}: {message}");
+        assert!(message.contains("no C library of the target"), "{target}: {message}");
         assert!(message.contains(&format!("link the object with the C library of {target}")), "{target}: {message}");
     }
 }
