@@ -167,6 +167,96 @@ pub fn tls_address(name: &str, symbol: &str) -> CompiledFunction {
     function(name.into(), &words, vec![reloc(4, RelocKind::A64TlsLeHi12), reloc(8, RelocKind::A64TlsLeLo12)])
 }
 
+/// `movz xd, #imm`.
+fn movz(rd: u32, imm: u32) -> u32 {
+    0xd280_0000 | (imm & 0xffff) << 5 | rd
+}
+
+const SVC_0: u32 = 0xd400_0001;
+/// `msr tpidr_el0, x0`.
+const MSR_TPIDR_EL0_X0: u32 = 0xd51b_d040;
+/// `dmb ishst`: the stores before it are seen before those after it.
+const DMB_ISHST: u32 = 0xd503_3abf;
+
+/// A function that makes the system call `nr` with its arguments, which
+/// are where the system takes them.
+fn syscall(name: &str, nr: u32) -> CompiledFunction {
+    function(name.into(), &[movz(8, nr), SVC_0, RET], vec![])
+}
+
+/// `__ryvex_thread_spawn(stack_top, entry, arg, tls, ctid)`: `clone`
+/// (flags, stack, parent's tid, tls, ctid); the new thread finds the entry
+/// and its argument in x9 and x10, which the system call keeps.
+fn spawn(name: &str) -> CompiledFunction {
+    let flags = ryvex_codegen::threads::CLONE_FLAGS;
+    let words = [
+        mov(9, 1),  // the entry
+        mov(10, 2), // its argument
+        mov(1, 0),  // the stack
+        movz(2, 0), // no parent's tid
+        movz(0, flags & 0xffff),
+        0xf2a0_0000 | (flags >> 16) << 5, // movk x0, #(flags >> 16), lsl #16
+        movz(8, 220),                     // clone
+        SVC_0,
+        0xb400_0040, // cbz x0, the new thread (2 instructions further)
+        RET,
+        // The new thread.
+        mov(0, 10),
+        movz(29, 0),
+        0xd63f_0120, // blr x9
+        movz(0, 0),
+        movz(8, 93), // exit, of this thread
+        SVC_0,
+        0xd420_0000, // brk #0
+    ];
+    function(name.into(), &words, vec![])
+}
+
+/// The functions of [`ryvex_codegen::threads`] in the machine code of
+/// AArch64 Linux, if `name` is one: the atomic operations are those of
+/// [`atomic`], the thread pointer is `tpidr_el0`.
+pub fn helper(name: &str) -> Option<CompiledFunction> {
+    if let Some((op, size)) = ryvex_codegen::threads::atomic_of_name(name) {
+        let op = *Atomic::ALL.iter().find(|a| a.name() == op)?;
+        return Some(atomic(op, size));
+    }
+    Some(match name.strip_prefix("__ryvex_thread_")? {
+        "self" => function(name.into(), &[MRS_X0_TPIDR_EL0, RET], vec![]),
+        "set_self" => function(name.into(), &[MSR_TPIDR_EL0_X0, movz(0, 0), RET], vec![]),
+        "spawn" => spawn(name),
+        "futex" => syscall(name, 98),
+        "map" => {
+            // mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0)
+            let words = [
+                mov(1, 0),
+                movz(0, 0),
+                movz(2, 3),
+                movz(3, 0x4022),
+                0x9280_0004, // movn x4, #0: -1
+                movz(5, 0),
+                movz(8, 222),
+                SVC_0,
+                RET,
+            ];
+            function(name.into(), &words, vec![])
+        }
+        "protect" => syscall(name, 226),
+        "yield" => syscall(name, 124),
+        "publish" => function(name.into(), &[DMB_ISHST, RET], vec![]),
+        _ => return None,
+    })
+}
+
+/// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
+/// `module` calls.
+pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> ryvex_codegen::Result<()> {
+    for name in ryvex_codegen::threads::needed(module) {
+        let f = helper(&name).ok_or_else(|| ryvex_codegen::Error(format!("{name} is not a function RYVEX knows")))?;
+        obj.functions.push(f);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,6 +284,24 @@ mod tests {
         // The branch of a failed comparison lands on `clrex`.
         assert_eq!(cas[3 + 6], CLREX);
         assert_eq!(words(&atomic(Atomic::Fence, 0)), [0xd5033bbf, RET]);
+    }
+
+    #[test]
+    fn threads() {
+        let w = |name: &str| words(&helper(name).unwrap());
+        assert_eq!(w("__ryvex_thread_self"), [0xd53bd040, RET]);
+        // msr tpidr_el0, x0; mov x0, #0
+        assert_eq!(w("__ryvex_thread_set_self"), [0xd51bd040, 0xd2800000, RET]);
+        // mov x8, #98; svc #0
+        assert_eq!(w("__ryvex_thread_futex"), [0xd2800c48, 0xd4000001, RET]);
+        // mov x3, #0x4022; mov x8, #222
+        assert_eq!(w("__ryvex_thread_map")[3], 0xd2880443);
+        assert_eq!(w("__ryvex_thread_map")[6], 0xd2801bc8);
+        let spawn = w("__ryvex_thread_spawn");
+        // mov x0, #0xf00; movk x0, #0x2d, lsl #16; mov x8, #220
+        assert_eq!(spawn[4..7], [0xd281e000, 0xf2a005a0, 0xd2801b88]);
+        assert_eq!(w("__ryvex_atomic_cas_8"), words(&atomic(Atomic::CompareSwap, 8)));
+        assert!(helper("__ryvex_thread_other").is_none());
     }
 
     #[test]

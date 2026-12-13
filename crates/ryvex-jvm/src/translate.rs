@@ -21,8 +21,9 @@
 //!   NaN giving 0, which is what the casts of the IR do.
 //! - Classes are initialized at the first `new`, static call or static
 //!   field access from outside the class and its subclasses (JVMS 5.5).
-//! - `monitorenter` and `monitorexit` only check their operand: there is
-//!   one thread.
+//! - `monitorenter` and `monitorexit` only check their operand in a
+//!   program of one thread; with threads, they take and leave the monitor
+//!   of the object (see `threads`).
 
 use crate::Error;
 use crate::bytecode::{self as bc, Insn};
@@ -96,6 +97,32 @@ pub(crate) fn method(w: &World<'_>, class: &Rc<ClassInfo>, index: usize) -> Resu
         Body::Missing => return Err(Error::new(format!("{shown} is a native method, which is not supported"))),
         Body::Cut(why) => {
             return Err(Error::new(format!("{shown} is not supported: {why}")));
+        }
+        Body::Code if w.threads && m.access & cf::ACC_SYNCHRONIZED != 0 => {
+            // The method holds the monitor around a call of its body.
+            let body = format!("{name}.$locked");
+            let (c, made) = (class.clone(), body.clone());
+            w.request(&body, move |w| {
+                let m = &c.methods[index];
+                let (params, ret) = ir_signature(&m.desc, m.is_static());
+                let mut f = Fb::new(w, &made, &params, ret, true);
+                f.method = (m.name.clone(), m.desc.clone());
+                f.class = c.name.clone();
+                let file = w.file(c.file.expect("bytecode comes from a class file"))?;
+                code(w, &f, &c, file, &file.methods[index])?;
+                Ok(f.finish())
+            });
+            let lock = if m.is_static() { f.class_ptr(&class.name) } else { f.param(0) };
+            f.h("monitor.enter", &[lock]);
+            let args: Vec<_> = (0..params.len()).map(|i| f.param(i)).collect();
+            let (result, e) = f.try_call(&body, &args, ret);
+            let (_, left) = f.try_call(&w.helper("monitor.exit"), &[lock], None);
+            let e = f.select(left.ne(0), left, e);
+            f.if_(e.ne(0), || f.throw(e));
+            match ret {
+                Some(_) => f.ret(result),
+                None => f.ret_void(),
+            }
         }
         Body::Code => {
             let file = w.file(class.file.expect("bytecode comes from a class file"))?;
@@ -379,8 +406,14 @@ impl<'a> Tx<'a> {
         }
         let f = self.f;
         let (first, done) = (f.block(), f.block());
-        let state = f.addr(class.statics_symbol()).load(I8, 0);
-        f.br(state.ne(1), first, done);
+        let statics = f.addr(class.statics_symbol());
+        if self.w.threads {
+            // 3 once done (see `World::init_fn`), read in the order of the
+            // stores of the thread that initialized the class.
+            f.br(crate::threads::load(f, 1, statics).ne(3), first, done);
+        } else {
+            f.br(statics.load(I8, 0).ne(1), first, done);
+        }
         f.switch_to(first);
         let (_, exc) = f.try_call(&self.w.init_fn(class), &[], None);
         self.check(exc)?;
@@ -653,10 +686,25 @@ impl<'a> Tx<'a> {
             self.null_check(object)?;
             object
         };
+        // With threads, a volatile field is read and written atomically,
+        // in a sequentially consistent order.
+        let volatile = self.w.threads
+            && owner
+                .file
+                .and_then(|i| self.w.file(i).ok())
+                .is_some_and(|c| c.fields.iter().any(|x| x.name == name && x.access & cf::ACC_VOLATILE != 0));
         match value {
             Some(v) => {
                 let v = if field.ty == JType::Boolean { v & 1 } else { v };
-                base.store(offset, v.trunc(storage));
+                if volatile {
+                    crate::threads::store_typed(f, base.offset(offset as i64), v.trunc(storage));
+                } else {
+                    base.store(offset, v.trunc(storage));
+                }
+            }
+            None if volatile => {
+                let v = crate::threads::load_typed(f, storage, base.offset(offset as i64));
+                self.push(widen(v, field.ty.unsigned()))
             }
             None => self.push(widen(base.load(storage, offset), field.ty.unsigned())),
         }
@@ -1158,6 +1206,12 @@ impl<'a> Tx<'a> {
     fn insn(&mut self, x: &Insn) -> Res<bool> {
         let f = self.f;
         let a = x.a;
+        // With threads, a branch back is where a thread stops for a
+        // collection (see `threads`).
+        let switch = matches!(x.op, bc::TABLESWITCH | bc::LOOKUPSWITCH);
+        if self.w.threads && (x.is_branch() || switch) && ((a as u32) <= x.pc || x.cases.iter().any(|c| c.1 <= x.pc)) {
+            crate::threads::poll(f);
+        }
         match x.op {
             0x00 => {}
             0x01 => self.push(f.null()),
@@ -1412,6 +1466,13 @@ impl<'a> Tx<'a> {
                 if !self.method.descriptor.ends_with('V') {
                     return self.err("a return without a value in a method that has a result");
                 }
+                // What a constructor wrote in final fields is seen by the
+                // threads its object reaches.
+                let finals =
+                    self.file.fields.iter().any(|x| x.access & (cf::ACC_FINAL | cf::ACC_STATIC) == cf::ACC_FINAL);
+                if self.w.threads && self.method.name == "<init>" && finals {
+                    crate::threads::publish(f);
+                }
                 f.ret_void();
                 return Ok(true);
             }
@@ -1476,6 +1537,11 @@ impl<'a> Tx<'a> {
             0xc2 | 0xc3 => {
                 let object = self.pop(Ptr)?;
                 self.null_check(object)?;
+                if self.w.threads && x.op == 0xc2 {
+                    f.h("monitor.enter", &[object]);
+                } else if self.w.threads {
+                    self.helper("monitor.exit", &[object], None)?;
+                }
             }
             bc::MULTIANEWARRAY => {
                 let class = self.class_at(a)?;

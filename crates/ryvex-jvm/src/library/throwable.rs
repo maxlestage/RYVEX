@@ -116,6 +116,12 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             .method("printStackTrace", "()V", |f| {
                 f.h("trace", &[f.param(0)]);
                 f.ret_void()
+            })
+            .method("printStackTrace", "(Ljava/io/PrintStream;)V", |f| {
+                let stream = f.param(1);
+                f.null_check(stream);
+                f.h("trace_to", &[f.param(0), f.get(stream, "java/io/PrintStream", "fd")]);
+                f.ret_void()
             });
     }
     if name == "java/lang/AssertionError" {

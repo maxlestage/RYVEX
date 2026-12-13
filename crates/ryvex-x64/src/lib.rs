@@ -3,6 +3,7 @@
 //! and what macOS changes to it (see [`darwin`]).
 
 pub mod darwin;
+pub mod helpers;
 pub mod inst;
 pub mod lower;
 pub mod win64;
@@ -255,6 +256,7 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let returns = main.ret.is_some();
     let mut obj = X64.compile(&module)?;
     obj.functions.insert(0, start(returns));
+    helpers::add_needed(&module, &mut obj)?;
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
 

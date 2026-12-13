@@ -23,6 +23,7 @@
 
 use crate::emit::{Fb, V};
 use crate::world::Gen;
+
 use ryvex_ir::Type::{I8, I16, I32, I64, Ptr};
 
 pub(crate) enum Subst {
@@ -41,7 +42,6 @@ const UNSAFE: &str = "jdk/internal/misc/Unsafe";
 const THREAD: &str = "java/lang/Thread";
 const TLR: &str = "java/util/concurrent/ThreadLocalRandom";
 const THREAD_LOCAL: &str = "java/lang/ThreadLocal";
-const ANOTHER_THREAD: &str = "starting a thread (java.lang.Thread): a program has one, the main thread";
 const SECURE_RANDOM: &str = "the random numbers of the system (java.security.SecureRandom)";
 
 /// The static fields of the JDK that have their value here, without the
@@ -120,10 +120,13 @@ pub(crate) fn companion(class: &str) -> bool {
 
 /// The instance fields a class of the JDK is given beside its own, for
 /// what is put in the place of its methods: a `ThreadLocal` holds its
-/// value, there being one thread (see [`method`]).
-pub(crate) fn extra_fields(class: &str) -> &'static [(&'static str, &'static str)] {
+/// value when there is one thread (see [`method`]); with threads, a
+/// `Thread` holds its block (see `threads`) and the values of the
+/// `ThreadLocal`s, keys and values in turn.
+pub(crate) fn extra_fields(class: &str, threads: bool) -> &'static [(&'static str, &'static str)] {
     match class {
         THREAD_LOCAL => &[("$value", "Ljava/lang/Object;"), ("$present", "Z")],
+        THREAD if threads => &[("$native", "J"), ("$locals", "[Ljava/lang/Object;")],
         _ => &[],
     }
 }
@@ -361,10 +364,29 @@ pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static s
 ///   program; `ThreadLocalRandom` calls it only when a property that is
 ///   not set asks for it.
 ///
+/// - `java.lang.ClassLoader`, which the constructor of `Thread` names for
+///   the class loader of the system, never asked for (there are no class
+///   loaders; [`with_threads`]).
+///
+/// - `jdk.internal.vm.ThreadContainers`, which keeps the containers of
+///   threads in weak references, and `SharedThreadContainer`, which
+///   reaches into `java.lang`: containers only start threads here (see
+///   [`with_threads`]).
+///
+/// - `Thread$ThreadIdentifiers` and `Thread$ThreadNumbering`: the counters
+///   of the identifiers and the names of new threads, which ask `Unsafe`
+///   for the place of their static field: their `next` is put in its
+///   place (see [`with_threads`]).
+///
 /// - `java.util.Tripwire` and `java.util.stream.Tripwire`: `ENABLED`,
 ///   from the property `org.openjdk.java.util.stream.tripwire`; their
 ///   `trip`, which reports through a logger, is then never called.
 const ZERO_INITIALIZER: &[&str] = &[
+    "java/lang/ClassLoader",
+    "java/lang/Thread$ThreadIdentifiers",
+    "java/lang/Thread$ThreadNumbering",
+    "jdk/internal/vm/SharedThreadContainer",
+    "jdk/internal/vm/ThreadContainers",
     "java/lang/invoke/VarHandle",
     "java/security/SecureRandom",
     "java/util/Arrays$LegacyMergeSort",
@@ -380,8 +402,11 @@ pub(crate) fn zero_initializer(class: &str) -> bool {
 }
 
 /// What stands for the method `name` `desc` of the class `class` of the
-/// JDK, if not its bytecode.
-pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
+/// JDK, if not its bytecode; `threads` when the program starts threads.
+pub(crate) fn method(class: &str, name: &str, desc: &str, threads: bool) -> Option<Subst> {
+    if let Some(subst) = if threads { with_threads(class, name, desc) } else { one_thread(class, name, desc) } {
+        return subst;
+    }
     Some(match (class, name, desc) {
         (_, "<clinit>", _) if ZERO_INITIALIZER.contains(&class) => Native(|f| f.ret_void()),
         (_, "<clinit>", _) if no_initializer(class) => Native(|f| f.ret_void()),
@@ -425,7 +450,7 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
         _ if class.starts_with("java/util/stream/")
             && matches!(name, "opEvaluateParallel" | "opEvaluateParallelLazy" | "evaluateParallel") =>
         {
-            Native(|f| f.unsupported("parallel streams (java.util.stream): a program has one thread"))
+            Native(|f| f.unsupported("parallel streams (java.util.stream): the pool of their threads (ForkJoinPool)"))
         }
         ("java/util/Tripwire" | "java/util/stream/Tripwire", "trip", _) => {
             Native(|f| f.unsupported("the tripwire of java.util.stream"))
@@ -532,7 +557,8 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
         // The access to memory behind atomics, `java.util.Random`,
         // `ConcurrentHashMap` and `ThreadLocal` (see `atomics`): the
         // object of `Unsafe` is a constant; the loads, stores and atomic
-        // operations on an object and an offset are those of one thread;
+        // operations on an object and an offset are those of one thread,
+        // or of the machine with threads;
         // the arrays are laid out as here.
         ("jdk/internal/misc/Unsafe", "getUnsafe", "()Ljdk/internal/misc/Unsafe;") => {
             Native(|f| match f.w.constant_object("jvm.unsafe", UNSAFE) {
@@ -702,7 +728,8 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
         ("java/util/Formatter$FormatSpecifier", "printDateTime", _) => {
             Native(|f| f.unsupported("dates and times in a format (%t, java.util.Formatter)"))
         }
-        // A `ThreadLocal` of the one thread there is: its value is a field
+        // A `ThreadLocal` of a program of one thread (with threads, see
+        // `with_threads`): its value is a field
         // of its own (see [`extra_fields`]), not an entry of a map of the
         // thread whose keys are weak references. Those of the carrier of
         // a virtual thread are those of the thread itself.
@@ -727,8 +754,8 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
         (THREAD_LOCAL, "isPresent" | "isCarrierThreadLocalPresent", "()Z") => {
             Native(|f| f.ret(f.get(f.param(0), THREAD_LOCAL, "$present").zext(I32)))
         }
-        // The one thread of a program, the main one, which the virtual
-        // machine makes before `main` runs; no other is made.
+        // The one thread of a program that starts none, the main one,
+        // which the virtual machine makes before `main` runs.
         (THREAD, "currentThread" | "currentCarrierThread", "()Ljava/lang/Thread;") => Native(main_thread),
         (THREAD, "getThreads", "()[Ljava/lang/Thread;") => Native(|f| {
             let threads = f.h("array", &[f.class_ptr("[Ljava/lang/Thread;"), f.i32(1)]);
@@ -737,6 +764,16 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
             f.ret(threads)
         }),
         (THREAD, "registerNatives", "()V") => Native(|f| f.ret_void()),
+        // Its task: the JDK runs it with the bindings of scoped values,
+        // which are not supported.
+        (THREAD, "run", "()V") => Native(|f| {
+            let holder = f.get(f.param(0), THREAD, "holder");
+            let task = f.get(holder, "java/lang/Thread$FieldHolder", "task");
+            f.if_(task.ne(0), || {
+                f.icall("java/lang/Runnable", "run", "()V", &[task]);
+            });
+            f.ret_void()
+        }),
         (THREAD, "yield" | "onSpinWait" | "yield0" | "clearInterruptEvent", "()V") => Native(|f| f.ret_void()),
         // What the virtual machine keeps of a thread besides its fields:
         // its interruption, its priority and its name, which the fields
@@ -748,12 +785,8 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
         (THREAD, "getStackTrace0" | "dumpThreads", _) => {
             Native(|f| f.unsupported("the stack of a thread (Thread.getStackTrace)"))
         }
-        (THREAD, "<init>" | "start" | "start0", _) => Cut(ANOTHER_THREAD),
         // What only a virtual thread reaches, of which there are none.
         (THREAD, "virtualThreadGroup", _) => Native(|f| f.unsupported("virtual threads")),
-        (THREAD, "sleep" | "sleepNanos" | "sleep0" | "join", _) => {
-            Cut("waiting (Thread.sleep, Thread.join): a program has one thread, which does not wait")
-        }
         _ if class.starts_with("java/lang/reflect/") || class.starts_with("java/lang/invoke/") => {
             Cut("reflection (java.lang.reflect, java.lang.invoke)")
         }
@@ -765,6 +798,252 @@ pub(crate) fn method(class: &str, name: &str, desc: &str) -> Option<Subst> {
         }
         _ => return None,
     })
+}
+
+/// What a program for one thread has in the place of what starts a thread
+/// or waits for one: the program is translated again for several when it
+/// reaches it (see `threads`). `Some(None)` for the bytecode.
+fn one_thread(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
+    let wants: Gen = |f| {
+        f.w.wants_threads.set(true);
+        f.trap()
+    };
+    Some(match (class, name, desc) {
+        (THREAD, "<init>" | "start" | "start0" | "sleep" | "sleepNanos" | "sleep0" | "sleepNanos0" | "join", _)
+        | ("java/lang/Object", "wait" | "notify" | "notifyAll", _) => Some(Native(wants)),
+        _ => return None,
+    })
+}
+
+/// What a program with threads has in the place of the bytecode of the
+/// JDK, where it differs from one thread (see `threads`). `Some(None)` for
+/// the bytecode.
+fn with_threads(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
+    const LOCK_SUPPORT: &str = "java/util/concurrent/locks/LockSupport";
+    Some(Some(match (class, name, desc) {
+        (THREAD, "<init>" | "start" | "join" | "sleep", _) if desc != "(Ljdk/internal/vm/ThreadContainer;)V" => {
+            return Some(None);
+        }
+        // A thread started in a container of threads: the containers of
+        // the JDK only count and list their threads.
+        (THREAD, "start", _) => Native(|f| {
+            f.scall(THREAD, "start", "()V", &[f.param(0)]);
+            f.ret_void()
+        }),
+        (
+            "jdk/internal/vm/ThreadContainer" | "jdk/internal/vm/SharedThreadContainer",
+            "start",
+            "(Ljava/lang/Thread;)V",
+        ) => Native(|f| {
+            f.null_check(f.param(1));
+            f.scall(THREAD, "start", "()V", &[f.param(1)]);
+            f.ret_void()
+        }),
+        // The container of the threads of a pool (`ThreadPoolExecutor`):
+        // an object that keeps its name, made without its constructor,
+        // whose initializer, which reaches into `java.lang`, is not run.
+        ("jdk/internal/vm/SharedThreadContainer", "create", _) => Native(|f| {
+            const SHARED: &str = "jdk/internal/vm/SharedThreadContainer";
+            if let Ok(c) = f.w.class(SHARED) {
+                f.w.instantiate(&c);
+            }
+            let container = f.h("new", &[f.class_ptr(SHARED)]);
+            let name = f.param(f.method.1.matches(';').count() - 2);
+            f.put(container, SHARED, "name", name);
+            f.ret(container)
+        }),
+        ("jdk/internal/vm/SharedThreadContainer", "onStart" | "onExit" | "close", _) => Native(|f| f.ret_void()),
+        ("jdk/internal/vm/SharedThreadContainer", "threads", _) => {
+            Native(|f| f.unsupported("the threads of a container (jdk.internal.vm.SharedThreadContainer)"))
+        }
+        ("jdk/internal/vm/ThreadContainers", "registerContainer", _) => Native(|f| f.ret(f.null())),
+        ("jdk/internal/vm/ThreadContainers", "deregisterContainer", _) => Native(|f| f.ret_void()),
+        ("jdk/internal/vm/ThreadContainers", "root", _) => {
+            Native(|f| f.unsupported("the root container of threads (jdk.internal.vm.ThreadContainers)"))
+        }
+        (THREAD, "start0", "()V") => Native(|f| {
+            const HOLDER: &str = "java/lang/Thread$FieldHolder";
+            let this = f.param(0);
+            let holder = f.get(this, THREAD, "holder");
+            // Alive and runnable (`JVMTI_THREAD_STATE_ALIVE | RUNNABLE`).
+            let (status, _) = f.field_at(HOLDER, "threadStatus");
+            crate::threads::store(f, 4, holder.offset(status as i64), f.i64(5));
+            let (eetop, _) = f.field_at(THREAD, "eetop");
+            crate::threads::store(f, 8, this.offset(eetop as i64), f.i64(1));
+            f.h("thread.start", &[this]);
+            f.ret_void()
+        }),
+        (THREAD, "currentThread" | "currentCarrierThread", "()Ljava/lang/Thread;") => {
+            Native(|f| f.ret(f.h("thread.current", &[])))
+        }
+        (THREAD, "sleepNanos" | "sleepNanos0" | "sleep0", "(J)V") => Native(|f| {
+            f.h("thread.sleep", &[f.param(0)]);
+            f.ret_void()
+        }),
+        (THREAD, "yield0", "()V") => Native(|f| {
+            crate::threads::yield_now(f);
+            f.ret_void()
+        }),
+        (THREAD, "interrupt0", "()V") => Native(|f| {
+            f.h("thread.interrupt", &[f.param(0)]);
+            f.ret_void()
+        }),
+        (THREAD, "holdsLock", "(Ljava/lang/Object;)Z") => Native(|f| {
+            f.null_check(f.param(0));
+            f.ret(f.h("monitor.holds", &[f.param(0)]))
+        }),
+        (THREAD, "getThreads", _) => Native(|f| f.unsupported("the list of the threads (Thread.getAllStackTraces)")),
+        // There are no class loaders: a thread has none for its context
+        // unless the program sets one.
+        (THREAD, "getContextClassLoader", "()Ljava/lang/ClassLoader;") => {
+            Native(|f| f.ret(f.get(f.param(0), THREAD, "contextClassLoader")))
+        }
+        ("java/lang/ClassLoader", "getSystemClassLoader", _) => {
+            Native(|f| f.unsupported("class loaders (ClassLoader.getSystemClassLoader)"))
+        }
+        ("java/lang/Thread$ThreadIdentifiers", "next", "()J") => Native(crate::threads::next_id),
+        ("java/lang/Thread$ThreadNumbering", "next", "()I") => Native(crate::threads::next_number),
+        // Waiting, through `Unsafe`.
+        (UNSAFE, "park", "(ZJ)V") => Native(|f| {
+            f.h("thread.park", &[f.param(1).zext(I32), f.param(2)]);
+            f.ret_void()
+        }),
+        (UNSAFE, "unpark", "(Ljava/lang/Object;)V") => Native(|f| {
+            f.if_(f.param(1).ne(0), || {
+                f.h("thread.unpark", &[f.param(1)]);
+            });
+            f.ret_void()
+        }),
+        (LOCK_SUPPORT, "park", "()V" | "(Ljava/lang/Object;)V") => Native(|f| {
+            f.h("thread.park", &[f.i32(0), f.i64(0)]);
+            f.ret_void()
+        }),
+        (LOCK_SUPPORT, "parkNanos", "(J)V" | "(Ljava/lang/Object;J)V") => Native(|f| {
+            let nanos = f.param(f.method.1.matches(';').count());
+            f.if_(nanos.sgt(0), || {
+                f.h("thread.park", &[f.i32(0), nanos]);
+            });
+            f.ret_void()
+        }),
+        (LOCK_SUPPORT, "parkUntil", "(J)V" | "(Ljava/lang/Object;J)V") => Native(|f| {
+            let deadline = f.param(f.method.1.matches(';').count());
+            f.h("thread.park", &[f.i32(1), deadline]);
+            f.ret_void()
+        }),
+        (LOCK_SUPPORT, "unpark", "(Ljava/lang/Thread;)V") => Native(|f| {
+            f.if_(f.param(0).ne(0), || {
+                f.h("thread.unpark", &[f.param(0)]);
+            });
+            f.ret_void()
+        }),
+        // What blocks a thread of a pool: here no pool makes up for it.
+        // The class is not initialized for it: its pools are refused.
+        ("java/util/concurrent/ForkJoinPool", "<clinit>", _) => Native(|f| f.ret_void()),
+        (
+            "java/util/concurrent/ForkJoinPool",
+            "managedBlock",
+            "(Ljava/util/concurrent/ForkJoinPool$ManagedBlocker;)V",
+        ) => Native(|f| {
+            const BLOCKER: &str = "java/util/concurrent/ForkJoinPool$ManagedBlocker";
+            let blocker = f.param(0);
+            f.null_check(blocker);
+            f.loop_(|| {
+                f.if_(f.icall(BLOCKER, "isReleasable", "()Z", &[blocker]).ne(0), || f.break_());
+                f.if_(f.icall(BLOCKER, "block", "()Z", &[blocker]).ne(0), || f.break_());
+            });
+            f.ret_void()
+        }),
+        (UNSAFE, "fullFence" | "loadFence" | "storeFence" | "storeStoreFence" | "loadLoadFence", "()V")
+        | (
+            "java/lang/invoke/VarHandle",
+            "fullFence" | "acquireFence" | "releaseFence" | "loadLoadFence" | "storeStoreFence",
+            "()V",
+        ) => Native(|f| {
+            crate::threads::fence(f);
+            f.ret_void()
+        }),
+        // The values of the `ThreadLocal`s of a thread: keys and values in
+        // turn in an array its `Thread` holds.
+        (THREAD_LOCAL, "get" | "getCarrierThreadLocal", "()Ljava/lang/Object;") => Native(|f| {
+            let this = f.param(0);
+            let at = thread_local(f, this, false);
+            f.if_(at.ne(0), || f.ret(at.load(Ptr, 8)));
+            let value = f.vcall(THREAD_LOCAL, "initialValue", "()Ljava/lang/Object;", &[this]);
+            thread_local(f, this, true).store(8, value);
+            f.ret(value)
+        }),
+        (THREAD_LOCAL, "set" | "setCarrierThreadLocal", "(Ljava/lang/Object;)V") => Native(|f| {
+            thread_local(f, f.param(0), true).store(8, f.param(1));
+            f.ret_void()
+        }),
+        (THREAD_LOCAL, "remove" | "removeCarrierThreadLocal", "()V") => Native(|f| {
+            let at = thread_local(f, f.param(0), false);
+            f.if_(at.ne(0), || {
+                at.store(0, f.null());
+                at.store(8, f.null());
+            });
+            f.ret_void()
+        }),
+        (THREAD_LOCAL, "isPresent" | "isCarrierThreadLocalPresent", "()Z") => {
+            Native(|f| f.ret(thread_local(f, f.param(0), false).ne(0).zext(I32)))
+        }
+        // The map of the JDK is not used: no `Thread` has one to inherit.
+        (THREAD_LOCAL, "createInheritedMap", _) => {
+            Native(|f| f.unsupported("the values a new thread inherits (InheritableThreadLocal)"))
+        }
+        _ => return None,
+    }))
+}
+
+/// The place of the value of the `ThreadLocal` `key` in the thread that
+/// runs: the address of the key in the array of its `Thread`, then the
+/// value. Null if it has none, unless `make`.
+fn thread_local<'a>(f: &'a Fb<'a>, key: V<'a>, make: bool) -> V<'a> {
+    const OBJECTS: &str = "[Ljava/lang/Object;";
+    let thread = f.h("thread.current", &[]);
+    let list = f.var_of(f.get(thread, THREAD, "$locals"));
+    let found = f.var_of(f.null());
+    let free = f.var_of(f.null());
+    f.if_(list.get().ne(0), || {
+        let i = f.var(I32);
+        f.while_(
+            || i.get().slt(f.len(list.get())),
+            || {
+                let at = f.data(list.get()).index(i.get(), 8);
+                let k = at.load(Ptr, 0);
+                f.if_(k.eq(key), || {
+                    found.set(at);
+                    f.break_()
+                });
+                f.if_(k.eq(0) & free.get().eq(0), || free.set(at));
+                i.add(2);
+            },
+        );
+    });
+    if make {
+        f.if_(found.get().eq(0) & free.get().eq(0), || {
+            // A larger array, the keys and values copied.
+            let n = f.var(I32);
+            f.if_(list.get().ne(0), || n.set(f.len(list.get())));
+            let n = n.get();
+            let grown = f.h("array", &[f.class_ptr(OBJECTS), n * 2 + 8]);
+            let i = f.var(I32);
+            f.while_(
+                || i.get().slt(n),
+                || {
+                    f.data(grown).index(i.get(), 8).store(0, f.data(list.get()).index(i.get(), 8).load(Ptr, 0));
+                    i.add(1);
+                },
+            );
+            f.put(thread, THREAD, "$locals", grown);
+            free.set(f.data(grown).index(n, 8));
+        });
+        f.if_(found.get().eq(0), || {
+            free.get().store(0, key);
+            found.set(free.get());
+        });
+    }
+    found.get()
 }
 
 /// `ArraysSupport.mismatch(a, b, length)` and `mismatch(a, aFrom, b,
@@ -817,7 +1096,7 @@ fn separator(f: &Fb<'_>, field: &str, us: char) {
 /// asked for, as `java` has it: named `main`, its number 1 (3 in JDK
 /// 25), of the
 /// priority 5, running, in the group `main` of the group `system`.
-fn main_thread(f: &Fb) {
+pub(crate) fn main_thread(f: &Fb) {
     const CELL: &str = "jvm.thread.main";
     const HOLDER: &str = "java/lang/Thread$FieldHolder";
     const GROUP: &str = "java/lang/ThreadGroup";

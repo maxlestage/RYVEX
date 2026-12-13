@@ -175,8 +175,6 @@ fn what_is_cut_is_refused_with_its_reason() {
         ("sines", "System.out.println(Math.sin(1));", "StrictMath has the same function"),
         ("sines by reference", "System.out.println(List.of(1.0).stream().map(Math::sin).toList());", "Math.sin(D)D"),
         ("locales", "System.out.println(String.format(new Locale(\"tr\"), \"%.2f\", 1.5));", "java.util.Locale.<init>"),
-        ("threads", "new Thread(() -> {}).start();", "starting a thread (java.lang.Thread)"),
-        ("sleeping", "try { Thread.sleep(1); } catch (InterruptedException e) {}", "Thread.sleep"),
         ("weak references", "System.out.println(new java.lang.ref.WeakReference<>(\"a\").get());", "java.lang.ref"),
         ("reflection", "System.out.println(String.class.getMethods().length);", "java.lang.Class.getMethods"),
     ];

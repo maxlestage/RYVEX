@@ -87,6 +87,7 @@ const HELPERS: &[Helper] = &[
     plain("sb_long", &[Ptr, I64], None, sb_long),
     plain("sb_string", &[Ptr], Some(Ptr), sb_string),
     plain("trace", &[Ptr], None, trace),
+    plain("trace_to", &[Ptr, I32], None, trace_to),
     plain("uncaught", &[Ptr], None, uncaught),
 ];
 
@@ -94,6 +95,7 @@ fn find(name: &str) -> &'static Helper {
     HELPERS
         .iter()
         .chain(crate::gc::HELPERS)
+        .chain(crate::threads::HELPERS)
         .chain(crate::library::HELPERS.iter().flat_map(|h| h.iter()))
         .find(|h| h.name == name)
         .unwrap_or_else(|| panic!("no runtime function {name}"))
@@ -104,8 +106,11 @@ impl<'w> World<'w> {
     pub fn helper(&self, name: &str) -> String {
         let h = find(name);
         let symbol = format!("jvm.{name}");
-        let made = if h.quiet { format!("{symbol}{}", crate::gc::QUIET_BODY) } else { symbol.clone() };
-        if h.quiet {
+        // With threads, the collector may run anywhere: the count of
+        // `jvm.gc.quiet` would be that of every thread.
+        let quiet = h.quiet && !self.threads;
+        let made = if quiet { format!("{symbol}{}", crate::gc::QUIET_BODY) } else { symbol.clone() };
+        if quiet {
             let (outer, inner) = (symbol.clone(), made.clone());
             self.request(&symbol, move |w| {
                 let f = Fb::new(w, &outer, h.params, h.ret, false);
@@ -133,8 +138,9 @@ impl<'w> World<'w> {
     /// without parameters, which does nothing the second time.
     ///
     /// The first byte of the statics of the class is its state: 0 before,
-    /// 1 once the initialization has started (there is one thread: started
-    /// or done is the same to the code that asks), 2 if it failed. An
+    /// 1 once the initialization has started (in a program of one thread,
+    /// started or done is the same to the code that asks; with threads,
+    /// 1 is in progress and 3 done, see `threads`), 2 if it failed. An
     /// exception of the initializer that is not an `Error` is thrown as the
     /// cause of an `ExceptionInInitializerError`; the class is then
     /// unusable, and each later use throws a `NoClassDefFoundError` whose
@@ -159,26 +165,60 @@ impl<'w> World<'w> {
                 section: None,
                 relocs: vec![],
             });
-            let current = state.load(I8, 0);
-            f.if_(current.eq(1), || f.ret_void());
-            f.if_(current.eq(2), || {
+            let failed = || {
                 let text = format!("Could not initialize class {}", descriptor::dotted(&c.name));
                 let e = f.exception("java/lang/NoClassDefFoundError", f.lit(&text));
                 let first = f.exception("java/lang/ExceptionInInitializerError", f.addr(&failure).load(Ptr, 0));
                 f.put(e, THROWABLE, "cause", first);
                 f.throw(e)
-            });
-            state.store(0, f.i8(1));
+            };
+            if w.threads {
+                // 3 once done. A thread that finds the initialization
+                // started by another waits for it; the one that runs it
+                // (its block in the bytes 4 to 8) goes on.
+                f.loop_(|| {
+                    let current = crate::threads::load(&f, 1, state);
+                    f.if_(current.eq(3), || f.ret_void());
+                    f.if_(current.eq(2), failed);
+                    f.if_(current.eq(1), || {
+                        let owner = crate::threads::load(&f, 4, state.offset(4));
+                        f.if_(owner.int().eq(crate::threads::init_owner(&f)), || f.ret_void());
+                        f.h("thread.init_wait", &[state]);
+                        f.continue_()
+                    });
+                    f.if_(crate::threads::cas(&f, 1, state, f.i64(0), f.i64(1)).eq(0), || {
+                        crate::threads::store(&f, 4, state.offset(4), crate::threads::init_owner(&f));
+                        f.break_()
+                    });
+                });
+            } else {
+                let current = state.load(I8, 0);
+                f.if_(current.eq(1), || f.ret_void());
+                f.if_(current.eq(2), failed);
+                state.store(0, f.i8(1));
+            }
             // Records the failure `e` and leaves with `thrown`.
             let fail = |e: V, thrown: V| {
-                state.store(0, f.i8(2));
+                if !w.threads {
+                    state.store(0, f.i8(2));
+                }
                 let (text, bad) = f.try_call(&w.helper("to_string"), &[e], Some(Ptr));
                 let text = f.select(bad.ne(0), e.load(Ptr, 0).load(Ptr, CLASS_NAME), text);
                 let sb = f.h("sb_new", &[]);
                 f.h("sb_str", &[sb, f.lit("Exception ")]);
                 f.h("sb_str", &[sb, text]);
-                f.h("sb_str", &[sb, f.lit(" [in thread \"main\"]")]);
+                if w.threads {
+                    let thread = f.h("thread.current", &[]);
+                    f.h("sb_str", &[sb, f.lit(" [in thread \"")]);
+                    f.h("sb_str", &[sb, f.get(thread, "java/lang/Thread", "name")]);
+                    f.h("sb_str", &[sb, f.lit("\"]")]);
+                } else {
+                    f.h("sb_str", &[sb, f.lit(" [in thread \"main\"]")]);
+                }
                 f.addr(&failure).store(0, f.h("sb_string", &[sb]));
+                if w.threads {
+                    f.h("thread.init_done", &[state, f.i32(2)]);
+                }
                 f.throw(thrown)
             };
             if !c.is_interface() {
@@ -201,6 +241,9 @@ impl<'w> World<'w> {
                     f.put(wrapped, THROWABLE, "cause", e);
                     fail(e, wrapped)
                 });
+            }
+            if w.threads {
+                f.h("thread.init_done", &[state, f.i32(3)]);
             }
             f.ret_void();
             Ok(f.finish())
@@ -460,6 +503,10 @@ impl<'w> Fb<'w> {
 
     /// An exception of a class of the library with a message (or null).
     pub fn exception<'a>(&'a self, class: &str, message: V<'a>) -> V<'a> {
+        // A class of the JDK, whose methods its objects then reach.
+        if let Ok(c) = self.w.class(class) {
+            self.w.instantiate(&c);
+        }
         self.h("exception", &[self.class_ptr(class), message])
     }
 
@@ -492,7 +539,13 @@ impl<'w> Fb<'w> {
 
     /// Writes ASCII text to a file descriptor.
     pub fn write_text(&self, fd: i64, text: &str) {
-        self.sys_write(self.i32(fd), self.addr(self.w.bytes(text.as_bytes())), self.i64(text.len() as i64));
+        self.write_text_to(self.i32(fd), text)
+    }
+
+    /// [`Fb::write_text`] to a file descriptor known when the program
+    /// runs.
+    pub fn write_text_to<'a>(&'a self, fd: V<'a>, text: &str) {
+        self.sys_write(fd, self.addr(self.w.bytes(text.as_bytes())), self.i64(text.len() as i64));
     }
 
     /// The length of an array.
@@ -945,7 +998,7 @@ fn sb_string(f: &Fb) {
 /// without the frames of the stack: its `toString`, the exceptions it
 /// suppressed, then its cause, in the same way. `indent` starts the lines
 /// of the causes.
-fn chain<'a>(f: &'a Fb<'a>, first: V<'a>, indent: &str, suppressed: bool) {
+fn chain<'a>(f: &'a Fb<'a>, fd: V<'a>, first: V<'a>, indent: &str, suppressed: bool) {
     const THROWABLE: &str = "java/lang/Throwable";
     let e = f.var_of(first);
     let depth = f.var(I32);
@@ -953,7 +1006,7 @@ fn chain<'a>(f: &'a Fb<'a>, first: V<'a>, indent: &str, suppressed: bool) {
         let (s, failed) = f.try_call(&f.w.helper("to_string"), &[e.get()], Some(Ptr));
         // An exception whose `toString` throws is named by its class.
         let s = f.select(failed.ne(0), e.get().load(Ptr, 0).load(Ptr, CLASS_NAME), s);
-        f.h("write_chars", &[f.i32(2), f.str_data(s), f.str_len(s), f.i32(1)]);
+        f.h("write_chars", &[fd, f.str_data(s), f.str_len(s), f.i32(1)]);
         if suppressed {
             let list = f.get(e.get(), THROWABLE, "suppressed");
             f.if_(list.ne(0), || {
@@ -961,8 +1014,8 @@ fn chain<'a>(f: &'a Fb<'a>, first: V<'a>, indent: &str, suppressed: bool) {
                 f.while_(
                     || i.get().slt(f.len(list)),
                     || {
-                        f.write_text(2, "\tSuppressed: ");
-                        chain(f, f.data(list).index(i.get(), 8).load(Ptr, 0), "\t", false);
+                        f.write_text_to(fd, "\tSuppressed: ");
+                        chain(f, fd, f.data(list).index(i.get(), 8).load(Ptr, 0), "\t", false);
                         i.add(1);
                     },
                 );
@@ -972,13 +1025,19 @@ fn chain<'a>(f: &'a Fb<'a>, first: V<'a>, indent: &str, suppressed: bool) {
         f.if_(cause.eq(0) | cause.eq(e.get()) | depth.get().sgt(64), || f.break_());
         e.set(cause);
         depth.add(1);
-        f.write_text(2, &format!("{indent}Caused by: "));
+        f.write_text_to(fd, &format!("{indent}Caused by: "));
     });
 }
 
 /// `(exception)`: `printStackTrace`, see [`chain`].
 fn trace(f: &Fb) {
-    chain(f, f.param(0), "", true);
+    chain(f, f.i32(2), f.param(0), "", true);
+    f.ret_void();
+}
+
+/// `(exception, fd)`: the same, to the file descriptor `fd`.
+fn trace_to(f: &Fb) {
+    chain(f, f.param(1), f.param(0), "", true);
     f.ret_void();
 }
 
@@ -1017,19 +1076,50 @@ pub(crate) fn main_fn(w: &World<'_>, class: &Rc<ClassInfo>) -> Result<Function, 
             descriptor::dotted(&class.name)
         )));
     };
-    let mut f = Fb::new(w, "main", &[], Some(I32), false);
-    f.set_export();
+    if w.threads {
+        // `main` makes the running thread the main one, then runs the
+        // program, which ends when the other threads that are not
+        // daemons have ended.
+        let mut f = Fb::new(w, "main", &[], Some(I32), false);
+        f.set_export();
+        crate::threads::set_main(&f);
+        let class = class.clone();
+        w.request("jvm.main_body", move |w| run_main(w, "jvm.main_body", &class, &owner, m));
+        f.ret(f.wrap(f.push(Inst::Call("jvm.main_body".into(), vec![], false), Some(I32))));
+        return Ok(f.finish());
+    }
+    run_main(w, "main", class, &owner, m)
+}
+
+/// The function that runs `main` and gives the status of the program.
+fn run_main(
+    w: &World<'_>,
+    name: &str,
+    class: &Rc<ClassInfo>,
+    owner: &Rc<ClassInfo>,
+    m: usize,
+) -> Result<Function, Error> {
+    let mut f = Fb::new(w, name, &[], Some(I32), false);
+    if name == "main" {
+        f.set_export();
+    }
+    let end = |status: i64| {
+        if w.threads {
+            f.h("thread.await", &[]);
+        }
+        f.ret(f.i32(status));
+    };
     let args = f.h("array", &[f.class_ptr("[Ljava/lang/String;"), f.i32(0)]);
     let failed = |e: V| {
         f.if_(e.ne(0), || {
             f.h("uncaught", &[e]);
-            f.ret(f.i32(1));
+            end(1);
         })
     };
     if class.needs_init {
         failed(f.try_call(&w.init_fn(class), &[], None).1);
     }
-    failed(f.try_call(&w.method_fn(&owner, m), &[args], None).1);
-    f.ret(f.i32(0));
+    failed(f.try_call(&w.method_fn(owner, m), &[args], None).1);
+    end(0);
     Ok(f.finish())
 }

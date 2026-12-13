@@ -83,7 +83,23 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
                 f.class_ptr("java/lang/Class");
                 f.ret(f.param(0).load(Ptr, 0))
             })
-            .method("clone", "()Ljava/lang/Object;", object_clone),
+            .method("clone", "()Ljava/lang/Object;", object_clone)
+            // The monitors of objects, with threads (see `threads`): a
+            // program for one thread that reaches them is translated
+            // again for several.
+            .final_method("wait", "()V", |f| object_wait(f, f.i64(0)))
+            .final_method("wait", "(J)V", |f| object_wait(f, f.param(1)))
+            .final_method("wait", "(JI)V", |f| {
+                let nanos = f.param(2);
+                f.if_(nanos.slt(0) | nanos.sgt(999_999), || {
+                    f.throw_new("java/lang/IllegalArgumentException", f.lit("nanosecond timeout value out of range"))
+                });
+                let millis = f.param(1);
+                let more = (nanos.sgt(0) & millis.slt(i64::MAX)).zext(I64);
+                object_wait(f, millis + more)
+            })
+            .final_method("notify", "()V", |f| object_notify(f, 0))
+            .final_method("notifyAll", "()V", |f| object_notify(f, 1)),
         "java/lang/Class" => ClassSpec::new(name, OBJECT)
             .access(ACC_FINAL)
             .method("getName", STRING_DESC, |f| f.ret(f.param(0).load(Ptr, CLASS_NAME)))
@@ -348,6 +364,26 @@ const ENUM: &str = "java/lang/Enum";
 fn identity_hash(object: V<'_>) -> V<'_> {
     let bits = object.bitcast(I64);
     (bits.lshr(4) ^ bits.lshr(36)).int()
+}
+
+/// `Object.wait`, for `millis` (0: until notified).
+fn object_wait<'a>(f: &'a Fb<'a>, millis: crate::emit::V<'a>) {
+    if !f.w.threads {
+        f.w.wants_threads.set(true);
+        return f.trap();
+    }
+    f.h("monitor.wait", &[f.param(0), millis]);
+    f.ret_void()
+}
+
+/// `notify`, or `notifyAll` if `all` is 1.
+fn object_notify(f: &Fb, all: i64) {
+    if !f.w.threads {
+        f.w.wants_threads.set(true);
+        return f.trap();
+    }
+    f.h("monitor.notify", &[f.param(0), f.i32(all)]);
+    f.ret_void()
 }
 
 fn object_to_string(f: &Fb) {

@@ -144,15 +144,22 @@ const RUN: i64 = 1;
 const RUN_MORE: i64 = 2;
 
 pub(crate) const HELPERS: &[Helper] = &[
-    plain("alloc", &[I64], Some(Ptr), |f| alloc(f, true)),
-    plain("try_alloc", &[I64], Some(Ptr), |f| alloc(f, false)),
+    plain("alloc", &[I64], Some(Ptr), |f| locked_alloc(f, true)),
+    plain("try_alloc", &[I64], Some(Ptr), |f| locked_alloc(f, false)),
+    plain("gc.take", &[I64], Some(Ptr), |f| alloc(f, false)),
     plain("gc.small", &[I64], Some(Ptr), small),
     plain("gc.large", &[I64], Some(Ptr), large),
     plain("gc.cell_page", &[], Some(I64), cell_page),
     plain("gc.page_run", &[I64], Some(I64), page_run),
     plain("gc.collect", &[], None, collect),
     plain("gc.run", &[], None, |f| {
-        f.h("gc.collect", &[]);
+        if f.w.threads {
+            f.h("gc.lock", &[]);
+            f.h("gc.collect", &[]);
+            f.h("gc.unlock", &[]);
+        } else {
+            f.h("gc.collect", &[]);
+        }
         f.ret_void()
     }),
     plain("gc.mark", &[Ptr], None, mark),
@@ -299,6 +306,24 @@ fn page_entry<'a>(f: &'a Fb<'a>, page: V<'a>) -> V<'a> {
 fn pop<'a>(list: V<'a>, cell: V<'a>) {
     list.store(LISTS, cell.load(Ptr, 8));
     cell.store(8, cell.f.null());
+}
+
+/// `jvm.alloc` and `jvm.try_alloc`: [`alloc`], behind the heap lock when
+/// there are threads (see `threads`).
+fn locked_alloc(f: &Fb, fatal: bool) {
+    if !f.w.threads {
+        return alloc(f, fatal);
+    }
+    memory(f);
+    f.h("gc.lock", &[]);
+    let p = f.h("gc.take", &[f.param(0)]);
+    f.h("gc.unlock", &[]);
+    if fatal {
+        f.if_(p.eq(0), || {
+            f.h("gc.oom", &[]);
+        });
+    }
+    f.ret(p)
 }
 
 /// `(bytes) -> memory`: `bytes` of zeros, aligned to 16. `jvm.alloc` ends
@@ -496,16 +521,22 @@ fn collect(f: &Fb) {
     memory(f);
     let state = f.addr(STATE);
     state.store(SP, f.i64(0));
-    // The stack of roots.
-    let at = f.var_of(f.addr(roots::ROOTS));
-    let top = f.addr(roots::TOP).load(Ptr, 0);
-    f.while_(
-        || at.get().bitcast(I64).ult(top.bitcast(I64)),
-        || {
-            f.h("gc.root", &[at.get().load(Ptr, 0)]);
-            at.set(at.get().offset(8));
-        },
-    );
+    if f.w.threads {
+        // The other threads stop; the stacks of roots of every thread.
+        f.h("gc.stop", &[]);
+        crate::threads::mark_threads(f);
+    } else {
+        // The stack of roots.
+        let at = f.var_of(f.addr(roots::ROOTS));
+        let top = f.addr(roots::TOP).load(Ptr, 0);
+        f.while_(
+            || at.get().bitcast(I64).ult(top.bitcast(I64)),
+            || {
+                f.h("gc.root", &[at.get().load(Ptr, 0)]);
+                at.set(at.get().offset(8));
+            },
+        );
+    }
     // The static cells: runs of references, each an address and a count.
     if f.w.options.gc_fault != Some(GcFault::Statics) {
         let table = f.addr(STATICS);
@@ -537,6 +568,9 @@ fn collect(f: &Fb) {
         },
     );
     f.h("gc.sweep", &[]);
+    if f.w.threads {
+        f.h("gc.resume", &[]);
+    }
     state.store(COLLECTIONS, state.load(I64, COLLECTIONS) + 1);
     f.ret_void();
 }
@@ -918,7 +952,13 @@ pub(crate) fn finish(w: &World<'_>, functions: &mut [Function]) -> Result<(), cr
     let quiet: HashSet<String> = (functions.iter())
         .filter_map(|f| f.name.strip_suffix(QUIET_BODY).filter(|outer| outer.starts_with("jvm.")).map(str::to_string))
         .collect();
-    let own = |name: &str| name.starts_with("jvm.gc.") || SAFEPOINTS.contains(&name) || quiet.contains(name);
+    let threads: &[&str] = if w.threads { &crate::threads::SAFEPOINTS } else { &[] };
+    let is_safepoint = |name: &str| SAFEPOINTS.contains(&name) || threads.contains(&name);
+    // With threads, `main` sets the thread pointer the roots are found
+    // from, and only calls the function that runs the program.
+    let own = |name: &str| {
+        name.starts_with("jvm.gc.") || is_safepoint(name) || quiet.contains(name) || w.threads && name == "main"
+    };
     let index: HashMap<&str, usize> = functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), i)).collect();
     let mut implementations: HashMap<String, Vec<usize>> = HashMap::new();
     let virtuals: Vec<HashMap<Value, String>> =
@@ -929,7 +969,7 @@ pub(crate) fn finish(w: &World<'_>, functions: &mut [Function]) -> Result<(), cr
             .or_insert_with(|| (0..functions.len()).filter(|&i| functions[i].name.ends_with(end.as_str())).collect());
     }
     let mut callers: Vec<Vec<usize>> = vec![vec![]; functions.len()];
-    let mut may: Vec<bool> = functions.iter().map(|f| SAFEPOINTS.contains(&f.name.as_str())).collect();
+    let mut may: Vec<bool> = functions.iter().map(|f| is_safepoint(&f.name)).collect();
     for (i, f) in functions.iter().enumerate() {
         if own(&f.name) {
             continue;
@@ -982,6 +1022,7 @@ pub(crate) fn finish(w: &World<'_>, functions: &mut [Function]) -> Result<(), cr
             limit: ROOT_BYTES - ROOT_MARGIN,
             fault: w.options.gc_fault,
             exceptions: &exceptions,
+            threads: w.threads,
         };
         let frame = roots::insert(f, &config).map_err(crate::Error::new)?;
         if frame as u64 * 8 > ROOT_MARGIN {

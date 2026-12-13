@@ -1241,7 +1241,13 @@ pub fn link_executable_with(
         Def::Data(i) => plan.data[i].then_some(data_addr[i]),
     };
     let resolve = |oi: usize, name: &str| -> Result<u64> {
-        resolve(oi, name).and_then(address).ok_or_else(|| Error(format!("undefined symbol: {name}")))
+        resolve(oi, name).and_then(address).ok_or_else(|| {
+            if crate::threads::is_helper(name) {
+                crate::threads::unsupported(name, arch.name())
+            } else {
+                Error(format!("undefined symbol: {name}"))
+            }
+        })
     };
     for &(i, at) in &code_spans {
         let (oi, f) = funcs[i];

@@ -6,6 +6,7 @@ use ryvex_ir::Module;
 /// Compiles a module: a static executable, or with `object` a relocatable
 /// object; a `.wasm` module for WebAssembly.
 pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
+    ryvex_codegen::threads::check(m, Target::new(arch, Os::Linux), !object)?;
     match (arch, object) {
         (Arch::X86_64, false) => ryvex_x64::compile_executable(m),
         (Arch::X86_64, true) => ryvex_codegen::elf::write_object(&ryvex_x64::X64.compile(m)?),
@@ -77,6 +78,7 @@ pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Ob
 /// against kernel32 (and bcrypt for random bytes) only. Big-endian
 /// PowerPC64 in ELFv1 gets objects only, for GNU ld.
 pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> {
+    ryvex_codegen::threads::check(m, target, !object)?;
     if target.abi == Abi::Elfv1 {
         return match object {
             true => ryvex_codegen::elf::write_object(&ryvex_ppc64::Ppc64Elfv1.compile(m)?),

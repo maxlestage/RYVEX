@@ -1,0 +1,143 @@
+//! The functions a module calls to run in several threads, which the IR
+//! has no instruction for: atomic operations on memory, the thread
+//! pointer, and the requests to Linux that start threads, map their
+//! stacks and make them wait. A backend that supports threads writes them
+//! in machine code and adds those a module calls, and does not define,
+//! to its executable (`ryvex_x64::helpers`, `ryvex_a64::helpers`); for
+//! the others, a module that calls them is refused when it is linked.
+//!
+//! Every operand and result is a 64-bit integer or an address, in the C
+//! convention of the target; an operation on 1, 2 or 4 bytes reads the
+//! low bytes of its operands and clears the bits above its result.
+//!
+//! - `__ryvex_atomic_load_N(addr) -> value`, `__ryvex_atomic_store_N(addr,
+//!   value)`, `__ryvex_atomic_swap_N(addr, value) -> old`,
+//!   `__ryvex_atomic_add_N(addr, value) -> old`,
+//!   `__ryvex_atomic_cas_N(addr, expected, new) -> (old, written)` (N =
+//!   1, 2, 4, 8; `written`, a second result, is 1 if it wrote `new`),
+//!   and `__ryvex_atomic_fence()`: sequentially consistent, whatever
+//!   order a program asks for.
+//! - `__ryvex_thread_self() -> ptr`: the thread pointer, the address the
+//!   thread was started with (`fs:0` on x86-64, whose first word must hold
+//!   that address; `tpidr_el0` on AArch64).
+//! - `__ryvex_thread_set_self(ptr) -> i64`: sets it for the running thread,
+//!   the first one (the others get it from `spawn`).
+//! - `__ryvex_thread_spawn(stack_top, entry, arg, tls, ctid) -> i64`: a new
+//!   thread of the process (`clone` with the flags of POSIX threads), on
+//!   the stack whose end, aligned to 16, is `stack_top`, with `tls` as its
+//!   thread pointer; it calls `entry(arg)`, then ends (`exit`, not
+//!   `exit_group`). When it has ended the system writes 0 in the `i32` at
+//!   `ctid` and wakes who waits there. Gives the number of the thread, or
+//!   a negative number (the error of the system).
+//! - `__ryvex_thread_futex(addr, op, value, timeout) -> i64`: `futex`.
+//! - `__ryvex_thread_map(len) -> i64`: `len` bytes of zeros, readable and
+//!   writable, that the system reserves no memory for until they are
+//!   touched (`mmap` with `MAP_NORESERVE`); the address, or a negative
+//!   number.
+//! - `__ryvex_thread_protect(addr, len, prot) -> i64`: `mprotect`.
+//! - `__ryvex_thread_yield() -> i64`: `sched_yield`.
+//! - `__ryvex_thread_publish()`: the stores before it are seen by other
+//!   threads before those after it (a barrier between stores; nothing on
+//!   x86-64).
+
+use ryvex_ir::{Inst, Module};
+
+/// The prefixes of the names of these functions.
+pub const PREFIXES: [&str; 2] = ["__ryvex_atomic_", "__ryvex_thread_"];
+
+/// The flags of `clone` for a thread of the process, as POSIX threads
+/// have them: the memory, the files, the handlers of signals and the
+/// semaphores shared, the thread pointer set, and the word at `ctid`
+/// cleared when the thread ends.
+pub const CLONE_FLAGS: u32 = 0x100 // CLONE_VM
+    | 0x200 // CLONE_FS
+    | 0x400 // CLONE_FILES
+    | 0x800 // CLONE_SIGHAND
+    | 0x1_0000 // CLONE_THREAD
+    | 0x4_0000 // CLONE_SYSVSEM
+    | 0x8_0000 // CLONE_SETTLS
+    | 0x20_0000; // CLONE_CHILD_CLEARTID
+
+/// Whether `name` is one of these functions.
+pub fn is_helper(name: &str) -> bool {
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+/// The functions of this family that `module` calls or takes the address
+/// of without defining them, sorted.
+pub fn needed(module: &Module) -> Vec<String> {
+    let mut names: Vec<String> = module
+        .functions
+        .iter()
+        .flat_map(|f| f.insts.iter())
+        .filter_map(|i| match &i.inst {
+            Inst::Call(name, ..) | Inst::Addr(name) if is_helper(name) && !module.defines(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The error for a target that does not have these functions.
+pub fn unsupported(name: &str, target: &str) -> crate::Error {
+    crate::Error(format!(
+        "{name} is not defined: the module runs in several threads (a Java program that starts threads), \
+         which RYVEX supports on x86-64 and AArch64 Linux only, not on {target}"
+    ))
+}
+
+/// Refuses a module that starts threads (it calls the functions of
+/// threads, not only the atomic operations) for anything but an
+/// executable of x86-64 or AArch64 Linux, whose backends add them.
+pub fn check(module: &Module, target: crate::Target, executable: bool) -> crate::Result<()> {
+    let Some(name) = needed(module).into_iter().find(|n| n.starts_with(PREFIXES[1])) else { return Ok(()) };
+    let linux = target.os == crate::Os::Linux && matches!(target.arch, crate::Arch::X86_64 | crate::Arch::Aarch64);
+    if !linux {
+        return Err(unsupported(&name, &target.name()));
+    }
+    if !executable {
+        return Err(crate::Error(format!(
+            "{name} is not defined: the module runs in several threads (a Java program that starts threads), \
+             whose functions only the executables RYVEX links have, not an object file"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads the name of an atomic operation: the operation (`load`,
+/// `store`, `swap`, `add`, `cas`, `fence`) and the size in bytes (0 for
+/// the fence).
+pub fn atomic_of_name(name: &str) -> Option<(&str, u32)> {
+    let rest = name.strip_prefix("__ryvex_atomic_")?;
+    if rest == "fence" {
+        return Some(("fence", 0));
+    }
+    let (op, size) = rest.rsplit_once('_')?;
+    let size: u32 = size.parse().ok()?;
+    (matches!(op, "load" | "store" | "swap" | "add" | "cas") && matches!(size, 1 | 2 | 4 | 8)).then_some((op, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(atomic_of_name("__ryvex_atomic_cas_4"), Some(("cas", 4)));
+        assert_eq!(atomic_of_name("__ryvex_atomic_fence"), Some(("fence", 0)));
+        assert_eq!(atomic_of_name("__ryvex_atomic_cas_3"), None);
+        assert_eq!(atomic_of_name("__ryvex_thread_self"), None);
+        assert_eq!(CLONE_FLAGS, 0x2d_0f00);
+    }
+
+    #[test]
+    fn what_a_module_needs() {
+        let m = ryvex_ir::parse::module(
+            "fn @f() -> ptr {\nb0:\n  v0:ptr = call @__ryvex_thread_self()\n  v1:i64 = call @__ryvex_atomic_load_4(v0)\n  v2:ptr = addr @__ryvex_thread_spawn\n  ret v0\n}\n",
+        )
+        .unwrap();
+        assert_eq!(needed(&m), ["__ryvex_atomic_load_4", "__ryvex_thread_self", "__ryvex_thread_spawn"]);
+    }
+}

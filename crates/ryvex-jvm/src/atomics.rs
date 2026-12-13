@@ -3,7 +3,9 @@
 //! (`java.util.concurrent.atomic`), `java.util.Random`,
 //! `ConcurrentHashMap` and `ThreadLocal`.
 //!
-//! A program has one thread: an atomic operation is a load, and a store
+//! In a program that starts no thread (with threads, these are the
+//! atomic operations of the machine, see `threads`, and an order of
+//! memory is sequentially consistent), an atomic operation is a load, and a store
 //! when it changes the memory, with nothing between them; the orders of
 //! memory (`Volatile`, `Acquire`, `Release`, `Opaque`) and the fences
 //! change nothing. A reference is stored as the bytecode stores one: the
@@ -145,6 +147,11 @@ pub(crate) fn access<'a>(f: &'a Fb<'a>, op: Op, ty: &JType, at: V<'a>, values: &
     };
     let to_bits = |v: V<'a>| if storage.is_float() { v.bitcast(bits) } else { v.trunc(storage) };
     let from_bits = |v: V<'a>| -> V<'a> { if storage.is_float() { v.bitcast(storage) } else { widen(v, ty) } };
+    if f.w.threads {
+        // The operation is made whatever it is; a store has no value.
+        let value = atomic(f, op, bits, at, values, to_bits, from_bits);
+        return (op != Op::Put).then_some(value);
+    }
     if op == Op::Put {
         at.store(0, to_bits(values[0]));
         return None;
@@ -183,6 +190,68 @@ pub(crate) fn access<'a>(f: &'a Fb<'a>, op: Op, ty: &JType, at: V<'a>, values: &
         }
         Op::Get | Op::Put => unreachable!("done above"),
     })
+}
+
+/// [`access`] with threads: the operations of `ryvex_codegen::threads`;
+/// those it has not (the bitwise ones, the sum of floats) are loops of
+/// compare and swap. Gives what it reads (anything for a store).
+fn atomic<'a>(
+    f: &'a Fb<'a>,
+    op: Op,
+    bits: Type,
+    at: V<'a>,
+    values: &[V<'a>],
+    to_bits: impl Fn(V<'a>) -> V<'a>,
+    from_bits: impl Fn(V<'a>) -> V<'a>,
+) -> V<'a> {
+    use crate::threads::{cas, load, rmw, store};
+    let size = match bits {
+        I8 => 1,
+        I16 => 2,
+        I32 => 4,
+        _ => 8,
+    };
+    // An `i64` of the helpers to the bits of the value, and back.
+    let narrow = |v: V<'a>| if bits == Ptr { v.bitcast(Ptr) } else { v.trunc(bits) };
+    let wide = |v: V<'a>| if bits == Ptr { v.bitcast(I64) } else { v.zext(I64) };
+    match op {
+        Op::Get => from_bits(narrow(load(f, size, at))),
+        Op::Put => {
+            store(f, size, at, wide(to_bits(values[0])));
+            f.null()
+        }
+        Op::CompareAndSet | Op::CompareAndExchange => {
+            let expected = wide(to_bits(values[0]));
+            let old = cas(f, size, at, expected, wide(to_bits(values[1])));
+            let old = wide(narrow(old));
+            if op == Op::CompareAndSet { old.eq(expected).zext(I32) } else { from_bits(narrow(old)) }
+        }
+        Op::GetAndSet => from_bits(narrow(rmw(f, "swap", size, at, wide(to_bits(values[0]))))),
+        Op::GetAndAdd if !bits_are_float(values[0]) => {
+            from_bits(narrow(rmw(f, "add", size, at, wide(to_bits(values[0])))))
+        }
+        _ => {
+            let old = f.var(bits);
+            f.loop_(|| {
+                let seen = narrow(load(f, size, at));
+                old.set(seen);
+                let x = to_bits(values[0]);
+                let new = match op {
+                    Op::GetAndOr => seen | x,
+                    Op::GetAndAnd => seen & x,
+                    Op::GetAndXor => seen ^ x,
+                    _ => to_bits(from_bits(seen).fadd(values[0])),
+                };
+                let was = narrow(cas(f, size, at, wide(seen), wide(new)));
+                f.if_(was.eq(seen), || f.break_());
+            });
+            from_bits(old.get())
+        }
+    }
+}
+
+fn bits_are_float(v: V<'_>) -> bool {
+    v.ty().is_float()
 }
 
 /// A value read from memory as the operand stack has it.

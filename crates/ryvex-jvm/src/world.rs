@@ -296,6 +296,11 @@ impl ClassSpec {
         self.add(name, desc, 0, Body::Native(body))
     }
 
+    /// An instance method no class overrides.
+    pub fn final_method(self, name: &str, desc: &str, body: Gen) -> ClassSpec {
+        self.add(name, desc, cf::ACC_FINAL, Body::Native(body))
+    }
+
     pub fn static_method(self, name: &str, desc: &str, body: Gen) -> ClassSpec {
         self.add(name, desc, cf::ACC_STATIC, Body::Native(body))
     }
@@ -318,6 +323,12 @@ pub(crate) struct World<'w> {
     /// Where the classes that neither the program nor the library has
     /// come from.
     pub jdk: Option<&'w crate::Jdk>,
+    /// Whether the program starts threads: the module is then made for
+    /// several (see `threads`).
+    pub threads: bool,
+    /// Set when a module made for one thread reaches what starts or waits
+    /// for another: the program is then translated again, for several.
+    pub wants_threads: Cell<bool>,
     /// The classes of class files that the program makes objects of:
     /// only their virtual methods can be reached through a table.
     instantiated: RefCell<HashSet<usize>>,
@@ -381,7 +392,12 @@ fn most_specific(supers: &[Rc<ClassInfo>], name: &str, desc: &str) -> Option<(us
 }
 
 impl<'w> World<'w> {
-    pub fn new(input: &'w [Class], options: &'w Options, jdk: Option<&'w crate::Jdk>) -> Result<World<'w>, Error> {
+    pub fn new(
+        input: &'w [Class],
+        options: &'w Options,
+        jdk: Option<&'w crate::Jdk>,
+        threads: bool,
+    ) -> Result<World<'w>, Error> {
         let mut by_name = HashMap::new();
         for (i, c) in input.iter().enumerate() {
             if by_name.insert(c.name.as_str(), i).is_some() {
@@ -391,6 +407,8 @@ impl<'w> World<'w> {
         Ok(World {
             input,
             jdk,
+            threads,
+            wants_threads: Cell::new(false),
             instantiated: RefCell::default(),
             building: RefCell::default(),
             waiting: RefCell::default(),
@@ -654,7 +672,7 @@ impl<'w> World<'w> {
             .iter()
             .position(|m| m.name == name && m.descriptor == desc && (m.access & cf::ACC_STATIC != 0) == is_static);
         let Some(method) = found else { return Ok(None) };
-        let subst = crate::subst::method(&class.name, name, desc);
+        let subst = crate::subst::method(&class.name, name, desc, self.threads);
         if subst.is_none() && of_jdk.methods[method].code.is_none() {
             return Ok(None);
         }
@@ -741,7 +759,7 @@ impl<'w> World<'w> {
             })
             .collect();
         if from_jdk {
-            for (name, desc) in crate::subst::extra_fields(&c.name) {
+            for (name, desc) in crate::subst::extra_fields(&c.name, self.threads) {
                 let ty = descriptor::field_type(desc).expect("a descriptor of subst");
                 fields.push(FieldInfo {
                     name: name.to_string(),
@@ -761,7 +779,7 @@ impl<'w> World<'w> {
                 desc: m.descriptor.clone(),
                 access: m.access,
                 body: match if from_jdk {
-                    crate::subst::method(&c.name, &m.name, &m.descriptor)
+                    crate::subst::method(&c.name, &m.name, &m.descriptor, self.threads)
                 } else {
                     crate::subst::of_a_runtime(&c.name, &m.name, &m.descriptor)
                 } {
@@ -850,7 +868,10 @@ impl<'w> World<'w> {
         let package = spec.name.rfind('/').map_or("", |i| &spec.name[..i]).to_string();
         let mut own: Vec<usize> = vec![];
         if !is_interface {
-            for (i, m) in spec.methods.iter().enumerate().filter(|(_, m)| m.is_virtual()) {
+            // The final methods of the class library (not those of class
+            // files) are only called directly.
+            let library_final = |m: &MethodInfo| spec.file.is_none() && m.access & cf::ACC_FINAL != 0;
+            for (i, m) in spec.methods.iter().enumerate().filter(|(_, m)| m.is_virtual() && !library_final(m)) {
                 let target = (!matches!(m.body, Body::Abstract)).then_some((id, i));
                 let private_to_package = m.access & (cf::ACC_PUBLIC | cf::ACC_PROTECTED) == 0;
                 let overridden: Vec<usize> = (0..vtable.len())
@@ -1064,16 +1085,29 @@ impl<'w> World<'w> {
 
     /// Generates every function asked for, and those they ask for.
     pub fn run(&self) -> Result<(), Error> {
+        // For one thread, the translation goes on after an error, to find
+        // whether the program starts threads: it is then translated again
+        // for several, and the error may not be one there.
+        let mut first = None;
         loop {
             loop {
                 let next = self.queue.borrow_mut().pop();
                 let Some((name, make)) = next else { break };
+                if self.wants_threads.get()
+                    && let Some(e) = first.take()
+                {
+                    return Err(e);
+                }
                 self.building.replace(name);
                 let made = make(self);
                 let error = self.error.borrow_mut().take();
                 let f = match (made, error) {
                     (Ok(f), None) => f,
-                    (Err(e), _) | (_, Some(e)) => return Err(self.with_path(e)),
+                    (Err(e), _) | (_, Some(e)) if self.threads => return Err(self.with_path(e)),
+                    (Err(e), _) | (_, Some(e)) => {
+                        first.get_or_insert(self.with_path(e));
+                        continue;
+                    }
                 };
                 self.functions.borrow_mut().push(f);
             }
@@ -1098,7 +1132,7 @@ impl<'w> World<'w> {
             if self.queue.borrow().is_empty() {
                 self.stub_waiting();
                 if self.queue.borrow().is_empty() {
-                    return Ok(());
+                    return first.map_or(Ok(()), Err);
                 }
             }
         }

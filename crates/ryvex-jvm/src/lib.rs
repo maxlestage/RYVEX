@@ -144,8 +144,11 @@
 //! (`AtomicInteger`, `AtomicReference`, their arrays, `LongAdder`),
 //! `java.util.Random` (the numbers of `java` for a seed),
 //! `Collections.shuffle`, `ConcurrentHashMap` and the other collections
-//! of `java.util.concurrent` in one thread, `ThreadLocal` and
-//! `Thread.currentThread()` (`JdkAtomics.java`); and `Double.parseDouble`,
+//! of `java.util.concurrent`, `ThreadLocal` and `Thread.currentThread()`
+//! (`JdkAtomics.java`); threads (see below: `ThreadsJoin.java`,
+//! `ThreadsCounters.java`, `ThreadsWaitNotify.java`,
+//! `ThreadsConcurrent.java`, `ThreadsExceptions.java`, `ThreadsGc.java`,
+//! in `tests/threads.rs`); and `Double.parseDouble`,
 //! `Float.parseFloat`, the charsets above and the locales of `Locale` in
 //! formats (`JdkText.java`).
 //!
@@ -177,9 +180,10 @@
 //! | `java.util.Formatter.getZero`, `getDecimalSeparator`, `getGroupingSeparator`, `getMinusSign` | the symbols of the locale, which the `Locale` of the library keeps |
 //! | `java.nio.charset.Charset.<init>` | the same, without asking the class loader of the charset |
 //! | `Charset.defaultCharset`, `Charset.forName` | `StandardCharsets.UTF_8`; the charset of `StandardCharsets` of that name (the JDK finds the others by reflection) |
-//! | the atomic operations of `jdk.internal.misc.Unsafe` on the fields of objects and the elements of arrays (`compareAndSet*`, `compareAndExchange*`, `get*`/`put*` in every mode, `getAndAdd*`, `getAndSet*`, the bitwise ones), `objectFieldOffset`, `arrayBaseOffset`, `arrayIndexScale`, the fences | loads, stores and their combinations in the one thread; the offsets of this layout, resolved when the field is named by a constant |
+//! | the atomic operations of `jdk.internal.misc.Unsafe` on the fields of objects and the elements of arrays (`compareAndSet*`, `compareAndExchange*`, `get*`/`put*` in every mode, `getAndAdd*`, `getAndSet*`, the bitwise ones), `objectFieldOffset`, `arrayBaseOffset`, `arrayIndexScale`, the fences | loads, stores and their combinations in a program of one thread, the atomic operations of the machine in one that starts threads; the offsets of this layout, resolved when the field is named by a constant |
 //! | `MethodHandles.lookup`, `privateLookupIn`, `Lookup.findVarHandle`, `findStaticVarHandle`, `MethodHandles.arrayElementVarHandle` in the JDK, with constant classes and names, and the access modes of these `VarHandle`s | a constant handle, and its accesses as above, inlined at each call |
-//! | `Thread.currentThread`, `ThreadLocal` | the main thread, an object made at the first call (named `main`, with the number and the groups `java` gives it); the value of a `ThreadLocal` in two fields of its own |
+//! | `Thread.currentThread`, `ThreadLocal` | the main thread, an object made at the first call (named `main`, with the number and the groups `java` gives it), or the `Thread` of the running thread; the value of a `ThreadLocal` in two fields of its own, or in an array of keys and values of each `Thread` |
+//! | with threads: `Thread.start0`, `run`, `sleepNanos`, `yield0`, `interrupt0`, `holdsLock`, `getContextClassLoader`, `Thread$ThreadIdentifiers.next`, `Thread$ThreadNumbering.next`; `Unsafe.park`, `unpark`, `LockSupport.park*`, `unpark`; `ForkJoinPool.managedBlock`; `SharedThreadContainer.create` and `start`, `ThreadContainers.registerContainer` | a thread of the system; its task; the functions of `threads`; the context of the `Thread`, null unless set; counters; waiting on the futex of the thread; the loop of a blocker without a pool; a container that only starts its threads |
 //! | `AtomicLong.VMSupportsCS8`, `jdk.internal.misc.VM.initialize`, `VM.getSavedProperty`, `AccessController.doPrivileged` | true; the level of a booted JDK; null, as no option sets a property; the action, run |
 //! | `ForkJoinTask.invoke` and `join`, for the tasks `BigInteger` makes to multiply large numbers | the task, run in the thread of the program |
 //! | `jdk.internal.util.DecimalDigits.uncheckedPutCharLatin1`, `uncheckedPutCharUTF16` | the same stores, without `Unsafe` |
@@ -190,8 +194,10 @@
 //! the import that names the method, the reason and the way from `main`:
 //!
 //! ```text
-//! java.lang.Thread.<init>(Ljava/lang/Runnable;)V is not supported: starting a thread (java.lang.Thread): a program has one, the main thread
-//!   reached from Main.later(Ljava/lang/Runnable;)V
+//! java.lang.ref.ReferenceQueue.<init>()V is not supported: references the collector knows of (java.lang.ref): there are no weak references, cleaners or finalizers
+//!   reached from java/util/WeakHashMap.<init>(IF)V
+//!   from java/util/WeakHashMap.<init>()V
+//!   from Main.later(Ljava/lang/Runnable;)V
 //!   from Main.main([Ljava/lang/String;)V
 //! ```
 //!
@@ -200,7 +206,6 @@
 //! | `jdk.internal.misc.Unsafe` beyond the substitutions above | the memory outside the heap (`ByteBuffer.allocateDirect`) |
 //! | `jdk.internal.access.SharedSecrets` beyond the two methods above | the inside of `java.lang` of the JDK |
 //! | `Math.sin`, `cos`, `tan`, `exp`, `log`, `log10`, `pow` (and `cbrt`, `tanh` with JDK 25) in the program | `java` computes them with code of the machine (the intrinsics of HotSpot), whose results differ from those of `StrictMath` in the last bit for some arguments; the program is told to use `StrictMath` |
-//! | `new Thread`, `Thread.start`, `sleep`, `join` | a thread other than the main one, and waiting: a program has one thread |
 //! | `java.lang.reflect`, `java.lang.invoke` beyond the substitutions above | reflection and method handles |
 //! | `java.lang.ref` | weak references and cleaners |
 //! | `jdk.internal.misc.CDS` beyond the two methods above | the archive of classes |
@@ -224,8 +229,43 @@
 //! (`getBytes("windows-1252")`: whether the JDK has it is not known), a
 //! system property whose value is that of the installation of `java` or
 //! of the machine (`java.version`, `user.dir`...), waiting for another
-//! thread (`LockSupport.park`), `Thread.holdsLock` and the seeds of
+//! thread in a program that starts none (`LockSupport.park`, which would
+//! wait for ever), `Thread.holdsLock` there, the pools of
+//! `ForkJoinPool`, `InheritableThreadLocal`, and the seeds of
 //! `SecureRandom`.
+//!
+//! # Threads
+//!
+//! A program that starts threads (`Thread.start`, through `new Thread`,
+//! a pool of `Executors`...), or waits (`Object.wait`, `Thread.sleep`),
+//! is translated for several threads; the import finds it by itself.
+//! Each `Thread` is a thread of Linux, made with `clone` without a C
+//! library, on x86-64 and AArch64 (natively, and under `qemu-aarch64` in
+//! the tests); the linking of such a module for another target is
+//! refused with a message. What a thread has of its own, the collector
+//! that stops them all at safepoints, the monitors and the order of
+//! memory are described in the module `threads`:
+//!
+//! - `synchronized` methods and blocks, `Object.wait`, `notify`,
+//!   `notifyAll`, `Thread.join`, `sleep`, `interrupt`, `yield`,
+//!   `holdsLock`, `isAlive`, daemons; `volatile` fields, the atomic
+//!   classes and the access modes of `VarHandle`s, sequentially
+//!   consistent; `java.util.concurrent` from the bytecode of the JDK:
+//!   `ReentrantLock`, `Condition`, `CountDownLatch`, `ConcurrentHashMap`,
+//!   `LinkedBlockingQueue`, `Executors.newFixedThreadPool` with `submit`,
+//!   `Future.get`, `shutdown` and `awaitTermination`.
+//! - An exception a thread leaves goes to its handler, or is printed as
+//!   `java` prints it (`Exception in thread "Thread-0" ...`, without the
+//!   frames); the program goes on, and ends when `main` and the threads
+//!   that are not daemons have ended, or at `System.exit`.
+//! - A `ThreadLocal` has a value in each thread; `InheritableThreadLocal`
+//!   gives a new thread nothing (refused when it would).
+//! - The threads stop for a collection where the bytecode branches back
+//!   and where they wait: a thread that runs a long recursion without a
+//!   loop holds up the collection another needs until it reaches one.
+//! - Virtual threads, `ForkJoinPool` (parallel streams,
+//!   `CompletableFuture.supplyAsync`) and the list of the threads
+//!   (`Thread.getAllStackTraces`) are refused when the program runs.
 //!
 //! # Other languages
 //!
@@ -256,7 +296,8 @@
 //! without one: `Math.pow`, `exp`, `log` and the trigonometric functions
 //! (their results in `java` are those of code of the machine; without a
 //! JDK, `StrictMath` has none either), input (`System.in`), files,
-//! threads other than the main one, reflection, and `switch` patterns over
+//! threads on targets other than x86-64 and AArch64 Linux (the linking of
+//! the module refuses them), reflection, and `switch` patterns over
 //! enum constants or primitive values (`SwitchBootstraps.enumSwitch`).
 //! Without a JDK, `String.format`, `split`, streams, regular
 //! expressions and `Double.parseDouble` are absent too.
@@ -315,9 +356,10 @@
 //!   vary from run to run). So is the default `toString`.
 //! - A `NullPointerException` has no message (the "helpful" messages of
 //!   Java 14 name bytecode details).
-//! - There is one thread, the main one: `synchronized` only checks its
-//!   operand, and an atomic operation is the load and the store it
-//!   combines.
+//! - A program that starts no thread has one, the main one:
+//!   `synchronized` only checks its operand, and an atomic operation is
+//!   the load and the store it combines. One that starts threads is
+//!   translated for them (see below).
 //! - Class files are not verified (JVMS 4.10): code that `javac` would not
 //!   produce is either refused or translated as written.
 
@@ -335,6 +377,7 @@ mod library;
 mod roots;
 mod runtime;
 mod subst;
+mod threads;
 mod translate;
 mod world;
 
@@ -453,13 +496,39 @@ fn import_one(
     options: &Options,
     jdk: Option<&Jdk>,
 ) -> Result<ryvex_ir::Module, Error> {
+    match build(classes, main_class, options, jdk, false) {
+        (_, true) => build(classes, main_class, options, jdk, true).0,
+        (module, false) => module,
+    }
+}
+
+/// Translates the program for one thread or for several; also tells
+/// whether a module for one thread reached what needs several (see
+/// `threads`), which is then the one to make.
+fn build(
+    classes: &[Class],
+    main_class: &str,
+    options: &Options,
+    jdk: Option<&Jdk>,
+    threads: bool,
+) -> (Result<ryvex_ir::Module, Error>, bool) {
     let main_class = main_class.replace('.', "/");
-    let w = world::World::new(classes, options, jdk)?;
-    let class = w.class(&main_class)?;
-    w.request("main", move |w| runtime::main_fn(w, &class));
-    w.run()?;
-    let module = w.finish()?;
-    ryvex_ir::verify::module(&module)
-        .map_err(|e| Error::new(format!("ryvex-jvm built a module that is not valid: {e}")))?;
-    Ok(module)
+    let w = match world::World::new(classes, options, jdk, threads) {
+        Ok(w) => w,
+        Err(e) => return (Err(e), false),
+    };
+    let ran = w.class(&main_class).and_then(|class| {
+        w.request("main", move |w| runtime::main_fn(w, &class));
+        w.run()
+    });
+    let wants = w.wants_threads.get();
+    if let Err(e) = ran {
+        return (Err(e), wants);
+    }
+    let module = w.finish().and_then(|module| {
+        ryvex_ir::verify::module(&module)
+            .map_err(|e| Error::new(format!("ryvex-jvm built a module that is not valid: {e}")))?;
+        Ok(module)
+    });
+    (module, wants)
 }

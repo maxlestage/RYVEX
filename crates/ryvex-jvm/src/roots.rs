@@ -65,6 +65,10 @@ pub(crate) struct Config<'a> {
     /// The values that are an exception on its way to a handler (only
     /// filled for [`GcFault::Exception`]).
     pub exceptions: &'a [Value],
+    /// Whether the program has threads: the top and the stack of roots
+    /// are then those of the running thread, in its block (see
+    /// `threads`).
+    pub threads: bool,
 }
 
 /// A set of candidates, as bits.
@@ -451,9 +455,20 @@ pub(crate) fn insert(f: &mut Function, config: &Config) -> Result<u32, String> {
         list.push(v);
         v
     };
-    let top = add(f, &mut head, Inst::Addr(TOP.into()), Some(Type::Ptr));
-    let base = add(f, &mut head, Inst::Load(top, 0), Some(Type::Ptr));
-    let roots = add(f, &mut head, Inst::Addr(ROOTS.into()), Some(Type::Ptr));
+    let (top, base, roots) = if config.threads {
+        let tp = add(f, &mut head, Inst::Call("__ryvex_thread_self".into(), vec![], false), Some(Type::Ptr));
+        let tp_int = add(f, &mut head, Inst::Cast(CastOp::Bitcast, tp), Some(Type::I64));
+        let offset = add(f, &mut head, Inst::Iconst(crate::threads::TOP as u64), Some(Type::I64));
+        let cell = add(f, &mut head, Inst::Bin(BinOp::Add, tp_int, offset), Some(Type::I64));
+        let top = add(f, &mut head, Inst::Cast(CastOp::Bitcast, cell), Some(Type::Ptr));
+        let base = add(f, &mut head, Inst::Load(top, 0), Some(Type::Ptr));
+        let roots = add(f, &mut head, Inst::Load(tp, crate::threads::ROOTS), Some(Type::Ptr));
+        (top, base, roots)
+    } else {
+        let top = add(f, &mut head, Inst::Addr(TOP.into()), Some(Type::Ptr));
+        let base = add(f, &mut head, Inst::Load(top, 0), Some(Type::Ptr));
+        (top, base, add(f, &mut head, Inst::Addr(ROOTS.into()), Some(Type::Ptr)))
+    };
     let base_int = add(f, &mut head, Inst::Cast(CastOp::Bitcast, base), Some(Type::I64));
     let roots_int = add(f, &mut head, Inst::Cast(CastOp::Bitcast, roots), Some(Type::I64));
     let used = add(f, &mut head, Inst::Bin(BinOp::Sub, base_int, roots_int), Some(Type::I64));
