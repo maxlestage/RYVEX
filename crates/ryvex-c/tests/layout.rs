@@ -168,6 +168,8 @@ const PROBES: &[&str] = &[
     "_Alignof(long double)",
     "sizeof(1.0L)",
     "__SIZEOF_LONG_DOUBLE__",
+    "__LDBL_MANT_DIG__",
+    "__LDBL_MAX_EXP__",
     "sizeof(bool)",
     "_Alignof(char)",
     "_Alignof(short)",
@@ -478,8 +480,11 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
     let (linux, windows) = (target.os == Os::Linux, target.os == Os::Windows);
     // PowerPC has the macro of the byte order with GCC too.
     let little = target.arch.byte_order() == ryvex_ir::ByteOrder::Little && target.arch != Arch::Ppc64le;
-    // Big-endian PowerPC64 is checked with the `long double` of musl.
-    let double = target.arch == Arch::Ppc64;
+    // Big-endian PowerPC64 is checked with the `long double` of musl; RISC-V
+    // 64, LoongArch64, MIPS64 and SPARC64 have the binary128 of clang.
+    let double = target.arch == Arch::Ppc64
+        || linux
+            && matches!(target.arch, Arch::Riscv64 | Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64);
     const FAST16: [&str; 7] = [
         "sizeof(int_fast16_t)",
         "sizeof(uint_fast16_t)",
@@ -493,8 +498,20 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
     let lists = [
         (
             !windows && target != Target::new(Arch::Aarch64, Os::Macos) && !double,
-            &["sizeof(max_align_t)", "sizeof(long double)", "sizeof(1.0L)", "__SIZEOF_LONG_DOUBLE__"][..],
-            "long double is the double of the machine, not the 80-bit type of x87 or the 128-bit one",
+            &[
+                "sizeof(max_align_t)",
+                "sizeof(long double)",
+                "sizeof(1.0L)",
+                "__SIZEOF_LONG_DOUBLE__",
+                "__LDBL_MANT_DIG__",
+            ][..],
+            "long double is the double of the machine, not the 80-bit type of x87, the 128-bit one of AArch64 and \
+             s390x, or the double-double of PowerPC64",
+        ),
+        (
+            !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::Ppc64le && !double,
+            &["__LDBL_MAX_EXP__"][..],
+            "the same, where the double-double of PowerPC64 has the exponents of a double",
         ),
         (
             !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::S390x && !double,

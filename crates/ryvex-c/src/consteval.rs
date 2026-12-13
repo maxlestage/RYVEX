@@ -4,6 +4,7 @@
 //! functions plus an offset.
 
 use crate::ast::{BinOp, Expr, ExprKind, UnOp};
+use crate::quad::{self, QUAD};
 use crate::types::{Type, Types};
 use std::rc::Rc;
 
@@ -14,6 +15,8 @@ pub enum Const {
     /// to 128 bits for signed types.
     Int(u128),
     Float(f64),
+    /// A `long double` of 128 bits: its bits.
+    Quad(u128),
     /// The address of a symbol plus a byte offset.
     Addr(Rc<str>, i64),
 }
@@ -61,13 +64,19 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
     let int = |v: u128| Some(Const::Int(normalize(v, &e.ty, types)));
     match &e.kind {
         ExprKind::Int(v) => int(*v),
+        ExprKind::Float(f) if types.is_quad(&e.ty) => {
+            Some(Const::Quad(quad::convert(f.to_bits() as u128, quad::DOUBLE, QUAD)))
+        }
         ExprKind::Float(f) => Some(Const::Float(if e.ty == Type::Float { *f as f32 as f64 } else { *f })),
+        ExprKind::Quad(q) => Some(Const::Quad(*q)),
         ExprKind::Cast(x) => cast(eval(x, types)?, &x.ty, &e.ty, types),
         ExprKind::Unary(op, x) => {
             let c = eval(x, types)?;
             match (op, c) {
                 (UnOp::Neg, Const::Int(v)) => int(v.wrapping_neg()),
                 (UnOp::Neg, Const::Float(f)) => Some(Const::Float(-f)),
+                (UnOp::Neg, Const::Quad(q)) => Some(Const::Quad(quad::neg(q, QUAD))),
+                (UnOp::LogNot, Const::Quad(q)) => int(quad::is_zero(q, QUAD) as u128),
                 (UnOp::BitNot, Const::Int(v)) => int(!v),
                 (UnOp::LogNot, Const::Int(v)) => int((v == 0) as u128),
                 (UnOp::LogNot, Const::Float(f)) => int((f == 0.0) as u128),
@@ -95,6 +104,28 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                     };
                     Some(Const::Float(if e.ty == Type::Float { r as f32 as f64 } else { r }))
                 }
+                (Const::Quad(x), Const::Quad(y)) => {
+                    let op = match op {
+                        BinOp::Add => quad::Op::Add,
+                        BinOp::Sub => quad::Op::Sub,
+                        BinOp::Mul => quad::Op::Mul,
+                        BinOp::Div => quad::Op::Div,
+                        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                            let ord = quad::compare(x, y, QUAD);
+                            let truth = match op {
+                                BinOp::Eq => ord.is_some_and(|o| o.is_eq()),
+                                BinOp::Ne => ord.is_none_or(|o| o.is_ne()),
+                                BinOp::Lt => ord.is_some_and(|o| o.is_lt()),
+                                BinOp::Le => ord.is_some_and(|o| o.is_le()),
+                                BinOp::Gt => ord.is_some_and(|o| o.is_gt()),
+                                _ => ord.is_some_and(|o| o.is_ge()),
+                            };
+                            return int(truth as u128);
+                        }
+                        _ => return None,
+                    };
+                    Some(Const::Quad(quad::arith(op, x, y, QUAD)))
+                }
                 (Const::Addr(s, o), Const::Addr(t, p)) if s == t => match op {
                     BinOp::Eq => int((o == p) as u128),
                     BinOp::Ne => int((o != p) as u128),
@@ -109,7 +140,7 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             match eval(p, types)? {
                 Const::Int(v) => int((v as u64).wrapping_add(delta as u64) as u128),
                 Const::Addr(s, o) => Some(Const::Addr(s, o.wrapping_add(delta))),
-                Const::Float(_) => None,
+                Const::Float(_) | Const::Quad(_) => None,
             }
         }
         ExprKind::PtrDiff(a, b, scale) => match (eval(a, types)?, eval(b, types)?) {
@@ -145,10 +176,20 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
     }
 }
 
+/// Whether an integer constant expression is true; `None` for any other
+/// expression (an address may be that of a weak symbol, null).
+pub fn known_truth(e: &Expr, types: &Types) -> Option<bool> {
+    match eval(e, types)? {
+        Const::Int(v) => Some(v != 0),
+        _ => None,
+    }
+}
+
 fn truth(c: &Const) -> Option<bool> {
     match c {
         Const::Int(v) => Some(*v != 0),
         Const::Float(f) => Some(*f != 0.0),
+        Const::Quad(q) => Some(!quad::is_zero(*q, QUAD)),
         Const::Addr(..) => Some(true),
     }
 }
@@ -161,7 +202,7 @@ fn address(e: &Expr, types: &Types) -> Option<Const> {
         ExprKind::Member(base, f) if f.bits.is_none() => match address(base, types)? {
             Const::Addr(s, o) => Some(Const::Addr(s, o + f.offset as i64)),
             Const::Int(v) => Some(Const::Int((v as u64).wrapping_add(f.offset) as u128)),
-            Const::Float(_) => None,
+            Const::Float(_) | Const::Quad(_) => None,
         },
         ExprKind::Deref(p) => eval(p, types),
         _ => None,
@@ -220,7 +261,27 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
     if to.is_bool() {
         return truth(&c).map(|b| Const::Int(b as u128));
     }
+    if types.is_quad(to) {
+        return Some(Const::Quad(match c {
+            Const::Int(v) => quad::from_int(v, from.is_signed() || from.is_pointer(), QUAD),
+            Const::Float(f) => quad::convert(f.to_bits() as u128, quad::DOUBLE, QUAD),
+            Const::Quad(q) => q,
+            Const::Addr(..) => return None,
+        }));
+    }
     match c {
+        Const::Quad(q) => {
+            if to.is_float() {
+                let f = if *to == Type::Float {
+                    f32::from_bits(quad::convert(q, QUAD, quad::SINGLE) as u32) as f64
+                } else {
+                    f64::from_bits(quad::convert(q, QUAD, quad::DOUBLE) as u64)
+                };
+                Some(Const::Float(f))
+            } else {
+                Some(Const::Int(normalize(quad::to_int(q, to.is_signed(), QUAD), to, types)))
+            }
+        }
         Const::Int(v) => {
             if to.is_float() {
                 let f = if from.is_signed() || from.is_pointer() { v as i128 as f64 } else { v as f64 };

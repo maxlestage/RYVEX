@@ -74,7 +74,9 @@ impl Writer<'_> {
                 if *signed { name.into() } else { format!("unsigned {name}") }
             }
             Type::Float => "float".into(),
-            // `long double` is the `double` of ryvex-c.
+            // `long double` is the `double` of ryvex-c but on the targets
+            // where it is the binary128 of IEEE 754.
+            Type::Double(true) if self.types.quad => "long double".into(),
             Type::Double(_) => "double".into(),
             Type::Record(id) => self.record_name(*id),
             _ => "int".into(),
@@ -299,11 +301,24 @@ impl Writer<'_> {
                 }
             }
             Type::Float => format!("{:?}f", (k as f64 + 1.0) * if k % 2 == 1 { -1.25 } else { 1.25 }),
-            Type::Double(_) => format!("{:?}", (k as f64 + 1.0) * if k % 2 == 1 { -2.125 } else { 2.125 }),
+            Type::Double(long) => {
+                let suffix = if *long && self.types.quad { "L" } else { "" };
+                format!("{:?}{suffix}", (k as f64 + 1.0) * if k % 2 == 1 { -2.125 } else { 2.125 })
+            }
             t => format!("(({}){:#x})", self.declare(t, ""), 0x1000 + 16 * k),
         }
     }
 }
+
+/// Whether two values of 16 bytes differ, byte by byte.
+const ABI_DIFFERS: &str = "\nstatic int abi_differs(const void *a, const void *b) {
+    const unsigned char *x = a, *y = b;
+    for (int i = 0; i < 16; i++)
+        if (x[i] != y[i]) return 1;
+    return 0;
+}
+
+";
 
 /// The two files of a check of a signature, with the layout of `types`.
 /// `llp64`: the target is Windows, where `long` has 32 bits.
@@ -313,21 +328,23 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
     let all: Vec<&Type> = sig.params.iter().chain(&sig.extra).collect();
     let returns = !sig.ret.is_void();
     let mut k = 0u64;
-    // The values of each argument and of the result: (path, value).
-    let mut values = |t: &Type, name: &str| -> Vec<(String, String)> {
+    // The values of each argument and of the result: (path, value, whether
+    // it is a `long double` of 128 bits).
+    let mut values = |t: &Type, name: &str| -> Vec<(String, String, bool)> {
         let mut leaves = vec![];
         w.leaves(t, name, &mut leaves);
         leaves
             .iter()
             .map(|l| {
                 k += 1;
-                (l.path.clone(), w.value(l, k))
+                (l.path.clone(), w.value(l, k), types.is_quad(&l.ty))
             })
             .collect()
     };
-    let args: Vec<Vec<(String, String)>> =
+    let args: Vec<Vec<(String, String, bool)>> =
         all.iter().enumerate().map(|(i, t)| values(t, &format!("a{}", i + 1))).collect();
     let result = values(&sig.ret, "r");
+    let any_quad = args.iter().chain([&result]).flatten().any(|v| v.2);
     let params: Vec<String> =
         sig.params.iter().enumerate().map(|(i, t)| w.declare(t, &format!("a{}", i + 1))).collect();
     let mut list = params.clone();
@@ -337,13 +354,23 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
         list.push("void".into());
     }
     let head = w.declare(&sig.ret, &format!("abi_callee({})", list.join(", ")));
-    let compare = |text: &mut String, values: &[(String, String)], index: usize| {
-        for (path, value) in values {
-            let _ = writeln!(text, "    if ({path} != {value}) abi_seen({index});");
+    // A `long double` of 128 bits is compared byte by byte: its comparison
+    // is a function of the compiler's library, which the programs of the
+    // check are not linked with.
+    let compare = |text: &mut String, values: &[(String, String, bool)], index: usize| {
+        for (path, value, quad) in values {
+            if *quad {
+                let _ = writeln!(
+                    text,
+                    "    {{ long double abi_v = {value}; if (abi_differs(&{path}, &abi_v)) abi_seen({index}); }}"
+                );
+            } else {
+                let _ = writeln!(text, "    if ({path} != {value}) abi_seen({index});");
+            }
         }
     };
-    let set = |text: &mut String, values: &[(String, String)]| {
-        for (path, value) in values {
+    let set = |text: &mut String, values: &[(String, String, bool)]| {
+        for (path, value, _) in values {
             let _ = writeln!(text, "    {path} = {value};");
         }
     };
@@ -353,7 +380,8 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
         callee += "#include <stdarg.h>\n";
     }
     callee += &declarations;
-    callee += "void abi_seen(int which);\n\n";
+    callee += "void abi_seen(int which);\n";
+    callee += if any_quad { ABI_DIFFERS } else { "\n" };
     let _ = writeln!(callee, "{head} {{");
     if sig.variadic && !sig.extra.is_empty() {
         let _ = writeln!(callee, "    va_list ap;\n    va_start(ap, a{});", sig.params.len());
@@ -376,6 +404,9 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
     let mut caller =
         String::from("/* The caller of a check of `ryvex abi`: main returns the arguments that differ. */\n");
     caller += &declarations;
+    if any_quad {
+        caller += ABI_DIFFERS;
+    }
     let _ = writeln!(caller, "{head};\n");
     caller += "static int abi_first = -1, abi_more;\n\n";
     caller += "void abi_seen(int which) {\n    if (abi_first < 0) abi_first = which;\n    \

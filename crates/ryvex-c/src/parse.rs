@@ -19,6 +19,7 @@ use crate::ast::*;
 use crate::consteval;
 use crate::diag::{Error, Loc, Result};
 use crate::lex::{Kind, Token};
+use crate::quad;
 use crate::types::*;
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{Inline, Linkage};
@@ -318,6 +319,8 @@ impl Parser {
                     Arch::S390x => 8,
                     _ => 0,
                 },
+                quad: crate::abi::Conv::of(target).is_some_and(crate::abi::Conv::quad_long_double),
+                long_double_refused: crate::abi::long_double_refused(target),
                 ..Types::default()
             },
             scopes: vec![Scope::default()],

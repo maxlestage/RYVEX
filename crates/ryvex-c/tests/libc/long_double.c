@@ -1,6 +1,9 @@
-/* long double, which is double for RYVEX on Windows and macOS: the
-   functions of <math.h>, <stdlib.h> and <wchar.h> for it, and printf. Not
-   for Linux, whose C library has a wider type RYVEX does not have. */
+/* long double: the functions of <math.h>, <stdlib.h> and <wchar.h> for it,
+   and printf. It is double for RYVEX on Windows and macOS, and the binary128
+   of IEEE 754 on Linux on RISC-V 64, LoongArch64, MIPS64 and SPARC64 (where
+   tests/cross.rs runs this program, and on s390x and little-endian
+   PowerPC64, whose C library takes the double then). Not for the other
+   Linux targets, whose C library has a type RYVEX does not have. */
 #include <float.h>
 #include <math.h>
 #include <stdio.h>

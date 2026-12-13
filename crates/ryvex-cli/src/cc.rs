@@ -51,7 +51,11 @@ target has none installed). A program that uses nothing from it becomes a
 static executable written by RYVEX alone; one that uses it is linked by the
 system C compiler, for the architecture of the host only: for another, -c
 gives the object to link with the C library of the target. `long double` is
-the `double` of the machine on every target.
+the binary128 of IEEE 754 on RISC-V 64, LoongArch64, MIPS64 and SPARC64, as
+there in C (its arithmetic calls libgcc, or the C library on SPARC64), and
+the `double` of the machine elsewhere: on x86-64, i686, AArch64 and RISC-V
+32 Linux, whose C has a wider type, calls of other modules that pass one are
+refused.
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows (x86-64 and ARM64): COFF objects; executables (PE32+) are linked by
 RYVEX, the C library imported from msvcrt.dll.

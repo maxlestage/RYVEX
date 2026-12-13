@@ -55,7 +55,11 @@ pub enum ExprKind {
     /// An integer constant: the bits of its type, sign-extended to 128
     /// bits for a signed type ([`crate::consteval::normalize`]).
     Int(u128),
+    /// A floating constant; of a `long double` of 128 bits too, which then
+    /// has this value exactly.
     Float(f64),
+    /// A `long double` of 128 bits: its bits ([`crate::quad`]).
+    Quad(u128),
     /// A string literal, by index in [`Unit::strings`]; an array.
     Str(u32),
     /// A local variable, by index in [`FuncDef::locals`].

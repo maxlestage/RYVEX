@@ -9,13 +9,18 @@
 //! 16 but on s390x (to 8), on the targets of 64 bits; those of 32 bits
 //! have none.
 //!
+//! `long double` is `double` (8 bytes) but where [`Types::quad`] says it is
+//! the binary128 of IEEE 754: 16 bytes, aligned to 16,
+//! which the IR holds in two `i64` values as an `__int128` (see
+//! [`crate::quad`] for its constants).
+//!
 //! `const` and `restrict` are not part of a type: they change neither the
 //! layout nor the code RYVEX generates (the parser remembers `const` for the
 //! objects with static storage, which go to read-only data). `volatile` is
 //! kept where it changes the code: on the members of a structure
 //! ([`Field::volatile`]) and on what a pointer points to
 //! ([`Type::Volatile`]); the parser keeps it for variables. Enumerations are
-//! their underlying integer type. `long double` is `double`.
+//! their underlying integer type.
 
 use std::rc::Rc;
 
@@ -43,8 +48,8 @@ pub enum Type {
     /// An integer: its kind and whether it is signed. `_Bool` is unsigned.
     Int(IntKind, bool),
     Float,
-    /// `double`, and `long double` (with `true`), which has the same
-    /// representation here.
+    /// `double`, and `long double` (with `true`): the same representation,
+    /// or binary128 where [`Types::quad`] says so.
     Double(bool),
     Ptr(Rc<Type>),
     /// An array; no length for an array of unknown size.
@@ -265,11 +270,30 @@ pub struct Types {
     /// bytes in structures, as the System V i386 ABI has them; 8 on s390x,
     /// where `__int128` is.
     pub align_cap: u64,
+    /// `long double` is the binary128 of IEEE 754, of 16 bytes, not
+    /// `double`: see [`crate::abi::Conv::quad_long_double`].
+    pub quad: bool,
+    /// Why a `long double` does not cross a call to another module as the
+    /// C convention has it, on the targets where RYVEX has the 64-bit
+    /// `double` for it and C another type: see
+    /// [`crate::abi::long_double_refused`].
+    pub long_double_refused: Option<&'static str>,
 }
 
 impl Types {
     pub fn record(&self, id: u32) -> &Record {
         &self.records[id as usize]
+    }
+
+    /// Whether a type is a `long double` of 128 bits.
+    pub fn is_quad(&self, t: &Type) -> bool {
+        self.quad && *t.unqualified() == Type::Double(true)
+    }
+
+    /// Whether the values of a type are two `i64` in the IR: `__int128`,
+    /// and a `long double` of 128 bits.
+    pub fn is_pair(&self, t: &Type) -> bool {
+        t.is_int128() || self.is_quad(t)
     }
 
     /// The bytes of a pointer: 8, or 4 on an ILP32 target.
@@ -290,6 +314,7 @@ impl Types {
                 IntKind::Int128 => 16,
             },
             Type::Float => 4,
+            Type::Double(true) if self.quad => 16,
             Type::Double(_) => 8,
             Type::Ptr(_) => self.pointer_size(),
             Type::Array(e, n) => self.size(e) * n.unwrap_or(0),

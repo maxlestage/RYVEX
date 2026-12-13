@@ -1,14 +1,17 @@
-/* float.h: provided by RYVEX for its C front-end. long double is double. */
+/* float.h: provided by RYVEX for its C front-end. long double is the
+   binary128 of IEEE 754 where the target's C convention has it and RYVEX
+   follows it (RISC-V 64, LoongArch64, MIPS64, SPARC64), double elsewhere:
+   the predefined macros say which. */
 #ifndef __RYVEX_FLOAT_H
 #define __RYVEX_FLOAT_H
 
 #define FLT_RADIX 2
 #define FLT_ROUNDS 1
 #define FLT_EVAL_METHOD 0
-#define DECIMAL_DIG 17
+#define DECIMAL_DIG __DECIMAL_DIG__
 #define FLT_DECIMAL_DIG 9
 #define DBL_DECIMAL_DIG 17
-#define LDBL_DECIMAL_DIG 17
+#define LDBL_DECIMAL_DIG __LDBL_DECIMAL_DIG__
 #define FLT_HAS_SUBNORM 1
 #define DBL_HAS_SUBNORM 1
 #define LDBL_HAS_SUBNORM 1
@@ -35,15 +38,15 @@
 #define DBL_MIN 2.22507385850720138309023271733240406e-308
 #define DBL_TRUE_MIN 4.94065645841246544176568792868221372e-324
 
-#define LDBL_MANT_DIG DBL_MANT_DIG
-#define LDBL_DIG DBL_DIG
-#define LDBL_MIN_EXP DBL_MIN_EXP
-#define LDBL_MIN_10_EXP DBL_MIN_10_EXP
-#define LDBL_MAX_EXP DBL_MAX_EXP
-#define LDBL_MAX_10_EXP DBL_MAX_10_EXP
-#define LDBL_MAX 1.79769313486231570814527423731704357e+308L
-#define LDBL_EPSILON 2.22044604925031308084726333618164062e-16L
-#define LDBL_MIN 2.22507385850720138309023271733240406e-308L
-#define LDBL_TRUE_MIN 4.94065645841246544176568792868221372e-324L
+#define LDBL_MANT_DIG __LDBL_MANT_DIG__
+#define LDBL_DIG __LDBL_DIG__
+#define LDBL_MIN_EXP __LDBL_MIN_EXP__
+#define LDBL_MIN_10_EXP __LDBL_MIN_10_EXP__
+#define LDBL_MAX_EXP __LDBL_MAX_EXP__
+#define LDBL_MAX_10_EXP __LDBL_MAX_10_EXP__
+#define LDBL_MAX __LDBL_MAX__
+#define LDBL_EPSILON __LDBL_EPSILON__
+#define LDBL_MIN __LDBL_MIN__
+#define LDBL_TRUE_MIN __LDBL_DENORM_MIN__
 
 #endif

@@ -265,6 +265,62 @@ fn ryvex_c_and_clang_agree_on_int128() {
     }
 }
 
+/// A long double between other values: binary128 where the C compilers
+/// of the target have it.
+const QUAD: &str = "long double f(int a, long double b, double c, long double d);";
+
+#[test]
+fn long_double_travels_as_binary128() {
+    let pair = "long double (binary128 of IEEE 754), as its two doublewords in registers: ";
+    has(
+        &explained("riscv64", QUAD, &[]),
+        &[
+            &format!("p2      long double  16 bytes, align 16  {pair}bytes 0-7 in a1, bytes 8-15 in a2"),
+            "p3      double       8 bytes, align 8    floating point: fa0",
+            &format!("result  long double  16 bytes, align 16  {pair}bytes 0-7 in a0, bytes 8-15 in a1"),
+            "ryvex-c calls the functions of libgcc (__addtf3 and the others) for its arithmetic, as clang does",
+        ],
+    );
+    has(
+        &explained("mips64el", QUAD, &[]),
+        &[
+            &format!("{pair}bytes 0-7 in $f14, bytes 8-15 in $f15"),
+            &format!("{pair}bytes 0-7 in $f18, bytes 8-15 in $f19"),
+            &format!("{pair}bytes 0-7 in $f0, bytes 8-15 in $f2"),
+        ],
+    );
+    has(
+        &explained("sparc64", QUAD, &[]),
+        &[
+            &format!("{pair}bytes 0-7 in %d4, bytes 8-15 in %d6"),
+            "p3      double       8 bytes, align 8    floating point: %d8",
+            &format!("{pair}bytes 0-7 in %d12, bytes 8-15 in %d14"),
+            "ryvex-c calls the _Qp_ functions of the C library for its arithmetic, as clang does",
+        ],
+    );
+    has(
+        &explained("x86_64", "long double f(long double b);", &[]),
+        &[
+            "p1      long double  8 bytes, align 8  floating point: xmm0",
+            "note: RYVEX does not pass this signature as the C convention does",
+            "RYVEX has the double of the machine (64 bits) where the C compilers of this system have a wider type",
+        ],
+    );
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_long_double() {
+    // On SPARC64 the source has no variable arguments: clang 18 reads a
+    // variable long double at the next place, not at the even one where
+    // its callers and GCC put it.
+    for target in ["riscv64", "loongarch64", "mips64el", "mips64", "sparc64"] {
+        let Some((out, code)) = check(target, QUAD) else { continue };
+        assert_eq!(code, Some(0), "{target}:\n{out}");
+        has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+        assert!(!out.contains("DIFFER") && !out.contains("FAILED"), "{target}:\n{out}");
+    }
+}
+
 #[test]
 fn what_is_refused() {
     let (_, err, code) = abi(&["--target", "i686", "-e", "__int128 f(__int128 a);"]);

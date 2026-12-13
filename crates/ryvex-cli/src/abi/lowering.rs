@@ -318,10 +318,15 @@ fn function(ir: &str, name: &str) -> Option<(LType, String, Vec<Param>)> {
 }
 
 /// What clang made of the callee: the shape of each named parameter and
-/// of the result. `None` when the IR could not be read. On i386 (`i386`)
-/// an aggregate clang passes as its members, each a word or two of the
-/// stack, is a copy on the stack as one passed `byval` is.
-pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, sparc: bool, i386: bool) -> Option<(Vec<Shape>, Shape)> {
+/// of the result. `None` when the IR could not be read. On i386 an
+/// aggregate clang passes as its members, each a word or two of the stack,
+/// is a copy on the stack as one passed `byval` is. A `long double` of 128
+/// bits is one `fp128` of the IR, which the backend passes as its two
+/// doublewords: in float registers on MIPS64 and SPARC64, in integer
+/// registers on RISC-V and LoongArch.
+pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Option<(Vec<Shape>, Shape)> {
+    let (sparc, i386) = (conv == Conv::V9, conv == Conv::I386);
+    let quad = if matches!(conv, Conv::N64 | Conv::V9) { Kind::Float } else { Kind::Int };
     let named = named_types(ir);
     let (ret, head, params) = function(ir, "abi_callee")?;
     let mut groups: Vec<Vec<&Param>> = vec![vec![]; sig.params.len()];
@@ -373,6 +378,18 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, sparc: bool, i386:
             // An `__int128` is one `i128` of the IR, which the backend
             // passes as its two doublewords.
             [p] if p.ty == LType::Int(128) => Shape::Values(vec![Kind::Int; 2]),
+            [p] if p.ty == LType::Float(16) && types.quad => Shape::Values(vec![quad; 2]),
+            // MIPS64: clang writes the doubleword that brings it to an even
+            // place as an `i64` before it, which ryvex-c's signature has
+            // among its pads.
+            [pad, p]
+                if p.ty == LType::Float(16)
+                    && types.quad
+                    && pad.ty == LType::Int(64)
+                    && !pad.name.starts_with("%a") =>
+            {
+                Shape::Values(vec![quad; 2])
+            }
             ps => {
                 let by_word = sparc && ps.iter().any(|p| p.attributes.contains("inreg"));
                 let parts: Vec<LType> = ps.iter().map(|p| p.ty.clone()).collect();
@@ -386,6 +403,8 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, sparc: bool, i386:
         Shape::Nothing
     } else if ret == LType::Int(128) {
         Shape::Values(vec![Kind::Int; 2])
+    } else if ret == LType::Float(16) && types.quad {
+        Shape::Values(vec![quad; 2])
     } else {
         let by_word = sparc && head.contains("inreg");
         Shape::Values(values_of(&[ret], &sig.ret, types, &named, by_word))

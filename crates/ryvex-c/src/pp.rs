@@ -460,6 +460,34 @@ pub fn predefined(target: Target) -> String {
     // ILP32 for the 32-bit Linux targets, whose fast types are those of the
     // GNU C library there.
     let ilp32 = matches!(arch, Arch::I686 | Arch::Riscv32 | Arch::Armv7);
+    // `long double` is the binary128 of IEEE 754 where the C convention
+    // has it and RYVEX follows it, with the values clang gives.
+    if crate::abi::Conv::of(target).is_some_and(crate::abi::Conv::quad_long_double) {
+        let quad = [
+            ("__SIZEOF_LONG_DOUBLE__", "16"),
+            ("__LDBL_MANT_DIG__", "113"),
+            ("__LDBL_DIG__", "33"),
+            ("__LDBL_DECIMAL_DIG__", "36"),
+            ("__LDBL_MIN_EXP__", "(-16381)"),
+            ("__LDBL_MAX_EXP__", "16384"),
+            ("__LDBL_MIN_10_EXP__", "(-4931)"),
+            ("__LDBL_MAX_10_EXP__", "4932"),
+            ("__LDBL_MAX__", "1.18973149535723176508575932662800702e+4932L"),
+            ("__LDBL_MIN__", "3.36210314311209350626267781732175260e-4932L"),
+            ("__LDBL_EPSILON__", "1.92592994438723585305597794258492732e-34L"),
+            ("__LDBL_DENORM_MIN__", "6.47517511943802511092443895822764655e-4966L"),
+            ("__DECIMAL_DIG__", "36"),
+        ];
+        let mut out = String::new();
+        for line in s.lines() {
+            let name = line.strip_prefix("#define ").and_then(|l| l.split(' ').next());
+            match quad.iter().find(|(n, _)| Some(*n) == name) {
+                Some((n, v)) => out += &format!("#define {n} {v}\n"),
+                None => out += &format!("{line}\n"),
+            }
+        }
+        s = out;
+    }
     // `__int128` is there on the 64-bit targets.
     if !ilp32 {
         s.push_str("#define __SIZEOF_INT128__ 16\n");

@@ -352,8 +352,7 @@ pub fn check(target: Target, types: &Types, sig: &Signature, notes: &[String]) -
     let ir = clang(cc, target, &dir, "callee.c", true)
         .map_err(|e| format!("clang does not compile the callee written for the check: {e}"))?;
     let ir = String::from_utf8_lossy(&ir);
-    let sparc = target.arch == Arch::Sparc64;
-    let theirs = lowering::clang_shapes(&ir, sig, types, sparc, target.arch == Arch::I686);
+    let theirs = lowering::clang_shapes(&ir, sig, types, conv);
     let ours = lowering::ryvex_shapes(sig, conv, types);
     let lowering_line: String;
     match (theirs, ours) {

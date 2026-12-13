@@ -548,6 +548,7 @@ impl Parser {
                                 Expr::int(consteval::normalize(v.wrapping_neg(), &ty, &self.types), ty, loc)
                             }
                             ExprKind::Float(f) => mk(ExprKind::Float(-f), ty, loc),
+                            ExprKind::Quad(q) => mk(ExprKind::Quad(quad::neg(q, quad::QUAD)), ty, loc),
                             _ => mk(ExprKind::Unary(UnOp::Neg, bx(e)), ty, loc),
                         },
                         _ => match e.kind {
@@ -921,6 +922,13 @@ impl Parser {
         } else {
             (&lower[..], DOUBLE)
         };
+        if self.types.is_quad(&ty) {
+            // The value exactly, rounded once to the 113 bits.
+            let Some(q) = quad::parse(body, quad::QUAD) else {
+                return err(t.loc, format!("invalid floating constant '{text}'"));
+            };
+            return Ok(mk(ExprKind::Quad(q), ty, t.loc));
+        }
         let v = if hex { parse_hex_float(body) } else { body.parse::<f64>().ok() };
         let Some(v) = v else { return err(t.loc, format!("invalid floating constant '{text}'")) };
         let v = if ty == Type::Float { v as f32 as f64 } else { v };
@@ -1060,10 +1068,10 @@ impl Parser {
                             return err(loc, "va_arg of a type that is not a scalar or a structure");
                         }
                         // The structures passed by address where the C
-                        // convention has them by value cannot be read.
+                        // convention has them by value cannot be read, nor a
+                        // `long double` where C has another type for it.
                         let conv = crate::abi::Conv::of(Target::new(self.arch, self.os));
-                        if record && let Some(what) = conv.and_then(|c| crate::abi::va_arg_refused(&ty, c, &self.types))
-                        {
+                        if let Some(what) = conv.and_then(|c| crate::abi::va_arg_refused(&ty, c, &self.types)) {
                             return err(loc, format!("va_arg of {what} is not supported"));
                         }
                         mk(ExprKind::VaArg(bx(ap)), ty, loc)
@@ -1149,7 +1157,11 @@ impl Parser {
                     self.assign_expr()?;
                 }
                 self.expect(")")?;
-                let ty = if name.ends_with('f') { Type::Float } else { DOUBLE };
+                let ty = match name.as_bytes().last() {
+                    Some(b'f') => Type::Float,
+                    Some(b'l') => Type::Double(true),
+                    _ => DOUBLE,
+                };
                 let v = if name.contains("nan") { f64::NAN } else { f64::INFINITY };
                 return Ok(mk(ExprKind::Float(v), ty, loc));
             }
@@ -1229,7 +1241,8 @@ impl Parser {
             found = Some((Builtin::Bswap, vec![t.clone()], t));
         }
         match base {
-            "fabs" | "fabsl" => found = Some((Builtin::Fabs, vec![DOUBLE], DOUBLE)),
+            "fabs" => found = Some((Builtin::Fabs, vec![DOUBLE], DOUBLE)),
+            "fabsl" => found = Some((Builtin::Fabs, vec![Type::Double(true)], Type::Double(true))),
             "fabsf" => found = Some((Builtin::Fabs, vec![Type::Float], Type::Float)),
             _ => {}
         }

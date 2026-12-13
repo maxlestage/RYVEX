@@ -394,7 +394,7 @@ impl Banks {
                     };
                 Out::new(kind, vec![place])
             }
-            Class::Pieces(pieces) if t.is_int128() => self.int128(pieces, variable),
+            Class::Pieces(pieces) if types.is_pair(t) => self.int128(pieces, what(t, types), variable),
             Class::Pieces(pieces) => self.aggregate(pieces, t, types, variable),
             Class::Narrow(_) | Class::Right(_) => {
                 Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], vec![self.integer(T::I64)])
@@ -417,13 +417,13 @@ impl Banks {
         }
     }
 
-    /// An `__int128`: two integer registers, an even pair where the
-    /// convention wants one; on RISC-V and LoongArch its low half in the
-    /// last register and its high half on the stack; else 16 bytes of the
-    /// stack at a multiple of 16, and on AArch64 no later argument takes an
-    /// integer register.
-    fn int128(&mut self, pieces: &[(T, u32)], variable: bool) -> Out {
-        let what = INT128;
+    /// An `__int128`, or a `long double` of 128 bits on RISC-V and
+    /// LoongArch (`what` says which): two integer registers, an even pair
+    /// where the convention wants one; on RISC-V and LoongArch its low half
+    /// in the last register and its high half on the stack; else 16 bytes
+    /// of the stack at a multiple of 16, and on AArch64 no later argument
+    /// takes an integer register.
+    fn int128(&mut self, pieces: &[(T, u32)], what: &str, variable: bool) -> Out {
         if self.conv == Conv::Apple64 && variable {
             let place = self.stack.take(16, 16);
             return Out::on_stack(format!("{what}, variable: on the stack, at a multiple of 16 bytes"), place, 16);
@@ -538,7 +538,7 @@ impl Banks {
                 let class = if hfa {
                     "homogeneous float aggregate in registers".to_string()
                 } else {
-                    format!("{} in registers", what(ret))
+                    format!("{} in registers", what(ret, types))
                 };
                 (Out::pieces(class, size, &pieces, places), false)
             }
@@ -570,9 +570,22 @@ fn in_memory(reg: &str, back: &str) -> Out {
 /// bytes (the high one first in big-endian).
 const INT128: &str = "integer of 128 bits, as its two doublewords";
 
-/// What the pieces of a class are of: an aggregate, or an `__int128`.
-fn what(t: &Type) -> &'static str {
-    if t.is_int128() { INT128 } else { "aggregate" }
+/// The class of a `long double` that is the binary128 of IEEE 754, which
+/// travels as the two doublewords of its bytes, as an `__int128` does (the
+/// high one first in big-endian), in float registers where the target
+/// passes it so.
+const QUAD: &str = "long double (binary128 of IEEE 754), as its two doublewords";
+
+/// What the pieces of a class are of: an aggregate, an `__int128`, or a
+/// `long double` of 128 bits.
+fn what(t: &Type, types: &Types) -> &'static str {
+    if t.is_int128() {
+        INT128
+    } else if types.is_quad(t) {
+        QUAD
+    } else {
+        "aggregate"
+    }
 }
 
 fn scalar_kind(t: &Type) -> String {
@@ -613,7 +626,7 @@ fn out_of(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable_ints
                 n if n == places.len() => "on the stack",
                 _ => "split between registers and the stack",
             };
-            Out::pieces(format!("{} {class}", what(t)), size, p, places)
+            Out::pieces(format!("{} {class}", what(t, types)), size, p, places)
         }
         Class::Narrow(_) | Class::Right(_) => {
             Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], places)
@@ -740,7 +753,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                     let places = (0..p.len())
                         .map(|i| if all_floats { format!("$f{}", 2 * i) } else { format!("$v{i}") })
                         .collect();
-                    Out::pieces(format!("{} in registers", what(&sig.ret)), types.size(&sig.ret), p, places)
+                    Out::pieces(format!("{} in registers", what(&sig.ret, types)), types.size(&sig.ret), p, places)
                 }
                 (Class::Pieces(p), _) => {
                     let places = p
@@ -750,7 +763,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                             if t.is_float() { format!("%d{}", 2 * d) } else { format!("%o{d}") }
                         })
                         .collect();
-                    Out::pieces(format!("{} in registers", what(&sig.ret)), types.size(&sig.ret), p, places)
+                    Out::pieces(format!("{} in registers", what(&sig.ret, types)), types.size(&sig.ret), p, places)
                 }
                 (c, _) => out_of(c, &sig.ret, types, vec!["%o0".into()], false),
             };
@@ -820,7 +833,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                             }
                         })
                         .collect();
-                    Out::pieces(format!("{} in registers", what(&sig.ret)), types.size(&sig.ret), p, places)
+                    Out::pieces(format!("{} in registers", what(&sig.ret, types)), types.size(&sig.ret), p, places)
                 }
                 c => out_of(c, &sig.ret, types, vec![int.into()], false),
             };
@@ -927,7 +940,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                             }
                         })
                         .collect();
-                    Out::pieces(format!("{} in registers", what(&sig.ret)), types.size(&sig.ret), p, places)
+                    Out::pieces(format!("{} in registers", what(&sig.ret, types)), types.size(&sig.ret), p, places)
                 }
                 c => out_of(c, &sig.ret, types, vec!["r3".into()], false),
             };
@@ -976,14 +989,10 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
             notes.push(format!("RYVEX: va_arg does not read {} ({why})", types.name(t)));
         }
     }
-    let wide_long_double = !matches!(conv, Conv::Win64 | Conv::WinArm64 | Conv::Apple64 | Conv::AapcsVfp)
-        && !(target.arch == Arch::Ppc64 && target.os == Os::Linux);
-    if wide_long_double && all.iter().chain([&sig.ret]).any(|t| has_long_double(t, types)) {
-        notes.push(
-            "long double: RYVEX has the double of the machine (64 bits) where the C compilers of this system \
-             have a wider type: this explanation is that of a double"
-                .into(),
-        );
+    if all.iter().chain([&sig.ret]).any(|t| abi::has_long_double(t, types))
+        && let Some(note) = long_double_note(target, types)
+    {
+        notes.push(note.into());
     }
     let variadic = (sig.variadic && sig.extra.is_empty()).then(|| variadic_rule(conv));
     if sig.variadic && !sig.extra.is_empty() {
@@ -1013,13 +1022,35 @@ fn elfv2_out(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable: 
     }
 }
 
-/// Whether a type has a `long double` in it.
-fn has_long_double(t: &Type, types: &Types) -> bool {
-    match t {
-        Type::Double(true) => true,
-        Type::Array(e, _) => has_long_double(e, types),
-        Type::Record(id) => types.record(*id).fields.iter().any(|f| has_long_double(&f.ty, types)),
-        _ => false,
+/// What a signature with a `long double` has to know of it on a target.
+fn long_double_note(target: Target, types: &Types) -> Option<&'static str> {
+    if types.quad {
+        return Some(if target.arch == Arch::Sparc64 {
+            "long double: the binary128 of IEEE 754, as the C compilers of this system have it; ryvex-c calls \
+             the _Qp_ functions of the C library for its arithmetic, as clang does"
+        } else {
+            "long double: the binary128 of IEEE 754, as the C compilers of this system have it; ryvex-c calls \
+             the functions of libgcc (__addtf3 and the others) for its arithmetic, as clang does"
+        });
+    }
+    if types.long_double_refused.is_some() {
+        return Some(
+            "long double: RYVEX has the double of the machine (64 bits) where the C compilers of this system \
+             have a wider type: this explanation is that of a double",
+        );
+    }
+    match (target.arch, target.os) {
+        (Arch::S390x | Arch::Ppc64le, Os::Linux) => Some(
+            "long double: RYVEX has the double of the machine (64 bits), as the C compilers of this system \
+             with -mlong-double-64, whose C library then gives the functions of double for those of long \
+             double; code compiled with the type of 128 bits does not agree with it",
+        ),
+        (Arch::X86_64, Os::Macos) => Some(
+            "long double: RYVEX has the double of the machine (64 bits) where the C compilers of this system \
+             have the 80 bits of x87: this explanation is that of a double, and the headers of RYVEX give the \
+             functions of double for those of long double",
+        ),
+        _ => None,
     }
 }
 

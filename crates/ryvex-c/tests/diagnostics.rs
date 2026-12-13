@@ -163,3 +163,83 @@ fn float_variable_arguments_to_other_modules() {
         .collect();
     assert_eq!(calls, ["take", "printf"]);
 }
+
+/// The names of the functions a module calls, in order.
+fn calls(m: &ryvex_ir::Module) -> Vec<String> {
+    m.functions
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts).map(move |&v| f.inst(v)))
+        .filter_map(|i| match i {
+            ryvex_ir::Inst::Call(name, ..) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `long double` is the binary128 of IEEE 754 where the C compilers of
+/// Linux have it and RYVEX follows them, its arithmetic in the functions
+/// libgcc has (those of the C library on SPARC64). Where C has another
+/// type than RYVEX's 64-bit `double`, a call of another module that passes
+/// one and `va_arg` of one are refused; the operand of `?:` a constant
+/// condition leaves out is not compiled (the type-generic macros of the C
+/// library name the functions of every floating type).
+#[test]
+fn long_double_where_c_has_another_type() {
+    let src = "long double f(long double a, long double b, int i) { return a * b + i < 2 ? a / b : -a; }\n\
+               _Static_assert(sizeof(long double) == 16 && _Alignof(long double) == 16, \"binary128\");\n";
+    let m = ryvex_c::compile_str("t.c", src, &Options::new(Arch::Riscv64, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(calls(&m), ["__multf3", "__floatsitf", "__addtf3", "__floatsitf", "__lttf2", "__divtf3"]);
+    let m = ryvex_c::compile_str("t.c", src, &Options::new(Arch::Sparc64, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(calls(&m), ["_Qp_mul", "_Qp_itoq", "_Qp_add", "_Qp_itoq", "_Qp_flt", "_Qp_div"]);
+    // A structure of one is passed by the address of a copy between the
+    // functions of the module, and refused between modules.
+    let one = "struct one { long double v; };\nstruct one g(struct one);\n\
+               static struct one h(struct one o) { return o; }\nstruct one f(struct one o) { return g(h(o)); }\n";
+    for arch in [Arch::Riscv64, Arch::Loongarch64, Arch::Mips64, Arch::Sparc64] {
+        let e = ryvex_c::compile_str("t.c", one, &Options::new(arch, Level::O0)).expect_err("an error").to_string();
+        assert!(e.contains("t.c:4:38: error: cannot call g of another module: a structure with a long double"), "{e}");
+    }
+    let refused = [
+        (Target::new(Arch::X86_64, Os::Linux), "the 80-bit type of x87 in C"),
+        (Target::new(Arch::I686, Os::Linux), "the 80-bit type of x87 in 12 bytes in C"),
+        (Target::new(Arch::Aarch64, Os::Linux), "binary128 in C"),
+        (Target::new(Arch::Riscv32, Os::Linux), "binary128 in C"),
+    ];
+    let printf = "int printf(const char *, ...);\nvoid f(long double x) {\n    printf(\"%Lf\", x);\n}\n";
+    let sqrtl = "long double sqrtl(long double);\ndouble f(double x) { return sqrtl(x); }\n";
+    let va = "#include <stdarg.h>\nlong double f(int n, ...) {\n    va_list ap;\n    va_start(ap, n);\n    \
+              return va_arg(ap, long double);\n}\n";
+    let local = "static long double g(long double x) { return x * 2; }\n\
+                 double h(double);\nlong double l(long double);\n\
+                 double f(double x) { return g(x) + (sizeof(x) == 4 ? l(x) : h(x)); }\n";
+    for (target, what) in refused {
+        let opts = Options::for_target(target, Level::O0);
+        let e = ryvex_c::compile_str("t.c", printf, &opts).expect_err("an error").to_string();
+        let head = format!("t.c:3:11: error: cannot call printf of another module: a long double ({what}");
+        assert!(e.starts_with(&head), "{}: {e}", target.name());
+        assert!(e.contains("the 64-bit double in RYVEX) does not follow the C convention in RYVEX"), "{e}");
+        let e = ryvex_c::compile_str("t.c", sqrtl, &opts).expect_err("an error").to_string();
+        assert!(e.contains("cannot call sqrtl of another module: a long double"), "{}: {e}", target.name());
+        let e = ryvex_c::compile_str("t.c", va, &opts).expect_err("an error").to_string();
+        assert!(e.contains("va_arg of a long double"), "{}: {e}", target.name());
+        let m = ryvex_c::compile_str("t.c", local, &opts).unwrap_or_else(|e| panic!("{}: {e}", target.name()));
+        assert!(!calls(&m).contains(&"l".to_string()), "{}", target.name());
+    }
+    // The targets whose C has the 64-bit type too, or offers it (s390x and
+    // little-endian PowerPC64, whose C library has the functions of
+    // `double` for those of `long double` then), and macOS on x86-64, whose
+    // headers of RYVEX give those of `double`.
+    for target in [
+        Target::new(Arch::Armv7, Os::Linux),
+        Target::new(Arch::S390x, Os::Linux),
+        Target::new(Arch::Ppc64le, Os::Linux),
+        Target::new(Arch::Ppc64, Os::Linux),
+        Target::new(Arch::Aarch64, Os::Macos),
+        Target::new(Arch::X86_64, Os::Macos),
+        Target::new(Arch::X86_64, Os::Windows),
+        Target::new(Arch::Aarch64, Os::Windows),
+    ] {
+        let opts = Options::for_target(target, Level::O0);
+        ryvex_c::compile_str("t.c", printf, &opts).unwrap_or_else(|e| panic!("{}: {e}", target.name()));
+    }
+}

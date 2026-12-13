@@ -19,15 +19,36 @@
 //! of i386 has it) or, for Windows on x86-64 and ARM64, LLP64 with the
 //! layout of the Microsoft compiler: [`Options::os`] names the system, and the
 //! predefined macros, the headers RYVEX provides, the layout of types and
-//! the calling convention follow it. `long double` is `double` everywhere
-//! (which is what Windows, macOS on Apple Silicon and the EABI of ARMv7
-//! have; x86-64 Linux and
-//! macOS have an 80-bit type, i686 one of 80 bits in 12 bytes, and the
-//! other Linux targets but big-endian PowerPC64 on musl one of 128 bits,
-//! which the front-end does not implement: a function of the C library
-//! that takes or returns a `long double` cannot be called there).
-//! Structures are passed and returned by value as the target's C convention
-//! says where the IR can express it; see [`abi`].
+//! the calling convention follow it. Structures are passed and returned by
+//! value as the target's C convention says where the IR can express it; see
+//! [`abi`].
+//!
+//! `long double` is the binary128 of IEEE 754 on Linux on RISC-V 64,
+//! LoongArch64 and MIPS64 (both byte orders) and SPARC64, as there in C: 16
+//! bytes aligned to 16, its values in the two doublewords of their bytes
+//! (as an `__int128`'s), passed and returned as the convention of each
+//! target has it (integer registers on RISC-V and LoongArch, float
+//! registers on MIPS64 and SPARC64), its constants converted exactly
+//! ([`quad`]), its arithmetic, comparisons and conversions calls of the
+//! functions clang calls: those of libgcc (`__addtf3`, `__lttf2`,
+//! `__extenddftf2`, `__fixtfdi`...), the `_Qp_` functions of the C library
+//! on SPARC64. A structure that holds one is passed by the address of a
+//! copy, which is not the C convention: calls of other modules with one are
+//! refused. Elsewhere `long double` is `double`, which is what Windows,
+//! macOS on Apple Silicon and the EABI of ARMv7 have. The other targets
+//! have a wider type in C: the 80 bits of x87 on x86-64 (in 12 bytes on
+//! i686), the binary128 of AArch64 (passed in a `q` register, which the IR
+//! does not have) and of RISC-V 32: there a call of another module that
+//! passes or returns a `long double`, and `va_arg` of one, are refused
+//! (macOS on x86-64 aside, whose headers of RYVEX give the functions of
+//! `double` for those of `long double`). s390x and little-endian PowerPC64
+//! keep the 64-bit type too: their C library offers it, as with GCC's
+//! `-mlong-double-64`, which its headers see (they then call the functions
+//! of `double` for those of `long double`); code compiled with the type of
+//! 128 bits does not agree with it. The operand of `?:` that a constant
+//! condition leaves out is not compiled, so that the type-generic macros of
+//! the C library, which name the functions of every floating type, do not
+//! call the refused ones.
 //!
 //! `__int128` and `unsigned __int128` (and `__int128_t`, `__uint128_t`) are
 //! there on the targets of 64 bits, 16 bytes aligned to 16 (to 8 on s390x),
@@ -99,6 +120,7 @@ pub mod diag;
 pub mod lex;
 pub mod parse;
 pub mod pp;
+pub mod quad;
 pub mod types;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};

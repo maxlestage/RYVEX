@@ -13,6 +13,15 @@
 //! floats call functions the module gets ([`Helper`], named
 //! `int128.udivmod`...), so that no library of a compiler is needed.
 //!
+//! A `long double` of 128 bits (the binary128 of IEEE 754, see
+//! [`Types::quad`]) is two `i64` values in the same way. Its sign and its
+//! class (`isnan`, `isinf`...) are read in its bits; its arithmetic, its
+//! comparisons and its conversions call the functions clang calls for them,
+//! which the program is linked with as clang's: those of libgcc
+//! (`__addtf3`, `__lttf2`, `__extenddftf2`, `__fixtfdi`, `__floattitf`...),
+//! and on SPARC64 the `_Qp_` functions of the C library. Its constants are
+//! converted exactly ([`crate::quad`]).
+//!
 //! An access of a `volatile` object is a call of a small function of the
 //! module that does it and is never inlined ([`Access`]): the optimizer
 //! knows nothing of what a call reads and writes, so it neither removes one,
@@ -139,6 +148,7 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                             }
                             None => bytes[off..off + n].copy_from_slice(&int_bytes(v, n, big)),
                         },
+                        Const::Quad(q) => bytes[off..off + 16].copy_from_slice(&int_bytes(q, 16, big)),
                         Const::Float(f) => {
                             if e.ty == Type::Float {
                                 bytes[off..off + 4].copy_from_slice(&int_bytes((f as f32).to_bits() as u128, 4, big));
@@ -790,10 +800,15 @@ impl<'a> FnGen<'a> {
         Pair::new(lo, hi)
     }
 
-    /// Converts a scalar from one C type to another, `__int128` or not.
+    /// Converts a scalar from one C type to another, `__int128` and
+    /// `long double` of 128 bits included.
     fn convert(&mut self, v: RV, from: &Type, to: &Type, loc: Loc) -> Result<RV> {
         if to.is_void() {
             return Ok(RV::None);
+        }
+        let (fq, tq) = (self.types.is_quad(from), self.types.is_quad(to));
+        if fq || tq {
+            return self.convert_quad(v, from, to, loc);
         }
         match (from.is_int128(), to.is_int128()) {
             (false, false) => Ok(match v {
@@ -827,6 +842,259 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    // --- long double of 128 bits ---
+    //
+    // Its arithmetic, comparisons and conversions call the functions clang
+    // calls on the target: those of libgcc (`__addtf3`...), which take and
+    // give a `long double` in two integer registers (RISC-V, LoongArch) or
+    // two float registers (MIPS, SPARC64), the doublewords in the order of
+    // memory, and on SPARC64 those of its C library for the arithmetic, the
+    // comparisons and the conversions of 64 bits or less (`_Qp_add`...), which
+    // take addresses.
+
+    /// Whether the functions of libgcc have a `long double` in float
+    /// registers (MIPS, SPARC64).
+    fn quad_in_floats(&self) -> bool {
+        matches!(self.conv, Conv::N64 | Conv::V9)
+    }
+
+    /// SPARC64: the functions of the C library, by address.
+    fn quad_by_address(&self) -> bool {
+        self.conv == Conv::V9
+    }
+
+    /// The doublewords of a pair in the order of memory, as integers.
+    fn memory_words(&self, p: Pair) -> [Value; 2] {
+        if self.types.big_endian { [p.hi, p.lo] } else { [p.lo, p.hi] }
+    }
+
+    /// The pair of doublewords given in the order of memory.
+    fn pair_of_memory_words(&self, a: Value, b: Value) -> Pair {
+        if self.types.big_endian { Pair::new(b, a) } else { Pair::new(a, b) }
+    }
+
+    /// The arguments of a function of libgcc for a `long double`.
+    fn quad_args(&mut self, p: Pair) -> Vec<Value> {
+        let words = self.memory_words(p);
+        if self.quad_in_floats() {
+            words.iter().map(|&w| self.cast_ir(CastOp::Bitcast, w, T::F64)).collect()
+        } else {
+            words.to_vec()
+        }
+    }
+
+    /// Calls a function of libgcc that gives a `long double`.
+    fn call_quad(&mut self, name: &str, args: Vec<Value>) -> Pair {
+        let t = if self.quad_in_floats() { T::F64 } else { T::I64 };
+        let a = self.push(Inst::Call(name.into(), args, false), Some(t));
+        let b = self.push(Inst::Result(a, 1), Some(t));
+        let (a, b) = (self.cast_ir(CastOp::Bitcast, a, T::I64), self.cast_ir(CastOp::Bitcast, b, T::I64));
+        self.pair_of_memory_words(a, b)
+    }
+
+    /// Calls a function of libgcc that gives an `__int128`, in the
+    /// registers of one, the doublewords in the order of memory.
+    fn call_giving_int128(&mut self, name: &str, args: Vec<Value>) -> Pair {
+        let a = self.push(Inst::Call(name.into(), args, false), Some(T::I64));
+        let b = self.push(Inst::Result(a, 1), Some(T::I64));
+        self.pair_of_memory_words(a, b)
+    }
+
+    /// Calls a function of the C library of SPARC64 that writes a `long
+    /// double` at the address it is given first.
+    fn call_qp_giving(&mut self, name: &str, mut args: Vec<Value>) -> Pair {
+        let out = self.slot(16, 16);
+        args.insert(0, out);
+        self.push(Inst::Call(name.into(), args, false), None);
+        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false })
+    }
+
+    /// `x op y` on two `long double` of 128 bits.
+    fn quad_arith(&mut self, op: ast::BinOp, x: Pair, y: Pair) -> Pair {
+        let (lib, qp) = match op {
+            ast::BinOp::Add => ("__addtf3", "_Qp_add"),
+            ast::BinOp::Sub => ("__subtf3", "_Qp_sub"),
+            ast::BinOp::Mul => ("__multf3", "_Qp_mul"),
+            ast::BinOp::Div => ("__divtf3", "_Qp_div"),
+            _ => unreachable!("the parser has no other operation on floats"),
+        };
+        if self.quad_by_address() {
+            let (a, b) = (self.spill(x), self.spill(y));
+            return self.call_qp_giving(qp, vec![a, b]);
+        }
+        let mut args = self.quad_args(x);
+        args.extend(self.quad_args(y));
+        self.call_quad(lib, args)
+    }
+
+    /// A comparison of two `long double` of 128 bits, as an `i8`: false for
+    /// a NaN but with `!=`.
+    fn quad_compare(&mut self, op: ast::BinOp, x: Pair, y: Pair) -> Value {
+        if self.quad_by_address() {
+            // The functions of the C library that say whether the
+            // comparison holds, as clang calls them.
+            let name = match op {
+                ast::BinOp::Eq => "_Qp_feq",
+                ast::BinOp::Ne => "_Qp_fne",
+                ast::BinOp::Lt => "_Qp_flt",
+                ast::BinOp::Le => "_Qp_fle",
+                ast::BinOp::Gt => "_Qp_fgt",
+                _ => "_Qp_fge",
+            };
+            let (a, b) = (self.spill(x), self.spill(y));
+            let r = self.push(Inst::Call(name.into(), vec![a, b], false), Some(T::I32));
+            let z = self.iconst(T::I32, 0);
+            return self.icmp(ICond::Ne, r, z);
+        }
+        // libgcc: a number whose sign says the order, the unordered case
+        // giving the one that makes the comparison false.
+        let (name, cond) = match op {
+            ast::BinOp::Eq => ("__eqtf2", ICond::Eq),
+            ast::BinOp::Ne => ("__netf2", ICond::Ne),
+            ast::BinOp::Lt => ("__lttf2", ICond::Slt),
+            ast::BinOp::Le => ("__letf2", ICond::Sle),
+            ast::BinOp::Gt => ("__gttf2", ICond::Sgt),
+            _ => ("__getf2", ICond::Sge),
+        };
+        let mut args = self.quad_args(x);
+        args.extend(self.quad_args(y));
+        let r = self.push(Inst::Call(name.into(), args, false), Some(T::I32));
+        let z = self.iconst(T::I32, 0);
+        self.icmp(cond, r, z)
+    }
+
+    /// Whether a `long double` of 128 bits is not zero (a NaN is not), as
+    /// an `i8`: its bits but the sign.
+    fn quad_nonzero(&mut self, p: Pair) -> Value {
+        let one = self.iconst(T::I64, 1);
+        let h = self.bin(IrBin::Shl, p.hi, one);
+        let any = self.bin(IrBin::Or, h, p.lo);
+        let z = self.iconst(T::I64, 0);
+        self.icmp(ICond::Ne, any, z)
+    }
+
+    /// The opposite of a `long double` of 128 bits: its sign bit flipped.
+    fn quad_neg(&mut self, p: Pair) -> Pair {
+        let sign = self.iconst(T::I64, i64::MIN);
+        Pair::new(p.lo, self.bin(IrBin::Xor, p.hi, sign))
+    }
+
+    /// A `long double` of 128 bits that is a constant.
+    fn quad_const(&mut self, bits: u128) -> Pair {
+        int128::constant(self, bits)
+    }
+
+    /// `isnan`, `isunordered`, `isinf` and `isfinite` of `long double` of
+    /// 128 bits, from their bits: an `int`.
+    fn quad_class(&mut self, op: Builtin, args: &[Expr]) -> Result<Value> {
+        let mut vals = vec![];
+        for a in args {
+            vals.push(self.wide(a)?);
+        }
+        let inf = self.iconst(T::I64, 0x7fff_0000_0000_0000);
+        let m = self.iconst(T::I64, i64::MAX);
+        let class = |g: &mut Self, p: Pair, cond: ICond| {
+            // The magnitude against that of an infinity: above for a NaN.
+            let hi = g.bin(IrBin::And, p.hi, m);
+            let z = g.iconst(T::I64, 0);
+            let lo_set = g.icmp(ICond::Ne, p.lo, z);
+            let lo_set = g.cast_ir(CastOp::Zext, lo_set, T::I64);
+            let hi = g.bin(IrBin::Or, hi, lo_set);
+            g.icmp(cond, hi, inf)
+        };
+        let c = match op {
+            Builtin::Unordered => {
+                let a = class(self, vals[0], ICond::Ugt);
+                let b = class(self, vals[1], ICond::Ugt);
+                self.bin(IrBin::Or, a, b)
+            }
+            Builtin::IsInf => {
+                // An infinity has no bit of its fraction set.
+                let hi = self.bin(IrBin::And, vals[0].hi, m);
+                let a = self.icmp(ICond::Eq, hi, inf);
+                let z = self.iconst(T::I64, 0);
+                let b = self.icmp(ICond::Eq, vals[0].lo, z);
+                self.bin(IrBin::And, a, b)
+            }
+            _ => {
+                let hi = self.bin(IrBin::And, vals[0].hi, inf);
+                self.icmp(ICond::Ne, hi, inf)
+            }
+        };
+        Ok(self.resize(c, T::I32, false))
+    }
+
+    /// A conversion from or to a `long double` of 128 bits.
+    fn convert_quad(&mut self, v: RV, from: &Type, to: &Type, loc: Loc) -> Result<RV> {
+        let (fq, tq) = (self.types.is_quad(from), self.types.is_quad(to));
+        if fq && tq {
+            return Ok(RV::Wide(self.as_wide(v, loc)?));
+        }
+        if tq {
+            if from.is_int128() {
+                let p = self.as_wide(v, loc)?;
+                let name = if from.is_signed() { "__floattitf" } else { "__floatuntitf" };
+                let args = self.memory_words(p).to_vec();
+                return Ok(RV::Wide(self.call_quad(name, args)));
+            }
+            let RV::Val(x) = v else { return err(loc, "internal error: expected a scalar value") };
+            let by_address = self.quad_by_address();
+            let p = if from.is_float() {
+                let single = self.ty(x) == T::F32;
+                match (by_address, single) {
+                    (true, true) => self.call_qp_giving("_Qp_stoq", vec![x]),
+                    (true, false) => self.call_qp_giving("_Qp_dtoq", vec![x]),
+                    (false, true) => self.call_quad("__extendsftf2", vec![x]),
+                    (false, false) => self.call_quad("__extenddftf2", vec![x]),
+                }
+            } else {
+                // An integer of at most 32 bits as an `int` (or an
+                // `unsigned`), the others as one of 64 bits, as clang does:
+                // each converts exactly.
+                let signed = from.is_signed() || from.is_pointer();
+                let small = self.size(from) <= 4;
+                let (t, signed) = if small { (T::I32, signed || self.size(from) < 4) } else { (T::I64, signed) };
+                // SPARC64 wants the `int` extended to 64 bits by the caller.
+                let t = if by_address { T::I64 } else { t };
+                let x = self.resize(x, t, from.is_signed());
+                let (lib, qp) = match (small, signed) {
+                    (true, true) => ("__floatsitf", "_Qp_itoq"),
+                    (true, false) => ("__floatunsitf", "_Qp_uitoq"),
+                    (false, true) => ("__floatditf", "_Qp_xtoq"),
+                    (false, false) => ("__floatunditf", "_Qp_uxtoq"),
+                };
+                if by_address { self.call_qp_giving(qp, vec![x]) } else { self.call_quad(lib, vec![x]) }
+            };
+            return Ok(RV::Wide(p));
+        }
+        let p = self.as_wide(v, loc)?;
+        if to.is_bool() {
+            return Ok(RV::Val(self.quad_nonzero(p)));
+        }
+        if to.is_int128() {
+            let name = if to.is_signed() { "__fixtfti" } else { "__fixunstfti" };
+            let args = self.quad_args(p);
+            return Ok(RV::Wide(self.call_giving_int128(name, args)));
+        }
+        let want = vt(to);
+        let (lib, qp, t) = match (want, to.is_signed()) {
+            (T::F32, _) => ("__trunctfsf2", "_Qp_qtos", T::F32),
+            (T::F64, _) => ("__trunctfdf2", "_Qp_qtod", T::F64),
+            (T::I64 | T::Ptr, true) => ("__fixtfdi", "_Qp_qtox", T::I64),
+            (T::I64 | T::Ptr, false) => ("__fixunstfdi", "_Qp_qtoux", T::I64),
+            (_, true) => ("__fixtfsi", "_Qp_qtoi", T::I32),
+            (_, false) => ("__fixunstfsi", "_Qp_qtoui", T::I32),
+        };
+        let r = if self.quad_by_address() {
+            let a = self.spill(p);
+            self.push(Inst::Call(qp.into(), vec![a], false), Some(t))
+        } else {
+            let args = self.quad_args(p);
+            self.push(Inst::Call(lib.into(), args, false), Some(t))
+        };
+        Ok(RV::Val(if t.is_float() { r } else { self.resize(r, want, to.is_signed()) }))
+    }
+
     /// An arithmetic operation on `__int128` operands: a shift by the low
     /// word of the count, a division by a function of the module.
     fn arith_wide(&mut self, op: ast::BinOp, x: Pair, y: Pair, signed: bool) -> Pair {
@@ -851,6 +1119,10 @@ impl<'a> FnGen<'a> {
     /// An arithmetic operation on operands of the C type `ty`, `__int128`
     /// or not.
     fn arith_rv(&mut self, op: ast::BinOp, x: RV, y: RV, ty: &Type, loc: Loc) -> Result<RV> {
+        if self.types.is_quad(ty) {
+            let (a, b) = (self.as_wide(x, loc)?, self.as_wide(y, loc)?);
+            return Ok(RV::Wide(self.quad_arith(op, a, b)));
+        }
         if ty.is_int128() {
             let (a, b) = (self.as_wide(x, loc)?, self.as_wide(y, loc)?);
             return Ok(RV::Wide(self.arith_wide(op, a, b, ty.is_signed())));
@@ -1459,7 +1731,7 @@ impl<'a> FnGen<'a> {
         let place = LV { base, off: 0, bits: None, volatile: true };
         if let [InitItem { offset: 0, kind: InitKind::Scalar(e, None) }] = &init.items[..]
             && ty.is_scalar()
-            && !ty.is_int128()
+            && !self.types.is_pair(ty)
         {
             let v = self.rval(e)?;
             self.store_lv(place, v, &e.ty);
@@ -1490,7 +1762,7 @@ impl<'a> FnGen<'a> {
         for item in &init.items {
             let off = item.offset as i64;
             match &item.kind {
-                InitKind::Scalar(e, _) if e.ty.is_int128() => {
+                InitKind::Scalar(e, _) if self.types.is_pair(&e.ty) => {
                     let p = self.wide(e)?;
                     self.store_wide(p, LV { base, off, bits: None, volatile: false });
                 }
@@ -1563,7 +1835,10 @@ impl<'a> FnGen<'a> {
                 Ok(())
             }
             _ => {
-                let c = if e.ty.is_int128() {
+                let c = if self.types.is_quad(&e.ty) {
+                    let p = self.wide(e)?;
+                    self.quad_nonzero(p)
+                } else if e.ty.is_int128() {
                     let p = self.wide(e)?;
                     int128::nonzero(self, p)
                 } else {
@@ -1577,6 +1852,11 @@ impl<'a> FnGen<'a> {
     }
 
     fn compare(&mut self, op: ast::BinOp, a: &Expr, b: &Expr) -> Result<Value> {
+        if self.types.is_quad(&a.ty) {
+            let x = self.wide(a)?;
+            let y = self.wide(b)?;
+            return Ok(self.quad_compare(op, x, y));
+        }
         if a.ty.is_int128() {
             let x = self.wide(a)?;
             let y = self.wide(b)?;
@@ -1661,9 +1941,15 @@ impl<'a> FnGen<'a> {
     /// others.
     fn expr_wide(&mut self, e: &Expr) -> Result<Option<RV>> {
         let ty = &e.ty;
-        let wide = ty.is_int128();
+        let quad = self.types.is_quad(ty);
+        let wide = quad || ty.is_int128();
         Ok(Some(match &e.kind {
             ExprKind::Int(v) if wide => RV::Wide(int128::constant(self, *v)),
+            ExprKind::Quad(q) => RV::Wide(self.quad_const(*q)),
+            ExprKind::Float(f) if quad => {
+                let q = crate::quad::convert(f.to_bits() as u128, crate::quad::DOUBLE, crate::quad::QUAD);
+                RV::Wide(self.quad_const(q))
+            }
             ExprKind::Local(_)
             | ExprKind::Global(_)
             | ExprKind::Deref(_)
@@ -1673,6 +1959,19 @@ impl<'a> FnGen<'a> {
             {
                 let lv = self.lvalue(e)?;
                 RV::Wide(self.load_wide(lv))
+            }
+            ExprKind::Unary(op, x) if self.types.is_quad(&x.ty) => {
+                let p = self.wide(x)?;
+                match op {
+                    UnOp::Neg => RV::Wide(self.quad_neg(p)),
+                    UnOp::LogNot => {
+                        let c = self.quad_nonzero(p);
+                        let one = self.iconst(T::I8, 1);
+                        let n = self.bin(IrBin::Xor, c, one);
+                        RV::Val(self.resize(n, T::I32, false))
+                    }
+                    UnOp::BitNot => return err(e.loc, "internal error: '~' on a float"),
+                }
             }
             ExprKind::Unary(op, x) if x.ty.is_int128() => {
                 let p = self.wide(x)?;
@@ -1687,14 +1986,18 @@ impl<'a> FnGen<'a> {
                     }
                 }
             }
-            ExprKind::Binary(op, a, b) if a.ty.is_int128() => {
+            ExprKind::Binary(op, a, b) if self.types.is_pair(&a.ty) => {
                 if op.is_comparison() {
                     let c = self.compare(*op, a, b)?;
                     return Ok(Some(RV::Val(self.resize(c, T::I32, false))));
                 }
                 let x = self.wide(a)?;
                 let y = self.wide(b)?;
-                RV::Wide(self.arith_wide(*op, x, y, a.ty.is_signed()))
+                if self.types.is_quad(&a.ty) {
+                    RV::Wide(self.quad_arith(*op, x, y))
+                } else {
+                    RV::Wide(self.arith_wide(*op, x, y, a.ty.is_signed()))
+                }
             }
             ExprKind::Assign(l, r) if wide => {
                 let p = self.wide(r)?;
@@ -1702,7 +2005,7 @@ impl<'a> FnGen<'a> {
                 self.store_wide(p, lv);
                 RV::Wide(p)
             }
-            ExprKind::CompoundAssign(op, l, r, comp, _) if wide || comp.is_int128() => {
+            ExprKind::CompoundAssign(op, l, r, comp, _) if wide || self.types.is_pair(comp) => {
                 let rv = self.expr(r)?;
                 let lv = self.lvalue(l)?;
                 let old = if wide { RV::Wide(self.load_wide(lv)) } else { RV::Val(self.load_lv(lv, ty)) };
@@ -1723,10 +2026,22 @@ impl<'a> FnGen<'a> {
             ExprKind::IncDec(prefix, inc, x, _) if wide => {
                 let lv = self.lvalue(x)?;
                 let old = self.load_wide(lv);
-                let one = int128::constant(self, 1);
-                let new = if *inc { int128::add(self, old, one) } else { int128::sub(self, old, one) };
+                let new = if quad {
+                    let one = self.quad_const(crate::quad::parse("1", crate::quad::QUAD).expect("a number"));
+                    self.quad_arith(if *inc { ast::BinOp::Add } else { ast::BinOp::Sub }, old, one)
+                } else {
+                    let one = int128::constant(self, 1);
+                    if *inc { int128::add(self, old, one) } else { int128::sub(self, old, one) }
+                };
                 self.store_wide(new, lv);
                 RV::Wide(if *prefix { new } else { old })
+            }
+            // A constant condition: the other operand is not evaluated,
+            // and not compiled (the type-generic macros of the C library
+            // name the functions of every floating type in it).
+            ExprKind::Cond(c, a, b) if wide && consteval::known_truth(c, self.types).is_some() => {
+                let live = if consteval::known_truth(c, self.types) == Some(true) { a } else { b };
+                RV::Wide(self.wide(live)?)
             }
             ExprKind::Cond(c, a, b) if wide => {
                 let (tb, fb, end) = (self.new_block(), self.new_block(), self.new_block());
@@ -1742,9 +2057,19 @@ impl<'a> FnGen<'a> {
                 self.switch_to(end);
                 RV::Wide(self.load_wide(at))
             }
-            ExprKind::Cast(x) if !ty.is_void() && (wide || x.ty.is_int128()) => {
+            ExprKind::Cast(x) if !ty.is_void() && (wide || self.types.is_pair(&x.ty)) => {
                 let v = self.expr(x)?;
                 self.convert(v, &x.ty, ty, e.loc)?
+            }
+            ExprKind::Builtin(Builtin::Fabs, args) if quad => {
+                let p = self.wide(&args[0])?;
+                let m = self.iconst(T::I64, i64::MAX);
+                RV::Wide(Pair::new(p.lo, self.bin(IrBin::And, p.hi, m)))
+            }
+            ExprKind::Builtin(op @ (Builtin::Unordered | Builtin::IsInf | Builtin::IsFinite), args)
+                if self.types.is_quad(&args[0].ty) =>
+            {
+                RV::Val(self.quad_class(*op, args)?)
             }
             _ => return Ok(None),
         }))
@@ -1758,6 +2083,7 @@ impl<'a> FnGen<'a> {
         Ok(match &e.kind {
             ExprKind::Int(v) => RV::Val(self.iconst(vt(ty), *v as i64)),
             ExprKind::Float(f) => RV::Val(self.fconst(vt(ty), *f)),
+            ExprKind::Quad(_) => return err(e.loc, "internal error: a long double of 128 bits as a scalar"),
             ExprKind::Local(_)
             | ExprKind::Global(_)
             | ExprKind::Str(_)
@@ -1903,6 +2229,14 @@ impl<'a> FnGen<'a> {
                 };
                 self.store_lv(lv, new, ty);
                 if *prefix { RV::Val(self.assigned(lv, new, ty)) } else { RV::Val(old) }
+            }
+            // See the case of `__int128` above.
+            ExprKind::Cond(c, a, b) if consteval::known_truth(c, self.types).is_some() => {
+                let live = if consteval::known_truth(c, self.types) == Some(true) { a } else { b };
+                match self.expr(live)? {
+                    _ if ty.is_void() => RV::None,
+                    v => v,
+                }
             }
             ExprKind::Cond(c, a, b) => {
                 let (tb, fb, end) = (self.new_block(), self.new_block(), self.new_block());
@@ -2352,6 +2686,7 @@ impl<'a> FnGen<'a> {
             let placeable = |t: &Type| {
                 abi::classify(t, self.conv, self.types, Pass::Named).1.is_none()
                     || abi::whole_on_the_stack(t, self.conv, self.types)
+                        && (self.types.long_double_refused.is_none() || !abi::has_long_double(t, self.types))
             };
             let ret_ok = abi::classify(&fty.ret, self.conv, self.types, Pass::Result).1.is_none();
             if ret_ok && types.iter().all(placeable) {
@@ -2901,7 +3236,7 @@ impl<'a> FnGen<'a> {
     /// passes by address is found through the address in its word.
     fn va_arg_words(&mut self, addr: Value, ty: &Type) -> RV {
         let mut p = self.load(T::Ptr, addr, 0);
-        if ty.is_int128() && !abi::va_arg_indirect(ty, self.conv, self.types) {
+        if self.types.is_pair(ty) && !abi::va_arg_indirect(ty, self.conv, self.types) {
             // Its two words, from an even place where the convention says
             // so.
             if abi::va_even(ty, self.conv) {
@@ -2921,7 +3256,7 @@ impl<'a> FnGen<'a> {
                 Class::Right(n) => RV::Mem(self.ptr_add_const(p, 8 - n as i64)),
                 _ => RV::Mem(p),
             }
-        } else if ty.is_record() || ty.is_int128() {
+        } else if ty.is_record() || self.types.is_pair(ty) {
             RV::Mem(self.load(T::Ptr, p, 0))
         } else {
             // A big-endian word has a narrower scalar at its end.

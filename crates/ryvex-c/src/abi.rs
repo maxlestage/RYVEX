@@ -134,9 +134,11 @@
 //! value, on RISC-V and LoongArch a structure of a float and a bit-field,
 //! and on SPARC64 a structure with a float and an integer in one doubleword
 //! and an empty structure passed by value.
-//! `long double` is the `double` of the machine, where these systems have a
-//! type of 128 bits: a function of the C library that takes or returns one
-//! cannot be called.
+//! `long double` is the binary128 of IEEE 754 on RISC-V 64, LoongArch64,
+//! MIPS64 and SPARC64, as in C there (see `long double` below); on s390x
+//! and PowerPC64 the `double` of the machine, which the C library of s390x
+//! and of little-endian PowerPC64 offers as an option (`-mlong-double-64`)
+//! and musl has on big-endian PowerPC64.
 //!
 //! **RISC-V and LoongArch64 (LP64D).** Integers in a0 to a7, floats in fa0 to fa7, then
 //! in the integer registers left, then on the stack. A structure of at most
@@ -199,7 +201,8 @@
 //!
 //! On the three, `long double` is the `double` of the machine: the C
 //! compilers of the system have one of 80 bits in 12 bytes on i686 and one
-//! of 128 bits on RISC-V 32 (ARMv7 has one of 64 bits, as RYVEX). The
+//! of 128 bits on RISC-V 32, where [`long_double_refused`] says why a call
+//! that passes one is refused (ARMv7 has one of 64 bits, as RYVEX). The
 //! checks of `tests/cross.rs` run these conventions between ryvex-c and
 //! clang in both directions, natively on an x86-64 host for i686 and under
 //! qemu for RISC-V 32 and ARMv7.
@@ -294,6 +297,36 @@
 //!   bytes there, as clang lays it out;
 //! - Windows on x86-64: by the address of a copy; on ARM64, a variable one
 //!   from an even word ([`va_even`], where clang's caller puts it).
+//!
+//! # `long double`
+//!
+//! On RISC-V 64, LoongArch64, MIPS64 and SPARC64 ([`Conv::quad_long_double`])
+//! it is the binary128 of IEEE 754, 16 bytes aligned to 16, and travels as
+//! the two doublewords of its bytes, in the order of memory, as an
+//! `__int128` does ([`Class::Pieces`]):
+//!
+//! - RISC-V 64 and LoongArch64: two `i64`, in the places of an `__int128`
+//!   (the next two registers, the low half in a7 and the high one on the
+//!   stack when one is left; a variable one from an even register); its
+//!   result in a0 and a1;
+//! - MIPS64 (n64) and SPARC64: a named one two `f64`, in the float
+//!   registers of an even place and the next ([`Sig::pads`] fill an odd
+//!   one): $f12+n and $f13+n on MIPS64, the quad register of %d(2n) and
+//!   %d(2n+2) on SPARC64; its result in $f0 and $f2, %d0 and %d2. A variable one is two `i64` from an even place, as GCC has it
+//!   ([`va_even`]).
+//!
+//! The functions of the compiler's library that compute with it (libgcc's
+//! `__addtf3` and the others, the `_Qp_` functions of the C library of
+//! SPARC64, which take the addresses of their operands) take and give it so
+//! too. A structure that holds one is passed by the address of a copy, its
+//! place in the registers of each convention not being written; the C
+//! convention does otherwise, and [`Sig::c_abi`] says so.
+//!
+//! On x86-64, i686, AArch64 and RISC-V 32 Linux `long double` is the
+//! `double` of the machine where C has a wider type: [`classify`] and
+//! [`signature`] give every signature with one the reason of
+//! [`long_double_refused`], so that calls of other modules with one are
+//! refused, and [`va_arg_refused`] refuses `va_arg` of one.
 
 use crate::types::{IntKind, Type, Types};
 use ryvex_codegen::{Arch, Os, Target};
@@ -408,11 +441,53 @@ impl Conv {
         matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9 | Conv::Ilp32d)
     }
 
+    /// Whether `long double` is the binary128 of IEEE 754 in RYVEX, as in
+    /// the C convention of the target: RISC-V 64, LoongArch64, MIPS64 and
+    /// SPARC64 (see the module).
+    pub fn quad_long_double(self) -> bool {
+        matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
+    }
+
     /// Whether the mapping of [`signature`] is the C convention itself for
     /// every signature the front-end accepts but those [`Sig::c_abi`]
     /// names: the Linux targets but x86-64 and AArch64.
     fn exact(self) -> bool {
         matches!(self, Conv::Lp64d | Conv::La64 | Conv::Elfv2 | Conv::N64 | Conv::S390x | Conv::V9)
+    }
+}
+
+/// Why a `long double` does not cross a call as the C convention of a
+/// target has it, where RYVEX has the 64-bit `double` for it and the C
+/// compilers of the system another type: on Linux, x86-64 and i686 (the
+/// 80-bit type of x87), AArch64 and RISC-V 32 (binary128). `None` where
+/// the two agree (Windows, macOS on Apple Silicon, ARMv7, big-endian
+/// PowerPC64 as musl has it), where RYVEX has binary128 too, and on s390x
+/// and little-endian PowerPC64, whose C library has the 64-bit type as an
+/// option it chooses when the compiler says so (its headers then call the
+/// functions for `double`, as with GCC's `-mlong-double-64`). macOS on
+/// x86-64 has the 80-bit type, but the headers of RYVEX give its functions
+/// for `long double` over those for `double`.
+pub fn long_double_refused(target: Target) -> Option<&'static str> {
+    match (target.arch, target.os) {
+        (Arch::X86_64, Os::Linux) => Some("a long double (the 80-bit type of x87 in C, the 64-bit double in RYVEX)"),
+        (Arch::I686, Os::Linux) => {
+            Some("a long double (the 80-bit type of x87 in 12 bytes in C, the 64-bit double in RYVEX)")
+        }
+        (Arch::Aarch64 | Arch::Riscv32, Os::Linux) => {
+            Some("a long double (binary128 in C, the 64-bit double in RYVEX)")
+        }
+        _ => None,
+    }
+}
+
+/// Whether a type has a `long double` in it.
+pub fn has_long_double(t: &Type, types: &Types) -> bool {
+    match t {
+        Type::Double(true) => true,
+        Type::Array(e, _) => has_long_double(e, types),
+        Type::Record(id) => types.record(*id).fields.iter().any(|f| has_long_double(&f.ty, types)),
+        Type::Volatile(t) => has_long_double(t, types),
+        _ => false,
     }
 }
 
@@ -716,12 +791,20 @@ pub fn va_arg_indirect(t: &Type, conv: Conv, types: &Types) -> bool {
     matches!(classify(t, conv, types, Pass::Variable).0, Class::Indirect)
 }
 
-/// Why `va_arg` does not read a structure of this type, if it does not:
-/// those aligned to more than 8 bytes on x86-64 and AArch64, which the
-/// convention places otherwise than the mapping.
+/// Why `va_arg` does not read a value of this type, if it does not: the
+/// structures aligned to more than 8 bytes on x86-64 and AArch64, which the
+/// convention places otherwise than the mapping, and a `long double` where
+/// C has another type for it than RYVEX ([`long_double_refused`]).
 pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static str> {
+    if let Some(why) = types.long_double_refused
+        && has_long_double(t, types)
+    {
+        return Some(why);
+    }
     match conv {
-        Conv::SysV | Conv::Aapcs64 if types.align(t) > 8 => Some("a structure aligned to more than 8 bytes"),
+        Conv::SysV | Conv::Aapcs64 if t.is_record() && types.align(t) > 8 => {
+            Some("a structure aligned to more than 8 bytes")
+        }
         _ => None,
     }
 }
@@ -753,6 +836,15 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
         // SPARC gives an empty structure the doubleword of an argument.
         let why = (conv == Conv::V9 && !ret).then(|| "an empty structure passed by value on SPARC64".to_string());
         return (Class::Ignore, why);
+    }
+    // A `long double` of 128 bits in a structure: its place in the
+    // registers of each convention is not written; by the address of a
+    // copy, a result in memory, as RYVEX alone has it.
+    if types.quad && has_long_double(t, types) {
+        return (
+            Class::Indirect,
+            Some("a structure with a long double of 128 bits passed or returned by value".into()),
+        );
     }
     let mut ls = vec![];
     let packed = leaves(t, 0, types, &mut ls).is_none();
@@ -1118,12 +1210,30 @@ fn mem_int(t: &Type, types: &Types) -> T {
 
 /// The class of one argument or result.
 pub fn classify(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<String>) {
+    let (class, why) = classify_value(t, conv, types, pass);
+    match types.long_double_refused {
+        Some(w) if why.is_none() && has_long_double(t, types) => (class, Some(w.into())),
+        _ => (class, why),
+    }
+}
+
+fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<String>) {
     match t {
         Type::Void => (Class::Ignore, None),
         Type::Record(_) | Type::Array(..) => aggregate(t, conv, types, pass),
         t if t.is_int128() => int128(conv, pass),
+        t if types.is_quad(t) => quad(conv, pass),
         t => (Class::Scalar(scalar_for(t, conv)), None),
     }
+}
+
+/// The class of a `long double` of 128 bits: its two doublewords, in the
+/// order of memory, in integer registers on RISC-V and LoongArch, in float
+/// registers on MIPS and SPARC64 but among variable arguments.
+fn quad(conv: Conv, pass: Pass) -> (Class, Option<String>) {
+    let floats = matches!(conv, Conv::N64 | Conv::V9) && pass != Pass::Variable;
+    let t = if floats { T::F64 } else { T::I64 };
+    (Class::Pieces(vec![(t, 0), (t, 8)]), None)
 }
 
 /// The class of an `__int128`: by the address of a copy on s390x, and as
@@ -1143,9 +1253,11 @@ fn int128(conv: Conv, pass: Pass) -> (Class, Option<String>) {
 /// multiple of 16 bytes on the stack, where a function with variable
 /// arguments of the targets whose `va_list` is a pointer reads it: an
 /// `__int128` on RISC-V, LoongArch, SPARC64, Windows on ARM64 and macOS on
-/// Apple Silicon.
+/// Apple Silicon, a `long double` of 128 bits on RISC-V, LoongArch, MIPS64
+/// and SPARC64.
 pub fn va_even(t: &Type, conv: Conv) -> bool {
     t.is_int128() && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::V9 | Conv::WinArm64 | Conv::Apple64)
+        || *t == Type::Double(true) && conv.quad_long_double()
 }
 
 /// Maps a C signature onto the IR: the types of the arguments actually
@@ -1155,6 +1267,17 @@ pub fn va_even(t: &Type, conv: Conv) -> bool {
 /// arguments are variable (a call through a pointer): where they must all
 /// go on the stack, the registers left are filled first.
 pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: Option<usize>, fill: bool) -> Sig {
+    let mut sig = signature_of(params, ret, conv, types, named, fill);
+    if let Some(w) = types.long_double_refused
+        && sig.c_abi.is_none()
+        && params.iter().chain([ret]).any(|t| has_long_double(t, types))
+    {
+        sig.c_abi = Some(w.into());
+    }
+    sig
+}
+
+fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: Option<usize>, fill: bool) -> Sig {
     match conv {
         Conv::Win64 => return signature_win64(params, ret, types),
         Conv::WinArm64 if named.is_some() => return signature_win_arm64_variadic(params, ret, types),
@@ -1439,13 +1562,18 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
         if why.is_none() {
             why = w;
         }
-        // An `__int128`: at an even place on SPARC64, and on RISC-V and
+        // An `__int128` or a `long double` of 128 bits: at an even place on
+        // SPARC64 (and MIPS64 for a `long double`), and on RISC-V and
         // LoongArch when it is a variable argument; there, at a multiple of
         // 16 bytes on the stack when no register is left for it.
         let mut pad = vec![];
-        if p.is_int128() {
+        if p.is_int128() || types.is_quad(p) {
             match conv {
                 Conv::V9 if ni % 2 == 1 => {
+                    pad.push(T::I64);
+                    ni += 1;
+                }
+                Conv::N64 if ni % 2 == 1 && types.is_quad(p) => {
                     pad.push(T::I64);
                     ni += 1;
                 }
@@ -2724,7 +2852,7 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
     let odd = match conv {
         Conv::La64 | Conv::Lp64d if named.regs_used.0 < 8 => named.regs_used.0 % 2 == 1,
         Conv::La64 | Conv::Lp64d => named.stack_bytes / 8 % 2 == 1,
-        Conv::V9 => named.regs_used.0 % 2 == 1,
+        Conv::V9 | Conv::N64 => named.regs_used.0 % 2 == 1,
         Conv::WinArm64 => (values - usize::from(named.sret)) % 2 == 1,
         Conv::Apple64 => named.stack_bytes.div_ceil(8) % 2 == 1,
         _ => false,

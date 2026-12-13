@@ -14,12 +14,19 @@
 //! - packed structures by value, `abi/packed.c`, on every target but
 //!   SPARC64: on x86-64 those with a member out of its alignment go whole
 //!   on the stack (the class MEMORY);
+//! - `long double`, the binary128 of IEEE 754 on RISC-V 64, LoongArch64,
+//!   MIPS64 and SPARC64: the two sides of `abi/long_double.c` in the same
+//!   way, linked statically with the C library of the target and its
+//!   libgcc, whose functions both compilers call for its arithmetic; and
+//!   programs that give it to the C library (printf, `<math.h>`), by
+//!   ryvex-c and by clang;
 //! - what the headers and the predefined macros say of each target: the
 //!   byte order of `<endian.h>`, the sign of `char`, the sizes.
 //!
-//! `long double` is left out of these programs (`-DWIDE=double`): the
-//! targets have one of 128 bits, ryvex-c one of 64 (ARMv7 has one of 64
-//! bits too). The programs of clang for ARMv7 call the run-time ABI of ARM
+//! `long double` is left out of the other programs (`-DWIDE=double`): the
+//! other targets of 64 bits have one of 128 bits that ryvex-c does not
+//! (AArch64, s390x, the double-double of little-endian PowerPC64), or ARMv7
+//! one of 64 bits, i686 the 80 bits of x87. The programs of clang for ARMv7 call the run-time ABI of ARM
 //! for their divisions, which RYVEX writes in the IR
 //! ([`ryvex_armv7::aeabi`]). On SPARC64 the
 //! structures with a float and an integer in one doubleword, which RYVEX
@@ -311,6 +318,74 @@ b0:
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
     }
 
+    /// Links objects with the C library of the target, statically, clang
+    /// driving the link, and runs the program under qemu: what it printed
+    /// and its status.
+    fn run_with_libc(self, name: &str, objects: &[&[u8]], libc: &Libc) -> (String, Option<i32>) {
+        let dir = TempDir::new(&format!("{}-{name}", self.name()));
+        let mut link = Command::new(libc.clang);
+        link.current_dir(&dir.0).args(&libc.flags).envs(libc.env.iter().map(|(k, v)| (k, v)));
+        for (i, o) in objects.iter().enumerate() {
+            let file = format!("{i}.o");
+            std::fs::write(dir.0.join(&file), o).unwrap();
+            link.arg(file);
+        }
+        let out = link.args(["-o", "program"]).output().unwrap();
+        assert!(out.status.success(), "{} {name}: link: {}", self.name(), String::from_utf8_lossy(&out.stderr));
+        let program = dir.0.join("program");
+        let out = match self.qemu() {
+            Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
+            None => Command::new(&program).output().unwrap(),
+        };
+        (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
+    }
+
+    /// How its programs are linked with its C library ([`Libc`]), if that
+    /// library is installed; says what is missing.
+    fn libc(self, clang: &'static str) -> Option<Libc> {
+        let usr = cross_usr();
+        if !usr.join("lib/gcc-cross").join(self.triple).is_dir() || !usr.join(self.triple).join("lib").is_dir() {
+            eprintln!(
+                "no C library for {} under {}: skipped (libgcc-13-dev-ARCH-cross and libc6-dev-ARCH-cross, or \
+                 RYVEX_CROSS_ROOT)",
+                self.triple,
+                usr.display()
+            );
+            return None;
+        }
+        let mut flags = vec![
+            format!("--target={}", self.triple),
+            format!("--gcc-toolchain={}", usr.display()),
+            format!("--sysroot={}", usr.join(self.triple).display()),
+            "-static".to_string(),
+        ];
+        let mut env = vec![];
+        if self.arch == Arch::Sparc64 {
+            // ld.lld does not know the relocations of the thread-local
+            // variables of the C library of SPARC64, nor those of the code
+            // model of its libgcc: the `ld` of binutils links them, with its
+            // own libraries where it was unpacked.
+            let ld = usr.join("bin").join(format!("{}-ld", self.triple));
+            if !ld.exists() {
+                eprintln!("no {} (binutils-{}): skipped", ld.display(), self.triple);
+                return None;
+            }
+            flags.push(format!("--ld-path={}", ld.display()));
+            let libs = usr.join(format!("lib/{}-linux-gnu", std::env::consts::ARCH));
+            if libs.is_dir() {
+                env.push(("LD_LIBRARY_PATH".to_string(), libs.display().to_string()));
+            }
+        } else {
+            flags.push("-fuse-ld=lld".into());
+        }
+        if matches!(self.arch, Arch::Mips64 | Arch::Mips64el) {
+            // The C library of MIPS asks for an executable stack.
+            flags.push("-Wl,-z,execstack".into());
+        }
+        flags.extend(self.link.iter().map(|f| format!("-Wl,{f}")));
+        Some(Libc { clang, flags, env })
+    }
+
     /// The emulator that runs the programs; none for those of x86-64 and
     /// i686 on an x86-64 Linux host, which runs them itself.
     fn qemu(self) -> Option<&'static str> {
@@ -331,6 +406,26 @@ b0:
         }
         clang
     }
+}
+
+/// How the programs of a target are linked with its C library: statically,
+/// by clang, against the libraries of a cross toolchain, those of Debian's
+/// packages `libgcc-13-dev-ARCH-cross` and `libc6-dev-ARCH-cross`, under
+/// `/usr` (`usr/lib/gcc-cross/TRIPLE` and `usr/TRIPLE`), or under
+/// `$RYVEX_CROSS_ROOT/usr` where they were unpacked elsewhere.
+struct Libc {
+    clang: &'static str,
+    /// The flags of the link, before the objects.
+    flags: Vec<String>,
+    /// The environment of clang: where a cross `ld` unpacked under
+    /// `RYVEX_CROSS_ROOT` finds its own libraries.
+    env: Vec<(String, String)>,
+}
+
+/// The directory of the libraries of a cross toolchain: `/usr`, or
+/// `$RYVEX_CROSS_ROOT/usr`.
+fn cross_usr() -> PathBuf {
+    Path::new(&std::env::var("RYVEX_CROSS_ROOT").unwrap_or_else(|_| "/".into())).join("usr")
 }
 
 /// The functions of 64-bit integers clang calls on the targets of 32 bits,
@@ -381,15 +476,26 @@ fn difference(got: &str, wanted: &str) -> String {
 /// The two sides of a file by both compilers, in the four combinations.
 /// The number of checks of a run.
 fn both_ways(m: Machine, clang: &str, file: &str, least: usize) -> usize {
+    both_ways_with(m, clang, file, least, None)
+}
+
+/// The same, linked with the C library of the target when there is one
+/// (`write`, `exit` and the entry are then its own), or else with
+/// [`Machine::system`].
+fn both_ways_with(m: Machine, clang: &str, file: &str, least: usize, libc: Option<&Libc>) -> usize {
     let path = source(file);
     let sides: [&[&str]; 2] = [&["SIDE_A", "WIDE=double"], &["WIDE=double"]];
-    let system = m.system();
+    let system = if libc.is_none() { m.system() } else { vec![] };
     let support = |level| m.by_ryvex(&source("bare_support.c"), level, &[]);
     let by_clang: Vec<Vec<u8>> = sides.iter().map(|defines| m.by_clang(clang, &path, defines)).collect();
+    let run = |name: &str, objects: [&[u8]; 4]| match libc {
+        Some(libc) => m.run_with_libc(name, &objects[1..], libc),
+        None => m.run(name, &objects),
+    };
     // Both sides by clang: what the others must print.
     // Each file has its own programs: the tests of a target run at once.
     let stem = file.trim_end_matches(".c");
-    let (wanted, status) = m.run(&format!("{stem}-cc"), &[&system, &support(Level::O0), &by_clang[0], &by_clang[1]]);
+    let (wanted, status) = run(&format!("{stem}-cc"), [&system, &support(Level::O0), &by_clang[0], &by_clang[1]]);
     let lines = wanted.lines().count();
     assert!(lines >= least, "{} {file}: {lines} lines:\n{wanted}", m.name());
     assert_eq!(status, Some((lines % 100 + 1) as i32), "{} {file}", m.name());
@@ -399,7 +505,7 @@ fn both_ways(m: Machine, clang: &str, file: &str, least: usize) -> usize {
             let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
             let who = |ryvex: bool| if ryvex { "ryvex-c" } else { "clang" };
             let name = format!("{stem}-{level:?}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
-            let (got, code) = m.run(&name, &[&system, &support(level), pick(a, 0), pick(b, 1)]);
+            let (got, code) = run(&name, [&system, &support(level), pick(a, 0), pick(b, 1)]);
             assert!(
                 got == wanted,
                 "{} {file} at {level:?}: side A by {}, side B by {}: {}",
@@ -456,7 +562,12 @@ _Static_assert(sizeof(long) == 8 && sizeof(void *) == 8 && sizeof(size_t) == 8, 
 _Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "words");
 #endif
 _Static_assert(sizeof(wchar_t) == 4 && ((wchar_t)-1 < 0) == !UNSIGNED_WCHAR, "wchar_t");
-_Static_assert(sizeof(long double) == 8, "long double");
+_Static_assert(sizeof(long double) == (QUAD ? 16 : 8) && (!QUAD || _Alignof(long double) == 16), "long double");
+#if QUAD
+_Static_assert(__LDBL_MANT_DIG__ == 113 && __SIZEOF_LONG_DOUBLE__ == 16 && _Alignof(max_align_t) == 16, "binary128");
+#else
+_Static_assert(__LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8, "long double");
+#endif
 #if ('\xff' < 0) != SIGNED || ('\377' < 0) != SIGNED || 'a' != 97
 #error a character constant in the preprocessor
 #endif
@@ -486,6 +597,13 @@ _Static_assert(sizeof(long double) == 8, "long double");
             format!("SIGNED={}", u8::from(signed)),
             format!("ILP32={}", u8::from(m.ilp32())),
             format!("UNSIGNED_WCHAR={}", u8::from(m.arch == Arch::Armv7)),
+            format!(
+                "QUAD={}",
+                u8::from(matches!(
+                    m.arch,
+                    Arch::Riscv64 | Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64
+                ))
+            ),
         ];
         let defines: Vec<&str> = defines.iter().map(String::as_str).collect();
         ryvex_c::compile_str("headers.c", text, &m.options(Level::O0, &defines))
@@ -548,6 +666,156 @@ fn ryvex_c_and_clang_pass_packed_structures_on_the_other_targets() {
     for m in [LOONGARCH64, PPC64LE, PPC64, MIPS64EL, MIPS64, S390X, I686, RISCV32, ARMV7] {
         packed_structures(m);
     }
+}
+
+/// `long double`, the binary128 of IEEE 754 on these targets: named and
+/// variable arguments at even and odd places, in registers and on the
+/// stack, results, arithmetic, comparisons and conversions, the two sides
+/// of `abi/long_double.c`, linked with the C library of the target and its
+/// libgcc, whose functions both compilers call for the arithmetic (those of
+/// the C library on SPARC64).
+fn quad_long_double(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let checks = both_ways_with(m, clang, "long_double.c", 140, Some(&libc));
+    eprintln!("{}: {checks} checks of long double, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+/// Programs of `long double` with the C library of the target, compiled by
+/// GCC: `abi/long_double_libc.c` (printf, `va_list`, strtold and the
+/// functions of `<math.h>`, every digit printed), and `libc/long_double.c`,
+/// which prints what C says (its `.out`). Compiled by ryvex-c at -O0 and -O2
+/// with the headers of the C library of the target, and by clang, linked
+/// statically with the C and math libraries, run under qemu: the outputs
+/// are the same, and that of `libc/long_double.c` is its text.
+fn quad_long_double_with_libc(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let c_tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let programs = [(c_tests.join("abi/long_double_libc.c"), false), (c_tests.join("libc/long_double.c"), true)];
+    for (path, says) in programs {
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        let mut wanted = by_clang_with_libc(m, &libc, &path);
+        if says {
+            // What C says. clang (18) for MIPS64 does not give it: its
+            // calls of fminl and modfl get 0.
+            let text = std::fs::read_to_string(path.with_extension("out")).unwrap();
+            let mips = matches!(m.arch, Arch::Mips64 | Arch::Mips64el);
+            assert!(wanted == text || mips, "{} {name} by clang: {}", m.name(), difference(&wanted, &text));
+            wanted = text;
+        }
+        for level in [Level::O0, Level::O2] {
+            let got = by_ryvex_with_libc(m, &libc, &path, level);
+            assert!(got == wanted, "{} {name} at {level:?}: {}", m.name(), difference(&got, &wanted));
+        }
+        let reference = if says { "as C says" } else { "as by clang" };
+        eprintln!("{}: {name}, {} lines, by ryvex-c at -O0 and -O2 {reference}", m.name(), wanted.lines().count());
+    }
+}
+
+/// What a program prints, compiled by clang (-O1) and linked statically
+/// with the C and math libraries of the target, run under qemu.
+fn by_clang_with_libc(m: Machine, libc: &Libc, path: &Path) -> String {
+    let name = path.file_stem().unwrap().to_str().unwrap();
+    let dir = TempDir::new(&format!("libc-{}-{name}-clang", m.name()));
+    let program = dir.0.join("program");
+    let built = Command::new(libc.clang)
+        .args(&libc.flags)
+        .envs(libc.env.iter().map(|(k, v)| (k, v)))
+        .args(m.flags)
+        .args(["-O1", "-w"])
+        .arg(path)
+        .args(["-lm", "-o"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{} {name}: clang: {}", m.name(), String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(m.qemu).arg(&program).output().unwrap();
+    assert!(out.status.success(), "{} {name} by clang: {:?}", m.name(), out.status);
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The same, compiled by ryvex-c with the headers of the C library of the
+/// target.
+fn by_ryvex_with_libc(m: Machine, libc: &Libc, path: &Path, level: Level) -> String {
+    let name = path.file_stem().unwrap().to_str().unwrap();
+    let dir = TempDir::new(&format!("libc-{}-{name}-{level:?}", m.name()));
+    let mut options = m.options(level, &[]);
+    options.system_include_dirs = Some(vec![cross_usr().join(m.triple).join("include")]);
+    let c = ryvex_c::compile_unit(path, &options).unwrap_or_else(|e| panic!("{name} for {}: {e}", m.name()));
+    let object = dir.0.join("program.o");
+    std::fs::write(&object, elf::write_object(&m.backend(&c.module)).unwrap()).unwrap();
+    let program = dir.0.join("program");
+    let built = Command::new(libc.clang)
+        .args(&libc.flags)
+        .envs(libc.env.iter().map(|(k, v)| (k, v)))
+        .arg(&object)
+        .args(["-lm", "-o"])
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{} {name}: link: {}", m.name(), String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(m.qemu).arg(&program).output().unwrap();
+    assert!(out.status.success(), "{} {name} by ryvex-c at {level:?}: {:?}", m.name(), out.status);
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// s390x and little-endian PowerPC64 keep the `long double` of 64 bits: the
+/// headers of their C library see that the compiler has it (no
+/// `__LONG_DOUBLE_128__`, as with GCC's `-mlong-double-64`) and call the
+/// functions of `double` for those of `long double` (`__nldbl_printf`...).
+/// `libc/long_double.c`, by ryvex-c at -O0 and -O2 with those headers,
+/// linked statically with those libraries, prints what C says.
+fn double_long_double_with_libc(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/libc/long_double.c");
+    let wanted = std::fs::read_to_string(path.with_extension("out")).unwrap();
+    for level in [Level::O0, Level::O2] {
+        let got = by_ryvex_with_libc(m, &libc, &path, level);
+        assert!(got == wanted, "{} long_double at {level:?}: {}", m.name(), difference(&got, &wanted));
+    }
+    eprintln!("{}: long_double, {} lines, by ryvex-c at -O0 and -O2 as C says", m.name(), wanted.lines().count());
+}
+
+#[test]
+fn the_c_library_of_s390x_takes_the_long_double_of_64_bits() {
+    double_long_double_with_libc(S390X);
+}
+
+#[test]
+fn the_c_library_of_ppc64le_takes_the_long_double_of_64_bits() {
+    double_long_double_with_libc(PPC64LE);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_long_double_on_riscv64() {
+    quad_long_double(RISCV64);
+    quad_long_double_with_libc(RISCV64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_long_double_on_loongarch64() {
+    quad_long_double(LOONGARCH64);
+    quad_long_double_with_libc(LOONGARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_long_double_on_mips64el() {
+    quad_long_double(MIPS64EL);
+    quad_long_double_with_libc(MIPS64EL);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_long_double_on_mips64() {
+    quad_long_double(MIPS64);
+    quad_long_double_with_libc(MIPS64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_long_double_on_sparc64() {
+    quad_long_double(SPARC64);
+    quad_long_double_with_libc(SPARC64);
 }
 
 #[test]
