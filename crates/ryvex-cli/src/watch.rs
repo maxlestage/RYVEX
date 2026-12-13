@@ -57,6 +57,10 @@ pub fn command(file: &str, level: Level, mut args: Vec<String>) -> Result<ExitCo
             a => return Err(format!("unknown option {a}")),
         }
     }
+    // The file as it is before it is read: an edit made from now on, even
+    // while the program starts, is one the loop below sees.
+    let mut seen = stamp(file);
+    let mut bytes = std::fs::read(file).ok();
     let module = read(file)?;
     let f = module.function("main").ok_or("no function @main")?;
     if !f.params.is_empty() || f.ret.is_some_and(|t| t.is_float()) {
@@ -76,8 +80,6 @@ pub fn command(file: &str, level: Level, mut args: Vec<String>) -> Result<ExitCo
             main()
         })
         .map_err(|e| format!("cannot start the program: {e}"))?;
-    let mut seen = stamp(file);
-    let mut bytes = std::fs::read(file).ok();
     while !program.is_finished() {
         std::thread::sleep(poll);
         let now = stamp(file);
