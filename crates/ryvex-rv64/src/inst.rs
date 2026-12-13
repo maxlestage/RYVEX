@@ -400,6 +400,12 @@ pub enum Inst {
         dst: Reg,
         sym: String,
     },
+    /// `auipc` + `ld`: the address of a symbol read from its entry of the
+    /// global offset table (position-independent code).
+    LoadGot {
+        dst: Reg,
+        sym: String,
+    },
     /// `auipc ra` + `jalr ra`.
     CallSym {
         sym: String,
@@ -534,7 +540,10 @@ impl MachInst for Inst {
                 f(src, Use);
                 f(dst, Def)
             }
-            Inst::LoadImm { dst, .. } | Inst::LeaFrame { dst, .. } | Inst::LeaSym { dst, .. } => f(dst, Def),
+            Inst::LoadImm { dst, .. }
+            | Inst::LeaFrame { dst, .. }
+            | Inst::LeaSym { dst, .. }
+            | Inst::LoadGot { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::StackAlloc { size, dst, .. } => {
@@ -1022,6 +1031,18 @@ impl Asm {
                 });
                 self.word(enc_u(0x17, r(dst), 0));
                 self.addi(r(dst), r(dst), 0);
+            }
+            Inst::LoadGot { dst, sym } => {
+                let at = self.code.len() as u32;
+                self.relocs.push(CodeReloc { offset: at, kind: RelocKind::RvGotHi20, symbol: sym.clone(), addend: 0 });
+                self.relocs.push(CodeReloc {
+                    offset: at + 4,
+                    kind: RelocKind::RvPcrelLo12I,
+                    symbol: sym.clone(),
+                    addend: at as i64,
+                });
+                self.word(enc_u(0x17, r(dst), 0));
+                self.load_w(Width::X, r(dst), r(dst), 0);
             }
             Inst::CallSym { sym, .. } => {
                 let at = self.code.len() as u32;

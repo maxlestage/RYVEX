@@ -452,6 +452,32 @@ pub enum RelocKind {
     /// table: a `global.get` of the global that holds it, or the constant
     /// zero when no function of the module gives such a result.
     WasmResultGlobal,
+    /// RISC-V `auipc` to the entry of the global offset table that holds
+    /// the address of the symbol (`R_RISCV_GOT_HI20`), read by an `ld`
+    /// whose [`RelocKind::RvPcrelLo12I`] names that `auipc`
+    /// (position-independent code, see [`pic`]). Only written to ELF
+    /// objects.
+    RvGotHi20,
+    /// LoongArch `pcalau12i` to the page of the entry of the global offset
+    /// table that holds the address of the symbol (`R_LARCH_GOT_PC_HI20`).
+    /// Only written to ELF objects.
+    LaGotHi20,
+    /// LoongArch `ld.d` of that entry: its low 12 bits
+    /// (`R_LARCH_GOT_PC_LO12`).
+    LaGotLo12,
+    /// z/Architecture `lgrl`: 4 bytes, the address of the entry of the
+    /// global offset table that holds the address of the symbol, relative,
+    /// in halfwords (`R_390_GOTENT`; the addend usually is 2). Only written
+    /// to ELF objects.
+    S390GotEnt,
+    /// PowerPC64 `addis`: the high adjusted 16 bits of the offset, from the
+    /// TOC pointer, of the entry of the global offset table that holds the
+    /// address of the symbol (`R_PPC64_GOT16_HA`). Only written to ELF
+    /// objects.
+    PpcGot16Ha,
+    /// PowerPC64 `ld` of that entry: the low 16 bits of the offset, a
+    /// multiple of 4 (`R_PPC64_GOT16_LO_DS`).
+    PpcGot16LoDs,
     /// 4 bytes: the address minus the address the image is loaded at, an
     /// address relative to the image of PE/COFF (`IMAGE_REL_AMD64_ADDR32NB`,
     /// `IMAGE_REL_ARM64_ADDR32NB`): the handler of a function in its
@@ -461,7 +487,7 @@ pub enum RelocKind {
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 50] = [
+    pub const ALL: [RelocKind; 56] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -512,6 +538,12 @@ impl RelocKind {
         RelocKind::WasmStackBottom,
         RelocKind::WasmResultGlobal,
         RelocKind::ImageRel32,
+        RelocKind::RvGotHi20,
+        RelocKind::LaGotHi20,
+        RelocKind::LaGotLo12,
+        RelocKind::S390GotEnt,
+        RelocKind::PpcGot16Ha,
+        RelocKind::PpcGot16LoDs,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -568,6 +600,12 @@ impl RelocKind {
             RelocKind::WasmStackBottom => 47,
             RelocKind::WasmResultGlobal => 48,
             RelocKind::ImageRel32 => 49,
+            RelocKind::RvGotHi20 => 50,
+            RelocKind::LaGotHi20 => 51,
+            RelocKind::LaGotLo12 => 52,
+            RelocKind::S390GotEnt => 53,
+            RelocKind::PpcGot16Ha => 54,
+            RelocKind::PpcGot16LoDs => 55,
         }
     }
 }

@@ -396,6 +396,23 @@ pub enum Inst {
         src: Reg,
         at: u32,
     },
+    /// Memory from the stack: `size` bytes (rounded up to 16; the register
+    /// is written), above the window and the parameters of the callees,
+    /// its address in `dst` aligned to `align` (16 at least). The frame is
+    /// addressed from `%fp`, which the window keeps.
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `dst = %sp`.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `%sp = src`.
+    WriteSp {
+        src: Reg,
+    },
     /// At the entry of a function: the floats that came in the registers
     /// kept for values in memory (the positions from [`LATE_FLOAT_ARG`]),
     /// each written to its doubleword of the parameters, where
@@ -600,6 +617,12 @@ impl MachInst for Inst {
             | Inst::LeaSym { dst, .. }
             | Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
             Inst::Load { dst, base, .. } => {
                 f(base, Use);
                 f(dst, Def)
@@ -678,6 +701,11 @@ pub struct Frame {
     pub slot_offsets: Vec<i32>,
     pub spill_base: i32,
     pub size: u32,
+    /// The bytes above the stack pointer (+ the bias) for the window and
+    /// the parameters of the callees: memory taken from the stack when the
+    /// program runs is above them, a multiple of 16 in a function that
+    /// takes some.
+    pub callees: u32,
 }
 
 impl Frame {
@@ -1351,6 +1379,22 @@ impl Asm {
             }
             Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), FP, BIAS + frame.offset(*at)),
             Inst::StoreArg { w, src, at } => self.store_w(*w, r(src), SP, BIAS + in_doubleword(*w, arg_offset(*at))),
+            Inst::StackAlloc { size, align, dst } => {
+                // `%sp` stays 2047 below a multiple of 16, a window above it.
+                let (n, d) = (r(size), r(dst));
+                let extra = align.saturating_sub(16) as i32;
+                self.add_off(n, n, 15 + extra);
+                self.alu_imm(AluOp::And, n, n, -16);
+                self.alu(AluOp::Sub, SP, SP, n);
+                self.add_off(d, SP, BIAS + frame.callees as i32);
+                if *align > 16 {
+                    self.add_off(d, d, *align as i32 - 1);
+                    self.li(AT, -(*align as i64));
+                    self.alu(AluOp::And, d, d, AT);
+                }
+            }
+            Inst::ReadSp { dst } => self.mv(r(dst), SP),
+            Inst::WriteSp { src } => self.mv(SP, r(src)),
             Inst::HomeArgs { floats } => self.late_floats(false, floats, FP),
             Inst::LeaSym { dst, sym } => {
                 let d = r(dst);
@@ -1702,7 +1746,7 @@ mod tests {
     /// the one that reaches anywhere.
     #[test]
     fn jumps_grow_to_the_form_that_reaches() {
-        let frame = Frame { slot_offsets: vec![], spill_base: TRANSFER, size: MIN_FRAME };
+        let frame = Frame { slot_offsets: vec![], spill_base: TRANSFER, size: MIN_FRAME, callees: MIN_FRAME };
         let far = 9 << 20;
         let branch = Inst::Branch { cond: Cond::Lt, a: Reg::phys(O0), b: Rhs::Imm(0), target: 1 };
         let mut forms = vec![];

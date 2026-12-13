@@ -312,8 +312,31 @@ pub enum Inst {
         src: Reg,
         off: i32,
     },
+    /// Memory from the stack: `size` bytes (rounded up to 8; the register
+    /// is written), above the area of the callees and the outgoing
+    /// arguments, its address in `dst` aligned to `align`. The frame is then
+    /// addressed from `%r11` only.
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `dst = %r15`.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `%r15 = src`.
+    WriteSp {
+        src: Reg,
+    },
     /// `larl`: the address of a symbol, from that of the instruction.
     LeaSym {
+        dst: Reg,
+        sym: String,
+    },
+    /// `lgrl`: the address of a symbol, read from its entry in the global
+    /// offset table (position-independent code).
+    LoadGot {
         dst: Reg,
         sym: String,
     },
@@ -524,9 +547,16 @@ impl MachInst for Inst {
             Inst::LoadImm { dst, .. }
             | Inst::LeaFrame { dst, .. }
             | Inst::LeaSym { dst, .. }
+            | Inst::LoadGot { dst, .. }
             | Inst::FZero { dst }
             | Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
             Inst::Load { dst, base, .. } | Inst::FLoad { dst, base, .. } => {
                 f(base, Use);
                 f(dst, Def)
@@ -603,9 +633,20 @@ impl MachInst for Inst {
 /// pointer, the slots and what is below from the stack pointer, which is
 /// brought down to a multiple of 16 when a slot asks for more than the 8
 /// bytes the convention gives.
+///
+/// A function that moves its stack pointer ([`Inst::StackAlloc`]) has its
+/// slots below the spills, found from the frame pointer; one that asks for
+/// 16 bytes is 8 bytes larger and starts at the first multiple of 16 in it.
 pub struct Frame {
-    /// Slots of the IR, from the stack pointer.
+    /// Slots of the IR, from the stack pointer, or from the frame pointer
+    /// in a function that moves its stack pointer.
     pub slot_offsets: Vec<i32>,
+    /// In a function that moves its stack pointer, the slots whose address
+    /// is rounded to 16 when the program runs.
+    pub rounded: Vec<bool>,
+    pub dynamic: bool,
+    /// The bytes of the outgoing arguments, above the area of the callees.
+    pub outgoing: u32,
     /// Spill slot `i` is at `fp + spill_base - 8 * (i + 1)`.
     pub spill_base: i32,
     /// Float registers saved, at `fp - 8 * (i + 1)`.
@@ -624,6 +665,7 @@ impl Frame {
     /// The base register and the offset of a place of the frame.
     pub fn place(&self, at: FrameRef) -> (u8, i32) {
         match at {
+            FrameRef::Slot(i) if self.dynamic => (FP, self.slot_offsets[i as usize]),
             FrameRef::Slot(i) => (SP, self.slot_offsets[i as usize]),
             FrameRef::Spill(i) => (FP, self.spill_base - 8 * (i as i32 + 1)),
             FrameRef::InArg(off) => (FP, SAVE_AREA + off as i32),
@@ -733,6 +775,9 @@ const OILF: u8 = 0xd;
 const LLIHF: u8 = 0xe;
 const LLILF: u8 = 0xf;
 const AGFI: u8 = 0x8;
+/// `lgrl`, of the family 0xc4: 64 bits from an address relative to the
+/// instruction.
+const LGRL: u8 = 0x8;
 const CGFI: u8 = 0xc;
 const CLGFI: u8 = 0xe;
 // 0xe3: a register, an index, a base and 20 bits.
@@ -1077,6 +1122,14 @@ impl Asm {
         self.ril(0xc0, LARL, rd, 0)
     }
 
+    /// `lgrl`: the address of a symbol into `rd`, from its entry in the
+    /// global offset table.
+    pub fn load_got(&mut self, rd: u8, sym: &str) {
+        let offset = self.code.len() as u32 + 2;
+        self.relocs.push(CodeReloc { offset, kind: RelocKind::S390GotEnt, symbol: sym.into(), addend: 2 });
+        self.ril(0xc4, LGRL, rd, 0)
+    }
+
     /// `br %r14`.
     pub fn ret(&mut self) {
         self.rr(BCR, 15, RA)
@@ -1198,9 +1251,18 @@ impl Asm {
             Inst::FStore { double, src, base, off } => {
                 self.store_w(if *double { Width::D } else { Width::S }, r(src), r(base), *off)
             }
+            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.rounded[*i as usize] => {
+                self.lea(r(dst), FP, frame.slot_offsets[*i as usize] + 8);
+                self.and_low(r(dst), 0xfff0)
+            }
             Inst::LeaFrame { dst, at } => {
                 let (base, off) = frame.place(*at);
                 self.lea(r(dst), base, off)
+            }
+            Inst::ZeroSlot { slot, size } if frame.rounded[*slot as usize] => {
+                self.lea(T1, FP, frame.slot_offsets[*slot as usize] + 8);
+                self.and_low(T1, 0xfff0);
+                self.zero(T1, 0, *size)
             }
             Inst::ZeroSlot { slot, size } => {
                 let (base, off) = frame.place(FrameRef::Slot(*slot));
@@ -1215,7 +1277,23 @@ impl Asm {
                 self.store_w(*w, r(src), base, off)
             }
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, SAVE_AREA + *off),
+            Inst::StackAlloc { size, align, dst } => {
+                let (n, d) = (r(size), r(dst));
+                let extra = align.saturating_sub(8) as i32;
+                self.add_imm(n, n, 7 + extra);
+                self.and_low(n, 0xfff8);
+                self.alu(AluOp::Sub, SP, SP, n);
+                self.lea(d, SP, SAVE_AREA + frame.outgoing as i32);
+                if *align > 8 {
+                    self.add_imm(d, d, *align as i32 - 1);
+                    self.li(T1, -(*align as i64));
+                    self.alu(AluOp::And, d, d, T1);
+                }
+            }
+            Inst::ReadSp { dst } => self.mv(r(dst), SP),
+            Inst::WriteSp { src } => self.mv(SP, r(src)),
             Inst::LeaSym { dst, sym } => self.la(r(dst), sym),
+            Inst::LoadGot { dst, sym } => self.load_got(r(dst), sym),
             Inst::CallSym { sym, .. } => {
                 let at = self.code.len() as u32;
                 self.call(sym);

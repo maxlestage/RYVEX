@@ -36,7 +36,8 @@ const MSVC: &str = "aarch64-pc-windows-msvc";
 const LEVELS: [(&str, bool); 2] = [("-O0", false), ("-O2", true)];
 
 /// The programs of `tests/c` of ryvex-c that are not built for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 6] = [
+const NOT_FOR_WINDOWS: [(&str, &str); 7] = [
+    ("alloca.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("externs.c", "uses the variables of POSIX (optind, environ)"),
     ("int128_arith.c", "the program of clang divides __int128 with compiler-rt, which msvcrt.dll does not have"),
     ("gnu_attributes.c", "uses the headers of the GNU C library and its functions of large files"),

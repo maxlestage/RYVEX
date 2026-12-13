@@ -212,6 +212,17 @@ const ARMV7: Machine = Machine {
     link: &[],
 };
 
+/// ARMv7 as [`ARMV7`], named as Debian's armhf, whose C library and
+/// libgcc the programs that need them are linked with.
+const ARMV7_GLIBC: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::Armv7,
+    triple: "arm-linux-gnueabihf",
+    qemu: "qemu-arm",
+    flags: &["-march=armv7-a", "-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
+    link: &[],
+};
+
 fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
 }
@@ -937,6 +948,11 @@ fn ryvex_c_and_gcc_pass_long_double_on_i686() {
 /// with the C and math libraries of the target, run under qemu (or by the
 /// host).
 fn by_clang_with_libc(m: Machine, libc: &Libc, path: &Path) -> String {
+    by_clang_with_libc_and(m, libc, path, &[])
+}
+
+/// The same, with more flags for clang.
+fn by_clang_with_libc_and(m: Machine, libc: &Libc, path: &Path, extra: &[&str]) -> String {
     let name = path.file_stem().unwrap().to_str().unwrap();
     let dir = TempDir::new(&format!("libc-{}-{name}-clang", m.name()));
     let program = dir.0.join("program");
@@ -945,6 +961,7 @@ fn by_clang_with_libc(m: Machine, libc: &Libc, path: &Path) -> String {
         .envs(libc.env.iter().map(|(k, v)| (k, v)))
         .args(m.flags)
         .args(["-std=gnu17", "-O1", "-w"])
+        .args(extra)
         .arg(path)
         .args(["-lm", "-o"])
         .arg(&program)
@@ -1212,4 +1229,64 @@ fn ryvex_c_and_clang_call_each_other_on_riscv32() {
 #[test]
 fn ryvex_c_and_clang_call_each_other_on_armv7() {
     calling_convention(ARMV7);
+}
+
+/// `abi/vla_unwind.c`: frames that take memory from the stack when the
+/// program runs (arrays of variable length, `alloca`, alignments above that
+/// of the stack), walked by the unwinder of libgcc (`_Unwind_Backtrace`,
+/// from the unwinding tables of each target, `.ARM.exidx` on ARMv7) and
+/// read by the C library. The program by ryvex-c at -O0 and -O2, linked
+/// statically with the C library of the target, prints what the program of
+/// clang prints, one more frame for each level.
+fn vla_unwinding(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let path = source("vla_unwind.c");
+    // Unwinding tables for the C of clang, which some targets have only
+    // with it.
+    let wanted = by_clang_with_libc_and(m, &libc, &path, &["-funwind-tables"]);
+    for depth in [1, 14, 27, 40] {
+        assert!(wanted.contains(&format!("depth {depth}: {depth} frames more")), "{}: {wanted}", m.name());
+    }
+    for level in [Level::O0, Level::O2] {
+        let got = by_ryvex_with_libc(m, &libc, &path, level);
+        assert!(got == wanted, "{} vla_unwind at {level:?}: {}", m.name(), difference(&got, &wanted));
+    }
+    eprintln!("{}: vla_unwind by ryvex-c at -O0 and -O2 as by {clang}", m.name());
+}
+
+#[test]
+fn the_unwinder_walks_frames_that_take_stack_on_x86_64_and_i686() {
+    vla_unwinding(X86_64);
+    vla_unwinding(I686);
+}
+
+#[test]
+fn the_unwinder_walks_frames_that_take_stack_on_aarch64_and_riscv64() {
+    vla_unwinding(AARCH64);
+    vla_unwinding(RISCV64);
+}
+
+#[test]
+fn the_unwinder_walks_frames_that_take_stack_on_loongarch64_and_armv7() {
+    vla_unwinding(LOONGARCH64);
+    vla_unwinding(ARMV7_GLIBC);
+}
+
+#[test]
+fn the_unwinder_walks_frames_that_take_stack_on_ppc64() {
+    vla_unwinding(PPC64LE);
+    vla_unwinding(PPC64_ELFV1);
+}
+
+#[test]
+fn the_unwinder_walks_frames_that_take_stack_on_mips64() {
+    vla_unwinding(MIPS64);
+    vla_unwinding(MIPS64EL);
+}
+
+#[test]
+fn the_unwinder_walks_frames_that_take_stack_on_s390x_and_sparc64() {
+    vla_unwinding(S390X);
+    vla_unwinding(SPARC64);
 }

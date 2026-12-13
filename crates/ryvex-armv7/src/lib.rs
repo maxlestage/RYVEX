@@ -154,7 +154,6 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
     }
     // See [`lower::result_locs`].
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "ARMv7")?;
     ryvex_codegen::results::refuse(f, "ARMv7", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
@@ -181,8 +180,12 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     off &= !7;
     let spill_base = off;
     off -= 8 * alloc.spill_slots as i32;
-    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(8);
-    let frame = Frame { slot_offsets, spill_base, saved, size };
+    // A function that moves sp has its outgoing arguments at sp, the memory
+    // it takes above them.
+    let dynamic = f.uses_dynamic_stack();
+    let outgoing = if dynamic { lowered.outgoing.next_multiple_of(8) } else { lowered.outgoing };
+    let size = ((-off) as u32 + outgoing).next_multiple_of(8);
+    let frame = Frame { slot_offsets, spill_base, saved, size, dynamic, outgoing };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     // Prologue: push {fp, lr}; fp = sp; the frame; the saved registers.
@@ -219,15 +222,10 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     // them.
     map.value_pairs(&lowered.values, &lowered.high, &alloc, |_, at| match at {
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r))),
-        regalloc::Location::Slot(k) => Some(Loc::Mem(SP as u16, frame.size as i32 + frame.offset(FrameRef::Spill(k)))),
+        regalloc::Location::Slot(k) => Some(frame_loc(&frame, FrameRef::Spill(k))),
     });
     // The slots of the IR, at their place above sp.
-    map.slots(
-        lowered
-            .slot_values
-            .iter()
-            .map(|&(k, v)| (v, Loc::Mem(SP as u16, frame.size as i32 + frame.offset(FrameRef::Slot(k))))),
-    );
+    map.slots(lowered.slot_values.iter().map(|&(k, v)| (v, frame_loc(&frame, FrameRef::Slot(k)))));
     map.frame(Arch::Armv7, &asm.cfi);
     map.report(&f.name, asm.code.len());
     let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };
@@ -237,6 +235,17 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     let compiled =
         CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 4 };
     Ok((compiled, unwind))
+}
+
+/// Where a value of the frame is for the debugger: from sp, which stays
+/// where the prologue put it while fp moves for a far value; from fp in a
+/// function that moves sp.
+fn frame_loc(frame: &Frame, at: FrameRef) -> Loc {
+    if frame.dynamic {
+        Loc::Mem(FP as u16, frame.offset(at))
+    } else {
+        Loc::Mem(SP as u16, frame.size as i32 + frame.offset(at))
+    }
 }
 
 /// The functions of [`ryvex_codegen::int64`] a function calls.

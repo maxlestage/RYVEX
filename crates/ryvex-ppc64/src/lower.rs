@@ -345,7 +345,20 @@ impl Lower<'_> {
             // The exception leaves r3, and the selector r4 when it is read.
             // r2 is not read here, whatever the unwinder left in it: the
             // epilogue takes back the caller's from the frame.
-            I::Alloca(..) | I::StackSave | I::StackRestore(_) => unreachable!("refused before lowering"),
+            I::Alloca(size, align) => {
+                let (s, tmp) = (self.reg(size), self.tmp(Class::Int));
+                self.e(Inst::Mov { dst: tmp, src: s });
+                let d = self.reg(v);
+                self.e(Inst::StackAlloc { size: tmp, align, dst: d })
+            }
+            I::StackSave => {
+                let d = self.reg(v);
+                self.e(Inst::ReadSp { dst: d })
+            }
+            I::StackRestore(level) => {
+                let r = self.reg(level);
+                self.e(Inst::WriteSp { src: r })
+            }
             I::LandingPad { .. } => {
                 self.e(Inst::Landing);
                 let d = self.reg(v);

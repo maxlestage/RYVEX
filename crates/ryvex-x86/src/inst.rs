@@ -274,6 +274,24 @@ pub enum Inst {
         src: Reg,
         off: u32,
     },
+    /// Memory of the stack of `size` bytes (a register the instruction
+    /// overwrites), aligned to `align`: esp goes down by the size rounded to
+    /// 16 bytes (and more for an alignment above 16), and `dst` is the
+    /// address above the outgoing arguments, which stay at esp. The frame
+    /// is reached through ebp, which does not move.
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `mov dst, esp`: the level of the stack.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `mov esp, src`: the stack back to a level read before.
+    WriteSp {
+        src: Reg,
+    },
     /// `mov dst, imm32`: the address of a symbol.
     LeaSym {
         dst: Reg,
@@ -440,6 +458,12 @@ impl MachInst for Inst {
             | Inst::LoadFrame { dst, .. }
             | Inst::FromCall { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
             Inst::Alu { op: Alu::Cmp, dst, src } => {
                 f(dst, Use);
                 f(src, Use)
@@ -581,6 +605,11 @@ pub struct Frame {
     pub size: u32,
     /// The registers pushed by the prologue, in order.
     pub saved: Vec<u8>,
+    /// The function moves esp ([`Inst::StackAlloc`]): ebp, pushed among
+    /// the others, is esp at the end of the prologue, the frame and the
+    /// frame address (CFA) are found from it, and its memory is above the
+    /// outgoing arguments (`tmp` bytes from esp).
+    pub dynamic: bool,
 }
 
 impl Frame {
@@ -613,6 +642,10 @@ pub struct Asm {
     pub cfi: Vec<(u32, Cfi)>,
     /// Every call of the code, with the block it unwinds to (by its index).
     pub calls: Vec<CallSite>,
+    /// The register the frame is addressed from: esp, or ebp in a function
+    /// that moves esp ([`Inst::StackAlloc`]), where ebp is esp at the end
+    /// of the prologue.
+    pub base: u8,
 }
 
 /// The number of a register in DWARF: eax to edi are 0 to 7, as in the
@@ -639,7 +672,15 @@ const ESP_REG: Reg = Reg::phys(ESP);
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], cfi: vec![], calls: vec![] }
+        Asm {
+            code: vec![],
+            relocs: vec![],
+            block_at: vec![0; blocks],
+            fixups: vec![],
+            cfi: vec![],
+            calls: vec![],
+            base: ESP,
+        }
     }
 
     /// A rule of call frame information that holds from the next
@@ -696,7 +737,7 @@ impl Asm {
 
     /// `mov dword [esp + off], imm`.
     fn store_imm(&mut self, off: i32, imm: u32) {
-        self.rm(&[0xc7], 0, ESP, off);
+        self.rm(&[0xc7], 0, self.base, off);
         self.d(imm)
     }
 
@@ -755,17 +796,17 @@ impl Asm {
 
     /// `movss` / `movsd` from (`load`) or to `[esp + off]`.
     fn movs_frame(&mut self, load: bool, double: bool, x: u8, off: i32) {
-        self.sse_mem(Some(Asm::fp(double)), if load { 0x10 } else { 0x11 }, x, ESP, off)
+        self.sse_mem(Some(Asm::fp(double)), if load { 0x10 } else { 0x11 }, x, self.base, off)
     }
 
     /// `ucomiss` / `ucomisd x, [esp + off]`.
     fn ucomi_frame(&mut self, double: bool, x: u8, off: i32) {
-        self.sse_mem(double.then_some(0x66), 0x2e, x, ESP, off)
+        self.sse_mem(double.then_some(0x66), 0x2e, x, self.base, off)
     }
 
     /// `fld` / `fstp` of a float of the frame.
     fn x87_frame(&mut self, load: bool, double: bool, off: i32) {
-        self.rm(&[if double { 0xdd } else { 0xd9 }], if load { 0 } else { 3 }, ESP, off)
+        self.rm(&[if double { 0xdd } else { 0xd9 }], if load { 0 } else { 3 }, self.base, off)
     }
 
     /// `mov [base + off], r8` from any register: through one of eax, ecx,
@@ -881,19 +922,36 @@ impl Asm {
             Inst::StoreF { double, src, base, off } => {
                 self.sse_mem(Some(Asm::fp(*double)), 0x11, xmm(*src), n(*base), *off)
             }
-            Inst::LeaFrame { dst, at } => self.rm(&[0x8d], n(*dst), ESP, fr(*at)),
+            Inst::LeaFrame { dst, at } => self.rm(&[0x8d], n(*dst), self.base, fr(*at)),
             Inst::LoadFrame { kind, dst, at } => match kind {
-                Kind::Int => self.rm(&[0x8b], n(*dst), ESP, fr(*at)),
+                Kind::Int => self.rm(&[0x8b], n(*dst), self.base, fr(*at)),
                 Kind::F32 | Kind::F64 => self.movs_frame(true, *kind == Kind::F64, xmm(*dst), fr(*at)),
             },
             Inst::StoreFrame { kind, src, at } => match kind {
-                Kind::Int => self.rm(&[0x89], n(*src), ESP, fr(*at)),
+                Kind::Int => self.rm(&[0x89], n(*src), self.base, fr(*at)),
                 Kind::F32 | Kind::F64 => self.movs_frame(false, *kind == Kind::F64, xmm(*src), fr(*at)),
             },
             Inst::StoreArg { kind, src, off } => match kind {
                 Kind::Int => self.rm(&[0x89], n(*src), ESP, *off as i32),
-                Kind::F32 | Kind::F64 => self.movs_frame(false, *kind == Kind::F64, xmm(*src), *off as i32),
+                Kind::F32 | Kind::F64 => {
+                    let op = if *kind == Kind::F64 { 0xf2 } else { 0xf3 };
+                    self.sse_mem(Some(op), 0x11, xmm(*src), ESP, *off as i32)
+                }
             },
+            Inst::StackAlloc { size, align, dst } => {
+                // The size rounded to 16, with room to align above 16.
+                let extra = (*align).max(16) as i32 - 16;
+                self.alu_imm(Alu::Add, n(*size), 15 + extra);
+                self.alu_imm(Alu::And, n(*size), -16);
+                self.rr(&[0x29], n(*size), ESP); // sub esp, size
+                self.rm(&[0x8d], n(*dst), ESP, frame.tmp as i32);
+                if *align > 16 {
+                    self.alu_imm(Alu::Add, n(*dst), *align as i32 - 1);
+                    self.alu_imm(Alu::And, n(*dst), -(*align as i32));
+                }
+            }
+            Inst::ReadSp { dst } => self.mov_rr(n(*dst), ESP),
+            Inst::WriteSp { src } => self.mov_rr(ESP, n(*src)),
             Inst::LeaSym { dst, sym } => {
                 self.b(0xb8 + n(*dst));
                 self.relocs.push(CodeReloc {
@@ -949,6 +1007,11 @@ impl Asm {
                 // after `ret` has the rules of before.
                 self.rule(Cfi::Remember);
                 let mut cfa = frame.cfa_offset();
+                if frame.dynamic {
+                    // esp back to the end of the prologue.
+                    self.mov_rr(ESP, EBP);
+                    self.rule(Cfi::DefCfa(ESP, cfa));
+                }
                 if frame.size > 0 {
                     self.alu_imm(Alu::Add, ESP, frame.size as i32);
                     cfa -= frame.size;
@@ -1016,14 +1079,14 @@ impl Asm {
             Inst::FromCall { double, dst } => self.movs_frame(true, *double, xmm(*dst), fr(FrameRef::Tmp(0))),
             Inst::I64ToF { double, unsigned, dst, lo, hi } => {
                 let at = fr(FrameRef::Tmp(0));
-                self.rm(&[0x89], n(*lo), ESP, at);
-                self.rm(&[0x89], n(*hi), ESP, at + 4);
-                self.rm(&[0xdf], 5, ESP, at); // fild qword
+                self.rm(&[0x89], n(*lo), self.base, at);
+                self.rm(&[0x89], n(*hi), self.base, at + 4);
+                self.rm(&[0xdf], 5, self.base, at); // fild qword
                 if *unsigned {
                     self.rr(&[0x85], n(*hi), n(*hi));
                     let j = self.jcc_fwd(Cc::Ns);
                     self.store_imm(at + 8, 0x5f80_0000); // 2^64 as a float
-                    self.rm(&[0xd8], 0, ESP, at + 8); // fadd dword
+                    self.rm(&[0xd8], 0, self.base, at + 8); // fadd dword
                     self.here(j);
                 }
                 self.x87_frame(false, *double, at);
@@ -1038,7 +1101,10 @@ impl Asm {
     /// After a call: the bytes the callee took off the stack are taken back,
     /// and its float result goes from st0 to the temporary area.
     fn after_call(&mut self, pop: u32, x87: Option<bool>, frame: &Frame) {
-        if pop > 0 {
+        if pop > 0 && frame.dynamic {
+            // The frame address is found from ebp.
+            self.alu_imm(Alu::Sub, ESP, pop as i32);
+        } else if pop > 0 {
             // esp is `pop` bytes higher until it is taken back.
             self.rule(Cfi::DefCfaOffset(frame.cfa_offset() - pop));
             self.alu_imm(Alu::Sub, ESP, pop as i32);
@@ -1109,7 +1175,7 @@ impl Asm {
             self.ucomi_frame(double, src, at + 8);
             let small = self.jcc_fwd(Cc::B);
             self.sse(None, 0x28, tmp, src); // movaps
-            self.sse_mem(Some(Asm::fp(double)), FOp::Sub as u8, tmp, ESP, at + 8);
+            self.sse_mem(Some(Asm::fp(double)), FOp::Sub as u8, tmp, self.base, at + 8);
             self.truncate(double, bits, lo, hi, tmp, at);
             self.alu_imm(Alu::Xor, hi.unwrap_or(lo), i32::MIN);
             big = Some(self.jmp_fwd());
@@ -1138,16 +1204,16 @@ impl Asm {
         debug_assert_eq!(bits, 64);
         self.movs_frame(false, double, x, at);
         self.x87_frame(true, double, at);
-        self.rm(&[0xd9], 7, ESP, at + 8); // fnstcw [at + 8]
-        self.rm(&[0x0f, 0xb7], lo, ESP, at + 8); // movzx lo, word
+        self.rm(&[0xd9], 7, self.base, at + 8); // fnstcw [at + 8]
+        self.rm(&[0x0f, 0xb7], lo, self.base, at + 8); // movzx lo, word
         self.alu_imm(Alu::Or, lo, 0x0c00);
         self.b(0x66);
-        self.rm(&[0x89], lo, ESP, at + 10); // mov word [at + 10], lo
-        self.rm(&[0xd9], 5, ESP, at + 10); // fldcw
-        self.rm(&[0xdf], 7, ESP, at); // fistp qword
-        self.rm(&[0xd9], 5, ESP, at + 8); // fldcw: back
-        self.rm(&[0x8b], lo, ESP, at);
-        self.rm(&[0x8b], hi, ESP, at + 4);
+        self.rm(&[0x89], lo, self.base, at + 10); // mov word [at + 10], lo
+        self.rm(&[0xd9], 5, self.base, at + 10); // fldcw
+        self.rm(&[0xdf], 7, self.base, at); // fistp qword
+        self.rm(&[0xd9], 5, self.base, at + 8); // fldcw: back
+        self.rm(&[0x8b], lo, self.base, at);
+        self.rm(&[0x8b], hi, self.base, at + 4);
     }
 
     /// The prologue: the registers to keep pushed, then the frame taken.
@@ -1162,6 +1228,13 @@ impl Asm {
         if frame.size > 0 {
             self.alu_imm(Alu::Sub, ESP, frame.size as i32);
             self.rule(Cfi::DefCfaOffset(frame.cfa_offset()));
+        }
+        if frame.dynamic {
+            // ebp is esp from here, which may move: the frame address and
+            // the frame are found from ebp.
+            self.mov_rr(EBP, ESP);
+            self.rule(Cfi::DefCfa(EBP, frame.cfa_offset()));
+            self.base = EBP;
         }
     }
 

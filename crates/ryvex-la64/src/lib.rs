@@ -91,12 +91,12 @@ impl RegInfo for Regs {
 /// Compiles one function on its own: its calls read the results they name,
 /// taken to be all those of the callee.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &Signatures::new(), 0)?.0)
+    Ok(compile(f, &Signatures::new(), 0, &|_| false)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
 pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &signatures(module), 0)?.0)
+    Ok(compile(f, &signatures(module), 0, &|_| false)?.0)
 }
 
 fn signatures(module: &Module) -> Signatures<'_> {
@@ -109,7 +109,7 @@ fn signatures(module: &Module) -> Signatures<'_> {
 /// tests of the long forms on functions of an ordinary size.
 #[doc(hidden)]
 pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    Ok(compile(f, &Signatures::new(), first_form)?.0)
+    Ok(compile(f, &Signatures::new(), first_form, &|_| false)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
@@ -120,17 +120,31 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// instruction, then fp until the epilogue: the body may move sp as it
 /// likes. ra and fp are saved at CFA - 8 and CFA - 16, the other registers
 /// below, from the instruction after the one that writes each.
-fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(CompiledFunction, Unwind)> {
+///
+/// The address of a symbol for which `got` is true is read from the global
+/// offset table (position-independent code, see [`ryvex_codegen::pic`]).
+fn compile(
+    f: &Function,
+    signatures: &Signatures,
+    first_form: u8,
+    got: &dyn Fn(&str) -> bool,
+) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for LoongArch",
             f.name
         )));
     }
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "LoongArch64")?;
     ryvex_codegen::results::refuse(f, "LoongArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaSym { dst, sym } = inst
+            && got(sym)
+        {
+            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+        }
+    }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, below fp (the stack pointer at the entry): ra, the caller's
     // fp, saved registers, slots, spills; the outgoing arguments at the bottom.
@@ -145,8 +159,11 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(Com
     off &= !7;
     let spill_base = off;
     off -= 8 * alloc.spill_slots as i32;
-    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size };
+    // Memory taken from the stack is above the outgoing arguments, which
+    // keep sp aligned to 16.
+    let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
+    let size = ((-off) as u32 + outgoing).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -228,13 +245,21 @@ impl Backend for La64 {
 
     /// The object has, after the data of the module, the unwinding tables
     /// of its functions (see [`ryvex_codegen::unwind`]).
+    ///
+    /// Position-independent code ([`ryvex_codegen::pic`]) reads the address
+    /// of each symbol that another module may define from the global offset
+    /// table: a `pcalau12i` to the page of its entry
+    /// (`R_LARCH_GOT_PC_HI20`) and an `ld.d` (`R_LARCH_GOT_PC_LO12`).
+    /// Calls are `bl` (`R_LARCH_B26`), which the linker sends through the
+    /// PLT where it must.
     fn compile(&self, module: &Module) -> Result<Object> {
         let signatures = signatures(module);
+        let got = ryvex_codegen::pic::through_got_of(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "loongarch64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0)))
+            .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -312,7 +337,7 @@ b4:
     fn calls_and_landing_blocks() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile(&f, &Signatures::new(), 0).unwrap();
+        let (compiled, u) = compile(&f, &Signatures::new(), 0, &|_| false).unwrap();
         let word = |at: u32| u32::from_le_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
         let prologue =
             [(4, Cfi::DefCfaOffset(16)), (8, Cfi::Saved(RA, 8)), (12, Cfi::Saved(FP, 16)), (16, Cfi::DefCfa(FP, 0))];

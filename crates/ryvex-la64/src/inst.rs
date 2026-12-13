@@ -388,8 +388,31 @@ pub enum Inst {
         src: Reg,
         off: i32,
     },
+    /// Memory from the stack: `size` bytes (rounded up to 16; the register
+    /// is written), above the outgoing arguments, its address in `dst`
+    /// aligned to `align` (16 at least). The frame is addressed from fp,
+    /// which the function keeps.
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `dst = sp`.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `sp = src`.
+    WriteSp {
+        src: Reg,
+    },
     /// `pcalau12i` + `addi.d`: the address of a symbol.
     LeaSym {
+        dst: Reg,
+        sym: String,
+    },
+    /// `pcalau12i` + `ld.d`: the address of a symbol, read from its entry
+    /// in the global offset table (position-independent code).
+    LoadGot {
         dst: Reg,
         sym: String,
     },
@@ -544,9 +567,18 @@ impl MachInst for Inst {
                 f(src, Use);
                 f(dst, Def)
             }
-            Inst::LoadImm { dst, .. } | Inst::LeaFrame { dst, .. } | Inst::LeaSym { dst, .. } => f(dst, Def),
+            Inst::LoadImm { dst, .. }
+            | Inst::LeaFrame { dst, .. }
+            | Inst::LeaSym { dst, .. }
+            | Inst::LoadGot { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
             Inst::Load { dst, base, .. } | Inst::FLoad { dst, base, .. } => {
                 f(base, Use);
                 f(dst, Def)
@@ -614,6 +646,9 @@ pub struct Frame {
     /// Saved registers, at `fp - 24 - 8 * i` (ra and fp are above them).
     pub saved: Vec<u8>,
     pub size: u32,
+    /// The bytes of the outgoing arguments, at the bottom of the stack:
+    /// memory taken from the stack when the program runs is above them.
+    pub outgoing: u32,
 }
 
 impl Frame {
@@ -1037,6 +1072,22 @@ impl Asm {
             Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), FP, frame.offset(*at)),
             Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), FP, frame.offset(*at)),
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, *off),
+            Inst::StackAlloc { size, align, dst } => {
+                let (n, d) = (r(size), r(dst));
+                let extra = align.saturating_sub(16) as i32;
+                self.add_off(n, n, 15 + extra);
+                self.li(AT, -16);
+                self.alu(AluOp::And, n, n, AT);
+                self.alu(AluOp::SubD, SP, SP, n);
+                self.add_off(d, SP, frame.outgoing as i32);
+                if *align > 16 {
+                    self.add_off(d, d, *align as i32 - 1);
+                    self.li(AT, -(*align as i64));
+                    self.alu(AluOp::And, d, d, AT);
+                }
+            }
+            Inst::ReadSp { dst } => self.mv(r(dst), SP),
+            Inst::WriteSp { src } => self.mv(SP, r(src)),
             Inst::LeaSym { dst, sym } => {
                 let at = self.code.len() as u32;
                 for (offset, kind) in [(at, RelocKind::LaPcalaHi20), (at + 4, RelocKind::LaPcalaLo12)] {
@@ -1044,6 +1095,14 @@ impl Asm {
                 }
                 self.word(enc_i20(PCALAU12I, r(dst), 0));
                 self.addi(r(dst), r(dst), 0);
+            }
+            Inst::LoadGot { dst, sym } => {
+                let at = self.code.len() as u32;
+                for (offset, kind) in [(at, RelocKind::LaGotHi20), (at + 4, RelocKind::LaGotLo12)] {
+                    self.relocs.push(CodeReloc { offset, kind, symbol: sym.clone(), addend: 0 });
+                }
+                self.word(enc_i20(PCALAU12I, r(dst), 0));
+                self.load_w(Width::X, r(dst), r(dst), 0);
             }
             Inst::CallSym { sym, .. } => {
                 let at = self.code.len() as u32;

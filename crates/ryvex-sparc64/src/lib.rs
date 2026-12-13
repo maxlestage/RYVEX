@@ -146,7 +146,6 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunct
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
     }
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "SPARC64")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, known);
     if let Some(why) = lowered.refused {
@@ -163,11 +162,15 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunct
         below = (below + size as u64).next_multiple_of(slot_align(size, align) as u64);
         slot_offsets.push(-(below as i64));
     }
-    let callees = WINDOW as u64 + 8 * (lowered.outgoing as u64).max(INT_ARGS.len() as u64);
+    let mut callees = WINDOW as u64 + 8 * (lowered.outgoing as u64).max(INT_ARGS.len() as u64);
+    if f.uses_dynamic_stack() {
+        // Memory taken from the stack goes above them, at a multiple of 16.
+        callees = callees.next_multiple_of(16);
+    }
     let size = i32::try_from((callees + below).next_multiple_of(16))
         .map_err(|_| Error(format!("sparc64: @{}: a frame of more than 2 GiB", f.name)))?;
     let slot_offsets = slot_offsets.into_iter().map(|o| o as i32).collect();
-    let frame = Frame { slot_offsets, spill_base, size: size as u32 };
+    let frame = Frame { slot_offsets, spill_base, size: size as u32, callees: callees as u32 };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];

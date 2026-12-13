@@ -10,9 +10,10 @@
 //! the other objects need at link time is the business of the system C
 //! compiler, which links (RYVEX writes alone the executables of a single C
 //! file that use nothing from the C library). `-fPIC` and `-fPIE` make
-//! position-independent code on x86-64 and AArch64 Linux
-//! ([`ryvex_codegen::pic`]), which `-shared` and `-pie` link into a shared
-//! library and an executable of position.
+//! position-independent code on the Linux of x86-64, AArch64, RISC-V 64,
+//! LoongArch64, PowerPC64 LE and s390x ([`ryvex_codegen::pic`]), which
+//! `-shared` and `-pie` link into a shared library and an executable of
+//! position.
 //!
 //! RYVEX does not define `__GNUC__` (nor `__clang__`): a compiler that
 //! defines it is expected to have the extensions of GNU C, and the headers
@@ -57,9 +58,10 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    function in its frame (-O1 and above: the lines of the calls);
                    -g0 none; accepted with no effect on the other targets
   -w, -W..., -pedantic...  accepted: RYVEX gives errors, no warnings
-  -fPIC, -fpic     position-independent code for a shared library (x86-64 and
-                   AArch64 Linux): what another module may define is reached through
-                   the GOT, calls through the PLT, no relocation of text
+  -fPIC, -fpic     position-independent code for a shared library (Linux on
+                   x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and
+                   s390x): what another module may define is reached through the
+                   GOT, calls through the PLT, no relocation of text
   -fPIE, -fpie     position-independent code for an executable of position (-pie)
   -fno-pic, -fno-PIE...   code of a fixed address (the default)
   -fvisibility=hidden|default   the symbols a unit defines are hidden (STV_HIDDEN)

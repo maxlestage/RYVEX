@@ -424,8 +424,33 @@ pub enum Inst {
         src: Reg,
         at: u32,
     },
+    /// Memory from the stack: `size` bytes (rounded up to 16; the register
+    /// is written), above the header and the outgoing parameters, its
+    /// address in `dst` aligned to `align` (16 at least). The back chain
+    /// moves with the stack pointer; the frame is addressed from r31.
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `dst = r1`.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `r1 = src`, the back chain copied to the new place.
+    WriteSp {
+        src: Reg,
+    },
     /// The address of a symbol, relative to this place.
     LeaSym {
+        dst: Reg,
+        sym: String,
+    },
+    /// The address of a symbol, read from its entry in the global offset
+    /// table (position-independent code): the TOC pointer of the module
+    /// into r2, relative to this place, then the entry, relative to it, in
+    /// the form linkers expect (and rewrite to fewer instructions).
+    LoadGot {
         dst: Reg,
         sym: String,
     },
@@ -608,8 +633,15 @@ impl MachInst for Inst {
             Inst::LoadImm { dst, .. }
             | Inst::Slot { dst, .. }
             | Inst::LeaSym { dst, .. }
+            | Inst::LoadGot { dst, .. }
             | Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } | Inst::Test { src } => f(src, Use),
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
             Inst::Load { dst, base, .. } => {
                 f(base, Use);
                 f(dst, Def)
@@ -686,9 +718,17 @@ pub struct Frame {
     /// Saved registers, at `r31 - 16 - 8 * i` (the caller's r31 is above them).
     pub saved: Vec<u8>,
     pub size: u32,
-    /// The function calls others: r2 is saved in the header of the frame.
+    /// The function calls others, or sets r2 to read the global offset
+    /// table ([`Inst::LoadGot`]): r2 is saved in the header of the frame,
+    /// or at `toc_slot` from r31.
     pub calls: bool,
     pub abi: Abi,
+    /// For a function that moves its stack pointer ([`Inst::StackAlloc`]):
+    /// where r2 is saved, from r31 (the header of the first frame is then
+    /// memory of the stack), and the bytes of the outgoing parameters above
+    /// the header, that memory above them.
+    pub toc_slot: Option<i32>,
+    pub outgoing: u32,
 }
 
 impl Frame {
@@ -1109,8 +1149,9 @@ impl Asm {
     /// The rules of the unwinder: the frame address (CFA) is r1 at the
     /// entry, then r31 until the epilogue. The return address is at
     /// CFA + 16, r31 at CFA - 8, the TOC pointer of the caller at
-    /// CFA - size + 24 (+ 40 in ELFv1), the other registers below r31, each from the
-    /// instruction after the one that writes it.
+    /// CFA - size + 24 (+ 40 in ELFv1), or in its slot below r31 for a
+    /// function that moves its stack pointer, the other registers below
+    /// r31, each from the instruction after the one that writes it.
     pub fn prologue(&mut self, frame: &Frame) {
         self.word(MFLR | (n(R0) << 21));
         self.store_w(Width::X, R0, SP, LR_SAVE);
@@ -1121,9 +1162,14 @@ impl Asm {
         self.rule(Cfi::DefCfaRegister(FP));
         self.push_frame(frame.size);
         if frame.calls {
-            let at = self.abi.toc_save();
-            self.store_w(Width::X, TOC, SP, at);
-            self.rule(Cfi::Saved(TOC, frame.size - at as u32));
+            if let Some(slot) = frame.toc_slot {
+                self.store_w(Width::X, TOC, FP, slot);
+                self.rule(Cfi::Saved(TOC, (-slot) as u32));
+            } else {
+                let at = self.abi.toc_save();
+                self.store_w(Width::X, TOC, SP, at);
+                self.rule(Cfi::Saved(TOC, frame.size - at as u32));
+            }
         }
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };
@@ -1155,7 +1201,10 @@ impl Asm {
             self.rule(Cfi::Restored(s));
         }
         if frame.calls {
-            self.load_w(Width::X, TOC, SP, self.abi.toc_save());
+            match frame.toc_slot {
+                Some(slot) => self.load_w(Width::X, TOC, FP, slot),
+                None => self.load_w(Width::X, TOC, SP, self.abi.toc_save()),
+            }
             self.rule(Cfi::Restored(TOC));
         }
         self.mv(SP, FP);
@@ -1308,6 +1357,29 @@ impl Asm {
                 let off = self.in_doubleword(*w, frame.abi.arg_offset(*at));
                 self.store_w(*w, r(src), SP, off)
             }
+            Inst::StackAlloc { size, align, dst } => {
+                let (n, d) = (r(size), r(dst));
+                let extra = align.saturating_sub(16) as i32;
+                self.add_off(n, n, 15 + extra);
+                // Cleared low 4 bits, then negated: `stdux` moves r1 by it
+                // and writes the back chain where r1 is then.
+                self.word(rldicr(n, n, 0, 59));
+                self.word(enc_x(NEG, n, n, 0));
+                self.load_w(Width::X, R0, SP, 0);
+                self.word(enc_x(STDUX, R0, SP, n));
+                self.add_off(d, SP, (frame.abi.header() + frame.outgoing) as i32);
+                if *align > 16 {
+                    self.add_off(d, d, *align as i32 - 1);
+                    self.li(R0, -(*align as i64));
+                    self.alu(AluOp::And, d, d, R0);
+                }
+            }
+            Inst::ReadSp { dst } => self.mv(r(dst), SP),
+            Inst::WriteSp { src } => {
+                self.load_w(Width::X, R0, SP, 0);
+                self.mv(SP, r(src));
+                self.store_w(Width::X, R0, SP, 0);
+            }
             Inst::LeaSym { dst, sym } => {
                 let d = r(dst);
                 self.word(BCL_NEXT);
@@ -1319,6 +1391,23 @@ impl Asm {
                 }
                 self.word(enc_d(ADDIS, d, d, 0));
                 self.word(enc_d(ADDI, d, d, 0));
+            }
+            Inst::LoadGot { dst, sym } => {
+                let d = r(dst);
+                self.word(BCL_NEXT);
+                let at = self.code.len() as u32;
+                self.word(MFLR | (n(d) << 21));
+                let toc = ryvex_codegen::elf::TOC_BASE;
+                for (offset, kind) in [(at + 4, RelocKind::PpcRel16Ha), (at + 8, RelocKind::PpcRel16Lo)] {
+                    self.relocs.push(CodeReloc { offset, kind, symbol: toc.into(), addend: (offset - at) as i64 });
+                }
+                self.word(enc_d(ADDIS, TOC, d, 0));
+                self.word(enc_d(ADDI, TOC, TOC, 0));
+                for (offset, kind) in [(at + 12, RelocKind::PpcGot16Ha), (at + 16, RelocKind::PpcGot16LoDs)] {
+                    self.relocs.push(CodeReloc { offset, kind, symbol: sym.clone(), addend: 0 });
+                }
+                self.word(enc_d(ADDIS, d, TOC, 0));
+                self.load_w(Width::X, d, d, 0);
             }
             Inst::CallSym { sym, .. } => {
                 let at = self.code.len() as u32;
@@ -1337,7 +1426,10 @@ impl Asm {
                 let at = self.code.len() as u32;
                 self.word(BCTRL);
                 self.unwind.calls.push(CallSite { start: at, end: at + 4, pad: None });
-                self.load_w(Width::X, TOC, SP, self.abi.toc_save());
+                match frame.toc_slot {
+                    Some(slot) => self.load_w(Width::X, TOC, FP, slot),
+                    None => self.load_w(Width::X, TOC, SP, self.abi.toc_save()),
+                }
             }
             Inst::CallReg { target, .. } => {
                 self.mv(R12, r(target));

@@ -180,7 +180,6 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for RISC-V 32", f.name)));
     }
     ryvex_codegen::unwind::refuse(f, "RISC-V 32")?;
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "RISC-V 32")?;
     ryvex_codegen::results::refuse(f, "RISC-V 32", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
@@ -199,8 +198,11 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     off &= !7;
     let spill_base = off;
     off -= 8 * alloc.spill_slots as i32;
-    let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing: lowered.outgoing };
+    // Memory taken from the stack is above the outgoing arguments, which
+    // keep sp aligned to 16.
+    let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
+    let size = ((-off) as u32 + outgoing).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];

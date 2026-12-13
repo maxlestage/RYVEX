@@ -314,6 +314,23 @@ pub enum Inst {
         src: Reg,
         at: FrameRef,
     },
+    /// Memory from the stack: `size` bytes (rounded up to 8; the register
+    /// is written), above the outgoing arguments, its address in `dst`
+    /// aligned to `align` (8 at least). The frame is addressed from fp,
+    /// the outgoing arguments from sp.
+    StackAlloc {
+        size: Reg,
+        align: u32,
+        dst: Reg,
+    },
+    /// `dst = sp`.
+    ReadSp {
+        dst: Reg,
+    },
+    /// `sp = src`.
+    WriteSp {
+        src: Reg,
+    },
     /// `movw` + `movt`: the address of a symbol.
     LeaSym {
         dst: Reg,
@@ -515,6 +532,12 @@ impl MachInst for Inst {
             Inst::LoadImm { dst, .. } | Inst::LeaFrame { dst, .. } | Inst::LeaSym { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } => f(src, Use),
+            Inst::StackAlloc { size, dst, .. } => {
+                f(size, UseDef);
+                f(dst, Def)
+            }
+            Inst::ReadSp { dst } => f(dst, Def),
+            Inst::WriteSp { src } => f(src, Use),
             Inst::Load { dst, base, .. } => {
                 f(base, Use);
                 f(dst, Def)
@@ -577,6 +600,11 @@ pub struct Frame {
     pub saved: Vec<u8>,
     /// The bytes from the frame pointer down to the stack pointer.
     pub size: u32,
+    /// The function moves sp ([`Inst::StackAlloc`]): its outgoing
+    /// arguments are found from sp, the memory it takes above them, at
+    /// `outgoing` bytes, a multiple of 8.
+    pub dynamic: bool,
+    pub outgoing: u32,
 }
 
 impl Frame {
@@ -857,7 +885,11 @@ impl Asm {
     /// stack pointer, which stays where the prologue put it.
     fn far_frame(&mut self, frame: &Frame, w: Width, off: i32, access: impl FnOnce(&mut Asm, i32)) {
         let far = !frame_fits(w, off);
-        if far {
+        if far && frame.dynamic {
+            // sp moves: the frame address from fp, which moves by `delta`.
+            let delta = off - off % 1024;
+            self.rule(Cfi::DefCfa(FP, (8 - delta) as u32));
+        } else if far {
             self.rule(Cfi::DefCfa(SP, frame.size + 8));
         }
         access(self, off);
@@ -919,9 +951,42 @@ impl Asm {
             Inst::LoadFrame { w, dst, at } => {
                 self.far_frame(frame, *w, frame.offset(*at), |a, off| a.load_frame(*w, r(dst), off))
             }
+            Inst::StoreFrame { w, src, at: FrameRef::OutArg(b) } if frame.dynamic => {
+                // From sp, which moves: through a scratch register the
+                // value is not in when the offset is too far.
+                let (src, off) = (r(src), *b as i32);
+                let (base, off) = if frame_fits(*w, off) {
+                    (SP, off)
+                } else {
+                    let tmp = if src == IP { LR } else { IP };
+                    self.add_imm(tmp, SP, off as i64);
+                    (tmp, 0)
+                };
+                match w {
+                    Width::W => self.mem(MemOp::Word, false, src, base, off),
+                    Width::S => self.vmem(false, false, src, base, off),
+                    Width::D => self.vmem(true, false, src, base, off),
+                }
+            }
             Inst::StoreFrame { w, src, at } => {
                 self.far_frame(frame, *w, frame.offset(*at), |a, off| a.store_frame(*w, r(src), off))
             }
+            Inst::StackAlloc { size, align, dst } => {
+                // sp stays a multiple of 8.
+                let (n, d) = (r(size), r(dst));
+                let extra = align.saturating_sub(8);
+                self.add_imm(n, n, 7 + extra as i64);
+                self.dp(AluOp::Bic, false, n, n, Op2::Imm(7));
+                self.dp(AluOp::Sub, false, SP, SP, Op2::Reg(Reg::phys(n)));
+                self.add_imm(d, SP, frame.outgoing as i64);
+                if *align > 8 {
+                    self.add_imm(d, d, *align as i64 - 1);
+                    self.li(n, *align - 1);
+                    self.dp(AluOp::Bic, false, d, d, Op2::Reg(Reg::phys(n)));
+                }
+            }
+            Inst::ReadSp { dst } => self.mov(r(dst), SP),
+            Inst::WriteSp { src } => self.mov(SP, r(src)),
             Inst::LeaSym { dst, sym } => {
                 let at = self.code.len() as u32;
                 for (i, kind) in [RelocKind::ArmMovwAbs, RelocKind::ArmMovtAbs].into_iter().enumerate() {
@@ -1082,7 +1147,14 @@ mod tests {
 
     fn one(inst: Inst) -> Vec<u32> {
         let mut asm = Asm::new(1);
-        let frame = Frame { slot_offsets: vec![-16, -5000], spill_base: -16, saved: vec![], size: 5016 };
+        let frame = Frame {
+            slot_offsets: vec![-16, -5000],
+            spill_base: -16,
+            saved: vec![],
+            size: 5016,
+            dynamic: false,
+            outgoing: 0,
+        };
         asm.emit(&inst, &frame, None);
         words(&asm.code)
     }

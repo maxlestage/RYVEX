@@ -88,12 +88,12 @@ impl RegInfo for Regs {
 /// Compiles one function on its own: its calls read the results they name,
 /// taken to be all those of the callee.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &Signatures::new(), 0)?.0)
+    Ok(compile(f, &Signatures::new(), 0, &|_| false)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
 pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &signatures(module), 0)?.0)
+    Ok(compile(f, &signatures(module), 0, &|_| false)?.0)
 }
 
 fn signatures(module: &Module) -> Signatures<'_> {
@@ -106,21 +106,35 @@ fn signatures(module: &Module) -> Signatures<'_> {
 /// For tests of the long form on functions of an ordinary size.
 #[doc(hidden)]
 pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    Ok(compile(f, &Signatures::new(), first_form)?.0)
+    Ok(compile(f, &Signatures::new(), first_form, &|_| false)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
 /// the rules of its prologue and of its epilogues ([`Asm::prologue`]), its
 /// calls and its landing blocks.
-fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(CompiledFunction, Unwind)> {
+///
+/// The address of a symbol for which `got` is true is read from the global
+/// offset table (position-independent code, see [`ryvex_codegen::pic`]).
+fn compile(
+    f: &Function,
+    signatures: &Signatures,
+    first_form: u8,
+    got: &dyn Fn(&str) -> bool,
+) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for s390x", f.name)));
     }
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "s390x")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
     if let Some(why) = lowered.refused {
         return Err(Error(format!("s390x: @{}: {why}", f.name)));
+    }
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaSym { dst, sym } = inst
+            && got(sym)
+        {
+            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+        }
     }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame (see [`Frame`]). From the frame pointer, down: the float
@@ -132,19 +146,46 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(Com
     let above = 8 * (saved_floats.len() as u32 + alloc.spill_slots);
     // From the stack pointer, up: the area of the callees, the arguments
     // on the stack, the slots.
-    let mut off = SAVE_AREA as u32 + lowered.outgoing;
+    let mut off = SAVE_AREA as u64 + lowered.outgoing as u64;
     let mut slot_offsets = vec![];
+    let mut rounded = vec![];
     let mut realign = false;
-    for &(size, align) in &lowered.slots {
-        let align = slot_align(align);
-        realign |= align > 8;
-        off = off.next_multiple_of(align);
-        slot_offsets.push(off as i32);
-        off += size;
+    let dynamic = f.uses_dynamic_stack();
+    if dynamic {
+        // Below the spills, from the frame pointer, which is a multiple of 8.
+        let mut below = above as u64;
+        for &(size, align) in &lowered.slots {
+            let round = slot_align(align) > 8;
+            below = (below + size as u64 + if round { 8 } else { 0 }).next_multiple_of(8);
+            slot_offsets.push(-(below.min(i32::MAX as u64) as i32));
+            rounded.push(round);
+        }
+        off += below;
+    } else {
+        for &(size, align) in &lowered.slots {
+            let align = slot_align(align) as u64;
+            realign |= align > 8;
+            off = off.next_multiple_of(align);
+            slot_offsets.push(off.min(i32::MAX as u64) as i32);
+            rounded.push(false);
+            off += size as u64;
+        }
+        off = off.next_multiple_of(8) + above as u64;
     }
-    let size = i32::try_from(off.next_multiple_of(8) as u64 + above as u64)
+    let size = i32::try_from(off.next_multiple_of(8))
         .map_err(|_| Error(format!("s390x: @{}: a frame of more than 2 GiB", f.name)))?;
-    let frame = Frame { slot_offsets, spill_base, saved_floats, first_saved, size: size as u32, realign };
+    let outgoing = lowered.outgoing;
+    let frame = Frame {
+        slot_offsets,
+        rounded,
+        dynamic,
+        outgoing,
+        spill_base,
+        saved_floats,
+        first_saved,
+        size: size as u32,
+        realign,
+    };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -181,7 +222,7 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(Com
                     }
                 });
                 // The slots of the IR, at their place above the stack pointer.
-                map.slots(lowered.slot_values.iter().map(|&(k, v)| {
+                map.slots(lowered.slot_values.iter().filter(|&&(k, _)| !frame.rounded[k as usize]).map(|&(k, v)| {
                     let (base, off) = frame.place(FrameRef::Slot(k));
                     (v, Loc::Mem(base as u16, off))
                 }));
@@ -212,13 +253,19 @@ impl Backend for S390x {
 
     /// The object has, after the data of the module, the unwinding tables
     /// of its functions (see [`ryvex_codegen::unwind`]).
+    ///
+    /// Position-independent code ([`ryvex_codegen::pic`]) reads the address
+    /// of each symbol that another module may define from the global offset
+    /// table, by an `lgrl` (`R_390_GOTENT`). Calls are `brasl`
+    /// (`R_390_PLT32DBL`) in every model.
     fn compile(&self, module: &Module) -> Result<Object> {
         let signatures = signatures(module);
+        let got = ryvex_codegen::pic::through_got_of(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "s390x-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0)))
+            .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -246,8 +293,17 @@ pub fn start(main_returns: bool) -> CompiledFunction {
     CompiledFunction { name: "_start".into(), linkage: Linkage::Export, code: asm.code, relocs: asm.relocs, align: 8 }
 }
 
-const NO_FRAME: Frame =
-    Frame { slot_offsets: vec![], spill_base: 0, saved_floats: vec![], first_saved: FP, size: 0, realign: false };
+const NO_FRAME: Frame = Frame {
+    slot_offsets: vec![],
+    rounded: vec![],
+    dynamic: false,
+    outgoing: 0,
+    spill_base: 0,
+    saved_floats: vec![],
+    first_saved: FP,
+    size: 0,
+    realign: false,
+};
 
 /// Compiles a module that defines `main` into a static Linux executable.
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
@@ -296,7 +352,7 @@ b4:
     fn calls_and_landing_blocks() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile(&f, &Signatures::new(), 0).unwrap();
+        let (compiled, u) = compile(&f, &Signatures::new(), 0, &|_| false).unwrap();
         let code = &compiled.code;
         // stmg %rN, %r15, 8N(%r15)
         assert_eq!((code[0], code[5], code[1] & 15), (0xeb, 0x24, 15));

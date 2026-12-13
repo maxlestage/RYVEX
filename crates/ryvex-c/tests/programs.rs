@@ -108,11 +108,6 @@ struct Program {
     reference: &'static str,
 }
 
-/// The programs that take memory from the stack when they run (arrays of
-/// variable length, `alloca`), which the backends of x86-64, AArch64 and
-/// RISC-V 64 compile and the others refuse.
-const DYNAMIC_STACK: &[&str] = &["vla", "llvm-vla"];
-
 /// The programs that compute with `__int128`, which the targets of 32 bits
 /// do not have: refused there (see `int128_is_refused_on_32_bit_targets`).
 const WIDE_ONLY: &[&str] = &["int128_arith", "llvm-int128"];
@@ -369,9 +364,6 @@ fn check_cross(p: &Program, arch: Arch, dir: &TempDir) -> Result<String, String>
         Arch::Sparc64 => ("sparc64-linux-gnu", "qemu-sparc64"),
         _ => ("riscv64-linux-gnu", "qemu-riscv64"),
     };
-    if !matches!(arch, Arch::Aarch64 | Arch::Riscv64) && DYNAMIC_STACK.contains(&p.name.as_str()) {
-        return Ok(" skipped (memory of the stack taken when the program runs)".into());
-    }
     let have_qemu = works(qemu, &["--version"]);
     let cross_cc = format!("{triple}-gcc");
     let have_cc = works(&cross_cc, &["--version"]);
@@ -570,9 +562,6 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
     let name = t.arch.name();
     if WIDE_ONLY.contains(&p.name.as_str()) {
         return Ok(" skipped (no __int128 on a target of 32 bits)".into());
-    }
-    if DYNAMIC_STACK.contains(&p.name.as_str()) {
-        return Ok(" skipped (memory of the stack taken when the program runs)".into());
     }
     let with_libc = p.reference == "clang";
     let runs =

@@ -62,7 +62,7 @@ fn r(n: u8) -> Reg {
 /// A frame with slots of 12, 2000, 7 and 0 bytes, the last two far from
 /// the frame pointer.
 fn frame() -> Frame {
-    Frame { slot_offsets: vec![-32, -2032, -7000, -7008], spill_base: -8, size: 7200 }
+    Frame { slot_offsets: vec![-32, -2032, -7000, -7008], spill_base: -8, size: 7200, callees: 176 }
 }
 
 /// The code of instructions that follow the block 0, with every jump

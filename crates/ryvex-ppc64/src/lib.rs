@@ -12,12 +12,19 @@
 //! [`Ppc64Elfv1`] writes objects of the older convention, that of glibc on
 //! big-endian PowerPC64, for the linker of the system ([`inst::Abi`]).
 //!
-//! The code does not use a TOC: the address of a symbol is computed from
+//! The code does not rely on a TOC: the address of a symbol is computed from
 //! the address of the instruction that asks for it, so that a function has
 //! one entry point and nothing to expect in `r2` or `r12`. It leaves `r2` as
 //! it found it, as the convention asks of such functions, and its calls say
 //! so to the linker (`R_PPC64_REL24_NOTOC`), which gives a callee that wants
-//! a TOC pointer what it needs to compute its own.
+//! a TOC pointer what it needs to compute its own. Position-independent
+//! code ([`ryvex_codegen::pic`]) reads the address of a symbol that another
+//! module may define from the global offset table: the TOC pointer of the
+//! module computed from the address of the instruction (`.TOC.`, in
+//! `R_PPC64_REL16_HA` and `R_PPC64_REL16_LO`) into `r2`, which the function
+//! then saves and gives back, then the entry, relative to it
+//! (`R_PPC64_GOT16_HA`, `R_PPC64_GOT16_LO_DS`): six instructions, for a GOT
+//! of up to 2 GiB. Nothing is expected in `r2` at the entry.
 
 pub mod helpers;
 pub mod inst;
@@ -117,7 +124,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
 /// [`compile_function`], for the target of the byte order given.
 pub fn compile_function_in(order: ByteOrder, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &Signatures::new(), 0, order, Abi::Elfv2)?.0)
+    Ok(compile(f, &Signatures::new(), 0, order, Abi::Elfv2, &|_| false)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
@@ -127,7 +134,7 @@ pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunc
 
 /// [`compile_function_of`], for the target of the byte order given.
 pub fn compile_function_of_in(order: ByteOrder, module: &Module, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &signatures(module), 0, order, Abi::Elfv2)?.0)
+    Ok(compile(f, &signatures(module), 0, order, Abi::Elfv2, &|_| false)?.0)
 }
 
 fn signatures(module: &Module) -> Signatures<'_> {
@@ -147,19 +154,23 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// [`compile_function_with_jumps`], for the target of the byte order given.
 #[doc(hidden)]
 pub fn compile_function_with_jumps_in(order: ByteOrder, f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    Ok(compile(f, &Signatures::new(), first_form, order, Abi::Elfv2)?.0)
+    Ok(compile(f, &Signatures::new(), first_form, order, Abi::Elfv2, &|_| false)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
 /// the rules that find the frame of its caller at each instruction of the
 /// prologue and of the epilogues ([`Asm::prologue`]), its calls and its
 /// landing blocks.
+///
+/// The address of a symbol for which `got` is true is read from the global
+/// offset table (position-independent code, see [`ryvex_codegen::pic`]).
 fn compile(
     f: &Function,
     signatures: &Signatures,
     first_form: u8,
     order: ByteOrder,
     abi: Abi,
+    got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
@@ -167,10 +178,17 @@ fn compile(
             f.name
         )));
     }
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "PowerPC64")?;
     ryvex_codegen::results::refuse(f, "PowerPC64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaSym { dst, sym } = inst
+            && got(sym)
+        {
+            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+        }
+    }
+    let reads_got = lowered.code.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(i, Inst::LoadGot { .. }));
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The registers the code names, read or written: among those to give
     // back, the two for values in memory are only read after a reload.
@@ -183,6 +201,13 @@ fn compile(
     // the calls above the header.
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| named & (1 << r) != 0).collect();
     let mut off = -8 - 8 * saved.len() as i32;
+    // A function that moves its stack pointer keeps r2 below the saved
+    // registers: memory of the stack covers the header of its first frame.
+    let dynamic = f.uses_dynamic_stack();
+    let toc_slot = dynamic.then(|| {
+        off -= 8;
+        off
+    });
     let mut slot_offsets = vec![];
     for &(size, align) in &lowered.slots {
         off -= size as i32;
@@ -192,8 +217,18 @@ fn compile(
     off &= !7;
     let spill_base = off;
     off -= 8 * alloc.spill_slots as i32;
-    let size = ((-off) as u32 + abi.header() + lowered.outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size, calls: lowered.outgoing != 0, abi };
+    let outgoing = if dynamic { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
+    let size = ((-off) as u32 + abi.header() + outgoing).next_multiple_of(16);
+    let frame = Frame {
+        slot_offsets,
+        spill_base,
+        saved,
+        size,
+        calls: lowered.outgoing != 0 || reads_got,
+        abi,
+        toc_slot,
+        outgoing,
+    };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -275,11 +310,12 @@ fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
         (Arch::Ppc64, Abi::Elfv2) => "ppc64-linux",
         _ => "ppc64le-linux",
     };
+    let got = ryvex_codegen::pic::through_got_of(module);
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
     let (mut functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
-        .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, arch.byte_order(), abi)))
+        .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, arch.byte_order(), abi, &got)))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .unzip();
@@ -439,7 +475,7 @@ b4:
         {
             let f = ryvex_ir::parse::function(GUARDED).unwrap();
             ryvex_ir::verify::function(&f).unwrap();
-            let (compiled, u) = compile(&f, &Signatures::new(), 0, order, abi).unwrap();
+            let (compiled, u) = compile(&f, &Signatures::new(), 0, order, abi, &|_| false).unwrap();
             let word = |at: u32| order.read(&compiled.code[at as usize..at as usize + 4]) as u32;
             let prologue = [(8, Cfi::SavedAbove(LR, 16)), (12, Cfi::Saved(FP, 8)), (16, Cfi::DefCfaRegister(FP))];
             assert_eq!(u.cfi[..3], prologue);

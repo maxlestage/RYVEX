@@ -90,7 +90,7 @@ impl RegInfo for Regs {
 
 /// Compiles one function.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    Ok(compile_function_unwind(f)?.0)
+    Ok(compile_function_unwind(f, &|_| false)?.0)
 }
 
 /// As [`compile_function`]; also gives what the unwinder needs to know of
@@ -102,7 +102,10 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// instruction, then s0 until the epilogue: the body may move sp as it
 /// likes. ra and s0 are saved at CFA - 8 and CFA - 16, the other registers
 /// below, from the instruction after the one that writes each.
-fn compile_function_unwind(f: &Function) -> Result<(CompiledFunction, Unwind)> {
+///
+/// The address of a symbol for which `got` is true is read from the global
+/// offset table (position-independent code, see [`ryvex_codegen::pic`]).
+fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for RISC-V",
@@ -112,6 +115,13 @@ fn compile_function_unwind(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     ryvex_codegen::results::refuse(f, "RISC-V 64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
+    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaSym { dst, sym } = inst
+            && got(sym)
+        {
+            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+        }
+    }
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, below s0 (the stack pointer at the entry): ra, the caller's
     // s0, saved registers, slots, spills; the outgoing arguments at the bottom.
@@ -211,12 +221,18 @@ impl Backend for Rv64 {
 
     /// The object has, after the data of the module, the unwinding tables
     /// of its functions (see [`ryvex_codegen::unwind`]).
+    ///
+    /// Position-independent code ([`ryvex_codegen::pic`]) reads the address
+    /// of each symbol that another module may define from the global offset
+    /// table: an `auipc` to its entry (`R_RISCV_GOT_HI20`) and an `ld`.
+    /// Calls are `R_RISCV_CALL_PLT` in every model.
     fn compile(&self, module: &Module) -> Result<Object> {
+        let got = ryvex_codegen::pic::through_got_of(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "riscv64-linux");
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile_function_unwind(f)))
+            .map(|f| reuse.unwinding(f, || compile_function_unwind(f, &got)))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -303,7 +319,7 @@ b4:
     fn the_rules_follow_the_code() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile_function_unwind(&f).unwrap();
+        let (compiled, u) = compile_function_unwind(&f, &|_| false).unwrap();
         let word = |at: u32| u32::from_le_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
         // addi sp, sp, -16; sd ra, 8(sp); sd s0, 0(sp); addi s0, sp, 16.
         assert_eq!([word(0), word(4), word(8), word(12)], [0xff01_0113, 0x0011_3423, 0x0081_3023, 0x0101_0413]);

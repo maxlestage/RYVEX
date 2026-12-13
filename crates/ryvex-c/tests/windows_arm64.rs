@@ -28,7 +28,7 @@ use std::process::Command;
 const LEVELS: [Level; 2] = [Level::O0, Level::O2];
 
 /// The programs of `tests/c` that are not compiled for Windows.
-const NOT_FOR_WINDOWS: [&str; 5] = ["externs.c", "gnu_attributes.c", "readonly.c", "volatile.c", "vla.c"];
+const NOT_FOR_WINDOWS: [&str; 6] = ["alloca.c", "externs.c", "gnu_attributes.c", "readonly.c", "volatile.c", "vla.c"];
 
 struct TempDir(PathBuf);
 

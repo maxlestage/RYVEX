@@ -87,8 +87,11 @@ use ryvex_ir::{Function, Linkage, Module};
 pub struct I686;
 
 /// What the allocator may use: values that live across calls go to ebx and
-/// ebp; esi and edi, xmm6 and xmm7 are kept for values in memory.
-struct Regs;
+/// ebp; esi and edi, xmm6 and xmm7 are kept for values in memory. A
+/// function that moves esp keeps ebp as its frame pointer.
+struct Regs {
+    frame_pointer: bool,
+}
 
 const INT_REGS: [u8; 5] = [EAX, ECX, EDX, EBX, EBP];
 const FLOAT_REGS: [u8; 6] = [XMM0, XMM0 + 1, XMM0 + 2, XMM0 + 3, XMM0 + 4, XMM0 + 5];
@@ -98,6 +101,7 @@ impl RegInfo for Regs {
 
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
+            Class::Int if self.frame_pointer => &INT_REGS[..4],
             Class::Int => &INT_REGS,
             Class::Float => &FLOAT_REGS,
         }
@@ -135,12 +139,13 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
     }
-    ryvex_codegen::prepare::refuse_dynamic_stack(f, "i686")?;
     ryvex_codegen::results::refuse(f, "i686", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
-    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    let dynamic = f.uses_dynamic_stack();
+    let alloc = regalloc::allocate(&Regs { frame_pointer: dynamic }, &mut lowered.code);
+    let saved: Vec<u8> =
+        CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0 || (dynamic && r == EBP)).collect();
     // From esp up: outgoing arguments, the temporary area, slots, spills.
     let tmp = lowered.outgoing.next_multiple_of(16);
     let mut off = tmp + 16;
@@ -156,7 +161,7 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     // registers are above the frame.
     let above = 4 + 4 * saved.len() as u32;
     let size = (off + above).next_multiple_of(16) - above;
-    let frame = Frame { slot_offsets, tmp, spill_base, size, saved };
+    let frame = Frame { slot_offsets, tmp, spill_base, size, saved, dynamic };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     asm.prologue(&frame);
@@ -175,10 +180,11 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     // an `i64` in two of them.
     map.value_pairs(&lowered.values, &lowered.high, &alloc, |_, at| match at {
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
-        regalloc::Location::Slot(k) => Some(Loc::Mem(ESP as u16, frame.offset(FrameRef::Spill(k)))),
+        regalloc::Location::Slot(k) => Some(Loc::Mem(asm.base as u16, frame.offset(FrameRef::Spill(k)))),
     });
-    // The slots of the IR, at their place above esp.
-    map.slots(lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(ESP as u16, frame.offset(FrameRef::Slot(k))))));
+    // The slots of the IR, at their place above esp (or ebp).
+    let base = asm.base as u16;
+    map.slots(lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(base, frame.offset(FrameRef::Slot(k))))));
     map.frame(Arch::I686, &asm.cfi);
     map.report(&f.name, asm.code.len());
     let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };

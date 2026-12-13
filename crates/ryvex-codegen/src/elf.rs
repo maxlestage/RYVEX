@@ -416,12 +416,18 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv64, RelocKind::RvCall) => 19,
         (Arch::Riscv64, RelocKind::RvPcrelHi20) => 23,
         (Arch::Riscv64, RelocKind::RvPcrelLo12I) => 24,
+        // R_RISCV_GOT_HI20: an address read from the GOT (see `crate::pic`).
+        (Arch::Riscv64, RelocKind::RvGotHi20) => 20,
         (Arch::Loongarch64, RelocKind::Abs64) => 2,
         (Arch::Loongarch64, RelocKind::Abs32) => 1,
         // R_LARCH_32_PCREL, in data.
         (Arch::Loongarch64, RelocKind::PcRel32) => 99,
         (Arch::Loongarch64, RelocKind::LaB26) => 66,
         (Arch::Loongarch64, RelocKind::LaPcalaHi20) => 71,
+        // R_LARCH_GOT_PC_HI20 and R_LARCH_GOT_PC_LO12: an address read from
+        // the GOT (see `crate::pic`).
+        (Arch::Loongarch64, RelocKind::LaGotHi20) => 75,
+        (Arch::Loongarch64, RelocKind::LaGotLo12) => 76,
         (Arch::Loongarch64, RelocKind::LaPcalaLo12) => 72,
         (Arch::Ppc64le | Arch::Ppc64, RelocKind::Abs64) => 38,
         (Arch::Ppc64le | Arch::Ppc64, RelocKind::Abs32) => 1,
@@ -431,6 +437,10 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcRel24) => 116,
         (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcRel16Ha) => 252,
         (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcRel16Lo) => 250,
+        // R_PPC64_GOT16_HA, R_PPC64_GOT16_LO_DS: an address read from the
+        // GOT (see `crate::pic`).
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcGot16Ha) => 17,
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::PpcGot16LoDs) => 59,
         // R_RISCV_TPREL_HI20, R_RISCV_TPREL_LO12_I.
         (Arch::Riscv64, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv64, RelocKind::RvTprelLo12I) => 30,
@@ -456,6 +466,8 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::S390x, RelocKind::PcRel32) => 5,
         (Arch::S390x, RelocKind::S390Pc32Dbl) => 19,
         (Arch::S390x, RelocKind::S390Plt32Dbl) => 20,
+        // R_390_GOTENT: an address read from the GOT (see `crate::pic`).
+        (Arch::S390x, RelocKind::S390GotEnt) => 26,
         // R_SPARC_64, R_SPARC_DISP32, R_SPARC_WDISP30, R_SPARC_H44,
         // R_SPARC_M44, R_SPARC_L44.
         (Arch::Sparc64, RelocKind::Abs64) => 32,
@@ -819,6 +831,9 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             // names them, and the address they are relative to moves with it.
             let low_half = arch == Arch::Ppc64 && matches!(r.kind, RelocKind::PpcRel16Ha | RelocKind::PpcRel16Lo);
             let (at, addend) = if low_half { (at + 2, r.addend + 2) } else { (at, r.addend) };
+            // Those of an entry of the GOT, from the TOC pointer.
+            let got = arch == Arch::Ppc64 && matches!(r.kind, RelocKind::PpcGot16Ha | RelocKind::PpcGot16LoDs);
+            let at = if got { at + 2 } else { at };
             // The same two bytes for an offset from the thread pointer,
             // which does not depend on where they are.
             let tprel = arch == Arch::Ppc64 && matches!(r.kind, RelocKind::PpcTprel16Ha | RelocKind::PpcTprel16Lo);
@@ -1010,6 +1025,15 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         // macOS builds one for RYVEX.
         RelocKind::GotPcRel32 | RelocKind::A64GotPage21 | RelocKind::A64GotLo12 => {
             return Err(Error(format!("relocation {kind:?} is only written to Mach-O objects")));
+        }
+        // Those of position-independent code, for a system linker.
+        RelocKind::RvGotHi20
+        | RelocKind::LaGotHi20
+        | RelocKind::LaGotLo12
+        | RelocKind::S390GotEnt
+        | RelocKind::PpcGot16Ha
+        | RelocKind::PpcGot16LoDs => {
+            return Err(Error(format!("relocation {kind:?} is only written to objects for a system linker")));
         }
         // Thread-local variables need the thread pointer a C library sets
         // up: the linker here builds no block for them.

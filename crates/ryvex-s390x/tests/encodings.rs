@@ -59,6 +59,9 @@ fn r(n: u8) -> Reg {
 fn frame() -> Frame {
     Frame {
         slot_offsets: vec![176, 192],
+        rounded: vec![false, false],
+        dynamic: false,
+        outgoing: 0,
         spill_base: -8,
         saved_floats: vec![F8],
         first_saved: R6,

@@ -623,7 +623,22 @@ impl Lower<'_> {
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             I::LandingPad { .. } | I::TypeId(_) | I::SwiftCall(..) => unreachable!("refused before lowering"),
-            I::Alloca(..) | I::StackSave | I::StackRestore(_) => unreachable!("refused before lowering"),
+            // The low half of the size, copied: the instruction rounds it
+            // in place.
+            I::Alloca(size, align) => {
+                let (s, tmp) = (self.reg(size), self.itmp());
+                self.e(Inst::Mov { dst: tmp, src: s });
+                let d = self.reg(v);
+                self.e(Inst::StackAlloc { size: tmp, align, dst: d })
+            }
+            I::StackSave => {
+                let d = self.reg(v);
+                self.e(Inst::ReadSp { dst: d })
+            }
+            I::StackRestore(level) => {
+                let r = self.reg(level);
+                self.e(Inst::WriteSp { src: r })
+            }
             I::Iconst(x) => {
                 let t = t.expect("typed");
                 let x = x & Lower::mask(t);

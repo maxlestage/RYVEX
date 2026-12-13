@@ -379,7 +379,7 @@ fn unit_files(pre: &ryvex_c::Preprocessed) -> Vec<(String, PathBuf)> {
 /// The model of the code of the C files of a command: that of `-fPIC` or
 /// `-fPIE`, or the one a link asks (`-shared`: a shared library, `-pie`: an
 /// executable of position) when it asks more. RYVEX makes
-/// position-independent code for x86-64 and AArch64 Linux; elsewhere
+/// position-independent code for the Linux of [`PIC_TARGETS`]; elsewhere
 /// `-fPIC` and `-fPIE` stay without effect (the objects are for
 /// executables of fixed address), and a link that needs them is refused.
 fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Model, String> {
@@ -394,19 +394,25 @@ fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Mod
         (Model::Pie, _) | (_, Model::Pie) => Model::Pie,
         _ => Model::Static,
     };
-    let supported = target.os == Os::Linux && matches!(target.arch, Arch::X86_64 | Arch::Aarch64);
+    let supported = target.os == Os::Linux && PIC_TARGETS.contains(&target.arch);
     if supported {
         return Ok(model);
     }
     if needed != Model::Static {
         return Err(format!(
-            "{}: RYVEX makes position-independent code for x86-64 and AArch64 Linux, not for {}",
+            "{}: RYVEX makes position-independent code for the Linux of x86-64, AArch64, RISC-V 64, \
+             LoongArch64, PowerPC64 LE and s390x, not for {}",
             line.output.flag(),
             target.name()
         ));
     }
     Ok(Model::Static)
 }
+
+/// The architectures whose Linux code RYVEX makes position-independent
+/// ([`ryvex_codegen::pic`]).
+const PIC_TARGETS: [Arch; 6] =
+    [Arch::X86_64, Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le, Arch::S390x];
 
 /// [`ryvex_codegen::pic::with`] for the rest of a scope: the position of
 /// the code compiled on this thread until it is dropped.

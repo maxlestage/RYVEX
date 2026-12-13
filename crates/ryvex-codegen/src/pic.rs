@@ -25,7 +25,15 @@
 //! the GOT is a `mov reg, [rip + sym@GOTPCREL]` (`R_X86_64_REX_GOTPCRELX`,
 //! which the linker turns into a `lea` when the symbol is in the same
 //! module); on AArch64 an `adrp` to the page of the entry and an `ldr` of it
-//! (`R_AARCH64_ADR_GOT_PAGE`, `R_AARCH64_LD64_GOT_LO12_NC`).
+//! (`R_AARCH64_ADR_GOT_PAGE`, `R_AARCH64_LD64_GOT_LO12_NC`); on RISC-V 64 an
+//! `auipc` to the entry and an `ld` (`R_RISCV_GOT_HI20`,
+//! `R_RISCV_PCREL_LO12_I`); on LoongArch64 a `pcalau12i` and an `ld.d`
+//! (`R_LARCH_GOT_PC_HI20`, `R_LARCH_GOT_PC_LO12`); on s390x an `lgrl`
+//! (`R_390_GOTENT`); on PowerPC64 LE, whose code keeps no TOC pointer, the
+//! TOC pointer of the module computed into `r2` from the address of the
+//! instruction, then an `addis` and an `ld` (`R_PPC64_GOT16_HA`,
+//! `R_PPC64_GOT16_LO_DS`). The backends of the other targets have no such
+//! code: [`Model::Static`] only.
 //!
 //! The data of the module that holds addresses goes, in those models, from
 //! `.rodata` to `.data.rel.ro`: the dynamic linker writes the addresses
@@ -115,6 +123,21 @@ impl Position {
         }
         out
     }
+}
+
+/// For the functions of a module: whether the code reads the address of a
+/// symbol from the GOT, in the model of the code compiled on this thread
+/// ([`Position::through_got`], the module telling what it defines and what
+/// is local to it).
+pub fn through_got_of(module: &ryvex_ir::Module) -> impl Fn(&str) -> bool + '_ {
+    use ryvex_ir::Linkage;
+    let position = current();
+    let functions = module.functions.iter().map(|f| (f.name.as_str(), f.linkage));
+    let all: Vec<(&str, Linkage)> = functions.chain(module.data.iter().map(|d| (d.name.as_str(), d.linkage))).collect();
+    let defined: std::collections::HashSet<&str> = all.iter().map(|&(name, _)| name).collect();
+    let local: std::collections::HashSet<&str> =
+        all.iter().filter(|&&(_, linkage)| linkage == Linkage::Local).map(|&(name, _)| name).collect();
+    move |symbol: &str| position.through_got(symbol, defined.contains(symbol), local.contains(symbol))
 }
 
 thread_local! {
