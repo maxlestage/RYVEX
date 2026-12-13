@@ -2672,9 +2672,9 @@ impl<'a> FnGen<'a> {
             };
         }
         let types: Vec<Type> = vals.iter().map(|v| v.1.clone()).collect();
-        // ELFv2 passes the arguments of a function declared without its
+        // PowerPC64 passes the arguments of a function declared without its
         // parameters as it passes variable ones.
-        let unknown = self.conv == Conv::Elfv2 && !fty.prototyped;
+        let unknown = matches!(self.conv, Conv::Elfv2 | Conv::Elfv1) && !fty.prototyped;
         let named = if unknown { Some(0) } else { fty.variadic.then_some(fty.params.len()) };
         let sig = abi::signature(&types, &fty.ret, self.conv, self.types, named, direct.is_none());
         let external = direct.as_ref().is_none_or(|s| !self.defined.contains(s));

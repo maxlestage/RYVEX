@@ -15,7 +15,7 @@ use super::explain::Signature;
 use super::{csrc, lowering};
 use ryvex_c::abi::Conv;
 use ryvex_c::types::Types;
-use ryvex_codegen::{Arch, Backend, Os, Target, elf};
+use ryvex_codegen::{Abi, Arch, Backend, Os, Target, elf};
 use ryvex_ir::Linkage;
 use ryvex_opt::Level;
 use std::path::PathBuf;
@@ -70,6 +70,8 @@ fn triple(target: Target) -> (&'static str, &'static [&'static str]) {
         (_, Arch::Riscv64) => ("riscv64-linux-gnu", &["-fno-pic", "-mno-relax"]),
         (_, Arch::Loongarch64) => ("loongarch64-linux-gnu", &["-fno-pic"]),
         (_, Arch::Ppc64le) => ("powerpc64le-linux-gnu", &["-fno-pic"]),
+        // ELFv1, that of glibc, and a 64-bit `long double`.
+        (_, Arch::Ppc64) if target.abi == Abi::Elfv1 => ("powerpc64-linux-gnu", &["-fno-pic", "-mlong-double-64"]),
         // ELFv2 and a 64-bit `long double`, as on musl.
         (_, Arch::Ppc64) => ("powerpc64-linux-gnu", &["-fno-pic", "-mabi=elfv2", "-mlong-double-64"]),
         (_, Arch::Mips64el) => ("mips64el-linux-gnuabi64", &["-mcpu=mips64r2"]),
@@ -141,7 +143,7 @@ fn ryvex(target: Target, name: &str, source: &str, level: Level) -> Result<Vec<u
     let compiled = ryvex_c::compile_str_unit(name, source, &options)
         .map_err(|d| d.to_string().lines().next().unwrap_or("").to_string())?;
     let object = if target.os == Os::Linux {
-        crate::targets::compile(&compiled.module, target.arch, true)
+        crate::targets::compile_for(&compiled.module, target, true)
     } else {
         crate::cc::compile_for(&compiled, target, true, &[])
     };
@@ -240,6 +242,9 @@ fn wine() -> Option<String> {
 }
 
 fn runner(target: Target) -> Result<Runner, String> {
+    if target.abi == Abi::Elfv1 {
+        return Err("the objects of ELFv1 are linked by GNU ld with the C library of the target, not here".into());
+    }
     match target.os {
         Os::Linux => {
             if !have("ld.lld") {

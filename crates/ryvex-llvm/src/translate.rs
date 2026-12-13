@@ -306,9 +306,11 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             format!("the module is for {t}: LLVM IR is imported for Linux, Windows and macOS, not for {system}"),
         ));
     }
+    // The triple does not tell ELFv1 from ELFv2 on big-endian PowerPC64,
+    // whose IR is imported alike (the data layout does: see the crate).
     if let Some(t) = &m.triple
         && let Some(theirs) = crate::triple_target(t)
-        && theirs != target
+        && (theirs.arch, theirs.os) != (target.arch, target.os)
     {
         let what = if theirs.arch != target.arch { target.arch.name().to_string() } else { target.name() };
         return Err(Error::new(0, format!("the module is for {t}: its calling conventions are not those of {what}")));

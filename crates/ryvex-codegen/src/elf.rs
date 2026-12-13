@@ -1101,7 +1101,11 @@ pub fn link_executable_with(
     let objs = &kept[..];
     let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
     if objs.iter().any(|o| elfv1(o.arch, &o.data)) {
-        return Err(Error("objects of PowerPC64 ELFv1 (function descriptors) are linked by the system linker".into()));
+        return Err(Error(
+            "objects of PowerPC64 ELFv1 (function descriptors) are not linked by RYVEX: link them with GNU ld \
+             (powerpc64-linux-gnu-ld, or the cc of a big-endian PowerPC64 glibc)"
+                .into(),
+        ));
     }
     if objs.iter().any(|o| o.arch != arch) {
         return Err(Error("objects of different architectures".into()));

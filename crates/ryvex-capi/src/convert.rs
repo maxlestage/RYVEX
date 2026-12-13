@@ -3,7 +3,7 @@
 //! hold a value it does not list.
 
 use crate::status::{Res, invalid};
-use ryvex_sdk::codegen::Arch;
+use ryvex_sdk::codegen::{Abi, Arch, Os, Target};
 use ryvex_sdk::ir::{BinOp, CastOp, FCond, ICond, Linkage, SysOp, Type, UnOp};
 use ryvex_sdk::opt::Level;
 
@@ -81,22 +81,24 @@ pub(crate) const SYSOPS: [SysOp; 6] =
 /// `ryvex_linkage_t`.
 pub(crate) const LINKAGES: [Linkage; 2] = [Linkage::Export, Linkage::Local];
 
-/// `ryvex_arch_t`.
-pub(crate) const ARCHS: [Arch; 14] = [
-    Arch::X86_64,
-    Arch::Aarch64,
-    Arch::Riscv64,
-    Arch::Wasm32,
-    Arch::Loongarch64,
-    Arch::Ppc64le,
-    Arch::Mips64el,
-    Arch::S390x,
-    Arch::Mips64,
-    Arch::Ppc64,
-    Arch::Sparc64,
-    Arch::I686,
-    Arch::Riscv32,
-    Arch::Armv7,
+/// `ryvex_arch_t`: the architectures in their Linux convention, then
+/// big-endian PowerPC64 in the ELFv1 of glibc.
+pub(crate) const ARCHS: [Target; 15] = [
+    Target::new(Arch::X86_64, Os::Linux),
+    Target::new(Arch::Aarch64, Os::Linux),
+    Target::new(Arch::Riscv64, Os::Linux),
+    Target::new(Arch::Wasm32, Os::Linux),
+    Target::new(Arch::Loongarch64, Os::Linux),
+    Target::new(Arch::Ppc64le, Os::Linux),
+    Target::new(Arch::Mips64el, Os::Linux),
+    Target::new(Arch::S390x, Os::Linux),
+    Target::new(Arch::Mips64, Os::Linux),
+    Target::new(Arch::Ppc64, Os::Linux),
+    Target::new(Arch::Sparc64, Os::Linux),
+    Target::new(Arch::I686, Os::Linux),
+    Target::new(Arch::Riscv32, Os::Linux),
+    Target::new(Arch::Armv7, Os::Linux),
+    Target::PPC64_ELFV1,
 ];
 
 /// `ryvex_opt_level_t`.
@@ -130,5 +132,5 @@ pub(crate) fn type_code(t: Option<Type>) -> u32 {
 
 /// The code of an architecture.
 pub(crate) fn arch_code(a: Arch) -> u32 {
-    ARCHS.iter().position(|&x| x == a).unwrap_or(0) as u32
+    ARCHS.iter().position(|x| x.arch == a && x.abi == Abi::Standard).unwrap_or(0) as u32
 }

@@ -11,7 +11,7 @@
 //! business of the system C compiler, which links (RYVEX writes alone the
 //! executables of a single C file that use nothing from the C library).
 
-use ryvex_codegen::{Arch, Os, Target};
+use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::path::{Path, PathBuf};
 
 /// Set in the environment of the system C compiler RYVEX links with: a
@@ -259,7 +259,10 @@ pub fn triple(target: Target) -> String {
                 Arch::Riscv64 => "riscv64-linux-gnu",
                 Arch::Loongarch64 => "loongarch64-linux-gnu",
                 Arch::Ppc64le => "powerpc64le-linux-gnu",
-                Arch::Ppc64 => "powerpc64-linux-gnu",
+                // The ELFv2 of big-endian PowerPC64 written so that it reads
+                // back as ELFv2: clang's powerpc64-linux-gnu is ELFv1.
+                Arch::Ppc64 if target.abi == Abi::Elfv1 => "powerpc64-linux-gnu",
+                Arch::Ppc64 => "powerpc64-linux-gnuabielfv2",
                 Arch::Mips64el => "mips64el-linux-gnuabi64",
                 Arch::Mips64 => "mips64-linux-gnuabi64",
                 Arch::S390x => "s390x-linux-gnu",
@@ -278,6 +281,9 @@ pub fn triple(target: Target) -> String {
 
 /// A target named as RYVEX names it (`x86_64`, `aarch64-macos`) or by a
 /// triple of GCC or clang (`x86_64-pc-linux-gnu`, `aarch64-apple-darwin`).
+/// Big-endian PowerPC64 with the GNU C library is ELFv1, as clang reads
+/// `powerpc64-linux-gnu`, unless the name says `elfv2`; without `gnu` it is
+/// the ELFv2 of RYVEX (`ppc64`), unless the name says `elfv1`.
 pub fn parse_target(name: &str) -> Result<Target, String> {
     let unknown = || format!("unknown target {name}");
     let mut parts = name.split('-');
@@ -290,7 +296,19 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
     Arch::from_name(arch_name).ok_or_else(unknown)?;
     let mut os = None;
     let mut gnu = false;
+    let mut abi = None;
     for part in parts {
+        match part {
+            "elfv1" | "gnuabielfv1" => {
+                abi = Some(Abi::Elfv1);
+                continue;
+            }
+            "elfv2" | "gnuabielfv2" => {
+                abi = Some(Abi::Standard);
+                continue;
+            }
+            _ => {}
+        }
         let word = part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         match word {
             "linux" => os = Some(Os::Linux),
@@ -316,7 +334,12 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
              with RYVEX's own headers"
         ));
     }
-    let target = Target::parse(&format!("{arch_name}-{}", os.unwrap_or_default().name())).ok_or_else(unknown)?;
+    let mut target = Target::parse(&format!("{arch_name}-{}", os.unwrap_or_default().name())).ok_or_else(unknown)?;
+    if target == Target::new(Arch::Ppc64, Os::Linux) {
+        target.abi = abi.unwrap_or(if gnu { Abi::Elfv1 } else { Abi::Standard });
+    } else if abi == Some(Abi::Elfv1) {
+        return Err(format!("{name}: ELFv1 is a convention of big-endian PowerPC64 Linux"));
+    }
     Ok(target)
 }
 
@@ -689,7 +712,7 @@ fn input(a: String, language: Option<&str>) -> Result<Input, String> {
 }
 
 fn set_target(o: &mut ryvex_c::Options, target: Target) -> Result<(), String> {
-    (o.arch, o.os) = (target.arch, target.os);
+    (o.arch, o.os, o.abi) = (target.arch, target.os, target.abi);
     if o.arch == Arch::Wasm32 {
         return Err("ryvex cc compiles for x86_64, aarch64, riscv64, loongarch64, ppc64le, ppc64, \
                     mips64el, mips64, s390x, sparc64, i686, riscv32 and armv7"
@@ -864,7 +887,24 @@ mod tests {
         assert!(parse_target("x86_64-w64-mingw32").unwrap_err().contains("MinGW"));
         assert!(parse_target("x86_64-linux-musl").unwrap_err().contains("GNU C library"));
         assert!(parse_target("vax-dec-vms").is_err());
-        for t in ["x86_64", "aarch64", "i686", "armv7", "mips64el", "aarch64-macos", "x86_64-windows"] {
+        assert_eq!(parse_target("powerpc64-linux-gnu").unwrap(), Target::PPC64_ELFV1);
+        assert_eq!(parse_target("powerpc64-unknown-linux-gnu").unwrap(), Target::PPC64_ELFV1);
+        assert_eq!(parse_target("ppc64-elfv1").unwrap(), Target::PPC64_ELFV1);
+        for t in ["ppc64", "powerpc64-linux", "powerpc64-linux-gnuabielfv2", "ppc64-elfv2"] {
+            assert_eq!(parse_target(t).unwrap(), Target::new(Arch::Ppc64, Os::Linux), "{t}");
+        }
+        assert!(parse_target("powerpc64le-linux-gnuabielfv1").is_err());
+        for t in [
+            "x86_64",
+            "aarch64",
+            "i686",
+            "armv7",
+            "mips64el",
+            "aarch64-macos",
+            "x86_64-windows",
+            "ppc64",
+            "ppc64-elfv1",
+        ] {
             let target = parse_target(t).unwrap();
             assert_eq!(parse_target(&triple(target)).unwrap(), target, "{t}");
         }

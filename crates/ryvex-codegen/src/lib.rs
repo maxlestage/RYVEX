@@ -214,25 +214,45 @@ impl Os {
     }
 }
 
-/// What code is generated for: an instruction set on an operating system.
+/// The calling conventions of a target, where its architecture on its
+/// system has more than one that RYVEX generates code for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Abi {
+    /// The one RYVEX follows for the architecture and the system: ELFv2 on
+    /// PowerPC64, the only one elsewhere.
+    #[default]
+    Standard,
+    /// ELFv1, that of glibc on big-endian PowerPC64 (clang's
+    /// `powerpc64-linux-gnu`): function descriptors in `.opd`, a `nop`
+    /// after each call (`ryvex_ppc64::Ppc64Elfv1`). Objects only, for GNU
+    /// ld: RYVEX does not link them itself.
+    Elfv1,
+}
+
+/// What code is generated for: an instruction set on an operating system,
+/// with its conventions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
     pub arch: Arch,
     pub os: Os,
+    pub abi: Abi,
 }
 
 impl Target {
     pub const fn new(arch: Arch, os: Os) -> Target {
-        Target { arch, os }
+        Target { arch, os, abi: Abi::Standard }
     }
 
-    /// `x86_64-linux`, `aarch64-macos`, `wasm32` (which has no operating
-    /// system)...
+    /// Big-endian PowerPC64 Linux with the ELFv1 conventions of glibc.
+    pub const PPC64_ELFV1: Target = Target { arch: Arch::Ppc64, os: Os::Linux, abi: Abi::Elfv1 };
+
+    /// `x86_64-linux`, `aarch64-macos`, `ppc64-elfv1-linux`, `wasm32`
+    /// (which has no operating system)...
     pub fn name(self) -> String {
-        if self.arch == Arch::Wasm32 {
-            self.arch.name().into()
-        } else {
-            format!("{}-{}", self.arch.name(), self.os.name())
+        match (self.arch, self.abi) {
+            (Arch::Wasm32, _) => self.arch.name().into(),
+            (_, Abi::Elfv1) => format!("{}-elfv1-{}", self.arch.name(), self.os.name()),
+            (_, Abi::Standard) => format!("{}-{}", self.arch.name(), self.os.name()),
         }
     }
 
@@ -240,23 +260,42 @@ impl Target {
     /// architecture and a system (`x86_64-windows`, `arm64-macos`), or a
     /// triple as compilers write them (`x86_64-pc-windows-msvc`,
     /// `arm64-apple-macosx14.0`, `riscv64gc-unknown-linux-gnu`).
+    ///
+    /// Big-endian PowerPC64 is ELFv2 (`ppc64`, `ppc64-linux`,
+    /// `powerpc64-linux-musl`, `ppc64-elfv2`) but where the name says ELFv1
+    /// (`ppc64-elfv1`) or glibc, as clang reads its triples:
+    /// `powerpc64-linux-gnu` and `powerpc64-unknown-linux-gnu` are ELFv1.
     pub fn parse(s: &str) -> Option<Target> {
         let mut parts = s.split('-');
         let arch = Arch::from_name(parts.next()?)?;
-        let mut os = None;
+        let (mut os, mut abi, mut gnu) = (None, None, false);
         for part in parts {
             // A version may follow the name of the system: macosx14.0.
             let word = part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
             if let Some(found) = Os::from_name(word) {
                 os = Some(found);
             }
+            match part {
+                "elfv1" => abi = Some(Abi::Elfv1),
+                "elfv2" => abi = Some(Abi::Standard),
+                "gnu" => gnu = true,
+                _ => {}
+            }
         }
-        Some(Target { arch, os: os.unwrap_or_default() })
+        let os = os.unwrap_or_default();
+        let ppc64 = arch == Arch::Ppc64 && os == Os::Linux;
+        let abi = match abi {
+            Some(Abi::Elfv1) if !ppc64 => return None,
+            Some(abi) => abi,
+            None if ppc64 && gnu => Abi::Elfv1,
+            None => Abi::Standard,
+        };
+        Some(Target { arch, os, abi })
     }
 
     /// The machine running this program.
     pub fn host() -> Option<Target> {
-        Some(Target { arch: Arch::host()?, os: Os::host()? })
+        Some(Target::new(Arch::host()?, Os::host()?))
     }
 }
 
@@ -665,5 +704,19 @@ mod tests {
         assert_eq!(t("armv7-unknown-linux-gnueabihf").as_deref(), Some("armv7-linux"));
         assert_eq!(t("arm-linux").as_deref(), Some("armv7-linux"));
         assert_eq!(t("sparc-linux"), None);
+        // Big-endian PowerPC64: ELFv1 where clang's triple has glibc.
+        assert_eq!(t("ppc64").as_deref(), Some("ppc64-linux"));
+        assert_eq!(t("powerpc64-linux").as_deref(), Some("ppc64-linux"));
+        assert_eq!(t("powerpc64-unknown-linux-musl").as_deref(), Some("ppc64-linux"));
+        assert_eq!(t("ppc64-elfv2").as_deref(), Some("ppc64-linux"));
+        assert_eq!(t("powerpc64-linux-gnu-elfv2").as_deref(), Some("ppc64-linux"));
+        assert_eq!(t("ppc64-elfv1").as_deref(), Some("ppc64-elfv1-linux"));
+        assert_eq!(t("ppc64-elfv1-linux").as_deref(), Some("ppc64-elfv1-linux"));
+        assert_eq!(t("powerpc64-linux-gnu").as_deref(), Some("ppc64-elfv1-linux"));
+        assert_eq!(t("powerpc64-unknown-linux-gnu").as_deref(), Some("ppc64-elfv1-linux"));
+        assert_eq!(Target::parse("powerpc64-linux-gnu"), Some(Target::PPC64_ELFV1));
+        assert_eq!(t("powerpc64le-linux-gnu").as_deref(), Some("ppc64le-linux"));
+        assert_eq!(t("ppc64le-elfv1"), None);
+        assert_eq!(t("x86_64-elfv1"), None);
     }
 }

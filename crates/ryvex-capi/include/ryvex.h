@@ -101,7 +101,8 @@ typedef enum ryvex_status {
     RYVEX_ERR_CODEGEN = 7,
     /* The JIT could not compile or map the module. */
     RYVEX_ERR_JIT = 8,
-    /* Not available here: the JIT on a host that is not x86-64. */
+    /* Not available here: the JIT on a host that is not x86-64, or an
+     * executable of RYVEX_ARCH_PPC64_ELFV1. */
     RYVEX_ERR_UNSUPPORTED = 9,
     /* An internal failure of RYVEX, caught at the boundary. */
     RYVEX_ERR_PANIC = 10
@@ -239,7 +240,12 @@ typedef enum ryvex_arch {
     /* ARMv7-A (A32, VFPv3-D16, ELF32, the AAPCS-VFP convention of the
      * hard-float EABI): pointers are 4 bytes in memory and addresses are
      * computed modulo 2^32. */
-    RYVEX_ARCH_ARMV7 = 13
+    RYVEX_ARCH_ARMV7 = 13,
+    /* Big-endian PowerPC64 in the ELFv1 of glibc (function descriptors in
+     * .opd, the TOC saved at 40(r1)): objects only (RYVEX_OUTPUT_OBJECT), to
+     * be linked by GNU ld; an executable gives RYVEX_ERR_UNSUPPORTED.
+     * RYVEX_ARCH_PPC64 is the ELFv2 of musl, linked by RYVEX itself. */
+    RYVEX_ARCH_PPC64_ELFV1 = 14
 } ryvex_arch_t;
 
 /* How hard the optimizer works. */

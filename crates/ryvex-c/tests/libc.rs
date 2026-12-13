@@ -24,9 +24,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 
-const WINDOWS: Target = Target { arch: Arch::X86_64, os: Os::Windows };
-const MACOS_ARM: Target = Target { arch: Arch::Aarch64, os: Os::Macos };
-const MACOS_INTEL: Target = Target { arch: Arch::X86_64, os: Os::Macos };
+const WINDOWS: Target = Target::new(Arch::X86_64, Os::Windows);
+const MACOS_ARM: Target = Target::new(Arch::Aarch64, Os::Macos);
+const MACOS_INTEL: Target = Target::new(Arch::X86_64, Os::Macos);
 const TARGETS: [Target; 3] = [WINDOWS, MACOS_ARM, MACOS_INTEL];
 
 /// The headers of C17 RYVEX does not have: complex numbers, atomic types,

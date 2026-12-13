@@ -20,8 +20,9 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
   -o OUT           the output (default: a.out, a.exe for Windows, or the object of FILE with -c)
   --target TARGET  x86_64 (default on this host), aarch64, riscv64, loongarch64, ppc64le, ppc64 (ELFv2),
                    mips64el, mips64, s390x, sparc64, i686 (System V i386), riscv32 (ILP32D),
-                   armv7 (AAPCS-VFP, hard float): Linux; aarch64-macos, x86_64-macos, x86_64-windows,
-                   aarch64-windows
+                   armv7 (AAPCS-VFP, hard float): Linux; ppc64-elfv1 (or powerpc64-linux-gnu, as
+                   clang reads it: big-endian PowerPC64 with the ELFv1 of glibc; objects only, -c,
+                   for GNU ld); aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows
   --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX
   --import ...     Windows: the functions named are taken from that library
   --print-headers DIR
@@ -556,7 +557,7 @@ impl Sources {
 /// C compiler to link.
 fn object_of(c: &ryvex_c::Compiled, target: Target, incremental: &Incremental) -> Result<Vec<u8>, String> {
     let m = &c.module;
-    incremental.run(|| crate::targets::compile(m, target.arch, true)).map_err(|e| e.0)
+    incremental.run(|| crate::targets::compile_for(m, target, true)).map_err(|e| e.0)
 }
 
 /// One C file compiled, and what to make of it.
@@ -604,7 +605,7 @@ impl Unit<'_> {
             write(object_of(compiled, target, incremental)?)?;
         } else if ryvex_c::is_freestanding(module) {
             // Nothing from the C library: RYVEX writes a static executable alone.
-            let compile = || crate::targets::compile(module, arch, false).map_err(|e| e.0);
+            let compile = || crate::targets::compile_for(module, target, false).map_err(|e| e.0);
             let bytes = match link {
                 Some(request) => {
                     // The module is optimized already: as the backend gets it.
@@ -638,7 +639,7 @@ impl Unit<'_> {
         } else {
             // -Wl,--gc-sections and the like go to the system linker.
             let wl: Vec<&str> = link.iter().flat_map(|r| r.wl.iter().map(String::as_str)).collect();
-            incremental.run(|| crate::ir::link_with_cc_flags(module, arch, out, "-c", &wl))?;
+            incremental.run(|| crate::ir::link_with_cc_flags(module, target, out, "-c", &wl))?;
         }
         Ok(())
     }

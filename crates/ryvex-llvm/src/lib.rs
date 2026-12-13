@@ -33,7 +33,8 @@
 //! lowering the arguments of C alike but for the structures of floats, which
 //! only ELFv2 passes in float registers: the backend
 //! `ryvex_ppc64::Ppc64Elfv1` compiles it, with function descriptors, for
-//! the linker of the system. [`import`] imports for
+//! the linker of the system. [`import_for`] takes either for the triple
+//! (`ryvex ir build` chooses ELFv1 by the data layout). [`import`] imports for
 //! Linux; [`import_for`] for a system too, and tells what the code
 //! generation for Apple Silicon must know about the calls of the module
 //! ([`Imported::variadic`]). What a target cannot have is refused, and

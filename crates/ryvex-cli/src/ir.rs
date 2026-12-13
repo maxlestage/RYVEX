@@ -15,8 +15,9 @@ FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
 rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
 optimizer and backends do the rest. A module is built for the target its
 triple names, whose calling conventions it follows: Linux on every
-architecture below but wasm32 (ppc64 in the ELFv2 convention; i686, riscv32
-and armv7 in System V i386, ILP32D and the hard-float EABI), Windows on
+architecture below but wasm32 (ppc64 in the ELFv2 convention, or in ELFv1,
+as objects for GNU ld, when its data layout says so; i686, riscv32 and
+armv7 in System V i386, ILP32D and the hard-float EABI), Windows on
 x86-64 (the triples of MSVC and of MinGW) and macOS on both of its
 architectures. A Linux executable is linked with
 the system C compiler (cc), so it can use libc; one from C++ with c++, for
@@ -120,7 +121,14 @@ Options of build:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),
                    x86_64-linux...;
-                   compiler triples such as arm64-apple-macosx14.0 are read too
+                   ppc64-elfv1 (or powerpc64-linux-gnu, as clang reads it): big-endian
+                   PowerPC64 in the ELFv1 of glibc, objects only (--object), linked by
+                   GNU ld; ppc64 is ELFv2 (musl), which RYVEX links itself;
+                   compiler triples such as arm64-apple-macosx14.0 are read too.
+                   LLVM IR is built for the target of its triple; a big-endian
+                   PowerPC64 module whose data layout has Fi64 (clang's
+                   powerpc64-linux-gnu, even with -mabi=elfv2) is taken as ELFv1:
+                   give --target ppc64 for ELFv2
   -o PATH          output file (default: the file name without extension)
   --passes FILE    optimize by the pipeline of FILE instead of -O1/-O2 (as ryvex ir
                    tune writes it: `rounds N`, `module-rounds N`, `passes NAME...`)
@@ -302,7 +310,10 @@ fn is_llvm(path: &str) -> bool {
 }
 
 /// The target of a file: the one its LLVM triple names (its architecture,
-/// and Windows or macOS when it says so), or this host.
+/// and Windows or macOS when it says so), or this host. Big-endian
+/// PowerPC64 Linux is ELFv1 when the data layout says so (`Fi64`, the
+/// alignment of function pointers clang writes for ELFv1), ELFv2 otherwise:
+/// the triple is the same for both.
 pub(crate) fn default_target(path: &str) -> Target {
     let arch = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
     let host = Target::new(arch, ryvex_codegen::Os::host().unwrap_or_default());
@@ -310,11 +321,13 @@ pub(crate) fn default_target(path: &str) -> Target {
         return host;
     }
     let Ok(text) = std::fs::read_to_string(path) else { return host };
-    text.lines()
-        .find_map(|l| l.strip_prefix("target triple = \""))
-        .and_then(|rest| rest.split('"').next())
-        .and_then(ryvex_llvm::triple_target)
-        .unwrap_or(host)
+    let quoted = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(" = \"")?.split('"').next());
+    let Some(mut target) = quoted("target triple").and_then(ryvex_llvm::triple_target) else { return host };
+    let elfv1 = quoted("target datalayout").is_some_and(|layout| layout.split('-').any(|spec| spec == "Fi64"));
+    if elfv1 && target == Target::new(ryvex_codegen::Arch::Ppc64, ryvex_codegen::Os::Linux) {
+        target = Target::PPC64_ELFV1;
+    }
+    target
 }
 
 fn read(path: &str) -> Result<ryvex_ir::Module, String> {
@@ -622,7 +635,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let link = crate::linkopt::take(&mut args)?;
     let distributed = crate::dist::take_options(&mut args)?;
-    let Target { mut arch, mut os } = default_target(file);
+    let mut target = default_target(file);
     let mut out: Option<PathBuf> = None;
     let mut object = false;
     let mut pipeline = None;
@@ -632,8 +645,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             "--passes" if !args.is_empty() => pipeline = Some(read_pipeline(&args.remove(0))?),
             "--target" if !args.is_empty() => {
                 let t = args.remove(0);
-                let target = ryvex_codegen::Target::parse(&t).ok_or(format!("unknown target {t}"))?;
-                (arch, os) = (target.arch, target.os);
+                target = ryvex_codegen::Target::parse(&t).ok_or(format!("unknown target {t}"))?;
             }
             "-o" if !args.is_empty() => out = Some(PathBuf::from(args.remove(0))),
             "--object" => object = true,
@@ -651,7 +663,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         // a pipeline keeps nothing.
         policy.retention = ryvex_cache::Retention::Ephemeral;
     }
-    let target = Target::new(arch, os);
+    let (arch, os) = (target.arch, target.os);
     let linux = os == ryvex_codegen::Os::Linux || arch == ryvex_codegen::Arch::Wasm32;
     if object {
         crate::linkopt::refuse(&link, "--object writes an object for another linker")?;
@@ -725,7 +737,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
             if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }
         } else {
-            incremental.run(|| link_with_cc(&m, arch, &out, "--object"))?;
+            incremental.run(|| link_with_cc(&m, target, &out, "--object"))?;
             if m.functions.iter().any(|f| f.uses_swift()) {
                 "swiftc"
             } else if uses_cxx(&m) {
@@ -895,28 +907,27 @@ fn uses_cxx(m: &ryvex_ir::Module) -> bool {
 /// instead, named when this host cannot link for the target.
 pub(crate) fn link_with_cc(
     m: &ryvex_ir::Module,
-    arch: ryvex_codegen::Arch,
+    target: Target,
     out: &Path,
     object_option: &str,
 ) -> Result<(), String> {
-    link_with_cc_flags(m, arch, out, object_option, &[])
+    link_with_cc_flags(m, target, out, object_option, &[])
 }
 
 /// [`link_with_cc`], with more options for the system's compiler.
 pub(crate) fn link_with_cc_flags(
     m: &ryvex_ir::Module,
-    arch: ryvex_codegen::Arch,
+    target: Target,
     out: &Path,
     object_option: &str,
     extra: &[&str],
 ) -> Result<(), String> {
+    let arch = target.arch;
     if Some(arch) != ryvex_codegen::Arch::host() || ryvex_codegen::Os::host() != Some(ryvex_codegen::Os::Linux) {
-        return Err(format!(
-            "this host cannot link {} executables: use {object_option} and a cross linker",
-            arch.name()
-        ));
+        let linker = if target.abi == ryvex_codegen::Abi::Elfv1 { "GNU ld" } else { "a cross linker" };
+        return Err(format!("this host cannot link {} executables: use {object_option} and {linker}", target.name()));
     }
-    let bytes = crate::targets::compile(m, arch, true).map_err(|e| e.0)?;
+    let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
     // A Swift program needs the Swift runtime and its start files: the
     // Swift compiler links it.
     let (cc, flags): (String, &[&str]) = if m.functions.iter().any(|f| f.uses_swift()) {

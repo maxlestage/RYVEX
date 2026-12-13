@@ -360,6 +360,90 @@ fn compiles_for_every_architecture() {
     assert_eq!(&wasm[..8], b"\0asm\x01\0\0\0");
 }
 
+/// The flags of an ELF64 header of big-endian PowerPC64: 1 for ELFv1, 2 for
+/// ELFv2.
+fn ppc64_flags(elf: &[u8]) -> u32 {
+    assert_eq!((&elf[..4], elf[4], elf[5]), (&b"\x7fELF"[..], 2, 2), "a big-endian ELF64 file");
+    u32::from_be_bytes(elf[48..52].try_into().unwrap())
+}
+
+/// Links objects of PowerPC64 ELFv1 statically with glibc by GNU ld (clang
+/// drives the `ld` of the cross binutils, under `/usr` or
+/// `$RYVEX_CROSS_ROOT/usr`) and runs the program under qemu-ppc64; None,
+/// after saying what is missing, when something is.
+fn run_elfv1(name: &str, object: &[u8]) -> Option<(i32, Vec<u8>)> {
+    const TRIPLE: &str = "powerpc64-linux-gnu";
+    let root = std::env::var("RYVEX_CROSS_ROOT").ok();
+    let usr = std::path::Path::new(root.as_deref().unwrap_or("/")).join("usr");
+    let ld = usr.join("bin").join(format!("{TRIPLE}-ld"));
+    let works = |tool: &str, args: &[&str]| Command::new(tool).args(args).output().is_ok_and(|o| o.status.success());
+    let missing = if !works("qemu-ppc64", &["--version"]) {
+        Some("qemu-ppc64".to_string())
+    } else if !usr.join(TRIPLE).join("lib/libc.a").exists() || !usr.join("lib/gcc-cross").join(TRIPLE).is_dir() {
+        Some(format!("C library of {TRIPLE} under {}", usr.display()))
+    } else if !ld.exists() {
+        Some(format!("{TRIPLE}-ld"))
+    } else {
+        ["clang", "clang-21", "clang-20", "clang-19", "clang-18"]
+            .into_iter()
+            .all(|c| !works(c, &["--version"]))
+            .then(|| "clang".to_string())
+    };
+    if let Some(what) = missing {
+        eprintln!("skipped: no {what}, the {name} object is not linked");
+        return None;
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let (obj, exe) = (dir.join(format!("{name}.o")), dir.join(name));
+    std::fs::write(&obj, object).unwrap();
+    let clang = ["clang", "clang-21", "clang-20", "clang-19", "clang-18"]
+        .into_iter()
+        .find(|c| works(c, &["--version"]))
+        .unwrap();
+    let mut link = Command::new(clang);
+    link.arg(format!("--target={TRIPLE}"))
+        .arg(format!("--gcc-toolchain={}", usr.display()))
+        .arg(format!("--sysroot={}", usr.join(TRIPLE).display()))
+        .arg("-static")
+        .arg(format!("--ld-path={}", ld.display()))
+        .arg(&obj)
+        .arg("-o")
+        .arg(&exe);
+    // The ld unpacked under RYVEX_CROSS_ROOT finds its libbfd there.
+    let libs = usr.join(format!("lib/{}-linux-gnu", std::env::consts::ARCH));
+    if root.is_some() && libs.is_dir() {
+        let old = std::env::var("LD_LIBRARY_PATH").map(|o| format!(":{o}")).unwrap_or_default();
+        link.env("LD_LIBRARY_PATH", format!("{}{old}", libs.display()));
+    }
+    let linked = link.output().unwrap();
+    assert!(linked.status.success(), "GNU ld: {}", String::from_utf8_lossy(&linked.stderr));
+    let out = Command::new("qemu-ppc64").arg(&exe).output().unwrap();
+    Some((out.status.code().unwrap(), out.stdout))
+}
+
+#[test]
+fn writes_objects_of_ppc64_elfv1_for_gnu_ld() {
+    let m = Module::new();
+    program(&m, 1_234_567, 10.75);
+    let want = (kitchen_expected(1_234_567, 10.75) & 0x7f) as i32;
+    assert_eq!(ppc64_flags(&m.compile(RYVEX_ARCH_PPC64, RYVEX_OUTPUT_OBJECT, RYVEX_O2)), 2);
+    for level in [RYVEX_O0, RYVEX_O2] {
+        let obj = m.compile(RYVEX_ARCH_PPC64_ELFV1, RYVEX_OUTPUT_OBJECT, level);
+        assert_eq!(ppc64_flags(&obj), 1, "an object of ELFv1");
+        assert_eq!(u16::from_be_bytes([obj[16], obj[17]]), 1, "an object is ET_REL");
+        if let Some((code, out)) = run_elfv1(&format!("capi-ppc64-elfv1-O{level}"), &obj) {
+            assert_eq!((code, out.as_slice()), (want, &b"hello\n"[..]), "ELFv1 at O{level}");
+        }
+    }
+    // RYVEX does not link ELFv1 itself.
+    let mut buf = Buffer { data: null_mut(), len: 0 };
+    // SAFETY: a live module and a valid output.
+    let status = unsafe { ryvex_compile(m.0, RYVEX_ARCH_PPC64_ELFV1, RYVEX_OUTPUT_EXECUTABLE, RYVEX_O2, &mut buf) };
+    assert_eq!(status, RYVEX_ERR_UNSUPPORTED);
+    assert!(buf.data.is_null());
+    assert!(last_error().contains("GNU ld"), "{}", last_error());
+}
+
 extern "C" fn host_mix(a: i64, b: i64) -> i64 {
     a * 100 + b
 }
@@ -482,7 +566,7 @@ fn bad_input_gives_errors_not_crashes() {
         assert_eq!(ryvex_compile(broken.0, RYVEX_ARCH_X86_64, 0, RYVEX_O2, &mut buf), RYVEX_ERR_VERIFY);
         assert!(buf.data.is_null());
         assert_eq!(ryvex_module_optimize(m.0, 7), RYVEX_ERR_INVALID);
-        assert_eq!(ryvex_compile(m.0, RYVEX_ARCH_ARMV7 + 1, 0, RYVEX_O2, &mut buf), RYVEX_ERR_INVALID);
+        assert_eq!(ryvex_compile(m.0, RYVEX_ARCH_PPC64_ELFV1 + 1, 0, RYVEX_O2, &mut buf), RYVEX_ERR_INVALID);
 
         // No main for an executable.
         let lib = Module::new();

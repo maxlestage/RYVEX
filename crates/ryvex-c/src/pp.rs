@@ -12,7 +12,7 @@
 use crate::Options;
 use crate::diag::{Error, Loc, Result, SourceMap};
 use crate::lex::{HideSet, Kind, Token, tokenize};
-use ryvex_codegen::{Arch, Os, Target};
+use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -864,17 +864,26 @@ pub fn predefined(target: Target) -> String {
 ",
             )
         }
-        Arch::Ppc64 => s.push_str(
-            "#define __powerpc__ 1
+        Arch::Ppc64 => {
+            s.push_str(
+                "#define __powerpc__ 1
 #define __powerpc64__ 1
 #define __PPC__ 1
 #define __PPC64__ 1
 #define _ARCH_PPC 1
 #define _ARCH_PPC64 1
 #define _BIG_ENDIAN 1
-#define _CALL_ELF 2
 ",
-        ),
+            );
+            // The version of the ELF convention: 1 for glibc's.
+            s.push_str(if target.abi == Abi::Elfv1 {
+                "#define _CALL_ELF 1
+"
+            } else {
+                "#define _CALL_ELF 2
+"
+            })
+        }
         Arch::Sparc64 => s.push_str(
             "#define __sparc__ 1
 #define __sparc 1
@@ -2159,6 +2168,18 @@ mod tests {
         }
         assert_eq!(order(Arch::S390x).0, "__ORDER_BIG_ENDIAN__");
         assert_eq!(order(Arch::X86_64).0, "__ORDER_LITTLE_ENDIAN__");
+    }
+
+    /// Big-endian PowerPC64 says which ELF convention it follows, as clang
+    /// does: 1 for glibc's, 2 otherwise.
+    #[test]
+    fn the_elf_convention_of_powerpc64() {
+        let call_elf = |target: Target| {
+            predefined(target).lines().find_map(|l| l.strip_prefix("#define _CALL_ELF ")).map(str::to_string)
+        };
+        assert_eq!(call_elf(Target::new(Arch::Ppc64, Os::Linux)).as_deref(), Some("2"));
+        assert_eq!(call_elf(Target::new(Arch::Ppc64le, Os::Linux)).as_deref(), Some("2"));
+        assert_eq!(call_elf(Target::PPC64_ELFV1).as_deref(), Some("1"));
     }
 
     #[test]

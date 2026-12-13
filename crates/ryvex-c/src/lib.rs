@@ -125,7 +125,7 @@ pub mod types;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};
 pub use pp::{builtin_headers, libc_headers};
-pub use ryvex_codegen::{Arch, Os, Target};
+pub use ryvex_codegen::{Abi, Arch, Os, Target};
 pub use ryvex_opt::Level;
 
 use std::path::{Path, PathBuf};
@@ -162,6 +162,10 @@ pub struct Options {
     /// The system of the target: its data model, its predefined macros and
     /// its calling convention. Linux unless said.
     pub os: Os,
+    /// The conventions of the target, where its architecture has two:
+    /// ELFv1 for big-endian PowerPC64 with glibc. The standard ones unless
+    /// said.
+    pub abi: Abi,
     /// How much to optimize the module.
     pub opt: Level,
 }
@@ -179,6 +183,7 @@ impl Default for Options {
             system_include_dirs: None,
             arch: Arch::host().filter(|a| *a != Arch::Wasm32).unwrap_or(Arch::X86_64),
             os: Os::Linux,
+            abi: Abi::Standard,
             opt: Level::O0,
         }
     }
@@ -192,11 +197,11 @@ impl Options {
 
     /// The options of a compilation for a target.
     pub fn for_target(target: Target, opt: Level) -> Options {
-        Options { arch: target.arch, os: target.os, opt, ..Options::default() }
+        Options { arch: target.arch, os: target.os, abi: target.abi, opt, ..Options::default() }
     }
 
     pub fn target(&self) -> Target {
-        Target::new(self.arch, self.os)
+        Target { abi: self.abi, ..Target::new(self.arch, self.os) }
     }
 
     /// Adds a `-D` option: `name` or `name=value`.

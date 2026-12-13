@@ -34,9 +34,15 @@
 //! doubles stand in for those of floats among variable arguments, which
 //! clang passes in float registers where `va_arg` does not read them.
 //!
+//! Big-endian PowerPC64 runs in two conventions: ELFv2 with a 64-bit `long
+//! double`, as on musl, linked by `ld.lld` without a C library, and the
+//! ELFv1 of glibc, whose programs (`abi.c`, `registers.c` and
+//! `libc/long_double.c`) are linked statically with its C library by the
+//! `ld` of its cross binutils.
+//!
 //! The tests are skipped, with a message, when the tools are missing.
 
-use ryvex_c::{Arch, Level, Options, Os, Target};
+use ryvex_c::{Abi, Arch, Level, Options, Os, Target};
 use ryvex_codegen::{Backend, Object, elf};
 use ryvex_ir::{ByteOrder, Linkage, parse};
 use std::path::{Path, PathBuf};
@@ -66,6 +72,8 @@ impl Drop for TempDir {
 #[derive(Clone, Copy)]
 struct Machine {
     arch: Arch,
+    /// ELFv1 for big-endian PowerPC64 with glibc; the standard ones else.
+    abi: Abi,
     /// As a C compiler names it.
     triple: &'static str,
     qemu: &'static str,
@@ -76,17 +84,31 @@ struct Machine {
 }
 
 const RISCV64: Machine = Machine {
+    abi: Abi::Standard,
     arch: Arch::Riscv64,
     triple: "riscv64-linux-gnu",
     qemu: "qemu-riscv64",
     flags: &["-fno-pic", "-mno-relax"],
     link: &[],
 };
-const AARCH64: Machine =
-    Machine { arch: Arch::Aarch64, triple: "aarch64-linux-gnu", qemu: "qemu-aarch64", flags: &["-fno-pic"], link: &[] };
-const X86_64: Machine =
-    Machine { arch: Arch::X86_64, triple: "x86_64-linux-gnu", qemu: "qemu-x86_64", flags: &["-fno-pic"], link: &[] };
+const AARCH64: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::Aarch64,
+    triple: "aarch64-linux-gnu",
+    qemu: "qemu-aarch64",
+    flags: &["-fno-pic"],
+    link: &[],
+};
+const X86_64: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::X86_64,
+    triple: "x86_64-linux-gnu",
+    qemu: "qemu-x86_64",
+    flags: &["-fno-pic"],
+    link: &[],
+};
 const LOONGARCH64: Machine = Machine {
+    abi: Abi::Standard,
     arch: Arch::Loongarch64,
     triple: "loongarch64-linux-gnu",
     qemu: "qemu-loongarch64",
@@ -97,6 +119,7 @@ const LOONGARCH64: Machine = Machine {
 /// does not have: the linker gives each call what the callee needs, without
 /// the instructions of POWER10, which the processor of qemu does not have.
 const PPC64LE: Machine = Machine {
+    abi: Abi::Standard,
     arch: Arch::Ppc64le,
     triple: "powerpc64le-linux-gnu",
     qemu: "qemu-ppc64le",
@@ -104,6 +127,7 @@ const PPC64LE: Machine = Machine {
     link: &["--no-power10-stubs"],
 };
 const MIPS64EL: Machine = Machine {
+    abi: Abi::Standard,
     arch: Arch::Mips64el,
     triple: "mips64el-linux-gnuabi64",
     qemu: "qemu-mips64el",
@@ -111,30 +135,63 @@ const MIPS64EL: Machine = Machine {
     link: &[],
 };
 const MIPS64: Machine = Machine {
+    abi: Abi::Standard,
     arch: Arch::Mips64,
     triple: "mips64-linux-gnuabi64",
     qemu: "qemu-mips64",
     flags: &["-mcpu=mips64r2"],
     link: &[],
 };
-const S390X: Machine =
-    Machine { arch: Arch::S390x, triple: "s390x-linux-gnu", qemu: "qemu-s390x", flags: &[], link: &[] };
+const S390X: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::S390x,
+    triple: "s390x-linux-gnu",
+    qemu: "qemu-s390x",
+    flags: &[],
+    link: &[],
+};
 /// Big-endian PowerPC64 with the ELFv2 convention and a `long double` of
 /// 64 bits, as on musl (whose triple wants the headers of musl).
 const PPC64: Machine = Machine {
+    abi: Abi::Standard,
     arch: Arch::Ppc64,
     triple: "powerpc64-linux-gnu",
     qemu: "qemu-ppc64",
     flags: &["-fno-pic", "-mabi=elfv2", "-mlong-double-64"],
     link: &["--no-power10-stubs"],
 };
-const SPARC64: Machine =
-    Machine { arch: Arch::Sparc64, triple: "sparc64-linux-gnu", qemu: "qemu-sparc64", flags: &["-fno-pic"], link: &[] };
+/// Big-endian PowerPC64 with the ELFv1 convention of glibc (clang's own
+/// for the triple), and the 64-bit `long double` its C library has as an
+/// option: linked by the `ld` of the cross binutils, as ld.lld does not
+/// link ELFv1, with that C library, which gives the entry.
+const PPC64_ELFV1: Machine = Machine {
+    abi: Abi::Elfv1,
+    arch: Arch::Ppc64,
+    triple: "powerpc64-linux-gnu",
+    qemu: "qemu-ppc64",
+    flags: &["-fno-pic"],
+    link: &[],
+};
+const SPARC64: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::Sparc64,
+    triple: "sparc64-linux-gnu",
+    qemu: "qemu-sparc64",
+    flags: &["-fno-pic"],
+    link: &[],
+};
 /// System V i386; an x86-64 Linux host runs its programs itself.
-const I686: Machine =
-    Machine { arch: Arch::I686, triple: "i686-linux-gnu", qemu: "qemu-i386", flags: &["-fno-pic"], link: &[] };
+const I686: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::I686,
+    triple: "i686-linux-gnu",
+    qemu: "qemu-i386",
+    flags: &["-fno-pic"],
+    link: &[],
+};
 /// RISC-V 32 with the ILP32D convention.
 const RISCV32: Machine = Machine {
+    abi: Abi::Standard,
     arch: Arch::Riscv32,
     triple: "riscv32-unknown-linux-gnu",
     qemu: "qemu-riscv32",
@@ -143,6 +200,7 @@ const RISCV32: Machine = Machine {
 };
 /// ARMv7-A in the A32 instruction set, VFPv3-D16, the hard-float EABI.
 const ARMV7: Machine = Machine {
+    abi: Abi::Standard,
     arch: Arch::Armv7,
     triple: "armv7-unknown-linux-gnueabihf",
     qemu: "qemu-arm",
@@ -156,11 +214,12 @@ fn have(tool: &str) -> bool {
 
 impl Machine {
     fn name(self) -> &'static str {
-        self.arch.name()
+        if self.abi == Abi::Elfv1 { "ppc64-elfv1" } else { self.arch.name() }
     }
 
     fn options(self, level: Level, defines: &[&str]) -> Options {
-        let mut options = Options::for_target(Target::new(self.arch, Os::Linux), level);
+        let target = Target { abi: self.abi, ..Target::new(self.arch, Os::Linux) };
+        let mut options = Options::for_target(target, level);
         for d in defines {
             options.define(d);
         }
@@ -168,6 +227,9 @@ impl Machine {
     }
 
     fn backend(self, m: &ryvex_ir::Module) -> Object {
+        if self.abi == Abi::Elfv1 {
+            return ryvex_ppc64::Ppc64Elfv1.compile(m).unwrap_or_else(|e| panic!("{}: backend: {e}", self.name()));
+        }
         match self.arch {
             Arch::X86_64 => ryvex_x64::X64.compile(m),
             Arch::Aarch64 => ryvex_a64::A64.compile(m),
@@ -360,11 +422,11 @@ b0:
             "-static".to_string(),
         ];
         let mut env = vec![];
-        if self.arch == Arch::Sparc64 {
+        if self.arch == Arch::Sparc64 || self.abi == Abi::Elfv1 {
             // ld.lld does not know the relocations of the thread-local
             // variables of the C library of SPARC64, nor those of the code
-            // model of its libgcc: the `ld` of binutils links them, with its
-            // own libraries where it was unpacked.
+            // model of its libgcc, nor ELFv1: the `ld` of binutils links
+            // them, with its own libraries where it was unpacked.
             let ld = usr.join("bin").join(format!("{}-ld", self.triple));
             if !ld.exists() {
                 eprintln!("no {} (binutils-{}): skipped", ld.display(), self.triple);
@@ -523,6 +585,16 @@ fn both_ways_with(m: Machine, clang: &str, file: &str, least: usize, libc: Optio
 fn calling_convention(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let checks = both_ways(m, clang, "abi.c", 600) + both_ways(m, clang, "registers.c", 640);
+    eprintln!("{}: {checks} checks, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+/// The same with the C library of the target, which gives the entry: for
+/// ELFv1, whose objects RYVEX does not link with its own entry.
+fn calling_convention_with_libc(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let checks =
+        both_ways_with(m, clang, "abi.c", 600, Some(&libc)) + both_ways_with(m, clang, "registers.c", 640, Some(&libc));
     eprintln!("{}: {checks} checks, each in both directions at -O0 and -O2, against {clang}", m.name());
 }
 
@@ -789,6 +861,11 @@ fn the_c_library_of_ppc64le_takes_the_long_double_of_64_bits() {
 }
 
 #[test]
+fn the_c_library_of_ppc64_elfv1_takes_the_long_double_of_64_bits() {
+    double_long_double_with_libc(PPC64_ELFV1);
+}
+
+#[test]
 fn ryvex_c_and_clang_pass_long_double_on_riscv64() {
     quad_long_double(RISCV64);
     quad_long_double_with_libc(RISCV64);
@@ -936,6 +1013,12 @@ fn ryvex_c_and_clang_call_each_other_on_s390x() {
 #[test]
 fn ryvex_c_and_clang_call_each_other_on_ppc64() {
     calling_convention(PPC64);
+}
+
+/// ELFv1, glibc's: linked by GNU ld with the C library.
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_ppc64_elfv1() {
+    calling_convention_with_libc(PPC64_ELFV1);
 }
 
 #[test]

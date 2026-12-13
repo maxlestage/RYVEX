@@ -3,7 +3,8 @@
 use crate::convert::{ARCHS, LEVELS, pick};
 use crate::module::{Buffer, ModuleHandle};
 use crate::status::*;
-use ryvex_sdk::codegen::Arch;
+use ryvex_sdk::backend::ppc64::Ppc64Elfv1;
+use ryvex_sdk::codegen::{Abi, Arch, Backend, elf};
 use ryvex_sdk::jit::{Jit, JitBuilder};
 use ryvex_sdk::{Compiler, Output};
 use std::ffi::{c_char, c_void};
@@ -43,12 +44,28 @@ pub unsafe extern "C" fn ryvex_compile(
     guard(|| {
         // SAFETY: the caller gives null or a valid module.
         let m = unsafe { object(m, "m") }?;
-        let arch = pick(&ARCHS, arch, "ryvex_arch_t")?;
+        let target = pick(&ARCHS, arch, "ryvex_arch_t")?;
         let output = pick(&[Output::Executable, Output::Object], output, "ryvex_output_t")?;
         let level = pick(&LEVELS, level, "ryvex_opt_level_t")?;
         required(out, "out")?;
         ryvex_sdk::verify(&m.module).map_err(with(RYVEX_ERR_VERIFY))?;
-        let bytes = Compiler::new().opt(level).target(arch).output(output).compile(&m.module).map_err(sdk_fail)?;
+        let compiler = Compiler::new().opt(level).target(target.arch).output(output);
+        let bytes = if target.abi == Abi::Elfv1 {
+            if output == Output::Executable {
+                return fail(
+                    RYVEX_ERR_UNSUPPORTED,
+                    "RYVEX writes objects of PowerPC64 ELFv1 (RYVEX_OUTPUT_OBJECT) and does not link them: link them \
+                     with GNU ld (powerpc64-linux-gnu-ld, or the cc of a big-endian PowerPC64 glibc); the \
+                     executables RYVEX links itself are ELFv2 (RYVEX_ARCH_PPC64)",
+                );
+            }
+            let mut module = m.module.clone();
+            compiler.optimize(&mut module).map_err(sdk_fail)?;
+            let object = Ppc64Elfv1.compile(&module).map_err(with(RYVEX_ERR_CODEGEN))?;
+            elf::write_object(&object).map_err(with(RYVEX_ERR_CODEGEN))?
+        } else {
+            compiler.compile(&m.module).map_err(sdk_fail)?
+        };
         // SAFETY: the caller gives null or a writable output.
         unsafe { put(out, Buffer::from_vec(bytes), "out") }
     })

@@ -86,7 +86,9 @@ pub mod opt {
 
 /// What the backends share: architectures, the object model, ELF files.
 pub mod codegen {
-    pub use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Error, Object, RelocKind, Result};
+    pub use ryvex_codegen::{
+        Abi, Arch, Backend, CodeReloc, CompiledFunction, Error, Object, Os, RelocKind, Result, Target,
+    };
     pub use ryvex_codegen::{elf, runtime};
 }
 
@@ -116,10 +118,13 @@ pub mod backend {
 
     /// PowerPC64 (POWER8 and later), little-endian and big-endian: ELFv2
     /// calls, Linux executables. The functions without a byte order are
-    /// those of the little-endian target.
+    /// those of the little-endian target. [`Ppc64Elfv1`](ryvex_ppc64::Ppc64Elfv1)
+    /// writes objects of big-endian PowerPC64 in the ELFv1 of glibc, for GNU
+    /// ld.
     pub mod ppc64 {
         pub use ryvex_ppc64::{
-            Ppc64, Ppc64be, compile_executable, compile_executable_in, compile_function, compile_function_in,
+            Ppc64, Ppc64Elfv1, Ppc64be, compile_executable, compile_executable_in, compile_function,
+            compile_function_in,
         };
     }
 

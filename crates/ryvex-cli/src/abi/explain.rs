@@ -96,6 +96,11 @@ fn convention(conv: Conv) -> (&'static str, &'static str) {
             "stack+N is N bytes above the stack pointer at the call: doubleword d of the parameters is at \
              stack+32+8d, the first eight in r3 to r10",
         ),
+        Conv::Elfv1 => (
+            "PowerPC64 ELFv1 (glibc on big-endian PowerPC64)",
+            "stack+N is N bytes above the stack pointer at the call: doubleword d of the parameters is at \
+             stack+48+8d, the first eight in r3 to r10",
+        ),
         Conv::N64 => (
             "MIPS n64",
             "stack+N is N bytes above the stack pointer at the call: eight positions in registers, then \
@@ -148,7 +153,9 @@ fn variadic_rule(conv: Conv) -> &'static str {
              (and a copy in its xmm register)"
         }
         Conv::Lp64d | Conv::La64 => "in the integer registers left, floats as their bits, then on the stack",
-        Conv::Elfv2 => "in the doublewords after the named ones; a double also goes in the next float register",
+        Conv::Elfv2 | Conv::Elfv1 => {
+            "in the doublewords after the named ones; a double also goes in the next float register"
+        }
         Conv::N64 => "in the positions left, floats as their bits in integer registers, then on the stack",
         Conv::V9 => "in the positions left, floats as their bits in integer registers, then on the stack",
         Conv::I386 => "on the stack after the named ones, as named arguments of their types (float promoted to double)",
@@ -898,8 +905,9 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                 c => out_of(c, &sig.ret, types, vec!["r0".into()], false),
             };
         }
-        Conv::Elfv2 => {
+        Conv::Elfv2 | Conv::Elfv1 => {
             // Each value has its doubleword, or the next float register.
+            let header = if conv == Conv::Elfv1 { 48 } else { 32 };
             let mut k = usize::from(mapped.sret);
             let mut float = 0;
             for (i, c) in mapped.params.iter().enumerate() {
@@ -910,7 +918,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                         k += 1;
                         match d {
                             Some(d) if d < 8 => format!("r{}", 3 + d),
-                            Some(d) => format!("stack+{}", 32 + 8 * d),
+                            Some(d) => format!("stack+{}", header + 8 * d),
                             None => {
                                 float += 1;
                                 format!("f{float}")

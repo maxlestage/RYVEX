@@ -28,7 +28,8 @@ a note says where RYVEX does not follow the C convention.
                  -e 'struct p { double x, y; }; struct p f(struct p, long);'
   FUNCTION       the function to explain (default: each function the source itself names)
   --target T     x86_64, aarch64, riscv64, loongarch64, ppc64le, ppc64, mips64el, mips64, s390x,
-                 sparc64, i686, riscv32, armv7 (Linux), x86_64-macos, aarch64-macos,
+                 sparc64, i686, riscv32, armv7 (Linux), ppc64-elfv1 (glibc's big-endian PowerPC64;
+                 --check compares the lowerings only), x86_64-macos, aarch64-macos,
                  x86_64-windows, aarch64-windows
                  (default: this machine)
   --all-targets  every target: a table, one row for each, one column for each argument

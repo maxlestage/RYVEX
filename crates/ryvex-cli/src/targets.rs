@@ -1,6 +1,6 @@
 //! The backends RYVEX has, by architecture.
 
-use ryvex_codegen::{Arch, Backend, Error, Os, Result, Target};
+use ryvex_codegen::{Abi, Arch, Backend, Error, Os, Result, Target};
 use ryvex_ir::Module;
 
 /// Compiles a module: a static executable, or with `object` a relocatable
@@ -44,6 +44,9 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
 /// them: the module is put together from them).
 pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Object> {
     let (os, arch) = (target.os, target.arch);
+    if target.abi == Abi::Elfv1 {
+        return ryvex_ppc64::Ppc64Elfv1.compile(m);
+    }
     match (os, arch) {
         (_, Arch::Wasm32) => {
             Ok(ryvex_codegen::Object { arch, os, functions: ryvex_wasm::compile_functions(m)?, data: vec![] })
@@ -71,8 +74,15 @@ pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Ob
 /// Linux gets ELF and RYVEX's own static executables; macOS gets Mach-O, its
 /// executables linked by `ld64.lld` against libSystem; Windows, on x86-64
 /// and ARM64, gets COFF objects and PE32+ executables RYVEX links itself,
-/// against kernel32 (and bcrypt for random bytes) only.
+/// against kernel32 (and bcrypt for random bytes) only. Big-endian
+/// PowerPC64 in ELFv1 gets objects only, for GNU ld.
 pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> {
+    if target.abi == Abi::Elfv1 {
+        return match object {
+            true => ryvex_codegen::elf::write_object(&ryvex_ppc64::Ppc64Elfv1.compile(m)?),
+            false => Err(Error(elfv1_executables(target))),
+        };
+    }
     match (target.os, target.arch, object) {
         (_, Arch::Wasm32, _) | (Os::Linux, _, _) => compile(m, target.arch, object),
         (Os::Macos, Arch::Aarch64, true) => ryvex_codegen::write_object(&ryvex_a64::A64.compile_for(m, Os::Macos)?),
@@ -85,4 +95,15 @@ pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> 
         (Os::Windows, Arch::Aarch64, false) => ryvex_a64::windows::compile_executable(m),
         _ => Err(Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
     }
+}
+
+/// Why RYVEX writes no executable for a target of ELFv1: its objects are
+/// linked by GNU ld, with the C library of the system.
+pub fn elfv1_executables(target: Target) -> String {
+    format!(
+        "{}: RYVEX writes objects of PowerPC64 ELFv1 (ryvex ir build --object, ryvex cc -c) and does not link them: \
+         link them with GNU ld (powerpc64-linux-gnu-ld, or the cc of a big-endian PowerPC64 glibc); the executables \
+         RYVEX links itself are ELFv2 (--target ppc64)",
+        target.name()
+    )
 }

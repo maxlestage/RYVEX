@@ -126,6 +126,7 @@ pub mod consts {
     pub const RYVEX_ARCH_I686: u32 = 11;
     pub const RYVEX_ARCH_RISCV32: u32 = 12;
     pub const RYVEX_ARCH_ARMV7: u32 = 13;
+    pub const RYVEX_ARCH_PPC64_ELFV1: u32 = 14;
     // ryvex_opt_level_t
     pub const RYVEX_O0: u32 = 0;
     pub const RYVEX_O1: u32 = 1;
@@ -180,7 +181,10 @@ mod header {
         check("RYVEX_FCMP_", &FCONDS, |x| x.name().into());
         check("RYVEX_CAST_", &CASTS, |x| x.name().into());
         check("RYVEX_SYS_", &SYSOPS, |x| x.name().into());
-        check("RYVEX_ARCH_", &ARCHS, |x| x.name().into());
+        check("RYVEX_ARCH_", &ARCHS, |x| match x.abi {
+            ryvex_sdk::codegen::Abi::Elfv1 => format!("{}_elfv1", x.arch.name()),
+            _ => x.arch.name().into(),
+        });
         check("RYVEX_LINKAGE_", &LINKAGES, |x| format!("{x:?}").to_ascii_lowercase());
         check("RYVEX_O", &LEVELS, |x| format!("{x:?}")[1..].to_string());
     }

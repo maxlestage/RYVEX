@@ -329,7 +329,7 @@
 //! refused, and [`va_arg_refused`] refuses `va_arg` of one.
 
 use crate::types::{IntKind, Type, Types};
-use ryvex_codegen::{Arch, Os, Target};
+use ryvex_codegen::{Abi, Arch, Os, Target};
 use ryvex_ir::Type as T;
 
 /// The C calling convention of a target.
@@ -351,6 +351,9 @@ pub enum Conv {
     La64,
     /// PowerPC64 ELFv2, in either byte order.
     Elfv2,
+    /// PowerPC64 ELFv1, big-endian (glibc): as ELFv2 but that no aggregate
+    /// goes in float registers and every aggregate is returned in memory.
+    Elfv1,
     /// MIPS n64, in either byte order.
     N64,
     /// s390x.
@@ -376,6 +379,7 @@ impl Conv {
             (Arch::Aarch64, Os::Windows) => Some(Conv::WinArm64),
             (Arch::Riscv64, Os::Linux) => Some(Conv::Lp64d),
             (Arch::Loongarch64, Os::Linux) => Some(Conv::La64),
+            (Arch::Ppc64, Os::Linux) if target.abi == Abi::Elfv1 => Some(Conv::Elfv1),
             (Arch::Ppc64le | Arch::Ppc64, Os::Linux) => Some(Conv::Elfv2),
             (Arch::Mips64el | Arch::Mips64, Os::Linux) => Some(Conv::N64),
             (Arch::S390x, Os::Linux) => Some(Conv::S390x),
@@ -400,6 +404,7 @@ impl Conv {
                 | Conv::Lp64d
                 | Conv::La64
                 | Conv::Elfv2
+                | Conv::Elfv1
                 | Conv::N64
                 | Conv::V9
                 | Conv::I386
@@ -452,7 +457,7 @@ impl Conv {
     /// every signature the front-end accepts but those [`Sig::c_abi`]
     /// names: the Linux targets but x86-64 and AArch64.
     fn exact(self) -> bool {
-        matches!(self, Conv::Lp64d | Conv::La64 | Conv::Elfv2 | Conv::N64 | Conv::S390x | Conv::V9)
+        matches!(self, Conv::Lp64d | Conv::La64 | Conv::Elfv2 | Conv::Elfv1 | Conv::N64 | Conv::S390x | Conv::V9)
     }
 }
 
@@ -461,8 +466,9 @@ impl Conv {
 /// compilers of the system another type: on Linux, x86-64 and i686 (the
 /// 80-bit type of x87), AArch64 and RISC-V 32 (binary128). `None` where
 /// the two agree (Windows, macOS on Apple Silicon, ARMv7, big-endian
-/// PowerPC64 as musl has it), where RYVEX has binary128 too, and on s390x
-/// and little-endian PowerPC64, whose C library has the 64-bit type as an
+/// PowerPC64 in ELFv2 as musl has it), where RYVEX has binary128 too, and on
+/// s390x and PowerPC64 with glibc (little-endian, and big-endian in ELFv1),
+/// whose C library has the 64-bit type as an
 /// option it chooses when the compiler says so (its headers then call the
 /// functions for `double`, as with GCC's `-mlong-double-64`). macOS on
 /// x86-64 has the 80-bit type, but the headers of RYVEX give its functions
@@ -596,7 +602,7 @@ pub fn scalar(t: &Type) -> T {
 /// of the IR does not promise for an `unsigned int`.
 fn scalar_for(t: &Type, conv: Conv) -> T {
     match (conv, t) {
-        (Conv::Elfv2 | Conv::S390x | Conv::V9, Type::Int(..)) => T::I64,
+        (Conv::Elfv2 | Conv::Elfv1 | Conv::S390x | Conv::V9, Type::Int(..)) => T::I64,
         _ => scalar(t),
     }
 }
@@ -661,7 +667,7 @@ fn arg_regs(conv: Conv) -> (usize, usize) {
     match conv {
         Conv::SysV => (6, 8),
         Conv::Win64 => (4, 4),
-        Conv::Elfv2 => (8, 13),
+        Conv::Elfv2 | Conv::Elfv1 => (8, 13),
         Conv::S390x => (5, 4),
         Conv::V9 => (6, 16),
         Conv::I386 => (0, 0),
@@ -704,6 +710,32 @@ fn homogeneous(t: &Type, types: &Types) -> Option<(T, u64)> {
     let n = count(t, types, &mut base)?;
     let base = base?;
     ((1..=8).contains(&n) && types.size(t) == n * base.bytes() as u64).then_some((base, n))
+}
+
+/// The members of an aggregate that PowerPC64 passes in float registers:
+/// those of a homogeneous aggregate in ELFv2; in ELFv1 the `float` or the
+/// `double` alone in a structure, a union or an array of one, which goes
+/// where that scalar would (GCC's type of such an aggregate is that of its
+/// member, and clang does the same).
+fn powerpc_floats(t: &Type, conv: Conv, types: &Types) -> Option<(T, u64)> {
+    fn single(t: &Type, types: &Types) -> Option<T> {
+        match t {
+            Type::Record(id) => {
+                let r = types.record(*id);
+                if r.fields.len() != 1 || r.fields[0].bits.is_some() {
+                    return None;
+                }
+                single(&r.fields[0].ty, types).filter(|f| types.size(t) == f.bytes() as u64)
+            }
+            Type::Array(e, Some(1)) => single(e, types),
+            Type::Float | Type::Double(_) => Some(mem_type(t)),
+            _ => None,
+        }
+    }
+    match conv {
+        Conv::Elfv2 => homogeneous(t, types),
+        _ => single(t, types).filter(|_| t.is_record()).map(|base| (base, 1)),
+    }
 }
 
 /// s390x: the type of the one `float` or `double` a structure holds and is,
@@ -910,12 +942,16 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             }
             (int_pieces(), aligned())
         }
-        Conv::Elfv2 => {
-            // The members of a homogeneous aggregate go in float registers;
-            // among variable arguments, [`signature`] adds them to the
-            // doublewords.
+        Conv::Elfv2 | Conv::Elfv1 => {
+            // ELFv1 returns every aggregate in memory.
+            if ret && conv == Conv::Elfv1 {
+                return (Class::Indirect, None);
+            }
+            // The members of a homogeneous aggregate (ELFv2), or the float
+            // alone in one (ELFv1), go in float registers; among variable
+            // arguments, [`signature`] adds them to the doublewords.
             if pass != Pass::Variable
-                && let Some((base, n)) = homogeneous(t, types)
+                && let Some((base, n)) = powerpc_floats(t, conv, types)
             {
                 return (Class::Pieces((0..n as u32).map(|i| (base, i * base.bytes())).collect()), None);
             }
@@ -1553,7 +1589,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
     // MIPS, PowerPC and SPARC the first counts positions, in registers or
     // not.
     let (mut ni, mut nf, mut ns) = (usize::from(sret), 0usize, 0usize);
-    let positions = matches!(conv, Conv::N64 | Conv::Elfv2 | Conv::V9);
+    let positions = matches!(conv, Conv::N64 | Conv::Elfv2 | Conv::Elfv1 | Conv::V9);
     let mut doublewords: Vec<Option<usize>> = if sret { vec![Some(0)] } else { vec![] };
     let (mut classes, mut pads) = (vec![], vec![]);
     for (i, p) in params.iter().enumerate() {
@@ -1601,12 +1637,12 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
             }
         };
         match conv {
-            Conv::Elfv2 => {
+            Conv::Elfv2 | Conv::Elfv1 => {
                 let size = types.size(p);
                 let left = fprs - nf;
                 // Big-endian: a variable `float` alone in a structure, at the
                 // end of its doubleword, and in a float register.
-                if variable && c == Class::Right(4) && homogeneous(p, types).is_some() {
+                if variable && c == Class::Right(4) && powerpc_floats(p, conv, types).is_some() {
                     c = Class::Pieces(vec![(T::I32, 0)]);
                 }
                 match &c {
@@ -1663,7 +1699,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
                     Class::Pieces(images) => {
                         let mut pieces = images.clone();
                         doublewords.extend((0..images.len()).map(|d| Some(ni + d)));
-                        if variable && let Some((base, n)) = homogeneous(p, types) {
+                        if variable && let Some((base, n)) = powerpc_floats(p, conv, types) {
                             let k = (n as usize).min(left);
                             pieces.extend((0..k as u32).map(|j| (base, j * base.bytes())));
                             doublewords.extend(std::iter::repeat_n(None, k));
@@ -1742,7 +1778,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
     }
     let named_values = ir.len() - usize::from(sret);
     let (mut order, mut ir_params) = (vec![], ir);
-    if conv == Conv::Elfv2 {
+    if matches!(conv, Conv::Elfv2 | Conv::Elfv1) {
         order = elfv2_order(&doublewords, ni, ni);
         let natural = ir_params.clone();
         for (k, &at) in order.iter().enumerate() {
@@ -2823,7 +2859,7 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
         let order = (0..values).collect();
         return Words { params, first: values, count, order, word: T::I32, layout, size, start, odd: false };
     }
-    if conv == Conv::Elfv2 {
+    if matches!(conv, Conv::Elfv2 | Conv::Elfv1) {
         let first = named.regs_used.0;
         let end = first.max(8) + VA_STACK_WORDS;
         let order = elfv2_order(&named.doublewords, first, end);
@@ -3092,6 +3128,42 @@ mod tests {
         let sig = signature(&[LONG, float], &INT, conv, &t, Some(1), false);
         assert_eq!(sig.params[1], Class::Pieces(vec![(T::I32, 0), (T::F32, 0)]));
         assert!(!va_arg_indirect(&three, conv, &t) && sig.c_abi.is_none());
+    }
+
+    /// ELFv1, glibc's on big-endian PowerPC64: as ELFv2 but that a
+    /// structure of floats travels as its doublewords, and that every
+    /// structure is returned in memory.
+    #[test]
+    fn powerpc_elfv1() {
+        assert_eq!(Conv::of(Target::PPC64_ELFV1), Some(Conv::Elfv1));
+        assert_eq!(Conv::of(Target::new(Arch::Ppc64, Os::Linux)), Some(Conv::Elfv2));
+        let mut t = Types { big_endian: true, ..Types::default() };
+        let conv = Conv::Elfv1;
+        let floats = rec(&mut t, vec![Type::Float, Type::Float]);
+        let float = rec(&mut t, vec![Type::Float]);
+        let three = rec(&mut t, vec![Type::Array(std::rc::Rc::new(Type::char_type(false)), Some(3))]);
+        for pass in [Pass::Named, Pass::Variable] {
+            assert_eq!(classify(&floats, conv, &t, pass).0, Class::Pieces(vec![(T::I64, 0)]));
+            assert_eq!(classify(&three, conv, &t, pass).0, Class::Right(3));
+        }
+        // A float alone in a structure goes as a float would.
+        assert_eq!(classify(&float, conv, &t, Pass::Named).0, Class::Pieces(vec![(T::F32, 0)]));
+        for result in [&floats, &float, &three] {
+            assert_eq!(classify(result, conv, &t, Pass::Result).0, Class::Indirect);
+        }
+        let sig = signature(&[floats.clone(), DOUBLE, float.clone()], &floats, conv, &t, None, false);
+        assert!(sig.sret && sig.c_abi.is_none());
+        assert_eq!(sig.params[0], Class::Pieces(vec![(T::I64, 0)]));
+        assert_eq!(sig.params[2], Class::Pieces(vec![(T::F32, 0)]));
+        assert_eq!(sig.regs_used, (4, 2));
+        // Among variable arguments: at the end of its doubleword, and in a
+        // float register.
+        let sig = signature(&[LONG, float], &INT, conv, &t, Some(1), false);
+        assert_eq!(sig.params[1], Class::Pieces(vec![(T::I32, 0), (T::F32, 0)]));
+        // Scalars as in ELFv2.
+        let sig = signature(&[INT, Type::Float, LONG], &DOUBLE, conv, &t, None, false);
+        let v2 = signature(&[INT, Type::Float, LONG], &DOUBLE, Conv::Elfv2, &t, None, false);
+        assert_eq!((sig.ir_params, sig.order, sig.ir_ret), (v2.ir_params, v2.order, v2.ir_ret));
     }
 
     #[test]
