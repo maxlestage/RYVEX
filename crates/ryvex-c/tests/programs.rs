@@ -142,11 +142,14 @@ fn programs() -> Vec<Program> {
     out
 }
 
-/// The program compiled by its reference compiler, run.
+/// The program compiled by its reference compiler, run. The reference is
+/// asked for the C17 of GNU, the language ryvex-c compiles: a compiler that
+/// defaults to C23 (GCC 15 and later) reads `int f();` as a prototype
+/// without parameters and refuses the old-style definitions of the tests.
 fn reference(p: &Program, dir: &TempDir) -> Result<Outcome, String> {
     let exe = dir.path(&format!("{}.ref", p.name));
     let src = p.path.to_str().unwrap();
-    run_tool(p.reference, &["-O0", "-w", src, "-o", exe.to_str().unwrap(), "-lm"])?;
+    run_tool(p.reference, &["-std=gnu17", "-O0", "-w", src, "-o", exe.to_str().unwrap(), "-lm"])?;
     run_exe(None, &exe)
 }
 
