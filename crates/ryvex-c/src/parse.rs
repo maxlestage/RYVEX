@@ -258,8 +258,8 @@ pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
 }
 
 /// Whether plain `char` is signed: on macOS and Windows, and on Linux for
-/// x86-64, i686, LoongArch, MIPS and SPARC. AArch64, RISC-V, PowerPC and
-/// s390x have it unsigned there.
+/// x86-64, i686, LoongArch, MIPS and SPARC. AArch64, ARMv7, RISC-V, PowerPC
+/// and s390x have it unsigned there.
 pub fn char_is_signed(target: Target) -> bool {
     target.os != Os::Linux
         || matches!(
@@ -311,7 +311,7 @@ impl Parser {
             types: Types {
                 ms_layout: os == Os::Windows,
                 big_endian: arch.byte_order() == ryvex_ir::ByteOrder::Big,
-                ilp32: matches!(arch, Arch::I686 | Arch::Riscv32),
+                ilp32: matches!(arch, Arch::I686 | Arch::Riscv32 | Arch::Armv7),
                 align_cap: if arch == Arch::I686 { 4 } else { 0 },
                 ..Types::default()
             },
@@ -444,7 +444,7 @@ impl Parser {
         self.os == Os::Windows
     }
 
-    /// Whether `long` has 32 bits: LLP64, and ILP32 (i686, RISC-V 32), where
+    /// Whether `long` has 32 bits: LLP64, and ILP32 (i686, RISC-V 32, ARMv7), where
     /// pointers have 32 bits too.
     fn long32(&self) -> bool {
         self.llp64() || self.types.ilp32

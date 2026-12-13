@@ -459,7 +459,7 @@ pub fn predefined(target: Target) -> String {
     // The data model: LP64, with the 64-bit types of each system, LLP64, or
     // ILP32 for the 32-bit Linux targets, whose fast types are those of the
     // GNU C library there.
-    let ilp32 = matches!(arch, Arch::I686 | Arch::Riscv32);
+    let ilp32 = matches!(arch, Arch::I686 | Arch::Riscv32 | Arch::Armv7);
     if ilp32 {
         for (from, to) in [
             ("__SIZEOF_POINTER__ 8", "__SIZEOF_POINTER__ 4"),
@@ -621,7 +621,7 @@ pub fn predefined(target: Target) -> String {
         Os::Windows => "",
     });
     // `wchar_t` and `wint_t`: 16 bits of UTF-16 on Windows, a signed int on
-    // macOS; on Linux, an int that AArch64 makes unsigned.
+    // macOS; on Linux, an int that AArch64 and ARMv7 make unsigned.
     s.push_str(match (os, arch) {
         (Os::Windows, _) => {
             "#define __SIZEOF_WCHAR_T__ 2
@@ -651,7 +651,7 @@ pub fn predefined(target: Target) -> String {
 #define __WINT_WIDTH__ 32
 "
         }
-        (Os::Linux, Arch::Aarch64) => {
+        (Os::Linux, Arch::Aarch64 | Arch::Armv7) => {
             "#define __SIZEOF_WCHAR_T__ 4
 #define __SIZEOF_WINT_T__ 4
 #define __WCHAR_TYPE__ unsigned int
@@ -681,8 +681,8 @@ pub fn predefined(target: Target) -> String {
 "
         }
     });
-    // Plain `char` is unsigned on Linux for AArch64, RISC-V, PowerPC and
-    // s390x (signed on SPARC); macOS and Windows have it signed on every
+    // Plain `char` is unsigned on Linux for AArch64, ARMv7, RISC-V, PowerPC
+    // and s390x (signed on SPARC); macOS and Windows have it signed on every
     // architecture.
     if !crate::parse::char_is_signed(target) {
         s.push_str("#define __CHAR_UNSIGNED__ 1\n");
@@ -744,8 +744,29 @@ pub fn predefined(target: Target) -> String {
 #define __riscv_fsqrt 1
 ",
         ),
-        // Refused before the preprocessor runs (no C convention of ARMv7 yet).
-        Arch::Armv7 => s.push_str("#define __arm__ 1\n#define __ARM_ARCH 7\n#define __ARM_PCS_VFP 1\n"),
+        // ARMv7-A in the A32 instruction set, with VFPv3-D16 and the
+        // hard-float EABI, which the backend compiles for.
+        Arch::Armv7 => s.push_str(
+            "#define __arm__ 1
+#define __arm 1
+#define __ARMEL__ 1
+#define __ARM_ARCH 7
+#define __ARM_ARCH_7A__ 1
+#define __ARM_ARCH_PROFILE 'A'
+#define __ARM_ARCH_ISA_ARM 1
+#define __ARM_32BIT_STATE 1
+#define __ARM_EABI__ 1
+#define __APCS_32__ 1
+#define __ARM_PCS 1
+#define __ARM_PCS_VFP 1
+#define __VFP_FP__ 1
+#define __ARM_VFPV2__ 1
+#define __ARM_VFPV3__ 1
+#define __ARM_FP 0xc
+#define __ARM_SIZEOF_MINIMAL_ENUM 4
+#define __ARM_SIZEOF_WCHAR_T 4
+",
+        ),
         Arch::Riscv64 | Arch::Wasm32 => s.push_str(
             "#define __riscv 1
 #define __riscv_xlen 64

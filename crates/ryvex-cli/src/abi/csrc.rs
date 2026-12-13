@@ -168,6 +168,9 @@ impl Writer<'_> {
             }
             natural = f.offset + self.types.size(&f.ty);
         }
+        // A packed structure whose members all are where they would be
+        // anyway: only its alignment says so.
+        packed |= r.align < max_align;
         let mut text = String::new();
         if packed {
             let _ = writeln!(text, "#pragma pack(push, {})", r.align);

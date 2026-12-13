@@ -80,6 +80,9 @@ fn triple(target: Target) -> (&'static str, &'static [&'static str]) {
         (_, Arch::Riscv32) => {
             ("riscv32-unknown-linux-gnu", &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"])
         }
+        (_, Arch::Armv7) => {
+            ("armv7-unknown-linux-gnueabihf", &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"])
+        }
         _ => ("x86_64-linux-gnu", &["-fno-pic"]),
     }
 }
@@ -160,7 +163,8 @@ fn backend(arch: Arch, m: &ryvex_ir::Module) -> ryvex_codegen::Result<ryvex_code
         Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
         Arch::I686 => ryvex_x86::I686.compile(m),
         Arch::Riscv32 => ryvex_rv32::Rv32.compile(m),
-        Arch::Wasm32 | Arch::Armv7 => Err(ryvex_codegen::Error(format!("no C for {}", arch.name()))),
+        Arch::Armv7 => ryvex_armv7::Armv7.compile(m),
+        Arch::Wasm32 => Err(ryvex_codegen::Error(format!("no C for {}", arch.name()))),
     }
 }
 
@@ -178,20 +182,24 @@ fn start(arch: Arch) -> ryvex_codegen::CompiledFunction {
         Arch::Sparc64 => ryvex_sparc64::start(true),
         Arch::I686 => ryvex_x86::start(true),
         Arch::Riscv32 => ryvex_rv32::start(true),
+        Arch::Armv7 => ryvex_armv7::start(true),
         _ => ryvex_x64::start(true),
     }
 }
 
 /// What the programs need besides the two sides, which no C library gives
 /// them: the copies of memory a compiler may call (the runtime of RYVEX,
-/// with the `size_t` of 32 bits of the C library on i686 and RISC-V 32),
-/// and on Linux the entry.
+/// with the `size_t` of 32 bits of the C library on i686, RISC-V 32 and
+/// ARMv7), the run-time ABI of ARM on ARMv7, and on Linux the entry.
 fn support(target: Target) -> Result<Option<Vec<u8>>, String> {
     let mut rt = if target.arch.data_layout().pointer_bytes == 4 {
         ryvex_codegen::runtime::module_32()
     } else {
         ryvex_codegen::runtime::module()
     };
+    if target.arch == Arch::Armv7 {
+        rt.functions.extend(ryvex_armv7::aeabi().functions);
+    }
     for f in &mut rt.functions {
         f.linkage = Linkage::Export;
     }
@@ -245,6 +253,7 @@ fn runner(target: Target) -> Result<Runner, String> {
             }
             let qemu = match target.arch {
                 Arch::I686 => "qemu-i386".to_string(),
+                Arch::Armv7 => "qemu-arm".to_string(),
                 arch => format!("qemu-{}", arch.name()),
             };
             Ok(if have(&qemu) { Runner::Linux(Some(qemu)) } else { Runner::LinuxLinkOnly(format!("no {qemu}")) })

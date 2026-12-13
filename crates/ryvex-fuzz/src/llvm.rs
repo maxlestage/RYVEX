@@ -68,8 +68,9 @@ const fn machine(
 /// with a `long double` of 64 bits, as RYVEX does; the code of clang wants
 /// a TOC pointer on PowerPC, which the linker gives each call without the
 /// instructions of POWER10 that qemu lacks. RISC-V 32 has the ILP32D
-/// convention.
-pub static MACHINES: [Machine; 12] = [
+/// convention, ARMv7 the hard-float EABI (AAPCS-VFP) in the A32 instruction
+/// set.
+pub static MACHINES: [Machine; 13] = [
     machine("x86_64", Arch::X86_64, "x86_64-linux-gnu", &["-fno-pic"], &[]),
     machine("aarch64", Arch::Aarch64, "aarch64-linux-gnu", &["-fno-pic"], &[]),
     machine("riscv64", Arch::Riscv64, "riscv64-linux-gnu", &["-fno-pic", "-mno-relax"], &[]),
@@ -94,6 +95,13 @@ pub static MACHINES: [Machine; 12] = [
         &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"],
         &[],
     ),
+    machine(
+        "armv7",
+        Arch::Armv7,
+        "armv7-unknown-linux-gnueabihf",
+        &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
+        &[],
+    ),
 ];
 
 impl Machine {
@@ -105,6 +113,7 @@ impl Machine {
             "ppc64" => "powerpc64",
             "loong64" => "loongarch64",
             "i386" | "x86" => "i686",
+            "arm" | "armv7l" | "armhf" => "armv7",
             n => n,
         };
         MACHINES.iter().find(|m| m.name == name)
@@ -118,7 +127,7 @@ impl Machine {
         self.target().is_host()
     }
 
-    /// Whether its pointers have 32 bits (i686, RISC-V 32): `long` and
+    /// Whether its pointers have 32 bits (i686, RISC-V 32, ARMv7): `long` and
     /// `size_t` too, and LLVM IR is not imported for it.
     pub fn ilp32(&self) -> bool {
         self.arch.pointer_bits() == 32
@@ -138,6 +147,7 @@ impl Machine {
             Arch::S390x => ryvex_s390x::S390x.compile(m),
             Arch::I686 => ryvex_x86::I686.compile(m),
             Arch::Riscv32 => ryvex_rv32::Rv32.compile(m),
+            Arch::Armv7 => ryvex_armv7::Armv7.compile(m),
             _ => ryvex_sparc64::Sparc64.compile(m),
         }
     }
@@ -156,6 +166,7 @@ impl Machine {
             Arch::S390x => ryvex_s390x::start(true),
             Arch::I686 => ryvex_x86::start(true),
             Arch::Riscv32 => ryvex_rv32::start(true),
+            Arch::Armv7 => ryvex_armv7::start(true),
             _ => ryvex_sparc64::start(true),
         }
     }
@@ -165,9 +176,14 @@ impl Machine {
     /// system, and the functions of the runtime of RYVEX (`memcpy`...). On
     /// the targets of 32 bits, `write` and the runtime take a `size_t` of 32
     /// bits, and the functions of 64-bit integers clang calls there (those
-    /// of compiler-rt or libgcc) are written in the IR.
+    /// of compiler-rt or libgcc; on ARMv7, those of its run-time ABI,
+    /// [`ryvex_armv7::aeabi`]) are written in the IR.
     fn support(&self) -> Result<Vec<u8>, String> {
         let mut system = if self.ilp32() { system32() } else { system() };
+        if self.arch == Arch::Armv7 {
+            system.functions.retain(|f| !f.name.starts_with("__"));
+            system.functions.extend(ryvex_armv7::aeabi().functions);
+        }
         let rt = if self.ilp32() { ryvex_codegen::runtime::module_32() } else { ryvex_codegen::runtime::module() };
         for f in rt.functions {
             if !system.defines(&f.name) {

@@ -416,6 +416,9 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
     }
     let named = sig.variadic.then_some(sig.params.len());
     let mapped = abi::signature(&sig.params, &sig.ret, conv, types, named, false);
+    if conv == Conv::AapcsVfp {
+        return Some(arm_shapes(sig, &mapped, types));
+    }
     let in_place = matches!(conv, Conv::SysV | Conv::Lp64d | Conv::La64 | Conv::Ilp32d);
     // x86-64: an aggregate that finds no register of the kinds it wants
     // has its pieces on the stack one after the other, which is the copy
@@ -457,6 +460,48 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
         c => shape_of(c),
     };
     Some((params, result))
+}
+
+/// ARMv7: clang's IR keeps a float a float wherever it travels (the
+/// backend of LLVM puts it on the stack, or in core registers for a function
+/// with variable arguments), passes a homogeneous aggregate as its members,
+/// any other aggregate as an array of `i32`, or of `i64` when it is aligned
+/// to 8 (the words of ryvex-c two by two), one of more than 64 bytes `byval`
+/// (a copy on the stack, whose first words LLVM puts in the core registers
+/// left, as the words of ryvex-c are), and an aggregate result of at most 4
+/// bytes as an integer.
+fn arm_shapes(sig: &Signature, mapped: &abi::Sig, types: &Types) -> (Vec<Shape>, Shape) {
+    let float_kind = |t: &Type| if t.is_float() { Kind::Float } else { Kind::Int };
+    let hfa = |t: &Type| if sig.variadic { None } else { abi::arm_hfa(t, types) };
+    let params = sig
+        .params
+        .iter()
+        .zip(&mapped.params)
+        .map(|(t, c)| match c {
+            Class::Ignore => Shape::Nothing,
+            Class::Scalar(_) => Shape::Values(vec![float_kind(t)]),
+            Class::Pieces(_) => match hfa(t) {
+                Some((_, n)) => Shape::Values(vec![Kind::Float; n as usize]),
+                None if types.size(t) > 64 => Shape::StackCopy,
+                None => {
+                    let unit = if types.align(t) >= 8 { 8 } else { 4 };
+                    Shape::Values(vec![Kind::Int; types.size(t).div_ceil(unit) as usize])
+                }
+            },
+            c => shape_of(c),
+        })
+        .collect();
+    let result = match &mapped.ret {
+        Class::Indirect => Shape::Memory,
+        Class::Ignore => Shape::Nothing,
+        Class::Scalar(_) => Shape::Values(vec![float_kind(&sig.ret)]),
+        Class::Pieces(_) => match hfa(&sig.ret) {
+            Some((_, n)) => Shape::Values(vec![Kind::Float; n as usize]),
+            None => Shape::Values(vec![Kind::Int]),
+        },
+        c => shape_of(c),
+    };
+    (params, result)
 }
 
 #[cfg(test)]

@@ -193,7 +193,7 @@ fn every_target_in_a_table() {
     assert_eq!(code, Some(0), "{err}");
     let rows: Vec<&str> =
         out.lines().filter(|l| l.contains("-linux ") || l.contains("-macos ") || l.contains("-windows ")).collect();
-    assert_eq!(rows.len(), 16, "{out}");
+    assert_eq!(rows.len(), 17, "{out}");
     has(
         &out,
         &[
@@ -201,6 +201,7 @@ fn every_target_in_a_table() {
             "mips64-linux       $f12+$f13    $f0+$f2",
             "i686-linux         stack+4(16)  mem(&stack+0)",
             "riscv32-linux      fa0+fa1      fa0+fa1",
+            "armv7-linux        d0+d1        d0+d1",
             "x86_64-windows     &rdx         mem(&rcx)",
         ],
     );
@@ -362,11 +363,54 @@ fn the_targets_of_32_bits() {
 }
 
 #[test]
+fn armv7_hard_float() {
+    // Homogeneous aggregates in float registers, a float filling the hole
+    // a double leaves, a long long in an even pair.
+    has(
+        &explained("armv7", PAIR, &[]),
+        &[
+            "armv7-linux (AAPCS-VFP, the hard-float EABI)",
+            "p1      struct dd  16 bytes, align 8  homogeneous float aggregate in registers: bytes 0-7 in d0, bytes 8-15 in d1",
+        ],
+    );
+    has(
+        &explained(
+            "armv7",
+            "struct t3 { float a, b, c; }; struct t3 g(double a, float b, struct t3 c, float d, long long e, int f);",
+            &[],
+        ),
+        &[
+            "floating point: d0",
+            "floating point: s2",
+            "bytes 0-3 in s3",
+            "integer: r0:r1",
+            "integer: r2",
+            "in s0, bytes 4-7 in s1",
+        ],
+    );
+    // Other aggregates in words, from an even register when aligned to 8,
+    // split with the stack; a result of more than 4 bytes in memory.
+    has(
+        &explained("armv7", THREE, &[]),
+        &["bytes 0-3 in r1, bytes 4-7 in r2, bytes 8-11 in r3", "integer: stack+0", "address of the result in r0"],
+    );
+    has(
+        &explained("armv7", MIXED, &[]),
+        &["bytes 0-3 in r2, bytes 4-7 in r3, bytes 8-11 in stack+0", "floating point: s0", "unsigned char"],
+    );
+    // Variable arguments: the base standard for the whole call.
+    has(
+        &explained("armv7", "int f(int a, long long b, ...);", &["--va", "int, long long, double"]),
+        &["integer: r2:r3", "integer: stack+8:stack+12", "stack+16:stack+20", "the base standard"],
+    );
+}
+
+#[test]
 fn ryvex_c_and_clang_agree_on_the_targets_of_32_bits() {
     let va = "int f(const char *format, ...); int g(void) { return f(\"\", 1, 2LL, 3.0, 4, 5LL, 6.0, 7LL); }";
     let structs = "struct s { char c; long long l; }; struct t { float a, b; }; struct p { double x; int y; }; \
                    struct p f(struct p, long long, float, struct s, double, char, struct t, int, long long);";
-    for target in ["i686", "riscv32"] {
+    for target in ["i686", "riscv32", "armv7"] {
         for source in [PAIR, THREE, MIXED, PRINTF, va, structs] {
             let Some((out, code)) = check(target, source) else { continue };
             assert_eq!(code, Some(0), "{target}:\n{out}");

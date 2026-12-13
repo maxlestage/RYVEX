@@ -1,6 +1,6 @@
 //! C for Linux on AArch64, RISC-V, LoongArch64, PowerPC64 and MIPS64 (both
 //! byte orders), s390x and SPARC64, run under qemu, and on i686 (natively
-//! on an x86-64 host, else under qemu) and RISC-V 32:
+//! on an x86-64 host, else under qemu), RISC-V 32 and ARMv7:
 //!
 //! - the calling convention of each at work between ryvex-c and clang: the
 //!   two sides of `abi/abi.c` and of `abi/registers.c`, compiled by ryvex-c
@@ -15,7 +15,10 @@
 //!   byte order of `<endian.h>`, the sign of `char`, the sizes.
 //!
 //! `long double` is left out of these programs (`-DWIDE=double`): the
-//! targets have one of 128 bits, ryvex-c one of 64. On SPARC64 the
+//! targets have one of 128 bits, ryvex-c one of 64 (ARMv7 has one of 64
+//! bits too). The programs of clang for ARMv7 call the run-time ABI of ARM
+//! for their divisions, which RYVEX writes in the IR
+//! ([`ryvex_armv7::aeabi`]). On SPARC64 the
 //! structures with a float and an integer in one doubleword, which RYVEX
 //! refuses, have integers in the place of their floats, and structures of
 //! doubles stand in for those of floats among variable arguments, which
@@ -128,6 +131,14 @@ const RISCV32: Machine = Machine {
     flags: &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"],
     link: &[],
 };
+/// ARMv7-A in the A32 instruction set, VFPv3-D16, the hard-float EABI.
+const ARMV7: Machine = Machine {
+    arch: Arch::Armv7,
+    triple: "armv7-unknown-linux-gnueabihf",
+    qemu: "qemu-arm",
+    flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
+    link: &[],
+};
 
 fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
@@ -159,6 +170,7 @@ impl Machine {
             Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
             Arch::I686 => ryvex_x86::I686.compile(m),
             Arch::Riscv32 => ryvex_rv32::Rv32.compile(m),
+            Arch::Armv7 => ryvex_armv7::Armv7.compile(m),
             _ => ryvex_s390x::S390x.compile(m),
         }
         .unwrap_or_else(|e| panic!("{}: backend: {e}", self.name()))
@@ -178,6 +190,7 @@ impl Machine {
             Arch::Sparc64 => ryvex_sparc64::start(true),
             Arch::I686 => ryvex_x86::start(true),
             Arch::Riscv32 => ryvex_rv32::start(true),
+            Arch::Armv7 => ryvex_armv7::start(true),
             _ => ryvex_s390x::start(true),
         }
     }
@@ -225,7 +238,7 @@ impl Machine {
 
     /// Whether pointers have 32 bits: `long` and `size_t` too.
     fn ilp32(self) -> bool {
-        matches!(self.arch, Arch::I686 | Arch::Riscv32)
+        matches!(self.arch, Arch::I686 | Arch::Riscv32 | Arch::Armv7)
     }
 
     /// What a program needs where there is no C library: the entry, which
@@ -252,7 +265,9 @@ b0:
 "#,
         ))
         .unwrap();
-        if self.ilp32() {
+        if self.arch == Arch::Armv7 {
+            system.functions.extend(ryvex_armv7::aeabi().functions);
+        } else if self.ilp32() {
             system.functions.extend(parse::module(&int64_support()).unwrap().functions);
         }
         // Every function of the runtime, whether this module calls it or
@@ -436,7 +451,7 @@ _Static_assert(INT64_MAX == 0x7fffffffffffffffLL && SIZE_MAX == 0xffffffffu && L
 _Static_assert(sizeof(long) == 8 && sizeof(void *) == 8 && sizeof(size_t) == 8, "LP64");
 _Static_assert(__WORDSIZE == 64 && sizeof(off_t) == 8 && sizeof(int64_t) == 8, "words");
 #endif
-_Static_assert(sizeof(wchar_t) == 4 && (wchar_t)-1 < 0, "wchar_t");
+_Static_assert(sizeof(wchar_t) == 4 && ((wchar_t)-1 < 0) == !UNSIGNED_WCHAR, "wchar_t");
 _Static_assert(sizeof(long double) == 8, "long double");
 #if ('\xff' < 0) != SIGNED || ('\377' < 0) != SIGNED || 'a' != 97
 #error a character constant in the preprocessor
@@ -450,6 +465,7 @@ _Static_assert(sizeof(long double) == 8, "long double");
 "#;
     // (target, big-endian, signed char)
     for (m, big, signed) in [
+        (ARMV7, false, false),
         (I686, false, true),
         (RISCV32, false, false),
         (RISCV64, false, false),
@@ -465,6 +481,7 @@ _Static_assert(sizeof(long double) == 8, "long double");
             format!("BIG={}", u8::from(big)),
             format!("SIGNED={}", u8::from(signed)),
             format!("ILP32={}", u8::from(m.ilp32())),
+            format!("UNSIGNED_WCHAR={}", u8::from(m.arch == Arch::Armv7)),
         ];
         let defines: Vec<&str> = defines.iter().map(String::as_str).collect();
         ryvex_c::compile_str("headers.c", text, &m.options(Level::O0, &defines))
@@ -500,6 +517,11 @@ fn ryvex_c_and_clang_pass_variable_structures_on_i686() {
 #[test]
 fn ryvex_c_and_clang_pass_variable_structures_on_riscv32() {
     variable_structures(RISCV32);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_variable_structures_on_armv7() {
+    variable_structures(ARMV7);
 }
 
 #[test]
@@ -555,4 +577,9 @@ fn ryvex_c_and_clang_call_each_other_on_i686() {
 #[test]
 fn ryvex_c_and_clang_call_each_other_on_riscv32() {
     calling_convention(RISCV32);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_armv7() {
+    calling_convention(ARMV7);
 }

@@ -110,7 +110,7 @@ Options of build:
                    i686 (32-bit x86, ELF32; files of the RYVEX IR only, C through ryvex cc),
                    riscv32 (RV32IMAFD, ELF32; files of the RYVEX IR only, C through ryvex cc),
                    armv7 (ARMv7-A, VFPv3-D16, hard float, ELF32; files of the RYVEX
-                   IR only), wasm32;
+                   IR only, C through ryvex cc), wasm32;
                    or an architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),

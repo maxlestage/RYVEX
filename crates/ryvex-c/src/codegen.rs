@@ -279,7 +279,7 @@ struct FnGen<'a> {
     ret_class: Class,
     va: Option<VaSave>,
     /// Where `va_list` is a pointer: the variable arguments the function
-    /// received, saved as 8-byte words (4-byte ones on i686 and RISC-V 32):
+    /// received, saved as 8-byte words (4-byte ones on i686, RISC-V 32 and ARMv7):
     /// where `va_start` points.
     va_words: Option<Value>,
     extra_data: Vec<Data>,
@@ -699,7 +699,10 @@ impl<'a> FnGen<'a> {
         let fty = def.ty.clone();
         let entry = self.func.add_block();
         self.cur = entry;
-        let named = (fty.variadic && self.conv.variadic_all_integers()).then_some(fty.params.len());
+        // Windows on ARM64 and ARMv7 pass the named parameters of a function
+        // with variable arguments otherwise than those of the others.
+        let all_integers = self.conv.variadic_all_integers() || self.conv.variadic_base();
+        let named = (fty.variadic && all_integers).then_some(fty.params.len());
         let sig = abi::signature(&fty.params, &fty.ret, self.conv, self.types, named, false);
         self.ret_class = sig.ret.clone();
         self.func.linkage = def.linkage;
@@ -819,8 +822,9 @@ impl<'a> FnGen<'a> {
                 self.cast_ir(CastOp::Bitcast, i, T::F32)
             }
             // A float received as its bits (the functions with variable
-            // arguments of Windows on ARM64).
+            // arguments of Windows on ARM64; ARMv7).
             T::I64 if want == T::F64 => self.cast_ir(CastOp::Bitcast, v, T::F64),
+            T::I32 if want == T::F32 => self.cast_ir(CastOp::Bitcast, v, T::F32),
             T::I64 if want == T::F32 => {
                 let i = self.cast_ir(CastOp::Trunc, v, T::I32);
                 self.cast_ir(CastOp::Bitcast, i, T::F32)
@@ -1212,6 +1216,11 @@ impl<'a> FnGen<'a> {
             return v;
         }
         if have.is_float() || want.is_float() {
+            // A float as its bits (ARMv7: on the stack, and in the base
+            // standard of the functions with variable arguments).
+            if have.is_float() != want.is_float() && have.bytes() == want.bytes() {
+                return self.cast_ir(CastOp::Bitcast, v, want);
+            }
             return v;
         }
         self.resize(v, want, ty.is_signed())
@@ -2151,7 +2160,7 @@ impl<'a> FnGen<'a> {
             &fty.ret,
             self.conv,
             self.types,
-            all_integers.then_some(fty.params.len()),
+            (all_integers || self.conv.variadic_base()).then_some(fty.params.len()),
             false,
         );
         let words = abi::variadic_words(self.conv, &sig);
@@ -2223,7 +2232,7 @@ impl<'a> FnGen<'a> {
         self.call_result(call, &sig, ret_ty, sret_slot)
     }
 
-    /// [`Self::call_variadic_words`] on i686 and RISC-V 32: every argument
+    /// [`Self::call_variadic_words`] on i686, RISC-V 32 and ARMv7: every argument
     /// as the convention passes it to a function of another module
     /// ([`abi::signature`] with the variable arguments), the named ones as
     /// the parameters of the function, the others as the 4-byte words of
@@ -2553,15 +2562,21 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// i686 and RISC-V 32: the next argument is at the pointer, which moves
-    /// on by whole 4-byte words. On RISC-V 32, one of 8 bytes aligned to 8
-    /// is at the next multiple of 8, and an aggregate of more than 8 bytes
-    /// is found through the address in its word.
+    /// i686, RISC-V 32 and ARMv7: the next argument is at the pointer, which
+    /// moves on by whole 4-byte words. On RISC-V 32, one of 8 bytes aligned
+    /// to 8 is at the next multiple of 8, and an aggregate of more than 8
+    /// bytes is found through the address in its word; on ARMv7, one aligned
+    /// to 8 or more is at the next multiple of 8.
     fn va_arg_words32(&mut self, addr: Value, ty: &Type) -> RV {
         let mut p = self.load(T::Ptr, addr, 0);
         let (size, align) = (self.size(ty), self.types.align(ty));
         let indirect = self.conv == Conv::Ilp32d && ty.is_record() && size > 8;
-        if self.conv == Conv::Ilp32d && !indirect && align == 8 {
+        let align8 = match self.conv {
+            Conv::Ilp32d => !indirect && align == 8,
+            Conv::AapcsVfp => align >= 8,
+            _ => false,
+        };
+        if align8 {
             let i = self.cast_ir(CastOp::Bitcast, p, T::I64);
             let seven = self.iconst(T::I64, 7);
             let up = self.bin(IrBin::Add, i, seven);
@@ -2569,7 +2584,8 @@ impl<'a> FnGen<'a> {
             let aligned = self.bin(IrBin::And, up, mask);
             p = self.cast_ir(CastOp::Bitcast, aligned, T::Ptr);
         }
-        let step = if indirect { 4 } else { size.max(4).next_multiple_of(4) };
+        // An empty structure takes no word (it is not passed at all).
+        let step = if indirect { 4 } else { size.next_multiple_of(4) };
         let next = self.ptr_add_const(p, step as i64);
         self.store(next, addr, 0);
         if indirect {

@@ -116,7 +116,7 @@
 //! - a homogeneous aggregate of 3 or 4 floats is returned in v0 to v3: the
 //!   IR has that many results on AArch64.
 //!
-//! # Linux on RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64 and i686
+//! # Linux on RISC-V, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7
 //!
 //! The mapping is the C convention itself, checked against clang in both
 //! directions under qemu (`tests/cross.rs`). What is left out is named by
@@ -165,11 +165,34 @@
 //! an aggregate aligned to more than 8 bytes passed by value, a structure
 //! of a float and a bit-field.
 //!
-//! On both, `long double` is the `double` of the machine: the C compilers of
-//! the system have one of 80 bits in 12 bytes on i686 and one of 128 bits on
-//! RISC-V 32. The checks of `tests/cross.rs` run these conventions between
-//! ryvex-c and clang in both directions, natively on an x86-64 host for
-//! i686 and under qemu for RISC-V 32.
+//! **ARMv7 (AAPCS-VFP, the hard-float EABI).** Integers in r0 to r3, a
+//! `long long` in an even pair, then the stack, in words of 4 bytes, 8 bytes
+//! at a multiple of 8 for a `long long` or a `double`. A `float` takes the
+//! lowest free of s0 to s15, filling the hole a `double` leaves, a `double`
+//! the lowest free of d0 to d7 (s0 and s1 are d0); a homogeneous aggregate
+//! of up to four floats or doubles takes as many consecutive registers. A
+//! float that finds none goes to the stack, and no later float takes a
+//! register. Any other aggregate is passed by value in words, from an even
+//! register when it is aligned to 8, in the core registers left and then on
+//! the stack when nothing is there yet ([`signature_aapcs`]). The backend
+//! places scalars that way in their order: the values are given in another
+//! order ([`Sig::order`]), with values the callee ignores in the holes
+//! ([`Sig::pads`]). The result is in r0 (r0 and r1), s0 or d0, a
+//! homogeneous aggregate in s0 to s3 or d0 to d3, another aggregate of at
+//! most 4 bytes in r0, a larger one in memory through the address in r0. A
+//! function with variable arguments follows the base standard, its named
+//! arguments and its result too: no float register, floats as their bits.
+//! `va_list` is a pointer: such a function receives the core registers its
+//! named parameters leave and 256 bytes of the stack. `char` is unsigned.
+//! What is left out is an aggregate aligned to more than 8 bytes passed by
+//! value.
+//!
+//! On the three, `long double` is the `double` of the machine: the C
+//! compilers of the system have one of 80 bits in 12 bytes on i686 and one
+//! of 128 bits on RISC-V 32 (ARMv7 has one of 64 bits, as RYVEX). The
+//! checks of `tests/cross.rs` run these conventions between ryvex-c and
+//! clang in both directions, natively on an x86-64 host for i686 and under
+//! qemu for RISC-V 32 and ARMv7.
 //!
 //! **PowerPC64 (ELFv2, both byte orders).** Each argument has its doublewords
 //! in the list of parameters, the first eight in r3 to r10; a float also
@@ -266,6 +289,8 @@ pub enum Conv {
     I386,
     /// RISC-V ILP32D (RISC-V 32 Linux).
     Ilp32d,
+    /// The AAPCS with its VFP variant (ARMv7 Linux, hard float).
+    AapcsVfp,
 }
 
 impl Conv {
@@ -285,14 +310,15 @@ impl Conv {
             (Arch::Sparc64, Os::Linux) => Some(Conv::V9),
             (Arch::I686, Os::Linux) => Some(Conv::I386),
             (Arch::Riscv32, Os::Linux) => Some(Conv::Ilp32d),
+            (Arch::Armv7, Os::Linux) => Some(Conv::AapcsVfp),
             _ => None,
         }
     }
 
     /// Whether `va_list` is a pointer to the variable arguments in order:
     /// 8-byte words on Windows, macOS on Apple Silicon, RISC-V 64,
-    /// LoongArch, PowerPC, MIPS and SPARC; 4-byte words on i686 and
-    /// RISC-V 32 ([`Conv::words32`]).
+    /// LoongArch, PowerPC, MIPS and SPARC; 4-byte words on i686,
+    /// RISC-V 32 and ARMv7 ([`Conv::words32`]).
     pub fn va_list_is_pointer(self) -> bool {
         matches!(
             self,
@@ -306,13 +332,22 @@ impl Conv {
                 | Conv::V9
                 | Conv::I386
                 | Conv::Ilp32d
+                | Conv::AapcsVfp
         )
     }
 
     /// Whether the variable arguments are in 4-byte words, with the
-    /// pointers of 4 bytes: i686 and RISC-V 32.
+    /// pointers of 4 bytes: i686, RISC-V 32 and ARMv7.
     pub fn words32(self) -> bool {
-        matches!(self, Conv::I386 | Conv::Ilp32d)
+        matches!(self, Conv::I386 | Conv::Ilp32d | Conv::AapcsVfp)
+    }
+
+    /// Whether a function with variable arguments takes all of them, the
+    /// named ones too, and gives its result as the base standard of the
+    /// AAPCS has it, without float registers (ARMv7): [`signature`] maps
+    /// such a signature onto integers only.
+    pub fn variadic_base(self) -> bool {
+        self == Conv::AapcsVfp
     }
 
     /// Whether every argument of a function with variable arguments, the
@@ -410,13 +445,15 @@ pub struct Sig {
     /// values of each [`Class`]). A value in a doubleword of the parameters
     /// is at the index of that doubleword, which is how the backend finds
     /// its register; the floats, which the backend gives the float
-    /// registers in order, take the indices left. Empty elsewhere: the
-    /// values are in order.
+    /// registers in order, take the indices left. ARMv7: those in core
+    /// registers by register, then those in float registers, then those on
+    /// the stack ([`signature_aapcs`]). Empty elsewhere: the values are in
+    /// order.
     pub order: Vec<usize>,
     /// ELFv2: for each value in the order of the parameters, its doubleword;
     /// none for a value in a float register.
     pub doublewords: Vec<Option<usize>>,
-    /// i686 and RISC-V 32: the bytes of the stack the named parameters
+    /// i686, RISC-V 32 and ARMv7: the bytes of the stack the named parameters
     /// take, the address of the result included, after which the variable
     /// arguments are. 0 elsewhere.
     pub stack_bytes: u32,
@@ -695,6 +732,23 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
                 return c;
             }
             (ilp32d_integers(t, types), None)
+        }
+        Conv::AapcsVfp => {
+            // A homogeneous aggregate in float registers (as a result, the
+            // floats two by two in `d` registers); the others in words, a
+            // result of more than 4 bytes in memory.
+            let hfa = if pass == Pass::Variable { None } else { arm_hfa(t, types) };
+            if ret {
+                return match hfa {
+                    Some((base, n)) => (Class::Pieces(arm_hfa_result(base, n)), None),
+                    None if size <= 4 => (Class::Pieces(vec![(T::I32, 0)]), None),
+                    None => (Class::Indirect, None),
+                };
+            }
+            if let Some((base, n)) = hfa {
+                return (Class::Pieces((0..n).map(|i| (base, i * base.bytes())).collect()), None);
+            }
+            (Class::Pieces(arm_words(size)), aligned())
         }
         Conv::La64 | Conv::Lp64d => {
             if size > 16 {
@@ -998,6 +1052,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         Conv::Apple64 => return signature_apple64(params, ret, types, named, fill),
         Conv::I386 => return signature_i386(params, ret, types),
         Conv::Ilp32d => return signature_ilp32d(params, ret, types, named),
+        Conv::AapcsVfp => return signature_aapcs(params, ret, types, named),
         _ if conv.exact() => return signature_exact(params, ret, conv, types, named),
         _ => {}
     }
@@ -1436,13 +1491,33 @@ impl Rv32Place {
     }
 }
 
-/// i686 and RISC-V 32: the 4-byte words of the area of the arguments each
-/// value of an argument list is in, low half first, as byte offsets: the
-/// stack on i686; on RISC-V 32, a0 to a7 at 0 to 28 and the stack from 32,
-/// none for a value in a float register. This is the area a function with
+/// i686, RISC-V 32 and ARMv7: the 4-byte words of the area of the
+/// arguments each value of an argument list is in, low half first, as byte
+/// offsets: the stack on i686; on RISC-V 32, a0 to a7 at 0 to 28 and the
+/// stack from 32, none for a value in a float register; on ARMv7, whose
+/// variable arguments are in the base standard, r0 to r3 at 0 to 12 and
+/// the stack from 16. This is the area a function with
 /// variable arguments sees, the words of a variable argument of 8 bytes
 /// aligned to 8 bytes at a multiple of 8.
 pub fn area_words(conv: Conv, values: &[T]) -> Vec<Vec<u32>> {
+    if conv == Conv::AapcsVfp {
+        // The base standard: r0 to r3 at 0 to 12, the stack from 16; a
+        // float as an integer of its size.
+        let wide = |t: T| matches!(t, T::I64 | T::F64);
+        let integers: Vec<T> = values.iter().map(|&t| if wide(t) { T::I64 } else { T::I32 }).collect();
+        return arm_backend_places(&integers)
+            .into_iter()
+            .zip(values)
+            .map(|(place, &t)| {
+                let first = match place {
+                    ArmLoc::Core(r) => 4 * r,
+                    ArmLoc::Stack(at) => 16 + at,
+                    ArmLoc::Vfp(_) => unreachable!("integers only"),
+                };
+                if wide(t) { vec![first, first + 4] } else { vec![first] }
+            })
+            .collect();
+    }
     if conv == Conv::Ilp32d {
         let mut at = Rv32Place::default();
         return values.iter().map(|&t| at.place(t)).collect();
@@ -1529,6 +1604,452 @@ fn signature_ilp32d(params: &[Type], ret: &Type, types: &Types, named: Option<us
         doublewords: vec![],
         stack_bytes: named_at.stack,
     }
+}
+
+/// AAPCS-VFP: the members of a homogeneous floating-point aggregate, 1 to
+/// 4 `float` or `double` (a union counted as its largest member) that fill
+/// it with no padding; their type and number. As on AArch64, a member out
+/// of its alignment makes none.
+pub fn arm_hfa(t: &Type, types: &Types) -> Option<(T, u32)> {
+    let mut ls = vec![];
+    let packed = leaves(t, 0, types, &mut ls).is_none();
+    let members = hfa_a64(t, types, &ls, packed)?;
+    let (base, n) = (members[0].0, members.len() as u32);
+    (types.size(t) == u64::from(n * base.bytes())).then_some((base, n))
+}
+
+/// AAPCS-VFP: the results of a homogeneous aggregate, in s0 to s3 or d0 to
+/// d3. The backend gives each result a `d` register of its own, an `f32` in
+/// its low half: the `float` members travel two by two as the `f64` of their
+/// bytes, which is s0 and s1 in d0, the last one alone in an `f32`.
+fn arm_hfa_result(base: T, n: u32) -> Vec<(T, u32)> {
+    if base == T::F64 {
+        return (0..n).map(|i| (T::F64, 8 * i)).collect();
+    }
+    (0..n.div_ceil(2)).map(|i| (if 2 * i + 1 < n { T::F64 } else { T::F32 }, 8 * i)).collect()
+}
+
+/// The 4-byte words of an aggregate of `size` bytes, as the core registers
+/// and the stack hold it.
+fn arm_words(size: u64) -> Vec<(T, u32)> {
+    (0..size.div_ceil(4) as u32).map(|i| (T::I32, 4 * i)).collect()
+}
+
+/// Where the AAPCS puts a value of an argument list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArmLoc {
+    /// A core register, r0 to r3; an `i64` takes this one and the next.
+    Core(u32),
+    /// A float register by the number of its first `s` register: an `f32` in
+    /// s0 to s15, an `f64` in the `d` register of an even one.
+    Vfp(u32),
+    /// The stack, this many bytes above the stack pointer of the call.
+    Stack(u32),
+}
+
+impl ArmLoc {
+    /// The registers or words of a value of type `t` there, as `ryvex abi`
+    /// writes them: `r2:r3`, `s1`, `d2`, `stack+8:stack+12`.
+    pub fn name(self, t: T) -> String {
+        let wide = matches!(t, T::I64 | T::F64);
+        match self {
+            ArmLoc::Core(r) if wide => format!("r{r}:r{}", r + 1),
+            ArmLoc::Core(r) => format!("r{r}"),
+            ArmLoc::Vfp(s) if wide => format!("d{}", s / 2),
+            ArmLoc::Vfp(s) => format!("s{s}"),
+            ArmLoc::Stack(at) if wide => format!("stack+{at}:stack+{}", at + 4),
+            ArmLoc::Stack(at) => format!("stack+{at}"),
+        }
+    }
+}
+
+/// The allocation of the AAPCS (its stage C): the next core register
+/// (NCRN), the next stacked argument address (NSAA), and the `s` registers
+/// taken (all of them once a float went to the stack).
+#[derive(Clone, Copy, Debug, Default)]
+struct ArmState {
+    ncrn: u32,
+    nsaa: u32,
+    s: u16,
+}
+
+impl ArmState {
+    /// Where [`ArmState::integer`] would put an integer, taking nothing.
+    fn peek(&self, t: T) -> ArmLoc {
+        let mut copy = *self;
+        copy.integer(t)
+    }
+
+    fn stack(&mut self, size: u32, align: u32) -> u32 {
+        self.nsaa = self.nsaa.next_multiple_of(align);
+        self.nsaa += size;
+        self.nsaa - size
+    }
+
+    /// An integer of 4 or 8 bytes (an `i64` in an even pair of registers,
+    /// never split, else 8 bytes of the stack at a multiple of 8).
+    fn integer(&mut self, t: T) -> ArmLoc {
+        if t != T::I64 {
+            if self.ncrn < 4 {
+                self.ncrn += 1;
+                return ArmLoc::Core(self.ncrn - 1);
+            }
+            return ArmLoc::Stack(self.stack(4, 4));
+        }
+        self.ncrn = self.ncrn.next_multiple_of(2);
+        if self.ncrn <= 2 {
+            self.ncrn += 2;
+            return ArmLoc::Core(self.ncrn - 2);
+        }
+        self.ncrn = 4;
+        ArmLoc::Stack(self.stack(8, 8))
+    }
+
+    /// The words of an aggregate (`dw`: aligned to 8 bytes, from an even
+    /// register and a multiple of 8 on the stack): in the core registers
+    /// left, split with the stack when nothing is on the stack yet, else
+    /// all on the stack.
+    fn words(&mut self, n: u32, dw: bool) -> Vec<ArmLoc> {
+        if dw {
+            self.ncrn = self.ncrn.next_multiple_of(2).min(4);
+        }
+        if n <= 4 - self.ncrn || (self.ncrn < 4 && self.nsaa == 0) {
+            return (0..n)
+                .map(|_| {
+                    if self.ncrn < 4 {
+                        self.ncrn += 1;
+                        ArmLoc::Core(self.ncrn - 1)
+                    } else {
+                        ArmLoc::Stack(self.stack(4, 4))
+                    }
+                })
+                .collect();
+        }
+        self.ncrn = 4;
+        let at = self.stack(4 * n, if dw { 8 } else { 4 });
+        (0..n).map(|i| ArmLoc::Stack(at + 4 * i)).collect()
+    }
+
+    /// `n` consecutive float registers of a kind, the lowest free ones:
+    /// the number of the first `s` register.
+    fn vfp(&mut self, n: u32, double: bool) -> Option<u32> {
+        let (step, count) = if double { (2, 2 * n) } else { (1, n) };
+        let mask = ((1u32 << count) - 1) as u16;
+        let first = (0..=16 - count).step_by(step).find(|&s| self.s & (mask << s) == 0)?;
+        self.s |= mask << first;
+        Some(first)
+    }
+}
+
+/// The values of one argument with their places, and its class.
+fn arm_argument(t: &Type, types: &Types, at: &mut ArmState, base: bool) -> (Class, Vec<(T, ArmLoc)>) {
+    if t.is_float() {
+        let ft = scalar(t);
+        let bits = if ft == T::F32 { T::I32 } else { T::I64 };
+        if base {
+            return (Class::Scalar(bits), vec![(bits, at.integer(bits))]);
+        }
+        if let Some(s) = at.vfp(1, ft == T::F64) {
+            return (Class::Scalar(ft), vec![(ft, ArmLoc::Vfp(s))]);
+        }
+        // No float register left: on the stack, and no later float takes a
+        // register. The value travels as its bits, which the backend puts
+        // on the stack where the registers of its kind are all taken.
+        at.s = u16::MAX;
+        let size = ft.bytes();
+        return (Class::Scalar(bits), vec![(bits, ArmLoc::Stack(at.stack(size, size)))]);
+    }
+    if !t.is_record() && !matches!(t, Type::Array(..)) {
+        let st = scalar(t);
+        return (Class::Scalar(st), vec![(st, at.integer(st))]);
+    }
+    let size = types.size(t);
+    if size == 0 {
+        return (Class::Ignore, vec![]);
+    }
+    if !base && let Some((ft, n)) = arm_hfa(t, types) {
+        let step = if ft == T::F64 { 2 } else { 1 };
+        if let Some(s) = at.vfp(n, ft == T::F64) {
+            let pieces: Vec<(T, u32)> = (0..n).map(|i| (ft, i * ft.bytes())).collect();
+            let values = (0..n).map(|i| (ft, ArmLoc::Vfp(s + step * i))).collect();
+            return (Class::Pieces(pieces), values);
+        }
+        // Whole on the stack, in words, aligned as its members.
+        at.s = u16::MAX;
+        let first = at.stack(size as u32, ft.bytes());
+        let pieces = arm_words(size);
+        let values = pieces.iter().map(|&(w, off)| (w, ArmLoc::Stack(first + off))).collect();
+        return (Class::Pieces(pieces), values);
+    }
+    let pieces = arm_words(size);
+    let places = at.words(pieces.len() as u32, types.align(t) >= 8);
+    let values = pieces.iter().zip(places).map(|(&(w, _), p)| (w, p)).collect();
+    (Class::Pieces(pieces), values)
+}
+
+/// The result of a function on ARMv7: in r0 (r0 and r1), s0 or d0, a
+/// homogeneous aggregate in s0 to s3 or d0 to d3, any other aggregate of at
+/// most 4 bytes in r0 and a larger one in memory, its address in r0. With
+/// `base` (a function with variable arguments), floats are in r0 and r1 as
+/// their bits and no aggregate is homogeneous.
+fn arm_result(ret: &Type, types: &Types, base: bool) -> Class {
+    match ret {
+        Type::Void => Class::Ignore,
+        t if t.is_float() && base => Class::Scalar(if scalar(t) == T::F32 { T::I32 } else { T::I64 }),
+        t if t.is_record() || matches!(t, Type::Array(..)) => {
+            let size = types.size(t);
+            match arm_hfa(t, types).filter(|_| !base) {
+                _ if size == 0 => Class::Ignore,
+                Some((ft, n)) => Class::Pieces(arm_hfa_result(ft, n)),
+                None if size <= 4 => Class::Pieces(vec![(T::I32, 0)]),
+                None => Class::Indirect,
+            }
+        }
+        t => Class::Scalar(scalar(t)),
+    }
+}
+
+/// Where the ARMv7 backend puts the values of an argument list of the IR,
+/// in their order (its own AAPCS-VFP for scalars): integers in r0 to r3, an
+/// `i64` in an even pair, never split; an `f32` in the first free `s`
+/// register, an `f64` in the first free `d`; then the stack.
+pub fn arm_backend_places(values: &[T]) -> Vec<ArmLoc> {
+    let mut at = ArmState::default();
+    values
+        .iter()
+        .map(|&t| match t {
+            T::F32 | T::F64 => match at.vfp(1, t == T::F64) {
+                Some(s) => ArmLoc::Vfp(s),
+                None => {
+                    at.s = u16::MAX;
+                    let size = t.bytes();
+                    ArmLoc::Stack(at.stack(size, size))
+                }
+            },
+            T::I64 => at.integer(T::I64),
+            _ => at.integer(T::I32),
+        })
+        .collect()
+}
+
+/// AAPCS-VFP (ARMv7 Linux, hard float), as the AAPCS has it: integers in r0
+/// to r3, a `long long` in an even pair or 8 bytes of the stack at a
+/// multiple of 8; a `float` in the lowest free of s0 to s15 (filling the hole
+/// a `double` leaves), a `double` in the lowest free of d0 to d7, a
+/// homogeneous aggregate in as many consecutive registers of its kind; a
+/// float that does not find its registers goes to the stack, and no later
+/// float takes a register. Any other aggregate goes by value, in words,
+/// from an even register when it is aligned to 8: in the core registers
+/// left, split with the stack when nothing is there yet, else whole on the
+/// stack. The result is in r0 (r0 and r1), s0, d0, s0 to s3 or d0 to d3 for
+/// a homogeneous aggregate, r0 for another of at most 4 bytes, else in
+/// memory through the address in r0.
+///
+/// The backend places the values of the IR in their order with the same
+/// rules for scalars, so the values are given in another order than that
+/// of the parameters ([`Sig::order`]): those in core registers by register,
+/// those in float registers by register, then those on the stack by
+/// address, as integers (a float as its bits, which the backend puts on the
+/// stack once the core registers are full). Values the callee ignores fill
+/// the registers and words no argument takes below one that does
+/// ([`Sig::pads`], all before the first parameter).
+///
+/// A function with variable arguments (`named`) follows the base standard
+/// for every argument and its result: floats in the core registers and on
+/// the stack as their bits, no homogeneous aggregate; the values are then
+/// in their order, the pads of a parameter before it.
+fn signature_aapcs(params: &[Type], ret: &Type, types: &Types, named: Option<usize>) -> Sig {
+    let base = named.is_some();
+    let mut why = None;
+    let ret_class = arm_result(ret, types, base);
+    let sret = ret_class == Class::Indirect;
+    let (ir_ret, extra_rets) = match &ret_class {
+        Class::Ignore => (None, vec![]),
+        Class::Scalar(t) => (Some(*t), vec![]),
+        Class::Pieces(p) => (Some(p[0].0), p[1..].iter().map(|x| x.0).collect()),
+        _ => (Some(T::Ptr), vec![]),
+    };
+    let mut at = ArmState::default();
+    // Every value in the order of the parameters, with its place.
+    let mut values: Vec<(T, ArmLoc)> = vec![];
+    if sret {
+        values.push((T::Ptr, at.integer(T::Ptr)));
+    }
+    let mut classes = vec![];
+    let (mut named_at, mut named_backend) = (None, None);
+    // In the base standard: the values and pads of each parameter, in order.
+    let mut inline: Vec<(Vec<T>, Vec<T>)> = vec![];
+    let mut backend = ArmState::default();
+    if sret {
+        backend.integer(T::Ptr);
+    }
+    for (i, p) in params.iter().enumerate() {
+        if named == Some(i) {
+            named_at = Some(at);
+            named_backend = Some(backend);
+        }
+        if why.is_none() && types.align(p) > 8 && (p.is_record() || matches!(p, Type::Array(..))) {
+            why = Some("a structure aligned to more than 8 bytes passed by value".to_string());
+        }
+        let (c, vs) = arm_argument(p, types, &mut at, base);
+        if base {
+            // Values the callee ignores until the backend would put the
+            // next one where the AAPCS has it: an odd register before an
+            // aggregate aligned to 8, the registers left before one that
+            // goes whole to the stack, a word of the stack before one
+            // aligned to 8 there.
+            let mut pad = vec![];
+            if let Some(&(t, want)) = vs.first() {
+                while pad.len() < 8 && backend.peek(t) != want {
+                    pad.push(T::I32);
+                    backend.integer(T::I32);
+                }
+                debug_assert_eq!(backend.peek(t), want);
+            }
+            for &(t, _) in &vs {
+                backend.integer(t);
+            }
+            inline.push((pad, vs.iter().map(|v| v.0).collect()));
+        }
+        values.extend(vs);
+        classes.push(c);
+    }
+    // In the base standard, the registers and the stack the backend gives
+    // the named values, after which the variable arguments are.
+    let named_at = if base { named_backend.unwrap_or(backend) } else { named_at.unwrap_or(at) };
+    let regs_used = (named_at.ncrn as usize, named_at.s.count_ones() as usize);
+    if base {
+        let mut ir_params = if sret { vec![T::Ptr] } else { vec![] };
+        let mut pads = vec![];
+        let mut named_values = None;
+        for (i, (pad, vs)) in inline.into_iter().enumerate() {
+            if named == Some(i) {
+                named_values = Some(ir_params.len());
+            }
+            ir_params.extend(&pad);
+            ir_params.extend(vs);
+            pads.push(pad);
+        }
+        let named_values = named_values.unwrap_or(ir_params.len()) - usize::from(sret);
+        return Sig {
+            pads,
+            params: classes,
+            ret: ret_class,
+            sret,
+            ir_params,
+            ir_ret,
+            extra_rets,
+            c_abi: why,
+            named_values,
+            regs_used,
+            order: vec![],
+            doublewords: vec![],
+            stack_bytes: named_at.nsaa,
+        };
+    }
+    // The order of the IR: the values in core registers, those in float
+    // registers, then those on the stack, each group by place, with what
+    // fills the holes below each value.
+    enum Item {
+        Value(usize),
+        Pad(T),
+    }
+    let mut ir: Vec<Item> = vec![];
+    let by = |key: fn(ArmLoc) -> Option<u32>| {
+        let mut v: Vec<(u32, usize)> = values.iter().enumerate().filter_map(|(i, x)| Some((key(x.1)?, i))).collect();
+        v.sort();
+        v
+    };
+    let mut r = 0;
+    for (reg, i) in by(|l| if let ArmLoc::Core(r) = l { Some(r) } else { None }) {
+        while r < reg {
+            ir.push(Item::Pad(T::I32));
+            r += 1;
+        }
+        ir.push(Item::Value(i));
+        r += if values[i].0 == T::I64 { 2 } else { 1 };
+    }
+    let mut s_taken = 0u16;
+    for (s, i) in by(|l| if let ArmLoc::Vfp(s) = l { Some(s) } else { None }) {
+        for hole in 0..s {
+            if s_taken & (1 << hole) == 0 {
+                ir.push(Item::Pad(T::F32));
+                s_taken |= 1 << hole;
+            }
+        }
+        s_taken |= if values[i].0 == T::F64 { 3 << s } else { 1 << s };
+        ir.push(Item::Value(i));
+    }
+    let stacked = by(|l| if let ArmLoc::Stack(at) = l { Some(at) } else { None });
+    if !stacked.is_empty() {
+        while r < 4 {
+            ir.push(Item::Pad(T::I32));
+            r += 1;
+        }
+    }
+    let mut word = 0;
+    for (off, i) in stacked {
+        while word < off {
+            ir.push(Item::Pad(T::I32));
+            word += 4;
+        }
+        ir.push(Item::Value(i));
+        word += if values[i].0 == T::I64 { 8 } else { 4 };
+    }
+    // The natural order: the address of the result, the pads, the values
+    // of the parameters.
+    let npads = ir.iter().filter(|x| matches!(x, Item::Pad(_))).count();
+    let first = usize::from(sret);
+    let natural = |i: usize| if i < first { i } else { i + npads };
+    let mut order = vec![0; ir.len()];
+    let mut ir_params = vec![];
+    let mut pad_list = vec![];
+    for (at, item) in ir.iter().enumerate() {
+        match *item {
+            Item::Value(i) => {
+                order[natural(i)] = at;
+                ir_params.push(values[i].0);
+            }
+            Item::Pad(t) => {
+                order[first + pad_list.len()] = at;
+                pad_list.push(t);
+                ir_params.push(t);
+            }
+        }
+    }
+    debug_assert!({
+        let placed = arm_backend_places(&ir_params);
+        values.iter().enumerate().all(|(i, v)| placed[order[natural(i)]] == v.1)
+    });
+    let identity = order.iter().enumerate().all(|(k, &at)| k == at);
+    let mut pads = vec![vec![]; classes.len()];
+    if let Some(p) = pads.first_mut() {
+        *p = pad_list;
+    }
+    Sig {
+        pads,
+        params: classes,
+        ret: ret_class,
+        sret,
+        named_values: ir_params.len() - first,
+        ir_params,
+        ir_ret,
+        extra_rets,
+        c_abi: why,
+        regs_used,
+        order: if identity { vec![] } else { order },
+        doublewords: vec![],
+        stack_bytes: named_at.nsaa,
+    }
+}
+
+/// ARMv7: where each value of the argument list of a signature is, taken in
+/// the order of the parameters (the address of the result, the pads, the
+/// values of each [`Class`]), as the backend places the list of the IR.
+pub fn arm_places(sig: &Sig) -> Vec<(T, ArmLoc)> {
+    let places = arm_backend_places(&sig.ir_params);
+    let at = |k: usize| if sig.order.is_empty() { k } else { sig.order[k] };
+    (0..sig.ir_params.len()).map(|k| (sig.ir_params[at(k)], places[at(k)])).collect()
 }
 
 /// The Microsoft convention: one value for each argument.
@@ -1784,7 +2305,7 @@ pub struct Words {
     /// The index of each value of the named parameters, taken in their
     /// order (as [`Sig::order`]).
     pub order: Vec<usize>,
-    /// The type of a word: `i64`, or `i32` on i686 and RISC-V 32.
+    /// The type of a word: `i64`, or `i32` on i686, RISC-V 32 and ARMv7.
     pub word: T,
     /// Where each word is kept in the area the function saves them to, in
     /// bytes from its start, which is aligned to 8 bytes.
@@ -1809,12 +2330,13 @@ pub struct Words {
 /// floats of the named parameters that have no index among their own
 /// doublewords come after the words.
 ///
-/// i686 and RISC-V 32: the words have 4 bytes, and the area is that of
-/// [`area_words`], the place of each word in it that of the word of the
+/// i686, RISC-V 32 and ARMv7: the words have 4 bytes, and the area is that
+/// of [`area_words`], the place of each word in it that of the word of the
 /// arguments it receives: on i686, `4 * VA_STACK_WORDS` words of the stack
-/// after the named parameters (256 bytes); on RISC-V 32, the integer
-/// registers they leave then `2 * VA_STACK_WORDS` words of the stack, so
-/// that a variable argument of 8 bytes is at a multiple of 8.
+/// after the named parameters (256 bytes); on RISC-V 32 and ARMv7, the
+/// integer registers they leave then `2 * VA_STACK_WORDS` words of the
+/// stack (`4 * VA_STACK_WORDS` on ARMv7, which passes every aggregate by
+/// value), so that a variable argument of 8 bytes is at a multiple of 8.
 pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
     let values = named.ir_params.len();
     if conv.words32() {
@@ -1824,8 +2346,13 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
             layout.extend((named.regs_used.0..8).map(|k| 4 * k as u32));
             base += 32;
         }
-        // i686 has every argument on the stack: 256 bytes of them.
-        let stack = if conv == Conv::I386 { 4 * VA_STACK_WORDS } else { 2 * VA_STACK_WORDS };
+        if conv == Conv::AapcsVfp {
+            layout.extend((named.regs_used.0..4).map(|k| 4 * k as u32));
+            base += 16;
+        }
+        // i686 has every argument on the stack, and ARMv7 every aggregate
+        // by value: 256 bytes of them.
+        let stack = if matches!(conv, Conv::I386 | Conv::AapcsVfp) { 4 * VA_STACK_WORDS } else { 2 * VA_STACK_WORDS };
         layout.extend((0..stack as u32).map(|j| base + 4 * j));
         let count = layout.len();
         let mut params = named.ir_params.clone();
@@ -1929,6 +2456,50 @@ mod tests {
         assert_eq!(classify(&three, conv, &t, Pass::Named).0, Class::Indirect);
         assert_eq!(classify(&three, conv, &t, Pass::Result).0, Class::Indirect);
         assert!(signature(&[INT], &three, conv, &t, None, false).sret);
+    }
+
+    #[test]
+    fn armv7() {
+        let mut t = Types { ilp32: true, ..Types::default() };
+        let conv = Conv::AapcsVfp;
+        let llong = Type::Int(IntKind::LongLong, true);
+        let names = |sig: &Sig| -> Vec<String> { arm_places(sig).iter().map(|&(ty, at)| at.name(ty)).collect() };
+        // A float fills the hole a double leaves; a homogeneous aggregate
+        // takes consecutive registers; the integers have theirs.
+        let f3 = rec(&mut t, vec![Type::Float, Type::Float, Type::Float]);
+        assert_eq!(arm_hfa(&f3, &t), Some((T::F32, 3)));
+        let sig =
+            signature(&[DOUBLE, Type::Float, f3.clone(), Type::Float, llong.clone(), INT], &f3, conv, &t, None, false);
+        assert_eq!(names(&sig), ["d0", "s2", "s3", "s4", "s5", "s6", "r0:r1", "r2"]);
+        // The backend places the core registers first: another order.
+        assert_eq!(sig.ir_params, [T::I64, T::I32, T::F64, T::F32, T::F32, T::F32, T::F32, T::F32]);
+        // Three floats returned in s0 to s2: two in d0, one in d1.
+        assert_eq!((sig.ir_ret, &sig.extra_rets[..], sig.sret), (Some(T::F64), &[T::F32][..], false));
+        assert!(sig.c_abi.is_none());
+        // A structure aligned to 8 from an even register, split with the
+        // stack; r1 left to a value the callee ignores.
+        let mixed = rec(&mut t, vec![INT, DOUBLE]);
+        assert_eq!(
+            classify(&mixed, conv, &t, Pass::Named).0,
+            Class::Pieces(vec![(T::I32, 0), (T::I32, 4), (T::I32, 8), (T::I32, 12)])
+        );
+        assert_eq!(classify(&mixed, conv, &t, Pass::Result).0, Class::Indirect);
+        let sig = signature(&[INT, mixed.clone(), INT], &INT, conv, &t, None, false);
+        // (The value in r1 first: the values the callee ignores come before
+        // the first parameter.)
+        assert_eq!(names(&sig), ["r1", "r0", "r2", "r3", "stack+0", "stack+4", "stack+8"]);
+        assert_eq!(sig.pads[0], [T::I32]);
+        assert_eq!(sig.stack_bytes, 12);
+        // At most 4 bytes, returned in r0.
+        let small = rec(&mut t, vec![Type::Int(IntKind::Short, true), Type::Int(IntKind::Char, false)]);
+        assert_eq!(classify(&small, conv, &t, Pass::Result).0, Class::Pieces(vec![(T::I32, 0)]));
+        // Variable arguments: the base standard for the whole call, floats
+        // as their bits in the core registers.
+        let sig = signature(&[DOUBLE, INT, DOUBLE], &DOUBLE, conv, &t, Some(2), false);
+        assert_eq!(names(&sig), ["r0:r1", "r2", "stack+0:stack+4"]);
+        assert_eq!(sig.ir_ret, Some(T::I64));
+        let words = variadic_words(conv, &signature(&[DOUBLE, INT], &DOUBLE, conv, &t, Some(2), false));
+        assert_eq!((words.layout[0], words.count), (12, 1 + 4 * VA_STACK_WORDS));
     }
 
     #[test]

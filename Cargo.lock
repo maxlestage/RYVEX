@@ -24,6 +24,7 @@ name = "ryvex-c"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-armv7",
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-la64",

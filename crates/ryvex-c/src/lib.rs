@@ -13,14 +13,15 @@
 //!
 //! Types follow LP64 (x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 and
 //! MIPS64 in both byte orders, s390x and SPARC64 on Linux; x86-64 and
-//! AArch64 on macOS), ILP32 (i686 and RISC-V 32 on Linux: `int`, `long` and
-//! pointers of 32 bits, `long long` of 64; on i686 a `long long` or a
-//! `double` member is aligned to 4 bytes, as the System V convention of
-//! i386 has it) or, for Windows on x86-64 and ARM64, LLP64 with the
+//! AArch64 on macOS), ILP32 (i686, RISC-V 32 and ARMv7 on Linux: `int`,
+//! `long` and pointers of 32 bits, `long long` of 64; on i686 a `long long`
+//! or a `double` member is aligned to 4 bytes, as the System V convention
+//! of i386 has it) or, for Windows on x86-64 and ARM64, LLP64 with the
 //! layout of the Microsoft compiler: [`Options::os`] names the system, and the
 //! predefined macros, the headers RYVEX provides, the layout of types and
 //! the calling convention follow it. `long double` is `double` everywhere
-//! (which is what Windows and macOS on Apple Silicon have; x86-64 Linux and
+//! (which is what Windows, macOS on Apple Silicon and the EABI of ARMv7
+//! have; x86-64 Linux and
 //! macOS have an 80-bit type, i686 one of 80 bits in 12 bytes, and the
 //! other Linux targets but big-endian PowerPC64 on musl one of 128 bits,
 //! which the front-end does not implement: a function of the C library
@@ -29,7 +30,8 @@
 //! says where the IR can express it; see [`abi`].
 //!
 //! `char` is signed on x86-64, i686, LoongArch, MIPS and SPARC, unsigned on
-//! the other Linux targets, and `wchar_t` is `int` on all of them. On the
+//! the other Linux targets, and `wchar_t` is `int` on all of them but
+//! AArch64 and ARMv7, where it is `unsigned int`. On the
 //! big-endian targets (MIPS64, s390x, PowerPC64, SPARC64) the first
 //! bit-field of a unit takes its highest bits, and data, wide strings and
 //! the constants the optimizer computes through memory are in the byte
@@ -223,7 +225,7 @@ fn parse_source(
     source: &str,
     options: &Options,
 ) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
-    if matches!(options.arch, Arch::Wasm32 | Arch::Armv7) {
+    if options.arch == Arch::Wasm32 {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
             format!("{} is not a target of the C front-end", options.arch.name()),

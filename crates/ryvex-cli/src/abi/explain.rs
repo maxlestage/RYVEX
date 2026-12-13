@@ -117,6 +117,11 @@ fn convention(conv: Conv) -> (&'static str, &'static str) {
             "stack+N is N bytes above the stack pointer at the call; a value of 8 bytes in two words is \
              written low:high",
         ),
+        Conv::AapcsVfp => (
+            "AAPCS-VFP, the hard-float EABI",
+            "stack+N is N bytes above the stack pointer at the call; a value of 8 bytes in two words is \
+             written low:high, dN is the pair s(2N):s(2N+1)",
+        ),
         Conv::V9 => (
             "SPARC V9 (64-bit)",
             "stack+N is %sp+2047+N at the call: doubleword p of the parameters is at stack+128+8p, the first \
@@ -150,6 +155,11 @@ fn variadic_rule(conv: Conv) -> &'static str {
         Conv::Ilp32d => {
             "in the integer registers left, floats as their bits, those of 8 bytes in an even pair of registers \
              (or 8 bytes of the stack at a multiple of 8), then on the stack"
+        }
+        Conv::AapcsVfp => {
+            "the whole call follows the base standard, the named arguments and the result too: no float \
+             register, floats as their bits in r0 to r3 then on the stack, a double in an even pair (or 8 \
+             bytes of the stack at a multiple of 8), no homogeneous aggregate"
         }
     }
 }
@@ -744,6 +754,66 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                 c => out_of(c, &sig.ret, types, vec![int.into()], false),
             };
         }
+        Conv::AapcsVfp => {
+            // Each value where the backend puts the list of the IR, which
+            // is where the AAPCS has it.
+            let places = abi::arm_places(&mapped);
+            let base = sig.variadic;
+            let mut k = usize::from(mapped.sret);
+            for (i, c) in mapped.params.iter().enumerate() {
+                k += mapped.pads.get(i).map_or(0, Vec::len);
+                let names: Vec<String> = values(c)
+                    .into_iter()
+                    .map(|_| {
+                        let (t, at) = places[k];
+                        k += 1;
+                        at.name(t)
+                    })
+                    .collect();
+                let t = &all[i];
+                let hfa = !base && t.is_record() && abi::arm_hfa(t, types).is_some();
+                outs.push(match c {
+                    Class::Scalar(ir) if t.is_float() && !ir.is_float() => {
+                        let why = if base {
+                            "a function with variable arguments: its bits in core registers or words"
+                        } else {
+                            "no float register left: its bits on the stack"
+                        };
+                        Out::new(format!("floating point ({why})"), names)
+                    }
+                    Class::Pieces(p) if hfa => {
+                        let class = if names[0].starts_with("stack") {
+                            "homogeneous float aggregate on the stack: too few float registers left"
+                        } else {
+                            "homogeneous float aggregate in registers"
+                        };
+                        Out::pieces(class, types.size(t), p, names)
+                    }
+                    c => out_of(c, t, types, names, false),
+                });
+            }
+            let size = types.size(&sig.ret);
+            result = match &mapped.ret {
+                Class::Indirect => in_memory("r0", ""),
+                Class::Ignore => Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" }),
+                Class::Scalar(t) if sig.ret.is_float() && !t.is_float() => Out::new(
+                    "floating point (a function with variable arguments: its bits in core registers)",
+                    vec![if *t == T::I64 { "r0:r1" } else { "r0" }.into()],
+                ),
+                Class::Scalar(T::F32) => Out::new(scalar_kind(&sig.ret), vec!["s0".into()]),
+                Class::Scalar(T::F64) => Out::new(scalar_kind(&sig.ret), vec!["d0".into()]),
+                Class::Scalar(T::I64) => Out::new(scalar_kind(&sig.ret), vec!["r0:r1".into()]),
+                Class::Pieces(p) if p[0].0.is_float() => {
+                    // Member by member, as the convention names them.
+                    let (ft, n) = abi::arm_hfa(&sig.ret, types).unwrap_or((p[0].0, p.len() as u32));
+                    let members: Vec<(T, u32)> = (0..n).map(|i| (ft, i * ft.bytes())).collect();
+                    let names = (0..n).map(|i| if ft == T::F32 { format!("s{i}") } else { format!("d{i}") }).collect();
+                    Out::pieces("homogeneous float aggregate in registers", size, &members, names)
+                }
+                Class::Pieces(p) => Out::pieces("aggregate of at most 4 bytes in r0", size, p, vec!["r0".into()]),
+                c => out_of(c, &sig.ret, types, vec!["r0".into()], false),
+            };
+        }
         Conv::Elfv2 => {
             // Each value has its doubleword, or the next float register.
             let mut k = usize::from(mapped.sret);
@@ -835,7 +905,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
             notes.push(format!("RYVEX: va_arg does not read {} ({why})", types.name(t)));
         }
     }
-    let wide_long_double = !matches!(conv, Conv::Win64 | Conv::WinArm64 | Conv::Apple64)
+    let wide_long_double = !matches!(conv, Conv::Win64 | Conv::WinArm64 | Conv::Apple64 | Conv::AapcsVfp)
         && !(target.arch == Arch::Ppc64 && target.os == Os::Linux);
     if wide_long_double && all.iter().chain([&sig.ret]).any(|t| has_long_double(t, types)) {
         notes.push(

@@ -853,11 +853,11 @@ impl Parser {
     }
 
     /// `wchar_t`: 16 bits on Windows, a signed int on macOS; on Linux, an
-    /// int that AArch64 makes unsigned.
+    /// int that AArch64 and ARMv7 make unsigned.
     fn wchar_type(&self) -> Type {
         match (self.os, self.arch) {
             (Os::Windows, _) => Type::Int(IntKind::Short, false),
-            (Os::Linux, Arch::Aarch64) => UINT,
+            (Os::Linux, Arch::Aarch64 | Arch::Armv7) => UINT,
             _ => INT,
         }
     }

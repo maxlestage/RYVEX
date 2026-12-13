@@ -5,7 +5,7 @@
 //! executables of RYVEX and in its interpreter, and, for the other
 //! architectures (AArch64, RISC-V, LoongArch64, PowerPC64 and MIPS64 in
 //! both byte orders, s390x, SPARC64), under the `qemu` of each. On i686
-//! (run natively on an x86-64 host) and RISC-V 32, whose `long` and
+//! (run natively on an x86-64 host), RISC-V 32 and ARMv7, whose `long` and
 //! pointers have 32 bits, the reference is the program compiled by clang
 //! for the target, linked by `ld.lld` without a C library. The tests are
 //! skipped, with a message, when the tools are missing.
@@ -462,6 +462,12 @@ fn c_programs_for_sparc64() {
 /// constant with `%ld`.)
 const LP64_ONLY: &[&str] = &["llvm-varargs"];
 
+/// The programs that shift an `unsigned long` by up to 63 bits: undefined
+/// where it has 32. i686 and RISC-V 32 take the count modulo 32, as the IR
+/// does, but a shift by a register of ARM gives 0 from 32 on, which the
+/// program of clang does: compiled only, for ARMv7.
+const WIDE_SHIFTS: &[&str] = &["sieve"];
+
 /// A target of 32-bit pointers: how clang names it and runs its programs.
 struct Target32 {
     arch: Arch,
@@ -483,11 +489,17 @@ const RISCV32: Target32 = Target32 {
     flags: &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"],
     qemu: Some("qemu-riscv32"),
 };
+const ARMV7: Target32 = Target32 {
+    arch: Arch::Armv7,
+    triple: "armv7-unknown-linux-gnueabihf",
+    flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
+    qemu: Some("qemu-arm"),
+};
 
 /// What a program of clang needs without a C library, built by RYVEX: the
 /// entry, `write` (whose size is an `unsigned long` of 32 bits), the memory
 /// functions and those of 64-bit integers clang calls (those of compiler-rt
-/// or libgcc).
+/// or libgcc; on ARMv7, those of the run-time ABI of ARM).
 fn support32(arch: Arch) -> Vec<u8> {
     let mut text = String::from(
         "export fn @write(i32, ptr, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
@@ -515,16 +527,26 @@ fn support32(arch: Arch) -> Vec<u8> {
         );
     }
     let mut m = ryvex_ir::parse::module(&text).unwrap();
+    if arch == Arch::Armv7 {
+        m.functions.retain(|f| f.name == "write");
+        m.functions.extend(ryvex_armv7::aeabi().functions);
+    }
     for mut f in ryvex_codegen::runtime::module_32().functions {
         f.linkage = ryvex_ir::Linkage::Export;
         m.functions.push(f);
     }
     let mut obj = match arch {
         Arch::I686 => ryvex_x86::I686.compile(&m),
+        Arch::Armv7 => ryvex_armv7::Armv7.compile(&m),
         _ => ryvex_rv32::Rv32.compile(&m),
     }
     .unwrap();
-    obj.functions.insert(0, if arch == Arch::I686 { ryvex_x86::start(true) } else { ryvex_rv32::start(true) });
+    let start = match arch {
+        Arch::I686 => ryvex_x86::start(true),
+        Arch::Armv7 => ryvex_armv7::start(true),
+        _ => ryvex_rv32::start(true),
+    };
+    obj.functions.insert(0, start);
     elf::write_object(&obj).unwrap()
 }
 
@@ -537,7 +559,8 @@ fn support32(arch: Arch) -> Vec<u8> {
 fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDir) -> Result<String, String> {
     let name = t.arch.name();
     let with_libc = p.reference == "clang";
-    let runs = !LP64_ONLY.contains(&p.name.as_str());
+    let runs =
+        !LP64_ONLY.contains(&p.name.as_str()) && !(t.arch == Arch::Armv7 && WIDE_SHIFTS.contains(&p.name.as_str()));
     let mut want = None;
     let mut notes = String::new();
     // The program by clang, linked with what it needs.
@@ -565,6 +588,7 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
         let m = ryvex_c::compile(&p.path, &options).map_err(|e| format!("ryvex-c:\n{e}"))?;
         let obj = match t.arch {
             Arch::I686 => ryvex_x86::I686.compile(&m),
+            Arch::Armv7 => ryvex_armv7::Armv7.compile(&m),
             _ => ryvex_rv32::Rv32.compile(&m),
         }
         .map_err(|e| format!("{lname}: backend: {e}"))?;
@@ -595,6 +619,7 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
         }
         let bytes = match t.arch {
             Arch::I686 => ryvex_x86::compile_executable(&m),
+            Arch::Armv7 => ryvex_armv7::compile_executable(&m),
             _ => ryvex_rv32::compile_executable(&m),
         }
         .map_err(|e| format!("{lname}: executable: {e}"))?;
@@ -635,6 +660,11 @@ fn c_programs_for_i686() {
 #[test]
 fn c_programs_for_riscv32() {
     programs_32(&RISCV32);
+}
+
+#[test]
+fn c_programs_for_armv7() {
+    programs_32(&ARMV7);
 }
 
 /// `__int128` is refused with a diagnostic, not miscompiled.

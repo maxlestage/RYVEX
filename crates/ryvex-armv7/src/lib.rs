@@ -277,6 +277,59 @@ pub fn start(main_returns: bool) -> CompiledFunction {
     }
 }
 
+/// The functions of the run-time ABI of ARM that C compilers call where
+/// ARMv7-A has no instruction: the divisions of 32 and 64 bits and the
+/// conversions between `long long` and the floats (`__aeabi_idiv`,
+/// `__aeabi_uldivmod`, `__aeabi_l2d`...), written in the IR, exported. They
+/// follow the base standard, as that ABI wants: floats as their bits in
+/// core registers, a quotient and its remainder as two results (r0 and r1,
+/// or r0:r1 and r2:r3). The code of RYVEX does not call them; programs of
+/// other compilers linked without their run-time library need them.
+pub fn aeabi() -> Module {
+    let mut text = String::new();
+    for (name, t, div, rem) in [
+        ("__aeabi_idivmod", "i32", "sdiv", "srem"),
+        ("__aeabi_uidivmod", "i32", "udiv", "urem"),
+        ("__aeabi_ldivmod", "i64", "sdiv", "srem"),
+        ("__aeabi_uldivmod", "i64", "udiv", "urem"),
+    ] {
+        text += &format!(
+            "export fn @{name}({t}, {t}) -> ({t}, {t}) {{\nb0:\n  v0:{t} = param 0\n  v1:{t} = param 1\n  \
+             v2:{t} = {div} v0, v1\n  v3:{t} = {rem} v0, v1\n  retx 1, v3\n  ret v2\n}}\n"
+        );
+    }
+    for (name, op) in [("__aeabi_idiv", "sdiv"), ("__aeabi_uidiv", "udiv")] {
+        text += &format!(
+            "export fn @{name}(i32, i32) -> i32 {{\nb0:\n  v0:i32 = param 0\n  v1:i32 = param 1\n  \
+             v2:i32 = {op} v0, v1\n  ret v2\n}}\n"
+        );
+    }
+    // The bits of a float in an integer of its size.
+    for (name, op, float, bits) in [
+        ("__aeabi_l2d", "sitofp", "f64", "i64"),
+        ("__aeabi_ul2d", "uitofp", "f64", "i64"),
+        ("__aeabi_l2f", "sitofp", "f32", "i32"),
+        ("__aeabi_ul2f", "uitofp", "f32", "i32"),
+    ] {
+        text += &format!(
+            "export fn @{name}(i64) -> {bits} {{\nb0:\n  v0:i64 = param 0\n  v1:{float} = {op} v0\n  \
+             v2:{bits} = bitcast v1\n  ret v2\n}}\n"
+        );
+    }
+    for (name, op, float, bits) in [
+        ("__aeabi_d2lz", "fptosi", "f64", "i64"),
+        ("__aeabi_d2ulz", "fptoui", "f64", "i64"),
+        ("__aeabi_f2lz", "fptosi", "f32", "i32"),
+        ("__aeabi_f2ulz", "fptoui", "f32", "i32"),
+    ] {
+        text += &format!(
+            "export fn @{name}({bits}) -> i64 {{\nb0:\n  v0:{bits} = param 0\n  v1:{float} = bitcast v0\n  \
+             v2:i64 = {op} v1\n  ret v2\n}}\n"
+        );
+    }
+    ryvex_ir::parse::module(&text).expect("the functions of the run-time ABI parse")
+}
+
 /// Compiles a module that defines `main` into a static Linux executable
 /// (ELF32, for ARM).
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
@@ -317,6 +370,14 @@ b0:
         assert!(with_helpers(&with).is_none());
         let obj = Armv7.compile(&m).unwrap();
         assert_eq!(obj.functions.len(), 5);
+    }
+
+    #[test]
+    fn the_run_time_abi_compiles() {
+        let m = aeabi();
+        ryvex_ir::verify::module(&m).unwrap();
+        assert_eq!(m.functions.len(), 14);
+        assert!(Armv7.compile(&m).is_ok());
     }
 
     /// The prologue and the epilogue of a function without a frame.
