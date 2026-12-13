@@ -33,7 +33,7 @@ pub fn run(f: &mut Function) -> bool {
         for l in loops(&cfg, &dom) {
             if let Some(shape) = shape(f, &cfg, &l)
                 && let Some(trips) = trip_count(f, &shape)
-                && (f.block(shape.header).insts.len() + f.block(shape.body).insts.len()) * (trips + 1) <= MAX_SIZE
+                && (size(f, shape.header) + size(f, shape.body)) * (trips + 1) <= MAX_SIZE
             {
                 unroll(f, &shape, trips);
                 done = true;
@@ -47,6 +47,11 @@ pub fn run(f: &mut Function) -> bool {
         remove_unreachable(f);
     }
     changed
+}
+
+/// The instructions of a block, the marks for a debugger left out.
+fn size(f: &Function, b: Block) -> usize {
+    f.block(b).insts.iter().filter(|&&v| !f.inst(v).is_debug()).count()
 }
 
 /// A loop of the handled shape.

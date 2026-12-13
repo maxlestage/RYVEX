@@ -18,6 +18,8 @@ pub fn run(f: &mut Function) -> bool {
             placed[v.index()] = true;
         }
     }
+    // A mark for a debugger that names a value no longer placed forgets it.
+    crate::util::forget_removed(f, |x| !placed[x.index()]);
     // A value still named but not placed (which only a broken function has) is
     // kept, as a nop of its type, so that the names stay meaningful.
     let mut keep = placed.clone();

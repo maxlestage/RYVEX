@@ -11,7 +11,9 @@
 //!
 //! Of the type qualifiers, `volatile` is followed everywhere (see
 //! [`crate::types::Type::Volatile`] and [`Expr::volatile`]) and `const` for
-//! the objects with static storage, which it sends to read-only data.
+//! the objects with static storage, which it sends to read-only data. All
+//! three are kept for a debugger on the variables, the members and what
+//! the functions return ([`Qualifiers`]).
 
 mod expr;
 
@@ -125,11 +127,36 @@ enum Storage {
     Static,
 }
 
-/// The qualifiers of an object: `restrict` and `_Atomic` are not kept.
+/// The qualifiers of an object, and of what it points to (for a debugger):
+/// `_Atomic` is not kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Quals {
     constant: bool,
     volatile: bool,
+    restrict: bool,
+    /// Those of what the object points to, as [`Qualifiers`] of an object.
+    below: Qualifiers,
+}
+
+impl Quals {
+    /// All of them, by level ([`Qualifiers`]).
+    fn chain(self) -> Qualifiers {
+        let top = Qualifiers {
+            constant: self.constant as u32,
+            volatile: self.volatile as u32,
+            restrict: self.restrict as u32,
+        };
+        top.or(self.below.above())
+    }
+
+    fn or(self, o: Quals) -> Quals {
+        Quals {
+            constant: self.constant || o.constant,
+            volatile: self.volatile || o.volatile,
+            restrict: self.restrict || o.restrict,
+            below: self.below.or(o.below),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -216,6 +243,7 @@ struct Param {
     ty: Type,
     loc: Loc,
     volatile: bool,
+    quals: Qualifiers,
 }
 
 /// A declarator: the name, its place, the type, the qualifiers of the object
@@ -624,7 +652,7 @@ impl Parser {
                     } else {
                         storage
                     };
-                    return self.function_def(name, sym, f, params, storage, loc);
+                    return self.function_def(name, sym, (f, d.quals.chain()), params, storage, loc);
                 }
                 if storage == Storage::Static {
                     self.static_functions_insert(&sym);
@@ -844,7 +872,8 @@ impl Parser {
                 "inline" => attrs.inline = true,
                 "const" => attrs.quals.constant = true,
                 "volatile" => attrs.quals.volatile = true,
-                "restrict" | "_Noreturn" => {}
+                "restrict" => attrs.quals.restrict = true,
+                "_Noreturn" => {}
                 "_Atomic" => {
                     if self.is_at(1, "(") {
                         return err(t.loc, "_Atomic types are not supported");
@@ -909,8 +938,7 @@ impl Parser {
                         && let Some(Sym::Typedef(ty, quals)) = self.lookup(&t.text)
                     {
                         other = Some(ty.clone());
-                        attrs.quals.constant |= quals.constant;
-                        attrs.quals.volatile |= quals.volatile;
+                        attrs.quals = attrs.quals.or(*quals);
                         self.pos += 1;
                         continue;
                     }
@@ -1152,6 +1180,7 @@ impl Parser {
                     align: mattrs.align.max(more.align).max(1),
                     packed: mattrs.packed || more.packed,
                     volatile: quals.volatile,
+                    quals: quals.chain(),
                 });
                 if !self.eat(",") {
                     break;
@@ -1254,7 +1283,9 @@ impl Parser {
                 quals.constant = true;
             } else if self.eat("volatile") {
                 quals.volatile = true;
-            } else if self.is("restrict") || self.is("_Atomic") {
+            } else if self.eat("restrict") {
+                quals.restrict = true;
+            } else if self.is("_Atomic") {
                 self.pos += 1;
             } else if self.is("__attribute__") || self.is("__attribute") {
                 let mut a = Attrs::default();
@@ -1270,10 +1301,11 @@ impl Parser {
     /// the object it declares: of its elements, for an array.
     fn declarator(&mut self, mut ty: Type, quals: Quals) -> Result<Declarator> {
         let more = self.qualifiers()?;
-        let mut quals = Quals { constant: quals.constant || more.constant, volatile: quals.volatile || more.volatile };
+        let mut quals = quals.or(more);
         while self.eat("*") {
             ty = Type::ptr_to(ty, quals.volatile);
-            quals = self.qualifiers()?;
+            let below = quals.chain();
+            quals = Quals { below, ..self.qualifiers()? };
         }
         if self.is("(") && self.nested_declarator() {
             // The inside applies to the type built by what follows it.
@@ -1425,7 +1457,13 @@ impl Parser {
             loop {
                 let ploc = self.loc();
                 let (name, _) = self.ident()?;
-                list.push(Param { name: Some(name), ty: Type::Void, loc: ploc, volatile: false });
+                list.push(Param {
+                    name: Some(name),
+                    ty: Type::Void,
+                    loc: ploc,
+                    volatile: false,
+                    quals: Qualifiers::default(),
+                });
                 if !self.eat(",") {
                     break;
                 }
@@ -1466,13 +1504,13 @@ impl Parser {
                 }
                 // An array is a pointer to its elements, which have the
                 // qualifiers; the parameter itself has none then.
-                let (ty, volatile) = match d.ty {
+                let (ty, volatile, quals) = match d.ty {
                     Type::Array(e, _) | Type::Vla(e, _) if d.quals.volatile => {
-                        (Type::ptr_to((*e).clone(), true), false)
+                        (Type::ptr_to((*e).clone(), true), false, d.quals.chain().above())
                     }
-                    Type::Array(e, _) | Type::Vla(e, _) => (Type::Ptr(e), false),
-                    t @ Type::Func(_) => (Type::ptr(t), false),
-                    t => (t, d.quals.volatile),
+                    Type::Array(e, _) | Type::Vla(e, _) => (Type::Ptr(e), false, d.quals.chain().above()),
+                    t @ Type::Func(_) => (Type::ptr(t), false, Qualifiers::default()),
+                    t => (t, d.quals.volatile, d.quals.chain()),
                 };
                 if ty.is_void() {
                     return err(ploc, "a parameter cannot be void");
@@ -1487,7 +1525,7 @@ impl Parser {
                 if let Some(n) = &name {
                     self.declare(n.clone(), Sym::Local(u32::MAX, ty.clone()));
                 }
-                list.push(Param { name, ty, loc: ploc, volatile });
+                list.push(Param { name, ty, loc: ploc, volatile, quals });
                 if !self.eat(",") {
                     break;
                 }
@@ -1551,6 +1589,7 @@ impl Parser {
                     loc,
                     readonly: false,
                     volatile: false,
+                    quals: Qualifiers::default(),
                 });
                 self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: false });
                 self.unit.globals.len() - 1
@@ -1565,6 +1604,7 @@ impl Parser {
         g.align = g.align.max(attrs.align);
         g.volatile |= quals.volatile;
         g.readonly |= quals.constant;
+        g.quals = g.quals.or(quals.chain());
         if defines {
             self.globals.get_mut(&sym).expect("added").defined = true;
             self.unit.dllimports.remove(&sym);
@@ -1632,11 +1672,11 @@ impl Parser {
                 if d.ty.is_variably_modified() {
                     return err(loc, "an array of variable length in an old-style parameter list");
                 }
-                (p.ty, p.volatile) = match d.ty {
-                    Type::Array(e, _) => (Type::Ptr(e), false),
-                    t @ Type::Func(_) => (Type::ptr(t), false),
+                (p.ty, p.volatile, p.quals) = match d.ty {
+                    Type::Array(e, _) => (Type::Ptr(e), false, d.quals.chain().above()),
+                    t @ Type::Func(_) => (Type::ptr(t), false, Qualifiers::default()),
                     t if t.is_void() => return err(loc, "a parameter cannot be void"),
-                    t => (t, d.quals.volatile),
+                    t => (t, d.quals.volatile, d.quals.chain()),
                 };
                 p.loc = loc;
                 if !self.eat(",") {
@@ -1664,7 +1704,7 @@ impl Parser {
         &mut self,
         name: Rc<str>,
         sym: Rc<str>,
-        f: Rc<FuncType>,
+        (f, ret_quals): (Rc<FuncType>, Qualifiers),
         params: Vec<Param>,
         storage: Storage,
         loc: Loc,
@@ -1694,12 +1734,13 @@ impl Parser {
         });
         self.scopes.push(Scope::default());
         let mut ids = vec![];
-        for Param { name: pname, ty: pty, loc: ploc, volatile } in params {
+        for Param { name: pname, ty: pty, loc: ploc, volatile, quals } in params {
             if !self.types.is_complete(&pty) {
                 return err(ploc, format!("parameter of incomplete type '{}'", self.types.name(&pty)));
             }
             let pname = pname.unwrap_or_else(|| "".into());
             let id = self.add_local(pname.clone(), pty.clone(), 1, volatile, ploc);
+            self.fctx().locals[id as usize].quals = quals;
             if !pname.is_empty() {
                 self.declare(pname, Sym::Local(id, pty));
             }
@@ -1724,13 +1765,15 @@ impl Parser {
             locals: ctx.locals,
             body,
             loc,
+            ret_quals,
         });
         Ok(())
     }
 
     fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64, volatile: bool, loc: Loc) -> u32 {
         let ctx = self.fctx.as_mut().expect("in a function");
-        ctx.locals.push(Local { name, ty, align, volatile, loc });
+        let quals = Qualifiers::default();
+        ctx.locals.push(Local { name, ty, align, volatile, loc, quals });
         ctx.locals.len() as u32 - 1
     }
 
@@ -1840,6 +1883,7 @@ impl Parser {
                     loc,
                     readonly: d.quals.constant,
                     volatile: d.quals.volatile,
+                    quals: d.quals.chain(),
                 });
                 let index = self.unit.globals.len() - 1;
                 self.globals.insert(sym.clone(), GlobalState { index, defined: true });
@@ -1858,6 +1902,7 @@ impl Parser {
                     return err(loc, format!("variable '{name}' declared void"));
                 }
                 let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile, loc);
+                self.fctx().locals[id as usize].quals = d.quals.chain();
                 self.declare(name.clone(), Sym::Local(id, d.ty.clone()));
                 if d.ty.is_vla() && self.is("=") {
                     return err(self.loc(), "an array of variable length cannot be initialized");

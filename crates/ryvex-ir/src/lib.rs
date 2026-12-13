@@ -662,6 +662,49 @@ pub enum Inst {
     TypeId(String),
     /// Left by passes in place of a removed instruction.
     Nop,
+    /// What variable `var` of the source holds from here on, for a
+    /// debugger (`cc -g`). It makes no code and has no value; its operand
+    /// is not a use: [`Inst::for_each_arg`] leaves it out, so that no pass
+    /// keeps a value, or a slot in memory, for it, and the code is the
+    /// same with or without these marks. Passes rename it as any operand
+    /// ([`Inst::map_args`]), and one that removes the value turns the mark
+    /// into [`DebugValue::Unknown`] (or [`DebugValue::Const`] for a
+    /// constant; [`DebugValue::Declared`] for the address of the variable):
+    /// a debugger then says the variable was optimized out rather than show
+    /// a wrong value.
+    Debug(u32, DebugValue),
+}
+
+/// What a variable holds from an [`Inst::Debug`] on. A variable comes into
+/// scope with [`DebugValue::Addr`] or [`DebugValue::Declared`] (where it is
+/// declared), and leaves it with [`DebugValue::Out`]; the others change
+/// what it holds, not its scope.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DebugValue {
+    /// It comes into scope, its bytes in memory at this address (a slot of
+    /// the frame) as long as it is in scope.
+    Addr(Value),
+    /// It comes into scope, its value not known.
+    Declared,
+    /// It is this value.
+    Value(Value),
+    /// It is this constant: its type and its bits (those of an `f32` for
+    /// an `f32`).
+    Const(Type, u64),
+    /// Its value is not known.
+    Unknown,
+    /// It is out of scope (the end of its block).
+    Out,
+}
+
+impl DebugValue {
+    /// The value it names, if any.
+    pub fn operand(self) -> Option<Value> {
+        match self {
+            DebugValue::Addr(v) | DebugValue::Value(v) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 impl Inst {
@@ -676,7 +719,8 @@ impl Inst {
             | Inst::Addr(_)
             | Inst::LandingPad { .. }
             | Inst::TypeId(_)
-            | Inst::Nop => {}
+            | Inst::Nop
+            | Inst::Debug(..) => {}
             Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
                 f(*a);
                 f(*b)
@@ -715,7 +759,9 @@ impl Inst {
             | Inst::Addr(_)
             | Inst::LandingPad { .. }
             | Inst::TypeId(_)
-            | Inst::Nop => {}
+            | Inst::Nop
+            | Inst::Debug(_, DebugValue::Const(..) | DebugValue::Declared | DebugValue::Unknown | DebugValue::Out) => {}
+            Inst::Debug(_, DebugValue::Addr(a) | DebugValue::Value(a)) => f(a),
             Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
                 f(a);
                 f(b)
@@ -756,7 +802,8 @@ impl Inst {
     pub fn has_side_effects(&self) -> bool {
         matches!(
             self,
-            Inst::Store(..)
+            Inst::Debug(..)
+                | Inst::Store(..)
                 | Inst::Call(..)
                 | Inst::CallInd(..)
                 | Inst::SwiftCall(..)
@@ -767,6 +814,11 @@ impl Inst {
                 | Inst::StackSave
                 | Inst::StackRestore(_)
         )
+    }
+
+    /// Whether the instruction is a mark for a debugger ([`Inst::Debug`]).
+    pub fn is_debug(&self) -> bool {
+        matches!(self, Inst::Debug(..))
     }
 
     /// Whether the instruction calls a function, of any convention.
@@ -1055,7 +1107,7 @@ impl Function {
         if !matches!(data.term, Term::Invoke(..)) {
             return None;
         }
-        let v = *data.insts.iter().rev().find(|&&v| !matches!(self.inst(v), Inst::Result(..)))?;
+        let v = *data.insts.iter().rev().find(|&&v| !matches!(self.inst(v), Inst::Result(..) | Inst::Debug(..)))?;
         matches!(self.inst(v), Inst::Call(..) | Inst::CallInd(..)).then_some(v)
     }
 
@@ -1092,9 +1144,64 @@ impl Function {
         types
     }
 
-    /// Number of instructions placed in blocks.
+    /// Number of instructions placed in blocks (and terminators), the marks
+    /// for a debugger left out ([`Inst::Debug`]).
     pub fn size(&self) -> usize {
-        self.blocks.iter().map(|b| b.insts.len() + 1).sum()
+        self.blocks.iter().map(|b| b.insts.iter().filter(|&&v| !self.inst(v).is_debug()).count() + 1).sum()
+    }
+
+    /// A value as the constant of a mark for a debugger
+    /// ([`DebugValue::Const`]), when it is a constant.
+    pub fn debug_constant(&self, x: Value) -> Option<DebugValue> {
+        let ty = self.ty(x)?;
+        match self.inst(x) {
+            Inst::Iconst(k) if ty.is_int() => Some(DebugValue::Const(ty, *k & ty.mask())),
+            Inst::Fconst(k) if ty == Type::F32 => Some(DebugValue::Const(ty, (*k as f32).to_bits() as u64)),
+            Inst::Fconst(k) if ty == Type::F64 => Some(DebugValue::Const(ty, k.to_bits())),
+            _ => None,
+        }
+    }
+
+    /// Whether the function holds marks for a debugger ([`Inst::Debug`]).
+    pub fn has_debug(&self) -> bool {
+        self.blocks.iter().flat_map(|b| &b.insts).any(|&v| self.inst(v).is_debug())
+    }
+
+    /// The function without its marks for a debugger ([`Inst::Debug`]),
+    /// placed or not, the values after each numbered one less for each mark
+    /// before it, and the value each of its values was (by index): what a
+    /// backend compiles, the same function the passes give without the
+    /// marks.
+    pub fn without_debug(&self) -> (Function, Vec<Value>) {
+        let mut new_index: Vec<Option<Value>> = vec![None; self.insts.len()];
+        let mut old = vec![];
+        for (i, d) in self.insts.iter().enumerate() {
+            if !d.inst.is_debug() {
+                new_index[i] = Some(Value(old.len() as u32));
+                old.push(Value(i as u32));
+            }
+        }
+        let mut g = self.clone();
+        if old.len() == self.insts.len() {
+            return (g, old);
+        }
+        let map = |v: &mut Value| *v = new_index[v.index()].expect("a mark is no operand");
+        g.insts = old
+            .iter()
+            .map(|&v| {
+                let mut d = self.insts[v.index()].clone();
+                d.inst.map_args(map);
+                d
+            })
+            .collect();
+        for b in &mut g.blocks {
+            b.insts.retain(|v| new_index[v.index()].is_some());
+            for v in &mut b.insts {
+                map(v);
+            }
+            b.term.map_arg(map);
+        }
+        (g, old)
     }
 }
 

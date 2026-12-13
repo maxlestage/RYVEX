@@ -17,7 +17,11 @@
 //!
 //! A backend may also tell where the values of the IR are while the code
 //! runs ([`Recorder::values`]): the register or the spill slot the
-//! allocator gave each, over the code where the value is there.
+//! allocator gave each, over the code where the value is there. A value
+//! read last by an instruction is there at its start only (in a call, the
+//! callee may change its register); one live out of a block, to the end of
+//! that block only (the next block of before may be elsewhere in the code,
+//! and not hold it).
 //!
 //! And it tells how the function makes its frame ([`Recorder::frame`]):
 //! the rules of call frame information that find the frame of the caller
@@ -305,6 +309,21 @@ impl Recorder {
             let value = Value(v as u32);
             let Some(loc) = loc(value, *home) else { continue };
             for &(s, e) in &homes.ranges[r.vindex()] {
+                // Live out of a block: to the read of the first instruction
+                // of the next one, which may be elsewhere in the code, and
+                // need not hold it (not live there): to the end of the
+                // block only.
+                let live = |sets: &[Vec<u64>], b: usize| {
+                    sets.get(b).and_then(|w| w.get(r.vindex() / 64)).is_some_and(|w| w >> (r.vindex() % 64) & 1 == 1)
+                };
+                let next = (e % 2 == 0 && e > 0)
+                    .then(
+                        || if e / 2 == n { Some(block_start.len()) } else { block_start.binary_search(&(e / 2)).ok() },
+                    )
+                    .flatten()
+                    .filter(|&b| b > 0);
+                let out_of = next.is_some_and(|b| live(&homes.live_out, b - 1) && !live(&homes.live_in, b));
+                let e = if out_of { e - 1 } else { e };
                 let (Some((sb, si)), Some((eb, mut ei))) = (place(s / 2), place(e / 2)) else { continue };
                 // Written at an odd position: there once its instruction
                 // (and the spill after it) is done; read at an even one.
@@ -318,10 +337,21 @@ impl Recorder {
                 // Read last by a copy the allocator removed: the register
                 // keeps the value until the next instruction with code.
                 let Some((mut a, mut to)) = bounds(eb, ei) else { continue };
-                while a == to && ei + 2 < homes.starts[eb].len() {
+                while a == to && ei + 2 < homes.starts[eb].len() && !out_of {
                     ei += 1;
                     let Some(next) = bounds(eb, ei) else { break };
                     (a, to) = next;
+                }
+                // Out of a block: to the end of its code. Read last by an
+                // instruction: there at its start only. A debugger looks
+                // for the variables of a caller at its return address less
+                // one, in its call, where a register the callee may change
+                // no longer holds the value.
+                if out_of {
+                    let Some((_, end)) = whole(eb) else { continue };
+                    to = end;
+                } else if a < to {
+                    to = a + 1;
                 }
                 // The blocks from `sb` to `eb`, in runs of blocks one after
                 // the other in the code too: each run is a range.

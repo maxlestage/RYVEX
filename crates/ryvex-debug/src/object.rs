@@ -12,10 +12,12 @@
 //!
 //! The variables of a function are in memory over its whole body: in the
 //! slots of its frame (at a register plus an offset) or at the address of
-//! a symbol; or, in optimized code, in a register or a spill slot over
-//! ranges of its code (a list of `.debug_loclists`). Every variable of a
-//! function is a child of the function: the scopes of its blocks are not
-//! written.
+//! a symbol; or, in optimized code, in a register, a spill slot or a
+//! constant over ranges of its code (a list of `.debug_loclists`). The
+//! variables of the blocks of a function are in the lexical blocks of its
+//! scopes ([`Scope`]), over the code of each (one range, or a list of
+//! `.debug_rnglists`), so that a name hides the same name of a scope
+//! around it, as in the source.
 
 use crate::dwarf::{Format, sleb, uleb};
 
@@ -36,6 +38,17 @@ pub enum Type {
     /// A function, what a pointer to a function points to (its parameters
     /// are not written).
     Function { ret: Option<TypeId> },
+    /// A type with a qualifier (`const`, `volatile`, `restrict`); of
+    /// nothing known for `void`.
+    Qualified { qualifier: Qualifier, of: Option<TypeId> },
+}
+
+/// A qualifier of a type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Qualifier {
+    Const,
+    Volatile,
+    Restrict,
 }
 
 pub const DW_ATE_BOOLEAN: u8 = 0x02;
@@ -107,6 +120,19 @@ pub struct Function {
     pub prologue_end: Option<u64>,
     pub params: Vec<Variable>,
     pub locals: Vec<Variable>,
+    /// The scopes of its blocks that declare variables, outermost first.
+    pub scopes: Vec<Scope>,
+}
+
+/// A scope of a function (a lexical block): the code it covers, its
+/// variables and the scopes inside it, whose code is in its own.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    /// (first offset, the offset after the last) in the code of the
+    /// function, in order; none: the scope is not written.
+    pub ranges: Vec<(u64, u64)>,
+    pub locals: Vec<Variable>,
+    pub scopes: Vec<Scope>,
 }
 
 /// A unit of C.
@@ -163,8 +189,12 @@ const DW_TAG_SUBROUTINE_TYPE: u64 = 0x15;
 const DW_TAG_UNION_TYPE: u64 = 0x17;
 const DW_TAG_SUBRANGE_TYPE: u64 = 0x21;
 const DW_TAG_BASE_TYPE: u64 = 0x24;
+const DW_TAG_LEXICAL_BLOCK: u64 = 0x0b;
+const DW_TAG_CONST_TYPE: u64 = 0x26;
 const DW_TAG_SUBPROGRAM: u64 = 0x2e;
 const DW_TAG_VARIABLE: u64 = 0x34;
+const DW_TAG_VOLATILE_TYPE: u64 = 0x35;
+const DW_TAG_RESTRICT_TYPE: u64 = 0x37;
 // Attributes.
 const DW_AT_LOCATION: u64 = 0x02;
 const DW_AT_NAME: u64 = 0x03;
@@ -185,6 +215,7 @@ const DW_AT_ENCODING: u64 = 0x3e;
 const DW_AT_EXTERNAL: u64 = 0x3f;
 const DW_AT_FRAME_BASE: u64 = 0x40;
 const DW_AT_TYPE: u64 = 0x49;
+const DW_AT_RANGES: u64 = 0x55;
 const DW_AT_DATA_BIT_OFFSET: u64 = 0x6b;
 const DW_AT_BIT_SIZE: u64 = 0x0d;
 // Forms.
@@ -205,6 +236,8 @@ const DW_OP_ADDR: u8 = 0x03;
 const DW_OP_CALL_FRAME_CFA: u8 = 0x9c;
 const DW_LLE_END_OF_LIST: u8 = 0x00;
 const DW_LLE_START_LENGTH: u8 = 0x08;
+const DW_RLE_END_OF_LIST: u8 = 0x00;
+const DW_RLE_START_LENGTH: u8 = 0x07;
 // The line program.
 const DW_LNCT_PATH: u64 = 0x1;
 const DW_LNCT_DIRECTORY_INDEX: u64 = 0x2;
@@ -248,6 +281,13 @@ const AB_PARAM_NOWHERE: u64 = 24;
 const AB_LOCAL_NOWHERE: u64 = 25;
 const AB_PARAM_LIST: u64 = 26;
 const AB_LOCAL_LIST: u64 = 27;
+const AB_BLOCK: u64 = 28;
+const AB_BLOCK_RANGES: u64 = 29;
+const AB_CONST: u64 = 30;
+const AB_CONST_VOID: u64 = 31;
+const AB_VOLATILE: u64 = 32;
+const AB_VOLATILE_VOID: u64 = 33;
+const AB_RESTRICT: u64 = 34;
 
 /// An abbreviation: its code, its tag, whether it has children, and its
 /// attributes with their forms.
@@ -382,6 +422,13 @@ fn abbreviations() -> Vec<Abbreviation> {
         (AB_LOCAL_NOWHERE, local_nowhere.0, false, local_nowhere.1),
         (AB_PARAM_LIST, param_list.0, false, param_list.1),
         (AB_LOCAL_LIST, local_list.0, false, local_list.1),
+        (AB_BLOCK, DW_TAG_LEXICAL_BLOCK, true, vec![(DW_AT_LOW_PC, DW_FORM_ADDR), (DW_AT_HIGH_PC, DW_FORM_DATA8)]),
+        (AB_BLOCK_RANGES, DW_TAG_LEXICAL_BLOCK, true, vec![(DW_AT_RANGES, DW_FORM_SEC_OFFSET)]),
+        (AB_CONST, DW_TAG_CONST_TYPE, false, vec![(DW_AT_TYPE, DW_FORM_REF4)]),
+        (AB_CONST_VOID, DW_TAG_CONST_TYPE, false, vec![]),
+        (AB_VOLATILE, DW_TAG_VOLATILE_TYPE, false, vec![(DW_AT_TYPE, DW_FORM_REF4)]),
+        (AB_VOLATILE_VOID, DW_TAG_VOLATILE_TYPE, false, vec![]),
+        (AB_RESTRICT, DW_TAG_RESTRICT_TYPE, false, vec![(DW_AT_TYPE, DW_FORM_REF4)]),
     ]
 }
 
@@ -622,6 +669,20 @@ impl Unit {
                         reference(&mut info, &mut refs, *ret);
                     }
                 }
+                Type::Qualified { qualifier, of } => {
+                    let code = match (qualifier, of.is_some()) {
+                        (Qualifier::Const, true) => AB_CONST,
+                        (Qualifier::Const, false) => AB_CONST_VOID,
+                        (Qualifier::Volatile, true) => AB_VOLATILE,
+                        (Qualifier::Volatile, false) => AB_VOLATILE_VOID,
+                        // `restrict` qualifies pointers only.
+                        (Qualifier::Restrict, _) => AB_RESTRICT,
+                    };
+                    info.uleb(code);
+                    if let Some(of) = of {
+                        reference(&mut info, &mut refs, *of);
+                    }
+                }
             }
         }
         // The lists of places: a header, then each list, its ranges from
@@ -633,6 +694,14 @@ impl Unit {
         loclists.u8(0); // segment selector size
         loclists.u32(0); // no table of offsets
         let mut lists = 0;
+        // The lists of ranges of the scopes split in several.
+        let mut rnglists = Out::new(format);
+        rnglists.u32(0);
+        rnglists.u16(5);
+        rnglists.u8(format.address_size);
+        rnglists.u8(0); // segment selector size
+        rnglists.u32(0); // no table of offsets
+        let mut ranges_lists = 0;
         // What a variable is, where it is (`symbol`: of its function).
         let variable = |info: &mut Out,
                         refs: &mut Vec<(usize, TypeId)>,
@@ -694,10 +763,7 @@ impl Unit {
             info.u64(f.size);
             info.uleb(1);
             info.u8(DW_OP_CALL_FRAME_CFA);
-            for (vars, (code, nowhere, list)) in [
-                (&f.params, (AB_PARAM, AB_PARAM_NOWHERE, AB_PARAM_LIST)),
-                (&f.locals, (AB_LOCAL, AB_LOCAL_NOWHERE, AB_LOCAL_LIST)),
-            ] {
+            let mut put = |info: &mut Out, vars: &[Variable], (code, nowhere, list): (u64, u64, u64)| {
                 for v in vars {
                     let code = match &v.location {
                         Location::None => nowhere,
@@ -708,8 +774,41 @@ impl Unit {
                         }
                         _ => code,
                     };
-                    variable(&mut info, &mut refs, &mut strs, &mut loclists, v, code, &f.symbol);
+                    variable(info, &mut refs, &mut strs, &mut loclists, v, code, &f.symbol);
                 }
+            };
+            put(&mut info, &f.params, (AB_PARAM, AB_PARAM_NOWHERE, AB_PARAM_LIST));
+            put(&mut info, &f.locals, (AB_LOCAL, AB_LOCAL_NOWHERE, AB_LOCAL_LIST));
+            // The scopes, depth first: each opened, its variables, the
+            // scopes inside it, then closed.
+            let mut stack: Vec<Option<&Scope>> = f.scopes.iter().rev().map(Some).collect();
+            while let Some(item) = stack.pop() {
+                let Some(scope) = item else {
+                    info.u8(0);
+                    continue;
+                };
+                match scope.ranges[..] {
+                    [] => continue,
+                    [(from, to)] => {
+                        info.uleb(AB_BLOCK);
+                        info.addr(&f.symbol, from as i64);
+                        info.u64(to - from);
+                    }
+                    _ => {
+                        info.uleb(AB_BLOCK_RANGES);
+                        info.offset_in(".debug_rnglists", rnglists.bytes.len() as u32);
+                        for &(from, to) in &scope.ranges {
+                            rnglists.u8(DW_RLE_START_LENGTH);
+                            rnglists.addr(&f.symbol, from as i64);
+                            rnglists.uleb(to - from);
+                        }
+                        rnglists.u8(DW_RLE_END_OF_LIST);
+                        ranges_lists += 1;
+                    }
+                }
+                put(&mut info, &scope.locals, (AB_LOCAL, AB_LOCAL_NOWHERE, AB_LOCAL_LIST));
+                stack.push(None);
+                stack.extend(scope.scopes.iter().rev().map(Some));
             }
             info.u8(0);
         }
@@ -729,6 +828,10 @@ impl Unit {
         if lists > 0 {
             loclists.patch_length(0);
             sections.push(loclists.section(".debug_loclists"));
+        }
+        if ranges_lists > 0 {
+            rnglists.patch_length(0);
+            sections.push(rnglists.section(".debug_rnglists"));
         }
         sections
     }
@@ -951,6 +1054,7 @@ mod tests {
                 prologue_end: Some(8),
                 params: vec![var("a", 3, Location::Expr(vec![0x76, 0x7c]))],
                 locals: vec![var("s", 5, Location::Symbol("f.s.1".into())), var("gone", 4, Location::None)],
+                scopes: vec![],
             }],
             globals: vec![Variable { external: true, ..var("g", 1, Location::Symbol("g".into())) }],
             code: Some(("f".into(), 32)),
@@ -1026,6 +1130,59 @@ mod tests {
         // Nowhere: no list.
         u.functions[0].params[0].location = Location::List(vec![]);
         assert!(u.write(Format::BE64).iter().all(|s| s.name != ".debug_loclists"));
+    }
+
+    /// Lexical blocks: one range in the entry, several in a list of
+    /// `.debug_rnglists`, a block without code not written; types with
+    /// qualifiers, `const void` without a type.
+    #[test]
+    fn blocks_and_qualifiers() {
+        let mut u = unit();
+        let block = |ranges: Vec<(u64, u64)>, name: &str, scopes| Scope {
+            ranges,
+            locals: vec![Variable {
+                name: name.into(),
+                ty: 3,
+                file: 0,
+                line: 6,
+                location: Location::None,
+                external: false,
+            }],
+            scopes,
+        };
+        let inner = block(vec![(12, 16), (24, 28)], "y", vec![]);
+        u.functions[0].scopes = vec![block(vec![(8, 30)], "x", vec![inner]), block(vec![], "z", vec![])];
+        u.types.push(Type::Qualified { qualifier: Qualifier::Const, of: Some(0) });
+        u.types.push(Type::Qualified { qualifier: Qualifier::Const, of: None });
+        u.types.push(Type::Pointer { size: 8, to: Some(4) });
+        u.types.push(Type::Qualified { qualifier: Qualifier::Restrict, of: Some(5) });
+        u.types.push(Type::Qualified { qualifier: Qualifier::Volatile, of: Some(0) });
+        let sections = u.write(Format::LE64);
+        let names: Vec<&str> = sections.iter().map(|s| s.name).collect();
+        assert_eq!(names.last(), Some(&".debug_rnglists"));
+        assert!(sections[1].relocs.iter().any(|r| r.target == Target::Section(".debug_rnglists")));
+        let lists = sections.last().unwrap();
+        // The header, then the list: two ranges from the symbol of the
+        // function, and its end.
+        assert_eq!(&lists.bytes[4..12], &[5, 0, 8, 0, 0, 0, 0, 0]);
+        assert_eq!(lists.bytes[12], DW_RLE_START_LENGTH);
+        let relocs: Vec<(&Target, i64)> = lists.relocs.iter().map(|r| (&r.target, r.addend)).collect();
+        let f = Target::Symbol("f".into());
+        assert_eq!(relocs, [(&f, 12), (&f, 24)]);
+        assert_eq!(lists.bytes.last(), Some(&DW_RLE_END_OF_LIST));
+        // The names of the variables of the blocks written, not that of the
+        // block without code.
+        let strs = &sections[3].bytes;
+        let has = |n: &str| strs.windows(n.len() + 1).any(|w| w[..n.len()] == *n.as_bytes() && w[n.len()] == 0);
+        assert!(has("x") && has("y") && !has("z"));
+        // The tags of the abbreviations.
+        let abbrev = &sections[0].bytes;
+        for tag in [DW_TAG_LEXICAL_BLOCK, DW_TAG_CONST_TYPE, DW_TAG_VOLATILE_TYPE, DW_TAG_RESTRICT_TYPE] {
+            assert!(abbrev.windows(2).any(|w| w[0] as u64 == tag && w[1] <= 1), "{tag:#x}");
+        }
+        // Without blocks of several ranges: no list.
+        u.functions[0].scopes[0].scopes.clear();
+        assert!(u.write(Format::LE64).iter().all(|s| s.name != ".debug_rnglists"));
     }
 
     /// `.debug_frame` of an object: the common entry and the entries padded

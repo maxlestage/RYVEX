@@ -1,7 +1,7 @@
 //! Small tools shared by the passes: constants, batched replacement of
 //! values, removal of instructions, edits of phis.
 
-use ryvex_ir::{Block, Function, Inst, Type, Value};
+use ryvex_ir::{Block, DebugValue, Function, Inst, Type, Value};
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -236,6 +236,7 @@ impl Replacements {
 /// them into `nop` (their type is kept, so that a phi entry from an
 /// unreachable block that still names one keeps its type).
 pub(crate) fn remove_marked(f: &mut Function, dead: &[bool]) -> bool {
+    forget_removed(f, |v| dead.get(v.index()).copied().unwrap_or(false));
     let mut any = false;
     for b in 0..f.blocks.len() {
         let before = f.blocks[b].insts.len();
@@ -301,4 +302,28 @@ pub(crate) fn division_may_trap(f: &Function, inst: &Inst) -> bool {
         }
         _ => false,
     }
+}
+
+/// The marks for a debugger ([`Inst::Debug`]) that name a value `gone`
+/// says is about to be removed: a constant stays as such, any other value
+/// is no longer known (the debugger says the variable was optimized out);
+/// a variable whose memory is gone is declared there all the same.
+pub(crate) fn forget_removed(f: &mut Function, gone: impl Fn(Value) -> bool) {
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            let v = f.blocks[b].insts[i];
+            let Inst::Debug(var, what) = *f.inst(v) else { continue };
+            let Some(x) = what.operand().filter(|&x| gone(x)) else { continue };
+            let now = match what {
+                DebugValue::Addr(_) => DebugValue::Declared,
+                _ => f.debug_constant(x).unwrap_or(DebugValue::Unknown),
+            };
+            *f.inst_mut(v) = Inst::Debug(var, now);
+        }
+    }
+}
+
+/// Whether a block holds nothing but marks for a debugger.
+pub(crate) fn only_debug(f: &Function, b: Block) -> bool {
+    f.block(b).insts.iter().all(|&v| f.inst(v).is_debug())
 }

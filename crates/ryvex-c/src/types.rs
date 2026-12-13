@@ -22,8 +22,10 @@
 //! objects with static storage, which go to read-only data). `volatile` is
 //! kept where it changes the code: on the members of a structure
 //! ([`Field::volatile`]) and on what a pointer points to
-//! ([`Type::Volatile`]); the parser keeps it for variables. Enumerations are
-//! their underlying integer type.
+//! ([`Type::Volatile`]); the parser keeps it for variables. The three are
+//! kept apart for a debugger, on each variable and member, by the level of
+//! pointer they apply to ([`Qualifiers`]). Enumerations are their
+//! underlying integer type.
 
 use std::rc::Rc;
 
@@ -82,6 +84,43 @@ pub struct FuncType {
     pub prototyped: bool,
 }
 
+/// The qualifiers of a declared object and of what it points to, for a
+/// debugger: bit `i` of each mask is set when the object reached through
+/// `i` pointers has the qualifier (bit 0: the object itself; bit 1: what it
+/// points to). An array has the qualifiers of its elements, at the same
+/// level; the type of a function has none (those of what it returns are
+/// not counted).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Qualifiers {
+    pub constant: u32,
+    pub volatile: u32,
+    pub restrict: u32,
+}
+
+impl Qualifiers {
+    pub fn is_empty(self) -> bool {
+        self.constant | self.volatile | self.restrict == 0
+    }
+
+    /// Those of what the object points to, as those of an object.
+    pub fn below(self) -> Qualifiers {
+        Qualifiers { constant: self.constant >> 1, volatile: self.volatile >> 1, restrict: self.restrict >> 1 }
+    }
+
+    /// Those of a pointer without qualifiers to an object that has these.
+    pub fn above(self) -> Qualifiers {
+        Qualifiers { constant: self.constant << 1, volatile: self.volatile << 1, restrict: self.restrict << 1 }
+    }
+
+    pub fn or(self, o: Qualifiers) -> Qualifiers {
+        Qualifiers {
+            constant: self.constant | o.constant,
+            volatile: self.volatile | o.volatile,
+            restrict: self.restrict | o.restrict,
+        }
+    }
+}
+
 /// A member of a structure or a union.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Field {
@@ -96,6 +135,8 @@ pub struct Field {
     pub bits: Option<(u32, u32)>,
     /// Declared `volatile`: every access of the member is performed.
     pub volatile: bool,
+    /// Its qualifiers, for a debugger.
+    pub quals: Qualifiers,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,11 +163,13 @@ pub struct Member {
     /// not at all.
     pub packed: bool,
     pub volatile: bool,
+    /// Its qualifiers, for a debugger ([`Field::quals`]).
+    pub quals: Qualifiers,
 }
 
 impl Member {
     pub fn new(name: Option<Rc<str>>, ty: Type) -> Member {
-        Member { name, ty, width: None, align: 1, packed: false, volatile: false }
+        Member { name, ty, width: None, align: 1, packed: false, volatile: false, quals: Qualifiers::default() }
     }
 }
 
@@ -468,7 +511,7 @@ impl Types {
             let tsize = self.size(&m.ty);
             let talign = self.member_align(&m, packing);
             let capped = self.align(&m.ty) < tsize && packing.pack == 0;
-            let Member { name, ty, width, volatile, .. } = m;
+            let Member { name, ty, width, volatile, quals, .. } = m;
             if union {
                 bit = 0;
             }
@@ -501,7 +544,7 @@ impl Types {
                     let first = (bit - offset * 8) as u32;
                     readable &= (first + w) as u64 <= unit;
                     let low = if self.big_endian { (unit as u32).saturating_sub(first + w) } else { first };
-                    fields.push(Field { name: name.clone(), ty, offset, bits: Some((low, w)), volatile });
+                    fields.push(Field { name: name.clone(), ty, offset, bits: Some((low, w)), volatile, quals });
                     bit += w as u64;
                     if name.is_some() {
                         align = align.max(talign);
@@ -509,7 +552,7 @@ impl Types {
                 }
                 None => {
                     bit = bit.next_multiple_of(talign * 8);
-                    fields.push(Field { name, ty, offset: bit / 8, bits: None, volatile });
+                    fields.push(Field { name, ty, offset: bit / 8, bits: None, volatile, quals });
                     bit += tsize * 8;
                     align = align.max(talign);
                 }
@@ -542,7 +585,7 @@ impl Types {
         for m in members {
             let tsize = self.size(&m.ty);
             let talign = self.member_align(&m, packing);
-            let Member { name, ty, width, volatile, .. } = m;
+            let Member { name, ty, width, volatile, quals, .. } = m;
             match width {
                 Some(0) => {
                     if unit.take().is_some() {
@@ -562,17 +605,17 @@ impl Types {
                     {
                         let bit = (tsize * 8 - left) as u32;
                         let bits = Some((bit, w as u32));
-                        fields.push(Field { name, ty, offset: size - tsize, bits, volatile });
+                        fields.push(Field { name, ty, offset: size - tsize, bits, volatile, quals });
                         unit = Some((usize, left - w));
                         continue;
                     }
                     unit = Some((tsize, tsize * 8 - w));
                     if union {
-                        fields.push(Field { name, ty, offset: 0, bits: Some((0, w as u32)), volatile });
+                        fields.push(Field { name, ty, offset: 0, bits: Some((0, w as u32)), volatile, quals });
                         size = size.max(tsize);
                     } else {
                         let offset = size.next_multiple_of(talign);
-                        fields.push(Field { name, ty, offset, bits: Some((0, w as u32)), volatile });
+                        fields.push(Field { name, ty, offset, bits: Some((0, w as u32)), volatile, quals });
                         size = offset + tsize;
                         align = align.max(talign);
                     }
@@ -580,7 +623,7 @@ impl Types {
                 None => {
                     unit = None;
                     let offset = if union { 0 } else { size.next_multiple_of(talign) };
-                    fields.push(Field { name, ty, offset, bits: None, volatile });
+                    fields.push(Field { name, ty, offset, bits: None, volatile, quals });
                     size = size.max(offset + tsize);
                     align = align.max(talign);
                 }

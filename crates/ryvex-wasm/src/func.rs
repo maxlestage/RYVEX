@@ -743,7 +743,7 @@ impl Emitter<'_, '_> {
         let ty = f.ty(v);
         let t = ty.unwrap_or(Type::I64);
         match f.inst(v) {
-            Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop => return,
+            Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop | Inst::Debug(..) => return,
             Inst::LandingPad { .. } | Inst::TypeId(_) => unreachable!("refused"),
             Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) => unreachable!("refused"),
             Inst::Iconst(x) => match valtype(t) {

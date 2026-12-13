@@ -9,10 +9,16 @@
 //! zero, as the interpreter fills a slot with zeros each time it is executed.
 //!
 //! Slots that are only ever written are removed with their stores.
+//!
+//! The marks for a debugger ([`Inst::Debug`]) follow the variables: a mark
+//! that puts a variable in a promoted slot becomes the mark of its
+//! declaration (in scope, its value not known yet), each store to the slot becomes a mark of the value stored, and
+//! each phi of the slot a mark of the phi, after the phis of its block. So
+//! the variable is known by its value wherever the slot was read or not.
 
 use crate::util::{ConstPool, Replacements, phi_count, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{Block, Function, Inst, Type, Value};
+use ryvex_ir::{Block, DebugValue, Function, Inst, Type, Value};
 
 /// A slot to promote.
 struct Candidate {
@@ -93,19 +99,64 @@ fn remove_write_only(f: &mut Function) -> bool {
             other_use[a.index()] = true;
         }
     }
+    let vars = debug_vars(f);
     let mut dead = vec![false; n];
+    let mut marks = vec![];
     let mut any = false;
     for b in &f.blocks {
         for &v in &b.insts {
-            match f.inst(v) {
+            match *f.inst(v) {
                 Inst::Slot { .. } if !other_use[v.index()] => dead[v.index()] = true,
+                Inst::Store(x, a, 0)
+                    if slot[a.index()]
+                        && !other_use[a.index()]
+                        && vars.contains_key(&a)
+                        && matches!(*f.inst(a), Inst::Slot { size, .. } if f.ty(x).is_some_and(|t| t.bytes() == size)) =>
+                {
+                    marks.push((v, x, a))
+                }
                 Inst::Store(_, a, _) if slot[a.index()] && !other_use[a.index()] => dead[v.index()] = true,
                 _ => continue,
             }
             any = true;
         }
     }
+    // A store to the slot of a variable: a mark of the value it holds.
+    for (v, x, a) in marks {
+        mark_value(f, v, &vars[&a], x);
+    }
     any && remove_marked(f, &dead)
+}
+
+/// The variables of the marks that put them in a slot, by slot.
+fn debug_vars(f: &Function) -> std::collections::HashMap<Value, Vec<u32>> {
+    let mut vars: std::collections::HashMap<Value, Vec<u32>> = std::collections::HashMap::new();
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Inst::Debug(var, DebugValue::Addr(a)) = *f.inst(v) {
+            let list = vars.entry(a).or_default();
+            if !list.contains(&var) {
+                list.push(var);
+            }
+        }
+    }
+    vars
+}
+
+/// Turns instruction `v` (a store) into the mark that the variables `vars`
+/// hold `x` from there on (one more mark after it for each further variable).
+fn mark_value(f: &mut Function, v: Value, vars: &[u32], x: Value) {
+    let Some((&first, rest)) = vars.split_first() else { return };
+    *f.inst_mut(v) = Inst::Debug(first, DebugValue::Value(x));
+    if rest.is_empty() {
+        return;
+    }
+    let more: Vec<Value> = rest.iter().map(|&var| f.add_inst(Inst::Debug(var, DebugValue::Value(x)), None)).collect();
+    for b in 0..f.blocks.len() {
+        if let Some(i) = f.blocks[b].insts.iter().position(|&w| w == v) {
+            f.blocks[b].insts.splice(i + 1..i + 1, more);
+            return;
+        }
+    }
 }
 
 /// The dominance frontier of each block.
@@ -197,6 +248,15 @@ pub fn run(f: &mut Function) -> bool {
             return removed;
         }
     }
+    // The variables of each candidate, for the marks.
+    let vars = debug_vars(f);
+    let mut cand_vars: Vec<Vec<u32>> = vec![vec![]; cands.len()];
+    for (slot, list) in &vars {
+        if let Some(k) = index[slot.index()] {
+            cand_vars[k] = list.clone();
+        }
+    }
+    let mut stores: Vec<(Value, usize, Value)> = vec![];
     let mut pool = ConstPool::default();
     let zeros: Vec<Value> = cands.iter().map(|c| pool.get(f, c.ty, 0).expect("zero is not NaN")).collect();
     // The phis: (block, candidate, phi).
@@ -244,7 +304,15 @@ pub fn run(f: &mut Function) -> bool {
                 }
                 Inst::Store(x, a, _) if let Some(k) = index[a.index()] => {
                     current[k] = repl.resolve(x);
-                    dead[v.index()] = true;
+                    if cand_vars[k].is_empty() {
+                        dead[v.index()] = true;
+                    } else {
+                        stores.push((v, k, current[k]));
+                    }
+                }
+                // In the slot no longer: in scope, its value not yet known.
+                Inst::Debug(var, DebugValue::Addr(a)) if index[a.index()].is_some() => {
+                    *f.inst_mut(v) = Inst::Debug(var, DebugValue::Declared);
                 }
                 _ => {}
             }
@@ -267,7 +335,21 @@ pub fn run(f: &mut Function) -> bool {
         }
         let at = phi_count(f, b);
         let phis: Vec<Value> = new_phis[b.index()].iter().map(|x| x.1).collect();
+        let n = phis.len();
         f.block_mut(b).insts.splice(at..at, phis);
+        // The marks of the phis of variables, after every phi.
+        let mut marks = vec![];
+        for &(k, phi) in &new_phis[b.index()] {
+            for &var in &cand_vars[k] {
+                marks.push(f.add_inst(Inst::Debug(var, DebugValue::Value(phi)), None));
+            }
+        }
+        let at = at + n;
+        f.block_mut(b).insts.splice(at..at, marks);
+    }
+    // The stores of variables: marks of the values they wrote.
+    for (v, k, x) in stores {
+        mark_value(f, v, &cand_vars[k], x);
     }
     dead.resize(f.insts.len(), false);
     repl.apply(f);

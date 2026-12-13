@@ -398,7 +398,9 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
         let mut set_extra: Vec<(u32, Value)> = vec![];
         for &v in &callee.block(cb).insts {
             let mut inst = callee.inst(v).clone();
-            if matches!(inst, Inst::Param(_)) {
+            // The marks for a debugger name variables of the callee: none
+            // of the caller's.
+            if matches!(inst, Inst::Param(_) | Inst::Debug(..)) {
                 continue;
             }
             if let Inst::RetExtra(n, x) = inst {

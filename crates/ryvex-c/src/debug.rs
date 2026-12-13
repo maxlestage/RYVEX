@@ -5,7 +5,7 @@
 //! is defined in (its statements, and the macros they use); its parameters
 //! are received on the line of its name.
 
-use crate::types::{Type, Types};
+use crate::types::{Qualifiers, Type, Types};
 use ryvex_ir::{CastOp, Inst, Linkage, Value};
 use std::path::PathBuf;
 
@@ -33,6 +33,8 @@ pub struct FunctionDebug {
     pub file: u32,
     pub line: u32,
     pub ret: Type,
+    /// The qualifiers of what it returns.
+    pub ret_quals: Qualifiers,
     pub external: bool,
     /// The lines of its code as lowered (before the optimizer).
     pub lines: crate::codegen::Lines,
@@ -48,6 +50,7 @@ pub struct FunctionDebug {
 pub struct VarDebug {
     pub name: String,
     pub ty: Type,
+    pub quals: Qualifiers,
     pub line: u32,
     pub param: bool,
     /// Where it is: the value of its slot, of its symbol, or nowhere known.
@@ -59,6 +62,12 @@ pub struct VarDebug {
     /// debugger finds the variable where the backend put that value, after
     /// the optimizer too.
     pub steady: Option<u32>,
+    /// The number of the variable in the marks for a debugger of the code
+    /// ([`ryvex_ir::Inst::Debug`]): the index of its local; none for a
+    /// variable with static storage.
+    pub local: Option<u32>,
+    /// The scope it is declared in ([`crate::codegen::Lines::parents`]).
+    pub scope: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +86,7 @@ pub struct GlobalDebug {
     /// Its symbol, that of the data object of the module.
     pub name: String,
     pub ty: Type,
+    pub quals: Qualifiers,
     pub file: u32,
     pub line: u32,
     pub external: bool,
@@ -125,10 +135,13 @@ pub(crate) fn of_unit(
                     Type::Vla(e, _) => Type::Ptr(e.clone()),
                     t => t.clone(),
                 },
+                quals: if l.ty.is_vla() { l.quals.above() } else { l.quals },
                 line: l.loc.line,
                 param,
                 place,
                 steady,
+                local: Some(i),
+                scope: lines.local_scopes.get(i as usize).copied().unwrap_or(0),
             });
         }
         for g in &unit.globals {
@@ -137,10 +150,13 @@ pub(crate) fn of_unit(
                 vars.push(VarDebug {
                     name,
                     ty: g.ty.clone(),
+                    quals: g.quals,
                     line,
                     param: false,
                     place: Place::Symbol(g.name.to_string()),
                     steady: None,
+                    local: None,
+                    scope: 0,
                 });
             }
         }
@@ -149,6 +165,7 @@ pub(crate) fn of_unit(
             file: def.loc.file,
             line: def.loc.line,
             ret: def.ty.ret.clone(),
+            ret_quals: def.ret_quals,
             external: def.linkage == Linkage::Export,
             lines,
             calls,
@@ -162,6 +179,7 @@ pub(crate) fn of_unit(
         .map(|g| GlobalDebug {
             name: g.name.to_string(),
             ty: g.ty.clone(),
+            quals: g.quals,
             file: g.loc.file,
             line: g.loc.line,
             external: g.linkage == Linkage::Export,

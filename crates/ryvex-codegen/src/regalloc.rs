@@ -173,6 +173,12 @@ pub struct Homes {
     /// For each block, the index in the code after allocation of each of
     /// its instructions of before, and its number of instructions last.
     pub starts: Vec<Vec<u32>>,
+    /// For each block, the virtual registers live where it starts and where
+    /// it ends (bit `v % 64` of word `v / 64`): a range that ends where a
+    /// block starts is the end of the block before, or a read by the first
+    /// instruction of the block.
+    pub live_in: Vec<Vec<u64>>,
+    pub live_out: Vec<Vec<u64>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -490,6 +496,8 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             .collect(),
         ranges: ranges.clone(),
         starts: vec![],
+        live_in: live_in.clone(),
+        live_out: live_out.clone(),
     });
     // Rewriting.
     let mut written: u128 = 0;

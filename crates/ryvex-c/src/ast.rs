@@ -2,7 +2,7 @@
 //! the conversions C implies are explicit casts.
 
 use crate::diag::Loc;
-use crate::types::{Field, FuncType, Type, Types};
+use crate::types::{Field, FuncType, Qualifiers, Type, Types};
 use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -229,6 +229,8 @@ pub struct Local {
     pub volatile: bool,
     /// Where it is declared.
     pub loc: Loc,
+    /// Its qualifiers, for a debugger.
+    pub quals: Qualifiers,
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +245,8 @@ pub struct FuncDef {
     pub locals: Vec<Local>,
     pub body: Stmt,
     pub loc: Loc,
+    /// The qualifiers of what it returns, for a debugger.
+    pub ret_quals: Qualifiers,
 }
 
 /// A variable with static storage defined in the unit.
@@ -258,6 +262,8 @@ pub struct GlobalVar {
     /// GCC and clang.
     pub readonly: bool,
     pub volatile: bool,
+    /// Its qualifiers, for a debugger.
+    pub quals: Qualifiers,
 }
 
 /// A string literal: its bytes, terminator included, and the size of its

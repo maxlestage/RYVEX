@@ -13,10 +13,11 @@
 //!   target allow it.
 
 use crate::util::{
-    Replacements, drop_phi_entries_if_no_edge, int_const, phi_count, phis, remove_marked, rename_phi_pred, unique_succs,
+    Replacements, drop_phi_entries_if_no_edge, int_const, only_debug, phi_count, phis, remove_marked, rename_phi_pred,
+    unique_succs,
 };
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{Block, Function, Inst, Term, Value};
+use ryvex_ir::{Block, DebugValue, Function, Inst, Term, Value};
 use std::collections::HashMap;
 
 /// Runs the pass. Returns whether the function changed.
@@ -303,7 +304,7 @@ fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
     let mut changed = false;
     for &b in &cfg.rpo {
         let Term::Jump(t) = f.block(b).term else { continue };
-        if b == f.entry() || t == b || !f.block(b).insts.is_empty() {
+        if b == f.entry() || t == b || !only_debug(f, b) {
             continue;
         }
         let preds = live_preds[b.index()].take().unwrap_or_else(|| cfg.live_preds(b));
@@ -329,6 +330,11 @@ fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
             live_preds[b.index()] = Some(preds);
             continue;
         }
+        // The marks for a debugger of b go to t: as they are when b was the
+        // only way to t, else as what is known on every way.
+        let alone = live_preds[t.index()].as_deref().map_or_else(|| cfg.live_preds(t) == [b], |p| p == [b]);
+        let marks = std::mem::take(&mut f.block_mut(b).insts);
+        carry_marks(f, t, marks, alone);
         let already: Vec<bool> = preds.iter().map(|&p| f.block(p).term.successors().contains(&t)).collect();
         for &p in &preds {
             f.block_mut(p).term.map_successors(|s| {
@@ -358,4 +364,41 @@ fn skip_forwarders(f: &mut Function, cfg: &Cfg) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Puts the marks for a debugger of a block skipped on its way to `t` at
+/// the start of `t` (after its phis): as they are when every way to `t`
+/// went through them (`alone`); else each variable they name is out of
+/// scope there if they left it so, and of a value not known otherwise
+/// (its value on the other ways may not be the one they gave; its scope is
+/// what the ways that meet there say).
+fn carry_marks(f: &mut Function, t: Block, marks: Vec<Value>, alone: bool) {
+    if marks.is_empty() {
+        return;
+    }
+    let kept = if alone {
+        marks
+    } else {
+        // The last mark of each variable, in their order.
+        let mut last: Vec<(u32, Value)> = vec![];
+        for &m in &marks {
+            let Inst::Debug(var, _) = *f.inst(m) else { continue };
+            match last.iter_mut().find(|l| l.0 == var) {
+                Some(l) => l.1 = m,
+                None => last.push((var, m)),
+            }
+        }
+        for &m in &marks {
+            if !last.iter().any(|l| l.1 == m) {
+                *f.inst_mut(m) = Inst::Nop;
+            }
+        }
+        for &(var, m) in &last {
+            let out = matches!(f.inst(m), Inst::Debug(_, DebugValue::Out));
+            *f.inst_mut(m) = Inst::Debug(var, if out { DebugValue::Out } else { DebugValue::Unknown });
+        }
+        last.into_iter().map(|l| l.1).collect()
+    };
+    let at = phi_count(f, t);
+    f.block_mut(t).insts.splice(at..at, kept);
 }

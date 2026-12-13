@@ -26,6 +26,13 @@
 //!   SPARC64 programs under QEMU (those of clang neither): there, the frame
 //!   of the breakpoint only.
 //!
+//! A second program has variables in nested blocks, one hiding another of
+//! the same name, and qualified types. A debugger lists the variables in
+//! scope, innermost first, as with clang, finds the inner one of two of the
+//! same name, gives the types with their qualifiers; with the optimizer, a
+//! variable is shown with its value or optimized out, never with another
+//! value, and not shown out of its block.
+//!
 //! A tool that is not installed skips its part, with a message.
 
 use std::path::{Path, PathBuf};
@@ -75,6 +82,31 @@ int main(void)
     total += s + p.x + nd.flags + fact(4) + sh + uc + (int)(big >> 30);
     return (int)(total % 100) + (int)d + (int)f;
 }
+";
+
+/// The program of the blocks: it returns 113.
+const SCOPES: &str = "static int sink;
+__attribute__((noinline)) int g(int v) { sink += v; return v & 3; }
+
+__attribute__((noinline)) int work(int n, const char *const name)
+{
+    int x = n * 2;
+    const int k = 7;
+    volatile int vol = 3;
+    for (int i = 0; i < n; i++) {
+        int x = i + 100;
+        x += g(x);
+        {
+            int y = x * 3;
+            g(y);
+        }
+    }
+    int total = x + k + vol;
+    total += g(total);
+    return total + name[0];
+}
+
+int main(void) { return work(3, \"abc\") & 0x7f; }
 ";
 
 /// The entry of the executables: calls `main`, then exits with what it
@@ -452,6 +484,150 @@ fn check(t: &Target) {
             assert!(out.contains("Breakpoint 1, fact (n=2) at prog.c:20"), "{name} -O2:\n{out}");
             assert!(out.contains("in fact (n=3) at prog.c:24") && out.contains("in fact (n=4) at prog.c:24"), "{out}");
             assert!(out.contains("in main () at prog.c:38") && out.contains("\nn = 3\n"), "{name} -O2:\n{out}");
+        }
+    }
+    scopes(t, &dir.0, &start);
+}
+
+/// The variables a debugger lists after `info locals` in the `n`-th stop
+/// (from 1) of its output: names and values, in order.
+fn locals(out: &str, n: usize) -> Vec<(String, String)> {
+    let stop = out.split("Breakpoint 1, ").nth(n).unwrap_or("");
+    stop.lines()
+        .skip_while(|l| !l.contains(" in work (") && !l.starts_with("work ("))
+        .skip(1)
+        .filter_map(|l| l.split_once(" = "))
+        .take_while(|(name, _)| name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .map(|(n, v)| (n.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Checks the variables of a stop against those expected, in order: each
+/// with its value (`None`: any), or optimized out when `optimized`.
+fn expect_locals(got: &[(String, String)], expected: &[(&str, Option<&str>)], optimized: bool, what: &str) {
+    let names: Vec<&str> = got.iter().map(|(n, _)| n.as_str()).collect();
+    let wanted: Vec<&str> = expected.iter().map(|(n, _)| *n).collect();
+    assert_eq!(names, wanted, "{what}: {got:?}");
+    for ((name, value), (_, want)) in got.iter().zip(expected) {
+        if let Some(want) = want {
+            let out = optimized && value == "<optimized out>";
+            assert!(value == want || out, "{what}: {name} = {value}, not {want}");
+        }
+    }
+}
+
+/// The program of the blocks on a target: built at `-O0` and `-O2`, read
+/// by `llvm-dwarfdump`, run, and debugged.
+fn scopes(t: &Target, dir: &Path, start: &Path) {
+    let name = t.triple;
+    std::fs::write(dir.join("scopes.c"), SCOPES).unwrap();
+    let mut programs = vec![];
+    for level in ["-O0", "-O2"] {
+        let object = format!("scopes{level}.o");
+        let target = format!("--target={name}");
+        let out = Command::new(RYVEX)
+            .args(["cc", "-g", "-c", &target, level, "scopes.c", "-o", &object])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name} {level}: {}", text(&out));
+        verify(&dir.join(&object), &format!("{name} {level}: scopes.c"));
+        let program = dir.join(format!("scopes{level}"));
+        let out = Command::new("ld.lld")
+            .args(["-static", "-e", "_start"])
+            .arg(start)
+            .arg(dir.join(&object))
+            .arg("-o")
+            .arg(&program)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: ld.lld {object}: {}", text(&out));
+        verify(&program, &format!("{name}: the program of {object}"));
+        if native(t) || installed(t.qemu, "-version") {
+            let out = if native(t) {
+                output(&mut Command::new(&program)).unwrap()
+            } else {
+                output(Command::new(t.qemu).arg(&program)).unwrap()
+            };
+            assert_eq!(out.status.code(), Some(113), "{name}: {object}");
+        }
+        programs.push(program);
+    }
+
+    // Without the optimizer: as clang.
+    let commands = [
+        "break scopes.c:14",
+        "info locals",
+        "print x",
+        "ptype name",
+        "ptype k",
+        "ptype vol",
+        "continue",
+        "info locals",
+    ];
+    if let Some(out) = debug(t, &programs[0], &commands) {
+        let what = format!("{name} -O0");
+        assert!(out.contains("Breakpoint 1, work (n=3, name=0x"), "{what}:\n{out}");
+        let first = [
+            ("y", Some("300")),
+            ("x", Some("100")),
+            ("i", Some("0")),
+            ("x", Some("6")),
+            ("k", Some("7")),
+            ("vol", Some("3")),
+            ("total", None),
+        ];
+        expect_locals(&locals(&out, 1), &first, false, &what);
+        let second = [
+            ("y", Some("306")),
+            ("x", Some("102")),
+            ("i", Some("1")),
+            ("x", Some("6")),
+            ("k", Some("7")),
+            ("vol", Some("3")),
+            ("total", None),
+        ];
+        expect_locals(&locals(&out, 2), &second, false, &what);
+        for printed in ["$1 = 100\n", "type = const char * const\n", "type = const int\n", "type = volatile int\n"] {
+            assert!(out.contains(printed), "{what}: {printed}:\n{out}");
+        }
+    }
+
+    // With the optimizer: in the frame of `work`, at each call of `g`.
+    if !t.unwinds {
+        return;
+    }
+    let commands = ["break g", "up", "info locals", "continue", "up", "info locals"];
+    if let Some(out) = debug(t, &programs[1], &commands) {
+        let what = format!("{name} -O2");
+        assert!(out.contains("Breakpoint 1, g (v=100)"), "{what}:\n{out}");
+        // The call of `g` on line 11: `y` is not in scope.
+        let first = [
+            ("x", Some("100")),
+            ("i", Some("0")),
+            ("x", Some("6")),
+            ("k", Some("7")),
+            ("vol", Some("3")),
+            ("total", None),
+        ];
+        expect_locals(&locals(&out, 1), &first, true, &what);
+        // On line 14: the inner `x` was written again (100 + 0).
+        let second = [
+            ("y", Some("300")),
+            ("x", Some("100")),
+            ("i", Some("0")),
+            ("x", Some("6")),
+            ("k", Some("7")),
+            ("vol", Some("3")),
+            ("total", None),
+        ];
+        expect_locals(&locals(&out, 2), &second, true, &what);
+        // Those the marks find on every target: a value in a register kept
+        // over calls, a constant, a variable in memory. (`y`, in the
+        // register of the argument, is optimized out in the call: `g` may
+        // have changed that register.)
+        for shown in ["i = 0\n", "k = 7\n", "vol = 3\n"] {
+            assert!(out.contains(shown), "{what}: {shown}:\n{out}");
         }
     }
 }

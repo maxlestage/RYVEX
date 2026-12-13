@@ -393,7 +393,7 @@ impl<'m> Interpreter<'m> {
                         let types = f.catch_types();
                         types.iter().position(|x| x.as_ref() == Some(t)).map_or(0, |i| i as u64 + 1)
                     }
-                    Inst::Nop => 0,
+                    Inst::Nop | Inst::Debug(..) => 0,
                 };
                 vals[v.index()] = r & self.layout.mask(t);
                 if ty.is_some()

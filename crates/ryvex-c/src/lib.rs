@@ -540,15 +540,25 @@ fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::So
 /// uses (the `static` functions and variables of the headers first) is
 /// removed, at every level: the module is as [`optimize_unit`] takes it.
 pub fn lower(p: Preprocessed) -> Result<Compiled, Diagnostics> {
-    lower_debug(p).map(|(c, _)| c)
+    lower_with(p, false).map(|(c, _)| c)
 }
 
 /// [`lower`], with what a debugger needs of the unit (`cc -g`): the lines of
 /// the code of each function as lowered (before the optimizer, which keeps
 /// none of them) and its variables.
+///
+/// The code of the module has marks for a debugger ([`ryvex_ir::Inst::Debug`]):
+/// where each variable is declared, and where its scope ends, which the
+/// optimizer follows to the values each holds. They make no code; a
+/// backend is given the module without them ([`ryvex_ir::Function::without_debug`]),
+/// which is that of [`lower`] once optimized as well.
 pub fn lower_debug(p: Preprocessed) -> Result<(Compiled, debug::UnitDebug), Diagnostics> {
+    lower_with(p, true)
+}
+
+fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebug), Diagnostics> {
     let (unit, conv, map) = parse_preprocessed(p)?;
-    let (mut module, variadic, lines) = match codegen::generate_with_lines(&unit, conv) {
+    let (mut module, variadic, lines) = match codegen::generate_with_marks(&unit, conv, codegen::DebugMarks(marks)) {
         Ok(m) => m,
         Err(e) => return Err(Diagnostics::single(e.render(&map))),
     };

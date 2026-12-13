@@ -546,6 +546,7 @@ impl Parser {
                 loc,
                 readonly: false,
                 volatile: false,
+                quals: Qualifiers::default(),
             });
             self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: true });
             return Ok(mk(ExprKind::Global(sym), ty, loc));

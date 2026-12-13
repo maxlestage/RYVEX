@@ -16,7 +16,7 @@
 //! written reads zero, as the bytes of the old slot did.
 
 use crate::util::remove_marked;
-use ryvex_ir::{BinOp, Function, Inst, Type, Value};
+use ryvex_ir::{BinOp, DebugValue, Function, Inst, Type, Value};
 
 /// Folds `add p, k` (with `k` an integer constant) into the offsets of the
 /// loads and stores whose address it is. Returns whether something changed.
@@ -193,6 +193,13 @@ pub fn run(f: &mut Function) -> bool {
     // Splitting a slot only rewrites its own loads and stores: the uses of
     // the others stay where they are.
     let uses = Uses::new(f, &slots.iter().map(|s| s.2).collect::<Vec<_>>());
+    // The marks for a debugger that put a variable in a slot, by slot.
+    let mut marks: std::collections::HashMap<Value, Vec<Value>> = std::collections::HashMap::new();
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let Inst::Debug(_, DebugValue::Addr(a)) = f.inst(v) {
+            marks.entry(*a).or_default().push(v);
+        }
+    }
     // Splits, from the last slot of each block to the first, so that the
     // positions of the ones still to split stay valid.
     for &(bi, i, slot, size, align) in slots.iter().rev() {
@@ -222,6 +229,15 @@ pub fn run(f: &mut Function) -> bool {
             };
             if let Some(inst) = replaced {
                 f.insts[v.index()].inst = inst;
+            }
+        }
+        // A variable in the slot starts in its field at offset 0 (all of it
+        // when it is no larger: what a debugger checks).
+        let first = fields.iter().position(|&(o, _)| o == 0).map(|k| new[k]);
+        for &m in marks.get(&slot).into_iter().flatten() {
+            if let Inst::Debug(var, _) = *f.inst(m) {
+                let what = first.map_or(DebugValue::Declared, DebugValue::Addr);
+                f.insts[m.index()].inst = Inst::Debug(var, what);
             }
         }
         // The new slots take the place of the old one, which is now unused.

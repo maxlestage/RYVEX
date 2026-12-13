@@ -392,6 +392,28 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             w.u8(26);
             w.value(*level);
         }
+        Inst::Debug(var, what) => {
+            w.u8(27);
+            w.uint(*var as u64);
+            match what {
+                DebugValue::Addr(v) => {
+                    w.u8(0);
+                    w.value(*v);
+                }
+                DebugValue::Value(v) => {
+                    w.u8(1);
+                    w.value(*v);
+                }
+                DebugValue::Const(t, bits) => {
+                    w.u8(2);
+                    w.ty(*t);
+                    w.uint(*bits);
+                }
+                DebugValue::Unknown => w.u8(3),
+                DebugValue::Out => w.u8(4),
+                DebugValue::Declared => w.u8(5),
+            }
+        }
     }
 }
 
@@ -448,6 +470,19 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
         24 => Inst::Alloca(r.value()?, read_u32(r)?),
         25 => Inst::StackSave,
         26 => Inst::StackRestore(r.value()?),
+        27 => {
+            let var = read_u32(r)?;
+            let what = match r.u8()? {
+                0 => DebugValue::Addr(r.value()?),
+                1 => DebugValue::Value(r.value()?),
+                2 => DebugValue::Const(r.ty()?, r.uint()?),
+                3 => DebugValue::Unknown,
+                4 => DebugValue::Out,
+                5 => DebugValue::Declared,
+                _ => return Err(bad()),
+            };
+            Inst::Debug(var, what)
+        }
         _ => return Err(bad()),
     })
 }
@@ -784,6 +819,48 @@ mod tests {
         let back = read(&function(&f)).unwrap();
         let Inst::Fconst(x) = back.inst(v) else { panic!() };
         assert_eq!(x.to_bits(), nan.to_bits());
+    }
+
+    /// The marks for a debugger, of every kind: read back from their text
+    /// and their bytes, and taken out to leave the function without them.
+    #[test]
+    fn marks_for_a_debugger_come_back() {
+        let text = "fn @f(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = slot 4, 4
+  debug 0, addr v1
+  debug 1, declared
+  debug 1, v0
+  debug 2, const i32 4294967295
+  debug 2, unknown
+  v6:i32 = add v0, v0
+  debug 1, v6
+  debug 0, out
+  ret v6
+}
+";
+        let f = parse::function(text).unwrap();
+        crate::verify::function(&f).unwrap();
+        assert_eq!(f.to_string(), text);
+        assert_eq!(read(&function(&f)).unwrap(), f);
+        assert!(f.has_debug());
+        let (bare, old) = f.without_debug();
+        assert!(!bare.has_debug());
+        // The seven marks taken out, every other instruction kept, in its
+        // order.
+        let without: String =
+            text.lines().filter(|l| !l.trim_start().starts_with("debug")).map(|l| l.to_string() + "\n").collect();
+        assert_eq!(bare.to_string().lines().count(), without.lines().count());
+        assert_eq!(old.len(), bare.insts.len());
+        for (i, &v) in old.iter().enumerate() {
+            assert_eq!(bare.insts[i].ty, f.insts[v.index()].ty);
+            assert!(!f.inst(v).is_debug());
+        }
+        assert_eq!(bare.insts.len() + 7, f.insts.len());
+        // A constant that does not fit its type is refused.
+        let wide = parse::function(&text.replace("4294967295", "4294967296"));
+        assert!(wide.is_err() || crate::verify::function(&wide.unwrap()).is_err());
     }
 
     #[test]

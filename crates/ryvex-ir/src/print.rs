@@ -222,6 +222,14 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Alloca(size, align) => format!("alloca {size}, {align}"),
         Inst::StackSave => "stacksave".into(),
         Inst::StackRestore(level) => format!("stackrestore {level}"),
+        Inst::Debug(var, what) => match what {
+            DebugValue::Addr(v) => format!("debug {var}, addr {v}"),
+            DebugValue::Value(v) => format!("debug {var}, {v}"),
+            DebugValue::Const(t, bits) => format!("debug {var}, const {t} {bits}"),
+            DebugValue::Declared => format!("debug {var}, declared"),
+            DebugValue::Unknown => format!("debug {var}, unknown"),
+            DebugValue::Out => format!("debug {var}, out"),
+        },
     }
 }
 

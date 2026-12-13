@@ -680,6 +680,27 @@ impl Parser {
             }
             "stacksave" => Inst::StackSave,
             "stackrestore" => Inst::StackRestore(self.value()?),
+            "debug" => {
+                let var = self.u32()?;
+                self.expect(',')?;
+                let what = if self.eat_word("addr") {
+                    DebugValue::Addr(self.value()?)
+                } else if self.eat_word("const") {
+                    let t = self.ty()?;
+                    let i = self.int()?;
+                    let bits = u64::try_from(i).or_else(|_| self.err(format!("{i} is out of range")))?;
+                    DebugValue::Const(t, bits)
+                } else if self.eat_word("declared") {
+                    DebugValue::Declared
+                } else if self.eat_word("unknown") {
+                    DebugValue::Unknown
+                } else if self.eat_word("out") {
+                    DebugValue::Out
+                } else {
+                    DebugValue::Value(self.value()?)
+                };
+                Inst::Debug(var, what)
+            }
             _ => return self.err(format!("unknown instruction {op}")),
         })
     }

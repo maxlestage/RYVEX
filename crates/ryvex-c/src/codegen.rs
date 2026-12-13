@@ -79,7 +79,21 @@ pub struct Lines {
     /// The slot of the frame of each local of the definition (none for a
     /// parameter received by the address of the caller's copy).
     pub slots: Vec<Option<Value>>,
+    /// The scope of the code of each instruction, by the index of its
+    /// value, and of the terminator of each block: 0 is the body of the
+    /// function, the others its compound statements and its `for`
+    /// statements, which may declare variables.
+    pub inst_scopes: Vec<u32>,
+    pub term_scopes: Vec<u32>,
+    /// The scope each scope is in (0 for 0 itself).
+    pub parents: Vec<u32>,
+    /// The scope each local is declared in.
+    pub local_scopes: Vec<u32>,
 }
+
+/// What [`generate_with_lines`] writes for a debugger in the code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DebugMarks(pub bool);
 
 /// What [`generate_with_lines`] gives: the module, the calls of functions
 /// with variable arguments, and the lines of each definition.
@@ -88,6 +102,17 @@ pub type Generated = (Module, Vec<(String, usize)>, Vec<Lines>);
 /// [`generate_for`], with the [`Lines`] of the function of each definition of
 /// the unit, in their order (the first functions of the module).
 pub fn generate_with_lines(unit: &Unit, conv: Conv) -> Result<Generated> {
+    generate_with_marks(unit, conv, DebugMarks(false))
+}
+
+/// [`generate_with_lines`], with marks for a debugger in the code when
+/// `marks` says so: where each local is declared, the mark of its slot
+/// ([`Inst::Debug`] of [`ryvex_ir::DebugValue::Addr`], numbered as the
+/// local), which the optimizer follows to the values the variable holds,
+/// and at the end of the scope that declares it, the mark that it is out
+/// of scope. They make no code: without them the module is the same, but
+/// for the numbers of the values.
+pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result<Generated> {
     let mut module = Module::default();
     let mut lines = vec![];
     let mut variadic = BTreeMap::new();
@@ -112,6 +137,7 @@ pub fn generate_with_lines(unit: &Unit, conv: Conv) -> Result<Generated> {
     let mut helpers: Vec<Helper> = vec![];
     for f in &unit.functions {
         let mut fg = FnGen::new(unit, conv, f, &defined);
+        fg.marks = marks.0;
         fg.run()?;
         extra.append(&mut fg.extra_data);
         variadic.append(&mut fg.variadic);
@@ -128,6 +154,17 @@ pub fn generate_with_lines(unit: &Unit, conv: Conv) -> Result<Generated> {
         let mut l = std::mem::take(&mut fg.lines);
         l.insts.resize(fg.func.insts.len(), 0);
         l.terms.resize(fg.func.blocks.len(), 0);
+        l.inst_scopes.resize(fg.func.insts.len(), 0);
+        l.term_scopes.resize(fg.func.blocks.len(), 0);
+        l.local_scopes.resize(f.locals.len(), 0);
+        for s in &mut l.local_scopes {
+            if *s == u32::MAX {
+                *s = 0;
+            }
+        }
+        if l.parents.is_empty() {
+            l.parents.push(0);
+        }
         let f = &fg.func;
         l.slots = fg.locals.iter().map(|&v| matches!(f.inst(v), Inst::Slot { .. }).then_some(v)).collect();
         lines.push(l);
@@ -398,6 +435,10 @@ struct FnGen<'a> {
     line: u32,
     /// The lines of what was lowered.
     lines: Lines,
+    /// The scope being lowered ([`Lines::parents`]).
+    scope: u32,
+    /// Whether the code gets marks for a debugger ([`DebugMarks`]).
+    marks: bool,
 }
 
 impl Emit for FnGen<'_> {
@@ -479,7 +520,55 @@ impl<'a> FnGen<'a> {
             accesses: vec![],
             helpers: vec![],
             line: 0,
-            lines: Lines::default(),
+            lines: Lines { parents: vec![0], ..Lines::default() },
+            scope: 0,
+            marks: false,
+        }
+    }
+
+    /// Opens a scope inside the current one; [`FnGen::close_scope`] closes
+    /// it with what this gives.
+    fn open_scope(&mut self) -> u32 {
+        let outer = self.scope;
+        self.scope = self.lines.parents.len() as u32;
+        self.lines.parents.push(outer);
+        outer
+    }
+
+    /// Closes the current scope: its locals are out of scope from here on
+    /// (when the code has marks), and `outer` is the scope again.
+    fn close_scope(&mut self, outer: u32) {
+        if self.marks {
+            let inner = self.scope;
+            for (i, &s) in self.lines.local_scopes.clone().iter().enumerate() {
+                if s == inner && self.declared(i) {
+                    self.push(Inst::Debug(i as u32, ryvex_ir::DebugValue::Out), None);
+                }
+            }
+        }
+        self.scope = outer;
+    }
+
+    /// Whether local `i` was declared by a statement already lowered (its
+    /// scope recorded), a variable a debugger shows.
+    fn declared(&self, i: usize) -> bool {
+        self.lines.local_scopes.get(i).is_some_and(|&s| s != u32::MAX)
+    }
+
+    /// Local `i` is declared here, in the current scope: the mark of its
+    /// slot, when the code has marks.
+    fn declare_local(&mut self, i: usize) {
+        if self.lines.local_scopes.len() <= i {
+            self.lines.local_scopes.resize(i + 1, u32::MAX);
+        }
+        self.lines.local_scopes[i] = self.scope;
+        let l = &self.def.locals[i];
+        if !self.marks || l.name.is_empty() || l.name.starts_with('.') {
+            return;
+        }
+        let at = self.locals[i];
+        if matches!(self.func.inst(at), Inst::Slot { .. }) {
+            self.push(Inst::Debug(i as u32, ryvex_ir::DebugValue::Addr(at)), None);
         }
     }
 
@@ -497,6 +586,13 @@ impl<'a> FnGen<'a> {
     fn push(&mut self, inst: Inst, ty: Option<T>) -> Value {
         let v = self.func.add_inst(inst, ty);
         self.func.blocks[self.cur.index()].insts.push(v);
+        if self.scope > 0 {
+            let scopes = &mut self.lines.inst_scopes;
+            if scopes.len() <= v.index() {
+                scopes.resize(v.index() + 1, 0);
+            }
+            scopes[v.index()] = self.scope;
+        }
         if self.line > 0 {
             let lines = &mut self.lines.insts;
             if lines.len() <= v.index() {
@@ -603,6 +699,13 @@ impl<'a> FnGen<'a> {
                 terms.resize(self.cur.index() + 1, 0);
             }
             terms[self.cur.index()] = self.line;
+        }
+        if self.scope > 0 {
+            let scopes = &mut self.lines.term_scopes;
+            if scopes.len() <= self.cur.index() {
+                scopes.resize(self.cur.index() + 1, 0);
+            }
+            scopes[self.cur.index()] = self.scope;
         }
         self.func.blocks[self.cur.index()].term = t;
         self.cur = self.func.add_block();
@@ -1563,6 +1666,10 @@ impl<'a> FnGen<'a> {
             let s = self.slot(size, align);
             self.locals.push(s);
         }
+        // The parameters are declared before they are received.
+        for &p in &def.params {
+            self.declare_local(p as usize);
+        }
         if fty.variadic && words.is_none() {
             if x8 {
                 self.sret = Some(incoming[0]);
@@ -1633,7 +1740,11 @@ impl<'a> FnGen<'a> {
         }
         let body = self.new_block();
         self.jump_from_entry(body);
-        self.stmt(&def.body)?;
+        // The outermost compound statement is the scope of the parameters.
+        match &def.body {
+            Stmt::Block(stmts) => self.block(stmts)?,
+            s => self.stmt(s)?,
+        }
         // Falling off the end: main gives 0, others an unspecified value.
         self.default_return();
         Ok(())
@@ -1901,6 +2012,7 @@ impl<'a> FnGen<'a> {
             }
             Stmt::Decl(items) => {
                 for (id, init) in items {
+                    self.declare_local(*id as usize);
                     if let Type::Vla(elem, size) = &self.def.locals[*id as usize].ty {
                         // Its memory, from the stack.
                         let local = &self.def.locals[*id as usize];
@@ -1927,19 +2039,9 @@ impl<'a> FnGen<'a> {
                 }
             }
             Stmt::Block(stmts) => {
-                // The arrays of variable length of the block give back
-                // their memory at its end.
-                let first = stmts.iter().position(|s| self.declares_vla(s, false));
-                let mut saved = None;
-                for (i, s) in stmts.iter().enumerate() {
-                    if Some(i) == first && !stmts[i..].iter().any(|s| has_label(s, true)) {
-                        saved = Some(self.push(Inst::StackSave, Some(T::Ptr)));
-                    }
-                    self.stmt(s)?;
-                }
-                if let Some(sp) = saved {
-                    self.push(Inst::StackRestore(sp), None);
-                }
+                let outer = self.open_scope();
+                self.block(stmts)?;
+                self.close_scope(outer);
             }
             Stmt::Seq(stmts) => {
                 for s in stmts {
@@ -1985,6 +2087,8 @@ impl<'a> FnGen<'a> {
                 self.restore_stack(saved);
             }
             Stmt::For(init, c, step, body) => {
+                // Its declarations are in a scope of their own.
+                let outer = init.is_some().then(|| self.open_scope());
                 if let Some(i) = init {
                     self.stmt(i)?;
                 }
@@ -2011,6 +2115,9 @@ impl<'a> FnGen<'a> {
                 self.jump(head);
                 self.switch_to(end);
                 self.restore_stack(saved);
+                if let Some(outer) = outer {
+                    self.close_scope(outer);
+                }
             }
             Stmt::Switch(e, body, cases, has_default) => {
                 let end = self.new_block();
@@ -2089,6 +2196,24 @@ impl<'a> FnGen<'a> {
                 self.jump(b);
             }
             Stmt::Return(e, _) => self.ret(e.as_ref())?,
+        }
+        Ok(())
+    }
+
+    /// The statements of a compound statement, in the current scope.
+    fn block(&mut self, stmts: &[Stmt]) -> Result<()> {
+        // The arrays of variable length of the block give back their
+        // memory at its end.
+        let first = stmts.iter().position(|s| self.declares_vla(s, false));
+        let mut saved = None;
+        for (i, s) in stmts.iter().enumerate() {
+            if Some(i) == first && !stmts[i..].iter().any(|s| has_label(s, true)) {
+                saved = Some(self.push(Inst::StackSave, Some(T::Ptr)));
+            }
+            self.stmt(s)?;
+        }
+        if let Some(sp) = saved {
+            self.push(Inst::StackRestore(sp), None);
         }
         Ok(())
     }

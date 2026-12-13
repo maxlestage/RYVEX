@@ -535,7 +535,7 @@ impl Lower<'_> {
         let t = f.ty(v);
         match f.inst(v).clone() {
             // Results are taken with their call, extra results at `ret`.
-            I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
+            I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             // The exception leaves x0, and the selector x1 when it is read.
             I::LandingPad { .. } => {
                 self.e(Inst::Landing);

@@ -552,6 +552,21 @@ impl Checker<'_> {
             Inst::StackRestore(level) => {
                 want(ty.is_none() && self.ty(*level)? == Type::Ptr, "stackrestore takes a ptr and has no value")
             }
+            // Its operand is no use: a value the passes removed, or one
+            // that does not dominate it, is not checked; it must exist.
+            Inst::Debug(_, what) => {
+                want(ty.is_none(), "debug has no value")?;
+                match *what {
+                    DebugValue::Addr(x) | DebugValue::Value(x) => {
+                        want(x.index() < f.insts.len(), "debug names a value the function does not have")
+                    }
+                    DebugValue::Const(t, bits) => {
+                        let fits = if t == Type::F32 { bits >> 32 == 0 } else { t.is_float() || bits & !t.mask() == 0 };
+                        want(fits, "bad constant of debug")
+                    }
+                    DebugValue::Declared | DebugValue::Unknown | DebugValue::Out => Ok(()),
+                }
+            }
         }
     }
 
