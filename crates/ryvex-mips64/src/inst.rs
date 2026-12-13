@@ -23,6 +23,7 @@
 //! takes the order).
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{CodeReloc, RelocKind};
 use ryvex_ir::ByteOrder;
 
@@ -792,6 +793,9 @@ pub struct Asm {
     /// The form jumps start in.
     first_form: u8,
     site: usize,
+    /// The rules of call frame information of the code, each from its
+    /// offset (the numbers of the registers are those of DWARF).
+    pub cfi: Vec<(u32, Cfi)>,
 }
 
 impl Asm {
@@ -811,7 +815,14 @@ impl Asm {
             forms,
             first_form,
             site: 0,
+            cfi: vec![],
         }
+    }
+
+    /// A rule of call frame information that holds from the next
+    /// instruction.
+    pub fn rule(&mut self, rule: Cfi) {
+        self.cfi.push((self.code.len() as u32, rule))
     }
 
     fn big(&self) -> bool {
@@ -1270,11 +1281,20 @@ impl Asm {
                     let w = if s >= F0 { Width::D } else { Width::X };
                     self.load_w(w, s, FP, Frame::saved_offset(i));
                 }
+                // The rules of call frame information follow each step;
+                // the code after `jr` and its delay slot has the rules of
+                // before.
+                self.rule(Cfi::Remember);
                 self.load_w(Width::X, RA, FP, -8);
+                self.rule(Cfi::Restored(RA));
                 self.mv(AT, FP);
+                self.rule(Cfi::DefCfaRegister(AT));
                 self.load_w(Width::X, FP, AT, -16);
+                self.rule(Cfi::Restored(FP));
                 self.mv(SP, AT);
+                self.rule(Cfi::DefCfa(SP, 0));
                 self.ret();
+                self.rule(Cfi::Restore);
             }
             Inst::Trap => self.word(BREAK),
             Inst::Div { op, word, dst, a, b, min } => {

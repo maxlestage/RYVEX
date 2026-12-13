@@ -11,7 +11,7 @@ pub mod windows;
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
 use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Object, Os, RelocKind, Result};
 use ryvex_ir::{Function, Linkage, Module};
@@ -130,6 +130,15 @@ fn compile_function_unwind(f: &Function, conv: lower::Conv) -> Result<(CompiledF
         map.at(block, block.insts.len(), asm.code.len());
     }
     asm.finish().map_err(|e| ryvex_codegen::Error(format!("@{}: {e}", f.name)))?;
+    // The values are in their registers, or in their spill slots above sp.
+    map.values(&lowered.values, &alloc, |_, at| match at {
+        regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
+        regalloc::Location::Slot(k) => {
+            let (base, off) = frame.place(FrameRef::Spill(k));
+            Some(Loc::Mem(dwarf(base) as u16, i32::try_from(off).ok()?))
+        }
+    });
+    map.frame(Arch::Aarch64, &asm.unwind.cfi);
     map.report(&f.name, asm.code.len());
     // The landing blocks, now that they have their place.
     let mut unwind = std::mem::take(&mut asm.unwind);

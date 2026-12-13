@@ -1,6 +1,6 @@
 [package]
 name = "ryvex-debug"
-description = "The RYVEX debugger: source-level debugging on the reference interpreter, and DWARF line information for the native executables of every ELF backend"
+description = "The RYVEX debugger: source-level debugging on the reference interpreter, and DWARF lines, values and call frames for the native executables of every ELF backend"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

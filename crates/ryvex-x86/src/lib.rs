@@ -58,7 +58,7 @@ pub mod lower;
 use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -141,6 +141,13 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
         map.at(block, block.insts.len(), asm.code.len());
     }
     asm.finish();
+    // The values are in their registers, or in their spill slots above esp;
+    // an `i64` in two of them.
+    map.value_pairs(&lowered.values, &lowered.high, &alloc, |_, at| match at {
+        regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
+        regalloc::Location::Slot(k) => Some(Loc::Mem(ESP as u16, frame.offset(FrameRef::Spill(k)))),
+    });
+    map.frame(Arch::I686, &asm.cfi);
     map.report(&f.name, asm.code.len());
     Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 })
 }

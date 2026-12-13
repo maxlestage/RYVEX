@@ -25,7 +25,7 @@ use inst::*;
 use lower::Signatures;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, MachInst, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
 use ryvex_codegen::unwind::{Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{ByteOrder, Function, Linkage, Module};
@@ -196,6 +196,24 @@ fn compile(
         }
         match asm.finish() {
             Ok(()) => {
+                // The values are in their registers (the numbers of DWARF:
+                // r0 to r31, then f0 to f31), or in their spill slots below
+                // r31, 8 bytes each: a smaller integer is in the last bytes
+                // of its slot on big-endian. A `f32` is held in the format
+                // of a `f64` in its register: not described.
+                map.values(&lowered.values, &alloc, |v, at| {
+                    let ty = prepared.func.value_type(v);
+                    match at {
+                        _ if ty == ryvex_ir::Type::F32 => None,
+                        regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
+                        regalloc::Location::Slot(k) => {
+                            let after = if order == ByteOrder::Big { 8 - ty.bytes() as i32 } else { 0 };
+                            Some(Loc::Mem(FP as u16, frame.offset(FrameRef::Spill(k)) + after))
+                        }
+                    }
+                });
+                let arch = if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le };
+                map.frame(arch, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());
                 // The landing blocks, now that they have their place.
                 let mut unwind = std::mem::take(&mut asm.unwind);

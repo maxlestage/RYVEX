@@ -59,6 +59,14 @@ pub enum Cfi {
     Remember,
     /// Takes back the rules kept: after the `ret` of an epilogue.
     Restore,
+    /// The registers of the caller are those of the window before: after
+    /// the `save` of SPARC (`DW_CFA_GNU_window_save`).
+    WindowSave,
+    /// The value the first register had in the caller is in the second.
+    InRegister(u8, u8),
+    /// As [`Cfi::Saved`], for a register numbered beyond 255: the `d`
+    /// registers of ARM (256 to 287).
+    SavedHigh(u16, u32),
 }
 
 /// A call: the bytes of its instruction, `start..end` from the start of the
@@ -168,22 +176,60 @@ fn uleb_len(x: u64) -> usize {
 }
 
 /// What the rules of every function of an architecture start from: the
-/// factor of the offsets of saved registers, the register of the return
-/// address, and the call frame instructions for the entry of a function.
-fn common(arch: Arch) -> Result<(u32, u8, Vec<u8>)> {
-    Ok(match arch {
+/// factor of the offsets of saved registers, the DWARF number of the
+/// register of the return address, and the rules at the entry of a
+/// function, before its first instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub factor: u32,
+    pub return_register: u8,
+    pub rules: Vec<Cfi>,
+}
+
+/// The [`Entry`] of every architecture with registers: none for
+/// WebAssembly.
+pub fn entry(arch: Arch) -> Option<Entry> {
+    let (factor, return_register, rules) = match arch {
         // CFA = rsp + 8; the return address at CFA - 8.
-        Arch::X86_64 => (8, 16, vec![0x0c, 7, 8, 0x80 | 16, 1]),
+        Arch::X86_64 => (8, 16, vec![Cfi::DefCfa(7, 8), Cfi::Saved(16, 8)]),
+        // CFA = esp + 4; the return address (eip, 8) at CFA - 4.
+        Arch::I686 => (4, 8, vec![Cfi::DefCfa(4, 4), Cfi::Saved(8, 4)]),
         // CFA = sp; the return address in x30.
-        Arch::Aarch64 => (8, 30, vec![0x0c, 31, 0]),
+        Arch::Aarch64 => (8, 30, vec![Cfi::DefCfa(31, 0)]),
         // CFA = sp; the return address in ra.
-        Arch::Riscv64 => (8, 1, vec![0x0c, 2, 0]),
+        Arch::Riscv64 => (8, 1, vec![Cfi::DefCfa(2, 0)]),
+        Arch::Riscv32 => (4, 1, vec![Cfi::DefCfa(2, 0)]),
         // CFA = sp ($r3); the return address in ra ($r1).
-        Arch::Loongarch64 => (8, 1, vec![0x0c, 3, 0]),
+        Arch::Loongarch64 => (8, 1, vec![Cfi::DefCfa(3, 0)]),
         // CFA = r1; the return address in the link register (65).
-        Arch::Ppc64le | Arch::Ppc64 => (8, 65, vec![0x0c, 1, 0]),
-        a => return Err(Error(format!("no unwinding tables for {}", a.name()))),
-    })
+        Arch::Ppc64le | Arch::Ppc64 => (8, 65, vec![Cfi::DefCfa(1, 0)]),
+        // CFA = $sp; the return address in $ra.
+        Arch::Mips64el | Arch::Mips64 => (8, 31, vec![Cfi::DefCfa(29, 0)]),
+        // CFA = %r15 + 160: the area of the caller where the function saves
+        // its registers is part of its frame; the return address in %r14.
+        Arch::S390x => (8, 14, vec![Cfi::DefCfa(15, 160)]),
+        // CFA = %sp + the bias of the stack; the return address in %o7.
+        Arch::Sparc64 => (8, 15, vec![Cfi::DefCfa(14, 2047)]),
+        // CFA = sp; the return address in lr (r14).
+        Arch::Armv7 => (4, 14, vec![Cfi::DefCfa(13, 0)]),
+        Arch::Wasm32 => return None,
+    };
+    Some(Entry { factor, return_register, rules })
+}
+
+/// What the rules of every function of an architecture start from, for
+/// the unwinder of the system: the factor of the offsets of saved
+/// registers, the register of the return address, and the call frame
+/// instructions for the entry of a function.
+fn common(arch: Arch) -> Result<(u32, u8, Vec<u8>)> {
+    let supported =
+        matches!(arch, Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 | Arch::Loongarch64 | Arch::Ppc64le | Arch::Ppc64);
+    let Some(e) = entry(arch).filter(|_| supported) else {
+        return Err(Error(format!("no unwinding tables for {}", arch.name())));
+    };
+    let rules: Vec<(u32, Cfi)> = e.rules.iter().map(|&r| (0, r)).collect();
+    let initial = instructions(arch.byte_order(), &rules, e.factor, "")?;
+    Ok((e.factor, e.return_register, initial))
 }
 
 /// The name of the object that holds the address of `symbol`.
@@ -198,11 +244,14 @@ fn bytes<const N: usize>(order: ByteOrder, x: u64) -> [u8; N] {
     out
 }
 
-/// The call frame instructions of a function.
-fn frame_instructions(order: ByteOrder, u: &Unwind, factor: u32, name: &str) -> Result<Vec<u8>> {
+/// The call frame instructions of the rules of a function (`name`, for the
+/// errors), each from its offset in the code: the same in `.eh_frame` and
+/// in `.debug_frame`, with a code alignment factor of 1 and a data
+/// alignment factor of `-factor`.
+pub fn instructions(order: ByteOrder, rules: &[(u32, Cfi)], factor: u32, name: &str) -> Result<Vec<u8>> {
     let mut out = vec![];
     let mut at = 0u32;
-    for &(offset, rule) in &u.cfi {
+    for &(offset, rule) in rules {
         let delta = offset.checked_sub(at).ok_or_else(|| Error(format!("@{name}: unwinding rules out of order")))?;
         at = offset;
         match delta {
@@ -263,6 +312,21 @@ fn frame_instructions(order: ByteOrder, u: &Unwind, factor: u32, name: &str) -> 
             }
             Cfi::Remember => out.push(0x0a),
             Cfi::Restore => out.push(0x0b),
+            Cfi::WindowSave => out.push(0x2d),
+            Cfi::InRegister(reg, other) => {
+                out.push(0x09);
+                uleb(&mut out, reg as u64);
+                uleb(&mut out, other as u64)
+            }
+            Cfi::SavedHigh(reg, below) => {
+                if below % factor != 0 {
+                    return Err(Error(format!("@{name}: a register saved {below} bytes below the frame address")));
+                }
+                // DW_CFA_offset_extended.
+                out.push(0x05);
+                uleb(&mut out, reg as u64);
+                uleb(&mut out, (below / factor) as u64)
+            }
         }
     }
     Ok(out)
@@ -469,7 +533,7 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
         } else {
             uleb(&mut frames, 0);
         }
-        frames.extend(frame_instructions(order, u, factor, &f.name)?);
+        frames.extend(instructions(order, &u.cfi, factor, &f.name)?);
         close(order, &mut frames, start);
     }
     if !frames.is_empty() {
@@ -647,6 +711,31 @@ mod tests {
             0, 0, 0, 0, 0,
         ];
         assert_eq!(data[0].bytes, want);
+    }
+
+    /// The rules of SPARC after its `save` (the frame address from %fp,
+    /// the window of the caller, the return address in %i7), and the entry
+    /// of the targets without tables of their own: `.debug_frame` only.
+    #[test]
+    fn register_windows_and_the_entries_of_every_target() {
+        let rules = [Cfi::DefCfaRegister(30), Cfi::WindowSave, Cfi::InRegister(15, 31)].map(|r| (4, r));
+        let bytes = instructions(ByteOrder::Big, &rules, 8, "f").unwrap();
+        assert_eq!(bytes, [0x44, 0x0d, 30, 0x2d, 0x09, 15, 31]);
+        let s390x = entry(Arch::S390x).unwrap();
+        assert_eq!((s390x.factor, s390x.return_register, &s390x.rules[..]), (8, 14, &[Cfi::DefCfa(15, 160)][..]));
+        let i686 = entry(Arch::I686).unwrap();
+        let initial = instructions(ByteOrder::Little, &i686.rules.iter().map(|&r| (0, r)).collect::<Vec<_>>(), 4, "");
+        assert_eq!(initial.unwrap(), [0x0c, 4, 4, 0x88, 1]);
+        assert!(entry(Arch::Wasm32).is_none());
+        // A d register of ARM: DW_CFA_offset_extended, its number on two
+        // bytes of LEB128.
+        let armv7 = entry(Arch::Armv7).unwrap();
+        assert_eq!((armv7.factor, armv7.return_register), (4, 14));
+        let saved = instructions(ByteOrder::Little, &[(8, Cfi::SavedHigh(264, 16))], 4, "f").unwrap();
+        assert_eq!(saved, [0x48, 0x05, 0x88, 0x02, 4]);
+        // The unwinder of the system gets tables only where the backends
+        // compile unwinding.
+        assert!(tables(Arch::S390x, &[function("f", 8)], &[Unwind::default()]).is_err());
     }
 
     #[test]

@@ -30,6 +30,9 @@ pub struct Lowered {
     /// 0 without calls, else room for the 8 doublewords of the registers at
     /// least (a callee may save them there).
     pub outgoing: u32,
+    /// The virtual register of each value of the IR, by its index: where
+    /// a debugger finds it ([`ryvex_codegen::srcmap::Recorder::values`]).
+    pub values: Vec<Option<Reg>>,
 }
 
 /// The types of the results after the first of the functions a module
@@ -147,7 +150,7 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
-    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing }
+    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing, values: l.vregs }
 }
 
 impl Lower<'_> {

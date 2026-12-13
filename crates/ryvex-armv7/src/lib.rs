@@ -30,6 +30,11 @@
 //! outgoing arguments at the bottom. The stack stays aligned to 8 bytes, as
 //! the AAPCS wants; a slot is aligned to 8 at most.
 //!
+//! For a debugger, each function tells the rules of call frame information
+//! of its prologue and its epilogues, and where each value of the IR is, by
+//! the numbers of the ARM DWARF ABI: r0 to r15 are 0 to 15, d0 to d15 are
+//! 256 to 271 ([`ryvex_codegen::srcmap`]).
+//!
 //! # Relocations
 //!
 //! A call is a `bl` (`R_ARM_CALL`, 32 MiB either way), the address of a
@@ -53,7 +58,8 @@ use inst::*;
 use ryvex_codegen::int64::{Helper, Names};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Access, Class, MachInst, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
 
@@ -172,12 +178,21 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     // Prologue: push {fp, lr}; fp = sp; the frame; the saved registers.
+    // The rules of call frame information follow it: the frame address is
+    // the stack pointer of the entry, fp + 8; the number of DWARF of a `d`
+    // register is 256 and its own.
     asm.word(PUSH_FP_LR);
+    asm.rule(Cfi::DefCfaOffset(8));
+    asm.rule(Cfi::Saved(LR, 4));
+    asm.rule(Cfi::Saved(FP, 8));
     asm.mov(FP, SP);
+    asm.rule(Cfi::DefCfaRegister(FP));
     asm.add_imm(SP, SP, -(frame.size as i64));
     for (i, &r) in frame.saved.iter().enumerate() {
         let w = if r >= D0 { Width::D } else { Width::W };
         asm.store_frame(w, r, Frame::saved_offset(i));
+        let below = (8 - Frame::saved_offset(i)) as u32;
+        asm.rule(if r >= D0 { Cfi::SavedHigh(dwarf(r), below) } else { Cfi::Saved(r, below) });
     }
     let mut map = Recorder::new();
     for (bi, block) in lowered.code.blocks.iter().enumerate() {
@@ -190,6 +205,15 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
         map.at(block, block.insts.len(), asm.code.len());
     }
     asm.finish().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
+    // The values are in their registers, or in their spill slots, found
+    // from the stack pointer (the frame pointer moves for a far slot, the
+    // stack pointer stays where the prologue put it); an `i64` in two of
+    // them.
+    map.value_pairs(&lowered.values, &lowered.high, &alloc, |_, at| match at {
+        regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r))),
+        regalloc::Location::Slot(k) => Some(Loc::Mem(SP as u16, frame.size as i32 + frame.offset(FrameRef::Spill(k)))),
+    });
+    map.frame(Arch::Armv7, &asm.cfi);
     map.report(&f.name, asm.code.len());
     Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 4 })
 }

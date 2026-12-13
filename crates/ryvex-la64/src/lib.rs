@@ -10,7 +10,7 @@ use inst::*;
 use lower::Signatures;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
 use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
@@ -178,6 +178,14 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(Com
         }
         match asm.finish() {
             Ok(()) => {
+                // The values are in their registers (the numbers of DWARF:
+                // $r0 to $r31, then $f0 to $f31), or in their spill slots
+                // below $fp.
+                map.values(&lowered.values, &alloc, |_, at| match at {
+                    regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
+                    regalloc::Location::Slot(k) => Some(Loc::Mem(FP as u16, frame.offset(FrameRef::Spill(k)))),
+                });
+                map.frame(Arch::Loongarch64, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());
                 // The landing blocks, now that they have their place.
                 let mut unwind = std::mem::take(&mut asm.unwind);

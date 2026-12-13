@@ -7,8 +7,10 @@
 //! `.debug_line`, `.debug_str`, `.debug_line_str`, and `.debug_loclists`
 //! when functions have variables (a value of the IR is a variable of its
 //! function, named as in the text, in a register or in memory over the code
-//! where it is there). There is no call frame information: debuggers follow
-//! the frame pointer where the functions keep one.
+//! where it is there). The call frame information is apart
+//! ([`debug_frame`]): `.debug_frame`, the rules that find the frame of the
+//! caller at each address of a function, which a debugger needs for the
+//! backtrace.
 //!
 //! The sections are written for the class and the byte order of the
 //! executable they go to ([`Format`]): 4- or 8-byte addresses, little- or
@@ -89,6 +91,19 @@ pub fn in_memory(reg: u16, offset: i32) -> Vec<u8> {
     e
 }
 
+/// The expression of a value in pieces: each the expression of its place
+/// and its size in bytes, the first piece the lowest bytes of the value in
+/// memory.
+pub fn in_pieces(pieces: &[(Vec<u8>, u64)]) -> Vec<u8> {
+    let mut e = vec![];
+    for (place, size) in pieces {
+        e.extend_from_slice(place);
+        e.push(DW_OP_PIECE);
+        uleb(&mut e, *size);
+    }
+    e
+}
+
 /// A compile unit: one source file and its functions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unit {
@@ -166,6 +181,7 @@ const DW_OP_REG0: u8 = 0x50;
 const DW_OP_BREG0: u8 = 0x70;
 const DW_OP_REGX: u8 = 0x90;
 const DW_OP_BREGX: u8 = 0x92;
+const DW_OP_PIECE: u8 = 0x93;
 const DW_LLE_END_OF_LIST: u8 = 0x00;
 const DW_LLE_START_LENGTH: u8 = 0x08;
 const DW_CHILDREN_NO: u8 = 0;
@@ -190,8 +206,10 @@ const DW_FORM_UDATA: u64 = 0x0f;
 const DW_FORM_SEC_OFFSET: u64 = 0x17;
 const DW_FORM_LINE_STRP: u64 = 0x1f;
 const DW_UT_COMPILE: u8 = 0x01;
-/// The language of assembly sources: what the IR is closest to.
-const DW_LANG_MIPS_ASSEMBLER: u16 = 0x8001;
+/// The language of the unit: C99, whose integers and floats the values of
+/// the IR are. Not the language of assembly sources, which the IR is also
+/// close to: LLDB reads no function nor variable of such a unit.
+const DW_LANG_C99: u16 = 0x000c;
 // The line program.
 const DW_LNCT_PATH: u64 = 0x1;
 const DW_LNCT_DIRECTORY_INDEX: u64 = 0x2;
@@ -368,7 +386,7 @@ impl Unit {
         put.u32(&mut info, 0);
         uleb(&mut info, 1);
         put.u32(&mut info, strs.add(&self.producer));
-        put.u16(&mut info, DW_LANG_MIPS_ASSEMBLER);
+        put.u16(&mut info, DW_LANG_C99);
         put.u32(&mut info, file);
         put.u32(&mut info, dir);
         put.addr(&mut info, low);
@@ -593,4 +611,62 @@ pub fn decode_lines(line: &[u8]) -> Result<Vec<(u64, u32, bool)>, String> {
         }
     }
     Ok(out)
+}
+
+/// The call frame information of a function: its addresses and the call
+/// frame instructions of its rules, from its first address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameEntry {
+    pub low_pc: u64,
+    pub high_pc: u64,
+    pub instructions: Vec<u8>,
+}
+
+/// What the call frame information of every function of a target starts
+/// from: the factor of the offsets of saved registers (the data alignment
+/// factor is its opposite; the code alignment factor is 1), the register
+/// of the return address, and the call frame instructions of the entry of
+/// a function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameCommon {
+    pub factor: u32,
+    pub return_register: u8,
+    pub initial: Vec<u8>,
+}
+
+/// `.debug_frame` (version 4): one common entry (CIE), and an entry (FDE)
+/// per function, each padded with `DW_CFA_nop` to the size of an address.
+/// Empty without functions.
+pub fn debug_frame(format: Format, common: &FrameCommon, entries: &[FrameEntry]) -> Vec<u8> {
+    if entries.is_empty() {
+        return vec![];
+    }
+    let put = Put(format);
+    let close = |out: &mut Vec<u8>, start: usize| {
+        while !(out.len() - start).is_multiple_of(format.address_size as usize) {
+            out.push(0);
+        }
+        put.patch_length(out, start);
+    };
+    let mut out = vec![0; 4];
+    put.u32(&mut out, 0xffff_ffff); // the CIE id of .debug_frame
+    out.push(4); // the version
+    out.push(0); // no augmentation
+    out.push(format.address_size);
+    out.push(0); // segment selector size
+    uleb(&mut out, 1);
+    sleb(&mut out, -(common.factor as i64));
+    uleb(&mut out, common.return_register as u64);
+    out.extend_from_slice(&common.initial);
+    close(&mut out, 0);
+    for e in entries {
+        let start = out.len();
+        out.extend([0; 4]);
+        put.u32(&mut out, 0); // the CIE, at the start of the section
+        put.addr(&mut out, e.low_pc);
+        put.addr(&mut out, e.high_pc - e.low_pc);
+        out.extend_from_slice(&e.instructions);
+        close(&mut out, start);
+    }
+    out
 }

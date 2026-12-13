@@ -19,6 +19,7 @@
 //! for alignment, except that the address of a symbol is even.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 pub const R0: u8 = 0;
@@ -70,6 +71,14 @@ const fn span(first: u8, last: u8) -> u128 {
 
 /// What a call may overwrite: `%r0` to `%r5`, `%r14`, `%f0` to `%f7`.
 pub const CALLER_SAVED: u128 = span(R0, R5) | span(RA, RA) | span(F0, F0 + 7);
+
+/// The number of a register in DWARF: `%r0` to `%r15` are 0 to 15; the
+/// float registers come after, `%f0`, `%f2`, `%f4`, `%f6`, `%f1`, `%f3`,
+/// `%f5`, `%f7`, then the same order for `%f8` to `%f15`.
+pub fn dwarf(r: u8) -> u8 {
+    const FLOATS: [u8; 16] = [0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15];
+    if r >= F0 { 16 + FLOATS[(r - F0) as usize & 15] } else { r }
+}
 
 /// The bytes a caller keeps free at the bottom of its frame for the
 /// functions it calls: they save registers there. Arguments on the stack
@@ -754,6 +763,10 @@ pub struct Asm {
     /// The form jumps start in.
     first_form: u8,
     site: usize,
+    /// The rules of call frame information of the code, each from its
+    /// offset: those of the prologue ([`Asm::prologue`]) and of the
+    /// epilogues.
+    pub cfi: Vec<(u32, Cfi)>,
 }
 
 impl Asm {
@@ -764,7 +777,44 @@ impl Asm {
     /// As [`Asm::new`], every jump between blocks starting in the form
     /// `first_form` (0 or 1) rather than in the shortest.
     pub fn with_first_form(blocks: usize, forms: Vec<u8>, first_form: u8) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], forms, first_form, site: 0 }
+        Asm {
+            code: vec![],
+            relocs: vec![],
+            block_at: vec![0; blocks],
+            fixups: vec![],
+            forms,
+            first_form,
+            site: 0,
+            cfi: vec![],
+        }
+    }
+
+    /// A rule of call frame information that holds from the next
+    /// instruction.
+    fn rule(&mut self, rule: Cfi) {
+        self.cfi.push((self.code.len() as u32, rule))
+    }
+
+    /// The prologue of a function: the registers from `first_saved` to
+    /// `%r15` saved in the area of the caller, the frame pointer set to the
+    /// stack pointer of the entry, the frame made, the float registers
+    /// saved. The frame address (CFA) is `%r15 + 160` at the entry, then
+    /// `%r11 + 160`; each register is saved `160 - 8 n` bytes below it.
+    pub fn prologue(&mut self, frame: &Frame) {
+        self.save_area(true, frame.first_saved, SP);
+        for r in frame.first_saved..SP {
+            self.rule(Cfi::Saved(r, (SAVE_AREA - 8 * r as i32) as u32));
+        }
+        self.mv(FP, SP);
+        self.rule(Cfi::DefCfaRegister(FP));
+        self.add_imm(SP, SP, -(frame.size as i32));
+        if frame.realign {
+            self.and_low(SP, 0xfff0);
+        }
+        for (i, &r) in frame.saved_floats.iter().enumerate() {
+            self.store_w(Width::D, r, FP, Frame::saved_float_offset(i));
+            self.rule(Cfi::Saved(dwarf(r), (SAVE_AREA - Frame::saved_float_offset(i)) as u32));
+        }
     }
 
     fn bytes(&mut self, b: &[u8]) {
@@ -1151,7 +1201,15 @@ impl Asm {
                 }
                 // The frame pointer and the stack pointer are among them.
                 self.save_area(false, frame.first_saved, FP);
-                self.ret()
+                // Every register is back; the code after `br` has the
+                // rules of before.
+                self.rule(Cfi::Remember);
+                self.rule(Cfi::DefCfa(SP, SAVE_AREA as u32));
+                for r in (frame.first_saved..SP).chain(frame.saved_floats.iter().map(|&f| dwarf(f))) {
+                    self.rule(Cfi::Restored(r));
+                }
+                self.ret();
+                self.rule(Cfi::Restore)
             }
             Inst::Trap => self.trap(),
             Inst::Div { signed, rem, dst, a, b, limit } => {

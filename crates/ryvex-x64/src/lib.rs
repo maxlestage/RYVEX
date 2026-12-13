@@ -151,10 +151,11 @@ fn compile_function_unwind(
     }
     asm.finish();
     // The values are in their registers, or in their spill slots below rbp.
-    map.values(&lowered.values, &alloc, |at| match at {
+    map.values(&lowered.values, &alloc, |_, at| match at {
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
         regalloc::Location::Slot(k) => Some(Loc::Mem(dwarf(RBP) as u16, frame.offset(FrameRef::Spill(k)))),
     });
+    map.frame(Arch::X86_64, &asm.unwind.cfi);
     map.report(&f.name, asm.code.len());
     // The landing blocks, now that they have their place.
     let mut unwind = std::mem::take(&mut asm.unwind);

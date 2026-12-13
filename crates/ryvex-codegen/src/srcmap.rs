@@ -19,6 +19,11 @@
 //! runs ([`Recorder::values`]): the register or the spill slot the
 //! allocator gave each, over the code where the value is there.
 //!
+//! And it tells how the function makes its frame ([`Recorder::frame`]):
+//! the rules of call frame information that find the frame of the caller
+//! at each instruction (those of [`crate::unwind`]), which a debugger needs
+//! to show the backtrace.
+//!
 //! Nothing is kept when nobody collects: a build without debugging
 //! information pays for a few pushes in the selection and nothing more.
 //!
@@ -26,7 +31,9 @@
 //! ([`crate::prepare::Prepared`]): those of the IR, then the blocks of copies
 //! it adds on the edges to blocks with phis, numbered after them.
 
+use crate::Arch;
 use crate::regalloc::{Allocation, Location, Reg, VBlock};
+use crate::unwind::{Cfi, Unwind};
 use ryvex_ir::{Block, Value};
 use std::cell::RefCell;
 
@@ -55,6 +62,17 @@ pub struct FunctionMap {
     /// Where values of the IR are, over which code; empty when the backend
     /// does not tell.
     pub values: Vec<ValueRange>,
+    /// How it makes its frame; none when the backend does not tell.
+    pub frame: Option<FrameRules>,
+}
+
+/// The rules of call frame information of a function: each with the
+/// offset in its code from which it holds, in order, after the rules of
+/// the entry of every function of `arch` ([`crate::unwind::entry`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameRules {
+    pub arch: Arch,
+    pub rules: Vec<(u32, Cfi)>,
 }
 
 /// Where a value is, in the numbering of registers of DWARF for the target.
@@ -63,6 +81,16 @@ pub enum Loc {
     /// In a register.
     Reg(u16),
     /// In memory, at a register plus an offset (a spill slot in the frame).
+    Mem(u16, i32),
+    /// In two places, each with half of it: the low half, then the high
+    /// one (an `i64` in two registers of a 32-bit target).
+    Pair(Word, Word),
+}
+
+/// One of the two places of a [`Loc::Pair`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Word {
+    Reg(u16),
     Mem(u16, i32),
 }
 
@@ -114,6 +142,7 @@ pub struct Recorder {
     /// The offset of each instruction of each block, and of its end.
     offsets: Vec<Vec<u32>>,
     values: Vec<ValueRange>,
+    frame: Option<FrameRules>,
 }
 
 impl Default for Recorder {
@@ -125,7 +154,7 @@ impl Default for Recorder {
 impl Recorder {
     /// A recorder that keeps something only when maps are collected.
     pub fn new() -> Recorder {
-        Recorder { on: active(), places: vec![], offsets: vec![], values: vec![] }
+        Recorder { on: active(), places: vec![], offsets: vec![], values: vec![], frame: None }
     }
 
     /// Instruction `i` of `block` starts at `offset` in the code; with `i`
@@ -149,9 +178,55 @@ impl Recorder {
     /// Where the values of the IR are, once the function is assembled:
     /// `vregs` gives the virtual register of each value (by its index),
     /// `alloc` where the allocator put them, `loc` how a debugger names
-    /// that place (none: it cannot).
-    pub fn values(&mut self, vregs: &[Option<Reg>], alloc: &Allocation, loc: impl Fn(Location) -> Option<Loc>) {
-        let Some(homes) = alloc.homes.as_ref().filter(|_| self.on) else { return };
+    /// that place for that value (none: it cannot).
+    pub fn values(&mut self, vregs: &[Option<Reg>], alloc: &Allocation, loc: impl Fn(Value, Location) -> Option<Loc>) {
+        let out = self.ranges(vregs, alloc, &loc);
+        self.add(out);
+    }
+
+    /// As [`Recorder::values`], for a target of 32 bits where a value of 64
+    /// bits has two registers: `lo` gives the register of each value (the
+    /// low half of a value of two), `hi` the register of the high half. A
+    /// value of two is there where both halves are; `loc` names the place
+    /// of each half ([`Loc::Reg`] or [`Loc::Mem`]).
+    pub fn value_pairs(
+        &mut self,
+        lo: &[Option<Reg>],
+        hi: &[Option<Reg>],
+        alloc: &Allocation,
+        loc: impl Fn(Value, Location) -> Option<Loc>,
+    ) {
+        let split = |v: usize| hi.get(v).copied().flatten().is_some();
+        let singles: Vec<Option<Reg>> = lo.iter().enumerate().map(|(v, r)| r.filter(|_| !split(v))).collect();
+        let lows: Vec<Option<Reg>> = lo.iter().enumerate().map(|(v, r)| r.filter(|_| split(v))).collect();
+        let mut out = self.ranges(&singles, alloc, &loc);
+        let word = |l: Loc| match l {
+            Loc::Reg(r) => Some(Word::Reg(r)),
+            Loc::Mem(r, off) => Some(Word::Mem(r, off)),
+            Loc::Pair(..) => None,
+        };
+        let low = merged(self.ranges(&lows, alloc, &loc));
+        let high = merged(self.ranges(hi, alloc, &loc));
+        for a in &low {
+            for b in high.iter().filter(|b| b.value == a.value) {
+                let (from, to) = (a.from.max(b.from), a.to.min(b.to));
+                if let (true, Some(l), Some(h)) = (from < to, word(a.loc), word(b.loc)) {
+                    out.push(ValueRange { value: a.value, from, to, loc: Loc::Pair(l, h) });
+                }
+            }
+        }
+        self.add(out);
+    }
+
+    /// The ranges where the value of each virtual register of `vregs` is,
+    /// in no order.
+    fn ranges(
+        &self,
+        vregs: &[Option<Reg>],
+        alloc: &Allocation,
+        loc: &dyn Fn(Value, Location) -> Option<Loc>,
+    ) -> Vec<ValueRange> {
+        let Some(homes) = alloc.homes.as_ref().filter(|_| self.on) else { return vec![] };
         // The first position of each block, before allocation.
         let mut block_start = vec![];
         let mut n = 0u32;
@@ -185,8 +260,8 @@ impl Recorder {
         for (v, r) in vregs.iter().enumerate() {
             let Some(r) = r.filter(|r| r.is_virt()) else { continue };
             let Some(Some(home)) = homes.places.get(r.vindex()) else { continue };
-            let Some(loc) = loc(*home) else { continue };
             let value = Value(v as u32);
+            let Some(loc) = loc(value, *home) else { continue };
             for &(s, e) in &homes.ranges[r.vindex()] {
                 let (Some((sb, si)), Some((eb, mut ei))) = (place(s / 2), place(e / 2)) else { continue };
                 // Written at an odd position: there once its instruction
@@ -212,15 +287,21 @@ impl Recorder {
                 out.push(ValueRange { value, from, to, loc });
             }
         }
-        // In order, the ranges of one place that touch made one.
-        out.sort_by_key(|r| (r.value, r.from));
-        for r in out {
-            match self.values.last_mut() {
-                Some(last) if last.value == r.value && last.loc == r.loc && last.to >= r.from => {
-                    last.to = last.to.max(r.to)
-                }
-                _ => self.values.push(r),
-            }
+        out
+    }
+
+    /// Adds ranges to those of the function.
+    fn add(&mut self, out: Vec<ValueRange>) {
+        self.values.extend(out);
+        self.values = merged(std::mem::take(&mut self.values));
+    }
+
+    /// How the function makes its frame: the rules of call frame
+    /// information of its code, for `arch` (kept only when maps are
+    /// collected).
+    pub fn frame(&mut self, arch: Arch, rules: &[(u32, Cfi)]) {
+        if self.on {
+            self.frame = Some(FrameRules { arch, rules: rules.to_vec() });
         }
     }
 
@@ -232,13 +313,35 @@ impl Recorder {
         }
         // Stable: the marks of one offset stay in the order of the code.
         self.places.sort_by_key(|p| p.0);
-        let map = FunctionMap { name: name.to_string(), size: size as u32, places: self.places, values: self.values };
+        // A `Restore` at the end of the code holds for no instruction.
+        let frame = self.frame.take().map(|f| {
+            let mut u = Unwind { cfi: f.rules, ..Unwind::default() };
+            u.finish(size);
+            FrameRules { arch: f.arch, rules: u.cfi }
+        });
+        let map =
+            FunctionMap { name: name.to_string(), size: size as u32, places: self.places, values: self.values, frame };
         COLLECTED.with(|c| {
             if let Some(maps) = c.borrow_mut().as_mut() {
                 maps.push(map);
             }
         });
     }
+}
+
+/// Ranges in order, the ranges of one place that touch made one.
+fn merged(mut ranges: Vec<ValueRange>) -> Vec<ValueRange> {
+    ranges.sort_by_key(|r| (r.value, r.from));
+    let mut out: Vec<ValueRange> = vec![];
+    for r in ranges {
+        match out.last_mut() {
+            Some(last) if last.value == r.value && last.loc == r.loc && last.to >= r.from => {
+                last.to = last.to.max(r.to)
+            }
+            _ => out.push(r),
+        }
+    }
+    out
 }
 
 /// The marks of one block during instruction selection: `out` is the list

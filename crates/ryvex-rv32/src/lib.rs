@@ -44,7 +44,8 @@ pub mod lower;
 use ryvex_codegen::int64::{Helper, Names};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
 use ryvex_rv64::inst::*;
@@ -187,14 +188,21 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     loop {
         let mut asm = Asm::rv32(lowered.code.blocks.len(), forms);
         // Prologue: sw ra and s0 at the top of the frame, s0 = the entry sp.
+        // The rules of call frame information follow it as on RISC-V 64:
+        // a debugger finds the frame of the caller with them.
         asm.addi(SP, SP, -16);
+        asm.rule(Cfi::DefCfaOffset(16));
         asm.store_w(Width::X, RA, SP, 8);
+        asm.rule(Cfi::Saved(RA, 8));
         asm.store_w(Width::X, S0, SP, 0);
+        asm.rule(Cfi::Saved(S0, 16));
         asm.addi(S0, SP, 16);
+        asm.rule(Cfi::DefCfa(S0, 0));
         asm.sub_sp(frame.size as i64 - 16);
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };
             asm.store_w(w, r, S0, Frame::saved_offset(i));
+            asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
         }
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
@@ -208,6 +216,14 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
         }
         match asm.finish() {
             Ok(()) => {
+                // The values are in their registers (the numbers of DWARF:
+                // x0 to x31, then f0 to f31), or in their spill slots below
+                // s0; an `i64` in two of them.
+                map.value_pairs(&lowered.values, &lowered.high, &alloc, |_, at| match at {
+                    regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
+                    regalloc::Location::Slot(k) => Some(Loc::Mem(S0 as u16, frame.offset(FrameRef::Spill(k)))),
+                });
+                map.frame(Arch::Riscv32, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());
                 return Ok(CompiledFunction {
                     name: f.name.clone(),

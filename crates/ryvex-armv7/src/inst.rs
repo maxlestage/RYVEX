@@ -23,6 +23,7 @@
 //! stores.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 pub const R0: u8 = 0;
@@ -568,6 +569,22 @@ impl Frame {
     }
 }
 
+/// The number of DWARF of a register (the ARM DWARF ABI): r0 to r15 are 0
+/// to 15, d0 to d31 are 256 to 287. An `f32` is in the low half of its `d`
+/// register.
+pub fn dwarf(r: u8) -> u16 {
+    if r >= D0 { 256 + (r - D0) as u16 } else { r as u16 }
+}
+
+/// Whether a load or a store of the frame holds the offset `off` from the
+/// frame pointer.
+fn frame_fits(w: Width, off: i32) -> bool {
+    match w {
+        Width::W => MemOp::Word.fits(off),
+        Width::S | Width::D => (-1020..=1020).contains(&off),
+    }
+}
+
 /// The constant as an instruction holds it (`rot:imm8`, 8 bits rotated
 /// right by an even amount), if it can.
 pub fn imm_fits(x: u32) -> Option<u32> {
@@ -649,11 +666,20 @@ pub struct Asm {
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
     fixups: Vec<Fixup>,
+    /// The rules of call frame information of the code, each from its
+    /// offset (the numbers of the registers are those of DWARF).
+    pub cfi: Vec<(u32, Cfi)>,
 }
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![] }
+        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], cfi: vec![] }
+    }
+
+    /// A rule of call frame information that holds from the next
+    /// instruction.
+    pub fn rule(&mut self, rule: Cfi) {
+        self.cfi.push((self.code.len() as u32, rule))
     }
 
     pub fn word(&mut self, w: u32) {
@@ -753,11 +779,7 @@ impl Asm {
     /// instruction does not hold the offset, the frame pointer moves by the
     /// rest and back.
     fn frame_access(&mut self, w: Width, load: bool, reg: u8, off: i32) {
-        let fits = match w {
-            Width::W => MemOp::Word.fits(off),
-            Width::S | Width::D => (-1020..=1020).contains(&off),
-        };
-        let (delta, rest) = if fits { (0, off) } else { (off - off % 1024, off % 1024) };
+        let (delta, rest) = if frame_fits(w, off) { (0, off) } else { (off - off % 1024, off % 1024) };
         self.add_imm(FP, FP, delta as i64);
         match w {
             Width::W => self.mem(MemOp::Word, load, reg, FP, rest),
@@ -794,6 +816,20 @@ impl Asm {
     fn branch_to(&mut self, cond: Cond, target: usize) {
         self.fixups.push(Fixup { at: self.code.len(), target });
         self.word(cond.bits() | 0x0a00_0000);
+    }
+
+    /// An access to the frame at `fp + off`: while it moves the frame
+    /// pointer ([`Asm::load_frame`]), the frame address is found from the
+    /// stack pointer, which stays where the prologue put it.
+    fn far_frame(&mut self, frame: &Frame, w: Width, off: i32, access: impl FnOnce(&mut Asm, i32)) {
+        let far = !frame_fits(w, off);
+        if far {
+            self.rule(Cfi::DefCfa(SP, frame.size + 8));
+        }
+        access(self, off);
+        if far {
+            self.rule(Cfi::DefCfa(FP, 8));
+        }
     }
 
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
@@ -844,8 +880,12 @@ impl Asm {
             Inst::Load { op, dst, base, off } => self.mem(*op, true, r(dst), r(base), *off),
             Inst::Store { op, src, base, off } => self.mem(*op, false, r(src), r(base), *off),
             Inst::LeaFrame { dst, at } => self.add_imm(r(dst), FP, frame.offset(*at) as i64),
-            Inst::LoadFrame { w, dst, at } => self.load_frame(*w, r(dst), frame.offset(*at)),
-            Inst::StoreFrame { w, src, at } => self.store_frame(*w, r(src), frame.offset(*at)),
+            Inst::LoadFrame { w, dst, at } => {
+                self.far_frame(frame, *w, frame.offset(*at), |a, off| a.load_frame(*w, r(dst), off))
+            }
+            Inst::StoreFrame { w, src, at } => {
+                self.far_frame(frame, *w, frame.offset(*at), |a, off| a.store_frame(*w, r(src), off))
+            }
             Inst::LeaSym { dst, sym } => {
                 let at = self.code.len() as u32;
                 for (i, kind) in [RelocKind::ArmMovwAbs, RelocKind::ArmMovtAbs].into_iter().enumerate() {
@@ -869,12 +909,19 @@ impl Asm {
             }
             Inst::Branch { cond, target } => self.branch_to(*cond, *target),
             Inst::Ret { .. } => {
+                // The rules of call frame information follow the steps that
+                // move the frame (a register read back is still where it
+                // was saved); the code after the `pop` has the rules of
+                // before.
+                self.rule(Cfi::Remember);
                 for (i, &s) in frame.saved.iter().enumerate() {
                     let w = if s >= D0 { Width::D } else { Width::W };
                     self.load_frame(w, s, Frame::saved_offset(i));
                 }
                 self.mov(SP, FP);
+                self.rule(Cfi::DefCfaRegister(SP));
                 self.word(POP_FP_PC);
+                self.rule(Cfi::Restore);
             }
             Inst::Trap => self.word(UDF),
             Inst::TrapIf { cond } => {

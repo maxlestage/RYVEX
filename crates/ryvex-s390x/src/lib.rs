@@ -30,7 +30,7 @@ use inst::*;
 use lower::Signatures;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -139,16 +139,7 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<Comp
     let mut forms = vec![];
     loop {
         let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(1));
-        // Prologue.
-        asm.save_area(true, frame.first_saved, SP);
-        asm.mv(FP, SP);
-        asm.add_imm(SP, SP, -size);
-        if frame.realign {
-            asm.and_low(SP, 0xfff0);
-        }
-        for (i, &r) in frame.saved_floats.iter().enumerate() {
-            asm.store_w(Width::D, r, FP, Frame::saved_float_offset(i));
-        }
+        asm.prologue(&frame);
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
@@ -161,6 +152,24 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<Comp
         }
         match asm.finish() {
             Ok(()) => {
+                // The values are in their registers, or in their spill
+                // slots below %r11, 8 bytes each: a smaller integer is in
+                // the last bytes of its slot; a `f32`, in the left half of
+                // its register, in the first ones (and is not described in
+                // the register, which a debugger reads whole).
+                map.values(&lowered.values, &alloc, |v, at| {
+                    let ty = prepared.func.value_type(v);
+                    match at {
+                        regalloc::Location::Reg(_) if ty == ryvex_ir::Type::F32 => None,
+                        regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
+                        regalloc::Location::Slot(k) => {
+                            let after = if ty.is_float() { 0 } else { 8 - ty.bytes() as i32 };
+                            let (base, off) = frame.place(FrameRef::Spill(k));
+                            Some(Loc::Mem(base as u16, off + after))
+                        }
+                    }
+                });
+                map.frame(Arch::S390x, &asm.cfi);
                 map.report(&f.name, asm.code.len());
                 return Ok(CompiledFunction {
                     name: f.name.clone(),

@@ -2,7 +2,7 @@
 //! binutils when they are installed, the executables still run, and gdb
 //! shows the lines of the `.ry-ir` file when it is installed.
 
-use ryvex_debug::dwarf::{Row, Subprogram, Unit, decode_lines};
+use ryvex_debug::dwarf::{FrameCommon, FrameEntry, Row, Subprogram, Unit, decode_lines};
 use ryvex_debug::{LineMap, elf, native};
 use ryvex_ir::{Value, parse};
 use std::path::{Path, PathBuf};
@@ -211,9 +211,39 @@ fn synthetic_sections_in_an_executable() {
     }
 }
 
+/// `.debug_frame` in the class and byte order of the target: the CIE
+/// (id 0xffffffff, version 4, the size of addresses, the factors, the
+/// register of the return address, the rules of the entry), then an FDE
+/// per function that points at it, each padded to the size of an address.
+#[test]
+fn call_frame_information_in_two_formats() {
+    use ryvex_debug::dwarf::{Format, debug_frame};
+    // i686: CFA = esp + 4, the return address (8) at CFA - 4.
+    let common = FrameCommon { factor: 4, return_register: 8, initial: vec![0x0c, 4, 4, 0x88, 1] };
+    // At 1: CFA = esp + 8.
+    let entry = FrameEntry { low_pc: 0x401000, high_pc: 0x401020, instructions: vec![0x41, 0x0e, 8] };
+    #[rustfmt::skip]
+    let want: &[u8] = &[
+        16, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 4, 0, 4, 0, 1, 0x7c, 8, 0x0c, 4, 4, 0x88, 1,
+        16, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x10, 0x40, 0, 0x20, 0, 0, 0, 0x41, 0x0e, 8, 0,
+    ];
+    assert_eq!(debug_frame(Format::LE32, &common, std::slice::from_ref(&entry)), want);
+    // 64-bit big-endian: 8-byte addresses, numbers most significant first.
+    let be = debug_frame(Format::BE64, &common, &[entry]);
+    assert_eq!(&be[..4], &[0, 0, 0, 20]);
+    assert_eq!(be.len() % 8, 0);
+    assert_eq!(&be[24..32], &[0, 0, 0, 28, 0, 0, 0, 0]);
+    assert_eq!(&be[32..40], &0x401000u64.to_be_bytes());
+    assert_eq!(&be[40..48], &0x20u64.to_be_bytes());
+    assert!(
+        debug_frame(Format::LE64, &FrameCommon { factor: 8, return_register: 16, initial: vec![] }, &[]).is_empty()
+    );
+}
+
 /// Every backend gives the map of the code of every function it compiles,
 /// the runtime included: one map per function, of the size of its code, its
-/// places in order and inside it, the first of them a block.
+/// places in order and inside it, the first of them a block, and the rules
+/// of its frame.
 #[test]
 fn every_backend_maps_its_code() {
     use ryvex_codegen::Backend;
@@ -269,6 +299,13 @@ fn every_backend_maps_its_code() {
             }
             // The places of the values are inside the code.
             assert!(fm.values.iter().all(|r| r.from < r.to && r.to as usize <= code.len()), "{name}: @{}", f.name);
+            // The rules of its frame, for the architecture of the backend,
+            // in order, inside the code.
+            let frame = fm.frame.as_ref().unwrap_or_else(|| panic!("{name}: @{}: no frame", f.name));
+            assert_eq!(frame.arch, backend.arch(), "{name}: @{}", f.name);
+            assert!(!frame.rules.is_empty(), "{name}: @{}", f.name);
+            assert!(frame.rules.windows(2).all(|w| w[0].0 <= w[1].0), "{name}: @{}", f.name);
+            assert!(frame.rules.iter().all(|r| (r.0 as usize) < code.len()), "{name}: @{}", f.name);
             let places = native::places(f, fm);
             assert_eq!(places[0], (0, ryvex_debug::lines::Place::Header));
         }
@@ -333,8 +370,9 @@ fn executable_with_lines() {
     }
 }
 
-/// gdb stops in @fact on its `fn` line, and its backtrace shows the line of
-/// the call in @main.
+/// gdb stops in @fact on its first line of code, after the prologue (the
+/// row of its `fn` line), and its backtrace shows the line of the call in
+/// @main.
 #[test]
 fn gdb_shows_the_lines() {
     if !tool("gdb") {
@@ -361,20 +399,24 @@ fn gdb_shows_the_lines() {
         eprintln!("gdb cannot run programs here: skipped\n{text}");
         return;
     }
-    // `next` goes to the first instruction after the argument; `finish`
-    // back to the instruction after the call.
+    // The breakpoint on the first instruction after the argument; `next`
+    // goes to the copies of the phis on `jump b1`, or to the branch of b1;
+    // `finish` back to the instruction after the call.
     let first = fact.value_line(Value(1)).unwrap();
     let after = map.function("main").unwrap().value_line(Value(6)).unwrap();
     for want in [
-        format!("file sample.ry-ir, line {}.", fact.line),
-        format!("fact () at sample.ry-ir:{}", fact.line),
-        format!("in main () at sample.ry-ir:{call}"),
+        format!("file sample.ry-ir, line {first}."),
+        format!("fact () at sample.ry-ir:{first}"),
         format!("{first}\t  v1:i64 = iconst 1"),
+        format!("in main () at sample.ry-ir:{call}"),
         format!("main () at sample.ry-ir:{after}"),
         format!("{after}\t  v6:ptr = slot 16, 8"),
     ] {
         assert!(text.contains(&want), "gdb printed no {want:?}:\n{text}");
     }
+    let (jump, br) = (fact.term_line(ryvex_ir::Block(0)).unwrap(), fact.term_line(ryvex_ir::Block(1)).unwrap());
+    let stepped = text.lines().any(|l| [jump, br].iter().any(|n| l.starts_with(&format!("{n}\t"))));
+    assert!(stepped, "gdb did not step to line {jump} or {br}:\n{text}");
 }
 
 /// gdb prints the values of the IR where they are, by their names in the

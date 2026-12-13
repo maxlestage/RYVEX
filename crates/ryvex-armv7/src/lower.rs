@@ -50,6 +50,12 @@ pub struct Lowered {
     /// Bytes of arguments, and of results on the stack, of the calls of the
     /// function.
     pub outgoing: u32,
+    /// The virtual register of each value of the IR, by its index (the
+    /// low half of an `i64`): where a debugger finds it
+    /// ([`ryvex_codegen::srcmap::Recorder::value_pairs`]).
+    pub values: Vec<Option<Reg>>,
+    /// The virtual register of the high half of each `i64`.
+    pub high: Vec<Option<Reg>>,
 }
 
 fn class(t: Type) -> Class {
@@ -236,7 +242,7 @@ pub fn lower(p: &Prepared) -> Lowered {
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
-    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing }
+    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing, values: l.lo, high: l.hi }
 }
 
 impl Lower<'_> {

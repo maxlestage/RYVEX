@@ -195,6 +195,17 @@ fn write_cfi(w: &mut Writer, c: &Cfi) {
         }
         Cfi::Remember => w.u8(6),
         Cfi::Restore => w.u8(7),
+        Cfi::WindowSave => w.u8(8),
+        Cfi::InRegister(r, other) => {
+            w.u8(9);
+            w.u8(r);
+            w.u8(other);
+        }
+        Cfi::SavedHigh(r, off) => {
+            w.u8(10);
+            w.uint(r as u64);
+            w.uint(off as u64);
+        }
     }
 }
 
@@ -216,6 +227,9 @@ fn read_cfi(r: &mut Reader) -> Result<Cfi> {
         5 => Cfi::Restored(r.u8()?),
         6 => Cfi::Remember,
         7 => Cfi::Restore,
+        8 => Cfi::WindowSave,
+        9 => Cfi::InRegister(r.u8()?, r.u8()?),
+        10 => Cfi::SavedHigh(u16::try_from(r.uint()?).map_err(|_| bad())?, u32_of(r)?),
         _ => return Err(bad()),
     })
 }

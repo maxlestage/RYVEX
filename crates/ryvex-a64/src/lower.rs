@@ -19,6 +19,9 @@ pub struct Lowered {
     pub slots: Vec<(u32, u32)>,
     /// Bytes of arguments passed on the stack by the calls of the function.
     pub outgoing: u32,
+    /// The virtual register of each value of the IR, by its index: where
+    /// a debugger finds it ([`ryvex_codegen::srcmap::Recorder::values`]).
+    pub values: Vec<Option<Reg>>,
 }
 
 /// The calling convention of the system a function is compiled for, and what
@@ -269,7 +272,7 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
-    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing }
+    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing, values: l.vregs }
 }
 
 impl Lower<'_> {

@@ -12,23 +12,29 @@
 //!   call, the address of data) is on the line of an instruction of the
 //!   text that names it: the addresses go back to the right lines;
 //! - the reference tools read the sections when they are installed:
-//!   `llvm-dwarfdump` and `readelf` without a complaint, and
+//!   `llvm-dwarfdump` and `readelf` without a complaint, the call frame
+//!   information (`.debug_frame`) with an entry for each function, and
 //!   `llvm-addr2line` gives the same lines for those addresses;
 //! - the program still runs, under QEMU (natively on x86), and prints and
 //!   returns what the interpreter gives;
 //! - where LLDB debugs programs under the stub of QEMU (`qemu-ARCH -g PORT`,
 //!   then `gdb-remote PORT`): AArch64, RISC-V 64, PowerPC64 in both byte
-//!   orders, s390x, i686 and ARMv7, a breakpoint on a function stops on its first
-//!   line of code, `next` goes on to the next line of the text, and the
-//!   backtrace shows the line of the call where LLDB unwinds the frames.
+//!   orders, s390x, i686, RISC-V 32 and ARMv7, a breakpoint on a function
+//!   stops on its first line of code, `next` goes on to the next line of
+//!   the text, and the backtrace shows the line of the call in the caller,
+//!   found with the call frame information, through two calls of a
+//!   recursive function.
 //!   (LLDB does not debug LoongArch, MIPS nor SPARC programs there.)
+//! - on x86-64 and i686, where GDB runs the program natively: the
+//!   backtrace of a breakpoint in a recursive function shows each caller
+//!   on the line of its call, down to `main`.
 //!
 //! A tool that is not installed skips its part, with a message.
 
 use ryvex_codegen::{Arch, Backend, Object};
 use ryvex_debug::dwarf::decode_lines;
 use ryvex_debug::{LineMap, elf, native};
-use ryvex_ir::{Block, ByteOrder, Inst as I, Module, Value, interp, parse};
+use ryvex_ir::{Block, ByteOrder, Inst as I, Module, Type, Value, interp, parse};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -45,18 +51,8 @@ struct Target {
     qemu: Option<&'static str>,
     /// `e_machine`.
     machine: u16,
-    /// What LLDB does with its programs under the stub of QEMU.
-    lldb: Option<Lldb>,
-}
-
-/// What LLDB does with the programs of a target.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lldb {
-    /// It follows the lines, and unwinds the frames.
-    Unwinds,
-    /// It follows the lines; the frame of the caller is not found (no
-    /// frame pointer it knows of, and no call frame information).
-    Lines,
+    /// Whether LLDB debugs its programs under the stub of QEMU.
+    lldb: bool,
 }
 
 struct TempDir(PathBuf);
@@ -208,6 +204,21 @@ fn check(name: &str, t: &Target) {
         let o = output(Command::new("llvm-dwarfdump").args(["--verify", path_str])).unwrap();
         let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
         assert!(o.status.success() && text.contains("No errors."), "{name}: llvm-dwarfdump --verify:\n{text}");
+        // The call frame information: an entry for each function, whose
+        // rules LLVM reads, the frame address found from the frame pointer
+        // (or, on i686, from the stack pointer) after the prologue.
+        let o = output(Command::new("llvm-dwarfdump").args(["--debug-frame", path_str])).unwrap();
+        let text = String::from_utf8_lossy(&o.stdout);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success() && err.trim().is_empty(), "{name}: llvm-dwarfdump --debug-frame: {err}");
+        assert!(!text.contains("warning") && !text.contains("error"), "{name}: llvm-dwarfdump --debug-frame:\n{text}");
+        for f in &m.functions {
+            let s = sym(&f.name);
+            let fde = format!("FDE cie=00000000 pc={:08x}...{:08x}", s.value, s.value + s.size);
+            let at = text.find(&fde).unwrap_or_else(|| panic!("{name}: no {fde}:\n{text}"));
+            let rows = text[at..].split("\n\n").nth(1).unwrap_or_default();
+            assert!(rows.lines().count() >= 2, "{name}: @{}: no rules after the prologue:\n{rows}", f.name);
+        }
     } else {
         eprintln!("{name}: llvm-dwarfdump is not installed: the sections are not read by LLVM");
     }
@@ -262,8 +273,181 @@ fn check(name: &str, t: &Target) {
         assert_eq!(String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout), "{name}");
         assert_eq!(out.status.code(), Some((want.code & 0xff) as i32), "{name}: {:?}", out.status);
     }
-    if let (Some(qemu), Some(lldb)) = (t.qemu, t.lldb) {
-        debug_under_qemu(name, qemu, lldb, &path, &map);
+    if let (Some(qemu), true) = (t.qemu, t.lldb) {
+        debug_under_qemu(name, qemu, &path, &m, &map);
+    }
+    if matches!(t.arch, Arch::X86_64 | Arch::I686) {
+        backtrace_with_gdb(name, &path, &m, &map);
+    }
+    values(name, t, &dir.0);
+}
+
+/// A program whose values of every size live across a call, more of them
+/// than there are registers kept across calls: some stay in registers,
+/// others go to spill slots. With the line where they are all there, and
+/// each value there: its name, its type, what a debugger prints of it (in
+/// decimal for an integer).
+fn values_program() -> (String, u32, Vec<(String, Type, String)>) {
+    let mut text = String::from("fn @id(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  ret v0\n}\n\n");
+    text += "export fn @main() -> i32 {\nb0:\n  v0:f64 = fconst 2.5\n  v1:f32 = fconst 1.25\n";
+    text += "  v2:i64 = iconst 1000000000000\n  v3:i64 = iconst 3\n  v4:i32 = iconst 5\n  v5:i8 = iconst 2\n";
+    let mut want = vec![("v0".to_string(), Type::F64, "2.5".to_string()), ("v1".into(), Type::F32, "1.25".into())];
+    // Three chains: v6 = 3 + 3, v7 = 5 + 5, v8 = 2 + 2, v9 = v6 + 3...
+    let types = [(Type::I64, 3), (Type::I32, 5), (Type::I8, 2)];
+    let mut n = 6;
+    let mut last = [3, 4, 5];
+    for i in 0..8 {
+        for (k, (ty, step)) in types.into_iter().enumerate() {
+            text += &format!("  v{n}:{ty} = add v{}, v{}\n", last[k], 3 + k);
+            want.push((format!("v{n}"), ty, (step * (i + 2)).to_string()));
+            last[k] = n;
+            n += 1;
+        }
+    }
+    let (double, single, call) = (n, n + 1, n + 2);
+    text += &format!("  v{double}:f64 = fadd v0, v0\n  v{single}:f32 = fadd v1, v1\n  v{call}:i64 = call @id(v2)\n");
+    want.push((format!("v{double}"), Type::F64, "5".into()));
+    want.push((format!("v{single}"), Type::F32, "2.5".into()));
+    want.push((format!("v{call}"), Type::I64, "1000000000000".into()));
+    let line = text.lines().count() as u32 + 1;
+    n = call + 1;
+    // Every value is read after the call.
+    let mut acc = [call, 0, 0];
+    for v in 6..double {
+        let k = ((v - 6) % 3) as usize;
+        if acc[k] == 0 {
+            acc[k] = v;
+            continue;
+        }
+        text += &format!("  v{n}:{} = add v{}, v{v}\n", types[k].0, acc[k]);
+        acc[k] = n;
+        n += 1;
+    }
+    text += &format!("  v{n}:f64 = fadd v{double}, v0\n  v{}:f32 = fadd v{single}, v1\n", n + 1);
+    text += &format!("  v{}:i32 = trunc v{}\n  v{}:i32 = sext v{}\n", n + 2, acc[0], n + 3, acc[2]);
+    text += &format!("  v{}:i32 = add v{}, v{}\n  v{}:i32 = add v{}, v{}\n", n + 4, n + 2, acc[1], n + 5, n + 4, n + 3);
+    text += &format!("  ret v{}\n}}\n", n + 5);
+    (text, line, want)
+}
+
+/// The values of the IR as a debugger prints them, where it does: LLDB
+/// under QEMU (`frame variable`), GDB on x86; elsewhere, the variables and
+/// their places as `llvm-dwarfdump` reads them.
+fn values(name: &str, t: &Target, dir: &Path) {
+    let (text, line, want) = values_program();
+    let m = parse::module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    std::fs::write(dir.join("values.ry-ir"), &text).unwrap();
+    let src = dir.to_str().unwrap();
+    let exe = native::executable_with(&m, &text, "values.ry-ir", src, &mut |m| (t.exe)(m).map_err(|e| e.0))
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let path = dir.join("values");
+    write_exe(&path, &exe);
+    // The floats a debugger shows: none on SPARC and MIPS, which do not
+    // describe them, nor in the registers of RISC-V, to which LLDB gives no
+    // DWARF number under QEMU; no `f32` on PowerPC (it is a `f64` in its
+    // register) nor on s390x (in the left half of its register).
+    let (f64s, f32s) = match t.arch {
+        Arch::X86_64 | Arch::I686 | Arch::Aarch64 | Arch::Armv7 => (true, true),
+        Arch::Ppc64 | Arch::Ppc64le | Arch::S390x => (true, false),
+        _ => (false, false),
+    };
+    let shown: Vec<&(String, Type, String)> = want
+        .iter()
+        .filter(|w| match w.1 {
+            Type::F64 => f64s,
+            Type::F32 => f32s,
+            _ => true,
+        })
+        .collect();
+    if tool("llvm-dwarfdump", "--version") {
+        let o = output(Command::new("llvm-dwarfdump").args(["--debug-info", path.to_str().unwrap()])).unwrap();
+        let info = String::from_utf8_lossy(&o.stdout);
+        for (v, ..) in &shown {
+            let at = info.find(&format!("DW_AT_name\t(\"{v}\")")).unwrap_or_else(|| panic!("{name}: no {v}:\n{info}"));
+            let rest = &info[at..];
+            let place = rest.find("DW_OP_").unwrap_or(usize::MAX);
+            assert!(place < rest.find("DW_TAG").unwrap_or(rest.len()), "{name}: {v} has no place:\n{rest}");
+        }
+    }
+    let (ints, floats): (Vec<_>, Vec<_>) = shown.iter().partition(|w| !w.1.is_float());
+    let list = |l: &[&&(String, Type, String)]| l.iter().map(|w| w.0.as_str()).collect::<Vec<_>>().join(" ");
+    // (name, what the debugger printed)
+    let printed: Vec<(String, String)> = if matches!(t.arch, Arch::X86_64 | Arch::I686) {
+        if !tool("gdb", "--version") {
+            return;
+        }
+        let mut cmd = Command::new("gdb");
+        cmd.args(["-batch", "-nx", "-ex", &format!("break values.ry-ir:{line}"), "-ex", "run"]);
+        for (v, ty, _) in &shown {
+            let format = if ty.is_float() { "" } else { "/d" };
+            cmd.args(["-ex", &format!("printf \"%s = \", \"{v}\""), "-ex", &format!("output{format} {v}")]);
+            cmd.args(["-ex", "echo \\n"]);
+        }
+        let o = output(cmd.arg(&path).stdin(Stdio::null()).current_dir(dir)).unwrap();
+        let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        if !text.contains("Breakpoint 1,") {
+            eprintln!("{name}: gdb does not run the program here: skipped\n{text}");
+            return;
+        }
+        text.lines().filter_map(|l| l.split_once(" = ")).map(|(v, x)| (v.to_string(), x.to_string())).collect()
+    } else if let (Some(qemu), true) = (t.qemu, t.lldb) {
+        if !tool("lldb", "--version") || !tool(qemu, "-version") {
+            return;
+        }
+        let mut commands = vec![
+            format!("breakpoint set -f values.ry-ir -l {line}"),
+            "continue".into(),
+            format!("frame variable --format d {}", list(&ints)),
+        ];
+        if !floats.is_empty() {
+            commands.push(format!("frame variable {}", list(&floats)));
+        }
+        let commands: Vec<&str> = commands.iter().map(|c| c.as_str()).collect();
+        let Some(text) = lldb_session(name, qemu, &path, &commands) else { return };
+        // `(long) v8 = 6`
+        text.lines()
+            .filter(|l| l.starts_with('(') && !l.starts_with("(lldb)"))
+            .filter_map(|l| l.split_once(") ")?.1.split_once(" = "))
+            .map(|(v, x)| (v.to_string(), x.to_string()))
+            .collect()
+    } else {
+        return;
+    };
+    for (v, _, x) in shown {
+        let got = printed.iter().find(|p| &p.0 == v).map(|p| p.1.as_str());
+        assert_eq!(got, Some(x.as_str()), "{name}: {v}:\n{printed:?}");
+    }
+}
+
+/// A breakpoint in `@fib` hit three times, under GDB on this host: the
+/// backtrace goes through the calls of `@fib` in `@fib`, then the call in
+/// `@main`, each on the line of its call.
+fn backtrace_with_gdb(name: &str, path: &Path, m: &Module, map: &LineMap) {
+    if !tool("gdb", "--version") {
+        eprintln!("{name}: gdb is not installed: not debugged");
+        return;
+    }
+    let mut cmd = Command::new("gdb");
+    cmd.args(["-batch", "-nx", "-ex", "break fib", "-ex", "run", "-ex", "continue", "-ex", "continue", "-ex", "bt"]);
+    let o = output(cmd.arg(path).stdin(Stdio::null())).unwrap();
+    let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    if !text.contains("Breakpoint 1, fib ()") {
+        eprintln!("{name}: gdb does not run the program here: skipped\n{text}");
+        return;
+    }
+    let fib = m.function("fib").unwrap();
+    let main = m.function("main").unwrap();
+    let in_fib = lines_naming(fib, map.function("fib").unwrap(), "fib");
+    let in_main = lines_naming(main, map.function("main").unwrap(), "fib");
+    let frames: Vec<&str> = text.lines().filter(|l| l.starts_with('#')).collect();
+    assert_eq!(frames.len(), 4, "{name}: gdb:\n{text}");
+    for (i, frame) in frames.iter().enumerate().skip(1) {
+        let (callee, lines) = if i < 3 { ("fib", &in_fib) } else { ("main", &in_main) };
+        let line: u32 = frame
+            .rsplit_once("sample.ry-ir:")
+            .and_then(|(head, l)| head.contains(&format!(" in {callee} ")).then(|| l.trim().parse().ok())?)
+            .unwrap_or_else(|| panic!("{name}: frame {i} is not in @{callee}:\n{text}"));
+        assert!(lines.contains(&line), "{name}: frame {i} on line {line}, not {lines:?}:\n{text}");
     }
 }
 
@@ -290,6 +474,11 @@ fn lldb_session(name: &str, qemu: &str, path: &Path, commands: &[&str]) -> Optio
         let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
         let port = port.to_string();
         let mut q = Command::new(qemu);
+        // Without SVE, LLDB knows the DWARF numbers of the float registers
+        // of AArch64 that the stub of QEMU describes.
+        if qemu == "qemu-aarch64" {
+            q.args(["-cpu", "cortex-a72"]);
+        }
         q.args(["-g", &port]).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         let mut q = q.spawn().ok()?;
         // The stub listens once qemu has loaded the program.
@@ -318,13 +507,23 @@ fn lldb_session(name: &str, qemu: &str, path: &Path, commands: &[&str]) -> Optio
     None
 }
 
-/// Breakpoint, `next` and backtrace with LLDB on the program under QEMU.
-fn debug_under_qemu(name: &str, qemu: &str, lldb: Lldb, path: &Path, map: &LineMap) {
+/// Breakpoint, `next` and backtraces with LLDB on the program under QEMU.
+fn debug_under_qemu(name: &str, qemu: &str, path: &Path, m: &Module, map: &LineMap) {
     if !tool("lldb", "--version") || !tool(qemu, "-version") {
         eprintln!("{name}: lldb or {qemu} is not installed: not debugged");
         return;
     }
-    let commands = ["breakpoint set -n fact", "continue", "bt", "next"];
+    let commands = [
+        "breakpoint set -n fact",
+        "continue",
+        "bt",
+        "next",
+        "breakpoint set -n fib",
+        "continue",
+        "continue",
+        "continue",
+        "bt",
+    ];
     let Some(text) = lldb_session(name, qemu, path, &commands) else { return };
     if !text.contains("stop reason = breakpoint 1.1") {
         eprintln!("{name}: lldb does not stop at breakpoints of this target here: skipped\n{text}");
@@ -343,9 +542,24 @@ fn debug_under_qemu(name: &str, qemu: &str, lldb: Lldb, path: &Path, map: &LineM
     let at = step.split("`fact at sample.ry-ir:").nth(1).unwrap_or_else(|| panic!("{name}: lldb:\n{text}"));
     let line: u32 = at.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
     assert!(line == jump || line == br, "{name}: next went to line {line}:\n{text}");
-    if lldb == Lldb::Unwinds {
-        let call = main.value_line(Value(5)).unwrap();
-        assert!(text.contains(&format!("`main at sample.ry-ir:{call}\n")), "{name}: lldb:\n{text}");
+    let call = main.value_line(Value(5)).unwrap();
+    assert!(text.contains(&format!("`main at sample.ry-ir:{call}\n")), "{name}: lldb:\n{text}");
+    // The third time in `@fib`: two calls of `@fib` in `@fib`, then the call
+    // in `@main`, each on the line of its call.
+    let last = text.rsplit("(lldb) bt").next().unwrap();
+    let frames: Vec<&str> = last.lines().filter(|l| l.contains(" frame #")).collect();
+    let in_fib = lines_naming(m.function("fib").unwrap(), map.function("fib").unwrap(), "fib");
+    let in_main = lines_naming(m.function("main").unwrap(), main, "fib");
+    assert!(frames.len() >= 4, "{name}: lldb:\n{last}");
+    for (i, frame) in frames.iter().enumerate().take(4).skip(1) {
+        let (caller, lines) = if i < 3 { ("fib", &in_fib) } else { ("main", &in_main) };
+        let line: Option<u32> = frame
+            .split_once(&format!("`{caller} at sample.ry-ir:"))
+            .and_then(|(_, l)| l.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok());
+        assert!(
+            line.is_some_and(|l| lines.contains(&l)),
+            "{name}: frame {i} is not in @{caller} on {lines:?}:\n{last}"
+        );
     }
 }
 
@@ -364,29 +578,29 @@ macro_rules! targets {
 }
 
 targets! {
-    x86_64: Arch::X86_64, ryvex_x64::compile_executable, |m| ryvex_x64::X64.compile(m), None, 62, None;
+    x86_64: Arch::X86_64, ryvex_x64::compile_executable, |m| ryvex_x64::X64.compile(m), None, 62, false;
     aarch64: Arch::Aarch64, ryvex_a64::compile_executable, |m| ryvex_a64::A64.compile(m), Some("qemu-aarch64"), 183,
-        Some(Lldb::Unwinds);
+        true;
     riscv64: Arch::Riscv64, ryvex_rv64::compile_executable, |m| ryvex_rv64::Rv64.compile(m), Some("qemu-riscv64"), 243,
-        Some(Lldb::Unwinds);
+        true;
     loongarch64: Arch::Loongarch64, ryvex_la64::compile_executable, |m| ryvex_la64::La64.compile(m),
-        Some("qemu-loongarch64"), 258, None;
+        Some("qemu-loongarch64"), 258, false;
     ppc64le: Arch::Ppc64le, ryvex_ppc64::compile_executable, |m| ryvex_ppc64::Ppc64.compile(m), Some("qemu-ppc64le"), 21,
-        Some(Lldb::Unwinds);
+        true;
     ppc64: Arch::Ppc64, |m| ryvex_ppc64::compile_executable_in(ByteOrder::Big, m), |m| ryvex_ppc64::Ppc64be.compile(m),
-        Some("qemu-ppc64"), 21, Some(Lldb::Lines);
+        Some("qemu-ppc64"), 21, true;
     mips64el: Arch::Mips64el, ryvex_mips64::compile_executable, |m| ryvex_mips64::Mips64el.compile(m),
-        Some("qemu-mips64el"), 8, None;
+        Some("qemu-mips64el"), 8, false;
     mips64: Arch::Mips64, |m| ryvex_mips64::compile_executable_in(ByteOrder::Big, m), |m| ryvex_mips64::Mips64.compile(m),
-        Some("qemu-mips64"), 8, None;
+        Some("qemu-mips64"), 8, false;
     s390x: Arch::S390x, ryvex_s390x::compile_executable, |m| ryvex_s390x::S390x.compile(m), Some("qemu-s390x"), 22,
-        Some(Lldb::Lines);
+        true;
     sparc64: Arch::Sparc64, ryvex_sparc64::compile_executable, |m| ryvex_sparc64::Sparc64.compile(m),
-        Some("qemu-sparc64"), 43, None;
+        Some("qemu-sparc64"), 43, false;
     i686: Arch::I686, ryvex_x86::compile_executable, |m| ryvex_x86::I686.compile(m), Some("qemu-i386"), 3,
-        Some(Lldb::Unwinds);
+        true;
     riscv32: Arch::Riscv32, ryvex_rv32::compile_executable, |m| ryvex_rv32::Rv32.compile(m), Some("qemu-riscv32"), 243,
-        None;
+        true;
     armv7: Arch::Armv7, ryvex_armv7::compile_executable, |m| ryvex_armv7::Armv7.compile(m), Some("qemu-arm"), 40,
-        Some(Lldb::Unwinds);
+        true;
 }

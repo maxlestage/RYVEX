@@ -120,7 +120,9 @@ Options of build:
   --passes FILE    optimize by the pipeline of FILE instead of -O1/-O2 (as ryvex ir
                    tune writes it: `rounds N`, `module-rounds N`, `passes NAME...`)
   --object         write a relocatable object for a system linker
-  -g               DWARF lines on every Linux ELF target, values on x86-64 (implies -O0)
+  -g               DWARF lines, values and call frames on every Linux ELF target
+                   (implies -O0; with -O1/-O2, approximate lines where the optimizer
+                   changed a function)
   --cache POLICY   what the build keeps for the next ones, instead of RYVEX_CACHE:
                    ephemeral (the default: nothing outlives the command), off, a
                    lifetime of 7d at most (ttl=2h, 30m) after the last use, or session
@@ -592,6 +594,7 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
 }
 
 fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
+    let level_given = args.iter().any(|a| matches!(a.as_str(), "-O0" | "-O1" | "-O2"));
     let mut level = take_level(&mut args, ryvex_opt::Level::O2);
     let debug = args.iter().any(|a| a == "-g");
     args.retain(|a| a != "-g");
@@ -602,9 +605,15 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         // The lines of the text are part of what -g makes: nothing is kept.
         policy.retention = ryvex_cache::Retention::Ephemeral;
     }
-    if debug {
+    if debug && !level_given {
         // The lines of the text are those of the module as written.
         level = ryvex_opt::Level::O0;
+    }
+    if debug && level != ryvex_opt::Level::O0 {
+        eprintln!(
+            "     ryvex: -g with -O1/-O2: the functions the optimizer changes get approximate lines (their calls) and \
+             no values"
+        );
     }
     let link = crate::linkopt::take(&mut args)?;
     let distributed = crate::dist::take_options(&mut args)?;

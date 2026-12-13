@@ -1,6 +1,7 @@
-//! `ryvex ir build -g`: the DWARF lines of the text in the executables of
-//! every ELF target, which still run (under qemu when it is installed), and
-//! the refusal where there is nothing to put them in.
+//! `ryvex ir build -g`: the DWARF lines of the text and the call frame
+//! information in the executables of every ELF target, which still run
+//! (under qemu when it is installed), at -O0 and optimized; and the refusal
+//! where there is nothing to put them in.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -100,7 +101,7 @@ fn every_elf_target_gets_the_lines() {
             .unwrap_or_else(|e| panic!("{target}: {e}"));
         let bytes = std::fs::read(dir.0.join(&exe)).unwrap();
         assert_eq!(&bytes[..4], b"\x7fELF", "{target}");
-        for name in [&b".debug_line\0"[..], b".debug_info\0", b".debug_line_str\0"] {
+        for name in [&b".debug_line\0"[..], b".debug_info\0", b".debug_line_str\0", b".debug_frame\0"] {
             assert!(contains(&bytes, name), "{target}: no {}", String::from_utf8_lossy(name));
         }
         if dwarfdump {
@@ -121,6 +122,37 @@ fn every_elf_target_gets_the_lines() {
             assert_eq!(code, 42, "{target}");
         } else {
             eprintln!("{target}: the program does not run here");
+        }
+    }
+}
+
+/// `-g -O2`: the optimizer inlines `@twice` into `@main`; the lines of the
+/// functions it changed are approximate, and every section stays valid.
+#[test]
+fn optimized_code_gets_valid_lines() {
+    let dir = TempDir::new("debug-optimized");
+    std::fs::write(dir.0.join("prog.ry-ir"), PROGRAM).unwrap();
+    let dwarfdump = installed("llvm-dwarfdump", "--version");
+    for (target, qemu) in TARGETS {
+        let exe = format!("prog-{target}");
+        let err = ryvex(&dir.0, &["build", "prog.ry-ir", "-g", "-O2", "--target", target, "-o", &exe])
+            .unwrap_or_else(|e| panic!("{target}: {e}"));
+        assert!(err.contains("approximate lines"), "{target}: {err}");
+        let path = dir.0.join(&exe);
+        if dwarfdump {
+            let out = Command::new("llvm-dwarfdump").arg("--verify").arg(&path).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("No errors."), "{target}:\n{text}");
+            let out = Command::new("llvm-dwarfdump").arg("--debug-frame").arg(&path).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("FDE"), "{target}:\n{text}");
+            assert!(!text.contains("error") && !text.contains("warning"), "{target}:\n{text}");
+        }
+        if !qemu.is_empty() && !installed(qemu, "-version") {
+            continue;
+        }
+        if let Some(code) = exit_code(qemu, &path) {
+            assert_eq!(code, 42, "{target}");
         }
     }
 }

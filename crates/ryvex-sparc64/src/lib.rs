@@ -35,7 +35,8 @@ use inst::*;
 use lower::Known;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -163,6 +164,12 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<CompiledFuncti
     loop {
         let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(2));
         asm.prologue(&frame);
+        // After the `save`, the frame address (CFA) is %fp plus the bias,
+        // the registers of the caller are those of the window before, and
+        // the return address of %o7 is in %i7. `ret` and the `restore` of
+        // its delay slot leave together: no other rule.
+        let after = asm.code.len() as u32;
+        let rules = [Cfi::DefCfaRegister(FP), Cfi::WindowSave, Cfi::InRegister(O7, I7)].map(|r| (after, r));
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
@@ -175,6 +182,23 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<CompiledFuncti
         }
         match asm.finish() {
             Ok(()) => {
+                // The integer values are in their registers (the numbers of
+                // DWARF are those of the instructions), or in their spill
+                // slots below %fp + the bias, 8 bytes each: a smaller one is
+                // in the last bytes of its slot. A float is in a pair of
+                // single registers: not described.
+                map.values(&lowered.values, &alloc, |v, at| {
+                    let ty = prepared.func.value_type(v);
+                    match at {
+                        _ if ty.is_float() => None,
+                        regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
+                        regalloc::Location::Slot(k) => {
+                            let off = BIAS + frame.offset(FrameRef::Spill(k)) + 8 - ty.bytes() as i32;
+                            Some(Loc::Mem(FP as u16, off))
+                        }
+                    }
+                });
+                map.frame(Arch::Sparc64, &rules);
                 map.report(&f.name, asm.code.len());
                 return Ok(CompiledFunction {
                     name: f.name.clone(),

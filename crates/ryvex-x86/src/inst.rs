@@ -12,6 +12,7 @@
 //! conversions of `i64`) pass through a temporary area of the frame.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 pub const EAX: u8 = 0;
@@ -570,6 +571,13 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// The frame address (CFA, the stack pointer before the call) is esp
+    /// plus this in the body: the frame, the registers pushed, the return
+    /// address.
+    pub fn cfa_offset(&self) -> u32 {
+        self.size + 4 * self.saved.len() as u32 + 4
+    }
+
     pub fn offset(&self, at: FrameRef) -> i32 {
         (match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
@@ -587,6 +595,15 @@ pub struct Asm {
     pub block_at: Vec<usize>,
     /// (position of the rel32, block)
     pub fixups: Vec<(usize, usize)>,
+    /// The rules of call frame information of the code, each from its
+    /// offset: esp is the only register the frame address is found from.
+    pub cfi: Vec<(u32, Cfi)>,
+}
+
+/// The number of a register in DWARF: eax to edi are 0 to 7, as in the
+/// instructions; xmm0 to xmm7 are 21 to 28.
+pub fn dwarf(r: u8) -> u8 {
+    if r >= XMM0 { 21 + (r - XMM0) } else { r }
 }
 
 fn n(r: Reg) -> u8 {
@@ -607,7 +624,13 @@ const ESP_REG: Reg = Reg::phys(ESP);
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![] }
+        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], cfi: vec![] }
+    }
+
+    /// A rule of call frame information that holds from the next
+    /// instruction.
+    fn rule(&mut self, rule: Cfi) {
+        self.cfi.push((self.code.len() as u32, rule))
     }
 
     pub fn b(&mut self, x: u8) {
@@ -903,11 +926,20 @@ impl Asm {
                     self.movs_frame(false, *double, xmm(*src), at);
                     self.x87_frame(true, *double, at);
                 }
+                // The rules follow esp down to the return address; the code
+                // after `ret` has the rules of before.
+                self.rule(Cfi::Remember);
+                let mut cfa = frame.cfa_offset();
                 if frame.size > 0 {
                     self.alu_imm(Alu::Add, ESP, frame.size as i32);
+                    cfa -= frame.size;
+                    self.rule(Cfi::DefCfaOffset(cfa));
                 }
                 for &r in frame.saved.iter().rev() {
                     self.b(0x58 + r); // pop
+                    cfa -= 4;
+                    self.rule(Cfi::DefCfaOffset(cfa));
+                    self.rule(Cfi::Restored(r));
                 }
                 if *pop > 0 {
                     self.b(0xc2);
@@ -915,6 +947,7 @@ impl Asm {
                 } else {
                     self.b(0xc3);
                 }
+                self.rule(Cfi::Restore);
             }
             Inst::Ud2 => self.code.extend_from_slice(&[0x0f, 0x0b]),
             Inst::TrapIf { cc } => {
@@ -987,7 +1020,10 @@ impl Asm {
     /// and its float result goes from st0 to the temporary area.
     fn after_call(&mut self, pop: u32, x87: Option<bool>, frame: &Frame) {
         if pop > 0 {
+            // esp is `pop` bytes higher until it is taken back.
+            self.rule(Cfi::DefCfaOffset(frame.cfa_offset() - pop));
             self.alu_imm(Alu::Sub, ESP, pop as i32);
+            self.rule(Cfi::DefCfaOffset(frame.cfa_offset()));
         }
         if let Some(double) = x87 {
             self.x87_frame(false, double, frame.offset(FrameRef::Tmp(0)));
@@ -1097,11 +1133,16 @@ impl Asm {
 
     /// The prologue: the registers to keep pushed, then the frame taken.
     pub fn prologue(&mut self, frame: &Frame) {
-        for &r in &frame.saved {
+        // The frame address is esp + 4 at the entry; each push moves esp.
+        for (i, &r) in frame.saved.iter().enumerate() {
             self.b(0x50 + r);
+            let cfa = 4 + 4 * (i as u32 + 1);
+            self.rule(Cfi::DefCfaOffset(cfa));
+            self.rule(Cfi::Saved(r, cfa));
         }
         if frame.size > 0 {
             self.alu_imm(Alu::Sub, ESP, frame.size as i32);
+            self.rule(Cfi::DefCfaOffset(frame.cfa_offset()));
         }
     }
 

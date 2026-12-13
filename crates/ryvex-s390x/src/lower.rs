@@ -38,6 +38,9 @@ pub struct Lowered {
     pub outgoing: u32,
     /// What the function asks that the convention has no place for.
     pub refused: Option<String>,
+    /// The virtual register of each value of the IR, by its index: where
+    /// a debugger finds it ([`ryvex_codegen::srcmap::Recorder::values`]).
+    pub values: Vec<Option<Reg>>,
 }
 
 /// The types of the results after the first of the functions the module
@@ -178,7 +181,7 @@ pub fn lower(p: &Prepared, signatures: &Signatures) -> Lowered {
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
-    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing, refused: l.refused }
+    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing, refused: l.refused, values: l.vregs }
 }
 
 impl Lower<'_> {

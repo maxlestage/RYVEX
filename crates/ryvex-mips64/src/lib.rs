@@ -37,7 +37,8 @@ use inst::*;
 use lower::Known;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::Recorder;
+use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{ByteOrder, Function, Linkage, Module};
 
@@ -192,15 +193,22 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
     let mut forms = vec![];
     loop {
         let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(1));
-        // Prologue.
+        // Prologue. The frame address (CFA) is $sp at the entry, $sp + 16
+        // after the first instruction, then $fp: $ra and $fp are saved at
+        // CFA - 8 and CFA - 16, the other registers below.
         asm.addi(SP, SP, -16);
+        asm.rule(Cfi::DefCfaOffset(16));
         asm.store_w(Width::X, RA, SP, 8);
+        asm.rule(Cfi::Saved(RA, 8));
         asm.store_w(Width::X, FP, SP, 0);
+        asm.rule(Cfi::Saved(FP, 16));
         asm.addi(FP, SP, 16);
+        asm.rule(Cfi::DefCfa(FP, 0));
         asm.sub_sp(frame.size as i64 - 16);
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };
             asm.store_w(w, r, FP, Frame::saved_offset(i));
+            asm.rule(Cfi::Saved(r, (-Frame::saved_offset(i)) as u32));
         }
         let mut map = Recorder::new();
         for (bi, block) in lowered.code.blocks.iter().enumerate() {
@@ -214,6 +222,24 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
         }
         match asm.finish() {
             Ok(()) => {
+                // The values are in their registers (the numbers of DWARF:
+                // $0 to $31, then $f0 to $f31), or in their spill slots
+                // below $fp, 8 bytes each: a smaller integer is in the last
+                // bytes of its slot on big-endian. A `f32` is in half of its
+                // register, which half depending on the mode of the FPU:
+                // not described.
+                map.values(&lowered.values, &alloc, |v, at| {
+                    let ty = prepared.func.value_type(v);
+                    match at {
+                        _ if ty == ryvex_ir::Type::F32 => None,
+                        regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
+                        regalloc::Location::Slot(k) => {
+                            let after = if order == ByteOrder::Big { 8 - ty.bytes() as i32 } else { 0 };
+                            Some(Loc::Mem(FP as u16, frame.offset(FrameRef::Spill(k)) + after))
+                        }
+                    }
+                });
+                map.frame(if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el }, &asm.cfi);
                 map.report(&f.name, asm.code.len());
                 return Ok(CompiledFunction {
                     name: f.name.clone(),
