@@ -15,7 +15,8 @@ FILE may also be textual LLVM IR (.ll), as written by clang -S -emit-llvm,
 rustc --emit=llvm-ir or any LLVM front-end: RYVEX imports it and its own
 optimizer and backends do the rest. A module is built for the target its
 triple names, whose calling conventions it follows: Linux on every
-architecture below but wasm32 (ppc64 in the ELFv2 convention), Windows on
+architecture below but wasm32 (ppc64 in the ELFv2 convention; i686, riscv32
+and armv7 in System V i386, ILP32D and the hard-float EABI), Windows on
 x86-64 (the triples of MSVC and of MinGW) and macOS on both of its
 architectures. A Linux executable is linked with
 the system C compiler (cc), so it can use libc; one from C++ with c++, for
@@ -107,10 +108,9 @@ big-endian target its loads and stores reverse the bytes.
 Options of build:
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
                    loongarch64, ppc64le, ppc64, mips64el, mips64, s390x, sparc64,
-                   i686 (32-bit x86, ELF32; files of the RYVEX IR only, C through ryvex cc),
-                   riscv32 (RV32IMAFD, ELF32; files of the RYVEX IR only, C through ryvex cc),
-                   armv7 (ARMv7-A, VFPv3-D16, hard float, ELF32; files of the RYVEX
-                   IR only, C through ryvex cc), wasm32;
+                   i686 (32-bit x86, ELF32), riscv32 (RV32IMAFD, ELF32), armv7 (ARMv7-A,
+                   VFPv3-D16, hard float, ELF32): files of the RYVEX IR, and of LLVM IR
+                   as objects (--object), C through ryvex cc; wasm32;
                    or an architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),
@@ -348,22 +348,21 @@ pub(crate) fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, S
     Ok(m)
 }
 
-/// The importers write modules for targets of 64-bit pointers: a file of
-/// another language is refused for i686, RISC-V 32 and ARMv7.
+/// The importers of WebAssembly and Java write modules for targets of
+/// 64-bit pointers: their files are refused for i686, RISC-V 32 and ARMv7.
+/// LLVM IR is imported for them, as the conventions its triple names.
 fn refuse_import(path: &str, arch: ryvex_codegen::Arch) -> Result<(), String> {
     let language = if path.ends_with(".wasm") {
         "a WebAssembly module"
     } else if is_java(path) {
         "Java bytecode"
-    } else if is_llvm(path) {
-        "LLVM IR"
     } else {
         return Ok(());
     };
     if arch.pointer_bits() == 32 && arch != ryvex_codegen::Arch::Wasm32 {
         return Err(format!(
             "{path}: {language} is not imported for {} yet (its pointers are 32-bit): \
-             only files of the RYVEX IR are built for it here (C goes through ryvex cc)",
+             only files of the RYVEX IR and of LLVM IR are built for it here (C goes through ryvex cc)",
             arch.name()
         ));
     }

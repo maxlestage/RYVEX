@@ -56,7 +56,8 @@ int main(void) {
     printf("mixed %.3f\n", sum_mixed("idlsdi", 1, 2.5, 3L, "four", 0.125, 6));
     printf("many doubles %.2f\n", sum_mixed("dddddddddddd", 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0));
     char buf[100];
-    int n = format(buf, sizeof buf, "%d|%s|%.2f|%c|%ld", 42, "text", 3.14159, 'q', 1234567890123L);
+    /* A `long long`: the number does not fit the `long` of 32 bits. */
+    int n = format(buf, sizeof buf, "%d|%s|%.2f|%c|%lld", 42, "text", 3.14159, 'q', 1234567890123LL);
     printf("format %s %d\n", buf, n);
     printf("twice %ld\n", twice(4, 10L, 20L, 30L, 40L));
     printf("%d %d %d %d %d %d %d %d %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n", 1, 2, 3, 4, 5, 6, 7, 8, 1.0,

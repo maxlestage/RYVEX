@@ -107,18 +107,19 @@ fn eval_depth(lay: &Layout, aliases: &Aliases, ty: &Ty, c: &Const, depth: u32) -
             }
             ConstExpr::Cast { op, value, to } => {
                 let v = ev(&value.0, &value.1)?;
+                let ptr_bits = 8 * lay.ptr_bytes as u32;
                 let from_bits = match lay.resolve(&value.0)? {
                     Ty::Int(b) => *b,
-                    _ => 64,
+                    _ => ptr_bits,
                 };
                 let to_bits = match lay.resolve(to)? {
                     Ty::Int(b) => *b,
-                    Ty::Ptr => 64,
+                    Ty::Ptr => ptr_bits,
                     _ => return Ok(None),
                 };
                 match (op.as_str(), v) {
                     ("ptrtoint" | "inttoptr" | "bitcast" | "addrspacecast", Some(CVal::Addr(s, o)))
-                        if to_bits >= 64 =>
+                        if to_bits >= ptr_bits =>
                     {
                         Some(CVal::Addr(s, o))
                     }
@@ -291,13 +292,15 @@ pub fn write(
             Ok(())
         }
         Some(CVal::Addr(symbol, addend)) => {
-            if size != 8 {
+            let ptr = lay.ptr_bytes as usize;
+            if size != ptr {
                 return Err(Error::new(
                     0,
-                    format!("the address of @{symbol} in {} bytes: only 8-byte addresses are relocated", size),
+                    format!("the address of @{symbol} in {size} bytes: only {ptr}-byte addresses are relocated"),
                 ));
             }
-            relocs.push(Reloc { offset: at as u32, symbol, addend, form: ryvex_ir::RelocForm::Abs64 });
+            let form = if ptr == 4 { ryvex_ir::RelocForm::Abs32 } else { ryvex_ir::RelocForm::Abs64 };
+            relocs.push(Reloc { offset: at as u32, symbol, addend, form });
             Ok(())
         }
         // A relative pointer: the distance from a place of this object, which

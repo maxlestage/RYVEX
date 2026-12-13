@@ -433,8 +433,9 @@ impl Fx<'_, '_> {
                 if let crate::llvm::Operand::Const(crate::llvm::Const::Global(g)) = &a(0)?.value
                     && self.cx.rel_tables.contains(&crate::consts::symbol(g))
                 {
-                    // A table of relative pointers kept as absolute ones.
-                    let off2 = self.bin_k(BinOp::Shl, off, 1);
+                    // A table of relative pointers kept as absolute ones,
+                    // of 8 bytes on the targets of 64 bits.
+                    let off2 = self.bin_k(BinOp::Shl, off, (self.lay().ptr_bytes == 8) as u64);
                     let q = self.ptr_add(p, off2);
                     return Ok(vec![self.load(Type::Ptr, q, 0)]);
                 }
@@ -528,7 +529,7 @@ impl Fx<'_, '_> {
             return Ok(());
         }
         let len = self.arg1(&args[2])?;
-        let len = self.resize(len, Type::I64);
+        let len = self.resize(len, self.size_type());
         let x = if base == "memset" { self.resize(x, Type::I32) } else { x };
         self.push(Inst::Call(base.into(), vec![d, x, len], false), Some(Type::Ptr));
         Ok(())

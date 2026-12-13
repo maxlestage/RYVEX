@@ -307,18 +307,28 @@ fn llvm_ir_is_built_for_the_system_of_its_triple() {
         ("mips64el-unknown-linux-gnuabi64", 8, false),
         ("mips64-unknown-linux-gnuabi64", 8, true),
         ("s390x-unknown-linux-gnu", 22, true),
+        ("i686-unknown-linux-gnu", 3, false),
+        ("riscv32-unknown-linux-gnu", 243, false),
+        ("armv7-unknown-linux-gnueabihf", 40, false),
     ] {
         write("linux.ll", Some(triple));
         build(&dir.0, &["linux.ll", "--object", "-o", "linux.o"]).unwrap_or_else(|e| panic!("{triple}: {e}"));
         let object = read("linux.o");
         let field = [object[18], object[19]];
         let found = if big { u16::from_be_bytes(field) } else { u16::from_le_bytes(field) };
-        assert_eq!((&object[..4], object[5], found), (&b"\x7fELF"[..], 1 + big as u8, machine), "{triple}");
+        // ELFCLASS32 for the three machines of 32-bit pointers.
+        let class = if matches!(machine, 3 | 40) || triple.starts_with("riscv32") { 1 } else { 2 };
+        assert_eq!(
+            (&object[..4], object[4], object[5], found),
+            (&b"\x7fELF"[..], class, 1 + big as u8, machine),
+            "{triple}"
+        );
     }
 }
 
 /// i686: `run`, `opt` and `build` with 32-bit pointers, ELF32 executables
-/// that run under qemu-i386; files of other languages are refused for it.
+/// that run under qemu-i386; LLVM IR is
+/// imported for it, WebAssembly is refused.
 #[test]
 fn i686_has_pointers_of_32_bits() {
     let dir = TempDir::new("i686");
@@ -364,16 +374,43 @@ b0:
     assert_eq!(status, Some(0));
     // The sum of the two addresses is folded modulo 2^32.
     assert!(!text.contains("4294967296"), "{text}");
-    // Other languages are refused, with the reason.
-    std::fs::write(dir.0.join("m.ll"), "target triple = \"i686-unknown-linux-gnu\"\n").unwrap();
-    let out =
-        Command::new(env!("CARGO_BIN_EXE_ryvex")).args(["ir", "build", "m.ll"]).current_dir(&dir.0).output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && err.contains("LLVM IR is not imported for i686"), "{err}");
+    llvm_ir_and_other_languages(&dir.0, "i686-unknown-linux-gnu", "i686");
+}
+
+/// LLVM IR is imported for a target of 32-bit pointers: a `ptr` turned into
+/// an `i64` has nothing in its high half. WebAssembly is refused for it, with
+/// the reason.
+fn llvm_ir_and_other_languages(dir: &Path, triple: &str, arch: &str) {
+    let text = format!(
+        "target triple = \"{triple}\"
+define i32 @main() {{
+  %p = alloca i64
+  store i64 7, ptr %p
+  %a = ptrtoint ptr %p to i64
+  %b = lshr i64 %a, 32
+  %c = trunc i64 %b to i32
+  %v = load i32, ptr %p
+  %r = add i32 %v, %c
+  ret i32 %r
+}}
+"
+    );
+    std::fs::write(dir.join("m.ll"), text).unwrap();
+    for level in ["-O0", "-O2"] {
+        assert_eq!(ryvex(dir, &["run", "m.ll", level]).1, Some(7), "{arch} {level}");
+    }
+    build(dir, &["m.ll", "--object", "-o", "m.o"]).unwrap();
+    // A program is linked by a cross linker, not by the C compiler of the host.
+    let said = build(dir, &["m.ll", "-o", "m"]).unwrap_err();
+    assert!(said.contains("--object and a cross linker"), "{said}");
+    std::fs::write(dir.join("w.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    let said = build(dir, &["w.wasm", "--target", arch]).unwrap_err();
+    assert!(said.contains(&format!("a WebAssembly module is not imported for {arch}")), "{said}");
 }
 
 /// riscv32: `run`, `opt` and `build` with 32-bit pointers, ELF32 executables
-/// that run under qemu-riscv32; files of other languages are refused for it.
+/// that run under qemu-riscv32; LLVM IR is
+/// imported for it, WebAssembly is refused.
 #[test]
 fn riscv32_has_pointers_of_32_bits() {
     let dir = TempDir::new("riscv32");
@@ -420,16 +457,12 @@ b0:
     assert_eq!(status, Some(0));
     // The sum of the two addresses is folded modulo 2^32.
     assert!(!text.contains("4294967296"), "{text}");
-    // Other languages are refused, with the reason.
-    std::fs::write(dir.0.join("m.ll"), "target triple = \"riscv32-unknown-linux-gnu\"\n").unwrap();
-    let out =
-        Command::new(env!("CARGO_BIN_EXE_ryvex")).args(["ir", "build", "m.ll"]).current_dir(&dir.0).output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && err.contains("LLVM IR is not imported for riscv32"), "{err}");
+    llvm_ir_and_other_languages(&dir.0, "riscv32-unknown-linux-gnu", "riscv32");
 }
 
 /// armv7: `run`, `opt` and `build` with 32-bit pointers, ELF32 executables
-/// that run under qemu-arm; files of other languages are refused for it.
+/// that run under qemu-arm; LLVM IR is
+/// imported for it, WebAssembly is refused.
 #[test]
 fn armv7_has_pointers_of_32_bits() {
     let dir = TempDir::new("armv7");
@@ -476,10 +509,5 @@ b0:
     assert_eq!(status, Some(0));
     // The sum of the two addresses is folded modulo 2^32.
     assert!(!text.contains("4294967296"), "{text}");
-    // Other languages are refused, with the reason.
-    std::fs::write(dir.0.join("m.ll"), "target triple = \"armv7-unknown-linux-gnueabihf\"\n").unwrap();
-    let out =
-        Command::new(env!("CARGO_BIN_EXE_ryvex")).args(["ir", "build", "m.ll"]).current_dir(&dir.0).output().unwrap();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && err.contains("LLVM IR is not imported for armv7"), "{err}");
+    llvm_ir_and_other_languages(&dir.0, "armv7-unknown-linux-gnueabihf", "armv7");
 }

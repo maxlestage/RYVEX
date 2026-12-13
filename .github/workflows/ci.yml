@@ -12,7 +12,7 @@
 #   programs with clang -O0/-O2 and with RYVEX -O0/-O2 (ryvex cc, and clang's LLVM IR
 #   imported) and runs them on x86-64 and, under QEMU, AArch64: seeds 0..400 on every
 #   run, then 150 that change with the run number, time-boxed; then seeds 0..300 with
-#   ryvex cc on i686 (natively), RISC-V 32, ARMv7 and RISC-V 64 (under QEMU); a
+#   ryvex cc and the import on i686 (natively), RISC-V 32, ARMv7 and RISC-V 64 (QEMU); a
 #   difference is reduced and its reproduction uploaded as an artifact;
 # - check: installs the latest Facile (its archive verified against SHA256SUMS), then
 #   `facile check` (every route, page and island) and `facile test`;
@@ -180,7 +180,7 @@ jobs:
           "$CARGO_TARGET_DIR/release/ryvex" fuzz --against llvm --seeds "$start..$(( start + 150 ))" \
             --target x86_64,aarch64 --levels 0,2 --time 300 --out "$RYVEX_FUZZ_OUT"
       # The three 32-bit targets (i686 runs on the x86-64 runner itself; RISC-V 32 and
-      # ARMv7 under QEMU) and RISC-V 64: ryvex cc, and on RISC-V 64 the LLVM IR imported.
+      # ARMv7 under QEMU) and RISC-V 64: ryvex cc and clang's LLVM IR imported.
       - name: Fixed seeds 0..300, i686, RISC-V 32, ARMv7 and RISC-V 64
         timeout-minutes: 12
         run: |

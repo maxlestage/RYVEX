@@ -10,9 +10,23 @@
 //!
 //! The targets are those RYVEX has a backend for: Linux on x86-64, AArch64,
 //! RISC-V, LoongArch64, PowerPC64 (ELFv2, both byte orders), MIPS64 (n64,
-//! both byte orders), s390x and SPARC64 (V9); Windows on x86-64 and on
-//! ARM64 (the triples of MSVC and of MinGW); macOS on Apple Silicon and on
-//! x86-64.
+//! both byte orders), s390x and SPARC64 (V9), and the three of 32-bit
+//! pointers: i686 (System V i386), RISC-V 32 (ILP32D) and ARMv7 (the
+//! hard-float EABI, AAPCS-VFP); Windows on x86-64 and on ARM64 (the triples
+//! of MSVC and of MinGW); macOS on Apple Silicon and on x86-64.
+//!
+//! On the targets of 32 bits a `ptr` of the RYVEX IR keeps its 8 bytes and
+//! the backend takes its low half: a `ptrtoint` to `i64` has nothing in its
+//! high half, an `inttoptr` drops it. The layout of memory is that of the
+//! `datalayout` of the module (pointers of 4 bytes, an `i64` and a `double`
+//! aligned on 4 on i686); a size given to the C library (`memcpy`, `malloc`)
+//! is an `i32`. The functions of 64-bit integers the backends call there
+//! (`__divdi3`, the `__aeabi_*` of ARMv7) are not written by the import: the
+//! program is linked with them. clang puts structures in the IR already
+//! split for these conventions (`byval`, `[2 x i32]`, a `{ float, float }`
+//! result as an `i64` on i686, the floats of a variadic call of ARMv7 in
+//! core registers): the import places each value where LLVM's code
+//! generator does, the pads in between included.
 //! Big-endian PowerPC64 is taken to follow ELFv2, as clang does for musl
 //! (`-mabi=elfv2`): the IR does not tell it from ELFv1, the convention of
 //! its triple with glibc. [`import`] imports for
@@ -67,6 +81,7 @@ pub mod llvm;
 pub mod translate;
 
 mod abi;
+mod abi32;
 mod consts;
 mod intrinsics;
 mod lexer;

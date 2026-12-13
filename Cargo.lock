@@ -173,6 +173,7 @@ name = "ryvex-llvm"
 version = "0.6.0"
 dependencies = [
  "ryvex-a64",
+ "ryvex-armv7",
  "ryvex-c",
  "ryvex-codegen",
  "ryvex-ir",
@@ -180,10 +181,12 @@ dependencies = [
  "ryvex-mips64",
  "ryvex-opt",
  "ryvex-ppc64",
+ "ryvex-rv32",
  "ryvex-rv64",
  "ryvex-s390x",
  "ryvex-sparc64",
  "ryvex-x64",
+ "ryvex-x86",
 ]
 
 [[package]]

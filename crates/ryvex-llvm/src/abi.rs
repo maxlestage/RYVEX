@@ -89,6 +89,12 @@ pub enum Abi {
     S390x,
     /// SPARC V9, 64 bits.
     V9,
+    /// System V on i386 (i686 Linux): see [`crate::abi32`].
+    I386,
+    /// RISC-V ILP32D.
+    Ilp32d,
+    /// AAPCS-VFP, the hard-float EABI of ARMv7 Linux.
+    AapcsVfp,
 }
 
 impl Abi {
@@ -106,6 +112,9 @@ impl Abi {
             (Arch::Mips64el | Arch::Mips64, Os::Linux) => Abi::N64,
             (Arch::S390x, Os::Linux) => Abi::S390x,
             (Arch::Sparc64, Os::Linux) => Abi::V9,
+            (Arch::I686, Os::Linux) => Abi::I386,
+            (Arch::Riscv32, Os::Linux) => Abi::Ilp32d,
+            (Arch::Armv7, Os::Linux) => Abi::AapcsVfp,
             _ => return None,
         })
     }
@@ -146,7 +155,13 @@ impl Abi {
 
     /// Whether a function gives back the address of its `sret` result.
     pub fn returns_sret(self) -> bool {
-        matches!(self, Abi::SysV | Abi::Win64 | Abi::N64)
+        matches!(self, Abi::SysV | Abi::Win64 | Abi::N64 | Abi::I386)
+    }
+
+    /// The conventions of the targets of 32-bit pointers, placed by
+    /// [`crate::abi32`].
+    pub fn words32(self) -> bool {
+        matches!(self, Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp)
     }
 
     /// Whether `va_list` is a pointer that walks 8-byte words.
@@ -213,6 +228,14 @@ pub enum Pass {
     /// A value that goes to the stack while registers are left (AArch64):
     /// see [`settle`].
     Stack(Box<Pass>),
+    /// The targets of 32 bits: `byval(T)`, the `size` bytes behind the
+    /// pointer as words of 4 bytes, aligned to `align` (see
+    /// [`crate::abi32`]).
+    ByVal32 { size: u64, align: u64 },
+    /// The targets of 32 bits: the leaves of a value, its floats as the
+    /// integers of their bits (a variable argument of RISC-V 32, any
+    /// argument of a function with variable arguments of ARMv7).
+    Bits(Vec<Type>),
 }
 
 /// A parameter of the RYVEX signature, before placement.
@@ -256,13 +279,24 @@ impl Pass {
                 pieces
             }
             Pass::Stack(inner) => inner.pieces().into_iter().map(|p| Piece { stack: true, ..p }).collect(),
+            Pass::ByVal32 { size, .. } => vec![Piece::new(Type::I32, false); size.div_ceil(4) as usize],
+            Pass::Bits(types) => types.iter().map(|&t| Piece::new(bits_of(t), false)).collect(),
         }
+    }
+}
+
+/// The integer that holds the bits of a float; any other type itself.
+pub fn bits_of(t: Type) -> Type {
+    match t {
+        Type::F32 => Type::I32,
+        Type::F64 => Type::I64,
+        t => t,
     }
 }
 
 /// The type an integer of `bits` bits with these attributes is widened to
 /// when it crosses a call, if it is.
-fn widened(abi: Abi, bits: u32, attrs: &ParamAttrs) -> Option<Type> {
+pub(crate) fn widened(abi: Abi, bits: u32, attrs: &ParamAttrs) -> Option<Type> {
     if !attrs.signext && !attrs.zeroext {
         return None;
     }
@@ -284,12 +318,16 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         return Err(Error::new(0, format!("parameters `{a}` are not supported")));
     }
     let abi = lay.abi;
+    if abi.words32() {
+        return crate::abi32::pass(lay, ty, attrs, variadic.is_some(), false);
+    }
     if let Some(t) = &attrs.byval {
         let size = lay.size(t)?;
         return Ok(match abi {
             Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 | Abi::Lp64d => Pass::ByVal { size, stack: true },
             Abi::Elfv2 | Abi::N64 => Pass::ByVal { size, stack: false },
             Abi::Win64 | Abi::La64 | Abi::S390x | Abi::V9 => Pass::Copy { size, align: lay.align(t)? },
+            Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp => unreachable!("see abi32"),
         });
     }
     let ty = lay.resolve(ty)?;
@@ -568,6 +606,10 @@ pub struct Placed {
     /// parameters; where each argument has a position, the words of the
     /// positions after them, in registers first.
     pub va_words: Vec<usize>,
+    /// The targets of 32 bits ([`crate::abi32`]): where the first of the
+    /// `va_words` lies, in bytes from the start of the arguments as memory
+    /// has them (the registers of arguments first, then the stack).
+    pub va_offset: u64,
 }
 
 /// Places pieces; `variadic` reserves every register and [`VA_STACK_WORDS`]
@@ -743,11 +785,21 @@ pub enum RetForm {
     /// The results of 32 bits (`inreg`, SPARC64) share doublewords, as
     /// among the parameters: see [`packed`].
     Packed,
+    /// ARMv7, a function with variable arguments: the floats among the
+    /// results are the integers of their bits, in r0 and r1.
+    Bits,
+    /// ARMv7: a homogeneous aggregate of `float`s, in s0 to s3, which the
+    /// backend returns two by two as the `double` of their bits (s0 and s1
+    /// are d0), the last one alone as a `float`.
+    FloatPairs,
 }
 
 /// The form of a result of type `ty` with the attributes `attrs`.
 pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetForm>, Error> {
     let abi = lay.abi;
+    if abi.words32() {
+        return crate::abi32::ret_form(lay, ty, attrs, false);
+    }
     // RISC-V wants a signed result extended; the backend leaves the zeros
     // an unsigned one needs.
     let kept = abi.narrow_results() && !(abi == Abi::Lp64d && attrs.signext);
@@ -791,6 +843,17 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
         }
     }
     let leaves = lay.leaves(ty)?;
+    if form == Some(RetForm::Bits) {
+        let mut types = leaves.iter().map(|l| bits_of(l.ty));
+        let first = types.next();
+        return Ok((first, types.collect()));
+    }
+    if form == Some(RetForm::FloatPairs) {
+        let n = leaves.len();
+        let mut types = (0..n.div_ceil(2)).map(|i| if 2 * i + 1 < n { Type::F64 } else { Type::F32 });
+        let first = types.next();
+        return Ok((first, types.collect()));
+    }
     let ints = leaves.iter().filter(|l| !l.ty.is_float()).count();
     let floats = leaves.len() - ints;
     let max = if lay.arch == Arch::X86_64 { 2 } else { 8 };

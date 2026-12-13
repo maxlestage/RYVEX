@@ -41,7 +41,9 @@ int main(void) {
     }
     printf("%ld %ld\n", total, depth(40, 0));
     printf("%.2f %.2f\n", trace((struct Matrix){3, 4}, 1.5), trace((struct Matrix){7, 2}, -2));
+    /* The low 32 bits of the first are what a target of 32 bits keeps; the
+       last shift is by the width of a pointer less 4 bits, whatever it is. */
     void *slots[2] = {(void *)0xed000021646c726fUL, (void *)0x1000};
-    printf("%lx %lx %lx\n", tag(slots[0], 8), tag(slots[1], 4), tag((void *)0xfffffffffffffff0UL, 60));
+    printf("%lx %lx %lx\n", tag(slots[0], 8), tag(slots[1], 4), tag((void *)~0xfUL, (int)sizeof(long) * 8 - 4));
     return (int)(total % 100);
 }

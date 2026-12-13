@@ -458,9 +458,9 @@ fn c_programs_for_sparc64() {
 }
 
 /// The programs whose output depends on a `long` of 64 bits: compiled
-/// only, for the targets of 32 bits. (`varargs` prints a `long long`
-/// constant with `%ld`.)
-const LP64_ONLY: &[&str] = &["llvm-varargs"];
+/// only, for the targets of 32 bits. None now: `varargs` printed a
+/// `long long` with `%ld`, and prints it with `%lld`.
+const LP64_ONLY: &[&str] = &[];
 
 /// The programs that shift an `unsigned long` by up to 63 bits: undefined
 /// where it has 32. i686 and RISC-V 32 take the count modulo 32, as the IR

@@ -21,8 +21,7 @@ usage: ryvex fuzz [--against interpreter|llvm] [--seeds A..B|N] [--target T,...|
   is written), built for each target by clang -O0 and -O2 (the references)
   and by RYVEX at each level: `ryvex cc` (ryvex-c, ryvex-opt, the backend),
   and clang's LLVM IR at that level imported by ryvex-llvm then compiled by
-  RYVEX (--no-import leaves it out; never on i686, riscv32 and armv7, whose
-  modules the importer does not write). They run natively on the target of this
+  RYVEX (--no-import leaves it out). They run natively on the target of this
   machine (and i686 on x86-64) and under qemu-user for the others; every
   build must print what clang prints. On x86-64, clang -fsanitize=undefined
   runs too. When the references disagree, the generator is reported, not

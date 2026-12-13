@@ -103,12 +103,13 @@ fn interpretable(m: &Module) -> bool {
     ok
 }
 
-/// Imports LLVM IR, checks it, and optimizes it.
+/// Imports LLVM IR, checks it, and optimizes it, with the data layout of
+/// the target (the width of its pointers).
 fn import(text: &str, arch: ryvex_llvm::Arch) -> Result<(Module, Module), String> {
     let m = ryvex_llvm::import(text, arch).map_err(|e| format!("import: {e}"))?;
     verify::module(&m).map_err(|e| format!("verify: {e}"))?;
     let mut opt = m.clone();
-    ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, arch.byte_order());
+    ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, arch.data_layout());
     verify::module(&opt).map_err(|e| format!("verify after the optimizer: {e}"))?;
     Ok((m, opt))
 }
@@ -349,6 +350,20 @@ const AARCH64: Bare =
     Bare { arch: Arch::Aarch64, clang: &["--target=aarch64-linux-gnu", "-march=armv8-a"], qemu: "qemu-aarch64" };
 const RISCV64: Bare =
     Bare { arch: Arch::Riscv64, clang: &["--target=riscv64-linux-gnu", "-march=rv64gc"], qemu: "qemu-riscv64" };
+// The targets of 32-bit pointers, as RYVEX has them: i686 (run by an
+// x86-64 Linux host itself), RISC-V 32 with the D extension and the ILP32D
+// convention, ARMv7 in A32 with VFPv3-D16 and the hard-float EABI.
+const I686: Bare = Bare { arch: Arch::I686, clang: &["--target=i686-linux-gnu", "-fno-pic"], qemu: "qemu-i386" };
+const RISCV32: Bare = Bare {
+    arch: Arch::Riscv32,
+    clang: &["--target=riscv32-unknown-linux-gnu", "-march=rv32imafd", "-mabi=ilp32d", "-fno-pic", "-mno-relax"],
+    qemu: "qemu-riscv32",
+};
+const ARMV7: Bare = Bare {
+    arch: Arch::Armv7,
+    clang: &["--target=armv7-unknown-linux-gnueabihf", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm", "-fno-pic"],
+    qemu: "qemu-arm",
+};
 
 /// What every C file of these tests is compiled with: no C library, no
 /// function of one called in place of a loop, and a `long double` of 64
@@ -369,8 +384,23 @@ impl Bare {
             Arch::S390x => &ryvex_s390x::S390x,
             Arch::Aarch64 => &ryvex_a64::A64,
             Arch::Riscv64 => &ryvex_rv64::Rv64,
+            Arch::I686 => &ryvex_x86::I686,
+            Arch::Riscv32 => &ryvex_rv32::Rv32,
+            Arch::Armv7 => &ryvex_armv7::Armv7,
             _ => unreachable!(),
         }
+    }
+
+    /// Whether its pointers, its `long` and its `size_t` have 32 bits.
+    fn ilp32(&self) -> bool {
+        self.arch.pointer_bits() == 32
+    }
+
+    /// The emulator its programs run under: none for i686 on an x86-64
+    /// Linux host, which runs them itself.
+    fn emulator(&self) -> Option<&'static str> {
+        let native = self.arch == Arch::I686 && cfg!(all(target_arch = "x86_64", target_os = "linux"));
+        (!native).then_some(self.qemu)
     }
 
     /// The entry of a program, which calls `main` and leaves with what it
@@ -385,6 +415,9 @@ impl Bare {
             Arch::S390x => ryvex_s390x::start(true),
             Arch::Aarch64 => ryvex_a64::start(true),
             Arch::Riscv64 => ryvex_rv64::start(true),
+            Arch::I686 => ryvex_x86::start(true),
+            Arch::Riscv32 => ryvex_rv32::start(true),
+            Arch::Armv7 => ryvex_armv7::start(true),
             _ => unreachable!(),
         }
     }
@@ -394,7 +427,7 @@ impl Bare {
     /// target the code generator of `clang` lacks, both are those of
     /// another clang of this machine.
     fn tools(&self, test: &str, dir: &TempDir) -> Option<&'static str> {
-        let missing = [C.compiler, "ld.lld", self.qemu].into_iter().find(|t| !works(t, &["--version"]));
+        let missing = [C.compiler, "ld.lld"].into_iter().chain(self.emulator()).find(|t| !works(t, &["--version"]));
         if let Some(tool) = missing {
             eprintln!("{test} for {}: no {tool}: skipped", self.arch.name());
             return None;
@@ -455,8 +488,15 @@ impl Bare {
 
     /// What the programs have in place of a system: the entry, `write` and
     /// `exit` as system calls, and the memory functions a compiler calls
-    /// (`memcpy`...), all compiled by RYVEX.
+    /// (`memcpy`...), all compiled by RYVEX. On the targets of 32 bits,
+    /// `write` and the memory functions take a `size_t` of 32 bits, and the
+    /// functions of 64-bit integers the code of clang calls (those of
+    /// compiler-rt or libgcc; on ARMv7, those of the run-time ABI of ARM)
+    /// are written in the IR.
     fn system(&self, out: &Path) -> Result<(), String> {
+        if self.ilp32() {
+            return self.system32(out);
+        }
         let text = r#"
 export fn @write(i32, ptr, i64) -> i64 {
 b0:
@@ -485,6 +525,54 @@ b0:
         std::fs::write(out, bytes).map_err(|e| e.to_string())
     }
 
+    fn system32(&self, out: &Path) -> Result<(), String> {
+        let mut text = String::from(
+            "export fn @write(i32, ptr, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
+             v2:i32 = param 2\n  v3:i64 = zext v2\n  v4:i64 = sys write(v0, v1, v3)\n  v5:i32 = trunc v4\n  \
+             ret v5\n}\nexport fn @exit(i32) {\nb0:\n  v0:i32 = param 0\n  sys exit(v0)\n  trap\n}\n",
+        );
+        if self.arch != Arch::Armv7 {
+            for (name, op) in [("__divdi3", "sdiv"), ("__udivdi3", "udiv"), ("__moddi3", "srem"), ("__umoddi3", "urem")]
+            {
+                text += &format!(
+                    "export fn @{name}(i64, i64) -> i64 {{\nb0:\n  v0:i64 = param 0\n  v1:i64 = param 1\n  \
+                     v2:i64 = {op} v0, v1\n  ret v2\n}}\n"
+                );
+            }
+            let conversions = [
+                ("__fixsfdi", "f32", "fptosi", "i64"),
+                ("__fixdfdi", "f64", "fptosi", "i64"),
+                ("__fixunssfdi", "f32", "fptoui", "i64"),
+                ("__fixunsdfdi", "f64", "fptoui", "i64"),
+                ("__floatdisf", "i64", "sitofp", "f32"),
+                ("__floatdidf", "i64", "sitofp", "f64"),
+                ("__floatundisf", "i64", "uitofp", "f32"),
+                ("__floatundidf", "i64", "uitofp", "f64"),
+            ];
+            for (name, from, op, to) in conversions {
+                text += &format!(
+                    "export fn @{name}({from}) -> {to} {{\nb0:\n  v0:{from} = param 0\n  v1:{to} = {op} v0\n  \
+                     ret v1\n}}\n"
+                );
+            }
+        }
+        let mut m = ryvex_ir::parse::module(&text).unwrap();
+        if self.arch == Arch::Armv7 {
+            m.functions.extend(ryvex_armv7::aeabi().functions);
+        }
+        for mut f in ryvex_codegen::runtime::module_32().functions {
+            f.linkage = ryvex_ir::Linkage::Export;
+            m.functions.push(f);
+        }
+        let mut obj = self.backend().compile(&m).map_err(|e| format!("{}: {e}", self.arch.name()))?;
+        for f in &mut obj.functions {
+            f.linkage = ryvex_ir::Linkage::Export;
+        }
+        obj.functions.insert(0, self.start());
+        let bytes = ryvex_codegen::elf::write_object(&obj).map_err(|e| format!("object: {e}"))?;
+        std::fs::write(out, bytes).map_err(|e| e.to_string())
+    }
+
     fn link(&self, objects: &[&Path], exe: &Path) -> Result<(), String> {
         let entry = self.start().name;
         let mut args = vec!["-static", "-e", entry.as_str()];
@@ -501,7 +589,8 @@ b0:
 
     /// Runs a program under the emulator: what it printed and its status.
     fn run(&self, exe: &Path) -> Result<(String, i32), String> {
-        let out = Command::new(self.qemu).arg(exe).output().map_err(|e| format!("{}: {e}", self.qemu))?;
+        let Some(qemu) = self.emulator() else { return run_exe(exe) };
+        let out = Command::new(qemu).arg(exe).output().map_err(|e| format!("{qemu}: {e}"))?;
         Ok((String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1)))
     }
 }
@@ -529,6 +618,11 @@ fn run_bare(bare: &Bare) {
         // target. Left out there whatever the clang.
         if bare.arch == Arch::Sparc64 && name == "arith" {
             eprintln!("skip {name} ({}): clang 18 miscompiles its signed divisions", bare.arch.name());
+            skipped += 3;
+            continue;
+        }
+        if bare.ilp32() && name == "int128" {
+            eprintln!("skip {name} ({}): clang has no __int128 for a target of 32 bits", bare.arch.name());
             skipped += 3;
             continue;
         }
@@ -581,10 +675,17 @@ fn run_bare(bare: &Bare) {
 /// RYVEX, the other compiled by clang, in both orders, then both by RYVEX.
 /// Whatever compiles a side, the program prints the same under the emulator.
 fn calls_bare(bare: &Bare) {
-    let dir = TempDir::new(&format!("abi-{}", bare.arch.name()));
+    calls_bare_in(bare, "abi.c", 600);
+}
+
+/// [`calls_bare`] with a file of the tests of ryvex-c, which prints at
+/// least `least` lines.
+fn calls_bare_in(bare: &Bare, file: &str, least: usize) {
+    let stem = file.trim_end_matches(".c");
+    let dir = TempDir::new(&format!("{stem}-{}", bare.arch.name()));
     let Some(cc) = bare.tools("the calls between RYVEX and clang", &dir) else { return };
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/abi");
-    let (abi, support_c) = (tests.join("abi.c"), tests.join("bare_support.c"));
+    let (abi, support_c) = (tests.join(file), tests.join("bare_support.c"));
     let (system, support) = (dir.path("system.o"), dir.path("support.o"));
     bare.system(&system).unwrap();
     bare.compiled(cc, &support_c, "-O1", &[], &support).unwrap();
@@ -604,7 +705,7 @@ fn calls_bare(bare: &Bare) {
     // Both sides by clang: what the others must print.
     let want = run(&by_clang[0], &by_clang[1], "cc");
     let lines = want.0.lines().count();
-    assert!(lines > 600, "{lines} lines: {want:?}");
+    assert!(lines > least, "{file}: {lines} lines: {want:?}");
     assert_eq!(want.1, (lines % 100 + 1) as i32);
     for level in ["-O0", "-O2"] {
         let modules = [0, 1].map(|i| {
@@ -624,7 +725,7 @@ fn calls_bare(bare: &Bare) {
                 let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
                 assert!(
                     got == want,
-                    "{} {level}{what}: side A by {}, side B by {}:\n{}",
+                    "{} {file} {level}{what}: side A by {}, side B by {}:\n{}",
                     bare.arch.name(),
                     who(a),
                     who(b),
@@ -789,6 +890,46 @@ fn ryvex_and_clang_call_each_other_on_mips64() {
 fn ryvex_and_clang_call_each_other_on_s390x() {
     calls_bare(&S390X);
     wide_bare(&S390X);
+}
+
+#[test]
+fn c_programs_run_on_i686() {
+    run_bare(&I686);
+}
+
+#[test]
+fn c_programs_run_on_riscv32() {
+    run_bare(&RISCV32);
+}
+
+#[test]
+fn c_programs_run_on_armv7() {
+    run_bare(&ARMV7);
+}
+
+/// The conventions of the targets of 32 bits between RYVEX and clang: the
+/// arguments and results of `abi.c` and `registers.c` (every register and
+/// the stack), and the structures among the variable arguments of
+/// `variable.c`, which `va_arg` reads from the words the function received.
+fn calls_bare_32(bare: &Bare) {
+    calls_bare_in(bare, "abi.c", 600);
+    calls_bare_in(bare, "registers.c", 640);
+    calls_bare_in(bare, "variable.c", 150);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_i686() {
+    calls_bare_32(&I686);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_riscv32() {
+    calls_bare_32(&RISCV32);
+}
+
+#[test]
+fn ryvex_and_clang_call_each_other_on_armv7() {
+    calls_bare_32(&ARMV7);
 }
 
 #[test]

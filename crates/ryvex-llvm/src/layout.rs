@@ -1,6 +1,12 @@
 //! Sizes, alignments and offsets of LLVM types, as the data layouts of the
-//! 64-bit targets give them (pointers of 64 bits, either byte order), and
-//! the scalar elements (leaves) RYVEX keeps of each type.
+//! targets give them (pointers of 64 bits, or of 32 bits on i686, RISC-V 32
+//! and ARMv7; either byte order), and the scalar elements (leaves) RYVEX
+//! keeps of each type.
+//!
+//! On the targets of 32 bits a `ptr` takes 4 bytes, and the alignment of
+//! `i64` and `double` is the one the data layout gives: 4 bytes on i686
+//! (`f64:32:64`, and `i64` without a specification, which LLVM aligns on 4
+//! bytes then), 8 on RISC-V 32 and ARMv7 (`i64:64`).
 
 use crate::Error;
 use crate::abi::Abi;
@@ -33,6 +39,11 @@ pub struct Layout<'m> {
     i128_align: u64,
     /// The most a vector is aligned to (`v128:64` on s390x: 8 bytes).
     vector_align: u64,
+    /// The size and alignment of a `ptr`: 8, or 4 on the targets of 32 bits.
+    pub ptr_bytes: u64,
+    /// The alignment of the integers of 33 to 64 bits, and of `double`.
+    i64_align: u64,
+    f64_align: u64,
 }
 
 /// The RYVEX integer that holds an integer of `bits` bits.
@@ -54,7 +65,16 @@ impl<'m> Layout<'m> {
         let order = arch.byte_order();
         let mut i128_align = 16;
         let mut vector_align = u64::MAX;
+        let ptr_bytes = arch.pointer_bits() as u64 / 8;
+        // What LLVM takes without a specification: `i64:32:64` on the
+        // targets of 32 bits, whose data layouts but i686's say `i64:64`.
+        let narrow = arch == Arch::I686;
+        let mut i64_align = if narrow { 4 } else { 8 };
+        let mut f64_align = i64_align;
         if let Some(dl) = datalayout {
+            if ptr_bytes == 4 && !dl.contains("i64:") {
+                i64_align = 4;
+            }
             for spec in dl.split('-') {
                 if (spec == "E") != (order == ByteOrder::Big) && (spec == "E" || spec == "e") {
                     let (theirs, ours) = if spec == "E" { ("big", "little") } else { ("little", "big") };
@@ -69,9 +89,19 @@ impl<'m> Layout<'m> {
                 }
                 if let Some(rest) = spec.strip_prefix("p:") {
                     let size = rest.split(':').next().unwrap_or("64");
-                    if size != "64" {
-                        return Err(Error::new(0, format!("pointers of {size} bits are not supported")));
+                    if size != (8 * ptr_bytes).to_string() {
+                        return Err(Error::new(
+                            0,
+                            format!("pointers of {size} bits: those of {} have {}", arch.name(), 8 * ptr_bytes),
+                        ));
                     }
+                }
+                let abi_align = |rest: &str| rest.split(':').next().and_then(|a| a.parse::<u64>().ok()).map(|a| a / 8);
+                if let Some(a) = spec.strip_prefix("i64:").and_then(abi_align) {
+                    i64_align = a.max(1);
+                }
+                if let Some(a) = spec.strip_prefix("f64:").and_then(abi_align) {
+                    f64_align = a.max(1);
                 }
                 if let Some(rest) = spec.strip_prefix("i128:") {
                     i128_align = rest.split(':').next().and_then(|a| a.parse::<u64>().ok()).map_or(16, |a| a / 8);
@@ -81,7 +111,7 @@ impl<'m> Layout<'m> {
                 i128_align = 8;
             }
         }
-        Ok(Layout { types, arch, abi, order, i128_align, vector_align })
+        Ok(Layout { types, arch, abi, order, i128_align, vector_align, ptr_bytes, i64_align, f64_align })
     }
 
     /// The type itself, or the body of a named structure.
@@ -104,12 +134,13 @@ impl<'m> Layout<'m> {
                 0..=8 => 1,
                 9..=16 => 2,
                 17..=32 => 4,
-                33..=64 => 8,
+                33..=64 => self.i64_align,
                 _ => self.i128_align,
             },
             Ty::Half | Ty::BFloat => 2,
             Ty::Float => 4,
-            Ty::Double | Ty::Ptr => 8,
+            Ty::Double => self.f64_align,
+            Ty::Ptr => self.ptr_bytes,
             Ty::X86Fp80 | Ty::Fp128 | Ty::PpcFp128 => 16,
             Ty::Array(_, e) => self.align(e)?,
             Ty::Vector(n, e) => (n * self.size(e)?).next_power_of_two().clamp(1, self.vector_align.max(1)),
@@ -131,6 +162,7 @@ impl<'m> Layout<'m> {
             Ty::Array(n, e) => n * self.size(e)?,
             Ty::Vector(n, e) => (n * self.size(e)?).next_multiple_of(self.align(ty)?),
             Ty::Struct(fields, packed) => self.offsets(fields, *packed)?.1,
+            Ty::Double => 8,
             _ => self.align(ty)?,
         })
     }

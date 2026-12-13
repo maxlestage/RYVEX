@@ -604,6 +604,11 @@ impl Parser {
                         "swifterror" => a.swifterror = true,
                         "swiftcc" => a.swiftcc = true,
                         "swiftasync" | "swifttailcc" | "nest" => a.unsupported = Some(w.clone()),
+                        // Conventions of 32-bit x86 and ARM other than the
+                        // one of the triple: where the callee pops, which
+                        // registers carry what.
+                        "x86_stdcallcc" | "x86_fastcallcc" | "x86_thiscallcc" | "x86_vectorcallcc"
+                        | "x86_regcallcc" | "arm_apcscc" | "arm_aapcscc" => a.unsupported = Some(w.clone()),
                         _ => {
                             if self.is_punct('(') {
                                 self.skip_group()?;

@@ -13,6 +13,7 @@
 
 use crate::Error;
 use crate::abi::{self, Abi, Pass, Placed, RetForm};
+use crate::abi32;
 use crate::consts::{self, Aliases, CVal, symbol};
 use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty, Typed};
@@ -186,7 +187,8 @@ const DYNAMIC_ALLOCA: &str = "__ryvex_alloca";
 /// at `llvm.stackrestore`, and when the function returns.
 pub(crate) const DYNAMIC_RELEASE: &str = "__ryvex_alloca_release";
 
-fn dynamic_alloca_functions() -> [Function; 2] {
+/// `narrow`: `malloc` takes a size of 32 bits (the targets of 32 bits).
+fn dynamic_alloca_functions(narrow: bool) -> [Function; 2] {
     let mut alloca = Function::new(DYNAMIC_ALLOCA, vec![Type::Ptr, Type::I64, Type::I64], Some(Type::Ptr));
     alloca.linkage = Linkage::Local;
     let mut b = ryvex_ir::Builder::new(&mut alloca);
@@ -195,6 +197,7 @@ fn dynamic_alloca_functions() -> [Function; 2] {
     let k16 = b.iconst(Type::I64, 16);
     let room = b.bin(BinOp::Add, size, k16);
     let total = b.bin(BinOp::Add, room, align);
+    let total = if narrow { b.cast(CastOp::Trunc, total, Type::I32) } else { total };
     let block = b.call("malloc", vec![total], Some(Type::Ptr));
     let before = b.load(Type::Ptr, list, 0);
     b.store(before, block, 0);
@@ -240,6 +243,9 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     if f.params.iter().any(|p| p.attrs.swiftself || p.attrs.swifterror) {
         return err("a `swiftself` or `swifterror` parameter of a function that is not `swiftcc`");
     }
+    if abi.words32() {
+        return signature32(lay, f);
+    }
     let mut passes = vec![];
     let mut pieces = vec![];
     // Windows on ARM64 passes every argument of a function with variable
@@ -265,6 +271,21 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let ret_form = abi::ret_form(lay, &f.ret, &f.ret_attrs)?;
     let (ret, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(lay, &f.ret, ret_form)? };
     Ok(Sig { passes, placed, ret, extra, sret_ret, ret_form, sret, swift: None, settled })
+}
+
+/// [`signature`] on the targets of 32 bits: see [`crate::abi32`].
+fn signature32(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
+    let abi = lay.abi;
+    let base = f.varargs && abi == Abi::AapcsVfp;
+    let passes =
+        f.params.iter().map(|p| abi32::pass(lay, &p.ty, &p.attrs, false, base)).collect::<Result<Vec<_>, _>>()?;
+    let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
+    let placed = abi32::place(lay, &types, &passes, types.len(), base, f.varargs && !f.is_declaration())?;
+    let sret = abi == Abi::I386 && f.params.first().is_some_and(|p| p.attrs.sret.is_some());
+    let sret_ret = abi.returns_sret() && f.ret == Ty::Void && f.params.iter().any(|p| p.attrs.sret.is_some());
+    let ret_form = abi32::ret_form(lay, &f.ret, &f.ret_attrs, base)?;
+    let (ret, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(lay, &f.ret, ret_form)? };
+    Ok(Sig { passes, placed, ret, extra, sret_ret, ret_form, sret, swift: None, settled: abi::Settled::default() })
 }
 
 /// What the translation of a module gives: see [`crate::Imported`].
@@ -377,7 +398,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         out.functions.push(function(&cx, f)?);
     }
     if cx.dynamic_allocas.get() {
-        out.functions.extend(dynamic_alloca_functions());
+        out.functions.extend(dynamic_alloca_functions(cx.lay.ptr_bytes == 4));
     }
     for s in cx.imports.take() {
         out.data.push(ryvex_ir::Data {
@@ -412,6 +433,11 @@ fn relative_table(
         return Ok(None);
     }
     let mut relocs = vec![];
+    // An address of the target in each entry.
+    let (word, form) = match lay.ptr_bytes {
+        4 => (4, ryvex_ir::RelocForm::Abs32),
+        _ => (8, ryvex_ir::RelocForm::Abs64),
+    };
     for (i, (_, c)) in items.iter().enumerate() {
         let Const::Expr(e) = c else { return Ok(None) };
         let ConstExpr::Cast { op, value, .. } = &**e else { return Ok(None) };
@@ -428,19 +454,14 @@ fn relative_table(
         if base != symbol(&g.name) {
             return Ok(None);
         }
-        relocs.push(ryvex_ir::Reloc {
-            offset: 8 * i as u32,
-            symbol: target,
-            addend: o - k,
-            form: ryvex_ir::RelocForm::Abs64,
-        });
+        relocs.push(ryvex_ir::Reloc { offset: word * i as u32, symbol: target, addend: o - k, form });
     }
     Ok(Some(ryvex_ir::Data {
         name: symbol(&g.name),
         linkage: if consts::is_local(g.linkage) { Linkage::Local } else { Linkage::Export },
         writable: false,
-        align: 8,
-        bytes: vec![0; 8 * items.len()],
+        align: word,
+        bytes: vec![0; word as usize * items.len()],
         zeros: 0,
         section: None,
         relocs,
@@ -580,6 +601,12 @@ fn native(bits: u32) -> bool {
 impl<'a, 'm> Fx<'a, 'm> {
     pub fn lay(&self) -> &Layout<'m> {
         &self.cx.lay
+    }
+
+    /// The type of a size of the C library (`size_t`): `i32` on the
+    /// targets of 32 bits.
+    pub fn size_type(&self) -> Type {
+        if self.lay().ptr_bytes == 4 { Type::I32 } else { Type::I64 }
     }
 
     // --- Emitting ------------------------------------------------------------------
@@ -1066,6 +1093,20 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 Pass::Slot { .. } => unreachable!("only variadic arguments"),
                 Pass::Padded(_) | Pass::Stack(_) => unreachable!("one word before a value"),
+                Pass::ByVal32 { size, align } => {
+                    let s = self.slot(size.next_multiple_of(4), *align)?;
+                    for (j, &w) in mine.iter().enumerate() {
+                        self.store(w, s, 4 * j as i64);
+                    }
+                    vec![s]
+                }
+                Pass::Bits(types) => {
+                    let mut vals = vec![];
+                    for (&v, &t) in mine.iter().zip(types) {
+                        vals.push(if t.is_float() { self.cast(CastOp::Bitcast, v, t) } else { v });
+                    }
+                    vals
+                }
             };
             if p.attrs.sret.is_some() && sig.sret_ret {
                 self.sret = Some(vals[0]);
@@ -1326,6 +1367,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 VaArea { gp_used: 0, fp_used: 0, regs, vregs: None, stack: None }
             }
+            // The words the function receives, at the place each has in
+            // the arguments as memory has them (registers then stack), so
+            // that a value aligned on 8 bytes is aligned here too.
+            Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp => {
+                let at = placed.va_offset;
+                let area = self.slot(at + 4 * words, 16)?;
+                for (k, &i) in placed.va_words.iter().enumerate() {
+                    self.store(params[i], area, (at + 4 * k as u64) as i64);
+                }
+                let regs = self.ptr_add_k(area, at as i64);
+                VaArea { gp_used: 0, fp_used: 0, regs, vregs: None, stack: None }
+            }
             Abi::Lp64d | Abi::La64 => {
                 let regs = self.slot(64 + 8 * words, 16)?;
                 for (k, &i) in placed.int_regs.iter().enumerate() {
@@ -1390,13 +1443,14 @@ impl<'a, 'm> Fx<'a, 'm> {
         match self.cx.abi {
             Abi::SysV => 24,
             Abi::Aapcs64 | Abi::S390x => 32,
-            _ => 8,
+            _ => self.lay().ptr_bytes,
         }
     }
 
     /// The `va_arg` instruction, where `va_list` is a pointer that walks
-    /// 8-byte words: reads the next argument and steps over its words. On a
-    /// big-endian target a value shorter than its word is at its end.
+    /// 8-byte words (4-byte words on the targets of 32 bits): reads the
+    /// next argument and steps over its words. On a big-endian target a
+    /// value shorter than its word is at its end.
     fn va_arg(&mut self, list: &Typed, ty: &Ty) -> Result<Vec<Value>, Error> {
         if !self.cx.abi.va_list_is_pointer() {
             return err(format!(
@@ -1406,14 +1460,16 @@ impl<'a, 'm> Fx<'a, 'm> {
         }
         let ap = self.scalar_op(list)?;
         let (size, align) = (self.lay().size(ty)?, self.lay().align(ty)?);
+        let word = self.lay().ptr_bytes;
         let mut p = self.load(Type::Ptr, ap, 0);
-        if align > 8 {
+        if align > word {
             let up = self.bin_k(BinOp::Add, p, align - 1);
             p = self.bin_k(BinOp::And, up, !(align - 1));
         }
-        let next = self.ptr_add_k(p, size.next_multiple_of(8) as i64);
+        let next = self.ptr_add_k(p, size.next_multiple_of(word) as i64);
         self.store(next, ap, 0);
-        let at = if size < 8 && self.lay().order == ByteOrder::Big { self.ptr_add_k(p, 8 - size as i64) } else { p };
+        let big = size < word && self.lay().order == ByteOrder::Big;
+        let at = if big { self.ptr_add_k(p, (word - size) as i64) } else { p };
         self.load_value(ty, at)
     }
 
@@ -1493,7 +1549,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                     return err("switch on an i128 is not supported");
                 }
                 let v = self.scalar_op(value)?;
-                let mask = self.ty(v).mask();
+                // An integer of an odd width (i4) is kept zero-extended in
+                // its container: a case is cut to the width of LLVM (-8 of
+                // an i4 is 8), not to that of the container.
+                let mask = match self.scalar(&value.ty)? {
+                    Sc::Int(bits) if bits < 64 => self.ty(v).mask() & ((1u64 << bits) - 1),
+                    _ => self.ty(v).mask(),
+                };
                 let mut list = vec![];
                 for (c, l) in cases {
                     let k = match consts::eval(self.lay(), &self.cx.aliases, &value.ty, c)? {
@@ -2269,6 +2331,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             None => (args.len(), false),
         };
         let abi = self.cx.abi;
+        // ARMv7: a call of a function with variable arguments follows the
+        // base standard, its named arguments too.
+        let base = variadic && abi == Abi::AapcsVfp;
         let lay = self.lay();
         let same = |a: &Ty, b: &Ty| a == b || matches!((lay.resolve(a), lay.resolve(b)), (Ok(x), Ok(y)) if x == y);
         let direct = known.filter(|f| {
@@ -2306,7 +2371,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                 _ => a.attrs.clone(),
             };
             let variable = i >= nfixed || (variadic && abi == Abi::WinA64);
-            passes.push(abi::pass(self.lay(), &a.ty, &attrs, variable.then_some(told))?);
+            passes.push(if abi.words32() {
+                abi32::pass(self.lay(), &a.ty, &attrs, i >= nfixed, base)?
+            } else {
+                abi::pass(self.lay(), &a.ty, &attrs, variable.then_some(told))?
+            });
             if i == 0 {
                 first_attrs = Some(attrs);
             }
@@ -2350,12 +2419,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                 named = pieces.len();
             }
         }
-        let sret = sret_first(abi, first_attrs.as_ref(), &pieces);
+        let sret = match abi {
+            Abi::I386 => sret_arg,
+            _ => sret_first(abi, first_attrs.as_ref(), &pieces),
+        };
         if told && abi == Abi::Apple64 {
             let name = direct.map(|f| symbol(&f.name)).unwrap_or_default();
             self.cx.variadic.borrow_mut().insert(name, named - sret as usize);
         }
-        let placed = abi::place(abi, &pieces, false, sret);
+        let placed = match abi.words32() {
+            true => abi32::place(self.lay(), &types, &passes, nfixed, base, false)?,
+            false => abi::place(abi, &pieces, false, sret),
+        };
         let mut call_args: Vec<Option<Value>> = vec![None; placed.types.len()];
         for (k, v) in values.into_iter().enumerate() {
             call_args[placed.order[k]] = Some(v);
@@ -2373,7 +2448,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 inreg: ret_attrs.inreg || d.is_some_and(|d| d.inreg),
                 ..ParamAttrs::default()
             };
-            abi::ret_form(self.lay(), ret, &attrs)?
+            match abi.words32() {
+                true => abi32::ret_form(self.lay(), ret, &attrs, base)?,
+                false => abi::ret_form(self.lay(), ret, &attrs)?,
+            }
         };
         let (rt, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(self.lay(), ret, form)? };
         // A direct call to a function of the module passes what it takes.
@@ -2448,7 +2526,30 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
+            RetForm::Bits => vals
+                .into_iter()
+                .map(|v| {
+                    let t = self.ty(v);
+                    if t.is_float() { self.cast(CastOp::Bitcast, v, abi::bits_of(t)) } else { v }
+                })
+                .collect(),
+            RetForm::FloatPairs => vals.chunks(2).map(|c| self.float_pair(c)).collect(),
         })
+    }
+
+    /// Two `float`s as the `double` of their bits, the first in its low
+    /// half (s0 and s1 in d0); one alone as itself.
+    fn float_pair(&mut self, c: &[Value]) -> Value {
+        let [lo, hi] = c[..] else { return c[0] };
+        let bits = |s: &mut Self, v: Value| {
+            let i = s.cast(CastOp::Bitcast, v, Type::I32);
+            s.resize(i, Type::I64)
+        };
+        let l = bits(self, lo);
+        let h = bits(self, hi);
+        let h = self.bin_k(BinOp::Shl, h, 32);
+        let w = self.bin(BinOp::Or, l, h);
+        self.cast(CastOp::Bitcast, w, Type::F64)
     }
 
     /// The results of a call, from the form of the convention to the
@@ -2491,6 +2592,30 @@ impl<'a, 'm> Fx<'a, 'm> {
                     }
                 }
                 out.into_iter().map(|v| v.expect("every leaf")).collect()
+            }
+            RetForm::Bits => {
+                let leaves = self.leaves(ty)?;
+                let mut out = vec![];
+                for (v, l) in vals.into_iter().zip(leaves) {
+                    out.push(if l.ty.is_float() { self.cast(CastOp::Bitcast, v, l.ty) } else { v });
+                }
+                out
+            }
+            RetForm::FloatPairs => {
+                let mut out = vec![];
+                for v in vals {
+                    if self.ty(v) == Type::F32 {
+                        out.push(v);
+                        continue;
+                    }
+                    let w = self.cast(CastOp::Bitcast, v, Type::I64);
+                    let h = self.bin_k(BinOp::LShr, w, 32);
+                    for x in [w, h] {
+                        let i = self.resize(x, Type::I32);
+                        out.push(self.cast(CastOp::Bitcast, i, Type::F32));
+                    }
+                }
+                out
             }
         })
     }
@@ -2617,7 +2742,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 if *size <= 128 {
                     self.copy_inline(copy, vs[0], *size, false);
                 } else {
-                    let len = self.iconst(Type::I64, *size);
+                    let len = self.iconst(self.size_type(), *size);
                     self.push(Inst::Call("memcpy".into(), vec![copy, vs[0], len], false), Some(Type::Ptr));
                 }
                 vec![copy]
@@ -2646,6 +2771,22 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             Pass::Stack(inner) => self.lower_arg(inner, ty, vs)?,
             Pass::Half(_) | Pass::Pair { .. } | Pass::Joined => unreachable!("lowered by the call"),
+            Pass::ByVal32 { size, .. } => {
+                let p = vs[0];
+                let mut words = vec![];
+                for j in 0..size.div_ceil(4) {
+                    let w = self.load_bytes(p, 4 * j as i64, (size - 4 * j).min(4));
+                    words.push(self.resize(w, Type::I32));
+                }
+                words
+            }
+            Pass::Bits(_) => vs
+                .into_iter()
+                .map(|v| {
+                    let t = self.ty(v);
+                    if t.is_float() { self.cast(CastOp::Bitcast, v, abi::bits_of(t)) } else { v }
+                })
+                .collect(),
             Pass::FloatAsInt(t) => {
                 let v = vs[0];
                 if *t == Type::F32 {

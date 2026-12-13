@@ -3,8 +3,9 @@
 
 int main(void) {
     puts("hello from puts");
-    printf("%d %u %ld %lld %x %o %c %s %5d|%-5d|%05d %%\n", -42, 42u, -1234567890123L, 99LL, 255, 8, 'z', "str", 7, 7,
-           7);
+    /* A `long` that fits its 32 bits on every target, and a `long long`. */
+    printf("%d %u %ld %lld %x %o %c %s %5d|%-5d|%05d %%\n", -42, 42u, -1234567890L, -1234567890123LL, 255, 8, 'z', "str",
+           7, 7, 7);
     char buf[64];
     int n = sprintf(buf, "%s-%d-%s", "a", 12, "b");
     printf("sprintf %s %d\n", buf, n);

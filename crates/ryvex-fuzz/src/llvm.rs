@@ -128,7 +128,7 @@ impl Machine {
     }
 
     /// Whether its pointers have 32 bits (i686, RISC-V 32, ARMv7): `long` and
-    /// `size_t` too, and LLVM IR is not imported for it.
+    /// `size_t` too.
     pub fn ilp32(&self) -> bool {
         self.arch.pointer_bits() == 32
     }
@@ -242,12 +242,6 @@ fn system32() -> Module {
         );
     }
     parse::module(&text).expect("the system functions of 32 bits parse")
-}
-
-/// The builds of a machine among `builds`: no import of LLVM IR for the
-/// targets of 32 bits, whose modules the importer does not write.
-fn builds_on(builds: &[Build], m: &Machine) -> Vec<Build> {
-    builds.iter().copied().filter(|b| !(m.ilp32() && matches!(b, Build::Imported(_)))).collect()
 }
 
 /// How a program is built.
@@ -458,7 +452,11 @@ fn ryvex_module(
             let _ = std::fs::remove_file(&ll);
             let mut module = catching("ryvex-llvm", || ryvex_llvm::import(&text, m.arch))?
                 .map_err(|e| format!("ryvex-llvm refuses clang's IR: {e}"))?;
-            for f in system().functions {
+            // `write` and `exit`; the functions of 64-bit integers the
+            // backend calls come with its executable.
+            let mut system = if m.ilp32() { system32() } else { system() };
+            system.functions.retain(|f| !f.name.starts_with("__"));
+            for f in system.functions {
                 if !module.defines(&f.name) {
                     module.functions.push(f);
                 }
@@ -789,10 +787,10 @@ pub fn fuzz(opts: &Options) -> Report {
         let source = cprog::render(&refs);
         // Every build of every machine, and the sanitized build.
         let mut jobs: Vec<(usize, Build)> = vec![];
-        for (i, (m, _)) in machines.iter().enumerate() {
+        for i in 0..machines.len() {
             jobs.push((i, Build::Clang(Level::O0)));
             jobs.push((i, Build::Clang(Level::O2)));
-            jobs.extend(builds_on(&builds, m).into_iter().map(|b| (i, b)));
+            jobs.extend(builds.iter().map(|&b| (i, b)));
         }
         let results = par_map(&jobs, opts.jobs, |&(i, b)| {
             let (m, tools) = &machines[i];
@@ -806,7 +804,7 @@ pub fn fuzz(opts: &Options) -> Report {
         // The programs to look at one by one: those whose references
         // disagree (the generator), those a build of RYVEX makes differ.
         let mut suspects: Vec<(usize, Option<Build>, usize)> = vec![];
-        for (i, (m, _)) in machines.iter().enumerate() {
+        for i in 0..machines.len() {
             let get = |b: Build| &results[jobs.iter().position(|j| *j == (i, b)).expect("a job")];
             let (o0, o2) = (get(Build::Clang(Level::O0)), get(Build::Clang(Level::O2)));
             let all = || (0..programs.len()).collect::<Vec<usize>>();
@@ -827,7 +825,7 @@ pub fn fuzz(opts: &Options) -> Report {
             bad_refs.sort();
             bad_refs.dedup();
             suspects.extend(bad_refs.iter().map(|&p| (i, None, p)));
-            for b in builds_on(&builds, m) {
+            for &b in &builds {
                 let got = get(b);
                 if got == o0 {
                     continue;
@@ -859,7 +857,7 @@ pub fn fuzz(opts: &Options) -> Report {
         }
         // A build whose batch differs while no program alone does.
         for (i, (m, _)) in machines.iter().enumerate() {
-            for b in builds_on(&builds, m) {
+            for &b in &builds {
                 let get = |b: Build| &results[jobs.iter().position(|j| *j == (i, b)).expect("a job")];
                 let found =
                     new.iter().any(|f| f.machine == m.name && (f.build == b || f.culprit == Culprit::Generator));
@@ -884,7 +882,7 @@ pub fn fuzz(opts: &Options) -> Report {
         }
         // The programs that agree, by machine and build.
         for (m, _) in &machines {
-            for b in builds_on(&builds, m) {
+            for &b in &builds {
                 let bad = chunk
                     .iter()
                     .filter(|&&seed| {
@@ -1112,7 +1110,7 @@ pub fn compare_file(source: &str, m: &'static Machine, opts: &Options) -> Result
     if host.is_some() {
         builds.push(Build::Sanitized);
     }
-    builds.extend(builds_on(&opts.builds(), m));
+    builds.extend(opts.builds());
     Ok(builds
         .into_iter()
         .map(|b| {
