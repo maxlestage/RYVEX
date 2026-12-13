@@ -142,11 +142,10 @@ Options of build:
 
 Incremental builds: with a lifetime, the store of RYVEX_HOME keeps the work of
 the optimizer on each function and the machine code of each function (every
-target: the ELF ones of 64 and 32 bits, macOS, Windows), keyed by the function
+target: the ELF ones of 64 and 32 bits, macOS, Windows, and wasm32, whose
+functions are kept apart from the indices of the module), keyed by the function
 exactly as that work got it; the next build, of this project or of another,
 reuses it, and its executable is the same, byte for byte, as a clean build.
-For wasm32, whose backend compiles whole modules, a module that did not change
-is reused whole.
 A build sweeps what is past its time or over the budget (RYVEX_CACHE_MAX), once
 a minute at most (ryvex cache sweep at once); nothing past its time is reused,
 and nothing lives more than 7 days.
@@ -680,10 +679,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         explain,
     );
     if let Some(options) = distributed {
-        if debug || !crate::incremental::per_function(target) {
+        if debug {
             eprintln!(
-                "     ryvex distributed: {}: compiled here (workers compile the functions of every target but \
-                 wasm32, without -g)",
+                "     ryvex distributed: {}: compiled here with -g (the map of the code is made as it is compiled)",
                 target.name()
             );
         } else {
@@ -788,12 +786,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         // What the module calls with variable arguments is in the keys of
         // the code of its functions.
         incremental.run(|| llvm_program(&m, &variadic, target, object)).map_err(|e| e.0)?
-    } else if crate::incremental::per_function(target) {
-        linked(&mut || incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0))?
     } else {
-        let options = format!("object={object}");
-        incremental
-            .whole(&m, options.as_bytes(), || crate::targets::compile_for(&m, target, object).map_err(|e| e.0))?
+        linked(&mut || incremental.run(|| crate::targets::compile_for(&m, target, object)).map_err(|e| e.0))?
     };
     std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     if !object && arch != ryvex_codegen::Arch::Wasm32 {

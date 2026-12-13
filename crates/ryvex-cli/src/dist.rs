@@ -5,16 +5,18 @@
 //! The build reads and optimizes the whole module here: the optimizer works
 //! on the module (inlining decides on all of it at -O2), so it stays in one
 //! place. What is spread is what comes next, the machine code of each
-//! function. The ELF backends already look up the code of each function in
+//! function. The backends already look up the code of each function in
 //! the cache of an incremental build ([`ryvex_codegen::reuse`]), under a key
 //! that is everything its compilation reads; before they compile, they now
 //! say which keys they will look up ([`ryvex_ir::reuse::Cache::prefetch`]).
 //! The cache of a distributed build answers by sending the functions that
 //! no earlier build kept to the workers, in batches balanced by size, and
 //! keeps what comes back. The backend then finds each function compiled,
-//! and makes the object as always. A function that comes back from no
-//! worker (a worker refused, failed, died or did not answer in time) is
-//! compiled here, as without workers.
+//! and makes the object as always (for WebAssembly, a worker returns the
+//! body of each function with its references to the module, which the
+//! build writes as it puts the module together). A function that comes
+//! back from no worker (a worker refused, failed, died or did not answer in
+//! time) is compiled here, as without workers.
 //!
 //! What a worker gets for a batch is self-contained: the canonical binary
 //! form ([`ryvex_ir::binary`]) of a module that holds the functions of the
@@ -69,7 +71,7 @@ A build sends the functions of a module to workers:
 
 --jobs N adds N workers in threads of the build itself. The module is
 optimized where the build runs; the workers compile the machine code of its
-functions (every target but wasm32), in batches balanced by size, and the
+functions (for wasm32, their bodies), in batches balanced by size, and the
 build gathers it: the executable is the same, byte for byte, as a build
 without workers. What no worker returns (refused, failed, too slow: 120 s by
 default) is compiled where the build runs. Functions an earlier build kept in

@@ -27,10 +27,18 @@
 //! has no such nesting: it is run by a dispatch loop instead, a `loop` around
 //! one `block` per basic block and a `br_table` on a local that holds the
 //! number of the next block to run.
+//!
+//! The body does not depend on the rest of the module but through the
+//! signatures of the functions it calls: what it reads of the module (the
+//! index of a function, of an import, of a function type, the address of a
+//! data object, the lowest address of the stack, the global of a further
+//! result) is a reference ([`ryvex_codegen::RelocKind`]'s `Wasm` kinds),
+//! written when the module is put together. A body is so kept from one build
+//! to the next ([`ryvex_codegen::reuse`]) whatever else changed.
 
 use crate::encode::{FuncType, ValType, op, sleb, uleb};
-use crate::{Ctx, valtype};
-use ryvex_codegen::{Error, Result};
+use crate::{Ctx, SP_GLOBAL, valtype};
+use ryvex_codegen::{CodeReloc, CompiledFunction, Error, RelocKind, Result};
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::*;
 use std::collections::HashMap;
@@ -59,7 +67,8 @@ struct Frame {
 }
 
 struct Emitter<'a, 'm> {
-    cx: &'a mut Ctx<'m>,
+    /// The functions of the module, by name: the signatures of the callees.
+    defined: &'a HashMap<&'m str, &'m Function>,
     f: &'m Function,
     cfg: Cfg,
     dom: DomTree,
@@ -85,6 +94,8 @@ struct Emitter<'a, 'm> {
     /// The `result` instructions that follow each call, by result number.
     results_of: HashMap<Value, Vec<(u32, Value)>>,
     scratch: HashMap<ValType, u32>,
+    /// The references to the module, at their offsets in `code`.
+    relocs: Vec<CodeReloc>,
 }
 
 /// The wasm results of a function of the IR: its result, then the others.
@@ -160,8 +171,11 @@ fn narrow(t: Type) -> bool {
 }
 
 /// Translates a function: the encoded locals and code of its entry in the
-/// code section, without the size before it.
-pub(crate) fn compile<'m>(cx: &mut Ctx<'m>, f: &'m Function, exported: bool) -> Result<Vec<u8>> {
+/// code section, without the size before it, and the references to the
+/// module it holds (written by [`crate::resolve`]). `defined` holds the
+/// functions of the module, by name.
+pub(crate) fn compile<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Function) -> Result<CompiledFunction> {
+    let exported = f.linkage == Linkage::Export || f.name == "main";
     ryvex_codegen::unwind::refuse(f, "WebAssembly")?;
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
@@ -180,7 +194,7 @@ pub(crate) fn compile<'m>(cx: &mut Ctx<'m>, f: &'m Function, exported: bool) -> 
         }
     }
     let mut e = Emitter {
-        cx,
+        defined,
         f,
         cfg,
         dom,
@@ -197,6 +211,7 @@ pub(crate) fn compile<'m>(cx: &mut Ctx<'m>, f: &'m Function, exported: bool) -> 
         extra_ret_locals: vec![],
         results_of: call_results(f),
         scratch: HashMap::new(),
+        relocs: vec![],
     };
     e.assign_locals();
     e.prologue(exported);
@@ -222,11 +237,51 @@ pub(crate) fn compile<'m>(cx: &mut Ctx<'m>, f: &'m Function, exported: bool) -> 
         uleb(&mut out, count as u64);
         out.push(t.byte());
     }
+    let header = out.len() as u32;
     out.extend_from_slice(&e.code);
-    Ok(out)
+    let relocs = e.relocs.into_iter().map(|r| CodeReloc { offset: r.offset + header, ..r }).collect();
+    Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: out, relocs, align: 1 })
+}
+
+/// The name of a function type in a [`RelocKind::WasmType`] reference:
+/// `i32,i64:i32`.
+pub(crate) fn type_name(t: &FuncType) -> String {
+    let list = |types: &[ValType]| types.iter().map(|t| t.name()).collect::<Vec<_>>().join(",");
+    format!("{}:{}", list(&t.params), list(&t.results))
+}
+
+/// The function type of [`type_name`].
+pub(crate) fn parse_type(s: &str) -> Option<FuncType> {
+    let list = |s: &str| -> Option<Vec<ValType>> {
+        if s.is_empty() { Some(vec![]) } else { s.split(',').map(ValType::parse).collect() }
+    };
+    let (params, results) = s.split_once(':')?;
+    Some(FuncType { params: list(params)?, results: list(results)? })
+}
+
+/// Appends a zero of type `t`.
+pub(crate) fn zero(code: &mut Vec<u8>, t: ValType) {
+    match t {
+        ValType::I32 => code.extend_from_slice(&[op::I32_CONST, 0]),
+        ValType::I64 => code.extend_from_slice(&[op::I64_CONST, 0]),
+        ValType::F32 => {
+            code.push(op::F32_CONST);
+            code.extend_from_slice(&[0; 4]);
+        }
+        ValType::F64 => {
+            code.push(op::F64_CONST);
+            code.extend_from_slice(&[0; 8]);
+        }
+    }
 }
 
 impl Emitter<'_, '_> {
+    /// A reference to the module at the end of the code.
+    fn reloc(&mut self, kind: RelocKind, symbol: &str, addend: i64) {
+        let offset = self.code.len() as u32;
+        self.relocs.push(CodeReloc { offset, kind, symbol: symbol.to_string(), addend });
+    }
+
     fn new_local(&mut self, t: ValType) -> u32 {
         self.locals.push(t);
         self.nparams + self.locals.len() as u32 - 1
@@ -292,7 +347,7 @@ impl Emitter<'_, '_> {
         }
         let Some(frame) = &self.frame else { return };
         let (saved, fp, size, align) = (frame.saved, frame.fp, frame.size, frame.align);
-        let sp = self.cx.sp_global;
+        let sp = SP_GLOBAL;
         self.op(op::GLOBAL_GET);
         self.u(sp);
         self.op(op::LOCAL_TEE);
@@ -304,7 +359,8 @@ impl Emitter<'_, '_> {
         self.op(op::LOCAL_TEE);
         self.u(fp);
         // Below the stack: the stack overflowed.
-        self.i32c(self.cx.stack_bottom as i32);
+        self.op(op::I32_CONST);
+        self.reloc(RelocKind::WasmStackBottom, "", 0);
         self.op(op::I32_LT_U);
         self.trap_if();
         self.local_get(fp);
@@ -535,7 +591,7 @@ impl Emitter<'_, '_> {
                     let saved = frame.saved;
                     self.local_get(saved);
                     self.op(op::GLOBAL_SET);
-                    self.u(self.cx.sp_global);
+                    self.u(SP_GLOBAL);
                 }
                 if let Some(v) = v {
                     self.get(*v);
@@ -824,22 +880,22 @@ impl Emitter<'_, '_> {
                 return;
             }
             Inst::Addr(s) => {
-                let a = self.cx.symbols[s.as_str()];
-                self.i32c(a as i32);
+                self.op(op::I32_CONST);
+                self.reloc(RelocKind::WasmAddress, s, 0);
             }
             Inst::Call(callee, args, _) => {
                 for &a in args {
                     self.get(a);
                 }
                 self.op(op::CALL);
-                if let Some(&(idx, g)) = self.cx.functions.get(callee.as_str()) {
-                    self.u(idx);
+                self.reloc(RelocKind::WasmFunction, callee, 0);
+                if let Some(g) = self.defined.get(callee.as_str()) {
                     let (ret, extras) = (g.ret.is_some(), g.extra_rets.len() as u32);
                     self.take_results(v, ret, extras, false);
                 } else {
-                    let idx = self.cx.import_index[callee.as_str()];
-                    self.u(idx);
-                    let extras = self.cx.imports[idx as usize].ty.results.len().saturating_sub(1) as u32;
+                    // An import, whose signature is the one this call implies
+                    // (every call of it implies the same: see `crate::scan`).
+                    let extras = self.results_of.get(&v).and_then(|r| r.iter().map(|x| x.0).max()).unwrap_or(0);
                     self.take_results(v, ty.is_some(), extras, true);
                 }
                 return;
@@ -855,25 +911,19 @@ impl Emitter<'_, '_> {
                     params: args.iter().map(|&a| valtype(f.value_type(a))).collect(),
                     results: ty.map(valtype).into_iter().collect(),
                 };
-                let type_idx = self.cx.type_index(sig);
                 for &a in args {
                     self.get(a);
                 }
                 self.get(*p);
                 self.op(op::CALL_INDIRECT);
-                self.u(type_idx);
+                self.reloc(RelocKind::WasmType, &type_name(&sig), 0);
                 self.op(0);
                 self.take_results(v, ty.is_some(), 0, false);
                 for (n, r) in self.results_of.get(&v).cloned().unwrap_or_default() {
+                    // A `global.get` of the global of the result, or zero if
+                    // no function gives such a result.
                     let t = valtype(f.value_type(r));
-                    match self.cx.extra_globals.get(&(n, t)) {
-                        Some(&g) => {
-                            self.op(op::GLOBAL_GET);
-                            self.u(g);
-                        }
-                        // No function gives such a result.
-                        None => self.zero(t),
-                    }
+                    self.reloc(RelocKind::WasmResultGlobal, t.name(), n as i64);
                     self.set(r);
                 }
                 return;
@@ -883,12 +933,12 @@ impl Emitter<'_, '_> {
                     self.get(a);
                 }
                 self.op(op::CALL);
-                self.u(self.cx.import_index["write"]);
+                self.reloc(RelocKind::WasmImport, "write", 0);
             }
             Inst::Sys(SysOp::Exit, args) => {
                 self.get(args[0]);
                 self.op(op::CALL);
-                self.u(self.cx.import_index["exit"]);
+                self.reloc(RelocKind::WasmImport, "exit", 0);
                 self.op(op::UNREACHABLE);
                 return;
             }
@@ -943,18 +993,7 @@ impl Emitter<'_, '_> {
 
     /// Pushes a zero of type `t`.
     fn zero(&mut self, t: ValType) {
-        match t {
-            ValType::I32 => self.i32c(0),
-            ValType::I64 => self.i64c(0),
-            ValType::F32 => {
-                self.op(op::F32_CONST);
-                self.code.extend_from_slice(&[0; 4]);
-            }
-            ValType::F64 => {
-                self.op(op::F64_CONST);
-                self.code.extend_from_slice(&[0; 8]);
-            }
-        }
+        zero(&mut self.code, t);
     }
 
     /// An integer operation: on `i32` for the narrow types, which are kept

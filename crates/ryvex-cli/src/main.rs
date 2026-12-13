@@ -289,7 +289,8 @@ fn cache(home: &Home, args: Vec<String>) -> Result<ExitCode, String> {
             );
             let now = ryvex_cache::now();
             // What the entries are: targets of Cargo, the work of `ryvex ir
-            // build` on functions (opt, code), whole modules, fingerprints.
+            // build` on functions (opt, code), together for each file
+            // (bundle), whole modules (of earlier versions), fingerprints.
             let mut kinds: std::collections::BTreeMap<&str, (usize, u64)> = std::collections::BTreeMap::new();
             for e in &entries {
                 let kind = kinds.entry(e.meta.label.split(' ').next().unwrap_or("")).or_default();
@@ -302,6 +303,7 @@ fn cache(home: &Home, args: Vec<String>) -> Result<ExitCode, String> {
                     "code" => "the machine code of a function",
                     "module" => "a module compiled whole",
                     "prints" => "the fingerprints of the last build of a file",
+                    "bundle" => "the opt and code entries the last build of a file used, together",
                     "target" => "a target of Cargo",
                     _ => "",
                 };

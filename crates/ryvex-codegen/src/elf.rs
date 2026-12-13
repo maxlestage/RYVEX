@@ -970,6 +970,14 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
             word(buf, &|w| (w & 0x8000_0000) | (rel as u32 & 0x7fff_ffff))
         }
         RelocKind::ArmNone => {}
+        RelocKind::WasmFunction
+        | RelocKind::WasmImport
+        | RelocKind::WasmType
+        | RelocKind::WasmAddress
+        | RelocKind::WasmStackBottom
+        | RelocKind::WasmResultGlobal => {
+            return Err(Error(format!("relocation {kind:?} is written by the WebAssembly backend only")));
+        }
     }
     Ok(())
 }

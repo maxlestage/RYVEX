@@ -26,9 +26,6 @@ pub enum Stage {
     Optimize,
     /// The machine code of one function.
     Code,
-    /// What a whole module becomes, for the targets whose code is not kept
-    /// function by function.
-    Module,
 }
 
 impl Stage {
@@ -36,7 +33,6 @@ impl Stage {
         match self {
             Stage::Optimize => "opt",
             Stage::Code => "code",
-            Stage::Module => "module",
         }
     }
 }

@@ -34,10 +34,13 @@
 //! the unwinding information of each function, a data object of its own,
 //! is kept with its code ([`Reuse::with_data`]).
 //!
-//! The backend of WebAssembly compiles whole modules (the code of a function
-//! holds the indices of the functions it calls and the addresses of the data
-//! in the memory of the module): a build keeps what it makes module by
-//! module.
+//! The backend of WebAssembly keeps the body of each function, without
+//! what it reads of the rest of the module: the indices of the functions it
+//! calls, of the imports and of the function types, the addresses of the
+//! data and of the stack, the globals of further results are references of
+//! the `Wasm` kinds of [`RelocKind`], written when the module is put
+//! together. Its key is that of the other backends: the function, and the
+//! signatures of the functions it names, which the code of a call reads.
 
 use crate::unwind::{CallSite, Cfi, Pad, Unwind};
 use crate::{CompiledFunction, Error, RelocKind, Result};
@@ -217,6 +220,22 @@ impl<'m> Reuse<'m> {
         let (code, data) = compile()?;
         self.keep(&key, f, &encode_parts(&code, None, Some(&data)));
         Ok((code, data))
+    }
+
+    /// The code of `f`, if an earlier build kept it, for a backend without
+    /// tables of unwinding that compiles elsewhere than on this thread (the
+    /// cache is that of the thread that builds): with the key under which
+    /// [`Reuse::keep_plain`] keeps what it compiles instead. `None` without
+    /// a cache.
+    pub fn find_plain(&self, f: &Function) -> Option<(String, Option<CompiledFunction>)> {
+        let (key, found) = self.lookup(f)?;
+        Some((key, found.and_then(|(code, extra)| matches!(extra, Extra::None).then_some(code))))
+    }
+
+    /// Keeps the code of `f`, compiled because [`Reuse::find_plain`] found
+    /// none under `key`.
+    pub fn keep_plain(&self, key: &str, f: &Function, code: &CompiledFunction) {
+        self.keep(key, f, &encode_parts(code, None, None));
     }
 
     /// The code of `f`, for a backend without tables of unwinding.

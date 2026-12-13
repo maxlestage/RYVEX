@@ -12,15 +12,18 @@
 //! the store keeps, for that long and within its budget:
 //!
 //! - the work of the optimizer on each function (`opt` entries), and the
-//!   machine code of each function for every target but WebAssembly (`code`
-//!   entries), keyed by the function exactly as it is given to that work (see
-//!   [`ryvex_ir::reuse`]): a build reuses only what it would have computed,
-//!   and the executable is the same, byte for byte, as a clean build;
-//! - what a whole module becomes, for the target whose backend works module
-//!   by module (WebAssembly: `module` entries);
+//!   machine code of each function for every target (`code` entries; for
+//!   WebAssembly, the body of the function), keyed by the function exactly as
+//!   it is given to that work (see [`ryvex_ir::reuse`]): a build reuses only
+//!   what it would have computed, and the executable is the same, byte for
+//!   byte, as a clean build;
 //! - the fingerprints of the last build of each file, for each target and
 //!   level (`prints` entries), against which the next build predicts what it
-//!   will compile again (see [`ryvex_ir::fingerprint`]).
+//!   will compile again (see [`ryvex_ir::fingerprint`]);
+//! - the `opt` and `code` entries the last build of each file, for each
+//!   target and level, used, together in one entry (`bundle` entries, see
+//!   [`Bundle`]): the next build reads that one, not one entry for each
+//!   function.
 //!
 //! The store is that of `RYVEX_HOME` (`~/.ryvex`): projects built in the same
 //! window share what they have in common. A command sweeps it after it
@@ -35,7 +38,7 @@ use ryvex_ir::binary::{Reader, Writer};
 use ryvex_ir::fingerprint::{self, Prints, Settings};
 use ryvex_ir::reuse::{self, Cache, Stage};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
@@ -48,7 +51,45 @@ struct Stats {
     /// For each function whose machine code was asked for: its key in the
     /// store, and whether it was reused.
     code: BTreeMap<String, (String, bool)>,
-    module_reused: Option<bool>,
+}
+
+/// The work of the optimizer and the machine code the last build of a file
+/// (for a target and a level) used, kept together for the next build of it:
+/// the entries of the store, by their keys there. A build of a module of
+/// many functions reads this one entry instead of an entry for each
+/// function (three files each: its meta, read and written again, and its
+/// data), which made a build of a module that did not change slower than
+/// one that reused the whole module. Keyed as in the store, with the salt of
+/// this RYVEX, it holds only what the store would give.
+#[derive(Default)]
+struct Bundle(HashMap<String, Vec<u8>>);
+
+impl Bundle {
+    fn to_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.uint(entries.len() as u64);
+        for (key, bytes) in entries {
+            w.str(key);
+            w.raw(bytes);
+        }
+        w.bytes
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Option<Bundle> {
+        let r = &mut Reader::new(bytes);
+        let n = r.count().ok()?;
+        let mut entries = HashMap::with_capacity(n);
+        for _ in 0..n {
+            let key = r.str().ok()?;
+            entries.insert(key, r.raw().ok()?.to_vec());
+        }
+        r.at_end().then_some(Bundle(entries))
+    }
+}
+
+/// The key of the bundle of a build ([`Bundle`]).
+fn bundle_key(build: &Build) -> String {
+    record_key_of(build, "bundle")
 }
 
 /// The store, as the optimizer and the backends see it.
@@ -59,18 +100,57 @@ struct StoreCache {
     salt: String,
     now: u64,
     stats: RefCell<Stats>,
+    /// What the last build of the file used.
+    bundle: Bundle,
+    /// The keys of the entries this build used, and the bytes of those the
+    /// bundle does not hold.
+    used: RefCell<HashMap<String, Option<Vec<u8>>>>,
 }
 
 impl StoreCache {
     fn full_key(&self, stage: Stage, key: &str) -> String {
         reuse::key(&[self.salt.as_bytes(), stage.name().as_bytes(), key.as_bytes()])
     }
+
+    /// Whether the entry of `key` is kept, in the bundle or in the store,
+    /// without using it.
+    fn holds(&self, full: &str) -> bool {
+        self.bundle.0.contains_key(full) || self.store.contains(full, self.now)
+    }
+
+    /// Keeps the entries this build used for the next build of the file,
+    /// unless they are those the bundle holds already.
+    fn keep_bundle(&self, key: &str, label: &str) {
+        let used = self.used.borrow();
+        if used.len() == self.bundle.0.len() && used.keys().all(|k| self.bundle.0.contains_key(k)) {
+            return;
+        }
+        let mut entries: Vec<(&str, &[u8])> = used
+            .iter()
+            .filter_map(|(k, bytes)| Some((k.as_str(), bytes.as_deref().or(self.bundle.0.get(k).map(Vec::as_slice))?)))
+            .collect();
+        entries.sort_unstable_by_key(|e| e.0);
+        // A store that cannot be written makes the build slower, not wrong.
+        let _ = self.store.put_bytes(key, &Bundle::to_bytes(&entries), label, &self.policy, self.now);
+    }
 }
 
 impl Cache for StoreCache {
     fn get(&self, stage: Stage, name: &str, key: &str) -> Option<Vec<u8>> {
         let full = self.full_key(stage, key);
-        let found = self.store.get_bytes(&full, &self.policy, self.now);
+        let found = match self.bundle.0.get(&full) {
+            Some(bytes) => {
+                self.used.borrow_mut().insert(full.clone(), None);
+                Some(bytes.clone())
+            }
+            None => {
+                let found = self.store.get_bytes(&full, &self.policy, self.now);
+                if let Some(bytes) = &found {
+                    self.used.borrow_mut().insert(full.clone(), Some(bytes.clone()));
+                }
+                found
+            }
+        };
         let mut stats = self.stats.borrow_mut();
         match stage {
             Stage::Optimize if found.is_some() => stats.opt_reused += 1,
@@ -78,7 +158,6 @@ impl Cache for StoreCache {
             Stage::Code => {
                 stats.code.insert(name.to_string(), (full, found.is_some()));
             }
-            Stage::Module => stats.module_reused = Some(found.is_some()),
         }
         found
     }
@@ -91,6 +170,7 @@ impl Cache for StoreCache {
         let label = format!("{} @{name}", stage.name());
         // A store that cannot be written makes the build slower, not wrong.
         let _ = self.store.put_bytes(&full, value, &label, &self.policy, self.now);
+        self.used.borrow_mut().insert(full, Some(value.to_vec()));
     }
 }
 
@@ -140,7 +220,7 @@ impl Cache for DistCache {
             let remote = self.remote.borrow();
             for (i, key) in wanted {
                 let kept = remote.contains_key(key)
-                    || self.store.as_ref().is_some_and(|s| s.store.contains(&s.full_key(Stage::Code, key), s.now));
+                    || self.store.as_ref().is_some_and(|s| s.holds(&s.full_key(Stage::Code, key)));
                 if kept {
                     cached += 1;
                 } else {
@@ -229,15 +309,13 @@ impl Build<'_> {
 }
 
 /// Whether the backend of a target keeps the machine code of each function
-/// ([`ryvex_codegen::reuse`]): every target but wasm32, whose backend
-/// compiles whole modules: the ELF targets of 64 bits and of 32 (i686,
-/// RISC-V 32, ARMv7), macOS and Windows (x86-64, ARM64).
+/// ([`ryvex_codegen::reuse`]): every target RYVEX generates code for, the
+/// ELF targets of 64 bits and of 32 (i686, RISC-V 32, ARMv7), macOS and
+/// Windows (x86-64, ARM64), and wasm32 (the body of each function, its
+/// references to the module written when the module is put together).
 pub fn per_function(target: ryvex_codegen::Target) -> bool {
     use ryvex_codegen::{Arch, Os};
-    match target.os {
-        Os::Linux => target.arch != Arch::Wasm32,
-        Os::Macos | Os::Windows => matches!(target.arch, Arch::X86_64 | Arch::Aarch64),
-    }
+    target.arch == Arch::Wasm32 || target.os == Os::Linux || matches!(target.arch, Arch::X86_64 | Arch::Aarch64)
 }
 
 /// What the last build kept: its fingerprints, and the key of the machine
@@ -276,6 +354,12 @@ impl Last {
     }
 }
 
+/// The key of what the last build of a file, for a target and level, said
+/// of `what`.
+fn record_key_of(build: &Build, what: &str) -> String {
+    reuse::key(&[b"record", what.as_bytes(), build.prints_key().as_bytes()])
+}
+
 /// A function the predictor expects to compile again, and why.
 struct Expected {
     name: String,
@@ -292,7 +376,9 @@ struct Forecast {
     no_history: Option<String>,
 }
 
-fn forecast(last: Option<&Last>, now: &Prints, store: &Store, per_function: bool, at: u64) -> Forecast {
+/// What the predictor says, against what the last build kept: `kept` tells
+/// whether the entry of a key is still there.
+fn forecast(last: Option<&Last>, now: &Prints, kept: &dyn Fn(&str) -> bool) -> Forecast {
     let Some(last) = last else {
         return Forecast {
             again: vec![],
@@ -307,12 +393,8 @@ fn forecast(last: Option<&Last>, now: &Prints, store: &Store, per_function: bool
             again.push(Expected { name: p.name, reasons: p.reasons });
             continue;
         }
-        if !per_function {
-            reused.push(p.name);
-            continue;
-        }
         match last.code.get(&p.name) {
-            Some(key) if store.contains(key, at) => reused.push(p.name),
+            Some(key) if kept(key) => reused.push(p.name),
             Some(_) => again.push(Expected {
                 name: p.name,
                 reasons: vec!["unchanged, but its machine code is no longer in the cache".into()],
@@ -423,7 +505,12 @@ impl<'a> Incremental<'a> {
         let now = ryvex_cache::now();
         let cache = policy.retention.keeps().then(|| {
             let store = Store::open(home.store_dir());
-            Rc::new(StoreCache { store, policy, salt: salt(), now, stats: RefCell::new(Stats::default()) })
+            let bundle = store
+                .get_bytes(&bundle_key(&build), &policy, now)
+                .and_then(|b| Bundle::from_bytes(&b))
+                .unwrap_or_default();
+            let (stats, used) = (RefCell::new(Stats::default()), RefCell::new(HashMap::new()));
+            Rc::new(StoreCache { store, policy, salt: salt(), now, stats, bundle, used })
         });
         Incremental {
             build,
@@ -460,7 +547,11 @@ impl<'a> Incremental<'a> {
             _ => fingerprint::module(m, &build.settings()),
         };
         if self.opening.explain {
-            let f = forecast(last.as_ref(), &prints, store, per_function(build.target), now);
+            let kept = |key: &str| match &self.cache {
+                Some(cache) => cache.holds(key),
+                None => store.contains(key, now),
+            };
+            let f = forecast(last.as_ref(), &prints, &kept);
             print_forecast(&f, build, prints.functions.len(), policy);
             self.forecast = Some(f);
         }
@@ -510,7 +601,7 @@ impl<'a> Incremental<'a> {
     /// The key of what the last build of this file, target and level said
     /// of `what`.
     fn record_key(&self, what: &str) -> String {
-        reuse::key(&[b"record", what.as_bytes(), self.build.prints_key().as_bytes()])
+        record_key_of(&self.build, what)
     }
 
     /// What the last build of this file, target and level kept of `what`
@@ -557,25 +648,6 @@ impl<'a> Incremental<'a> {
         }
     }
 
-    /// Compiles a module whose backend works module by module, or takes
-    /// what an earlier build made of the same module for the same target.
-    /// `options` is what else the output depends on.
-    pub fn whole(
-        &self,
-        m: &ryvex_ir::Module,
-        options: &[u8],
-        compile: impl FnOnce() -> Result<Vec<u8>, String>,
-    ) -> Result<Vec<u8>, String> {
-        let Some(cache) = &self.cache else { return compile() };
-        let key = reuse::key(&[b"module", self.build.target.name().as_bytes(), options, &ryvex_ir::binary::module(m)]);
-        if let Some(bytes) = cache.get(Stage::Module, "module", &key) {
-            return Ok(bytes);
-        }
-        let bytes = compile()?;
-        cache.put(Stage::Module, "module", &key, &bytes);
-        Ok(bytes)
-    }
-
     /// Ends the build: keeps the fingerprints for the next one, says what
     /// was reused, sweeps the store (when it was not swept in the last
     /// minute, and [`Opening::sweep`] asks it).
@@ -607,25 +679,18 @@ impl<'a> Incremental<'a> {
                 now,
             );
         }
+        cache.keep_bundle(&bundle_key(&self.build), &format!("bundle {}", self.build.file));
         let (compiled, reused): (Vec<_>, Vec<_>) = stats.code.iter().partition(|(_, (_, r))| !r);
         let optimizer = if self.optimized_whole {
             "the module reused whole".to_string()
         } else {
             format!("{} reused, {} done", stats.opt_reused, stats.opt_done)
         };
-        let mut line = if per_function(self.build.target) {
-            format!(
-                "machine code: {} reused, {} compiled · optimizer: {optimizer}",
-                functions(reused.len()),
-                compiled.len(),
-            )
-        } else {
-            format!(
-                "{}: the module {} (its backend works module by module) · optimizer: {optimizer}",
-                self.build.target.name(),
-                if stats.module_reused == Some(true) { "was reused" } else { "was compiled" },
-            )
-        };
+        let mut line = format!(
+            "machine code: {} reused, {} compiled · optimizer: {optimizer}",
+            functions(reused.len()),
+            compiled.len(),
+        );
         if let Some(reused) = self.front_end {
             line = format!("front-end: {} · {line}", if reused { "reused" } else { "parsed and lowered" });
         }
@@ -636,7 +701,6 @@ impl<'a> Incremental<'a> {
         if explain
             && let Some(f) = &self.forecast
             && f.no_history.is_none()
-            && per_function(self.build.target)
         {
             let expected: std::collections::HashSet<&str> = f.again.iter().map(|e| e.name.as_str()).collect();
             let surprise: Vec<String> = compiled
@@ -696,13 +760,11 @@ pub fn predict(build: Build, m: &ryvex_ir::Module, policy: &Policy) {
     let now = ryvex_cache::now();
     let prints = fingerprint::module(m, &build.settings());
     let last = store.get_bytes(&build.prints_key(), policy, now).and_then(|bytes| Last::from_bytes(&bytes));
-    let f = forecast(last.as_ref(), &prints, &store, per_function(build.target), now);
+    let bundle = match &last {
+        Some(_) => store.get_bytes(&bundle_key(&build), policy, now).and_then(|b| Bundle::from_bytes(&b)),
+        None => None,
+    };
+    let kept = |key: &str| bundle.as_ref().is_some_and(|b| b.0.contains_key(key)) || store.contains(key, now);
+    let f = forecast(last.as_ref(), &prints, &kept);
     print_forecast(&f, &build, prints.functions.len(), policy);
-    if !per_function(build.target) && f.no_history.is_none() {
-        eprintln!(
-            "  {}: its backend compiles whole modules: when anything changes, the whole module is compiled again \
-             (the work of the optimizer on the unchanged functions is still reused)",
-            build.target.name()
-        );
-    }
 }

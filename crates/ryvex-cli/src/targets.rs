@@ -39,31 +39,31 @@ pub fn compile(m: &Module, arch: Arch, object: bool) -> Result<Vec<u8>> {
 
 /// Compiles the functions of a module for a target, as an object would
 /// hold them, without writing the object: what a worker of a distributed
-/// build does ([`crate::dist`]), for the backends that compile function by
-/// function (every one but WebAssembly's).
+/// build does ([`crate::dist`]). For WebAssembly, the bodies of the
+/// functions, with their references to the module (no object is written of
+/// them: the module is put together from them).
 pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Object> {
-    let arch = target.arch;
-    match (target.os, arch) {
-        (Os::Linux, _) => {}
-        (Os::Macos | Os::Windows, Arch::X86_64) => return ryvex_x64::X64.compile_for(m, target.os),
-        (Os::Macos | Os::Windows, Arch::Aarch64) => return ryvex_a64::A64.compile_for(m, target.os),
-        _ => return Err(Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
-    }
-    match arch {
-        Arch::X86_64 => ryvex_x64::X64.compile(m),
-        Arch::Aarch64 => ryvex_a64::A64.compile(m),
-        Arch::Riscv64 => ryvex_rv64::Rv64.compile(m),
-        Arch::Loongarch64 => ryvex_la64::La64.compile(m),
-        Arch::Ppc64le => ryvex_ppc64::Ppc64.compile(m),
-        Arch::Ppc64 => ryvex_ppc64::Ppc64be.compile(m),
-        Arch::Mips64el => ryvex_mips64::Mips64el.compile(m),
-        Arch::Mips64 => ryvex_mips64::Mips64.compile(m),
-        Arch::S390x => ryvex_s390x::S390x.compile(m),
-        Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
-        Arch::I686 => ryvex_x86::I686.compile(m),
-        Arch::Riscv32 => ryvex_rv32::Rv32.compile(m),
-        Arch::Armv7 => ryvex_armv7::Armv7.compile(m),
-        Arch::Wasm32 => Err(Error(format!("{}: not compiled function by function", arch.name()))),
+    let (os, arch) = (target.os, target.arch);
+    match (os, arch) {
+        (_, Arch::Wasm32) => {
+            Ok(ryvex_codegen::Object { arch, os, functions: ryvex_wasm::compile_functions(m)?, data: vec![] })
+        }
+        (Os::Macos | Os::Windows, Arch::X86_64) => ryvex_x64::X64.compile_for(m, os),
+        (Os::Macos | Os::Windows, Arch::Aarch64) => ryvex_a64::A64.compile_for(m, os),
+        (Os::Linux, Arch::X86_64) => ryvex_x64::X64.compile(m),
+        (Os::Linux, Arch::Aarch64) => ryvex_a64::A64.compile(m),
+        (Os::Linux, Arch::Riscv64) => ryvex_rv64::Rv64.compile(m),
+        (Os::Linux, Arch::Loongarch64) => ryvex_la64::La64.compile(m),
+        (Os::Linux, Arch::Ppc64le) => ryvex_ppc64::Ppc64.compile(m),
+        (Os::Linux, Arch::Ppc64) => ryvex_ppc64::Ppc64be.compile(m),
+        (Os::Linux, Arch::Mips64el) => ryvex_mips64::Mips64el.compile(m),
+        (Os::Linux, Arch::Mips64) => ryvex_mips64::Mips64.compile(m),
+        (Os::Linux, Arch::S390x) => ryvex_s390x::S390x.compile(m),
+        (Os::Linux, Arch::Sparc64) => ryvex_sparc64::Sparc64.compile(m),
+        (Os::Linux, Arch::I686) => ryvex_x86::I686.compile(m),
+        (Os::Linux, Arch::Riscv32) => ryvex_rv32::Rv32.compile(m),
+        (Os::Linux, Arch::Armv7) => ryvex_armv7::Armv7.compile(m),
+        _ => Err(Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
     }
 }
 

@@ -3,8 +3,8 @@
 //! names the functions to compile again, the build reuses the machine code
 //! of the others, and the executable is the same, byte for byte, as a clean
 //! build of the edited module, and gives the same result when it runs
-//! (x86-64 and i686 natively; AArch64, RISC-V, ARMv7 under qemu, when it is
-//! installed).
+//! (x86-64 and i686 natively; AArch64, RISC-V, ARMv7 under qemu, wasm32 in
+//! Node.js, when they are installed).
 //! And the caches destroy themselves: the default keeps nothing, a lifetime
 //! ends, nothing lives more than 7 days.
 
@@ -105,9 +105,16 @@ fn qemu_of(arch: &str) -> String {
 }
 
 /// Runs an executable of `arch` (its standard input empty): natively on this
-/// host (i686 on x86-64 too), else under qemu. `None` when nothing here runs
-/// it.
+/// host (i686 on x86-64 too), else under qemu; a module of wasm32 in Node.js,
+/// with the host functions of the harness of `ryvex-fuzz`. `None` when
+/// nothing here runs it.
 fn execute(exe: &Path, arch: &str) -> Option<Vec<u8>> {
+    if arch == "wasm32" {
+        let node = ryvex_fuzz::run::Target::by_name("wasm32").filter(|t| t.available())?;
+        let (mut ran, status) = node.run(&std::fs::read(exe).unwrap(), std::time::Duration::from_secs(60));
+        ran.extend_from_slice(format!("\nstatus {status:?}").as_bytes());
+        return Some(ran);
+    }
     let linux = cfg!(target_os = "linux");
     let here = std::env::consts::ARCH;
     let native = linux && (here == arch || (arch == "i686" && here == "x86_64"));
@@ -223,7 +230,7 @@ fn incremental_build(arch: &str) {
             let first = execute(&d.join("first"), arch).unwrap();
             assert_eq!(written(first), expected(3), "{arch}: the first executable");
         }
-        None => eprintln!("{arch}: no qemu here, the executables are compared, not run"),
+        None => eprintln!("{arch}: nothing here runs it, the executables are compared, not run"),
     }
 
     // The default policy, ephemeral, leaves nothing in the clean home.
@@ -271,6 +278,13 @@ fn an_edit_recompiles_only_what_it_touches_armv7() {
     incremental_build("armv7");
 }
 
+/// WebAssembly keeps the body of each function, its indices and addresses
+/// written when the module is put together.
+#[test]
+fn an_edit_recompiles_only_what_it_touches_wasm32() {
+    incremental_build("wasm32");
+}
+
 /// macOS (linked by ld64.lld, when it is here) and Windows keep the code of
 /// each function: compared, not run.
 #[test]
@@ -305,25 +319,29 @@ fn helpers(bias: u64) -> String {
 }
 
 /// The random programs of `ryvex-fuzz` (in one module, which runs them all)
-/// and [`helpers`].
-fn fuzzed(bias: u64) -> String {
+/// and [`helpers`]. For wasm32, which has no `sys read`, the programs read
+/// with the host function of the harness of `ryvex-fuzz`.
+fn fuzzed(bias: u64, arch: &str) -> String {
     let programs: Vec<_> = (0..12u64).map(ryvex_fuzz::generate).collect();
-    let m = ryvex_fuzz::combine(&programs.iter().collect::<Vec<_>>());
+    let m = ryvex_fuzz::combine(&programs.iter().collect::<Vec<_>>()).to_string();
+    let m = if arch == "wasm32" { m.replace("sys read(", "call @fuzz_read(") } else { m };
     format!("{m}\n{}", helpers(bias))
 }
 
 /// i686, RISC-V 32 and ARMv7 keep the code of each function, the functions
-/// the backend adds included: a clean build, the first build with a cache,
-/// the next and the build after an edit of one function give the same
-/// objects and executables, byte for byte, at -O0 and -O2, and the
-/// executables do the same.
+/// the backend adds included, and wasm32 the body of each function: a clean
+/// build, the first build with a cache, the next and the build after an
+/// edit of one function give the same objects and executables (modules),
+/// byte for byte, at -O0 and -O2, and the executables do the same.
 #[test]
 fn the_targets_of_32_bits_reuse_function_by_function() {
-    for arch in ["i686", "riscv32", "armv7"] {
+    for arch in ["i686", "riscv32", "armv7", "wasm32"] {
         let dir = TempDir::new(&format!("fuzz-{arch}"));
         let d = &dir.0;
         for level in ["-O0", "-O2"] {
-            for object in [false, true] {
+            // A module of wasm32 is one, object or not.
+            let objects: &[bool] = if arch == "wasm32" { &[false] } else { &[false, true] };
+            for &object in objects {
                 let home = d.join(format!("home{level}{object}"));
                 let clean_home = d.join("clean-home");
                 let build = |home: &Path, out: &str, cache: bool| {
@@ -338,7 +356,7 @@ fn the_targets_of_32_bits_reuse_function_by_function() {
                     (std::fs::read(d.join(out)).unwrap(), err)
                 };
                 let what = format!("{arch} {level} object={object}");
-                std::fs::write(d.join("prog.ry-ir"), fuzzed(1)).unwrap();
+                std::fs::write(d.join("prog.ry-ir"), fuzzed(1, arch)).unwrap();
                 let (clean, _) = build(&clean_home, "clean", false);
                 let (cold, err) = build(&home, "cold", true);
                 let (reused, total) = reuse_counts(&err);
@@ -349,7 +367,7 @@ fn the_targets_of_32_bits_reuse_function_by_function() {
                 assert_eq!(reuse_counts(&err), (total, 0), "{what}: {err}");
                 assert!(warm == clean, "{what}: the build that reuses everything is the clean one");
 
-                std::fs::write(d.join("prog.ry-ir"), fuzzed(2)).unwrap();
+                std::fs::write(d.join("prog.ry-ir"), fuzzed(2, arch)).unwrap();
                 let (edited_clean, _) = build(&clean_home, "edited-clean", false);
                 let (edited, err) = build(&home, "edited", true);
                 let (reused, compiled) = reuse_counts(&err);
@@ -365,7 +383,7 @@ fn the_targets_of_32_bits_reuse_function_by_function() {
                         .collect();
                     match &runs[0] {
                         Some(_) => assert!(runs.iter().all(|r| r == &runs[0]), "{what}: {runs:?}"),
-                        None => eprintln!("{arch}: no qemu here, the executables are compared, not run"),
+                        None => eprintln!("{arch}: nothing here runs it, the executables are compared, not run"),
                     }
                 }
             }
@@ -392,25 +410,6 @@ fn the_caches_destroy_themselves() {
     // The default keeps nothing.
     ryvex(d, &home, &["ir", "build", "prog.ry-ir", "-o", "p"]);
     assert_eq!(ryvex_cache_entries(&home), 0);
-}
-
-#[test]
-fn a_whole_module_is_reused_for_wasm32() {
-    let dir = TempDir::new("wasm");
-    let home = dir.0.join("home");
-    let d = &dir.0;
-    std::fs::write(d.join("prog.ry-ir"), program(3)).unwrap();
-    let args = ["ir", "build", "prog.ry-ir", "-o", "a.wasm", "--target", "wasm32", "--cache", "ttl=10m"];
-    let (_, err) = ryvex(d, &home, &args);
-    assert!(err.contains("the module was compiled"), "{err}");
-    let args = ["ir", "build", "prog.ry-ir", "-o", "b.wasm", "--target", "wasm32", "--cache", "ttl=10m"];
-    let (_, err) = ryvex(d, &home, &args);
-    assert!(err.contains("the module was reused"), "{err}");
-    assert_eq!(std::fs::read(d.join("a.wasm")).unwrap(), std::fs::read(d.join("b.wasm")).unwrap());
-    std::fs::write(d.join("prog.ry-ir"), program(4)).unwrap();
-    let args = ["ir", "build", "prog.ry-ir", "-o", "c.wasm", "--target", "wasm32", "--cache", "ttl=10m"];
-    let (_, err) = ryvex(d, &home, &args);
-    assert!(err.contains("the module was compiled"), "{err}");
 }
 
 /// `RYVEX_CACHE=session`: what one terminal session builds is reused by its

@@ -428,11 +428,7 @@ impl Sources {
 /// C compiler to link.
 fn object_of(c: &ryvex_c::Compiled, target: Target, incremental: &Incremental) -> Result<Vec<u8>, String> {
     let m = &c.module;
-    if crate::incremental::per_function(target) {
-        incremental.run(|| crate::targets::compile(m, target.arch, true)).map_err(|e| e.0)
-    } else {
-        incremental.whole(m, b"cc object=true", || crate::targets::compile(m, target.arch, true).map_err(|e| e.0))
-    }
+    incremental.run(|| crate::targets::compile(m, target.arch, true)).map_err(|e| e.0)
 }
 
 /// One C file compiled, and what to make of it.
@@ -457,10 +453,6 @@ impl Unit<'_> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
         };
-        // What else than the module the output of a backend that works
-        // module by module (wasm32) depends on.
-        let options = format!("cc object={object}");
-        let options = options.as_bytes();
         if target.os != Os::Linux {
             crate::linkopt::refuse(link, &format!("{} executables are not linked that way", target.name()))?;
             // The backends of macOS and Windows keep the code of each
@@ -477,21 +469,16 @@ impl Unit<'_> {
             write(object_of(compiled, target, incremental)?)?;
         } else if ryvex_c::is_freestanding(module) {
             // Nothing from the C library: RYVEX writes a static executable alone.
-            let per_function = crate::incremental::per_function(target);
             let compile = || crate::targets::compile(module, arch, false).map_err(|e| e.0);
             let bytes = match link {
                 Some(request) => {
                     // The module is optimized already: as the backend gets it.
-                    // What a backend that works module by module makes whole
-                    // is kept without the options of the linker: built again.
                     let options = crate::linkopt::options_for(request, module, arch.data_layout())?;
-                    let compile = || if per_function { incremental.run(compile) } else { compile() };
-                    let (bytes, reports) = ryvex_codegen::linkopt::with(options, compile);
+                    let (bytes, reports) = ryvex_codegen::linkopt::with(options, || incremental.run(compile));
                     crate::linkopt::print(&reports);
                     bytes?
                 }
-                None if per_function => incremental.run(compile)?,
-                None => incremental.whole(module, options, compile)?,
+                None => incremental.run(compile)?,
             };
             write(bytes)?;
             executable();

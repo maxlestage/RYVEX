@@ -35,14 +35,33 @@
 //!
 //! The control flow of each function is rebuilt into structured constructs;
 //! the private `func` module explains how.
+//!
+//! # Function by function
+//!
+//! Each function is compiled alone, into a body that holds references to
+//! the module instead of its indices and addresses (the `Wasm` kinds of
+//! [`ryvex_codegen::RelocKind`]); the module is then put together, and the
+//! references written, in the order of the functions. A build with a cache
+//! ([`ryvex_ir::reuse`]) so keeps the body of each function
+//! ([`ryvex_codegen::reuse`]): an edit compiles again the functions it
+//! changed, not the module, and the module is the same, byte for byte, as a
+//! clean build. The function types the bodies name enter the type section
+//! in that order too, as they did when the bodies were written in place.
 
 pub mod encode;
 mod func;
 
-use encode::{FuncType, ValType, name, section, sleb, uleb};
-use ryvex_codegen::{Error, Result};
+use encode::{FuncType, ValType, name, op, section, sleb, uleb};
+use ryvex_codegen::reuse::Reuse;
+use ryvex_codegen::{CodeReloc, CompiledFunction, Error, RelocKind, Result};
 use ryvex_ir::{Function, Inst, Linkage, Module, SysOp, Type};
 use std::collections::HashMap;
+
+/// The global of the stack pointer.
+pub(crate) const SP_GLOBAL: u32 = 0;
+
+/// The name of the backend in the keys of the code it keeps.
+const BACKEND: &str = "wasm32";
 
 /// The address of the first data object; the bytes below stay unused, so
 /// that small addresses (null) are never valid data.
@@ -157,10 +176,10 @@ pub(crate) struct Import {
     pub ty: FuncType,
 }
 
-/// What the translation of functions needs to know about the module.
+/// What the references of the bodies of the functions are written with.
 pub(crate) struct Ctx<'m> {
-    /// The wasm index of each function of the module, and the function.
-    pub functions: HashMap<&'m str, (u32, &'m Function)>,
+    /// The wasm index of each function of the module.
+    pub functions: HashMap<&'m str, u32>,
     pub imports: Vec<Import>,
     /// The wasm index of each import, by field name.
     pub import_index: HashMap<String, u32>,
@@ -170,8 +189,6 @@ pub(crate) struct Ctx<'m> {
     /// The global that holds result `n` (from 1), of wasm type `t`, of a
     /// function with several results called through the table.
     pub extra_globals: HashMap<(u32, ValType), u32>,
-    /// The global of the stack pointer.
-    pub sp_global: u32,
     pub stack_bottom: u32,
 }
 
@@ -280,43 +297,149 @@ fn extra_globals(m: &Module) -> HashMap<(u32, ValType), u32> {
 /// imported from `env`. The module is verified: an ill-formed one gives an
 /// error.
 pub fn compile_module(m: &Module) -> Result<Vec<u8>> {
+    let module = prepare(m)?;
+    let layout = layout(&module)?;
+    let imports = scan(&module, &layout.symbols)?;
+    let bodies = bodies(&module)?;
+    assemble(&module, layout, imports, &bodies)
+}
+
+/// The bodies of the functions of a module, each with its references to
+/// the module (see [the module](self)), as [`compile_module`] makes them
+/// before it puts the module together: what a worker of a distributed build
+/// compiles. Kept by the cache of the build, or taken from it.
+pub fn compile_functions(m: &Module) -> Result<Vec<CompiledFunction>> {
+    let module = prepare(m)?;
+    let layout = layout(&module)?;
+    scan(&module, &layout.symbols)?;
+    bodies(&module)
+}
+
+/// The module with the memory functions it calls, verified.
+fn prepare(m: &Module) -> Result<Module> {
     let mut module = m.clone();
     ryvex_codegen::runtime::link_into(&mut module)?;
     ryvex_ir::verify::module(&module)?;
-    // The construction of the control flow recurses along the dominator tree:
-    // a thread with a large stack keeps deep functions safe.
+    Ok(module)
+}
+
+/// The body of every function of `m`: kept by an earlier build, or compiled
+/// (and kept). The cache is that of this thread; the bodies are compiled on
+/// another, of a large stack: the construction of the control flow recurses
+/// along the dominator tree.
+fn bodies(m: &Module) -> Result<Vec<CompiledFunction>> {
+    let reuse = Reuse::new(m, BACKEND);
+    let found: Vec<_> = m.functions.iter().map(|f| reuse.find_plain(f)).collect();
+    let missing: Vec<&Function> = m
+        .functions
+        .iter()
+        .zip(&found)
+        .filter(|(_, found)| !matches!(found, Some((_, Some(_)))))
+        .map(|(f, _)| f)
+        .collect();
+    let compiled = if missing.is_empty() {
+        vec![]
+    } else {
+        let defined: HashMap<&str, &Function> = m.functions.iter().map(|f| (f.name.as_str(), f)).collect();
+        on_large_stack(|| missing.iter().map(|f| func::compile(&defined, f)).collect::<Result<Vec<_>>>())?
+    };
+    let mut compiled = compiled.into_iter();
+    let mut out = Vec::with_capacity(m.functions.len());
+    for (f, found) in m.functions.iter().zip(found) {
+        let code = match found {
+            Some((_, Some(code))) => code,
+            found => {
+                let code = compiled.next().expect("a body for each function not kept");
+                if let Some((key, None)) = found {
+                    reuse.keep_plain(&key, f, &code);
+                }
+                code
+            }
+        };
+        out.push(code);
+    }
+    Ok(out)
+}
+
+/// Runs `work` on a thread with a stack of 512 MiB.
+fn on_large_stack<R: Send>(work: impl FnOnce() -> Result<R> + Send) -> Result<R> {
     std::thread::scope(|s| {
         let worker = std::thread::Builder::new()
             .name("ryvex-wasm".into())
             .stack_size(512 << 20)
-            .spawn_scoped(s, || compile(&module))
+            .spawn_scoped(s, work)
             .map_err(|e| Error(format!("cannot start the compilation: {e}")))?;
         worker.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
     })
 }
 
-fn compile(m: &Module) -> Result<Vec<u8>> {
-    let layout = layout(m)?;
-    let imports = scan(m, &layout.symbols)?;
+/// The body of a function with its references to the module written.
+fn resolve(cx: &mut Ctx, body: &CompiledFunction) -> Result<Vec<u8>> {
+    let bad = |r: &CodeReloc| {
+        Error(format!("@{}: a reference {:?} to `{}` that the module does not have", body.name, r.kind, r.symbol))
+    };
+    let mut out = Vec::with_capacity(body.code.len() + 2 * body.relocs.len());
+    let mut at = 0;
+    for r in &body.relocs {
+        let offset = r.offset as usize;
+        if offset < at || offset > body.code.len() {
+            return Err(bad(r));
+        }
+        out.extend_from_slice(&body.code[at..offset]);
+        at = offset;
+        let symbol = r.symbol.as_str();
+        match r.kind {
+            RelocKind::WasmFunction => {
+                let index = cx.functions.get(symbol).or_else(|| cx.import_index.get(symbol));
+                uleb(&mut out, *index.ok_or_else(|| bad(r))? as u64);
+            }
+            RelocKind::WasmImport => uleb(&mut out, *cx.import_index.get(symbol).ok_or_else(|| bad(r))? as u64),
+            RelocKind::WasmType => {
+                let t = func::parse_type(symbol).ok_or_else(|| bad(r))?;
+                let index = cx.type_index(t);
+                uleb(&mut out, index as u64);
+            }
+            RelocKind::WasmAddress => {
+                let address = *cx.symbols.get(symbol).ok_or_else(|| bad(r))? as i64;
+                sleb(&mut out, address.wrapping_add(r.addend) as i32 as i64);
+            }
+            RelocKind::WasmStackBottom => sleb(&mut out, cx.stack_bottom as i32 as i64),
+            RelocKind::WasmResultGlobal => {
+                let t = ValType::parse(symbol).ok_or_else(|| bad(r))?;
+                let n = u32::try_from(r.addend).map_err(|_| bad(r))?;
+                match cx.extra_globals.get(&(n, t)) {
+                    Some(&g) => {
+                        out.push(op::GLOBAL_GET);
+                        uleb(&mut out, g as u64);
+                    }
+                    // No function gives such a result.
+                    None => func::zero(&mut out, t),
+                }
+            }
+            _ => return Err(bad(r)),
+        }
+    }
+    out.extend_from_slice(&body.code[at..]);
+    Ok(out)
+}
+
+/// Puts the module together from the bodies of its functions.
+fn assemble(m: &Module, layout: Layout, imports: Vec<Import>, bodies: &[CompiledFunction]) -> Result<Vec<u8>> {
     let nimports = imports.len() as u32;
     let mut cx = Ctx {
-        functions: m.functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), (nimports + i as u32, f))).collect(),
+        functions: m.functions.iter().enumerate().map(|(i, f)| (f.name.as_str(), nimports + i as u32)).collect(),
         import_index: imports.iter().enumerate().map(|(i, imp)| (imp.field.clone(), i as u32)).collect(),
         imports,
         symbols: layout.symbols.clone(),
         types: vec![],
         type_map: HashMap::new(),
         extra_globals: extra_globals(m),
-        sp_global: 0,
         stack_bottom: layout.stack_bottom,
     };
     let import_types: Vec<u32> = cx.imports.clone().into_iter().map(|i| cx.type_index(i.ty)).collect();
     let mut func_types: Vec<u32> = m.functions.iter().map(|f| cx.type_index(signature(f))).collect();
     let exported = |f: &Function| f.linkage == Linkage::Export || f.name == "main";
-    let mut bodies = vec![];
-    for f in &m.functions {
-        bodies.push(func::compile(&mut cx, f, exported(f))?);
-    }
+    let mut bodies = bodies.iter().map(|b| resolve(&mut cx, b)).collect::<Result<Vec<_>>>()?;
     // The functions the table holds for those with several results, after
     // the functions of the module; the table entry of each function.
     let mut thunks = vec![];

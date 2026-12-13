@@ -20,6 +20,21 @@ impl ValType {
             ValType::F64 => 0x7c,
         }
     }
+
+    /// The name of the type in the text format: `i32`, `f64`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ValType::I32 => "i32",
+            ValType::I64 => "i64",
+            ValType::F32 => "f32",
+            ValType::F64 => "f64",
+        }
+    }
+
+    /// The type of a [`ValType::name`].
+    pub fn parse(s: &str) -> Option<ValType> {
+        [ValType::I32, ValType::I64, ValType::F32, ValType::F64].into_iter().find(|t| t.name() == s)
+    }
 }
 
 /// The signature of a function: parameter and result types.

@@ -1,9 +1,9 @@
 //! Distributed builds: `ryvex ir build --workers` with workers on
 //! 127.0.0.1, processes of `ryvex worker` and threads of the build. The
 //! output is the same, byte for byte, as a build without workers, for
-//! x86-64, AArch64, RISC-V 64, i686, RISC-V 32 and ARMv7, at -O0 and -O2,
-//! and the executables run (natively, or under qemu when it is installed);
-//! for macOS and Windows too, compared, not run.
+//! x86-64, AArch64, RISC-V 64, i686, RISC-V 32, ARMv7 and wasm32, at -O0
+//! and -O2, and the executables run (natively, or under qemu or in Node.js
+//! when they are installed); for macOS and Windows too, compared, not run.
 //! Workers that are gone, that die in the middle of an answer, that answer
 //! garbage or do not answer in time change nothing but where the functions are compiled. A
 //! function an earlier build kept in the cache is not sent.
@@ -82,11 +82,18 @@ fn ryvex(dir: &Path, home: &Path, args: &[&str]) -> String {
     err
 }
 
-/// Runs an executable of `arch`: natively on this host, else under qemu.
-/// Its status and output; `None` when nothing here runs it.
+/// Runs an executable of `arch`: natively on this host, else under qemu; a
+/// module of wasm32 in Node.js, with the host functions of the harness of
+/// `ryvex-fuzz`. Its status and output; `None` when nothing here runs it.
 /// i686 runs natively on x86-64 too, when the kernel has the 32-bit system
 /// calls.
 fn execute(exe: &Path, arch: &str) -> Option<(Option<i32>, Vec<u8>)> {
+    if arch == "wasm32" {
+        let node = ryvex_fuzz::run::Target::by_name("wasm32").filter(|t| t.available())?;
+        let (out, status) = node.run(&std::fs::read(exe).unwrap(), std::time::Duration::from_secs(60));
+        let status = status.unwrap_or_else(|e| panic!("{} did not end: {e}", exe.display()));
+        return Some((Some(status as i32), out));
+    }
     let here = std::env::consts::ARCH;
     let host = cfg!(target_os = "linux") && (here == arch || (arch == "i686" && here == "x86_64"));
     let out = match host.then(|| Command::new(exe).stdin(Stdio::null()).output()) {
@@ -117,18 +124,24 @@ fn count(stderr: &str, what: &str) -> usize {
 }
 
 /// Writes the modules the tests build: the benchmark of the repository,
-/// and random programs of `ryvex-fuzz`, alone and combined.
-fn modules(dir: &Path) -> Vec<String> {
+/// and random programs of `ryvex-fuzz`, alone and combined. For wasm32,
+/// which has no `sys read`, the programs read with the host function of the
+/// harness of `ryvex-fuzz`.
+fn modules(dir: &Path, arch: &str) -> Vec<String> {
+    let text = |m: ryvex_ir::Module| {
+        let m = m.to_string();
+        if arch == "wasm32" { m.replace("sys read(", "call @fuzz_read(") } else { m }
+    };
     let mut names = vec![];
     let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/loop.ry-ir");
     std::fs::copy(bench, dir.join("loop.ry-ir")).unwrap();
     names.push("loop.ry-ir".to_string());
-    std::fs::write(dir.join("one.ry-ir"), ryvex_fuzz::generate(7).to_string()).unwrap();
+    std::fs::write(dir.join("one.ry-ir"), text(ryvex_fuzz::generate(7))).unwrap();
     names.push("one.ry-ir".to_string());
     for (name, seeds) in [("many.ry-ir", 0..10u64), ("more.ry-ir", 40..46)] {
         let programs: Vec<_> = seeds.map(ryvex_fuzz::generate).collect();
         let m = ryvex_fuzz::combine(&programs.iter().collect::<Vec<_>>());
-        std::fs::write(dir.join(name), m.to_string()).unwrap();
+        std::fs::write(dir.join(name), text(m)).unwrap();
         names.push(name.to_string());
     }
     names
@@ -140,7 +153,7 @@ fn same_as_local(arch: &str) {
     let home = d.join("home");
     let workers = [Worker::start(), Worker::start()];
     let list = format!("{},{}", workers[0].address, workers[1].address);
-    for file in modules(d) {
+    for file in modules(d, arch) {
         for level in ["-O0", "-O2"] {
             let local = format!("{file}{level}-local");
             let remote = format!("{file}{level}-remote");
@@ -160,7 +173,7 @@ fn same_as_local(arch: &str) {
             if file != "loop.ry-ir" {
                 match execute(&d.join(&remote), arch) {
                     Some(ran) => assert_eq!(Some(ran), execute(&d.join(&local), arch)),
-                    None => eprintln!("{arch}: no qemu here, the executables are compared, not run"),
+                    None => eprintln!("{arch}: nothing here runs it, the executables are compared, not run"),
                 }
             }
         }
@@ -199,6 +212,13 @@ fn distributed_builds_are_local_builds_riscv32() {
 #[test]
 fn distributed_builds_are_local_builds_armv7() {
     same_as_local("armv7");
+}
+
+/// WebAssembly: the workers compile the bodies of the functions, the build
+/// puts the module together.
+#[test]
+fn distributed_builds_are_local_builds_wasm32() {
+    same_as_local("wasm32");
 }
 
 /// macOS (linked by ld64.lld, when it is here) and Windows: compared, not run.
@@ -271,7 +291,7 @@ fn failing_workers_leave_their_functions_to_the_build() {
     let dir = TempDir::new("failing");
     let d = &dir.0;
     let home = d.join("home");
-    modules(d);
+    modules(d, "x86_64");
     let good = Worker::start();
     // A worker that was there and is gone: its port refuses connections.
     let gone = {
@@ -354,7 +374,7 @@ fn what_the_cache_holds_is_not_sent() {
     let dir = TempDir::new("cache");
     let d = &dir.0;
     let home = d.join("home");
-    modules(d);
+    modules(d, "x86_64");
     let worker = Worker::start();
     let build = |out: &str, extra: &[&str]| {
         let mut args = vec!["ir", "build", "more.ry-ir", "-O2", "-o", out, "--cache", "ttl=10m"];

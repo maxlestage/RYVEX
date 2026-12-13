@@ -377,11 +377,40 @@ pub enum RelocKind {
     ArmPrel31,
     /// No bytes: the symbol is only needed (`R_ARM_NONE`).
     ArmNone,
+    /// The references of the body of a WebAssembly function to its module,
+    /// kept with the body ([`reuse`]) and written when the module is put
+    /// together: unlike the others, each inserts its bytes at its offset
+    /// instead of patching bytes there, the LEB128 integers of WebAssembly
+    /// being as long as their values. Never written to an object file.
+    ///
+    /// The index of the function `symbol`, as an unsigned LEB128: the
+    /// function of the module of that name, else the import of `env`.
+    WasmFunction,
+    /// The index of the import of `env` named `symbol` (`write`, `exit`: a
+    /// host function, which a function of the module of the same name does
+    /// not hide), as an unsigned LEB128.
+    WasmImport,
+    /// The index of the function type `symbol` writes (`i32,i64:i32`, the
+    /// parameters, then the results), as an unsigned LEB128: the type
+    /// section gets it at its first use.
+    WasmType,
+    /// The address of `symbol` plus the addend, as the signed LEB128 of an
+    /// `i32.const`: the address of a data object in linear memory, or the
+    /// slot of a function in the table.
+    WasmAddress,
+    /// The lowest address of the stack, as the signed LEB128 of an
+    /// `i32.const`; no symbol.
+    WasmStackBottom,
+    /// The instruction that reads result `addend` (from 1), of the wasm
+    /// type `symbol` (`i32`, `f64`), of a function called through the
+    /// table: a `global.get` of the global that holds it, or the constant
+    /// zero when no function of the module gives such a result.
+    WasmResultGlobal,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 43] = [
+    pub const ALL: [RelocKind; 49] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -425,6 +454,12 @@ impl RelocKind {
         RelocKind::ArmMovtAbs,
         RelocKind::ArmPrel31,
         RelocKind::ArmNone,
+        RelocKind::WasmFunction,
+        RelocKind::WasmImport,
+        RelocKind::WasmType,
+        RelocKind::WasmAddress,
+        RelocKind::WasmStackBottom,
+        RelocKind::WasmResultGlobal,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -474,6 +509,12 @@ impl RelocKind {
             RelocKind::ArmMovtAbs => 40,
             RelocKind::ArmPrel31 => 41,
             RelocKind::ArmNone => 42,
+            RelocKind::WasmFunction => 43,
+            RelocKind::WasmImport => 44,
+            RelocKind::WasmType => 45,
+            RelocKind::WasmAddress => 46,
+            RelocKind::WasmStackBottom => 47,
+            RelocKind::WasmResultGlobal => 48,
         }
     }
 }
