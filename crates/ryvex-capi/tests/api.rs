@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use ryvex_capi::consts::*;
 use ryvex_capi::*;
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -234,7 +234,7 @@ fn builds_a_factorial_and_runs_it_everywhere() {
         }
         assert_eq!(o.run("fact", &[12]).0, 479_001_600);
     }
-    if host_is_x86_64() {
+    if host_has_jit() {
         let mut jit = null_mut();
         let mut f = None;
         // SAFETY: a live module, no external symbols, valid outputs; @fact takes and returns an i64.
@@ -265,7 +265,7 @@ fn every_instruction_agrees_with_rust() {
             assert_eq!(o.run("kitchen", &[x as u64, f64::to_bits(y)]).0 as i64, kitchen_expected(x, y));
         }
     }
-    if host_is_x86_64() {
+    if host_has_jit() {
         for level in [RYVEX_O0, RYVEX_O2] {
             let mut jit = null_mut();
             let mut f = None;
@@ -469,7 +469,7 @@ fn the_jit_calls_functions_of_the_host() {
     let mut jit = null_mut();
     // SAFETY: a live module, arrays of one name and one address, a valid output.
     let status = unsafe { ryvex_jit_create(m.0, RYVEX_O2, name_ptrs.as_ptr(), addrs.as_ptr(), 1, &mut jit) };
-    if !host_is_x86_64() {
+    if !host_has_jit() {
         assert_eq!(status, RYVEX_ERR_UNSUPPORTED);
         return;
     }
@@ -531,7 +531,8 @@ fn bad_input_gives_errors_not_crashes() {
         // Names: unknown, taken, not UTF-8.
         assert_eq!(ryvex_module_get_function(m.0, c("nope").as_ptr(), &mut v), RYVEX_ERR_NOT_FOUND);
         let i64s = [RYVEX_TYPE_I64];
-        let add = |name: *const i8| ryvex_module_add_function(m.0, name, 0, i64s.as_ptr(), 1, null(), 0, null_mut());
+        let add =
+            |name: *const c_char| ryvex_module_add_function(m.0, name, 0, i64s.as_ptr(), 1, null(), 0, null_mut());
         assert_eq!(add(c("fact").as_ptr()), RYVEX_ERR_INVALID);
         assert_eq!(add(c"\xff\xfe".as_ptr()), RYVEX_ERR_INVALID);
         assert_eq!(

@@ -2,8 +2,8 @@
 
 Builds `fn @collatz(i64) -> i64` (the number of steps of the Collatz sequence
 from n down to 1: a loop with phis and a select), verifies and prints it, runs
-it in the interpreter, optimizes it, calls it through the JIT (x86-64 hosts),
-and compiles it to WebAssembly.
+it in the interpreter, optimizes it, calls it through the JIT (x86-64 hosts
+and AArch64 Linux), and compiles it to WebAssembly.
 
     python3 ryvex_demo.py [path/to/libryvex_capi.so]
 
@@ -200,7 +200,7 @@ def main():
     jit = c_void_p()
     status = lib.ryvex_jit_create(m, RYVEX_O2, None, None, 0, byref(jit))
     if status == RYVEX_ERR_UNSUPPORTED:
-        print("jit: not an x86-64 host, skipped")
+        print("jit: neither an x86-64 host nor AArch64 Linux, skipped")
     else:
         if status != RYVEX_OK:
             raise RyvexError(lib.ryvex_last_error().decode())

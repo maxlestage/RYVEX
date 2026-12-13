@@ -64,7 +64,7 @@ fn main() -> Result<(), Error> {
     println!("interpreter: sum_squares({n}) = {} after -O2 ({} instructions executed)", after.code, after.steps);
     assert_eq!(before.code, after.code);
 
-    if Arch::host() == Some(Arch::X86_64) {
+    if ryvex_sdk::jit::host_supported() {
         let jit = compiler.jit(&module)?;
         // SAFETY: @sum_squares takes an i64 and returns an i64; `jit` outlives the call.
         let f: extern "C" fn(i64) -> i64 = unsafe { jit.get("sum_squares") }.expect("@sum_squares");
@@ -72,7 +72,7 @@ fn main() -> Result<(), Error> {
         println!("JIT:         sum_squares({n}) = {got} ({} bytes mapped)", jit.mapped_size());
         assert_eq!(got, before.code);
     } else {
-        println!("JIT:         skipped (the JIT runs on x86-64 hosts)");
+        println!("JIT:         skipped (the JIT runs on x86-64 hosts and on AArch64 Linux)");
     }
 
     for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64] {

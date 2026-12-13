@@ -43,14 +43,12 @@ pub fn interpret(module: &Module, entry: &str, args: &[u64]) -> Result<Outcome> 
     Ok(ryvex_ir::interp::run(module, entry, args, FUEL)?)
 }
 
-/// Compiles a module, as it is, into the memory of this process (x86-64 hosts).
-/// Use [`Compiler::jit`] to optimize it first.
+/// Compiles a module, as it is, into the memory of this process (x86-64
+/// hosts and AArch64 Linux). Use [`Compiler::jit`] to optimize it first.
 ///
 /// ```
-/// use ryvex_sdk::codegen::Arch;
-///
 /// let m = ryvex_sdk::parse("export fn @twice(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = add v0, v0\n  ret v1\n}\n")?;
-/// if Arch::host() == Some(Arch::X86_64) {
+/// if ryvex_sdk::jit::host_supported() {
 ///     let jit = ryvex_sdk::jit(&m)?;
 ///     // SAFETY: @twice takes an i64 and returns an i64.
 ///     let twice: extern "C" fn(i64) -> i64 = unsafe { jit.get("twice") }.unwrap();
@@ -229,7 +227,7 @@ impl Compiler {
     }
 
     /// Optimizes a copy of the module and compiles it into the memory of this
-    /// process (x86-64 hosts; the target is not used).
+    /// process (x86-64 hosts and AArch64 Linux; the target is not used).
     pub fn jit(&self, module: &Module) -> Result<Jit> {
         let mut m = module.clone();
         self.optimize(&mut m)?;

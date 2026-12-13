@@ -177,10 +177,11 @@ pub mod backend {
     }
 }
 
-/// The just-in-time compiler: a module becomes x86-64 code in the memory of
-/// this process (x86-64 hosts).
+/// The just-in-time compiler: a module becomes machine code in the memory
+/// of this process, on x86-64 hosts and on AArch64 Linux
+/// ([`host_supported`](jit::host_supported)).
 pub mod jit {
-    pub use ryvex_jit::{Error, Jit, JitBuilder};
+    pub use ryvex_jit::{Error, Jit, JitBuilder, host_supported};
 }
 
 /// What most programs use, in one `use ryvex_sdk::prelude::*`.

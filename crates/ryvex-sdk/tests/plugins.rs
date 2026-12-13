@@ -116,7 +116,7 @@ fn plugin_passes_keep_the_results() {
     assert!(!r.run_pipeline(&["mul_to_shl", "udiv_to_lshr"], &mut m).unwrap());
     assert!(r.run_pipeline(&["dce", "compact"], &mut m).unwrap());
     assert_eq!(results(&m), before);
-    if Arch::host() == Some(Arch::X86_64) {
+    if ryvex_sdk::jit::host_supported() {
         let jit = ryvex_sdk::jit(&m).unwrap();
         // SAFETY: @scale takes an i64 and returns an i64.
         let scale: extern "C" fn(u64) -> i64 = unsafe { jit.get("scale") }.unwrap();
@@ -139,7 +139,7 @@ fn the_compiler_runs_plugin_passes() {
         let bytes = compiler.clone().target(arch).compile(&m).unwrap();
         assert!(!bytes.is_empty());
     }
-    if Arch::host() == Some(Arch::X86_64) {
+    if ryvex_sdk::jit::host_supported() {
         let jit = compiler.jit(&m).unwrap();
         // SAFETY: @main takes nothing and returns an i64.
         let main: extern "C" fn() -> i64 = unsafe { jit.get("main") }.unwrap();

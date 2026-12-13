@@ -4,7 +4,7 @@ use crate::convert::{ARCHS, LEVELS, pick};
 use crate::module::{Buffer, ModuleHandle};
 use crate::status::*;
 use ryvex_sdk::backend::ppc64::Ppc64Elfv1;
-use ryvex_sdk::codegen::{Abi, Arch, Backend, elf};
+use ryvex_sdk::codegen::{Abi, Backend, elf};
 use ryvex_sdk::jit::{Jit, JitBuilder};
 use ryvex_sdk::{Compiler, Output};
 use std::ffi::{c_char, c_void};
@@ -115,10 +115,14 @@ pub unsafe extern "C" fn ryvex_jit_create(
             unsafe { (object(m, "m")?, array(names, nsymbols, "names")?, array(addresses, nsymbols, "addresses")?) };
         let level = pick(&LEVELS, level, "ryvex_opt_level_t")?;
         required(out, "out")?;
-        if Arch::host() != Some(Arch::X86_64) {
+        if !ryvex_sdk::jit::host_supported() {
             return fail(
                 RYVEX_ERR_UNSUPPORTED,
-                format!("the JIT runs on x86-64 hosts, not on {}", std::env::consts::ARCH),
+                format!(
+                    "the JIT runs on x86-64 hosts and on AArch64 Linux, not on {} {}",
+                    std::env::consts::ARCH,
+                    std::env::consts::OS
+                ),
             );
         }
         let mut builder = JitBuilder::new();

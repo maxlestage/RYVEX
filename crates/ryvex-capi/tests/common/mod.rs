@@ -320,11 +320,21 @@ pub fn factorial(m: &Module) -> u32 {
     f
 }
 
-/// Whether this machine runs x86-64 code.
-pub fn host_is_x86_64() -> bool {
+/// The `ryvex_arch_t` of this machine, None when RYVEX does not know it.
+fn host_arch() -> Option<u32> {
     let mut arch = u32::MAX;
     // SAFETY: a valid output.
-    unsafe { ryvex_host_arch(&mut arch) == RYVEX_OK && arch == RYVEX_ARCH_X86_64 }
+    (unsafe { ryvex_host_arch(&mut arch) } == RYVEX_OK).then_some(arch)
+}
+
+/// Whether this machine runs x86-64 code.
+pub fn host_is_x86_64() -> bool {
+    host_arch() == Some(RYVEX_ARCH_X86_64)
+}
+
+/// Whether the JIT runs on this machine: x86-64, and AArch64 Linux.
+pub fn host_has_jit() -> bool {
+    host_is_x86_64() || (host_arch() == Some(RYVEX_ARCH_AARCH64) && cfg!(target_os = "linux"))
 }
 
 pub const NO_ARGS: *const u32 = null();

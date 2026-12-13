@@ -4,9 +4,10 @@
  * Builds, through the API, an iterative factorial (a loop with two phis), a
  * recursive one, and a main that calls a factorial and writes a message from
  * a data object; then verifies, prints, parses back, interprets, optimizes,
- * runs it in the JIT (x86-64 hosts), and compiles executables for x86-64,
- * AArch64 and RISC-V 64 and runs them (natively, or under qemu-aarch64 and
- * qemu-riscv64 when they exist), an object and a WebAssembly module.
+ * runs it in the JIT (x86-64 hosts and AArch64 Linux), and compiles
+ * executables for x86-64, AArch64 and RISC-V 64 and runs them (natively, or
+ * under qemu-aarch64 and qemu-riscv64 when they exist), an object and a
+ * WebAssembly module.
  *
  * Usage: test_ryvex WORK_DIR
  */
@@ -20,6 +21,13 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+
+/* The JIT runs on x86-64, and on AArch64 under Linux. */
+#ifdef __linux__
+#define ON_LINUX 1
+#else
+#define ON_LINUX 0
+#endif
 
 static int failures = 0;
 
@@ -155,9 +163,10 @@ static void jit(const ryvex_module_t *m) {
     int64_t (*fact)(int64_t);
     int64_t (*fact_rec)(int64_t);
 
-    if (ryvex_host_arch(&host) != RYVEX_OK || host != RYVEX_ARCH_X86_64) {
+    if (ryvex_host_arch(&host) != RYVEX_OK
+        || !(host == RYVEX_ARCH_X86_64 || (host == RYVEX_ARCH_AARCH64 && ON_LINUX))) {
         EXPECT(ryvex_jit_create(m, RYVEX_O2, NULL, NULL, 0, &jit) == RYVEX_ERR_UNSUPPORTED);
-        printf("jit: not an x86-64 host, skipped\n");
+        printf("jit: neither an x86-64 host nor AArch64 Linux, skipped\n");
         return;
     }
     CHECK(ryvex_jit_create(m, RYVEX_O2, NULL, NULL, 0, &jit));

@@ -182,6 +182,11 @@ impl JitBuilder {
     }
 }
 
+/// Whether the JIT runs on this machine: x86-64, and AArch64 Linux.
+pub fn host_supported() -> bool {
+    Isa::host().is_some()
+}
+
 impl Jit {
     /// Compiles a module that calls nothing outside itself and the runtime.
     pub fn new(module: &Module) -> Result<Jit, Error> {

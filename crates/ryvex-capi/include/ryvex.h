@@ -3,10 +3,10 @@
  *
  * RYVEX is a compiler infrastructure: an SSA intermediate representation (IR),
  * an optimizer, backends for x86-64, AArch64, RISC-V 64 and WebAssembly, a
- * reference interpreter and an x86-64 JIT. This header gives C, and every
- * language that can call C, the whole path: build or parse a module, verify
- * it, optimize it, interpret it, compile it to an executable, an object or a
- * WebAssembly module, or run it in the JIT.
+ * reference interpreter and a JIT for x86-64 and AArch64 Linux. This header
+ * gives C, and every language that can call C, the whole path: build or
+ * parse a module, verify it, optimize it, interpret it, compile it to an
+ * executable, an object or a WebAssembly module, or run it in the JIT.
  *
  * Link with -lryvex_capi (libryvex_capi.so or libryvex_capi.a). A static link
  * also needs the system libraries of the Rust standard library:
@@ -101,8 +101,8 @@ typedef enum ryvex_status {
     RYVEX_ERR_CODEGEN = 7,
     /* The JIT could not compile or map the module. */
     RYVEX_ERR_JIT = 8,
-    /* Not available here: the JIT on a host that is not x86-64, or an
-     * executable of RYVEX_ARCH_PPC64_ELFV1. */
+    /* Not available here: the JIT on a host that is neither x86-64 nor
+     * AArch64 Linux, or an executable of RYVEX_ARCH_PPC64_ELFV1. */
     RYVEX_ERR_UNSUPPORTED = 9,
     /* An internal failure of RYVEX, caught at the boundary. */
     RYVEX_ERR_PANIC = 10
@@ -562,7 +562,8 @@ ryvex_status_t ryvex_interpret(const ryvex_module_t *m, const char *entry, const
                                uint64_t *ret, ryvex_buffer_t *output);
 
 /* Verifies the module, optimizes a copy at `level`, and compiles it into the
- * memory of this process (x86-64 hosts; RYVEX_ERR_UNSUPPORTED elsewhere).
+ * memory of this process (x86-64 hosts and AArch64 Linux;
+ * RYVEX_ERR_UNSUPPORTED elsewhere).
  *
  * The module may call functions outside itself: give their names and
  * addresses in `names` and `addresses` (`nsymbols` of each, NULL when 0).

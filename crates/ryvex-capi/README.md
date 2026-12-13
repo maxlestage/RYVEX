@@ -4,7 +4,8 @@ The C API of RYVEX: one library, `libryvex_capi.so` / `libryvex_capi.a`, and one
 header, [`include/ryvex.h`](include/ryvex.h). Through it, C, C++, Go (cgo), Zig,
 Swift, Python (ctypes) and every language that can call C build or parse
 modules of the RYVEX IR, verify, optimize and interpret them, compile them
-for x86-64, AArch64, RISC-V 64 or WebAssembly, or run them in the x86-64 JIT.
+for x86-64, AArch64, RISC-V 64 or WebAssembly, or run them in the JIT
+(x86-64 hosts and AArch64 Linux).
 
 `RYVEX_ARCH_PPC64` is big-endian PowerPC64 in ELFv2, the convention of musl,
 linked by RYVEX itself; `RYVEX_ARCH_PPC64_ELFV1` gives objects in the ELFv1
@@ -125,7 +126,9 @@ runs the Rust tests of the API, then builds the C program with `cc` (linked
 statically and dynamically) and runs it, and runs the Python example; each is
 skipped, with a message, when `cc` or `python3` is missing. Executables for
 AArch64 and RISC-V 64 run under `qemu-aarch64` and `qemu-riscv64` when present.
-Objects of
+On x86-64 Linux, the Rust tests of the API are also built for
+`aarch64-unknown-linux-musl` (linked by `rust-lld`) and run under
+`qemu-aarch64`, the JIT included, when both are installed. Objects of
 `RYVEX_ARCH_PPC64_ELFV1` are linked by GNU ld with glibc and run under
 `qemu-ppc64` when the cross binutils and C library of `powerpc64-linux-gnu`
 are under `/usr` or `$RYVEX_CROSS_ROOT/usr`.
