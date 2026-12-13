@@ -378,6 +378,10 @@ pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static s
 ///   for the place of their static field: their `next` is put in its
 ///   place (see [`with_threads`]).
 ///
+/// - `sun.security.util.SecurityConstants`, whose permissions the
+///   constructor of `Thread` of JDK 21 names when there is a security
+///   manager, of which there is none (`System.getSecurityManager`).
+///
 /// - `java.util.Tripwire` and `java.util.stream.Tripwire`: `ENABLED`,
 ///   from the property `org.openjdk.java.util.stream.tripwire`; their
 ///   `trip`, which reports through a logger, is then never called.
@@ -393,6 +397,7 @@ const ZERO_INITIALIZER: &[&str] = &[
     "java/math/BigInteger$RecursiveOp",
     "java/util/Tripwire",
     "java/util/stream/Tripwire",
+    "sun/security/util/SecurityConstants",
 ];
 
 /// Whether nothing is run before the first use of the class `class` of
@@ -893,6 +898,15 @@ fn with_threads(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
             f.ret(f.h("monitor.holds", &[f.param(0)]))
         }),
         (THREAD, "getThreads", _) => Native(|f| f.unsupported("the list of the threads (Thread.getAllStackTraces)")),
+        // The context of access control a new thread of JDK 21 inherits,
+        // which only a security manager reads: none.
+        ("java/security/AccessController", "getContext", "()Ljava/security/AccessControlContext;") => {
+            Native(|f| f.ret(f.null()))
+        }
+        // Whether a subclass of `Thread` overrides the methods of its class
+        // loader, which JDK 21 asks under a security manager only: there
+        // is none.
+        (THREAD, "isCCLOverridden", "(Ljava/lang/Class;)Z") => Native(|f| f.ret(f.i32(0))),
         // There are no class loaders: a thread has none for its context
         // unless the program sets one.
         (THREAD, "getContextClassLoader", "()Ljava/lang/ClassLoader;") => {
