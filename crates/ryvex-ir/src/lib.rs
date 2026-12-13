@@ -865,8 +865,10 @@ pub struct Function {
     pub params: Vec<Type>,
     /// The type of the result, if there is one.
     pub ret: Option<Type>,
-    /// The types of further results (returned in further registers), set by
-    /// `RetExtra` and read with `Result`; empty for most functions.
+    /// The types of further results (returned in further registers, never in
+    /// memory: a backend refuses a function whose results its registers do
+    /// not hold), set by `RetExtra` and read with `Result`; empty for most
+    /// functions.
     pub extra_rets: Vec<Type>,
     /// The first parameter, a `ptr`, is the address the caller wants the
     /// result written to (a structure returned by value in C): AArch64

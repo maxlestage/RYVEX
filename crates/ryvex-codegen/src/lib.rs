@@ -40,6 +40,7 @@ pub mod msvcrt;
 pub mod pe;
 pub mod prepare;
 pub mod regalloc;
+pub mod results;
 pub mod reuse;
 pub mod runtime;
 pub mod srcmap;

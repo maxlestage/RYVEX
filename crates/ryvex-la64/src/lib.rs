@@ -127,6 +127,7 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(Com
             f.name
         )));
     }
+    ryvex_codegen::results::refuse(f, "LoongArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

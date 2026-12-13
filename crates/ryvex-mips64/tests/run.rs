@@ -2150,3 +2150,34 @@ fn byte_order_as_c_has_it() {
         }
     }
 }
+
+/// Results beyond the registers of the convention (ten integer and twelve float
+/// registers) are refused, not written where a caller that reads only the first
+/// ones has nothing for them.
+#[test]
+fn too_many_results_are_refused() {
+    // `ints` integer results, then `floats` float ones.
+    let types = |ints: usize, floats: usize| -> Vec<&str> {
+        std::iter::repeat_n("i64", ints).chain(std::iter::repeat_n("f64", floats)).collect()
+    };
+    let value = |t: &str| if t == "f64" { "v1" } else { "v0" };
+    // The function, and a caller that reads them all.
+    let function = |t: &[&str]| {
+        let extra: String = (1..t.len()).map(|i| format!("  retx {i}, {}\n", value(t[i]))).collect();
+        let body = format!("  v0:i64 = iconst 1\n  v1:f64 = fconst 1.5\n{extra}  ret {}\n", value(t[0]));
+        format!("fn @many() -> ({}) {{\nb0:\n{body}}}\n", t.join(", "))
+    };
+    let caller = |t: &[&str]| {
+        let reads: String = (1..t.len()).map(|i| format!("  v{i}:{} = result v0, {i}\n", t[i])).collect();
+        format!("fn @f() -> {0} {{\nb0:\n  v0:{0} = call @g()\n{reads}  ret v0\n}}\n", t[0])
+    };
+    let compile = |text: String| ryvex_mips64::compile_function(&parse::function(&text).unwrap());
+    compile(function(&types(10, 12))).unwrap();
+    compile(caller(&types(10, 12))).unwrap();
+    for t in [types(11, 0), types(1, 13)] {
+        let e = compile(function(&t)).unwrap_err();
+        assert_eq!(e.to_string(), "@many: more results than the registers of MIPS64 hold");
+        let e = compile(caller(&t)).unwrap_err();
+        assert_eq!(e.to_string(), "@f: v0 reads more results than the registers of MIPS64 hold");
+    }
+}

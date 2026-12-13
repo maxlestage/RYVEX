@@ -95,19 +95,22 @@ pub fn classify(types: &[Type]) -> (Vec<ArgLoc>, u32) {
     (locs, types.len() as u32)
 }
 
-/// The registers of the results of a call: integers in r3 then r4, floats in
-/// f1 then f2.
-pub fn result_regs(types: &[Type]) -> Vec<u8> {
-    let (mut ni, mut nf) = (0, 0);
+/// The registers of the results of a call: integers in r3 to r10, floats in
+/// f1 to f13, the registers of the arguments (r11 and r12 are the scratch
+/// registers, r13 the thread pointer, f14 and after are kept by a call).
+/// `None` when they do not fit: results are never in memory (see
+/// [`ryvex_codegen::results`]).
+pub fn result_regs(types: &[Type]) -> Option<Vec<u8>> {
+    let (mut ni, mut nf) = (0u8, 0u8);
     types
         .iter()
         .map(|t| {
             if t.is_float() {
                 nf += 1;
-                F1 + nf - 1
+                (nf <= 13).then_some(F1 + nf - 1)
             } else {
                 ni += 1;
-                R3 + ni - 1
+                (ni <= 8).then_some(R3 + ni - 1)
             }
         })
         .collect()
@@ -306,7 +309,9 @@ impl Lower<'_> {
             (Some(extra), Some(t)) => std::iter::once(t).chain(extra.iter().copied()).collect(),
             _ => results.iter().map(|r| r.2).collect(),
         };
-        let regs = result_regs(&types);
+        // A callee whose results do not fit is refused when it is compiled.
+        let read: Vec<Type> = results.iter().map(|r| r.2).collect();
+        let regs = result_regs(&types).or_else(|| result_regs(&read)).expect("results refused before lowering");
         let results: Vec<(Value, Type, Reg)> = results
             .into_iter()
             .enumerate()
@@ -722,8 +727,9 @@ impl Lower<'_> {
                 extra.sort();
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
+                let regs = result_regs(&types).expect("results refused before lowering");
                 let mut rets = vec![];
-                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(result_regs(&types)) {
+                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(regs) {
                     let src = self.reg(x);
                     self.mov(t, Reg::phys(r), src);
                     rets.push(Reg::phys(r));

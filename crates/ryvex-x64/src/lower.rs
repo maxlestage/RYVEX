@@ -161,30 +161,34 @@ pub fn classify_for(conv: ryvex_ir::Conv, sret: bool, types: &[Type]) -> (Vec<Ar
     (locs, stack)
 }
 
-/// The registers of the results of a call: integers in rax then rdx, floats
-/// in xmm0 then xmm1.
-pub fn result_regs(types: &[Type]) -> Vec<u8> {
-    let (mut ni, mut nf) = (0, 0);
+/// The registers of the results of a call: integers in rax, rdx, rcx and
+/// r8, then `floats` floats from xmm0. `None` when they do not fit: results
+/// are never in memory (see [`ryvex_codegen::results`]).
+fn result_regs(types: &[Type], floats: u8) -> Option<Vec<u8>> {
+    let (mut ni, mut nf) = (0, 0u8);
     types
         .iter()
         .map(|t| {
             if t.is_float() {
                 nf += 1;
-                XMM0 + nf - 1
+                (nf <= floats).then_some(XMM0 + nf - 1)
             } else {
                 ni += 1;
-                [RAX, RDX, RCX, R8][ni - 1]
+                [RAX, RDX, RCX, R8].get(ni - 1).copied()
             }
         })
         .collect()
 }
 
-/// The registers of the results in a convention: for Swift, the first (the
-/// error) in r12, then up to four integers and four floats.
-pub fn result_regs_for(conv: ryvex_ir::Conv, types: &[Type]) -> Vec<u8> {
-    match (conv, types.split_first()) {
-        (ryvex_ir::Conv::Swift, Some((_, rest))) => std::iter::once(R12).chain(result_regs(rest)).collect(),
-        _ => result_regs(types),
+/// The registers of the results of a function of the convention `ir`, on a
+/// system of the convention `conv`: integers in rax, rdx, rcx and r8, floats
+/// in xmm0 to xmm7, the registers of the arguments (xmm0 to xmm5 on Windows,
+/// where a call keeps the others). For Swift, the first (the error) in r12,
+/// then up to four integers and four floats. `None` when they do not fit.
+pub fn result_regs_for(ir: ryvex_ir::Conv, conv: Conv, types: &[Type]) -> Option<Vec<u8>> {
+    match (ir, types.split_first()) {
+        (ryvex_ir::Conv::Swift, Some((_, rest))) => Some(std::iter::once(R12).chain(result_regs(rest, 4)?).collect()),
+        _ => result_regs(types, if conv == Conv::Win64 { 6 } else { 8 }),
     }
 }
 
@@ -410,7 +414,7 @@ impl Lower<'_> {
             results.extend(extra.into_iter().map(|(_, x)| (x, self.ty(x))));
         }
         let types: Vec<Type> = results.iter().map(|r| r.1).collect();
-        let regs = result_regs_for(conv, &types);
+        let regs = result_regs_for(conv, self.conv, &types).expect("results refused before lowering");
         let rets: Vec<Reg> = regs.iter().map(|&r| Reg::phys(r)).collect();
         let clobbers = self.conv.caller_saved();
         match target {
@@ -824,8 +828,9 @@ impl Lower<'_> {
                 extra.sort();
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
+                let regs = result_regs_for(f.conv, self.conv, &types).expect("results refused before lowering");
                 let mut rets = vec![];
-                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(result_regs_for(f.conv, &types)) {
+                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(regs) {
                     let src = self.reg(x);
                     self.mov(t, Reg::phys(r), src);
                     rets.push(Reg::phys(r));

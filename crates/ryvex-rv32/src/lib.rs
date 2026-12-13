@@ -22,6 +22,15 @@
 //! needs them under the names of [`NAMES`]. Floats are in the registers of
 //! the D extension.
 //!
+//! # Several results
+//!
+//! The further results of the IR (`result`), which C does not have, follow
+//! the first in a0 to a7 and fa0 to fa7; the words of the integers that find
+//! no integer register go in the float registers left, one each. Never on
+//! the stack: a caller that reads only the first results of a call could not
+//! leave room for the others, so a function whose results do not fit is
+//! refused (see [`lower::result_locs`]).
+//!
 //! # The frame
 //!
 //! As on RISC-V 64: s0 holds the stack pointer of the entry; below it ra,
@@ -163,6 +172,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for RISC-V 32", f.name)));
     }
     ryvex_codegen::unwind::refuse(f, "RISC-V 32")?;
+    ryvex_codegen::results::refuse(f, "RISC-V 32", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

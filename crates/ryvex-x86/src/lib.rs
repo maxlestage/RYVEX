@@ -31,9 +31,12 @@
 //! callee's. A function that returns through an address (`sret`) takes that
 //! argument off the stack itself (`ret 4`). The stack is aligned to 16 bytes
 //! at every call. Further results (the IR's `result`), which C does not
-//! have, follow in the registers eax, edx, ecx left free, in xmm0 to xmm7
-//! for floats, then on the stack after the arguments, where the caller
-//! leaves room for them.
+//! have, follow in the registers eax, edx, ecx left free, and in xmm0 to
+//! xmm5 for floats and the integers that find no general register (the
+//! 64 bits of an `i64` in one). Never on the stack: a caller that reads only
+//! the first results of a call could not leave room for the others, so a
+//! function whose results do not fit is refused (see
+//! [`ryvex_codegen::results`]).
 //!
 //! # The frame
 //!
@@ -107,6 +110,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
     }
     ryvex_codegen::unwind::refuse(f, "i686")?;
+    ryvex_codegen::results::refuse(f, "i686", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

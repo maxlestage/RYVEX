@@ -340,6 +340,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for AArch64", f.name)));
     }
     ryvex_codegen::unwind::refuse(f, "Windows")?;
+    ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

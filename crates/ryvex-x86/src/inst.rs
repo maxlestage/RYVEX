@@ -272,12 +272,6 @@ pub enum Inst {
         src: Reg,
         off: u32,
     },
-    /// A result a call left at `esp + off`, after its arguments.
-    LoadArg {
-        kind: Kind,
-        dst: Reg,
-        off: u32,
-    },
     /// `mov dst, imm32`: the address of a symbol.
     LeaSym {
         dst: Reg,
@@ -434,7 +428,6 @@ impl MachInst for Inst {
             | Inst::LeaFrame { dst, .. }
             | Inst::LeaSym { dst, .. }
             | Inst::LoadFrame { dst, .. }
-            | Inst::LoadArg { dst, .. }
             | Inst::FromCall { dst, .. } => f(dst, Def),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::Alu { op: Alu::Cmp, dst, src } => {
@@ -878,10 +871,6 @@ impl Asm {
             Inst::StoreArg { kind, src, off } => match kind {
                 Kind::Int => self.rm(&[0x89], n(*src), ESP, *off as i32),
                 Kind::F32 | Kind::F64 => self.movs_frame(false, *kind == Kind::F64, xmm(*src), *off as i32),
-            },
-            Inst::LoadArg { kind, dst, off } => match kind {
-                Kind::Int => self.rm(&[0x8b], n(*dst), ESP, *off as i32),
-                Kind::F32 | Kind::F64 => self.movs_frame(true, *kind == Kind::F64, xmm(*dst), *off as i32),
             },
             Inst::LeaSym { dst, sym } => {
                 self.b(0xb8 + n(*dst));

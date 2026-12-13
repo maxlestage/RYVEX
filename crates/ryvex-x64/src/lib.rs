@@ -88,6 +88,9 @@ fn compile_function_unwind(
     defined: &dyn Fn(&str) -> bool,
     rewrite: &dyn Fn(&mut lower::Lowered),
 ) -> Result<(CompiledFunction, Unwind)> {
+    ryvex_codegen::results::refuse(f, "x86-64", |types, conv| {
+        lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
+    })?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, defined);
     rewrite(&mut lowered);

@@ -26,6 +26,8 @@
 //!
 //! Functions with several results give the second one in rdx or xmm1, as on
 //! Linux: Windows has no such functions, and both registers are free there.
+//! Floats go on up to xmm5 only, the last register a call does not keep; a
+//! function with more is refused.
 //!
 //! The frame is the one of the Linux code: rbp is the frame pointer, the
 //! registers the function must keep are saved below it (the XMM ones whole,
@@ -199,6 +201,9 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         )));
     }
     ryvex_codegen::unwind::refuse(f, "Windows")?;
+    ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {
+        lower::result_regs_for(conv, Conv::Win64, types).is_some()
+    })?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

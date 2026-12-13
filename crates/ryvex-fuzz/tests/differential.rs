@@ -43,3 +43,22 @@ fn the_generated_programs_are_valid_and_finish() {
     }
     eprintln!("{steps} steps");
 }
+
+/// Some functions give more results than the C convention has registers for
+/// on most targets, up to seven: what every backend holds in registers (at
+/// most four integers and four floats, the integers among the first six), so
+/// that a caller reading only the first ones is checked everywhere.
+#[test]
+fn some_functions_have_many_results() {
+    let mut most = 0;
+    for seed in 0..300 {
+        for f in &generate(seed).functions {
+            let results: Vec<ryvex_ir::Type> = f.ret.iter().chain(&f.extra_rets).copied().collect();
+            let floats = results.iter().filter(|t| t.is_float()).count();
+            assert!(floats <= 4 && results.len() - floats <= 4, "seed {seed}: @{} {results:?}", f.name);
+            assert!(results.iter().skip(6).all(|t| t.is_float()), "seed {seed}: @{} {results:?}", f.name);
+            most = most.max(results.len());
+        }
+    }
+    assert_eq!(most, 7);
+}

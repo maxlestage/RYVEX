@@ -59,14 +59,13 @@ const fn zero() -> Reg {
     Reg::phys(ZERO)
 }
 
-const SP_REG: Reg = Reg::phys(SP);
-
 /// Where a word of an argument or a result is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
     /// An integer register: the whole value, or one of its words.
     Gpr(u8),
-    /// A float register: the whole value.
+    /// A float register: the whole value; for a result, also one word of an
+    /// integer (see [`result_locs`]).
     Fpr(u8),
     /// The stack, this many bytes above the stack pointer of the call: the
     /// whole value, or one of its words.
@@ -114,40 +113,33 @@ pub fn classify(types: &[Type]) -> (Vec<Vec<Part>>, u32) {
     (locs, stack)
 }
 
-/// Where the results of a function whose arguments take `args_bytes` on the
-/// stack are: integers in a0 to a7 (an `i64` in two of them), floats in fa0
-/// to fa7, then the stack after the arguments; and the end of what they take
-/// there.
-pub fn result_locs(types: &[Type], args_bytes: u32) -> (Vec<Vec<Part>>, u32) {
-    let (mut ni, mut nf, mut stack) = (0u8, 0u8, args_bytes);
-    let locs = types
+/// Where the results of a function are: integers in a0 to a7 (an `i64` in
+/// two of them), floats in fa0 to fa7, and the words of the integers that
+/// find no integer register in the float registers left, one each. `None`
+/// when they do not fit: results are never in memory, where a caller that
+/// reads only the first ones would leave no room for the others (see
+/// [`ryvex_codegen::results`]).
+pub fn result_locs(types: &[Type]) -> Option<Vec<Vec<Part>>> {
+    let mut ni = 0u8;
+    let mut floats = (FA0..FA0 + 8).map(Part::Fpr);
+    types
         .iter()
         .map(|&t| {
             if t.is_float() {
-                if nf < 8 {
-                    nf += 1;
-                    return vec![Part::Fpr(FA0 + nf - 1)];
-                }
-            } else if t == Type::I64 {
-                if ni <= 6 {
-                    ni += 2;
-                    return vec![Part::Gpr(A0 + ni - 2), Part::Gpr(A0 + ni - 1)];
-                }
-                stack = stack.next_multiple_of(8) + 8;
-                return vec![Part::Stack(stack - 8), Part::Stack(stack - 4)];
-            } else if ni < 8 {
+                Some(vec![floats.next()?])
+            } else if t == Type::I64 && ni <= 6 {
+                ni += 2;
+                Some(vec![Part::Gpr(A0 + ni - 2), Part::Gpr(A0 + ni - 1)])
+            } else if t != Type::I64 && ni < 8 {
                 ni += 1;
-                return vec![Part::Gpr(A0 + ni - 1)];
+                Some(vec![Part::Gpr(A0 + ni - 1)])
+            } else if t == Type::I64 {
+                Some(vec![floats.next()?, floats.next()?])
+            } else {
+                Some(vec![floats.next()?])
             }
-            if t == Type::F64 {
-                stack = stack.next_multiple_of(8) + 8;
-                return vec![Part::Stack(stack - 8)];
-            }
-            stack += 4;
-            vec![Part::Stack(stack - 4)]
         })
-        .collect();
-    (locs, stack)
+        .collect()
 }
 
 /// A value at a call: a word (an integer of 32 bits or less, or a `ptr`),
@@ -509,8 +501,8 @@ impl Lower<'_> {
         let types: Vec<Type> = args.iter().map(|a| a.ty()).collect();
         let (locs, args_bytes) = classify(&types);
         let rtypes: Vec<Type> = results.iter().map(|r| r.0.ty()).collect();
-        let (rlocs, end) = result_locs(&rtypes, args_bytes);
-        self.outgoing = self.outgoing.max(end.max(args_bytes));
+        let rlocs = result_locs(&rtypes).expect("results refused before lowering");
+        self.outgoing = self.outgoing.max(args_bytes);
         // The words of every argument first, then the stack, then the
         // registers: nothing runs between these moves and the call.
         let mut moves: Vec<(Part, Opnd, Option<Reg>)> = vec![];
@@ -555,9 +547,9 @@ impl Lower<'_> {
         let rets: Vec<Reg> = rlocs
             .iter()
             .flatten()
-            .filter_map(|p| match *p {
-                Part::Gpr(r) | Part::Fpr(r) => Some(Reg::phys(r)),
-                Part::Stack(_) => None,
+            .map(|p| match *p {
+                Part::Gpr(r) | Part::Fpr(r) => Reg::phys(r),
+                Part::Stack(_) => unreachable!("results are in registers"),
             })
             .collect();
         match target {
@@ -573,15 +565,11 @@ impl Lower<'_> {
     fn take_result(&mut self, o: Opnd, t: Type, parts: &[Part]) {
         let word = |l: &mut Lower, d: Reg, p: Part| match p {
             Part::Gpr(r) => l.mov(d, Reg::phys(r)),
-            Part::Stack(off) => l.e(Inst::Load { op: LoadOp::Lw, dst: d, base: SP_REG, off: off as i32 }),
-            Part::Fpr(_) => unreachable!("a word in a float register"),
+            Part::Fpr(r) => l.e(Inst::MovFI { double: false, dst: d, src: Reg::phys(r) }),
+            Part::Stack(_) => unreachable!("results are in registers"),
         };
         match (o, parts) {
             (Opnd::F32(d) | Opnd::F64(d), &[Part::Fpr(r)]) => self.e(Inst::FMov { dst: d, src: Reg::phys(r) }),
-            (Opnd::F32(d) | Opnd::F64(d), &[Part::Stack(off)]) => {
-                let double = matches!(o, Opnd::F64(_));
-                self.e(Inst::FLoad { double, dst: d, base: SP_REG, off: off as i32 })
-            }
             (Opnd::Pair(lo, hi), &[a, b]) => {
                 word(self, lo, a);
                 word(self, hi, b);
@@ -1476,21 +1464,14 @@ impl Lower<'_> {
                 values.extend(extra.into_iter().map(|e| e.1));
                 let opnds: Vec<Opnd> = values.iter().map(|&x| self.opnd(x)).collect();
                 let types: Vec<Type> = opnds.iter().map(|o| o.ty()).collect();
-                let (_, args_bytes) = classify(&f.params);
-                let (locs, _) = result_locs(&types, args_bytes);
+                let locs = result_locs(&types).expect("results refused before lowering");
                 let mut rets = vec![];
                 for (o, parts) in opnds.into_iter().zip(locs) {
                     let words = match o {
                         Opnd::F32(r) | Opnd::F64(r) => {
-                            let w = if matches!(o, Opnd::F64(_)) { Width::D } else { Width::S };
-                            match parts[..] {
-                                [Part::Fpr(p)] => {
-                                    self.e(Inst::FMov { dst: Reg::phys(p), src: r });
-                                    rets.push(Reg::phys(p));
-                                }
-                                [Part::Stack(at)] => self.e(Inst::StoreFrame { w, src: r, at: FrameRef::InArgAt(at) }),
-                                _ => unreachable!("the place of a float result"),
-                            }
+                            let [Part::Fpr(p)] = parts[..] else { unreachable!("the place of a float result") };
+                            self.e(Inst::FMov { dst: Reg::phys(p), src: r });
+                            rets.push(Reg::phys(p));
                             continue;
                         }
                         Opnd::Word(r) => vec![r],
@@ -1502,10 +1483,11 @@ impl Lower<'_> {
                                 self.mov(Reg::phys(g), w);
                                 rets.push(Reg::phys(g));
                             }
-                            Part::Stack(at) => {
-                                self.e(Inst::StoreFrame { w: Width::X, src: w, at: FrameRef::InArgAt(at) })
+                            Part::Fpr(p) => {
+                                self.e(Inst::MovIF { double: false, dst: Reg::phys(p), src: w });
+                                rets.push(Reg::phys(p));
                             }
-                            Part::Fpr(_) => unreachable!("a word in a float register"),
+                            Part::Stack(_) => unreachable!("results are in registers"),
                         }
                     }
                 }
@@ -1647,7 +1629,7 @@ mod tests {
     fn results_beyond_the_registers() {
         use Part::*;
         use Type::*;
-        let (locs, end) = result_locs(&[I64, F64, I64, I32, I64, I64, F32], 12);
+        let locs = result_locs(&[I64, F64, I64, I32, I64, I64, F32, I16]).unwrap();
         assert_eq!(
             locs,
             [
@@ -1656,10 +1638,15 @@ mod tests {
                 vec![Gpr(A0 + 2), Gpr(A0 + 3)],
                 vec![Gpr(A0 + 4)],
                 vec![Gpr(A0 + 5), Gpr(A0 + 6)],
-                vec![Stack(16), Stack(20)],
-                vec![Fpr(FA0 + 1)],
+                vec![Fpr(FA0 + 1), Fpr(FA0 + 2)],
+                vec![Fpr(FA0 + 3)],
+                vec![Gpr(A7)],
             ]
         );
-        assert_eq!(end, 24);
+        assert!(result_locs(&[I32; 16]).is_some());
+        assert!(result_locs(&[I32; 17]).is_none());
+        assert!(result_locs(&[F64; 9]).is_none());
+        assert!(result_locs(&[I64, I64, I64, I64, I64, I64, I64, I64]).is_some());
+        assert!(result_locs(&[I64, I64, I64, I64, I64, I64, I64, I64, F32]).is_none());
     }
 }

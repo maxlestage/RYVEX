@@ -98,66 +98,45 @@ pub enum ResLoc {
     Int(u8),
     /// st0, through the temporary area of the frame.
     St0,
+    /// An XMM register: a float, or an integer once eax, edx and ecx are
+    /// taken (its low 32 bits; the 64 of an `i64`).
     Xmm(u8),
-    /// Bytes of the caller's frame, this many above the first argument
-    /// (after the arguments): the callee writes them before it returns.
-    Stack(u32),
 }
 
-/// The locations of the results of a function whose arguments take
-/// `args_bytes`, for each result its registers or its place on the stack:
-/// st0 for a first result that is a float, then eax, edx and ecx for
-/// integers (an `i64` takes two), xmm0 to xmm7 for floats, and the stack
-/// after the arguments for what is left.
-pub fn result_locs(types: &[Type], args_bytes: u32) -> Vec<Vec<ResLoc>> {
+/// How many XMM registers hold results: xmm0 to xmm5. xmm6 and xmm7, the
+/// scratch registers of the allocator, would be overwritten by a reload
+/// between the placing of a result and the `ret`, or between the call and
+/// the reading of the result.
+const RESULT_XMMS: u8 = 6;
+
+/// The locations of the results of a function, for each its registers: st0
+/// for a first result that is a float, then eax, edx and ecx for integers
+/// (an `i64` takes two), xmm0 to xmm5 for floats and for the integers that
+/// do not find general registers. `None` when they do not fit: results are
+/// never in memory (see [`ryvex_codegen::results`]).
+pub fn result_locs(types: &[Type]) -> Option<Vec<Vec<ResLoc>>> {
     let mut ints: &[u8] = &[EAX, EDX, ECX];
-    let mut xmms = XMM0..XMM0 + 8;
-    let mut stack = args_bytes;
-    let mut on_stack = |bytes: u32| {
-        let at = stack;
-        stack += bytes;
-        at
-    };
+    let mut xmms = XMM0..XMM0 + RESULT_XMMS;
     let mut out = vec![];
     for (i, &t) in types.iter().enumerate() {
         out.push(match t {
             Type::F32 | Type::F64 if i == 0 => vec![ResLoc::St0],
-            Type::F32 | Type::F64 => match xmms.next() {
-                Some(x) => vec![ResLoc::Xmm(x)],
-                None => vec![ResLoc::Stack(on_stack(word_bytes(t)))],
-            },
             Type::I64 if ints.len() >= 2 => {
                 let r = vec![ResLoc::Int(ints[0]), ResLoc::Int(ints[1])];
                 ints = &ints[2..];
                 r
             }
-            Type::I64 => {
-                let at = on_stack(8);
-                vec![ResLoc::Stack(at), ResLoc::Stack(at + 4)]
-            }
+            Type::F32 | Type::F64 | Type::I64 => vec![ResLoc::Xmm(xmms.next()?)],
             _ => match ints.split_first() {
                 Some((&r, rest)) => {
                     ints = rest;
                     vec![ResLoc::Int(r)]
                 }
-                None => vec![ResLoc::Stack(on_stack(4))],
+                None => vec![ResLoc::Xmm(xmms.next()?)],
             },
         });
     }
-    out
-}
-
-/// The bytes a call takes on the stack for its arguments and the results
-/// that do not fit in registers.
-pub fn stack_bytes(types: &[Type], args_bytes: u32) -> u32 {
-    result_locs(types, args_bytes)
-        .iter()
-        .zip(types)
-        .map(|(l, &t)| match l[..] {
-            [ResLoc::Stack(at), ..] => at + word_bytes(t),
-            _ => 0,
-        })
-        .fold(args_bytes, u32::max)
+    Some(out)
 }
 
 /// The bytes of a value on the stack: 8 for `i64` and `f64`, 4 for the
@@ -380,9 +359,9 @@ impl Lower<'_> {
             self.e(Inst::StoreArg { kind, src, off });
             off += w.bytes();
         }
+        self.outgoing = self.outgoing.max(off);
         let types: Vec<Type> = results.iter().map(|r| r.1).collect();
-        self.outgoing = self.outgoing.max(stack_bytes(&types, off));
-        let locs = result_locs(&types, off);
+        let locs = result_locs(&types).expect("results refused before lowering");
         let mut rets = vec![];
         let mut x87 = None;
         for (loc, &t) in locs.iter().zip(&types) {
@@ -390,7 +369,6 @@ impl Lower<'_> {
                 match l {
                     ResLoc::Int(r) | ResLoc::Xmm(r) => rets.push(Reg::phys(r)),
                     ResLoc::St0 => x87 = Some(t == Type::F64),
-                    ResLoc::Stack(_) => {}
                 }
             }
         }
@@ -406,6 +384,11 @@ impl Lower<'_> {
                     self.mov(dl, Reg::phys(lo));
                     self.mov(dh, Reg::phys(hi));
                 }
+                (Type::I64, &[ResLoc::Xmm(r)]) => {
+                    let (lo, hi) = self.pair(v);
+                    let tmp = self.tmp(Class::Float);
+                    self.e(Inst::UnpackF64 { lo, hi, src: Reg::phys(r), tmp });
+                }
                 (_, [ResLoc::St0]) => {
                     let d = self.reg(v);
                     self.e(Inst::FromCall { double: t == Type::F64, dst: d });
@@ -415,18 +398,14 @@ impl Lower<'_> {
                     self.mov(d, Reg::phys(r));
                     self.narrow(d, t);
                 }
-                (_, &[ResLoc::Xmm(r)]) => {
+                (Type::F32 | Type::F64, &[ResLoc::Xmm(r)]) => {
                     let d = self.reg(v);
                     self.e(Inst::MovF { dst: d, src: Reg::phys(r) });
                 }
-                (Type::I64, &[ResLoc::Stack(lo), ResLoc::Stack(hi)]) => {
-                    let (dl, dh) = self.pair(v);
-                    self.e(Inst::LoadArg { kind: Kind::Int, dst: dl, off: lo });
-                    self.e(Inst::LoadArg { kind: Kind::Int, dst: dh, off: hi });
-                }
-                (_, &[ResLoc::Stack(off)]) => {
+                (_, &[ResLoc::Xmm(r)]) => {
                     let d = self.reg(v);
-                    self.e(Inst::LoadArg { kind: Lower::kind(t), dst: d, off });
+                    self.e(Inst::MovFI { dst: d, src: Reg::phys(r) });
+                    self.narrow(d, t);
                 }
                 _ => unreachable!("the locations of a result"),
             }
@@ -1218,7 +1197,7 @@ impl Lower<'_> {
                 extra.sort();
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
-                let locs = result_locs(&types, arg_offsets(&f.params).1);
+                let locs = result_locs(&types).expect("results refused before lowering");
                 let mut rets = vec![];
                 let mut x87 = None;
                 for ((x, t), loc) in values.into_iter().zip(types).zip(locs) {
@@ -1229,23 +1208,25 @@ impl Lower<'_> {
                             self.mov(Reg::phys(hi), xh);
                             rets.extend([Reg::phys(lo), Reg::phys(hi)]);
                         }
+                        (Type::I64, &[ResLoc::Xmm(p)]) => {
+                            let (lo, hi) = self.pair(x);
+                            let tmp = self.tmp(Class::Float);
+                            self.e(Inst::PackF64 { dst: Reg::phys(p), lo, hi, tmp });
+                            rets.push(Reg::phys(p));
+                        }
                         (_, &[ResLoc::St0]) => {
                             let r = self.reg(x);
                             x87 = Some((r, t == Type::F64));
                         }
-                        (_, &[ResLoc::Int(p) | ResLoc::Xmm(p)]) => {
+                        (Type::F32 | Type::F64, &[ResLoc::Xmm(p)]) | (_, &[ResLoc::Int(p)]) => {
                             let r = self.reg(x);
                             self.mov_t(t, Reg::phys(p), r);
                             rets.push(Reg::phys(p));
                         }
-                        (Type::I64, &[ResLoc::Stack(lo), ResLoc::Stack(hi)]) => {
-                            let (xl, xh) = self.pair(x);
-                            self.e(Inst::StoreFrame { kind: Kind::Int, src: xl, at: FrameRef::InArg(lo) });
-                            self.e(Inst::StoreFrame { kind: Kind::Int, src: xh, at: FrameRef::InArg(hi) });
-                        }
-                        (_, &[ResLoc::Stack(at)]) => {
+                        (_, &[ResLoc::Xmm(p)]) => {
                             let r = self.reg(x);
-                            self.e(Inst::StoreFrame { kind: Lower::kind(t), src: r, at: FrameRef::InArg(at) });
+                            self.e(Inst::MovIF { dst: Reg::phys(p), src: r });
+                            rets.push(Reg::phys(p));
                         }
                         _ => unreachable!("the locations of a result"),
                     }

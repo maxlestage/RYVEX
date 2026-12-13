@@ -98,17 +98,19 @@ pub fn classify(types: &[Type]) -> (Vec<ArgLoc>, u32) {
 /// The registers of the results of a call: integers in v0 then v1, floats
 /// in f0 then f2, as C returns a structure of two fields; beyond, which
 /// only functions of the IR have, see [`INT_RESULTS`] and [`FLOAT_RESULTS`].
-pub fn result_regs(types: &[Type]) -> Vec<u8> {
+/// `None` when they do not fit: results are never in memory (see
+/// [`ryvex_codegen::results`]).
+pub fn result_regs(types: &[Type]) -> Option<Vec<u8>> {
     let (mut ni, mut nf) = (0, 0);
     types
         .iter()
         .map(|t| {
             if t.is_float() {
                 nf += 1;
-                FLOAT_RESULTS[nf - 1]
+                FLOAT_RESULTS.get(nf - 1).copied()
             } else {
                 ni += 1;
-                INT_RESULTS[ni - 1]
+                INT_RESULTS.get(ni - 1).copied()
             }
         })
         .collect()
@@ -343,7 +345,9 @@ impl Lower<'_> {
             (Some(extra), Some(t)) => std::iter::once(t).chain(extra.iter().copied()).collect(),
             _ => results.iter().map(|r| r.2).collect(),
         };
-        let regs = result_regs(&types);
+        // A callee whose results do not fit is refused when it is compiled.
+        let read: Vec<Type> = results.iter().map(|r| r.2).collect();
+        let regs = result_regs(&types).or_else(|| result_regs(&read)).expect("results refused before lowering");
         let results: Vec<(Value, Type, Reg)> = results
             .into_iter()
             .enumerate()
@@ -822,8 +826,9 @@ impl Lower<'_> {
                 extra.sort();
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
+                let regs = result_regs(&types).expect("results refused before lowering");
                 let mut rets = vec![];
-                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(result_regs(&types)) {
+                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(regs) {
                     let src = self.reg(x);
                     self.mov(t, Reg::phys(r), src);
                     rets.push(Reg::phys(r));

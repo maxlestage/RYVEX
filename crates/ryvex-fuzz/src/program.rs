@@ -104,6 +104,34 @@ const NAN_STANDIN: f64 = -1.25;
 const INTS: [Type; 6] = [Type::I8, Type::I16, Type::I32, Type::I32, Type::I64, Type::I64];
 const FLOATS: [Type; 2] = [Type::F32, Type::F64];
 
+/// The further results of a function whose first result is `first`: one to
+/// three, or now and then four to six, which go beyond the registers of the
+/// C convention on most targets. At most four integers and four floats, the
+/// integers among the first six results: what every backend holds in
+/// registers (s390x has four of each, SPARC64 gives each result the register
+/// of its position, i686 has three general registers then six XMM ones).
+fn extra_results(rng: &mut Rng, first: Type) -> Vec<Type> {
+    let n = if rng.chance(25) { 4 + rng.below(3) } else { 1 + rng.below(3) };
+    let (mut ints, mut floats) = if first.is_float() { (0, 1) } else { (1, 0) };
+    let mut extra = vec![];
+    for _ in 0..n {
+        let int = ints < 4 && extra.len() + 1 < 6;
+        let float = match (int, floats < 4) {
+            (false, false) => break,
+            (int, true) => !int || rng.chance(30),
+            (true, false) => false,
+        };
+        if float {
+            floats += 1;
+            extra.push(rng.pick(&FLOATS));
+        } else {
+            ints += 1;
+            extra.push(rng.pick(&INTS));
+        }
+    }
+    extra
+}
+
 /// The signature of a generated function, and what a call of it costs.
 #[derive(Clone, Debug)]
 struct Sig {
@@ -1497,12 +1525,9 @@ pub fn generate(seed: u64) -> Module {
                 1..=5 => Some(rng.pick(&INTS)),
                 _ => Some(rng.pick(&FLOATS)),
             };
-            let extra = if ret.is_some() && rng.chance(20) {
-                (0..1 + rng.below(3))
-                    .map(|_| if rng.chance(30) { rng.pick(&FLOATS) } else { rng.pick(&INTS) })
-                    .collect()
-            } else {
-                vec![]
+            let extra = match ret {
+                Some(first) if rng.chance(20) => extra_results(&mut rng, first),
+                _ => vec![],
             };
             Sig { name: format!("f{i}"), params, ret, extra, recursive, cost: 0 }
         })

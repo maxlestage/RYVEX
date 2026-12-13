@@ -113,31 +113,6 @@ impl RegInfo for Regs {
     }
 }
 
-/// Refuses the results that do not fit in the registers of the convention,
-/// those of `f` and those it reads from its calls (see
-/// [`lower::result_locs`]).
-fn refuse_results(f: &Function) -> Result<()> {
-    let too_many = |types: &[Type]| lower::result_locs(types).is_none();
-    let own: Vec<Type> = f.ret.iter().chain(&f.extra_rets).copied().collect();
-    if too_many(&own) {
-        return Err(Error(format!("@{}: more results than the registers of ARMv7 hold", f.name)));
-    }
-    for b in &f.blocks {
-        for (i, &v) in b.insts.iter().enumerate() {
-            let Some(t) = f.ty(v).filter(|_| f.inst(v).is_call()) else { continue };
-            let mut types = vec![t];
-            types.extend(b.insts[i + 1..].iter().map_while(|&x| match f.inst(x) {
-                I::Result(c, _) if *c == v => f.ty(x),
-                _ => None,
-            }));
-            if too_many(&types) {
-                return Err(Error(format!("@{}: {v} reads more results than the registers of ARMv7 hold", f.name)));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Compiles one function. A division of `i64`, or a conversion between
 /// `i64` and a float, calls a function of [`ryvex_codegen::int64`], which
 /// [`Armv7`] adds to the object of the module (a function compiled alone
@@ -147,7 +122,8 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
     }
     ryvex_codegen::unwind::refuse(f, "ARMv7")?;
-    refuse_results(f)?;
+    // See [`lower::result_locs`].
+    ryvex_codegen::results::refuse(f, "ARMv7", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

@@ -1044,17 +1044,18 @@ b2:
     );
 }
 
-/// Results beyond the registers: on the stack after the arguments; and a
-/// structure returned through an address the callee takes off the stack.
+/// Results beyond eax, edx and ecx: the floats and the integers in xmm0 to
+/// xmm5 (eight results fill them, an `i64` in one); and a structure returned
+/// through an address the callee takes off the stack.
 #[test]
-fn results_on_the_stack_and_sret() {
+fn results_in_xmm_registers_and_sret() {
     let mut text = String::from(PRINT);
     let mut types = vec![];
     let mut g = Gen::new();
     let x = g.val("i64", "param 0");
     let y = g.val("f64", "param 1");
     let mut values = vec![];
-    for i in 0..14 {
+    for i in 0..8 {
         let (ty, v) = match i % 4 {
             0 => {
                 let k = g.val("i64", &format!("iconst {}", i * 1_000_000_007i64));
@@ -1135,7 +1136,161 @@ b0:
     let ret = g.val("i32", "iconst 5");
     g.line(&format!("ret {ret}"));
     writeln!(text, "export fn @main() -> i32 {{\nb0:\n{}}}\n", g.text).unwrap();
-    check("stack-results", &text);
+    check("xmm-results", &text);
+}
+
+/// A function of results `types` (made from its parameters), then callers
+/// that read only the value of its call, the first two results, all of them,
+/// or only the value of a call through its address, each with a full frame
+/// around the call: a slot, and more values live across it than registers.
+/// What they print shows whether the results unread overwrote anything.
+fn unread_results(types: &[&str]) -> String {
+    let mut text = String::from(PRINT);
+    let mut g = Gen::new();
+    let a = g.val("i32", "param 0");
+    let b = g.val("i64", "param 1");
+    let c = g.val("f64", "param 2");
+    let mut values = vec![];
+    for (i, ty) in types.iter().enumerate() {
+        let k = (i as i64 + 1) * 1_000_000_007;
+        values.push(match *ty {
+            "i64" => {
+                let k = g.val("i64", &format!("iconst {k}"));
+                g.val("i64", &format!("mul {b}, {k}"))
+            }
+            "f64" => {
+                let k = g.val("f64", &format!("fconst {i}.25"));
+                g.val("f64", &format!("fmul {c}, {k}"))
+            }
+            "f32" => {
+                let t = g.val("f32", &format!("fptrunc {c}"));
+                g.val("f32", &format!("fadd {t}, {t}"))
+            }
+            ty => {
+                let k = g.val("i32", &format!("iconst {}", k % 1000));
+                let s = g.val("i32", &format!("add {a}, {k}"));
+                if ty == "i32" { s } else { g.val(ty, &format!("trunc {s}")) }
+            }
+        });
+    }
+    for (i, v) in values.iter().enumerate().skip(1) {
+        g.line(&format!("retx {i}, {v}"));
+    }
+    g.line(&format!("ret {}", values[0]));
+    writeln!(text, "fn @many(i32, i64, f64) -> ({}) noinline {{\nb0:\n{}}}\n", types.join(", "), g.text).unwrap();
+    // An integer of 64 bits from a value, a float times 1000.
+    let widen = |g: &mut Gen, ty: &str, v: &str| match ty {
+        "i64" => v.to_string(),
+        "f32" | "f64" => {
+            let w = if ty == "f32" { g.val("f64", &format!("fpext {v}")) } else { v.to_string() };
+            let k = g.val("f64", "fconst 1000.0");
+            let m = g.val("f64", &format!("fmul {w}, {k}"));
+            g.val("i64", &format!("fptosi {m}"))
+        }
+        _ => g.val("i64", &format!("sext {v}")),
+    };
+    let callers = [("first", 1, false), ("two", 2, false), ("all", types.len(), false), ("through", 1, true)];
+    for (name, read, indirect) in callers {
+        let mut g = Gen::new();
+        let p = g.val("i64", "param 0");
+        let s = g.val("ptr", "slot 64, 8");
+        for k in 0..8 {
+            let m = g.val("i64", &format!("iconst {}", 3 * k + 1));
+            let x = g.val("i64", &format!("mul {p}, {m}"));
+            g.line(&format!("store {x}, {s}+{}", 8 * k));
+        }
+        let mut live = vec![];
+        for k in 0..12 {
+            let m = g.val("i64", &format!("iconst {}", 1000 * k + 13));
+            live.push(("i64", g.val("i64", &format!("xor {p}, {m}"))));
+        }
+        let pf = g.val("f64", &format!("sitofp {p}"));
+        for k in 0..6 {
+            let m = g.val("f64", &format!("fconst {k}.5"));
+            live.push(("f64", g.val("f64", &format!("fadd {pf}, {m}"))));
+        }
+        let a = g.val("i32", &format!("trunc {p}"));
+        let call = if indirect {
+            let f = g.val("ptr", "addr @many");
+            format!("call_ind {f}({a}, {p}, {pf})")
+        } else {
+            format!("call @many({a}, {p}, {pf})")
+        };
+        let r = g.val(types[0], &call);
+        let mut results = vec![(types[0], r.clone())];
+        for (i, &ty) in types.iter().enumerate().take(read).skip(1) {
+            results.push((ty, g.val(ty, &format!("result {r}, {i}"))));
+        }
+        let mut sum = g.val("i64", "iconst 0");
+        let m = g.val("i64", "iconst 31");
+        for &(ty, ref v) in results.iter().chain(&live) {
+            let w = widen(&mut g, ty, v);
+            let x = g.val("i64", &format!("mul {sum}, {m}"));
+            sum = g.val("i64", &format!("add {x}, {w}"));
+        }
+        for k in 0..8 {
+            let l = g.val("i64", &format!("load {s}+{}", 8 * k));
+            let x = g.val("i64", &format!("mul {sum}, {m}"));
+            sum = g.val("i64", &format!("add {x}, {l}"));
+        }
+        for (ty, v) in &results {
+            let w = widen(&mut g, ty, v);
+            g.print("i64", &w);
+        }
+        g.line(&format!("ret {sum}"));
+        writeln!(text, "fn @{name}(i64) -> i64 noinline {{\nb0:\n{}}}\n", g.text).unwrap();
+    }
+    let mut g = Gen::new();
+    let mut live: Vec<String> = (0..6).map(|k| g.val("i64", &format!("iconst {}", 7919 * k + 3))).collect();
+    for (k, (name, ..)) in callers.iter().enumerate() {
+        let x = g.val("i64", &format!("iconst {}", 987_654_321 - 123_456_789 * k as i64));
+        let r = g.val("i64", &format!("call @{name}({x})"));
+        g.print("i64", &r);
+        let y = g.val("i64", &format!("add {r}, {}", live[k]));
+        live.push(y);
+    }
+    for v in &live {
+        g.print("i64", v);
+    }
+    let z = g.val("i32", "iconst 7");
+    g.line(&format!("ret {z}"));
+    writeln!(text, "export fn @main() -> i32 {{\nb0:\n{}}}\n", g.text).unwrap();
+    text
+}
+
+/// Callers that read none of the further results of a call, or only some:
+/// results beyond eax, edx and ecx went on the stack, where such a caller
+/// left no room for them, and overwrote its slots and saved registers.
+#[test]
+fn unread_results_overwrite_nothing() {
+    check("unread-ints", &unread_results(&["i32", "i64", "f64", "i8", "i64", "f32", "i64", "i16"]));
+    check("unread-i64", &unread_results(&["i64"; 7]));
+    check("unread-words", &unread_results(&["i32", "i32", "i32", "i64", "i16", "i64", "i64", "i8", "i64"]));
+    check("unread-floats", &unread_results(&["f64", "f64", "f32", "f64", "i16", "f64", "f64", "i8", "f64"]));
+}
+
+/// Results that the registers cannot hold are refused: a caller that reads
+/// only the first ones could not leave room for the others.
+#[test]
+fn too_many_results_are_refused() {
+    let compile = |text: &str| {
+        let m = parse::module(text).unwrap();
+        verify::module(&m).unwrap();
+        ryvex_x86::compile_executable(&m)
+    };
+    // Seven floats: st0 and six XMM registers; not after an integer.
+    compile(&unread_results(&["f64"; 7])).unwrap();
+    let e = compile(&unread_results(&["i32", "f64", "f64", "f64", "f64", "f64", "f64", "f64"])).expect_err("7 floats");
+    assert!(e.to_string().contains("@many: more results than the registers of i686 hold"), "{e}");
+    compile(&unread_results(&["i64"; 7])).unwrap();
+    let e = compile(&unread_results(&["i64"; 8])).expect_err("eight i64");
+    assert!(e.to_string().contains("more results than the registers of i686 hold"), "{e}");
+    // A caller that reads more results than the registers hold, of a
+    // function it does not define.
+    let reads: String = (1..=8).map(|i| format!("  v{i}:i64 = result v0, {i}\n")).collect();
+    let m = parse::module(&format!("fn @f() -> i32 {{\nb0:\n  v0:i32 = call @g()\n{reads}  ret v0\n}}\n")).unwrap();
+    let e = ryvex_x86::compile_function(&m.functions[0]).expect_err("eight i64 read");
+    assert_eq!(e.to_string(), "@f: v0 reads more results than the registers of i686 hold");
 }
 
 /// 64-bit integers: carries between the halves, shifts by a variable count

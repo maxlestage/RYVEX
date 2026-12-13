@@ -152,6 +152,7 @@ fn compile(
             f.name
         )));
     }
+    ryvex_codegen::results::refuse(f, "PowerPC64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
