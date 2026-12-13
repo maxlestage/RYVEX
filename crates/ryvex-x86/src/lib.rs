@@ -176,6 +176,8 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
         regalloc::Location::Slot(k) => Some(Loc::Mem(ESP as u16, frame.offset(FrameRef::Spill(k)))),
     });
+    // The slots of the IR, at their place above esp.
+    map.slots(lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(ESP as u16, frame.offset(FrameRef::Slot(k))))));
     map.frame(Arch::I686, &asm.cfi);
     map.report(&f.name, asm.code.len());
     let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };

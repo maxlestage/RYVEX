@@ -229,6 +229,10 @@ fn compile(
                         }
                     }
                 });
+                // The slots of the IR, at their place from the frame pointer.
+                map.slots(
+                    lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
+                );
                 let arch = if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le };
                 map.frame(arch, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());

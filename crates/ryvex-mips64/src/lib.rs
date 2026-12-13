@@ -247,6 +247,10 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
                         }
                     }
                 });
+                // The slots of the IR, at their place below fp.
+                map.slots(
+                    lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
+                );
                 map.frame(if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el }, &asm.cfi);
                 map.report(&f.name, asm.code.len());
                 let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };

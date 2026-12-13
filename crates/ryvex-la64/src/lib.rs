@@ -186,6 +186,10 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(Com
                     regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
                     regalloc::Location::Slot(k) => Some(Loc::Mem(FP as u16, frame.offset(FrameRef::Spill(k)))),
                 });
+                // The slots of the IR, at their place below fp.
+                map.slots(
+                    lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
+                );
                 map.frame(Arch::Loongarch64, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());
                 // The landing blocks, now that they have their place.

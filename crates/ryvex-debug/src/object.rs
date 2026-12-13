@@ -12,8 +12,10 @@
 //!
 //! The variables of a function are in memory over its whole body: in the
 //! slots of its frame (at a register plus an offset) or at the address of
-//! a symbol. Every variable of a function is a child of the function: the
-//! scopes of its blocks are not written.
+//! a symbol; or, in optimized code, in a register or a spill slot over
+//! ranges of its code (a list of `.debug_loclists`). Every variable of a
+//! function is a child of the function: the scopes of its blocks are not
+//! written.
 
 use crate::dwarf::{Format, sleb, uleb};
 
@@ -62,6 +64,10 @@ pub enum Location {
     Expr(Vec<u8>),
     /// At the address of a symbol.
     Symbol(String),
+    /// Over ranges of the code of its function: (first offset, the offset
+    /// after the last, the DWARF expression of its place there); nowhere
+    /// else (`.debug_loclists`).
+    List(Vec<(u64, u64, Vec<u8>)>),
     /// Not known: the debugger says it was optimized out.
     None,
 }
@@ -80,7 +86,7 @@ pub struct Variable {
 }
 
 /// A function of the unit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Function {
     pub name: String,
     /// The symbol at the start of its code.
@@ -94,6 +100,11 @@ pub struct Function {
     /// (offset in its code, line of its file): from there on, the code is
     /// that of the line. Of several at one offset, the last counts.
     pub rows: Vec<(u64, u32)>,
+    /// The offset of its code where a breakpoint on the function goes, past
+    /// the prologue (`DW_LNS_set_prologue_end` on the row there): debuggers
+    /// read it rather than analyse the prologue, which they cannot for the
+    /// frames of RYVEX on i686 and ARMv7. None: they analyse it.
+    pub prologue_end: Option<u64>,
     pub params: Vec<Variable>,
     pub locals: Vec<Variable>,
 }
@@ -192,6 +203,8 @@ const DW_UT_COMPILE: u8 = 0x01;
 const DW_LANG_C11: u16 = 0x001d;
 const DW_OP_ADDR: u8 = 0x03;
 const DW_OP_CALL_FRAME_CFA: u8 = 0x9c;
+const DW_LLE_END_OF_LIST: u8 = 0x00;
+const DW_LLE_START_LENGTH: u8 = 0x08;
 // The line program.
 const DW_LNCT_PATH: u64 = 0x1;
 const DW_LNCT_DIRECTORY_INDEX: u64 = 0x2;
@@ -199,6 +212,7 @@ const DW_LNS_COPY: u8 = 1;
 const DW_LNS_ADVANCE_PC: u8 = 2;
 const DW_LNS_ADVANCE_LINE: u8 = 3;
 const DW_LNS_SET_FILE: u8 = 4;
+const DW_LNS_SET_PROLOGUE_END: u8 = 10;
 const DW_LNE_END_SEQUENCE: u8 = 1;
 const DW_LNE_SET_ADDRESS: u8 = 2;
 const LINE_BASE: i8 = -5;
@@ -232,6 +246,8 @@ const AB_RECORD_DECLARATION: u64 = 22;
 const AB_UNION_DECLARATION: u64 = 23;
 const AB_PARAM_NOWHERE: u64 = 24;
 const AB_LOCAL_NOWHERE: u64 = 25;
+const AB_PARAM_LIST: u64 = 26;
+const AB_LOCAL_LIST: u64 = 27;
 
 /// An abbreviation: its code, its tag, whether it has children, and its
 /// attributes with their forms.
@@ -239,7 +255,7 @@ type Abbreviation = (u64, u64, bool, Vec<(u64, u64)>);
 
 /// The abbreviations of the unit.
 fn abbreviations() -> Vec<Abbreviation> {
-    let var = |tag, location: bool, external: bool| {
+    let var = |tag, location: Option<u64>, external: bool| {
         let mut a = vec![
             (DW_AT_NAME, DW_FORM_STRP),
             (DW_AT_DECL_FILE, DW_FORM_UDATA),
@@ -249,8 +265,8 @@ fn abbreviations() -> Vec<Abbreviation> {
         if external {
             a.push((DW_AT_EXTERNAL, DW_FORM_FLAG));
         }
-        if location {
-            a.push((DW_AT_LOCATION, DW_FORM_EXPRLOC));
+        if let Some(form) = location {
+            a.push((DW_AT_LOCATION, form));
         }
         (tag, a)
     };
@@ -276,13 +292,15 @@ fn abbreviations() -> Vec<Abbreviation> {
         a.push((DW_AT_BYTE_SIZE, DW_FORM_UDATA));
         a
     };
+    let expr = Some(DW_FORM_EXPRLOC);
     let (param, local, global) = (
-        var(DW_TAG_FORMAL_PARAMETER, true, false),
-        var(DW_TAG_VARIABLE, true, false),
-        var(DW_TAG_VARIABLE, true, true),
+        var(DW_TAG_FORMAL_PARAMETER, expr, false),
+        var(DW_TAG_VARIABLE, expr, false),
+        var(DW_TAG_VARIABLE, expr, true),
     );
-    let (param_nowhere, local_nowhere) =
-        (var(DW_TAG_FORMAL_PARAMETER, false, false), var(DW_TAG_VARIABLE, false, false));
+    let (param_nowhere, local_nowhere) = (var(DW_TAG_FORMAL_PARAMETER, None, false), var(DW_TAG_VARIABLE, None, false));
+    let list = Some(DW_FORM_SEC_OFFSET);
+    let (param_list, local_list) = (var(DW_TAG_FORMAL_PARAMETER, list, false), var(DW_TAG_VARIABLE, list, false));
     vec![
         (
             AB_UNIT,
@@ -362,6 +380,8 @@ fn abbreviations() -> Vec<Abbreviation> {
         ),
         (AB_PARAM_NOWHERE, param_nowhere.0, false, param_nowhere.1),
         (AB_LOCAL_NOWHERE, local_nowhere.0, false, local_nowhere.1),
+        (AB_PARAM_LIST, param_list.0, false, param_list.1),
+        (AB_LOCAL_LIST, local_list.0, false, local_list.1),
     ]
 }
 
@@ -473,7 +493,8 @@ impl Strings {
 
 impl Unit {
     /// The sections: `.debug_abbrev`, `.debug_info`, `.debug_line`,
-    /// `.debug_str` and `.debug_line_str`, for a target of `format`.
+    /// `.debug_str` and `.debug_line_str`, and `.debug_loclists` when a
+    /// variable has a list of places, for a target of `format`.
     pub fn write(&self, format: Format) -> Vec<Section> {
         let mut strs = Strings::default();
         let mut line_strs = Strings::default();
@@ -603,8 +624,23 @@ impl Unit {
                 }
             }
         }
-        // What a variable is, where it is.
-        let variable = |info: &mut Out, refs: &mut Vec<(usize, TypeId)>, strs: &mut Strings, v: &Variable, code| {
+        // The lists of places: a header, then each list, its ranges from
+        // the address of its function.
+        let mut loclists = Out::new(format);
+        loclists.u32(0);
+        loclists.u16(5);
+        loclists.u8(format.address_size);
+        loclists.u8(0); // segment selector size
+        loclists.u32(0); // no table of offsets
+        let mut lists = 0;
+        // What a variable is, where it is (`symbol`: of its function).
+        let variable = |info: &mut Out,
+                        refs: &mut Vec<(usize, TypeId)>,
+                        strs: &mut Strings,
+                        loclists: &mut Out,
+                        v: &Variable,
+                        code,
+                        symbol: &str| {
             info.uleb(code);
             info.offset_in(".debug_str", strs.add(&v.name));
             info.uleb(v.file as u64 + 1);
@@ -612,6 +648,9 @@ impl Unit {
             reference(info, refs, v.ty);
             if code == AB_GLOBAL {
                 info.u8(v.external as u8);
+            }
+            if code == AB_PARAM_NOWHERE || code == AB_LOCAL_NOWHERE {
+                return;
             }
             match &v.location {
                 Location::Expr(e) => {
@@ -623,12 +662,23 @@ impl Unit {
                     info.u8(DW_OP_ADDR);
                     info.addr(s, 0);
                 }
+                Location::List(ranges) => {
+                    info.offset_in(".debug_loclists", loclists.bytes.len() as u32);
+                    for (from, to, expr) in ranges {
+                        loclists.u8(DW_LLE_START_LENGTH);
+                        loclists.addr(symbol, *from as i64);
+                        loclists.uleb(to - from);
+                        loclists.uleb(expr.len() as u64);
+                        loclists.bytes.extend_from_slice(expr);
+                    }
+                    loclists.u8(DW_LLE_END_OF_LIST);
+                }
                 Location::None => {}
             }
         };
         for g in &self.globals {
-            if g.location != Location::None {
-                variable(&mut info, &mut refs, &mut strs, g, AB_GLOBAL);
+            if matches!(g.location, Location::Expr(_) | Location::Symbol(_)) {
+                variable(&mut info, &mut refs, &mut strs, &mut loclists, g, AB_GLOBAL, "");
             }
         }
         for f in &self.functions {
@@ -644,12 +694,21 @@ impl Unit {
             info.u64(f.size);
             info.uleb(1);
             info.u8(DW_OP_CALL_FRAME_CFA);
-            for (vars, (code, nowhere)) in
-                [(&f.params, (AB_PARAM, AB_PARAM_NOWHERE)), (&f.locals, (AB_LOCAL, AB_LOCAL_NOWHERE))]
-            {
+            for (vars, (code, nowhere, list)) in [
+                (&f.params, (AB_PARAM, AB_PARAM_NOWHERE, AB_PARAM_LIST)),
+                (&f.locals, (AB_LOCAL, AB_LOCAL_NOWHERE, AB_LOCAL_LIST)),
+            ] {
                 for v in vars {
-                    let code = if v.location == Location::None { nowhere } else { code };
-                    variable(&mut info, &mut refs, &mut strs, v, code);
+                    let code = match &v.location {
+                        Location::None => nowhere,
+                        Location::List(ranges) if ranges.is_empty() => nowhere,
+                        Location::List(_) => {
+                            lists += 1;
+                            list
+                        }
+                        _ => code,
+                    };
+                    variable(&mut info, &mut refs, &mut strs, &mut loclists, v, code, &f.symbol);
                 }
             }
             info.u8(0);
@@ -660,13 +719,18 @@ impl Unit {
         }
         info.patch_length(0);
 
-        vec![
+        let mut sections = vec![
             Section { name: ".debug_abbrev", bytes: abbrev, relocs: vec![] },
             info.section(".debug_info"),
             line,
             Section { name: ".debug_str", bytes: strs.bytes, relocs: vec![] },
             Section { name: ".debug_line_str", bytes: line_strs.bytes, relocs: vec![] },
-        ]
+        ];
+        if lists > 0 {
+            loclists.patch_length(0);
+            sections.push(loclists.section(".debug_loclists"));
+        }
+        sections
     }
 
     fn line_program(&self, format: Format, line_strs: &mut Strings) -> Section {
@@ -726,6 +790,9 @@ impl Unit {
                     out.sleb(l as i64 - line);
                     line = l as i64;
                 }
+                if f.prologue_end == Some(at) {
+                    out.u8(DW_LNS_SET_PROLOGUE_END);
+                }
                 out.u8(DW_LNS_COPY);
             }
             if f.size > addr {
@@ -740,8 +807,8 @@ impl Unit {
 }
 
 /// The rows of a function in the order of the code, inside it, one per
-/// offset (the last given wins), without repeating a line; a line of 0 is
-/// none and is left out.
+/// offset (the last given wins), without repeating a line (but on the end
+/// of the prologue); a line of 0 is none and is left out.
 pub fn rows(f: &Function) -> Vec<(u64, u32)> {
     let mut rows: Vec<(u64, u32)> = f.rows.iter().copied().filter(|r| r.0 < f.size && r.1 > 0).collect();
     rows.sort_by_key(|r| r.0);
@@ -752,8 +819,59 @@ pub fn rows(f: &Function) -> Vec<(u64, u32)> {
             _ => out.push(r),
         }
     }
-    out.dedup_by(|b, a| a.1 == b.1);
+    out.dedup_by(|b, a| a.1 == b.1 && f.prologue_end != Some(b.0));
     out
+}
+
+/// The call frame information of a function of the object: the rules of
+/// its frame as call frame instructions, from its first byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// The symbol at the start of its code.
+    pub symbol: String,
+    /// The bytes of its code.
+    pub size: u64,
+    pub instructions: Vec<u8>,
+}
+
+/// `.debug_frame` (version 4) of an object, for the targets whose objects
+/// have no `.eh_frame` (RISC-V 32, and ARMv7 whose unwinding tables are
+/// those of ARM): a common entry (CIE), then an entry (FDE) per function,
+/// each padded with `DW_CFA_nop` to the size of an address. The offset of
+/// the common entry in each entry is a relocation against the section, the
+/// address of each function one against its symbol. None without functions.
+pub fn debug_frame(format: Format, common: &crate::dwarf::FrameCommon, frames: &[Frame]) -> Option<Section> {
+    if frames.is_empty() {
+        return None;
+    }
+    let mut out = Out::new(format);
+    let close = |out: &mut Out, start: usize| {
+        while !(out.bytes.len() - start).is_multiple_of(format.address_size as usize) {
+            out.u8(0);
+        }
+        out.patch_length(start);
+    };
+    out.u32(0);
+    out.u32(0xffff_ffff); // the CIE id of .debug_frame
+    out.u8(4); // the version
+    out.u8(0); // no augmentation
+    out.u8(format.address_size);
+    out.u8(0); // segment selector size
+    out.uleb(1);
+    out.sleb(-(common.factor as i64));
+    out.uleb(common.return_register as u64);
+    out.bytes.extend_from_slice(&common.initial);
+    close(&mut out, 0);
+    for f in frames {
+        let start = out.bytes.len();
+        out.u32(0);
+        out.offset_in(".debug_frame", 0);
+        out.addr(&f.symbol, 0);
+        out.n(f.size, format.address_size as usize);
+        out.bytes.extend_from_slice(&f.instructions);
+        close(&mut out, start);
+    }
+    Some(out.section(".debug_frame"))
 }
 
 /// The name of the data object that holds a section.
@@ -830,6 +948,7 @@ mod tests {
                 ret: Some(0),
                 size: 32,
                 rows: vec![(0, 3), (8, 4), (8, 5), (20, 5), (24, 0), (40, 9)],
+                prologue_end: Some(8),
                 params: vec![var("a", 3, Location::Expr(vec![0x76, 0x7c]))],
                 locals: vec![var("s", 5, Location::Symbol("f.s.1".into())), var("gone", 4, Location::None)],
             }],
@@ -872,5 +991,59 @@ mod tests {
         assert_eq!(data[1].section.as_deref(), Some(".debug_info"));
         assert!(data[1].relocs.iter().any(|r| r.symbol == ".Ldebug_str" && r.form == ryvex_ir::RelocForm::Abs32));
         assert!(data[1].relocs.iter().any(|r| r.symbol == "f" && r.form == ryvex_ir::RelocForm::Abs64));
+    }
+
+    /// The line program marks the end of the prologue.
+    #[test]
+    fn the_end_of_the_prologue() {
+        let line = &unit().write(Format::LE64)[2];
+        // DW_LNS_set_prologue_end, then DW_LNS_copy: the row of offset 8.
+        assert!(line.bytes.windows(2).any(|w| w == [DW_LNS_SET_PROLOGUE_END, DW_LNS_COPY]));
+        let mut u = unit();
+        u.functions[0].prologue_end = None;
+        assert!(!u.write(Format::LE64)[2].bytes.windows(2).any(|w| w == [DW_LNS_SET_PROLOGUE_END, DW_LNS_COPY]));
+    }
+
+    /// A variable in places over ranges of the code: a list of
+    /// `.debug_loclists`, each range from the symbol of its function.
+    #[test]
+    fn lists_of_places() {
+        let mut u = unit();
+        u.functions[0].params[0].location = Location::List(vec![(4, 12, vec![0x50]), (20, 32, vec![0x70, 0x08])]);
+        let sections = u.write(Format::BE64);
+        assert_eq!(sections.last().unwrap().name, ".debug_loclists");
+        assert!(sections[1].relocs.iter().any(|r| r.target == Target::Section(".debug_loclists")));
+        let lists = sections.last().unwrap();
+        // The header: its length, version 5 (big-endian), addresses of 8
+        // bytes, no segments, no table of offsets.
+        assert_eq!(&lists.bytes[4..12], &[0, 5, 8, 0, 0, 0, 0, 0]);
+        assert_eq!(lists.bytes[0..4], ((lists.bytes.len() - 4) as u32).to_be_bytes());
+        let relocs: Vec<(&Target, i64, u64)> = lists.relocs.iter().map(|r| (&r.target, r.addend, r.offset)).collect();
+        let f = Target::Symbol("f".into());
+        assert_eq!(relocs, [(&f, 4, 13), (&f, 20, 25)]);
+        assert_eq!(&lists.bytes[21..24], &[8, 1, 0x50]);
+        assert_eq!(lists.bytes.last(), Some(&DW_LLE_END_OF_LIST));
+        // Nowhere: no list.
+        u.functions[0].params[0].location = Location::List(vec![]);
+        assert!(u.write(Format::BE64).iter().all(|s| s.name != ".debug_loclists"));
+    }
+
+    /// `.debug_frame` of an object: the common entry and the entries padded
+    /// to the size of an address, the offset of the common entry relocated
+    /// against the section, the address of each function against its symbol.
+    #[test]
+    fn frames_of_an_object() {
+        let common = crate::dwarf::FrameCommon { factor: 4, return_register: 14, initial: vec![0x0c, 13, 0] };
+        let frame = Frame { symbol: "f".into(), size: 32, instructions: vec![0x44, 0x0e, 8] };
+        let s = debug_frame(Format::LE32, &common, &[frame]).unwrap();
+        assert_eq!(s.name, ".debug_frame");
+        // The common entry: 18 bytes, padded to 20.
+        assert_eq!(&s.bytes[0..8], &[16, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(&s.bytes[8..12], &[4, 0, 4, 0]);
+        let relocs: Vec<(u64, u8, &Target)> = s.relocs.iter().map(|r| (r.offset, r.size, &r.target)).collect();
+        assert_eq!(relocs, [(24, 4, &Target::Section(".debug_frame")), (28, 4, &Target::Symbol("f".into()))]);
+        assert_eq!(&s.bytes[32..36], &32u32.to_le_bytes());
+        assert_eq!(s.bytes.len(), 40);
+        assert!(debug_frame(Format::LE32, &common, &[]).is_none());
     }
 }

@@ -220,6 +220,13 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunct
                         }
                     }
                 });
+                // The slots of the IR, at their place below %fp + the bias.
+                map.slots(
+                    lowered
+                        .slot_values
+                        .iter()
+                        .map(|&(k, v)| (v, Loc::Mem(FP as u16, BIAS + frame.offset(FrameRef::Slot(k))))),
+                );
                 map.frame(Arch::Sparc64, &rules);
                 map.report(&f.name, asm.code.len());
                 let mut unwind = Unwind { cfi: rules.to_vec(), ..Unwind::of(&prepared.func) };

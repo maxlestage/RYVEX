@@ -533,9 +533,9 @@ fn rows(f: &Subprogram) -> Vec<Row> {
     out
 }
 
-/// Reads back the rows of a line program written by [`Unit::write_as`]:
-/// (address, line, end of sequence). For tests and checks; it reads only the
-/// opcodes the writer uses. The byte order is found from the version, the
+/// Reads back the rows of a line program written by [`Unit::write_as`] or
+/// by [`crate::object`]: (address, line, end of sequence). For tests and
+/// checks; it reads only the opcodes the writers use. The byte order is found from the version, the
 /// size of the addresses from the header.
 pub fn decode_lines(line: &[u8]) -> Result<Vec<(u64, u32, bool)>, String> {
     let get = |at: usize, n: usize| line.get(at..at + n).ok_or("the line table is cut short".to_string());
@@ -607,6 +607,12 @@ pub fn decode_lines(line: &[u8]) -> Result<Vec<(u64, u32, bool)>, String> {
             DW_LNS_COPY => out.push((addr, ln as u32, false)),
             DW_LNS_ADVANCE_PC => addr += read_uleb(&mut pos)?,
             DW_LNS_ADVANCE_LINE => ln += read_sleb(&mut pos)?,
+            // The file, the column and the instruction set (an operand
+            // each), and the flags (none): not kept.
+            4 | 5 | 12 => {
+                read_uleb(&mut pos)?;
+            }
+            6..=8 | 10 | 11 => {}
             _ => return Err(format!("opcode {op}")),
         }
     }

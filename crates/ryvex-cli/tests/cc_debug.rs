@@ -1,0 +1,484 @@
+//! `ryvex cc -g` on every ELF target of Linux: x86-64, AArch64, RISC-V 64,
+//! LoongArch64, PowerPC64 (ELFv2, both byte orders), MIPS64 (both), s390x,
+//! SPARC64, i686, ARMv7 and RISC-V 32.
+//!
+//! For each target, a C program that needs no C library is compiled with
+//! `-g -c`, at `-O0` and at `-O2`, and:
+//!
+//! - the object has the sections of the debugging information, in the
+//!   class and the byte order of the target, `.debug_frame` where its
+//!   unwinding tables are not `.eh_frame` (RISC-V 32, ARMv7), and
+//!   `.debug_loclists` with the optimizer (the parameters in registers);
+//!   RYVEX reads its lines back: every statement at `-O0`, the start and
+//!   the calls of each function at `-O2`;
+//! - `llvm-dwarfdump --verify` reads the object without a complaint;
+//! - linked by `ld.lld` with an entry written for the target (assembled by
+//!   clang, or clang-18 where clang lacks the target), the executable is
+//!   read the same and runs (under QEMU, natively on x86), with the status
+//!   the program computes;
+//! - a debugger, through the stub of QEMU (`qemu-ARCH -g PORT` and
+//!   `gdb-multiarch`, when it is on the path), or `gdb` natively on x86,
+//!   stops on a function and on a line, gives the backtrace, prints the
+//!   parameters and the variables of each frame, arrays, structures,
+//!   bit-fields, floats, and the type of a structure; with the optimizer,
+//!   it stops on a recursive function and prints its parameter, in that
+//!   frame and in those of its callers. GDB does not unwind the frames of
+//!   SPARC64 programs under QEMU (those of clang neither): there, the frame
+//!   of the breakpoint only.
+//!
+//! A tool that is not installed skips its part, with a message.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const RYVEX: &str = env!("CARGO_BIN_EXE_ryvex");
+
+/// The program: it returns 10.
+const PROGRAM: &str = "struct point { int x; int y; };
+struct node { struct node *next; double value; unsigned flags : 3; char name[8]; };
+long total = 5;
+
+static int square(int v)
+{
+    int r = v * v;
+    return r;
+}
+
+int sum(const int *a, int n)
+{
+    int s = 0;
+    for (int i = 0; i < n; i++) {
+        s += square(a[i]);
+    }
+    return s;
+}
+
+int fact(int n)
+{
+    if (n <= 1)
+        return 1;
+    return n * fact(n - 1);
+}
+
+int main(void)
+{
+    int nums[4] = {1, 2, 3, 4};
+    struct point p = {3, 4};
+    struct node nd = {0, 2.5, 5, \"abc\"};
+    double d = 1.5;
+    float f = 0.25f;
+    short sh = -7;
+    unsigned char uc = 200;
+    long long big = 1234567890123LL;
+    int s = sum(nums, 4);
+    total += s + p.x + nd.flags + fact(4) + sh + uc + (int)(big >> 30);
+    return (int)(total % 100) + (int)d + (int)f;
+}
+";
+
+/// The entry of the executables: calls `main`, then exits with what it
+/// returned; and the memory functions a compiler may call.
+const START: &str = r#"#if defined(__x86_64__)
+__asm__(".globl _start\n_start:\n call main\n mov %eax, %edi\n mov $60, %eax\n syscall\n");
+#elif defined(__aarch64__)
+__asm__(".globl _start\n_start:\n bl main\n mov x8, #93\n svc #0\n");
+#elif defined(__riscv)
+__asm__(".globl _start\n_start:\n call main\n li a7, 93\n ecall\n");
+#elif defined(__loongarch__)
+__asm__(".globl _start\n_start:\n bl main\n li.w $a7, 93\n syscall 0\n");
+#elif defined(__powerpc64__)
+__asm__(".globl _start\n_start:\n lis 2, .TOC.@highest\n ori 2, 2, .TOC.@higher\n rldicr 2, 2, 32, 31\n"
+        " oris 2, 2, .TOC.@h\n ori 2, 2, .TOC.@l\n stdu 1, -64(1)\n bl main\n nop\n li 0, 1\n sc\n");
+#elif defined(__s390x__)
+__asm__(".globl _start\n_start:\n aghi %r15, -160\n brasl %r14, main\n svc 1\n");
+#elif defined(__mips__)
+__asm__(".globl _start\n.set noreorder\n_start:\n daddiu $sp, $sp, -32\n dla $gp, _gp\n dla $t9, main\n"
+        " jalr $t9\n nop\n move $a0, $v0\n li $v0, 5058\n syscall\n nop\n.set reorder\n");
+#elif defined(__sparc__)
+__asm__(".globl _start\n_start:\n save %sp, -192, %sp\n call main\n nop\n mov 1, %g1\n ta 0x6d\n");
+#elif defined(__i386__)
+__asm__(".globl _start\n_start:\n call main\n mov %eax, %ebx\n mov $1, %eax\n int $0x80\n");
+#elif defined(__arm__)
+__asm__(".globl _start\n_start:\n bl main\n mov r7, #1\n svc #0\n");
+#endif
+typedef __SIZE_TYPE__ size_t;
+void *memcpy(void *d, const void *s, size_t n) { char *a = d; const char *b = s; while (n--) *a++ = *b++; return d; }
+void *memset(void *d, int c, size_t n) { char *a = d; while (n--) *a++ = (char)c; return d; }
+"#;
+
+struct Target {
+    /// What `--target` names for RYVEX.
+    triple: &'static str,
+    /// What clang assembles the entry for.
+    clang: &'static [&'static str],
+    /// The emulator that runs its programs.
+    qemu: &'static str,
+    class64: bool,
+    big_endian: bool,
+    /// Whether its objects get `.debug_frame` (no `.eh_frame`).
+    debug_frame: bool,
+    /// Whether GDB unwinds its frames under QEMU.
+    unwinds: bool,
+}
+
+const fn target(triple: &'static str, clang: &'static [&'static str], qemu: &'static str) -> Target {
+    Target { triple, clang, qemu, class64: true, big_endian: false, debug_frame: false, unwinds: true }
+}
+
+const TARGETS: [Target; 13] = [
+    target("x86_64-linux-gnu", &["--target=x86_64-linux-gnu"], "qemu-x86_64"),
+    target("aarch64-linux-gnu", &["--target=aarch64-linux-gnu"], "qemu-aarch64"),
+    target("riscv64-linux-gnu", &["--target=riscv64-linux-gnu"], "qemu-riscv64"),
+    target("loongarch64-linux-gnu", &["--target=loongarch64-linux-gnu"], "qemu-loongarch64"),
+    target("powerpc64le-linux-gnu", &["--target=powerpc64le-linux-gnu"], "qemu-ppc64le"),
+    Target {
+        big_endian: true,
+        ..target("powerpc64-linux-gnuabielfv2", &["--target=powerpc64-linux-gnu", "-mabi=elfv2"], "qemu-ppc64")
+    },
+    Target { big_endian: true, ..target("s390x-linux-gnu", &["--target=s390x-linux-gnu"], "qemu-s390x") },
+    target(
+        "mips64el-linux-gnuabi64",
+        &["--target=mips64el-linux-gnuabi64", "-fno-pic", "-mno-abicalls"],
+        "qemu-mips64el",
+    ),
+    Target {
+        big_endian: true,
+        ..target(
+            "mips64-linux-gnuabi64",
+            &["--target=mips64-linux-gnuabi64", "-fno-pic", "-mno-abicalls"],
+            "qemu-mips64",
+        )
+    },
+    Target {
+        big_endian: true,
+        unwinds: false,
+        ..target("sparc64-linux-gnu", &["--target=sparc64-linux-gnu"], "qemu-sparc64")
+    },
+    Target { class64: false, ..target("i686-linux-gnu", &["--target=i686-linux-gnu"], "qemu-i386") },
+    Target {
+        class64: false,
+        debug_frame: true,
+        ..target("armv7-linux-gnueabihf", &["--target=armv7-linux-gnueabihf"], "qemu-arm")
+    },
+    Target {
+        class64: false,
+        debug_frame: true,
+        ..target("riscv32-linux-gnu", &["--target=riscv32-linux-gnu"], "qemu-riscv32")
+    },
+];
+
+/// A directory of its own for a test, removed when the test ends.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("cc-debug-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn installed(tool: &str, version: &str) -> bool {
+    Command::new(tool).arg(version).stdin(Stdio::null()).output().is_ok_and(|o| o.status.success())
+}
+
+fn text(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+}
+
+/// Runs a command; another test may fork while the program is still open
+/// for writing, which fails with ETXTBSY for a moment.
+fn output(cmd: &mut Command) -> std::io::Result<Output> {
+    let mut tries = 0;
+    loop {
+        match cmd.stdin(Stdio::null()).output() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Waits for a child at most `limit`; kills it after.
+fn wait_for(mut child: std::process::Child, limit: Duration) -> Option<Output> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// Whether the programs of a target run on this machine without QEMU.
+fn native(t: &Target) -> bool {
+    cfg!(all(target_arch = "x86_64", target_os = "linux")) && matches!(t.triple, "x86_64-linux-gnu" | "i686-linux-gnu")
+}
+
+/// The sorted lines of the line table of an object, as RYVEX reads it.
+fn lines(object: &[u8]) -> Vec<u32> {
+    let line = ryvex_codegen::elf::section(object, ".debug_line").unwrap().expect(".debug_line");
+    let mut lines: Vec<u32> = ryvex_debug::dwarf::decode_lines(line).unwrap().iter().map(|r| r.1).collect();
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
+/// `llvm-dwarfdump --verify` on a file, when it is installed.
+fn verify(path: &Path, what: &str) {
+    if !installed("llvm-dwarfdump", "--version") {
+        return;
+    }
+    let out = Command::new("llvm-dwarfdump").arg("--verify").arg(path).output().unwrap();
+    assert!(out.status.success() && text(&out).contains("No errors."), "{what}: {}", text(&out));
+}
+
+/// The object of the entry, assembled by the first clang that knows the
+/// target; None (said) when none does.
+fn entry(dir: &Path, t: &Target) -> Option<PathBuf> {
+    let source = dir.join("start.c");
+    std::fs::write(&source, START).unwrap();
+    let object = dir.join("start.o");
+    for clang in ["clang", "clang-18", "clang-21", "clang-20", "clang-19"] {
+        let mut cmd = Command::new(clang);
+        cmd.args(t.clang).args(["-O1", "-ffreestanding", "-fno-builtin", "-c"]).arg(&source).arg("-o").arg(&object);
+        if cmd.stdin(Stdio::null()).output().is_ok_and(|o| o.status.success()) {
+            return Some(object);
+        }
+    }
+    eprintln!("{}: no clang assembles its entry here: not linked", t.triple);
+    None
+}
+
+/// What a debugger prints of `commands` on the program at `path`: GDB
+/// natively, or `gdb-multiarch` through the stub of QEMU on a free port.
+/// None (said) when it cannot be had here.
+fn debug(t: &Target, path: &Path, commands: &[&str]) -> Option<String> {
+    let native = native(t);
+    let gdb = if native { "gdb" } else { "gdb-multiarch" };
+    if !installed(gdb, "--version") || (!native && !installed(t.qemu, "-version")) {
+        eprintln!("{}: no {gdb} or no {}: not debugged", t.triple, t.qemu);
+        return None;
+    }
+    // The breakpoints, then the run, then the other commands.
+    let (breaks, rest): (Vec<&str>, Vec<&str>) = commands.iter().partition(|c| c.starts_with("break "));
+    for _ in 0..3 {
+        let mut cmd = Command::new(gdb);
+        cmd.args(["-batch", "-nx"]);
+        let mut qemu = None;
+        if !native {
+            let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
+            let mut q = Command::new(t.qemu);
+            q.args(["-g", &port.to_string()])
+                .arg(path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            qemu = Some(q.spawn().ok()?);
+            // GDB tries again until the stub of QEMU listens.
+            cmd.args(["-ex", "set tcp connect-timeout 30", "-ex", &format!("target remote 127.0.0.1:{port}")]);
+        }
+        for c in &breaks {
+            cmd.args(["-ex", c]);
+        }
+        cmd.args(["-ex", if native { "run" } else { "continue" }]);
+        for c in &rest {
+            cmd.args(["-ex", c]);
+        }
+        cmd.args(["-ex", "kill"]).arg(path);
+        let child = cmd.current_dir(path.parent()?).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = wait_for(child.spawn().ok()?, Duration::from_secs(120));
+        if let Some(mut q) = qemu {
+            let _ = q.kill();
+            let _ = q.wait();
+        }
+        let Some(out) = out else {
+            eprintln!("{}: {gdb} did not finish: not debugged", t.triple);
+            return None;
+        };
+        let text = text(&out);
+        if text.contains("Connection refused") || text.contains("Connection timed out") {
+            continue;
+        }
+        if !text.contains("Breakpoint 1,") && (text.contains("ptrace") || text.contains("not permitted")) {
+            eprintln!("{}: {gdb} cannot trace a process here: not debugged\n{text}", t.triple);
+            return None;
+        }
+        return Some(text);
+    }
+    eprintln!("{}: {gdb} cannot reach the stub of {}: not debugged", t.triple, t.qemu);
+    None
+}
+
+fn check(t: &Target) {
+    let name = t.triple;
+    let dir = TempDir::new(name);
+    std::fs::write(dir.0.join("prog.c"), PROGRAM).unwrap();
+    let mut objects = vec![];
+    for level in ["-O0", "-O2"] {
+        let object = format!("prog{level}.o");
+        let target = format!("--target={name}");
+        let out = Command::new(RYVEX)
+            .args(["cc", "-g", "-c", &target, level, "prog.c", "-o", &object])
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name} {level}: {}", text(&out));
+        let bytes = std::fs::read(dir.0.join(&object)).unwrap();
+        let id = ryvex_debug::elf::ident(&bytes).unwrap();
+        assert_eq!((id.class64, id.big_endian), (t.class64, t.big_endian), "{name}");
+        for section in [".debug_info", ".debug_abbrev", ".debug_line", ".debug_str", ".debug_line_str"] {
+            let found = ryvex_codegen::elf::section(&bytes, section).unwrap();
+            assert!(found.is_some_and(|s| !s.is_empty()), "{name} {level}: {section}");
+        }
+        let frame = ryvex_codegen::elf::section(&bytes, ".debug_frame").unwrap();
+        assert_eq!(frame.is_some(), t.debug_frame, "{name} {level}: .debug_frame");
+        let lists = ryvex_codegen::elf::section(&bytes, ".debug_loclists").unwrap();
+        assert_eq!(lists.is_some(), level == "-O2", "{name} {level}: .debug_loclists");
+        let lines = lines(&bytes);
+        if level == "-O0" {
+            for line in [5, 7, 8, 11, 13, 14, 15, 17, 20, 22, 23, 24, 27, 29, 30, 31, 32, 37, 38, 39] {
+                assert!(lines.contains(&line), "{name} {level}: line {line} in {lines:?}");
+            }
+        } else {
+            // The start of fact and its call of itself, in main the call of
+            // fact.
+            for line in [20, 24, 27, 38] {
+                assert!(lines.contains(&line), "{name} {level}: line {line} in {lines:?}");
+            }
+        }
+        verify(&dir.0.join(&object), &format!("{name} {level}"));
+        objects.push(object);
+    }
+
+    if !installed("ld.lld", "--version") {
+        eprintln!("{name}: no ld.lld: not linked");
+        return;
+    }
+    let Some(start) = entry(&dir.0, t) else { return };
+    let mut programs = vec![];
+    for object in &objects {
+        let program = dir.0.join(object.trim_end_matches(".o"));
+        let out = Command::new("ld.lld")
+            .args(["-static", "-e", "_start"])
+            .arg(&start)
+            .arg(dir.0.join(object))
+            .arg("-o")
+            .arg(&program)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{name}: ld.lld {object}: {}", text(&out));
+        verify(&program, &format!("{name}: the program of {object}"));
+        if native(t) || installed(t.qemu, "-version") {
+            let out = if native(t) {
+                output(&mut Command::new(&program)).unwrap()
+            } else {
+                output(Command::new(t.qemu).arg(&program)).unwrap()
+            };
+            assert_eq!(out.status.code(), Some(10), "{name}: {object}");
+        } else {
+            eprintln!("{name}: no {}: not run", t.qemu);
+        }
+        programs.push(program);
+    }
+
+    // Without the optimizer: a function and a line, the backtrace, the
+    // parameters and the variables of each frame.
+    let commands = [
+        "break square",
+        "break prog.c:24",
+        "bt",
+        "info args",
+        "info locals",
+        "up",
+        "info locals",
+        "print a[2]",
+        "up",
+        "info locals",
+        "print nd",
+        "print total",
+        "ptype nd",
+    ];
+    let commands = if t.unwinds { &commands[..] } else { &commands[..5] };
+    if let Some(out) = debug(t, &programs[0], commands) {
+        assert!(out.contains("Breakpoint 1, square (v=1) at prog.c:7"), "{name}:\n{out}");
+        assert!(out.contains("file prog.c, line 24."), "{name}:\n{out}");
+        assert!(out.contains("v = 1\nr = "), "{name}:\n{out}");
+        if t.unwinds {
+            assert!(out.contains("in sum (a=0x") && out.contains("n=4) at prog.c:15"), "{name}:\n{out}");
+            assert!(out.contains("in main () at prog.c:37"), "{name}:\n{out}");
+            assert!(out.contains("s = 0\n") && out.contains("i = 0\n"), "{name}:\n{out}");
+            assert!(out.contains("$1 = 3\n"), "{name}: a[2]:\n{out}");
+            for printed in [
+                "nums = {1, 2, 3, 4}",
+                "p = {x = 3, y = 4}",
+                "value = 2.5, flags = 5, name = \"abc",
+                "d = 1.5",
+                "f = 0.25",
+                "sh = -7",
+                "uc = 200",
+                "big = 1234567890123",
+                "$3 = 5\n",
+                "unsigned int flags : 3;",
+                "char name[8];",
+            ] {
+                assert!(out.contains(printed), "{name}: {printed}:\n{out}");
+            }
+        }
+    }
+
+    // With the optimizer: the parameter of a recursive function, in each
+    // frame.
+    let commands = ["break fact", "continue", "continue", "bt", "up", "info args"];
+    let commands = if t.unwinds { &commands[..] } else { &commands[..1] };
+    if let Some(out) = debug(t, &programs[1], commands) {
+        assert!(out.contains("Breakpoint 1, fact (n=4) at prog.c:20"), "{name} -O2:\n{out}");
+        if t.unwinds {
+            assert!(out.contains("Breakpoint 1, fact (n=2) at prog.c:20"), "{name} -O2:\n{out}");
+            assert!(out.contains("in fact (n=3) at prog.c:24") && out.contains("in fact (n=4) at prog.c:24"), "{out}");
+            assert!(out.contains("in main () at prog.c:38") && out.contains("\nn = 3\n"), "{name} -O2:\n{out}");
+        }
+    }
+}
+
+macro_rules! targets {
+    ($($test:ident: $i:expr;)*) => {
+        $(
+            #[test]
+            fn $test() {
+                check(&TARGETS[$i]);
+            }
+        )*
+    };
+}
+
+targets! {
+    x86_64: 0;
+    aarch64: 1;
+    riscv64: 2;
+    loongarch64: 3;
+    ppc64le: 4;
+    ppc64_elfv2: 5;
+    s390x: 6;
+    mips64el: 7;
+    mips64: 8;
+    sparc64: 9;
+    i686: 10;
+    armv7: 11;
+    riscv32: 12;
+}

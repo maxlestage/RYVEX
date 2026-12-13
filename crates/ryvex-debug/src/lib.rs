@@ -18,8 +18,10 @@
 //!   IR are variables: a debugger prints `v7` where it is, in a register
 //!   or a spill slot; the call frame information lets it find each caller.
 //! - [`object`]: DWARF 5 for the relocatable objects of a C compiler
-//!   (`ryvex cc -g`): the lines, the functions, their parameters and
-//!   variables, the variables of the unit and their C types, with the
+//!   (`ryvex cc -g`, on every ELF backend): the lines, the functions, their
+//!   parameters and variables (in the frame, or over ranges of the code in
+//!   `.debug_loclists`), the variables of the unit and their C types, and
+//!   `.debug_frame` for the objects without `.eh_frame`, with the
 //!   relocations the linker of the system resolves.
 //!
 //! [`lines`] finds the line of every instruction in the text, which the parser

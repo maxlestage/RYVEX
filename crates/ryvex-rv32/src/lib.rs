@@ -241,6 +241,10 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
                     regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
                     regalloc::Location::Slot(k) => Some(Loc::Mem(S0 as u16, frame.offset(FrameRef::Spill(k)))),
                 });
+                // The slots of the IR, at their place below s0.
+                map.slots(
+                    lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(S0 as u16, frame.offset(FrameRef::Slot(k))))),
+                );
                 map.frame(Arch::Riscv32, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());
                 return Ok(CompiledFunction {

@@ -27,6 +27,10 @@ pub struct Lowered {
     pub code: VCode<Inst>,
     /// (size, alignment) of the slots of the IR.
     pub slots: Vec<(u32, u32)>,
+    /// The slot of each `slot` instruction of the IR: its index in
+    /// [`Lowered::slots`], and its value (for a debugger,
+    /// [`ryvex_codegen::srcmap::Recorder::slots`]).
+    pub slot_values: Vec<(u32, Value)>,
     /// Bytes of arguments passed on the stack by the calls of the function.
     pub outgoing: u32,
     /// The virtual register of each value of the IR, by its index: where
@@ -52,6 +56,7 @@ struct Lower<'a> {
     code: VCode<Inst>,
     vregs: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
+    slot_values: Vec<(u32, Value)>,
     out: Vec<Inst>,
     outgoing: u32,
     /// Comparisons folded into the branch that reads them.
@@ -125,6 +130,7 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
         code: VCode { blocks: vec![], classes: vec![] },
         vregs: vec![None; f.insts.len()],
         slots: vec![],
+        slot_values: vec![],
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
@@ -154,7 +160,7 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
-    Lowered { code: l.code, slots: l.slots, outgoing: l.outgoing, values: l.vregs }
+    Lowered { code: l.code, slots: l.slots, slot_values: l.slot_values, outgoing: l.outgoing, values: l.vregs }
 }
 
 impl Lower<'_> {
@@ -496,6 +502,7 @@ impl Lower<'_> {
             }
             I::Slot { size, align } => {
                 self.slots.push((size, align));
+                self.slot_values.push((self.slots.len() as u32 - 1, v));
                 let d = self.reg(v);
                 let slot = self.slots.len() as u32 - 1;
                 self.e(Inst::LeaFrame { dst: d, at: FrameRef::Slot(slot) });

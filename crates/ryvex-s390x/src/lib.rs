@@ -178,6 +178,11 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(Com
                         }
                     }
                 });
+                // The slots of the IR, at their place above the stack pointer.
+                map.slots(lowered.slot_values.iter().map(|&(k, v)| {
+                    let (base, off) = frame.place(FrameRef::Slot(k));
+                    (v, Loc::Mem(base as u16, off))
+                }));
                 map.frame(Arch::S390x, &asm.cfi);
                 map.report(&f.name, asm.code.len());
                 let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };

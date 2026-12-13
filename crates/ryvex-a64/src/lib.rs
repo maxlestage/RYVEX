@@ -139,6 +139,11 @@ fn compile_function_unwind(f: &Function, conv: lower::Conv) -> Result<(CompiledF
             Some(Loc::Mem(dwarf(base) as u16, i32::try_from(off).ok()?))
         }
     });
+    // The slots of the IR, at their place above sp.
+    map.slots(lowered.slot_values.iter().filter_map(|&(k, v)| {
+        let (base, off) = frame.place(FrameRef::Slot(k));
+        Some((v, Loc::Mem(dwarf(base) as u16, i32::try_from(off).ok()?)))
+    }));
     map.frame(Arch::Aarch64, &asm.unwind.cfi);
     map.report(&f.name, asm.code.len());
     // The landing blocks, now that they have their place.

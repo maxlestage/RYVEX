@@ -393,16 +393,22 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_RISCV_32_PCREL, in data.
         (Arch::Riscv64, RelocKind::PcRel32) => 57,
         (Arch::Riscv64, RelocKind::Abs64) => 2,
+        // R_RISCV_32, R_LARCH_32, R_PPC64_ADDR32, R_MIPS_32, R_390_32,
+        // R_SPARC_32: the offsets of the debugging information in its
+        // sections, as on x86-64.
+        (Arch::Riscv64, RelocKind::Abs32) => 1,
         (Arch::Riscv64, RelocKind::RvCall) => 19,
         (Arch::Riscv64, RelocKind::RvPcrelHi20) => 23,
         (Arch::Riscv64, RelocKind::RvPcrelLo12I) => 24,
         (Arch::Loongarch64, RelocKind::Abs64) => 2,
+        (Arch::Loongarch64, RelocKind::Abs32) => 1,
         // R_LARCH_32_PCREL, in data.
         (Arch::Loongarch64, RelocKind::PcRel32) => 99,
         (Arch::Loongarch64, RelocKind::LaB26) => 66,
         (Arch::Loongarch64, RelocKind::LaPcalaHi20) => 71,
         (Arch::Loongarch64, RelocKind::LaPcalaLo12) => 72,
         (Arch::Ppc64le | Arch::Ppc64, RelocKind::Abs64) => 38,
+        (Arch::Ppc64le | Arch::Ppc64, RelocKind::Abs32) => 1,
         // R_PPC64_REL32, in data.
         (Arch::Ppc64le | Arch::Ppc64, RelocKind::PcRel32) => 26,
         // R_PPC64_REL24_NOTOC, R_PPC64_REL16_HA, R_PPC64_REL16_LO.
@@ -421,6 +427,7 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_MIPS_64, R_MIPS_PC32, R_MIPS_26, R_MIPS_HIGHEST, R_MIPS_HIGHER,
         // R_MIPS_HI16, R_MIPS_LO16.
         (Arch::Mips64el | Arch::Mips64, RelocKind::Abs64) => 18,
+        (Arch::Mips64el | Arch::Mips64, RelocKind::Abs32) => 2,
         (Arch::Mips64el | Arch::Mips64, RelocKind::PcRel32) => 248,
         (Arch::Mips64el | Arch::Mips64, RelocKind::MipsCall26) => 4,
         (Arch::Mips64el | Arch::Mips64, RelocKind::MipsHighest) => 29,
@@ -429,12 +436,14 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Mips64el | Arch::Mips64, RelocKind::MipsLo16) => 6,
         // R_390_64, R_390_PC32, R_390_PC32DBL, R_390_PLT32DBL.
         (Arch::S390x, RelocKind::Abs64) => 22,
+        (Arch::S390x, RelocKind::Abs32) => 4,
         (Arch::S390x, RelocKind::PcRel32) => 5,
         (Arch::S390x, RelocKind::S390Pc32Dbl) => 19,
         (Arch::S390x, RelocKind::S390Plt32Dbl) => 20,
         // R_SPARC_64, R_SPARC_DISP32, R_SPARC_WDISP30, R_SPARC_H44,
         // R_SPARC_M44, R_SPARC_L44.
         (Arch::Sparc64, RelocKind::Abs64) => 32,
+        (Arch::Sparc64, RelocKind::Abs32) => 3,
         (Arch::Sparc64, RelocKind::PcRel32) => 6,
         (Arch::Sparc64, RelocKind::SparcCall30) => 7,
         (Arch::Sparc64, RelocKind::SparcH44) => 50,

@@ -6,7 +6,7 @@
 //! are received on the line of its name.
 
 use crate::types::{Type, Types};
-use ryvex_ir::{Inst, Linkage, Value};
+use ryvex_ir::{CastOp, Inst, Linkage, Value};
 use std::path::PathBuf;
 
 /// The debugging information of a unit.
@@ -52,6 +52,13 @@ pub struct VarDebug {
     pub param: bool,
     /// Where it is: the value of its slot, of its symbol, or nowhere known.
     pub place: Place,
+    /// For a parameter of a scalar type stored as received in its slot,
+    /// never assigned again and whose address is not taken: the index of
+    /// the parameter of the IR function (`param K`) whose value it keeps
+    /// over the whole function. The optimizer keeps that instruction, so a
+    /// debugger finds the variable where the backend put that value, after
+    /// the optimizer too.
+    pub steady: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +99,8 @@ pub(crate) fn of_unit(
         n.parse::<u32>().ok().map(|_| name.to_string())
     };
     for (def, lines) in unit.functions.iter().zip(lines) {
-        let calls = module.function(&def.name).map(|f| calls(f, &lines)).unwrap_or_default();
+        let code = module.function(&def.name);
+        let calls = code.map(|f| calls(f, &lines)).unwrap_or_default();
         let mut vars = vec![];
         let slots = lines.slots.clone();
         let ordered = def
@@ -105,13 +113,12 @@ pub(crate) fn of_unit(
             if l.name.is_empty() || l.name.starts_with('.') {
                 continue;
             }
-            vars.push(VarDebug {
-                name: l.name.to_string(),
-                ty: l.ty.clone(),
-                line: l.loc.line,
-                param,
-                place: slots.get(i as usize).copied().flatten().map_or(Place::Unknown, Place::Slot),
-            });
+            let place = slots.get(i as usize).copied().flatten().map_or(Place::Unknown, Place::Slot);
+            let steady = match (&place, code) {
+                (Place::Slot(s), Some(f)) if param && l.ty.is_scalar() => steady(f, *s, unit.types.size(&l.ty)),
+                _ => None,
+            };
+            vars.push(VarDebug { name: l.name.to_string(), ty: l.ty.clone(), line: l.loc.line, param, place, steady });
         }
         for g in &unit.globals {
             if let Some(name) = static_local(g, &def.name) {
@@ -122,6 +129,7 @@ pub(crate) fn of_unit(
                     line,
                     param: false,
                     place: Place::Symbol(g.name.to_string()),
+                    steady: None,
                 });
             }
         }
@@ -149,6 +157,45 @@ pub(crate) fn of_unit(
         })
         .collect();
     UnitDebug { files, types: unit.types.clone(), functions, globals }
+}
+
+/// The parameter of `f` whose value the variable in `slot`, of `size`
+/// bytes, keeps over the whole function: the slot is written once, at its
+/// start, with that parameter as received (or its low bytes), and is
+/// otherwise only read.
+fn steady(f: &ryvex_ir::Function, slot: Value, size: u64) -> Option<u32> {
+    let mut param = None;
+    for b in &f.blocks {
+        if b.term.arg() == Some(slot) {
+            return None;
+        }
+        for &v in &b.insts {
+            match f.inst(v) {
+                Inst::Load(at, _) if *at == slot => {}
+                Inst::Store(x, at, offset) if *at == slot && *x != slot => {
+                    // As received, or the low bytes of the register (an
+                    // `int` passed in 64 bits), or its bits as a pointer.
+                    let received = match f.inst(*x) {
+                        Inst::Cast(CastOp::Trunc | CastOp::Bitcast, p) if !f.value_type(*p).is_float() => *p,
+                        _ => *x,
+                    };
+                    let Inst::Param(k) = f.inst(received) else { return None };
+                    if *offset != 0 || param.is_some() || f.value_type(*x).bytes() as u64 != size {
+                        return None;
+                    }
+                    param = Some(*k);
+                }
+                inst => {
+                    let mut read = false;
+                    inst.for_each_arg(|a| read |= a == slot);
+                    if read {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    param
 }
 
 /// The calls of a function as lowered, with their lines.
@@ -190,6 +237,9 @@ mod tests {
         assert_eq!(vars, [("a", 7, true), ("b", 7, true), ("s", 10, false), ("i", 11, false), ("calls", 9, false)]);
         assert!(matches!(f.vars[0].place, Place::Slot(_)) && matches!(f.vars[2].place, Place::Slot(_)));
         assert!(matches!(&f.vars[4].place, Place::Symbol(s) if s.starts_with("f.calls.")));
+        // a and b keep the values of the parameters 0 and 1 of the IR.
+        let steady: Vec<Option<u32>> = f.vars.iter().map(|v| v.steady).collect();
+        assert_eq!(steady, [Some(0), Some(1), None, None, None]);
         // The call of helper, on its line; the code, on the lines of f.
         assert_eq!(f.calls, [(Some("helper".to_string()), 12)]);
         let code = c.module.function("f").unwrap();
@@ -206,5 +256,24 @@ mod tests {
         assert!(!helper.external && helper.lines.insts.iter().all(|&l| l == 0 || l == 3 || l == 5));
         // The variables of the unit.
         assert_eq!(info.globals.iter().map(|g| (g.name.as_str(), g.line)).collect::<Vec<_>>(), [("total", 2)]);
+    }
+
+    /// A parameter assigned, or whose address is taken, does not keep the
+    /// value it was received with.
+    #[test]
+    fn parameters_that_keep_their_value() {
+        let src = "void g(int *p);
+                   int f(int a, int b, int c, char d)
+{
+    b++;
+    g(&c);
+    return a + b + c + d;
+}
+";
+        let (_, info) = lower_debug(preprocess_unit_str("t.c", src, &Options::default()).unwrap()).unwrap();
+        let f = info.functions.iter().find(|f| f.name == "f").unwrap();
+        let steady: Vec<(&str, Option<u32>)> = f.vars.iter().map(|v| (v.name.as_str(), v.steady)).collect();
+        // d, a char, is the low byte of its register.
+        assert_eq!(steady, [("a", Some(0)), ("b", None), ("c", None), ("d", Some(3))]);
     }
 }

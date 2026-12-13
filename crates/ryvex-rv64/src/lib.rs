@@ -167,6 +167,10 @@ fn compile_function_unwind(f: &Function) -> Result<(CompiledFunction, Unwind)> {
                     regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
                     regalloc::Location::Slot(k) => Some(Loc::Mem(S0 as u16, frame.offset(FrameRef::Spill(k)))),
                 });
+                // The slots of the IR, at their place below s0.
+                map.slots(
+                    lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(S0 as u16, frame.offset(FrameRef::Slot(k))))),
+                );
                 map.frame(Arch::Riscv64, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());
                 // The landing blocks, now that they have their place.
