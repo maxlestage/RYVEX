@@ -67,13 +67,21 @@ const fn machine(
 /// The Linux targets, x86-64 first. Big-endian PowerPC64 follows ELFv2
 /// with a `long double` of 64 bits, as RYVEX does; the code of clang wants
 /// a TOC pointer on PowerPC, which the linker gives each call without the
-/// instructions of POWER10 that qemu lacks. RISC-V 32 has the ILP32D
+/// instructions of POWER10 that qemu lacks. RISC-V 64 is built for RV64GC:
+/// the clang of recent distributions defaults to RVA23 and vectorizes with
+/// instructions of the V extension RYVEX does not import. RISC-V 32 has the ILP32D
 /// convention, ARMv7 the hard-float EABI (AAPCS-VFP) in the A32 instruction
 /// set.
 pub static MACHINES: [Machine; 13] = [
     machine("x86_64", Arch::X86_64, "x86_64-linux-gnu", &["-fno-pic"], &[]),
     machine("aarch64", Arch::Aarch64, "aarch64-linux-gnu", &["-fno-pic"], &[]),
-    machine("riscv64", Arch::Riscv64, "riscv64-linux-gnu", &["-fno-pic", "-mno-relax"], &[]),
+    machine(
+        "riscv64",
+        Arch::Riscv64,
+        "riscv64-linux-gnu",
+        &["-fno-pic", "-mno-relax", "-march=rv64gc", "-mabi=lp64d"],
+        &[],
+    ),
     machine("loongarch64", Arch::Loongarch64, "loongarch64-linux-gnu", &["-fno-pic"], &[]),
     machine("powerpc64le", Arch::Ppc64le, "powerpc64le-linux-gnu", &["-fno-pic"], &["--no-power10-stubs"]),
     machine(
