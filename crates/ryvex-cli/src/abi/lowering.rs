@@ -323,11 +323,26 @@ fn function(ir: &str, name: &str) -> Option<(LType, String, Vec<Param>)> {
 /// is a copy on the stack as one passed `byval` is. A `long double` of 128
 /// bits is one `fp128` of the IR, which the backend passes as its two
 /// doublewords: in float registers on MIPS64 and SPARC64, in integer
-/// registers on RISC-V and LoongArch.
+/// registers on RISC-V 64 and LoongArch, and whole in a vector register on
+/// AArch64, which ryvex-c gives as two `f64` (a homogeneous aggregate of
+/// them too, an array of `fp128` in the IR); on RISC-V 32 by the address
+/// of a copy, and a result through a hidden address.
 pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Option<(Vec<Shape>, Shape)> {
     let (sparc, i386) = (conv == Conv::V9, conv == Conv::I386);
-    let quad = if matches!(conv, Conv::N64 | Conv::V9) { Kind::Float } else { Kind::Int };
+    let quad = if matches!(conv, Conv::N64 | Conv::V9 | Conv::Aapcs64) { Kind::Float } else { Kind::Int };
     let named = named_types(ir);
+    // AArch64: each `fp128` of an aggregate is two values of ryvex-c.
+    let halves = |shape: Vec<Kind>, parts: &[LType]| {
+        if conv != Conv::Aapcs64 || !types.quad {
+            return shape;
+        }
+        let mut leaves = vec![];
+        scalars(&LType::Struct(parts.to_vec(), false), 0, &named, &mut leaves);
+        if leaves.len() != shape.len() {
+            return shape;
+        }
+        leaves.iter().flat_map(|l| if l.2 == 16 && l.0 == Kind::Float { vec![quad; 2] } else { vec![l.0] }).collect()
+    };
     let (ret, head, params) = function(ir, "abi_callee")?;
     let mut groups: Vec<Vec<&Param>> = vec![vec![]; sig.params.len()];
     let mut sret = false;
@@ -378,6 +393,8 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
             // An `__int128` is one `i128` of the IR, which the backend
             // passes as its two doublewords.
             [p] if p.ty == LType::Int(128) => Shape::Values(vec![Kind::Int; 2]),
+            // RISC-V 32: the backend passes it by the address of a copy.
+            [p] if p.ty == LType::Float(16) && types.quad && conv == Conv::Ilp32d => Shape::Reference,
             [p] if p.ty == LType::Float(16) && types.quad => Shape::Values(vec![quad; 2]),
             // MIPS64: clang writes the doubleword that brings it to an even
             // place as an `i64` before it, which ryvex-c's signature has
@@ -393,7 +410,7 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
             ps => {
                 let by_word = sparc && ps.iter().any(|p| p.attributes.contains("inreg"));
                 let parts: Vec<LType> = ps.iter().map(|p| p.ty.clone()).collect();
-                Shape::Values(values_of(&parts, c, types, &named, by_word))
+                Shape::Values(halves(values_of(&parts, c, types, &named, by_word), &parts))
             }
         })
         .collect();
@@ -408,11 +425,15 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
         // vector of the IR, which ryvex-c gives as the two `f64` of its
         // doublewords.
         Shape::Values(vec![Kind::Float; 2])
+    } else if ret == LType::Float(16) && types.quad && conv == Conv::Ilp32d {
+        // RISC-V 32: the backend returns it through a hidden address.
+        Shape::Memory
     } else if ret == LType::Float(16) && types.quad {
         Shape::Values(vec![quad; 2])
     } else {
         let by_word = sparc && head.contains("inreg");
-        Shape::Values(values_of(&[ret], &sig.ret, types, &named, by_word))
+        let parts = std::slice::from_ref(&ret);
+        Shape::Values(halves(values_of(parts, &sig.ret, types, &named, by_word), parts))
     };
     Some((shapes, result))
 }

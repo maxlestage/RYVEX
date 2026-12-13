@@ -308,6 +308,59 @@ fn long_double_travels_as_binary128() {
     );
 }
 
+/// Homogeneous aggregates of long double, a structure with one among
+/// other members, and long doubles past the vector registers of AArch64.
+const QUAD_RECORDS: &str = "struct two { long double a, b; }; struct mixed { char c; long double v; }; \
+                            struct two f(int a, long double b, double c, struct two d, struct mixed e, \
+                            long double g, long double h, long double i, long double j, long double k);";
+
+#[test]
+fn long_double_of_aarch64_and_riscv32() {
+    let whole = "long double (binary128 of IEEE 754), whole in a vector register";
+    let hfa = "homogeneous aggregate of long double (binary128 of IEEE 754), each whole in a vector register";
+    has(
+        &explained("aarch64", QUAD_RECORDS, &[]),
+        &[
+            &format!("p2      long double   16 bytes, align 16  {whole}: q0"),
+            "p3      double        8 bytes, align 8    floating point: d1",
+            &format!("p4      struct two    32 bytes, align 16  {hfa}: bytes 0-15 in q2, bytes 16-31 in q3"),
+            "p5      struct mixed  32 bytes, align 16  by reference: the address of a copy the caller makes: x1",
+            &format!("p9      long double   16 bytes, align 16  {whole}: q7"),
+            "p10     long double   16 bytes, align 16  long double (binary128 of IEEE 754), whole on the stack at a \
+             multiple of 16 bytes: too few vector registers left: 16 bytes at stack+0",
+            &format!("result  struct two    32 bytes, align 16  {hfa}: bytes 0-15 in q0, bytes 16-31 in q1"),
+            "ryvex-c calls the functions of libgcc (__addtf3 and the others) for its arithmetic, as clang does",
+        ],
+    );
+    let reference = "by reference: the address of a copy the caller makes";
+    has(
+        &explained("riscv32", QUAD_RECORDS, &[]),
+        &[
+            "p1      int           4 bytes, align 4    integer: a1",
+            &format!("p2      long double   16 bytes, align 16  {reference}: a2"),
+            &format!("p4      struct two    32 bytes, align 16  {reference}: a3"),
+            &format!("p9      long double   16 bytes, align 16  {reference}: stack+0"),
+            "result  struct two    32 bytes, align 16  in memory (sret): the caller passes the address of the result in a0",
+        ],
+    );
+    for target in ["aarch64", "riscv32"] {
+        let out = explained(target, QUAD, &[]);
+        assert!(!out.contains("does not pass this signature as the C convention does"), "{target}:\n{out}");
+    }
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_long_double_of_aarch64_and_riscv32() {
+    for target in ["aarch64", "riscv32"] {
+        for source in [QUAD, QUAD_RECORDS] {
+            let Some((out, code)) = check(target, source) else { continue };
+            assert_eq!(code, Some(0), "{target}:\n{out}");
+            has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+            has(&out, &["caller ryvex -O2  callee clang      ok", "ryvex-c and clang agree (executed"]);
+        }
+    }
+}
+
 #[test]
 fn ryvex_c_and_clang_agree_on_long_double() {
     // On SPARC64 the source has no variable arguments: clang 18 reads a

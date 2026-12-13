@@ -942,21 +942,49 @@ impl<'a> FnGen<'a> {
     //
     // Its arithmetic, comparisons and conversions call the functions clang
     // calls on the target: those of libgcc (`__addtf3`...), which take and
-    // give a `long double` in two integer registers (RISC-V, LoongArch) or
-    // two float registers (MIPS, SPARC64), the doublewords in the order of
-    // memory, and on SPARC64 those of its C library for the arithmetic, the
-    // comparisons and the conversions of 64 bits or less (`_Qp_add`...), which
-    // take addresses.
+    // give a `long double` in two integer registers (RISC-V 64, LoongArch),
+    // two float registers (MIPS, SPARC64) or one vector register (AArch64,
+    // through the image of [`Self::call_image`]), the doublewords in the
+    // order of memory; on RISC-V 32 by address, the result written at the
+    // address given first, as any value of more than 8 bytes; and on
+    // SPARC64 those of its C library for the arithmetic, the comparisons and
+    // the conversions of 64 bits or less (`_Qp_add`...), which take
+    // addresses too.
 
     /// Whether the functions of libgcc have a `long double` in float
-    /// registers (MIPS, SPARC64).
+    /// registers (MIPS, SPARC64, AArch64).
     fn quad_in_floats(&self) -> bool {
-        matches!(self.conv, Conv::N64 | Conv::V9)
+        matches!(self.conv, Conv::N64 | Conv::V9 | Conv::Aapcs64)
     }
 
-    /// SPARC64: the functions of the C library, by address.
+    /// SPARC64 (the functions of the C library) and RISC-V 32 (those of
+    /// libgcc): a `long double` by address.
     fn quad_by_address(&self) -> bool {
-        self.conv == Conv::V9
+        matches!(self.conv, Conv::V9 | Conv::Ilp32d)
+    }
+
+    /// The function of the library for an operation by address: that of
+    /// the C library of SPARC64, else that of libgcc.
+    fn by_address_name<'n>(&self, lib: &'n str, qp: &'n str) -> &'n str {
+        if self.conv == Conv::V9 { qp } else { lib }
+    }
+
+    /// A call by name of a function of the compiler's library, with the
+    /// halves of a `long double` at the indices of `quads` of its arguments
+    /// and in its results with `quad_ret` (through the image of
+    /// [`Self::call_image`] on AArch64); its results, of the types `rets`.
+    fn call_library(&mut self, name: &str, args: Vec<Value>, quads: &[u32], rets: &[T], quad_ret: bool) -> Vec<Value> {
+        if self.conv == Conv::Aapcs64 && (!quads.is_empty() || quad_ret) {
+            let function = self.push(Inst::Addr(name.into()), Some(T::Ptr));
+            return self.call_image(function, &args, quads, false, rets, quad_ret);
+        }
+        let first = self.push(Inst::Call(name.into(), args, false), rets.first().copied());
+        let mut results = vec![first];
+        for (i, &t) in rets.iter().enumerate().skip(1) {
+            results.push(self.push(Inst::Result(first, i as u32), Some(t)));
+        }
+        results.truncate(rets.len());
+        results
     }
 
     /// The doublewords of a pair in the order of memory, as integers.
@@ -979,29 +1007,31 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// Calls a function of libgcc that gives a `long double`.
-    fn call_quad(&mut self, name: &str, args: Vec<Value>) -> Pair {
+    /// Calls a function of libgcc that gives a `long double`, with the
+    /// halves of one at the indices of `quads` of its arguments.
+    fn call_quad(&mut self, name: &str, args: Vec<Value>, quads: &[u32]) -> Pair {
         let t = if self.quad_in_floats() { T::F64 } else { T::I64 };
-        let a = self.push(Inst::Call(name.into(), args, false), Some(t));
-        let b = self.push(Inst::Result(a, 1), Some(t));
-        let (a, b) = (self.cast_ir(CastOp::Bitcast, a, T::I64), self.cast_ir(CastOp::Bitcast, b, T::I64));
+        let r = self.call_library(name, args, quads, &[t, t], true);
+        let (a, b) = (self.cast_ir(CastOp::Bitcast, r[0], T::I64), self.cast_ir(CastOp::Bitcast, r[1], T::I64));
         self.pair_of_memory_words(a, b)
     }
 
     /// Calls a function of libgcc that gives an `__int128`, in the
     /// registers of one, the doublewords in the order of memory.
-    fn call_giving_int128(&mut self, name: &str, args: Vec<Value>) -> Pair {
-        let a = self.push(Inst::Call(name.into(), args, false), Some(T::I64));
-        let b = self.push(Inst::Result(a, 1), Some(T::I64));
-        self.pair_of_memory_words(a, b)
+    fn call_giving_int128(&mut self, name: &str, args: Vec<Value>, quads: &[u32]) -> Pair {
+        let r = self.call_library(name, args, quads, &[T::I64, T::I64], false);
+        self.pair_of_memory_words(r[0], r[1])
     }
 
-    /// Calls a function of the C library of SPARC64 that writes a `long
-    /// double` at the address it is given first.
+    /// Calls a function that writes a `long double` at the address it is
+    /// given first: of the C library of SPARC64, of libgcc on RISC-V 32.
     fn call_qp_giving(&mut self, name: &str, mut args: Vec<Value>) -> Pair {
         let out = self.slot(16, 16);
         args.insert(0, out);
-        self.push(Inst::Call(name.into(), args, false), None);
+        // libgcc's is the address of the result of C (sret), which a
+        // definition of C gives back.
+        let sret = self.conv == Conv::Ilp32d;
+        self.push(Inst::Call(name.into(), args, sret), sret.then_some(T::Ptr));
         self.load_wide(LV { base: out, off: 0, bits: None, volatile: false })
     }
 
@@ -1016,17 +1046,17 @@ impl<'a> FnGen<'a> {
         };
         if self.quad_by_address() {
             let (a, b) = (self.spill(x), self.spill(y));
-            return self.call_qp_giving(qp, vec![a, b]);
+            return self.call_qp_giving(self.by_address_name(lib, qp), vec![a, b]);
         }
         let mut args = self.quad_args(x);
         args.extend(self.quad_args(y));
-        self.call_quad(lib, args)
+        self.call_quad(lib, args, &[0, 2])
     }
 
     /// A comparison of two `long double` of 128 bits, as an `i8`: false for
     /// a NaN but with `!=`.
     fn quad_compare(&mut self, op: ast::BinOp, x: Pair, y: Pair) -> Value {
-        if self.quad_by_address() {
+        if self.conv == Conv::V9 {
             // The functions of the C library that say whether the
             // comparison holds, as clang calls them.
             let name = match op {
@@ -1052,9 +1082,15 @@ impl<'a> FnGen<'a> {
             ast::BinOp::Gt => ("__gttf2", ICond::Sgt),
             _ => ("__getf2", ICond::Sge),
         };
+        if self.quad_by_address() {
+            let (a, b) = (self.spill(x), self.spill(y));
+            let r = self.push(Inst::Call(name.into(), vec![a, b], false), Some(T::I32));
+            let z = self.iconst(T::I32, 0);
+            return self.icmp(cond, r, z);
+        }
         let mut args = self.quad_args(x);
         args.extend(self.quad_args(y));
-        let r = self.push(Inst::Call(name.into(), args, false), Some(T::I32));
+        let r = self.call_library(name, args, &[0, 2], &[T::I32], false)[0];
         let z = self.iconst(T::I32, 0);
         self.icmp(cond, r, z)
     }
@@ -1131,17 +1167,17 @@ impl<'a> FnGen<'a> {
                 let p = self.as_wide(v, loc)?;
                 let name = if from.is_signed() { "__floattitf" } else { "__floatuntitf" };
                 let args = self.memory_words(p).to_vec();
-                return Ok(RV::Wide(self.call_quad(name, args)));
+                return Ok(RV::Wide(self.call_quad(name, args, &[])));
             }
             let RV::Val(x) = v else { return err(loc, "internal error: expected a scalar value") };
             let by_address = self.quad_by_address();
             let p = if from.is_float() {
                 let single = self.ty(x) == T::F32;
                 match (by_address, single) {
-                    (true, true) => self.call_qp_giving("_Qp_stoq", vec![x]),
-                    (true, false) => self.call_qp_giving("_Qp_dtoq", vec![x]),
-                    (false, true) => self.call_quad("__extendsftf2", vec![x]),
-                    (false, false) => self.call_quad("__extenddftf2", vec![x]),
+                    (true, true) => self.call_qp_giving(self.by_address_name("__extendsftf2", "_Qp_stoq"), vec![x]),
+                    (true, false) => self.call_qp_giving(self.by_address_name("__extenddftf2", "_Qp_dtoq"), vec![x]),
+                    (false, true) => self.call_quad("__extendsftf2", vec![x], &[]),
+                    (false, false) => self.call_quad("__extenddftf2", vec![x], &[]),
                 }
             } else {
                 // An integer of at most 32 bits as an `int` (or an
@@ -1151,7 +1187,7 @@ impl<'a> FnGen<'a> {
                 let small = self.size(from) <= 4;
                 let (t, signed) = if small { (T::I32, signed || self.size(from) < 4) } else { (T::I64, signed) };
                 // SPARC64 wants the `int` extended to 64 bits by the caller.
-                let t = if by_address { T::I64 } else { t };
+                let t = if self.conv == Conv::V9 { T::I64 } else { t };
                 let x = self.resize(x, t, from.is_signed());
                 let (lib, qp) = match (small, signed) {
                     (true, true) => ("__floatsitf", "_Qp_itoq"),
@@ -1159,7 +1195,11 @@ impl<'a> FnGen<'a> {
                     (false, true) => ("__floatditf", "_Qp_xtoq"),
                     (false, false) => ("__floatunditf", "_Qp_uxtoq"),
                 };
-                if by_address { self.call_qp_giving(qp, vec![x]) } else { self.call_quad(lib, vec![x]) }
+                if by_address {
+                    self.call_qp_giving(self.by_address_name(lib, qp), vec![x])
+                } else {
+                    self.call_quad(lib, vec![x], &[])
+                }
             };
             return Ok(RV::Wide(p));
         }
@@ -1170,10 +1210,13 @@ impl<'a> FnGen<'a> {
         if to.is_int128() {
             let name = if to.is_signed() { "__fixtfti" } else { "__fixunstfti" };
             let args = self.quad_args(p);
-            return Ok(RV::Wide(self.call_giving_int128(name, args)));
+            return Ok(RV::Wide(self.call_giving_int128(name, args, &[0])));
         }
         let want = vt(to);
-        let (lib, qp, t) = match (want, to.is_signed()) {
+        // AArch64: clang converts to an unsigned type narrower than `int`
+        // as to `int` (out of its range, the bits are the same).
+        let signed = to.is_signed() || (self.conv == Conv::Aapcs64 && matches!(want, T::I8 | T::I16));
+        let (lib, qp, t) = match (want, signed) {
             (T::F32, _) => ("__trunctfsf2", "_Qp_qtos", T::F32),
             (T::F64, _) => ("__trunctfdf2", "_Qp_qtod", T::F64),
             (T::I64 | T::Ptr, true) => ("__fixtfdi", "_Qp_qtox", T::I64),
@@ -1183,10 +1226,11 @@ impl<'a> FnGen<'a> {
         };
         let r = if self.quad_by_address() {
             let a = self.spill(p);
-            self.push(Inst::Call(qp.into(), vec![a], false), Some(t))
+            let name = self.by_address_name(lib, qp);
+            self.push(Inst::Call(name.into(), vec![a], false), Some(t))
         } else {
             let args = self.quad_args(p);
-            self.push(Inst::Call(lib.into(), args, false), Some(t))
+            self.call_library(lib, args, &[0], &[t], false)[0]
         };
         Ok(RV::Val(if t.is_float() { r } else { self.resize(r, want, to.is_signed()) }))
     }
@@ -1270,6 +1314,19 @@ impl<'a> FnGen<'a> {
         // Elsewhere a variadic function receives the hidden pointer in its
         // first slot.
         self.func.sret = sig.sret && (!fty.variadic || words.is_some() || x8);
+        // AArch64 Linux: the `long double` of 128 bits each whole in a
+        // vector register, and every vector register whole for a function
+        // with variable arguments, whose `va_list` may meet one.
+        let (quads, quad_ret) = abi::quads(&fty.params, &fty.ret, &sig, self.conv, self.types);
+        self.func.quad_ret = quad_ret;
+        self.func.quads = match &words {
+            None if fty.variadic && abi::fpr_halves(self.conv) == 2 => {
+                let first = usize::from(x8) + abi::gpr_count(self.conv);
+                (0..abi::fpr_count(self.conv)).map(|j| (first + 2 * j) as u32).collect()
+            }
+            None if !fty.variadic => quads,
+            _ => vec![],
+        };
         let received: Vec<Value> = (0..self.func.params.len() as u32)
             .map(|i| self.push(Inst::Param(i), Some(self.func.params[i as usize])))
             .collect();
@@ -1431,6 +1488,15 @@ impl<'a> FnGen<'a> {
                     let v = self.resize_param(v, &lty);
                     self.store(v, slot, 0);
                 }
+                Class::Pieces(ps) if abi::quad_members(&def.ty.params[pi], self.conv, self.types) > 0 => {
+                    let n = abi::quad_members(&def.ty.params[pi], self.conv, self.types);
+                    for (k, halves) in slots.quads(n).into_iter().enumerate() {
+                        for (h, s) in halves.into_iter().enumerate() {
+                            let v = self.received(incoming, s, T::F64, def.loc)?;
+                            self.store(v, slot, ps[2 * k + h].1 as i64);
+                        }
+                    }
+                }
                 Class::Pieces(ps) => {
                     let kinds: Vec<T> = ps.iter().map(|p| p.0).collect();
                     // One piece is placed as a scalar is.
@@ -1491,13 +1557,15 @@ impl<'a> FnGen<'a> {
                 for (i, &v) in incoming[..ng].iter().enumerate() {
                     self.store(v, gpr, 8 * i as i64);
                 }
+                // The vector registers whole, as `va_arg` of a `long
+                // double` reads them.
                 let fpr = self.slot(16 * nf as u64, 16);
-                for j in 0..nf {
-                    self.store(incoming[ng + j], fpr, 16 * j as i64);
+                for j in 0..2 * nf {
+                    self.store(incoming[ng + j], fpr, 8 * j as i64);
                 }
                 let stack = self.slot(8 * VA_STACK_WORDS as u64, 16);
                 for s in 0..VA_STACK_WORDS {
-                    self.store(incoming[ng + nf + s], stack, 8 * s as i64);
+                    self.store(incoming[ng + 2 * nf + s], stack, 8 * s as i64);
                 }
                 VaSave { gpr, fpr, stack, fixed_gpr, fixed_fpr, fixed_stack }
             }
@@ -2932,12 +3000,123 @@ impl<'a> FnGen<'a> {
                 ir_args[at] = v;
             }
         }
+        // AArch64 Linux: a `long double` whole in a vector register, which
+        // a call of the IR does not say.
+        let (quads, quad_ret) = abi::quads(&types, &fty.ret, &sig, self.conv, self.types);
+        if !quads.is_empty() || quad_ret {
+            let function = match target {
+                Ok(s) => self.push(Inst::Addr(s.to_string()), Some(T::Ptr)),
+                Err(p) => p,
+            };
+            let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
+            let results = self.call_image(function, &ir_args, &quads, sig.sret, &rets, quad_ret);
+            return self.results(results, &sig, ret_ty, sret_slot);
+        }
         let inst = match target {
             Ok(s) => Inst::Call(s.to_string(), ir_args, sig.sret),
             Err(p) => Inst::CallInd(p, ir_args, sig.sret),
         };
         let call = self.push(inst, sig.ir_ret);
         self.call_result(call, &sig, ret_ty, sret_slot)
+    }
+
+    /// AArch64 Linux: a call through [`ryvex_codegen::aapcs64::CALL`],
+    /// the values of `args` placed in its image as the backend places the
+    /// arguments of a call (each pair of halves at an index of `quads`
+    /// whole in a vector register, or at a multiple of 16 bytes of the
+    /// stack), the first in x8 with `sret`. The results, of the types
+    /// `rets`, are read from the image: pairs of halves of 128-bit floats in
+    /// q0 to q3 with `quad_ret`.
+    fn call_image(
+        &mut self,
+        function: Value,
+        args: &[Value],
+        quads: &[u32],
+        sret: bool,
+        rets: &[T],
+        quad_ret: bool,
+    ) -> Vec<Value> {
+        use ryvex_codegen::aapcs64 as image;
+        let mut at = vec![];
+        let (mut ni, mut nf, mut stack) = (0u32, 0u32, 0u32);
+        let mut k = 0;
+        while k < args.len() {
+            if sret && k == 0 {
+                at.push((args[0], image::X8));
+                k += 1;
+                continue;
+            }
+            if quads.contains(&(k as u32)) {
+                let place = if nf < 8 {
+                    nf += 1;
+                    image::Q + 16 * (nf - 1)
+                } else {
+                    stack = stack.next_multiple_of(16) + 16;
+                    image::STACK + stack - 16
+                };
+                at.push((args[k], place));
+                at.push((args[k + 1], place + 8));
+                k += 2;
+                continue;
+            }
+            let float = self.ty(args[k]).is_float();
+            let place = if float && nf < 8 {
+                nf += 1;
+                image::Q + 16 * (nf - 1)
+            } else if !float && ni < 8 {
+                ni += 1;
+                8 * (ni - 1)
+            } else {
+                stack += 8;
+                image::STACK + stack - 8
+            };
+            at.push((args[k], place));
+            k += 1;
+        }
+        self.call_with_image(function, at, stack, rets, quad_ret)
+    }
+
+    /// Writes each value at its offset in an image of the registers of
+    /// AAPCS64 with `stack` bytes of the stack, calls `function` through
+    /// [`ryvex_codegen::aapcs64::CALL`], and reads the results (see
+    /// [`Self::call_image`]).
+    fn call_with_image(
+        &mut self,
+        function: Value,
+        at: Vec<(Value, u32)>,
+        stack: u32,
+        rets: &[T],
+        quad_ret: bool,
+    ) -> Vec<Value> {
+        use ryvex_codegen::aapcs64 as image;
+        let bytes = stack.next_multiple_of(16);
+        let img = self.slot(u64::from(image::STACK + bytes), 16);
+        for (v, off) in at {
+            // A narrow integer whole in its register.
+            let v = match self.ty(v) {
+                T::I8 | T::I16 | T::I32 => self.resize(v, T::I64, true),
+                _ => v,
+            };
+            self.store(v, img, i64::from(off));
+        }
+        let n = self.iconst(T::I64, i64::from(bytes));
+        self.store(n, img, i64::from(image::STACK_BYTES));
+        self.push(Inst::Call(image::CALL.into(), vec![function, img], false), None);
+        let (mut ni, mut nf) = (0u32, 0u32);
+        let mut results = vec![];
+        for (i, &t) in rets.iter().enumerate() {
+            let off = if quad_ret {
+                image::Q + 16 * (i as u32 / 2) + 8 * (i as u32 % 2)
+            } else if t.is_float() {
+                nf += 1;
+                image::Q + 16 * (nf - 1)
+            } else {
+                ni += 1;
+                8 * (ni - 1)
+            };
+            results.push(self.load(t, img, i64::from(off)));
+        }
+        results
     }
 
     /// The values of the IR of one argument of a call, as its class says.
@@ -3201,6 +3380,12 @@ impl<'a> FnGen<'a> {
             .enumerate()
             .map(|(i, &t)| self.push(Inst::Result(call, i as u32 + 1), Some(t)))
             .collect();
+        let results = std::iter::once(call).chain(extras).collect();
+        self.results(results, sig, ret_ty, sret)
+    }
+
+    /// The value of a call as C sees it, from the values of its results.
+    fn results(&mut self, results: Vec<Value>, sig: &abi::Sig, ret_ty: &Type, sret: Option<Value>) -> Result<RV> {
         Ok(match &sig.ret {
             Class::Ignore => {
                 if ret_ty.is_record() {
@@ -3209,19 +3394,18 @@ impl<'a> FnGen<'a> {
                     RV::None
                 }
             }
-            Class::Scalar(_) => RV::Val(self.resize_param(call, ret_ty)),
+            Class::Scalar(_) => RV::Val(self.resize_param(results[0], ret_ty)),
             Class::Pieces(ps) => {
                 let size = self.size(ret_ty);
                 let tmp = self.slot(size.next_multiple_of(8), 8);
-                let vals: Vec<Value> = std::iter::once(call).chain(extras).collect();
-                for (&(_, off), v) in ps.iter().zip(vals) {
+                for (&(_, off), v) in ps.iter().zip(results) {
                     self.store(v, tmp, off as i64);
                 }
                 RV::Mem(tmp)
             }
             Class::Right(n) => {
                 let tmp = self.slot(8, 8);
-                let v = self.right_to_memory(call, *n);
+                let v = self.right_to_memory(results[0], *n);
                 self.store(v, tmp, 0);
                 RV::Mem(tmp)
             }
@@ -3265,6 +3449,17 @@ impl<'a> FnGen<'a> {
                 v => v,
             };
             match (class, v) {
+                // AArch64 Linux: a `long double`, or a homogeneous aggregate
+                // of them, whole in vector registers.
+                (Class::Pieces(ps), RV::Mem(src)) if abi::quad_members(t, self.conv, self.types) > 0 => {
+                    let n = abi::quad_members(t, self.conv, self.types);
+                    for (k, halves) in slots.quads(n).into_iter().enumerate() {
+                        for (h, s) in halves.into_iter().enumerate() {
+                            let x = self.load(T::F64, *src, ps[2 * k + h].1 as i64);
+                            placed.push((x, s));
+                        }
+                    }
+                }
                 (Class::Pieces(ps), RV::Mem(src)) if t.is_int128() => {
                     for ((pt, off), s) in ps.into_iter().zip(slots.int128()) {
                         let x = self.load(pt, *src, off as i64);
@@ -3346,6 +3541,38 @@ impl<'a> FnGen<'a> {
                 _ => v,
             };
             args[i] = x;
+        }
+        if abi::fpr_halves(self.conv) == 2 {
+            // AArch64 Linux: every vector register whole, through the
+            // image of the registers.
+            use ryvex_codegen::aapcs64 as image;
+            let (ng, nf) = (abi::gpr_count(self.conv), abi::fpr_count(self.conv));
+            let mut at: Vec<(Value, u32)> = args
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| {
+                    let off = if i < ng {
+                        8 * i
+                    } else if i < ng + 2 * nf {
+                        image::Q as usize + 8 * (i - ng)
+                    } else {
+                        image::STACK as usize + 8 * (i - ng - 2 * nf)
+                    };
+                    (v, off as u32)
+                })
+                .collect();
+            if let (true, Some(s)) = (x8, sret_slot) {
+                at.push((s, image::X8));
+            }
+            let function = match target {
+                Ok(s) => self.push(Inst::Addr(s.to_string()), Some(T::Ptr)),
+                Err(p) => p,
+            };
+            let (_, quad_ret) = abi::quads(&fixed, &fty.ret, &sig, self.conv, self.types);
+            let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
+            let stack = 8 * VA_STACK_WORDS as u32;
+            let results = self.call_with_image(function, at, stack, &rets, quad_ret);
+            return self.results(results, &sig, ret_ty, sret_slot);
         }
         if let (true, Some(s)) = (x8, sret_slot) {
             args.insert(0, s);
@@ -3478,7 +3705,7 @@ impl<'a> FnGen<'a> {
     fn va_arg_words32(&mut self, addr: Value, ty: &Type) -> RV {
         let mut p = self.load(T::Ptr, addr, 0);
         let (size, align) = (self.size(ty), self.types.align(ty));
-        let indirect = self.conv == Conv::Ilp32d && ty.is_record() && size > 8;
+        let indirect = self.conv == Conv::Ilp32d && (ty.is_record() || self.types.is_quad(ty)) && size > 8;
         let align8 = match self.conv {
             Conv::Ilp32d => !indirect && align == 8,
             Conv::AapcsVfp => align >= 8,
@@ -3515,6 +3742,10 @@ impl<'a> FnGen<'a> {
         }
         if self.conv == Conv::S390x {
             return Ok(self.va_arg_s390x(addr, ty));
+        }
+        let quads = abi::quad_members(ty, self.conv, self.types);
+        if quads > 0 {
+            return Ok(RV::Mem(self.va_arg_quads(addr, quads)));
         }
         if ty.is_int128() {
             return Ok(RV::Mem(self.va_arg_int128(addr)));
@@ -3592,6 +3823,42 @@ impl<'a> FnGen<'a> {
         self.store(p, tmp, 0);
         let next = self.ptr_add_const(p, 16);
         self.store(next, addr, field);
+        self.jump(end);
+        self.switch_to(end);
+        self.load(T::Ptr, tmp, 0)
+    }
+
+    /// AArch64: the address of a `long double`, or of a homogeneous
+    /// aggregate of `n` of them: in the save area of the vector registers,
+    /// each in the 16 bytes of its register as in memory, when the
+    /// registers left are enough for all of it, else whole on the stack at
+    /// a multiple of 16 bytes.
+    fn va_arg_quads(&mut self, addr: Value, n: usize) -> Value {
+        let tmp = self.slot(8, 8);
+        let (try_reg, reg, mem, end) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());
+        let offs = self.load(T::I32, addr, 28);
+        let zero = self.iconst(T::I32, 0);
+        let c = self.icmp(ICond::Sge, offs, zero);
+        self.term(Term::Br(c, mem, try_reg));
+        self.switch_to(try_reg);
+        let st = self.iconst(T::I32, 16 * n as i64);
+        let next = self.bin(IrBin::Add, offs, st);
+        self.store(next, addr, 28);
+        let z = self.iconst(T::I32, 0);
+        let c = self.icmp(ICond::Sgt, next, z);
+        self.term(Term::Br(c, mem, reg));
+        self.switch_to(reg);
+        let base = self.load(T::Ptr, addr, 16);
+        let o64 = self.resize(offs, T::I64, true);
+        let p = self.ptr_add(base, o64);
+        self.store(p, tmp, 0);
+        self.jump(end);
+        self.switch_to(mem);
+        let over = self.load(T::Ptr, addr, 0);
+        let p = self.align16(over);
+        self.store(p, tmp, 0);
+        let next = self.ptr_add_const(p, 16 * n as i64);
+        self.store(next, addr, 0);
         self.jump(end);
         self.switch_to(end);
         self.load(T::Ptr, tmp, 0)

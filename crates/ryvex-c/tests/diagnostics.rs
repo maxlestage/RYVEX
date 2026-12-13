@@ -185,6 +185,18 @@ fn calls(m: &ryvex_ir::Module) -> Vec<String> {
         .collect()
 }
 
+/// The functions whose addresses a module takes.
+fn addresses(m: &ryvex_ir::Module) -> Vec<String> {
+    m.functions
+        .iter()
+        .flat_map(|f| f.blocks.iter().flat_map(|b| &b.insts).map(move |&v| f.inst(v)))
+        .filter_map(|i| match i {
+            ryvex_ir::Inst::Addr(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `long double` is the binary128 of IEEE 754 where the C compilers of
 /// Linux have it and RYVEX follows them, its arithmetic in the functions
 /// libgcc has (those of the C library on SPARC64). Where C has another
@@ -201,23 +213,37 @@ fn long_double_where_c_has_another_type() {
     let m = ryvex_c::compile_str("t.c", src, &Options::new(Arch::Sparc64, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(calls(&m), ["_Qp_mul", "_Qp_itoq", "_Qp_add", "_Qp_itoq", "_Qp_flt", "_Qp_div"]);
     // A structure of one is passed by the address of a copy between the
-    // functions of the module, and refused between modules.
+    // functions of the module, and refused between modules (RISC-V 64,
+    // LoongArch64, MIPS64, SPARC64).
     let one = "struct one { long double v; };\nstruct one g(struct one);\n\
                static struct one h(struct one o) { return o; }\nstruct one f(struct one o) { return g(h(o)); }\n";
     for arch in [Arch::Riscv64, Arch::Loongarch64, Arch::Mips64, Arch::Sparc64] {
         let e = ryvex_c::compile_str("t.c", one, &Options::new(arch, Level::O0)).expect_err("an error").to_string();
         assert!(e.contains("t.c:4:38: error: cannot call g of another module: a structure with a long double"), "{e}");
     }
-    let refused = [
-        (Target::new(Arch::X86_64, Os::Linux), "the 80-bit type of x87 in C"),
-        (Target::new(Arch::I686, Os::Linux), "the 80-bit type of x87 in 12 bytes in C"),
-        (Target::new(Arch::Aarch64, Os::Linux), "binary128 in C"),
-        (Target::new(Arch::Riscv32, Os::Linux), "binary128 in C"),
-    ];
     let printf = "int printf(const char *, ...);\nvoid f(long double x) {\n    printf(\"%Lf\", x);\n}\n";
     let sqrtl = "long double sqrtl(long double);\ndouble f(double x) { return sqrtl(x); }\n";
     let va = "#include <stdarg.h>\nlong double f(int n, ...) {\n    va_list ap;\n    va_start(ap, n);\n    \
               return va_arg(ap, long double);\n}\n";
+    // RISC-V 32: by address, libgcc's functions too (the result through the
+    // address given first). AArch64: whole in vector registers, each call
+    // through the function of the backend that loads them from an image.
+    let m = ryvex_c::compile_str("t.c", src, &Options::new(Arch::Riscv32, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(calls(&m), ["__multf3", "__floatsitf", "__addtf3", "__floatsitf", "__lttf2", "__divtf3"]);
+    let m = ryvex_c::compile_str("t.c", src, &Options::new(Arch::Aarch64, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(calls(&m), vec!["__ryvex_aapcs64_call"; 6]);
+    assert_eq!(addresses(&m), ["__multf3", "__floatsitf", "__addtf3", "__floatsitf", "__lttf2", "__divtf3"]);
+    for arch in [Arch::Aarch64, Arch::Riscv32] {
+        let opts = Options::new(arch, Level::O0);
+        ryvex_c::compile_str("t.c", one, &opts).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
+        for text in [printf, sqrtl, va] {
+            ryvex_c::compile_str("t.c", text, &opts).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
+        }
+    }
+    let refused = [
+        (Target::new(Arch::X86_64, Os::Linux), "the 80-bit type of x87 in C"),
+        (Target::new(Arch::I686, Os::Linux), "the 80-bit type of x87 in 12 bytes in C"),
+    ];
     let local = "static long double g(long double x) { return x * 2; }\n\
                  double h(double);\nlong double l(long double);\n\
                  double f(double x) { return g(x) + (sizeof(x) == 4 ? l(x) : h(x)); }\n";

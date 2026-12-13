@@ -29,6 +29,7 @@
 //! (division, and on RISC-V 32 and ARMv7 the conversions between `i64` and
 //! floats; see [`int64`]).
 
+pub mod aapcs64;
 pub mod coff;
 pub mod darwin;
 pub mod divconst;

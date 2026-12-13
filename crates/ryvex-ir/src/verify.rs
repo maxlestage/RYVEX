@@ -179,6 +179,21 @@ impl Checker<'_> {
         if f.sret && f.params.first() != Some(&Type::Ptr) {
             return self.err("sret without a first parameter of type ptr");
         }
+        for &q in &f.quads {
+            let pair = f.params.get(q as usize..q as usize + 2);
+            if pair != Some(&[Type::F64, Type::F64][..]) || f.sret && q == 0 {
+                return self.err(format!("quad on parameter {q}, which is not the first of two f64"));
+            }
+        }
+        if f.quads.windows(2).any(|w| w[1] < w[0] + 2) {
+            return self.err("quad parameters that overlap or are not in order");
+        }
+        if f.quad_ret {
+            let results: Vec<Type> = f.ret.into_iter().chain(f.extra_rets.iter().copied()).collect();
+            if results.is_empty() || results.len() % 2 == 1 || results.iter().any(|&t| t != Type::F64) {
+                return self.err("quad results that are not pairs of f64");
+            }
+        }
         if f.conv == Conv::Swift
             && !(f.params.len() >= 2 + f.sret as usize && f.params.ends_with(&SWIFT_LAST) && f.ret == Some(Type::Ptr))
         {

@@ -627,7 +627,7 @@ _Static_assert(CHAR_MAX == (SIGNED ? 127 : 255) && SCHAR_MIN == -128, "limits");
 #if ILP32
 _Static_assert(sizeof(long) == 4 && sizeof(void *) == 4 && sizeof(size_t) == 4, "ILP32");
 _Static_assert(sizeof(ptrdiff_t) == 4 && sizeof(intptr_t) == 4 && sizeof(intmax_t) == 8, "ILP32");
-_Static_assert(__WORDSIZE == 32 && sizeof(int64_t) == 8 && _Alignof(max_align_t) == 8, "words");
+_Static_assert(__WORDSIZE == 32 && sizeof(int64_t) == 8 && _Alignof(max_align_t) == (QUAD ? 16 : 8), "words");
 _Static_assert(INT64_MAX == 0x7fffffffffffffffLL && SIZE_MAX == 0xffffffffu && LONG_MAX == 0x7fffffffL, "limits");
 #else
 _Static_assert(sizeof(long) == 8 && sizeof(void *) == 8 && sizeof(size_t) == 8, "LP64");
@@ -637,6 +637,7 @@ _Static_assert(sizeof(wchar_t) == 4 && ((wchar_t)-1 < 0) == !UNSIGNED_WCHAR, "wc
 _Static_assert(sizeof(long double) == (QUAD ? 16 : 8) && (!QUAD || _Alignof(long double) == 16), "long double");
 #if QUAD
 _Static_assert(__LDBL_MANT_DIG__ == 113 && __SIZEOF_LONG_DOUBLE__ == 16 && _Alignof(max_align_t) == 16, "binary128");
+_Static_assert(sizeof(max_align_t) == 32, "max_align_t");
 #else
 _Static_assert(__LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8, "long double");
 #endif
@@ -673,7 +674,7 @@ _Static_assert(__LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8, "long dou
                 "QUAD={}",
                 u8::from(matches!(
                     m.arch,
-                    Arch::Riscv64 | Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64
+                    Arch::Riscv64 | Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64 | Arch::Riscv32
                 ))
             ),
         ];
@@ -751,6 +752,27 @@ fn quad_long_double(m: Machine) {
     let Some(libc) = m.libc(clang) else { return };
     let checks = both_ways_with(m, clang, "long_double.c", 140, Some(&libc));
     eprintln!("{}: {checks} checks of long double, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+/// `abi/long_double_records.c` in both directions: `long double` and the
+/// structures that hold it passed, returned and read by `va_arg`, with no
+/// arithmetic on it, so no C library nor libgcc: AArch64 Linux, whose
+/// homogeneous aggregates of `long double` are in vector registers, and
+/// RISC-V 32, which has no C library here.
+fn quad_records(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "long_double_records.c", 240);
+    eprintln!("{}: {checks} checks of long double records, each in both directions at -O0 and -O2", m.name());
+}
+
+/// `abi/long_double_library.c` in both directions: the calls of the
+/// functions of libgcc for `long double`, against functions of the program
+/// that stand for them: for RISC-V 32, whose libgcc is not at hand here,
+/// and AArch64, whose definitions receive them in vector registers.
+fn quad_library_calls(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "long_double_library.c", 24);
+    eprintln!("{}: {checks} checks of the calls of libgcc for long double, in both directions", m.name());
 }
 
 /// Programs of `long double` with the C library of the target, compiled by
@@ -863,6 +885,20 @@ fn the_c_library_of_ppc64le_takes_the_long_double_of_64_bits() {
 #[test]
 fn the_c_library_of_ppc64_elfv1_takes_the_long_double_of_64_bits() {
     double_long_double_with_libc(PPC64_ELFV1);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_long_double_on_aarch64() {
+    quad_records(AARCH64);
+    quad_library_calls(AARCH64);
+    quad_long_double(AARCH64);
+    quad_long_double_with_libc(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_long_double_on_riscv32() {
+    quad_records(RISCV32);
+    quad_library_calls(RISCV32);
 }
 
 #[test]

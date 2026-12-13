@@ -11,7 +11,7 @@
 //! result.
 
 use crate::inst::{RET, add_imm};
-use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind};
+use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind, aapcs64};
 use ryvex_ir::Linkage;
 
 /// An atomic operation; the address is the first argument.
@@ -247,6 +247,64 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
     })
 }
 
+/// `__ryvex_aapcs64_call(function, image)`: calls `function` with the
+/// argument registers of AAPCS64 and the words of its stack as `image`
+/// has them ([`ryvex_codegen::aapcs64`]): x0 to x8, the whole 128 bits of q0
+/// to q7, then the stack. What the function returns is written back into
+/// the image: x0 and x1 at its start, q0 to q3 in their own places. That is how a
+/// frontend passes a 128-bit float whole in a vector register, which the IR
+/// does not say of a call (the `long double` of C on Linux).
+pub fn aapcs64_call() -> CompiledFunction {
+    let words = [
+        0xa9be_7bfd, // stp x29, x30, [sp, #-32]!
+        0x9100_03fd, // mov x29, sp
+        0xf900_0bf3, // str x19, [sp, #16]
+        mov(19, 1),  // the image
+        mov(16, 0),  // the function
+        0xf940_2669, // ldr x9, [x19, #72]: the bytes of the stack
+        0xcb29_63ff, // sub sp, sp, x9
+        0x9103_426a, // add x10, x19, #208
+        movz(11, 0),
+        // The words of the stack, 8 bytes at a time.
+        0xeb09_017f, // cmp x11, x9
+        0x5400_00a2, // b.hs 5 instructions further
+        0xf86b_694c, // ldr x12, [x10, x11]
+        0xf82b_6bec, // str x12, [sp, x11]
+        0x9100_216b, // add x11, x11, #8
+        0x17ff_fffb, // b 5 instructions back
+        0xad42_8660, // ldp q0, q1, [x19, #80]
+        0xad43_8e62, // ldp q2, q3, [x19, #112]
+        0xad44_9664, // ldp q4, q5, [x19, #144]
+        0xad45_9e66, // ldp q6, q7, [x19, #176]
+        0xa940_0660, // ldp x0, x1, [x19]
+        0xa941_0e62, // ldp x2, x3, [x19, #16]
+        0xa942_1664, // ldp x4, x5, [x19, #32]
+        0xa943_1e66, // ldp x6, x7, [x19, #48]
+        0xf940_2268, // ldr x8, [x19, #64]
+        0xd63f_0200, // blr x16
+        0x9100_03bf, // mov sp, x29
+        0xa900_0660, // stp x0, x1, [x19]
+        0xad02_8660, // stp q0, q1, [x19, #80]
+        0xad03_8e62, // stp q2, q3, [x19, #112]
+        0xf940_0bf3, // ldr x19, [sp, #16]
+        0xa8c2_7bfd, // ldp x29, x30, [sp], #32
+        RET,
+    ];
+    function(aapcs64::CALL.into(), &words, vec![])
+}
+
+/// Whether a function of `module` calls [`aapcs64_call`] and the module
+/// does not define it: the object then gets it.
+pub fn needs_aapcs64_call(module: &ryvex_ir::Module) -> bool {
+    !module.defines(aapcs64::CALL)
+        && module.functions.iter().any(|f| {
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|&v| matches!(f.inst(v), ryvex_ir::Inst::Call(name, ..) if name == aapcs64::CALL))
+        })
+}
+
 /// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
 /// `module` calls.
 pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> ryvex_codegen::Result<()> {
@@ -302,6 +360,24 @@ mod tests {
         assert_eq!(spawn[4..7], [0xd281e000, 0xf2a005a0, 0xd2801b88]);
         assert_eq!(w("__ryvex_atomic_cas_8"), words(&atomic(Atomic::CompareSwap, 8)));
         assert!(helper("__ryvex_thread_other").is_none());
+    }
+
+    /// The words an assembler gives for the same instructions, and the
+    /// places of the image.
+    #[test]
+    fn the_call_with_an_image() {
+        let w = words(&aapcs64_call());
+        // mov x19, x1; mov x16, x0; mov x11, #0
+        assert_eq!((w[3], w[4], w[8]), (0xaa0103f3, 0xaa0003f0, 0xd280000b));
+        assert_eq!(*w.last().unwrap(), RET);
+        // The places the instructions read.
+        assert_eq!((aapcs64::X8, aapcs64::STACK_BYTES, aapcs64::Q, aapcs64::STACK), (64, 72, 80, 208));
+        let m = ryvex_ir::parse::module(
+            "fn @f(ptr, ptr) {\nb0:\n  v0:ptr = param 0\n  v1:ptr = param 1\n  call @__ryvex_aapcs64_call(v0, v1)\n  ret\n}",
+        )
+        .unwrap();
+        assert!(needs_aapcs64_call(&m));
+        assert!(!needs_aapcs64_call(&ryvex_ir::parse::module("fn @g() {\nb0:\n  ret\n}").unwrap()));
     }
 
     #[test]

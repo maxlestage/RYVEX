@@ -1,6 +1,9 @@
 //! The AArch64 backend of RYVEX: the AAPCS64 calling convention, machine code
 //! written word by word, ELF objects and executables without any other tool;
-//! and the convention of macOS on Apple Silicon (see [`darwin`]).
+//! and the convention of macOS on Apple Silicon (see [`darwin`]). On Linux a
+//! value of 128 bits (the `long double` of C), whose two halves the IR
+//! marks (`Function::quads`, `Function::quad_ret`), is received and returned
+//! whole in a vector register, and called through [`helpers::aapcs64_call`].
 
 pub mod darwin;
 pub mod helpers;
@@ -221,6 +224,10 @@ impl Backend for A64 {
             .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::Aarch64, &functions, &unwind)?);
+        let mut functions = functions;
+        if helpers::needs_aapcs64_call(module) {
+            functions.push(helpers::aapcs64_call());
+        }
         Ok(Object { arch: Arch::Aarch64, os: Os::Linux, functions, data })
     }
 

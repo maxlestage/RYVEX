@@ -365,8 +365,14 @@ impl Parser {
         let mut params = vec![];
         // `sret` before the first parameter: see `Function::sret`.
         let sret = self.eat_word("sret");
+        // `quad` before the low half of a 128-bit float: see
+        // `Function::quads`.
+        let mut quads = vec![];
         if sret || !self.eat_punct(')') {
             loop {
+                if self.eat_word("quad") {
+                    quads.push(params.len() as u32);
+                }
                 params.push(self.ty()?);
                 if self.eat_punct(')') {
                     break;
@@ -375,7 +381,9 @@ impl Parser {
             }
         }
         let mut extra_rets = vec![];
+        let mut quad_ret = false;
         let ret = if self.eat_punct('>') {
+            quad_ret = self.eat_word("quad");
             if self.eat_punct('(') {
                 let first = self.ty()?;
                 while self.eat_punct(',') {
@@ -400,6 +408,8 @@ impl Parser {
         }
         f.extra_rets = extra_rets;
         f.sret = sret;
+        f.quads = quads;
+        f.quad_ret = quad_ret;
         f.linkage = linkage;
         self.expect('{')?;
         let mut defined_blocks = vec![];

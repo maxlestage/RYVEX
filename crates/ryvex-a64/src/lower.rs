@@ -131,20 +131,48 @@ fn fcond(c: FCond) -> Cond {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArgLoc {
     Reg(u8),
-    Stack { off: u32, m: Mem },
+    Stack {
+        off: u32,
+        m: Mem,
+    },
+    /// The high 64 bits of a vector register: the high half of a 128-bit
+    /// float (see [`ryvex_ir::Function::quads`]).
+    High(u8),
 }
 
 /// AAPCS64: integers in x0 to x7, floats in v0 to v7, the others on the
 /// stack, 8 bytes each, in order. With `sret`, the first argument is the
 /// address of the result, in x8. Gives the places and the bytes of stack.
 pub fn classify(types: &[Type], sret: bool) -> (Vec<ArgLoc>, u32) {
-    let (mut ni, mut nf, mut stack) = (0, 0, 0);
+    classify_quads(types, sret, &[])
+}
+
+/// The same, with 128-bit floats: the value at each index of `quads` and
+/// the next are the two halves of one, which takes one vector register
+/// whole (the low half in its low 64 bits), or 16 bytes of the stack at a
+/// multiple of 16 once the eight are taken.
+pub fn classify_quads(types: &[Type], sret: bool, quads: &[u32]) -> (Vec<ArgLoc>, u32) {
+    let (mut ni, mut nf, mut stack) = (0, 0, 0u32);
+    // The place of the high half of the 128-bit float before it.
+    let mut high = None;
     let locs = types
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            if sret && i == 0 {
+            if let Some(loc) = high.take() {
+                loc
+            } else if sret && i == 0 {
                 ArgLoc::Reg(X8)
+            } else if quads.contains(&(i as u32)) {
+                if nf < 8 {
+                    nf += 1;
+                    high = Some(ArgLoc::High(V0 + nf - 1));
+                    ArgLoc::Reg(V0 + nf - 1)
+                } else {
+                    stack = stack.next_multiple_of(16) + 16;
+                    high = Some(ArgLoc::Stack { off: stack - 8, m: Mem::D });
+                    ArgLoc::Stack { off: stack - 16, m: Mem::D }
+                }
             } else if t.is_float() && nf < 8 {
                 nf += 1;
                 ArgLoc::Reg(V0 + nf - 1)
@@ -228,6 +256,17 @@ pub fn classify_windows(types: &[Type], sret: bool, variadic: bool) -> (Vec<ArgL
 /// x16 and x17 are the scratch registers). `None` when they do not fit:
 /// results are never in memory (see [`ryvex_codegen::results`]).
 pub fn result_regs(types: &[Type]) -> Option<Vec<u8>> {
+    result_regs_quads(types, false)
+}
+
+/// The same; with `quads`, the results are pairs of halves of 128-bit
+/// floats ([`ryvex_ir::Function::quad_ret`]): the two of pair `k` are in
+/// v`k`, the low one in its low 64 bits, the high one in its high 64 bits.
+pub fn result_regs_quads(types: &[Type], quads: bool) -> Option<Vec<u8>> {
+    if quads {
+        let n = types.len().div_ceil(2);
+        return (n <= 8).then(|| (0..types.len()).map(|i| V0 + (i / 2) as u8).collect());
+    }
     let (mut ni, mut nf) = (0u8, 0u8);
     types
         .iter()
@@ -387,6 +426,8 @@ impl Lower<'_> {
     /// the function itself.
     fn classify(&self, types: &[Type], sret: bool, callee: Option<&str>) -> (Vec<ArgLoc>, u32) {
         match self.conv {
+            // The parameters of the function itself may be 128-bit floats.
+            Conv::Aapcs64 if callee.is_none() => classify_quads(types, sret, &self.p.func.quads),
             Conv::Aapcs64 => classify(types, sret),
             Conv::Darwin { defined, variadic } => {
                 // A function of the module has the parameters the IR gives it.
@@ -420,6 +461,7 @@ impl Lower<'_> {
             match locs[i as usize] {
                 ArgLoc::Reg(r) => self.mov(t, d, Reg::phys(r)),
                 ArgLoc::Stack { off, m } => self.e(Inst::LoadArg { m, dst: d, off }),
+                ArgLoc::High(r) => self.e(Inst::MovHigh { dst: d, src: Reg::phys(r) }),
             }
             self.canonical(d, t);
         }
@@ -1033,10 +1075,17 @@ impl Lower<'_> {
                 extra.sort();
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
-                let regs = result_regs(&types).expect("results refused before lowering");
+                // 128-bit floats on Linux: the high half of each in the high
+                // bits of the register of its low half.
+                let quads = f.quad_ret && matches!(self.conv, Conv::Aapcs64);
+                let regs = result_regs_quads(&types, quads).expect("results refused before lowering");
                 let mut rets = vec![];
-                for ((x, t), r) in values.into_iter().zip(types.clone()).zip(regs) {
+                for (i, ((x, t), r)) in values.into_iter().zip(types.clone()).zip(regs).enumerate() {
                     let src = self.reg(x);
+                    if quads && i % 2 == 1 {
+                        self.e(Inst::InsHigh { dst: Reg::phys(r), src });
+                        continue;
+                    }
                     self.mov(t, Reg::phys(r), src);
                     rets.push(Reg::phys(r));
                 }

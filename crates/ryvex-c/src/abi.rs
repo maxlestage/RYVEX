@@ -136,7 +136,7 @@
 //! and on SPARC64 a structure with a float and an integer in one doubleword
 //! and an empty structure passed by value.
 //! `long double` is the binary128 of IEEE 754 on RISC-V 64, LoongArch64,
-//! MIPS64 and SPARC64, as in C there (see `long double` below); on s390x
+//! MIPS64, SPARC64 and RISC-V 32, as in C there (see `long double` below); on s390x
 //! and PowerPC64 the `double` of the machine, which the C library of s390x
 //! and of little-endian PowerPC64 offers as an option (`-mlong-double-64`)
 //! and musl has on big-endian PowerPC64.
@@ -200,10 +200,13 @@
 //! What is left out is an aggregate aligned to more than 8 bytes passed by
 //! value.
 //!
-//! On the three, `long double` is the `double` of the machine: the C
-//! compilers of the system have one of 80 bits in 12 bytes on i686 and one
-//! of 128 bits on RISC-V 32, where [`long_double_refused`] says why a call
-//! that passes one is refused (ARMv7 has one of 64 bits, as RYVEX). The
+//! On i686 and ARMv7 `long double` is the `double` of the machine: the C
+//! compilers of the system have one of 80 bits in 12 bytes on i686, where
+//! [`long_double_refused`] says why a call that passes one is refused
+//! (ARMv7 has one of 64 bits, as RYVEX). On RISC-V 32 it is the binary128
+//! of IEEE 754, as in C there: by the address of a copy, as any value of
+//! more than 8 bytes, and returned through the address the caller gives
+//! (see `long double` below). The
 //! checks of `tests/cross.rs` run these conventions between ryvex-c and
 //! clang in both directions, natively on an x86-64 host for i686 and under
 //! qemu for RISC-V 32 and ARMv7.
@@ -302,10 +305,10 @@
 //!
 //! # `long double`
 //!
-//! On RISC-V 64, LoongArch64, MIPS64 and SPARC64 ([`Conv::quad_long_double`])
-//! it is the binary128 of IEEE 754, 16 bytes aligned to 16, and travels as
-//! the two doublewords of its bytes, in the order of memory, as an
-//! `__int128` does ([`Class::Pieces`]):
+//! On RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64 Linux and RISC-V 32
+//! ([`Conv::quad_long_double`]) it is the binary128 of IEEE 754, 16 bytes
+//! aligned to 16, and travels as the two doublewords of its bytes, in the
+//! order of memory, as an `__int128` does ([`Class::Pieces`]):
 //!
 //! - RISC-V 64 and LoongArch64: two `i64`, in the places of an `__int128`
 //!   (the next two registers, the low half in a7 and the high one on the
@@ -316,19 +319,40 @@
 //!   one): $f12+n and $f13+n on MIPS64, the quad register of %d(2n) and
 //!   %d(2n+2) on SPARC64; its result in $f0 and $f2, %d0 and %d2. A variable one is two `i64` from an even place, as GCC has it
 //!   ([`va_even`]).
+//! - AArch64 Linux (AAPCS64): two `f64` that the IR marks as the halves of
+//!   one value ([`quads`], `Function::quads` and `Function::quad_ret` of
+//!   the IR): the backend receives it whole in the next of q0 to q7, else
+//!   on the stack at a multiple of 16 bytes, and returns it in q0. A
+//!   homogeneous aggregate of one to four of them ([`quad_members`]) takes
+//!   as many vector registers, or goes whole on the stack once they are
+//!   not enough, as the variable arguments do on Linux; `va_arg` reads them
+//!   in the save area of the vector registers (`__vr_top`, `__vr_offs`),
+//!   16 bytes each. A larger structure with one is passed by the address
+//!   of a copy, and returned through x8. A call that passes or returns one
+//!   goes through `__ryvex_aapcs64_call` of the backend, which loads the
+//!   registers of the convention from an image of them the caller writes
+//!   ([`ryvex_codegen::aapcs64`]), as the IR has no 128-bit value.
+//! - RISC-V 32 (ILP32D): by the address of a copy, as every value of more
+//!   than 8 bytes, a variable one too; its result through the address the
+//!   caller gives (sret).
 //!
 //! The functions of the compiler's library that compute with it (libgcc's
 //! `__addtf3` and the others, the `_Qp_` functions of the C library of
-//! SPARC64, which take the addresses of their operands) take and give it so
-//! too. A structure that holds one is passed by the address of a copy, its
-//! place in the registers of each convention not being written; the C
-//! convention does otherwise, and [`Sig::c_abi`] says so.
+//! SPARC64, which take the addresses of their operands, as libgcc's do on
+//! RISC-V 32) take and give it so too. On RISC-V 64, LoongArch64, MIPS64
+//! and SPARC64 a structure that holds one is passed by the address of a
+//! copy, its place in the registers of each convention not being written;
+//! the C convention does otherwise, and [`Sig::c_abi`] says so. AArch64
+//! and RISC-V 32 place them as C does, but for a structure of 16 bytes on
+//! AArch64 that holds one with something else (a union), in integer
+//! registers.
 //!
-//! On x86-64, i686, AArch64 and RISC-V 32 Linux `long double` is the
-//! `double` of the machine where C has a wider type: [`classify`] and
-//! [`signature`] give every signature with one the reason of
-//! [`long_double_refused`], so that calls of other modules with one are
-//! refused, and [`va_arg_refused`] refuses `va_arg` of one.
+//! On x86-64 and i686 Linux `long double` is the `double` of the machine
+//! where C has a wider type: [`classify`] and [`signature`] give every
+//! signature with one the reason of [`long_double_refused`], so that calls
+//! of other modules with one are refused, and [`va_arg_refused`] refuses
+//! `va_arg` of one. Windows and macOS on Apple Silicon have the 64-bit type,
+//! as RYVEX.
 
 use crate::types::{IntKind, Type, Types};
 use ryvex_codegen::{Abi, Arch, Os, Target};
@@ -449,10 +473,10 @@ impl Conv {
     }
 
     /// Whether `long double` is the binary128 of IEEE 754 in RYVEX, as in
-    /// the C convention of the target: RISC-V 64, LoongArch64, MIPS64 and
-    /// SPARC64 (see the module).
+    /// the C convention of the target: RISC-V 64, LoongArch64, MIPS64,
+    /// SPARC64, AArch64 Linux and RISC-V 32 (see the module).
     pub fn quad_long_double(self) -> bool {
-        matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
+        matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9 | Conv::Aapcs64 | Conv::Ilp32d)
     }
 
     /// Whether the mapping of [`signature`] is the C convention itself for
@@ -466,9 +490,9 @@ impl Conv {
 /// Why a `long double` does not cross a call as the C convention of a
 /// target has it, where RYVEX has the 64-bit `double` for it and the C
 /// compilers of the system another type: on Linux, x86-64 and i686 (the
-/// 80-bit type of x87), AArch64 and RISC-V 32 (binary128). `None` where
-/// the two agree (Windows, macOS on Apple Silicon, ARMv7, big-endian
-/// PowerPC64 in ELFv2 as musl has it), where RYVEX has binary128 too, and on
+/// 80-bit type of x87). `None` where the two agree (Windows, macOS on
+/// Apple Silicon, ARMv7, big-endian PowerPC64 in ELFv2 as musl has it),
+/// where RYVEX has binary128 too (AArch64 and RISC-V 32 among them), and on
 /// s390x and PowerPC64 with glibc (little-endian, and big-endian in ELFv1),
 /// whose C library has the 64-bit type as an
 /// option it chooses when the compiler says so (its headers then call the
@@ -480,9 +504,6 @@ pub fn long_double_refused(target: Target) -> Option<&'static str> {
         (Arch::X86_64, Os::Linux) => Some("a long double (the 80-bit type of x87 in C, the 64-bit double in RYVEX)"),
         (Arch::I686, Os::Linux) => {
             Some("a long double (the 80-bit type of x87 in 12 bytes in C, the 64-bit double in RYVEX)")
-        }
-        (Arch::Aarch64 | Arch::Riscv32, Os::Linux) => {
-            Some("a long double (binary128 in C, the 64-bit double in RYVEX)")
         }
         _ => None,
     }
@@ -836,11 +857,92 @@ pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static st
         return Some(why);
     }
     match conv {
+        // AArch64: a homogeneous aggregate of `long double` is in the save
+        // area of the vector registers or on the stack, as the others; a
+        // larger structure is found through its address.
+        Conv::Aapcs64
+            if quad_members(t, conv, types) > 0
+                || matches!(classify(t, conv, types, Pass::Variable).0, Class::Indirect) =>
+        {
+            None
+        }
         Conv::SysV | Conv::Aapcs64 if t.is_record() && types.align(t) > 8 => {
             Some("a structure aligned to more than 8 bytes")
         }
         _ => None,
     }
+}
+
+/// AArch64 Linux: how many `long double` of 128 bits a type is as an
+/// argument or a result, each whole in a vector register: 1 for one, and
+/// for a homogeneous aggregate of them (1 to 4, through structures, arrays
+/// and unions, a union counted as its largest member, nothing else in it
+/// and no member out of its alignment) their number. 0 for any other type,
+/// and on the other targets.
+pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
+    fn count(t: &Type, types: &Types) -> Option<u64> {
+        match t {
+            Type::Volatile(t) => count(t, types),
+            Type::Record(id) => {
+                let r = types.record(*id);
+                let mut n = 0;
+                for f in &r.fields {
+                    if f.bits.is_some() {
+                        return None;
+                    }
+                    let k = count(&f.ty, types)?;
+                    n = if r.union { n.max(k) } else { n + k };
+                }
+                Some(n)
+            }
+            Type::Array(e, len) => Some(count(e, types)? * (*len)?),
+            Type::Double(true) => Some(1),
+            _ => None,
+        }
+    }
+    if conv != Conv::Aapcs64 || !types.quad {
+        return 0;
+    }
+    if types.is_quad(t) {
+        return 1;
+    }
+    if !t.is_record() {
+        return 0;
+    }
+    let mut ls = vec![];
+    if leaves(t, 0, types, &mut ls).is_none() {
+        return 0;
+    }
+    match count(t, types) {
+        Some(n) if (1..=4).contains(&n) && types.size(t) == 16 * n => n as usize,
+        _ => 0,
+    }
+}
+
+/// AArch64 Linux: the values of the IR of a signature that are the low
+/// halves of a `long double` of 128 bits (each followed by its high half),
+/// by their index among the parameters, and whether the results are such
+/// halves: what [`ryvex_ir::Function::quads`] and
+/// [`ryvex_ir::Function::quad_ret`] say of a definition, and what a call
+/// places whole in vector registers. Nothing on the other targets.
+pub fn quads(params: &[Type], ret: &Type, sig: &Sig, conv: Conv, types: &Types) -> (Vec<u32>, bool) {
+    if conv != Conv::Aapcs64 || !types.quad {
+        return (vec![], false);
+    }
+    let mut at = usize::from(sig.sret);
+    let mut out = vec![];
+    for (i, (p, c)) in params.iter().zip(&sig.params).enumerate() {
+        at += sig.pads[i].len();
+        let n = quad_members(p, conv, types);
+        out.extend((0..n).map(|k| (at + 2 * k) as u32));
+        at += match c {
+            Class::Ignore => 0,
+            Class::Pieces(ps) => ps.len(),
+            Class::Stack(words) => *words as usize,
+            _ => 1,
+        };
+    }
+    (out, quad_members(ret, conv, types) > 0)
 }
 
 /// Whether the C convention passes an argument of this type whole on the
@@ -871,14 +973,30 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
         let why = (conv == Conv::V9 && !ret).then(|| "an empty structure passed by value on SPARC64".to_string());
         return (Class::Ignore, why);
     }
-    // A `long double` of 128 bits in a structure: its place in the
-    // registers of each convention is not written; by the address of a
-    // copy, a result in memory, as RYVEX alone has it.
+    // A `long double` of 128 bits in a structure. AArch64: a homogeneous
+    // aggregate of them in vector registers, a larger structure by the
+    // address of a copy, one of 16 bytes in two integer registers (from an
+    // even one, which is not done). RISC-V 32: by the address of a copy,
+    // as every aggregate of more than 8 bytes. Elsewhere its place in the
+    // registers of the convention is not written; by the address of a copy,
+    // a result in memory, as RYVEX alone has it.
     if types.quad && has_long_double(t, types) {
-        return (
-            Class::Indirect,
-            Some("a structure with a long double of 128 bits passed or returned by value".into()),
-        );
+        return match conv {
+            Conv::Aapcs64 => match quad_members(t, conv, types) as u32 {
+                0 if size > 16 => (Class::Indirect, None),
+                0 => (
+                    Class::Pieces((0..size.div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect()),
+                    Some(
+                        "a structure of 16 bytes with a long double, not of long double alone, passed by value".into(),
+                    ),
+                ),
+                n => (Class::Pieces((0..2 * n).map(|i| (T::F64, i * 8)).collect()), None),
+            },
+            Conv::Ilp32d => (Class::Indirect, None),
+            _ => {
+                (Class::Indirect, Some("a structure with a long double of 128 bits passed or returned by value".into()))
+            }
+        };
     }
     let mut ls = vec![];
     let packed = leaves(t, 0, types, &mut ls).is_none();
@@ -1266,10 +1384,16 @@ fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Op
 }
 
 /// The class of a `long double` of 128 bits: its two doublewords, in the
-/// order of memory, in integer registers on RISC-V and LoongArch, in float
-/// registers on MIPS and SPARC64 but among variable arguments.
+/// order of memory, in integer registers on RISC-V 64 and LoongArch, in
+/// float registers on MIPS and SPARC64 but among variable arguments, in
+/// one vector register on AArch64 (see [`quads`]); by the address of a
+/// copy on RISC-V 32, as every scalar of more than 8 bytes, and returned
+/// in memory.
 fn quad(conv: Conv, pass: Pass) -> (Class, Option<String>) {
-    let floats = matches!(conv, Conv::N64 | Conv::V9) && pass != Pass::Variable;
+    if conv == Conv::Ilp32d {
+        return (Class::Indirect, None);
+    }
+    let floats = matches!(conv, Conv::N64 | Conv::V9) && pass != Pass::Variable || conv == Conv::Aapcs64;
     let t = if floats { T::F64 } else { T::I64 };
     (Class::Pieces(vec![(t, 0), (t, 8)]), None)
 }
@@ -1291,11 +1415,11 @@ fn int128(conv: Conv, pass: Pass) -> (Class, Option<String>) {
 /// multiple of 16 bytes on the stack, where a function with variable
 /// arguments of the targets whose `va_list` is a pointer reads it: an
 /// `__int128` on RISC-V, LoongArch, SPARC64, Windows on ARM64 and macOS on
-/// Apple Silicon, a `long double` of 128 bits on RISC-V, LoongArch, MIPS64
-/// and SPARC64.
+/// Apple Silicon, a `long double` of 128 bits on RISC-V 64, LoongArch,
+/// MIPS64 and SPARC64.
 pub fn va_even(t: &Type, conv: Conv) -> bool {
     t.is_int128() && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::V9 | Conv::WinArm64 | Conv::Apple64)
-        || *t == Type::Double(true) && conv.quad_long_double()
+        || *t == Type::Double(true) && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
 }
 
 /// Maps a C signature onto the IR: the types of the arguments actually
@@ -1377,6 +1501,28 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
             why = w;
         }
         let mut pad = vec![];
+        // AArch64 Linux: a `long double` of 128 bits takes one vector
+        // register, a homogeneous aggregate of them as many; when too few
+        // are left, it goes to the stack at a multiple of 16 bytes (the
+        // backend aligns it) and no later float takes a register: values
+        // the callee ignores fill those left.
+        let q = quad_members(p, conv, types);
+        if q > 0 {
+            if nf + q > fprs {
+                pad.extend(std::iter::repeat_n(T::F64, fprs.saturating_sub(nf)));
+                nf = fprs;
+                ns = ns.next_multiple_of(2) + 2 * q;
+            } else {
+                nf += q;
+            }
+            ir_params.extend(&pad);
+            if let Class::Pieces(pieces) = &c {
+                ir_params.extend(pieces.iter().map(|x| x.0));
+            }
+            classes.push(c);
+            pads.push(pad);
+            continue;
+        }
         if matches!(conv, Conv::Aapcs64 | Conv::WinArm64) {
             // An `__int128` takes an even pair of registers, or 16 bytes of
             // the stack at a multiple of 16.
@@ -2676,6 +2822,9 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
 pub enum Slot {
     Gpr(usize),
     Fpr(usize),
+    /// AArch64 Linux: the high 64 bits of a vector register, where a
+    /// `long double` of 128 bits has its high half.
+    FprHigh(usize),
     Stack(usize),
 }
 
@@ -2749,6 +2898,23 @@ impl Slots {
         [Slot::Stack(first), Slot::Stack(first + 1)]
     }
 
+    /// AArch64 Linux: the places of the halves of `n` values of `long
+    /// double` of 128 bits (one, or a homogeneous aggregate of them): a
+    /// vector register each, both halves in it, when enough are left; else
+    /// the stack from a multiple of 16 bytes, and no later float takes a
+    /// register.
+    pub fn quads(&mut self, n: usize) -> Vec<[Slot; 2]> {
+        let fprs = arg_regs(self.conv).1;
+        if self.fprs + n <= fprs {
+            self.fprs += n;
+            return (self.fprs - n..self.fprs).map(|j| [Slot::Fpr(j), Slot::FprHigh(j)]).collect();
+        }
+        self.fprs = fprs;
+        self.words = self.words.next_multiple_of(2);
+        let first = self.stack(2 * n);
+        (0..n).map(|k| [Slot::Stack(first + 2 * k), Slot::Stack(first + 2 * k + 1)]).collect()
+    }
+
     /// Takes `n` words of the stack: the index of the first.
     pub fn stack(&mut self, n: usize) -> usize {
         self.words += n;
@@ -2764,21 +2930,32 @@ impl Slots {
 /// The signature of the IR of a function with variable arguments: every
 /// integer register, every float register, then the words of the stack.
 /// Not for the targets whose `va_list` is a pointer, see [`variadic_words`].
+/// On AArch64 Linux each float register is two `f64`, its low and high
+/// halves ([`fpr_halves`]).
 pub fn variadic_params(conv: Conv) -> Vec<T> {
     let (gprs, fprs) = arg_regs(conv);
     let mut v = vec![T::I64; gprs];
-    v.extend(std::iter::repeat_n(T::F64, fprs));
+    v.extend(std::iter::repeat_n(T::F64, fprs * fpr_halves(conv)));
     v.extend(std::iter::repeat_n(T::I64, VA_STACK_WORDS));
     v
+}
+
+/// The values of the IR of a float register among [`variadic_params`]: 2
+/// on AArch64 Linux, whose vector registers hold a `long double` of 128
+/// bits whole (the parameters are [`ryvex_ir::Function::quads`]), else 1.
+pub fn fpr_halves(conv: Conv) -> usize {
+    if conv == Conv::Aapcs64 { 2 } else { 1 }
 }
 
 /// The index, in [`variadic_params`], of a slot.
 pub fn variadic_index(slot: Slot, conv: Conv) -> usize {
     let (gprs, fprs) = arg_regs(conv);
+    let halves = fpr_halves(conv);
     match slot {
         Slot::Gpr(i) => i,
-        Slot::Fpr(i) => gprs + i,
-        Slot::Stack(i) => gprs + fprs + i,
+        Slot::Fpr(i) => gprs + halves * i,
+        Slot::FprHigh(i) => gprs + halves * i + 1,
+        Slot::Stack(i) => gprs + halves * fprs + i,
     }
 }
 
@@ -3236,6 +3413,62 @@ mod tests {
         }
         t.big_endian = true;
         assert_eq!(classify(&ints, Conv::N64, &t, Pass::Named).0, Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]));
+    }
+
+    #[test]
+    fn binary128_of_aarch64_and_riscv32() {
+        let ld = Type::Double(true);
+        let mut t = Types { quad: true, ..Types::default() };
+        let conv = Conv::Aapcs64;
+        let two = rec(&mut t, vec![ld.clone(), ld.clone()]);
+        let five = rec(&mut t, vec![ld.clone(); 5]);
+        let mixed = rec(&mut t, vec![Type::Int(IntKind::Char, true), ld.clone()]);
+        let nested = rec(&mut t, vec![two.clone(), Type::Array(std::rc::Rc::new(ld.clone()), Some(2))]);
+        assert_eq!((t.size(&ld), t.align(&ld)), (16, 16));
+        // Homogeneous aggregates of up to four, whole in vector registers.
+        assert_eq!(quad_members(&ld, conv, &t), 1);
+        assert_eq!(quad_members(&two, conv, &t), 2);
+        assert_eq!(quad_members(&nested, conv, &t), 4);
+        assert_eq!(quad_members(&five, conv, &t), 0);
+        assert_eq!(quad_members(&mixed, conv, &t), 0);
+        assert_eq!(quad_members(&two, Conv::Lp64d, &t), 0);
+        let halves = |n: u32| Class::Pieces((0..2 * n).map(|i| (T::F64, 8 * i)).collect());
+        assert_eq!(classify(&ld, conv, &t, Pass::Named), (halves(1), None));
+        assert_eq!(classify(&two, conv, &t, Pass::Variable), (halves(2), None));
+        assert_eq!(classify(&nested, conv, &t, Pass::Result), (halves(4), None));
+        assert_eq!(classify(&five, conv, &t, Pass::Named), (Class::Indirect, None));
+        assert_eq!(classify(&mixed, conv, &t, Pass::Result), (Class::Indirect, None));
+        // The halves of each in the IR, which the backend joins.
+        let params = [INT, ld.clone(), DOUBLE, two.clone(), five.clone()];
+        let sig = signature(&params, &two, conv, &t, None, false);
+        assert!(sig.c_abi.is_none() && !sig.sret);
+        assert_eq!(quads(&params, &two, &sig, conv, &t), (vec![1, 4, 6], true));
+        // Past the eight registers: whole on the stack, 16 bytes each.
+        let many = vec![ld.clone(); 10];
+        let sig = signature(&many, &ld, conv, &t, None, false);
+        assert_eq!(quads(&many, &ld, &sig, conv, &t).0, (0..10).map(|i| 2 * i).collect::<Vec<u32>>());
+        assert!(sig.pads.iter().all(Vec::is_empty));
+        // An aggregate the registers left are too few for: they are left
+        // empty (a value for the one left), and it goes on the stack.
+        let late = [DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, DOUBLE, two.clone(), ld.clone()];
+        let sig = signature(&late, &INT, conv, &t, None, false);
+        assert_eq!(sig.pads[7], [T::F64]);
+        assert_eq!(quads(&late, &INT, &sig, conv, &t), (vec![8, 10, 12], false));
+        assert_eq!(va_arg_refused(&two, conv, &t), None);
+        assert_eq!(va_arg_refused(&five, conv, &t), None);
+        assert_eq!(long_double_refused(Target::new(Arch::Aarch64, Os::Linux)), None);
+        // RISC-V 32: by the address of a copy, returned through a hidden
+        // address.
+        let mut t = Types { quad: true, ilp32: true, ..Types::default() };
+        let conv = Conv::Ilp32d;
+        let two = rec(&mut t, vec![ld.clone(), ld.clone()]);
+        assert_eq!(classify(&ld, conv, &t, Pass::Named), (Class::Indirect, None));
+        assert_eq!(classify(&two, conv, &t, Pass::Variable), (Class::Indirect, None));
+        let sig = signature(&[INT, ld.clone(), two.clone()], &ld, conv, &t, None, false);
+        assert!(sig.sret && sig.c_abi.is_none());
+        assert_eq!(sig.ir_params, [T::Ptr, T::I32, T::Ptr, T::Ptr]);
+        assert_eq!(quads(std::slice::from_ref(&ld), &ld, &sig, conv, &t), (vec![], false));
+        assert_eq!(long_double_refused(Target::new(Arch::Riscv32, Os::Linux)), None);
     }
 
     #[test]

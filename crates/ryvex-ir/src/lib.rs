@@ -899,6 +899,18 @@ pub struct Function {
     /// passes it in x8, the other targets as the first argument. Calls to
     /// the function set the flag of `Call` and `CallInd`.
     pub sret: bool,
+    /// The parameters that are the low halves of 128-bit floats (the
+    /// binary128 `long double` of C on AArch64 Linux), each an `f64` whose
+    /// high half is the next parameter, an `f64` too. The AArch64 backend
+    /// receives such a pair whole in one vector register (the low half in
+    /// the low 64 bits), or in 16 bytes of the stack at a multiple of 16
+    /// when the eight are taken. Empty for most functions; the other
+    /// backends give these parameters no other place than that of two
+    /// `f64`.
+    pub quads: Vec<u32>,
+    /// The results are such pairs, low half first: the AArch64 backend
+    /// returns pair `k` whole in v`k`.
+    pub quad_ret: bool,
     /// The convention the function is called with.
     pub conv: Conv,
     /// The routine the unwinder of the system calls for each frame of the
@@ -936,6 +948,8 @@ impl Function {
             ret,
             extra_rets: vec![],
             sret: false,
+            quads: vec![],
+            quad_ret: false,
             conv: Conv::C,
             personality: None,
             inline: Inline::Auto,

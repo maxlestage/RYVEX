@@ -380,6 +380,42 @@ b0:
     assert!(verify::module(&bad).unwrap_err().message.contains("sret"));
 }
 
+/// `quad`: the two `f64` that follow are the halves of one value of 128 bits
+/// (a `long double` of AArch64 Linux), which the backend receives and
+/// returns whole in a vector register.
+#[test]
+fn halves_of_values_of_128_bits() {
+    let text = "export fn @pick(i64, quad f64, f64, f64, quad f64, f64) -> quad (f64, f64) {
+b0:
+  v0:f64 = param 3
+  v1:f64 = param 4
+  retx 1, v1
+  ret v0
+}
+";
+    let m = parse::module(text).unwrap();
+    assert_eq!((&m.functions[0].quads[..], m.functions[0].quad_ret), (&[1, 4][..], true));
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    assert_eq!(ryvex_ir::binary::read_module(&ryvex_ir::binary::module(&m)).unwrap(), m);
+    let plain = parse::module(&text.replace("quad ", "")).unwrap();
+    assert!(plain.functions[0].quads.is_empty() && !plain.functions[0].quad_ret);
+    assert_ne!(
+        ryvex_ir::fingerprint::canonical(&plain.functions[0]),
+        ryvex_ir::fingerprint::canonical(&m.functions[0])
+    );
+    // Two f64 that follow each other, apart; results in pairs of f64.
+    for bad in [
+        text.replace("i64, quad f64", "quad i64, f64"),
+        text.replace("quad f64, f64) ->", "f64, quad f64) ->"),
+        text.replace("f64, f64, quad f64, f64)", "f64, quad f64, quad f64, f64)"),
+        text.replace("-> quad (f64, f64)", "-> quad f64").replace("  retx 1, v1\n", ""),
+    ] {
+        let m = parse::module(&bad).unwrap();
+        assert!(verify::module(&m).unwrap_err().message.contains("quad"), "{bad}");
+    }
+}
+
 /// Memory in either byte order: the parts of a value, and the address a
 /// relocation writes in data.
 #[test]

@@ -401,6 +401,9 @@ impl Banks {
                     };
                 Out::new(kind, vec![place])
             }
+            Class::Pieces(_) if abi::quad_members(t, self.conv, types) > 0 => {
+                self.quads(abi::quad_members(t, self.conv, types), t, types)
+            }
             Class::Pieces(pieces) if types.is_pair(t) => self.int128(pieces, what(t, types), variable),
             Class::Pieces(pieces) => self.aggregate(pieces, t, types, variable),
             Class::Narrow(_) | Class::Right(_) => {
@@ -458,6 +461,36 @@ impl Banks {
         }
         let place = self.stack.take(16, 16);
         Out::on_stack(format!("{what} on the stack, at a multiple of 16 bytes"), place, 16)
+    }
+
+    /// AArch64 Linux: a `long double` of 128 bits, or a homogeneous
+    /// aggregate of `n` of them, each whole in the next vector register,
+    /// named or variable; else whole on the stack at a multiple of 16
+    /// bytes, and no later argument takes a vector register.
+    fn quads(&mut self, n: usize, t: &Type, types: &Types) -> Out {
+        let scalar = types.is_quad(t);
+        if self.fpr.left() >= n {
+            let first = self.fpr.used;
+            self.fpr.used += n;
+            if scalar {
+                return Out::new(format!("{BINARY128}, whole in a vector register"), vec![format!("q{first}")]);
+            }
+            let places = (0..n).map(|k| format!("bytes {}-{} in q{}", 16 * k, 16 * k + 15, first + k)).collect();
+            let short = (0..n).map(|k| format!("q{}", first + k)).collect::<Vec<_>>().join("+");
+            return Out {
+                class: format!("homogeneous aggregate of {BINARY128}, each whole in a vector register"),
+                places,
+                short,
+            };
+        }
+        self.fpr.used = self.fpr.count;
+        let place = self.stack.take(16 * n as u64, 16);
+        let what = if scalar { BINARY128.to_string() } else { format!("homogeneous aggregate of {BINARY128}") };
+        Out::on_stack(
+            format!("{what}, whole on the stack at a multiple of 16 bytes: too few vector registers left"),
+            place,
+            16 * n as u64,
+        )
     }
 
     fn aggregate(&mut self, pieces: &[(T, u32)], t: &Type, types: &Types, variable: bool) -> Out {
@@ -530,6 +563,19 @@ impl Banks {
                 let place = if t.is_float() { (self.ret_fpr)(0, t) } else { (self.ret_gpr)(0, t) };
                 (Out::new(scalar_kind(ret), vec![place]), false)
             }
+            Class::Pieces(_) if abi::quad_members(ret, self.conv, types) > 0 => {
+                let n = abi::quad_members(ret, self.conv, types);
+                let out = if types.is_quad(ret) {
+                    Out::new(format!("{BINARY128}, whole in a vector register"), vec!["q0".into()])
+                } else {
+                    Out {
+                        class: format!("homogeneous aggregate of {BINARY128}, each whole in a vector register"),
+                        places: (0..n).map(|k| format!("bytes {}-{} in q{k}", 16 * k, 16 * k + 15)).collect(),
+                        short: (0..n).map(|k| format!("q{k}")).collect::<Vec<_>>().join("+"),
+                    }
+                };
+                (out, false)
+            }
             Class::Pieces(pieces) => {
                 let (mut i, mut f) = (0, 0);
                 let places = pieces
@@ -582,6 +628,10 @@ const INT128: &str = "integer of 128 bits, as its two doublewords";
 /// high one first in big-endian), in float registers where the target
 /// passes it so.
 const QUAD: &str = "long double (binary128 of IEEE 754), as its two doublewords";
+
+/// AArch64 Linux: a `long double` of 128 bits, which travels whole in a
+/// vector register.
+const BINARY128: &str = "long double (binary128 of IEEE 754)";
 
 /// What the pieces of a class are of: an aggregate, an `__int128`, or a
 /// `long double` of 128 bits.

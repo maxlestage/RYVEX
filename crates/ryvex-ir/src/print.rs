@@ -100,6 +100,11 @@ impl fmt::Display for Data {
 impl fmt::Display for Function {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let mut params: Vec<String> = self.params.iter().map(|t| t.name().to_string()).collect();
+        for &q in &self.quads {
+            if let Some(p) = params.get_mut(q as usize) {
+                *p = format!("quad {p}");
+            }
+        }
         if self.sret
             && let Some(p) = params.first_mut()
         {
@@ -110,11 +115,12 @@ impl fmt::Display for Function {
             Conv::Swift => "swift ",
         };
         write!(f, "{}{conv}fn {}({})", linkage(self.linkage), sym(&self.name), params.join(", "))?;
+        let quad = if self.quad_ret { "quad " } else { "" };
         match (self.ret, self.extra_rets.is_empty()) {
-            (Some(r), true) => write!(f, " -> {r}")?,
+            (Some(r), true) => write!(f, " -> {quad}{r}")?,
             (Some(r), false) => {
                 let extra: Vec<&str> = self.extra_rets.iter().map(|t| t.name()).collect();
-                write!(f, " -> ({r}, {})", extra.join(", "))?
+                write!(f, " -> {quad}({r}, {})", extra.join(", "))?
             }
             (None, _) => {}
         }

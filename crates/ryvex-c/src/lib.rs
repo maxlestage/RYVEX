@@ -24,21 +24,26 @@
 //! [`abi`].
 //!
 //! `long double` is the binary128 of IEEE 754 on Linux on RISC-V 64,
-//! LoongArch64 and MIPS64 (both byte orders) and SPARC64, as there in C: 16
-//! bytes aligned to 16, its values in the two doublewords of their bytes
-//! (as an `__int128`'s), passed and returned as the convention of each
-//! target has it (integer registers on RISC-V and LoongArch, float
-//! registers on MIPS64 and SPARC64), its constants converted exactly
+//! LoongArch64 and MIPS64 (both byte orders), SPARC64, AArch64 and RISC-V
+//! 32, as there in C: 16 bytes aligned to 16, its values in the two
+//! doublewords of their bytes (as an `__int128`'s), passed and returned as
+//! the convention of each target has it (integer registers on RISC-V 64 and
+//! LoongArch, float registers on MIPS64 and SPARC64, a whole `q` register
+//! on AArch64, by address on RISC-V 32), its constants converted exactly
 //! ([`quad`]), its arithmetic, comparisons and conversions calls of the
 //! functions clang calls: those of libgcc (`__addtf3`, `__lttf2`,
 //! `__extenddftf2`, `__fixtfdi`...), the `_Qp_` functions of the C library
-//! on SPARC64. A structure that holds one is passed by the address of a
-//! copy, which is not the C convention: calls of other modules with one are
-//! refused. Elsewhere `long double` is `double`, which is what Windows,
-//! macOS on Apple Silicon and the EABI of ARMv7 have. The other targets
-//! have a wider type in C: the 80 bits of x87 on x86-64 (in 12 bytes on
-//! i686), the binary128 of AArch64 (passed in a `q` register, which the IR
-//! does not have) and of RISC-V 32: there a call of another module that
+//! on SPARC64. The IR has no 128-bit value: on AArch64 it marks the two
+//! halves of one in a signature (`Function::quads`), and a call that
+//! passes one goes through a function of the backend that loads the
+//! registers from an image of them ([`abi`]). On RISC-V 64, LoongArch64,
+//! MIPS64 and SPARC64 a structure that holds one is passed by the address
+//! of a copy, which is not the C convention: calls of other modules with
+//! one are refused; AArch64 (its homogeneous aggregates of up to four in
+//! vector registers) and RISC-V 32 pass them as C does. Elsewhere `long
+//! double` is `double`, which is what Windows, macOS on Apple Silicon and
+//! the EABI of ARMv7 have. x86-64 and i686 have a wider type in C, the 80
+//! bits of x87 (in 12 bytes on i686): there a call of another module that
 //! passes or returns a `long double`, and `va_arg` of one, are refused
 //! (macOS on x86-64 aside, whose headers of RYVEX give the functions of
 //! `double` for those of `long double`). s390x and little-endian PowerPC64

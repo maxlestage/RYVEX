@@ -478,13 +478,24 @@ const MACROS: &[&str] = &[
 /// What ryvex-c answers differently from clang, and means to.
 fn deviation(target: Target, probe: &str) -> Option<&'static str> {
     let (linux, windows) = (target.os == Os::Linux, target.os == Os::Windows);
+    let ilp32 = matches!(target.arch, Arch::I686 | Arch::Riscv32 | Arch::Armv7);
     // PowerPC has the macro of the byte order with GCC too.
     let little = target.arch.byte_order() == ryvex_ir::ByteOrder::Little && target.arch != Arch::Ppc64le;
     // Big-endian PowerPC64 is checked with the `long double` of musl; RISC-V
-    // 64, LoongArch64, MIPS64 and SPARC64 have the binary128 of clang.
+    // 64 and 32, LoongArch64, MIPS64, SPARC64 and AArch64 have the binary128
+    // of clang.
     let double = target.arch == Arch::Ppc64
         || linux
-            && matches!(target.arch, Arch::Riscv64 | Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64);
+            && matches!(
+                target.arch,
+                Arch::Riscv64
+                    | Arch::Loongarch64
+                    | Arch::Mips64
+                    | Arch::Mips64el
+                    | Arch::Sparc64
+                    | Arch::Aarch64
+                    | Arch::Riscv32
+            );
     const FAST16: [&str; 7] = [
         "sizeof(int_fast16_t)",
         "sizeof(uint_fast16_t)",
@@ -505,8 +516,8 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
                 "__SIZEOF_LONG_DOUBLE__",
                 "__LDBL_MANT_DIG__",
             ][..],
-            "long double is the double of the machine, not the 80-bit type of x87, the 128-bit one of AArch64 and \
-             s390x, or the double-double of PowerPC64",
+            "long double is the double of the machine, not the 80-bit type of x87, the 128-bit one of s390x, or \
+             the double-double of PowerPC64",
         ),
         (
             !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::Ppc64le && !double,
@@ -524,7 +535,7 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
             "the fast types are those of the C library of the system (long with glibc, int with the Microsoft \
              headers), where the header of clang has the least ones",
         ),
-        (linux, &FAST32[..], "the same, for the 32-bit ones of glibc"),
+        (linux && !ilp32, &FAST32[..], "the same, for the 32-bit ones of glibc"),
         (linux, &["defined(unix)", "defined(linux)"][..], "macros of clang, not of GCC's C17"),
         (linux && little, &["defined(__LITTLE_ENDIAN__)"][..], "a macro of clang, not of GCC"),
         // Not meant: what the Linux targets answered before the other
@@ -678,6 +689,11 @@ fn linux() {
     check("x86_64-linux", "x86_64-unknown-linux-gnu");
     check("aarch64-linux", "aarch64-unknown-linux-gnu");
     check("riscv64-linux", "riscv64-unknown-linux-gnu");
+}
+
+#[test]
+fn linux_on_riscv32() {
+    check_with("riscv32-linux", "riscv32-unknown-linux-gnu", &["-march=rv32gc", "-mabi=ilp32d"]);
 }
 
 #[test]

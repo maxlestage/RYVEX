@@ -78,7 +78,8 @@ struct holder {
 };
 
 /* Structures of a long double passed and returned by value between the
-   functions of one side: ryvex-c refuses them between modules. */
+   functions of one side: ryvex-c refuses them between modules but on
+   AArch64 and RISC-V 32 (long_double_records.c). */
 struct one {
     ld v;
 };
@@ -177,8 +178,10 @@ ld MINE(variable_result)(int n, int m, ...) {
 typedef ld (*function)(ld, i64);
 function MINE(pick)(void) { return MINE(first); }
 
+/* The value of a negative v converted to a char without a sign is
+   undefined: it goes through an int. */
 void MINE(fill)(ld v, double d, struct holder *h) {
-    h->c = (char)v;
+    h->c = (char)(int)v;
     h->v = v;
     h->f = (float)v;
     h->w = d;

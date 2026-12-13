@@ -374,6 +374,18 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `mov dd, vn.d[1]`: the high 64 bits of a vector register, where a
+    /// 128-bit float has its high half.
+    MovHigh {
+        dst: Reg,
+        src: Reg,
+    },
+    /// `mov vd.d[1], vn.d[0]`: sets the high 64 bits of a vector register,
+    /// keeping the low ones.
+    InsHigh {
+        dst: Reg,
+        src: Reg,
+    },
     FAlu {
         op: FOp,
         double: bool,
@@ -448,6 +460,7 @@ impl MachInst for Inst {
             | Inst::Neg { dst, src, .. }
             | Inst::Not { dst, src, .. }
             | Inst::MovF { dst, src }
+            | Inst::MovHigh { dst, src }
             | Inst::FNeg { dst, src, .. }
             | Inst::FSqrt { dst, src, .. }
             | Inst::FMovFromInt { dst, src, .. }
@@ -475,6 +488,10 @@ impl MachInst for Inst {
                 f(a, Use);
                 f(b, Use);
                 f(dst, Def)
+            }
+            Inst::InsHigh { dst, src } => {
+                f(src, Use);
+                f(dst, UseDef)
             }
             Inst::Cmp { a, b, .. } | Inst::CmpSext { a, b, .. } | Inst::FCmp { a, b, .. } => {
                 f(a, Use);
@@ -939,6 +956,8 @@ impl Asm {
                     self.w(0x1e60_4000 | fpr(*src) << 5 | fpr(*dst))
                 }
             }
+            Inst::MovHigh { dst, src } => self.w(0x5e18_0400 | fpr(*src) << 5 | fpr(*dst)),
+            Inst::InsHigh { dst, src } => self.w(0x6e18_0400 | fpr(*src) << 5 | fpr(*dst)),
             Inst::FAlu { op, double, dst, a, b } => {
                 let opc = match op {
                     FOp::Mul => 0x0800,

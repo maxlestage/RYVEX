@@ -543,6 +543,11 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
     w.opt_ty(f.ret);
     w.types(&f.extra_rets);
     w.bool(f.sret);
+    w.uint(f.quads.len() as u64);
+    for &q in &f.quads {
+        w.uint(q as u64);
+    }
+    w.bool(f.quad_ret);
     w.u8(match f.conv {
         Conv::C => 0,
         Conv::Swift => 1,
@@ -579,6 +584,11 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
     f.ret = r.opt_ty()?;
     f.extra_rets = r.types()?;
     f.sret = r.bool()?;
+    let n = r.uint()?;
+    for _ in 0..n {
+        f.quads.push(u32::try_from(r.uint()?).map_err(|_| bad())?);
+    }
+    f.quad_ret = r.bool()?;
     f.conv = match r.u8()? {
         0 => Conv::C,
         1 => Conv::Swift,
