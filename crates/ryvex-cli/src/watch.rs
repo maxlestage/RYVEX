@@ -8,15 +8,17 @@ use ryvex_opt::Level;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-/// Reads FILE as the JIT gets it: C through `ryvex-c` (unoptimized: the
-/// JIT optimizes each function alone), anything else as `ryvex ir` reads it.
+/// Reads FILE as the JIT of this host gets it (x86-64 or AArch64 Linux): C
+/// through `ryvex-c` (unoptimized: the JIT optimizes each function alone),
+/// anything else as `ryvex ir` reads it.
 fn read(file: &str) -> Result<ryvex_ir::Module, String> {
+    let arch = ryvex_codegen::Arch::host().unwrap_or(ryvex_codegen::Arch::X86_64);
     if file.ends_with(".c") {
-        let options = ryvex_c::Options::new(ryvex_codegen::Arch::X86_64, Level::O0);
+        let options = ryvex_c::Options::new(arch, Level::O0);
         return ryvex_c::compile(std::path::Path::new(file), &options)
             .map_err(|d| d.to_string().trim_end().to_string());
     }
-    crate::ir::read_for(file, ryvex_codegen::Target::new(ryvex_codegen::Arch::X86_64, ryvex_codegen::Os::Linux))
+    crate::ir::read_for(file, ryvex_codegen::Target::new(arch, ryvex_codegen::Os::Linux))
 }
 
 fn stamp(file: &str) -> Option<(SystemTime, u64)> {
@@ -68,8 +70,8 @@ pub fn command(file: &str, level: Level, mut args: Vec<String>) -> Result<ExitCo
         .name("main".into())
         .stack_size(64 << 20)
         .spawn(move || {
-            // SAFETY: @main takes nothing and returns an integer in rax (or
-            // nothing); the HotJit outlives this thread, joined below.
+            // SAFETY: @main takes nothing and returns an integer in rax or
+            // x0 (or nothing); the HotJit outlives this thread, joined below.
             let main: extern "C" fn() -> i64 = unsafe { std::mem::transmute::<usize, extern "C" fn() -> i64>(main) };
             main()
         })

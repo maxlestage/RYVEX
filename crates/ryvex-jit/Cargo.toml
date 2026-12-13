@@ -14,6 +14,7 @@ ryvex-ir = { path = "../ryvex-ir" }
 ryvex-codegen = { path = "../ryvex-codegen" }
 ryvex-opt = { path = "../ryvex-opt" }
 ryvex-x64 = { path = "../ryvex-x64" }
+ryvex-a64 = { path = "../ryvex-a64" }
 
 [lints]
 workspace = true

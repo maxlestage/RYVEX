@@ -7,7 +7,23 @@ use ryvex_jit::hot::{DataChange, HotBuilder, HotJit, ReloadOptions, Report};
 use std::cell::RefCell;
 
 fn native() -> bool {
-    ryvex_codegen::Arch::host() == Some(ryvex_codegen::Arch::X86_64) && cfg!(target_os = "linux")
+    matches!(ryvex_codegen::Arch::host(), Some(ryvex_codegen::Arch::X86_64 | ryvex_codegen::Arch::Aarch64))
+        && cfg!(target_os = "linux")
+}
+
+unsafe extern "C" {
+    fn malloc(size: usize) -> *mut std::ffi::c_void;
+}
+
+/// The builder of the tests: the host's @tick, and the functions of the C
+/// library found with `dlsym`; a statically linked test (the C library of
+/// musl, as under qemu-aarch64) finds none, and is given @malloc.
+fn builder() -> HotBuilder {
+    let b = HotBuilder::new().define("tick", tick as extern "C" fn(i64) as usize).process_symbols(true);
+    if cfg!(target_feature = "crt-static") {
+        return b.define("malloc", malloc as unsafe extern "C" fn(usize) -> *mut std::ffi::c_void as usize);
+    }
+    b
 }
 
 /// @main calls @step(i) for i in 0..10, writes each result in @log, and
@@ -151,7 +167,7 @@ extern "C" fn tick(i: i64) {
 /// Loads `m`, runs @main with a reload planned after iteration `at`, and
 /// gives what @main returned and the log.
 fn run(m: &ryvex_ir::Module, plan: Option<(i64, ryvex_ir::Module, ReloadOptions)>) -> (i64, Vec<i64>) {
-    let builder = HotBuilder::new().define("tick", tick as extern "C" fn(i64) as usize).process_symbols(true);
+    let builder = builder();
     let (jit, report) = builder.load(m).unwrap();
     assert_eq!(report.version, 0);
     HOT.with(|h| *h.borrow_mut() = Some(jit));
@@ -295,7 +311,7 @@ fn every_call_goes_through_the_slot() {
     // @malloc and @tick are not defined without the builder.
     let error = HotJit::load(&module(STEP_1)).err().unwrap().0;
     assert!(error.contains("undefined symbol"), "{error}");
-    let builder = HotBuilder::new().define("tick", tick as extern "C" fn(i64) as usize).process_symbols(true);
+    let builder = builder();
     let (mut jit, _) = builder.load(&module(STEP_1)).unwrap();
     // The address of @step is its stub, the same after a reload.
     let before = jit.address("step").unwrap();
@@ -357,4 +373,47 @@ b0:
             ("pk".to_string(), DataChange::Moved("it points to @k, which moved".into()))
         ]
     );
+}
+
+#[test]
+fn a_function_compiled_again_calls_the_others_through_their_slots() {
+    if !native() {
+        return;
+    }
+    // @twice is compiled again, @one is not: the new @twice calls the slot
+    // of @one, in the first chunk (on AArch64, through a veneer of its own
+    // chunk); a change of @one then reaches it through that slot.
+    let text = |k: i64, one: i64| {
+        format!(
+            r#"
+fn @one() -> i64 {{
+b0:
+  v0:i64 = iconst {one}
+  ret v0
+}}
+
+export fn @twice() -> i64 {{
+b0:
+  v0:i64 = call @one()
+  v1:i64 = call @one()
+  v2:i64 = add v0, v1
+  v3:i64 = iconst {k}
+  v4:i64 = mul v2, v3
+  ret v4
+}}
+"#
+        )
+    };
+    let (mut jit, _) = HotJit::load(&parse::module(&text(1, 5)).unwrap()).unwrap();
+    // SAFETY: @twice takes nothing and returns an i64.
+    let twice: extern "C" fn() -> i64 = unsafe { jit.get("twice") }.unwrap();
+    assert_eq!(twice(), 10);
+    let report = jit.reload(&parse::module(&text(3, 5)).unwrap()).unwrap();
+    let compiled: Vec<&str> = report.compiled.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(compiled, ["twice"], "{report}");
+    assert_eq!(twice(), 30);
+    let report = jit.reload(&parse::module(&text(3, 7)).unwrap()).unwrap();
+    let compiled: Vec<&str> = report.compiled.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(compiled, ["one"], "{report}");
+    assert_eq!(twice(), 42);
 }

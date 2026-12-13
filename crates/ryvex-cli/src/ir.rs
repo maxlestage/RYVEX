@@ -66,10 +66,12 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
                [--trace]         print each instruction executed and its value
   ryvex ir debug FILE            debug in the reference interpreter (breakpoints, step,
                                  print, backtrace, memory; `help` lists the commands)
-  ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts)
+  ryvex ir jit FILE              compile `main` in memory and run it (x86-64 hosts and
+                                 AArch64 Linux)
                [--watch]         and, while it runs, compile again the functions of FILE
-                                 that change and swap them in (hot reload, x86-64 Linux;
-                                 FILE may also be C; ryvex ir run --watch is the same)
+                                 that change and swap them in (hot reload, x86-64 and
+                                 AArch64 Linux; FILE may also be C; ryvex ir run --watch
+                                 is the same)
                [--poll MS]       how often FILE is looked at (100 ms by default)
                [--reinit]        give a changed global its new initial value instead of
                                  keeping its running value (and new memory if its size
@@ -101,10 +103,10 @@ its callers compiled again; refused when its address is taken.
 
 The bytes of a value in memory are in the order of the target: s390x,
 mips64, ppc64 and sparc64 are big-endian, every other target little-endian.
-run, opt and build
-follow --target, and this host without it; jit, bench and debug are those of
-x86-64. The memory of a WebAssembly module stays little-endian: for a
-big-endian target its loads and stores reverse the bytes.
+run, opt and build follow --target, and this host without it; jit is that of
+this host, bench and debug those of x86-64. The memory of a WebAssembly module
+stays little-endian: for a big-endian target its loads and stores reverse the
+bytes.
 
 Options of build:
   --target TARGET  an architecture: x86_64 (default on this host), aarch64, riscv64,
@@ -571,7 +573,8 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
                 return Err("ryvex ir jit runs a @main without parameters that returns an integer or nothing".into());
             }
             let jit = ryvex_jit::Jit::new(&m).map_err(|e| e.0)?;
-            // SAFETY: @main takes nothing and returns an integer in rax (or nothing).
+            // SAFETY: @main takes nothing and returns an integer in rax or x0
+            // (or nothing).
             let main: extern "C" fn() -> i64 = unsafe { jit.get("main") }.ok_or("no @main")?;
             let code = main();
             Ok(ExitCode::from(if f.ret.is_some() { code as u8 } else { 0 }))

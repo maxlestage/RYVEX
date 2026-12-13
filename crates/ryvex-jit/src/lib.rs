@@ -1,10 +1,13 @@
-//! The RYVEX just-in-time compiler: a module of the IR becomes x86-64 machine
-//! code in executable memory of this process, and its functions are called
-//! directly.
+//! The RYVEX just-in-time compiler: a module of the IR becomes machine code
+//! in executable memory of this process, and its functions are called
+//! directly. x86-64 hosts, and AArch64 Linux (the backend of `ryvex-a64`).
 //!
-//! Code and data share one mapping, so that every relative address fits in 32
-//! bits: code pages first (made read and execute once written), data pages
-//! after (read and write). The mapping is released when the [`Jit`] is dropped.
+//! Code and data share one mapping, so that every relative address is within
+//! reach of the instructions that write it (32 bits on x86-64, `adrp` and
+//! `bl` on AArch64): code pages first (made read and execute once written,
+//! and on AArch64 cleaned from the caches of data for the fetching of
+//! instructions), data pages after (read and write). The mapping is released
+//! when the [`Jit`] is dropped.
 //!
 //! Calls to functions outside the module are resolved by [`Jit::define`]
 //! (an address of this process) or by the RYVEX runtime (memcpy, memset...).
@@ -13,9 +16,11 @@
 //! hot reload (see [`hot`]).
 
 pub mod hot;
+mod isa;
 
 pub use hot::{HotBuilder, HotJit, ReloadOptions, Report};
-use ryvex_codegen::{Backend, CodeReloc, elf};
+use isa::{FAR_STUB, Isa};
+use ryvex_codegen::{CodeReloc, elf};
 use ryvex_ir::Module;
 use std::collections::HashMap;
 
@@ -74,18 +79,16 @@ impl JitBuilder {
     }
 
     pub fn compile(self, module: &Module) -> Result<Jit, Error> {
-        if ryvex_codegen::Arch::host() != Some(ryvex_codegen::Arch::X86_64) {
-            return Err(Error("the JIT runs on x86-64 hosts".into()));
-        }
+        let isa = Isa::host().ok_or_else(|| Error("the JIT runs on x86-64 hosts and on AArch64 Linux".into()))?;
         let mut module = module.clone();
         ryvex_codegen::runtime::link_into(&mut module)?;
         ryvex_ir::verify::module(&module).map_err(|e| Error(e.message))?;
-        let mut obj = ryvex_x64::X64.compile(&module)?;
+        let mut obj = isa.compile(&module)?;
         // No unwinder knows the code: its unwinding tables are not mapped.
         obj.data.retain(|d| !ryvex_codegen::unwind::is_table(d));
-        // External functions are reached through 16-byte stubs in the code:
-        // `jmp [rip + 2]` followed by their 8-byte address, so that every
-        // call stays within 32 bits of its target.
+        // External functions are reached through 16-byte stubs in the code
+        // that jump to their 8-byte address, written in the stub, so that
+        // every call stays within reach of its target.
         let mut stubs: Vec<String> = vec![];
         for f in &obj.functions {
             for r in &f.relocs {
@@ -113,7 +116,7 @@ impl JitBuilder {
             code_len += f.code.len();
         }
         let stub_at = code_len.next_multiple_of(16);
-        code_len = stub_at + 16 * stubs.len();
+        code_len = stub_at + FAR_STUB * stubs.len();
         let data_start = code_len.next_multiple_of(PAGE);
         let mut data_len = 0usize;
         let mut data_at = vec![];
@@ -139,15 +142,13 @@ impl JitBuilder {
             jit.symbols.insert(d.name.clone(), addr(at));
         }
         for (i, name) in stubs.iter().enumerate() {
-            jit.symbols.insert(name.clone(), addr(stub_at + 16 * i));
+            jit.symbols.insert(name.clone(), addr(stub_at + FAR_STUB * i));
         }
         // SAFETY: `len` bytes from `base` are mapped and writable until mprotect.
         let mem = unsafe { std::slice::from_raw_parts_mut(base, len) };
         for (i, name) in stubs.iter().enumerate() {
-            let at = stub_at + 16 * i;
-            mem[at..at + 6].copy_from_slice(&[0xff, 0x25, 0x02, 0, 0, 0]);
-            mem[at + 6..at + 8].copy_from_slice(&[0x0f, 0x0b]);
-            mem[at + 8..at + 16].copy_from_slice(&(self.externals[name] as u64).to_le_bytes());
+            let at = stub_at + FAR_STUB * i;
+            mem[at..at + FAR_STUB].copy_from_slice(&isa.far_stub(self.externals[name] as u64));
         }
         let resolve = |name: &str| -> Result<u64, Error> {
             jit.symbols
@@ -176,6 +177,7 @@ impl JitBuilder {
         if unsafe { mprotect(base, data_start, PROT_READ | PROT_EXEC) } != 0 {
             return Err(Error("cannot make the code executable".into()));
         }
+        isa.flush(base as usize, code_len);
         Ok(jit)
     }
 }

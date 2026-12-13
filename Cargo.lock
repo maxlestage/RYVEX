@@ -137,6 +137,7 @@ version = "0.6.0"
 name = "ryvex-jit"
 version = "0.6.0"
 dependencies = [
+ "ryvex-a64",
  "ryvex-codegen",
  "ryvex-ir",
  "ryvex-opt",

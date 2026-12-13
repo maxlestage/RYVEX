@@ -1,6 +1,12 @@
 use ryvex_ir::{interp, parse};
 use ryvex_jit::{Jit, JitBuilder};
 
+/// The JIT runs on x86-64, and on AArch64 Linux.
+fn runs_here() -> bool {
+    use ryvex_codegen::Arch;
+    matches!(Arch::host(), Some(Arch::X86_64)) || (Arch::host() == Some(Arch::Aarch64) && cfg!(target_os = "linux"))
+}
+
 const FIB: &str = r#"
 export fn @fib(i64) -> i64 {
 b0:
@@ -45,7 +51,7 @@ b0:
 
 #[test]
 fn calls_compiled_functions() {
-    if ryvex_codegen::Arch::host() != Some(ryvex_codegen::Arch::X86_64) {
+    if !runs_here() {
         return;
     }
     let m = parse::module(FIB).unwrap();
@@ -69,7 +75,7 @@ extern "C" fn host_square(x: i64) -> i64 {
 
 #[test]
 fn calls_back_into_the_host() {
-    if ryvex_codegen::Arch::host() != Some(ryvex_codegen::Arch::X86_64) {
+    if !runs_here() {
         return;
     }
     let text = r#"

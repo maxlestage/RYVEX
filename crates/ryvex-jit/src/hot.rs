@@ -2,14 +2,16 @@
 //! the functions that changed while the program keeps running, its globals
 //! and its heap untouched.
 //!
-//! Every function of the module is reached through a slot: a stub of 8
-//! bytes in the code, `jmp [rip + disp32]`, and the address it jumps to, in
-//! a table of the data. Calls, `addr @f` and the data that points to a
-//! function all name the stub, never the code. A reload compiles the
-//! functions whose fingerprint changed (the Build Predictor,
+//! Every function of the module is reached through a slot: a stub in the
+//! code (8 bytes on x86-64, `jmp [rip + disp32]`; 16 on AArch64, `adrp x16`,
+//! `ldr x16`, `br x16`), and the address it jumps to, in a table of the
+//! data. Calls, `addr @f` and the data that points to a function all name
+//! the stub, never the code. A reload compiles the functions whose
+//! fingerprint changed (the Build Predictor,
 //! [`ryvex_ir::fingerprint::compare`], at the level that reads read-only data
-//! as constants and inlines nothing), maps their code in fresh pages, then
-//! writes the new addresses in the table, each with one atomic store: a
+//! as constants and inlines nothing), maps their code in fresh pages (on
+//! AArch64, made visible to the fetching of instructions of every core),
+//! then writes the new addresses in the table, each with one atomic store: a
 //! function changes at its next call, and a frame already running keeps the
 //! code it started with. Old code stays mapped as long as the [`HotJit`]
 //! lives, so no return address ever points to freed memory.
@@ -35,9 +37,13 @@
 //! version with the new arguments.
 //!
 //! All the code and data live in one reservation of less than 2 GiB, so
-//! that every relative address fits in 32 bits; pages are made usable as
-//! the reloads need them. x86-64 Linux hosts only, as the rest of the JIT.
+//! that every relative address fits in 32 bits (x86-64) or in the 4 GiB of
+//! `adrp` (AArch64); pages are made usable as the reloads need them. An
+//! AArch64 `bl` reaches 128 MiB only: the code of a reload calls a function
+//! of an earlier chunk through a veneer, a stub of its own chunk that jumps
+//! through the same entry of the table. x86-64 and AArch64 Linux hosts.
 
+use crate::isa::Isa;
 use crate::{Error, MAP_ANONYMOUS, MAP_PRIVATE, PAGE, PROT_EXEC, PROT_READ, PROT_WRITE, mmap, mprotect, munmap};
 use ryvex_codegen::{CodeReloc, elf};
 use ryvex_ir::fingerprint::{self, Prints, Settings};
@@ -53,8 +59,6 @@ const MAP_NORESERVE: i32 = 0x4000;
 const MAX_SPAN: usize = (1 << 31) - PAGE;
 /// What the reservation holds beyond the first load, for the reloads.
 const ROOM: usize = 256 << 20;
-/// `jmp [rip + disp32]`, then `ud2`.
-const STUB: usize = 8;
 
 unsafe extern "C" {
     fn dlsym(handle: *mut u8, name: *const std::ffi::c_char) -> *mut u8;
@@ -249,8 +253,8 @@ impl HotBuilder {
 
     /// Lets the module call any function the process can find by name
     /// (`dlsym`): the C library, for a program written in C. Functions
-    /// only: a data object of the process is out of reach of 32-bit
-    /// addresses.
+    /// only: a data object of the process is out of reach of the relative
+    /// addresses of the code. A statically linked process finds nothing.
     pub fn process_symbols(mut self, yes: bool) -> HotBuilder {
         self.process_symbols = yes;
         self
@@ -265,10 +269,11 @@ impl HotBuilder {
 
     /// Compiles and maps a module.
     pub fn load(self, module: &Module) -> Result<(HotJit, Report), Error> {
-        if ryvex_codegen::Arch::host() != Some(ryvex_codegen::Arch::X86_64) || !cfg!(target_os = "linux") {
-            return Err(Error("hot reload runs on x86-64 Linux hosts".into()));
-        }
+        let Some(isa) = Isa::host().filter(|_| cfg!(target_os = "linux")) else {
+            return Err(Error("hot reload runs on x86-64 and AArch64 Linux hosts".into()));
+        };
         let mut jit = HotJit {
+            isa,
             base: std::ptr::null_mut(),
             reserved: 0,
             used: 0,
@@ -276,7 +281,7 @@ impl HotBuilder {
             process_symbols: self.process_symbols,
             level: self.level,
             module: Module::default(),
-            prints: Prints { settings: settings(), functions: vec![] },
+            prints: Prints { settings: settings(isa), functions: vec![] },
             slots: HashMap::new(),
             retired: vec![],
             external_stubs: HashMap::new(),
@@ -290,13 +295,14 @@ impl HotBuilder {
 
 /// The fingerprints of hot reload: those of `-O1`, which reads read-only
 /// data as constants and inlines nothing, as the optimizer is run here.
-fn settings() -> Settings {
-    Settings::new("x86_64-linux", 1)
+fn settings(isa: Isa) -> Settings {
+    Settings::new(isa.target(), 1)
 }
 
 /// A module running in the memory of this process, whose functions can be
 /// replaced while it runs.
 pub struct HotJit {
+    isa: Isa,
     base: *mut u8,
     reserved: usize,
     used: usize,
@@ -311,7 +317,8 @@ pub struct HotJit {
     /// The slots a change of signature replaced: their stubs still jump to
     /// the last version of the old signature.
     retired: Vec<(String, Slot)>,
-    external_stubs: HashMap<String, usize>,
+    /// The stub of each function of the process called, and its entry.
+    external_stubs: HashMap<String, (usize, usize)>,
     /// The address of each data object of the module.
     data: HashMap<String, usize>,
     version: u32,
@@ -469,7 +476,7 @@ impl HotJit {
 
         // The functions: what the Build Predictor says changed, and those
         // that name an object that moved.
-        let prints = fingerprint::module(&m, &settings());
+        let prints = fingerprint::module(&m, &settings(self.isa));
         let predictions = fingerprint::compare(&self.prints, &prints);
         let mut compile: Vec<(usize, Vec<String>)> = vec![];
         let mut unchanged = vec![];
@@ -521,17 +528,18 @@ impl HotJit {
             .collect();
 
         // Compile.
+        let isa = self.isa;
         let defined = ryvex_x64::defined_symbols(&m);
         let mut optimized = m.clone();
         if self.level != Level::O0 {
-            ryvex_opt::constload::run_for(&mut optimized, ryvex_ir::ByteOrder::Little);
+            ryvex_opt::constload::run_for(&mut optimized, isa.arch().byte_order());
         }
-        let layout = ryvex_codegen::Arch::X86_64.data_layout();
+        let layout = isa.arch().data_layout();
         let mut code = vec![];
         for (i, _) in &compile {
             let mut f = optimized.functions[*i].clone();
             ryvex_opt::optimize_function_for(&mut f, self.level, layout);
-            code.push(ryvex_x64::compile_function_in(&f, &|n| defined.contains(n))?);
+            code.push(isa.compile_function(&f, &|n| defined.contains(n))?);
         }
 
         // The symbols outside the module.
@@ -561,8 +569,8 @@ impl HotJit {
             }
         }
 
-        // The layout of the chunk: code, stubs, then (from a page) the
-        // entries of the stubs and the new data.
+        // The layout of the chunk: code, stubs, veneers, then (from a page)
+        // the entries of the stubs and the new data.
         let mut code_len = 0usize;
         let mut func_at = vec![];
         for f in &code {
@@ -570,7 +578,8 @@ impl HotJit {
             func_at.push(code_len);
             code_len += f.code.len();
         }
-        code_len = code_len.next_multiple_of(STUB);
+        let stub = isa.slot_stub_size();
+        code_len = code_len.next_multiple_of(stub);
         let stubs_at = code_len;
         let new_slots: Vec<&str> = compile
             .iter()
@@ -579,7 +588,25 @@ impl HotJit {
             .map(|((i, _), _)| m.functions[*i].name.as_str())
             .collect();
         let n_stubs = new_slots.len() + externals.len();
-        code_len += STUB * n_stubs;
+        // A direct call of short reach to the stub of an earlier chunk goes
+        // to a veneer of this chunk instead, which jumps through the same
+        // entry: the name called, and the address of the entry.
+        let mut veneers: Vec<(&str, usize)> = vec![];
+        for r in code.iter().flat_map(|f| &f.relocs).filter(|r| isa.short_call(r.kind)) {
+            let name = r.symbol.as_str();
+            if new_slots.contains(&name)
+                || externals.iter().any(|(n, _)| n == name)
+                || veneers.iter().any(|(n, _)| *n == name)
+            {
+                continue;
+            }
+            let entry = if has_body(&m, name) { self.slots.get(name).map(|s| s.entry) } else { None }
+                .or_else(|| self.external_stubs.get(name).map(|e| e.1));
+            if let Some(entry) = entry {
+                veneers.push((name, entry));
+            }
+        }
+        code_len += stub * (n_stubs + veneers.len());
         let code_pages = code_len.next_multiple_of(PAGE);
         let mut data_len = 8 * n_stubs;
         let mut data_at: Vec<Option<usize>> = vec![];
@@ -597,7 +624,7 @@ impl HotJit {
         let chunk_len = code_pages + data_len.next_multiple_of(PAGE);
         let chunk = self.allocate(chunk_len)?;
         let data_base = chunk + code_pages;
-        let stub_addr = |k: usize| chunk + stubs_at + STUB * k;
+        let stub_addr = |k: usize| chunk + stubs_at + stub * k;
         let entry_addr = |k: usize| data_base + 8 * k;
 
         // Where each symbol is, for the code and data of this chunk.
@@ -621,7 +648,7 @@ impl HotJit {
                 .copied()
                 .or_else(|| if has_body(&m, name) { self.slots.get(name).map(|s| s.stub) } else { None })
                 .or_else(|| data_addr.get(name).copied())
-                .or_else(|| self.external_stubs.get(name).copied())
+                .or_else(|| self.external_stubs.get(name).map(|e| e.0))
                 .map(|a| a as u64)
                 .ok_or_else(|| Error(format!("undefined symbol: {name}")))
         };
@@ -632,17 +659,19 @@ impl HotJit {
             code_buf[at..at + f.code.len()].copy_from_slice(&f.code);
             for CodeReloc { offset, kind, symbol, addend } in &f.relocs {
                 let place = at + *offset as usize;
-                let target = resolve(symbol)?.wrapping_add(*addend as u64);
-                elf::apply(*kind, &mut code_buf, place, (chunk + place) as u64, target)?;
+                let veneer = veneers.iter().position(|(n, _)| n == symbol).filter(|_| isa.short_call(*kind));
+                let to = match veneer {
+                    Some(k) => stub_addr(n_stubs + k) as u64,
+                    None => resolve(symbol)?,
+                };
+                elf::apply(*kind, &mut code_buf, place, (chunk + place) as u64, to.wrapping_add(*addend as u64))?;
             }
         }
         let mut data_buf = vec![0u8; init_len];
-        for k in 0..n_stubs {
-            let at = stubs_at + STUB * k;
-            let disp = (entry_addr(k) as i64 - (chunk + at + 6) as i64) as i32;
-            code_buf[at..at + 2].copy_from_slice(&[0xff, 0x25]);
-            code_buf[at + 2..at + 6].copy_from_slice(&disp.to_le_bytes());
-            code_buf[at + 6..at + 8].copy_from_slice(&[0x0f, 0x0b]);
+        let entries = (0..n_stubs).map(entry_addr).chain(veneers.iter().map(|v| v.1));
+        for (k, entry) in entries.enumerate() {
+            let at = stubs_at + stub * k;
+            isa.slot_stub(&mut code_buf, at, (chunk + at) as u64, entry as u64)?;
         }
         for (k, name) in new_slots.iter().enumerate() {
             let j = compile.iter().position(|(i, _)| m.functions[*i].name == *name).expect("compiled");
@@ -689,6 +718,9 @@ impl HotJit {
                     return Err(Error("cannot make the code executable".into()));
                 }
             }
+            // The code is ready for every core before an entry names it.
+            isa.flush(chunk, code_len);
+            isa.sync_threads();
         }
 
         // Commit: the data first, then the slots, each with one store.
@@ -728,7 +760,7 @@ impl HotJit {
             report.compiled.push(Recompiled { name: f.name.clone(), reasons, new_signature, size: code[j].code.len() });
         }
         for (k, (name, _)) in externals.iter().enumerate() {
-            self.external_stubs.insert(name.clone(), stub_addr(new_slots.len() + k));
+            self.external_stubs.insert(name.clone(), (stub_addr(new_slots.len() + k), entry_addr(new_slots.len() + k)));
         }
         for ((d, p), at) in m.data.iter().zip(places).zip(&data_at) {
             if let Some(at) = at {
