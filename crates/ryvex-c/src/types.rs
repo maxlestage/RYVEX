@@ -5,7 +5,9 @@
 //! RISC-V 32: [`Types::ilp32`]), where i686 aligns `long long` and
 //! `double` to 4 bytes ([`Types::align_cap`]). The big-endian targets
 //! (s390x, mips64, ppc64, sparc64) differ by the bits of a bit-field in its
-//! unit only ([`Types::big_endian`]).
+//! unit only ([`Types::big_endian`]). `__int128` has 16 bytes, aligned to
+//! 16 but on s390x (to 8), on the targets of 64 bits; those of 32 bits
+//! have none.
 //!
 //! `const` and `restrict` are not part of a type: they change neither the
 //! layout nor the code RYVEX generates (the parser remembers `const` for the
@@ -29,6 +31,10 @@ pub enum IntKind {
     Long32,
     Long,
     LongLong,
+    /// `__int128`, of 16 bytes aligned on 16, on the 64-bit targets: two
+    /// `i64` in values of the IR, the low one first in memory but on the
+    /// big-endian targets.
+    Int128,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -195,6 +201,11 @@ impl Type {
         matches!(self, Type::Int(_, true))
     }
 
+    /// Whether this is `__int128` or `unsigned __int128`.
+    pub fn is_int128(&self) -> bool {
+        matches!(self, Type::Int(IntKind::Int128, _))
+    }
+
     /// What a pointer or an array points to, volatile or not.
     pub fn pointee(&self) -> Option<&Type> {
         match self {
@@ -251,7 +262,8 @@ pub struct Types {
     pub ilp32: bool,
     /// The alignment of a scalar is at most this many bytes, 0 for no
     /// limit: 4 on i686, where `long long` and `double` are aligned to 4
-    /// bytes in structures, as the System V i386 ABI has them.
+    /// bytes in structures, as the System V i386 ABI has them; 8 on s390x,
+    /// where `__int128` is.
     pub align_cap: u64,
 }
 
@@ -275,6 +287,7 @@ impl Types {
                 IntKind::Short => 2,
                 IntKind::Int | IntKind::Long32 => 4,
                 IntKind::Long | IntKind::LongLong => 8,
+                IntKind::Int128 => 16,
             },
             Type::Float => 4,
             Type::Double(_) => 8,
@@ -521,6 +534,7 @@ impl Types {
                     IntKind::Int => "int",
                     IntKind::Long32 | IntKind::Long => "long",
                     IntKind::LongLong => "long long",
+                    IntKind::Int128 => "__int128",
                 };
                 if *s { base.into() } else { format!("unsigned {base}") }
             }
@@ -754,5 +768,11 @@ mod tests {
         assert_eq!(common(&Type::Float, &LONG), Type::Float);
         assert_eq!(common(&Type::Float, &DOUBLE), DOUBLE);
         assert_eq!(common(&Type::Int(IntKind::Short, true), &uc), INT);
+        let (i128, u128) = (Type::Int(IntKind::Int128, true), Type::Int(IntKind::Int128, false));
+        assert_eq!(common(&i128, &ULONG), i128);
+        assert_eq!(common(&u128, &LONG), u128);
+        assert_eq!(common(&i128, &u128), u128);
+        assert_eq!(common(&i128, &DOUBLE), DOUBLE);
+        assert_eq!(promote(&i128), i128);
     }
 }

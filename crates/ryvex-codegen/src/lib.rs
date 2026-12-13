@@ -32,6 +32,7 @@
 pub mod coff;
 pub mod darwin;
 pub mod elf;
+pub mod int128;
 pub mod int64;
 pub mod ld64;
 pub mod linkopt;

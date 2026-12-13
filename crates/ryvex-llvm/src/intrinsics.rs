@@ -12,6 +12,7 @@ use crate::abi::Abi;
 use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Sc};
+use ryvex_codegen::int128::{self, Pair};
 use ryvex_ir::{BinOp, ByteOrder, CastOp, ICond, Inst, Type, Value};
 
 fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
@@ -798,71 +799,18 @@ impl Fx<'_, '_> {
     pub fn i128_bin(&mut self, op: &str, a: &[Value], b: &[Value]) -> Result<Vec<Value>, Error> {
         let (al, ah) = Self::pair(a)?;
         let (bl, bh) = Self::pair(b)?;
+        let (x, y) = (Pair::new(al, ah), Pair::new(bl, bh));
+        let words = |p: Pair| vec![p.lo, p.hi];
         Ok(match op {
-            "and" | "or" | "xor" => {
-                let o = match op {
-                    "and" => BinOp::And,
-                    "or" => BinOp::Or,
-                    _ => BinOp::Xor,
-                };
-                vec![self.bin(o, al, bl), self.bin(o, ah, bh)]
-            }
-            "add" => {
-                let lo = self.bin(BinOp::Add, al, bl);
-                let c = self.icmp(ICond::Ult, lo, al);
-                let c = self.resize(c, Type::I64);
-                let hi = self.bin(BinOp::Add, ah, bh);
-                vec![lo, self.bin(BinOp::Add, hi, c)]
-            }
-            "sub" => {
-                let lo = self.bin(BinOp::Sub, al, bl);
-                let c = self.icmp(ICond::Ult, al, bl);
-                let c = self.resize(c, Type::I64);
-                let hi = self.bin(BinOp::Sub, ah, bh);
-                vec![lo, self.bin(BinOp::Sub, hi, c)]
-            }
-            "mul" => {
-                let lo = self.bin(BinOp::Mul, al, bl);
-                let high = self.mulhu(al, bl);
-                let c1 = self.bin(BinOp::Mul, al, bh);
-                let c2 = self.bin(BinOp::Mul, ah, bl);
-                let hi = self.bin(BinOp::Add, high, c1);
-                vec![lo, self.bin(BinOp::Add, hi, c2)]
-            }
-            "shl" | "lshr" | "ashr" => {
-                let s = self.bin_k(BinOp::And, bl, 127);
-                let small = self.bin_k(BinOp::And, s, 63);
-                let k = self.iconst(Type::I64, 64);
-                let big = self.icmp(ICond::Uge, s, k);
-                let inv = self.iconst(Type::I64, 63);
-                let inv = self.bin(BinOp::Sub, inv, small);
-                match op {
-                    "shl" => {
-                        let l1 = self.bin_k(BinOp::LShr, al, 1);
-                        let carry = self.bin(BinOp::LShr, l1, inv);
-                        let h = self.bin(BinOp::Shl, ah, small);
-                        let hi_small = self.bin(BinOp::Or, h, carry);
-                        let lo_small = self.bin(BinOp::Shl, al, small);
-                        let z = self.iconst(Type::I64, 0);
-                        let lo = self.select(big, z, lo_small);
-                        let hi = self.select(big, lo_small, hi_small);
-                        vec![lo, hi]
-                    }
-                    _ => {
-                        let arith = op == "ashr";
-                        let h1 = self.bin_k(BinOp::Shl, ah, 1);
-                        let carry = self.bin(BinOp::Shl, h1, inv);
-                        let l = self.bin(BinOp::LShr, al, small);
-                        let lo_small = self.bin(BinOp::Or, l, carry);
-                        let sop = if arith { BinOp::AShr } else { BinOp::LShr };
-                        let hi_small = self.bin(sop, ah, small);
-                        let fill = if arith { self.bin_k(BinOp::AShr, ah, 63) } else { self.iconst(Type::I64, 0) };
-                        let lo = self.select(big, hi_small, lo_small);
-                        let hi = self.select(big, fill, hi_small);
-                        vec![lo, hi]
-                    }
-                }
-            }
+            "and" => words(int128::bitwise(self, BinOp::And, x, y)),
+            "or" => words(int128::bitwise(self, BinOp::Or, x, y)),
+            "xor" => words(int128::bitwise(self, BinOp::Xor, x, y)),
+            "add" => words(int128::add(self, x, y)),
+            "sub" => words(int128::sub(self, x, y)),
+            "mul" => words(int128::mul(self, x, y)),
+            "shl" => words(int128::shift(self, BinOp::Shl, x, bl)),
+            "lshr" => words(int128::shift(self, BinOp::LShr, x, bl)),
+            "ashr" => words(int128::shift(self, BinOp::AShr, x, bl)),
             "udiv" | "sdiv" | "urem" | "srem" => {
                 let f = match op {
                     "udiv" => "__udivti3",
@@ -938,51 +886,14 @@ impl Fx<'_, '_> {
 
     /// The high 64 bits of the product of two `i64`.
     fn mulhu(&mut self, a: Value, b: Value) -> Value {
-        let m = 0xffff_ffffu64;
-        let a0 = self.bin_k(BinOp::And, a, m);
-        let a1 = self.bin_k(BinOp::LShr, a, 32);
-        let b0 = self.bin_k(BinOp::And, b, m);
-        let b1 = self.bin_k(BinOp::LShr, b, 32);
-        let p00 = self.bin(BinOp::Mul, a0, b0);
-        let p01 = self.bin(BinOp::Mul, a0, b1);
-        let p10 = self.bin(BinOp::Mul, a1, b0);
-        let p11 = self.bin(BinOp::Mul, a1, b1);
-        let c = self.bin_k(BinOp::LShr, p00, 32);
-        let l01 = self.bin_k(BinOp::And, p01, m);
-        let l10 = self.bin_k(BinOp::And, p10, m);
-        let mid = self.bin(BinOp::Add, c, l01);
-        let mid = self.bin(BinOp::Add, mid, l10);
-        let h01 = self.bin_k(BinOp::LShr, p01, 32);
-        let h10 = self.bin_k(BinOp::LShr, p10, 32);
-        let hm = self.bin_k(BinOp::LShr, mid, 32);
-        let r = self.bin(BinOp::Add, p11, h01);
-        let r = self.bin(BinOp::Add, r, h10);
-        self.bin(BinOp::Add, r, hm)
+        int128::mulhu(self, a, b)
     }
 
     pub fn i128_cmp(&mut self, cond: &str, a: &[Value], b: &[Value]) -> Result<Value, Error> {
         let (al, ah) = Self::pair(a)?;
         let (bl, bh) = Self::pair(b)?;
-        let el = self.icmp(ICond::Eq, al, bl);
-        let eh = self.icmp(ICond::Eq, ah, bh);
-        let eq = self.bin(BinOp::And, el, eh);
-        let (hi_c, lo_c) = match cond {
-            "eq" => return Ok(eq),
-            "ne" => return Ok(self.not1(eq)),
-            "ult" => (ICond::Ult, ICond::Ult),
-            "ule" => (ICond::Ult, ICond::Ule),
-            "ugt" => (ICond::Ugt, ICond::Ugt),
-            "uge" => (ICond::Ugt, ICond::Uge),
-            "slt" => (ICond::Slt, ICond::Ult),
-            "sle" => (ICond::Slt, ICond::Ule),
-            "sgt" => (ICond::Sgt, ICond::Ugt),
-            "sge" => (ICond::Sgt, ICond::Uge),
-            c => return err(format!("unknown condition {c}")),
-        };
-        let h = self.icmp(hi_c, ah, bh);
-        let l = self.icmp(lo_c, al, bl);
-        let l = self.bin(BinOp::And, eh, l);
-        Ok(self.bin(BinOp::Or, h, l))
+        let Some(c) = ICond::from_name(cond) else { return err(format!("unknown condition {cond}")) };
+        Ok(int128::cmp(self, c, Pair::new(al, ah), Pair::new(bl, bh)))
     }
 
     pub fn i128_convert(&mut self, op: &str, from: &Ty, v: Vec<Value>, to: &Ty) -> Result<Vec<Value>, Error> {

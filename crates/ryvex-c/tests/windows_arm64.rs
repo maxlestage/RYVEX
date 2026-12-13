@@ -259,6 +259,18 @@ fn ryvex_c_and_clang_call_each_other_with_the_convention_of_windows_on_arm64() {
     eprintln!("{checks} checks, each in both directions at -O0 and -O2");
 }
 
+/// `__int128` with the convention of Windows on ARM64: an even pair of
+/// registers, or 16 bytes of the stack at a multiple of 16, named; in the
+/// functions with variable arguments, at an even place of their words.
+#[test]
+fn ryvex_c_and_clang_pass_int128_with_the_convention_of_windows_on_arm64() {
+    if !tools("calls between ryvex-c and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let checks = both_ways("int128.c", 120);
+    eprintln!("{checks} checks of __int128, each in both directions at -O0 and -O2");
+}
+
 /// A structure among variable arguments that finds one integer register
 /// left: its first half goes in x7, the other on the stack, where the
 /// function reads it with `va_arg` as clang compiles it. clang passes it

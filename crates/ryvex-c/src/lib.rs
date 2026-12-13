@@ -29,6 +29,15 @@
 //! Structures are passed and returned by value as the target's C convention
 //! says where the IR can express it; see [`abi`].
 //!
+//! `__int128` and `unsigned __int128` (and `__int128_t`, `__uint128_t`) are
+//! there on the targets of 64 bits, 16 bytes aligned to 16 (to 8 on s390x),
+//! with `__SIZEOF_INT128__`; the IR has no such integer, so [`codegen`]
+//! computes with the two doublewords of each value, and calls functions it
+//! adds to the module for division and the conversions to and from floats.
+//! The targets of 32 bits refuse the type, as their C compilers do. Not
+//! supported, with an error: a bit-field of that type, a `case` of a
+//! `switch` on it beyond 64 bits, the builtins of overflow on it.
+//!
 //! `char` is signed on x86-64, i686, LoongArch, MIPS and SPARC, unsigned on
 //! the other Linux targets, and `wchar_t` is `int` on all of them but
 //! AArch64 and ARMv7, where it is `unsigned int`. On the
@@ -75,7 +84,7 @@
 //! every variable is in memory when `longjmp` comes back to it.
 //!
 //! Not supported, with an error: variable length arrays, K&R function
-//! definitions, `_Complex`, `__int128`, `_Atomic`, inline assembly; `va_arg`
+//! definitions, `_Complex`, `_Atomic`, inline assembly; `va_arg`
 //! of a structure on x86-64, AArch64 and RISC-V Linux, where `va_list` is
 //! not a pointer; calls to functions of other modules whose structure
 //! arguments or result the IR cannot pass as C does (see [`abi`]). Type

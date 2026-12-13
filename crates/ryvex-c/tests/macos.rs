@@ -217,38 +217,61 @@ fn ryvex_c_and_clang_call_each_other_with_the_convention_of_macos() {
     if !have("clang") || !have(QEMU) {
         return;
     }
-    let dir = TempDir::new("c-abi");
-    let abi = source("abi.c");
-    let sides = [&["SIDE_A"][..], &[]];
+    let (abi, sides, wanted) = both_ways("abi.c", 600);
+    // Without the table of the functions with variable arguments, which the
+    // front-end gives for the backend, their calls are those of Linux, and
+    // do not agree with the code of clang for macOS: the test sees it.
+    let dir = TempDir::new("c-abi-plain-clang");
+    let support = for_elf(object(&compiled(&source("bare_support.c"), Arch::Aarch64, Level::O2, &[]), Arch::Aarch64));
+    let b = import_clang(&clang(&dir, "b", &abi, sides[1]));
+    let plain = darwin::compile(&compiled(&abi, Arch::Aarch64, Level::O2, sides[0]).module, &Variadic::new()).unwrap();
+    let (got, _) = run_on_linux("c-abi-plain", vec![support, for_elf(plain), b]);
+    assert_ne!(got, wanted);
+}
+
+/// `__int128` with the convention of Apple Silicon: in any pair of
+/// registers, at a multiple of 16 bytes on the stack, named and variable.
+#[test]
+fn ryvex_c_and_clang_pass_int128_with_the_convention_of_macos() {
+    if !have("clang") || !have(QEMU) {
+        return;
+    }
+    both_ways("int128.c", 120);
+}
+
+/// The two sides of a file of `abi`, compiled by ryvex-c and by clang for
+/// macOS in the four combinations: the file, the defines of the sides and
+/// what the program prints.
+fn both_ways(file: &str, least: usize) -> (PathBuf, [&'static [&'static str]; 2], String) {
+    let stem = file.trim_end_matches(".c");
+    let dir = TempDir::new(&format!("c-{stem}"));
+    let path = source(file);
+    let sides: [&[&str]; 2] = [&["SIDE_A"][..], &[]];
     let by_clang: Vec<Object> =
-        ["a", "b"].iter().zip(sides).map(|(name, defines)| import_clang(&clang(&dir, name, &abi, defines))).collect();
+        ["a", "b"].iter().zip(sides).map(|(name, defines)| import_clang(&clang(&dir, name, &path, defines))).collect();
     let support =
         |level| for_elf(object(&compiled(&source("bare_support.c"), Arch::Aarch64, level, &[]), Arch::Aarch64));
     // Both sides by clang: what the others must print.
     let (wanted, status) =
-        run_on_linux("c-abi-clang", vec![support(Level::O0), by_clang[0].clone(), by_clang[1].clone()]);
+        run_on_linux(&format!("c-{stem}-clang"), vec![support(Level::O0), by_clang[0].clone(), by_clang[1].clone()]);
     let lines = wanted.lines().count();
-    assert!(lines > 600, "{lines} lines:\n{wanted}");
+    assert!(lines > least, "{file}: {lines} lines:\n{wanted}");
     assert_eq!(status, Some((lines % 100 + 1) as i32));
     for level in [Level::O0, Level::O2] {
         let by_ryvex: Vec<Object> = sides
             .iter()
-            .map(|defines| for_elf(object(&compiled(&abi, Arch::Aarch64, level, defines), Arch::Aarch64)))
+            .map(|defines| for_elf(object(&compiled(&path, Arch::Aarch64, level, defines), Arch::Aarch64)))
             .collect();
         for (a, b) in [(true, false), (false, true), (true, true)] {
             let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
-            let name = format!("c-abi-{level:?}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let name = format!("c-{stem}-{level:?}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
             let (got, code) = run_on_linux(&name, vec![support(level), pick(a, 0), pick(b, 1)]);
             assert_eq!(got, wanted, "{name}: side A by {}, side B by {}", who(a), who(b));
             assert_eq!(code, status, "{name}");
         }
     }
-    // Without the table of the functions with variable arguments, which the
-    // front-end gives for the backend, their calls are those of Linux, and
-    // do not agree with the code of clang for macOS: the test sees it.
-    let plain = darwin::compile(&compiled(&abi, Arch::Aarch64, Level::O2, sides[0]).module, &Variadic::new()).unwrap();
-    let (got, _) = run_on_linux("c-abi-plain", vec![support(Level::O2), for_elf(plain), by_clang[1].clone()]);
-    assert_ne!(got, wanted);
+    eprintln!("macOS: {lines} checks of {file}, each in both directions at -O0 and -O2");
+    (path, sides, wanted)
 }
 
 fn who(ryvex: bool) -> &'static str {

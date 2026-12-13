@@ -460,6 +460,10 @@ pub fn predefined(target: Target) -> String {
     // ILP32 for the 32-bit Linux targets, whose fast types are those of the
     // GNU C library there.
     let ilp32 = matches!(arch, Arch::I686 | Arch::Riscv32 | Arch::Armv7);
+    // `__int128` is there on the 64-bit targets.
+    if !ilp32 {
+        s.push_str("#define __SIZEOF_INT128__ 16\n");
+    }
     if ilp32 {
         for (from, to) in [
             ("__SIZEOF_POINTER__ 8", "__SIZEOF_POINTER__ 4"),

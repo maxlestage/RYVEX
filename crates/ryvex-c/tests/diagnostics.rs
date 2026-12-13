@@ -1,7 +1,7 @@
 //! Errors in programs: each is reported once, at its file, line and column,
 //! with the line of source and a caret under the column.
 
-use ryvex_c::{Arch, Level, Options};
+use ryvex_c::{Arch, Level, Options, Os, Target};
 
 /// Compiles `src` as `t.c` and checks the first error: its position and its
 /// message, then the source line and the caret.
@@ -101,6 +101,37 @@ fn unsupported_calls_are_refused() {
         _ => None,
     });
     assert_eq!(call, Some(("make", true)));
+}
+
+/// What `__int128` does not have: bit-fields, cases beyond 64 bits, the
+/// builtins of overflow, the targets of 32 bits; and the result Windows on
+/// x86-64 returns in xmm0, which a call to another module would need.
+#[test]
+fn int128_limits_are_refused() {
+    check("struct s { __int128 b : 3; };\n", 1, 25, "a bit-field of type __int128 is not supported");
+    check(
+        "int f(__int128 v) { switch (v) { case (__int128)1 << 64: return 1; } return 0; }\n",
+        1,
+        34,
+        "a case of a switch on __int128 beyond 64 bits is not supported",
+    );
+    check(
+        "int f(__int128 a, __int128 *r) { return __builtin_add_overflow(a, a, r); }\n",
+        1,
+        41,
+        "'__builtin_add_overflow' on __int128 is not supported",
+    );
+    for arch in [Arch::I686, Arch::Riscv32, Arch::Armv7] {
+        let e = ryvex_c::compile_str("t.c", "__int128 x;\n", &Options::new(arch, Level::O0)).expect_err("an error");
+        assert!(e.to_string().contains("t.c:1:1: error: __int128 is not supported on this target"), "{e}");
+    }
+    let windows = Options::for_target(Target::new(Arch::X86_64, Os::Windows), Level::O0);
+    let src = "__int128 g(__int128);\n__int128 f(__int128 x) { return g(x) + 1; }\n";
+    let e = ryvex_c::compile_str("t.c", src, &windows).expect_err("an error").to_string();
+    assert!(e.contains("cannot call g of another module: an __int128 result (in xmm0 on Windows)"), "{e}");
+    // Its arguments go by reference, as the convention says.
+    let src = "void g(__int128, long);\nvoid f(__int128 x) { g(x, 1); }\n";
+    ryvex_c::compile_str("t.c", src, &windows).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// On x86-64, float variable arguments go to functions of other modules as

@@ -7,6 +7,12 @@
 //! arithmetic on pointers goes through `i64`. Structures are handled by
 //! address and copied with loads and stores, or `memcpy` when large.
 //!
+//! An `__int128` is two `i64` values, its low and high words
+//! ([`ryvex_codegen::int128`]): in memory the low one first, but on the
+//! big-endian targets. Its divisions and its conversions from and to
+//! floats call functions the module gets ([`Helper`], named
+//! `int128.udivmod`...), so that no library of a compiler is needed.
+//!
 //! An access of a `volatile` object is a call of a small function of the
 //! module that does it and is never inlined ([`Access`]): the optimizer
 //! knows nothing of what a call reads and writes, so it neither removes one,
@@ -17,6 +23,7 @@ use crate::ast::{self, *};
 use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
 use crate::types::{FuncType, Type, Types, promote};
+use ryvex_codegen::int128::{self, Emit, Helper, Pair};
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
     BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inline, Inst, Linkage, Module, Reloc, SysOp, Term,
@@ -60,6 +67,7 @@ pub fn generate_for(unit: &Unit, conv: Conv) -> Result<(Module, Vec<(String, usi
     }
     let mut extra = vec![];
     let mut accesses: Vec<Access> = vec![];
+    let mut helpers: Vec<Helper> = vec![];
     for f in &unit.functions {
         let mut fg = FnGen::new(unit, conv, f, &defined);
         fg.run()?;
@@ -70,16 +78,22 @@ pub fn generate_for(unit: &Unit, conv: Conv) -> Result<(Module, Vec<(String, usi
                 accesses.push(a);
             }
         }
+        for h in fg.helpers.iter().flat_map(|h| std::iter::once(h).chain(h.calls())) {
+            if !helpers.contains(h) {
+                helpers.push(*h);
+            }
+        }
         module.functions.push(fg.func);
     }
     module.data.extend(extra);
     module.functions.extend(accesses.iter().map(|a| a.function()));
+    module.functions.extend(helpers.iter().map(|h| h.function(&helper_name(*h), helper_name)));
     Ok((module, variadic.into_iter().collect()))
 }
 
-/// The first `n` bytes of an integer in the memory of the target.
-fn int_bytes(v: u64, n: usize, big: bool) -> Vec<u8> {
-    if big { v.to_be_bytes()[8 - n..].to_vec() } else { v.to_le_bytes()[..n].to_vec() }
+/// The `n` bytes of the low end of an integer in the memory of the target.
+fn int_bytes(v: u128, n: usize, big: bool) -> Vec<u8> {
+    if big { v.to_be_bytes()[16 - n..].to_vec() } else { v.to_le_bytes()[..n].to_vec() }
 }
 
 /// The integer that bytes of the memory of the target make.
@@ -120,16 +134,16 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                             Some((b, w)) => {
                                 let mut unit = int_of_bytes(&bytes[off..off + n], big);
                                 let mask = if *w == 64 { u64::MAX } else { (1u64 << w) - 1 };
-                                unit = (unit & !(mask << b)) | ((v & mask) << b);
-                                bytes[off..off + n].copy_from_slice(&int_bytes(unit, n, big));
+                                unit = (unit & !(mask << b)) | ((v as u64 & mask) << b);
+                                bytes[off..off + n].copy_from_slice(&int_bytes(unit as u128, n, big));
                             }
                             None => bytes[off..off + n].copy_from_slice(&int_bytes(v, n, big)),
                         },
                         Const::Float(f) => {
                             if e.ty == Type::Float {
-                                bytes[off..off + 4].copy_from_slice(&int_bytes((f as f32).to_bits() as u64, 4, big));
+                                bytes[off..off + 4].copy_from_slice(&int_bytes((f as f32).to_bits() as u128, 4, big));
                             } else {
-                                bytes[off..off + 8].copy_from_slice(&int_bytes(f.to_bits(), 8, big));
+                                bytes[off..off + 8].copy_from_slice(&int_bytes(f.to_bits() as u128, 8, big));
                             }
                         }
                         Const::Addr(sym, addend) => {
@@ -171,11 +185,26 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     })
 }
 
+/// The name of a function of [`Helper`] in a module: one C cannot spell.
+fn helper_name(h: Helper) -> String {
+    let name = match h {
+        Helper::UDivMod => "udivmod",
+        Helper::SDivMod => "sdivmod",
+        Helper::ToF64 => "to_f64",
+        Helper::ToF32 => "to_f32",
+        Helper::FromF64 => "from_f64",
+    };
+    format!("int128.{name}")
+}
+
 /// A value computed by an expression.
 #[derive(Clone, Copy, Debug)]
 enum RV {
     /// A scalar.
     Val(Value),
+    /// An `__int128`. One may also be in memory ([`RV::Mem`]): the result
+    /// of a call is.
+    Wide(Pair),
     /// The address of a structure or union.
     Mem(Value),
     None,
@@ -288,6 +317,18 @@ struct FnGen<'a> {
     variadic: BTreeMap<String, usize>,
     /// The functions for volatile objects the function calls.
     accesses: Vec<Access>,
+    /// The functions for `__int128` it calls.
+    helpers: Vec<Helper>,
+}
+
+impl Emit for FnGen<'_> {
+    fn emit(&mut self, inst: Inst, ty: Option<T>) -> Value {
+        self.push(inst, ty)
+    }
+
+    fn type_of(&self, v: Value) -> T {
+        self.ty(v)
+    }
 }
 
 fn icond(op: ast::BinOp, signed: bool) -> ICond {
@@ -342,6 +383,7 @@ impl<'a> FnGen<'a> {
             extra_data: vec![],
             variadic: BTreeMap::new(),
             accesses: vec![],
+            helpers: vec![],
         }
     }
 
@@ -692,6 +734,133 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    // --- __int128 ---
+
+    /// The offsets of the low and the high word of an `__int128` in memory.
+    fn wide_offsets(&self) -> (i64, i64) {
+        if self.types.big_endian { (8, 0) } else { (0, 8) }
+    }
+
+    fn load_wide(&mut self, lv: LV) -> Pair {
+        let (l, h) = self.wide_offsets();
+        let lo = self.load_at(T::I64, LV { off: lv.off + l, ..lv });
+        let hi = self.load_at(T::I64, LV { off: lv.off + h, ..lv });
+        Pair::new(lo, hi)
+    }
+
+    fn store_wide(&mut self, p: Pair, lv: LV) {
+        let (l, h) = self.wide_offsets();
+        self.store_at(p.lo, LV { off: lv.off + l, ..lv });
+        self.store_at(p.hi, LV { off: lv.off + h, ..lv });
+    }
+
+    /// An `__int128` in a slot of its own: the address of the slot.
+    fn spill(&mut self, p: Pair) -> Value {
+        let tmp = self.slot(16, 16);
+        self.store_wide(p, LV { base: tmp, off: 0, bits: None, volatile: false });
+        tmp
+    }
+
+    /// The words of an `__int128` value, wherever it is.
+    fn as_wide(&mut self, v: RV, loc: Loc) -> Result<Pair> {
+        match v {
+            RV::Wide(p) => Ok(p),
+            RV::Mem(a) => Ok(self.load_wide(LV { base: a, off: 0, bits: None, volatile: false })),
+            _ => err(loc, "internal error: expected an __int128"),
+        }
+    }
+
+    fn wide(&mut self, e: &Expr) -> Result<Pair> {
+        let v = self.expr(e)?;
+        self.as_wide(v, e.loc)
+    }
+
+    /// Calls a function for `__int128`, which the module gets.
+    fn call_helper(&mut self, h: Helper, args: Vec<Value>, ret: T) -> Value {
+        if !self.helpers.contains(&h) {
+            self.helpers.push(h);
+        }
+        self.push(Inst::Call(helper_name(h), args, false), Some(ret))
+    }
+
+    /// Calls a function for `__int128` that gives one.
+    fn call_helper_pair(&mut self, h: Helper, args: Vec<Value>) -> Pair {
+        let lo = self.call_helper(h, args, T::I64);
+        let hi = self.push(Inst::Result(lo, 1), Some(T::I64));
+        Pair::new(lo, hi)
+    }
+
+    /// Converts a scalar from one C type to another, `__int128` or not.
+    fn convert(&mut self, v: RV, from: &Type, to: &Type, loc: Loc) -> Result<RV> {
+        if to.is_void() {
+            return Ok(RV::None);
+        }
+        match (from.is_int128(), to.is_int128()) {
+            (false, false) => Ok(match v {
+                RV::Val(x) => RV::Val(self.conv(x, from, to)),
+                other => other,
+            }),
+            (true, true) => Ok(RV::Wide(self.as_wide(v, loc)?)),
+            (false, true) => {
+                let RV::Val(x) = v else { return err(loc, "internal error: expected a scalar value") };
+                if from.is_float() {
+                    let x = self.cast_ir(CastOp::FExt, x, T::F64);
+                    let unsigned = self.iconst(T::I32, i64::from(!to.is_signed()));
+                    return Ok(RV::Wide(self.call_helper_pair(Helper::FromF64, vec![x, unsigned])));
+                }
+                let signed = from.is_signed();
+                let x = self.resize(x, T::I64, signed);
+                Ok(RV::Wide(int128::extend(self, x, signed)))
+            }
+            (true, false) => {
+                let p = self.as_wide(v, loc)?;
+                if to.is_bool() {
+                    return Ok(RV::Val(int128::nonzero(self, p)));
+                }
+                if to.is_float() {
+                    let unsigned = self.iconst(T::I32, i64::from(!from.is_signed()));
+                    let (h, t) = if vt(to) == T::F32 { (Helper::ToF32, T::F32) } else { (Helper::ToF64, T::F64) };
+                    return Ok(RV::Val(self.call_helper(h, vec![p.lo, p.hi, unsigned], t)));
+                }
+                Ok(RV::Val(self.resize(p.lo, vt(to), false)))
+            }
+        }
+    }
+
+    /// An arithmetic operation on `__int128` operands: a shift by the low
+    /// word of the count, a division by a function of the module.
+    fn arith_wide(&mut self, op: ast::BinOp, x: Pair, y: Pair, signed: bool) -> Pair {
+        match op {
+            ast::BinOp::Add => int128::add(self, x, y),
+            ast::BinOp::Sub => int128::sub(self, x, y),
+            ast::BinOp::Mul => int128::mul(self, x, y),
+            ast::BinOp::And => int128::bitwise(self, IrBin::And, x, y),
+            ast::BinOp::Or => int128::bitwise(self, IrBin::Or, x, y),
+            ast::BinOp::Xor => int128::bitwise(self, IrBin::Xor, x, y),
+            ast::BinOp::Shl => int128::shift(self, IrBin::Shl, x, y.lo),
+            ast::BinOp::Shr => int128::shift(self, if signed { IrBin::AShr } else { IrBin::LShr }, x, y.lo),
+            ast::BinOp::Div | ast::BinOp::Rem => {
+                let h = if signed { Helper::SDivMod } else { Helper::UDivMod };
+                let rem = self.iconst(T::I32, i64::from(op == ast::BinOp::Rem));
+                self.call_helper_pair(h, vec![x.lo, x.hi, y.lo, y.hi, rem])
+            }
+            _ => unreachable!("comparisons are handled apart"),
+        }
+    }
+
+    /// An arithmetic operation on operands of the C type `ty`, `__int128`
+    /// or not.
+    fn arith_rv(&mut self, op: ast::BinOp, x: RV, y: RV, ty: &Type, loc: Loc) -> Result<RV> {
+        if ty.is_int128() {
+            let (a, b) = (self.as_wide(x, loc)?, self.as_wide(y, loc)?);
+            return Ok(RV::Wide(self.arith_wide(op, a, b, ty.is_signed())));
+        }
+        match (x, y) {
+            (RV::Val(a), RV::Val(b)) => Ok(RV::Val(self.arith(op, a, b, ty))),
+            _ => err(loc, "internal error: expected a scalar value"),
+        }
+    }
+
     // --- Function ---
 
     fn run(&mut self) -> Result<()> {
@@ -789,7 +958,7 @@ impl<'a> FnGen<'a> {
                 }
             }
             if let Some(w) = words {
-                let area = self.slot(w.size as u64, 8);
+                let area = self.slot(w.size as u64, 16);
                 for (i, &v) in received[w.first..w.first + w.count].iter().enumerate() {
                     self.store(v, area, w.layout[i] as i64);
                 }
@@ -872,7 +1041,13 @@ impl<'a> FnGen<'a> {
                 Class::Pieces(ps) => {
                     let kinds: Vec<T> = ps.iter().map(|p| p.0).collect();
                     // One piece is placed as a scalar is.
-                    let places = if let [t] = kinds[..] { Some(vec![slots.scalar(t)]) } else { slots.pieces(&kinds) };
+                    let places = if lty.is_int128() {
+                        Some(slots.int128().to_vec())
+                    } else if let [t] = kinds[..] {
+                        Some(vec![slots.scalar(t)])
+                    } else {
+                        slots.pieces(&kinds)
+                    };
                     if let Some(places) = places {
                         for (&(t, off), s) in ps.iter().zip(places) {
                             let v = self.received(incoming, s, t, def.loc)?;
@@ -909,7 +1084,7 @@ impl<'a> FnGen<'a> {
                 for j in 0..nf {
                     self.store(incoming[ng + j], area, 48 + 16 * j as i64);
                 }
-                let stack = self.slot(8 * VA_STACK_WORDS as u64, 8);
+                let stack = self.slot(8 * VA_STACK_WORDS as u64, 16);
                 for s in 0..VA_STACK_WORDS {
                     self.store(incoming[ng + nf + s], stack, 8 * s as i64);
                 }
@@ -924,7 +1099,7 @@ impl<'a> FnGen<'a> {
                 for j in 0..nf {
                     self.store(incoming[ng + j], fpr, 16 * j as i64);
                 }
-                let stack = self.slot(8 * VA_STACK_WORDS as u64, 8);
+                let stack = self.slot(8 * VA_STACK_WORDS as u64, 16);
                 for s in 0..VA_STACK_WORDS {
                     self.store(incoming[ng + nf + s], stack, 8 * s as i64);
                 }
@@ -941,7 +1116,7 @@ impl<'a> FnGen<'a> {
                 for j in 0..nf {
                     self.store(incoming[ng + j], area, 128 + 8 * j as i64);
                 }
-                let stack = self.slot(8 * VA_STACK_WORDS as u64, 8);
+                let stack = self.slot(8 * VA_STACK_WORDS as u64, 16);
                 for s in 0..VA_STACK_WORDS {
                     self.store(incoming[ng + nf + s], stack, 8 * s as i64);
                 }
@@ -1088,16 +1263,34 @@ impl<'a> FnGen<'a> {
                 self.switch_to(end);
             }
             Stmt::Switch(e, body, cases, has_default) => {
-                let v = self.rval(e)?;
-                let t = self.ty(v);
                 let end = self.new_block();
                 let blocks: Vec<Block> = cases.iter().map(|_| self.func.add_block()).collect();
                 let default = if *has_default { Some(self.new_block()) } else { None };
+                // An `__int128`: its cases are those of its low word, when
+                // the high one is the extension of its sign (the parser
+                // refuses the others).
+                let wide = e.ty.is_int128();
+                let v = if wide {
+                    let p = self.wide(e)?;
+                    let c63 = self.iconst(T::I64, 63);
+                    let sign = self.bin(IrBin::AShr, p.lo, c63);
+                    let fits = self.icmp(ICond::Eq, p.hi, sign);
+                    let (yes, otherwise) = (self.new_block(), default.unwrap_or(end));
+                    self.term(Term::Br(fits, yes, otherwise));
+                    self.switch_to(yes);
+                    p.lo
+                } else {
+                    self.rval(e)?
+                };
+                let t = self.ty(v);
                 let mut list = vec![];
                 for (n, &(lo, hi)) in cases.iter().enumerate() {
                     let (lo, hi) = (lo as i64, hi as i64);
-                    let count =
-                        if e.ty.is_signed() { hi.wrapping_sub(lo) as u64 } else { (hi as u64).wrapping_sub(lo as u64) };
+                    let count = if e.ty.is_signed() || wide {
+                        hi.wrapping_sub(lo) as u64
+                    } else {
+                        (hi as u64).wrapping_sub(lo as u64)
+                    };
                     if count > 4096 {
                         return err(e.loc, "a case range of more than 4096 values");
                     }
@@ -1250,6 +1443,7 @@ impl<'a> FnGen<'a> {
         let place = LV { base, off: 0, bits: None, volatile: true };
         if let [InitItem { offset: 0, kind: InitKind::Scalar(e, None) }] = &init.items[..]
             && ty.is_scalar()
+            && !ty.is_int128()
         {
             let v = self.rval(e)?;
             self.store_lv(place, v, &e.ty);
@@ -1280,6 +1474,10 @@ impl<'a> FnGen<'a> {
         for item in &init.items {
             let off = item.offset as i64;
             match &item.kind {
+                InitKind::Scalar(e, _) if e.ty.is_int128() => {
+                    let p = self.wide(e)?;
+                    self.store_wide(p, LV { base, off, bits: None, volatile: false });
+                }
                 InitKind::Scalar(e, bits) => {
                     let v = self.rval(e)?;
                     self.store_lv(LV { base, off, bits: *bits, volatile: false }, v, &e.ty);
@@ -1349,8 +1547,13 @@ impl<'a> FnGen<'a> {
                 Ok(())
             }
             _ => {
-                let v = self.rval(e)?;
-                let c = self.truth(v);
+                let c = if e.ty.is_int128() {
+                    let p = self.wide(e)?;
+                    int128::nonzero(self, p)
+                } else {
+                    let v = self.rval(e)?;
+                    self.truth(v)
+                };
                 self.term(Term::Br(c, t, f));
                 Ok(())
             }
@@ -1358,6 +1561,11 @@ impl<'a> FnGen<'a> {
     }
 
     fn compare(&mut self, op: ast::BinOp, a: &Expr, b: &Expr) -> Result<Value> {
+        if a.ty.is_int128() {
+            let x = self.wide(a)?;
+            let y = self.wide(b)?;
+            return Ok(int128::cmp(self, icond(op, a.ty.is_signed()), x, y));
+        }
         let x = self.rval(a)?;
         let y = self.rval(b)?;
         Ok(if a.ty.is_float() { self.fcmp(fcond(op), x, y) } else { self.icmp(icond(op, a.ty.is_signed()), x, y) })
@@ -1377,6 +1585,7 @@ impl<'a> FnGen<'a> {
     fn mem(&mut self, e: &Expr) -> Result<Value> {
         match self.expr(e)? {
             RV::Mem(v) => Ok(v),
+            RV::Wide(p) => Ok(self.spill(p)),
             _ => err(e.loc, "internal error: expected a structure"),
         }
     }
@@ -1432,7 +1641,103 @@ impl<'a> FnGen<'a> {
         }
     }
 
+    /// The expressions that compute on an `__int128`; `None` for the
+    /// others.
+    fn expr_wide(&mut self, e: &Expr) -> Result<Option<RV>> {
+        let ty = &e.ty;
+        let wide = ty.is_int128();
+        Ok(Some(match &e.kind {
+            ExprKind::Int(v) if wide => RV::Wide(int128::constant(self, *v)),
+            ExprKind::Local(_)
+            | ExprKind::Global(_)
+            | ExprKind::Deref(_)
+            | ExprKind::Member(..)
+            | ExprKind::CompoundLocal(..)
+                if wide =>
+            {
+                let lv = self.lvalue(e)?;
+                RV::Wide(self.load_wide(lv))
+            }
+            ExprKind::Unary(op, x) if x.ty.is_int128() => {
+                let p = self.wide(x)?;
+                match op {
+                    UnOp::Neg => RV::Wide(int128::neg(self, p)),
+                    UnOp::BitNot => RV::Wide(int128::not(self, p)),
+                    UnOp::LogNot => {
+                        let c = int128::nonzero(self, p);
+                        let one = self.iconst(T::I8, 1);
+                        let n = self.bin(IrBin::Xor, c, one);
+                        RV::Val(self.resize(n, T::I32, false))
+                    }
+                }
+            }
+            ExprKind::Binary(op, a, b) if a.ty.is_int128() => {
+                if op.is_comparison() {
+                    let c = self.compare(*op, a, b)?;
+                    return Ok(Some(RV::Val(self.resize(c, T::I32, false))));
+                }
+                let x = self.wide(a)?;
+                let y = self.wide(b)?;
+                RV::Wide(self.arith_wide(*op, x, y, a.ty.is_signed()))
+            }
+            ExprKind::Assign(l, r) if wide => {
+                let p = self.wide(r)?;
+                let lv = self.lvalue(l)?;
+                self.store_wide(p, lv);
+                RV::Wide(p)
+            }
+            ExprKind::CompoundAssign(op, l, r, comp, _) if wide || comp.is_int128() => {
+                let rv = self.expr(r)?;
+                let lv = self.lvalue(l)?;
+                let old = if wide { RV::Wide(self.load_wide(lv)) } else { RV::Val(self.load_lv(lv, ty)) };
+                let o = self.convert(old, ty, comp, e.loc)?;
+                let res = self.arith_rv(*op, o, rv, comp, e.loc)?;
+                match self.convert(res, comp, ty, e.loc)? {
+                    RV::Wide(p) => {
+                        self.store_wide(p, lv);
+                        RV::Wide(p)
+                    }
+                    RV::Val(v) => {
+                        self.store_lv(lv, v, ty);
+                        RV::Val(self.assigned(lv, v, ty))
+                    }
+                    _ => return err(e.loc, "internal error: expected a scalar value"),
+                }
+            }
+            ExprKind::IncDec(prefix, inc, x, _) if wide => {
+                let lv = self.lvalue(x)?;
+                let old = self.load_wide(lv);
+                let one = int128::constant(self, 1);
+                let new = if *inc { int128::add(self, old, one) } else { int128::sub(self, old, one) };
+                self.store_wide(new, lv);
+                RV::Wide(if *prefix { new } else { old })
+            }
+            ExprKind::Cond(c, a, b) if wide => {
+                let (tb, fb, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.cond_branch(c, tb, fb)?;
+                let tmp = self.slot(16, 16);
+                let at = LV { base: tmp, off: 0, bits: None, volatile: false };
+                for (blk, x) in [(tb, a), (fb, b)] {
+                    self.switch_to(blk);
+                    let p = self.wide(x)?;
+                    self.store_wide(p, at);
+                    self.jump(end);
+                }
+                self.switch_to(end);
+                RV::Wide(self.load_wide(at))
+            }
+            ExprKind::Cast(x) if !ty.is_void() && (wide || x.ty.is_int128()) => {
+                let v = self.expr(x)?;
+                self.convert(v, &x.ty, ty, e.loc)?
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<RV> {
+        if let Some(v) = self.expr_wide(e)? {
+            return Ok(v);
+        }
         let ty = &e.ty;
         Ok(match &e.kind {
             ExprKind::Int(v) => RV::Val(self.iconst(vt(ty), *v as i64)),
@@ -1603,7 +1908,7 @@ impl<'a> FnGen<'a> {
                     self.switch_to(blk);
                     let v = match self.expr(x)? {
                         RV::Val(v) | RV::Mem(v) => v,
-                        RV::None => return err(x.loc, "internal error: no value"),
+                        RV::Wide(_) | RV::None => return err(x.loc, "internal error: no value"),
                     };
                     self.store(v, tmp, 0);
                     self.jump(end);
@@ -1980,9 +2285,10 @@ impl<'a> FnGen<'a> {
             let v = self.expr(a)?;
             match fty.params.get(i).filter(|_| fty.prototyped) {
                 Some(p) => {
-                    let v = match v {
-                        RV::Val(x) if &a.ty != p && p.is_scalar() => RV::Val(self.conv(x, &a.ty, p)),
-                        v => v,
+                    let v = if &a.ty != p && p.is_scalar() && a.ty.is_scalar() {
+                        self.convert(v, &a.ty, p, a.loc)?
+                    } else {
+                        v
                     };
                     vals.push((v, p.clone(), false));
                 }
@@ -2090,6 +2396,15 @@ impl<'a> FnGen<'a> {
         float_as_int: bool,
         loc: Loc,
     ) -> Result<()> {
+        // An `__int128` travels as the structure of its two words.
+        let spilled;
+        let v = match v {
+            RV::Wide(p) => {
+                spilled = RV::Mem(self.spill(*p));
+                &spilled
+            }
+            v => v,
+        };
         match class {
             Class::Ignore => {}
             Class::Scalar(want) => {
@@ -2110,7 +2425,7 @@ impl<'a> FnGen<'a> {
                     RV::Mem(src) => self.copy(tmp, 0, *src, 0, size, self.types.align(t)),
                     // A float whose bytes travel (ELFv2).
                     RV::Val(x) => self.store(*x, tmp, 0),
-                    RV::None => return err(loc, "internal error: a structure argument"),
+                    RV::Wide(_) | RV::None => return err(loc, "internal error: a structure argument"),
                 }
                 for &(pt, off) in ps {
                     let mut x = self.load(pt, tmp, off as i64);
@@ -2195,6 +2510,10 @@ impl<'a> FnGen<'a> {
         }
         for (v, t, _) in &vals[named.min(vals.len())..] {
             let (class, _) = abi::classify(t, self.conv, self.types, Pass::Variable);
+            if abi::va_even(t, self.conv) && ((args.len() - first) % 2 == 1) != words.odd {
+                let zero = self.iconst(T::I64, 0);
+                args.push(zero);
+            }
             let mut values = vec![];
             self.push_arg(&mut values, v, t, &class, false, loc)?;
             for x in values {
@@ -2372,7 +2691,21 @@ impl<'a> FnGen<'a> {
         }
         for (v, t, _) in vals {
             let (class, _) = abi::classify(t, self.conv, self.types, Pass::Named);
+            let spilled;
+            let v = match v {
+                RV::Wide(p) => {
+                    spilled = RV::Mem(self.spill(*p));
+                    &spilled
+                }
+                v => v,
+            };
             match (class, v) {
+                (Class::Pieces(ps), RV::Mem(src)) if t.is_int128() => {
+                    for ((pt, off), s) in ps.into_iter().zip(slots.int128()) {
+                        let x = self.load(pt, *src, off as i64);
+                        placed.push((x, s));
+                    }
+                }
                 (Class::Ignore, _) => {}
                 (Class::Scalar(want), RV::Val(x)) => {
                     let x = self.widen_arg(*x, t, want);
@@ -2541,7 +2874,17 @@ impl<'a> FnGen<'a> {
     /// which moves on by whole 8-byte words. A structure the convention
     /// passes by address is found through the address in its word.
     fn va_arg_words(&mut self, addr: Value, ty: &Type) -> RV {
-        let p = self.load(T::Ptr, addr, 0);
+        let mut p = self.load(T::Ptr, addr, 0);
+        if ty.is_int128() && !abi::va_arg_indirect(ty, self.conv, self.types) {
+            // Its two words, from an even place where the convention says
+            // so.
+            if abi::va_even(ty, self.conv) {
+                p = self.align16(p);
+            }
+            let next = self.ptr_add_const(p, 16);
+            self.store(next, addr, 0);
+            return RV::Mem(p);
+        }
         let inline = ty.is_record() && !abi::va_arg_indirect(ty, self.conv, self.types);
         let size = if inline { self.size(ty).next_multiple_of(8) } else { 8 };
         let next = self.ptr_add_const(p, size as i64);
@@ -2552,7 +2895,7 @@ impl<'a> FnGen<'a> {
                 Class::Right(n) => RV::Mem(self.ptr_add_const(p, 8 - n as i64)),
                 _ => RV::Mem(p),
             }
-        } else if ty.is_record() {
+        } else if ty.is_record() || ty.is_int128() {
             RV::Mem(self.load(T::Ptr, p, 0))
         } else {
             // A big-endian word has a narrower scalar at its end.
@@ -2608,6 +2951,9 @@ impl<'a> FnGen<'a> {
         if self.conv == Conv::S390x {
             return Ok(self.va_arg_s390x(addr, ty));
         }
+        if ty.is_int128() {
+            return Ok(RV::Mem(self.va_arg_int128(addr)));
+        }
         if !ty.is_record() {
             return self.va_arg_scalar(addr, ty).map(RV::Val);
         }
@@ -2631,6 +2977,69 @@ impl<'a> FnGen<'a> {
             Class::Ignore => Ok(RV::Mem(self.slot(1, 1))),
             _ => err(ap.loc, "internal error: va_arg of a structure the parser refuses"),
         }
+    }
+
+    /// x86-64 and AArch64: the address of an `__int128`, in two integer
+    /// registers of the save area when they are left (an even pair on
+    /// AArch64), else on the stack at a multiple of 16 bytes.
+    fn va_arg_int128(&mut self, addr: Value) -> Value {
+        let tmp = self.slot(8, 8);
+        let (reg, mem, end) = (self.new_block(), self.new_block(), self.new_block());
+        if self.conv == Conv::SysV {
+            let gp = self.load(T::I32, addr, 0);
+            let lim = self.iconst(T::I32, 48 - 16);
+            let c = self.icmp(ICond::Ule, gp, lim);
+            self.term(Term::Br(c, reg, mem));
+            self.switch_to(reg);
+            let save = self.load(T::Ptr, addr, 16);
+            let o64 = self.resize(gp, T::I64, false);
+            let p = self.ptr_add(save, o64);
+            self.store(p, tmp, 0);
+            let st = self.iconst(T::I32, 16);
+            let next = self.bin(IrBin::Add, gp, st);
+            self.store(next, addr, 0);
+        } else {
+            // `__gr_offs`, negative while registers are left, taken to an
+            // even register, then past the two: the stack once it is
+            // positive.
+            let offs = self.load(T::I32, addr, 24);
+            let fifteen = self.iconst(T::I32, 15);
+            let up = self.bin(IrBin::Add, offs, fifteen);
+            let mask = self.iconst(T::I32, -16);
+            let offs = self.bin(IrBin::And, up, mask);
+            let st = self.iconst(T::I32, 16);
+            let next = self.bin(IrBin::Add, offs, st);
+            self.store(next, addr, 24);
+            let zero = self.iconst(T::I32, 0);
+            let c = self.icmp(ICond::Sle, next, zero);
+            self.term(Term::Br(c, reg, mem));
+            self.switch_to(reg);
+            let base = self.load(T::Ptr, addr, 8);
+            let o64 = self.resize(offs, T::I64, true);
+            let p = self.ptr_add(base, o64);
+            self.store(p, tmp, 0);
+        }
+        self.jump(end);
+        self.switch_to(mem);
+        let field = if self.conv == Conv::SysV { 8 } else { 0 };
+        let over = self.load(T::Ptr, addr, field);
+        let p = self.align16(over);
+        self.store(p, tmp, 0);
+        let next = self.ptr_add_const(p, 16);
+        self.store(next, addr, field);
+        self.jump(end);
+        self.switch_to(end);
+        self.load(T::Ptr, tmp, 0)
+    }
+
+    /// A pointer taken up to a multiple of 16.
+    fn align16(&mut self, p: Value) -> Value {
+        let i = self.cast_ir(CastOp::Bitcast, p, T::I64);
+        let fifteen = self.iconst(T::I64, 15);
+        let up = self.bin(IrBin::Add, i, fifteen);
+        let mask = self.iconst(T::I64, -16);
+        let aligned = self.bin(IrBin::And, up, mask);
+        self.cast_ir(CastOp::Bitcast, aligned, T::Ptr)
     }
 
     /// x86-64: a structure of one or two eightbytes is in the register save

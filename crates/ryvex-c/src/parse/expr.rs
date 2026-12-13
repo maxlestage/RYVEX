@@ -564,7 +564,7 @@ impl Parser {
                         return err(loc, "invalid operand to '!'");
                     }
                     if let ExprKind::Int(v) = e.kind {
-                        return Ok(Expr::int((v == 0) as u64, INT, loc));
+                        return Ok(Expr::int((v == 0) as u128, INT, loc));
                     }
                     return Ok(mk(ExprKind::Unary(UnOp::LogNot, bx(e)), INT, loc));
                 }
@@ -596,7 +596,7 @@ impl Parser {
                         }
                         t => self.types.size(t),
                     };
-                    return Ok(Expr::int(size, self.size_type(), loc));
+                    return Ok(Expr::int(size as u128, self.size_type(), loc));
                 }
                 "_Alignof" => {
                     self.pos += 1;
@@ -608,7 +608,7 @@ impl Parser {
                     } else {
                         self.unary()?.ty
                     };
-                    return Ok(Expr::int(self.types.align(&ty), self.size_type(), loc));
+                    return Ok(Expr::int(self.types.align(&ty) as u128, self.size_type(), loc));
                 }
                 _ => {}
             }
@@ -789,7 +789,7 @@ impl Parser {
                     // negative.
                     v &= 0xff;
                 }
-                Ok(Expr::int(consteval::normalize(v as u64, &ty, &self.types), ty, loc))
+                Ok(Expr::int(consteval::normalize(v as u64 as u128, &ty, &self.types), ty, loc))
             }
             Kind::Str => {
                 // `L"..."` has elements of `wchar_t`; `u"..."` of
@@ -838,7 +838,9 @@ impl Parser {
                         let volatile = self.globals.get(&sym).is_some_and(|g| self.unit.globals[g.index].volatile);
                         Ok(Expr { volatile, ..mk(ExprKind::Global(sym), ty, loc) })
                     }
-                    Some(Sym::Enum(v, ty)) => Ok(Expr::int(consteval::normalize(v as u64, &ty, &self.types), ty, loc)),
+                    Some(Sym::Enum(v, ty)) => {
+                        Ok(Expr::int(consteval::normalize(v as u64 as u128, &ty, &self.types), ty, loc))
+                    }
                     Some(Sym::Typedef(..)) => err(loc, format!("unexpected type name '{name}'")),
                     None => self.builtin(&name, loc),
                 }
@@ -910,7 +912,7 @@ impl Parser {
             } else {
                 Type::Int(long_kind, false)
             };
-            return Ok(Expr::int(consteval::normalize(v, &ty, &self.types), ty, t.loc));
+            return Ok(Expr::int(consteval::normalize(v as u128, &ty, &self.types), ty, t.loc));
         }
         let (body, ty) = if let Some(b) = lower.strip_suffix('f') {
             (b, Type::Float)
@@ -1103,7 +1105,7 @@ impl Parser {
                     }
                 }
                 self.expect(")")?;
-                return Ok(Expr::int(off, self.size_type(), loc));
+                return Ok(Expr::int(off as u128, self.size_type(), loc));
             }
             "__builtin_expect" | "__builtin_expect_with_probability" => {
                 self.expect("(")?;
@@ -1120,13 +1122,13 @@ impl Parser {
                 self.expect(",")?;
                 let b = self.type_name()?;
                 self.expect(")")?;
-                return Ok(Expr::int(self.types.compatible(&a, &b) as u64, INT, loc));
+                return Ok(Expr::int(self.types.compatible(&a, &b) as u128, INT, loc));
             }
             "__builtin_constant_p" => {
                 self.expect("(")?;
                 let e = self.assign_expr()?;
                 self.expect(")")?;
-                return Ok(Expr::int(consteval::eval(&e, &self.types).is_some() as u64, INT, loc));
+                return Ok(Expr::int(consteval::eval(&e, &self.types).is_some() as u128, INT, loc));
             }
             "__builtin_unreachable" | "__builtin_trap" | "__builtin_abort" => {
                 self.expect("(")?;
@@ -1267,6 +1269,9 @@ impl Parser {
             let res = args[2].ty.pointee().cloned();
             if !ok(&args[0].ty) || !ok(&args[1].ty) || !res.as_ref().is_some_and(ok) {
                 return err(loc, format!("'{name}' wants two integers and a pointer to an integer"));
+            }
+            if args[..2].iter().any(|a| a.ty.is_int128()) || res.as_ref().is_some_and(Type::is_int128) {
+                return err(loc, format!("'{name}' on __int128 is not supported"));
             }
             return Ok(Some(mk(ExprKind::Builtin(op, args), BOOL, loc)));
         }

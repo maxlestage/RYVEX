@@ -501,7 +501,6 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
             &["_Alignof(max_align_t)", "_Alignof(long double)"][..],
             "the same, where the 128-bit type is aligned on 16 bytes (on 8 on s390x)",
         ),
-        (true, &["defined(__SIZEOF_INT128__)"][..], "there is no __int128"),
         (
             linux || windows,
             &FAST16[..6],

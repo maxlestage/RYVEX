@@ -598,6 +598,16 @@ fn native(bits: u32) -> bool {
     matches!(bits, 8 | 16 | 32 | 64)
 }
 
+impl ryvex_codegen::int128::Emit for Fx<'_, '_> {
+    fn emit(&mut self, inst: Inst, ty: Option<Type>) -> Value {
+        self.push(inst, ty)
+    }
+
+    fn type_of(&self, v: Value) -> Type {
+        self.ty(v)
+    }
+}
+
 impl<'a, 'm> Fx<'a, 'm> {
     pub fn lay(&self) -> &Layout<'m> {
         &self.cx.lay

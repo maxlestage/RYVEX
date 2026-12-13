@@ -312,7 +312,12 @@ impl Parser {
                 ms_layout: os == Os::Windows,
                 big_endian: arch.byte_order() == ryvex_ir::ByteOrder::Big,
                 ilp32: matches!(arch, Arch::I686 | Arch::Riscv32 | Arch::Armv7),
-                align_cap: if arch == Arch::I686 { 4 } else { 0 },
+                align_cap: match arch {
+                    Arch::I686 => 4,
+                    // s390x aligns `__int128` to 8 bytes.
+                    Arch::S390x => 8,
+                    _ => 0,
+                },
                 ..Types::default()
             },
             scopes: vec![Scope::default()],
@@ -329,6 +334,12 @@ impl Parser {
             eof: Token::eof(Loc::default()),
         };
         p.eof.loc = end;
+        // The names GCC and clang give the 128-bit integers.
+        if !p.types.ilp32 {
+            for (name, signed) in [("__int128_t", true), ("__uint128_t", false)] {
+                p.declare(name.into(), Sym::Typedef(Type::Int(IntKind::Int128, signed), Quals::default()));
+            }
+        }
         p
     }
 
@@ -753,6 +764,7 @@ impl Parser {
         // Counts of the type specifiers.
         let (mut void, mut bool_, mut char_, mut short, mut int, mut long, mut float, mut double) =
             (0, 0, 0, 0, 0, 0, 0, 0);
+        let mut int128 = 0;
         let (mut signed, mut unsigned) = (0, 0);
         let mut other: Option<Type> = None;
         loop {
@@ -816,7 +828,8 @@ impl Parser {
                 "signed" => signed += 1,
                 "unsigned" => unsigned += 1,
                 "_Complex" | "_Imaginary" => return err(t.loc, "complex types are not supported"),
-                "__int128" => return err(t.loc, "__int128 is not supported"),
+                "__int128" if self.types.ilp32 => return err(t.loc, "__int128 is not supported on this target"),
+                "__int128" => int128 += 1,
                 "struct" | "union" | "enum" | "typeof" | "__builtin_va_list" => {
                     if other.is_some() {
                         return err(t.loc, "two types in one declaration");
@@ -835,7 +848,8 @@ impl Parser {
                     continue;
                 }
                 _ => {
-                    let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned;
+                    let counted =
+                        void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
                     if counted == 0
                         && other.is_none()
                         && let Some(Sym::Typedef(ty, quals)) = self.lookup(&t.text)
@@ -851,7 +865,7 @@ impl Parser {
             }
             self.pos += 1;
         }
-        let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned;
+        let counted = void + bool_ + char_ + short + int + long + float + double + signed + unsigned + int128;
         let ty = match other {
             Some(t) => {
                 if counted > 0 {
@@ -864,6 +878,12 @@ impl Parser {
                     return err(loc, "invalid combination of signed and unsigned");
                 }
                 let is_signed = unsigned == 0;
+                if int128 > 0 {
+                    if int128 > 1 || counted > int128 + signed + unsigned {
+                        return err(loc, "invalid combination of type specifiers");
+                    }
+                    return Ok((Type::Int(IntKind::Int128, is_signed), storage, attrs));
+                }
                 match (void, bool_, char_, short, int, long, float, double) {
                     (1, 0, 0, 0, 0, 0, 0, 0) if signed + unsigned == 0 => Type::Void,
                     (0, 1, 0, 0, 0, 0, 0, 0) if signed + unsigned == 0 => BOOL,
@@ -1047,6 +1067,9 @@ impl Parser {
                     };
                     if !ty.is_integer() {
                         return err(e.loc, "a bit-field must have an integer type");
+                    }
+                    if ty.is_int128() {
+                        return err(e.loc, "a bit-field of type __int128 is not supported");
                     }
                     if w < 0 || w as u64 > self.size_of(&ty) * 8 {
                         return err(e.loc, "invalid width of a bit-field");
@@ -1754,9 +1777,15 @@ impl Parser {
                 let Some(sw) = self.fctx().switches.last_mut() else { return err(loc, "'case' outside a switch") };
                 let ty = sw.ty.clone();
                 let (lo, hi) = (
-                    consteval::normalize(lo as u64, &ty, &self.types),
-                    consteval::normalize(hi as u64, &ty, &self.types),
+                    consteval::normalize(lo as u128, &ty, &self.types),
+                    consteval::normalize(hi as u128, &ty, &self.types),
                 );
+                // A switch on `__int128` compares the low word of values whose
+                // high word only extends its sign.
+                if [lo, hi].iter().any(|&v| v as u64 as i64 as i128 as u128 != v) {
+                    return err(loc, "a case of a switch on __int128 beyond 64 bits is not supported");
+                }
+                let (lo, hi) = (lo as u64, hi as u64);
                 let sw = self.fctx().switches.last_mut().expect("checked");
                 if sw.cases.iter().any(|&(a, b)| lo as i64 <= b as i64 && a as i64 <= hi as i64) {
                     return err(loc, "duplicate case value");
@@ -1834,9 +1863,9 @@ impl Parser {
         }
     }
 
-    fn case_value(&mut self) -> Result<i64> {
+    fn case_value(&mut self) -> Result<i128> {
         let e = self.cond_expr()?;
-        match consteval::int(&e, &self.types) {
+        match consteval::int128(&e, &self.types) {
             Some(v) => Ok(v),
             None => err(e.loc, "a case label must be an integer constant"),
         }

@@ -52,8 +52,9 @@ pub struct Expr {
 
 #[derive(Clone, Debug)]
 pub enum ExprKind {
-    /// An integer constant, its bits.
-    Int(u64),
+    /// An integer constant: the bits of its type, sign-extended to 128
+    /// bits for a signed type ([`crate::consteval::normalize`]).
+    Int(u128),
     Float(f64),
     /// A string literal, by index in [`Unit::strings`]; an array.
     Str(u32),
@@ -145,7 +146,7 @@ impl Expr {
         Expr { kind, ty, loc, volatile: false }
     }
 
-    pub fn int(v: u64, ty: Type, loc: Loc) -> Expr {
+    pub fn int(v: u128, ty: Type, loc: Loc) -> Expr {
         Expr { kind: ExprKind::Int(v), ty, loc, volatile: false }
     }
 }

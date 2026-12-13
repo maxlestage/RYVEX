@@ -11,8 +11,8 @@ use std::rc::Rc;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Const {
     /// An integer (or null pointer): the bits of its type, sign-extended
-    /// to 64 bits for signed types.
-    Int(u64),
+    /// to 128 bits for signed types.
+    Int(u128),
     Float(f64),
     /// The address of a symbol plus a byte offset.
     Addr(Rc<str>, i64),
@@ -24,21 +24,24 @@ pub fn str_symbol(id: u32) -> Rc<str> {
 }
 
 /// The bits of an integer of type `t`, in the canonical form of
-/// [`Const::Int`].
-pub fn normalize(v: u64, t: &Type, types: &Types) -> u64 {
+/// [`Const::Int`]. A pointer keeps the bits of its 64.
+pub fn normalize(v: u128, t: &Type, types: &Types) -> u128 {
     if t.is_bool() {
-        return (v != 0) as u64;
+        return (v != 0) as u128;
     }
     let size = types.size(t);
-    if !t.is_integer() || size >= 8 || size == 0 {
+    if !t.is_integer() {
+        return v as u64 as u128;
+    }
+    if size >= 16 || size == 0 {
         return v;
     }
     let bits = size * 8;
-    let masked = v & ((1u64 << bits) - 1);
-    if t.is_signed() { (((masked << (64 - bits)) as i64) >> (64 - bits)) as u64 } else { masked }
+    let masked = v & ((1u128 << bits) - 1);
+    if t.is_signed() { (((masked << (128 - bits)) as i128) >> (128 - bits)) as u128 } else { masked }
 }
 
-/// The value of an integer constant expression.
+/// The value of an integer constant expression, its low 64 bits.
 pub fn int(e: &Expr, types: &Types) -> Option<i64> {
     match eval(e, types)? {
         Const::Int(v) => Some(v as i64),
@@ -46,8 +49,16 @@ pub fn int(e: &Expr, types: &Types) -> Option<i64> {
     }
 }
 
+/// The value of an integer constant expression of 128 bits, signed.
+pub fn int128(e: &Expr, types: &Types) -> Option<i128> {
+    match eval(e, types)? {
+        Const::Int(v) => Some(v as i128),
+        _ => None,
+    }
+}
+
 pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
-    let int = |v: u64| Some(Const::Int(normalize(v, &e.ty, types)));
+    let int = |v: u128| Some(Const::Int(normalize(v, &e.ty, types)));
     match &e.kind {
         ExprKind::Int(v) => int(*v),
         ExprKind::Float(f) => Some(Const::Float(if e.ty == Type::Float { *f as f32 as f64 } else { *f })),
@@ -58,8 +69,8 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                 (UnOp::Neg, Const::Int(v)) => int(v.wrapping_neg()),
                 (UnOp::Neg, Const::Float(f)) => Some(Const::Float(-f)),
                 (UnOp::BitNot, Const::Int(v)) => int(!v),
-                (UnOp::LogNot, Const::Int(v)) => int((v == 0) as u64),
-                (UnOp::LogNot, Const::Float(f)) => int((f == 0.0) as u64),
+                (UnOp::LogNot, Const::Int(v)) => int((v == 0) as u128),
+                (UnOp::LogNot, Const::Float(f)) => int((f == 0.0) as u128),
                 (UnOp::LogNot, Const::Addr(..)) => int(0),
                 _ => None,
             }
@@ -74,19 +85,19 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                         BinOp::Sub => x - y,
                         BinOp::Mul => x * y,
                         BinOp::Div => x / y,
-                        BinOp::Eq => return int((x == y) as u64),
-                        BinOp::Ne => return int((x != y) as u64),
-                        BinOp::Lt => return int((x < y) as u64),
-                        BinOp::Le => return int((x <= y) as u64),
-                        BinOp::Gt => return int((x > y) as u64),
-                        BinOp::Ge => return int((x >= y) as u64),
+                        BinOp::Eq => return int((x == y) as u128),
+                        BinOp::Ne => return int((x != y) as u128),
+                        BinOp::Lt => return int((x < y) as u128),
+                        BinOp::Le => return int((x <= y) as u128),
+                        BinOp::Gt => return int((x > y) as u128),
+                        BinOp::Ge => return int((x >= y) as u128),
                         _ => return None,
                     };
                     Some(Const::Float(if e.ty == Type::Float { r as f32 as f64 } else { r }))
                 }
                 (Const::Addr(s, o), Const::Addr(t, p)) if s == t => match op {
-                    BinOp::Eq => int((o == p) as u64),
-                    BinOp::Ne => int((o != p) as u64),
+                    BinOp::Eq => int((o == p) as u128),
+                    BinOp::Ne => int((o != p) as u128),
                     _ => None,
                 },
                 _ => None,
@@ -96,14 +107,16 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             let Const::Int(i) = eval(i, types)? else { return None };
             let delta = (i as i64).wrapping_mul(*scale as i64);
             match eval(p, types)? {
-                Const::Int(v) => int(v.wrapping_add(delta as u64)),
+                Const::Int(v) => int((v as u64).wrapping_add(delta as u64) as u128),
                 Const::Addr(s, o) => Some(Const::Addr(s, o.wrapping_add(delta))),
                 Const::Float(_) => None,
             }
         }
         ExprKind::PtrDiff(a, b, scale) => match (eval(a, types)?, eval(b, types)?) {
-            (Const::Int(x), Const::Int(y)) => int(((x.wrapping_sub(y)) as i64 / (*scale).max(1) as i64) as u64),
-            (Const::Addr(s, x), Const::Addr(t, y)) if s == t => int(((x - y) / (*scale).max(1) as i64) as u64),
+            (Const::Int(x), Const::Int(y)) => {
+                int(((x as u64).wrapping_sub(y as u64) as i64 / (*scale).max(1) as i64) as i128 as u128)
+            }
+            (Const::Addr(s, x), Const::Addr(t, y)) if s == t => int(((x - y) / (*scale).max(1) as i64) as i128 as u128),
             _ => None,
         },
         ExprKind::LogAnd(a, b) => {
@@ -111,14 +124,14 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             if !x {
                 return int(0);
             }
-            int(truth(&eval(b, types)?)? as u64)
+            int(truth(&eval(b, types)?)? as u128)
         }
         ExprKind::LogOr(a, b) => {
             let x = truth(&eval(a, types)?)?;
             if x {
                 return int(1);
             }
-            int(truth(&eval(b, types)?)? as u64)
+            int(truth(&eval(b, types)?)? as u128)
         }
         ExprKind::Cond(c, a, b) => {
             if truth(&eval(c, types)?)? {
@@ -147,7 +160,7 @@ fn address(e: &Expr, types: &Types) -> Option<Const> {
         ExprKind::Str(id) => Some(Const::Addr(str_symbol(*id), 0)),
         ExprKind::Member(base, f) if f.bits.is_none() => match address(base, types)? {
             Const::Addr(s, o) => Some(Const::Addr(s, o + f.offset as i64)),
-            Const::Int(v) => Some(Const::Int(v.wrapping_add(f.offset))),
+            Const::Int(v) => Some(Const::Int((v as u64).wrapping_add(f.offset) as u128)),
             Const::Float(_) => None,
         },
         ExprKind::Deref(p) => eval(p, types),
@@ -155,10 +168,10 @@ fn address(e: &Expr, types: &Types) -> Option<Const> {
     }
 }
 
-fn binary_int(op: BinOp, x: u64, y: u64, t: &Type, types: &Types) -> Option<u64> {
+fn binary_int(op: BinOp, x: u128, y: u128, t: &Type, types: &Types) -> Option<u128> {
     let signed = t.is_signed();
-    let bits = (types.size(t) * 8).clamp(8, 64) as u32;
-    let (sx, sy) = (x as i64, y as i64);
+    let bits = (types.size(t) * 8).clamp(8, 128) as u32;
+    let (sx, sy) = (x as i128, y as i128);
     Some(match op {
         BinOp::Add => x.wrapping_add(y),
         BinOp::Sub => x.wrapping_sub(y),
@@ -168,8 +181,8 @@ fn binary_int(op: BinOp, x: u64, y: u64, t: &Type, types: &Types) -> Option<u64>
                 return None;
             }
             match (signed, op) {
-                (true, BinOp::Div) => sx.wrapping_div(sy) as u64,
-                (true, _) => sx.wrapping_rem(sy) as u64,
+                (true, BinOp::Div) => sx.wrapping_div(sy) as u128,
+                (true, _) => sx.wrapping_rem(sy) as u128,
                 (false, BinOp::Div) => x / y,
                 (false, _) => x % y,
             }
@@ -177,7 +190,7 @@ fn binary_int(op: BinOp, x: u64, y: u64, t: &Type, types: &Types) -> Option<u64>
         BinOp::Shl => x.wrapping_shl(y as u32 % bits),
         BinOp::Shr => {
             if signed {
-                (sx >> (y as u32 % bits)) as u64
+                (sx >> (y as u32 % bits)) as u128
             } else {
                 x >> (y as u32 % bits)
             }
@@ -185,8 +198,8 @@ fn binary_int(op: BinOp, x: u64, y: u64, t: &Type, types: &Types) -> Option<u64>
         BinOp::And => x & y,
         BinOp::Or => x | y,
         BinOp::Xor => x ^ y,
-        BinOp::Eq => (x == y) as u64,
-        BinOp::Ne => (x != y) as u64,
+        BinOp::Eq => (x == y) as u128,
+        BinOp::Ne => (x != y) as u128,
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
             let ord = if signed { sx.cmp(&sy) } else { x.cmp(&y) };
             (match op {
@@ -194,7 +207,7 @@ fn binary_int(op: BinOp, x: u64, y: u64, t: &Type, types: &Types) -> Option<u64>
                 BinOp::Le => ord.is_le(),
                 BinOp::Gt => ord.is_gt(),
                 _ => ord.is_ge(),
-            }) as u64
+            }) as u128
         }
     })
 }
@@ -205,12 +218,12 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
         return Some(Const::Int(0));
     }
     if to.is_bool() {
-        return truth(&c).map(|b| Const::Int(b as u64));
+        return truth(&c).map(|b| Const::Int(b as u128));
     }
     match c {
         Const::Int(v) => {
             if to.is_float() {
-                let f = if from.is_signed() || from.is_pointer() { v as i64 as f64 } else { v as f64 };
+                let f = if from.is_signed() || from.is_pointer() { v as i128 as f64 } else { v as f64 };
                 Some(Const::Float(if *to == Type::Float { f as f32 as f64 } else { f }))
             } else {
                 Some(Const::Int(normalize(v, to, types)))
@@ -220,9 +233,9 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
             if to.is_float() {
                 Some(Const::Float(if *to == Type::Float { f as f32 as f64 } else { f }))
             } else if to.is_signed() {
-                Some(Const::Int(normalize(f as i64 as u64, to, types)))
+                Some(Const::Int(normalize(f as i128 as u128, to, types)))
             } else {
-                Some(Const::Int(normalize(f as u64, to, types)))
+                Some(Const::Int(normalize(f as u128, to, types)))
             }
         }
         Const::Addr(s, o) => {
@@ -249,8 +262,8 @@ mod tests {
     #[test]
     fn integer_rules() {
         let t = Types::default();
-        let i = |v: i64| Expr::int(v as u64, INT, Loc::default());
-        let u = |v: u64| Expr::int(v, UINT, Loc::default());
+        let i = |v: i64| Expr::int(v as i128 as u128, INT, Loc::default());
+        let u = |v: u64| Expr::int(v as u128, UINT, Loc::default());
         assert_eq!(int(&bin(BinOp::Div, i(-7), i(2), INT), &t), Some(-3));
         assert_eq!(int(&bin(BinOp::Shr, i(-8), i(1), INT), &t), Some(-4));
         assert_eq!(int(&bin(BinOp::Add, u(0xffff_ffff), u(1), UINT), &t), Some(0));

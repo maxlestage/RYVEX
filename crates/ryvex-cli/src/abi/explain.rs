@@ -379,7 +379,7 @@ impl Banks {
 
     fn param(&mut self, c: &Class, t: &Type, types: &Types, variable: bool) -> Out {
         let size = types.size(t);
-        if self.conv == Conv::Apple64 && variable {
+        if self.conv == Conv::Apple64 && variable && !t.is_int128() {
             return self.on_the_stack_8(c, size);
         }
         match c {
@@ -394,6 +394,7 @@ impl Banks {
                     };
                 Out::new(kind, vec![place])
             }
+            Class::Pieces(pieces) if t.is_int128() => self.int128(pieces, variable),
             Class::Pieces(pieces) => self.aggregate(pieces, t, types, variable),
             Class::Narrow(_) | Class::Right(_) => {
                 Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], vec![self.integer(T::I64)])
@@ -404,6 +405,42 @@ impl Banks {
             }
             Class::Indirect => Out::by_reference(self.integer(T::Ptr)),
         }
+    }
+
+    /// An `__int128`: two integer registers, an even pair where the
+    /// convention wants one; on RISC-V and LoongArch its low half in the
+    /// last register and its high half on the stack; else 16 bytes of the
+    /// stack at a multiple of 16, and on AArch64 no later argument takes an
+    /// integer register.
+    fn int128(&mut self, pieces: &[(T, u32)], variable: bool) -> Out {
+        let what = INT128;
+        if self.conv == Conv::Apple64 && variable {
+            let place = self.stack.take(16, 16);
+            return Out::on_stack(format!("{what}, variable: on the stack, at a multiple of 16 bytes"), place, 16);
+        }
+        let even = match self.conv {
+            Conv::Aapcs64 | Conv::WinArm64 => true,
+            Conv::Lp64d | Conv::La64 => variable,
+            _ => false,
+        };
+        if even && self.gpr.used % 2 == 1 && self.gpr.used < self.gpr.count {
+            self.gpr.used += 1;
+        }
+        if self.gpr.left() >= 2 {
+            let places = pieces.iter().map(|(t, _)| self.gpr.take(*t).unwrap_or_default()).collect();
+            let class =
+                if even { format!("{what} in an even pair of registers") } else { format!("{what} in registers") };
+            return Out::pieces(class, 16, pieces, places);
+        }
+        if self.gpr.left() == 1 && self.one_by_one() {
+            let places = vec![self.gpr.take(T::I64).unwrap_or_default(), self.stack.slot()];
+            return Out::pieces(format!("{what} split between registers and the stack"), 16, pieces, places);
+        }
+        if self.conv != Conv::SysV {
+            self.gpr.used = self.gpr.count;
+        }
+        let place = self.stack.take(16, 16);
+        Out::on_stack(format!("{what} on the stack, at a multiple of 16 bytes"), place, 16)
     }
 
     fn aggregate(&mut self, pieces: &[(T, u32)], t: &Type, types: &Types, variable: bool) -> Out {
@@ -488,7 +525,11 @@ impl Banks {
                     .collect();
                 let hfa = pieces.iter().all(|p| p.0.is_float())
                     && matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64);
-                let class = if hfa { "homogeneous float aggregate in registers" } else { "aggregate in registers" };
+                let class = if hfa {
+                    "homogeneous float aggregate in registers".to_string()
+                } else {
+                    format!("{} in registers", what(ret))
+                };
                 (Out::pieces(class, size, &pieces, places), false)
             }
             Class::Narrow(_) | Class::Right(_) => {
@@ -513,6 +554,15 @@ fn in_memory(reg: &str, back: &str) -> Out {
         places: vec![format!("the caller passes the address of the result in {reg}{back}")],
         short: format!("mem(&{reg})"),
     }
+}
+
+/// The class of an `__int128`, which travels as the two doublewords of its
+/// bytes (the high one first in big-endian).
+const INT128: &str = "integer of 128 bits, as its two doublewords";
+
+/// What the pieces of a class are of: an aggregate, or an `__int128`.
+fn what(t: &Type) -> &'static str {
+    if t.is_int128() { INT128 } else { "aggregate" }
 }
 
 fn scalar_kind(t: &Type) -> String {
@@ -548,11 +598,11 @@ fn out_of(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable_ints
         Class::Pieces(p) => {
             let on_stack = places.iter().filter(|p| p.starts_with("stack")).count();
             let class = match on_stack {
-                0 => "aggregate in registers",
-                n if n == places.len() => "aggregate on the stack",
-                _ => "aggregate split between registers and the stack",
+                0 => "in registers",
+                n if n == places.len() => "on the stack",
+                _ => "split between registers and the stack",
             };
-            Out::pieces(class, size, p, places)
+            Out::pieces(format!("{} {class}", what(t)), size, p, places)
         }
         Class::Narrow(_) | Class::Right(_) => {
             Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], places)
@@ -578,7 +628,9 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
     match conv {
         Conv::Win64 => {
             let regs = ["rcx", "rdx", "r8", "r9"];
-            let mut position = usize::from(mapped.sret);
+            // An `__int128` result is in xmm0 in the C convention, where
+            // RYVEX passes the address of one (see the note).
+            let mut position = usize::from(mapped.sret && !sig.ret.is_int128());
             let place = |p: usize, float: bool| match (p < 4, float) {
                 (true, true) => format!("xmm{p}"),
                 (true, false) => regs[p].to_string(),
@@ -608,6 +660,8 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                 outs.push(out);
             }
             result = match &mapped.ret {
+                // In xmm0, which RYVEX does not do (see the note).
+                Class::Indirect if sig.ret.is_int128() => Out::new(INT128, vec!["xmm0".into()]),
                 Class::Indirect => in_memory("rcx", ", returned in rax"),
                 Class::Ignore => Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" }),
                 Class::Scalar(t) if t.is_float() => Out::new(scalar_kind(&sig.ret), vec!["xmm0".into()]),
@@ -624,6 +678,8 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
             let mut position = usize::from(mapped.sret);
             for (i, c) in mapped.params.iter().enumerate() {
                 let variable = i >= sig.params.len();
+                // SPARC64: an `__int128` at an even place.
+                position += mapped.pads.get(i).map_or(0, Vec::len);
                 let places = values(c)
                     .into_iter()
                     .map(|(t, _)| {
@@ -669,7 +725,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                     let places = (0..p.len())
                         .map(|i| if all_floats { format!("$f{}", 2 * i) } else { format!("$v{i}") })
                         .collect();
-                    Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
+                    Out::pieces(format!("{} in registers", what(&sig.ret)), types.size(&sig.ret), p, places)
                 }
                 (Class::Pieces(p), _) => {
                     let places = p
@@ -679,7 +735,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                             if t.is_float() { format!("%d{}", 2 * d) } else { format!("%o{d}") }
                         })
                         .collect();
-                    Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
+                    Out::pieces(format!("{} in registers", what(&sig.ret)), types.size(&sig.ret), p, places)
                 }
                 (c, _) => out_of(c, &sig.ret, types, vec!["%o0".into()], false),
             };
@@ -749,7 +805,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                             }
                         })
                         .collect();
-                    Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
+                    Out::pieces(format!("{} in registers", what(&sig.ret)), types.size(&sig.ret), p, places)
                 }
                 c => out_of(c, &sig.ret, types, vec![int.into()], false),
             };
@@ -856,7 +912,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                             }
                         })
                         .collect();
-                    Out::pieces("aggregate in registers", types.size(&sig.ret), p, places)
+                    Out::pieces(format!("{} in registers", what(&sig.ret)), types.size(&sig.ret), p, places)
                 }
                 c => out_of(c, &sig.ret, types, vec!["r3".into()], false),
             };
@@ -926,7 +982,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
 /// register are in its doublewords.
 fn elfv2_out(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable: bool) -> Out {
     match c {
-        Class::Pieces(p) if !t.is_record() => {
+        Class::Pieces(p) if !t.is_record() && !t.is_int128() => {
             let class = if variable {
                 "floating point (variable: in its doubleword and in a float register)"
             } else {

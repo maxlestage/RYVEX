@@ -109,8 +109,12 @@ struct Program {
 }
 
 /// The programs of `tests/c` of ryvex-llvm that use what ryvex-c does not
-/// support (`__int128`, arrays of a length known only when the program runs).
-const UNSUPPORTED: &[&str] = &["int128.c", "vla.c"];
+/// support (arrays of a length known only when the program runs).
+const UNSUPPORTED: &[&str] = &["vla.c"];
+
+/// The programs that compute with `__int128`, which the targets of 32 bits
+/// do not have: refused there (see `int128_is_refused_on_32_bit_targets`).
+const WIDE_ONLY: &[&str] = &["int128_arith", "llvm-int128"];
 
 fn programs() -> Vec<Program> {
     let only = std::env::var("RYVEX_C_ONLY").unwrap_or_default();
@@ -558,6 +562,9 @@ fn support32(arch: Arch) -> Vec<u8> {
 /// `test_main` as it wants.
 fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDir) -> Result<String, String> {
     let name = t.arch.name();
+    if WIDE_ONLY.contains(&p.name.as_str()) {
+        return Ok(" skipped (no __int128 on a target of 32 bits)".into());
+    }
     let with_libc = p.reference == "clang";
     let runs =
         !LP64_ONLY.contains(&p.name.as_str()) && !(t.arch == Arch::Armv7 && WIDE_SHIFTS.contains(&p.name.as_str()));
@@ -667,13 +674,13 @@ fn c_programs_for_armv7() {
     programs_32(&ARMV7);
 }
 
-/// `__int128` is refused with a diagnostic, not miscompiled.
+/// `__int128` is refused with a diagnostic on the targets of 32 bits, as
+/// clang and GCC refuse it there, not miscompiled.
 #[test]
-fn unsupported_programs_are_refused() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-llvm/tests/c/int128.c");
-    if !path.exists() {
-        return;
+fn int128_is_refused_on_32_bit_targets() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/c/int128_arith.c");
+    for arch in [Arch::I686, Arch::Riscv32, Arch::Armv7] {
+        let e = ryvex_c::compile(&path, &Options::new(arch, Level::O0)).unwrap_err();
+        assert!(e.to_string().contains("__int128 is not supported on this target"), "{}: {e}", arch.name());
     }
-    let e = ryvex_c::compile(&path, &Options::new(Arch::X86_64, Level::O0)).unwrap_err();
-    assert!(e.to_string().contains("__int128 is not supported"), "{e}");
 }

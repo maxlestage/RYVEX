@@ -69,6 +69,7 @@ impl Writer<'_> {
                     IntKind::Long if self.llp64 => "long long",
                     IntKind::Long => "long",
                     IntKind::LongLong => "long long",
+                    IntKind::Int128 => "__int128",
                 };
                 if *signed { name.into() } else { format!("unsigned {name}") }
             }
@@ -259,6 +260,14 @@ impl Writer<'_> {
         let mixed = k.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995_1234_5678;
         match &leaf.ty {
             Type::Int(IntKind::Bool, _) => "1".into(),
+            // Its two halves; negative for odd numbers when signed, the
+            // highest bit set when not.
+            Type::Int(IntKind::Int128, signed) => {
+                let low = mixed.rotate_left(17) ^ k;
+                let high = if *signed && k.is_multiple_of(2) { mixed >> 1 } else { mixed | 1 << 63 };
+                let v = format!("((unsigned __int128){high:#x}ULL << 64 | {low:#x}ULL)");
+                if *signed { format!("((__int128){v})") } else { format!("({v})") }
+            }
             Type::Int(_, true) if leaf.width == Some(1) => "0".into(),
             Type::Int(_, signed) => {
                 let bits = leaf.width.unwrap_or_else(|| self.types.size(&leaf.ty) as u32 * 8);

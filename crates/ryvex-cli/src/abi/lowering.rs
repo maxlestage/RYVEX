@@ -369,7 +369,10 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, sparc: bool, i386:
             [] => Shape::Nothing,
             [p] if p.ty == LType::Ptr && p.attributes.contains("byval(") => Shape::StackCopy,
             _ if i386 && c.is_record() => Shape::StackCopy,
-            [p] if p.ty == LType::Ptr && c.is_record() => Shape::Reference,
+            [p] if p.ty == LType::Ptr && (c.is_record() || c.is_int128()) => Shape::Reference,
+            // An `__int128` is one `i128` of the IR, which the backend
+            // passes as its two doublewords.
+            [p] if p.ty == LType::Int(128) => Shape::Values(vec![Kind::Int; 2]),
             ps => {
                 let by_word = sparc && ps.iter().any(|p| p.attributes.contains("inreg"));
                 let parts: Vec<LType> = ps.iter().map(|p| p.ty.clone()).collect();
@@ -381,6 +384,8 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, sparc: bool, i386:
         Shape::Memory
     } else if ret == LType::Void {
         Shape::Nothing
+    } else if ret == LType::Int(128) {
+        Shape::Values(vec![Kind::Int; 2])
     } else {
         let by_word = sparc && head.contains("inreg");
         Shape::Values(values_of(&[ret], &sig.ret, types, &named, by_word))
@@ -446,6 +451,15 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
                 let need_i = values.len() - need_f;
                 let fits = need_i <= ints && need_f <= floats;
                 let none_left = (need_i == 0 || ints == 0) && (need_f == 0 || floats == 0);
+                // An `__int128` that finds no two registers is on the
+                // stack as its two doublewords, as the `i128` of clang, and
+                // leaves the registers to the parameters after it.
+                if t.is_int128() {
+                    if fits {
+                        ints -= need_i;
+                    }
+                    return shape_of(c);
+                }
                 ints -= need_i.min(ints);
                 floats -= need_f.min(floats);
                 if matches!(c, Class::Pieces(_)) && !fits && none_left {

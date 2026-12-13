@@ -499,6 +499,65 @@ fn variable_structures(m: Machine) {
     eprintln!("{}: {checks} checks, each in both directions at -O0 and -O2, against {clang}", m.name());
 }
 
+/// `__int128` on the targets of 64 bits: named and variable arguments at
+/// even and odd places, in registers and on the stack, and results, the
+/// two sides of `abi/int128.c`.
+fn wide_integers(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "int128.c", 120);
+    eprintln!("{}: {checks} checks of __int128, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_x86_64() {
+    wide_integers(X86_64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_aarch64() {
+    wide_integers(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_riscv64() {
+    wide_integers(RISCV64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_loongarch64() {
+    wide_integers(LOONGARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_ppc64le() {
+    wide_integers(PPC64LE);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_ppc64() {
+    wide_integers(PPC64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_mips64el() {
+    wide_integers(MIPS64EL);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_mips64() {
+    wide_integers(MIPS64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_s390x() {
+    wide_integers(S390X);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_int128_on_sparc64() {
+    wide_integers(SPARC64);
+}
+
 #[test]
 fn ryvex_c_and_clang_pass_variable_structures_on_x86_64() {
     variable_structures(X86_64);

@@ -13,6 +13,8 @@ const PAIR: &str = "struct dd { double a, b; }; struct dd two_doubles(struct dd 
 const THREE: &str = "struct lll { long a, b, c; }; struct lll three_longs(struct lll x, long n);";
 const MIXED: &str = "struct mix { int i; float f; double d; }; struct mix mixed(struct mix m, float f, char c);";
 const PRINTF: &str = "int say(const char *format, ...);";
+const WIDE: &str =
+    "__int128 f(long a, __int128 b, long c, long d, long e, long f2, __int128 g, int h, unsigned __int128 i);";
 /// AArch64: a packed structure of 13 bytes, in integer registers.
 const PACKED: &str = "struct __attribute__((packed)) pk { char c; int i; long long l; }; \
                       struct pk packed(struct pk a, int n, struct pk b);";
@@ -208,10 +210,52 @@ fn every_target_in_a_table() {
 }
 
 #[test]
+fn int128_travels_as_two_doublewords() {
+    has(
+        &explained("x86_64", WIDE, &[]),
+        &[
+            "p2      __int128           16 bytes, align 16  integer of 128 bits, as its two doublewords in registers: \
+             bytes 0-7 in rsi, bytes 8-15 in rdx",
+            "p7      __int128           16 bytes, align 16  integer of 128 bits, as its two doublewords on the stack, \
+             at a multiple of 16 bytes: 16 bytes at stack+16",
+            "p8      int                4 bytes, align 4    integer: stack+32",
+            "result  __int128           16 bytes, align 16  integer of 128 bits, as its two doublewords in registers: \
+             bytes 0-7 in rax, bytes 8-15 in rdx",
+        ],
+    );
+    has(&explained("aarch64", "void f(long a, __int128 b);", &[]), &["an even pair of registers: bytes 0-7 in x2"]);
+    has(
+        &explained("x86_64-windows", "__int128 f(__int128 b);", &[]),
+        &["by reference: the address of a copy the caller makes: rcx", "note: RYVEX does not pass this signature"],
+    );
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_int128() {
+    for target in ["x86_64", "aarch64", "riscv64", "s390x", "aarch64-macos"] {
+        let Some((out, code)) = check(target, WIDE) else { continue };
+        assert_eq!(code, Some(0), "{target}:\n{out}");
+        has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+        assert!(!out.contains("DIFFER") && !out.contains("FAILED"), "{target}:\n{out}");
+    }
+    // Windows on x86-64: the arguments by reference agree; clang returns
+    // an __int128 in xmm0, which RYVEX cannot, and the check says so.
+    let void = WIDE.replacen("__int128 f", "void f", 1);
+    if let Some((out, code)) = check("x86_64-windows", &void) {
+        assert_eq!(code, Some(0), "{out}");
+        assert!(!out.contains("DIFFER") && !out.contains("FAILED"), "{out}");
+    }
+    if let Some((out, code)) = check("x86_64-windows", "__int128 f(__int128 b);") {
+        assert_eq!(code, Some(1), "{out}");
+        has(&out, &["result: clang 1 value (integer), ryvex-c in memory (sret)", "cannot call abi_callee", "DISAGREE"]);
+    }
+}
+
+#[test]
 fn what_is_refused() {
-    let (_, err, code) = abi(&["-e", "__int128 f(__int128 a);"]);
+    let (_, err, code) = abi(&["--target", "i686", "-e", "__int128 f(__int128 a);"]);
     assert_eq!(code, Some(1));
-    assert!(err.contains("__int128 is not supported"), "{err}");
+    assert!(err.contains("__int128 is not supported on this target"), "{err}");
     let (_, err, code) = abi(&["-e", "int f();"]);
     assert_eq!(code, Some(1));
     assert!(err.contains("without a prototype"), "{err}");

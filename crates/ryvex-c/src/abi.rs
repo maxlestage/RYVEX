@@ -76,7 +76,9 @@
 //!   words; a structure of another size than 1, 2, 4 or 8 bytes is read
 //!   through the address its word holds.
 //!
-//! Every signature maps onto the convention: [`Sig::c_abi`] is always `None`.
+//! Every signature maps onto the convention but one that returns an
+//! `__int128`, which clang returns in xmm0 and the IR cannot: RYVEX returns
+//! it through a hidden pointer, and [`Sig::c_abi`] says so.
 //!
 //! # Windows on ARM64
 //!
@@ -255,6 +257,35 @@
 //! integer registers and the stack; `va_list` is a pointer. (clang leaves
 //! the `float` members of a structure among variable arguments in float
 //! registers, where `va_arg` does not look; GCC does as RYVEX.)
+//!
+//! # `__int128`
+//!
+//! The targets of 64 bits have it (those of 32 bits refuse the type). The
+//! IR has no integer of 128 bits: an `__int128` is two `i64`, its low and
+//! its high doublewords, in the order of its bytes in memory, as an
+//! argument and as a result ([`Class::Pieces`]); a result comes in two
+//! registers (rax and rdx, x0 and x1, a0 and a1...) but on s390x and
+//! Windows on x86-64.
+//! Where the two travel:
+//!
+//! - x86-64 System V: two registers, or the whole value on the stack at a
+//!   multiple of 16 bytes when fewer than two are left; the registers left
+//!   still take the later arguments (the values are reordered,
+//!   [`Sig::order`], with [`Sig::pads`] in the holes);
+//! - AArch64 Linux and Windows: an even pair of x0 to x7, else the stack
+//!   at a multiple of 16 bytes, and no later argument takes a register;
+//!   macOS: any pair, the stack at a multiple of 16 bytes, variable
+//!   arguments too;
+//! - RISC-V 64 and LoongArch64: the next two places, the low half in a7 and
+//!   the high one on the stack when one register is left, both on the
+//!   stack at a multiple of 16 bytes; a variable one from an even register;
+//! - PowerPC64 and MIPS64: the next two doublewords, with no alignment;
+//! - SPARC64: an even pair of places (as GCC and clang 20; clang 18 takes
+//!   the next ones);
+//! - s390x: by the address of a copy, returned in memory; aligned to 8
+//!   bytes there, as clang lays it out;
+//! - Windows on x86-64: by the address of a copy; on ARM64, a variable one
+//!   from an even word ([`va_even`], where clang's caller puts it).
 
 use crate::types::{IntKind, Type, Types};
 use ryvex_codegen::{Arch, Os, Target};
@@ -455,7 +486,9 @@ pub struct Sig {
     pub doublewords: Vec<Option<usize>>,
     /// i686, RISC-V 32 and ARMv7: the bytes of the stack the named parameters
     /// take, the address of the result included, after which the variable
-    /// arguments are. 0 elsewhere.
+    /// arguments are. The same on RISC-V 64, LoongArch and macOS on Apple
+    /// Silicon, for the place of an `__int128` among the variable
+    /// arguments. 0 elsewhere.
     pub stack_bytes: u32,
 }
 
@@ -463,7 +496,7 @@ pub struct Sig {
 pub fn scalar(t: &Type) -> T {
     match t {
         Type::Int(k, _) => match k {
-            IntKind::Long | IntKind::LongLong => T::I64,
+            IntKind::Long | IntKind::LongLong | IntKind::Int128 => T::I64,
             _ => T::I32,
         },
         Type::Float => T::F32,
@@ -482,14 +515,15 @@ fn scalar_for(t: &Type, conv: Conv) -> T {
     }
 }
 
-/// The type in memory (and in values of the IR) of a scalar C type.
+/// The type in memory (and in values of the IR) of a scalar C type; that
+/// of each of the two words of an `__int128`.
 pub fn mem_type(t: &Type) -> T {
     match t {
         Type::Int(k, _) => match k {
             IntKind::Bool | IntKind::Char => T::I8,
             IntKind::Short => T::I16,
             IntKind::Int | IntKind::Long32 => T::I32,
-            IntKind::Long | IntKind::LongLong => T::I64,
+            IntKind::Long | IntKind::LongLong | IntKind::Int128 => T::I64,
         },
         Type::Float => T::F32,
         Type::Double(_) => T::F64,
@@ -1035,8 +1069,31 @@ pub fn classify(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Opti
     match t {
         Type::Void => (Class::Ignore, None),
         Type::Record(_) | Type::Array(..) => aggregate(t, conv, types, pass),
+        t if t.is_int128() => int128(conv, pass),
         t => (Class::Scalar(scalar_for(t, conv)), None),
     }
+}
+
+/// The class of an `__int128`: by the address of a copy on s390x, and as
+/// an argument on Windows on x86-64; elsewhere the two doublewords of its
+/// bytes, the high one first in big-endian as in memory. Windows returns
+/// one in xmm0, which the IR cannot say: the mapping returns it through a
+/// hidden pointer.
+fn int128(conv: Conv, pass: Pass) -> (Class, Option<String>) {
+    match (conv, pass) {
+        (Conv::S390x, _) | (Conv::Win64, Pass::Named | Pass::Variable) => (Class::Indirect, None),
+        (Conv::Win64, Pass::Result) => (Class::Indirect, Some("an __int128 result (in xmm0 on Windows)".into())),
+        _ => (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None),
+    }
+}
+
+/// Whether a value of this type is at an even place of the arguments, a
+/// multiple of 16 bytes on the stack, where a function with variable
+/// arguments of the targets whose `va_list` is a pointer reads it: an
+/// `__int128` on RISC-V, LoongArch, SPARC64, Windows on ARM64 and macOS on
+/// Apple Silicon.
+pub fn va_even(t: &Type, conv: Conv) -> bool {
+    t.is_int128() && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::V9 | Conv::WinArm64 | Conv::Apple64)
 }
 
 /// Maps a C signature onto the IR: the types of the arguments actually
@@ -1080,7 +1137,10 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     let (gprs, fprs) = arg_regs(conv);
     // The hidden pointer takes the first integer register, but x8 on AArch64.
     let (mut ni, mut nf) = (usize::from(sret && !conv.sret_apart()), 0usize);
+    // Words of the stack taken (AArch64).
+    let mut ns = 0usize;
     let mut split = false;
+    let mut wide_on_stack = false;
     let (mut classes, mut pads) = (vec![], vec![]);
     for p in params {
         let (mut c, w) = classify(p, conv, types, Pass::Named);
@@ -1089,7 +1149,18 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         }
         let mut pad = vec![];
         if matches!(conv, Conv::Aapcs64 | Conv::WinArm64) {
+            // An `__int128` takes an even pair of registers, or 16 bytes of
+            // the stack at a multiple of 16.
+            let wide = p.is_int128();
+            if wide && ni % 2 == 1 && ni + 3 <= gprs {
+                pad.push(T::I64);
+                ni += 1;
+            }
             c = whole_on_the_stack_a64(c, (&mut ni, &mut nf), &mut pad, types.size(p));
+            if wide && ni >= gprs && ns % 2 == 1 {
+                pad.push(T::I64);
+                ns += 1;
+            }
             ir_params.extend(&pad);
         }
         match &c {
@@ -1100,6 +1171,19 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
                     nf += 1;
                 } else if !t.is_float() && ni < gprs {
                     ni += 1;
+                } else {
+                    ns += 1;
+                }
+            }
+            // x86-64: an `__int128` that does not find two registers goes
+            // whole to the stack, and leaves them to the later arguments
+            // ([`sysv_int128_order`]).
+            Class::Pieces(pieces) if conv == Conv::SysV && p.is_int128() => {
+                ir_params.extend(pieces.iter().map(|x| x.0));
+                if ni + 2 <= gprs {
+                    ni += 2;
+                } else {
+                    wide_on_stack = true;
                 }
             }
             Class::Pieces(pieces) => {
@@ -1112,15 +1196,18 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
                 split |= !fits && !none_left;
                 for (t, _) in pieces {
                     ir_params.push(*t);
-                    if t.is_float() {
-                        nf += 1;
-                    } else {
-                        ni += 1;
+                    let n = if t.is_float() { &mut nf } else { &mut ni };
+                    if *n >= if t.is_float() { fprs } else { gprs } {
+                        ns += 1;
                     }
+                    *n += 1;
                 }
             }
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => {
                 ir_params.push(T::Ptr);
+                if ni >= gprs {
+                    ns += 1;
+                }
                 ni += 1;
             }
         }
@@ -1128,7 +1215,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         pads.push(pad);
     }
     let named_values = ir_params.len() - usize::from(sret);
-    Sig {
+    let mut sig = Sig {
         pads,
         params: classes,
         ret: ret_class,
@@ -1142,7 +1229,83 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         order: vec![],
         doublewords: vec![],
         stack_bytes: 0,
+    };
+    if wide_on_stack {
+        sysv_int128_order(params, &mut sig);
     }
+    sig
+}
+
+/// x86-64: an `__int128` that does not find two integer registers is
+/// whole on the stack, at a multiple of 16 bytes, and the integer
+/// registers left go to the later arguments. The backend gives the
+/// registers to the values in order, then the stack: the values are put
+/// in another order ([`Sig::order`]), those in registers first, then those
+/// on the stack in their order there, with values the callee ignores
+/// ([`Sig::pads`]) in the hole before such an `__int128` and in the
+/// registers no argument takes.
+fn sysv_int128_order(params: &[Type], sig: &mut Sig) {
+    let (gprs, fprs) = arg_regs(Conv::SysV);
+    // Each value in the order of the parameters, and its word of the stack
+    // (`None`: in a register).
+    let mut values: Vec<(T, Option<usize>)> = vec![];
+    if sig.sret {
+        values.push((T::Ptr, None));
+    }
+    let (mut ni, mut nf, mut ns) = (usize::from(sig.sret), 0usize, 0usize);
+    let mut pads: Vec<Vec<T>> = vec![vec![]; params.len()];
+    let mut fill_at = None;
+    let mut fill_index = 0;
+    for (i, (p, c)) in params.iter().zip(&sig.params).enumerate() {
+        let kinds: Vec<T> = match c {
+            Class::Ignore => vec![],
+            Class::Scalar(t) => vec![*t],
+            Class::Pieces(pieces) => pieces.iter().map(|x| x.0).collect(),
+            Class::Indirect | Class::Narrow(_) | Class::Right(_) => vec![T::Ptr],
+        };
+        if p.is_int128() && ni + 2 > gprs {
+            if fill_at.is_none() {
+                fill_at = Some(i);
+                fill_index = values.len();
+            }
+            if ns % 2 == 1 {
+                pads[i].push(T::I64);
+                values.push((T::I64, Some(ns)));
+                ns += 1;
+            }
+            values.push((T::I64, Some(ns)));
+            values.push((T::I64, Some(ns + 1)));
+            ns += 2;
+            continue;
+        }
+        for t in kinds {
+            let (n, limit) = if t.is_float() { (&mut nf, fprs) } else { (&mut ni, gprs) };
+            if *n < limit {
+                *n += 1;
+                values.push((t, None));
+            } else {
+                values.push((t, Some(ns)));
+                ns += 1;
+            }
+        }
+    }
+    let Some(f) = fill_at else { return };
+    // The registers no argument takes, before the stack.
+    let fill = gprs - ni;
+    pads[f].splice(0..0, std::iter::repeat_n(T::I64, fill));
+    values.splice(fill_index..fill_index, std::iter::repeat_n((T::I64, None), fill));
+    let mut at: Vec<usize> = (0..values.len()).collect();
+    at.sort_by_key(|&k| match values[k].1 {
+        None => (0, k),
+        Some(w) => (1, w),
+    });
+    let mut order = vec![0; values.len()];
+    for (place, &k) in at.iter().enumerate() {
+        order[k] = place;
+    }
+    sig.ir_params = at.iter().map(|&k| values[k].0).collect();
+    sig.pads = pads;
+    sig.order = order;
 }
 
 /// AAPCS64 for a structure whose pieces do not all find a register of
@@ -1190,13 +1353,38 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
     let (mut ni, mut nf, mut ns) = (usize::from(sret), 0usize, 0usize);
     let positions = matches!(conv, Conv::N64 | Conv::Elfv2 | Conv::V9);
     let mut doublewords: Vec<Option<usize>> = if sret { vec![Some(0)] } else { vec![] };
-    let mut classes = vec![];
+    let (mut classes, mut pads) = (vec![], vec![]);
     for (i, p) in params.iter().enumerate() {
         let variable = named.is_some_and(|n| i >= n);
         let (mut c, w) = classify(p, conv, types, if variable { Pass::Variable } else { Pass::Named });
         if why.is_none() {
             why = w;
         }
+        // An `__int128`: at an even place on SPARC64, and on RISC-V and
+        // LoongArch when it is a variable argument; there, at a multiple of
+        // 16 bytes on the stack when no register is left for it.
+        let mut pad = vec![];
+        if p.is_int128() {
+            match conv {
+                Conv::V9 if ni % 2 == 1 => {
+                    pad.push(T::I64);
+                    ni += 1;
+                }
+                Conv::La64 | Conv::Lp64d => {
+                    if variable && ni % 2 == 1 && ni < gprs {
+                        pad.push(T::I64);
+                        ni += 1;
+                    }
+                    if ni >= gprs && ns % 2 == 1 {
+                        pad.push(T::I64);
+                        ns += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        ir.extend(&pad);
+        pads.push(pad);
         // An integer register, or a word of the stack.
         let integer = |ni: &mut usize, ns: &mut usize| {
             if positions || *ni < gprs {
@@ -1354,7 +1542,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
         }
     }
     Sig {
-        pads: vec![vec![]; classes.len()],
+        pads,
         params: classes,
         ret: ret_class,
         sret,
@@ -1366,7 +1554,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
         regs_used: (ni, nf),
         order,
         doublewords,
-        stack_bytes: 0,
+        stack_bytes: if matches!(conv, Conv::La64 | Conv::Lp64d) { 8 * ns as u32 } else { 0 },
     }
 }
 
@@ -2055,6 +2243,7 @@ pub fn arm_places(sig: &Sig) -> Vec<(T, ArmLoc)> {
 /// The Microsoft convention: one value for each argument.
 fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
     let (ret_class, ir_ret, extra_rets) = result(ret, Conv::Win64, types);
+    let c_abi = classify(ret, Conv::Win64, types, Pass::Result).1;
     let sret = ret_class == Class::Indirect;
     let mut ir_params = if sret { vec![T::Ptr] } else { vec![] };
     let mut classes = vec![];
@@ -2078,7 +2267,7 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
         ir_params,
         ir_ret,
         extra_rets,
-        c_abi: None,
+        c_abi,
         named_values,
         order: vec![],
         doublewords: vec![],
@@ -2092,9 +2281,14 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
 fn signature_win_arm64_variadic(params: &[Type], ret: &Type, types: &Types) -> Sig {
     let conv = Conv::WinArm64;
     let mut sig = signature(&[], ret, conv, types, None, false);
-    let mut classes = vec![];
+    let (mut classes, mut pads) = (vec![], vec![]);
     for p in params {
         let c = classify(p, conv, types, Pass::Variable).0;
+        // An `__int128` at an even place.
+        let odd = (sig.ir_params.len() - usize::from(sig.sret)) % 2 == 1;
+        let pad = if p.is_int128() && odd { vec![T::I64] } else { vec![] };
+        sig.ir_params.extend(&pad);
+        pads.push(pad);
         match &c {
             Class::Ignore => {}
             Class::Scalar(t) => sig.ir_params.push(if t.is_float() { T::I64 } else { *t }),
@@ -2105,7 +2299,7 @@ fn signature_win_arm64_variadic(params: &[Type], ret: &Type, types: &Types) -> S
     }
     sig.named_values = sig.ir_params.len() - usize::from(sig.sret);
     sig.regs_used = (sig.named_values.min(8), 0);
-    sig.pads = vec![vec![]; classes.len()];
+    sig.pads = pads;
     sig.params = classes;
     sig
 }
@@ -2121,11 +2315,15 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
     let (mut classes, mut pads) = (vec![], vec![]);
     let mut named_values = 0;
     let mut regs_used = (0, 0);
+    // The bytes of the stack taken, and those the named parameters take.
+    let mut stack = 0u32;
+    let mut named_stack = None;
     for (i, p) in params.iter().enumerate() {
         let mut pad = vec![];
         if named == Some(i) {
             named_values = ir_params.len() - usize::from(sret);
             regs_used = (ni, nf);
+            named_stack = Some(stack);
             if fill {
                 pad.extend(std::iter::repeat_n(T::I64, 8 - ni));
                 pad.extend(std::iter::repeat_n(T::F64, 8 - nf));
@@ -2133,6 +2331,9 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
         }
         let variable = named.is_some_and(|n| i >= n);
         let mut c = classify(p, conv, types, if variable { Pass::Variable } else { Pass::Named }).0;
+        // Each value on the stack at a multiple of its size.
+        let on_stack = |stack: &mut u32, t: T| *stack = stack.next_multiple_of(t.bytes()) + t.bytes();
+        let mut in_regs = true;
         match &mut c {
             Class::Ignore => {}
             // A variable argument: 8 bytes of stack.
@@ -2140,15 +2341,20 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
                 if !t.is_float() && *t != T::Ptr {
                     *t = T::I64;
                 }
+                in_regs = false;
             }
-            _ if variable => {}
-            Class::Scalar(t) if t.is_float() => nf = (nf + 1).min(8),
+            _ if variable => in_regs = false,
+            Class::Scalar(t) if t.is_float() => {
+                in_regs = nf < 8;
+                nf = (nf + 1).min(8);
+            }
             Class::Scalar(t) => {
                 if ni < 8 {
                     ni += 1;
                 } else {
                     // On the stack: its own size.
                     *t = mem_type(p);
+                    in_regs = false;
                 }
             }
             Class::Pieces(pieces) => {
@@ -2160,9 +2366,26 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
                     // Whole on the stack, and its registers stay unused.
                     pad.extend(std::iter::repeat_n(if float { T::F64 } else { T::I64 }, 8 - *n));
                     *n = 8;
+                    in_regs = false;
                 }
             }
-            Class::Indirect | Class::Narrow(_) | Class::Right(_) => ni = (ni + 1).min(8),
+            Class::Indirect | Class::Narrow(_) | Class::Right(_) => {
+                in_regs = ni < 8;
+                ni = (ni + 1).min(8);
+            }
+        }
+        if !in_regs {
+            // An `__int128` on the stack is at a multiple of 16 bytes.
+            if p.is_int128() && stack.next_multiple_of(8) % 16 == 8 {
+                pad.push(T::I64);
+                on_stack(&mut stack, T::I64);
+            }
+            match &c {
+                Class::Scalar(t) => on_stack(&mut stack, *t),
+                Class::Pieces(pieces) => pieces.iter().for_each(|x| on_stack(&mut stack, x.0)),
+                Class::Indirect | Class::Narrow(_) | Class::Right(_) => on_stack(&mut stack, T::Ptr),
+                Class::Ignore => {}
+            }
         }
         ir_params.extend(&pad);
         match &c {
@@ -2191,7 +2414,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
         regs_used,
         order: vec![],
         doublewords: vec![],
-        stack_bytes: 0,
+        stack_bytes: named_stack.unwrap_or(stack),
     }
 }
 
@@ -2251,6 +2474,27 @@ impl Slots {
             }
         }
         None
+    }
+
+    /// The places of the two doublewords of an `__int128`: two integer
+    /// registers, an even pair on AArch64; else 16 bytes of the stack at a
+    /// multiple of 16, and on AArch64 no later argument takes an integer
+    /// register (on x86-64 they may).
+    pub fn int128(&mut self) -> [Slot; 2] {
+        let gprs = arg_regs(self.conv).0;
+        if self.conv.sret_apart() {
+            self.gprs = self.gprs.next_multiple_of(2).min(gprs);
+        }
+        if self.gprs + 2 <= gprs {
+            self.gprs += 2;
+            return [Slot::Gpr(self.gprs - 2), Slot::Gpr(self.gprs - 1)];
+        }
+        if self.conv.sret_apart() {
+            self.gprs = gprs;
+        }
+        self.words = self.words.next_multiple_of(2);
+        let first = self.stack(2);
+        [Slot::Stack(first), Slot::Stack(first + 1)]
     }
 
     /// Takes `n` words of the stack: the index of the first.
@@ -2313,6 +2557,10 @@ pub struct Words {
     /// The size of that area, and where `va_start` points in it.
     pub size: u32,
     pub start: u32,
+    /// Whether the first word is at an odd place of the arguments, see
+    /// [`va_even`]: the area is then aligned to 16 bytes and the first word
+    /// 8 bytes into it.
+    pub odd: bool,
 }
 
 /// The signature of the IR of a function with variable arguments on the
@@ -2358,7 +2606,8 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
         let mut params = named.ir_params.clone();
         params.extend(std::iter::repeat_n(T::I32, count));
         let (start, size) = (layout[0], layout[count - 1] + 4);
-        return Words { params, first: values, count, order: (0..values).collect(), word: T::I32, layout, size, start };
+        let order = (0..values).collect();
+        return Words { params, first: values, count, order, word: T::I32, layout, size, start, odd: false };
     }
     if conv == Conv::Elfv2 {
         let first = named.regs_used.0;
@@ -2370,8 +2619,31 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
         }
         let count = end - first;
         let layout = (0..count as u32).map(|i| 8 * i).collect();
-        return Words { params, first, count, order, word: T::I64, layout, size: 8 * count as u32, start: 0 };
+        return Words {
+            params,
+            first,
+            count,
+            order,
+            word: T::I64,
+            layout,
+            size: 8 * count as u32,
+            start: 0,
+            odd: false,
+        };
     }
+    // Whether the first word is at an odd place of the arguments (an odd
+    // register or word of the stack), which is then at an odd multiple of 8
+    // bytes in the area: `va_arg` finds an `__int128` at a multiple of 16
+    // there ([`va_even`]).
+    let odd = match conv {
+        Conv::La64 | Conv::Lp64d if named.regs_used.0 < 8 => named.regs_used.0 % 2 == 1,
+        Conv::La64 | Conv::Lp64d => named.stack_bytes / 8 % 2 == 1,
+        Conv::V9 => named.regs_used.0 % 2 == 1,
+        Conv::WinArm64 => (values - usize::from(named.sret)) % 2 == 1,
+        Conv::Apple64 => named.stack_bytes.div_ceil(8) % 2 == 1,
+        _ => false,
+    };
+    let skip = 8 * u32::from(odd);
     let mut v = named.ir_params.clone();
     if conv == Conv::Apple64 {
         v.extend(std::iter::repeat_n(T::I64, 8 - named.regs_used.0));
@@ -2389,7 +2661,7 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
             _ => 0,
         };
     v.extend(std::iter::repeat_n(T::I64, count));
-    let layout = (0..count as u32).map(|i| 8 * i).collect();
+    let layout = (0..count as u32).map(|i| skip + 8 * i).collect();
     Words {
         params: v,
         first,
@@ -2397,8 +2669,9 @@ pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
         order: (0..values).collect(),
         word: T::I64,
         layout,
-        size: 8 * count as u32,
-        start: 0,
+        size: skip + 8 * count as u32,
+        start: skip,
+        odd,
     }
 }
 
