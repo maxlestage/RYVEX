@@ -145,18 +145,27 @@ impl Writer<'_> {
     fn definition(&self, id: u32) -> String {
         let r = self.types.record(id);
         let name = self.record_name(id);
-        // Where the members would be with no attribute.
-        let mut natural = 0u64;
+        // Where the members would be with no attribute; unknown after a
+        // bit-field, whose units may share bytes.
+        let mut natural = Some(0u64);
         let mut packed = false;
         let mut aligned = vec![None; r.fields.len()];
         let mut max_align = 1;
         for (j, f) in r.fields.iter().enumerate() {
+            let align = self.types.align(&f.ty);
             if f.bits.is_some() {
+                // The type of a bit-field aligns its structure, unless packed.
+                if f.bits.is_some_and(|b| b.1 > 0) {
+                    max_align = max_align.max(align);
+                }
+                natural = None;
                 continue;
             }
-            let align = self.types.align(&f.ty);
             max_align = max_align.max(align);
-            let at = if r.union { 0 } else { natural.next_multiple_of(align) };
+            let Some(at) = natural.map(|n| if r.union { 0 } else { n.next_multiple_of(align) }) else {
+                natural = Some(f.offset + self.types.size(&f.ty));
+                continue;
+            };
             if f.offset < at {
                 packed = true;
             } else if f.offset > at {
@@ -167,7 +176,7 @@ impl Writer<'_> {
                 }
                 aligned[j] = Some(a);
             }
-            natural = f.offset + self.types.size(&f.ty);
+            natural = Some(f.offset + self.types.size(&f.ty));
         }
         // A packed structure whose members all are where they would be
         // anyway: only its alignment says so.

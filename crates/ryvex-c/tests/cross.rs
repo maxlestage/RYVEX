@@ -1,6 +1,6 @@
 //! C for Linux on AArch64, RISC-V, LoongArch64, PowerPC64 and MIPS64 (both
-//! byte orders), s390x and SPARC64, run under qemu, and on i686 (natively
-//! on an x86-64 host, else under qemu), RISC-V 32 and ARMv7:
+//! byte orders), s390x and SPARC64, run under qemu, and on x86-64 and i686
+//! (natively on an x86-64 host, else under qemu), RISC-V 32 and ARMv7:
 //!
 //! - the calling convention of each at work between ryvex-c and clang: the
 //!   two sides of `abi/abi.c` and of `abi/registers.c`, compiled by ryvex-c
@@ -11,6 +11,9 @@
 //! - the structures among variable arguments on x86-64 and AArch64, where
 //!   `va_list` is not a pointer: the two sides of `abi/variable.c` in the
 //!   same way, with the structures ryvex-c passes as the convention does;
+//! - packed structures by value, `abi/packed.c`, on every target but
+//!   SPARC64: on x86-64 those with a member out of its alignment go whole
+//!   on the stack (the class MEMORY);
 //! - what the headers and the predefined macros say of each target: the
 //!   byte order of `<endian.h>`, the sign of `char`, the sizes.
 //!
@@ -308,10 +311,11 @@ b0:
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
     }
 
-    /// The emulator that runs the programs; none for those of i686 on an
-    /// x86-64 Linux host, which runs them itself.
+    /// The emulator that runs the programs; none for those of x86-64 and
+    /// i686 on an x86-64 Linux host, which runs them itself.
     fn qemu(self) -> Option<&'static str> {
-        let native = self.arch == Arch::I686 && cfg!(all(target_arch = "x86_64", target_os = "linux"));
+        let native =
+            matches!(self.arch, Arch::X86_64 | Arch::I686) && cfg!(all(target_arch = "x86_64", target_os = "linux"));
         (!native).then_some(self.qemu)
     }
 
@@ -508,6 +512,44 @@ fn wide_integers(m: Machine) {
     eprintln!("{}: {checks} checks of __int128, each in both directions at -O0 and -O2, against {clang}", m.name());
 }
 
+/// Packed structures by value, the two sides of `abi/packed.c`: with
+/// members out of their alignment (the class MEMORY of x86-64), with every
+/// member in place, with bit-fields out of place, nested, of
+/// `#pragma pack`; first, with one register left, with none, after the
+/// float registers, as results and among variable arguments.
+fn packed_structures(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "packed.c", 400);
+    eprintln!(
+        "{}: {checks} checks of packed structures, each in both directions at -O0 and -O2, against {clang}",
+        m.name()
+    );
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_packed_structures_on_x86_64() {
+    packed_structures(X86_64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_packed_structures_on_aarch64() {
+    packed_structures(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_packed_structures_on_riscv64() {
+    packed_structures(RISCV64);
+}
+
+/// The same on the others but SPARC64, where clang leaves the floats of a
+/// structure among variable arguments in float registers.
+#[test]
+fn ryvex_c_and_clang_pass_packed_structures_on_the_other_targets() {
+    for m in [LOONGARCH64, PPC64LE, PPC64, MIPS64EL, MIPS64, S390X, I686, RISCV32, ARMV7] {
+        packed_structures(m);
+    }
+}
+
 #[test]
 fn ryvex_c_and_clang_pass_int128_on_x86_64() {
     wide_integers(X86_64);
@@ -581,6 +623,11 @@ fn ryvex_c_and_clang_pass_variable_structures_on_riscv32() {
 #[test]
 fn ryvex_c_and_clang_pass_variable_structures_on_armv7() {
     variable_structures(ARMV7);
+}
+
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_x86_64() {
+    calling_convention(X86_64);
 }
 
 #[test]

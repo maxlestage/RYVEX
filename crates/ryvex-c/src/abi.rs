@@ -21,12 +21,20 @@
 //! Where the IR cannot say what the C convention wants, the mapping is still
 //! consistent between functions compiled by RYVEX, and [`Sig::c_abi`] says
 //! why it does not match the C convention: the compiler then refuses calls
-//! to functions of other modules with that signature. Those cases are on
-//! x86-64: structures larger than 16 bytes or packed passed by value (they
-//! go on the stack in the C convention), and a structure of two pieces that
-//! would find only one register left (the C convention then puts it whole
-//! on the stack). A call of a function with variable arguments is not
-//! refused for them: it is made as below.
+//! to functions of other modules with that signature.
+//!
+//! On x86-64 an argument the C convention passes whole on the stack is
+//! there as in a call of clang: a structure of the class MEMORY (larger
+//! than 16 bytes, or packed with a member out of its alignment), and one of
+//! two pieces that finds a register for only one of them. It travels as
+//! the `i64` values of its bytes ([`Class::Stack`]), after the values that
+//! take the registers left, and the later arguments still take those
+//! registers: the values are put in another order ([`Sig::order`]) with
+//! values the callee ignores filling the integer registers no argument
+//! takes ([`Sig::pads`]), as for an `__int128` (below). What is left out
+//! there is such a structure aligned to more than 8 bytes. A structure of
+//! the class MEMORY is returned through a hidden pointer, as the
+//! convention has it.
 //!
 //! On AArch64 (Linux, and Windows but for functions with variable
 //! arguments) the mapping is the C convention: a packed structure of at
@@ -442,6 +450,9 @@ pub enum Class {
     Right(u32),
     /// An aggregate by the address of a copy.
     Indirect,
+    /// x86-64: an aggregate whole on the stack, as this number of `i64`
+    /// values that hold its bytes 8 by 8 (see [`signature`]).
+    Stack(u32),
 }
 
 /// A C signature mapped onto the IR.
@@ -716,11 +727,12 @@ pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static st
 }
 
 /// Whether the C convention passes an argument of this type whole on the
-/// stack, by value, where [`signature`] passes the address of a copy: on
-/// x86-64 the structures of the class MEMORY (more than 16 bytes, or
-/// packed), aligned to at most 8 bytes. The calls that give every register
-/// and stack word of a function with variable arguments put them there, and
-/// such a function reads them there.
+/// stack, by value, where [`classify`] gives [`Class::Indirect`]: on x86-64
+/// the structures of the class MEMORY (more than 16 bytes, or with a member
+/// out of its alignment), aligned to at most 8 bytes, which [`signature`]
+/// passes as [`Class::Stack`]. The calls that give every register and stack
+/// word of a function with variable arguments put them there, and such a
+/// function reads them there.
 pub fn whole_on_the_stack(t: &Type, conv: Conv, types: &Types) -> bool {
     conv == Conv::SysV
         && t.is_record()
@@ -926,17 +938,26 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             if size > 16 { (Class::Indirect, None) } else { (int_pieces(), None) }
         }
         Conv::SysV => {
+            // The class MEMORY: whole on the stack as an argument, which
+            // [`signature`] does for those aligned to at most 8 bytes.
             if size > 16 || packed {
-                return if ret {
+                return if ret || types.align(t) <= 8 {
                     (Class::Indirect, None)
                 } else {
-                    (Class::Indirect, Some("a structure larger than 16 bytes passed by value on x86-64".into()))
+                    let why = "a structure of the class MEMORY aligned to more than 8 bytes passed by value on x86-64";
+                    (Class::Indirect, Some(why.into()))
                 };
             }
+            // The bits of a bit-field are integers in every eightbyte they
+            // reach, which in a packed structure may be past the one of
+            // its unit.
+            let mut bits = vec![false; eightbytes as usize];
+            bit_field_eightbytes(t, 0, types, &mut bits);
             let pieces = (0..eightbytes)
                 .map(|i| {
                     let lo = i as u64 * 8;
-                    let sse = ls.iter().filter(|(_, o)| *o >= lo && *o < lo + 8).all(|(t, _)| t.is_float());
+                    let sse = !bits[i as usize]
+                        && ls.iter().filter(|(_, o)| *o >= lo && *o < lo + 8).all(|(t, _)| t.is_float());
                     (if sse { T::F64 } else { T::I64 }, i * 8)
                 })
                 .collect();
@@ -963,6 +984,37 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             // of its alignment makes no homogeneous aggregate.
             (int_pieces(), None)
         }
+    }
+}
+
+/// x86-64: marks the eightbytes of an aggregate (at `off` bytes in the one
+/// passed) that hold bits of a bit-field, of a width other than 0.
+fn bit_field_eightbytes(t: &Type, off: u64, types: &Types, out: &mut [bool]) {
+    match t {
+        Type::Record(id) => {
+            for f in &types.record(*id).fields {
+                match f.bits {
+                    Some((_, 0)) => {}
+                    Some((lo, width)) => {
+                        let first = 8 * (off + f.offset) + lo as u64;
+                        let last = first + width as u64 - 1;
+                        for e in first / 64..=last / 64 {
+                            if let Some(e) = out.get_mut(e as usize) {
+                                *e = true;
+                            }
+                        }
+                    }
+                    None => bit_field_eightbytes(&f.ty, off + f.offset, types, out),
+                }
+            }
+        }
+        Type::Array(e, n) => {
+            let size = types.size(e);
+            for i in 0..n.unwrap_or(0) {
+                bit_field_eightbytes(e, off + i * size, types, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1132,7 +1184,7 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         // A homogeneous aggregate of 3 or 4 floats on AArch64 is returned
         // in v0 to v3: the IR has that many results there.
         Class::Pieces(p) => (Some(p[0].0), p[1..].iter().map(|x| x.0).collect()),
-        Class::Indirect | Class::Narrow(_) | Class::Right(_) => (Some(T::Ptr), vec![]),
+        Class::Indirect | Class::Narrow(_) | Class::Right(_) | Class::Stack(_) => (Some(T::Ptr), vec![]),
     };
     let (gprs, fprs) = arg_regs(conv);
     // The hidden pointer takes the first integer register, but x8 on AArch64.
@@ -1143,7 +1195,23 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
     let mut wide_on_stack = false;
     let (mut classes, mut pads) = (vec![], vec![]);
     for p in params {
-        let (mut c, w) = classify(p, conv, types, Pass::Named);
+        let (mut c, mut w) = classify(p, conv, types, Pass::Named);
+        // x86-64: a structure of the class MEMORY, or one whose pieces do
+        // not all find a register of their kinds, whole on the stack.
+        if conv == Conv::SysV && types.align(p) <= 8 && p.is_record() {
+            let whole = match &c {
+                Class::Indirect => true,
+                Class::Pieces(pieces) => {
+                    let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
+                    ni + (pieces.len() - need_f) > gprs || nf + need_f > fprs
+                }
+                _ => false,
+            };
+            if whole {
+                c = Class::Stack(types.size(p).div_ceil(8) as u32);
+                w = None;
+            }
+        }
         if w.is_some() && why.is_none() {
             why = w;
         }
@@ -1185,6 +1253,10 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
                 } else {
                     wide_on_stack = true;
                 }
+            }
+            Class::Stack(words) => {
+                ir_params.extend(std::iter::repeat_n(T::I64, *words as usize));
+                wide_on_stack = true;
             }
             Class::Pieces(pieces) => {
                 let need_f = pieces.iter().filter(|p| p.0.is_float()).count();
@@ -1231,26 +1303,31 @@ pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: 
         stack_bytes: 0,
     };
     if wide_on_stack {
-        sysv_int128_order(params, &mut sig);
+        sysv_order(params, &mut sig);
     }
     sig
 }
 
 /// x86-64: an `__int128` that does not find two integer registers is
-/// whole on the stack, at a multiple of 16 bytes, and the integer
-/// registers left go to the later arguments. The backend gives the
-/// registers to the values in order, then the stack: the values are put
-/// in another order ([`Sig::order`]), those in registers first, then those
-/// on the stack in their order there, with values the callee ignores
-/// ([`Sig::pads`]) in the hole before such an `__int128` and in the
-/// registers no argument takes.
-fn sysv_int128_order(params: &[Type], sig: &mut Sig) {
+/// whole on the stack, at a multiple of 16 bytes, and so is a structure of
+/// [`Class::Stack`], at a multiple of 8; the registers left go to the later
+/// arguments. The backend gives the registers to the values in order, then
+/// the stack: the values are put in another order ([`Sig::order`]), those
+/// in registers first, then values the callee ignores ([`Sig::pads`]) in
+/// the integer registers no argument takes, then those on the stack in
+/// their order there, with a value the callee ignores in the hole before
+/// such an `__int128`.
+fn sysv_order(params: &[Type], sig: &mut Sig) {
+    /// Where a value goes: the rank of its place, then its index.
+    const REGISTER: usize = 0;
+    const FILL: usize = 1;
+    const STACK: usize = 2;
     let (gprs, fprs) = arg_regs(Conv::SysV);
-    // Each value in the order of the parameters, and its word of the stack
-    // (`None`: in a register).
-    let mut values: Vec<(T, Option<usize>)> = vec![];
+    // Each value in the order of the parameters, and its place: a register,
+    // one no argument takes, or a word of the stack.
+    let mut values: Vec<(T, (usize, usize))> = vec![];
     if sig.sret {
-        values.push((T::Ptr, None));
+        values.push((T::Ptr, (REGISTER, 0)));
     }
     let (mut ni, mut nf, mut ns) = (usize::from(sig.sret), 0usize, 0usize);
     let mut pads: Vec<Vec<T>> = vec![vec![]; params.len()];
@@ -1261,44 +1338,46 @@ fn sysv_int128_order(params: &[Type], sig: &mut Sig) {
             Class::Ignore => vec![],
             Class::Scalar(t) => vec![*t],
             Class::Pieces(pieces) => pieces.iter().map(|x| x.0).collect(),
+            Class::Stack(words) => vec![T::I64; *words as usize],
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => vec![T::Ptr],
         };
-        if p.is_int128() && ni + 2 > gprs {
+        let whole = matches!(c, Class::Stack(_)) || p.is_int128() && ni + 2 > gprs;
+        if whole {
             if fill_at.is_none() {
                 fill_at = Some(i);
                 fill_index = values.len();
             }
-            if ns % 2 == 1 {
+            if p.is_int128() && ns % 2 == 1 {
                 pads[i].push(T::I64);
-                values.push((T::I64, Some(ns)));
+                values.push((T::I64, (STACK, ns)));
                 ns += 1;
             }
-            values.push((T::I64, Some(ns)));
-            values.push((T::I64, Some(ns + 1)));
-            ns += 2;
+            for t in kinds {
+                values.push((t, (STACK, ns)));
+                ns += 1;
+            }
             continue;
         }
         for t in kinds {
             let (n, limit) = if t.is_float() { (&mut nf, fprs) } else { (&mut ni, gprs) };
             if *n < limit {
                 *n += 1;
-                values.push((t, None));
+                values.push((t, (REGISTER, 0)));
             } else {
-                values.push((t, Some(ns)));
+                values.push((t, (STACK, ns)));
                 ns += 1;
             }
         }
     }
     let Some(f) = fill_at else { return };
-    // The registers no argument takes, before the stack.
+    // The registers no argument takes, after those the arguments take and
+    // before the stack.
     let fill = gprs - ni;
     pads[f].splice(0..0, std::iter::repeat_n(T::I64, fill));
-    values.splice(fill_index..fill_index, std::iter::repeat_n((T::I64, None), fill));
+    values.splice(fill_index..fill_index, std::iter::repeat_n((T::I64, (FILL, 0)), fill));
     let mut at: Vec<usize> = (0..values.len()).collect();
-    at.sort_by_key(|&k| match values[k].1 {
-        None => (0, k),
-        Some(w) => (1, w),
-    });
+    // Stable: the registers keep the order of the parameters.
+    at.sort_by_key(|&k| values[k].1);
     let mut order = vec![0; values.len()];
     for (place, &k) in at.iter().enumerate() {
         order[k] = place;
@@ -1528,6 +1607,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
             Class::Scalar(t) => ir.push(*t),
             Class::Pieces(pieces) => ir.extend(pieces.iter().map(|x| x.0)),
             Class::Narrow(_) | Class::Right(_) => ir.push(T::I64),
+            Class::Stack(words) => ir.extend(std::iter::repeat_n(T::I64, *words as usize)),
             Class::Indirect => ir.push(T::Ptr),
         }
         classes.push(c);
@@ -1592,7 +1672,7 @@ fn result(ret: &Type, conv: Conv, types: &Types) -> (Class, Option<T>, Vec<T>) {
             (Class::Pieces(p), Some(first), rest)
         }
         Class::Right(n) => (Class::Right(n), Some(T::I64), vec![]),
-        Class::Indirect | Class::Narrow(_) => (Class::Indirect, Some(T::Ptr), vec![]),
+        Class::Indirect | Class::Narrow(_) | Class::Stack(_) => (Class::Indirect, Some(T::Ptr), vec![]),
     }
 }
 
@@ -1762,6 +1842,7 @@ fn signature_ilp32d(params: &[Type], ret: &Type, types: &Types, named: Option<us
             Class::Scalar(t) if variable && t.is_float() => vec![if *t == T::F32 { T::I32 } else { T::I64 }],
             Class::Scalar(t) => vec![*t],
             Class::Pieces(pieces) => pieces.iter().map(|x| x.0).collect(),
+            Class::Stack(words) => vec![T::I64; *words as usize],
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => vec![T::Ptr],
         };
         let mut pad = vec![];
@@ -2253,6 +2334,7 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
             Class::Ignore => {}
             Class::Scalar(t) => ir_params.push(*t),
             Class::Pieces(_) => ir_params.push(T::I64),
+            Class::Stack(words) => ir_params.extend(std::iter::repeat_n(T::I64, *words as usize)),
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => ir_params.push(T::Ptr),
         }
         classes.push(c);
@@ -2293,6 +2375,7 @@ fn signature_win_arm64_variadic(params: &[Type], ret: &Type, types: &Types) -> S
             Class::Ignore => {}
             Class::Scalar(t) => sig.ir_params.push(if t.is_float() { T::I64 } else { *t }),
             Class::Pieces(pieces) => sig.ir_params.extend(pieces.iter().map(|_| T::I64)),
+            Class::Stack(words) => sig.ir_params.extend(std::iter::repeat_n(T::I64, *words as usize)),
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => sig.ir_params.push(T::Ptr),
         }
         classes.push(c);
@@ -2369,6 +2452,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
                     in_regs = false;
                 }
             }
+            Class::Stack(_) => in_regs = false,
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => {
                 in_regs = ni < 8;
                 ni = (ni + 1).min(8);
@@ -2383,6 +2467,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
             match &c {
                 Class::Scalar(t) => on_stack(&mut stack, *t),
                 Class::Pieces(pieces) => pieces.iter().for_each(|x| on_stack(&mut stack, x.0)),
+                Class::Stack(words) => (0..*words).for_each(|_| on_stack(&mut stack, T::I64)),
                 Class::Indirect | Class::Narrow(_) | Class::Right(_) => on_stack(&mut stack, T::Ptr),
                 Class::Ignore => {}
             }
@@ -2392,6 +2477,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
             Class::Ignore => {}
             Class::Scalar(t) => ir_params.push(*t),
             Class::Pieces(pieces) => ir_params.extend(pieces.iter().map(|x| x.0)),
+            Class::Stack(words) => ir_params.extend(std::iter::repeat_n(T::I64, *words as usize)),
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => ir_params.push(T::Ptr),
         }
         classes.push(c);
@@ -2982,10 +3068,55 @@ mod tests {
         let big = rec(&mut t, vec![LONG, LONG, LONG]);
         let sig = signature(std::slice::from_ref(&big), &big, Conv::SysV, &t, None, false);
         assert!(sig.sret);
-        assert_eq!(sig.ir_params, [T::Ptr, T::Ptr]);
-        assert!(sig.c_abi.is_some());
+        // The class MEMORY: its three words on the stack, after values that
+        // fill the five integer registers the address of the result leaves.
+        assert_eq!(sig.params, [Class::Stack(3)]);
+        assert_eq!(sig.ir_params, [&[T::Ptr][..], &[T::I64; 5], &[T::I64; 3]].concat());
+        assert_eq!(sig.pads, [vec![T::I64; 5]]);
+        assert!(sig.order.is_empty() || sig.order.iter().enumerate().all(|(k, &i)| k == i));
+        assert!(sig.c_abi.is_none());
         let sig = signature(&[], &big, Conv::SysV, &t, None, false);
         assert!(sig.c_abi.is_none());
+        // A packed structure with a member out of its alignment is of the
+        // class MEMORY too; the integer after it takes the register it left.
+        let id = t.records.len() as u32;
+        t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        let members = vec![Member::new(Some("c".into()), Type::char_type(true)), Member::new(Some("i".into()), INT)];
+        t.layout(id, members, Packing { packed: true, ..Packing::default() });
+        let p5 = Type::Record(id);
+        assert_eq!(classify(&p5, Conv::SysV, &t, Pass::Named), (Class::Indirect, None));
+        let sig = signature(&[p5.clone(), LONG, p5.clone()], &p5, Conv::SysV, &t, None, false);
+        assert!(sig.sret && sig.c_abi.is_none());
+        assert_eq!(sig.params, [Class::Stack(1), Class::Scalar(T::I64), Class::Stack(1)]);
+        // The address of the result and the `long` in rdi and rsi, four
+        // values in the registers left, the two structures on the stack.
+        assert_eq!(sig.ir_params, [T::Ptr, T::I64, T::I64, T::I64, T::I64, T::I64, T::I64, T::I64]);
+        assert_eq!(sig.pads, [vec![T::I64; 4], vec![], vec![]]);
+        // In the order of the parameters: the address, the four values, the
+        // first structure, the `long`, the second structure.
+        assert_eq!(sig.order, [0, 2, 3, 4, 5, 6, 1, 7]);
+        // Two pieces with one integer register left: whole on the stack,
+        // and the `int` after it takes that register.
+        let pair = rec(&mut t, vec![LONG, LONG]);
+        let five = vec![LONG; 5];
+        let sig = signature(&[five.clone(), vec![pair, INT]].concat(), &Type::Void, Conv::SysV, &t, None, false);
+        assert!(sig.c_abi.is_none());
+        assert_eq!(sig.params[5], Class::Stack(2));
+        assert_eq!(sig.ir_params, [&[T::I64; 5][..], &[T::I32], &[T::I64; 2]].concat());
+        // Bit-fields reach the second eightbyte of a packed structure: an
+        // integer there, not a float.
+        let id = t.records.len() as u32;
+        t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        let members = vec![
+            Member::new(Some("a".into()), Type::char_type(true)),
+            Member { width: Some(20), ..Member::new(Some("b".into()), INT) },
+            Member::new(Some("c".into()), Type::char_type(true)),
+            Member { width: Some(40), ..Member::new(Some("d".into()), Type::Int(IntKind::LongLong, true)) },
+        ];
+        t.layout(id, members, Packing { packed: true, ..Packing::default() });
+        let bf = Type::Record(id);
+        assert_eq!(t.size(&bf), 10);
+        assert_eq!(classify(&bf, Conv::SysV, &t, Pass::Named).0, Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]));
     }
 
     #[test]

@@ -403,6 +403,7 @@ fn shape_of(c: &Class) -> Shape {
         Class::Scalar(t) => kinds([*t].into_iter()),
         Class::Pieces(p) => kinds(p.iter().map(|x| x.0)),
         Class::Narrow(_) | Class::Right(_) => Shape::Values(vec![Kind::Int]),
+        Class::Stack(_) => Shape::StackCopy,
         Class::Indirect => Shape::Reference,
     }
 }

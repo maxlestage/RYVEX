@@ -24,6 +24,20 @@ const LATE_FLOATS: &str = "struct f3 { float a, b, c; }; struct d3 { double a, b
                            struct f3 late(double, double, double, double, double, double, struct f3 x, int n, \
                            struct f3 y, float z, struct d3 w);";
 const FOUR_FLOATS: &str = "struct f4 { float a[2]; struct { float b, c; } d; }; struct f4 four(struct f4 x, long n);";
+/// x86-64: packed structures with members out of their alignment (the
+/// class MEMORY, whole on the stack while registers are left), one whose
+/// members are all in place (in registers), one whose bit-fields reach its
+/// second eightbyte.
+const PACKED_X86: &str = "typedef long long i64; struct __attribute__((packed)) pd { short a; double b; short c; }; \
+                          struct __attribute__((packed)) pf { char a; float b; }; \
+                          struct __attribute__((packed)) pa { int a; int b; }; \
+                          struct __attribute__((packed)) pb { signed char a; int b : 20; signed char c; i64 d : 40; }; \
+                          struct pd mixed(i64 a, i64 b, i64 c, struct pd x, i64 e, struct pf y, struct pa z, \
+                          double f, struct pb w, i64 g);";
+/// A structure of the class MEMORY aligned to 16 bytes, which RYVEX passes
+/// by reference on x86-64.
+const ALIGNED16: &str = "struct __attribute__((aligned(16))) a32 { long a, b, c; }; \
+                         struct a32 aligned(struct a32 x, long n);";
 
 /// `ryvex abi ARGS`: its standard output, its errors and its exit code.
 fn abi(args: &[&str]) -> (String, String, Option<i32>) {
@@ -74,17 +88,17 @@ fn two_doubles_travel_in_float_registers() {
 
 #[test]
 fn three_longs_go_to_memory() {
-    // x86-64: the class MEMORY, copied to the stack; RYVEX says it does
-    // otherwise.
+    // x86-64: the class MEMORY, copied to the stack, as RYVEX does.
+    let out = explained("x86_64", THREE, &[]);
     has(
-        &explained("x86_64", THREE, &[]),
+        &out,
         &[
             "aggregate of the class MEMORY: its bytes copied to the stack: 24 bytes at stack+0",
             "p2      long        8 bytes, align 8   integer: rsi",
             "address of the result in rdi",
-            "note: RYVEX does not pass this signature as the C convention does",
         ],
     );
+    assert!(!out.contains("note:"), "{out}");
     has(
         &explained("aarch64", THREE, &[]),
         &["by reference: the address of a copy the caller makes: x0", "result in x8"],
@@ -334,10 +348,67 @@ fn ryvex_c_and_clang_agree_on_arm64_packed_structures_and_late_floats() {
     }
 }
 
+/// x86-64: the packed structures with a member out of its alignment go to
+/// the stack, and the integers after them take the registers left; the
+/// others travel in registers.
+#[test]
+fn packed_structures_on_x86_64() {
+    let out = explained("x86_64", PACKED, &[]);
+    has(
+        &out,
+        &[
+            "p1      struct pk  13 bytes, align 1  aggregate of the class MEMORY: its bytes copied to the stack: \
+             13 bytes at stack+0",
+            "p2      int        4 bytes, align 4   integer: rsi",
+            "13 bytes at stack+16",
+            "the caller passes the address of the result in rdi, returned in rax",
+        ],
+    );
+    assert!(!out.contains("note:"), "{out}");
+    let out = explained("x86_64", PACKED_X86, &[]);
+    has(
+        &out,
+        &[
+            "p4      struct pd  12 bytes, align 1  aggregate of the class MEMORY: its bytes copied to the stack: \
+             12 bytes at stack+0",
+            "p5      long long  8 bytes, align 8   integer: r8",
+            "p6      struct pf  5 bytes, align 1   aggregate of the class MEMORY: its bytes copied to the stack: \
+             5 bytes at stack+16",
+            "p7      struct pa  8 bytes, align 1   aggregate in registers: bytes 0-7 in r9",
+            "p8      double     8 bytes, align 8   floating point: xmm0",
+            "p9      struct pb  10 bytes, align 1  aggregate on the stack: too few registers left for all of it: \
+             10 bytes at stack+24",
+            "p10     long long  8 bytes, align 8   integer: stack+40",
+        ],
+    );
+    assert!(!out.contains("note:"), "{out}");
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_packed_and_large_structures() {
+    // Run natively on x86-64 and under qemu elsewhere, each side by
+    // ryvex-c at -O0 and -O2 and by clang.
+    for target in ["x86_64", "aarch64", "riscv64"] {
+        for source in [PACKED, PACKED_X86, THREE] {
+            let Some((out, code)) = check(target, source) else { continue };
+            assert_eq!(code, Some(0), "{target}:\n{out}");
+            has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+            assert!(!out.contains("note:") && !out.contains("DIFFER") && !out.contains("FAILED"), "{target}:\n{out}");
+            if out.contains("not executed") {
+                eprintln!("{target}: linked only: {out}");
+                has(&out, &["the programs link"]);
+            } else {
+                has(&out, &["caller ryvex -O0  callee clang      ok", "ryvex-c and clang agree (executed"]);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_disagreement_is_found_and_announced() {
-    // ryvex-c passes three longs by reference on x86-64, and says so.
-    let Some((out, code)) = check("x86_64", THREE) else { return };
+    // ryvex-c passes a structure of the class MEMORY aligned to 16 bytes
+    // by reference on x86-64, and says so.
+    let Some((out, code)) = check("x86_64", ALIGNED16) else { return };
     assert_eq!(code, Some(1), "{out}");
     has(
         &out,

@@ -902,8 +902,14 @@ impl<'a> FnGen<'a> {
             .map(|i| self.push(Inst::Param(i), Some(self.func.params[i as usize])))
             .collect();
         // The values in the order of the parameters, where the convention
-        // has them in another (ELFv2).
-        let order = words.as_ref().map_or(&sig.order, |w| &w.order);
+        // has them in another (ELFv2; x86-64 with a structure or an
+        // `__int128` on the stack). A function with variable arguments that
+        // receives every register and stack word finds them itself.
+        let order = match &words {
+            Some(w) => &w.order,
+            None if fty.variadic => &vec![],
+            None => &sig.order,
+        };
         let incoming: Vec<Value> =
             if order.is_empty() { received.clone() } else { order.iter().map(|&i| received[i]).collect() };
         for (i, l) in def.locals.iter().enumerate() {
@@ -938,6 +944,13 @@ impl<'a> FnGen<'a> {
                     Class::Pieces(ps) => {
                         for (_, off) in ps {
                             self.store(incoming[k], slot, *off as i64);
+                            k += 1;
+                        }
+                    }
+                    // Its bytes, 8 by 8, into a slot of whole words.
+                    Class::Stack(words) => {
+                        for w in 0..*words {
+                            self.store(incoming[k], slot, 8 * w as i64);
                             k += 1;
                         }
                     }
@@ -1056,6 +1069,9 @@ impl<'a> FnGen<'a> {
                     } else {
                         self.locals[local] = self.received_whole(incoming, &mut slots, &lty, def.loc)?;
                     }
+                }
+                Class::Stack(_) => {
+                    self.locals[local] = self.received_whole(incoming, &mut slots, &lty, def.loc)?;
                 }
                 Class::Indirect if abi::whole_on_the_stack(&lty, self.conv, self.types) => {
                     self.locals[local] = self.received_whole(incoming, &mut slots, &lty, def.loc)?;
@@ -1389,7 +1405,7 @@ impl<'a> FnGen<'a> {
                 let v = self.right_from_memory(src, &e.ty, n);
                 self.term(Term::Ret(Some(v)));
             }
-            Class::Indirect | Class::Narrow(_) => {
+            Class::Indirect | Class::Narrow(_) | Class::Stack(_) => {
                 let src = self.mem(e)?;
                 let dst = self.sret.expect("a hidden pointer");
                 let size = self.size(&e.ty);
@@ -2435,6 +2451,16 @@ impl<'a> FnGen<'a> {
                     ir_args.push(x);
                 }
             }
+            Class::Stack(words) => {
+                let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
+                let size = self.size(t);
+                let tmp = self.slot(size.next_multiple_of(8), 8);
+                self.copy(tmp, 0, *src, 0, size, self.types.align(t));
+                for w in 0..*words {
+                    let x = self.load(T::I64, tmp, 8 * w as i64);
+                    ir_args.push(x);
+                }
+            }
             Class::Narrow(nt) => {
                 let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
                 let x = self.load(*nt, *src, 0);
@@ -2660,7 +2686,7 @@ impl<'a> FnGen<'a> {
                 self.store(v, tmp, 0);
                 RV::Mem(tmp)
             }
-            Class::Indirect | Class::Narrow(_) => RV::Mem(sret.expect("a slot for the result")),
+            Class::Indirect | Class::Narrow(_) | Class::Stack(_) => RV::Mem(sret.expect("a slot for the result")),
         })
     }
 
@@ -3157,7 +3183,7 @@ impl<'a> FnGen<'a> {
             Class::Pieces(ps) => (ps[0].0.is_float(), ps[0].0.bytes() as i64),
             Class::Narrow(t) => (false, t.bytes() as i64),
             Class::Right(n) => (false, *n as i64),
-            Class::Indirect => (false, 8),
+            Class::Indirect | Class::Stack(_) => (false, 8),
         };
         let (count, limit, first) = if float { (8, 4, 128) } else { (0, 5, 16) };
         let tmp = self.slot(8, 8);

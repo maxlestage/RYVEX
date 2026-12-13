@@ -404,6 +404,16 @@ impl Banks {
                 Out::on_stack("aggregate of the class MEMORY: its bytes copied to the stack", place, size)
             }
             Class::Indirect => Out::by_reference(self.integer(T::Ptr)),
+            // x86-64: of the class MEMORY, or without the registers it
+            // wants; the registers left stay for the later arguments.
+            Class::Stack(_) => {
+                let place = self.stack.take(size.next_multiple_of(8), types.align(t).max(8));
+                let class = match abi::classify(t, self.conv, types, Pass::Named).0 {
+                    Class::Indirect => "aggregate of the class MEMORY: its bytes copied to the stack",
+                    _ => "aggregate on the stack: too few registers left for all of it",
+                };
+                Out::on_stack(class, place, size)
+            }
         }
     }
 
@@ -535,7 +545,7 @@ impl Banks {
             Class::Narrow(_) | Class::Right(_) => {
                 (Out::pieces("aggregate as an integer", size, &[(T::I64, 0)], vec![(self.ret_gpr)(0, T::I64)]), false)
             }
-            Class::Indirect => {
+            Class::Indirect | Class::Stack(_) => {
                 let reg = match self.sret_apart {
                     Some(r) => r.to_string(),
                     None => self.gpr.take(T::Ptr).unwrap_or_default(),
@@ -582,6 +592,7 @@ fn values(c: &Class) -> Vec<(T, Option<u32>)> {
         Class::Scalar(t) => vec![(*t, None)],
         Class::Pieces(p) => p.iter().map(|(t, o)| (*t, Some(*o))).collect(),
         Class::Narrow(_) | Class::Right(_) => vec![(T::I64, None)],
+        Class::Stack(words) => (0..*words).map(|w| (T::I64, Some(8 * w))).collect(),
         Class::Indirect => vec![(T::Ptr, None)],
     }
 }
@@ -606,6 +617,10 @@ fn out_of(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable_ints
         }
         Class::Narrow(_) | Class::Right(_) => {
             Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], places)
+        }
+        Class::Stack(words) => {
+            let words: Vec<(T, u32)> = (0..*words).map(|w| (T::I64, 8 * w)).collect();
+            Out::pieces("aggregate on the stack", size, &words, places)
         }
         Class::Indirect => Out::by_reference(places.into_iter().next().unwrap_or_default()),
     }
