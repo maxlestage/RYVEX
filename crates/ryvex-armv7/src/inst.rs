@@ -255,6 +255,13 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// The 64 bits of the signed product.
+    Smull {
+        lo: Reg,
+        hi: Reg,
+        a: Reg,
+        b: Reg,
+    },
     Ext {
         op: Ext,
         dst: Reg,
@@ -471,7 +478,7 @@ impl MachInst for Inst {
                 f(b, Use);
                 f(dst, Def)
             }
-            Inst::Umull { lo, hi, a, b } => {
+            Inst::Umull { lo, hi, a, b } | Inst::Smull { lo, hi, a, b } => {
                 f(a, Use);
                 f(b, Use);
                 f(lo, Def);
@@ -873,11 +880,13 @@ impl Asm {
                 self.word(enc_dp(*cond, if *neg { 11 } else { 10 }, true, r(a), 0, enc_op2(*b)))
             }
             Inst::Mul { dst, a, b } => self.word(0xe000_0090 | (n(r(dst)) << 16) | (n(r(b)) << 8) | n(r(a))),
-            Inst::Umull { lo, hi, a, b } => {
+            Inst::Umull { lo, hi, a, b } | Inst::Smull { lo, hi, a, b } => {
                 let (lo, hi) = (r(lo), r(hi));
-                // Both halves are read after, so never given one register.
+                // Both halves are written by one instruction, so never
+                // given one register.
                 assert_ne!(lo, hi, "umull into one register");
-                self.word(0xe080_0090 | (n(hi) << 16) | (n(lo) << 12) | (n(r(b)) << 8) | n(r(a)))
+                let base = if matches!(inst, Inst::Smull { .. }) { 0xe0c0_0090 } else { 0xe080_0090 };
+                self.word(base | (n(hi) << 16) | (n(lo) << 12) | (n(r(b)) << 8) | n(r(a)))
             }
             Inst::Ext { op, dst, src } => {
                 let base = match op {
@@ -1091,6 +1100,7 @@ mod tests {
         assert_eq!(one(Inst::MovCond { cond: Cond::Lt, dst: reg(0), src: Op2::Imm(1) }), [0xb3a0_0001]); // movlt r0, #1
         assert_eq!(one(Inst::Mul { dst: reg(0), a: reg(1), b: reg(2) }), [0xe000_0291]); // mul r0, r1, r2
         assert_eq!(one(Inst::Umull { lo: reg(0), hi: reg(1), a: reg(2), b: reg(3) }), [0xe081_0392]); // umull r0, r1, r2, r3
+        assert_eq!(one(Inst::Smull { lo: reg(0), hi: reg(1), a: reg(2), b: reg(3) }), [0xe0c1_0392]); // smull r0, r1, r2, r3
         assert_eq!(one(Inst::Ext { op: Ext::Sxth, dst: reg(0), src: reg(1) }), [0xe6bf_0071]); // sxth r0, r1
         assert_eq!(one(Inst::Sat { signed: true, bits: 8, dst: reg(0), src: reg(1) }), [0xe6a7_0011]); // ssat r0, #8, r1
         assert_eq!(one(Inst::Sat { signed: false, bits: 16, dst: reg(0), src: reg(1) }), [0xe6f0_0011]); // usat r0, #16, r1

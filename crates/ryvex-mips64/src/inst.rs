@@ -132,6 +132,14 @@ pub enum AluOp {
     Mul,
     /// `dmult` then `mflo`: the low 64 bits of the product.
     Dmul,
+    /// `mult` or `multu` then `mfhi`: the high 32 bits of the product of
+    /// two numbers of 32 bits (sign-extended in their registers), signed or
+    /// unsigned, sign-extended.
+    Mulh,
+    Mulhu,
+    /// `dmult` or `dmultu` then `mfhi`: the high 64 bits of the product.
+    Dmulh,
+    Dmulhu,
 }
 
 /// Integer operations with an immediate: 16 signed bits for additions and
@@ -668,7 +676,10 @@ const DSRLV: u32 = 0x16;
 const DSRAV: u32 = 0x17;
 const DIV: u32 = 0x1a;
 const DIVU: u32 = 0x1b;
+const MULT: u32 = 0x18;
+const MULTU: u32 = 0x19;
 const DMULT: u32 = 0x1c;
+const DMULTU: u32 = 0x1d;
 const DDIV: u32 = 0x1e;
 const DDIVU: u32 = 0x1f;
 const ADDU: u32 = 0x21;
@@ -899,6 +910,16 @@ impl Asm {
             AluOp::Dmul => {
                 self.word(enc_r(DMULT, a, b, 0, 0));
                 return self.word(enc_r(MFLO, 0, 0, rd, 0));
+            }
+            AluOp::Mulh | AluOp::Mulhu | AluOp::Dmulh | AluOp::Dmulhu => {
+                let mult = match op {
+                    AluOp::Mulh => MULT,
+                    AluOp::Mulhu => MULTU,
+                    AluOp::Dmulh => DMULT,
+                    _ => DMULTU,
+                };
+                self.word(enc_r(mult, a, b, 0, 0));
+                return self.word(enc_r(MFHI, 0, 0, rd, 0));
             }
         };
         self.word(enc_r(funct, a, b, rd, 0))

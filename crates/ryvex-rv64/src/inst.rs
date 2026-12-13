@@ -100,6 +100,8 @@ pub enum AluOp {
     /// The upper half of the unsigned product (RISC-V 32 multiplies the
     /// halves of 64-bit integers with it).
     Mulhu,
+    /// The upper half of the signed product.
+    Mulh,
     Addw,
     Subw,
     Sllw,
@@ -124,6 +126,7 @@ impl AluOp {
             AluOp::And => (0x33, 7, 0),
             AluOp::Mul => (0x33, 0, 1),
             AluOp::Mulhu => (0x33, 3, 1),
+            AluOp::Mulh => (0x33, 1, 1),
             AluOp::Addw => (0x3b, 0, 0),
             AluOp::Subw => (0x3b, 0, 0x20),
             AluOp::Sllw => (0x3b, 1, 0),
@@ -1163,6 +1166,10 @@ mod tests {
         assert_eq!(enc_j(ZERO, 0), 0x0000_006f); // j .
         assert_eq!(enc_u(0x37, A0, 1), 0x0000_1537); // lui a0, 1
         assert_eq!(enc_i(0x13, SP, 0, SP, -16), 0xff01_0113); // addi sp, sp, -16
+        let (op, f3, f7) = AluOp::Mulh.code();
+        assert_eq!(enc_r(op, A0, f3, A1, A2, f7), 0x02c5_9533); // mulh a0, a1, a2
+        let (op, f3, f7) = AluOp::Mulhu.code();
+        assert_eq!(enc_r(op, A0, f3, A1, A2, f7), 0x02c5_b533); // mulhu a0, a1, a2
     }
 
     fn b_offset(w: u32) -> i32 {

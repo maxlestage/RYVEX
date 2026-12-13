@@ -327,11 +327,12 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         // rbp is where rsp was before the frame was taken.
         unwind.save(asm.code.len(), frame.saved[n], (frame.size as i32 + frame.saved_offset(n)) as u32);
     }
+    let (heads, branches) = crate::layout(&lowered.code.blocks);
     for (bi, block) in lowered.code.blocks.iter().enumerate() {
-        asm.block_at[bi] = asm.code.len();
+        asm.start_block(bi, heads[bi]);
         let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-        for inst in &block.insts {
-            asm.emit(inst, &frame, next);
+        for i in 0..block.insts.len() {
+            asm.emit_in_block(&block.insts, i, &frame, next, branches);
         }
     }
     asm.finish();

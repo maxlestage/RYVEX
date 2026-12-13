@@ -145,12 +145,13 @@ fn compile_function_unwind(
         asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), 16 + 8 * (i as u32 + 1))));
     }
     let mut map = Recorder::new();
+    let (heads, branches) = layout(&lowered.code.blocks);
     for (bi, block) in lowered.code.blocks.iter().enumerate() {
-        asm.block_at[bi] = asm.code.len();
+        asm.start_block(bi, heads[bi]);
         let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-        for (i, inst) in block.insts.iter().enumerate() {
+        for i in 0..block.insts.len() {
             map.at(block, i, asm.code.len());
-            asm.emit(inst, &frame, next);
+            asm.emit_in_block(&block.insts, i, &frame, next, branches);
         }
         map.at(block, block.insts.len(), asm.code.len());
     }
@@ -187,6 +188,20 @@ fn compile_function_unwind(
     let compiled =
         CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
     Ok((compiled, unwind))
+}
+
+/// The layout of the code of a function, as this thread compiles it (see
+/// [`ryvex_codegen::layout`]): which blocks are the heads of loops, to be
+/// aligned to 16 bytes, and whether jumps keep off the boundaries of 32
+/// bytes.
+fn layout(blocks: &[regalloc::VBlock<Inst>]) -> (Vec<bool>, bool) {
+    let layout = ryvex_codegen::layout::current();
+    let heads = if layout.loops {
+        ryvex_codegen::layout::loop_heads(blocks.len(), |b| blocks[b].succs.clone())
+    } else {
+        vec![false; blocks.len()]
+    };
+    (heads, layout.branches)
 }
 
 /// The symbols a module defines, functions and data.
@@ -362,6 +377,51 @@ b4:
         assert_eq!(u.calls[0], CallSite { start: u.calls[0].start, end: u.calls[0].start + 5, pad: Some(0) });
         assert_eq!(u.personality.as_deref(), Some("__gxx_personality_v0"));
         assert_eq!(u.types, [None]);
+    }
+
+    /// The head of a loop, which its last block jumps back to, starts at a
+    /// multiple of 16 bytes after NOPs, unless the layout is plain (-O0).
+    #[test]
+    fn heads_of_loops_are_aligned() {
+        use ryvex_codegen::layout::{self, Layout};
+        let f = ryvex_ir::parse::function(
+            "fn @sum(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v5:i64 = iconst 1
+  jump b1
+b1:
+  v2:i64 = phi [b0: v1], [b2: v4]
+  v3:i8 = icmp slt v2, v0
+  br v3, b2, b3
+b2:
+  v4:i64 = add v2, v5
+  jump b1
+b3:
+  ret v2
+}",
+        )
+        .unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let compile = |l: Layout| layout::with(l, || compile_function(&f).unwrap().code);
+        let loops = Layout { loops: true, branches: false };
+        let (plain, aligned) = (compile(Layout::PLAIN), compile(loops));
+        assert!(aligned.len() > plain.len() && aligned.len() < plain.len() + 16);
+        // The jump back: `jmp rel32` to a place before it, a multiple of 16,
+        // after the NOPs.
+        let back = |code: &[u8]| {
+            (0..code.len() - 4).rev().find_map(|at| {
+                let rel = i32::from_le_bytes(code[at + 1..at + 5].try_into().unwrap());
+                let target = at as i64 + 5 + rel as i64;
+                (code[at] == 0xe9 && rel < 0 && target >= 0).then_some(target as usize)
+            })
+        };
+        let head = back(&aligned).expect("a jump back");
+        assert_eq!(head % 16, 0, "{aligned:x?}");
+        let pad = aligned.len() - plain.len();
+        assert!(matches!(aligned[head - pad..head], [0x90] | [0x66, ..] | [0x0f, 0x1f, ..]), "{aligned:x?}");
+        assert_eq!(back(&plain), Some(head - pad));
     }
 
     /// Every function of an object for Linux has its entry in `.eh_frame`;

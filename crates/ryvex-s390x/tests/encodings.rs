@@ -180,6 +180,7 @@ fn instructions_as_llvm_mc_assembles_them() {
         (Inst::Ret { rets: vec![] }, "ldy %f8, -8(%r11)\nlmg %r6, %r15, 48(%r11)\nbr %r14".into()),
         (Inst::Trap, ".short 0".into()),
         (div(true, false, None), "lgr %r1, %r3\ndsgr %r0, %r4\nlgr %r2, %r1".into()),
+        (Inst::MulHigh { dst: r2, a: r3, b: r4 }, "lgr %r1, %r3\nmlgr %r0, %r4\nlgr %r2, %r0".into()),
         (div(true, true, None), "lgr %r1, %r3\ndsgr %r0, %r4\nlgr %r2, %r0".into()),
         (div(false, false, None), "lgr %r1, %r3\nlghi %r0, 0\ndlgr %r0, %r4\nlgr %r2, %r1".into()),
         (div(false, true, None), "lgr %r1, %r3\nlghi %r0, 0\ndlgr %r0, %r4\nlgr %r2, %r0".into()),

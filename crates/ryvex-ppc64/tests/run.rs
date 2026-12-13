@@ -302,6 +302,12 @@ fn swift_convention_is_refused() {
     }
 }
 
+/// Division and remainder by constants of every kind, of every width.
+#[test]
+fn division_by_constants() {
+    check("divconst", &ryvex_codegen::divconst::sample_program());
+}
+
 #[test]
 fn arithmetic() {
     check("arith", include_str!("../../ryvex-x64/tests/arith.ry-ir"));

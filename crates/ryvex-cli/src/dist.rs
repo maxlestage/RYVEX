@@ -451,6 +451,8 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
             short(&expected)
         ));
     }
+    // The layout of the code of a build at that level (the keys have it).
+    let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(level as u8)?);
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
     let names: HashSet<String> = req.names.iter().cloned().collect();

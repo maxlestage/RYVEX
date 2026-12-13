@@ -22,6 +22,7 @@
 //! an address (`sret`) takes it off the stack itself (`ret 4`).
 
 use crate::inst::*;
+use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
@@ -877,6 +878,11 @@ impl Lower<'_> {
                 }
             }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                if let Some(c) = self.konst(b)
+                    && self.div_const(op, t, d, ra, c)
+                {
+                    return;
+                }
                 let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
                 let (mut xa, mut xb) = (ra, self.reg(b));
                 if signed && bits < 32 {
@@ -910,6 +916,33 @@ impl Lower<'_> {
             }
             _ => unreachable!("handled above"),
         }
+    }
+
+    /// A division or a remainder of `ra` by the constant `c`, into `d`, of
+    /// 32 bits or less (a `ptr` is unsigned here), by a multiplication and
+    /// shifts (see [`divconst`]): `i8` and `i16` as divisions of 32 bits.
+    /// `false`: the divisor is 0, or -1 for a signed division, which stay
+    /// divisions.
+    fn div_const(&mut self, op: BinOp, t: Type, d: Reg, ra: Reg, c: u64) -> bool {
+        let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+        let rem = matches!(op, BinOp::SRem | BinOp::URem);
+        let bits = t.bits().min(32);
+        let c = if signed { t.sext(c) as u64 } else { c & ((1u64 << bits) - 1) };
+        if divconst::plan(c, 32, signed).is_none() {
+            return false;
+        }
+        let x = if signed && bits < 32 {
+            let s = self.tmp(Class::Int);
+            let from = if bits == 8 { Size::B } else { Size::W };
+            self.e(Inst::Ext { signed: true, from, dst: s, src: ra });
+            s
+        } else {
+            ra
+        };
+        let r = divconst::emit(&mut Div { l: self }, x, c, 32, signed, rem).expect("a plan");
+        self.mov(d, r);
+        self.narrow(d, t);
+        true
     }
 
     /// The operations on a `ptr`, an integer of 64 bits whose upper half is
@@ -981,7 +1014,7 @@ impl Lower<'_> {
                 self.e(Inst::Imul { dst: t2, src: bh });
                 self.e(Inst::Alu { op: Alu::Add, dst: t1, src: t2 });
                 self.mov(Reg::phys(EAX), al);
-                self.e(Inst::Mul { src: bl });
+                self.e(Inst::Mul { signed: false, src: bl });
                 self.e(Inst::Alu { op: Alu::Add, dst: Reg::phys(EDX), src: t1 });
                 self.mov(dl, Reg::phys(EAX));
                 self.mov(dh, Reg::phys(EDX));
@@ -1342,5 +1375,58 @@ impl Lower<'_> {
                 self.e(Inst::Ud2)
             }
         }
+    }
+}
+
+/// The operations of a division of 32 bits by a constant (see
+/// [`divconst::emit`]), each into a register of its own.
+struct Div<'a, 'b> {
+    l: &'a mut Lower<'b>,
+}
+
+impl Div<'_, '_> {
+    /// A new register holding `a`.
+    fn copy(&mut self, a: Reg) -> Reg {
+        let dst = self.l.tmp(Class::Int);
+        self.l.mov(dst, a);
+        dst
+    }
+}
+
+impl divconst::Emitter for Div<'_, '_> {
+    type Reg = Reg;
+
+    fn constant(&mut self, c: u64) -> Reg {
+        let dst = self.l.tmp(Class::Int);
+        self.l.e(Inst::MovImm { dst, imm: c as u32 });
+        dst
+    }
+
+    fn op(&mut self, op: Op, a: Reg, b: Reg) -> Reg {
+        let dst = self.copy(a);
+        let alu = match op {
+            Op::Add => Alu::Add,
+            Op::Sub => Alu::Sub,
+            Op::And => Alu::And,
+            Op::Mul => {
+                self.l.e(Inst::Imul { dst, src: b });
+                return dst;
+            }
+        };
+        self.l.e(Inst::Alu { op: alu, dst, src: b });
+        dst
+    }
+
+    fn shift_right(&mut self, arith: bool, a: Reg, k: u32) -> Reg {
+        let dst = self.copy(a);
+        self.l.e(Inst::ShiftImm { op: if arith { Shift::Sar } else { Shift::Shr }, dst, imm: k as u8 });
+        dst
+    }
+
+    fn mul_high(&mut self, signed: bool, a: Reg, b: Reg, k: u32) -> Reg {
+        self.l.mov(Reg::phys(EAX), a);
+        self.l.e(Inst::Mul { signed, src: b });
+        let h = self.copy(Reg::phys(EDX));
+        if k == 0 { h } else { self.shift_right(signed, h, k) }
     }
 }

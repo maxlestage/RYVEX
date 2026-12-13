@@ -186,10 +186,22 @@ fn write_module(
         Arch::Loongarch64 => &ryvex_la64::La64,
         _ => &ryvex_ppc64::Ppc64,
     };
-    let compiled = match incremental {
+    // The loops aligned and the jumps off the boundaries of 32 bytes unless
+    // at -C opt-level=0; `RYVEX_ALIGN=none|loops|branches|loops,branches`
+    // chooses otherwise. The layout is part of the key of the store.
+    let level = match opt_level(tcx) {
+        ryvex_opt::Level::O0 => 0,
+        ryvex_opt::Level::O1 => 1,
+        ryvex_opt::Level::O2 => 2,
+    };
+    let layout = match ryvex_codegen::layout::for_build(level) {
+        Ok(l) => l,
+        Err(e) => tcx.dcx().fatal(format!("RYVEX: {e}")),
+    };
+    let compiled = ryvex_codegen::layout::with(layout, || match incremental {
         Some(incremental) => incremental.run(|| backend.compile(module)),
         None => backend.compile(module),
-    };
+    });
     let mut obj: Object = match compiled {
         Ok(o) => o,
         Err(e) => tcx.dcx().fatal(format!("RYVEX: {} code generation failed: {e}", arch.name())),

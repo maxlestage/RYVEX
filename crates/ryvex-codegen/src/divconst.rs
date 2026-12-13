@@ -5,9 +5,11 @@
 //! Warren, "Hacker's Delight", chapter 10), as LLVM and GCC do. A division
 //! takes 20 to 90 cycles on most processors, the multiplication 3 to 5.
 //!
-//! The backends choose the instructions ([`plan`] says which sequence); the
-//! numbers are computed here for divisions of `bits` bits, 8 to 64. A
-//! remainder is `x - q * d`.
+//! x86-64 and AArch64 choose the instructions ([`plan`] says which
+//! sequence); the other backends give the operations of [`Emitter`] (a
+//! multiplication that keeps the high half, shifts, additions) and
+//! [`emit`] writes the sequence with them. The numbers are computed here
+//! for divisions of `bits` bits, 8 to 64. A remainder is `x - q * d`.
 //!
 //! Neither 0 nor -1 is given a plan: a division by 0 stops the program,
 //! and so does `MIN / -1`, which the division instructions do on x86.
@@ -220,6 +222,115 @@ pub fn eval(p: Plan, x: u64, bits: u32, wide: bool) -> u64 {
     r & mask
 }
 
+/// An operation of two registers for [`emit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    And,
+}
+
+/// What a backend gives [`emit`]: operations on integers of `bits` bits
+/// (32, or 64 on a machine of 64 bits), each held in a register in the form
+/// the backend chooses (zero- or sign-extended to the width of the register,
+/// or anything above `bits` if its instructions of `bits` bits only read the
+/// low ones); each operation reads its operands in that form and gives its
+/// result in it.
+pub trait Emitter {
+    type Reg: Copy;
+    /// The constant `c`, a number of `bits` bits.
+    fn constant(&mut self, c: u64) -> Self::Reg;
+    /// `a op b`, modulo `2^bits`.
+    fn op(&mut self, op: Op, a: Self::Reg, b: Self::Reg) -> Self::Reg;
+    /// `a` shifted right by `k` (from 1 to `bits - 1`): logically, or
+    /// arithmetically with `arith`.
+    fn shift_right(&mut self, arith: bool, a: Self::Reg, k: u32) -> Self::Reg;
+    /// The high `bits` bits of the product of `a` and `b`, unsigned or
+    /// signed, shifted right by `k` (0 to `bits - 1`; arithmetically when
+    /// signed): a machine of 64 bits computes the whole product of two
+    /// numbers of 32 bits and shifts it once.
+    fn mul_high(&mut self, signed: bool, a: Self::Reg, b: Self::Reg, k: u32) -> Self::Reg;
+}
+
+/// The quotient, or the remainder with `rem`, of `x` divided by the
+/// constant `d`, both of `bits` bits, as [`plan`] says, through the
+/// operations of `e`; `None` before anything is emitted for 0, and -1 when
+/// signed, which stay divisions. A backend divides `i8` and `i16` as
+/// numbers of 32 bits: `x` zero-extended to 32 bits (sign-extended when
+/// signed), `d` the same, and the result brought back to the form of the
+/// narrow type.
+pub fn emit<E: Emitter>(e: &mut E, x: E::Reg, d: u64, bits: u32, signed: bool, rem: bool) -> Option<E::Reg> {
+    let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let d = d & mask;
+    let shr = |e: &mut E, arith: bool, a: E::Reg, k: u32| if k == 0 { a } else { e.shift_right(arith, a, k) };
+    let q = match plan(d, bits, signed)? {
+        Plan::One if rem => return Some(e.constant(0)),
+        Plan::One => return Some(x),
+        Plan::UPow2(k) if rem => {
+            let m = e.constant((1u64 << k) - 1);
+            return Some(e.op(Op::And, x, m));
+        }
+        Plan::UPow2(k) => e.shift_right(false, x, k),
+        Plan::SPow2 { k, neg } => {
+            // x + (2^k - 1 if x is negative)
+            let bias = if k == 1 {
+                e.shift_right(false, x, bits - 1)
+            } else {
+                let sign = e.shift_right(true, x, bits - 1);
+                e.shift_right(false, sign, bits - k)
+            };
+            let biased = e.op(Op::Add, x, bias);
+            if rem {
+                // x - (biased with its low k bits cleared)
+                let m = e.constant(!((1u64 << k) - 1) & mask);
+                let t = e.op(Op::And, biased, m);
+                return Some(e.op(Op::Sub, x, t));
+            }
+            let q = e.shift_right(true, biased, k);
+            if neg {
+                let zero = e.constant(0);
+                e.op(Op::Sub, zero, q)
+            } else {
+                q
+            }
+        }
+        Plan::Unsigned(u) => {
+            let m = e.constant(u.magic);
+            if u.add {
+                // ((x - h) >> 1) + h, then >> shift
+                let h = e.mul_high(false, x, m, 0);
+                let t = e.op(Op::Sub, x, h);
+                let t = e.shift_right(false, t, 1);
+                let t = e.op(Op::Add, t, h);
+                shr(e, false, t, u.shift)
+            } else {
+                e.mul_high(false, x, m, u.shift)
+            }
+        }
+        Plan::Signed(s) => {
+            let m = e.constant(s.magic as u64 & mask);
+            let h = if s.add || s.sub {
+                let h = e.mul_high(true, x, m, 0);
+                let h = e.op(if s.add { Op::Add } else { Op::Sub }, h, x);
+                shr(e, true, h, s.shift)
+            } else {
+                e.mul_high(true, x, m, s.shift)
+            };
+            // One more for a negative quotient.
+            let sign = e.shift_right(false, h, bits - 1);
+            e.op(Op::Add, h, sign)
+        }
+    };
+    if !rem {
+        return Some(q);
+    }
+    // x - q * d
+    let k = e.constant(d);
+    let p = e.op(Op::Mul, q, k);
+    Some(e.op(Op::Sub, x, p))
+}
+
 /// A program of the IR that divides dividends of every width by many
 /// constants, signed and unsigned, and writes each quotient and remainder (8
 /// bytes each) to the standard output: the tests of the backends compare
@@ -412,6 +523,104 @@ mod tests {
                         if signed {
                             // The same magnitudes, negative.
                             check(x.wrapping_neg() & top, d.wrapping_neg() & top, bits, signed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`emit`] run on numbers: each register a `u64` in the form a
+    /// backend could keep (`sign`: sign-extended from `bits`, else
+    /// zero-extended), checked at each operation.
+    struct Sim {
+        bits: u32,
+        sign: bool,
+    }
+
+    impl Sim {
+        fn mask(&self) -> u64 {
+            if self.bits == 64 { u64::MAX } else { (1u64 << self.bits) - 1 }
+        }
+
+        fn form(&self, v: u64) -> u64 {
+            let v = v & self.mask();
+            if self.sign { (((v << (64 - self.bits)) as i64) >> (64 - self.bits)) as u64 } else { v }
+        }
+
+        fn read(&self, v: u64) -> u64 {
+            assert_eq!(v, self.form(v), "a register out of its form");
+            v & self.mask()
+        }
+
+        fn signed(&self, v: u64) -> i128 {
+            let v = self.read(v);
+            ((v << (64 - self.bits)) as i64 >> (64 - self.bits)) as i128
+        }
+    }
+
+    impl Emitter for Sim {
+        type Reg = u64;
+
+        fn constant(&mut self, c: u64) -> u64 {
+            assert_eq!(c, c & self.mask());
+            self.form(c)
+        }
+
+        fn op(&mut self, op: Op, a: u64, b: u64) -> u64 {
+            let (a, b) = (self.read(a), self.read(b));
+            self.form(match op {
+                Op::Add => a.wrapping_add(b),
+                Op::Sub => a.wrapping_sub(b),
+                Op::Mul => a.wrapping_mul(b),
+                Op::And => a & b,
+            })
+        }
+
+        fn shift_right(&mut self, arith: bool, a: u64, k: u32) -> u64 {
+            assert!((1..self.bits).contains(&k));
+            if arith { self.form((self.signed(a) >> k) as u64) } else { self.form(self.read(a) >> k) }
+        }
+
+        fn mul_high(&mut self, signed: bool, a: u64, b: u64, k: u32) -> u64 {
+            assert!(k < self.bits);
+            if signed {
+                self.form(((self.signed(a) * self.signed(b)) >> (self.bits + k)) as u64)
+            } else {
+                self.form(((self.read(a) as u128 * self.read(b) as u128) >> (self.bits + k)) as u64)
+            }
+        }
+    }
+
+    /// The sequences of [`emit`], quotients and remainders, in both forms of
+    /// registers, against a real division.
+    #[test]
+    fn emitted_sequences() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for bits in [32u32, 64] {
+            let top = if bits == 64 { u64::MAX } else { u32::MAX as u64 };
+            let mut divisors: Vec<u64> = (0..300).chain((0..300).map(|i| top - i)).collect();
+            divisors.extend((1..bits).flat_map(|k| [1u64 << k, (1u64 << k) + 1, (1u64 << k) - 1]));
+            divisors.extend((0..300).map(|_| rng.next() >> (rng.next() % 64)));
+            for signed in [false, true] {
+                for &d in &divisors {
+                    let d = d & top;
+                    let xs: Vec<u64> = [0, 1, top, top - 1, top >> 1, (top >> 1) + 1, d, d.wrapping_sub(1)]
+                        .into_iter()
+                        .chain((0..60).map(|_| rng.dividend(d)))
+                        .map(|x| x & top)
+                        .collect();
+                    for &x in &xs {
+                        for (sign, rem) in [(false, false), (false, true), (true, false), (true, true)] {
+                            let mut sim = Sim { bits, sign };
+                            let reg = sim.form(x);
+                            let Some(got) = emit(&mut sim, reg, d, bits, signed, rem) else {
+                                assert!(d == 0 || (signed && d == top));
+                                continue;
+                            };
+                            let q = reference(x, d, bits, signed);
+                            let want = if rem { x.wrapping_sub(q.wrapping_mul(d)) & top } else { q };
+                            assert_eq!(sim.read(got), want, "{x:#x} / {d:#x}, {bits} bits, signed {signed}, rem {rem}");
                         }
                     }
                 }

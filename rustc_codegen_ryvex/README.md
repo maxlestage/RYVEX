@@ -321,8 +321,14 @@ nbody runs 1.04 times as long as LLVM's code (1.16 before), sort 1.9 (2.0),
 words 3.1 (3.15), and sieve 1.45 (1.32). The sieve is slower although its
 inner loop is the same instructions: the comparison and the branch at the
 head of its outer loop now cross a boundary of 32 bytes, which this Intel
-processor pays for on each turn, and RYVEX aligns neither loops nor
-branches yet. At -O0, where the constants of a long function were spilled
+processor pays for on each turn. Since then RYVEX aligns the head of each
+loop to 16 bytes and keeps its jumps off the boundaries of 32 bytes, from
+-O1 on (`RYVEX_ALIGN=none|loops|branches|loops,branches` chooses otherwise):
+measured in CPU time, the builds run in turn 21 times on the same machine,
+the median sieve went from 1.39 to 1.31 times LLVM's time with the loops
+aligned, and to 1.27 with the jumps too (two series: 1 431 to 1 348 and
+1 306 ms, 1 395 to 1 321 and 1 277 ms, quartiles within 1.5 %), while
+nbody, sort and words did not change beyond the noise. At -O0, where the constants of a long function were spilled
 and reloaded, the code of RYVEX runs 1 to 40 % faster (sort 10.1 s instead of
 13.4 to 17.4 s, words 2.4 to 2.5 s instead of 3.6 to 3.7 s, two runs of
 `bench/run.sh` with `RUNS=7`).

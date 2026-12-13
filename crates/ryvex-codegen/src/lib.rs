@@ -35,6 +35,7 @@ pub mod divconst;
 pub mod elf;
 pub mod int128;
 pub mod int64;
+pub mod layout;
 pub mod ld64;
 pub mod linkopt;
 pub mod macho;

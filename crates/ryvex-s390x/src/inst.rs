@@ -381,6 +381,13 @@ pub enum Inst {
         b: Reg,
         limit: Option<u32>,
     },
+    /// The high 64 bits of the unsigned product of `a` and `b` (`mlgr`,
+    /// through the pair `%r0`, `%r1`).
+    MulHigh {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
     /// 1 or 0.
     Cmp {
         cond: Cond,
@@ -481,7 +488,8 @@ impl MachInst for Inst {
             | Inst::FAlu { dst, a, b, .. }
             | Inst::FCmp { dst, a, b, .. }
             | Inst::Cmp { dst, a, b, .. }
-            | Inst::Div { dst, a, b, .. } => {
+            | Inst::Div { dst, a, b, .. }
+            | Inst::MulHigh { dst, a, b } => {
                 f(a, Use);
                 f(b, Use);
                 f(dst, Def)
@@ -662,6 +670,7 @@ const CLGR: u16 = 0xb921;
 const LLGCR: u16 = 0xb984;
 const LLGHR: u16 = 0xb985;
 const DLGR: u16 = 0xb987;
+const MLGR: u16 = 0xb986;
 const LOCGR: u16 = 0xb9e2;
 const NGRK: u16 = 0xb9e4;
 const OGRK: u16 = 0xb9e6;
@@ -1270,6 +1279,12 @@ impl Asm {
                     self.trap()
                 }
                 self.mv(r(dst), if *rem { T0 } else { T1 })
+            }
+            Inst::MulHigh { dst, a, b } => {
+                // `%r1` times `b`: the high half in `%r0`, the low in `%r1`.
+                self.mv(T1, r(a));
+                self.rre(MLGR, T0, r(b));
+                self.mv(r(dst), T0)
             }
             Inst::Cmp { cond, dst, a, b } => {
                 self.compare(cond.unsigned(), r(a), r(b));

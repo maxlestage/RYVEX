@@ -94,7 +94,10 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
 -O0, -O1, -O2 choose how hard the optimizer works: -O0 for run (the program as
 written), -O2 for opt, jit, build and bench. With --watch, each function is
 optimized alone (nothing is inlined), so that a change stays in the functions
-it is made in.
+it is made in. From -O1 on, build starts the loops of x86-64 code at multiples
+of 16 bytes, as LLVM does, and keeps its jumps off the boundaries of 32 bytes
+(the JCC erratum of Intel's Skylake to Comet Lake);
+RYVEX_ALIGN=none|loops|branches|loops,branches chooses otherwise.
 
 Hot reload: every call between the functions of the module goes through a
 table of addresses. When FILE changes, the fingerprints of the Build Predictor
@@ -652,6 +655,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
              no values"
         );
     }
+    // The loops aligned unless at -O0 (RYVEX_ALIGN chooses otherwise).
+    let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(level as u8)?);
     let link = crate::linkopt::take(&mut args)?;
     let distributed = crate::dist::take_options(&mut args)?;
     if let Some(jobs) = distributed.as_ref().map(|o| o.jobs).filter(|&n| n > 0) {

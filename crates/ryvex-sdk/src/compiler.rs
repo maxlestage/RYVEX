@@ -203,6 +203,7 @@ impl Compiler {
     pub fn compile(&self, module: &Module) -> Result<Vec<u8>> {
         let mut m = module.clone();
         self.optimize(&mut m)?;
+        let _layout = ryvex_codegen::layout::scoped(self.layout());
         let bytes = match (self.arch, self.output) {
             (Arch::X86_64, Output::Executable) => ryvex_x64::compile_executable(&m)?,
             (Arch::Aarch64, Output::Executable) => ryvex_a64::compile_executable(&m)?,
@@ -240,6 +241,17 @@ impl Compiler {
         self.optimize(&mut m)?;
         let backend = crate::backend::for_arch(self.arch)
             .ok_or_else(|| Error::Codegen(format!("{} has no object form", self.arch.name())))?;
-        Ok(backend.compile(&m)?)
+        Ok(ryvex_codegen::layout::with(self.layout(), || backend.compile(&m))?)
+    }
+
+    /// The layout of the code at the level of the optimizer: the loops
+    /// aligned unless at `O0` (see [`ryvex_codegen::layout`]).
+    fn layout(&self) -> ryvex_codegen::layout::Layout {
+        let level = match self.level {
+            Level::O0 => 0,
+            Level::O1 => 1,
+            Level::O2 => 2,
+        };
+        ryvex_codegen::layout::Layout::for_level(level, None).expect("no option")
     }
 }

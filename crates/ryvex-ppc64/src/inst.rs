@@ -167,6 +167,13 @@ pub enum AluOp {
     Srad,
     /// The low 32 bits of `a` shifted right, the upper 32 cleared.
     Srw,
+    /// The high 64 bits of the product of 64, signed and unsigned.
+    Mulhd,
+    Mulhdu,
+    /// The high 32 bits of the product of the low 32, signed and unsigned,
+    /// in the low 32 bits (the upper 32 undefined).
+    Mulhw,
+    Mulhwu,
 }
 
 /// Integer operations with an immediate: 16 signed bits for `Addi`, 16
@@ -183,6 +190,8 @@ pub enum ImmOp {
     /// The low 32 bits shifted right, the upper 32 cleared.
     Srwi,
     Sradi,
+    /// The low 32 bits shifted right arithmetically, sign-extended.
+    Srawi,
 }
 
 impl ImmOp {
@@ -191,7 +200,7 @@ impl ImmOp {
             ImmOp::Addi => -0x8000..0x8000,
             ImmOp::Andi | ImmOp::Ori | ImmOp::Xori => 0..0x1_0000,
             ImmOp::Sldi | ImmOp::Srdi | ImmOp::Sradi => 0..64,
-            ImmOp::Srwi => 0..32,
+            ImmOp::Srwi | ImmOp::Srawi => 0..32,
         }
     }
 }
@@ -778,6 +787,10 @@ const ADD: u32 = 0x7c00_0214;
 const SUBF: u32 = 0x7c00_0050;
 const NEG: u32 = 0x7c00_00d0;
 const MULLD: u32 = 0x7c00_01d2;
+const MULHD: u32 = 0x7c00_0092;
+const MULHDU: u32 = 0x7c00_0012;
+const MULHW: u32 = 0x7c00_0096;
+const MULHWU: u32 = 0x7c00_0016;
 const DIVD: u32 = 0x7c00_03d2;
 const DIVDU: u32 = 0x7c00_0392;
 const DIVWU: u32 = 0x7c00_0396;
@@ -790,6 +803,7 @@ const SRD: u32 = 0x7c00_0436;
 const SRAD: u32 = 0x7c00_0634;
 const SRW: u32 = 0x7c00_0430;
 const SRADI: u32 = 0x7c00_0674;
+const SRAWI: u32 = 0x7c00_0670;
 const EXTSB: u32 = 0x7c00_0774;
 const EXTSH: u32 = 0x7c00_0734;
 const EXTSW: u32 = 0x7c00_07b4;
@@ -979,6 +993,10 @@ impl Asm {
             AluOp::Srd => enc_x(SRD, a, rd, b),
             AluOp::Srad => enc_x(SRAD, a, rd, b),
             AluOp::Srw => enc_x(SRW, a, rd, b),
+            AluOp::Mulhd => enc_x(MULHD, rd, a, b),
+            AluOp::Mulhdu => enc_x(MULHDU, rd, a, b),
+            AluOp::Mulhw => enc_x(MULHW, rd, a, b),
+            AluOp::Mulhwu => enc_x(MULHWU, rd, a, b),
         })
     }
 
@@ -994,6 +1012,7 @@ impl Asm {
             ImmOp::Srdi => self.word(rldicl(rd, rs, (64 - k) & 63, k)),
             ImmOp::Srwi => self.word(rlwinm(rd, rs, (32 - k) & 31, k, 31)),
             ImmOp::Sradi => self.word(enc_x(SRADI, rs, rd, 0) | ((k & 31) << 11) | ((k >> 5) << 1)),
+            ImmOp::Srawi => self.word(enc_x(SRAWI, rs, rd, 0) | (k << 11)),
         }
     }
 
@@ -1616,6 +1635,10 @@ mod tests {
         assert_eq!(alu(AluOp::Srd), 0x7c83_2c36);
         assert_eq!(alu(AluOp::Srad), 0x7c83_2e34);
         assert_eq!(alu(AluOp::Srw), 0x7c83_2c30);
+        assert_eq!(alu(AluOp::Mulhd), 0x7c64_2892);
+        assert_eq!(alu(AluOp::Mulhdu), 0x7c64_2812);
+        assert_eq!(alu(AluOp::Mulhw), 0x7c64_2896);
+        assert_eq!(alu(AluOp::Mulhwu), 0x7c64_2816);
         let imm = |op: ImmOp, x: i32| one(|a| a.alu_imm(op, r3, r4, x));
         assert_eq!(imm(ImmOp::Addi, -3), 0x3864_fffd);
         assert_eq!(imm(ImmOp::Andi, 65535), 0x7083_ffff);
@@ -1627,6 +1650,7 @@ mod tests {
         assert_eq!(imm(ImmOp::Srwi, 5), 0x5483_d97e);
         assert_eq!(imm(ImmOp::Sradi, 37), 0x7c83_2e76);
         assert_eq!(imm(ImmOp::Sradi, 5), 0x7c83_2e74);
+        assert_eq!(imm(ImmOp::Srawi, 5), 0x7c83_2e70);
         assert_eq!(enc_x(NEG, r3, r4, 0), 0x7c64_00d0);
         assert_eq!(enc_x(NOR, r4, r3, r5), 0x7c83_28f8);
         assert_eq!(one(|a| a.mv(r3, r4)), 0x7c83_2378);

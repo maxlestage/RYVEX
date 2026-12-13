@@ -37,6 +37,7 @@
 
 use crate::NAMES;
 use crate::inst::*;
+use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::int64::Helper;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
@@ -1074,6 +1075,11 @@ impl Lower<'_> {
                 }
             }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                if let Some(c) = self.konst(b)
+                    && self.div_const(op, t, bits, d, ra, c)
+                {
+                    return;
+                }
                 let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
                 let rem = matches!(op, BinOp::SRem | BinOp::URem);
                 let rb = self.reg(b);
@@ -1085,6 +1091,25 @@ impl Lower<'_> {
             }
             _ => unreachable!("float operations are handled above"),
         }
+    }
+
+    /// A division or a remainder of `ra` (of `bits` bits, 32 or fewer) by
+    /// the constant `c`, into `d`, by a multiplication (`umull`, `smull`)
+    /// and shifts (see [`divconst`]): `i8` and `i16` as divisions of 32
+    /// bits. `false`: the divisor is 0, or -1 for a signed division, which
+    /// stay divisions.
+    fn div_const(&mut self, op: BinOp, t: Type, bits: u32, d: Reg, ra: Reg, c: u64) -> bool {
+        let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+        let rem = matches!(op, BinOp::SRem | BinOp::URem);
+        let c = if signed { t.sext(c) as u64 } else { c & ((1u64 << bits) - 1) };
+        if divconst::plan(c, 32, signed).is_none() {
+            return false;
+        }
+        let x = if signed && bits < 32 { self.sext_t(ra, bits) } else { ra };
+        let r = divconst::emit(&mut Div { l: self }, x, c, 32, signed, rem).expect("a plan");
+        self.mov(d, r);
+        self.narrow(d, t);
+        true
     }
 
     /// A division of 32 bits (or fewer, the operands extended): in `f64`,
@@ -1598,6 +1623,50 @@ fn unsigned(c: ICond) -> ICond {
         ICond::Sgt => ICond::Ugt,
         ICond::Sge => ICond::Uge,
         c => c,
+    }
+}
+
+/// The operations of a division of 32 bits by a constant (see
+/// [`divconst::emit`]).
+struct Div<'a, 'b> {
+    l: &'a mut Lower<'b>,
+}
+
+impl divconst::Emitter for Div<'_, '_> {
+    type Reg = Reg;
+
+    fn constant(&mut self, c: u64) -> Reg {
+        self.l.const_reg(c as u32)
+    }
+
+    fn op(&mut self, op: Op, a: Reg, b: Reg) -> Reg {
+        let alu = match op {
+            Op::Add => AluOp::Add,
+            Op::Sub => AluOp::Sub,
+            Op::And => AluOp::And,
+            Op::Mul => {
+                let dst = self.l.itmp();
+                self.l.e(Inst::Mul { dst, a, b });
+                return dst;
+            }
+        };
+        self.l.alu_t(alu, a, Op2::Reg(b))
+    }
+
+    fn shift_right(&mut self, arith: bool, a: Reg, k: u32) -> Reg {
+        let dst = self.l.itmp();
+        self.l.shift_imm(dst, a, if arith { Shift::Asr } else { Shift::Lsr }, k);
+        dst
+    }
+
+    fn mul_high(&mut self, signed: bool, a: Reg, b: Reg, k: u32) -> Reg {
+        let (lo, hi) = (self.l.itmp(), self.l.itmp());
+        if signed {
+            self.l.e(Inst::Smull { lo, hi, a, b });
+        } else {
+            self.l.e(Inst::Umull { lo, hi, a, b });
+        }
+        if k == 0 { hi } else { self.shift_right(signed, hi, k) }
     }
 }
 

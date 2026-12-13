@@ -167,8 +167,10 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
-    /// `mul`: edx:eax = eax * src, unsigned.
+    /// `mul` / `imul` of one operand: edx:eax = eax * src, unsigned or
+    /// signed.
     Mul {
+        signed: bool,
         src: Reg,
     },
     /// 0 or 1 in the whole register.
@@ -456,7 +458,7 @@ impl MachInst for Inst {
                 f(a, Use);
                 f(b, Use)
             }
-            Inst::Mul { src } => {
+            Inst::Mul { src, .. } => {
                 f(src, Use);
                 f(&mut Reg::phys(EAX), UseDef);
                 f(&mut Reg::phys(EDX), Def)
@@ -788,7 +790,7 @@ impl Asm {
             Inst::AluImm { op, dst, imm } => self.alu_imm(*op, n(*dst), *imm),
             Inst::Test { a, b } => self.rr(&[0x85], n(*b), n(*a)),
             Inst::Imul { dst, src } => self.rr(&[0x0f, 0xaf], n(*dst), n(*src)),
-            Inst::Mul { src } => self.rr(&[0xf7], 4, n(*src)),
+            Inst::Mul { signed, src } => self.rr(&[0xf7], if *signed { 5 } else { 4 }, n(*src)),
             Inst::Setcc { cc, dst } => {
                 let d = n(*dst);
                 if has_byte(d) {

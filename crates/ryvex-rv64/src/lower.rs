@@ -13,6 +13,7 @@
 //! - `i64` and `ptr` fill the register.
 
 use crate::inst::*;
+use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
@@ -688,6 +689,11 @@ impl Lower<'_> {
                 }
             }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                if let Some(c) = self.konst(b)
+                    && self.div_const(op, t, d, ra, c as u64)
+                {
+                    return;
+                }
                 let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
                 let div = match op {
                     BinOp::SDiv => DivOp::Div,
@@ -710,6 +716,38 @@ impl Lower<'_> {
             }
             _ => unreachable!("float operations are handled above"),
         }
+    }
+
+    /// A division or a remainder of `ra` by the constant `c`, into `d`,
+    /// by a multiplication and shifts (see [`divconst`]): `i8` and `i16` as
+    /// divisions of 32 bits. `false`: the divisor is 0, or -1 for a signed
+    /// division, which stay divisions.
+    fn div_const(&mut self, op: BinOp, t: Type, d: Reg, ra: Reg, c: u64) -> bool {
+        let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+        let rem = matches!(op, BinOp::SRem | BinOp::URem);
+        let bits = t.bits();
+        let width = if bits == 64 { 64 } else { 32 };
+        let c = if signed { t.sext(c) as u64 } else { c & t.mask() };
+        if divconst::plan(c, width, signed).is_none() {
+            return false;
+        }
+        // An `i32` is kept sign-extended, the smaller types zero-extended:
+        // both are numbers of 32 bits sign-extended, once a signed `i8` or
+        // `i16` has its sign.
+        let x = if signed && bits < 32 {
+            let s = self.tmp(Class::Int);
+            self.sext(s, ra, bits);
+            s
+        } else {
+            ra
+        };
+        let r = divconst::emit(&mut Div { l: self, word: width == 32 }, x, c, width, signed, rem).expect("a plan");
+        if bits < 32 {
+            self.zext(d, r, bits)
+        } else {
+            self.mov_int(d, r)
+        }
+        true
     }
 
     fn cast(&mut self, v: Value, op: CastOp, a: Value) {
@@ -890,5 +928,84 @@ impl Lower<'_> {
                 self.e(Inst::Trap)
             }
         }
+    }
+}
+
+/// The operations of a division by a constant (see [`divconst::emit`]):
+/// with `word`, on numbers of 32 bits kept sign-extended, as an `i32` is.
+struct Div<'a, 'b> {
+    l: &'a mut Lower<'b>,
+    word: bool,
+}
+
+impl Div<'_, '_> {
+    fn out(&mut self) -> Reg {
+        self.l.tmp(Class::Int)
+    }
+}
+
+impl divconst::Emitter for Div<'_, '_> {
+    type Reg = Reg;
+
+    fn constant(&mut self, c: u64) -> Reg {
+        if c == 0 {
+            return zero();
+        }
+        let dst = self.out();
+        let imm = if self.word { c as u32 as i32 as u64 } else { c };
+        self.l.e(Inst::LoadImm { dst, imm });
+        dst
+    }
+
+    fn op(&mut self, op: Op, a: Reg, b: Reg) -> Reg {
+        let dst = self.out();
+        let alu = match (op, self.word) {
+            (Op::Add, false) => AluOp::Add,
+            (Op::Add, true) => AluOp::Addw,
+            (Op::Sub, false) => AluOp::Sub,
+            (Op::Sub, true) => AluOp::Subw,
+            (Op::Mul, false) => AluOp::Mul,
+            (Op::Mul, true) => AluOp::Mulw,
+            (Op::And, _) => AluOp::And,
+        };
+        self.l.alu(alu, dst, a, b);
+        dst
+    }
+
+    fn shift_right(&mut self, arith: bool, a: Reg, k: u32) -> Reg {
+        let dst = self.out();
+        let op = match (arith, self.word) {
+            (false, false) => ImmOp::Srli,
+            (false, true) => ImmOp::Srliw,
+            (true, false) => ImmOp::Srai,
+            (true, true) => ImmOp::Sraiw,
+        };
+        self.l.alu_imm(op, dst, a, k as i32);
+        dst
+    }
+
+    fn mul_high(&mut self, signed: bool, a: Reg, b: Reg, k: u32) -> Reg {
+        let h = self.out();
+        if !self.word {
+            self.l.alu(if signed { AluOp::Mulh } else { AluOp::Mulhu }, h, a, b);
+            return if k == 0 { h } else { self.shift_right(signed, h, k) };
+        }
+        if signed {
+            // The whole product of the two numbers, sign-extended.
+            self.l.alu(AluOp::Mul, h, a, b);
+        } else {
+            // The whole product of the two numbers of 32 bits, unsigned:
+            // the high half of that of the two shifted left by 32.
+            let (sa, sb) = (self.out(), self.out());
+            self.l.alu_imm(ImmOp::Slli, sa, a, 32);
+            self.l.alu_imm(ImmOp::Slli, sb, b, 32);
+            self.l.alu(AluOp::Mulhu, h, sa, sb);
+        }
+        // Its high 32 bits, shifted, sign-extended (an unsigned one shifted
+        // by 1 or more has a sign of 0).
+        let q = self.out();
+        let op = if signed || k == 0 { ImmOp::Srai } else { ImmOp::Srli };
+        self.l.alu_imm(op, q, h, 32 + k as i32);
+        q
     }
 }

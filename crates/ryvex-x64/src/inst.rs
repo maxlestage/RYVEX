@@ -1,5 +1,6 @@
 //! x86-64 machine instructions, and their encoding.
 
+use ryvex_codegen::layout;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -1325,6 +1326,71 @@ impl Asm {
         }
     }
 
+    /// `n` bytes of NOPs: the forms of 1 to 9 bytes the manuals of Intel
+    /// and AMD recommend (`nop`, `66 nop`, `nop dword [...]` of 3 to 9
+    /// bytes), the longest first.
+    pub fn nops(&mut self, mut n: usize) {
+        const NOPS: [&[u8]; 9] = [
+            &[0x90],
+            &[0x66, 0x90],
+            &[0x0f, 0x1f, 0x00],
+            &[0x0f, 0x1f, 0x40, 0x00],
+            &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+            &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+            &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+            &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+            &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        ];
+        while n > 0 {
+            let k = n.min(NOPS.len());
+            self.code.extend_from_slice(NOPS[k - 1]);
+            n -= k;
+        }
+    }
+
+    /// The start of block `bi`: at a multiple of 16 bytes if it is the head
+    /// of a loop (see [`ryvex_codegen::layout`]).
+    pub fn start_block(&mut self, bi: usize, head: bool) {
+        if head {
+            self.nops(layout::padding(self.code.len(), 16));
+        }
+        self.block_at[bi] = self.code.len();
+    }
+
+    /// Emits `insts[i]`, an instruction of a block whose next one in the
+    /// code is `next_block`. With `branches`, a jump, or a comparison that
+    /// the processor fuses with the conditional jump after it, that would
+    /// cross a boundary of 32 bytes or end on one starts at that boundary
+    /// (the JCC erratum of Skylake).
+    pub fn emit_in_block(
+        &mut self,
+        insts: &[Inst],
+        i: usize,
+        frame: &Frame,
+        next_block: Option<usize>,
+        branches: bool,
+    ) {
+        if branches {
+            let n = match &insts[i..] {
+                [Inst::Cmp { .. } | Inst::CmpImm { .. } | Inst::Test { .. }, Inst::Jcc { .. }, ..] => 2,
+                [Inst::Jcc { .. } | Inst::Jmp { .. }, ..] => 1,
+                _ => 0,
+            };
+            if n > 0 {
+                // Their length, wherever they are: every jump has 4 bytes
+                // of displacement.
+                let mut probe = Asm::new(self.block_at.len());
+                for inst in &insts[i..i + n] {
+                    probe.emit(inst, frame, next_block);
+                }
+                if layout::crosses(self.code.len(), probe.code.len(), 32) {
+                    self.nops(layout::padding(self.code.len(), 32));
+                }
+            }
+        }
+        self.emit(&insts[i], frame, next_block);
+    }
+
     /// Patches the jumps once every block has its place.
     pub fn finish(&mut self) {
         for &(at, b) in &self.fixups {
@@ -1343,6 +1409,66 @@ mod tests {
         let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0 };
         asm.emit(&inst, &frame, None);
         asm.code
+    }
+
+    /// The NOPs of every length are the forms of the manuals, of 9 bytes at
+    /// most each; a head of a loop starts at a multiple of 16.
+    #[test]
+    fn nops_and_heads_of_loops() {
+        for n in 0..40 {
+            let mut asm = Asm::new(1);
+            asm.nops(n);
+            assert_eq!(asm.code.len(), n);
+            let mut at = 0;
+            while at < n {
+                let len = match asm.code[at..] {
+                    [0x90, ..] => 1,
+                    [0x66, 0x90, ..] => 2,
+                    [0x0f, 0x1f, 0x00, ..] => 3,
+                    [0x0f, 0x1f, 0x40, ..] => 4,
+                    [0x0f, 0x1f, 0x44, ..] => 5,
+                    [0x66, 0x0f, 0x1f, 0x44, ..] => 6,
+                    [0x0f, 0x1f, 0x80, ..] => 7,
+                    [0x0f, 0x1f, 0x84, ..] => 8,
+                    [0x66, 0x0f, 0x1f, 0x84, ..] => 9,
+                    _ => panic!("{n}: {:x?}", asm.code),
+                };
+                at += len;
+            }
+            assert_eq!(at, n);
+            asm.start_block(0, true);
+            assert_eq!(asm.block_at[0] % 16, 0);
+            assert!(asm.block_at[0] - n < 16);
+        }
+    }
+
+    /// With `branches`, a comparison and its conditional jump, or a jump
+    /// alone, never cross a boundary of 32 bytes nor end on one; without, they
+    /// are where the code before puts them.
+    #[test]
+    fn jumps_off_the_boundaries_of_32_bytes() {
+        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0 };
+        let r = Reg::phys;
+        let pair = [Inst::Cmp { s: Size::Q, a: r(R8), b: r(RCX) }, Inst::Jcc { cc: Cc::B, target: 0 }];
+        let jump = [Inst::Jmp { target: 0 }];
+        for before in 0..64 {
+            for insts in [&pair[..], &jump[..]] {
+                for branches in [false, true] {
+                    let mut asm = Asm::new(1);
+                    asm.nops(before);
+                    for i in 0..insts.len() {
+                        asm.emit_in_block(insts, i, &frame, None, branches);
+                    }
+                    let len = if insts.len() == 2 { 3 + 6 } else { 5 };
+                    let start = asm.code.len() - len;
+                    if branches {
+                        assert!(!layout::crosses(start, len, 32), "{before} {insts:?}");
+                    } else {
+                        assert_eq!(start, before);
+                    }
+                }
+            }
+        }
     }
 
     /// The encodings llvm-mc gives (with a displacement of one byte where

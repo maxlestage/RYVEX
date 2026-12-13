@@ -101,6 +101,12 @@ pub enum AluOp {
     SraD,
     MulW,
     MulD,
+    /// The high 32 bits of the product of the low 32 bits, signed or
+    /// unsigned, sign-extended; the high 64 bits of the product of 64.
+    MulhW,
+    MulhWu,
+    MulhD,
+    MulhDu,
 }
 
 impl AluOp {
@@ -126,6 +132,10 @@ impl AluOp {
             AluOp::SraD => 0x0019_8000,
             AluOp::MulW => 0x001c_0000,
             AluOp::MulD => 0x001d_8000,
+            AluOp::MulhW => 0x001c_8000,
+            AluOp::MulhWu => 0x001d_0000,
+            AluOp::MulhD => 0x001e_0000,
+            AluOp::MulhDu => 0x001e_8000,
         }
     }
 }
@@ -1321,6 +1331,10 @@ mod tests {
         assert_eq!(enc_3r(AluOp::SraD.code(), a0, a1, a2), 0x0019_98a4);
         assert_eq!(enc_3r(AluOp::MulW.code(), a0, a1, a2), 0x001c_18a4);
         assert_eq!(enc_3r(AluOp::MulD.code(), a0, a1, a2), 0x001d_98a4);
+        assert_eq!(enc_3r(AluOp::MulhW.code(), a0, a1, a2), 0x001c_98a4);
+        assert_eq!(enc_3r(AluOp::MulhWu.code(), a0, a1, a2), 0x001d_18a4);
+        assert_eq!(enc_3r(AluOp::MulhD.code(), a0, a1, a2), 0x001e_18a4);
+        assert_eq!(enc_3r(AluOp::MulhDu.code(), a0, a1, a2), 0x001e_98a4);
         assert_eq!(enc_3r(DivOp::Div.code(true), a0, a1, a2), 0x0020_18a4);
         assert_eq!(enc_3r(DivOp::Modu.code(true), a0, a1, a2), 0x0021_98a4);
         assert_eq!(enc_3r(DivOp::Div.code(false), a0, a1, a2), 0x0022_18a4);

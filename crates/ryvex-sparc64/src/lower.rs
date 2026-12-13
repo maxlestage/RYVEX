@@ -21,6 +21,7 @@
 //! moves the 64 bits whatever the format.
 
 use crate::inst::*;
+use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
@@ -702,6 +703,11 @@ impl Lower<'_> {
                 }
             }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
+                if let Some(c) = self.konst(b)
+                    && self.div_const(op, t, d, ra, c as u64)
+                {
+                    return;
+                }
                 let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
                 let rem = matches!(op, BinOp::SRem | BinOp::URem);
                 // Both operands on 64 bits, as the division reads them.
@@ -726,6 +732,40 @@ impl Lower<'_> {
             }
             _ => unreachable!("float operations are handled above"),
         }
+    }
+
+    /// A division or a remainder of `ra` by the constant `c`, into `d`, of
+    /// `i8`, `i16` or `i32` (as divisions of 32 bits), by a multiplication
+    /// and shifts (see [`divconst`]). `false`: the divisor is 0, or -1 for a
+    /// signed division, which stay divisions, and every division of 64
+    /// bits: SPARC V9 has no instruction for the high half of a product of
+    /// 64 bits (`umulxhi` came with VIS 3).
+    fn div_const(&mut self, op: BinOp, t: Type, d: Reg, ra: Reg, c: u64) -> bool {
+        let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+        let rem = matches!(op, BinOp::SRem | BinOp::URem);
+        let bits = t.bits();
+        if bits == 64 {
+            return false;
+        }
+        let c = if signed { t.sext(c) as u64 } else { c & t.mask() };
+        if divconst::plan(c, 32, signed).is_none() {
+            return false;
+        }
+        let x = if signed && bits < 32 {
+            let s = self.tmp(Class::Int);
+            self.sext(s, ra, bits);
+            s
+        } else {
+            ra
+        };
+        let r = divconst::emit(&mut Div { l: self }, x, c, 32, signed, rem).expect("a plan");
+        // The low 32 bits are the result: to the form of the type.
+        if bits < 32 {
+            self.zext(d, r, bits)
+        } else {
+            self.sext(d, r, 32)
+        }
+        true
     }
 
     fn cast(&mut self, v: Value, op: CastOp, a: Value) {
@@ -888,5 +928,62 @@ impl Lower<'_> {
             }
             Term::Trap => self.e(Inst::Trap),
         }
+    }
+}
+
+/// The operations of a division of 32 bits by a constant (see
+/// [`divconst::emit`]): the numbers in the low half of their registers, the
+/// upper half left as the instructions of 64 bits leave it (`srl` and
+/// `sra` read only the low half), extended before a product is taken on 64
+/// bits.
+struct Div<'a, 'b> {
+    l: &'a mut Lower<'b>,
+}
+
+impl Div<'_, '_> {
+    fn out(&mut self) -> Reg {
+        self.l.tmp(Class::Int)
+    }
+
+    fn shift(&mut self, op: AluOp, a: Reg, k: u32) -> Reg {
+        let dst = self.out();
+        self.l.alu_imm(op, dst, a, k as i32);
+        dst
+    }
+}
+
+impl divconst::Emitter for Div<'_, '_> {
+    type Reg = Reg;
+
+    fn constant(&mut self, c: u64) -> Reg {
+        let dst = self.out();
+        self.l.e(Inst::LoadImm { dst, imm: c as u32 as i32 as u64 });
+        dst
+    }
+
+    fn op(&mut self, op: Op, a: Reg, b: Reg) -> Reg {
+        let dst = self.out();
+        let alu = match op {
+            Op::Add => AluOp::Add,
+            Op::Sub => AluOp::Sub,
+            Op::Mul => AluOp::Mul,
+            Op::And => AluOp::And,
+        };
+        self.l.alu(alu, dst, a, b);
+        dst
+    }
+
+    fn shift_right(&mut self, arith: bool, a: Reg, k: u32) -> Reg {
+        self.shift(if arith { AluOp::Sra } else { AluOp::Srl }, a, k)
+    }
+
+    fn mul_high(&mut self, signed: bool, a: Reg, b: Reg, k: u32) -> Reg {
+        // Both extended to 64 bits (`sra` or `srl` by 0), their whole
+        // product, its high 32 bits.
+        let ext = if signed { AluOp::Sra } else { AluOp::Srl };
+        let (wa, wb) = (self.shift(ext, a, 0), self.shift(ext, b, 0));
+        let p = self.out();
+        self.l.alu(AluOp::Mul, p, wa, wb);
+        self.shift(if signed { AluOp::Srax } else { AluOp::Srlx }, p, 32 + k)
     }
 }

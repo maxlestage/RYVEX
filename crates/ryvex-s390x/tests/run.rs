@@ -319,6 +319,12 @@ fn check_tables(obj: &ryvex_codegen::Object, slot: usize, relative: &str, absolu
     assert_eq!(seen, obj.functions.len() + 1 + 2 + 2 + 3, "{text}");
 }
 
+/// Division and remainder by constants of every kind, of every width.
+#[test]
+fn division_by_constants() {
+    check("divconst", &ryvex_codegen::divconst::sample_program());
+}
+
 #[test]
 fn arithmetic() {
     check("arith", include_str!("../../ryvex-x64/tests/arith.ry-ir"));
