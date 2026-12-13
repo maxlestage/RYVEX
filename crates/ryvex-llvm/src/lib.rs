@@ -28,8 +28,12 @@
 //! core registers): the import places each value where LLVM's code
 //! generator does, the pads in between included.
 //! Big-endian PowerPC64 is taken to follow ELFv2, as clang does for musl
-//! (`-mabi=elfv2`): the IR does not tell it from ELFv1, the convention of
-//! its triple with glibc. [`import`] imports for
+//! (`-mabi=elfv2`). The IR of ELFv1, the convention of its triple with
+//! glibc (whose data layout says `Fi64`), imports the same way, the two
+//! lowering the arguments of C alike but for the structures of floats, which
+//! only ELFv2 passes in float registers: the backend
+//! `ryvex_ppc64::Ppc64Elfv1` compiles it, with function descriptors, for
+//! the linker of the system. [`import`] imports for
 //! Linux; [`import_for`] for a system too, and tells what the code
 //! generation for Apple Silicon must know about the calls of the module
 //! ([`Imported::variadic`]). What a target cannot have is refused, and

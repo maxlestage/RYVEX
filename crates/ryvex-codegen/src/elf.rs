@@ -17,6 +17,12 @@
 //! address the IR writes in 8 bytes of data ([`ryvex_ir::RelocForm::Abs64`])
 //! is an `R_386_32`, an `R_RISCV_32` or an `R_ARM_ABS32` on the first 4, the
 //! 4 others left zero.
+//!
+//! An object of big-endian PowerPC64 that has a section [`OPD`] follows the
+//! ELFv1 conventions (`e_flags` 1), not those of ELFv2: its data objects
+//! there are the descriptors of its functions (symbols of functions), and
+//! their addresses of [`TOC_BASE`] are `R_PPC64_TOC`, the TOC pointer of the
+//! object. RYVEX does not link such objects itself.
 
 use crate::{Arch, CodeReloc, CompiledFunction, Error, Object, RelocKind, Result};
 use ryvex_ir::{ByteOrder, Data, Linkage};
@@ -37,6 +43,28 @@ const SHF_INFO_LINK: u64 = 0x40;
 const SHF_LINK_ORDER: u64 = 0x80;
 const SHF_TLS: u64 = 0x400;
 const STT_TLS: u8 = 6;
+
+/// The section of the function descriptors of PowerPC64 ELFv1.
+pub const OPD: &str = ".opd";
+/// The symbol whose address a descriptor of [`OPD`] holds for the TOC
+/// pointer of its function.
+pub const TOC_BASE: &str = ".TOC.";
+
+/// Whether a data object is a function descriptor of PowerPC64 ELFv1.
+fn descriptor(arch: Arch, d: &Data) -> bool {
+    arch == Arch::Ppc64 && d.section.as_deref() == Some(OPD)
+}
+
+/// Whether an object of PowerPC64 follows ELFv1: it has function descriptors.
+fn elfv1(arch: Arch, data: &[Data]) -> bool {
+    data.iter().any(|d| descriptor(arch, d))
+}
+
+/// Whether a relocation of a data object is the TOC pointer of a descriptor.
+fn toc_base(arch: Arch, d: &Data, r: &ryvex_ir::Reloc) -> bool {
+    descriptor(arch, d) && r.symbol == TOC_BASE
+}
+
 /// The index of `.tdata` in an object that has thread-local variables: after
 /// the sections every object has.
 const TDATA: u16 = 10;
@@ -242,7 +270,11 @@ fn write_elf(
     phdr_flags: &[u32],
     sections: &[Section],
 ) -> Result<Vec<u8>> {
-    let (mach, flags) = machine(arch)?;
+    let (mach, mut flags) = machine(arch)?;
+    if arch == Arch::Ppc64 && sections.iter().any(|s| s.name == OPD) {
+        // ELFv1.
+        flags = 1;
+    }
     let enc = Enc::of(arch);
     let w = wide(arch);
     // The sizes of the header, of a program header, of a section header.
@@ -588,8 +620,15 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         add(&f.name, f.linkage, 1, func_at[i], f.code.len() as u64, 2);
     }
     for (i, d) in obj.data.iter().enumerate() {
-        // In `.tdata`, the value is the offset in the block of a thread.
-        let kind = if is_tls(&d.name) { STT_TLS } else { 1 };
+        // In `.tdata`, the value is the offset in the block of a thread. A
+        // descriptor of ELFv1 is the function.
+        let kind = if is_tls(&d.name) {
+            STT_TLS
+        } else if descriptor(arch, d) {
+            2
+        } else {
+            1
+        };
         add(&d.name, d.linkage, data_shndx[i], data_at[i], d.size(), kind);
     }
     // Labels for the RISC-V pairs `auipc` + `addi`.
@@ -632,7 +671,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     }
     for d in &obj.data {
         for r in &d.relocs {
-            if !defined.contains_key(r.symbol.as_str()) {
+            if !defined.contains_key(r.symbol.as_str()) && !toc_base(arch, d, r) {
                 undefined.push(r.symbol.clone());
             }
         }
@@ -729,6 +768,13 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             };
             let exact = crate::unwind::is_table(d);
             let at = data_at[i] + r.offset as u64;
+            if toc_base(arch, d, r) {
+                // R_PPC64_TOC, of no symbol.
+                sec.extend_from_slice(&enc.u64(at));
+                sec.extend_from_slice(&enc.u64(51));
+                sec.extend_from_slice(&enc.u64(r.addend as u64));
+                continue;
+            }
             rela_as(sec, at, data_reloc_kind(r.form), &r.symbol, r.addend, exact)?;
             if !w {
                 patches.push((data_shndx[i], at as usize, data_reloc_kind(r.form), r.addend));
@@ -1048,6 +1094,9 @@ pub fn link_executable_with(
         .collect();
     let objs = &kept[..];
     let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
+    if objs.iter().any(|o| elfv1(o.arch, &o.data)) {
+        return Err(Error("objects of PowerPC64 ELFv1 (function descriptors) are linked by the system linker".into()));
+    }
     if objs.iter().any(|o| o.arch != arch) {
         return Err(Error("objects of different architectures".into()));
     }

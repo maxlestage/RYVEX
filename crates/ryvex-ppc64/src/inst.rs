@@ -9,7 +9,9 @@
 //! a function called through a pointer, as the ELFv2 convention wants, and
 //! the address of a far jump. `r2`, the TOC pointer of other compilers' code,
 //! is never read: a function that calls another saves it and gives it back
-//! as it came. `r13`, the thread pointer, is left alone.
+//! as it came (in ELFv1, a call through a pointer loads the callee's, and
+//! the saved one is reloaded after it). `r13`, the thread pointer, is left
+//! alone.
 //!
 //! The condition fields `cr0` and `cr1` live inside one instruction, but for
 //! `cr0` between [`Inst::Test`] and the [`Inst::ISel`] right after it: the
@@ -97,9 +99,58 @@ pub const SYS_EXIT_GROUP: u32 = 234;
 pub const SYS_CLOCK_GETTIME: u32 = 246;
 pub const SYS_GETRANDOM: u32 = 359;
 
-/// Bytes at the bottom of a frame: the back chain, and where a callee saves
-/// the condition register, its return address and the TOC pointer.
+/// Bytes at the bottom of a frame in ELFv2: the back chain, and where a
+/// callee saves the condition register, its return address and the TOC
+/// pointer ([`Abi::header`]).
 pub const FRAME_HEADER: u32 = 32;
+
+/// The two conventions of PowerPC64 on Linux. ELFv2 is that of every
+/// little-endian system and of the big-endian ones built on musl; ELFv1,
+/// that of glibc on big-endian PowerPC64 (Debian's `ppc64`), differs in
+/// what this backend writes by:
+///
+/// - the header of a frame, of 48 bytes rather than 32: the TOC pointer is
+///   saved at 40 rather than 24, the parameters start at 48;
+/// - a call: `bl` with `R_PPC64_REL24` followed by a `nop`, which the linker
+///   replaces with `ld r2, 40(r1)` when it goes through a stub that changes
+///   the TOC pointer;
+/// - a call through a pointer, which is the address of a function
+///   descriptor: its first doubleword is the address of the code, the
+///   second the TOC pointer of the callee, the third its environment (in
+///   `r11`); `r2` is given back from the header of the frame after it;
+/// - the symbol of a function, which names its descriptor in `.opd` (see
+///   [`crate::Ppc64Elfv1`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Abi {
+    #[default]
+    Elfv2,
+    Elfv1,
+}
+
+impl Abi {
+    /// The bytes of the header of a frame, below the parameters.
+    pub fn header(self) -> u32 {
+        match self {
+            Abi::Elfv2 => FRAME_HEADER,
+            Abi::Elfv1 => 48,
+        }
+    }
+
+    /// Where a function leaves the TOC pointer of its caller, from its
+    /// stack pointer.
+    pub fn toc_save(self) -> i32 {
+        match self {
+            Abi::Elfv2 => 24,
+            Abi::Elfv1 => 40,
+        }
+    }
+
+    /// The offset of a doubleword of parameters from the stack pointer of
+    /// the caller.
+    pub fn arg_offset(self, doubleword: u32) -> i32 {
+        (self.header() + 8 * doubleword) as i32
+    }
+}
 
 /// Register-register integer operations, on 64 bits but `Srw`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -621,6 +672,7 @@ pub struct Frame {
     pub size: u32,
     /// The function calls others: r2 is saved in the header of the frame.
     pub calls: bool,
+    pub abi: Abi,
 }
 
 impl Frame {
@@ -628,7 +680,7 @@ impl Frame {
         match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
             FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
-            FrameRef::InArg(i) => arg_offset(i),
+            FrameRef::InArg(i) => self.abi.arg_offset(i),
         }
     }
 
@@ -637,13 +689,6 @@ impl Frame {
     }
 }
 
-/// The offset of a doubleword of parameters from the stack pointer of the caller.
-pub fn arg_offset(doubleword: u32) -> i32 {
-    (FRAME_HEADER + 8 * doubleword) as i32
-}
-
-/// Where a function leaves the TOC pointer of its caller, from its stack pointer.
-const TOC_SAVE: i32 = 24;
 /// Where a function leaves its return address, from the stack pointer at its entry.
 const LR_SAVE: i32 = 16;
 
@@ -792,6 +837,8 @@ const BCTRL: u32 = 0x4e80_0421;
 const BLR: u32 = 0x4e80_0020;
 const B: u32 = 0x4800_0000;
 const BL: u32 = 0x4800_0001;
+/// `ori r0, r0, 0`.
+const NOP: u32 = ORI;
 /// `bdnz`: one less in the count register, and a jump while it is not zero.
 const BDNZ: u32 = 0x4200_0000;
 /// `bcl 20, 31, $+4`: the address of the next instruction into the link
@@ -846,6 +893,8 @@ pub struct Asm {
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
     order: ByteOrder,
+    /// The convention: [`Abi::Elfv2`] unless set otherwise.
+    pub abi: Abi,
     fixups: Vec<Fixup>,
     /// The form of each jump between blocks, in the order they are written.
     forms: Vec<u8>,
@@ -871,6 +920,7 @@ impl Asm {
             relocs: vec![],
             block_at: vec![0; blocks],
             order,
+            abi: Abi::Elfv2,
             fixups: vec![],
             forms,
             first_form,
@@ -1033,7 +1083,7 @@ impl Asm {
     /// The rules of the unwinder: the frame address (CFA) is r1 at the
     /// entry, then r31 until the epilogue. The return address is at
     /// CFA + 16, r31 at CFA - 8, the TOC pointer of the caller at
-    /// CFA - size + 24, the other registers below r31, each from the
+    /// CFA - size + 24 (+ 40 in ELFv1), the other registers below r31, each from the
     /// instruction after the one that writes it.
     pub fn prologue(&mut self, frame: &Frame) {
         self.word(MFLR | (n(R0) << 21));
@@ -1045,8 +1095,9 @@ impl Asm {
         self.rule(Cfi::DefCfaRegister(FP));
         self.push_frame(frame.size);
         if frame.calls {
-            self.store_w(Width::X, TOC, SP, TOC_SAVE);
-            self.rule(Cfi::Saved(TOC, frame.size - TOC_SAVE as u32));
+            let at = self.abi.toc_save();
+            self.store_w(Width::X, TOC, SP, at);
+            self.rule(Cfi::Saved(TOC, frame.size - at as u32));
         }
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };
@@ -1078,7 +1129,7 @@ impl Asm {
             self.rule(Cfi::Restored(s));
         }
         if frame.calls {
-            self.load_w(Width::X, TOC, SP, TOC_SAVE);
+            self.load_w(Width::X, TOC, SP, self.abi.toc_save());
             self.rule(Cfi::Restored(TOC));
         }
         self.mv(SP, FP);
@@ -1092,11 +1143,15 @@ impl Asm {
         self.rule(Cfi::Restore);
     }
 
-    /// `bl` to a symbol.
+    /// `bl` to a symbol; in ELFv1, followed by the `nop` the linker may
+    /// replace with the reload of the TOC pointer.
     pub fn call(&mut self, sym: &str) {
         let offset = self.code.len() as u32;
         self.relocs.push(CodeReloc { offset, kind: RelocKind::PpcRel24, symbol: sym.into(), addend: 0 });
-        self.word(BL)
+        self.word(BL);
+        if self.abi == Abi::Elfv1 {
+            self.word(NOP);
+        }
     }
 
     fn next_form(&mut self) -> (u8, usize) {
@@ -1224,7 +1279,7 @@ impl Asm {
             }
             Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), FP, frame.offset(*at)),
             Inst::StoreArg { w, src, at } => {
-                let off = self.in_doubleword(*w, arg_offset(*at));
+                let off = self.in_doubleword(*w, frame.abi.arg_offset(*at));
                 self.store_w(*w, r(src), SP, off)
             }
             Inst::LeaSym { dst, sym } => {
@@ -1243,6 +1298,20 @@ impl Asm {
                 let at = self.code.len() as u32;
                 self.call(sym);
                 self.unwind.calls.push(CallSite { start: at, end: at + 4, pad: None });
+            }
+            Inst::CallReg { target, .. } if self.abi == Abi::Elfv1 => {
+                // Through the descriptor, in r12: the code, the TOC pointer
+                // and the environment of the callee; then our own TOC
+                // pointer, which the prologue saved.
+                self.mv(R12, r(target));
+                self.load_w(Width::X, R0, R12, 0);
+                self.word(MTCTR | (n(R0) << 21));
+                self.load_w(Width::X, TOC, R12, 8);
+                self.load_w(Width::X, R11, R12, 16);
+                let at = self.code.len() as u32;
+                self.word(BCTRL);
+                self.unwind.calls.push(CallSite { start: at, end: at + 4, pad: None });
+                self.load_w(Width::X, TOC, SP, self.abi.toc_save());
             }
             Inst::CallReg { target, .. } => {
                 self.mv(R12, r(target));
@@ -1616,8 +1685,11 @@ mod tests {
         assert_eq!(enc_d(STDU, SP, SP, -128), 0xf821_ff81);
         assert_eq!(enc_d(STDU, R0, r3, 8), 0xf803_0009);
         assert_eq!(enc_x(STDUX, SP, SP, R0), 0x7c21_016a);
-        assert_eq!(enc_d(STD.d, TOC, SP, TOC_SAVE), 0xf841_0018);
-        assert_eq!(enc_d(LD.d, TOC, SP, TOC_SAVE), 0xe841_0018);
+        assert_eq!(enc_d(STD.d, TOC, SP, Abi::Elfv2.toc_save()), 0xf841_0018);
+        assert_eq!(enc_d(LD.d, TOC, SP, Abi::Elfv2.toc_save()), 0xe841_0018);
+        // What the unwinder of libgcc looks for after a call in ELFv1.
+        assert_eq!(enc_d(LD.d, TOC, SP, Abi::Elfv1.toc_save()), 0xe841_0028);
+        assert_eq!(NOP, 0x6000_0000);
         assert_eq!(enc_x(FADDS | DOUBLE, f1, f2, f3), 0xfc22_182a);
         assert_eq!(enc_x(FADDS, f1, f2, f3), 0xec22_182a);
         assert_eq!(enc_x(FSUBS | DOUBLE, f1, f2, f3), 0xfc22_1828);

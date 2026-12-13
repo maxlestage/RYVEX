@@ -9,6 +9,8 @@
 //! not the older one with function descriptors: the two targets share
 //! everything but the order of the bytes of an instruction word and the
 //! half of its doubleword where an `f32` passed on the stack lies.
+//! [`Ppc64Elfv1`] writes objects of the older convention, that of glibc on
+//! big-endian PowerPC64, for the linker of the system ([`inst::Abi`]).
 //!
 //! The code does not use a TOC: the address of a symbol is computed from
 //! the address of the instruction that asks for it, so that a function has
@@ -28,13 +30,25 @@ use ryvex_codegen::regalloc::{self, Class, MachInst, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
 use ryvex_codegen::unwind::{Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
-use ryvex_ir::{ByteOrder, Function, Linkage, Module};
+use ryvex_ir::{ByteOrder, Data, Function, Linkage, Module, Reloc, RelocForm};
 
 /// The backend for little-endian PowerPC64.
 pub struct Ppc64;
 
 /// The backend for big-endian PowerPC64.
 pub struct Ppc64be;
+
+/// The backend for big-endian PowerPC64 with the ELFv1 conventions, those
+/// of glibc there (Debian's `ppc64`): objects for the linker of the system
+/// (GNU ld; ld.lld does not link ELFv1). The symbol of a function names its
+/// descriptor in `.opd`, which the address of the function is, in the
+/// data and in the code; the code has a local symbol, `.L.` and the name,
+/// which the descriptor and the unwinding tables point to. The linker sends
+/// a `bl` to a descriptor to its code. The IR clang writes for that target
+/// (its data layout says `Fi64`) is imported as for ELFv2: the two lower
+/// the arguments of C alike, but for the structures of floats, which only
+/// ELFv2 passes in float registers.
+pub struct Ppc64Elfv1;
 
 /// What the allocator may use: values that live across calls go to r14 to
 /// r30 and f14 to f29; r11 and r12, f30 and f31 are kept for values in
@@ -103,7 +117,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
 /// [`compile_function`], for the target of the byte order given.
 pub fn compile_function_in(order: ByteOrder, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &Signatures::new(), 0, order)?.0)
+    Ok(compile(f, &Signatures::new(), 0, order, Abi::Elfv2)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
@@ -113,7 +127,7 @@ pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunc
 
 /// [`compile_function_of`], for the target of the byte order given.
 pub fn compile_function_of_in(order: ByteOrder, module: &Module, f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, &signatures(module), 0, order)?.0)
+    Ok(compile(f, &signatures(module), 0, order, Abi::Elfv2)?.0)
 }
 
 fn signatures(module: &Module) -> Signatures<'_> {
@@ -133,7 +147,7 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// [`compile_function_with_jumps`], for the target of the byte order given.
 #[doc(hidden)]
 pub fn compile_function_with_jumps_in(order: ByteOrder, f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    Ok(compile(f, &Signatures::new(), first_form, order)?.0)
+    Ok(compile(f, &Signatures::new(), first_form, order, Abi::Elfv2)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
@@ -145,6 +159,7 @@ fn compile(
     signatures: &Signatures,
     first_form: u8,
     order: ByteOrder,
+    abi: Abi,
 ) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
@@ -176,13 +191,14 @@ fn compile(
     off &= !7;
     let spill_base = off;
     off -= 8 * alloc.spill_slots as i32;
-    let size = ((-off) as u32 + FRAME_HEADER + lowered.outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size, calls: lowered.outgoing != 0 };
+    let size = ((-off) as u32 + abi.header() + lowered.outgoing).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size, calls: lowered.outgoing != 0, abi };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
     loop {
         let mut asm = Asm::with_first_form(order, lowered.code.blocks.len(), forms, first_form.min(2));
+        asm.abi = abi;
         asm.unwind = Unwind::of(&prepared.func);
         asm.prologue(&frame);
         let mut map = Recorder::new();
@@ -244,23 +260,57 @@ fn compile(
     }
 }
 
-/// The object of a module for one of the two targets: after the data of
-/// the module, the unwinding tables of its functions (see
-/// [`ryvex_codegen::unwind`]).
-fn object(arch: Arch, module: &Module) -> Result<Object> {
+/// The object of a module for one of the targets: after the data of the
+/// module, the descriptors of its functions in ELFv1, then the unwinding
+/// tables of its functions (see [`ryvex_codegen::unwind`]).
+fn object(arch: Arch, abi: Abi, module: &Module) -> Result<Object> {
     let signatures = signatures(module);
-    let backend = if arch == Arch::Ppc64 { "ppc64-linux" } else { "ppc64le-linux" };
+    let backend = match (arch, abi) {
+        (Arch::Ppc64, Abi::Elfv1) => "ppc64-elfv1-linux",
+        (Arch::Ppc64, Abi::Elfv2) => "ppc64-linux",
+        _ => "ppc64le-linux",
+    };
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
-    let (functions, unwind): (Vec<_>, Vec<_>) = module
+    let (mut functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
-        .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, arch.byte_order())))
+        .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0, arch.byte_order(), abi)))
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .unzip();
     let mut data = module.data.clone();
+    if abi == Abi::Elfv1 {
+        data.extend(descriptors(&mut functions));
+    }
     data.extend(ryvex_codegen::unwind::tables(arch, &functions, &unwind)?);
     Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data })
+}
+
+/// The descriptors of ELFv1, one per function, in `.opd`: the address of
+/// its code, the TOC pointer (`.TOC.`, written as `R_PPC64_TOC`) and an
+/// environment, zero. Each takes the symbol and the linkage of its
+/// function, whose code is renamed `.L.` and its name, a local symbol.
+fn descriptors(functions: &mut [CompiledFunction]) -> Vec<Data> {
+    functions
+        .iter_mut()
+        .map(|f| {
+            let code = format!(".L.{}", f.name);
+            let name = std::mem::replace(&mut f.name, code.clone());
+            let linkage = std::mem::replace(&mut f.linkage, Linkage::Local);
+            let field =
+                |offset, symbol: &str| Reloc { offset, symbol: symbol.into(), addend: 0, form: RelocForm::Abs64 };
+            Data {
+                name,
+                linkage,
+                writable: true,
+                align: 8,
+                bytes: vec![0; 24],
+                zeros: 0,
+                section: Some(ryvex_codegen::elf::OPD.into()),
+                relocs: vec![field(0, &code), field(8, ryvex_codegen::elf::TOC_BASE)],
+            }
+        })
+        .collect()
 }
 
 impl Backend for Ppc64 {
@@ -269,7 +319,7 @@ impl Backend for Ppc64 {
     }
 
     fn compile(&self, module: &Module) -> Result<Object> {
-        object(Arch::Ppc64le, module)
+        object(Arch::Ppc64le, Abi::Elfv2, module)
     }
 }
 
@@ -279,7 +329,17 @@ impl Backend for Ppc64be {
     }
 
     fn compile(&self, module: &Module) -> Result<Object> {
-        object(Arch::Ppc64, module)
+        object(Arch::Ppc64, Abi::Elfv2, module)
+    }
+}
+
+impl Backend for Ppc64Elfv1 {
+    fn arch(&self) -> Arch {
+        Arch::Ppc64
+    }
+
+    fn compile(&self, module: &Module) -> Result<Object> {
+        object(Arch::Ppc64, Abi::Elfv1, module)
     }
 }
 
@@ -322,7 +382,7 @@ pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8
     let main = module.function("main").ok_or_else(|| ryvex_codegen::Error("no main function".into()))?;
     let returns = main.ret.is_some();
     let arch = if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le };
-    let mut obj = object(arch, &module)?;
+    let mut obj = object(arch, Abi::Elfv2, &module)?;
     obj.functions.insert(0, start_in(order, returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
@@ -362,13 +422,16 @@ b4:
     /// between it and the next call. A function with a landing block saves
     /// every float register the convention asks to keep, and keeps none of
     /// its values there ([`LANDING_CLOBBERED`]). `tests/unwind.rs` checks
-    /// the rules of every instruction against the code.
+    /// the rules of every instruction against the code. In ELFv1 a `nop`
+    /// follows each call.
     #[test]
     fn calls_and_landing_blocks() {
-        for order in [ByteOrder::Little, ByteOrder::Big] {
+        for (order, abi) in
+            [(ByteOrder::Little, Abi::Elfv2), (ByteOrder::Big, Abi::Elfv2), (ByteOrder::Big, Abi::Elfv1)]
+        {
             let f = ryvex_ir::parse::function(GUARDED).unwrap();
             ryvex_ir::verify::function(&f).unwrap();
-            let (compiled, u) = compile(&f, &Signatures::new(), 0, order).unwrap();
+            let (compiled, u) = compile(&f, &Signatures::new(), 0, order, abi).unwrap();
             let word = |at: u32| order.read(&compiled.code[at as usize..at as usize + 4]) as u32;
             let prologue = [(8, Cfi::SavedAbove(LR, 16)), (12, Cfi::Saved(FP, 8)), (16, Cfi::DefCfaRegister(FP))];
             assert_eq!(u.cfi[..3], prologue);
@@ -385,6 +448,7 @@ b4:
             assert_eq!(u.calls.len(), 3);
             for c in &u.calls {
                 assert_eq!((word(c.start) & 0xfc00_0003, c.end), (0x4800_0001, c.start + 4));
+                assert_eq!(word(c.end) == 0x6000_0000, abi == Abi::Elfv1);
             }
             assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
             assert_eq!(u.pads.len(), 1);
@@ -402,5 +466,25 @@ b4:
             let names: Vec<&str> = obj.data.iter().map(|d| d.name.as_str()).collect();
             assert_eq!(names, ["__ryvex_eh_frame", "GCC_except_table1", "DW.ref.__gxx_personality_v0"]);
         }
+        // ELFv1: a descriptor per function, which the symbol of the
+        // function names; the code and the tables keep a local symbol.
+        let obj = Ppc64Elfv1.compile(&m).unwrap();
+        let names: Vec<&str> = obj.data.iter().map(|d| d.name.as_str()).collect();
+        let tables = ["__ryvex_eh_frame", "GCC_except_table1", "DW.ref.__gxx_personality_v0"];
+        assert_eq!(names, [&["plain", "guarded"][..], &tables].concat());
+        let code: Vec<(&str, Linkage)> = obj.functions.iter().map(|f| (f.name.as_str(), f.linkage)).collect();
+        assert_eq!(code, [(".L.plain", Linkage::Local), (".L.guarded", Linkage::Local)]);
+        for d in &obj.data[..2] {
+            assert_eq!(
+                (d.section.as_deref(), d.bytes.len(), d.linkage),
+                (Some(".opd"), 24, m.function(&d.name).unwrap().linkage)
+            );
+            let fields: Vec<(u32, &str)> = d.relocs.iter().map(|r| (r.offset, r.symbol.as_str())).collect();
+            assert_eq!(fields, [(0, format!(".L.{}", d.name).as_str()), (8, ".TOC.")]);
+        }
+        let elf = ryvex_codegen::elf::write_object(&obj).unwrap();
+        // e_flags: objects of ELFv1, which RYVEX does not link itself.
+        assert_eq!(u32::from_be_bytes(elf[48..52].try_into().unwrap()), 1);
+        assert!(ryvex_codegen::elf::link_executable(&[obj], "plain").is_err());
     }
 }

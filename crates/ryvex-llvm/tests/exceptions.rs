@@ -563,9 +563,10 @@ fn arm_summary(object: &Path) -> (Vec<String>, usize) {
     (vec![], String::from_utf8_lossy(&out.stdout).matches("Model: Generic").count())
 }
 
-/// `tests/cpp/exceptions/noheader.cpp` for AArch64, RISC-V, s390x, MIPS64
-/// (both byte orders), SPARC64, i686 and ARMv7, without running it (the
-/// same file runs on x86-64 with the other programs;
+/// `tests/cpp/exceptions/noheader.cpp` for AArch64, RISC-V, LoongArch64,
+/// PowerPC64 (little-endian, and big-endian in ELFv2 and in ELFv1), s390x,
+/// MIPS64 (both byte orders), SPARC64, i686 and ARMv7, without running it
+/// (the same file runs on x86-64 with the other programs;
 /// `rust_panics_that_unwind_on_*` run AArch64 and RISC-V under qemu,
 /// `cpp_programs_with_exceptions_on_*` the others where their C++ library
 /// is installed): the IR of clang++ is
@@ -588,9 +589,13 @@ fn cpp_exception_tables_of_other_targets() {
     let dir = TempDir::new("cross-tables");
     let armv7: &[&str] =
         &["--target=armv7a-linux-gnueabihf", "-mfpu=vfpv3-d16", "-mfloat-abi=hard", "-marm", "-fno-pic"];
-    let targets: [(&[&str], Arch, &dyn Backend); 8] = [
+    let targets: [(&[&str], Arch, &dyn Backend); 12] = [
         (&["--target=aarch64-linux-gnu", "-march=armv8-a"], Arch::Aarch64, &ryvex_a64::A64),
         (&["--target=riscv64-linux-gnu", "-march=rv64gc"], Arch::Riscv64, &ryvex_rv64::Rv64),
+        (&["--target=loongarch64-linux-gnu"], Arch::Loongarch64, &ryvex_la64::La64),
+        (&["--target=powerpc64le-linux-gnu"], Arch::Ppc64le, &ryvex_ppc64::Ppc64),
+        (&["--target=powerpc64-linux-gnu", "-mabi=elfv2"], Arch::Ppc64, &ryvex_ppc64::Ppc64be),
+        (&["--target=powerpc64-linux-gnu"], Arch::Ppc64, &ryvex_ppc64::Ppc64Elfv1),
         (&["--target=s390x-linux-gnu"], Arch::S390x, &ryvex_s390x::S390x),
         (&["--target=mips64-linux-gnuabi64"], Arch::Mips64, &ryvex_mips64::Mips64),
         (&["--target=mips64el-linux-gnuabi64"], Arch::Mips64el, &ryvex_mips64::Mips64el),
@@ -604,8 +609,11 @@ fn cpp_exception_tables_of_other_targets() {
             eprintln!("no clang++ generates code for {}: skipped", arch.name());
             continue;
         };
+        // Big-endian PowerPC64 twice: in ELFv1, the default of clang++ for
+        // glibc, and in ELFv2.
+        let abi = if target.contains(&"-mabi=elfv2") { "-elfv2" } else { "" };
         for level in ["-O0", "-O2"] {
-            let name = format!("{}{level}", arch.name());
+            let name = format!("{}{abi}{level}", arch.name());
             let (ll, theirs) = (dir.path(&format!("{name}.ll")), dir.path(&format!("{name}-clang.o")));
             let mut args: Vec<&str> = target.to_vec();
             args.extend([level, "-fno-stack-protector", src.to_str().unwrap()]);
@@ -660,12 +668,12 @@ struct Cross {
     /// What clang++ needs besides the triple and the libraries.
     flags: &'static [&'static str],
     /// What the static link needs: the C library of MIPS asks for an
-    /// executable stack.
+    /// executable stack, PowerPC64 for the stubs of POWER9.
     link: &'static [&'static str],
     /// Whether the link is by the `ld` of the cross binutils
     /// (`usr/bin/TRIPLE-ld`) rather than by ld.lld, which does not know the
     /// relocations of the thread-local variables of the C library of
-    /// SPARC64.
+    /// SPARC64, nor the ELFv1 of big-endian PowerPC64.
     gnu_ld: bool,
     backend: &'static dyn Backend,
 }
@@ -732,6 +740,36 @@ const ARMV7: Cross = Cross {
     link: &[],
     gnu_ld: false,
     backend: &ryvex_armv7::Armv7,
+};
+/// Little-endian PowerPC64, ELFv2 as its C library. A call of RYVEX,
+/// which keeps no TOC, goes to a function that wants one through a stub of
+/// the linker: one without the instructions of POWER10, which qemu-ppc64le
+/// does not emulate by default.
+const PPC64LE: Cross = Cross {
+    arch: Arch::Ppc64le,
+    triple: "powerpc64le-linux-gnu",
+    flags: &[],
+    link: &["-Wl,--no-power10-stubs"],
+    gnu_ld: false,
+    backend: &ryvex_ppc64::Ppc64,
+};
+/// Big-endian PowerPC64 with glibc: the ELFv1 conventions, with function
+/// descriptors, which ld.lld does not link.
+const PPC64: Cross = Cross {
+    arch: Arch::Ppc64,
+    triple: "powerpc64-linux-gnu",
+    flags: &[],
+    link: &[],
+    gnu_ld: true,
+    backend: &ryvex_ppc64::Ppc64Elfv1,
+};
+const LOONGARCH64: Cross = Cross {
+    arch: Arch::Loongarch64,
+    triple: "loongarch64-linux-gnu",
+    flags: &[],
+    link: &[],
+    gnu_ld: false,
+    backend: &ryvex_la64::La64,
 };
 
 impl Cross {
@@ -800,6 +838,9 @@ impl Cross {
             Arch::Sparc64 => Some("qemu-sparc64"),
             Arch::Mips64 => Some("qemu-mips64"),
             Arch::Armv7 => Some("qemu-arm"),
+            Arch::Ppc64le => Some("qemu-ppc64le"),
+            Arch::Ppc64 => Some("qemu-ppc64"),
+            Arch::Loongarch64 => Some("qemu-loongarch64"),
             _ => Some("qemu-mips64el"),
         }
     }
@@ -1009,4 +1050,22 @@ fn cpp_programs_with_exceptions_on_i686() {
 #[test]
 fn cpp_programs_with_exceptions_on_armv7() {
     cpp_programs_on(&ARMV7);
+}
+
+/// The programs on little-endian PowerPC64, under qemu-ppc64le.
+#[test]
+fn cpp_programs_with_exceptions_on_ppc64le() {
+    cpp_programs_on(&PPC64LE);
+}
+
+/// The programs on big-endian PowerPC64, ELFv1, under qemu-ppc64.
+#[test]
+fn cpp_programs_with_exceptions_on_ppc64() {
+    cpp_programs_on(&PPC64);
+}
+
+/// The programs on LoongArch64, under qemu-loongarch64.
+#[test]
+fn cpp_programs_with_exceptions_on_loongarch64() {
+    cpp_programs_on(&LOONGARCH64);
 }
