@@ -23,7 +23,12 @@
 //!   several results, the table holds a function that calls it, gives its
 //!   first result and leaves result `n` of wasm type `t` in a mutable global
 //!   of its own, where `call_ind` reads it: a call need not name every
-//!   result of its callee. `main` and every function
+//!   result of its callee. A `call_ind` without a result is a
+//!   `call_indirect` on a second table, present when the module has such a
+//!   call: there, at the same index, a function whose address is taken and
+//!   that gives results is a function that calls it and drops them, so that
+//!   a call through a pointer may ignore what its callee returns, as it does
+//!   on the other targets. `main` and every function
 //!   with export linkage are exported under their names.
 //! - The host: `sys write` calls the import `env.write(fd: i32, ptr: i32,
 //!   len: i64) -> i64`, `sys exit` calls `env.exit(code: i32)`, then traps if
@@ -59,6 +64,9 @@ use std::collections::HashMap;
 
 /// The global of the stack pointer.
 pub(crate) const SP_GLOBAL: u32 = 0;
+
+/// The table of the calls through a pointer that take no result.
+pub(crate) const VOID_TABLE: u32 = 1;
 
 /// The name of the backend in the keys of the code it keeps.
 const BACKEND: &str = "wasm32";
@@ -426,6 +434,21 @@ fn resolve(cx: &mut Ctx, body: &CompiledFunction) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The functions whose address the module takes, in its code or its data:
+/// those a call through a pointer may reach.
+fn address_taken(m: &Module) -> std::collections::HashSet<&str> {
+    let mut out = std::collections::HashSet::new();
+    for f in &m.functions {
+        for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Addr(s) = f.inst(v) {
+                out.insert(s.as_str());
+            }
+        }
+    }
+    out.extend(m.data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str()));
+    out
+}
+
 /// Puts the module together from the bodies of its functions.
 fn assemble(m: &Module, layout: Layout, imports: Vec<Import>, bodies: &[CompiledFunction]) -> Result<Vec<u8>> {
     let nimports = imports.len() as u32;
@@ -456,8 +479,28 @@ fn assemble(m: &Module, layout: Layout, imports: Vec<Import>, bodies: &[Compiled
         func_types.push(cx.type_index(ty));
         bodies.push(func::thunk(&cx, nimports + i as u32, f));
         entries.push(nimports + m.functions.len() as u32 + thunks.len() as u32);
-        thunks.push(f);
+        thunks.push((f, "indirect"));
     }
+    // The second table, for the calls through a pointer that take no
+    // result: a function that gives none is there itself, one that gives
+    // some and whose address is taken is called by a function that drops
+    // them. The others are never called through a pointer.
+    let void_entries: Option<Vec<u32>> = m.functions.iter().any(func::has_void_call_ind).then(|| {
+        let taken = address_taken(m);
+        let mut out = vec![];
+        for (i, f) in m.functions.iter().enumerate() {
+            if func::results(f).is_empty() || !taken.contains(f.name.as_str()) {
+                out.push(nimports + i as u32);
+                continue;
+            }
+            let ty = FuncType { params: signature(f).params, results: vec![] };
+            func_types.push(cx.type_index(ty));
+            bodies.push(func::void_thunk(nimports + i as u32, f));
+            out.push(nimports + m.functions.len() as u32 + thunks.len() as u32);
+            thunks.push((f, "void"));
+        }
+        out
+    });
 
     let mut out = b"\0asm".to_vec();
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -488,11 +531,15 @@ fn assemble(m: &Module, layout: Layout, imports: Vec<Import>, bodies: &[Compiled
     }
     section(&mut out, 3, &s);
 
-    // The table: entry 0 null, then every function.
+    // The tables: entry 0 null, then every function.
     let table_size = m.functions.len() as u64 + 1;
-    let mut s = vec![1, 0x70, 0x01];
-    uleb(&mut s, table_size);
-    uleb(&mut s, table_size);
+    let tables = 1 + u8::from(void_entries.is_some());
+    let mut s = vec![tables];
+    for _ in 0..tables {
+        s.extend_from_slice(&[0x70, 0x01]);
+        uleb(&mut s, table_size);
+        uleb(&mut s, table_size);
+    }
     section(&mut out, 4, &s);
 
     let mut s = vec![1, 0x00];
@@ -544,10 +591,20 @@ fn assemble(m: &Module, layout: Layout, imports: Vec<Import>, bodies: &[Compiled
     section(&mut out, 7, &s);
 
     if !m.functions.is_empty() {
-        let mut s = vec![1, 0x00, encode::op::I32_CONST, 1, encode::op::END];
+        let mut s = vec![tables, 0x00, encode::op::I32_CONST, 1, encode::op::END];
         uleb(&mut s, entries.len() as u64);
         for &e in &entries {
             uleb(&mut s, e as u64);
+        }
+        if let Some(void_entries) = &void_entries {
+            // An active segment of an explicit table, of function indices.
+            s.push(0x02);
+            uleb(&mut s, VOID_TABLE as u64);
+            s.extend_from_slice(&[encode::op::I32_CONST, 1, encode::op::END, 0x00]);
+            uleb(&mut s, void_entries.len() as u64);
+            for &e in void_entries {
+                uleb(&mut s, e as u64);
+            }
         }
         section(&mut out, 9, &s);
     }
@@ -581,9 +638,9 @@ fn assemble(m: &Module, layout: Layout, imports: Vec<Import>, bodies: &[Compiled
         uleb(&mut names, (nimports as usize + i) as u64);
         name(&mut names, &f.name);
     }
-    for (i, f) in thunks.iter().enumerate() {
+    for (i, (f, kind)) in thunks.iter().enumerate() {
         uleb(&mut names, (nimports as usize + m.functions.len() + i) as u64);
-        name(&mut names, &format!("{}.indirect", f.name));
+        name(&mut names, &format!("{}.{kind}", f.name));
     }
     let mut s = vec![];
     name(&mut s, "name");

@@ -831,6 +831,107 @@ b2:
     );
 }
 
+/// Calls through a pointer that take no result, to functions that give
+/// one, several or none: a `call_indirect` of the callee's signature would
+/// trap; the second table holds functions that drop the results.
+#[test]
+fn indirect_calls_without_a_result() {
+    check(
+        "call_ind_void",
+        &with_put(
+            r#"
+data mut @total align 8 = "\x00\x00\x00\x00\x00\x00\x00\x00"
+data mut @fns align 8 = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" { 0: @bump, 8: @halves }
+
+; Adds its argument to @total and gives the new total.
+fn @bump(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = addr @total
+  v2:i64 = load v1
+  v3:i64 = add v2, v0
+  store v3, v1
+  ret v3
+}
+
+; Three results: an f64, an i32 and an i8.
+fn @halves(i64) -> (f64, i32, i8) {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 100
+  v2:i64 = call @bump(v1)
+  v3:f64 = sitofp v0
+  v4:i32 = trunc v0
+  v5:i8 = iconst 1
+  retx 1, v4
+  retx 2, v5
+  ret v3
+}
+
+fn @scale(i32, f32) -> f32 {
+b0:
+  v0:i32 = param 0
+  v1:f32 = param 1
+  v2:i64 = sext v0
+  v3:i64 = call @bump(v2)
+  v4:f32 = fadd v1, v1
+  ret v4
+}
+
+fn @quiet(i64) {
+b0:
+  v0:i64 = param 0
+  v1:i64 = call @bump(v0)
+  ret
+}
+
+; Never called through a pointer.
+fn @direct() -> i64 {
+b0:
+  v0:i64 = iconst 2
+  ret v0
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @fns
+  v1:ptr = load v0
+  v2:ptr = load v0+8
+  v3:ptr = addr @scale
+  v4:ptr = addr @quiet
+  v5:i64 = iconst 5
+  call_ind v1(v5)
+  call_ind v2(v5)
+  v6:i32 = iconst 7
+  v7:f32 = fconst 1.5
+  call_ind v3(v6, v7)
+  v8:i64 = iconst 1000
+  call_ind v4(v8)
+  ; The same functions with their results.
+  v9:i64 = call_ind v1(v5)
+  call @put(v9)
+  v10:f64 = call_ind v2(v5)
+  v11:i32 = result v10, 1
+  v12:i64 = fptosi v10
+  call @put(v12)
+  v13:i64 = sext v11
+  call @put(v13)
+  v14:f32 = call_ind v3(v6, v7)
+  v15:i64 = fptosi v14
+  call @put(v15)
+  v16:i64 = call @direct()
+  call @put(v16)
+  v17:ptr = addr @total
+  v18:i64 = load v17
+  call @put(v18)
+  v19:i32 = trunc v18
+  ret v19
+}
+"#,
+        ),
+    );
+}
+
 #[test]
 fn slots_in_recursion() {
     check(

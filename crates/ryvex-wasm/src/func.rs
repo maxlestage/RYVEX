@@ -37,7 +37,7 @@
 //! to the next ([`ryvex_codegen::reuse`]) whatever else changed.
 
 use crate::encode::{FuncType, ValType, op, sleb, uleb};
-use crate::{Ctx, SP_GLOBAL, valtype};
+use crate::{Ctx, SP_GLOBAL, VOID_TABLE, valtype};
 use ryvex_codegen::{CodeReloc, CompiledFunction, Error, RelocKind, Result};
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::*;
@@ -164,6 +164,29 @@ pub(crate) fn thunk(cx: &Ctx, index: u32, g: &Function) -> Vec<u8> {
     }
     code.push(op::END);
     code
+}
+
+/// The body of the function the second table holds for `g`, a function
+/// with results whose address is taken, at wasm index `index`: it takes the
+/// arguments of `g`, calls it and drops its results, for the calls through
+/// a pointer that want none.
+pub(crate) fn void_thunk(index: u32, g: &Function) -> Vec<u8> {
+    let mut code = vec![0];
+    for i in 0..g.params.len() as u32 {
+        code.push(op::LOCAL_GET);
+        uleb(&mut code, i as u64);
+    }
+    code.push(op::CALL);
+    uleb(&mut code, index as u64);
+    code.extend(std::iter::repeat_n(op::DROP, results(g).len()));
+    code.push(op::END);
+    code
+}
+
+/// Whether `f` calls through a pointer without taking a result, which the
+/// second table is for.
+pub(crate) fn has_void_call_ind(f: &Function) -> bool {
+    f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::CallInd(..)) && f.ty(v).is_none())
 }
 
 fn narrow(t: Type) -> bool {
@@ -906,7 +929,9 @@ impl Emitter<'_, '_> {
                 // with several results, a function that leaves the others in
                 // globals (see `thunk`), so that a call need not name them
                 // all; the optimizer removes the `result` instructions no one
-                // reads.
+                // reads. A call without a result goes through the second
+                // table, whose functions give none (see `void_thunk`),
+                // whatever its callee returns.
                 let sig = FuncType {
                     params: args.iter().map(|&a| valtype(f.value_type(a))).collect(),
                     results: ty.map(valtype).into_iter().collect(),
@@ -917,7 +942,7 @@ impl Emitter<'_, '_> {
                 self.get(*p);
                 self.op(op::CALL_INDIRECT);
                 self.reloc(RelocKind::WasmType, &type_name(&sig), 0);
-                self.op(0);
+                self.op(if ty.is_some() { 0 } else { VOID_TABLE as u8 });
                 self.take_results(v, ty.is_some(), 0, false);
                 for (n, r) in self.results_of.get(&v).cloned().unwrap_or_default() {
                     // A `global.get` of the global of the result, or zero if
