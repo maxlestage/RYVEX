@@ -181,15 +181,7 @@ pub fn compile(source_path: &Path, options: &Options) -> Result<ryvex_ir::Module
 /// Compiles a C file as [`compile`] does, and keeps what the backend of the
 /// target needs beside the module.
 pub fn compile_unit(source_path: &Path, options: &Options) -> Result<Compiled, Diagnostics> {
-    let text = match std::fs::read(source_path) {
-        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
-        Err(e) => {
-            return Err(Diagnostics::single(Diagnostic::new(
-                Severity::Error,
-                format!("cannot read {}: {e}", source_path.display()),
-            )));
-        }
-    };
+    let text = read_source(source_path)?;
     compile_source(&source_path.display().to_string(), Some(source_path.to_path_buf()), &text, options)
 }
 
@@ -217,14 +209,82 @@ pub fn parse_str_unit(
     parse_source(name, path, source, options).map(|parsed| parsed.0)
 }
 
-/// The tree of a unit, the convention of its target, and the map of its
-/// sources that diagnostics are rendered with.
-fn parse_source(
+/// A translation unit after the preprocessor: what the parser and the
+/// lowering to the IR read, and nothing else. Two units whose
+/// [`Preprocessed::key`] is the same give the same module (before the
+/// optimizer), whatever their text, their headers, the options that made
+/// them: a build can keep what the front-end makes of one under that key.
+pub struct Preprocessed {
+    tokens: Vec<lex::Token>,
+    /// What `#pragma pack` says, by the index of the token it is before.
+    packs: Vec<(usize, u64)>,
+    map: diag::SourceMap,
+    target: Target,
+    conv: abi::Conv,
+}
+
+impl Preprocessed {
+    /// Everything the parser and the lowering read of the unit: the target,
+    /// the kind and text of each token, and the packing of structures. The
+    /// places of the tokens (lines, files) reach only diagnostics, and are
+    /// left out: a comment or a blank line changes nothing.
+    pub fn key(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.tokens.len() * 8);
+        out.extend_from_slice(b"ryvex-c front-end 1\0");
+        out.extend_from_slice(self.target.name().as_bytes());
+        out.push(0);
+        for t in &self.tokens {
+            let kind = match t.kind {
+                lex::Kind::Ident => b'i',
+                lex::Kind::Number => b'n',
+                lex::Kind::Char => b'c',
+                lex::Kind::Str => b's',
+                lex::Kind::Punct => b'p',
+                lex::Kind::Other => b'o',
+                lex::Kind::Eof => b'e',
+            };
+            out.push(kind);
+            out.extend_from_slice(&(t.text.len() as u32).to_le_bytes());
+            out.extend_from_slice(t.text.as_bytes());
+        }
+        out.push(0);
+        for (at, pack) in &self.packs {
+            out.extend_from_slice(&(*at as u64).to_le_bytes());
+            out.extend_from_slice(&pack.to_le_bytes());
+        }
+        out
+    }
+
+    /// The files the preprocessor read, in the order it read them: the name
+    /// shown in diagnostics, and the text.
+    pub fn sources(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.map.files.iter().map(|f| (f.name.as_str(), &*f.text))
+    }
+}
+
+/// Preprocesses a C file: the first half of [`compile_unit`].
+pub fn preprocess_unit(source_path: &Path, options: &Options) -> Result<Preprocessed, Diagnostics> {
+    let text = read_source(source_path)?;
+    preprocess_source(&source_path.display().to_string(), Some(source_path.to_path_buf()), &text, options)
+}
+
+/// The text of a source file.
+fn read_source(source_path: &Path) -> Result<String, Diagnostics> {
+    match std::fs::read(source_path) {
+        Ok(b) => Ok(String::from_utf8_lossy(&b).into_owned()),
+        Err(e) => Err(Diagnostics::single(Diagnostic::new(
+            Severity::Error,
+            format!("cannot read {}: {e}", source_path.display()),
+        ))),
+    }
+}
+
+fn preprocess_source(
     name: &str,
     path: Option<PathBuf>,
     source: &str,
     options: &Options,
-) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
+) -> Result<Preprocessed, Diagnostics> {
     if options.arch == Arch::Wasm32 {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
@@ -244,14 +304,34 @@ fn parse_source(
         Ok(t) => t,
         Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
     };
-    match parse::parse_packed(tokens, target, std::mem::take(&mut pp.packs)) {
-        Ok(unit) => Ok((unit, conv, pp.map)),
-        Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&pp.map)).collect())),
+    let packs = std::mem::take(&mut pp.packs);
+    Ok(Preprocessed { tokens, packs, map: pp.map, target, conv })
+}
+
+/// The tree of a unit, the convention of its target, and the map of its
+/// sources that diagnostics are rendered with.
+fn parse_source(
+    name: &str,
+    path: Option<PathBuf>,
+    source: &str,
+    options: &Options,
+) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
+    parse_preprocessed(preprocess_source(name, path, source, options)?)
+}
+
+fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
+    match parse::parse_packed(p.tokens, p.target, p.packs) {
+        Ok(unit) => Ok((unit, p.conv, p.map)),
+        Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }
 }
 
-fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
-    let (unit, conv, map) = parse_source(name, path, source, options)?;
+/// The second half of [`compile_unit`] but the optimizer: parses a unit,
+/// lowers it to the IR and verifies the module. What no function of it
+/// uses (the `static` functions and variables of the headers first) is
+/// removed, at every level: the module is as [`optimize_unit`] takes it.
+pub fn lower(p: Preprocessed) -> Result<Compiled, Diagnostics> {
+    let (unit, conv, map) = parse_preprocessed(p)?;
     let (mut module, variadic) = match codegen::generate_for(&unit, conv) {
         Ok(m) => m,
         Err(e) => return Err(Diagnostics::single(e.render(&map))),
@@ -266,8 +346,19 @@ fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Opt
     // those of the headers first, are not compiled further, and what only
     // they call is not asked of the C library.
     ryvex_opt::globaldce::run(&mut module);
-    ryvex_opt::optimize_for(&mut module, options.opt, options.arch.data_layout());
     Ok(Compiled { module, variadic })
+}
+
+/// The last step of [`compile_unit`]: the optimizer, at the level of the
+/// options, for their target.
+pub fn optimize_unit(c: &mut Compiled, options: &Options) {
+    ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
+}
+
+fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
+    let mut c = lower(preprocess_source(name, path, source, options)?)?;
+    optimize_unit(&mut c, options);
+    Ok(c)
 }
 
 /// Preprocesses C source and gives the text of its tokens, one line of

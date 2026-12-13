@@ -140,6 +140,13 @@ fn owner(policy: &Policy) -> Option<(u32, Option<u64>)> {
     }
 }
 
+/// The file of the store that holds when it was last swept, in seconds
+/// since 1970 ([`Store::sweep_if_due`]).
+const SWEPT: &str = ".swept";
+
+/// How often the commands that build sweep the store, at most, in seconds.
+pub const SWEEP_EVERY: u64 = 60;
+
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> Store {
         Store { root: root.as_ref().to_path_buf() }
@@ -282,6 +289,27 @@ impl Store {
         self.len() == 0
     }
 
+    /// Sweeps as [`Store::sweep`] does, unless the store was swept less than
+    /// `every` seconds ago (a policy `off` sweeps at once): what the
+    /// commands that build call, which may run by the hundred in a minute
+    /// (one per file of a C project) and would each read every entry. An
+    /// entry past its time is never served meanwhile ([`Store::get`] checks
+    /// it); the budget may be passed by what that interval adds. `None`
+    /// when it did not sweep.
+    pub fn sweep_if_due(&self, policy: &Policy, now: u64, every: u64) -> Option<(usize, u64)> {
+        let stamp = self.root.join(SWEPT);
+        let last = fs::read_to_string(&stamp).ok().and_then(|t| t.trim().parse::<u64>().ok());
+        let recent = last.is_some_and(|t| t <= now && now - t < every);
+        if recent && policy.retention != Retention::Off {
+            return None;
+        }
+        let swept = self.sweep(policy, now);
+        if self.root.is_dir() {
+            let _ = fs::write(&stamp, now.to_string());
+        }
+        Some(swept)
+    }
+
     /// Destroys the dead entries, the unfinished ones, then the least recently
     /// used while the store is over its budget. Gives how many entries went, and
     /// the bytes freed.
@@ -407,6 +435,25 @@ mod tests {
         assert_eq!(store.sweep(&ttl(100), 1100).0, 0);
         assert_eq!(store.sweep(&ttl(100), 1200).0, 1);
         assert!(store.get(&k, &ttl(100), 1200).is_none());
+        let _ = remove_all(&dir);
+    }
+
+    #[test]
+    fn the_commands_that_build_sweep_once_a_minute_at_most() {
+        let dir = temp("due");
+        let store = Store::open(dir.join("store"));
+        let k = key(&[b"short"]);
+        store.put_bytes(&k, b"x", "short", &ttl(10), 1000).unwrap();
+        assert_eq!(store.sweep_if_due(&ttl(10), 1000, 60), Some((0, 0)));
+        // Past its time at 1030, but the last sweep was at 1000.
+        assert!(store.sweep_if_due(&ttl(10), 1030, 60).is_none());
+        assert_eq!(store.len(), 1, "the stamp is not an entry");
+        assert!(!store.contains(&k, 1030), "an entry past its time is not served");
+        assert_eq!(store.sweep_if_due(&ttl(10), 1060, 60).map(|r| r.0), Some(1));
+        // `off` destroys everything at once.
+        store.put_bytes(&k, b"x", "short", &ttl(10), 1061).unwrap();
+        let off = Policy { retention: Retention::Off, ..Policy::default() };
+        assert_eq!(store.sweep_if_due(&off, 1062, 60).map(|r| r.0), Some(1));
         let _ = remove_all(&dir);
     }
 

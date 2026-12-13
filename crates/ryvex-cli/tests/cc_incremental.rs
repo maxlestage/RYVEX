@@ -1,0 +1,305 @@
+//! Incremental builds of C: `ryvex cc` with a cache that outlives the
+//! command. The front-end keeps the module of each preprocessed unit, the
+//! optimizer and the backends the work of each function; an edit of one
+//! function compiles that function again and reuses the rest, an edit of a
+//! header, of a macro given by `-D`, of the level or of the target compiles
+//! what it changes. Every object and executable is the same, byte for byte,
+//! as a clean build, and runs (x86-64 natively; AArch64 and RISC-V 64 under
+//! qemu, when it is installed). The default keeps nothing, and `ryvex clean`
+//! destroys what a lifetime kept.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A directory of its own for a test, removed when the test ends.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> TempDir {
+        let p = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ccincr-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// How many functions of their own the program has.
+const FUNCTIONS: usize = 16;
+
+/// The header: a macro, and a function every unit inlines.
+fn header(shift: u32) -> String {
+    format!(
+        "#ifndef SCALE\n#define SCALE 3\n#endif\n\
+         static inline unsigned mix(unsigned a, unsigned b) {{ return (a * 31u) ^ (b + SCALE) ^ (a >> {shift}); }}\n\
+         unsigned unit_run(unsigned seed);\n"
+    )
+}
+
+/// A unit of functions that keep code of their own (`noinline`); `factor`
+/// is in the body of `work5`, the function the tests edit.
+fn unit(factor: u32) -> String {
+    let mut s = String::from("#include \"prog.h\"\n");
+    for k in 0..FUNCTIONS {
+        let f = if k == 5 { factor } else { k as u32 + 2 };
+        s.push_str(&format!(
+            "__attribute__((noinline)) unsigned work{k}(unsigned x) {{\n    unsigned acc = x;\n    \
+             for (unsigned i = 0; i < {}u; i++) acc = mix(acc, i * {f}u);\n    return acc;\n}}\n",
+            20 + k
+        ));
+    }
+    s.push_str("unsigned unit_run(unsigned seed) {\n    unsigned acc = seed;\n");
+    for k in 0..FUNCTIONS {
+        s.push_str(&format!("    acc = work{k}(acc);\n"));
+    }
+    s.push_str("    return acc;\n}\n");
+    s
+}
+
+/// The program in one file, with no C library: it writes its result in
+/// decimal.
+const MAIN: &str = "#include \"prog.h\"\n\
+static void put(unsigned v) {\n    char b[12];\n    int n = 12;\n    b[--n] = '\\n';\n    \
+do { b[--n] = (char)('0' + v % 10); v /= 10; } while (v);\n    __ryvex_write(1, b + n, 12 - n);\n}\n\
+int main(void) {\n    put(unit_run(7));\n    return 0;\n}\n";
+
+/// The result of the program, computed here.
+fn expected(factor: u32, shift: u32, scale: u32) -> String {
+    let mix = |a: u32, b: u32| (a.wrapping_mul(31)) ^ (b.wrapping_add(scale)) ^ (a >> shift);
+    let mut acc = 7u32;
+    for k in 0..FUNCTIONS as u32 {
+        let f = if k == 5 { factor } else { k + 2 };
+        for i in 0..20 + k {
+            acc = mix(acc, i.wrapping_mul(f));
+        }
+    }
+    format!("{acc}\n")
+}
+
+/// `ryvex ARGS` in `dir`, with `home` as `RYVEX_HOME`: its stderr.
+fn ryvex(dir: &Path, home: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
+        .args(args)
+        .current_dir(dir)
+        .env("RYVEX_HOME", home)
+        .env_remove("RYVEX_CACHE")
+        .env_remove("RYVEX_EXPLAIN")
+        .env_remove("RYVEX_CACHE_MAX")
+        .env_remove("RYVEX_CACHE_USES")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "ryvex {args:?}:\n{err}");
+    err
+}
+
+/// Runs an executable of `arch`: natively on this host, else under qemu.
+/// `None` when nothing here runs it.
+fn execute(exe: &Path, arch: &str) -> Option<String> {
+    let host = std::env::consts::ARCH == arch && cfg!(target_os = "linux");
+    let qemu = format!("qemu-{arch}");
+    if !host && !Command::new(&qemu).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        return None;
+    }
+    let out = if host { Command::new(exe).output() } else { Command::new(&qemu).arg(exe).output() }.unwrap();
+    assert!(out.status.success(), "{} failed: {:?}", exe.display(), out.status);
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The numbers of the line of what a build of `file` reused:
+/// (machine code reused, compiled).
+fn reuse_counts(stderr: &str, file: &str) -> (usize, usize) {
+    let line = stderr
+        .lines()
+        .find(|l| l.contains(&format!("cc {file}:")) && l.contains("machine code:"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let code = &line[line.find("machine code:").unwrap()..];
+    let numbers: Vec<usize> = code
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|w| !w.is_empty())
+        .take(2)
+        .map(|w| w.parse().unwrap())
+        .collect();
+    (numbers[0], numbers[1])
+}
+
+/// The entries of the store of a home.
+fn entries(home: &Path) -> usize {
+    let Ok(shards) = std::fs::read_dir(home.join("store")) else { return 0 };
+    shards.flatten().map(|s| std::fs::read_dir(s.path()).map(|e| e.count()).unwrap_or(0)).sum()
+}
+
+/// Writes the program in one file, `prog.c`, and its header.
+fn write_program(d: &Path, factor: u32, shift: u32) {
+    std::fs::write(d.join("prog.h"), header(shift)).unwrap();
+    std::fs::write(d.join("prog.c"), format!("{}{}", unit(factor), &MAIN["#include \"prog.h\"\n".len()..])).unwrap();
+}
+
+/// Builds `prog.c` with the cache (`--explain`), then without it in a home
+/// of its own: the two are the same, byte for byte. Gives the stderr of the
+/// incremental build.
+fn both(d: &Path, home: &Path, args: &[&str], out: &str) -> String {
+    let mut cached = vec!["cc", "prog.c", "-o", out, "--cache", "ttl=10m", "--explain"];
+    cached.extend_from_slice(args);
+    let err = ryvex(d, home, &cached);
+    let clean_out = format!("{out}.clean");
+    let mut clean = vec!["cc", "prog.c", "-o", &clean_out];
+    clean.extend_from_slice(args);
+    let clean_home = d.join("clean-home");
+    ryvex(d, &clean_home, &clean);
+    assert_eq!(entries(&clean_home), 0, "a build with the default policy keeps nothing");
+    let (a, b) = (std::fs::read(d.join(out)).unwrap(), std::fs::read(d.join(&clean_out)).unwrap());
+    assert!(a == b, "{out}: the incremental build differs from the clean one\n{err}");
+    err
+}
+
+fn edits(arch: &str) {
+    let dir = TempDir::new(arch);
+    let d = &dir.0;
+    let home = d.join("home");
+    let target = ["--target", arch];
+    let run = |exe: &str, want: String| {
+        if let Some(got) = execute(&d.join(exe), arch) {
+            assert_eq!(got, want, "{exe}");
+        }
+    };
+    write_program(d, 7, 4);
+    for level in ["-O0", "-O2"] {
+        let args = [target[0], target[1], level];
+        let err = both(d, &home, &args, "first");
+        // The module of the front-end is that of every level.
+        let front_end = if level == "-O0" { "parsed and lowered" } else { "reused" };
+        assert!(err.contains(&format!("front-end: {front_end}")), "{err}");
+        run("first", expected(7, 4, 3));
+        // Nothing changed: everything is reused, the front-end included.
+        let err = both(d, &home, &args, "again");
+        assert!(err.contains("front-end: reused"), "{err}");
+        assert_eq!(reuse_counts(&err, "prog.c").1, 0, "{err}");
+        // The object, too.
+        let obj = [target[0], target[1], level, "-c"];
+        both(d, &home, &obj, "prog.o");
+    }
+    // One function edited: at -O0 it alone is compiled again.
+    write_program(d, 9, 4);
+    let err = both(d, &home, &[target[0], target[1], "-O0"], "edited0");
+    assert!(err.contains("@work5"), "the predictor names the function: {err}");
+    let (reused, compiled) = reuse_counts(&err, "prog.c");
+    assert!(compiled == 1 && reused >= FUNCTIONS, "{err}");
+    run("edited0", expected(9, 4, 3));
+    let err = both(d, &home, &[target[0], target[1], "-O2"], "edited2");
+    let (reused, compiled) = reuse_counts(&err, "prog.c");
+    assert!(compiled <= 3 && reused >= FUNCTIONS - 2, "{err}");
+    run("edited2", expected(9, 4, 3));
+    both(d, &home, &[target[0], target[1], "-O2", "-c"], "edited.o");
+    // The header: every function that inlines it.
+    write_program(d, 9, 5);
+    let err = both(d, &home, &[target[0], target[1], "-O2"], "header");
+    assert!(err.contains("sources edited since the last build: prog.h"), "{err}");
+    run("header", expected(9, 5, 3));
+    // A macro given on the command line.
+    let err = both(d, &home, &[target[0], target[1], "-O2", "-DSCALE=11"], "macro");
+    assert!(err.contains("options of the preprocessor changed: -DSCALE=11"), "{err}");
+    run("macro", expected(9, 5, 11));
+    // Back to the build before: all of it is still in the cache.
+    let err = both(d, &home, &[target[0], target[1], "-O2"], "back");
+    assert_eq!(reuse_counts(&err, "prog.c").1, 0, "{err}");
+    // Another level: what -O2 kept is not the code of -O1.
+    let err = both(d, &home, &[target[0], target[1], "-O1"], "level");
+    assert!(err.contains("no earlier build of this file"), "{err}");
+    run("level", expected(9, 5, 3));
+}
+
+#[test]
+fn c_edits_recompile_only_what_they_touch_x86_64() {
+    edits("x86_64");
+}
+
+#[test]
+fn c_edits_recompile_only_what_they_touch_aarch64() {
+    edits("aarch64");
+}
+
+#[test]
+fn c_edits_recompile_only_what_they_touch_riscv64() {
+    edits("riscv64");
+}
+
+/// Another target does not take the work of the first: the same unit for
+/// RISC-V 64 after x86-64 is the clean build of RISC-V 64.
+#[test]
+fn a_target_change_invalidates() {
+    let dir = TempDir::new("target");
+    let d = &dir.0;
+    let home = d.join("home");
+    write_program(d, 7, 4);
+    both(d, &home, &["--target", "x86_64", "-O2", "-c"], "x.o");
+    let err = both(d, &home, &["--target", "riscv64", "-O2", "-c"], "r.o");
+    assert!(err.contains("front-end: parsed and lowered"), "{err}");
+    let err = both(d, &home, &["--target", "aarch64", "-O2", "-c"], "a.o");
+    assert!(err.contains("front-end: parsed and lowered"), "{err}");
+}
+
+/// A program of several files linked by the C compiler of this system: an
+/// edit of one file reuses the whole of the others, the front-end included.
+#[test]
+fn several_files_x86_64() {
+    let cc_works = Command::new("cc").arg("--version").output().is_ok_and(|o| o.status.success());
+    if std::env::consts::ARCH != "x86_64" || !cfg!(target_os = "linux") || !cc_works {
+        eprintln!("skipped: needs an x86-64 Linux host with cc");
+        return;
+    }
+    let dir = TempDir::new("several");
+    let d = &dir.0;
+    let home = d.join("home");
+    std::fs::write(d.join("prog.h"), header(4)).unwrap();
+    std::fs::write(d.join("work.c"), unit(7)).unwrap();
+    std::fs::write(
+        d.join("main.c"),
+        MAIN.replace("__ryvex_write", "write")
+            .replace("#include \"prog.h\"\n", "#include \"prog.h\"\n#include <unistd.h>\n"),
+    )
+    .unwrap();
+    let build = |out: &str| {
+        let err = ryvex(d, &home, &["cc", "-O2", "main.c", "work.c", "-o", out, "--cache", "ttl=10m", "--explain"]);
+        let clean = format!("{out}.clean");
+        ryvex(d, &d.join("clean-home"), &["cc", "-O2", "main.c", "work.c", "-o", &clean]);
+        assert!(std::fs::read(d.join(out)).unwrap() == std::fs::read(d.join(&clean)).unwrap(), "{out}");
+        err
+    };
+    build("first");
+    assert_eq!(execute(&d.join("first"), "x86_64").unwrap(), expected(7, 4, 3));
+    std::fs::write(d.join("work.c"), unit(9)).unwrap();
+    let err = build("edited");
+    assert_eq!(execute(&d.join("edited"), "x86_64").unwrap(), expected(9, 4, 3));
+    let main_line = err.lines().find(|l| l.contains("cc main.c:")).unwrap_or_else(|| panic!("{err}"));
+    assert!(main_line.contains("front-end: reused"), "{err}");
+    assert_eq!(reuse_counts(&err, "main.c").1, 0, "{err}");
+    let work_line = err.lines().find(|l| l.contains("cc work.c:")).unwrap_or_else(|| panic!("{err}"));
+    assert!(work_line.contains("front-end: parsed and lowered"), "{err}");
+    // Each file to its own object, as make would ask.
+    ryvex(d, &home, &["cc", "-O2", "-c", "main.c", "work.c", "--cache", "ttl=10m"]);
+    assert!(d.join("main.o").exists() && d.join("work.o").exists());
+}
+
+/// The default policy keeps nothing; `ryvex clean` destroys what a lifetime
+/// kept.
+#[test]
+fn c_caches_are_ephemeral_by_default() {
+    let dir = TempDir::new("ephemeral");
+    let d = &dir.0;
+    let home = d.join("home");
+    write_program(d, 7, 4);
+    ryvex(d, &home, &["cc", "-O2", "prog.c", "-o", "a"]);
+    assert_eq!(entries(&home), 0);
+    let err = ryvex(d, &home, &["cc", "-O2", "prog.c", "-o", "a", "--explain"]);
+    assert!(err.contains("keeps nothing"), "{err}");
+    ryvex(d, &home, &["cc", "-O2", "prog.c", "-o", "a", "--cache", "ttl=10m"]);
+    assert!(entries(&home) > 0);
+    ryvex(d, &home, &["clean"]);
+    assert_eq!(entries(&home), 0);
+}

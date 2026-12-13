@@ -145,8 +145,9 @@ each function, keyed by the function exactly as that work got it; the next
 build, of this project or of another, reuses it, and its executable is the
 same, byte for byte, as a clean build. For Windows, macOS and wasm32, whose
 backends compile whole modules, a module that did not change is reused whole.
-Each command sweeps what is past its time or over the budget (RYVEX_CACHE_MAX);
-nothing lives more than 7 days.
+A build sweeps what is past its time or over the budget (RYVEX_CACHE_MAX), once
+a minute at most (ryvex cache sweep at once); nothing past its time is reused,
+and nothing lives more than 7 days.
 ";
 
 /// The heap of a Java program, when `--heap` gives one.
@@ -598,8 +599,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut level = take_level(&mut args, ryvex_opt::Level::O2);
     let debug = args.iter().any(|a| a == "-g");
     args.retain(|a| a != "-g");
-    let explain = args.iter().any(|a| a == "--explain");
-    args.retain(|a| a != "--explain");
+    let explain = crate::incremental::take_explain(&mut args);
     let mut policy = crate::incremental::take_policy(&mut args)?;
     if debug {
         // The lines of the text are part of what -g makes: nothing is kept.
@@ -672,8 +672,12 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     };
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
-    let mut incremental =
-        crate::incremental::Incremental::start(crate::incremental::Build { file, target, level }, &m, policy, explain);
+    let mut incremental = crate::incremental::Incremental::start(
+        crate::incremental::Build { tool: "ir", file, target, level },
+        &m,
+        policy,
+        explain,
+    );
     if let Some(options) = distributed {
         if debug || !crate::incremental::per_function(target) {
             eprintln!(
@@ -819,7 +823,7 @@ fn predict(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     } else {
         read_for(file, target)?
     };
-    crate::incremental::predict(crate::incremental::Build { file, target, level }, &m, &policy);
+    crate::incremental::predict(crate::incremental::Build { tool: "ir", file, target, level }, &m, &policy);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -900,30 +904,44 @@ pub(crate) fn link_with_cc(
         ));
     }
     let bytes = crate::targets::compile(m, arch, true).map_err(|e| e.0)?;
+    // A Swift program needs the Swift runtime and its start files: the
+    // Swift compiler links it.
+    let (cc, flags): (String, &[&str]) = if m.functions.iter().any(|f| f.uses_swift()) {
+        (std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into()), &["-Xclang-linker", "-no-pie", "-lm"])
+    } else if uses_cxx(m) {
+        (std::env::var("CXX").unwrap_or_else(|_| "c++".into()), &["-no-pie", "-lm"])
+    } else {
+        (std::env::var("CC").unwrap_or_else(|_| "cc".into()), &["-no-pie", "-lm"])
+    };
+    link_objects(&[bytes], &cc, flags, out)
+}
+
+/// Links objects with a compiler of this system (`cc`, `c++`, `swiftc`):
+/// they are written in a directory destroyed at the end.
+pub(crate) fn link_objects(objects: &[Vec<u8>], cc: &str, flags: &[&str], out: &Path) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("ryvex-link-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let obj = dir.join("module.o");
-    let result =
-        std::fs::write(&obj, bytes).map_err(|e| format!("cannot write {}: {e}", obj.display())).and_then(|()| {
-            // A Swift program needs the Swift runtime and its start files:
-            // the Swift compiler links it.
-            let (cc, flags): (String, &[&str]) = if m.functions.iter().any(|f| f.uses_swift()) {
-                (std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into()), &["-Xclang-linker", "-no-pie", "-lm"])
-            } else if uses_cxx(m) {
-                (std::env::var("CXX").unwrap_or_else(|_| "c++".into()), &["-no-pie", "-lm"])
-            } else {
-                (std::env::var("CC").unwrap_or_else(|_| "cc".into()), &["-no-pie", "-lm"])
-            };
-            let status = std::process::Command::new(&cc)
-                .arg(&obj)
-                .arg("-o")
-                .arg(out)
-                .args(flags)
-                .stdin(std::process::Stdio::null())
-                .status()
-                .map_err(|e| format!("cannot run {cc}: {e}"))?;
-            if status.success() { Ok(()) } else { Err(format!("{cc} failed to link {}", out.display())) }
-        });
+    let mut paths = vec![];
+    let mut result = Ok(());
+    for (i, bytes) in objects.iter().enumerate() {
+        let obj = dir.join(if objects.len() == 1 { "module.o".to_string() } else { format!("module{i}.o") });
+        if let Err(e) = std::fs::write(&obj, bytes) {
+            result = Err(format!("cannot write {}: {e}", obj.display()));
+            break;
+        }
+        paths.push(obj);
+    }
+    let result = result.and_then(|()| {
+        let status = std::process::Command::new(cc)
+            .args(&paths)
+            .arg("-o")
+            .arg(out)
+            .args(flags)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("cannot run {cc}: {e}"))?;
+        if status.success() { Ok(()) } else { Err(format!("{cc} failed to link {}", out.display())) }
+    });
     let _ = std::fs::remove_dir_all(&dir);
     result
 }

@@ -1,5 +1,7 @@
 //! Builds that reuse what earlier builds compiled: RYVEX Build Predictor and
-//! RYVEX Cache Intelligence for `ryvex ir build` and `ryvex ir predict`.
+//! RYVEX Cache Intelligence for `ryvex ir build`, `ryvex ir predict` and
+//! `ryvex cc` (whose C front-end keeps, besides, the module it makes of each
+//! translation unit: see [`crate::cc`]).
 //!
 //! The cache is the content-addressed store of `ryvex-cache`, under the
 //! policy of the command (`RYVEX_CACHE`, or `--cache`). The default policy
@@ -21,9 +23,11 @@
 //!   will compile again (see [`ryvex_ir::fingerprint`]).
 //!
 //! The store is that of `RYVEX_HOME` (`~/.ryvex`): projects built in the same
-//! window share what they have in common. Each command sweeps it before and
-//! after it builds: what is past its time, its uses or the budget is
-//! destroyed, and nothing lives more than 7 days after it was made.
+//! window share what they have in common. A command sweeps it after it
+//! builds, unless it was swept in the last minute (a sweep reads every entry,
+//! and `make` runs `ryvex cc` once per file): what is past its time, its uses
+//! or the budget is destroyed, and nothing lives more than 7 days after it was
+//! made. An entry past its time is never served before the sweep comes.
 
 use ryvex_cache::store::Store;
 use ryvex_cache::{Home, Policy, Retention, format_size};
@@ -154,6 +158,19 @@ impl Cache for DistCache {
 /// again from other sources, under the same version, does not reuse the
 /// work of the one before).
 fn salt() -> String {
+    static SALT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SALT.get_or_init(salt_uncached).clone()
+}
+
+/// The salt of the cache of a build, or that of this RYVEX without one.
+fn salt_of(cache: &Option<Rc<StoreCache>>) -> &[u8] {
+    match cache {
+        Some(c) => c.salt.as_bytes(),
+        None => b"",
+    }
+}
+
+fn salt_uncached() -> String {
     let mut s = format!("ryvex {}", reuse::VERSION);
     if let Ok(exe) = std::env::current_exe()
         && let Ok(meta) = std::fs::metadata(exe)
@@ -178,8 +195,19 @@ pub fn take_policy(args: &mut Vec<String>) -> Result<Policy, String> {
     Ok(policy)
 }
 
-/// What a build is about: the file, the target and the level.
+/// Takes `--explain` out of the arguments: whether the command says what
+/// it compiles again and why, then what it reused. `RYVEX_EXPLAIN=1` asks
+/// it of every command (of the builds a `make` runs, say).
+pub fn take_explain(args: &mut Vec<String>) -> bool {
+    let given = args.iter().any(|a| a == "--explain");
+    args.retain(|a| a != "--explain");
+    given || std::env::var("RYVEX_EXPLAIN").is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+/// What a build is about: the command, the file, the target and the level.
 pub struct Build<'a> {
+    /// The command that builds: `ir` or `cc`.
+    pub tool: &'static str,
     pub file: &'a str,
     pub target: ryvex_codegen::Target,
     pub level: ryvex_opt::Level,
@@ -195,7 +223,8 @@ impl Build<'_> {
     fn prints_key(&self) -> String {
         let path = std::fs::canonicalize(self.file).unwrap_or_else(|_| Path::new(self.file).to_path_buf());
         let s = self.settings();
-        reuse::key(&[b"prints", path.to_string_lossy().as_bytes(), s.target.as_bytes(), &[s.level]])
+        let tool = self.tool.as_bytes();
+        reuse::key(&[b"prints", tool, path.to_string_lossy().as_bytes(), s.target.as_bytes(), &[s.level]])
     }
 }
 
@@ -213,6 +242,9 @@ pub fn per_function(target: ryvex_codegen::Target) -> bool {
 struct Last {
     prints: Prints,
     code: BTreeMap<String, String>,
+    /// The key of the unit the module was made of, when a front-end said it
+    /// ([`Incremental::unit`]): the same unit has the same fingerprints.
+    unit: String,
 }
 
 impl Last {
@@ -224,6 +256,7 @@ impl Last {
             w.str(name);
             w.str(key);
         }
+        w.str(&self.unit);
         w.bytes
     }
 
@@ -235,7 +268,8 @@ impl Last {
         for _ in 0..n {
             code.insert(r.str().ok()?, r.str().ok()?);
         }
-        r.at_end().then_some(Last { prints, code })
+        let unit = r.str().ok()?;
+        r.at_end().then_some(Last { prints, code, unit })
     }
 }
 
@@ -332,39 +366,173 @@ fn print_forecast(f: &Forecast, build: &Build, total: usize, policy: &Policy) {
     }
 }
 
+/// How a build uses the store, besides its policy.
+pub struct Opening {
+    /// Say which functions the build compiles again and why, then what it
+    /// really reused.
+    pub explain: bool,
+    /// Write the line of what was reused at the end, without `explain` too.
+    pub summary: bool,
+    /// Sweep the store after the build, if it was not swept in the last
+    /// minute ([`ryvex_cache::store::Store::sweep_if_due`]): a command that
+    /// builds several files sweeps after the last only.
+    pub sweep: bool,
+}
+
 /// An incremental build: the store, the cache, the fingerprints.
 pub struct Incremental<'a> {
     build: Build<'a>,
     policy: Policy,
     cache: Option<Rc<StoreCache>>,
+    /// The store, read by the predictor whatever the policy.
+    store: Store,
+    now: u64,
     prints: Option<Prints>,
     forecast: Option<Forecast>,
-    explain: bool,
+    opening: Opening,
+    /// Whether the front-end of `ryvex cc` reused the module of the unit.
+    front_end: Option<bool>,
+    /// Whether the optimized module of the unit was reused whole.
+    optimized_whole: bool,
+    /// The key of the unit the module is made of ([`Incremental::unit`]).
+    unit: Option<String>,
     started: Instant,
     dist: Option<Rc<DistCache>>,
 }
 
 impl<'a> Incremental<'a> {
     /// Starts a build of the module `m` (as read, before the optimizer):
-    /// sweeps the store, reads what the last build kept, and with
-    /// `explain`, prints what the predictor expects.
+    /// reads what the last build kept, and with `explain`, prints what the
+    /// predictor expects. [`Incremental::finish`] sweeps the store.
     pub fn start(build: Build<'a>, m: &ryvex_ir::Module, policy: Policy, explain: bool) -> Incremental<'a> {
+        let opening = Opening { explain, summary: true, sweep: true };
+        let mut incremental = Incremental::open(build, policy, opening);
+        incremental.predict(m);
+        incremental
+    }
+
+    /// Opens the store for a build whose module is not made yet (by the C
+    /// front-end, which may take it from the store): [`Incremental::predict`]
+    /// follows once it is.
+    pub fn open(build: Build<'a>, policy: Policy, opening: Opening) -> Incremental<'a> {
         let home = Home::locate();
         let store = Store::open(home.store_dir());
         let now = ryvex_cache::now();
-        store.sweep(&policy, now);
-        let keeps = policy.retention.keeps();
-        let prints = (keeps || explain).then(|| fingerprint::module(m, &build.settings()));
-        let mut expected = None;
-        if explain && let Some(prints) = &prints {
-            let last = store.get_bytes(&build.prints_key(), &policy, now).and_then(|bytes| Last::from_bytes(&bytes));
-            let f = forecast(last.as_ref(), prints, &store, per_function(build.target), now);
-            print_forecast(&f, &build, prints.functions.len(), &policy);
-            expected = Some(f);
+        let cache = policy.retention.keeps().then(|| {
+            let store = Store::open(home.store_dir());
+            Rc::new(StoreCache { store, policy, salt: salt(), now, stats: RefCell::new(Stats::default()) })
+        });
+        Incremental {
+            build,
+            policy,
+            cache,
+            store,
+            now,
+            prints: None,
+            forecast: None,
+            opening,
+            front_end: None,
+            optimized_whole: false,
+            unit: None,
+            started: Instant::now(),
+            dist: None,
         }
-        let cache = keeps
-            .then(|| Rc::new(StoreCache { store, policy, salt: salt(), now, stats: RefCell::new(Stats::default()) }));
-        Incremental { build, policy, cache, prints, forecast: expected, explain, started: Instant::now(), dist: None }
+    }
+
+    /// Takes the fingerprints of the module `m` (as read, before the
+    /// optimizer) and, with `explain`, prints what the predictor expects of
+    /// the build against what the last one kept.
+    pub fn predict(&mut self, m: &ryvex_ir::Module) {
+        let (build, policy, store, now) = (&self.build, &self.policy, &self.store, self.now);
+        if !policy.retention.keeps() && !self.opening.explain {
+            return;
+        }
+        let read_last = self.opening.explain || self.unit.is_some();
+        let last = read_last
+            .then(|| store.get_bytes(&build.prints_key(), policy, now).and_then(|bytes| Last::from_bytes(&bytes)))
+            .flatten();
+        // The module of the same unit as the last build: its fingerprints.
+        let prints = match &last {
+            Some(last) if self.unit.as_deref().is_some_and(|u| !u.is_empty() && u == last.unit) => last.prints.clone(),
+            _ => fingerprint::module(m, &build.settings()),
+        };
+        if self.opening.explain {
+            let f = forecast(last.as_ref(), &prints, store, per_function(build.target), now);
+            print_forecast(&f, build, prints.functions.len(), policy);
+            self.forecast = Some(f);
+        }
+        self.prints = Some(prints);
+    }
+
+    /// Says which unit the module of the build is made of (`parts`: its key,
+    /// as a front-end gives it), before [`Incremental::predict`]: when the
+    /// last build of the file was made of the same unit, its fingerprints
+    /// are taken again, not computed.
+    pub fn unit(&mut self, parts: &[&[u8]]) {
+        self.unit = Some(self.other_key("unit", parts));
+    }
+
+    /// Whether the build says what it reuses and why (`--explain`).
+    pub fn explains(&self) -> bool {
+        self.opening.explain
+    }
+
+    /// Whether what the build makes outlives it.
+    pub fn keeps(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    /// The key of other work than that of the optimizer and the backends
+    /// (`what` names it), of this build of RYVEX.
+    fn other_key(&self, what: &str, parts: &[&[u8]]) -> String {
+        let mut all: Vec<&[u8]> = vec![salt_of(&self.cache), what.as_bytes()];
+        all.extend_from_slice(parts);
+        reuse::key(&all)
+    }
+
+    /// What an earlier build kept of the work `what` on the input `parts`.
+    pub fn kept(&self, what: &str, parts: &[&[u8]]) -> Option<Vec<u8>> {
+        let cache = self.cache.as_ref()?;
+        cache.store.get_bytes(&self.other_key(what, parts), &self.policy, self.now)
+    }
+
+    /// Keeps the work `what` on the input `parts`, under the policy.
+    pub fn keep(&self, what: &str, parts: &[&[u8]], value: &[u8], label: &str) {
+        let Some(cache) = &self.cache else { return };
+        let key = self.other_key(what, parts);
+        // A store that cannot be written makes the build slower, not wrong.
+        let _ = cache.store.put_bytes(&key, value, &format!("{what} {label}"), &self.policy, self.now);
+    }
+
+    /// The key of what the last build of this file, target and level said
+    /// of `what`.
+    fn record_key(&self, what: &str) -> String {
+        reuse::key(&[b"record", what.as_bytes(), self.build.prints_key().as_bytes()])
+    }
+
+    /// What the last build of this file, target and level kept of `what`
+    /// ([`Incremental::keep_record`]): read with `explain` whatever the
+    /// policy (an ephemeral one finds nothing).
+    pub fn record(&self, what: &str) -> Option<Vec<u8>> {
+        self.store.get_bytes(&self.record_key(what), &self.policy, self.now)
+    }
+
+    /// Keeps `value` for the next build of this file, target and level.
+    pub fn keep_record(&self, what: &str, value: &[u8]) {
+        let Some(cache) = &self.cache else { return };
+        let label = format!("{what} {}", self.build.file);
+        let _ = cache.store.put_bytes(&self.record_key(what), value, &label, &self.policy, self.now);
+    }
+
+    /// Says whether the C front-end reused the module of the unit.
+    pub fn front_end(&mut self, reused: bool) {
+        self.front_end = Some(reused);
+    }
+
+    /// Says that the optimizer was not run: what it made of the same module
+    /// was kept whole.
+    pub fn optimized_whole(&mut self) {
+        self.optimized_whole = true;
     }
 
     /// Compiles the functions on workers ([`crate::dist`]): what the cache
@@ -406,13 +574,19 @@ impl<'a> Incremental<'a> {
     }
 
     /// Ends the build: keeps the fingerprints for the next one, says what
-    /// was reused, sweeps the store.
+    /// was reused, sweeps the store (when it was not swept in the last
+    /// minute, and [`Opening::sweep`] asks it).
     pub fn finish(self) {
         if let Some(dist) = &self.dist {
             dist.client.print_report();
         }
+        let explain = self.opening.explain;
+        let swept = self.opening.sweep.then(|| {
+            let now = ryvex_cache::now();
+            self.store.sweep_if_due(&self.policy, now, ryvex_cache::store::SWEEP_EVERY)
+        });
         let Some(cache) = self.cache else {
-            if self.explain {
+            if explain {
                 eprintln!("ryvex compiled every function (the cache of this command keeps nothing)");
             }
             return;
@@ -421,7 +595,7 @@ impl<'a> Incremental<'a> {
         let stats = cache.stats.borrow();
         if let Some(prints) = self.prints {
             let code = stats.code.iter().map(|(name, (key, _))| (name.clone(), key.clone())).collect();
-            let last = Last { prints, code };
+            let last = Last { prints, code, unit: self.unit.clone().unwrap_or_default() };
             let _ = cache.store.put_bytes(
                 &self.build.prints_key(),
                 &last.to_bytes(),
@@ -431,25 +605,32 @@ impl<'a> Incremental<'a> {
             );
         }
         let (compiled, reused): (Vec<_>, Vec<_>) = stats.code.iter().partition(|(_, (_, r))| !r);
+        let optimizer = if self.optimized_whole {
+            "the module reused whole".to_string()
+        } else {
+            format!("{} reused, {} done", stats.opt_reused, stats.opt_done)
+        };
         let mut line = if per_function(self.build.target) {
             format!(
-                "machine code: {} reused, {} compiled · optimizer: {} reused, {} done",
+                "machine code: {} reused, {} compiled · optimizer: {optimizer}",
                 functions(reused.len()),
                 compiled.len(),
-                stats.opt_reused,
-                stats.opt_done
             )
         } else {
             format!(
-                "{}: the module {} (its backend works module by module) · optimizer: {} reused, {} done",
+                "{}: the module {} (its backend works module by module) · optimizer: {optimizer}",
                 self.build.target.name(),
                 if stats.module_reused == Some(true) { "was reused" } else { "was compiled" },
-                stats.opt_reused,
-                stats.opt_done
             )
         };
+        if let Some(reused) = self.front_end {
+            line = format!("front-end: {} · {line}", if reused { "reused" } else { "parsed and lowered" });
+        }
+        if self.build.tool != "ir" {
+            line = format!("{} {}: {line}", self.build.tool, self.build.file);
+        }
         let mut notes = vec![];
-        if self.explain
+        if explain
             && let Some(f) = &self.forecast
             && f.no_history.is_none()
             && per_function(self.build.target)
@@ -489,9 +670,13 @@ impl<'a> Incremental<'a> {
             }
         }
         drop(stats);
-        let (_, freed) = cache.store.sweep(&self.policy, ryvex_cache::now());
-        if freed > 0 {
+        if let Some(Some((_, freed))) = swept
+            && freed > 0
+        {
             line.push_str(&format!(" · {} of expired cache destroyed", format_size(freed)));
+        }
+        if !self.opening.summary && !explain {
+            return;
         }
         eprintln!("     ryvex {line} · {:.2}s", self.started.elapsed().as_secs_f64());
         for note in notes {
