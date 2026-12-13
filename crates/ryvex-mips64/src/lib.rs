@@ -29,6 +29,10 @@
 //! which is what a file without `EF_MIPS_NAN2008` announces: the code never
 //! depends on it, conversions to integers test for NaN and for the range
 //! themselves.
+//!
+//! An object has the tables of [`ryvex_codegen::unwind`]: the frame address
+//! is `$sp` at the entry, then `$fp`; a call covers its delay slot, and a
+//! landing block finds the exception in a0 and the selector in a1.
 
 pub mod inst;
 pub mod lower;
@@ -38,7 +42,7 @@ use lower::Known;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
-use ryvex_codegen::unwind::Cfi;
+use ryvex_codegen::unwind::{Cfi, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{ByteOrder, Function, Linkage, Module};
 
@@ -126,7 +130,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 
 /// [`compile_function`], for the target of the byte order given.
 pub fn compile_function_in(order: ByteOrder, f: &Function) -> Result<CompiledFunction> {
-    compile(f, &Known::default(), 0, order)
+    Ok(compile(f, &Known::default(), 0, order)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
@@ -136,7 +140,7 @@ pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunc
 
 /// [`compile_function_of`], for the target of the byte order given.
 pub fn compile_function_of_in(order: ByteOrder, module: &Module, f: &Function) -> Result<CompiledFunction> {
-    compile(f, &known(module), 0, order)
+    Ok(compile(f, &known(module), 0, order)?.0)
 }
 
 fn known(module: &Module) -> Known<'_> {
@@ -159,17 +163,19 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// [`compile_function_with_jumps`], for the target of the byte order given.
 #[doc(hidden)]
 pub fn compile_function_with_jumps_in(order: ByteOrder, f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    compile(f, &Known::default(), first_form, order)
+    Ok(compile(f, &Known::default(), first_form, order)?.0)
 }
 
-fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Result<CompiledFunction> {
+/// Compiles one function; also gives what the unwinder needs to know of it:
+/// the rules of its prologue and of its epilogues, its calls and its
+/// landing blocks.
+fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for MIPS64",
             f.name
         )));
     }
-    ryvex_codegen::unwind::refuse(f, "MIPS64")?;
     ryvex_codegen::results::refuse(f, "MIPS64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, known);
@@ -242,30 +248,41 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
                 });
                 map.frame(if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el }, &asm.cfi);
                 map.report(&f.name, asm.code.len());
-                return Ok(CompiledFunction {
+                let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };
+                unwind.calls = std::mem::take(&mut asm.calls);
+                unwind.finish(asm.code.len());
+                unwind.place_pads(&prepared.func, &prepared.order, &asm.block_at);
+                let compiled = CompiledFunction {
                     name: f.name.clone(),
                     linkage: f.linkage,
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 4,
-                });
+                };
+                return Ok((compiled, unwind));
             }
             Err(longer) => forms = longer,
         }
     }
 }
 
-/// The object of a module for one of the two targets.
+/// The object of a module for one of the two targets: after the data of
+/// the module, the unwinding tables of its functions (see
+/// [`ryvex_codegen::unwind`]).
 fn object(arch: Arch, module: &Module) -> Result<Object> {
     let known = known(module);
     let backend = if arch == Arch::Mips64 { "mips64-linux" } else { "mips64el-linux" };
     let reuse = ryvex_codegen::reuse::Reuse::new(module, backend);
-    let functions = module
+    let (functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
-        .map(|f| reuse.plain(f, || compile(f, &known, 0, arch.byte_order())))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+        .map(|f| reuse.unwinding(f, || compile(f, &known, 0, arch.byte_order())))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let mut data = module.data.clone();
+    data.extend(ryvex_codegen::unwind::tables(arch, &functions, &unwind)?);
+    Ok(Object { arch, os: ryvex_codegen::Os::Linux, functions, data })
 }
 
 impl Backend for Mips64el {
@@ -330,4 +347,61 @@ pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8
     let mut obj = object(arch, &module)?;
     obj.functions.insert(0, start_in(order, returns));
     ryvex_codegen::elf::link_executable(&[obj], START)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:i64 = add v4, v2
+  ret v5
+b2:
+  v6:ptr = landingpad cleanup, catch null
+  v7:i64 = call @second(v1, v2)
+  v8:i8 = icmp eq v7, v1
+  br v8, b3, b4
+b3:
+  ret v2
+b4:
+  resume v6
+}";
+
+    /// What the unwinder is told of a function, checked against its code,
+    /// in both byte orders: each call is a `jal` and the `nop` of its delay
+    /// slot, the first one unwinds to the landing block.
+    #[test]
+    fn calls_and_landing_blocks() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let (compiled, u) = compile(&f, &Known::default(), 0, order).unwrap();
+            let word = |at: u32| order.read(&compiled.code[at as usize..at as usize + 4]) as u32;
+            // @first, @second, _Unwind_Resume.
+            assert_eq!(u.calls.len(), 3);
+            for c in &u.calls {
+                assert_eq!((word(c.start) >> 26, word(c.start + 4), c.end - c.start), (3, 0, 8));
+            }
+            assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+            assert_eq!(u.pads.len(), 1);
+            assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at <= u.calls[1].start);
+            assert_eq!(
+                u.cfi[..4],
+                [
+                    (4, Cfi::DefCfaOffset(16)),
+                    (8, Cfi::Saved(RA, 8)),
+                    (12, Cfi::Saved(FP, 16)),
+                    (16, Cfi::DefCfa(FP, 0))
+                ]
+            );
+        }
+    }
 }

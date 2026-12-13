@@ -19,7 +19,7 @@
 //! for alignment, except that the address of a symbol is even.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
-use ryvex_codegen::unwind::Cfi;
+use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 pub const R0: u8 = 0;
@@ -361,6 +361,14 @@ pub enum Inst {
     },
     /// Two bytes that are no instruction.
     Trap,
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in `%r6` and the selector in `%r7`.
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     /// Division of 64-bit integers, the quotient or the remainder. A zero
     /// divisor traps in the processor, and so does the quotient of the
     /// smallest signed integer by -1; operands of fewer bits, extended,
@@ -534,7 +542,11 @@ impl MachInst for Inst {
             }
             Inst::BranchImm { a, .. } => f(a, Use),
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } => {}
+            Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(R6), Def);
+                f(&mut Reg::phys(7), Def)
+            }
             Inst::FSelect { dst, cond, a, b } => {
                 f(cond, Use);
                 f(a, Use);
@@ -767,6 +779,8 @@ pub struct Asm {
     /// offset: those of the prologue ([`Asm::prologue`]) and of the
     /// epilogues.
     pub cfi: Vec<(u32, Cfi)>,
+    /// Every call of the code, with the block it unwinds to (by its index).
+    pub calls: Vec<CallSite>,
 }
 
 impl Asm {
@@ -786,6 +800,7 @@ impl Asm {
             first_form,
             site: 0,
             cfi: vec![],
+            calls: vec![],
         }
     }
 
@@ -799,10 +814,12 @@ impl Asm {
     /// `%r15` saved in the area of the caller, the frame pointer set to the
     /// stack pointer of the entry, the frame made, the float registers
     /// saved. The frame address (CFA) is `%r15 + 160` at the entry, then
-    /// `%r11 + 160`; each register is saved `160 - 8 n` bytes below it.
+    /// `%r11 + 160`; each register is saved `160 - 8 n` bytes below it,
+    /// `%r15` included: the unwinder takes the stack pointer of the caller
+    /// from there, as the frame address is not that.
     pub fn prologue(&mut self, frame: &Frame) {
         self.save_area(true, frame.first_saved, SP);
-        for r in frame.first_saved..SP {
+        for r in frame.first_saved..=SP {
             self.rule(Cfi::Saved(r, (SAVE_AREA - 8 * r as i32) as u32));
         }
         self.mv(FP, SP);
@@ -1177,8 +1194,20 @@ impl Asm {
             }
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, SAVE_AREA + *off),
             Inst::LeaSym { dst, sym } => self.la(r(dst), sym),
-            Inst::CallSym { sym, .. } => self.call(sym),
-            Inst::CallReg { target, .. } => self.rr(BASR, RA, r(target)),
+            Inst::CallSym { sym, .. } => {
+                let at = self.code.len() as u32;
+                self.call(sym);
+                self.calls.push(CallSite { start: at, end: at + 6, pad: None });
+            }
+            Inst::CallReg { target, .. } => {
+                let at = self.code.len() as u32;
+                self.rr(BASR, RA, r(target));
+                self.calls.push(CallSite { start: at, end: at + 2, pad: None });
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.calls.last_mut().expect("after a call").pad = Some(*block);
+            }
             Inst::Syscall { nr, .. } => match u8::try_from(*nr) {
                 Ok(nr) => self.svc(nr),
                 // A number beyond the 8 bits of the instruction: in `%r1`,
@@ -1205,7 +1234,7 @@ impl Asm {
                 // rules of before.
                 self.rule(Cfi::Remember);
                 self.rule(Cfi::DefCfa(SP, SAVE_AREA as u32));
-                for r in (frame.first_saved..SP).chain(frame.saved_floats.iter().map(|&f| dwarf(f))) {
+                for r in (frame.first_saved..=SP).chain(frame.saved_floats.iter().map(|&f| dwarf(f))) {
                     self.rule(Cfi::Restored(r));
                 }
                 self.ret();

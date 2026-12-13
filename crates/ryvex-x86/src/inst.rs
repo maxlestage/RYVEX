@@ -12,7 +12,7 @@
 //! conversions of `i64`) pass through a temporary area of the frame.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
-use ryvex_codegen::unwind::Cfi;
+use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 pub const EAX: u8 = 0;
@@ -315,6 +315,14 @@ pub enum Inst {
         pop: u16,
     },
     Ud2,
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in eax and the selector in edx.
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     /// `ud2` when the flags say `cc`.
     TrapIf {
         cc: Cc,
@@ -499,7 +507,11 @@ impl MachInst for Inst {
                     f(r, Use)
                 }
             }
-            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ud2 | Inst::TrapIf { .. } => {}
+            Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ud2 | Inst::TrapIf { .. } | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(EAX), Def);
+                f(&mut Reg::phys(EDX), Def)
+            }
             Inst::FNeg { dst, tmp, gp, .. } => {
                 f(dst, UseDef);
                 f(tmp, Def);
@@ -591,6 +603,8 @@ pub struct Asm {
     /// The rules of call frame information of the code, each from its
     /// offset: esp is the only register the frame address is found from.
     pub cfi: Vec<(u32, Cfi)>,
+    /// Every call of the code, with the block it unwinds to (by its index).
+    pub calls: Vec<CallSite>,
 }
 
 /// The number of a register in DWARF: eax to edi are 0 to 7, as in the
@@ -617,7 +631,7 @@ const ESP_REG: Reg = Reg::phys(ESP);
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], cfi: vec![] }
+        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], cfi: vec![], calls: vec![] }
     }
 
     /// A rule of call frame information that holds from the next
@@ -883,6 +897,7 @@ impl Asm {
                 self.d(0);
             }
             Inst::CallSym { sym, pop, x87, .. } => {
+                let at = self.code.len() as u32;
                 self.b(0xe8);
                 self.relocs.push(CodeReloc {
                     offset: self.code.len() as u32,
@@ -891,11 +906,18 @@ impl Asm {
                     addend: -4,
                 });
                 self.d(0);
+                self.calls.push(CallSite { start: at, end: at + 5, pad: None });
                 self.after_call(*pop, *x87, frame);
             }
             Inst::CallReg { target, pop, x87, .. } => {
+                let at = self.code.len() as u32;
                 self.rr(&[0xff], 2, n(*target));
+                self.calls.push(CallSite { start: at, end: self.code.len() as u32, pad: None });
                 self.after_call(*pop, *x87, frame);
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Int80 { clear_esi, .. } => {
                 if *clear_esi {

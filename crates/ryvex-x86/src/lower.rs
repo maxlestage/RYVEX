@@ -440,7 +440,23 @@ impl Lower<'_> {
         match f.inst(v).clone() {
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
-            I::LandingPad { .. } | I::TypeId(_) | I::SwiftCall(..) => unreachable!("refused before lowering"),
+            I::SwiftCall(..) => unreachable!("refused before lowering"),
+            // The exception leaves eax, and the selector edx when it is read.
+            I::LandingPad { .. } => {
+                self.e(Inst::Landing);
+                let d = self.reg(v);
+                self.mov(d, Reg::phys(EAX));
+                let selector = f.blocks.iter().flat_map(|b| &b.insts).find(|&&x| *f.inst(x) == I::Result(v, 1));
+                if let Some(&x) = selector {
+                    let d = self.reg(x);
+                    self.mov(d, Reg::phys(EDX));
+                }
+            }
+            I::TypeId(sym) => {
+                let at = f.catch_types().iter().position(|t| t.as_deref() == Some(&sym)).expect("counted");
+                let d = self.reg(v);
+                self.e(Inst::MovImm { dst: d, imm: at as u32 + 1 })
+            }
             I::Iconst(x) => {
                 if t == Some(Type::I64) {
                     let (lo, hi) = self.pair(v);
@@ -1312,7 +1328,19 @@ impl Lower<'_> {
                 self.e(Inst::Jmp { target })
             }
             Term::Trap => self.e(Inst::Ud2),
-            Term::Invoke(..) | Term::Resume(_) => unreachable!("refused before lowering"),
+            // The call is the last of the block, its results are copied.
+            Term::Invoke(to, landing) => {
+                let block = self.block_index(landing);
+                self.e(Inst::UnwindTo { block });
+                let target = self.block_index(to);
+                self.e(Inst::Jmp { target })
+            }
+            // `_Unwind_Resume` does not return.
+            Term::Resume(v) => {
+                let r = self.reg(v);
+                self.call(vec![Word::Int(r)], false, Ok("_Unwind_Resume".into()), &[]);
+                self.e(Inst::Ud2)
+            }
         }
     }
 }

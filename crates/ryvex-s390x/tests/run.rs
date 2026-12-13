@@ -263,17 +263,60 @@ fn swift_convention_is_refused() {
     assert!(e.0.contains("the Swift convention is compiled for x86-64 only"), "{}", e.0);
 }
 
-/// A function that unwinds is compiled for x86-64, AArch64, RISC-V,
-/// LoongArch and PowerPC Linux.
+/// A module whose functions unwind: R_390_PC32 in the tables, R_390_64
+/// in the objects that hold addresses.
 #[test]
-fn unwinding_is_refused() {
+fn unwinding_tables() {
+    use ryvex_codegen::Backend;
     let m = parse::module(include_str!("../../ryvex-ir/tests/unwind.ry-ir")).unwrap();
-    let e = ryvex_s390x::compile_executable(&m).unwrap_err();
-    assert!(
-        e.0.contains("unwinding is compiled for x86-64, AArch64, RISC-V, LoongArch and PowerPC Linux, not for s390x"),
-        "{}",
-        e.0
-    );
+    check_tables(&ryvex_s390x::S390x.compile(&m).unwrap(), 8, "R_390_PC32", "R_390_64");
+}
+
+/// The tables of unwinding in the object of a module, written out and read
+/// back by `llvm-readelf` when it is there: an entry of `.eh_frame` per
+/// function, a table of landing pads per function that has some, the
+/// addresses of the personality and of the types in objects of `slot`
+/// bytes; the tables are relocated by `relative` and these objects by
+/// `absolute`. The executables RYVEX links have no unwinder: such programs
+/// run in the tests of `ryvex-llvm`, linked with the C++ library.
+fn check_tables(obj: &ryvex_codegen::Object, slot: usize, relative: &str, absolute: &str) {
+    let section = |name: &str| obj.data.iter().filter(|d| d.section.as_deref() == Some(name)).count();
+    let frames = obj.data.iter().find(|d| d.section.as_deref() == Some(".eh_frame")).expect("an .eh_frame");
+    let described = frames.relocs.iter().filter(|r| obj.functions.iter().any(|f| f.name == r.symbol)).count();
+    assert_eq!((section(".eh_frame"), described), (1, obj.functions.len()));
+    // @guarded and @main have landing pads; @write_all has a personality
+    // but none.
+    assert_eq!(section(".gcc_except_table"), 2);
+    let slots: Vec<_> = obj.data.iter().filter(|d| d.name.starts_with("DW.ref.")).collect();
+    assert_eq!(slots.len(), 3);
+    assert!(slots.iter().all(|d| d.writable && d.bytes.len() == slot && d.align as usize == slot));
+    let dir = TempDir::new("tables");
+    let path = dir.0.join("unwind.o");
+    std::fs::write(&path, ryvex_codegen::elf::write_object(obj).unwrap()).unwrap();
+    let Ok(out) = Command::new("llvm-readelf").arg("-r").arg(&path).output() else {
+        eprintln!("llvm-readelf is missing: the relocations are not read");
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (mut section, mut seen) = ("", 0);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Relocation section '") {
+            section = rest.split('\'').next().unwrap();
+        } else if line.starts_with("0000") {
+            // MIPS64 gives three types: the first, then none.
+            let kind = line.split_whitespace().nth(2).unwrap().split('/').next().unwrap();
+            if section.ends_with(".eh_frame") || section.ends_with(".gcc_except_table") {
+                assert_eq!(kind, relative, "{section}: {line}");
+                seen += 1;
+            } else if section.ends_with(".data") {
+                assert_eq!(kind, absolute, "{section}: {line}");
+                seen += 1;
+            }
+        }
+    }
+    // A function each, the personality, the two tables of landing pads,
+    // the two types of @guarded, the three objects.
+    assert_eq!(seen, obj.functions.len() + 1 + 2 + 2 + 3, "{text}");
 }
 
 #[test]

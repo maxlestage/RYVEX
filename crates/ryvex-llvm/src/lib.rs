@@ -56,9 +56,10 @@
 //! the calls that may unwind of the IR ([`ryvex_ir::Term::Invoke`],
 //! [`ryvex_ir::Inst::LandingPad`]). A phi of a landing block becomes a slot
 //! of the frame, written before each call that unwinds to the block. The
-//! backends for x86-64, AArch64 and RISC-V Linux write the tables the
-//! unwinder of the system reads. The funclets of Windows (`catchswitch`,
-//! `catchpad`, `cleanuppad`...) are refused.
+//! backends for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,
+//! PowerPC64, MIPS64, s390x and i686 write the tables the unwinder of the
+//! system reads. The funclets of Windows (`catchswitch`, `catchpad`,
+//! `cleanuppad`...) are refused.
 //!
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its

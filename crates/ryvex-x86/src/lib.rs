@@ -46,13 +46,20 @@
 //! go through the x87 unit), the slots, the spill slots; then the registers
 //! saved by `push`, the return address, the arguments.
 //!
+//! # Unwinding
+//!
+//! An object has the tables of [`ryvex_codegen::unwind`]: the frame address
+//! is esp plus what the prologue pushed and took, at each instruction, and
+//! less what a callee took off the stack until the caller takes it back. A
+//! landing block finds the exception in eax and the selector in edx.
+//!
 //! # System requests
 //!
 //! `int 0x80`: `write`, `read`, `exit_group`, and the 64-bit time calls
 //! (`clock_gettime64`, `clock_nanosleep_time64`), whose structure is the two
 //! `i64` the IR writes and reads; `getrandom`.
 //!
-//! Neither the Swift convention nor unwinding is compiled for i686.
+//! The Swift convention is not compiled for i686.
 
 pub mod helpers;
 pub mod inst;
@@ -62,6 +69,7 @@ use inst::*;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::unwind::Unwind;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -106,10 +114,16 @@ impl RegInfo for Regs {
 /// [`helpers`], which [`I686`] adds to the object of the module (a function
 /// compiled alone must find it elsewhere).
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
+    Ok(compile(f)?.0)
+}
+
+/// Compiles one function; also gives what the unwinder needs to know of it:
+/// the rules of its prologue, of its epilogues and of the calls that take
+/// arguments off the stack, its calls and its landing blocks.
+fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
     }
-    ryvex_codegen::unwind::refuse(f, "i686")?;
     ryvex_codegen::results::refuse(f, "i686", |types, _| lower::result_locs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
@@ -153,7 +167,13 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     });
     map.frame(Arch::I686, &asm.cfi);
     map.report(&f.name, asm.code.len());
-    Ok(CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 })
+    let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };
+    unwind.calls = std::mem::take(&mut asm.calls);
+    unwind.finish(asm.code.len());
+    unwind.place_pads(&prepared.func, &prepared.order, &asm.block_at);
+    let compiled =
+        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    Ok((compiled, unwind))
 }
 
 impl Backend for I686 {
@@ -164,14 +184,19 @@ impl Backend for I686 {
     /// The object has, after the functions of the module, the division
     /// functions of [`helpers`] when they divide 64-bit integers.
     /// The memory functions of the C library are called with the size of
-    /// 32 bits it takes ([`ryvex_codegen::runtime::narrow_sizes`]).
+    /// 32 bits it takes ([`ryvex_codegen::runtime::narrow_sizes`]). After
+    /// the data of the module come the unwinding tables of its functions
+    /// (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
         let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
         let module = narrowed.as_ref().unwrap_or(module);
         let with = helpers::with_helpers(module);
         let module = with.as_ref().unwrap_or(module);
-        let functions = module.functions.iter().map(compile_function).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::I686, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+        let (functions, unwind): (Vec<_>, Vec<_>) =
+            module.functions.iter().map(compile).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+        let mut data = module.data.clone();
+        data.extend(ryvex_codegen::unwind::tables(Arch::I686, &functions, &unwind)?);
+        Ok(Object { arch: Arch::I686, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }
 
@@ -219,4 +244,53 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut obj = I686.compile(&module)?;
     obj.functions.insert(0, start(returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryvex_codegen::unwind::Cfi;
+
+    const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:i64 = add v4, v2
+  ret v5
+b2:
+  v6:ptr = landingpad cleanup, catch null
+  v7:i64 = call @second(v1, v2)
+  v8:i8 = icmp eq v7, v1
+  br v8, b3, b4
+b3:
+  ret v2
+b4:
+  resume v6
+}";
+
+    /// What the unwinder is told of a function, checked against its code:
+    /// each call is a `call rel32`, the first one unwinds to the landing
+    /// block; the frame address follows esp.
+    #[test]
+    fn calls_and_landing_blocks() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile(&f).unwrap();
+        // @first, @second, _Unwind_Resume.
+        assert_eq!(u.calls.len(), 3);
+        for c in &u.calls {
+            assert_eq!((compiled.code[c.start as usize], c.end - c.start), (0xe8, 5));
+        }
+        assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+        assert_eq!(u.pads.len(), 1);
+        assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at <= u.calls[1].start);
+        // push: the frame address 4 bytes further, the register at it.
+        assert_eq!(compiled.code[0], 0x50 + EBX);
+        assert_eq!(u.cfi[..2], [(1, Cfi::DefCfaOffset(8)), (1, Cfi::Saved(EBX, 8))]);
+    }
 }

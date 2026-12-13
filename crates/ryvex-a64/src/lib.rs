@@ -349,7 +349,8 @@ b4:
         let err = A64.compile_for(&m, Os::Macos).unwrap_err().0;
         assert_eq!(
             err,
-            "@guarded: unwinding is compiled for x86-64, AArch64, RISC-V, LoongArch and PowerPC Linux, not for macOS"
+            "@guarded: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
+             s390x and i686, not for macOS"
         );
         m.functions.pop();
         assert!(A64.compile_for(&m, Os::Macos).unwrap().data.is_empty());

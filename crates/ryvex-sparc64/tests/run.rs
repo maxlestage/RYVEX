@@ -263,14 +263,17 @@ fn swift_convention_is_refused() {
     assert!(e.0.contains("the Swift convention is compiled for x86-64 only"), "{}", e.0);
 }
 
-/// A function that unwinds is compiled for x86-64, AArch64, RISC-V,
-/// LoongArch and PowerPC Linux.
+/// A function that unwinds is compiled for Linux on x86-64, AArch64,
+/// RISC-V 64, LoongArch64, PowerPC64, MIPS64, s390x and i686.
 #[test]
 fn unwinding_is_refused() {
     let m = parse::module(include_str!("../../ryvex-ir/tests/unwind.ry-ir")).unwrap();
     let e = ryvex_sparc64::compile_executable(&m).unwrap_err();
     assert!(
-        e.0.contains("unwinding is compiled for x86-64, AArch64, RISC-V, LoongArch and PowerPC Linux, not for SPARC64"),
+        e.0.contains(
+            "unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, s390x \
+             and i686, not for SPARC64"
+        ),
         "{}",
         e.0
     );

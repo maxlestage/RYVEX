@@ -177,9 +177,14 @@ fn check_tables(object: &Path, functions: usize) -> Result<(), String> {
         }
         let out = Command::new(tool).args(args).output().map_err(|e| format!("{tool}: {e}"))?;
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        // The tools do not apply the relative relocations of s390x and of
+        // MIPS (R_390_PC32, R_MIPS_PC32) in an object, those of clang++
+        // either: they read the entries without them.
         let complaint = stderr.lines().find(|l| {
             let l = l.to_lowercase();
-            l.contains("error") || l.contains("warning")
+            let unapplied =
+                l.contains("failed to compute relocation") || l.contains("unable to apply unsupported reloc");
+            (l.contains("error") || l.contains("warning")) && !unapplied
         });
         if !out.status.success() || complaint.is_some() {
             return Err(format!("{tool} on {o}: {}", complaint.unwrap_or("failed")));
@@ -494,8 +499,9 @@ fn rust_panics_that_unwind_on_riscv64() {
 }
 
 /// What `llvm-dwarfdump --eh-frame` says of an object: the rules every
-/// function starts from (the instructions of the first common entry), and
-/// how many functions have a table of landing pads.
+/// function starts from (the row of the first common entry, which its
+/// instructions give, and the register of the return address), and how
+/// many functions have a table of landing pads.
 fn frames_summary(object: &Path) -> (Vec<String>, usize) {
     let out = Command::new("llvm-dwarfdump").args(["--eh-frame", object.to_str().unwrap()]).output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -503,32 +509,37 @@ fn frames_summary(object: &Path) -> (Vec<String>, usize) {
     let initial = first
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("DW_CFA_") && *l != "DW_CFA_nop:" || l.starts_with("Return address column"))
+        .filter(|l| l.starts_with("CFA=") || l.starts_with("Return address column"))
         .map(String::from)
         .collect();
     (initial, text.matches("LSDA Address:").count())
 }
 
-/// `tests/cpp/exceptions/noheader.cpp` for AArch64 and RISC-V. No C++
-/// library for these targets is installed where the tests run, so nothing
-/// is executed here (the same file runs on x86-64 with the other programs,
-/// and `rust_panics_that_unwind_on_*` run these backends under qemu): the
-/// IR of clang++ is imported and compiled, the tools read the tables
-/// without a complaint and find an entry per function, and the tables agree
-/// with those of the object clang++ itself writes on what they must: the
-/// rules every function starts from, the register of the return address,
-/// the functions that have landing pads.
+/// `tests/cpp/exceptions/noheader.cpp` for AArch64, RISC-V, s390x, MIPS64
+/// (both byte orders) and i686, without running it (the same file runs on
+/// x86-64 with the other programs; `rust_panics_that_unwind_on_*` run
+/// AArch64 and RISC-V under qemu, `cpp_programs_with_exceptions_on_*` the
+/// others where their C++ library is installed): the IR of clang++ is
+/// imported and compiled, the tools read the tables without a complaint and
+/// find an entry per function, and the tables agree with those of the
+/// object clang++ itself writes on what they must: the rules every function
+/// starts from, the register of the return address, the functions that
+/// have landing pads.
 #[test]
-fn cpp_exceptions_for_aarch64_and_riscv64() {
+fn cpp_exception_tables_of_other_targets() {
     if !works("clang++", &["--version"]) || !works("llvm-dwarfdump", &["--version"]) {
         eprintln!("clang++ or llvm-dwarfdump is missing: skipped");
         return;
     }
     let src = root().join("noheader.cpp");
     let dir = TempDir::new("cross-tables");
-    let targets: [(&[&str], Arch, &dyn Backend); 2] = [
+    let targets: [(&[&str], Arch, &dyn Backend); 6] = [
         (&["--target=aarch64-linux-gnu", "-march=armv8-a"], Arch::Aarch64, &ryvex_a64::A64),
         (&["--target=riscv64-linux-gnu", "-march=rv64gc"], Arch::Riscv64, &ryvex_rv64::Rv64),
+        (&["--target=s390x-linux-gnu"], Arch::S390x, &ryvex_s390x::S390x),
+        (&["--target=mips64-linux-gnuabi64"], Arch::Mips64, &ryvex_mips64::Mips64),
+        (&["--target=mips64el-linux-gnuabi64"], Arch::Mips64el, &ryvex_mips64::Mips64el),
+        (&["--target=i686-linux-gnu", "-fno-pic"], Arch::I686, &ryvex_x86::I686),
     ];
     for (target, arch, backend) in targets {
         for level in ["-O0", "-O2"] {
@@ -548,7 +559,7 @@ fn cpp_exceptions_for_aarch64_and_riscv64() {
             let plain = ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("{name}: import: {e}"));
             verify::module(&plain).unwrap();
             let mut opt = plain.clone();
-            ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
+            ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, arch.data_layout());
             verify::module(&opt).unwrap();
             let (initial, with_pads) = frames_summary(&theirs);
             assert!(with_pads >= 1 && initial.len() == 2, "{name}: clang++: {initial:?}, {with_pads}");
@@ -569,4 +580,277 @@ fn cpp_exceptions_for_aarch64_and_riscv64() {
             }
         }
     }
+}
+
+/// A Linux target other than the host whose C++ programs run here: clang++
+/// compiles for it and links statically (with ld.lld) against the C and
+/// C++ libraries of a cross toolchain, those of Debian's packages
+/// `libstdc++-13-dev-ARCH-cross`, `libgcc-13-dev-ARCH-cross` and
+/// `libc6-dev-ARCH-cross`, found under `/usr` (`usr/lib/gcc-cross/TRIPLE`
+/// and `usr/TRIPLE`), or under `$RYVEX_CROSS_ROOT/usr` where they were
+/// unpacked elsewhere. The unwinder is that of libgcc (`libgcc_eh.a`), the
+/// personality that of libstdc++.
+struct Cross {
+    arch: Arch,
+    triple: &'static str,
+    /// What clang++ needs besides the triple and the libraries.
+    flags: &'static [&'static str],
+    /// What the static link needs: the C library of MIPS asks for an
+    /// executable stack.
+    link: &'static [&'static str],
+    backend: &'static dyn Backend,
+}
+
+const S390X: Cross =
+    Cross { arch: Arch::S390x, triple: "s390x-linux-gnu", flags: &[], link: &[], backend: &ryvex_s390x::S390x };
+const MIPS64: Cross = Cross {
+    arch: Arch::Mips64,
+    triple: "mips64-linux-gnuabi64",
+    flags: &[],
+    link: &["-Wl,-z,execstack"],
+    backend: &ryvex_mips64::Mips64,
+};
+const MIPS64EL: Cross = Cross {
+    arch: Arch::Mips64el,
+    triple: "mips64el-linux-gnuabi64",
+    flags: &[],
+    link: &["-Wl,-z,execstack"],
+    backend: &ryvex_mips64::Mips64el,
+};
+const I686: Cross =
+    Cross { arch: Arch::I686, triple: "i686-linux-gnu", flags: &["-fno-pic"], link: &[], backend: &ryvex_x86::I686 };
+
+impl Cross {
+    /// The flags of clang++ for the target and its libraries, if they are
+    /// installed; says what is missing.
+    fn clang_flags(&self) -> Option<Vec<String>> {
+        let root = std::env::var("RYVEX_CROSS_ROOT").unwrap_or_else(|_| "/".into());
+        let usr = Path::new(&root).join("usr");
+        let gcc = usr.join("lib/gcc-cross").join(self.triple);
+        if !gcc.is_dir() || !usr.join(self.triple).join("lib").is_dir() {
+            eprintln!(
+                "no C++ library for {} under {}: skipped (libstdc++-13-dev-ARCH-cross and libc6-dev-ARCH-cross, \
+                 or RYVEX_CROSS_ROOT)",
+                self.triple,
+                usr.display()
+            );
+            return None;
+        }
+        let mut flags = vec![
+            format!("--target={}", self.triple),
+            format!("--gcc-toolchain={}", usr.display()),
+            format!("--sysroot={}", usr.join(self.triple).display()),
+        ];
+        flags.extend(self.flags.iter().map(|f| f.to_string()));
+        Some(flags)
+    }
+
+    /// The emulator: none for i686 on an x86-64 host, which runs it itself.
+    fn emulator(&self) -> Option<&'static str> {
+        match self.arch {
+            Arch::I686 if cfg!(all(target_arch = "x86_64", target_os = "linux")) => None,
+            Arch::I686 => Some("qemu-i386"),
+            Arch::S390x => Some("qemu-s390x"),
+            Arch::Mips64 => Some("qemu-mips64"),
+            _ => Some("qemu-mips64el"),
+        }
+    }
+
+    fn run(&self, exe: &Path) -> Result<Outcome, String> {
+        let Some(e) = self.emulator() else { return run_exe(exe) };
+        let o = output_within(Command::new(e).arg(exe)).map_err(|err| format!("{e}: {err}"))?;
+        Ok(Outcome {
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            code: o.status.code(),
+            signal: o.status.signal(),
+        })
+    }
+}
+
+/// Runs clang++ for a cross target: `flags`, then the program's own flags
+/// and `args`.
+fn cross_clang(flags: &[String], src: &Path, args: &[&str]) -> Result<(), String> {
+    let mut all: Vec<&str> = flags.iter().map(String::as_str).collect();
+    all.extend(FLAGS);
+    let own = flags_of(src);
+    all.extend(own.iter().map(String::as_str));
+    all.extend(args);
+    run_tool("clang++", &all).map(|_| ())
+}
+
+/// The IR of a program for a cross target, imported, as it is and
+/// optimized for the target.
+fn cross_import(
+    target: &Cross,
+    flags: &[String],
+    src: &Path,
+    level: &str,
+    dir: &TempDir,
+) -> Result<(Module, Module), String> {
+    let name = src.file_stem().unwrap().to_string_lossy().into_owned();
+    let ll = dir.path(&format!("{name}{level}.ll"));
+    cross_clang(flags, src, &[level, "-S", "-emit-llvm", src.to_str().unwrap(), "-o", ll.to_str().unwrap()])?;
+    let text = std::fs::read_to_string(&ll).unwrap();
+    let m = ryvex_llvm::import(&text, target.arch).map_err(|e| format!("import: {e}"))?;
+    verify::module(&m).map_err(|e| format!("verify: {e}"))?;
+    let mut opt = m.clone();
+    ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, target.arch.data_layout());
+    verify::module(&opt).map_err(|e| format!("verify after the optimizer: {e}"))?;
+    Ok((m, opt))
+}
+
+/// Links objects for a cross target, statically, with the C++ runtime.
+fn cross_link(target: &Cross, flags: &[String], objects: &[&Path], exe: &Path) -> Result<(), String> {
+    let mut args: Vec<&str> = flags.iter().map(String::as_str).collect();
+    args.extend(objects.iter().map(|o| o.to_str().unwrap()));
+    args.extend(["-static", "-fuse-ld=lld", "-lm", "-o", exe.to_str().unwrap()]);
+    args.extend(target.link);
+    let stderr = run_tool("clang++", &args)?;
+    if stderr.contains("eh_frame") || stderr.contains("gcc_except_table") {
+        return Err(format!("the linker on the unwinding tables:\n{stderr}"));
+    }
+    Ok(())
+}
+
+/// The programs of `tests/cpp/exceptions` and of its `cross` directory on a
+/// cross target, the IR of clang++ at `-O0` and `-O2`, RYVEX without and
+/// with its optimizer: what each prints and how it ends is what the build
+/// of clang++ alone at `-O0` gives. Not at `-O2`: there clang++ describes
+/// each float register a MIPS64 function saves as two (`$f24` saved, and
+/// `$f25` 8 bytes above), and a `$f25` the caller keeps a value in comes
+/// back wrong after an exception (`parser.cpp` prints another total). The
+/// objects of RYVEX are also read by `llvm-dwarfdump`.
+fn cpp_programs_on(target: &Cross) {
+    if !works("clang++", &["--version"]) || !works("ld.lld", &["--version"]) {
+        eprintln!("clang++ or ld.lld is missing: skipped");
+        return;
+    }
+    if let Some(e) = target.emulator()
+        && !works(e, &["--version"])
+    {
+        eprintln!("{e} is missing: skipped");
+        return;
+    }
+    let Some(flags) = target.clang_flags() else { return };
+    let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
+    let mut sources: Vec<PathBuf> = std::fs::read_dir(root())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "cpp"))
+        .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&only))
+        .collect();
+    sources.sort();
+    let dir = TempDir::new(&format!("cross-{}", target.arch.name()));
+    let mut failures = vec![];
+    let mut runs = 0;
+    for src in &sources {
+        let name = src.file_stem().unwrap().to_string_lossy().into_owned();
+        for level in ["-O0", "-O2"] {
+            let mut check = || -> Result<(), String> {
+                let (plain, opt) = cross_import(target, &flags, src, level, &dir)?;
+                // The reference: compiled and linked by clang++ alone.
+                let reference = dir.path(&format!("{name}-ref"));
+                let mut args: Vec<&str> = vec!["-O0", src.to_str().unwrap(), "-static", "-fuse-ld=lld", "-lm", "-o"];
+                args.push(reference.to_str().unwrap());
+                args.extend(target.link);
+                if !reference.exists() {
+                    cross_clang(&flags, src, &args)?;
+                }
+                let want = target.run(&reference)?;
+                for (what, m) in [("", &plain), ("-opt", &opt)] {
+                    let obj = target.backend.compile(m).map_err(|e| format!("{}: {e}", target.arch.name()))?;
+                    let o = dir.path(&format!("{name}{level}{what}.o"));
+                    std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).map_err(|e| e.0)?).unwrap();
+                    check_tables(&o, obj.functions.len())?;
+                    let exe = dir.path(&format!("{name}{level}{what}"));
+                    cross_link(target, &flags, &[&o], &exe)?;
+                    let got = target.run(&exe)?;
+                    runs += 1;
+                    if got != want {
+                        return Err(format!("RYVEX{what}: got {got:?}, want {want:?}"));
+                    }
+                }
+                Ok(())
+            };
+            match check() {
+                Ok(()) => eprintln!("ok   {} {name}.cpp {level}", target.arch.name()),
+                Err(e) => {
+                    eprintln!("FAIL {} {name}.cpp {level}: {e}", target.arch.name());
+                    failures.push(format!("{name}.cpp {level}: {e}"));
+                }
+            }
+        }
+    }
+    // A program in two objects, one of RYVEX and one of clang++, each way.
+    let (outer, inner) = (root().join("cross/outer.cpp"), root().join("cross/inner.cpp"));
+    for level in ["-O0", "-O2"] {
+        if !"cross".contains(&only) {
+            break;
+        }
+        let mut check = || -> Result<(), String> {
+            let reference = dir.path("cross-ref");
+            let mut args = vec!["-O0", outer.to_str().unwrap(), inner.to_str().unwrap(), "-static", "-fuse-ld=lld"];
+            args.extend(["-o", reference.to_str().unwrap()]);
+            args.extend(target.link);
+            if !reference.exists() {
+                cross_clang(&flags, &outer, &args)?;
+            }
+            let want = target.run(&reference)?;
+            if want.code != Some(0) {
+                return Err(format!("the reference: {want:?}"));
+            }
+            for (ours, theirs) in [(&outer, &inner), (&inner, &outer)] {
+                let name = ours.file_stem().unwrap().to_string_lossy().into_owned();
+                let other = dir.path(&format!("{name}{level}-other.o"));
+                cross_clang(&flags, theirs, &[level, "-c", theirs.to_str().unwrap(), "-o", other.to_str().unwrap()])?;
+                let (plain, opt) = cross_import(target, &flags, ours, level, &dir)?;
+                for (what, m) in [("", &plain), ("-opt", &opt)] {
+                    let obj = target.backend.compile(m).map_err(|e| format!("{}: {e}", target.arch.name()))?;
+                    let o = dir.path(&format!("{name}{level}{what}.o"));
+                    std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).map_err(|e| e.0)?).unwrap();
+                    let exe = dir.path(&format!("{name}{level}{what}"));
+                    cross_link(target, &flags, &[&o, &other], &exe)?;
+                    let got = target.run(&exe)?;
+                    runs += 1;
+                    if got != want {
+                        return Err(format!("{name}.cpp by RYVEX{what}: got {got:?}, want {want:?}"));
+                    }
+                }
+            }
+            Ok(())
+        };
+        match check() {
+            Ok(()) => eprintln!("ok   {} cross {level}", target.arch.name()),
+            Err(e) => {
+                eprintln!("FAIL {} cross {level}: {e}", target.arch.name());
+                failures.push(format!("cross {level}: {e}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}: {} failures:\n{}", target.arch.name(), failures.len(), failures.join("\n"));
+    eprintln!("{}: {runs} executables of RYVEX ran", target.arch.name());
+}
+
+/// The programs on s390x, under qemu-s390x.
+#[test]
+fn cpp_programs_with_exceptions_on_s390x() {
+    cpp_programs_on(&S390X);
+}
+
+/// The programs on big-endian MIPS64, under qemu-mips64.
+#[test]
+fn cpp_programs_with_exceptions_on_mips64() {
+    cpp_programs_on(&MIPS64);
+}
+
+/// The programs on little-endian MIPS64, under qemu-mips64el.
+#[test]
+fn cpp_programs_with_exceptions_on_mips64el() {
+    cpp_programs_on(&MIPS64EL);
+}
+
+/// The programs on i686, run by the host when it is x86-64.
+#[test]
+fn cpp_programs_with_exceptions_on_i686() {
+    cpp_programs_on(&I686);
 }

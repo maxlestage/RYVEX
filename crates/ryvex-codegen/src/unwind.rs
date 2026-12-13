@@ -17,10 +17,10 @@
 //!   action; the action table chains the clauses of each landing pad; the
 //!   type table holds the types caught, the lists of types of exception
 //!   specifications after it.
-//! - `DW.ref.<symbol>`: 8 writable bytes that hold the address of a type or
-//!   of the personality. The tables point at them (`indirect | pcrel |
-//!   sdata4`), so that the tables themselves need no dynamic relocation,
-//!   whether the executable is position-independent or not.
+//! - `DW.ref.<symbol>`: 8 writable bytes (4 on i686) that hold the address
+//!   of a type or of the personality. The tables point at them (`indirect |
+//!   pcrel | sdata4`), so that the tables themselves need no dynamic
+//!   relocation, whether the executable is position-independent or not.
 //!
 //! The executables RYVEX links itself have no unwinder: [`is_table`] tells
 //! its linker which objects to leave out.
@@ -107,6 +107,23 @@ impl Unwind {
         Unwind { personality: f.personality.clone(), types: f.catch_types(), ..Unwind::default() }
     }
 
+    /// Once the code is placed: the landing blocks of `f`, each at the
+    /// place its block got (`block_at`, the blocks in the order `order`),
+    /// and each call that unwinds to one (its block in [`CallSite::pad`])
+    /// pointed at its entry of [`Unwind::pads`].
+    pub fn place_pads(&mut self, f: &Function, order: &[ryvex_ir::Block], block_at: &[usize]) {
+        for (bi, &b) in order.iter().enumerate() {
+            let first = f.block(b).insts.first().map(|&v| f.inst(v));
+            let Some(ryvex_ir::Inst::LandingPad { cleanup, clauses }) = first else {
+                continue;
+            };
+            for c in self.calls.iter_mut().filter(|c| c.pad == Some(bi)) {
+                c.pad = Some(self.pads.len());
+            }
+            self.pads.push(Pad { at: block_at[bi] as u32, cleanup: *cleanup, clauses: clauses.clone() });
+        }
+    }
+
     /// Drops a `Restore` that nothing follows (the function ends with an
     /// epilogue), with the `Remember` before it.
     pub fn finish(&mut self, code_len: usize) {
@@ -131,7 +148,8 @@ pub fn is_table(d: &Data) -> bool {
 pub fn refuse(f: &Function, target: &str) -> Result<()> {
     if f.uses_unwind() {
         return Err(Error(format!(
-            "@{}: unwinding is compiled for x86-64, AArch64, RISC-V, LoongArch and PowerPC Linux, not for {target}",
+            "@{}: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
+             s390x and i686, not for {target}",
             f.name
         )));
     }
@@ -222,8 +240,19 @@ pub fn entry(arch: Arch) -> Option<Entry> {
 /// registers, the register of the return address, and the call frame
 /// instructions for the entry of a function.
 fn common(arch: Arch) -> Result<(u32, u8, Vec<u8>)> {
-    let supported =
-        matches!(arch, Arch::X86_64 | Arch::Aarch64 | Arch::Riscv64 | Arch::Loongarch64 | Arch::Ppc64le | Arch::Ppc64);
+    let supported = matches!(
+        arch,
+        Arch::X86_64
+            | Arch::Aarch64
+            | Arch::Riscv64
+            | Arch::Loongarch64
+            | Arch::Ppc64le
+            | Arch::Ppc64
+            | Arch::Mips64el
+            | Arch::Mips64
+            | Arch::S390x
+            | Arch::I686
+    );
     let Some(e) = entry(arch).filter(|_| supported) else {
         return Err(Error(format!("no unwinding tables for {}", arch.name())));
     };
@@ -551,16 +580,18 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
             },
         );
     }
+    // An address: 8 bytes, or 4 on the targets of 32 bits.
+    let (size, form) = if arch.pointer_bits() == 32 { (4, RelocForm::Abs32) } else { (8, RelocForm::Abs64) };
     for symbol in slots {
         out.push(Data {
             name: slot_name(symbol),
             linkage: Linkage::Local,
             writable: true,
-            align: 8,
-            bytes: vec![0; 8],
+            align: size,
+            bytes: vec![0; size as usize],
             zeros: 0,
             section: None,
-            relocs: vec![Reloc { offset: 0, symbol: symbol.into(), addend: 0, form: RelocForm::Abs64 }],
+            relocs: vec![Reloc { offset: 0, symbol: symbol.into(), addend: 0, form }],
         });
     }
     Ok(out)
@@ -735,7 +766,7 @@ mod tests {
         assert_eq!(saved, [0x48, 0x05, 0x88, 0x02, 4]);
         // The unwinder of the system gets tables only where the backends
         // compile unwinding.
-        assert!(tables(Arch::S390x, &[function("f", 8)], &[Unwind::default()]).is_err());
+        assert!(tables(Arch::Sparc64, &[function("f", 8)], &[Unwind::default()]).is_err());
     }
 
     #[test]

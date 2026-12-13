@@ -23,7 +23,7 @@
 //! takes the order).
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
-use ryvex_codegen::unwind::Cfi;
+use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
 use ryvex_ir::ByteOrder;
 
@@ -393,6 +393,14 @@ pub enum Inst {
     },
     /// `break`.
     Trap,
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in a0 and the selector in a1.
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     /// Division with the checks of the IR: a zero divisor traps, and so does
     /// `min / -1` when `min` is given.
     Div {
@@ -534,7 +542,11 @@ impl MachInst for Inst {
                 f(b, Use)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } => {}
+            Inst::Jump { .. } | Inst::Trap | Inst::ZeroSlot { .. } | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(A0), Def);
+                f(&mut Reg::phys(A1), Def)
+            }
             Inst::FSelect { dst, cond, a, b, .. } => {
                 f(cond, Use);
                 f(a, Use);
@@ -796,6 +808,9 @@ pub struct Asm {
     /// The rules of call frame information of the code, each from its
     /// offset (the numbers of the registers are those of DWARF).
     pub cfi: Vec<(u32, Cfi)>,
+    /// Every call of the code, its delay slot included, with the block it
+    /// unwinds to (by its index).
+    pub calls: Vec<CallSite>,
 }
 
 impl Asm {
@@ -816,6 +831,7 @@ impl Asm {
             first_form,
             site: 0,
             cfi: vec![],
+            calls: vec![],
         }
     }
 
@@ -1259,10 +1275,20 @@ impl Asm {
             Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), FP, frame.offset(*at)),
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, *off),
             Inst::LeaSym { dst, sym } => self.la(r(dst), sym),
-            Inst::CallSym { sym, .. } => self.call(sym),
+            Inst::CallSym { sym, .. } => {
+                let at = self.code.len() as u32;
+                self.call(sym);
+                self.calls.push(CallSite { start: at, end: at + 8, pad: None });
+            }
             Inst::CallReg { target, .. } => {
                 self.mv(T9, r(target));
-                self.branch(enc_r(JALR, T9, 0, RA, 0))
+                let at = self.code.len() as u32;
+                self.branch(enc_r(JALR, T9, 0, RA, 0));
+                self.calls.push(CallSite { start: at, end: at + 8, pad: None });
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Syscall { .. } => {
                 self.word(SYSCALL);

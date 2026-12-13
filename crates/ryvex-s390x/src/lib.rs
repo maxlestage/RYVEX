@@ -22,6 +22,12 @@
 //! [`ryvex_opt::optimize_for`](../ryvex_opt/fn.optimize_for.html) and
 //! `ByteOrder::Big`, and what it does is what
 //! [`ryvex_ir::interp::run_in`] gives with that order.
+//!
+//! An object has the tables of [`ryvex_codegen::unwind`]: the frame address
+//! is `%r15 + 160` at the entry, then `%r11 + 160`; `%r15` is described as
+//! saved, since the unwinder takes the stack pointer of the caller from
+//! there; a landing block finds the exception in `%r6` and the selector in
+//! `%r7`, which the function saves.
 
 pub mod inst;
 pub mod lower;
@@ -31,6 +37,7 @@ use lower::Signatures;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::unwind::Unwind;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -80,12 +87,12 @@ impl RegInfo for Regs {
 /// Compiles one function on its own: its calls read the results they name,
 /// taken to be all those of the callee.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    compile(f, &Signatures::new(), 0)
+    Ok(compile(f, &Signatures::new(), 0)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
 pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
-    compile(f, &signatures(module), 0)
+    Ok(compile(f, &signatures(module), 0)?.0)
 }
 
 fn signatures(module: &Module) -> Signatures<'_> {
@@ -98,14 +105,16 @@ fn signatures(module: &Module) -> Signatures<'_> {
 /// For tests of the long form on functions of an ordinary size.
 #[doc(hidden)]
 pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    compile(f, &Signatures::new(), first_form)
+    Ok(compile(f, &Signatures::new(), first_form)?.0)
 }
 
-fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<CompiledFunction> {
+/// Compiles one function; also gives what the unwinder needs to know of it:
+/// the rules of its prologue and of its epilogues ([`Asm::prologue`]), its
+/// calls and its landing blocks.
+fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for s390x", f.name)));
     }
-    ryvex_codegen::unwind::refuse(f, "s390x")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
     if let Some(why) = lowered.refused {
@@ -171,13 +180,18 @@ fn compile(f: &Function, signatures: &Signatures, first_form: u8) -> Result<Comp
                 });
                 map.frame(Arch::S390x, &asm.cfi);
                 map.report(&f.name, asm.code.len());
-                return Ok(CompiledFunction {
+                let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };
+                unwind.calls = std::mem::take(&mut asm.calls);
+                unwind.finish(asm.code.len());
+                unwind.place_pads(&prepared.func, &prepared.order, &asm.block_at);
+                let compiled = CompiledFunction {
                     name: f.name.clone(),
                     linkage: f.linkage,
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 8,
-                });
+                };
+                return Ok((compiled, unwind));
             }
             Err(longer) => forms = longer,
         }
@@ -189,15 +203,21 @@ impl Backend for S390x {
         Arch::S390x
     }
 
+    /// The object has, after the data of the module, the unwinding tables
+    /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
         let signatures = signatures(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "s390x-linux");
-        let functions = module
+        let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.plain(f, || compile(f, &signatures, 0)))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::S390x, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+            .map(|f| reuse.unwinding(f, || compile(f, &signatures, 0)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let mut data = module.data.clone();
+        data.extend(ryvex_codegen::unwind::tables(Arch::S390x, &functions, &unwind)?);
+        Ok(Object { arch: Arch::S390x, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }
 
@@ -231,4 +251,61 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut obj = S390x.compile(&module)?;
     obj.functions.insert(0, start(returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ryvex_codegen::unwind::Cfi;
+
+    const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:i64 = add v4, v2
+  ret v5
+b2:
+  v6:ptr = landingpad cleanup, catch null
+  v7:i64 = call @second(v1, v2)
+  v8:i8 = icmp eq v7, v1
+  br v8, b3, b4
+b3:
+  ret v2
+b4:
+  resume v6
+}";
+
+    /// What the unwinder is told of a function, checked against its code:
+    /// the registers `stmg` saves, `%r15` included; each call is a `brasl`,
+    /// the first one unwinds to the landing block, whose code reads the
+    /// exception from `%r6`.
+    #[test]
+    fn calls_and_landing_blocks() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile(&f, &Signatures::new(), 0).unwrap();
+        let code = &compiled.code;
+        // stmg %rN, %r15, 8N(%r15)
+        assert_eq!((code[0], code[5], code[1] & 15), (0xeb, 0x24, 15));
+        let first = code[1] >> 4;
+        let saved: Vec<Cfi> = u.cfi.iter().take_while(|c| c.0 == 6).map(|c| c.1).collect();
+        let want: Vec<Cfi> = (first..=SP).map(|r| Cfi::Saved(r, (SAVE_AREA - 8 * r as i32) as u32)).collect();
+        assert_eq!(saved, want);
+        assert!(first <= 7, "the exception and the selector come in %r6 and %r7");
+        // @first, @second, _Unwind_Resume.
+        assert_eq!(u.calls.len(), 3);
+        for c in &u.calls {
+            assert_eq!((code[c.start as usize], code[c.start as usize + 1] & 15, c.end - c.start), (0xc0, 5, 6));
+        }
+        assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+        assert_eq!(u.pads.len(), 1);
+        assert!(u.pads[0].cleanup && u.pads[0].clauses == [ryvex_ir::Clause::Catch(None)]);
+        assert!(u.pads[0].at > u.calls[0].end && u.pads[0].at <= u.calls[1].start);
+        assert_eq!(u.personality.as_deref(), Some("__gxx_personality_v0"));
+    }
 }
