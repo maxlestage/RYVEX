@@ -1901,7 +1901,15 @@ impl Parser {
         let mut items = vec![];
         let ty = match &ty {
             Type::Array(elem, None) => {
-                let n = if self.is("{") {
+                let string = self.peek_at(1).is_some_and(|t| t.kind == Kind::Str) && is_char_like(elem, &self.types);
+                let n = if self.is("{") && string {
+                    // `char name[] = { "text" }`.
+                    self.pos += 1;
+                    let n = self.init_string(elem, None, 0, &mut items)?;
+                    self.eat(",");
+                    self.expect("}")?;
+                    n
+                } else if self.is("{") {
                     self.pos += 1;
                     self.init_array(elem, None, 0, &mut items, true)?
                 } else if self.peek().kind == Kind::Str && is_char_like(elem, &self.types) {
@@ -2279,6 +2287,9 @@ mod tests {
         .unwrap();
         assert_eq!(global(&u, "a").ty, Type::Array(Rc::new(INT), Some(7)));
         assert_eq!(global(&u, "s").ty, Type::Array(Rc::new(Type::char_type(true)), Some(3)));
+        // A string in braces, as `luac.c` writes it.
+        let braced = parse_src("char out[] = { \"luac\" \".out\" };").unwrap();
+        assert_eq!(global(&braced, "out").ty, Type::Array(Rc::new(Type::char_type(true)), Some(9)));
         let ps = global(&u, "ps");
         assert_eq!(u.types.size(&ps.ty), 24);
         let offs: Vec<u64> = ps.init.as_ref().unwrap().items.iter().map(|i| i.offset).collect();

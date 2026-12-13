@@ -310,8 +310,13 @@ fn what_the_linker_of_ryvex_does_not_link_is_refused() {
         // A program that uses the C library is linked by the C compiler of
         // the system, with tables of unwinding RYVEX would have to follow.
         let libc = dir.write("libc.c", "int puts(const char *);\nint main(void) { return puts(\"hi\") < 0; }\n");
-        let e = refused(&["cc", libc.to_str().unwrap(), "-Wl,--gc-sections", "-o", out]);
+        let e = refused(&["cc", libc.to_str().unwrap(), "--gc-sections", "-o", out]);
         assert!(e.contains("uses the C library"), "{e}");
+        // Given as a C compiler passes it to its linker, the option goes to
+        // the system's (`make CC="ryvex cc"`).
+        done(&["cc", libc.to_str().unwrap(), "-Wl,--gc-sections", "-o", out]);
+        let ran = std::process::Command::new(out).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stdout), "hi\n");
     }
     let ir = dir.write("m.ry-ir", "export fn @main() -> i32 {\nb0:\n  v0:i32 = iconst 0\n  ret v0\n}\n");
     let e = refused(&["ir", "build", ir.to_str().unwrap(), "--object", "--icf", "-o", out]);

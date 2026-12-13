@@ -43,32 +43,71 @@ pub struct Request {
     pub options: Options,
     /// Whether the order comes from a run of the program in the interpreter.
     pub profile: bool,
+    /// Whether an option was given as RYVEX spells it (`--link-opt`,
+    /// `--gc-sections`...), not only after `-Wl,` as a C compiler passes it
+    /// to its linker.
+    pub direct: bool,
+    /// The options given after `-Wl,`, as they were (`-Wl,--gc-sections`):
+    /// the system linker gets them where it links instead of RYVEX
+    /// (`ryvex cc` as the C compiler of a build).
+    pub wl: Vec<String>,
 }
 
 /// Removes the options of the binary optimizer from `args`; `None` when
-/// there are none.
+/// there are none. The other options of a `-Wl,` list are given back in
+/// one `-Wl,` list, for the system linker.
 pub fn take(args: &mut Vec<String>) -> Result<Option<Request>, String> {
     let mut request = Request::default();
     let mut seen = false;
     let mut rest = vec![];
     let mut it = std::mem::take(args).into_iter();
     while let Some(a) = it.next() {
+        let wl = a.starts_with("-Wl,");
         let parts: Vec<String> = match a.strip_prefix("-Wl,") {
             Some(list) => list.split(',').map(str::to_string).collect(),
             None => vec![a],
         };
+        // Of a `-Wl,` list: what RYVEX takes, and what it gives back.
+        let (mut taken, mut left) = (vec![], vec![]);
         let mut parts = parts.into_iter();
         while let Some(p) = parts.next() {
             let (flag, joined) = match p.split_once('=') {
                 Some((f, v)) => (f.to_string(), Some(v.to_string())),
                 None => (p.clone(), None),
             };
-            let mut value = |what: &str| -> Result<String, String> {
-                match joined.clone().or_else(|| parts.next()).or_else(|| it.next()) {
+            let mut value = |what: &str, taken: &mut Vec<String>| -> Result<String, String> {
+                match joined.clone() {
                     Some(v) => Ok(v),
-                    None => Err(format!("{flag} needs {what}")),
+                    None => match parts.next() {
+                        Some(v) => {
+                            taken.push(v.clone());
+                            Ok(v)
+                        }
+                        None => it.next().ok_or_else(|| format!("{flag} needs {what}")),
+                    },
                 }
             };
+            let known = matches!(
+                flag.as_str(),
+                "--link-opt"
+                    | "--emit-relocs"
+                    | "--gc-sections"
+                    | "--no-gc-sections"
+                    | "--icf"
+                    | "--order"
+                    | "--order-file"
+                    | "--symbol-ordering-file"
+            );
+            if !known {
+                // Not an option of the linker: given back as it was.
+                if wl {
+                    left.push(p);
+                } else {
+                    rest.push(p);
+                }
+                continue;
+            }
+            taken.push(p.clone());
             match flag.as_str() {
                 "--link-opt" => {
                     request.options = Options { emit_relocs: request.options.emit_relocs, ..Options::all() }
@@ -82,7 +121,7 @@ pub fn take(args: &mut Vec<String>) -> Result<Option<Request>, String> {
                     Some(other) => return Err(format!("--icf={other}: safe or none expected")),
                 },
                 "--order" => {
-                    let v = value("input, callgraph or profile")?;
+                    let v = value("input, callgraph or profile", &mut taken)?;
                     request.profile = false;
                     request.options.order = match v.as_str() {
                         "input" => Order::Input,
@@ -94,19 +133,21 @@ pub fn take(args: &mut Vec<String>) -> Result<Option<Request>, String> {
                         _ => return Err(format!("--order {v}: input, callgraph or profile expected")),
                     };
                 }
-                "--order-file" | "--symbol-ordering-file" => {
-                    let path = value("a file")?;
+                _ => {
+                    let path = value("a file", &mut taken)?;
                     let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {path}: {e}"))?;
                     request.options.order = Order::parse(&text).map_err(|e| format!("{path}: {e}"))?;
                     request.profile = false;
                 }
-                _ => {
-                    // Not an option of the linker: given back as it was.
-                    rest.push(p);
-                    continue;
-                }
             }
             seen = true;
+            request.direct |= !wl;
+        }
+        if !taken.is_empty() && wl {
+            request.wl.push(format!("-Wl,{}", taken.join(",")));
+        }
+        if !left.is_empty() {
+            rest.push(format!("-Wl,{}", left.join(",")));
         }
     }
     *args = rest;
@@ -244,8 +285,9 @@ mod tests {
         assert!(take(&mut args(&["--order"])).is_err());
         assert!(take(&mut args(&["--icf=maybe"])).is_err());
         // Other options of the linker are given back.
-        let mut a = args(&["-Wl,--gc-sections,-z,now"]);
-        assert!(take(&mut a).unwrap().is_some());
-        assert_eq!(a, args(&["-z", "now"]));
+        let mut a = args(&["-Wl,--gc-sections,-z,now", "-Wl,-O1"]);
+        let r = take(&mut a).unwrap().unwrap();
+        assert!(!r.direct && r.wl == args(&["-Wl,--gc-sections"]));
+        assert_eq!(a, args(&["-Wl,-z,now", "-Wl,-O1"]));
     }
 }

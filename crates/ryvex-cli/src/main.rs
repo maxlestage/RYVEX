@@ -9,6 +9,7 @@ mod abi;
 mod cc;
 mod compiler;
 mod dist;
+mod driver;
 mod fuzz;
 mod incremental;
 mod ir;
@@ -57,7 +58,8 @@ Compiler:
 
 RYVEX's own toolchain:
   cc FILE.c [-o OUT] [-O0|-O1|-O2] [-c] [--target ARCH] [-I DIR] [-D NAME[=VALUE]]
-                      compile C with RYVEX's C front-end (ryvex cc --help)
+                      compile C with RYVEX's C front-end; it reads the command line of
+                      GCC and clang: make CC=\"ryvex cc\", or a link named cc (ryvex cc --help)
   ir check|print|opt|run|jit|build|bench|tune FILE
                       on its IR (.ry-ir), LLVM IR (.ll) or WebAssembly (.wasm) (ryvex ir help)
   ir lsp              a language server for .ry-ir files
@@ -95,8 +97,12 @@ Environment:
 
 fn main() -> ExitCode {
     ryvex_cache::interrupt::install();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match dispatch(args) {
+    let mut args: Vec<String> = std::env::args().collect();
+    let argv0 = if args.is_empty() { String::new() } else { args.remove(0) };
+    // Named cc, gcc, clang or ryvex-cc (a link to this executable): the C
+    // compiler of a build.
+    let result = if driver::invoked_as_cc(&argv0) { cc::command(args) } else { dispatch(args) };
+    match result {
         Ok(code) => code,
         Err(message) => {
             eprintln!("error: {message}");

@@ -1,0 +1,907 @@
+//! The command line of GCC and clang, as `ryvex cc` reads it: what the
+//! Makefiles and configure scripts of C projects pass to `$CC`, so that
+//! `make CC="ryvex cc"` builds them, or `CC=cc` where `cc` is a link to the
+//! `ryvex` executable (named `cc`, `gcc`, `clang` or `ryvex-cc`, it is
+//! `ryvex cc`).
+//!
+//! Every option is honoured, or accepted where it changes nothing RYVEX
+//! does (the warnings, `-fPIC` on code linked without PIE...), or refused
+//! with its name: none is dropped in a way that would change the program.
+//! What the C library and the other objects need at link time is the
+//! business of the system C compiler, which links (RYVEX writes alone the
+//! executables of a single C file that use nothing from the C library).
+
+use ryvex_codegen::{Arch, Os, Target};
+use std::path::{Path, PathBuf};
+
+/// Set in the environment of the system C compiler RYVEX links with: a
+/// `ryvex cc` that finds it there was started by itself (a `cc` of the path
+/// that is RYVEX), and stops.
+pub const LINKING: &str = "RYVEX_CC_LINKING";
+
+pub const HELP: &str = "\
+The command line of GCC and clang (make CC=\"ryvex cc\", or a link named cc,
+gcc, clang or ryvex-cc to the ryvex executable):
+
+  -E, -c, -fsyntax-only   preprocess (to -o or the standard output), compile to an
+                   object, check only; with none, link
+  -S               refused: RYVEX writes machine code, not assembly
+  -o FILE, -x c, -x none, - (the standard input), @FILE (more arguments, from FILE)
+  -I DIR, -iquote DIR, -isystem DIR, -idirafter DIR, -include FILE, -nostdinc,
+  -D NAME[=VALUE], -U NAME, -P, -Wp,OPTIONS
+  -M, -MM, -MD, -MMD, -MF FILE, -MT TARGET, -MQ TARGET, -MP
+                   the rules of make (-MG is refused)
+  -std=c89|c90|c99|c11|c17|c18|gnu89...gnu18, -ansi
+                   __STDC_VERSION__ and __STRICT_ANSI__ as GCC sets them (the
+                   language is C17 whatever the standard); C23 is refused
+  -O0, -O1, -O, -Og    RYVEX's -O1;   -O2, -O3, -Os, -Oz, -Ofast   its -O2
+                   (-Ofast without fast math: the results are those of -O2)
+  -g...            accepted: RYVEX writes no debugging information
+  -w, -W..., -pedantic...  accepted: RYVEX gives errors, no warnings
+  -fPIC, -fpic, -fPIE, -fpie
+                   accepted for the objects of executables (linked without PIE):
+                   the code is not position-independent, -shared and -pie are refused
+  -fno-common, -fcommon, -fvisibility=..., -ffunction-sections, -fdata-sections,
+  -fno-strict-aliasing, -fwrapv, -fno-strict-overflow (RYVEX's IR wraps and has no
+  type-based aliasing), -fno-omit-frame-pointer, -fstack-protector..., -fcf-protection...,
+  -fstack-clash-protection, -fno-plt, -flto, -ffast-math, -fno-math-errno,
+  -fexceptions, -funwind-tables, -fno-builtin, -fdiagnostics-..., -f...-prefix-map=...
+                   accepted with no effect (no stack canaries, no CET, no LTO)
+  -ffreestanding   __STDC_HOSTED__ is 0
+  -fsigned-char, -funsigned-char   accepted where the target's char is so
+  -march=, -mtune=, -mcpu=   accepted: the code is the baseline of the architecture
+  -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
+  --target=TRIPLE, -target TRIPLE, --sysroot=DIR
+                   x86_64-linux-gnu, aarch64-linux-gnu, x86_64-pc-windows-msvc,
+                   aarch64-apple-darwin... (ryvex cc --help lists the targets)
+  -l LIB, -L DIR, -Wl,..., -Xlinker OPT, -static, -rdynamic, -pthread, -s, -u SYM,
+  -T SCRIPT, -nostdlib, -nostartfiles, -nodefaultlibs, objects, archives
+                   to the system C compiler, which links (CC unless it is RYVEX,
+                   else cc, gcc or clang of the path; RYVEX_SYSTEM_CC chooses)
+  -shared, -pie, -static-pie   refused: RYVEX's code is not position-independent
+  --version, -v, -dumpmachine, -dumpversion
+  -print-...       asked of the system C compiler (the files of the link are its own)
+
+Any other option is refused with its name.";
+
+/// A C translation unit to compile.
+#[derive(Clone, Debug)]
+pub enum Source {
+    File(PathBuf),
+    /// `-`: the text read on the standard input.
+    Stdin(String),
+}
+
+impl Source {
+    /// The name diagnostics show.
+    pub fn name(&self) -> String {
+        match self {
+            Source::File(p) => p.display().to_string(),
+            Source::Stdin(_) => "<stdin>".into(),
+        }
+    }
+
+    /// The name of its object, without the extension (`-` for the standard
+    /// input, as GCC has it).
+    pub fn stem(&self) -> String {
+        match self {
+            Source::File(p) => p.file_stem().and_then(|s| s.to_str()).unwrap_or("a").to_string(),
+            Source::Stdin(_) => "-".into(),
+        }
+    }
+}
+
+/// An input of the command, in the order of the command line.
+#[derive(Clone, Debug)]
+pub enum Input {
+    C(Source),
+    /// What goes to the system linker at that place: an object, an archive,
+    /// `-lm`, `-L dir`, `-Wl,...`, `-static`...
+    Link(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    Preprocess,
+    Syntax,
+    Object,
+    Link,
+}
+
+/// The rules of make (`-M`, `-MD`...).
+#[derive(Clone, Debug, Default)]
+pub struct Deps {
+    /// `-M`, `-MM`: the rule instead of the output.
+    pub only: bool,
+    /// `-M`, `-MD`: the headers of the system too (not `-MM`, `-MMD`).
+    pub system: bool,
+    pub file: Option<PathBuf>,
+    /// `-MT`, `-MQ` (quoted for make already).
+    pub targets: Vec<String>,
+    /// `-MP`: an empty rule for each header.
+    pub phony: bool,
+}
+
+/// What is asked instead of a compilation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Query {
+    Version,
+    DumpMachine,
+    DumpVersion,
+    /// `-print-...`: asked of the system C compiler.
+    System(String),
+}
+
+/// The command line, read.
+#[derive(Debug)]
+pub struct Line {
+    pub opts: ryvex_c::Options,
+    pub inputs: Vec<Input>,
+    pub stage: Stage,
+    pub out: Option<PathBuf>,
+    pub deps: Option<Deps>,
+    pub imports: Vec<(String, Vec<String>)>,
+    pub headers: Option<PathBuf>,
+    pub query: Option<Query>,
+    pub verbose: bool,
+    /// Line markers in the output of `-E` (not with `-P`).
+    pub markers: bool,
+    pub help: bool,
+}
+
+impl Line {
+    pub fn sources(&self) -> impl Iterator<Item = &Source> {
+        self.inputs.iter().filter_map(|i| match i {
+            Input::C(s) => Some(s),
+            Input::Link(_) => None,
+        })
+    }
+
+    /// What goes to the linker besides the objects of the C files.
+    pub fn link_args(&self) -> impl Iterator<Item = &str> {
+        self.inputs.iter().filter_map(|i| match i {
+            Input::Link(a) => Some(a.as_str()),
+            Input::C(_) => None,
+        })
+    }
+
+    /// The directories of the headers of the system: their headers are not
+    /// in the rules of `-MM` and `-MMD`.
+    pub fn system_dirs(&self) -> Vec<PathBuf> {
+        let o = &self.opts;
+        let mut dirs = match &o.system_include_dirs {
+            Some(d) => d.clone(),
+            None if o.os == Os::Linux => ryvex_c::pp::system_include_dirs(o.arch),
+            None => vec![],
+        };
+        dirs.extend(o.isystem_dirs.iter().cloned());
+        dirs.extend(o.after_dirs.iter().cloned());
+        dirs
+    }
+}
+
+/// Whether the program was started under the name of a C compiler (`cc`,
+/// `gcc`, `clang`, `ryvex-cc`): it is then `ryvex cc`.
+pub fn invoked_as_cc(argv0: &str) -> bool {
+    let name = Path::new(argv0).file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    matches!(name, "cc" | "gcc" | "clang" | "ryvex-cc")
+}
+
+/// Replaces each `@FILE` by the arguments written in FILE (separated by
+/// white space, quoted with `'` or `"`, `\` escaping the next character), as
+/// GCC and clang read them; a file may name others.
+pub fn expand_response_files(args: Vec<String>) -> Result<Vec<String>, String> {
+    fn expand(args: Vec<String>, depth: usize, out: &mut Vec<String>) -> Result<(), String> {
+        for a in args {
+            let Some(name) = a.strip_prefix('@').filter(|n| !n.is_empty()) else {
+                out.push(a);
+                continue;
+            };
+            if depth > 16 {
+                return Err(format!("@{name}: response files nested too deeply"));
+            }
+            let text =
+                std::fs::read_to_string(name).map_err(|e| format!("cannot read the response file {name}: {e}"))?;
+            expand(split_response(&text), depth + 1, out)?;
+        }
+        Ok(())
+    }
+    let mut out = vec![];
+    expand(args, 0, &mut out)?;
+    Ok(out)
+}
+
+fn split_response(text: &str) -> Vec<String> {
+    let mut words = vec![];
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\\', _) => {
+                if let Some(n) = chars.next() {
+                    word.push(n);
+                }
+                in_word = true;
+            }
+            (q, None) if q == '\'' || q == '"' => {
+                quote = Some(q);
+                in_word = true;
+            }
+            (q, Some(open)) if q == open => quote = None,
+            (c, None) if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            (c, _) => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// The GNU name of a target (`-dumpmachine`): `x86_64-linux-gnu`...
+pub fn triple(target: Target) -> String {
+    match target.os {
+        Os::Linux => {
+            let t = match target.arch {
+                Arch::X86_64 => "x86_64-linux-gnu",
+                Arch::Aarch64 => "aarch64-linux-gnu",
+                Arch::Riscv64 => "riscv64-linux-gnu",
+                Arch::Loongarch64 => "loongarch64-linux-gnu",
+                Arch::Ppc64le => "powerpc64le-linux-gnu",
+                Arch::Ppc64 => "powerpc64-linux-gnu",
+                Arch::Mips64el => "mips64el-linux-gnuabi64",
+                Arch::Mips64 => "mips64-linux-gnuabi64",
+                Arch::S390x => "s390x-linux-gnu",
+                Arch::Sparc64 => "sparc64-linux-gnu",
+                Arch::I686 => "i686-linux-gnu",
+                Arch::Riscv32 => "riscv32-linux-gnu",
+                Arch::Armv7 => "arm-linux-gnueabihf",
+                Arch::Wasm32 => "wasm32",
+            };
+            t.to_string()
+        }
+        Os::Macos => format!("{}-apple-darwin", if target.arch == Arch::Aarch64 { "arm64" } else { "x86_64" }),
+        Os::Windows => format!("{}-pc-windows-msvc", target.arch.name()),
+    }
+}
+
+/// A target named as RYVEX names it (`x86_64`, `aarch64-macos`) or by a
+/// triple of GCC or clang (`x86_64-pc-linux-gnu`, `aarch64-apple-darwin`).
+pub fn parse_target(name: &str) -> Result<Target, String> {
+    let unknown = || format!("unknown target {name}");
+    let mut parts = name.split('-');
+    let arch_name = parts.next().unwrap_or("");
+    let arch_name = match arch_name {
+        "powerpc64le" => "ppc64le",
+        "armv7a" | "armv7l" | "armv7hl" | "armv7" | "arm" => "armv7",
+        other => other,
+    };
+    Arch::from_name(arch_name).ok_or_else(unknown)?;
+    let mut os = None;
+    let mut gnu = false;
+    for part in parts {
+        let word = part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+        match word {
+            "linux" => os = Some(Os::Linux),
+            "windows" | "win" => os = Some(Os::Windows),
+            "darwin" | "macos" | "macosx" => os = Some(Os::Macos),
+            "gnu" => gnu = true,
+            "pc" | "unknown" | "none" | "apple" | "gnueabihf" | "gnuabi" | "gnuabielfv" | "msvc" | "elf" => {}
+            "mingw" | "w" | "cygwin" => {
+                return Err(format!(
+                    "{name}: MinGW is not a target of ryvex cc; x86_64-windows and aarch64-windows link \
+                     msvcrt.dll with RYVEX's own headers"
+                ));
+            }
+            "musl" | "musleabihf" | "android" | "androideabi" | "uclibc" => {
+                return Err(format!("{name}: ryvex cc compiles for the GNU C library on Linux, not {part}"));
+            }
+            _ => return Err(unknown()),
+        }
+    }
+    if gnu && os == Some(Os::Windows) {
+        return Err(format!(
+            "{name}: MinGW is not a target of ryvex cc; x86_64-windows and aarch64-windows link msvcrt.dll \
+             with RYVEX's own headers"
+        ));
+    }
+    let target = Target::parse(&format!("{arch_name}-{}", os.unwrap_or_default().name())).ok_or_else(unknown)?;
+    Ok(target)
+}
+
+/// The value of an option: joined (`-Idir`, `-std=c99`) or the next
+/// argument (`-I dir`).
+fn value(args: &mut std::collections::VecDeque<String>, flag: &str, joined: &str) -> Result<String, String> {
+    if joined.is_empty() { args.pop_front().ok_or_else(|| format!("{flag} needs a value")) } else { Ok(joined.into()) }
+}
+
+/// The options `-f...` accepted because they change nothing RYVEX does.
+const NO_EFFECT_F: &[&str] = &[
+    "PIC",
+    "pic",
+    "PIE",
+    "pie",
+    "no-PIC",
+    "no-pic",
+    "no-PIE",
+    "no-pie",
+    "common",
+    "no-common",
+    "function-sections",
+    "no-function-sections",
+    "data-sections",
+    "no-data-sections",
+    "strict-aliasing",
+    "no-strict-aliasing",
+    "wrapv",
+    "no-wrapv",
+    "strict-overflow",
+    "no-strict-overflow",
+    "omit-frame-pointer",
+    "no-omit-frame-pointer",
+    "exceptions",
+    "no-exceptions",
+    "asynchronous-unwind-tables",
+    "no-asynchronous-unwind-tables",
+    "unwind-tables",
+    "no-unwind-tables",
+    "builtin",
+    "no-builtin",
+    "hosted",
+    "math-errno",
+    "no-math-errno",
+    "fast-math",
+    "no-fast-math",
+    "trapping-math",
+    "no-trapping-math",
+    "finite-math-only",
+    "no-finite-math-only",
+    "signed-zeros",
+    "no-signed-zeros",
+    "plt",
+    "no-plt",
+    "semantic-interposition",
+    "no-semantic-interposition",
+    "ident",
+    "no-ident",
+    "stack-protector",
+    "stack-protector-strong",
+    "stack-protector-all",
+    "stack-protector-explicit",
+    "no-stack-protector",
+    "stack-clash-protection",
+    "no-stack-clash-protection",
+    "cf-protection",
+    "lto",
+    "no-lto",
+    "fat-lto-objects",
+    "no-fat-lto-objects",
+    "inline",
+    "no-inline",
+    "inline-functions",
+    "no-inline-functions",
+    "inline-small-functions",
+    "unroll-loops",
+    "no-unroll-loops",
+    "delete-null-pointer-checks",
+    "no-delete-null-pointer-checks",
+    "color-diagnostics",
+    "no-color-diagnostics",
+    "show-column",
+    "no-show-column",
+    "verbose-asm",
+    "keep-inline-functions",
+    "merge-constants",
+    "no-merge-constants",
+    "strict-volatile-bitfields",
+    "no-strict-volatile-bitfields",
+    "visibility-inlines-hidden",
+    "no-sanitize-recover",
+    "no-sanitize",
+];
+
+/// The options `-f...=VALUE` (or `-f...` with a prefix) accepted with no
+/// effect.
+const NO_EFFECT_F_PREFIX: &[&str] = &[
+    "visibility=",
+    "lto=",
+    "cf-protection=",
+    "diagnostics-",
+    "no-diagnostics-",
+    "message-length=",
+    "debug-prefix-map=",
+    "file-prefix-map=",
+    "macro-prefix-map=",
+    "fp-contract=",
+    "no-builtin-",
+    "no-sanitize=",
+    "excess-precision=",
+    "stack-protector",
+    "max-errors=",
+    "error-limit=",
+    "template-depth=",
+    "tabstop=",
+];
+
+/// Reads the command line of `ryvex cc` (what `linkopt::take` and the
+/// options of the incremental builds left of it).
+pub fn parse(args: Vec<String>) -> Result<Line, String> {
+    let mut line = Line {
+        opts: ryvex_c::Options::default(),
+        inputs: vec![],
+        stage: Stage::Link,
+        out: None,
+        deps: None,
+        imports: vec![],
+        headers: None,
+        query: None,
+        verbose: false,
+        markers: true,
+        help: false,
+    };
+    let mut args: std::collections::VecDeque<String> = args.into();
+    // `-x c` until `-x none`.
+    let mut language: Option<String> = None;
+    let mut stdin_read = false;
+    // The standard of `-std=`, applied at the end (the last one counts).
+    let mut standard: Option<String> = None;
+    let mut freestanding = false;
+    let mut deps = Deps::default();
+    let mut wants_deps = false;
+    while let Some(a) = args.pop_front() {
+        let o = &mut line.opts;
+        let deps_flag = |d: &mut Deps, only: bool, system: bool| {
+            d.only |= only;
+            d.system = system;
+        };
+        match a.as_str() {
+            "-c" => line.stage = line.stage.min(Stage::Object),
+            "-E" => line.stage = Stage::Preprocess,
+            "-fsyntax-only" => line.stage = line.stage.min(Stage::Syntax),
+            "-S" => {
+                return Err("-S: RYVEX writes machine code and objects directly, not assembly; use -c".into());
+            }
+            "-o" => line.out = Some(PathBuf::from(value(&mut args, "-o", "")?)),
+            "-v" => line.verbose = true,
+            "--version" => line.query = Some(Query::Version),
+            "-dumpmachine" => line.query = Some(Query::DumpMachine),
+            "-dumpversion" | "-dumpfullversion" => line.query = Some(Query::DumpVersion),
+            "-h" | "--help" | "help" => line.help = true,
+            "-pipe" | "-pedantic" | "-pedantic-errors" | "-w" | "-W" | "-Qunused-arguments" | "-no-integrated-as" => {}
+            "-ansi" => standard = Some("c90".into()),
+            "-P" => line.markers = false,
+            "-nostdinc" => o.system_include_dirs = Some(vec![]),
+            "-pthread" => {
+                o.define("_REENTRANT");
+                line.inputs.push(Input::Link(a));
+            }
+            "-static" | "-rdynamic" | "-s" | "-nostdlib" | "-nostartfiles" | "-nodefaultlibs" | "-static-libgcc"
+            | "-no-pie" | "-nopie" => line.inputs.push(Input::Link(a)),
+            "-shared" | "-pie" | "-static-pie" => {
+                return Err(format!(
+                    "{a}: RYVEX's code is not position-independent; it makes objects and executables, not shared \
+                     libraries or PIE"
+                ));
+            }
+            "-Xlinker" | "-u" | "-T" | "-e" => {
+                let v = value(&mut args, &a, "")?;
+                line.inputs.push(Input::Link(a));
+                line.inputs.push(Input::Link(v));
+            }
+            "-M" => deps_flag(&mut deps, true, true),
+            "-MM" => deps_flag(&mut deps, true, false),
+            "-MD" => {
+                deps_flag(&mut deps, false, true);
+                wants_deps = true;
+            }
+            "-MMD" => {
+                deps_flag(&mut deps, false, false);
+                wants_deps = true;
+            }
+            "-MP" => deps.phony = true,
+            "-MG" => return Err("-MG: a missing header is an error for RYVEX, not a file to make".into()),
+            "-m64" => {
+                if o.arch.data_layout().pointer_bits() != 64 {
+                    return Err(format!("-m64: {} is a target of 32 bits", o.arch.name()));
+                }
+            }
+            "-m32" => match o.arch {
+                Arch::X86_64 => o.arch = Arch::I686,
+                a if a.data_layout().pointer_bits() == 32 => {}
+                a => return Err(format!("-m32: no target of 32 bits for {}", a.name())),
+            },
+            "-target" => {
+                let t = parse_target(&value(&mut args, "-target", "")?)?;
+                set_target(o, t)?;
+            }
+            "--target" => {
+                let t = parse_target(&value(&mut args, "--target", "")?)?;
+                set_target(o, t)?;
+            }
+            "--sysroot" => {
+                let dir = PathBuf::from(value(&mut args, "--sysroot", "")?);
+                o.system_include_dirs = Some(vec![dir.join("usr/include")]);
+            }
+            "--import" => line.imports.push(crate::cc::import(&value(&mut args, "--import", "")?)?),
+            "--print-headers" => line.headers = Some(PathBuf::from(value(&mut args, "--print-headers", "")?)),
+            "-" => {
+                if stdin_read {
+                    return Err("-: the standard input is read once".into());
+                }
+                stdin_read = true;
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+                    .map_err(|e| format!("cannot read the standard input: {e}"))?;
+                line.inputs.push(Input::C(Source::Stdin(text)));
+            }
+            _ if a.starts_with("--target=") => set_target(o, parse_target(&a["--target=".len()..])?)?,
+            _ if a.starts_with("--sysroot=") => {
+                o.system_include_dirs = Some(vec![PathBuf::from(&a["--sysroot=".len()..]).join("usr/include")]);
+            }
+            _ if a.starts_with("-print-") || a.starts_with("--print-") => line.query = Some(Query::System(a)),
+            _ if a.starts_with("-std=") => standard = Some(a["-std=".len()..].to_string()),
+            _ if a.starts_with("-O") => {
+                o.opt = match &a[2..] {
+                    "0" => ryvex_opt::Level::O0,
+                    "" | "1" | "g" => ryvex_opt::Level::O1,
+                    "2" | "3" | "s" | "z" | "fast" => ryvex_opt::Level::O2,
+                    n if n.parse::<u32>().is_ok() => ryvex_opt::Level::O2,
+                    _ => return Err(format!("unknown option {a}")),
+                }
+            }
+            _ if a.starts_with("-g") => {}
+            _ if a.starts_with("-Wl,") => line.inputs.push(Input::Link(a)),
+            _ if a.starts_with("-Wp,") => {
+                // Options of the preprocessor: read as if given here; for
+                // the preprocessor, -MD and -MMD take the file of the rule.
+                let parts: Vec<&str> = a[4..].split(',').collect();
+                match parts[..] {
+                    [md @ ("-MD" | "-MMD"), file] => {
+                        deps_flag(&mut deps, false, md == "-MD");
+                        deps.file = Some(PathBuf::from(file));
+                        wants_deps = true;
+                    }
+                    _ => {
+                        for (i, p) in parts.iter().enumerate() {
+                            args.insert(i, p.to_string());
+                        }
+                    }
+                }
+            }
+            _ if a.starts_with("-Wa,") => {
+                if a[4..].split(',').any(|p| p != "--noexecstack") {
+                    return Err(format!("{a}: RYVEX has no assembler to pass options to"));
+                }
+            }
+            _ if a.starts_with("-W") || a.starts_with("-pedantic") => {}
+            _ if a.starts_with("-MF") => deps.file = Some(PathBuf::from(value(&mut args, "-MF", &a[3..])?)),
+            _ if a.starts_with("-MT") => deps.targets.push(value(&mut args, "-MT", &a[3..])?),
+            _ if a.starts_with("-MQ") => deps.targets.push(make_quote(&value(&mut args, "-MQ", &a[3..])?)),
+            _ if a.starts_with("-x") => {
+                let lang = value(&mut args, "-x", &a[2..])?;
+                language = match lang.as_str() {
+                    "c" => Some(lang),
+                    "none" => None,
+                    "c-header" => return Err("-x c-header: RYVEX makes no precompiled headers".into()),
+                    "assembler" | "assembler-with-cpp" => {
+                        return Err(format!("-x {lang}: RYVEX has no assembler"));
+                    }
+                    _ => return Err(format!("-x {lang}: ryvex cc compiles C only")),
+                };
+            }
+            "-include" | "-isystem" | "-iquote" | "-idirafter" => {
+                let v = PathBuf::from(value(&mut args, &a, "")?);
+                match a.as_str() {
+                    "-include" => o.includes.push(v),
+                    "-isystem" => o.isystem_dirs.push(v),
+                    "-iquote" => o.quote_dirs.push(v),
+                    _ => o.after_dirs.push(v),
+                }
+            }
+            _ if a.starts_with("-isystem") => o.isystem_dirs.push(PathBuf::from(&a["-isystem".len()..])),
+            _ if a.starts_with("-iquote") => o.quote_dirs.push(PathBuf::from(&a["-iquote".len()..])),
+            _ if a.starts_with("-idirafter") => o.after_dirs.push(PathBuf::from(&a["-idirafter".len()..])),
+            "-I-" => return Err("-I-: use -iquote for the directories of #include \"...\"".into()),
+            _ if a.starts_with("-I") => o.include_dirs.push(PathBuf::from(value(&mut args, "-I", &a[2..])?)),
+            _ if a.starts_with("-D") => {
+                let def = value(&mut args, "-D", &a[2..])?;
+                let name = def.split_once('=').map_or(def.as_str(), |d| d.0).to_string();
+                o.undefines.retain(|u| *u != name);
+                o.define(&def);
+            }
+            _ if a.starts_with("-U") => {
+                let name = value(&mut args, "-U", &a[2..])?;
+                o.defines.retain(|(k, _)| *k != name);
+                o.undefines.push(name);
+            }
+            _ if a.starts_with("-L") => {
+                let dir = value(&mut args, "-L", &a[2..])?;
+                line.inputs.push(Input::Link(format!("-L{dir}")));
+            }
+            _ if a.starts_with("-l") => {
+                let lib = value(&mut args, "-l", &a[2..])?;
+                line.inputs.push(Input::Link(format!("-l{lib}")));
+            }
+            _ if a.starts_with("-march=") || a.starts_with("-mtune=") || a.starts_with("-mcpu=") => {}
+            "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
+            _ if a.starts_with("-ffreestanding") => freestanding = true,
+            "-fsigned-char" | "-funsigned-char" | "-fno-signed-char" | "-fno-unsigned-char" => {
+                let signed = matches!(a.as_str(), "-fsigned-char" | "-fno-unsigned-char");
+                if signed != ryvex_c::parse::char_is_signed(o.target()) {
+                    return Err(format!(
+                        "{a}: char is {} on {}, and RYVEX keeps the target's",
+                        if signed { "unsigned" } else { "signed" },
+                        o.target().name()
+                    ));
+                }
+            }
+            _ if a.starts_with("-f") => {
+                let f = &a[2..];
+                if !NO_EFFECT_F.contains(&f) && !NO_EFFECT_F_PREFIX.iter().any(|p| f.starts_with(p)) {
+                    return Err(format!("unknown option {a} (ryvex cc --help lists the options it reads)"));
+                }
+            }
+            _ if a.starts_with('-') && a.len() > 1 => {
+                return Err(format!("unknown option {a} (ryvex cc --help lists the options it reads)"));
+            }
+            _ => line.inputs.push(input(a, language.as_deref())?),
+        }
+    }
+    if let Some(std) = standard {
+        apply_standard(&mut line.opts, &std)?;
+    }
+    if freestanding {
+        line.opts.define("__STDC_HOSTED__=0");
+    }
+    // -MF, -MT and -MP alone ask nothing.
+    if deps.only || wants_deps {
+        line.deps = Some(deps);
+    }
+    Ok(line)
+}
+
+/// A file of the command line: C, or for the linker.
+fn input(a: String, language: Option<&str>) -> Result<Input, String> {
+    if language == Some("c") {
+        return Ok(Input::C(Source::File(PathBuf::from(a))));
+    }
+    let ext = Path::new(&a).extension().and_then(|e| e.to_str()).unwrap_or("");
+    match ext {
+        "c" | "i" => Ok(Input::C(Source::File(PathBuf::from(a)))),
+        "s" | "S" | "sx" | "asm" => Err(format!("{a}: RYVEX has no assembler")),
+        "cc" | "cpp" | "cxx" | "c++" | "C" | "cp" | "ii" | "m" | "mm" | "M" => {
+            Err(format!("{a}: ryvex cc compiles C only (C++ and Objective-C are not C)"))
+        }
+        "h" => Err(format!("{a}: RYVEX makes no precompiled headers")),
+        _ => Ok(Input::Link(a)),
+    }
+}
+
+fn set_target(o: &mut ryvex_c::Options, target: Target) -> Result<(), String> {
+    (o.arch, o.os) = (target.arch, target.os);
+    if o.arch == Arch::Wasm32 {
+        return Err("ryvex cc compiles for x86_64, aarch64, riscv64, loongarch64, ppc64le, ppc64, \
+                    mips64el, mips64, s390x, sparc64, i686, riscv32 and armv7"
+            .into());
+    }
+    if ryvex_c::abi::Conv::of(target).is_none() && target.os != Os::Linux {
+        return Err(format!("ryvex cc does not compile for {} yet", target.name()));
+    }
+    Ok(())
+}
+
+/// `-std=`: the macros GCC defines for the standard. The language RYVEX
+/// reads is C17 whatever the standard; C23 is refused.
+fn apply_standard(o: &mut ryvex_c::Options, std: &str) -> Result<(), String> {
+    let (gnu, year) = match std.strip_prefix("gnu") {
+        Some(y) => (true, y),
+        None => (false, std.strip_prefix("iso9899:").or_else(|| std.strip_prefix('c')).unwrap_or(std)),
+    };
+    let version = match year {
+        "89" | "90" | "1990" => None,
+        "199409" => Some("199409L"),
+        "99" | "9x" | "1999" | "199x" => Some("199901L"),
+        "11" | "1x" | "2011" => Some("201112L"),
+        "17" | "18" | "2017" | "2018" => Some("201710L"),
+        "2x" | "23" | "2y" | "2024" => {
+            return Err(format!("-std={std}: RYVEX's C front-end reads C17, not C23"));
+        }
+        _ => return Err(format!("-std={std}: not a standard of C")),
+    };
+    match version {
+        Some(v) => o.define(&format!("__STDC_VERSION__={v}")),
+        None => {
+            o.defines.retain(|(k, _)| k != "__STDC_VERSION__");
+            o.undefines.push("__STDC_VERSION__".into());
+        }
+    }
+    if !gnu {
+        o.define("__STRICT_ANSI__");
+    }
+    Ok(())
+}
+
+/// A target of make as `-MQ` quotes it: `$` doubled, white space and `#`
+/// escaped.
+pub fn make_quote(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '$' => out.push_str("$$"),
+            ' ' | '\t' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '#' => out.push_str("\\#"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The rule of make for a unit: its target depends on the files it read.
+pub fn rule(deps: &Deps, default_target: &str, files: &[String]) -> String {
+    let targets = if deps.targets.is_empty() { make_quote(default_target) } else { deps.targets.join(" ") };
+    let mut out = format!("{targets}:");
+    let mut width = out.len();
+    for f in files {
+        let f = make_quote(f);
+        if width + f.len() > 76 {
+            out.push_str(" \\\n ");
+            width = 1;
+        }
+        out.push(' ');
+        out.push_str(&f);
+        width += f.len() + 1;
+    }
+    out.push('\n');
+    if deps.phony {
+        for f in files.iter().skip(1) {
+            out.push_str(&format!("\n{}:\n", make_quote(f)));
+        }
+    }
+    out
+}
+
+/// The C compiler of this system, which links: `RYVEX_SYSTEM_CC`, else `CC`
+/// unless it is RYVEX (a build that runs `make CC="ryvex cc"` has it in its
+/// environment), else the first of `cc`, `gcc` and `clang` in the path that
+/// is not RYVEX.
+pub fn system_cc() -> String {
+    if let Ok(cc) = std::env::var("RYVEX_SYSTEM_CC")
+        && !cc.is_empty()
+    {
+        return cc;
+    }
+    let me = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    let is_me = |prog: &str| -> bool {
+        let found = if prog.contains('/') {
+            Some(PathBuf::from(prog))
+        } else {
+            std::env::var_os("PATH")
+                .and_then(|path| std::env::split_paths(&path).map(|d| d.join(prog)).find(|p| p.is_file()))
+        };
+        let Some(found) = found else { return true };
+        let canonical = std::fs::canonicalize(&found).ok();
+        canonical.is_none() || canonical == me
+    };
+    let from_env = std::env::var("CC")
+        .ok()
+        .filter(|cc| !cc.is_empty() && !cc.contains(char::is_whitespace) && !cc.contains("ryvex") && !is_me(cc));
+    from_env
+        .into_iter()
+        .chain(["cc", "gcc", "clang"].map(String::from))
+        .find(|c| !is_me(c))
+        .unwrap_or_else(|| "cc".into())
+}
+
+/// Answers a query: `--version`, `-dumpmachine`, `-dumpversion`, `-print-...`.
+pub fn answer(query: &Query, line: &Line) -> Result<std::process::ExitCode, String> {
+    let target = line.opts.target();
+    match query {
+        Query::Version => {
+            println!("{}", version_line());
+            println!("Target: {}", triple(target));
+            println!("This is the C compiler of RYVEX (C17), not GCC or Clang: it reads their command line.");
+        }
+        Query::DumpMachine => println!("{}", triple(target)),
+        Query::DumpVersion => println!("{}", env!("CARGO_PKG_VERSION")),
+        Query::System(flag) => {
+            let cc = system_cc();
+            let status = std::process::Command::new(&cc)
+                .arg(flag)
+                .env(LINKING, "1")
+                .status()
+                .map_err(|e| format!("{flag} is asked of the system C compiler, and {cc} cannot run: {e}"))?;
+            if !status.success() {
+                return Ok(std::process::ExitCode::from(1));
+            }
+        }
+    }
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// The first line of `--version` and `-v`.
+pub fn version_line() -> String {
+    format!("RYVEX ryvex cc version {} (C17; the command line of GCC and Clang)", env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn response_files_are_split_as_gcc_does() {
+        assert_eq!(
+            split_response("-c  'a b.c'\n\"-DX=\\\"y\\\"\" -o\tz.o"),
+            args(&["-c", "a b.c", "-DX=\"y\"", "-o", "z.o"])
+        );
+        assert_eq!(split_response("''"), args(&[""]));
+    }
+
+    #[test]
+    fn triples_name_targets() {
+        assert_eq!(parse_target("x86_64-pc-linux-gnu").unwrap().name(), "x86_64-linux");
+        assert_eq!(parse_target("aarch64-apple-darwin23.1").unwrap().name(), "aarch64-macos");
+        assert_eq!(parse_target("x86_64-pc-windows-msvc").unwrap().name(), "x86_64-windows");
+        assert_eq!(parse_target("arm-linux-gnueabihf").unwrap().name(), "armv7-linux");
+        assert_eq!(parse_target("riscv64").unwrap().name(), "riscv64-linux");
+        assert!(parse_target("x86_64-w64-mingw32").unwrap_err().contains("MinGW"));
+        assert!(parse_target("x86_64-linux-musl").unwrap_err().contains("GNU C library"));
+        assert!(parse_target("vax-dec-vms").is_err());
+        for t in ["x86_64", "aarch64", "i686", "armv7", "mips64el", "aarch64-macos", "x86_64-windows"] {
+            let target = parse_target(t).unwrap();
+            assert_eq!(parse_target(&triple(target)).unwrap(), target, "{t}");
+        }
+    }
+
+    #[test]
+    fn options_of_gcc() {
+        let l = parse(args(&[
+            "-c", "-O2", "-g", "-Wall", "-Wextra", "-fPIC", "-std=c99", "-Iinc", "-I", "inc2", "-DA=1", "-DB", "-UB",
+            "-isystem", "sys", "-include", "config.h", "-MMD", "-MP", "-MF", "x.d", "a.c", "-o", "a.o",
+        ]))
+        .unwrap();
+        assert_eq!(l.stage, Stage::Object);
+        assert_eq!(l.opts.opt, ryvex_opt::Level::O2);
+        assert_eq!(l.opts.include_dirs, vec![PathBuf::from("inc"), PathBuf::from("inc2")]);
+        assert!(l.opts.defines.iter().any(|(k, v)| k == "A" && v.as_deref() == Some("1")));
+        assert!(!l.opts.defines.iter().any(|(k, _)| k == "B"));
+        assert!(l.opts.defines.iter().any(|(k, v)| k == "__STDC_VERSION__" && v.as_deref() == Some("199901L")));
+        assert!(l.opts.defines.iter().any(|(k, _)| k == "__STRICT_ANSI__"));
+        assert_eq!(l.sources().count(), 1);
+        let d = l.deps.unwrap();
+        assert!(!d.only && !d.system && d.phony && d.file == Some(PathBuf::from("x.d")));
+        let l = parse(args(&["a.o", "-L.", "-lz", "b.c", "-Wl,--as-needed", "-pthread", "-o", "p"])).unwrap();
+        let link: Vec<&str> = l.link_args().collect();
+        assert_eq!(link, ["a.o", "-L.", "-lz", "-Wl,--as-needed", "-pthread"]);
+        for refused in
+            [&["-S", "a.c"][..], &["-shared", "a.o"], &["-fsanitize=address"], &["-mavx2"], &["x.s"], &["-std=c23"]]
+        {
+            assert!(parse(args(refused)).is_err(), "{refused:?}");
+        }
+        assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
+    }
+
+    #[test]
+    fn rules_of_make() {
+        let d = Deps { phony: true, ..Deps::default() };
+        let r = rule(&d, "a b.o", &args(&["a.c", "x$.h"]));
+        assert_eq!(r, "a\\ b.o: a.c x$$.h\n\nx$$.h:\n");
+    }
+}

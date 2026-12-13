@@ -136,6 +136,19 @@ use std::rc::Rc;
 pub struct Options {
     /// Directories searched by `#include`, before those of the system (`-I`).
     pub include_dirs: Vec<PathBuf>,
+    /// Directories searched by `#include "..."` only, after the directory of
+    /// the file that includes and before [`Options::include_dirs`] (`-iquote`).
+    pub quote_dirs: Vec<PathBuf>,
+    /// Directories searched after [`Options::include_dirs`] and before the
+    /// headers of RYVEX and of the system, as those of the system are
+    /// (`-isystem`).
+    pub isystem_dirs: Vec<PathBuf>,
+    /// Directories searched after those of the system (`-idirafter`).
+    pub after_dirs: Vec<PathBuf>,
+    /// Files read before the source, as if it began with an `#include
+    /// "FILE"` of each (`-include FILE`): a file of that name in the current
+    /// directory first, else the directories of `#include`.
+    pub includes: Vec<PathBuf>,
     /// Macros defined before the source (`-D name[=value]`; no value is 1).
     pub defines: Vec<(String, Option<String>)>,
     /// Macros undefined before the source (`-U name`).
@@ -157,6 +170,10 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             include_dirs: vec![],
+            quote_dirs: vec![],
+            isystem_dirs: vec![],
+            after_dirs: vec![],
+            includes: vec![],
             defines: vec![],
             undefines: vec![],
             system_include_dirs: None,
@@ -291,12 +308,78 @@ impl Preprocessed {
     pub fn sources(&self) -> impl Iterator<Item = (&str, &str)> {
         self.map.files.iter().map(|f| (f.name.as_str(), &*f.text))
     }
+
+    /// The files on disk the unit was made of, in the order they were
+    /// read, the main file first: what a rule of `make` depends on (`cc
+    /// -M`). The name is the one diagnostics show, the path where the file
+    /// was read; the headers of RYVEX, which are no files, are left out, and
+    /// so is the standard input.
+    pub fn files(&self) -> impl Iterator<Item = (&str, &Path)> {
+        let files = self.map.files.iter().filter(|f| !f.name.starts_with('<'));
+        files.filter_map(|f| Some((f.name.as_str(), f.path.as_deref()?)))
+    }
+
+    /// The text of the unit after the preprocessor, as `cc -E` writes it:
+    /// the tokens on the lines of their source, a line marker (`# 12
+    /// "file.h"`) where the file changes or lines are skipped, unless
+    /// `markers` is false (`-P`), then the lines alone.
+    pub fn text(&self, markers: bool) -> String {
+        let mut out = String::new();
+        // The file and the line the output is at.
+        let mut at: Option<(u32, u32)> = None;
+        let mut last: &str = "";
+        // Two tokens written together that would be read as one.
+        let glued = |a: &str, b: &str| {
+            let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+            let sign = |c: char| "+-*/%<>=!&|^.#:".contains(c);
+            match (a.chars().last(), b.chars().next()) {
+                (Some(x), Some(y)) => (word(x) && word(y)) || (sign(x) && sign(y)),
+                _ => false,
+            }
+        };
+        for t in &self.tokens {
+            let (file, line) = (t.loc.file, t.loc.line);
+            match at {
+                Some((f, l)) if f == file && l == line => {
+                    if t.space || glued(last, &t.text) {
+                        out.push(' ');
+                    }
+                }
+                Some((f, l)) if f == file && line > l && line - l <= 8 => {
+                    for _ in l..line {
+                        out.push('\n');
+                    }
+                }
+                _ => {
+                    if at.is_some() {
+                        out.push('\n');
+                    }
+                    if markers {
+                        let name = &self.map.files[file as usize].name;
+                        let name = name.replace('\\', "\\\\").replace('"', "\\\"");
+                        out.push_str(&format!("# {line} \"{name}\"\n"));
+                    }
+                }
+            }
+            out.push_str(&t.text);
+            last = &t.text;
+            at = Some((file, line));
+        }
+        out.push('\n');
+        out
+    }
 }
 
 /// Preprocesses a C file: the first half of [`compile_unit`].
 pub fn preprocess_unit(source_path: &Path, options: &Options) -> Result<Preprocessed, Diagnostics> {
     let text = read_source(source_path)?;
     preprocess_source(&source_path.display().to_string(), Some(source_path.to_path_buf()), &text, options)
+}
+
+/// Preprocesses C source given by its text (standard input, for `cc -`):
+/// `#include "..."` looks in the current directory first.
+pub fn preprocess_unit_str(name: &str, source: &str, options: &Options) -> Result<Preprocessed, Diagnostics> {
+    preprocess_source(name, None, source, options)
 }
 
 /// The text of a source file.

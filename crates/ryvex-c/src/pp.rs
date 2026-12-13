@@ -174,6 +174,9 @@ pub struct Preprocessor {
     once: HashSet<PathBuf>,
     cache: HashMap<PathBuf, Cached>,
     search: Vec<SearchDir>,
+    /// Where `#include "..."` looks after the directory of the file that
+    /// includes, before [`Preprocessor::search`] (`-iquote`).
+    quote: Vec<PathBuf>,
     /// The headers of [`SearchDir::Libc`].
     libc: &'static [(&'static str, &'static str)],
     counter: u64,
@@ -966,6 +969,7 @@ fn spell(tokens: &[Token]) -> String {
 impl Preprocessor {
     pub fn new(opts: &Options) -> Preprocessor {
         let mut search: Vec<SearchDir> = opts.include_dirs.iter().cloned().map(SearchDir::Path).collect();
+        search.extend(opts.isystem_dirs.iter().cloned().map(SearchDir::Path));
         search.push(SearchDir::Builtin);
         let (system, foreign) = match &opts.system_include_dirs {
             Some(dirs) => (dirs.clone(), false),
@@ -981,6 +985,7 @@ impl Preprocessor {
             search.push(SearchDir::Compat);
         }
         search.extend(system.into_iter().map(SearchDir::Path));
+        search.extend(opts.after_dirs.iter().cloned().map(SearchDir::Path));
         let mut pp = Preprocessor {
             map: SourceMap::default(),
             macros: HashMap::new(),
@@ -991,6 +996,7 @@ impl Preprocessor {
             once: HashSet::new(),
             cache: HashMap::new(),
             search,
+            quote: opts.quote_dirs.clone(),
             libc: libc_headers(opts.os),
             counter: 0,
             chars_unsigned: !crate::parse::char_is_signed(opts.target()),
@@ -1030,7 +1036,17 @@ impl Preprocessor {
         for k in &opts.undefines {
             builtin.push_str(&format!("#undef {k}\n"));
         }
-        let pre = self.map.add("<built-in>".into(), None, builtin.clone().into());
+        // `-include FILE`: as `#include "FILE"` in a file of the current
+        // directory finds it.
+        for file in &opts.includes {
+            let name = file.display().to_string();
+            if name.contains(['"', '\n']) {
+                return err(Loc { file: main, line: 1, col: 1 }, format!("-include {name}: not a name of a file"));
+            }
+            builtin.push_str(&format!("#include \"{name}\"\n"));
+        }
+        // In the current directory, for the `#include "..."` of `-include`.
+        let pre = self.map.add("<built-in>".into(), Some(PathBuf::from("<built-in>")), builtin.clone().into());
         // The main file first on the stack, so that it is read second.
         self.push_file(main, Rc::new(tokenize(&text, main)), None);
         self.push_file(pre, Rc::new(tokenize(&builtin, pre)), None);
@@ -1631,6 +1647,13 @@ impl Preprocessor {
                 if p.is_file() {
                     let shown = p.display().to_string();
                     return Some((Some(p), cur.and_then(|f| f.dir), shown));
+                }
+            }
+            for dir in &self.quote {
+                let p = dir.join(name);
+                if p.is_file() {
+                    let shown = p.display().to_string();
+                    return Some((Some(p), None, shown));
                 }
             }
         }

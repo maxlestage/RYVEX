@@ -899,6 +899,17 @@ pub(crate) fn link_with_cc(
     out: &Path,
     object_option: &str,
 ) -> Result<(), String> {
+    link_with_cc_flags(m, arch, out, object_option, &[])
+}
+
+/// [`link_with_cc`], with more options for the system's compiler.
+pub(crate) fn link_with_cc_flags(
+    m: &ryvex_ir::Module,
+    arch: ryvex_codegen::Arch,
+    out: &Path,
+    object_option: &str,
+    extra: &[&str],
+) -> Result<(), String> {
     if Some(arch) != ryvex_codegen::Arch::host() || ryvex_codegen::Os::host() != Some(ryvex_codegen::Os::Linux) {
         return Err(format!(
             "this host cannot link {} executables: use {object_option} and a cross linker",
@@ -913,9 +924,11 @@ pub(crate) fn link_with_cc(
     } else if uses_cxx(m) {
         (std::env::var("CXX").unwrap_or_else(|_| "c++".into()), &["-no-pie", "-lm"])
     } else {
-        (std::env::var("CC").unwrap_or_else(|_| "cc".into()), &["-no-pie", "-lm"])
+        // CC, unless it is RYVEX (`make CC="ryvex cc"` puts it there).
+        (crate::driver::system_cc(), &["-no-pie", "-lm"])
     };
-    link_objects(&[bytes], &cc, flags, out)
+    let flags: Vec<&str> = extra.iter().chain(flags).copied().collect();
+    link_objects(&[bytes], &cc, &flags, out)
 }
 
 /// Links objects with a compiler of this system (`cc`, `c++`, `swiftc`):
@@ -935,6 +948,7 @@ pub(crate) fn link_objects(objects: &[Vec<u8>], cc: &str, flags: &[&str], out: &
     }
     let result = result.and_then(|()| {
         let status = std::process::Command::new(cc)
+            .env(crate::driver::LINKING, "1")
             .args(&paths)
             .arg("-o")
             .arg(out)

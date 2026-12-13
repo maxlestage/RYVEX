@@ -1,5 +1,6 @@
 //! `ryvex cc`: compiles a C file with RYVEX's own C front-end.
 
+use crate::driver::{self, Input, Line, Source, Stage};
 use crate::incremental::{Build, Incremental, Opening};
 use ryvex_codegen::{Arch, Backend, Os, Target, ld64, pe};
 use ryvex_ir::binary::{Reader, Writer};
@@ -11,6 +12,7 @@ use std::process::ExitCode;
 pub const USAGE: &str = "\
 usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR] [-D NAME[=VALUE]] [-U NAME]
                           [--sysroot DIR] [--import NAME.dll:FUNCTION,...] [--cache POLICY] [--explain]
+                          [the options of GCC and clang, below]
        ryvex cc --print-headers DIR [--target TARGET]
 
   -c               write a relocatable object (FILE.o, FILE.obj for Windows) instead of an executable;
@@ -69,7 +71,7 @@ and vscanf are missing, and its printf does not read %zu or %lld on old
 versions of Windows (%Iu and %I64d are read by all).";
 
 /// `NAME.dll:f,g`: a library and the functions a program takes from it.
-fn import(spec: &str) -> Result<(String, Vec<String>), String> {
+pub(crate) fn import(spec: &str) -> Result<(String, Vec<String>), String> {
     let (dll, functions) =
         spec.split_once(':').ok_or_else(|| format!("--import {spec}: NAME.dll:FUNCTION,... expected"))?;
     let functions: Vec<String> = functions.split(',').filter(|f| !f.is_empty()).map(str::to_string).collect();
@@ -136,92 +138,79 @@ fn print_headers(dir: &std::path::Path, os: Os) -> Result<(), String> {
     Ok(())
 }
 
-pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
+pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
+    if std::env::var_os(driver::LINKING).is_some() {
+        return Err("the system C compiler RYVEX links with is RYVEX itself (a cc of the path, or CC): \
+                    name the system's in RYVEX_SYSTEM_CC (gcc, clang)"
+            .into());
+    }
+    let mut args = driver::expand_response_files(args)?;
     let link = crate::linkopt::take(&mut args)?;
     let explain = crate::incremental::take_explain(&mut args);
     let policy = crate::incremental::take_policy(&mut args)?;
-    let mut opts = ryvex_c::Options::default();
-    let mut files = vec![];
-    let mut out = None;
-    let mut object = false;
-    let mut imports = vec![];
-    let mut headers = None;
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        let mut value = |flag: &str, joined: &str| -> Result<String, String> {
-            if joined.is_empty() { it.next().ok_or_else(|| format!("{flag} needs a value")) } else { Ok(joined.into()) }
-        };
-        match a.as_str() {
-            "-O0" => opts.opt = ryvex_opt::Level::O0,
-            "-O1" => opts.opt = ryvex_opt::Level::O1,
-            "-O2" | "-O" | "-O3" => opts.opt = ryvex_opt::Level::O2,
-            "-c" => object = true,
-            "-o" => out = Some(PathBuf::from(value("-o", "")?)),
-            "--target" => {
-                let name = value("--target", "")?;
-                let target = Target::parse(&name).ok_or_else(|| format!("unknown target {name}"))?;
-                (opts.arch, opts.os) = (target.arch, target.os);
-                if opts.arch == Arch::Wasm32 {
-                    return Err("ryvex cc compiles for x86_64, aarch64, riscv64, loongarch64, ppc64le, ppc64, \
-                                mips64el, mips64, s390x, sparc64, i686, riscv32 and armv7"
-                        .into());
-                }
-                if ryvex_c::abi::Conv::of(target).is_none() && target.os != Os::Linux {
-                    return Err(format!("ryvex cc does not compile for {} yet", target.name()));
-                }
-            }
-            "--sysroot" => {
-                let dir = PathBuf::from(value("--sysroot", "")?);
-                opts.system_include_dirs = Some(vec![dir.join("usr/include")]);
-            }
-            "--import" => imports.push(import(&value("--import", "")?)?),
-            "--print-headers" => headers = Some(PathBuf::from(value("--print-headers", "")?)),
-            "-h" | "--help" | "help" => {
-                println!("{USAGE}\n\n{}", crate::linkopt::HELP);
-                return Ok(ExitCode::SUCCESS);
-            }
-            _ if a.starts_with("-I") => opts.include_dirs.push(PathBuf::from(value("-I", &a[2..])?)),
-            _ if a.starts_with("-D") => opts.define(&value("-D", &a[2..])?),
-            _ if a.starts_with("-U") => opts.undefines.push(value("-U", &a[2..])?),
-            _ if a.starts_with('-') => return Err(format!("unknown option {a}\n{USAGE}")),
-            _ => files.push(PathBuf::from(a)),
-        }
+    let line = driver::parse(args)?;
+    if line.help {
+        println!("{USAGE}\n\n{}\n\n{}", driver::HELP, crate::linkopt::HELP);
+        return Ok(ExitCode::SUCCESS);
     }
-    if let Some(dir) = headers {
-        return print_headers(&dir, opts.os).map(|()| ExitCode::SUCCESS);
+    if let Some(query) = &line.query {
+        return driver::answer(query, &line);
     }
-    if files.is_empty() {
-        return Err(USAGE.into());
+    let opts = &line.opts;
+    if let Some(dir) = &line.headers {
+        return print_headers(dir, opts.os).map(|()| ExitCode::SUCCESS);
     }
     let target = opts.target();
-    if !imports.is_empty() && (target.os != Os::Windows || object) {
+    if line.verbose {
+        eprintln!("{}\nTarget: {}", driver::version_line(), driver::triple(target));
+    }
+    let sources: Vec<&Source> = line.sources().collect();
+    let link_args: Vec<&str> = line.link_args().collect();
+    if sources.is_empty() {
+        if line.stage == Stage::Link && link_args.iter().any(|a| !a.starts_with('-')) {
+            // Objects and archives only: the system C compiler links them.
+            return link_system(&line, &[], &link).map(|()| ExitCode::SUCCESS);
+        }
+        if line.verbose {
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Err(format!("no input files\n{USAGE}"));
+    }
+    if !line.imports.is_empty() && (target.os != Os::Windows || line.stage != Stage::Link) {
         return Err("--import is for the executables of Windows".into());
     }
-    if files.len() > 1 {
-        if object && out.is_some() {
-            return Err("-o names one object: with -c, one C file (each of several gets FILE.o)".into());
-        }
-        if !object {
+    if line.stage == Stage::Preprocess || line.deps.as_ref().is_some_and(|d| d.only) {
+        return preprocess(&line, &sources);
+    }
+    if sources.len() > 1 && line.stage == Stage::Object && line.out.is_some() {
+        return Err("-o names one object: with -c, one C file (each of several gets FILE.o)".into());
+    }
+    // A program of several files, or with other objects, libraries or
+    // options of the linker, is linked by the system C compiler.
+    let system_link = line.stage == Stage::Link && (sources.len() > 1 || !link_args.is_empty());
+    if system_link {
+        if link.as_ref().is_some_and(|r| r.direct) {
             crate::linkopt::refuse(&link, "the C files of a program are linked by the system C compiler")?;
-            if target.os != Os::Linux || Some(opts.arch) != Arch::host() || Os::host() != Some(Os::Linux) {
-                return Err(format!(
-                    "several C files are linked by the C compiler of this system, for its own architecture: \
-                     for {}, compile each with -c and link the objects",
-                    target.name()
-                ));
-            }
+        }
+        if target.os != Os::Linux || Some(opts.arch) != Arch::host() || Os::host() != Some(Os::Linux) {
+            return Err(format!(
+                "a program of several files, or with objects and libraries, is linked by the C compiler of this \
+                 system, for its own architecture: for {}, compile each file with -c and link the objects",
+                target.name()
+            ));
         }
     }
-    let last = files.len() - 1;
-    // The objects of a program of several files, linked at the end.
+    let last = sources.len() - 1;
+    // The objects of the C files of a program the system links.
     let mut objects = vec![];
-    for (i, file) in files.iter().enumerate() {
-        let name = file.display().to_string();
+    for (i, source) in sources.iter().enumerate() {
+        let name = source.name();
         let build = Build { tool: "cc", file: &name, target, level: opts.opt };
         let opening = Opening { explain, summary: false, sweep: i == last };
         let mut incremental = Incremental::open(build, policy, opening);
         let mut said = vec![];
-        let (mut compiled, key) = match front_end(file, &opts, &mut incremental, &mut said) {
+        let mut files = vec![];
+        let (mut compiled, key) = match front_end(source, opts, &mut incremental, &mut said, &mut files) {
             Ok(c) => c,
             Err(diags) => {
                 eprintln!("{diags}");
@@ -235,29 +224,159 @@ pub fn command(mut args: Vec<String>) -> Result<ExitCode, String> {
         for line in said {
             eprintln!("  {line}");
         }
-        optimize(&mut compiled, key.as_deref(), &opts, &mut incremental);
-        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("a").to_string();
-        if files.len() > 1 && !object {
-            objects.push(object_of(&compiled, target, &incremental)?);
+        let stem = source.stem();
+        let object_name = match target.os {
+            Os::Windows => format!("{stem}.obj"),
+            _ => format!("{stem}.o"),
+        };
+        let mut rule_target = PathBuf::from(&object_name);
+        if line.stage == Stage::Syntax {
+            // Checked: nothing is written.
         } else {
-            let default = match (object, target.os) {
-                (true, Os::Windows) => format!("{stem}.obj"),
-                (true, _) => format!("{stem}.o"),
-                (false, Os::Windows) => "a.exe".into(),
-                (false, _) => "a.out".into(),
-            };
-            let out = out.clone().unwrap_or_else(|| PathBuf::from(default));
-            let unit = Unit { file, compiled: &compiled, target, object, imports: &imports, link: &link };
-            unit.write(&out, &incremental)?;
+            optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
+            if system_link {
+                objects.push(object_of(&compiled, target, &incremental)?);
+            } else {
+                let object = line.stage == Stage::Object;
+                let default = match (object, target.os) {
+                    (true, _) => object_name.clone(),
+                    (false, Os::Windows) => "a.exe".into(),
+                    (false, _) => "a.out".into(),
+                };
+                let out = line.out.clone().unwrap_or_else(|| PathBuf::from(default));
+                if object {
+                    rule_target = out.clone();
+                }
+                let unit =
+                    Unit { file: &name, compiled: &compiled, target, object, imports: &line.imports, link: &link };
+                unit.write(&out, &incremental)?;
+            }
+        }
+        if let Some(deps) = &line.deps {
+            let rule = driver::rule(deps, &rule_target.display().to_string(), &dependencies(&line, deps, &files));
+            let path = deps_file(deps, line.out.as_deref().filter(|_| sources.len() == 1), &stem);
+            std::fs::write(&path, rule).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         }
         incremental.finish();
     }
-    if !objects.is_empty() {
-        let out = out.unwrap_or_else(|| PathBuf::from("a.out"));
-        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-        crate::ir::link_objects(&objects, &cc, &["-no-pie", "-lm"], &out)?;
+    if system_link {
+        link_system(&line, &objects, &link)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The files a rule of make names: those of the system too with `-M` and
+/// `-MD`, not with `-MM` and `-MMD`.
+fn dependencies(line: &Line, deps: &driver::Deps, files: &[(String, PathBuf)]) -> Vec<String> {
+    let system = if deps.system { vec![] } else { line.system_dirs() };
+    files.iter().filter(|(_, path)| !system.iter().any(|d| path.starts_with(d))).map(|(name, _)| name.clone()).collect()
+}
+
+/// Where `-MD` writes the rule: `-MF`, else the output with `.d`, else the
+/// name of the C file with `.d`.
+fn deps_file(deps: &driver::Deps, out: Option<&Path>, stem: &str) -> PathBuf {
+    match (&deps.file, out) {
+        (Some(f), _) => f.clone(),
+        (None, Some(out)) => out.with_extension("d"),
+        (None, None) => PathBuf::from(format!("{stem}.d")),
+    }
+}
+
+/// The preprocessor alone (`-E`), or the rules of make alone (`-M`, `-MM`).
+fn preprocess(line: &Line, sources: &[&Source]) -> Result<ExitCode, String> {
+    let only = line.deps.as_ref().is_some_and(|d| d.only);
+    let mut text = String::new();
+    for source in sources {
+        let pre = match source {
+            Source::File(p) => ryvex_c::preprocess_unit(p, &line.opts),
+            Source::Stdin(t) => ryvex_c::preprocess_unit_str("<stdin>", t, &line.opts),
+        };
+        let pre = match pre {
+            Ok(p) => p,
+            Err(diags) => {
+                eprintln!("{diags}");
+                return Ok(ExitCode::from(1));
+            }
+        };
+        if let Some(deps) = &line.deps {
+            let files = unit_files(&pre);
+            let rule = driver::rule(deps, &format!("{}.o", source.stem()), &dependencies(line, deps, &files));
+            if only {
+                text.push_str(&rule);
+            } else {
+                let path = deps_file(deps, line.out.as_deref().filter(|_| sources.len() == 1), &source.stem());
+                std::fs::write(&path, rule).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            }
+        }
+        if !only {
+            text.push_str(&pre.text(line.markers));
+        }
+    }
+    let out = match (only, &line.deps) {
+        (true, Some(driver::Deps { file: Some(f), .. })) => Some(f.as_path()),
+        _ => line.out.as_deref(),
+    };
+    match out.filter(|o| o.as_os_str() != "-") {
+        Some(path) => std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+        None => {
+            use std::io::Write;
+            std::io::stdout().write_all(text.as_bytes()).map_err(|e| format!("cannot write the output: {e}"))?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The files on disk a unit was made of: its rule of make.
+fn unit_files(pre: &ryvex_c::Preprocessed) -> Vec<(String, PathBuf)> {
+    pre.files().filter(|(name, _)| !name.starts_with('<')).map(|(n, p)| (n.to_string(), p.to_path_buf())).collect()
+}
+
+/// Links a program with the system C compiler: the objects of the C files
+/// where the files were on the command line, the other objects, archives
+/// and options of the linker where they were. RYVEX's code is not
+/// position-independent: the executable is not a PIE.
+fn link_system(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::Request>) -> Result<(), String> {
+    let dir = std::env::temp_dir().join(format!("ryvex-cc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let result = (|| {
+        let mut args: Vec<std::ffi::OsString> = vec!["-no-pie".into()];
+        let mut objects = objects.iter().enumerate();
+        for input in &line.inputs {
+            match input {
+                Input::C(source) => {
+                    let (i, bytes) = objects.next().ok_or("internal error: an object is missing")?;
+                    let path = dir.join(format!("{i}-{}.o", source.stem()));
+                    std::fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+                    args.push(path.into());
+                }
+                Input::Link(a) => args.push(a.into()),
+            }
+        }
+        if let Some(request) = link {
+            args.extend(request.wl.iter().map(Into::into));
+        }
+        let out = line.out.clone().unwrap_or_else(|| PathBuf::from("a.out"));
+        args.push("-o".into());
+        args.push(out.clone().into());
+        // What RYVEX's code may call of the C library's mathematics.
+        if !line.link_args().any(|a| matches!(a, "-nostdlib" | "-nodefaultlibs")) {
+            args.push("-lm".into());
+        }
+        let cc = driver::system_cc();
+        if line.verbose {
+            let shown: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            eprintln!(" {cc} {}", shown.join(" "));
+        }
+        let status = std::process::Command::new(&cc)
+            .args(&args)
+            .env(driver::LINKING, "1")
+            .stdin(std::process::Stdio::null())
+            .status()
+            .map_err(|e| format!("cannot run {cc}, the system C compiler that links: {e}"))?;
+        if status.success() { Ok(()) } else { Err(format!("{cc} failed to link {}", out.display())) }
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
 }
 
 /// The cache of the front-end: the module (before the optimizer) and the
@@ -275,12 +394,17 @@ const SOURCES: &str = "c-sources";
 /// `--explain`, `said` gets what changed in the sources since the last
 /// build.
 fn front_end(
-    file: &Path,
+    source: &Source,
     opts: &ryvex_c::Options,
     incremental: &mut Incremental,
     said: &mut Vec<String>,
+    files: &mut Vec<(String, PathBuf)>,
 ) -> Result<(ryvex_c::Compiled, Option<Vec<u8>>), ryvex_c::Diagnostics> {
-    let pre = ryvex_c::preprocess_unit(file, opts)?;
+    let pre = match source {
+        Source::File(file) => ryvex_c::preprocess_unit(file, opts)?,
+        Source::Stdin(text) => ryvex_c::preprocess_unit_str("<stdin>", text, opts)?,
+    };
+    *files = unit_files(&pre);
     if incremental.keeps() || incremental.explains() {
         let now = Sources::of(&pre, opts);
         if incremental.explains() {
@@ -301,7 +425,7 @@ fn front_end(
         return Ok((compiled, Some(key)));
     }
     let compiled = ryvex_c::lower(pre)?;
-    incremental.keep(FRONT_END, &[&key], &encode_unit(&compiled), &file.display().to_string());
+    incremental.keep(FRONT_END, &[&key], &encode_unit(&compiled), &source.name());
     incremental.front_end(false);
     Ok((compiled, Some(key)))
 }
@@ -437,7 +561,7 @@ fn object_of(c: &ryvex_c::Compiled, target: Target, incremental: &Incremental) -
 
 /// One C file compiled, and what to make of it.
 struct Unit<'a> {
-    file: &'a Path,
+    file: &'a str,
     compiled: &'a ryvex_c::Compiled,
     target: Target,
     object: bool,
@@ -455,7 +579,10 @@ impl Unit<'_> {
             |bytes: Vec<u8>| std::fs::write(out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()));
         let executable = || {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
+            // Not the mode of a device (`-o /dev/null`, as configure scripts write).
+            if std::fs::symlink_metadata(out).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
+            }
         };
         if target.os != Os::Linux {
             crate::linkopt::refuse(link, &format!("{} executables are not linked that way", target.name()))?;
@@ -469,7 +596,11 @@ impl Unit<'_> {
                 executable();
             }
         } else if object {
-            crate::linkopt::refuse(link, "-c writes an object for another linker")?;
+            // A C compiler leaves out the options of its linker with -c;
+            // those RYVEX names its own way are refused.
+            if link.as_ref().is_some_and(|r| r.direct) {
+                crate::linkopt::refuse(link, "-c writes an object for another linker")?;
+            }
             write(object_of(compiled, target, incremental)?)?;
         } else if ryvex_c::is_freestanding(module) {
             // Nothing from the C library: RYVEX writes a static executable alone.
@@ -486,10 +617,10 @@ impl Unit<'_> {
             };
             write(bytes)?;
             executable();
-        } else if link.is_some() {
+        } else if link.as_ref().is_some_and(|r| r.direct) {
             crate::linkopt::refuse(
                 link,
-                &format!("{} uses the C library: it is linked by the system C compiler", self.file.display()),
+                &format!("{} uses the C library: it is linked by the system C compiler", self.file),
             )?;
         } else if Some(arch) != Arch::host() {
             // No C library of another architecture to link with.
@@ -500,12 +631,14 @@ impl Unit<'_> {
             return Err(format!(
                 "{} uses the C library ({}): this host links executables for its own architecture only; \
                  compile with -c and link the object with the C library of {}",
-                self.file.display(),
+                self.file,
                 needs.join(", "),
                 arch.name()
             ));
         } else {
-            incremental.run(|| crate::ir::link_with_cc(module, arch, out, "-c"))?;
+            // -Wl,--gc-sections and the like go to the system linker.
+            let wl: Vec<&str> = link.iter().flat_map(|r| r.wl.iter().map(String::as_str)).collect();
+            incremental.run(|| crate::ir::link_with_cc_flags(module, arch, out, "-c", &wl))?;
         }
         Ok(())
     }
