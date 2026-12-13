@@ -34,6 +34,19 @@
 //! branch to a cold block is a forward one that is not taken, which the
 //! processor predicts when it has not seen it yet.
 //!
+//! With the cold blocks, a block that does nothing but jump (an edge split
+//! for the copies of phis that came to nothing once allocated) is passed
+//! over: the branches to it go where it goes ([`skip_jumps`]), and it is
+//! placed at the end, where nothing reaches it. A loop that the optimizer
+//! rotated (`ryvex_opt::rotate`) then ends with one conditional branch back
+//! to its head.
+//!
+//! The same layout is that of AArch64 (`ryvex-a64`): the cold blocks last,
+//! the heads of the other loops at a multiple of 16 bytes with `nop`s, the
+//! hot path falling through; its conditional branches reach ±1 MiB only,
+//! and one that the new order puts out of reach is written as the inverse
+//! branch over a `b`. The boundaries of 32 bytes are those of x86-64 only.
+//!
 //! The choice is per thread ([`with`]), as the level of the optimizer is
 //! per build: the builds at `-O0` compile with [`Layout::PLAIN`]. It is
 //! part of the key of the code kept by an incremental build
@@ -44,12 +57,14 @@ use std::cell::Cell;
 /// How the code of the functions compiled on a thread is laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// The first block of each loop at a multiple of 16 bytes (x86-64).
+    /// The first block of each loop at a multiple of 16 bytes (x86-64,
+    /// AArch64).
     pub loops: bool,
     /// No jump, and no comparison and the conditional jump fused with it,
     /// crosses a boundary of 32 bytes or ends on one (x86-64).
     pub branches: bool,
-    /// The cold blocks after the others (x86-64).
+    /// The cold blocks after the others, and the blocks that only jump
+    /// passed over (x86-64, AArch64).
     pub cold: bool,
 }
 
@@ -176,6 +191,31 @@ pub fn cold_blocks(
     cold
 }
 
+/// Where a branch to each block of a function of `blocks` blocks goes once
+/// the blocks that do nothing but jump are passed over: `jump(b)` gives the
+/// block that `b` jumps to, if it does nothing else (or only moves a
+/// register to itself, which writes no code: the copies of a phi on an
+/// edge of its own, once they have the registers of the phi). Such blocks
+/// come of the edges split for the copies of phis, when the copies come to
+/// nothing; a loop then branches back to its head itself. The first block,
+/// which the code before it falls into, is never passed over, nor the
+/// blocks of a cycle of jumps alone (a loop that does nothing forever).
+pub fn skip_jumps(blocks: usize, jump: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
+    let direct: Vec<Option<usize>> = (0..blocks).map(|b| jump(b).filter(|&t| b != 0 && t != b)).collect();
+    (0..blocks)
+        .map(|b| {
+            let mut to = b;
+            for _ in 0..=blocks {
+                match direct[to] {
+                    Some(t) => to = t,
+                    None => return to,
+                }
+            }
+            b
+        })
+        .collect()
+}
+
 /// The order of the code of the blocks: the blocks that are not `cold` in
 /// their order, then the cold ones in theirs.
 pub fn hot_first(cold: &[bool]) -> Vec<usize> {
@@ -227,6 +267,14 @@ mod tests {
         assert_eq!(Layout::for_level(2, Some("none")), Ok(Layout::PLAIN));
         assert!(Layout::for_level(2, Some("all")).is_err());
         assert_eq!((Layout::PLAIN.key(), Layout::OPTIMIZED.key()), (0, 7));
+    }
+
+    #[test]
+    fn jumps_are_skipped() {
+        // b1 and b2 only jump, b2 to b1, b1 to b3; b4 and b5 jump to each
+        // other; b0 only jumps, but is the entry.
+        let jump = |b: usize| [Some(3), Some(3), Some(1), None, Some(5), Some(4)][b];
+        assert_eq!(skip_jumps(6, jump), [0, 3, 3, 3, 4, 5]);
     }
 
     #[test]

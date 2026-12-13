@@ -3,12 +3,15 @@
 //! The loops handled have the shape left by the other passes for a counted
 //! loop: a header `h` (phis, then a test) entered from a single block outside,
 //! branching either to a body block `b` that jumps back to `h`, or out of the
-//! loop. The trip count is found by running the header and the body on
+//! loop; or, once [`crate::rotate`] has made it a `do while`, one block
+//! (phis, the body, then the test) that branches either back to itself or
+//! out. The trip count is found by running the header and the body on
 //! constants (the phis start from their values on entry); when the test is
 //! decided at each visit and the loop ends within [`MAX_TRIPS`] iterations, the
 //! loop is replaced by one straight block: the header and the body copied in
-//! the order they would run, then the header a last time, then a jump to the
-//! exit. Side effects keep their order, so any instruction may be copied.
+//! the order they would run, then the header a last time (the block of a
+//! `do while` as many times as it runs), then a jump to the exit. Side
+//! effects keep their order, so any instruction may be copied.
 
 use crate::fold::eval;
 use crate::simplify_cfg::remove_unreachable;
@@ -33,7 +36,7 @@ pub fn run(f: &mut Function) -> bool {
         for l in loops(&cfg, &dom) {
             if let Some(shape) = shape(f, &cfg, &l)
                 && let Some(trips) = trip_count(f, &shape)
-                && (size(f, shape.header) + size(f, shape.body)) * (trips + 1) <= MAX_SIZE
+                && (size(f, shape.header) + shape.body.map_or(0, |b| size(f, b))) * shape.runs(trips) <= MAX_SIZE
             {
                 unroll(f, &shape, trips);
                 done = true;
@@ -57,7 +60,9 @@ fn size(f: &Function, b: Block) -> usize {
 /// A loop of the handled shape.
 struct Shape {
     header: Block,
-    body: Block,
+    /// The block that jumps back to the header; `None` for a loop of one
+    /// block, which branches back to itself.
+    body: Option<Block>,
     /// The single predecessor outside the loop.
     pre: Block,
     exit: Block,
@@ -66,13 +71,31 @@ struct Shape {
     true_stays: bool,
 }
 
-fn shape(f: &Function, cfg: &Cfg, l: &Loop) -> Option<Shape> {
-    let [x, y] = l.blocks[..] else { return None };
-    let h = l.header;
-    let body = if x == h { y } else { x };
-    if f.block(body).term != Term::Jump(h) || cfg.live_preds(body) != [h] || phi_count(f, body) != 0 {
-        return None;
+impl Shape {
+    /// The block that branches back to the header.
+    fn latch(&self) -> Block {
+        self.body.unwrap_or(self.header)
     }
+
+    /// How many times the header runs when the body runs `trips` times.
+    fn runs(&self, trips: usize) -> usize {
+        trips + self.body.is_some() as usize
+    }
+}
+
+fn shape(f: &Function, cfg: &Cfg, l: &Loop) -> Option<Shape> {
+    let h = l.header;
+    let body = match l.blocks[..] {
+        [x] if x == h => h,
+        [x, y] => {
+            let body = if x == h { y } else { x };
+            if f.block(body).term != Term::Jump(h) || cfg.live_preds(body) != [h] || phi_count(f, body) != 0 {
+                return None;
+            }
+            body
+        }
+        _ => return None,
+    };
     let preds = cfg.live_preds(h);
     let outside: Vec<Block> = preds.iter().copied().filter(|&p| p != body).collect();
     let [pre] = outside[..] else { return None };
@@ -85,7 +108,7 @@ fn shape(f: &Function, cfg: &Cfg, l: &Loop) -> Option<Shape> {
         (false, true) => (t, false),
         _ => return None,
     };
-    // Each phi of the header: one value from outside, one from the body.
+    // Each phi of the header: one value from outside, one from the latch.
     for i in 0..phi_count(f, h) {
         let Inst::Phi(incoming) = f.inst(f.block(h).insts[i]) else { unreachable!() };
         let mut from: Vec<Block> = incoming.iter().map(|e| e.0).collect();
@@ -96,7 +119,7 @@ fn shape(f: &Function, cfg: &Cfg, l: &Loop) -> Option<Shape> {
             return None;
         }
     }
-    Some(Shape { header: h, body, pre, exit, cond, true_stays })
+    Some(Shape { header: h, body: (body != h).then_some(body), pre, exit, cond, true_stays })
 }
 
 /// The value a phi takes from `pred`.
@@ -105,8 +128,9 @@ fn incoming(f: &Function, phi: Value, pred: Block) -> Value {
     entries.iter().find(|e| e.0 == pred).expect("checked by shape").1
 }
 
-/// Runs the loop on constants: the number of times the body runs, if the test
-/// is known each time and the loop ends soon enough.
+/// Runs the loop on constants: the number of times the body runs (the block
+/// of a loop of one block), if the test is known each time and the loop ends
+/// soon enough.
 fn trip_count(f: &Function, s: &Shape) -> Option<usize> {
     let h = f.block(s.header);
     let nphis = phi_count(f, s.header);
@@ -130,15 +154,15 @@ fn trip_count(f: &Function, s: &Shape) -> Option<usize> {
         }
         let c = known.get(&s.cond).copied().or_else(|| const_bits(f, s.cond))?;
         if (c != 0) != s.true_stays {
-            return Some(trips);
+            return Some(trips + s.body.is_none() as usize);
         }
-        for &v in &f.block(s.body).insts {
+        for &v in s.body.map_or(&[][..], |b| &f.block(b).insts) {
             step(v, &mut known);
         }
         phis = h.insts[..nphis]
             .iter()
             .map(|&p| {
-                let x = incoming(f, p, s.body);
+                let x = incoming(f, p, s.latch());
                 known.get(&x).copied().or_else(|| const_bits(f, x))
             })
             .collect();
@@ -149,7 +173,7 @@ fn trip_count(f: &Function, s: &Shape) -> Option<usize> {
 fn unroll(f: &mut Function, s: &Shape, trips: usize) {
     let nphis = phi_count(f, s.header);
     let header: Vec<Value> = f.block(s.header).insts.clone();
-    let body: Vec<Value> = f.block(s.body).insts.clone();
+    let body: Vec<Value> = s.body.map_or(vec![], |b| f.block(b).insts.clone());
     let (phis, header_rest) = header.split_at(nphis);
     // What each value of the loop stands for in the current copy.
     let mut cur: HashMap<Value, Value> = phis.iter().map(|&p| (p, incoming(f, p, s.pre))).collect();
@@ -162,9 +186,13 @@ fn unroll(f: &mut Function, s: &Shape, trips: usize) {
         cur.insert(v, nv);
         out.push(nv);
     };
-    for _ in 0..trips {
+    let runs = s.runs(trips);
+    for run in 0..runs {
         for &v in header_rest {
             copy(f, v, &mut cur, &mut out);
+        }
+        if run + 1 == runs {
+            break;
         }
         for &v in &body {
             copy(f, v, &mut cur, &mut out);
@@ -172,16 +200,13 @@ fn unroll(f: &mut Function, s: &Shape, trips: usize) {
         let next: Vec<Value> = phis
             .iter()
             .map(|&p| {
-                let x = incoming(f, p, s.body);
+                let x = incoming(f, p, s.latch());
                 cur.get(&x).copied().unwrap_or(x)
             })
             .collect();
         for (&p, x) in phis.iter().zip(next) {
             cur.insert(p, x);
         }
-    }
-    for &v in header_rest {
-        copy(f, v, &mut cur, &mut out);
     }
     let block = f.add_block();
     f.block_mut(block).insts = out;
@@ -197,7 +222,7 @@ fn unroll(f: &mut Function, s: &Shape, trips: usize) {
     for &v in &header {
         repl.set(v, cur[&v]);
     }
-    let loop_blocks = [s.header, s.body];
+    let loop_blocks = [s.header, s.latch()];
     for b in f.block_ids() {
         if loop_blocks.contains(&b) {
             continue;

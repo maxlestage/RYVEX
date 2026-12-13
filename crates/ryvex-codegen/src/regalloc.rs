@@ -11,7 +11,8 @@
 //! 3. gives each physical register the ranges where it is taken by the code
 //!    itself (written, then read; overwritten by a call);
 //! 4. scans the intervals by start, giving each a free register whose ranges do
-//!    not meet it, preferably the one of the other side of a move; when none is
+//!    not meet it, preferably the one of the other side of a move (or of a
+//!    move after it, through a register that has none yet); when none is
 //!    free, the interval that is cheapest to keep in memory goes there: the one
 //!    with the fewest reads and writes for its length, those in loops counting
 //!    ten times more per level of nesting (a value carried around a loop and
@@ -434,14 +435,21 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         let free = |p: u8, held: &[Vec<Interval>]| {
             !meets_fixed(p, mine) && held[p as usize].iter().all(|a| !meets(&ranges[a.vreg], mine))
         };
-        let mut wanted: Vec<u8> = hints[cur.vreg]
-            .iter()
-            .filter_map(|&h| match home[h] {
-                Home::Reg(p) => Some(p),
-                _ => None,
-            })
-            .collect();
+        let reg = |h: usize| match home[h] {
+            Home::Reg(p) => Some(p),
+            _ => None,
+        };
+        let mut wanted: Vec<u8> = hints[cur.vreg].iter().filter_map(|&h| reg(h)).collect();
         wanted.extend(phys_hint[cur.vreg]);
+        // Through a copy that has no register yet: the copies of a phi go
+        // through temporaries (`t = x; phi = t`), so that the value of a
+        // loop carried to its next turn (`x`, met before the temporary)
+        // wants the register of the phi, and the copies come to nothing.
+        for &h in &hints[cur.vreg] {
+            if matches!(home[h], Home::Unset) {
+                wanted.extend(hints[h].iter().filter(|&&g| g != cur.vreg).filter_map(|&g| reg(g)));
+            }
+        }
         let choice = wanted
             .into_iter()
             .filter(|p| info.allocatable(class).contains(p))
@@ -699,8 +707,11 @@ fn live_ranges<I: MachInst>(code: &mut VCode<I>, block_start: &[u32], live_out: 
     };
     let mut live = vec![false; nv];
     for bi in (0..code.blocks.len()).rev() {
+        // A value live out of the block is live to the results of its last
+        // instruction, not to the reads of the first one of the next block
+        // (which may be the last read of a value, whose register it frees).
         let from = block_start[bi] * 2;
-        let to = (block_start[bi] + code.blocks[bi].insts.len() as u32) * 2;
+        let to = ((block_start[bi] + code.blocks[bi].insts.len() as u32) * 2).saturating_sub(1).max(from);
         live.iter_mut().for_each(|l| *l = false);
         for (w, &bits) in live_out[bi].iter().enumerate() {
             let mut bits = bits;

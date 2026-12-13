@@ -90,8 +90,9 @@ fn hoist(f: &mut Function, cfg: &Cfg, l: &Loop) -> bool {
     true
 }
 
-/// The preheader of a loop, made if needed.
-fn preheader(f: &mut Function, cfg: &Cfg, l: &Loop) -> Block {
+/// The preheader of a loop, made if needed: the single block outside the
+/// loop that jumps to its header.
+pub(crate) fn preheader(f: &mut Function, cfg: &Cfg, l: &Loop) -> Block {
     let h = l.header;
     let outside: Vec<Block> = cfg.live_preds(h).into_iter().filter(|&p| !l.contains(p)).collect();
     if let [p] = outside[..]

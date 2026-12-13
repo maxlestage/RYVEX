@@ -3,7 +3,7 @@
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
-use ryvex_codegen::{CodeReloc, Error, RelocKind, Result};
+use ryvex_codegen::{CodeReloc, Error, RelocKind};
 
 // General registers x0 to x30 as 0 to 30; 31 is the stack pointer or the zero
 // register, as the instruction reads it. SIMD and float registers v0 to v31
@@ -698,14 +698,36 @@ pub const PUSH_FP_LR: u32 = 0xa9bf_7bfd;
 /// `ldp x29, x30, [sp], #16`
 pub const POP_FP_LR: u32 = 0xa8c1_7bfd;
 
+/// A branch to fix once the blocks are placed.
+#[derive(Clone, Copy, Debug)]
+pub struct Fixup {
+    /// The position of the branch.
+    pub at: usize,
+    /// The block it goes to.
+    pub block: usize,
+    /// For a conditional branch (`b.cond`, `cbz`, `cbnz`, whose field is
+    /// 19 bits, ±1 MiB), its number among those of the function; `None`
+    /// for `b` (26 bits, ±128 MiB).
+    pub cond: Option<usize>,
+}
+
 /// Machine code being written, with the branches to fix once blocks are placed.
+///
+/// A conditional branch reaches ±1 MiB. One whose block is further away
+/// (a function of more than 1 MiB, or a block that the layout moved to its
+/// end) is written as the inverse branch over a `b`, which reaches ±128
+/// MiB: [`Asm::finish`] tells which, by their number in [`Asm::long`], and
+/// the function is written again, as an assembler relaxes its branches.
 pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
-    /// (position of the branch, block, whether its field is the 19 bits of a
-    /// conditional branch rather than the 26 of `b`)
-    pub fixups: Vec<(usize, usize, bool)>,
+    pub fixups: Vec<Fixup>,
+    /// The conditional branches, by their number in the function, written
+    /// as the inverse branch over a `b`.
+    pub long: Vec<bool>,
+    /// The conditional branches written so far.
+    conds: usize,
     /// What the unwinder of Linux needs: the calls (those that may unwind
     /// with the index of their landing block in place of a landing pad) and
     /// the rules of the epilogues.
@@ -719,7 +741,22 @@ pub fn dwarf(r: u8) -> u8 {
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], unwind: Unwind::default() }
+        Asm {
+            code: vec![],
+            relocs: vec![],
+            block_at: vec![0; blocks],
+            fixups: vec![],
+            long: vec![],
+            conds: 0,
+            unwind: Unwind::default(),
+        }
+    }
+
+    /// NOPs up to a multiple of `align` bytes (a power of two, at least 4).
+    pub fn align(&mut self, align: usize) {
+        for _ in 0..ryvex_codegen::layout::padding(self.code.len(), align) / 4 {
+            self.w(NOP);
+        }
     }
 
     fn call_site(&mut self) {
@@ -783,9 +820,22 @@ impl Asm {
         if r.num() >= V0 { fpr(r) } else { gpr(r) }
     }
 
-    fn branch(&mut self, word: u32, target: usize, cond: bool) {
-        self.fixups.push((self.code.len(), target, cond));
+    fn branch(&mut self, word: u32, target: usize, cond: Option<usize>) {
+        self.fixups.push(Fixup { at: self.code.len(), block: target, cond });
         self.w(word);
+    }
+
+    /// A conditional branch, `word`, to `target`; or, if it is one of
+    /// [`Asm::long`], `inverse` over a `b` to `target`.
+    fn cond_branch(&mut self, word: u32, inverse: u32, target: usize) {
+        let k = self.conds;
+        self.conds += 1;
+        if self.long.get(k).copied().unwrap_or(false) {
+            self.w(inverse | 2 << 5);
+            self.branch(0x1400_0000, target, None)
+        } else {
+            self.branch(word, target, Some(k))
+        }
     }
 
     /// The epilogue: saved registers back, sp and x29, x30 restored. The
@@ -931,18 +981,20 @@ impl Asm {
             Inst::Svc { .. } => self.w(SVC0),
             Inst::B { target } => {
                 if next_block != Some(*target) {
-                    self.branch(0x1400_0000, *target, false)
+                    self.branch(0x1400_0000, *target, None)
                 }
             }
-            Inst::BCond { cond, target } => self.branch(0x5400_0000 | *cond as u32, *target, true),
+            Inst::BCond { cond, target } => {
+                self.cond_branch(0x5400_0000 | *cond as u32, 0x5400_0000 | cond.invert() as u32, *target)
+            }
             Inst::Cb { nonzero, wide, src, target } => {
-                let op = if *nonzero { 0x3500_0000 } else { 0x3400_0000 };
-                self.branch(sf(*wide) | op | gpr(*src), *target, true)
+                let word = |nonzero| sf(*wide) | if nonzero { 0x3500_0000 } else { 0x3400_0000 } | gpr(*src);
+                self.cond_branch(word(*nonzero), word(!*nonzero), *target)
             }
             Inst::Ret { .. } => match frame.epilogue {
                 Some(epilogue) => {
                     if next_block != Some(epilogue) {
-                        self.branch(0x1400_0000, epilogue, false)
+                        self.branch(0x1400_0000, epilogue, None)
                     }
                 }
                 None => {
@@ -996,22 +1048,52 @@ impl Asm {
         }
     }
 
-    /// Patches the branches once every block has its place.
-    pub fn finish(&mut self) -> Result<()> {
-        for &(at, b, cond) in &self.fixups {
-            let rel = (self.block_at[b] as i64 - at as i64) >> 2;
-            let w = u32::from_le_bytes(self.code[at..at + 4].try_into().expect("4 bytes"));
-            let w = if cond {
-                if !(-(1 << 18)..1 << 18).contains(&rel) {
-                    return Err(Error("a conditional branch is out of range (function over 1 MiB)".into()));
-                }
-                w | ((rel as u32) & 0x7_ffff) << 5
-            } else {
-                w | (rel as u32) & 0x3ff_ffff
+    /// Patches the branches once every block has its place; if a
+    /// conditional branch does not reach its block, gives [`Asm::long`] for
+    /// the function to be written again, with that branch long too, and
+    /// patches nothing. A `b` reaches ±128 MiB: a function as large is
+    /// refused.
+    pub fn finish(&mut self) -> std::result::Result<(), Far> {
+        let rel = |f: &Fixup| (self.block_at[f.block] as i64 - f.at as i64) >> 2;
+        let far: Vec<usize> =
+            (self.fixups.iter()).filter_map(|f| f.cond.filter(|_| !(-(1 << 18)..1 << 18).contains(&rel(f)))).collect();
+        if !far.is_empty() {
+            let mut long = self.long.clone();
+            long.resize(self.conds, false);
+            for k in far {
+                long[k] = true;
+            }
+            return Err(Far::Branches(long));
+        }
+        if self.fixups.iter().any(|f| !(-(1 << 25)..1 << 25).contains(&rel(f))) {
+            return Err(Far::Function);
+        }
+        for f in &self.fixups {
+            let w = u32::from_le_bytes(self.code[f.at..f.at + 4].try_into().expect("4 bytes"));
+            let w = match f.cond {
+                Some(_) => w | ((rel(f) as u32) & 0x7_ffff) << 5,
+                None => w | (rel(f) as u32) & 0x3ff_ffff,
             };
-            self.code[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            self.code[f.at..f.at + 4].copy_from_slice(&w.to_le_bytes());
         }
         Ok(())
+    }
+}
+
+/// Why [`Asm::finish`] did not patch the branches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Far {
+    /// Some conditional branches do not reach: the function is to be
+    /// written again with these long ([`Asm::long`]).
+    Branches(Vec<bool>),
+    /// A `b` does not reach: a function of 128 MiB or more.
+    Function,
+}
+
+impl Far {
+    /// The error of a function that no branch reaches across.
+    pub fn error(&self, function: &str) -> Error {
+        Error(format!("@{function}: a function of 128 MiB or more, which a branch does not cross"))
     }
 }
 
@@ -1093,6 +1175,36 @@ mod tests {
         assert_eq!(mem_reg(Mem::X, true, 0, 1, 2), 0xf8626820);
         // ldur x0, [x1, #-8]
         assert_eq!(mem_unscaled(Mem::X, true, 0, 1, -8), 0xf85f8020);
+    }
+
+    /// A conditional branch that does not reach its block (±1 MiB) is
+    /// written again as the inverse branch over a `b`.
+    #[test]
+    fn far_conditional_branches() {
+        let frame = Frame::empty();
+        let body = |a: &mut Asm| {
+            a.emit(&Inst::BCond { cond: Cond::Eq, target: 1 }, &frame, None);
+            a.emit(&Inst::Cb { nonzero: false, wide: true, src: Reg::phys(3), target: 1 }, &frame, None);
+            a.emit(&Inst::BCond { cond: Cond::Lt, target: 0 }, &frame, None);
+            for _ in 0..1 << 18 {
+                a.w(NOP);
+            }
+            a.block_at[1] = a.code.len();
+        };
+        let mut a = Asm::new(2);
+        body(&mut a);
+        let Err(Far::Branches(long)) = a.finish() else { panic!("a branch of 1 MiB") };
+        assert_eq!(long, [true, true, false]);
+        let mut a = Asm::new(2);
+        a.long = long;
+        body(&mut a);
+        a.finish().unwrap();
+        let word = |i: usize| u32::from_le_bytes(a.code[4 * i..4 * i + 4].try_into().unwrap());
+        let end = a.block_at[1] as u32 / 4;
+        // b.ne over `b`; cbnz x3 over `b`; b.lt to the start.
+        assert_eq!((word(0), word(1)), (0x5400_0041, 0x1400_0000 | (end - 1)));
+        assert_eq!((word(2), word(3)), (0xb500_0043, 0x1400_0000 | (end - 3)));
+        assert_eq!(word(4), 0x5400_0000 | Cond::Lt as u32 | (-4i32 as u32 & 0x7_ffff) << 5);
     }
 
     #[test]

@@ -16,7 +16,8 @@
 //! rounds 4
 //! module-rounds 6
 //! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
-//! passes fold gvn licm fold dce simplify_cfg inline globaldce
+//! passes fold gvn licm fold dce simplify_cfg rotate inline
+//! passes globaldce
 //! ```
 //!
 //! In the text, `#` starts a comment, `passes` lines add to the sequence (the
@@ -34,7 +35,8 @@
 //! rounds 4
 //! module-rounds 6
 //! passes constload simplify_cfg memops sroa mem2reg sccp simplify_cfg unroll
-//! passes fold gvn licm fold dce simplify_cfg inline globaldce
+//! passes fold gvn licm fold dce simplify_cfg rotate inline
+//! passes globaldce
 //!
 //! function @kernel
 //! rounds 6

@@ -1000,7 +1000,8 @@ impl Places<'_> {
 /// the code where it is in scope (with the optimizer).
 type ScopedVar = (u32, dw::Variable, Vec<(u64, u64)>);
 
-/// The parts of the range from `a` to `z` outside the ranges `cut`.
+/// The parts of the range from `a` to `z` outside the ranges `cut`: none
+/// when it is empty (a place of the value outside the part of the track).
 fn without(a: u64, z: u64, cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut parts = if a < z { vec![(a, z)] } else { vec![] };
     for &(x, y) in cut {

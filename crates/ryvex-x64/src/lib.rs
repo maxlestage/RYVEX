@@ -191,20 +191,53 @@ struct Placement {
     order: Vec<usize>,
     /// The heads of loops, to be aligned to 16 bytes (not the cold ones).
     heads: Vec<bool>,
+    /// The blocks that only jump, which nothing reaches any more: they
+    /// write no code.
+    skipped: Vec<bool>,
     /// The jumps keep off the boundaries of 32 bytes.
     branches: bool,
 }
 
 impl Placement {
-    /// The layout of `blocks`, whose last conditional jumps it turns
-    /// around where the block after one in the new order is the one it
-    /// goes to: `jcc a; jmp b` with `a` next becomes `jncc b; jmp a`, and
-    /// the `jmp` to the next block writes nothing.
+    /// The layout of `blocks`, whose jumps to blocks that only jump it
+    /// sends where those go (see [`ryvex_codegen::layout::skip_jumps`]),
+    /// and whose last conditional jumps it turns around where the block
+    /// after one in the new order is the one it goes to: `jcc a; jmp b`
+    /// with `a` next becomes `jncc b; jmp a`, and the `jmp` to the next
+    /// block writes nothing.
     fn of(blocks: &mut [regalloc::VBlock<Inst>]) -> Placement {
+        use regalloc::MachInst;
         use ryvex_codegen::layout;
         let current = layout::current();
         let n = blocks.len();
-        let cold = if current.cold {
+        // The blocks that only jump, passed over: nothing reaches them.
+        let mut skipped = vec![false; n];
+        if current.cold {
+            let to = layout::skip_jumps(n, |b| match &blocks[b].insts[..] {
+                [moves @ .., Inst::Jmp { target }]
+                    if moves.iter().all(|m| m.as_move().is_some_and(|(d, s)| d == s)) =>
+                {
+                    Some(*target)
+                }
+                _ => None,
+            });
+            for (b, block) in blocks.iter_mut().enumerate() {
+                skipped[b] = to[b] != b;
+                for inst in &mut block.insts {
+                    if let Inst::Jmp { target } | Inst::Jcc { target, .. } = inst {
+                        *target = to[*target];
+                    }
+                }
+                for s in &mut block.succs {
+                    *s = to[*s];
+                }
+                block.succs.dedup();
+                if skipped[b] {
+                    block.succs.clear();
+                }
+            }
+        }
+        let mut cold = if current.cold {
             layout::cold_blocks(
                 n,
                 |b| blocks[b].succs.clone(),
@@ -214,6 +247,9 @@ impl Placement {
         } else {
             vec![false; n]
         };
+        for (cold, &skipped) in cold.iter_mut().zip(&skipped) {
+            *cold |= skipped;
+        }
         let order = layout::hot_first(&cold);
         let mut heads = if current.loops { layout::loop_heads(n, |b| blocks[b].succs.clone()) } else { vec![false; n] };
         for (head, cold) in heads.iter_mut().zip(&cold) {
@@ -229,7 +265,7 @@ impl Placement {
                 std::mem::swap(target, other);
             }
         }
-        Placement { order, heads, branches: current.branches }
+        Placement { order, heads, skipped, branches: current.branches }
     }
 }
 
@@ -257,7 +293,9 @@ fn assemble<P>(
             let next = placement.order.get(k + 1).copied();
             for i in 0..block.insts.len() {
                 map.at(block, i, asm.code.len());
-                asm.emit_in_block(&block.insts, i, frame, next, placement.branches);
+                if !placement.skipped[bi] {
+                    asm.emit_in_block(&block.insts, i, frame, next, placement.branches);
+                }
             }
             map.at(block, block.insts.len(), asm.code.len());
         }
@@ -574,6 +612,44 @@ b4:
         // its covers the check, at the end.
         let v4: Vec<_> = map.values.iter().filter(|r| r.value == ryvex_ir::Value(4)).collect();
         assert!(v4.iter().any(|r| (r.from as usize..r.to as usize).contains(&block(&map, 5))), "{v4:?}");
+    }
+
+    /// A loop of one block, as the optimizer rotates them: its phi takes
+    /// the register of the value of the next turn, the edge split for the
+    /// copy comes to nothing and is passed over, and the loop ends with one
+    /// conditional jump back to its head; at -O0, through a `jmp`.
+    #[test]
+    fn a_rotated_loop_jumps_back_once() {
+        use ryvex_codegen::layout::{self, Layout};
+        let f = ryvex_ir::parse::function(
+            "fn @sum(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v5:i64 = iconst 1
+  v6:i8 = icmp slt v1, v0
+  br v6, b1, b2
+b1:
+  v2:i64 = phi [b0: v1], [b1: v4]
+  v4:i64 = add v2, v5
+  v3:i8 = icmp slt v4, v0
+  br v3, b1, b2
+b2:
+  v7:i64 = phi [b0: v1], [b1: v4]
+  ret v7
+}",
+        )
+        .unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let compile = |l: Layout| layout::with(l, || compile_function(&f).unwrap().code);
+        let (plain, hot) = (compile(Layout::PLAIN), compile(Layout::OPTIMIZED));
+        assert!(plain.contains(&0xeb), "{plain:x?}");
+        // jl rel8 back to the head, at a multiple of 16; no jmp anywhere.
+        let at = hot.windows(2).position(|w| w[0] == 0x7c && (w[1] as i8) < 0).expect("jl back");
+        let head = (at as i64 + 2 + hot[at + 1] as i8 as i64) as usize;
+        assert_eq!(head % 16, 0, "{hot:x?}");
+        assert!(at - head < 12, "add, cmp: {hot:x?}");
+        assert!(!hot[head..].contains(&0xeb), "{hot:x?}");
     }
 
     /// Every function of an object for Linux has its entry in `.eh_frame`;

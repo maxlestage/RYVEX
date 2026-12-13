@@ -1569,9 +1569,10 @@ fn optimize_function_alone() {
         optimize_function(f, Level::O2);
     }
     check_same(&before, &m);
-    // Nothing grows in @fact.
+    // @fact grows by the test of its loop alone, which `rotate` copies
+    // before the loop.
     let fact = m.function("fact").unwrap();
-    assert!(fact.size() <= before.function("fact").unwrap().size());
+    assert!(fact.size() <= before.function("fact").unwrap().size() + 1, "{fact}");
 }
 
 // --- functions that call setjmp ---

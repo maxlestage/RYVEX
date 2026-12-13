@@ -382,22 +382,19 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         outgoing,
     };
     let (prologue, epilogue) = shape.steps().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
-    let mut asm = Asm::new(blocks + 1);
-    for &(w, _) in &prologue {
-        asm.w(w);
-    }
-    for (bi, block) in lowered.code.blocks.iter().enumerate() {
-        asm.block_at[bi] = asm.code.len();
-        for inst in &block.insts {
-            asm.emit(inst, &frame, Some(bi + 1));
+    // The blocks laid out as on Linux (see [`crate::Placement`]), the
+    // epilogue after the last one.
+    let placement = crate::Placement::of(&mut lowered.code.blocks);
+    let (mut asm, _) = crate::assemble(&lowered.code.blocks, &placement, &frame, Some(blocks), |asm| {
+        for &(w, _) in &prologue {
+            asm.w(w);
         }
-    }
-    asm.block_at[blocks] = asm.code.len();
+    })
+    .map_err(|far| far.error(&f.name))?;
     let epilogue_at = asm.code.len() as u32;
     for &(w, _) in &epilogue {
         asm.w(w);
     }
-    asm.finish().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
     let length = asm.code.len() as u32;
     let (prefix, bytes) = match shape.packed(length) {
         Some(word) => (coff::PACKED_PREFIX, word.to_le_bytes().to_vec()),

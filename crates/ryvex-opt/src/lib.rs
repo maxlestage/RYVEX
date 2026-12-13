@@ -10,7 +10,7 @@
 //! - `O1` reads loads from read-only data as constants ([`constload`]), then
 //!   runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
 //!   [`fold`], [`dce`];
-//! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], then [`constload`],
+//! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], [`rotate`] last, then [`constload`],
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
 //!   changes (or a bound on the rounds is reached).
 //!
@@ -81,6 +81,7 @@ pub mod mem2reg;
 pub mod memops;
 pub mod parallel;
 pub mod pipeline;
+pub mod rotate;
 pub mod sccp;
 pub mod simplify_cfg;
 pub mod sroa;
@@ -120,6 +121,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("gvn", gvn::run),
     ("licm", licm::run),
     ("unroll", unroll::run),
+    ("rotate", rotate::run),
     ("compact", compact::run),
 ];
 
@@ -147,6 +149,7 @@ const O2_PASSES: &[Pass] = &[
     ("fold", fold::run),
     ("dce", dce::run),
     ("simplify_cfg", simplify_cfg::run),
+    ("rotate", rotate::run),
 ];
 
 /// Rounds of the function pipeline, at most, for one function.
@@ -198,6 +201,7 @@ fn narrow(name: &str, order: ByteOrder) -> Option<fn(&mut Function) -> bool> {
         "gvn" => narrow!(gvn::run_ilp32),
         "licm" => narrow!(licm::run),
         "unroll" => narrow!(unroll::run),
+        "rotate" => narrow!(rotate::run),
         "compact" => narrow!(compact::run),
         _ => return None,
     })
