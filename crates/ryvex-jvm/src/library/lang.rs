@@ -229,7 +229,7 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             .method("maxMemory", "()J", |f| f.ret(f.i64(f.w.options.heap_bytes as i64)))
             .method("totalMemory", "()J", |f| f.ret(f.i64(f.w.options.heap_bytes as i64)))
             .method("freeMemory", "()J", |f| f.ret(f.h("gc.free_bytes", &[])))
-            .method("availableProcessors", "()I", |f| f.ret(f.i32(1)))
+            .method("availableProcessors", "()I", available_processors)
             .method("exit", "(I)V", |f| {
                 f.sys_exit(f.param(1));
                 f.trap()
@@ -762,6 +762,38 @@ fn property<'a>(f: &'a Fb<'a>, key: V<'a>, otherwise: V<'a>) {
         });
     }
     f.ret(otherwise)
+}
+
+/// `Runtime.availableProcessors()`: 1 in a program of one thread; with
+/// threads, the processors the system lets the program run on
+/// (`sched_getaffinity`), at least 1.
+fn available_processors(f: &Fb) {
+    if !f.w.threads {
+        f.ret(f.i32(1));
+        return;
+    }
+    const BYTES: i64 = 128;
+    let mask = f.slot(BYTES as u32, 8);
+    let args = [f.i64(0), f.i64(BYTES), mask];
+    let written = crate::threads::call(f, "__ryvex_thread_affinity", &args, Some(I64));
+    let count = f.var(I32);
+    let i = f.var(I64);
+    f.while_(
+        || i.get().slt(written),
+        || {
+            let byte = f.var_of(mask.offset(i.get()).load(Type::I8, 0).zext(I32));
+            f.while_(
+                || byte.get().ne(0),
+                || {
+                    count.set(count.get() + (byte.get() & 1));
+                    byte.set(byte.get().lshr(1));
+                },
+            );
+            i.add(1);
+        },
+    );
+    f.if_(count.get().slt(1), || f.ret(f.i32(1)));
+    f.ret(count.get())
 }
 
 /// The clock `id` of the system: seconds and nanoseconds.

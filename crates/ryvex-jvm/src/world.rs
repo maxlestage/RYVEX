@@ -927,7 +927,7 @@ impl<'w> World<'w> {
         }
         let has_clinit = spec.methods.iter().any(|m| m.name == "<clinit>");
         let from_jdk = spec.file.is_some_and(|file| file >= self.input.len());
-        let needs_init = !(from_jdk && crate::subst::zero_initializer(&spec.name))
+        let needs_init = !(from_jdk && crate::subst::zero_initializer(&spec.name, self.threads))
             && (has_clinit
                 || !is_interface
                     && (super_class.as_ref().is_some_and(|s| s.needs_init)

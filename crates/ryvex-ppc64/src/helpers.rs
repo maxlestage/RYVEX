@@ -327,6 +327,7 @@ pub fn helper_in(order: ByteOrder, name: &str) -> Option<CompiledFunction> {
         }
         "protect" => syscall_words(125).to_vec(),
         "yield" => syscall_words(158).to_vec(),
+        "affinity" => syscall_words(223).to_vec(),
         // The stores before it are seen before those after it.
         "publish" => vec![LWSYNC, BLR],
         _ => return None,

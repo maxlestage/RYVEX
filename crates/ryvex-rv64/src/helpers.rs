@@ -344,6 +344,7 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
         }
         "protect" => syscall(name, 226),
         "yield" => syscall(name, 124),
+        "affinity" => syscall(name, 123),
         "publish" => function(name.into(), &[FENCE_W_W, RET], vec![]),
         _ => return None,
     })

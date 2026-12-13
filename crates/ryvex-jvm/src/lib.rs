@@ -148,7 +148,9 @@
 //! (`JdkAtomics.java`); threads (see below: `ThreadsJoin.java`,
 //! `ThreadsCounters.java`, `ThreadsWaitNotify.java`,
 //! `ThreadsConcurrent.java`, `ThreadsExceptions.java`, `ThreadsGc.java`,
-//! in `tests/threads.rs`); and `Double.parseDouble`,
+//! `ThreadsExecutors.java`, `ThreadsCompletable.java`,
+//! `ThreadsForkJoin.java`, `ThreadsParallel.java`, in `tests/threads.rs`);
+//! and `Double.parseDouble`,
 //! `Float.parseFloat`, the charsets above and the locales of `Locale` in
 //! formats (`JdkText.java`).
 //!
@@ -183,9 +185,11 @@
 //! | the atomic operations of `jdk.internal.misc.Unsafe` on the fields of objects and the elements of arrays (`compareAndSet*`, `compareAndExchange*`, `get*`/`put*` in every mode, `getAndAdd*`, `getAndSet*`, the bitwise ones), `objectFieldOffset`, `arrayBaseOffset`, `arrayIndexScale`, the fences | loads, stores and their combinations in a program of one thread, the atomic operations of the machine in one that starts threads; the offsets of this layout, resolved when the field is named by a constant |
 //! | `MethodHandles.lookup`, `privateLookupIn`, `Lookup.findVarHandle`, `findStaticVarHandle`, `MethodHandles.arrayElementVarHandle` in the JDK, with constant classes and names, and the access modes of these `VarHandle`s | a constant handle, and its accesses as above, inlined at each call |
 //! | `Thread.currentThread`, `ThreadLocal` | the main thread, an object made at the first call (named `main`, with the number and the groups `java` gives it), or the `Thread` of the running thread; the value of a `ThreadLocal` in two fields of its own, or in an array of keys and values of each `Thread` |
-//! | with threads: `Thread.start0`, `run`, `sleepNanos`, `yield0`, `interrupt0`, `holdsLock`, `getContextClassLoader`, `Thread$ThreadIdentifiers.next`, `Thread$ThreadNumbering.next`; `Unsafe.park`, `unpark`, `LockSupport.park*`, `unpark`; `ForkJoinPool.managedBlock`; `SharedThreadContainer.create` and `start`, `ThreadContainers.registerContainer` | a thread of the system; its task; the functions of `threads`; the context of the `Thread`, null unless set; counters; waiting on the futex of the thread; the loop of a blocker without a pool; a container that only starts its threads |
+//! | with threads: `Thread.start0`, `run`, `sleepNanos`, `yield0`, `interrupt0`, `holdsLock`, `getContextClassLoader`, `Thread$ThreadIdentifiers.next`, `Thread$ThreadNumbering.next`; `Unsafe.park`, `unpark`, `LockSupport.park*`, `unpark`; `SharedThreadContainer.create` and `start`, `ThreadContainers.registerContainer` | a thread of the system; its task; the functions of `threads`; the context of the `Thread`, null unless set; counters; waiting on the futex of the thread; a container that only starts its threads |
+//! | with threads: `ForkJoinPool(byte)`, `DefaultForkJoinWorkerThreadFactory.newThread`, `ForkJoinTask.getThrowableException` (JDK 21) and `getException` (JDK 25), `Runtime.availableProcessors` | the common pool as the JDK makes it when no system property sets it up (the processors but one); a worker without the class loader of the system; the exception the task threw, not one made again by reflection; the processors the system lets the program use (`sched_getaffinity`, 1 in a program of one thread) |
+//! | `Unsafe.staticFieldBase` and `staticFieldOffset` of a constant field, `Reference.reachabilityFence`, `Executors$AutoShutdownDelegatedExecutorService` | the statics of the class and the offset in them; nothing; an executor of one thread that the program shuts down (no cleaner does) |
 //! | `AtomicLong.VMSupportsCS8`, `jdk.internal.misc.VM.initialize`, `VM.getSavedProperty`, `AccessController.doPrivileged` | true; the level of a booted JDK; null, as no option sets a property; the action, run |
-//! | `ForkJoinTask.invoke` and `join`, for the tasks `BigInteger` makes to multiply large numbers | the task, run in the thread of the program |
+//! | in a program of one thread: `ForkJoinTask.invoke` and `join`, for the tasks `BigInteger` makes to multiply large numbers | the task, run in the thread of the program |
 //! | `jdk.internal.util.DecimalDigits.uncheckedPutCharLatin1`, `uncheckedPutCharUTF16` | the same stores, without `Unsafe` |
 //!
 //! ## What is cut
@@ -214,12 +218,10 @@
 //!
 //! Some refusals come when the program runs, where the import cannot
 //! know: they write `ryvex-jvm: not supported: ...` and end the program
-//! with status 70. They are the sort in several threads
-//! (`Arrays.parallelSort`), streams run in parallel (`parallel()`,
-//! `parallelStream()`: tasks of `java.util.concurrent`), a key of a
-//! `Comparable` class other than `String` and the boxes in a bucket of a
-//! `HashMap` that becomes a tree (the JDK finds by reflection whether the
-//! class compares with itself), `Class.newInstance` and
+//! with status 70. They are a key of a `Comparable` class other than
+//! `String` and the boxes in a bucket of a `HashMap` that becomes a tree
+//! (the JDK finds by reflection whether the class compares with itself),
+//! `Class.newInstance` and
 //! `Class.getGenericInterfaces`; and, in formats and regular expressions,
 //! what needs data of the JDK that is not in its classes: a format in a
 //! locale other than `Locale.US` that groups digits (`%,d`), dates and
@@ -230,15 +232,17 @@
 //! system property whose value is that of the installation of `java` or
 //! of the machine (`java.version`, `user.dir`...), waiting for another
 //! thread in a program that starts none (`LockSupport.park`, which would
-//! wait for ever), `Thread.holdsLock` there, the pools of
-//! `ForkJoinPool`, `InheritableThreadLocal`, and the seeds of
-//! `SecureRandom`.
+//! wait for ever), `Thread.holdsLock` there, `InheritableThreadLocal`,
+//! and the seeds of `SecureRandom`.
 //!
 //! # Threads
 //!
 //! A program that starts threads (`Thread.start`, through `new Thread`,
-//! a pool of `Executors`...), or waits (`Object.wait`, `Thread.sleep`),
-//! is translated for several threads; the import finds it by itself.
+//! a pool of `Executors`...), waits (`Object.wait`, `Thread.sleep`), or
+//! gives work to the pools of `ForkJoinPool` (a parallel stream,
+//! `Arrays.parallelSort`, `CompletableFuture.supplyAsync`,
+//! `BigInteger.parallelMultiply`, `ForkJoinTask.fork`), is translated for
+//! several threads; the import finds it by itself.
 //! Each `Thread` is a thread of Linux, made with `clone` without a C
 //! library, on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and
 //! s390x (natively on x86-64; the others under the user mode of `qemu` in
@@ -253,8 +257,18 @@
 //!   classes and the access modes of `VarHandle`s, sequentially
 //!   consistent; `java.util.concurrent` from the bytecode of the JDK:
 //!   `ReentrantLock`, `Condition`, `CountDownLatch`, `ConcurrentHashMap`,
-//!   `LinkedBlockingQueue`, `Executors.newFixedThreadPool` with `submit`,
-//!   `Future.get`, `shutdown` and `awaitTermination`.
+//!   `LinkedBlockingQueue`, `Semaphore`, `CyclicBarrier`, the executors
+//!   of `Executors` (fixed, cached, single, scheduled) with `submit`,
+//!   `invokeAll`, `invokeAny`, `Future.get`, `ExecutorCompletionService`,
+//!   `shutdown` and `awaitTermination`; `CompletableFuture`
+//!   (`supplyAsync`, `thenApply`, `thenCombine`, `thenCompose`, `allOf`,
+//!   `join`...); `ForkJoinPool`, its common pool and its tasks
+//!   (`RecursiveTask`, `RecursiveAction`, `CountedCompleter`, `fork`,
+//!   `join`, `invokeAll`), with as many threads as the system gives the
+//!   program processors (`Runtime.availableProcessors`); and what runs in
+//!   them: parallel streams, `Arrays.parallelSort`, `parallelPrefix`,
+//!   `parallelSetAll`, the bulk operations of `ConcurrentHashMap`,
+//!   `BigInteger.parallelMultiply`.
 //! - An exception a thread leaves goes to its handler, or is printed as
 //!   `java` prints it (`Exception in thread "Thread-0" ...`, without the
 //!   frames); the program goes on, and ends when `main` and the threads
@@ -264,9 +278,14 @@
 //! - The threads stop for a collection where the bytecode branches back
 //!   and where they wait: a thread that runs a long recursion without a
 //!   loop holds up the collection another needs until it reaches one.
-//! - Virtual threads, `ForkJoinPool` (parallel streams,
-//!   `CompletableFuture.supplyAsync`) and the list of the threads
-//!   (`Thread.getAllStackTraces`) are refused when the program runs.
+//! - An executor of one thread is not shut down when it can no longer be
+//!   reached (there are no cleaners): the program shuts it down. A task
+//!   that fails in another thread is joined with the exception it threw,
+//!   where `java` may make another of its class, with it as the cause.
+//! - Virtual threads and the list of the threads
+//!   (`Thread.getAllStackTraces`) are refused when the program runs; the
+//!   classes that keep weak references (`ArrayBlockingQueue` and its
+//!   iterators, `WeakHashMap`) when it is imported.
 //!
 //! # Other languages
 //!

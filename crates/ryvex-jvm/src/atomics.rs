@@ -23,6 +23,9 @@
 //!   `objectFieldOffset` of a class and a name that are constants (or of
 //!   the `Field` that `getDeclaredField` gives for them) is the offset of
 //!   the field, found when the code is translated (see `translate`).
+//!   `staticFieldBase` and `staticFieldOffset` of the `Field` it gives
+//!   for a static field are the statics of its class (initialized) and
+//!   the offset of the field in them (`ForkJoinPool.poolIds`).
 //! - `VarHandle`: `MethodHandles.Lookup.findVarHandle` of constants is an
 //!   object made when the code is translated, which holds the offset of
 //!   the field; `MethodHandles.arrayElementVarHandle` one that holds that

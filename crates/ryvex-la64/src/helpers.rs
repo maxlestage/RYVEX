@@ -371,6 +371,7 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
         }
         "protect" => syscall(name, 226),
         "yield" => syscall(name, 124),
+        "affinity" => syscall(name, 123),
         // A full barrier: the stores before it are seen before those after.
         "publish" => function(name.into(), &[DBAR, RET], vec![]),
         _ => return None,

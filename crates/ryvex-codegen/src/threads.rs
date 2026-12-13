@@ -39,6 +39,9 @@
 //!   number.
 //! - `__ryvex_thread_protect(addr, len, prot) -> i64`: `mprotect`.
 //! - `__ryvex_thread_yield() -> i64`: `sched_yield`.
+//! - `__ryvex_thread_affinity(pid, len, mask) -> i64`: `sched_getaffinity`,
+//!   the processors a thread may run on, as bits in the `len` bytes at
+//!   `mask`; the bytes written, or a negative number.
 //! - `__ryvex_thread_publish()`: the stores before it are seen by other
 //!   threads before those after it (a barrier between stores; nothing on
 //!   x86-64 and s390x, which keep stores in order).

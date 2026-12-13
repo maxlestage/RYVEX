@@ -590,7 +590,7 @@ pub(crate) fn lambda_body(f: &Fb<'_>, class: &Rc<ClassInfo>, l: &Lambda) -> Res<
                 (f.jcall(&w.method_fn(&owner, m), &args, ret), impl_ret)
             }
             8 => {
-                if let Some(why) = crate::subst::no_instances(&owner).filter(|_| owner.library) {
+                if let Some(why) = crate::subst::no_instances(&owner, w.threads).filter(|_| owner.library) {
                     f.unsupported(why);
                     return Ok(());
                 }

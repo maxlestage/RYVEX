@@ -193,11 +193,6 @@ fn what_only_the_running_program_tells_ends_it() {
     let Some(jdk) = jdk("ends") else { return };
     let ends = [
         (
-            "parallel",
-            "System.out.println(List.of(1, 2, 3).parallelStream().map(x -> x * 2).toList());",
-            "parallel streams",
-        ),
-        (
             "canonical",
             "System.out.println(java.util.regex.Pattern.compile(\"\\u00e9\", 128).matcher(\"e\\u0301\").matches());",
             "Unicode",
@@ -211,12 +206,6 @@ fn what_only_the_running_program_tells_ends_it() {
             "a charset other than",
         ),
         ("a property of the machine", "System.out.println(System.getProperty(\"java.version\"));", "java.version"),
-        (
-            "parallel products",
-            "var x = java.math.BigInteger.ONE.shiftLeft(100000).subtract(java.math.BigInteger.ONE); \
-             System.out.println(x.parallelMultiply(x).bitLength());",
-            "several threads",
-        ),
     ];
     for (name, body, want) in ends {
         let dir = TempDir::new(name);
@@ -233,6 +222,48 @@ fn what_only_the_running_program_tells_ends_it() {
         assert_eq!(ran.stdout, b"before\n", "{name}");
         assert!(stderr.starts_with("ryvex-jvm: not supported: ") && stderr.contains(want), "{name}: {stderr}");
         eprintln!("{name}: {}", stderr.trim_end());
+    }
+}
+
+/// What runs in the pools of `java.util.concurrent` makes the program
+/// one of several threads (see `tests/threads.rs`), although it starts
+/// none itself; the same program in sequence stays one of one thread.
+#[test]
+fn what_runs_in_parallel_is_made_for_threads() {
+    let Some(jdk) = jdk("parallel") else { return };
+    let programs = [
+        ("a parallel stream", "System.out.println(List.of(1, 2, 3).parallelStream().map(x -> x * 2).toList());", true),
+        ("parallel()", "System.out.println(IntStream.range(0, 9).parallel().sum());", true),
+        ("a parallel sort", "int[] a = {3, 1, 2}; Arrays.parallelSort(a); System.out.println(a[0]);", true),
+        (
+            "a parallel product",
+            "var x = java.math.BigInteger.TEN.pow(50); System.out.println(x.parallelMultiply(x).bitLength());",
+            true,
+        ),
+        (
+            "a task of the common pool",
+            "System.out.println(java.util.concurrent.CompletableFuture.supplyAsync(() -> 1).join());",
+            true,
+        ),
+        ("a sequential stream", "System.out.println(IntStream.range(0, 9).map(x -> x * 2).sum());", false),
+        ("a sort", "int[] a = {3, 1, 2}; Arrays.sort(a); System.out.println(a[0]);", false),
+        (
+            "a product",
+            "var x = java.math.BigInteger.TEN.pow(50); System.out.println(x.multiply(x).bitLength());",
+            false,
+        ),
+    ];
+    for (name, body, threads) in programs {
+        let dir = TempDir::new(name);
+        let text = format!(
+            "import java.util.*;\nimport java.util.stream.*;\n\
+             public class Main {{ public static void main(String[] args) {{ {body} }} }}"
+        );
+        let classes = parse(&javac(&dir, &[("Main.java", &text)]));
+        let options = Options { heap_bytes: 4 << 20, ..Options::default() };
+        let module = import_with(&classes, "Main", &options, Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let made = !ryvex_codegen::threads::needed(&module).is_empty();
+        assert_eq!(made, threads, "{name}: whether the module is made for threads");
     }
 }
 

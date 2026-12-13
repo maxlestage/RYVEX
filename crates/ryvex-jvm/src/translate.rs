@@ -74,6 +74,10 @@ pub(crate) struct Tx<'a> {
     known: HashMap<Value, Known>,
     /// The same for the local variables, in the block being translated.
     known_locals: HashMap<u32, Known>,
+    /// The local variables that hold one class constant in the whole
+    /// method, stored once (`Class<?> k = ForkJoinPool.class`): known in
+    /// every block.
+    constant_locals: HashMap<u32, Known>,
     pub stack: Vec<V<'a>>,
     locals: HashMap<(u32, Type), V<'a>>,
     dispatch: HashMap<Vec<usize>, Dispatch>,
@@ -181,6 +185,7 @@ fn code<'a>(
         last_string: None,
         known: HashMap::new(),
         known_locals: HashMap::new(),
+        constant_locals: HashMap::new(),
         stack: vec![],
         locals: HashMap::new(),
         dispatch: HashMap::new(),
@@ -192,12 +197,15 @@ fn code<'a>(
 type Res<T> = Result<T, Error>;
 
 /// A value of the operand stack that is a constant: a `Class`, a
-/// `String`, or the field `getDeclaredField` gives for two of them.
+/// `String`, or the field (of an object or static) `getDeclaredField`
+/// gives for two of them.
 #[derive(Clone)]
 enum Known {
     Class(String),
     Str(String),
     Field(String, String),
+    /// The static field `getDeclaredField` gives for them.
+    Static(String, String),
     /// A `MethodHandles.Lookup` of the class.
     Lookup(String),
 }
@@ -471,6 +479,7 @@ impl<'a> Tx<'a> {
         if n > self.code.max_locals as u32 {
             return self.err("the parameters do not fit in the local variables");
         }
+        self.constant_locals(&insns, n)?;
         let start = self.edge(0)?;
         f.jump(start);
 
@@ -483,7 +492,7 @@ impl<'a> Tx<'a> {
             self.stack = block.phis.iter().map(|&p| f.wrap(p)).collect();
             let mut i = index[&pc];
             self.last_string = None;
-            self.known_locals.clear();
+            self.known_locals = self.constant_locals.clone();
             loop {
                 self.pc = insns[i].pc;
                 if self.insn(&insns[i])? {
@@ -866,12 +875,39 @@ impl<'a> Tx<'a> {
                 else {
                     return self.err("Class.getDeclaredField is not supported: reflection (java.lang.reflect)");
                 };
-                self.field_offset(&class, &name)?;
-                // The field is only given to `Unsafe.objectFieldOffset`:
-                // anything else would be reflection, which is cut.
+                let c = self.load_class(&class)?;
+                let is_static = c.field(&name).is_none() && c.fields.iter().any(|x| x.is_static && x.name == name);
+                if !is_static {
+                    self.field_offset(&class, &name)?;
+                }
+                // The field is only given to `Unsafe.objectFieldOffset`, or
+                // to `staticFieldBase` and `staticFieldOffset`: anything
+                // else would be reflection, which is cut.
                 let v = f.null();
-                self.known.insert(v.v, Known::Field(class, name));
+                self.known.insert(v.v, if is_static { Known::Static(class, name) } else { Known::Field(class, name) });
                 self.push(v);
+            }
+            // The place of a static field (`ForkJoinPool.poolIds`): the
+            // statics of its class, initialized, and the offset in them.
+            ("jdk/internal/misc/Unsafe", "staticFieldBase" | "staticFieldOffset", _) => {
+                let args = self.pop_args(desc, false)?;
+                let Some(Known::Static(class, field)) = args.get(1).and_then(|a| self.known(*a)) else {
+                    return self.err(format!(
+                        "Unsafe.{name} of a field that is not a constant static field: fields are not looked for \
+                         while the program runs"
+                    ));
+                };
+                let c = self.load_class(&class)?;
+                let offset = c.fields.iter().find(|x| x.is_static && x.name == field).map(|x| x.offset as i64);
+                let Some(offset) = offset else {
+                    return self.err(format!("the class {} has no static field {field}", descriptor::dotted(&class)));
+                };
+                if name == "staticFieldBase" {
+                    self.init(&c)?;
+                    self.push(f.addr(c.statics_symbol()));
+                } else {
+                    self.push(f.i64(offset));
+                }
             }
             (
                 "java/lang/invoke/MethodHandles",
@@ -1034,7 +1070,7 @@ impl<'a> Tx<'a> {
             && name == "<init>"
             && class.library
             && !of_a_subclass
-            && let Some(why) = crate::subst::no_instances(&class)
+            && let Some(why) = crate::subst::no_instances(&class, self.w.threads)
         {
             // The constructor of an object that `new` did not make: the
             // program ended there.
@@ -1161,6 +1197,44 @@ impl<'a> Tx<'a> {
         };
         if ret.is_some() {
             self.push(result);
+        }
+        Ok(())
+    }
+
+    /// Finds the local variables (from `first`, after the parameters)
+    /// that are stored once in the method, a class constant (`ldc`): as
+    /// the verifier sees that every load follows a store, they hold that
+    /// class wherever they are read (see [`Tx::constant_locals`]).
+    fn constant_locals(&mut self, insns: &[bc::Insn], first: u32) -> Res<()> {
+        let mut stores: HashMap<u32, (usize, u32)> = HashMap::new();
+        for (i, x) in insns.iter().enumerate() {
+            let slot = match x.op {
+                0x36..=0x3a | bc::IINC => x.a as u32,
+                0x3b..=0x4e => ((x.op - 0x3b) % 4) as u32,
+                _ => continue,
+            };
+            // A `long` or a `double` takes two.
+            let two = matches!(x.op, 0x37 | 0x39 | 0x3f..=0x42 | 0x47..=0x4a);
+            for n in [Some(slot), two.then_some(slot + 1)].into_iter().flatten() {
+                stores.entry(n).or_insert((i, 0)).1 += 1;
+            }
+        }
+        for (n, (i, count)) in stores {
+            let x = &insns[i];
+            let is_astore = x.op == bc::ASTORE || matches!(x.op, 0x4b..=0x4e);
+            // A store that a branch reaches may store what another path
+            // left on the stack.
+            if count != 1 || n < first || !is_astore || i == 0 || self.leaders.contains(&x.pc) {
+                continue;
+            }
+            let ldc = &insns[i - 1];
+            if !matches!(ldc.op, bc::LDC | bc::LDC_W) {
+                continue;
+            }
+            if let Constant::Class(_) = self.at(self.file.constant(ldc.a as u16))? {
+                let class = self.class_at(ldc.a)?;
+                self.constant_locals.insert(n, Known::Class(class.name.clone()));
+            }
         }
         Ok(())
     }
@@ -1484,7 +1558,7 @@ impl<'a> Tx<'a> {
                 if class.is_array() || class.access & (cf::ACC_ABSTRACT | cf::ACC_INTERFACE) != 0 {
                     return self.err(format!("new of {}, which has no instances", descriptor::dotted(&class.name)));
                 }
-                if let Some(why) = crate::subst::no_instances(&class).filter(|_| class.library) {
+                if let Some(why) = crate::subst::no_instances(&class, self.w.threads).filter(|_| class.library) {
                     // What follows cannot run.
                     f.unsupported(why);
                     self.push(f.null());

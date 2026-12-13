@@ -168,6 +168,7 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
         }
         "protect" => syscall(name, 10, false),
         "yield" => syscall(name, 24, false),
+        "affinity" => syscall(name, 204, false),
         // Stores are not reordered with stores.
         "publish" => function(name, vec![RET]),
         _ => return None,

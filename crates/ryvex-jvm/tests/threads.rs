@@ -151,6 +151,34 @@ fn collections() {
     threaded("ThreadsGc", 12 << 20);
 }
 
+/// The executors of `java.util.concurrent`: futures, `invokeAll`,
+/// `invokeAny`, a completion service, a semaphore, a barrier, a single
+/// thread, a cached pool, a scheduled one.
+#[test]
+fn executors() {
+    threaded("ThreadsExecutors", 16 << 20);
+}
+
+/// `CompletableFuture`, in the common pool and in an executor.
+#[test]
+fn completable_futures() {
+    threaded("ThreadsCompletable", 16 << 20);
+}
+
+/// `ForkJoinPool`: `RecursiveTask`, `RecursiveAction`, `CountedCompleter`,
+/// `fork` and `join`, in a pool of its own and in the common one.
+#[test]
+fn fork_join() {
+    threaded("ThreadsForkJoin", 16 << 20);
+}
+
+/// Parallel streams, `Arrays.parallelSort`, `parallelPrefix`,
+/// `BigInteger.parallelMultiply`: a program that starts no thread itself.
+#[test]
+fn parallel_streams() {
+    threaded("ThreadsParallel", 32 << 20);
+}
+
 /// A module that starts threads is linked for x86-64, AArch64, RISC-V 64,
 /// LoongArch64, PowerPC64 LE and s390x Linux only: the other targets
 /// refuse it with a message, the executables of the other backends as the

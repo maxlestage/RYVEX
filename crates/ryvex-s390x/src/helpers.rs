@@ -312,6 +312,9 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
         "yield" => {
             c.svc(158);
         }
+        "affinity" => {
+            c.svc(240);
+        }
         // Stores are not reordered with stores.
         "publish" => {}
         _ => return None,

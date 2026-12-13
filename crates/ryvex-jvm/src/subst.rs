@@ -38,6 +38,9 @@ use Subst::{Cut, Native};
 const BI_FUNCTION: &str = "Ljava/util/function/BiFunction;";
 const LOCALE_CHAR: &str = "(Ljava/util/Locale;)C";
 const FORK_JOIN_TASK: &str = "java/util/concurrent/ForkJoinTask";
+const FORK_JOIN_POOL: &str = "java/util/concurrent/ForkJoinPool";
+const AUTO_SHUTDOWN: &str = "java/util/concurrent/Executors$AutoShutdownDelegatedExecutorService";
+const DELEGATED: &str = "java/util/concurrent/Executors$DelegatedExecutorService";
 const UNSAFE: &str = "jdk/internal/misc/Unsafe";
 const THREAD: &str = "java/lang/Thread";
 const TLR: &str = "java/util/concurrent/ThreadLocalRandom";
@@ -307,22 +310,28 @@ pub(crate) fn no_initializer(class: &str) -> bool {
 /// The classes of the JDK no object of which is made, and why: where the
 /// bytecode makes one, the program ends with the reason.
 ///
-/// - The tasks of `DualPivotQuicksort`: `Arrays.sort` sorts in the
-///   calling thread and never makes one; `Arrays.parallelSort` does.
-/// - Every task of `java.util.concurrent` (`ForkJoinTask`) but those of
-///   `BigInteger`, which runs them in the calling thread unless it
-///   multiplies in parallel: a sequential stream makes none, a parallel
-///   one does.
+/// - In a program of one thread (`threads` false), the tasks of
+///   `DualPivotQuicksort`: `Arrays.sort` sorts in the calling thread and
+///   never makes one; `Arrays.parallelSort` does, and starts threads.
+/// - There too, every task of `java.util.concurrent` (`ForkJoinTask`)
+///   but those of `BigInteger`, which runs them in the calling thread
+///   unless it multiplies in parallel: a sequential stream makes none, a
+///   parallel one does. With threads, they run in the pools of
+///   `ForkJoinPool`.
 /// - `java.text.DecimalFormat`: a format makes one for a locale other
 ///   than `Locale.US`, from the locale data of the JDK.
 /// - `java.security.SecureRandom`: the random numbers of the system,
 ///   which `ThreadLocalRandom` reaches without using (see
 ///   [`ZERO_INITIALIZER`]).
-pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static str> {
+pub(crate) fn no_instances(class: &crate::world::ClassInfo, threads: bool) -> Option<&'static str> {
     match class.name.as_str() {
         "java/util/DualPivotQuicksort$Sorter"
         | "java/util/DualPivotQuicksort$Merger"
-        | "java/util/DualPivotQuicksort$RunMerger" => Some("sorting in several threads (Arrays.parallelSort)"),
+        | "java/util/DualPivotQuicksort$RunMerger"
+            if !threads =>
+        {
+            Some("sorting in several threads (Arrays.parallelSort) in a program of one thread")
+        }
         // Run in the calling thread (see `RecursiveOp.forkOrInvoke`).
         "java/math/BigInteger$RecursiveOp$RecursiveMultiply" | "java/math/BigInteger$RecursiveOp$RecursiveSquare" => {
             None
@@ -331,9 +340,9 @@ pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static s
         "java/text/DecimalFormat" => {
             Some("the locale data of the JDK (java.text): a format in a locale other than Locale.US")
         }
-        _ if class.supers.iter().any(|s| s.name == "java/util/concurrent/ForkJoinTask") => {
-            Some("the tasks of java.util.concurrent (ForkJoinTask), which run in several threads: parallel streams")
-        }
+        _ if !threads && class.supers.iter().any(|s| s.name == FORK_JOIN_TASK) => Some(
+            "the tasks of java.util.concurrent (ForkJoinTask), which run in several threads, in a program of one thread",
+        ),
         _ => None,
     }
 }
@@ -347,12 +356,13 @@ pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static s
 /// - `java.util.Arrays$LegacyMergeSort`: `userRequested`, from the
 ///   property `java.util.Arrays.useLegacyMergeSort`.
 ///
-/// - `java.math.BigInteger$RecursiveOp`: the depth down to which a
-///   product is split between threads, from the number of processors,
-///   which only `parallelMultiply` reads, and it is refused. Its
-///   superclass, a task of `java.util.concurrent` whose initializer
-///   asks `Unsafe`, is not initialized either: the tasks run in the
-///   calling thread (see `forkOrInvoke` in [`method`]).
+/// - `java.math.BigInteger$RecursiveOp`, in a program of one thread: the
+///   depth down to which a product is split between threads, from the
+///   number of processors, which only `parallelMultiply` reads, and it
+///   starts threads. Its superclass, a task of `java.util.concurrent`
+///   whose initializer asks `Unsafe`, is not initialized either: the
+///   tasks run in the calling thread (see `forkOrInvoke` in
+///   `one_thread`).
 ///
 /// - `java.lang.invoke.VarHandle`: what its initializer sets serves the
 ///   handles of the JDK, which are not used here (see `atomics`); its
@@ -382,11 +392,16 @@ pub(crate) fn no_instances(class: &crate::world::ClassInfo) -> Option<&'static s
 ///   constructor of `Thread` of JDK 21 names when there is a security
 ///   manager, of which there is none (`System.getSecurityManager`).
 ///
+/// - `java.lang.ref.Reference`, whose initializer starts the thread that
+///   handles the references the collector clears: there are none, and
+///   of its methods only `reachabilityFence` is reached (see [`method`]).
+///
 /// - `java.util.Tripwire` and `java.util.stream.Tripwire`: `ENABLED`,
 ///   from the property `org.openjdk.java.util.stream.tripwire`; their
 ///   `trip`, which reports through a logger, is then never called.
 const ZERO_INITIALIZER: &[&str] = &[
     "java/lang/ClassLoader",
+    "java/lang/ref/Reference",
     "java/lang/Thread$ThreadIdentifiers",
     "java/lang/Thread$ThreadNumbering",
     "jdk/internal/vm/SharedThreadContainer",
@@ -402,8 +417,8 @@ const ZERO_INITIALIZER: &[&str] = &[
 
 /// Whether nothing is run before the first use of the class `class` of
 /// the JDK: not its initializer, and not those of its superclasses.
-pub(crate) fn zero_initializer(class: &str) -> bool {
-    ZERO_INITIALIZER.contains(&class)
+pub(crate) fn zero_initializer(class: &str, threads: bool) -> bool {
+    ZERO_INITIALIZER.contains(&class) && !(threads && class == "java/math/BigInteger$RecursiveOp")
 }
 
 /// What stands for the method `name` `desc` of the class `class` of the
@@ -413,50 +428,8 @@ pub(crate) fn method(class: &str, name: &str, desc: &str, threads: bool) -> Opti
         return subst;
     }
     Some(match (class, name, desc) {
-        (_, "<clinit>", _) if ZERO_INITIALIZER.contains(&class) => Native(|f| f.ret_void()),
+        (_, "<clinit>", _) if zero_initializer(class, threads) => Native(|f| f.ret_void()),
         (_, "<clinit>", _) if no_initializer(class) => Native(|f| f.ret_void()),
-        // The products and squares of large numbers in `BigInteger` are
-        // tasks of `java.util.concurrent`, run in the calling thread unless
-        // `parallelMultiply` asks for several: `invoke` runs one there, and
-        // `join` gives its result; there is nothing else to wait for.
-        ("java/math/BigInteger$RecursiveOp", "forkOrInvoke", "()Ljava/util/concurrent/RecursiveTask;") => Native(|f| {
-            let this = f.param(0);
-            f.if_(f.get(this, "java/math/BigInteger$RecursiveOp", "parallel").ne(0), || {
-                f.unsupported("multiplying in several threads (BigInteger.parallelMultiply)")
-            });
-            f.scall(FORK_JOIN_TASK, "invoke", "()Ljava/lang/Object;", &[this]);
-            f.ret(this)
-        }),
-        (FORK_JOIN_TASK, "invoke", "()Ljava/lang/Object;") => Native(|f| {
-            let this = f.param(0);
-            f.vcall(FORK_JOIN_TASK, "exec", "()Z", &[this]);
-            f.put(this, FORK_JOIN_TASK, "status", f.i32(i32::MIN as i64));
-            f.ret(f.vcall(FORK_JOIN_TASK, "getRawResult", "()Ljava/lang/Object;", &[this]))
-        }),
-        (FORK_JOIN_TASK, "join", "()Ljava/lang/Object;") => Native(|f| {
-            let this = f.param(0);
-            f.if_(f.get(this, FORK_JOIN_TASK, "status").sge(0), || {
-                f.unsupported("waiting for a task of java.util.concurrent that has not run (ForkJoinTask.join)")
-            });
-            f.ret(f.vcall(FORK_JOIN_TASK, "getRawResult", "()Ljava/lang/Object;", &[this]))
-        }),
-        // What waits for a task that another thread runs: the tasks of
-        // `BigInteger` reach it through a table (`get`, as `Supplier.get`).
-        (FORK_JOIN_TASK, "awaitDone" | "get", _) => {
-            Native(|f| f.unsupported("waiting for a task of java.util.concurrent (ForkJoinTask)"))
-        }
-        // The threads of `java.util.concurrent`: what a parallel stream or
-        // sort runs in, which a sequential one reaches without running.
-        ("java/util/concurrent/ForkJoinPool", _, _) => {
-            Native(|f| f.unsupported("the pool of threads of java.util.concurrent (ForkJoinPool): parallel streams"))
-        }
-        // The evaluation of each operation of a stream in parallel, which
-        // a sequential stream reaches through a table without calling it.
-        _ if class.starts_with("java/util/stream/")
-            && matches!(name, "opEvaluateParallel" | "opEvaluateParallelLazy" | "evaluateParallel") =>
-        {
-            Native(|f| f.unsupported("parallel streams (java.util.stream): the pool of their threads (ForkJoinPool)"))
-        }
         ("java/util/Tripwire" | "java/util/stream/Tripwire", "trip", _) => {
             Native(|f| f.unsupported("the tripwire of java.util.stream"))
         }
@@ -556,6 +529,9 @@ pub(crate) fn method(class: &str, name: &str, desc: &str, threads: bool) -> Opti
             | "()Ljdk/internal/access/JavaUtilCollectionAccess;"
             | "()Ljdk/internal/access/JavaUtilConcurrentTLRAccess;",
         ) => Native(|f| f.ret(f.null())),
+        // What `ForkJoinPool` gives the JDK to reach into it, which
+        // nothing here asks for.
+        ("jdk/internal/access/SharedSecrets", "setJavaUtilConcurrentFJPAccess", _) => Native(|f| f.ret_void()),
         ("jdk/internal/access/SharedSecrets", _, _) => {
             Cut("the access to the inside of java.lang of the JDK (jdk.internal.access.SharedSecrets)")
         }
@@ -795,6 +771,9 @@ pub(crate) fn method(class: &str, name: &str, desc: &str, threads: bool) -> Opti
         _ if class.starts_with("java/lang/reflect/") || class.starts_with("java/lang/invoke/") => {
             Cut("reflection (java.lang.reflect, java.lang.invoke)")
         }
+        // What keeps an object reachable until then, for its cleaners and
+        // finalizers: there are none.
+        ("java/lang/ref/Reference", "reachabilityFence", "(Ljava/lang/Object;)V") => Native(|f| f.ret_void()),
         _ if class.starts_with("java/lang/ref/") => Cut(
             "references the collector knows of (java.lang.ref): there are no weak references, cleaners or finalizers",
         ),
@@ -808,6 +787,13 @@ pub(crate) fn method(class: &str, name: &str, desc: &str, threads: bool) -> Opti
 /// What a program for one thread has in the place of what starts a thread
 /// or waits for one: the program is translated again for several when it
 /// reaches it (see `threads`). `Some(None)` for the bytecode.
+///
+/// The pools of `java.util.concurrent` (`ForkJoinPool`) and the tasks
+/// that go to them (`ForkJoinTask.fork`) start threads too, and so does
+/// a stream made parallel (`parallel()`, `parallelStream()`). A
+/// sequential stream reaches the evaluation in parallel of its operations
+/// through a table without calling it: it ends the program here, which
+/// only a parallel stream would reach.
 fn one_thread(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
     let wants: Gen = |f| {
         f.w.wants_threads.set(true);
@@ -815,7 +801,49 @@ fn one_thread(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
     };
     Some(match (class, name, desc) {
         (THREAD, "<init>" | "start" | "start0" | "sleep" | "sleepNanos" | "sleep0" | "sleepNanos0" | "join", _)
-        | ("java/lang/Object", "wait" | "notify" | "notifyAll", _) => Some(Native(wants)),
+        | ("java/lang/Object", "wait" | "notify" | "notifyAll", _)
+        | (FORK_JOIN_POOL, _, _)
+        | (FORK_JOIN_TASK, "fork", "()Ljava/util/concurrent/ForkJoinTask;")
+        | ("java/util/stream/AbstractPipeline", "parallel", "()Ljava/util/stream/BaseStream;")
+        | ("java/util/Collection", "parallelStream", "()Ljava/util/stream/Stream;")
+        | ("java/math/BigInteger", "parallelMultiply", _) => Some(Native(wants)),
+        // The products and squares of large numbers in `BigInteger` are
+        // tasks of `java.util.concurrent`, run in the calling thread unless
+        // `parallelMultiply` asks for several: `invoke` runs one there, and
+        // `join` gives its result; there is nothing else to wait for.
+        ("java/math/BigInteger$RecursiveOp", "forkOrInvoke", "()Ljava/util/concurrent/RecursiveTask;") => {
+            Some(Native(|f| {
+                let this = f.param(0);
+                f.if_(f.get(this, "java/math/BigInteger$RecursiveOp", "parallel").ne(0), || {
+                    f.unsupported("multiplying in several threads (BigInteger.parallelMultiply)")
+                });
+                f.scall(FORK_JOIN_TASK, "invoke", "()Ljava/lang/Object;", &[this]);
+                f.ret(this)
+            }))
+        }
+        (FORK_JOIN_TASK, "invoke", "()Ljava/lang/Object;") => Some(Native(|f| {
+            let this = f.param(0);
+            f.vcall(FORK_JOIN_TASK, "exec", "()Z", &[this]);
+            f.put(this, FORK_JOIN_TASK, "status", f.i32(i32::MIN as i64));
+            f.ret(f.vcall(FORK_JOIN_TASK, "getRawResult", "()Ljava/lang/Object;", &[this]))
+        })),
+        (FORK_JOIN_TASK, "join", "()Ljava/lang/Object;") => Some(Native(|f| {
+            let this = f.param(0);
+            f.if_(f.get(this, FORK_JOIN_TASK, "status").sge(0), || {
+                f.unsupported("waiting for a task of java.util.concurrent that has not run (ForkJoinTask.join)")
+            });
+            f.ret(f.vcall(FORK_JOIN_TASK, "getRawResult", "()Ljava/lang/Object;", &[this]))
+        })),
+        // What waits for a task that another thread runs: the tasks of
+        // `BigInteger` reach it through a table (`get`, as `Supplier.get`).
+        (FORK_JOIN_TASK, "awaitDone" | "get", _) => {
+            Some(Native(|f| f.unsupported("waiting for a task of java.util.concurrent (ForkJoinTask)")))
+        }
+        _ if class.starts_with("java/util/stream/")
+            && matches!(name, "opEvaluateParallel" | "opEvaluateParallelLazy" | "evaluateParallel") =>
+        {
+            Some(Native(|f| f.unsupported("parallel streams (java.util.stream) in a program of one thread")))
+        }
         _ => return None,
     })
 }
@@ -950,22 +978,78 @@ fn with_threads(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
             });
             f.ret_void()
         }),
-        // What blocks a thread of a pool: here no pool makes up for it.
-        // The class is not initialized for it: its pools are refused.
-        ("java/util/concurrent/ForkJoinPool", "<clinit>", _) => Native(|f| f.ret_void()),
-        (
-            "java/util/concurrent/ForkJoinPool",
-            "managedBlock",
-            "(Ljava/util/concurrent/ForkJoinPool$ManagedBlocker;)V",
-        ) => Native(|f| {
-            const BLOCKER: &str = "java/util/concurrent/ForkJoinPool$ManagedBlocker";
-            let blocker = f.param(0);
-            f.null_check(blocker);
-            f.loop_(|| {
-                f.if_(f.icall(BLOCKER, "isReleasable", "()Z", &[blocker]).ne(0), || f.break_());
-                f.if_(f.icall(BLOCKER, "block", "()Z", &[blocker]).ne(0), || f.break_());
-            });
+        // The executors of one thread (`Executors.newSingleThreadExecutor`)
+        // shut themselves down when they can no longer be reached, by a
+        // cleaner of `java.lang.ref`, which there is none of here: the
+        // program shuts them down.
+        (AUTO_SHUTDOWN, "<init>", "(Ljava/util/concurrent/ExecutorService;)V") => Native(|f| {
+            f.scall(DELEGATED, "<init>", "(Ljava/util/concurrent/ExecutorService;)V", &[f.param(0), f.param(1)]);
             f.ret_void()
+        }),
+        (AUTO_SHUTDOWN, "shutdown", "()V") => Native(|f| {
+            f.scall(DELEGATED, "shutdown", "()V", &[f.param(0)]);
+            f.ret_void()
+        }),
+        (AUTO_SHUTDOWN, "shutdownNow", "()Ljava/util/List;") => {
+            Native(|f| f.ret(f.scall(DELEGATED, "shutdownNow", "()Ljava/util/List;", &[f.param(0)])))
+        }
+        // The common pool, made by the initializer of `ForkJoinPool`: the
+        // JDK reads system properties first, of which none is set here,
+        // and would make the factory and the handler they name by
+        // reflection.
+        (FORK_JOIN_POOL, "<init>", "(B)V") => Native(common_pool),
+        // The exception of a task that failed, which the JDK makes again,
+        // by reflection, of the class of the one another thread threw,
+        // with that one as its cause: here it is the one thrown (as
+        // `java` gives it when the class has no constructor it knows).
+        (FORK_JOIN_TASK, "getThrowableException", "()Ljava/lang/Throwable;") => Native(|f| {
+            let aux = f.get(f.param(0), FORK_JOIN_TASK, "aux");
+            f.if_(aux.eq(0), || f.ret(f.null()));
+            f.ret(f.get(aux, "java/util/concurrent/ForkJoinTask$Aux", "ex"))
+        }),
+        // The same in JDK 25, which wraps it in an `ExecutionException`
+        // for `get`, and gives a `CancellationException` for a task
+        // cancelled.
+        (FORK_JOIN_TASK, "getException", "(Z)Ljava/lang/Throwable;") => Native(|f| {
+            // `ABNORMAL` and `THROWN` of `ForkJoinTask`.
+            const ABNORMAL: i64 = 1 << 16;
+            const THROWN: i64 = 1 << 17;
+            let (this, wrapped) = (f.param(0), f.param(1));
+            let status = crate::threads::load(f, 4, this.offset(f.field_at(FORK_JOIN_TASK, "status").0 as i64)).int();
+            f.if_(status.sge(0) | (status & ABNORMAL).eq(0), || f.ret(f.null()));
+            let ex = f.var_of(f.null());
+            let aux = f.get(this, FORK_JOIN_TASK, "aux");
+            f.if_((status & THROWN).ne(0) & aux.ne(0), || {
+                ex.set(f.get(aux, "java/util/concurrent/ForkJoinTask$Aux", "ex"))
+            });
+            f.if_(ex.get().eq(0), || f.ret(f.exception("java/util/concurrent/CancellationException", f.null())));
+            f.if_(wrapped.ne(0), || {
+                const EXECUTION: &str = "java/util/concurrent/ExecutionException";
+                if let Ok(c) = f.w.class(EXECUTION) {
+                    f.w.instantiate(&c);
+                }
+                let e = f.h("new", &[f.class_ptr(EXECUTION)]);
+                f.scall(EXECUTION, "<init>", "(Ljava/lang/Throwable;)V", &[e, ex.get()]);
+                f.ret(e)
+            });
+            f.ret(ex.get())
+        }),
+        // The threads of a pool of `java.util.concurrent`
+        // (`ForkJoinPool`), of the default factory: without the class
+        // loader of the system and the context of access control of the
+        // JDK, which there are none of (the common pool of JDK 25 makes
+        // them in a group of their own, which nothing here reads).
+        ("java/util/concurrent/ForkJoinPool$DefaultForkJoinWorkerThreadFactory", "newThread", _) => Native(|f| {
+            const WORKER: &str = "java/util/concurrent/ForkJoinWorkerThread";
+            if let Ok(c) = f.w.class(WORKER) {
+                f.w.instantiate(&c);
+            }
+            let pool = f.param(1);
+            f.null_check(pool);
+            let thread = f.h("new", &[f.class_ptr(WORKER)]);
+            let desc = "(Ljava/lang/ThreadGroup;Ljava/util/concurrent/ForkJoinPool;ZZ)V";
+            f.scall(WORKER, "<init>", desc, &[thread, f.null(), pool, f.i32(0), f.i32(0)]);
+            f.ret(thread)
         }),
         (UNSAFE, "fullFence" | "loadFence" | "storeFence" | "storeStoreFence" | "loadLoadFence", "()V")
         | (
@@ -1007,6 +1091,60 @@ fn with_threads(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
         }
         _ => return None,
     }))
+}
+
+/// `ForkJoinPool(byte)`: the common pool, as the JDK makes it when no
+/// system property sets it up: as many threads as the processors but one
+/// (at least one), the default factory, no handler of exceptions, at most
+/// 256 spare threads, that live 60 s without work. The fields differ from
+/// JDK 21 to JDK 25 (which has `poolName`); so do the flags of `config`.
+fn common_pool(f: &Fb) {
+    const QUEUES: &str = "[Ljava/util/concurrent/ForkJoinPool$WorkQueue;";
+    const NAME: &str = "ForkJoinPool.commonPool";
+    let this = f.param(0);
+    f.scall("java/util/concurrent/AbstractExecutorService", "<init>", "()V", &[this]);
+    let runtime = f.scall("java/lang/Runtime", "getRuntime", "()Ljava/lang/Runtime;", &[]);
+    let processors = f.vcall("java/lang/Runtime", "availableProcessors", "()I", &[runtime]);
+    let p = f.var_of(processors - 1);
+    f.if_(p.get().slt(1), || p.set(f.i32(1)));
+    f.if_(p.get().sgt(0x7fff), || p.set(f.i32(0x7fff)));
+    let p = p.get();
+    // Twice the power of two that is not below the parallelism.
+    let size = f.var_of(f.i32(2));
+    f.while_(|| size.get().slt(p * 2), || size.set(size.get() * 2));
+    let jdk25 = f.w.class(FORK_JOIN_POOL).is_ok_and(|c| c.field("poolName").is_some());
+    if jdk25 {
+        f.if_(size.get().slt(16), || size.set(f.i32(16)));
+    }
+    f.put(this, FORK_JOIN_POOL, "parallelism", p);
+    let factory = f.static_field(FORK_JOIN_POOL, "defaultForkJoinWorkerThreadFactory").load(Ptr, 0);
+    f.put(this, FORK_JOIN_POOL, "factory", factory);
+    f.put(this, FORK_JOIN_POOL, "ueh", f.null());
+    f.put(this, FORK_JOIN_POOL, "keepAlive", f.i64(60_000));
+    f.put(this, FORK_JOIN_POOL, "saturate", f.null());
+    f.put(this, FORK_JOIN_POOL, "workerNamePrefix", f.null());
+    if jdk25 {
+        // The spares above the 32 bits of the parallelism preset (none),
+        // and the bit of the common pool.
+        f.put(this, FORK_JOIN_POOL, "config", f.i64((256 << 32) | (1 << 48)));
+        f.put(this, FORK_JOIN_POOL, "poolName", f.lit(NAME));
+    } else {
+        // `ISCOMMON`, and the spares above the least number of threads.
+        f.put(this, FORK_JOIN_POOL, "config", f.i32(1 << 20));
+        f.put(this, FORK_JOIN_POOL, "bounds", f.i64(1 | (256 << 16)));
+        const LOCK: &str = "java/util/concurrent/locks/ReentrantLock";
+        if let Ok(c) = f.w.class(LOCK) {
+            f.w.instantiate(&c);
+        }
+        let lock = f.h("new", &[f.class_ptr(LOCK)]);
+        f.scall(LOCK, "<init>", "()V", &[lock]);
+        f.put(this, FORK_JOIN_POOL, "registrationLock", lock);
+    }
+    f.put(this, FORK_JOIN_POOL, "queues", f.h("array", &[f.class_ptr(QUEUES), size.get()]));
+    let desc = "(Ljava/lang/String;)Ljdk/internal/vm/SharedThreadContainer;";
+    let container = f.scall("jdk/internal/vm/SharedThreadContainer", "create", desc, &[f.lit(NAME)]);
+    f.put(this, FORK_JOIN_POOL, "container", container);
+    f.ret_void()
 }
 
 /// The place of the value of the `ThreadLocal` `key` in the thread that
