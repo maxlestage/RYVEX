@@ -145,8 +145,12 @@ pub fn collect<R>(body: impl FnOnce() -> R) -> (R, Vec<FunctionMap>) {
 pub struct Recorder {
     on: bool,
     places: Vec<(u32, Origin)>,
-    /// The offset of each instruction of each block, and of its end.
+    /// The offset of each instruction of each block, and of its end, the
+    /// blocks in the order they were assembled.
     offsets: Vec<Vec<u32>>,
+    /// The place in that order of each block, when it is not theirs
+    /// ([`Recorder::order`]).
+    placed: Option<Vec<usize>>,
     values: Vec<ValueRange>,
     frame: Option<FrameRules>,
     slots: Vec<(Value, Loc)>,
@@ -161,7 +165,28 @@ impl Default for Recorder {
 impl Recorder {
     /// A recorder that keeps something only when maps are collected.
     pub fn new() -> Recorder {
-        Recorder { on: active(), places: vec![], offsets: vec![], values: vec![], frame: None, slots: vec![] }
+        Recorder {
+            on: active(),
+            places: vec![],
+            offsets: vec![],
+            placed: None,
+            values: vec![],
+            frame: None,
+            slots: vec![],
+        }
+    }
+
+    /// The blocks are assembled in the order `order` (their indices), not
+    /// in theirs; to be told before the first of them.
+    pub fn order(&mut self, order: &[usize]) {
+        if !self.on || order.iter().enumerate().all(|(k, &b)| k == b) {
+            return;
+        }
+        let mut placed = vec![usize::MAX; order.len()];
+        for (k, &b) in order.iter().enumerate() {
+            placed[b] = k;
+        }
+        self.placed = Some(placed);
     }
 
     /// Instruction `i` of `block` starts at `offset` in the code; with `i`
@@ -246,11 +271,21 @@ impl Recorder {
             let b = block_start.partition_point(|&s| s <= g).checked_sub(1)?;
             Some((b, (g - block_start[b]) as usize))
         };
+        // The place of block `b` in the order the blocks were assembled.
+        let assembled = |b: usize| match &self.placed {
+            Some(placed) => placed.get(b).copied(),
+            None => Some(b),
+        };
         // The offsets where instruction `i` of block `b` of before starts
         // and ends: its code, with its reloads and spills.
         let bounds = |b: usize, i: usize| -> Option<(u32, u32)> {
-            let (starts, offsets) = (homes.starts.get(b)?, self.offsets.get(b)?);
+            let (starts, offsets) = (homes.starts.get(b)?, self.offsets.get(assembled(b)?)?);
             Some((*offsets.get(*starts.get(i)? as usize)?, *offsets.get(*starts.get(i + 1)? as usize)?))
+        };
+        // The code of a whole block: from its first instruction to its end.
+        let whole = |b: usize| -> Option<(u32, u32)> {
+            let offsets = self.offsets.get(assembled(b)?)?;
+            Some((*offsets.first()?, *offsets.last()?))
         };
         // The code of each instruction of the IR: its value is not there
         // before its end, even when its register already is (the copy of an
@@ -288,10 +323,22 @@ impl Recorder {
                     let Some(next) = bounds(eb, ei) else { break };
                     (a, to) = next;
                 }
-                if from >= to {
-                    continue;
+                // The blocks from `sb` to `eb`, in runs of blocks one after
+                // the other in the code too: each run is a range.
+                let mut run = sb;
+                for b in sb..=eb {
+                    if b < eb && assembled(b).zip(assembled(b + 1)).is_some_and(|(x, y)| x + 1 == y) {
+                        continue;
+                    }
+                    let start = if run == sb { Some(from) } else { whole(run).map(|w| w.0) };
+                    let end = if b == eb { Some(to) } else { whole(b).map(|w| w.1) };
+                    if let (Some(start), Some(end)) = (start, end)
+                        && start < end
+                    {
+                        out.push(ValueRange { value, from: start, to: end, loc });
+                    }
+                    run = b + 1;
                 }
-                out.push(ValueRange { value, from, to, loc });
             }
         }
         out

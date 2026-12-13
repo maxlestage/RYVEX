@@ -25,6 +25,15 @@
 //! alone (8 to 9 % faster than with neither), the three other programs
 //! the same, for 0.2 to 1.4 KB more in executables of 4.5 MB.
 //!
+//! The blocks that lead only to a trap, to the unwinding of an exception
+//! or to a call that does not return (a failed bounds check, a panic, an
+//! `abort`) are cold: [`cold_blocks`] finds them and [`hot_first`] places
+//! them after the rest of the function, as LLVM does with the blocks its
+//! branch probabilities give almost nothing. The loops are then made of
+//! their hot blocks alone, without the jumps over the cold ones, and the
+//! branch to a cold block is a forward one that is not taken, which the
+//! processor predicts when it has not seen it yet.
+//!
 //! The choice is per thread ([`with`]), as the level of the optimizer is
 //! per build: the builds at `-O0` compile with [`Layout::PLAIN`]. It is
 //! part of the key of the code kept by an incremental build
@@ -40,19 +49,22 @@ pub struct Layout {
     /// No jump, and no comparison and the conditional jump fused with it,
     /// crosses a boundary of 32 bytes or ends on one (x86-64).
     pub branches: bool,
+    /// The cold blocks after the others (x86-64).
+    pub cold: bool,
 }
 
 impl Layout {
     /// What the optimized builds have: the loops aligned, the jumps off
-    /// the boundaries of 32 bytes.
-    pub const OPTIMIZED: Layout = Layout { loops: true, branches: true };
+    /// the boundaries of 32 bytes, the cold blocks at the end.
+    pub const OPTIMIZED: Layout = Layout { loops: true, branches: true, cold: true };
     /// The code as it comes, for `-O0`.
-    pub const PLAIN: Layout = Layout { loops: false, branches: false };
+    pub const PLAIN: Layout = Layout { loops: false, branches: false, cold: false };
 
     /// The layout of a build at the level `level` of the optimizer (0, 1,
-    /// 2), changed by `option` if there is one: `none`, `loops`,
-    /// `branches` or `loops,branches` (the environment variable
-    /// `RYVEX_ALIGN` of the command line and of the backend of rustc).
+    /// 2), changed by `option` if there is one: `none`, or a list of
+    /// `loops`, `branches` and `cold` separated by commas (the environment
+    /// variable `RYVEX_ALIGN` of the command line and of the backend of
+    /// rustc).
     pub fn for_level(level: u8, option: Option<&str>) -> Result<Layout, String> {
         let Some(option) = option else {
             return Ok(if level == 0 { Layout::PLAIN } else { Layout::OPTIMIZED });
@@ -63,7 +75,8 @@ impl Layout {
                 "none" | "" => {}
                 "loops" => layout.loops = true,
                 "branches" => layout.branches = true,
-                _ => return Err(format!("RYVEX_ALIGN: {part}: none, loops or branches")),
+                "cold" => layout.cold = true,
+                _ => return Err(format!("RYVEX_ALIGN: {part}: none, loops, branches or cold")),
             }
         }
         Ok(layout)
@@ -71,7 +84,7 @@ impl Layout {
 
     /// One byte for the keys of the code kept.
     pub fn key(self) -> u8 {
-        self.loops as u8 | (self.branches as u8) << 1
+        self.loops as u8 | (self.branches as u8) << 1 | (self.cold as u8) << 2
     }
 }
 
@@ -133,6 +146,43 @@ pub fn loop_heads(blocks: usize, mut jumps: impl FnMut(usize) -> Vec<usize>) -> 
     heads
 }
 
+/// The cold blocks of a function of `blocks` blocks: those that end it
+/// without returning (`stops(b)`: a trap, a call that does not return, the
+/// unwinding of an exception), those where an exception lands
+/// (`landing(b)`), and those whose every successor is cold (`jumps(b)`, the
+/// blocks `b` may go to). The first block is never cold: it is the entry.
+pub fn cold_blocks(
+    blocks: usize,
+    jumps: impl Fn(usize) -> Vec<usize>,
+    stops: impl Fn(usize) -> bool,
+    landing: impl Fn(usize) -> bool,
+) -> Vec<bool> {
+    let succs: Vec<Vec<usize>> = (0..blocks).map(&jumps).collect();
+    let mut cold: Vec<bool> = (0..blocks).map(|b| stops(b) && succs[b].is_empty() || landing(b)).collect();
+    // Until nothing changes: a block becomes cold, never hot again.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..blocks).rev() {
+            if !cold[b] && !succs[b].is_empty() && succs[b].iter().all(|&s| cold[s]) {
+                cold[b] = true;
+                changed = true;
+            }
+        }
+    }
+    if let Some(entry) = cold.first_mut() {
+        *entry = false;
+    }
+    cold
+}
+
+/// The order of the code of the blocks: the blocks that are not `cold` in
+/// their order, then the cold ones in theirs.
+pub fn hot_first(cold: &[bool]) -> Vec<usize> {
+    let hot = (0..cold.len()).filter(|&b| !cold[b]);
+    hot.chain((0..cold.len()).filter(|&b| cold[b])).collect()
+}
+
 /// The bytes from `at` to the next multiple of `align` (a power of two).
 pub fn padding(at: usize, align: usize) -> usize {
     debug_assert!(align.is_power_of_two());
@@ -169,8 +219,30 @@ mod tests {
         assert_eq!(current(), Layout::OPTIMIZED);
         assert_eq!(Layout::for_level(0, None), Ok(Layout::PLAIN));
         assert_eq!(Layout::for_level(2, None), Ok(Layout::OPTIMIZED));
-        assert_eq!(Layout::for_level(0, Some("loops,branches")), Ok(Layout { loops: true, branches: true }));
+        assert_eq!(
+            Layout::for_level(0, Some("loops,branches")),
+            Ok(Layout { loops: true, branches: true, cold: false })
+        );
+        assert_eq!(Layout::for_level(0, Some("cold,loops,branches")), Ok(Layout::OPTIMIZED));
         assert_eq!(Layout::for_level(2, Some("none")), Ok(Layout::PLAIN));
         assert!(Layout::for_level(2, Some("all")).is_err());
+        assert_eq!((Layout::PLAIN.key(), Layout::OPTIMIZED.key()), (0, 7));
+    }
+
+    #[test]
+    fn cold_blocks_go_last() {
+        // b0 -> b1, b5; b1 -> b2, b3 (a check in the loop); b2 -> b1, b4;
+        // b3 traps; b4 returns; b5 calls a function that does not return,
+        // unwinds to b6, else goes to b7, which traps; b6 resumes.
+        let succ = [vec![1, 5], vec![2, 3], vec![1, 4], vec![], vec![], vec![7, 6], vec![], vec![]];
+        let stops = |b: usize| matches!(b, 3 | 6 | 7);
+        let cold = cold_blocks(8, |b| succ[b].clone(), stops, |b| b == 6);
+        assert_eq!(cold, [false, false, false, true, false, true, true, true]);
+        assert_eq!(hot_first(&cold), [0, 1, 2, 4, 3, 5, 6, 7]);
+        // A function that only traps keeps its order, its entry first.
+        let cold = cold_blocks(2, |b| if b == 0 { vec![1] } else { vec![] }, |b| b == 1, |_| false);
+        assert_eq!(hot_first(&cold), [0, 1]);
+        // A loop with no way out is not cold.
+        assert_eq!(cold_blocks(2, |_| vec![1], |_| false, |_| false), [false, false]);
     }
 }

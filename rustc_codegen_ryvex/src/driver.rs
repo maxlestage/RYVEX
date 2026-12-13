@@ -186,9 +186,10 @@ fn write_module(
         Arch::Loongarch64 => &ryvex_la64::La64,
         _ => &ryvex_ppc64::Ppc64,
     };
-    // The loops aligned and the jumps off the boundaries of 32 bytes unless
-    // at -C opt-level=0; `RYVEX_ALIGN=none|loops|branches|loops,branches`
-    // chooses otherwise. The layout is part of the key of the store.
+    // The loops aligned, the jumps off the boundaries of 32 bytes and the
+    // cold blocks last unless at -C opt-level=0; `RYVEX_ALIGN` (`none`, or
+    // `loops`, `branches` and `cold` separated by commas) chooses otherwise.
+    // The layout is part of the key of the store.
     let level = match opt_level(tcx) {
         ryvex_opt::Level::O0 => 0,
         ryvex_opt::Level::O1 => 1,

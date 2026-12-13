@@ -118,44 +118,34 @@ fn compile_function_unwind(
     let size = ((-off) as u32 + lowered.outgoing).next_multiple_of(16);
     let frame = Frame { slot_offsets, spill_base, saved, size };
 
-    let mut asm = Asm::new(lowered.code.blocks.len());
-    asm.unwind = Unwind::of(&prepared.func);
-    // Prologue: push rbp; mov rbp, rsp; sub rsp, size; save registers.
-    asm.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
-    let rbp = dwarf(RBP);
-    asm.unwind.cfi.extend([(1, Cfi::DefCfaOffset(16)), (1, Cfi::Saved(rbp, 16)), (4, Cfi::DefCfaRegister(rbp))]);
-    if frame.size > 0 {
-        asm.emit(
-            &Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: regalloc::Reg::phys(RSP), imm: frame.size as i32 },
-            &frame,
-            None,
-        );
-    }
-    for (i, &r) in frame.saved.iter().enumerate() {
-        asm.emit(
-            &Inst::Store {
-                s: Size::Q,
-                src: regalloc::Reg::phys(r),
-                base: regalloc::Reg::phys(RBP),
-                off: -8 * (i as i32 + 1),
-            },
-            &frame,
-            None,
-        );
-        asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), 16 + 8 * (i as u32 + 1))));
-    }
-    let mut map = Recorder::new();
-    let (heads, branches) = layout(&lowered.code.blocks);
-    for (bi, block) in lowered.code.blocks.iter().enumerate() {
-        asm.start_block(bi, heads[bi]);
-        let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-        for i in 0..block.insts.len() {
-            map.at(block, i, asm.code.len());
-            asm.emit_in_block(&block.insts, i, &frame, next, branches);
+    let placement = Placement::of(&mut lowered.code.blocks);
+    let (mut asm, mut map, ()) = assemble(&lowered.code.blocks, &placement, &frame, |asm| {
+        asm.unwind = Unwind::of(&prepared.func);
+        // Prologue: push rbp; mov rbp, rsp; sub rsp, size; save registers.
+        asm.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
+        let rbp = dwarf(RBP);
+        asm.unwind.cfi.extend([(1, Cfi::DefCfaOffset(16)), (1, Cfi::Saved(rbp, 16)), (4, Cfi::DefCfaRegister(rbp))]);
+        if frame.size > 0 {
+            asm.emit(
+                &Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: regalloc::Reg::phys(RSP), imm: frame.size as i32 },
+                &frame,
+                None,
+            );
         }
-        map.at(block, block.insts.len(), asm.code.len());
-    }
-    asm.finish();
+        for (i, &r) in frame.saved.iter().enumerate() {
+            asm.emit(
+                &Inst::Store {
+                    s: Size::Q,
+                    src: regalloc::Reg::phys(r),
+                    base: regalloc::Reg::phys(RBP),
+                    off: -8 * (i as i32 + 1),
+                },
+                &frame,
+                None,
+            );
+            asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), 16 + 8 * (i as u32 + 1))));
+        }
+    });
     // The values are in their registers, or in their spill slots below rbp.
     map.values(&lowered.values, &alloc, |_, at| match at {
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
@@ -191,17 +181,88 @@ fn compile_function_unwind(
 }
 
 /// The layout of the code of a function, as this thread compiles it (see
-/// [`ryvex_codegen::layout`]): which blocks are the heads of loops, to be
-/// aligned to 16 bytes, and whether jumps keep off the boundaries of 32
-/// bytes.
-fn layout(blocks: &[regalloc::VBlock<Inst>]) -> (Vec<bool>, bool) {
-    let layout = ryvex_codegen::layout::current();
-    let heads = if layout.loops {
-        ryvex_codegen::layout::loop_heads(blocks.len(), |b| blocks[b].succs.clone())
-    } else {
-        vec![false; blocks.len()]
-    };
-    (heads, layout.branches)
+/// [`ryvex_codegen::layout`]).
+struct Placement {
+    /// The blocks in the order of the code: the cold ones last, or as
+    /// they come.
+    order: Vec<usize>,
+    /// The heads of loops, to be aligned to 16 bytes (not the cold ones).
+    heads: Vec<bool>,
+    /// The jumps keep off the boundaries of 32 bytes.
+    branches: bool,
+}
+
+impl Placement {
+    /// The layout of `blocks`, whose last conditional jumps it turns
+    /// around where the block after one in the new order is the one it
+    /// goes to: `jcc a; jmp b` with `a` next becomes `jncc b; jmp a`, and
+    /// the `jmp` to the next block writes nothing.
+    fn of(blocks: &mut [regalloc::VBlock<Inst>]) -> Placement {
+        use ryvex_codegen::layout;
+        let current = layout::current();
+        let n = blocks.len();
+        let cold = if current.cold {
+            layout::cold_blocks(
+                n,
+                |b| blocks[b].succs.clone(),
+                |b| matches!(blocks[b].insts.last(), Some(Inst::Ud2)),
+                |b| blocks[b].insts.iter().any(|i| matches!(i, Inst::Landing)),
+            )
+        } else {
+            vec![false; n]
+        };
+        let order = layout::hot_first(&cold);
+        let mut heads = if current.loops { layout::loop_heads(n, |b| blocks[b].succs.clone()) } else { vec![false; n] };
+        for (head, cold) in heads.iter_mut().zip(&cold) {
+            *head &= !cold;
+        }
+        for (k, &b) in order.iter().enumerate() {
+            let next = order.get(k + 1).copied();
+            if let [.., Inst::Jcc { cc, target }, Inst::Jmp { target: other }] = &mut blocks[b].insts[..]
+                && next == Some(*target)
+                && next != Some(*other)
+            {
+                *cc = cc.invert();
+                std::mem::swap(target, other);
+            }
+        }
+        Placement { order, heads, branches: current.branches }
+    }
+}
+
+/// Writes the code of a function: what `prologue` writes, then its blocks
+/// in the order of `placement`; again, with longer jumps, while some short
+/// jump does not reach (see [`Asm`]). Gives the assembler, the map of the
+/// code (see [`ryvex_codegen::srcmap`]) and what `prologue` gave the last
+/// time.
+fn assemble<P>(
+    blocks: &[regalloc::VBlock<Inst>],
+    placement: &Placement,
+    frame: &Frame,
+    mut prologue: impl FnMut(&mut Asm) -> P,
+) -> (Asm, Recorder, P) {
+    let mut long = vec![];
+    loop {
+        let mut asm = Asm::new(blocks.len());
+        asm.long = long;
+        let p = prologue(&mut asm);
+        let mut map = Recorder::new();
+        map.order(&placement.order);
+        for (k, &bi) in placement.order.iter().enumerate() {
+            let block = &blocks[bi];
+            asm.start_block(bi, placement.heads[bi]);
+            let next = placement.order.get(k + 1).copied();
+            for i in 0..block.insts.len() {
+                map.at(block, i, asm.code.len());
+                asm.emit_in_block(&block.insts, i, frame, next, placement.branches);
+            }
+            map.at(block, block.insts.len(), asm.code.len());
+        }
+        match asm.finish() {
+            Ok(()) => return (asm, map, p),
+            Err(longer) => long = longer,
+        }
+    }
 }
 
 /// The symbols a module defines, functions and data.
@@ -405,23 +466,85 @@ b3:
         .unwrap();
         ryvex_ir::verify::function(&f).unwrap();
         let compile = |l: Layout| layout::with(l, || compile_function(&f).unwrap().code);
-        let loops = Layout { loops: true, branches: false };
+        let loops = Layout { loops: true, branches: false, cold: false };
         let (plain, aligned) = (compile(Layout::PLAIN), compile(loops));
         assert!(aligned.len() > plain.len() && aligned.len() < plain.len() + 16);
-        // The jump back: `jmp rel32` to a place before it, a multiple of 16,
-        // after the NOPs.
+        // The jump back, the last instruction: `jmp rel8` to a place before
+        // it, a multiple of 16, after the NOPs.
         let back = |code: &[u8]| {
-            (0..code.len() - 4).rev().find_map(|at| {
-                let rel = i32::from_le_bytes(code[at + 1..at + 5].try_into().unwrap());
-                let target = at as i64 + 5 + rel as i64;
-                (code[at] == 0xe9 && rel < 0 && target >= 0).then_some(target as usize)
-            })
+            let at = code.len() - 2;
+            assert_eq!(code[at], 0xeb, "{code:x?}");
+            Some((at as i64 + 2 + code[at + 1] as i8 as i64) as usize)
         };
         let head = back(&aligned).expect("a jump back");
         assert_eq!(head % 16, 0, "{aligned:x?}");
         let pad = aligned.len() - plain.len();
         assert!(matches!(aligned[head - pad..head], [0x90] | [0x66, ..] | [0x0f, 0x1f, ..]), "{aligned:x?}");
         assert_eq!(back(&plain), Some(head - pad));
+    }
+
+    /// A check in a loop that calls a function and traps when it fails:
+    /// from -O1 on, its block is after the rest of the function, the loop
+    /// is its blocks alone, the branch to the check turned around; at -O0
+    /// the blocks stay in their order. The map of the code follows them.
+    #[test]
+    fn cold_blocks_after_the_others() {
+        use ryvex_codegen::layout::{self, Layout};
+        use ryvex_codegen::srcmap::{self, Origin};
+        let f = ryvex_ir::parse::function(
+            "fn @count(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = iconst 0
+  v2:i64 = iconst 1
+  v3:i64 = iconst 100
+  jump b1
+b1:
+  v4:i64 = phi [b0: v1], [b3: v6]
+  v5:i8 = icmp slt v4, v0
+  br v5, b2, b4
+b2:
+  v7:i8 = icmp sle v4, v3
+  br v7, b3, b5
+b5:
+  call @fail(v4)
+  trap
+b3:
+  v6:i64 = add v4, v2
+  jump b1
+b4:
+  ret v4
+}",
+        )
+        .unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let compile = |l: Layout| {
+            let (code, maps) = srcmap::collect(|| layout::with(l, || compile_function(&f).unwrap()));
+            (code, maps.into_iter().next().unwrap())
+        };
+        let ((plain, plain_map), (hot, map)) = (compile(Layout::PLAIN), compile(Layout::OPTIMIZED));
+        let call = |c: &CompiledFunction| c.relocs.iter().find(|r| r.symbol == "fail").unwrap().offset as usize;
+        let block = |m: &srcmap::FunctionMap, b: u32| {
+            m.places.iter().find(|p| p.1 == Origin::Block(ryvex_ir::Block(b))).unwrap().0 as usize
+        };
+        // -O0: the check (b5) inside the loop, before its last block (b3),
+        // as the reverse postorder has it.
+        assert!(block(&plain_map, 5) < block(&plain_map, 3), "{:x?}", plain.code);
+        assert!(call(&plain) < block(&plain_map, 3));
+        // -O1 on: after every other block, the call and `ud2` the end of the
+        // function; the loop goes on into b3 when the check passes.
+        assert!((1..=4).all(|b| block(&map, 5) > block(&map, b)), "{:x?}", hot.code);
+        assert_eq!(hot.code[call(&hot) + 4..], [0x0f, 0x0b], "{:x?}", hot.code);
+        assert!(hot.code.len() < plain.code.len() + 16);
+        // The map: the places in the order of the code, every range in it.
+        assert!(map.places.windows(2).all(|w| w[0].0 <= w[1].0));
+        for r in &map.values {
+            assert!(r.from < r.to && r.to as usize <= hot.code.len(), "{r:?}");
+        }
+        // The counter, v4, lives in the loop and in the check: a range of
+        // its covers the check, at the end.
+        let v4: Vec<_> = map.values.iter().filter(|r| r.value == ryvex_ir::Value(4)).collect();
+        assert!(v4.iter().any(|r| (r.from as usize..r.to as usize).contains(&block(&map, 5))), "{v4:?}");
     }
 
     /// Every function of an object for Linux has its entry in `.eh_frame`;

@@ -304,38 +304,32 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     // Every place of the frame is at a 32-bit distance of rbp.
     frame.size = i32::try_from(size).map_err(|_| Error(format!("@{}: a frame of more than 2 GiB", f.name)))? as u32;
 
-    let mut asm = Asm::new(lowered.code.blocks.len());
-    asm.windows = true;
-    asm.handler = handler.is_some();
-    asm.unwind = ryvex_codegen::unwind::Unwind::of(&prepared.func);
-    let mut unwind = Unwind::default();
-    // Prologue: push rbp; mov rbp, rsp; take the frame; save registers.
-    asm.code.push(0x55);
-    unwind.push(asm.code.len(), RBP);
-    asm.code.extend_from_slice(&[0x48, 0x89, 0xe5]);
-    if frame.size >= PROBED_FRAME {
-        asm.probe_stack(frame.size);
-    } else if frame.size > 0 {
-        let rsp = regalloc::Reg::phys(RSP);
-        asm.emit(&Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: rsp, imm: frame.size as i32 }, &frame, None);
-    }
-    if frame.size > 0 {
-        unwind.alloc(asm.code.len(), frame.size);
-    }
-    for n in 0..frame.saved.len() {
-        asm.saved_reg(false, &frame, n);
-        // rbp is where rsp was before the frame was taken.
-        unwind.save(asm.code.len(), frame.saved[n], (frame.size as i32 + frame.saved_offset(n)) as u32);
-    }
-    let (heads, branches) = crate::layout(&lowered.code.blocks);
-    for (bi, block) in lowered.code.blocks.iter().enumerate() {
-        asm.start_block(bi, heads[bi]);
-        let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-        for i in 0..block.insts.len() {
-            asm.emit_in_block(&block.insts, i, &frame, next, branches);
+    let placement = crate::Placement::of(&mut lowered.code.blocks);
+    let (mut asm, _, mut unwind) = crate::assemble(&lowered.code.blocks, &placement, &frame, |asm| {
+        asm.windows = true;
+        asm.handler = handler.is_some();
+        asm.unwind = ryvex_codegen::unwind::Unwind::of(&prepared.func);
+        let mut unwind = Unwind::default();
+        // Prologue: push rbp; mov rbp, rsp; take the frame; save registers.
+        asm.code.push(0x55);
+        unwind.push(asm.code.len(), RBP);
+        asm.code.extend_from_slice(&[0x48, 0x89, 0xe5]);
+        if frame.size >= PROBED_FRAME {
+            asm.probe_stack(frame.size);
+        } else if frame.size > 0 {
+            let rsp = regalloc::Reg::phys(RSP);
+            asm.emit(&Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: rsp, imm: frame.size as i32 }, &frame, None);
         }
-    }
-    asm.finish();
+        if frame.size > 0 {
+            unwind.alloc(asm.code.len(), frame.size);
+        }
+        for n in 0..frame.saved.len() {
+            asm.saved_reg(false, &frame, n);
+            // rbp is where rsp was before the frame was taken.
+            unwind.save(asm.code.len(), frame.saved[n], (frame.size as i32 + frame.saved_offset(n)) as u32);
+        }
+        unwind
+    });
     // The calls and the landing blocks, for the handler: the data of a
     // function whose landing pads are all gone is not needed.
     let mut eh = std::mem::take(&mut asm.unwind);
@@ -535,10 +529,12 @@ b2:
             relocs,
             [(at as u32, "__gxx_personality_seh0", RelocForm::ImageRel32), (types_at, "_ZTIi", RelocForm::Abs64)]
         );
-        // `call second` (e8 and 4 bytes), `nop`, then the epilogue.
+        // `call second` (e8 and 4 bytes), `nop`, then the epilogue; the
+        // landing block, cold, after it.
         let second = f.relocs.iter().find(|r| r.symbol == "second").unwrap().offset as usize;
-        assert_eq!(f.code[second + 4..], [0x90, 0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3], "{:02x?}", f.code);
-        assert!(f.relocs.iter().any(|r| r.symbol == "_Unwind_Resume"));
+        assert_eq!(f.code[second + 4..second + 11], [0x90, 0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3], "{:02x?}", f.code);
+        let resume = f.relocs.iter().find(|r| r.symbol == "_Unwind_Resume").unwrap().offset as usize;
+        assert_eq!((resume > second, &f.code[resume + 4..]), (true, &[0x0f, 0x0b][..]), "{:02x?}", f.code);
         // Without landing pads, no handler.
         let (_, plain) = compiled("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  ret v0\n}\n");
         assert!(plain.data("f").relocs.is_empty() && plain.bytes()[0] == 1);

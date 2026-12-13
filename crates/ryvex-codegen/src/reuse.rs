@@ -164,8 +164,8 @@ impl<'m> Reuse<'m> {
                 (None, None) => w.u8(b'U'),
             }
         }
-        // The layout of the code: its loops aligned or not, as the level of
-        // the build says.
+        // The layout of the code: its loops aligned or not, its cold blocks
+        // last or not, as the level of the build says.
         let layout = [crate::layout::current().key()];
         let parts: &[&[u8]] = &[b"ryvex-codegen", self.backend.as_bytes(), &binary::function(f), &w.bytes, &layout];
         if self.context.is_empty() {

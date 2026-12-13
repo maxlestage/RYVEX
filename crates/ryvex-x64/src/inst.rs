@@ -688,12 +688,28 @@ impl Frame {
 }
 
 /// Machine code being written, with the jumps to fix once blocks are placed.
+///
+/// A jump to a block has a displacement of one byte (`EB`, `70+cc`) when
+/// it reaches, of four (`E9`, `0F 80+cc`) when not, as an assembler
+/// chooses them: the function is written with the short form everywhere,
+/// then again with the long one for the jumps that did not reach, until
+/// every short jump reaches ([`Asm::finish`]). A jump that grows only moves
+/// the code after it: the others may then need to grow too, never to
+/// shrink back, so that it ends after as many writings at most as there
+/// are jumps (two or three in practice). The NOPs that align the heads of
+/// loops and keep the jumps off the boundaries of 32 bytes are chosen
+/// again at each writing, for the code as it is.
 pub struct Asm {
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
-    /// (position of the rel32, block)
-    pub fixups: Vec<(usize, usize)>,
+    /// The jumps to blocks, to patch once the blocks are placed.
+    pub fixups: Vec<Fixup>,
+    /// The jumps to blocks that need four bytes of displacement, by their
+    /// number in the order of the code; those after the end are short.
+    pub long: Vec<bool>,
+    /// How many jumps to blocks are written.
+    jumps: usize,
     /// The code is for Windows: a function ends with `add rsp`, `pop rbp`,
     /// `ret`, the instructions Windows knows as the end of a function when
     /// it walks the stack, and not with `leave`.
@@ -724,6 +740,20 @@ fn hi(r: Reg) -> bool {
     r.num() & 8 != 0
 }
 
+/// A jump to a block, whose displacement is patched once the blocks are
+/// placed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fixup {
+    /// Where its displacement is.
+    pub at: usize,
+    /// The block it goes to.
+    pub block: usize,
+    /// Its displacement has four bytes, not one.
+    pub long: bool,
+    /// Its number among the jumps to blocks, in the order of the code.
+    pub jump: usize,
+}
+
 fn xmm(r: Reg) -> Reg {
     debug_assert!(r.num() >= XMM0, "{r:?} is not an XMM register");
     Reg::phys(r.num() - XMM0)
@@ -736,6 +766,8 @@ impl Asm {
             relocs: vec![],
             block_at: vec![0; blocks],
             fixups: vec![],
+            long: vec![],
+            jumps: 0,
             windows: false,
             handler: false,
             unwind: Unwind::default(),
@@ -876,29 +908,52 @@ impl Asm {
         }
     }
 
-    fn jump_to(&mut self, op: &[u8], target: usize) {
-        self.code.extend_from_slice(op);
-        self.fixups.push((self.code.len(), target));
-        self.d(0);
+    /// Whether the next jump to a block is written with four bytes of
+    /// displacement.
+    fn next_is_long(&self) -> bool {
+        self.long.get(self.jumps).copied().unwrap_or(false)
     }
 
-    /// A forward jump inside a pseudo-instruction: gives where to patch it.
+    /// A jump to block `target`: `short` with one byte of displacement,
+    /// `long` with four, as [`Asm::long`] says.
+    fn jump_to(&mut self, short: u8, long: &[u8], target: usize) {
+        let (jump, long_form) = (self.jumps, self.next_is_long());
+        self.jumps += 1;
+        if long_form {
+            self.code.extend_from_slice(long);
+        } else {
+            self.b(short);
+        }
+        self.fixups.push(Fixup { at: self.code.len(), block: target, long: long_form, jump });
+        if long_form { self.d(0) } else { self.b(0) }
+    }
+
+    /// The length of a jump to a block, the next one written.
+    fn jump_len(&self, inst: &Inst, next_block: Option<usize>) -> usize {
+        match inst {
+            Inst::Jmp { target } if next_block == Some(*target) => 0,
+            Inst::Jmp { .. } if self.next_is_long() => 5,
+            Inst::Jcc { .. } if self.next_is_long() => 6,
+            _ => 2,
+        }
+    }
+
+    /// A forward jump inside a pseudo-instruction, of one byte of
+    /// displacement: gives where to patch it.
     fn jcc8(&mut self, cc: Cc) -> usize {
-        self.code.extend_from_slice(&[0x0f, 0x80 + cc as u8]);
-        self.d(0);
+        self.code.extend_from_slice(&[0x70 + cc as u8, 0]);
         self.code.len()
     }
 
     fn jmp8(&mut self) -> usize {
-        self.b(0xe9);
-        self.d(0);
+        self.code.extend_from_slice(&[0xeb, 0]);
         self.code.len()
     }
 
     /// The target of a forward jump is here.
     fn here8(&mut self, after: usize) {
-        let rel = (self.code.len() - after) as i32;
-        self.code[after - 4..after].copy_from_slice(&rel.to_le_bytes());
+        let rel = i8::try_from(self.code.len() - after).expect("a short jump in a pseudo-instruction");
+        self.code[after - 1] = rel as u8;
     }
 
     fn sse(&mut self, prefix: u8, op: u8, w: bool, reg: Reg, rm: Reg) {
@@ -1140,10 +1195,10 @@ impl Asm {
             Inst::Syscall { .. } => self.code.extend_from_slice(&[0x0f, 0x05]),
             Inst::Jmp { target } => {
                 if next_block != Some(*target) {
-                    self.jump_to(&[0xe9], *target)
+                    self.jump_to(0xeb, &[0xe9], *target)
                 }
             }
-            Inst::Jcc { cc, target } => self.jump_to(&[0x0f, 0x80 + *cc as u8], *target),
+            Inst::Jcc { cc, target } => self.jump_to(0x70 + *cc as u8, &[0x0f, 0x80 + *cc as u8], *target),
             Inst::Ret { .. } => {
                 // Windows takes a return address on the first instruction of
                 // an epilogue for a frame being undone, whose handler it does
@@ -1377,13 +1432,14 @@ impl Asm {
                 _ => 0,
             };
             if n > 0 {
-                // Their length, wherever they are: every jump has 4 bytes
-                // of displacement.
+                // Their length, wherever they are: that of the comparison,
+                // and the jump has the form this writing gives it.
                 let mut probe = Asm::new(self.block_at.len());
-                for inst in &insts[i..i + n] {
+                for inst in &insts[i..i + n - 1] {
                     probe.emit(inst, frame, next_block);
                 }
-                if layout::crosses(self.code.len(), probe.code.len(), 32) {
+                let len = probe.code.len() + self.jump_len(&insts[i + n - 1], next_block);
+                if layout::crosses(self.code.len(), len, 32) {
                     self.nops(layout::padding(self.code.len(), 32));
                 }
             }
@@ -1391,12 +1447,32 @@ impl Asm {
         self.emit(&insts[i], frame, next_block);
     }
 
-    /// Patches the jumps once every block has its place.
-    pub fn finish(&mut self) {
-        for &(at, b) in &self.fixups {
-            let rel = self.block_at[b] as i64 - (at as i64 + 4);
-            self.code[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+    /// Patches the jumps once every block has its place; if a short jump
+    /// does not reach, gives [`Asm::long`] for the function to be written
+    /// again, with that jump long, and patches nothing.
+    pub fn finish(&mut self) -> Result<(), Vec<bool>> {
+        let rel = |f: &Fixup, block_at: &[usize]| block_at[f.block] as i64 - (f.at as i64 + if f.long { 4 } else { 1 });
+        let far: Vec<usize> = (self.fixups.iter())
+            .filter(|f| !f.long && i8::try_from(rel(f, &self.block_at)).is_err())
+            .map(|f| f.jump)
+            .collect();
+        if !far.is_empty() {
+            let mut long = std::mem::take(&mut self.long);
+            long.resize(self.jumps.max(long.len()), false);
+            for j in far {
+                long[j] = true;
+            }
+            return Err(long);
         }
+        for f in &self.fixups {
+            let rel = rel(f, &self.block_at);
+            if f.long {
+                self.code[f.at..f.at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
+            } else {
+                self.code[f.at] = rel as i8 as u8;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1453,13 +1529,19 @@ mod tests {
         let jump = [Inst::Jmp { target: 0 }];
         for before in 0..64 {
             for insts in [&pair[..], &jump[..]] {
-                for branches in [false, true] {
+                for (branches, long) in [(false, false), (true, false), (false, true), (true, true)] {
                     let mut asm = Asm::new(1);
+                    asm.long = vec![long];
                     asm.nops(before);
                     for i in 0..insts.len() {
                         asm.emit_in_block(insts, i, &frame, None, branches);
                     }
-                    let len = if insts.len() == 2 { 3 + 6 } else { 5 };
+                    let len = match (insts.len(), long) {
+                        (2, false) => 3 + 2,
+                        (2, true) => 3 + 6,
+                        (_, false) => 2,
+                        (_, true) => 5,
+                    };
                     let start = asm.code.len() - len;
                     if branches {
                         assert!(!layout::crosses(start, len, 32), "{before} {insts:?}");
@@ -1468,6 +1550,77 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A jump to a block takes the short form when it reaches (-128 to 127
+    /// bytes after its end), else the long one, after one more writing; a
+    /// jump that grows may make another one grow.
+    #[test]
+    fn short_jumps_where_they_reach() {
+        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0 };
+        // Block 0: `jmp` to block 2 (forward), block 1: `gap` bytes of NOPs,
+        // then `jne` back to block 0; block 2: `ret`.
+        let write = |gap: usize, long: Vec<bool>| {
+            let mut asm = Asm::new(3);
+            asm.long = long;
+            asm.start_block(0, false);
+            asm.emit(&Inst::Jmp { target: 2 }, &frame, None);
+            asm.start_block(1, false);
+            asm.nops(gap);
+            asm.emit(&Inst::Jcc { cc: Cc::Ne, target: 0 }, &frame, None);
+            asm.start_block(2, false);
+            asm.emit(&Inst::Ud2, &frame, None);
+            let done = asm.finish();
+            (asm, done)
+        };
+        let relax = |gap: usize| {
+            let mut long = vec![];
+            for writings in 1.. {
+                match write(gap, long) {
+                    (asm, Ok(())) => return (asm.code, writings),
+                    (_, Err(longer)) => long = longer,
+                }
+            }
+            unreachable!()
+        };
+        // jmp +gap+2 (eb), jne -(gap+4) (75).
+        let (code, writings) = relax(124);
+        assert_eq!(writings, 1);
+        assert_eq!((code[0], code[1], code[126], code[127]), (0xeb, 126, 0x75, (-128i8) as u8));
+        // The jump back no longer reaches, nor then the one forward:
+        // jne rel32 (0f 85), then jmp rel32 (e9).
+        let (code, writings) = relax(125);
+        assert_eq!(writings, 3, "{code:x?}");
+        let jne = 5 + 125;
+        assert_eq!(code[..5], [0xe9, 131, 0, 0, 0]);
+        assert_eq!(code[jne..jne + 6], [0x0f, 0x85, 0x78, 0xff, 0xff, 0xff]);
+        // jmp +125: short, jne -129 long.
+        let (code, writings) = relax(123);
+        assert_eq!((writings, code[0], code[1], code[125]), (1, 0xeb, 125, 0x75));
+    }
+
+    /// The jumps inside the pseudo-instructions are short, and reach.
+    #[test]
+    fn conversions_with_short_jumps() {
+        let r = Reg::phys;
+        for double in [false, true] {
+            for signed in [false, true] {
+                for bits in [8, 16, 32, 64] {
+                    let code = one(Inst::FToISat {
+                        double,
+                        signed,
+                        bits,
+                        dst: r(R15),
+                        src: r(XMM0 + 13),
+                        t1: r(R11),
+                        t2: r(XMM0 + 15),
+                    });
+                    assert!(code.len() < 140, "{double} {signed} {bits}: {}", code.len());
+                }
+            }
+            let code = one(Inst::CvtU64F { double, dst: r(XMM0 + 9), src: r(R12), tmp: r(R11) });
+            assert!(!code.windows(2).any(|w| w == [0x0f, 0x80 + Cc::S as u8]), "{code:x?}");
         }
     }
 

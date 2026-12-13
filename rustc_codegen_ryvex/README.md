@@ -328,7 +328,21 @@ measured in CPU time, the builds run in turn 21 times on the same machine,
 the median sieve went from 1.39 to 1.31 times LLVM's time with the loops
 aligned, and to 1.27 with the jumps too (two series: 1 431 to 1 348 and
 1 306 ms, 1 395 to 1 321 and 1 277 ms, quartiles within 1.5 %), while
-nbody, sort and words did not change beyond the noise. At -O0, where the constants of a long function were spilled
+nbody, sort and words did not change beyond the noise. Then RYVEX wrote
+its jumps with one byte of displacement where they reach (at every level)
+and put the cold blocks, those that only lead to a trap such as a failed
+bounds check, after the rest of each function from -O1 on (`cold` in
+the list of `RYVEX_ALIGN`): measured in
+CPU time, the builds run in turn 41 times, two series, the median sieve
+went from 1 271 and 1 268 ms (1.31 and 1.30 times LLVM's 970 and 974 ms)
+to 1 211 and 1 211 ms with the short jumps, and to 1 186 and 1 197 ms
+(1.22 and 1.23) with the cold blocks too; run by run, 4 % faster with the
+short jumps (37 and 39 runs of 41 faster) and 2.3 % more with the cold
+blocks (30 and 34 of 41). nbody, sort and words stay within the noise (the
+medians of the ratios run by run between 0.98 and 1.01, their upper quartiles
+at 1 or above). The code RYVEX writes for them is 0.3 to 3.4 KB
+smaller (the cold blocks give back 32 to 304 bytes of that: the jumps to
+them, at the end, are long). At -O0, where the constants of a long function were spilled
 and reloaded, the code of RYVEX runs 1 to 40 % faster (sort 10.1 s instead of
 13.4 to 17.4 s, words 2.4 to 2.5 s instead of 3.6 to 3.7 s, two runs of
 `bench/run.sh` with `RUNS=7`).
