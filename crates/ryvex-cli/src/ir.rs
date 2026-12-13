@@ -4,7 +4,7 @@
 //! `.jar`), compiled ahead of time: check, interpret, run in the JIT, compile
 //! to executables and objects.
 
-use ryvex_codegen::Target;
+use ryvex_codegen::{Arch, Os, Target};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -83,6 +83,7 @@ at one moment may take (256m by default, 1g at most; k, m and g are accepted).
   ryvex ir predict FILE          which functions a build would compile again, and why
                [--target ARCH] [-O0|-O1|-O2] [--cache POLICY]
   ryvex ir bench FILE [--runs N] time the interpreter, the JIT and the native executable
+                                 of this machine (Linux; the JIT on x86-64 and AArch64)
                [--link-opt...]   and the executable of the binary optimizer (below)
   ryvex ir tune FILE [OPTIONS]   search the pipeline of passes that makes FILE fastest
                [--target T] [--budget N|--time S] [--runs R] [--seed N] [--size] [-o OUT]
@@ -106,8 +107,8 @@ its callers compiled again; refused when its address is taken.
 
 The bytes of a value in memory are in the order of the target: s390x,
 mips64, ppc64 and sparc64 are big-endian, every other target little-endian.
-run, opt and build follow --target, and this host without it; jit is that of
-this host, bench and debug those of x86-64. The memory of a WebAssembly module
+run, opt and build follow --target, and this host without it; jit and bench
+are those of this host, debug that of x86-64. The memory of a WebAssembly module
 stays little-endian: for a big-endian target its loads and stores reverse the
 bytes.
 
@@ -1006,7 +1007,8 @@ pub(crate) fn time_runs(command: impl Fn() -> std::process::Command, runs: usize
 }
 
 /// Times each way RYVEX runs a program: the interpreter, the JIT, and a
-/// native executable (written in a directory destroyed at the end).
+/// native executable for the architecture of this machine (written in a
+/// directory destroyed at the end).
 fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     use std::time::Instant;
     let level = take_level(&mut args, ryvex_opt::Level::O2);
@@ -1020,6 +1022,17 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         }
     }
     let runs = runs.max(1);
+    // The executables are those of this machine, which runs them.
+    let arch = match Target::host() {
+        Some(Target { arch, os: Os::Linux, .. }) if arch != Arch::Wasm32 => arch,
+        _ => {
+            return Err(format!(
+                "ryvex ir bench runs Linux executables, and this machine is {} {}",
+                std::env::consts::ARCH,
+                std::env::consts::OS
+            ));
+        }
+    };
     let t = Instant::now();
     let m = read(file)?;
     let parse_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -1031,7 +1044,7 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let interp: Vec<(f64, i64)> = (0..runs)
         .map(|_| {
             let t = Instant::now();
-            let out = ryvex_ir::interp::run(&m, "main", &[], u64::MAX).map_err(|e| e.message)?;
+            let out = ryvex_ir::interp::run_in(arch.data_layout(), &m, "main", &[], u64::MAX).map_err(|e| e.message)?;
             Ok((t.elapsed().as_secs_f64() * 1e3, out.code))
         })
         .collect::<Result<_, String>>()?;
@@ -1040,9 +1053,8 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         ryvex_cache::Ephemeral::create(&ryvex_cache::Home::locate(), "bench", std::time::Duration::from_secs(3600))
             .map_err(|e| e.to_string())?;
     let t = Instant::now();
-    // The executables are those of x86-64.
     let mut opt = m.clone();
-    ryvex_opt::optimize_for(&mut opt, level, ryvex_codegen::Arch::X86_64.byte_order());
+    ryvex_opt::optimize_for(&mut opt, level, arch.data_layout());
     let opt_ms = t.elapsed().as_secs_f64() * 1e3;
     let mut levels: Vec<(&ryvex_ir::Module, f64, &str, Option<ryvex_codegen::linkopt::Options>)> =
         if level == ryvex_opt::Level::O0 {
@@ -1052,7 +1064,7 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         };
     // The same executable, through the binary optimizer of the linker.
     if let Some(request) = &link {
-        let options = crate::linkopt::options_for(request, &opt, ryvex_codegen::Arch::X86_64.data_layout())?;
+        let options = crate::linkopt::options_for(request, &opt, arch.data_layout())?;
         levels.push((&opt, opt_ms, "link-opt", Some(options)));
     }
     for (i, (module, before, name, options)) in levels.into_iter().enumerate() {
@@ -1063,7 +1075,7 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             _ => name.to_string(),
         };
         let t = Instant::now();
-        let compile = || crate::targets::compile(module, ryvex_codegen::Arch::X86_64, false).map_err(|e| e.0);
+        let compile = || crate::targets::compile(module, arch, false).map_err(|e| e.0);
         let exe = match options {
             Some(options) => {
                 let (exe, reports) = ryvex_codegen::linkopt::with(options, compile);
@@ -1077,11 +1089,14 @@ fn bench(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         std::fs::write(&path, &exe).map_err(|e| e.to_string())?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-        let timed = time_runs(|| std::process::Command::new(&path), runs)?;
+        let timed = time_runs(|| std::process::Command::new(&path), runs)
+            .map_err(|e| format!("cannot run the executable of {} {}: {e}", arch.name(), path.display()))?;
         rows.push((format!("native {name}"), compile_ms, median(timed.times), timed.code));
     }
     let m = &opt;
-    if main.ret.is_none_or(|t| t.is_int()) {
+    // The JIT runs on x86-64 and on AArch64 Linux; elsewhere its row is left
+    // out.
+    if main.ret.is_none_or(|t| t.is_int()) && ryvex_jit::host_supported() {
         let t = Instant::now();
         let jit = ryvex_jit::Jit::new(m).map_err(|e| e.0)?;
         let jit_ms = opt_ms + t.elapsed().as_secs_f64() * 1e3;
