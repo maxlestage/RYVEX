@@ -70,6 +70,8 @@ pub fn runner(arch: Arch) -> Option<Option<&'static str>> {
         Arch::Mips64el => "qemu-mips64el",
         Arch::Mips64 => "qemu-mips64",
         Arch::S390x => "qemu-s390x",
+        Arch::Ppc64 => "qemu-ppc64",
+        Arch::Sparc64 => "qemu-sparc64",
         Arch::X86_64 => "qemu-x86_64",
         _ => return None,
     };
@@ -175,6 +177,8 @@ pub fn executable(m: &Module, arch: Arch) -> Vec<u8> {
         Arch::Ppc64le => ryvex_ppc64::compile_executable(m),
         Arch::Mips64el | Arch::Mips64 => ryvex_mips64::compile_executable_in(arch.byte_order(), m),
         Arch::S390x => ryvex_s390x::compile_executable(m),
+        Arch::Ppc64 => ryvex_ppc64::compile_executable_in(arch.byte_order(), m),
+        Arch::Sparc64 => ryvex_sparc64::compile_executable(m),
         _ => panic!("no executables of {} in these tests", arch.name()),
     };
     r.unwrap_or_else(|e| panic!("{}: {e}", arch.name()))

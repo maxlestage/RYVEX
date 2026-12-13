@@ -16,9 +16,10 @@
 //! [`ryvex_codegen::threads`] a module that starts threads calls: the
 //! thread pointer is `r13`, the system calls those of PowerPC64 Linux,
 //! whose errors come back with the summary overflow bit of `cr0` and are
-//! made negative here. [`crate::compile_executable`] adds those the module
-//! calls, for `ppc64le` only (the threads of big-endian PowerPC64 are not
-//! tested and are refused).
+//! made negative here. [`crate::compile_executable`] and
+//! [`crate::compile_executable_in`] add those the module calls, for
+//! `ppc64le` and for big-endian `ppc64` (ELFv2, whose executables RYVEX
+//! links; ELFv1 objects have no threads).
 //!
 //! As the rest of the backend, each function exists for both byte orders:
 //! the one without a parameter is for `ppc64le`.

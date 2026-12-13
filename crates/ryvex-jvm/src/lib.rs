@@ -244,12 +244,13 @@
 //! `BigInteger.parallelMultiply`, `ForkJoinTask.fork`), is translated for
 //! several threads; the import finds it by itself.
 //! Each `Thread` is a thread of Linux, made with `clone` without a C
-//! library, on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and
-//! s390x (natively on x86-64; the others under the user mode of `qemu` in
-//! the tests, the only place they have run); the linking of such a module
-//! for another target is refused with a message. What a thread has of its own, the collector
-//! that stops them all at safepoints, the monitors and the order of
-//! memory are described in the module `threads`:
+//! library, on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE,
+//! and BE with ELFv2), s390x, MIPS64 (both byte orders) and SPARC64
+//! (natively on x86-64; the others under the user mode of `qemu` in the
+//! tests, the only place they have run); the linking of such a module for
+//! another target is refused with a message. What a thread has of its
+//! own, the collector that stops them all at safepoints, the monitors and
+//! the order of memory are described in the module `threads`:
 //!
 //! - `synchronized` methods and blocks, `Object.wait`, `notify`,
 //!   `notifyAll`, `Thread.join`, `sleep`, `interrupt`, `yield`,
@@ -317,8 +318,10 @@
 //! (their results in `java` are those of code of the machine; without a
 //! JDK, `StrictMath` has none either), input (`System.in`), files,
 //! threads on targets other than x86-64, AArch64, RISC-V 64, LoongArch64,
-//! PowerPC64 LE and s390x Linux (the linking of the module refuses them), reflection, and `switch` patterns over
-//! enum constants or primitive values (`SwitchBootstraps.enumSwitch`).
+//! PowerPC64 (LE, and BE with ELFv2), s390x, MIPS64 and SPARC64 Linux
+//! (the linking of the module refuses them), reflection, and `switch`
+//! patterns over enum constants or primitive values
+//! (`SwitchBootstraps.enumSwitch`).
 //! Without a JDK, `String.format`, `split`, streams, regular
 //! expressions and `Double.parseDouble` are absent too.
 //! `Class.forName` is translated for a name that is a constant (the class

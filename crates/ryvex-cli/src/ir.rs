@@ -50,7 +50,8 @@ StrictMath, java.util.Random, the atomic and concurrent classes, the executors,
 ForkJoinPool and CompletableFuture, Double.parseDouble) is compiled from the
 classes of the JDK of this machine, that of the javac of the PATH or else of JAVA_HOME, or the one --jdk DIR names: JDK 21
 and 25, with their jmods. Threads, and the pools behind parallel streams, run on
-the Linux of x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and s390x.
+the Linux of x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE, and BE in
+ELFv2), s390x, MIPS64 (both byte orders) and SPARC64.
 What cannot be compiled (reflection, weak references, and Math.sin, exp, log
 and pow, which java computes with machine code) is refused with the method and
 the way the program reaches it. The classes next to a .class file are read with

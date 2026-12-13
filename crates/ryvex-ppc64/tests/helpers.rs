@@ -1,7 +1,8 @@
 //! The machine-code helpers of `ryvex_ppc64::helpers`: their words compared
 //! with what `llvm-mc` assembles from their text, for both byte orders, then
-//! in programs run under `qemu-ppc64le`: the atomic operations at every
-//! size, and thread-local variables in an executable linked by `ld.lld`.
+//! in programs run under `qemu-ppc64le` and `qemu-ppc64`: the atomic
+//! operations at every size in both byte orders, and thread-local variables
+//! in an executable linked by `ld.lld`.
 //! Each part is skipped, with a message, when its tool is not there.
 
 use ryvex_codegen::Backend;
@@ -38,13 +39,18 @@ fn have(tool: &str) -> bool {
 
 /// Runs an executable under qemu.
 fn run(path: &Path) -> Output {
+    run_with(QEMU, path)
+}
+
+/// Runs an executable under the qemu given.
+fn run_with(qemu: &str, path: &Path) -> Output {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Another test may fork while this file is still open for writing:
     // running it then fails with ETXTBSY for a moment.
     let mut tries = 0;
     loop {
-        match Command::new(QEMU).arg(path).output() {
+        match Command::new(qemu).arg(path).output() {
             Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -138,8 +144,10 @@ fn quote(bytes: &[u8]) -> String {
 /// loads, stores, swaps, adds, compares and swaps with a wrong then with the
 /// right expected value, and writes the cell and what each call returned;
 /// with what it must write. The operands have bits set above their size,
-/// which the helpers must not read.
-fn atomic_program(size: u32, offset: usize) -> (String, Vec<u8>) {
+/// which the helpers must not read. What is written is in the byte order
+/// of the target.
+fn atomic_program(order: ByteOrder, size: u32, offset: usize) -> (String, Vec<u8>) {
+    let n = size as usize;
     let mask = if size == 8 { u64::MAX } else { (1u64 << (8 * size)) - 1 };
     let junk = !mask & 0xdead_beef_0000_0000;
     let [c1, c2, c3, c4, c5] = [
@@ -151,27 +159,27 @@ fn atomic_program(size: u32, offset: usize) -> (String, Vec<u8>) {
     ];
     // What the helpers do, on a copy of the cell.
     let mut cell = CELL;
-    let read = |cell: &[u8; 16]| {
+    let read = |cell: &[u8; 16]| order.read(&cell[offset..offset + n]);
+    let write = |cell: &mut [u8; 16], x: u64| order.write(x & mask, &mut cell[offset..offset + n]);
+    let bytes = |x: u64| {
         let mut b = [0u8; 8];
-        b[..size as usize].copy_from_slice(&cell[offset..offset + size as usize]);
-        u64::from_le_bytes(b)
-    };
-    let write = |cell: &mut [u8; 16], x: u64| {
-        cell[offset..offset + size as usize].copy_from_slice(&x.to_le_bytes()[..size as usize]);
+        order.write(x, &mut b);
+        b
     };
     let mut out = vec![];
-    out.extend(read(&cell).to_le_bytes()); // load
+    out.extend(bytes(read(&cell))); // load
     write(&mut cell, c1); // store
-    out.extend(read(&cell).to_le_bytes()); // swap
+    out.extend(bytes(read(&cell))); // swap
     write(&mut cell, c2);
-    out.extend(read(&cell).to_le_bytes()); // add
+    out.extend(bytes(read(&cell))); // add
     write(&mut cell, c2.wrapping_add(c3));
     let now = read(&cell);
     let wrong = now ^ 1;
-    out.extend(now.to_le_bytes()); // a compare-and-swap that fails
-    out.extend(0u64.to_le_bytes());
-    out.extend(now.to_le_bytes()); // one that succeeds
-    out.extend(1u64.to_le_bytes());
+    out.extend(bytes(now)); // a compare-and-swap that fails
+    // The second result of a compare-and-swap is stored as one byte.
+    out.extend([0; 8]);
+    out.extend(bytes(now)); // one that succeeds
+    out.extend([1, 0, 0, 0, 0, 0, 0, 0]);
     write(&mut cell, c5);
     let mut want = cell.to_vec();
     want.extend(out);
@@ -231,28 +239,36 @@ b0:
     (text, want)
 }
 
-/// Every operation at every size, at every place of an aligned word: the
-/// bytes around a value of 1 or 2 bytes stay as they are.
+/// Every operation at every size, at every place of an aligned word, in
+/// both byte orders: the bytes around a value of 1 or 2 bytes stay as they
+/// are. The executable of `ppc64le` is linked here with the helpers; that
+/// of `ppc64` gets those the module calls from `compile_executable_in`.
 #[test]
 fn atomic_operations() {
-    for size in [1u32, 2, 4, 8] {
-        for offset in (0..8).step_by(size as usize) {
-            let name = format!("atomic{size}at{offset}");
-            let (text, want) = atomic_program(size, offset);
-            let m = parse::module(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let mut obj = ryvex_ppc64::Ppc64.compile(&m).unwrap();
-            obj.functions.insert(0, ryvex_ppc64::start(true));
-            obj.functions.extend(Atomic::ALL.map(|op| atomic(op, size)));
-            let exe = ryvex_codegen::elf::link_executable(&[obj], "_start").unwrap();
-            if !have(QEMU) {
-                return;
+    for (order, qemu) in [(ByteOrder::Little, QEMU), (ByteOrder::Big, "qemu-ppc64")] {
+        if !have(qemu) {
+            continue;
+        }
+        for size in [1u32, 2, 4, 8] {
+            for offset in (0..8).step_by(size as usize) {
+                let name = format!("atomic{size}at{offset}-{order:?}");
+                let (text, want) = atomic_program(order, size, offset);
+                let m = parse::module(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let exe = if order == ByteOrder::Little {
+                    let mut obj = ryvex_ppc64::Ppc64.compile(&m).unwrap();
+                    obj.functions.insert(0, ryvex_ppc64::start(true));
+                    obj.functions.extend(Atomic::ALL.map(|op| atomic(op, size)));
+                    ryvex_codegen::elf::link_executable(&[obj], "_start").unwrap()
+                } else {
+                    ryvex_ppc64::compile_executable_in(order, &m).unwrap_or_else(|e| panic!("{name}: {e}"))
+                };
+                let dir = TempDir::new(&name);
+                let path = dir.0.join(&name);
+                std::fs::write(&path, exe).unwrap();
+                let out = run_with(qemu, &path);
+                assert_eq!(out.status.code(), Some(0), "{name}: {:?}", out.status);
+                assert_eq!(out.stdout, want, "{name}");
             }
-            let dir = TempDir::new(&name);
-            let path = dir.0.join(&name);
-            std::fs::write(&path, exe).unwrap();
-            let out = run(&path);
-            assert_eq!(out.status.code(), Some(0), "{name}: {:?}", out.status);
-            assert_eq!(out.stdout, want, "{name}");
         }
     }
 }

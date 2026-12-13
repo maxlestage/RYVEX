@@ -34,6 +34,7 @@
 //! is `$sp` at the entry, then `$fp`; a call covers its delay slot, and a
 //! landing block finds the exception in a0 and the selector in a1.
 
+pub mod helpers;
 pub mod inst;
 pub mod lower;
 
@@ -342,7 +343,8 @@ pub fn start_in(order: ByteOrder, main_returns: bool) -> CompiledFunction {
     CompiledFunction { name: START.into(), linkage: Linkage::Export, code: asm.code, relocs: asm.relocs, align: 4 }
 }
 
-/// Compiles a module that defines `main` into a static Linux executable.
+/// Compiles a module that defines `main` into a static Linux executable,
+/// with the functions of [`helpers`] it calls (those of threads).
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     compile_executable_in(ByteOrder::Little, module)
 }
@@ -356,6 +358,7 @@ pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8
     let arch = if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el };
     let mut obj = object(arch, &module)?;
     obj.functions.insert(0, start_in(order, returns));
+    helpers::add_needed(order, &module, &mut obj)?;
     ryvex_codegen::elf::link_executable(&[obj], START)
 }
 

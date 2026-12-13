@@ -35,6 +35,7 @@
 //! covers its delay slot, and a landing block finds the exception in `%i0`
 //! and the selector in `%i1`, as libgcc writes them into its window.
 
+pub mod helpers;
 pub mod inst;
 pub mod lower;
 
@@ -298,7 +299,8 @@ pub fn start(main_returns: bool) -> CompiledFunction {
     CompiledFunction { name: "_start".into(), linkage: Linkage::Export, code: asm.code, relocs: asm.relocs, align: 4 }
 }
 
-/// Compiles a module that defines `main` into a static Linux executable.
+/// Compiles a module that defines `main` into a static Linux executable,
+/// with the functions of [`helpers`] it calls (those of threads).
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut module = module.clone();
     ryvex_codegen::runtime::link_into(&mut module)?;
@@ -306,6 +308,7 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let returns = main.ret.is_some();
     let mut obj = Sparc64.compile(&module)?;
     obj.functions.insert(0, start(returns));
+    helpers::add_needed(&module, &mut obj)?;
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
 

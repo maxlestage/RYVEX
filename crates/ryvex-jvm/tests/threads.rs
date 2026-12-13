@@ -1,13 +1,14 @@
 //! Programs that start threads, against `java`: they run as executables
 //! of x86-64 on this machine and of AArch64, RISC-V 64, LoongArch64,
-//! PowerPC64 LE and s390x under their `qemu` (`qemu-aarch64`,
-//! `qemu-riscv64`, `qemu-loongarch64`, `qemu-ppc64le`, `qemu-s390x`) where
-//! it is installed, unoptimized and optimized, each several times, as the
-//! order in which threads run changes from run to run. Their output does
-//! not depend on that order. The user mode of qemu runs the threads of
-//! the program as threads of this machine, so that they do run at the
-//! same time. The interpreter has no threads: a module that starts some
-//! does not run there.
+//! PowerPC64 LE and BE, s390x, MIPS64 in both byte orders and SPARC64
+//! under their `qemu` (`qemu-aarch64`, `qemu-riscv64`, `qemu-loongarch64`,
+//! `qemu-ppc64le`, `qemu-ppc64`, `qemu-s390x`, `qemu-mips64el`,
+//! `qemu-mips64`, `qemu-sparc64`) where it is installed, unoptimized and
+//! optimized, each several times, as the order in which threads run
+//! changes from run to run. Their output does not depend on that order.
+//! The user mode of qemu runs the threads of the program as threads of
+//! this machine, so that they do run at the same time. The interpreter
+//! has no threads: a module that starts some does not run there.
 //!
 //! The JDK is the one of the `javac` of the `PATH` (see `jdk.rs`).
 
@@ -46,7 +47,7 @@ fn has_threads(m: &ryvex_ir::Module) -> bool {
 }
 
 /// The targets whose executables run threads, or those of them that
-/// `RYVEX_THREAD_TARGETS` names (`riscv64,s390x`), for a look at one.
+/// `RYVEX_THREAD_TARGETS` names (`riscv64,sparc64`), for a look at one.
 fn targets() -> Vec<Arch> {
     let only = std::env::var("RYVEX_THREAD_TARGETS").ok();
     ryvex_codegen::threads::ARCHES
@@ -179,10 +180,10 @@ fn parallel_streams() {
     threaded("ThreadsParallel", 32 << 20);
 }
 
-/// A module that starts threads is linked for x86-64, AArch64, RISC-V 64,
-/// LoongArch64, PowerPC64 LE and s390x Linux only: the other targets
-/// refuse it with a message, the executables of the other backends as the
-/// objects of every target.
+/// A module that starts threads is linked for the Linux of x86-64,
+/// AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE, and BE with ELFv2),
+/// s390x, MIPS64 and SPARC64 only: the other targets refuse it with a
+/// message, and so do the objects of every target.
 #[test]
 fn other_targets_refuse_threads() {
     use ryvex_codegen::{Os, Target};
@@ -191,29 +192,19 @@ fn other_targets_refuse_threads() {
     let dir = TempDir::new("refusals");
     let classes = parse(&javac(&dir, &[(&format!("{name}.java"), &source(name))]));
     let m = import_with(&classes, name, &Options::default(), Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let only =
-        "which RYVEX supports on Linux only, for x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and s390x";
-    let results = [
-        (Arch::Mips64el, ryvex_mips64::compile_executable_in(Arch::Mips64el.byte_order(), &m)),
-        (Arch::Mips64, ryvex_mips64::compile_executable_in(Arch::Mips64.byte_order(), &m)),
-        (Arch::Ppc64, ryvex_ppc64::compile_executable_in(Arch::Ppc64.byte_order(), &m)),
-    ];
-    for (arch, r) in results {
-        let e = r.err().unwrap_or_else(|| panic!("{}: the module was linked", arch.name())).to_string();
-        assert!(e.contains(only) && e.contains("__ryvex_"), "{}: {e}", arch.name());
-    }
+    let only = format!("which RYVEX supports on Linux only, for {}", ryvex_codegen::threads::NAMES);
     let others = [
-        (Arch::X86_64, Os::Macos),
-        (Arch::Aarch64, Os::Windows),
-        (Arch::Wasm32, Os::Linux),
-        (Arch::Mips64el, Os::Linux),
-        (Arch::Ppc64, Os::Linux),
-        (Arch::Sparc64, Os::Linux),
-        (Arch::Riscv32, Os::Linux),
+        Target::new(Arch::X86_64, Os::Macos),
+        Target::new(Arch::Aarch64, Os::Windows),
+        Target::new(Arch::Wasm32, Os::Linux),
+        Target::PPC64_ELFV1,
+        Target::new(Arch::I686, Os::Linux),
+        Target::new(Arch::Riscv32, Os::Linux),
+        Target::new(Arch::Armv7, Os::Linux),
     ];
-    for (arch, os) in others {
-        let e = ryvex_codegen::threads::check(&m, Target::new(arch, os), true).unwrap_err().to_string();
-        assert!(e.contains(only), "{}: {e}", Target::new(arch, os).name());
+    for target in others {
+        let e = ryvex_codegen::threads::check(&m, target, true).unwrap_err().to_string();
+        assert!(e.contains(&only) && e.contains(&format!("not on {}", target.name())), "{}: {e}", target.name());
     }
     let e = ryvex_codegen::threads::check(&m, Target::new(Arch::X86_64, Os::Linux), false).unwrap_err().to_string();
     assert!(e.contains("not an object file"), "{e}");
