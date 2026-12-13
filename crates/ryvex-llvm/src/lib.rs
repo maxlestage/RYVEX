@@ -64,7 +64,9 @@
 //! backends for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,
 //! PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7 write the tables the
 //! unwinder of the system reads (on ARMv7, those of the exception handling
-//! ABI of ARM). On Windows x86-64, the exceptions are those of MinGW
+//! ABI of ARM); those for macOS on x86-64 and arm64, the tables of Mach-O
+//! (`__compact_unwind`, `__gcc_except_tab`, the personality through the
+//! global offset table). On Windows x86-64, the exceptions are those of MinGW
 //! (`x86_64-w64-mingw32`, personality `__gxx_personality_seh0`): the
 //! unwinding information of a function names that handler, which reads the
 //! tables of the Itanium ABI that follow it. The funclets of the Microsoft

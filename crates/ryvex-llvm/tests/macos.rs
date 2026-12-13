@@ -445,3 +445,66 @@ fn programs_of_the_c_library_link_for_macos() {
         refused.len()
     );
 }
+
+/// `tests/cpp/exceptions/noheader.cpp` (classes thrown and caught,
+/// destructors on the way, `noexcept`) for macOS on both architectures:
+/// the IR of clang++ imported and compiled by RYVEX, without and with its
+/// optimizer. The object has the tables clang++ writes for the same file:
+/// the same functions have language-specific data, with the same
+/// personality, and the types they catch are reached through the global
+/// offset table; every function unwinds by its compact encoding. Linked by
+/// `ld64.lld`, `__unwind_info` names the personality once, by an entry of
+/// `__got`, and gives every function with data the place of its data. No
+/// exception is thrown: nothing runs on macOS here.
+#[test]
+fn cpp_exception_tables_for_macos() {
+    if !have("clang++") || !have("llvm-objdump") {
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cpp/exceptions/noheader.cpp");
+    let dir = TempDir::new("cpp-exceptions");
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        for level in ["-O0", "-O2"] {
+            let name = format!("{}{level}", arch.name());
+            let (ll, theirs) = (dir.0.join(format!("{name}.ll")), dir.0.join(format!("{name}-clang.o")));
+            let target = format!("--target={}-apple-macos13", support::clang_arch(arch));
+            for (flags, out) in [(&["-S", "-emit-llvm"][..], &ll), (&["-c"][..], &theirs)] {
+                let run = Command::new("clang++")
+                    .args([target.as_str(), level, "-fno-stack-protector"])
+                    .args(flags)
+                    .arg(&src)
+                    .arg("-o")
+                    .arg(out)
+                    .output()
+                    .unwrap();
+                assert!(run.status.success(), "clang++ {name}: {}", String::from_utf8_lossy(&run.stderr));
+            }
+            let theirs = support::exceptions(&std::fs::read(&theirs).unwrap());
+            for optimize in [false, true] {
+                let m = imported(&std::fs::read(&ll).unwrap(), arch, optimize)
+                    .unwrap_or_else(|e| panic!("{name} (optimized: {optimize}): {e}"));
+                let obj = object(&m.module, &m.variadic, arch);
+                let file = ryvex_codegen::write_object(&obj).unwrap();
+                let ours = support::exceptions(&file);
+                assert_eq!(ours.personalities, theirs.personalities, "{name}");
+                assert_eq!(ours.type_relocs, theirs.type_relocs, "{name}");
+                assert_eq!(ours.sections, theirs.sections, "{name}");
+                // The functions of clang++ are those of the module as imported.
+                if !optimize {
+                    assert_eq!(ours.guarded, theirs.guarded, "{name}");
+                }
+                let exe = support::have_linker().then(|| {
+                    support::Linked::new(
+                        ryvex_codegen::ld64::link_executable(arch, std::slice::from_ref(&file)).unwrap(),
+                    )
+                });
+                support::check_object_unwinding(arch, &obj, &file, exe.as_ref());
+                let Some(exe) = exe else { continue };
+                let unwind = exe.unwind_info();
+                assert_eq!(unwind.personalities.len(), 1, "{name}");
+                assert_eq!(exe.section_of(exe.image_base() + unwind.personalities[0] as u64), Some("__got"));
+                assert_eq!(unwind.lsdas.len(), ours.guarded.len(), "{name}");
+            }
+        }
+    }
+}

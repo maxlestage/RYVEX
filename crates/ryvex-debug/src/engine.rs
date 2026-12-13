@@ -119,7 +119,9 @@ impl Memory {
                 let value = target.wrapping_add(r.addend as u64);
                 match r.form {
                     ryvex_ir::RelocForm::Abs64 => mem.write(place, &value.to_le_bytes()),
-                    ryvex_ir::RelocForm::Rel32 => mem.write(place, &(value.wrapping_sub(place) as u32).to_le_bytes()),
+                    ryvex_ir::RelocForm::Rel32 | ryvex_ir::RelocForm::GotRel32 => {
+                        mem.write(place, &(value.wrapping_sub(place) as u32).to_le_bytes())
+                    }
                     ryvex_ir::RelocForm::Abs32 | ryvex_ir::RelocForm::ImageRel32 => {
                         mem.write(place, &(value as u32).to_le_bytes())
                     }

@@ -40,6 +40,7 @@ pub mod layout;
 pub mod ld64;
 pub mod linkopt;
 pub mod macho;
+pub mod macho_unwind;
 pub mod msvcrt;
 pub mod pe;
 pub mod pic;

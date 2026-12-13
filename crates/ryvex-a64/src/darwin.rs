@@ -11,14 +11,20 @@
 //!   global offset table: the symbol may be in another image (libSystem).
 //! - `sys` operations call libSystem, and the program starts at `main` (see
 //!   [`ryvex_codegen::darwin`]).
+//! - The unwinding tables are those of Mach-O ([`ryvex_codegen::macho_unwind`]):
+//!   an entry of compact unwinding information per function. Its frame is
+//!   one the `FRAME` mode describes: the registers it saves are right below
+//!   the x29 and x30 of the frame, by pairs, in the order of the encoding
+//!   ([`saved_registers`]).
 //!
 //! The address of a result returned in memory travels in x8, as the `sret`
 //! flag of the IR says. Narrow integers are kept zero-extended in registers:
 //! that is what the convention asks of the caller for unsigned types; a
 //! front-end passes a signed `char` or `short` as a sign-extended `i32`.
 
+use crate::inst::V0;
 use crate::lower::Conv;
-use crate::{A64, compile_function_for};
+use crate::{A64, compile_function_unwind};
 use ryvex_codegen::{Arch, Backend, Error, Object, Os, Result, ld64, macho};
 use ryvex_ir::Module;
 use std::collections::{HashMap, HashSet};
@@ -111,6 +117,37 @@ impl Variadic {
     }
 }
 
+/// The pairs of registers a compact encoding of the `FRAME` mode saves, in
+/// its order: x19 and x20 right below x29, then x21 and x22... x27 and x28,
+/// then d8 and d9... d14 and d15.
+const PAIRS: [(u8, u8); 9] = [
+    (19, 20),
+    (21, 22),
+    (23, 24),
+    (25, 26),
+    (27, 28),
+    (V0 + 8, V0 + 9),
+    (V0 + 10, V0 + 11),
+    (V0 + 12, V0 + 13),
+    (V0 + 14, V0 + 15),
+];
+
+/// The registers a function saves, given those it writes of the ones its
+/// caller keeps, from the lowest address up: by whole pairs, as a compact
+/// encoding describes them, the first of the first pair at the top (right
+/// below x29). A register written makes its partner saved too: it costs
+/// the room of one register, and what is saved and read back unchanged.
+pub fn saved_registers(written: &[u8]) -> Vec<u8> {
+    let mut down = vec![];
+    for (first, second) in PAIRS {
+        if written.contains(&first) || written.contains(&second) {
+            down.extend([first, second]);
+        }
+    }
+    down.reverse();
+    down
+}
+
 /// Compiles a module for macOS. `variadic` names the functions with variable
 /// arguments it calls; those the module defines itself are called as the IR
 /// declares them.
@@ -122,12 +159,16 @@ pub fn compile(module: &Module, variadic: &Variadic) -> Result<Object> {
     // The code of each function is kept between builds, under a key that
     // includes the table of the functions with variable arguments.
     let reuse = ryvex_codegen::reuse::Reuse::with_context(&module, "aarch64-macos", variadic.to_bytes());
-    let functions = module
+    let (functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
-        .map(|f| reuse.plain(f, || compile_function_for(f, conv)))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: module.data.clone() })
+        .map(|f| reuse.unwinding(f, || compile_function_unwind(f, conv, &|_| false)))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let mut data = module.data.clone();
+    data.extend(ryvex_codegen::macho_unwind::tables(Arch::Aarch64, &functions, &unwind)?);
+    Ok(Object { arch: Arch::Aarch64, os: Os::Macos, functions, data })
 }
 
 /// Compiles a module that defines `main` into an executable for macOS on

@@ -253,7 +253,7 @@ fn swift_convention_and_other_requests_are_refused() {
 
 /// A function that unwinds is compiled for Linux on x86-64, AArch64,
 /// RISC-V 64, LoongArch64, PowerPC64, MIPS64, s390x, SPARC64, i686 and
-/// ARMv7, and for Windows on x86-64.
+/// ARMv7, for Windows on x86-64 and for macOS.
 #[test]
 fn unwinding_is_refused() {
     let m = parse::module(include_str!("../../ryvex-ir/tests/unwind.ry-ir")).unwrap();
@@ -261,7 +261,7 @@ fn unwinding_is_refused() {
     assert!(
         e.0.contains(
             "unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, s390x, \
-             SPARC64, i686 and ARMv7, and for Windows on x86-64, not for WebAssembly"
+             SPARC64, i686 and ARMv7, for Windows on x86-64 and for macOS, not for WebAssembly"
         ),
         "{}",
         e.0

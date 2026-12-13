@@ -540,6 +540,8 @@ pub fn data_reloc_kind(form: ryvex_ir::RelocForm) -> RelocKind {
         ryvex_ir::RelocForm::Prel31 => RelocKind::ArmPrel31,
         ryvex_ir::RelocForm::Needs => RelocKind::ArmNone,
         ryvex_ir::RelocForm::ImageRel32 => RelocKind::ImageRel32,
+        // The unwinding tables of Mach-O, which an ELF file never holds.
+        ryvex_ir::RelocForm::GotRel32 => RelocKind::GotPcRel32,
     }
 }
 

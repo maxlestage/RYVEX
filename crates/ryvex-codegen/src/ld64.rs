@@ -4,7 +4,15 @@
 //! executables: those hold what the loader of macOS wants (the bindings to
 //! libSystem, a signature on Apple Silicon), which `ld64.lld` writes on any
 //! system. No SDK of macOS is needed: the linker only has to know which
-//! symbols libSystem gives, and reads them from a text stub written here.
+//! symbols libSystem gives, and reads them from a text stub written here;
+//! those of the C++ runtime (`___gxx_personality_v0`, `___cxa_*`, the
+//! mangled names), from a stub of libc++, which re-exports libc++abi.
+//!
+//! The linker also builds `__TEXT,__unwind_info`, the table the unwinder of
+//! macOS reads, from the entries of `__LD,__compact_unwind` of the objects
+//! (see [`crate::macho_unwind`]): their encodings in pages, the
+//! personalities through `__got`, the language-specific data; it keeps
+//! `__TEXT,__eh_frame` for the functions in the `DWARF` mode.
 
 use crate::macho::{self, CPU_TYPE_ARM64, CPU_TYPE_X86_64};
 use crate::{Arch, Error, Result};
@@ -50,7 +58,26 @@ fn arch_name(arch: Arch) -> Result<&'static str> {
 /// when the program is loaded.
 pub fn libsystem_stub(symbols: &[String]) -> String {
     // The linker itself asks for the function that binds symbols lazily.
-    let mut all: Vec<&str> = symbols.iter().map(|s| s.as_str()).chain(["dyld_stub_binder"]).collect();
+    let all: Vec<&str> = symbols.iter().map(|s| s.as_str()).chain(["dyld_stub_binder"]).collect();
+    text_stub("/usr/lib/libSystem.B.dylib", all)
+}
+
+/// Whether a symbol is one of the C++ runtime of macOS, in libc++ or in
+/// libc++abi (which libc++ re-exports), not in libSystem: the personality,
+/// the functions of the C++ ABI and every mangled name. `_Unwind_Resume`
+/// is in libSystem, whose libunwind it re-exports.
+pub fn in_libcxx(symbol: &str) -> bool {
+    symbol.starts_with("__Z") || symbol.starts_with("___cxa_") || symbol == "___gxx_personality_v0"
+}
+
+/// A text stub of libc++ (`libc++.tbd`) that exports `symbols`.
+pub fn libcxx_stub(symbols: &[String]) -> String {
+    text_stub("/usr/lib/libc++.1.dylib", symbols.iter().map(|s| s.as_str()).collect())
+}
+
+/// A text stub (`.tbd`, version 4) of the library `install_name` for both
+/// architectures of macOS.
+fn text_stub(install_name: &str, mut all: Vec<&str>) -> String {
     all.sort();
     all.dedup();
     let quoted: Vec<String> = all.iter().map(|s| format!("'{}'", s.replace('\'', "''"))).collect();
@@ -58,7 +85,7 @@ pub fn libsystem_stub(symbols: &[String]) -> String {
         "--- !tapi-tbd\n\
          tbd-version:     4\n\
          targets:         [ x86_64-macos, arm64-macos ]\n\
-         install-name:    '/usr/lib/libSystem.B.dylib'\n\
+         install-name:    '{install_name}'\n\
          current-version: 1\n\
          exports:\n\
          \x20 - targets:         [ x86_64-macos, arm64-macos ]\n\
@@ -84,15 +111,21 @@ pub fn needed_symbols(objects: &[Vec<u8>]) -> Result<Vec<String>> {
     Ok(needed)
 }
 
-/// Runs a linker on objects, with a stub of libSystem for what they need.
+/// Runs a linker on objects, with a stub of libSystem for what they need,
+/// and one of libc++ for what they need of the C++ runtime.
 fn link_with(linker: &Path, arch: Arch, objects: &[Vec<u8>]) -> Result<Vec<u8>> {
     let dir = TempDir::new()?;
     let io = |e: std::io::Error| Error(format!("{}: {e}", dir.0.display()));
-    std::fs::write(dir.0.join("libSystem.tbd"), libsystem_stub(&needed_symbols(objects)?)).map_err(io)?;
+    let (cxx, system): (Vec<String>, Vec<String>) = needed_symbols(objects)?.into_iter().partition(|s| in_libcxx(s));
+    std::fs::write(dir.0.join("libSystem.tbd"), libsystem_stub(&system)).map_err(io)?;
     let mut cmd = Command::new(linker);
     cmd.current_dir(&dir.0);
     cmd.args(["-arch", arch_name(arch)?, "-platform_version", "macos", PLATFORM_VERSION, PLATFORM_VERSION]);
     cmd.args(["-L.", "-lSystem", "-o", "a.out"]);
+    if !cxx.is_empty() {
+        std::fs::write(dir.0.join("libc++.tbd"), libcxx_stub(&cxx)).map_err(io)?;
+        cmd.arg("-lc++");
+    }
     for (i, o) in objects.iter().enumerate() {
         let name = format!("{i}.o");
         std::fs::write(dir.0.join(&name), o).map_err(io)?;
@@ -172,6 +205,11 @@ mod tests {
         assert!(stub.contains("install-name:    '/usr/lib/libSystem.B.dylib'\n"), "{stub}");
         assert!(stub.contains("    symbols:         [ '_exit', '_write', 'dyld_stub_binder' ]\n"), "{stub}");
         assert!(stub.ends_with("...\n"));
+        let stub = libcxx_stub(&["___gxx_personality_v0".into(), "__ZTIi".into()]);
+        assert!(stub.contains("install-name:    '/usr/lib/libc++.1.dylib'\n"), "{stub}");
+        assert!(stub.contains("    symbols:         [ '__ZTIi', '___gxx_personality_v0' ]\n"), "{stub}");
+        assert!(["___cxa_throw", "__ZTIi", "___gxx_personality_v0"].into_iter().all(in_libcxx));
+        assert!(!["__Unwind_Resume", "_printf", "_rust_eh_personality"].into_iter().any(in_libcxx));
     }
 
     #[test]

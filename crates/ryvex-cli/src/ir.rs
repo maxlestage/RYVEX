@@ -26,10 +26,11 @@ the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
 library imported from msvcrt.dll, and a macOS one by ld64.lld with
 libSystem, as ryvex cc links them. Exceptions of C++ and panics of Rust
 unwind in the code for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,
-PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7, and for Windows on
-x86-64 with the triples of MinGW (an object, --object, that clang++
---target=x86_64-w64-mingw32 links with libstdc++); they are refused
-elsewhere (Rust: -C panic=abort), as are the 80-bit long double of x86-64
+PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7, for macOS on x86-64
+and arm64 (the tables of clang: __compact_unwind, __gcc_except_tab, with
+the personality from libc++), and for Windows on x86-64 with the triples
+of MinGW (an object, --object, that clang++ --target=x86_64-w64-mingw32
+links with libstdc++); they are refused elsewhere (Rust: -C panic=abort), as are the 80-bit long double of x86-64
 and the exceptions of the Microsoft C++ library.
 
 FILE may also be a WebAssembly module (.wasm): it is validated and compiled

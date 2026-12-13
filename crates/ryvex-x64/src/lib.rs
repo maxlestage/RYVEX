@@ -76,7 +76,8 @@ fn compile_function_with(
 }
 
 /// As [`compile_function_with`]; also gives what the unwinder of Linux
-/// needs to know of the function: the rules that find the frame of its
+/// (and the tables of macOS, [`ryvex_codegen::macho_unwind`]) needs to know
+/// of the function: the rules that find the frame of its
 /// caller at each instruction of the prologue and of the epilogues, its
 /// calls and its landing blocks.
 ///
@@ -672,8 +673,19 @@ b2:
         let frames = &obj.data[0];
         let targets: Vec<&str> = frames.relocs.iter().map(|r| r.symbol.as_str()).collect();
         assert_eq!(targets, ["plain", "DW.ref.__gxx_personality_v0", "guarded", "GCC_except_table1"]);
-        // Nothing of this for macOS; Windows has handlers of its own.
-        assert!(darwin::compile(&m).unwrap_err().0.contains("@guarded: unwinding is compiled for"));
+        // macOS has its own tables; Windows has handlers of its own.
+        let obj = darwin::compile(&m).unwrap();
+        let names: Vec<(&str, Option<&str>)> =
+            obj.data.iter().map(|d| (d.name.as_str(), d.section.as_deref())).collect();
+        assert_eq!(
+            names,
+            [
+                ("GCC_except_table1", Some("__TEXT,__gcc_except_tab")),
+                ("__ryvex_compact_unwind", Some("__LD,__compact_unwind"))
+            ]
+        );
+        let targets: Vec<&str> = obj.data[1].relocs.iter().map(|r| r.symbol.as_str()).collect();
+        assert_eq!(targets, ["plain", "guarded", "__gxx_personality_v0", "GCC_except_table1"]);
         let f = &m.functions[1];
         let e = win64::compile_function(f, &|_| false).unwrap_err().0;
         assert!(e.contains("@guarded: the personality @__gxx_personality_v0 is not a handler"), "{e}");

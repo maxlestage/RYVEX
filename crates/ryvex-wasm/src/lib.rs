@@ -151,6 +151,9 @@ pub fn layout(m: &Module) -> Result<Layout> {
             if r.form == ryvex_ir::RelocForm::ImageRel32 {
                 return Err(Error(format!("@{}: an address relative to the image of a Windows executable", d.name)));
             }
+            if r.form == ryvex_ir::RelocForm::GotRel32 {
+                return Err(Error(format!("@{}: an entry of the global offset table of Mach-O", d.name)));
+            }
             let p = off + r.offset as usize;
             let size = r.form.bytes() as usize;
             if p + size > off + d.bytes.len() {

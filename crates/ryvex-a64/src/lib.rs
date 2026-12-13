@@ -63,23 +63,23 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     compile_function_for(f, lower::Conv::Aapcs64)
 }
 
-/// Compiles one function with the calling convention of a system.
+/// Compiles one function with the calling convention of a system: its code
+/// alone, without the unwinding tables of its module.
 pub fn compile_function_for(f: &Function, conv: lower::Conv) -> Result<CompiledFunction> {
-    if !matches!(conv, lower::Conv::Aapcs64) {
-        ryvex_codegen::unwind::refuse(f, "macOS")?;
-    }
     Ok(compile_function_unwind(f, conv, &|_| false)?.0)
 }
 
-/// As [`compile_function_for`]; also gives what the unwinder of Linux
-/// needs to know of the function: the rules that find the frame of its
-/// caller at each instruction of the prologue and of the epilogues, its
-/// calls and its landing blocks.
+/// As [`compile_function_for`]; also gives what the unwinder needs to know
+/// of the function: the rules that find the frame of its caller at each
+/// instruction of the prologue and of the epilogues, its calls and its
+/// landing blocks.
 ///
 /// The frame address (CFA) is sp on entry, sp + 16 after `stp x29, x30`,
 /// then x29 + 16 until the epilogue: the body may move sp as it likes. x29
 /// and x30 are saved at CFA - 16 and CFA - 8, the other registers below,
-/// from the instruction after the one that writes each.
+/// from the instruction after the one that writes each. On macOS they are
+/// right below x29, as a compact encoding of the `FRAME` mode describes
+/// them (see [`darwin::saved_registers`]).
 ///
 /// The address of a symbol for which `got` is true is read from the global
 /// offset table (position-independent code, see [`ryvex_codegen::pic`]).
@@ -107,7 +107,11 @@ fn compile_function_unwind(
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     // The frame, from sp up: outgoing arguments, spills, slots, saved
     // registers; then x29 and x30.
-    let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    let mut saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    let darwin = matches!(conv, lower::Conv::Darwin { .. });
+    if darwin {
+        saved = darwin::saved_registers(&saved);
+    }
     // A function that moves sp keeps its outgoing arguments at sp, the
     // memory of its `alloca`s above them, and its frame from x29.
     let fp_based = f.uses_dynamic_stack();
@@ -122,6 +126,8 @@ fn compile_function_unwind(
     }
     let save_base = off.next_multiple_of(8);
     let size = (save_base + 8 * saved.len() as u32).next_multiple_of(16);
+    // On macOS the saved registers end at x29, whatever the padding.
+    let save_base = if darwin { size - 8 * saved.len() as u32 } else { save_base };
     let frame =
         Frame { slot_offsets, spill_base, saved, save_base, size, args_at: 16, epilogue: None, fp_based, outgoing };
 
@@ -706,8 +712,10 @@ b2:
         assert!(at > 1 << 20);
     }
 
-    /// The tables are for Linux: macOS has another format, which is not
-    /// written, so a function that needs it is refused there.
+    /// The tables of Linux, and those of Mach-O for macOS: the
+    /// language-specific data of the function with landing pads, then an
+    /// entry of compact unwinding information per function, the second
+    /// with its personality and its data.
     #[test]
     fn the_tables_of_an_object() {
         let mut m = ryvex_ir::parse::module("fn @plain() {\nb0:\n  ret\n}").unwrap();
@@ -715,13 +723,26 @@ b2:
         let obj = A64.compile(&m).unwrap();
         let names: Vec<&str> = obj.data.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["__ryvex_eh_frame", "GCC_except_table1", "DW.ref.__gxx_personality_v0"]);
-        let err = A64.compile_for(&m, Os::Macos).unwrap_err().0;
+        let obj = A64.compile_for(&m, Os::Macos).unwrap();
+        let names: Vec<(&str, Option<&str>)> =
+            obj.data.iter().map(|d| (d.name.as_str(), d.section.as_deref())).collect();
         assert_eq!(
-            err,
-            "@guarded: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
-             s390x, SPARC64, i686 and ARMv7, and for Windows on x86-64, not for macOS"
+            names,
+            [
+                ("GCC_except_table1", Some("__TEXT,__gcc_except_tab")),
+                ("__ryvex_compact_unwind", Some("__LD,__compact_unwind"))
+            ]
         );
+        let entries = &obj.data[1];
+        let targets: Vec<(u32, &str)> = entries.relocs.iter().map(|r| (r.offset, r.symbol.as_str())).collect();
+        assert_eq!(targets, [(0, "plain"), (32, "guarded"), (48, "__gxx_personality_v0"), (56, "GCC_except_table1")]);
+        let word = |at: usize| u32::from_le_bytes(entries.bytes[at..at + 4].try_into().unwrap());
+        // A frame (x29 and x30) without registers saved; the second with
+        // its data.
+        assert_eq!((word(8), word(12)), (obj.functions[0].code.len() as u32, 0x0400_0000));
+        assert_eq!(word(44) & 0xff00_0000, 0x4400_0000);
         m.functions.pop();
-        assert!(A64.compile_for(&m, Os::Macos).unwrap().data.is_empty());
+        let obj = A64.compile_for(&m, Os::Macos).unwrap();
+        assert_eq!(obj.data.len(), 1);
     }
 }

@@ -82,7 +82,7 @@ pub fn clang(dir: &TempDir, arch: Arch, name: &str, source: &str) -> Vec<u8> {
 
 /// What `llvm-readobj` reads in a Mach-O object, without what depends on the
 /// code generated (addresses, sizes, offsets) or on the assembler of clang
-/// (its `ltmp` labels, its unwinding and literal sections).
+/// (its `ltmp` labels, its call frame information and literal sections).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Summary {
     /// Magic, CPU, type of file and flags.
@@ -106,7 +106,7 @@ pub struct Summary {
 }
 
 /// The sections only clang writes.
-const ONLY_CLANG: [&str; 4] = ["__compact_unwind", "__eh_frame", "__literal8", "__literal4"];
+const ONLY_CLANG: [&str; 3] = ["__eh_frame", "__literal8", "__literal4"];
 
 /// Runs `llvm-readobj` (which must be installed) on an object.
 pub fn readobj(path: &Path) -> Summary {
@@ -233,7 +233,7 @@ pub fn compare_with_clang(arch: Arch, object: &[u8]) {
     assert_eq!(ours, theirs, "what llvm-readobj reads in the object of RYVEX and in the object of clang");
     // The fields the summary holds were all found.
     assert_eq!(ours.header.len(), 5);
-    assert_eq!(ours.sections.len(), 4, "{:?}", ours.sections);
+    assert_eq!(ours.sections.len(), 5, "{:?}", ours.sections);
     assert_eq!((ours.local_symbols.len(), ours.other_symbols.len()), (2, 11));
     assert!(ours.relocations["__text"].len() >= 9, "{:?}", ours.relocations);
     assert_eq!(ours.dysymtab.len(), 17);
@@ -244,6 +244,16 @@ pub fn compare_with_clang(arch: Arch, object: &[u8]) {
     for section in mine.sections.iter().filter(|s| s.name != "__text") {
         let same = clangs.sections.iter().find(|s| (&s.segment, &s.name) == (&section.segment, &section.name)).unwrap();
         let name = format!("{},{}", section.segment, section.name);
+        if section.name == "__compact_unwind" {
+            // An entry per function, its address relative to `__text`; the
+            // encodings are those of each compiler's frames.
+            let (ours, theirs) = (compact_entries(object), compact_entries(&reference));
+            let names = |e: &[CompactEntry]| e.iter().map(|e| e.function.clone()).collect::<BTreeSet<_>>();
+            assert_eq!(names(&ours), names(&theirs), "{name}");
+            assert!(ours.iter().all(|e| e.personality.is_none() && e.lsda.is_none()));
+            assert_eq!((section.align, section.flags), (same.align, same.flags), "{name}");
+            continue;
+        }
         assert_eq!(mine.contents(object, section), clangs.contents(&reference, same), "{name}");
         assert_eq!(section.align, same.align, "{name}");
         // Relocations at the same places.
@@ -648,4 +658,580 @@ pub fn check_system_object(obj: &Object, exe: Option<Vec<u8>>) {
     assert_eq!(linked.u32(near) as i32 as i64, digits as i64 + 7 - near as i64);
     assert_eq!(linked.u32(near + 4) as i32, -4);
     assert_eq!(linked.section_of(address("heap")), Some("__bss"));
+}
+
+/// An entry of `__LD,__compact_unwind` in an object, as the linker reads
+/// it: the function (its symbol, its address), its length, its encoding,
+/// its personality (the symbol) and its language-specific data (the
+/// address).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactEntry {
+    pub function: String,
+    pub start: u64,
+    pub length: u32,
+    pub encoding: u32,
+    pub personality: Option<String>,
+    pub lsda: Option<u64>,
+}
+
+/// The entries of `__LD,__compact_unwind` of an object, with the
+/// relocations that complete them: the addresses of the functions and of
+/// the data relative to their sections, the personality by its symbol.
+pub fn compact_entries(file: &[u8]) -> Vec<CompactEntry> {
+    let info = macho::read(file).unwrap();
+    let Some(section) =
+        info.sections.iter().find(|s| (s.segment.as_str(), s.name.as_str()) == ("__LD", "__compact_unwind"))
+    else {
+        return vec![];
+    };
+    assert_eq!((section.flags, section.align), (macho::S_ATTR_DEBUG, 8));
+    let bytes = info.contents(file, section);
+    assert_eq!(bytes.len() % 32, 0);
+    let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut entries = vec![];
+    for at in (0..bytes.len()).step_by(32) {
+        let reloc = |field: usize| section.relocs.iter().find(|r| r.address as usize == at + field);
+        let start = reloc(0).expect("a relocation for the function");
+        assert!(!start.external && start.length == 3 && !start.pcrel, "{start:?}");
+        let function = info
+            .symbols
+            .iter()
+            .filter(|s| {
+                s.is_defined() && s.value == u64_at(at) && info.sections[s.section as usize - 1].name == "__text"
+            })
+            // The section label of clang (`ltmp0`) shares the address of the
+            // first function.
+            .min_by_key(|s| s.name.starts_with("ltmp"))
+            .map(|s| s.name.clone())
+            .expect("a function at the address of the entry");
+        let personality = reloc(16).map(|r| {
+            assert!(r.external && r.length == 3);
+            info.symbols[r.symbol as usize].name.clone()
+        });
+        let lsda = reloc(24).map(|r| {
+            assert!(!r.external && r.length == 3);
+            u64_at(at + 24)
+        });
+        entries.push(CompactEntry {
+            function,
+            start: u64_at(at),
+            length: u32_at(at + 8),
+            encoding: u32_at(at + 12),
+            personality,
+            lsda,
+        });
+    }
+    entries
+}
+
+/// What `__TEXT,__unwind_info` of an executable says of each function, as
+/// the unwinder looks a function up: its offset from the start of the image,
+/// its encoding (the personality, from 1, in its bits 28 and 29), the
+/// offset of its language-specific data.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnwindInfo {
+    pub common: Vec<u32>,
+    /// The offsets of the entries of the global offset table that hold the
+    /// personalities.
+    pub personalities: Vec<u32>,
+    /// (offset of the function, encoding), in the order of the addresses.
+    pub functions: Vec<(u32, u32)>,
+    /// (offset of the function, offset of its data).
+    pub lsdas: Vec<(u32, u32)>,
+    /// The offset where the functions end, from the last entry of the index.
+    pub end: u32,
+}
+
+impl UnwindInfo {
+    /// Reads the section: the header, the common encodings, the
+    /// personalities, the index of the first level and its pages of the
+    /// second (regular, or compressed with encodings of their own).
+    pub fn read(bytes: &[u8]) -> UnwindInfo {
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
+        assert_eq!(u32_at(0), 1, "the version of __unwind_info");
+        let (common_at, ncommon) = (u32_at(4) as usize, u32_at(8) as usize);
+        let (personality_at, npersonality) = (u32_at(12) as usize, u32_at(16) as usize);
+        let (index_at, nindex) = (u32_at(20) as usize, u32_at(24) as usize);
+        let common: Vec<u32> = (0..ncommon).map(|i| u32_at(common_at + 4 * i)).collect();
+        let personalities = (0..npersonality).map(|i| u32_at(personality_at + 4 * i)).collect();
+        let mut functions = vec![];
+        let mut lsdas = vec![];
+        assert!(nindex >= 2, "an index ends with an entry of its own");
+        for i in 0..nindex {
+            let entry = index_at + 12 * i;
+            let (first, page) = (u32_at(entry), u32_at(entry + 4) as usize);
+            if i == nindex - 1 {
+                assert_eq!(page, 0, "the last entry of the index has no page");
+                let lsda_end = u32_at(entry + 8) as usize;
+                let lsda_start = u32_at(index_at + 8) as usize;
+                for at in (lsda_start..lsda_end).step_by(8) {
+                    lsdas.push((u32_at(at), u32_at(at + 4)));
+                }
+                return UnwindInfo { common, personalities, functions, lsdas, end: first };
+            }
+            match u32_at(page) {
+                // Regular: (function, encoding) pairs.
+                2 => {
+                    let (at, count) = (page + u16_at(page + 4), u16_at(page + 6));
+                    for k in 0..count {
+                        functions.push((u32_at(at + 8 * k), u32_at(at + 8 * k + 4)));
+                    }
+                }
+                // Compressed: 24 bits of offset from the first function of
+                // the page, 8 of the number of the encoding.
+                3 => {
+                    let (at, count) = (page + u16_at(page + 4), u16_at(page + 6));
+                    let encodings = page + u16_at(page + 8);
+                    for k in 0..count {
+                        let word = u32_at(at + 4 * k);
+                        let n = (word >> 24) as usize;
+                        let encoding =
+                            if n < common.len() { common[n] } else { u32_at(encodings + 4 * (n - common.len())) };
+                        functions.push((first + (word & 0x00ff_ffff), encoding));
+                    }
+                }
+                kind => panic!("a page of kind {kind}"),
+            }
+        }
+        unreachable!()
+    }
+
+    /// The encoding of the function at an offset of the image, as the
+    /// unwinder finds it: the entry of the highest offset not above it.
+    pub fn encoding(&self, offset: u32) -> u32 {
+        assert!(offset < self.end);
+        self.functions.iter().rev().find(|f| f.0 <= offset).expect("a function").1
+    }
+}
+
+impl Linked {
+    /// The start of the image: what `__unwind_info` counts from.
+    pub fn image_base(&self) -> u64 {
+        let text = self.info.sections.iter().find(|s| s.name == "__text").unwrap();
+        text.addr - text.offset as u64
+    }
+
+    /// `__TEXT,__unwind_info`, read.
+    pub fn unwind_info(&self) -> UnwindInfo {
+        let s = self.info.sections.iter().find(|s| s.name == "__unwind_info").expect("__unwind_info");
+        UnwindInfo::read(self.info.contents(&self.file, s))
+    }
+}
+
+/// The registers and the memory of a thread, for an unwinder that walks one
+/// frame: registers by their DWARF numbers, the stack in 8-byte words.
+#[derive(Clone, Debug, Default)]
+pub struct Machine {
+    pub regs: BTreeMap<u16, u64>,
+    pub memory: BTreeMap<u64, u64>,
+    pub pc: u64,
+}
+
+impl Machine {
+    fn reg(&self, r: u16) -> u64 {
+        *self.regs.get(&r).unwrap_or_else(|| panic!("register {r} has no value"))
+    }
+
+    fn load(&self, at: u64) -> u64 {
+        *self.memory.get(&at).unwrap_or_else(|| panic!("nothing was written at {at:#x}"))
+    }
+
+    fn store(&mut self, at: u64, value: u64) {
+        assert_eq!(at % 8, 0, "{at:#x}");
+        self.memory.insert(at, value);
+    }
+}
+
+/// The registers a function saves for its caller: rbx, rbp, r12 to r15 on
+/// x86-64; x19 to x29 and d8 to d15 (64 to 95 for the vector registers) on
+/// arm64. By their DWARF numbers.
+pub fn callee_saved(arch: Arch) -> Vec<u16> {
+    match arch {
+        Arch::X86_64 => vec![3, 6, 12, 13, 14, 15],
+        _ => (19..=29).chain(72..=79).collect(),
+    }
+}
+
+/// The stack pointer (DWARF number) of an architecture.
+fn sp(arch: Arch) -> u16 {
+    if arch == Arch::X86_64 { 7 } else { 31 }
+}
+
+/// A thread as a call of a function finds it: every register its caller
+/// keeps a value of its own, the return address on the stack (x86-64) or
+/// in x30 (arm64).
+pub fn at_entry(arch: Arch) -> Machine {
+    let mut m = Machine::default();
+    for r in callee_saved(arch) {
+        m.regs.insert(r, 0x5a5a_0000_0000 + r as u64);
+    }
+    let return_address = 0x1_0000_4321;
+    let stack = 0x7ff0_0000_0000;
+    if arch == Arch::X86_64 {
+        m.store(stack, return_address);
+        m.regs.insert(7, stack);
+    } else {
+        m.regs.insert(30, return_address);
+        m.regs.insert(31, stack);
+    }
+    m
+}
+
+/// Runs the prologue of a function of RYVEX on `m`, from its first
+/// instruction to the first that is not of a prologue: on x86-64 `push rbp`,
+/// `mov rbp, rsp`, `sub rsp, n`, the stores of registers below rbp; on arm64
+/// `stp x29, x30, [sp, #-16]!`, `mov x29, sp`, `sub sp, sp, n` (n in one or
+/// two instructions, or in x15), the stores of registers from sp. Gives the
+/// registers it stored, and how many bytes it ran.
+pub fn run_prologue(arch: Arch, code: &[u8], m: &mut Machine) -> (Vec<u16>, usize) {
+    let mut stored = vec![];
+    let mut at = 0;
+    if arch == Arch::X86_64 {
+        // The DWARF number of the register of a ModRM field.
+        const DWARF: [u16; 16] = [0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15];
+        // Zeros after the code: no instruction of a prologue.
+        let padded = [code, &[0; 8]].concat();
+        loop {
+            let c = &padded[at..];
+            if c[0] == 0x55 {
+                let rsp = m.reg(7) - 8;
+                m.store(rsp, m.reg(6));
+                m.regs.insert(7, rsp);
+                at += 1;
+            } else if c[..3] == [0x48, 0x89, 0xe5] {
+                m.regs.insert(6, m.reg(7));
+                at += 3;
+            } else if c[..3] == [0x48, 0x83, 0xec] {
+                m.regs.insert(7, m.reg(7) - c[3] as u64);
+                at += 4;
+            } else if c[..3] == [0x48, 0x81, 0xec] {
+                m.regs.insert(7, m.reg(7) - u32::from_le_bytes(c[3..7].try_into().unwrap()) as u64);
+                at += 7;
+            } else if c[0] & 0xfb == 0x48
+                && c[1] == 0x89
+                && c[2] & 0x07 == 0x05
+                && matches!(c[2] >> 6, 1 | 2)
+                && callee_saved(arch).contains(&DWARF[((c[0] >> 2 & 1) << 3 | (c[2] >> 3 & 7)) as usize])
+            {
+                // mov [rbp + disp], reg: a register of the caller, not an
+                // argument the body keeps in its frame.
+                let reg = DWARF[((c[0] >> 2 & 1) << 3 | (c[2] >> 3 & 7)) as usize];
+                let (disp, len) = if c[2] >> 6 == 1 {
+                    (c[3] as i8 as i64, 4)
+                } else {
+                    (i32::from_le_bytes(c[3..7].try_into().unwrap()) as i64, 7)
+                };
+                m.store(m.reg(6).wrapping_add(disp as u64), m.reg(reg));
+                stored.push(reg);
+                at += len;
+            } else {
+                return (stored, at);
+            }
+        }
+    }
+    loop {
+        let Some(word) = code.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap())) else {
+            return (stored, at);
+        };
+        let (rt, rn) = ((word & 31) as u16, (word >> 5 & 31) as u16);
+        let reg = |m: &Machine, r: u16| if r == 31 { m.reg(31) } else { m.reg(r) };
+        // The register a store reads: x0 to x30, or d0 to d31 (64 to 95).
+        let source = |float: bool| if float { 64 + rt } else { rt };
+        // A store of what is not a register of the caller ends the prologue.
+        let callers =
+            (word >> 26 & 1 == 0 && (19..=28).contains(&rt)) || (word >> 26 & 1 == 1 && (8..=15).contains(&rt));
+        if word == 0xa9bf_7bfd {
+            let sp = m.reg(31) - 16;
+            m.store(sp, m.reg(29));
+            m.store(sp + 8, m.reg(30));
+            m.regs.insert(31, sp);
+        } else if word == 0x9100_03fd {
+            m.regs.insert(29, m.reg(31));
+        } else if word & 0xff80_0000 == 0xd100_0000 && rt == 31 && rn == 31 {
+            // sub sp, sp, #imm{, lsl #12}
+            let imm = ((word >> 10 & 0xfff) as u64) << if word >> 22 & 1 == 1 { 12 } else { 0 };
+            m.regs.insert(31, m.reg(31) - imm);
+        } else if matches!(word & 0x7f80_0000, 0x5280_0000 | 0x1280_0000 | 0x7280_0000) {
+            // movz, movn, movk, of 64 or 32 bits (the upper half then zero)
+            let (imm, hw) = ((word >> 5 & 0xffff) as u64, word >> 21 & 3);
+            let shifted = imm << (16 * hw);
+            let value = match word >> 29 & 3 {
+                2 => shifted,
+                0 => !shifted,
+                _ => (m.regs.get(&rt).copied().unwrap_or(0) & !(0xffff << (16 * hw))) | shifted,
+            };
+            m.regs.insert(rt, if word >> 31 == 1 { value } else { value & 0xffff_ffff });
+        } else if word & 0xffe0_fc00 == 0xcb20_6000 && rt == 31 && rn == 31 {
+            // sub sp, sp, xm, uxtx
+            let rm = (word >> 16 & 31) as u16;
+            m.regs.insert(31, m.reg(31) - m.reg(rm));
+        } else if (word & 0xffc0_0000 == 0xf900_0000 || word & 0xffc0_0000 == 0xfd00_0000) && rn == 31 && callers {
+            // str xt / dt, [sp, #imm * 8]
+            let float = word >> 26 & 1 == 1;
+            m.store(reg(m, 31) + 8 * (word >> 10 & 0xfff) as u64, m.reg(source(float)));
+            stored.push(source(float));
+        } else if (word & 0xffe0_0c00 == 0xf800_0000 || word & 0xffe0_0c00 == 0xfc00_0000) && rn == 31 && callers {
+            // stur xt / dt, [sp, #imm9]
+            let float = word >> 26 & 1 == 1;
+            let imm = ((word >> 12 & 0x1ff) as i64) << 55 >> 55;
+            m.store(reg(m, 31).wrapping_add(imm as u64), m.reg(source(float)));
+            stored.push(source(float));
+        } else if (word & 0xffe0_fc00 == 0xf820_6800 || word & 0xffe0_fc00 == 0xfc20_6800) && rn == 31 && callers {
+            // str xt / dt, [sp, xm]
+            let float = word >> 26 & 1 == 1;
+            let rm = (word >> 16 & 31) as u16;
+            m.store(reg(m, 31).wrapping_add(m.reg(rm)), m.reg(source(float)));
+            stored.push(source(float));
+        } else {
+            return (stored, at);
+        }
+        at += 4;
+    }
+}
+
+/// One step of the unwinder of macOS from a frame, by its compact encoding,
+/// as libunwind takes it (`CompactUnwinder_x86_64`, `CompactUnwinder_arm64`):
+/// the registers of the caller read back from where the encoding says they
+/// are, the stack pointer and the return address of the caller. Written
+/// from Apple's description of the encodings, apart from what RYVEX writes.
+pub fn step(arch: Arch, encoding: u32, m: &mut Machine) {
+    let mode = encoding & 0x0f00_0000;
+    match (arch, mode) {
+        (Arch::X86_64, 0x0100_0000) => {
+            // RBP_FRAME: the registers from rbp - 8 * offset up, 3 bits each:
+            // 1 rbx, 2 r12, 3 r13, 4 r14, 5 r15.
+            const REGS: [u16; 6] = [0, 3, 12, 13, 14, 15];
+            let rbp = m.reg(6);
+            let mut at = rbp - 8 * (encoding >> 16 & 0xff) as u64;
+            for slot in 0..5 {
+                let number = (encoding >> (3 * slot) & 7) as usize;
+                assert!(number <= 5, "{encoding:#x}");
+                if number != 0 {
+                    m.regs.insert(REGS[number], m.load(at));
+                }
+                at += 8;
+            }
+            m.pc = m.load(rbp + 8);
+            m.regs.insert(6, m.load(rbp));
+            m.regs.insert(7, rbp + 16);
+        }
+        (Arch::X86_64, 0x0200_0000) => {
+            // STACK_IMMD without registers: the return address at the top.
+            assert_eq!(encoding & 0xfc00, 0, "{encoding:#x}: registers");
+            let size = 8 * (encoding >> 16 & 0xff) as u64;
+            let rsp = m.reg(7);
+            m.pc = m.load(rsp + size - 8);
+            m.regs.insert(7, rsp + size);
+        }
+        (Arch::Aarch64, 0x0400_0000) => {
+            // FRAME: the pairs below x29, x19-x20 first.
+            let fp = m.reg(29);
+            let mut at = fp - 8;
+            let pairs: [(u16, u16, u32); 9] = [
+                (19, 20, 1),
+                (21, 22, 2),
+                (23, 24, 4),
+                (25, 26, 8),
+                (27, 28, 0x10),
+                (72, 73, 0x100),
+                (74, 75, 0x200),
+                (76, 77, 0x400),
+                (78, 79, 0x800),
+            ];
+            for (first, second, bit) in pairs {
+                if encoding & bit != 0 {
+                    m.regs.insert(first, m.load(at));
+                    m.regs.insert(second, m.load(at - 8));
+                    at -= 16;
+                }
+            }
+            m.regs.insert(29, m.load(fp));
+            m.pc = m.load(fp + 8);
+            m.regs.insert(31, fp + 16);
+        }
+        (Arch::Aarch64, 0x0200_0000) => {
+            // FRAMELESS without registers: the return address in x30.
+            assert_eq!(encoding & 0xfff, 0, "{encoding:#x}: registers");
+            let size = 16 * (encoding >> 12 & 0xfff) as u64;
+            m.regs.insert(31, m.reg(31) + size);
+            m.pc = m.reg(30);
+        }
+        _ => panic!("{encoding:#010x}: not a compact encoding of {} this unwinder reads", arch.name()),
+    }
+}
+
+/// Unwinds one frame of a function of RYVEX with its encoding: its prologue
+/// runs on a thread at its entry, the body then changes every register the
+/// prologue saved, and one step of the unwinder from there must give the
+/// caller back exactly: the same registers kept, the stack pointer of before
+/// the call, the return address. Gives the registers the prologue saved.
+pub fn check_unwinding(arch: Arch, name: &str, code: &[u8], encoding: u32) -> Vec<u16> {
+    let entry = at_entry(arch);
+    let mut m = entry.clone();
+    let (stored, len) = run_prologue(arch, code, &mut m);
+    assert!(len >= if arch == Arch::X86_64 { 4 } else { 8 }, "{name}: no prologue");
+    for &r in &stored {
+        m.regs.insert(r, 0xdead_0000 + r as u64);
+    }
+    let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(arch, encoding, &mut m)));
+    if let Err(e) = stepped {
+        let why = e.downcast_ref::<String>().cloned().unwrap_or_default();
+        let next = &code[len..code.len().min(len + 16)];
+        panic!("{name}: {encoding:#010x}, the prologue ({len} bytes) saved {stored:?}, then {next:02x?}: {why}");
+    }
+    let return_address = if arch == Arch::X86_64 { entry.load(entry.reg(7)) } else { entry.reg(30) };
+    assert_eq!(m.pc, return_address, "{name}: the return address ({encoding:#010x})");
+    let caller_sp = entry.reg(sp(arch)) + if arch == Arch::X86_64 { 8 } else { 0 };
+    assert_eq!(m.reg(sp(arch)), caller_sp, "{name}: the stack pointer of the caller ({encoding:#010x})");
+    for r in callee_saved(arch) {
+        assert_eq!(m.reg(r), entry.reg(r), "{name}: register {r} of the caller ({encoding:#010x})");
+    }
+    stored
+}
+
+/// Every function of an object of RYVEX has the entry of `__compact_unwind`
+/// that covers it, and its encoding unwinds it exactly
+/// ([`check_unwinding`]); in the executable, `__unwind_info` gives each
+/// function the same encoding from its first byte to its last. Gives how
+/// many registers the prologues saved.
+pub fn check_object_unwinding(arch: Arch, obj: &Object, file: &[u8], exe: Option<&Linked>) -> usize {
+    let entries = compact_entries(file);
+    assert_eq!(entries.len(), obj.functions.len(), "an entry per function");
+    let linked = exe.map(|exe| (exe, exe.unwind_info(), exe.image_base()));
+    let mut saved = 0;
+    for f in &obj.functions {
+        let symbol = macho::symbol_name(&f.name);
+        let entry = entries.iter().find(|e| e.function == symbol).unwrap_or_else(|| panic!("no entry for {symbol}"));
+        assert_eq!(entry.length as usize, f.code.len(), "{symbol}");
+        assert_eq!(entry.personality.is_some(), entry.lsda.is_some(), "{symbol}");
+        saved += check_unwinding(arch, &f.name, &f.code, entry.encoding).len();
+        if let Some((exe, info, base)) = &linked {
+            let offset = (exe.address(&f.name).unwrap() - base) as u32;
+            let personality = 0x3000_0000;
+            for at in [offset, offset + f.code.len() as u32 - 1] {
+                assert_eq!(info.encoding(at) & !personality, entry.encoding, "{symbol} in __unwind_info");
+            }
+        }
+    }
+    saved
+}
+
+/// C++ whose functions catch exceptions: a catch of `int`, a catch of all
+/// (`catcher`), a cleanup (`cleanup`), and functions without landing pads.
+pub const EXCEPTIONS_CPP: &str = "extern void g(int);
+int leaf(int a) { return a + 1; }
+int catcher(int a) { try { g(a); } catch (int e) { return e; } catch (...) { return -1; } return 0; }
+struct D { ~D(); };
+void cleanup(int a) { D d; g(a); }
+";
+
+/// Compiles C++ for macOS with clang: the bytes of the object.
+pub fn clang_cxx(dir: &TempDir, arch: Arch, name: &str, source: &str) -> Vec<u8> {
+    let (cpp, o) = (dir.0.join(format!("{name}.cpp")), dir.0.join(format!("{name}.o")));
+    std::fs::write(&cpp, source).unwrap();
+    let target = format!("--target={}-apple-macos13", clang_arch(arch));
+    let out = Command::new("clang").args([target.as_str(), "-O1", "-c"]).arg(&cpp).arg("-o").arg(&o).output().unwrap();
+    assert!(out.status.success(), "clang {name}.cpp: {}", String::from_utf8_lossy(&out.stderr));
+    std::fs::read(&o).unwrap()
+}
+
+/// What the tables of exceptions of an object hold, as the linker reads
+/// them: the functions with language-specific data and their personality,
+/// the relocations of `__gcc_except_tab` (its kinds and symbols), and the
+/// flags and alignment of that section and of `__compact_unwind`.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Exceptions {
+    pub guarded: BTreeSet<String>,
+    pub personalities: BTreeSet<String>,
+    pub type_relocs: BTreeSet<(u8, bool, bool, u8)>,
+    pub sections: Vec<(String, u32, u32)>,
+}
+
+pub fn exceptions(file: &[u8]) -> Exceptions {
+    let info = macho::read(file).unwrap();
+    let entries = compact_entries(file);
+    let table = info.sections.iter().find(|s| s.name == "__gcc_except_tab").expect("__gcc_except_tab");
+    for e in &entries {
+        // The data of a function is in the section, as its bit says.
+        assert_eq!(e.encoding & 0x4000_0000 != 0, e.lsda.is_some(), "{}", e.function);
+        if let Some(lsda) = e.lsda {
+            assert!((table.addr..table.addr + table.size).contains(&lsda), "{}", e.function);
+        }
+    }
+    Exceptions {
+        guarded: entries.iter().filter(|e| e.lsda.is_some()).map(|e| e.function.clone()).collect(),
+        personalities: entries.iter().filter_map(|e| e.personality.clone()).collect(),
+        type_relocs: table.relocs.iter().map(|r| (r.kind, r.pcrel, r.external, r.length)).collect(),
+        sections: info
+            .sections
+            .iter()
+            .filter(|s| ["__gcc_except_tab", "__compact_unwind"].contains(&s.name.as_str()))
+            .map(|s| (format!("{},{}", s.segment, s.name), s.flags, s.align))
+            .collect(),
+    }
+}
+
+/// The exceptions of an object of RYVEX compiled from
+/// `ryvex-ir/tests/unwind.ry-ir`: `@guarded` and `@main` have landing pads
+/// and the personality of C++, `@write_all` a personality it does not need;
+/// the types are reached through the global offset table, as clang reaches
+/// them for [`EXCEPTIONS_CPP`]. Linked, `__unwind_info` names the
+/// personality once, by an entry of `__got` the loader binds, and gives each
+/// function with data the place of its data.
+pub fn check_exceptions(arch: Arch, file: &[u8], exe: Option<&Linked>) {
+    let ours = exceptions(file);
+    let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+    assert_eq!(ours.guarded, names(&["_guarded", "_main"]));
+    assert_eq!(ours.personalities, names(&["___gxx_personality_v0"]));
+    let info = macho::read(file).unwrap();
+    let table = info.sections.iter().find(|s| s.name == "__gcc_except_tab").unwrap();
+    let types: BTreeSet<String> = table.relocs.iter().map(|r| info.symbols[r.symbol as usize].name.clone()).collect();
+    assert_eq!(types, names(&["__ZTIi", "__ZTId"]));
+    if have("clang") {
+        let dir = TempDir::new(&format!("exceptions-{}", arch.name()));
+        let theirs = exceptions(&clang_cxx(&dir, arch, "exceptions", EXCEPTIONS_CPP));
+        assert_eq!(theirs.guarded, names(&["__Z7catcheri", "__Z7cleanupi"]));
+        assert_eq!(ours.personalities, theirs.personalities);
+        assert_eq!(ours.type_relocs, theirs.type_relocs);
+        assert_eq!(ours.sections, theirs.sections);
+    }
+    let Some(exe) = exe else { return };
+    let unwind = exe.unwind_info();
+    let base = exe.image_base();
+    assert_eq!(unwind.personalities.len(), 1, "{unwind:?}");
+    assert_eq!(exe.section_of(base + unwind.personalities[0] as u64), Some("__got"));
+    let table_in_exe = exe.info.sections.iter().find(|s| s.name == "__gcc_except_tab").unwrap().addr;
+    let mut found = vec![];
+    for e in compact_entries(file) {
+        let name = e.function.strip_prefix('_').unwrap().to_string();
+        let name = name.as_str();
+        let offset = (exe.address(name).unwrap() - base) as u32;
+        let encoding = unwind.encoding(offset);
+        assert_eq!(encoding & 0xcfff_ffff, e.encoding, "{name}");
+        match e.lsda {
+            Some(lsda) => {
+                assert_eq!(encoding & 0x3000_0000, 0x1000_0000, "{name}: the first personality");
+                let at = (table_in_exe + (lsda - table.addr) - base) as u32;
+                assert!(unwind.lsdas.contains(&(offset, at)), "{name}: {:?}", unwind.lsdas);
+                found.push(name.to_string());
+            }
+            None => assert_eq!(encoding & 0x3000_0000, 0, "{name}"),
+        }
+    }
+    assert_eq!(unwind.lsdas.len(), found.len());
+    if have("llvm-objdump") {
+        let dir = TempDir::new(&format!("bind-{}", arch.name()));
+        std::fs::write(dir.0.join("a.out"), &exe.file).unwrap();
+        let out = Command::new("llvm-objdump").args(["--macho", "--bind"]).arg(dir.0.join("a.out")).output().unwrap();
+        let binds = String::from_utf8_lossy(&out.stdout);
+        // From libc++, which re-exports libc++abi: libSystem has none of them.
+        for symbol in ["___gxx_personality_v0", "__ZTIi", "__ZTId"] {
+            assert!(
+                binds.lines().any(|l| l.contains("__got") && l.contains(" libc++ ") && l.ends_with(symbol)),
+                "{symbol}: {binds}"
+            );
+        }
+    }
 }

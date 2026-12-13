@@ -13,7 +13,16 @@
 //!
 //! A 32-bit relative address in data (`rel32`) is the difference of two
 //! symbols: a `SUBTRACTOR` relocation that names the object holding the
-//! field, then an `UNSIGNED` one that names the target.
+//! field, then an `UNSIGNED` one that names the target. The address of the
+//! entry of the global offset table of a symbol (`gotrel`) is a relocation
+//! of its own (`X86_64_RELOC_GOT`, `ARM64_RELOC_POINTER_TO_GOT`).
+//!
+//! The unwinding tables ([`crate::macho_unwind`]) are data objects in the
+//! sections clang writes them to, with the types and attributes it gives
+//! them. The linker reads `__LD,__compact_unwind` entry by entry: the object
+//! that holds the entries has no symbol, and the addresses of the functions
+//! and of their language-specific data are relocations relative to their
+//! sections, as clang writes them.
 
 use crate::{Arch, Error, Object, RelocKind, Result};
 use ryvex_ir::Linkage;
@@ -40,6 +49,16 @@ pub const MIN_MACOS: u32 = 11 << 16;
 
 /// A section of zeros that the file does not hold.
 pub const S_ZEROFILL: u32 = 0x1;
+/// A section the linker reads entry by entry (`__TEXT,__eh_frame`).
+pub const S_COALESCED: u32 = 0xb;
+/// The attributes clang gives `__TEXT,__eh_frame`: no table of contents of
+/// its symbols, which are dropped from an executable, and kept while what
+/// it describes is (`S_ATTR_NO_TOC`, `S_ATTR_STRIP_STATIC_SYMS`,
+/// `S_ATTR_LIVE_SUPPORT`).
+pub const EH_FRAME_ATTRIBUTES: u32 = 0x4000_0000 | 0x2000_0000 | 0x0800_0000;
+/// A section for the linker, not in the executable
+/// (`__LD,__compact_unwind`).
+pub const S_ATTR_DEBUG: u32 = 0x0200_0000;
 const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x8000_0000;
 const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x0000_0400;
 
@@ -56,6 +75,9 @@ pub const ARM64_RELOC_PAGE21: u8 = 3;
 pub const ARM64_RELOC_PAGEOFF12: u8 = 4;
 pub const ARM64_RELOC_GOT_LOAD_PAGE21: u8 = 5;
 pub const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u8 = 6;
+/// 4 bytes: the address of the entry of the global offset table of the
+/// symbol, relative to the field, in data.
+pub const ARM64_RELOC_POINTER_TO_GOT: u8 = 7;
 /// Carries, in the place of a symbol number, the addend of the relocation
 /// that follows it.
 pub const ARM64_RELOC_ADDEND: u8 = 10;
@@ -64,6 +86,9 @@ pub const X86_64_RELOC_UNSIGNED: u8 = 0;
 pub const X86_64_RELOC_SIGNED: u8 = 1;
 pub const X86_64_RELOC_BRANCH: u8 = 2;
 pub const X86_64_RELOC_GOT_LOAD: u8 = 3;
+/// As [`ARM64_RELOC_POINTER_TO_GOT`]; the field holds the addend, counted
+/// from its end.
+pub const X86_64_RELOC_GOT: u8 = 4;
 /// As [`ARM64_RELOC_SUBTRACTOR`].
 pub const X86_64_RELOC_SUBTRACTOR: u8 = 5;
 
@@ -142,6 +167,9 @@ struct Pending<'a> {
     /// For a 32-bit relative address in data: the object that holds the
     /// field, and where in it.
     from: Option<(&'a str, u32)>,
+    /// The address of the entry of the global offset table of the symbol,
+    /// relative, in data.
+    got: bool,
 }
 
 struct Section<'a> {
@@ -208,6 +236,24 @@ struct Defined<'a> {
     section: usize,
     offset: u64,
     size: u64,
+    /// Whether the symbol table names it.
+    named: bool,
+}
+
+/// The type and attributes of a section a data object names: those clang
+/// gives the sections of the unwinding tables, none for the others.
+fn section_flags(segment: &str, name: &str) -> u32 {
+    match (segment, name) {
+        ("__TEXT", "__eh_frame") => S_COALESCED | EH_FRAME_ATTRIBUTES,
+        ("__LD", "__compact_unwind") => S_ATTR_DEBUG,
+        _ => 0,
+    }
+}
+
+/// Whether the linker reads a section entry by entry, the addresses of the
+/// symbols of the object it holds relative to their sections.
+fn read_by_entries(segment: &str, name: &str) -> bool {
+    (segment, name) == ("__LD", "__compact_unwind")
 }
 
 fn name16(s: &str) -> [u8; 16] {
@@ -234,17 +280,17 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         let offset = text.place(&f.code, f.align, pad);
         for r in &f.relocs {
             let (offset, addend) = (offset as u32 + r.offset, r.addend);
-            text.relocs.push(Pending { offset, kind: r.kind, symbol: &r.symbol, addend, from: None });
+            text.relocs.push(Pending { offset, kind: r.kind, symbol: &r.symbol, addend, from: None, got: false });
         }
         let size = f.code.len() as u64;
-        defined.push(Defined { name: &f.name, linkage: f.linkage, section: TEXT, offset, size });
+        defined.push(Defined { name: &f.name, linkage: f.linkage, section: TEXT, offset, size, named: true });
     }
     // The sections objects name, in the order they first appear.
     for d in &obj.data {
         if let Some((segment, name)) = named_section(d)?
             && !sections.iter().any(|s| s.segment == segment && s.name == name)
         {
-            sections.push(Section::new(name, segment, 0));
+            sections.push(Section::new(name, segment, section_flags(segment, name)));
         }
     }
     // The zeros no file holds come last in the segment.
@@ -258,7 +304,8 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             sec.align = sec.align.max(align);
             let offset = sec.zeros.next_multiple_of(align as u64);
             sec.zeros = offset + d.zeros;
-            defined.push(Defined { name: &d.name, linkage: d.linkage, section: bss, offset, size: d.zeros });
+            let size = d.zeros;
+            defined.push(Defined { name: &d.name, linkage: d.linkage, section: bss, offset, size, named: true });
             continue;
         }
         let section = match (named, d.writable, d.relocs.is_empty()) {
@@ -288,6 +335,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             let (kind, from) = match r.form {
                 ryvex_ir::RelocForm::Abs64 => (RelocKind::Abs64, None),
                 ryvex_ir::RelocForm::Rel32 => (RelocKind::PcRel32, Some((d.name.as_str(), r.offset))),
+                ryvex_ir::RelocForm::GotRel32 => (RelocKind::PcRel32, None),
                 ryvex_ir::RelocForm::Abs32 => {
                     return Err(Error(format!("{}: an address of 4 bytes, which a 64-bit target has not", d.name)));
                 }
@@ -299,9 +347,11 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                 }
             };
             let (offset, addend) = (offset as u32 + r.offset, r.addend);
-            sec.relocs.push(Pending { offset, kind, symbol: &r.symbol, addend, from });
+            let got = r.form == ryvex_ir::RelocForm::GotRel32;
+            sec.relocs.push(Pending { offset, kind, symbol: &r.symbol, addend, from, got });
         }
-        defined.push(Defined { name: &d.name, linkage: d.linkage, section, offset, size: d.size() });
+        let named = !read_by_entries(sec.segment, sec.name);
+        defined.push(Defined { name: &d.name, linkage: d.linkage, section, offset, size: d.size(), named });
     }
 
     // The sections of the file: the code always, the others when they hold
@@ -330,13 +380,13 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         let twice = defined.iter().find(|d| !std::ptr::eq(by_name[d.name], *d)).expect("a name defined twice");
         return Err(Error(format!("{} is defined twice", twice.name)));
     }
-    let mut external: Vec<&Defined> = defined.iter().filter(|d| d.linkage == Linkage::Export).collect();
+    let mut external: Vec<&Defined> = defined.iter().filter(|d| d.linkage == Linkage::Export && d.named).collect();
     external.sort_by_key(|d| d.name);
     let mut undefined: Vec<&str> =
         sections.iter().flat_map(|s| &s.relocs).map(|r| r.symbol).filter(|s| !by_name.contains_key(s)).collect();
     undefined.sort();
     undefined.dedup();
-    let locals: Vec<&Defined> = defined.iter().filter(|d| d.linkage == Linkage::Local).collect();
+    let locals: Vec<&Defined> = defined.iter().filter(|d| d.linkage == Linkage::Local && d.named).collect();
     let mut strtab = vec![0u8];
     let mut symtab = vec![];
     let mut index: HashMap<&str, u32> = HashMap::new();
@@ -361,6 +411,12 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let nsyms = index.len() as u32;
     strtab.resize(strtab.len().next_multiple_of(8), 0);
 
+    // Where each symbol of the object is: the number of its section and its
+    // address, for the relocations relative to sections.
+    let places: HashMap<&str, (u32, u64)> =
+        defined.iter().map(|d| (d.name, (number(d.section) as u32, sections[d.section].addr + d.offset))).collect();
+    let unsigned = if arch == Arch::Aarch64 { ARM64_RELOC_UNSIGNED } else { X86_64_RELOC_UNSIGNED };
+
     // Relocations: the addend goes where the address will be written, except
     // in the instructions of arm64, which have no room for it.
     let mut sound = true;
@@ -369,10 +425,49 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         let s = &mut sections[i];
         // From the end of the section to its start, as other compilers do.
         s.relocs.sort_by_key(|r| std::cmp::Reverse(r.offset));
+        let by_entries = read_by_entries(s.segment, s.name);
         let mut table = vec![];
         for r in &s.relocs {
             let at = r.offset as usize;
-            let symbol = index[r.symbol];
+            // The address of the entry of the table, relative to the field.
+            if r.got {
+                let (kind, field) = match arch {
+                    Arch::Aarch64 if r.addend == 0 => (ARM64_RELOC_POINTER_TO_GOT, 0),
+                    Arch::Aarch64 => {
+                        return Err(Error(format!("{}: an entry of the GOT is reached without addend", r.symbol)));
+                    }
+                    _ => {
+                        let field = i32::try_from(r.addend + 4)
+                            .map_err(|_| Error(format!("{}: addend too large", r.symbol)))?;
+                        (X86_64_RELOC_GOT, field)
+                    }
+                };
+                s.data[at..at + 4].copy_from_slice(&field.to_le_bytes());
+                let symbol = index[r.symbol];
+                Entry { address: r.offset, symbol, pcrel: true, length: 2, external: true, kind }.write(&mut table);
+                continue;
+            }
+            // An address the linker reads entry by entry: relative to the
+            // section of a symbol of the object.
+            if let (true, RelocKind::Abs64, Some(&(section, place))) = (by_entries, r.kind, places.get(r.symbol)) {
+                if let Some(d) = by_name.get(r.symbol) {
+                    sound &= (0..=d.size as i64).contains(&r.addend);
+                }
+                s.data[at..at + 8].copy_from_slice(&place.wrapping_add(r.addend as u64).to_le_bytes());
+                let entry = Entry {
+                    address: r.offset,
+                    symbol: section,
+                    pcrel: false,
+                    length: 3,
+                    external: false,
+                    kind: unsigned,
+                };
+                entry.write(&mut table);
+                continue;
+            }
+            let symbol = *index
+                .get(r.symbol)
+                .ok_or_else(|| Error(format!("{}: no symbol names it, for a relocation", r.symbol)))?;
             // The difference of two symbols: the target, less the object
             // that holds the field; the field holds what is left to add.
             if let Some((holder, within)) = r.from {
@@ -1041,5 +1136,113 @@ mod tests {
         assert_eq!((info.sections[1].size, info.sections[1].flags), (16, 0));
         let e = write_object(&object("__DATA,__mine", 1 << 40)).unwrap_err();
         assert_eq!(e.0, "@x: 1099511627776 zero bytes after its 1 bytes do not fit in an object file");
+    }
+
+    /// The unwinding tables as clang writes them: `__compact_unwind` with
+    /// the attribute of debugging sections, its functions and data by
+    /// relocations relative to their sections, its personality by its
+    /// symbol; the types of `__gcc_except_tab` and the personality of
+    /// `__eh_frame` through the global offset table.
+    #[test]
+    fn unwinding_tables() {
+        use crate::macho_unwind;
+        use crate::unwind::Cfi::{DefCfa, DefCfaOffset, Saved};
+        use crate::unwind::{CallSite, Pad, Unwind};
+        for arch in [Arch::X86_64, Arch::Aarch64] {
+            let (got, unsigned) = match arch {
+                Arch::X86_64 => (X86_64_RELOC_GOT, X86_64_RELOC_UNSIGNED),
+                _ => (ARM64_RELOC_POINTER_TO_GOT, ARM64_RELOC_UNSIGNED),
+            };
+            let (frame, odd) = match arch {
+                Arch::X86_64 => {
+                    (vec![DefCfa(7, 16), Saved(6, 16), DefCfa(6, 16)], vec![DefCfaOffset(16), Saved(3, 16)])
+                }
+                _ => (vec![DefCfa(29, 16), Saved(29, 16), Saved(30, 8)], vec![DefCfaOffset(16), Saved(19, 16)]),
+            };
+            let guarded = |rules: Vec<crate::unwind::Cfi>| Unwind {
+                cfi: rules.into_iter().map(|r| (4, r)).collect(),
+                calls: vec![CallSite { start: 8, end: 12, pad: Some(0) }],
+                pads: vec![Pad {
+                    at: 12,
+                    cleanup: false,
+                    clauses: vec![ryvex_ir::Clause::Catch(Some("_ZTIi".into()))],
+                }],
+                personality: Some("__gxx_personality_v0".into()),
+                types: vec![Some("_ZTIi".into())],
+            };
+            let functions = vec![
+                function("main", Linkage::Export, vec![0; 16], vec![]),
+                function("odd", Linkage::Local, vec![0; 16], vec![]),
+            ];
+            let data = macho_unwind::tables(arch, &functions, &[guarded(frame), guarded(odd)]).unwrap();
+            let file = write_object(&Object { arch, os: Os::Macos, functions, data }).unwrap();
+            let info = read(&file).unwrap();
+            let section = |name: &str| info.sections.iter().position(|s| s.name == name).unwrap();
+            let names: Vec<(&str, u32, u32)> =
+                info.sections.iter().map(|s| (s.name.as_str(), s.flags, s.align)).collect();
+            assert_eq!(
+                names,
+                [
+                    ("__text", 0x8000_0400, 16),
+                    ("__gcc_except_tab", 0, 4),
+                    ("__compact_unwind", S_ATTR_DEBUG, 8),
+                    ("__eh_frame", S_COALESCED | EH_FRAME_ATTRIBUTES, 8)
+                ],
+                "{}",
+                arch.name()
+            );
+            assert!(info.symbols.iter().all(|s| !s.name.contains("compact_unwind")));
+            // The entries: @main has its data, @odd only the DWARF mode.
+            let compact = &info.sections[section("__compact_unwind")];
+            let bytes = info.contents(&file, compact);
+            let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+            let mut relocs: Vec<(u32, bool, u8, u8)> =
+                compact.relocs.iter().map(|r| (r.address, r.external, r.kind, r.length)).collect();
+            relocs.sort();
+            assert_eq!(
+                relocs,
+                [(0, false, unsigned, 3), (16, true, unsigned, 3), (24, false, unsigned, 3), (32, false, unsigned, 3)]
+            );
+            let to = |at: u32| compact.relocs.iter().find(|r| r.address == at).unwrap();
+            assert_eq!(to(0).symbol as usize, section("__text") + 1);
+            assert_eq!(to(32).symbol as usize, section("__text") + 1);
+            assert_eq!(info.symbols[to(16).symbol as usize].name, "___gxx_personality_v0");
+            assert_eq!(to(24).symbol as usize, section("__gcc_except_tab") + 1);
+            let text = &info.sections[section("__text")];
+            assert_eq!([u64_at(0), u64_at(32)], [text.addr, text.addr + 16]);
+            let table = &info.sections[section("__gcc_except_tab")];
+            assert_eq!(u64_at(24), table.addr);
+            assert_eq!(u64_at(56), 0, "the DWARF mode names no data");
+            // The type and the personality through the GOT: pcrel, 4 bytes,
+            // by symbol; the field holds 4 on x86-64 (the end of the field
+            // is where the address counts from), 0 on arm64.
+            let gots: Vec<(&str, &str, bool, u8, u32)> = info
+                .sections
+                .iter()
+                .flat_map(|s| s.relocs.iter().filter(|r| r.kind == got).map(move |r| (s, r)))
+                .map(|(s, r)| {
+                    let at = r.address as usize;
+                    let content = u32::from_le_bytes(info.contents(&file, s)[at..at + 4].try_into().unwrap());
+                    (
+                        s.name.as_str(),
+                        info.symbols[r.symbol as usize].name.as_str(),
+                        r.pcrel && r.external,
+                        r.length,
+                        content,
+                    )
+                })
+                .collect();
+            let field = if arch == Arch::X86_64 { 4 } else { 0 };
+            assert_eq!(
+                gots,
+                [
+                    ("__gcc_except_tab", "__ZTIi", true, 2, field),
+                    ("__gcc_except_tab", "__ZTIi", true, 2, field),
+                    ("__eh_frame", "___gxx_personality_v0", true, 2, field)
+                ],
+                "{}",
+                arch.name()
+            );
+        }
     }
 }

@@ -565,6 +565,23 @@ fn the_relocations_relative_to_the_image() {
     assert_eq!(ryvex_ir::binary::read_module(&ryvex_ir::binary::module(&m)).unwrap(), m);
 }
 
+/// The address of the entry of the global offset table of a symbol,
+/// relative, as the unwinding tables of Mach-O point at a personality or a
+/// type: kept by the text and the binary form, 4 bytes.
+#[test]
+fn the_relocations_to_the_global_offset_table() {
+    let text = "data @type align 8 = zeroes 8\n\
+                data @table align 4 = zeroes 8 { 4: gotrel @type }\n";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.data[1].relocs[0].form, RelocForm::GotRel32);
+    assert_eq!(RelocForm::GotRel32.bytes(), 4);
+    let printed = m.to_string();
+    assert!(printed.contains("{ 4: gotrel @type }"), "{printed}");
+    assert_eq!(parse::module(&printed).unwrap(), m);
+    assert_eq!(ryvex_ir::binary::read_module(&ryvex_ir::binary::module(&m)).unwrap(), m);
+}
+
 /// Memory of the stack of a size known when the program runs: `alloca`,
 /// and the level of the stack kept and set back around a loop. The text
 /// and the binary form keep them, the verifier checks their types, and the

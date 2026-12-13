@@ -33,9 +33,10 @@
 //! each function too, after the module is made ready for the system (its
 //! requests to the system become calls to libSystem or to kernel32): their
 //! keys add what else the code reads (the table of the functions with
-//! variable arguments of ARM64, [`Reuse::with_context`]), and on Windows,
-//! the unwinding information of each function, a data object of its own,
-//! is kept with its code ([`Reuse::with_data`]).
+//! variable arguments of ARM64, [`Reuse::with_context`]); on macOS, what
+//! the unwinder needs of each function is kept with its code as on Linux
+//! ([`Reuse::unwinding`]), and on Windows, the unwinding information of
+//! each function, a data object of its own ([`Reuse::with_data`]).
 //!
 //! The backend of WebAssembly keeps the body of each function, without
 //! what it reads of the rest of the module: the indices of the functions it

@@ -381,6 +381,9 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
                 ryvex_ir::RelocForm::Prel31 | ryvex_ir::RelocForm::Needs => {
                     return Err(Error(format!("@{}: a relocation of the unwinding tables of ARM", d.name)));
                 }
+                ryvex_ir::RelocForm::GotRel32 => {
+                    return Err(Error(format!("@{}: an entry of the global offset table of Mach-O", d.name)));
+                }
                 // The handler of a function in its unwinding information.
                 ryvex_ir::RelocForm::ImageRel32 => {
                     let rva = u32::try_from(target.wrapping_sub(IMAGE_BASE))

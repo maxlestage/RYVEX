@@ -146,7 +146,9 @@ impl<'m> Interpreter<'m> {
                 let at = place as usize;
                 match r.form {
                     RelocForm::Abs64 => order.write(value, &mut mem[at..at + 8]),
-                    RelocForm::Rel32 => order.write(value.wrapping_sub(place), &mut mem[at..at + 4]),
+                    RelocForm::Rel32 | RelocForm::GotRel32 => {
+                        order.write(value.wrapping_sub(place), &mut mem[at..at + 4])
+                    }
                     RelocForm::Abs32 | RelocForm::ImageRel32 => order.write(value, &mut mem[at..at + 4]),
                     RelocForm::Prel31 => {
                         let high = order.read(&mem[at..at + 4]) & 0x8000_0000;

@@ -319,7 +319,8 @@ fn objects_hold_what_those_of_clang_hold() {
             assert_eq!(ours, theirs, "{what}: what llvm-readobj reads in the object of ryvex-c and in clang's");
             // The fields the summary holds were all found.
             assert_eq!(ours.header.len(), 5);
-            assert_eq!(ours.sections.len(), 2, "{:?}", ours.sections);
+            // __text, __data and __compact_unwind, as clang writes them.
+            assert_eq!(ours.sections.len(), 3, "{:?}", ours.sections);
             let locals = if level == Level::O0 { 2 } else { 1 };
             assert_eq!((ours.local_symbols.len(), ours.other_symbols.len()), (locals, 13));
             assert!(ours.relocations["__text"].len() >= 9, "{:?}", ours.relocations);

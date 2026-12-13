@@ -60,6 +60,11 @@
 //! but for its type table, which holds the addresses of the types (8 bytes,
 //! `absptr`) as clang writes it for `x86_64-w64-mingw32`.
 //!
+//! macOS reads other tables, written by [`crate::macho_unwind`] from the
+//! same description of each function: an entry of compact unwinding
+//! information per function, with the language-specific data above where
+//! the function has landing pads.
+//!
 //! The executables RYVEX links itself have no unwinder: [`is_table`] tells
 //! its linker which objects to leave out.
 
@@ -180,9 +185,14 @@ impl Unwind {
     }
 }
 
-/// Whether a data object is one of the tables of unwinding.
+/// Whether a data object is one of the tables of unwinding, of ELF or of
+/// Mach-O.
 pub fn is_table(d: &Data) -> bool {
-    matches!(d.section.as_deref(), Some(EH_FRAME | EXCEPT_TABLE | ARM_EXIDX | ARM_EXTAB))
+    use crate::macho_unwind::{COMPACT_UNWIND, MACHO_EH_FRAME, MACHO_EXCEPT_TABLE};
+    matches!(
+        d.section.as_deref(),
+        Some(EH_FRAME | EXCEPT_TABLE | ARM_EXIDX | ARM_EXTAB | COMPACT_UNWIND | MACHO_EH_FRAME | MACHO_EXCEPT_TABLE)
+    )
 }
 
 /// The error of a backend that does not compile unwinding, for a function
@@ -191,7 +201,7 @@ pub fn refuse(f: &Function, target: &str) -> Result<()> {
     if f.uses_unwind() {
         return Err(Error(format!(
             "@{}: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
-             s390x, SPARC64, i686 and ARMv7, and for Windows on x86-64, not for {target}",
+             s390x, SPARC64, i686 and ARMv7, for Windows on x86-64 and for macOS, not for {target}",
             f.name
         )));
     }
@@ -202,14 +212,14 @@ const DW_EH_PE_OMIT: u8 = 0xff;
 const DW_EH_PE_ABSPTR: u8 = 0x00;
 const DW_EH_PE_ULEB128: u8 = 0x01;
 /// `pcrel | sdata4`.
-const PCREL: u8 = 0x1b;
+pub(crate) const PCREL: u8 = 0x1b;
 /// `indirect | pcrel | sdata4`.
-const INDIRECT: u8 = 0x9b;
+pub(crate) const INDIRECT: u8 = 0x9b;
 /// `indirect | pcrel`: the encoding of the type table on ARM Linux (that of
 /// `R_ARM_TARGET2` there), which its C++ libraries expect.
 const ARM_TTYPE: u8 = 0x90;
 
-fn uleb(out: &mut Vec<u8>, mut x: u64) {
+pub(crate) fn uleb(out: &mut Vec<u8>, mut x: u64) {
     loop {
         let b = (x & 0x7f) as u8;
         x >>= 7;
@@ -221,7 +231,7 @@ fn uleb(out: &mut Vec<u8>, mut x: u64) {
     }
 }
 
-fn sleb(out: &mut Vec<u8>, mut x: i64) {
+pub(crate) fn sleb(out: &mut Vec<u8>, mut x: i64) {
     loop {
         let b = (x & 0x7f) as u8;
         x >>= 7;
@@ -285,7 +295,7 @@ pub fn entry(arch: Arch) -> Option<Entry> {
 /// the unwinder of the system: the factor of the offsets of saved
 /// registers, the register of the return address, and the call frame
 /// instructions for the entry of a function.
-fn common(arch: Arch) -> Result<(u32, u8, Vec<u8>)> {
+pub(crate) fn common(arch: Arch) -> Result<(u32, u8, Vec<u8>)> {
     let supported = matches!(
         arch,
         Arch::X86_64
@@ -410,7 +420,7 @@ pub fn instructions(order: ByteOrder, rules: &[(u32, Cfi)], factor: u32, name: &
 
 /// Ends an entry of `.eh_frame` started at `start`: pads it to 8 bytes with
 /// `DW_CFA_nop` and writes its length.
-fn close(order: ByteOrder, out: &mut Vec<u8>, start: usize) {
+pub(crate) fn close(order: ByteOrder, out: &mut Vec<u8>, start: usize) {
     while !(out.len() - start).is_multiple_of(8) {
         out.push(0);
     }
@@ -420,7 +430,7 @@ fn close(order: ByteOrder, out: &mut Vec<u8>, start: usize) {
 
 /// How the type table of the language-specific data points at the types.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Types {
+pub(crate) enum Types {
     /// 4 bytes relative to the entry, to the `DW.ref` object that holds
     /// the address of the type (`indirect | pcrel | sdata4`).
     Indirect,
@@ -430,13 +440,17 @@ enum Types {
     /// The address of the type itself, 8 bytes (`absptr`): Windows, whose
     /// loader moves such addresses (MinGW, as clang writes it).
     Absolute,
+    /// 4 bytes relative to the entry, to the entry of the global offset
+    /// table that holds the address of the type (`indirect | pcrel |
+    /// sdata4`, [`RelocForm::GotRel32`]): Mach-O, as clang writes it.
+    Got,
 }
 
 /// The language-specific data of a function with landing pads, and the
 /// relocations of its type table. On ARM, the lists of the exception
 /// specifications are words that point at the types, as the type table
 /// does.
-fn lsda(u: &Unwind, types: Types) -> (Vec<u8>, Vec<Reloc>) {
+pub(crate) fn lsda(u: &Unwind, types: Types) -> (Vec<u8>, Vec<Reloc>) {
     let arm = types == Types::Arm;
     let type_index = |t: &Option<String>| u.types.iter().position(|x| x == t).expect("a type of the function") + 1;
     // The lists of exception specifications, after the type table: type
@@ -523,7 +537,7 @@ fn lsda(u: &Unwind, types: Types) -> (Vec<u8>, Vec<Reloc>) {
         .find(|&pad| (2 + uleb_len((after + pad + types_len) as u64) + after + pad).is_multiple_of(4))
         .unwrap_or(0);
     out.push(match types {
-        Types::Indirect => INDIRECT,
+        Types::Indirect | Types::Got => INDIRECT,
         Types::Arm => ARM_TTYPE,
         Types::Absolute => DW_EH_PE_ABSPTR,
     });
@@ -537,6 +551,7 @@ fn lsda(u: &Unwind, types: Types) -> (Vec<u8>, Vec<Reloc>) {
         if let Some(symbol) = t {
             let (symbol, form) = match types {
                 Types::Absolute => (symbol.to_string(), RelocForm::Abs64),
+                Types::Got => (symbol.to_string(), RelocForm::GotRel32),
                 _ => (slot_name(symbol), RelocForm::Rel32),
             };
             relocs.push(Reloc { offset: out.len() as u32, symbol, addend: 0, form });

@@ -347,6 +347,8 @@ impl Parser {
                     RelocForm::Needs
                 } else if self.eat_word("imagerel") {
                     RelocForm::ImageRel32
+                } else if self.eat_word("gotrel") {
+                    RelocForm::GotRel32
                 } else {
                     RelocForm::Abs64
                 };

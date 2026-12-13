@@ -1329,6 +1329,13 @@ pub enum RelocForm {
     /// (`IMAGE_REL_AMD64_ADDR32NB`). Where nothing is loaded at an image
     /// base (the interpreter), the address itself.
     ImageRel32,
+    /// 4 bytes: the address of the entry of the global offset table that
+    /// holds the address of the symbol, plus the addend, minus the address
+    /// of the field: what the unwinding tables of Mach-O hold to reach a
+    /// personality or a type of another image (`X86_64_RELOC_GOT`,
+    /// `ARM64_RELOC_POINTER_TO_GOT`). Where there is no such table (the
+    /// interpreter), the address of the symbol, relative, as `Rel32`.
+    GotRel32,
 }
 
 impl RelocForm {
@@ -1336,7 +1343,7 @@ impl RelocForm {
     pub fn bytes(self) -> u32 {
         match self {
             RelocForm::Abs64 => 8,
-            RelocForm::Rel32 | RelocForm::Abs32 | RelocForm::Prel31 | RelocForm::ImageRel32 => 4,
+            RelocForm::Rel32 | RelocForm::Abs32 | RelocForm::Prel31 | RelocForm::ImageRel32 | RelocForm::GotRel32 => 4,
             RelocForm::Needs => 0,
         }
     }

@@ -103,10 +103,14 @@ fn check(name: &str, text: &str) {
         let listing = support::disassemble(&dir, "program.o", &file);
         assert!(!listing.contains("syscall"), "{name}");
     }
+    // Each function unwinds by the entry of `__compact_unwind` the object
+    // gives it, and by `__unwind_info` once linked.
+    support::check_object_unwinding(Arch::X86_64, &obj, &file, None);
     if support::have_linker() {
         let exe = support::Linked::new(darwin::compile_executable(&m).unwrap_or_else(|e| panic!("{name}: {e}")));
         let relocs: usize = obj.functions.iter().map(|f| f.relocs.len()).sum();
         assert_eq!(exe.check_code(&obj), relocs, "{name}");
+        support::check_object_unwinding(Arch::X86_64, &obj, &file, Some(&exe));
         let needs: Vec<&str> = exe.info.undefined().filter(|s| *s != "dyld_stub_binder").collect();
         assert!(needs.iter().all(|s| ["_write", "_exit"].contains(s)), "{name}: {needs:?}");
     }
@@ -255,7 +259,10 @@ b0:
     use macho::{X86_64_RELOC_GOT_LOAD as GOT, X86_64_RELOC_SIGNED as SIGNED};
     assert_eq!(kinds, [(SIGNED, "_both"), (SIGNED, "_here"), (GOT, "_environ"), (GOT, "_puts")]);
     // An ELF object writes them as R_X86_64_REX_GOTPCRELX, as for code
-    // independent of its position; the function is R_X86_64_PLT32.
+    // independent of its position; the function is R_X86_64_PLT32. The
+    // unwinding tables of macOS are left out: they are not for ELF.
+    let mut obj = obj;
+    obj.data.retain(|d| !ryvex_codegen::unwind::is_table(d));
     let elf = elf::write_object(&obj).unwrap();
     let mut kinds = elf_relocs(&elf);
     kinds.sort();
@@ -392,4 +399,25 @@ fn executable_for_macos() {
     // Without main there is no program.
     let no_main = parse::module("export fn @f() {\nb0:\n  ret\n}\n").unwrap();
     assert!(darwin::compile_executable(&no_main).is_err());
+}
+
+/// `ryvex-ir/tests/unwind.ry-ir` for macOS: the tables of C++ exceptions as
+/// clang writes them, linked by `ld64.lld` into `__unwind_info`; every
+/// function unwinds by its encoding.
+#[test]
+fn exceptions_for_macos() {
+    let m = parse::module(include_str!("../../ryvex-ir/tests/unwind.ry-ir")).unwrap();
+    let obj = X64.compile_for(&m, Os::Macos).unwrap();
+    let file = ryvex_codegen::write_object(&obj).unwrap();
+    let exe = support::have_linker().then(|| support::Linked::new(darwin::compile_executable(&m).unwrap()));
+    support::check_object_unwinding(Arch::X86_64, &obj, &file, exe.as_ref());
+    support::check_exceptions(Arch::X86_64, &file, exe.as_ref());
+    // The personality of Rust, as rustc names it in its IR, by its symbol.
+    let rust = include_str!("../../ryvex-ir/tests/unwind.ry-ir").replace("__gxx_personality_v0", "rust_eh_personality");
+    let obj = X64.compile_for(&parse::module(&rust).unwrap(), Os::Macos).unwrap();
+    let file = ryvex_codegen::write_object(&obj).unwrap();
+    let found = support::exceptions(&file);
+    assert_eq!(found.personalities.into_iter().collect::<Vec<_>>(), ["_rust_eh_personality"]);
+    assert_eq!(found.guarded.len(), 2);
+    support::check_object_unwinding(Arch::X86_64, &obj, &file, None);
 }

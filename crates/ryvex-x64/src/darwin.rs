@@ -6,9 +6,14 @@
 //!   and Mach-O has no copy of a variable of a library in the executable.
 //! - `sys` operations call libSystem, and the program starts at `main` (see
 //!   [`ryvex_codegen::darwin`]).
+//! - The unwinding tables are those of Mach-O ([`ryvex_codegen::macho_unwind`]):
+//!   an entry of compact unwinding information per function. The frame of
+//!   every function is one the `RBP_FRAME` mode describes: rbp pushed, then
+//!   the registers saved at rbp - 8, rbp - 16... (at most five, rbx and r12
+//!   to r15), the encoding giving their number and order.
 
 use crate::inst::Inst;
-use crate::{X64, compile_function_with, defined_symbols};
+use crate::{X64, compile_function_unwind, defined_symbols};
 use ryvex_codegen::{Arch, Backend, Error, Object, Os, Result, ld64, macho};
 use ryvex_ir::Module;
 
@@ -20,19 +25,17 @@ pub fn compile(module: &Module) -> Result<Object> {
             f.name
         )));
     }
-    for f in &module.functions {
-        ryvex_codegen::unwind::refuse(f, "macOS")?;
-    }
     let module = ryvex_codegen::darwin::prepare(module)?;
     let defined = defined_symbols(&module);
-    // The code of each function is kept between builds.
+    // The code of each function is kept between builds, with what the
+    // unwinder needs of it.
     let reuse = ryvex_codegen::reuse::Reuse::new(&module, "x86_64-macos");
-    let functions = module
+    let (functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
         .map(|f| {
-            reuse.plain(f, || {
-                compile_function_with(f, &|name| defined.contains(name), &|lowered| {
+            reuse.unwinding(f, || {
+                compile_function_unwind(f, &|name| defined.contains(name), &|lowered| {
                     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
                         if let Inst::LeaSym { dst, sym } = inst
                             && !defined.contains(sym.as_str())
@@ -43,8 +46,12 @@ pub fn compile(module: &Module) -> Result<Object> {
                 })
             })
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Object { arch: Arch::X86_64, os: Os::Macos, functions, data: module.data.clone() })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let mut data = module.data.clone();
+    data.extend(ryvex_codegen::macho_unwind::tables(Arch::X86_64, &functions, &unwind)?);
+    Ok(Object { arch: Arch::X86_64, os: Os::Macos, functions, data })
 }
 
 /// Compiles a module that defines `main` into an executable for macOS on
