@@ -10,6 +10,17 @@
 //! What the C library and the other objects need at link time is the
 //! business of the system C compiler, which links (RYVEX writes alone the
 //! executables of a single C file that use nothing from the C library).
+//!
+//! RYVEX does not define `__GNUC__` (nor `__clang__`): a compiler that
+//! defines it is expected to have the extensions of GNU C, and the headers
+//! of the C library and of projects then use those RYVEX lacks (inline
+//! assembly, `__builtin_alloca`, variable length arrays...), where they
+//! keep a path of standard C for the other compilers. The checks of an
+//! autoconf `configure` therefore see a C89 compiler that is not GCC (C99
+//! and C11 "unsupported": their programs have a variable length array; no
+//! `alloca`), and CMake a compiler it does not identify, whose checks and
+//! try-compile work but that has no compile features (`C_STANDARD` passes
+//! no option, `target_compile_features` is refused by CMake).
 
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::path::{Path, PathBuf};
@@ -66,7 +77,8 @@ gcc, clang or ryvex-cc to the ryvex executable):
   --version, -v, -dumpmachine, -dumpversion
   -print-...       asked of the system C compiler (the files of the link are its own)
 
-Any other option is refused with its name.";
+Any other option is refused with its name. __GNUC__ is not defined: RYVEX has
+no inline assembly, alloca or variable length arrays, which GNU C has.";
 
 /// A C translation unit to compile.
 #[derive(Clone, Debug)]

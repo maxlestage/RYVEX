@@ -1,0 +1,9 @@
+noinst_LIBRARIES = libprobe.a
+libprobe_a_SOURCES = src/probe.c src/probe.h
+bin_PROGRAMS = probe
+probe_SOURCES = src/main.c
+probe_LDADD = libprobe.a
+check_PROGRAMS = selftest
+selftest_SOURCES = src/selftest.c
+selftest_LDADD = libprobe.a
+TESTS = selftest

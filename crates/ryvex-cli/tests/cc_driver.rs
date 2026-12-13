@@ -5,12 +5,15 @@
 //! compiler) is built by RYVEX and by the system's C compiler, and the
 //! programs agree; then the options one by one: what they do, and what is
 //! refused with its name. `-g` is read by gdb or lldb when one is
-//! installed.
+//! installed; the checks of autoconf are asked one by one, and the projects
+//! of `tests/autoconf_project` and `tests/cmake_project` are configured,
+//! built and tested when autoconf and automake, or CMake, are installed.
 //!
 //! With `RYVEX_TOOLCHAIN_SRC` naming a directory that holds the sources of
 //! real projects (zlib, `zlib-*`; Lua 5.4, `lua-5.4*`, with its tests
-//! `lua-5.4*-tests` beside), they are built the same two ways and their own
-//! tests run; without it that test says so and passes.
+//! `lua-5.4*-tests` beside; GNU sed, `sed-*`; SQLite, `sqlite-autoconf-*`),
+//! they are built the same two ways and their own tests run; without it
+//! that test says so and passes.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -86,7 +89,9 @@ fn run(dir: &TempDir, exe: &str) -> (i32, String) {
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Copies a directory, all of it.
+/// Copies a directory, all of it, each file with its time of modification:
+/// the generated files of autotools stay newer than their sources, and
+/// `make` does not ask for `aclocal` and `automake` again.
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
@@ -100,6 +105,8 @@ fn copy_dir(from: &Path, to: &Path) {
             std::os::unix::fs::symlink(link, &target).unwrap();
         } else {
             std::fs::copy(entry.path(), &target).unwrap();
+            let modified = entry.metadata().unwrap().modified().unwrap();
+            std::fs::File::open(&target).unwrap().set_modified(modified).unwrap();
         }
     }
 }
@@ -389,13 +396,17 @@ fn queries_and_refusals() {
 
 /// Real projects, when `RYVEX_TOOLCHAIN_SRC` names where their sources are:
 /// zlib (`./configure --static`, `make test`, and minigzip of each build on
-/// the other's output) and Lua 5.4 (`make linux`, then its test suite).
+/// the other's output), Lua 5.4 (`make linux`, then its test suite), GNU
+/// sed (its `configure` of autoconf, `make check`: the same results as the
+/// build by the system's compiler, test by test) and SQLite, the archive
+/// `sqlite-autoconf-*` (`./configure --disable-shared --enable-all`, then
+/// its shell on `tests/sqlite.sql`: the same output).
 #[test]
 fn real_projects_from_ryvex_toolchain_src() {
     let Some(src) = std::env::var_os("RYVEX_TOOLCHAIN_SRC") else {
         eprintln!(
-            "skipped: RYVEX_TOOLCHAIN_SRC names no directory with the sources of zlib (zlib-*) or Lua 5.4 \
-             (lua-5.4.*, its tests in lua-5.4.*-tests)"
+            "skipped: RYVEX_TOOLCHAIN_SRC names no directory with the sources of zlib (zlib-*), Lua 5.4 \
+             (lua-5.4.*, its tests in lua-5.4.*-tests), GNU sed (sed-*) or SQLite (sqlite-autoconf-*)"
         );
         return;
     };
@@ -413,7 +424,13 @@ fn real_projects_from_ryvex_toolchain_src() {
     let zlib = names.iter().find(|n| n.starts_with("zlib-"));
     let lua = names.iter().find(|n| n.starts_with("lua-5.4") && !n.ends_with("-tests"));
     let lua_tests = names.iter().find(|n| n.starts_with("lua-5.4") && n.ends_with("-tests"));
-    assert!(zlib.is_some() || lua.is_some(), "no zlib-* or lua-5.4* in {}", src.display());
+    let sed = names.iter().find(|n| n.starts_with("sed-"));
+    let sqlite = names.iter().find(|n| n.starts_with("sqlite-autoconf-"));
+    assert!(
+        zlib.is_some() || lua.is_some() || sed.is_some() || sqlite.is_some(),
+        "no zlib-*, lua-5.4*, sed-* or sqlite-autoconf-* in {}",
+        src.display()
+    );
     let dir = TempDir::new("real");
     let ryvex_cc = format!("{RYVEX} cc");
     if let Some(zlib) = zlib {
@@ -491,6 +508,72 @@ fn real_projects_from_ryvex_toolchain_src() {
             assert!(out.status.success() && log.contains("final OK"), "Lua by {cc}: {log}");
             eprintln!("Lua built by {cc}: its test suite passes ({files} files)");
         }
+    }
+    if let Some(sed) = sed {
+        // The results of each test, by name: some are skipped or fail the
+        // same way whatever the compiler (as root, for one).
+        let mut results = vec![];
+        for (name, cc) in [("ryvex", ryvex_cc.as_str()), ("system", "cc")] {
+            let tree = dir.path(&format!("sed-{name}"));
+            copy_dir(&src.join(sed), &tree);
+            let (ok, log) = tool(&tree, "./configure", &[&format!("CC={cc}")], &[]);
+            assert!(ok, "sed with {cc}: {log}");
+            let (ok, log) = make(&tree, &["-j2"], &[]);
+            assert!(ok, "sed with {cc}: {log}");
+            let (_, log) = make(&tree, &["-k", "-j2", "check"], &[]);
+            let mut lines: Vec<String> = log
+                .lines()
+                .filter(|l| {
+                    ["PASS: ", "FAIL: ", "SKIP: ", "XFAIL: ", "XPASS: ", "ERROR: "].iter().any(|p| l.starts_with(p))
+                })
+                .map(str::to_string)
+                .collect();
+            lines.sort();
+            let passed = lines.iter().filter(|l| l.starts_with("PASS: ")).count();
+            assert!(passed > 100, "sed with {cc}: {log}");
+            eprintln!("sed built by {cc}: make check, {passed} tests pass of {}", lines.len());
+            results.push(lines);
+        }
+        assert_eq!(results[0], results[1]);
+    }
+    if let Some(sqlite) = sqlite {
+        let script = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sqlite.sql")).unwrap();
+        let mut outputs = vec![];
+        for (name, cc) in [("ryvex", ryvex_cc.as_str()), ("system", "cc")] {
+            let tree = dir.path(&format!("sqlite-{name}"));
+            copy_dir(&src.join(sqlite), &tree);
+            let (ok, log) = tool(&tree, "./configure", &["--disable-shared", "--enable-all"], &[("CC", cc)]);
+            assert!(ok, "SQLite with {cc}: {log}");
+            let (ok, log) = make(&tree, &["-j2", "sqlite3"], &[]);
+            assert!(ok, "SQLite with {cc}: {log}");
+            let mut child = Command::new(tree.join("sqlite3"))
+                .arg("test.db")
+                .current_dir(&tree)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(&script).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "SQLite by {cc}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(text.contains("integrity_check\nok\n"), "{text}");
+            eprintln!("SQLite built by {cc}: the script, {} lines of output", text.lines().count());
+            outputs.push(text);
+        }
+        let (ours, theirs) = (outputs[0].lines(), outputs[1].lines());
+        for (n, (a, b)) in ours.zip(theirs).enumerate() {
+            assert_eq!(a, b, "SQLite: line {} of the output", n + 1);
+        }
+        assert_eq!(outputs[0].len(), outputs[1].len());
     }
 }
 
@@ -614,4 +697,243 @@ fn debugging_information_with_g() {
         assert!(text.contains("unsigned int flags : 3;") && text.contains("char name[8];"), "{text}");
         assert!(text.contains("= 1\n") && text.contains("= 5\n"), "calls, total: {text}");
     }
+}
+
+/// What the checks of an autoconf `configure` ask of `$CC`, in their
+/// order and with their programs: the version, the default output, the
+/// suffixes, GNU C (no), the C89 program (an old-style definition, a call
+/// of an undeclared function), `-c` with `-o`, the dependency style
+/// `gcc3`, the preprocessor (`-E`, a missing header failing), the headers,
+/// the functions (by their link), the declarations, the sizes (an array of
+/// negative size is an error), the macros (`-dM -E`) and the questions
+/// passed to the system compiler (`-print-prog-name=ld`).
+#[test]
+fn the_probes_of_autoconf() {
+    let dir = TempDir::new("probes");
+    let status = |args: &[&str]| cc(&dir, args).status.success();
+    // checking for C compiler version: each is run, its output logged.
+    assert!(status(&["--version"]) && status(&["-v"]));
+    assert!(!status(&["-V"]) && !status(&["-qversion"]));
+    // checking whether the compiler supports GNU C: RYVEX is not GCC.
+    dir.write("gnu.c", "int main(void) {\n#ifndef __GNUC__\n       choke me\n#endif\n  return 0;\n}\n");
+    assert!(!status(&["-c", "gnu.c"]));
+    // The C89 program of autoconf 2.71, in part: an old-style definition,
+    // with a parameter of a type that arguments are promoted from.
+    dir.write(
+        "c89.c",
+        "#include <stdarg.h>\n#include <stdio.h>\nstruct stat;\n\
+         static char *e (p, i)\n     char **p;\n     int i;\n{\n  return p[i];\n}\n\
+         static double half (x, c) float x; char c; { return x / 2 + c; }\n\
+         static char *f (char * (*g) (char **, int), char **p, ...)\n{\n  char *s;\n  va_list v;\n  \
+         va_start (v,p);\n  s = g (p, va_arg (v,int));\n  va_end (v);\n  return s;\n}\n\
+         int test (int i, double x);\nint pairnames (int, char **, int *(*)(struct buf *, struct stat *, int), int, int);\n\
+         int main (int argc, char **argv)\n{\n  char *names[] = { \"a\", \"bc\" };\n  \
+         printf (\"%s %g\\n\", f (e, names, 1), half (5.0f, 2));\n  return argc < 1 || argv[0] == 0;\n}\n",
+    );
+    assert!(status(&["-c", "-g", "c89.c"]));
+    // A function called without a declaration is `int f()`, as GCC up to 13
+    // has it (gnulib's alloca.c calls one), not a builtin.
+    dir.write(
+        "implicit.c",
+        "int main(void) { return undeclared_function(2); }\nint undeclared_function(int x) { return x - 2; }\n",
+    );
+    assert!(status(&["-c", "implicit.c"]));
+    dir.write("builtin.c", "int main(void) { return __builtin_no_such_thing(2); }\n");
+    assert!(!status(&["-c", "builtin.c"]));
+    // checking whether cc understands -c and -o together.
+    dir.write("conftest.c", "int main (void) { return 0; }\n");
+    assert!(status(&["-c", "conftest.c", "-o", "conftest2.o"]) && dir.path("conftest2.o").exists());
+    // checking dependency style: gcc3 (depcomp).
+    dir.write("sub/conftst1.h", "#define ONE 1\n");
+    dir.write("sub/conftest.c", "#include \"conftst1.h\"\nint x = ONE;\n");
+    assert!(status(&[
+        "-MT",
+        "sub/conftest.o",
+        "-MD",
+        "-MP",
+        "-MF",
+        "sub/conftest.TPo",
+        "-c",
+        "-o",
+        "sub/conftest.o",
+        "sub/conftest.c"
+    ]));
+    let rule = dir.read("sub/conftest.TPo");
+    assert!(rule.starts_with("sub/conftest.o: sub/conftest.c sub/conftst1.h"), "{rule}");
+    assert!(rule.contains("\nsub/conftst1.h:\n"), "{rule}");
+    // checking how to run the C preprocessor: a valid program passes, a
+    // missing header fails.
+    dir.write("cpp.c", "#include <limits.h>\n\t\t     Syntax error\n");
+    assert!(status(&["-E", "cpp.c"]));
+    dir.write("missing.c", "#include <ac_nonexistent.h>\n");
+    assert!(!status(&["-E", "missing.c"]));
+    // AC_CHECK_HEADER, AC_CHECK_DECL, AC_CHECK_SIZEOF (as a cross
+    // compilation bisects it: by compiling only).
+    dir.write(
+        "hdr.c",
+        "#include <stdio.h>\n#include <sys/types.h>\n#include <unistd.h>\nint main(void) { return 0; }\n",
+    );
+    assert!(status(&["-c", "hdr.c"]));
+    let decl = |name: &str| {
+        let text = format!(
+            "#include <string.h>\nint main (void)\n{{\n#ifndef {name}\n  (void) {name};\n#endif\n  return 0;\n}}\n"
+        );
+        dir.write("decl.c", &text);
+        status(&["-c", "decl.c"])
+    };
+    assert!(decl("strdup") && !decl("no_such_declaration"));
+    let fits = |bound: u32| {
+        let text = format!(
+            "int main (void)\n{{\n  static int test_array [1 - 2 * !(((long int) (sizeof (long))) <= {bound})];\n  \
+             test_array [0] = 0;\n  return test_array [0];\n}}\n"
+        );
+        dir.write("size.c", &text);
+        status(&["-c", "size.c"])
+    };
+    let size_of_long = if cfg!(target_pointer_width = "64") { 8 } else { 4 };
+    assert!(fits(size_of_long) && !fits(size_of_long - 1));
+    // The macros: those of C17, not those of GCC.
+    let macros = done(&dir, &["-dM", "-E", "conftest.c"]);
+    assert!(
+        macros.contains("#define __STDC_VERSION__ 201710L\n") && macros.contains("#define __STDC__ 1\n"),
+        "{macros}"
+    );
+    assert!(!macros.contains("__GNUC__") && !macros.contains("__clang__"), "{macros}");
+    let macros = done(&dir, &["-dM", "-E", "-DWANTED=2", "-std=c99", "conftest.c"]);
+    assert!(macros.contains("#define WANTED 2\n") && macros.contains("#define __STDC_VERSION__ 199901L\n"), "{macros}");
+    if !can_build() {
+        return;
+    }
+    // checking whether the C compiler works, for C compiler default output
+    // file name (a.out), for suffix of executables, whether we are cross
+    // compiling (the program runs).
+    assert!(status(&["conftest.c"]) && dir.path("a.out").exists());
+    assert!(status(&["-o", "conftest", "-g", "c89.c"]));
+    assert_eq!(run(&dir, "conftest"), (0, "bc 4.5\n".to_string()));
+    // AC_CHECK_FUNC: the declaration of autoconf, linked.
+    let func = |name: &str| {
+        let text = format!(
+            "#define {name} innocuous_{name}\n#include <limits.h>\n#undef {name}\nchar {name} ();\n\
+             int main (void)\n{{\nreturn {name} ();\n  ;\n  return 0;\n}}\n"
+        );
+        dir.write("func.c", &text);
+        status(&["-o", "func", "func.c"])
+    };
+    assert!(func("strdup") && func("pthread_create") && !func("no_such_function_anywhere"));
+    // The questions of libtool, asked of the system compiler.
+    let ld = done(&dir, &["-print-prog-name=ld"]);
+    assert!(ld.trim().ends_with("ld"), "{ld}");
+}
+
+/// Runs a program in a directory, without the flags of an outer `make`:
+/// whether it succeeded, and what it wrote.
+fn tool(dir: &Path, prog: &str, args: &[&str], env: &[(&str, &str)]) -> (bool, String) {
+    let out = Command::new(prog)
+        .args(args)
+        .envs(env.iter().copied())
+        .env_remove("MAKEFLAGS")
+        .env_remove("MFLAGS")
+        .env_remove("CFLAGS")
+        .env_remove("CPPFLAGS")
+        .env_remove("LDFLAGS")
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text)
+}
+
+/// Whether a program of the system answers `--version`.
+fn installed(prog: &str) -> bool {
+    let found = Command::new(prog).arg("--version").output().is_ok_and(|o| o.status.success());
+    if !found {
+        eprintln!("skipped: no {prog}");
+    }
+    found
+}
+
+/// The project of `tests/autoconf_project`, made by `autoreconf -i`, then
+/// configured with CC="ryvex cc" and with the system's compiler (out of
+/// the tree), built and tested (`make check`): the same `config.h`, the
+/// same output. RYVEX passes the checks of `AC_PROG_CC` as a compiler of
+/// C89 that is not GCC, the dependency style is `gcc3`.
+#[test]
+fn an_autoconf_project() {
+    if !can_build() || !installed("autoreconf") || !installed("automake") {
+        return;
+    }
+    let dir = TempDir::new("autoconf");
+    let src = dir.path("src");
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/autoconf_project"), &src);
+    let (ok, log) = tool(&src, "autoreconf", &["-i"], &[]);
+    assert!(ok, "{log}");
+    let ryvex_cc = format!("{RYVEX} cc");
+    let mut outputs = vec![];
+    for (name, cc) in [("ryvex", ryvex_cc.as_str()), ("system", "cc")] {
+        let build = dir.path(name);
+        std::fs::create_dir_all(&build).unwrap();
+        let (ok, log) = tool(&build, "../src/configure", &[&format!("CC={cc}")], &[]);
+        assert!(ok, "{name}: {log}");
+        if name == "ryvex" {
+            // The words of autoconf 2.70 and later, then those of 2.69.
+            let gnu = ["whether the compiler supports GNU C... no", "whether we are using the GNU C compiler... no"];
+            assert!(gnu.iter().any(|g| log.contains(g)), "{log}");
+            assert!(log.contains("dependency style of ") && log.contains("... gcc3"), "{log}");
+            assert!(log.contains("understands -c and -o together... yes"), "{log}");
+        }
+        let (ok, log) = make(&build, &["-j2"], &[]);
+        assert!(ok, "{name}: {log}");
+        let (ok, log) = make(&build, &["check"], &[]);
+        assert!(ok && log.contains("# PASS:  1") && log.contains("# FAIL:  0"), "{name}: {log}");
+        let out = Command::new(build.join("probe")).arg("x").output().unwrap();
+        assert!(out.status.success(), "{name}");
+        outputs
+            .push((std::fs::read_to_string(build.join("config.h")).unwrap(), String::from_utf8(out.stdout).unwrap()));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert!(outputs[0].1.contains("functions and headers as expected\n"), "{}", outputs[0].1);
+    // The rules of make the compiler wrote (depcomp, gcc3).
+    let deps = std::fs::read_to_string(dir.path("ryvex/src/.deps/probe.Po")).unwrap();
+    assert!(deps.contains("src/probe.h") && deps.contains("config.h"), "{deps}");
+}
+
+/// The project of `tests/cmake_project`, configured by CMake with
+/// CC="ryvex cc" and with the system's compiler, built and tested
+/// (`ctest`): the same `config.h`, the same output. CMake compiles its
+/// source of identification and finds no compiler it knows (RYVEX does not
+/// define `__GNUC__`): "unknown", whose checks and try-compile work.
+#[test]
+fn a_cmake_project() {
+    if !can_build() || !installed("cmake") || !installed("ctest") {
+        return;
+    }
+    let dir = TempDir::new("cmake");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cmake_project");
+    let src = src.to_str().unwrap();
+    let ryvex_cc = format!("{RYVEX} cc");
+    let mut outputs = vec![];
+    for (name, cc) in [("ryvex", ryvex_cc.as_str()), ("system", "cc")] {
+        let (ok, log) = tool(&dir.0, "cmake", &["-S", src, "-B", name, "-G", "Unix Makefiles"], &[("CC", cc)]);
+        assert!(ok, "{name}: {log}");
+        if name == "ryvex" {
+            assert!(log.contains("The C compiler identification is unknown"), "{log}");
+            assert!(log.contains("Detecting C compiler ABI info - done"), "{log}");
+            assert!(log.contains("Looking for no_such_function - not found"), "{log}");
+            assert!(log.contains("Performing Test INT_IS_32_BITS - Success"), "{log}");
+        }
+        let build = dir.path(name);
+        let (ok, log) = tool(&build, "cmake", &["--build", ".", "-j", "2"], &[]);
+        assert!(ok, "{name}: {log}");
+        let (ok, log) = tool(&build, "ctest", &["--output-on-failure"], &[]);
+        assert!(ok && log.contains("100% tests passed"), "{name}: {log}");
+        let out = Command::new(build.join("probe_main")).arg("x").output().unwrap();
+        assert!(out.status.success(), "{name}");
+        outputs
+            .push((std::fs::read_to_string(build.join("config.h")).unwrap(), String::from_utf8(out.stdout).unwrap()));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert!(
+        outputs[0].0.contains("#define HAVE_STRDUP 1") && outputs[0].0.contains("/* #undef HAVE_NO_SUCH_FUNCTION */")
+    );
 }

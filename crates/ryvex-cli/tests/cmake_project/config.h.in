@@ -1,0 +1,15 @@
+#cmakedefine HAVE_STDINT_H 1
+#cmakedefine HAVE_UNISTD_H 1
+#cmakedefine HAVE_NO_SUCH_HEADER_H 1
+#cmakedefine HAVE_SNPRINTF 1
+#cmakedefine HAVE_STRDUP 1
+#cmakedefine HAVE_NO_SUCH_FUNCTION 1
+#cmakedefine HAVE_LIBM 1
+#cmakedefine HAVE_INLINE 1
+#cmakedefine INT_IS_32_BITS 1
+#cmakedefine WORDS_BIGENDIAN 1
+#define SIZEOF_INT @SIZEOF_INT@
+#define SIZEOF_LONG @SIZEOF_LONG@
+#define SIZEOF_VOID_P @SIZEOF_VOID_P@
+#define PACKAGE_NAME "@PROJECT_NAME@"
+#define PROBE_BUFSIZ BUFSIZ
