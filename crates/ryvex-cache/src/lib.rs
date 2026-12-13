@@ -15,10 +15,16 @@
 //! destroy themselves at the next sweep, the oldest go first when the store is
 //! over its budget.
 //!
+//! [`incremental`] is what the compilers of RYVEX keep in that store
+//! function by function (RYVEX Build Predictor and RYVEX Cache
+//! Intelligence): the work of the optimizer and the machine code of each
+//! function, the fingerprints of the last build of each file or crate.
+//!
 //! [`rust`] knows where Rust keeps its own caches (Cargo's registry and git
 //! checkouts): what a build downloads is removed after it, and `ryvex clean
 //! --rust` empties them.
 
+pub mod incremental;
 pub mod interrupt;
 pub mod rust;
 pub mod sha256;

@@ -89,8 +89,9 @@ Options of the Cargo commands:
 Environment:
   RYVEX_CACHE         ephemeral (default) | off | ttl=2h | 7d ... (7 days at most)
                       | session (until the terminal session ends; session=4h);
-                      with a lifetime, ryvex ir build reuses the work of earlier
-                      builds function by function (ryvex ir help)
+                      with a lifetime, ryvex ir build, ryvex cc and the rustc
+                      backend (ryvex build) reuse the work of earlier builds
+                      function by function (ryvex ir help)
   RYVEX_CACHE_MAX     the budget of the store (default 2G)
   RYVEX_CACHE_USES    how many uses an entry survives
   RYVEX_KEEP_RUST_DOWNLOADS=1   keep what builds add to Cargo's caches

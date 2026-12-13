@@ -712,7 +712,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
     let mut incremental = crate::incremental::Incremental::start(
-        crate::incremental::Build { tool: "ir", file, target, level },
+        crate::incremental::build("ir", file, target, level),
         &m,
         policy,
         explain,
@@ -724,7 +724,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
                 target.name()
             );
         } else {
-            incremental.distribute(options);
+            crate::incremental::distribute(&mut incremental, options, target, level);
         }
     }
     if let Some(p) = &pipeline {
@@ -856,7 +856,7 @@ fn predict(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     } else {
         read_for(file, target)?
     };
-    crate::incremental::predict(crate::incremental::Build { tool: "ir", file, target, level }, &m, &policy);
+    crate::incremental::predict(crate::incremental::build("ir", file, target, level), &m, &policy);
     Ok(ExitCode::SUCCESS)
 }
 

@@ -100,12 +100,20 @@ impl<'a, 'tcx> FnCx<'a, 'tcx> {
 impl<'tcx> ModuleCx<'tcx> {
     /// A local read-only data object holding these bytes.
     pub fn bytes_data(&mut self, bytes: Vec<u8>, align: u32) -> String {
-        let name = self.fresh_data_name("bytes");
+        let align = align.max(1);
+        let mut h = ryvex_ir::sha256::Sha256::new();
+        h.update(&align.to_le_bytes());
+        h.update(&bytes);
+        let digest = ryvex_ir::sha256::to_hex(&h.finish());
+        let name = self.content_name("bytes", &digest, false);
+        if !self.content_data.insert(name.clone()) {
+            return name;
+        }
         self.module.data.push(Data {
             name: name.clone(),
             linkage: Linkage::Local,
             writable: false,
-            align: align.max(1),
+            align,
             bytes,
             zeros: 0,
             section: None,

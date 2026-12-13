@@ -1,7 +1,7 @@
 //! `ryvex cc`: compiles a C file with RYVEX's own C front-end.
 
 use crate::driver::{self, Input, Line, Source, Stage};
-use crate::incremental::{Build, Incremental, Opening};
+use crate::incremental::{Incremental, Opening};
 use ryvex_codegen::{Arch, Backend, Os, Target, ld64, pe};
 use ryvex_ir::binary::{Reader, Writer};
 use ryvex_ir::reuse;
@@ -216,8 +216,8 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     let mut objects = vec![];
     for (i, source) in sources.iter().enumerate() {
         let name = source.name();
-        let build = Build { tool: "cc", file: &name, target, level: opts.opt };
-        let opening = Opening { explain, summary: false, sweep: i == last };
+        let build = crate::incremental::build("cc", &name, target, opts.opt);
+        let opening = Opening { explain, summary: false, sweep: i == last, ..Opening::default() };
         let mut incremental = Incremental::open(build, policy, opening);
         let mut said = vec![];
         let mut files = vec![];

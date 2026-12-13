@@ -13,6 +13,9 @@
 //!
 //! Layout of the crate:
 //! - [`driver`]: from the mono items to object files;
+//! - [`cache`]: the work of earlier builds, function by function (RYVEX
+//!   Build Predictor and RYVEX Cache Intelligence, `RYVEX_CACHE`,
+//!   `RYVEX_EXPLAIN`);
 //! - [`context`]: the module being built, layouts, symbols, data objects;
 //! - [`abi`]: how values cross calls (`PassMode` to RYVEX parameters);
 //! - [`function`]: the lowering of one MIR body, with [`place`], [`operand`],
@@ -65,6 +68,7 @@ extern crate rustc_target;
 
 mod abi;
 mod atomics;
+mod cache;
 mod constants;
 mod context;
 mod driver;

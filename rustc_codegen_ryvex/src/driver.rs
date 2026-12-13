@@ -2,8 +2,11 @@
 //!
 //! All codegen units of the crate go into one RYVEX module (and one object):
 //! the internal symbols of one unit stay visible to the others, and items
-//! that rustc copies into several units are compiled once.
+//! that rustc copies into several units are compiled once. The optimizer and
+//! the backend reuse, function by function, what earlier builds kept in the
+//! store of RYVEX, when `RYVEX_CACHE` keeps anything (see `cache`).
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
 use rustc_attr_ir::Linkage as RustLinkage;
@@ -12,6 +15,7 @@ use rustc_codegen_ssa::{CompiledModule, CompiledModules, ModuleKind};
 use rustc_middle::mono::{MonoItem, MonoItemPartitions};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::output::OutputType;
+use ryvex_cache::incremental::Incremental;
 use ryvex_codegen::{Arch, Backend, Object};
 use ryvex_ir::{Linkage, Module, Term};
 
@@ -68,7 +72,12 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         d.linkage = Linkage::Export;
         kept.push(d.name.clone());
     }
-    ryvex_opt::optimize(&mut cx.module, level);
+    // The work of earlier builds on the same functions, when the policy of
+    // `RYVEX_CACHE` keeps it (see `cache`).
+    let label = crate::cache::crate_label(tcx);
+    let names = cx.names.take().map(RefCell::into_inner).unwrap_or_default();
+    let incremental = crate::cache::open(tcx, &label, &cx.module, level, names);
+    incremental.run(|| ryvex_opt::optimize(&mut cx.module, level));
     for d in cx.module.data.iter_mut().filter(|d| kept.contains(&d.name)) {
         d.linkage = Linkage::Local;
     }
@@ -79,14 +88,15 @@ pub fn codegen_crate(tcx: TyCtxt<'_>) -> CompiledModules {
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| format!("{}.ryvex", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE)));
     let raw = std::mem::take(&mut cx.raw_functions);
-    let object = write_module(tcx, &cx.module, raw, &cx.tls_symbols, &name);
+    let object = write_module(tcx, &cx.module, raw, &cx.tls_symbols, &name, Some(&incremental));
+    incremental.finish();
     let modules = vec![compiled(name, ModuleKind::Regular, object)];
 
     let allocator_module = allocator_kind_for_codegen(tcx).map(|kind| {
         let module = shims::allocator_module(tcx, kind);
         dump(&module);
         let name = format!("{}.allocator", tcx.crate_name(rustc_span::def_id::LOCAL_CRATE));
-        let object = write_module(tcx, &module, vec![], &Default::default(), &name);
+        let object = write_module(tcx, &module, vec![], &Default::default(), &name, None);
         compiled(name, ModuleKind::Allocator, object)
     });
     CompiledModules { modules, allocator_module }
@@ -158,13 +168,15 @@ fn dump(module: &Module) {
 }
 
 /// Compiles a module with the RYVEX backend of the target and writes its
-/// object file.
+/// object file; with `incremental`, the backend takes the code of the
+/// functions the store holds, and keeps the code of the others.
 fn write_module(
     tcx: TyCtxt<'_>,
     module: &Module,
     raw: Vec<ryvex_codegen::CompiledFunction>,
     tls_symbols: &std::collections::HashSet<String>,
     name: &str,
+    incremental: Option<&Incremental<'_>>,
 ) -> PathBuf {
     let arch = target_arch(tcx);
     let backend: &dyn Backend = match arch {
@@ -174,7 +186,11 @@ fn write_module(
         Arch::Loongarch64 => &ryvex_la64::La64,
         _ => &ryvex_ppc64::Ppc64,
     };
-    let mut obj: Object = match backend.compile(module) {
+    let compiled = match incremental {
+        Some(incremental) => incremental.run(|| backend.compile(module)),
+        None => backend.compile(module),
+    };
+    let mut obj: Object = match compiled {
         Ok(o) => o,
         Err(e) => tcx.dcx().fatal(format!("RYVEX: {} code generation failed: {e}", arch.name())),
     };

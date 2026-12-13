@@ -10,6 +10,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+ryvex-ir = { path = "../ryvex-ir" }
 
 [lints]
 workspace = true

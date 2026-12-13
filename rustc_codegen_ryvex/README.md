@@ -121,6 +121,106 @@ What differs from x86-64:
 - on LoongArch the hash tables of the standard library use LSX, which runs
   lane by lane like SSE2 and Advanced SIMD.
 
+## Incremental builds: the store of RYVEX
+
+The backend shares RYVEX Build Predictor and RYVEX Cache Intelligence with
+`ryvex ir build` and `ryvex cc` (`ryvex_cache::incremental`): once the MIR
+of every item of the crate is lowered, the fingerprint of each function
+(its code in a canonical form, the callees that can be inlined into it, the
+data it reads, the target, the level, the version) says which functions are
+compiled again and why, and the optimizer and the backend of the target look
+up the content-addressed store before they work on a function, under a key
+that is exactly what that work reads. Only the functions whose key misses
+are optimized and compiled, and what they make is kept. The object is the
+same, byte for byte, as without the store.
+
+```sh
+RYVEX_CACHE=session RUSTFLAGS="-Zcodegen-backend=$PWD/target/release/librustc_codegen_ryvex.so" \
+    cargo +nightly-2026-12-08 build
+RYVEX_CACHE=session RYVEX_EXPLAIN=1 cargo +nightly-2026-12-08 build   # what is compiled again, and why
+```
+
+The store is the one of every cache of RYVEX, under `RYVEX_HOME`
+(`~/.ryvex/store`), and follows the same rules (`RYVEX_CACHE`):
+ephemeral by default, so that nothing outlives the rustc that made it and
+the build is the one it always was; `session` until the terminal session that
+ran Cargo ends (12 hours at most after the last use), `ttl=2h` two hours
+after the last use; 7 days at most, within the budget of `RYVEX_CACHE_MAX`
+(2 GiB). The builds sweep it at most once a minute, an entry past its time is
+never served, `ryvex clean` destroys it. `ryvex build` passes the policy of
+its environment on to the backend. Every crate of the window shares what it
+has in common with the others: a project built again after `cargo clean`,
+a dependency built for another project, the instances of the standard
+library two crates both make. The keys hold the version of RYVEX and the
+file of this library (its path, size and time): a backend built again
+reuses nothing of the one before, and says so.
+
+rustc's own incremental compilation (`-C incremental`, the default of the
+`dev` profile of Cargo) keeps the work of its front-end, and the codegen units
+that did not change. This backend puts every codegen unit of a crate into one
+module, and lowers them all again; the store takes over from there, inside the
+crate that changed and across clean builds and projects: with both, an edit
+costs the front-end of what changed, the lowering of the crate, its
+fingerprints and the code of the functions the edit reaches.
+
+The data the backend makes of constants are named after what they hold
+(`__ryvex_const.<digest>`), not numbered: an edit that adds a string does not
+rename the constants of the rest of the crate, nor change the code that reads
+them. Each entry carries a checksum: an entry damaged on the disk is a miss,
+compiled again and replaced.
+
+`RYVEX_EXPLAIN=1` prints, for each crate, what the predictor expects (each
+function to compile again, and why), then the functions reused and compiled;
+`RYVEX_EXPLAIN=all` adds a line for each function after the build (reused, or
+compiled and why). Functions are named as rustc writes their instances
+(`<Vec<u8> as Drop>::drop`), not by their symbols:
+
+```
+ryvex predicts for /src/crates/ryvex-codegen/src/lib.rs (crate ryvex_codegen, rlib) (x86_64-linux, -O2), cache session (...):
+  compile again: 7 of 4923 functions
+    @elf::write_object          @elf::write_object_with can be inlined here and changed, through @elf::sym_bytes
+    @elf::write_object_with     @elf::sym_bytes changed, and it can be inlined here
+    ...
+     ryvex rustc /src/crates/ryvex-codegen/src/lib.rs (crate ryvex_codegen, rlib): machine code: 1360 functions reused, 1 compiled · optimizer: 6407 reused, 2 done · 1.01s
+```
+
+Measured on a Cargo workspace of 4 crates of RYVEX (`ryvex-ir`,
+`ryvex-opt`, `ryvex-codegen`, `ryvex-x64`, 27 000 lines) and a program that
+uses them, on a shared machine of 4 cores (CPU time of Cargo and rustc,
+medians of 3 runs, each with a store of its own; `CARGO_INCREMENTAL=0`
+unless said; the edit changes one line of one function of `ryvex-codegen`,
+which Cargo builds again with `ryvex-x64` and the program):
+
+| Build | `dev` (-O0) | `release` (-O2) |
+| --- | ---: | ---: |
+| clean, without the store | 7.4 s | 12.9 s |
+| clean, first with the store (it fills it) | 9.7 s | 15.7 s |
+| clean again after `cargo clean`, the store full | 6.7 s (100 % reused) | 9.8 s (100 % reused) |
+| the edit, without the store | 3.6 s | 6.1 s |
+| the edit, with the store | 3.4 s (10 compiled of 6 033) | 4.8 s (1 compiled of 1 361) |
+| the edit, `-C incremental` alone | 2.2 s | 4.5 s |
+| the edit, `-C incremental` and the store | 2.1 s (1 compiled) | 3.3 s (1 compiled) |
+| LLVM: clean, the edit, the edit with `-C incremental` | 9.5, 4.6, 0.9 s | 44.4, 18.6, 1.9 s |
+
+The part of the backend that the store serves (from the fingerprints to the
+object, summed over the crates) takes 3.1 s instead of 10.7 s in a clean
+build at -O2, and 1.3 s instead of 5.6 s at -O0 (the first build, which
+fills the store); what is left is rustc's front-end, the lowering of the
+MIR, the hashing of the functions (SHA-256) and the link. The first build of a fresh store already reuses
+0.5 to 1 % of the functions (the instances of the standard library two
+crates both make). The store holds 81 MiB (dev) and 120 MiB (release) for
+this workspace: an entry of the optimizer for each function and pass, one of
+code for each function, and the bundle of each crate.
+
+Limits: at -O0 an edit compiled 10 functions instead of 1: rustc's partition
+of the crate into codegen units decides whether some instances of generic
+functions are internal or exported, and an edit that moves them changes
+their linkage, part of the key of their code; a line added moves the
+`Location` of every panic below it in the file, and the functions that
+panic there read other constants; the lowering of the MIR is done again for
+every item of a crate that changed (it is the module the fingerprints are
+taken of); `-g` writes no debug information either way.
+
 ## Tests
 
 `tests/run.sh` builds the 22 programs of `tests/programs` with RYVEX and with
@@ -153,6 +253,18 @@ emulator of its architecture (qemu-user): `aarch64-unknown-linux-musl`,
 `riscv64gc-unknown-linux-musl`, `loongarch64-unknown-linux-musl` or
 `powerpc64le-unknown-linux-musl`. The 22 programs give the same results as
 LLVM at O0 and O2 on the four.
+
+`tests/cache.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks
+the store: it builds `tests/cache/edits.rs` with a `RYVEX_HOME` of its own
+under `RYVEX_CACHE=ttl=10m`; the second build must reuse every function and
+write the same executable as the first and as a build without the store;
+after an edit of one function, only it and the functions it can be inlined
+into are compiled (what `RYVEX_EXPLAIN=all` says), the executable is the one
+of a build without the store and runs as the one of LLVM; with every entry
+of the store damaged, nothing is reused, the executable is still the same,
+and the next build reuses everything again; without `RYVEX_CACHE` nothing is
+kept. Its 15 checks pass at O0, O1 and O2 on x86-64, and at O0 and O2 on
+the four other targets under QEMU.
 
 `tests/abi.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks the
 calling conventions across crates: it builds a library and a program that
