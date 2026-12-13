@@ -142,6 +142,28 @@ define i32 @main() {
     assert_eq!(code, 61);
 }
 
+/// The address of a vtable as clang++ writes it: `inrange` with its range
+/// before the indices (LLVM 19 and after), or on an index (LLVM 18 and
+/// before, the clang++ of some cross targets).
+#[test]
+fn vtable_addresses_of_both_forms() {
+    let (out, code) = run(r#"
+@vt = internal constant { [4 x i64] } { [4 x i64] [i64 1, i64 2, i64 30, i64 400] }, align 8
+
+define i32 @main() {
+  %a = load i64, ptr getelementptr inbounds inrange(-16, 16) ({ [4 x i64] }, ptr @vt, i32 0, i32 0, i32 2), align 8
+  %b = load i64, ptr getelementptr inbounds ({ [4 x i64] }, ptr @vt, i64 0, inrange i32 0, i64 3), align 8
+  %p = getelementptr inbounds { [4 x i64] }, ptr @vt, i32 0, inrange i32 0, i32 1
+  %c = load i64, ptr %p, align 8
+  %s = add i64 %a, %b
+  %t = add i64 %s, %c
+  %r = trunc i64 %t to i32
+  ret i32 %r
+}
+"#);
+    assert_eq!((out.as_str(), code), ("", 432));
+}
+
 #[test]
 fn intrinsics_and_overflow() {
     let (_, code) = run(r#"

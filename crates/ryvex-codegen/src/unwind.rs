@@ -149,7 +149,7 @@ pub fn refuse(f: &Function, target: &str) -> Result<()> {
     if f.uses_unwind() {
         return Err(Error(format!(
             "@{}: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
-             s390x and i686, not for {target}",
+             s390x, SPARC64 and i686, not for {target}",
             f.name
         )));
     }
@@ -251,6 +251,7 @@ fn common(arch: Arch) -> Result<(u32, u8, Vec<u8>)> {
             | Arch::Mips64el
             | Arch::Mips64
             | Arch::S390x
+            | Arch::Sparc64
             | Arch::I686
     );
     let Some(e) = entry(arch).filter(|_| supported) else {
@@ -766,7 +767,29 @@ mod tests {
         assert_eq!(saved, [0x48, 0x05, 0x88, 0x02, 4]);
         // The unwinder of the system gets tables only where the backends
         // compile unwinding.
-        assert!(tables(Arch::Sparc64, &[function("f", 8)], &[Unwind::default()]).is_err());
+        assert!(tables(Arch::Riscv32, &[function("f", 8)], &[Unwind::default()]).is_err());
+    }
+
+    /// The tables of SPARC64, big-endian: the frame address at %sp + 2047
+    /// and the return address in %o7 for every function, then the rules
+    /// after the `save` of the prologue.
+    #[test]
+    fn frame_entries_of_sparc64() {
+        let rules = [Cfi::DefCfaRegister(30), Cfi::WindowSave, Cfi::InRegister(15, 31)].map(|r| (4, r));
+        let u = Unwind { cfi: rules.to_vec(), ..Unwind::default() };
+        let data = tables(Arch::Sparc64, &[function("f", 0x20)], &[u]).unwrap();
+        #[rustfmt::skip]
+        let want: &[u8] = &[
+            // CIE: length 20, id 0, version 1, "zR", code 1, data -8, RA 15,
+            // pcrel sdata4, def_cfa r14+2047, nops.
+            0, 0, 0, 20, 0, 0, 0, 0, 1, b'z', b'R', 0, 1, 0x78, 15, 1, 0x1b, 0x0c, 14, 0xff, 0x0f, 0, 0, 0,
+            // FDE: length 20, the CIE 28 bytes before, the function, 0x20
+            // bytes, no augmentation data.
+            0, 0, 0, 20, 0, 0, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0x20, 0,
+            // at 4: def_cfa_register %fp; window_save; %o7 in %i7.
+            0x44, 0x0d, 30, 0x2d, 0x09, 15, 31,
+        ];
+        assert_eq!(data[0].bytes, want);
     }
 
     #[test]

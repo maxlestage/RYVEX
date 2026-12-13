@@ -509,7 +509,9 @@ impl Parser {
                     let base = self.typed_const()?;
                     let mut indices = vec![];
                     while self.eat_punct(',') {
-                        if self.eat_ident("inrange") {
+                        // `inrange` before an index: the form of LLVM 18 and
+                        // before, without the range LLVM 19 gives it.
+                        if self.eat_ident("inrange") && self.is_punct('(') {
                             self.skip_group()?;
                         }
                         indices.push(self.typed_const()?);
@@ -1013,7 +1015,7 @@ impl Parser {
                     if matches!(self.peek(), Some(Tok::Meta(_))) {
                         break;
                     }
-                    if self.eat_ident("inrange") {
+                    if self.eat_ident("inrange") && self.is_punct('(') {
                         self.skip_group()?;
                     }
                     indices.push(self.typed()?);

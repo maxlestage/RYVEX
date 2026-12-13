@@ -42,7 +42,14 @@ fn works(cmd: &str, args: &[&str]) -> bool {
 
 /// Runs a tool: what it wrote on its standard error.
 fn run_tool(cmd: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(cmd).args(args).output().map_err(|e| format!("{cmd}: {e}"))?;
+    run_tool_in(cmd, args, &[])
+}
+
+/// [`run_tool`], with variables of the environment.
+fn run_tool_in(cmd: &str, args: &[&str], env: &[(String, String)]) -> Result<String, String> {
+    let mut command = Command::new(cmd);
+    command.args(args).envs(env.iter().map(|(k, v)| (k, v)));
+    let out = command.output().map_err(|e| format!("{cmd}: {e}"))?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if out.status.success() { Ok(stderr) } else { Err(format!("{cmd} {}:\n{stderr}", args.join(" "))) }
 }
@@ -515,11 +522,23 @@ fn frames_summary(object: &Path) -> (Vec<String>, usize) {
     (initial, text.matches("LSDA Address:").count())
 }
 
+/// The clang++ that generates code for a target (`--target=...` first in
+/// `flags`): `clang++`, or one of a version of its own where the code
+/// generator of `clang++` lacks the target (SPARC in some builds).
+fn clang_for(flags: &[&str], dir: &TempDir) -> Option<&'static str> {
+    let empty = dir.path("empty.cpp");
+    std::fs::write(&empty, "").unwrap();
+    let out = dir.path("empty.o");
+    let mut args = flags.to_vec();
+    args.extend(["-c", empty.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    ["clang++", "clang++-21", "clang++-20", "clang++-19", "clang++-18"].into_iter().find(|cc| works(cc, &args))
+}
+
 /// `tests/cpp/exceptions/noheader.cpp` for AArch64, RISC-V, s390x, MIPS64
-/// (both byte orders) and i686, without running it (the same file runs on
-/// x86-64 with the other programs; `rust_panics_that_unwind_on_*` run
-/// AArch64 and RISC-V under qemu, `cpp_programs_with_exceptions_on_*` the
-/// others where their C++ library is installed): the IR of clang++ is
+/// (both byte orders), SPARC64 and i686, without running it (the same file
+/// runs on x86-64 with the other programs; `rust_panics_that_unwind_on_*`
+/// run AArch64 and RISC-V under qemu, `cpp_programs_with_exceptions_on_*`
+/// the others where their C++ library is installed): the IR of clang++ is
 /// imported and compiled, the tools read the tables without a complaint and
 /// find an entry per function, and the tables agree with those of the
 /// object clang++ itself writes on what they must: the rules every function
@@ -533,15 +552,20 @@ fn cpp_exception_tables_of_other_targets() {
     }
     let src = root().join("noheader.cpp");
     let dir = TempDir::new("cross-tables");
-    let targets: [(&[&str], Arch, &dyn Backend); 6] = [
+    let targets: [(&[&str], Arch, &dyn Backend); 7] = [
         (&["--target=aarch64-linux-gnu", "-march=armv8-a"], Arch::Aarch64, &ryvex_a64::A64),
         (&["--target=riscv64-linux-gnu", "-march=rv64gc"], Arch::Riscv64, &ryvex_rv64::Rv64),
         (&["--target=s390x-linux-gnu"], Arch::S390x, &ryvex_s390x::S390x),
         (&["--target=mips64-linux-gnuabi64"], Arch::Mips64, &ryvex_mips64::Mips64),
         (&["--target=mips64el-linux-gnuabi64"], Arch::Mips64el, &ryvex_mips64::Mips64el),
+        (&["--target=sparc64-linux-gnu"], Arch::Sparc64, &ryvex_sparc64::Sparc64),
         (&["--target=i686-linux-gnu", "-fno-pic"], Arch::I686, &ryvex_x86::I686),
     ];
     for (target, arch, backend) in targets {
+        let Some(cc) = clang_for(target, &dir) else {
+            eprintln!("no clang++ generates code for {}: skipped", arch.name());
+            continue;
+        };
         for level in ["-O0", "-O2"] {
             let name = format!("{}{level}", arch.name());
             let (ll, theirs) = (dir.path(&format!("{name}.ll")), dir.path(&format!("{name}-clang.o")));
@@ -549,12 +573,12 @@ fn cpp_exception_tables_of_other_targets() {
             args.extend([level, "-fno-stack-protector", src.to_str().unwrap()]);
             let mut emit = args.clone();
             emit.extend(["-S", "-emit-llvm", "-o", ll.to_str().unwrap()]);
-            if let Err(e) = run_tool("clang++", &emit) {
-                eprintln!("clang++ does not compile for {}: skipped\n{e}", arch.name());
+            if let Err(e) = run_tool(cc, &emit) {
+                eprintln!("{cc} does not compile for {}: skipped\n{e}", arch.name());
                 continue;
             }
             args.extend(["-c", "-o", theirs.to_str().unwrap()]);
-            run_tool("clang++", &args).unwrap();
+            run_tool(cc, &args).unwrap();
             let text = std::fs::read_to_string(&ll).unwrap();
             let plain = ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("{name}: import: {e}"));
             verify::module(&plain).unwrap();
@@ -583,8 +607,9 @@ fn cpp_exception_tables_of_other_targets() {
 }
 
 /// A Linux target other than the host whose C++ programs run here: clang++
-/// compiles for it and links statically (with ld.lld) against the C and
-/// C++ libraries of a cross toolchain, those of Debian's packages
+/// compiles for it and links statically (with ld.lld, or the `ld` of
+/// Debian's `binutils-TRIPLE`) against the C and C++ libraries of a cross
+/// toolchain, those of Debian's packages
 /// `libstdc++-13-dev-ARCH-cross`, `libgcc-13-dev-ARCH-cross` and
 /// `libc6-dev-ARCH-cross`, found under `/usr` (`usr/lib/gcc-cross/TRIPLE`
 /// and `usr/TRIPLE`), or under `$RYVEX_CROSS_ROOT/usr` where they were
@@ -598,16 +623,41 @@ struct Cross {
     /// What the static link needs: the C library of MIPS asks for an
     /// executable stack.
     link: &'static [&'static str],
+    /// Whether the link is by the `ld` of the cross binutils
+    /// (`usr/bin/TRIPLE-ld`) rather than by ld.lld, which does not know the
+    /// relocations of the thread-local variables of the C library of
+    /// SPARC64.
+    gnu_ld: bool,
     backend: &'static dyn Backend,
 }
 
-const S390X: Cross =
-    Cross { arch: Arch::S390x, triple: "s390x-linux-gnu", flags: &[], link: &[], backend: &ryvex_s390x::S390x };
+/// How the programs of a cross target are built here.
+struct Toolchain {
+    /// The clang++ that generates code for the target ([`clang_for`]).
+    clang: &'static str,
+    /// Its flags for the target and its libraries.
+    flags: Vec<String>,
+    /// The flags of a static link, after the objects.
+    link: Vec<String>,
+    /// The environment of clang++: where a cross `ld` unpacked under
+    /// `RYVEX_CROSS_ROOT` finds its own libraries.
+    env: Vec<(String, String)>,
+}
+
+const S390X: Cross = Cross {
+    arch: Arch::S390x,
+    triple: "s390x-linux-gnu",
+    flags: &[],
+    link: &[],
+    gnu_ld: false,
+    backend: &ryvex_s390x::S390x,
+};
 const MIPS64: Cross = Cross {
     arch: Arch::Mips64,
     triple: "mips64-linux-gnuabi64",
     flags: &[],
     link: &["-Wl,-z,execstack"],
+    gnu_ld: false,
     backend: &ryvex_mips64::Mips64,
 };
 const MIPS64EL: Cross = Cross {
@@ -615,17 +665,37 @@ const MIPS64EL: Cross = Cross {
     triple: "mips64el-linux-gnuabi64",
     flags: &[],
     link: &["-Wl,-z,execstack"],
+    gnu_ld: false,
     backend: &ryvex_mips64::Mips64el,
 };
-const I686: Cross =
-    Cross { arch: Arch::I686, triple: "i686-linux-gnu", flags: &["-fno-pic"], link: &[], backend: &ryvex_x86::I686 };
+const SPARC64: Cross = Cross {
+    arch: Arch::Sparc64,
+    triple: "sparc64-linux-gnu",
+    flags: &[],
+    link: &[],
+    gnu_ld: true,
+    backend: &ryvex_sparc64::Sparc64,
+};
+const I686: Cross = Cross {
+    arch: Arch::I686,
+    triple: "i686-linux-gnu",
+    flags: &["-fno-pic"],
+    link: &[],
+    gnu_ld: false,
+    backend: &ryvex_x86::I686,
+};
 
 impl Cross {
-    /// The flags of clang++ for the target and its libraries, if they are
-    /// installed; says what is missing.
-    fn clang_flags(&self) -> Option<Vec<String>> {
-        let root = std::env::var("RYVEX_CROSS_ROOT").unwrap_or_else(|_| "/".into());
-        let usr = Path::new(&root).join("usr");
+    /// The clang++, the flags and the linker for the target and its
+    /// libraries, if they are installed; says what is missing.
+    fn toolchain(&self, dir: &TempDir) -> Option<Toolchain> {
+        let target = format!("--target={}", self.triple);
+        let Some(clang) = clang_for(&[&target], dir) else {
+            eprintln!("no clang++ generates code for {}: skipped", self.triple);
+            return None;
+        };
+        let root = std::env::var("RYVEX_CROSS_ROOT").ok();
+        let usr = Path::new(root.as_deref().unwrap_or("/")).join("usr");
         let gcc = usr.join("lib/gcc-cross").join(self.triple);
         if !gcc.is_dir() || !usr.join(self.triple).join("lib").is_dir() {
             eprintln!(
@@ -637,12 +707,39 @@ impl Cross {
             return None;
         }
         let mut flags = vec![
-            format!("--target={}", self.triple),
+            target,
             format!("--gcc-toolchain={}", usr.display()),
             format!("--sysroot={}", usr.join(self.triple).display()),
         ];
         flags.extend(self.flags.iter().map(|f| f.to_string()));
-        Some(flags)
+        let mut link = vec!["-static".to_string()];
+        let mut env = vec![];
+        if self.gnu_ld {
+            let ld = usr.join("bin").join(format!("{}-ld", self.triple));
+            if !ld.exists() {
+                eprintln!("no {} (binutils-{}): skipped", ld.display(), self.triple);
+                return None;
+            }
+            link.push(format!("--ld-path={}", ld.display()));
+            // Unpacked rather than installed, it finds its libraries
+            // (libbfd) beside those of the C++ library.
+            let libs = usr.join(format!("lib/{}-linux-gnu", std::env::consts::ARCH));
+            if root.is_some() && libs.is_dir() {
+                let mut path = libs.into_os_string().into_string().unwrap();
+                if let Ok(old) = std::env::var("LD_LIBRARY_PATH") {
+                    path = format!("{path}:{old}");
+                }
+                env.push(("LD_LIBRARY_PATH".to_string(), path));
+            }
+        } else {
+            if !works("ld.lld", &["--version"]) {
+                eprintln!("ld.lld is missing: skipped");
+                return None;
+            }
+            link.push("-fuse-ld=lld".into());
+        }
+        link.extend(self.link.iter().map(|f| f.to_string()));
+        Some(Toolchain { clang, flags, link, env })
     }
 
     /// The emulator: none for i686 on an x86-64 host, which runs it itself.
@@ -651,6 +748,7 @@ impl Cross {
             Arch::I686 if cfg!(all(target_arch = "x86_64", target_os = "linux")) => None,
             Arch::I686 => Some("qemu-i386"),
             Arch::S390x => Some("qemu-s390x"),
+            Arch::Sparc64 => Some("qemu-sparc64"),
             Arch::Mips64 => Some("qemu-mips64"),
             _ => Some("qemu-mips64el"),
         }
@@ -667,29 +765,29 @@ impl Cross {
     }
 }
 
-/// Runs clang++ for a cross target: `flags`, then the program's own flags
-/// and `args`.
-fn cross_clang(flags: &[String], src: &Path, args: &[&str]) -> Result<(), String> {
-    let mut all: Vec<&str> = flags.iter().map(String::as_str).collect();
+/// Runs clang++ for a cross target: its flags, then the program's own
+/// flags and `args`.
+fn cross_clang(tc: &Toolchain, src: &Path, args: &[&str]) -> Result<(), String> {
+    let mut all: Vec<&str> = tc.flags.iter().map(String::as_str).collect();
     all.extend(FLAGS);
     let own = flags_of(src);
     all.extend(own.iter().map(String::as_str));
     all.extend(args);
-    run_tool("clang++", &all).map(|_| ())
+    run_tool_in(tc.clang, &all, &tc.env).map(|_| ())
 }
 
 /// The IR of a program for a cross target, imported, as it is and
 /// optimized for the target.
 fn cross_import(
     target: &Cross,
-    flags: &[String],
+    tc: &Toolchain,
     src: &Path,
     level: &str,
     dir: &TempDir,
 ) -> Result<(Module, Module), String> {
     let name = src.file_stem().unwrap().to_string_lossy().into_owned();
     let ll = dir.path(&format!("{name}{level}.ll"));
-    cross_clang(flags, src, &[level, "-S", "-emit-llvm", src.to_str().unwrap(), "-o", ll.to_str().unwrap()])?;
+    cross_clang(tc, src, &[level, "-S", "-emit-llvm", src.to_str().unwrap(), "-o", ll.to_str().unwrap()])?;
     let text = std::fs::read_to_string(&ll).unwrap();
     let m = ryvex_llvm::import(&text, target.arch).map_err(|e| format!("import: {e}"))?;
     verify::module(&m).map_err(|e| format!("verify: {e}"))?;
@@ -700,12 +798,12 @@ fn cross_import(
 }
 
 /// Links objects for a cross target, statically, with the C++ runtime.
-fn cross_link(target: &Cross, flags: &[String], objects: &[&Path], exe: &Path) -> Result<(), String> {
-    let mut args: Vec<&str> = flags.iter().map(String::as_str).collect();
+fn cross_link(tc: &Toolchain, objects: &[&Path], exe: &Path) -> Result<(), String> {
+    let mut args: Vec<&str> = tc.flags.iter().map(String::as_str).collect();
     args.extend(objects.iter().map(|o| o.to_str().unwrap()));
-    args.extend(["-static", "-fuse-ld=lld", "-lm", "-o", exe.to_str().unwrap()]);
-    args.extend(target.link);
-    let stderr = run_tool("clang++", &args)?;
+    args.extend(["-lm", "-o", exe.to_str().unwrap()]);
+    args.extend(tc.link.iter().map(String::as_str));
+    let stderr = run_tool_in(tc.clang, &args, &tc.env)?;
     if stderr.contains("eh_frame") || stderr.contains("gcc_except_table") {
         return Err(format!("the linker on the unwinding tables:\n{stderr}"));
     }
@@ -721,17 +819,14 @@ fn cross_link(target: &Cross, flags: &[String], objects: &[&Path], exe: &Path) -
 /// back wrong after an exception (`parser.cpp` prints another total). The
 /// objects of RYVEX are also read by `llvm-dwarfdump`.
 fn cpp_programs_on(target: &Cross) {
-    if !works("clang++", &["--version"]) || !works("ld.lld", &["--version"]) {
-        eprintln!("clang++ or ld.lld is missing: skipped");
-        return;
-    }
     if let Some(e) = target.emulator()
         && !works(e, &["--version"])
     {
         eprintln!("{e} is missing: skipped");
         return;
     }
-    let Some(flags) = target.clang_flags() else { return };
+    let dir = TempDir::new(&format!("cross-{}", target.arch.name()));
+    let Some(tc) = target.toolchain(&dir) else { return };
     let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
     let mut sources: Vec<PathBuf> = std::fs::read_dir(root())
         .unwrap()
@@ -740,21 +835,20 @@ fn cpp_programs_on(target: &Cross) {
         .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&only))
         .collect();
     sources.sort();
-    let dir = TempDir::new(&format!("cross-{}", target.arch.name()));
     let mut failures = vec![];
     let mut runs = 0;
     for src in &sources {
         let name = src.file_stem().unwrap().to_string_lossy().into_owned();
         for level in ["-O0", "-O2"] {
             let mut check = || -> Result<(), String> {
-                let (plain, opt) = cross_import(target, &flags, src, level, &dir)?;
+                let (plain, opt) = cross_import(target, &tc, src, level, &dir)?;
                 // The reference: compiled and linked by clang++ alone.
                 let reference = dir.path(&format!("{name}-ref"));
-                let mut args: Vec<&str> = vec!["-O0", src.to_str().unwrap(), "-static", "-fuse-ld=lld", "-lm", "-o"];
+                let mut args: Vec<&str> = vec!["-O0", src.to_str().unwrap(), "-lm", "-o"];
                 args.push(reference.to_str().unwrap());
-                args.extend(target.link);
+                args.extend(tc.link.iter().map(String::as_str));
                 if !reference.exists() {
-                    cross_clang(&flags, src, &args)?;
+                    cross_clang(&tc, src, &args)?;
                 }
                 let want = target.run(&reference)?;
                 for (what, m) in [("", &plain), ("-opt", &opt)] {
@@ -763,7 +857,7 @@ fn cpp_programs_on(target: &Cross) {
                     std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).map_err(|e| e.0)?).unwrap();
                     check_tables(&o, obj.functions.len())?;
                     let exe = dir.path(&format!("{name}{level}{what}"));
-                    cross_link(target, &flags, &[&o], &exe)?;
+                    cross_link(&tc, &[&o], &exe)?;
                     let got = target.run(&exe)?;
                     runs += 1;
                     if got != want {
@@ -789,11 +883,11 @@ fn cpp_programs_on(target: &Cross) {
         }
         let mut check = || -> Result<(), String> {
             let reference = dir.path("cross-ref");
-            let mut args = vec!["-O0", outer.to_str().unwrap(), inner.to_str().unwrap(), "-static", "-fuse-ld=lld"];
+            let mut args = vec!["-O0", outer.to_str().unwrap(), inner.to_str().unwrap()];
             args.extend(["-o", reference.to_str().unwrap()]);
-            args.extend(target.link);
+            args.extend(tc.link.iter().map(String::as_str));
             if !reference.exists() {
-                cross_clang(&flags, &outer, &args)?;
+                cross_clang(&tc, &outer, &args)?;
             }
             let want = target.run(&reference)?;
             if want.code != Some(0) {
@@ -802,14 +896,14 @@ fn cpp_programs_on(target: &Cross) {
             for (ours, theirs) in [(&outer, &inner), (&inner, &outer)] {
                 let name = ours.file_stem().unwrap().to_string_lossy().into_owned();
                 let other = dir.path(&format!("{name}{level}-other.o"));
-                cross_clang(&flags, theirs, &[level, "-c", theirs.to_str().unwrap(), "-o", other.to_str().unwrap()])?;
-                let (plain, opt) = cross_import(target, &flags, ours, level, &dir)?;
+                cross_clang(&tc, theirs, &[level, "-c", theirs.to_str().unwrap(), "-o", other.to_str().unwrap()])?;
+                let (plain, opt) = cross_import(target, &tc, ours, level, &dir)?;
                 for (what, m) in [("", &plain), ("-opt", &opt)] {
                     let obj = target.backend.compile(m).map_err(|e| format!("{}: {e}", target.arch.name()))?;
                     let o = dir.path(&format!("{name}{level}{what}.o"));
                     std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).map_err(|e| e.0)?).unwrap();
                     let exe = dir.path(&format!("{name}{level}{what}"));
-                    cross_link(target, &flags, &[&o, &other], &exe)?;
+                    cross_link(&tc, &[&o, &other], &exe)?;
                     let got = target.run(&exe)?;
                     runs += 1;
                     if got != want {
@@ -847,6 +941,12 @@ fn cpp_programs_with_exceptions_on_mips64() {
 #[test]
 fn cpp_programs_with_exceptions_on_mips64el() {
     cpp_programs_on(&MIPS64EL);
+}
+
+/// The programs on SPARC64, under qemu-sparc64.
+#[test]
+fn cpp_programs_with_exceptions_on_sparc64() {
+    cpp_programs_on(&SPARC64);
 }
 
 /// The programs on i686, run by the host when it is x86-64.

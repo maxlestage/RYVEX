@@ -32,6 +32,7 @@
 //! runs only when the branch is taken: the one use made here of that place.
 
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::unwind::CallSite;
 use ryvex_codegen::{CodeReloc, RelocKind};
 
 pub const G0: u8 = 0;
@@ -445,6 +446,15 @@ pub enum Inst {
     },
     /// `ta 5`.
     Trap,
+    /// The start of a landing block: no code. The unwinder comes here with
+    /// the exception in `%i0` and the selector in `%i1`, written into the
+    /// window of the function: what was there is lost.
+    Landing,
+    /// After a call that may unwind, and the copies of its results: no
+    /// code. An exception thrown through the call goes to this block.
+    UnwindTo {
+        block: usize,
+    },
     /// Division or remainder on 64 bits with the checks of the IR: a zero
     /// divisor traps (the processor sees to it), and so does `min / -1`
     /// when `min` is given.
@@ -625,7 +635,11 @@ impl MachInst for Inst {
                 f(dst, UseDef)
             }
             Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
-            Inst::Jump { .. } | Inst::Trap | Inst::HomeArgs { .. } => {}
+            Inst::Jump { .. } | Inst::Trap | Inst::HomeArgs { .. } | Inst::UnwindTo { .. } => {}
+            Inst::Landing => {
+                f(&mut Reg::phys(I0), Def);
+                f(&mut Reg::phys(I1), Def)
+            }
             Inst::FSelect { dst, cond, a, b } => {
                 f(cond, Use);
                 f(a, Use);
@@ -895,6 +909,9 @@ pub struct Asm {
     /// The form jumps start in.
     first_form: u8,
     site: usize,
+    /// Every call of the code, its delay slot included, with the block it
+    /// unwinds to (by its index).
+    pub calls: Vec<CallSite>,
 }
 
 impl Asm {
@@ -905,7 +922,16 @@ impl Asm {
     /// As [`Asm::new`], every jump between blocks starting in the form
     /// `first_form` (0, 1 or 2) rather than in the shortest.
     pub fn with_first_form(blocks: usize, forms: Vec<u8>, first_form: u8) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], forms, first_form, site: 0 }
+        Asm {
+            code: vec![],
+            relocs: vec![],
+            block_at: vec![0; blocks],
+            fixups: vec![],
+            forms,
+            first_form,
+            site: 0,
+            calls: vec![],
+        }
     }
 
     pub fn word(&mut self, w: u32) {
@@ -1334,12 +1360,20 @@ impl Asm {
             }
             Inst::CallSym { sym, late, .. } => {
                 self.late_floats(true, late, SP);
-                self.call(sym)
+                let at = self.code.len() as u32;
+                self.call(sym);
+                self.calls.push(CallSite { start: at, end: at + 8, pad: None });
             }
             Inst::CallReg { target, late, .. } => {
                 self.late_floats(true, late, SP);
+                let at = self.code.len() as u32;
                 self.rr(JMPL, O7, r(target), G0);
                 self.word(NOP);
+                self.calls.push(CallSite { start: at, end: at + 8, pad: None });
+            }
+            Inst::Landing => {}
+            Inst::UnwindTo { block } => {
+                self.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Syscall { nr, .. } => self.syscall(*nr),
             Inst::Jump { target } => {

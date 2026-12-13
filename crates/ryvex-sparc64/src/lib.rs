@@ -27,6 +27,13 @@
 //! [`ryvex_opt::optimize_for`](../ryvex_opt/fn.optimize_for.html) and
 //! `ByteOrder::Big`, and what it does is what
 //! [`ryvex_ir::interp::run_in`] gives with that order.
+//!
+//! An object has the tables of [`ryvex_codegen::unwind`]: the frame address
+//! is `%sp` plus the bias at the entry, then `%fp` plus the bias once the
+//! `save` opened the window, which also makes the registers of the caller
+//! those of the window before and puts the return address in `%i7`. A call
+//! covers its delay slot, and a landing block finds the exception in `%i0`
+//! and the selector in `%i1`, as libgcc writes them into its window.
 
 pub mod inst;
 pub mod lower;
@@ -36,7 +43,7 @@ use lower::Known;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
-use ryvex_codegen::unwind::Cfi;
+use ryvex_codegen::unwind::{Cfi, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
 
@@ -107,12 +114,12 @@ impl RegInfo for Regs {
 /// Compiles one function on its own: its calls read the results they name,
 /// taken to be all those of the callee.
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    compile(f, &Known::default(), 0)
+    Ok(compile(f, &Known::default(), 0)?.0)
 }
 
 /// Compiles one function of a module, whose other functions it may call.
 pub fn compile_function_of(module: &Module, f: &Function) -> Result<CompiledFunction> {
-    compile(f, &known(module), 0)
+    Ok(compile(f, &known(module), 0)?.0)
 }
 
 fn known(module: &Module) -> Known<'_> {
@@ -129,14 +136,16 @@ fn known(module: &Module) -> Known<'_> {
 /// functions of an ordinary size.
 #[doc(hidden)]
 pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<CompiledFunction> {
-    compile(f, &Known::default(), first_form)
+    Ok(compile(f, &Known::default(), first_form)?.0)
 }
 
-fn compile(f: &Function, known: &Known, first_form: u8) -> Result<CompiledFunction> {
+/// Compiles one function; also gives what the unwinder needs to know of it:
+/// the rules after its `save` (the same for the debugger), its calls and
+/// its landing blocks.
+fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunction, Unwind)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
     }
-    ryvex_codegen::unwind::refuse(f, "SPARC64")?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, known);
     if let Some(why) = lowered.refused {
@@ -200,13 +209,18 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<CompiledFuncti
                 });
                 map.frame(Arch::Sparc64, &rules);
                 map.report(&f.name, asm.code.len());
-                return Ok(CompiledFunction {
+                let mut unwind = Unwind { cfi: rules.to_vec(), ..Unwind::of(&prepared.func) };
+                unwind.calls = std::mem::take(&mut asm.calls);
+                unwind.finish(asm.code.len());
+                unwind.place_pads(&prepared.func, &prepared.order, &asm.block_at);
+                let compiled = CompiledFunction {
                     name: f.name.clone(),
                     linkage: f.linkage,
                     code: asm.code,
                     relocs: asm.relocs,
                     align: 4,
-                });
+                };
+                return Ok((compiled, unwind));
             }
             Err(longer) => forms = longer,
         }
@@ -218,12 +232,21 @@ impl Backend for Sparc64 {
         Arch::Sparc64
     }
 
+    /// The object has, after the data of the module, the unwinding tables
+    /// of its functions (see [`ryvex_codegen::unwind`]).
     fn compile(&self, module: &Module) -> Result<Object> {
         let known = known(module);
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "sparc64-linux");
-        let functions =
-            module.functions.iter().map(|f| reuse.plain(f, || compile(f, &known, 0))).collect::<Result<Vec<_>>>()?;
-        Ok(Object { arch: Arch::Sparc64, os: ryvex_codegen::Os::Linux, functions, data: module.data.clone() })
+        let (functions, unwind): (Vec<_>, Vec<_>) = module
+            .functions
+            .iter()
+            .map(|f| reuse.unwinding(f, || compile(f, &known, 0)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
+        let mut data = module.data.clone();
+        data.extend(ryvex_codegen::unwind::tables(Arch::Sparc64, &functions, &unwind)?);
+        Ok(Object { arch: Arch::Sparc64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }
 
@@ -259,4 +282,85 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut obj = Sparc64.compile(&module)?;
     obj.functions.insert(0, start(returns));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GUARDED: &str = "fn @guarded(i64, i64, i64) -> i64 personality @__gxx_personality_v0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = param 2
+  v3:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v4:i64 = add v3, v1
+  v5:i64 = add v4, v2
+  ret v5
+b2:
+  v6:ptr = landingpad cleanup, catch null
+  v7:i64 = call @second(v1, v2)
+  v8:i8 = icmp eq v7, v1
+  br v8, b3, b4
+b3:
+  ret v2
+b4:
+  resume v6
+}";
+
+    /// What the unwinder is told of a function, checked against its code:
+    /// the rules after the `save`; each call is a `call` and the `nop` of
+    /// its delay slot, the first one unwinds to the landing block.
+    #[test]
+    fn calls_and_landing_blocks() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile(&f, &Known::default(), 0).unwrap();
+        let word = |at: u32| u32::from_be_bytes(compiled.code[at as usize..at as usize + 4].try_into().unwrap());
+        // save %sp, -size, %sp
+        assert_eq!(word(0) >> 19 & 0x183f, 0x103c);
+        assert_eq!(u.cfi, [(4, Cfi::DefCfaRegister(FP)), (4, Cfi::WindowSave), (4, Cfi::InRegister(O7, I7))]);
+        // @first, @second, _Unwind_Resume.
+        assert_eq!(u.calls.len(), 3);
+        for c in &u.calls {
+            assert_eq!((word(c.start) >> 30, word(c.start + 4), c.end - c.start), (1, NOP, 8));
+        }
+        assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
+        assert_eq!(u.pads.len(), 1);
+        assert!(u.pads[0].cleanup && u.pads[0].clauses == [ryvex_ir::Clause::Catch(None)]);
+        assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at <= u.calls[1].start);
+        assert_eq!(u.personality.as_deref(), Some("__gxx_personality_v0"));
+    }
+
+    /// The unwinder writes the selector into `%i1` of the window of the
+    /// landing block: a value that lives into that block is never there,
+    /// even when the registers the window keeps are all taken (14 values
+    /// across the call, as many as `%l0` to `%l7` and `%i0` to `%i5`).
+    #[test]
+    fn values_of_a_landing_block_avoid_the_registers_of_the_unwinder() {
+        let mut text =
+            String::from("fn @many(i64) -> i64 personality @__gxx_personality_v0 {\nb0:\n  v0:i64 = param 0\n");
+        for k in 1..=14 {
+            text += &format!("  v{k}:i64 = call @value(v0)\n");
+        }
+        text += "  v15:i64 = call @risky(v0)\n  invoke b1, b2\nb1:\n  ret v15\nb2:\n";
+        text += "  v16:ptr = landingpad cleanup\n  v17:i64 = add v1, v2\n";
+        for k in 3..=14 {
+            text += &format!("  v{}:i64 = add v{}, v{k}\n", k + 15, k + 14);
+        }
+        text += "  ret v29\n}";
+        let f = ryvex_ir::parse::function(&text).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        let (compiled, u) = compile(&f, &Known::default(), 0).unwrap();
+        let word = |at: usize| u32::from_be_bytes(compiled.code[at..at + 4].try_into().unwrap());
+        assert_eq!(u.pads.len(), 1);
+        // A read of %i1 as the first or the second operand of an
+        // instruction of format 3.
+        let reads_i1 =
+            |w: u32| w >> 30 == 2 && ((w >> 14 & 31) as u8 == I1 || (w & 0x2000 == 0 && (w & 31) as u8 == I1));
+        let reads = (u.pads[0].at as usize..compiled.code.len()).step_by(4).filter(|&at| reads_i1(word(at))).count();
+        assert_eq!(reads, 0);
+    }
 }
