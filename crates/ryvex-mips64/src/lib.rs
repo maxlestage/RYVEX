@@ -231,14 +231,15 @@ fn compile(f: &Function, known: &Known, first_form: u8, order: ByteOrder) -> Res
             Ok(()) => {
                 // The values are in their registers (the numbers of DWARF:
                 // $0 to $31, then $f0 to $f31), or in their spill slots
-                // below $fp, 8 bytes each: a smaller integer is in the last
-                // bytes of its slot on big-endian. A `f32` is in half of its
-                // register, which half depending on the mode of the FPU:
-                // not described.
+                // below $fp, 8 bytes each: a smaller value is in the last
+                // bytes of its slot on big-endian. An `f32` is in the low
+                // half of its register (the FPU of n64 has registers of 64
+                // bits, FR=1), which a debugger reads for a value of 4 bytes
+                // in it, and which a float register spilled whole puts
+                // where a smaller integer is.
                 map.values(&lowered.values, &alloc, |v, at| {
                     let ty = prepared.func.value_type(v);
                     match at {
-                        _ if ty == ryvex_ir::Type::F32 => None,
                         regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
                         regalloc::Location::Slot(k) => {
                             let after = if order == ByteOrder::Big { 8 - ty.bytes() as i32 } else { 0 };

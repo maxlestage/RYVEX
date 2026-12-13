@@ -42,7 +42,7 @@ use inst::*;
 use lower::Known;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::srcmap::{Loc, Recorder, Word};
 use ryvex_codegen::unwind::{Cfi, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
@@ -194,13 +194,26 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunct
                 // The integer values are in their registers (the numbers of
                 // DWARF are those of the instructions), or in their spill
                 // slots below %fp + the bias, 8 bytes each: a smaller one is
-                // in the last bytes of its slot. A float is in a pair of
-                // single registers: not described.
+                // in the last bytes of its slot. DWARF numbers the single
+                // float registers, 32 + m for `%f(m)`: an `f32` is in the
+                // first half of its register `%d(2n)`, the single `%f(2n)`,
+                // and an `f64` is the pair `%f(2n)` (its high word, first
+                // in memory) and `%f(2n + 1)`. A float register is spilled
+                // whole, the `f32` in the first four bytes of its slot.
                 map.values(&lowered.values, &alloc, |v, at| {
                     let ty = prepared.func.value_type(v);
                     match at {
-                        _ if ty.is_float() => None,
+                        regalloc::Location::Reg(r) if ty.is_float() => {
+                            let single = 32 + 2 * (r - D0) as u16;
+                            Some(match ty {
+                                ryvex_ir::Type::F32 => Loc::Reg(single),
+                                _ => Loc::Pair(Word::Reg(single), Word::Reg(single + 1)),
+                            })
+                        }
                         regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
+                        regalloc::Location::Slot(k) if ty.is_float() => {
+                            Some(Loc::Mem(FP as u16, BIAS + frame.offset(FrameRef::Spill(k))))
+                        }
                         regalloc::Location::Slot(k) => {
                             let off = BIAS + frame.offset(FrameRef::Spill(k)) + 8 - ty.bytes() as i32;
                             Some(Loc::Mem(FP as u16, off))

@@ -82,8 +82,10 @@ pub enum Loc {
     Reg(u16),
     /// In memory, at a register plus an offset (a spill slot in the frame).
     Mem(u16, i32),
-    /// In two places, each with half of it: the low half, then the high
-    /// one (an `i64` in two registers of a 32-bit target).
+    /// In two places, each with half of it, in the order of its bytes in
+    /// memory: the low half, then the high one, for an `i64` in two
+    /// registers of a little-endian 32-bit target; the high word, then the
+    /// low one, for an `f64` in two single registers of SPARC64.
     Pair(Word, Word),
 }
 

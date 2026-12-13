@@ -347,12 +347,13 @@ fn values(name: &str, t: &Target, dir: &Path) {
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let path = dir.join("values");
     write_exe(&path, &exe);
-    // The floats a debugger shows: none on SPARC and MIPS, which do not
-    // describe them, nor in the registers of RISC-V, to which LLDB gives no
-    // DWARF number under QEMU; no `f32` on PowerPC (it is a `f64` in its
-    // register) nor on s390x (in the left half of its register).
+    // The floats a debugger shows: none in the registers of RISC-V, to
+    // which LLDB gives no DWARF number under QEMU; no `f32` on PowerPC (it
+    // is a `f64` in its register) nor on s390x (in the left half of its
+    // register).
     let (f64s, f32s) = match t.arch {
         Arch::X86_64 | Arch::I686 | Arch::Aarch64 | Arch::Armv7 => (true, true),
+        Arch::Mips64 | Arch::Mips64el | Arch::Sparc64 | Arch::Loongarch64 => (true, true),
         Arch::Ppc64 | Arch::Ppc64le | Arch::S390x => (true, false),
         _ => (false, false),
     };
@@ -415,12 +416,140 @@ fn values(name: &str, t: &Target, dir: &Path) {
             .filter_map(|l| l.split_once(") ")?.1.split_once(" = "))
             .map(|(v, x)| (v.to_string(), x.to_string()))
             .collect()
+    } else if let Some(qemu) = t.qemu.filter(|_| remote_gdb(t)) {
+        let types: Vec<(&str, Type)> = shown.iter().map(|w| (w.0.as_str(), w.1)).collect();
+        let Some(printed) = gdb_values(name, qemu, &path, "values.ry-ir", line, &types) else { return };
+        printed
     } else {
         return;
     };
     for (v, _, x) in shown {
         let got = printed.iter().find(|p| &p.0 == v).map(|p| p.1.as_str());
         assert_eq!(got, Some(x.as_str()), "{name}: {v}:\n{printed:?}");
+    }
+    if remote_gdb(t) {
+        float_arguments(name, t, dir);
+    }
+}
+
+/// Whether GDB debugs the programs of the target under the stub of QEMU,
+/// where LLDB does not: `gdb-multiarch`, on LoongArch64, MIPS64 and SPARC64.
+fn remote_gdb(t: &Target) -> bool {
+    matches!(t.arch, Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64)
+        && t.qemu.is_some_and(|q| tool(q, "-version"))
+        && tool("gdb-multiarch", "--version")
+}
+
+/// What `gdb-multiarch` prints of each value of `values` (its name and its
+/// type) at the line `line` of `file`, the program at `path` run by `qemu`
+/// with its stub on a free port: integers in decimal, floats as floats.
+/// None when it cannot be had here.
+fn gdb_values(
+    name: &str,
+    qemu: &str,
+    path: &Path,
+    file: &str,
+    line: u32,
+    values: &[(&str, Type)],
+) -> Option<Vec<(String, String)>> {
+    for _ in 0..3 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").ok()?.local_addr().ok()?.port();
+        let mut q = Command::new(qemu);
+        q.args(["-g", &port.to_string()]).arg(path).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut q = q.spawn().ok()?;
+        // The stub listens once qemu has loaded the program.
+        std::thread::sleep(Duration::from_millis(300));
+        let mut cmd = Command::new("gdb-multiarch");
+        cmd.args(["-batch", "-nx", "-ex", &format!("target remote 127.0.0.1:{port}")]);
+        cmd.args(["-ex", &format!("break {file}:{line}"), "-ex", "continue"]);
+        for (v, ty) in values {
+            let format = if ty.is_float() { "" } else { "/d" };
+            cmd.args(["-ex", &format!("printf \"%s = \", \"{v}\""), "-ex", &format!("output{format} {v}")]);
+            cmd.args(["-ex", "echo \\n"]);
+        }
+        cmd.args(["-ex", "kill"]).arg(path);
+        let gdb = cmd.current_dir(path.parent()?).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let out = wait_for(gdb.spawn().ok()?, Duration::from_secs(60));
+        let _ = q.kill();
+        let _ = q.wait();
+        let Some(out) = out else {
+            eprintln!("{name}: gdb-multiarch did not finish: skipped");
+            return None;
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        if text.contains("Connection refused") || text.contains("Connection timed out") {
+            continue;
+        }
+        if !text.contains("Breakpoint 1,") {
+            eprintln!("{name}: gdb-multiarch does not stop at the breakpoint here: skipped\n{text}");
+            return None;
+        }
+        let printed = text.lines().filter_map(|l| l.split_once(" = ")).map(|(v, x)| (v.to_string(), x.to_string()));
+        return Some(printed.collect());
+    }
+    eprintln!("{name}: gdb-multiarch cannot reach the stub of {qemu}: skipped");
+    None
+}
+
+/// Float arguments, in their registers and, across a call, where the
+/// function keeps them, as `gdb-multiarch` prints them under QEMU: an
+/// `f64` and an `f32` in the first places, another of each after an
+/// integer.
+fn float_arguments(name: &str, t: &Target, dir: &Path) {
+    let text = "fn @id(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  ret v0
+}
+
+fn @scale(f64, f32, i64, f32, f64) -> f64 {
+b0:
+  v0:f64 = param 0
+  v1:f32 = param 1
+  v2:i64 = param 2
+  v3:f32 = param 3
+  v4:f64 = param 4
+  v5:i64 = call @id(v2)
+  v6:f64 = fpext v1
+  v7:f64 = fpext v3
+  v8:f64 = fadd v0, v6
+  v9:f64 = fadd v8, v7
+  v10:f64 = fadd v9, v4
+  v11:i64 = add v5, v2
+  v12:f64 = sitofp v11
+  v13:f64 = fadd v10, v12
+  ret v13
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:f64 = fconst 2.5
+  v1:f32 = fconst 1.25
+  v2:i64 = iconst 4
+  v3:f32 = fconst -0.5
+  v4:f64 = fconst 0.125
+  v5:f64 = call @scale(v0, v1, v2, v3, v4)
+  v6:i32 = fptosi v5
+  ret v6
+}
+";
+    let m = parse::module(text).unwrap();
+    std::fs::write(dir.join("arguments.ry-ir"), text).unwrap();
+    let src = dir.to_str().unwrap();
+    let exe = native::executable_with(&m, text, "arguments.ry-ir", src, &mut |m| (t.exe)(m).map_err(|e| e.0))
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let path = dir.join("arguments");
+    write_exe(&path, &exe);
+    // After the call, on the line of `v6`.
+    let line = text.lines().position(|l| l.contains("v6:f64 = fpext v1")).unwrap() as u32 + 1;
+    let want = [("v0", Type::F64, "2.5"), ("v1", Type::F32, "1.25"), ("v2", Type::I64, "4")];
+    let want = [&want[..], &[("v3", Type::F32, "-0.5"), ("v4", Type::F64, "0.125"), ("v5", Type::I64, "4")]].concat();
+    let types: Vec<(&str, Type)> = want.iter().map(|w| (w.0, w.1)).collect();
+    let qemu = t.qemu.expect("under QEMU");
+    let Some(printed) = gdb_values(name, qemu, &path, "arguments.ry-ir", line, &types) else { return };
+    for (v, _, x) in want {
+        let got = printed.iter().find(|p| p.0 == v).map(|p| p.1.as_str());
+        assert_eq!(got, Some(x), "{name}: the argument {v} of @scale:\n{printed:?}");
     }
 }
 

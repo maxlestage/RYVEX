@@ -176,11 +176,11 @@ pub fn variables(f: &Function, fl: &FunctionLines, map: &FunctionMap, base: u64,
         let expr = match r.loc {
             Loc::Reg(n) => dwarf::in_register(n),
             Loc::Mem(n, offset) => dwarf::in_memory(n, offset),
-            // The low half first: the 32-bit targets with pairs are
-            // little-endian.
-            Loc::Pair(lo, hi) => {
+            // The pieces in the order of the bytes in memory, as the
+            // backend gives them.
+            Loc::Pair(first, second) => {
                 let half = ty.size as u64 / 2;
-                dwarf::in_pieces(&[(word(lo), half), (word(hi), half)])
+                dwarf::in_pieces(&[(word(first), half), (word(second), half)])
             }
         };
         let name = r.value.to_string();
