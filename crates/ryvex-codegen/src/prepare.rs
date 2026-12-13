@@ -62,6 +62,20 @@ pub fn refuse_dynamic_stack(f: &Function, target: &str) -> crate::Result<()> {
     Ok(())
 }
 
+/// Refuses a function that writes more bytes below its arguments on the
+/// stack ([`Function::stack_args`]) than the target has there: `room`
+/// bytes, none for a target whose return address or register save area
+/// is right below them.
+pub fn refuse_stack_args(f: &Function, target: &str, room: u32) -> crate::Result<()> {
+    match f.stack_args() {
+        Some(n) if n > room => Err(crate::Error(format!(
+            "@{}: stackargs {n}: {target} has {room} bytes below the arguments on the stack",
+            f.name
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Splits every edge from a block with several successors to a block with phis.
 pub fn split_phi_edges(f: &mut Function) {
     let n = f.blocks.len();

@@ -124,6 +124,7 @@ fn compile(
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for s390x", f.name)));
     }
+    ryvex_codegen::prepare::refuse_stack_args(f, "s390x", 0)?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, signatures);
     if let Some(why) = lowered.refused {

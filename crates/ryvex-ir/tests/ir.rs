@@ -635,3 +635,71 @@ fn memory_of_the_stack_taken_when_the_program_runs() {
         assert!(verify::module(&wrong).is_err(), "{why}");
     }
 }
+
+/// The address of the arguments on the stack, with 16 bytes below it that
+/// the function may write: the text and the binary form keep it, the
+/// verifier checks its type and its number of bytes, and the interpreter
+/// gives memory of that size, whose end it returns, with the arguments a
+/// call through an address gave past the parameters there.
+const STACK_ARGS: &str = "fn @words(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:ptr = stackargs 16
+  store v0, v2-16
+  store v1, v2-8
+  v3:i64 = load v2-16
+  v4:i64 = load v2-8
+  v5:i64 = sub v3, v4
+  v6:i64 = load v2
+  v7:i32 = load v2+8
+  v8:i64 = sext v7
+  v9:i64 = load v2+16
+  v10:i64 = add v5, v6
+  v11:i64 = add v10, v8
+  v12:i64 = add v11, v9
+  ret v12
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 50
+  v1:i64 = iconst 8
+  v2:i64 = iconst 100
+  v3:i32 = iconst -20
+  v4:i64 = iconst 3000
+  v5:ptr = addr @words
+  v6:i64 = call_ind v5(v0, v1, v2, v3, v4)
+  ret v6
+}
+";
+
+#[test]
+fn the_arguments_on_the_stack_have_an_address() {
+    let m = parse::module(STACK_ARGS).unwrap();
+    verify::module(&m).unwrap();
+    let text = m.to_string();
+    assert!(text.contains("v2:ptr = stackargs 16\n"), "{text}");
+    assert_eq!(parse::module(&text).unwrap(), m);
+    let f = &m.functions[0];
+    assert_eq!(f.stack_args(), Some(16));
+    assert_eq!(m.functions[1].stack_args(), None);
+    assert_eq!(&binary::read(&binary::function(f)).unwrap(), f);
+    assert_eq!(ryvex_ir::binary::read_module(&ryvex_ir::binary::module(&m)).unwrap(), m);
+    let out = interp::run(&m, "words", &[50, 8], 1_000).unwrap();
+    assert_eq!(out.code, 42);
+    // 42 + 100 - 20 + 3000.
+    let out = interp::run(&m, "main", &[], 1_000).unwrap();
+    assert_eq!(out.code, 3122);
+    // A call by name gives the parameters alone.
+    let named =
+        parse::module(&STACK_ARGS.replace("call_ind v5(v0, v1, v2, v3, v4)", "call @words(v0, v1, v2)")).unwrap();
+    assert!(interp::run(&named, "main", &[], 1_000).is_err());
+    let none = parse::module(&STACK_ARGS.replace("stackargs 16", "stackargs 0")).unwrap();
+    verify::module(&none).unwrap();
+    assert_eq!(none.functions[0].stack_args(), Some(0));
+    assert_eq!(parse::module(DYNAMIC_STACK).unwrap().functions[0].stack_args(), None);
+    for why in ["v2:ptr = stackargs 6", "v2:ptr = stackargs 260", "v2:i64 = stackargs 16"] {
+        let wrong = parse::module(&STACK_ARGS.replace("v2:ptr = stackargs 16", why)).unwrap();
+        assert!(verify::module(&wrong).is_err(), "{why}");
+    }
+}

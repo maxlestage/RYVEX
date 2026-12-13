@@ -697,6 +697,7 @@ impl Parser {
                 Inst::Alloca(size, self.u32()?)
             }
             "stacksave" => Inst::StackSave,
+            "stackargs" => Inst::StackArgs(self.u32()?),
             "stackrestore" => Inst::StackRestore(self.value()?),
             "debug" => {
                 let var = self.u32()?;

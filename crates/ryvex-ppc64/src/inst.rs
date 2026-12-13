@@ -407,6 +407,12 @@ pub enum Inst {
         slot: u32,
         size: u32,
     },
+    /// The address of the doubleword `at` of the parameters the function
+    /// received, in the frame of its caller.
+    ArgAddr {
+        dst: Reg,
+        at: u32,
+    },
     /// A value in the frame: spills, reloads, parameters on the stack.
     LoadFrame {
         w: Width,
@@ -632,6 +638,7 @@ impl MachInst for Inst {
             }
             Inst::LoadImm { dst, .. }
             | Inst::Slot { dst, .. }
+            | Inst::ArgAddr { dst, .. }
             | Inst::LeaSym { dst, .. }
             | Inst::LoadGot { dst, .. }
             | Inst::LoadFrame { dst, .. } => f(dst, Def),
@@ -1345,6 +1352,7 @@ impl Asm {
             Inst::Load { op, dst, base, off } => self.mem(*op, r(dst), r(base), *off),
             Inst::Store { op, src, base, off } => self.mem(*op, r(src), r(base), *off),
             Inst::Slot { dst, slot, size } => self.slot(r(dst), frame.offset(FrameRef::Slot(*slot)), *size),
+            Inst::ArgAddr { dst, at } => self.slot(r(dst), frame.offset(FrameRef::InArg(*at)), 0),
             Inst::LoadFrame { w, dst, at } => {
                 let off = match at {
                     FrameRef::InArg(_) => self.in_doubleword(*w, frame.offset(*at)),

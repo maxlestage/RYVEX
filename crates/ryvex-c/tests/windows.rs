@@ -421,6 +421,15 @@ fn ryvex_c_and_clang_pass_int128_with_the_convention_of_windows() {
     both_ways(&wine, "int128", 100);
 }
 
+/// Functions with variable arguments given 40 and 100 of them, of mixed
+/// types, most on the stack, after named parameters, between ryvex-c and
+/// clang in both directions and at both levels (`abi/many_variable.c`).
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_with_the_convention_of_windows() {
+    let Some(wine) = tools("many variable arguments between ryvex-c and clang") else { return };
+    both_ways(&wine, "many_variable", 50);
+}
+
 /// The two sides of `abi/{name}.c`, compiled by ryvex-c and by clang in
 /// the four combinations, linked by `lld-link`, and both by ryvex-c linked
 /// by RYVEX: what each prints, more than `lines` lines, must be the same.

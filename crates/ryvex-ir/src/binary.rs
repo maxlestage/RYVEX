@@ -388,6 +388,10 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             w.uint(*align as u64);
         }
         Inst::StackSave => w.u8(25),
+        Inst::StackArgs(n) => {
+            w.u8(28);
+            w.uint(*n as u64);
+        }
         Inst::StackRestore(level) => {
             w.u8(26);
             w.value(*level);
@@ -474,6 +478,7 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
         23 => Inst::Nop,
         24 => Inst::Alloca(r.value()?, read_u32(r)?),
         25 => Inst::StackSave,
+        28 => Inst::StackArgs(read_u32(r)?),
         26 => Inst::StackRestore(r.value()?),
         27 => {
             let var = read_u32(r)?;

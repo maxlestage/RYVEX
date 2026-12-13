@@ -95,6 +95,7 @@ fn compile_function_unwind(
         )));
     }
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
+    ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {

@@ -605,6 +605,11 @@ pub struct Frame {
     /// `outgoing` bytes, a multiple of 8.
     pub dynamic: bool,
     pub outgoing: u32,
+    /// The bytes at the top of the frame, right below the arguments on the
+    /// stack, where a function with variable arguments saves r0 to r3
+    /// ([`ryvex_ir::Inst::StackArgs`]), a multiple of 8: the return address
+    /// and the saved frame pointer are below them.
+    pub home: u32,
 }
 
 impl Frame {
@@ -613,7 +618,7 @@ impl Frame {
         match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
             FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
-            FrameRef::InArgAt(b) => 8 + b as i32,
+            FrameRef::InArgAt(b) => (8 + self.home + b) as i32,
             FrameRef::OutArg(b) => b as i32 - self.size as i32,
         }
     }
@@ -677,6 +682,10 @@ pub const SVC0: u32 = 0xef00_0000;
 pub const PUSH_FP_LR: u32 = 0xe92d_4800;
 /// `pop {fp, pc}`.
 pub const POP_FP_PC: u32 = 0xe8bd_8800;
+/// `pop {fp, lr}`.
+pub const POP_FP_LR: u32 = 0xe8bd_4800;
+/// `bx lr`.
+pub const BX_LR: u32 = 0xe12f_ff1e;
 /// `vmrs APSR_nzcv, fpscr`.
 const VMRS: u32 = 0xeef1_fa10;
 
@@ -1029,7 +1038,18 @@ impl Asm {
                 }
                 self.mov(SP, FP);
                 self.rule(Cfi::DefCfaRegister(SP));
-                self.word(POP_FP_PC);
+                if frame.home == 0 {
+                    self.word(POP_FP_PC);
+                } else {
+                    // The bytes above the return address given back too.
+                    self.word(POP_FP_LR);
+                    self.rule(Cfi::DefCfaOffset(frame.home));
+                    self.rule(Cfi::Restored(FP));
+                    self.rule(Cfi::Restored(LR));
+                    self.add_imm(SP, SP, frame.home as i64);
+                    self.rule(Cfi::DefCfaOffset(0));
+                    self.word(BX_LR);
+                }
                 self.rule(Cfi::Restore);
             }
             Inst::Trap => self.word(UDF),
@@ -1154,6 +1174,7 @@ mod tests {
             size: 5016,
             dynamic: false,
             outgoing: 0,
+            home: 0,
         };
         asm.emit(&inst, &frame, None);
         words(&asm.code)

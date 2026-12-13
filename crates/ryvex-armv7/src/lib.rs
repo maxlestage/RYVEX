@@ -185,19 +185,27 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
     let dynamic = f.uses_dynamic_stack();
     let outgoing = if dynamic { lowered.outgoing.next_multiple_of(8) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(8);
-    let frame = Frame { slot_offsets, spill_base, saved, size, dynamic, outgoing };
+    let home = f.stack_args().unwrap_or(0).next_multiple_of(8);
+    let frame = Frame { slot_offsets, spill_base, saved, size, dynamic, outgoing, home };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     // Prologue: push {fp, lr}; fp = sp; the frame; the saved registers.
     // The rules of call frame information follow it: the frame address is
     // the stack pointer of the entry, fp + 8; the number of DWARF of a `d`
     // register is 256 and its own.
+    // A function with variable arguments first keeps `home` bytes for r0
+    // to r3 right below its arguments on the stack.
+    let home = frame.home;
+    if home > 0 {
+        asm.add_imm(SP, SP, -(home as i64));
+        asm.rule(Cfi::DefCfaOffset(home));
+    }
     asm.word(PUSH_FP_LR);
-    asm.rule(Cfi::DefCfaOffset(8));
-    asm.rule(Cfi::Saved(LR, 4));
-    asm.rule(Cfi::Saved(FP, 8));
+    asm.rule(Cfi::DefCfaOffset(home + 8));
+    asm.rule(Cfi::Saved(LR, home + 4));
+    asm.rule(Cfi::Saved(FP, home + 8));
     asm.mov(FP, SP);
-    asm.rule(Cfi::DefCfaRegister(FP));
+    asm.rule(if home == 0 { Cfi::DefCfaRegister(FP) } else { Cfi::DefCfa(FP, home + 8) });
     asm.add_imm(SP, SP, -(frame.size as i64));
     for (i, &r) in frame.saved.iter().enumerate() {
         let w = if r >= D0 { Width::D } else { Width::W };

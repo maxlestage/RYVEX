@@ -11,6 +11,9 @@
 //! - the structures among variable arguments on x86-64 and AArch64, where
 //!   `va_list` is not a pointer: the two sides of `abi/variable.c` in the
 //!   same way, with the structures ryvex-c passes as the convention does;
+//! - on every target, functions with variable arguments given 40 and 100
+//!   of them, of mixed types, most on the stack: the two sides of
+//!   `abi/many_variable.c` in the same way;
 //! - packed structures by value, `abi/packed.c`, on every target but
 //!   SPARC64: on x86-64 those with a member out of its alignment go whole
 //!   on the stack (the class MEMORY);
@@ -590,8 +593,22 @@ fn both_ways(m: Machine, clang: &str, file: &str, least: usize) -> usize {
 /// (`write`, `exit` and the entry are then its own), or else with
 /// [`Machine::system`].
 fn both_ways_with(m: Machine, clang: &str, file: &str, least: usize, libc: Option<&Libc>) -> usize {
+    both_ways_defined(m, clang, file, least, libc, &["WIDE=double"])
+}
+
+/// The same, each side compiled with `defines` (and side A with
+/// `SIDE_A`).
+fn both_ways_defined(
+    m: Machine,
+    clang: &str,
+    file: &str,
+    least: usize,
+    libc: Option<&Libc>,
+    defines: &[&str],
+) -> usize {
     let path = source(file);
-    let sides: [&[&str]; 2] = [&["SIDE_A", "WIDE=double"], &["WIDE=double"]];
+    let side_a: Vec<&str> = std::iter::once("SIDE_A").chain(defines.iter().copied()).collect();
+    let sides: [&[&str]; 2] = [&side_a, defines];
     let system = if libc.is_none() { m.system() } else { vec![] };
     let support = |level| m.by_ryvex(&source("bare_support.c"), level, &[]);
     let by_clang: Vec<Vec<u8>> = sides.iter().map(|defines| m.by_clang(clang, &path, defines)).collect();
@@ -746,6 +763,34 @@ fn variable_structures(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let checks = both_ways(m, clang, "variable.c", 150);
     eprintln!("{}: {checks} checks, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+/// Functions with variable arguments given 40 and 100 of them, of mixed
+/// types (`long`, `int`, `double`, structures of 8 and 16 bytes, `long
+/// double`), most on the stack, after named parameters some of which are on
+/// the stack too: the two sides of `abi/many_variable.c`, which call each
+/// other, their own side and through pointers, and read a `va_list` the
+/// other compiler made. `long double` is a `double` where ryvex-c does not
+/// have the type of clang (s390x, PowerPC64) and on SPARC64. ELFv1 is
+/// linked with its C library.
+fn many_variable_arguments(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let libc = if m.abi == Abi::Elfv1 {
+        let Some(libc) = m.libc(clang) else { return };
+        Some(libc)
+    } else {
+        None
+    };
+    // SPARC64: the `va_arg` of clang 18 reads a `long double` at an odd
+    // place from there, where its own caller puts it at the next even one
+    // (`abi/long_double.c` has none at odd places there).
+    let wide = !matches!(m.arch, Arch::S390x | Arch::Ppc64le | Arch::Ppc64 | Arch::Sparc64);
+    let defines: &[&str] = if wide { &[] } else { &["WIDE=double"] };
+    let checks = both_ways_defined(m, clang, "many_variable.c", 52, libc.as_ref(), defines);
+    eprintln!(
+        "{}: {checks} checks of many variable arguments, each in both directions at -O0 and -O2, against {clang}",
+        m.name()
+    );
 }
 
 /// `__int128` on the targets of 64 bits: named and variable arguments at
@@ -1174,6 +1219,76 @@ fn ryvex_c_and_clang_pass_variable_structures_on_riscv32() {
 #[test]
 fn ryvex_c_and_clang_pass_variable_structures_on_armv7() {
     variable_structures(ARMV7);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_x86_64() {
+    many_variable_arguments(X86_64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_i686() {
+    many_variable_arguments(I686);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_aarch64() {
+    many_variable_arguments(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_riscv64() {
+    many_variable_arguments(RISCV64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_riscv32() {
+    many_variable_arguments(RISCV32);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_loongarch64() {
+    many_variable_arguments(LOONGARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_ppc64le() {
+    many_variable_arguments(PPC64LE);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_ppc64() {
+    many_variable_arguments(PPC64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_ppc64_elfv1() {
+    many_variable_arguments(PPC64_ELFV1);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_mips64el() {
+    many_variable_arguments(MIPS64EL);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_mips64() {
+    many_variable_arguments(MIPS64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_s390x() {
+    many_variable_arguments(S390X);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_sparc64() {
+    many_variable_arguments(SPARC64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_armv7() {
+    many_variable_arguments(ARMV7);
 }
 
 #[test]

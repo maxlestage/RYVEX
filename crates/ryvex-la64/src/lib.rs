@@ -163,7 +163,8 @@ fn compile(
     // keep sp aligned to 16.
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing };
+    let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing, home };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -171,14 +172,15 @@ fn compile(
         let mut asm = Asm::with_first_form(lowered.code.blocks.len(), forms, first_form.min(2));
         asm.unwind = Unwind::of(&prepared.func);
         // Prologue.
-        asm.addi(SP, SP, -16);
-        asm.rule(Cfi::DefCfaOffset(16));
+        let (home, top) = (frame.home, 16 + frame.home);
+        asm.addi(SP, SP, -(top as i32));
+        asm.rule(Cfi::DefCfaOffset(top));
         asm.store_w(Width::X, RA, SP, 8);
-        asm.rule(Cfi::Saved(RA, 8));
+        asm.rule(Cfi::Saved(RA, 8 + home));
         asm.store_w(Width::X, FP, SP, 0);
-        asm.rule(Cfi::Saved(FP, 16));
+        asm.rule(Cfi::Saved(FP, top));
         asm.addi(FP, SP, 16);
-        asm.rule(Cfi::DefCfa(FP, 0));
+        asm.rule(Cfi::DefCfa(FP, home));
         asm.sub_sp(frame.size as i64 - 16);
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };

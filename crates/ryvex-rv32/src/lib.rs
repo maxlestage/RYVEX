@@ -202,7 +202,8 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
     // keep sp aligned to 16.
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing };
+    let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
+    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing, home };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -211,14 +212,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
         // Prologue: sw ra and s0 at the top of the frame, s0 = the entry sp.
         // The rules of call frame information follow it as on RISC-V 64:
         // a debugger finds the frame of the caller with them.
-        asm.addi(SP, SP, -16);
-        asm.rule(Cfi::DefCfaOffset(16));
-        asm.store_w(Width::X, RA, SP, 8);
-        asm.rule(Cfi::Saved(RA, 8));
-        asm.store_w(Width::X, S0, SP, 0);
-        asm.rule(Cfi::Saved(S0, 16));
-        asm.addi(S0, SP, 16);
-        asm.rule(Cfi::DefCfa(S0, 0));
+        asm.enter(frame.home);
         asm.sub_sp(frame.size as i64 - 16);
         for (i, &r) in frame.saved.iter().enumerate() {
             let w = if r >= F0 { Width::D } else { Width::X };

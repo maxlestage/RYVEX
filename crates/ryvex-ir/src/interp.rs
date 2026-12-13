@@ -183,7 +183,7 @@ impl<'m> Interpreter<'m> {
         };
         let f = &self.module.functions[idx];
         let args: Vec<u64> = args.iter().zip(&f.params).map(|(a, t)| a & self.layout.mask(*t)).collect();
-        match self.call(idx, &args).map(|r| r.0) {
+        match self.call(idx, &args, &[]).map(|r| r.0) {
             Ok(ret) => {
                 let ty = f.ret.unwrap_or(Type::I64);
                 self.out.code = ret.map_or(0, |r| if ty.is_int() { ty.sext(r) } else { r as i64 });
@@ -226,10 +226,14 @@ impl<'m> Interpreter<'m> {
         Ok(&self.mem[r])
     }
 
-    fn call(&mut self, idx: usize, args: &[u64]) -> Run<(Option<u64>, Vec<u64>)> {
+    /// A call of the function `idx`; `more`, the types of the arguments
+    /// past its parameters a call through an address may give
+    /// ([`Inst::StackArgs`] reads them).
+    fn call(&mut self, idx: usize, args: &[u64], more: &[Type]) -> Run<(Option<u64>, Vec<u64>)> {
         let f = &self.module.functions[idx];
-        if args.len() != f.params.len() {
-            return fail(format!("@{} takes {} arguments, given {}", f.name, f.params.len(), args.len()));
+        let n = f.params.len();
+        if args.len() != n && (args.len() < n || args.len() - n != more.len()) {
+            return fail(format!("@{} takes {} arguments, given {}", f.name, n, args.len()));
         }
         self.depth += 1;
         if self.depth > MAX_DEPTH {
@@ -239,13 +243,15 @@ impl<'m> Interpreter<'m> {
             self.cfgs[idx] = Some(Cfg::new(f));
         }
         let saved_sp = self.sp;
-        let result = self.exec(f, args);
+        let stack: Vec<(Type, u64)> =
+            if args.len() > n { more.iter().copied().zip(args[n..].iter().copied()).collect() } else { vec![] };
+        let result = self.exec(f, &args[..n], &stack);
         self.sp = saved_sp;
         self.depth -= 1;
         result
     }
 
-    fn exec(&mut self, f: &'m Function, args: &[u64]) -> Run<(Option<u64>, Vec<u64>)> {
+    fn exec(&mut self, f: &'m Function, args: &[u64], stack: &[(Type, u64)]) -> Run<(Option<u64>, Vec<u64>)> {
         let mut vals = vec![0u64; f.insts.len()];
         let mut extras = vec![0u64; f.extra_rets.len()];
         // The further results of the calls made, by call.
@@ -336,6 +342,31 @@ impl<'m> Interpreter<'m> {
                         at
                     }
                     Inst::StackSave => self.sp,
+                    // `n` bytes of the stack, then the arguments given past
+                    // the parameters: the address of their end, where those
+                    // begin.
+                    Inst::StackArgs(n) => {
+                        let at = self.sp.next_multiple_of(16);
+                        let end = at + u64::from(*n);
+                        let mut top = end;
+                        for &(ty, _) in stack {
+                            let size = self.layout.size(ty) as u64;
+                            top = top.next_multiple_of(size) + size;
+                        }
+                        if top > self.stack_base + STACK_SIZE {
+                            return fail("stack overflow");
+                        }
+                        self.sp = top;
+                        self.mem[at as usize..top as usize].fill(0);
+                        let mut p = end;
+                        for &(ty, x) in stack {
+                            let size = self.layout.size(ty) as u64;
+                            p = p.next_multiple_of(size);
+                            self.write(p, ty, x)?;
+                            p += size;
+                        }
+                        end
+                    }
                     Inst::StackRestore(level) => {
                         let level = g(*level);
                         if level < self.stack_base || level > self.sp {
@@ -352,7 +383,7 @@ impl<'m> Interpreter<'m> {
                         let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
                         match self.module.functions.iter().position(|g| g.name == *callee) {
                             Some(i) => {
-                                let (r, more) = self.call(i, &a)?;
+                                let (r, more) = self.call(i, &a, &[])?;
                                 results.insert(v, more);
                                 r.unwrap_or(0)
                             }
@@ -363,7 +394,9 @@ impl<'m> Interpreter<'m> {
                         let a: Vec<u64> = call_args.iter().map(|&x| g(x)).collect();
                         match self.funcs_by_addr.get(&g(*p)) {
                             Some(&i) => {
-                                let (r, more) = self.call(i, &a)?;
+                                let n = self.module.functions[i].params.len().min(call_args.len());
+                                let more: Vec<Type> = call_args[n..].iter().map(|&x| f.value_type(x)).collect();
+                                let (r, more) = self.call(i, &a, &more)?;
                                 results.insert(v, more);
                                 r.unwrap_or(0)
                             }

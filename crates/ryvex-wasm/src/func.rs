@@ -201,6 +201,9 @@ pub(crate) fn compile<'m>(defined: &HashMap<&'m str, &'m Function>, f: &'m Funct
     let exported = f.linkage == Linkage::Export || f.name == "main";
     ryvex_codegen::unwind::refuse(f, "WebAssembly")?;
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "WebAssembly")?;
+    if f.stack_args().is_some() {
+        return Err(Error(format!("@{}: stackargs: a function of WebAssembly receives no argument in memory", f.name)));
+    }
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
     let n = f.blocks.len();
@@ -745,7 +748,7 @@ impl Emitter<'_, '_> {
         match f.inst(v) {
             Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop | Inst::Debug(..) => return,
             Inst::LandingPad { .. } | Inst::TypeId(_) => unreachable!("refused"),
-            Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) => unreachable!("refused"),
+            Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) | Inst::StackArgs(_) => unreachable!("refused"),
             Inst::Iconst(x) => match valtype(t) {
                 ValType::I64 => self.i64c(*x as i64),
                 _ => self.i32c(*x as u32 as i32),

@@ -429,6 +429,12 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::ReadSp { dst: d })
             }
+            // The doubleword past the registers: the room the caller leaves
+            // for them is below.
+            I::StackArgs(_) => {
+                let d = self.reg(v);
+                self.e(Inst::ArgAddr { dst: d, at: INT_ARGS.len() as u32 })
+            }
             I::StackRestore(level) => {
                 let r = self.reg(level);
                 self.e(Inst::WriteSp { src: r })

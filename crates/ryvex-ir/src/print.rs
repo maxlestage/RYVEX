@@ -225,6 +225,7 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Nop => "nop".into(),
         Inst::Alloca(size, align) => format!("alloca {size}, {align}"),
         Inst::StackSave => "stacksave".into(),
+        Inst::StackArgs(n) => format!("stackargs {n}"),
         Inst::StackRestore(level) => format!("stackrestore {level}"),
         Inst::Debug(var, what) => match what {
             DebugValue::Addr(v) => format!("debug {var}, addr {v}"),

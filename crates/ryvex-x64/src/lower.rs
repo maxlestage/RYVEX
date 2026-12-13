@@ -652,6 +652,13 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::ReadSp { dst: d })
             }
+            // Above the return address; on Windows the four words of the
+            // registers come first, the room below the address.
+            I::StackArgs(_) => {
+                let d = self.reg(v);
+                let first = if self.conv == Conv::Win64 { 4 } else { 0 };
+                self.e(Inst::LeaFrame { dst: d, at: FrameRef::InArg(first) })
+            }
             I::StackRestore(level) => {
                 let r = self.reg(level);
                 self.e(Inst::WriteSp { src: r })

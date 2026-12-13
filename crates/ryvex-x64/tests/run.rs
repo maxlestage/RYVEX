@@ -278,3 +278,63 @@ fn too_many_results_are_refused() {
     let e = windows(function(&types(1, 7))).unwrap_err();
     assert_eq!(e.to_string(), "@many: more results than the registers of x86-64 Windows hold");
 }
+
+/// `stackargs`: the address of the first argument on the stack, the
+/// seventh of integers on System V (the fifth on Windows, after the 32
+/// bytes below it that the caller leaves). System V has nothing below
+/// them that a function may write: a number of bytes is refused there.
+#[test]
+fn the_arguments_on_the_stack_have_an_address() {
+    let eighth = |n: u32| {
+        format!(
+            "fn @eighth(i64, i64, i64, i64, i64, i64, i64, i64) -> i64 {{
+b0:
+  v0:ptr = stackargs {n}
+  v1:i64 = load v0+8
+  ret v1
+}}
+"
+        )
+    };
+    let text = eighth(0)
+        + "export fn @main() -> i32 {
+b0:
+  v0:i64 = iconst 1
+  v1:i64 = iconst 2
+  v2:i64 = iconst 3
+  v3:i64 = iconst 4
+  v4:i64 = iconst 5
+  v5:i64 = iconst 6
+  v6:i64 = iconst 7
+  v7:i64 = iconst 48
+  v8:i64 = call @eighth(v0, v1, v2, v3, v4, v5, v6, v7)
+  v9:i32 = trunc v8
+  ret v9
+}
+";
+    let m = parse::module(&text).unwrap();
+    verify::module(&m).unwrap();
+    let exe = ryvex_x64::compile_executable(&m).unwrap();
+    let dir = TempDir::new("stackargs");
+    let path = dir.0.join("stackargs");
+    std::fs::write(&path, exe).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut tries = 0;
+    let out = loop {
+        match Command::new(&path).output() {
+            Err(e) if e.raw_os_error() == Some(26) && tries < 50 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => break r.unwrap(),
+        }
+    };
+    assert_eq!(out.status.code(), Some(48));
+    let e = ryvex_x64::compile_function(&parse::function(&eighth(16)).unwrap()).unwrap_err();
+    assert_eq!(e.to_string(), "@eighth: stackargs 16: x86-64 (System V) has 0 bytes below the arguments on the stack");
+    let windows = |n| ryvex_x64::win64::compile_function(&parse::function(&eighth(n)).unwrap(), &|_| false);
+    windows(32).unwrap();
+    let e = windows(48).unwrap_err();
+    assert_eq!(e.to_string(), "@eighth: stackargs 48: x86-64 Windows has 32 bytes below the arguments on the stack");
+}

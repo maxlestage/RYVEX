@@ -639,7 +639,7 @@ impl MachInst for Inst {
 }
 
 /// The frame, known once registers are allocated. Offsets are from fp, the
-/// address of the stack pointer at the entry.
+/// address of the stack pointer at the entry, less `home`.
 pub struct Frame {
     pub slot_offsets: Vec<i32>,
     pub spill_base: i32,
@@ -649,6 +649,11 @@ pub struct Frame {
     /// The bytes of the outgoing arguments, at the bottom of the stack:
     /// memory taken from the stack when the program runs is above them.
     pub outgoing: u32,
+    /// The bytes at the top of the frame, right below the arguments on the
+    /// stack, where a function with variable arguments saves the argument
+    /// registers ([`ryvex_ir::Inst::StackArgs`]), a multiple of 16: fp
+    /// is below them.
+    pub home: u32,
 }
 
 impl Frame {
@@ -656,7 +661,7 @@ impl Frame {
         match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
             FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
-            FrameRef::InArg(i) => 8 * i as i32,
+            FrameRef::InArg(i) => self.home as i32 + 8 * i as i32,
         }
     }
 
@@ -1139,10 +1144,14 @@ impl Asm {
                 self.load_w(Width::X, RA, FP, -8);
                 self.rule(Cfi::Restored(RA));
                 self.mv(AT, FP);
-                self.rule(Cfi::DefCfaRegister(AT));
+                self.rule(if frame.home == 0 { Cfi::DefCfaRegister(AT) } else { Cfi::DefCfa(AT, frame.home) });
                 self.load_w(Width::X, FP, AT, -16);
                 self.rule(Cfi::Restored(FP));
-                self.mv(SP, AT);
+                if frame.home == 0 {
+                    self.mv(SP, AT);
+                } else {
+                    self.addi(SP, AT, frame.home as i32);
+                }
                 self.rule(Cfi::DefCfa(SP, 0));
                 self.ret();
                 self.rule(Cfi::Restore);

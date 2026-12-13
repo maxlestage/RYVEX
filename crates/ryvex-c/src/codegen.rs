@@ -35,7 +35,7 @@
 //! knows nothing of what a call reads and writes, so it neither removes one,
 //! nor merges two, nor keeps the object anywhere but in memory.
 
-use crate::abi::{self, Class, Conv, Pass, Slot, VA_STACK_WORDS};
+use crate::abi::{self, Class, Conv, Pass, Slot};
 use crate::ast::{self, *};
 use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
@@ -395,7 +395,7 @@ struct VaSave {
     gpr: Value,
     /// AArch64: the float registers.
     fpr: Value,
-    /// The words of the stack.
+    /// The arguments on the stack ([`Inst::StackArgs`]).
     stack: Value,
     fixed_gpr: usize,
     fixed_fpr: usize,
@@ -419,9 +419,14 @@ struct FnGen<'a> {
     ret_class: Class,
     va: Option<VaSave>,
     /// Where `va_list` is a pointer: the variable arguments the function
-    /// received, saved as 8-byte words (4-byte ones on i686, RISC-V 32 and ARMv7):
-    /// where `va_start` points.
+    /// received, 8-byte words (4-byte ones on i686, RISC-V 32 and ARMv7),
+    /// those of the registers saved right below those of the stack: where
+    /// `va_start` points.
     va_words: Option<Value>,
+    /// A function with variable arguments whose `va_list` is not a
+    /// pointer: the address of its arguments on the stack
+    /// ([`Inst::StackArgs`]).
+    in_stack: Option<Value>,
     extra_data: Vec<Data>,
     /// The functions with variable arguments of other modules called by
     /// name, with their number of named values.
@@ -518,6 +523,7 @@ impl<'a> FnGen<'a> {
             ret_class: Class::Ignore,
             va: None,
             va_words: None,
+            in_stack: None,
             extra_data: vec![],
             variadic: BTreeMap::new(),
             accesses: vec![],
@@ -1750,11 +1756,14 @@ impl<'a> FnGen<'a> {
                 }
             }
             if let Some(w) = words {
-                let area = self.slot(w.size as u64, 16);
-                for (i, &v) in received[w.first..w.first + w.count].iter().enumerate() {
-                    self.store(v, area, w.layout[i] as i64);
+                // The words of the registers right below the arguments on
+                // the stack, as the convention keeps them.
+                let args = self.push(Inst::StackArgs(w.below), Some(T::Ptr));
+                let size = i64::from(w.word.bytes());
+                for (k, &v) in received[w.first..w.first + w.count].iter().enumerate() {
+                    self.store(v, args, i64::from(w.start) + size * k as i64);
                 }
-                self.va_words = Some(self.ptr_add_const(area, w.start as i64));
+                self.va_words = Some(self.ptr_add_const(args, w.start as i64));
             }
         }
         let body = self.new_block();
@@ -1827,6 +1836,8 @@ impl<'a> FnGen<'a> {
     /// save areas `va_start` points into.
     fn variadic_entry(&mut self, sig: &abi::Sig, incoming: &[Value]) -> Result<()> {
         let def = self.def;
+        let stack = self.push(Inst::StackArgs(0), Some(T::Ptr));
+        self.in_stack = Some(stack);
         let mut slots = abi::Slots::new(self.conv);
         if sig.sret && self.conv != Conv::Aapcs64 {
             let s = slots.scalar(T::Ptr);
@@ -1911,10 +1922,6 @@ impl<'a> FnGen<'a> {
                 for j in 0..nf {
                     self.store(incoming[ng + j], area, 48 + 16 * j as i64);
                 }
-                let stack = self.slot(8 * VA_STACK_WORDS as u64, 16);
-                for s in 0..VA_STACK_WORDS {
-                    self.store(incoming[ng + nf + s], stack, 8 * s as i64);
-                }
                 VaSave { gpr: area, fpr: area, stack, fixed_gpr, fixed_fpr, fixed_stack }
             }
             Conv::Aapcs64 => {
@@ -1928,10 +1935,6 @@ impl<'a> FnGen<'a> {
                 for j in 0..2 * nf {
                     self.store(incoming[ng + j], fpr, 8 * j as i64);
                 }
-                let stack = self.slot(8 * VA_STACK_WORDS as u64, 16);
-                for s in 0..VA_STACK_WORDS {
-                    self.store(incoming[ng + 2 * nf + s], stack, 8 * s as i64);
-                }
                 VaSave { gpr, fpr, stack, fixed_gpr, fixed_fpr, fixed_stack }
             }
             Conv::S390x => {
@@ -1944,10 +1947,6 @@ impl<'a> FnGen<'a> {
                 }
                 for j in 0..nf {
                     self.store(incoming[ng + j], area, 128 + 8 * j as i64);
-                }
-                let stack = self.slot(8 * VA_STACK_WORDS as u64, 16);
-                for s in 0..VA_STACK_WORDS {
-                    self.store(incoming[ng + nf + s], stack, 8 * s as i64);
                 }
                 VaSave { gpr: area, fpr: area, stack, fixed_gpr, fixed_fpr, fixed_stack }
             }
@@ -1974,11 +1973,13 @@ impl<'a> FnGen<'a> {
     /// The value a function with variable arguments received in a slot, as
     /// a value of type `t`.
     fn received(&mut self, incoming: &[Value], slot: Slot, t: T, loc: Loc) -> Result<Value> {
-        let Some(&v) = incoming.get(abi::variadic_index(slot, self.conv)) else {
-            return err(
-                loc,
-                format!("more than {VA_STACK_WORDS} words of named parameters on the stack of a variadic function"),
-            );
+        let v = match (slot, self.in_stack) {
+            // A word of the stack, read where the caller left it.
+            (Slot::Stack(i), Some(stack)) => self.load(T::I64, stack, 8 * i as i64),
+            _ => match incoming.get(abi::variadic_index(slot, self.conv)) {
+                Some(&v) => v,
+                None => return err(loc, "internal error: a parameter in no register"),
+            },
         };
         Ok(match (self.ty(v), t) {
             (a, b) if a == b => v,
@@ -3663,26 +3664,47 @@ impl<'a> FnGen<'a> {
                 args.push(word);
             }
         }
-        if args.len() > first + words.count {
-            return err(
-                loc,
-                format!("more than {} words of variable arguments for a function of the module", words.count),
-            );
+        // Zeros in the words of the registers left, then the named values
+        // after them (ELFv2: floats, whose registers the words leave); the
+        // words past the registers go on the stack after the named
+        // parameters there, where the function reads them.
+        while args.len() < first + words.count {
+            args.push(self.zero_of(words.word));
         }
-        // Zeros in the words left, then the named values after them.
-        for (i, &t) in params.iter().enumerate().skip(args.len()) {
+        for (i, &t) in params.iter().enumerate().skip(first + words.count) {
             let v = match words.order.iter().position(|&at| at == i) {
                 Some(k) => values[k],
                 None => self.zero_of(t),
             };
             args.push(v);
         }
-        let inst = match target {
-            Ok(s) => Inst::Call(s.to_string(), args, sig.sret),
-            Err(p) => Inst::CallInd(p, args, sig.sret),
-        };
-        let call = self.push(inst, sig.ir_ret);
+        let call = self.call_words(target, args, params, sig.sret, sig.ir_ret);
         self.call_result(call, &sig, ret_ty, sret_slot)
+    }
+
+    /// A call of a function with variable arguments whose signature is
+    /// `params` when the module defines it: by name when the arguments are
+    /// those of the signature or when the function is of another module,
+    /// else through its address (the words of the stack after them are not
+    /// among its parameters).
+    fn call_words(
+        &mut self,
+        target: std::result::Result<Rc<str>, Value>,
+        args: Vec<Value>,
+        params: &[T],
+        sret: bool,
+        ret: Option<T>,
+    ) -> Value {
+        let fits = args.len() == params.len() && args.iter().zip(params).all(|(&a, &t)| self.ty(a) == t);
+        let inst = match target {
+            Ok(s) if fits || !self.defined.contains(&s) => Inst::Call(s.to_string(), args, sret),
+            Ok(s) => {
+                let p = self.push(Inst::Addr(s.to_string()), Some(T::Ptr));
+                Inst::CallInd(p, args, sret)
+            }
+            Err(p) => Inst::CallInd(p, args, sret),
+        };
+        self.push(inst, ret)
     }
 
     /// [`Self::call_variadic_words`] on i686, RISC-V 32 and ARMv7: every argument
@@ -3725,7 +3747,14 @@ impl<'a> FnGen<'a> {
             }
             at.extend(places[k].iter().copied().zip(halves));
         }
-        for &place in &words.layout {
+        // The words of the registers, at their place in the area of the
+        // arguments (the registers, then the stack), then those of the
+        // stack after the named parameters there, zeros in the words no
+        // argument is in.
+        let registers = (0..words.count as u32).map(|k| (words.below as i32 + words.start) as u32 + 4 * k);
+        let stack = words.below + sig.stack_bytes;
+        let end = at.keys().map(|&p| p + 4).max().unwrap_or(0).max(stack);
+        for place in registers.chain((stack..end).step_by(4)) {
             let w = match at.remove(&place) {
                 Some(w) => w,
                 None => self.iconst(T::I32, 0),
@@ -3733,16 +3762,9 @@ impl<'a> FnGen<'a> {
             args.push(w);
         }
         if !at.is_empty() {
-            return err(
-                loc,
-                format!("more than {} words of variable arguments for a function of the module", words.count),
-            );
+            return err(loc, "internal error: a variable argument among the named ones");
         }
-        let inst = match target {
-            Ok(s) => Inst::Call(s.to_string(), args, sig.sret),
-            Err(p) => Inst::CallInd(p, args, sig.sret),
-        };
-        let call = self.push(inst, sig.ir_ret);
+        let call = self.call_words(target, args, &words.params, sig.sret, sig.ir_ret);
         self.call_result(call, sig, ret_ty, sret_slot)
     }
 
@@ -3911,17 +3933,16 @@ impl<'a> FnGen<'a> {
                 _ => return err(loc, "internal error: an argument of the wrong kind"),
             }
         }
+        // Every register, then the words of the stack the arguments take.
         let params = abi::variadic_params(self.conv);
         let mut args: Vec<Value> = params.iter().map(|&t| self.zero_of(t)).collect();
         for (v, s) in placed {
             let i = abi::variadic_index(s, self.conv);
-            if i >= params.len() {
-                return err(
-                    loc,
-                    format!("more than {VA_STACK_WORDS} words of arguments on the stack for a variadic function"),
-                );
+            while args.len() <= i {
+                let zero = self.iconst(T::I64, 0);
+                args.push(zero);
             }
-            let want = params[i];
+            let want = params.get(i).copied().unwrap_or(T::I64);
             let x = match (self.ty(v), want) {
                 (a, b) if a == b => v,
                 (T::F32, T::F64) => {
@@ -3973,18 +3994,16 @@ impl<'a> FnGen<'a> {
             };
             let (_, quad_ret) = abi::quads(&fixed, &fty.ret, &sig, self.conv, self.types);
             let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
-            let stack = 8 * VA_STACK_WORDS as u32;
+            let stack = 8 * (args.len() - ng - 2 * nf) as u32;
             let results = self.call_with_image(function, at, stack, &rets, quad_ret);
             return self.results(results, &sig, ret_ty, sret_slot);
         }
+        let mut params = params;
         if let (true, Some(s)) = (x8, sret_slot) {
             args.insert(0, s);
+            params.insert(0, T::Ptr);
         }
-        let inst = match target {
-            Ok(s) => Inst::Call(s.to_string(), args, x8),
-            Err(p) => Inst::CallInd(p, args, x8),
-        };
-        let call = self.push(inst, sig.ir_ret);
+        let call = self.call_words(target, args, &params, x8, sig.ir_ret);
         self.call_result(call, &sig, ret_ty, sret_slot)
     }
 

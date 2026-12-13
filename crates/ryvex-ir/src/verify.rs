@@ -554,6 +554,10 @@ impl Checker<'_> {
                 "bad alloca: an i64 of bytes, an alignment of a power of two up to 4096, a ptr",
             ),
             Inst::StackSave => want(ty == Some(Type::Ptr), "stacksave gives a ptr"),
+            Inst::StackArgs(n) => want(
+                ty == Some(Type::Ptr) && n % 4 == 0 && *n <= 256,
+                "bad stackargs: a number of bytes, a multiple of 4 up to 256, and a ptr",
+            ),
             Inst::StackRestore(level) => {
                 want(ty.is_none() && self.ty(*level)? == Type::Ptr, "stackrestore takes a ptr and has no value")
             }

@@ -140,6 +140,7 @@ fn compile(f: &Function) -> Result<(CompiledFunction, Unwind)> {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
     }
     ryvex_codegen::results::refuse(f, "i686", |types, _| lower::result_locs(types).is_some())?;
+    ryvex_codegen::prepare::refuse_stack_args(f, "i686", 0)?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared);
     let dynamic = f.uses_dynamic_stack();

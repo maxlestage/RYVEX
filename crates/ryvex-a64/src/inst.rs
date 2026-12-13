@@ -275,6 +275,10 @@ pub enum Inst {
         dst: Reg,
         at: FrameRef,
     },
+    /// The address of the arguments passed on the stack to this function.
+    AddrArgs {
+        dst: Reg,
+    },
     /// A value in the frame: spills, reloads, parameters on the stack.
     LoadFrame {
         float: bool,
@@ -476,6 +480,7 @@ impl MachInst for Inst {
             Inst::MovImm { dst, .. }
             | Inst::Cset { dst, .. }
             | Inst::AddrFrame { dst, .. }
+            | Inst::AddrArgs { dst }
             | Inst::LoadFrame { dst, .. }
             | Inst::LoadArg { dst, .. }
             | Inst::AddrSym { dst, .. }
@@ -906,6 +911,7 @@ impl Asm {
                 let (base, off) = frame.place(*at);
                 self.add_any(off < 0, gpr(*dst), base as u32, off.unsigned_abs())
             }
+            Inst::AddrArgs { dst } => self.add_any(false, gpr(*dst), FP as u32, frame.args_at as u64),
             Inst::StackAlloc { size, align, dst } => {
                 let (n, d) = (gpr(*size), gpr(*dst));
                 // The size rounded to 16, with room to align above 16.

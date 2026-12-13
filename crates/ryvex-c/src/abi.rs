@@ -50,10 +50,11 @@
 //! of the floats of its largest member, as clang has it.
 //!
 //! Functions with variable arguments defined in C are given a signature that
-//! receives every argument register and the first [`VA_STACK_WORDS`] words of
-//! the stack, so that `va_start` can save them: they follow the C convention
-//! for their callers, whoever they are, and so do their calls, which give
-//! every register and stack word. [`Slots`] follows each argument to its
+//! receives every argument register, so that `va_start` can save them, and
+//! read the arguments on the stack, as many as they were given, from their
+//! address ([`ryvex_ir::Inst::StackArgs`]): they follow the C convention for
+//! their callers, whoever they are, and so do their calls, which give every
+//! register and as many words of the stack as the arguments take. [`Slots`] follows each argument to its
 //! registers or to the stack as the convention does: a structure that does
 //! not find all the registers it needs goes whole to the stack, as do those
 //! of the class MEMORY of x86-64 ([`whole_on_the_stack`]).
@@ -105,8 +106,9 @@
 //! that way whatever the callee: it needs to be told nothing, and a call
 //! through a pointer is placed as a call by name. `va_list` is a pointer
 //! that walks 8-byte words; the named parameters of a function with
-//! variable arguments are followed by the words of x0 to x7 they leave and
-//! [`VA_STACK_WORDS`] of the stack ([`variadic_words`]).
+//! variable arguments are followed by the words of x0 to x7 they leave,
+//! which it saves right below its arguments on the stack
+//! ([`variadic_words`]).
 //!
 //! # macOS on Apple Silicon
 //!
@@ -558,9 +560,6 @@ pub enum Pass {
     /// arguments.
     Variable,
 }
-
-/// Words of the stack a function with variable arguments may read.
-pub const VA_STACK_WORDS: usize = 16;
 
 /// How one C argument or result crosses a call.
 #[derive(Clone, Debug, PartialEq)]
@@ -3058,15 +3057,17 @@ impl Slots {
 }
 
 /// The signature of the IR of a function with variable arguments: every
-/// integer register, every float register, then the words of the stack.
-/// Not for the targets whose `va_list` is a pointer, see [`variadic_words`].
-/// On AArch64 Linux each float register is two `f64`, its low and high
-/// halves ([`fpr_halves`]).
+/// integer register, then every float register. It reads what it was given
+/// on the stack from the address of those arguments
+/// ([`ryvex_ir::Inst::StackArgs`]), as many words as there are; a call
+/// passes the words it needs after the registers, by the index
+/// [`variadic_index`] gives them. Not for the targets whose `va_list` is a
+/// pointer, see [`variadic_words`]. On AArch64 Linux each float register is
+/// two `f64`, its low and high halves ([`fpr_halves`]).
 pub fn variadic_params(conv: Conv) -> Vec<T> {
     let (gprs, fprs) = arg_regs(conv);
     let mut v = vec![T::I64; gprs];
     v.extend(std::iter::repeat_n(T::F64, fprs * fpr_halves(conv)));
-    v.extend(std::iter::repeat_n(T::I64, VA_STACK_WORDS));
     v
 }
 
@@ -3077,7 +3078,8 @@ pub fn fpr_halves(conv: Conv) -> usize {
     if conv == Conv::Aapcs64 { 2 } else { 1 }
 }
 
-/// The index, in [`variadic_params`], of a slot.
+/// The index, in [`variadic_params`], of a slot: past them for a word of
+/// the stack, in the arguments of a call.
 pub fn variadic_index(slot: Slot, conv: Conv) -> usize {
     let (gprs, fprs) = arg_regs(conv);
     let halves = fpr_halves(conv);
@@ -3102,7 +3104,11 @@ pub fn fpr_count(conv: Conv) -> usize {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Words {
     pub params: Vec<T>,
-    /// The index of the first word of variable arguments, and their number.
+    /// The index of the first word of variable arguments the function
+    /// receives in a register, and the number of them: those of the
+    /// argument registers the named parameters leave. The others are on
+    /// the stack, after the named parameters there: a call passes them
+    /// after these, as many as it needs.
     pub first: usize,
     pub count: usize,
     /// The index of each value of the named parameters, taken in their
@@ -3110,128 +3116,109 @@ pub struct Words {
     pub order: Vec<usize>,
     /// The type of a word: `i64`, or `i32` on i686, RISC-V 32 and ARMv7.
     pub word: T,
-    /// Where each word is kept in the area the function saves them to, in
-    /// bytes from its start, which is aligned to 8 bytes.
-    pub layout: Vec<u32>,
-    /// The size of that area, and where `va_start` points in it.
-    pub size: u32,
-    pub start: u32,
-    /// Whether the first word is at an odd place of the arguments, see
-    /// [`va_even`]: the area is then aligned to 16 bytes and the first word
-    /// 8 bytes into it.
+    /// The bytes right below the arguments on the stack where the function
+    /// saves the words of the registers ([`ryvex_ir::Inst::StackArgs`]):
+    /// the room of the argument registers of the convention.
+    pub below: u32,
+    /// Where `va_start` points, in bytes from the arguments on the stack:
+    /// the first word of the registers (below them, a negative number), or
+    /// the first word of the stack after the named parameters. The words of
+    /// the registers follow it there, each where the convention keeps its
+    /// register.
+    pub start: i32,
+    /// Whether the first word is at an odd multiple of 8 bytes, see
+    /// [`va_even`].
     pub odd: bool,
 }
 
 /// The signature of the IR of a function with variable arguments on the
 /// targets whose `va_list` is a pointer: the values of its named parameters
-/// (`named` maps them alone), and the variable arguments as 8-byte words,
-/// in order.
+/// (`named` maps them alone), then the words of variable arguments of the
+/// registers they leave ([`Words`]). The function saves those words right
+/// below its arguments on the stack, which follow them: `va_list` walks
+/// the variable arguments in the memory the convention has them in, as
+/// many as a caller gives.
 ///
-/// Windows: the words follow the named values, position after position, at
-/// least [`VA_STACK_WORDS`] of them on the stack. Apple Silicon: values
-/// fill the argument registers left, which hold no variable argument; the
-/// words are the next [`VA_STACK_WORDS`] of the stack. RISC-V and LoongArch:
-/// the integer registers the named parameters leave, then the stack. MIPS: the
-/// positions left of the eight, then the stack. PowerPC: the doublewords
-/// after those of the named parameters, in registers up to the eighth; the
+/// Windows: the positions after the named values, of the four (x86-64,
+/// below which the caller leaves 32 bytes for them) or of x0 to x7 (ARM64).
+/// Apple Silicon: values fill the argument registers left, which hold no
+/// variable argument; the words are all on the stack. RISC-V and LoongArch:
+/// the integer registers the named parameters leave, then the stack. MIPS:
+/// the positions left of the eight, then the stack. PowerPC: the
+/// doublewords after those of the named parameters, in registers up to the
+/// eighth (the caller leaves room for the eight below the arguments); the
 /// floats of the named parameters that have no index among their own
-/// doublewords come after the words.
+/// doublewords come after the words. SPARC64: the positions left of the
+/// six, whose room the caller leaves too.
 ///
-/// i686, RISC-V 32 and ARMv7: the words have 4 bytes, and the area is that
-/// of [`area_words`], the place of each word in it that of the word of the
-/// arguments it receives: on i686, `4 * VA_STACK_WORDS` words of the stack
-/// after the named parameters (256 bytes); on RISC-V 32 and ARMv7, the
-/// integer registers they leave then `2 * VA_STACK_WORDS` words of the
-/// stack (`4 * VA_STACK_WORDS` on ARMv7, which passes every aggregate by
-/// value), so that a variable argument of 8 bytes is at a multiple of 8.
+/// i686, RISC-V 32 and ARMv7: the words have 4 bytes: on i686 all are on the
+/// stack after the named parameters; on RISC-V 32 and ARMv7, the integer
+/// registers they leave come first ([`area_words`]).
 pub fn variadic_words(conv: Conv, named: &Sig) -> Words {
     let values = named.ir_params.len();
+    let regs = named.regs_used.0;
+    // The room below the arguments on the stack, the size of a word, and
+    // the registers of the words.
+    let (below, size, total) = match conv {
+        Conv::Win64 => (32, 8, 4),
+        Conv::WinArm64 | Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::Elfv2 | Conv::Elfv1 => (64, 8, 8),
+        Conv::V9 => (48, 8, 6),
+        Conv::Ilp32d => (32, 4, 8),
+        Conv::AapcsVfp => (16, 4, 4),
+        _ => (0, if conv == Conv::I386 { 4 } else { 8 }, 0),
+    };
+    // The registers the named parameters take, in words: positions where
+    // the convention counts them so.
+    let taken = match conv {
+        Conv::Win64 | Conv::N64 | Conv::V9 => values,
+        // The hidden pointer is in x8, not among them.
+        Conv::WinArm64 => values - usize::from(named.sret),
+        _ => regs,
+    }
+    .min(total);
+    let count = total - taken;
+    let start = if count > 0 {
+        size * taken as i32 - below as i32
+    } else {
+        match conv {
+            Conv::Win64 => 8 * (values as i32 - 4),
+            Conv::WinArm64 => 8 * (values - usize::from(named.sret)) as i32 - 64,
+            Conv::N64 => 8 * (values as i32 - 8),
+            Conv::V9 => 8 * (values as i32 - 6),
+            Conv::Elfv2 | Conv::Elfv1 => 8 * (regs as i32 - 8),
+            Conv::Apple64 => named.stack_bytes.next_multiple_of(8) as i32,
+            _ => named.stack_bytes as i32,
+        }
+    };
+    // Whether the first word is at an odd place of the arguments (an odd
+    // register or word of the stack), which is then at an odd multiple of 8
+    // bytes: `va_arg` finds an `__int128` at a multiple of 16 there
+    // ([`va_even`]).
+    let odd = size == 8 && start.rem_euclid(16) == 8;
     if conv.words32() {
-        let mut layout = vec![];
-        let mut base = named.stack_bytes;
-        if conv == Conv::Ilp32d {
-            layout.extend((named.regs_used.0..8).map(|k| 4 * k as u32));
-            base += 32;
-        }
-        if conv == Conv::AapcsVfp {
-            layout.extend((named.regs_used.0..4).map(|k| 4 * k as u32));
-            base += 16;
-        }
-        // i686 has every argument on the stack, and ARMv7 every aggregate
-        // by value: 256 bytes of them.
-        let stack = if matches!(conv, Conv::I386 | Conv::AapcsVfp) { 4 * VA_STACK_WORDS } else { 2 * VA_STACK_WORDS };
-        layout.extend((0..stack as u32).map(|j| base + 4 * j));
-        let count = layout.len();
         let mut params = named.ir_params.clone();
         params.extend(std::iter::repeat_n(T::I32, count));
-        let (start, size) = (layout[0], layout[count - 1] + 4);
         let order = (0..values).collect();
-        return Words { params, first: values, count, order, word: T::I32, layout, size, start, odd: false };
+        return Words { params, first: values, count, order, word: T::I32, below, start, odd: false };
     }
     if matches!(conv, Conv::Elfv2 | Conv::Elfv1) {
-        let first = named.regs_used.0;
-        let end = first.max(8) + VA_STACK_WORDS;
+        let first = regs;
+        let end = first.max(8);
         let order = elfv2_order(&named.doublewords, first, end);
         let mut params = vec![T::I64; order.iter().map(|i| i + 1).max().unwrap_or(0).max(end)];
         for (k, &at) in order.iter().enumerate() {
             params[at] = named.ir_params[named.order[k]];
         }
-        let count = end - first;
-        let layout = (0..count as u32).map(|i| 8 * i).collect();
-        return Words {
-            params,
-            first,
-            count,
-            order,
-            word: T::I64,
-            layout,
-            size: 8 * count as u32,
-            start: 0,
-            odd: false,
-        };
+        return Words { params, first, count: end - first, order, word: T::I64, below, start, odd: false };
     }
-    // Whether the first word is at an odd place of the arguments (an odd
-    // register or word of the stack), which is then at an odd multiple of 8
-    // bytes in the area: `va_arg` finds an `__int128` at a multiple of 16
-    // there ([`va_even`]).
-    let odd = match conv {
-        Conv::La64 | Conv::Lp64d if named.regs_used.0 < 8 => named.regs_used.0 % 2 == 1,
-        Conv::La64 | Conv::Lp64d => named.stack_bytes / 8 % 2 == 1,
-        Conv::V9 | Conv::N64 => named.regs_used.0 % 2 == 1,
-        Conv::WinArm64 => (values - usize::from(named.sret)) % 2 == 1,
-        Conv::Apple64 => named.stack_bytes.div_ceil(8) % 2 == 1,
-        _ => false,
-    };
-    let skip = 8 * u32::from(odd);
     let mut v = named.ir_params.clone();
     if conv == Conv::Apple64 {
         v.extend(std::iter::repeat_n(T::I64, 8 - named.regs_used.0));
         v.extend(std::iter::repeat_n(T::F64, 8 - named.regs_used.1));
     }
     let first = v.len();
-    let count = VA_STACK_WORDS
-        + match conv {
-            Conv::Win64 => 4usize.saturating_sub(first),
-            // The hidden pointer is in x8, not among them.
-            Conv::WinArm64 => 8usize.saturating_sub(first - usize::from(named.sret)),
-            Conv::La64 | Conv::Lp64d => 8 - named.regs_used.0,
-            Conv::N64 => 8usize.saturating_sub(first),
-            Conv::V9 => 6usize.saturating_sub(first),
-            _ => 0,
-        };
     v.extend(std::iter::repeat_n(T::I64, count));
-    let layout = (0..count as u32).map(|i| skip + 8 * i).collect();
-    Words {
-        params: v,
-        first,
-        count,
-        order: (0..values).collect(),
-        word: T::I64,
-        layout,
-        size: skip + 8 * count as u32,
-        start: skip,
-        odd,
-    }
+    Words { params: v, first, count, order: (0..values).collect(), word: T::I64, below, start, odd }
 }
 
 #[cfg(test)]
@@ -3339,7 +3326,9 @@ mod tests {
         assert_eq!(names(&sig), ["r0:r1", "r2", "stack+0:stack+4"]);
         assert_eq!(sig.ir_ret, Some(T::I64));
         let words = variadic_words(conv, &signature(&[DOUBLE, INT], &DOUBLE, conv, &t, Some(2), false));
-        assert_eq!((words.layout[0], words.count), (12, 1 + 4 * VA_STACK_WORDS));
+        // r3 saved right below the arguments on the stack, where `va_start`
+        // points.
+        assert_eq!((words.below, words.start, words.count), (16, -4, 1));
     }
 
     #[test]
@@ -3376,8 +3365,9 @@ mod tests {
         // the stack.
         let named = signature(&[INT, DOUBLE], &INT, Conv::La64, &t, None, false);
         let words = variadic_words(Conv::La64, &named);
-        assert_eq!((words.first, words.count), (2, 7 + VA_STACK_WORDS));
+        assert_eq!((words.first, words.count, words.below, words.start), (2, 7, 64, -56));
         assert_eq!(&words.params[..3], [T::I32, T::F64, T::I64]);
+        assert!(words.odd);
     }
 
     #[test]
@@ -3422,7 +3412,8 @@ mod tests {
         // named parameters.
         let named = signature(&[LONG, DOUBLE], &INT, Conv::Elfv2, &t, None, false);
         let words = variadic_words(Conv::Elfv2, &named);
-        assert_eq!((words.first, words.count, &words.order[..]), (2, 6 + VA_STACK_WORDS, &[0, 1][..]));
+        assert_eq!((words.first, words.count, &words.order[..]), (2, 6, &[0, 1][..]));
+        assert_eq!((words.params.len(), words.below, words.start), (8, 64, -48));
         assert_eq!(&words.params[..3], [T::I64, T::F64, T::I64]);
     }
 
@@ -3525,7 +3516,7 @@ mod tests {
         // integer registers, then the stack.
         let named = signature(&[INT, DOUBLE], &INT, conv, &t, None, false);
         let words = variadic_words(conv, &named);
-        assert_eq!((words.first, words.count), (2, 4 + VA_STACK_WORDS));
+        assert_eq!((words.first, words.count, words.below, words.start), (2, 4, 48, -32));
         assert!(conv.va_list_is_pointer() && conv.variable_floats_as_integers());
     }
 
@@ -3550,7 +3541,7 @@ mod tests {
         assert_eq!(sig.regs_used.0, 6);
         let named = signature(&[INT, DOUBLE], &INT, Conv::N64, &t, None, false);
         let words = variadic_words(Conv::N64, &named);
-        assert_eq!((words.first, words.count), (2, 6 + VA_STACK_WORDS));
+        assert_eq!((words.first, words.count, words.below, words.start), (2, 6, 64, -48));
         // Twelve bytes: the last four as an `int` in little-endian, in the
         // high half of their doubleword in big-endian.
         let ints = rec(&mut t, vec![INT, INT, INT]);
@@ -3916,7 +3907,7 @@ mod tests {
         assert_eq!((sig.sret, &sig.ir_params[..]), (true, &[T::Ptr, T::I32][..]));
         // The hidden pointer leaves the eight registers to the arguments.
         let words = variadic_words(conv, &sig);
-        assert_eq!((words.first, words.count), (2, 7 + VA_STACK_WORDS));
+        assert_eq!((words.first, words.count, words.start), (2, 7, -56));
         assert!(va_arg_indirect(&big, conv, &t) && !va_arg_indirect(&d2, conv, &t));
     }
 

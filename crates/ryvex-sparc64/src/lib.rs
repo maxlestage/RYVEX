@@ -146,6 +146,7 @@ fn compile(f: &Function, known: &Known, first_form: u8) -> Result<(CompiledFunct
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
     }
+    ryvex_codegen::prepare::refuse_stack_args(f, "SPARC64", 48)?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, known);
     if let Some(why) = lowered.refused {

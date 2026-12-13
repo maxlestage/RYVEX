@@ -924,6 +924,35 @@ b0:
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, (51 * 51) & 0xff);
 }
 
+/// A function that takes the address of its arguments on the stack
+/// (`stackargs`) is never inlined: in its caller, the address would be that
+/// of the caller's arguments. The whole pipeline keeps the call too.
+#[test]
+fn inline_keeps_the_functions_that_read_their_arguments_on_the_stack() {
+    let text = "fn @first(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = stackargs 8
+  store v0, v1-8
+  v2:i64 = load v1-8
+  ret v2
+}
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 21
+  v1:i64 = call @first(v0)
+  v2:i64 = add v1, v1
+  ret v2
+}";
+    let m = apply_module(text, inline::run);
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 1, "{m}");
+    let mut m = parse::module(text).unwrap();
+    optimize(&mut m, Level::O2);
+    assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(..))), 1, "{m}");
+    assert_eq!(count(m.function("first").unwrap(), |i| matches!(i, Inst::StackArgs(8))), 1, "{m}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 42);
+}
+
 #[test]
 fn inline_keeps_recursion() {
     let m = apply_module(

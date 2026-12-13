@@ -618,6 +618,35 @@ pub enum Inst {
     /// Frees the memory of the `alloca`s run since the `stacksave` that gave
     /// this level (the end of the scope of a variable length array).
     StackRestore(Value),
+    /// The address, a `ptr`, of the arguments the function received on the
+    /// stack: where the first of its parameters that the convention of the
+    /// target places on the stack is, or would be, read from by its
+    /// `param` (the first word past the argument registers; on the targets
+    /// that number every argument by position, Windows x86-64, PowerPC64,
+    /// MIPS64 and SPARC64, the first position past the registers). The
+    /// arguments a caller gives past the parameters of the function follow,
+    /// as the convention lays out its arguments, so that a function with
+    /// variable arguments reads as many of them as it was given.
+    ///
+    /// The `n` bytes right below that address are the function's to write
+    /// while it runs: where the convention has the caller leave room for
+    /// the argument registers there (the 32 bytes of Windows x86-64, the 64
+    /// of the parameter save area of PowerPC64, the 48 of SPARC64), that
+    /// room; elsewhere bytes the backend keeps at the top of the frame. A
+    /// function with variable arguments saves its argument registers there,
+    /// right before the arguments on the stack, as a `va_list` that is a
+    /// pointer walks them. A backend refuses more bytes than the target
+    /// has there: none on x86-64 (System V), i686, s390x and AArch64
+    /// (Linux and macOS), whose return address, register save area or
+    /// frame record is below the arguments.
+    ///
+    /// The interpreter passes the parameters as values: it gives `n` bytes
+    /// of its stack, and at their end, the address returned, the arguments
+    /// a `callind` gave past the parameters, each at the next multiple of
+    /// its size (the words of the stack a caller of a function with
+    /// variable arguments passes as such arguments). The inliner leaves a
+    /// function that has one a function of its own.
+    StackArgs(u32),
     /// The address of a function or a data object.
     Addr(String),
     /// A call by name; the result type is the instruction's. When the flag
@@ -770,6 +799,7 @@ impl Inst {
             | Inst::Fconst(_)
             | Inst::Slot { .. }
             | Inst::StackSave
+            | Inst::StackArgs(_)
             | Inst::Addr(_)
             | Inst::LandingPad { .. }
             | Inst::TypeId(_)
@@ -810,6 +840,7 @@ impl Inst {
             | Inst::Fconst(_)
             | Inst::Slot { .. }
             | Inst::StackSave
+            | Inst::StackArgs(_)
             | Inst::Addr(_)
             | Inst::LandingPad { .. }
             | Inst::TypeId(_)
@@ -1054,6 +1085,21 @@ impl Function {
             .iter()
             .flat_map(|b| &b.insts)
             .any(|&v| matches!(self.inst(v), Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_)))
+    }
+
+    /// The bytes below its arguments on the stack the function writes: the
+    /// largest `n` of its [`Inst::StackArgs`], `None` without one. Such a
+    /// function reads the arguments of its own caller: the inliner leaves
+    /// it a function of its own.
+    pub fn stack_args(&self) -> Option<u32> {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|&v| match self.inst(v) {
+                Inst::StackArgs(n) => Some(*n),
+                _ => None,
+            })
+            .max()
     }
 
     pub fn new(name: impl Into<String>, params: Vec<Type>, ret: Option<Type>) -> Function {

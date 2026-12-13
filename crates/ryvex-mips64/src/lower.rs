@@ -389,6 +389,10 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::ReadSp { dst: d })
             }
+            I::StackArgs(_) => {
+                let d = self.reg(v);
+                self.e(Inst::LeaFrame { dst: d, at: FrameRef::InArg(0) })
+            }
             I::StackRestore(level) => {
                 let r = self.reg(level);
                 self.e(Inst::WriteSp { src: r })

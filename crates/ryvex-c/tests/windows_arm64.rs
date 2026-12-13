@@ -120,13 +120,18 @@ fn as_elf(mut obj: Object) -> Vec<u8> {
 
 /// The assembly clang writes for Windows on ARM64, for an assembler of
 /// Linux: the instructions are the same, the directives that describe
-/// symbols for COFF and the sections of debugging are left out.
+/// symbols for COFF and the sections of debugging are left out, and the
+/// constants of `.rdata` go to `.rodata`.
 fn assembly_for_linux(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
         let t = line.trim_start();
         if t.starts_with(".section") && t.contains("debug$") {
             break;
+        }
+        if t.starts_with(".section") && t.contains(".rdata") {
+            out.push_str("\t.section\t.rodata,\"a\"\n");
+            continue;
         }
         let coff = [".def", ".scl", ".type", ".endef", ".addrsig", ".seh_"].iter().any(|d| t.starts_with(d));
         // The symbol that tells the linker of Windows what the object has.
@@ -269,6 +274,18 @@ fn ryvex_c_and_clang_pass_int128_with_the_convention_of_windows_on_arm64() {
     }
     let checks = both_ways("int128.c", 120);
     eprintln!("{checks} checks of __int128, each in both directions at -O0 and -O2");
+}
+
+/// Functions with variable arguments given 40 and 100 of them, of mixed
+/// types, most on the stack, after named parameters some of which are on
+/// the stack too (`abi/many_variable.c`).
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_with_the_convention_of_windows_on_arm64() {
+    if !tools("many variable arguments between ryvex-c and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let checks = both_ways("many_variable.c", 52);
+    eprintln!("{checks} checks of many variable arguments, each in both directions at -O0 and -O2");
 }
 
 /// A structure among variable arguments that finds one integer register

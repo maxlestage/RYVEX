@@ -650,6 +650,10 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::ReadSp { dst: d })
             }
+            I::StackArgs(_) => {
+                let d = self.reg(v);
+                self.e(Inst::AddrArgs { dst: d })
+            }
             I::StackRestore(level) => {
                 let r = self.reg(level);
                 self.e(Inst::WriteSp { src: r })

@@ -189,11 +189,16 @@ pub struct Shape {
     pub locals: u32,
     /// The bytes of the arguments of calls, at sp, a multiple of 16.
     pub outgoing: u32,
+    /// The bytes at the top of the frame, right below the arguments on the
+    /// stack, where a function with variable arguments saves x0 to x7
+    /// ([`ryvex_ir::Inst::StackArgs`]): a multiple of 16, the first that
+    /// the prologue takes and the last that the epilogue gives back.
+    pub home: u32,
 }
 
 impl Shape {
     pub fn total(&self) -> u32 {
-        self.saved + self.locals + self.outgoing
+        self.home + self.saved + self.locals + self.outgoing
     }
 
     /// The prologue and the epilogue (with its `ret`), instruction by
@@ -206,6 +211,10 @@ impl Shape {
         }
         // The epilogue, last instruction first.
         let mut back = vec![];
+        if self.home > 0 {
+            prologue.extend(move_sp(true, self.home)?);
+            back.extend(move_sp(false, self.home)?.into_iter().rev());
+        }
         let both = |prologue: &mut Vec<Step>, back: &mut Vec<Step>, (pro, epi, code): (u32, u32, Vec<u8>)| {
             prologue.push((pro, code.clone()));
             back.push((epi, code));
@@ -293,6 +302,7 @@ impl Shape {
     pub fn packed(&self, length: u32) -> Option<u32> {
         let fits = self.total() < PROBED_FRAME
             && self.outgoing == 0
+            && self.home == 0
             && self.locals <= 4080
             && self.locals != 512
             && self.saved + self.locals <= 8176
@@ -368,7 +378,8 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     }
     let locals = u32::try_from((off - outgoing as u64).next_multiple_of(16))
         .map_err(|_| Error(format!("@{}: a frame of 4 GiB or more", f.name)))?;
-    let shape = Shape { ints, floats, saved: (8 * (ints + floats)).next_multiple_of(16), locals, outgoing };
+    let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
+    let shape = Shape { ints, floats, saved: (8 * (ints + floats)).next_multiple_of(16), locals, outgoing, home };
     let blocks = lowered.code.blocks.len();
     let frame = Frame {
         slot_offsets,
@@ -376,7 +387,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         saved: vec![],
         save_base: 0,
         size: locals,
-        args_at: shape.locals + shape.saved,
+        args_at: shape.locals + shape.saved + shape.home,
         epilogue: Some(blocks),
         fp_based: false,
         outgoing,
@@ -545,7 +556,7 @@ mod tests {
     /// x19 and x20, 32 bytes of locals: the canonical frame, packed.
     #[test]
     fn a_small_frame_is_packed() {
-        let shape = Shape { ints: 2, floats: 0, saved: 16, locals: 32, outgoing: 0 };
+        let shape = Shape { ints: 2, floats: 0, saved: 16, locals: 32, outgoing: 0, home: 0 };
         let (prologue, epilogue) = shape.steps().unwrap();
         // stp x19, x20, [sp, #-16]!; stp x29, x30, [sp, #-32]!; mov x29, sp
         assert_eq!(words(&prologue), [0xa9bf_53f3, 0xa9be_7bfd, 0x9100_03fd]);
@@ -561,12 +572,31 @@ mod tests {
         assert_eq!(x[8..], [SET_FP, 0x83, 0xcc, 0x01, END, END, END, END]);
     }
 
+    /// A function that saves x0 to x7 right below its arguments on the
+    /// stack (`stackargs 64`): the prologue first takes those 64 bytes, the
+    /// epilogue gives them back last, and the frame is not packed.
+    #[test]
+    fn the_room_below_the_arguments_comes_first() {
+        let shape = Shape { ints: 2, floats: 0, saved: 16, locals: 32, outgoing: 0, home: 64 };
+        assert_eq!(shape.total(), 112);
+        assert_eq!(shape.packed(40), None);
+        let (prologue, epilogue) = shape.steps().unwrap();
+        // sub sp, sp, #64; stp x19, x20, [sp, #-16]!; stp x29, x30,
+        // [sp, #-32]!; mov x29, sp
+        assert_eq!(words(&prologue), [0xd101_03ff, 0xa9bf_53f3, 0xa9be_7bfd, 0x9100_03fd]);
+        assert_eq!(codes(&prologue), [0x04, 0xcc, 0x01, 0x83, SET_FP]);
+        // mov sp, x29; ldp x29, x30, [sp], #32; ldp x19, x20, [sp], #16;
+        // add sp, sp, #64; ret
+        assert_eq!(words(&epilogue), [0x9100_03bf, 0xa8c2_7bfd, 0xa8c1_53f3, 0x9101_03ff, RET]);
+        assert_eq!(codes(&epilogue), [SET_FP, 0x83, 0xcc, 0x01, 0x04, END]);
+    }
+
     /// 512 bytes of locals: the `stp` of x29 and x30 could move sp by -512,
     /// but the `ldp` of the epilogue cannot move it back by 512 (its offset
     /// would wrap to -512): sp moves apart, and the frame is not packed.
     #[test]
     fn locals_of_512_bytes_move_sp_apart() {
-        let shape = Shape { ints: 2, floats: 0, saved: 16, locals: 512, outgoing: 0 };
+        let shape = Shape { ints: 2, floats: 0, saved: 16, locals: 512, outgoing: 0, home: 0 };
         assert_eq!(shape.packed(40), None);
         let (prologue, epilogue) = shape.steps().unwrap();
         // stp x19, x20, [sp, #-16]!; sub sp, sp, #512; stp x29, x30, [sp];
@@ -586,7 +616,7 @@ mod tests {
     /// packed, each step with its code.
     #[test]
     fn a_frame_with_outgoing_arguments_has_xdata() {
-        let shape = Shape { ints: 3, floats: 2, saved: 48, locals: 64, outgoing: 32 };
+        let shape = Shape { ints: 3, floats: 2, saved: 48, locals: 64, outgoing: 32, home: 0 };
         assert_eq!(shape.packed(100), None);
         let (prologue, epilogue) = shape.steps().unwrap();
         assert_eq!(
@@ -611,7 +641,7 @@ mod tests {
     /// sp through x15.
     #[test]
     fn large_frames_are_probed() {
-        let shape = Shape { ints: 0, floats: 0, saved: 0, locals: 16 << 20, outgoing: 0 };
+        let shape = Shape { ints: 0, floats: 0, saved: 0, locals: 16 << 20, outgoing: 0, home: 0 };
         assert_eq!(shape.packed(64), None);
         let (prologue, epilogue) = shape.steps().unwrap();
         let w = words(&prologue);

@@ -93,6 +93,7 @@ fn compile_function_unwind(
     ryvex_codegen::results::refuse(f, "x86-64", |types, conv| {
         lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
     })?;
+    ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 (System V)", 0)?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, defined);
     rewrite(&mut lowered);

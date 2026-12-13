@@ -141,6 +141,9 @@ struct Facts {
     /// [`Function::uses_dynamic_stack`]: such a callee is not inlined, the
     /// memory it takes from the stack is given back only when it returns.
     dynamic_stack: bool,
+    /// [`Function::stack_args`]: such a callee is not inlined, it reads the
+    /// arguments its caller gave it on the stack.
+    stack_args: bool,
 }
 
 impl Facts {
@@ -152,6 +155,7 @@ impl Facts {
             slot_bytes: slot_bytes(f),
             slots,
             dynamic_stack: f.uses_dynamic_stack(),
+            stack_args: f.stack_args().is_some(),
         }
     }
 }
@@ -278,7 +282,13 @@ fn find_site(
         let Inst::Call(name, args, _) = f.inst(v) else { return None };
         let &j = index.get(name)?;
         let g = &m.functions[j];
-        if j == i || recursive[j] || g.blocks.is_empty() || g.inline == Inline::Never || facts[j].dynamic_stack {
+        if j == i
+            || recursive[j]
+            || g.blocks.is_empty()
+            || g.inline == Inline::Never
+            || facts[j].dynamic_stack
+            || facts[j].stack_args
+        {
             return None;
         }
         if f.invoke_call(b) == Some(v)
