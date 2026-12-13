@@ -107,7 +107,9 @@ What differs from x86-64:
   integer registers; a structure of several `f32` packed two to a
   doubleword, for which the parameters change places so that each integer
   keeps the register of its doubleword, and whose floats past the float
-  registers go by doublewords in the integer registers or on the stack);
+  registers go by doublewords in the integer registers or on the stack;
+  among variable arguments such a structure is the doublewords of its bytes,
+  where `va_arg` reads them);
 - atomic operations call the helpers of `ryvex_a64::helpers`,
   `ryvex_rv64::helpers`, `ryvex_la64::helpers` and `ryvex_ppc64::helpers`
   (`ldaxr`/`stlxr` loops; `amoswap`, `amoadd` and `lr`/`sc` loops; `ll`/`sc`
@@ -121,14 +123,18 @@ What differs from x86-64:
 
 ## Tests
 
-`tests/run.sh` builds the 21 programs of `tests/programs` with RYVEX and with
+`tests/run.sh` builds the 22 programs of `tests/programs` with RYVEX and with
 LLVM, runs both and compares their output and exit status
 (`RYVEX_OPT_LEVEL=0|1|2`). They cover `no_std` code, formatting, `Vec`,
 `String`, `HashMap` (its SSE2 code), `BTreeMap`, `Rc`/`RefCell`, trait objects,
 closures and iterators, 128-bit integers, threads, atomics, channels,
 thread-locals, async/await, FFI with libc (callbacks, variadic `printf`),
-`std::fs`, `std::process` and panics. All 21 give the same results as LLVM at
-each level, and the CI checks them at each push.
+`std::fs`, `std::process` and panics. A program with a C file of the same
+name is linked with it, compiled by clang (the first of `clang`, `clang-21`
+to `clang-17` that knows the target) and skipped without one:
+`variadic_structs` passes structures of floats, of doubles and of integers to
+a variadic C function that reads them with `va_arg`. All 22 give the same
+results as LLVM at each level, and the CI checks them at each push.
 
 The programs are built with `-C panic=abort` unless `RYVEX_PANIC=unwind`,
 which also builds the 7 programs of `tests/unwind`: panics caught with the
@@ -137,7 +143,7 @@ RYVEX and of the standard library (formatting, `sort_by`, `Once`, trait
 objects), `resume_unwind`, threads whose `join` gives the panic, a panic in a
 destructor during another and one out of an `extern "C"` function (both
 abort), an uncaught panic (exit status 101). Standard error is compared too.
-The 28 give the same results as LLVM at O0 and O2 on x86-64, AArch64,
+The 29 give the same results as LLVM at O0 and O2 on x86-64, AArch64,
 RISC-V, LoongArch and PowerPC. One run of the script takes about 12 s with
 `abort` and 20 s with `unwind` on the host (25 s under QEMU); the CI runs
 both.
@@ -145,7 +151,7 @@ both.
 `RYVEX_TARGET` builds for another target and runs both builds under the
 emulator of its architecture (qemu-user): `aarch64-unknown-linux-musl`,
 `riscv64gc-unknown-linux-musl`, `loongarch64-unknown-linux-musl` or
-`powerpc64le-unknown-linux-musl`. The 21 programs give the same results as
+`powerpc64le-unknown-linux-musl`. The 22 programs give the same results as
 LLVM at O0 and O2 on the four.
 
 `tests/abi.sh` (`RYVEX_BACKEND`, `RYVEX_OPT_LEVEL`, `RYVEX_TARGET`) checks the
@@ -206,10 +212,9 @@ LoongArch 64 and little-endian PowerPC 64 on Linux.
 
 A warning is emitted and the construct traps if it is reached: inline and
 global assembly, unsized arguments, `f16`/`f128`, SIMD vectors across
-`extern "C"` calls, definitions of variadic functions. On PowerPC, a
-structure of several `f32` as a variable argument, and, after a structure of
-several `f32` with floats in the float registers, an argument whose floats
-are partly in the last float registers and partly not.
+`extern "C"` calls, definitions of variadic functions. On PowerPC, after a
+structure of several `f32` with floats in the float registers, an argument
+whose floats are partly in the last float registers and partly not.
 
 Without a warning: on the architectures other than x86-64, thread-locals use
 the local-exec model, so shared libraries with thread-locals are out, and the

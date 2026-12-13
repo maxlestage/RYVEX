@@ -364,7 +364,9 @@ fn pieces<'tcx>(arg: &ArgAbi<'tcx, Ty<'tcx>>, pass: &ArgPass) -> Vec<Piece> {
 ///   keep their order. Its floats past the thirteen float registers go by
 ///   doublewords, as integers (a doubleword may hold the float of the last
 ///   register and the next one), and so do the floats of the later
-///   arguments that find no float register.
+///   arguments that find no float register. Among variable arguments such
+///   a structure is the doublewords of its bytes, as integers, where
+///   `va_arg` reads them.
 struct Registers {
     arch: Arch,
     /// On PowerPC, the doublewords of the parameter area the convention
@@ -466,8 +468,18 @@ impl Registers {
                     }
                     if *cast && n > 1 && first == Type::F32 {
                         if variadic {
-                            let what = "passing a structure of several `f32` as a variable argument";
-                            *pass = ArgPass::Unsupported(what.into());
+                            // `va_arg` reads its bytes from the parameter
+                            // area, two floats to a doubleword: they go as
+                            // the integers of those doublewords (LLVM also
+                            // puts the floats in float registers, where
+                            // nothing reads them). A structure is the only
+                            // piece of its argument.
+                            let words = n.div_ceil(2);
+                            *parts = (0..words).map(|j| (Type::I64, 8 * j)).collect();
+                            *conv = Conv::None;
+                            for _ in 0..words {
+                                self.take(Type::I64);
+                            }
                             return;
                         }
                         // Its floats take the float registers left, one

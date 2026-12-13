@@ -37,9 +37,10 @@
 //!
 //! Not supported (a warning is emitted and the construct traps if reached):
 //! inline and global assembly, unsized arguments, `f16`/`f128`, SIMD vectors
-//! across `extern "C"` calls, definitions of variadic functions. On x86-64,
-//! structures passed by value on the stack (`byval`); on AArch64 and
-//! PowerPC, a structure of several `f32` that finds no float registers.
+//! across `extern "C"` calls, definitions of variadic functions. On
+//! PowerPC, after a structure of several `f32` with floats in the float
+//! registers, an argument whose floats are partly in the last float
+//! registers and partly not.
 //! Outside x86-64, thread-locals use the local-exec model, which is right for
 //! executables only.
 

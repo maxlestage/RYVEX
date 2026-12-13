@@ -21,6 +21,10 @@
 # installed (`rustup target add` for the toolchain of rust-toolchain.toml);
 # the programs are linked statically by rust-lld, with the C library and
 # the unwinder the target comes with.
+#
+# A program with a C file of the same name (variadic_structs.c) is linked
+# with that file, compiled by clang for the target: the first of clang,
+# clang-21 ... clang-17 that compiles it. Without one it is skipped.
 
 set -u
 
@@ -84,6 +88,18 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/ryvex-tests.XXXXXX") || exit 2
 trap 'rm -rf "$work"' EXIT INT TERM
 
+# Compiles the C file of a program for the target into an object; fails if
+# no clang can.
+c_object() {
+    triple=""
+    [ -n "$target" ] && triple="--target=$(echo "$target" | sed 's/^riscv64gc-/riscv64-/')"
+    for cc in clang clang-21 clang-20 clang-19 clang-18 clang-17; do
+        command -v "$cc" >/dev/null 2>&1 || continue
+        $cc $triple -O1 -fPIC -ffreestanding -fno-stack-protector -c "$1" -o "$2" 2>/dev/null && return 0
+    done
+    return 1
+}
+
 dirs="$here/programs"
 [ "$panic" = unwind ] && dirs="$dirs $here/unwind"
 if [ $# -gt 0 ]; then
@@ -123,6 +139,14 @@ for src in $programs; do
     how=$flags
     if grep -q '^#!\[no_std\]' "$src"; then
         how=$(echo "$flags" | sed 's/panic=unwind/panic=abort/')
+    fi
+    if [ -f "${src%.rs}.c" ]; then
+        if ! c_object "${src%.rs}.c" "$dir/c.o"; then
+            table="$table$(printf '%-16s %-5s %s' "$name" "SKIP" "no clang compiles its C file for this target")
+"
+            continue
+        fi
+        how="$how -C link-arg=$dir/c.o"
     fi
 
     # Each build runs in its own directory so that intermediate files do not
