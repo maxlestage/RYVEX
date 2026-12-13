@@ -200,7 +200,8 @@ impl Backend for I686 {
     /// The memory functions of the C library are called with the size of
     /// 32 bits it takes ([`ryvex_codegen::runtime::narrow_sizes`]). After
     /// the data of the module come the unwinding tables of its functions
-    /// (see [`ryvex_codegen::unwind`]).
+    /// (see [`ryvex_codegen::unwind`]), and after its functions those of
+    /// [`ryvex_codegen::x87`] it calls, for the `long double` of C.
     fn compile(&self, module: &Module) -> Result<Object> {
         let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
         let module = narrowed.as_ref().unwrap_or(module);
@@ -218,6 +219,9 @@ impl Backend for I686 {
             .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::I686, &functions, &unwind)?);
+        // The functions of the `long double` of x87 the module calls.
+        let mut functions = functions;
+        functions.extend(ryvex_codegen::x87::functions(module, false));
         Ok(Object { arch: Arch::I686, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }

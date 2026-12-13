@@ -1,5 +1,6 @@
 /* long double across calls, on the targets where it is the binary128 of
-   IEEE 754. This file is compiled twice, as side A (-DSIDE_A) and as side
+   IEEE 754, and on x86-64 and i686 Linux, where it is the 80-bit extended
+   type of x87. This file is compiled twice, as side A (-DSIDE_A) and as side
    B, like abi.c: each side defines the functions below under its own prefix
    and calls those of the other side, and those of its own (the calls of the
    module), and every result goes to check().
@@ -11,8 +12,10 @@
    the four operations, comparisons (with a NaN too), conversions from and
    to every integer and float type, constants of more digits than a double
    holds. Both compilers call the functions of the library of the target for
-   them (libgcc, or the C library on SPARC64), which round exactly: whatever
-   compiles a side, the bits are the same.
+   them (libgcc, or the C library on SPARC64), which round exactly, or the
+   instructions of x87, which do as well: whatever compiles a side, the
+   bits are the same. The 80 bits of x87 are followed by 6 bytes of padding
+   (2 on i686), of no value: they are not folded.
 
    A function of the module receives 16 words of variable arguments on the
    stack (`VA_STACK_WORDS`): the lists stay within them.
@@ -26,11 +29,13 @@
    MIPS64: clang (18) passes the __int128 of __floattitf and __floatuntitf
    in float registers, and reads that of __fixtfti and __fixunstfti there,
    where libgcc has them in integer registers (as ryvex-c does): the
-   conversions between the two types are left out there. */
+   conversions between the two types are left out there.
+
+   i686 has no __int128. */
 
 #include <stdarg.h>
 
-#ifdef __mips__
+#if defined(__mips__) || defined(__i386__)
 #define WIDE_CONVERSIONS 0
 #else
 #define WIDE_CONVERSIONS 1
@@ -55,6 +60,12 @@ typedef long double ld;
 typedef unsigned long long u64;
 typedef long long i64;
 
+#if __LDBL_MANT_DIG__ == 64
+#define HIGH_BITS 0xffffull
+#else
+#define HIGH_BITS 0xffffffffffffffffull
+#endif
+
 void check(u64 value);
 
 /* Both words of a value in one. */
@@ -64,7 +75,7 @@ static u64 fold(ld x) {
         u64 w[2];
     } u;
     u.v = x;
-    return u.w[0] * 3 + u.w[1] * 5;
+    return u.w[0] * 3 + (u.w[1] & HIGH_BITS) * 5;
 }
 
 static ld make(i64 k, int salt) { return (ld)k * 1.25L + (ld)salt / 3 + 0.1L; }
@@ -79,7 +90,7 @@ struct holder {
 
 /* Structures of a long double passed and returned by value between the
    functions of one side: ryvex-c refuses them between modules but on
-   AArch64 and RISC-V 32 (long_double_records.c). */
+   AArch64, RISC-V 32, x86-64 and i686 (long_double_records.c). */
 struct one {
     ld v;
 };

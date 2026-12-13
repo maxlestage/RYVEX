@@ -329,7 +329,7 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
     let returns = !sig.ret.is_void();
     let mut k = 0u64;
     // The values of each argument and of the result: (path, value, whether
-    // it is a `long double` of 128 bits).
+    // it is a `long double` of 128 bits, not that of x87).
     let mut values = |t: &Type, name: &str| -> Vec<(String, String, bool)> {
         let mut leaves = vec![];
         w.leaves(t, name, &mut leaves);
@@ -337,7 +337,7 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
             .iter()
             .map(|l| {
                 k += 1;
-                (l.path.clone(), w.value(l, k), types.is_quad(&l.ty))
+                (l.path.clone(), w.value(l, k), types.is_quad(&l.ty) && !types.x87)
             })
             .collect()
     };
@@ -357,6 +357,7 @@ pub fn program(sig: &Signature, types: &Types, llp64: bool) -> Program {
     // A `long double` of 128 bits is compared byte by byte: its comparison
     // is a function of the compiler's library, which the programs of the
     // check are not linked with.
+    // That of x87 is compared with `!=`, which the machine does.
     let compare = |text: &mut String, values: &[(String, String, bool)], index: usize| {
         for (path, value, quad) in values {
             if *quad {

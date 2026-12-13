@@ -1,5 +1,6 @@
 /* long double and the structures that hold it, across calls, on AArch64
-   Linux and RISC-V 32 (ILP32D). Compiled twice, as side A (-DSIDE_A) and as
+   Linux and RISC-V 32 (ILP32D), and the 80-bit type of x87 on x86-64 and
+   i686 Linux. Compiled twice, as side A (-DSIDE_A) and as
    side B, like abi.c: each side calls the functions of the other side and
    its own, and every result goes to check().
 
@@ -10,9 +11,18 @@
    registers q0 to q7, then on the stack at a multiple of 16 bytes; a
    larger structure by the address of a copy. RISC-V 32: every one by the
    address of a copy, and a result through the address the caller gives.
+   x86-64: a long double on the stack at a multiple of 16 bytes, whatever
+   registers are left, a structure that holds one too (the class MEMORY),
+   returned in st0, and a structure of a lone one as well, the others
+   through the address the caller gives; i686: all on the stack, a long
+   double in 12 bytes, returned in st0, a structure through the address the
+   caller gives. The 80 bits of x87 are made with their integer bit and
+   folded without the padding after them.
 
    A function of the module receives 16 words of variable arguments on the
-   stack (`VA_STACK_WORDS`): the lists stay within them. */
+   stack (`VA_STACK_WORDS`): the lists stay within them, shorter ones on
+   x86-64, where every long double and structure that holds one is on the
+   stack. */
 
 #include <stdarg.h>
 
@@ -28,6 +38,17 @@ typedef long double ld;
 typedef unsigned long long u64;
 typedef long long i64;
 
+#if __LDBL_MANT_DIG__ == 64
+#define X87 1
+#else
+#define X87 0
+#endif
+#if X87 && defined(__x86_64__)
+#define LONG_LISTS 0
+#else
+#define LONG_LISTS 1
+#endif
+
 void check(u64 value);
 
 union bits {
@@ -38,14 +59,19 @@ union bits {
 static u64 fold(ld x) {
     union bits u;
     u.v = x;
-    return u.w[0] * 3 + u.w[1] * 5;
+    return u.w[0] * 3 + (X87 ? u.w[1] & 0xffff : u.w[1]) * 5;
 }
 
 /* A value of its bits, a finite number. */
 static ld make(i64 k, int salt) {
     union bits u;
     u.w[0] = (u64)k * 0x9e3779b97f4a7c15ull + (u64)salt * 0x100000001b3ull;
-    u.w[1] = 0x3fff000000000000ull ^ ((u64)(unsigned)salt << 24) ^ ((u64)k & 0xffffff);
+    if (X87) {
+        u.w[0] |= 1ull << 63;
+        u.w[1] = 0x3fffull ^ ((u64)(unsigned)salt << 4) ^ ((u64)k & 0xf) ^ ((u64)(k < 0) << 15);
+    } else {
+        u.w[1] = 0x3fff000000000000ull ^ ((u64)(unsigned)salt << 24) ^ ((u64)k & 0xffffff);
+    }
     return u.v;
 }
 
@@ -283,13 +309,24 @@ void MINE(run)(i64 k) {
     BOTH((variable)(0x222222, x, y, z, x, y, z));
     BOTH((variable)(0x4, t));
     BOTH((variable)(0x5, f));
+#if LONG_LISTS
     BOTH((variable)(0x2545, f, t, f, x));
-    BOTH((variable)(0x67, m, fv));
     BOTH((variable)(0x3762, x, fv, m, half));
+#else
+    BOTH((variable)(0x245, f, t, x));
+    BOTH((variable)(0x376, fv, m, half));
+#endif
+    BOTH((variable)(0x67, m, fv));
     BOTH((variable)(0x2121212, x, k, y, k + 1, z, k + 2, x));
     BOTH((named)(x, t, 0x42, y, t));
     BOTH_LD((variable_result)(3, x, y, z));
     BOTH_LD((variable_result)(5, x, y, z, x, y));
     both_lists(0x2132, x, half, k, y);
+#if LONG_LISTS
     both_lists(0x7654, t, f, fv, m);
+#else
+    both_lists(0x74, t, m);
+    both_lists(0x25, f, x);
+    both_lists(0x6, fv);
+#endif
 }

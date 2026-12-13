@@ -1,5 +1,5 @@
 /* long double with the C library of a target where it is the binary128 of
-   IEEE 754, compiled by GCC: printf and its kind read it among variable
+   IEEE 754, or the 80-bit type of x87, compiled by GCC: printf and its kind read it among variable
    arguments (at even and at odd places, and through a va_list a function
    of the program gives them), strtold gives one, and the functions of
    <math.h> take and give it by value. Every digit is printed: whatever

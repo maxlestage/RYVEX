@@ -26,6 +26,11 @@ pub const QUAD: Format = Format { mant: 113, ebits: 15 };
 pub const DOUBLE: Format = Format { mant: 53, ebits: 11 };
 /// binary32, `float`.
 pub const SINGLE: Format = Format { mant: 24, ebits: 8 };
+/// The extended format of x87, the `long double` of x86-64 and i686 Linux:
+/// 64 bits of significand, 15 of exponent. The functions here see its
+/// integer bit as implicit, as in the formats of IEEE 754 (79 bits, the
+/// sign at bit 78); in memory it is explicit ([`x87_memory`]).
+pub const X87: Format = Format { mant: 64, ebits: 15 };
 
 impl Format {
     fn emax(self) -> i64 {
@@ -356,6 +361,12 @@ fn scaled(n: Big, e2: i64, f: Format) -> u128 {
     exact(false, n, e2, f)
 }
 
+/// A quiet NaN of a format, positive, with the low bits of `payload` below
+/// its quiet bit, as `__builtin_nan` gives it.
+pub fn nan(payload: u128, f: Format) -> u128 {
+    f.nan() | (payload & (f.frac_mask() >> 1))
+}
+
 /// A number of one format in another (a NaN stays a NaN, quiet, its
 /// payload kept from the top).
 pub fn convert(bits: u128, from: Format, to: Format) -> u128 {
@@ -431,6 +442,22 @@ pub fn compare(a: u128, b: u128, f: Format) -> Option<Ordering> {
         if x & f.sign_bit() != 0 { -mag } else { mag }
     };
     Some(key(a).cmp(&key(b)))
+}
+
+/// The 80 bits of a number of [`X87`] in memory, from those the functions
+/// here give: the sign and the exponent in bits 64 to 79, the integer bit
+/// (bit 63) set but for zeros and subnormal numbers.
+pub fn x87_memory(bits: u128) -> u128 {
+    let frac = bits & ((1u128 << 63) - 1);
+    let sign_exp = bits >> 63;
+    let integer = u128::from(sign_exp & 0x7fff != 0);
+    (sign_exp << 64) | (integer << 63) | frac
+}
+
+/// The bits of a number of a format as they are in memory: those of
+/// [`x87_memory`] for [`X87`], the same bits for the others.
+pub fn memory(bits: u128, f: Format) -> u128 {
+    if f == X87 { x87_memory(bits) } else { bits }
 }
 
 /// The arithmetic operations.
@@ -620,5 +647,34 @@ mod tests {
         assert_eq!(convert(q("0.1"), QUAD, DOUBLE), d(0.1));
         assert_eq!(from_int(u128::MAX, false, QUAD), 0x407f_0000_0000_0000_0000_0000_0000_0000);
         assert_eq!(to_int(neg(q("12345678901234567890123.75"), QUAD), true, QUAD) as i128, -12345678901234567890123);
+    }
+
+    /// Constants of the extended format of x87, in memory, as GCC writes
+    /// them for x86-64 (`long double x = ...;` in its assembly).
+    #[test]
+    fn x87_constants() {
+        let x = |s: &str| x87_memory(parse(s, X87).unwrap());
+        assert_eq!(x("1"), 0x3fff_8000_0000_0000_0000);
+        assert_eq!(x("0.1"), 0x3ffb_cccc_cccc_cccc_cccd);
+        assert_eq!(x("3.14159265358979323846264338327950288"), 0x4000_c90f_daa2_2168_c235);
+        assert_eq!(x("1.18973149535723176502126385303097021e+4932"), 0x7ffe_ffff_ffff_ffff_ffff);
+        assert_eq!(x("3.36210314311209350626267781732175260e-4932"), 0x0001_8000_0000_0000_0000);
+        assert_eq!(x("3.64519953188247460252840593361941982e-4951"), 1);
+        assert_eq!(x("1.08420217248550443400745280086994171e-19"), 0x3fc0_8000_0000_0000_0000);
+        assert_eq!(x("1e5000"), 0x7fff_8000_0000_0000_0000);
+        assert_eq!(x87_memory(neg(parse("2.5", X87).unwrap(), X87)), 0xc000_a000_0000_0000_0000);
+        assert_eq!(x87_memory(convert(d(f64::NAN), DOUBLE, X87)), 0x7fff_c000_0000_0000_0000);
+        assert_eq!(x87_memory(from_int(u64::MAX as u128, false, X87)), 0x403e_ffff_ffff_ffff_ffff);
+        // 2^64 + 1 rounds to 2^64; 2^64 + 3 to 2^64 + 4.
+        assert_eq!(x87_memory(from_int((1 << 64) + 1, false, X87)), 0x403f_8000_0000_0000_0000);
+        assert_eq!(x87_memory(from_int((1 << 64) + 3, false, X87)), 0x403f_8000_0000_0000_0002);
+        let third = arith(Op::Div, parse("1", X87).unwrap(), parse("3", X87).unwrap(), X87);
+        assert_eq!(x87_memory(third), 0x3ffd_aaaa_aaaa_aaaa_aaab);
+        assert_eq!(convert(third, X87, DOUBLE), d(1.0 / 3.0));
+        let v = neg(parse("12345678901234567.75", X87).unwrap(), X87);
+        assert_eq!(to_int(v, true, X87) as i128, -12345678901234567);
+        // A NaN of a payload, as __builtin_nanl("0x1234") gives it.
+        assert_eq!(x87_memory(nan(0x1234, X87)), 0x7fff_c000_0000_0000_1234);
+        assert_eq!(nan(1, QUAD), 0x7fff_8000_0000_0000_0000_0000_0000_0001);
     }
 }

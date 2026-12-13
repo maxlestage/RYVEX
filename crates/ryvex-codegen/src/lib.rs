@@ -52,6 +52,7 @@ pub mod srcmap;
 pub mod threads;
 pub mod unwind;
 pub mod windows;
+pub mod x87;
 
 use ryvex_ir::{ByteOrder, Data, DataLayout, Linkage};
 

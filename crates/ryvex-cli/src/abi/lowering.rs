@@ -36,6 +36,8 @@ pub enum Shape {
     StackCopy,
     /// A result written through the address the caller gives.
     Memory,
+    /// A result in st0, the top of the stack of x87.
+    St0,
 }
 
 impl std::fmt::Display for Shape {
@@ -50,6 +52,7 @@ impl std::fmt::Display for Shape {
             Shape::Reference => write!(f, "the address of a copy"),
             Shape::StackCopy => write!(f, "a copy on the stack"),
             Shape::Memory => write!(f, "in memory (sret)"),
+            Shape::St0 => write!(f, "in st0"),
         }
     }
 }
@@ -326,7 +329,9 @@ fn function(ir: &str, name: &str) -> Option<(LType, String, Vec<Param>)> {
 /// registers on RISC-V 64 and LoongArch, and whole in a vector register on
 /// AArch64, which ryvex-c gives as two `f64` (a homogeneous aggregate of
 /// them too, an array of `fp128` in the IR); on RISC-V 32 by the address
-/// of a copy, and a result through a hidden address.
+/// of a copy, and a result through a hidden address. The 80 bits of x87
+/// are one `x86_fp80`, which the backend puts on the stack, and returns in
+/// st0.
 pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Option<(Vec<Shape>, Shape)> {
     let (sparc, i386) = (conv == Conv::V9, conv == Conv::I386);
     let quad = if matches!(conv, Conv::N64 | Conv::V9 | Conv::Aapcs64) { Kind::Float } else { Kind::Int };
@@ -393,6 +398,8 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
             // An `__int128` is one `i128` of the IR, which the backend
             // passes as its two doublewords.
             [p] if p.ty == LType::Int(128) => Shape::Values(vec![Kind::Int; 2]),
+            // The 80 bits of x87: the backend puts them on the stack.
+            [p] if p.ty == LType::Float(10) && types.x87 => Shape::StackCopy,
             // RISC-V 32: the backend passes it by the address of a copy.
             [p] if p.ty == LType::Float(16) && types.quad && conv == Conv::Ilp32d => Shape::Reference,
             [p] if p.ty == LType::Float(16) && types.quad => Shape::Values(vec![quad; 2]),
@@ -425,6 +432,8 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
         // vector of the IR, which ryvex-c gives as the two `f64` of its
         // doublewords.
         Shape::Values(vec![Kind::Float; 2])
+    } else if ret == LType::Float(10) && types.x87 {
+        Shape::St0
     } else if ret == LType::Float(16) && types.quad && conv == Conv::Ilp32d {
         // RISC-V 32: the backend returns it through a hidden address.
         Shape::Memory
@@ -450,6 +459,7 @@ fn shape_of(c: &Class) -> Shape {
         Class::Narrow(_) | Class::Right(_) => Shape::Values(vec![Kind::Int]),
         Class::Stack(_) => Shape::StackCopy,
         Class::Indirect => Shape::Reference,
+        Class::X87 => Shape::St0,
     }
 }
 
@@ -481,6 +491,11 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
         .zip(&mapped.params)
         .map(|(t, c)| {
             if conv == Conv::I386 && t.is_record() && *c != Class::Ignore {
+                return Shape::StackCopy;
+            }
+            // The 80 bits of x87 are on the stack, whatever registers are
+            // left.
+            if types.is_x87(t) {
                 return Shape::StackCopy;
             }
             if !in_place {

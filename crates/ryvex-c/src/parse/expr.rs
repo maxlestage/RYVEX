@@ -596,7 +596,7 @@ impl Parser {
                                 Expr::int(consteval::normalize(v.wrapping_neg(), &ty, &self.types), ty, loc)
                             }
                             ExprKind::Float(f) => mk(ExprKind::Float(-f), ty, loc),
-                            ExprKind::Quad(q) => mk(ExprKind::Quad(quad::neg(q, quad::QUAD)), ty, loc),
+                            ExprKind::Quad(q) => mk(ExprKind::Quad(quad::neg(q, self.types.ld_format())), ty, loc),
                             _ => mk(ExprKind::Unary(UnOp::Neg, bx(e)), ty, loc),
                         },
                         _ => match e.kind {
@@ -998,15 +998,21 @@ impl Parser {
             (&lower[..], DOUBLE)
         };
         if self.types.is_quad(&ty) {
-            // The value exactly, rounded once to the 113 bits.
-            let Some(q) = quad::parse(body, quad::QUAD) else {
+            // The value exactly, rounded once to the 113 bits (64 for x87).
+            let Some(q) = quad::parse(body, self.types.ld_format()) else {
                 return err(t.loc, format!("invalid floating constant '{text}'"));
             };
             return Ok(mk(ExprKind::Quad(q), ty, t.loc));
         }
-        let v = if hex { parse_hex_float(body) } else { body.parse::<f64>().ok() };
+        // Rounded once to the type: a hexadecimal one exactly, denormal
+        // numbers too.
+        let v = match (hex, ty == Type::Float) {
+            (true, true) => quad::parse(body, quad::SINGLE).map(|b| f64::from(f32::from_bits(b as u32))),
+            (true, false) => quad::parse(body, quad::DOUBLE).map(|b| f64::from_bits(b as u64)),
+            (false, true) => body.parse::<f32>().ok().map(f64::from),
+            (false, false) => body.parse::<f64>().ok(),
+        };
         let Some(v) = v else { return err(t.loc, format!("invalid floating constant '{text}'")) };
-        let v = if ty == Type::Float { v as f32 as f64 } else { v };
         Ok(mk(ExprKind::Float(v), ty, t.loc))
     }
 
@@ -1228,8 +1234,16 @@ impl Parser {
             | "__builtin_nanf"
             | "__builtin_nanl" => {
                 self.expect("(")?;
+                // The payload of a NaN: the integer of its string, as
+                // strtoull reads it in base 0 (none where it reads none).
+                let mut payload = 0;
                 if !self.is(")") {
-                    self.assign_expr()?;
+                    let e = self.assign_expr()?;
+                    if let ExprKind::Str(id) = e.kind {
+                        let bytes = &self.unit.strings[id as usize].bytes;
+                        let text: String = bytes.iter().take_while(|&&b| b != 0).map(|&b| b as char).collect();
+                        payload = nan_payload(&text);
+                    }
                 }
                 self.expect(")")?;
                 let ty = match name.as_bytes().last() {
@@ -1237,7 +1251,17 @@ impl Parser {
                     Some(b'l') => Type::Double(true),
                     _ => DOUBLE,
                 };
-                let v = if name.contains("nan") { f64::NAN } else { f64::INFINITY };
+                if !name.contains("nan") {
+                    return Ok(mk(ExprKind::Float(f64::INFINITY), ty, loc));
+                }
+                if self.types.is_quad(&ty) {
+                    return Ok(mk(ExprKind::Quad(quad::nan(payload, self.types.ld_format())), ty, loc));
+                }
+                let v = if ty == Type::Float {
+                    f64::from(f32::from_bits(0x7fc0_0000 | (payload as u32 & 0x3f_ffff)))
+                } else {
+                    f64::from_bits(0x7ff8_0000_0000_0000 | (payload as u64 & 0x7_ffff_ffff_ffff))
+                };
                 return Ok(mk(ExprKind::Float(v), ty, loc));
             }
             "__ryvex_write" => {
@@ -1424,21 +1448,18 @@ impl Parser {
 
 /// Parses a hexadecimal floating constant, without its `0x` prefix check
 /// done: `0x1.8p3`.
-fn parse_hex_float(s: &str) -> Option<f64> {
-    let s = s.strip_prefix("0x")?;
-    let (mant, exp) = match s.split_once('p') {
-        Some((m, e)) => (m, e.parse::<i32>().ok()?),
-        None => (s, 0),
+/// The integer of the string of `__builtin_nan`, read as strtoull reads it
+/// in base 0 (hexadecimal after 0x, octal after 0), as far as its digits
+/// go.
+fn nan_payload(text: &str) -> u128 {
+    let text = text.trim();
+    let (digits, radix) = match text.get(..2) {
+        Some("0x" | "0X") => (&text[2..], 16),
+        _ if text.starts_with('0') => (text, 8),
+        _ => (text, 10),
     };
-    let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
-    let mut v = 0f64;
-    for c in int.chars() {
-        v = v * 16.0 + c.to_digit(16)? as f64;
-    }
-    let mut scale = 1.0 / 16.0;
-    for c in frac.chars() {
-        v += c.to_digit(16)? as f64 * scale;
-        scale /= 16.0;
-    }
-    Some(v * 2f64.powi(exp))
+    digits
+        .chars()
+        .map_while(|c| c.to_digit(radix))
+        .fold(0u128, |v, d| v.wrapping_mul(u128::from(radix)).wrapping_add(u128::from(d)))
 }

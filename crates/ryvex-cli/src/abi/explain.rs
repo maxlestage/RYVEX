@@ -391,6 +391,7 @@ impl Banks {
         }
         match c {
             Class::Ignore => Out::none("nothing: an empty aggregate"),
+            Class::X87 => unreachable!("a result only"),
             Class::Scalar(ir) => {
                 let place = self.scalar(*ir, variable, t, types);
                 let kind =
@@ -403,6 +404,12 @@ impl Banks {
             }
             Class::Pieces(_) if abi::quad_members(t, self.conv, types) > 0 => {
                 self.quads(abi::quad_members(t, self.conv, types), t, types)
+            }
+            // x86-64: of the class X87, always in memory, whatever registers
+            // are left.
+            Class::Pieces(_) if types.is_x87(t) => {
+                let place = self.stack.take(16, 16);
+                Out::on_stack(format!("{X87} on the stack, at a multiple of 16 bytes"), place, 16)
             }
             Class::Pieces(pieces) if types.is_pair(t) => self.int128(pieces, what(t, types), variable),
             Class::Pieces(pieces) => self.aggregate(pieces, t, types, variable),
@@ -559,6 +566,7 @@ impl Banks {
         match abi::classify(ret, self.conv, types, Pass::Result).0 {
             Class::Ignore if ret.is_void() => (Out::none("nothing"), false),
             Class::Ignore => (Out::none("nothing: an empty aggregate"), false),
+            Class::X87 => (x87_result(ret, types), false),
             Class::Scalar(t) => {
                 let place = if t.is_float() { (self.ret_fpr)(0, t) } else { (self.ret_gpr)(0, t) };
                 (Out::new(scalar_kind(ret), vec![place]), false)
@@ -633,11 +641,24 @@ const QUAD: &str = "long double (binary128 of IEEE 754), as its two doublewords"
 /// vector register.
 const BINARY128: &str = "long double (binary128 of IEEE 754)";
 
+/// The class of a `long double` of x87 (x86-64 and i686 Linux): the 80
+/// bits of its value, padded to 16 bytes (12 on i686).
+const X87: &str = "long double (80-bit extended of x87)";
+
+/// A result of the class X87: in st0, an aggregate of a lone `long double`
+/// as its member.
+fn x87_result(ret: &Type, types: &Types) -> Out {
+    let class = if types.is_x87(ret) { X87.to_string() } else { format!("aggregate of a lone {X87}, as its member") };
+    Out::new(class, vec!["st0".into()])
+}
+
 /// What the pieces of a class are of: an aggregate, an `__int128`, or a
 /// `long double` of 128 bits.
 fn what(t: &Type, types: &Types) -> &'static str {
     if t.is_int128() {
         INT128
+    } else if types.is_x87(t) {
+        X87
     } else if types.is_quad(t) {
         QUAD
     } else {
@@ -658,7 +679,7 @@ fn scalar_kind(t: &Type) -> String {
 /// aggregate.
 fn values(c: &Class) -> Vec<(T, Option<u32>)> {
     match c {
-        Class::Ignore => vec![],
+        Class::Ignore | Class::X87 => vec![],
         Class::Scalar(t) => vec![(*t, None)],
         Class::Pieces(p) => p.iter().map(|(t, o)| (*t, Some(*o))).collect(),
         Class::Narrow(_) | Class::Right(_) => vec![(T::I64, None)],
@@ -672,6 +693,7 @@ fn out_of(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable_ints
     let size = types.size(t);
     match c {
         Class::Ignore => Out::none("nothing: an empty aggregate"),
+        Class::X87 => x87_result(t, types),
         Class::Scalar(ir) if variable_ints && ir.is_float() => {
             Out::new(format!("{} (variable: its bits in an integer register or word)", scalar_kind(t)), places)
         }
@@ -853,6 +875,10 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                     })
                     .collect::<Vec<String>>();
                 outs.push(match c {
+                    Class::Pieces(_) if types.is_x87(&all[i]) => {
+                        let first = places[0].split(':').next().unwrap_or_default().to_string();
+                        Out::on_stack(format!("{X87}: its 12 bytes on the stack"), first, 12)
+                    }
                     Class::Pieces(_) if !rv => Out::on_stack(
                         "aggregate: its bytes copied to the stack",
                         places[0].clone(),
@@ -869,6 +895,7 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                     ", returned in eax; the function takes the address off the stack itself (ret 4)",
                 ),
                 Class::Ignore => Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" }),
+                Class::X87 => x87_result(&sig.ret, types),
                 Class::Scalar(t) if t.is_float() => Out::new(scalar_kind(&sig.ret), vec![fp.into()]),
                 Class::Scalar(T::I64) => Out::new(scalar_kind(&sig.ret), vec![wide.into()]),
                 Class::Pieces(p) => {
@@ -1080,6 +1107,13 @@ fn elfv2_out(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable: 
 
 /// What a signature with a `long double` has to know of it on a target.
 fn long_double_note(target: Target, types: &Types) -> Option<&'static str> {
+    if types.x87 {
+        return Some(
+            "long double: the 80-bit extended type of x87, as the C compilers of this system have it; ryvex-c \
+             computes with the instructions of x87 and converts to and from __int128 with the functions of \
+             libgcc, as clang does",
+        );
+    }
     if types.quad {
         return Some(if target.arch == Arch::Sparc64 {
             "long double: the binary128 of IEEE 754, as the C compilers of this system have it; ryvex-c calls \

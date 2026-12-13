@@ -99,8 +99,23 @@ fn unsupported_calls_are_refused() {
         _ => None,
     });
     assert_eq!(args, Some(9));
-    // Aligned to 16 bytes, it would need a stack place the IR does not say.
-    let src = "struct big { long a, b, c; } __attribute__((aligned(16)));\nlong use(struct big);\nlong f(struct big b) { return use(b); }\n";
+    // Aligned to 16 bytes, at a multiple of 16 bytes of the stack: a word
+    // that says nothing before it where it would be at an odd one.
+    let src = "struct big { long a, b, c; } __attribute__((aligned(16)));\nlong use(int, struct big);\n\
+               long f(struct big b) { return use(1, b); }\n";
+    let m = ryvex_c::compile_str("t.c", src, &x64).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(m.function("f").unwrap().params.len(), 10);
+    let src = "struct big { long a, b, c; } __attribute__((aligned(16)));\nlong use(long, long, long, long, long, \
+               long, long, struct big);\nlong f(struct big b) { return use(1, 2, 3, 4, 5, 6, 7, b); }\n";
+    let m = ryvex_c::compile_str("t.c", src, &x64).unwrap_or_else(|e| panic!("{e}"));
+    let f = m.function("f").unwrap();
+    let args = f.blocks.iter().flat_map(|b| &b.insts).find_map(|&v| match f.inst(v) {
+        ryvex_ir::Inst::Call(name, args, _) if name == "use" => Some(args.len()),
+        _ => None,
+    });
+    assert_eq!(args, Some(6 + 1 + 1 + 4));
+    // Aligned to 32 bytes, it would need a stack place the IR does not say.
+    let src = "struct big { long a, b, c; } __attribute__((aligned(32)));\nlong use(struct big);\nlong f(struct big b) { return use(b); }\n";
     let e = ryvex_c::compile_str("t.c", src, &x64).expect_err("an error").to_string();
     assert!(e.contains("cannot call use of another module"), "{e}");
     // AArch64 returns three floats in s0 to s2: results of the call.
@@ -199,13 +214,11 @@ fn addresses(m: &ryvex_ir::Module) -> Vec<String> {
 
 /// `long double` is the binary128 of IEEE 754 where the C compilers of
 /// Linux have it and RYVEX follows them, its arithmetic in the functions
-/// libgcc has (those of the C library on SPARC64). Where C has another
-/// type than RYVEX's 64-bit `double`, a call of another module that passes
-/// one and `va_arg` of one are refused; the operand of `?:` a constant
-/// condition leaves out is not compiled (the type-generic macros of the C
-/// library name the functions of every floating type).
+/// libgcc has (those of the C library on SPARC64), and the 80-bit type of
+/// x87 on x86-64 and i686 Linux. Elsewhere it is RYVEX's 64-bit `double`,
+/// which the C of those targets has too, or offers.
 #[test]
-fn long_double_where_c_has_another_type() {
+fn long_double_of_each_target() {
     let src = "long double f(long double a, long double b, int i) { return a * b + i < 2 ? a / b : -a; }\n\
                _Static_assert(sizeof(long double) == 16 && _Alignof(long double) == 16, \"binary128\");\n";
     let m = ryvex_c::compile_str("t.c", src, &Options::new(Arch::Riscv64, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
@@ -240,25 +253,33 @@ fn long_double_where_c_has_another_type() {
             ryvex_c::compile_str("t.c", text, &opts).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
         }
     }
-    let refused = [
-        (Target::new(Arch::X86_64, Os::Linux), "the 80-bit type of x87 in C"),
-        (Target::new(Arch::I686, Os::Linux), "the 80-bit type of x87 in 12 bytes in C"),
-    ];
-    let local = "static long double g(long double x) { return x * 2; }\n\
-                 double h(double);\nlong double l(long double);\n\
-                 double f(double x) { return g(x) + (sizeof(x) == 4 ? l(x) : h(x)); }\n";
-    for (target, what) in refused {
-        let opts = Options::for_target(target, Level::O0);
-        let e = ryvex_c::compile_str("t.c", printf, &opts).expect_err("an error").to_string();
-        let head = format!("t.c:3:11: error: cannot call printf of another module: a long double ({what}");
-        assert!(e.starts_with(&head), "{}: {e}", target.name());
-        assert!(e.contains("the 64-bit double in RYVEX) does not follow the C convention in RYVEX"), "{e}");
-        let e = ryvex_c::compile_str("t.c", sqrtl, &opts).expect_err("an error").to_string();
-        assert!(e.contains("cannot call sqrtl of another module: a long double"), "{}: {e}", target.name());
-        let e = ryvex_c::compile_str("t.c", va, &opts).expect_err("an error").to_string();
-        assert!(e.contains("va_arg of a long double"), "{}: {e}", target.name());
-        let m = ryvex_c::compile_str("t.c", local, &opts).unwrap_or_else(|e| panic!("{}: {e}", target.name()));
-        assert!(!calls(&m).contains(&"l".to_string()), "{}", target.name());
+    // x86-64 and i686 Linux: the 80-bit type of x87, its arithmetic in the
+    // functions of x87 code the backend adds to the module, its result in
+    // st0 (`__ryvex_x87_return` before the return, `__ryvex_x87_result`
+    // after the call); between modules as in C.
+    let x87 = "long double f(long double a, long double b, int i) { return a * b + i < 2 ? a / b : -a; }\n\
+               _Static_assert(sizeof(long double) == SIZE && _Alignof(long double) == ALIGN, \"x87\");\n\
+               _Static_assert(__LDBL_MANT_DIG__ == 64 && __SIZEOF_LONG_DOUBLE__ == SIZE, \"x87\");\n";
+    for (arch, size, align) in [(Arch::X86_64, 16, 16), (Arch::I686, 12, 4)] {
+        let mut opts = Options::new(arch, Level::O0);
+        opts.define(&format!("SIZE={size}"));
+        opts.define(&format!("ALIGN={align}"));
+        let m = ryvex_c::compile_str("t.c", x87, &opts).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
+        let x87_calls = [
+            "__ryvex_x87_mul",
+            "__ryvex_x87_from_i32",
+            "__ryvex_x87_add",
+            "__ryvex_x87_from_i32",
+            "__ryvex_x87_cmp",
+            "__ryvex_x87_div",
+            "__ryvex_x87_return",
+            // At the end the function does not reach.
+            "__ryvex_x87_return",
+        ];
+        assert_eq!(calls(&m), x87_calls, "{arch:?}");
+        for text in [one, printf, sqrtl, va] {
+            ryvex_c::compile_str("t.c", text, &opts).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
+        }
     }
     // The targets whose C has the 64-bit type too, or offers it (s390x and
     // little-endian PowerPC64, whose C library has the functions of

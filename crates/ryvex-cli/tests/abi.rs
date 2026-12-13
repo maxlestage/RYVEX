@@ -35,8 +35,13 @@ const PACKED_X86: &str = "typedef long long i64; struct __attribute__((packed)) 
                           struct pd mixed(i64 a, i64 b, i64 c, struct pd x, i64 e, struct pf y, struct pa z, \
                           double f, struct pb w, i64 g);";
 /// A structure of the class MEMORY aligned to 16 bytes, which RYVEX passes
-/// by reference on x86-64.
+/// on the stack at a multiple of 16 bytes, as C does, after an argument
+/// on the stack that leaves it at an odd word.
 const ALIGNED16: &str = "struct __attribute__((aligned(16))) a32 { long a, b, c; }; \
+                         struct a32 aligned(long a, long b, long c, long d, long e, long f, long g, struct a32 x, \
+                         long n);";
+/// The same aligned to 32 bytes, which RYVEX passes by reference on x86-64.
+const ALIGNED32: &str = "struct __attribute__((aligned(32))) a32 { long a, b, c; }; \
                          struct a32 aligned(struct a32 x, long n);";
 
 /// `ryvex abi ARGS`: its standard output, its errors and its exit code.
@@ -298,14 +303,69 @@ fn long_double_travels_as_binary128() {
             "ryvex-c calls the _Qp_ functions of the C library for its arithmetic, as clang does",
         ],
     );
+}
+
+/// The 80-bit long double of x87 on x86-64 and i686 Linux: on the stack
+/// whatever registers are left (at a multiple of 16 bytes on x86-64), a
+/// structure that holds one too, the result in st0, a structure of a lone
+/// one as well on x86-64.
+const X87: &str = "struct one { long double v; }; struct mix { char c; long double v; }; \
+                   long double f(int a, long double b, double c, struct one d, struct mix e, long double g, long h);";
+
+#[test]
+fn long_double_of_x87() {
+    let x87 = "long double (80-bit extended of x87)";
+    let out = explained("x86_64", X87, &[]);
     has(
-        &explained("x86_64", "long double f(long double b);", &[]),
+        &out,
         &[
-            "p1      long double  8 bytes, align 8  floating point: xmm0",
-            "note: RYVEX does not pass this signature as the C convention does",
-            "RYVEX has the double of the machine (64 bits) where the C compilers of this system have a wider type",
+            "p1      int          4 bytes, align 4    integer: rdi",
+            &format!(
+                "p2      long double  16 bytes, align 16  {x87} on the stack, at a multiple of 16 bytes: 16 bytes at stack+0"
+            ),
+            "p3      double       8 bytes, align 8    floating point: xmm0",
+            "p4      struct one   16 bytes, align 16  aggregate of the class MEMORY: its bytes copied to the stack: 16 bytes at stack+16",
+            "p5      struct mix   32 bytes, align 16  aggregate of the class MEMORY: its bytes copied to the stack: 32 bytes at stack+32",
+            &format!(
+                "p6      long double  16 bytes, align 16  {x87} on the stack, at a multiple of 16 bytes: 16 bytes at stack+64"
+            ),
+            "p7      long         8 bytes, align 8    integer: rsi",
+            &format!("result  long double  16 bytes, align 16  {x87}: st0"),
+            "long double: the 80-bit extended type of x87, as the C compilers of this system have it",
         ],
     );
+    assert!(!out.contains("note: RYVEX does not pass"), "{out}");
+    has(
+        &explained("x86_64", "struct one { long double v; }; struct one f(void);", &[]),
+        &[&format!("aggregate of a lone {x87}, as its member: st0")],
+    );
+    has(
+        &explained("i686", X87, &[]),
+        &[
+            &format!("p2      long double  12 bytes, align 4  {x87}: its 12 bytes on the stack: 12 bytes at stack+4"),
+            "p3      double       8 bytes, align 4   floating point: stack+16:stack+20",
+            "p4      struct one   12 bytes, align 4  aggregate: its bytes copied to the stack: 12 bytes at stack+24",
+            &format!("result  long double  12 bytes, align 4  {x87}: st0"),
+        ],
+    );
+    // macOS on x86-64 keeps the double of the machine.
+    has(
+        &explained("x86_64-macos", "long double f(long double b);", &[]),
+        &["p1      long double  8 bytes, align 8  floating point: xmm0", "the 80 bits of x87"],
+    );
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_long_double_of_x87() {
+    let va = "long double f(int n, ...); long double g(void) { return f(3, 1.5L, 2, 2.5L, 3.0, 4.5L); }";
+    for target in ["x86_64", "i686"] {
+        for source in [X87, va, "struct one { long double v; }; struct one f(struct one a, long double b);"] {
+            let Some((out, code)) = check(target, source) else { continue };
+            assert_eq!(code, Some(0), "{target}:\n{out}");
+            has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+            has(&out, &["caller ryvex -O2  callee clang      ok", "ryvex-c and clang agree (executed"]);
+        }
+    }
 }
 
 /// Homogeneous aggregates of long double, a structure with one among
@@ -515,9 +575,13 @@ fn ryvex_c_and_clang_agree_on_packed_and_large_structures() {
 
 #[test]
 fn a_disagreement_is_found_and_announced() {
-    // ryvex-c passes a structure of the class MEMORY aligned to 16 bytes
-    // by reference on x86-64, and says so.
-    let Some((out, code)) = check("x86_64", ALIGNED16) else { return };
+    // ryvex-c passes a structure of the class MEMORY aligned to 32 bytes
+    // by reference on x86-64, and says so; one aligned to 16 as C does.
+    if let Some((out, code)) = check("x86_64", ALIGNED16) {
+        assert_eq!(code, Some(0), "{out}");
+        has(&out, &["p8      struct a32", "32 bytes at stack+16", "ryvex-c and clang agree (executed"]);
+    }
+    let Some((out, code)) = check("x86_64", ALIGNED32) else { return };
     assert_eq!(code, Some(1), "{out}");
     has(
         &out,

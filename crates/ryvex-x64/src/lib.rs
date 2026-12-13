@@ -279,7 +279,9 @@ impl Backend for X64 {
     }
 
     /// The object has, after the data of the module, the unwinding tables
-    /// of its functions (see [`ryvex_codegen::unwind`]).
+    /// of its functions (see [`ryvex_codegen::unwind`]), and after its
+    /// functions those of [`ryvex_codegen::x87`] it calls, for the `long
+    /// double` of C.
     ///
     /// Position-independent code ([`ryvex_codegen::pic`]) reads the address
     /// of each symbol that another module may define from the global offset
@@ -313,6 +315,9 @@ impl Backend for X64 {
             .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::X86_64, &functions, &unwind)?);
+        // The functions of the `long double` of x87 the module calls.
+        let mut functions = functions;
+        functions.extend(ryvex_codegen::x87::functions(module, true));
         Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 

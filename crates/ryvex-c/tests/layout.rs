@@ -483,7 +483,7 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
     let little = target.arch.byte_order() == ryvex_ir::ByteOrder::Little && target.arch != Arch::Ppc64le;
     // Big-endian PowerPC64 is checked with the `long double` of musl; RISC-V
     // 64 and 32, LoongArch64, MIPS64, SPARC64 and AArch64 have the binary128
-    // of clang.
+    // of clang, x86-64 and i686 its 80-bit type of x87.
     let double = target.arch == Arch::Ppc64
         || linux
             && matches!(
@@ -495,6 +495,8 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
                     | Arch::Sparc64
                     | Arch::Aarch64
                     | Arch::Riscv32
+                    | Arch::X86_64
+                    | Arch::I686
             );
     const FAST16: [&str; 7] = [
         "sizeof(int_fast16_t)",
@@ -516,8 +518,8 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
                 "__SIZEOF_LONG_DOUBLE__",
                 "__LDBL_MANT_DIG__",
             ][..],
-            "long double is the double of the machine, not the 80-bit type of x87, the 128-bit one of s390x, or \
-             the double-double of PowerPC64",
+            "long double is the double of the machine, not the 80-bit type of x87 (macOS on x86-64), the 128-bit \
+             one of s390x, or the double-double of PowerPC64",
         ),
         (
             !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::Ppc64le && !double,

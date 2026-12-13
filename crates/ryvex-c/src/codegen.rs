@@ -22,6 +22,14 @@
 //! and on SPARC64 the `_Qp_` functions of the C library. Its constants are
 //! converted exactly ([`crate::quad`]).
 //!
+//! The 80-bit `long double` of x87 (x86-64 and i686 Linux, [`Types::x87`])
+//! is two values too: the significand and the sign with the exponent. Its
+//! arithmetic, comparisons and conversions are calls of the functions of
+//! x87 code the backend adds to the module ([`ryvex_codegen::x87`]), which
+//! take the addresses of their operands; the conversions from and to
+//! `__int128` those of libgcc (`__floattixf`, `__fixxfti`...), as clang
+//! calls them. Its result is in st0: see [`abi::Class::X87`].
+//!
 //! An access of a `volatile` object is a call of a small function of the
 //! module that does it and is never inlined ([`Access`]): the optimizer
 //! knows nothing of what a call reads and writes, so it neither removes one,
@@ -33,6 +41,7 @@ use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
 use crate::types::{FuncType, Type, Types, promote};
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
+use ryvex_codegen::x87::Op as X87;
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
     BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inline, Inst, Linkage, Module, Reloc, SysOp, Term,
@@ -199,7 +208,11 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                             }
                             None => bytes[off..off + n].copy_from_slice(&int_bytes(v, n, big)),
                         },
-                        Const::Quad(q) => bytes[off..off + 16].copy_from_slice(&int_bytes(q, 16, big)),
+                        // Of x87: its 10 bytes, zeros after them.
+                        Const::Quad(q) => {
+                            let q = crate::quad::memory(q, types.ld_format());
+                            bytes[off..off + n].copy_from_slice(&int_bytes(q, n, big));
+                        }
                         Const::Float(f) => {
                             if e.ty == Type::Float {
                                 bytes[off..off + 4].copy_from_slice(&int_bytes((f as f32).to_bits() as u128, 4, big));
@@ -847,17 +860,30 @@ impl<'a> FnGen<'a> {
         if self.types.big_endian { (8, 0) } else { (0, 8) }
     }
 
+    /// i686: the high word of a pair is the 4 bytes after the 8 of the
+    /// low one, those a `long double` of x87 of 12 bytes has left (the
+    /// 32-bit targets have no `__int128`).
+    fn short_high_word(&self) -> bool {
+        self.types.x87 && self.types.ilp32
+    }
+
     fn load_wide(&mut self, lv: LV) -> Pair {
         let (l, h) = self.wide_offsets();
         let lo = self.load_at(T::I64, LV { off: lv.off + l, ..lv });
-        let hi = self.load_at(T::I64, LV { off: lv.off + h, ..lv });
+        let hi = if self.short_high_word() {
+            let hi = self.load_at(T::I32, LV { off: lv.off + h, ..lv });
+            self.cast_ir(CastOp::Zext, hi, T::I64)
+        } else {
+            self.load_at(T::I64, LV { off: lv.off + h, ..lv })
+        };
         Pair::new(lo, hi)
     }
 
     fn store_wide(&mut self, p: Pair, lv: LV) {
         let (l, h) = self.wide_offsets();
         self.store_at(p.lo, LV { off: lv.off + l, ..lv });
-        self.store_at(p.hi, LV { off: lv.off + h, ..lv });
+        let hi = if self.short_high_word() { self.cast_ir(CastOp::Trunc, p.hi, T::I32) } else { p.hi };
+        self.store_at(hi, LV { off: lv.off + h, ..lv });
     }
 
     /// An `__int128` in a slot of its own: the address of the slot.
@@ -1044,6 +1070,16 @@ impl<'a> FnGen<'a> {
             ast::BinOp::Div => ("__divtf3", "_Qp_div"),
             _ => unreachable!("the parser has no other operation on floats"),
         };
+        if self.types.x87 {
+            let op = match op {
+                ast::BinOp::Add => X87::Add,
+                ast::BinOp::Sub => X87::Sub,
+                ast::BinOp::Mul => X87::Mul,
+                _ => X87::Div,
+            };
+            let (a, b) = (self.spill(x), self.spill(y));
+            return self.x87_giving(op, vec![a, b]);
+        }
         if self.quad_by_address() {
             let (a, b) = (self.spill(x), self.spill(y));
             return self.call_qp_giving(self.by_address_name(lib, qp), vec![a, b]);
@@ -1056,6 +1092,25 @@ impl<'a> FnGen<'a> {
     /// A comparison of two `long double` of 128 bits, as an `i8`: false for
     /// a NaN but with `!=`.
     fn quad_compare(&mut self, op: ast::BinOp, x: Pair, y: Pair) -> Value {
+        if self.types.x87 {
+            // 0 when equal, 1 below, 2 above, 3 unordered.
+            let (a, b) = (self.spill(x), self.spill(y));
+            let r = self.x87_call(X87::Cmp, vec![a, b], Some(T::I32));
+            let (r, cond, k) = match op {
+                ast::BinOp::Eq => (r, ICond::Eq, 0),
+                ast::BinOp::Ne => (r, ICond::Ne, 0),
+                ast::BinOp::Lt => (r, ICond::Eq, 1),
+                ast::BinOp::Le => (r, ICond::Ule, 1),
+                ast::BinOp::Gt => (r, ICond::Eq, 2),
+                _ => {
+                    // Equal or above: the low bit clear.
+                    let one = self.iconst(T::I32, 1);
+                    (self.bin(IrBin::And, r, one), ICond::Eq, 0)
+                }
+            };
+            let k = self.iconst(T::I32, k);
+            return self.icmp(cond, r, k);
+        }
         if self.conv == Conv::V9 {
             // The functions of the C library that say whether the
             // comparison holds, as clang calls them.
@@ -1098,6 +1153,14 @@ impl<'a> FnGen<'a> {
     /// Whether a `long double` of 128 bits is not zero (a NaN is not), as
     /// an `i8`: its bits but the sign.
     fn quad_nonzero(&mut self, p: Pair) -> Value {
+        if self.types.x87 {
+            // The exponent, and the significand with its integer bit.
+            let m = self.iconst(T::I64, 0x7fff);
+            let e = self.bin(IrBin::And, p.hi, m);
+            let any = self.bin(IrBin::Or, e, p.lo);
+            let z = self.iconst(T::I64, 0);
+            return self.icmp(ICond::Ne, any, z);
+        }
         let one = self.iconst(T::I64, 1);
         let h = self.bin(IrBin::Shl, p.hi, one);
         let any = self.bin(IrBin::Or, h, p.lo);
@@ -1107,13 +1170,21 @@ impl<'a> FnGen<'a> {
 
     /// The opposite of a `long double` of 128 bits: its sign bit flipped.
     fn quad_neg(&mut self, p: Pair) -> Pair {
-        let sign = self.iconst(T::I64, i64::MIN);
+        let sign = self.iconst(T::I64, if self.types.x87 { 0x8000 } else { i64::MIN });
         Pair::new(p.lo, self.bin(IrBin::Xor, p.hi, sign))
     }
 
-    /// A `long double` of 128 bits that is a constant.
+    /// A `long double` of 128 bits that is a constant (of x87: its bits
+    /// as [`crate::quad`] gives them, which have the integer bit implicit).
     fn quad_const(&mut self, bits: u128) -> Pair {
-        int128::constant(self, bits)
+        int128::constant(self, crate::quad::memory(bits, self.types.ld_format()))
+    }
+
+    /// The absolute value of a `long double` of 128 bits or of x87: its
+    /// sign bit clear.
+    fn quad_abs(&mut self, p: Pair) -> Pair {
+        let m = self.iconst(T::I64, if self.types.x87 { 0x7fff } else { i64::MAX });
+        Pair::new(p.lo, self.bin(IrBin::And, p.hi, m))
     }
 
     /// `isnan`, `isunordered`, `isinf` and `isfinite` of `long double` of
@@ -1122,6 +1193,9 @@ impl<'a> FnGen<'a> {
         let mut vals = vec![];
         for a in args {
             vals.push(self.wide(a)?);
+        }
+        if self.types.x87 {
+            return Ok(self.x87_class(op, &vals));
         }
         let inf = self.iconst(T::I64, 0x7fff_0000_0000_0000);
         let m = self.iconst(T::I64, i64::MAX);
@@ -1161,6 +1235,9 @@ impl<'a> FnGen<'a> {
         let (fq, tq) = (self.types.is_quad(from), self.types.is_quad(to));
         if fq && tq {
             return Ok(RV::Wide(self.as_wide(v, loc)?));
+        }
+        if self.types.x87 {
+            return self.convert_x87(v, from, to, loc);
         }
         if tq {
             if from.is_int128() {
@@ -1232,6 +1309,145 @@ impl<'a> FnGen<'a> {
             let args = self.quad_args(p);
             self.call_library(lib, args, &[0], &[t], false)[0]
         };
+        Ok(RV::Val(if t.is_float() { r } else { self.resize(r, want, to.is_signed()) }))
+    }
+
+    // --- long double of x87 ---
+    //
+    // x86-64 and i686 Linux: its arithmetic, comparisons and conversions
+    // call the functions of the backend for it ([`ryvex_codegen::x87`]),
+    // which read and write their operands in memory: a value goes to a
+    // slot of its own ([`Self::spill`]), a result comes from one. Its sign
+    // and its class are read in its bits: the sign and the exponent in the
+    // 16 low bits of the high word, whose other bits are padding, the
+    // significand, its integer bit included, in the low word. The
+    // conversions from and to `__int128` call libgcc's, as clang does
+    // (`__floattixf`, `__fixxfti`...), with the C convention: the value
+    // whole on the stack, the result in st0.
+
+    /// Calls a function of the backend for the `long double` of x87.
+    fn x87_call(&mut self, op: X87, args: Vec<Value>, ret: Option<T>) -> Value {
+        self.push(Inst::Call(op.name().into(), args, false), ret)
+    }
+
+    /// Calls one that writes a `long double` at the address given first:
+    /// the value it wrote.
+    fn x87_giving(&mut self, op: X87, mut args: Vec<Value>) -> Pair {
+        let out = self.slot(16, 16);
+        args.insert(0, out);
+        self.x87_call(op, args, None);
+        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false })
+    }
+
+    /// The `long double` a call just returned in st0, in a slot of its
+    /// own: its address.
+    fn x87_result(&mut self) -> Value {
+        let out = self.slot(16, 16);
+        self.x87_call(X87::Result, vec![out], None);
+        out
+    }
+
+    /// A scalar in a slot of its own: its address.
+    fn spill_scalar(&mut self, x: Value) -> Value {
+        let tmp = self.slot(8, 8);
+        self.store(x, tmp, 0);
+        tmp
+    }
+
+    /// `isnan` (`isunordered`), `isinf` and `isfinite` of `long double` of
+    /// x87, from their bits: an `int`. The exponent all ones is an infinity
+    /// when the significand is its integer bit alone, else a NaN (or an
+    /// encoding x87 takes for one).
+    fn x87_class(&mut self, op: Builtin, vals: &[Pair]) -> Value {
+        let class = |g: &mut Self, p: Pair| {
+            let m = g.iconst(T::I64, 0x7fff);
+            let e = g.bin(IrBin::And, p.hi, m);
+            let top = g.icmp(ICond::Eq, e, m);
+            let integer = g.iconst(T::I64, i64::MIN);
+            let bare = g.icmp(ICond::Eq, p.lo, integer);
+            (top, bare)
+        };
+        let nan = |g: &mut Self, p: Pair| {
+            let (top, bare) = class(g, p);
+            let one = g.iconst(T::I8, 1);
+            let not_bare = g.bin(IrBin::Xor, bare, one);
+            g.bin(IrBin::And, top, not_bare)
+        };
+        let c = match op {
+            Builtin::Unordered => {
+                let a = nan(self, vals[0]);
+                let b = nan(self, vals[1]);
+                self.bin(IrBin::Or, a, b)
+            }
+            Builtin::IsInf => {
+                let (top, bare) = class(self, vals[0]);
+                self.bin(IrBin::And, top, bare)
+            }
+            _ => {
+                let (top, _) = class(self, vals[0]);
+                let one = self.iconst(T::I8, 1);
+                self.bin(IrBin::Xor, top, one)
+            }
+        };
+        self.resize(c, T::I32, false)
+    }
+
+    /// A conversion from or to a `long double` of x87.
+    fn convert_x87(&mut self, v: RV, from: &Type, to: &Type, loc: Loc) -> Result<RV> {
+        if self.types.is_quad(to) {
+            if from.is_int128() {
+                let p = self.as_wide(v, loc)?;
+                let name = if from.is_signed() { "__floattixf" } else { "__floatuntixf" };
+                self.push(Inst::Call(name.into(), vec![p.lo, p.hi], false), None);
+                return Ok(RV::Mem(self.x87_result()));
+            }
+            let RV::Val(x) = v else { return err(loc, "internal error: expected a scalar value") };
+            let (op, x) = if from.is_float() {
+                (if self.ty(x) == T::F32 { X87::FromF32 } else { X87::FromF64 }, x)
+            } else {
+                // An integer of at most 32 bits as an `int`, an `unsigned`
+                // as a `long long`: each converts exactly.
+                let (size, signed) = (self.size(from), from.is_signed());
+                if size < 4 || size == 4 && signed {
+                    (X87::FromI32, self.resize(x, T::I32, signed))
+                } else if size == 4 || signed {
+                    (X87::FromI64, self.resize(x, T::I64, signed))
+                } else {
+                    (X87::FromU64, self.resize(x, T::I64, false))
+                }
+            };
+            let a = self.spill_scalar(x);
+            return Ok(RV::Wide(self.x87_giving(op, vec![a])));
+        }
+        let p = self.as_wide(v, loc)?;
+        if to.is_bool() {
+            return Ok(RV::Val(self.quad_nonzero(p)));
+        }
+        if to.is_int128() {
+            // The value on the stack, after six values that fill the
+            // integer registers; the result in rax and rdx.
+            let name = if to.is_signed() { "__fixxfti" } else { "__fixunsxfti" };
+            let mut args: Vec<Value> = (0..6).map(|_| self.iconst(T::I64, 0)).collect();
+            args.extend([p.lo, p.hi]);
+            let lo = self.push(Inst::Call(name.into(), args, false), Some(T::I64));
+            let hi = self.push(Inst::Result(lo, 1), Some(T::I64));
+            return Ok(RV::Wide(Pair::new(lo, hi)));
+        }
+        let want = vt(to);
+        // An `unsigned` through a `long long`, a narrower integer through
+        // an `int`, as clang does: the same bits where the value fits.
+        let (op, t) = match want {
+            T::F32 => (X87::ToF32, T::F32),
+            T::F64 => (X87::ToF64, T::F64),
+            T::I64 | T::Ptr if to.is_signed() => (X87::ToI64, T::I64),
+            T::I64 | T::Ptr => (X87::ToU64, T::I64),
+            T::I32 if !to.is_signed() => (X87::ToI64, T::I64),
+            _ => (X87::ToI32, T::I32),
+        };
+        let a = self.spill(p);
+        let out = self.slot(8, 8);
+        self.x87_call(op, vec![out, a], None);
+        let r = self.load(t, out, 0);
         Ok(RV::Val(if t.is_float() { r } else { self.resize(r, want, to.is_signed()) }))
     }
 
@@ -1364,7 +1580,7 @@ impl<'a> FnGen<'a> {
                 let lty = def.locals[local].ty.clone();
                 let slot = self.locals[local];
                 match class {
-                    Class::Ignore => {}
+                    Class::Ignore | Class::X87 => {}
                     Class::Scalar(_) => {
                         // A parameter of an old-style definition comes
                         // promoted, and is converted to its type.
@@ -1453,6 +1669,16 @@ impl<'a> FnGen<'a> {
     }
 
     fn default_return(&mut self) {
+        if self.ret_class == Class::X87 {
+            // A zero in st0: the caller takes a value from there.
+            let zero = self.slot(16, 16);
+            let z = self.iconst(T::I64, 0);
+            self.store(z, zero, 0);
+            self.store(z, zero, 8);
+            self.x87_call(X87::Return, vec![zero], None);
+            self.term(Term::Ret(None));
+            return;
+        }
         let extras = self.func.extra_rets.clone();
         for (i, t) in extras.iter().enumerate() {
             let z = self.zero_of(*t);
@@ -1497,6 +1723,15 @@ impl<'a> FnGen<'a> {
                         }
                     }
                 }
+                // x86-64: a `long double` of x87 on the stack, at a
+                // multiple of 16 bytes.
+                Class::Pieces(ps) if self.types.is_x87(&lty) => {
+                    let first = slots.stack_from(2, true);
+                    for (k, &(t, off)) in ps.iter().enumerate() {
+                        let v = self.received(incoming, Slot::Stack(first + k), t, def.loc)?;
+                        self.store(v, slot, off as i64);
+                    }
+                }
                 Class::Pieces(ps) => {
                     let kinds: Vec<T> = ps.iter().map(|p| p.0).collect();
                     // One piece is placed as a scalar is.
@@ -1528,7 +1763,7 @@ impl<'a> FnGen<'a> {
                     let v = self.cast_ir(CastOp::Trunc, v, *t);
                     self.store(v, slot, 0);
                 }
-                Class::Right(_) => return err(def.loc, "internal error: a parameter of the wrong kind"),
+                Class::Right(_) | Class::X87 => return err(def.loc, "internal error: a parameter of the wrong kind"),
                 Class::Indirect => {
                     let s = slots.scalar(T::Ptr);
                     self.locals[local] = self.received(incoming, s, T::Ptr, def.loc)?;
@@ -1596,8 +1831,9 @@ impl<'a> FnGen<'a> {
     /// the stack, as it is in memory: the address of its copy.
     fn received_whole(&mut self, incoming: &[Value], slots: &mut abi::Slots, ty: &Type, loc: Loc) -> Result<Value> {
         let words = self.size(ty).div_ceil(8) as usize;
-        let first = slots.stack(words);
-        let image = self.slot(8 * words as u64, 8);
+        let align = self.types.align(ty).max(8);
+        let first = slots.stack_from(words, align == 16);
+        let image = self.slot(8 * words as u64, align);
         for w in 0..words {
             let v = self.received(incoming, Slot::Stack(first + w), T::I64, loc)?;
             self.store(v, image, 8 * w as i64);
@@ -1947,6 +2183,13 @@ impl<'a> FnGen<'a> {
                 self.copy(dst, 0, src, 0, size, align);
                 self.term(Term::Ret(Some(dst)));
             }
+            // In st0, loaded last: nothing comes between that and the
+            // return.
+            Class::X87 => {
+                let src = self.mem(e)?;
+                self.x87_call(X87::Return, vec![src], None);
+                self.term(Term::Ret(None));
+            }
         }
         Ok(())
     }
@@ -2214,7 +2457,7 @@ impl<'a> FnGen<'a> {
             ExprKind::Int(v) if wide => RV::Wide(int128::constant(self, *v)),
             ExprKind::Quad(q) => RV::Wide(self.quad_const(*q)),
             ExprKind::Float(f) if quad => {
-                let q = crate::quad::convert(f.to_bits() as u128, crate::quad::DOUBLE, crate::quad::QUAD);
+                let q = crate::quad::convert(f.to_bits() as u128, crate::quad::DOUBLE, self.types.ld_format());
                 RV::Wide(self.quad_const(q))
             }
             ExprKind::Local(_)
@@ -2294,7 +2537,8 @@ impl<'a> FnGen<'a> {
                 let lv = self.lvalue(x)?;
                 let old = self.load_wide(lv);
                 let new = if quad {
-                    let one = self.quad_const(crate::quad::parse("1", crate::quad::QUAD).expect("a number"));
+                    let one = crate::quad::parse("1", self.types.ld_format()).expect("a number");
+                    let one = self.quad_const(one);
                     self.quad_arith(if *inc { ast::BinOp::Add } else { ast::BinOp::Sub }, old, one)
                 } else {
                     let one = int128::constant(self, 1);
@@ -2330,8 +2574,7 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Builtin(Builtin::Fabs, args) if quad => {
                 let p = self.wide(&args[0])?;
-                let m = self.iconst(T::I64, i64::MAX);
-                RV::Wide(Pair::new(p.lo, self.bin(IrBin::And, p.hi, m)))
+                RV::Wide(self.quad_abs(p))
             }
             ExprKind::Builtin(op @ (Builtin::Unordered | Builtin::IsInf | Builtin::IsFinite), args)
                 if self.types.is_quad(&args[0].ty) =>
@@ -3140,7 +3383,7 @@ impl<'a> FnGen<'a> {
             v => v,
         };
         match class {
-            Class::Ignore => {}
+            Class::Ignore | Class::X87 => {}
             Class::Scalar(want) => {
                 let RV::Val(x) = v else { return err(loc, "internal error: a scalar argument") };
                 let mut x = self.widen_arg(*x, t, *want);
@@ -3410,6 +3653,8 @@ impl<'a> FnGen<'a> {
                 RV::Mem(tmp)
             }
             Class::Indirect | Class::Narrow(_) | Class::Stack(_) => RV::Mem(sret.expect("a slot for the result")),
+            // Stored from st0 at once.
+            Class::X87 => RV::Mem(self.x87_result()),
         })
     }
 
@@ -3460,6 +3705,15 @@ impl<'a> FnGen<'a> {
                         }
                     }
                 }
+                // x86-64: a `long double` of x87 on the stack, at a multiple
+                // of 16 bytes.
+                (Class::Pieces(ps), RV::Mem(src)) if self.types.is_x87(t) => {
+                    let first = slots.stack_from(2, true);
+                    for (k, (pt, off)) in ps.into_iter().enumerate() {
+                        let x = self.load(pt, *src, off as i64);
+                        placed.push((x, Slot::Stack(first + k)));
+                    }
+                }
                 (Class::Pieces(ps), RV::Mem(src)) if t.is_int128() => {
                     for ((pt, off), s) in ps.into_iter().zip(slots.int128()) {
                         let x = self.load(pt, *src, off as i64);
@@ -3484,14 +3738,16 @@ impl<'a> FnGen<'a> {
                             placed.push((x, s));
                         }
                     } else {
-                        self.place_whole(&mut placed, &mut slots, tmp, size);
+                        let even = self.types.align(t) == 16;
+                        self.place_whole(&mut placed, &mut slots, tmp, size, even);
                     }
                 }
                 (Class::Indirect, RV::Mem(src)) if abi::whole_on_the_stack(t, self.conv, self.types) => {
                     let size = self.size(t);
                     let tmp = self.slot(size.next_multiple_of(8), 8);
                     self.copy(tmp, 0, *src, 0, size, self.types.align(t));
-                    self.place_whole(&mut placed, &mut slots, tmp, size);
+                    let even = self.types.align(t) == 16;
+                    self.place_whole(&mut placed, &mut slots, tmp, size, even);
                 }
                 (Class::Narrow(nt), RV::Mem(src)) => {
                     let x = self.load(nt, *src, 0);
@@ -3586,10 +3842,18 @@ impl<'a> FnGen<'a> {
     }
 
     /// The words of a structure that goes whole on the stack, as it is in
-    /// memory at `tmp` (`size` bytes, followed by room to a whole word).
-    fn place_whole(&mut self, placed: &mut Vec<(Value, Slot)>, slots: &mut abi::Slots, tmp: Value, size: u64) {
+    /// memory at `tmp` (`size` bytes, followed by room to a whole word),
+    /// from a multiple of 16 bytes with `even`.
+    fn place_whole(
+        &mut self,
+        placed: &mut Vec<(Value, Slot)>,
+        slots: &mut abi::Slots,
+        tmp: Value,
+        size: u64,
+        even: bool,
+    ) {
         let words = size.div_ceil(8) as usize;
-        let first = slots.stack(words);
+        let first = slots.stack_from(words, even);
         for w in 0..words {
             let x = self.load(T::I64, tmp, 8 * w as i64);
             placed.push((x, Slot::Stack(first + w)));
@@ -3725,7 +3989,7 @@ impl<'a> FnGen<'a> {
         self.store(next, addr, 0);
         if indirect {
             RV::Mem(self.load(T::Ptr, p, 0))
-        } else if ty.is_record() {
+        } else if ty.is_record() || self.types.is_quad(ty) {
             RV::Mem(p)
         } else {
             RV::Val(self.load(vt(ty), p, 0))
@@ -3747,6 +4011,14 @@ impl<'a> FnGen<'a> {
         if quads > 0 {
             return Ok(RV::Mem(self.va_arg_quads(addr, quads)));
         }
+        if self.types.is_x87(ty) {
+            // x86-64: on the stack, at a multiple of 16 bytes.
+            let over = self.load(T::Ptr, addr, 8);
+            let over = self.align16(over);
+            let next = self.ptr_add_const(over, 16);
+            self.store(next, addr, 8);
+            return Ok(RV::Mem(over));
+        }
         if ty.is_int128() {
             return Ok(RV::Mem(self.va_arg_int128(addr)));
         }
@@ -3758,7 +4030,10 @@ impl<'a> FnGen<'a> {
             Class::Pieces(ps) if self.conv == Conv::SysV => Ok(self.va_arg_eightbytes(addr, ty, &ps)),
             // x86-64: a structure of the class MEMORY, whole on the stack.
             Class::Indirect if self.conv == Conv::SysV => {
-                let over = self.load(T::Ptr, addr, 8);
+                let mut over = self.load(T::Ptr, addr, 8);
+                if self.types.align(ty) == 16 {
+                    over = self.align16(over);
+                }
                 let next = self.ptr_add_const(over, self.size(ty).next_multiple_of(8) as i64);
                 self.store(next, addr, 8);
                 Ok(RV::Mem(over))
@@ -3924,7 +4199,10 @@ impl<'a> FnGen<'a> {
         self.store(whole, tmp, 0);
         self.jump(end);
         self.switch_to(mem);
-        let over = self.load(T::Ptr, addr, 8);
+        let mut over = self.load(T::Ptr, addr, 8);
+        if self.types.align(ty) == 16 {
+            over = self.align16(over);
+        }
         self.store(over, tmp, 0);
         let next = self.ptr_add_const(over, self.size(ty).next_multiple_of(8) as i64);
         self.store(next, addr, 8);
@@ -3984,7 +4262,7 @@ impl<'a> FnGen<'a> {
     fn va_arg_s390x(&mut self, addr: Value, ty: &Type) -> RV {
         let (class, _) = abi::classify(ty, self.conv, self.types, Pass::Variable);
         let (float, size) = match &class {
-            Class::Ignore => return if ty.is_record() { RV::Mem(self.slot(1, 1)) } else { RV::None },
+            Class::Ignore | Class::X87 => return if ty.is_record() { RV::Mem(self.slot(1, 1)) } else { RV::None },
             Class::Scalar(t) => (t.is_float(), self.size(ty) as i64),
             Class::Pieces(ps) => (ps[0].0.is_float(), ps[0].0.bytes() as i64),
             Class::Narrow(t) => (false, t.bytes() as i64),

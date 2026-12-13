@@ -4,7 +4,7 @@
 //! functions plus an offset.
 
 use crate::ast::{BinOp, Expr, ExprKind, UnOp};
-use crate::quad::{self, QUAD};
+use crate::quad;
 use crate::types::{Type, Types};
 use std::rc::Rc;
 
@@ -62,10 +62,11 @@ pub fn int128(e: &Expr, types: &Types) -> Option<i128> {
 
 pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
     let int = |v: u128| Some(Const::Int(normalize(v, &e.ty, types)));
+    let ld = types.ld_format();
     match &e.kind {
         ExprKind::Int(v) => int(*v),
         ExprKind::Float(f) if types.is_quad(&e.ty) => {
-            Some(Const::Quad(quad::convert(f.to_bits() as u128, quad::DOUBLE, QUAD)))
+            Some(Const::Quad(quad::convert(f.to_bits() as u128, quad::DOUBLE, types.ld_format())))
         }
         ExprKind::Float(f) => Some(Const::Float(if e.ty == Type::Float { *f as f32 as f64 } else { *f })),
         ExprKind::Quad(q) => Some(Const::Quad(*q)),
@@ -75,8 +76,8 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             match (op, c) {
                 (UnOp::Neg, Const::Int(v)) => int(v.wrapping_neg()),
                 (UnOp::Neg, Const::Float(f)) => Some(Const::Float(-f)),
-                (UnOp::Neg, Const::Quad(q)) => Some(Const::Quad(quad::neg(q, QUAD))),
-                (UnOp::LogNot, Const::Quad(q)) => int(quad::is_zero(q, QUAD) as u128),
+                (UnOp::Neg, Const::Quad(q)) => Some(Const::Quad(quad::neg(q, ld))),
+                (UnOp::LogNot, Const::Quad(q)) => int(quad::is_zero(q, ld) as u128),
                 (UnOp::BitNot, Const::Int(v)) => int(!v),
                 (UnOp::LogNot, Const::Int(v)) => int((v == 0) as u128),
                 (UnOp::LogNot, Const::Float(f)) => int((f == 0.0) as u128),
@@ -111,7 +112,7 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                         BinOp::Mul => quad::Op::Mul,
                         BinOp::Div => quad::Op::Div,
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                            let ord = quad::compare(x, y, QUAD);
+                            let ord = quad::compare(x, y, ld);
                             let truth = match op {
                                 BinOp::Eq => ord.is_some_and(|o| o.is_eq()),
                                 BinOp::Ne => ord.is_none_or(|o| o.is_ne()),
@@ -124,7 +125,7 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
                         }
                         _ => return None,
                     };
-                    Some(Const::Quad(quad::arith(op, x, y, QUAD)))
+                    Some(Const::Quad(quad::arith(op, x, y, ld)))
                 }
                 (Const::Addr(s, o), Const::Addr(t, p)) if s == t => match op {
                     BinOp::Eq => int((o == p) as u128),
@@ -151,21 +152,21 @@ pub fn eval(e: &Expr, types: &Types) -> Option<Const> {
             _ => None,
         },
         ExprKind::LogAnd(a, b) => {
-            let x = truth(&eval(a, types)?)?;
+            let x = truth(&eval(a, types)?, types)?;
             if !x {
                 return int(0);
             }
-            int(truth(&eval(b, types)?)? as u128)
+            int(truth(&eval(b, types)?, types)? as u128)
         }
         ExprKind::LogOr(a, b) => {
-            let x = truth(&eval(a, types)?)?;
+            let x = truth(&eval(a, types)?, types)?;
             if x {
                 return int(1);
             }
-            int(truth(&eval(b, types)?)? as u128)
+            int(truth(&eval(b, types)?, types)? as u128)
         }
         ExprKind::Cond(c, a, b) => {
-            if truth(&eval(c, types)?)? {
+            if truth(&eval(c, types)?, types)? {
                 eval(a, types)
             } else {
                 eval(b, types)
@@ -185,11 +186,11 @@ pub fn known_truth(e: &Expr, types: &Types) -> Option<bool> {
     }
 }
 
-fn truth(c: &Const) -> Option<bool> {
+fn truth(c: &Const, types: &Types) -> Option<bool> {
     match c {
         Const::Int(v) => Some(*v != 0),
         Const::Float(f) => Some(*f != 0.0),
-        Const::Quad(q) => Some(!quad::is_zero(*q, QUAD)),
+        Const::Quad(q) => Some(!quad::is_zero(*q, types.ld_format())),
         Const::Addr(..) => Some(true),
     }
 }
@@ -255,16 +256,17 @@ fn binary_int(op: BinOp, x: u128, y: u128, t: &Type, types: &Types) -> Option<u1
 
 /// Converts a constant from one type to another.
 pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
+    let ld = types.ld_format();
     if to.is_void() {
         return Some(Const::Int(0));
     }
     if to.is_bool() {
-        return truth(&c).map(|b| Const::Int(b as u128));
+        return truth(&c, types).map(|b| Const::Int(b as u128));
     }
     if types.is_quad(to) {
         return Some(Const::Quad(match c {
-            Const::Int(v) => quad::from_int(v, from.is_signed() || from.is_pointer(), QUAD),
-            Const::Float(f) => quad::convert(f.to_bits() as u128, quad::DOUBLE, QUAD),
+            Const::Int(v) => quad::from_int(v, from.is_signed() || from.is_pointer(), ld),
+            Const::Float(f) => quad::convert(f.to_bits() as u128, quad::DOUBLE, ld),
             Const::Quad(q) => q,
             Const::Addr(..) => return None,
         }));
@@ -273,13 +275,13 @@ pub fn cast(c: Const, from: &Type, to: &Type, types: &Types) -> Option<Const> {
         Const::Quad(q) => {
             if to.is_float() {
                 let f = if *to == Type::Float {
-                    f32::from_bits(quad::convert(q, QUAD, quad::SINGLE) as u32) as f64
+                    f32::from_bits(quad::convert(q, ld, quad::SINGLE) as u32) as f64
                 } else {
-                    f64::from_bits(quad::convert(q, QUAD, quad::DOUBLE) as u64)
+                    f64::from_bits(quad::convert(q, ld, quad::DOUBLE) as u64)
                 };
                 Some(Const::Float(f))
             } else {
-                Some(Const::Int(normalize(quad::to_int(q, to.is_signed(), QUAD), to, types)))
+                Some(Const::Int(normalize(quad::to_int(q, to.is_signed(), ld), to, types)))
             }
         }
         Const::Int(v) => {

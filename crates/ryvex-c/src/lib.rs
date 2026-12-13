@@ -40,20 +40,28 @@
 //! MIPS64 and SPARC64 a structure that holds one is passed by the address
 //! of a copy, which is not the C convention: calls of other modules with
 //! one are refused; AArch64 (its homogeneous aggregates of up to four in
-//! vector registers) and RISC-V 32 pass them as C does. Elsewhere `long
-//! double` is `double`, which is what Windows, macOS on Apple Silicon and
-//! the EABI of ARMv7 have. x86-64 and i686 have a wider type in C, the 80
-//! bits of x87 (in 12 bytes on i686): there a call of another module that
-//! passes or returns a `long double`, and `va_arg` of one, are refused
-//! (macOS on x86-64 aside, whose headers of RYVEX give the functions of
-//! `double` for those of `long double`). s390x and little-endian PowerPC64
-//! keep the 64-bit type too: their C library offers it, as with GCC's
-//! `-mlong-double-64`, which its headers see (they then call the functions
-//! of `double` for those of `long double`); code compiled with the type of
-//! 128 bits does not agree with it. The operand of `?:` that a constant
-//! condition leaves out is not compiled, so that the type-generic macros of
-//! the C library, which name the functions of every floating type, do not
-//! call the refused ones.
+//! vector registers) and RISC-V 32 pass them as C does. On x86-64 and i686
+//! Linux it is the 80-bit extended type of x87, as there in C: 16 bytes
+//! aligned to 16 (12 aligned to 4 on i686), the 80 bits of its value in two
+//! `i64` (the significand, then the sign and the exponent; the padding
+//! after them says nothing), its constants converted exactly ([`quad`]),
+//! passed on the stack (at a multiple of 16 bytes on x86-64, whatever
+//! registers are left, a structure that holds one too), returned in st0, a
+//! structure of a lone one too on x86-64. Its arithmetic, comparisons and
+//! conversions are instructions of x87, in functions the backend adds to
+//! the module ([`ryvex_codegen::x87`]): libgcc has no function for them on
+//! x86, but those of `__int128` (`__fixxfti`, `__floattixf`...), which
+//! ryvex-c calls as clang does. Elsewhere `long double` is `double`, which
+//! is what Windows, macOS on Apple Silicon and the EABI of ARMv7 have.
+//! macOS on x86-64 has the 80 bits of x87 in C, but keeps the 64-bit type
+//! in RYVEX: its headers give the functions of `double` for those of `long
+//! double`. s390x and little-endian PowerPC64 keep the 64-bit type too:
+//! their C library offers it, as with GCC's `-mlong-double-64`, which its
+//! headers see (they then call the functions of `double` for those of
+//! `long double`); code compiled with the type of 128 bits does not agree
+//! with it. The operand of `?:` that a constant condition leaves out is not
+//! compiled, so that the type-generic macros of the C library, which name
+//! the functions of every floating type, do not call the others.
 //!
 //! `__int128` and `unsigned __int128` (and `__int128_t`, `__uint128_t`) are
 //! there on the targets of 64 bits, 16 bytes aligned to 16 (to 8 on s390x),

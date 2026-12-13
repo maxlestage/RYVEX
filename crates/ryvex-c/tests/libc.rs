@@ -389,14 +389,8 @@ fn library_programs() -> Vec<(String, PathBuf, String)> {
 
 /// The programs that are not for Linux, where ryvex-c reads the headers of
 /// the system.
-const NOT_FOR_LINUX: [(&str, &str); 2] = [
-    (
-        "long_double",
-        "the C library of x86-64 Linux has a long double of 80 bits, ryvex-c one of 64, which it refuses to pass to \
-         it (cross.rs runs the program on the Linux targets where the two agree)",
-    ),
-    ("tgmath_h", "the tgmath.h of the C library of Linux is written for the compilers it knows"),
-];
+const NOT_FOR_LINUX: [(&str, &str); 1] =
+    [("tgmath_h", "the tgmath.h of the C library of Linux is written for the compilers it knows")];
 
 /// The texts the programs must print are not those of one C library: on
 /// Linux, with the headers and the library of the system, the programs

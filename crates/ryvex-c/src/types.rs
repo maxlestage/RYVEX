@@ -12,7 +12,10 @@
 //! `long double` is `double` (8 bytes) but where [`Types::quad`] says it is
 //! the binary128 of IEEE 754: 16 bytes, aligned to 16,
 //! which the IR holds in two `i64` values as an `__int128` (see
-//! [`crate::quad`] for its constants).
+//! [`crate::quad`] for its constants); or, with [`Types::x87`], the 80-bit
+//! extended type of x87 (x86-64 and i686 Linux), in the same two values:
+//! 16 bytes aligned to 16 on x86-64, 12 aligned to 4 on i686, its 10 bytes
+//! first.
 //!
 //! `const` and `restrict` are not part of a type: they change neither the
 //! layout nor the code RYVEX generates (the parser remembers `const` for the
@@ -293,9 +296,17 @@ pub struct Types {
     /// bytes in structures, as the System V i386 ABI has them; 8 on s390x,
     /// where `__int128` is.
     pub align_cap: u64,
-    /// `long double` is the binary128 of IEEE 754, of 16 bytes, not
-    /// `double`: see [`crate::abi::Conv::quad_long_double`].
+    /// `long double` is not `double` but a type of 128 bits or of 80 that
+    /// the IR holds in two `i64` values: the binary128 of IEEE 754, of 16
+    /// bytes (see [`crate::abi::Conv::quad_long_double`]), or the extended
+    /// type of x87 with [`Types::x87`].
     pub quad: bool,
+    /// With [`Types::quad`]: `long double` is the 80-bit extended type of
+    /// x87 (x86-64 and i686 Linux: [`crate::abi::x87_long_double`]), whose
+    /// 10 bytes are the low doubleword of its pair and the 16 low bits of
+    /// the high one; the bits above are padding, which nothing reads. 16
+    /// bytes aligned to 16, or 12 aligned to 4 on i686.
+    pub x87: bool,
     /// Why a `long double` does not cross a call to another module as the
     /// C convention has it, on the targets where RYVEX has the 64-bit
     /// `double` for it and C another type: see
@@ -308,9 +319,21 @@ impl Types {
         &self.records[id as usize]
     }
 
-    /// Whether a type is a `long double` of 128 bits.
+    /// Whether a type is a `long double` of 128 bits, or of 80 with
+    /// [`Types::x87`]: two `i64` in the IR.
     pub fn is_quad(&self, t: &Type) -> bool {
         self.quad && *t.unqualified() == Type::Double(true)
+    }
+
+    /// Whether a type is a `long double` of x87.
+    pub fn is_x87(&self, t: &Type) -> bool {
+        self.x87 && self.is_quad(t)
+    }
+
+    /// The format of the values of `long double` where it is not `double`:
+    /// binary128, or the extended format of x87.
+    pub fn ld_format(&self) -> crate::quad::Format {
+        if self.x87 { crate::quad::X87 } else { crate::quad::QUAD }
     }
 
     /// Whether the values of a type are two `i64` in the IR: `__int128`,
@@ -337,6 +360,7 @@ impl Types {
                 IntKind::Int128 => 16,
             },
             Type::Float => 4,
+            Type::Double(true) if self.x87 && self.ilp32 => 12,
             Type::Double(true) if self.quad => 16,
             Type::Double(_) => 8,
             Type::Ptr(_) => self.pointer_size(),

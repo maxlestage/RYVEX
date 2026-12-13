@@ -56,9 +56,9 @@ system C compiler, for the architecture of the host only: for another, -c
 gives the object to link with the C library of the target. `long double` is
 the binary128 of IEEE 754 on RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64
 and RISC-V 32, as there in C (its arithmetic calls libgcc, or the C library
-on SPARC64), and the `double` of the machine elsewhere: on x86-64 and i686
-Linux, whose C has a wider type, calls of other modules that pass one are
-refused.
+on SPARC64), the 80-bit extended type of x87 on x86-64 and i686 (16 bytes,
+12 on i686; computed by x87 instructions, returned in st0), and the `double`
+of the machine elsewhere.
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows (x86-64 and ARM64): COFF objects; executables (PE32+) are linked by
 RYVEX, the C library imported from msvcrt.dll.

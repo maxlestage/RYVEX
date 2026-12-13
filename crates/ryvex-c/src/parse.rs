@@ -334,7 +334,9 @@ impl Parser {
                     Arch::S390x => 8,
                     _ => 0,
                 },
-                quad: crate::abi::Conv::of(target).is_some_and(crate::abi::Conv::quad_long_double),
+                quad: crate::abi::Conv::of(target).is_some_and(crate::abi::Conv::quad_long_double)
+                    || crate::abi::x87_long_double(target),
+                x87: crate::abi::x87_long_double(target),
                 long_double_refused: crate::abi::long_double_refused(target),
                 ..Types::default()
             },

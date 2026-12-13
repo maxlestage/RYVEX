@@ -136,7 +136,8 @@
 //! and on SPARC64 a structure with a float and an integer in one doubleword
 //! and an empty structure passed by value.
 //! `long double` is the binary128 of IEEE 754 on RISC-V 64, LoongArch64,
-//! MIPS64, SPARC64 and RISC-V 32, as in C there (see `long double` below); on s390x
+//! MIPS64, SPARC64 and RISC-V 32, and the 80-bit type of x87 on x86-64 and
+//! i686, as in C there (see `long double` below); on s390x
 //! and PowerPC64 the `double` of the machine, which the C library of s390x
 //! and of little-endian PowerPC64 offers as an option (`-mlong-double-64`)
 //! and musl has on big-endian PowerPC64.
@@ -200,10 +201,10 @@
 //! What is left out is an aggregate aligned to more than 8 bytes passed by
 //! value.
 //!
-//! On i686 and ARMv7 `long double` is the `double` of the machine: the C
-//! compilers of the system have one of 80 bits in 12 bytes on i686, where
-//! [`long_double_refused`] says why a call that passes one is refused
-//! (ARMv7 has one of 64 bits, as RYVEX). On RISC-V 32 it is the binary128
+//! On i686 `long double` is the 80-bit type of x87 in 12 bytes, aligned to
+//! 4, as in C there: on the stack, returned in st0 (see `long double`
+//! below); on ARMv7 the `double` of the machine, as in C there. On RISC-V
+//! 32 it is the binary128
 //! of IEEE 754, as in C there: by the address of a copy, as any value of
 //! more than 8 bytes, and returned through the address the caller gives
 //! (see `long double` below). The
@@ -347,12 +348,28 @@
 //! AArch64 that holds one with something else (a union), in integer
 //! registers.
 //!
-//! On x86-64 and i686 Linux `long double` is the `double` of the machine
-//! where C has a wider type: [`classify`] and [`signature`] give every
-//! signature with one the reason of [`long_double_refused`], so that calls
-//! of other modules with one are refused, and [`va_arg_refused`] refuses
-//! `va_arg` of one. Windows and macOS on Apple Silicon have the 64-bit type,
-//! as RYVEX.
+//! On x86-64 and i686 Linux ([`x87_long_double`]) it is the 80-bit extended
+//! type of x87, 16 bytes aligned to 16 on x86-64 and 12 aligned to 4 on
+//! i686, two values in the IR as well: an `i64` of the significand (with
+//! its integer bit) and one of the sign and the exponent (an `i32` on
+//! i686), the padding after them unread.
+//!
+//! - x86-64 (System V): of the classes X87 and X87UP, always in memory: on
+//!   the stack at a multiple of 16 bytes, whatever registers are left
+//!   (the signature fills them so); a variable one too, which `va_arg`
+//!   reads from the overflow area. A structure that holds one is of the
+//!   class MEMORY: on the stack at a multiple of 16 bytes, returned through
+//!   the address the caller gives, but a structure of a lone one, which is
+//!   returned as its member.
+//! - i686: its 12 bytes on the stack, as any argument.
+//! - The result is in st0 ([`Class::X87`]): the function of the IR returns
+//!   nothing, loads the value just before it returns (a call of
+//!   `__ryvex_x87_return`, with its address), and the caller stores it just
+//!   after the call (`__ryvex_x87_result`); the backends add those
+//!   functions, with those of its arithmetic ([`ryvex_codegen::x87`]).
+//!
+//! Windows has the 64-bit type, as do macOS on Apple Silicon and, in RYVEX,
+//! macOS on x86-64 (see [`long_double_refused`]).
 
 use crate::types::{IntKind, Type, Types};
 use ryvex_codegen::{Abi, Arch, Os, Target};
@@ -487,26 +504,32 @@ impl Conv {
     }
 }
 
+/// Whether `long double` is the 80-bit extended type of x87 in RYVEX, as
+/// in the C convention of the target: x86-64 and i686 Linux (see the
+/// module). macOS on x86-64 has it too in C, where RYVEX keeps the 64-bit
+/// `double` (see [`long_double_refused`]).
+pub fn x87_long_double(target: Target) -> bool {
+    matches!((target.arch, target.os), (Arch::X86_64 | Arch::I686, Os::Linux))
+}
+
 /// Why a `long double` does not cross a call as the C convention of a
 /// target has it, where RYVEX has the 64-bit `double` for it and the C
-/// compilers of the system another type: on Linux, x86-64 and i686 (the
-/// 80-bit type of x87). `None` where the two agree (Windows, macOS on
-/// Apple Silicon, ARMv7, big-endian PowerPC64 in ELFv2 as musl has it),
-/// where RYVEX has binary128 too (AArch64 and RISC-V 32 among them), and on
-/// s390x and PowerPC64 with glibc (little-endian, and big-endian in ELFv1),
-/// whose C library has the 64-bit type as an
-/// option it chooses when the compiler says so (its headers then call the
-/// functions for `double`, as with GCC's `-mlong-double-64`). macOS on
-/// x86-64 has the 80-bit type, but the headers of RYVEX give its functions
-/// for `long double` over those for `double`.
+/// compilers of the system another type. No target is left so: the two
+/// agree on Windows, macOS on Apple Silicon, ARMv7 and big-endian PowerPC64
+/// in ELFv2 (as musl has it); RYVEX has the type of C where it is binary128
+/// (RISC-V, LoongArch64, MIPS64, SPARC64, AArch64 Linux) and the 80-bit
+/// type of x87 (x86-64 and i686 Linux); s390x and PowerPC64 with glibc
+/// (little-endian, and big-endian in ELFv1) have a C library that takes
+/// the 64-bit type as an option it chooses when the compiler says so (its
+/// headers then call the functions for `double`, as with GCC's
+/// `-mlong-double-64`); macOS on x86-64 has the 80-bit type in C, but the
+/// headers of RYVEX give its functions for `long double` over those for
+/// `double`. A target whose C library has no such option would name
+/// itself here: its calls of other modules that pass or return a `long
+/// double` are then refused, and `va_arg` of one.
 pub fn long_double_refused(target: Target) -> Option<&'static str> {
-    match (target.arch, target.os) {
-        (Arch::X86_64, Os::Linux) => Some("a long double (the 80-bit type of x87 in C, the 64-bit double in RYVEX)"),
-        (Arch::I686, Os::Linux) => {
-            Some("a long double (the 80-bit type of x87 in 12 bytes in C, the 64-bit double in RYVEX)")
-        }
-        _ => None,
-    }
+    let _ = target;
+    None
 }
 
 /// Whether a type has a `long double` in it.
@@ -557,6 +580,13 @@ pub enum Class {
     /// x86-64: an aggregate whole on the stack, as this number of `i64`
     /// values that hold its bytes 8 by 8 (see [`signature`]).
     Stack(u32),
+    /// A result in st0, the register of x87 (x86-64 and i686 Linux): a
+    /// `long double` of x87, and on x86-64 a structure that is one (one
+    /// member, an array or union of them). The IR has no such register:
+    /// the function returns nothing there, and the value goes through
+    /// memory and functions of the backend (see `long double` in the
+    /// module).
+    X87,
 }
 
 /// A C signature mapped onto the IR.
@@ -866,9 +896,11 @@ pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static st
         {
             None
         }
-        Conv::SysV | Conv::Aapcs64 if t.is_record() && types.align(t) > 8 => {
-            Some("a structure aligned to more than 8 bytes")
-        }
+        // x86-64: one aligned to 16 bytes is in the save area when it has
+        // every register it wants, else at a multiple of 16 bytes of the
+        // stack.
+        Conv::SysV if t.is_record() && types.align(t) > 16 => Some("a structure aligned to more than 16 bytes"),
+        Conv::Aapcs64 if t.is_record() && types.align(t) > 8 => Some("a structure aligned to more than 8 bytes"),
         _ => None,
     }
 }
@@ -947,16 +979,28 @@ pub fn quads(params: &[Type], ret: &Type, sig: &Sig, conv: Conv, types: &Types) 
 
 /// Whether the C convention passes an argument of this type whole on the
 /// stack, by value, where [`classify`] gives [`Class::Indirect`]: on x86-64
-/// the structures of the class MEMORY (more than 16 bytes, or with a member
-/// out of its alignment), aligned to at most 8 bytes, which [`signature`]
-/// passes as [`Class::Stack`]. The calls that give every register and stack
-/// word of a function with variable arguments put them there, and such a
-/// function reads them there.
+/// the structures of the class MEMORY (more than 16 bytes, with a member
+/// out of its alignment, or with a `long double` of x87), aligned to at
+/// most 16 bytes (at a multiple of 16 bytes of the stack then), which
+/// [`signature`] passes as [`Class::Stack`]. The calls that give every
+/// register and stack word of a function with variable arguments put them
+/// there, and such a function reads them there.
 pub fn whole_on_the_stack(t: &Type, conv: Conv, types: &Types) -> bool {
     conv == Conv::SysV
         && t.is_record()
-        && types.align(t) <= 8
+        && types.align(t) <= 16
         && matches!(classify(t, conv, types, Pass::Named).0, Class::Indirect)
+}
+
+/// x86-64: whether a structure of a `long double` of x87 is one as a
+/// result, in st0 ([`Class::X87`]): of 16 bytes, its scalars all `long
+/// double` (one member, an array of one, a union of them).
+fn x87_alone(t: &Type, types: &Types) -> bool {
+    let mut ls = vec![];
+    types.size(t) == 16
+        && leaves(t, 0, types, &mut ls).is_some()
+        && !ls.is_empty()
+        && ls.iter().all(|(l, o)| types.is_x87(l) && *o == 0)
 }
 
 /// The class of an aggregate argument or result on a target, and whether
@@ -980,7 +1024,16 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
     // as every aggregate of more than 8 bytes. Elsewhere its place in the
     // registers of the convention is not written; by the address of a copy,
     // a result in memory, as RYVEX alone has it.
-    if types.quad && has_long_double(t, types) {
+    // A `long double` of x87 in a structure: x86-64 has the class MEMORY
+    // for it, but a result that is one (st0, as one alone); i686 passes and
+    // returns it as any other.
+    if types.x87 && conv == Conv::SysV && has_long_double(t, types) {
+        return match pass {
+            Pass::Result if x87_alone(t, types) => (Class::X87, None),
+            _ => (Class::Indirect, None),
+        };
+    }
+    if types.quad && !types.x87 && has_long_double(t, types) {
         return match conv {
             Conv::Aapcs64 => match quad_members(t, conv, types) as u32 {
                 0 if size > 16 => (Class::Indirect, None),
@@ -1189,10 +1242,10 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             // The class MEMORY: whole on the stack as an argument, which
             // [`signature`] does for those aligned to at most 8 bytes.
             if size > 16 || packed {
-                return if ret || types.align(t) <= 8 {
+                return if ret || types.align(t) <= 16 {
                     (Class::Indirect, None)
                 } else {
-                    let why = "a structure of the class MEMORY aligned to more than 8 bytes passed by value on x86-64";
+                    let why = "a structure of the class MEMORY aligned to more than 16 bytes passed by value on x86-64";
                     (Class::Indirect, Some(why.into()))
                 };
             }
@@ -1378,6 +1431,7 @@ fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Op
         Type::Void => (Class::Ignore, None),
         Type::Record(_) | Type::Array(..) => aggregate(t, conv, types, pass),
         t if t.is_int128() => int128(conv, pass),
+        t if types.is_x87(t) => x87(conv, pass),
         t if types.is_quad(t) => quad(conv, pass),
         t => (Class::Scalar(scalar_for(t, conv)), None),
     }
@@ -1396,6 +1450,19 @@ fn quad(conv: Conv, pass: Pass) -> (Class, Option<String>) {
     let floats = matches!(conv, Conv::N64 | Conv::V9) && pass != Pass::Variable || conv == Conv::Aapcs64;
     let t = if floats { T::F64 } else { T::I64 };
     (Class::Pieces(vec![(t, 0), (t, 8)]), None)
+}
+
+/// The class of a `long double` of x87: in st0 as a result; as an
+/// argument the 10 bytes of its value and the padding after them, in two
+/// `i64` on x86-64 (where [`signature`] puts them on the stack at a
+/// multiple of 16 bytes), in an `i64` and an `i32` on i686 (12 bytes of
+/// the stack).
+fn x87(conv: Conv, pass: Pass) -> (Class, Option<String>) {
+    match (conv, pass) {
+        (_, Pass::Result) => (Class::X87, None),
+        (Conv::I386, _) => (Class::Pieces(vec![(T::I64, 0), (T::I32, 8)]), None),
+        _ => (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None),
+    }
 }
 
 /// The class of an `__int128`: by the address of a copy on s390x, and as
@@ -1470,6 +1537,7 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
         // in v0 to v3: the IR has that many results there.
         Class::Pieces(p) => (Some(p[0].0), p[1..].iter().map(|x| x.0).collect()),
         Class::Indirect | Class::Narrow(_) | Class::Right(_) | Class::Stack(_) => (Some(T::Ptr), vec![]),
+        Class::X87 => (None, vec![]),
     };
     let (gprs, fprs) = arg_regs(conv);
     // The hidden pointer takes the first integer register, but x8 on AArch64.
@@ -1482,8 +1550,9 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
     for p in params {
         let (mut c, mut w) = classify(p, conv, types, Pass::Named);
         // x86-64: a structure of the class MEMORY, or one whose pieces do
-        // not all find a register of their kinds, whole on the stack.
-        if conv == Conv::SysV && types.align(p) <= 8 && p.is_record() {
+        // not all find a register of their kinds, whole on the stack (at a
+        // multiple of 16 bytes when it is aligned to 16).
+        if conv == Conv::SysV && types.align(p) <= 16 && p.is_record() {
             let whole = match &c {
                 Class::Indirect => true,
                 Class::Pieces(pieces) => {
@@ -1553,6 +1622,12 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
             // x86-64: an `__int128` that does not find two registers goes
             // whole to the stack, and leaves them to the later arguments
             // ([`sysv_int128_order`]).
+            // x86-64: a `long double` of x87, whole on the stack at a
+            // multiple of 16 bytes (the class X87 of an argument).
+            Class::Pieces(pieces) if conv == Conv::SysV && types.is_x87(p) => {
+                ir_params.extend(pieces.iter().map(|x| x.0));
+                wide_on_stack = true;
+            }
             Class::Pieces(pieces) if conv == Conv::SysV && p.is_int128() => {
                 ir_params.extend(pieces.iter().map(|x| x.0));
                 if ni + 2 <= gprs {
@@ -1582,6 +1657,7 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
                     *n += 1;
                 }
             }
+            Class::X87 => unreachable!("a result only"),
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => {
                 ir_params.push(T::Ptr);
                 if ni >= gprs {
@@ -1610,21 +1686,22 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
         stack_bytes: 0,
     };
     if wide_on_stack {
-        sysv_order(params, &mut sig);
+        sysv_order(params, types, &mut sig);
     }
     sig
 }
 
 /// x86-64: an `__int128` that does not find two integer registers is
-/// whole on the stack, at a multiple of 16 bytes, and so is a structure of
-/// [`Class::Stack`], at a multiple of 8; the registers left go to the later
+/// whole on the stack, at a multiple of 16 bytes, and so is a `long double`
+/// of x87, always, and a structure of [`Class::Stack`], at a multiple of 8
+/// (16 for one aligned to 16); the registers left go to the later
 /// arguments. The backend gives the registers to the values in order, then
 /// the stack: the values are put in another order ([`Sig::order`]), those
 /// in registers first, then values the callee ignores ([`Sig::pads`]) in
 /// the integer registers no argument takes, then those on the stack in
 /// their order there, with a value the callee ignores in the hole before
-/// such an `__int128`.
-fn sysv_order(params: &[Type], sig: &mut Sig) {
+/// such a value aligned to 16 bytes.
+fn sysv_order(params: &[Type], types: &Types, sig: &mut Sig) {
     /// Where a value goes: the rank of its place, then its index.
     const REGISTER: usize = 0;
     const FILL: usize = 1;
@@ -1647,14 +1724,15 @@ fn sysv_order(params: &[Type], sig: &mut Sig) {
             Class::Pieces(pieces) => pieces.iter().map(|x| x.0).collect(),
             Class::Stack(words) => vec![T::I64; *words as usize],
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => vec![T::Ptr],
+            Class::X87 => vec![],
         };
-        let whole = matches!(c, Class::Stack(_)) || p.is_int128() && ni + 2 > gprs;
+        let whole = matches!(c, Class::Stack(_)) || p.is_int128() && ni + 2 > gprs || types.is_x87(p);
         if whole {
             if fill_at.is_none() {
                 fill_at = Some(i);
                 fill_index = values.len();
             }
-            if p.is_int128() && ns % 2 == 1 {
+            if types.align(p) == 16 && ns % 2 == 1 {
                 pads[i].push(T::I64);
                 values.push((T::I64, (STACK, ns)));
                 ns += 1;
@@ -1915,7 +1993,7 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
             }
         }
         match &c {
-            Class::Ignore => {}
+            Class::Ignore | Class::X87 => {}
             Class::Scalar(t) => ir.push(*t),
             Class::Pieces(pieces) => ir.extend(pieces.iter().map(|x| x.0)),
             Class::Narrow(_) | Class::Right(_) => ir.push(T::I64),
@@ -1985,6 +2063,7 @@ fn result(ret: &Type, conv: Conv, types: &Types) -> (Class, Option<T>, Vec<T>) {
         }
         Class::Right(n) => (Class::Right(n), Some(T::I64), vec![]),
         Class::Indirect | Class::Narrow(_) | Class::Stack(_) => (Class::Indirect, Some(T::Ptr), vec![]),
+        Class::X87 => (Class::X87, None, vec![]),
     }
 }
 
@@ -2150,7 +2229,7 @@ fn signature_ilp32d(params: &[Type], ret: &Type, types: &Types, named: Option<us
             }
         }
         let values: Vec<T> = match &c {
-            Class::Ignore => vec![],
+            Class::Ignore | Class::X87 => vec![],
             Class::Scalar(t) if variable && t.is_float() => vec![if *t == T::F32 { T::I32 } else { T::I64 }],
             Class::Scalar(t) => vec![*t],
             Class::Pieces(pieces) => pieces.iter().map(|x| x.0).collect(),
@@ -2643,7 +2722,7 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
     for p in params {
         let c = classify(p, Conv::Win64, types, Pass::Named).0;
         match &c {
-            Class::Ignore => {}
+            Class::Ignore | Class::X87 => {}
             Class::Scalar(t) => ir_params.push(*t),
             Class::Pieces(_) => ir_params.push(T::I64),
             Class::Stack(words) => ir_params.extend(std::iter::repeat_n(T::I64, *words as usize)),
@@ -2684,7 +2763,7 @@ fn signature_win_arm64_variadic(params: &[Type], ret: &Type, types: &Types) -> S
         sig.ir_params.extend(&pad);
         pads.push(pad);
         match &c {
-            Class::Ignore => {}
+            Class::Ignore | Class::X87 => {}
             Class::Scalar(t) => sig.ir_params.push(if t.is_float() { T::I64 } else { *t }),
             Class::Pieces(pieces) => sig.ir_params.extend(pieces.iter().map(|_| T::I64)),
             Class::Stack(words) => sig.ir_params.extend(std::iter::repeat_n(T::I64, *words as usize)),
@@ -2730,7 +2809,7 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
         let on_stack = |stack: &mut u32, t: T| *stack = stack.next_multiple_of(t.bytes()) + t.bytes();
         let mut in_regs = true;
         match &mut c {
-            Class::Ignore => {}
+            Class::Ignore | Class::X87 => {}
             // A variable argument: 8 bytes of stack.
             Class::Scalar(t) if variable => {
                 if !t.is_float() && *t != T::Ptr {
@@ -2781,12 +2860,12 @@ fn signature_apple64(params: &[Type], ret: &Type, types: &Types, named: Option<u
                 Class::Pieces(pieces) => pieces.iter().for_each(|x| on_stack(&mut stack, x.0)),
                 Class::Stack(words) => (0..*words).for_each(|_| on_stack(&mut stack, T::I64)),
                 Class::Indirect | Class::Narrow(_) | Class::Right(_) => on_stack(&mut stack, T::Ptr),
-                Class::Ignore => {}
+                Class::Ignore | Class::X87 => {}
             }
         }
         ir_params.extend(&pad);
         match &c {
-            Class::Ignore => {}
+            Class::Ignore | Class::X87 => {}
             Class::Scalar(t) => ir_params.push(*t),
             Class::Pieces(pieces) => ir_params.extend(pieces.iter().map(|x| x.0)),
             Class::Stack(words) => ir_params.extend(std::iter::repeat_n(T::I64, *words as usize)),
@@ -2919,6 +2998,16 @@ impl Slots {
     pub fn stack(&mut self, n: usize) -> usize {
         self.words += n;
         self.words - n
+    }
+
+    /// Takes `n` words of the stack, from a multiple of 16 bytes with
+    /// `even` (x86-64: a value aligned to 16 bytes, a `long double` of x87
+    /// or a structure).
+    pub fn stack_from(&mut self, n: usize, even: bool) -> usize {
+        if even {
+            self.words = self.words.next_multiple_of(2);
+        }
+        self.stack(n)
     }
 
     /// The integer registers, float registers and words of the stack taken.
