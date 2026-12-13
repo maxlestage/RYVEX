@@ -1571,7 +1571,7 @@ impl Parser {
                 return err(ploc, format!("parameter of incomplete type '{}'", self.types.name(&pty)));
             }
             let pname = pname.unwrap_or_else(|| "".into());
-            let id = self.add_local(pname.clone(), pty.clone(), 1, volatile);
+            let id = self.add_local(pname.clone(), pty.clone(), 1, volatile, ploc);
             if !pname.is_empty() {
                 self.declare(pname, Sym::Local(id, pty));
             }
@@ -1600,9 +1600,9 @@ impl Parser {
         Ok(())
     }
 
-    fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64, volatile: bool) -> u32 {
+    fn add_local(&mut self, name: Rc<str>, ty: Type, align: u64, volatile: bool, loc: Loc) -> u32 {
         let ctx = self.fctx.as_mut().expect("in a function");
-        ctx.locals.push(Local { name, ty, align, volatile });
+        ctx.locals.push(Local { name, ty, align, volatile, loc });
         ctx.locals.len() as u32 - 1
     }
 
@@ -1711,7 +1711,7 @@ impl Parser {
                 if d.ty.is_void() {
                     return err(loc, format!("variable '{name}' declared void"));
                 }
-                let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile);
+                let id = self.add_local(name.clone(), d.ty.clone(), align.max(1), d.quals.volatile, loc);
                 self.declare(name.clone(), Sym::Local(id, d.ty.clone()));
                 let init = if self.eat("=") {
                     let (init, ty) = self.initializer(d.ty.clone())?;

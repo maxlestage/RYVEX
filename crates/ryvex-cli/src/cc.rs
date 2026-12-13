@@ -201,6 +201,16 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             ));
         }
     }
+    // -g: the objects get the lines and the variables of the sources, where
+    // the backend tells where they are.
+    let debug = line.debug && crate::cdebug::supported(target);
+    if debug && line.stage == Stage::Link && (Some(opts.arch) != Arch::host() || Os::host() != Some(Os::Linux)) {
+        return Err(format!(
+            "-g: the executable is linked by the C compiler of this system, for its own architecture: for {}, \
+             compile with -c and link the object",
+            target.name()
+        ));
+    }
     let last = sources.len() - 1;
     // The objects of the C files of a program the system links.
     let mut objects = vec![];
@@ -211,7 +221,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         let mut incremental = Incremental::open(build, policy, opening);
         let mut said = vec![];
         let mut files = vec![];
-        let (mut compiled, key) = match front_end(source, opts, &mut incremental, &mut said, &mut files) {
+        let (mut compiled, key, info) = match front_end(source, opts, &mut incremental, &mut said, &mut files, debug) {
             Ok(c) => c,
             Err(diags) => {
                 eprintln!("{diags}");
@@ -235,8 +245,9 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
             // Checked: nothing is written.
         } else {
             optimize(&mut compiled, key.as_deref(), opts, &mut incremental);
+            let debug = info.as_ref().map(|i| (i, opts.opt != ryvex_opt::Level::O0));
             if system_link {
-                objects.push(object_of(&compiled, target, &incremental)?);
+                objects.push(object_of(&compiled, target, &incremental, debug)?);
             } else {
                 let object = line.stage == Stage::Object;
                 let default = match (object, target.os) {
@@ -248,8 +259,15 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                 if object {
                     rule_target = out.clone();
                 }
-                let unit =
-                    Unit { file: &name, compiled: &compiled, target, object, imports: &line.imports, link: &link };
+                let unit = Unit {
+                    file: &name,
+                    compiled: &compiled,
+                    target,
+                    object,
+                    imports: &line.imports,
+                    link: &link,
+                    debug,
+                };
                 unit.write(&out, &incremental)?;
             }
         }
@@ -403,23 +421,34 @@ const FRONT_END: &str = "c-front-end";
 /// options of the preprocessor, and the files it read.
 const SOURCES: &str = "c-sources";
 
+/// What the front-end gives: the unit, its key in the store, and its
+/// debugging information with `-g`.
+type FrontEnd = (ryvex_c::Compiled, Option<Vec<u8>>, Option<ryvex_c::debug::UnitDebug>);
+
 /// Preprocesses a C file (always: it reads the headers, whose edits change
 /// the unit) and parses and lowers it, unless an earlier build kept the
 /// module of the same preprocessed unit for the same target. With
 /// `--explain`, `said` gets what changed in the sources since the last
-/// build.
+/// build. With `debug` (`-g`), the debugging information of the unit too:
+/// the places of the tokens are part of it, and the key of the unit leaves
+/// them out, so nothing is kept or reused.
 fn front_end(
     source: &Source,
     opts: &ryvex_c::Options,
     incremental: &mut Incremental,
     said: &mut Vec<String>,
     files: &mut Vec<(String, PathBuf)>,
-) -> Result<(ryvex_c::Compiled, Option<Vec<u8>>), ryvex_c::Diagnostics> {
+    debug: bool,
+) -> Result<FrontEnd, ryvex_c::Diagnostics> {
     let pre = match source {
         Source::File(file) => ryvex_c::preprocess_unit(file, opts)?,
         Source::Stdin(text) => ryvex_c::preprocess_unit_str("<stdin>", text, opts)?,
     };
     *files = unit_files(&pre);
+    if debug {
+        let (compiled, info) = ryvex_c::lower_debug(pre)?;
+        return Ok((compiled, None, Some(info)));
+    }
     if incremental.keeps() || incremental.explains() {
         let now = Sources::of(&pre, opts);
         if incremental.explains() {
@@ -429,7 +458,7 @@ fn front_end(
         incremental.keep_record(SOURCES, &now.to_bytes());
     }
     if !incremental.keeps() {
-        return Ok((ryvex_c::lower(pre)?, None));
+        return Ok((ryvex_c::lower(pre)?, None, None));
     }
     // The tokens are hashed once: the keys of the unit hold their digest.
     let key = reuse::key(&[&pre.key()]).into_bytes();
@@ -437,12 +466,12 @@ fn front_end(
         && let Some(compiled) = decode_unit(&bytes)
     {
         incremental.front_end(true);
-        return Ok((compiled, Some(key)));
+        return Ok((compiled, Some(key), None));
     }
     let compiled = ryvex_c::lower(pre)?;
     incremental.keep(FRONT_END, &[&key], &encode_unit(&compiled), &source.name());
     incremental.front_end(false);
-    Ok((compiled, Some(key)))
+    Ok((compiled, Some(key), None))
 }
 
 /// What the optimizer made of the module of a unit: kept whole under the
@@ -567,9 +596,21 @@ impl Sources {
     }
 }
 
+/// What `-g` writes in an object: the debugging information of the unit,
+/// and whether the optimizer changed its module.
+type Debug<'a> = Option<(&'a ryvex_c::debug::UnitDebug, bool)>;
+
 /// The object of one unit of a program of several files, for the system
 /// C compiler to link.
-fn object_of(c: &ryvex_c::Compiled, target: Target, incremental: &Incremental) -> Result<Vec<u8>, String> {
+fn object_of(
+    c: &ryvex_c::Compiled,
+    target: Target,
+    incremental: &Incremental,
+    debug: Debug,
+) -> Result<Vec<u8>, String> {
+    if let Some((info, optimized)) = debug {
+        return crate::cdebug::object(c, info, target, optimized);
+    }
     let m = &c.module;
     incremental.run(|| crate::targets::compile_for(m, target, true)).map_err(|e| e.0)
 }
@@ -582,6 +623,7 @@ struct Unit<'a> {
     object: bool,
     imports: &'a [(String, Vec<String>)],
     link: &'a Option<crate::linkopt::Request>,
+    debug: Debug<'a>,
 }
 
 impl Unit<'_> {
@@ -616,7 +658,16 @@ impl Unit<'_> {
             if link.as_ref().is_some_and(|r| r.direct) {
                 crate::linkopt::refuse(link, "-c writes an object for another linker")?;
             }
-            write(object_of(compiled, target, incremental)?)?;
+            write(object_of(compiled, target, incremental, self.debug)?)?;
+        } else if self.debug.is_some() {
+            // The system links the object and its debugging information.
+            if link.as_ref().is_some_and(|r| r.direct) {
+                crate::linkopt::refuse(link, "with -g, the executable is linked by the system C compiler")?;
+            }
+            let object = object_of(compiled, target, incremental, self.debug)?;
+            let wl: Vec<&str> = link.iter().flat_map(|r| r.wl.iter().map(String::as_str)).collect();
+            let flags: Vec<&str> = wl.into_iter().chain(["-no-pie", "-lm"]).collect();
+            crate::ir::link_objects(&[object], &driver::system_cc(), &flags, out)?;
         } else if ryvex_c::is_freestanding(module) {
             // Nothing from the C library: RYVEX writes a static executable alone.
             let compile = || crate::targets::compile_for(module, target, false).map_err(|e| e.0);

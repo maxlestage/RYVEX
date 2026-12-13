@@ -368,6 +368,9 @@ fn write_elf(
 fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
     Ok(match (arch, kind) {
         (Arch::X86_64, RelocKind::Abs64) => 1,
+        // R_X86_64_32: the offsets of the debugging information in its
+        // sections.
+        (Arch::X86_64, RelocKind::Abs32) => 10,
         // R_X86_64_PLT32 for functions, R_X86_64_PC32 for data.
         (Arch::X86_64, RelocKind::Call32) => 4,
         (Arch::X86_64, RelocKind::PcRel32) => {
@@ -380,6 +383,7 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_AARCH64_PREL32, in data.
         (Arch::Aarch64, RelocKind::PcRel32) => 261,
         (Arch::Aarch64, RelocKind::Abs64) => 257,
+        (Arch::Aarch64, RelocKind::Abs32) => 258,
         (Arch::Aarch64, RelocKind::A64Call26) => 283,
         (Arch::Aarch64, RelocKind::A64AdrPage21) => 275,
         (Arch::Aarch64, RelocKind::A64AddLo12) => 277,
@@ -831,7 +835,8 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         .map(|(k, s)| (s.name.clone(), first_named as u32 + k as u32, std::mem::take(&mut s.rela)))
         .collect();
     for s in named {
-        let flags = SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 };
+        // The debugging information is not loaded with the program.
+        let flags = if s.name.starts_with(".debug_") { 0 } else { SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 } };
         if arch == Arch::Armv7 && s.name == crate::unwind::ARM_EXIDX {
             // The index of the unwinding tables of ARM: its entries follow
             // the order of the code of `.text`, which the linker keeps

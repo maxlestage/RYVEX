@@ -7,6 +7,7 @@
 
 mod abi;
 mod cc;
+mod cdebug;
 mod compiler;
 mod counters;
 mod dist;

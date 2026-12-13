@@ -502,7 +502,7 @@ impl Parser {
             self.globals.insert(sym.clone(), GlobalState { index: self.unit.globals.len() - 1, defined: true });
             return Ok(mk(ExprKind::Global(sym), ty, loc));
         }
-        let id = self.add_local(".compound".into(), ty.clone(), 1, false);
+        let id = self.add_local(".compound".into(), ty.clone(), 1, false, loc);
         let (init, ty) = self.initializer(ty)?;
         self.fctx().locals[id as usize].ty = ty.clone();
         Ok(mk(ExprKind::CompoundLocal(id, Box::new(init)), ty, loc))

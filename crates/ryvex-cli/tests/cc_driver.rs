@@ -4,7 +4,8 @@
 //! static library made with `ar`, the rules of the headers written by the
 //! compiler) is built by RYVEX and by the system's C compiler, and the
 //! programs agree; then the options one by one: what they do, and what is
-//! refused with its name.
+//! refused with its name. `-g` is read by gdb or lldb when one is
+//! installed.
 //!
 //! With `RYVEX_TOOLCHAIN_SRC` naming a directory that holds the sources of
 //! real projects (zlib, `zlib-*`; Lua 5.4, `lua-5.4*`, with its tests
@@ -490,5 +491,127 @@ fn real_projects_from_ryvex_toolchain_src() {
             assert!(out.status.success() && log.contains("final OK"), "Lua by {cc}: {log}");
             eprintln!("Lua built by {cc}: its test suite passes ({files} files)");
         }
+    }
+}
+
+/// Whether a debugger runs here: gdb, else lldb.
+fn debugger() -> Option<&'static str> {
+    ["gdb", "lldb"].into_iter().find(|d| Command::new(d).arg("--version").output().is_ok_and(|o| o.status.success()))
+}
+
+/// `-g`: the objects of x86-64 Linux get the DWARF of their lines, their
+/// functions, the parameters and variables of each in its frame, the
+/// variables of the unit and their C types; a debugger stops on a line of
+/// a C file, prints the variables and the backtrace, with an object made
+/// with `-c` and a file compiled and linked at once, a function of a header
+/// on the lines of the header.
+#[test]
+fn debugging_information_with_g() {
+    if !can_build() || std::env::consts::ARCH != "x86_64" {
+        return;
+    }
+    let dir = TempDir::new("g");
+    dir.write(
+        "inc/util.h",
+        "static inline int twice(int x)\n{\n    int t = x + x;\n    return t;\n}\nint sum(const int *a, int n);\n",
+    );
+    dir.write(
+        "sum.c",
+        "#include \"inc/util.h\"\n\
+         static int square(int v)\n{\n    int r = v * v;\n    return r;\n}\n\
+         int sum(const int *a, int n)\n{\n    int s = 0;\n    for (int i = 0; i < n; i++) {\n        \
+         s += square(a[i]);\n    }\n    return twice(s);\n}\n",
+    );
+    dir.write(
+        "main.c",
+        "#include <stdio.h>\n#include \"inc/util.h\"\n\
+         struct point { int x; int y; };\n\
+         struct node { struct node *next; double value; unsigned flags : 3; char name[8]; };\n\
+         long total = 5;\n\
+         int main(int argc, char **argv)\n{\n    int nums[4] = {1, 2, 3, 4};\n    \
+         struct point p = {3, 4};\n    struct node nd = {0, 2.5, 5, \"abc\"};\n    static int calls;\n    \
+         calls++;\n    int s = sum(nums, 4);\n    total += s + p.x + nd.flags;\n    \
+         printf(\"%d %ld %s\\n\", s, total, argv[0] + argc - argc);\n    return 0;\n}\n",
+    );
+    done(&dir, &["-g", "-c", "sum.c", "-o", "sum.o"]);
+    // The sections, and the lines of the object, from the start of each
+    // function (the linker gives the addresses).
+    let object = std::fs::read(dir.path("sum.o")).unwrap();
+    for name in [".debug_info", ".debug_abbrev", ".debug_line", ".debug_str", ".debug_line_str"] {
+        let section = ryvex_codegen::elf::section(&object, name).unwrap();
+        assert!(section.is_some_and(|s| !s.is_empty()), "{name}");
+    }
+    // Without -g, none.
+    done(&dir, &["-c", "sum.c", "-o", "plain.o"]);
+    let plain = std::fs::read(dir.path("plain.o")).unwrap();
+    assert!(ryvex_codegen::elf::section(&plain, ".debug_info").unwrap().is_none());
+    done(&dir, &["-g", "main.c", "sum.o", "-o", "prog"]);
+    let (code, out) = run(&dir, "prog");
+    assert_eq!(code, 0);
+    assert!(out.starts_with("60 73 "), "{out}");
+    let Some(debugger) = debugger() else {
+        eprintln!("skipped: no gdb or lldb to read the debugging information with");
+        return;
+    };
+    let commands: &[&str] = if debugger == "gdb" {
+        &[
+            "break sum.c:11",
+            "run",
+            "info locals",
+            "print a[2]",
+            "break twice",
+            "delete 1",
+            "continue",
+            "bt",
+            "info locals",
+            "up 2",
+            "print nums",
+            "print p",
+            "print nd",
+            "print calls",
+            "print total",
+            "ptype nd",
+        ]
+    } else {
+        &[
+            "breakpoint set --file sum.c --line 11",
+            "run",
+            "frame variable",
+            "breakpoint delete 1",
+            "breakpoint set --name twice",
+            "continue",
+            "bt",
+            "frame variable",
+            "up 2",
+            "frame variable nums p nd",
+        ]
+    };
+    let mut cmd = Command::new(debugger);
+    cmd.arg("--batch");
+    for c in commands {
+        cmd.arg(if debugger == "gdb" { "-ex" } else { "-o" }).arg(c);
+    }
+    let out = cmd.arg(dir.path("prog")).current_dir(&dir.0).stdin(Stdio::null()).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    // A container may refuse to trace processes: then nothing stops.
+    if !text.contains("sum.c:11") && (text.contains("ptrace") || text.contains("not permitted")) {
+        eprintln!("skipped: {debugger} cannot trace a process here: {text}");
+        return;
+    }
+    // Stopped on line 11 of sum.c, in sum, with its variables.
+    assert!(text.contains("sum.c:11"), "{text}");
+    assert!(text.contains("s = 0") && text.contains("i = 0"), "{text}");
+    // twice, on the lines of the header, called by sum, called by main.
+    assert!(text.contains("util.h:3"), "{text}");
+    assert!(text.contains("sum.c:13") && text.contains("main.c:13"), "{text}");
+    assert!(text.contains("x=30") || text.contains("x = 30"), "{text}");
+    // The variables of main, with their C types.
+    assert!(text.contains("{1, 2, 3, 4}") || text.contains("[3] = 4)"), "{text}");
+    assert!(text.contains("x = 3") && text.contains("y = 4"), "{text}");
+    assert!(text.contains("value = 2.5") && text.contains("flags = 5"), "{text}");
+    if debugger == "gdb" {
+        assert!(text.contains("$1 = 3"), "a[2]: {text}");
+        assert!(text.contains("unsigned int flags : 3;") && text.contains("char name[8];"), "{text}");
+        assert!(text.contains("= 1\n") && text.contains("= 5\n"), "calls, total: {text}");
     }
 }

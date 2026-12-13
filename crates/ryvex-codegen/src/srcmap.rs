@@ -64,6 +64,10 @@ pub struct FunctionMap {
     pub values: Vec<ValueRange>,
     /// How it makes its frame; none when the backend does not tell.
     pub frame: Option<FrameRules>,
+    /// The slots of its frame (the `slot` instructions of the IR) and where
+    /// each is over the whole body, after the prologue: a register plus an
+    /// offset ([`Loc::Mem`]). Empty when the backend does not tell.
+    pub slots: Vec<(Value, Loc)>,
 }
 
 /// The rules of call frame information of a function: each with the
@@ -145,6 +149,7 @@ pub struct Recorder {
     offsets: Vec<Vec<u32>>,
     values: Vec<ValueRange>,
     frame: Option<FrameRules>,
+    slots: Vec<(Value, Loc)>,
 }
 
 impl Default for Recorder {
@@ -156,7 +161,7 @@ impl Default for Recorder {
 impl Recorder {
     /// A recorder that keeps something only when maps are collected.
     pub fn new() -> Recorder {
-        Recorder { on: active(), places: vec![], offsets: vec![], values: vec![], frame: None }
+        Recorder { on: active(), places: vec![], offsets: vec![], values: vec![], frame: None, slots: vec![] }
     }
 
     /// Instruction `i` of `block` starts at `offset` in the code; with `i`
@@ -307,6 +312,15 @@ impl Recorder {
         }
     }
 
+    /// Where the slots of the frame are: each value of a `slot` instruction
+    /// of the IR, and the place of the memory it names (a register that
+    /// does not change after the prologue, plus an offset).
+    pub fn slots(&mut self, slots: impl IntoIterator<Item = (Value, Loc)>) {
+        if self.on {
+            self.slots.extend(slots);
+        }
+    }
+
     /// Gives the map of the function named `name`, of `size` bytes, to
     /// whoever collects them.
     pub fn report(mut self, name: &str, size: usize) {
@@ -321,8 +335,14 @@ impl Recorder {
             u.finish(size);
             FrameRules { arch: f.arch, rules: u.cfi }
         });
-        let map =
-            FunctionMap { name: name.to_string(), size: size as u32, places: self.places, values: self.values, frame };
+        let map = FunctionMap {
+            name: name.to_string(),
+            size: size as u32,
+            places: self.places,
+            values: self.values,
+            frame,
+            slots: self.slots,
+        };
         COLLECTED.with(|c| {
             if let Some(maps) = c.borrow_mut().as_mut() {
                 maps.push(map);

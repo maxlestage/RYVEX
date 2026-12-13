@@ -109,7 +109,9 @@
 //! arguments of a call promoted to `int` or `double` and converted to the
 //! declared types on entry. A call of a function never declared declares
 //! it `extern int f()`, as C89 and GCC up to 13 do (a builtin aside,
-//! `__builtin_...`, which stays an error).
+//! `__builtin_...`, which stays an error). [`debug`] gives, with
+//! [`lower_debug`], what `cc -g` writes: the line of each instruction and
+//! the variables of each function.
 //!
 //! Not supported, with an error: variable length arrays, `_Complex`,
 //! `_Atomic`, inline assembly; `va_arg` of a structure on x86-64, AArch64
@@ -122,6 +124,7 @@ pub mod abi;
 pub mod ast;
 pub mod codegen;
 pub mod consteval;
+pub mod debug;
 pub mod diag;
 pub mod lex;
 pub mod parse;
@@ -481,8 +484,15 @@ fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::So
 /// uses (the `static` functions and variables of the headers first) is
 /// removed, at every level: the module is as [`optimize_unit`] takes it.
 pub fn lower(p: Preprocessed) -> Result<Compiled, Diagnostics> {
+    lower_debug(p).map(|(c, _)| c)
+}
+
+/// [`lower`], with what a debugger needs of the unit (`cc -g`): the lines of
+/// the code of each function as lowered (before the optimizer, which keeps
+/// none of them) and its variables.
+pub fn lower_debug(p: Preprocessed) -> Result<(Compiled, debug::UnitDebug), Diagnostics> {
     let (unit, conv, map) = parse_preprocessed(p)?;
-    let (mut module, variadic) = match codegen::generate_for(&unit, conv) {
+    let (mut module, variadic, lines) = match codegen::generate_with_lines(&unit, conv) {
         Ok(m) => m,
         Err(e) => return Err(Diagnostics::single(e.render(&map))),
     };
@@ -496,7 +506,8 @@ pub fn lower(p: Preprocessed) -> Result<Compiled, Diagnostics> {
     // those of the headers first, are not compiled further, and what only
     // they call is not asked of the C library.
     ryvex_opt::globaldce::run(&mut module);
-    Ok(Compiled { module, variadic })
+    let info = debug::of_unit(&unit, &map, &module, lines);
+    Ok((Compiled { module, variadic }, info))
 }
 
 /// The last step of [`compile_unit`]: the optimizer, at the level of the

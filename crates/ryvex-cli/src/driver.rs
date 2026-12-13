@@ -36,7 +36,11 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    language is C17 whatever the standard); C23 is refused
   -O0, -O1, -O, -Og    RYVEX's -O1;   -O2, -O3, -Os, -Oz, -Ofast   its -O2
                    (-Ofast without fast math: the results are those of -O2)
-  -g...            accepted: RYVEX writes no debugging information
+  -g, -g1...-g3, -ggdb, -gdwarf-N...
+                   DWARF in the objects on x86-64 Linux: the lines of the statements,
+                   and without the optimizer the parameters and variables of each
+                   function in its frame (-O1 and above: the lines of the calls);
+                   -g0 none; accepted with no effect on the other targets
   -w, -W..., -pedantic...  accepted: RYVEX gives errors, no warnings
   -fPIC, -fpic, -fPIE, -fpie
                    accepted for the objects of executables (linked without PIE):
@@ -147,6 +151,8 @@ pub struct Line {
     /// Line markers in the output of `-E` (not with `-P`).
     pub markers: bool,
     pub help: bool,
+    /// `-g`: debugging information in the objects (not with `-g0`).
+    pub debug: bool,
     /// `-dM` (with `-E`): the macros defined at the end, instead of the
     /// text.
     pub dump_macros: bool,
@@ -475,6 +481,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         verbose: false,
         markers: true,
         help: false,
+        debug: false,
         dump_macros: false,
     };
     let mut args: std::collections::VecDeque<String> = args.into();
@@ -588,7 +595,15 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     _ => return Err(format!("unknown option {a}")),
                 }
             }
-            _ if a.starts_with("-g") => {}
+            "-g0"
+            | "-ggdb0"
+            | "-gno-record-gcc-switches"
+            | "-grecord-gcc-switches"
+            | "-gno-column-info"
+            | "-gcolumn-info"
+            | "-gstrict-dwarf"
+            | "-gno-strict-dwarf" => line.debug &= !a.ends_with('0'),
+            _ if a.starts_with("-g") => line.debug = true,
             _ if a.starts_with("-Wl,") => line.inputs.push(Input::Link(a)),
             _ if a.starts_with("-Wp,") => {
                 // Options of the preprocessor: read as if given here; for
@@ -941,6 +956,18 @@ mod tests {
             assert!(parse(args(refused)).is_err(), "{refused:?}");
         }
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
+    }
+
+    #[test]
+    fn debugging_information() {
+        let debug = |a: &[&str]| parse(args(a)).unwrap().debug;
+        assert!(!debug(&["-c", "a.c"]) && debug(&["-c", "-g", "a.c"]));
+        for on in ["-g3", "-ggdb", "-ggdb3", "-gdwarf-4", "-gdwarf", "-g1"] {
+            assert!(debug(&[on, "-c", "a.c"]), "{on}");
+        }
+        assert!(!debug(&["-g", "-g0", "-c", "a.c"]) && !debug(&["-ggdb", "-ggdb0", "-c", "a.c"]));
+        assert!(debug(&["-g0", "-g", "-c", "a.c"]));
+        assert!(!debug(&["-gno-column-info", "-c", "a.c"]) && debug(&["-g", "-gcolumn-info", "-c", "a.c"]));
     }
 
     #[test]

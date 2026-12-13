@@ -161,6 +161,14 @@ fn compile_function_unwind(
         regalloc::Location::Slot(k) => Some(Loc::Mem(dwarf(RBP) as u16, frame.offset(FrameRef::Spill(k)))),
     });
     map.frame(Arch::X86_64, &asm.unwind.cfi);
+    // The slots, at their place below rbp.
+    map.slots(
+        lowered
+            .slot_values
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| (v, Loc::Mem(dwarf(RBP) as u16, frame.offset(FrameRef::Slot(k as u32))))),
+    );
     map.report(&f.name, asm.code.len());
     // The landing blocks, now that they have their place.
     let mut unwind = std::mem::take(&mut asm.unwind);

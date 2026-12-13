@@ -56,7 +56,31 @@ pub fn generate(unit: &Unit, arch: Arch) -> Result<Module> {
 /// name, with the number of values each call passes for the named
 /// parameters (see [`crate::Compiled::variadic`]).
 pub fn generate_for(unit: &Unit, conv: Conv) -> Result<(Module, Vec<(String, usize)>)> {
+    generate_with_lines(unit, conv).map(|(m, v, _)| (m, v))
+}
+
+/// The lines of the source of the code of a function as lowered: of each
+/// instruction, by the index of its value, and of the terminator of each
+/// block; 0 where none is known (the slots of the frame, the code no
+/// statement made).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lines {
+    pub insts: Vec<u32>,
+    pub terms: Vec<u32>,
+    /// The slot of the frame of each local of the definition (none for a
+    /// parameter received by the address of the caller's copy).
+    pub slots: Vec<Option<Value>>,
+}
+
+/// What [`generate_with_lines`] gives: the module, the calls of functions
+/// with variable arguments, and the lines of each definition.
+pub type Generated = (Module, Vec<(String, usize)>, Vec<Lines>);
+
+/// [`generate_for`], with the [`Lines`] of the function of each definition of
+/// the unit, in their order (the first functions of the module).
+pub fn generate_with_lines(unit: &Unit, conv: Conv) -> Result<Generated> {
     let mut module = Module::default();
+    let mut lines = vec![];
     let mut variadic = BTreeMap::new();
     let defined: HashSet<Rc<str>> = unit.functions.iter().map(|f| f.name.clone()).collect();
     for (i, s) in unit.strings.iter().enumerate() {
@@ -92,12 +116,18 @@ pub fn generate_for(unit: &Unit, conv: Conv) -> Result<(Module, Vec<(String, usi
                 helpers.push(*h);
             }
         }
+        let mut l = std::mem::take(&mut fg.lines);
+        l.insts.resize(fg.func.insts.len(), 0);
+        l.terms.resize(fg.func.blocks.len(), 0);
+        let f = &fg.func;
+        l.slots = fg.locals.iter().map(|&v| matches!(f.inst(v), Inst::Slot { .. }).then_some(v)).collect();
+        lines.push(l);
         module.functions.push(fg.func);
     }
     module.data.extend(extra);
     module.functions.extend(accesses.iter().map(|a| a.function()));
     module.functions.extend(helpers.iter().map(|h| h.function(&helper_name(*h), helper_name)));
-    Ok((module, variadic.into_iter().collect()))
+    Ok((module, variadic.into_iter().collect(), lines))
 }
 
 /// The `n` bytes of the low end of an integer in the memory of the target.
@@ -329,6 +359,11 @@ struct FnGen<'a> {
     accesses: Vec<Access>,
     /// The functions for `__int128` it calls.
     helpers: Vec<Helper>,
+    /// The line of the statement being lowered, in the file of the
+    /// function (0: none yet).
+    line: u32,
+    /// The lines of what was lowered.
+    lines: Lines,
 }
 
 impl Emit for FnGen<'_> {
@@ -394,6 +429,17 @@ impl<'a> FnGen<'a> {
             variadic: BTreeMap::new(),
             accesses: vec![],
             helpers: vec![],
+            line: 0,
+            lines: Lines::default(),
+        }
+    }
+
+    /// The code that follows comes from the line of `loc`, unless it is in
+    /// another file than the function (the debugger has the lines of the
+    /// file of each function only).
+    fn at(&mut self, loc: Loc) {
+        if loc.file == self.def.loc.file && loc.line > 0 {
+            self.line = loc.line;
         }
     }
 
@@ -402,6 +448,13 @@ impl<'a> FnGen<'a> {
     fn push(&mut self, inst: Inst, ty: Option<T>) -> Value {
         let v = self.func.add_inst(inst, ty);
         self.func.blocks[self.cur.index()].insts.push(v);
+        if self.line > 0 {
+            let lines = &mut self.lines.insts;
+            if lines.len() <= v.index() {
+                lines.resize(v.index() + 1, 0);
+            }
+            lines[v.index()] = self.line;
+        }
         v
     }
 
@@ -495,6 +548,13 @@ impl<'a> FnGen<'a> {
 
     /// Ends the current block; what follows goes to a block nothing reaches.
     fn term(&mut self, t: Term) {
+        if self.line > 0 {
+            let terms = &mut self.lines.terms;
+            if terms.len() <= self.cur.index() {
+                terms.resize(self.cur.index() + 1, 0);
+            }
+            terms[self.cur.index()] = self.line;
+        }
         self.func.blocks[self.cur.index()].term = t;
         self.cur = self.func.add_block();
     }
@@ -1140,6 +1200,8 @@ impl<'a> FnGen<'a> {
         let fty = def.ty.clone();
         let entry = self.func.add_block();
         self.cur = entry;
+        // The parameters are received on the line of the function.
+        self.at(def.loc);
         // Windows on ARM64 and ARMv7 pass the named parameters of a function
         // with variable arguments otherwise than those of the others.
         let all_integers = self.conv.variadic_all_integers() || self.conv.variadic_base();
@@ -1486,6 +1548,11 @@ impl<'a> FnGen<'a> {
 
     fn stmt(&mut self, s: &Stmt) -> Result<()> {
         match s {
+            Stmt::Expr(e) | Stmt::If(e, ..) | Stmt::Switch(e, ..) => self.at(e.loc),
+            Stmt::Return(_, loc) | Stmt::Goto(_, loc) => self.at(*loc),
+            _ => {}
+        }
+        match s {
             Stmt::Empty => {}
             Stmt::Expr(e) => {
                 self.expr(e)?;
@@ -1493,6 +1560,7 @@ impl<'a> FnGen<'a> {
             Stmt::Decl(items) => {
                 for (id, init) in items {
                     if let Some(init) = init {
+                        self.at(self.def.locals[*id as usize].loc);
                         let base = self.locals[*id as usize];
                         let local = &self.def.locals[*id as usize];
                         let ty = local.ty.clone();
@@ -1524,6 +1592,7 @@ impl<'a> FnGen<'a> {
             }
             Stmt::While(c, body) => {
                 let (head, bb, end) = (self.new_block(), self.new_block(), self.new_block());
+                self.at(c.loc);
                 self.enter(head);
                 self.cond_branch(c, bb, end)?;
                 self.switch_to(bb);
@@ -1535,6 +1604,7 @@ impl<'a> FnGen<'a> {
                 let (bb, test, end) = (self.new_block(), self.new_block(), self.new_block());
                 self.enter(bb);
                 self.loop_body(body, end, test)?;
+                self.at(c.loc);
                 self.enter(test);
                 self.cond_branch(c, bb, end)?;
                 self.switch_to(end);
@@ -1544,6 +1614,9 @@ impl<'a> FnGen<'a> {
                     self.stmt(i)?;
                 }
                 let (head, bb, next, end) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());
+                if let Some(c) = c {
+                    self.at(c.loc);
+                }
                 self.enter(head);
                 match c {
                     Some(c) => self.cond_branch(c, bb, end)?,
@@ -1551,6 +1624,9 @@ impl<'a> FnGen<'a> {
                 }
                 self.switch_to(bb);
                 self.loop_body(body, end, next)?;
+                if let Some(s) = step {
+                    self.at(s.loc);
+                }
                 self.enter(next);
                 if let Some(s) = step {
                     self.expr(s)?;

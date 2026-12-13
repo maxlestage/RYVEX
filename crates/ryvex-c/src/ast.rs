@@ -212,6 +212,8 @@ pub struct Local {
     pub ty: Type,
     pub align: u64,
     pub volatile: bool,
+    /// Where it is declared.
+    pub loc: Loc,
 }
 
 #[derive(Clone, Debug)]

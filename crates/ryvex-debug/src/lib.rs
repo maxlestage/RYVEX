@@ -1,6 +1,6 @@
 //! The RYVEX debugger.
 //!
-//! Two parts:
+//! Three parts:
 //!
 //! - [`Debugger`]: source-level debugging of a `.ry-ir` file on the reference
 //!   interpreter, driven by a line-oriented command protocol (`break`, `run`,
@@ -17,6 +17,10 @@
 //!   code each backend gives ([`ryvex_codegen::srcmap`]). The values of the
 //!   IR are variables: a debugger prints `v7` where it is, in a register
 //!   or a spill slot; the call frame information lets it find each caller.
+//! - [`object`]: DWARF 5 for the relocatable objects of a C compiler
+//!   (`ryvex cc -g`): the lines, the functions, their parameters and
+//!   variables, the variables of the unit and their C types, with the
+//!   relocations the linker of the system resolves.
 //!
 //! [`lines`] finds the line of every instruction in the text, which the parser
 //! of the IR does not keep.
@@ -26,6 +30,7 @@ pub mod elf;
 pub mod engine;
 pub mod lines;
 pub mod native;
+pub mod object;
 pub mod session;
 
 pub use lines::LineMap;
