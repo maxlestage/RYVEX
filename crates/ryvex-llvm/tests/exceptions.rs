@@ -9,7 +9,7 @@
 //! `RYVEX_LLVM_ONLY=name` runs only the programs whose file name contains
 //! `name`.
 
-use ryvex_codegen::{Arch, Backend};
+use ryvex_codegen::{Arch, Backend, Os};
 use ryvex_ir::{Module, verify};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -111,6 +111,96 @@ fn run_exe(path: &Path) -> Result<Outcome, String> {
             }
         }
     }
+}
+
+/// Runs a Windows executable under wine, in its directory. What it prints
+/// goes to files: the server wine starts on its first run inherits the
+/// pipes it is given, and holds them open for seconds after the program has
+/// ended. Killed after two minutes. A run that wine itself fails (`wine
+/// client error`, when the machine is loaded) is run again, up to two times.
+fn run_wine(wine: &str, exe: &Path) -> Result<Outcome, String> {
+    let (out, err) = (exe.with_extension("stdout"), exe.with_extension("stderr"));
+    let file = |p: &Path| std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()));
+    for attempt in 0..3 {
+        // Wine 9 stops at once when TMPDIR is set.
+        let mut child = Command::new(wine)
+            .arg(exe)
+            .current_dir(exe.parent().unwrap())
+            .stdin(std::process::Stdio::null())
+            .stdout(file(&out)?)
+            .stderr(file(&err)?)
+            .env("WINEDEBUG", "-all")
+            .env_remove("TMPDIR")
+            .spawn()
+            .map_err(|e| format!("{wine}: {e}"))?;
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if start.elapsed() > std::time::Duration::from_secs(120) {
+                child.kill().map_err(|e| e.to_string())?;
+                break child.wait().map_err(|e| e.to_string())?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let errors = String::from_utf8_lossy(&std::fs::read(&err).unwrap_or_default()).into_owned();
+        if errors.contains("wine client error") && attempt < 2 {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&std::fs::read(&out).map_err(|e| e.to_string())?).into_owned();
+        return Ok(Outcome { stdout, code: status.code(), signal: status.signal() });
+    }
+    unreachable!("the last attempt returns")
+}
+
+/// What `llvm-readobj --unwind` says of the functions of a COFF object: for
+/// each, in order, its name and the handler of its unwinding information,
+/// if any.
+fn coff_unwinding(object: &Path) -> Result<Vec<(String, Option<String>)>, String> {
+    let out = Command::new("llvm-readobj")
+        .args(["--unwind", object.to_str().unwrap()])
+        .output()
+        .map_err(|e| format!("llvm-readobj: {e}"))?;
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() || !stderr.trim().is_empty() {
+        return Err(format!("llvm-readobj --unwind on {}: {stderr}", object.display()));
+    }
+    let mut functions: Vec<(String, Option<String>)> = vec![];
+    for line in stdout.lines().map(str::trim) {
+        // `StartAddress: main (0xC)`, `Handler: __gxx_personality_seh0 (0x18)`.
+        let name = |rest: &str| rest.split_whitespace().next().unwrap_or("").to_string();
+        if let Some(rest) = line.strip_prefix("StartAddress: ") {
+            functions.push((name(rest), None));
+        } else if let Some(rest) = line.strip_prefix("Handler: ") {
+            let f = functions.last_mut().ok_or("a handler before any function")?;
+            f.1 = Some(name(rest));
+        }
+    }
+    Ok(functions)
+}
+
+/// The unwinding information of a COFF object of RYVEX, as llvm-readobj
+/// reads it: an entry per function; a handler, `__gxx_personality_seh0`,
+/// for each function of the module with landing pads and for no other.
+fn check_coff_tables(object: &Path, obj: &ryvex_codegen::Object, m: &Module) -> Result<(), String> {
+    if !works("llvm-readobj", &["--version"]) {
+        return Ok(());
+    }
+    let functions = coff_unwinding(object)?;
+    if functions.len() != obj.functions.len() {
+        let n = obj.functions.len();
+        return Err(format!("{}: {} entries for {n} functions", object.display(), functions.len()));
+    }
+    let landing = |f: &&ryvex_ir::Function| f.blocks.iter().any(|b| matches!(b.term, ryvex_ir::Term::Invoke(..)));
+    let mut want: Vec<&str> = m.functions.iter().filter(landing).map(|f| f.name.as_str()).collect();
+    let mut got: Vec<&str> = functions.iter().filter(|f| f.1.is_some()).map(|f| f.0.as_str()).collect();
+    want.sort_unstable();
+    got.sort_unstable();
+    if got != want || functions.iter().any(|f| f.1.as_ref().is_some_and(|h| h != "__gxx_personality_seh0")) {
+        return Err(format!("{}: handlers {functions:?}, want them for {want:?}", object.display()));
+    }
+    Ok(())
 }
 
 fn root() -> PathBuf {
@@ -653,6 +743,81 @@ fn cpp_exception_tables_of_other_targets() {
     }
 }
 
+/// The types the unwinding information of a COFF object names: the
+/// targets of the 64-bit addresses in its `.xdata` sections (the type
+/// tables of the language-specific data), sorted.
+fn coff_types(object: &Path) -> Vec<String> {
+    let out = Command::new("llvm-objdump").args(["-r", object.to_str().unwrap()]).output().unwrap();
+    let mut types = vec![];
+    let mut in_xdata = false;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(rest) = line.strip_prefix("RELOCATION RECORDS FOR [") {
+            in_xdata = rest.starts_with(".xdata");
+        } else if in_xdata && line.contains("IMAGE_REL_AMD64_ADDR64") {
+            types.extend(line.split_whitespace().nth(2).map(String::from));
+        }
+    }
+    types.sort();
+    types
+}
+
+/// `tests/cpp/exceptions/noheader.cpp` for x86-64 Windows in the
+/// conventions of MinGW, without running it (`cpp_programs_with_exceptions_
+/// on_mingw` does, where the libraries of MinGW are installed): the IR of
+/// clang++ is imported and compiled, llvm-readobj reads the unwinding
+/// information of every function, and the object agrees with the one
+/// clang++ writes: the same functions have a handler, the same one
+/// (`__gxx_personality_seh0`), and their type tables name the same types.
+#[test]
+fn cpp_exception_tables_of_mingw() {
+    if !works("llvm-readobj", &["--version"]) || !works("llvm-objdump", &["--version"]) {
+        eprintln!("llvm-readobj or llvm-objdump is missing: skipped");
+        return;
+    }
+    let dir = TempDir::new("mingw-tables");
+    let target = ["--target=x86_64-w64-mingw32"];
+    let Some(cc) = clang_for(&target, &dir) else {
+        eprintln!("no clang++ generates code for x86_64-w64-mingw32: skipped");
+        return;
+    };
+    let src = root().join("noheader.cpp");
+    for level in ["-O0", "-O2"] {
+        let (ll, theirs) = (dir.path(&format!("noheader{level}.ll")), dir.path(&format!("noheader{level}-clang.o")));
+        let mut args = target.to_vec();
+        args.extend([level, "-fno-stack-protector", src.to_str().unwrap()]);
+        let mut emit = args.clone();
+        emit.extend(["-S", "-emit-llvm", "-o", ll.to_str().unwrap()]);
+        run_tool(cc, &emit).unwrap();
+        args.extend(["-c", "-o", theirs.to_str().unwrap()]);
+        run_tool(cc, &args).unwrap();
+        let text = std::fs::read_to_string(&ll).unwrap();
+        let plain = ryvex_llvm::import_for(&text, ryvex_codegen::Target::new(Arch::X86_64, Os::Windows))
+            .unwrap_or_else(|e| panic!("noheader{level}: import: {e}"))
+            .module;
+        verify::module(&plain).unwrap();
+        let mut opt = plain.clone();
+        ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
+        verify::module(&opt).unwrap();
+        let handlers = |o: &Path| -> Vec<(String, Option<String>)> {
+            let mut all: Vec<_> = coff_unwinding(o).unwrap().into_iter().filter(|f| f.1.is_some()).collect();
+            all.sort();
+            all
+        };
+        let want = handlers(&theirs);
+        assert!(!want.is_empty(), "noheader{level}: clang++ wrote no handler");
+        for (what, m) in [("", &plain), ("-opt", &opt)] {
+            let o = dir.path(&format!("noheader{level}{what}.o"));
+            let obj = MINGW.object(m, &o).unwrap();
+            check_coff_tables(&o, &obj, m).unwrap();
+            // The functions of clang++ are those of the module as imported.
+            if what.is_empty() {
+                assert_eq!(handlers(&o), want, "noheader{level}: the functions with a handler");
+                assert_eq!(coff_types(&o), coff_types(&theirs), "noheader{level}: the types caught");
+            }
+        }
+    }
+}
+
 /// A Linux target other than the host whose C++ programs run here: clang++
 /// compiles for it and links statically (with ld.lld, or the `ld` of
 /// Debian's `binutils-TRIPLE`) against the C and C++ libraries of a cross
@@ -664,6 +829,8 @@ fn cpp_exception_tables_of_other_targets() {
 /// personality that of libstdc++.
 struct Cross {
     arch: Arch,
+    /// Linux, or Windows with the conventions of MinGW-w64 (see [`MINGW`]).
+    os: Os,
     triple: &'static str,
     /// What clang++ needs besides the triple and the libraries.
     flags: &'static [&'static str],
@@ -673,7 +840,8 @@ struct Cross {
     /// Whether the link is by the `ld` of the cross binutils
     /// (`usr/bin/TRIPLE-ld`) rather than by ld.lld, which does not know the
     /// relocations of the thread-local variables of the C library of
-    /// SPARC64, nor the ELFv1 of big-endian PowerPC64.
+    /// SPARC64, nor the ELFv1 of big-endian PowerPC64, and drops the
+    /// `.pdata` of the template instantiations of MinGW's libstdc++.a.
     gnu_ld: bool,
     backend: &'static dyn Backend,
 }
@@ -693,6 +861,7 @@ struct Toolchain {
 
 const S390X: Cross = Cross {
     arch: Arch::S390x,
+    os: Os::Linux,
     triple: "s390x-linux-gnu",
     flags: &[],
     link: &[],
@@ -701,6 +870,7 @@ const S390X: Cross = Cross {
 };
 const MIPS64: Cross = Cross {
     arch: Arch::Mips64,
+    os: Os::Linux,
     triple: "mips64-linux-gnuabi64",
     flags: &[],
     link: &["-Wl,-z,execstack"],
@@ -709,6 +879,7 @@ const MIPS64: Cross = Cross {
 };
 const MIPS64EL: Cross = Cross {
     arch: Arch::Mips64el,
+    os: Os::Linux,
     triple: "mips64el-linux-gnuabi64",
     flags: &[],
     link: &["-Wl,-z,execstack"],
@@ -717,6 +888,7 @@ const MIPS64EL: Cross = Cross {
 };
 const SPARC64: Cross = Cross {
     arch: Arch::Sparc64,
+    os: Os::Linux,
     triple: "sparc64-linux-gnu",
     flags: &[],
     link: &[],
@@ -725,6 +897,7 @@ const SPARC64: Cross = Cross {
 };
 const I686: Cross = Cross {
     arch: Arch::I686,
+    os: Os::Linux,
     triple: "i686-linux-gnu",
     flags: &["-fno-pic"],
     link: &[],
@@ -735,6 +908,7 @@ const I686: Cross = Cross {
 /// it, for the libraries of Debian's armhf.
 const ARMV7: Cross = Cross {
     arch: Arch::Armv7,
+    os: Os::Linux,
     triple: "arm-linux-gnueabihf",
     flags: &["-march=armv7-a", "-mfpu=vfpv3-d16", "-mfloat-abi=hard", "-marm", "-fno-pic"],
     link: &[],
@@ -747,6 +921,7 @@ const ARMV7: Cross = Cross {
 /// does not emulate by default.
 const PPC64LE: Cross = Cross {
     arch: Arch::Ppc64le,
+    os: Os::Linux,
     triple: "powerpc64le-linux-gnu",
     flags: &[],
     link: &["-Wl,--no-power10-stubs"],
@@ -757,14 +932,36 @@ const PPC64LE: Cross = Cross {
 /// descriptors, which ld.lld does not link.
 const PPC64: Cross = Cross {
     arch: Arch::Ppc64,
+    os: Os::Linux,
     triple: "powerpc64-linux-gnu",
     flags: &[],
     link: &[],
     gnu_ld: true,
     backend: &ryvex_ppc64::Ppc64Elfv1,
 };
+/// x86-64 Windows, the conventions of MinGW-w64, run under wine: the
+/// libstdc++ and libgcc (`libgcc_eh.a`, whose unwinder raises the exceptions
+/// of Windows) of Ubuntu's packages `g++-mingw-w64-x86-64-win32`,
+/// `gcc-mingw-w64-x86-64-win32` and `mingw-w64-x86-64-dev`, found under
+/// `usr/lib/gcc/x86_64-w64-mingw32` and `usr/x86_64-w64-mingw32`. The
+/// static link is by the `ld` of `binutils-mingw-w64-x86-64`: ld.lld drops
+/// the `.pdata$` sections of the functions libstdc++.a instantiates (COMDAT
+/// sections without a symbol, as these objects have them), and an exception
+/// thrown in one (`std::string::replace` in stdlib.cpp) then crashes the
+/// program, built by clang++ as by RYVEX. The stack is of 8 MiB, as on
+/// Linux: frames.cpp needs more than the 2 MiB of Windows programs.
+const MINGW: Cross = Cross {
+    arch: Arch::X86_64,
+    os: Os::Windows,
+    triple: "x86_64-w64-mingw32",
+    flags: &[],
+    link: &["-Wl,--stack,8388608"],
+    gnu_ld: true,
+    backend: &ryvex_x64::X64,
+};
 const LOONGARCH64: Cross = Cross {
     arch: Arch::Loongarch64,
+    os: Os::Linux,
     triple: "loongarch64-linux-gnu",
     flags: &[],
     link: &[],
@@ -773,6 +970,26 @@ const LOONGARCH64: Cross = Cross {
 };
 
 impl Cross {
+    /// The name of the target in what the tests print.
+    fn name(&self) -> String {
+        match self.os {
+            Os::Windows => format!("{}-windows", self.arch.name()),
+            _ => self.arch.name().to_string(),
+        }
+    }
+
+    /// The file name of an executable.
+    fn exe(&self, name: &str) -> String {
+        if self.os == Os::Windows { format!("{name}.exe") } else { name.to_string() }
+    }
+
+    /// Compiles a module for the target to an object file at `path`.
+    fn object(&self, m: &Module, path: &Path) -> Result<ryvex_codegen::Object, String> {
+        let obj = self.backend.compile_for(m, self.os).map_err(|e| format!("{}: {e}", self.name()))?;
+        std::fs::write(path, ryvex_codegen::write_object(&obj).map_err(|e| e.0)?).unwrap();
+        Ok(obj)
+    }
+
     /// The clang++, the flags and the linker for the target and its
     /// libraries, if they are installed; says what is missing.
     fn toolchain(&self, dir: &TempDir) -> Option<Toolchain> {
@@ -783,21 +1000,35 @@ impl Cross {
         };
         let root = std::env::var("RYVEX_CROSS_ROOT").ok();
         let usr = Path::new(root.as_deref().unwrap_or("/")).join("usr");
-        let gcc = usr.join("lib/gcc-cross").join(self.triple);
+        let windows = self.os == Os::Windows;
+        let gcc = usr.join(if windows { "lib/gcc" } else { "lib/gcc-cross" }).join(self.triple);
         if !gcc.is_dir() || !usr.join(self.triple).join("lib").is_dir() {
+            let packages = if windows {
+                "g++-mingw-w64-x86-64-win32 and mingw-w64-x86-64-dev"
+            } else {
+                "libstdc++-13-dev-ARCH-cross and libc6-dev-ARCH-cross"
+            };
             eprintln!(
-                "no C++ library for {} under {}: skipped (libstdc++-13-dev-ARCH-cross and libc6-dev-ARCH-cross, \
-                 or RYVEX_CROSS_ROOT)",
+                "no C++ library for {} under {}: skipped ({packages}, or RYVEX_CROSS_ROOT)",
                 self.triple,
                 usr.display()
             );
             return None;
         }
-        let mut flags = vec![
-            target,
-            format!("--gcc-toolchain={}", usr.display()),
-            format!("--sysroot={}", usr.join(self.triple).display()),
-        ];
+        let mut flags = vec![target];
+        if windows {
+            // The driver of MinGW finds the libraries and the headers from
+            // the root itself. frames.cpp includes <alloca.h>, which MinGW
+            // does not have: its `alloca` is in <malloc.h>.
+            flags.push(format!("--sysroot={}", usr.display()));
+            let include = dir.path("include");
+            std::fs::create_dir_all(&include).unwrap();
+            std::fs::write(include.join("alloca.h"), "#include <malloc.h>\n").unwrap();
+            flags.push(format!("-I{}", include.display()));
+        } else {
+            flags.push(format!("--gcc-toolchain={}", usr.display()));
+            flags.push(format!("--sysroot={}", usr.join(self.triple).display()));
+        }
         flags.extend(self.flags.iter().map(|f| f.to_string()));
         let mut link = vec!["-static".to_string()];
         let mut env = vec![];
@@ -829,8 +1060,12 @@ impl Cross {
         Some(Toolchain { clang, flags, link, env })
     }
 
-    /// The emulator: none for i686 on an x86-64 host, which runs it itself.
+    /// The emulator: none for i686 on an x86-64 host, which runs it itself;
+    /// wine for Windows.
     fn emulator(&self) -> Option<&'static str> {
+        if self.os == Os::Windows {
+            return ["wine64", "wine", "/usr/lib/wine/wine64"].into_iter().find(|w| works(w, &["--version"]));
+        }
         match self.arch {
             Arch::I686 if cfg!(all(target_arch = "x86_64", target_os = "linux")) => None,
             Arch::I686 => Some("qemu-i386"),
@@ -847,6 +1082,9 @@ impl Cross {
 
     fn run(&self, exe: &Path) -> Result<Outcome, String> {
         let Some(e) = self.emulator() else { return run_exe(exe) };
+        if self.os == Os::Windows {
+            return run_wine(e, exe);
+        }
         let o = output_within(Command::new(e).arg(exe)).map_err(|err| format!("{e}: {err}"))?;
         Ok(Outcome {
             stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -880,7 +1118,9 @@ fn cross_import(
     let ll = dir.path(&format!("{name}{level}.ll"));
     cross_clang(tc, src, &[level, "-S", "-emit-llvm", src.to_str().unwrap(), "-o", ll.to_str().unwrap()])?;
     let text = std::fs::read_to_string(&ll).unwrap();
-    let m = ryvex_llvm::import(&text, target.arch).map_err(|e| format!("import: {e}"))?;
+    let m = ryvex_llvm::import_for(&text, ryvex_codegen::Target::new(target.arch, target.os))
+        .map_err(|e| format!("import: {e}"))?
+        .module;
     verify::module(&m).map_err(|e| format!("verify: {e}"))?;
     let mut opt = m.clone();
     ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, target.arch.data_layout());
@@ -910,13 +1150,18 @@ fn cross_link(tc: &Toolchain, objects: &[&Path], exe: &Path) -> Result<(), Strin
 /// back wrong after an exception (`parser.cpp` prints another total). The
 /// objects of RYVEX are also read by `llvm-dwarfdump`.
 fn cpp_programs_on(target: &Cross) {
-    if let Some(e) = target.emulator()
-        && !works(e, &["--version"])
-    {
-        eprintln!("{e} is missing: skipped");
-        return;
+    match target.emulator() {
+        Some(e) if !works(e, &["--version"]) => {
+            eprintln!("{e} is missing: skipped");
+            return;
+        }
+        None if target.os == Os::Windows => {
+            eprintln!("wine is missing: skipped");
+            return;
+        }
+        _ => {}
     }
-    let dir = TempDir::new(&format!("cross-{}", target.arch.name()));
+    let dir = TempDir::new(&format!("cross-{}", target.triple));
     let Some(tc) = target.toolchain(&dir) else { return };
     let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
     let mut sources: Vec<PathBuf> = std::fs::read_dir(root())
@@ -934,7 +1179,7 @@ fn cpp_programs_on(target: &Cross) {
             let mut check = || -> Result<(), String> {
                 let (plain, opt) = cross_import(target, &tc, src, level, &dir)?;
                 // The reference: compiled and linked by clang++ alone.
-                let reference = dir.path(&format!("{name}-ref"));
+                let reference = dir.path(&target.exe(&format!("{name}-ref")));
                 let mut args: Vec<&str> = vec!["-O0", src.to_str().unwrap(), "-lm", "-o"];
                 args.push(reference.to_str().unwrap());
                 args.extend(tc.link.iter().map(String::as_str));
@@ -943,11 +1188,14 @@ fn cpp_programs_on(target: &Cross) {
                 }
                 let want = target.run(&reference)?;
                 for (what, m) in [("", &plain), ("-opt", &opt)] {
-                    let obj = target.backend.compile(m).map_err(|e| format!("{}: {e}", target.arch.name()))?;
                     let o = dir.path(&format!("{name}{level}{what}.o"));
-                    std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).map_err(|e| e.0)?).unwrap();
-                    check_tables(&o, obj.functions.len())?;
-                    let exe = dir.path(&format!("{name}{level}{what}"));
+                    let obj = target.object(m, &o)?;
+                    if target.os == Os::Windows {
+                        check_coff_tables(&o, &obj, m)?;
+                    } else {
+                        check_tables(&o, obj.functions.len())?;
+                    }
+                    let exe = dir.path(&target.exe(&format!("{name}{level}{what}")));
                     cross_link(&tc, &[&o], &exe)?;
                     let got = target.run(&exe)?;
                     runs += 1;
@@ -958,9 +1206,9 @@ fn cpp_programs_on(target: &Cross) {
                 Ok(())
             };
             match check() {
-                Ok(()) => eprintln!("ok   {} {name}.cpp {level}", target.arch.name()),
+                Ok(()) => eprintln!("ok   {} {name}.cpp {level}", target.name()),
                 Err(e) => {
-                    eprintln!("FAIL {} {name}.cpp {level}: {e}", target.arch.name());
+                    eprintln!("FAIL {} {name}.cpp {level}: {e}", target.name());
                     failures.push(format!("{name}.cpp {level}: {e}"));
                 }
             }
@@ -973,7 +1221,7 @@ fn cpp_programs_on(target: &Cross) {
             break;
         }
         let mut check = || -> Result<(), String> {
-            let reference = dir.path("cross-ref");
+            let reference = dir.path(&target.exe("cross-ref"));
             let mut args = vec!["-O0", outer.to_str().unwrap(), inner.to_str().unwrap()];
             args.extend(["-o", reference.to_str().unwrap()]);
             args.extend(tc.link.iter().map(String::as_str));
@@ -990,10 +1238,9 @@ fn cpp_programs_on(target: &Cross) {
                 cross_clang(&tc, theirs, &[level, "-c", theirs.to_str().unwrap(), "-o", other.to_str().unwrap()])?;
                 let (plain, opt) = cross_import(target, &tc, ours, level, &dir)?;
                 for (what, m) in [("", &plain), ("-opt", &opt)] {
-                    let obj = target.backend.compile(m).map_err(|e| format!("{}: {e}", target.arch.name()))?;
                     let o = dir.path(&format!("{name}{level}{what}.o"));
-                    std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).map_err(|e| e.0)?).unwrap();
-                    let exe = dir.path(&format!("{name}{level}{what}"));
+                    target.object(m, &o)?;
+                    let exe = dir.path(&target.exe(&format!("{name}{level}{what}")));
                     cross_link(&tc, &[&o, &other], &exe)?;
                     let got = target.run(&exe)?;
                     runs += 1;
@@ -1005,15 +1252,15 @@ fn cpp_programs_on(target: &Cross) {
             Ok(())
         };
         match check() {
-            Ok(()) => eprintln!("ok   {} cross {level}", target.arch.name()),
+            Ok(()) => eprintln!("ok   {} cross {level}", target.name()),
             Err(e) => {
-                eprintln!("FAIL {} cross {level}: {e}", target.arch.name());
+                eprintln!("FAIL {} cross {level}: {e}", target.name());
                 failures.push(format!("cross {level}: {e}"));
             }
         }
     }
-    assert!(failures.is_empty(), "{}: {} failures:\n{}", target.arch.name(), failures.len(), failures.join("\n"));
-    eprintln!("{}: {runs} executables of RYVEX ran", target.arch.name());
+    assert!(failures.is_empty(), "{}: {} failures:\n{}", target.name(), failures.len(), failures.join("\n"));
+    eprintln!("{}: {runs} executables of RYVEX ran", target.name());
 }
 
 /// The programs on s390x, under qemu-s390x.
@@ -1068,4 +1315,10 @@ fn cpp_programs_with_exceptions_on_ppc64() {
 #[test]
 fn cpp_programs_with_exceptions_on_loongarch64() {
     cpp_programs_on(&LOONGARCH64);
+}
+
+/// The programs on x86-64 Windows, MinGW-w64, under wine.
+#[test]
+fn cpp_programs_with_exceptions_on_mingw() {
+    cpp_programs_on(&MINGW);
 }

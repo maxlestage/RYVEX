@@ -47,8 +47,8 @@
 //! [sp]`), `mov x29, sp`, and `sub sp` for the outgoing arguments. Every
 //! function has one epilogue, at its end, which every `ret` reaches: `mov
 //! sp, x29`, the same steps undone in the other order, `ret`. Exceptions
-//! are not compiled for Windows (see [`ryvex_codegen::unwind::refuse`]): no
-//! function has a handler.
+//! are not compiled for Windows on ARM64 (see
+//! [`ryvex_codegen::unwind::refuse`]): no function has a handler.
 
 use crate::Regs;
 use crate::inst::*;
@@ -339,7 +339,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for AArch64", f.name)));
     }
-    ryvex_codegen::unwind::refuse(f, "Windows")?;
+    ryvex_codegen::unwind::refuse(f, "Windows on ARM64")?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);

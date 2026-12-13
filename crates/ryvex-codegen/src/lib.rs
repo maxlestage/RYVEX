@@ -407,11 +407,16 @@ pub enum RelocKind {
     /// table: a `global.get` of the global that holds it, or the constant
     /// zero when no function of the module gives such a result.
     WasmResultGlobal,
+    /// 4 bytes: the address minus the address the image is loaded at, an
+    /// address relative to the image of PE/COFF (`IMAGE_REL_AMD64_ADDR32NB`,
+    /// `IMAGE_REL_ARM64_ADDR32NB`): the handler of a function in its
+    /// unwinding information on Windows.
+    ImageRel32,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 49] = [
+    pub const ALL: [RelocKind; 50] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -461,6 +466,7 @@ impl RelocKind {
         RelocKind::WasmAddress,
         RelocKind::WasmStackBottom,
         RelocKind::WasmResultGlobal,
+        RelocKind::ImageRel32,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -516,6 +522,7 @@ impl RelocKind {
             RelocKind::WasmAddress => 46,
             RelocKind::WasmStackBottom => 47,
             RelocKind::WasmResultGlobal => 48,
+            RelocKind::ImageRel32 => 49,
         }
     }
 }

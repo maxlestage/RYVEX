@@ -381,6 +381,12 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
                 ryvex_ir::RelocForm::Prel31 | ryvex_ir::RelocForm::Needs => {
                     return Err(Error(format!("@{}: a relocation of the unwinding tables of ARM", d.name)));
                 }
+                // The handler of a function in its unwinding information.
+                ryvex_ir::RelocForm::ImageRel32 => {
+                    let rva = u32::try_from(target.wrapping_sub(IMAGE_BASE))
+                        .map_err(|_| Error(format!("@{}: an address outside the image", d.name)))?;
+                    sections[s].data[field..field + 4].copy_from_slice(&rva.to_le_bytes());
+                }
                 // Relative to the field: nothing for the loader to move.
                 ryvex_ir::RelocForm::Rel32 => {
                     let place = IMAGE_BASE + section_rva[section] as u64 + field as u64;

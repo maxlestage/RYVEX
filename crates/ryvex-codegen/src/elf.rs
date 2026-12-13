@@ -498,6 +498,7 @@ pub fn data_reloc_kind(form: ryvex_ir::RelocForm) -> RelocKind {
         ryvex_ir::RelocForm::Abs32 => RelocKind::Abs32,
         ryvex_ir::RelocForm::Prel31 => RelocKind::ArmPrel31,
         ryvex_ir::RelocForm::Needs => RelocKind::ArmNone,
+        ryvex_ir::RelocForm::ImageRel32 => RelocKind::ImageRel32,
     }
 }
 
@@ -1023,6 +1024,11 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::WasmStackBottom
         | RelocKind::WasmResultGlobal => {
             return Err(Error(format!("relocation {kind:?} is written by the WebAssembly backend only")));
+        }
+        // Relative to the start of an image: the linker of Windows
+        // executables places it itself.
+        RelocKind::ImageRel32 => {
+            return Err(Error(format!("relocation {kind:?} is only written to PE/COFF files")));
         }
     }
     Ok(())

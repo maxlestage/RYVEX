@@ -50,6 +50,16 @@
 //! model are named in the index (`R_ARM_NONE`) so that a static link takes
 //! them from the library of the unwinder (`libgcc_eh.a`).
 //!
+//! Windows on x86-64 walks the stack with the unwinding information of
+//! each function (see `ryvex-x64`, module `win64`), not with these tables.
+//! For exceptions, it follows the model of GCC (MinGW): the information of
+//! a function with landing pads names a handler ([`windows_handler`],
+//! `__gxx_personality_seh0` for C++), which the system calls as the
+//! exception goes through the function, and after it comes the
+//! language-specific data of the Itanium ABI ([`windows_lsda`]), the same
+//! but for its type table, which holds the addresses of the types (8 bytes,
+//! `absptr`) as clang writes it for `x86_64-w64-mingw32`.
+//!
 //! The executables RYVEX links itself have no unwinder: [`is_table`] tells
 //! its linker which objects to leave out.
 
@@ -181,7 +191,7 @@ pub fn refuse(f: &Function, target: &str) -> Result<()> {
     if f.uses_unwind() {
         return Err(Error(format!(
             "@{}: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
-             s390x, SPARC64, i686 and ARMv7, not for {target}",
+             s390x, SPARC64, i686 and ARMv7, and for Windows on x86-64, not for {target}",
             f.name
         )));
     }
@@ -189,6 +199,7 @@ pub fn refuse(f: &Function, target: &str) -> Result<()> {
 }
 
 const DW_EH_PE_OMIT: u8 = 0xff;
+const DW_EH_PE_ABSPTR: u8 = 0x00;
 const DW_EH_PE_ULEB128: u8 = 0x01;
 /// `pcrel | sdata4`.
 const PCREL: u8 = 0x1b;
@@ -407,11 +418,26 @@ fn close(order: ByteOrder, out: &mut Vec<u8>, start: usize) {
     order.write(len, &mut out[start..start + 4]);
 }
 
+/// How the type table of the language-specific data points at the types.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Types {
+    /// 4 bytes relative to the entry, to the `DW.ref` object that holds
+    /// the address of the type (`indirect | pcrel | sdata4`).
+    Indirect,
+    /// The same, `indirect | pcrel` (that of ARM Linux); the lists of the
+    /// exception specifications are such words too.
+    Arm,
+    /// The address of the type itself, 8 bytes (`absptr`): Windows, whose
+    /// loader moves such addresses (MinGW, as clang writes it).
+    Absolute,
+}
+
 /// The language-specific data of a function with landing pads, and the
-/// relocations of its type table. On ARM (`arm`), the lists of the
-/// exception specifications are words that point at the types, as the type
-/// table does, and the encoding of the type table is `pcrel | indirect`.
-fn lsda(u: &Unwind, arm: bool) -> (Vec<u8>, Vec<Reloc>) {
+/// relocations of its type table. On ARM, the lists of the exception
+/// specifications are words that point at the types, as the type table
+/// does.
+fn lsda(u: &Unwind, types: Types) -> (Vec<u8>, Vec<Reloc>) {
+    let arm = types == Types::Arm;
     let type_index = |t: &Option<String>| u.types.iter().position(|x| x == t).expect("a type of the function") + 1;
     // The lists of exception specifications, after the type table: type
     // numbers, then 0. A filter is minus one, minus the offset of its list.
@@ -491,11 +517,16 @@ fn lsda(u: &Unwind, arm: bool) -> (Vec<u8>, Vec<Reloc>) {
     // The type table ends at the base the header gives the distance to; its
     // entries are aligned, with zeros after the actions for that.
     let after = 1 + uleb_len(sites.len() as u64) + sites.len() + actions.len();
-    let types_len = 4 * u.types.len();
+    let entry = if types == Types::Absolute { 8 } else { 4 };
+    let types_len = entry * u.types.len();
     let pad = (0..8)
         .find(|&pad| (2 + uleb_len((after + pad + types_len) as u64) + after + pad).is_multiple_of(4))
         .unwrap_or(0);
-    out.push(if arm { ARM_TTYPE } else { INDIRECT });
+    out.push(match types {
+        Types::Indirect => INDIRECT,
+        Types::Arm => ARM_TTYPE,
+        Types::Absolute => DW_EH_PE_ABSPTR,
+    });
     uleb(&mut out, (after + pad + types_len) as u64);
     out.push(DW_EH_PE_ULEB128);
     uleb(&mut out, sites.len() as u64);
@@ -504,14 +535,13 @@ fn lsda(u: &Unwind, arm: bool) -> (Vec<u8>, Vec<Reloc>) {
     out.resize(out.len() + pad, 0);
     let mut word = |out: &mut Vec<u8>, t: Option<&str>| {
         if let Some(symbol) = t {
-            relocs.push(Reloc {
-                offset: out.len() as u32,
-                symbol: slot_name(symbol),
-                addend: 0,
-                form: RelocForm::Rel32,
-            });
+            let (symbol, form) = match types {
+                Types::Absolute => (symbol.to_string(), RelocForm::Abs64),
+                _ => (slot_name(symbol), RelocForm::Rel32),
+            };
+            relocs.push(Reloc { offset: out.len() as u32, symbol, addend: 0, form });
         }
-        out.extend([0; 4]);
+        out.resize(out.len() + entry, 0);
     };
     // Type `n` is `4 n` bytes before the base: the last one first.
     for t in u.types.iter().rev() {
@@ -522,6 +552,25 @@ fn lsda(u: &Unwind, arm: bool) -> (Vec<u8>, Vec<Reloc>) {
         word(&mut out, t);
     }
     (out, relocs)
+}
+
+/// The language-specific data of a function with landing pads on Windows
+/// x86-64, that the unwinding information of the function carries after its
+/// handler (MinGW: [`windows_handler`]): the type table holds the addresses
+/// of the types themselves, 8 bytes each. The relocations count from the
+/// start of the data.
+pub fn windows_lsda(u: &Unwind) -> (Vec<u8>, Vec<Reloc>) {
+    lsda(u, Types::Absolute)
+}
+
+/// Whether a personality is a handler of the exceptions of Windows of
+/// GCC's model (MinGW), which the system calls with its own arguments and
+/// which gives the Itanium data after it to the personality of the
+/// language (`_GCC_specific_handler`): `__gxx_personality_seh0` of C++,
+/// `__gcc_personality_seh0` of C, the personality of Rust for
+/// `windows-gnu`.
+pub fn windows_handler(personality: &str) -> bool {
+    personality.ends_with("_seh0") || personality == "rust_eh_personality"
 }
 
 /// The data objects that hold the unwinding tables of the functions of an
@@ -599,7 +648,7 @@ pub fn tables(arch: Arch, functions: &[CompiledFunction], u: &[Unwind]) -> Resul
                 form: RelocForm::Rel32,
             });
             frames.extend([0; 4]);
-            let (bytes, relocs) = lsda(u, false);
+            let (bytes, relocs) = lsda(u, Types::Indirect);
             for t in u.types.iter().flatten() {
                 if !slots.contains(&t.as_str()) {
                     slots.push(t);
@@ -867,7 +916,7 @@ fn arm_tables(functions: &[CompiledFunction], u: &[Unwind]) -> Result<Vec<Data>>
         let mut w = vec![words as u8];
         w.extend(&ops);
         arm_words(&mut extab, &w);
-        let (bytes, relocs) = lsda(u, true);
+        let (bytes, relocs) = lsda(u, Types::Arm);
         let base = extab.len();
         extab_relocs.extend(relocs.into_iter().map(|r| Reloc { offset: r.offset + base as u32, ..r }));
         extab.extend(bytes);

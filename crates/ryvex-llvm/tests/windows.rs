@@ -447,7 +447,7 @@ done:
 }
 ";
     let e = imported(funclets, false).expect_err("funclets");
-    assert!(e.contains("`catchswitch` is not supported (the exceptions of Windows (funclets)"), "{e}");
+    assert!(e.contains("`catchswitch` is not supported: the exceptions of Windows with funclets"), "{e}");
     // The `long double` of MinGW.
     let wide = "
 target triple = \"x86_64-w64-windows-gnu\"

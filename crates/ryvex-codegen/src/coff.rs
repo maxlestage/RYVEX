@@ -20,6 +20,11 @@
 //! or, for a function whose prologue and epilogue have the canonical forms,
 //! the 32 bits of its packed information (a data object named
 //! [`PACKED_PREFIX`] and the function, 4 bytes), and nothing in `.xdata`.
+//! The information of a function with landing pads names a handler and
+//! carries its data (MinGW's `__gxx_personality_seh0` and the Itanium tables
+//! of its exceptions): the relocations of that data object are written in
+//! `.xdata`, the handler by its address relative to the image
+//! (`IMAGE_REL_AMD64_ADDR32NB`), the types the tables catch by theirs.
 //!
 //! A COFF relocation has no addend of its own: the addend is in the bytes
 //! the relocation is applied to. `IMAGE_REL_AMD64_REL32` counts from the end
@@ -246,6 +251,8 @@ fn reloc_kind(arch: Arch, kind: RelocKind, addend: i64) -> Result<(u16, i64)> {
     Ok(match (arch, kind) {
         (Arch::X86_64, RelocKind::Abs64) => (IMAGE_REL_AMD64_ADDR64, addend),
         (Arch::X86_64, RelocKind::PcRel32 | RelocKind::Call32) => (IMAGE_REL_AMD64_REL32, addend + 4),
+        (Arch::X86_64, RelocKind::ImageRel32) => (IMAGE_REL_AMD64_ADDR32NB, addend),
+        (Arch::Aarch64, RelocKind::ImageRel32) => (IMAGE_REL_ARM64_ADDR32NB, addend),
         (Arch::Aarch64, RelocKind::Abs64) => (IMAGE_REL_ARM64_ADDR64, addend),
         (Arch::Aarch64, RelocKind::PcRel32) => (IMAGE_REL_ARM64_REL32, addend + 4),
         (Arch::Aarch64, RelocKind::A64Call26) => (IMAGE_REL_ARM64_BRANCH26, addend),
@@ -266,7 +273,7 @@ fn write_addend(kind: RelocKind, buf: &mut [u8], at: usize, addend: i64) -> Resu
     };
     match kind {
         RelocKind::Abs64 => buf[at..at + 8].copy_from_slice(&addend.to_le_bytes()),
-        RelocKind::PcRel32 | RelocKind::Call32 => {
+        RelocKind::PcRel32 | RelocKind::Call32 | RelocKind::ImageRel32 => {
             range(i32::try_from(addend).is_ok())?;
             buf[at..at + 4].copy_from_slice(&(addend as i32).to_le_bytes())
         }
@@ -293,7 +300,7 @@ fn write_addend(kind: RelocKind, buf: &mut [u8], at: usize, addend: i64) -> Resu
 /// The unwinding information of a function: a table in `.xdata`, or packed
 /// in its entry of `.pdata` (AArch64).
 enum Info<'a> {
-    Table(&'a [u8]),
+    Table(&'a ryvex_ir::Data),
     Packed(u32),
 }
 
@@ -317,7 +324,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     let mut unwind: Vec<(&str, Info)> = vec![];
     for d in obj.data.iter().filter(|d| is_unwind(d)) {
         match (unwind_of(d), packed_of(d)) {
-            (Some(function), _) => unwind.push((function, Info::Table(&d.bytes))),
+            (Some(function), _) => unwind.push((function, Info::Table(d))),
             (_, Some((function, word))) if arch == Arch::Aarch64 && word & 3 != 0 => {
                 unwind.push((function, Info::Packed(word)))
             }
@@ -410,7 +417,8 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         }
     }
     let code_relocs = obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.as_str());
-    let data_relocs = data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
+    // The unwinding information names its handler and the types it catches.
+    let data_relocs = obj.data.iter().flat_map(|d| &d.relocs).map(|r| r.symbol.as_str());
     let mut undefined: Vec<&str> = code_relocs.chain(data_relocs).filter(|s| !body.index.contains_key(*s)).collect();
     undefined.sort();
     undefined.dedup();
@@ -419,23 +427,24 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
         body.index.insert(name.to_string(), n);
     }
     // The relocations, and their addends in the sections.
-    let mut relocate = |section: usize, at: u32, kind: RelocKind, symbol: &str, addend: i64| -> Result<()> {
-        let (coff_kind, addend) = reloc_kind(arch, kind, addend)?;
-        let symbol = *body.index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
-        let s = &mut sections[section];
-        write_addend(kind, &mut s.data, at as usize, addend)?;
-        s.relocs.push(Reloc { offset: at, symbol, kind: coff_kind });
-        Ok(())
-    };
+    let relocate =
+        |sections: &mut [Section], section: usize, at: u32, kind: RelocKind, symbol: &str, addend: i64| -> Result<()> {
+            let (coff_kind, addend) = reloc_kind(arch, kind, addend)?;
+            let symbol = *body.index.get(symbol).ok_or_else(|| Error(format!("no symbol {symbol}")))?;
+            let s = &mut sections[section];
+            write_addend(kind, &mut s.data, at as usize, addend)?;
+            s.relocs.push(Reloc { offset: at, symbol, kind: coff_kind });
+            Ok(())
+        };
     for (i, f) in obj.functions.iter().enumerate() {
         for r in &f.relocs {
-            relocate(TEXT, func_at[i] + r.offset, r.kind, &r.symbol, r.addend)?;
+            relocate(&mut sections, TEXT, func_at[i] + r.offset, r.kind, &r.symbol, r.addend)?;
         }
     }
     for (i, d) in data.iter().enumerate() {
         for r in &d.relocs {
             let kind = crate::elf::data_reloc_kind(r.form);
-            relocate(data_section[i], data_at[i] + r.offset, kind, &r.symbol, r.addend)?;
+            relocate(&mut sections, data_section[i], data_at[i] + r.offset, kind, &r.symbol, r.addend)?;
         }
     }
     // Unwinding: the information in `.xdata`; in `.pdata`, for each function,
@@ -453,9 +462,13 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             fields.push((length, symbol));
         }
         match info {
-            Info::Table(bytes) => {
+            Info::Table(d) => {
                 let info_at = sections[XDATA].place(4, 0)?;
-                sections[XDATA].data.extend_from_slice(bytes);
+                sections[XDATA].data.extend_from_slice(&d.bytes);
+                for r in &d.relocs {
+                    let kind = crate::elf::data_reloc_kind(r.form);
+                    relocate(&mut sections, XDATA, info_at + r.offset, kind, &r.symbol, r.addend)?;
+                }
                 fields.push((info_at, section_symbol(XDATA)));
             }
             Info::Packed(word) => fields.push((word, u32::MAX)),
@@ -782,6 +795,40 @@ mod tests {
         obj.arch = Arch::Riscv64;
         obj.functions.iter_mut().for_each(|f| f.relocs.clear());
         assert!(write_object(&obj).is_err());
+    }
+
+    /// The information of a function with a handler (MinGW): the address
+    /// of the handler relative to the image, then the language-specific
+    /// data with the addresses of the types it catches. The handler and the
+    /// types are symbols of other objects.
+    #[test]
+    fn unwinding_information_with_a_handler() {
+        let mut obj = sample();
+        obj.data.push(unwind("helper", &[1, 0, 0, 0]));
+        let mut info = unwind("main", &[0x19, 4, 1, 0, 4, 0x42, 0, 0, 0, 0, 0, 0, 0xff, 0, 9, 1, 0, 0, 0, 0]);
+        info.bytes.extend([0; 8]);
+        let reloc = |offset, symbol: &str, form| ryvex_ir::Reloc { offset, symbol: symbol.into(), addend: 0, form };
+        info.relocs = vec![
+            reloc(8, "__gxx_personality_seh0", ryvex_ir::RelocForm::ImageRel32),
+            reloc(20, "_ZTIi", ryvex_ir::RelocForm::Abs64),
+        ];
+        obj.data.push(info);
+        let b = write_object(&obj).unwrap();
+        let syms = symbols(&b);
+        let names: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
+        assert!(names.ends_with(&["ExitProcess", "_ZTIi", "__gxx_personality_seh0"]), "{names:?}");
+        let number = |name: &str| 5 + names.iter().position(|n| *n == name).unwrap() as u32;
+        // In `.xdata`, after the 4 bytes of `helper`.
+        let (name, size, data, relocs, count, _) = section(&b, 4);
+        assert_eq!((name.as_str(), size, count), (".xdata", 32, 2));
+        assert_eq!(&b[data + 4..data + 6], [0x19, 4]);
+        let reloc =
+            |i: usize| (u32_at(&b, relocs + 10 * i), u32_at(&b, relocs + 10 * i + 4), u16_at(&b, relocs + 10 * i + 8));
+        assert_eq!(reloc(0), (12, number("__gxx_personality_seh0"), IMAGE_REL_AMD64_ADDR32NB));
+        assert_eq!(reloc(1), (24, number("_ZTIi"), IMAGE_REL_AMD64_ADDR64));
+        // Elsewhere than in PE/COFF, an address relative to the image means
+        // nothing.
+        assert!(crate::elf::write_object(&obj).is_err());
     }
 
     /// A data object that is the packed unwinding information of a function.

@@ -140,6 +140,9 @@ pub fn layout(m: &Module) -> Result<Layout> {
             if matches!(r.form, ryvex_ir::RelocForm::Prel31 | ryvex_ir::RelocForm::Needs) {
                 return Err(Error(format!("@{}: a relocation of the unwinding tables of ARM", d.name)));
             }
+            if r.form == ryvex_ir::RelocForm::ImageRel32 {
+                return Err(Error(format!("@{}: an address relative to the image of a Windows executable", d.name)));
+            }
             let p = off + r.offset as usize;
             let size = r.form.bytes() as usize;
             if p + size > off + d.bytes.len() {

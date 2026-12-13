@@ -316,6 +316,33 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     if let Some(a) = m.module_asm.first() {
         return Err(Error::new(0, format!("module-level inline assembly is not supported: {a:?}")));
     }
+    // The exceptions of the Microsoft convention are said before the tables
+    // of its run-time library, which clang writes with them, are read.
+    for f in &m.functions {
+        for b in &f.blocks {
+            let insts = b.insts.iter().filter_map(|i| match &i.kind {
+                InstKind::Unsupported(op) if matches!(op.as_str(), "catchpad" | "cleanuppad") => Some((op, i.line)),
+                _ => None,
+            });
+            let term = match &b.term {
+                llvm::Term::Unsupported(op) if matches!(op.as_str(), "catchswitch" | "catchret" | "cleanupret") => {
+                    Some((op, b.line))
+                }
+                _ => None,
+            };
+            if let Some((op, line)) = insts.chain(term).next() {
+                return Err(Error::new(
+                    line,
+                    format!(
+                        "@{}: `{op}` is not supported: the exceptions of Windows with funclets (those of the \
+                         Microsoft C++ library, x86_64-pc-windows-msvc) are not compiled; those of MinGW \
+                         (x86_64-w64-mingw32: `invoke`, `landingpad`) are",
+                        f.name
+                    ),
+                ));
+            }
+        }
+    }
     let lay = Layout::new(&m.types, target, m.datalayout.as_deref())?;
     let abi = lay.abi;
     let aliases: Aliases = m.aliases.iter().map(|a| (a.name.clone(), a.aliasee.clone())).collect();

@@ -25,7 +25,9 @@ the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
 library imported from msvcrt.dll, and a macOS one by ld64.lld with
 libSystem, as ryvex cc links them. Exceptions of C++ and panics of Rust
 unwind in the code for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,
-PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7; they are refused
+PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7, and for Windows on
+x86-64 with the triples of MinGW (an object, --object, that clang++
+--target=x86_64-w64-mingw32 links with libstdc++); they are refused
 elsewhere (Rust: -C panic=abort), as are the 80-bit long double of x86-64
 and the exceptions of the Microsoft C++ library.
 
@@ -854,6 +856,12 @@ fn llvm_program(
         (Os::Windows, Arch::X86_64) if object => {
             ryvex_codegen::write_object(&ryvex_x64::X64.compile_for(m, Os::Windows)?)
         }
+        // The executables RYVEX links have no unwinder nor C++ library.
+        (Os::Windows, Arch::X86_64) if m.functions.iter().any(|f| f.uses_unwind()) => Err(ryvex_codegen::Error(
+            "a Windows program that unwinds needs the C++ runtime of MinGW: build an object (--object) and link it \
+             with clang++ --target=x86_64-w64-mingw32"
+                .into(),
+        )),
         (Os::Windows, Arch::X86_64) => ryvex_x64::win64::compile_c_executable(m, &[]),
         (Os::Windows, Arch::Aarch64) if object => {
             ryvex_codegen::write_object(&ryvex_a64::windows::compile(m, &ryvex_a64::windows::variadic())?)

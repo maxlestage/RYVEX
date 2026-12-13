@@ -44,6 +44,23 @@
 //! [`ryvex_codegen::coff::UNWIND_PREFIX`]), which the writers of PE/COFF
 //! files turn into `.xdata` and `.pdata`.
 //!
+//! Exceptions follow the model of GCC, that of MinGW-w64 (the IR clang
+//! writes for `x86_64-w64-mingw32`: `invoke`, `landingpad`, the personality
+//! `__gxx_personality_seh0`). The information of a function with landing
+//! pads names that personality as its handler, called while the system
+//! looks for who stops an exception and while it unwinds the frames
+//! (`UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER`); after its address come the
+//! language-specific data of the Itanium ABI
+//! ([`ryvex_codegen::unwind::windows_lsda`]), which the handler gives the
+//! personality of the language (`_GCC_specific_handler` of libgcc). The
+//! landing block receives the exception in rax and the selector in rdx, as
+//! on Linux; `_Unwind_Resume` takes the exception in rcx. Windows takes a
+//! return address on the first instruction of an epilogue for a frame
+//! being undone, and calls no handler there: in such a function, a call
+//! right before an epilogue is followed by a `nop`. A personality of DWARF
+//! (`__gxx_personality_v0`) is refused, as are the funclets of the Microsoft
+//! convention, by the importer.
+//!
 //! The same code can be written in an ELF object
 //! (`ryvex_codegen::elf::write_object`, which does not look at the system of
 //! an object): that is how its tests run it on Linux, against C functions
@@ -56,7 +73,7 @@ use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::{
     Arch, CodeReloc, CompiledFunction, Error, Object, Os, RelocKind, Result, coff, msvcrt, pe, windows,
 };
-use ryvex_ir::{Data, Function, Linkage, Module};
+use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm};
 
 /// What the allocator may use: the registers a call overwrites first, then
 /// those it keeps, which the function saves when it writes them. r10 and r11,
@@ -99,13 +116,24 @@ pub const PROBED_FRAME: u32 = 4096;
 
 /// What the first instructions of a function do to the stack, for who walks
 /// it: `UNWIND_INFO`, version 1, without a frame register (rsp does not move
-/// after those instructions) and without a handler.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// after those instructions); for a function with landing pads, with the
+/// handler of the exceptions that go through it.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Unwind {
     /// The length of the first instructions.
     prolog: u8,
     /// The 16-bit codes, in the order of the instructions.
     codes: Vec<Vec<u16>>,
+    handler: Option<Handler>,
+}
+
+/// The handler of a function and the data the system gives it: the
+/// language-specific data of the Itanium ABI, with its relocations.
+#[derive(Clone, Debug, PartialEq)]
+struct Handler {
+    personality: String,
+    data: Vec<u8>,
+    relocs: Vec<Reloc>,
 }
 
 const UWOP_PUSH_NONVOL: u16 = 0;
@@ -115,6 +143,11 @@ const UWOP_SAVE_NONVOL: u16 = 4;
 const UWOP_SAVE_NONVOL_FAR: u16 = 5;
 const UWOP_SAVE_XMM128: u16 = 8;
 const UWOP_SAVE_XMM128_FAR: u16 = 9;
+/// The system calls the handler while it looks for who stops an exception
+/// (`UNW_FLAG_EHANDLER`), and while it unwinds the frames up to it
+/// (`UNW_FLAG_UHANDLER`).
+const UNW_FLAG_EHANDLER: u8 = 1;
+const UNW_FLAG_UHANDLER: u8 = 2;
 
 impl Unwind {
     /// A code: where its instruction ends, the operation, and 4 bits of it.
@@ -154,24 +187,53 @@ impl Unwind {
         }
     }
 
+    /// Names the handler of the exceptions that go through the function,
+    /// `personality` (see [`ryvex_codegen::unwind::windows_handler`]), and
+    /// the data and relocations that follow it.
+    pub fn handle(&mut self, personality: &str, (data, relocs): (Vec<u8>, Vec<Reloc>)) {
+        self.handler = Some(Handler { personality: personality.into(), data, relocs });
+    }
+
+    /// The length of the codes, from the start of the information: where
+    /// the address of the handler is.
+    fn handler_at(&self) -> usize {
+        let words: usize = self.codes.iter().map(Vec::len).sum();
+        4 + 2 * words.next_multiple_of(2)
+    }
+
     /// The bytes of the `UNWIND_INFO`: the codes of the last instruction
-    /// first, in an even number of 16-bit words.
+    /// first, in an even number of 16-bit words; then, with a handler, its
+    /// address (relative to the image, 0 here: see [`Unwind::data`]) and
+    /// its data.
     pub fn bytes(&self) -> Vec<u8> {
         let words: Vec<u16> = self.codes.iter().rev().flatten().copied().collect();
         let count = u8::try_from(words.len()).expect("a short prologue");
-        let mut out = vec![1, self.prolog, count, 0];
+        let flags = if self.handler.is_some() { UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER } else { 0 };
+        let mut out = vec![1 | flags << 3, self.prolog, count, 0];
         for w in &words {
             out.extend_from_slice(&w.to_le_bytes());
         }
         if words.len() % 2 == 1 {
             out.extend_from_slice(&[0, 0]);
         }
+        if let Some(h) = &self.handler {
+            out.extend_from_slice(&[0; 4]);
+            out.extend_from_slice(&h.data);
+        }
         out
     }
 
     /// The data object that carries the information of a function in an
-    /// object.
+    /// object, with the relocations of its handler and of the types its
+    /// data names.
     pub fn data(&self, function: &str) -> Data {
+        let mut relocs = vec![];
+        if let Some(h) = &self.handler {
+            let at = self.handler_at() as u32;
+            let handler = h.personality.clone();
+            relocs.push(Reloc { offset: at, symbol: handler, addend: 0, form: RelocForm::ImageRel32 });
+            relocs.extend(h.relocs.iter().map(|r| Reloc { offset: at + 4 + r.offset, ..r.clone() }));
+        }
         Data {
             name: format!("{}{function}", coff::UNWIND_PREFIX),
             linkage: Linkage::Local,
@@ -180,7 +242,7 @@ impl Unwind {
             bytes: self.bytes(),
             zeros: 0,
             section: None,
-            relocs: vec![],
+            relocs,
         }
     }
 }
@@ -200,7 +262,21 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
             f.name
         )));
     }
-    ryvex_codegen::unwind::refuse(f, "Windows")?;
+    // Exceptions follow the model of MinGW: a handler of the system that
+    // reads the tables of the Itanium ABI.
+    let handler = match f.personality.as_deref() {
+        _ if !f.uses_unwind() => None,
+        Some(p) if ryvex_codegen::unwind::windows_handler(p) => Some(p),
+        Some(p) => {
+            return Err(Error(format!(
+                "@{}: the personality @{p} is not a handler of the exceptions of Windows: those of MinGW \
+                 (`__gxx_personality_seh0`, as clang --target=x86_64-w64-mingw32 writes them) are compiled, \
+                 not those of DWARF",
+                f.name
+            )));
+        }
+        None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
+    };
     ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {
         lower::result_regs_for(conv, Conv::Win64, types).is_some()
     })?;
@@ -226,6 +302,8 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     asm.windows = true;
+    asm.handler = handler.is_some();
+    asm.unwind = ryvex_codegen::unwind::Unwind::of(&prepared.func);
     let mut unwind = Unwind::default();
     // Prologue: push rbp; mov rbp, rsp; take the frame; save registers.
     asm.code.push(0x55);
@@ -253,6 +331,15 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         }
     }
     asm.finish();
+    // The calls and the landing blocks, for the handler: the data of a
+    // function whose landing pads are all gone is not needed.
+    let mut eh = std::mem::take(&mut asm.unwind);
+    eh.place_pads(&prepared.func, &prepared.order, &asm.block_at);
+    if let Some(personality) = handler
+        && !eh.pads.is_empty()
+    {
+        unwind.handle(personality, ryvex_codegen::unwind::windows_lsda(&eh));
+    }
     let compiled =
         CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
     Ok((compiled, unwind))
@@ -407,6 +494,53 @@ mod tests {
             (data.name.as_str(), data.linkage, data.writable, data.align),
             (".xdata$f", Linkage::Local, false, 4)
         );
+    }
+
+    /// A function with a landing pad of MinGW: its information names the
+    /// handler, relative to the image, then holds the data of the Itanium
+    /// ABI with the address of the type it catches; the call right before
+    /// an epilogue is followed by a `nop`.
+    #[test]
+    fn the_handler_of_a_function_with_landing_pads() {
+        let text = "fn @guarded(i64) -> i64 personality @__gxx_personality_seh0 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = call @first(v0)
+  invoke b1, b2
+b1:
+  v2:i64 = call @second(v1)
+  ret v2
+b2:
+  v3:ptr = landingpad cleanup, catch @_ZTIi
+  resume v3
+}";
+        let (f, u) = compiled(text);
+        let info = u.data("guarded");
+        let at = u.handler_at();
+        assert_eq!(info.bytes[0], 1 | (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) << 3);
+        assert_eq!(info.bytes[at..at + 4], [0; 4]);
+        // No landing pad before: the LSDA starts with `omit`, then the
+        // encoding of the type table, `absptr`, and the call sites in
+        // ULEB128.
+        assert_eq!(info.bytes[at + 4..at + 6], [0xff, 0x00]);
+        let relocs: Vec<(u32, &str, RelocForm)> =
+            info.relocs.iter().map(|r| (r.offset, r.symbol.as_str(), r.form)).collect();
+        let types_at = info.bytes.len() as u32 - 8;
+        assert_eq!(
+            relocs,
+            [(at as u32, "__gxx_personality_seh0", RelocForm::ImageRel32), (types_at, "_ZTIi", RelocForm::Abs64)]
+        );
+        // `call second` (e8 and 4 bytes), `nop`, then the epilogue.
+        let second = f.relocs.iter().find(|r| r.symbol == "second").unwrap().offset as usize;
+        assert_eq!(f.code[second + 4..], [0x90, 0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3], "{:02x?}", f.code);
+        assert!(f.relocs.iter().any(|r| r.symbol == "_Unwind_Resume"));
+        // Without landing pads, no handler.
+        let (_, plain) = compiled("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  ret v0\n}\n");
+        assert!(plain.data("f").relocs.is_empty() && plain.bytes()[0] == 1);
+        // A personality of DWARF has no place in the tables of Windows.
+        let dwarf = text.replace("__gxx_personality_seh0", "__gxx_personality_v0");
+        let e = compile_function(&parse::function(&dwarf).unwrap(), &|_| false).unwrap_err();
+        assert!(e.0.contains("@guarded: the personality @__gxx_personality_v0 is not a handler"), "{}", e.0);
     }
 
     fn compiled(text: &str) -> (CompiledFunction, Unwind) {

@@ -63,8 +63,12 @@
 //! backends for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,
 //! PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7 write the tables the
 //! unwinder of the system reads (on ARMv7, those of the exception handling
-//! ABI of ARM). The funclets of Windows (`catchswitch`, `catchpad`,
-//! `cleanuppad`...) are refused.
+//! ABI of ARM). On Windows x86-64, the exceptions are those of MinGW
+//! (`x86_64-w64-mingw32`, personality `__gxx_personality_seh0`): the
+//! unwinding information of a function names that handler, which reads the
+//! tables of the Itanium ABI that follow it. The funclets of the Microsoft
+//! convention (`catchswitch`, `catchpad`, `cleanuppad`..., which clang
+//! writes for `x86_64-pc-windows-msvc`) are refused.
 //!
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its

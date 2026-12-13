@@ -294,6 +294,9 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
                 ryvex_ir::RelocForm::Prel31 | ryvex_ir::RelocForm::Needs => {
                     return Err(Error(format!("{}: a relocation of the unwinding tables of ARM", d.name)));
                 }
+                ryvex_ir::RelocForm::ImageRel32 => {
+                    return Err(Error(format!("{}: an address relative to the image, which only PE/COFF has", d.name)));
+                }
             };
             let (offset, addend) = (offset as u32 + r.offset, r.addend);
             sec.relocs.push(Pending { offset, kind, symbol: &r.symbol, addend, from });

@@ -492,15 +492,19 @@ mod tests {
             linkage: Linkage::Local,
             writable: false,
             align: 4,
-            bytes: vec![1, 4, 1, 0, 4, 2, 0, 0],
+            bytes: vec![0x19, 4, 1, 0, 4, 2, 0, 0, 0, 0, 0, 0],
             zeros: 0,
             section: Some(".xdata".into()),
-            relocs: vec![ryvex_ir::Reloc {
-                offset: 4,
-                symbol: "f".into(),
-                addend: 0,
-                form: ryvex_ir::RelocForm::Abs32,
-            }],
+            relocs: vec![
+                ryvex_ir::Reloc { offset: 4, symbol: "f".into(), addend: 0, form: ryvex_ir::RelocForm::Abs32 },
+                // The handler of the function, as Windows reads it.
+                ryvex_ir::Reloc {
+                    offset: 8,
+                    symbol: "__gxx_personality_seh0".into(),
+                    addend: 0,
+                    form: ryvex_ir::RelocForm::ImageRel32,
+                },
+            ],
         };
         let bytes = encode_extra(&code, &Extra::Data(data.clone()));
         assert_eq!(decode_extra(&bytes).unwrap(), (code.clone(), Extra::Data(data)));

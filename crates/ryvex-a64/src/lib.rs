@@ -350,7 +350,7 @@ b4:
         assert_eq!(
             err,
             "@guarded: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
-             s390x, SPARC64, i686 and ARMv7, not for macOS"
+             s390x, SPARC64, i686 and ARMv7, and for Windows on x86-64, not for macOS"
         );
         m.functions.pop();
         assert!(A64.compile_for(&m, Os::Macos).unwrap().data.is_empty());

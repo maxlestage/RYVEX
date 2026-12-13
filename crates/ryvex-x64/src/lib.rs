@@ -373,9 +373,10 @@ b4:
         let frames = &obj.data[0];
         let targets: Vec<&str> = frames.relocs.iter().map(|r| r.symbol.as_str()).collect();
         assert_eq!(targets, ["plain", "DW.ref.__gxx_personality_v0", "guarded", "GCC_except_table1"]);
-        // Nothing of this for the other systems.
+        // Nothing of this for macOS; Windows has handlers of its own.
         assert!(darwin::compile(&m).unwrap_err().0.contains("@guarded: unwinding is compiled for"));
         let f = &m.functions[1];
-        assert!(win64::compile_function(f, &|_| false).unwrap_err().0.contains("not for Windows"));
+        let e = win64::compile_function(f, &|_| false).unwrap_err().0;
+        assert!(e.contains("@guarded: the personality @__gxx_personality_v0 is not a handler"), "{e}");
     }
 }

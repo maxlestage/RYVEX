@@ -910,13 +910,17 @@ impl Lower<'_> {
                 let target = self.block_index(to);
                 self.e(Inst::Jmp { target })
             }
-            // `_Unwind_Resume` does not return.
+            // `_Unwind_Resume` does not return. On Windows, its argument is
+            // in rcx, and the call leaves it its 32 bytes.
             Term::Resume(v) => {
                 let r = self.reg(v);
-                let rdi = Reg::phys(RDI);
-                self.e(Inst::Mov { s: Size::Q, dst: rdi, src: r });
+                let first = Reg::phys(if self.conv == Conv::Win64 { RCX } else { RDI });
+                if self.conv == Conv::Win64 {
+                    self.outgoing = self.outgoing.max(32);
+                }
+                self.e(Inst::Mov { s: Size::Q, dst: first, src: r });
                 let clobbers = self.conv.caller_saved();
-                self.e(Inst::CallSym { sym: "_Unwind_Resume".into(), args: vec![rdi], rets: vec![], clobbers });
+                self.e(Inst::CallSym { sym: "_Unwind_Resume".into(), args: vec![first], rets: vec![], clobbers });
                 self.e(Inst::Ud2)
             }
         }

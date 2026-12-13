@@ -577,6 +577,9 @@ pub struct Asm {
     /// `ret`, the instructions Windows knows as the end of a function when
     /// it walks the stack, and not with `leave`.
     pub windows: bool,
+    /// The function has a handler of exceptions on Windows: no call is
+    /// right before an epilogue (see [`Inst::Ret`]).
+    pub handler: bool,
     /// What the unwinder of Linux needs: the calls (those that may unwind
     /// with the index of their landing block in place of a landing pad) and
     /// the rules of the epilogues.
@@ -613,6 +616,7 @@ impl Asm {
             block_at: vec![0; blocks],
             fixups: vec![],
             windows: false,
+            handler: false,
             unwind: Unwind::default(),
         }
     }
@@ -954,6 +958,14 @@ impl Asm {
             }
             Inst::Jcc { cc, target } => self.jump_to(&[0x0f, 0x80 + *cc as u8], *target),
             Inst::Ret { .. } => {
+                // Windows takes a return address on the first instruction of
+                // an epilogue for a frame being undone, whose handler it does
+                // not call: a call right before one is followed by a `nop`,
+                // as clang does.
+                let after_call = self.unwind.calls.last().is_some_and(|c| c.end as usize == self.code.len());
+                if self.handler && after_call && frame.saved.is_empty() {
+                    self.b(0x90);
+                }
                 for n in 0..frame.saved.len() {
                     self.saved_reg(true, frame, n);
                 }

@@ -511,3 +511,20 @@ fn the_relocations_of_the_index_of_arm() {
     assert_eq!(parse::module(&printed).unwrap(), m);
     assert_eq!(ryvex_ir::binary::read_module(&ryvex_ir::binary::module(&m)).unwrap(), m);
 }
+
+/// The address relative to the image of the unwinding information of
+/// Windows (the handler of a function): kept by the text and the binary
+/// form, 4 bytes.
+#[test]
+fn the_relocations_relative_to_the_image() {
+    let text = "fn @handler() {\nb0:\n  ret\n}\n\
+                data @info align 4 = \"\\x19\\x00\\x00\\x00\\x00\\x00\\x00\\x00\" { 4: imagerel @handler }\n";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.data[0].relocs[0].form, RelocForm::ImageRel32);
+    assert_eq!(RelocForm::ImageRel32.bytes(), 4);
+    let printed = m.to_string();
+    assert!(printed.contains("{ 4: imagerel @handler }"), "{printed}");
+    assert_eq!(parse::module(&printed).unwrap(), m);
+    assert_eq!(ryvex_ir::binary::read_module(&ryvex_ir::binary::module(&m)).unwrap(), m);
+}

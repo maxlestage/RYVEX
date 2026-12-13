@@ -1099,6 +1099,12 @@ pub enum RelocForm {
     /// its address anywhere (`R_ARM_NONE`: the unwinding routines of ARM
     /// that the index of its tables names by a number).
     Needs,
+    /// 4 bytes: the address of the symbol plus the addend, minus the address
+    /// the image is loaded at: an address relative to the image (RVA) of
+    /// PE/COFF, as the unwinding information of Windows holds them
+    /// (`IMAGE_REL_AMD64_ADDR32NB`). Where nothing is loaded at an image
+    /// base (the interpreter), the address itself.
+    ImageRel32,
 }
 
 impl RelocForm {
@@ -1106,7 +1112,7 @@ impl RelocForm {
     pub fn bytes(self) -> u32 {
         match self {
             RelocForm::Abs64 => 8,
-            RelocForm::Rel32 | RelocForm::Abs32 | RelocForm::Prel31 => 4,
+            RelocForm::Rel32 | RelocForm::Abs32 | RelocForm::Prel31 | RelocForm::ImageRel32 => 4,
             RelocForm::Needs => 0,
         }
     }

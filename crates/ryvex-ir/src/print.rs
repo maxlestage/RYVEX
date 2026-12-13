@@ -83,6 +83,7 @@ impl fmt::Display for Data {
                         RelocForm::Abs32 => "abs32 ",
                         RelocForm::Prel31 => "prel31 ",
                         RelocForm::Needs => "needs ",
+                        RelocForm::ImageRel32 => "imagerel ",
                     };
                     match r.addend {
                         0 => format!("{}: {form}{}", r.offset, sym(&r.symbol)),
