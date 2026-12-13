@@ -490,6 +490,35 @@ mod tests {
         let _ = ryvex_cache::remove_all(&dir);
     }
 
+    /// Entries used in the same second leave in the order of the
+    /// directory, which follows their keys: a budget that holds the largest
+    /// entry keeps at least one, whichever comes last (one of a third of
+    /// the total kept nothing when the largest, more than that third, came
+    /// last).
+    #[test]
+    fn a_budget_that_holds_the_largest_entry_keeps_one() {
+        for round in 0..24 {
+            let dir = temp(&format!("largest-{round}"));
+            let mut sizes = vec![120, 150, 200, 1400, 1600, 1800, 2600, 3700];
+            sizes.insert(round % (sizes.len() + 1), 41_000);
+            let all: Vec<_> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &n)| (entry_key(&format!("print {round}"), &i.to_string()), format!("f{i}"), vec![7; n]))
+                .collect();
+            let largest = 41_000 + 40;
+            let options =
+                Options { dir: Some(dir.clone()), max_bytes: Some(largest), memory: Some(0), ..keep_an_hour() };
+            let cache = WorkerCache::open(&options, Policy::default()).unwrap();
+            cache.write(&all);
+            cache.close();
+            let store = Store::open(dir.join(ENTRIES));
+            let kept: u64 = store.entries().iter().map(|e| e.meta.size).sum();
+            assert!(kept <= largest && kept > 0, "round {round}: {kept} bytes kept");
+            let _ = ryvex_cache::remove_all(&dir);
+        }
+    }
+
     #[test]
     fn foreign_and_busy_directories_are_refused() {
         let dir = temp("foreign");

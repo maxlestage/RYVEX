@@ -572,14 +572,20 @@ fn a_worker_keeps_what_it_compiled() {
     assert_eq!(third.answered(0), (sent, sent));
     assert!(same("fourth"));
     third.stop();
-    // A smaller budget: the directory holds no more once swept.
-    let total: u64 = kept_files(&kept).iter().map(|f| f.metadata().unwrap().len()).sum();
-    let budget = total / 3;
+    // A smaller budget: the directory holds no more once swept. The sweep
+    // goes from the least recently used, and entries used in the same
+    // second go in the order of the directory: a budget below the largest
+    // entry may keep nothing, when that entry comes last. One that holds
+    // the largest keeps at least one entry, whatever the order.
+    let sizes: Vec<u64> = kept_files(&kept).iter().map(|f| f.metadata().unwrap().len()).collect();
+    let total: u64 = sizes.iter().sum();
+    let budget = (total / 3).max(sizes.iter().copied().max().unwrap_or(0));
+    assert!(budget < total, "{sizes:?}");
     let budget_arg = budget.to_string();
     let small = Worker::start_with(&["--cache", kept_arg, "--cache-life", "ttl=1h", "--cache-max", &budget_arg]);
     small.stop();
     let left: u64 = kept_files(&kept).iter().map(|f| f.metadata().unwrap().len()).sum();
-    assert!(left <= budget && left > 0, "{left} bytes kept, budget {budget}");
+    assert!(left <= budget && left > 0, "{left} bytes kept, budget {budget}, entries {sizes:?}");
 }
 
 #[test]
