@@ -687,7 +687,10 @@ fn linux_on_loongarch64() {
 
 #[test]
 fn linux_on_ppc64le() {
-    check("ppc64le-linux", "powerpc64le-unknown-linux-gnu");
+    // The long double of ppc64le glibc is the double-double of IBM, which
+    // ryvex-c follows; a clang built to default to IEEE binary128 (as some
+    // distributions build it) is asked for that one.
+    check_with("ppc64le-linux", "powerpc64le-unknown-linux-gnu", &["-mabi=ibmlongdouble"]);
 }
 
 #[test]
