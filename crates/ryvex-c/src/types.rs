@@ -188,6 +188,11 @@ pub struct Record {
     pub fields: Vec<Field>,
     pub size: u64,
     pub align: u64,
+    /// The alignment its members give it, what each asks included, but not
+    /// what the structure itself asks (`__attribute__((aligned))` on it):
+    /// clang's unadjusted alignment, by which AAPCS64 places a composite
+    /// of 16 bytes in an even pair of registers ([`crate::abi::even_pair`]).
+    pub natural_align: u64,
     pub complete: bool,
 }
 
@@ -559,6 +564,7 @@ impl Types {
         let mut bit: u64 = 0;
         let mut size: u64 = 0;
         let mut align: u64 = packing.align.max(1);
+        let mut natural: u64 = 1;
         let mut readable = true;
         // The bit-fields whose unit is aligned to less than its size: where
         // each unit ends.
@@ -604,6 +610,7 @@ impl Types {
                     bit += w as u64;
                     if name.is_some() {
                         align = align.max(talign);
+                        natural = natural.max(talign);
                     }
                 }
                 None => {
@@ -611,6 +618,7 @@ impl Types {
                     fields.push(Field { name, ty, offset: bit / 8, bits: None, volatile, quals });
                     bit += tsize * 8;
                     align = align.max(talign);
+                    natural = natural.max(talign);
                 }
             }
             size = size.max(bit.div_ceil(8));
@@ -620,6 +628,7 @@ impl Types {
         let r = &mut self.records[id as usize];
         r.fields = fields;
         r.align = align;
+        r.natural_align = natural;
         r.size = size;
         r.complete = true;
         readable
@@ -691,6 +700,7 @@ impl Types {
         let r = &mut self.records[id as usize];
         r.fields = fields;
         r.align = align;
+        r.natural_align = align;
         r.size = size.next_multiple_of(align);
         r.complete = true;
     }
@@ -813,7 +823,15 @@ mod tests {
 
     fn record(t: &mut Types, union: bool, members: Vec<(&str, Type, Option<u32>)>) -> u32 {
         let id = t.records.len() as u32;
-        t.records.push(Record { tag: None, union, fields: vec![], size: 0, align: 1, complete: false });
+        t.records.push(Record {
+            tag: None,
+            union,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         let members = members.into_iter().map(|(n, ty, width)| Member { width, ..Member::new(Some(n.into()), ty) });
         t.layout(id, members.collect(), Packing::default());
         id
@@ -836,7 +854,15 @@ mod tests {
         let ll = Type::Int(IntKind::LongLong, true);
         let layout = |t: &mut Types, members: Vec<(&str, Type, Option<u32>)>| {
             let id = t.records.len() as u32;
-            t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+            t.records.push(Record {
+                tag: None,
+                union: false,
+                fields: vec![],
+                size: 0,
+                align: 1,
+                natural_align: 1,
+                complete: false,
+            });
             let members = members.into_iter().map(|(n, ty, width)| Member { width, ..Member::new(Some(n.into()), ty) });
             let readable = t.layout(id, members.collect(), Packing::default());
             let r = t.record(id);

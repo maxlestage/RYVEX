@@ -62,8 +62,10 @@
 //! AArch64 in the save area of its kind of registers or on the stack, and
 //! through its address when it has more than 16 bytes and is not a
 //! homogeneous float aggregate. The structures the mapping does not pass as
-//! the C convention does are refused there ([`va_arg_refused`]): those
-//! aligned to more than 8 bytes.
+//! the C convention does are refused there ([`va_arg_refused`]): on x86-64
+//! those aligned to more than 16 bytes; on AArch64 those whose members
+//! align them to more than 8 bytes, but those of 16 bytes that are in an
+//! even pair of registers ([`even_pair`]).
 //!
 //! # Windows on x86-64
 //!
@@ -344,9 +346,11 @@
 //! and SPARC64 a structure that holds one is passed by the address of a
 //! copy, its place in the registers of each convention not being written;
 //! the C convention does otherwise, and [`Sig::c_abi`] says so. AArch64
-//! and RISC-V 32 place them as C does, but for a structure of 16 bytes on
-//! AArch64 that holds one with something else (a union), in integer
-//! registers.
+//! and RISC-V 32 place them as C does: on AArch64 a structure of 16 bytes
+//! that holds one with something else (a union of one and a `long`) is in
+//! an even pair of integer registers, or at a multiple of 16 bytes of the
+//! stack, as an `__int128` ([`even_pair`]), a named argument, a variable
+//! one and a result in x0 and x1.
 //!
 //! On x86-64 and i686 Linux ([`x87_long_double`]) it is the 80-bit extended
 //! type of x87, 16 bytes aligned to 16 on x86-64 and 12 aligned to 4 on
@@ -877,8 +881,10 @@ pub fn va_arg_indirect(t: &Type, conv: Conv, types: &Types) -> bool {
 }
 
 /// Why `va_arg` does not read a value of this type, if it does not: the
-/// structures aligned to more than 8 bytes on x86-64 and AArch64, which the
-/// convention places otherwise than the mapping, and a `long double` where
+/// structures aligned to more than 16 bytes on x86-64, and on AArch64 those
+/// whose members align them to more than 8 bytes but those in an even pair
+/// of registers ([`even_pair`]), which the convention places otherwise
+/// than the mapping, and a `long double` where
 /// C has another type for it than RYVEX ([`long_double_refused`]).
 pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static str> {
     if let Some(why) = types.long_double_refused
@@ -900,9 +906,48 @@ pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static st
         // every register it wants, else at a multiple of 16 bytes of the
         // stack.
         Conv::SysV if t.is_record() && types.align(t) > 16 => Some("a structure aligned to more than 16 bytes"),
-        Conv::Aapcs64 if t.is_record() && types.align(t) > 8 => Some("a structure aligned to more than 8 bytes"),
+        // AArch64: one aligned to 16 bytes by its members is in an even
+        // pair of registers ([`even_pair`]); by an attribute of its own,
+        // where any other is.
+        Conv::Aapcs64 if t.is_record() && natural_align(t, types) > 8 && !even_pair(t, conv, types) => {
+            Some("a structure aligned to more than 8 bytes")
+        }
         _ => None,
     }
+}
+
+/// AArch64 Linux: whether an aggregate travels in an even pair of integer
+/// registers, or in 16 bytes of the stack at a multiple of 16, as an
+/// `__int128` does: one of 16 bytes that is not a homogeneous aggregate of
+/// floats, whose members align it to 16 bytes (an `__int128`, a `long
+/// double` with something else, as in a union of one and a `long`, or a
+/// member that asks for it), as AAPCS64 rounds the register up for a
+/// composite aligned to 16. What the structure asks for itself is not
+/// counted, as clang counts it: such a structure aligned to 16 bytes by an
+/// attribute alone is in the next two registers. `va_arg` reads it so too.
+pub fn even_pair(t: &Type, conv: Conv, types: &Types) -> bool {
+    conv == Conv::Aapcs64
+        && t.is_record()
+        && types.size(t) == 16
+        && natural_align(t, types) == 16
+        && matches!(classify_value(t, conv, types, Pass::Named).0, Class::Pieces(ps) if ps.iter().all(|p| p.0 == T::I64))
+}
+
+/// The alignment of a type without what a structure asks for itself
+/// ([`crate::types::Record::natural_align`]).
+pub fn natural_align(t: &Type, types: &Types) -> u64 {
+    match t {
+        Type::Record(id) => types.record(*id).natural_align,
+        Type::Array(e, _) | Type::Volatile(e) => natural_align(e, types),
+        t => types.align(t),
+    }
+}
+
+/// Whether an aggregate that goes whole on the stack starts at a multiple
+/// of 16 bytes there: aligned to 16 bytes, by its members alone on AArch64
+/// Linux ([`natural_align`]).
+pub fn stack_even(t: &Type, conv: Conv, types: &Types) -> bool {
+    if conv == Conv::Aapcs64 { natural_align(t, types) == 16 } else { types.align(t) == 16 }
 }
 
 /// AArch64 Linux: how many `long double` of 128 bits a type is as an
@@ -1019,8 +1064,8 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
     }
     // A `long double` of 128 bits in a structure. AArch64: a homogeneous
     // aggregate of them in vector registers, a larger structure by the
-    // address of a copy, one of 16 bytes in two integer registers (from an
-    // even one, which is not done). RISC-V 32: by the address of a copy,
+    // address of a copy, one of 16 bytes in two integer registers, from an
+    // even one ([`even_pair`]). RISC-V 32: by the address of a copy,
     // as every aggregate of more than 8 bytes. Elsewhere its place in the
     // registers of the convention is not written; by the address of a copy,
     // a result in memory, as RYVEX alone has it.
@@ -1037,12 +1082,7 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
         return match conv {
             Conv::Aapcs64 => match quad_members(t, conv, types) as u32 {
                 0 if size > 16 => (Class::Indirect, None),
-                0 => (
-                    Class::Pieces((0..size.div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect()),
-                    Some(
-                        "a structure of 16 bytes with a long double, not of long double alone, passed by value".into(),
-                    ),
-                ),
+                0 => (Class::Pieces((0..size.div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect()), None),
                 n => (Class::Pieces((0..2 * n).map(|i| (T::F64, i * 8)).collect()), None),
             },
             Conv::Ilp32d => (Class::Indirect, None),
@@ -1594,8 +1634,9 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
         }
         if matches!(conv, Conv::Aapcs64 | Conv::WinArm64) {
             // An `__int128` takes an even pair of registers, or 16 bytes of
-            // the stack at a multiple of 16.
-            let wide = p.is_int128();
+            // the stack at a multiple of 16, and so does a structure of 16
+            // bytes aligned to 16 on Linux ([`even_pair`]).
+            let wide = p.is_int128() || even_pair(p, conv, types);
             if wide && ni % 2 == 1 && ni + 3 <= gprs {
                 pad.push(T::I64);
                 ni += 1;
@@ -3200,7 +3241,15 @@ mod tests {
 
     fn rec(types: &mut Types, members: Vec<Type>) -> Type {
         let id = types.records.len() as u32;
-        types.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        types.records.push(Record {
+            tag: None,
+            union: false,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         let members = members.into_iter().map(|t| Member::new(Some("m".into()), t)).collect();
         types.layout(id, members, Packing::default());
         Type::Record(id)
@@ -3310,7 +3359,15 @@ mod tests {
         assert!(sig.c_abi.is_none() && sig.order.is_empty());
         // Packed, the members keep their registers.
         let id = t.records.len() as u32;
-        t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        t.records.push(Record {
+            tag: None,
+            union: false,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         let members = vec![Member::new(Some("f".into()), Type::Float), Member::new(Some("d".into()), DOUBLE)];
         t.layout(id, members, Packing { packed: true, ..Packing::default() });
         let packed = classify(&Type::Record(id), Conv::La64, &t, Pass::Named).0;
@@ -3546,6 +3603,60 @@ mod tests {
         assert_eq!(va_arg_refused(&two, conv, &t), None);
         assert_eq!(va_arg_refused(&five, conv, &t), None);
         assert_eq!(long_double_refused(Target::new(Arch::Aarch64, Os::Linux)), None);
+        // A union of one and a `long`: an even pair of integer registers,
+        // as an `__int128`, or 16 bytes of the stack at a multiple of 16; in
+        // x0 and x1 as a result.
+        let id = t.records.len() as u32;
+        t.records.push(Record {
+            tag: None,
+            union: true,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
+        t.layout(
+            id,
+            vec![Member::new(Some("v".into()), ld.clone()), Member::new(Some("l".into()), LONG)],
+            Packing::default(),
+        );
+        let union = Type::Record(id);
+        let ints = Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]);
+        assert!(even_pair(&union, conv, &t) && !even_pair(&union, Conv::Apple64, &t));
+        assert_eq!(classify(&union, conv, &t, Pass::Named), (ints.clone(), None));
+        let sig = signature(&[INT, union.clone(), INT], &union, conv, &t, None, false);
+        assert_eq!(
+            (&sig.pads[1][..], &sig.ir_params[..]),
+            (&[T::I64][..], &[T::I32, T::I64, T::I64, T::I64, T::I32][..])
+        );
+        assert_eq!((sig.ir_ret, &sig.extra_rets[..], sig.c_abi), (Some(T::I64), &[T::I64][..], None));
+        let mut late = vec![LONG; 7];
+        late.extend([union.clone(), INT, union.clone()]);
+        let sig = signature(&late, &INT, conv, &t, None, false);
+        // x7 left empty, the union at stack+0, the int at 16, a word left
+        // empty, the union at 32.
+        assert_eq!((&sig.pads[7][..], &sig.pads[9][..]), (&[T::I64][..], &[T::I64][..]));
+        assert_eq!(va_arg_refused(&union, conv, &t), None);
+        // Aligned to 16 bytes by an attribute of its own alone: in the next
+        // two registers.
+        let id = t.records.len() as u32;
+        t.records.push(Record {
+            tag: None,
+            union: false,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
+        let members = vec![Member::new(Some("a".into()), LONG), Member::new(Some("b".into()), LONG)];
+        t.layout(id, members, Packing { align: 16, ..Packing::default() });
+        let attribute = Type::Record(id);
+        assert_eq!((t.align(&attribute), natural_align(&attribute, &t)), (16, 8));
+        assert!(!even_pair(&attribute, conv, &t) && va_arg_refused(&attribute, conv, &t).is_none());
+        let sig = signature(&[INT, attribute.clone()], &INT, conv, &t, None, false);
+        assert!(sig.pads[1].is_empty() && sig.c_abi.is_none());
         // RISC-V 32: by the address of a copy, returned through a hidden
         // address.
         let mut t = Types { quad: true, ilp32: true, ..Types::default() };
@@ -3604,7 +3715,15 @@ mod tests {
         // A packed structure with a member out of its alignment is of the
         // class MEMORY too; the integer after it takes the register it left.
         let id = t.records.len() as u32;
-        t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        t.records.push(Record {
+            tag: None,
+            union: false,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         let members = vec![Member::new(Some("c".into()), Type::char_type(true)), Member::new(Some("i".into()), INT)];
         t.layout(id, members, Packing { packed: true, ..Packing::default() });
         let p5 = Type::Record(id);
@@ -3630,7 +3749,15 @@ mod tests {
         // Bit-fields reach the second eightbyte of a packed structure: an
         // integer there, not a float.
         let id = t.records.len() as u32;
-        t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        t.records.push(Record {
+            tag: None,
+            union: false,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         let members = vec![
             Member::new(Some("a".into()), Type::char_type(true)),
             Member { width: Some(20), ..Member::new(Some("b".into()), INT) },
@@ -3687,7 +3814,15 @@ mod tests {
         // A packed structure of 13 bytes: two integer registers, as an
         // argument, a variable one and a result.
         let id = t.records.len() as u32;
-        t.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        t.records.push(Record {
+            tag: None,
+            union: false,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         let members = vec![
             Member::new(Some("c".into()), Type::char_type(true)),
             Member::new(Some("i".into()), INT),
@@ -3726,7 +3861,15 @@ mod tests {
         // A union of floats of one type: the floats of its largest member.
         let d2 = rec(&mut t, vec![DOUBLE, DOUBLE]);
         let id = t.records.len() as u32;
-        t.records.push(Record { tag: None, union: true, fields: vec![], size: 0, align: 1, complete: false });
+        t.records.push(Record {
+            tag: None,
+            union: true,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         let members = vec![Member::new(Some("a".into()), DOUBLE), Member::new(Some("b".into()), d2)];
         t.layout(id, members, Packing::default());
         let union = Type::Record(id);

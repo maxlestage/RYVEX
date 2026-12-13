@@ -1147,6 +1147,18 @@ impl<'a, 'm> Fx<'a, 'm> {
                     vals
                 }
                 Pass::FloatPair => self.float_halves(mine[0]).to_vec(),
+                // The caller's copy of each 16 bytes, gathered in one.
+                Pass::Vector { parts } => match mine[..] {
+                    [one] => self.load_value(&p.ty, one)?,
+                    _ => {
+                        let s = self.slot(16 * parts, 16)?;
+                        for (j, &part) in mine.iter().enumerate() {
+                            let to = self.ptr_add_k(s, 16 * j as i64);
+                            self.copy_inline(to, part, 16, false);
+                        }
+                        self.load_value(&p.ty, s)?
+                    }
+                },
             };
             if p.attrs.sret.is_some() && sig.sret_ret {
                 self.sret = Some(vals[0]);
@@ -2581,10 +2593,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                     .map(|g| if g.len() == 2 { self.float_pair(&[vals[g[0]], vals[g[1]]]) } else { vals[g[0]] })
                     .collect()
             }
-            RetForm::Xmm0 => {
+            RetForm::Xmm { parts } => {
                 let leaves = self.leaves(ty)?;
                 let mut out = vec![];
-                for q in 0..2 {
+                for q in 0..2 * parts {
                     let inside: Vec<(Leaf, Value)> =
                         leaves.iter().copied().zip(vals.iter().copied()).filter(|(l, _)| l.offset / 8 == q).collect();
                     if let [(l, v)] = inside[..]
@@ -2699,7 +2711,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
-            RetForm::Xmm0 => {
+            RetForm::Xmm { .. } => {
                 let mut out = vec![];
                 for l in self.leaves(ty)? {
                     let word = vals[(l.offset / 8) as usize];
@@ -2903,6 +2915,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                 })
                 .collect(),
             Pass::FloatPair => vec![self.float_pair(&vs)],
+            Pass::Vector { parts } => {
+                let copy = self.slot(16 * parts, 16)?;
+                self.store_value(ty, vs, copy)?;
+                (0..*parts).map(|j| self.ptr_add_k(copy, 16 * j as i64)).collect()
+            }
             Pass::FloatAsInt(t) => {
                 let v = vs[0];
                 if *t == Type::F32 {

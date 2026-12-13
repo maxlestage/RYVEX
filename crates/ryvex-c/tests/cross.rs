@@ -24,6 +24,9 @@
 //!   sides of `abi/long_double.c`, `abi/long_double_records.c` and
 //!   `abi/long_double_edges.c` against clang and against GCC (`gcc -m32`
 //!   for i686), and the programs with the C library, natively;
+//! - on AArch64, the structures and unions of 16 bytes aligned to 16 by
+//!   their members (a `long double` with a `long`, an `__int128`), in even
+//!   pairs of registers, `abi/aligned_records.c`;
 //! - what the headers and the predefined macros say of each target: the
 //!   byte order of `<endian.h>`, the sign of `char`, the sizes.
 //!
@@ -816,6 +819,18 @@ fn quad_records(m: Machine) {
     eprintln!("{}: {checks} checks of long double records, each in both directions at -O0 and -O2", m.name());
 }
 
+/// `abi/aligned_records.c` in both directions: on AArch64 Linux, a union
+/// of 16 bytes of a `long double` and a `long`, and the structures of 16
+/// bytes aligned to 16 by their members (an `__int128`, a member that asks
+/// for it), in an even pair of registers or at a multiple of 16 bytes of
+/// the stack, as named and variable arguments and as results, and one
+/// aligned by an attribute of its own alone, in the next registers.
+fn aligned_records(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "aligned_records.c", 150);
+    eprintln!("{}: {checks} checks of records aligned to 16 bytes, each in both directions at -O0 and -O2", m.name());
+}
+
 /// `abi/long_double_library.c` in both directions: the calls of the
 /// functions of libgcc for `long double`, against functions of the program
 /// that stand for them: for RISC-V 32, whose libgcc is not at hand here,
@@ -1044,6 +1059,7 @@ fn the_c_library_of_ppc64_elfv1_takes_the_long_double_of_64_bits() {
 #[test]
 fn ryvex_c_and_clang_pass_long_double_on_aarch64() {
     quad_records(AARCH64);
+    aligned_records(AARCH64);
     quad_library_calls(AARCH64);
     quad_long_double(AARCH64);
     quad_long_double_with_libc(AARCH64);

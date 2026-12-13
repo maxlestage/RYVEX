@@ -1865,7 +1865,7 @@ impl<'a> FnGen<'a> {
                 Class::Pieces(ps) => {
                     let kinds: Vec<T> = ps.iter().map(|p| p.0).collect();
                     // One piece is placed as a scalar is.
-                    let places = if lty.is_int128() {
+                    let places = if lty.is_int128() || abi::even_pair(&lty, self.conv, self.types) {
                         Some(slots.int128().to_vec())
                     } else if let [t] = kinds[..] {
                         Some(vec![slots.scalar(t)])
@@ -1962,7 +1962,7 @@ impl<'a> FnGen<'a> {
     fn received_whole(&mut self, incoming: &[Value], slots: &mut abi::Slots, ty: &Type, loc: Loc) -> Result<Value> {
         let words = self.size(ty).div_ceil(8) as usize;
         let align = self.types.align(ty).max(8);
-        let first = slots.stack_from(words, align == 16);
+        let first = slots.stack_from(words, abi::stack_even(ty, self.conv, self.types));
         let image = self.slot(8 * words as u64, align);
         for w in 0..words {
             let v = self.received(incoming, Slot::Stack(first + w), T::I64, loc)?;
@@ -3861,7 +3861,7 @@ impl<'a> FnGen<'a> {
                         placed.push((x, Slot::Stack(first + k)));
                     }
                 }
-                (Class::Pieces(ps), RV::Mem(src)) if t.is_int128() => {
+                (Class::Pieces(ps), RV::Mem(src)) if t.is_int128() || abi::even_pair(t, self.conv, self.types) => {
                     for ((pt, off), s) in ps.into_iter().zip(slots.int128()) {
                         let x = self.load(pt, *src, off as i64);
                         placed.push((x, s));
@@ -3885,7 +3885,7 @@ impl<'a> FnGen<'a> {
                             placed.push((x, s));
                         }
                     } else {
-                        let even = self.types.align(t) == 16;
+                        let even = abi::stack_even(t, self.conv, self.types);
                         self.place_whole(&mut placed, &mut slots, tmp, size, even);
                     }
                 }
@@ -4166,7 +4166,9 @@ impl<'a> FnGen<'a> {
             self.store(next, addr, 8);
             return Ok(RV::Mem(over));
         }
-        if ty.is_int128() {
+        // AArch64: a structure of 16 bytes aligned to 16 by its members
+        // is where an `__int128` is.
+        if ty.is_int128() || abi::even_pair(ty, self.conv, self.types) {
             return Ok(RV::Mem(self.va_arg_int128(addr)));
         }
         if !ty.is_record() {

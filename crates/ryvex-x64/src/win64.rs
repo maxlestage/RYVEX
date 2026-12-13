@@ -29,8 +29,9 @@
 //! Floats go on up to xmm5 only, the last register a call does not keep; a
 //! function with more is refused. But two `f64` first are the two halves of
 //! xmm0, the low one first: that is how the IR says a result of 16 bytes
-//! that Windows returns whole in xmm0, an `__int128` or a vector of SSE (see
-//! [`lower::xmm0_whole`]); `movlhps` joins them, `movhlps` parts them.
+//! that Windows returns whole in xmm0, an `__int128` or a vector of SSE;
+//! four `f64` alone are xmm0 and xmm1 whole, a vector of 32 bytes (see
+//! [`lower::xmm_whole`]); `movlhps` joins them, `movhlps` parts them.
 //!
 //! The frame is the one of the Linux code: rbp is the frame pointer, the
 //! registers the function must keep are saved below it (the XMM ones whole,

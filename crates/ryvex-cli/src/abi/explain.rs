@@ -411,7 +411,11 @@ impl Banks {
                 let place = self.stack.take(16, 16);
                 Out::on_stack(format!("{X87} on the stack, at a multiple of 16 bytes"), place, 16)
             }
-            Class::Pieces(pieces) if types.is_pair(t) => self.int128(pieces, what(t, types), variable),
+            // AArch64 Linux: an aggregate of 16 bytes aligned to 16 by its
+            // members too.
+            Class::Pieces(pieces) if types.is_pair(t) || abi::even_pair(t, self.conv, types) => {
+                self.int128(pieces, what(t, types), variable)
+            }
             Class::Pieces(pieces) => self.aggregate(pieces, t, types, variable),
             Class::Narrow(_) | Class::Right(_) => {
                 Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], vec![self.integer(T::I64)])
@@ -538,11 +542,13 @@ impl Banks {
             }
         }
         // Apple gives a homogeneous aggregate on the stack its own size and
-        // alignment; the others round it to 8 bytes.
+        // alignment; the others round it to 8 bytes. AArch64 Linux counts
+        // the alignment its members give it alone.
+        let align = if self.conv == Conv::Aapcs64 { abi::natural_align(t, types) } else { types.align(t) };
         let place = if self.conv == Conv::Apple64 && floats == pieces.len() {
-            self.stack.take(size, types.align(t))
+            self.stack.take(size, align)
         } else {
-            self.stack.take(size.next_multiple_of(8), types.align(t).max(8))
+            self.stack.take(size.next_multiple_of(8), align.max(8))
         };
         Out::on_stack(format!("{what} on the stack: too few registers left for all of it"), place, size)
     }

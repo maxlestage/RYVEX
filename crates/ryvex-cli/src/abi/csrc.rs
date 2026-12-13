@@ -441,7 +441,15 @@ mod tests {
 
     fn record(types: &mut Types, members: Vec<(&str, Type)>, packing: Packing) -> Type {
         let id = types.records.len() as u32;
-        types.records.push(Record { tag: None, union: false, fields: vec![], size: 0, align: 1, complete: false });
+        types.records.push(Record {
+            tag: None,
+            union: false,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         let members = members.into_iter().map(|(n, t)| Member::new(Some(n.into()), t)).collect();
         types.layout(id, members, packing);
         Type::Record(id)

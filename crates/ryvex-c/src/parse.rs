@@ -1071,6 +1071,7 @@ impl Parser {
             fields: vec![],
             size: 0,
             align: 1,
+            natural_align: 1,
             complete: false,
         });
         let vp = Type::ptr(Type::Void);
@@ -1237,7 +1238,15 @@ impl Parser {
     }
 
     fn new_record(&mut self, tag: Option<Rc<str>>, union: bool) -> u32 {
-        self.types.records.push(Record { tag, union, fields: vec![], size: 0, align: 1, complete: false });
+        self.types.records.push(Record {
+            tag,
+            union,
+            fields: vec![],
+            size: 0,
+            align: 1,
+            natural_align: 1,
+            complete: false,
+        });
         self.types.records.len() as u32 - 1
     }
 

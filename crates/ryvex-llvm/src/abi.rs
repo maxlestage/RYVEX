@@ -22,7 +22,9 @@
 //!   named parameters as 8-byte words, and `byval` is the address of a copy
 //!   (as on LoongArch and s390x). A vector of 16 bytes (`<2 x i64>` is how
 //!   clang returns an `__int128`) is a result whole in xmm0, as the two
-//!   `f64` of its quadwords ([`RetForm::Xmm0`]);
+//!   `f64` of its quadwords, one of 32 bytes in xmm0 and xmm1
+//!   ([`RetForm::Xmm`]); as an argument, each 16 bytes of a vector are the
+//!   address of a copy, in a position of their own ([`Pass::Vector`]);
 //! - macOS on Apple Silicon passes every variable argument on the stack, 8
 //!   bytes each (an `i128` at a multiple of 16): a call fills the registers left with dummy arguments first,
 //!   unless the backend is told which arguments are variable (a call by name
@@ -241,6 +243,10 @@ pub enum Pass {
     /// `f64` of the bits of its two floats, the first in the low half (see
     /// [`float_pairs`]).
     FloatPair,
+    /// Windows on x86-64: a vector of SSE (see [`xmm_parts`]), its `parts`
+    /// pieces of 16 bytes each in a copy aligned to 16 that the caller
+    /// makes, and passed by their addresses, one position each.
+    Vector { parts: u64 },
 }
 
 /// A parameter of the RYVEX signature, before placement.
@@ -287,6 +293,7 @@ impl Pass {
             Pass::ByVal32 { size, .. } => vec![Piece::new(Type::I32, false); size.div_ceil(4) as usize],
             Pass::Bits(types) => types.iter().map(|&t| Piece::new(bits_of(t), false)).collect(),
             Pass::FloatPair => vec![Piece::new(Type::F64, false)],
+            Pass::Vector { parts } => vec![Piece::new(Type::Ptr, false); *parts as usize],
         }
     }
 }
@@ -388,6 +395,9 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         });
     }
     let ty = lay.resolve(ty)?;
+    if let Some(parts) = xmm_parts(lay, ty)? {
+        return Ok(Pass::Vector { parts });
+    }
     if abi == Abi::V9 && attrs.inreg && matches!(ty, Ty::Int(32) | Ty::Float) {
         return Ok(Pass::Half(if *ty == Ty::Float { Type::F32 } else { Type::I32 }));
     }
@@ -861,19 +871,38 @@ pub enum RetForm {
     /// x86-64 System V: a value with a `<2 x float>` in it, whose two
     /// floats are one `f64` of their bits (see [`sse_values`]).
     FloatVectors,
-    /// Windows on x86-64: a vector of 16 bytes, whole in xmm0. The results are the two `f64` of the bits of its two
-    /// quadwords, the low one first, which the backend puts in the two
-    /// halves of xmm0 (`ryvex_x64::lower::xmm0_whole`).
-    Xmm0,
+    /// Windows on x86-64: a vector, whole in xmm0 (16 bytes at most), or
+    /// in xmm0 and xmm1 (32 bytes): see [`xmm_parts`]. The results are the
+    /// `f64` of the bits of its quadwords, two for each register, the low
+    /// one first, which the backend puts in the halves of the registers
+    /// (`ryvex_x64::lower::xmm_whole`); those past the end of a smaller
+    /// vector are zeros.
+    Xmm { parts: u64 },
 }
 
-/// Whether a result of this type is whole in xmm0 on Windows on x86-64: a
-/// vector of 16 bytes, as the backend of LLVM returns it. clang returns an
-/// `__int128` so, as a `<2 x i64>`; an `i128` of the IR itself the backend
-/// returns in rax and rdx, as RYVEX does two `i64`.
-fn in_xmm0(lay: &Layout, ty: &Ty) -> Result<bool, Error> {
+/// Windows on x86-64: the registers of SSE a vector of more than one
+/// element takes, as the backend of LLVM legalizes it without AVX, `None`
+/// for any other type. A vector of at most 16 bytes (`__m128`, and a
+/// smaller one, widened) is one, a vector of 32 bytes (`__m256`) two. As
+/// an argument, named or variable, each is the address of a copy of its
+/// 16 bytes aligned to 16, in a position of its own; as a result, each is
+/// whole in a register, from xmm0. clang returns an `__int128` so, as a
+/// `<2 x i64>`; an `i128` of the IR itself the backend returns in rax and
+/// rdx, as RYVEX does two `i64`. A vector of one element is its element.
+pub fn xmm_parts(lay: &Layout, ty: &Ty) -> Result<Option<u64>, Error> {
     let resolved = lay.resolve(ty)?;
-    Ok(lay.abi == Abi::Win64 && matches!(resolved, Ty::Vector(..)) && lay.size(resolved)? == 16)
+    let Ty::Vector(n, _) = resolved else { return Ok(None) };
+    if lay.abi != Abi::Win64 || *n < 2 {
+        return Ok(None);
+    }
+    match lay.size(resolved)? {
+        0..=16 => Ok(Some(1)),
+        17..=32 => Ok(Some(2)),
+        size => Err(Error::new(
+            0,
+            format!("a vector of {size} bytes ({}) on Windows is not supported: 32 bytes at most", show(resolved)),
+        )),
+    }
 }
 
 /// The form of a result of type `ty` with the attributes `attrs`.
@@ -891,8 +920,8 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     if kept || *ty == Ty::Void {
         return Ok(None);
     }
-    if in_xmm0(lay, ty)? {
-        return Ok(Some(RetForm::Xmm0));
+    if let Some(parts) = xmm_parts(lay, ty)? {
+        return Ok(Some(RetForm::Xmm { parts }));
     }
     if attrs.inreg && abi == Abi::V9 {
         let halves = lay.leaves(ty)?.iter().any(|l| is_half(l.ty));
@@ -919,8 +948,8 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     if let Some(RetForm::Widened { to, .. }) = form {
         return Ok((Some(to), vec![]));
     }
-    if form == Some(RetForm::Xmm0) {
-        return Ok((Some(Type::F64), vec![Type::F64]));
+    if let Some(RetForm::Xmm { parts }) = form {
+        return Ok((Some(Type::F64), vec![Type::F64; 2 * parts as usize - 1]));
     }
     if lay.abi == Abi::Win64 {
         let resolved = lay.resolve(ty)?;
