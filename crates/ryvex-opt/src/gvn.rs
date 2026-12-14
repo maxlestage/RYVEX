@@ -54,14 +54,16 @@ enum Key {
     Select(Value, Value, Value),
     Addr(String),
     Phi(Block, Vec<(Block, Value)>),
-    VConst(Type, [u8; 16]),
+    VConst(Type, [u8; 32]),
     VBin(BinOp, Value, Value, Type),
     VIcmp(ICond, Value, Value),
     VFcmp(FCond, Value, Value),
     VSplat(Value, Type),
     VExtract(Value, u8),
     VInsert(Value, Value, u8),
-    VShuffle(Value, Value, [u8; 16]),
+    VShuffle(Value, Value, [u8; 32]),
+    VHalf(Value, u8),
+    VConcat(Value, Value),
 }
 
 /// The key of a pure instruction, or of a phi; `None` for other instructions.
@@ -107,6 +109,8 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
         Inst::VExtract(a, n) => Key::VExtract(*a, *n),
         Inst::VInsert(a, x, n) => Key::VInsert(*a, *x, *n),
         Inst::VShuffle(a, c, picks) => Key::VShuffle(*a, *c, *picks),
+        Inst::VHalf(a, n) => Key::VHalf(*a, *n),
+        Inst::VConcat(a, c) => Key::VConcat(*a, *c),
         Inst::Phi(incoming) => {
             let mut incoming = incoming.clone();
             incoming.sort();
@@ -118,7 +122,7 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
 
 /// The widest access of memory, in bytes: an access at most this far below
 /// another may still reach it.
-const WIDEST: i64 = 16;
+const WIDEST: i64 = 32;
 
 /// The memory known at a point of a block: for each root of an address
 /// ([`Analysis::root`]), by offset, the types read or written there and the
@@ -274,6 +278,12 @@ fn part_of(
     if delta < 0 || delta as u32 + ty.bytes() > xt.bytes() {
         return None;
     }
+    // A half of a vector of 32 bytes.
+    if xt.is_wide() && ty == xt.half() && delta % 16 == 0 {
+        let half = f.add_inst(Inst::VHalf(x, (delta / 16) as u8), Some(ty));
+        f.block_mut(b).insts.insert(at, half);
+        return Some(half);
+    }
     // A lane of a vector: its lanes lie in memory in their order, whatever
     // the byte order.
     if let Some(l) = xt.lane() {
@@ -339,7 +349,7 @@ pub fn run_ilp32_big(f: &mut Function) -> bool {
 /// [`run`], for a target of the byte order (or the [`DataLayout`]) given.
 pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
     let layout = layout.into();
-    debug_assert!(Type::ALL.iter().chain(&Type::VECTORS).all(|t| t.bytes() as i64 <= WIDEST));
+    debug_assert!(Type::ALL.iter().chain(&Type::VECTORS).chain(&Type::WIDE).all(|t| t.bytes() as i64 <= WIDEST));
     // Across the joins first; the walk then starts from what that left, with
     // an analysis of the function as it is (the graph stays: only
     // instructions are added and removed).
@@ -406,7 +416,7 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                         .min_by_key(|&(xo, xt, x)| (xt.bytes(), xo, x));
                     if let Some((xo, xt, x)) = wider {
                         let before = f.block(b).insts.len();
-                        let delta = i32::try_from(o - xo).expect("a part is within 16 bytes");
+                        let delta = i32::try_from(o - xo).expect("a part is within 32 bytes");
                         if let Some(part) = part_of(f, b, i - 1, x, xt, delta, ty, layout) {
                             // The new instructions are before the load.
                             i += f.block(b).insts.len() - before;

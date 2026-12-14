@@ -11,7 +11,8 @@
 //! words to its own stack, sets `al` to 8 (the bound a function with
 //! variable arguments may be given), calls the function, and writes back
 //! the registers of the results: rax and rdx at the start of the image,
-//! xmm0 and xmm1 whole at [`XMM`].
+//! xmm0 and xmm1 whole at [`XMM`]; or, with AVX, [`CALL_YMM`], whose image
+//! has the ymm registers whole.
 
 /// The name of the function that makes the call.
 pub const CALL: &str = "__ryvex_sysv_call";
@@ -24,3 +25,15 @@ pub const STACK_BYTES: u32 = 48;
 pub const XMM: u32 = 64;
 /// The words of the stack, from the one at rsp.
 pub const STACK: u32 = XMM + 8 * 16;
+
+/// The same call for a build with AVX, when a vector of 32 bytes is among
+/// the arguments or the results: whole in a ymm register, which the image
+/// of [`CALL_YMM`] holds whole, 32 bytes each from [`YMM`] (xmm0 and xmm1
+/// of the results there, as ymm0 and ymm1), the words of the stack after
+/// them. Never on the stack: the convention wants such a vector at a
+/// multiple of 32 bytes, which the stack of the call is not.
+pub const CALL_YMM: &str = "__ryvex_sysv_call_ymm";
+/// ymm0 to ymm7, 32 bytes each.
+pub const YMM: u32 = 64;
+/// The words of the stack in the image of [`CALL_YMM`].
+pub const STACK_YMM: u32 = YMM + 8 * 32;

@@ -753,7 +753,9 @@ impl Emitter<'_, '_> {
             | Inst::VSplat(_)
             | Inst::VExtract(..)
             | Inst::VInsert(..)
-            | Inst::VShuffle(..) => {
+            | Inst::VShuffle(..)
+            | Inst::VHalf(..)
+            | Inst::VConcat(..) => {
                 unreachable!("vectors are scalarized before")
             }
             Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop | Inst::Debug(..) => return,
@@ -868,7 +870,7 @@ impl Emitter<'_, '_> {
             Inst::Load(a, off) => {
                 let off = self.address(*a, *off);
                 let (opcode, align) = match t {
-                    Type::Vector(_) => unreachable!("vectors are scalarized before"),
+                    Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => (op::I32_LOAD8_U, 0),
                     Type::I16 => (op::I32_LOAD16_U, 1),
                     Type::I32 => (op::I32_LOAD, 2),
@@ -888,7 +890,7 @@ impl Emitter<'_, '_> {
                 let xt = f.value_type(*x);
                 self.get(*x);
                 let (opcode, align) = match xt {
-                    Type::Vector(_) => unreachable!("vectors are scalarized before"),
+                    Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => (op::I32_STORE8, 0),
                     Type::I16 => (op::I32_STORE16, 1),
                     Type::I32 => (op::I32_STORE, 2),

@@ -443,7 +443,21 @@ impl Checker<'_> {
                     "bad unary operation",
                 )
             }
-            Inst::VConst(_) => want(ty.is_some_and(Type::is_vector), "vconst gives a vector"),
+            Inst::VConst(bytes) => want(
+                ty.is_some_and(Type::is_vector) && bytes[ty.map_or(0, Type::bytes) as usize..].iter().all(|&b| b == 0),
+                "vconst gives a vector, its bytes past those of its type 0",
+            ),
+            Inst::VHalf(a, n) => {
+                let ta = self.ty(*a)?;
+                want(ta.is_wide() && *n < 2 && ty == Some(ta.half()), "bad vhalf: a half of a vector of 32 bytes")
+            }
+            Inst::VConcat(a, b) => {
+                let (ta, tb) = (self.ty(*a)?, self.ty(*b)?);
+                want(
+                    matches!(ta, Type::Vector(_)) && ta == tb && ty == Some(ta.wide()),
+                    "bad vconcat: two vectors of 16 bytes of one type",
+                )
+            }
             Inst::VBin(op, a, b) => {
                 let (ta, tb, t) = (self.ty(*a)?, self.ty(*b)?, self.ty(v)?);
                 let Some(lane) = t.lane() else { return self.err(format!("{v}: v{op} gives a vector")) };
@@ -462,7 +476,7 @@ impl Checker<'_> {
                 let float = matches!(f.inst(v), Inst::VFcmp(..));
                 let lane = ta.lane().filter(|l| l.is_float() == float && ta == tb);
                 want(
-                    lane.is_some_and(|l| ty == Some(Type::Vector(l.int()))),
+                    lane.is_some_and(|l| ty == Some(ta.with_lane(l.int()))),
                     "bad comparison of vectors: two vectors, a vector of integer lanes of their width",
                 )
             }
@@ -473,20 +487,20 @@ impl Checker<'_> {
             Inst::VExtract(a, n) => {
                 let ta = self.ty(*a)?;
                 want(
-                    ta.lane().is_some_and(|l| (*n as u32) < l.count() && ty == Some(l.ty())),
+                    ta.lane().is_some_and(|l| (*n as u32) < ta.lanes() && ty == Some(l.ty())),
                     "bad vextract: a lane of a vector",
                 )
             }
             Inst::VInsert(a, x, n) => {
                 let (ta, tx) = (self.ty(*a)?, self.ty(*x)?);
                 want(
-                    ta.lane().is_some_and(|l| (*n as u32) < l.count() && tx == l.ty() && ty == Some(ta)),
+                    ta.lane().is_some_and(|l| (*n as u32) < ta.lanes() && tx == l.ty() && ty == Some(ta)),
                     "bad vinsert: a scalar into a lane of a vector",
                 )
             }
             Inst::VShuffle(a, b, picks) => {
                 let (ta, tb) = (self.ty(*a)?, self.ty(*b)?);
-                let lanes = ta.lane().map_or(0, Lane::count) as usize;
+                let lanes = ta.lanes() as usize;
                 want(
                     ta.is_vector()
                         && ta == tb
@@ -511,11 +525,11 @@ impl Checker<'_> {
                     CastOp::Trunc => from.is_int() && to.is_int() && to.bits() < from.bits(),
                     CastOp::Bitcast => from.bits() == to.bits() && from != to && from.is_vector() == to.is_vector(),
                     CastOp::FToSI | CastOp::FToUI => match (from.lane(), to.lane()) {
-                        (Some(x), Some(y)) => x.is_float() && y == x.int(),
+                        (Some(x), Some(y)) => x.is_float() && y == x.int() && from.bytes() == to.bytes(),
                         _ => from.is_float() && to.is_int(),
                     },
                     CastOp::SIToF | CastOp::UIToF => match (from.lane(), to.lane()) {
-                        (Some(x), Some(y)) => y.is_float() && x == y.int(),
+                        (Some(x), Some(y)) => y.is_float() && x == y.int() && from.bytes() == to.bytes(),
                         _ => from.is_int() && to.is_float(),
                     },
                     CastOp::FExt => from == Type::F32 && to == Type::F64,

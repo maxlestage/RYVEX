@@ -408,6 +408,8 @@ impl Analysis {
                 | Inst::VExtract(..)
                 | Inst::VInsert(..)
                 | Inst::VShuffle(..)
+                | Inst::VHalf(..)
+                | Inst::VConcat(..)
                 | Inst::Bin(..)
                 | Inst::Unary(..)
                 | Inst::Cast(..)

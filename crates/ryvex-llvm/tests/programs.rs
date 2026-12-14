@@ -553,10 +553,12 @@ fn the_stack_protector_of_the_ir_is_clang_s() {
     );
 }
 
-/// The vectors of `simd.c` and `simd_lanes.c` of ryvex-c, compiled by clang
-/// with `-msse4.1` and `-march=x86-64-v3` at -O0 and -O2 (as far as this
-/// processor has them): RYVEX reads the extensions in the attributes of
-/// the IR and uses them, and its programs print what clang's print.
+/// The vectors of `simd.c`, `simd_lanes.c` and `simd32.c` of ryvex-c,
+/// compiled by clang with `-msse4.1` and `-march=x86-64-v3` at -O0 and -O2
+/// (as far as this processor has them): RYVEX reads the extensions in the
+/// attributes of the IR and uses them, and its programs print what clang's
+/// print. The vectors of 32 bytes of `simd32.c` cross calls in ymm
+/// registers with AVX, in memory and in xmm0 and xmm1 without.
 #[test]
 fn vectors_with_the_extensions_clang_names() {
     use ryvex_codegen::cpu::{self, Features};
@@ -579,7 +581,7 @@ fn vectors_with_the_extensions_clang_names() {
             eprintln!("{flag}: this processor does not have it");
             continue;
         }
-        for name in ["simd", "simd_lanes"] {
+        for name in ["simd", "simd_lanes", "simd32"] {
             let src = root.join(format!("{name}.c"));
             let src = src.to_str().unwrap();
             for level in ["-O0", "-O2"] {

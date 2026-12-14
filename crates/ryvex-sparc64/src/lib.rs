@@ -114,14 +114,14 @@ impl RegInfo for Regs {
         match class {
             Class::Int if self.got => &INT_REGS_GOT,
             Class::Int => &INT_REGS,
-            Class::Float | Class::Vector => &FLOAT_REGS,
+            Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [G4, G5],
-            Class::Float | Class::Vector => [D0 + LATE_FLOAT_ARG as u8, D0 + LATE_FLOAT_ARG as u8 + 1],
+            Class::Float | Class::Vector | Class::Wide => [D0 + LATE_FLOAT_ARG as u8, D0 + LATE_FLOAT_ARG as u8 + 1],
         }
     }
 

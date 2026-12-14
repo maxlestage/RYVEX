@@ -360,7 +360,9 @@ impl Lower<'_> {
             | I::VSplat(_)
             | I::VExtract(..)
             | I::VInsert(..)
-            | I::VShuffle(..) => {
+            | I::VShuffle(..)
+            | I::VHalf(..)
+            | I::VConcat(..) => {
                 unreachable!("vectors are scalarized before")
             }
             // Results are taken with their call, extra results at `ret`.
@@ -479,7 +481,7 @@ impl Lower<'_> {
                 let t = t.expect("typed");
                 let (base, d) = (self.reg(a), self.reg(v));
                 let op = match t {
-                    Type::Vector(_) => unreachable!("vectors are scalarized before"),
+                    Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => LoadOp::Bu,
                     Type::I16 => LoadOp::Hu,
                     Type::I32 => LoadOp::W,
@@ -495,7 +497,7 @@ impl Lower<'_> {
                 let src = if tx.is_float() { self.reg(x) } else { self.reg_or_zero(x) };
                 let base = self.reg(a);
                 let op = match tx {
-                    Type::Vector(_) => unreachable!("vectors are scalarized before"),
+                    Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => StoreOp::B,
                     Type::I16 => StoreOp::H,
                     Type::I32 => StoreOp::W,

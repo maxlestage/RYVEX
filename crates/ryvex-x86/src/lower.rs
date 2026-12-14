@@ -452,7 +452,9 @@ impl Lower<'_> {
             | I::VSplat(_)
             | I::VExtract(..)
             | I::VInsert(..)
-            | I::VShuffle(..) => {
+            | I::VShuffle(..)
+            | I::VHalf(..)
+            | I::VConcat(..) => {
                 unreachable!("vectors are scalarized before")
             }
             // Results are taken with their call, extra results at `ret`.

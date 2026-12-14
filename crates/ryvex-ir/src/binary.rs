@@ -398,7 +398,7 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
         }
         Inst::VConst(bytes) => {
             w.u8(29);
-            w.raw(bytes);
+            w.raw(vector_bytes(bytes));
         }
         Inst::VBin(op, a, b) => {
             w.u8(30);
@@ -437,7 +437,17 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             w.u8(36);
             w.value(*a);
             w.value(*b);
-            w.raw(picks);
+            w.raw(vector_bytes(picks));
+        }
+        Inst::VHalf(a, n) => {
+            w.u8(37);
+            w.value(*a);
+            w.u8(*n);
+        }
+        Inst::VConcat(a, b) => {
+            w.u8(38);
+            w.value(*a);
+            w.value(*b);
         }
         Inst::Debug(var, what) => {
             w.u8(27);
@@ -537,16 +547,35 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
             };
             Inst::Debug(var, what)
         }
-        29 => Inst::VConst(r.raw()?.try_into().map_err(|_| bad())?),
+        29 => Inst::VConst(read_vector_bytes(r)?),
         30 => Inst::VBin(r.named(BinOp::ALL)?, r.value()?, r.value()?),
         31 => Inst::VIcmp(r.named(ICond::ALL)?, r.value()?, r.value()?),
         32 => Inst::VFcmp(r.named(FCond::ALL)?, r.value()?, r.value()?),
         33 => Inst::VSplat(r.value()?),
         34 => Inst::VExtract(r.value()?, r.u8()?),
         35 => Inst::VInsert(r.value()?, r.value()?, r.u8()?),
-        36 => Inst::VShuffle(r.value()?, r.value()?, r.raw()?.try_into().map_err(|_| bad())?),
+        36 => Inst::VShuffle(r.value()?, r.value()?, read_vector_bytes(r)?),
+        37 => Inst::VHalf(r.value()?, r.u8()?),
+        38 => Inst::VConcat(r.value()?, r.value()?),
         _ => return Err(bad()),
     })
+}
+
+/// The bytes of a vector constant or of the picks of a shuffle, as the
+/// binary form keeps them: 16, unless one past them is set (those of 32
+/// bytes, whose high half is not 0).
+fn vector_bytes(bytes: &[u8; 32]) -> &[u8] {
+    if bytes[16..].iter().all(|&b| b == 0) { &bytes[..16] } else { bytes }
+}
+
+fn read_vector_bytes(r: &mut Reader) -> Result<[u8; 32]> {
+    let raw = r.raw()?;
+    if raw.len() != 16 && raw.len() != 32 {
+        return Err(bad());
+    }
+    let mut out = [0u8; 32];
+    out[..raw.len()].copy_from_slice(raw);
+    Ok(out)
 }
 
 /// Writes the end of a block.

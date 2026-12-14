@@ -2,7 +2,7 @@
 
 use ryvex_codegen::layout;
 use ryvex_codegen::overalign::Place;
-use ryvex_codegen::regalloc::{Access, MachInst, Reg};
+use ryvex_codegen::regalloc::{Access, MachInst, Reg, VBlock};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
 
@@ -288,6 +288,43 @@ impl Sse {
     /// AVX2, in the encoding of VEX alone: lane 0 of `src` in every lane.
     pub const VPBROADCASTB: Sse = Sse::m38(0x78).writing();
     pub const VPBROADCASTW: Sse = Sse::m38(0x79).writing();
+    pub const VPBROADCASTD: Sse = Sse::m38(0x58).writing();
+    pub const VPBROADCASTQ: Sse = Sse::m38(0x59).writing();
+    /// AVX2: `vbroadcastss ymm, xmm`, `vbroadcastsd ymm, xmm`.
+    pub const VBROADCASTSS: Sse = Sse::m38(0x18).writing();
+    pub const VBROADCASTSD: Sse = Sse::m38(0x19).writing();
+    /// AVX: `vinsertf128 dst, a, src, n`: `a` with its half `n` replaced
+    /// by `src`; `vextractf128 dst, src, n`: the half `n` of `src` (in the
+    /// field r/m); `vperm2f128 dst, a, src, imm`: two halves of `a` and
+    /// `src`, each chosen by four bits of the immediate (zero with the
+    /// fourth). Those of AVX2 (`vinserti128`...) are the same on the
+    /// integer side.
+    pub const VINSERTF128: Sse = Sse::m3a(0x18);
+    pub const VINSERTI128: Sse = Sse::m3a(0x38);
+    pub const VEXTRACTF128: Sse = Sse::m3a(0x19).writing().to_rm();
+    pub const VEXTRACTI128: Sse = Sse::m3a(0x39).writing().to_rm();
+    pub const VPERM2F128: Sse = Sse::m3a(0x06);
+    pub const VPERM2I128: Sse = Sse::m3a(0x46);
+    /// AVX2: the quadwords of `src` chosen by the immediate, across the
+    /// halves; `vpermd dst, idx, src`: its doublewords by those of `idx`.
+    pub const VPERMQ: Sse = Sse { w: true, ..Sse::m3a(0x00).writing() };
+    pub const VPERMPD: Sse = Sse { w: true, ..Sse::m3a(0x01).writing() };
+    pub const VPERMD: Sse = Sse::m38(0x36);
+    pub const VPERMPS: Sse = Sse::m38(0x16);
+    /// AVX: the floats (doubles) of each half of `src`, by the immediate.
+    pub const VPERMILPS: Sse = Sse::m3a(0x04).writing();
+    pub const VPERMILPD: Sse = Sse::m3a(0x05).writing();
+    /// AVX2: the doublewords of `src` where the bits of the immediate are
+    /// set, those of the first source elsewhere.
+    pub const VPBLENDD: Sse = Sse::m3a(0x02);
+    pub const BLENDPD: Sse = Sse::m3a(0x0d);
+    /// The logic of floats, for the integers of 32 bytes on AVX alone.
+    pub const ANDPS: Sse = Sse::of(0, 0x54);
+    pub const ORPS: Sse = Sse::of(0, 0x56);
+    pub const XORPS: Sse = Sse::of(0, 0x57);
+    pub const UNPCKLPS: Sse = Sse::of(0, 0x14);
+    pub const UNPCKHPS: Sse = Sse::of(0, 0x15);
+    pub const UNPCKHPD: Sse = Sse::of(0x66, 0x15);
 
     const fn to_rm(self) -> Sse {
         Sse { rm_dst: true, ..self }
@@ -514,17 +551,20 @@ pub enum Inst {
     },
     /// `clobbers`: the registers the calling convention lets the callee
     /// overwrite.
+    /// `ymm`: what the call does with the high halves of the ymm registers.
     CallSym {
         sym: String,
         args: Vec<Reg>,
         rets: Vec<Reg>,
         clobbers: u128,
+        ymm: Ymm,
     },
     CallReg {
         target: Reg,
         args: Vec<Reg>,
         rets: Vec<Reg>,
         clobbers: u128,
+        ymm: Ymm,
     },
     Syscall {
         args: Vec<Reg>,
@@ -536,9 +576,11 @@ pub enum Inst {
         cc: Cc,
         target: usize,
     },
-    /// The epilogue, then `ret`.
+    /// The epilogue, then `ret`. `ymm`: what it does with the high halves
+    /// of the ymm registers.
     Ret {
         rets: Vec<Reg>,
+        ymm: Ymm,
     },
     Ud2,
     /// The start of a landing block: no code. The unwinder comes here with
@@ -672,12 +714,15 @@ pub enum Inst {
     /// a first source of its own: `dst = a op src`. Without `a`, `dst` is
     /// the first source (read and written) for the instructions that read
     /// it, and only written by the others (`vpshufd`, `vpextrd`...).
+    /// `wide`: on the 32 bytes of ymm registers (VEX.L), else on 16, the
+    /// bits above them cleared.
     Vex {
         op: Sse,
         dst: Reg,
         a: Option<Reg>,
         src: Reg,
         imm: Option<u8>,
+        wide: bool,
     },
     /// [`Inst::SseShift`] in the encoding of VEX: `dst = src` shifted.
     VexShift {
@@ -686,6 +731,7 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
         imm: u8,
+        wide: bool,
     },
     /// `movdqu`: 16 bytes from memory, or to it.
     LoadV {
@@ -714,13 +760,160 @@ pub enum Inst {
         src: Reg,
         off: i32,
     },
-    /// `pxor dst, dst`, `pcmpeqd dst, dst`: every bit 0, or 1.
+    /// `pxor dst, dst`, `pcmpeqd dst, dst`: every bit 0, or 1. `wide`: the
+    /// 32 bytes of the ymm register, by `vpxor` of 16 bytes (which clears
+    /// the others) and `vpcmpeqd` of 32 bytes (AVX2).
     VZero {
         dst: Reg,
+        wide: bool,
     },
     VOnes {
         dst: Reg,
+        wide: bool,
     },
+    /// `vmovaps ymm, ymm`: a vector of 32 bytes.
+    MovY {
+        dst: Reg,
+        src: Reg,
+    },
+    /// `j!cc` over a `vmovaps` of 32 bytes.
+    CmovY {
+        cc: Cc,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `vmovups`: 32 bytes from memory, or to it.
+    LoadY {
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    StoreY {
+        src: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    /// A vector of 32 bytes in four spill slots, `vmovups` (the frame is
+    /// aligned to 16 only: see [`ryvex_codegen::regalloc::Class::Wide`]).
+    LoadFrameY {
+        dst: Reg,
+        at: FrameRef,
+    },
+    StoreFrameY {
+        src: Reg,
+        at: FrameRef,
+    },
+}
+
+/// What a call, or a return, does with the high halves of the ymm
+/// registers. Code that uses the instructions of SSE (not of VEX) while
+/// they are not all zero runs slower: each of those instructions keeps
+/// them, merged with its result, or the processor saves and restores them
+/// around the code of SSE. A function that wrote a ymm register clears
+/// them by `vzeroupper` before it calls a function or returns, as GCC and
+/// LLVM do, but where a vector of 32 bytes is passed (to a function that
+/// uses AVX: the convention of System V passes it in a ymm register only
+/// to one built for AVX).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Ymm {
+    /// As the code before leaves them.
+    #[default]
+    Kept,
+    /// A vector of 32 bytes among the arguments or the results, in a ymm
+    /// register.
+    Passed,
+    /// Cleared first, by `vzeroupper` (see [`vzeroupper`]).
+    Cleared,
+}
+
+impl Inst {
+    /// Whether the instruction writes a ymm register whole, which may leave
+    /// its high half not zero.
+    pub fn writes_ymm(&self) -> bool {
+        matches!(
+            self,
+            Inst::Vex { wide: true, .. }
+                | Inst::VexShift { wide: true, .. }
+                | Inst::VOnes { wide: true, .. }
+                | Inst::MovY { .. }
+                | Inst::CmovY { .. }
+                | Inst::LoadY { .. }
+                | Inst::LoadFrameY { .. }
+        )
+    }
+
+    /// Whether the code of the instruction uses ymm registers: the function
+    /// is written in the encoding of VEX alone (see [`Asm::vex`]).
+    pub fn uses_ymm(&self) -> bool {
+        self.writes_ymm()
+            || matches!(
+                self,
+                Inst::VZero { wide: true, .. }
+                    | Inst::StoreY { .. }
+                    | Inst::StoreFrameY { .. }
+                    | Inst::CallSym { ymm: Ymm::Passed | Ymm::Cleared, .. }
+                    | Inst::CallReg { ymm: Ymm::Passed | Ymm::Cleared, .. }
+                    | Inst::Ret { ymm: Ymm::Passed | Ymm::Cleared, .. }
+            )
+    }
+}
+
+/// Clears the high halves of the ymm registers (see [`Ymm`]) before each
+/// call and each return where some may not be zero: after an instruction
+/// that writes one ([`Inst::writes_ymm`]), from the entry of a function
+/// that receives a vector of 32 bytes (`entry`), or after a call that
+/// returns one, through the blocks. Not before a call or a return that
+/// passes one.
+pub fn vzeroupper(blocks: &mut [VBlock<Inst>], entry: bool) {
+    let n = blocks.len();
+    // Whether the high halves may be dirty where each block starts.
+    let mut dirty_in = vec![false; n];
+    if n > 0 {
+        dirty_in[0] = entry;
+    }
+    let out = |b: &VBlock<Inst>, mut dirty: bool| {
+        for inst in &b.insts {
+            dirty = match inst {
+                Inst::CallSym { ymm, .. } | Inst::CallReg { ymm, .. } => *ymm == Ymm::Passed,
+                i => dirty || i.writes_ymm(),
+            };
+        }
+        dirty
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in 0..n {
+            let d = out(&blocks[bi], dirty_in[bi]);
+            for &s in &blocks[bi].succs {
+                if d && !dirty_in[s] {
+                    dirty_in[s] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    for (b, &start) in blocks.iter_mut().zip(&dirty_in) {
+        let mut dirty = start;
+        for inst in &mut b.insts {
+            match inst {
+                Inst::CallSym { ymm, .. } | Inst::CallReg { ymm, .. } => {
+                    if dirty && *ymm == Ymm::Kept {
+                        *ymm = Ymm::Cleared;
+                    }
+                    dirty = *ymm == Ymm::Passed;
+                }
+                Inst::Ret { ymm, .. } => {
+                    if dirty && *ymm == Ymm::Kept {
+                        *ymm = Ymm::Cleared;
+                    }
+                }
+                i => dirty |= i.writes_ymm(),
+            }
+        }
+    }
 }
 
 impl MachInst for Inst {
@@ -832,7 +1025,31 @@ impl MachInst for Inst {
                 args.iter_mut().for_each(|r| f(r, Use));
                 f(&mut Reg::phys(RAX), Def)
             }
-            Inst::Ret { rets } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::Ret { rets, .. } => rets.iter_mut().for_each(|r| f(r, Use)),
+            Inst::MovY { dst, src } => {
+                f(src, Use);
+                f(dst, Def)
+            }
+            Inst::CmovY { dst, src, .. } => {
+                f(src, Use);
+                f(dst, UseDef)
+            }
+            Inst::LoadY { dst, base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+                f(dst, Def)
+            }
+            Inst::StoreY { src, base, index, .. } => {
+                f(src, Use);
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+            }
+            Inst::LoadFrameY { dst, .. } => f(dst, Def),
+            Inst::StoreFrameY { src, .. } => f(src, Use),
             Inst::Jmp { .. } | Inst::Jcc { .. } | Inst::Ud2 | Inst::UnwindTo { .. } => {}
             Inst::Landing => {
                 f(&mut Reg::phys(RAX), Def);
@@ -892,14 +1109,16 @@ impl MachInst for Inst {
                     f(i, Use);
                 }
             }
-            Inst::LoadFrameV { dst, .. } | Inst::VZero { dst } | Inst::VOnes { dst } => f(dst, Def),
+            Inst::LoadFrameV { dst, .. } | Inst::VZero { dst, .. } | Inst::VOnes { dst, .. } => f(dst, Def),
             Inst::StoreFrameV { src, .. } | Inst::StoreArgV { src, .. } => f(src, Use),
         }
     }
 
     fn as_move(&self) -> Option<(Reg, Reg)> {
         match self {
-            Inst::Mov { s: Size::Q, dst, src } | Inst::MovF { dst, src } => Some((*dst, *src)),
+            Inst::Mov { s: Size::Q, dst, src } | Inst::MovF { dst, src } | Inst::MovY { dst, src } => {
+                Some((*dst, *src))
+            }
             _ => None,
         }
     }
@@ -933,7 +1152,7 @@ impl MachInst for Inst {
 /// give `d` the register of `s`. The addition is left as a copy of `d` to
 /// itself, which is no code, so that the instructions keep their places.
 /// The flags differ, but the code never reads those of an addition.
-pub fn three_operand_adds(blocks: &mut [ryvex_codegen::regalloc::VBlock<Inst>]) {
+pub fn three_operand_adds(blocks: &mut [VBlock<Inst>]) {
     for b in blocks {
         for i in 1..b.insts.len() {
             let Inst::Mov { s: Size::Q, dst, src } = b.insts[i - 1] else { continue };
@@ -1041,6 +1260,11 @@ pub struct Asm {
     /// The function has a handler of exceptions on Windows: no call is
     /// right before an epilogue (see [`Inst::Ret`]).
     pub handler: bool,
+    /// The function computes in ymm registers: the moves of 16 bytes and
+    /// between registers are in the encoding of VEX too, which leaves the
+    /// high halves alone (those of SSE wait for them, see
+    /// [`Ymm`]).
+    pub vex: bool,
     /// What the unwinder of Linux needs: the calls (those that may unwind
     /// with the index of their landing block in place of a landing pad) and
     /// the rules of the epilogues.
@@ -1097,6 +1321,15 @@ fn vector_at(at: FrameRef) -> FrameRef {
     }
 }
 
+/// A vector of 32 bytes spilled to the slot `k` takes `k` to `k + 3`, whose
+/// address is the lowest.
+fn wide_at(at: FrameRef) -> FrameRef {
+    match at {
+        FrameRef::Spill(k) => FrameRef::Spill(k + 3),
+        at => at,
+    }
+}
+
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
         Asm {
@@ -1108,6 +1341,7 @@ impl Asm {
             jumps: 0,
             windows: false,
             handler: false,
+            vex: false,
             unwind: Unwind::default(),
         }
     }
@@ -1349,20 +1583,83 @@ impl Asm {
         self.modrm_rr(reg, rm);
     }
 
-    /// The prefix of VEX of `op` for 16 bytes, its registers numbered as
-    /// in the encoding: `reg` and `rm` those of ModRM, `v` the first source
-    /// (`vvvv`), if the instruction has one. The prefix of two bytes (`C5`)
-    /// where it says enough: the map `0F`, no W, `rm` below 8.
-    fn vex(&mut self, op: Sse, reg: Reg, v: Option<Reg>, rm: Reg) {
+    /// The prefix of VEX of `op`, for 16 bytes or with `wide` for 32 (L),
+    /// its registers numbered as in the encoding: `reg` and `rm` those of
+    /// ModRM, `v` the first source (`vvvv`), if the instruction has one. The
+    /// prefix of two bytes (`C5`) where it says enough: the map `0F`, no W,
+    /// `rm` below 8.
+    fn vex(&mut self, op: Sse, wide: bool, reg: Reg, v: Option<Reg>, rm: Reg) {
+        self.vex_x(op, wide, reg, v, rm, false)
+    }
+
+    /// [`Asm::vex`], `x` the high bit of an index register.
+    fn vex_x(&mut self, op: Sse, wide: bool, reg: Reg, v: Option<Reg>, rm: Reg, x: bool) {
         let r = (!hi(reg) as u8) << 7;
         let vvvv = (!v.map_or(0, |v| v.num()) & 15) << 3;
-        if op.map == 1 && !op.w && !hi(rm) {
+        let l = (wide as u8) << 2;
+        if op.map == 1 && !op.w && !hi(rm) && !x {
             self.b(0xc5);
-            self.b(r | vvvv | op.pp());
+            self.b(r | vvvv | l | op.pp());
         } else {
             self.b(0xc4);
-            self.b(r | 1 << 6 | (!hi(rm) as u8) << 5 | op.map);
-            self.b((op.w as u8) << 7 | vvvv | op.pp());
+            self.b(r | (!x as u8) << 6 | (!hi(rm) as u8) << 5 | op.map);
+            self.b((op.w as u8) << 7 | vvvv | l | op.pp());
+        }
+    }
+
+    /// `op reg, rm` of 16 bytes in the encoding of VEX, without a first
+    /// source.
+    fn vex_rr(&mut self, op: Sse, reg: Reg, rm: Reg) {
+        self.vex(op, false, reg, None, rm);
+        self.b(op.op);
+        self.modrm_rr(reg, rm)
+    }
+
+    /// `vmovaps dst, src` of 16 bytes or (`wide`) 32: in the form that
+    /// stores (`29`) when the source alone is above xmm7, whose prefix of
+    /// VEX then has two bytes, as llvm-mc writes it.
+    fn vmovaps(&mut self, wide: bool, dst: Reg, src: Reg) {
+        let (op, reg, rm) = if hi(src) && !hi(dst) { (0x29, src, dst) } else { (0x28, dst, src) };
+        let op = Sse::of(0, op);
+        self.vex(op, wide, reg, None, rm);
+        self.b(op.op);
+        self.modrm_rr(reg, rm)
+    }
+
+    /// `op reg, [base + index * scale + off]` in the encoding of VEX,
+    /// without a first source: the moves of 32 bytes.
+    fn vex_mem(&mut self, op: Sse, wide: bool, reg: Reg, base: Reg, index: Option<(Reg, u8)>, off: i32) {
+        let (mut base, mut index) = (base, index);
+        if let Some((i, scale)) = index
+            && i.num() == RSP
+        {
+            debug_assert!(scale == 1, "rsp is never a scaled index");
+            index = Some((base, 1));
+            base = i;
+        }
+        self.vex_x(op, wide, reg, None, base, index.is_some_and(|(i, _)| hi(i)));
+        self.b(op.op);
+        let Some((index, scale)) = index else {
+            return self.modrm_mem(reg.num(), base, off);
+        };
+        let (md, small) = match off {
+            0 if low(base) != 5 => (0x00, None),
+            -128..=127 => (0x40, Some(true)),
+            _ => (0x80, Some(false)),
+        };
+        self.b(md | (low(reg) << 3) | 4);
+        self.b((scale.trailing_zeros() as u8) << 6 | (low(index) << 3) | low(base));
+        match small {
+            Some(true) => self.b(off as i8 as u8),
+            Some(false) => self.d(off),
+            None => {}
+        }
+    }
+
+    /// `vzeroupper` where it is wanted (see [`Ymm`]).
+    fn vzeroupper(&mut self, ymm: Ymm) {
+        if ymm == Ymm::Cleared {
+            self.code.extend_from_slice(&[0xc5, 0xf8, 0x77])
         }
     }
 
@@ -1581,7 +1878,8 @@ impl Asm {
                 });
                 self.d(0);
             }
-            Inst::CallSym { sym, .. } => {
+            Inst::CallSym { sym, ymm, .. } => {
+                self.vzeroupper(*ymm);
                 let start = self.code.len() as u32;
                 self.b(0xe8);
                 self.relocs.push(CodeReloc {
@@ -1593,7 +1891,8 @@ impl Asm {
                 self.d(0);
                 self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
             }
-            Inst::CallReg { target, .. } => {
+            Inst::CallReg { target, ymm, .. } => {
+                self.vzeroupper(*ymm);
                 let start = self.code.len() as u32;
                 self.rr(None, false, &[0xff], Reg::phys(2), *target, false);
                 self.unwind.calls.push(CallSite { start, end: self.code.len() as u32, pad: None });
@@ -1609,7 +1908,8 @@ impl Asm {
                 }
             }
             Inst::Jcc { cc, target } => self.jump_to(0x70 + *cc as u8, &[0x0f, 0x80 + *cc as u8], *target),
-            Inst::Ret { .. } => {
+            Inst::Ret { ymm, .. } => {
+                self.vzeroupper(*ymm);
                 // Windows takes a return address on the first instruction of
                 // an epilogue for a frame being undone, whose handler it does
                 // not call: a call right before one is followed by a `nop`,
@@ -1656,6 +1956,11 @@ impl Asm {
             // mov dst, rsp; mov rsp, src.
             Inst::ReadSp { dst } => self.rr(None, true, &[0x89], Reg::phys(RSP), *dst, false),
             Inst::WriteSp { src } => self.rr(None, true, &[0x89], *src, Reg::phys(RSP), false),
+            Inst::MovF { dst, src } if self.vex => {
+                if dst != src {
+                    self.vmovaps(false, xmm(*dst), xmm(*src))
+                }
+            }
             Inst::MovF { dst, src } => {
                 if dst != src {
                     self.rex(false, xmm(*dst), xmm(*src), false);
@@ -1727,22 +2032,22 @@ impl Asm {
                     self.b(*imm)
                 }
             }
-            Inst::Vex { op, dst, a, src, imm } => {
+            Inst::Vex { op, dst, a, src, imm, wide } => {
                 let (reg, rm) = if op.rm_dst { (enc(*src), enc(*dst)) } else { (enc(*dst), enc(*src)) };
                 let v = match a {
                     Some(a) => Some(enc(*a)),
                     None if op.defines() => None,
                     None => Some(enc(*dst)),
                 };
-                self.vex(*op, reg, v, rm);
+                self.vex(*op, *wide, reg, v, rm);
                 self.b(op.op);
                 self.modrm_rr(reg, rm);
                 if let Some(imm) = imm {
                     self.b(*imm)
                 }
             }
-            Inst::VexShift { op, ext, dst, src, imm } => {
-                self.vex(Sse::of(0x66, *op), Reg::phys(*ext), Some(xmm(*dst)), xmm(*src));
+            Inst::VexShift { op, ext, dst, src, imm, wide } => {
+                self.vex(Sse::of(0x66, *op), *wide, Reg::phys(*ext), Some(xmm(*dst)), xmm(*src));
                 self.b(*op);
                 self.modrm_rr(Reg::phys(*ext), xmm(*src));
                 self.b(*imm)
@@ -1753,6 +2058,29 @@ impl Asm {
                 self.code.extend_from_slice(&[0x0f, *op]);
                 self.modrm_rr(Reg::phys(*ext), xmm(*dst));
                 self.b(*imm)
+            }
+            Inst::LoadV { dst, base, index, off } if self.vex => {
+                self.vex_mem(Sse::of(0xf3, 0x6f), false, xmm(*dst), *base, *index, *off)
+            }
+            Inst::StoreV { src, base, index, off } if self.vex => {
+                self.vex_mem(Sse::of(0xf3, 0x7f), false, xmm(*src), *base, *index, *off)
+            }
+            Inst::LoadFrameV { dst, at } if self.vex => {
+                let off = frame.offset(vector_at(*at));
+                self.vex_mem(Sse::of(0xf3, 0x6f), false, xmm(*dst), Reg::phys(RBP), None, off)
+            }
+            Inst::StoreFrameV { src, at } if self.vex => {
+                let off = frame.offset(vector_at(*at));
+                self.vex_mem(Sse::of(0xf3, 0x7f), false, xmm(*src), Reg::phys(RBP), None, off)
+            }
+            Inst::StoreArgV { src, off } if self.vex => {
+                self.vex_mem(Sse::of(0xf3, 0x7f), false, xmm(*src), Reg::phys(RSP), None, *off)
+            }
+            Inst::MovIF { s, dst, src } if self.vex => {
+                self.vex_rr(Sse { w: *s == Size::Q, ..Sse::of(0x66, 0x6e) }, xmm(*dst), *src)
+            }
+            Inst::MovFI { s, dst, src } if self.vex => {
+                self.vex_rr(Sse { w: *s == Size::Q, ..Sse::of(0x66, 0x7e) }, xmm(*src), *dst)
             }
             Inst::LoadV { dst, base, index, off } => {
                 self.rmx(Some(0xf3), false, &[0x0f, 0x6f], xmm(*dst), *base, *index, *off, false)
@@ -1772,9 +2100,53 @@ impl Asm {
             Inst::StoreArgV { src, off } => {
                 self.rm(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), Reg::phys(RSP), *off, false)
             }
-            Inst::VZero { dst } | Inst::VOnes { dst } => {
+            Inst::VZero { dst, wide: false } | Inst::VOnes { dst, wide: false } if self.vex => {
+                let op = if matches!(inst, Inst::VZero { .. }) { Sse::PXOR } else { Sse::PCMPEQD };
+                let r = xmm(*dst);
+                self.vex(op, false, r, Some(r), r);
+                self.b(op.op);
+                self.modrm_rr(r, r)
+            }
+            Inst::VZero { dst, wide: false } | Inst::VOnes { dst, wide: false } => {
                 let op = if matches!(inst, Inst::VZero { .. }) { 0xef } else { 0x76 };
                 self.sse(0x66, op, false, xmm(*dst), xmm(*dst))
+            }
+            // vpxor of 16 bytes clears the others.
+            Inst::VZero { dst, wide: true } => {
+                self.vex(Sse::PXOR, false, xmm(*dst), Some(xmm(*dst)), xmm(*dst));
+                self.b(Sse::PXOR.op);
+                self.modrm_rr(xmm(*dst), xmm(*dst))
+            }
+            Inst::VOnes { dst, wide: true } => {
+                let r = xmm(*dst);
+                self.vex(Sse::PCMPEQD, true, r, Some(r), r);
+                self.b(Sse::PCMPEQD.op);
+                self.modrm_rr(r, r)
+            }
+            Inst::MovY { dst, src } => {
+                if dst != src {
+                    self.vmovaps(true, xmm(*dst), xmm(*src))
+                }
+            }
+            Inst::CmovY { cc, dst, src } => {
+                let j = self.jcc8(cc.invert());
+                self.emit(&Inst::MovY { dst: *dst, src: *src }, frame, None);
+                self.here8(j);
+            }
+            Inst::LoadY { dst, base, index, off } => {
+                self.vex_mem(Sse::of(0, 0x10), true, xmm(*dst), *base, *index, *off)
+            }
+            Inst::StoreY { src, base, index, off } => {
+                self.vex_mem(Sse::of(0, 0x11), true, xmm(*src), *base, *index, *off)
+            }
+            // The four slots `k` to `k + 3` of a spill: from the lowest.
+            Inst::LoadFrameY { dst, at } => {
+                let off = frame.offset(wide_at(*at));
+                self.vex_mem(Sse::of(0, 0x10), true, xmm(*dst), Reg::phys(RBP), None, off)
+            }
+            Inst::StoreFrameY { src, at } => {
+                let off = frame.offset(wide_at(*at));
+                self.vex_mem(Sse::of(0, 0x11), true, xmm(*src), Reg::phys(RBP), None, off)
             }
             Inst::MovIF { s, dst, src } => {
                 self.b(0x66);
@@ -1933,6 +2305,7 @@ impl Asm {
                 // Their length, wherever they are: that of the comparison,
                 // and the jump has the form this writing gives it.
                 let mut probe = Asm::new(self.block_at.len());
+                probe.vex = self.vex;
                 for inst in &insts[i..i + n - 1] {
                     probe.emit(inst, frame, next_block);
                 }
@@ -2199,7 +2572,7 @@ mod tests {
         let r = Reg::phys;
         let x = |n: u8| r(XMM0 + n);
         let sse = |op, dst, src, imm| one(Inst::Sse { op, dst, src, imm });
-        let vex = |op, dst, a, src, imm| one(Inst::Vex { op, dst, a, src, imm });
+        let vex = |op, dst, a, src, imm| one(Inst::Vex { op, dst, a, src, imm, wide: false });
         // pmulld xmm1, xmm2 / pmulld xmm9, xmm3 / pshufb xmm0, xmm15
         assert_eq!(sse(Sse::PMULLD, x(1), x(2), None), [0x66, 0x0f, 0x38, 0x40, 0xca]);
         assert_eq!(sse(Sse::PMULLD, x(9), x(3), None), [0x66, 0x44, 0x0f, 0x38, 0x40, 0xcb]);
@@ -2257,17 +2630,113 @@ mod tests {
         // vpalignr xmm1, xmm2, xmm3, 12
         assert_eq!(vex(Sse::PALIGNR, x(1), Some(x(2)), x(3), Some(12)), [0xc4, 0xe3, 0x69, 0x0f, 0xcb, 0x0c]);
         // vpslld xmm1, xmm9, 5 / vpsrlq xmm10, xmm2, 63 / vpsraw xmm3, xmm3, 2
-        let shift = |op, ext, dst, src, imm| one(Inst::VexShift { op, ext, dst, src, imm });
+        let shift = |op, ext, dst, src, imm| one(Inst::VexShift { op, ext, dst, src, imm, wide: false });
         assert_eq!(shift(0x72, 6, x(1), x(9), 5), [0xc4, 0xc1, 0x71, 0x72, 0xf1, 0x05]);
         assert_eq!(shift(0x73, 2, x(10), x(2), 63), [0xc5, 0xa9, 0x73, 0xd2, 0x3f]);
         assert_eq!(shift(0x71, 4, x(3), x(3), 2), [0xc5, 0xe1, 0x71, 0xe3, 0x02]);
+    }
+
+    /// The instructions of 32 bytes (AVX, AVX2), the moves of 16 bytes in the
+    /// encoding of VEX of a function that uses ymm registers, and
+    /// `vzeroupper`, as `llvm-mc --show-encoding` encodes them.
+    #[test]
+    fn encodings_of_avx_on_32_bytes() {
+        let r = Reg::phys;
+        let x = |n: u8| r(XMM0 + n);
+        let y = |op, dst, a, src, imm| one(Inst::Vex { op, dst, a, src, imm, wide: true });
+        let shift = |op, ext, dst, src, imm| one(Inst::VexShift { op, ext, dst, src, imm, wide: true });
+        // vaddps ymm1, ymm2, ymm3 / vpaddd ymm8, ymm9, ymm10 / vpmulld ymm1, ymm2, ymm11
+        assert_eq!(y(Sse::ADDPS, x(1), Some(x(2)), x(3), None), [0xc5, 0xec, 0x58, 0xcb]);
+        assert_eq!(y(Sse::PADDD, x(8), Some(x(9)), x(10), None), [0xc4, 0x41, 0x35, 0xfe, 0xc2]);
+        assert_eq!(y(Sse::PMULLD, x(1), Some(x(2)), x(11), None), [0xc4, 0xc2, 0x6d, 0x40, 0xcb]);
+        // vpslld ymm1, ymm9, 5 / vpsrlq ymm10, ymm2, 63 / vpsrad ymm1, ymm2, xmm3
+        assert_eq!(shift(0x72, 6, x(1), x(9), 5), [0xc4, 0xc1, 0x75, 0x72, 0xf1, 0x05]);
+        assert_eq!(shift(0x73, 2, x(10), x(2), 63), [0xc5, 0xad, 0x73, 0xd2, 0x3f]);
+        assert_eq!(y(Sse::PSRAD, x(1), Some(x(2)), x(3), None), [0xc5, 0xed, 0xe2, 0xcb]);
+        // vcmpleps ymm1, ymm2, ymm3 / vpcmpgtq ymm1, ymm2, ymm3
+        assert_eq!(y(Sse::CMPPS, x(1), Some(x(2)), x(3), Some(2)), [0xc5, 0xec, 0xc2, 0xcb, 0x02]);
+        assert_eq!(y(Sse::PCMPGTQ, x(1), Some(x(2)), x(3), None), [0xc4, 0xe2, 0x6d, 0x37, 0xcb]);
+        // vpbroadcastd ymm1, xmm2 / vpbroadcastq ymm9, xmm10 / vpbroadcastb ymm1, xmm2
+        assert_eq!(y(Sse::VPBROADCASTD, x(1), None, x(2), None), [0xc4, 0xe2, 0x7d, 0x58, 0xca]);
+        assert_eq!(y(Sse::VPBROADCASTQ, x(9), None, x(10), None), [0xc4, 0x42, 0x7d, 0x59, 0xca]);
+        assert_eq!(y(Sse::VPBROADCASTB, x(1), None, x(2), None), [0xc4, 0xe2, 0x7d, 0x78, 0xca]);
+        // vbroadcastss ymm1, xmm2 / vbroadcastsd ymm3, xmm4
+        assert_eq!(y(Sse::VBROADCASTSS, x(1), None, x(2), None), [0xc4, 0xe2, 0x7d, 0x18, 0xca]);
+        assert_eq!(y(Sse::VBROADCASTSD, x(3), None, x(4), None), [0xc4, 0xe2, 0x7d, 0x19, 0xdc]);
+        // vinsertf128 ymm1, ymm2, xmm3, 1 / vextractf128 xmm1, ymm9, 1 / vperm2f128 ymm1, ymm2, ymm3, 0x21
+        assert_eq!(y(Sse::VINSERTF128, x(1), Some(x(2)), x(3), Some(1)), [0xc4, 0xe3, 0x6d, 0x18, 0xcb, 0x01]);
+        assert_eq!(y(Sse::VEXTRACTF128, x(1), None, x(9), Some(1)), [0xc4, 0x63, 0x7d, 0x19, 0xc9, 0x01]);
+        assert_eq!(y(Sse::VPERM2F128, x(1), Some(x(2)), x(3), Some(0x21)), [0xc4, 0xe3, 0x6d, 0x06, 0xcb, 0x21]);
+        // vpermq ymm1, ymm10, 0x1b / vpermpd ymm1, ymm2, 0x4e / vpermd ymm1, ymm2, ymm3 / vpermps
+        assert_eq!(y(Sse::VPERMQ, x(1), None, x(10), Some(0x1b)), [0xc4, 0xc3, 0xfd, 0x00, 0xca, 0x1b]);
+        assert_eq!(y(Sse::VPERMPD, x(1), None, x(2), Some(0x4e)), [0xc4, 0xe3, 0xfd, 0x01, 0xca, 0x4e]);
+        assert_eq!(y(Sse::VPERMD, x(1), Some(x(2)), x(3), None), [0xc4, 0xe2, 0x6d, 0x36, 0xcb]);
+        assert_eq!(y(Sse::VPERMPS, x(1), Some(x(2)), x(3), None), [0xc4, 0xe2, 0x6d, 0x16, 0xcb]);
+        // vpermilps ymm1, ymm2, 0xb1 / vblendps ymm1, ymm2, ymm3, 0xaa
+        assert_eq!(y(Sse::VPERMILPS, x(1), None, x(2), Some(0xb1)), [0xc4, 0xe3, 0x7d, 0x04, 0xca, 0xb1]);
+        assert_eq!(y(Sse::BLENDPS, x(1), Some(x(2)), x(3), Some(0xaa)), [0xc4, 0xe3, 0x6d, 0x0c, 0xcb, 0xaa]);
+        // vandps, vorps, vxorps, vunpcklps, vunpckhps ymm1, ymm2, ymm3
+        for (op, code) in
+            [(Sse::ANDPS, 0x54), (Sse::ORPS, 0x56), (Sse::XORPS, 0x57), (Sse::UNPCKLPS, 0x14), (Sse::UNPCKHPS, 0x15)]
+        {
+            assert_eq!(y(op, x(1), Some(x(2)), x(3), None), [0xc5, 0xec, code, 0xcb]);
+        }
+        // vcvtdq2ps ymm1, ymm8 / vcvttps2dq ymm1, ymm2 / vpshufb ymm1, ymm14, ymm2 / vpshufd ymm3, ymm9, 0x1b
+        assert_eq!(y(Sse::CVTDQ2PS, x(1), None, x(8), None), [0xc4, 0xc1, 0x7c, 0x5b, 0xc8]);
+        assert_eq!(y(Sse::CVTTPS2DQ, x(1), None, x(2), None), [0xc5, 0xfe, 0x5b, 0xca]);
+        assert_eq!(y(Sse::PSHUFB, x(1), Some(x(14)), x(2), None), [0xc4, 0xe2, 0x0d, 0x00, 0xca]);
+        assert_eq!(y(Sse::PSHUFD, x(3), None, x(9), Some(0x1b)), [0xc4, 0xc1, 0x7d, 0x70, 0xd9, 0x1b]);
+        // vpxor xmm1, xmm1, xmm1 (32 bytes of zeros) / vpcmpeqd ymm9, ymm9, ymm9
+        assert_eq!(one(Inst::VZero { dst: x(1), wide: true }), [0xc5, 0xf1, 0xef, 0xc9]);
+        assert_eq!(one(Inst::VOnes { dst: x(9), wide: true }), [0xc4, 0x41, 0x35, 0x76, 0xc9]);
+        // vmovaps ymm1, ymm9 / vmovaps ymm9, ymm1
+        assert_eq!(one(Inst::MovY { dst: x(1), src: x(9) }), [0xc5, 0x7c, 0x29, 0xc9]);
+        assert_eq!(one(Inst::MovY { dst: x(9), src: x(1) }), [0xc5, 0x7c, 0x28, 0xc9]);
+        // vmovups ymm1, [rax + rcx*4 + 16] / vmovups ymm12, [r13] / vmovups ymm2, [rsp + 8]
+        let load = |dst, base, index, off| one(Inst::LoadY { dst, base, index, off });
+        assert_eq!(load(x(1), r(RAX), Some((r(RCX), 4)), 16), [0xc5, 0xfc, 0x10, 0x4c, 0x88, 0x10]);
+        assert_eq!(load(x(12), r(R13), None, 0), [0xc4, 0x41, 0x7c, 0x10, 0x65, 0x00]);
+        assert_eq!(load(x(2), r(RSP), None, 8), [0xc5, 0xfc, 0x10, 0x54, 0x24, 0x08]);
+        // vmovups [r9 + r10*8 - 300], ymm3
+        assert_eq!(
+            one(Inst::StoreY { src: x(3), base: r(R9), index: Some((r(R10), 8)), off: -300 }),
+            [0xc4, 0x81, 0x7c, 0x11, 0x9c, 0xd1, 0xd4, 0xfe, 0xff, 0xff]
+        );
+        // The spills: vmovups ymm1, [rbp - 32] / vmovups [rbp - 64], ymm10
+        assert_eq!(one(Inst::LoadFrameY { dst: x(1), at: FrameRef::Spill(0) }), [0xc5, 0xfc, 0x10, 0x4d, 0xe0]);
+        assert_eq!(one(Inst::StoreFrameY { src: x(10), at: FrameRef::Spill(4) }), [0xc5, 0x7c, 0x11, 0x55, 0xc0]);
+        // vzeroupper before a call; none before one that passes a ymm register
+        let call = |ymm| one(Inst::CallSym { sym: "f".into(), args: vec![], rets: vec![], clobbers: 0, ymm });
+        assert_eq!(call(Ymm::Cleared), [0xc5, 0xf8, 0x77, 0xe8, 0, 0, 0, 0]);
+        assert_eq!(call(Ymm::Passed), [0xe8, 0, 0, 0, 0]);
+        // In a function that uses ymm registers, the moves of 16 bytes in the
+        // encoding of VEX: vmovaps xmm1, xmm9 / vmovdqu xmm1, [rax + 16] /
+        // vmovdqu [rbp - 16], xmm11 / vmovq xmm1, rax / vmovd xmm9, r10d /
+        // vmovq rax, xmm1 / vmovd ecx, xmm12 / vpxor xmm3, xmm3, xmm3 /
+        // vpcmpeqd xmm3, xmm3, xmm3
+        let vex = |inst| {
+            let mut asm = Asm::new(0);
+            asm.vex = true;
+            let frame =
+                Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+            asm.emit(&inst, &frame, None);
+            asm.code
+        };
+        assert_eq!(vex(Inst::MovF { dst: x(1), src: x(9) }), [0xc5, 0x78, 0x29, 0xc9]);
+        assert_eq!(vex(Inst::LoadV { dst: x(1), base: r(RAX), index: None, off: 16 }), [0xc5, 0xfa, 0x6f, 0x48, 0x10]);
+        assert_eq!(vex(Inst::StoreFrameV { src: x(11), at: FrameRef::Spill(0) }), [0xc5, 0x7a, 0x7f, 0x5d, 0xf0]);
+        assert_eq!(vex(Inst::MovIF { s: Size::Q, dst: x(1), src: r(RAX) }), [0xc4, 0xe1, 0xf9, 0x6e, 0xc8]);
+        assert_eq!(vex(Inst::MovIF { s: Size::D, dst: x(9), src: r(R10) }), [0xc4, 0x41, 0x79, 0x6e, 0xca]);
+        assert_eq!(vex(Inst::MovFI { s: Size::Q, dst: r(RAX), src: x(1) }), [0xc4, 0xe1, 0xf9, 0x7e, 0xc8]);
+        assert_eq!(vex(Inst::MovFI { s: Size::D, dst: r(RCX), src: x(12) }), [0xc5, 0x79, 0x7e, 0xe1]);
+        assert_eq!(vex(Inst::VZero { dst: x(3), wide: false }), [0xc5, 0xe1, 0xef, 0xdb]);
+        assert_eq!(vex(Inst::VOnes { dst: x(3), wide: false }), [0xc5, 0xe1, 0x76, 0xdb]);
     }
 
     /// `mov d, s` then `add d, x` is `lea d, [s + x]`, and the addition no
     /// code; not when `d` is `s`.
     #[test]
     fn copies_and_additions_become_lea() {
-        use ryvex_codegen::regalloc::VBlock;
         let r = Reg::phys;
         let insts = vec![
             Inst::Mov { s: Size::Q, dst: r(RAX), src: r(RCX) },

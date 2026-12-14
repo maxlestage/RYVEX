@@ -33,15 +33,15 @@ pub fn run_for(m: &mut Module, order: ByteOrder) -> bool {
             let Inst::Addr(name) = f.inst(a) else { continue };
             let (Some(d), Some(ty)) = (data.get(name.as_str()), f.ty(v)) else { continue };
             // A vector: its lanes, each in the byte order of the target.
-            if let Some(l) = ty.lane() {
-                let start = usize::try_from(off).ok();
-                let bytes = start.and_then(|s| d.bytes.get(s..s + 16));
+            if ty.is_vector() {
+                let (start, size) = (usize::try_from(off).ok(), ty.bytes() as usize);
+                let bytes = start.and_then(|s| d.bytes.get(s..s + size));
                 let relocs = start.is_some_and(|s| {
-                    d.relocs.iter().any(|r| (r.offset as usize) < s + 16 && s < (r.offset + r.form.bytes()) as usize)
+                    d.relocs.iter().any(|r| (r.offset as usize) < s + size && s < (r.offset + r.form.bytes()) as usize)
                 });
                 if let Some(bytes) = bytes.filter(|_| !relocs) {
-                    let x = ryvex_ir::vector::from_memory(bytes, l, order);
-                    *f.inst_mut(v) = Inst::VConst(x.to_le_bytes());
+                    let x = ryvex_ir::vector::from_memory(bytes, ty, order);
+                    *f.inst_mut(v) = Inst::VConst(ryvex_ir::vector::to_bytes(x));
                     changed = true;
                 }
                 continue;

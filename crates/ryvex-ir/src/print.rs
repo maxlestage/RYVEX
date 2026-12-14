@@ -194,7 +194,7 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Select(c, a, b) => format!("select {c}, {a}, {b}"),
         Inst::VConst(bytes) => {
             let lane = ty.and_then(Type::lane).unwrap_or(Lane::I8);
-            let lanes: Vec<String> = (0..lane.count())
+            let lanes: Vec<String> = (0..ty.map_or(16, Type::lanes))
                 .map(|i| {
                     let bits = vector::lane_bits(bytes, lane, i);
                     match lane {
@@ -215,8 +215,10 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::VSplat(a) => format!("vsplat {a}"),
         Inst::VExtract(a, n) => format!("vextract {a}, {n}"),
         Inst::VInsert(a, x, n) => format!("vinsert {a}, {x}, {n}"),
+        Inst::VHalf(a, n) => format!("vhalf {a}, {n}"),
+        Inst::VConcat(a, b) => format!("vconcat {a}, {b}"),
         Inst::VShuffle(a, b, k) => {
-            let n = ty.and_then(Type::lane).map_or(16, Lane::count) as usize;
+            let n = ty.map_or(16, Type::lanes) as usize;
             let picks: Vec<String> = k[..n].iter().map(|x| x.to_string()).collect();
             format!("vshuffle {a}, {b}, [{}]", picks.join(", "))
         }

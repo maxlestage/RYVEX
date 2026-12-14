@@ -24,7 +24,10 @@
 //!   argument, and on Windows on ARM64 for any argument of a function with
 //!   variable arguments. Windows on x86-64 has such a vector of the IR too,
 //!   named or variable, which its backend passes by the address of a copy
-//!   and returns in xmm0, as the convention passes an `__m128`;
+//!   and returns in xmm0, as the convention passes an `__m128`. On x86-64
+//!   System V a vector of 32 bytes (`<8 x float>`...) is whole in a ymm
+//!   register for a module built for AVX; without, it is a result in xmm0
+//!   and xmm1 ([`RetForm::Halves`]), and an argument `byval` in memory;
 //! - AArch64 passes a vector of 8 bytes (`<2 x float>`, `<8 x i8>`, `<1 x
 //!   i64>`...) in the low half of a vector register, a `d` register, as
 //!   the `f64` of its bits, then in 8 bytes of the stack; and a homogeneous
@@ -412,6 +415,16 @@ pub fn vector16(lay: &Layout, ty: &Ty) -> Option<Type> {
     vector_type(lay, ty).and_then(|(vt, n)| (vt.lane()?.count() as usize == n).then_some(vt))
 }
 
+/// The vector of the IR of a vector type of LLVM of 32 bytes on x86-64
+/// (System V): `<8 x float>`, `<32 x i8>`... (computed in ymm registers with
+/// AVX, by halves without).
+pub fn vector32(lay: &Layout, ty: &Ty) -> Option<Type> {
+    if lay.abi != Abi::SysV {
+        return None;
+    }
+    vector_type(lay, ty).and_then(|(vt, n)| (2 * vt.lane()?.count() as usize == n).then(|| vt.wide()))
+}
+
 /// A vector type of LLVM of 8 bytes of such elements (`<2 x float>`, `<8 x
 /// i8>`, `<1 x i64>`...): the vector of the IR whose low half holds it, and
 /// the number of its elements.
@@ -420,12 +433,13 @@ fn vector8(lay: &Layout, ty: &Ty) -> Option<(Type, usize)> {
 }
 
 /// The vector of the IR that holds the elements of a vector type of LLVM,
-/// and their number: a vector of 16 bytes fills it ([`vector16`]); on
+/// and their number: a vector of 16 bytes fills it ([`vector16`]), one
+/// of 32 on x86-64 too ([`vector32`]); on
 /// AArch64 one of 8 bytes of two elements or more fills its low half, a
 /// `d` register, as NEON computes it, the lanes above holding anything.
 pub fn vector_lanes(lay: &Layout, ty: &Ty) -> Option<(Type, usize)> {
-    if let Some(vt) = vector16(lay, ty) {
-        return Some((vt, vt.lane()?.count() as usize));
+    if let Some(vt) = vector16(lay, ty).or_else(|| vector32(lay, ty)) {
+        return Some((vt, vt.lanes() as usize));
     }
     (lay.arch == Arch::Aarch64).then(|| vector8(lay, ty)).flatten().filter(|&(_, n)| n > 1)
 }
@@ -507,11 +521,15 @@ pub fn neon(lay: &Layout, ty: &Ty) -> Option<Vec<Neon>> {
 /// whose backends take such a vector whole, in one register of SSE or of
 /// NEON, or on the stack aligned to 16, as the C conventions pass `__m128`
 /// or `int32x4_t`; on Windows on x86-64 by the address of a copy aligned
-/// to 16, and returned in xmm0.
+/// to 16, and returned in xmm0. On x86-64 (System V), a vector of 32 bytes
+/// ([`vector32`]) in a ymm register, for a module built for AVX ([`crate::cpu_features`]),
+/// as LLVM passes it to a function that has AVX.
 pub fn whole(lay: &Layout, ty: &Ty) -> Option<Type> {
-    matches!(lay.abi, Abi::SysV | Abi::Win64 | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64)
-        .then(|| vector16(lay, ty))
-        .flatten()
+    if !matches!(lay.abi, Abi::SysV | Abi::Win64 | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64) {
+        return None;
+    }
+    let ymm = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX);
+    vector16(lay, ty).or_else(|| ymm.then(|| vector32(lay, ty)).flatten())
 }
 
 /// Whether a piece takes a register of floats: a float, or a vector.
@@ -1083,6 +1101,10 @@ pub enum RetForm {
     /// x86-64 and AArch64: a vector of 16 bytes, whole in xmm0 or v0, as a
     /// vector of the IR (see [`whole`]).
     Whole,
+    /// x86-64 System V without AVX: a vector of 32 bytes ([`vector32`]) in
+    /// xmm0 and xmm1, as the backend of LLVM returns it then, the low half
+    /// first: two vectors of 16 bytes of the IR.
+    Halves,
     /// AArch64: a vector of 8 bytes in d0, or the vectors of a homogeneous
     /// aggregate from v0 on (see [`neon`]).
     Neon,
@@ -1124,6 +1146,9 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     }
     if whole(lay, ty).is_some() {
         return Ok(Some(RetForm::Whole));
+    }
+    if vector32(lay, ty).is_some() {
+        return Ok(Some(RetForm::Halves));
     }
     if neon(lay, ty).is_some() {
         return Ok(Some(RetForm::Neon));
@@ -1167,6 +1192,10 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     }
     if form == Some(RetForm::Whole) {
         return Ok((whole(lay, ty), vec![]));
+    }
+    if form == Some(RetForm::Halves) {
+        let half = vector32(lay, ty).expect("a vector of 32 bytes").half();
+        return Ok((Some(half), vec![half]));
     }
     if form == Some(RetForm::Neon) {
         let types: Vec<Type> = neon(lay, ty).expect("vectors").iter().map(|m| m.ty()).collect();

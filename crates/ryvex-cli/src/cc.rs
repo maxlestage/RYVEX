@@ -665,7 +665,10 @@ fn front_end(
         return Ok((ryvex_c::lower(pre)?, None, None));
     }
     // The tokens are hashed once: the keys of the unit hold their digest.
-    let key = reuse::key(&[&pre.key()]).into_bytes();
+    // The processor too, beyond the baseline: with AVX, the vectors of 32
+    // bytes are passed in ymm registers.
+    let cpu = ryvex_codegen::cpu::current().key();
+    let key = if cpu.is_empty() { reuse::key(&[&pre.key()]) } else { reuse::key(&[&pre.key(), &cpu]) }.into_bytes();
     if let Some(bytes) = incremental.kept(FRONT_END, &[&key])
         && let Some(compiled) = decode_unit(&bytes)
     {

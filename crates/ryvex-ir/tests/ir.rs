@@ -740,6 +740,56 @@ fn vectors_compute_the_same_lane_by_lane() {
     }
 }
 
+const WIDE: &str = include_str!("wide.ry-ir");
+
+/// The vectors of 32 bytes: the text and the binary form keep them, and a
+/// program computes the same lane by lane ([`vector::scalarize`]), by
+/// halves of 16 bytes ([`vector::split`], as for a backend whose registers
+/// have 16 bytes), with every operation expanded ([`vector::expand`]: by
+/// halves, then lane by lane), in both byte orders.
+#[test]
+fn vectors_of_32_bytes_compute_the_same_by_halves() {
+    let m = parse::module(WIDE).unwrap();
+    verify::module(&m).unwrap();
+    let text = m.to_string();
+    assert!(text.contains("vconst [2.5, -0.0, 1.5, 4.0]"), "{text}");
+    assert!(text.contains("vshuffle v26, v26, [15, 14, 13, 12, 8, 9, 31, 0, 1, 2, 3, 20, 21, 22, 23, 7]"), "{text}");
+    assert!(text.contains("v34:i16x8 = vhalf v31, 1") && text.contains("vconcat v34, v35"), "{text}");
+    let again = parse::module(&text).unwrap();
+    assert_eq!(m, again);
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
+    let kernel = m.functions.iter().position(|f| f.name == "kernel").unwrap();
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let want = interp::run_in(order, &m, "main", &[], 1_000_000).unwrap().code;
+        let mut expanded = m.clone();
+        for f in &mut expanded.functions {
+            vector::expand(f, &|_, _, _| false);
+            verify::function(f).unwrap();
+        }
+        assert_eq!(interp::run_in(order, &expanded, "main", &[], 1_000_000).unwrap().code, want);
+        // By halves: the function that passes none to a call, then its
+        // halves computed whole or lane by lane.
+        let mut halves = m.clone();
+        halves.functions[kernel] = vector::split(&m.functions[kernel], "a test").unwrap();
+        verify::function(&halves.functions[kernel]).unwrap();
+        assert!(!vector::has_wide(&halves.functions[kernel]), "{}", halves.functions[kernel]);
+        assert_eq!(interp::run_in(order, &halves, "main", &[], 1_000_000).unwrap().code, want);
+        vector::expand(&mut halves.functions[kernel], &|_, _, _| false);
+        verify::function(&halves.functions[kernel]).unwrap();
+        assert_eq!(interp::run_in(order, &halves, "main", &[], 1_000_000).unwrap().code, want);
+        let mut scalar = m.clone();
+        scalar.functions[kernel] = vector::scalarize(&m.functions[kernel]).unwrap();
+        verify::function(&scalar.functions[kernel]).unwrap();
+        assert!(!vector::has_vectors(&scalar.functions[kernel]));
+        assert_eq!(interp::run_in(order, &scalar, "main", &[], 1_000_000).unwrap().code, want);
+    }
+    let main = m.functions.iter().find(|f| f.name == "main").unwrap();
+    let err = vector::split(main, "a test").unwrap_err();
+    assert!(err.message.contains("a vector of 32 bytes as a parameter, a result or an argument"), "{err}");
+    let sum = m.functions.iter().find(|f| f.name == "sum64").unwrap();
+    assert!(vector::split(sum, "a test").is_err());
+}
+
 /// A loop of vectors without calls: every vector value is gone once
 /// scalarized, and the result is the same in both byte orders.
 #[test]

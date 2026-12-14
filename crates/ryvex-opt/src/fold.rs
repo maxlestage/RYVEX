@@ -176,11 +176,32 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
         }
         Inst::VSplat(x) => {
             let (lane, bits) = (ty.lane()?, const_bits(f, x)?);
-            let all = ryvex_ir::vector::from_lanes(lane, (0..lane.count()).map(|_| bits));
-            Some(Simple::Inst(Inst::VConst(all.to_le_bytes())))
+            let all = ryvex_ir::vector::from_lanes(lane, (0..ty.lanes()).map(|_| bits));
+            Some(Simple::Inst(Inst::VConst(ryvex_ir::vector::to_bytes(all))))
         }
+        Inst::VHalf(a, k) => match f.inst(a) {
+            Inst::VConcat(lo, hi) => Some(Simple::Value(if k == 0 { *lo } else { *hi })),
+            Inst::VConst(bytes) => {
+                let mut half = [0u8; 32];
+                half[..16].copy_from_slice(&bytes[16 * k as usize..16 * k as usize + 16]);
+                Some(Simple::Inst(Inst::VConst(half)))
+            }
+            Inst::VSplat(x) => Some(Simple::Inst(Inst::VSplat(*x))),
+            _ => None,
+        },
+        Inst::VConcat(lo, hi) => match (f.inst(lo), f.inst(hi)) {
+            (Inst::VHalf(a, 0), Inst::VHalf(b, 1)) if a == b => Some(Simple::Value(*a)),
+            (Inst::VConst(x), Inst::VConst(y)) => {
+                let mut bytes = [0u8; 32];
+                bytes[..16].copy_from_slice(&x[..16]);
+                bytes[16..].copy_from_slice(&y[..16]);
+                Some(Simple::Inst(Inst::VConst(bytes)))
+            }
+            (Inst::VSplat(x), Inst::VSplat(y)) if x == y => Some(Simple::Inst(Inst::VSplat(*x))),
+            _ => None,
+        },
         Inst::VShuffle(a, b, picks) => {
-            let n = ty.lane()?.count() as usize;
+            let n = ty.lanes() as usize;
             if (0..n).all(|i| picks[i] as usize == i) {
                 Some(Simple::Value(a))
             } else if (0..n).all(|i| picks[i] as usize == n + i) {
@@ -200,6 +221,10 @@ fn simplify_extract(f: &Function, a: Value, k: u8, ty: Type) -> Option<Simple> {
         Inst::VInsert(_, x, j) if j == k => Some(Simple::Value(x)),
         Inst::VInsert(w, _, _) => Some(Simple::Inst(Inst::VExtract(w, k))),
         Inst::VSplat(x) => Some(Simple::Value(x)),
+        Inst::VConcat(lo, hi) => {
+            let n = f.ty(lo)?.lanes() as u8;
+            Some(Simple::Inst(Inst::VExtract(if k < n { lo } else { hi }, k % n)))
+        }
         Inst::VConst(bytes) => {
             let lane = f.ty(a)?.lane()?;
             let bits = ryvex_ir::vector::lane_bits(&bytes, lane, k as u32);
@@ -211,7 +236,7 @@ fn simplify_extract(f: &Function, a: Value, k: u8, ty: Type) -> Option<Simple> {
 
 /// A chain of `vinsert` that puts one value in every lane: that value.
 fn splatted(f: &Function, v: Value) -> Option<Value> {
-    let n = f.ty(v)?.lane()?.count() as usize;
+    let n = f.ty(v)?.lanes() as usize;
     let mut set = vec![false; n];
     let mut value = None;
     let mut cur = v;
@@ -232,7 +257,7 @@ fn splatted(f: &Function, v: Value) -> Option<Value> {
 /// place (over zeros, or over the vector itself): that vector.
 fn rebuilt(f: &Function, v: Value) -> Option<Value> {
     let ty = f.ty(v)?;
-    let n = ty.lane()?.count() as usize;
+    let n = ty.lanes() as usize;
     let mut set = vec![false; n];
     let mut source = None;
     let mut cur = v;

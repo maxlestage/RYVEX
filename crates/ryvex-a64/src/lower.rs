@@ -105,6 +105,7 @@ pub fn wide(t: Type) -> bool {
 pub fn mem_kind(t: Type) -> Mem {
     match t {
         Type::Vector(_) => Mem::Q,
+        Type::Wide(_) => unreachable!("vectors of 32 bytes are split before"),
         Type::I8 => Mem::B,
         Type::I16 => Mem::H,
         Type::I32 => Mem::W,
@@ -644,6 +645,7 @@ impl Lower<'_> {
             | I::VExtract(..)
             | I::VInsert(..)
             | I::VShuffle(..) => self.vector(v),
+            I::VHalf(..) | I::VConcat(..) => unreachable!("vectors of 32 bytes are split before"),
             I::Cast(..) | I::Select(..) if vector(v) => self.vector(v),
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}

@@ -80,7 +80,7 @@ pub(crate) fn int_const(f: &Function, v: Value) -> Option<u64> {
 pub(crate) fn const_inst(ty: Type, bits: u64) -> Option<Inst> {
     // A vector of zeros: what a slot holds before it is written.
     if ty.is_vector() {
-        return (bits == 0).then_some(Inst::VConst([0; 16]));
+        return (bits == 0).then_some(Inst::VConst([0; 32]));
     }
     if ty.is_float() {
         let x = float_of(ty, bits);

@@ -76,18 +76,33 @@ pub enum Class {
     /// v8 to v15 across a call). It takes two spill slots, `k` and `k + 1`
     /// for the slot `k` the backend is given.
     Vector,
+    /// A vector of 32 bytes, in the same registers (ymm, whose low halves
+    /// are the xmm registers). It takes four spill slots, `k` to `k + 3`,
+    /// `k` even.
+    Wide,
 }
 
 impl Class {
     /// The registers of floats and of vectors are the same: their values
     /// in memory share the scratch registers of floats.
     fn bank(self) -> Class {
-        if self == Class::Vector { Class::Float } else { self }
+        if matches!(self, Class::Vector | Class::Wide) { Class::Float } else { self }
     }
 
     /// The 8-byte spill slots a value of the class takes.
     fn slots(self) -> u32 {
-        if self == Class::Vector { 2 } else { 1 }
+        match self {
+            Class::Vector => 2,
+            Class::Wide => 4,
+            _ => 1,
+        }
+    }
+
+    /// The first spill slot a value of the class may take from `next`:
+    /// an even one for a vector of 32 bytes, so that its 32 bytes are
+    /// aligned to 16 when the slots are.
+    fn first_slot(self, next: u32) -> u32 {
+        if self == Class::Wide { next.next_multiple_of(2) } else { next }
     }
 }
 
@@ -444,6 +459,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         if remat[v].is_some() {
             home[v] = Home::Remat;
         } else {
+            slots = classes[v].first_slot(slots);
             home[v] = Home::Slot(slots);
             slots += classes[v].slots();
             spilled += 1;
@@ -654,11 +670,14 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                                 .find(|&p| taken & (1u128 << p) == 0)
                                 .expect("a register that the instruction does not name");
                             taken |= 1u128 << r;
-                            let kept = if class == Class::Float && code.classes.contains(&Class::Vector) {
+                            let kept = if class == Class::Float && code.classes.contains(&Class::Wide) {
+                                Class::Wide
+                            } else if class == Class::Float && code.classes.contains(&Class::Vector) {
                                 Class::Vector
                             } else {
                                 class
                             };
+                            slots = kept.first_slot(slots);
                             borrowed.push((r, kept, slots));
                             slots += kept.slots();
                             scratch_of.push((v, r));

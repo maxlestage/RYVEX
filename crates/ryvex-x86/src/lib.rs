@@ -132,14 +132,14 @@ impl RegInfo for Regs {
             Class::Int if self.got => &INT_REGS_GOT,
             Class::Int if self.frame_pointer => &INT_REGS[..4],
             Class::Int => &INT_REGS,
-            Class::Float | Class::Vector => &FLOAT_REGS,
+            Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [ESI, EDI],
-            Class::Float | Class::Vector => [XMM0 + 6, XMM0 + 7],
+            Class::Float | Class::Vector | Class::Wide => [XMM0 + 6, XMM0 + 7],
         }
     }
 

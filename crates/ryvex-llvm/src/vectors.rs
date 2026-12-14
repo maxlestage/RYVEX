@@ -9,7 +9,9 @@
 //! itself: loads, operations and stores of vectors follow each other
 //! without going through the elements, which are left unread. The lanes
 //! above a vector of 8 bytes hold anything: no element is read from them,
-//! and its loads and stores take its 8 bytes alone.
+//! and its loads and stores take its 8 bytes alone. On x86-64 (System V),
+//! those of 32 bytes (`<8 x float>`, `<8 x i32>`...) too, as the vectors of
+//! 32 bytes of the IR, in ymm registers with AVX.
 
 use crate::Error;
 use crate::abi::Neon;
@@ -18,12 +20,6 @@ use crate::translate::Fx;
 use ryvex_ir::{BinOp, CastOp, Inst, Lane, Type, Value};
 
 impl Fx<'_, '_> {
-    /// The vector of the IR of a vector type of LLVM of 16 bytes, of
-    /// integers of 8 to 64 bits or of floats.
-    pub fn vector16(&self, ty: &Ty) -> Option<Type> {
-        crate::abi::vector16(self.lay(), ty)
-    }
-
     /// The vector of the IR that holds a vector type of LLVM, and the
     /// number of its elements (see [`crate::abi::vector_lanes`]).
     pub fn vector_lanes(&self, ty: &Ty) -> Option<(Type, usize)> {
@@ -45,21 +41,14 @@ impl Fx<'_, '_> {
     /// by lane.
     pub fn pack(&mut self, vt: Type, elems: &[Value]) -> Value {
         let lane = vt.lane().expect("a vector");
-        if let Inst::VExtract(v, 0) = *self.f.inst(elems[0])
-            && self.ty(v) == vt
-            && elems.iter().enumerate().all(|(i, &e)| *self.f.inst(e) == Inst::VExtract(v, i as u8))
-        {
+        if let Some(v) = self.extracted(vt, elems) {
             return v;
         }
         let bits: Option<Vec<u64>> = elems.iter().map(|&e| self.constant_bits(e)).collect();
         if let Some(bits) = bits {
-            let mut bytes = 0u128;
-            for (i, b) in bits.into_iter().enumerate() {
-                bytes |= (b as u128 & ((1u128 << lane.bits()) - 1)) << (i as u32 * lane.bits());
-            }
-            return self.push(Inst::VConst(bytes.to_le_bytes()), Some(vt));
+            return self.push(ryvex_ir::vector::constant(lane, bits), Some(vt));
         }
-        let mut v = self.push(Inst::VConst([0; 16]), Some(vt));
+        let mut v = self.push(Inst::VConst([0; 32]), Some(vt));
         for (i, &e) in elems.iter().enumerate() {
             if self.constant_bits(e) != Some(0) {
                 v = self.push(Inst::VInsert(v, e, i as u8), Some(vt));
@@ -68,10 +57,45 @@ impl Fx<'_, '_> {
         v
     }
 
+    /// The lanes from `k` on of the vector the elements are taken from, in
+    /// order, if they are.
+    fn run(&self, elems: &[Value]) -> Option<(Value, u8)> {
+        let Inst::VExtract(v, k) = *self.f.inst(*elems.first()?) else { return None };
+        elems.iter().enumerate().all(|(i, &e)| *self.f.inst(e) == Inst::VExtract(v, k + i as u8)).then_some((v, k))
+    }
+
+    /// The vector of type `vt` of the elements, when they are those of a
+    /// vector already: the vector itself, the half of one of 32 bytes, two
+    /// of 16 bytes joined.
+    fn extracted(&mut self, vt: Type, elems: &[Value]) -> Option<Value> {
+        if let Some((v, 0)) = self.run(elems)
+            && self.ty(v) == vt
+        {
+            return Some(v);
+        }
+        let n = vt.lanes() as usize;
+        if elems.len() != n {
+            return None;
+        }
+        if vt.is_wide() {
+            let (lo, hi) = elems.split_at(n / 2);
+            if let (Some((a, 0)), Some((b, 0))) = (self.run(lo), self.run(hi))
+                && self.ty(a) == vt.half()
+                && self.ty(b) == vt.half()
+            {
+                return Some(self.push(Inst::VConcat(a, b), Some(vt)));
+            }
+            return None;
+        }
+        let (w, k) = self.run(elems)?;
+        (self.ty(w) == Type::Wide(vt.lane()?) && (k as usize).is_multiple_of(n))
+            .then(|| self.push(Inst::VHalf(w, k / n as u8), Some(vt)))
+    }
+
     /// The elements of a vector.
     pub fn unpack(&mut self, v: Value) -> Vec<Value> {
-        let lane = self.ty(v).lane().expect("a vector");
-        self.unpack_n(v, lane.count() as usize)
+        let n = self.ty(v).lanes();
+        self.unpack_n(v, n as usize)
     }
 
     /// The first `n` elements of a vector.
@@ -213,22 +237,22 @@ impl Fx<'_, '_> {
     pub fn vector_fneg(&mut self, ty: &Ty, a: &[Value]) -> Option<Vec<Value>> {
         let (vt, n) = self.vector_lanes(ty)?;
         let lane = vt.lane()?;
-        let it = Type::Vector(lane.int());
-        let sign = (0..lane.count()).fold(0u128, |m, i| m | 1 << (i * lane.bits() + lane.bits() - 1));
+        let it = vt.with_lane(lane.int());
+        let sign = 1u64 << (lane.bits() - 1);
         let x = self.pack(vt, a);
-        let mask = self.push(Inst::VConst(sign.to_le_bytes()), Some(it));
+        let mask = self.push(ryvex_ir::vector::constant(lane.int(), (0..vt.lanes()).map(|_| sign)), Some(it));
         let bits = self.push(Inst::Cast(CastOp::Bitcast, x), Some(it));
         let flipped = self.push(Inst::VBin(BinOp::Xor, bits, mask), Some(it));
         let r = self.push(Inst::Cast(CastOp::Bitcast, flipped), Some(vt));
         Some(self.unpack_n(r, n))
     }
 
-    /// A conversion between vectors of 16 bytes, or of 8: `bitcast`, and
+    /// A conversion between vectors of 16 bytes, of 32, or of 8: `bitcast`, and
     /// between integers and floats of the same width.
     pub fn vector_convert(&mut self, op: &str, from: &Ty, v: &[Value], to: &Ty) -> Option<Vec<Value>> {
         let ((ft, nf), (tt, nt)) = (self.vector_lanes(from)?, self.vector_lanes(to)?);
         let (fl, tl) = (ft.lane()?, tt.lane()?);
-        // Both of 16 bytes, or both of 8.
+        // Both of the same size.
         if nf * fl.bytes() as usize != nt * tl.bytes() as usize {
             return None;
         }
@@ -246,8 +270,9 @@ impl Fx<'_, '_> {
     }
 
     /// `shufflevector` of two vectors into one of the same elements, each
-    /// of 16 bytes or of 8 (two halves joined, a half taken...); an element
-    /// left undefined is the first.
+    /// of 16 bytes, of 32 or of 8; an element left undefined is the first.
+    /// (Two halves joined, a half taken, are the elements taken and put
+    /// back, which [`Fx::pack`] sees.)
     pub fn vector_shuffle(
         &mut self,
         ty: &Ty,
@@ -261,8 +286,8 @@ impl Fx<'_, '_> {
             return None;
         }
         // The lanes of the second vector start at the end of the first.
-        let lanes = vt.lane()?.count() as usize;
-        let mut k = [0u8; 16];
+        let lanes = vt.lanes() as usize;
+        let mut k = [0u8; 32];
         for (i, p) in picks.iter().enumerate() {
             k[i] = match *p {
                 Some(p) if p < n => p as u8,
@@ -279,7 +304,7 @@ impl Fx<'_, '_> {
     /// register.
     pub fn vector_load(&mut self, ty: &Ty, p: Value) -> Option<Vec<Value>> {
         let (vt, n) = self.vector_lanes(ty)?;
-        let v = if n < vt.lane()?.count() as usize {
+        let v = if n < vt.lanes() as usize {
             let d = self.load(Type::F64, p, 0);
             self.d_vector(vt, d)
         } else {
@@ -294,7 +319,7 @@ impl Fx<'_, '_> {
         if v.len() != n {
             return Err(Error::new(0, "a store of a value of another type"));
         }
-        let x = if n < vt.lane().expect("a vector").count() as usize { self.d_of(vt, v) } else { self.pack(vt, v) };
+        let x = if n < vt.lanes() as usize { self.d_of(vt, v) } else { self.pack(vt, v) };
         self.store(x, p, 0);
         Ok(true)
     }

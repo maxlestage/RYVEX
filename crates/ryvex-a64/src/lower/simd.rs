@@ -156,7 +156,7 @@ impl Lower<'_> {
         match f.inst(v).clone() {
             I::VConst(bytes) => {
                 let d = self.reg(v);
-                self.vconst(d, u128::from_le_bytes(bytes))
+                self.vconst(d, ryvex_ir::vector::from_bytes(&bytes)[0])
             }
             I::VSplat(x) => {
                 let lane = t.and_then(Type::lane).expect("a vector");
@@ -224,7 +224,7 @@ impl Lower<'_> {
                 let lane = t.and_then(Type::lane).expect("a vector");
                 let ops = [self.reg(a), self.reg(b)];
                 let d = self.reg(v);
-                match plan(lane, &picks) {
+                match plan(lane, picks[..16].try_into().expect("16 picks")) {
                     Plan::Copy(s) => self.e(Inst::MovV { dst: d, src: ops[s] }),
                     Plan::Dup(s, k) => self.neon2(DUP_ELEMENT | imm5(lane, k), d, ops[s]),
                     Plan::Ext(x, y, at) => self.neon3(EXT | (at as u32) << 11, d, ops[x], ops[y]),

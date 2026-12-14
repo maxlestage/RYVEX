@@ -60,6 +60,18 @@ pub fn without_vectors(f: &Function) -> crate::Result<std::borrow::Cow<'_, Funct
     ryvex_ir::vector::scalarize(f).map(std::borrow::Cow::Owned).map_err(|e| crate::Error(e.message))
 }
 
+/// The function without vectors of 32 bytes, for a backend whose vector
+/// registers have 16 (or a build without AVX on x86-64): each becomes its
+/// two halves ([`ryvex_ir::vector::split`]). A function without them is
+/// given back as it is; one that takes, gives or passes one to a call is
+/// refused.
+pub fn split_wide<'a>(f: &'a Function, target: &str) -> crate::Result<std::borrow::Cow<'a, Function>> {
+    if !ryvex_ir::vector::has_wide(f) {
+        return Ok(std::borrow::Cow::Borrowed(f));
+    }
+    ryvex_ir::vector::split(f, target).map(std::borrow::Cow::Owned).map_err(|e| crate::Error(e.message))
+}
+
 /// For a backend with vector registers: the operations on vectors for
 /// which `native` is false made lane by lane ([`ryvex_ir::vector::expand`]).
 /// The values of the function keep their numbers.

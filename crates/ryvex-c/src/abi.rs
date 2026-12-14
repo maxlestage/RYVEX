@@ -1601,6 +1601,12 @@ fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Op
     }
 }
 
+/// Whether the build is for a processor with AVX, whose ymm registers
+/// System V passes the vectors of 32 bytes in.
+fn ymm() -> bool {
+    ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX)
+}
+
 /// What [`Sig::c_abi`] says of a structure, a union or an array with a
 /// vector among its members, passed or returned by value: the classes of
 /// the conventions for them (the homogeneous aggregates of vectors of
@@ -1629,6 +1635,10 @@ pub fn has_vector(t: &Type, types: &Types) -> bool {
 /// one of 16 bytes whole in a vector register, which their backend does
 /// not place; AArch64 returns one of fewer than 8 bytes (but a `float`
 /// alone) widened, each element in a larger one of a vector register.
+///
+/// A build for AVX passes and returns one of 32 bytes in a ymm register on
+/// x86-64 (System V), as clang and GCC do then, but among variable
+/// arguments, which are in memory.
 pub fn vector_refused(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<&'static str> {
     let Some((elem, n)) = t.vector() else {
         return (matches!(t, Type::Record(_) | Type::Array(..)) && has_vector(t, types)).then_some(VECTOR_MEMBER);
@@ -1642,6 +1652,7 @@ pub fn vector_refused(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option
                 "a vector of fewer than 8 bytes returned by value (clang returns its elements widened in a vector register)",
             )
         }
+        Conv::SysV if size == 32 && pass != Pass::Variable && ymm() => None,
         Conv::SysV | Conv::Win64 if size > 16 => Some("a vector of more than 16 bytes passed by value"),
         Conv::SysV if t.vector() == Some((&Type::Double(false), 1)) => {
             Some("a vector of one double passed by value (clang returns it in xmm0, GCC in memory)")
@@ -1661,7 +1672,8 @@ pub fn vector_refused(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option
 ///
 /// - x86-64: up to 4 bytes in an integer register, 8 in the low half of a
 ///   register of SSE (but one `double` alone, in memory), 16 whole in one
-///   ([`quads`]: two `f64`, the halves);
+///   ([`quads`]: two `f64`, the halves), 32 whole in a ymm register in a
+///   build for AVX (a vector of 32 bytes of the IR);
 /// - AArch64: up to 4 bytes in an integer register, 8 in a `d` register,
 ///   16 whole in a `q` register ([`quads`]), more by the address of a copy
 ///   and in memory;
@@ -1703,6 +1715,12 @@ fn vector(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<Str
             8 if conv == Conv::SysV && !types.x87 && n == 1 && elem.is_integer() => Class::Pieces(vec![(T::I64, 0)]),
             8 => Class::Pieces(vec![(T::F64, 0)]),
             16 => Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]),
+            // A build for AVX: whole in a ymm register.
+            32 if conv == Conv::SysV && pass != Pass::Variable && ymm() => {
+                let lane =
+                    ryvex_ir::Lane::of(scalar(elem)).filter(|l| 2 * l.count() == n).unwrap_or(ryvex_ir::Lane::I64);
+                Class::Pieces(vec![(T::Wide(lane), 0)])
+            }
             _ => Class::Indirect,
         },
         Conv::Lp64d | Conv::La64 if size <= 16 => words(T::I64, 8),

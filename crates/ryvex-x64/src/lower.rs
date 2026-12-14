@@ -5,6 +5,7 @@
 //! operations that could set the upper bits (add, sub, mul, shl, neg, not on
 //! `i8` and `i16`) clear them after.
 
+mod avx;
 mod simd;
 
 use crate::inst::*;
@@ -108,6 +109,9 @@ struct Lower<'a> {
     /// The address of the result, which a function of the Windows convention
     /// that receives one and returns nothing else gives back in rax.
     sret: Option<Reg>,
+    /// The operation lowered is on vectors of 32 bytes: the instructions of
+    /// VEX are those of ymm registers (see [`simd`]).
+    wide: bool,
 }
 
 pub fn op_size(t: Type) -> Size {
@@ -124,7 +128,9 @@ pub fn mem_size(t: Type) -> Size {
 }
 
 fn class(t: Type) -> Class {
-    if t.is_vector() {
+    if t.is_wide() {
+        Class::Wide
+    } else if t.is_vector() {
         Class::Vector
     } else if t.is_float() {
         Class::Float
@@ -184,6 +190,17 @@ pub fn classify_quads(types: &[Type], quads: &[u32]) -> (Vec<ArgLoc>, u32) {
         .map(|(i, t)| {
             if let Some(loc) = high.take() {
                 loc
+            } else if t.is_wide() {
+                // A vector of 32 bytes: a ymm register (AVX), or 32 bytes
+                // of the stack at a multiple of 32, which the backend
+                // refuses (see [`refuse_wide_on_stack`]).
+                if nf < 8 {
+                    nf += 1;
+                    ArgLoc::Reg(XMM0 + nf - 1)
+                } else {
+                    stack = u32::next_multiple_of(stack, 4) + 4;
+                    ArgLoc::Stack(stack - 4)
+                }
             } else if t.is_vector() {
                 // A vector of the IR: a register of SSE, or 16 bytes of the
                 // stack at a multiple of 16.
@@ -309,6 +326,31 @@ pub fn result_regs_for(ir: ryvex_ir::Conv, conv: Conv, types: &[Type]) -> Option
     }
 }
 
+/// Refuses a function that receives a vector of 32 bytes on the stack, or
+/// passes one there: after eight vectors and floats in registers, System V
+/// wants it at a multiple of 32, which the frame, aligned to 16, is not.
+pub fn refuse_wide_on_stack(f: &ryvex_ir::Function) -> ryvex_codegen::Result<()> {
+    let on_stack = |types: &[Type], quads: &[u32]| {
+        let (locs, _) = classify_quads(types, quads);
+        types.iter().zip(&locs).any(|(t, l)| t.is_wide() && matches!(l, ArgLoc::Stack(_)))
+    };
+    let calls = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| match f.inst(v) {
+        I::Call(_, args, _) | I::CallInd(_, args, _) | I::SwiftCall(_, args, _) => {
+            let types: Vec<Type> = args.iter().map(|&a| f.value_type(a)).collect();
+            on_stack(&types, &[])
+        }
+        _ => false,
+    });
+    if calls || on_stack(&f.params, &f.quads) {
+        return Err(ryvex_codegen::Error(format!(
+            "@{}: a vector of 32 bytes on the stack, after eight vectors and floats in registers, is not \
+             compiled for x86-64",
+            f.name
+        )));
+    }
+    Ok(())
+}
+
 /// Lowers a function. `defined` tells which symbols its module defines:
 /// before a call to any other symbol, and before every indirect call, `al`
 /// receives the number of vector registers holding arguments, as the System V
@@ -346,6 +388,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         outgoing: 0,
         fused: vec![false; f.insts.len()],
         sret: None,
+        wide: false,
     };
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = Marks::of(b);
@@ -528,7 +571,13 @@ impl Lower<'_> {
     }
 
     fn mov(&mut self, t: Type, dst: Reg, src: Reg) {
-        if in_xmm(t) { self.e(Inst::MovF { dst, src }) } else { self.e(Inst::Mov { s: Size::Q, dst, src }) }
+        if t.is_wide() {
+            self.e(Inst::MovY { dst, src })
+        } else if in_xmm(t) {
+            self.e(Inst::MovF { dst, src })
+        } else {
+            self.e(Inst::Mov { s: Size::Q, dst, src })
+        }
     }
 
     /// Where the arguments of a function or of a call go. The Swift
@@ -696,9 +745,12 @@ impl Lower<'_> {
         // A register of SSE whole is defined once, for both of its halves.
         let defined: Vec<Reg> = rets.iter().enumerate().filter(|&(i, _)| !high(i)).map(|(_, &r)| r).collect();
         let clobbers = self.conv.caller_saved();
+        // A vector of 32 bytes in a ymm register: the callee uses AVX.
+        let wide = args.iter().map(|&a| self.ty(a)).chain(types.iter().copied()).any(Type::is_wide);
+        let ymm = if wide { Ymm::Passed } else { Ymm::Kept };
         match target {
-            Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: defined, clobbers }),
-            Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: defined, clobbers }),
+            Ok(sym) => self.e(Inst::CallSym { sym, args: arg_regs, rets: defined, clobbers, ymm }),
+            Err(target) => self.e(Inst::CallReg { target, args: arg_regs, rets: defined, clobbers, ymm }),
         }
         for (i, ((v, t), r)) in results.into_iter().zip(rets).enumerate() {
             let d = self.reg(v);
@@ -726,7 +778,9 @@ impl Lower<'_> {
             | I::VSplat(_)
             | I::VExtract(..)
             | I::VInsert(..)
-            | I::VShuffle(..) => self.vector(v),
+            | I::VShuffle(..)
+            | I::VHalf(..)
+            | I::VConcat(..) => self.vector(v),
             I::Cast(_, _) | I::Copy(_) | I::Load(..) | I::Select(..) if vector(v) => self.vector(v),
             I::Store(x, ..) if vector(x) => self.vector(v),
             // Results are taken with their call, extra results at `ret`.
@@ -1371,7 +1425,8 @@ impl Lower<'_> {
                     self.e(Inst::Mov { s: Size::Q, dst: Reg::phys(RAX), src: address });
                     rets.push(Reg::phys(RAX));
                 }
-                self.e(Inst::Ret { rets })
+                let ymm = if types.iter().any(|t| t.is_wide()) { Ymm::Passed } else { Ymm::Kept };
+                self.e(Inst::Ret { rets, ymm })
             }
             Term::Jump(to) => {
                 let moves = self.p.phi_moves(b, to);
@@ -1452,7 +1507,13 @@ impl Lower<'_> {
                 }
                 self.e(Inst::Mov { s: Size::Q, dst: first, src: r });
                 let clobbers = self.conv.caller_saved();
-                self.e(Inst::CallSym { sym: "_Unwind_Resume".into(), args: vec![first], rets: vec![], clobbers });
+                self.e(Inst::CallSym {
+                    sym: "_Unwind_Resume".into(),
+                    args: vec![first],
+                    rets: vec![],
+                    clobbers,
+                    ymm: Ymm::Kept,
+                });
                 self.e(Inst::Ud2)
             }
         }

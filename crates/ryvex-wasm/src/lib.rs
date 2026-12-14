@@ -87,7 +87,7 @@ pub fn valtype(t: Type) -> ValType {
         Type::I64 => ValType::I64,
         Type::F32 => ValType::F32,
         Type::F64 => ValType::F64,
-        Type::Vector(_) => unreachable!("vectors are scalarized before"),
+        Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),
     }
 }
 

@@ -231,6 +231,13 @@ pub enum Type {
     /// type. A backend without vector registers computes them lane by lane
     /// ([`vector::scalarize`]).
     Vector(Lane),
+    /// A vector of 32 bytes (`i8x32`, `i16x16`, `i32x8`, `i64x4`, `f32x8`,
+    /// `f64x4`): the same as a vector of 16 bytes, with twice the lanes. Its
+    /// low and high halves ([`Inst::VHalf`], [`Inst::VConcat`]) are vectors
+    /// of 16 bytes. x86-64 computes it in a ymm register with AVX; a backend
+    /// without registers of 32 bytes computes its halves
+    /// ([`vector::split`]), or its lanes.
+    Wide(Lane),
 }
 
 /// The type of the lanes of a vector ([`Type::Vector`]).
@@ -272,7 +279,8 @@ impl Lane {
         self.ty().bits()
     }
 
-    /// The lanes of a vector of this lane: 16, 8, 4 or 2.
+    /// The lanes of a vector of 16 bytes of this lane: 16, 8, 4 or 2 (see
+    /// [`Type::lanes`] for any vector).
     pub fn count(self) -> u32 {
         16 / self.bytes()
     }
@@ -304,6 +312,15 @@ impl Type {
         Type::Vector(Lane::F32),
         Type::Vector(Lane::F64),
     ];
+    /// The types of vectors of 32 bytes.
+    pub const WIDE: [Type; 6] = [
+        Type::Wide(Lane::I8),
+        Type::Wide(Lane::I16),
+        Type::Wide(Lane::I32),
+        Type::Wide(Lane::I64),
+        Type::Wide(Lane::F32),
+        Type::Wide(Lane::F64),
+    ];
 
     /// The bytes of a value in memory, a `ptr` taking 8: on a target of
     /// 32-bit addresses, [`DataLayout::size`] gives 4 for it.
@@ -314,6 +331,7 @@ impl Type {
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 | Type::Ptr => 8,
             Type::Vector(_) => 16,
+            Type::Wide(_) => 32,
         }
     }
 
@@ -330,16 +348,49 @@ impl Type {
         matches!(self, Type::F32 | Type::F64)
     }
 
+    /// A vector, of 16 bytes or of 32.
     pub fn is_vector(self) -> bool {
-        matches!(self, Type::Vector(_))
+        matches!(self, Type::Vector(_) | Type::Wide(_))
+    }
+
+    /// A vector of 32 bytes.
+    pub fn is_wide(self) -> bool {
+        matches!(self, Type::Wide(_))
     }
 
     /// The lane of a vector; none for a scalar.
     pub fn lane(self) -> Option<Lane> {
         match self {
-            Type::Vector(l) => Some(l),
+            Type::Vector(l) | Type::Wide(l) => Some(l),
             _ => None,
         }
+    }
+
+    /// The number of lanes of a vector, 0 for a scalar.
+    pub fn lanes(self) -> u32 {
+        self.lane().map_or(0, |l| self.bytes() / l.bytes())
+    }
+
+    /// The vector of 16 bytes of the lanes of a vector: its half, for one
+    /// of 32 bytes.
+    pub fn half(self) -> Type {
+        match self {
+            Type::Wide(l) => Type::Vector(l),
+            t => t,
+        }
+    }
+
+    /// The vector of 32 bytes of the lanes of a vector.
+    pub fn wide(self) -> Type {
+        match self {
+            Type::Vector(l) => Type::Wide(l),
+            t => t,
+        }
+    }
+
+    /// The vector of the same size with lanes of `l`.
+    pub fn with_lane(self, l: Lane) -> Type {
+        if self.is_wide() { Type::Wide(l) } else { Type::Vector(l) }
     }
 
     /// The vector of lanes of this type, an integer or a float.
@@ -347,14 +398,19 @@ impl Type {
         Lane::of(self).map(Type::Vector)
     }
 
-    /// The position of the type in [`Type::ALL`] then [`Type::VECTORS`]:
-    /// how the binary form of the IR writes it.
+    /// The position of the type in [`Type::ALL`], [`Type::VECTORS`] then
+    /// [`Type::WIDE`]: how the binary form of the IR writes it.
     pub fn index(self) -> u8 {
-        Type::ALL.iter().chain(&Type::VECTORS).position(|&x| x == self).expect("every type is listed") as u8
+        Type::ALL
+            .iter()
+            .chain(&Type::VECTORS)
+            .chain(&Type::WIDE)
+            .position(|&x| x == self)
+            .expect("every type is listed") as u8
     }
 
     pub fn from_index(i: u8) -> Option<Type> {
-        Type::ALL.iter().chain(&Type::VECTORS).nth(i as usize).copied()
+        Type::ALL.iter().chain(&Type::VECTORS).chain(&Type::WIDE).nth(i as usize).copied()
     }
 
     /// The bits of an integer of this type, the others cleared (all of
@@ -384,11 +440,17 @@ impl Type {
             Type::Vector(Lane::I64) => "i64x2",
             Type::Vector(Lane::F32) => "f32x4",
             Type::Vector(Lane::F64) => "f64x2",
+            Type::Wide(Lane::I8) => "i8x32",
+            Type::Wide(Lane::I16) => "i16x16",
+            Type::Wide(Lane::I32) => "i32x8",
+            Type::Wide(Lane::I64) => "i64x4",
+            Type::Wide(Lane::F32) => "f32x8",
+            Type::Wide(Lane::F64) => "f64x4",
         }
     }
 
     pub fn from_name(s: &str) -> Option<Type> {
-        Type::ALL.into_iter().chain(Type::VECTORS).find(|t| t.name() == s)
+        Type::ALL.into_iter().chain(Type::VECTORS).chain(Type::WIDE).find(|t| t.name() == s)
     }
 }
 
@@ -851,12 +913,13 @@ pub enum Inst {
     Cast(CastOp, Value),
     /// `cond != 0 ? a : b`.
     Select(Value, Value, Value),
-    /// A vector constant ([`Type::Vector`]): its 16 bytes, lane `i` in
-    /// bytes `i * w` to `(i + 1) * w` (`w` the bytes of a lane), each lane
-    /// least significant byte first whatever the byte order of the target:
-    /// the bits of an integer lane, those of a float lane as `bitcast` gives
-    /// them.
-    VConst([u8; 16]),
+    /// A vector constant ([`Type::Vector`], [`Type::Wide`]): its 16 or 32
+    /// bytes, lane `i` in bytes `i * w` to `(i + 1) * w` (`w` the bytes of
+    /// a lane), each lane least significant byte first whatever the byte
+    /// order of the target: the bits of an integer lane, those of a float
+    /// lane as `bitcast` gives them. The bytes past those of the type are
+    /// 0.
+    VConst([u8; 32]),
     /// An operation lane by lane on two vectors of the instruction's type:
     /// `add`, `sub`, `mul`, `and`, `or` and `xor` on integer lanes (which
     /// wrap), `fadd`, `fsub`, `fmul` and `fdiv` on float lanes. `shl`,
@@ -880,7 +943,13 @@ pub enum Inst {
     /// the result is lane `k[i]` of the first when `k[i]` is below the
     /// number of lanes, lane `k[i] - lanes` of the second otherwise. The
     /// indices past the number of lanes are 0.
-    VShuffle(Value, Value, [u8; 16]),
+    VShuffle(Value, Value, [u8; 32]),
+    /// Half `n` of a vector of 32 bytes, 0 the low one (lanes 0 to `lanes
+    /// / 2 - 1`), 1 the high one: the vector of 16 bytes of its lanes.
+    VHalf(Value, u8),
+    /// The vector of 32 bytes whose low half is the first vector of 16
+    /// bytes and the high half the second.
+    VConcat(Value, Value),
     /// Reads a value of the instruction's type at `addr + offset`.
     Load(Value, i32),
     /// Writes `value` at `addr + offset`: (value, addr, offset).
@@ -1100,7 +1169,8 @@ impl Inst {
             | Inst::VIcmp(_, a, b)
             | Inst::VFcmp(_, a, b)
             | Inst::VInsert(a, b, _)
-            | Inst::VShuffle(a, b, _) => {
+            | Inst::VShuffle(a, b, _)
+            | Inst::VConcat(a, b) => {
                 f(*a);
                 f(*b)
             }
@@ -1113,7 +1183,8 @@ impl Inst {
             | Inst::StackRestore(a)
             | Inst::RetExtra(_, a)
             | Inst::VSplat(a)
-            | Inst::VExtract(a, _) => f(*a),
+            | Inst::VExtract(a, _)
+            | Inst::VHalf(a, _) => f(*a),
             Inst::Select(a, b, c) => {
                 f(*a);
                 f(*b);
@@ -1160,7 +1231,8 @@ impl Inst {
             | Inst::VIcmp(_, a, b)
             | Inst::VFcmp(_, a, b)
             | Inst::VInsert(a, b, _)
-            | Inst::VShuffle(a, b, _) => {
+            | Inst::VShuffle(a, b, _)
+            | Inst::VConcat(a, b) => {
                 f(a);
                 f(b)
             }
@@ -1173,7 +1245,8 @@ impl Inst {
             | Inst::StackRestore(a)
             | Inst::RetExtra(_, a)
             | Inst::VSplat(a)
-            | Inst::VExtract(a, _) => f(a),
+            | Inst::VExtract(a, _)
+            | Inst::VHalf(a, _) => f(a),
             Inst::Select(a, b, c) => {
                 f(a);
                 f(b);
@@ -1248,7 +1321,9 @@ impl Inst {
             | Inst::VSplat(_)
             | Inst::VExtract(..)
             | Inst::VInsert(..)
-            | Inst::VShuffle(..) => true,
+            | Inst::VShuffle(..)
+            | Inst::VHalf(..)
+            | Inst::VConcat(..) => true,
             _ => false,
         }
     }

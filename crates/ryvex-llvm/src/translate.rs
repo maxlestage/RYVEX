@@ -1980,6 +1980,24 @@ impl<'a, 'm> Fx<'a, 'm> {
                 match self.const_int(index) {
                     Some(i) if (i as usize) < n => v[i as usize * per..(i as usize + 1) * per].to_vec(),
                     Some(_) => self.leaves(&e)?.iter().map(|l| self.zero(l.ty)).collect(),
+                    // A vector of i1 is not put in memory: its bits in a
+                    // doubleword, shifted by the index (clang indexes its
+                    // constants so, for the lanes of a comparison).
+                    None if matches!(self.lay().resolve(&e)?, Ty::Int(1)) && n <= 64 && !v.is_empty() => {
+                        let t = self.ty(v[0]);
+                        let mut word = self.iconst(Type::I64, 0);
+                        for (k, &x) in v.iter().enumerate() {
+                            let x = self.resize(x, Type::I64);
+                            let x = self.bin_k(BinOp::And, x, 1);
+                            let x = if k == 0 { x } else { self.bin_k(BinOp::Shl, x, k as u64) };
+                            word = self.bin(BinOp::Or, word, x);
+                        }
+                        let i = self.scalar_op(index)?;
+                        let i = self.resize(i, Type::I64);
+                        let bit = self.bin(BinOp::LShr, word, i);
+                        let bit = self.bin_k(BinOp::And, bit, 1);
+                        vec![self.resize(bit, t)]
+                    }
                     None => {
                         let s = self.spill(&vector.ty, &v)?;
                         let i = self.scalar_op(index)?;
@@ -2806,8 +2824,13 @@ impl<'a, 'm> Fx<'a, 'm> {
                 .collect(),
             RetForm::FloatPairs => vals.chunks(2).map(|c| self.float_pair(c)).collect(),
             RetForm::Whole => {
-                let vt = self.vector16(ty).expect("a vector of 16 bytes");
+                let vt = abi::whole(self.lay(), ty).expect("a vector of 16 or 32 bytes");
                 vec![self.pack(vt, &vals)]
+            }
+            RetForm::Halves => {
+                let half = abi::vector32(self.lay(), ty).expect("a vector of 32 bytes").half();
+                let (lo, hi) = vals.split_at(vals.len() / 2);
+                vec![self.pack(half, lo), self.pack(half, hi)]
             }
             RetForm::Neon => {
                 let members = abi::neon(self.lay(), ty).expect("vectors");
@@ -2928,6 +2951,11 @@ impl<'a, 'm> Fx<'a, 'm> {
                 out
             }
             RetForm::Whole => self.unpack(vals[0]),
+            RetForm::Halves => {
+                let mut out = self.unpack(vals[0]);
+                out.extend(self.unpack(vals[1]));
+                out
+            }
             RetForm::Neon => {
                 let members = abi::neon(self.lay(), ty).expect("vectors");
                 self.neon_elements(&members, &vals)

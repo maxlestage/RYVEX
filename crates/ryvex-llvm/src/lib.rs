@@ -164,9 +164,12 @@ pub fn import(text: &str, target: Arch) -> Result<ryvex_ir::Module, Error> {
 
 /// Translates a module of LLVM IR into the RYVEX IR, for an architecture on
 /// an operating system.
+///
+/// The extensions of the module ([`cpu_features`]) tell how its vectors of
+/// 32 bytes cross calls: in ymm registers with AVX.
 pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, Error> {
-    let t = translate::module(module, target)?;
     let cpu = if target.arch == Arch::X86_64 { cpu_features(module) } else { ryvex_codegen::cpu::Features::BASELINE };
+    let t = ryvex_codegen::cpu::with(cpu, || translate::module(module, target))?;
     Ok(Imported { module: t.module, variadic: t.variadic, cpu })
 }
 

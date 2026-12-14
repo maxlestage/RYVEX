@@ -17,6 +17,7 @@
 //! 2^32, and every address (those of functions included) is below 2^32.
 
 use crate::analysis::Cfg;
+use crate::vector::Bits;
 use crate::*;
 use std::collections::HashMap;
 
@@ -182,11 +183,12 @@ impl<'m> Interpreter<'m> {
             return Err(Error::new(format!("@{entry} is not defined")));
         };
         let f = &self.module.functions[idx];
-        let args: Vec<u128> = args.iter().zip(&f.params).map(|(a, t)| (a & self.layout.mask(*t)) as u128).collect();
+        let args: Vec<Bits> =
+            args.iter().zip(&f.params).map(|(a, t)| [(a & self.layout.mask(*t)) as u128, 0]).collect();
         match self.call(idx, &args, &[]).map(|r| r.0) {
             Ok(ret) => {
                 let ty = f.ret.unwrap_or(Type::I64);
-                self.out.code = ret.map_or(0, |r| if ty.is_int() { ty.sext(r as u64) } else { r as i64 });
+                self.out.code = ret.map_or(0, |r| if ty.is_int() { ty.sext(r[0] as u64) } else { r[0] as i64 });
             }
             Err(Stop::Exit(code)) => self.out.code = code,
             Err(Stop::Error(e)) => return Err(e),
@@ -219,25 +221,21 @@ impl<'m> Interpreter<'m> {
     }
 
     /// A value of any type: a vector reads its lanes.
-    fn read_wide(&self, addr: u64, ty: Type) -> Run<u128> {
-        match ty.lane() {
-            Some(l) => {
-                let r = self.mem_range(addr, 16)?;
-                Ok(vector::from_memory(&self.mem[r], l, self.order))
-            }
-            None => self.read(addr, ty).map(u128::from),
+    fn read_wide(&self, addr: u64, ty: Type) -> Run<Bits> {
+        if ty.is_vector() {
+            let r = self.mem_range(addr, ty.bytes() as u64)?;
+            return Ok(vector::from_memory(&self.mem[r], ty, self.order));
         }
+        self.read(addr, ty).map(|x| [x as u128, 0])
     }
 
-    fn write_wide(&mut self, addr: u64, ty: Type, x: u128) -> Run<()> {
-        match ty.lane() {
-            Some(l) => {
-                let r = self.mem_range(addr, 16)?;
-                self.mem[r].copy_from_slice(&vector::to_memory(x, l, self.order));
-                Ok(())
-            }
-            None => self.write(addr, ty, x as u64),
+    fn write_wide(&mut self, addr: u64, ty: Type, x: Bits) -> Run<()> {
+        if ty.is_vector() {
+            let r = self.mem_range(addr, ty.bytes() as u64)?;
+            self.mem[r].copy_from_slice(&vector::to_memory(x, ty, self.order));
+            return Ok(());
         }
+        self.write(addr, ty, x[0] as u64)
     }
 
     fn bytes(&self, addr: u64, len: u64) -> Run<&[u8]> {
@@ -251,7 +249,7 @@ impl<'m> Interpreter<'m> {
     /// A call of the function `idx`; `more`, the types of the arguments
     /// past its parameters a call through an address may give
     /// ([`Inst::StackArgs`] reads them).
-    fn call(&mut self, idx: usize, args: &[u128], more: &[Type]) -> Run<(Option<u128>, Vec<u128>)> {
+    fn call(&mut self, idx: usize, args: &[Bits], more: &[Type]) -> Run<(Option<Bits>, Vec<Bits>)> {
         let f = &self.module.functions[idx];
         let n = f.params.len();
         if args.len() != n && (args.len() < n || args.len() - n != more.len()) {
@@ -265,7 +263,7 @@ impl<'m> Interpreter<'m> {
             self.cfgs[idx] = Some(Cfg::new(f));
         }
         let saved_sp = self.sp;
-        let stack: Vec<(Type, u128)> =
+        let stack: Vec<(Type, Bits)> =
             if args.len() > n { more.iter().copied().zip(args[n..].iter().copied()).collect() } else { vec![] };
         let result = self.exec(f, &args[..n], &stack);
         self.sp = saved_sp;
@@ -273,13 +271,13 @@ impl<'m> Interpreter<'m> {
         result
     }
 
-    fn exec(&mut self, f: &'m Function, args: &[u128], stack: &[(Type, u128)]) -> Run<(Option<u128>, Vec<u128>)> {
+    fn exec(&mut self, f: &'m Function, args: &[Bits], stack: &[(Type, Bits)]) -> Run<(Option<Bits>, Vec<Bits>)> {
         // The bits of each value: those of a vector all of them (see
         // [`vector`]), those of a scalar in the low 64.
-        let mut vals = vec![0u128; f.insts.len()];
-        let mut extras = vec![0u128; f.extra_rets.len()];
+        let mut vals: Vec<Bits> = vec![[0; 2]; f.insts.len()];
+        let mut extras: Vec<Bits> = vec![[0; 2]; f.extra_rets.len()];
         // The further results of the calls made, by call.
-        let mut results: HashMap<Value, Vec<u128>> = HashMap::new();
+        let mut results: HashMap<Value, Vec<Bits>> = HashMap::new();
         let mut block = f.entry();
         let mut from: Option<Block> = None;
         let float = |ty: Type, bits: u64| {
@@ -316,13 +314,13 @@ impl<'m> Interpreter<'m> {
                     vals[v.index()] = r;
                     continue;
                 }
-                let g = |x: Value| vals[x.index()] as u64;
+                let g = |x: Value| vals[x.index()][0] as u64;
                 // A vector a call gives back, whole.
                 let mut wide = None;
                 let r: u64 = match f.inst(v) {
                     Inst::Param(i) => {
                         wide = Some(args[*i as usize]);
-                        args[*i as usize] as u64
+                        args[*i as usize][0] as u64
                     }
                     Inst::Iconst(x) => *x,
                     Inst::Fconst(x) => unfloat(t, *x),
@@ -413,22 +411,22 @@ impl<'m> Interpreter<'m> {
                         None => return fail(format!("@{}: @{s} is not defined", f.name)),
                     },
                     Inst::Call(callee, call_args, _) | Inst::SwiftCall(Callee::Symbol(callee), call_args, _) => {
-                        let a: Vec<u128> = call_args.iter().map(|&x| vals[x.index()]).collect();
+                        let a: Vec<Bits> = call_args.iter().map(|&x| vals[x.index()]).collect();
                         match self.module.functions.iter().position(|g| g.name == *callee) {
                             Some(i) => {
                                 let (r, more) = self.call(i, &a, &[])?;
                                 results.insert(v, more);
                                 wide = r;
-                                r.unwrap_or(0) as u64
+                                r.map_or(0, |r| r[0] as u64)
                             }
                             None => {
-                                let a: Vec<u64> = a.iter().map(|&x| x as u64).collect();
+                                let a: Vec<u64> = a.iter().map(|&x| x[0] as u64).collect();
                                 self.builtin(callee, &a)?
                             }
                         }
                     }
                     Inst::CallInd(p, call_args, _) | Inst::SwiftCall(Callee::Value(p), call_args, _) => {
-                        let a: Vec<u128> = call_args.iter().map(|&x| vals[x.index()]).collect();
+                        let a: Vec<Bits> = call_args.iter().map(|&x| vals[x.index()]).collect();
                         match self.funcs_by_addr.get(&g(*p)) {
                             Some(&i) => {
                                 let n = self.module.functions[i].params.len().min(call_args.len());
@@ -436,7 +434,7 @@ impl<'m> Interpreter<'m> {
                                 let (r, more) = self.call(i, &a, &more)?;
                                 results.insert(v, more);
                                 wide = r;
-                                r.unwrap_or(0) as u64
+                                r.map_or(0, |r| r[0] as u64)
                             }
                             None => return fail(format!("@{}: {v}: call to {:#x}, not a function", f.name, g(*p))),
                         }
@@ -452,7 +450,7 @@ impl<'m> Interpreter<'m> {
                     Inst::Result(c, n) => match results.get(c).and_then(|r| r.get(*n as usize - 1)) {
                         Some(&x) => {
                             wide = Some(x);
-                            x as u64
+                            x[0] as u64
                         }
                         None => return fail(format!("@{}: {v}: the call gave no result {n}", f.name)),
                     },
@@ -480,16 +478,18 @@ impl<'m> Interpreter<'m> {
                     | Inst::VFcmp(..)
                     | Inst::VSplat(_)
                     | Inst::VInsert(..)
-                    | Inst::VShuffle(..) => unreachable!("computed by vector_inst"),
+                    | Inst::VShuffle(..)
+                    | Inst::VHalf(..)
+                    | Inst::VConcat(..) => unreachable!("computed by vector_inst"),
                 };
                 vals[v.index()] = match wide {
                     Some(x) if t.is_vector() => x,
-                    _ => (r & self.layout.mask(t)) as u128,
+                    _ => [(r & self.layout.mask(t)) as u128, 0],
                 };
                 if ty.is_some()
                     && let Some(trace) = self.trace.as_mut()
                 {
-                    trace(f, block, v, vals[v.index()] as u64, self.depth);
+                    trace(f, block, v, vals[v.index()][0] as u64, self.depth);
                 }
             }
             from = Some(block);
@@ -497,14 +497,14 @@ impl<'m> Interpreter<'m> {
                 Term::Ret(v) => return Ok((v.map(|v| vals[v.index()]), extras)),
                 Term::Jump(b) => *b,
                 Term::Br(c, t, e) => {
-                    if vals[c.index()] as u64 != 0 {
+                    if vals[c.index()][0] as u64 != 0 {
                         *t
                     } else {
                         *e
                     }
                 }
                 Term::Switch(x, cases, default) => {
-                    let x = vals[x.index()] as u64;
+                    let x = vals[x.index()][0] as u64;
                     cases.iter().find(|c| c.0 == x).map_or(*default, |c| c.1)
                 }
                 Term::Trap => return fail(format!("@{}: trap in {block}", f.name)),
@@ -519,29 +519,31 @@ impl<'m> Interpreter<'m> {
 
     /// The value of an instruction that gives a vector, or copies or
     /// selects one; `None` for the others.
-    fn vector_inst(&mut self, f: &Function, v: Value, vals: &[u128]) -> Run<Option<u128>> {
+    fn vector_inst(&mut self, f: &Function, v: Value, vals: &[Bits]) -> Run<Option<Bits>> {
         let Some(ty) = f.ty(v) else { return Ok(None) };
         let Some(l) = ty.lane() else { return Ok(None) };
         let w = |x: &Value| vals[x.index()];
-        let lane_of = |x: &Value| f.value_type(*x).lane().expect("a vector");
+        let scalar = |x: &Value| vals[x.index()][0] as u64;
         Ok(Some(match f.inst(v) {
-            Inst::VConst(bytes) => u128::from_le_bytes(*bytes),
-            Inst::VBin(op, a, b) => vector::bin(*op, l, w(a), w(b)),
-            Inst::VIcmp(c, a, b) => vector::icmp(*c, l, w(a), w(b)),
-            Inst::VFcmp(c, a, b) => vector::fcmp(*c, lane_of(a), w(a), w(b)),
-            Inst::VSplat(x) => vector::from_lanes(l, (0..l.count()).map(|_| w(x) as u64)),
-            Inst::VInsert(a, x, n) => vector::with_lane(w(a), l, *n as u32, w(x) as u64),
-            Inst::VShuffle(a, b, picks) => vector::shuffle(l, w(a), w(b), picks),
-            Inst::Cast(op, a) => vector::cast(*op, lane_of(a), l, w(a), self.order),
+            Inst::VConst(bytes) => vector::from_bytes(bytes),
+            Inst::VBin(op, a, b) => vector::bin(*op, ty, w(a), w(b)),
+            Inst::VIcmp(c, a, b) => vector::icmp(*c, ty, w(a), w(b)),
+            Inst::VFcmp(c, a, b) => vector::fcmp(*c, f.value_type(*a), w(a), w(b)),
+            Inst::VSplat(x) => vector::from_lanes(l, (0..ty.lanes()).map(|_| scalar(x))),
+            Inst::VInsert(a, x, n) => vector::with_lane(w(a), l, *n as u32, scalar(x)),
+            Inst::VShuffle(a, b, picks) => vector::shuffle(ty, w(a), w(b), picks),
+            Inst::VHalf(a, n) => vector::half(w(a), *n),
+            Inst::VConcat(a, b) => vector::concat(w(a), w(b)),
+            Inst::Cast(op, a) => vector::cast(*op, f.value_type(*a), ty, w(a), self.order),
             Inst::Copy(a) => w(a),
             Inst::Select(c, a, b) => {
-                if w(c) as u64 != 0 {
+                if scalar(c) != 0 {
                     w(a)
                 } else {
                     w(b)
                 }
             }
-            Inst::Load(a, o) => self.read_wide(self.address(w(a) as u64, *o), ty)?,
+            Inst::Load(a, o) => self.read_wide(self.address(scalar(a), *o), ty)?,
             _ => return Ok(None),
         }))
     }
@@ -628,12 +630,15 @@ impl<'m> Interpreter<'m> {
                     stack = stack.next_multiple_of(16) + 16;
                     STACK + stack - 16
                 };
-                args.push(u128::from(self.read(image + place, Type::F64)?));
-                args.push(u128::from(self.read(image + place + 8, Type::F64)?));
+                args.push([u128::from(self.read(image + place, Type::F64)?), 0]);
+                args.push([u128::from(self.read(image + place + 8, Type::F64)?), 0]);
                 k += 2;
                 continue;
             }
             let ty = params[k];
+            if ty.is_wide() {
+                return fail("__ryvex_sysv_call: a vector of 32 bytes among the arguments");
+            }
             if ty.lane().is_some() {
                 // A vector of the IR takes a whole register of SSE.
                 let place = if nf < 8 {
@@ -657,14 +662,14 @@ impl<'m> Interpreter<'m> {
                 stack += 8;
                 STACK + stack - 8
             };
-            args.push(u128::from(self.read(image + place, Type::I64)? & self.layout.mask(ty)));
+            args.push([u128::from(self.read(image + place, Type::I64)? & self.layout.mask(ty)), 0]);
             k += 1;
         }
         // The words of the stack the parameters left are the arguments past
         // them.
         let mut more = vec![];
         while stack < bytes {
-            args.push(u128::from(self.read(image + STACK + stack, Type::I64)?));
+            args.push([u128::from(self.read(image + STACK + stack, Type::I64)?), 0]);
             more.push(Type::I64);
             stack += 8;
         }
@@ -680,10 +685,13 @@ impl<'m> Interpreter<'m> {
                 ni += 1;
                 INT + 8 * (ni - 1)
             };
+            if ty.is_wide() {
+                return fail("__ryvex_sysv_call: a vector of 32 bytes among the results");
+            }
             if ty.lane().is_some() {
                 self.write_wide(image + place, ty, x)?;
             } else {
-                self.write(image + place, Type::I64, x as u64)?;
+                self.write(image + place, Type::I64, x[0] as u64)?;
             }
         }
         Ok(0)

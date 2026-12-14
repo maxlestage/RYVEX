@@ -279,10 +279,12 @@ fn c_programs_on_x86_64() {
 }
 
 /// Every program for a processor of x86-64-v3 (SSE4.1, SSE4.2, AVX in the
-/// encodings of VEX, AVX2), and those of vectors with `-mssse3` and
-/// `-msse4.1` alone (the encodings of SSE), as far as this processor has
-/// them: what they print is that of the reference, and that of clang with
-/// the same option at -O0 and -O2 for the programs of vectors.
+/// encodings of VEX, AVX2, the vectors of 32 bytes in ymm registers), and
+/// those of vectors with `-mssse3`, `-msse4.1` and `-mavx` alone (the
+/// encodings of SSE; of VEX, the integers of 32 bytes by halves), as far
+/// as this processor has them: what they print is that of the reference,
+/// and that of clang with the same option at -O0 and -O2 for the programs
+/// of vectors.
 #[test]
 fn c_programs_on_x86_64_with_extensions() {
     use ryvex_codegen::cpu::{self, Features};
@@ -298,6 +300,7 @@ fn c_programs_on_x86_64_with_extensions() {
     let runs = [
         ("-mssse3", Features::BASELINE.with(Features::SSSE3), false),
         ("-msse4.1", Features::BASELINE.with(Features::SSE4_1), false),
+        ("-mavx", Features::BASELINE.with(Features::AVX), false),
         ("-march=x86-64-v3", Features::X86_64_V3, true),
     ];
     for (flag, features, all) in runs {
@@ -316,7 +319,9 @@ fn c_programs_on_x86_64_with_extensions() {
             let want = reference(p, dir)?;
             let mut notes = String::new();
             for (level, lname) in LEVELS {
-                let m = compile(p, Arch::X86_64, level)?;
+                // The front-end too: with AVX, the vectors of 32 bytes cross
+                // calls in ymm registers.
+                let m = cpu::with(features, || compile(p, Arch::X86_64, level))?;
                 let obj = cpu::with(features, || ryvex_x64::X64.compile(&m))
                     .map_err(|e| format!("{lname}: x86-64 backend: {e}"))?;
                 let bytes = elf::write_object(&obj).map_err(|e| format!("{lname}: object: {e}"))?;

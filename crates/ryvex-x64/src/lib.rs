@@ -33,18 +33,21 @@ impl RegInfo for Regs {
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
             Class::Int => &INT_REGS,
-            Class::Float | Class::Vector => &FLOAT_REGS,
+            Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [R10, R11],
-            Class::Float | Class::Vector => [30, 31],
+            Class::Float | Class::Vector | Class::Wide => [30, 31],
         }
     }
 
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        if class == Class::Wide {
+            return Inst::StoreFrameY { src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
+        }
         if class == Class::Vector {
             return Inst::StoreFrameV { src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
         }
@@ -52,6 +55,9 @@ impl RegInfo for Regs {
     }
 
     fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        if class == Class::Wide {
+            return Inst::LoadFrameY { dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
+        }
         if class == Class::Vector {
             return Inst::LoadFrameV { dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
         }
@@ -109,6 +115,14 @@ fn compile_function_unwind(
     callees: &lower::Callees,
     rewrite: &dyn Fn(&mut lower::Lowered),
 ) -> Result<(CompiledFunction, Unwind)> {
+    // The vectors of 32 bytes: in ymm registers with AVX, else by halves.
+    let avx = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX);
+    let f = &*if avx {
+        lower::refuse_wide_on_stack(f)?;
+        std::borrow::Cow::Borrowed(f)
+    } else {
+        ryvex_codegen::prepare::split_wide(f, "x86-64 without AVX (-mavx, -mavx2)")?
+    };
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     ryvex_codegen::results::refuse(f, "x86-64", |types, conv| {
         lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
@@ -119,6 +133,10 @@ fn compile_function_unwind(
     rewrite(&mut lowered);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
+    let wide = lowered.code.classes.contains(&Class::Wide);
+    if wide || f.params.iter().any(|t| t.is_wide()) {
+        vzeroupper(&mut lowered.code.blocks, f.params.iter().any(|t| t.is_wide()));
+    }
     // The frame, below rbp: saved registers, slots, spills; the outgoing
     // arguments at the bottom.
     // A function of the Swift convention gives its error back in r12.
@@ -141,6 +159,12 @@ fn compile_function_unwind(
         slot_offsets[i] = off;
     }
     off &= !7;
+    // The spills of 32 bytes at a multiple of 16 (their first slot is even),
+    // `vmovups`: rbp has no more, and an access across a line of the cache
+    // costs less than to align the frame to 32, as clang does not either.
+    if wide {
+        off &= !15;
+    }
     let spill_base = off;
     off -= 8 * alloc.spill_slots as i32;
     // A function that moves rsp keeps its outgoing arguments at rsp, the
@@ -319,6 +343,7 @@ fn assemble<P>(
     loop {
         let mut asm = Asm::new(blocks.len());
         asm.long = long;
+        asm.vex = blocks.iter().flat_map(|b| &b.insts).any(Inst::uses_ymm);
         let p = prologue(&mut asm);
         let mut map = Recorder::new();
         map.order(&placement.order);
@@ -395,9 +420,7 @@ impl Backend for X64 {
         // The functions of the `long double` of x87 the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, true));
-        if helpers::needs_sysv_call(module) {
-            functions.push(helpers::sysv_call());
-        }
+        functions.extend(helpers::sysv_calls(module));
         // The addresses of the thread-local variables it reaches.
         functions.extend(helpers::tls_functions(module));
         // The canary of the stack protector, if it is read.

@@ -1287,7 +1287,7 @@ impl<'a> FnGen<'a> {
         }
         if abi::sysv_quad(self.conv, self.types) && (!quads.is_empty() || quad_ret) {
             let function = self.push(Inst::Addr(name.into()), Some(T::Ptr));
-            return self.call_image_sysv(function, &args, quads, rets, quad_ret);
+            return self.call_image_sysv(function, &args, quads, rets, quad_ret).expect("no vector of 32 bytes");
         }
         let first = self.push(Inst::Call(name.into(), args, false), rets.first().copied());
         let mut results = vec![first];
@@ -2655,19 +2655,19 @@ impl<'a> FnGen<'a> {
                 let src = self.mem(e)?;
                 self.load(vty, src, 0)
             }
-            [InitItem { offset: 0, kind: InitKind::Bytes(b) }] if b.len() == 16 => {
-                let x = ryvex_ir::vector::from_memory(b, lane, order);
-                self.push(Inst::VConst(x.to_le_bytes()), Some(vty))
+            [InitItem { offset: 0, kind: InitKind::Bytes(b) }] if b.len() == vty.bytes() as usize => {
+                let x = ryvex_ir::vector::from_memory(b, vty, order);
+                self.push(Inst::VConst(ryvex_ir::vector::to_bytes(x)), Some(vty))
             }
             items
                 if items.iter().all(|i| {
                     matches!(&i.kind, InitKind::Scalar(e, None) if vt(&e.ty) == lane.ty() && !self.types.is_pair(&e.ty))
                         && i.offset.is_multiple_of(w)
-                        && i.offset < 16
+                        && i.offset < vty.bytes() as u64
                 }) =>
             {
                 // The constant elements in the constant, the others put in.
-                let mut bits = 0u128;
+                let mut bits = [0u128; 2];
                 let mut others = vec![];
                 for i in items {
                     let InitKind::Scalar(e, None) = &i.kind else { unreachable!() };
@@ -2684,7 +2684,7 @@ impl<'a> FnGen<'a> {
                         _ => others.push((k, x)),
                     }
                 }
-                let mut v = self.push(Inst::VConst(bits.to_le_bytes()), Some(vty));
+                let mut v = self.push(Inst::VConst(ryvex_ir::vector::to_bytes(bits)), Some(vty));
                 for (k, x) in others {
                     v = self.push(Inst::VInsert(v, x, k as u8), Some(vty));
                 }
@@ -2973,11 +2973,20 @@ impl<'a> FnGen<'a> {
     /// The vector of the IR of a vector type of C of 16 bytes, with
     /// elements of 1, 2, 4 or 8 bytes (a vector of three elements, which
     /// takes 16 bytes too, has none): its values are then computed whole,
-    /// in the vector registers of the targets that have them.
+    /// in the vector registers of the targets that have them. On x86-64
+    /// (System V), one of 32 bytes too: in ymm registers with AVX, by
+    /// halves otherwise (and on the other targets, by elements).
     fn ir_vector(&self, ty: &Type) -> Option<T> {
         let (elem, n) = ty.vector()?;
         let lane = ryvex_ir::Lane::of(vt(elem))?;
-        (lane.count() == n && self.size(ty) == 16 && !elem.is_bool()).then_some(T::Vector(lane))
+        if elem.is_bool() {
+            return None;
+        }
+        match self.size(ty) {
+            16 if lane.count() == n => Some(T::Vector(lane)),
+            32 if 2 * lane.count() == n && self.conv == Conv::SysV => Some(T::Wide(lane)),
+            _ => None,
+        }
     }
 
     /// `op` on the vectors at `x` and `y` of type `ty` whole, into a new
@@ -3122,17 +3131,19 @@ impl<'a> FnGen<'a> {
                 let v = self.load(vty, x, 0);
                 let r = if lane.is_float() {
                     // The sign of each element flipped (-0.0 for 0.0).
-                    let ity = T::Vector(lane.int());
-                    let sign = (0..lane.count()).fold(0u128, |m, i| m | 1 << (i * lane.bits() + lane.bits() - 1));
-                    let mask = self.push(Inst::VConst(sign.to_le_bytes()), Some(ity));
+                    let ity = vty.with_lane(lane.int());
+                    let sign = 1u64 << (lane.bits() - 1);
+                    let mask =
+                        self.push(ryvex_ir::vector::constant(lane.int(), (0..vty.lanes()).map(|_| sign)), Some(ity));
                     let bits = self.push(Inst::Cast(CastOp::Bitcast, v), Some(ity));
                     let flipped = self.push(Inst::VBin(IrBin::Xor, bits, mask), Some(ity));
                     self.push(Inst::Cast(CastOp::Bitcast, flipped), Some(vty))
                 } else if *op == UnOp::Neg {
-                    let zero = self.push(Inst::VConst([0; 16]), Some(vty));
+                    let zero = self.push(Inst::VConst([0; 32]), Some(vty));
                     self.push(Inst::VBin(IrBin::Sub, zero, v), Some(vty))
                 } else {
-                    let ones = self.push(Inst::VConst([0xff; 16]), Some(vty));
+                    let ones =
+                        self.push(ryvex_ir::vector::constant(lane, (0..vty.lanes()).map(|_| u64::MAX)), Some(vty));
                     self.push(Inst::VBin(IrBin::Xor, v, ones), Some(vty))
                 };
                 let out = self.vector_slot(ty);
@@ -3185,7 +3196,7 @@ impl<'a> FnGen<'a> {
                 let vty = self.ir_vector(ty).expect("a vector");
                 let (x, y) = (self.mem(a)?, self.mem(b)?);
                 let (va, vb) = (self.load(vty, x, 0), self.load(vty, y, 0));
-                let mut k = [0u8; 16];
+                let mut k = [0u8; 32];
                 for (i, &p) in picks.iter().enumerate() {
                     k[i] = p.max(0) as u8;
                 }
@@ -3976,7 +3987,14 @@ impl<'a> FnGen<'a> {
             };
             let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
             let results = if self.conv == Conv::SysV {
-                self.call_image_sysv(function, &ir_args, &quads, &rets, quad_ret)
+                let Some(results) = self.call_image_sysv(function, &ir_args, &quads, &rets, quad_ret) else {
+                    return err(
+                        loc,
+                        "a call that passes a vector of 32 bytes after eight vectors and floats is not supported \
+                         (System V wants it on the stack at a multiple of 32 bytes)",
+                    );
+                };
+                results
             } else {
                 self.call_image(function, &ir_args, &quads, sig.sret, &rets, quad_ret)
             };
@@ -4051,7 +4069,10 @@ impl<'a> FnGen<'a> {
     /// call (each pair of halves at an index of `quads` whole in a register
     /// of SSE, or at a multiple of 16 bytes of the stack). The results, of
     /// the types `rets`, are read from the image: the halves of xmm0 with
-    /// `quad_ret`.
+    /// `quad_ret`. With a vector of 32 bytes among the arguments or the
+    /// results (a build for AVX), through [`ryvex_codegen::sysv::CALL_YMM`],
+    /// whose image has the ymm registers whole; `None` when such a vector
+    /// would be on the stack.
     fn call_image_sysv(
         &mut self,
         function: Value,
@@ -4059,19 +4080,34 @@ impl<'a> FnGen<'a> {
         quads: &[u32],
         rets: &[T],
         quad_ret: bool,
-    ) -> Vec<Value> {
+    ) -> Option<Vec<Value>> {
         use ryvex_codegen::sysv as image;
+        let ymm = args.iter().any(|&a| self.ty(a).is_wide()) || rets.iter().any(|t| t.is_wide());
+        let (regs, stack_at, size, call) = if ymm {
+            (image::YMM, image::STACK_YMM, 32, image::CALL_YMM)
+        } else {
+            (image::XMM, image::STACK, 16, image::CALL)
+        };
         let mut at = vec![];
         let (mut ni, mut nf, mut stack) = (0u32, 0u32, 0u32);
         let mut k = 0;
         while k < args.len() {
+            if self.ty(args[k]).is_wide() {
+                if nf == 8 {
+                    return None;
+                }
+                nf += 1;
+                at.push((args[k], regs + size * (nf - 1)));
+                k += 1;
+                continue;
+            }
             if quads.contains(&(k as u32)) {
                 let place = if nf < 8 {
                     nf += 1;
-                    image::XMM + 16 * (nf - 1)
+                    regs + size * (nf - 1)
                 } else {
                     stack = stack.next_multiple_of(16) + 16;
-                    image::STACK + stack - 16
+                    stack_at + stack - 16
                 };
                 at.push((args[k], place));
                 at.push((args[k + 1], place + 8));
@@ -4081,19 +4117,19 @@ impl<'a> FnGen<'a> {
             let float = self.ty(args[k]).is_float();
             let place = if float && nf < 8 {
                 nf += 1;
-                image::XMM + 16 * (nf - 1)
+                regs + size * (nf - 1)
             } else if !float && ni < 6 {
                 ni += 1;
                 image::INT + 8 * (ni - 1)
             } else {
                 stack += 8;
-                image::STACK + stack - 8
+                stack_at + stack - 8
             };
             at.push((args[k], place));
             k += 1;
         }
         let bytes = stack.next_multiple_of(16);
-        let img = self.slot(u64::from(image::STACK + bytes), 16);
+        let img = self.slot(u64::from(stack_at + bytes), 16);
         for (v, off) in at {
             let v = match self.ty(v) {
                 T::I8 | T::I16 | T::I32 => self.resize(v, T::I64, true),
@@ -4103,22 +4139,22 @@ impl<'a> FnGen<'a> {
         }
         let n = self.iconst(T::I64, i64::from(bytes));
         self.store(n, img, i64::from(image::STACK_BYTES));
-        self.push(Inst::Call(image::CALL.into(), vec![function, img], false), None);
+        self.push(Inst::Call(call.into(), vec![function, img], false), None);
         let (mut ni, mut nf) = (0u32, 0u32);
         let mut results = vec![];
         for (i, &t) in rets.iter().enumerate() {
             let off = if quad_ret {
-                image::XMM + 8 * i as u32
-            } else if t.is_float() {
+                regs + 8 * i as u32
+            } else if t.is_float() || t.is_wide() {
                 nf += 1;
-                image::XMM + 16 * (nf - 1)
+                regs + size * (nf - 1)
             } else {
                 ni += 1;
                 image::INT + 8 * (ni - 1)
             };
             results.push(self.load(t, img, i64::from(off)));
         }
-        results
+        Some(results)
     }
 
     /// Writes each value at its offset in an image of the registers of
@@ -4710,7 +4746,12 @@ impl<'a> FnGen<'a> {
             };
             let quads: Vec<u32> = (0..nf).map(|j| (ng + 2 * j) as u32).collect();
             let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
-            let results = self.call_image_sysv(function, &args, &quads, &rets, quad_ret);
+            let Some(results) = self.call_image_sysv(function, &args, &quads, &rets, quad_ret) else {
+                return err(
+                    loc,
+                    "a call that passes a vector of 32 bytes after eight vectors and floats is not supported",
+                );
+            };
             return self.results(results, sig, ret_ty, sret_slot);
         }
         if !own {

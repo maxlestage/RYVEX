@@ -42,14 +42,14 @@ impl RegInfo for Regs {
         match class {
             Class::Int => &INT_REGS,
             Class::Float => &FLOAT_REGS,
-            Class::Vector => &VECTOR_REGS,
+            Class::Vector | Class::Wide => &VECTOR_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [IP0, IP1],
-            Class::Float | Class::Vector => [V0 + 30, V0 + 31],
+            Class::Float | Class::Vector | Class::Wide => [V0 + 30, V0 + 31],
         }
     }
 
@@ -106,6 +106,7 @@ fn compile_function_unwind(
     }
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;
+    let f = &*ryvex_codegen::prepare::split_wide(f, "AArch64")?;
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);

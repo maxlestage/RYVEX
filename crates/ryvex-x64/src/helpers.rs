@@ -252,6 +252,57 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
 /// places. That is how a frontend passes a vector of 16 bytes whole in a
 /// register of SSE, which the IR does not say of a call.
 pub fn sysv_call() -> CompiledFunction {
+    image_call(false)
+}
+
+/// The same, for a build with AVX: the whole 256 bits of ymm0 to ymm7 in
+/// the image, `vmovups` (see [`ryvex_codegen::sysv::CALL_YMM`]), for a
+/// vector of 32 bytes in a ymm register.
+pub fn sysv_call_ymm() -> CompiledFunction {
+    image_call(true)
+}
+
+/// The functions of calls through an image that the functions of
+/// `module` call and that it does not define: the object then gets them.
+pub fn sysv_calls(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    use ryvex_codegen::sysv::{CALL, CALL_YMM};
+    let calls = |name: &str| {
+        !module.defines(name)
+            && module.functions.iter().any(|f| {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|&v| matches!(f.inst(v), ryvex_ir::Inst::Call(n, ..) if n == name))
+            })
+    };
+    let mut out = vec![];
+    if calls(CALL) {
+        out.push(sysv_call());
+    }
+    if calls(CALL_YMM) {
+        out.push(sysv_call_ymm());
+    }
+    out
+}
+
+fn image_call(ymm: bool) -> CompiledFunction {
+    use ryvex_codegen::sysv;
+    let (regs, stack, size) = if ymm { (sysv::YMM, sysv::STACK_YMM, 32) } else { (sysv::XMM, sysv::STACK, 16) };
+    // movups (or vmovups of 32 bytes) between xmm `k` and [rbx + off]:
+    // `op` 10 loads, 11 stores.
+    let mov = |c: &mut Vec<u8>, op: u8, k: u8, off: u32| {
+        if ymm {
+            c.extend([0xc5, 0xfc, op]);
+        } else {
+            c.extend([0x0f, op]);
+        }
+        if off < 128 {
+            c.extend([0x43 | (k << 3), off as u8]);
+        } else {
+            c.push(0x83 | (k << 3));
+            c.extend(off.to_le_bytes());
+        }
+    };
     let mut c = vec![
         0x55, // push rbp
         0x48, 0x89, 0xe5, // mov rbp, rsp
@@ -265,20 +316,17 @@ pub fn sysv_call() -> CompiledFunction {
         // The words of the stack, 8 bytes at a time.
         0x48, 0x39, 0xc8, // cmp rax, rcx
         0x73, 0x12, // jae 18 bytes further
-        0x48, 0x8b, 0x94, 0x03, 0xc0, 0x00, 0x00, 0x00, // mov rdx, [rbx + rax + 192]
+        0x48, 0x8b, 0x94, 0x03, // mov rdx, [rbx + rax + stack]
+    ];
+    c.extend(stack.to_le_bytes());
+    c.extend([
         0x48, 0x89, 0x14, 0x04, // mov [rsp + rax], rdx
         0x48, 0x83, 0xc0, 0x08, // add rax, 8
         0xeb, 0xe9, // jmp 23 bytes back
-    ];
-    // movups xmm0 to xmm7, [rbx + 64 + 16 * k]
+    ]);
+    // movups xmm0 to xmm7, [rbx + regs + size * k]
     for k in 0..8u8 {
-        let off = 64 + 16 * u32::from(k);
-        if off < 128 {
-            c.extend([0x0f, 0x10, 0x43 | (k << 3), off as u8]);
-        } else {
-            c.extend([0x0f, 0x10, 0x83 | (k << 3)]);
-            c.extend(off.to_le_bytes());
-        }
+        mov(&mut c, 0x10, k, regs + size * u32::from(k));
     }
     c.extend([
         0x48, 0x8b, 0x3b, // mov rdi, [rbx]
@@ -291,25 +339,16 @@ pub fn sysv_call() -> CompiledFunction {
         0x41, 0xff, 0xd3, // call r11
         0x48, 0x89, 0x03, // mov [rbx], rax
         0x48, 0x89, 0x53, 0x08, // mov [rbx + 8], rdx
-        0x0f, 0x11, 0x43, 0x40, // movups [rbx + 64], xmm0
-        0x0f, 0x11, 0x4b, 0x50, // movups [rbx + 80], xmm1
+    ]);
+    // movups [rbx + regs], xmm0; movups [rbx + regs + size], xmm1
+    mov(&mut c, 0x11, 0, regs);
+    mov(&mut c, 0x11, 1, regs + size);
+    c.extend([
         0x48, 0x8b, 0x5d, 0xf8, // mov rbx, [rbp - 8]
         0xc9, // leave
         RET,
     ]);
-    function(ryvex_codegen::sysv::CALL, c)
-}
-
-/// Whether a function of `module` calls [`sysv_call`] and the module does
-/// not define it: the object then gets it.
-pub fn needs_sysv_call(module: &ryvex_ir::Module) -> bool {
-    !module.defines(ryvex_codegen::sysv::CALL)
-        && module.functions.iter().any(|f| {
-            f.blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-                .any(|&v| matches!(f.inst(v), ryvex_ir::Inst::Call(name, ..) if name == ryvex_codegen::sysv::CALL))
-        })
+    function(if ymm { sysv::CALL_YMM } else { sysv::CALL }, c)
 }
 
 /// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
@@ -393,6 +432,19 @@ mod tests {
         let want: Vec<u8> =
             (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
         assert_eq!(sysv_call().code, want);
+    }
+
+    /// The same with the ymm registers whole, as llvm-mc assembles it.
+    #[test]
+    fn the_call_through_an_image_of_ymm_registers() {
+        let hex = "554889e5534883ec084889f34989fb488b4b304829cc31c04839c87312488b940340010000488914044883c008ebe9\
+                   c5fc104340c5fc104b60c5fc109380000000c5fc109ba0000000c5fc10a3c0000000c5fc10abe0000000\
+                   c5fc10b300010000c5fc10bb20010000488b3b488b7308488b5310488b4b184c8b43204c8b4b28b808000000\
+                   41ffd348890348895308c5fc114340c5fc114b60488b5df8c9c3";
+        let want: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(sysv_call_ymm().code, want);
+        assert_eq!(sysv_call_ymm().name, ryvex_codegen::sysv::CALL_YMM);
     }
 
     #[test]

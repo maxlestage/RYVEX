@@ -552,7 +552,7 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
                         // A vector held whole: one store of zeros of its type,
                         // which keeps the slot promotable.
                         Some(t) if t.bytes() == size => {
-                            let z = caller.add_inst(Inst::VConst([0; 16]), Some(t));
+                            let z = caller.add_inst(Inst::VConst([0; 32]), Some(t));
                             entry_consts.push(z);
                             insts.push(caller.add_inst(Inst::Store(z, nv, 0), None));
                         }

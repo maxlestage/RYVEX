@@ -14,6 +14,9 @@
 //! each made whole; with SSE4.2, `pcmpgtq` for the comparisons of `i64`;
 //! with AVX, the encodings of VEX, whose three operands spare a copy before
 //! most operations, and with AVX2 the broadcasts of bytes and words.
+//!
+//! The vectors of 32 bytes are in ymm registers ([`super::avx`]): the same
+//! instructions, in the encoding of VEX of 32 bytes.
 
 use super::*;
 use ryvex_codegen::cpu::{self, Features};
@@ -22,6 +25,9 @@ use ryvex_ir::{Function, Lane};
 /// Whether an operation on vectors is lowered as it is.
 pub fn native(f: &Function, inst: &I, ty: Type) -> bool {
     let Some(lane) = ty.lane() else { return true };
+    if ty.is_wide() {
+        return super::avx::native(f, inst, lane);
+    }
     let lane_of = |v: Value| f.ty(v).and_then(Type::lane).expect("a vector");
     let cpu = cpu::current();
     match *inst {
@@ -34,7 +40,7 @@ pub fn native(f: &Function, inst: &I, ty: Type) -> bool {
         },
         I::VIcmp(c, a, _) => lane_of(a) != Lane::I64 || matches!(c, ICond::Eq | ICond::Ne) || cpu.has(Features::SSE4_2),
         I::VFcmp(..) => true,
-        I::VShuffle(_, _, picks) => plan(lane, &picks, cpu).is_some(),
+        I::VShuffle(_, _, picks) => plan(lane, &low16(&picks), cpu).is_some(),
         I::Cast(op, a) => matches!(
             (op, lane_of(a), lane),
             (CastOp::Bitcast, ..) | (CastOp::SIToF, Lane::I32, Lane::F32) | (CastOp::FToSI, Lane::F32, Lane::I32)
@@ -43,9 +49,14 @@ pub fn native(f: &Function, inst: &I, ty: Type) -> bool {
     }
 }
 
+/// The picks of a shuffle of 16 bytes.
+fn low16(picks: &[u8; 32]) -> [u8; 16] {
+    picks[..16].try_into().expect("16 picks")
+}
+
 /// How a shuffle is made; the operands are 0 (the first) and 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Plan {
+pub(super) enum Plan {
     Copy(usize),
     /// `pshufd` of one operand.
     Pshufd(usize, u8),
@@ -72,7 +83,7 @@ enum Plan {
 
 /// The picks of a shuffle in lanes `k` times wider, when each wide lane is
 /// a wide lane of an operand.
-fn widen(picks: &[u8], k: usize) -> Option<Vec<u8>> {
+pub(super) fn widen(picks: &[u8], k: usize) -> Option<Vec<u8>> {
     picks
         .chunks(k)
         .map(|c| {
@@ -100,13 +111,13 @@ fn interleaves(picks: &[u8]) -> Option<(bool, usize, usize)> {
 }
 
 /// The immediate of `pshufd` or `shufps`: four fields of two bits.
-fn imm4(idx: impl Iterator<Item = u8>) -> u8 {
+pub(super) fn imm4(idx: impl Iterator<Item = u8>) -> u8 {
     idx.enumerate().fold(0, |m, (i, x)| m | (x & 3) << (2 * i))
 }
 
 /// How a shuffle is made with what the processor has, if it is made
 /// whole: with SSE2 alone, then with SSE4.1 and SSSE3.
-fn plan(lane: Lane, picks: &[u8; 16], cpu: Features) -> Option<Plan> {
+pub(super) fn plan(lane: Lane, picks: &[u8; 16], cpu: Features) -> Option<Plan> {
     plan_sse2(lane, picks).or_else(|| plan_ssse3(lane, picks, cpu))
 }
 
@@ -214,27 +225,29 @@ fn plan_sse2(lane: Lane, picks: &[u8; 16]) -> Option<Plan> {
 const SAME: u8 = 0xe4;
 
 impl Lower<'_> {
-    fn vtmp(&mut self) -> Reg {
-        self.tmp(Class::Vector)
+    /// A temporary vector, of 32 bytes in an operation on them.
+    pub(super) fn vtmp(&mut self) -> Reg {
+        self.tmp(if self.wide { Class::Wide } else { Class::Vector })
     }
 
     /// Whether the processor has `f`.
-    fn has(&self, f: Features) -> bool {
+    pub(super) fn has(&self, f: Features) -> bool {
         cpu::current().has(f)
     }
 
     /// `op dst, src`: in the encoding of VEX with AVX.
-    fn sse(&mut self, op: Sse, dst: Reg, src: Reg) {
+    pub(super) fn sse(&mut self, op: Sse, dst: Reg, src: Reg) {
         self.sse_with(op, dst, src, None)
     }
 
-    fn sse_imm(&mut self, op: Sse, dst: Reg, src: Reg, imm: u8) {
+    pub(super) fn sse_imm(&mut self, op: Sse, dst: Reg, src: Reg, imm: u8) {
         self.sse_with(op, dst, src, Some(imm))
     }
 
     fn sse_with(&mut self, op: Sse, dst: Reg, src: Reg, imm: Option<u8>) {
         if self.has(Features::AVX) {
-            self.e(Inst::Vex { op, dst, a: None, src, imm })
+            let wide = self.wide;
+            self.e(Inst::Vex { op, dst, a: None, src, imm, wide })
         } else {
             self.e(Inst::Sse { op, dst, src, imm })
         }
@@ -242,17 +255,18 @@ impl Lower<'_> {
 
     /// `d = a op b`: a copy of `a` then `op d, b`, or one instruction of
     /// VEX with AVX.
-    fn sse3(&mut self, op: Sse, d: Reg, a: Reg, b: Reg) {
+    pub(super) fn sse3(&mut self, op: Sse, d: Reg, a: Reg, b: Reg) {
         self.sse3_with(op, d, a, b, None)
     }
 
-    fn sse3_imm(&mut self, op: Sse, d: Reg, a: Reg, b: Reg, imm: u8) {
+    pub(super) fn sse3_imm(&mut self, op: Sse, d: Reg, a: Reg, b: Reg, imm: u8) {
         self.sse3_with(op, d, a, b, Some(imm))
     }
 
     fn sse3_with(&mut self, op: Sse, d: Reg, a: Reg, b: Reg, imm: Option<u8>) {
         if self.has(Features::AVX) {
-            return self.e(Inst::Vex { op, dst: d, a: Some(a), src: b, imm });
+            let wide = self.wide;
+            return self.e(Inst::Vex { op, dst: d, a: Some(a), src: b, imm, wide });
         }
         self.e(Inst::MovF { dst: d, src: a });
         self.sse_with(op, d, b, imm)
@@ -261,20 +275,29 @@ impl Lower<'_> {
     /// `d = a` shifted by a constant (see [`Inst::SseShift`]).
     fn shift_imm(&mut self, op: u8, ext: u8, d: Reg, a: Reg, imm: u8) {
         if self.has(Features::AVX) {
-            return self.e(Inst::VexShift { op, ext, dst: d, src: a, imm });
+            let wide = self.wide;
+            return self.e(Inst::VexShift { op, ext, dst: d, src: a, imm, wide });
         }
         self.e(Inst::MovF { dst: d, src: a });
         self.e(Inst::SseShift { op, ext, dst: d, imm })
     }
 
-    /// The 16 bytes `bits` in `d`.
-    fn vconst(&mut self, d: Reg, bits: u128) {
+    /// A copy of a vector, of 16 bytes or of 32.
+    pub(super) fn vcopy(&mut self, d: Reg, src: Reg) {
+        if self.wide { self.e(Inst::MovY { dst: d, src }) } else { self.e(Inst::MovF { dst: d, src }) }
+    }
+
+    /// The 16 bytes `bits` in `d` (in each of its halves, of 32 bytes).
+    pub(super) fn vconst(&mut self, d: Reg, bits: u128) {
+        if self.wide {
+            return self.vconst32(d, [bits, bits]);
+        }
         let (lo, hi) = (bits as u64, (bits >> 64) as u64);
         if bits == 0 {
-            return self.e(Inst::VZero { dst: d });
+            return self.e(Inst::VZero { dst: d, wide: false });
         }
         if bits == u128::MAX {
-            return self.e(Inst::VOnes { dst: d });
+            return self.e(Inst::VOnes { dst: d, wide: false });
         }
         let g = self.tmp(Class::Int);
         self.e(Inst::MovImm { dst: g, imm: lo });
@@ -296,7 +319,8 @@ impl Lower<'_> {
     /// `d = !d`.
     fn vnot(&mut self, d: Reg) {
         let ones = self.vtmp();
-        self.e(Inst::VOnes { dst: ones });
+        let wide = self.wide;
+        self.e(Inst::VOnes { dst: ones, wide });
         self.sse(Sse::PXOR, d, ones)
     }
 
@@ -305,197 +329,251 @@ impl Lower<'_> {
     pub(super) fn vector(&mut self, v: Value) {
         let f = &self.p.func;
         let t = f.ty(v);
+        let wide = |x: Value| f.ty(x).is_some_and(Type::is_wide);
+        let of_wide = match *f.inst(v) {
+            I::VExtract(a, _) | I::VHalf(a, _) | I::Store(a, ..) => wide(a),
+            _ => wide(v),
+        };
+        if of_wide {
+            self.wide = true;
+            self.wide_vector(v);
+            self.wide = false;
+            return;
+        }
         match f.inst(v).clone() {
             I::VConst(bytes) => {
                 let d = self.reg(v);
-                self.vconst(d, u128::from_le_bytes(bytes))
+                self.vconst(d, ryvex_ir::vector::from_bytes(&bytes)[0])
             }
             I::VSplat(x) => {
                 let lane = t.and_then(Type::lane).expect("a vector");
                 let (rx, d) = (self.reg(x), self.reg(v));
-                match lane {
-                    Lane::F32 => self.sse_imm(Sse::PSHUFD, d, rx, 0),
-                    Lane::F64 => self.sse_imm(Sse::PSHUFD, d, rx, 0x44),
-                    Lane::I64 => {
-                        let t = self.vtmp();
-                        self.e(Inst::MovIF { s: Size::Q, dst: t, src: rx });
-                        self.sse_imm(Sse::PSHUFD, d, t, 0x44)
-                    }
-                    Lane::I8 | Lane::I16 if self.has(Features::AVX2) => {
-                        let t = self.vtmp();
-                        self.e(Inst::MovIF { s: Size::D, dst: t, src: rx });
-                        let op = if lane == Lane::I8 { Sse::VPBROADCASTB } else { Sse::VPBROADCASTW };
-                        self.sse(op, d, t)
-                    }
-                    _ => {
-                        // A byte or a word repeated in 32 bits by a product.
-                        let src = match lane {
-                            Lane::I32 => rx,
-                            _ => {
-                                let g = self.tmp(Class::Int);
-                                let imm = if lane == Lane::I8 { 0x0101_0101 } else { 0x1_0001 };
-                                self.e(Inst::ImulImm { s: Size::D, dst: g, src: rx, imm });
-                                g
-                            }
-                        };
-                        let t = self.vtmp();
-                        self.e(Inst::MovIF { s: Size::D, dst: t, src });
-                        self.sse_imm(Sse::PSHUFD, d, t, 0)
-                    }
-                }
+                self.splat(d, rx, lane)
             }
             I::VExtract(a, k) => {
                 let lane = self.ty(a).lane().expect("a vector");
                 let (ra, d) = (self.reg(a), self.reg(v));
-                match lane {
-                    Lane::F32 | Lane::F64 if k == 0 => self.e(Inst::MovF { dst: d, src: ra }),
-                    Lane::F32 => self.sse_imm(Sse::PSHUFD, d, ra, k),
-                    Lane::F64 => self.sse_imm(Sse::PSHUFD, d, ra, 0xee),
-                    Lane::I32 | Lane::I64 if k != 0 && self.has(Features::SSE4_1) => {
-                        self.sse_imm(if lane == Lane::I32 { Sse::PEXTRD } else { Sse::PEXTRQ }, d, ra, k)
-                    }
-                    Lane::I8 if self.has(Features::SSE4_1) => self.sse_imm(Sse::PEXTRB, d, ra, k),
-                    Lane::I32 | Lane::I64 => {
-                        let s = if lane == Lane::I32 { Size::D } else { Size::Q };
-                        let src = if k == 0 {
-                            ra
-                        } else {
-                            let t = self.vtmp();
-                            self.sse_imm(Sse::PSHUFD, t, ra, if lane == Lane::I32 { k } else { 0xee });
-                            t
-                        };
-                        self.e(Inst::MovFI { s, dst: d, src })
-                    }
-                    Lane::I16 => self.sse_imm(Sse::PEXTRW, d, ra, k),
-                    Lane::I8 => {
-                        self.sse_imm(Sse::PEXTRW, d, ra, k / 2);
-                        if k % 2 == 1 {
-                            self.e(Inst::ShiftImm { op: Shift::Shr, s: Size::D, dst: d, imm: 8 })
-                        } else {
-                            self.e(Inst::Ext { signed: false, from: Size::B, dst: d, src: d })
-                        }
-                    }
-                }
+                self.extract(d, ra, lane, k)
             }
             I::VInsert(a, x, k) => {
                 let lane = self.ty(a).lane().expect("a vector");
                 let (ra, rx, d) = (self.reg(a), self.reg(x), self.reg(v));
-                match lane {
-                    Lane::F32 if k == 0 => self.sse3(Sse::MOVSS, d, ra, rx),
-                    Lane::F32 if self.has(Features::SSE4_1) => self.sse3_imm(Sse::INSERTPS, d, ra, rx, k << 4),
-                    Lane::I8 | Lane::I32 | Lane::I64 if self.has(Features::SSE4_1) => {
-                        let op = match lane {
-                            Lane::I8 => Sse::PINSRB,
-                            Lane::I32 => Sse::PINSRD,
-                            _ => Sse::PINSRQ,
-                        };
-                        self.sse3_imm(op, d, ra, rx, k)
-                    }
-                    Lane::F64 => self.sse3(if k == 0 { Sse::MOVSD } else { Sse::UNPCKLPD }, d, ra, rx),
-                    Lane::I64 => {
-                        let t = self.vtmp();
-                        self.e(Inst::MovIF { s: Size::Q, dst: t, src: rx });
-                        self.sse3(if k == 0 { Sse::MOVSD } else { Sse::PUNPCKLQDQ }, d, ra, t)
-                    }
-                    Lane::I32 if k == 0 => {
-                        let t = self.vtmp();
-                        self.e(Inst::MovIF { s: Size::D, dst: t, src: rx });
-                        self.sse3(Sse::MOVSS, d, ra, t)
-                    }
-                    // Two words.
-                    Lane::I32 | Lane::F32 => {
-                        let g = self.tmp(Class::Int);
-                        if lane == Lane::F32 {
-                            self.e(Inst::MovFI { s: Size::D, dst: g, src: rx });
-                        } else {
-                            self.e(Inst::Mov { s: Size::Q, dst: g, src: rx });
-                        }
-                        self.e(Inst::MovF { dst: d, src: ra });
-                        self.sse_imm(Sse::PINSRW, d, g, 2 * k);
-                        self.e(Inst::ShiftImm { op: Shift::Shr, s: Size::D, dst: g, imm: 16 });
-                        self.sse_imm(Sse::PINSRW, d, g, 2 * k + 1)
-                    }
-                    Lane::I16 => self.sse3_imm(Sse::PINSRW, d, ra, rx, k),
-                    // The word of the byte, changed.
-                    Lane::I8 => {
-                        let (g, h) = (self.tmp(Class::Int), self.tmp(Class::Int));
-                        self.e(Inst::MovF { dst: d, src: ra });
-                        self.sse_imm(Sse::PEXTRW, g, d, k / 2);
-                        self.e(Inst::Mov { s: Size::Q, dst: h, src: rx });
-                        if k % 2 == 0 {
-                            self.e(Inst::AluImm { op: Alu::And, s: Size::D, dst: g, imm: 0xff00 });
-                        } else {
-                            self.e(Inst::AluImm { op: Alu::And, s: Size::D, dst: g, imm: 0xff });
-                            self.e(Inst::ShiftImm { op: Shift::Shl, s: Size::D, dst: h, imm: 8 });
-                        }
-                        self.e(Inst::Alu { op: Alu::Or, s: Size::D, dst: g, src: h });
-                        self.sse_imm(Sse::PINSRW, d, g, k / 2)
-                    }
-                }
+                self.insert(d, ra, rx, lane, k)
             }
             I::VBin(op, a, b) => self.vbin(v, op, a, b),
             I::VIcmp(c, a, b) => self.vicmp(v, c, a, b),
-            I::VFcmp(c, a, b) => {
-                let double = self.ty(a).lane() == Some(Lane::F64);
-                let cmp = if double { Sse::CMPPD } else { Sse::CMPPS };
-                let (ra, rb, d) = (self.reg(a), self.reg(b), self.reg(v));
-                // eq, lt, le, neq (true when unordered); gt and ge with the
-                // operands swapped.
-                let (x, y, pred) = match c {
-                    FCond::Eq => (ra, rb, 0),
-                    FCond::Lt => (ra, rb, 1),
-                    FCond::Le => (ra, rb, 2),
-                    FCond::Ne => (ra, rb, 4),
-                    FCond::Gt => (rb, ra, 1),
-                    FCond::Ge => (rb, ra, 2),
-                };
-                self.sse3_imm(cmp, d, x, y, pred)
-            }
+            I::VFcmp(c, a, b) => self.vfcmp(v, c, a, b),
             I::VShuffle(a, b, picks) => {
                 let lane = t.and_then(Type::lane).expect("a vector");
-                let plan = plan(lane, &picks, cpu::current()).expect("shuffles refused are made lane by lane");
+                let plan = plan(lane, &low16(&picks), cpu::current()).expect("shuffles refused are made lane by lane");
                 let ops = [self.reg(a), self.reg(b)];
                 let d = self.reg(v);
-                match plan {
-                    Plan::Copy(s) => self.e(Inst::MovF { dst: d, src: ops[s] }),
-                    Plan::Pshufd(s, imm) => self.sse_imm(Sse::PSHUFD, d, ops[s], imm),
-                    Plan::Shufps(x, y, imm) => self.sse3_imm(Sse::SHUFPS, d, ops[x], ops[y], imm),
-                    Plan::Words(s, lo, hi) => {
-                        let mut src = ops[s];
-                        if lo != SAME {
-                            self.sse_imm(Sse::PSHUFLW, d, src, lo);
-                            src = d;
-                        }
-                        if hi != SAME {
-                            self.sse_imm(Sse::PSHUFHW, d, src, hi);
-                            src = d;
-                        }
-                        if src != d {
-                            self.e(Inst::MovF { dst: d, src })
-                        }
+                self.shuffle(d, ops, plan)
+            }
+            I::Cast(..) | I::Copy(_) | I::Load(..) | I::Store(..) | I::Select(..) => self.vmove(v),
+            i => unreachable!("not an operation on vectors: {i:?}"),
+        }
+    }
+
+    /// `d` = `rx` in every lane.
+    pub(super) fn splat(&mut self, d: Reg, rx: Reg, lane: Lane) {
+        match lane {
+            Lane::F32 => self.sse_imm(Sse::PSHUFD, d, rx, 0),
+            Lane::F64 => self.sse_imm(Sse::PSHUFD, d, rx, 0x44),
+            Lane::I64 => {
+                let t = self.vtmp();
+                self.e(Inst::MovIF { s: Size::Q, dst: t, src: rx });
+                self.sse_imm(Sse::PSHUFD, d, t, 0x44)
+            }
+            Lane::I8 | Lane::I16 if self.has(Features::AVX2) => {
+                let t = self.vtmp();
+                self.e(Inst::MovIF { s: Size::D, dst: t, src: rx });
+                let op = if lane == Lane::I8 { Sse::VPBROADCASTB } else { Sse::VPBROADCASTW };
+                self.sse(op, d, t)
+            }
+            _ => {
+                // A byte or a word repeated in 32 bits by a product.
+                let src = match lane {
+                    Lane::I32 => rx,
+                    _ => {
+                        let g = self.tmp(Class::Int);
+                        let imm = if lane == Lane::I8 { 0x0101_0101 } else { 0x1_0001 };
+                        self.e(Inst::ImulImm { s: Size::D, dst: g, src: rx, imm });
+                        g
                     }
-                    Plan::Unpack(op, x, y) => self.sse3(op, d, ops[x], ops[y]),
-                    Plan::Blend(op, imm) => self.sse3_imm(op, d, ops[0], ops[1], imm),
-                    Plan::Palignr(high, low, n) => self.sse3_imm(Sse::PALIGNR, d, ops[high], ops[low], n),
-                    Plan::Pshufb(s, mask) => {
-                        let m = self.vtmp();
-                        self.vconst(m, mask);
-                        self.sse3(Sse::PSHUFB, d, ops[s], m)
-                    }
-                    Plan::Pshufb2(m0, m1) => {
-                        let (m, n, t) = (self.vtmp(), self.vtmp(), self.vtmp());
-                        self.vconst(m, m0);
-                        self.vconst(n, m1);
-                        self.sse3(Sse::PSHUFB, t, ops[1], n);
-                        self.sse3(Sse::PSHUFB, d, ops[0], m);
-                        self.sse(Sse::POR, d, t)
-                    }
+                };
+                let t = self.vtmp();
+                self.e(Inst::MovIF { s: Size::D, dst: t, src });
+                self.sse_imm(Sse::PSHUFD, d, t, 0)
+            }
+        }
+    }
+
+    /// `d` = lane `k` of `ra`.
+    pub(super) fn extract(&mut self, d: Reg, ra: Reg, lane: Lane, k: u8) {
+        match lane {
+            Lane::F32 | Lane::F64 if k == 0 => self.e(Inst::MovF { dst: d, src: ra }),
+            Lane::F32 => self.sse_imm(Sse::PSHUFD, d, ra, k),
+            Lane::F64 => self.sse_imm(Sse::PSHUFD, d, ra, 0xee),
+            Lane::I32 | Lane::I64 if k != 0 && self.has(Features::SSE4_1) => {
+                self.sse_imm(if lane == Lane::I32 { Sse::PEXTRD } else { Sse::PEXTRQ }, d, ra, k)
+            }
+            Lane::I8 if self.has(Features::SSE4_1) => self.sse_imm(Sse::PEXTRB, d, ra, k),
+            Lane::I32 | Lane::I64 => {
+                let s = if lane == Lane::I32 { Size::D } else { Size::Q };
+                let src = if k == 0 {
+                    ra
+                } else {
+                    let t = self.vtmp();
+                    self.sse_imm(Sse::PSHUFD, t, ra, if lane == Lane::I32 { k } else { 0xee });
+                    t
+                };
+                self.e(Inst::MovFI { s, dst: d, src })
+            }
+            Lane::I16 => self.sse_imm(Sse::PEXTRW, d, ra, k),
+            Lane::I8 => {
+                self.sse_imm(Sse::PEXTRW, d, ra, k / 2);
+                if k % 2 == 1 {
+                    self.e(Inst::ShiftImm { op: Shift::Shr, s: Size::D, dst: d, imm: 8 })
+                } else {
+                    self.e(Inst::Ext { signed: false, from: Size::B, dst: d, src: d })
                 }
             }
+        }
+    }
+
+    /// `d` = `ra` with `rx` in its lane `k`.
+    pub(super) fn insert(&mut self, d: Reg, ra: Reg, rx: Reg, lane: Lane, k: u8) {
+        match lane {
+            Lane::F32 if k == 0 => self.sse3(Sse::MOVSS, d, ra, rx),
+            Lane::F32 if self.has(Features::SSE4_1) => self.sse3_imm(Sse::INSERTPS, d, ra, rx, k << 4),
+            Lane::I8 | Lane::I32 | Lane::I64 if self.has(Features::SSE4_1) => {
+                let op = match lane {
+                    Lane::I8 => Sse::PINSRB,
+                    Lane::I32 => Sse::PINSRD,
+                    _ => Sse::PINSRQ,
+                };
+                self.sse3_imm(op, d, ra, rx, k)
+            }
+            Lane::F64 => self.sse3(if k == 0 { Sse::MOVSD } else { Sse::UNPCKLPD }, d, ra, rx),
+            Lane::I64 => {
+                let t = self.vtmp();
+                self.e(Inst::MovIF { s: Size::Q, dst: t, src: rx });
+                self.sse3(if k == 0 { Sse::MOVSD } else { Sse::PUNPCKLQDQ }, d, ra, t)
+            }
+            Lane::I32 if k == 0 => {
+                let t = self.vtmp();
+                self.e(Inst::MovIF { s: Size::D, dst: t, src: rx });
+                self.sse3(Sse::MOVSS, d, ra, t)
+            }
+            // Two words.
+            Lane::I32 | Lane::F32 => {
+                let g = self.tmp(Class::Int);
+                if lane == Lane::F32 {
+                    self.e(Inst::MovFI { s: Size::D, dst: g, src: rx });
+                } else {
+                    self.e(Inst::Mov { s: Size::Q, dst: g, src: rx });
+                }
+                self.e(Inst::MovF { dst: d, src: ra });
+                self.sse_imm(Sse::PINSRW, d, g, 2 * k);
+                self.e(Inst::ShiftImm { op: Shift::Shr, s: Size::D, dst: g, imm: 16 });
+                self.sse_imm(Sse::PINSRW, d, g, 2 * k + 1)
+            }
+            Lane::I16 => self.sse3_imm(Sse::PINSRW, d, ra, rx, k),
+            // The word of the byte, changed.
+            Lane::I8 => {
+                let (g, h) = (self.tmp(Class::Int), self.tmp(Class::Int));
+                self.e(Inst::MovF { dst: d, src: ra });
+                self.sse_imm(Sse::PEXTRW, g, d, k / 2);
+                self.e(Inst::Mov { s: Size::Q, dst: h, src: rx });
+                if k.is_multiple_of(2) {
+                    self.e(Inst::AluImm { op: Alu::And, s: Size::D, dst: g, imm: 0xff00 });
+                } else {
+                    self.e(Inst::AluImm { op: Alu::And, s: Size::D, dst: g, imm: 0xff });
+                    self.e(Inst::ShiftImm { op: Shift::Shl, s: Size::D, dst: h, imm: 8 });
+                }
+                self.e(Inst::Alu { op: Alu::Or, s: Size::D, dst: g, src: h });
+                self.sse_imm(Sse::PINSRW, d, g, k / 2)
+            }
+        }
+    }
+
+    pub(super) fn vfcmp(&mut self, v: Value, c: FCond, a: Value, b: Value) {
+        let double = self.ty(a).lane() == Some(Lane::F64);
+        let cmp = if double { Sse::CMPPD } else { Sse::CMPPS };
+        let (ra, rb, d) = (self.reg(a), self.reg(b), self.reg(v));
+        // eq, lt, le, neq (true when unordered); gt and ge with the
+        // operands swapped.
+        let (x, y, pred) = match c {
+            FCond::Eq => (ra, rb, 0),
+            FCond::Lt => (ra, rb, 1),
+            FCond::Le => (ra, rb, 2),
+            FCond::Ne => (ra, rb, 4),
+            FCond::Gt => (rb, ra, 1),
+            FCond::Ge => (rb, ra, 2),
+        };
+        self.sse3_imm(cmp, d, x, y, pred)
+    }
+
+    /// A shuffle by its plan, of 16 bytes or (each half the same) of 32.
+    pub(super) fn shuffle(&mut self, d: Reg, ops: [Reg; 2], plan: Plan) {
+        // AVX alone shuffles the floats of 32 bytes only.
+        let floats = self.wide && !self.has(Features::AVX2);
+        match plan {
+            Plan::Copy(s) => self.vcopy(d, ops[s]),
+            Plan::Pshufd(s, imm) if floats => self.sse_imm(Sse::VPERMILPS, d, ops[s], imm),
+            Plan::Pshufd(s, imm) => self.sse_imm(Sse::PSHUFD, d, ops[s], imm),
+            Plan::Shufps(x, y, imm) => self.sse3_imm(Sse::SHUFPS, d, ops[x], ops[y], imm),
+            Plan::Words(s, lo, hi) => {
+                let mut src = ops[s];
+                if lo != SAME {
+                    self.sse_imm(Sse::PSHUFLW, d, src, lo);
+                    src = d;
+                }
+                if hi != SAME {
+                    self.sse_imm(Sse::PSHUFHW, d, src, hi);
+                    src = d;
+                }
+                if src != d {
+                    self.vcopy(d, src)
+                }
+            }
+            Plan::Unpack(op, x, y) if floats => {
+                let op = if op == Sse::PUNPCKLDQ { Sse::UNPCKLPS } else { Sse::UNPCKHPS };
+                self.sse3(op, d, ops[x], ops[y])
+            }
+            Plan::Unpack(op, x, y) => self.sse3(op, d, ops[x], ops[y]),
+            // `vblendps` of 32 bytes: a bit for each of the 8 floats.
+            Plan::Blend(Sse::BLENDPS, imm) if self.wide => {
+                self.sse3_imm(Sse::BLENDPS, d, ops[0], ops[1], imm | imm << 4)
+            }
+            Plan::Blend(op, imm) => self.sse3_imm(op, d, ops[0], ops[1], imm),
+            Plan::Palignr(high, low, n) => self.sse3_imm(Sse::PALIGNR, d, ops[high], ops[low], n),
+            Plan::Pshufb(s, mask) => {
+                let m = self.vtmp();
+                self.vconst(m, mask);
+                self.sse3(Sse::PSHUFB, d, ops[s], m)
+            }
+            Plan::Pshufb2(m0, m1) => {
+                let (m, n, t) = (self.vtmp(), self.vtmp(), self.vtmp());
+                self.vconst(m, m0);
+                self.vconst(n, m1);
+                self.sse3(Sse::PSHUFB, t, ops[1], n);
+                self.sse3(Sse::PSHUFB, d, ops[0], m);
+                self.sse(Sse::POR, d, t)
+            }
+        }
+    }
+
+    /// `bitcast` (or a conversion) between vectors, `load`, `store`,
+    /// `select`, `copy` of one, of 16 bytes or of 32.
+    pub(super) fn vmove(&mut self, v: Value) {
+        let wide = self.wide;
+        match self.p.func.inst(v).clone() {
             I::Cast(op, a) => {
                 let (ra, d) = (self.reg(a), self.reg(v));
                 match op {
-                    CastOp::Bitcast => self.e(Inst::MovF { dst: d, src: ra }),
+                    CastOp::Bitcast => self.vcopy(d, ra),
                     CastOp::SIToF => self.sse(Sse::CVTDQ2PS, d, ra),
                     CastOp::FToSI => self.sse(Sse::CVTTPS2DQ, d, ra),
                     _ => unreachable!("conversions refused are made lane by lane"),
@@ -503,28 +581,40 @@ impl Lower<'_> {
             }
             I::Copy(a) => {
                 let (ra, d) = (self.reg(a), self.reg(v));
-                self.e(Inst::MovF { dst: d, src: ra })
+                self.vcopy(d, ra)
             }
             I::Load(a, off) => {
                 let ((base, index), d) = (self.address(a), self.reg(v));
-                self.e(Inst::LoadV { dst: d, base, index, off })
+                if wide {
+                    self.e(Inst::LoadY { dst: d, base, index, off })
+                } else {
+                    self.e(Inst::LoadV { dst: d, base, index, off })
+                }
             }
             I::Store(x, a, off) => {
                 let (src, (base, index)) = (self.reg(x), self.address(a));
-                self.e(Inst::StoreV { src, base, index, off })
+                if wide {
+                    self.e(Inst::StoreY { src, base, index, off })
+                } else {
+                    self.e(Inst::StoreV { src, base, index, off })
+                }
             }
             I::Select(c, a, b) => {
                 let (rc, ra, rb) = (self.reg(c), self.reg(a), self.reg(b));
                 let d = self.reg(v);
-                self.e(Inst::MovF { dst: d, src: rb });
+                self.vcopy(d, rb);
                 self.e(Inst::Test { s: op_size(self.ty(c)), a: rc, b: rc });
-                self.e(Inst::CmovF { cc: Cc::Ne, dst: d, src: ra })
+                if wide {
+                    self.e(Inst::CmovY { cc: Cc::Ne, dst: d, src: ra })
+                } else {
+                    self.e(Inst::CmovF { cc: Cc::Ne, dst: d, src: ra })
+                }
             }
             i => unreachable!("not an operation on vectors: {i:?}"),
         }
     }
 
-    fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
+    pub(super) fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
         let lane = self.ty(v).lane().expect("a vector");
         let (ra, d) = (self.reg(a), self.reg(v));
         let by = |w: [Sse; 4]| match lane.bytes() {
@@ -536,6 +626,10 @@ impl Lower<'_> {
         let simple = match (op, lane) {
             (BinOp::Add, _) => Some(by([Sse::PADDB, Sse::PADDW, Sse::PADDD, Sse::PADDQ])),
             (BinOp::Sub, _) => Some(by([Sse::PSUBB, Sse::PSUBW, Sse::PSUBD, Sse::PSUBQ])),
+            // AVX alone: the logic of floats, on 32 bytes.
+            (BinOp::And, _) if self.wide && !self.has(Features::AVX2) => Some(Sse::ANDPS),
+            (BinOp::Or, _) if self.wide && !self.has(Features::AVX2) => Some(Sse::ORPS),
+            (BinOp::Xor, _) if self.wide && !self.has(Features::AVX2) => Some(Sse::XORPS),
             (BinOp::And, _) => Some(Sse::PAND),
             (BinOp::Or, _) => Some(Sse::POR),
             (BinOp::Xor, _) => Some(Sse::PXOR),
@@ -592,7 +686,7 @@ impl Lower<'_> {
                     if imm != 0 {
                         self.shift_imm(group, ext, d, ra, imm)
                     } else {
-                        self.e(Inst::MovF { dst: d, src: ra })
+                        self.vcopy(d, ra)
                     }
                     return;
                 }
@@ -618,7 +712,7 @@ impl Lower<'_> {
         }
     }
 
-    fn vicmp(&mut self, v: Value, c: ICond, a: Value, b: Value) {
+    pub(super) fn vicmp(&mut self, v: Value, c: ICond, a: Value, b: Value) {
         let lane = self.ty(a).lane().expect("a vector");
         let (mut ra, mut rb, d) = (self.reg(a), self.reg(b), self.reg(v));
         if lane == Lane::I64 && matches!(c, ICond::Eq | ICond::Ne) && self.has(Features::SSE4_1) {

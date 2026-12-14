@@ -80,9 +80,7 @@ impl Isa {
         match self {
             Isa::X86_64 => {
                 let mut v = ryvex_codegen::x87::functions(module, true);
-                if ryvex_x64::helpers::needs_sysv_call(module) {
-                    v.push(ryvex_x64::helpers::sysv_call());
-                }
+                v.extend(ryvex_x64::helpers::sysv_calls(module));
                 v
             }
             Isa::Aarch64 if ryvex_a64::helpers::needs_aapcs64_call(module) => vec![ryvex_a64::helpers::aapcs64_call()],

@@ -101,14 +101,14 @@ impl RegInfo for Regs {
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
             Class::Int => &INT_REGS,
-            Class::Float | Class::Vector => &FLOAT_REGS,
+            Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [R11, R12],
-            Class::Float | Class::Vector => [F30, F31],
+            Class::Float | Class::Vector | Class::Wide => [F30, F31],
         }
     }
 

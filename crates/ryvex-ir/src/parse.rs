@@ -238,7 +238,7 @@ impl Parser {
     /// The number of a lane of a vector.
     fn lane_index(&mut self) -> Result<u8> {
         let i = self.int()?;
-        u8::try_from(i).ok().filter(|&n| n < 32).map_or_else(|| self.err(format!("lane {i} is out of range")), Ok)
+        u8::try_from(i).ok().filter(|&n| n < 64).map_or_else(|| self.err(format!("lane {i} is out of range")), Ok)
     }
 
     fn ty(&mut self) -> Result<Type> {
@@ -616,8 +616,8 @@ impl Parser {
                     return self.err("vconst gives a vector");
                 };
                 self.expect('[')?;
-                let mut bytes = [0u8; 16];
-                for i in 0..lane.count() {
+                let mut bytes = [0u8; 32];
+                for i in 0..ty.map_or(0, Type::lanes) {
                     if i > 0 {
                         self.expect(',')?;
                     }
@@ -654,6 +654,15 @@ impl Parser {
                 Inst::VFcmp(c, x, y)
             }
             "vsplat" => Inst::VSplat(self.value()?),
+            "vhalf" => {
+                let a = self.value()?;
+                self.expect(',')?;
+                Inst::VHalf(a, self.lane_index()?)
+            }
+            "vconcat" => {
+                let (a, b) = two(self)?;
+                Inst::VConcat(a, b)
+            }
             "vextract" => {
                 let a = self.value()?;
                 self.expect(',')?;
@@ -668,14 +677,14 @@ impl Parser {
                 let (a, b) = two(self)?;
                 self.expect(',')?;
                 self.expect('[')?;
-                let mut picks = [0u8; 16];
+                let mut picks = [0u8; 32];
                 let mut n = 0;
                 while !self.eat_punct(']') {
                     if n > 0 {
                         self.expect(',')?;
                     }
-                    if n == 16 {
-                        return self.err("more than 16 lanes");
+                    if n == 32 {
+                        return self.err("more than 32 lanes");
                     }
                     picks[n] = self.lane_index()?;
                     n += 1;

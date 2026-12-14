@@ -161,6 +161,7 @@ fn base_type(ty: Type, address_size: u8) -> BaseType {
         Type::Ptr => (address_size, dwarf::DW_ATE_UNSIGNED),
         // The bytes of a vector, as a debugger shows an integer of 16.
         Type::Vector(_) => (16, dwarf::DW_ATE_UNSIGNED),
+        Type::Wide(_) => (32, dwarf::DW_ATE_UNSIGNED),
     };
     BaseType { name: ty.to_string(), size, encoding }
 }
