@@ -21,9 +21,12 @@
 //!    memory, a reload into a scratch register before the instruction and a
 //!    spill after it.
 //!
-//! A backend keeps two scratch registers per class out of allocation, and
-//! makes sure an instruction reads at most two values of a class in memory
-//! (it reads all of its operands before it writes its results).
+//! A backend keeps two scratch registers per class out of allocation (an
+//! instruction reads all of its operands before it writes its results). An
+//! instruction with more values of a class in memory than that, such as a
+//! store of x86-64 or AArch64 whose value, base and index all went there,
+//! borrows for the others registers it does not name: each is written to a
+//! slot of its own before the instruction and read back after it.
 
 use std::fmt::Debug;
 
@@ -607,6 +610,20 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 }
             });
             let mut scratch_of: Vec<(usize, u8)> = vec![];
+            // The registers the instruction names or overwrites, which a value
+            // in memory may not borrow; and those borrowed, with the class and
+            // the slot that keep what they held.
+            let mut taken = inst.clobbers();
+            if mem.len() > 2 {
+                inst.regs(&mut |r, _| {
+                    if !r.is_virt() {
+                        taken |= 1u128 << r.num();
+                    } else if let Home::Reg(p) = home[r.vindex()] {
+                        taken |= 1u128 << p;
+                    }
+                });
+            }
+            let mut borrowed: Vec<(u8, Class, u32)> = vec![];
             for class in [Class::Int, Class::Float] {
                 let pool = info.scratch(class);
                 let mem: Vec<(usize, Access)> =
@@ -620,19 +637,36 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                         if (a == Access::Def) != (pass == 1) {
                             continue;
                         }
-                        let i = if pass == 0 {
-                            let i = busy
-                                .iter()
-                                .position(|b| !b)
-                                .expect("more than two values in memory in one instruction");
-                            readers[i] = a == Access::Use;
-                            i
+                        let free = if pass == 0 {
+                            busy.iter().position(|b| !b)
                         } else {
-                            busy.iter()
-                                .position(|b| !b)
-                                .or_else(|| readers.iter().position(|&r| r))
-                                .expect("more than two values in memory in one instruction")
+                            busy.iter().position(|b| !b).or_else(|| readers.iter().position(|&r| r))
                         };
+                        let Some(i) = free else {
+                            // Both scratch registers are taken: a register of
+                            // the class that the instruction does not name,
+                            // whatever it holds (a vector, in those of floats,
+                            // if the function has any).
+                            let r = info
+                                .allocatable(class)
+                                .iter()
+                                .copied()
+                                .find(|&p| taken & (1u128 << p) == 0)
+                                .expect("a register that the instruction does not name");
+                            taken |= 1u128 << r;
+                            let kept = if class == Class::Float && code.classes.contains(&Class::Vector) {
+                                Class::Vector
+                            } else {
+                                class
+                            };
+                            borrowed.push((r, kept, slots));
+                            slots += kept.slots();
+                            scratch_of.push((v, r));
+                            continue;
+                        };
+                        if pass == 0 {
+                            readers[i] = a == Access::Use;
+                        }
                         busy[i] = true;
                         if pass == 1 {
                             readers[i] = false;
@@ -640,6 +674,10 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                         scratch_of.push((v, pool[i]));
                     }
                 }
+            }
+            for &(r, kept, k) in &borrowed {
+                written |= 1u128 << r;
+                out.push(info.spill(r, kept, k));
             }
             for &(v, a) in &mem {
                 if a != Access::Def {
@@ -675,6 +713,9 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                     let r = scratch_of.iter().find(|x| x.0 == v).expect("given").1;
                     out.push(info.spill(r, code.classes[v], s));
                 }
+            }
+            for &(r, kept, k) in &borrowed {
+                out.push(info.reload(r, kept, k));
             }
         }
         starts.push(out.len() as u32);
@@ -845,6 +886,8 @@ mod tests {
     #[derive(Clone, Debug, PartialEq)]
     enum T {
         Op(Reg, Reg, Reg),
+        /// `Op3(dst, a, b, c)`: three values read, as a store with an index.
+        Op3(Reg, Reg, Reg, Reg),
         Def(Reg),
         Use(Reg),
         Mov(Reg, Reg),
@@ -861,6 +904,12 @@ mod tests {
                 T::Op(d, a, b) => {
                     f(a, Access::Use);
                     f(b, Access::Use);
+                    f(d, Access::Def)
+                }
+                T::Op3(d, a, b, c) => {
+                    f(a, Access::Use);
+                    f(b, Access::Use);
+                    f(c, Access::Use);
                     f(d, Access::Def)
                 }
                 T::Def(d) | T::Const(d, _) => f(d, Access::Def),
@@ -1021,6 +1070,11 @@ mod tests {
                         let r = get(&regs, x).wrapping_mul(31).wrapping_add(get(&regs, y)).rotate_left(7);
                         regs.insert(key(d), r);
                     }
+                    T::Op3(d, x, y, z) => {
+                        let r = (get(&regs, x).wrapping_mul(31).wrapping_add(get(&regs, y)).rotate_left(7))
+                            ^ get(&regs, z).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        regs.insert(key(d), r);
+                    }
                     T::Use(u) => seen.push(get(&regs, u)),
                     T::Mov(d, s) => {
                         let x = get(&regs, s);
@@ -1045,6 +1099,34 @@ mod tests {
     }
 
     #[test]
+    fn a_third_value_in_memory_borrows_a_register() {
+        // Four registers hold four values read many times; the three values
+        // that the instruction reads are constants, computed again in
+        // registers: two in the scratch ones, the third in a register that
+        // the instruction does not name, kept in a slot around it.
+        let v = Reg::virt;
+        let mut insts: Vec<T> = (0..4).map(|i| T::Def(v(i))).collect();
+        insts.extend((4..7).map(|i| T::Const(v(i), 100 + i as u64)));
+        for _ in 0..4 {
+            insts.extend((0..4).map(|i| T::Use(v(i))));
+        }
+        insts.push(T::Op3(v(7), v(4), v(5), v(6)));
+        insts.extend((0..4).chain([7]).map(|i| T::Use(v(i))));
+        let mut c = code(insts, 8);
+        let want = run(&c, &[0], true);
+        let before = c.clone();
+        let a = allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want, "{before:?}\n{c:?}");
+        let at = c.blocks[0].insts.iter().position(|i| matches!(i, T::Op3(..))).expect("kept");
+        let T::Op3(d, x, y, z) = c.blocks[0].insts[at] else { unreachable!() };
+        let mut read = [x.num(), y.num(), z.num()];
+        read.sort();
+        assert_eq!(read[1..], [8, 9], "{c:?}");
+        assert!(read[0] < 4 && read[0] != d.num(), "{c:?}");
+        assert_eq!(c.blocks[0].insts[at + 1], T::Reload(read[0], a.spill_slots - 1), "{c:?}");
+    }
+
+    #[test]
     fn random_code_keeps_its_values() {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: usize| {
@@ -1066,8 +1148,9 @@ mod tests {
             let mut blocks = vec![VBlock { insts: entry, succs: vec![1 % (nb + 1)], marks: vec![] }];
             for b in 1..=nb {
                 let insts = (0..next(8))
-                    .map(|_| match next(10) {
+                    .map(|_| match next(11) {
                         0..=2 => T::Op(v(next(nv)), v(next(nv + nc)), v(next(nv + nc))),
+                        10 => T::Op3(v(next(nv)), v(next(nv + nc)), v(next(nv + nc)), v(next(nv + nc))),
                         3..=4 => T::Mov(v(next(nv)), v(next(nv + nc))),
                         5 => T::Def(v(next(nv))),
                         6 => T::Call,
