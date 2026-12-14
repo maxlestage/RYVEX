@@ -91,6 +91,34 @@ jobs:
             echo "no wine: the Windows programs are not run"
           echo "WINEPREFIX=$RUNNER_TEMP/wine" >> "$GITHUB_ENV"
           echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
+      # MinGW-w64, which ryvex cc and ryvex ir build link Windows programs with
+      # (crates/ryvex-cli/tests/mingw.rs, crates/ryvex-codegen/tests/mingw.rs): GCC's for
+      # x86-64 from Ubuntu, and for ARM64 the libc++, libunwind, compiler-rt and C run-time
+      # of MSYS2's clangarm64, at their current versions, each checked against the SHA-256
+      # of MSYS2's database, in /usr/aarch64-w64-mingw32.
+      - name: MinGW-w64 for x86-64 and ARM64
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -q --no-install-recommends zstd \
+            g++-mingw-w64-x86-64-win32 mingw-w64-x86-64-dev binutils-mingw-w64-x86-64
+          work="$RUNNER_TEMP/msys2" && mkdir -p "$work/db" "$work/root" && cd "$work"
+          repo=https://mirror.msys2.org/mingw/clangarm64
+          curl -fsSL --retry 3 -o clangarm64.db "$repo/clangarm64.db"
+          tar -xf clangarm64.db -C db
+          field() { awk -v f="%$1%" '$0 == f { getline; print; exit }' "$2"; }
+          for p in headers crt libwinpthread winpthreads compiler-rt libunwind libc++; do
+            name="mingw-w64-clang-aarch64-$p"
+            desc=$(for d in db/"$name"-[0-9]*/desc; do [ "$(field NAME "$d")" = "$name" ] && echo "$d"; done)
+            file=$(field FILENAME "$desc")
+            curl -fsSL --retry 3 -o "$file" "$repo/${file//+/%2B}"
+            echo "$(field SHA256SUM "$desc")  $file" | sha256sum -c -
+            tar --zstd -xf "$file" -C root
+          done
+          sudo mkdir -p /usr/aarch64-w64-mingw32
+          sudo cp -a root/clangarm64/. /usr/aarch64-w64-mingw32/
+          cd / && rm -rf "$work"
+          x86_64-w64-mingw32-g++-win32 --version | head -1
+          ls /usr/aarch64-w64-mingw32/include/c++/v1/exception /usr/aarch64-w64-mingw32/lib/libc++.a
       # The latest stable Kotlin compiler, which the tests of crates/ryvex-jvm/tests/kotlin.rs
       # find through KOTLIN_HOME (before any kotlinc of the PATH). It runs on JDK 17 to 28; the
       # JDK is the default one of the runner, whose javac the other tests of ryvex-jvm use too

@@ -8,7 +8,8 @@
 //!   `binutils-mingw-w64-x86-64`), under `usr/lib/gcc/x86_64-w64-mingw32`
 //!   and `usr/x86_64-w64-mingw32`. Each program, at `-O0` and `-O2`, is
 //!   linked by GNU ld and by RYVEX, and both run under wine: they print the
-//!   same and end the same. So does a C program that reads variables of
+//!   same and end the same, with the imports of GNU ld (or of ld.lld, whose
+//!   rule for archives RYVEX follows, where the two differ). So does a C program that reads variables of
 //!   `msvcrt.dll` without `__declspec(dllimport)` (auto-import: through
 //!   `.refptr`, and through addresses in its data that the run-time
 //!   relocates) and with it.
@@ -224,6 +225,19 @@ impl Gcc {
         run(&mut cmd).map(|_| ())
     }
 
+    /// The same link by ld.lld, whose rule for archives RYVEX follows: the
+    /// first archive that names a symbol gives it, where GNU ld takes a
+    /// symbol a member needs from the archive of that member when it names
+    /// it (`ldexp`, which `pow.o` of the `libmsvcrt.a` of mingw-w64 13
+    /// calls: GNU ld imports it from `msvcrt.dll`, ld.lld and RYVEX take it
+    /// from `libmingwex.a`).
+    fn link_lld(&self, object: &Path, exe: &Path) -> Result<(), String> {
+        let mut cmd = self.clang("clang++");
+        cmd.arg("-static").arg("-fuse-ld=lld").arg(object);
+        cmd.arg("-o").arg(exe).arg("-Wl,--stack,8388608");
+        run(&mut cmd).map(|_| ())
+    }
+
     fn link_ryvex(&self, object: &Path, exe: &Path) -> Result<Linked, String> {
         let mut files = vec![self.files[0].clone(), self.files[1].clone(), object.to_path_buf()];
         files.extend(self.files[2..].iter().cloned());
@@ -294,7 +308,15 @@ fn x86_64_programs_linked_by_ryvex_run_as_those_of_gnu_ld() {
         }
         let (s, gnu_s) = (summary(&linked.image), summary(&std::fs::read(&gnu).unwrap()));
         if s.imports != gnu_s.imports {
-            return Err(format!("imports: {:?}; by GNU ld: {:?}", s.imports, gnu_s.imports));
+            let lld = dir.path(&format!("{name}-lld.exe"));
+            gcc.link_lld(&o, &lld)?;
+            let lld_s = summary(&std::fs::read(&lld).unwrap());
+            if s.imports != lld_s.imports {
+                return Err(format!(
+                    "imports: {:?}; by GNU ld: {:?}; by ld.lld: {:?}",
+                    s.imports, gnu_s.imports, lld_s.imports
+                ));
+            }
         }
         Ok(linked)
     };
