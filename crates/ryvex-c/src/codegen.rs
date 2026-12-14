@@ -53,6 +53,7 @@ use crate::diag::{Error, Loc, Result};
 use crate::types::{FuncType, Type, Types, promote};
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
 use ryvex_codegen::s390x_quad::Op as S390xQuad;
+use ryvex_codegen::stack_protector::Holds;
 use ryvex_codegen::x87::Op as X87;
 use ryvex_codegen::{Arch, Os, Target, android, tls};
 use ryvex_ir::{
@@ -101,6 +102,38 @@ pub struct Lines {
     pub parents: Vec<u32>,
     /// The scope each local is declared in.
     pub local_scopes: Vec<u32>,
+    /// What the frame of the function keeps that the stack protector
+    /// protects ([`frame_holds`]).
+    pub holds: Holds,
+}
+
+/// What a local of type `ty` keeps in the frame that the stack protector
+/// protects, as LLVM sees the type clang gives it: an array of `char` (an
+/// array of `i8`) of 8 bytes or more, in a structure or a union too, or an
+/// array of variable length, at every level; any other array only with
+/// `-fstack-protector-strong`.
+pub fn frame_holds(types: &Types, ty: &Type) -> Holds {
+    match ty {
+        Type::Array(elem, _) => {
+            let bytes = matches!(**elem, Type::Int(crate::types::IntKind::Bool | crate::types::IntKind::Char, _));
+            if bytes && types.size(ty) >= 8 { Holds::Buffers } else { Holds::Arrays }
+        }
+        Type::Vla(..) => Holds::Buffers,
+        Type::Record(id) => {
+            types.record(*id).fields.iter().map(|f| frame_holds(types, &f.ty)).max().unwrap_or(Holds::Nothing)
+        }
+        _ => Holds::Nothing,
+    }
+}
+
+/// Whether an lvalue is (a member of) a local of the frame: taking its
+/// address makes the function one `-fstack-protector-strong` protects.
+fn in_frame(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Local(_) | ExprKind::CompoundLocal(..) => true,
+        ExprKind::Member(x, _) => in_frame(x),
+        _ => false,
+    }
 }
 
 /// What [`generate_with_lines`] writes for a debugger in the code.
@@ -186,6 +219,7 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         }
         let f = &fg.func;
         l.slots = fg.locals.iter().map(|&v| matches!(f.inst(v), Inst::Slot { .. }).then_some(v)).collect();
+        l.holds = fg.holds;
         lines.push(l);
         module.functions.push(fg.func);
     }
@@ -537,6 +571,8 @@ struct FnGen<'a> {
     /// The place of the call of the source being lowered, once its
     /// arguments are: that of the marks of the calls of the IR it makes.
     call_at: Option<Loc>,
+    /// What its frame keeps that the stack protector protects.
+    holds: Holds,
 }
 
 impl Emit for FnGen<'_> {
@@ -623,6 +659,7 @@ impl<'a> FnGen<'a> {
             scope: 0,
             marks: false,
             call_at: None,
+            holds: def.locals.iter().map(|l| frame_holds(&unit.types, &l.ty)).max().unwrap_or(Holds::Nothing),
         }
     }
 
@@ -3290,6 +3327,9 @@ impl<'a> FnGen<'a> {
                 {
                     return Ok(RV::Val(self.addr_of_symbol(sym)));
                 }
+                if matches!(e.kind, ExprKind::Addr(_)) && in_frame(x) {
+                    self.holds = self.holds.max(Holds::Arrays);
+                }
                 let lv = self.lvalue(x)?;
                 RV::Val(self.lv_addr(lv))
             }
@@ -3512,6 +3552,7 @@ impl<'a> FnGen<'a> {
                 return err(e.loc, "internal error: a vector operation not lowered");
             }
             ExprKind::Alloca(size, align) => {
+                self.holds = Holds::Buffers;
                 let n = self.rval(size)?;
                 let n = if self.ty(n) == T::I64 { n } else { self.cast_ir(CastOp::Zext, n, T::I64) };
                 RV::Val(self.push(Inst::Alloca(n, *align as u32), Some(T::Ptr)))

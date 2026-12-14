@@ -21,12 +21,21 @@
 //!   the binary128 `long double`, `__emutls_get_address`) and, in
 //!   `lib/clang/VERSION/lib/linux/ARCH`, `libunwind.a`.
 //!
-//! RYVEX compiles for Android on AArch64, x86-64 and RISC-V 64, whose
-//! conventions are those of Linux there (but the `long double` of x86-64,
-//! the binary128 of IEEE 754 on Android). The 32-bit ARM of Android passes
-//! floats in core registers (`armeabi-v7a` is soft-float), not in those of
-//! VFP as the ARMv7 backend does, and the `long double` of its i686 is a
-//! `double`: neither is a target of RYVEX ([`supported`]).
+//! RYVEX compiles for Android on AArch64, x86-64, RISC-V 64, ARMv7 and
+//! i686, whose conventions are those of Linux there, but for:
+//!
+//! - the `long double` of x86-64, the binary128 of IEEE 754 (that of
+//!   i686 is a `double`);
+//! - the 32-bit ARM of `armeabi-v7a`, whose calls pass floats in the core
+//!   registers and on the stack as the base standard of the AAPCS has them
+//!   (`-mfloat-abi=softfp` of clang: VFP instructions, the convention of
+//!   soft float), not in those of VFP as on Linux ([`Target::softfp`]);
+//! - the canary of the stack protector, read from a slot of the thread
+//!   block where bionic keeps it but on ARMv7 ([`crate::stack_protector`]).
+//!
+//! Its thread-local variables are emulated below API level 29; from it on
+//! they are those of ELF on AArch64, x86-64 and RISC-V 64 only
+//! ([`elf_tls_supported`]).
 
 use crate::{Arch, Target};
 use ryvex_ir::{Data, Reloc, RelocForm};
@@ -34,21 +43,67 @@ use std::path::{Path, PathBuf};
 
 /// Whether RYVEX compiles for Android on an architecture.
 pub fn supported(arch: Arch) -> bool {
-    matches!(arch, Arch::Aarch64 | Arch::X86_64 | Arch::Riscv64)
+    matches!(arch, Arch::Aarch64 | Arch::X86_64 | Arch::Riscv64 | Arch::Armv7 | Arch::I686)
 }
 
 /// Why RYVEX does not compile for Android on an architecture, if it does
 /// not.
 pub fn refused(arch: Arch) -> Option<String> {
+    (!supported(arch)).then(|| {
+        format!("RYVEX compiles for Android on aarch64, x86_64, riscv64, armv7 and i686, not on {}", arch.name())
+    })
+}
+
+/// Whether the thread-local variables of ELF (Android from API level 29)
+/// are compiled for an architecture: AArch64, x86-64 and RISC-V 64, whose
+/// backends write the accesses of each model ([`crate::tls`]). ARMv7 and
+/// i686 have the emulated ones only (below API level 29).
+pub fn elf_tls_supported(arch: Arch) -> bool {
+    matches!(arch, Arch::Aarch64 | Arch::X86_64 | Arch::Riscv64)
+}
+
+/// Why a thread-local variable is refused for a target: Android from API
+/// level 29 on ARMv7 and i686 ([`elf_tls_supported`]).
+pub fn elf_tls_refused(target: Target) -> Option<String> {
+    (target.elf_tls() && !elf_tls_supported(target.arch)).then(|| {
+        format!(
+            "{}: the thread-local variables of ELF (Android from API level 29) are compiled for aarch64, x86_64 \
+             and riscv64; on {} RYVEX has the emulated ones of the API levels below 29 \
+             (__emutls_get_address): target an API level below 29 (the program runs on the later ones)",
+            target.name(),
+            target.arch.name()
+        )
+    })
+}
+
+/// The name of the architecture in the library of the compiler
+/// (`libclang_rt.builtins-ARCH-android.a`): `arm` for ARMv7.
+fn builtins_arch(arch: Arch) -> &'static str {
     match arch {
-        _ if supported(arch) => None,
-        Arch::Armv7 => Some(
-            "the 32-bit ARM of Android passes floats in core registers (armeabi-v7a is soft-float); \
-             the ARMv7 backend of RYVEX passes them in those of VFP (hard float): RYVEX compiles for \
-             Android on aarch64, x86_64 and riscv64"
-                .into(),
-        ),
-        _ => Some(format!("RYVEX compiles for Android on aarch64, x86_64 and riscv64, not on {}", arch.name())),
+        Arch::Armv7 => "arm",
+        a => a.name(),
+    }
+}
+
+/// The directory of the libraries of clang for an architecture
+/// (`libunwind.a`): `arm` for ARMv7, `i386` for i686.
+fn clang_arch_dir(arch: Arch) -> &'static str {
+    match arch {
+        Arch::Armv7 => "arm",
+        Arch::I686 => "i386",
+        a => a.name(),
+    }
+}
+
+/// The largest page the linker aligns the segments of an executable to,
+/// as the clang of the NDK asks it: 16 KiB on the 64-bit architectures
+/// (Android 15 has such pages), 4 KiB on ARMv7; nothing on i686 (the 4 KiB
+/// of the linker).
+pub fn max_page_size(arch: Arch) -> Option<u32> {
+    match arch {
+        Arch::Armv7 => Some(4096),
+        Arch::I686 => None,
+        _ => Some(16384),
     }
 }
 
@@ -195,21 +250,14 @@ impl Ndk {
     /// calls (the arithmetic of a binary128 `long double`,
     /// `__emutls_get_address`).
     pub fn builtins(&self) -> Option<PathBuf> {
-        let arch = match self.target.arch {
-            Arch::Armv7 => "arm",
-            a => a.name(),
-        };
+        let arch = builtins_arch(self.target.arch);
         let file = self.clang_lib_dir()?.join(format!("libclang_rt.builtins-{arch}-android.a"));
         file.is_file().then_some(file)
     }
 
     /// The directory of `libunwind.a` for the architecture.
     pub fn unwind_dir(&self) -> Option<PathBuf> {
-        let arch = match self.target.arch {
-            Arch::Armv7 => "arm",
-            a => a.name(),
-        };
-        let dir = self.clang_lib_dir()?.join(arch);
+        let dir = self.clang_lib_dir()?.join(clang_arch_dir(self.target.arch));
         dir.join("libunwind.a").is_file().then_some(dir)
     }
 
@@ -276,11 +324,20 @@ mod tests {
     fn the_names_of_android() {
         assert_eq!(triple(Arch::Aarch64), "aarch64-linux-android");
         assert_eq!(triple(Arch::X86_64), "x86_64-linux-android");
+        assert_eq!(triple(Arch::Armv7), "arm-linux-androideabi");
         assert_eq!(interpreter(Arch::Aarch64), "/system/bin/linker64");
-        assert!(supported(Arch::Riscv64) && !supported(Arch::Armv7) && !supported(Arch::I686));
-        assert!(refused(Arch::Armv7).unwrap().contains("soft-float"));
-        assert!(refused(Arch::X86_64).is_none());
-        let err = Ndk::find(Target::android(Arch::Armv7, 21)).unwrap_err();
-        assert!(err.starts_with("armv7-linux-android21: "), "{err}");
+        assert_eq!(interpreter(Arch::I686), "/system/bin/linker");
+        assert!(supported(Arch::Riscv64) && supported(Arch::Armv7) && supported(Arch::I686));
+        assert!(!supported(Arch::Loongarch64) && refused(Arch::Loongarch64).unwrap().contains("loongarch64"));
+        assert!(refused(Arch::X86_64).is_none() && refused(Arch::Armv7).is_none());
+        assert_eq!((builtins_arch(Arch::Armv7), builtins_arch(Arch::I686)), ("arm", "i686"));
+        assert_eq!((clang_arch_dir(Arch::Armv7), clang_arch_dir(Arch::I686)), ("arm", "i386"));
+        assert_eq!(max_page_size(Arch::Armv7), Some(4096));
+        let err = Ndk::find(Target::android(Arch::Loongarch64, 21)).unwrap_err();
+        assert!(err.starts_with("loongarch64-linux-android21: "), "{err}");
+        // ELF TLS: refused on the 32-bit architectures, emulated below 29.
+        assert!(elf_tls_refused(Target::android(Arch::Armv7, 29)).unwrap().contains("below 29"));
+        assert!(elf_tls_refused(Target::android(Arch::I686, 21)).is_none());
+        assert!(elf_tls_refused(Target::android(Arch::X86_64, 29)).is_none());
     }
 }

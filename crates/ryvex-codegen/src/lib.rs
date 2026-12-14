@@ -54,6 +54,7 @@ pub mod reuse;
 pub mod runtime;
 pub mod s390x_quad;
 pub mod srcmap;
+pub mod stack_protector;
 pub mod sysv;
 pub mod threads;
 pub mod tls;
@@ -260,10 +261,12 @@ pub enum Abi {
     /// Android, a Linux whose C library is bionic (clang's
     /// `aarch64-linux-android21`): ELF and the System V conventions of the
     /// architecture, but a `long double` that is the binary128 of IEEE 754
-    /// on x86-64 too, executables of position linked against bionic and
-    /// loaded by `/system/bin/linker64`, and thread-local variables
-    /// emulated (`__emutls_get_address`) below API level 29, those of ELF
-    /// from it on ([`tls`]). The number is
+    /// on x86-64 too (a `double` on i686), the floats of ARMv7 passed as
+    /// soft float has them ([`Target::softfp`]), executables of position
+    /// linked against bionic and loaded by `/system/bin/linker64` (or
+    /// `linker` on ARMv7 and i686), and thread-local variables emulated
+    /// (`__emutls_get_address`) below API level 29, those of ELF from it on
+    /// ([`tls`]). The number is
     /// the API level the triple names (the oldest release the program runs
     /// on), 0 when it names none, as clang reads `aarch64-linux-android`
     /// ([`Target::android_api`]).
@@ -336,6 +339,15 @@ impl Target {
     /// API level 29 on, as clang has it there.
     pub fn elf_tls(self) -> bool {
         matches!(self.abi, Abi::Android(api) if api >= 29)
+    }
+
+    /// Whether the calls pass floats in the core registers and on the stack,
+    /// as the base standard of the AAPCS has them, while the code computes
+    /// them with VFP: the `armeabi-v7a` of Android (clang's
+    /// `-mfloat-abi=softfp` there), not the hard float of ARMv7 Linux
+    /// (`ryvex_armv7::Armv7Softfp`).
+    pub fn softfp(self) -> bool {
+        self.arch == Arch::Armv7 && self.is_android()
     }
 
     /// `x86_64-linux`, `aarch64-macos`, `ppc64-elfv1-linux`,

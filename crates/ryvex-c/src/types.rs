@@ -453,6 +453,12 @@ pub struct Types {
     /// `double` for it and C another type: see
     /// [`crate::abi::long_double_refused`].
     pub long_double_refused: Option<&'static str>,
+    /// The floats cross calls as soft float has them, in the core registers
+    /// and on the stack, with no homogeneous aggregate: the AAPCS of Android
+    /// on ARMv7 (`armeabi-v7a`, [`ryvex_codegen::Target::softfp`]), where
+    /// every function follows the base standard that the functions with
+    /// variable arguments follow on ARMv7 Linux.
+    pub soft_float: bool,
     /// The names of types the unit declares (`typedef`), for a debugger.
     pub typedefs: Vec<Typedef>,
 }

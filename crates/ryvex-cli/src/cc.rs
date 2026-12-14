@@ -23,8 +23,10 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
                    armv7 (AAPCS-VFP, hard float): Linux; ppc64-elfv1 (or powerpc64-linux-gnu, as
                    clang reads it: big-endian PowerPC64 with the ELFv1 of glibc, linked by GNU ld);
                    aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows;
-                   aarch64-linux-android, x86_64-linux-android, riscv64-linux-android, with
-                   the API level as clang reads it (aarch64-linux-android21): Android;
+                   aarch64-linux-android, x86_64-linux-android, riscv64-linux-android,
+                   armv7a-linux-androideabi (armeabi-v7a: the floats of the calls in the integer
+                   registers, softfp), i686-linux-android, with the API level as clang reads it
+                   (aarch64-linux-android21): Android;
                    x86_64-unknown-freebsd, aarch64-unknown-freebsd, riscv64-unknown-freebsd,
                    with the version of the release as clang reads it
                    (x86_64-unknown-freebsd15.1): FreeBSD
@@ -622,14 +624,15 @@ fn front_end(
 }
 
 /// What the optimizer made of the module of a unit: kept whole under the
-/// key of the unit and the level (the target is in the key), the module
+/// key of the unit, the level and the stack protector (the target is in
+/// the key), the module
 /// that the optimizer gets being the module the front-end makes of that
 /// unit for that target. A unit that did not change is not optimized
 /// again; one that did is optimized with the work kept of each function.
 const OPTIMIZED: &str = "c-optimized";
 
 fn optimize(c: &mut ryvex_c::Compiled, key: Option<&[u8]>, opts: &ryvex_c::Options, incremental: &mut Incremental) {
-    let level = [opts.opt as u8];
+    let level = [opts.opt as u8, opts.stack_protector as u8];
     if let Some(key) = key
         && let Some(bytes) = incremental.kept(OPTIMIZED, &[key, &level])
         && let Some(optimized) = decode_unit(&bytes)
@@ -657,6 +660,11 @@ fn encode_unit(c: &ryvex_c::Compiled) -> Vec<u8> {
         w.str(name);
         w.bool(*hidden);
     }
+    w.uint(c.frames.len() as u64);
+    for (name, holds) in &c.frames {
+        w.str(name);
+        w.bool(*holds == ryvex_c::Holds::Buffers);
+    }
     w.bytes
 }
 
@@ -673,7 +681,13 @@ fn decode_unit(bytes: &[u8]) -> Option<ryvex_c::Compiled> {
     for _ in 0..n {
         visibility.push((r.str().ok()?, r.bool().ok()?));
     }
-    r.at_end().then_some(ryvex_c::Compiled { module, variadic, visibility })
+    let n = r.count().ok()?;
+    let mut frames = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = r.str().ok()?;
+        frames.push((name, if r.bool().ok()? { ryvex_c::Holds::Buffers } else { ryvex_c::Holds::Arrays }));
+    }
+    r.at_end().then_some(ryvex_c::Compiled { module, variadic, visibility, frames })
 }
 
 /// The options of the preprocessor and the files it read for a unit, by

@@ -165,6 +165,7 @@ pub mod types;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};
 pub use pp::{builtin_headers, libc_headers};
+pub use ryvex_codegen::stack_protector::{Holds, Level as StackProtector};
 pub use ryvex_codegen::{Abi, Arch, Os, Target};
 pub use ryvex_opt::Level;
 
@@ -208,6 +209,10 @@ pub struct Options {
     pub abi: Abi,
     /// How much to optimize the module.
     pub opt: Level,
+    /// The functions given a stack protector once optimized
+    /// (`-fstack-protector-strong` and the others): none unless said, as
+    /// with clang, for Android too ([`ryvex_codegen::stack_protector`]).
+    pub stack_protector: StackProtector,
 }
 
 impl Default for Options {
@@ -225,6 +230,7 @@ impl Default for Options {
             os: Os::Linux,
             abi: Abi::Standard,
             opt: Level::O0,
+            stack_protector: StackProtector::Off,
         }
     }
 }
@@ -269,6 +275,10 @@ pub struct Compiled {
     /// for those of the default visibility. Sorted by name. What the
     /// command line says (`-fvisibility=hidden`) applies to the others.
     pub visibility: Vec<(String, bool)>,
+    /// The functions defined whose frame keeps what the stack protector
+    /// protects, with what it is ([`Holds`]; the others hold nothing).
+    /// Sorted by name.
+    pub frames: Vec<(String, Holds)>,
 }
 
 impl Compiled {
@@ -354,7 +364,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 1\0");
+        out.extend_from_slice(b"ryvex-c front-end 2\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         for t in &self.tokens {
@@ -507,6 +517,12 @@ fn preprocess_source(
         )));
     }
     let target = options.target();
+    if options.stack_protector != StackProtector::Off && ryvex_codegen::stack_protector::guard(target).is_none() {
+        return Err(Diagnostics::single(Diagnostic::new(
+            Severity::Error,
+            ryvex_codegen::stack_protector::refused(options.stack_protector, target),
+        )));
+    }
     let Some(conv) = abi::Conv::of(target) else {
         return Err(Diagnostics::single(Diagnostic::new(
             Severity::Error,
@@ -578,16 +594,35 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
     // those of the headers first, are not compiled further, and what only
     // they call is not asked of the C library.
     ryvex_opt::globaldce::run(&mut module);
+    let mut frames: Vec<(String, Holds)> = (unit.functions.iter().zip(&lines))
+        .filter(|(_, l)| l.holds != Holds::Nothing)
+        .map(|(f, l)| (f.name.to_string(), l.holds))
+        .collect();
+    frames.sort();
     let info = debug::of_unit(&unit, &map, &module, lines);
     let mut visibility: Vec<(String, bool)> = unit.visibility.iter().map(|(s, h)| (s.to_string(), *h)).collect();
     visibility.sort();
-    Ok((Compiled { module, variadic, visibility }, info))
+    Ok((Compiled { module, variadic, visibility, frames }, info))
 }
 
 /// The last step of [`compile_unit`]: the optimizer, at the level of the
-/// options, for their target.
+/// options, for their target, then the stack protector the options ask
+/// for (checked to be one of the target by [`preprocess_unit`]).
 pub fn optimize_unit(c: &mut Compiled, options: &Options) {
     ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
+    if ryvex_codegen::stack_protector::guard(options.target()).is_some() {
+        let holds = |name: &str| match c.frames.binary_search_by(|(f, _)| f.as_str().cmp(name)) {
+            Ok(i) => c.frames[i].1,
+            Err(_) => Holds::Nothing,
+        };
+        let protected = ryvex_codegen::stack_protector::protect_module(
+            &mut c.module,
+            options.target(),
+            options.stack_protector,
+            holds,
+        );
+        debug_assert!(protected.is_ok());
+    }
 }
 
 fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {

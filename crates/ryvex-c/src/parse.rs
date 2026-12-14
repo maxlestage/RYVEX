@@ -296,6 +296,9 @@ pub struct Parser {
     pos: usize,
     arch: Arch,
     os: Os,
+    /// Why the target has no thread-local variables (those of ELF on ARMv7
+    /// and i686 Android: [`ryvex_codegen::android::elf_tls_refused`]).
+    tls_refused: Option<String>,
     pub types: Types,
     scopes: Vec<Scope>,
     unit: Unit,
@@ -419,6 +422,7 @@ impl Parser {
                 quad: crate::abi::binary128_long_double(target) || crate::abi::x87_long_double(target),
                 x87: crate::abi::x87_long_double(target),
                 long_double_refused: crate::abi::long_double_refused(target),
+                soft_float: target.softfp(),
                 ..Types::default()
             },
             scopes: vec![Scope::default()],
@@ -435,6 +439,7 @@ impl Parser {
             eof: Token::eof(Loc::default()),
             pending_sizes: vec![],
             in_params: 0,
+            tls_refused: ryvex_codegen::android::elf_tls_refused(target),
         };
         p.eof.loc = end;
         // The names GCC and clang give the 128-bit integers.
@@ -1774,6 +1779,9 @@ impl Parser {
         if ty.is_void() {
             return err(loc, format!("variable '{name}' declared void"));
         }
+        if let Some(why) = self.tls_refused.as_ref().filter(|_| attrs.thread_local) {
+            return err(loc, format!("thread-local variable '{name}': {why}"));
+        }
         let linkage = if storage == Storage::Static { Linkage::Local } else { Linkage::Export };
         let has_init = self.is("=");
         let defines = has_init || storage != Storage::Extern;
@@ -2089,6 +2097,9 @@ impl Parser {
                 let sym = self.fresh(&format!("{fname}.{name}"));
                 if d.ty.is_void() {
                     return err(loc, format!("variable '{name}' declared void"));
+                }
+                if let Some(why) = self.tls_refused.as_ref().filter(|_| attrs.thread_local) {
+                    return err(loc, format!("thread-local variable '{name}': {why}"));
                 }
                 self.unit.globals.push(GlobalVar {
                     name: sym.clone(),

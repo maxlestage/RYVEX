@@ -111,6 +111,11 @@ pub enum Abi {
     Ilp32d,
     /// AAPCS-VFP, the hard-float EABI of ARMv7 Linux.
     AapcsVfp,
+    /// The base standard of AAPCS for every function, the floats in the
+    /// integer registers and on the stack: ARMv7 Android (`armeabi-v7a`,
+    /// clang's `-mfloat-abi=softfp`), whose IR keeps `float` and `double`
+    /// arguments for the backend to place so.
+    AapcsSoftfp,
 }
 
 impl Abi {
@@ -136,6 +141,7 @@ impl Abi {
             (Arch::Sparc64, Os::Linux) => Abi::V9,
             (Arch::I686, Os::Linux) => Abi::I386,
             (Arch::Riscv32, Os::Linux) => Abi::Ilp32d,
+            (Arch::Armv7, Os::Linux) if target.softfp() => Abi::AapcsSoftfp,
             (Arch::Armv7, Os::Linux) => Abi::AapcsVfp,
             _ => return None,
         })
@@ -183,7 +189,14 @@ impl Abi {
     /// The conventions of the targets of 32-bit pointers, placed by
     /// [`crate::abi32`].
     pub fn words32(self) -> bool {
-        matches!(self, Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp)
+        matches!(self, Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp | Abi::AapcsSoftfp)
+    }
+
+    /// Whether a function with these conventions follows the base standard
+    /// of ARMv7 (its floats as their bits in the integer registers): every
+    /// function on Android, those with `variadic` arguments on Linux.
+    pub fn arm_base(self, variadic: bool) -> bool {
+        self == Abi::AapcsSoftfp || (variadic && self == Abi::AapcsVfp)
     }
 
     /// Whether `va_list` is a pointer that walks 8-byte words.
@@ -548,7 +561,7 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
             Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64 | Abi::Lp64d => Pass::ByVal { size, stack: true },
             Abi::Elfv2 | Abi::N64 => Pass::ByVal { size, stack: false },
             Abi::Win64 | Abi::La64 | Abi::S390x | Abi::V9 => Pass::Copy { size, align: lay.align(t)? },
-            Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp => unreachable!("see abi32"),
+            Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp | Abi::AapcsSoftfp => unreachable!("see abi32"),
         });
     }
     let ty = lay.resolve(ty)?;

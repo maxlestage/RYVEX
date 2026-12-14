@@ -68,10 +68,18 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    unless __attribute__((visibility(\"default\"))) says otherwise
   -fno-common, -fcommon, -ffunction-sections, -fdata-sections,
   -fno-strict-aliasing, -fwrapv, -fno-strict-overflow (RYVEX's IR wraps and has no
-  type-based aliasing), -fno-omit-frame-pointer, -fstack-protector..., -fcf-protection...,
+  type-based aliasing), -fno-omit-frame-pointer, -fcf-protection...,
   -fstack-clash-protection, -fno-plt, -flto, -ffast-math, -fno-math-errno,
   -fexceptions, -funwind-tables, -fno-builtin, -fdiagnostics-..., -f...-prefix-map=...
-                   accepted with no effect (no stack canaries, no CET, no LTO)
+                   accepted with no effect (no CET, no LTO)
+  -fstack-protector, -fstack-protector-strong, -fstack-protector-all
+                   a canary in the frame of the functions with arrays (of char of 8
+                   bytes or more; -strong: any array, or a local whose address is
+                   taken; -all: every function), checked before they return,
+                   __stack_chk_fail called if it changed, as clang does, on Linux and
+                   Android for x86_64, i686, aarch64, riscv64 and armv7 (accepted with
+                   no effect elsewhere); -fno-stack-protector (the default, for
+                   Android too), -fstack-protector-explicit: none
   -ffreestanding   __STDC_HOSTED__ is 0
   -fsigned-char, -funsigned-char   accepted where the target's char is so
   -march=, -mtune=, -mcpu=   accepted: the code is the baseline of the architecture
@@ -505,11 +513,6 @@ const NO_EFFECT_F: &[&str] = &[
     "no-semantic-interposition",
     "ident",
     "no-ident",
-    "stack-protector",
-    "stack-protector-strong",
-    "stack-protector-all",
-    "stack-protector-explicit",
-    "no-stack-protector",
     "stack-clash-protection",
     "no-stack-clash-protection",
     "cf-protection",
@@ -801,6 +804,11 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     ));
                 }
             }
+            "-fstack-protector" => o.stack_protector = ryvex_c::StackProtector::Basic,
+            "-fstack-protector-strong" => o.stack_protector = ryvex_c::StackProtector::Strong,
+            "-fstack-protector-all" => o.stack_protector = ryvex_c::StackProtector::All,
+            // RYVEX reads no attribute `stack_protect`: no function asks.
+            "-fno-stack-protector" | "-fstack-protector-explicit" => o.stack_protector = ryvex_c::StackProtector::Off,
             _ if a.starts_with("-f") => {
                 let f = &a[2..];
                 if !NO_EFFECT_F.contains(&f) && !NO_EFFECT_F_PREFIX.iter().any(|p| f.starts_with(p)) {
@@ -817,6 +825,11 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         apply_standard(&mut line.opts, &std)?;
     }
     let target = line.opts.target();
+    // Where RYVEX knows of no canary, the stack protector is accepted with
+    // no effect, as before it had one.
+    if ryvex_codegen::stack_protector::guard(target).is_none() {
+        line.opts.stack_protector = ryvex_c::StackProtector::Off;
+    }
     line.sysroot.clone_from(&sysroot);
     if nostdinc {
         line.opts.system_include_dirs = Some(vec![]);
@@ -1039,7 +1052,10 @@ mod tests {
         assert_eq!(parse_target("aarch64-linux-android21").unwrap(), Target::android(Arch::Aarch64, 21));
         assert_eq!(parse_target("x86_64-unknown-linux-android").unwrap(), Target::android(Arch::X86_64, 0));
         assert_eq!(triple(Target::android(Arch::Aarch64, 35)), "aarch64-linux-android35");
-        assert!(parse_target("armv7a-linux-androideabi21").unwrap_err().contains("soft-float"));
+        assert_eq!(parse_target("armv7a-linux-androideabi21").unwrap(), Target::android(Arch::Armv7, 21));
+        assert!(parse_target("armv7a-linux-androideabi21").unwrap().softfp());
+        assert_eq!(parse_target("i686-linux-android24").unwrap(), Target::android(Arch::I686, 24));
+        assert!(parse_target("loongarch64-linux-android21").unwrap_err().contains("loongarch64"));
         assert!(parse_target("aarch64-linux-androidx").is_err());
         assert_eq!(parse_target("x86_64-unknown-freebsd15.1").unwrap(), Target::freebsd(Arch::X86_64, 15));
         assert_eq!(parse_target("amd64-freebsd").unwrap(), Target::freebsd(Arch::X86_64, 0));

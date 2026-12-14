@@ -43,8 +43,10 @@
 //! esp stays where the prologue puts it: the frame is addressed from it, and
 //! ebp is a register like the others. From esp up: the arguments of the
 //! calls the function makes, 16 bytes of temporary area (for the floats that
-//! go through the x87 unit), the slots, the spill slots; then the registers
-//! saved by `push`, the return address, the arguments.
+//! go through the x87 unit), the spill slots, the slots (an array that
+//! overflows reaches no spilled value, and the copy of the canary of the
+//! stack protector is above them); then the registers saved by `push`, the
+//! return address, the arguments.
 //!
 //! # Unwinding
 //!
@@ -190,22 +192,23 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
         .copied()
         .filter(|&r| alloc.written & (1 << r) != 0 || (dynamic && r == EBP) || (reads_got && r == EBX))
         .collect();
-    // From esp up: outgoing arguments, the temporary area, slots, spills.
+    // From esp up: outgoing arguments, the temporary area, spills, slots.
     let tmp = lowered.outgoing.next_multiple_of(16);
+    let spill_base = tmp + 16;
     // esp is aligned to 16 (and ebp, esp at the end of the prologue): a slot
     // aligned beyond has its address rounded in the bytes it keeps.
-    let mut off = tmp + 16;
-    let mut slot_offsets = vec![];
-    let mut slot_places = vec![];
-    for &(size, align) in &lowered.slots {
-        let place = overalign::place(size, align, 16);
+    // The copy of the canary of the stack protector is the last slot,
+    // nearest to the saved registers and the return address.
+    let mut off = spill_base + 8 * alloc.spill_slots;
+    let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
+    let mut slot_offsets = vec![0; slot_places.len()];
+    let values = ryvex_codegen::stack_protector::slot_values(&lowered.slot_values);
+    for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &values, true) {
+        let place = &slot_places[i];
         off = off.next_multiple_of(place.align);
-        slot_offsets.push(off);
-        slot_places.push(place);
+        slot_offsets[i] = off;
         off += place.bytes;
     }
-    let spill_base = off.next_multiple_of(8);
-    off = spill_base + 8 * alloc.spill_slots;
     // esp is aligned to 16 in the body: the return address and the saved
     // registers are above the frame.
     let above = 4 + 4 * saved.len() as u32;
@@ -285,7 +288,24 @@ impl Backend for I686 {
         // The functions of the `long double` of x87 the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, false));
+        // The canary of the stack protector, if it is read.
+        if ryvex_codegen::stack_protector::needs_guard_function(module) {
+            functions.push(stack_guard());
+        }
         Ok(Object { arch: Arch::I686, os: ryvex_codegen::Os::Linux, functions, data })
+    }
+}
+
+/// The canary of the stack protector in the block of the thread, where
+/// the C library keeps it (`mov eax, gs:0x14`, as clang reads it on Linux
+/// and Android): [`ryvex_codegen::stack_protector::GUARD_FUNCTION`].
+pub fn stack_guard() -> CompiledFunction {
+    CompiledFunction {
+        name: ryvex_codegen::stack_protector::GUARD_FUNCTION.into(),
+        linkage: Linkage::Local,
+        code: vec![0x65, 0xa1, 0x14, 0, 0, 0, 0xc3],
+        relocs: vec![],
+        align: 16,
     }
 }
 

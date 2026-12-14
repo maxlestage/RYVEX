@@ -1,7 +1,9 @@
 //! The ARMv7 backend of RYVEX: ARMv7-A in the A32 instruction set (words of
 //! 4 bytes, never Thumb), with the floats of VFPv3-D16, the AAPCS-VFP
 //! calling convention of the hard-float EABI, ELF32 objects and static Linux
-//! executables without any other tool.
+//! executables without any other tool. [`Armv7Softfp`] is the same code with
+//! the soft-float convention of Android (`armeabi-v7a`): floats cross calls
+//! in the core registers, as the integers of their bits.
 //!
 //! # What the code needs of the processor
 //!
@@ -96,6 +98,14 @@ use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
 
 pub struct Armv7;
 
+/// The backend of ARMv7 with the convention of soft float that Android has
+/// (`armeabi-v7a`, clang's `-mfloat-abi=softfp` for
+/// `armv7a-linux-androideabi`): the same code as [`Armv7`], with VFP, but
+/// each float an argument or a result is passed as the integer of its bits,
+/// in the core registers and on the stack, as the base standard of the
+/// AAPCS has them (see [`lower`]).
+pub struct Armv7Softfp;
+
 /// The names of the functions of [`ryvex_codegen::int64`] on ARMv7.
 pub const NAMES: Names = Names {
     udivmod: "__ryvex_armv7_udivmod",
@@ -149,7 +159,12 @@ impl RegInfo for Regs {
 /// [`Armv7`] adds to the object of the module (a function compiled alone
 /// must find it elsewhere).
 pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
-    Ok(compile(f, false, &|_| false)?.0)
+    Ok(compile(f, false, &|_| false, false)?.0)
+}
+
+/// [`compile_function`], in the soft-float convention of [`Armv7Softfp`].
+pub fn compile_function_softfp(f: &Function) -> Result<CompiledFunction> {
+    Ok(compile(f, false, &|_| false, true)?.0)
 }
 
 /// Compiles one function; also gives what the unwinder needs to know of it:
@@ -164,15 +179,19 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// instruction (`R_ARM_MOVW_PREL_NC`, `R_ARM_MOVT_PREL`). Calls stay
 /// `R_ARM_CALL`, which the linker sends through the PLT; nothing is kept
 /// in a register for them.
-fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+///
+/// `soft`: the convention of soft float ([`Armv7Softfp`]).
+fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
     }
     // See [`lower::result_locs`].
-    ryvex_codegen::results::refuse(f, "ARMv7", |types, _| lower::result_locs(types).is_some())?;
+    ryvex_codegen::results::refuse(f, "ARMv7", |types, _| {
+        lower::result_locs(&if soft { lower::in_core_registers(types) } else { types.to_vec() }).is_some()
+    })?;
     let prepared = Prepared::new(f);
-    let mut lowered = lower::lower(&prepared);
+    let mut lowered = lower::lower(&prepared, soft);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
             && pic
@@ -196,15 +215,17 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| named & (1 << r) != 0).collect();
     // fp is aligned to 8, as the stack is: a slot aligned beyond has its
     // address rounded in the bytes it keeps.
+    // The copy of the canary of the stack protector is the first below
+    // them, above the other slots.
     let mut off = -8 * saved.len() as i32;
-    let mut slot_offsets = vec![];
-    let mut slot_places = vec![];
-    for &(size, align) in &lowered.slots {
-        let place = overalign::place(size, align, 8);
+    let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 8)).collect();
+    let mut slot_offsets = vec![0; slot_places.len()];
+    let values = ryvex_codegen::stack_protector::slot_values(&lowered.slot_values);
+    for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &values, false) {
+        let place = &slot_places[i];
         off -= place.bytes as i32;
         off &= !(place.align as i32 - 1);
-        slot_offsets.push(off);
-        slot_places.push(place);
+        slot_offsets[i] = off;
     }
     off &= !7;
     let spill_base = off;
@@ -327,37 +348,53 @@ pub fn with_helpers(module: &Module) -> Option<Module> {
     NAMES.add_to(module, &needed)
 }
 
+/// The object of a module: after the functions of the module, the
+/// functions of [`ryvex_codegen::int64`] they call. The memory functions of
+/// the C library are called with the size of 32 bits it takes
+/// ([`ryvex_codegen::runtime::narrow_sizes`]). After the data of the module
+/// come the unwinding tables of its functions (see
+/// [`ryvex_codegen::unwind`]). `soft`: the convention of soft float.
+fn compile_module(module: &Module, soft: bool) -> Result<Object> {
+    let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
+    let module = narrowed.as_ref().unwrap_or(module);
+    let with = with_helpers(module);
+    let module = with.as_ref().unwrap_or(module);
+    // The code of each function is kept between builds: it reads the
+    // function alone, as the narrowing of the sizes and the helpers made it.
+    let reuse = ryvex_codegen::reuse::Reuse::new(module, if soft { "armv7-linux-softfp" } else { "armv7-linux" });
+    let pic = ryvex_codegen::pic::current().model.is_relocatable();
+    let got = ryvex_codegen::pic::through_got_of(module);
+    let (functions, unwind): (Vec<_>, Vec<_>) = module
+        .functions
+        .iter()
+        .map(|f| reuse.unwinding(f, || compile(f, pic, &got, soft)))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .unzip();
+    let mut data = module.data.clone();
+    data.extend(ryvex_codegen::unwind::tables(Arch::Armv7, &functions, &unwind)?);
+    Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data })
+}
+
 impl Backend for Armv7 {
     fn arch(&self) -> Arch {
         Arch::Armv7
     }
 
-    /// The object has, after the functions of the module, the functions of
-    /// [`ryvex_codegen::int64`] they call. The memory functions of the C
-    /// library are called with the size of 32 bits it takes
-    /// ([`ryvex_codegen::runtime::narrow_sizes`]). After the data of the
-    /// module come the unwinding tables of its functions (see
-    /// [`ryvex_codegen::unwind`]).
+    /// See [`compile_module`].
     fn compile(&self, module: &Module) -> Result<Object> {
-        let narrowed = ryvex_codegen::runtime::narrow_sizes(module);
-        let module = narrowed.as_ref().unwrap_or(module);
-        let with = with_helpers(module);
-        let module = with.as_ref().unwrap_or(module);
-        // The code of each function is kept between builds: it reads the
-        // function alone, as the narrowing of the sizes and the helpers made it.
-        let reuse = ryvex_codegen::reuse::Reuse::new(module, "armv7-linux");
-        let pic = ryvex_codegen::pic::current().model.is_relocatable();
-        let got = ryvex_codegen::pic::through_got_of(module);
-        let (functions, unwind): (Vec<_>, Vec<_>) = module
-            .functions
-            .iter()
-            .map(|f| reuse.unwinding(f, || compile(f, pic, &got)))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .unzip();
-        let mut data = module.data.clone();
-        data.extend(ryvex_codegen::unwind::tables(Arch::Armv7, &functions, &unwind)?);
-        Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data })
+        compile_module(module, false)
+    }
+}
+
+impl Backend for Armv7Softfp {
+    fn arch(&self) -> Arch {
+        Arch::Armv7
+    }
+
+    /// As [`Armv7`] compiles it, in the convention of soft float.
+    fn compile(&self, module: &Module) -> Result<Object> {
+        compile_module(module, true)
     }
 }
 
@@ -525,7 +562,7 @@ b4:
     fn calls_and_landing_blocks() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile(&f, false, &|_| false).unwrap();
+        let (compiled, u) = compile(&f, false, &|_| false, false).unwrap();
         // @first, @second, __cxa_end_cleanup.
         assert_eq!(u.calls.len(), 3);
         for c in &u.calls {

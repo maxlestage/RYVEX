@@ -73,6 +73,14 @@ pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFuncti
     CompiledFunction { relocs, ..function(name, code) }
 }
 
+/// The canary of the stack protector, where the C library keeps it, in the
+/// block of the thread (`mov rax, fs:0x28`, as clang reads it on Linux and
+/// Android): [`ryvex_codegen::stack_protector::GUARD_FUNCTION`].
+pub fn stack_guard() -> CompiledFunction {
+    let code = vec![0x64, 0x48, 0x8b, 0x04, 0x25, 0x28, 0, 0, 0, RET];
+    function(ryvex_codegen::stack_protector::GUARD_FUNCTION, code)
+}
+
 /// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
 /// code compiled on this thread ([`ryvex_codegen::pic`]).
 pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {

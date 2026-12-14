@@ -131,14 +131,16 @@ fn compile_function_unwind(
     let spill_base = outgoing;
     // sp is aligned to 16 (and x29, `size` bytes above it): a slot aligned
     // beyond has its address rounded in the bytes it keeps.
+    // The copy of the canary of the stack protector is the last, nearest
+    // to them.
     let mut off = spill_base + 8 * alloc.spill_slots;
-    let mut slot_offsets = vec![];
-    let mut slot_places = vec![];
-    for &(size, align) in &lowered.slots {
-        let place = overalign::place(size, align, 16);
+    let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
+    let mut slot_offsets = vec![0; slot_places.len()];
+    let values = ryvex_codegen::stack_protector::slot_values(&lowered.slot_values);
+    for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &values, true) {
+        let place = &slot_places[i];
         off = off.next_multiple_of(place.align);
-        slot_offsets.push(off);
-        slot_places.push(place);
+        slot_offsets[i] = off;
         off += place.bytes;
     }
     let save_base = off.next_multiple_of(8);
@@ -395,6 +397,10 @@ impl Backend for A64 {
         }
         // The addresses of the thread-local variables it reaches.
         functions.extend(helpers::tls_functions(module));
+        // The canary of the stack protector, if it is read.
+        if ryvex_codegen::stack_protector::needs_guard_function(module) {
+            functions.push(helpers::stack_guard());
+        }
         Ok(Object { arch: Arch::Aarch64, os: Os::Linux, functions, data })
     }
 

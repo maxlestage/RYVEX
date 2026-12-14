@@ -39,7 +39,7 @@
 //! skipped too, but fail when `CI` is set: a test that passes there has
 //! run.
 
-use ryvex_c::{Arch, Level, Options, Target};
+use ryvex_c::{Arch, Level, Options, StackProtector, Target};
 use ryvex_codegen::android::Ndk;
 use ryvex_codegen::{Backend, elf, pic};
 use std::collections::BTreeSet;
@@ -125,11 +125,14 @@ impl Android {
         };
         let target = Target::android(arch, api);
         let ndk = Ndk { target, ..ndk };
-        let native = arch == Arch::X86_64 && cfg!(all(target_arch = "x86_64", target_os = "linux"));
+        let native =
+            matches!(arch, Arch::X86_64 | Arch::I686) && cfg!(all(target_arch = "x86_64", target_os = "linux"));
         let qemu = match arch {
             _ if native => None,
             Arch::Aarch64 => Some("qemu-aarch64"),
             Arch::Riscv64 => Some("qemu-riscv64"),
+            Arch::Armv7 => Some("qemu-arm"),
+            Arch::I686 => Some("qemu-i386"),
             _ => Some("qemu-x86_64"),
         };
         if let Some(q) = qemu
@@ -165,7 +168,20 @@ impl Android {
     /// [`Android::by_ryvex`], for an executable (`Pie`) or a shared library
     /// (`Pic`).
     fn by_ryvex_for(&self, path: &Path, level: Level, defines: &[&str], model: pic::Model) -> Result<Vec<u8>, String> {
+        self.by_ryvex_with(path, level, defines, model, StackProtector::Off)
+    }
+
+    /// [`Android::by_ryvex_for`], with a stack protector.
+    fn by_ryvex_with(
+        &self,
+        path: &Path,
+        level: Level,
+        defines: &[&str],
+        model: pic::Model,
+        stack_protector: StackProtector,
+    ) -> Result<Vec<u8>, String> {
         let mut options = Options::for_target(self.target, level);
+        options.stack_protector = stack_protector;
         for d in defines {
             options.define(d);
         }
@@ -175,6 +191,10 @@ impl Android {
             let object = match self.target.arch {
                 Arch::X86_64 => ryvex_x64::X64.compile(&c.module),
                 Arch::Aarch64 => ryvex_a64::A64.compile(&c.module),
+                // `armeabi-v7a`: the floats of the calls in the integer
+                // registers.
+                Arch::Armv7 => ryvex_armv7::Armv7Softfp.compile(&c.module),
+                Arch::I686 => ryvex_x86::I686.compile(&c.module),
                 _ => ryvex_rv64::Rv64.compile(&c.module),
             }
             .map_err(|e| format!("{}: backend: {e}", path.display()))?;
@@ -281,6 +301,16 @@ fn programs() -> Vec<PathBuf> {
 /// `open_memstream` (23), `glob` (28). They are compiled for that level.
 const LATER: &[(&str, u16)] = &[("externs", 23), ("json", 23), ("gnu_attributes", 28)];
 
+/// The programs left out on ARMv7 and i686, whose `long` has 32 bits, and
+/// why: what they print there is undefined, or clang refuses them.
+const NOT_FOR_ILP32: &[(&str, &str)] = &[
+    ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
+    ("int_arith.c", "shifts a long by more than its 32 bits: any result is right"),
+    ("sieve.c", "shifts an unsigned long by up to 63 bits: any result is right"),
+    ("int128_arith.c", "uses __int128, which clang does not have on these targets"),
+    ("int128.c", "uses __int128, which clang does not have on these targets"),
+];
+
 /// A program by the clang of the NDK, then by ryvex-c at -O0 and -O2: the
 /// same output and status.
 fn check_program(a: &Android, path: &Path, dir: &TempDir) -> Result<(), String> {
@@ -309,7 +339,9 @@ fn check_program(a: &Android, path: &Path, dir: &TempDir) -> Result<(), String> 
 fn c_programs(arch: Arch) {
     let Some(a) = Android::find(arch) else { return };
     let dir = TempDir::new(&format!("programs-{}", arch.name()));
-    let programs = programs();
+    let ilp32 = matches!(arch, Arch::Armv7 | Arch::I686);
+    let mut programs = programs();
+    programs.retain(|p| !ilp32 || !NOT_FOR_ILP32.iter().any(|(name, _)| p.file_name().is_some_and(|f| f == *name)));
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(4);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(vec![]);
@@ -349,6 +381,16 @@ fn c_programs_for_x86_64_android() {
 #[test]
 fn c_programs_for_riscv64_android() {
     c_programs(Arch::Riscv64);
+}
+
+#[test]
+fn c_programs_for_armv7_android() {
+    c_programs(Arch::Armv7);
+}
+
+#[test]
+fn c_programs_for_i686_android() {
+    c_programs(Arch::I686);
 }
 
 /// The two sides of a file, each by either compiler, with
@@ -417,9 +459,14 @@ fn calling_convention(arch: Arch) {
         // RYVEX refuses some of the structures of a `long double` by
         // value of these files on RISC-V 64 and x86-64, as on Linux; those
         // of 16 bytes aligned to 16 are a matter of AArch64.
+        // ARMv7 and i686 have no `__int128` (which the files of `long
+        // double` use too), a `long double` that is a `double` on Android,
+        // and RYVEX refuses vectors in the calls of other modules there.
+        let bits32 = matches!(arch, Arch::Armv7 | Arch::I686);
         let skip = match file {
-            "long_double_records.c" => arch == Arch::Riscv64,
+            "long_double_records.c" => arch == Arch::Riscv64 || bits32,
             "aligned_records.c" => arch != Arch::Aarch64,
+            "int128.c" | "long_double.c" | "vectors.c" => bits32,
             _ => false,
         };
         if skip {
@@ -447,6 +494,16 @@ fn ryvex_c_and_the_ndk_call_each_other_on_x86_64_android() {
 #[test]
 fn ryvex_c_and_the_ndk_call_each_other_on_riscv64_android() {
     calling_convention(Arch::Riscv64);
+}
+
+#[test]
+fn ryvex_c_and_the_ndk_call_each_other_on_armv7_android() {
+    calling_convention(Arch::Armv7);
+}
+
+#[test]
+fn ryvex_c_and_the_ndk_call_each_other_on_i686_android() {
+    calling_convention(Arch::I686);
 }
 
 /// `_Thread_local` between the two compilers, at the oldest API level
@@ -609,10 +666,38 @@ fn thread_locals_of_riscv64_android_are_those_of_elf() {
     thread_locals(Arch::Riscv64, 35);
 }
 
+#[test]
+fn thread_locals_of_armv7_android_are_emulated_as_clang_does() {
+    thread_locals(Arch::Armv7, 21);
+}
+
+#[test]
+fn thread_locals_of_i686_android_are_emulated_as_clang_does() {
+    thread_locals(Arch::I686, 21);
+}
+
+/// From API level 29 on, the thread-local variables of ARMv7 and i686 are
+/// those of ELF, which RYVEX does not compile there: refused, with what to
+/// do.
+#[test]
+fn thread_locals_of_armv7_and_i686_android_29_are_refused() {
+    for arch in [Arch::Armv7, Arch::I686] {
+        let options = Options::for_target(Target::android(arch, 29), Level::O0);
+        let source =
+            "_Thread_local int counter = 7;\nint get(void) { static _Thread_local int n; return ++n + counter; }\n";
+        let e = ryvex_c::compile_str("t.c", source, &options).expect_err("refused").to_string();
+        assert!(e.contains("counter") && e.contains("below 29"), "{}: {e}", arch.name());
+        let local = "int get(void) { static _Thread_local int n; return ++n; }\n";
+        let e = ryvex_c::compile_str("t.c", local, &options).expect_err("refused").to_string();
+        assert!(e.contains("'n'") && e.contains("below 29"), "{}: {e}", arch.name());
+        assert!(ryvex_c::compile_str("t.c", local, &Options::for_target(Target::android(arch, 28), Level::O0)).is_ok());
+    }
+}
+
 /// The predefined macros and the types of Android, as clang has them.
 #[test]
 fn the_macros_and_types_of_android() {
-    for arch in [Arch::Aarch64, Arch::X86_64, Arch::Riscv64] {
+    for arch in [Arch::Aarch64, Arch::X86_64, Arch::Riscv64, Arch::Armv7, Arch::I686] {
         let Some(a) = Android::find(arch) else { continue };
         let dir = TempDir::new(&format!("macros-{}", arch.name()));
         let path = dir.path("macros.c");
@@ -631,7 +716,119 @@ fn the_macros_and_types_of_android() {
         let object = a.by_ryvex(&path, Level::O0, &[]).unwrap();
         let got = a.run_objects(&[&object], &dir, "ryvex").unwrap();
         assert_eq!(got, wanted, "{}", a.name());
-        assert!(wanted.0.starts_with(&format!("1 {} 1 2 1\n16 113 4\n", a.target.android_api().unwrap())));
+        // `long double` is binary128 on the 64-bit architectures, a
+        // `double` on ARMv7 and i686.
+        let long_double = if matches!(arch, Arch::Armv7 | Arch::I686) { "8 53" } else { "16 113" };
+        let api = a.target.android_api().unwrap();
+        assert!(wanted.0.starts_with(&format!("1 {api} 1 2 1\n{long_double} 4\n")), "{}: {}", a.name(), wanted.0);
         eprintln!("{}: {}", a.name(), wanted.0.replace('\n', " | "));
     }
+}
+
+/// The functions of `android/stack_protector.c`.
+const GUARDED: &[&str] = &[
+    "keep",
+    "scalars",
+    "char_buffer",
+    "small_chars",
+    "int_array",
+    "struct_buffer",
+    "address_taken",
+    "from_alloca",
+    "variable_length",
+    "smash",
+    "main",
+];
+
+impl Android {
+    /// The functions of [`GUARDED`] an object has that call
+    /// `__stack_chk_fail`, by the listing of `llvm-objdump -dr`.
+    fn guarded(&self, object: &[u8], dir: &TempDir, name: &str) -> BTreeSet<String> {
+        let p = dir.path(name);
+        std::fs::write(&p, object).unwrap();
+        let out = Command::new(self.ndk.toolchain.join("bin/llvm-objdump")).arg("-dr").arg(&p).output().unwrap();
+        assert!(out.status.success(), "llvm-objdump {}: {}", p.display(), String::from_utf8_lossy(&out.stderr));
+        let mut function = String::new();
+        let mut out_set = BTreeSet::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            // Local labels (`.Lpcrel_hi1` on RISC-V) are in the function.
+            if let Some((_, label)) = line.strip_suffix(">:").and_then(|l| l.split_once(" <"))
+                && !label.starts_with('.')
+            {
+                function = label.to_string();
+            } else if line.contains("__stack_chk_fail") && GUARDED.contains(&function.as_str()) {
+                out_set.insert(function.clone());
+            }
+        }
+        out_set
+    }
+}
+
+/// The stack protector (`-fstack-protector`, `-strong`, `-all`): the
+/// functions of `android/stack_protector.c` that ryvex-c (-O0, -O2)
+/// protects at each level are those clang protects (-O0, -O2), and the
+/// program prints what clang's prints, and with an array that overflows
+/// stops as clang's does (`__stack_chk_fail`, which aborts), each side by
+/// either compiler.
+fn stack_protector(arch: Arch) {
+    let Some(a) = Android::find(arch) else { return };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/android/stack_protector.c");
+    let dir = TempDir::new(&format!("stack-protector-{}", arch.name()));
+    let mut lines = vec![];
+    for level in [StackProtector::Basic, StackProtector::Strong, StackProtector::All] {
+        let flag = level.option();
+        let clang = |o: &str| a.guarded(&a.by_clang_with(&path, &[], &[o, flag], &dir), &dir, "clang.o");
+        let wanted = clang("-O2");
+        assert_eq!(clang("-O0"), wanted, "{} {flag}: clang at -O0 and -O2", a.name());
+        assert!(wanted.contains("char_buffer") && !wanted.contains("scalars") || level == StackProtector::All);
+        for opt in [Level::O0, Level::O2] {
+            let object = a.by_ryvex_with(&path, opt, &[], pic::Model::Pie, level).unwrap();
+            let got = a.guarded(&object, &dir, "ryvex.o");
+            assert_eq!(got, wanted, "{} {flag} {opt:?}: the functions protected", a.name());
+        }
+        lines.push(format!("{flag}: {}", wanted.len()));
+    }
+    let level = StackProtector::Strong;
+    for overflow in [false, true] {
+        let defines: &[&str] = if overflow { &["OVERFLOW"] } else { &[] };
+        let by_clang = a.by_clang_with(&path, defines, &["-O2", level.option()], &dir);
+        let wanted = a.run_objects(&[&by_clang], &dir, "clang").unwrap();
+        assert_eq!(wanted.0.lines().count(), if overflow { 3 } else { 4 }, "{}: {wanted:?}", a.name());
+        assert_eq!(wanted.1 != 0, overflow, "{}: {wanted:?}", a.name());
+        for opt in [Level::O0, Level::O2] {
+            let object = a.by_ryvex_with(&path, opt, defines, pic::Model::Pie, level).unwrap();
+            let got = a.run_objects(&[&object], &dir, &format!("ryvex-{opt:?}")).unwrap();
+            assert_eq!(got, wanted, "{} {opt:?}, overflow {overflow}", a.name());
+        }
+    }
+    eprintln!(
+        "{}: the functions protected as clang's ({}), the overflow stopped as clang stops it",
+        a.name(),
+        lines.join(", ")
+    );
+}
+
+#[test]
+fn the_stack_protector_of_aarch64_android_is_clang_s() {
+    stack_protector(Arch::Aarch64);
+}
+
+#[test]
+fn the_stack_protector_of_x86_64_android_is_clang_s() {
+    stack_protector(Arch::X86_64);
+}
+
+#[test]
+fn the_stack_protector_of_riscv64_android_is_clang_s() {
+    stack_protector(Arch::Riscv64);
+}
+
+#[test]
+fn the_stack_protector_of_armv7_android_is_clang_s() {
+    stack_protector(Arch::Armv7);
+}
+
+#[test]
+fn the_stack_protector_of_i686_android_is_clang_s() {
+    stack_protector(Arch::I686);
 }

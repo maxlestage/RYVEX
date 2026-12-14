@@ -1,0 +1,417 @@
+//! The stack protector of GCC and clang (`-fstack-protector`,
+//! `-fstack-protector-strong`, `-fstack-protector-all`): a function that
+//! keeps arrays in its frame, or locals whose address it gives away, copies
+//! a value the C library chose at random, the canary, into its frame,
+//! between its locals and what it saved; before it returns, it compares the
+//! copy with the canary and calls `__stack_chk_fail` (of the C library,
+//! which stops the program) when they differ: an overflow of one of its
+//! arrays that reaches the return address wrote over the copy first.
+//!
+//! The canary is where the C library keeps it, as clang reads it
+//! ([`guard`]):
+//!
+//! - in the block of the running thread, at `fs:0x28` on x86-64 and
+//!   `gs:0x14` on i686 (Linux and Android), at 0x28 bytes from `tpidr_el0`
+//!   on AArch64 Android and 0x18 bytes below `tp` on RISC-V 64 Android
+//!   (the slot `TLS_SLOT_STACK_GUARD` of bionic): the function the module
+//!   calls for it, [`GUARD_FUNCTION`], is written by the backend in machine
+//!   code and added to the object (the `helpers` of `ryvex_x64`,
+//!   `ryvex_x86`, `ryvex_a64` and `ryvex_rv64`), as the accesses of
+//!   [`crate::tls`] are;
+//! - elsewhere in the variable `__stack_chk_guard` of the C library
+//!   (AArch64 and RISC-V 64 Linux, ARMv7 Linux and Android), read through
+//!   the global offset table in code of position, as any variable of
+//!   another module.
+//!
+//! [`protect`] adds the check to a function of the IR, after the optimizer
+//! (which would keep the copy in a register): a slot for the copy, the
+//! canary stored in it at the entry, and before each `ret` the canary read
+//! again and compared with the copy. The backends place that slot
+//! ([`guard_slot`]) above the other slots of the frame, nearest to the
+//! registers saved and the return address, as clang does.
+//!
+//! Which functions are protected is what each level of clang protects
+//! ([`Level::protects`]), from what the front-end knows of the function
+//! ([`Holds`]): with `-fstack-protector`, those with an array of `char` of
+//! 8 bytes or more (in a structure too) or memory taken from the stack
+//! when the program runs (`alloca`, an array of variable length); with
+//! `-fstack-protector-strong`, also those with any array, a structure with
+//! an array, or a local whose address is taken; with
+//! `-fstack-protector-all`, every function. As clang decides it once the
+//! code is optimized, a function whose locals the optimizer removed (none
+//! of its slots is left) is not protected, but with `-all`.
+
+use crate::{Arch, Os, Target};
+use ryvex_ir::{Block, Function, ICond, Inst, Module, Term, Type, Value};
+
+/// The function of the C library a check that fails calls: it does not
+/// return.
+pub const FAIL: &str = "__stack_chk_fail";
+
+/// The variable of the C library that holds the canary, where it is not in
+/// the block of the thread ([`Guard::Global`]).
+pub const GUARD_SYMBOL: &str = "__stack_chk_guard";
+
+/// The function a module calls for the canary, where it is in the block of
+/// the thread ([`Guard::Thread`]): `__ryvex_stack_guard() -> i64` (`i32` on
+/// i686), which the backend adds to the object.
+pub const GUARD_FUNCTION: &str = "__ryvex_stack_guard";
+
+/// What is protected: the options of GCC and clang.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Level {
+    /// `-fno-stack-protector`, the default (clang's, the NDK's clang too:
+    /// the build systems of the NDK add `-fstack-protector-strong`).
+    #[default]
+    Off,
+    /// `-fstack-protector`.
+    Basic,
+    /// `-fstack-protector-strong`.
+    Strong,
+    /// `-fstack-protector-all`.
+    All,
+}
+
+impl Level {
+    /// The option of the command line.
+    pub fn option(self) -> &'static str {
+        match self {
+            Level::Off => "-fno-stack-protector",
+            Level::Basic => "-fstack-protector",
+            Level::Strong => "-fstack-protector-strong",
+            Level::All => "-fstack-protector-all",
+        }
+    }
+
+    /// Whether a function that holds `what` is protected at this level.
+    pub fn protects(self, what: Holds) -> bool {
+        match self {
+            Level::Off => false,
+            Level::Basic => what == Holds::Buffers,
+            Level::Strong => what != Holds::Nothing,
+            Level::All => true,
+        }
+    }
+}
+
+/// What a function keeps in its frame that the levels protect, as the
+/// front-end sees it in its source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Holds {
+    /// Nothing: only `-fstack-protector-all` protects it.
+    #[default]
+    Nothing,
+    /// An array (of any type and size, or in a structure), or a local
+    /// whose address is taken: `-fstack-protector-strong`.
+    Arrays,
+    /// An array of `char` of 8 bytes or more (in a structure too), or
+    /// memory taken from the stack when it runs: every level.
+    Buffers,
+}
+
+/// Where a target keeps the canary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guard {
+    /// In the block of the running thread: read by [`GUARD_FUNCTION`].
+    Thread,
+    /// In the variable [`GUARD_SYMBOL`].
+    Global,
+}
+
+/// Where the canary of a target is, as clang reads it; `None` where RYVEX
+/// has no stack protector (the targets but Linux and Android on x86-64,
+/// i686, AArch64, RISC-V 64 and ARMv7).
+pub fn guard(target: Target) -> Option<Guard> {
+    if target.os != Os::Linux {
+        return None;
+    }
+    match target.arch {
+        Arch::X86_64 | Arch::I686 => Some(Guard::Thread),
+        Arch::Aarch64 | Arch::Riscv64 if target.is_android() => Some(Guard::Thread),
+        Arch::Aarch64 | Arch::Riscv64 | Arch::Armv7 => Some(Guard::Global),
+        _ => None,
+    }
+}
+
+/// The integer of the size of an address of the target: the type of the
+/// canary.
+fn word(target: Target) -> Type {
+    if target.arch.pointer_bits() == 32 { Type::I32 } else { Type::I64 }
+}
+
+/// Reads the canary into the function (the instruction, in no block yet).
+fn read_canary(f: &mut Function, guard: Guard, t: Type) -> Vec<Value> {
+    match guard {
+        Guard::Thread => vec![f.add_inst(Inst::Call(GUARD_FUNCTION.into(), vec![], false), Some(t))],
+        Guard::Global => {
+            let addr = f.add_inst(Inst::Addr(GUARD_SYMBOL.into()), Some(Type::Ptr));
+            vec![addr, f.add_inst(Inst::Load(addr, 0), Some(t))]
+        }
+    }
+}
+
+/// Adds the check of the canary to a function that has a body: the copy in
+/// a slot of its own at the entry, compared before each `ret` with the
+/// canary read again; [`FAIL`] is called when they differ. Nothing for a
+/// target without [`guard`].
+pub fn protect(f: &mut Function, target: Target) {
+    let Some(guard) = guard(target) else { return };
+    if f.blocks.is_empty() || guard_slot(f).is_some() {
+        return;
+    }
+    let t = word(target);
+    let bytes = t.bytes();
+    let slot = f.add_inst(Inst::Slot { size: bytes, align: bytes }, Some(Type::Ptr));
+    let mut entry = read_canary(f, guard, t);
+    let canary = *entry.last().expect("the canary");
+    entry.insert(0, slot);
+    entry.push(f.add_inst(Inst::Store(canary, slot, 0), None));
+    // After the phis and the parameters.
+    let first = f.blocks[0]
+        .insts
+        .iter()
+        .position(|&v| !matches!(f.inst(v), Inst::Phi(_) | Inst::Param(_)))
+        .unwrap_or(f.blocks[0].insts.len());
+    f.blocks[0].insts.splice(first..first, entry);
+    let returns: Vec<Block> = f.block_ids().filter(|&b| matches!(f.block(b).term, Term::Ret(_))).collect();
+    if returns.is_empty() {
+        return;
+    }
+    let fail = f.add_block();
+    let call = f.add_inst(Inst::Call(FAIL.into(), vec![], false), None);
+    f.block_mut(fail).insts.push(call);
+    for b in returns {
+        // The `ret` and the results it sets move to a block of their own,
+        // which the check goes to.
+        let ok = f.add_block();
+        let term = std::mem::replace(&mut f.block_mut(b).term, Term::Trap);
+        let insts = std::mem::take(&mut f.block_mut(b).insts);
+        let (extra, kept): (Vec<Value>, Vec<Value>) =
+            insts.into_iter().partition(|&v| matches!(f.inst(v), Inst::RetExtra(..)));
+        f.block_mut(ok).insts = extra;
+        f.block_mut(ok).term = term;
+        let mut check = read_canary(f, guard, t);
+        let now = *check.last().expect("the canary");
+        let copy = f.add_inst(Inst::Load(slot, 0), Some(t));
+        let differ = f.add_inst(Inst::Icmp(ICond::Ne, now, copy), Some(Type::I8));
+        check.extend([copy, differ]);
+        let block = f.block_mut(b);
+        block.insts = kept;
+        block.insts.extend(check);
+        block.term = Term::Br(differ, fail, ok);
+    }
+}
+
+/// The slot of the copy of the canary in a function [`protect`] checked,
+/// if it is one: the slot the entry block stores the canary into. The
+/// backends place it above the others.
+pub fn guard_slot(f: &Function) -> Option<Value> {
+    let entry = f.blocks.first()?;
+    entry.insts.iter().find_map(|&v| {
+        let Inst::Store(value, slot, 0) = *f.inst(v) else { return None };
+        if !matches!(f.inst(slot), Inst::Slot { .. }) {
+            return None;
+        }
+        let canary = match f.inst(value) {
+            Inst::Call(name, args, _) => name == GUARD_FUNCTION && args.is_empty(),
+            Inst::Load(addr, 0) => matches!(f.inst(*addr), Inst::Addr(s) if s == GUARD_SYMBOL),
+            _ => false,
+        };
+        canary.then_some(slot)
+    })
+}
+
+/// The order in which a backend places the slots of a function, by their
+/// indices among `slots` (the values of its `slot` instructions, in the
+/// order it lowered them): their order, but the copy of the canary
+/// ([`guard_slot`]) first, which a backend that places them from its saved
+/// registers down puts nearest to them. `last`: that copy last, for a
+/// backend that places them up to its saved registers.
+pub fn slot_order(f: &Function, slots: &[Value], last: bool) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..slots.len()).collect();
+    if let Some(at) = guard_slot(f).and_then(|g| slots.iter().position(|&s| s == g)) {
+        order.retain(|&i| i != at);
+        if last {
+            order.push(at);
+        } else {
+            order.insert(0, at);
+        }
+    }
+    order
+}
+
+/// The values of the slots of a function by their indices, from the pairs
+/// (index, value) a backend records as it lowers them.
+pub fn slot_values(pairs: &[(u32, Value)]) -> Vec<Value> {
+    let mut out = vec![Value(u32::MAX); pairs.len()];
+    for &(k, v) in pairs {
+        if let Some(at) = out.get_mut(k as usize) {
+            *at = v;
+        }
+    }
+    out
+}
+
+/// Whether a module calls [`GUARD_FUNCTION`] and does not define it: the
+/// backend adds it.
+pub fn needs_guard_function(module: &Module) -> bool {
+    !module.defines(GUARD_FUNCTION)
+        && module
+            .functions
+            .iter()
+            .flat_map(|f| f.insts.iter())
+            .any(|i| matches!(&i.inst, Inst::Call(name, ..) if name == GUARD_FUNCTION))
+}
+
+/// Why a level other than [`Level::Off`] is refused for a target where
+/// [`guard`] knows of no canary.
+pub fn refused(level: Level, target: Target) -> String {
+    format!(
+        "{}: RYVEX has a stack protector on Linux and Android for x86_64, i686, aarch64, riscv64 and armv7, not \
+         for {}",
+        level.option(),
+        target.name()
+    )
+}
+
+/// Protects the functions of a module at a level: those the level protects
+/// by what each holds (`holds`, by name: [`Holds::Nothing`] for a function
+/// it does not know), and that keep memory in their frame (a slot, or
+/// memory taken from the stack when they run) but with
+/// [`Level::All`]. An error for a target without [`guard`].
+pub fn protect_module(
+    module: &mut Module,
+    target: Target,
+    level: Level,
+    holds: impl Fn(&str) -> Holds,
+) -> Result<(), String> {
+    if level == Level::Off {
+        return Ok(());
+    }
+    if guard(target).is_none() {
+        return Err(refused(level, target));
+    }
+    for f in &mut module.functions {
+        if f.blocks.is_empty() || !level.protects(holds(&f.name)) {
+            continue;
+        }
+        let frame =
+            f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Slot { .. } | Inst::Alloca(..)));
+        if frame || level == Level::All {
+            protect(f, target);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const F: &str = "fn @f(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:ptr = slot 16, 4
+  store v0, v1
+  v2:i8 = icmp eq v0, v0
+  br v2, b1, b2
+b1:
+  v3:i32 = load v1
+  ret v3
+b2:
+  v4:i32 = load v1+4
+  ret v4
+}";
+
+    #[test]
+    fn the_guards_of_clang() {
+        let android = |a| guard(Target::android(a, 21));
+        let linux = |a| guard(Target::new(a, Os::Linux));
+        assert_eq!(android(Arch::X86_64), Some(Guard::Thread));
+        assert_eq!(android(Arch::Aarch64), Some(Guard::Thread));
+        assert_eq!(android(Arch::Riscv64), Some(Guard::Thread));
+        assert_eq!(android(Arch::I686), Some(Guard::Thread));
+        assert_eq!(android(Arch::Armv7), Some(Guard::Global));
+        assert_eq!(linux(Arch::X86_64), Some(Guard::Thread));
+        assert_eq!(linux(Arch::Aarch64), Some(Guard::Global));
+        assert_eq!(linux(Arch::Riscv64), Some(Guard::Global));
+        assert_eq!(linux(Arch::S390x), None);
+        assert_eq!(guard(Target::new(Arch::X86_64, Os::Windows)), None);
+    }
+
+    #[test]
+    fn the_levels_of_clang() {
+        use Holds::*;
+        assert!(!Level::Off.protects(Buffers));
+        assert!(Level::Basic.protects(Buffers) && !Level::Basic.protects(Arrays));
+        assert!(Level::Strong.protects(Arrays) && Level::Strong.protects(Buffers) && !Level::Strong.protects(Nothing));
+        assert!(Level::All.protects(Nothing));
+    }
+
+    /// Each `ret` checks the copy, which the entry stores; the module
+    /// verifies and computes what it computed.
+    #[test]
+    fn every_return_checks_the_copy() {
+        for (target, thread) in
+            [(Target::android(Arch::Aarch64, 21), true), (Target::new(Arch::Armv7, Os::Linux), false)]
+        {
+            let mut m = ryvex_ir::parse::module(F).unwrap();
+            protect_module(&mut m, target, Level::Strong, |_| Holds::Arrays).unwrap();
+            let f = &m.functions[0];
+            ryvex_ir::verify::function(f).unwrap();
+            let slot = guard_slot(f).expect("the copy");
+            assert_eq!(
+                f.inst(slot),
+                &Inst::Slot { size: target.arch.pointer_bits() / 8, align: target.arch.pointer_bits() / 8 }
+            );
+            let calls = |name: &str| {
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter(|&&v| matches!(f.inst(v), Inst::Call(n, ..) if n == name))
+                    .count()
+            };
+            assert_eq!(calls(FAIL), 1);
+            assert_eq!(calls(GUARD_FUNCTION), if thread { 3 } else { 0 });
+            assert_eq!(needs_guard_function(&m), thread);
+            let checks = f.blocks.iter().filter(|b| matches!(b.term, Term::Br(..))).count();
+            assert_eq!(checks, 3, "the branch of the function, then one check for each ret");
+            // The copy first, or last.
+            let slots: Vec<Value> =
+                f.blocks[0].insts.iter().copied().filter(|&v| matches!(f.inst(v), Inst::Slot { .. })).collect();
+            assert_eq!(slots.len(), 2);
+            let at = slots.iter().position(|&s| s == slot).unwrap();
+            assert_eq!(slot_order(f, &slots, false)[0], at);
+            assert_eq!(slot_order(f, &slots, true)[1], at);
+            // Protected once.
+            let mut again = m.functions[0].clone();
+            protect(&mut again, target);
+            assert_eq!(m.functions[0], again);
+        }
+    }
+
+    /// What the levels leave: a function without slots, but with `-all`;
+    /// a target without a stack protector is refused.
+    #[test]
+    fn what_is_protected() {
+        let text = format!("{F}\nfn @g(i32) -> i32 {{\nb0:\n  v0:i32 = param 0\n  ret v0\n}}");
+        let target = Target::android(Arch::X86_64, 21);
+        for (level, holds, protected) in [
+            (Level::Strong, Holds::Arrays, [true, false]),
+            (Level::Basic, Holds::Arrays, [false, false]),
+            (Level::Basic, Holds::Buffers, [true, false]),
+            (Level::All, Holds::Nothing, [true, true]),
+            (Level::Off, Holds::Buffers, [false, false]),
+        ] {
+            let mut m = ryvex_ir::parse::module(&text).unwrap();
+            protect_module(&mut m, target, level, |_| holds).unwrap();
+            ryvex_ir::verify::module(&m).unwrap();
+            let got = [guard_slot(&m.functions[0]).is_some(), guard_slot(&m.functions[1]).is_some()];
+            assert_eq!(got, protected, "{level:?} {holds:?}");
+        }
+        let mut m = ryvex_ir::parse::module(F).unwrap();
+        let err = protect_module(&mut m, Target::new(Arch::S390x, Os::Linux), Level::Strong, |_| Holds::Arrays);
+        assert!(err.unwrap_err().contains("s390x"));
+        assert!(protect_module(&mut m, Target::new(Arch::S390x, Os::Linux), Level::Off, |_| Holds::Arrays).is_ok());
+    }
+}

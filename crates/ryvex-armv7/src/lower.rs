@@ -34,6 +34,14 @@
 //! does not have, follow in the registers left of r0 to r3 and in d1 to d7
 //! (one `d` each, an `f32` in its low half), then on the stack after the
 //! arguments, where the caller leaves room for them.
+//!
+//! The soft-float convention of Android (`armeabi-v7a`, clang's
+//! `-mfloat-abi=softfp`: [`lower`] with `soft`) passes and returns each
+//! float as the integer of its bits, in the core registers and on the
+//! stack: an `f32` as an `i32`, an `f64` as an `i64` (an even pair, or 8
+//! bytes of the stack at a multiple of 8), as the base standard of the AAPCS
+//! has them ([`in_core_registers`]); the code computes them in the `d`
+//! registers all the same.
 
 use crate::NAMES;
 use crate::inst::*;
@@ -137,6 +145,19 @@ pub fn classify(types: &[Type]) -> (Vec<Vec<Part>>, u32) {
     (locs, stack)
 }
 
+/// The types the calls of the soft-float convention place the values of
+/// `types` as: each float as the integer of its size.
+pub fn in_core_registers(types: &[Type]) -> Vec<Type> {
+    types
+        .iter()
+        .map(|&t| match t {
+            Type::F32 => Type::I32,
+            Type::F64 => Type::I64,
+            t => t,
+        })
+        .collect()
+}
+
 /// Where the results of a function are: integers in r0 to r3 (an `i64` in
 /// two of them), then each float, or each integer left, in the next of d0 to
 /// d7 (an `f32` or a word in the low half, an `i64` in the whole register).
@@ -209,9 +230,14 @@ struct Lower<'a> {
     outgoing: u32,
     /// Comparisons folded into the branch that reads them.
     fused: Vec<bool>,
+    /// The soft-float convention: floats cross calls in the core registers
+    /// and on the stack ([`in_core_registers`]).
+    soft: bool,
 }
 
-pub fn lower(p: &Prepared) -> Lowered {
+/// Lowers a function, in the AAPCS-VFP convention, or with `soft` in that
+/// of soft float.
+pub fn lower(p: &Prepared, soft: bool) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
@@ -223,6 +249,7 @@ pub fn lower(p: &Prepared) -> Lowered {
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
+        soft,
     };
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = Marks::of(b);
@@ -480,7 +507,7 @@ impl Lower<'_> {
 
     fn params(&mut self) {
         let f = &self.p.func;
-        let (locs, _) = classify(&f.params);
+        let (locs, _) = classify(&if self.soft { in_core_registers(&f.params) } else { f.params.clone() });
         let params: Vec<(Value, u32)> = f
             .block(f.entry())
             .insts
@@ -519,7 +546,14 @@ impl Lower<'_> {
                             w
                         })
                         .collect();
-                    if t == Type::I64 {
+                    if t == Type::F32 {
+                        // Soft float: its bits.
+                        let d = self.reg(v);
+                        self.e(Inst::MovIF { dst: d, src: words[0] });
+                    } else if t == Type::F64 {
+                        let d = self.reg(v);
+                        self.e(Inst::MovIF64 { dst: d, lo: words[0], hi: words[1] });
+                    } else if t == Type::I64 {
                         let (lo, hi) = self.pair(v);
                         self.mov(lo, words[0]);
                         self.mov(hi, words[1]);
@@ -533,9 +567,61 @@ impl Lower<'_> {
         }
     }
 
+    /// A float as the integer of its bits, as the soft-float convention
+    /// passes it; another value as it is.
+    fn as_bits(&mut self, o: Opnd) -> Opnd {
+        match o {
+            Opnd::F32(r) => {
+                let w = self.itmp();
+                self.e(Inst::MovFI { high: false, dst: w, src: r });
+                Opnd::Word(w)
+            }
+            Opnd::F64(r) => {
+                let (lo, hi) = self.f64_to_words(r);
+                Opnd::Pair(lo, hi)
+            }
+            o => o,
+        }
+    }
+
     /// A call: the arguments in their registers and on the stack, then the
-    /// results taken from theirs, each with the type of its value.
+    /// results taken from theirs, each with the type of its value. With the
+    /// soft-float convention, the floats cross it as the integers of their
+    /// bits.
     fn call(&mut self, args: Vec<Opnd>, target: Result<String, Reg>, results: &[(Opnd, Type)]) {
+        if !self.soft {
+            return self.call_placed(args, target, results);
+        }
+        let args: Vec<Opnd> = args.into_iter().map(|a| self.as_bits(a)).collect();
+        let mut floats = vec![];
+        let mut bits: Vec<(Opnd, Type)> = vec![];
+        for &(o, t) in results {
+            bits.push(match o {
+                Opnd::F32(d) => {
+                    let w = self.itmp();
+                    floats.push((d, Opnd::Word(w)));
+                    (Opnd::Word(w), Type::I32)
+                }
+                Opnd::F64(d) => {
+                    let (lo, hi) = (self.itmp(), self.itmp());
+                    floats.push((d, Opnd::Pair(lo, hi)));
+                    (Opnd::Pair(lo, hi), Type::I64)
+                }
+                o => (o, t),
+            });
+        }
+        self.call_placed(args, target, &bits);
+        for (d, o) in floats {
+            match o {
+                Opnd::Word(w) => self.e(Inst::MovIF { dst: d, src: w }),
+                Opnd::Pair(lo, hi) => self.e(Inst::MovIF64 { dst: d, lo, hi }),
+                _ => unreachable!("the bits of a float"),
+            }
+        }
+    }
+
+    /// [`Lower::call`], its values placed by their types.
+    fn call_placed(&mut self, args: Vec<Opnd>, target: Result<String, Reg>, results: &[(Opnd, Type)]) {
         let types: Vec<Type> = args.iter().map(|a| a.ty()).collect();
         let (locs, args_bytes) = classify(&types);
         let rtypes: Vec<Type> = results.iter().map(|r| r.0.ty()).collect();
@@ -1518,7 +1604,10 @@ impl Lower<'_> {
                     .collect();
                 extra.sort();
                 values.extend(extra.into_iter().map(|e| e.1));
-                let opnds: Vec<Opnd> = values.iter().map(|&x| self.opnd(x)).collect();
+                let mut opnds: Vec<Opnd> = values.iter().map(|&x| self.opnd(x)).collect();
+                if self.soft {
+                    opnds = opnds.into_iter().map(|o| self.as_bits(o)).collect();
+                }
                 let types: Vec<Type> = opnds.iter().map(|o| o.ty()).collect();
                 let locs = result_locs(&types).expect("results refused before lowering");
                 let mut rets = vec![];

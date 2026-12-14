@@ -436,7 +436,8 @@ pub enum Conv {
     I386,
     /// RISC-V ILP32D (RISC-V 32 Linux).
     Ilp32d,
-    /// The AAPCS with its VFP variant (ARMv7 Linux, hard float).
+    /// The AAPCS with its VFP variant (ARMv7 Linux, hard float); on Android
+    /// its base standard, soft float ([`crate::types::Types::soft_float`]).
     AapcsVfp,
 }
 
@@ -1236,7 +1237,7 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             // A homogeneous aggregate in float registers (as a result, the
             // floats two by two in `d` registers); the others in words, a
             // result of more than 4 bytes in memory.
-            let hfa = if pass == Pass::Variable { None } else { arm_hfa(t, types) };
+            let hfa = if pass == Pass::Variable || types.soft_float { None } else { arm_hfa(t, types) };
             if ret {
                 return match hfa {
                     Some((base, n)) => (Class::Pieces(arm_hfa_result(base, n)), None),
@@ -2841,9 +2842,10 @@ pub fn arm_backend_places(values: &[T]) -> Vec<ArmLoc> {
 /// A function with variable arguments (`named`) follows the base standard
 /// for every argument and its result: floats in the core registers and on
 /// the stack as their bits, no homogeneous aggregate; the values are then
-/// in their order, the pads of a parameter before it.
+/// in their order, the pads of a parameter before it. Every function does
+/// with soft float (Android, [`Types::soft_float`]).
 fn signature_aapcs(params: &[Type], ret: &Type, types: &Types, named: Option<usize>) -> Sig {
-    let base = named.is_some();
+    let base = named.is_some() || types.soft_float;
     let mut why = None;
     let ret_class = arm_result(ret, types, base);
     let sret = ret_class == Class::Indirect;

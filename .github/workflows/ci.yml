@@ -112,10 +112,10 @@ jobs:
           echo "KOTLIN_HOME=$RUNNER_TEMP/kotlin/kotlinc" >> "$GITHUB_ENV"
           javac -version && java -version
           kotlinc/bin/kotlinc -version
-      # The Android tests of ryvex-c and ryvex-llvm (AArch64 and RISC-V 64 under QEMU,
-      # x86-64 natively) use the newest NDK the runner ships, which ANDROID_NDK_LATEST_HOME
-      # names (r30 on ubuntu-24.04 and ubuntu-26.04, whose ANDROID_NDK_ROOT is r27): nothing
-      # is downloaded. Its clang compiles the reference programs, its ld.lld links them
+      # The Android tests of ryvex-c and ryvex-llvm (AArch64, RISC-V 64 and ARMv7 under
+      # QEMU, x86-64 and i686 natively) use the newest NDK the runner ships, which
+      # ANDROID_NDK_LATEST_HOME names (r30 on ubuntu-24.04 and ubuntu-26.04, whose
+      # ANDROID_NDK_ROOT is r27): nothing is downloaded. Its clang compiles the reference programs, its ld.lld links them
       # against bionic. As CI is set, a test that finds this NDK unusable (no clang, no API
       # level for its target, no QEMU) fails instead of skipping. The Rust tests of
       # ryvex-llvm also need the standard libraries of two Android targets.
@@ -127,9 +127,10 @@ jobs:
             for var in ANDROID_NDK_ROOT ANDROID_NDK_HOME ANDROID_NDK; do echo "$var=$ndk" >> "$GITHUB_ENV"; done
             echo "Android NDK: $ndk"
             grep Pkg.Revision "$ndk/source.properties" || true
-            for arch in aarch64 x86_64 riscv64; do
-              lib="$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$arch-linux-android"
-              echo "$arch, API levels: $( (ls "$lib" | grep -E '^[0-9]+$' | sort -n | tr '\n' ' ') || true)"
+            for triple in aarch64-linux-android x86_64-linux-android riscv64-linux-android \
+              arm-linux-androideabi i686-linux-android; do
+              lib="$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/$triple"
+              echo "$triple, API levels: $( (ls "$lib" | grep -E '^[0-9]+$' | sort -n | tr '\n' ' ') || true)"
             done
           else
             echo "::warning title=Android NDK::the runner has no NDK: the Android tests are skipped"

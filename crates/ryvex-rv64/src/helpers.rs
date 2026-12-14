@@ -305,6 +305,15 @@ pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFuncti
     }
 }
 
+/// The canary of the stack protector in the block of the thread, where
+/// bionic keeps it (its slot `TLS_SLOT_STACK_GUARD`, 0x18 bytes below
+/// `tp`), as clang reads it on Android:
+/// [`ryvex_codegen::stack_protector::GUARD_FUNCTION`].
+pub fn stack_guard() -> CompiledFunction {
+    let words = [ld(A0, TP, -24), RET];
+    function(ryvex_codegen::stack_protector::GUARD_FUNCTION.into(), &words, vec![])
+}
+
 /// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
 /// code compiled on this thread ([`ryvex_codegen::pic`]).
 pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {

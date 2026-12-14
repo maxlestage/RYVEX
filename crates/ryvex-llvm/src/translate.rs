@@ -291,7 +291,7 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
 /// [`signature`] on the targets of 32 bits: see [`crate::abi32`].
 fn signature32(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
     let abi = lay.abi;
-    let base = f.varargs && abi == Abi::AapcsVfp;
+    let base = abi.arm_base(f.varargs);
     let passes =
         f.params.iter().map(|p| abi32::pass(lay, &p.ty, &p.attrs, false, base)).collect::<Result<Vec<_>, _>>()?;
     let types: Vec<&Ty> = f.params.iter().map(|p| &p.ty).collect();
@@ -436,6 +436,11 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         }
         if g.name.starts_with("llvm.") {
             continue;
+        }
+        if g.thread_local
+            && let Some(why) = ryvex_codegen::android::elf_tls_refused(target)
+        {
+            return Err(Error::new(g.line, format!("@{}: {why}", g.name)));
         }
         if g.thread_local && !cx.emulated_tls && !cx.elf_tls {
             return Err(Error::new(g.line, format!("@{}: thread-local variables are not supported", g.name)));
@@ -2548,7 +2553,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         let abi = self.cx.abi;
         // ARMv7: a call of a function with variable arguments follows the
         // base standard, its named arguments too.
-        let base = variadic && abi == Abi::AapcsVfp;
+        let base = abi.arm_base(variadic);
         let lay = self.lay();
         let same = |a: &Ty, b: &Ty| a == b || matches!((lay.resolve(a), lay.resolve(b)), (Ok(x), Ok(y)) if x == y);
         let direct = known.filter(|f| {

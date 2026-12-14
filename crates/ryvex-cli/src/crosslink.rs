@@ -334,8 +334,9 @@ fn run_linker(ld: &Path, args: &[OsString], libs: Option<PathBuf>, out: &Path, v
 /// `crtbegin_static.o` (one that runs on Linux as well); or a shared
 /// library (`crtbegin_so.o`, `crtend_so.o`). The compiler's library of the
 /// NDK (`libclang_rt.builtins`) and its `libunwind.a` come with bionic;
-/// `-lm` too, which RYVEX's code may call. Pages of 16 KiB, as Android 15
-/// asks of programs.
+/// `-lm` too, which RYVEX's code may call. Pages of 16 KiB on the 64-bit
+/// architectures, as Android 15 asks of programs; of 4 KiB on ARMv7 and
+/// i686, as there ([`android::max_page_size`]).
 pub fn link_android(
     target: Target,
     output: Output,
@@ -356,7 +357,19 @@ pub fn link_android(
     if target.arch == Arch::Aarch64 {
         args.push("--fix-cortex-a53-843419".into());
     }
-    for a in ["-z", "now", "-z", "relro", "-z", "max-page-size=16384", "--hash-style=both", "--eh-frame-hdr"] {
+    for a in ["-z", "now", "-z", "relro"] {
+        args.push(a.into());
+    }
+    if let Some(size) = android::max_page_size(target.arch) {
+        args.extend(["-z".into(), format!("max-page-size={size}").into()]);
+    }
+    // As clang links for ARMv7 Android: no read-only segment of its own
+    // (the loader of older Androids wants none), no local temporary
+    // symbols.
+    if target.arch == Arch::Armv7 {
+        args.extend(["--no-rosegment".into(), "-X".into()]);
+    }
+    for a in ["--hash-style=both", "--eh-frame-hdr"] {
         args.push(a.into());
     }
     let dynamic = !r.statically;

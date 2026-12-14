@@ -19,11 +19,14 @@ architecture below but wasm32 (ppc64 in the ELFv2 convention, or in ELFv1,
 as objects for GNU ld, when its data layout says so; i686, riscv32 and
 armv7 in System V i386, ILP32D and the hard-float EABI), Windows on
 x86-64 and ARM64 (the triples of MSVC and of MinGW), macOS on both of
-its architectures, and Android on aarch64, x86_64 and riscv64
+its architectures, and Android on aarch64, x86_64, riscv64, armv7
+(armeabi-v7a, the floats of the calls in the integer registers) and i686
 (aarch64-linux-android21: an executable of position for
-/system/bin/linker64, linked against bionic by the ld.lld of the NDK that
-ANDROID_NDK_ROOT names; thread-local variables are emulated below API
-level 29 and those of ELF from it on, in the models clang chooses), and
+/system/bin/linker64, /system/bin/linker on armv7 and i686, linked
+against bionic by the ld.lld of the NDK that ANDROID_NDK_ROOT names;
+thread-local variables are emulated below API level 29 and those of ELF
+from it on, in the models clang chooses, on armv7 and i686 refused from
+29 on), and
 FreeBSD on the same three (x86_64-unknown-freebsd15.1: the code of Linux in
 objects marked for FreeBSD, an executable for /libexec/ld-elf.so.1 linked by
 ld.lld with the base system that RYVEX_FREEBSD_SYSROOT names, whose C library

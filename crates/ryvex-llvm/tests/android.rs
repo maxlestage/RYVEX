@@ -6,14 +6,19 @@
 //! compared with the program the compilers make alone:
 //!
 //! - the C programs of `tests/c`, at -O0 and -O2, for
-//!   `aarch64-linux-android35` and `x86_64-linux-android35`;
+//!   `aarch64-linux-android35`, `x86_64-linux-android35`,
+//!   `armv7-linux-android35` (`armeabi-v7a`: the floats of the calls in
+//!   the integer registers, run under qemu-arm) and `i686-linux-android35`
+//!   (natively on an x86-64 Linux host);
 //! - the two sides of `crates/ryvex-c/tests/android/thread_local.c` for API
 //!   level 21, whose thread-local variables clang reaches through
 //!   `llvm.threadlocal.address` and the importer, as clang's backend there,
 //!   through `__emutls_get_address`: each side from the IR or by clang; and
 //!   for API level 29 (35 on RISC-V 64, run under qemu), where they are
 //!   those of ELF, in `.tdata` and `.tbss`, reached with the relocations of
-//!   clang's objects;
+//!   clang's objects; on ARMv7 and i686 at API level 21 (emulated), and
+//!   refused from 29 on, where RYVEX has no thread-local variables of ELF
+//!   for them;
 //! - `tests/rust/program.rs` (no standard library), whose IR rustc writes
 //!   for `aarch64-linux-android` and `x86_64-linux-android`, linked with the
 //!   rlibs of core of those targets. The `libc.a` of the NDK holds code of
@@ -118,11 +123,14 @@ impl Android {
             cannot_run(format!("{}: no {}", target.name(), ndk.clang().display()));
             return None;
         }
-        let native = arch == Arch::X86_64 && cfg!(all(target_arch = "x86_64", target_os = "linux"));
+        let native =
+            matches!(arch, Arch::X86_64 | Arch::I686) && cfg!(all(target_arch = "x86_64", target_os = "linux"));
         let qemu = match arch {
             _ if native => None,
             Arch::Aarch64 => Some("qemu-aarch64"),
             Arch::Riscv64 => Some("qemu-riscv64"),
+            Arch::Armv7 => Some("qemu-arm"),
+            Arch::I686 => Some("qemu-i386"),
             _ => Some("qemu-x86_64"),
         };
         if let Some(q) = qemu
@@ -148,6 +156,10 @@ impl Android {
         match self.target.arch {
             Arch::Aarch64 => &ryvex_a64::A64,
             Arch::Riscv64 => &ryvex_rv64::Rv64,
+            // `armeabi-v7a`: the floats of the calls in the integer
+            // registers.
+            Arch::Armv7 => &ryvex_armv7::Armv7Softfp,
+            Arch::I686 => &ryvex_x86::I686,
             _ => &ryvex_x64::X64,
         }
     }
@@ -260,11 +272,16 @@ fn c_sources() -> Vec<PathBuf> {
     v
 }
 
+/// The programs left out on ARMv7 and i686, and why.
+const NOT_FOR_ILP32: &[(&str, &str)] = &[("int128.c", "uses __int128, which clang does not have on these targets")];
+
 fn c_programs(arch: Arch) {
     let Some(a) = Android::find(arch, 35) else { return };
     let dir = TempDir::new(&format!("c-{}", arch.name()));
     let mut failures = vec![];
-    let sources = c_sources();
+    let ilp32 = matches!(arch, Arch::Armv7 | Arch::I686);
+    let mut sources = c_sources();
+    sources.retain(|p| !ilp32 || !NOT_FOR_ILP32.iter().any(|(name, _)| p.file_name().is_some_and(|f| f == *name)));
     for src in &sources {
         let name = src.file_stem().unwrap().to_string_lossy().into_owned();
         for level in ["-O0", "-O2"] {
@@ -307,6 +324,16 @@ fn c_programs_from_the_ir_of_the_ndk_on_aarch64() {
 #[test]
 fn c_programs_from_the_ir_of_the_ndk_on_x86_64() {
     c_programs(Arch::X86_64);
+}
+
+#[test]
+fn c_programs_from_the_ir_of_the_ndk_on_armv7() {
+    c_programs(Arch::Armv7);
+}
+
+#[test]
+fn c_programs_from_the_ir_of_the_ndk_on_i686() {
+    c_programs(Arch::I686);
 }
 
 /// The relocations of thread-local variables that `llvm-readelf -rW`
@@ -408,6 +435,31 @@ fn thread_locals_of_the_ir_for_x86_64_android_29() {
 #[test]
 fn thread_locals_of_the_ir_for_riscv64_android() {
     thread_locals(Arch::Riscv64, 35);
+}
+
+#[test]
+fn thread_locals_of_the_ir_for_armv7_android_21() {
+    thread_locals(Arch::Armv7, 21);
+}
+
+#[test]
+fn thread_locals_of_the_ir_for_i686_android_21() {
+    thread_locals(Arch::I686, 21);
+}
+
+/// From API level 29 on, the thread-local variables of ARMv7 and i686 are
+/// those of ELF, which RYVEX does not compile there: the IR is refused,
+/// with what to do.
+#[test]
+fn thread_locals_of_the_ir_for_armv7_and_i686_android_29_are_refused() {
+    for arch in [Arch::Armv7, Arch::I686] {
+        let Some(a) = Android::find(arch, 29) else { continue };
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/android/thread_local.c");
+        let dir = TempDir::new(&format!("tls-refused-{}", arch.name()));
+        let text = a.ir(&src, &["-O1", "-DSIDE_A"], &dir.path("side.ll")).unwrap();
+        let e = a.import(&text).err().unwrap_or_else(|| panic!("{}: imported", a.name()));
+        assert!(e.contains("below 29"), "{}: {e}", a.name());
+    }
 }
 
 /// A file of the rlibs of a target of rustc: `libNAME-*.rlib`.
@@ -560,7 +612,11 @@ fn the_triples_of_android() {
     ] {
         assert_eq!(ryvex_llvm::triple_target(triple), Some(Target::android(arch, api)), "{triple}");
     }
-    for triple in ["armv7-none-linux-androideabi21", "i686-linux-android21"] {
+    for (triple, arch) in [("armv7-none-linux-androideabi21", Arch::Armv7), ("i686-linux-android21", Arch::I686)] {
+        assert_eq!(ryvex_llvm::triple_target(triple), Some(Target::android(arch, 21)), "{triple}");
+        assert!(ryvex_llvm::foreign_system(triple).is_none(), "{triple}");
+    }
+    for triple in ["mips64el-linux-android21", "loongarch64-linux-android"] {
         assert_eq!(ryvex_llvm::triple_target(triple), None, "{triple}");
         assert!(ryvex_llvm::foreign_system(triple).is_some(), "{triple}");
     }

@@ -103,7 +103,7 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variable: bool, base: boo
     let leaves = lay.leaves(ty)?;
     let as_bits = match abi {
         Abi::Ilp32d => variable,
-        Abi::AapcsVfp => base,
+        Abi::AapcsVfp | Abi::AapcsSoftfp => base,
         _ => false,
     };
     if as_bits && leaves.iter().any(|l| l.ty.is_float()) {
@@ -127,7 +127,7 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, base: bool) -> Result
     {
         return Ok(Some(RetForm::Widened { signed: attrs.signext, bits: *b, to }));
     }
-    if lay.abi != Abi::AapcsVfp {
+    if !matches!(lay.abi, Abi::AapcsVfp | Abi::AapcsSoftfp) {
         return Ok(None);
     }
     let leaves = lay.leaves(t)?;

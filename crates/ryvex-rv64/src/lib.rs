@@ -131,15 +131,17 @@ fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(
     // s0 is aligned to 16 (the stack pointer of the entry, less the home of
     // the variable arguments, a multiple of 16): a slot aligned beyond has
     // its address rounded in the bytes it keeps.
+    // The copy of the canary of the stack protector is the first below
+    // them, above the other slots.
     let mut off = -16 - 8 * saved.len() as i32;
-    let mut slot_offsets = vec![];
-    let mut slot_places = vec![];
-    for &(size, align) in &lowered.slots {
-        let place = overalign::place(size, align, 16);
+    let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
+    let mut slot_offsets = vec![0; slot_places.len()];
+    let values = ryvex_codegen::stack_protector::slot_values(&lowered.slot_values);
+    for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &values, false) {
+        let place = &slot_places[i];
         off -= place.bytes as i32;
         off &= !(place.align as i32 - 1);
-        slot_offsets.push(off);
-        slot_places.push(place);
+        slot_offsets[i] = off;
     }
     off &= !7;
     let spill_base = off;
@@ -244,6 +246,10 @@ impl Backend for Rv64 {
         // The addresses of the thread-local variables it reaches.
         let mut functions = functions;
         functions.extend(helpers::tls_functions(module));
+        // The canary of the stack protector, if it is read.
+        if ryvex_codegen::stack_protector::needs_guard_function(module) {
+            functions.push(helpers::stack_guard());
+        }
         Ok(Object { arch: Arch::Riscv64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }

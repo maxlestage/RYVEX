@@ -67,6 +67,7 @@ pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Ob
         (Os::Linux, Arch::Sparc64) => ryvex_sparc64::Sparc64.compile(m),
         (Os::Linux, Arch::I686) => ryvex_x86::I686.compile(m),
         (Os::Linux, Arch::Riscv32) => ryvex_rv32::Rv32.compile(m),
+        (Os::Linux, Arch::Armv7) if target.softfp() => ryvex_armv7::Armv7Softfp.compile(m),
         (Os::Linux, Arch::Armv7) => ryvex_armv7::Armv7.compile(m),
         _ => Err(Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
     }
@@ -93,6 +94,11 @@ pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> 
             true => ryvex_codegen::elf::write_object(&ryvex_ppc64::Ppc64Elfv1.compile(m)?),
             false => Err(Error(elfv1_executables(target))),
         };
+    }
+    // ARMv7 Android passes floating-point values in the integer registers
+    // (`armeabi-v7a`, softfp).
+    if target.softfp() && object {
+        return ryvex_codegen::elf::write_object(&ryvex_armv7::Armv7Softfp.compile(m)?);
     }
     match (target.os, target.arch, object) {
         (_, Arch::Wasm32, _) | (Os::Linux, _, _) => compile(m, target.arch, object),
