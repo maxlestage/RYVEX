@@ -35,10 +35,14 @@ impl Drop for TempDir {
 }
 
 /// A command of the JDK, without the options the environment adds (they
-/// make the tools print a line on their standard error).
+/// make the tools print a line on their standard error), in the locale `C`
+/// whatever the environment has: the programs of RYVEX have the default
+/// locale of `java` there (`en_US`), while `LANG=C.UTF-8`, as on the
+/// runners of GitHub, gives `java` the locale `en`.
 pub fn jdk(tool: &str) -> Command {
     let mut c = Command::new(tool);
     c.env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS");
+    c.env("LC_ALL", "C");
     c
 }
 
