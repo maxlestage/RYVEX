@@ -80,6 +80,13 @@
 //! ([`vector`]): through its address on Windows on x86-64 and s390x, in an
 //! even pair of words on RISC-V 64 and LoongArch for 16 bytes.
 //!
+//! A structure or an array with vectors among its members is passed and
+//! returned as clang does on x86-64 and AArch64 ([`vector_aggregate`]): a
+//! vector of 8 bytes makes its eightbyte of the class SSE on x86-64, and 1
+//! to 4 vectors of one size make a homogeneous aggregate in vector
+//! registers on AArch64. Elsewhere, and for unions with vectors, RYVEX has
+//! its own convention for it, by the address of a copy.
+//!
 //! # Windows on x86-64
 //!
 //! The Microsoft convention gives each argument one position, whatever its
@@ -1071,6 +1078,22 @@ pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
     if matches!(conv, Conv::Aapcs64 | Conv::SysV) && t.vector().is_some() {
         return usize::from(types.size(t) == 16);
     }
+    // A structure of vectors of 16 bytes: of one on x86-64 (the classes
+    // SSE and SSEUP), of 1 to 4 on AArch64 Linux (a homogeneous aggregate).
+    if matches!(conv, Conv::Aapcs64 | Conv::SysV) && (t.is_record() || matches!(t, Type::Array(..))) {
+        let mut ls = vec![];
+        if has_union(t, types) || leaves(t, 0, types, &mut ls).is_none() || ls.is_empty() {
+            return 0;
+        }
+        let most = if conv == Conv::SysV { 1 } else { 4 };
+        let all = ls.iter().all(|(l, _)| l.is_vector() && types.size(l) == 16);
+        if all && ls.len() <= most && types.size(t) == 16 * ls.len() as u64 {
+            return ls.len();
+        }
+        if ls.iter().any(|(l, _)| l.is_vector()) {
+            return 0;
+        }
+    }
     let sysv = sysv_quad(conv, types);
     if conv != Conv::Aapcs64 && !sysv || !types.quad {
         return 0;
@@ -1414,8 +1437,13 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
             let pieces = (0..eightbytes)
                 .map(|i| {
                     let lo = i as u64 * 8;
+                    // A vector of 8 bytes is of the class SSE, as a
+                    // `double` ([`vector_aggregate`]).
                     let sse = !bits[i as usize]
-                        && ls.iter().filter(|(_, o)| *o >= lo && *o < lo + 8).all(|(t, _)| t.is_float());
+                        && ls
+                            .iter()
+                            .filter(|(_, o)| *o >= lo && *o < lo + 8)
+                            .all(|(t, _)| t.is_float() || t.is_vector() && types.size(t) == 8);
                     (if sse { T::F64 } else { T::I64 }, i * 8)
                 })
                 .collect();
@@ -1592,7 +1620,10 @@ fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Op
             let words = types.size(t).div_ceil(4) as u32;
             (Class::Pieces((0..words).map(|i| (T::I32, 4 * i)).collect()), Some(VECTOR_MEMBER.into()))
         }
-        Type::Record(_) | Type::Array(..) if has_vector(t, types) => (Class::Indirect, Some(VECTOR_MEMBER.into())),
+        Type::Record(_) | Type::Array(..) if has_vector(t, types) => match vector_aggregate(t, conv, types, pass) {
+            Some(class) => (class, None),
+            None => (Class::Indirect, Some(VECTOR_MEMBER.into())),
+        },
         Type::Record(_) | Type::Array(..) => aggregate(t, conv, types, pass),
         t if t.is_int128() => int128(conv, pass),
         t if types.is_x87(t) => x87(conv, pass),
@@ -1612,6 +1643,78 @@ fn ymm() -> bool {
 /// the conventions for them (the homogeneous aggregates of vectors of
 /// AArch64, the classes SSEUP of x86-64) are not followed.
 const VECTOR_MEMBER: &str = "a structure or union with a vector member passed by value";
+
+/// The class of a structure or an array with vectors of GCC among its
+/// members, where RYVEX passes and returns it as clang does; `None`
+/// elsewhere (see [`VECTOR_MEMBER`]):
+///
+/// - x86-64 System V: the eightbytes classed as those of other aggregates,
+///   one that holds a vector of 8 bytes of the class SSE (the low half of
+///   a register of SSE, as a `double`); one vector of 16 bytes alone whole
+///   in a register of SSE ([`quad_members`]); those with a vector of more
+///   than 16 bytes, which a build for AVX would pass in a ymm register
+///   alone, are left out;
+/// - AArch64: a homogeneous aggregate of 1 to 4 vectors of one size,
+///   whatever their elements, in as many vector registers (`d` registers
+///   for those of 8 bytes, whole `q` registers for those of 16 on Linux,
+///   [`quad_members`]), or whole on the stack once they run out; the others
+///   as the other structures, in integer registers up to 16 bytes, by the
+///   address of a copy beyond;
+/// - Windows on x86-64: as the other structures, whatever their members.
+///
+/// Unions with vectors, members out of their alignment, vectors of one
+/// element of 8 bytes (which clang and GCC class otherwise than the
+/// others) and the homogeneous aggregates of vectors of 16 bytes of macOS
+/// and Windows on ARM64 are left out.
+fn vector_aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<Class> {
+    if !matches!(conv, Conv::SysV | Conv::Win64 | Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64)
+        || has_union(t, types)
+        || types.size(t) == 0
+    {
+        return None;
+    }
+    let mut ls = vec![];
+    leaves(t, 0, types, &mut ls)?;
+    let mut vectors = vec![];
+    for (l, _) in &ls {
+        match l.vector() {
+            Some((e, 1)) if types.size(e) == 8 => return None,
+            Some(_) => vectors.push(types.size(l)),
+            None if has_vector(l, types) => return None,
+            None => {}
+        }
+    }
+    if vectors.is_empty() {
+        return None;
+    }
+    let plain = |pass| {
+        let (class, why) = aggregate(t, conv, types, pass);
+        why.is_none().then_some(class)
+    };
+    match conv {
+        Conv::Win64 => plain(pass),
+        // One of 32 or 64 bytes alone would be in a ymm or zmm register in
+        // a build for AVX.
+        Conv::SysV if vectors.iter().any(|&v| v > 16) => None,
+        Conv::SysV if quad_members(t, conv, types) == 1 => Some(Class::Pieces(vec![(T::F64, 0), (T::F64, 8)])),
+        // A larger vector with other members makes more than 16 bytes.
+        Conv::SysV if vectors.iter().any(|&v| v > 8) && types.size(t) <= 16 => None,
+        Conv::SysV => plain(pass),
+        _ => {
+            let homogeneous = vectors.len() == ls.len() && (1..=4).contains(&ls.len());
+            match vectors[0] {
+                _ if !homogeneous || vectors.iter().any(|&v| v != vectors[0]) => plain(pass),
+                // The variable arguments of Windows: in integer registers.
+                _ if conv == Conv::WinArm64 && pass == Pass::Variable => plain(pass),
+                8 => Some(Class::Pieces(ls.iter().map(|(_, o)| (T::F64, *o as u32)).collect())),
+                16 if conv == Conv::Aapcs64 => Some(Class::Pieces(
+                    ls.iter().flat_map(|(_, o)| [(T::F64, *o as u32), (T::F64, *o as u32 + 8)]).collect(),
+                )),
+                _ => None,
+            }
+        }
+    }
+}
 
 /// Whether a vector of GCC is among the members of an aggregate, at any
 /// depth.
@@ -1641,7 +1744,10 @@ pub fn has_vector(t: &Type, types: &Types) -> bool {
 /// arguments, which are in memory.
 pub fn vector_refused(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<&'static str> {
     let Some((elem, n)) = t.vector() else {
-        return (matches!(t, Type::Record(_) | Type::Array(..)) && has_vector(t, types)).then_some(VECTOR_MEMBER);
+        let refused = matches!(t, Type::Record(_) | Type::Array(..))
+            && has_vector(t, types)
+            && vector_aggregate(t, conv, types, pass).is_none();
+        return refused.then_some(VECTOR_MEMBER);
     };
     let size = types.size(t);
     match conv {
@@ -3550,6 +3656,47 @@ mod tests {
         let members = members.into_iter().map(|t| Member::new(Some("m".into()), t)).collect();
         types.layout(id, members, Packing::default());
         Type::Record(id)
+    }
+
+    #[test]
+    fn structures_of_vectors() {
+        let mut t = Types { quad: false, ..Types::default() };
+        let v2f = t.vector_of(Type::Float, 2);
+        let v4s = t.vector_of(Type::Int(IntKind::Short, true), 4);
+        let v4f = t.vector_of(Type::Float, 4);
+        let one_double = t.vector_of(DOUBLE, 1);
+        let pair = rec(&mut t, vec![v2f.clone(), v4s.clone()]);
+        let mixed = rec(&mut t, vec![v2f.clone(), LONG]);
+        let floats = rec(&mut t, vec![Type::Float, Type::Float, v2f.clone()]);
+        let whole = rec(&mut t, vec![v4f.clone()]);
+        let two = rec(&mut t, vec![v4f.clone(), v4f.clone()]);
+        let five = rec(&mut t, vec![v2f.clone(), v2f.clone(), v2f.clone(), v2f.clone(), v2f.clone()]);
+        let odd = rec(&mut t, vec![one_double, LONG]);
+        let named = |ty: &Type, conv| classify(ty, conv, &t, Pass::Named);
+        let f64s = |offsets: &[u32]| Class::Pieces(offsets.iter().map(|&o| (T::F64, o)).collect());
+        // x86-64: a vector of 8 bytes is of the class SSE; one of 16 alone
+        // whole in a register of SSE; more than 16 bytes in memory.
+        assert_eq!(named(&pair, Conv::SysV), (f64s(&[0, 8]), None));
+        assert_eq!(named(&mixed, Conv::SysV), (Class::Pieces(vec![(T::F64, 0), (T::I64, 8)]), None));
+        assert_eq!(named(&floats, Conv::SysV), (f64s(&[0, 8]), None));
+        assert_eq!(named(&whole, Conv::SysV), (f64s(&[0, 8]), None));
+        assert_eq!(quad_members(&whole, Conv::SysV, &t), 1);
+        assert_eq!(quad_members(&pair, Conv::SysV, &t), 0);
+        assert_eq!(named(&two, Conv::SysV), (Class::Indirect, None));
+        // AArch64: homogeneous aggregates of vectors of one size in vector
+        // registers, the others as other structures.
+        assert_eq!(named(&pair, Conv::Aapcs64), (f64s(&[0, 8]), None));
+        assert_eq!(named(&mixed, Conv::Aapcs64), (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None));
+        assert_eq!(named(&floats, Conv::Aapcs64), (Class::Pieces(vec![(T::I64, 0), (T::I64, 8)]), None));
+        assert_eq!(named(&two, Conv::Aapcs64), (f64s(&[0, 8, 16, 24]), None));
+        assert_eq!(quad_members(&two, Conv::Aapcs64, &t), 2);
+        assert_eq!(named(&five, Conv::Aapcs64), (Class::Indirect, None));
+        assert!(named(&two, Conv::WinArm64).1.is_some());
+        // Windows on x86-64: by the size alone.
+        assert_eq!(named(&whole, Conv::Win64), (Class::Indirect, None));
+        // A vector of one double: refused, as elsewhere.
+        assert!(named(&odd, Conv::SysV).1.is_some());
+        assert!(named(&pair, Conv::Lp64d).1.is_some());
     }
 
     #[test]

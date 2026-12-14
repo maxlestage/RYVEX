@@ -836,7 +836,9 @@ fn wide_integers(m: Machine) {
 /// side) and results, the two sides of `abi/vectors.c`: whole in a
 /// register of SSE (x86-64) or a `q` register (AArch64) at 16 bytes, in
 /// integer registers elsewhere, by the address of a copy where clang
-/// passes them so.
+/// passes them so; on x86-64 and AArch64 also structures and arrays of
+/// them (the class SSE of a vector of 8 bytes, homogeneous aggregates of
+/// vectors in `d` and `q` registers), among variable arguments too.
 fn vector_calls(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let checks = both_ways(m, clang, "vectors.c", 100);

@@ -117,6 +117,76 @@ pub fn run(f: &mut Function) -> bool {
     for &b in &cfg.rpo {
         changed |= simplify_branch(f, b);
     }
+    changed |= vector_phis(f);
+    changed
+}
+
+/// The phis of `f64` read only by splats into vectors of two `f64` (the
+/// bits of a vector of 8 bytes, see [`halves_equal`]), one of whose values
+/// is the low half of a vector whose halves are the same: made phis of the
+/// vectors, the splats replaced by them. Each of its other values is splat
+/// at the end of the block it comes from. A loop that carries a vector of
+/// 8 bytes then keeps it in its register, rather than making it again from
+/// its low half at each turn.
+fn vector_phis(f: &mut Function) -> bool {
+    let both = Type::Vector(ryvex_ir::Lane::F64);
+    let mut users: Vec<Vec<Value>> = vec![vec![]; f.insts.len()];
+    let mut in_term = vec![false; f.insts.len()];
+    for b in &f.blocks {
+        for &v in &b.insts {
+            f.inst(v).for_each_arg(|a| users[a.index()].push(v));
+        }
+        if let Some(a) = b.term.arg() {
+            in_term[a.index()] = true;
+        }
+    }
+    let low = |f: &Function, x: Value| match *f.inst(x) {
+        Inst::VExtract(a, 0) if f.ty(a) == Some(both) && halves_equal(f, a, &mut vec![], &mut 64) => Some(a),
+        _ => None,
+    };
+    let mut repl = Replacements::new(f);
+    let mut dead = vec![false; f.insts.len()];
+    let mut changed = false;
+    let phis: Vec<(ryvex_ir::Block, Value)> = f
+        .block_ids()
+        .flat_map(|b| f.block(b).insts.iter().map(move |&v| (b, v)))
+        .filter(|&(_, v)| matches!(f.inst(v), Inst::Phi(_)) && f.ty(v) == Some(Type::F64))
+        .collect();
+    for (_, p) in phis {
+        let splats = &users[p.index()];
+        if splats.is_empty()
+            || in_term[p.index()]
+            || !splats.iter().all(|&u| matches!(f.inst(u), Inst::VSplat(x) if *x == p) && f.ty(u) == Some(both))
+        {
+            continue;
+        }
+        let Inst::Phi(list) = f.inst(p).clone() else { unreachable!() };
+        if !list.iter().any(|&(_, x)| low(f, x).is_some()) {
+            continue;
+        }
+        let mut out = vec![];
+        for (pred, x) in list {
+            let v = match low(f, x) {
+                Some(a) => a,
+                None => {
+                    let s = f.add_inst(Inst::VSplat(x), Some(both));
+                    f.block_mut(pred).insts.push(s);
+                    s
+                }
+            };
+            out.push((pred, v));
+        }
+        f.insts[p.index()] = ryvex_ir::InstData { inst: Inst::Phi(out), ty: Some(both) };
+        for &u in &users[p.index()] {
+            repl.set(u, p);
+            dead[u.index()] = true;
+        }
+        changed = true;
+    }
+    if changed {
+        repl.apply(f);
+        remove_marked(f, &dead);
+    }
     changed
 }
 
@@ -175,6 +245,15 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
             splatted(f, v).map(|x| Simple::Inst(Inst::VSplat(x)))
         }
         Inst::VSplat(x) => {
+            // The low half of a vector whose halves are the same, made
+            // again: that vector (a vector of 8 bytes, see `halves_equal`).
+            if let Inst::VExtract(a, 0) = *f.inst(x)
+                && f.ty(a) == Some(ty)
+                && matches!(ty, Type::Vector(l) if l.count() == 2)
+                && halves_equal(f, a, &mut vec![], &mut 64)
+            {
+                return Some(Simple::Value(a));
+            }
             let (lane, bits) = (ty.lane()?, const_bits(f, x)?);
             let all = ryvex_ir::vector::from_lanes(lane, (0..ty.lanes()).map(|_| bits));
             Some(Simple::Inst(Inst::VConst(ryvex_ir::vector::to_bytes(all))))
@@ -231,6 +310,58 @@ fn simplify_extract(f: &Function, a: Value, k: u8, ty: Type) -> Option<Simple> {
             (!(ty.is_float() && float_of(ty, bits).is_nan())).then_some(Simple::Const(bits))
         }
         _ => None,
+    }
+}
+
+/// Whether the high half of a vector is known to hold the lanes of its low
+/// half: so is a splat, and what lane-wise operations make of such vectors.
+/// The front-ends keep a vector of 8 bytes so, in the low half of a vector
+/// of the IR ([`Inst::VSplat`] of the `f64` of its bits where it is read
+/// from memory or received), so that the `f64` of its low half, made a
+/// vector again, is that vector. A phi reached again on a cycle (in
+/// `phis`) is so if its other values are. `budget` bounds the values
+/// visited. Only for a vector of 16 bytes.
+pub(crate) fn halves_equal(f: &Function, v: Value, phis: &mut Vec<Value>, budget: &mut u32) -> bool {
+    let Some(Type::Vector(lane)) = f.ty(v) else { return false };
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let half = lane.count() as usize / 2;
+    match f.inst(v) {
+        Inst::VSplat(_) => true,
+        Inst::VConst(bytes) => bytes[..8] == bytes[8..16],
+        Inst::VBin(op, a, b) => {
+            let shift = matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr);
+            halves_equal(f, *a, phis, budget) && (shift || halves_equal(f, *b, phis, budget))
+        }
+        Inst::VIcmp(_, a, b) | Inst::VFcmp(_, a, b) => {
+            halves_equal(f, *a, phis, budget) && halves_equal(f, *b, phis, budget)
+        }
+        // Lane by lane, or the same bytes.
+        Inst::Cast(_, a) => halves_equal(f, *a, phis, budget),
+        Inst::Select(_, a, b) => halves_equal(f, *a, phis, budget) && halves_equal(f, *b, phis, budget),
+        // Each lane of the high half picks what the lane of the low half
+        // does.
+        Inst::VShuffle(_, _, picks) => (0..half).all(|i| picks[i] == picks[i + half]),
+        // The same value put in a lane of each half.
+        Inst::VInsert(w, x, k) => match *f.inst(*w) {
+            Inst::VInsert(u, y, j) if y == *x && (j as usize).abs_diff(*k as usize) == half => {
+                halves_equal(f, u, phis, budget)
+            }
+            _ => false,
+        },
+        Inst::Phi(list) => {
+            if phis.contains(&v) {
+                return true;
+            }
+            phis.push(v);
+            let all = list.iter().all(|&(_, x)| halves_equal(f, x, phis, budget));
+            phis.pop();
+            all
+        }
+        Inst::Copy(a) => halves_equal(f, *a, phis, budget),
+        _ => false,
     }
 }
 

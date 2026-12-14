@@ -35,9 +35,16 @@
 //! calls them. Its result is in st0: see [`abi::Class::X87`].
 //!
 //! A vector of GCC and clang (`__attribute__((vector_size(n)))`) is
-//! handled by address, as a structure is: each operation reads the elements
-//! of its operands one by one and writes those of its result in a slot of
-//! the frame ([`FnGen::expr_vector`]). Elements narrower than `int` are
+//! handled by address, as a structure is: each operation reads its
+//! operands and writes its result in a slot of the frame
+//! ([`FnGen::expr_vector`]). Those of 16 bytes, and on x86-64 and AArch64
+//! those of 8 bytes, are vectors of the IR ([`FnGen::ir_vector`]), read,
+//! computed and written whole; one of 8 bytes is the low half of a vector
+//! of the IR whose high half holds the same lanes, read and written as the
+//! `f64` of its bits, the low half of a register of SSE or a `d` register
+//! of NEON ([`FnGen::short_vector`]). The operations the IR does not have
+//! (divisions, shifts by a vector), and every operation of the other
+//! vectors, read the elements one by one; elements narrower than `int` are
 //! computed in `int` and truncated, which wraps as the operation of their
 //! width does.
 //!
@@ -1038,6 +1045,19 @@ impl<'a> FnGen<'a> {
             let v = self.load(t, src, soff + o as i64);
             self.store(v, dst, doff + o as i64);
             o += chunk;
+        }
+    }
+
+    /// Copies a value of type `ty` from `src` to `dst`: a vector of 8 bytes
+    /// as the `f64` of its bits ([`FnGen::short_vector`]), which keeps the
+    /// slots it goes through promotable; anything else as [`FnGen::copy`].
+    fn copy_typed(&mut self, dst: Value, src: Value, ty: &Type) {
+        if self.short_vector(ty) {
+            let d = self.load(T::F64, src, 0);
+            self.store(d, dst, 0);
+        } else {
+            let (size, align) = (self.size(ty), self.types.align(ty));
+            self.copy(dst, 0, src, 0, size, align);
         }
     }
 
@@ -2483,9 +2503,8 @@ impl<'a> FnGen<'a> {
             Class::Pieces(ps) => {
                 let src = self.mem(e)?;
                 let size = self.size(&e.ty);
-                let align = self.types.align(&e.ty);
                 let tmp = self.slot(size.next_multiple_of(8), 8);
-                self.copy(tmp, 0, src, 0, size, align);
+                self.copy_typed(tmp, src, &e.ty);
                 let vals: Vec<Value> = ps.iter().map(|&(t, off)| self.load(t, tmp, off as i64)).collect();
                 for (i, &v) in vals.iter().enumerate().skip(1) {
                     self.push(Inst::RetExtra(i as u32, v), None);
@@ -2649,21 +2668,28 @@ impl<'a> FnGen<'a> {
         let Some(vty) = self.ir_vector(ty) else { return Ok(false) };
         let lane = vty.lane().expect("a vector");
         let w = lane.bytes() as u64;
+        let size = self.size(ty);
+        // A vector of 8 bytes: its lanes again in the high half.
+        let n = (size / w) as u32;
         let order = if self.types.big_endian { ryvex_ir::ByteOrder::Big } else { ryvex_ir::ByteOrder::Little };
         let v = match &init.items[..] {
-            [InitItem { offset: 0, kind: InitKind::Copy(e) }] if self.ir_vector(&e.ty).is_some() => {
+            [InitItem { offset: 0, kind: InitKind::Copy(e) }]
+                if self.ir_vector(&e.ty) == Some(vty) && self.size(&e.ty) == size =>
+            {
                 let src = self.mem(e)?;
-                self.load(vty, src, 0)
+                self.load_vector(vty, ty, src, 0)
             }
-            [InitItem { offset: 0, kind: InitKind::Bytes(b) }] if b.len() == vty.bytes() as usize => {
-                let x = ryvex_ir::vector::from_memory(b, vty, order);
+            [InitItem { offset: 0, kind: InitKind::Bytes(b) }] if b.len() as u64 == size => {
+                // Of 8 bytes, again in the high half.
+                let bytes: Vec<u8> = b.iter().cycle().take(vty.bytes() as usize).copied().collect();
+                let x = ryvex_ir::vector::from_memory(&bytes, vty, order);
                 self.push(Inst::VConst(ryvex_ir::vector::to_bytes(x)), Some(vty))
             }
             items
                 if items.iter().all(|i| {
                     matches!(&i.kind, InitKind::Scalar(e, None) if vt(&e.ty) == lane.ty() && !self.types.is_pair(&e.ty))
                         && i.offset.is_multiple_of(w)
-                        && i.offset < vty.bytes() as u64
+                        && i.offset < size
                 }) =>
             {
                 // The constant elements in the constant, the others put in.
@@ -2675,24 +2701,30 @@ impl<'a> FnGen<'a> {
                     let k = (i.offset / w) as u32;
                     // A later element of the same place replaces it.
                     others.retain(|o: &(u32, Value)| o.0 != k);
-                    match *self.func.inst(x) {
-                        Inst::Iconst(c) => bits = ryvex_ir::vector::with_lane(bits, lane, k, c),
-                        Inst::Fconst(c) => {
-                            let c = if lane == ryvex_ir::Lane::F32 { (c as f32).to_bits() as u64 } else { c.to_bits() };
-                            bits = ryvex_ir::vector::with_lane(bits, lane, k, c)
+                    let c = match *self.func.inst(x) {
+                        Inst::Iconst(c) => c,
+                        Inst::Fconst(c) if lane == ryvex_ir::Lane::F32 => (c as f32).to_bits() as u64,
+                        Inst::Fconst(c) => c.to_bits(),
+                        _ => {
+                            others.push((k, x));
+                            continue;
                         }
-                        _ => others.push((k, x)),
+                    };
+                    for at in (k..vty.lanes()).step_by(n as usize) {
+                        bits = ryvex_ir::vector::with_lane(bits, lane, at, c);
                     }
                 }
                 let mut v = self.push(Inst::VConst(ryvex_ir::vector::to_bytes(bits)), Some(vty));
                 for (k, x) in others {
-                    v = self.push(Inst::VInsert(v, x, k as u8), Some(vty));
+                    for at in (k..vty.lanes()).step_by(n as usize) {
+                        v = self.push(Inst::VInsert(v, x, at as u8), Some(vty));
+                    }
                 }
                 v
             }
             _ => return Ok(false),
         };
-        self.store(v, base, 0);
+        self.store_vector(v, ty, base, 0);
         Ok(true)
     }
 
@@ -2964,6 +2996,26 @@ impl<'a> FnGen<'a> {
         }))
     }
 
+    /// The vector of the IR and the place of the element `*p` reads, of
+    /// type `ty`, when it is `v[k]` (`*((elem *)&v + k)`) with a constant
+    /// `k` in the vector, `v` not volatile.
+    fn vector_lane<'e>(&self, p: &'e Expr, ty: &Type) -> Option<(&'e Expr, u8)> {
+        let (base, k) = match &p.kind {
+            ExprKind::PtrAdd(base, i, scale) => match i.kind {
+                ExprKind::Int(k) => (&**base, (k as i64).checked_mul(*scale as i64)?),
+                _ => return None,
+            },
+            _ => (p, 0),
+        };
+        let ExprKind::Cast(addr) = &base.kind else { return None };
+        let ExprKind::Addr(x) = &addr.kind else { return None };
+        let (elem, n) = x.ty.vector()?;
+        let w = self.size(elem) as i64;
+        let vty = self.ir_vector(&x.ty)?;
+        let fits = !x.volatile && !p.volatile && elem.unqualified() == ty.unqualified() && vt(ty) == vty.lane()?.ty();
+        (fits && k >= 0 && k % w == 0 && k / w < n as i64).then_some((&**x, (k / w) as u8))
+    }
+
     /// A slot for a vector of type `ty`, aligned as it is.
     fn vector_slot(&mut self, ty: &Type) -> Value {
         let (size, align) = (self.size(ty), self.types.align(ty));
@@ -2974,8 +3026,10 @@ impl<'a> FnGen<'a> {
     /// elements of 1, 2, 4 or 8 bytes (a vector of three elements, which
     /// takes 16 bytes too, has none): its values are then computed whole,
     /// in the vector registers of the targets that have them. On x86-64
-    /// (System V), one of 32 bytes too: in ymm registers with AVX, by
-    /// halves otherwise (and on the other targets, by elements).
+    /// and AArch64 also one of 8 bytes, as the low half of a vector of the
+    /// IR ([`FnGen::short_vector`]). On x86-64 (System V), one of 32 bytes
+    /// too: in ymm registers with AVX, by halves otherwise (and on the
+    /// other targets, by elements).
     fn ir_vector(&self, ty: &Type) -> Option<T> {
         let (elem, n) = ty.vector()?;
         let lane = ryvex_ir::Lane::of(vt(elem))?;
@@ -2984,9 +3038,82 @@ impl<'a> FnGen<'a> {
         }
         match self.size(ty) {
             16 if lane.count() == n => Some(T::Vector(lane)),
+            8 if lane.count() == 2 * n && self.short_vectors() => Some(T::Vector(lane)),
             32 if 2 * lane.count() == n && self.conv == Conv::SysV => Some(T::Wide(lane)),
             _ => None,
         }
+    }
+
+    /// Whether the vectors of 8 bytes are computed in vector registers:
+    /// on x86-64 (the low half of a register of SSE) and AArch64 (a `d`
+    /// register of NEON), whose backends have them. Elsewhere they would
+    /// be computed lane by lane, twice as many lanes as they have.
+    fn short_vectors(&self) -> bool {
+        matches!(self.conv, Conv::SysV | Conv::Win64 | Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64)
+    }
+
+    /// Whether a vector type of C with a vector of the IR has 8 bytes: its
+    /// value is then the low half of that vector, whose high half holds the
+    /// same lanes again (a load gives both halves the 8 bytes of memory,
+    /// and every operation keeps them so), and it is read and written in
+    /// memory as the `f64` of its bits, the `d` register of AArch64, which
+    /// is also how it crosses calls.
+    fn short_vector(&self, ty: &Type) -> bool {
+        self.ir_vector(ty).is_some() && self.size(ty) == 8
+    }
+
+    /// The vector of type `vty` (that of the IR of `ty`) at `addr + off`.
+    fn load_vector(&mut self, vty: T, ty: &Type, addr: Value, off: i64) -> Value {
+        if !self.short_vector(ty) {
+            return self.load(vty, addr, off);
+        }
+        let d = self.load(T::F64, addr, off);
+        self.short_of_bits(vty, d)
+    }
+
+    /// The vector of type `vty` whose halves both hold the bits of `d`, an
+    /// `f64`.
+    fn short_of_bits(&mut self, vty: T, d: Value) -> Value {
+        let both = T::Vector(ryvex_ir::Lane::F64);
+        let v = self.push(Inst::VSplat(d), Some(both));
+        self.cast_ir(CastOp::Bitcast, v, vty)
+    }
+
+    /// The `f64` of the bits of the low half of a vector.
+    fn bits_of_short(&mut self, v: Value) -> Value {
+        let both = T::Vector(ryvex_ir::Lane::F64);
+        let x = self.cast_ir(CastOp::Bitcast, v, both);
+        self.push(Inst::VExtract(x, 0), Some(T::F64))
+    }
+
+    /// Stores the vector `v` of the IR of `ty` at `addr + off`: of 8 bytes,
+    /// its low half alone.
+    fn store_vector(&mut self, v: Value, ty: &Type, addr: Value, off: i64) {
+        let x = if self.short_vector(ty) { self.bits_of_short(v) } else { v };
+        self.store(x, addr, off);
+    }
+
+    /// The picks of a `vshuffle` of two vectors of `n` elements each into
+    /// one of `picks.len()` elements, the vectors of the IR having `lanes`
+    /// lanes: those of the second start at lane `lanes`. An element left
+    /// undefined (-1) is the first. A result of 8 bytes has its picks
+    /// again in its high half.
+    fn shuffle_picks(picks: &[i64], n: usize, lanes: usize) -> [u8; 32] {
+        let mut k = [0u8; 32];
+        for (i, &p) in picks.iter().enumerate() {
+            k[i] = match p {
+                p if p < 0 => 0,
+                p if (p as usize) < n => p as u8,
+                p => (lanes + p as usize - n) as u8,
+            };
+        }
+        let m = picks.len();
+        if m < lanes {
+            for i in m..lanes {
+                k[i] = k[i - m];
+            }
+        }
+        k
     }
 
     /// `op` on the vectors at `x` and `y` of type `ty` whole, into a new
@@ -3022,11 +3149,11 @@ impl<'a> FnGen<'a> {
         };
         // Known before any instruction is written.
         inst(x, y)?;
-        let a = self.load(vty, x, 0);
-        let b = self.load(vty, y, 0);
+        let a = self.load_vector(vty, ty, x, 0);
+        let b = self.load_vector(vty, ty, y, 0);
         let r = self.push(inst(a, b).expect("checked"), Some(rvty));
         let out = self.vector_slot(rty);
-        self.store(r, out, 0);
+        self.store_vector(r, rty, out, 0);
         Some(out)
     }
 
@@ -3047,10 +3174,10 @@ impl<'a> FnGen<'a> {
         let x = self.mem(a)?;
         let count = self.rval(n)?;
         let count = self.resize(count, T::I32, false);
-        let v = self.load(vty, x, 0);
+        let v = self.load_vector(vty, &a.ty, x, 0);
         let r = self.push(Inst::VBin(ir, v, count), Some(vty));
         let out = self.vector_slot(&a.ty);
-        self.store(r, out, 0);
+        self.store_vector(r, &a.ty, out, 0);
         Ok(Some(out))
     }
 
@@ -3061,7 +3188,9 @@ impl<'a> FnGen<'a> {
         if dst.volatile || src.volatile || dst.bits.is_some() || src.bits.is_some() {
             return false;
         }
-        let v = self.load(vty, src.base, src.off);
+        // Of 8 bytes, the `f64` of its bits, as everywhere else.
+        let t = if self.short_vector(ty) { T::F64 } else { vty };
+        let v = self.load(t, src.base, src.off);
         self.store(v, dst.base, dst.off);
         true
     }
@@ -3128,7 +3257,7 @@ impl<'a> FnGen<'a> {
                 let vty = self.ir_vector(ty).expect("a vector");
                 let lane = vty.lane().expect("a vector");
                 let x = self.mem(a)?;
-                let v = self.load(vty, x, 0);
+                let v = self.load_vector(vty, ty, x, 0);
                 let r = if lane.is_float() {
                     // The sign of each element flipped (-0.0 for 0.0).
                     let ity = vty.with_lane(lane.int());
@@ -3147,7 +3276,7 @@ impl<'a> FnGen<'a> {
                     self.push(Inst::VBin(IrBin::Xor, v, ones), Some(vty))
                 };
                 let out = self.vector_slot(ty);
-                self.store(r, out, 0);
+                self.store_vector(r, ty, out, 0);
                 RV::Mem(out)
             }
             ExprKind::Unary(op, a) if a.ty.is_vector() => {
@@ -3176,7 +3305,7 @@ impl<'a> FnGen<'a> {
                 let v = self.rval(x)?;
                 let r = self.push(Inst::VSplat(v), self.ir_vector(ty));
                 let out = self.vector_slot(ty);
-                self.store(r, out, 0);
+                self.store_vector(r, ty, out, 0);
                 RV::Mem(out)
             }
             ExprKind::Splat(x) => {
@@ -3189,20 +3318,19 @@ impl<'a> FnGen<'a> {
                 }
                 RV::Mem(out)
             }
-            // An element left undefined (-1) is the first.
+            // Of 16 bytes or of 8 (two halves joined, a half taken...); an
+            // element left undefined (-1) is the first.
             ExprKind::Shuffle(a, b, picks)
                 if self.ir_vector(ty).is_some() && self.ir_vector(&a.ty) == self.ir_vector(ty) =>
             {
                 let vty = self.ir_vector(ty).expect("a vector");
                 let (x, y) = (self.mem(a)?, self.mem(b)?);
-                let (va, vb) = (self.load(vty, x, 0), self.load(vty, y, 0));
-                let mut k = [0u8; 32];
-                for (i, &p) in picks.iter().enumerate() {
-                    k[i] = p.max(0) as u8;
-                }
+                let (va, vb) = (self.load_vector(vty, &a.ty, x, 0), self.load_vector(vty, &b.ty, y, 0));
+                let n = a.ty.vector().expect("a vector").1 as usize;
+                let k = Self::shuffle_picks(picks, n, vty.lanes() as usize);
                 let r = self.push(Inst::VShuffle(va, vb, k), Some(vty));
                 let out = self.vector_slot(ty);
-                self.store(r, out, 0);
+                self.store_vector(r, ty, out, 0);
                 RV::Mem(out)
             }
             ExprKind::Shuffle(a, b, picks) => {
@@ -3236,13 +3364,13 @@ impl<'a> FnGen<'a> {
                     _ => None,
                 };
                 let x = self.mem(a)?;
-                let v = self.load(from, x, 0);
+                let v = self.load_vector(from, &a.ty, x, 0);
                 let r = match op {
                     Some(op) => self.push(Inst::Cast(op, v), Some(to)),
                     None => self.cast_ir(CastOp::Bitcast, v, to),
                 };
                 let out = self.vector_slot(ty);
-                self.store(r, out, 0);
+                self.store_vector(r, ty, out, 0);
                 RV::Mem(out)
             }
             ExprKind::ConvertVector(a) => {
@@ -3265,6 +3393,11 @@ impl<'a> FnGen<'a> {
                 let at = LV { base: out, off: 0, bits: None, volatile: false };
                 match self.expr(x)? {
                     RV::Wide(p) => self.store_wide(p, at),
+                    // Of 8 bytes, the `f64` of its bits, as everywhere else.
+                    RV::Val(v) if self.short_vector(ty) && self.ty(v) == T::I64 => {
+                        let d = self.cast_ir(CastOp::Bitcast, v, T::F64);
+                        self.store(d, out, 0)
+                    }
                     RV::Val(v) => self.store(v, out, 0),
                     _ => return err(x.loc, "internal error: expected an integer"),
                 }
@@ -3273,7 +3406,14 @@ impl<'a> FnGen<'a> {
             ExprKind::Cast(x) if x.ty.is_vector() && !ty.is_void() => {
                 let src = self.mem(x)?;
                 let at = LV { base: src, off: 0, bits: None, volatile: false };
-                if ty.is_int128() { RV::Wide(self.load_wide(at)) } else { RV::Val(self.load(vt(ty), src, 0)) }
+                if ty.is_int128() {
+                    RV::Wide(self.load_wide(at))
+                } else if self.short_vector(&x.ty) && vt(ty) == T::I64 {
+                    let d = self.load(T::F64, src, 0);
+                    RV::Val(self.cast_ir(CastOp::Bitcast, d, vt(ty)))
+                } else {
+                    RV::Val(self.load(vt(ty), src, 0))
+                }
             }
             ExprKind::CompoundAssign(op, l, r, _, _) if ty.is_vector() => {
                 let y = self.mem(r)?;
@@ -3308,6 +3448,15 @@ impl<'a> FnGen<'a> {
             ExprKind::Int(v) => RV::Val(self.iconst(vt(ty), *v as i64)),
             ExprKind::Float(f) => RV::Val(self.fconst(vt(ty), *f)),
             ExprKind::Quad(_) => return err(e.loc, "internal error: a long double of 128 bits as a scalar"),
+            // An element of a vector of the IR at a constant place: its
+            // lane, the vector read whole, so that a vector kept in a slot
+            // is never read there in pieces and the slot is promoted.
+            ExprKind::Deref(p) if let Some((x, k)) = self.vector_lane(p, ty) => {
+                let vty = self.ir_vector(&x.ty).expect("a vector");
+                let a = self.mem(x)?;
+                let v = self.load_vector(vty, &x.ty, a, 0);
+                RV::Val(self.push(Inst::VExtract(v, k), Some(vt(ty))))
+            }
             ExprKind::Local(_)
             | ExprKind::Global(_)
             | ExprKind::Str(_)
@@ -4237,7 +4386,7 @@ impl<'a> FnGen<'a> {
                 let size = self.size(t);
                 let tmp = self.slot(size.next_multiple_of(8), 8);
                 match v {
-                    RV::Mem(src) => self.copy(tmp, 0, *src, 0, size, self.types.align(t)),
+                    RV::Mem(src) => self.copy_typed(tmp, *src, t),
                     // A float whose bytes travel (ELFv2).
                     RV::Val(x) => self.store(*x, tmp, 0),
                     RV::Wide(_) | RV::None => return err(loc, "internal error: a structure argument"),
@@ -4590,7 +4739,7 @@ impl<'a> FnGen<'a> {
                 (Class::Pieces(ps), RV::Mem(src)) => {
                     let size = self.size(t);
                     let tmp = self.slot(size.next_multiple_of(8), 8);
-                    self.copy(tmp, 0, *src, 0, size, self.types.align(t));
+                    self.copy_typed(tmp, *src, t);
                     let kinds: Vec<T> = ps.iter().map(|p| p.0).collect();
                     // One piece is placed as a scalar is.
                     let places = if let [t] = kinds[..] { Some(vec![slots.scalar(t)]) } else { slots.pieces(&kinds) };

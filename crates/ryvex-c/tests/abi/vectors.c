@@ -314,6 +314,101 @@ u64 MINE(vary32)(int n, ...) {
 }
 #endif
 
+/* Structures and arrays of vectors by value, where RYVEX passes them as
+   clang does (x86-64 and AArch64): of the class SSE for a vector of 8
+   bytes on x86-64 System V, whole in a register of SSE for one of 16 bytes
+   alone, in memory beyond 16 bytes; homogeneous aggregates of 1 to 4
+   vectors of one size in vector registers on AArch64 (d registers for 8
+   bytes), the others in integer registers or by the address of a copy;
+   as the other structures on Windows on x64. Those of vectors of 16 bytes
+   are left out on Windows on ARM64 (whole in vector registers, refused as
+   a vector of 16 bytes alone is). Among variable arguments, read by the
+   va_arg of each side, on x86-64 System V and AArch64 Linux. */
+#if defined(__x86_64__) || defined(__aarch64__)
+#define STRUCTS 1
+#else
+#define STRUCTS 0
+#endif
+#if STRUCTS && !(defined(_WIN32) && defined(__aarch64__))
+#define STRUCTS16 1
+#else
+#define STRUCTS16 0
+#endif
+#if STRUCTS && !defined(_WIN32) && !defined(__APPLE__)
+#define VARY_STRUCTS 1
+#else
+#define VARY_STRUCTS 0
+#endif
+
+#if STRUCTS
+struct hva2 { v2f a; v2f b; };
+struct hva3 { v4s a[3]; };
+struct mixed8 { v2i a; i64 b; };
+struct floats8 { float x; float y; v2f z; };
+struct five { v2f a, b, c, d, e; };
+struct one8 { v4s a; };
+
+struct hva2 MINE(st_hva2)(struct hva2 x, int k, struct hva2 y) {
+    struct hva2 r = {x.a * y.b + (float)k, x.b - y.a};
+    return r;
+}
+struct hva3 MINE(st_hva3)(double d, struct hva3 x, struct one8 y) {
+    struct hva3 r = {{x.a[0] + y.a, x.a[1] * y.a, x.a[2] - (short)d}};
+    return r;
+}
+struct mixed8 MINE(st_mixed8)(struct mixed8 x, struct floats8 f) {
+    struct mixed8 r = {x.a * 3 + (int)f.x, x.b + (i64)(f.z[1] * 4) + (i64)f.y};
+    return r;
+}
+struct floats8 MINE(st_floats8)(struct floats8 f, float s) {
+    struct floats8 r = {f.y * s, f.x + s, f.z * s};
+    return r;
+}
+struct five MINE(st_five)(struct five x, struct one8 o, int k) {
+    struct five r = {x.e, x.d + (float)k, x.c, x.b * 2, x.a + (float)o.a[3]};
+    return r;
+}
+/* The vector registers of most targets taken: the last ones whole on the
+   stack. */
+v2f MINE(st_many)(struct hva2 a, struct hva2 b, struct hva2 c, struct hva2 d, struct hva2 e, v2f f) {
+    return a.a + b.b + c.a * 2 + d.b * 3 + e.a * 4 + e.b + f;
+}
+#endif
+#if STRUCTS16
+struct one16 { v4f a; };
+struct two16 { v4i a; v4i b; };
+struct one16 MINE(st_one16)(struct one16 x, float s, struct one16 y) {
+    struct one16 r = {x.a * s + y.a};
+    return r;
+}
+struct two16 MINE(st_two16)(struct two16 x, int k) {
+    struct two16 r = {x.b + k, x.a - x.b};
+    return r;
+}
+#endif
+#if VARY_STRUCTS
+u64 MINE(vary_structs)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = (u64)n;
+    struct hva2 a = va_arg(ap, struct hva2);
+    MIX_FLT(h, a.a, 2);
+    MIX_FLT(h, a.b, 2);
+    MIX(h, va_arg(ap, int));
+    struct mixed8 m = va_arg(ap, struct mixed8);
+    MIX_INT(h, m.a, 2);
+    MIX(h, m.b);
+    struct floats8 f = va_arg(ap, struct floats8);
+    MIX(h, FLT(f.x));
+    MIX_FLT(h, f.z, 2);
+    struct hva3 s = va_arg(ap, struct hva3);
+    MIX_INT(h, s.a[2], 4);
+    MIX(h, FLT(va_arg(ap, double)));
+    va_end(ap);
+    return h;
+}
+#endif
+
 typedef v2i (*vfn)(v2i, i64, v2i);
 vfn MINE(pick)(void) { return MINE(i2); }
 
@@ -368,6 +463,21 @@ u64 THEIRS(vary1)(int, ...);
 u64 THEIRS(vary32)(int, ...);
 #endif
 vfn THEIRS(pick)(void);
+#if STRUCTS
+struct hva2 THEIRS(st_hva2)(struct hva2, int, struct hva2);
+struct hva3 THEIRS(st_hva3)(double, struct hva3, struct one8);
+struct mixed8 THEIRS(st_mixed8)(struct mixed8, struct floats8);
+struct floats8 THEIRS(st_floats8)(struct floats8, float);
+struct five THEIRS(st_five)(struct five, struct one8, int);
+v2f THEIRS(st_many)(struct hva2, struct hva2, struct hva2, struct hva2, struct hva2, v2f);
+#endif
+#if STRUCTS16
+struct one16 THEIRS(st_one16)(struct one16, float, struct one16);
+struct two16 THEIRS(st_two16)(struct two16, int);
+#endif
+#if VARY_STRUCTS
+u64 THEIRS(vary_structs)(int, ...);
+#endif
 void THEIRS(store)(v2f, v4c, v2f *, v4c *);
 
 /* Each case with the function of the other side, then with that of this
@@ -458,6 +568,54 @@ void MINE(run)(i64 k) {
         v8f f8 = {x, 1, 2, 3, x + 4, 5, 6, -x};
         v4l l4 = {k, k << 33, -k, 5};
         VARIABLE(vary32, j, j * 7, l4, (double)x, f8, k * 11);
+    }
+#endif
+#if STRUCTS
+    {
+        struct hva2 h1 = {f2, f2b}, h2 = {f2b * 2, f2 + 1};
+        struct one8 o = {s4b};
+        struct hva3 t = {{s4, s4b, s4 + s4b}};
+        struct mixed8 m = {i2, k * 5};
+        struct floats8 fl = {x, x + 1, f2b};
+        struct five fv = {f2, f2b, f2 * 3, f2b + 4, f2 - f2b};
+        for (int side = 0; side < 2; side++) {
+            struct hva2 r1 = (side ? MINE(st_hva2) : THEIRS(st_hva2))(h1, j, h2);
+            FOLD(r1.a, 2, FLT);
+            FOLD(r1.b, 2, FLT);
+            struct hva3 r2 = (side ? MINE(st_hva3) : THEIRS(st_hva3))(x * 3, t, o);
+            for (int i = 0; i < 3; i++)
+                FOLD(r2.a[i], 4, INT);
+            struct mixed8 r3 = (side ? MINE(st_mixed8) : THEIRS(st_mixed8))(m, fl);
+            FOLD(r3.a, 2, INT);
+            check((u64)r3.b);
+            struct floats8 r4 = (side ? MINE(st_floats8) : THEIRS(st_floats8))(fl, x);
+            check((u64)FLT(r4.x) + 7 * (u64)FLT(r4.y));
+            FOLD(r4.z, 2, FLT);
+            struct five r5 = (side ? MINE(st_five) : THEIRS(st_five))(fv, o, j);
+            FOLD(r5.a, 2, FLT);
+            FOLD(r5.b, 2, FLT);
+            FOLD(r5.e, 2, FLT);
+            v2f r6 = (side ? MINE(st_many) : THEIRS(st_many))(h1, h2, h1, h2, h1, f2);
+            FOLD(r6, 2, FLT);
+        }
+#if VARY_STRUCTS
+        VARIABLE(vary_structs, j, h1, j * 3, m, fl, t, (double)x);
+#endif
+    }
+#endif
+#if STRUCTS16
+    {
+        v4f q = {x, 1, -x, 3}, qb = {2, x, 4, x * x};
+        v4i qi = {j, 2, -j, 4}, qib = {7, j * j, 9, -1};
+        struct one16 a = {q}, b = {qb};
+        struct two16 c = {qi, qib};
+        for (int side = 0; side < 2; side++) {
+            struct one16 r1 = (side ? MINE(st_one16) : THEIRS(st_one16))(a, x, b);
+            FOLD(r1.a, 4, FLT);
+            struct two16 r2 = (side ? MINE(st_two16) : THEIRS(st_two16))(c, j);
+            FOLD(r2.a, 4, INT);
+            FOLD(r2.b, 4, INT);
+        }
     }
 #endif
     FOLD(THEIRS(pick)()(i2b, k, i2), 2, INT);

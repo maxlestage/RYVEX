@@ -58,6 +58,8 @@ const SSHR_IMM: u32 = 0x4f00_0400;
 const USHR_IMM: u32 = 0x6f00_0400;
 const DUP_GENERAL: u32 = 0x4e00_0c00;
 const DUP_ELEMENT: u32 = 0x4e00_0400;
+/// `ld1r {vt.2d}, [xn]`: 8 bytes of memory in both halves.
+const LD1R_2D: u32 = 0x4d40_cc00;
 const UMOV: u32 = 0x0e00_3c00;
 const INS_GENERAL: u32 = 0x4e00_1c00;
 const INS_ELEMENT: u32 = 0x6e00_0400;
@@ -157,6 +159,12 @@ impl Lower<'_> {
             I::VConst(bytes) => {
                 let d = self.reg(v);
                 self.vconst(d, ryvex_ir::vector::from_bytes(&bytes)[0])
+            }
+            // `ld1r {vd.2d}, [xn]`: the load of `x` made here.
+            I::VSplat(x) if self.fused[x.index()] => {
+                let I::Load(a, 0) = *f.inst(x) else { unreachable!("a load fused into its splat") };
+                let (ra, d) = (self.reg(a), self.reg(v));
+                self.neon2(LD1R_2D, d, ra)
             }
             I::VSplat(x) => {
                 let lane = t.and_then(Type::lane).expect("a vector");

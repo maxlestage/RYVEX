@@ -202,6 +202,61 @@ fn fold_computes_constants() {
     assert_eq!(f.inst(r), &Inst::Iconst(7 * 128 + 1), "{f}");
 }
 
+/// A vector of 8 bytes as the front-ends keep it: the low half of a vector
+/// whose high half repeats it, made again by a splat of the `f64` of that
+/// half. The splat of a half of a vector whose halves are known to be the
+/// same goes, and the `f64` phi of a loop that only splats becomes a phi of
+/// the vector; a vector whose halves may differ keeps its splat.
+#[test]
+fn fold_keeps_vectors_of_8_bytes_whole() {
+    let m = apply(
+        "export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 3
+  v1:i32x4 = vsplat v0
+  v2:f64x2 = bitcast v1
+  v3:f64 = vextract v2, 0
+  v20:i64 = iconst 0
+  v21:i64 = iconst 5
+  v22:i64 = iconst 1
+  v30:i32x4 = vconst [1, 2, 3, 4]
+  jump b1
+b1:
+  v4:f64 = phi [b0: v3], [b1: v9]
+  v10:i64 = phi [b0: v20], [b1: v11]
+  v5:f64x2 = vsplat v4
+  v6:i32x4 = bitcast v5
+  v7:i32x4 = vmul v6, v6
+  v8:f64x2 = bitcast v7
+  v9:f64 = vextract v8, 0
+  v11:i64 = add v10, v22
+  v12:i8 = icmp ult v11, v21
+  br v12, b1, b2
+b2:
+  v13:f64x2 = vsplat v9
+  v14:i32x4 = bitcast v13
+  v15:i32 = vextract v14, 1
+  v40:ptr = slot 16, 16
+  store v30, v40
+  v41:i32x4 = load v40
+  v31:f64x2 = bitcast v41
+  v32:f64 = vextract v31, 0
+  v33:f64x2 = vsplat v32
+  v34:i32x4 = bitcast v33
+  v35:i32 = vextract v34, 2
+  v36:i32 = add v15, v35
+  ret v36
+}
+",
+        fold::run,
+    );
+    let f = main_of(&m);
+    // The splat of the vector whose halves may differ stays; the others
+    // go (the first is a constant).
+    assert_eq!(count(f, |i| matches!(i, Inst::VSplat(_))), 1, "{f}");
+    assert!(f.insts.iter().any(|d| matches!(d.inst, Inst::Phi(_)) && d.ty == Some(Type::Vector(Lane::F64))), "{f}");
+}
+
 #[test]
 fn fold_never_folds_a_trapping_division() {
     for (a, b, op) in [("5", "0", "udiv"), ("-128", "-1", "sdiv"), ("-128", "-1", "srem"), ("3", "0", "urem")] {

@@ -78,7 +78,8 @@ struct Lower<'a> {
     slot_values: Vec<(u32, Value)>,
     out: Vec<Inst>,
     outgoing: u32,
-    /// Comparisons folded into the branch that reads them.
+    /// Comparisons folded into the branch that reads them, and the
+    /// other instructions made by those that read them.
     fused: Vec<bool>,
 }
 
@@ -337,10 +338,29 @@ pub fn lower(p: &Prepared, conv: Conv) -> Lowered {
                 l.fused[shl.index()] = true;
             }
         }
+        // The 8 bytes of a vector loaded and splat into both halves of a
+        // vector register (a vector of 8 bytes read from memory, see
+        // `ryvex_c`), with nothing between that writes memory: `ld1r`,
+        // which the splat makes of the load.
+        for (i, &v) in data.insts.iter().enumerate() {
+            if let I::VSplat(x) = *f.inst(v)
+                && f.ty(v) == Some(Type::Vector(ryvex_ir::Lane::F64))
+                && f.ty(x) == Some(Type::F64)
+                && let I::Load(_, 0) = f.inst(x)
+                && p.uses[x.index()] == 1
+                && let Some(j) = data.insts[..i].iter().rposition(|&y| y == x)
+                && data.insts[j + 1..i].iter().all(|&y| !f.inst(y).has_side_effects())
+            {
+                l.fused[x.index()] = true;
+            }
+        }
         // An addition read only as the address of a load or a store of the
         // block, at no offset, is the base and the index of its operand.
         let here: std::collections::HashSet<Value> = data.insts.iter().copied().collect();
         for &v in &data.insts {
+            if l.fused[v.index()] {
+                continue;
+            }
             let (a, t) = match *f.inst(v) {
                 I::Load(a, 0) => (a, f.value_type(v)),
                 I::Store(x, a, 0) if x != a => (a, f.value_type(x)),
