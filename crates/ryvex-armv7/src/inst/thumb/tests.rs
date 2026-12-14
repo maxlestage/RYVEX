@@ -14,12 +14,14 @@ fn frame() -> Frame {
         slot_offsets: vec![-16, -5000],
         slot_places: vec![overalign::place(8, 8, 8), overalign::place(8, 8, 8)],
         spill_base: -16,
+        spill_at: vec![],
         saved: vec![],
         size: 5016,
         dynamic: false,
         outgoing: 0,
         home: 0,
         pic: false,
+        leaf: None,
     }
 }
 

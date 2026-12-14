@@ -38,6 +38,19 @@ const SHT_REL: u32 = 9;
 const SHT_NOBITS: u32 = 8;
 /// The index of the unwinding tables of ARM.
 const SHT_ARM_EXIDX: u32 = 0x7000_0001;
+/// The build attributes of ARM.
+const SHT_ARM_ATTRIBUTES: u32 = 0x7000_0003;
+/// The section of the build attributes of ARM (`Tag_CPU_arch`,
+/// `Tag_ABI_VFP_args`...): the object of data a backend of ARMv7 puts there
+/// is the section of an object file, which the linkers merge and check,
+/// with no symbol; the executables RYVEX links have none.
+pub const ARM_ATTRIBUTES: &str = ".ARM.attributes";
+
+/// Whether an object of data is the build attributes of ARM
+/// ([`ARM_ATTRIBUTES`]).
+pub fn is_attributes(d: &ryvex_ir::Data) -> bool {
+    d.section.as_deref() == Some(ARM_ATTRIBUTES)
+}
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
@@ -932,7 +945,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             }
         }
     }
-    for (i, d) in obj.data.iter().enumerate() {
+    for (i, d) in obj.data.iter().enumerate().filter(|(_, d)| !is_attributes(d)) {
         // In `.tdata`, the value is the offset in the block of a thread. A
         // descriptor of ELFv1 is the function.
         let kind = if is_tls(&d.name) {
@@ -1235,6 +1248,10 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     for s in named {
         // The debugging information is not loaded with the program.
         let flags = if s.name.starts_with(".debug_") { 0 } else { SHF_ALLOC | if s.writable { SHF_WRITE } else { 0 } };
+        if arch == Arch::Armv7 && s.name == ARM_ATTRIBUTES {
+            sections.push(Section::new(&s.name, SHT_ARM_ATTRIBUTES, 0, s.bytes, 1));
+            continue;
+        }
         if arch == Arch::Armv7 && s.name == crate::unwind::ARM_EXIDX {
             // The index of the unwinding tables of ARM: its entries follow
             // the order of the code of `.text`, which the linker keeps
@@ -1627,7 +1644,7 @@ pub fn link_executable_with(
             data: o
                 .data
                 .iter()
-                .filter(|d| !crate::unwind::is_table(d))
+                .filter(|d| !crate::unwind::is_table(d) && !is_attributes(d))
                 .map(|d| match d.section.as_deref().and_then(startup_array) {
                     // `.ctors` and `.dtors`, their words in the order of
                     // `.init_array` and `.fini_array`.

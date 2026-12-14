@@ -54,7 +54,7 @@ use crate::inst::*;
 use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::int64::Helper;
 use ryvex_codegen::prepare::Prepared;
-use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
+use ryvex_codegen::regalloc::{Access, Class, MachInst, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
@@ -242,7 +242,16 @@ struct Lower<'a> {
     /// The code is Thumb-2: the constants and the offsets its instructions
     /// hold.
     thumb: bool,
+    /// The loads and stores of a slot reach it from fp or sp
+    /// ([`Lower::frame_slot`]); not in Thumb-2 in a frame of more than
+    /// [`NEAR_SLOTS`] bytes of slots, where most of them are beyond the
+    /// 4 KiB above sp an instruction reaches: there, the address of a slot
+    /// is a value, read back from near sp.
+    slot_access: bool,
 }
+
+/// See [`Lower::slot_access`].
+const NEAR_SLOTS: u64 = 3072;
 
 /// Lowers a function, in the AAPCS-VFP convention, or with `soft` in that
 /// of soft float; for Thumb-2 with `thumb`.
@@ -260,7 +269,15 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         fused: vec![false; f.insts.len()],
         soft,
         thumb,
+        slot_access: true,
     };
+    if thumb {
+        let slots = f.blocks.iter().flat_map(|b| &b.insts).map(|&v| match f.inst(v) {
+            I::Slot { size, .. } => u64::from(*size).next_multiple_of(8),
+            _ => 0,
+        });
+        l.slot_access = slots.sum::<u64>() <= NEAR_SLOTS;
+    }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = Marks::of(b);
         if bi == 0 {
@@ -286,7 +303,109 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         let insts = std::mem::take(&mut l.out);
         l.code.blocks.push(VBlock { insts, succs, marks: marks.0 });
     }
+    // The words of the values of the IR stay, read or not: a debugger shows
+    // them where the IR has them, as on the other targets.
+    let mut kept = vec![false; l.code.classes.len()];
+    for r in l.lo.iter().chain(&l.hi).flatten().filter(|r| r.is_virt()) {
+        kept[r.vindex()] = true;
+    }
+    without_dead_code(&mut l.code, &kept);
     Lowered { code: l.code, slots: l.slots, slot_values: l.slot_values, outgoing: l.outgoing, values: l.lo, high: l.hi }
+}
+
+/// Whether an instruction only computes the registers it writes: taken out
+/// when nobody reads them.
+fn pure(inst: &Inst) -> bool {
+    matches!(
+        inst,
+        Inst::Alu { s: false, .. }
+            | Inst::Mov { .. }
+            | Inst::MovOp { .. }
+            | Inst::LoadImm { .. }
+            | Inst::SetCond { .. }
+            | Inst::Mul { .. }
+            | Inst::Umull { .. }
+            | Inst::Smull { .. }
+            | Inst::Ext { .. }
+            | Inst::Sat { .. }
+            | Inst::ShiftReg { .. }
+            | Inst::LeaFrame { .. }
+            | Inst::LeaSym { .. }
+            | Inst::LoadGot { .. }
+            | Inst::FAlu { .. }
+            | Inst::FUn { .. }
+            | Inst::FMov { .. }
+            | Inst::CvtFF { .. }
+            | Inst::CvtIF { .. }
+            | Inst::CvtFI { .. }
+            | Inst::MovIF { .. }
+            | Inst::MovFI { .. }
+            | Inst::MovIF64 { .. }
+            | Inst::FExtractHigh { .. }
+    )
+}
+
+/// Takes out the instructions whose results nobody reads, until there are
+/// none, but for the registers that are `kept` (by their index): those of
+/// the values of the IR. An operation whose flags nobody reads then stops
+/// setting them, and a product whose high half nobody reads (a register of
+/// its own) is a `mul`.
+fn without_dead_code(code: &mut VCode<Inst>, kept: &[bool]) {
+    loop {
+        let mut reads = vec![0u32; code.classes.len()];
+        for inst in code.blocks.iter_mut().flat_map(|b| b.insts.iter_mut()) {
+            inst.regs(&mut |r, a| {
+                if r.is_virt() && a != Access::Def {
+                    reads[r.vindex()] += 1;
+                }
+            });
+        }
+        let unread = |r: &Reg| r.is_virt() && reads[r.vindex()] == 0 && !kept[r.vindex()];
+        let mut changed = false;
+        for b in &mut code.blocks {
+            let live = crate::inst::thumb::flags_live_after(&b.insts);
+            for (inst, live) in b.insts.iter_mut().zip(live) {
+                match inst {
+                    Inst::Alu { s, .. } if *s && !live => {
+                        *s = false;
+                        changed = true;
+                    }
+                    Inst::Umull { lo, hi, a, b } | Inst::Smull { lo, hi, a, b } if unread(hi) && !unread(lo) => {
+                        *inst = Inst::Mul { dst: *lo, a: *a, b: *b };
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            let dead = |inst: &Inst| {
+                let mut all = pure(inst);
+                inst.clone().regs(&mut |r, a| all &= a == Access::Use || unread(r));
+                all
+            };
+            if !b.insts.iter().any(dead) {
+                continue;
+            }
+            changed = true;
+            // Where each instruction of before is now: the marks of one taken
+            // out go to the next.
+            let mut starts = Vec::with_capacity(b.insts.len() + 1);
+            let mut kept = Vec::with_capacity(b.insts.len());
+            for inst in std::mem::take(&mut b.insts) {
+                starts.push(kept.len() as u32);
+                if !dead(&inst) {
+                    kept.push(inst);
+                }
+            }
+            starts.push(kept.len() as u32);
+            for m in &mut b.marks {
+                m.0 = starts[(m.0 as usize).min(starts.len() - 1)];
+            }
+            b.insts = kept;
+        }
+        if !changed {
+            return;
+        }
+    }
 }
 
 impl Lower<'_> {
@@ -479,6 +598,18 @@ impl Lower<'_> {
         } else {
             (false, Op2::Reg(self.const_reg(k)))
         }
+    }
+
+    /// The slot of the IR a value is the address of, when the code reaches
+    /// it from fp or sp: one aligned to 8 at most (the address of another
+    /// is rounded in the frame), already lowered (in the entry block); and
+    /// whether it is aligned to 4 at least, as `vldr` and `vstr` want.
+    fn frame_slot(&self, a: Value) -> Option<(u32, bool)> {
+        let I::Slot { align, .. } = *self.p.func.inst(a) else { return None };
+        if align > 8 || !self.slot_access {
+            return None;
+        }
+        self.slot_values.iter().find(|&&(_, v)| v == a).map(|&(k, _)| (k, align >= 4))
     }
 
     fn load(&mut self, op: MemOp, dst: Reg, base: Reg, off: i32) {
@@ -876,6 +1007,44 @@ impl Lower<'_> {
             }
             I::Cast(op, a) => self.cast(v, op, a),
             I::Select(c, a, b) => self.select(v, c, a, b),
+            I::Load(a, off) if let Some((k, words)) = self.frame_slot(a) => {
+                let t = t.expect("typed");
+                let at = |o: i32| FrameRef::SlotAt(k, off + o);
+                match t {
+                    Type::I64 => {
+                        let (lo, hi) = self.pair(v);
+                        self.e(Inst::LoadFrame { w: Width::W, dst: lo, at: at(0) });
+                        self.e(Inst::LoadFrame { w: Width::W, dst: hi, at: at(4) });
+                    }
+                    Type::F64 | Type::F32 if words && off % 4 == 0 => {
+                        let w = if t == Type::F64 { Width::D } else { Width::S };
+                        let d = self.reg(v);
+                        self.e(Inst::LoadFrame { w, dst: d, at: at(0) });
+                    }
+                    Type::F64 => {
+                        let (lo, hi) = (self.itmp(), self.itmp());
+                        self.e(Inst::LoadFrame { w: Width::W, dst: lo, at: at(0) });
+                        self.e(Inst::LoadFrame { w: Width::W, dst: hi, at: at(4) });
+                        let d = self.reg(v);
+                        self.e(Inst::MovIF64 { dst: d, lo, hi })
+                    }
+                    Type::F32 => {
+                        let w = self.itmp();
+                        self.e(Inst::LoadFrame { w: Width::W, dst: w, at: at(0) });
+                        let d = self.reg(v);
+                        self.e(Inst::MovIF { dst: d, src: w })
+                    }
+                    _ => {
+                        let w = match t {
+                            Type::I8 => Width::B,
+                            Type::I16 => Width::H,
+                            _ => Width::W,
+                        };
+                        let d = self.reg(v);
+                        self.e(Inst::LoadFrame { w, dst: d, at: at(0) })
+                    }
+                }
+            }
             I::Load(a, off) => {
                 let t = t.expect("typed");
                 let base = self.reg(a);
@@ -906,6 +1075,42 @@ impl Lower<'_> {
                         let (base, off) = self.address(base, off, op, 0);
                         let d = self.reg(v);
                         self.load(op, d, base, off)
+                    }
+                }
+            }
+            I::Store(x, a, off) if let Some((k, words)) = self.frame_slot(a) => {
+                let tx = self.ty(x);
+                let at = |o: i32| FrameRef::SlotAt(k, off + o);
+                match tx {
+                    Type::F64 | Type::F32 if words && off % 4 == 0 => {
+                        let w = if tx == Type::F64 { Width::D } else { Width::S };
+                        let src = self.reg(x);
+                        self.e(Inst::StoreFrame { w, src, at: at(0) });
+                    }
+                    Type::I64 | Type::F64 => {
+                        let (lo, hi) = if tx == Type::I64 {
+                            self.pair(x)
+                        } else {
+                            let r = self.reg(x);
+                            self.f64_to_words(r)
+                        };
+                        self.e(Inst::StoreFrame { w: Width::W, src: lo, at: at(0) });
+                        self.e(Inst::StoreFrame { w: Width::W, src: hi, at: at(4) });
+                    }
+                    Type::F32 => {
+                        let r = self.reg(x);
+                        let w = self.itmp();
+                        self.e(Inst::MovFI { high: false, dst: w, src: r });
+                        self.e(Inst::StoreFrame { w: Width::W, src: w, at: at(0) });
+                    }
+                    _ => {
+                        let w = match tx {
+                            Type::I8 => Width::B,
+                            Type::I16 => Width::H,
+                            _ => Width::W,
+                        };
+                        let src = self.reg(x);
+                        self.e(Inst::StoreFrame { w, src, at: at(0) })
                     }
                 }
             }
@@ -970,8 +1175,7 @@ impl Lower<'_> {
 
     /// `d` = 1 when the flags say `cond`, else 0.
     fn set_cond(&mut self, d: Reg, cond: Cond) {
-        self.li(d, 0);
-        self.e(Inst::MovCond { cond, dst: d, src: Op2::Imm(1) })
+        self.e(Inst::SetCond { cond, dst: d })
     }
 
     fn sys(&mut self, v: Value, op: SysOp, args: &[Value]) {
@@ -1372,6 +1576,33 @@ impl Lower<'_> {
                     self.shift64(op, (dl, dh), (al, ah), n)
                 }
             },
+            BinOp::UDiv | BinOp::SDiv | BinOp::URem
+                if let Some(k) = self.konst(b).filter(|&k| k.is_power_of_two() && k > 1 && k < 1 << 63) =>
+            {
+                // By a power of two: shifts (a difference of pointers over
+                // the size of their elements), no call.
+                let k = k.trailing_zeros();
+                match op {
+                    BinOp::UDiv => self.shift64_const(BinOp::LShr, (dl, dh), (al, ah), k),
+                    BinOp::URem => {
+                        let mask = (1u64 << k) - 1;
+                        let (ml, mh) = (self.op2_const(mask as u32), self.op2_const((mask >> 32) as u32));
+                        self.alu(AluOp::And, dl, al, ml);
+                        self.alu(AluOp::And, dh, ah, mh);
+                    }
+                    _ => {
+                        // Rounded toward zero: 2^k - 1 added to a negative
+                        // dividend first, the sign shifted right by 64 - k.
+                        let sign = self.shift_imm_t(ah, Shift::Asr, 31);
+                        let (bl, bh) = (self.itmp(), self.itmp());
+                        self.shift64_const(BinOp::LShr, (bl, bh), (sign, sign), 64 - k);
+                        let (sl, sh) = (self.itmp(), self.itmp());
+                        self.e(Inst::Alu { op: AluOp::Add, s: true, dst: sl, a: al, b: Op2::Reg(bl) });
+                        self.alu(AluOp::Adc, sh, ah, Op2::Reg(bh));
+                        self.shift64_const(BinOp::AShr, (dl, dh), (sl, sh), k);
+                    }
+                }
+            }
             BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => {
                 let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
                 let rem = matches!(op, BinOp::SRem | BinOp::URem);

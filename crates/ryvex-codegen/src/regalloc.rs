@@ -151,6 +151,20 @@ pub trait RegInfo {
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Self::Inst;
     /// Reads a register from a spill slot.
     fn reload(&self, reg: u8, class: Class, slot: u32) -> Self::Inst;
+    /// Whether values in memory whose ranges never meet may share a spill
+    /// slot, which makes the frame smaller (none by default: each value
+    /// has its own slot).
+    fn share_slots(&self) -> bool {
+        false
+    }
+    /// Registers a value in memory may be read into, or written from, at an
+    /// instruction where nothing lives in them, before the scratch ones, in
+    /// order of preference (those the code writes anyway first): where an
+    /// instruction is shorter with some registers than with the scratch
+    /// ones (the low registers of Thumb-2). None by default.
+    fn reload_regs(&self, _class: Class) -> &[u8] {
+        &[]
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -457,15 +471,30 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         if remat[i.vreg].is_some() { c / 2.0 } else { c }
     };
     let classes = &code.classes;
+    // The spill slots given when the backend shares them: the first of
+    // each group, how many it is, and the ranges of the values it keeps,
+    // in order.
+    let share = info.share_slots();
+    let mut groups: Vec<(u32, u32, Ranges)> = vec![];
+    let ranges_of = &ranges;
     let mut to_memory = |v: usize, home: &mut Vec<Home>| {
         if remat[v].is_some() {
             home[v] = Home::Remat;
-        } else {
-            slots = classes[v].first_slot(slots);
-            home[v] = Home::Slot(slots);
-            slots += classes[v].slots();
-            spilled += 1;
+            return;
         }
+        spilled += 1;
+        let (n, mine) = (classes[v].slots(), &ranges_of[v]);
+        if share && let Some(g) = groups.iter_mut().find(|g| g.1 == n && !meets(&g.2, mine)) {
+            home[v] = Home::Slot(g.0);
+            g.2 = merged(&g.2, mine);
+            return;
+        }
+        slots = classes[v].first_slot(slots);
+        home[v] = Home::Slot(slots);
+        if share {
+            groups.push((slots, n, mine.clone()));
+        }
+        slots += n;
     };
     for cur in intervals {
         for h in held.iter_mut() {
@@ -560,12 +589,38 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         }
         _ => unreachable!("not in memory"),
     };
-    for b in code.blocks.iter_mut() {
+    // Where the registers a value in memory may take ([`RegInfo::reload_regs`])
+    // hold something: the ranges of the values given them and those where the
+    // code names them, in order. Those the code writes anyway come first.
+    let mut reload_at: Vec<(u8, Class, Ranges)> = vec![];
+    for class in [Class::Int, Class::Float] {
+        let regs = info.reload_regs(class);
+        if regs.is_empty() {
+            continue;
+        }
+        let mut taken: Vec<Vec<(u32, u32)>> = regs.iter().map(|&p| fixed[p as usize].clone()).collect();
+        for (v, h) in home.iter().enumerate() {
+            if let Home::Reg(p) = *h
+                && let Some(i) = regs.iter().position(|&q| q == p)
+            {
+                taken[i] = merged(&taken[i], &ranges[v]);
+            }
+        }
+        let mut regs: Vec<(u8, Class, Ranges)> = regs.iter().zip(taken).map(|(&p, t)| (p, class, t)).collect();
+        regs.sort_by_key(|r| r.2.is_empty());
+        reload_at.extend(regs);
+    }
+    // The spill slots a value borrows a register from start after those of
+    // the values in memory, the same ones for each instruction when the
+    // slots are shared.
+    let spill_top = slots;
+    for (bi, b) in code.blocks.iter_mut().enumerate() {
         let old = std::mem::take(&mut b.insts);
         let mut out = Vec::with_capacity(old.len());
         // Where each instruction of before starts now, reloads included.
         let mut starts = Vec::with_capacity(old.len() + 1);
-        for mut inst in old {
+        for (i, mut inst) in old.into_iter().enumerate() {
+            let gpos = block_start[bi] + i as u32;
             starts.push(out.len() as u32);
             // A constant computed where it is read is not computed here.
             if inst.remat().is_some() && only_def(&inst).is_some_and(|v| matches!(home[v], Home::Remat)) {
@@ -636,7 +691,8 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 let pool = info.scratch(class);
                 pool[0] == pool[1]
             };
-            if mem.len() > 2 || mem.len() == 2 && (single(Class::Int) || single(Class::Float)) {
+            if mem.len() > 2 || mem.len() == 2 && (single(Class::Int) || single(Class::Float)) || !reload_at.is_empty()
+            {
                 inst.regs(&mut |r, _| {
                     if !r.is_virt() {
                         taken |= 1u128 << r.num();
@@ -645,11 +701,34 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                     }
                 });
             }
+            // A register where nothing lives while the value is in it: the
+            // reads of the instruction for a value read, its results for a
+            // value written (a register it overwrites is not taken then).
+            let mut chosen = 0u128;
+            for &(v, a) in &mem {
+                let class = code.classes[v].bank();
+                let free = reload_at.iter().find(|(p, c, busy)| {
+                    let bit = 1u128 << p;
+                    *c == class
+                        && (taken | chosen) & bit == 0
+                        && (a == Access::Def || !holds(busy, 2 * gpos))
+                        && (a == Access::Use || !holds(busy, 2 * gpos + 1) && inst.clobbers() & bit == 0)
+                });
+                if let Some(&(p, ..)) = free {
+                    chosen |= 1u128 << p;
+                    scratch_of.push((v, p));
+                }
+            }
+            taken |= chosen;
             let mut borrowed: Vec<(u8, Class, u32)> = vec![];
+            let mut next_slot = if share { spill_top } else { slots };
             for class in [Class::Int, Class::Float] {
                 let pool = info.scratch(class);
-                let mem: Vec<(usize, Access)> =
-                    mem.iter().copied().filter(|m| code.classes[m.0].bank() == class).collect();
+                let mem: Vec<(usize, Access)> = mem
+                    .iter()
+                    .copied()
+                    .filter(|m| code.classes[m.0].bank() == class && scratch_of.iter().all(|x| x.0 != m.0))
+                    .collect();
                 // A single scratch register: the second is never free.
                 let mut busy = [false, pool[0] == pool[1]];
                 let mut readers = [false; 2];
@@ -684,9 +763,9 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                             } else {
                                 class
                             };
-                            slots = kept.first_slot(slots);
-                            borrowed.push((r, kept, slots));
-                            slots += kept.slots();
+                            next_slot = kept.first_slot(next_slot);
+                            borrowed.push((r, kept, next_slot));
+                            next_slot += kept.slots();
                             scratch_of.push((v, r));
                             continue;
                         };
@@ -701,6 +780,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                     }
                 }
             }
+            slots = slots.max(next_slot);
             for &(r, kept, k) in &borrowed {
                 written |= 1u128 << r;
                 out.push(info.spill(r, kept, k));
@@ -772,6 +852,30 @@ fn meets(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
         }
     }
     false
+}
+
+/// Ranges of positions, in order, inclusive (see [`Homes::ranges`]).
+type Ranges = Vec<(u32, u32)>;
+
+/// The positions of two lists of ranges (in order, each inclusive), as one
+/// list in order.
+fn merged(a: &[(u32, u32)], b: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut all: Vec<(u32, u32)> = a.iter().chain(b).copied().collect();
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for r in all {
+        match out.last_mut() {
+            Some(last) if r.0 <= last.1.saturating_add(1) => last.1 = last.1.max(r.1),
+            _ => out.push(r),
+        }
+    }
+    out
+}
+
+/// Whether a list of ranges (in order, each inclusive) holds `pos`.
+fn holds(ranges: &[(u32, u32)], pos: u32) -> bool {
+    let i = ranges.partition_point(|r| r.1 < pos);
+    ranges.get(i).is_some_and(|r| r.0 <= pos)
 }
 
 /// Where each virtual register is live: its ranges of positions, in order,

@@ -949,6 +949,23 @@ fn object_file() {
     assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 0x0500_0400);
     assert_eq!(u16::from_le_bytes([bytes[40], bytes[41]]), 52);
     assert!(ryvex_codegen::elf::section(&bytes, ".rel.text").unwrap().is_some());
+    // The build attributes say what the code is: `llvm-objdump` reads
+    // Thumb-2 with no `--triple`.
+    let t = ryvex_codegen::thumb::with(true, || ryvex_armv7::Armv7.compile(&m)).unwrap();
+    let dir = TempDir::new("object");
+    let path = dir.0.join("thumb.o");
+    std::fs::write(&path, ryvex_codegen::elf::write_object(&t).unwrap()).unwrap();
+    let Ok(out) = Command::new("llvm-readelf").arg("-A").arg(&path).output() else {
+        eprintln!("llvm-readelf is missing: the attributes are not decoded");
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in ["Description: ARM v7", "Description: Thumb-2", "Description: VFPv3-D16", "Description: AAPCS VFP"] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let Ok(out) = Command::new("llvm-objdump").arg("-d").arg(&path).output() else { return };
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && !text.contains("<unknown>") && text.contains("\tbx\tlr"), "{text}");
 }
 
 /// Division by zero and `min / -1` stop the program, as the IR says.
@@ -1298,7 +1315,9 @@ b3:
 /// `ryvex-llvm`, linked with the C++ library.
 #[test]
 fn unwinding_tables() {
-    let m = parse::module(include_str!("../../ryvex-ir/tests/unwind.ry-ir")).unwrap();
+    // @half divides by 3: a division by 2 would be shifts, no call.
+    let program = include_str!("../../ryvex-ir/tests/unwind.ry-ir").replace("v1:i64 = iconst 2", "v1:i64 = iconst 3");
+    let m = parse::module(&program).unwrap();
     use ryvex_codegen::Backend;
     let obj = ryvex_armv7::Armv7.compile(&m).unwrap();
     let section = |name: &str| obj.data.iter().filter(|d| d.section.as_deref() == Some(name)).collect::<Vec<_>>();
@@ -1342,10 +1361,10 @@ fn unwinding_tables() {
     let count = |what: &str| text.matches(what).count();
     assert_eq!(count("Entry {"), obj.functions.len(), "{text}");
     assert_eq!((count("Model: CantUnwind"), count("Model: Generic"), count("PersonalityIndex: 1")), (3, 2, 2));
-    // @half: `vsp = fp`, down to r4, r4, up to fp, fp and lr.
-    assert!(
-        text.contains("0x9B      ; vsp = r11\n          0x41      ; vsp = vsp - 8\n          0x80 0x01 ; pop {r4}")
-    );
+    // @half: `vsp = fp`, down to r4, then r4, fp and lr in one mask.
+    assert!(text.contains(
+        "0x9B      ; vsp = r11\n          0x40      ; vsp = vsp - 4\n          0x84 0x81 ; pop {r4, fp, lr}"
+    ));
     let (mut section, mut seen) = ("", 0);
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("Relocation section '") {

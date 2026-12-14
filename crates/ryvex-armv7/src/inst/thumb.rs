@@ -127,7 +127,11 @@ pub fn same_in_both(inst: &Inst) -> bool {
 /// (a comparison, an operation with `s`).
 fn flags_of(inst: &Inst) -> (bool, bool) {
     match inst {
-        Inst::Branch { .. } | Inst::MovCond { .. } | Inst::FMovCond { .. } | Inst::TrapIf { .. } => (true, false),
+        Inst::Branch { .. }
+        | Inst::MovCond { .. }
+        | Inst::SetCond { .. }
+        | Inst::FMovCond { .. }
+        | Inst::TrapIf { .. } => (true, false),
         Inst::Cmp { cond, .. } => (*cond != Cond::Al, true),
         Inst::Alu { op, s, .. } => (matches!(op, AluOp::Adc | AluOp::Sbc | AluOp::Rsc), *s),
         Inst::FCmp { .. } => (false, true),
@@ -158,12 +162,8 @@ pub const T_PUSH_FP_LR: u32 = 0xe92d_4800;
 /// `pop {fp, pc}` (`ldmia sp!, {r11, pc}`), which returns to Thumb or A32
 /// code as the bit 0 of the address says.
 pub const T_POP_FP_PC: u32 = 0xe8bd_8800;
-/// `pop {fp, lr}`.
-pub const T_POP_FP_LR: u32 = 0xe8bd_4800;
 /// `bx lr`.
 pub const T_BX_LR: u32 = 0x4770;
-/// `mov fp, sp`.
-const T_MOV_FP_SP: u32 = 0x46eb;
 /// `udf #0`.
 pub const T_UDF: u32 = 0xde00;
 /// `svc #0`.
@@ -422,9 +422,9 @@ impl Asm {
     /// Whether [`Asm::t_frame`] reaches `fp + off` without moving fp.
     fn t_frame_near(frame: &Frame, w: Width, off: i32) -> bool {
         let from_sp = (!frame.dynamic).then_some(frame.size as i32 + off);
-        match w {
-            Width::W => (-255..=4095).contains(&off) || from_sp.is_some_and(|s| (0..=4095).contains(&s)),
-            Width::S | Width::D => (-1020..=1020).contains(&off) || from_sp.is_some_and(|s| (0..=1020).contains(&s)),
+        match w.mem_op() {
+            Some(_) => (-255..=4095).contains(&off) || from_sp.is_some_and(|s| (0..=4095).contains(&s)),
+            None => (-1020..=1020).contains(&off) || from_sp.is_some_and(|s| (0..=1020).contains(&s)),
         }
     }
 
@@ -435,23 +435,24 @@ impl Asm {
     /// `sub`, which leave the flags as they are).
     pub fn t_frame(&mut self, frame: &Frame, w: Width, load: bool, reg: u8, off: i32) {
         let from_sp = (!frame.dynamic).then_some(frame.size as i32 + off);
-        match w {
-            Width::W => {
+        match w.mem_op() {
+            Some(op) => {
                 if let Some(s) = from_sp
+                    && op == MemOp::Word
                     && low(reg)
                     && (0..=1020).contains(&s)
                     && s % 4 == 0
                 {
-                    return self.t_mem(MemOp::Word, load, reg, SP, s);
+                    return self.t_mem(op, load, reg, SP, s);
                 }
                 if (-255..=4095).contains(&off) {
-                    return self.t_mem(MemOp::Word, load, reg, FP, off);
+                    return self.t_mem(op, load, reg, FP, off);
                 }
                 if let Some(s) = from_sp.filter(|s| (0..=4095).contains(s)) {
-                    return self.t_mem(MemOp::Word, load, reg, SP, s);
+                    return self.t_mem(op, load, reg, SP, s);
                 }
             }
-            Width::S | Width::D => {
+            None => {
                 if (-1020..=1020).contains(&off) {
                     return self.vmem(w == Width::D, load, reg, FP, off);
                 }
@@ -460,14 +461,11 @@ impl Asm {
                 }
             }
         }
-        let rest = if w == Width::W { off.rem_euclid(4096) } else { off % 1024 };
+        let rest = if w.mem_op().is_some() { off.rem_euclid(4096) } else { off % 1024 };
         let delta = off - rest;
         let flags = std::mem::replace(&mut self.flags_live, true);
         self.t_add_imm(FP, FP, delta as i64);
-        match w {
-            Width::W => self.t_mem(MemOp::Word, load, reg, FP, rest),
-            _ => self.vmem(w == Width::D, load, reg, FP, rest),
-        }
+        self.frame_mem(w, load, reg, FP, rest);
         self.t_add_imm(FP, FP, -delta as i64);
         self.flags_live = flags;
     }
@@ -480,7 +478,7 @@ impl Asm {
         if Asm::t_frame_near(frame, w, off) {
             return self.t_frame(frame, w, load, reg, off);
         }
-        let rest = if w == Width::W { off.rem_euclid(4096) } else { off % 1024 };
+        let rest = if w.mem_op().is_some() { off.rem_euclid(4096) } else { off % 1024 };
         let delta = off - rest;
         if frame.dynamic {
             self.rule(Cfi::DefCfa(FP, (cfa as i32 - delta) as u32));
@@ -574,28 +572,6 @@ impl Asm {
         Ok(())
     }
 
-    /// The prologue of [`Asm::prologue`] in Thumb-2.
-    pub(super) fn t_prologue(&mut self, frame: &Frame) {
-        let home = frame.home;
-        if home > 0 {
-            self.t_add_imm(SP, SP, -(home as i64));
-            self.rule(Cfi::DefCfaOffset(home));
-        }
-        self.t32(T_PUSH_FP_LR);
-        self.rule(Cfi::DefCfaOffset(home + 8));
-        self.rule(Cfi::Saved(LR, home + 4));
-        self.rule(Cfi::Saved(FP, home + 8));
-        self.t16(T_MOV_FP_SP);
-        self.rule(if home == 0 { Cfi::DefCfaRegister(FP) } else { Cfi::DefCfa(FP, home + 8) });
-        self.t_add_imm(SP, SP, -(frame.size as i64));
-        for (i, &r) in frame.saved.iter().enumerate() {
-            let w = if r >= D0 { Width::D } else { Width::W };
-            self.t_frame(frame, w, false, r, Frame::saved_offset(i));
-            let below = (8 - Frame::saved_offset(i)) as u32;
-            self.rule(if r >= D0 { Cfi::SavedHigh(dwarf(r), below) } else { Cfi::Saved(r, below) });
-        }
-    }
-
     /// The instructions of [`Asm::emit`] in Thumb-2, but those of
     /// [`same_in_both`].
     pub(super) fn t_emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
@@ -644,6 +620,20 @@ impl Asm {
                 }
             }
             Inst::LoadImm { dst, imm } => self.t_li(r(dst), *imm),
+            Inst::SetCond { cond, dst } => {
+                // ite cond; mov<cond> rd, #1; mov<!cond> rd, #0 (of 2 bytes
+                // in the block for a low register: they leave the flags).
+                let d = r(dst);
+                let (c, mask) = (*cond as u32, if (*cond as u32) & 1 == 0 { 0xc } else { 0x4 });
+                self.t16(0xbf00 | (c << 4) | mask);
+                for k in [1, 0] {
+                    if low(d) {
+                        self.t16(0x2000 | ((d as u32) << 8) | k);
+                    } else {
+                        self.t_dp_imm(T_ORR, false, d, PC, k);
+                    }
+                }
+            }
             Inst::Cmp { cond, neg, a, b } => {
                 if *cond != Cond::Al {
                     self.it(*cond);
@@ -745,7 +735,7 @@ impl Asm {
                 // From sp, which moves: through a scratch register the
                 // value is not in when the offset is too far.
                 let (src, off) = (r(src), *b as i32);
-                let near = if *w == Width::W { off <= 4095 } else { off <= 1020 };
+                let near = if w.mem_op().is_some() { off <= 4095 } else { off <= 1020 };
                 let (base, off) = if near {
                     (SP, off)
                 } else {
@@ -753,10 +743,7 @@ impl Asm {
                     self.t_add_imm(tmp, SP, off as i64);
                     (tmp, 0)
                 };
-                match w {
-                    Width::W => self.t_mem(MemOp::Word, false, src, base, off),
-                    _ => self.vmem(*w == Width::D, false, src, base, off),
-                }
+                self.frame_mem(*w, false, src, base, off)
             }
             Inst::StoreFrame { w, src, at } => self.t_frame_ruled(frame, *w, false, r(src), frame.offset(*at)),
             Inst::StackAlloc { size, align, dst } => {
@@ -828,27 +815,7 @@ impl Asm {
                 }
             }
             Inst::Branch { cond, target } => self.t_branch_to(*cond, *target),
-            Inst::Ret { .. } => {
-                self.rule(Cfi::Remember);
-                for (i, &s) in frame.saved.iter().enumerate() {
-                    let w = if s >= D0 { Width::D } else { Width::W };
-                    self.t_frame(frame, w, true, s, Frame::saved_offset(i));
-                }
-                self.t_mov(SP, FP);
-                self.rule(Cfi::DefCfaRegister(SP));
-                if frame.home == 0 {
-                    self.t32(T_POP_FP_PC);
-                } else {
-                    self.t32(T_POP_FP_LR);
-                    self.rule(Cfi::DefCfaOffset(frame.home));
-                    self.rule(Cfi::Restored(FP));
-                    self.rule(Cfi::Restored(LR));
-                    self.t_add_imm(SP, SP, frame.home as i64);
-                    self.rule(Cfi::DefCfaOffset(0));
-                    self.t16(T_BX_LR);
-                }
-                self.rule(Cfi::Restore);
-            }
+            Inst::Ret { .. } => self.epilogue(frame),
             Inst::Trap => self.t16(T_UDF),
             Inst::TrapIf { cond } => {
                 // Over the `udf` unless the condition holds: `b<!cond>` to

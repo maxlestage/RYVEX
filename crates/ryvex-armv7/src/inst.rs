@@ -183,13 +183,28 @@ pub enum FUnOp {
     Sqrt,
 }
 
-/// How a value of the frame is read or written: an integer register, the
-/// `f32` of a `d` register, a `d` register.
+/// How a value of the frame is read or written: an integer register (a
+/// word, or a byte or a halfword zero-extended), the `f32` of a `d`
+/// register, a `d` register.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Width {
     W,
     S,
     D,
+    B,
+    H,
+}
+
+impl Width {
+    /// The load or the store of an integer register.
+    fn mem_op(self) -> Option<MemOp> {
+        match self {
+            Width::W => Some(MemOp::Word),
+            Width::B => Some(MemOp::Byte),
+            Width::H => Some(MemOp::Half),
+            Width::S | Width::D => None,
+        }
+    }
 }
 
 /// Where a value of the frame is.
@@ -197,6 +212,10 @@ pub enum Width {
 pub enum FrameRef {
     /// A slot of the IR.
     Slot(u32),
+    /// This many bytes into a slot of the IR (one aligned to 8 at most):
+    /// what a load or a store of the slot reaches, without its address in
+    /// a register.
+    SlotAt(u32, i32),
     /// A spill slot.
     Spill(u32),
     /// The arguments passed on the stack to this function, this many bytes
@@ -234,6 +253,12 @@ pub enum Inst {
         cond: Cond,
         dst: Reg,
         src: Op2,
+    },
+    /// 1 when the flags say `cond`, else 0: `mov dst, #0` and `mov<cond>
+    /// dst, #1` (in Thumb-2, `ite` and the two `mov`).
+    SetCond {
+        cond: Cond,
+        dst: Reg,
     },
     /// Any 32-bit constant: `mov`, `mvn`, or `movw` and `movt`.
     LoadImm {
@@ -544,6 +569,7 @@ impl MachInst for Inst {
                 f(dst, UseDef)
             }
             Inst::LoadImm { dst, .. }
+            | Inst::SetCond { dst, .. }
             | Inst::LeaFrame { dst, .. }
             | Inst::LeaSym { dst, .. }
             | Inst::LoadGot { dst, .. } => f(dst, Def),
@@ -592,11 +618,16 @@ impl MachInst for Inst {
         }
     }
 
-    /// A constant: emitted again where it is read rather than kept in a
-    /// register or spilled (its instructions write no other register and
-    /// leave the flags, where there are some).
+    /// A constant, or in A32 an address in the frame: emitted again where
+    /// it is read rather than kept in a register or spilled (its
+    /// instructions write no other register and leave the flags, where
+    /// there are some; sp and fp do not move where an address of the frame
+    /// is read from them). In Thumb-2 an address of the frame stays a value:
+    /// read back from near sp into a low register, it takes 2 bytes, often
+    /// fewer than computing it again.
     fn remat(&self) -> Option<Inst> {
-        matches!(self, Inst::LoadImm { .. }).then(|| self.clone())
+        let frame = matches!(self, Inst::LeaFrame { .. }) && !ryvex_codegen::thumb::current();
+        (matches!(self, Inst::LoadImm { .. }) || frame).then(|| self.clone())
     }
 
     fn clobbers(&self) -> u128 {
@@ -615,8 +646,13 @@ pub struct Frame {
     /// The place of each slot (see [`ryvex_codegen::overalign`]): one
     /// aligned beyond the 8 bytes of fp has its address rounded.
     pub slot_places: Vec<Place>,
+    /// Where the spill slots start, down from it.
     pub spill_base: i32,
-    /// The registers saved, 8 bytes each from `fp - 8` down.
+    /// The place of each spill slot, counted down from `spill_base` (the
+    /// same as its number where there is none): those the code reads and
+    /// writes the most are the nearest to sp.
+    pub spill_at: Vec<u32>,
+    /// The registers saved (see [`Frame::core`] and [`Frame::doubles`]).
     pub saved: Vec<u8>,
     /// The bytes from the frame pointer down to the stack pointer.
     pub size: u32,
@@ -633,6 +669,20 @@ pub struct Frame {
     /// Position-independent code ([`ryvex_codegen::pic`]): the addresses
     /// of symbols are computed from that of the instruction.
     pub pic: bool,
+    /// A function that calls nothing and has nothing in its frame: no frame
+    /// pointer. It pushes the registers it saves with lr (`push {r4, lr}`,
+    /// `pop {r4, pc}`), or nothing (a return is `bx lr`) when it saves none
+    /// and writes no lr.
+    pub leaf: Option<Leaf>,
+}
+
+/// See [`Frame::leaf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leaf {
+    /// The registers saved and lr are pushed.
+    Pushes,
+    /// Nothing is pushed.
+    Bare,
 }
 
 impl Frame {
@@ -640,15 +690,61 @@ impl Frame {
     pub fn offset(&self, at: FrameRef) -> i32 {
         match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
-            FrameRef::Spill(i) => self.spill_base - 8 * (i as i32 + 1),
+            FrameRef::SlotAt(i, off) => self.slot_offsets[i as usize] + off,
+            FrameRef::Spill(i) => {
+                let at = self.spill_at.get(i as usize).copied().unwrap_or(i);
+                self.spill_base - 8 * (at as i32 + 1)
+            }
             FrameRef::InArgAt(b) => (8 + self.home + b) as i32,
             FrameRef::OutArg(b) => b as i32 - self.size as i32,
         }
     }
 
-    pub fn saved_offset(i: usize) -> i32 {
-        -8 - 8 * i as i32
+    /// The core registers saved (r4 to r10), which the prologue pushes with
+    /// fp and lr.
+    pub fn core(&self) -> Vec<u8> {
+        self.saved.iter().copied().filter(|&r| r < D0).collect()
     }
+
+    /// The `d` registers the prologue pushes below them (`vpush`): from the
+    /// first saved to the last.
+    pub fn doubles(&self) -> Option<(u8, u8)> {
+        doubles(&self.saved)
+    }
+
+    /// The bytes of the registers saved below fp.
+    pub fn saved_bytes(&self) -> u32 {
+        saved_bytes(&self.saved)
+    }
+
+    /// The mask of `push` and `pop`: the core registers saved, fp, and lr
+    /// (or pc, `last`).
+    fn push_mask(&self, last: u8) -> u32 {
+        let fp = if self.leaf.is_some() { 0 } else { 1 << FP };
+        self.core().iter().fold(fp | (1 << last), |m, &r| m | (1 << r))
+    }
+}
+
+/// See [`Frame::doubles`].
+pub fn doubles(saved: &[u8]) -> Option<(u8, u8)> {
+    let mut d = saved.iter().copied().filter(|&r| r >= D0);
+    let first = d.next()?;
+    Some(d.fold((first, first), |(a, b), r| (a.min(r), b.max(r))))
+}
+
+/// The bytes of the registers saved below fp: 4 for each core register, 8
+/// for each `d` register of [`doubles`].
+pub fn saved_bytes(saved: &[u8]) -> u32 {
+    let core = saved.iter().filter(|&&r| r < D0).count() as u32;
+    4 * core + doubles(saved).map_or(0, |(a, b)| 8 * (b - a + 1) as u32)
+}
+
+/// `vpush {d<first>-d<last>}` (`pop`: `vpop`), the same bits in A32 and in
+/// Thumb-2.
+fn vpush(first: u8, last: u8, pop: bool) -> u32 {
+    let (vd, d) = dreg(first);
+    let base = if pop { 0xecbd_0b00 } else { 0xed2d_0b00 };
+    base | (d << 22) | (vd << 12) | (2 * (last - first + 1) as u32)
 }
 
 /// The number of DWARF of a register (the ARM DWARF ABI): r0 to r15 are 0
@@ -661,9 +757,9 @@ pub fn dwarf(r: u8) -> u16 {
 /// Whether a load or a store of the frame holds the offset `off` from the
 /// frame pointer.
 fn frame_fits(w: Width, off: i32) -> bool {
-    match w {
-        Width::W => MemOp::Word.fits(off),
-        Width::S | Width::D => (-1020..=1020).contains(&off),
+    match w.mem_op() {
+        Some(op) => op.fits(off),
+        None => (-1020..=1020).contains(&off),
     }
 }
 
@@ -705,8 +801,6 @@ pub const SVC0: u32 = 0xef00_0000;
 pub const PUSH_FP_LR: u32 = 0xe92d_4800;
 /// `pop {fp, pc}`.
 pub const POP_FP_PC: u32 = 0xe8bd_8800;
-/// `pop {fp, lr}`.
-pub const POP_FP_LR: u32 = 0xe8bd_4800;
 /// `bx lr`.
 pub const BX_LR: u32 = 0xe12f_ff1e;
 /// `vmrs APSR_nzcv, fpscr`.
@@ -911,26 +1005,43 @@ impl Asm {
         )
     }
 
-    /// A value of the frame at `fp + off`, read or written: when the
-    /// instruction does not hold the offset, the frame pointer moves by the
-    /// rest and back.
-    fn frame_access(&mut self, w: Width, load: bool, reg: u8, off: i32) {
-        let (delta, rest) = if frame_fits(w, off) { (0, off) } else { (off - off % 1024, off % 1024) };
-        self.add_imm(FP, FP, delta as i64);
-        match w {
-            Width::W => self.mem(MemOp::Word, load, reg, FP, rest),
-            Width::S => self.vmem(false, load, reg, FP, rest),
-            Width::D => self.vmem(true, load, reg, FP, rest),
+    /// A load or a store of `w` at `base + off`, which the instruction
+    /// holds (in Thumb-2 too).
+    fn frame_mem(&mut self, w: Width, load: bool, reg: u8, base: u8, off: i32) {
+        match w.mem_op() {
+            Some(op) if self.thumb => self.t_mem(op, load, reg, base, off),
+            Some(op) => self.mem(op, load, reg, base, off),
+            None => self.vmem(w == Width::D, load, reg, base, off),
         }
+    }
+
+    /// A value of the frame at `fp + off`, read or written: from fp where
+    /// the instruction holds the offset, else from sp where it holds that
+    /// one (sp stays where the prologue put it, in a function that does not
+    /// move it). Else the frame pointer moves by the rest and back; the
+    /// frame address is found meanwhile from sp, or in a function that
+    /// moves sp from fp and how far it moved.
+    fn frame_access(&mut self, frame: &Frame, w: Width, load: bool, reg: u8, off: i32) {
+        if frame_fits(w, off) {
+            return self.frame_mem(w, load, reg, FP, off);
+        }
+        let s = frame.size as i32 + off;
+        if !frame.dynamic && s >= 0 && frame_fits(w, s) {
+            return self.frame_mem(w, load, reg, SP, s);
+        }
+        // What is left of the offset fits the instruction.
+        let unit = if w == Width::H { 256 } else { 1024 };
+        let (delta, rest) = (off - off % unit, off % unit);
+        let cfa = 8 + frame.home;
+        self.rule(if frame.dynamic {
+            Cfi::DefCfa(FP, (cfa as i32 - delta) as u32)
+        } else {
+            Cfi::DefCfa(SP, frame.size + cfa)
+        });
+        self.add_imm(FP, FP, delta as i64);
+        self.frame_mem(w, load, reg, FP, rest);
         self.add_imm(FP, FP, -delta as i64);
-    }
-
-    pub fn load_frame(&mut self, w: Width, reg: u8, off: i32) {
-        self.frame_access(w, true, reg, off)
-    }
-
-    pub fn store_frame(&mut self, w: Width, reg: u8, off: i32) {
-        self.frame_access(w, false, reg, off)
+        self.rule(Cfi::DefCfa(FP, cfa));
     }
 
     fn vfp_d(&mut self, base: u32, d: u8, a: u8, b: u8) {
@@ -956,52 +1067,159 @@ impl Asm {
         self.word(cond.bits() | 0x0a00_0000);
     }
 
-    /// The prologue: `push {fp, lr}`, fp set to sp, the frame below it,
-    /// the registers saved; with the rules of call frame information after
-    /// each step: the frame address is the stack pointer of the entry,
-    /// fp + 8; the number of DWARF of a `d` register is 256 and its own. A
-    /// function with variable arguments first keeps `home` bytes for r0 to
-    /// r3 right below its arguments on the stack.
+    /// The prologue: `push {r4-r10, fp, lr}` (the core registers saved, fp
+    /// and lr), fp set to the address of fp saved, `vpush` of the `d`
+    /// registers saved, then the rest of the frame below; with the rules of
+    /// call frame information after each step: the frame address is the
+    /// stack pointer of the entry, fp + 8; the number of DWARF of a `d`
+    /// register is 256 and its own. A function with variable arguments
+    /// first keeps `home` bytes for r0 to r3 right below its arguments on
+    /// the stack. The same in Thumb-2, but for the encodings.
     pub fn prologue(&mut self, frame: &Frame) {
-        if self.thumb {
-            return self.t_prologue(frame);
+        if let Some(leaf) = frame.leaf {
+            return self.leaf_prologue(frame, leaf);
         }
         let home = frame.home;
         if home > 0 {
-            self.add_imm(SP, SP, -(home as i64));
+            self.add_sp(-(home as i64));
             self.rule(Cfi::DefCfaOffset(home));
         }
-        self.word(PUSH_FP_LR);
-        self.rule(Cfi::DefCfaOffset(home + 8));
+        let core = frame.core();
+        let mask = frame.push_mask(LR);
+        if self.thumb {
+            self.t32(0xe92d_0000 | mask)
+        } else {
+            self.word(0xe92d_0000 | mask)
+        }
+        let n = core.len() as u32;
+        self.rule(Cfi::DefCfaOffset(home + 8 + 4 * n));
         self.rule(Cfi::Saved(LR, home + 4));
         self.rule(Cfi::Saved(FP, home + 8));
-        self.mov(FP, SP);
-        self.rule(if home == 0 { Cfi::DefCfaRegister(FP) } else { Cfi::DefCfa(FP, home + 8) });
-        self.add_imm(SP, SP, -(frame.size as i64));
-        for (i, &r) in frame.saved.iter().enumerate() {
-            let w = if r >= D0 { Width::D } else { Width::W };
-            self.store_frame(w, r, Frame::saved_offset(i));
-            let below = (8 - Frame::saved_offset(i)) as u32;
-            self.rule(if r >= D0 { Cfi::SavedHigh(dwarf(r), below) } else { Cfi::Saved(r, below) });
+        for (i, &r) in core.iter().enumerate() {
+            self.rule(Cfi::Saved(r, home + 8 + 4 * (n - i as u32)));
+        }
+        if self.thumb {
+            self.t_add_imm(FP, SP, 4 * n as i64)
+        } else {
+            self.add_imm(FP, SP, 4 * n as i64)
+        }
+        self.rule(if home == 0 && n == 0 { Cfi::DefCfaRegister(FP) } else { Cfi::DefCfa(FP, home + 8) });
+        if let Some((first, last)) = frame.doubles() {
+            self.vfp(vpush(first, last, false));
+            for d in first..=last {
+                self.rule(Cfi::SavedHigh(dwarf(d), home + 8 + 4 * n + 8 * (last - d + 1) as u32));
+            }
+        }
+        self.add_sp(-((frame.size - frame.saved_bytes()) as i64));
+    }
+
+    /// `push` and `pop` of the mask: in Thumb-2, of 2 bytes for the low
+    /// registers with lr (`pc`).
+    fn push_pop(&mut self, pop: bool, mask: u32) {
+        let (base, last) = if pop { (0xe8bd_0000, PC) } else { (0xe92d_0000, LR) };
+        if !self.thumb {
+            self.word(base | mask)
+        } else if mask & !(0xff | (1 << last)) == 0 {
+            self.t16(if pop { 0xbd00 } else { 0xb500 } | (mask & 0xff))
+        } else {
+            self.t32(base | mask)
         }
     }
 
-    /// An access to the frame at `fp + off`: while it moves the frame
-    /// pointer ([`Asm::load_frame`]), the frame address is found from the
-    /// stack pointer, which stays where the prologue put it.
-    fn far_frame(&mut self, frame: &Frame, w: Width, off: i32, access: impl FnOnce(&mut Asm, i32)) {
-        let far = !frame_fits(w, off);
-        if far && frame.dynamic {
-            // sp moves: the frame address from fp, which moves by `delta`.
-            let delta = off - off % 1024;
-            self.rule(Cfi::DefCfa(FP, (8 - delta) as u32));
-        } else if far {
-            self.rule(Cfi::DefCfa(SP, frame.size + 8));
+    /// The prologue of a [`Frame::leaf`]: the registers saved and lr
+    /// pushed, the frame address sp plus what was pushed; or nothing.
+    fn leaf_prologue(&mut self, frame: &Frame, leaf: Leaf) {
+        if leaf == Leaf::Bare {
+            return;
         }
-        access(self, off);
-        if far {
-            self.rule(Cfi::DefCfa(FP, 8));
+        let core = frame.core();
+        let n = core.len() as u32;
+        self.push_pop(false, frame.push_mask(LR));
+        self.rule(Cfi::DefCfaOffset(4 + 4 * n));
+        self.rule(Cfi::Saved(LR, 4));
+        for (i, &r) in core.iter().enumerate() {
+            self.rule(Cfi::Saved(r, 4 + 4 * (n - i as u32)));
         }
+        if let Some((first, last)) = frame.doubles() {
+            self.vfp(vpush(first, last, false));
+            let m = (last - first + 1) as u32;
+            self.rule(Cfi::DefCfaOffset(4 + 4 * n + 8 * m));
+            for d in first..=last {
+                self.rule(Cfi::SavedHigh(dwarf(d), 4 + 4 * n + 8 * (last - d + 1) as u32));
+            }
+        }
+    }
+
+    /// The return of a [`Frame::leaf`].
+    fn leaf_epilogue(&mut self, frame: &Frame, leaf: Leaf) {
+        if leaf == Leaf::Bare {
+            return if self.thumb { self.t16(thumb::T_BX_LR) } else { self.word(BX_LR) };
+        }
+        self.rule(Cfi::Remember);
+        if let Some((first, last)) = frame.doubles() {
+            self.vfp(vpush(first, last, true));
+            self.rule(Cfi::DefCfaOffset(4 + 4 * frame.core().len() as u32));
+        }
+        self.push_pop(true, frame.push_mask(PC));
+        self.rule(Cfi::Restore);
+    }
+
+    /// sp moved by `k` bytes.
+    fn add_sp(&mut self, k: i64) {
+        if self.thumb { self.t_add_imm(SP, SP, k) } else { self.add_imm(SP, SP, k) }
+    }
+
+    /// The epilogue and the return: sp back to the registers saved (from
+    /// fp, or in Thumb-2 by the size of the frame where sp did not move),
+    /// `vpop`, then `pop {r4-r10, fp, pc}`; or, with `home` bytes above the
+    /// return address, `pop {..., fp, lr}`, sp moved over them, `bx lr`.
+    /// The rules of call frame information follow the steps that move the
+    /// frame (a register read back is still where it was saved); the code
+    /// after the return has the rules of before.
+    fn epilogue(&mut self, frame: &Frame) {
+        if let Some(leaf) = frame.leaf {
+            return self.leaf_epilogue(frame, leaf);
+        }
+        let home = frame.home;
+        let n = frame.core().len() as u32;
+        let k = frame.saved_bytes();
+        self.rule(Cfi::Remember);
+        let rest = frame.size - k;
+        if !frame.dynamic && rest == 0 {
+            // sp is still where the registers were pushed.
+        } else if !self.thumb {
+            self.add_imm(SP, FP, -(k as i64));
+        } else if k == 0 {
+            self.t_mov(SP, FP);
+        } else if !frame.dynamic && rest < 4096 {
+            self.t_add_imm(SP, SP, rest as i64);
+        } else {
+            // Thumb-2 has no `sub sp, fp, #k`: through r12, which a return
+            // does not keep.
+            self.t_add_imm(IP, FP, -(k as i64));
+            self.t_mov(SP, IP);
+        }
+        self.rule(if home == 0 && k == 0 { Cfi::DefCfaRegister(SP) } else { Cfi::DefCfa(SP, home + 8 + k) });
+        if let Some((first, last)) = frame.doubles() {
+            self.vfp(vpush(first, last, true));
+            self.rule(Cfi::DefCfaOffset(home + 8 + 4 * n));
+        }
+        let pop = |asm: &mut Asm, mask: u32| {
+            if asm.thumb { asm.t32(0xe8bd_0000 | mask) } else { asm.word(0xe8bd_0000 | mask) }
+        };
+        if home == 0 {
+            pop(self, frame.push_mask(PC));
+        } else {
+            // The bytes above the return address given back too.
+            pop(self, frame.push_mask(LR));
+            self.rule(Cfi::DefCfaOffset(home));
+            self.rule(Cfi::Restored(FP));
+            self.rule(Cfi::Restored(LR));
+            self.add_sp(home as i64);
+            self.rule(Cfi::DefCfaOffset(0));
+            if self.thumb { self.t16(thumb::T_BX_LR) } else { self.word(BX_LR) }
+        }
+        self.rule(Cfi::Restore);
     }
 
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
@@ -1016,6 +1234,10 @@ impl Asm {
                 self.word(enc_dp(Cond::Al, if *not { 15 } else { 13 }, false, 0, r(dst), enc_op2(*src)))
             }
             Inst::MovCond { cond, dst, src } => self.word(enc_dp(*cond, 13, false, 0, r(dst), enc_op2(*src))),
+            Inst::SetCond { cond, dst } => {
+                self.word(enc_dp(Cond::Al, 13, false, 0, r(dst), 1 << 25));
+                self.word(enc_dp(*cond, 13, false, 0, r(dst), (1 << 25) | 1));
+            }
             Inst::LoadImm { dst, imm } => self.li(r(dst), *imm),
             Inst::Cmp { cond, neg, a, b } => {
                 self.word(enc_dp(*cond, if *neg { 11 } else { 10 }, true, r(a), 0, enc_op2(*b)))
@@ -1064,9 +1286,7 @@ impl Asm {
                 self.clear_low(d, round.trailing_zeros());
             }
             Inst::LeaFrame { dst, at } => self.add_imm(r(dst), FP, frame.offset(*at) as i64),
-            Inst::LoadFrame { w, dst, at } => {
-                self.far_frame(frame, *w, frame.offset(*at), |a, off| a.load_frame(*w, r(dst), off))
-            }
+            Inst::LoadFrame { w, dst, at } => self.frame_access(frame, *w, true, r(dst), frame.offset(*at)),
             Inst::StoreFrame { w, src, at: FrameRef::OutArg(b) } if frame.dynamic => {
                 // From sp, which moves: through a scratch register the
                 // value is not in when the offset is too far.
@@ -1078,15 +1298,9 @@ impl Asm {
                     self.add_imm(tmp, SP, off as i64);
                     (tmp, 0)
                 };
-                match w {
-                    Width::W => self.mem(MemOp::Word, false, src, base, off),
-                    Width::S => self.vmem(false, false, src, base, off),
-                    Width::D => self.vmem(true, false, src, base, off),
-                }
+                self.frame_mem(*w, false, src, base, off)
             }
-            Inst::StoreFrame { w, src, at } => {
-                self.far_frame(frame, *w, frame.offset(*at), |a, off| a.store_frame(*w, r(src), off))
-            }
+            Inst::StoreFrame { w, src, at } => self.frame_access(frame, *w, false, r(src), frame.offset(*at)),
             Inst::StackAlloc { size, align, dst } => {
                 // sp stays a multiple of 8.
                 let (n, d) = (r(size), r(dst));
@@ -1156,32 +1370,7 @@ impl Asm {
                 }
             }
             Inst::Branch { cond, target } => self.branch_to(*cond, *target),
-            Inst::Ret { .. } => {
-                // The rules of call frame information follow the steps that
-                // move the frame (a register read back is still where it
-                // was saved); the code after the `pop` has the rules of
-                // before.
-                self.rule(Cfi::Remember);
-                for (i, &s) in frame.saved.iter().enumerate() {
-                    let w = if s >= D0 { Width::D } else { Width::W };
-                    self.load_frame(w, s, Frame::saved_offset(i));
-                }
-                self.mov(SP, FP);
-                self.rule(Cfi::DefCfaRegister(SP));
-                if frame.home == 0 {
-                    self.word(POP_FP_PC);
-                } else {
-                    // The bytes above the return address given back too.
-                    self.word(POP_FP_LR);
-                    self.rule(Cfi::DefCfaOffset(frame.home));
-                    self.rule(Cfi::Restored(FP));
-                    self.rule(Cfi::Restored(LR));
-                    self.add_imm(SP, SP, frame.home as i64);
-                    self.rule(Cfi::DefCfaOffset(0));
-                    self.word(BX_LR);
-                }
-                self.rule(Cfi::Restore);
-            }
+            Inst::Ret { .. } => self.epilogue(frame),
             Inst::Trap => self.word(UDF),
             Inst::TrapIf { cond } => {
                 // Over the `udf` unless the condition holds: `b` to the
@@ -1301,19 +1490,24 @@ mod tests {
 
     fn one(inst: Inst) -> Vec<u32> {
         let mut asm = Asm::new(1);
-        let frame = Frame {
+        asm.emit(&inst, &frame(), None);
+        words(&asm.code)
+    }
+
+    fn frame() -> Frame {
+        Frame {
             slot_offsets: vec![-16, -5000, -5100],
             slot_places: vec![overalign::place(8, 8, 8), overalign::place(8, 8, 8), overalign::place(40, 64, 8)],
             spill_base: -16,
+            spill_at: vec![],
             saved: vec![],
             size: 5016,
             dynamic: false,
             outgoing: 0,
             home: 0,
             pic: false,
-        };
-        asm.emit(&inst, &frame, None);
-        words(&asm.code)
+            leaf: None,
+        }
     }
 
     /// The words `llvm-mc -triple=armv7-linux-gnueabihf -mattr=+vfp3d16` gives.
@@ -1363,15 +1557,21 @@ mod tests {
         assert_eq!(one(Inst::TrapIf { cond: Cond::Eq }), [0x1a00_0000, UDF]); // bne .+8; udf
     }
 
-    /// An access far in the frame moves the frame pointer there and back.
+    /// An access far from fp is made from sp, which stays 5016 bytes below
+    /// it; in a function that moves sp, the frame pointer moves there and
+    /// back.
     #[test]
     fn far_frame_accesses() {
-        // vldr d0, [fp, #-5000]: sub fp, fp, #4096; vldr d0, [fp, #-904]; add fp, fp, #4096.
-        let w = one(Inst::LoadFrame { w: Width::D, dst: Reg::phys(D0), at: FrameRef::Slot(1) });
-        assert_eq!(w, [0xe24b_ba01, 0xed1b_0be2, 0xe28b_ba01]);
-        // The outgoing arguments are above the stack pointer: fp - 5016 + 4.
+        let far = Inst::LoadFrame { w: Width::D, dst: Reg::phys(D0), at: FrameRef::Slot(1) };
+        assert_eq!(one(far.clone()), [0xed9d_0b04]); // vldr d0, [sp, #16]
         let w = one(Inst::StoreFrame { w: Width::W, src: Reg::phys(R0), at: FrameRef::OutArg(4) });
-        assert_eq!(w, [0xe24b_ba01, 0xe50b_0394, 0xe28b_ba01]);
+        assert_eq!(w, [0xe58d_0004]); // str r0, [sp, #4]
+        let w = one(Inst::LoadFrame { w: Width::H, dst: Reg::phys(R1), at: FrameRef::SlotAt(0, 2) });
+        assert_eq!(w, [0xe15b_10be]); // ldrh r1, [fp, #-14]
+        // sub fp, fp, #4096; vldr d0, [fp, #-904]; add fp, fp, #4096.
+        let mut asm = Asm::new(1);
+        asm.emit(&far, &Frame { dynamic: true, ..frame() }, None);
+        assert_eq!(words(&asm.code), [0xe24b_ba01, 0xed1b_0be2, 0xe28b_ba01]);
     }
 
     /// The address of a slot aligned beyond the 8 bytes of the frame

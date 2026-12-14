@@ -37,12 +37,15 @@
 //!
 //! # The frame
 //!
-//! `push {fp, lr}`, then `fp` (r11) holds the stack pointer of after the
-//! push: the caller's `fp` at `[fp]`, the return address at `[fp + 4]`, the
-//! arguments on the stack from `[fp + 8]`. Below `fp`, the registers saved
-//! (8 bytes each), the slots and the spill slots (8 bytes each), the
-//! outgoing arguments at the bottom. The stack stays aligned to 8 bytes, as
-//! the AAPCS wants; a slot is aligned to 8 at most.
+//! `push {r4-r10, fp, lr}` (the registers of r4 to r10 the function
+//! writes, fp and lr), then `fp` (r11) holds the address of the `fp` saved:
+//! the caller's `fp` at `[fp]`, the return address at `[fp + 4]`, the
+//! arguments on the stack from `[fp + 8]`, the other registers pushed right
+//! below `fp`. Below them, the `d` registers saved (`vpush`), the slots,
+//! the spill slots (8 bytes each, shared by values that are never live
+//! together), the outgoing arguments at the bottom. A return is `pop
+//! {r4-r10, fp, pc}`. The stack stays aligned to 8 bytes, as the AAPCS
+//! wants; a slot is aligned to 8 at most.
 //!
 //! For a debugger, each function tells the rules of call frame information
 //! of its prologue and its epilogues, and where each value of the IR is, by
@@ -86,9 +89,10 @@
 //! for the debugger: at every call, the frame address is `fp + 8`, `fp` and
 //! `lr` are just below it, the other registers saved below `fp`. Their
 //! instructions say so: the virtual stack pointer of the unwinder set from
-//! `fp`, moved down to the lowest register saved, each register popped
-//! from there up to `fp`, then `fp` and `lr`: three bytes for a function
-//! that saves no other register (`0x9b 0x84 0x80`, in the index itself). A
+//! `fp`, moved down to the lowest register saved, the `d` registers popped
+//! from there, then the core ones up to `fp` and `lr` in one mask: three
+//! bytes for a function that saves no other register (`0x9b 0x84 0x80`, in
+//! the index itself). A
 //! function that calls nothing is never unwound from. A landing block finds
 //! the exception in r0 and the selector in r1; `resume` calls
 //! `__cxa_end_cleanup`, as clang does on ARM.
@@ -116,7 +120,7 @@ use ryvex_codegen::regalloc::{self, Access, Class, MachInst, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
 use ryvex_codegen::unwind::Unwind;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
-use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
+use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type, Value};
 
 pub struct Armv7;
 
@@ -139,8 +143,15 @@ pub const NAMES: Names = Names {
 
 /// What the allocator may use: the arguments registers first, then the
 /// saved ones (r4 to r10, d8 to d13). r12 and lr, d14 and d15 are kept for
-/// values in memory; r11 is the frame pointer.
-struct Regs;
+/// values in memory; r11 is the frame pointer. Values in memory share
+/// their spill slots where they are never live together; in Thumb-2 they
+/// are read into a low register where one is free (2 bytes from sp).
+struct Regs {
+    thumb: bool,
+}
+
+/// r0 to r7: the registers of the instructions of 2 bytes of Thumb-2.
+const LOW_REGS: [u8; 8] = [R0, R1, R2, R3, R4, 5, 6, R7];
 
 const INT_REGS: [u8; 11] = [R0, R1, R2, R3, R4, 5, 6, 7, 8, 9, 10];
 
@@ -173,6 +184,14 @@ impl RegInfo for Regs {
     fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
         let w = if class == Class::Float { Width::D } else { Width::W };
         Inst::LoadFrame { w, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
+    }
+
+    fn share_slots(&self) -> bool {
+        true
+    }
+
+    fn reload_regs(&self, class: Class) -> &[u8] {
+        if self.thumb && class == Class::Int { &LOW_REGS } else { &[] }
     }
 }
 
@@ -225,7 +244,9 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
             *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
         }
     }
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    let alloc = regalloc::allocate(&Regs { thumb }, &mut lowered.code);
+    straightened(&mut lowered.code.blocks);
+    forwarded(&mut lowered.code.blocks);
     // Every register the code names: the allocator counts those it writes,
     // not the scratch registers it only reloads into (d14 and d15 are saved
     // ones).
@@ -235,14 +256,15 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
             inst.regs(&mut |r, _: Access| named |= 1u128 << r.num());
         }
     }
-    // The frame, below fp: the saved registers, slots, spills, each in 8
-    // bytes; the outgoing arguments at the bottom.
+    // The frame, below fp: the saved registers (4 bytes for a core one, 8
+    // for a `d` one), then the slots and the spills (8 bytes each); the
+    // outgoing arguments at the bottom.
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| named & (1 << r) != 0).collect();
     // fp is aligned to 8, as the stack is: a slot aligned beyond has its
     // address rounded in the bytes it keeps.
     // The copy of the canary of the stack protector is the first below
     // them, above the other slots.
-    let mut off = -8 * saved.len() as i32;
+    let mut off = -(inst::saved_bytes(&saved).next_multiple_of(8) as i32);
     let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 8)).collect();
     let mut slot_offsets = vec![0; slot_places.len()];
     let values = ryvex_codegen::stack_protector::slot_values(&lowered.slot_values);
@@ -261,7 +283,41 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
     let outgoing = if dynamic { lowered.outgoing.next_multiple_of(8) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(8);
     let home = f.stack_args().unwrap_or(0).next_multiple_of(8);
-    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, dynamic, outgoing, home, pic };
+    // The spill slots the code reads and writes the most nearest to sp,
+    // where the instructions are the shortest.
+    let mut uses = vec![0u32; alloc.spill_slots as usize];
+    for inst in lowered.code.blocks.iter().flat_map(|b| &b.insts) {
+        if let Inst::LoadFrame { at: FrameRef::Spill(k), .. } | Inst::StoreFrame { at: FrameRef::Spill(k), .. } = inst {
+            uses[*k as usize] += 1;
+        }
+    }
+    let mut order: Vec<u32> = (0..alloc.spill_slots).collect();
+    order.sort_by_key(|&k| uses[k as usize]);
+    let mut spill_at = vec![0; order.len()];
+    for (at, &k) in order.iter().enumerate() {
+        spill_at[k as usize] = at as u32;
+    }
+    // A function that calls nothing and keeps nothing in its frame needs no
+    // frame pointer.
+    let framed = lowered.code.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(
+            i,
+            Inst::CallSym { .. }
+                | Inst::CallReg { .. }
+                | Inst::LoadFrame { .. }
+                | Inst::StoreFrame { .. }
+                | Inst::LeaFrame { .. }
+                | Inst::StackAlloc { .. }
+                | Inst::ReadSp { .. }
+                | Inst::WriteSp { .. }
+                | Inst::Landing
+        )
+    });
+    let leaf = (!framed && !dynamic && home == 0 && size == inst::saved_bytes(&saved).next_multiple_of(8))
+        .then_some(if saved.is_empty() && named & (1 << LR) == 0 { Leaf::Bare } else { Leaf::Pushes });
+    let size = if leaf.is_some() { inst::saved_bytes(&saved) } else { size };
+    let frame =
+        Frame { slot_offsets, slot_places, spill_base, spill_at, saved, size, dynamic, outgoing, home, pic, leaf };
 
     // The prologue ([`Asm::prologue`]), then the blocks. Thumb-2 code is
     // written twice: with branches of 4 bytes, then with those of 2 bytes
@@ -272,7 +328,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
         asm.prologue(&frame);
         for (bi, block) in blocks.iter().enumerate() {
             asm.block_at[bi] = asm.code.len();
-            let next = (bi + 1 < blocks.len()).then_some(bi + 1);
+            let next = (bi + 1..blocks.len()).find(|&j| !blocks[j].insts.is_empty());
             let live = if thumb { inst::thumb::flags_live_after(&block.insts) } else { vec![] };
             for (i, inst) in block.insts.iter().enumerate() {
                 map.at(block, i, asm.code.len());
@@ -329,13 +385,139 @@ fn frame_loc(frame: &Frame, at: FrameRef) -> Loc {
     }
 }
 
+/// The branches once the registers are allocated: those to a block that
+/// only jumps (the copies of its edge gone) go where it jumps, such blocks
+/// that nothing reaches any more are left empty (nothing written), and
+/// `b<cond> next; b far` is `b<!cond> far`, the next block reached by
+/// falling through.
+fn straightened(blocks: &mut [regalloc::VBlock<Inst>]) {
+    let only_jump = |b: &regalloc::VBlock<Inst>| match b.insts[..] {
+        [Inst::Jump { target }] => Some(target),
+        _ => None,
+    };
+    let to: Vec<usize> = (0..blocks.len())
+        .map(|mut t| {
+            for _ in 0..blocks.len() {
+                match only_jump(&blocks[t]) {
+                    Some(u) if u != t => t = u,
+                    _ => break,
+                }
+            }
+            t
+        })
+        .collect();
+    let mut reached = vec![false; blocks.len()];
+    reached[0] = true;
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        match inst {
+            Inst::Jump { target } | Inst::Branch { target, .. } => {
+                *target = to[*target];
+                reached[*target] = true;
+            }
+            Inst::UnwindTo { block } => reached[*block] = true,
+            _ => {}
+        }
+    }
+    for bi in 1..blocks.len() {
+        let ends =
+            matches!(blocks[bi - 1].insts.last(), Some(Inst::Jump { .. } | Inst::Ret { .. } | Inst::Trap) | None);
+        if !reached[bi] && ends && only_jump(&blocks[bi]).is_some() {
+            blocks[bi].insts.clear();
+        }
+    }
+    for bi in 0..blocks.len() {
+        let next = (bi + 1..blocks.len()).find(|&j| !blocks[j].insts.is_empty());
+        if let [.., Inst::Branch { cond, target }, Inst::Jump { target: far }] = &mut blocks[bi].insts[..]
+            && Some(*target) == next
+            && *cond != Cond::Al
+        {
+            (*cond, *target, *far) = (cond.invert(), *far, *target);
+        }
+    }
+}
+
+/// The words stored in the frame and read back in the same block while
+/// the register stored still holds them: read from that register (a `mov`,
+/// nothing when it is the same one). A spill slot is written by its stores
+/// alone; the slots of the IR by any store or call, which forget them.
+fn forwarded(blocks: &mut [regalloc::VBlock<Inst>]) {
+    for block in blocks {
+        let mut held: Vec<(FrameRef, regalloc::Reg)> = vec![];
+        for inst in &mut block.insts {
+            if let Inst::LoadFrame { w: Width::W, dst, at } = *inst
+                && let Some(&(_, src)) = held.iter().find(|(a, _)| *a == at)
+            {
+                *inst = Inst::Mov { dst, src };
+            }
+            let spill = |at: &FrameRef| matches!(at, FrameRef::Spill(_));
+            match inst {
+                Inst::StoreFrame { at: FrameRef::OutArg(_), .. } => held.clear(),
+                Inst::StoreFrame { w, src, at } => {
+                    let at = *at;
+                    held.retain(|(a, _)| if spill(&at) { *a != at } else { spill(a) });
+                    if *w == Width::W {
+                        held.push((at, *src));
+                    }
+                    continue;
+                }
+                Inst::Store { .. } => held.retain(|(a, _)| spill(a)),
+                Inst::Alu { .. }
+                | Inst::Mov { .. }
+                | Inst::MovOp { .. }
+                | Inst::MovCond { .. }
+                | Inst::SetCond { .. }
+                | Inst::LoadImm { .. }
+                | Inst::Cmp { .. }
+                | Inst::Mul { .. }
+                | Inst::Umull { .. }
+                | Inst::Smull { .. }
+                | Inst::Ext { .. }
+                | Inst::Sat { .. }
+                | Inst::ShiftReg { .. }
+                | Inst::Load { .. }
+                | Inst::LeaFrame { .. }
+                | Inst::LoadFrame { .. }
+                | Inst::LeaSym { .. }
+                | Inst::LoadGot { .. }
+                | Inst::FAlu { .. }
+                | Inst::FUn { .. }
+                | Inst::FMov { .. }
+                | Inst::FMovCond { .. }
+                | Inst::FCmp { .. }
+                | Inst::CvtFF { .. }
+                | Inst::CvtIF { .. }
+                | Inst::CvtFI { .. }
+                | Inst::MovIF { .. }
+                | Inst::MovFI { .. }
+                | Inst::MovIF64 { .. }
+                | Inst::FInsertHigh { .. }
+                | Inst::FExtractHigh { .. }
+                | Inst::Jump { .. }
+                | Inst::Branch { .. }
+                | Inst::TrapIf { .. }
+                | Inst::UnwindTo { .. } => {}
+                _ => held.clear(),
+            }
+            // What the instruction writes no longer holds what was stored.
+            inst.regs(&mut |r, access| {
+                if access != Access::Use {
+                    held.retain(|(_, h)| *h != *r);
+                }
+            });
+        }
+    }
+}
+
 /// The functions of [`ryvex_codegen::int64`] a function calls, those of
 /// the lanes of its vectors too, which are computed lane by lane.
 fn helpers_of(f: &Function, needed: &mut Vec<Helper>) {
     let scalar = |t: Type| t.lane().map_or(t, |l| l.ty());
+    // The divisions by a power of two are shifts (`lower`), no call.
+    let by_shifts = |b: &Value| matches!(f.inst(*b), I::Iconst(k) if k.is_power_of_two() && *k > 1 && *k < 1 << 63);
     for d in &f.insts {
         let ty = d.ty.map(scalar);
         let h = match &d.inst {
+            I::Bin(BinOp::UDiv | BinOp::SDiv | BinOp::URem, _, b) if by_shifts(b) => continue,
             I::Bin(BinOp::SDiv | BinOp::SRem, ..) | I::VBin(BinOp::SDiv | BinOp::SRem, ..) if ty == Some(Type::I64) => {
                 Helper::SDivMod
             }
@@ -401,7 +583,76 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
     }
     let mut data = module.data.clone();
     data.extend(ryvex_codegen::unwind::tables(Arch::Armv7, &functions, &unwind)?);
+    data.push(attributes(soft));
     Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data })
+}
+
+/// The build attributes of the objects (`.ARM.attributes`), those clang
+/// writes for the same target, which say to the linkers and to the tools
+/// that read the code (`llvm-objdump` with no `--triple`) what it is:
+/// ARMv7-A, A32 and Thumb-2 permitted, 4-byte `wchar_t`, enums of 4 bytes,
+/// 8-byte alignment of the stack, IEEE-754 floating point; VFPv3-D16 and
+/// the arguments in the VFP registers (`Tag_ABI_VFP_args`) on Linux
+/// (`arm-linux-gnueabihf`, `-mfpu=vfpv3-d16`); VFPv3 and NEON on Android
+/// (`armv7a-linux-androideabi`), where the arguments of the soft-float
+/// convention have no attribute. clang writes no `Tag_CPU_name` for
+/// `-march=armv7-a`, nor do these.
+pub fn attributes(soft: bool) -> ryvex_ir::Data {
+    // Tag_conformance "2.09", then the tags in their order, each a byte
+    // with its value (the numbers of the ARM ABI addenda).
+    let mut tags = vec![67];
+    tags.extend_from_slice(b"2.09\0");
+    tags.extend_from_slice(&[
+        6, 10, // Tag_CPU_arch: ARMv7
+        7, b'A', // Tag_CPU_arch_profile: application
+        8, 1, // Tag_ARM_ISA_use
+        9, 2, // Tag_THUMB_ISA_use: Thumb-2
+    ]);
+    if soft {
+        tags.extend_from_slice(&[10, 3, 12, 1]); // Tag_FP_arch: VFPv3; Tag_Advanced_SIMD_arch: NEON
+    } else {
+        tags.extend_from_slice(&[10, 4]); // Tag_FP_arch: VFPv3-D16
+    }
+    tags.extend_from_slice(&[
+        14, 0, // Tag_ABI_PCS_R9_use: a register like the others
+        15, 1, // Tag_ABI_PCS_RW_data: relative to pc
+        16, 1, // Tag_ABI_PCS_RO_data: relative to pc
+        17, 2, // Tag_ABI_PCS_GOT_use: through the GOT
+        18, 4, // Tag_ABI_PCS_wchar_t: 4 bytes
+        20, 1, // Tag_ABI_FP_denormal: IEEE-754
+        21, 0, // Tag_ABI_FP_exceptions: none
+        23, 3, // Tag_ABI_FP_number_model: IEEE-754
+        24, 1, // Tag_ABI_align_needed: 8 bytes
+        25, 1, // Tag_ABI_align_preserved: 8 bytes
+        26, 2, // Tag_ABI_enum_size: 4 bytes
+    ]);
+    if !soft {
+        tags.extend_from_slice(&[28, 1]); // Tag_ABI_VFP_args: in the VFP registers
+    }
+    tags.extend_from_slice(&[
+        34, 1, // Tag_CPU_unaligned_access: as ARMv6 has it
+        38, 1, // Tag_ABI_FP_16bit_format: IEEE-754
+    ]);
+    // Format 'A', a subsection of the vendor "aeabi" (its size, its name),
+    // with the attributes of the whole file (Tag_File, its size).
+    let file = 5 + tags.len() as u32;
+    let vendor = 4 + 6 + file;
+    let mut bytes = vec![b'A'];
+    bytes.extend_from_slice(&vendor.to_le_bytes());
+    bytes.extend_from_slice(b"aeabi\0");
+    bytes.push(1);
+    bytes.extend_from_slice(&file.to_le_bytes());
+    bytes.extend_from_slice(&tags);
+    ryvex_ir::Data {
+        name: "__ryvex_arm_attributes".into(),
+        linkage: Linkage::Local,
+        writable: false,
+        align: 1,
+        bytes,
+        zeros: 0,
+        section: Some(ryvex_codegen::elf::ARM_ATTRIBUTES.into()),
+        relocs: vec![],
+    }
 }
 
 /// A function `name() -> ptr` that gives the address, in the running
@@ -717,11 +968,12 @@ b4:
         assert_eq!(u.calls.iter().map(|c| c.pad).collect::<Vec<_>>(), [Some(0), None, None]);
         assert_eq!(u.pads.len(), 1);
         assert!(u.pads[0].at >= u.calls[0].end && u.pads[0].at <= u.calls[1].start);
-        // push {fp, lr}; mov fp, sp: the frame address from fp from then on.
-        assert_eq!(
-            u.cfi[..4],
-            [(4, Cfi::DefCfaOffset(8)), (4, Cfi::Saved(LR, 4)), (4, Cfi::Saved(FP, 8)), (8, Cfi::DefCfaRegister(FP))]
-        );
+        // push {r4-r7, fp, lr}; add fp, sp, #16: the frame address from fp
+        // from then on, each register right below the one above it.
+        let mut rules = vec![(4, Cfi::DefCfaOffset(24)), (4, Cfi::Saved(LR, 4)), (4, Cfi::Saved(FP, 8))];
+        rules.extend((4..8).map(|r| (4, Cfi::Saved(r, 4 * (10 - r as u32)))));
+        rules.push((8, Cfi::DefCfa(FP, 8)));
+        assert_eq!(u.cfi[..rules.len()], rules);
     }
 
     /// The accesses to a thread-local variable of ELF: each `ldr` of pc
@@ -755,14 +1007,43 @@ b4:
         }
     }
 
-    /// The prologue and the epilogue of a function without a frame.
+    /// The build attributes, byte for byte those of clang 21 at `-O2`
+    /// (but `Tag_ABI_optimization_goals`, which follows its options):
+    /// `arm-linux-gnueabihf -march=armv7-a -mfpu=vfpv3-d16`, then
+    /// `armv7a-linux-androideabi`; in a section of their own, of no symbol.
+    #[test]
+    fn build_attributes() {
+        let hex = |s: &str| -> Vec<u8> {
+            let s: String = s.split_whitespace().collect();
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        };
+        let common = "413b0000 00616561 62690001 31000000 43322e30 3900060a 07410801 09020a0";
+        let linux = hex(&format!("{common}4 0e000f01 10011102 12041401 15001703 18011901 1a021c01 22012601"));
+        let android = hex(&format!("{common}3 0c010e00 0f011001 11021204 14011500 17031801 19011a02 22012601"));
+        let m = ryvex_ir::parse::module("export fn @f() -> i32 {\nb0:\n  v0:i32 = iconst 1\n  ret v0\n}").unwrap();
+        for (obj, expected) in [(Armv7.compile(&m).unwrap(), linux), (Armv7Softfp.compile(&m).unwrap(), android)] {
+            let bytes = ryvex_codegen::elf::write_object(&obj).unwrap();
+            let section = ryvex_codegen::elf::section(&bytes, ryvex_codegen::elf::ARM_ATTRIBUTES).unwrap();
+            assert_eq!(section, Some(&expected[..]));
+            let names = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            assert!(!names(&bytes).contains("__ryvex_arm_attributes"));
+        }
+    }
+
+    /// The prologue and the epilogue: none for a function that calls
+    /// nothing and keeps nothing on the stack, fp and lr pushed and popped
+    /// into pc around a call, sp already where they were pushed.
     #[test]
     fn prologue_and_epilogue() {
-        let m = ryvex_ir::parse::module("fn @f(i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  ret v0\n}").unwrap();
-        let f = compile_function(&m.functions[0]).unwrap();
-        let words: Vec<u32> = f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        // push {fp, lr}; mov fp, sp; ...; mov sp, fp; pop {fp, pc}
-        assert_eq!(words[..2], [PUSH_FP_LR, 0xe1a0_b00d]);
-        assert_eq!(words[words.len() - 2..], [0xe1a0_d00b, POP_FP_PC]);
+        let text = "fn @g(i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  ret v0\n}\n\n\
+                    fn @f(i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:i32 = call @g(v0)\n  ret v1\n}";
+        let m = ryvex_ir::parse::module(text).unwrap();
+        let words = |i: usize| -> Vec<u32> {
+            let f = compile_function(&m.functions[i]).unwrap();
+            f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        assert_eq!(words(0), [BX_LR]);
+        // push {fp, lr}; mov fp, sp; bl g; pop {fp, pc}
+        assert_eq!(words(1), [PUSH_FP_LR, 0xe1a0_b00d, 0xebff_fffe, POP_FP_PC]);
     }
 }

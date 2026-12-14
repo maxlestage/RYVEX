@@ -537,15 +537,20 @@ impl Unit {
 }
 
 /// The rows of a function in the order of addresses, inside it, one per
-/// address (the last given wins), without repeating a line.
+/// address (the last given wins), without repeating a line; but the first
+/// row of the function (its `fn` line) stays before the next one when that
+/// one has the same address: a function without prologue starts on its
+/// line, then on that of its first instruction, at the same address, as
+/// clang writes it.
 fn rows(f: &Subprogram) -> Vec<Row> {
     let mut rows: Vec<Row> =
         f.rows.iter().copied().filter(|r| r.address >= f.low_pc && r.address < f.high_pc).collect();
     rows.sort_by_key(|r| r.address);
     let mut out: Vec<Row> = vec![];
     for r in rows {
+        let first = out.len() == 1;
         match out.last_mut() {
-            Some(last) if last.address == r.address => last.line = r.line,
+            Some(last) if last.address == r.address && !(first && last.address == f.low_pc) => last.line = r.line,
             _ => out.push(r),
         }
     }

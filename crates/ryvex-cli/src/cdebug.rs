@@ -1186,7 +1186,10 @@ fn rows(f: &Function, fd: &FunctionDebug, map: &FunctionMap) -> Vec<(u64, u32)> 
 /// after the prologue and the code that receives the parameters (where
 /// their values are in the places the backend gave them, and the constants
 /// the optimizer put before the marks of the parameters), which gets a row
-/// on the line of the function when it has none of its own.
+/// on the line of the function when it has none of its own. Without the
+/// optimizer, a function without a prologue (its code from offset 0 that of
+/// its body: a leaf of ARMv7 that saves nothing) has it at its start, as
+/// clang has it; with it, that code can start at offset 0 too.
 fn prologue_end(
     f: &Function,
     rows: &mut Vec<Row>,
@@ -1195,6 +1198,9 @@ fn prologue_end(
     optimized: bool,
 ) -> Option<u64> {
     if !optimized {
+        if map.places.first().is_some_and(|p| p.0 == 0) {
+            return Some(0);
+        }
         let rows = rows.iter().map(|r| (r.0, r.3)).collect();
         let f = dw::Function { rows, size: map.size as u64, ..Default::default() };
         return dw::rows(&f).iter().map(|r| r.0).find(|&at| at > 0);
@@ -1208,7 +1214,7 @@ fn prologue_end(
         Origin::Term(_) => false,
     };
     let body = map.places.iter().find(|p| !received(p.1)).or(map.places.first()).map(|p| p.0 as u64);
-    let body = body.filter(|&at| at > 0 && at < map.size as u64)?;
+    let body = body.filter(|&at| at < map.size as u64)?;
     if !rows.iter().any(|r| r.0 == body) {
         rows.push((body, i32::MIN, fd.file, fd.line));
     }

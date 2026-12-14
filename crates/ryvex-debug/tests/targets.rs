@@ -153,10 +153,14 @@ fn check(name: &str, t: &Target) {
     for f in &m.functions {
         let fl = map.function(&f.name).unwrap();
         let s = sym(&f.name);
-        assert_eq!(line_at(s.value), Some(fl.line), "{name}: @{}", f.name);
-        let after = rows.iter().find(|r| r.0 > s.value).unwrap();
-        let has_code =
-            |line: u32| rows.iter().any(|r| !r.2 && (s.value + 1..s.value + s.size).contains(&r.0) && r.1 == line);
+        // Its first row (a function without prologue has the next at the
+        // same address).
+        let start = rows.iter().position(|r| !r.2 && r.0 == s.value).unwrap();
+        assert_eq!(rows[start].1, fl.line, "{name}: @{}", f.name);
+        let after = &rows[start + 1];
+        let has_code = |line: u32| {
+            rows[start + 1..].iter().any(|r| !r.2 && (s.value..s.value + s.size).contains(&r.0) && r.1 == line)
+        };
         let entry = f.blocks[0].insts.iter().filter(|&&v| !matches!(f.inst(v), I::Param(_)));
         let first = entry.filter_map(|&v| fl.value_line(v)).find(|&l| has_code(l));
         let first = first.or(fl.term_line(ryvex_ir::Block(0)));
@@ -211,7 +215,8 @@ fn check(name: &str, t: &Target) {
         assert!(o.status.success() && text.contains("No errors."), "{name}: llvm-dwarfdump --verify:\n{text}");
         // The call frame information: an entry for each function, whose
         // rules LLVM reads, the frame address found from the frame pointer
-        // (or, on i686, from the stack pointer) after the prologue.
+        // (or, on i686, from the stack pointer) after the prologue; a leaf
+        // may keep the stack as its caller left it (no rule after the first).
         let o = output(Command::new("llvm-dwarfdump").args(["--debug-frame", path_str])).unwrap();
         let text = String::from_utf8_lossy(&o.stdout);
         let err = String::from_utf8_lossy(&o.stderr);
@@ -222,7 +227,8 @@ fn check(name: &str, t: &Target) {
             let fde = format!("FDE cie=00000000 pc={:08x}...{:08x}", s.value, s.value + s.size);
             let at = text.find(&fde).unwrap_or_else(|| panic!("{name}: no {fde}:\n{text}"));
             let rows = text[at..].split("\n\n").nth(1).unwrap_or_default();
-            assert!(rows.lines().count() >= 2, "{name}: @{}: no rules after the prologue:\n{rows}", f.name);
+            let calls = f.insts.iter().any(|i| matches!(i.inst, I::Call(..) | I::CallInd(..)));
+            assert!(!calls || rows.lines().count() >= 2, "{name}: @{}: no rules after the prologue:\n{rows}", f.name);
         }
     } else {
         eprintln!("{name}: llvm-dwarfdump is not installed: the sections are not read by LLVM");
