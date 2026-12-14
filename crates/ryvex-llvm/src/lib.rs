@@ -145,6 +145,10 @@ pub struct Imported {
     /// (the convention puts the variable ones on the stack). Empty for the
     /// other targets. Sorted by name.
     pub variadic: Vec<(String, usize)>,
+    /// For x86-64: the extensions of the processor every function the
+    /// module defines may use ([`cpu_features`]); the baseline for the
+    /// other targets.
+    pub cpu: ryvex_codegen::cpu::Features,
 }
 
 /// Translates a module of LLVM IR into the RYVEX IR, for `target` on Linux.
@@ -161,7 +165,30 @@ pub fn import(text: &str, target: Arch) -> Result<ryvex_ir::Module, Error> {
 /// an operating system.
 pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, Error> {
     let t = translate::module(module, target)?;
-    Ok(Imported { module: t.module, variadic: t.variadic })
+    let cpu = if target.arch == Arch::X86_64 { cpu_features(module) } else { ryvex_codegen::cpu::Features::BASELINE };
+    Ok(Imported { module: t.module, variadic: t.variadic, cpu })
+}
+
+/// The extensions of x86-64 that the code of every function the module
+/// defines may use: for each, those of its `"target-cpu"` (that RYVEX
+/// knows: `x86-64-v3`, `haswell`...) with its `"target-features"`
+/// (`+sse4.1,+avx...`), as clang and rustc write them; then those all have
+/// in common. A function made for a better processor than the others
+/// (`__attribute__((target("avx2")))`) does not give the others what it
+/// has: its code is made as theirs. A module without those attributes is
+/// for the baseline.
+pub fn cpu_features(module: &llvm::Module) -> ryvex_codegen::cpu::Features {
+    use ryvex_codegen::cpu::Features;
+    let mut defined = module.functions.iter().filter(|f| !f.is_declaration()).peekable();
+    if defined.peek().is_none() {
+        return Features::BASELINE;
+    }
+    defined
+        .map(|f| {
+            let cpu = f.string_attr(module, "target-cpu").and_then(Features::of_cpu).unwrap_or(Features::BASELINE);
+            cpu.apply_llvm(f.string_attr(module, "target-features").unwrap_or(""))
+        })
+        .fold(Features::X86_64_V3, Features::common)
 }
 
 /// Parses and translates: [`parse`], then [`translate_for`].

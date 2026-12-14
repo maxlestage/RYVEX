@@ -394,6 +394,96 @@ fn vectors_of_16_bytes_cross_calls_whole() {
     sides_against_clang("vectors16.c", &[Arch::X86_64, Arch::Aarch64], 240);
 }
 
+/// The extensions of x86-64 a module allows: those of the `"target-cpu"`
+/// and the `"target-features"` of each function defined, in a group of
+/// attributes or written with it, that all have in common.
+#[test]
+fn the_processor_of_x86_64_is_read_from_the_attributes() {
+    use ryvex_codegen::cpu::Features;
+    let module = |attrs: &str, more: &str| {
+        format!(
+            "target triple = \"x86_64-unknown-linux-gnu\"
+define i32 @f(i32 %x) #0 {{
+  ret i32 %x
+}}
+define i32 @g(i32 %x) {more} {{
+  ret i32 %x
+}}
+declare i32 @h(i32) #1
+attributes #0 = {{ nounwind {attrs} \"tune-cpu\"=\"generic\" }}
+attributes #1 = {{ \"target-features\"=\"+avx2\" }}
+"
+        )
+    };
+    let x64 = ryvex_codegen::Target::new(Arch::X86_64, ryvex_codegen::Os::Linux);
+    let cpu = |attrs: &str, more: &str| ryvex_llvm::import_for(&module(attrs, more), x64).unwrap().cpu;
+    let sse41 = r#""target-cpu"="x86-64" "target-features"="+cmov,+cx8,+sse,+sse2,+sse3,+sse4.1,+ssse3,+x87""#;
+    assert_eq!(cpu(sse41, "#0"), Features::BASELINE.with(Features::SSE4_1));
+    // @g has nothing: the baseline for both.
+    assert_eq!(cpu(sse41, ""), Features::BASELINE);
+    assert_eq!(cpu(r#""target-cpu"="haswell""#, "#0"), Features::X86_64_V3);
+    assert_eq!(cpu(r#""target-cpu"="x86-64-v3" "target-features"="-avx""#, "#0"), Features::X86_64_V2);
+    // @g asks for more than @f: what @f has.
+    assert_eq!(cpu(r#""target-cpu"="x86-64-v2""#, r#""target-cpu"="x86-64-v3""#), Features::X86_64_V2);
+    let aarch64 = ryvex_codegen::Target::new(Arch::Aarch64, ryvex_codegen::Os::Linux);
+    let text = module(r#""target-cpu"="haswell""#, "#0").replace("x86_64-unknown", "aarch64-unknown");
+    assert_eq!(ryvex_llvm::import_for(&text, aarch64).unwrap().cpu, Features::BASELINE);
+}
+
+/// The vectors of `simd.c` and `simd_lanes.c` of ryvex-c, compiled by clang
+/// with `-msse4.1` and `-march=x86-64-v3` at -O0 and -O2 (as far as this
+/// processor has them): RYVEX reads the extensions in the attributes of
+/// the IR and uses them, and its programs print what clang's print.
+#[test]
+fn vectors_with_the_extensions_clang_names() {
+    use ryvex_codegen::cpu::{self, Features};
+    let Some(native) = Features::native().filter(|_| Arch::host() == Some(Arch::X86_64)) else {
+        eprintln!("skipped: not an x86-64");
+        return;
+    };
+    if !works("clang", &["--version"]) || !works("cc", &["--version"]) {
+        eprintln!("skipped: clang or cc is missing");
+        return;
+    }
+    let dir = TempDir::new("cpu");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/c");
+    let x64 = ryvex_codegen::Target::new(Arch::X86_64, ryvex_codegen::Os::Linux);
+    let mut checked = 0;
+    for (flag, features) in
+        [("-msse4.1", Features::BASELINE.with(Features::SSE4_1)), ("-march=x86-64-v3", Features::X86_64_V3)]
+    {
+        if !native.has(features) {
+            eprintln!("{flag}: this processor does not have it");
+            continue;
+        }
+        for name in ["simd", "simd_lanes"] {
+            let src = root.join(format!("{name}.c"));
+            let src = src.to_str().unwrap();
+            for level in ["-O0", "-O2"] {
+                let stem = format!("{name}{flag}{level}");
+                let (ll, reference) = (dir.path(&format!("{stem}.ll")), dir.path(&format!("{stem}-ref")));
+                let ll_s = ll.to_str().unwrap();
+                run_tool("clang", &[flag, level, "-fno-stack-protector", "-S", "-emit-llvm", src, "-o", ll_s]).unwrap();
+                run_tool("clang", &[flag, level, "-fno-stack-protector", src, "-o", reference.to_str().unwrap()])
+                    .unwrap();
+                let want = run_exe(&reference).unwrap();
+                let imported = ryvex_llvm::import_for(&std::fs::read_to_string(&ll).unwrap(), x64).unwrap();
+                assert_eq!(imported.cpu, features, "{stem}");
+                let mut m = imported.module;
+                ryvex_opt::optimize_for(&mut m, ryvex_opt::Level::O2, Arch::X86_64.data_layout());
+                let obj = cpu::with(imported.cpu, || ryvex_x64::X64.compile(&m)).unwrap();
+                let o = dir.path(&format!("{stem}.o"));
+                std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+                let exe = dir.path(&stem);
+                run_tool("cc", &[o.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-no-pie"]).unwrap();
+                assert_eq!(run_exe(&exe).unwrap(), want, "{stem}");
+                checked += 1;
+            }
+        }
+    }
+    eprintln!("{checked} programs");
+}
+
 /// `tests/linked/vectors8.c`, as `vectors16.c` on AArch64: vectors of 8
 /// bytes in `d` registers then in 8 bytes of the stack, homogeneous
 /// aggregates of vectors of 8 and of 16 bytes in vector registers in a row

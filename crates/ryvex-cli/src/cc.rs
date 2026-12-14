@@ -264,6 +264,8 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     // (RYVEX_ALIGN chooses otherwise, `branches` keeping the jumps off the
     // boundaries of 32 bytes).
     let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(opts.opt as u8)?);
+    // The extensions of x86-64 the code may use (-msse4.1, -mavx, -march=).
+    let _cpu = ryvex_codegen::cpu::scoped(line.cpu);
     let last = sources.len() - 1;
     // The objects of the C files of a program the system links.
     let mut objects = vec![];

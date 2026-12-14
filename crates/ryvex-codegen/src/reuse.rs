@@ -12,7 +12,8 @@
 //! data (its size, alignment, section, whether it is writable), and the
 //! layout of the code the build asks for ([`crate::layout`]) and, for
 //! position-independent code, its model and the symbols hidden
-//! ([`crate::pic`]). Nothing else
+//! ([`crate::pic`]), and the extensions of the processor beyond the
+//! baseline ([`crate::cpu`]). Nothing else
 //! of the module reaches the code of a function; the object is then made
 //! from the functions as always (the tables of unwinding of the whole module
 //! included), and is the same, byte for byte, as without a cache.
@@ -175,7 +176,11 @@ impl<'m> Reuse<'m> {
         // the code of a fixed address, whose keys stay those of before.
         let position = crate::pic::current().key();
         let position: &[&[u8]] = if position.is_empty() { &[] } else { &[b"position", &position] };
-        let parts = [parts, position].concat();
+        // The extensions of the processor beyond the baseline: nothing for
+        // the baseline, whose keys stay those of before.
+        let cpu = crate::cpu::current().key();
+        let cpu: &[&[u8]] = if cpu.is_empty() { &[] } else { &[b"cpu", &cpu] };
+        let parts = [parts, position, cpu].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
         } else {

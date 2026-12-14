@@ -32,6 +32,7 @@
 pub mod aapcs64;
 pub mod android;
 pub mod coff;
+pub mod cpu;
 pub mod darwin;
 pub mod divconst;
 pub mod elf;

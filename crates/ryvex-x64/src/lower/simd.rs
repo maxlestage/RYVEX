@@ -3,14 +3,27 @@
 //! `i64` lanes, shifts of bytes, comparisons of `i64` but equality, most
 //! shuffles of bytes, the conversions but those of `i32` and `f32`) is made
 //! lane by lane before ([`native`], [`ryvex_ir::vector::expand`]).
+//!
+//! A build for a processor with more ([`ryvex_codegen::cpu`]) uses it:
+//! with SSE4.1, `pmulld` for the products of `i32` lanes, `pextrb`,
+//! `pextrd`, `pextrq`, `pinsrb`, `pinsrd`, `pinsrq` and `insertps` for the
+//! lanes, `pcmpeqq`, the minimum and maximum (`pminud`, `pmaxsb`...) for
+//! the comparisons that SSE2 makes with a flip of the sign bits or a
+//! negation, `pblendw` and `blendps` for the shuffles that keep each lane
+//! in its place; with SSSE3, `palignr` and `pshufb` for the other shuffles,
+//! each made whole; with SSE4.2, `pcmpgtq` for the comparisons of `i64`;
+//! with AVX, the encodings of VEX, whose three operands spare a copy before
+//! most operations, and with AVX2 the broadcasts of bytes and words.
 
 use super::*;
+use ryvex_codegen::cpu::{self, Features};
 use ryvex_ir::{Function, Lane};
 
 /// Whether an operation on vectors is lowered as it is.
 pub fn native(f: &Function, inst: &I, ty: Type) -> bool {
     let Some(lane) = ty.lane() else { return true };
     let lane_of = |v: Value| f.ty(v).and_then(Type::lane).expect("a vector");
+    let cpu = cpu::current();
     match *inst {
         I::VBin(op, ..) => match op {
             BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor => !lane.is_float(),
@@ -19,9 +32,9 @@ pub fn native(f: &Function, inst: &I, ty: Type) -> bool {
             BinOp::Shl | BinOp::LShr => matches!(lane, Lane::I16 | Lane::I32 | Lane::I64),
             _ => false,
         },
-        I::VIcmp(c, a, _) => lane_of(a) != Lane::I64 || matches!(c, ICond::Eq | ICond::Ne),
+        I::VIcmp(c, a, _) => lane_of(a) != Lane::I64 || matches!(c, ICond::Eq | ICond::Ne) || cpu.has(Features::SSE4_2),
         I::VFcmp(..) => true,
-        I::VShuffle(_, _, picks) => plan(lane, &picks).is_some(),
+        I::VShuffle(_, _, picks) => plan(lane, &picks, cpu).is_some(),
         I::Cast(op, a) => matches!(
             (op, lane_of(a), lane),
             (CastOp::Bitcast, ..) | (CastOp::SIToF, Lane::I32, Lane::F32) | (CastOp::FToSI, Lane::F32, Lane::I32)
@@ -43,6 +56,18 @@ enum Plan {
     Words(usize, u8, u8),
     /// The low (or high) lanes of two operands, interleaved: `punpckl*`.
     Unpack(Sse, usize, usize),
+    /// Each lane in its place, of the first operand or of the second:
+    /// `pblendw` or `blendps` (SSE4.1) of the second into the
+    /// first where the bits of the immediate are set.
+    Blend(Sse, u8),
+    /// The bytes `n` to `n + 15` of two operands one after the other, the
+    /// first of them low (SSSE3): `palignr high, low, n`.
+    Palignr(usize, usize, u8),
+    /// Bytes of one operand (SSSE3): `pshufb` by a constant.
+    Pshufb(usize, u128),
+    /// Bytes of both: `pshufb` of each by a constant (zeros where a byte
+    /// comes from the other), then `por`.
+    Pshufb2(u128, u128),
 }
 
 /// The picks of a shuffle in lanes `k` times wider, when each wide lane is
@@ -79,7 +104,69 @@ fn imm4(idx: impl Iterator<Item = u8>) -> u8 {
     idx.enumerate().fold(0, |m, (i, x)| m | (x & 3) << (2 * i))
 }
 
-fn plan(lane: Lane, picks: &[u8; 16]) -> Option<Plan> {
+/// How a shuffle is made with what the processor has, if it is made
+/// whole: with SSE2 alone, then with SSE4.1 and SSSE3.
+fn plan(lane: Lane, picks: &[u8; 16], cpu: Features) -> Option<Plan> {
+    plan_sse2(lane, picks).or_else(|| plan_ssse3(lane, picks, cpu))
+}
+
+/// The shuffles of SSE4.1 (blends) and SSSE3 (bytes), from the byte each
+/// byte of the result is: `16 * operand + byte`.
+fn plan_ssse3(lane: Lane, picks: &[u8; 16], cpu: Features) -> Option<Plan> {
+    if !cpu.has(Features::SSSE3) {
+        return None;
+    }
+    let n = lane.count() as usize;
+    let w = lane.bytes() as usize;
+    let bytes: Vec<usize> = (0..16)
+        .map(|j| {
+            let p = picks[j / w] as usize;
+            16 * (p / n) + (p % n) * w + j % w
+        })
+        .collect();
+    if cpu.has(Features::SSE4_1) && (0..16).all(|j| bytes[j] % 16 == j) {
+        // A blend: by words, floats or doubles, each from one operand.
+        let from_b = |k: usize, size: usize| bytes[k * size..(k + 1) * size].iter().all(|&b| b >= 16);
+        let from_a = |k: usize, size: usize| bytes[k * size..(k + 1) * size].iter().all(|&b| b < 16);
+        let mask = |size: usize| {
+            (0..16 / size).try_fold(0u8, |m, k| match (from_a(k, size), from_b(k, size)) {
+                (true, _) => Some(m),
+                (_, true) => Some(m | 1 << k),
+                _ => None,
+            })
+        };
+        let blend = match lane {
+            Lane::F32 => mask(4).map(|m| Plan::Blend(Sse::BLENDPS, m)),
+            _ => mask(2).map(|m| Plan::Blend(Sse::PBLENDW, m)),
+        };
+        if blend.is_some() {
+            return blend;
+        }
+    }
+    // The bytes `s` to `s + 15` of `low:high`.
+    for (low, high) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
+        let at = |b: usize| if b / 16 == low { Some(b % 16) } else { None };
+        let joined = |b: usize| at(b).or_else(|| (b / 16 == high).then_some(16 + b % 16));
+        let Some(s) = joined(bytes[0]) else { continue };
+        if (1..16).contains(&s)
+            && (0..16).all(|j| joined(bytes[j]) == Some(s + j) || low == high && at(bytes[j]) == Some((s + j) % 16))
+        {
+            return Some(Plan::Palignr(high, low, s as u8));
+        }
+    }
+    let mask = |op: usize| {
+        (0..16).fold(0u128, |m, j| {
+            let b = if bytes[j] / 16 == op { (bytes[j] % 16) as u128 } else { 0x80 };
+            m | b << (8 * j)
+        })
+    };
+    if let Some(op) = (0..2).find(|&op| bytes.iter().all(|&b| b / 16 == op)) {
+        return Some(Plan::Pshufb(op, mask(op)));
+    }
+    Some(Plan::Pshufb2(mask(0), mask(1)))
+}
+
+fn plan_sse2(lane: Lane, picks: &[u8; 16]) -> Option<Plan> {
     let n = lane.count() as usize;
     let picks = &picks[..n];
     let k = 4 / lane.bytes().min(4) as usize;
@@ -131,18 +218,53 @@ impl Lower<'_> {
         self.tmp(Class::Vector)
     }
 
+    /// Whether the processor has `f`.
+    fn has(&self, f: Features) -> bool {
+        cpu::current().has(f)
+    }
+
+    /// `op dst, src`: in the encoding of VEX with AVX.
     fn sse(&mut self, op: Sse, dst: Reg, src: Reg) {
-        self.e(Inst::Sse { op, dst, src, imm: None })
+        self.sse_with(op, dst, src, None)
     }
 
     fn sse_imm(&mut self, op: Sse, dst: Reg, src: Reg, imm: u8) {
-        self.e(Inst::Sse { op, dst, src, imm: Some(imm) })
+        self.sse_with(op, dst, src, Some(imm))
     }
 
-    /// `d = a op b`.
+    fn sse_with(&mut self, op: Sse, dst: Reg, src: Reg, imm: Option<u8>) {
+        if self.has(Features::AVX) {
+            self.e(Inst::Vex { op, dst, a: None, src, imm })
+        } else {
+            self.e(Inst::Sse { op, dst, src, imm })
+        }
+    }
+
+    /// `d = a op b`: a copy of `a` then `op d, b`, or one instruction of
+    /// VEX with AVX.
     fn sse3(&mut self, op: Sse, d: Reg, a: Reg, b: Reg) {
+        self.sse3_with(op, d, a, b, None)
+    }
+
+    fn sse3_imm(&mut self, op: Sse, d: Reg, a: Reg, b: Reg, imm: u8) {
+        self.sse3_with(op, d, a, b, Some(imm))
+    }
+
+    fn sse3_with(&mut self, op: Sse, d: Reg, a: Reg, b: Reg, imm: Option<u8>) {
+        if self.has(Features::AVX) {
+            return self.e(Inst::Vex { op, dst: d, a: Some(a), src: b, imm });
+        }
         self.e(Inst::MovF { dst: d, src: a });
-        self.sse(op, d, b)
+        self.sse_with(op, d, b, imm)
+    }
+
+    /// `d = a` shifted by a constant (see [`Inst::SseShift`]).
+    fn shift_imm(&mut self, op: u8, ext: u8, d: Reg, a: Reg, imm: u8) {
+        if self.has(Features::AVX) {
+            return self.e(Inst::VexShift { op, ext, dst: d, src: a, imm });
+        }
+        self.e(Inst::MovF { dst: d, src: a });
+        self.e(Inst::SseShift { op, ext, dst: d, imm })
     }
 
     /// The 16 bytes `bits` in `d`.
@@ -199,6 +321,12 @@ impl Lower<'_> {
                         self.e(Inst::MovIF { s: Size::Q, dst: t, src: rx });
                         self.sse_imm(Sse::PSHUFD, d, t, 0x44)
                     }
+                    Lane::I8 | Lane::I16 if self.has(Features::AVX2) => {
+                        let t = self.vtmp();
+                        self.e(Inst::MovIF { s: Size::D, dst: t, src: rx });
+                        let op = if lane == Lane::I8 { Sse::VPBROADCASTB } else { Sse::VPBROADCASTW };
+                        self.sse(op, d, t)
+                    }
                     _ => {
                         // A byte or a word repeated in 32 bits by a product.
                         let src = match lane {
@@ -223,6 +351,10 @@ impl Lower<'_> {
                     Lane::F32 | Lane::F64 if k == 0 => self.e(Inst::MovF { dst: d, src: ra }),
                     Lane::F32 => self.sse_imm(Sse::PSHUFD, d, ra, k),
                     Lane::F64 => self.sse_imm(Sse::PSHUFD, d, ra, 0xee),
+                    Lane::I32 | Lane::I64 if k != 0 && self.has(Features::SSE4_1) => {
+                        self.sse_imm(if lane == Lane::I32 { Sse::PEXTRD } else { Sse::PEXTRQ }, d, ra, k)
+                    }
+                    Lane::I8 if self.has(Features::SSE4_1) => self.sse_imm(Sse::PEXTRB, d, ra, k),
                     Lane::I32 | Lane::I64 => {
                         let s = if lane == Lane::I32 { Size::D } else { Size::Q };
                         let src = if k == 0 {
@@ -250,6 +382,15 @@ impl Lower<'_> {
                 let (ra, rx, d) = (self.reg(a), self.reg(x), self.reg(v));
                 match lane {
                     Lane::F32 if k == 0 => self.sse3(Sse::MOVSS, d, ra, rx),
+                    Lane::F32 if self.has(Features::SSE4_1) => self.sse3_imm(Sse::INSERTPS, d, ra, rx, k << 4),
+                    Lane::I8 | Lane::I32 | Lane::I64 if self.has(Features::SSE4_1) => {
+                        let op = match lane {
+                            Lane::I8 => Sse::PINSRB,
+                            Lane::I32 => Sse::PINSRD,
+                            _ => Sse::PINSRQ,
+                        };
+                        self.sse3_imm(op, d, ra, rx, k)
+                    }
                     Lane::F64 => self.sse3(if k == 0 { Sse::MOVSD } else { Sse::UNPCKLPD }, d, ra, rx),
                     Lane::I64 => {
                         let t = self.vtmp();
@@ -274,10 +415,7 @@ impl Lower<'_> {
                         self.e(Inst::ShiftImm { op: Shift::Shr, s: Size::D, dst: g, imm: 16 });
                         self.sse_imm(Sse::PINSRW, d, g, 2 * k + 1)
                     }
-                    Lane::I16 => {
-                        self.e(Inst::MovF { dst: d, src: ra });
-                        self.sse_imm(Sse::PINSRW, d, rx, k)
-                    }
+                    Lane::I16 => self.sse3_imm(Sse::PINSRW, d, ra, rx, k),
                     // The word of the byte, changed.
                     Lane::I8 => {
                         let (g, h) = (self.tmp(Class::Int), self.tmp(Class::Int));
@@ -311,21 +449,17 @@ impl Lower<'_> {
                     FCond::Gt => (rb, ra, 1),
                     FCond::Ge => (rb, ra, 2),
                 };
-                self.e(Inst::MovF { dst: d, src: x });
-                self.sse_imm(cmp, d, y, pred)
+                self.sse3_imm(cmp, d, x, y, pred)
             }
             I::VShuffle(a, b, picks) => {
                 let lane = t.and_then(Type::lane).expect("a vector");
-                let plan = plan(lane, &picks).expect("shuffles refused are made lane by lane");
+                let plan = plan(lane, &picks, cpu::current()).expect("shuffles refused are made lane by lane");
                 let ops = [self.reg(a), self.reg(b)];
                 let d = self.reg(v);
                 match plan {
                     Plan::Copy(s) => self.e(Inst::MovF { dst: d, src: ops[s] }),
                     Plan::Pshufd(s, imm) => self.sse_imm(Sse::PSHUFD, d, ops[s], imm),
-                    Plan::Shufps(x, y, imm) => {
-                        self.e(Inst::MovF { dst: d, src: ops[x] });
-                        self.sse_imm(Sse::SHUFPS, d, ops[y], imm)
-                    }
+                    Plan::Shufps(x, y, imm) => self.sse3_imm(Sse::SHUFPS, d, ops[x], ops[y], imm),
                     Plan::Words(s, lo, hi) => {
                         let mut src = ops[s];
                         if lo != SAME {
@@ -341,6 +475,21 @@ impl Lower<'_> {
                         }
                     }
                     Plan::Unpack(op, x, y) => self.sse3(op, d, ops[x], ops[y]),
+                    Plan::Blend(op, imm) => self.sse3_imm(op, d, ops[0], ops[1], imm),
+                    Plan::Palignr(high, low, n) => self.sse3_imm(Sse::PALIGNR, d, ops[high], ops[low], n),
+                    Plan::Pshufb(s, mask) => {
+                        let m = self.vtmp();
+                        self.vconst(m, mask);
+                        self.sse3(Sse::PSHUFB, d, ops[s], m)
+                    }
+                    Plan::Pshufb2(m0, m1) => {
+                        let (m, n, t) = (self.vtmp(), self.vtmp(), self.vtmp());
+                        self.vconst(m, m0);
+                        self.vconst(n, m1);
+                        self.sse3(Sse::PSHUFB, t, ops[1], n);
+                        self.sse3(Sse::PSHUFB, d, ops[0], m);
+                        self.sse(Sse::POR, d, t)
+                    }
                 }
             }
             I::Cast(op, a) => {
@@ -406,6 +555,10 @@ impl Lower<'_> {
             return self.sse3(sse, d, ra, rb);
         }
         match op {
+            BinOp::Mul if self.has(Features::SSE4_1) => {
+                let rb = self.reg(b);
+                self.sse3(Sse::PMULLD, d, ra, rb)
+            }
             // The products of the even lanes and of the odd ones, of 64
             // bits (`pmuludq`), their low halves put back together.
             BinOp::Mul => {
@@ -436,9 +589,10 @@ impl Lower<'_> {
                 };
                 if let I::Iconst(c) = *self.p.func.inst(b) {
                     let imm = (c % bits as u64) as u8;
-                    self.e(Inst::MovF { dst: d, src: ra });
                     if imm != 0 {
-                        self.e(Inst::SseShift { op: group, ext, dst: d, imm })
+                        self.shift_imm(group, ext, d, ra, imm)
+                    } else {
+                        self.e(Inst::MovF { dst: d, src: ra })
                     }
                     return;
                 }
@@ -467,7 +621,44 @@ impl Lower<'_> {
     fn vicmp(&mut self, v: Value, c: ICond, a: Value, b: Value) {
         let lane = self.ty(a).lane().expect("a vector");
         let (mut ra, mut rb, d) = (self.reg(a), self.reg(b), self.reg(v));
-        if lane == Lane::I64 {
+        if lane == Lane::I64 && matches!(c, ICond::Eq | ICond::Ne) && self.has(Features::SSE4_1) {
+            self.sse3(Sse::PCMPEQQ, d, ra, rb);
+            if c == ICond::Ne {
+                self.vnot(d)
+            }
+            return;
+        }
+        // With SSE4.1, `a <= b` is `min(a, b) == a` and `a >= b` is
+        // `max(a, b) == a`: in their order, those of `>` and `<` negated.
+        if lane != Lane::I64
+            && self.has(Features::SSE4_1)
+            && !matches!(c, ICond::Eq | ICond::Ne | ICond::Sgt | ICond::Slt)
+        {
+            let (min, max, eq) = match (lane, matches!(c, ICond::Sle | ICond::Sge)) {
+                (Lane::I8, true) => (Sse::PMINSB, Sse::PMAXSB, Sse::PCMPEQB),
+                (Lane::I8, false) => (Sse::PMINUB, Sse::PMAXUB, Sse::PCMPEQB),
+                (Lane::I16, true) => (Sse::PMINSW, Sse::PMAXSW, Sse::PCMPEQW),
+                (Lane::I16, false) => (Sse::PMINUW, Sse::PMAXUW, Sse::PCMPEQW),
+                (_, true) => (Sse::PMINSD, Sse::PMAXSD, Sse::PCMPEQD),
+                (_, false) => (Sse::PMINUD, Sse::PMAXUD, Sse::PCMPEQD),
+            };
+            let (op, not) = match c {
+                ICond::Sle | ICond::Ule => (min, false),
+                ICond::Sge | ICond::Uge => (max, false),
+                ICond::Ugt => (min, true),
+                _ => (max, true),
+            };
+            let t = self.vtmp();
+            self.sse3(op, t, ra, rb);
+            self.sse3(eq, d, t, ra);
+            if not {
+                self.vnot(d)
+            }
+            return;
+        }
+        if lane == Lane::I64 && !matches!(c, ICond::Eq | ICond::Ne) {
+            // SSE4.2: `pcmpgtq`, as the other widths below.
+        } else if lane == Lane::I64 {
             // Equal when both halves are: the comparison of the
             // doublewords, and with its halves swapped.
             let t = self.vtmp();
@@ -482,6 +673,7 @@ impl Lower<'_> {
         let (eq, gt) = match lane {
             Lane::I8 => (Sse::PCMPEQB, Sse::PCMPGTB),
             Lane::I16 => (Sse::PCMPEQW, Sse::PCMPGTW),
+            Lane::I64 => (Sse::PCMPEQQ, Sse::PCMPGTQ),
             _ => (Sse::PCMPEQD, Sse::PCMPGTD),
         };
         // Unsigned: the sign bit of each lane flipped, then compared as signed.
@@ -520,22 +712,50 @@ mod tests {
 
     #[test]
     fn shuffles_are_planned() {
-        assert_eq!(plan(Lane::I32, &picks(&[0, 1, 2, 3])), Some(Plan::Copy(0)));
-        assert_eq!(plan(Lane::F32, &picks(&[3, 2, 1, 0])), Some(Plan::Pshufd(0, 0x1b)));
-        assert_eq!(plan(Lane::F32, &picks(&[0, 1, 4, 5])), Some(Plan::Shufps(0, 1, 0x44)));
-        assert_eq!(plan(Lane::I32, &picks(&[0, 4, 1, 5])), Some(Plan::Unpack(Sse::PUNPCKLDQ, 0, 1)));
-        assert_eq!(plan(Lane::F64, &picks(&[1, 2])), Some(Plan::Shufps(0, 1, 0x4e)));
-        assert_eq!(plan(Lane::I64, &picks(&[3, 3])), Some(Plan::Pshufd(1, 0xee)));
-        assert_eq!(plan(Lane::I16, &picks(&[1, 0, 3, 2, 4, 5, 7, 6])), Some(Plan::Words(0, 0xb1, 0xb4)));
+        assert_eq!(plan_sse2(Lane::I32, &picks(&[0, 1, 2, 3])), Some(Plan::Copy(0)));
+        assert_eq!(plan_sse2(Lane::F32, &picks(&[3, 2, 1, 0])), Some(Plan::Pshufd(0, 0x1b)));
+        assert_eq!(plan_sse2(Lane::F32, &picks(&[0, 1, 4, 5])), Some(Plan::Shufps(0, 1, 0x44)));
+        assert_eq!(plan_sse2(Lane::I32, &picks(&[0, 4, 1, 5])), Some(Plan::Unpack(Sse::PUNPCKLDQ, 0, 1)));
+        assert_eq!(plan_sse2(Lane::F64, &picks(&[1, 2])), Some(Plan::Shufps(0, 1, 0x4e)));
+        assert_eq!(plan_sse2(Lane::I64, &picks(&[3, 3])), Some(Plan::Pshufd(1, 0xee)));
+        assert_eq!(plan_sse2(Lane::I16, &picks(&[1, 0, 3, 2, 4, 5, 7, 6])), Some(Plan::Words(0, 0xb1, 0xb4)));
         assert_eq!(
-            plan(Lane::I8, &picks(&[2, 3, 0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])),
+            plan_sse2(Lane::I8, &picks(&[2, 3, 0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])),
             Some(Plan::Words(0, 0xe1, SAME))
         );
         assert_eq!(
-            plan(Lane::I8, &picks(&[8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31])),
+            plan_sse2(Lane::I8, &picks(&[8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31])),
             Some(Plan::Unpack(Sse::PUNPCKHBW, 0, 1))
         );
-        assert_eq!(plan(Lane::I8, &picks(&[1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])), None);
-        assert_eq!(plan(Lane::I32, &picks(&[0, 4, 2, 6])), None);
+        assert_eq!(plan_sse2(Lane::I8, &picks(&[1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])), None);
+        assert_eq!(plan_sse2(Lane::I32, &picks(&[0, 4, 2, 6])), None);
+        assert_eq!(plan(Lane::I32, &picks(&[0, 4, 2, 6]), Features::BASELINE), None);
+    }
+
+    #[test]
+    fn shuffles_of_ssse3_and_sse41_are_planned() {
+        let v2 = Features::X86_64_V2;
+        let ssse3 = Features::BASELINE.with(Features::SSSE3);
+        assert_eq!(plan(Lane::I32, &picks(&[0, 5, 2, 7]), v2), Some(Plan::Blend(Sse::PBLENDW, 0xcc)));
+        assert_eq!(plan(Lane::F32, &picks(&[4, 1, 2, 7]), v2), Some(Plan::Blend(Sse::BLENDPS, 0b1001)));
+        // Two doubles: always a shuffle of SSE2.
+        assert_eq!(plan(Lane::F64, &picks(&[0, 3]), v2), Some(Plan::Shufps(0, 1, 0xe4)));
+        // Without SSE4.1, no blend: bytes.
+        assert!(matches!(plan(Lane::I32, &picks(&[0, 5, 2, 7]), ssse3), Some(Plan::Pshufb2(..))));
+        assert_eq!(plan(Lane::I32, &picks(&[1, 2, 3, 4]), v2), Some(Plan::Palignr(1, 0, 4)));
+        assert_eq!(plan(Lane::I32, &picks(&[5, 6, 7, 0]), v2), Some(Plan::Palignr(0, 1, 4)));
+        assert_eq!(
+            plan(Lane::I8, &picks(&[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2]), v2),
+            Some(Plan::Palignr(0, 0, 3))
+        );
+        let rev: Vec<u8> = (0..16).rev().collect();
+        let mask = (0..16).fold(0u128, |m, j| m | (15 - j as u128) << (8 * j));
+        assert_eq!(plan(Lane::I8, &picks(&rev), v2), Some(Plan::Pshufb(0, mask)));
+        let mut any = [0u8; 16];
+        any[..8].copy_from_slice(&[7, 12, 3, 3, 0, 15, 9, 1]);
+        let Some(Plan::Pshufb2(m0, m1)) = plan(Lane::I16, &any, v2) else { panic!() };
+        assert_eq!(m0 as u16, 0x0f0e);
+        assert_eq!(m1 as u16, 0x8080);
+        assert_eq!((m1 >> 16) as u16, 0x0908);
     }
 }

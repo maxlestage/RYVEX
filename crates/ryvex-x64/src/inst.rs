@@ -144,78 +144,168 @@ pub enum FOp {
     Sqrt = 0x51,
 }
 
-/// An instruction of SSE2 on whole XMM registers: its mandatory prefix
-/// (0 for none) and the byte after `0F`.
+/// An instruction of SSE on whole XMM registers: its mandatory prefix (0
+/// for none), its map of opcodes and its opcode. Those of SSSE3 and SSE4.1
+/// are in the maps `0F 38` and `0F 3A`; each has an encoding of VEX too,
+/// of three operands, that AVX adds ([`Inst::Vex`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sse(pub u8, pub u8);
+pub struct Sse {
+    pub prefix: u8,
+    /// 1 for `0F`, 2 for `0F 38`, 3 for `0F 3A` (the field `mmmmm` of VEX).
+    pub map: u8,
+    pub op: u8,
+    /// REX.W, or VEX.W: `pextrq`, `pinsrq`.
+    pub w: bool,
+    /// `dst` is only written: the others read it too.
+    pub writes: bool,
+    /// `dst` is in the field r/m, `src` in the field reg (`pextrb`,
+    /// `pextrd`, `pextrq`, which write a general register).
+    pub rm_dst: bool,
+}
 
 impl Sse {
-    pub const PADDB: Sse = Sse(0x66, 0xfc);
-    pub const PADDW: Sse = Sse(0x66, 0xfd);
-    pub const PADDD: Sse = Sse(0x66, 0xfe);
-    pub const PADDQ: Sse = Sse(0x66, 0xd4);
-    pub const PSUBB: Sse = Sse(0x66, 0xf8);
-    pub const PSUBW: Sse = Sse(0x66, 0xf9);
-    pub const PSUBD: Sse = Sse(0x66, 0xfa);
-    pub const PSUBQ: Sse = Sse(0x66, 0xfb);
-    pub const PMULLW: Sse = Sse(0x66, 0xd5);
-    pub const PMULUDQ: Sse = Sse(0x66, 0xf4);
-    pub const PAND: Sse = Sse(0x66, 0xdb);
-    pub const POR: Sse = Sse(0x66, 0xeb);
-    pub const PXOR: Sse = Sse(0x66, 0xef);
-    pub const PCMPEQB: Sse = Sse(0x66, 0x74);
-    pub const PCMPEQW: Sse = Sse(0x66, 0x75);
-    pub const PCMPEQD: Sse = Sse(0x66, 0x76);
-    pub const PCMPGTB: Sse = Sse(0x66, 0x64);
-    pub const PCMPGTW: Sse = Sse(0x66, 0x65);
-    pub const PCMPGTD: Sse = Sse(0x66, 0x66);
-    pub const PSLLW: Sse = Sse(0x66, 0xf1);
-    pub const PSLLD: Sse = Sse(0x66, 0xf2);
-    pub const PSLLQ: Sse = Sse(0x66, 0xf3);
-    pub const PSRLW: Sse = Sse(0x66, 0xd1);
-    pub const PSRLD: Sse = Sse(0x66, 0xd2);
-    pub const PSRLQ: Sse = Sse(0x66, 0xd3);
-    pub const PSRAW: Sse = Sse(0x66, 0xe1);
-    pub const PSRAD: Sse = Sse(0x66, 0xe2);
-    pub const PUNPCKLBW: Sse = Sse(0x66, 0x60);
-    pub const PUNPCKLWD: Sse = Sse(0x66, 0x61);
-    pub const PUNPCKLDQ: Sse = Sse(0x66, 0x62);
-    pub const PUNPCKLQDQ: Sse = Sse(0x66, 0x6c);
-    pub const PUNPCKHBW: Sse = Sse(0x66, 0x68);
-    pub const PUNPCKHWD: Sse = Sse(0x66, 0x69);
-    pub const PUNPCKHDQ: Sse = Sse(0x66, 0x6a);
-    pub const PUNPCKHQDQ: Sse = Sse(0x66, 0x6d);
+    /// `prefix 0F op`.
+    const fn of(prefix: u8, op: u8) -> Sse {
+        Sse { prefix, map: 1, op, w: false, writes: false, rm_dst: false }
+    }
+
+    /// `66 0F 38 op`: SSSE3 and SSE4.1.
+    const fn m38(op: u8) -> Sse {
+        Sse { map: 2, ..Sse::of(0x66, op) }
+    }
+
+    /// `66 0F 3A op ib`: SSSE3 and SSE4.1.
+    const fn m3a(op: u8) -> Sse {
+        Sse { map: 3, ..Sse::of(0x66, op) }
+    }
+
+    const fn writing(self) -> Sse {
+        Sse { writes: true, ..self }
+    }
+
+    pub const PADDB: Sse = Sse::of(0x66, 0xfc);
+    pub const PADDW: Sse = Sse::of(0x66, 0xfd);
+    pub const PADDD: Sse = Sse::of(0x66, 0xfe);
+    pub const PADDQ: Sse = Sse::of(0x66, 0xd4);
+    pub const PSUBB: Sse = Sse::of(0x66, 0xf8);
+    pub const PSUBW: Sse = Sse::of(0x66, 0xf9);
+    pub const PSUBD: Sse = Sse::of(0x66, 0xfa);
+    pub const PSUBQ: Sse = Sse::of(0x66, 0xfb);
+    pub const PMULLW: Sse = Sse::of(0x66, 0xd5);
+    pub const PMULUDQ: Sse = Sse::of(0x66, 0xf4);
+    pub const PAND: Sse = Sse::of(0x66, 0xdb);
+    pub const POR: Sse = Sse::of(0x66, 0xeb);
+    pub const PXOR: Sse = Sse::of(0x66, 0xef);
+    pub const PCMPEQB: Sse = Sse::of(0x66, 0x74);
+    pub const PCMPEQW: Sse = Sse::of(0x66, 0x75);
+    pub const PCMPEQD: Sse = Sse::of(0x66, 0x76);
+    pub const PCMPGTB: Sse = Sse::of(0x66, 0x64);
+    pub const PCMPGTW: Sse = Sse::of(0x66, 0x65);
+    pub const PCMPGTD: Sse = Sse::of(0x66, 0x66);
+    pub const PSLLW: Sse = Sse::of(0x66, 0xf1);
+    pub const PSLLD: Sse = Sse::of(0x66, 0xf2);
+    pub const PSLLQ: Sse = Sse::of(0x66, 0xf3);
+    pub const PSRLW: Sse = Sse::of(0x66, 0xd1);
+    pub const PSRLD: Sse = Sse::of(0x66, 0xd2);
+    pub const PSRLQ: Sse = Sse::of(0x66, 0xd3);
+    pub const PSRAW: Sse = Sse::of(0x66, 0xe1);
+    pub const PSRAD: Sse = Sse::of(0x66, 0xe2);
+    pub const PUNPCKLBW: Sse = Sse::of(0x66, 0x60);
+    pub const PUNPCKLWD: Sse = Sse::of(0x66, 0x61);
+    pub const PUNPCKLDQ: Sse = Sse::of(0x66, 0x62);
+    pub const PUNPCKLQDQ: Sse = Sse::of(0x66, 0x6c);
+    pub const PUNPCKHBW: Sse = Sse::of(0x66, 0x68);
+    pub const PUNPCKHWD: Sse = Sse::of(0x66, 0x69);
+    pub const PUNPCKHDQ: Sse = Sse::of(0x66, 0x6a);
+    pub const PUNPCKHQDQ: Sse = Sse::of(0x66, 0x6d);
     /// `pshufd`, `pshuflw`, `pshufhw`: `dst` from `src` alone.
-    pub const PSHUFD: Sse = Sse(0x66, 0x70);
-    pub const PSHUFLW: Sse = Sse(0xf2, 0x70);
-    pub const PSHUFHW: Sse = Sse(0xf3, 0x70);
+    pub const PSHUFD: Sse = Sse::of(0x66, 0x70).writing();
+    pub const PSHUFLW: Sse = Sse::of(0xf2, 0x70).writing();
+    pub const PSHUFHW: Sse = Sse::of(0xf3, 0x70).writing();
     /// `pinsrw xmm, r32, imm`; `pextrw r32, xmm, imm` (zero-extended).
-    pub const PINSRW: Sse = Sse(0x66, 0xc4);
-    pub const PEXTRW: Sse = Sse(0x66, 0xc5);
-    pub const ADDPS: Sse = Sse(0, 0x58);
-    pub const SUBPS: Sse = Sse(0, 0x5c);
-    pub const MULPS: Sse = Sse(0, 0x59);
-    pub const DIVPS: Sse = Sse(0, 0x5e);
-    pub const ADDPD: Sse = Sse(0x66, 0x58);
-    pub const SUBPD: Sse = Sse(0x66, 0x5c);
-    pub const MULPD: Sse = Sse(0x66, 0x59);
-    pub const DIVPD: Sse = Sse(0x66, 0x5e);
+    pub const PINSRW: Sse = Sse::of(0x66, 0xc4);
+    pub const PEXTRW: Sse = Sse::of(0x66, 0xc5).writing();
+    pub const ADDPS: Sse = Sse::of(0, 0x58);
+    pub const SUBPS: Sse = Sse::of(0, 0x5c);
+    pub const MULPS: Sse = Sse::of(0, 0x59);
+    pub const DIVPS: Sse = Sse::of(0, 0x5e);
+    pub const ADDPD: Sse = Sse::of(0x66, 0x58);
+    pub const SUBPD: Sse = Sse::of(0x66, 0x5c);
+    pub const MULPD: Sse = Sse::of(0x66, 0x59);
+    pub const DIVPD: Sse = Sse::of(0x66, 0x5e);
     /// `cmpps`, `cmppd`: the predicate as the immediate.
-    pub const CMPPS: Sse = Sse(0, 0xc2);
-    pub const CMPPD: Sse = Sse(0x66, 0xc2);
-    pub const SHUFPS: Sse = Sse(0, 0xc6);
-    pub const SHUFPD: Sse = Sse(0x66, 0xc6);
-    pub const UNPCKLPD: Sse = Sse(0x66, 0x14);
+    pub const CMPPS: Sse = Sse::of(0, 0xc2);
+    pub const CMPPD: Sse = Sse::of(0x66, 0xc2);
+    pub const SHUFPS: Sse = Sse::of(0, 0xc6);
+    pub const SHUFPD: Sse = Sse::of(0x66, 0xc6);
+    pub const UNPCKLPD: Sse = Sse::of(0x66, 0x14);
     /// `movss`, `movsd` between registers: the low lane of `src`, the
     /// others of `dst` kept.
-    pub const MOVSS: Sse = Sse(0xf3, 0x10);
-    pub const MOVSD: Sse = Sse(0xf2, 0x10);
-    pub const CVTDQ2PS: Sse = Sse(0, 0x5b);
-    pub const CVTTPS2DQ: Sse = Sse(0xf3, 0x5b);
+    pub const MOVSS: Sse = Sse::of(0xf3, 0x10);
+    pub const MOVSD: Sse = Sse::of(0xf2, 0x10);
+    pub const CVTDQ2PS: Sse = Sse::of(0, 0x5b).writing();
+    pub const CVTTPS2DQ: Sse = Sse::of(0xf3, 0x5b).writing();
+
+    /// The minimum and maximum of bytes (unsigned) and of words (signed)
+    /// of SSE2.
+    pub const PMINUB: Sse = Sse::of(0x66, 0xda);
+    pub const PMAXUB: Sse = Sse::of(0x66, 0xde);
+    pub const PMINSW: Sse = Sse::of(0x66, 0xea);
+    pub const PMAXSW: Sse = Sse::of(0x66, 0xee);
+    /// SSSE3: the bytes of `dst` chosen by those of `src` (0 where the
+    /// high bit of a byte of `src` is set); `palignr dst, src, n`: the bytes
+    /// `n` to `n + 15` of `dst:src`.
+    pub const PSHUFB: Sse = Sse::m38(0x00);
+    pub const PALIGNR: Sse = Sse::m3a(0x0f);
+    /// SSE4.1.
+    pub const PMULLD: Sse = Sse::m38(0x40);
+    pub const PCMPEQQ: Sse = Sse::m38(0x29);
+    pub const PMINSB: Sse = Sse::m38(0x38);
+    pub const PMINSD: Sse = Sse::m38(0x39);
+    pub const PMINUW: Sse = Sse::m38(0x3a);
+    pub const PMINUD: Sse = Sse::m38(0x3b);
+    pub const PMAXSB: Sse = Sse::m38(0x3c);
+    pub const PMAXSD: Sse = Sse::m38(0x3d);
+    pub const PMAXUW: Sse = Sse::m38(0x3e);
+    pub const PMAXUD: Sse = Sse::m38(0x3f);
+    /// The words or floats of `src` where the bits of the
+    /// immediate are set, those of `dst` elsewhere.
+    pub const PBLENDW: Sse = Sse::m3a(0x0e);
+    pub const BLENDPS: Sse = Sse::m3a(0x0c);
+    /// `pextrb r32, xmm, imm` (zero-extended), `pextrd r32`, `pextrq r64`.
+    pub const PEXTRB: Sse = Sse::m3a(0x14).writing().to_rm();
+    pub const PEXTRD: Sse = Sse::m3a(0x16).writing().to_rm();
+    pub const PEXTRQ: Sse = Sse { w: true, ..Sse::PEXTRD };
+    /// `pinsrb xmm, r32, imm`, `pinsrd`, `pinsrq xmm, r64, imm`.
+    pub const PINSRB: Sse = Sse::m3a(0x20);
+    pub const PINSRD: Sse = Sse::m3a(0x22);
+    pub const PINSRQ: Sse = Sse { w: true, ..Sse::PINSRD };
+    /// `insertps dst, src, imm`: the float `imm >> 6` of `src` in lane
+    /// `imm >> 4 & 3` of `dst`.
+    pub const INSERTPS: Sse = Sse::m3a(0x21);
+    /// SSE4.2.
+    pub const PCMPGTQ: Sse = Sse::m38(0x37);
+    /// AVX2, in the encoding of VEX alone: lane 0 of `src` in every lane.
+    pub const VPBROADCASTB: Sse = Sse::m38(0x78).writing();
+    pub const VPBROADCASTW: Sse = Sse::m38(0x79).writing();
+
+    const fn to_rm(self) -> Sse {
+        Sse { rm_dst: true, ..self }
+    }
 
     /// Whether `dst` is only written: the others read it too.
     pub fn defines(self) -> bool {
-        matches!(self.1, 0x70 | 0x5b | 0xc5)
+        self.writes
+    }
+
+    /// The field `pp` of VEX: the mandatory prefix.
+    fn pp(self) -> u8 {
+        match self.prefix {
+            0x66 => 1,
+            0xf3 => 2,
+            0xf2 => 3,
+            _ => 0,
+        }
     }
 }
 
@@ -578,6 +668,25 @@ pub enum Inst {
         dst: Reg,
         imm: u8,
     },
+    /// The encoding of VEX of an instruction of [`Inst::Sse`] (AVX), with
+    /// a first source of its own: `dst = a op src`. Without `a`, `dst` is
+    /// the first source (read and written) for the instructions that read
+    /// it, and only written by the others (`vpshufd`, `vpextrd`...).
+    Vex {
+        op: Sse,
+        dst: Reg,
+        a: Option<Reg>,
+        src: Reg,
+        imm: Option<u8>,
+    },
+    /// [`Inst::SseShift`] in the encoding of VEX: `dst = src` shifted.
+    VexShift {
+        op: u8,
+        ext: u8,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
     /// `movdqu`: 16 bytes from memory, or to it.
     LoadV {
         dst: Reg,
@@ -755,6 +864,20 @@ impl MachInst for Inst {
                 f(dst, if op.defines() { Def } else { UseDef })
             }
             Inst::SseShift { dst, .. } => f(dst, UseDef),
+            Inst::Vex { op, dst, a, src, .. } => {
+                f(src, Use);
+                match a {
+                    Some(a) => {
+                        f(a, Use);
+                        f(dst, Def)
+                    }
+                    None => f(dst, if op.defines() { Def } else { UseDef }),
+                }
+            }
+            Inst::VexShift { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def)
+            }
             Inst::LoadV { dst, base, index, .. } => {
                 f(base, Use);
                 if let Some((i, _)) = index {
@@ -1226,6 +1349,23 @@ impl Asm {
         self.modrm_rr(reg, rm);
     }
 
+    /// The prefix of VEX of `op` for 16 bytes, its registers numbered as
+    /// in the encoding: `reg` and `rm` those of ModRM, `v` the first source
+    /// (`vvvv`), if the instruction has one. The prefix of two bytes (`C5`)
+    /// where it says enough: the map `0F`, no W, `rm` below 8.
+    fn vex(&mut self, op: Sse, reg: Reg, v: Option<Reg>, rm: Reg) {
+        let r = (!hi(reg) as u8) << 7;
+        let vvvv = (!v.map_or(0, |v| v.num()) & 15) << 3;
+        if op.map == 1 && !op.w && !hi(rm) {
+            self.b(0xc5);
+            self.b(r | vvvv | op.pp());
+        } else {
+            self.b(0xc4);
+            self.b(r | 1 << 6 | (!hi(rm) as u8) << 5 | op.map);
+            self.b((op.w as u8) << 7 | vvvv | op.pp());
+        }
+    }
+
     fn fp(double: bool) -> u8 {
         if double { 0xf2 } else { 0xf3 }
     }
@@ -1568,16 +1708,44 @@ impl Asm {
                 self.sse(Asm::fp(!*to_double), 0x5a, false, xmm(*dst), xmm(*src));
             }
             Inst::Sse { op, dst, src, imm } => {
-                if op.0 != 0 {
-                    self.b(op.0);
+                if op.prefix != 0 {
+                    self.b(op.prefix);
                 }
-                // `dst` in the register field: a general one for `pextrw`.
-                self.rex(false, enc(*dst), enc(*src), false);
-                self.code.extend_from_slice(&[0x0f, op.1]);
-                self.modrm_rr(enc(*dst), enc(*src));
+                // `dst` in the register field (a general one for `pextrw`),
+                // but for `pextrb`, `pextrd` and `pextrq`.
+                let (reg, rm) = if op.rm_dst { (enc(*src), enc(*dst)) } else { (enc(*dst), enc(*src)) };
+                self.rex(op.w, reg, rm, false);
+                self.code.extend_from_slice(&[0x0f]);
+                match op.map {
+                    2 => self.b(0x38),
+                    3 => self.b(0x3a),
+                    _ => {}
+                }
+                self.b(op.op);
+                self.modrm_rr(reg, rm);
                 if let Some(imm) = imm {
                     self.b(*imm)
                 }
+            }
+            Inst::Vex { op, dst, a, src, imm } => {
+                let (reg, rm) = if op.rm_dst { (enc(*src), enc(*dst)) } else { (enc(*dst), enc(*src)) };
+                let v = match a {
+                    Some(a) => Some(enc(*a)),
+                    None if op.defines() => None,
+                    None => Some(enc(*dst)),
+                };
+                self.vex(*op, reg, v, rm);
+                self.b(op.op);
+                self.modrm_rr(reg, rm);
+                if let Some(imm) = imm {
+                    self.b(*imm)
+                }
+            }
+            Inst::VexShift { op, ext, dst, src, imm } => {
+                self.vex(Sse::of(0x66, *op), Reg::phys(*ext), Some(xmm(*dst)), xmm(*src));
+                self.b(*op);
+                self.modrm_rr(Reg::phys(*ext), xmm(*src));
+                self.b(*imm)
             }
             Inst::SseShift { op, ext, dst, imm } => {
                 self.b(0x66);
@@ -2022,6 +2190,77 @@ mod tests {
         // mov rax, [rcx + rsp]: [rsp + rcx]
         let inst = Inst::Load { s: Size::Q, dst: r(RAX), base: r(RCX), index: Some((r(RSP), 1)), off: 0 };
         assert_eq!(one(inst), [0x48, 0x8b, 0x04, 0x0c]);
+    }
+
+    /// The instructions of SSSE3, SSE4.1 and SSE4.2, and those of VEX, as
+    /// `llvm-mc --show-encoding` encodes them.
+    #[test]
+    fn encodings_of_sse41_and_vex() {
+        let r = Reg::phys;
+        let x = |n: u8| r(XMM0 + n);
+        let sse = |op, dst, src, imm| one(Inst::Sse { op, dst, src, imm });
+        let vex = |op, dst, a, src, imm| one(Inst::Vex { op, dst, a, src, imm });
+        // pmulld xmm1, xmm2 / pmulld xmm9, xmm3 / pshufb xmm0, xmm15
+        assert_eq!(sse(Sse::PMULLD, x(1), x(2), None), [0x66, 0x0f, 0x38, 0x40, 0xca]);
+        assert_eq!(sse(Sse::PMULLD, x(9), x(3), None), [0x66, 0x44, 0x0f, 0x38, 0x40, 0xcb]);
+        assert_eq!(sse(Sse::PSHUFB, x(0), x(15), None), [0x66, 0x41, 0x0f, 0x38, 0x00, 0xc7]);
+        // palignr xmm2, xmm3, 4 / pcmpeqq xmm4, xmm12 / pcmpgtq xmm10, xmm11
+        assert_eq!(sse(Sse::PALIGNR, x(2), x(3), Some(4)), [0x66, 0x0f, 0x3a, 0x0f, 0xd3, 0x04]);
+        assert_eq!(sse(Sse::PCMPEQQ, x(4), x(12), None), [0x66, 0x41, 0x0f, 0x38, 0x29, 0xe4]);
+        assert_eq!(sse(Sse::PCMPGTQ, x(10), x(11), None), [0x66, 0x45, 0x0f, 0x38, 0x37, 0xd3]);
+        // pminud xmm1, xmm2 / pmaxsb xmm3, xmm4 / pminub xmm5, xmm6
+        assert_eq!(sse(Sse::PMINUD, x(1), x(2), None), [0x66, 0x0f, 0x38, 0x3b, 0xca]);
+        assert_eq!(sse(Sse::PMAXSB, x(3), x(4), None), [0x66, 0x0f, 0x38, 0x3c, 0xdc]);
+        assert_eq!(sse(Sse::PMINUB, x(5), x(6), None), [0x66, 0x0f, 0xda, 0xee]);
+        // pblendw xmm1, xmm9, 0xcc / blendps xmm2, xmm3, 5
+        assert_eq!(sse(Sse::PBLENDW, x(1), x(9), Some(0xcc)), [0x66, 0x41, 0x0f, 0x3a, 0x0e, 0xc9, 0xcc]);
+        assert_eq!(sse(Sse::BLENDPS, x(2), x(3), Some(5)), [0x66, 0x0f, 0x3a, 0x0c, 0xd3, 0x05]);
+        // pextrb eax, xmm1, 15 / pextrd r10d, xmm3, 2 / pextrq rcx, xmm12, 1
+        assert_eq!(sse(Sse::PEXTRB, r(RAX), x(1), Some(15)), [0x66, 0x0f, 0x3a, 0x14, 0xc8, 0x0f]);
+        assert_eq!(sse(Sse::PEXTRD, r(R10), x(3), Some(2)), [0x66, 0x41, 0x0f, 0x3a, 0x16, 0xda, 0x02]);
+        assert_eq!(sse(Sse::PEXTRQ, r(RCX), x(12), Some(1)), [0x66, 0x4c, 0x0f, 0x3a, 0x16, 0xe1, 0x01]);
+        // pinsrb xmm2, esi, 7 / pinsrd xmm11, r9d, 3 / pinsrq xmm0, r8, 1
+        assert_eq!(sse(Sse::PINSRB, x(2), r(RSI), Some(7)), [0x66, 0x0f, 0x3a, 0x20, 0xd6, 0x07]);
+        assert_eq!(sse(Sse::PINSRD, x(11), r(R9), Some(3)), [0x66, 0x45, 0x0f, 0x3a, 0x22, 0xd9, 0x03]);
+        assert_eq!(sse(Sse::PINSRQ, x(0), r(R8), Some(1)), [0x66, 0x49, 0x0f, 0x3a, 0x22, 0xc0, 0x01]);
+        // insertps xmm1, xmm2, 0x20
+        assert_eq!(sse(Sse::INSERTPS, x(1), x(2), Some(0x20)), [0x66, 0x0f, 0x3a, 0x21, 0xca, 0x20]);
+        // vpmulld xmm1, xmm2, xmm3 / vpaddd xmm0, xmm1, xmm2 / vpaddd xmm8, xmm9, xmm10
+        assert_eq!(vex(Sse::PMULLD, x(1), Some(x(2)), x(3), None), [0xc4, 0xe2, 0x69, 0x40, 0xcb]);
+        assert_eq!(vex(Sse::PADDD, x(0), Some(x(1)), x(2), None), [0xc5, 0xf1, 0xfe, 0xc2]);
+        assert_eq!(vex(Sse::PADDD, x(8), Some(x(9)), x(10), None), [0xc4, 0x41, 0x31, 0xfe, 0xc2]);
+        // vpaddd xmm1, xmm12, xmm2 / vpshufd xmm3, xmm9, 0x1b / vpshufb xmm1, xmm14, xmm2
+        assert_eq!(vex(Sse::PADDD, x(1), Some(x(12)), x(2), None), [0xc5, 0x99, 0xfe, 0xca]);
+        assert_eq!(vex(Sse::PSHUFD, x(3), None, x(9), Some(0x1b)), [0xc4, 0xc1, 0x79, 0x70, 0xd9, 0x1b]);
+        assert_eq!(vex(Sse::PSHUFB, x(1), Some(x(14)), x(2), None), [0xc4, 0xe2, 0x09, 0x00, 0xca]);
+        // vpextrd eax, xmm1, 3 / vpextrq r11, xmm9, 1 / vpextrb ecx, xmm2, 5 / vpextrw edx, xmm10, 7
+        assert_eq!(vex(Sse::PEXTRD, r(RAX), None, x(1), Some(3)), [0xc4, 0xe3, 0x79, 0x16, 0xc8, 0x03]);
+        assert_eq!(vex(Sse::PEXTRQ, r(R11), None, x(9), Some(1)), [0xc4, 0x43, 0xf9, 0x16, 0xcb, 0x01]);
+        assert_eq!(vex(Sse::PEXTRB, r(RCX), None, x(2), Some(5)), [0xc4, 0xe3, 0x79, 0x14, 0xd1, 0x05]);
+        assert_eq!(vex(Sse::PEXTRW, r(RDX), None, x(10), Some(7)), [0xc4, 0xc1, 0x79, 0xc5, 0xd2, 0x07]);
+        // vpinsrd xmm1, xmm2, r10d, 2 / vpinsrq xmm9, xmm9, rax, 1 / vpinsrw xmm1, xmm1, ecx, 3
+        assert_eq!(vex(Sse::PINSRD, x(1), Some(x(2)), r(R10), Some(2)), [0xc4, 0xc3, 0x69, 0x22, 0xca, 0x02]);
+        assert_eq!(vex(Sse::PINSRQ, x(9), None, r(RAX), Some(1)), [0xc4, 0x63, 0xb1, 0x22, 0xc8, 0x01]);
+        assert_eq!(vex(Sse::PINSRW, x(1), None, r(RCX), Some(3)), [0xc5, 0xf1, 0xc4, 0xc9, 0x03]);
+        // vinsertps xmm1, xmm2, xmm3, 0x30 / vpcmpgtq xmm1, xmm2, xmm3 / vcmpleps xmm1, xmm2, xmm3
+        assert_eq!(vex(Sse::INSERTPS, x(1), Some(x(2)), x(3), Some(0x30)), [0xc4, 0xe3, 0x69, 0x21, 0xcb, 0x30]);
+        assert_eq!(vex(Sse::PCMPGTQ, x(1), Some(x(2)), x(3), None), [0xc4, 0xe2, 0x69, 0x37, 0xcb]);
+        assert_eq!(vex(Sse::CMPPS, x(1), Some(x(2)), x(3), Some(2)), [0xc5, 0xe8, 0xc2, 0xcb, 0x02]);
+        // vshufps xmm4, xmm5, xmm6, 0x44 / vpbroadcastb xmm1, xmm2 / vpbroadcastw xmm9, xmm10
+        assert_eq!(vex(Sse::SHUFPS, x(4), Some(x(5)), x(6), Some(0x44)), [0xc5, 0xd0, 0xc6, 0xe6, 0x44]);
+        assert_eq!(vex(Sse::VPBROADCASTB, x(1), None, x(2), None), [0xc4, 0xe2, 0x79, 0x78, 0xca]);
+        assert_eq!(vex(Sse::VPBROADCASTW, x(9), None, x(10), None), [0xc4, 0x42, 0x79, 0x79, 0xca]);
+        // vcvtdq2ps xmm1, xmm8 / vmovss xmm1, xmm2, xmm3 / vpblendw xmm1, xmm2, xmm3, 0xf0
+        assert_eq!(vex(Sse::CVTDQ2PS, x(1), None, x(8), None), [0xc4, 0xc1, 0x78, 0x5b, 0xc8]);
+        assert_eq!(vex(Sse::MOVSS, x(1), Some(x(2)), x(3), None), [0xc5, 0xea, 0x10, 0xcb]);
+        assert_eq!(vex(Sse::PBLENDW, x(1), Some(x(2)), x(3), Some(0xf0)), [0xc4, 0xe3, 0x69, 0x0e, 0xcb, 0xf0]);
+        // vpalignr xmm1, xmm2, xmm3, 12
+        assert_eq!(vex(Sse::PALIGNR, x(1), Some(x(2)), x(3), Some(12)), [0xc4, 0xe3, 0x69, 0x0f, 0xcb, 0x0c]);
+        // vpslld xmm1, xmm9, 5 / vpsrlq xmm10, xmm2, 63 / vpsraw xmm3, xmm3, 2
+        let shift = |op, ext, dst, src, imm| one(Inst::VexShift { op, ext, dst, src, imm });
+        assert_eq!(shift(0x72, 6, x(1), x(9), 5), [0xc4, 0xc1, 0x71, 0x72, 0xf1, 0x05]);
+        assert_eq!(shift(0x73, 2, x(10), x(2), 63), [0xc5, 0xa9, 0x73, 0xd2, 0x3f]);
+        assert_eq!(shift(0x71, 4, x(3), x(3), 2), [0xc5, 0xe1, 0x71, 0xe3, 0x02]);
     }
 
     /// `mov d, s` then `add d, x` is `lea d, [s + x]`, and the addition no

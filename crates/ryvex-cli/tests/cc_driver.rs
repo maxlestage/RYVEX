@@ -343,7 +343,7 @@ fn queries_and_refusals() {
         (&["--target=x86_64-apple-darwin", "-shared", "a.c"], "-shared"),
         (&["-fvisibility=secret", "a.c"], "-fvisibility=secret"),
         (&["-fsanitize=address", "a.c"], "-fsanitize=address"),
-        (&["-mavx2", "a.c"], "-mavx2"),
+        (&["-mavx512f", "a.c"], "-mavx512f"),
         (&["-std=c23", "a.c"], "-std=c23"),
         (&["-frobnicate", "a.c"], "-frobnicate"),
         (&["--target=x86_64", "-funsigned-char", "a.c"], "-funsigned-char"),

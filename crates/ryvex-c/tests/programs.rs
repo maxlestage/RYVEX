@@ -278,6 +278,68 @@ fn c_programs_on_x86_64() {
     });
 }
 
+/// Every program for a processor of x86-64-v3 (SSE4.1, SSE4.2, AVX in the
+/// encodings of VEX, AVX2), and those of vectors with `-mssse3` and
+/// `-msse4.1` alone (the encodings of SSE), as far as this processor has
+/// them: what they print is that of the reference, and that of clang with
+/// the same option at -O0 and -O2 for the programs of vectors.
+#[test]
+fn c_programs_on_x86_64_with_extensions() {
+    use ryvex_codegen::cpu::{self, Features};
+    let Some(native) = Features::native().filter(|_| Arch::host() == Some(Arch::X86_64)) else {
+        eprintln!("skipped: needs an x86-64 host");
+        return;
+    };
+    if !works("cc", &["--version"]) {
+        eprintln!("skipped: needs cc");
+        return;
+    }
+    let clang = works("clang", &["--version"]);
+    let runs = [
+        ("-mssse3", Features::BASELINE.with(Features::SSSE3), false),
+        ("-msse4.1", Features::BASELINE.with(Features::SSE4_1), false),
+        ("-march=x86-64-v3", Features::X86_64_V3, true),
+    ];
+    for (flag, features, all) in runs {
+        if !native.has(features) {
+            eprintln!("{flag}: skipped, this processor does not have it");
+            continue;
+        }
+        run_all(&format!("x86-64{flag}"), |p, dir| {
+            let vectors = p.name.starts_with("simd") || p.name == "vectors";
+            if !all && !vectors {
+                return Ok(" (not of vectors)".into());
+            }
+            if p.reference == "clang" && !clang {
+                return Ok(" skipped (no clang)".into());
+            }
+            let want = reference(p, dir)?;
+            let mut notes = String::new();
+            for (level, lname) in LEVELS {
+                let m = compile(p, Arch::X86_64, level)?;
+                let obj = cpu::with(features, || ryvex_x64::X64.compile(&m))
+                    .map_err(|e| format!("{lname}: x86-64 backend: {e}"))?;
+                let bytes = elf::write_object(&obj).map_err(|e| format!("{lname}: object: {e}"))?;
+                let o = dir.path(&format!("{}{flag}.{lname}.o", p.name));
+                let exe = dir.path(&format!("{}{flag}.{lname}", p.name));
+                std::fs::write(&o, bytes).unwrap();
+                run_tool("cc", &["-no-pie", o.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-lm"])?;
+                compare(&format!("{lname} {flag}"), &run_exe(None, &exe)?, &want)?;
+                notes.push_str(&format!(" {lname}"));
+                if vectors && clang {
+                    let src = p.path.to_str().unwrap();
+                    let exe = dir.path(&format!("{}{flag}.{lname}.clang", p.name));
+                    let level = format!("-{lname}");
+                    run_tool("clang", &[flag, &level, "-std=gnu17", "-w", src, "-o", exe.to_str().unwrap(), "-lm"])?;
+                    compare(&format!("clang {level} {flag}"), &run_exe(None, &exe)?, &want)?;
+                    notes.push_str("+clang");
+                }
+            }
+            Ok(notes)
+        });
+    }
+}
+
 /// `ryvex-llvm/tests/linked/main.c`, compiled by ryvex-c, linked with
 /// `library.c` compiled by `cc`: float variable arguments to the C library
 /// and to functions compiled by `cc` (which read `%al`), a variadic function

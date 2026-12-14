@@ -106,7 +106,7 @@ machines that reach it: listen on an address only they reach.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 1;
+pub const PROTOCOL: u16 = 2;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.
@@ -203,6 +203,9 @@ pub struct Request {
     pub fingerprint: String,
     pub target: String,
     pub level: u8,
+    /// The extensions of the processor of x86-64 the code may use
+    /// ([`ryvex_codegen::cpu::Features::names`]): `baseline` by default.
+    pub cpu: String,
     /// The backend whose keys the client computed.
     pub backend: String,
     /// The module, in the binary form.
@@ -217,6 +220,7 @@ impl Request {
         w.str(&self.fingerprint);
         w.str(&self.target);
         w.u8(self.level);
+        w.str(&self.cpu);
         w.str(&self.backend);
         w.raw(&self.module);
         w.uint(self.names.len() as u64);
@@ -232,6 +236,7 @@ impl Request {
         let fingerprint = r.str().map_err(bad)?;
         let target = r.str().map_err(bad)?;
         let level = r.u8().map_err(bad)?;
+        let cpu = r.str().map_err(bad)?;
         let backend = r.str().map_err(bad)?;
         let module = r.raw().map_err(bad)?.to_vec();
         let n = r.count().map_err(bad)?;
@@ -239,7 +244,7 @@ impl Request {
         if !r.at_end() {
             return Err("a damaged request (bytes after its end)".into());
         }
-        Ok(Request { fingerprint, target, level, backend, module, names })
+        Ok(Request { fingerprint, target, level, cpu, backend, module, names })
     }
 }
 
@@ -453,6 +458,11 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
     }
     // The layout of the code of a build at that level (the keys have it).
     let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(level as u8)?);
+    // And the extensions of the processor the build allows (the keys have
+    // them too).
+    let cpu = ryvex_codegen::cpu::Features::parse_names(&req.cpu)
+        .ok_or(format!("the extensions of the processor of the request ({}) are unknown here", req.cpu))?;
+    let _cpu = ryvex_codegen::cpu::scoped(cpu);
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
     let names: HashSet<String> = req.names.iter().cloned().collect();
@@ -882,6 +892,10 @@ impl Client {
         let expected: HashMap<usize, &str> = wanted.iter().map(|(i, k)| (*i, k.as_str())).collect();
         let timeout = self.options.timeout;
         let (target, level) = (&self.target, self.level);
+        // The threads that send the requests do not compile: the
+        // extensions of this one go with each.
+        let cpu = ryvex_codegen::cpu::current().names();
+        let cpu = &cpu;
         let results: Vec<(WorkerReport, Vec<Compiled>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = addresses
                 .iter()
@@ -895,6 +909,7 @@ impl Client {
                             fingerprint: fingerprint.clone(),
                             target: target.clone(),
                             level,
+                            cpu: cpu.clone(),
                             backend: backend.to_string(),
                             module: binary::module(&prune(module, batch)),
                             names: batch.iter().map(|&i| module.functions[i].name.clone()).collect(),
@@ -1049,6 +1064,7 @@ b0:
             fingerprint: fingerprint(&target.name(), 2),
             target: target.name(),
             level: 2,
+            cpu: "baseline".into(),
             backend: backend.into(),
             module: binary::module(&prune(m, chosen)),
             names: chosen.iter().map(|&i| m.functions[i].name.clone()).collect(),
@@ -1107,6 +1123,38 @@ b0:
                 assert_eq!(here.get(&c.key), Some(&c.code), "@{}: not the code of a local build", c.name);
             }
         }
+    }
+
+    /// The extensions of the processor go with a request: the worker makes
+    /// the code of a build with `-msse4.1`, whose keys are not those of
+    /// the baseline.
+    #[test]
+    fn the_extensions_of_the_processor_go_with_a_request() {
+        use ryvex_codegen::cpu::{self, Features};
+        let m = ryvex_ir::parse::module(
+            "fn @mul(i32x4, i32x4) -> i32x4 {
+b0:
+  v0:i32x4 = param 0
+  v1:i32x4 = param 1
+  v2:i32x4 = vmul v0, v1
+  ret v2
+}
+",
+        )
+        .unwrap();
+        let target = x64();
+        let sse41 = Features::BASELINE.with(Features::SSE4_1);
+        let baseline = local(&m, target);
+        let here = cpu::with(sse41, || local(&m, target));
+        assert!(here.keys().all(|k| !baseline.contains_key(k)));
+        let mut req = request(&m, target, &[0], "x86_64-linux");
+        req.cpu = sse41.names();
+        let back = Request::from_bytes(&req.to_bytes()).unwrap();
+        assert_eq!(back, req);
+        let compiled = compile_request(&back).unwrap();
+        assert_eq!(here.get(&compiled[0].key), Some(&compiled[0].code));
+        req.cpu = "avx512f".into();
+        assert!(compile_request(&req).unwrap_err().contains("avx512f"));
     }
 
     #[test]

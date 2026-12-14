@@ -26,6 +26,7 @@
 //! try-compile work but that has no compile features (`C_STANDARD` passes
 //! no option, `target_compile_features` is refused by CMake).
 
+use ryvex_codegen::cpu::Features;
 use ryvex_codegen::pic::Model;
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::path::{Path, PathBuf};
@@ -82,7 +83,17 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    Android too), -fstack-protector-explicit: none
   -ffreestanding   __STDC_HOSTED__ is 0
   -fsigned-char, -funsigned-char   accepted where the target's char is so
-  -march=, -mtune=, -mcpu=   accepted: the code is the baseline of the architecture
+  -march=CPU, -msse3, -mssse3, -msse4.1, -msse4.2, -msse4, -mpopcnt, -mavx, -mavx2, -mno-...
+                   x86-64: the extensions the vectors of 16 bytes may use, and the macros
+                   of clang for them (__SSE4_1__, __AVX__...): SSSE3, SSE4.1 and SSE4.2
+                   (pmulld, pshufb, pblendw, pextrd, pcmpgtq...), AVX (the encodings of
+                   VEX, of three operands; no register of 32 bytes), AVX2 (broadcasts);
+                   CPU is x86-64 (the baseline, SSE2: the default, as with clang),
+                   x86-64-v2, x86-64-v3 (x86-64-v4: the same), a processor of Intel or AMD
+                   (nehalem, sandybridge, haswell, znver4...), or native: that of this
+                   machine, read by cpuid; another CPU is the baseline. For i686 accepted
+                   with no effect, as -march= for the other architectures
+  -mtune=, -mcpu=  accepted: no effect
   -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
   --target=TRIPLE, -target TRIPLE, --sysroot=DIR
                    x86_64-linux-gnu, aarch64-linux-gnu, aarch64-linux-android21,
@@ -203,6 +214,9 @@ pub struct Line {
     /// `--sysroot`: the root of the system of the target, whose headers are
     /// read; FreeBSD's programs are linked with its libraries too.
     pub sysroot: Option<PathBuf>,
+    /// The extensions of x86-64 the code may use: `-msse4.1`, `-mavx`,
+    /// `-march=x86-64-v2`... (the baseline unless said).
+    pub cpu: Features,
 }
 
 /// What a link makes.
@@ -587,6 +601,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         hidden_by_default: false,
         output: Output::Executable,
         sysroot: None,
+        cpu: Features::BASELINE,
     };
     let mut args: std::collections::VecDeque<String> = args.into();
     // `-x c` until `-x none`.
@@ -600,6 +615,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     let (mut sysroot, mut nostdinc): (Option<PathBuf>, bool) = (None, false);
     let mut deps = Deps::default();
     let mut wants_deps = false;
+    // `-march=` and the extensions of x86-64 (`-msse4.1`...), read in their
+    // order once the target is known.
+    let mut cpu_options: Vec<String> = vec![];
     while let Some(a) = args.pop_front() {
         let o = &mut line.opts;
         let deps_flag = |d: &mut Deps, only: bool, system: bool| {
@@ -784,7 +802,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 let lib = value(&mut args, "-l", &a[2..])?;
                 line.inputs.push(Input::Link(format!("-l{lib}")));
             }
-            _ if a.starts_with("-march=") || a.starts_with("-mtune=") || a.starts_with("-mcpu=") => {}
+            _ if a.starts_with("-mtune=") || a.starts_with("-mcpu=") => {}
+            _ if a.starts_with("-march=") || Features::BASELINE.option(&a).is_some() => cpu_options.push(a),
             "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             _ if a.starts_with("-ffreestanding") => freestanding = true,
             _ if a.starts_with("-fvisibility=") => {
@@ -824,6 +843,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     if let Some(std) = standard {
         apply_standard(&mut line.opts, &std)?;
     }
+    line.cpu = cpu_of(&mut line.opts, &cpu_options)?;
     let target = line.opts.target();
     // Where RYVEX knows of no canary, the stack protector is accepted with
     // no effect, as before it had one.
@@ -849,6 +869,27 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         line.deps = Some(deps);
     }
     Ok(line)
+}
+
+/// The extensions of x86-64 that `-march=`, `-msse4.1`, `-mno-avx`... ask
+/// for, in their order; the macros clang defines for them (`__SSE4_1__`,
+/// `__AVX__`...). For i686 they are accepted with no effect (its backend
+/// computes the vectors lane by lane), for the other architectures
+/// `-march=` too, and the extensions of x86-64 refused.
+fn cpu_of(o: &mut ryvex_c::Options, options: &[String]) -> Result<Features, String> {
+    let mut cpu = Features::BASELINE;
+    for a in options {
+        match o.arch {
+            Arch::X86_64 => cpu = cpu.option(a).expect("an option about the processor")?,
+            Arch::I686 => {}
+            _ if a.starts_with("-march=") => {}
+            arch => return Err(format!("{a}: an extension of x86-64, which {} does not have", arch.name())),
+        }
+    }
+    for m in cpu.macros() {
+        o.define(m);
+    }
+    Ok(cpu)
 }
 
 /// A file of the command line: C, or for the linker.
@@ -1113,13 +1154,48 @@ mod tests {
         let l = parse(args(&["a.o", "-L.", "-lz", "b.c", "-Wl,--as-needed", "-pthread", "-o", "p"])).unwrap();
         let link: Vec<&str> = l.link_args().collect();
         assert_eq!(link, ["a.o", "-L.", "-lz", "-Wl,--as-needed", "-pthread"]);
-        for refused in
-            [&["-S", "a.c"][..], &["-static-pie", "a.o"], &["-fsanitize=address"], &["-mavx2"], &["x.s"], &["-std=c23"]]
-        {
+        for refused in [
+            &["-S", "a.c"][..],
+            &["-static-pie", "a.o"],
+            &["-fsanitize=address"],
+            &["-mavx512f"],
+            &["x.s"],
+            &["-std=c23"],
+        ] {
             assert!(parse(args(refused)).is_err(), "{refused:?}");
         }
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
         assert!(parse(args(&["-fvisibility=secret", "a.c"])).is_err());
+    }
+
+    /// `-march=` and the extensions of x86-64: in their order, with the
+    /// macros of clang; refused for the other architectures but -march=.
+    #[test]
+    fn extensions_of_x86_64() {
+        use ryvex_codegen::cpu::Features;
+        let target = |more: &[&'static str]| -> Vec<&'static str> {
+            [&["--target=x86_64-linux-gnu", "-c", "a.c"][..], more].concat()
+        };
+        let l = parse(args(&target(&["-msse4.1"]))).unwrap();
+        assert_eq!(l.cpu, Features::BASELINE.with(Features::SSE4_1));
+        assert!(l.opts.defines.iter().any(|(k, _)| k == "__SSE4_1__"));
+        assert!(!l.opts.defines.iter().any(|(k, _)| k == "__SSE4_2__"));
+        let l = parse(args(&target(&["-march=x86-64-v3", "-mno-avx2"]))).unwrap();
+        assert_eq!(l.cpu, Features::X86_64_V2.with(Features::AVX));
+        assert_eq!(parse(args(&target(&["-march=haswell"]))).unwrap().cpu, Features::X86_64_V3);
+        assert_eq!(parse(args(&target(&["-march=pentium4", "-mtune=generic"]))).unwrap().cpu, Features::BASELINE);
+        let l = parse(args(&target(&[]))).unwrap();
+        assert_eq!(l.cpu, Features::BASELINE);
+        assert!(!l.opts.defines.iter().any(|(k, _)| k.starts_with("__SSE")));
+        if let Some(native) = Features::native() {
+            assert_eq!(parse(args(&target(&["-march=native"]))).unwrap().cpu, native);
+        }
+        let arm = ["--target=aarch64-linux-gnu", "-c", "a.c"];
+        assert_eq!(parse(args(&[&arm[..], &["-march=armv8.2-a"]].concat())).unwrap().cpu, Features::BASELINE);
+        assert!(parse(args(&[&arm[..], &["-mavx"]].concat())).unwrap_err().contains("x86-64"));
+        let i686 = parse(args(&["--target=i686-linux-gnu", "-msse4.2", "-c", "a.c"])).unwrap();
+        assert_eq!(i686.cpu, Features::BASELINE);
+        assert!(parse(args(&target(&["-mno-sse2"]))).is_err());
     }
 
     #[test]

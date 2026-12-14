@@ -162,6 +162,12 @@ Options of build:
                    tune writes it: `rounds N`, `module-rounds N`, `passes NAME...` for
                    the module, then `function NAME` and its own `rounds` and `passes`)
   --object         write a relocatable object for a system linker
+  -march=CPU, -msse4.1, -msse4.2, -mavx, -mavx2, -mno-...
+                   x86-64: the extensions the vectors of 16 bytes may use (as ryvex cc
+                   --help says: x86-64, x86-64-v2, x86-64-v3, haswell..., native); without
+                   them, those every function of LLVM IR allows (\"target-cpu\" and
+                   \"target-features\", as clang -msse4.1 or -march= writes them), else
+                   the baseline (SSE2)
   -g               DWARF lines, values and call frames on every Linux ELF target
                    (implies -O0; with -O1/-O2, approximate lines where the optimizer
                    changed a function)
@@ -451,6 +457,20 @@ fn wasm_program_options(object: bool, arch: ryvex_codegen::Arch, os: ryvex_codeg
     ryvex_wasm_import::Options { system: true, memory_growth_pages, memory_image, byte_order, ..default }
 }
 
+/// The extensions of x86-64 that `-march=`, `-msse4.1`, `-mno-avx`... ask
+/// for, in their order (see [`ryvex_codegen::cpu::Features::option`]):
+/// for x86-64 only.
+fn cpu_of(options: &[String], arch: ryvex_codegen::Arch) -> Result<ryvex_codegen::cpu::Features, String> {
+    let mut cpu = ryvex_codegen::cpu::Features::BASELINE;
+    for a in options {
+        if arch != ryvex_codegen::Arch::X86_64 {
+            return Err(format!("{a}: the processors of x86-64, not of {}", arch.name()));
+        }
+        cpu = cpu.option(a).expect("an option about the processor")?;
+    }
+    Ok(cpu)
+}
+
 /// Removes `-O0`, `-O1` or `-O2` from the arguments; the last one wins.
 fn take_level(args: &mut Vec<String>, default: ryvex_opt::Level) -> ryvex_opt::Level {
     use ryvex_opt::Level;
@@ -695,9 +715,14 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut out: Option<PathBuf> = None;
     let mut object = false;
     let mut pipeline = None;
+    // -march=, -msse4.1, -mavx...: the processor of x86-64 the code is for.
+    let mut cpu_options: Vec<String> = vec![];
     while !args.is_empty() {
         let a = args.remove(0);
         match a.as_str() {
+            _ if a.starts_with("-march=") || ryvex_codegen::cpu::Features::BASELINE.option(&a).is_some() => {
+                cpu_options.push(a)
+            }
             "--passes" if !args.is_empty() => pipeline = Some(read_pipeline(&args.remove(0))?),
             "--target" if !args.is_empty() => {
                 let t = args.remove(0);
@@ -737,15 +762,23 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     if arch != ryvex_codegen::Arch::Wasm32 {
         refuse_import(file, arch)?;
     }
+    // The extensions of x86-64 the code may use: those the options name,
+    // else those of the functions of LLVM IR (their "target-cpu" and
+    // "target-features"), else the baseline.
+    let mut cpu = cpu_of(&cpu_options, arch)?;
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
         let imported = read_llvm(file, target)?;
         variadic = imported.variadic;
+        if cpu_options.is_empty() {
+            cpu = imported.cpu;
+        }
         imported.module
     } else {
         read_for(file, target)?
     };
+    let _cpu = ryvex_codegen::cpu::scoped(cpu);
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
     let mut incremental = crate::incremental::Incremental::start(

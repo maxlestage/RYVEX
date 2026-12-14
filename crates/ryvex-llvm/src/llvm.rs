@@ -353,11 +353,23 @@ pub struct Function {
     /// Empty for a declaration.
     pub blocks: Vec<BasicBlock>,
     pub line: u32,
+    /// The groups of attributes of a definition (`#0`), by their number.
+    pub attr_groups: Vec<String>,
+    /// The attributes of a definition of the form `"key"="value"` written
+    /// after its parameters.
+    pub string_attrs: Vec<(String, String)>,
 }
 
 impl Function {
     pub fn is_declaration(&self) -> bool {
         self.blocks.is_empty()
+    }
+
+    /// The value of an attribute `"key"="value"` of the function, written
+    /// with it or in one of its groups (`attributes #0 = {...}`).
+    pub fn string_attr<'a>(&'a self, module: &'a Module, key: &str) -> Option<&'a str> {
+        let mut groups = self.attr_groups.iter().filter_map(|g| module.attributes.get(g)).flatten();
+        self.string_attrs.iter().chain(&mut groups).find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 }
 
@@ -399,6 +411,9 @@ pub struct Module {
     pub aliases: Vec<Alias>,
     /// `module asm` lines, which nothing here can assemble.
     pub module_asm: Vec<String>,
+    /// The attributes `"key"="value"` of each group (`attributes #0 =
+    /// {...}`), by its number.
+    pub attributes: HashMap<String, Vec<(String, String)>>,
 }
 
 impl Module {

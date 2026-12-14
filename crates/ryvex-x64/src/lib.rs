@@ -760,6 +760,48 @@ b2:
 
     /// Every function of an object for Linux has its entry in `.eh_frame`;
     /// only those with landing blocks have a table of them.
+    /// The products of `i32` lanes, the lanes read and an `i64`
+    /// comparison: with SSE2 alone by default (`pmuludq`, `pshufd`, the
+    /// comparison lane by lane), with `pmulld`, `pextrd` and `pcmpgtq` for a
+    /// processor of x86-64-v2, in the encodings of VEX for x86-64-v3; the
+    /// code of the baseline has no instruction of the maps `0F 38` and `0F
+    /// 3A`.
+    #[test]
+    fn the_extensions_of_the_processor() {
+        use ryvex_codegen::cpu::{self, Features};
+        let f = ryvex_ir::parse::function(
+            "fn @f(i32x4, i32x4, i64x2, i64x2) -> i64 {
+b0:
+  v0:i32x4 = param 0
+  v1:i32x4 = param 1
+  v2:i64x2 = param 2
+  v3:i64x2 = param 3
+  v4:i32x4 = vmul v0, v1
+  v5:i32 = vextract v4, 3
+  v6:i64x2 = vicmp sgt v2, v3
+  v7:i64 = vextract v6, 1
+  v8:i64 = zext v5
+  v9:i64 = add v7, v8
+  ret v9
+}",
+        )
+        .unwrap();
+        let has = |code: &[u8], bytes: &[u8]| code.windows(bytes.len()).any(|w| w == bytes);
+        let base = compile_function(&f).unwrap().code;
+        assert!(has(&base, &[0x66, 0x0f, 0xf4]), "pmuludq");
+        assert!(!has(&base, &[0x0f, 0x38]) && !has(&base, &[0x0f, 0x3a]));
+        let v2 = cpu::with(Features::X86_64_V2, || compile_function(&f).unwrap().code);
+        assert!(has(&v2, &[0x0f, 0x38, 0x40]), "pmulld");
+        assert!(has(&v2, &[0x0f, 0x3a, 0x16]), "pextrd");
+        assert!(has(&v2, &[0x0f, 0x38, 0x37]), "pcmpgtq");
+        assert!(v2.len() < base.len());
+        let v3 = cpu::with(Features::X86_64_V3, || compile_function(&f).unwrap().code);
+        // vpmulld, vpcmpgtq: C4, then map 0F 38.
+        assert!(v3.windows(4).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == 0x40), "vpmulld");
+        assert!(v3.windows(4).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == 0x37), "vpcmpgtq");
+        assert!(v3.len() <= v2.len());
+    }
+
     #[test]
     fn the_tables_of_an_object() {
         let mut m = ryvex_ir::parse::module("fn @plain() {\nb0:\n  ret\n}").unwrap();

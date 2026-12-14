@@ -267,6 +267,9 @@ impl Parser {
                     self.skip_line();
                 }
                 Tok::Ident(w) if w == "define" || w == "declare" => self.function(w == "define")?,
+                Tok::Ident(w) if w == "attributes" && matches!(self.peek_at(1), Some(Tok::Hash(_))) => {
+                    self.attribute_group()?
+                }
                 Tok::Local(name) => {
                     self.pos += 1;
                     self.expect_punct('=')?;
@@ -702,6 +705,30 @@ impl Parser {
         Ok(())
     }
 
+    /// `attributes #N = { ... }`: the attributes `"key"="value"` of the
+    /// group, the others passed over.
+    fn attribute_group(&mut self) -> Result<(), Error> {
+        self.pos += 1;
+        let Tok::Hash(n) = self.next()? else { return self.unexpected("`#`") };
+        self.expect_punct('=')?;
+        self.expect_punct('{')?;
+        let mut attrs = vec![];
+        loop {
+            match self.next()? {
+                Tok::Punct('}') => break,
+                Tok::Str(k) => {
+                    if let (Some(Tok::Punct('=')), Some(Tok::Str(v))) = (self.peek(), self.peek_at(1)) {
+                        attrs.push((String::from_utf8_lossy(&k).into_owned(), String::from_utf8_lossy(v).into_owned()));
+                        self.pos += 2;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.module.attributes.insert(n, attrs);
+        Ok(())
+    }
+
     fn function(&mut self, define: bool) -> Result<(), Error> {
         let line = self.line();
         self.pos += 1;
@@ -769,11 +796,21 @@ impl Parser {
         }
         let mut blocks = vec![];
         let mut personality = None;
+        let (mut attr_groups, mut string_attrs) = (vec![], vec![]);
         if define {
             // Function attributes, section, comdat, personality... up to `{`.
             while !self.is_punct('{') {
-                if self.peek().is_none() {
-                    return self.err(format!("@{name}: no body"));
+                match self.peek() {
+                    None => return self.err(format!("@{name}: no body")),
+                    Some(Tok::Hash(n)) => attr_groups.push(n.clone()),
+                    Some(Tok::Str(k)) => {
+                        if let (Some(Tok::Punct('=')), Some(Tok::Str(v))) = (self.peek_at(1), self.peek_at(2)) {
+                            let k = String::from_utf8_lossy(k).into_owned();
+                            string_attrs.push((k, String::from_utf8_lossy(v).into_owned()));
+                            self.pos += 2;
+                        }
+                    }
+                    _ => {}
                 }
                 if self.eat_ident("personality") {
                     personality = Some(self.typed_const()?.1);
@@ -797,6 +834,8 @@ impl Parser {
             personality,
             blocks,
             line,
+            attr_groups,
+            string_attrs,
         });
         Ok(())
     }
