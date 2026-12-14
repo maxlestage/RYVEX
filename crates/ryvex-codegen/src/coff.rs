@@ -24,7 +24,8 @@
 //! carries its data (MinGW's `__gxx_personality_seh0` and the Itanium tables
 //! of its exceptions): the relocations of that data object are written in
 //! `.xdata`, the handler by its address relative to the image
-//! (`IMAGE_REL_AMD64_ADDR32NB`), the types the tables catch by theirs.
+//! (`IMAGE_REL_AMD64_ADDR32NB`, `IMAGE_REL_ARM64_ADDR32NB`), the types the
+//! tables catch by theirs (`IMAGE_REL_AMD64_ADDR64`, `IMAGE_REL_ARM64_ADDR64`).
 //!
 //! A COFF relocation has no addend of its own: the addend is in the bytes
 //! the relocation is applied to. `IMAGE_REL_AMD64_REL32` counts from the end

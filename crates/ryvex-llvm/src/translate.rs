@@ -344,8 +344,10 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
                     line,
                     format!(
                         "@{}: `{op}` is not supported: the exceptions of Windows with funclets (those of the \
-                         Microsoft C++ library, x86_64-pc-windows-msvc) are not compiled; those of MinGW \
-                         (x86_64-w64-mingw32: `invoke`, `landingpad`) are",
+                         Microsoft C++ library, x86_64-pc-windows-msvc and aarch64-pc-windows-msvc) are not \
+                         compiled: each funclet is a function of its own that the handler of that library calls \
+                         on the frame of its parent, from tables of its own, which the backends do not write; \
+                         those of MinGW (x86_64-w64-mingw32 and aarch64-w64-mingw32: `invoke`, `landingpad`) are",
                         f.name
                     ),
                 ));

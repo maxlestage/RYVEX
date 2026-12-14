@@ -20,11 +20,33 @@
 //!   Windows is imported and linked by RYVEX against `msvcrt.dll`, as `ryvex
 //!   ir build` does, and its object by `lld-link`: each file is read by
 //!   `llvm-readobj` and `llvm-objdump`, none is run;
+//! - the C++ programs that throw (`tests/cpp/exceptions`), whose IR clang++
+//!   writes for `aarch64-w64-mingw32` (`invoke`, `landingpad`,
+//!   `__gxx_personality_seh0`), imported and compiled with and without the
+//!   optimizer of RYVEX: the functions with landing pads have in `.xdata`
+//!   that handler and the language-specific data of the Itanium ABI after
+//!   it, compared with what clang++ writes for the same program (the same
+//!   functions have a handler, the same one; the data has the same
+//!   encodings, the same type table and the same clauses for each landing
+//!   pad; every call of RYVEX is in its call-site table), and every
+//!   function of both objects is unwound at each of its instructions by a
+//!   simulator of the unwinder of the system (see
+//!   `ryvex-codegen/tests/common/windows_arm64.rs`). With the libc++ of
+//!   MinGW for ARM64, the objects are linked by `lld-link`, with no symbol
+//!   left undefined, and so are those of the program in two objects, one of
+//!   RYVEX and one of clang++, each way. Nothing runs them;
+//! - the panics of Rust (`tests/rust/unwind.rs`), whose IR rustc writes for
+//!   `aarch64-pc-windows-gnullvm` with `rust_eh_personality`, the same way:
+//!   compared with rustc's object, unwound, and linked by rustc with its
+//!   standard library when the target and the library of MinGW are there;
 //! - what is refused, and how it is said (these need no tool).
 //!
 //! The tests that need tools are skipped, with a message, when one is
 //! missing. `RYVEX_LLVM_ONLY=name` builds only the programs whose file name
 //! contains `name`.
+
+#[path = "../../ryvex-codegen/tests/common/windows_arm64.rs"]
+mod unwinding;
 
 use ryvex_codegen::{Arch, Object, Os, Target, coff, elf, msvcrt, pe, windows};
 use ryvex_ir::{Inst, Linkage, Module, Type, parse, verify};
@@ -777,8 +799,8 @@ define i128 @twice(i128 %x) {
     let m = imported(pair, true).unwrap();
     assert_eq!(m.function("twice").unwrap().params, [Type::I64, Type::I64]);
     // The exceptions of Windows (funclets, which SEH uses too) are refused
-    // by the importer; the Itanium ones by the code generation, which
-    // writes no tables of Windows for them.
+    // by the importer; the Itanium ones of DWARF by the code generation,
+    // which compiles those of MinGW (see `cpp_exceptions_for_windows_on_arm64`).
     let funclets = "
 target triple = \"aarch64-pc-windows-msvc\"
 declare i32 @__CxxFrameHandler3(...)
@@ -813,7 +835,11 @@ done:
 ";
     let m = imported(itanium, false).unwrap();
     let e = ryvex_a64::windows::compile(&m, &ryvex_a64::windows::variadic()).map(|_| ()).expect_err("unwinding");
-    assert!(e.0.contains("unwinding is compiled for") && e.0.contains("not for Windows"), "{e}");
+    assert!(e.0.contains("the personality @__gxx_personality_v0 is not a handler of the exceptions of Windows"), "{e}");
+    let m = imported(&itanium.replace("__gxx_personality_v0", "__gxx_personality_seh0"), false).unwrap();
+    let obj = object(&m);
+    let main = unwinding::functions(&ryvex_codegen::write_object(&obj).unwrap()).remove(0);
+    assert_eq!((main.name.as_str(), main.handler()), ("main", Some("__gxx_personality_seh0")));
     // A module is imported for the system it was compiled for.
     let small = "
 target triple = \"aarch64-pc-windows-msvc\"
@@ -824,4 +850,416 @@ define i32 @main() {
     assert!(imported(small, true).is_ok());
     let e = ryvex_llvm::import_for(small, Target::new(Arch::Aarch64, Os::Linux)).map(|_| ()).expect_err("for Linux");
     assert!(e.to_string().contains("its calling conventions are not those of aarch64-linux"), "{e}");
+}
+
+/// The triple of MinGW for ARM64.
+const MINGW: &str = "aarch64-w64-mingw32";
+
+/// The C++ programs that throw, of the tests of exceptions.
+fn cpp_exceptions() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cpp/exceptions")
+}
+
+/// The flags a program asks for in its first line: `// flags: -std=c++14`.
+fn flags_of(src: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(src).unwrap();
+    let first = text.lines().next().unwrap_or("");
+    first.strip_prefix("// flags:").map(|f| f.split_whitespace().map(String::from).collect()).unwrap_or_default()
+}
+
+/// The C++ library of MinGW-w64 for ARM64 and what a program needs with it:
+/// libc++ (libc++abi and libunwind in it), the C run-time and the headers of
+/// mingw-w64, the builtins of compiler-rt. Those of the packages of MSYS2
+/// for `clangarm64` (`mingw-w64-clang-aarch64-libc++`, `-libunwind`,
+/// `-headers-git`, `-crt-git`, `-compiler-rt`), unpacked as the root of
+/// that environment is (`include`, `lib`), at
+/// `$RYVEX_CROSS_ROOT/usr/aarch64-w64-mingw32` or `/usr/aarch64-w64-mingw32`.
+struct Mingw {
+    root: PathBuf,
+    builtins: PathBuf,
+    /// `alloca.h`, which MinGW does not have: its `alloca` is in
+    /// `<malloc.h>`.
+    include: PathBuf,
+}
+
+impl Mingw {
+    fn find(dir: &TempDir) -> Option<Mingw> {
+        let base = std::env::var("RYVEX_CROSS_ROOT").unwrap_or_else(|_| "/".into());
+        let root = Path::new(&base).join("usr").join(MINGW);
+        let lib = root.join("lib");
+        let have = ["include/c++/v1/exception", "lib/libc++.a", "lib/crt2.o", "lib/libmingwex.a"];
+        if let Some(missing) = have.iter().find(|f| !root.join(f).exists()) {
+            eprintln!("no {} for {MINGW}: not linked (the libc++ of MSYS2's clangarm64, or RYVEX_CROSS_ROOT)", missing);
+            return None;
+        }
+        let clang = std::fs::read_dir(lib.join("clang")).ok()?;
+        let builtins =
+            clang.map(|e| e.unwrap().path().join("lib/windows/libclang_rt.builtins-aarch64.a")).find(|p| p.exists())?;
+        let include = dir.path("include");
+        std::fs::create_dir_all(&include).unwrap();
+        std::fs::write(include.join("alloca.h"), "#include <malloc.h>\n").unwrap();
+        Some(Mingw { root, builtins, include })
+    }
+
+    /// The flags of clang++ for the library.
+    fn flags(&self) -> Vec<String> {
+        let sysroot = format!("--sysroot={}", self.root.display());
+        let include = format!("-I{}", self.include.display());
+        // The libc++ of MSYS2 warns of any clang older than its own.
+        vec![sysroot, "-stdlib=libc++".into(), "-Wno-#warnings".into(), include]
+    }
+
+    /// Links objects with the C++ library of MinGW, as clang++'s driver of
+    /// MinGW does, by `lld-link`: every symbol must be found.
+    fn link(&self, objects: &[&Path], exe: &Path) {
+        let lib = self.root.join("lib");
+        let mut cmd = Command::new("lld-link");
+        cmd.args(["-lldmingw", "-machine:arm64", "-subsystem:console", "-auto-import", "-runtime-pseudo-reloc"]);
+        // The symbols are kept, as the driver of MinGW keeps them, so that
+        // llvm-readobj names the handlers.
+        cmd.args(["-alternatename:__image_base__=__ImageBase", "-debug:dwarf", "-nologo"]);
+        cmd.arg(format!("-out:{}", exe.display()));
+        cmd.args([lib.join("crt2.o"), lib.join("crtbegin.o")]).args(objects);
+        cmd.arg(lib.join("libc++.a")).arg(lib.join("libmingw32.a")).arg(&self.builtins);
+        for l in ["unwind", "moldname", "mingwex", "msvcrt", "advapi32", "shell32", "user32", "kernel32"] {
+            cmd.arg(lib.join(format!("lib{l}.a")));
+        }
+        cmd.arg(lib.join("crtend.o"));
+        run(&mut cmd);
+    }
+}
+
+/// Runs clang++ for MinGW on ARM64 on a program of the tests: its flags,
+/// then those of the library if there is one, then `args`.
+fn clang_mingw(mingw: Option<&Mingw>, src: &Path, args: &[&str]) {
+    let mut cmd = Command::new("clang++");
+    cmd.arg(format!("--target={MINGW}")).arg("-fno-stack-protector");
+    if let Some(m) = mingw {
+        cmd.args(m.flags());
+    }
+    cmd.args(flags_of(src)).arg(src).args(args);
+    run(&mut cmd);
+}
+
+/// The IR of a program by clang++ for MinGW on ARM64, imported as it is
+/// and optimized by RYVEX.
+fn import_mingw(mingw: Option<&Mingw>, dir: &TempDir, src: &Path, level: &str) -> Result<[Module; 2], String> {
+    let ll = dir.path("program.ll");
+    clang_mingw(mingw, src, &[level, "-S", "-emit-llvm", "-o", ll.to_str().unwrap()]);
+    let text = std::fs::read_to_string(&ll).unwrap();
+    Ok([imported(&text, false)?, imported(&text, true)?])
+}
+
+/// Every function of an object unwound by the simulator at each of its
+/// instructions; the number of instructions.
+fn walk_all(who: &str, functions: &[unwinding::Function]) -> Result<u32, String> {
+    let mut n = 0;
+    for f in functions {
+        n += unwinding::walk(f).map_err(|e| format!("{who}: {e}"))?.instructions;
+    }
+    Ok(n)
+}
+
+/// What the tests of the C++ programs counted.
+#[derive(Default, Debug)]
+struct Counts {
+    objects: usize,
+    handlers: usize,
+    compared: usize,
+    /// Handlers of RYVEX without its optimizer that clang++ does not write.
+    kept: usize,
+    instructions: u32,
+    linked: usize,
+}
+
+/// The functions of an object that have a handler, and its name.
+fn handled(all: &[unwinding::Function]) -> Vec<(String, String)> {
+    let mut h: Vec<(String, String)> =
+        all.iter().filter_map(|f| Some((f.name.clone(), f.handler()?.to_string()))).collect();
+    h.sort();
+    h
+}
+
+/// The objects of RYVEX for a module, imported as it is and optimized,
+/// against the object `who` (clang++ or rustc) wrote from the same IR:
+/// every function unwound by the simulator; the handler `personality` for
+/// the functions with landing pads and for no other; every call in the
+/// call-site table; without the optimizer, the same functions with a
+/// handler as `who`, and the same data for each. `link` links an object
+/// into an executable, when it can, whose handlers `llvm-readobj` must
+/// name.
+#[allow(clippy::too_many_arguments)]
+fn compare_objects(
+    who: &str,
+    personality: &str,
+    theirs: &[unwinding::Function],
+    modules: &[Module; 2],
+    dir: &TempDir,
+    stem: &str,
+    n: &mut Counts,
+    link: &dyn Fn(&Path, &Path) -> bool,
+) -> Result<(), String> {
+    if handled(theirs).is_empty() {
+        return Err(format!("{who} wrote no handler"));
+    }
+    let mut extra = vec![];
+    for (what, m) in [("", &modules[0]), ("-opt", &modules[1])] {
+        let obj = object(m);
+        let file = ryvex_codegen::write_object(&obj).map_err(|e| e.0)?;
+        let o = dir.write(&format!("{stem}{what}.obj"), &file);
+        read(&o);
+        let ours = unwinding::functions(&file);
+        if ours.len() != m.functions.len() {
+            return Err(format!("RYVEX{what}: {} entries for {} functions", ours.len(), m.functions.len()));
+        }
+        n.instructions += walk_all(&format!("RYVEX{what}"), &ours)?;
+        n.objects += 1;
+        // The handler for the functions with landing pads and for no other.
+        let landing = |f: &&ryvex_ir::Function| f.blocks.iter().any(|b| matches!(b.term, ryvex_ir::Term::Invoke(..)));
+        let mut want: Vec<(String, String)> =
+            m.functions.iter().filter(landing).map(|f| (f.name.clone(), personality.into())).collect();
+        want.sort();
+        let got = handled(&ours);
+        if got != want {
+            return Err(format!("RYVEX{what}: handlers {got:?}, want {want:?}"));
+        }
+        for f in &ours {
+            let unwinding::Info::Full(record) = &f.info else { continue };
+            if record.handler.is_none() {
+                continue;
+            }
+            n.handlers += 1;
+            let lsda = unwinding::lsda(record).map_err(|e| format!("RYVEX{what} {}: {e}", f.name))?;
+            let uncovered = unwinding::uncovered_calls(f, &lsda);
+            if !uncovered.is_empty() {
+                return Err(format!("RYVEX{what} {}: calls out of the call-site table at {uncovered:x?}", f.name));
+            }
+            // The functions of `who` are those of the module as imported.
+            if !what.is_empty() {
+                continue;
+            }
+            let theirs = theirs.iter().find(|t| t.name == f.name).ok_or(format!("{}: not in {who}'s", f.name))?;
+            // A landing pad that clang++ drops at -O0 and RYVEX keeps
+            // without its optimizer: that of a branch on
+            // `llvm.is.constant`, false for both (libc++'s `operator[]`).
+            // The optimized module must have no handler for it.
+            let their_record = match &theirs.info {
+                unwinding::Info::Full(r) if r.handler.is_some() => r,
+                _ => {
+                    extra.push(f.name.clone());
+                    n.kept += 1;
+                    continue;
+                }
+            };
+            let their_lsda = unwinding::lsda(their_record).map_err(|e| format!("{who} {}: {e}", f.name))?;
+            // The order of the type table is that of the first clauses of
+            // RYVEX, and LLVM takes those of each landing pad backwards:
+            // the same types, and the same clauses for each pad.
+            let sorted = |l: &unwinding::Lsda| {
+                let mut types = l.types.clone();
+                types.sort();
+                (l.encodings, types, l.pads.clone())
+            };
+            let (mine, other) = (sorted(&lsda), sorted(&their_lsda));
+            if mine != other {
+                return Err(format!("{}: the data of RYVEX {mine:?}, of {who} {other:?}", f.name));
+            }
+            n.compared += 1;
+        }
+        if what.is_empty() {
+            let kept: Vec<(String, String)> = got.iter().filter(|(f, _)| !extra.contains(f)).cloned().collect();
+            if kept != handled(theirs) {
+                return Err(format!("the functions with a handler: {got:?}, {who}: {:?}", handled(theirs)));
+            }
+        } else if let Some((f, _)) = got.iter().find(|(f, _)| extra.contains(f)) {
+            return Err(format!("RYVEX{what} {f}: a handler that {who} does not write"));
+        }
+        let exe = dir.path(&format!("{stem}{what}.exe"));
+        if link(&o, &exe) {
+            let printed = read(&exe);
+            let routines = printed.matches(&format!("Routine: {personality}")).count();
+            if routines < got.len() {
+                return Err(format!("RYVEX{what}: {routines} handlers in the executable for {}", got.len()));
+            }
+            n.linked += 1;
+        }
+    }
+    Ok(())
+}
+
+/// One program at one level: the object of clang++ and those of RYVEX, the
+/// language-specific data compared, every function unwound, the objects
+/// linked when the library is there.
+fn cpp_program(mingw: Option<&Mingw>, dir: &TempDir, src: &Path, level: &str, n: &mut Counts) -> Result<(), String> {
+    let name = src.file_stem().unwrap().to_string_lossy().into_owned();
+    let modules = import_mingw(mingw, dir, src, level)?;
+    let theirs_o = dir.path(&format!("{name}{level}-clang.o"));
+    clang_mingw(mingw, src, &[level, "-c", "-o", theirs_o.to_str().unwrap()]);
+    let theirs = unwinding::functions(&std::fs::read(&theirs_o).unwrap());
+    n.instructions += walk_all("clang++", &theirs)?;
+    if let Some(m) = mingw {
+        m.link(&[&theirs_o], &dir.path(&format!("{name}{level}-clang.exe")));
+    }
+    let link = |o: &Path, exe: &Path| match mingw {
+        Some(m) => {
+            m.link(&[o], exe);
+            true
+        }
+        None => false,
+    };
+    compare_objects("clang++", "__gxx_personality_seh0", &theirs, &modules, dir, &format!("{name}{level}"), n, &link)
+}
+
+/// The C++ programs that throw (`tests/cpp/exceptions`) for Windows on
+/// ARM64, with the conventions of MinGW, at `-O0` and `-O2`, RYVEX without
+/// and with its optimizer: the IR of `clang++ --target=aarch64-w64-mingw32`
+/// imported and compiled, its `.xdata` and `.pdata` compared with those of
+/// clang++'s object and walked by the simulator, and the objects linked by
+/// `lld-link` with libc++ when it is there. Without it, only `noheader.cpp`,
+/// which includes no header, is built, and nothing is linked. No program
+/// runs: no machine here runs Windows on ARM64.
+#[test]
+fn cpp_exceptions_for_windows_on_arm64() {
+    if !tools("C++ exceptions for Windows on ARM64", &["clang++", "lld-link", "llvm-readobj", "llvm-objdump"]) {
+        return;
+    }
+    let dir = TempDir::new("cpp");
+    let mingw = Mingw::find(&dir);
+    let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
+    let mut sources: Vec<PathBuf> = std::fs::read_dir(cpp_exceptions())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "cpp"))
+        .filter(|p| mingw.is_some() || p.ends_with("noheader.cpp"))
+        .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&only))
+        .collect();
+    sources.sort();
+    let mut n = Counts::default();
+    let mut failures = vec![];
+    for src in &sources {
+        let name = src.file_name().unwrap().to_string_lossy().into_owned();
+        for level in ["-O0", "-O2"] {
+            match cpp_program(mingw.as_ref(), &dir, src, level, &mut n) {
+                Ok(()) => eprintln!("ok   {name} {level}"),
+                Err(e) => {
+                    eprintln!("FAIL {name} {level}: {e}");
+                    failures.push(format!("{name} {level}: {e}"));
+                }
+            }
+        }
+    }
+    // A program in two objects, one of RYVEX and one of clang++, each way.
+    if let Some(mingw) = mingw.as_ref().filter(|_| "cross".contains(&only)) {
+        let (outer, inner) = (cpp_exceptions().join("cross/outer.cpp"), cpp_exceptions().join("cross/inner.cpp"));
+        for level in ["-O0", "-O2"] {
+            for (ours, theirs) in [(&outer, &inner), (&inner, &outer)] {
+                let stem = ours.file_stem().unwrap().to_string_lossy().into_owned();
+                let other = dir.path(&format!("{stem}{level}-other.o"));
+                clang_mingw(Some(mingw), theirs, &[level, "-c", "-o", other.to_str().unwrap()]);
+                let modules = import_mingw(Some(mingw), &dir, ours, level).unwrap();
+                for (what, m) in [("", &modules[0]), ("-opt", &modules[1])] {
+                    let file = ryvex_codegen::write_object(&object(m)).unwrap();
+                    walk_all(&format!("{stem}{level}{what}"), &unwinding::functions(&file)).unwrap();
+                    let o = dir.write(&format!("{stem}{level}{what}.obj"), file);
+                    mingw.link(&[&o, &other], &dir.path(&format!("{stem}{level}{what}.exe")));
+                    n.linked += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{n:?}");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    assert!(n.handlers > 0 && n.compared > 0, "{n:?}");
+    if mingw.is_some() && only.is_empty() {
+        assert_eq!(n.objects, 4 * sources.len(), "{n:?}");
+        assert_eq!(n.linked, n.objects + 8, "{n:?}");
+    }
+}
+
+/// The panics of Rust for Windows on ARM64 (`aarch64-pc-windows-gnullvm`,
+/// `-C panic=unwind`): rustc writes `invoke` and `landingpad` with
+/// `rust_eh_personality`, as for MinGW. The IR of `tests/rust/unwind.rs`
+/// at opt-level 0 and 2 is imported and compiled with and without the
+/// optimizer of RYVEX, and compared with the object rustc writes as the C++
+/// programs are with clang++'s; with the library of MinGW for ARM64, rustc
+/// links each object with `unwind_main.rs` and its standard library
+/// (`clang` with `lld` as linker). Nothing runs them. Skipped when rustc
+/// has not that target.
+#[test]
+fn rust_panics_for_windows_on_arm64() {
+    const RUST: &str = "aarch64-pc-windows-gnullvm";
+    if !tools("Rust panics for Windows on ARM64", &["rustc", "clang", "llvm-readobj", "llvm-objdump"]) {
+        return;
+    }
+    let libdir = Command::new("rustc").args(["--print", "target-libdir", "--target", RUST]).output();
+    let libdir = libdir.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if libdir.is_empty() || !Path::new(&libdir).is_dir() {
+        eprintln!("the Rust target {RUST} is not installed: skipped");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/rust");
+    let (library, main) = (src.join("unwind.rs"), src.join("unwind_main.rs"));
+    let dir = TempDir::new("rust");
+    let mingw = Mingw::find(&dir);
+    let mut n = Counts::default();
+    for level in ["0", "2"] {
+        let opt_level = format!("opt-level={level}");
+        let common =
+            ["--edition", "2024", "--target", RUST, "-C", "panic=unwind", "-C", &opt_level, "-C", "codegen-units=1"];
+        let emit = |kind: &str, out: &Path| {
+            let mut cmd = Command::new("rustc");
+            cmd.args(common).args(["--crate-type=lib", kind]).arg(&library).arg("-o").arg(out);
+            run(&mut cmd);
+        };
+        let (ll, theirs_o) = (dir.path(&format!("unwind{level}.ll")), dir.path(&format!("unwind{level}-rustc.o")));
+        emit("--emit=llvm-ir", &ll);
+        emit("--emit=obj", &theirs_o);
+        let text = std::fs::read_to_string(&ll).unwrap();
+        assert!(text.contains("personality ptr @rust_eh_personality") && !text.contains("cleanuppad"));
+        // `std::process::abort` is `__fastfail` on Windows, in inline
+        // assembly (`brk 0xF003`), which the importer refuses: it calls the
+        // `abort` of the C library here. No landing pad changes.
+        let fastfail = "asm sideeffect \"brk 0xF003\"";
+        let text: String = text
+            .lines()
+            .map(|l| if l.contains(fastfail) { "  call void @abort()" } else { l })
+            .chain(["declare void @abort()"])
+            .flat_map(|l| [l, "\n"])
+            .collect();
+        let modules = [imported(&text, false).unwrap(), imported(&text, true).unwrap()];
+        let theirs = unwinding::functions(&std::fs::read(&theirs_o).unwrap());
+        n.instructions += walk_all("rustc", &theirs).unwrap();
+        // rustc's driver of MinGW: clang, for that target, with lld, the
+        // library of MinGW as its root, compiler-rt and libunwind.
+        let link = |o: &Path, exe: &Path| {
+            let Some(m) = &mingw else { return false };
+            let clang = m.builtins.ancestors().nth(3).unwrap();
+            let mut cmd = Command::new("rustc");
+            cmd.args(common).args(["-C", "linker=clang"]);
+            for arg in [
+                format!("--target={MINGW}"),
+                format!("--sysroot={}", m.root.display()),
+                "-fuse-ld=lld".into(),
+                "-rtlib=compiler-rt".into(),
+                format!("-resource-dir={}", clang.display()),
+                o.display().to_string(),
+            ] {
+                cmd.arg("-C").arg(format!("link-arg={arg}"));
+            }
+            cmd.arg(&main).arg("-o").arg(exe);
+            run(&mut cmd);
+            true
+        };
+        if link(&theirs_o, &dir.path(&format!("unwind{level}-rustc.exe"))) {
+            n.linked += 1;
+        }
+        let stem = format!("unwind{level}");
+        compare_objects("rustc", "rust_eh_personality", &theirs, &modules, &dir, &stem, &mut n, &link)
+            .unwrap_or_else(|e| panic!("opt-level={level}: {e}"));
+    }
+    eprintln!("{n:?}");
+    assert!(n.handlers > 0 && n.compared > 0, "{n:?}");
+    if mingw.is_some() {
+        assert_eq!(n.linked, n.objects + 2, "{n:?}");
+    }
 }

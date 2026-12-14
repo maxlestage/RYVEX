@@ -50,15 +50,17 @@
 //! model are named in the index (`R_ARM_NONE`) so that a static link takes
 //! them from the library of the unwinder (`libgcc_eh.a`).
 //!
-//! Windows on x86-64 walks the stack with the unwinding information of
-//! each function (see `ryvex-x64`, module `win64`), not with these tables.
-//! For exceptions, it follows the model of GCC (MinGW): the information of
-//! a function with landing pads names a handler ([`windows_handler`],
+//! Windows on x86-64 and on ARM64 walks the stack with the unwinding
+//! information of each function (see `ryvex-x64`, module `win64`, and
+//! `ryvex-a64`, module `windows`), not with these tables. For exceptions,
+//! it follows the model of GCC (MinGW): the information of a function with
+//! landing pads names a handler ([`windows_handler`],
 //! `__gxx_personality_seh0` for C++), which the system calls as the
 //! exception goes through the function, and after it comes the
 //! language-specific data of the Itanium ABI ([`windows_lsda`]), the same
 //! but for its type table, which holds the addresses of the types (8 bytes,
-//! `absptr`) as clang writes it for `x86_64-w64-mingw32`.
+//! `absptr`) as clang writes it for `x86_64-w64-mingw32` and
+//! `aarch64-w64-mingw32`.
 //!
 //! macOS reads other tables, written by [`crate::macho_unwind`] from the
 //! same description of each function: an entry of compact unwinding
@@ -201,7 +203,7 @@ pub fn refuse(f: &Function, target: &str) -> Result<()> {
     if f.uses_unwind() {
         return Err(Error(format!(
             "@{}: unwinding is compiled for Linux on x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64, MIPS64, \
-             s390x, SPARC64, i686 and ARMv7, for Windows on x86-64 and for macOS, not for {target}",
+             s390x, SPARC64, i686 and ARMv7, for Windows on x86-64 and ARM64 and for macOS, not for {target}",
             f.name
         )));
     }
@@ -570,10 +572,10 @@ pub(crate) fn lsda(u: &Unwind, types: Types) -> (Vec<u8>, Vec<Reloc>) {
 }
 
 /// The language-specific data of a function with landing pads on Windows
-/// x86-64, that the unwinding information of the function carries after its
-/// handler (MinGW: [`windows_handler`]): the type table holds the addresses
-/// of the types themselves, 8 bytes each. The relocations count from the
-/// start of the data.
+/// (x86-64 and ARM64), that the unwinding information of the function
+/// carries after its handler (MinGW: [`windows_handler`]): the type table
+/// holds the addresses of the types themselves, 8 bytes each. The
+/// relocations count from the start of the data.
 pub fn windows_lsda(u: &Unwind) -> (Vec<u8>, Vec<Reloc>) {
     lsda(u, Types::Absolute)
 }

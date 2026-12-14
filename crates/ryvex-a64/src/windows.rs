@@ -46,9 +46,28 @@
 //! then `stp x29, x30, [sp, #-n]!` (or `sub sp`, then `stp x29, x30,
 //! [sp]`), `mov x29, sp`, and `sub sp` for the outgoing arguments. Every
 //! function has one epilogue, at its end, which every `ret` reaches: `mov
-//! sp, x29`, the same steps undone in the other order, `ret`. Exceptions
-//! are not compiled for Windows on ARM64 (see
-//! [`ryvex_codegen::unwind::refuse`]): no function has a handler.
+//! sp, x29`, the same steps undone in the other order, `ret`. That
+//! epilogue ends the function, so its codes are named in the header of the
+//! `.xdata` record (the `E` bit), as clang writes them for such a function.
+//!
+//! Exceptions follow the model of GCC, that of MinGW-w64, as on x86-64 (see
+//! `ryvex-x64`, module `win64`): the IR clang writes for
+//! `aarch64-w64-mingw32` (`invoke`, `landingpad`, the personality
+//! `__gxx_personality_seh0`), and that of rustc for
+//! `aarch64-pc-windows-gnullvm` (`rust_eh_personality`). A function with
+//! landing pads has the `.xdata` form with the `X` bit: after its codes come
+//! the address of that personality, which the system calls as its handler
+//! while it looks for who stops an exception and while it unwinds the
+//! frames, then the language-specific data of the Itanium ABI
+//! ([`ryvex_codegen::unwind::windows_lsda`]), which the handler gives the
+//! personality of the language. The packed form, which has no handler, is
+//! only for the functions without landing pads. The landing block receives
+//! the exception in x0 and the selector in x1, as on Linux; `_Unwind_Resume`
+//! takes the exception in x0. A call right before the epilogue needs no
+//! `nop` after it, unlike on x86-64: the system looks up the frame of a
+//! caller at its return address less 4, the call itself. A personality of
+//! DWARF (`__gxx_personality_v0`) is refused, as are the funclets of the
+//! Microsoft convention (`aarch64-pc-windows-msvc`), by the importer.
 
 use crate::Regs;
 use crate::inst::*;
@@ -57,7 +76,7 @@ use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc;
 use ryvex_codegen::windows as system;
 use ryvex_codegen::{Arch, CompiledFunction, Error, Object, Os, Result, coff, msvcrt, pe};
-use ryvex_ir::{Data, Function, Linkage, Module, Type};
+use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm, Type};
 use std::collections::HashSet;
 
 pub use crate::darwin::Variadic;
@@ -317,11 +336,35 @@ impl Shape {
     }
 }
 
+/// The handler of the exceptions that go through a function, and the data
+/// the system gives it: the language-specific data of the Itanium ABI, with
+/// its relocations.
+struct Handler<'a> {
+    personality: &'a str,
+    data: Vec<u8>,
+    relocs: Vec<Reloc>,
+}
+
+/// The flag of the header of a `.xdata` record: a handler follows the codes.
+const X: u32 = 1 << 20;
+/// The flag of the header of a `.xdata` record: the function has one
+/// epilogue, at its end, whose first code is named in the header.
+const E: u32 = 1 << 21;
+
 /// The `.xdata` record of a function: its length, one epilogue that starts
 /// `epilogue_at` bytes in, the codes of the prologue (from its last
 /// instruction), then those of the epilogue if they are not the end of
-/// them.
-fn xdata(length: u32, epilogue_at: u32, prologue: &[Step], epilogue: &[Step]) -> Result<Vec<u8>> {
+/// them; with a handler, its address (relative to the image) and its data.
+/// The epilogue ends the function: the header names its first code when
+/// that fits in its 5 bits, as clang does, and a scope says where it starts
+/// otherwise. The relocations are those of the handler and of its data.
+fn xdata(
+    length: u32,
+    epilogue_at: u32,
+    prologue: &[Step],
+    epilogue: &[Step],
+    handler: Option<&Handler>,
+) -> Result<(Vec<u8>, Vec<Reloc>)> {
     if length / 4 >= 1 << 18 {
         return Err(Error(format!("a function of {length} bytes: Windows describes none of 1 MiB or more")));
     }
@@ -340,12 +383,29 @@ fn xdata(length: u32, epilogue_at: u32, prologue: &[Step], epilogue: &[Step]) ->
     if words > 31 || index >= 1 << 10 {
         return Err(Error("a prologue too long for its unwind codes".into()));
     }
-    let header = (length / 4) | (1 << 22) | ((words as u32) << 27);
-    let scope = (epilogue_at / 4) | ((index as u32) << 22);
-    let mut out = header.to_le_bytes().to_vec();
-    out.extend_from_slice(&scope.to_le_bytes());
+    debug_assert_eq!(epilogue_at + 4 * epilogue.len() as u32, length, "the epilogue ends the function");
+    let mut header = (length / 4) | ((words as u32) << 27);
+    if handler.is_some() {
+        header |= X;
+    }
+    let mut out = vec![];
+    if index < 32 {
+        out.extend_from_slice(&(header | E | (index as u32) << 22).to_le_bytes());
+    } else {
+        let scope = (epilogue_at / 4) | ((index as u32) << 22);
+        out.extend_from_slice(&(header | 1 << 22).to_le_bytes());
+        out.extend_from_slice(&scope.to_le_bytes());
+    }
     out.extend_from_slice(&codes);
-    Ok(out)
+    let mut relocs = vec![];
+    if let Some(h) = handler {
+        let at = out.len() as u32;
+        relocs.push(Reloc { offset: at, symbol: h.personality.into(), addend: 0, form: RelocForm::ImageRel32 });
+        relocs.extend(h.relocs.iter().map(|r| Reloc { offset: at + 4 + r.offset, ..r.clone() }));
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&h.data);
+    }
+    Ok((out, relocs))
 }
 
 /// Compiles one function with the convention of Windows; gives with it the
@@ -354,7 +414,21 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for AArch64", f.name)));
     }
-    ryvex_codegen::unwind::refuse(f, "Windows on ARM64")?;
+    // Exceptions follow the model of MinGW: a handler of the system that
+    // reads the tables of the Itanium ABI.
+    let personality = match f.personality.as_deref() {
+        _ if !f.uses_unwind() => None,
+        Some(p) if ryvex_codegen::unwind::windows_handler(p) => Some(p),
+        Some(p) => {
+            return Err(Error(format!(
+                "@{}: the personality @{p} is not a handler of the exceptions of Windows: those of MinGW \
+                 (`__gxx_personality_seh0`, as clang --target=aarch64-w64-mingw32 writes them) are compiled, \
+                 not those of DWARF",
+                f.name
+            )));
+        }
+        None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
+    };
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "Windows on ARM64")?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     let prepared = Prepared::new(f);
@@ -403,6 +477,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     // epilogue after the last one.
     let placement = crate::Placement::of(&mut lowered.code.blocks);
     let (mut asm, _) = crate::assemble(&lowered.code.blocks, &placement, &frame, Some(blocks), |asm| {
+        asm.unwind = ryvex_codegen::unwind::Unwind::of(&prepared.func);
         for &(w, _) in &prologue {
             asm.w(w);
         }
@@ -413,12 +488,21 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         asm.w(w);
     }
     let length = asm.code.len() as u32;
-    let (prefix, bytes) = match shape.packed(length) {
-        Some(word) => (coff::PACKED_PREFIX, word.to_le_bytes().to_vec()),
-        None => (
-            coff::UNWIND_PREFIX,
-            xdata(length, epilogue_at, &prologue, &epilogue).map_err(|e| Error(format!("@{}: {e}", f.name)))?,
-        ),
+    // The calls and the landing blocks, for the handler: a function whose
+    // landing pads are all gone needs none.
+    let mut eh = std::mem::take(&mut asm.unwind);
+    eh.place_pads(&prepared.func, &prepared.order, &asm.block_at);
+    let handler = personality.filter(|_| !eh.pads.is_empty()).map(|personality| {
+        let (data, relocs) = ryvex_codegen::unwind::windows_lsda(&eh);
+        Handler { personality, data, relocs }
+    });
+    let (prefix, bytes, relocs) = match shape.packed(length).filter(|_| handler.is_none()) {
+        Some(word) => (coff::PACKED_PREFIX, word.to_le_bytes().to_vec(), vec![]),
+        None => {
+            let (bytes, relocs) = xdata(length, epilogue_at, &prologue, &epilogue, handler.as_ref())
+                .map_err(|e| Error(format!("@{}: {e}", f.name)))?;
+            (coff::UNWIND_PREFIX, bytes, relocs)
+        }
     };
     let info = Data {
         name: format!("{prefix}{}", f.name),
@@ -428,7 +512,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
         bytes,
         zeros: 0,
         section: None,
-        relocs: vec![],
+        relocs,
     };
     let compiled =
         CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
@@ -572,10 +656,12 @@ mod tests {
         assert_eq!(codes(&epilogue), [SET_FP, 0x83, 0xcc, 0x01, END]);
         // 10 instructions; RegI 2, CR 3, 48 bytes.
         assert_eq!(shape.packed(40), Some(1 | 10 << 2 | 2 << 16 | 3 << 21 | 3 << 23));
-        // The epilogue codes are those of the prologue, reversed: shared.
-        let x = xdata(40, 24, &prologue, &epilogue).unwrap();
-        assert_eq!(x[..8], [10, 0, 0x40, 0x10, 6, 0, 0, 0]);
-        assert_eq!(x[8..], [SET_FP, 0x83, 0xcc, 0x01, END, END, END, END]);
+        // The epilogue codes are those of the prologue, reversed: shared,
+        // the first one named in the header (`E`, index 0).
+        let (x, relocs) = xdata(40, 24, &prologue, &epilogue, None).unwrap();
+        assert_eq!(x[..4], [10, 0, 0x20, 0x10]);
+        assert_eq!(x[4..], [SET_FP, 0x83, 0xcc, 0x01, END, END, END, END]);
+        assert!(relocs.is_empty());
     }
 
     /// A function that saves x0 to x7 right below its arguments on the
@@ -637,10 +723,53 @@ mod tests {
         );
         assert_eq!(*words(&prologue).last().unwrap(), 0xd100_83ff);
         assert_eq!(codes(&epilogue), [SET_FP, 0x87, 0xd8, 0x03, 0xd0, 0x82, 0xcc, 0x05, END]);
-        let x = xdata(100, 60, &prologue, &epilogue).unwrap();
+        let (x, _) = xdata(84, 60, &prologue, &epilogue, None).unwrap();
         // The epilogue is the prologue without its `sub sp`: it starts one
-        // code in.
-        assert_eq!(u32::from_le_bytes(x[4..8].try_into().unwrap()), 15 | 1 << 22);
+        // code in. 21 instructions, 3 words of codes.
+        assert_eq!(u32::from_le_bytes(x[..4].try_into().unwrap()), 21 | E | 1 << 22 | 3 << 27);
+        assert_eq!(x[4..], [0x02, SET_FP, 0x87, 0xd8, 0x03, 0xd0, 0x82, 0xcc, 0x05, END, END, END]);
+    }
+
+    /// A function with landing pads: the `X` bit, then after the codes the
+    /// address of the handler and the language-specific data, whose
+    /// relocations follow it.
+    #[test]
+    fn a_handler_follows_the_codes() {
+        let shape = Shape { ints: 2, floats: 0, saved: 16, locals: 32, outgoing: 0, home: 0 };
+        let (prologue, epilogue) = shape.steps().unwrap();
+        let reloc = Reloc { offset: 4, symbol: "_ZTIi".into(), addend: 0, form: RelocForm::Abs64 };
+        let data = vec![0xff, 0, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let handler = Handler { personality: "__gxx_personality_seh0", data: data.clone(), relocs: vec![reloc] };
+        let (x, relocs) = xdata(40, 24, &prologue, &epilogue, Some(&handler)).unwrap();
+        assert_eq!(x[..4], [10, 0, 0x30, 0x10]);
+        assert_eq!(x[4..12], [SET_FP, 0x83, 0xcc, 0x01, END, END, END, END]);
+        assert_eq!(x[12..16], [0; 4]);
+        assert_eq!(x[16..], data);
+        let at: Vec<(u32, &str, RelocForm)> = relocs.iter().map(|r| (r.offset, r.symbol.as_str(), r.form)).collect();
+        assert_eq!(at, [(12, "__gxx_personality_seh0", RelocForm::ImageRel32), (20, "_ZTIi", RelocForm::Abs64)]);
+    }
+
+    /// An epilogue whose first code is too far for the 5 bits of the header
+    /// has a scope: where it starts, and its first code.
+    #[test]
+    fn a_far_epilogue_has_a_scope() {
+        // A probed frame of 16 MiB and many registers: the codes of the
+        // prologue end with the `nop`s of the probe, which the epilogue
+        // does not have.
+        let shape = Shape { ints: 10, floats: 8, saved: 144, locals: 16 << 20, outgoing: 0, home: 0 };
+        let (prologue, epilogue) = shape.steps().unwrap();
+        let length = 4 * (prologue.len() + epilogue.len()) as u32;
+        let epilogue_at = 4 * prologue.len() as u32;
+        let (x, _) = xdata(length, epilogue_at, &prologue, &epilogue, None).unwrap();
+        let header = u32::from_le_bytes(x[..4].try_into().unwrap());
+        assert_eq!(header & (E | X), 0);
+        assert_eq!(header >> 22 & 31, 1, "one epilogue scope");
+        let scope = u32::from_le_bytes(x[4..8].try_into().unwrap());
+        assert_eq!(scope & 0x3ffff, epilogue_at / 4);
+        let index = (scope >> 22) as usize;
+        assert!(index >= 32);
+        let codes: Vec<u8> = epilogue.iter().flat_map(|s| s.1.clone()).collect();
+        assert_eq!(x[8 + index..8 + index + codes.len()], codes);
     }
 
     /// A frame of a page or more reads its pages first; a large one moves

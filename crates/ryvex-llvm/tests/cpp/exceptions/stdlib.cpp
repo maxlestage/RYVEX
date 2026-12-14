@@ -1,5 +1,6 @@
 // The exceptions of the standard library, its containers and its strings.
 #include <cstdio>
+#include <exception>
 #include <map>
 #include <memory>
 #include <stdexcept>

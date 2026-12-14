@@ -66,12 +66,14 @@
 //! unwinder of the system reads (on ARMv7, those of the exception handling
 //! ABI of ARM); those for macOS on x86-64 and arm64, the tables of Mach-O
 //! (`__compact_unwind`, `__gcc_except_tab`, the personality through the
-//! global offset table). On Windows x86-64, the exceptions are those of MinGW
-//! (`x86_64-w64-mingw32`, personality `__gxx_personality_seh0`): the
-//! unwinding information of a function names that handler, which reads the
-//! tables of the Itanium ABI that follow it. The funclets of the Microsoft
-//! convention (`catchswitch`, `catchpad`, `cleanuppad`..., which clang
-//! writes for `x86_64-pc-windows-msvc`) are refused.
+//! global offset table). On Windows x86-64 and ARM64, the exceptions are
+//! those of MinGW (`x86_64-w64-mingw32` and `aarch64-w64-mingw32`,
+//! personality `__gxx_personality_seh0`; `rust_eh_personality` for rustc's
+//! `*-windows-gnu*` targets): the unwinding information of a function names
+//! that handler, which reads the tables of the Itanium ABI that follow it.
+//! The funclets of the Microsoft convention (`catchswitch`, `catchpad`,
+//! `cleanuppad`..., which clang writes for `x86_64-pc-windows-msvc` and
+//! `aarch64-pc-windows-msvc`) are refused.
 //!
 //! An `alloca` of a size known only when the program runs takes its memory
 //! from `malloc`, and gives it back at `llvm.stackrestore` and when its

@@ -12,9 +12,16 @@
 //!   immediate;
 //! - the same programs, as COFF objects and as executables linked by RYVEX,
 //!   are read by `llvm-readobj` and `llvm-objdump`, and the objects linked
-//!   by `lld-link` with an entry compiled by clang.
+//!   by `lld-link` with an entry compiled by clang;
+//! - every function of these programs, and of a module whose calls unwind
+//!   to landing blocks (with the handler of MinGW), is unwound at each of
+//!   its instructions by a simulator of the unwinder of the system, which
+//!   needs no tool: the frame comes back as it was at the entry.
 //!
 //! The tests are skipped, with a message, when a tool is missing.
+
+#[path = "../../ryvex-codegen/tests/common/windows_arm64.rs"]
+mod unwinding;
 
 use ryvex_codegen::{Arch, Backend, Object, Os, coff, elf, windows};
 use ryvex_ir::{interp, parse, verify};
@@ -321,4 +328,124 @@ fn objects_and_executables_are_read_and_linked_by_llvm() {
     }
     // Both kinds of information are written.
     assert!(seen.0 > 0 && seen.1 > 0, "{seen:?}");
+}
+
+/// Every function of the programs, its frame unwound at each of its
+/// instructions by the simulator: from the prologue, the body (where it
+/// calls) and the epilogue, sp, x19 to x30 and d8 to d15 come back as they
+/// were at the entry. The frames of a page and more, whose prologue probes
+/// the pages first, are among them, and those that save the registers of
+/// the arguments.
+#[test]
+fn every_frame_unwinds_at_every_instruction() {
+    let (mut functions, mut instructions, mut packed) = (0, 0, 0);
+    for (name, text) in programs() {
+        let m = parse::module(&text).unwrap();
+        let file = ryvex_codegen::write_object(&object(&m)).unwrap();
+        let all = unwinding::functions(&file);
+        assert_eq!(all.len(), m.functions.len() + 1, "{name}: an entry per function, and the runtime");
+        for f in &all {
+            let walked = unwinding::walk(f).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(f.handler().is_none(), "{name}: {} has a handler", f.name);
+            functions += 1;
+            instructions += walked.instructions;
+            packed += matches!(f.info, unwinding::Info::Packed(_)) as usize;
+        }
+    }
+    assert!(packed > 0 && packed < functions, "{packed} of {functions} packed");
+    eprintln!("{functions} functions unwound at each of their {instructions} instructions");
+}
+
+/// Calls that unwind to landing blocks, with the personality of MinGW: the
+/// functions with landing pads have a record in `.xdata` with the handler
+/// (`X`), the others may stay packed; the language-specific data after the
+/// handler gives each call its landing pad and the clauses of each, and
+/// every frame unwinds at each instruction, the handler given in the body
+/// alone. The personality of DWARF is refused.
+#[test]
+fn landing_pads_have_a_handler_and_its_data() {
+    let text = include_str!("../../ryvex-ir/tests/unwind.ry-ir");
+    let m = parse::module(text).unwrap();
+    let e = ryvex_a64::windows::compile(&m, &ryvex_a64::windows::variadic()).map(|_| ()).unwrap_err();
+    assert!(e.0.contains("the personality @__gxx_personality_v0 is not a handler of the exceptions of Windows"), "{e}");
+    let m = parse::module(&text.replace("__gxx_personality_v0", "__gxx_personality_seh0")).unwrap();
+    verify::module(&m).unwrap();
+    let obj = object(&m);
+    let file = ryvex_codegen::write_object(&obj).unwrap();
+    let all = unwinding::functions(&file);
+    let handled: Vec<&str> = all.iter().filter(|f| f.handler().is_some()).map(|f| f.name.as_str()).collect();
+    assert_eq!(handled, ["guarded", "main"]);
+    for f in &all {
+        let walked = unwinding::walk(f).unwrap_or_else(|e| panic!("{e}"));
+        let unwinding::Info::Full(record) = &f.info else {
+            assert!(f.handler().is_none());
+            continue;
+        };
+        let Some(handler) = &record.handler else { continue };
+        assert_eq!(handler, "__gxx_personality_seh0");
+        assert!(walked.calls >= 2, "{}: {walked:?}", f.name);
+        let lsda = unwinding::lsda(record).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+        assert_eq!(lsda.encodings, (0xff, if f.name == "main" { 0xff } else { 0 }, 1), "{}", f.name);
+        assert!(unwinding::uncovered_calls(f, &lsda).is_empty(), "{}: {lsda:?}", f.name);
+        let pads: Vec<Vec<&str>> = lsda.pads.iter().map(|p| p.iter().map(String::as_str).collect()).collect();
+        if f.name == "guarded" {
+            assert_eq!(lsda.types, [Some("_ZTIi".to_string()), None, Some("_ZTId".to_string())]);
+            assert_eq!(
+                pads,
+                [
+                    vec!["catch _ZTId", "filter [_ZTIi, _ZTId]", "filter []", "cleanup"],
+                    vec!["catch _ZTIi", "catch ..."],
+                ]
+            );
+        } else {
+            assert_eq!(pads, [vec!["cleanup"]]);
+        }
+    }
+    // The same object for the tools of LLVM, and for `lld-link`: the handler
+    // is a symbol of another object.
+    if tools("landing pads for llvm-readobj", &["llvm-readobj", "llvm-objdump"]) {
+        let dir = TempDir::new("handler");
+        let printed = read(&dir.write("unwind.obj", &file));
+        assert_eq!(printed.matches("Routine: __gxx_personality_seh0").count(), 2, "{printed}");
+    }
+}
+
+/// The simulator finds codes that do not say what the prologue does: each
+/// code of each record of `.xdata` changed in turn (another register,
+/// another offset, another size) makes some instruction unwind wrong, and
+/// so does a packed entry that says another frame.
+#[test]
+fn the_simulator_finds_wrong_codes() {
+    let m = parse::module(&with_print(include_str!("frames.ry-ir"))).unwrap();
+    let file = ryvex_codegen::write_object(&object(&m)).unwrap();
+    let (mut changed, mut found) = (0, 0);
+    for f in unwinding::functions(&file) {
+        match &f.info {
+            unwinding::Info::Full(record) => {
+                for at in 0..record.codes.len() {
+                    if record.codes[at] == 0xe4 {
+                        break;
+                    }
+                    for bit in [0, 1, 6] {
+                        let mut wrong = f.clone();
+                        let unwinding::Info::Full(r) = &mut wrong.info else { unreachable!() };
+                        r.codes[at] ^= 1 << bit;
+                        changed += 1;
+                        found += unwinding::walk(&wrong).is_err() as usize;
+                    }
+                }
+            }
+            unwinding::Info::Packed(word) => {
+                // Another number of registers, another size of the frame.
+                for bit in [16, 23, 24] {
+                    let mut wrong = f.clone();
+                    wrong.info = unwinding::Info::Packed(word ^ 1 << bit);
+                    changed += 1;
+                    found += unwinding::walk(&wrong).is_err() as usize;
+                }
+            }
+        }
+    }
+    eprintln!("{found} of {changed} changes found");
+    assert!(changed > 20 && found * 10 >= changed * 9, "{found} of {changed} changes found");
 }
