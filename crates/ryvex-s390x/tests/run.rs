@@ -1573,7 +1573,7 @@ b0:
 /// Compiles `c.c` of a directory into `c.o` with a C compiler that knows
 /// the target, among those installed; false when none does.
 fn compile_c(dir: &TempDir, more: &[&str]) -> bool {
-    let args = ["--target=s390x-linux-gnu", "-O1", "-ffreestanding", "-c", "c.c", "-o", "c.o"];
+    let args = ["--target=s390x-linux-gnu", "-march=z196", "-O1", "-ffreestanding", "-c", "c.c", "-o", "c.o"];
     ["clang", "clang-21", "clang-20", "clang-19", "clang-18", "clang-17"]
         .into_iter()
         .any(|c| Command::new(c).current_dir(&dir.0).args(args).args(more).output().is_ok_and(|o| o.status.success()))

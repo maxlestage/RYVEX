@@ -251,7 +251,10 @@ const TARGETS: [Target; 13] = [
         big_endian: true,
         ..target("powerpc64-linux-gnuabielfv2", &["--target=powerpc64-linux-gnu", "-mabi=elfv2"], "qemu-ppc64")
     },
-    Target { big_endian: true, ..target("s390x-linux-gnu", &["--target=s390x-linux-gnu"], "qemu-s390x") },
+    Target {
+        big_endian: true,
+        ..target("s390x-linux-gnu", &["--target=s390x-linux-gnu", "-march=z196"], "qemu-s390x")
+    },
     target(
         "mips64el-linux-gnuabi64",
         &["--target=mips64el-linux-gnuabi64", "-fno-pic", "-mno-abicalls"],

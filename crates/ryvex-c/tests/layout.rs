@@ -764,7 +764,9 @@ fn linux_on_mips64() {
 
 #[test]
 fn linux_on_s390x() {
-    check("s390x-linux", "s390x-unknown-linux-gnu");
+    // The z196 of RYVEX: a clang that assumes the vector facility aligns
+    // vectors on 8 bytes.
+    check_with("s390x-linux", "s390x-unknown-linux-gnu", &["-march=z196"]);
 }
 
 /// The ELFv2 convention and the `long double` of 64 bits of musl, which the

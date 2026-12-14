@@ -344,7 +344,8 @@ const MIPS64EL: Bare =
     Bare { arch: Arch::Mips64el, clang: &["--target=mips64el-unknown-linux-gnuabi64"], qemu: "qemu-mips64el" };
 const MIPS64: Bare =
     Bare { arch: Arch::Mips64, clang: &["--target=mips64-unknown-linux-gnuabi64"], qemu: "qemu-mips64" };
-const S390X: Bare = Bare { arch: Arch::S390x, clang: &["--target=s390x-unknown-linux-gnu"], qemu: "qemu-s390x" };
+const S390X: Bare =
+    Bare { arch: Arch::S390x, clang: &["--target=s390x-unknown-linux-gnu", "-march=z196"], qemu: "qemu-s390x" };
 // x86-64 itself, which runs its programs: static ones, as for the others.
 const X86_64: Bare = Bare { arch: Arch::X86_64, clang: &["--target=x86_64-linux-gnu"], qemu: "qemu-x86_64" };
 // The base ISAs RYVEX generates code for, as in `check_cross`.
