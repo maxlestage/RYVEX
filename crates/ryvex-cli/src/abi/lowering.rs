@@ -331,7 +331,9 @@ fn function(ir: &str, name: &str) -> Option<(LType, String, Vec<Param>)> {
 /// them too, an array of `fp128` in the IR); on RISC-V 32 by the address
 /// of a copy, and a result through a hidden address. The 80 bits of x87
 /// are one `x86_fp80`, which the backend puts on the stack, and returns in
-/// st0.
+/// st0. A vector the IR keeps a vector is in a vector register on x86-64
+/// and AArch64 (ryvex-c gives one of 16 bytes as two `f64`), and passed by
+/// the address of a copy on Windows on x86-64.
 pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Option<(Vec<Shape>, Shape)> {
     let (sparc, i386) = (conv == Conv::V9, conv == Conv::I386);
     let quad = if matches!(conv, Conv::N64 | Conv::V9 | Conv::Aapcs64) { Kind::Float } else { Kind::Int };
@@ -394,7 +396,20 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
             [] => Shape::Nothing,
             [p] if p.ty == LType::Ptr && p.attributes.contains("byval(") => Shape::StackCopy,
             _ if i386 && c.is_record() => Shape::StackCopy,
-            [p] if p.ty == LType::Ptr && (c.is_record() || c.is_int128()) => Shape::Reference,
+            [p] if p.ty == LType::Ptr && (c.is_record() || c.is_int128() || c.is_vector()) => Shape::Reference,
+            // A vector the IR keeps a vector: in a vector register, which
+            // ryvex-c gives as the `f64` of each doubleword.
+            [p] if c.is_vector() && in_vector_register(&p.ty, conv) => vector_values(&p.ty, &named),
+            // Windows on x86-64: the backend passes a vector of the IR by
+            // the address of a copy, but one of a lone element, which is
+            // that element.
+            [p] if c.is_vector() && conv == Conv::Win64 => match &p.ty {
+                LType::Vector(1, e) => {
+                    Shape::Values(vec![if matches!(**e, LType::Float(_)) { Kind::Float } else { Kind::Int }])
+                }
+                LType::Vector(..) => Shape::Reference,
+                _ => Shape::Values(values_of(std::slice::from_ref(&p.ty), c, types, &named, false)),
+            },
             // An `__int128` is one `i128` of the IR, which the backend
             // passes as its two doublewords.
             [p] if p.ty == LType::Int(128) => Shape::Values(vec![Kind::Int; 2]),
@@ -414,6 +429,13 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
             {
                 Shape::Values(vec![quad; 2])
             }
+            // MIPS64: the same doubleword before a vector aligned to 16.
+            [pad, ps @ ..]
+                if conv == Conv::N64 && c.is_vector() && pad.ty == LType::Int(64) && !pad.name.starts_with("%a") =>
+            {
+                let parts: Vec<LType> = ps.iter().map(|p| p.ty.clone()).collect();
+                Shape::Values(values_of(&parts, c, types, &named, false))
+            }
             ps => {
                 let by_word = sparc && ps.iter().any(|p| p.attributes.contains("inreg"));
                 let parts: Vec<LType> = ps.iter().map(|p| p.ty.clone()).collect();
@@ -432,6 +454,16 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
         // vector of the IR, which ryvex-c gives as the two `f64` of its
         // doublewords.
         Shape::Values(vec![Kind::Float; 2])
+    } else if sig.ret.is_vector()
+        && conv == Conv::Win64
+        && matches!(&ret, LType::Vector(1, e) if matches!(**e, LType::Int(_)))
+    {
+        // Windows on x86-64: a vector of a lone integer is that integer.
+        Shape::Values(vec![Kind::Int])
+    } else if sig.ret.is_vector()
+        && (in_vector_register(&ret, conv) || conv == Conv::Win64 && matches!(ret, LType::Vector(..)))
+    {
+        vector_values(&ret, &named)
     } else if ret == LType::Float(10) && types.x87 {
         Shape::St0
     } else if ret == LType::Float(16) && types.quad && conv == Conv::Ilp32d {
@@ -445,6 +477,20 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
         Shape::Values(halves(values_of(parts, &sig.ret, types, &named, by_word), parts))
     };
     Some((shapes, result))
+}
+
+/// Whether a value of the IR is a vector that the backend of the target
+/// passes in a vector register: x86-64 System V and AArch64 (Windows on
+/// x86-64 returns one there, and passes one by reference).
+fn in_vector_register(t: &LType, conv: Conv) -> bool {
+    matches!(t, LType::Vector(..)) && matches!(conv, Conv::SysV | Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64)
+}
+
+/// A vector of the IR in a vector register: one float value for each
+/// doubleword (one for a smaller vector).
+fn vector_values(t: &LType, named: &HashMap<String, LType>) -> Shape {
+    let size = layout(t, named).0;
+    Shape::Values(vec![Kind::Float; size.div_ceil(8) as usize])
 }
 
 fn kinds(values: impl Iterator<Item = T>) -> Shape {
@@ -511,6 +557,23 @@ pub fn ryvex_shapes(sig: &Signature, conv: Conv, types: &Types) -> Option<(Vec<S
                 let need_f = values.iter().filter(|t| t.is_float()).count();
                 let need_i = values.len() - need_f;
                 let fits = need_i <= ints && need_f <= floats;
+                // A vector of 16 bytes takes one register, and stays a
+                // value of the IR, which the backend puts on the stack when
+                // no register is left. A smaller one without the registers
+                // it wants is a copy on the stack, or, when no integer
+                // register is left, the integer of its bytes.
+                if t.is_vector() {
+                    if abi::quad_members(t, conv, types) > 0 {
+                        floats -= floats.min(1);
+                        return shape_of(c);
+                    }
+                    if fits {
+                        ints -= need_i;
+                        floats -= need_f;
+                        return shape_of(c);
+                    }
+                    return if ints == 0 { Shape::Values(vec![Kind::Int]) } else { Shape::StackCopy };
+                }
                 let none_left = (need_i == 0 || ints == 0) && (need_f == 0 || floats == 0);
                 // An `__int128` that finds no two registers is on the
                 // stack as its two doublewords, as the `i128` of clang, and

@@ -175,6 +175,74 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
     })
 }
 
+/// The function that calls the function in rdi with the registers and
+/// the stack an image in memory, at rsi, has ([`ryvex_codegen::sysv`]):
+/// rdi to r9, the whole 128 bits of xmm0 to xmm7, then the words of the
+/// stack, and `al` set to 8. What the function returns is written back
+/// into the image: rax and rdx at its start, xmm0 and xmm1 in their own
+/// places. That is how a frontend passes a vector of 16 bytes whole in a
+/// register of SSE, which the IR does not say of a call.
+pub fn sysv_call() -> CompiledFunction {
+    let mut c = vec![
+        0x55, // push rbp
+        0x48, 0x89, 0xe5, // mov rbp, rsp
+        0x53, // push rbx
+        0x48, 0x83, 0xec, 0x08, // sub rsp, 8
+        0x48, 0x89, 0xf3, // mov rbx, rsi: the image
+        0x49, 0x89, 0xfb, // mov r11, rdi: the function
+        0x48, 0x8b, 0x4b, 0x30, // mov rcx, [rbx + 48]: the bytes of the stack
+        0x48, 0x29, 0xcc, // sub rsp, rcx
+        0x31, 0xc0, // xor eax, eax
+        // The words of the stack, 8 bytes at a time.
+        0x48, 0x39, 0xc8, // cmp rax, rcx
+        0x73, 0x12, // jae 18 bytes further
+        0x48, 0x8b, 0x94, 0x03, 0xc0, 0x00, 0x00, 0x00, // mov rdx, [rbx + rax + 192]
+        0x48, 0x89, 0x14, 0x04, // mov [rsp + rax], rdx
+        0x48, 0x83, 0xc0, 0x08, // add rax, 8
+        0xeb, 0xe9, // jmp 23 bytes back
+    ];
+    // movups xmm0 to xmm7, [rbx + 64 + 16 * k]
+    for k in 0..8u8 {
+        let off = 64 + 16 * u32::from(k);
+        if off < 128 {
+            c.extend([0x0f, 0x10, 0x43 | (k << 3), off as u8]);
+        } else {
+            c.extend([0x0f, 0x10, 0x83 | (k << 3)]);
+            c.extend(off.to_le_bytes());
+        }
+    }
+    c.extend([
+        0x48, 0x8b, 0x3b, // mov rdi, [rbx]
+        0x48, 0x8b, 0x73, 0x08, // mov rsi, [rbx + 8]
+        0x48, 0x8b, 0x53, 0x10, // mov rdx, [rbx + 16]
+        0x48, 0x8b, 0x4b, 0x18, // mov rcx, [rbx + 24]
+        0x4c, 0x8b, 0x43, 0x20, // mov r8, [rbx + 32]
+        0x4c, 0x8b, 0x4b, 0x28, // mov r9, [rbx + 40]
+        0xb8, 0x08, 0x00, 0x00, 0x00, // mov eax, 8
+        0x41, 0xff, 0xd3, // call r11
+        0x48, 0x89, 0x03, // mov [rbx], rax
+        0x48, 0x89, 0x53, 0x08, // mov [rbx + 8], rdx
+        0x0f, 0x11, 0x43, 0x40, // movups [rbx + 64], xmm0
+        0x0f, 0x11, 0x4b, 0x50, // movups [rbx + 80], xmm1
+        0x48, 0x8b, 0x5d, 0xf8, // mov rbx, [rbp - 8]
+        0xc9, // leave
+        RET,
+    ]);
+    function(ryvex_codegen::sysv::CALL, c)
+}
+
+/// Whether a function of `module` calls [`sysv_call`] and the module does
+/// not define it: the object then gets it.
+pub fn needs_sysv_call(module: &ryvex_ir::Module) -> bool {
+    !module.defines(ryvex_codegen::sysv::CALL)
+        && module.functions.iter().any(|f| {
+            f.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|&v| matches!(f.inst(v), ryvex_ir::Inst::Call(name, ..) if name == ryvex_codegen::sysv::CALL))
+        })
+}
+
 /// Adds to `obj` the functions of [`ryvex_codegen::threads`] that
 /// `module` calls.
 pub fn add_needed(module: &ryvex_ir::Module, obj: &mut ryvex_codegen::Object) -> Result<()> {
@@ -215,6 +283,18 @@ mod tests {
         assert_eq!(code("__ryvex_thread_self"), [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0, RET]);
         assert!(helper("__ryvex_thread_other").is_none());
         assert!(helper("__ryvex_atomic_load_3").is_none());
+    }
+
+    /// The bytes llvm-mc gives for the instructions of [`sysv_call`].
+    #[test]
+    fn the_call_through_an_image() {
+        let hex = "554889e5534883ec084889f34989fb488b4b304829cc31c04839c87312488b9403c0000000488914044883c008ebe9\
+                   0f1043400f104b500f1053600f105b700f10a3800000000f10ab900000000f10b3a00000000f10bbb0000000\
+                   488b3b488b7308488b5310488b4b184c8b43204c8b4b28b80800000041ffd3488903488953080f1143400f114b50\
+                   488b5df8c9c3";
+        let want: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(sysv_call().code, want);
     }
 
     #[test]

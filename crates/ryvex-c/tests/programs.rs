@@ -307,6 +307,59 @@ fn linked_with_a_library_compiled_by_cc() {
     }
 }
 
+/// glibc's `<link.h>` declares the registers the dynamic linker gives an
+/// audit module as vectors of GCC: by `vector_size` for GCC 4 and later,
+/// by the vector mode `V4SF` for the others, ryvex-c among them. The
+/// program, compiled by ryvex-c and linked by `cc`, prints the layout of
+/// those structures and calls `dl_iterate_phdr`, as the program of `cc`.
+#[test]
+fn the_vectors_of_link_h_have_the_layout_of_gcc() {
+    if Arch::host() != Some(Arch::X86_64) || !works("cc", &["--version"]) {
+        eprintln!("skipped: needs an x86-64 host with cc");
+        return;
+    }
+    let dir = TempDir::new("link-h");
+    let src = dir.path("link.c");
+    std::fs::write(
+        &src,
+        r#"#define _GNU_SOURCE
+#include <link.h>
+#include <stddef.h>
+#include <stdio.h>
+
+static int count(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    *(int *)data += info->dlpi_phnum > 0;
+    return 0;
+}
+
+int main(void) {
+    int n = 0;
+    dl_iterate_phdr(count, &n);
+    La_x86_64_regs regs = {0};
+    regs.lr_xmm[3][2] = 1.5f;
+    printf("%d %zu %zu %zu %zu %zu\n", n > 0, sizeof(La_x86_64_regs), sizeof(La_x86_64_xmm),
+           _Alignof(La_x86_64_xmm), offsetof(La_x86_64_regs, lr_vector), sizeof(La_x86_64_retval));
+    printf("%g %zu\n", (double)regs.lr_xmm[3][2], sizeof(La_x86_64_vector));
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let p = Program { path: src, name: "link".into(), reference: "cc" };
+    let want = reference(&p, &dir).unwrap();
+    assert!(want.0.starts_with("1 768 16 16 "), "{want:?}");
+    for (level, lname) in LEVELS {
+        let m = compile(&p, Arch::X86_64, level).unwrap_or_else(|e| panic!("{e}"));
+        let obj = ryvex_x64::X64.compile(&m).unwrap();
+        let o = dir.path(&format!("link.{lname}.o"));
+        std::fs::write(&o, elf::write_object(&obj).unwrap()).unwrap();
+        let exe = dir.path(&format!("link.{lname}"));
+        run_tool("cc", &["-no-pie", o.to_str().unwrap(), "-o", exe.to_str().unwrap()]).unwrap();
+        compare(lname, &run_exe(None, &exe).unwrap(), &want).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
 /// `ryvex-llvm/tests/linked/results.c`, compiled by ryvex-c for AArch64,
 /// linked by `ld.lld` with `results_library.c` compiled by clang: structures
 /// larger than 16 bytes returned across the two modules, whose address goes

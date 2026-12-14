@@ -1402,6 +1402,8 @@ impl TypeTable<'_> {
             CType::Array(of, count) => dw::Type::Array { of: self.of(of), count: *count },
             // An array of variable length: its length is not described.
             CType::Vla(of, _) => dw::Type::Array { of: self.of(of), count: None },
+            // A vector: the array of its elements.
+            CType::Vector(of, count, _) => dw::Type::Array { of: self.of(of), count: Some(u64::from(*count)) },
             CType::Func(f) => {
                 let ret = (!f.ret.is_void()).then(|| self.of(&f.ret));
                 let params = f.params.iter().map(|p| self.of(p)).collect();

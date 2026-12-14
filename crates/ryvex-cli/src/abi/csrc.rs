@@ -79,6 +79,7 @@ impl Writer<'_> {
             Type::Double(true) if self.types.quad => "long double".into(),
             Type::Double(_) => "double".into(),
             Type::Record(id) => self.record_name(*id),
+            Type::Vector(e, _, _) => format!("{} __attribute__((vector_size({})))", self.base(e), self.types.size(t)),
             _ => "int".into(),
         }
     }
@@ -255,6 +256,12 @@ impl Writer<'_> {
             Type::Array(e, n) => {
                 for i in 0..n.unwrap_or(0).min(64) {
                     self.leaves(e, &format!("{path}[{i}]"), out);
+                }
+            }
+            // A vector: each element, by its subscript.
+            Type::Vector(e, n, _) => {
+                for i in 0..*n {
+                    out.push(Leaf { path: format!("{path}[{i}]"), ty: (**e).clone(), width: None });
                 }
             }
             Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_) => {

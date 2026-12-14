@@ -30,6 +30,13 @@
 //! `__int128` those of libgcc (`__floattixf`, `__fixxfti`...), as clang
 //! calls them. Its result is in st0: see [`abi::Class::X87`].
 //!
+//! A vector of GCC and clang (`__attribute__((vector_size(n)))`) is
+//! handled by address, as a structure is: each operation reads the elements
+//! of its operands one by one and writes those of its result in a slot of
+//! the frame ([`FnGen::expr_vector`]). Elements narrower than `int` are
+//! computed in `int` and truncated, which wraps as the operation of their
+//! width does.
+//!
 //! An access of a `volatile` object is a call of a small function of the
 //! module that does it and is never inlined ([`Access`]): the optimizer
 //! knows nothing of what a call reads and writes, so it neither removes one,
@@ -1839,6 +1846,14 @@ impl<'a> FnGen<'a> {
     /// save areas `va_start` points into.
     fn variadic_entry(&mut self, sig: &abi::Sig, incoming: &[Value]) -> Result<()> {
         let def = self.def;
+        if self.conv == Conv::SysV
+            && def.ty.params.iter().chain([&def.ty.ret]).any(|t| abi::quad_members(t, self.conv, self.types) > 0)
+        {
+            return err(
+                def.loc,
+                "a function with variable arguments that has a vector of 16 bytes for a parameter or its result is not supported on x86-64",
+            );
+        }
         let stack = self.push(Inst::StackArgs(0), Some(T::Ptr));
         self.in_stack = Some(stack);
         let mut slots = abi::Slots::new(self.conv);
@@ -2587,7 +2602,7 @@ impl<'a> FnGen<'a> {
                 self.init_object(base, &ty, init)?;
                 plain(base)
             }
-            _ if e.ty.is_record() => {
+            _ if e.ty.is_aggregate_value() => {
                 let a = self.mem(e)?;
                 plain(a)
             }
@@ -2733,8 +2748,164 @@ impl<'a> FnGen<'a> {
         }))
     }
 
+    /// A slot for a vector of type `ty`, aligned as it is.
+    fn vector_slot(&mut self, ty: &Type) -> Value {
+        let (size, align) = (self.size(ty), self.types.align(ty));
+        self.slot(size, align)
+    }
+
+    /// One element of an operation on vectors of elements of type `elem`:
+    /// an integer narrower than `int` is computed in `int` and truncated. A
+    /// comparison gives -1 or 0 in the type `mask` of the elements of its
+    /// result.
+    fn vector_element(&mut self, op: ast::BinOp, x: Value, y: Value, elem: &Type, mask: &Type) -> Value {
+        if op.is_comparison() {
+            let c = if elem.is_float() {
+                self.fcmp(fcond(op), x, y)
+            } else {
+                let p = promote(elem);
+                let (x, y) = (self.conv(x, elem, &p), self.conv(y, elem, &p));
+                self.icmp(icond(op, elem.is_signed()), x, y)
+            };
+            let t = vt(mask);
+            let one = self.resize(c, t, false);
+            return self.push(Inst::Unary(IrUn::Neg, one), Some(t));
+        }
+        if elem.is_float() {
+            return self.arith(op, x, y, elem);
+        }
+        let p = promote(elem);
+        let (x, y) = (self.conv(x, elem, &p), self.conv(y, elem, &p));
+        let r = self.arith(op, x, y, &p);
+        self.conv(r, &p, elem)
+    }
+
+    /// `op` on the elements of the vectors at `x` and `y`, of type `ty`,
+    /// into a new slot of the type `rty` of the result.
+    fn vector_arith(&mut self, op: ast::BinOp, x: Value, y: Value, ty: &Type, rty: &Type) -> Value {
+        let (elem, n) = ty.vector().expect("a vector");
+        let (elem, mask) = (elem.clone(), rty.vector().expect("a vector").0.clone());
+        let (t, size) = (vt(&elem), self.size(&elem) as i64);
+        let out = self.vector_slot(rty);
+        for i in 0..n as i64 {
+            let a = self.load(t, x, i * size);
+            let b = self.load(t, y, i * size);
+            let r = self.vector_element(op, a, b, &elem, &mask);
+            self.store(r, out, i * size);
+        }
+        out
+    }
+
+    /// The operations whose result is a vector, and those on vectors;
+    /// `None` for the others.
+    fn expr_vector(&mut self, e: &Expr) -> Result<Option<RV>> {
+        let ty = &e.ty;
+        Ok(Some(match &e.kind {
+            ExprKind::Binary(op, a, b) if a.ty.is_vector() => {
+                let x = self.mem(a)?;
+                let y = self.mem(b)?;
+                RV::Mem(self.vector_arith(*op, x, y, &a.ty, ty))
+            }
+            ExprKind::Unary(op, a) if a.ty.is_vector() => {
+                let x = self.mem(a)?;
+                let (elem, n) = ty.vector().expect("a vector");
+                let elem = elem.clone();
+                let (t, size) = (vt(&elem), self.size(&elem) as i64);
+                let out = self.vector_slot(ty);
+                for i in 0..n as i64 {
+                    let v = self.load(t, x, i * size);
+                    let r = match op {
+                        UnOp::Neg if elem.is_float() => self.push(Inst::Unary(IrUn::FNeg, v), Some(t)),
+                        _ => {
+                            let p = promote(&elem);
+                            let w = self.conv(v, &elem, &p);
+                            let un = if *op == UnOp::Neg { IrUn::Neg } else { IrUn::Not };
+                            let r = self.push(Inst::Unary(un, w), Some(vt(&p)));
+                            self.conv(r, &p, &elem)
+                        }
+                    };
+                    self.store(r, out, i * size);
+                }
+                RV::Mem(out)
+            }
+            ExprKind::Splat(x) => {
+                let v = self.rval(x)?;
+                let (elem, n) = ty.vector().expect("a vector");
+                let size = self.size(elem) as i64;
+                let out = self.vector_slot(ty);
+                for i in 0..n as i64 {
+                    self.store(v, out, i * size);
+                }
+                RV::Mem(out)
+            }
+            ExprKind::Shuffle(a, b, picks) => {
+                let x = self.mem(a)?;
+                let y = self.mem(b)?;
+                let (elem, n) = a.ty.vector().expect("a vector");
+                let (t, size) = (vt(elem), self.size(elem) as i64);
+                let out = self.vector_slot(ty);
+                for (i, &k) in picks.iter().enumerate() {
+                    let v = match k {
+                        k if k < 0 => self.zero_of(t),
+                        k if k < n as i64 => self.load(t, x, k * size),
+                        k => self.load(t, y, (k - n as i64) * size),
+                    };
+                    self.store(v, out, i as i64 * size);
+                }
+                RV::Mem(out)
+            }
+            ExprKind::ConvertVector(a) => {
+                let x = self.mem(a)?;
+                let ((from, n), (to, _)) = (a.ty.vector().expect("a vector"), ty.vector().expect("a vector"));
+                let (from, to) = (from.clone(), to.clone());
+                let (ft, fsize, tsize) = (vt(&from), self.size(&from) as i64, self.size(&to) as i64);
+                let out = self.vector_slot(ty);
+                for i in 0..n as i64 {
+                    let v = self.load(ft, x, i * fsize);
+                    let c = self.conv(v, &from, &to);
+                    self.store(c, out, i * tsize);
+                }
+                RV::Mem(out)
+            }
+            // The same bytes: a vector of another type, or an integer.
+            ExprKind::Cast(x) if ty.is_vector() && x.ty.is_vector() => RV::Mem(self.mem(x)?),
+            ExprKind::Cast(x) if ty.is_vector() => {
+                let out = self.vector_slot(ty);
+                let at = LV { base: out, off: 0, bits: None, volatile: false };
+                match self.expr(x)? {
+                    RV::Wide(p) => self.store_wide(p, at),
+                    RV::Val(v) => self.store(v, out, 0),
+                    _ => return err(x.loc, "internal error: expected an integer"),
+                }
+                RV::Mem(out)
+            }
+            ExprKind::Cast(x) if x.ty.is_vector() && !ty.is_void() => {
+                let src = self.mem(x)?;
+                let at = LV { base: src, off: 0, bits: None, volatile: false };
+                if ty.is_int128() { RV::Wide(self.load_wide(at)) } else { RV::Val(self.load(vt(ty), src, 0)) }
+            }
+            ExprKind::CompoundAssign(op, l, r, _, _) if ty.is_vector() => {
+                let y = self.mem(r)?;
+                let lv = self.lvalue(l)?;
+                let (size, align) = (self.size(ty), self.types.align(ty));
+                // The value of the place, read once, and the new one,
+                // written once.
+                let old = self.vector_slot(ty);
+                let plain = |base| LV { base, off: 0, bits: None, volatile: false };
+                self.copy_lv(plain(old), lv, size, align);
+                let new = self.vector_arith(*op, old, y, ty, ty);
+                self.copy_lv(lv, plain(new), size, align);
+                RV::Mem(new)
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<RV> {
         if let Some(v) = self.expr_wide(e)? {
+            return Ok(v);
+        }
+        if let Some(v) = self.expr_vector(e)? {
             return Ok(v);
         }
         let ty = &e.ty;
@@ -2752,13 +2923,13 @@ impl<'a> FnGen<'a> {
                     return err(e.loc, "internal error: a function used as a value");
                 }
                 let lv = self.lvalue(e)?;
-                if lv.volatile && ty.is_record() {
+                if lv.volatile && ty.is_aggregate_value() {
                     // The value of a volatile structure: one read of it.
                     let (size, align) = (self.size(ty), self.types.align(ty));
                     let tmp = self.slot(size.next_multiple_of(8), align);
                     self.copy_lv(LV { base: tmp, off: 0, bits: None, volatile: false }, lv, size, align);
                     RV::Mem(tmp)
-                } else if ty.is_record() || ty.is_array() {
+                } else if ty.is_aggregate_value() || ty.is_array() {
                     RV::Mem(self.lv_addr(lv))
                 } else if ty.is_void() {
                     RV::None
@@ -2836,7 +3007,7 @@ impl<'a> FnGen<'a> {
                 RV::Val(self.load(T::I32, tmp, 0))
             }
             ExprKind::Assign(l, r) => {
-                if ty.is_record() {
+                if ty.is_aggregate_value() {
                     let src = self.mem(r)?;
                     let lv = self.lvalue(l)?;
                     let n = self.size(ty);
@@ -2909,7 +3080,7 @@ impl<'a> FnGen<'a> {
                     self.switch_to(end);
                     return Ok(RV::None);
                 }
-                let record = ty.is_record();
+                let record = ty.is_aggregate_value();
                 let t = if record { T::Ptr } else { vt(ty) };
                 let tmp = self.slot(t.bytes() as u64, t.bytes() as u64);
                 for (blk, x) in [(tb, a), (fb, b)] {
@@ -2987,6 +3158,9 @@ impl<'a> FnGen<'a> {
                 RV::None
             }
             ExprKind::Builtin(op, args) => RV::Val(self.builtin(*op, args, ty)?),
+            ExprKind::Splat(_) | ExprKind::Shuffle(..) | ExprKind::ConvertVector(_) => {
+                return err(e.loc, "internal error: a vector operation not lowered");
+            }
             ExprKind::Alloca(size, align) => {
                 let n = self.rval(size)?;
                 let n = if self.ty(n) == T::I64 { n } else { self.cast_ir(CastOp::Zext, n, T::I64) };
@@ -3395,15 +3569,26 @@ impl<'a> FnGen<'a> {
             }
         }
         // AArch64 Linux: a `long double` whole in a vector register, which
-        // a call of the IR does not say.
+        // a call of the IR does not say; on AArch64 Linux and x86-64, a
+        // vector of 16 bytes.
         let (quads, quad_ret) = abi::quads(&types, &fty.ret, &sig, self.conv, self.types);
         if !quads.is_empty() || quad_ret {
+            if sig.ret == Class::X87 {
+                return err(
+                    loc,
+                    "a call that passes a vector of 16 bytes and returns a `long double` is not supported",
+                );
+            }
             let function = match target {
                 Ok(s) => self.push(Inst::Addr(s.to_string()), Some(T::Ptr)),
                 Err(p) => p,
             };
             let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
-            let results = self.call_image(function, &ir_args, &quads, sig.sret, &rets, quad_ret);
+            let results = if self.conv == Conv::SysV {
+                self.call_image_sysv(function, &ir_args, &quads, &rets, quad_ret)
+            } else {
+                self.call_image(function, &ir_args, &quads, sig.sret, &rets, quad_ret)
+            };
             return self.results(results, &sig, ret_ty, sret_slot);
         }
         let inst = match target {
@@ -3468,6 +3653,81 @@ impl<'a> FnGen<'a> {
             k += 1;
         }
         self.call_with_image(function, at, stack, rets, quad_ret)
+    }
+
+    /// x86-64: a call through [`ryvex_codegen::sysv::CALL`], the values of
+    /// `args` placed in its image as the backend places the arguments of a
+    /// call (each pair of halves at an index of `quads` whole in a register
+    /// of SSE, or at a multiple of 16 bytes of the stack). The results, of
+    /// the types `rets`, are read from the image: the halves of xmm0 with
+    /// `quad_ret`.
+    fn call_image_sysv(
+        &mut self,
+        function: Value,
+        args: &[Value],
+        quads: &[u32],
+        rets: &[T],
+        quad_ret: bool,
+    ) -> Vec<Value> {
+        use ryvex_codegen::sysv as image;
+        let mut at = vec![];
+        let (mut ni, mut nf, mut stack) = (0u32, 0u32, 0u32);
+        let mut k = 0;
+        while k < args.len() {
+            if quads.contains(&(k as u32)) {
+                let place = if nf < 8 {
+                    nf += 1;
+                    image::XMM + 16 * (nf - 1)
+                } else {
+                    stack = stack.next_multiple_of(16) + 16;
+                    image::STACK + stack - 16
+                };
+                at.push((args[k], place));
+                at.push((args[k + 1], place + 8));
+                k += 2;
+                continue;
+            }
+            let float = self.ty(args[k]).is_float();
+            let place = if float && nf < 8 {
+                nf += 1;
+                image::XMM + 16 * (nf - 1)
+            } else if !float && ni < 6 {
+                ni += 1;
+                image::INT + 8 * (ni - 1)
+            } else {
+                stack += 8;
+                image::STACK + stack - 8
+            };
+            at.push((args[k], place));
+            k += 1;
+        }
+        let bytes = stack.next_multiple_of(16);
+        let img = self.slot(u64::from(image::STACK + bytes), 16);
+        for (v, off) in at {
+            let v = match self.ty(v) {
+                T::I8 | T::I16 | T::I32 => self.resize(v, T::I64, true),
+                _ => v,
+            };
+            self.store(v, img, i64::from(off));
+        }
+        let n = self.iconst(T::I64, i64::from(bytes));
+        self.store(n, img, i64::from(image::STACK_BYTES));
+        self.push(Inst::Call(image::CALL.into(), vec![function, img], false), None);
+        let (mut ni, mut nf) = (0u32, 0u32);
+        let mut results = vec![];
+        for (i, &t) in rets.iter().enumerate() {
+            let off = if quad_ret {
+                image::XMM + 8 * i as u32
+            } else if t.is_float() {
+                nf += 1;
+                image::XMM + 16 * (nf - 1)
+            } else {
+                ni += 1;
+                image::INT + 8 * (ni - 1)
+            };
+            results.push(self.load(t, img, i64::from(off)));
+        }
+        results
     }
 
     /// Writes each value at its offset in an image of the registers of
@@ -3587,7 +3847,9 @@ impl<'a> FnGen<'a> {
                 let RV::Mem(src) = v else { return err(loc, "internal error: a structure argument") };
                 let size = self.size(t);
                 let align = self.types.align(t);
-                let tmp = self.slot(size, align);
+                // Windows on x86-64 reads a vector with an aligned load of
+                // 16 bytes.
+                let tmp = if t.is_vector() { self.slot(size.max(16), align.max(16)) } else { self.slot(size, align) };
                 self.copy(tmp, 0, *src, 0, size, align);
                 ir_args.push(tmp);
             }
@@ -3648,7 +3910,7 @@ impl<'a> FnGen<'a> {
         }
         for (v, t, _) in &vals[named.min(vals.len())..] {
             let (class, _) = abi::classify(t, self.conv, self.types, Pass::Variable);
-            if abi::va_even(t, self.conv) && ((args.len() - first) % 2 == 1) != words.odd {
+            if abi::va_even(t, self.conv, self.types) && ((args.len() - first) % 2 == 1) != words.odd {
                 let zero = self.iconst(T::I64, 0);
                 args.push(zero);
             }
@@ -3803,7 +4065,7 @@ impl<'a> FnGen<'a> {
     fn results(&mut self, results: Vec<Value>, sig: &abi::Sig, ret_ty: &Type, sret: Option<Value>) -> Result<RV> {
         Ok(match &sig.ret {
             Class::Ignore => {
-                if ret_ty.is_record() {
+                if ret_ty.is_aggregate_value() {
                     RV::Mem(self.slot(1, 1))
                 } else {
                     RV::None
@@ -3841,6 +4103,14 @@ impl<'a> FnGen<'a> {
         loc: Loc,
     ) -> Result<RV> {
         let fixed: Vec<Type> = fty.params.clone();
+        if self.conv == Conv::SysV
+            && vals.iter().map(|v| &v.1).chain([&fty.ret]).any(|t| abi::quad_members(t, self.conv, self.types) > 0)
+        {
+            return err(
+                loc,
+                "a vector of 16 bytes passed to or returned by a function with variable arguments of the module is not supported on x86-64",
+            );
+        }
         let sig = abi::signature(&fixed, &fty.ret, self.conv, self.types, None, false);
         // Each value with the place the convention gives it.
         let mut slots = abi::Slots::new(self.conv);
@@ -4103,7 +4373,7 @@ impl<'a> FnGen<'a> {
         if self.types.is_pair(ty) && !abi::va_arg_indirect(ty, self.conv, self.types) {
             // Its two words, from an even place where the convention says
             // so.
-            if abi::va_even(ty, self.conv) {
+            if abi::va_even(ty, self.conv, self.types) {
                 p = self.align16(p);
             }
             let next = self.ptr_add_const(p, 16);

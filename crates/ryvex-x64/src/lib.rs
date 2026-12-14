@@ -366,6 +366,9 @@ impl Backend for X64 {
         // The functions of the `long double` of x87 the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, true));
+        if helpers::needs_sysv_call(module) {
+            functions.push(helpers::sysv_call());
+        }
         Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 

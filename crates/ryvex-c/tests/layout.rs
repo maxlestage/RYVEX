@@ -1,6 +1,6 @@
 //! The data model of each target, against clang: sizes, alignments and
 //! signs of the types, limits, types of constants, layouts of structures
-//! with and without bit-fields, predefined macros. Each probe is a constant
+//! with and without bit-fields and with vectors of GCC, predefined macros. Each probe is a constant
 //! expression; both compilers evaluate them all in one array, read here in
 //! the module of ryvex-c and in the LLVM IR of clang, so nothing is run and
 //! every target is checked on any machine: Windows, macOS, and Linux on
@@ -24,6 +24,18 @@ enum small { SMALL = 1 };
 enum negative { NEGATIVE = -1 };
 enum large { LARGE = 0x7fffffff };
 enum huge { HUGE = 0x80000000 };
+
+typedef char v2qi __attribute__((vector_size(2)));
+typedef short v2hi __attribute__((vector_size(4)));
+typedef int v2si __attribute__((vector_size(8)));
+typedef float v4sf __attribute__((vector_size(16)));
+typedef long long v2di __attribute__((vector_size(16)));
+typedef float v8sf __attribute__((vector_size(32)));
+typedef int v16si __attribute__((vector_size(64)));
+typedef double v8df __attribute__((vector_size(64)));
+typedef float ymm __attribute__((vector_size(32), aligned(16)));
+typedef int v4si_4 __attribute__((vector_size(16), aligned(4)));
+typedef float v4sf_32 __attribute__((vector_size(16), aligned(32)));
 
 #pragma pack(push, 2)
 struct pack2 { char a; int b; char c; long long d; };
@@ -98,6 +110,16 @@ const RECORDS: &[(&str, &str, &str)] = &[
     ("struct", "int a : 4; struct { int x : 4; } b; char c;", "c"),
     ("struct __attribute__((packed))", "char a; int b : 20; char c;", "c"),
     ("struct __attribute__((packed))", "int a : 3; long long b : 40; char c;", "c"),
+    ("struct", "char a; v2qi b; char c;", "c"),
+    ("struct", "char a; v2hi b; char c;", "c"),
+    ("struct", "char a; v2si b; char c;", "c"),
+    ("struct", "char a; v4sf b; char c;", "c"),
+    ("struct", "char a; v2di b; v2si c; char d;", "d"),
+    ("struct", "char a; v8sf b; char c;", "c"),
+    ("struct", "char a; v16si b; char c;", "c"),
+    ("struct", "char a; v8df b[2]; char c;", "c"),
+    ("struct", "char a; v4sf_32 b; char c;", "c"),
+    ("union", "v4sf a; int b[4];", "b"),
     ("union", "int a : 3; char b;", "b"),
     ("union", "long long a : 3; char b;", "b"),
     ("union", "char a : 3; short b : 9; char c;", "c"),
@@ -184,6 +206,29 @@ const PROBES: &[&str] = &[
     "_Alignof(va_list)",
     "_Alignof(max_align_t)",
     "_Alignof(intmax_t)",
+    // The vectors of GCC: aligned to their size, but to 16 bytes at most
+    // on AArch64 and on macOS on x86-64, and to 8 on ARMv7; a typedef may
+    // lower or raise the alignment.
+    "sizeof(v2qi)",
+    "_Alignof(v2qi)",
+    "_Alignof(v2hi)",
+    "sizeof(v2si)",
+    "_Alignof(v2si)",
+    "sizeof(v4sf)",
+    "_Alignof(v4sf)",
+    "_Alignof(v2di)",
+    "sizeof(v8sf)",
+    "_Alignof(v8sf)",
+    "sizeof(v16si)",
+    "_Alignof(v16si)",
+    "_Alignof(v8df)",
+    "sizeof(ymm)",
+    "_Alignof(ymm)",
+    "sizeof(v4si_4)",
+    "_Alignof(v4si_4)",
+    "_Alignof(v4sf_32)",
+    "sizeof((v4sf){1} == (v4sf){2})",
+    "sizeof(v4sf[3])",
     // Signs.
     "(char)-1 < 0",
     "(wchar_t)-1 < 0",

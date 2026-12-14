@@ -104,19 +104,47 @@ fn icc(c: ICond) -> Cc {
     }
 }
 
-/// Where the arguments of a call go: a register, or 8 bytes on the stack.
+/// Where the arguments of a call go: a register, or 8 bytes on the stack;
+/// the high half of a register of SSE (that of a vector of 16 bytes,
+/// see [`classify_quads`]).
 #[derive(Clone, Copy, Debug)]
 pub enum ArgLoc {
     Reg(u8),
     Stack(u32),
+    High(u8),
 }
 
 pub fn classify(types: &[Type]) -> (Vec<ArgLoc>, u32) {
+    classify_quads(types, &[])
+}
+
+/// The same, with the vectors of 16 bytes of the parameters of a function
+/// ([`ryvex_ir::Function::quads`]): the value at each index of `quads`
+/// and the next are the two halves of one, which takes one register of SSE
+/// whole (the low half in its low 64 bits), or 16 bytes of the stack at a
+/// multiple of 16 once the eight are taken. Calls of such functions go
+/// through [`ryvex_codegen::sysv`].
+pub fn classify_quads(types: &[Type], quads: &[u32]) -> (Vec<ArgLoc>, u32) {
     let (mut ni, mut nf, mut stack) = (0, 0, 0);
+    // The place of the high half of the vector before it.
+    let mut high = None;
     let locs = types
         .iter()
-        .map(|t| {
-            if t.is_float() && nf < 8 {
+        .enumerate()
+        .map(|(i, t)| {
+            if let Some(loc) = high.take() {
+                loc
+            } else if quads.contains(&(i as u32)) {
+                if nf < 8 {
+                    nf += 1;
+                    high = Some(ArgLoc::High(XMM0 + nf - 1));
+                    ArgLoc::Reg(XMM0 + nf - 1)
+                } else {
+                    stack = u32::next_multiple_of(stack, 2) + 2;
+                    high = Some(ArgLoc::Stack(stack - 1));
+                    ArgLoc::Stack(stack - 2)
+                }
+            } else if t.is_float() && nf < 8 {
                 nf += 1;
                 ArgLoc::Reg(XMM0 + nf - 1)
             } else if !t.is_float() && ni < 6 {
@@ -373,7 +401,10 @@ impl Lower<'_> {
 
     fn params(&mut self) {
         let f = &self.p.func;
-        let (locs, _) = self.classify(f.conv, f.sret, &f.params);
+        let (locs, _) = match (self.conv, f.conv) {
+            (Conv::SysV, ryvex_ir::Conv::C) => classify_quads(&f.params, &f.quads),
+            _ => self.classify(f.conv, f.sret, &f.params),
+        };
         if self.conv == Conv::Win64 && f.sret && f.ret.is_none() {
             let r = self.tmp(Class::Int);
             self.e(Inst::Mov { s: Size::Q, dst: r, src: Reg::phys(RCX) });
@@ -395,6 +426,7 @@ impl Lower<'_> {
             match locs[i as usize] {
                 ArgLoc::Reg(r) => self.mov(t, d, Reg::phys(r)),
                 ArgLoc::Stack(k) => self.e(Inst::LoadFrame { float: t.is_float(), dst: d, at: FrameRef::InArg(k) }),
+                ArgLoc::High(r) => self.e(Inst::MovHigh { dst: d, src: Reg::phys(r) }),
             }
             match t {
                 Type::I32 => self.e(Inst::Mov { s: Size::D, dst: d, src: d }),
@@ -1119,8 +1151,11 @@ impl Lower<'_> {
                 extra.sort();
                 values.extend(extra.into_iter().map(|e| e.1));
                 let types: Vec<Type> = values.iter().map(|&x| self.ty(x)).collect();
-                let regs = result_regs_for(f.conv, self.conv, &types).expect("results refused before lowering");
-                let whole = xmm_whole(f.conv, self.conv, &types);
+                // System V: a vector of 16 bytes whole in xmm0.
+                let quad = f.quad_ret && self.conv == Conv::SysV && f.conv == ryvex_ir::Conv::C;
+                let regs = if quad { result_regs(&types, 8, 1) } else { result_regs_for(f.conv, self.conv, &types) };
+                let regs = regs.expect("results refused before lowering");
+                let whole = if quad { 1 } else { xmm_whole(f.conv, self.conv, &types) };
                 let mut rets = vec![];
                 for (i, ((x, t), r)) in values.into_iter().zip(types.clone()).zip(regs).enumerate() {
                     let src = self.reg(x);

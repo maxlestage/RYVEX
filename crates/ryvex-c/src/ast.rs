@@ -69,7 +69,9 @@ pub enum ExprKind {
     Unary(UnOp, Box<Expr>),
     /// Arithmetic on operands already converted to the type of the
     /// operation; comparisons give an `int`, the type of the operands being
-    /// that of the left one.
+    /// that of the left one. On vectors, element by element: a comparison
+    /// gives a vector of signed integers of the size of the elements, -1
+    /// where it holds and 0 elsewhere.
     Binary(BinOp, Box<Expr>, Box<Expr>),
     /// A pointer plus a `long` times the size of what it points to (given).
     PtrAdd(Box<Expr>, Box<Expr>, u64),
@@ -94,7 +96,8 @@ pub enum ExprKind {
     Member(Box<Expr>, Field),
     Deref(Box<Expr>),
     Addr(Box<Expr>),
-    /// A conversion to the type of the expression.
+    /// A conversion to the type of the expression. Between a vector and a
+    /// vector or an integer of the same size, the same bytes.
     Cast(Box<Expr>),
     /// An array as a pointer to its first element; a function as a pointer
     /// to it.
@@ -124,6 +127,17 @@ pub enum ExprKind {
     /// A builtin function computed in place, its operands converted to the
     /// types it wants.
     Builtin(Builtin, Vec<Expr>),
+    /// A scalar, already of the type of the elements, in every element of
+    /// the vector of the expression: the scalar operand of an operation
+    /// on vectors.
+    Splat(Box<Expr>),
+    /// `__builtin_shufflevector(a, b, i...)`: the elements of two vectors
+    /// of one type, those of `a` then those of `b`, picked by index; -1 for
+    /// an element left undefined (zero).
+    Shuffle(Box<Expr>, Box<Expr>, Vec<i64>),
+    /// `__builtin_convertvector(v, type)`: each element converted to the
+    /// type of the elements of the vector of the expression, as a cast does.
+    ConvertVector(Box<Expr>),
 }
 
 /// The builtin functions computed without a call.

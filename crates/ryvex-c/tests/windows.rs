@@ -11,9 +11,9 @@
 //!   directory of headers, and compiled by clang with the same headers
 //!   written to a directory;
 //! - the calling convention between ryvex-c and clang: the two sides of
-//!   `abi/abi.c`, and of `abi/int128.c`, compiled by one and the other in
-//!   the four combinations, linked by `lld-link`, and both by ryvex-c linked
-//!   by RYVEX. Whatever compiles a side, the program prints the same;
+//!   `abi/abi.c`, of `abi/int128.c` and of `abi/vectors.c`, compiled by
+//!   one and the other in the four combinations, linked by `lld-link`,
+//!   and both by ryvex-c linked by RYVEX. Whatever compiles a side, the program prints the same;
 //! - what an executable imports, and what is refused when it is linked
 //!   (these need no tool).
 //!
@@ -420,6 +420,17 @@ fn ryvex_c_and_clang_call_each_other_with_the_convention_of_windows() {
 fn ryvex_c_and_clang_pass_int128_with_the_convention_of_windows() {
     let Some(wine) = tools("__int128 between ryvex-c and clang") else { return };
     both_ways(&wine, "int128", 100);
+}
+
+/// The vectors of GCC (`vector_size`) of 2 to 16 bytes between ryvex-c
+/// and clang, in both directions and at both levels (`abi/vectors.c`):
+/// arguments by the address of a copy aligned to 16 bytes, those of one
+/// element as that element, results in xmm0 (whole at 16 bytes), one of
+/// one 64-bit integer in rax.
+#[test]
+fn ryvex_c_and_clang_pass_vectors_with_the_convention_of_windows() {
+    let Some(wine) = tools("vectors between ryvex-c and clang") else { return };
+    both_ways(&wine, "vectors", 100);
 }
 
 /// Functions with variable arguments given 40 and 100 of them, of mixed

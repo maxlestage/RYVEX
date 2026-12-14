@@ -51,6 +51,7 @@ pub mod results;
 pub mod reuse;
 pub mod runtime;
 pub mod srcmap;
+pub mod sysv;
 pub mod threads;
 pub mod unwind;
 pub mod windows;

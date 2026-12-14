@@ -44,6 +44,15 @@ const ALIGNED16: &str = "struct __attribute__((aligned(16))) a32 { long a, b, c;
 const ALIGNED32: &str = "struct __attribute__((aligned(32))) a32 { long a, b, c; }; \
                          struct a32 aligned(struct a32 x, long n);";
 
+/// Vectors of GCC: of 16 bytes (whole in a vector register on x86-64 and
+/// AArch64), of 8 and 4 bytes, past the vector registers of x86-64.
+const VECTORS: &str = "typedef float v4f __attribute__((vector_size(16))); \
+                       typedef int v2i __attribute__((vector_size(8))); \
+                       typedef signed char v4c __attribute__((vector_size(4))); \
+                       typedef long long v2l __attribute__((vector_size(16))); \
+                       v4f vectors(v4f a, int k, v2i b, v4c c, double d, v2l e, v4f f, v4f g, v4f h, v4f i, \
+                       v4f j, v4f k2, v4f l, v2i m);";
+
 /// `ryvex abi ARGS`: its standard output, its errors and its exit code.
 fn abi(args: &[&str]) -> (String, String, Option<i32>) {
     let out = Command::new(env!("CARGO_BIN_EXE_ryvex")).arg("abi").args(args).output().unwrap();
@@ -428,6 +437,47 @@ fn ryvex_c_and_clang_agree_on_long_double() {
     // its callers and GCC put it.
     for target in ["riscv64", "loongarch64", "mips64el", "mips64", "sparc64"] {
         let Some((out, code)) = check(target, QUAD) else { continue };
+        assert_eq!(code, Some(0), "{target}:\n{out}");
+        has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
+        assert!(!out.contains("DIFFER") && !out.contains("FAILED"), "{target}:\n{out}");
+    }
+}
+
+#[test]
+fn vectors_travel_as_clang_passes_them() {
+    let out = explained("x86_64", VECTORS, &[]);
+    has(
+        &out,
+        &[
+            "vector of 16 bytes, whole in a vector register: xmm0",
+            "vector in registers: bytes 0-7 in xmm1",
+            "vector in registers: bytes 0-3 in rsi",
+            "vector of 16 bytes, whole on the stack at a multiple of 16 bytes: too few vector registers left",
+        ],
+    );
+    let out = explained("aarch64", VECTORS, &[]);
+    has(&out, &["vector of 16 bytes, whole in a vector register: q0", "vector in registers: bytes 0-7 in d1"]);
+    let out = explained("x86_64-windows", VECTORS, &[]);
+    has(
+        &out,
+        &["by reference: the address of a copy the caller makes: rcx", "vector, whole in a vector register: xmm0"],
+    );
+    let out = explained("riscv64", VECTORS, &[]);
+    has(&out, &["vector in registers: bytes 0-7 in a0, bytes 8-15 in a1"]);
+    // Where clang wants vector registers RYVEX does not use: a note.
+    for target in ["i686", "ppc64le", "aarch64-macos"] {
+        let out = explained(target, VECTORS, &[]);
+        has(&out, &["note: RYVEX does not pass this signature as the C convention does (a vector"]);
+    }
+    let out =
+        explained("aarch64", "typedef float v4f __attribute__((vector_size(16))); int f(int, ...);", &["--va", "v4f"]);
+    has(&out, &["RYVEX: va_arg does not read float __attribute__((vector_size(16))) (a vector)"]);
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_vectors() {
+    for target in ["x86_64", "aarch64", "riscv64", "x86_64-windows"] {
+        let Some((out, code)) = check(target, VECTORS) else { continue };
         assert_eq!(code, Some(0), "{target}:\n{out}");
         has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);
         assert!(!out.contains("DIFFER") && !out.contains("FAILED"), "{target}:\n{out}");

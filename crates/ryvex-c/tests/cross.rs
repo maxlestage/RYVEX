@@ -27,6 +27,10 @@
 //!   sides of `abi/long_double.c`, `abi/long_double_records.c` and
 //!   `abi/long_double_edges.c` against clang and against GCC (`gcc -m32`
 //!   for i686), and the programs with the C library, natively;
+//! - the vectors of GCC (`vector_size`) as arguments, variable ones too
+//!   (from RYVEX to clang's `va_arg`), and results, the two sides of
+//!   `abi/vectors.c`, on every target but i686, ARMv7 and SPARC64, whose
+//!   conventions RYVEX refuses for them;
 //! - on AArch64, the structures and unions of 16 bytes aligned to 16 by
 //!   their members (a `long double` with a `long`, an `__int128`), in even
 //!   pairs of registers, `abi/aligned_records.c`;
@@ -800,6 +804,43 @@ fn wide_integers(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let checks = both_ways(m, clang, "int128.c", 120);
     eprintln!("{}: {checks} checks of __int128, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+/// The vectors of GCC (`vector_size`) of 2 to 64 bytes, of integers and
+/// floats, as arguments (among integers and floats, past the registers,
+/// on the stack, among variable arguments) and results, the two sides of
+/// `abi/vectors.c`: whole in a register of SSE (x86-64) or a `q` register
+/// (AArch64) at 16 bytes, in integer registers elsewhere, by the address
+/// of a copy where clang passes them so.
+fn vector_calls(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let checks = both_ways(m, clang, "vectors.c", 100);
+    eprintln!("{}: {checks} checks of vectors, each in both directions at -O0 and -O2, against {clang}", m.name());
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_vectors_on_x86_64() {
+    vector_calls(X86_64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_vectors_on_aarch64() {
+    vector_calls(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_vectors_on_riscv64() {
+    vector_calls(RISCV64);
+}
+
+/// The others where RYVEX passes vectors as clang does: not i686, ARMv7
+/// and SPARC64, where clang passes them in registers of SSE, NEON and
+/// floats, which RYVEX refuses.
+#[test]
+fn ryvex_c_and_clang_pass_vectors_on_the_other_targets() {
+    for m in [LOONGARCH64, PPC64LE, PPC64, MIPS64EL, MIPS64, S390X, RISCV32] {
+        vector_calls(m);
+    }
 }
 
 /// Packed structures by value, the two sides of `abi/packed.c`: with

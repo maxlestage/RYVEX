@@ -190,6 +190,13 @@ impl Parser {
                 Type::Record(eid) if eid == id => Ok(e),
                 _ => bad(),
             },
+            Type::Vector(..) => {
+                if self.lax_vector(&e.ty, to) {
+                    Ok(self.cast(e, to))
+                } else {
+                    bad()
+                }
+            }
             t if t.is_arith() => {
                 if e.ty.is_arith() || (t.is_integer() && e.ty.is_pointer()) {
                     Ok(self.cast(e, to))
@@ -206,6 +213,78 @@ impl Parser {
             }
             _ => bad(),
         }
+    }
+
+    /// Whether a value of type `from` becomes a vector of type `to` without
+    /// a cast, its bytes kept: a vector of the same size whose elements are
+    /// those of `to` but for their sign, or any vector of integers of the
+    /// same size where `to` is one, as clang has it.
+    pub(super) fn lax_vector(&self, from: &Type, to: &Type) -> bool {
+        let (Some((a, n)), Some((b, m))) = (from.vector(), to.vector()) else { return false };
+        if self.types.size(from) != self.types.size(to) {
+            return false;
+        }
+        a.is_integer() && b.is_integer()
+            || n == m && a.is_float() == b.is_float() && self.types.size(a) == self.types.size(b)
+    }
+
+    /// The vector of signed integers a comparison of vectors of type `vty`
+    /// gives: of their number, each of the size of theirs.
+    fn mask_type(&self, vty: &Type) -> Type {
+        let (elem, n) = vty.vector().expect("a vector");
+        let kind = match self.types.size(elem) {
+            1 => IntKind::Char,
+            2 => IntKind::Short,
+            4 => IntKind::Int,
+            _ if self.long32() => IntKind::LongLong,
+            _ => IntKind::Long,
+        };
+        self.types.vector_of(Type::Int(kind, true), n)
+    }
+
+    /// An operand of an operation on vectors of type `vty`: a vector of its
+    /// size whose elements differ from its own by their sign at most (taken
+    /// as `vty`), or a scalar converted to the type of its elements and
+    /// given to every element ([`ExprKind::Splat`]). A float does not
+    /// become an integer element.
+    fn vector_operand(&self, e: Expr, vty: &Type, op: &str) -> Result<Expr> {
+        let (elem, n) = vty.vector().expect("a vector");
+        let bad = |e: &Expr| {
+            err(e.loc, format!("invalid operand of '{op}' on '{}': '{}'", self.types.name(vty), self.types.name(&e.ty)))
+        };
+        if let Some((other, m)) = e.ty.vector() {
+            if e.ty == *vty {
+                return Ok(e);
+            }
+            let same = m == n && other.is_float() == elem.is_float() && self.types.size(other) == self.types.size(elem);
+            return if same { Ok(self.cast(e, vty)) } else { bad(&e) };
+        }
+        if !e.ty.is_arith() || e.ty.is_float() && elem.is_integer() {
+            return bad(&e);
+        }
+        let loc = e.loc;
+        let s = self.cast(e, elem);
+        Ok(mk(ExprKind::Splat(bx(s)), vty.clone(), loc))
+    }
+
+    /// An operation on vectors, one of the operands at least being one:
+    /// element by element, a scalar operand in every element. A comparison
+    /// gives a vector of signed integers ([`Parser::mask_type`]).
+    fn vector_binary(&self, op: &str, a: Expr, b: Expr, loc: Loc) -> Result<Expr> {
+        if op == "&&" || op == "||" {
+            return err(loc, format!("'{op}' on vectors is not supported in C"));
+        }
+        let bop = arith_op(op).expect("a binary operator");
+        let vty = if a.ty.is_vector() { a.ty.clone() } else { b.ty.clone() };
+        let a = self.vector_operand(a, &vty, op)?;
+        let b = self.vector_operand(b, &vty, op)?;
+        let (elem, _) = vty.vector().expect("a vector");
+        let integer_only = matches!(bop, BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
+        if integer_only && !elem.is_integer() {
+            return err(loc, format!("invalid operands to '{op}': vectors of '{}'", self.types.name(elem)));
+        }
+        let rty = if bop.is_comparison() { self.mask_type(&vty) } else { vty };
+        Ok(mk(ExprKind::Binary(bop, bx(a), bx(b)), rty, loc))
     }
 
     /// The default argument promotions.
@@ -317,6 +396,15 @@ impl Parser {
             return Ok(mk(ExprKind::Assign(bx(lhs), bx(rhs)), ty, loc));
         };
         let rhs = self.rvalue(rhs);
+        if ty.is_vector() {
+            let rhs = self.vector_operand(rhs, &ty, &optext)?;
+            let (elem, _) = ty.vector().expect("a vector");
+            let integer_only = matches!(op, BinOp::Rem | BinOp::Shl | BinOp::Shr | BinOp::And | BinOp::Or | BinOp::Xor);
+            if integer_only && !elem.is_integer() {
+                return err(loc, format!("invalid operands to '{optext}'"));
+            }
+            return Ok(mk(ExprKind::CompoundAssign(op, bx(lhs), bx(rhs), ty.clone(), 0), ty, loc));
+        }
         if ty.is_pointer() && matches!(op, BinOp::Add | BinOp::Sub) {
             if !rhs.ty.is_integer() {
                 return err(rhs.loc, "invalid operand of pointer arithmetic");
@@ -369,12 +457,13 @@ impl Parser {
             a.ty.clone()
         } else if b.ty.is_pointer() && a.ty.is_integer() {
             b.ty.clone()
-        } else if a.ty.is_record() && a.ty == b.ty {
+        } else if a.ty.is_aggregate_value() && a.ty == b.ty {
             a.ty.clone()
         } else {
             return err(loc, "the operands of '?:' have incompatible types");
         };
-        let (a, b) = if ty.is_void() || ty.is_record() { (a, b) } else { (self.cast(a, &ty), self.cast(b, &ty)) };
+        let (a, b) =
+            if ty.is_void() || ty.is_aggregate_value() { (a, b) } else { (self.cast(a, &ty), self.cast(b, &ty)) };
         Ok(mk(ExprKind::Cond(bx(c), bx(a), bx(b)), ty, loc))
     }
 
@@ -398,6 +487,9 @@ impl Parser {
     /// Checks and builds a binary operation.
     pub(super) fn binary_expr(&self, op: &str, a: Expr, b: Expr, loc: Loc) -> Result<Expr> {
         let (a, b) = (self.rvalue(a), self.rvalue(b));
+        if a.ty.is_vector() || b.ty.is_vector() {
+            return self.vector_binary(op, a, b, loc);
+        }
         let msg = format!("invalid operands to '{op}' ('{}' and '{}')", self.types.name(&a.ty), self.types.name(&b.ty));
         let invalid = || err(loc, msg.clone());
         match op {
@@ -508,6 +600,21 @@ impl Parser {
             if ty.is_void() {
                 return Ok(mk(ExprKind::Cast(bx(e)), Type::Void, loc));
             }
+            if ty.is_vector() || e.ty.is_vector() {
+                // The same bytes, between vectors and integers of one size.
+                let fits = |t: &Type| t.is_vector() || t.is_integer() && !t.is_bool();
+                if !fits(&ty) || !fits(&e.ty) || self.types.size(&ty) != self.types.size(&e.ty) {
+                    return err(
+                        loc,
+                        format!(
+                            "cannot cast '{}' to '{}': a vector is cast to a vector or an integer of its size",
+                            self.types.name(&e.ty),
+                            self.types.name(&ty)
+                        ),
+                    );
+                }
+                return Ok(mk(ExprKind::Cast(bx(e)), ty, loc));
+            }
             let ok = (ty.is_scalar() && e.ty.is_scalar() && !(ty.is_float() && e.ty.is_pointer()))
                 && !(ty.is_pointer() && e.ty.is_float());
             if !ok {
@@ -584,6 +691,17 @@ impl Parser {
                     self.pos += 1;
                     let e = self.cast_expr()?;
                     let e = self.rvalue(e);
+                    if let Some((elem, _)) = e.ty.vector() {
+                        if &*t.text == "~" && !elem.is_integer() {
+                            return err(loc, "invalid operand to unary '~': a vector of floats");
+                        }
+                        let ty = e.ty.clone();
+                        return Ok(match &*t.text {
+                            "+" => e,
+                            "-" => mk(ExprKind::Unary(UnOp::Neg, bx(e)), ty, loc),
+                            _ => mk(ExprKind::Unary(UnOp::BitNot, bx(e)), ty, loc),
+                        });
+                    }
                     let ok = if &*t.text == "~" { e.ty.is_integer() } else { e.ty.is_arith() };
                     if !ok {
                         return err(loc, format!("invalid operand to unary '{}'", t.text));
@@ -610,6 +728,11 @@ impl Parser {
                     self.pos += 1;
                     let e = self.cast_expr()?;
                     let e = self.rvalue(e);
+                    // On a vector, as in C++: whether each element is zero.
+                    if e.ty.is_vector() {
+                        let zero = Expr::int(0, INT, loc);
+                        return self.vector_binary("==", e, zero, loc);
+                    }
                     if !e.ty.is_scalar() {
                         return err(loc, "invalid operand to '!'");
                     }
@@ -701,6 +824,17 @@ impl Parser {
 
     fn inc_dec(&self, e: Expr, prefix: bool, inc: bool, loc: Loc) -> Result<Expr> {
         self.check_assignable(&e, if inc { "'++'" } else { "'--'" })?;
+        // A vector, as GCC has it: each element, by `+=` or `-=`, the
+        // value before it kept for the postfix form.
+        if e.ty.is_vector() {
+            let ty = e.ty.clone();
+            let op = if inc { BinOp::Add } else { BinOp::Sub };
+            let one = self.vector_operand(Expr::int(1, INT, loc), &ty, "++")?;
+            if prefix {
+                return Ok(mk(ExprKind::CompoundAssign(op, bx(e), bx(one), ty.clone(), 0), ty, loc));
+            }
+            return err(loc, "the postfix '++' and '--' of a vector are not supported");
+        }
         if !e.ty.is_scalar() {
             return err(loc, "invalid operand to '++' or '--'");
         }
@@ -727,6 +861,20 @@ impl Parser {
             if self.eat("[") {
                 let i = self.expr()?;
                 self.expect("]")?;
+                if let Some((elem, _)) = e.ty.vector() {
+                    // An element of a vector: in its bytes, as in an array.
+                    let i = self.rvalue(i);
+                    if !i.ty.is_integer() {
+                        return err(i.loc, "the subscript of a vector is not an integer");
+                    }
+                    let volatile = e.volatile;
+                    let to = Type::ptr_to(elem.clone(), volatile);
+                    let addr = mk(ExprKind::Addr(bx(e.clone())), Type::ptr_to(e.ty.clone(), volatile), loc);
+                    let first = mk(ExprKind::Cast(bx(addr)), to, loc);
+                    let sum = self.binary_expr("+", first, i, loc)?;
+                    e = self.deref(sum, loc)?;
+                    continue;
+                }
                 let sum = self.binary_expr("+", e, i, loc)?;
                 if !sum.ty.is_pointer() {
                     return err(loc, "subscript of a value that is neither an array nor a pointer");
@@ -1146,12 +1294,13 @@ impl Parser {
                         self.expect(",")?;
                         let ty = self.type_name()?;
                         let record = ty.is_record() && self.types.is_complete(&ty);
-                        if !ty.is_scalar() && !record {
+                        if !ty.is_scalar() && !record && !ty.is_vector() {
                             return err(loc, "va_arg of a type that is not a scalar or a structure");
                         }
                         // The structures passed by address where the C
                         // convention has them by value cannot be read, nor a
-                        // `long double` where C has another type for it.
+                        // `long double` where C has another type for it, nor
+                        // a vector.
                         let conv = crate::abi::Conv::of(Target::new(self.arch, self.os));
                         if let Some(what) = conv.and_then(|c| crate::abi::va_arg_refused(&ty, c, &self.types)) {
                             return err(loc, format!("va_arg of {what} is not supported"));
@@ -1161,6 +1310,51 @@ impl Parser {
                 };
                 self.expect(")")?;
                 return Ok(out);
+            }
+            "__builtin_shufflevector" => {
+                self.expect("(")?;
+                let a = self.assign_expr()?;
+                self.expect(",")?;
+                let b = self.assign_expr()?;
+                let (a, b) = (self.rvalue(a), self.rvalue(b));
+                let Some((elem, n)) = a.ty.vector() else {
+                    return err(a.loc, "the operands of __builtin_shufflevector are vectors");
+                };
+                if b.ty != a.ty {
+                    return err(b.loc, "the two vectors of __builtin_shufflevector have one type");
+                }
+                let mut picks = vec![];
+                while self.eat(",") {
+                    let e = self.assign_expr()?;
+                    match consteval::int(&e, &self.types) {
+                        Some(k) if (-1..2 * n as i64).contains(&k) => picks.push(k),
+                        _ => {
+                            return err(
+                                e.loc,
+                                "an index of __builtin_shufflevector is a constant of the elements, or -1",
+                            );
+                        }
+                    }
+                }
+                self.expect(")")?;
+                if !picks.len().is_power_of_two() {
+                    return err(loc, "__builtin_shufflevector gives a number of elements that is a power of two");
+                }
+                let ty = self.types.vector_of(elem.clone(), picks.len() as u32);
+                return Ok(mk(ExprKind::Shuffle(bx(a), bx(b), picks), ty, loc));
+            }
+            "__builtin_convertvector" => {
+                self.expect("(")?;
+                let v = self.assign_expr()?;
+                self.expect(",")?;
+                let ty = self.type_name()?;
+                self.expect(")")?;
+                let v = self.rvalue(v);
+                match (v.ty.vector(), ty.vector()) {
+                    (Some((_, n)), Some((_, m))) if n == m => {}
+                    _ => return err(loc, "__builtin_convertvector converts a vector to one of as many elements"),
+                }
+                return Ok(mk(ExprKind::ConvertVector(bx(v)), ty, loc));
             }
             "__builtin_offsetof" => {
                 self.expect("(")?;

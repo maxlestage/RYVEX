@@ -642,10 +642,13 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
 
 /// Whether a module can be linked by RYVEX alone into a static executable:
 /// every symbol it uses is defined in it or by the runtime of RYVEX
-/// (`memcpy`, `memmove`, `memset`, `memcmp`), and it has no constructors or
-/// destructors (the C library runs them).
+/// (`memcpy`, `memmove`, `memset`, `memcmp`) or by its backend (the calls
+/// through an image of the registers, [`ryvex_codegen::aapcs64`] and
+/// [`ryvex_codegen::sysv`]), and it has no constructors or destructors
+/// (the C library runs them).
 pub fn is_freestanding(m: &ryvex_ir::Module) -> bool {
     let rt = ryvex_codegen::runtime::module();
-    external_symbols(m).iter().all(|s| rt.function(s).is_some())
+    let backend = [ryvex_codegen::aapcs64::CALL, ryvex_codegen::sysv::CALL];
+    external_symbols(m).iter().all(|s| rt.function(s).is_some() || backend.contains(&s.as_str()))
         && !m.data.iter().any(|d| matches!(d.section.as_deref(), Some(".init_array" | ".fini_array")))
 }

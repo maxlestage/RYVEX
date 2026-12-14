@@ -413,13 +413,18 @@ impl Banks {
             }
             // AArch64 Linux: an aggregate of 16 bytes aligned to 16 by its
             // members too.
-            Class::Pieces(pieces) if types.is_pair(t) || abi::even_pair(t, self.conv, types) => {
+            Class::Pieces(pieces)
+                if types.is_pair(t) || abi::even_pair(t, self.conv, types) || abi::vector_pair(t, self.conv, types) =>
+            {
                 self.int128(pieces, what(t, types), variable)
             }
             Class::Pieces(pieces) => self.aggregate(pieces, t, types, variable),
-            Class::Narrow(_) | Class::Right(_) => {
-                Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], vec![self.integer(T::I64)])
-            }
+            Class::Narrow(_) | Class::Right(_) => Out::pieces(
+                format!("{} as the integer its bytes make", aggregate(t)),
+                size,
+                &[(T::I64, 0)],
+                vec![self.integer(T::I64)],
+            ),
             Class::Indirect if self.conv == Conv::SysV && t.is_record() => {
                 let place = self.stack.take(size.next_multiple_of(8), types.align(t).max(8));
                 Out::on_stack("aggregate of the class MEMORY: its bytes copied to the stack", place, size)
@@ -479,6 +484,9 @@ impl Banks {
     /// named or variable; else whole on the stack at a multiple of 16
     /// bytes, and no later argument takes a vector register.
     fn quads(&mut self, n: usize, t: &Type, types: &Types) -> Out {
+        if t.is_vector() {
+            return self.vector16(t, types);
+        }
         let scalar = types.is_quad(t);
         if self.fpr.left() >= n {
             let first = self.fpr.used;
@@ -504,11 +512,32 @@ impl Banks {
         )
     }
 
+    /// x86-64 System V and AArch64 Linux: a vector of 16 bytes, whole in
+    /// the next vector register (xmm or q), else whole on the stack at a
+    /// multiple of 16 bytes.
+    fn vector16(&mut self, t: &Type, types: &Types) -> Out {
+        let size = types.size(t);
+        if let Some(reg) = self.fpr.take(T::F64) {
+            let reg = if self.conv == Conv::SysV { reg } else { format!("q{}", self.fpr.used - 1) };
+            return Out::new(format!("vector of {size} bytes, whole in a vector register"), vec![reg]);
+        }
+        let place = self.stack.take(16, 16);
+        Out::on_stack(
+            format!(
+                "vector of {size} bytes, whole on the stack at a multiple of 16 bytes: too few vector registers left"
+            ),
+            place,
+            16,
+        )
+    }
+
     fn aggregate(&mut self, pieces: &[(T, u32)], t: &Type, types: &Types, variable: bool) -> Out {
         let size = types.size(t);
         let floats = pieces.iter().filter(|p| p.0.is_float()).count();
         let ints = pieces.len() - floats;
-        let what = if floats == pieces.len() && matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64) {
+        let what = if t.is_vector() {
+            "vector"
+        } else if floats == pieces.len() && matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64) {
             "homogeneous float aggregate"
         } else {
             "aggregate"
@@ -579,7 +608,10 @@ impl Banks {
             }
             Class::Pieces(_) if abi::quad_members(ret, self.conv, types) > 0 => {
                 let n = abi::quad_members(ret, self.conv, types);
-                let out = if types.is_quad(ret) {
+                let out = if ret.is_vector() {
+                    let reg = if self.conv == Conv::SysV { "xmm0" } else { "q0" };
+                    Out::new(format!("vector of {size} bytes, whole in a vector register"), vec![reg.into()])
+                } else if types.is_quad(ret) {
                     Out::new(format!("{BINARY128}, whole in a vector register"), vec!["q0".into()])
                 } else {
                     Out {
@@ -602,7 +634,9 @@ impl Banks {
                     .collect();
                 let hfa = pieces.iter().all(|p| p.0.is_float())
                     && matches!(self.conv, Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64);
-                let class = if hfa {
+                let class = if ret.is_vector() {
+                    "vector in registers".to_string()
+                } else if hfa {
                     "homogeneous float aggregate in registers".to_string()
                 } else {
                     format!("{} in registers", what(ret, types))
@@ -610,7 +644,8 @@ impl Banks {
                 (Out::pieces(class, size, &pieces, places), false)
             }
             Class::Narrow(_) | Class::Right(_) => {
-                (Out::pieces("aggregate as an integer", size, &[(T::I64, 0)], vec![(self.ret_gpr)(0, T::I64)]), false)
+                let class = format!("{} as an integer", aggregate(ret));
+                (Out::pieces(class, size, &[(T::I64, 0)], vec![(self.ret_gpr)(0, T::I64)]), false)
             }
             Class::Indirect | Class::Stack(_) => {
                 let reg = match self.sret_apart {
@@ -667,9 +702,16 @@ fn what(t: &Type, types: &Types) -> &'static str {
         X87
     } else if types.is_quad(t) {
         QUAD
+    } else if t.is_vector() {
+        "vector"
     } else {
         "aggregate"
     }
+}
+
+/// What an aggregate class carries: a vector or an aggregate.
+fn aggregate(t: &Type) -> &'static str {
+    if t.is_vector() { "vector" } else { "aggregate" }
 }
 
 fn scalar_kind(t: &Type) -> String {
@@ -714,11 +756,11 @@ fn out_of(c: &Class, t: &Type, types: &Types, places: Vec<String>, variable_ints
             Out::pieces(format!("{} {class}", what(t, types)), size, p, places)
         }
         Class::Narrow(_) | Class::Right(_) => {
-            Out::pieces("aggregate as the integer its bytes make", size, &[(T::I64, 0)], places)
+            Out::pieces(format!("{} as the integer its bytes make", aggregate(t)), size, &[(T::I64, 0)], places)
         }
         Class::Stack(words) => {
             let words: Vec<(T, u32)> = (0..*words).map(|w| (T::I64, 8 * w)).collect();
-            Out::pieces("aggregate on the stack", size, &words, places)
+            Out::pieces(format!("{} on the stack", aggregate(t)), size, &words, places)
         }
         Class::Indirect => Out::by_reference(places.into_iter().next().unwrap_or_default()),
     }
@@ -751,7 +793,9 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                 let variable = i >= sig.params.len();
                 let mut places = vec![];
                 if *c != Class::Ignore {
-                    let float = matches!(c, Class::Scalar(t) if t.is_float());
+                    // A vector of a lone float is that float.
+                    let float = matches!(c, Class::Scalar(t) if t.is_float())
+                        || matches!(c, Class::Pieces(p) if all[i].is_vector() && p.iter().all(|x| x.0.is_float()));
                     places.push(if float && variable && position < 4 {
                         format!("{} and a copy in xmm{position}", regs[position])
                     } else {
@@ -760,6 +804,14 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
                     position += 1;
                 }
                 let out = match c {
+                    Class::Pieces(p) if all[i].is_vector() => {
+                        let class = if p[0].0.is_float() {
+                            "vector of one element: as that floating point"
+                        } else {
+                            "vector of one element: as that integer"
+                        };
+                        Out::pieces(class, types.size(&all[i]), p, places)
+                    }
                     Class::Pieces(_) => Out::pieces(
                         "aggregate of 1, 2, 4 or 8 bytes: its bytes as an integer",
                         types.size(&all[i]),
@@ -773,6 +825,15 @@ pub fn explain(target: Target, types: &Types, sig: &Signature) -> Option<Explain
             result = match &mapped.ret {
                 // Whole in xmm0, the low doubleword in its low half.
                 Class::Pieces(_) if sig.ret.is_int128() => Out::new(INT128, vec!["xmm0".into()]),
+                // A vector in xmm0, but one of a lone integer, in rax.
+                Class::Pieces(p) if sig.ret.is_vector() => {
+                    let (class, reg) = if p[0].0.is_float() {
+                        ("vector, whole in a vector register", "xmm0")
+                    } else {
+                        ("vector of one element: as that integer", "rax")
+                    };
+                    Out::new(class, vec![reg.into()])
+                }
                 Class::Indirect => in_memory("rcx", ", returned in rax"),
                 Class::Ignore => Out::none(if sig.ret.is_void() { "nothing" } else { "nothing: an empty aggregate" }),
                 Class::Scalar(t) if t.is_float() => Out::new(scalar_kind(&sig.ret), vec!["xmm0".into()]),

@@ -223,6 +223,21 @@ struct Attrs {
     init: Option<bool>,
     /// The qualifiers among the specifiers: those of the base type.
     quals: Quals,
+    /// `vector_size(n)` (`n` bytes), `ext_vector_type(n)` (`n` elements)
+    /// or a vector mode of GCC (`mode(V4SF)`, `n` bytes of elements of a
+    /// size): the base type is a vector ([`Parser::vector_type`]), and
+    /// where the attribute was.
+    vector: Option<(u64, VectorAttr, Loc)>,
+}
+
+/// The attribute that makes a vector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VectorAttr {
+    Size,
+    Ext,
+    /// `mode(V<n><m>)`: the elements of the mode `m`, of this many bytes,
+    /// floats or integers.
+    Mode(u64, bool),
 }
 
 impl Attrs {
@@ -237,6 +252,7 @@ impl Attrs {
             hidden: more.hidden.or(self.hidden),
             init: more.init.or(self.init),
             quals: self.quals,
+            vector: None,
         }
     }
 }
@@ -302,6 +318,24 @@ pub struct Parser {
     in_params: u32,
 }
 
+/// A vector mode of GCC (`V4SF`, `__V16QI__`): the number of elements,
+/// the bytes of one, and whether they are floats.
+fn vector_mode(name: &str) -> Option<(u64, u64, bool)> {
+    let mode = name.trim_matches('_').strip_prefix('V')?;
+    let digits = mode.find(|c: char| !c.is_ascii_digit())?;
+    let count: u64 = mode[..digits].parse().ok()?;
+    let (bytes, float) = match &mode[digits..] {
+        "QI" => (1, false),
+        "HI" => (2, false),
+        "SI" => (4, false),
+        "DI" => (8, false),
+        "SF" => (4, true),
+        "DF" => (8, true),
+        _ => return None,
+    };
+    (count > 0).then_some((count, bytes, float))
+}
+
 pub fn err<T>(loc: Loc, msg: impl Into<String>) -> Result<T> {
     Err(Error::new(loc, msg))
 }
@@ -365,6 +399,11 @@ impl Parser {
                     Arch::I686 => 4,
                     // s390x aligns `__int128` to 8 bytes.
                     Arch::S390x => 8,
+                    _ => 0,
+                },
+                vector_align_cap: match (arch, os) {
+                    (Arch::Aarch64, _) | (Arch::X86_64, Os::Macos) => 16,
+                    (Arch::Armv7, _) => 8,
                     _ => 0,
                 },
                 quad: crate::abi::Conv::of(target).is_some_and(crate::abi::Conv::quad_long_double)
@@ -631,9 +670,11 @@ impl Parser {
         }
         let mut first = true;
         loop {
-            let d = self.declarator(base.clone(), attrs.quals)?;
+            let mut d = self.declarator(base.clone(), attrs.quals)?;
             let (asm_name, more) = self.decl_suffix()?;
             let attrs = attrs.with(more);
+            let typedef_align = (storage == Storage::Typedef).then_some(attrs.align);
+            d.ty = self.declared_type(d.ty, &more, typedef_align)?;
             let Some((name, loc)) = d.name.clone() else {
                 return err(self.loc(), "expected the name of a declaration");
             };
@@ -778,7 +819,8 @@ impl Parser {
 
     /// `__attribute__((...))`: keeps `aligned`, `packed`, `dllimport`,
     /// `visibility`, `constructor` and `destructor` (their priority is
-    /// not kept) and what is said to the inliner.
+    /// not kept), what is said to the inliner, and what makes a vector
+    /// (`vector_size`, `ext_vector_type`, a vector mode).
     fn attribute(&mut self, attrs: &mut Attrs) -> Result<()> {
         self.pos += 1;
         self.expect("(")?;
@@ -801,6 +843,27 @@ impl Parser {
                         Some(a) if a > 0 && (a as u64).is_power_of_two() => attrs.align = attrs.align.max(a as u64),
                         _ => return err(e.loc, "the alignment must be a power of two"),
                     }
+                    self.expect(")")?;
+                } else if name == "vector_size" || name == "ext_vector_type" {
+                    let loc = t.loc;
+                    self.pos += 1;
+                    let e = self.cond_expr()?;
+                    match consteval::int(&e, &self.types) {
+                        Some(n) if n > 0 => {
+                            let kind = if name == "ext_vector_type" { VectorAttr::Ext } else { VectorAttr::Size };
+                            attrs.vector = Some((n as u64, kind, loc));
+                        }
+                        _ => return err(e.loc, format!("the argument of {name} must be a positive integer constant")),
+                    }
+                    self.expect(")")?;
+                } else if name == "mode"
+                    && let Some(mode) = self.toks.get(self.pos + 1).and_then(|m| vector_mode(&m.text))
+                {
+                    // A vector mode of GCC: `V`, the number of elements,
+                    // and the mode of one.
+                    let loc = t.loc;
+                    self.pos += 2;
+                    attrs.vector = Some((mode.0 * mode.1, VectorAttr::Mode(mode.1, mode.2), loc));
                     self.expect(")")?;
                 } else if name == "visibility" {
                     self.pos += 1;
@@ -990,6 +1053,9 @@ impl Parser {
                 }
                 t
             }
+            None if int128 > 0 && attrs.vector.is_some() => {
+                return err(loc, "a vector of __int128 is not supported");
+            }
             None => {
                 if signed > 0 && unsigned > 0 || signed > 1 || unsigned > 1 {
                     return err(loc, "invalid combination of signed and unsigned");
@@ -1030,7 +1096,78 @@ impl Parser {
                 }
             }
         };
+        let ty = self.vector_type(ty, attrs.vector.take())?;
         Ok((ty, storage, attrs))
+    }
+
+    /// The type `ty` made a vector by the attribute `vector` (see
+    /// [`Attrs::vector`]), if there is one: as GCC has it, the vector is
+    /// the type at the bottom of the pointers, arrays and functions `ty`
+    /// is made of. Its elements are integers (not `_Bool` nor `__int128`),
+    /// `float` or `double`, their number a power of two.
+    fn vector_type(&self, ty: Type, vector: Option<(u64, VectorAttr, Loc)>) -> Result<Type> {
+        let Some((n, kind, loc)) = vector else { return Ok(ty) };
+        let ext = kind == VectorAttr::Ext;
+        Ok(match ty {
+            Type::Ptr(t) => Type::Ptr(Rc::new(self.vector_type((*t).clone(), vector)?)),
+            Type::Volatile(t) => Type::Volatile(Rc::new(self.vector_type((*t).clone(), vector)?)),
+            Type::Array(t, len) => Type::Array(Rc::new(self.vector_type((*t).clone(), vector)?), len),
+            Type::Func(f) => {
+                let ret = self.vector_type(f.ret.clone(), vector)?;
+                Type::Func(Rc::new(FuncType { ret, ..(*f).clone() }))
+            }
+            elem => {
+                let what = match kind {
+                    VectorAttr::Ext => "ext_vector_type",
+                    VectorAttr::Size => "vector_size",
+                    VectorAttr::Mode(..) => "mode",
+                };
+                let ok = match &elem {
+                    Type::Int(k, _) => !matches!(k, IntKind::Bool | IntKind::Int128),
+                    Type::Float | Type::Double(false) => true,
+                    Type::Double(true) => !self.types.quad,
+                    _ => false,
+                };
+                if !ok {
+                    let name = self.types.name(&elem);
+                    return err(loc, format!("{what} on '{name}': the elements of a vector are integers or floats"));
+                }
+                let size = self.types.size(&elem);
+                if let VectorAttr::Mode(bytes, float) = kind
+                    && (bytes != size || elem.is_float() != float)
+                {
+                    let name = self.types.name(&elem);
+                    return err(
+                        loc,
+                        format!("a vector mode of elements of {bytes} bytes on '{name}' is not supported"),
+                    );
+                }
+                let count = if ext { n } else { n / size };
+                if !ext && !n.is_multiple_of(size) || !count.is_power_of_two() || count > 1 << 16 {
+                    return err(
+                        loc,
+                        format!(
+                            "{what}({n}) on '{}': the number of elements must be a power of two",
+                            self.types.name(&elem)
+                        ),
+                    );
+                }
+                self.types.vector_of(elem, count as u32)
+            }
+        })
+    }
+
+    /// A declared type with what follows its declarator: a vector by
+    /// `vector_size`, and for a name of a type (`typedef`) the alignment
+    /// asked of a vector, which may lower it, as GCC and clang have it.
+    fn declared_type(&self, ty: Type, more: &Attrs, typedef: Option<u64>) -> Result<Type> {
+        let ty = self.vector_type(ty, more.vector)?;
+        Ok(match ty {
+            Type::Vector(e, n, _) if typedef.is_some_and(|a| a > 0) => {
+                Type::Vector(e, n, typedef.expect("some") as u32)
+            }
+            ty => ty,
+        })
     }
 
     /// The type of `__builtin_va_list` on the target.
@@ -1197,6 +1334,7 @@ impl Parser {
                     None
                 };
                 let (_, more) = self.decl_suffix()?;
+                let ty = self.declared_type(ty, &more, None)?;
                 if width.is_none() {
                     if ty.is_func() {
                         return err(self.loc(), "a member cannot be a function");
@@ -1540,12 +1678,15 @@ impl Parser {
                 }
                 let ploc = self.loc();
                 let (base, _, pattrs) = self.declspec()?;
-                let d = self.declarator(base, pattrs.quals)?;
+                let mut d = self.declarator(base, pattrs.quals)?;
                 // Attributes after the declarator of a parameter, as
-                // `int b __attribute__((unused))`: read and left.
+                // `int b __attribute__((unused))`: read and left, but a
+                // vector.
+                let mut more = Attrs::default();
                 while self.is("__attribute__") || self.is("__attribute") {
-                    self.attribute(&mut Attrs::default())?;
+                    self.attribute(&mut more)?;
                 }
+                d.ty = self.declared_type(d.ty, &more, None)?;
                 // An array is a pointer to its elements, which have the
                 // qualifiers; the parameter itself has none then.
                 let (ty, volatile, quals) = match d.ty {
@@ -1888,9 +2029,10 @@ impl Parser {
             return Ok(Stmt::Empty);
         }
         loop {
-            let d = self.declarator(base.clone(), attrs.quals)?;
+            let mut d = self.declarator(base.clone(), attrs.quals)?;
             let (asm_name, more) = self.decl_suffix()?;
             let align = attrs.align.max(more.align);
+            d.ty = self.declared_type(d.ty, &more, (storage == Storage::Typedef).then_some(align))?;
             let Some((name, loc)) = d.name else { return err(self.loc(), "expected the name of a declaration") };
             if !self.pending_sizes.is_empty() {
                 if !items.is_empty() {
@@ -2251,6 +2393,23 @@ impl Parser {
                 self.init_array(elem, *n, off, out, false)?;
                 Ok(())
             }
+            Type::Vector(elem, n, _) => {
+                // A vector expression, or elements with braces left out.
+                let start = self.pos;
+                let e = self.assign_expr()?;
+                let e = self.rvalue(e);
+                if e.ty.is_vector() {
+                    let e = self.assign_conv(e, ty, "initialization")?;
+                    out.push(InitItem { offset: off, kind: InitKind::Copy(e) });
+                    return Ok(());
+                }
+                if top {
+                    return err(e.loc, format!("cannot initialize '{}' with this expression", self.types.name(ty)));
+                }
+                self.pos = start;
+                self.init_array(elem, Some(*n as u64), off, out, false)?;
+                Ok(())
+            }
             Type::Record(id) => {
                 // A structure expression, or members with braces left out.
                 let start = self.pos;
@@ -2292,6 +2451,10 @@ impl Parser {
                 Ok(())
             }
             Type::Record(id) => self.init_record(*id, off, out, true),
+            Type::Vector(elem, n, _) => {
+                self.init_array(elem, Some(*n as u64), off, out, true)?;
+                Ok(())
+            }
             _ => {
                 if self.eat("}") {
                     // `= {}`: zero.
@@ -2393,7 +2556,11 @@ impl Parser {
     /// What follows a designator: more designators, then `=` and the value.
     fn designated(&mut self, ty: &Type, off: u64, out: &mut Vec<InitItem>) -> Result<()> {
         if self.is("[") {
-            let Type::Array(elem, n) = ty else { return err(self.loc(), "array designator for a non-array") };
+            let (elem, n) = match ty {
+                Type::Array(elem, n) => (elem.clone(), *n),
+                Type::Vector(elem, n, _) => (elem.clone(), Some(*n as u64)),
+                _ => return err(self.loc(), "array designator for a non-array"),
+            };
             let loc = self.loc();
             self.pos += 1;
             let k = self.case_value()?;
@@ -2401,8 +2568,8 @@ impl Parser {
             if k < 0 || n.is_some_and(|n| k as u64 >= n) {
                 return err(loc, "array index in initializer out of bounds");
             }
-            let esize = self.size_of(elem);
-            return self.designated(elem, off + k as u64 * esize, out);
+            let esize = self.size_of(&elem);
+            return self.designated(&elem, off + k as u64 * esize, out);
         }
         if self.is(".") {
             let Type::Record(id) = ty else { return err(self.loc(), "field designator for a non-structure") };

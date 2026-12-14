@@ -1,0 +1,326 @@
+/* The vectors of GCC (`__attribute__((vector_size(N)))`) across calls,
+   compiled twice, as side A (-DSIDE_A) and as side B, like abi.c: each
+   side defines the functions below under its own prefix and calls those
+   of the other side and its own, and every result goes to check().
+
+   Vectors of 2, 4, 8, 16, 32 and 64 bytes, of integers and of floats, as
+   arguments and results: among integers and floats, after the registers
+   are all taken (on the stack), through a pointer to a function, through
+   the address of one, and among variable arguments (passed by RYVEX, read
+   by clang's va_arg). The vectors of 16 bytes are left out on
+   PowerPC64 (clang passes them in the registers of Altivec, which RYVEX
+   refuses) and on Windows on ARM64 (whole in a vector register, which
+   its backend does not place: refused), those of 32 and 64 bytes on x86-64 (clang returns them in
+   registers of SSE, GCC in memory: refused), and on x86-64 Linux one of
+   one double; on AArch64 the results of fewer than 8 bytes. i686, ARMv7 and SPARC64
+   pass vectors in registers RYVEX refuses: the file is not run there. */
+
+#include <stdarg.h>
+
+#ifdef SIDE_A
+#define MINE(name) a_##name
+#define THEIRS(name) b_##name
+#else
+#define MINE(name) b_##name
+#define THEIRS(name) a_##name
+#endif
+
+#if defined(__powerpc__) || defined(_WIN32) && defined(__aarch64__)
+#define HAS16 0
+#else
+#define HAS16 1
+#endif
+/* x86-64 System V: clang passes a vector of one double in memory and
+   returns it in xmm0, GCC returns it in memory (refused). */
+#if defined(__x86_64__) && !defined(_WIN32)
+#define ONE_DOUBLE 0
+#else
+#define ONE_DOUBLE 1
+#endif
+/* AArch64: clang returns a vector of fewer than 8 bytes with its elements
+   widened in a vector register (refused). */
+#ifdef __aarch64__
+#define SMALL_RESULTS 0
+#else
+#define SMALL_RESULTS 1
+#endif
+#ifdef __x86_64__
+#define HAS32 0
+#else
+#define HAS32 1
+#endif
+
+typedef unsigned long long u64;
+typedef long long i64;
+
+typedef signed char v2c __attribute__((vector_size(2)));
+typedef unsigned char v4c __attribute__((vector_size(4)));
+typedef float v1f __attribute__((vector_size(4)));
+typedef int v2i __attribute__((vector_size(8)));
+typedef float v2f __attribute__((vector_size(8)));
+typedef double v1d __attribute__((vector_size(8)));
+typedef short v4s __attribute__((vector_size(8)));
+typedef float v4f __attribute__((vector_size(16)));
+typedef int v4i __attribute__((vector_size(16)));
+typedef double v2d __attribute__((vector_size(16)));
+typedef short v8s __attribute__((vector_size(16)));
+typedef long long v2l __attribute__((vector_size(16)));
+typedef float v8f __attribute__((vector_size(32)));
+typedef long long v4l __attribute__((vector_size(32)));
+typedef double v8d __attribute__((vector_size(64)));
+
+void check(u64 value);
+
+/* Each element in one value; a float as four times itself. */
+#define FOLD(v, n, conv)                          \
+    do {                                          \
+        u64 h_ = 17;                              \
+        for (int i_ = 0; i_ < (n); i_++)          \
+            h_ = h_ * 31 + (u64)conv((v)[i_]);    \
+        check(h_);                                \
+    } while (0)
+#define INT(x) (x)
+#define FLT(x) ((i64)((x) * 4))
+
+#if SMALL_RESULTS
+v2c MINE(c2)(v2c a, int k) { return a + (signed char)k; }
+v4c MINE(c4)(int k, v4c a, v4c b) { return (a ^ b) + (unsigned char)k; }
+#endif
+/* The small ones as arguments only. */
+i64 MINE(small)(v2c a, int k, v4c b, v2c c) { return (a[0] + 3 * a[1]) * k + b[0] + 5 * b[1] + 7 * b[2] + b[3] - c[1]; }
+v1f MINE(f1)(v1f a, float x) { return a * x; }
+v2i MINE(i2)(v2i a, i64 k, v2i b) { return a * b + (int)k; }
+v2f MINE(f2)(double d, v2f a, float x, v2f b) { return a + b * x + (float)d; }
+#if ONE_DOUBLE
+v1d MINE(d1)(v1d a, int k, v1d b) { return a - b + k; }
+#endif
+v4s MINE(s4)(v4s a, v4s b) { return (a << 2) - b; }
+
+#if HAS16
+v4f MINE(f4)(v4f a, v4f b) { return a * b + 1; }
+v4i MINE(i4)(int k, v4i a, double d, v4i b, i64 l) { return (a - b) * k + (int)d + (int)l; }
+v2d MINE(d2)(v2d a, float x, v2d b) { return a / 2 + b * x; }
+v8s MINE(s8)(v8s a, short k) { return a * k + (v8s){1, 2, 3, 4, 5, 6, 7, 8}; }
+v2l MINE(l2)(v2l a, v2l b) { return a + (b << 3); }
+/* Ten: the registers of vectors of most targets taken, the last ones on
+   the stack. */
+v4f MINE(ten)(v4f a, v4f b, v4f c, v4f d, v4f e, v4f f, v4f g, v4f h, v4f i, v4f j) {
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h + 9 * i + 10 * j;
+}
+/* Floats first, then the vectors and more floats. */
+v2d MINE(after_floats)(double a, double b, double c, double d, double e, double f, double g, v2d x, double h, v2d y,
+                       float i) {
+    return x * (a + b + c + d) + y * (e + f + g) + h + i;
+}
+/* The integer registers taken. */
+v4i MINE(after_ints)(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, v4i x, i64 h, v4i y) {
+    return x * (int)(a + b + c) + y * (int)(d + e + f) + (int)(g + h);
+}
+/* A small vector among large ones. */
+v2f MINE(mixed)(v4f a, v2f b, v4i c, v4c d) {
+    return b + (v2f){a[0] + (float)c[1], a[3] - (float)d[2]};
+}
+#endif
+
+#if HAS32
+v8f MINE(f8)(v8f a, int k, v8f b) { return a + b * (float)k; }
+v4l MINE(l4)(v4l a, v4l b, i64 k) { return a - b + k; }
+v8d MINE(d8)(v8d a, double x) { return a * x; }
+#endif
+
+/* Vectors among variable arguments: RYVEX passes them, but its va_arg
+   does not read one. The side built by clang reads them; the side built
+   by RYVEX gives back what its caller computed (in vary_expected), so
+   that the output is that of clang only when the vectors a caller of
+   RYVEX passed arrived where clang's va_arg reads them. */
+#ifdef SIDE_A
+u64 vary_expected;
+#else
+extern u64 vary_expected;
+#endif
+
+/* MIPS64 big-endian: clang's va_arg reads a variable vector of 4 bytes
+   at the other end of its doubleword than clang's caller puts it (clang
+   disagrees with itself): left out there. On Windows, x64 and ARM64,
+   clang's va_arg does not read the vectors of 8 bytes or fewer its
+   caller passes: the small ones are left out there. */
+#if defined(__mips__) && defined(__MIPSEB__)
+#define VARY_SMALL 0
+#else
+#define VARY_SMALL 1
+#endif
+#ifdef _WIN32
+#define VARY 0
+#else
+#define VARY 1
+#endif
+
+static u64 vary_hash(v2i a, double d, v2f b, v4c c) {
+    return ((u64)a[0] * 31 + (u64)a[1]) * 37 + (u64)(i64)(d * 4) * 41 + (u64)FLT(b[0]) * 43 + (u64)FLT(b[1]) * 47
+           + (u64)(VARY_SMALL ? c[0] + 3 * c[1] + 5 * c[2] + 7 * c[3] : 0);
+}
+
+#if HAS16
+static u64 vary16_hash(v4f e, int k, v2l l) {
+    return ((u64)FLT(e[0]) * 3 + (u64)FLT(e[1]) * 5 + (u64)FLT(e[2]) * 7 + (u64)FLT(e[3])) * 11 + (u64)k * 13
+           + (u64)l[0] * 17 + (u64)l[1];
+}
+#endif
+
+#ifdef __RYVEX__
+u64 MINE(vary)(int n, ...) { return vary_expected + (u64)n; }
+#if HAS16
+u64 MINE(vary16)(int n, ...) { return vary_expected + (u64)n; }
+#endif
+#else
+u64 MINE(vary)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    v2i a = va_arg(ap, v2i);
+    double d = va_arg(ap, double);
+    v2f b = va_arg(ap, v2f);
+    v4c c = {0};
+#if VARY_SMALL
+    c = va_arg(ap, v4c);
+#endif
+    va_end(ap);
+    return vary_hash(a, d, b, c) + (u64)n;
+}
+#if HAS16
+u64 MINE(vary16)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    v4f e = va_arg(ap, v4f);
+    int k = va_arg(ap, int);
+    v2l l = va_arg(ap, v2l);
+    va_end(ap);
+    return vary16_hash(e, k, l) + (u64)n;
+}
+#endif
+#endif
+
+typedef v2i (*vfn)(v2i, i64, v2i);
+vfn MINE(pick)(void) { return MINE(i2); }
+
+void MINE(store)(v2f a, v4c b, v2f *pa, v4c *pb) {
+    *pa = a + 1;
+    *pb = b - 1;
+}
+
+#if SMALL_RESULTS
+v2c THEIRS(c2)(v2c, int);
+v4c THEIRS(c4)(int, v4c, v4c);
+#endif
+i64 THEIRS(small)(v2c, int, v4c, v2c);
+v1f THEIRS(f1)(v1f, float);
+v2i THEIRS(i2)(v2i, i64, v2i);
+v2f THEIRS(f2)(double, v2f, float, v2f);
+#if ONE_DOUBLE
+v1d THEIRS(d1)(v1d, int, v1d);
+#endif
+v4s THEIRS(s4)(v4s, v4s);
+#if HAS16
+v4f THEIRS(f4)(v4f, v4f);
+v4i THEIRS(i4)(int, v4i, double, v4i, i64);
+v2d THEIRS(d2)(v2d, float, v2d);
+v8s THEIRS(s8)(v8s, short);
+v2l THEIRS(l2)(v2l, v2l);
+v4f THEIRS(ten)(v4f, v4f, v4f, v4f, v4f, v4f, v4f, v4f, v4f, v4f);
+v2d THEIRS(after_floats)(double, double, double, double, double, double, double, v2d, double, v2d, float);
+v4i THEIRS(after_ints)(i64, i64, i64, i64, i64, i64, i64, v4i, i64, v4i);
+v2f THEIRS(mixed)(v4f, v2f, v4i, v4c);
+#endif
+#if HAS32
+v8f THEIRS(f8)(v8f, int, v8f);
+v4l THEIRS(l4)(v4l, v4l, i64);
+v8d THEIRS(d8)(v8d, double);
+#endif
+u64 THEIRS(vary)(int, ...);
+#if HAS16
+u64 THEIRS(vary16)(int, ...);
+#endif
+vfn THEIRS(pick)(void);
+void THEIRS(store)(v2f, v4c, v2f *, v4c *);
+
+/* Each case with the function of the other side, then with that of this
+   one. */
+#define BOTH(n, conv, name, ...)                    \
+    do {                                            \
+        FOLD(THEIRS(name)(__VA_ARGS__), n, conv);   \
+        FOLD(MINE(name)(__VA_ARGS__), n, conv);     \
+    } while (0)
+
+void MINE(run)(i64 k) {
+    int j = (int)k;
+    float x = (float)j / 2;
+    v2c c2 = {(signed char)(j * 3), (signed char)(100 + j)};
+    v4c c4 = {(unsigned char)j, 200, (unsigned char)(j * 7), 9}, c4b = {1, 2, (unsigned char)(250 + j), 4};
+    v1f f1 = {x + 1};
+    v2i i2 = {j, j * 1000}, i2b = {-7, j + 3};
+    v2f f2 = {x, x + 2}, f2b = {3, x * 4};
+    v1d d1 = {x * 8};
+    v4s s4 = {(short)j, -3, 300, (short)(j * j)}, s4b = {5, 6, (short)j, -8};
+    check(sizeof(v2c) + 10 * sizeof(v4c) + 100 * sizeof(v2i) + 1000 * sizeof(v1d));
+#if SMALL_RESULTS
+    BOTH(2, INT, c2, c2, j);
+    BOTH(4, INT, c4, j, c4, c4b);
+#endif
+    check((u64)THEIRS(small)(c2, j, c4b, c2 + 1));
+    check((u64)MINE(small)(c2, j, c4b, c2 + 1));
+    BOTH(1, FLT, f1, f1, x);
+    BOTH(2, INT, i2, i2, k, i2b);
+    BOTH(2, FLT, f2, x * 2, f2, x, f2b);
+#if ONE_DOUBLE
+    BOTH(1, FLT, d1, d1, j, d1 + 1);
+#endif
+    BOTH(4, INT, s4, s4, s4b);
+#if HAS16
+    v4f f4 = {x, x + 1, -x, 2 * x}, f4b = {3, x, 0.5f, -1};
+    v4i i4 = {j, -j, j * j, 77}, i4b = {1, 2, 3, j};
+    v2d d2 = {x * 3, -x}, d2b = {0.25, x + 5};
+    v8s s8 = {1, (short)j, 3, -4, 5, 6, (short)(j * 9), 8};
+    v2l l2 = {k << 40, -k}, l2b = {k, 1000000007};
+    BOTH(4, FLT, f4, f4, f4b);
+    BOTH(4, INT, i4, j, i4, x, i4b, k * 3);
+    BOTH(2, FLT, d2, d2, x, d2b);
+    BOTH(8, INT, s8, s8, (short)(j + 1));
+    BOTH(2, INT, l2, l2, l2b);
+    BOTH(4, FLT, ten, f4, f4b, f4 + 1, f4b + 2, f4 * 2, f4b * 3, f4 - 1, f4b - 2, f4 + f4b, f4 - f4b);
+    BOTH(2, FLT, after_floats, x, x + 1, x + 2, x + 3, x + 4, x + 5, x + 6, d2, x + 7, d2b, x + 8);
+    BOTH(4, INT, after_ints, k, k + 1, k + 2, k + 3, k + 4, k + 5, k + 6, i4, k + 7, i4b);
+    BOTH(2, FLT, mixed, f4, f2, i4, c4);
+#endif
+#if HAS32
+    v8f f8 = {x, 1, 2, 3, x + 4, 5, 6, -x}, f8b = {1, x, 1, x, 2, x, 2, x};
+    v4l l4 = {k, k << 33, -k, 5}, l4b = {k * 3, 7, k << 20, -9};
+    v8d d8 = {x, 1, 2, 3, 4, 5, 6, x * 7};
+    BOTH(8, FLT, f8, f8, j, f8b);
+    BOTH(4, INT, l4, l4, l4b, k);
+    BOTH(8, FLT, d8, d8, x + 1);
+#endif
+    /* The functions of the other side only: a call of RYVEX to a
+       function of its module with variable arguments does not take
+       a vector of 16 bytes on x86-64. */
+#if VARY
+    vary_expected = vary_hash(i2, x * 3, f2b, c4b);
+#endif
+#if VARY && VARY_SMALL
+    check(THEIRS(vary)(j, i2, (double)(x * 3), f2b, c4b));
+#elif VARY
+    check(THEIRS(vary)(j, i2, (double)(x * 3), f2b));
+#endif
+#if HAS16
+    vary_expected = vary16_hash(f4b, j * 5, l2);
+    check(THEIRS(vary16)(j + 1, f4b, j * 5, l2));
+#endif
+    FOLD(THEIRS(pick)()(i2b, k, i2), 2, INT);
+    FOLD(MINE(pick)()(i2b, k, i2), 2, INT);
+    v2f pa;
+    v4c pb;
+    THEIRS(store)(f2, c4, &pa, &pb);
+    FOLD(pa, 2, FLT);
+    FOLD(pb, 4, INT);
+    MINE(store)(f2b, c4b, &pa, &pb);
+    FOLD(pa, 2, FLT);
+    FOLD(pb, 4, INT);
+}

@@ -883,13 +883,17 @@ pub fn va_arg_indirect(t: &Type, conv: Conv, types: &Types) -> bool {
 /// structures aligned to more than 16 bytes on x86-64, and on AArch64 those
 /// whose members align them to more than 8 bytes but those in an even pair
 /// of registers ([`even_pair`]), which the convention places otherwise
-/// than the mapping, and a `long double` where
-/// C has another type for it than RYVEX ([`long_double_refused`]).
+/// than the mapping, a `long double` where C has another type for it than
+/// RYVEX ([`long_double_refused`]), and a vector, on every target.
 pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static str> {
     if let Some(why) = types.long_double_refused
         && has_long_double(t, types)
     {
         return Some(why);
+    }
+    // A vector is read nowhere.
+    if t.is_vector() {
+        return Some("a vector");
     }
     match conv {
         // AArch64: a homogeneous aggregate of `long double` is in the save
@@ -953,8 +957,9 @@ pub fn stack_even(t: &Type, conv: Conv, types: &Types) -> bool {
 /// argument or a result, each whole in a vector register: 1 for one, and
 /// for a homogeneous aggregate of them (1 to 4, through structures, arrays
 /// and unions, a union counted as its largest member, nothing else in it
-/// and no member out of its alignment) their number. 0 for any other type,
-/// and on the other targets.
+/// and no member out of its alignment) their number. 1 also for a vector
+/// of 16 bytes, on AArch64 Linux and x86-64 (in a register of SSE). 0 for
+/// any other type, and on the other targets.
 pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
     fn count(t: &Type, types: &Types) -> Option<u64> {
         match t {
@@ -975,6 +980,10 @@ pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
             Type::Double(true) => Some(1),
             _ => None,
         }
+    }
+    // A vector of 16 bytes, whole in a register of SSE or NEON.
+    if matches!(conv, Conv::Aapcs64 | Conv::SysV) && t.vector().is_some() {
+        return usize::from(types.size(t) == 16);
     }
     if conv != Conv::Aapcs64 || !types.quad {
         return 0;
@@ -1000,9 +1009,11 @@ pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
 /// by their index among the parameters, and whether the results are such
 /// halves: what [`ryvex_ir::Function::quads`] and
 /// [`ryvex_ir::Function::quad_ret`] say of a definition, and what a call
-/// places whole in vector registers. Nothing on the other targets.
+/// places whole in vector registers. The same for the vectors of 16 bytes
+/// on AArch64 Linux and x86-64 ([`quad_members`]). Nothing on the other
+/// targets.
 pub fn quads(params: &[Type], ret: &Type, sig: &Sig, conv: Conv, types: &Types) -> (Vec<u32>, bool) {
-    if conv != Conv::Aapcs64 || !types.quad {
+    if !matches!(conv, Conv::Aapcs64 | Conv::SysV) {
         return (vec![], false);
     }
     let mut at = usize::from(sig.sret);
@@ -1468,12 +1479,139 @@ pub fn classify(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Opti
 fn classify_value(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<String>) {
     match t {
         Type::Void => (Class::Ignore, None),
+        Type::Vector(..) => vector(t, conv, types, pass),
+        // i686 passes every aggregate on the stack, in words.
+        Type::Record(_) | Type::Array(..) if has_vector(t, types) && conv == Conv::I386 && pass != Pass::Result => {
+            let words = types.size(t).div_ceil(4) as u32;
+            (Class::Pieces((0..words).map(|i| (T::I32, 4 * i)).collect()), Some(VECTOR_MEMBER.into()))
+        }
+        Type::Record(_) | Type::Array(..) if has_vector(t, types) => (Class::Indirect, Some(VECTOR_MEMBER.into())),
         Type::Record(_) | Type::Array(..) => aggregate(t, conv, types, pass),
         t if t.is_int128() => int128(conv, pass),
         t if types.is_x87(t) => x87(conv, pass),
         t if types.is_quad(t) => quad(conv, pass),
         t => (Class::Scalar(scalar_for(t, conv)), None),
     }
+}
+
+/// What [`Sig::c_abi`] says of a structure, a union or an array with a
+/// vector among its members, passed or returned by value: the classes of
+/// the conventions for them (the homogeneous aggregates of vectors of
+/// AArch64, the classes SSEUP of x86-64) are not followed.
+const VECTOR_MEMBER: &str = "a structure or union with a vector member passed by value";
+
+/// Whether a vector of GCC is among the members of an aggregate, at any
+/// depth.
+pub fn has_vector(t: &Type, types: &Types) -> bool {
+    match t {
+        Type::Vector(..) => true,
+        Type::Record(id) => types.record(*id).fields.iter().any(|f| has_vector(&f.ty, types)),
+        Type::Array(e, _) | Type::Volatile(e) => has_vector(e, types),
+        _ => false,
+    }
+}
+
+/// Why the C convention of a target is not followed for a vector of GCC
+/// (`vector_size`) passed or returned by value, or for an aggregate with
+/// one among its members; `None` where it is. What clang does: x86-64
+/// passes those of 32 and 64 bytes in memory but returns them in
+/// registers of SSE (GCC in memory), and so one of one `double` on Linux
+/// and macOS; PowerPC64 passes those of 16 bytes
+/// in the vector registers of Altivec, i686, ARMv7 and SPARC64 vectors
+/// in registers of SSE, NEON and of floats; macOS and Windows on ARM64
+/// one of 16 bytes whole in a vector register, which their backend does
+/// not place; AArch64 returns one of fewer than 8 bytes (but a `float`
+/// alone) widened, each element in a larger one of a vector register.
+pub fn vector_refused(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<&'static str> {
+    let Some((elem, n)) = t.vector() else {
+        return (matches!(t, Type::Record(_) | Type::Array(..)) && has_vector(t, types)).then_some(VECTOR_MEMBER);
+    };
+    let size = types.size(t);
+    match conv {
+        Conv::Aapcs64 | Conv::Apple64 | Conv::WinArm64
+            if pass == Pass::Result && size < 8 && !(n == 1 && elem.is_float()) =>
+        {
+            Some(
+                "a vector of fewer than 8 bytes returned by value (clang returns its elements widened in a vector register)",
+            )
+        }
+        Conv::SysV | Conv::Win64 if size > 16 => Some("a vector of more than 16 bytes passed by value"),
+        Conv::SysV if t.vector() == Some((&Type::Double(false), 1)) => {
+            Some("a vector of one double passed by value (clang returns it in xmm0, GCC in memory)")
+        }
+        Conv::Elfv2 | Conv::Elfv1 if size == 16 => {
+            Some("a vector of 16 bytes passed by value (PowerPC64 passes it in a vector register of Altivec)")
+        }
+        Conv::Apple64 | Conv::WinArm64 if size == 16 => Some("a vector of 16 bytes passed by value"),
+        Conv::I386 | Conv::AapcsVfp | Conv::V9 => Some("a vector passed by value"),
+        _ => None,
+    }
+}
+
+/// The class of a vector of GCC, as clang passes and returns one (where
+/// [`vector_refused`] says why not, a class RYVEX keeps between its own
+/// functions):
+///
+/// - x86-64: up to 4 bytes in an integer register, 8 in the low half of a
+///   register of SSE (but one `double` alone, in memory), 16 whole in one
+///   ([`quads`]: two `f64`, the halves);
+/// - AArch64: up to 4 bytes in an integer register, 8 in a `d` register,
+///   16 whole in a `q` register ([`quads`]), more by the address of a copy
+///   and in memory;
+/// - RISC-V 64 and LoongArch: in the integer registers of their
+///   doublewords up to 16 bytes, as an `__int128` (at an even place
+///   among variable arguments); more by the address of a copy and in
+///   memory; RISC-V 32: up to 8 bytes as an `int` or a `long long`;
+/// - PowerPC64: up to 8 bytes in an integer register, as the integer they
+///   make; more than 16 by the address of a copy and in memory;
+/// - MIPS64: as a structure of its size, in its doublewords (from an even
+///   register when it is aligned to 16 bytes); returned in v0 and v1 up to
+///   16 bytes, in memory beyond;
+/// - s390x: by the address of a copy, and in memory;
+/// - Windows on x86-64: by the address of a copy aligned to 16 bytes, but
+///   one of one element as that element; returned in xmm0 (in rax, one of
+///   one 64-bit integer).
+fn vector(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<String>) {
+    let (elem, n) = t.vector().expect("a vector");
+    let size = types.size(t);
+    let ret = pass == Pass::Result;
+    let why = vector_refused(t, conv, types, pass).map(String::from);
+    let words =
+        |w: T, bytes: u64| Class::Pieces((0..size.div_ceil(bytes) as u32).map(|i| (w, i * bytes as u32)).collect());
+    let class = match conv {
+        Conv::SysV | Conv::Apple64 | Conv::Aapcs64 | Conv::WinArm64 => match size {
+            // AArch64: a `float` alone, returned in s0.
+            4 if ret && conv != Conv::SysV && n == 1 && elem.is_float() => Class::Pieces(vec![(T::F32, 0)]),
+            ..=4 => Class::Pieces(vec![(T::I32, 0)]),
+            8 if conv == Conv::SysV && n == 1 && *elem == Type::Double(false) => {
+                if ret {
+                    Class::Indirect
+                } else {
+                    Class::Stack(1)
+                }
+            }
+            // macOS on x86-64 (the System V target whose `long double` is
+            // not that of x87): a lone `long` or `long long` in an integer
+            // register, as clang has it there.
+            8 if conv == Conv::SysV && !types.x87 && n == 1 && elem.is_integer() => Class::Pieces(vec![(T::I64, 0)]),
+            8 => Class::Pieces(vec![(T::F64, 0)]),
+            16 => Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]),
+            _ => Class::Indirect,
+        },
+        Conv::Lp64d | Conv::La64 if size <= 16 => words(T::I64, 8),
+        Conv::Elfv2 | Conv::Elfv1 if size < 8 && types.big_endian => Class::Right(size as u32),
+        Conv::Elfv2 | Conv::Elfv1 if size <= 8 => Class::Pieces(vec![(T::I64, 0)]),
+        Conv::N64 if !ret || size <= 16 => words(T::I64, 8),
+        Conv::Ilp32d if size <= 4 => Class::Pieces(vec![(T::I32, 0)]),
+        Conv::Ilp32d if size == 8 => Class::Pieces(vec![(T::I64, 0)]),
+        Conv::Win64 if n == 1 && elem.is_float() => Class::Pieces(vec![(scalar(elem), 0)]),
+        Conv::Win64 if n == 1 => Class::Pieces(vec![(T::I64, 0)]),
+        Conv::Win64 if ret && size <= 4 => Class::Pieces(vec![(T::F32, 0)]),
+        Conv::Win64 if ret && size <= 16 => words(T::F64, 8),
+        Conv::I386 if !ret => words(T::I32, 4),
+        _ => Class::Indirect,
+    };
+    (class, why)
 }
 
 /// The class of a `long double` of 128 bits: its two doublewords, in the
@@ -1522,10 +1660,19 @@ fn int128(conv: Conv, pass: Pass) -> (Class, Option<String>) {
 /// arguments of the targets whose `va_list` is a pointer reads it: an
 /// `__int128` on RISC-V, LoongArch, SPARC64, Windows on ARM64 and macOS on
 /// Apple Silicon, a `long double` of 128 bits on RISC-V 64, LoongArch,
-/// MIPS64 and SPARC64.
-pub fn va_even(t: &Type, conv: Conv) -> bool {
+/// MIPS64 and SPARC64, a vector of 16 bytes aligned to 16 on RISC-V 64 and
+/// LoongArch ([`vector_pair`]).
+pub fn va_even(t: &Type, conv: Conv, types: &Types) -> bool {
     t.is_int128() && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::V9 | Conv::WinArm64 | Conv::Apple64)
         || *t == Type::Double(true) && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
+        || vector_pair(t, conv, types)
+}
+
+/// RISC-V 64 and LoongArch: a vector of 16 bytes aligned to 16, which
+/// clang passes as an `__int128` (an `i128` of its IR): at an even place
+/// among variable arguments, and at a multiple of 16 bytes of the stack.
+pub fn vector_pair(t: &Type, conv: Conv, types: &Types) -> bool {
+    matches!(conv, Conv::Lp64d | Conv::La64) && t.is_vector() && types.size(t) == 16 && types.align(t) >= 16
 }
 
 /// Maps a C signature onto the IR: the types of the arguments actually
@@ -1536,6 +1683,16 @@ pub fn va_even(t: &Type, conv: Conv) -> bool {
 /// go on the stack, the registers left are filled first.
 pub fn signature(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: Option<usize>, fill: bool) -> Sig {
     let mut sig = signature_of(params, ret, conv, types, named, fill);
+    if sig.c_abi.is_none()
+        && let Some(w) = params
+            .iter()
+            .map(|t| vector_refused(t, conv, types, Pass::Named))
+            .chain([vector_refused(ret, conv, types, Pass::Result)])
+            .flatten()
+            .next()
+    {
+        sig.c_abi = Some(w.into());
+    }
     if let Some(w) = types.long_double_refused
         && sig.c_abi.is_none()
         && params.iter().chain([ret]).any(|t| has_long_double(t, types))
@@ -1766,6 +1923,19 @@ fn sysv_order(params: &[Type], types: &Types, sig: &mut Sig) {
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => vec![T::Ptr],
             Class::X87 => vec![],
         };
+        // A vector of 16 bytes: one register of SSE whole, or two words of
+        // the stack from a multiple of 16 bytes, where the backend puts it.
+        if quad_members(p, Conv::SysV, types) > 0 {
+            if nf < fprs {
+                nf += 1;
+                values.extend([(T::F64, (REGISTER, 0)); 2]);
+            } else {
+                ns = ns.next_multiple_of(2);
+                values.extend([(T::F64, (STACK, ns)), (T::F64, (STACK, ns + 1))]);
+                ns += 2;
+            }
+            continue;
+        }
         let whole = matches!(c, Class::Stack(_)) || p.is_int128() && ni + 2 > gprs || types.is_x87(p);
         if whole {
             if fill_at.is_none() {
@@ -1868,14 +2038,17 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
         // SPARC64 (and MIPS64 for a `long double`), and on RISC-V and
         // LoongArch when it is a variable argument; there, at a multiple of
         // 16 bytes on the stack when no register is left for it.
+        // MIPS64: a vector aligned to 16 bytes or more, at an even place;
+        // RISC-V 64 and LoongArch: one of 16 bytes as an `__int128`.
         let mut pad = vec![];
-        if p.is_int128() || types.is_quad(p) {
+        let even_vector = conv == Conv::N64 && p.is_vector() && types.align(p) >= 16;
+        if p.is_int128() || types.is_quad(p) || even_vector || vector_pair(p, conv, types) {
             match conv {
                 Conv::V9 if ni % 2 == 1 => {
                     pad.push(T::I64);
                     ni += 1;
                 }
-                Conv::N64 if ni % 2 == 1 && types.is_quad(p) => {
+                Conv::N64 if ni % 2 == 1 && (types.is_quad(p) || even_vector) => {
                     pad.push(T::I64);
                     ni += 1;
                 }
@@ -2459,7 +2632,7 @@ fn arm_argument(t: &Type, types: &Types, at: &mut ArmState, base: bool) -> (Clas
         let size = ft.bytes();
         return (Class::Scalar(bits), vec![(bits, ArmLoc::Stack(at.stack(size, size)))]);
     }
-    if !t.is_record() && !matches!(t, Type::Array(..)) {
+    if !t.is_record() && !matches!(t, Type::Array(..)) && !t.is_vector() {
         let st = scalar(t);
         return (Class::Scalar(st), vec![(st, at.integer(st))]);
     }
@@ -2496,7 +2669,7 @@ fn arm_result(ret: &Type, types: &Types, base: bool) -> Class {
     match ret {
         Type::Void => Class::Ignore,
         t if t.is_float() && base => Class::Scalar(if scalar(t) == T::F32 { T::I32 } else { T::I64 }),
-        t if t.is_record() || matches!(t, Type::Array(..)) => {
+        t if t.is_record() || matches!(t, Type::Array(..)) || t.is_vector() => {
             let size = types.size(t);
             match arm_hfa(t, types).filter(|_| !base) {
                 _ if size == 0 => Class::Ignore,
@@ -2764,6 +2937,8 @@ fn signature_win64(params: &[Type], ret: &Type, types: &Types) -> Sig {
         match &c {
             Class::Ignore | Class::X87 => {}
             Class::Scalar(t) => ir_params.push(*t),
+            // A vector of one float or double: that float.
+            Class::Pieces(ps) if ps[..] == [(T::F32, 0)] || ps[..] == [(T::F64, 0)] => ir_params.push(ps[0].0),
             Class::Pieces(_) => ir_params.push(T::I64),
             Class::Stack(words) => ir_params.extend(std::iter::repeat_n(T::I64, *words as usize)),
             Class::Indirect | Class::Narrow(_) | Class::Right(_) => ir_params.push(T::Ptr),

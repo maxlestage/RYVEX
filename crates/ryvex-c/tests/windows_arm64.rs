@@ -2,8 +2,8 @@
 //! code, so:
 //!
 //! - the calling convention between ryvex-c and clang is executed under
-//!   qemu, on Linux: the two sides of `abi/abi.c` and of `abi/registers.c`
-//!   compiled by ryvex-c for Windows on ARM64 (at -O0 and -O2) and by clang
+//!   qemu, on Linux: the two sides of `abi/abi.c`, of `abi/registers.c`
+//!   and of the others of `abi` that suit it compiled by ryvex-c for Windows on ARM64 (at -O0 and -O2) and by clang
 //!   for `aarch64-pc-windows-msvc`, in the four combinations. The code of
 //!   each is that of Windows; only its container changes: the objects of
 //!   RYVEX are written as ELF, without their unwinding information, and the
@@ -122,7 +122,7 @@ fn as_elf(mut obj: Object) -> Vec<u8> {
 /// The assembly clang writes for Windows on ARM64, for an assembler of
 /// Linux: the instructions are the same, the directives that describe
 /// symbols for COFF and the sections of debugging are left out, and the
-/// constants of `.rdata` go to `.rodata`.
+/// constants of `.rdata` go to `.rodata`, local to their object.
 fn assembly_for_linux(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
@@ -135,8 +135,10 @@ fn assembly_for_linux(text: &str) -> String {
             continue;
         }
         let coff = [".def", ".scl", ".type", ".endef", ".addrsig", ".seh_"].iter().any(|d| t.starts_with(d));
-        // The symbol that tells the linker of Windows what the object has.
-        if coff || t.contains("@feat.00") {
+        // The symbol that tells the linker of Windows what the object has;
+        // the constants each object has in a COMDAT of its own, local here.
+        let constant = t.starts_with(".globl") && (t.contains("__xmm@") || t.contains("__real@"));
+        if coff || constant || t.contains("@feat.00") {
             continue;
         }
         out.push_str(line);
@@ -275,6 +277,19 @@ fn ryvex_c_and_clang_pass_int128_with_the_convention_of_windows_on_arm64() {
     }
     let checks = both_ways("int128.c", 120);
     eprintln!("{checks} checks of __int128, each in both directions at -O0 and -O2");
+}
+
+/// The vectors of GCC (`vector_size`) with the convention of Windows on
+/// ARM64 (`abi/vectors.c`): of 8 bytes in a `d` register, smaller ones
+/// in an integer register, larger ones by the address of a copy and in
+/// memory (those of 16 bytes, whole in a `q` register, are refused).
+#[test]
+fn ryvex_c_and_clang_pass_vectors_with_the_convention_of_windows_on_arm64() {
+    if !tools("vectors between ryvex-c and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let checks = both_ways("vectors.c", 100);
+    eprintln!("{checks} checks of vectors, each in both directions at -O0 and -O2");
 }
 
 /// Functions with variable arguments given 40 and 100 of them, of mixed

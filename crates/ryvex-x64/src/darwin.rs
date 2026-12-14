@@ -51,6 +51,10 @@ pub fn compile(module: &Module) -> Result<Object> {
         .unzip();
     let mut data = module.data.clone();
     data.extend(ryvex_codegen::macho_unwind::tables(Arch::X86_64, &functions, &unwind)?);
+    let mut functions = functions;
+    if crate::helpers::needs_sysv_call(&module) {
+        functions.push(crate::helpers::sysv_call());
+    }
     Ok(Object { arch: Arch::X86_64, os: Os::Macos, functions, data })
 }
 

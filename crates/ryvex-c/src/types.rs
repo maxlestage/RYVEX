@@ -17,6 +17,15 @@
 //! 16 bytes aligned to 16 on x86-64, 12 aligned to 4 on i686, its 10 bytes
 //! first.
 //!
+//! A vector of GCC and clang (`__attribute__((vector_size(n)))`,
+//! [`Type::Vector`]) is its elements in a row, an integer or floating
+//! type, their number a power of two; aligned to its size, or less where
+//! clang caps the alignment of vectors on the target
+//! ([`Types::vector_align_cap`]): 16 bytes on AArch64 and on x86-64 macOS,
+//! 8 on ARMv7. The IR has no vector type: the front-end computes on the
+//! elements one by one, and a vector is handled by address, as a
+//! structure is.
+//!
 //! `const` and `restrict` are not part of a type: they change neither the
 //! layout nor the code RYVEX generates (the parser remembers `const` for the
 //! objects with static storage, which go to read-only data). `volatile` is
@@ -68,6 +77,10 @@ pub enum Type {
     Func(Rc<FuncType>),
     /// A structure or a union, by its index in the table of records.
     Record(u32),
+    /// A vector (`__attribute__((vector_size(n)))`): its element, an
+    /// integer or a floating type, the number of its elements (a power of
+    /// two), and its alignment in bytes. Its size is that of its elements.
+    Vector(Rc<Type>, u32, u32),
     /// A `volatile` type, as what a pointer points to and nowhere else:
     /// `Ptr(Volatile(int))` is `volatile int *`. No object and no
     /// expression has this type: reading through the pointer gives an
@@ -326,6 +339,23 @@ impl Type {
         matches!(self, Type::Record(_))
     }
 
+    pub fn is_vector(&self) -> bool {
+        matches!(self, Type::Vector(..))
+    }
+
+    /// A structure, a union or a vector: a value handled by address.
+    pub fn is_aggregate_value(&self) -> bool {
+        matches!(self, Type::Record(_) | Type::Vector(..))
+    }
+
+    /// The element of a vector and their number.
+    pub fn vector(&self) -> Option<(&Type, u32)> {
+        match self {
+            Type::Vector(e, n, _) => Some((e, *n)),
+            _ => None,
+        }
+    }
+
     pub fn is_bool(&self) -> bool {
         matches!(self, Type::Int(IntKind::Bool, _))
     }
@@ -398,6 +428,10 @@ pub struct Types {
     /// bytes in structures, as the System V i386 ABI has them; 8 on s390x,
     /// where `__int128` is.
     pub align_cap: u64,
+    /// The largest alignment of a vector, 0 for none: clang aligns a
+    /// vector to its size, but to at most 16 bytes on AArch64 and on
+    /// x86-64 macOS, 8 on ARMv7.
+    pub vector_align_cap: u64,
     /// `long double` is not `double` but a type of 128 bits or of 80 that
     /// the IR holds in two `i64` values: the binary128 of IEEE 754, of 16
     /// bytes (see [`crate::abi::Conv::quad_long_double`]), or the extended
@@ -471,8 +505,20 @@ impl Types {
             Type::Array(e, n) => self.size(e) * n.unwrap_or(0),
             Type::Vla(..) => 0,
             Type::Record(id) => self.record(*id).size,
+            Type::Vector(e, n, _) => self.size(e) * *n as u64,
             Type::Volatile(t) => self.size(t),
         }
+    }
+
+    /// The vector of `n` elements of type `elem`, aligned as clang aligns
+    /// it on the target: to its size, at most [`Types::vector_align_cap`].
+    pub fn vector_of(&self, elem: Type, n: u32) -> Type {
+        let size = self.size(&elem) * n as u64;
+        let align = match self.vector_align_cap {
+            0 => size,
+            cap => size.min(cap),
+        };
+        Type::Vector(Rc::new(elem), n, align.max(1) as u32)
     }
 
     pub fn align(&self, t: &Type) -> u64 {
@@ -480,6 +526,7 @@ impl Types {
             Type::Void | Type::Func(_) => 1,
             Type::Array(e, _) | Type::Vla(e, _) => self.align(e),
             Type::Record(id) => self.record(*id).align,
+            Type::Vector(_, _, a) => *a as u64,
             Type::Volatile(t) => self.align(t),
             t => match self.size(t).max(1) {
                 n if self.align_cap > 0 => n.min(self.align_cap),
@@ -743,6 +790,9 @@ impl Types {
                 }
             }
             Type::Volatile(t) => format!("volatile {}", self.name(t)),
+            Type::Vector(e, n, _) => {
+                format!("{} __attribute__((vector_size({})))", self.name(e), self.size(e) * *n as u64)
+            }
         }
     }
 
