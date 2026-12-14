@@ -217,6 +217,20 @@ impl Android {
             None => Command::new(exe).output(),
         }
         .map_err(|e| format!("{}: {e}", exe.display()))?;
+        if !out.status.success() || !out.stderr.is_empty() {
+            // Shown with the test when it fails: how the program ended,
+            // and what it wrote on its error output.
+            use std::os::unix::process::ExitStatusExt;
+            eprintln!(
+                "{} {}: {} (signal {:?}), stdout {} bytes, stderr:\n{}",
+                self.name(),
+                exe.display(),
+                out.status,
+                out.status.signal(),
+                out.stdout.len(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         Ok((String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1)))
     }
 
@@ -399,7 +413,7 @@ fn thread_locals(arch: Arch, least: u16) {
         }
     }
     let (wanted, status) = a.run_objects(&[&by_clang[0], &by_clang[1]], &[], &[], &dir, "clang").unwrap();
-    assert_eq!(wanted.lines().count(), 5, "{wanted}");
+    assert_eq!(wanted.lines().count(), 5, "{}: status {status}:\n{wanted}", a.name());
     for (k, what) in ["", "-opt"].iter().enumerate() {
         for (ra, rb) in [(true, false), (false, true), (true, true)] {
             let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side][k] } else { &by_clang[side] };
