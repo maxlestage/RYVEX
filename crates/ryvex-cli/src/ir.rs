@@ -40,15 +40,23 @@ unwind in the code for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,
 PowerPC64, MIPS64, s390x, SPARC64, i686 and ARMv7, for macOS on x86-64
 and arm64 (the tables of clang: __compact_unwind, __gcc_except_tab, with
 the personality from libc++), and for Windows on x86-64 and ARM64 with
-the triples of MinGW (an object, --object, that clang++
---target=x86_64-w64-mingw32 links with libstdc++, or
---target=aarch64-w64-mingw32 with libc++); they are refused elsewhere
-(Rust: -C panic=abort), as are the 80-bit long double of x86-64 and the
-exceptions of the Microsoft C++ library. The functions that ask for the
-stack protector (ssp, sspstrong and sspreq, which clang -fstack-protector,
--fstack-protector-strong and -fstack-protector-all write) get it as
-clang's backend chooses them, after inlining, on Linux and Android for
-x86_64, i686, aarch64, riscv64 and armv7 (no effect elsewhere).
+the triples of MinGW; they are refused elsewhere (Rust: -C panic=abort),
+as are the 80-bit long double of x86-64 and the exceptions of the
+Microsoft C++ library. A Windows program that unwinds or uses the C++
+library (and any Windows program of LLVM IR with --mingw ROOT) is linked by
+RYVEX with the run-time of a toolchain of MinGW-w64, statically, as
+clang++ -static links it: crt2.o, crtbegin.o, the program, libstdc++ (GCC's
+MinGW-w64: libgcc and libgcc_eh after libmingw32) or libc++ (LLVM's:
+compiler-rt and libunwind), libmoldname, libmingwex, libmsvcrt, the import
+libraries of advapi32, shell32, user32 and kernel32, crtend.o. The
+toolchain is under the root --mingw names, else $RYVEX_CROSS_ROOT/usr, else
+/usr: in ROOT/TRIPLE/lib or ROOT/lib (x86_64-w64-mingw32,
+aarch64-w64-mingw32), GCC's files in ROOT/lib/gcc/TRIPLE/VERSION.
+The functions that ask for the stack protector (ssp, sspstrong and sspreq,
+which clang -fstack-protector, -fstack-protector-strong and
+-fstack-protector-all write) get it as clang's backend chooses them, after
+inlining, on Linux and Android for x86_64, i686, aarch64, riscv64 and armv7
+(no effect elsewhere).
 
 FILE may also be a WebAssembly module (.wasm): it is validated and compiled
 ahead of time, with bounds checks and wasm traps, its start function, and
@@ -166,6 +174,7 @@ Options of build:
                    tune writes it: `rounds N`, `module-rounds N`, `passes NAME...` for
                    the module, then `function NAME` and its own `rounds` and `passes`)
   --object         write a relocatable object for a system linker
+  --mingw ROOT     Windows: link with the toolchain of MinGW-w64 under ROOT (above)
   -march=CPU, -msse4.1, -msse4.2, -mavx, -mavx2, -mno-...
                    x86-64: the extensions the vectors of 16 bytes may use (as ryvex cc
                    --help says: x86-64, x86-64-v2, x86-64-v3, haswell..., native); without
@@ -719,6 +728,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut out: Option<PathBuf> = None;
     let mut object = false;
     let mut pipeline = None;
+    // --mingw ROOT: the toolchain of MinGW-w64 a Windows program is linked
+    // with.
+    let mut mingw_root: Option<PathBuf> = None;
     // -march=, -msse4.1, -mavx...: the processor of x86-64 the code is for.
     let mut cpu_options: Vec<String> = vec![];
     while !args.is_empty() {
@@ -734,6 +746,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             }
             "-o" if !args.is_empty() => out = Some(PathBuf::from(args.remove(0))),
             "--object" => object = true,
+            "--mingw" if !args.is_empty() => mingw_root = Some(PathBuf::from(args.remove(0))),
+            _ if a.starts_with("--mingw=") => mingw_root = Some(PathBuf::from(&a["--mingw=".len()..])),
             _ => return Err(format!("unknown option {a}")),
         }
     }
@@ -753,6 +767,18 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let (arch, os) = (target.arch, target.os);
     let linux = os.elf() || arch == ryvex_codegen::Arch::Wasm32;
+    if mingw_root.is_some() && (os != ryvex_codegen::Os::Windows || !is_llvm(file) || object) {
+        return Err(format!(
+            "--mingw names the toolchain a Windows executable of LLVM IR is linked with: not for {}",
+            if object {
+                "an object".to_string()
+            } else if is_llvm(file) {
+                target.name()
+            } else {
+                file.to_string()
+            }
+        ));
+    }
     if object {
         crate::linkopt::refuse(&link, "--object writes an object for another linker")?;
     } else if arch == ryvex_codegen::Arch::Wasm32 || !linux {
@@ -834,7 +860,32 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         if debug {
             return Err("-g is for files of the RYVEX IR".into());
         }
-        let linker = if !linux {
+        // A Windows program that unwinds, or that needs the C++ library, is
+        // linked with the run-time of a toolchain of MinGW-w64; any other
+        // with it when --mingw names one.
+        let mingw = windows && (mingw_root.is_some() || needs_mingw(&m));
+        let linker = if mingw {
+            if m.function("main").is_none() {
+                return Err("no main function".into());
+            }
+            let bytes = incremental.run(|| llvm_program(&m, &variadic, target, true)).map_err(|e| e.0)?;
+            let request = crate::mingw::Request {
+                arch,
+                root: mingw_root.as_deref(),
+                cxx: uses_cxx(&m),
+                out: &out,
+                verbose: false,
+            };
+            let pieces = vec![crate::mingw::Piece::Object { name: format!("{stem}.obj"), bytes }];
+            let sysroot = crate::mingw::link(&request, pieces).map_err(|e| {
+                if needs_mingw(&m) && mingw_root.is_none() {
+                    format!("a Windows program that unwinds or uses the C++ library is linked with MinGW-w64: {e}")
+                } else {
+                    e
+                }
+            })?;
+            crate::mingw::described(&sysroot)
+        } else if !linux {
             // The backends of macOS and Windows keep the code of each
             // function (the table of the functions with variable arguments
             // in their keys).
@@ -842,7 +893,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             std::fs::write(&out, bytes).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
-            if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }
+            if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }.to_string()
         } else {
             incremental.run(|| link_with_cc(&m, target, &out, "--object"))?;
             if target.is_android() {
@@ -856,6 +907,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             } else {
                 "cc"
             }
+            .to_string()
         };
         eprintln!("     ryvex wrote {} ({}, linked by {linker})", out.display(), target.name());
         incremental.finish();
@@ -985,18 +1037,22 @@ fn llvm_program(
         (Os::Windows, Arch::Aarch64) if object => {
             ryvex_codegen::write_object(&ryvex_a64::windows::compile(m, &ryvex_a64::windows::variadic())?)
         }
-        // The executables RYVEX links have no unwinder nor C++ library.
-        (Os::Windows, Arch::X86_64 | Arch::Aarch64) if m.functions.iter().any(|f| f.uses_unwind()) => {
-            Err(ryvex_codegen::Error(format!(
-                "a Windows program that unwinds needs the C++ runtime of MinGW: build an object (--object) and \
-                 link it with clang++ --target={}-w64-mingw32",
-                target.arch.name()
-            )))
-        }
+        // The executables RYVEX links against msvcrt.dll have no unwinder
+        // nor C++ library: those are linked with MinGW-w64 (`crate::mingw`).
+        (Os::Windows, Arch::X86_64 | Arch::Aarch64) if needs_mingw(m) => Err(ryvex_codegen::Error(
+            "a Windows program that unwinds or uses the C++ library is linked with MinGW-w64".into(),
+        )),
         (Os::Windows, Arch::X86_64) => ryvex_x64::win64::compile_c_executable(m, &[]),
         (Os::Windows, Arch::Aarch64) => ryvex_a64::windows::compile_c_executable(m, &[]),
         _ => Err(ryvex_codegen::Error(format!("{} is not a target RYVEX generates code for yet", target.name()))),
     }
+}
+
+/// Whether a Windows program needs the run-time of MinGW-w64 rather than
+/// msvcrt.dll alone: it unwinds (the exceptions of C++, the panics of
+/// Rust), or it uses the C++ library.
+fn needs_mingw(m: &ryvex_ir::Module) -> bool {
+    m.functions.iter().any(|f| f.uses_unwind()) || uses_cxx(m)
 }
 
 /// Whether a module needs the C++ runtime: it names, without defining it,
@@ -1004,7 +1060,7 @@ fn llvm_program(
 /// `new` and `delete`, `std`).
 fn uses_cxx(m: &ryvex_ir::Module) -> bool {
     const RUNTIME: [&str; 9] =
-        ["__gxx_personality_v0", "__cxa_", "_ZSt", "_ZNSt", "_ZNKSt", "_Znw", "_Zna", "_Zdl", "_Zda"];
+        ["__gxx_personality_", "__cxa_", "_ZSt", "_ZNSt", "_ZNKSt", "_Znw", "_Zna", "_Zdl", "_Zda"];
     let runtime = |s: &str| RUNTIME.iter().any(|p| s.starts_with(p)) && !m.defines(s);
     m.functions.iter().any(|f| {
         f.personality.as_deref().is_some_and(runtime)

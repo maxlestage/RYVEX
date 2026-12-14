@@ -271,6 +271,13 @@ fn x86_64_programs_linked_by_ryvex_run_as_those_of_gnu_ld() {
         Ok(g) => g,
         Err(why) => return skip(test, &why),
     };
+    // The files `ryvex ir build` and `ryvex cc` link a program of MinGW
+    // with are these, in this order.
+    let toolchain = mingw::sysroot::Sysroot::find(ryvex_codegen::Arch::X86_64, Some(&gcc.usr)).unwrap();
+    let program = dir.path("program.o");
+    let mut files = vec![gcc.files[0].clone(), gcc.files[1].clone(), program.clone()];
+    files.extend(gcc.files[2..].iter().cloned());
+    assert_eq!(toolchain.link_files(std::slice::from_ref(&program), true).unwrap(), files);
     let mut failures = vec![];
     let mut ran = 0;
     let mut check = |name: &str, compile: &mut dyn FnMut(&Path) -> Result<(), String>| -> Result<Linked, String> {

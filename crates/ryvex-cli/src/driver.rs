@@ -97,8 +97,8 @@ gcc, clang or ryvex-cc to the ryvex executable):
   -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
   --target=TRIPLE, -target TRIPLE, --sysroot=DIR
                    x86_64-linux-gnu, aarch64-linux-gnu, aarch64-linux-android21,
-                   x86_64-pc-windows-msvc, aarch64-apple-darwin... (ryvex cc --help
-                   lists the targets); for Android the sysroot is that of the NDK
+                   x86_64-pc-windows-msvc, x86_64-w64-mingw32, aarch64-apple-darwin...
+                   (ryvex cc --help lists the targets); for Android the sysroot is that of the NDK
                    (DIR/usr/include/TRIPLE and DIR/usr/include)
   -l LIB, -L DIR, -Wl,..., -Xlinker OPT, -static, -rdynamic, -pthread, -s, -u SYM,
   -T SCRIPT, -nostdlib, -nostartfiles, -nodefaultlibs, objects, archives
@@ -217,6 +217,12 @@ pub struct Line {
     /// The extensions of x86-64 the code may use: `-msse4.1`, `-mavx`,
     /// `-march=x86-64-v2`... (the baseline unless said).
     pub cpu: Features,
+    /// Windows with the conventions of MinGW-w64 (`--target
+    /// x86_64-w64-mingw32`, `x86_64-pc-windows-gnu`, or `--mingw`): the
+    /// programs are linked with its run-time.
+    pub mingw: bool,
+    /// `--mingw ROOT`: the root of the toolchain of MinGW-w64.
+    pub mingw_root: Option<PathBuf>,
 }
 
 /// What a link makes.
@@ -380,6 +386,12 @@ pub fn triple(target: Target) -> String {
     }
 }
 
+/// Whether a target is named by a triple of MinGW-w64 (`x86_64-w64-mingw32`,
+/// `x86_64-pc-windows-gnu`, `aarch64-pc-windows-gnullvm`).
+fn mingw_triple(name: &str) -> bool {
+    ryvex_codegen::mingw::sysroot::is_mingw_triple(name)
+}
+
 /// A target named as RYVEX names it (`x86_64`, `aarch64-macos`) or by a
 /// triple of GCC or clang (`x86_64-pc-linux-gnu`, `aarch64-apple-darwin`).
 /// Big-endian PowerPC64 with the GNU C library is ELFv1, as clang reads
@@ -426,12 +438,16 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
             }
             "windows" | "win" => os = Some(Os::Windows),
             "darwin" | "macos" | "macosx" => os = Some(Os::Macos),
-            "gnu" => gnu = true,
-            "pc" | "unknown" | "none" | "apple" | "gnueabihf" | "gnuabi" | "gnuabielfv" | "msvc" | "elf" => {}
-            "mingw" | "w" | "cygwin" => {
+            "gnu" | "gnullvm" => gnu = true,
+            "pc" | "unknown" | "none" | "apple" | "gnueabihf" | "gnuabi" | "gnuabielfv" | "msvc" | "elf" | "w" => {}
+            // MinGW-w64 (`x86_64-w64-mingw32`, `x86_64-pc-windows-gnu`):
+            // the programs are linked with its run-time ([`crate::mingw`]).
+            "mingw" => os = Some(Os::Windows),
+            "cygwin" => {
                 return Err(format!(
-                    "{name}: MinGW is not a target of ryvex cc; x86_64-windows and aarch64-windows link \
-                     msvcrt.dll with RYVEX's own headers"
+                    "{name}: Cygwin is not a target of ryvex cc (its long has 64 bits, its C library is its own); \
+                     x86_64-windows and aarch64-windows link msvcrt.dll, x86_64-w64-mingw32 and \
+                     aarch64-w64-mingw32 the run-time of MinGW-w64"
                 ));
             }
             "android" | "androideabi" => {
@@ -446,12 +462,6 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
             }
             _ => return Err(unknown()),
         }
-    }
-    if gnu && os == Some(Os::Windows) {
-        return Err(format!(
-            "{name}: MinGW is not a target of ryvex cc; x86_64-windows and aarch64-windows link msvcrt.dll \
-             with RYVEX's own headers"
-        ));
     }
     let mut target = Target::parse(&format!("{arch_name}-{}", os.unwrap_or_default().name())).ok_or_else(unknown)?;
     if let Some(version) = freebsd {
@@ -602,6 +612,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         output: Output::Executable,
         sysroot: None,
         cpu: Features::BASELINE,
+        mingw: false,
+        mingw_root: None,
     };
     let mut args: std::collections::VecDeque<String> = args.into();
     // `-x c` until `-x none`.
@@ -687,14 +699,13 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 a if a.data_layout().pointer_bits() == 32 => {}
                 a => return Err(format!("-m32: no target of 32 bits for {}", a.name())),
             },
-            "-target" => {
-                let t = parse_target(&value(&mut args, "-target", "")?)?;
-                set_target(o, t)?;
+            "-target" | "--target" => {
+                let name = value(&mut args, &a, "")?;
+                set_target(o, parse_target(&name)?)?;
+                line.mingw = mingw_triple(&name);
             }
-            "--target" => {
-                let t = parse_target(&value(&mut args, "--target", "")?)?;
-                set_target(o, t)?;
-            }
+            "--mingw" => line.mingw_root = Some(PathBuf::from(value(&mut args, "--mingw", "")?)),
+            _ if a.starts_with("--mingw=") => line.mingw_root = Some(PathBuf::from(&a["--mingw=".len()..])),
             "--sysroot" => sysroot = Some(PathBuf::from(value(&mut args, "--sysroot", "")?)),
             "--import" => line.imports.push(crate::cc::import(&value(&mut args, "--import", "")?)?),
             "--print-headers" => line.headers = Some(PathBuf::from(value(&mut args, "--print-headers", "")?)),
@@ -708,7 +719,11 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     .map_err(|e| format!("cannot read the standard input: {e}"))?;
                 line.inputs.push(Input::C(Source::Stdin(text)));
             }
-            _ if a.starts_with("--target=") => set_target(o, parse_target(&a["--target=".len()..])?)?,
+            _ if a.starts_with("--target=") => {
+                let name = &a["--target=".len()..];
+                set_target(o, parse_target(name)?)?;
+                line.mingw = mingw_triple(name);
+            }
             _ if a.starts_with("--sysroot=") => sysroot = Some(PathBuf::from(&a["--sysroot=".len()..])),
             _ if a.starts_with("-print-") || a.starts_with("--print-") => line.query = Some(Query::System(a)),
             _ if a.starts_with("-std=") => standard = Some(a["-std=".len()..].to_string()),
@@ -845,6 +860,12 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     }
     line.cpu = cpu_of(&mut line.opts, &cpu_options)?;
     let target = line.opts.target();
+    if line.mingw_root.is_some() {
+        if target.os != Os::Windows {
+            return Err(format!("--mingw: the root of MinGW-w64 is for the targets of Windows, not {}", target.name()));
+        }
+        line.mingw = true;
+    }
     // Where RYVEX knows of no canary, the stack protector is accepted with
     // no effect, as before it had one.
     if ryvex_codegen::stack_protector::guard(target).is_none() {
@@ -1039,9 +1060,10 @@ pub fn answer(query: &Query, line: &Line) -> Result<std::process::ExitCode, Stri
     match query {
         Query::Version => {
             println!("{}", version_line());
-            println!("Target: {}", triple(target));
+            println!("Target: {}", if line.mingw { mingw_machine(target) } else { triple(target) });
             println!("This is the C compiler of RYVEX (C17), not GCC or Clang: it reads their command line.");
         }
+        Query::DumpMachine if line.mingw => println!("{}", mingw_machine(target)),
         Query::DumpMachine => println!("{}", triple(target)),
         Query::DumpVersion => println!("{}", env!("CARGO_PKG_VERSION")),
         Query::System(flag) => {
@@ -1057,6 +1079,11 @@ pub fn answer(query: &Query, line: &Line) -> Result<std::process::ExitCode, Stri
         }
     }
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// The GNU name of a target of MinGW-w64: `x86_64-w64-mingw32`.
+fn mingw_machine(target: Target) -> String {
+    ryvex_codegen::mingw::sysroot::triple(target.arch).unwrap_or("mingw32").to_string()
 }
 
 /// The first line of `--version` and `-v`.
@@ -1088,7 +1115,11 @@ mod tests {
         assert_eq!(parse_target("x86_64-pc-windows-msvc").unwrap().name(), "x86_64-windows");
         assert_eq!(parse_target("arm-linux-gnueabihf").unwrap().name(), "armv7-linux");
         assert_eq!(parse_target("riscv64").unwrap().name(), "riscv64-linux");
-        assert!(parse_target("x86_64-w64-mingw32").unwrap_err().contains("MinGW"));
+        assert_eq!(parse_target("x86_64-w64-mingw32").unwrap().name(), "x86_64-windows");
+        assert_eq!(parse_target("x86_64-pc-windows-gnu").unwrap().name(), "x86_64-windows");
+        assert_eq!(parse_target("aarch64-w64-mingw32").unwrap().name(), "aarch64-windows");
+        assert_eq!(parse_target("aarch64-pc-windows-gnullvm").unwrap().name(), "aarch64-windows");
+        assert!(parse_target("x86_64-pc-cygwin").unwrap_err().contains("Cygwin"));
         assert!(parse_target("x86_64-linux-musl").unwrap_err().contains("GNU C library"));
         assert_eq!(parse_target("aarch64-linux-android21").unwrap(), Target::android(Arch::Aarch64, 21));
         assert_eq!(parse_target("x86_64-unknown-linux-android").unwrap(), Target::android(Arch::X86_64, 0));

@@ -227,7 +227,8 @@ impl Os {
     pub fn from_name(s: &str) -> Option<Os> {
         match s {
             "linux" => Some(Os::Linux),
-            "windows" | "win32" | "win64" => Some(Os::Windows),
+            // `mingw32` of MinGW-w64's triples, its digits taken off.
+            "windows" | "win32" | "win64" | "mingw" => Some(Os::Windows),
             "macos" | "macosx" | "darwin" => Some(Os::Macos),
             "freebsd" => Some(Os::Freebsd(0)),
             _ => None,
@@ -1106,6 +1107,9 @@ mod tests {
         assert_eq!(t("x86_64-windows").as_deref(), Some("x86_64-windows"));
         assert_eq!(t("arm64-macos").as_deref(), Some("aarch64-macos"));
         assert_eq!(t("x86_64-pc-windows-msvc").as_deref(), Some("x86_64-windows"));
+        assert_eq!(t("x86_64-w64-mingw32").as_deref(), Some("x86_64-windows"));
+        assert_eq!(t("aarch64-w64-mingw32").as_deref(), Some("aarch64-windows"));
+        assert_eq!(t("aarch64-pc-windows-gnullvm").as_deref(), Some("aarch64-windows"));
         assert_eq!(t("arm64-apple-macosx14.0").as_deref(), Some("aarch64-macos"));
         assert_eq!(t("x86_64-apple-darwin").as_deref(), Some("x86_64-macos"));
         assert_eq!(t("riscv64gc-unknown-linux-gnu").as_deref(), Some("riscv64-linux"));

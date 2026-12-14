@@ -718,7 +718,11 @@ fn the_triples_of_mingw_for_arm64_are_read() {
     for triple in ["aarch64-w64-windows-gnu", "aarch64-pc-windows-gnu", "aarch64-w64-mingw32", "arm64-pc-windows-msvc"]
     {
         assert_eq!(ryvex_llvm::triple_target(triple), Some(target()), "{triple}");
+        // Those of MinGW (and rustc's gnullvm) name its run-time, which
+        // `ryvex ir build` links a program that unwinds with.
+        assert_eq!(ryvex_codegen::mingw::sysroot::is_mingw_triple(triple), !triple.ends_with("msvc"), "{triple}");
     }
+    assert!(ryvex_codegen::mingw::sysroot::is_mingw_triple("aarch64-pc-windows-gnullvm"));
     if !tools("the triples of MinGW", &["clang", "llvm-readobj", "llvm-objdump"]) {
         return;
     }
@@ -1299,6 +1303,11 @@ fn cpp_programs_of_the_importer_linked_by_ryvex() {
     }
     let dir = TempDir::new("ryvex-link");
     let Some(mingw) = Mingw::find(&dir) else { return skip(test, "no libc++ of MinGW for ARM64") };
+    // The files `ryvex ir build` and `ryvex cc` link a program of MinGW
+    // with are these, in this order.
+    let toolchain = ryvex_codegen::mingw::sysroot::Sysroot::find(Arch::Aarch64, Some(&mingw.root)).unwrap();
+    let program = dir.path("program.obj");
+    assert_eq!(toolchain.link_files(std::slice::from_ref(&program), true).unwrap(), mingw.files(&[&program]));
     let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
     let mut sources: Vec<PathBuf> = [cpp_exceptions(), cpp_exceptions().join("..")]
         .iter()

@@ -56,6 +56,11 @@
 //! those of one function or variable (`.text$f`, `.rdata$f`, `.pdata$f`...),
 //! which stay in the order of the objects. No export table, no resources,
 //! no debugging information: an executable, not a DLL.
+//!
+//! [`sysroot`] finds the files of a toolchain of MinGW-w64 a program is
+//! linked with, in the order of clang's driver.
+
+pub mod sysroot;
 
 use crate::pe::{self, Headers, Section as ImageSection};
 use crate::{Arch, Error, Result, archive, coff};

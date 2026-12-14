@@ -23,6 +23,8 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
                    armv7 (AAPCS-VFP, hard float): Linux; ppc64-elfv1 (or powerpc64-linux-gnu, as
                    clang reads it: big-endian PowerPC64 with the ELFv1 of glibc, linked by GNU ld);
                    aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows;
+                   x86_64-w64-mingw32, aarch64-w64-mingw32 (or x86_64-pc-windows-gnu,
+                   aarch64-pc-windows-gnullvm): Windows, linked with MinGW-w64;
                    aarch64-linux-android, x86_64-linux-android, riscv64-linux-android,
                    armv7a-linux-androideabi (armeabi-v7a: the floats of the calls in the integer
                    registers, softfp), i686-linux-android, with the API level as clang reads it
@@ -33,6 +35,7 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
   --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX;
                    for FreeBSD, DIR is its base system, whose libraries the program is linked with
   --import ...     Windows: the functions named are taken from that library
+  --mingw ROOT     Windows: link with the toolchain of MinGW-w64 under ROOT (below)
   --print-headers DIR
                    write the headers RYVEX has for the target in DIR, and nothing else
   --cache POLICY   what the build keeps for the next ones, instead of RYVEX_CACHE: ephemeral (the
@@ -101,7 +104,19 @@ the target (8 when it names none, as with clang), `errno` is read through
 `__error()` as its headers say, and `_Thread_local` is as on Linux.
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows (x86-64 and ARM64): COFF objects; executables (PE32+) are linked by
-RYVEX, the C library imported from msvcrt.dll.
+RYVEX, the C library imported from msvcrt.dll. For the triples of MinGW-w64
+(x86_64-w64-mingw32, aarch64-w64-mingw32, x86_64-pc-windows-gnu...), or with
+--mingw ROOT, RYVEX links them with the run-time of a toolchain of MinGW-w64,
+as clang -static does: crt2.o, crtbegin.o, the objects of the C files and
+of the command, its archives and libraries (-lNAME, -LDIR), libmingw32, libgcc
+and libgcc_eh (GCC's MinGW-w64) or compiler-rt and libunwind (LLVM's),
+libmoldname, libmingwex, libmsvcrt, the import libraries of advapi32,
+shell32, user32 and kernel32, crtend.o (-nostdlib, -nostartfiles and
+-nodefaultlibs leave them out; -Wl,--stack,SIZE and -Wl,-e,SYMBOL are read).
+The toolchain is under the root --mingw names, else $RYVEX_CROSS_ROOT/usr,
+else /usr (in ROOT/TRIPLE/lib or ROOT/lib, GCC's files in
+ROOT/lib/gcc/TRIPLE/VERSION). The C files are compiled as for x86_64-windows,
+with the headers of RYVEX (a long double of 64 bits).
 The headers of the C library of macOS and of Windows are part of RYVEX:
 those of C17 (<stdio.h>, <stdlib.h>, <string.h>, <math.h>, <setjmp.h>,
 <wchar.h>...) but <complex.h>, <stdatomic.h>, <threads.h> and <uchar.h>, and
@@ -220,6 +235,11 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     if !line.imports.is_empty() && (target.os != Os::Windows || line.stage != Stage::Link) {
         return Err("--import is for the executables of Windows".into());
     }
+    if !line.imports.is_empty() && line.mingw {
+        return Err("--import is for the executables RYVEX links against msvcrt.dll: with MinGW-w64, name the \
+                    import library of the DLL (-lNAME)"
+            .into());
+    }
     if line.stage == Stage::Preprocess || line.deps.as_ref().is_some_and(|d| d.only) {
         return preprocess(&line, &sources);
     }
@@ -229,10 +249,11 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     // A program of several files, or with other objects, libraries or
     // options of the linker, is linked by the system C compiler; so are
     // shared libraries and executables of position.
+    // So are those of MinGW-w64, by RYVEX with its run-time.
     let system_link = line.stage == Stage::Link
-        && (sources.len() > 1 || !link_args.is_empty() || line.output != driver::Output::Executable);
+        && (sources.len() > 1 || !link_args.is_empty() || line.output != driver::Output::Executable || line.mingw);
     let model = position_model(&line, target)?;
-    if system_link {
+    if system_link && !line.mingw {
         if link.as_ref().is_some_and(|r| r.direct) {
             crate::linkopt::refuse(&link, "the C files of a program are linked by the system C compiler")?;
         }
@@ -345,6 +366,34 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         link_system(&line, &objects, &link)?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Links a program of MinGW-w64 by RYVEX ([`crate::mingw`]): the objects
+/// of the C files where the files were on the command line, the other
+/// objects, archives, libraries and options of the linker where they were,
+/// with the run-time of the toolchain.
+fn link_mingw(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::Request>) -> Result<(), String> {
+    crate::linkopt::refuse(link, "the programs of MinGW-w64 are linked by RYVEX's linker of PE")?;
+    let mut pieces = vec![];
+    let mut objects = objects.iter();
+    for input in &line.inputs {
+        pieces.push(match input {
+            Input::C(source) => {
+                let bytes = objects.next().ok_or("internal error: an object is missing")?.clone();
+                crate::mingw::Piece::Object { name: format!("{}.obj", source.stem()), bytes }
+            }
+            Input::Link(a) => crate::mingw::Piece::Arg(a.clone()),
+        });
+    }
+    let out = line.out.clone().unwrap_or_else(|| PathBuf::from("a.exe"));
+    let request = crate::mingw::Request {
+        arch: line.opts.arch,
+        root: line.mingw_root.as_deref(),
+        cxx: false,
+        out: &out,
+        verbose: line.verbose,
+    };
+    crate::mingw::link(&request, pieces).map(|_| ())
 }
 
 /// The files a rule of make names: those of the system too with `-M` and
@@ -509,6 +558,9 @@ impl Drop for Positioned {
 /// another architecture, RYVEX runs the linker itself, with the C library
 /// of the target ([`crate::crosslink`]).
 fn link_system(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::Request>) -> Result<(), String> {
+    if line.mingw {
+        return link_mingw(line, objects, link);
+    }
     let dir = std::env::temp_dir().join(format!("ryvex-cc-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let result = (|| {

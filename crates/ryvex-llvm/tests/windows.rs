@@ -477,6 +477,21 @@ fn the_triples_of_mingw_are_read() {
     assert_eq!(runs, 12);
 }
 
+/// The triples of MinGW name Windows, and the run-time of MinGW-w64 that
+/// `ryvex ir build` links a program that unwinds with; those of Microsoft
+/// name Windows only.
+#[test]
+fn the_triples_of_mingw_name_its_run_time() {
+    use ryvex_codegen::mingw::sysroot::{is_mingw_triple, triple};
+    for t in ["x86_64-w64-mingw32", "x86_64-w64-windows-gnu", "x86_64-pc-windows-gnu", "x86_64-pc-windows-gnullvm"] {
+        assert_eq!(ryvex_llvm::triple_target(t), Some(Target::new(Arch::X86_64, Os::Windows)), "{t}");
+        assert_eq!(Target::parse(t), Some(Target::new(Arch::X86_64, Os::Windows)), "{t}");
+        assert!(is_mingw_triple(t), "{t}");
+    }
+    assert!(!is_mingw_triple(MSVC));
+    assert_eq!(triple(Arch::X86_64), Some("x86_64-w64-mingw32"));
+}
+
 /// What a module for Windows is refused for, and the systems its triple
 /// names.
 #[test]

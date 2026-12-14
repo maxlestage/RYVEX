@@ -19,6 +19,7 @@ mod ir;
 mod json;
 mod linkopt;
 mod lsp;
+mod mingw;
 mod session;
 mod targets;
 mod tune;
