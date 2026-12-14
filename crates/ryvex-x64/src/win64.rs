@@ -355,8 +355,8 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     {
         unwind.handle(personality, ryvex_codegen::unwind::windows_lsda(&eh));
     }
-    let compiled =
-        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    let (code, relocs, align) = (asm.code, asm.relocs, placement.align());
+    let compiled = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align };
     Ok((compiled, unwind))
 }
 

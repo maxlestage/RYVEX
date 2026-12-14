@@ -1743,7 +1743,10 @@ impl Asm {
     /// code is `next_block`. With `branches`, a jump, or a comparison that
     /// the processor fuses with the conditional jump after it, that would
     /// cross a boundary of 32 bytes or end on one starts at that boundary
-    /// (the JCC erratum of Skylake).
+    /// (the JCC erratum of Skylake), the boundaries counted from the start
+    /// of the function, which is then aligned to 32 bytes. Off by default
+    /// (see [`ryvex_codegen::layout`]): the NOPs are run with the block, on
+    /// every turn of a loop.
     pub fn emit_in_block(
         &mut self,
         insts: &[Inst],

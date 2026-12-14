@@ -258,9 +258,9 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
         ));
     }
     // The layout of the code of x86-64 at this level: from -O1 on, the
-    // loops aligned, the jumps off the boundaries of 32 bytes and the cold
-    // blocks last; at -O0 the code as it comes (RYVEX_ALIGN chooses
-    // otherwise).
+    // loops aligned and the cold blocks last; at -O0 the code as it comes
+    // (RYVEX_ALIGN chooses otherwise, `branches` keeping the jumps off the
+    // boundaries of 32 bytes).
     let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(opts.opt as u8)?);
     let last = sources.len() - 1;
     // The objects of the C files of a program the system links.

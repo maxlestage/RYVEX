@@ -1,6 +1,5 @@
 //! Where the code of a function is placed when it is optimized: the first
-//! block of each loop at a multiple of 16 bytes, and no jump across a
-//! boundary of 32 bytes.
+//! block of each loop at a multiple of 16 bytes, the cold blocks last.
 //!
 //! A processor fetches and decodes its code in aligned blocks (16 bytes on
 //! x86-64, 32 or 64 in its cache of decoded instructions): a loop that
@@ -10,7 +9,9 @@
 //! several bytes that are run once, where the code before falls into the
 //! loop. A head is a block that a jump of a block at or after it reaches
 //! (a backward jump in the order of the code; the blocks of a loop are
-//! after its head in that order, which is the reverse postorder).
+//! after its head in that order, which is the reverse postorder). The NOPs
+//! are therefore before the loop, never in it: the code before the head
+//! jumps over them or runs them once on its way in.
 //!
 //! The processors of Intel from Skylake to Comet Lake do not keep in their
 //! cache of decoded instructions a jump, or a comparison fused with the
@@ -18,12 +19,18 @@
 //! on one (the erratum SKX102, "JCC erratum", fixed by microcode at that
 //! cost). [`Layout::branches`] pads such jumps away from the boundary, as
 //! LLVM's `-x86-align-branch-boundary=32 -x86-align-branch=fused+jcc+jmp`
-//! does. LLVM leaves that off by default; RYVEX pads them when it
-//! optimizes, as it was measured faster even on a processor without the
-//! erratum (a Xeon of the Emerald Rapids family): the sieve of
-//! `rustc_codegen_ryvex/bench` ran 3 % faster than with the loops aligned
-//! alone (8 to 9 % faster than with neither), the three other programs
-//! the same, for 0.2 to 1.4 KB more in executables of 4.5 MB.
+//! does, and aligns the function to 32 bytes so that the boundaries it
+//! counts from its start are those of the memory. LLVM leaves that off by
+//! default, and so does RYVEX: those NOPs are in the blocks themselves, so
+//! one before the jump at the end of a loop runs on every turn. The sieve
+//! of `rustc_codegen_ryvex/bench` on 2 million rather than 20, run once
+//! rather than ten times, executed 39.1 million instructions with them and
+//! 34.6 without (a NOP in its inner loop); the sieve itself ran 5 % faster
+//! without them on a Xeon of the Emerald Rapids family, which has no such
+//! erratum. They are asked for with `RYVEX_ALIGN`
+//! (`loops,branches,cold`). A function is otherwise aligned to 16 bytes:
+//! counted from its start, the boundaries would be half the time 16 bytes
+//! away from those of the memory.
 //!
 //! The blocks that lead only to a trap, to the unwinding of an exception
 //! or to a call that does not return (a failed bounds check, a panic, an
@@ -61,7 +68,8 @@ pub struct Layout {
     /// AArch64).
     pub loops: bool,
     /// No jump, and no comparison and the conditional jump fused with it,
-    /// crosses a boundary of 32 bytes or ends on one (x86-64).
+    /// crosses a boundary of 32 bytes or ends on one, and the functions
+    /// start at a multiple of 32 bytes (x86-64). Off unless asked for.
     pub branches: bool,
     /// The cold blocks after the others, and the blocks that only jump
     /// passed over (x86-64, AArch64).
@@ -69,9 +77,9 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// What the optimized builds have: the loops aligned, the jumps off
-    /// the boundaries of 32 bytes, the cold blocks at the end.
-    pub const OPTIMIZED: Layout = Layout { loops: true, branches: true, cold: true };
+    /// What the optimized builds have: the loops aligned, the cold blocks
+    /// at the end; the jumps where they fall, as LLVM leaves them.
+    pub const OPTIMIZED: Layout = Layout { loops: true, branches: false, cold: true };
     /// The code as it comes, for `-O0`.
     pub const PLAIN: Layout = Layout { loops: false, branches: false, cold: false };
 
@@ -263,10 +271,11 @@ mod tests {
             Layout::for_level(0, Some("loops,branches")),
             Ok(Layout { loops: true, branches: true, cold: false })
         );
-        assert_eq!(Layout::for_level(0, Some("cold,loops,branches")), Ok(Layout::OPTIMIZED));
+        assert_eq!(Layout::for_level(0, Some("cold,loops")), Ok(Layout::OPTIMIZED));
+        assert_eq!(Layout::for_level(1, Some("loops,branches,cold")).map(|l| l.branches), Ok(true));
         assert_eq!(Layout::for_level(2, Some("none")), Ok(Layout::PLAIN));
         assert!(Layout::for_level(2, Some("all")).is_err());
-        assert_eq!((Layout::PLAIN.key(), Layout::OPTIMIZED.key()), (0, 7));
+        assert_eq!((Layout::PLAIN.key(), Layout::OPTIMIZED.key()), (0, 5));
     }
 
     #[test]

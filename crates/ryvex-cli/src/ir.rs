@@ -110,10 +110,11 @@ take (256m by default, 1g at most; k, m and g are accepted).
 written), -O2 for opt, jit, build and bench. With --watch, each function is
 optimized alone (nothing is inlined), so that a change stays in the functions
 it is made in. From -O1 on, build starts the loops of x86-64 code at multiples
-of 16 bytes, as LLVM does, keeps its jumps off the boundaries of 32 bytes (the
-JCC erratum of Intel's Skylake to Comet Lake) and puts the blocks that only
-lead to a trap or to unwinding after the others; RYVEX_ALIGN=none, or a list
-of loops, branches and cold separated by commas, chooses otherwise.
+of 16 bytes, as LLVM does, the padding before each loop, and puts the blocks
+that only lead to a trap or to unwinding after the others; RYVEX_ALIGN=none,
+or a list of loops, branches and cold separated by commas, chooses otherwise
+(branches keeps the jumps off the boundaries of 32 bytes, for the JCC erratum
+of Intel's Skylake to Comet Lake, with padding inside the blocks).
 
 Hot reload: every call between the functions of the module goes through a
 table of addresses. When FILE changes, the fingerprints of the Build Predictor

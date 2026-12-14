@@ -205,8 +205,8 @@ fn compile_function_unwind(
         }
         unwind.pads.push(Pad { at: asm.block_at[bi] as u32, cleanup: *cleanup, clauses: clauses.clone() });
     }
-    let compiled =
-        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 16 };
+    let (code, relocs, align) = (asm.code, asm.relocs, placement.align());
+    let compiled = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align };
     Ok((compiled, unwind))
 }
 
@@ -221,7 +221,8 @@ struct Placement {
     /// The blocks that only jump, which nothing reaches any more: they
     /// write no code.
     skipped: Vec<bool>,
-    /// The jumps keep off the boundaries of 32 bytes.
+    /// The jumps keep off the boundaries of 32 bytes (the function then
+    /// starts at a multiple of 32).
     branches: bool,
 }
 
@@ -293,6 +294,12 @@ impl Placement {
             }
         }
         Placement { order, heads, skipped, branches: current.branches }
+    }
+
+    /// The alignment of the function: 16 bytes, or 32 when its jumps keep
+    /// off the boundaries of 32 bytes, which it counts from its start.
+    fn align(&self) -> u32 {
+        if self.branches { 32 } else { 16 }
     }
 }
 
@@ -688,6 +695,62 @@ b2:
         assert_eq!(head % 16, 0, "{hot:x?}");
         assert!(at - head < 12, "add, cmp: {hot:x?}");
         assert!(!hot[head..].contains(&0xeb), "{hot:x?}");
+    }
+
+    /// Wherever the code before puts a loop, its turn is the same bytes
+    /// in the optimized layout: the NOPs that align its head are before
+    /// it, none in it. With the jumps kept off the boundaries of 32 bytes
+    /// (asked for), the function is aligned to 32 and some places of the
+    /// loop put a NOP before its jump back, run on every turn.
+    #[test]
+    fn no_padding_in_a_loop() {
+        use ryvex_codegen::layout::{self, Layout};
+        let turn = |l: Layout, before: usize| {
+            let xors: String = (0..before).map(|k| format!("  v{}:i64 = xor v{}, v0\n", 10 + k, 9 + k)).collect();
+            let last = 9 + before;
+            let f = ryvex_ir::parse::function(&format!(
+                "fn @sum(i64) -> i64 {{
+b0:
+  v0:i64 = param 0
+  v9:i64 = iconst 0
+  v5:i64 = iconst 1
+{xors}  v6:i8 = icmp slt v{last}, v0
+  br v6, b1, b2
+b1:
+  v2:i64 = phi [b0: v{last}], [b1: v4]
+  v1:i64 = add v2, v5
+  v8:i64 = add v1, v0
+  v4:i64 = add v8, v5
+  v3:i8 = icmp slt v4, v0
+  br v3, b1, b2
+b2:
+  v7:i64 = phi [b0: v{last}], [b1: v4]
+  ret v7
+}}"
+            ))
+            .unwrap();
+            ryvex_ir::verify::function(&f).unwrap();
+            let c = layout::with(l, || compile_function(&f).unwrap());
+            let code = &c.code;
+            let at = code.windows(2).position(|w| w[0] == 0x7c && (w[1] as i8) < 0).expect("jl back");
+            let head = (at as i64 + 2 + code[at + 1] as i8 as i64) as usize;
+            assert_eq!(head % 16, 0, "{code:x?}");
+            (code[head..at + 2].to_vec(), at, c.align)
+        };
+        let (first, _, align) = turn(Layout::OPTIMIZED, 0);
+        assert_eq!(align, 16);
+        for before in 1..24 {
+            assert_eq!(turn(Layout::OPTIMIZED, before).0, first, "{before}");
+        }
+        let branches = Layout { branches: true, ..Layout::OPTIMIZED };
+        let mut padded = 0;
+        for before in 0..24 {
+            let (bytes, at, align) = turn(branches, before);
+            assert_eq!(align, 32);
+            assert!(!layout::crosses(at, 2, 32), "{before}");
+            padded += (bytes.len() > first.len()) as usize;
+        }
+        assert!(padded > 0);
     }
 
     /// Every function of an object for Linux has its entry in `.eh_frame`;

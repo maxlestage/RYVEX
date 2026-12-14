@@ -347,6 +347,19 @@ and reloaded, the code of RYVEX runs 1 to 40 % faster (sort 10.1 s instead of
 13.4 to 17.4 s, words 2.4 to 2.5 s instead of 3.6 to 3.7 s, two runs of
 `bench/run.sh` with `RUNS=7`).
 
+The jumps are no longer kept off the boundaries of 32 bytes by default, as
+LLVM leaves them (`RYVEX_ALIGN=loops,branches,cold` asks for it, the
+functions then aligned to 32 bytes): the NOPs of that padding are inside
+the blocks, and one fell before the jump back of the inner loop of the
+sieve, run on every turn. The heads of loops stay aligned to 16 bytes, the
+NOPs before the loop. Measured on a shared machine of 4 cores, loaded, the
+four builds run in turn (medians of 11 runs, and of 21 for the sieve): the
+sieve goes from 1 171 to 1 109 ms (1.12 to 1.06 times LLVM's 1 042 ms;
+1 173 ms with the padding asked for, the functions aligned to 32 bytes),
+nbody, sort and words within the noise. Counted by Callgrind, the sieve on 2
+million run once executes 34.6 million instructions instead of 39.1 (LLVM
+36.6), nbody, sort and words 1.2, 0.7 and 1.4 % fewer.
+
 `RYVEX_TARGET` works as in `tests/run.sh`; the times are then those of the
 emulator, where the O2 code of RYVEX runs 1.2 to 3.1 times slower than LLVM's
 on AArch64.
