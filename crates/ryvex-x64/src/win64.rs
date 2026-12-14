@@ -8,6 +8,11 @@
 //!   third argument is in r8 or xmm2, whatever the first two are);
 //! - the others are on the stack, 8 bytes each, above 32 bytes that every
 //!   call leaves to its callee, even with fewer than four arguments;
+//! - a vector of the IR, named or variable, is the address of a copy aligned
+//!   to 16 bytes that the caller makes, in the position of the vector, as
+//!   the convention passes an `__m128` (its default one, not
+//!   `__vectorcall`): see [`ryvex_codegen::prepare::vectors_by_reference`];
+//!   a vector result is whole in xmm0;
 //! - the result is in rax or xmm0; a result written through an address the
 //!   caller gives (`sret` in the IR) has that address as its first argument,
 //!   in rcx, and the function gives it back in rax;
@@ -288,7 +293,7 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
     };
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "x86-64 Windows")?;
-    ryvex_codegen::prepare::refuse_vector_arguments(f, "x86-64 Windows")?;
+    let f = &*ryvex_codegen::prepare::vectors_by_reference(f);
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 Windows", 32)?;
     ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {

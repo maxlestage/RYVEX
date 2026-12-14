@@ -4,7 +4,9 @@
 //! - the calling convention between the importer and clang is executed
 //!   under qemu, on Linux: the two sides of `abi/abi.c`, of
 //!   `abi/registers.c` and of `abi/many_variable.c` (40 and 100 variable
-//!   arguments of mixed types) of the tests of ryvex-c, one imported from the IR
+//!   arguments of mixed types) of the tests of ryvex-c, and of
+//!   `tests/linked/vectors8.c` (vectors of 8 bytes and homogeneous
+//!   aggregates of vectors), one imported from the IR
 //!   clang writes for `aarch64-pc-windows-msvc` (at -O0, and at -O2 with the
 //!   optimizer of RYVEX) and the other compiled by clang for the same
 //!   triple, in the four combinations. The code of each is that of Windows;
@@ -189,7 +191,8 @@ fn as_elf(mut obj: Object) -> Vec<u8> {
 /// The assembly clang writes for Windows on ARM64, for an assembler of
 /// Linux: the instructions are the same, the directives that describe
 /// symbols for COFF and the sections of debugging are left out, and the
-/// constants of `.rdata` go to `.rodata`.
+/// constants of `.rdata` go to `.rodata`, weak where COMDAT shares them
+/// between objects (`__real@`, `__xmm@`).
 fn assembly_for_linux(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
@@ -204,6 +207,12 @@ fn assembly_for_linux(text: &str) -> String {
         let coff = [".def", ".scl", ".type", ".endef", ".addrsig", ".seh_"].iter().any(|d| t.starts_with(d));
         // The symbol that tells the linker of Windows what the object has.
         if coff || t.contains("@feat.00") {
+            continue;
+        }
+        if let Some(name) = t.strip_prefix(".globl")
+            && ["__real@", "__xmm@"].iter().any(|p| name.trim_start().trim_start_matches('"').starts_with(p))
+        {
+            out.push_str(&format!("\t.weak{name}\n"));
             continue;
         }
         out.push_str(line);
@@ -450,6 +459,21 @@ fn the_importer_and_clang_call_each_other_on_windows_on_arm64() {
     let abi = c_tests().join("abi");
     let checks = both_ways(&abi.join("abi.c"), 600) + both_ways(&abi.join("registers.c"), 640);
     eprintln!("{checks} checks, each in both directions at -O0 and -O2");
+}
+
+/// Vectors of 8 bytes in `d` registers and homogeneous aggregates of
+/// vectors in vector registers, as AAPCS64 places them and Windows on
+/// ARM64 too for the functions without variable arguments
+/// (`tests/linked/vectors8.c` of the importer, without its function with
+/// variable arguments, which clang calls and reads differently there).
+#[test]
+fn the_importer_and_clang_pass_short_vectors_on_windows_on_arm64() {
+    if !tools("short vectors between the importer and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked/vectors8.c");
+    let checks = both_ways(&vectors, 188);
+    eprintln!("{checks} checks of short vectors, each in both directions at -O0 and -O2");
 }
 
 /// Functions with variable arguments given 40 and 100 of them, of mixed

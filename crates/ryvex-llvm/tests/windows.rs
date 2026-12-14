@@ -535,11 +535,13 @@ define i64 @third(ptr %x) {
     // `__int128`, a smaller one too, and one of 32 bytes in xmm0 and xmm1;
     // an `i128` of the IR itself in rax and rdx, as the backend of LLVM
     // returns it. A vector argument is the address of a copy of each of its
-    // 16 bytes.
-    use ryvex_ir::Type::{F64, I64, Ptr};
+    // 16 bytes; one of 16 bytes of the lanes of the IR is a vector of the IR,
+    // whose address the backend passes.
+    use ryvex_ir::Lane;
+    use ryvex_ir::Type::{F64, I64, Ptr, Vector};
     for (result, want, params) in [
-        ("<2 x i64>", &[F64; 2][..], &[Ptr][..]),
-        ("<4 x float>", &[F64; 2], &[Ptr]),
+        ("<2 x i64>", &[Vector(Lane::I64)][..], &[Vector(Lane::I64)][..]),
+        ("<4 x float>", &[Vector(Lane::F32)], &[Vector(Lane::F32)]),
         ("<2 x float>", &[F64; 2], &[Ptr]),
         ("<4 x double>", &[F64; 4], &[Ptr; 2]),
         ("<1 x double>", &[F64], &[F64]),

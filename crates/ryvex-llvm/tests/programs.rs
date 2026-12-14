@@ -391,16 +391,35 @@ fn aarch64_structures_returned_through_x8() {
 /// what the program of clang alone prints.
 #[test]
 fn vectors_of_16_bytes_cross_calls_whole() {
+    sides_against_clang("vectors16.c", &[Arch::X86_64, Arch::Aarch64], 240);
+}
+
+/// `tests/linked/vectors8.c`, as `vectors16.c` on AArch64: vectors of 8
+/// bytes in `d` registers then in 8 bytes of the stack, homogeneous
+/// aggregates of vectors of 8 and of 16 bytes in vector registers in a row
+/// or whole on the stack, as arguments and results, named and variable,
+/// and the operations of NEON on vectors of 8 bytes.
+#[test]
+fn vectors_of_8_bytes_cross_calls_in_d_registers() {
+    sides_against_clang("vectors8.c", &[Arch::Aarch64], 588);
+}
+
+/// The two sides of a file of `tests/linked`, with `vectors16_support.c`
+/// around, on each architecture: compiled by clang, then imported by
+/// RYVEX at -O0 and -O2 for one side or both. Every program prints the
+/// `lines` lines of the one clang compiles alone, the same on every
+/// architecture.
+fn sides_against_clang(file: &str, archs: &[Arch], lines: usize) {
     let tools = [C.compiler, "cc", "ld.lld", "qemu-aarch64"];
     if tools.iter().any(|t| !works(t, &["--version"])) {
         eprintln!("clang, cc, ld.lld or qemu-aarch64 is missing: skipped");
         return;
     }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked");
-    let (sides, support) = (src.join("vectors16.c"), src.join("vectors16_support.c"));
-    let dir = TempDir::new("vectors16");
+    let (sides, support) = (src.join(file), src.join("vectors16_support.c"));
+    let dir = TempDir::new(file.trim_end_matches(".c"));
     let mut want = None;
-    for arch in [Arch::X86_64, Arch::Aarch64] {
+    for &arch in archs {
         let flags: &[&str] = match arch {
             Arch::X86_64 => &["-ffreestanding", "-fno-stack-protector", "-w"],
             _ => &["--target=aarch64-linux-gnu", "-march=armv8-a", "-ffreestanding", "-fno-stack-protector", "-w"],
@@ -431,8 +450,8 @@ fn vectors_of_16_bytes_cross_calls_whole() {
         };
         let by_clang = [clang(&sides, "a.o", &["-O1", "-c", "-DSIDE_A"]), clang(&sides, "b.o", &["-O1", "-c"])];
         let printed = link([&by_clang[0], &by_clang[1]], "clang");
-        assert_eq!(printed.lines().count(), 240, "{printed}");
-        // The two architectures print the same.
+        assert_eq!(printed.lines().count(), lines, "{printed}");
+        // The architectures print the same.
         assert_eq!(want.get_or_insert_with(|| printed.clone()), &printed);
         for level in ["-O0", "-O2"] {
             let mut by_ryvex = vec![];

@@ -683,10 +683,10 @@ struct VaArea {
 /// leaves, its type and its incoming pairs.
 type PendingPhi<'m> = (Vec<Value>, Ty, &'m [(Operand, String)]);
 
-/// A phi of a vector of 16 bytes (see [`crate::vectors`]), filled in the
-/// same way: the phi of the IR, its type, the type of LLVM, the incoming
-/// pairs.
-type PendingVectorPhi<'m> = (Value, Type, Ty, &'m [(Operand, String)]);
+/// A phi of a vector (see [`crate::vectors`]), filled in the same way: the
+/// phi of the IR, its type, the number of elements, the type of LLVM, the
+/// incoming pairs.
+type PendingVectorPhi<'m> = (Value, Type, usize, Ty, &'m [(Operand, String)]);
 
 pub(crate) struct Fx<'a, 'm> {
     pub cx: &'a ModCx<'m>,
@@ -743,6 +743,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         let at = if e.line > 0 { e.line } else { line };
         Error::new(at, format!("in @{}: {}", lf.name, e.message))
     })?;
+    fx.drop_unread_lanes();
     Ok(fx.f)
 }
 
@@ -1297,6 +1298,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 Pass::FloatPair => self.float_halves(mine[0]).to_vec(),
                 Pass::Whole(_) => self.unpack(mine[0]),
+                Pass::Neon(members) => self.neon_elements(members, &mine),
                 // The caller's copy of each 16 bytes, gathered in one.
                 Pass::Vector { parts } => match mine[..] {
                     [one] => self.load_value(&p.ty, one)?,
@@ -1486,7 +1488,7 @@ impl<'a, 'm> Fx<'a, 'm> {
         // The phis of vectors: the elements of each incoming value packed
         // at the end of its block.
         let vphis = std::mem::take(&mut self.vphis);
-        for (p, vt, ty, incoming) in vphis {
+        for (p, vt, n, ty, incoming) in vphis {
             let mut list: Vec<(Block, Value)> = vec![];
             for (op, pred) in incoming {
                 let Some(&end) = self.ends.get(pred) else { continue };
@@ -1496,7 +1498,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let saved = self.cur;
                 self.cur = end;
                 let vals = self.operand(&ty, op)?;
-                if vals.len() != vt.lane().expect("a vector").count() as usize {
+                if vals.len() != n {
                     return err("a phi of values of different types");
                 }
                 let v = self.pack(vt, &vals);
@@ -1879,14 +1881,14 @@ impl<'a, 'm> Fx<'a, 'm> {
                 vec![]
             }
             InstKind::Gep { source, base, indices } => vec![self.gep(source, base, indices)?],
-            InstKind::Phi { ty, incoming } if let Some(vt) = self.vector16(ty) => {
+            InstKind::Phi { ty, incoming } if let Some((vt, n)) = self.vector_lanes(ty) => {
                 let v = self.f.add_inst(Inst::Phi(vec![]), Some(vt));
                 let block = &mut self.f.blocks[self.cur.index()];
                 let at =
                     block.insts.iter().take_while(|&&i| matches!(self.f.insts[i.index()].inst, Inst::Phi(_))).count();
                 block.insts.insert(at, v);
-                self.vphis.push((v, vt, ty.clone(), incoming));
-                self.unpack(v)
+                self.vphis.push((v, vt, n, ty.clone(), incoming));
+                self.unpack_n(v, n)
             }
             InstKind::Phi { ty, incoming } => {
                 let leaves = self.leaves(ty)?;
@@ -2751,6 +2753,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let vt = self.vector16(ty).expect("a vector of 16 bytes");
                 vec![self.pack(vt, &vals)]
             }
+            RetForm::Neon => {
+                let members = abi::neon(self.lay(), ty).expect("vectors");
+                self.neon_registers(&members, &vals)
+            }
             RetForm::FloatVectors => {
                 let groups = abi::sse_values(self.lay(), ty)?;
                 groups
@@ -2866,6 +2872,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 out
             }
             RetForm::Whole => self.unpack(vals[0]),
+            RetForm::Neon => {
+                let members = abi::neon(self.lay(), ty).expect("vectors");
+                self.neon_elements(&members, &vals)
+            }
             RetForm::FloatVectors => {
                 let mut out = vec![];
                 for (g, &v) in abi::sse_values(self.lay(), ty)?.iter().zip(&vals) {
@@ -3082,6 +3092,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 .collect(),
             Pass::FloatPair => vec![self.float_pair(&vs)],
             Pass::Whole(t) => vec![self.pack(*t, &vs)],
+            Pass::Neon(members) => self.neon_registers(members, &vs),
             Pass::Vector { parts } => {
                 let copy = self.slot(16 * parts, 16)?;
                 self.store_value(ty, vs, copy)?;

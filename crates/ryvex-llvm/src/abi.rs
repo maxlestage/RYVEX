@@ -22,7 +22,16 @@
 //!   on the stack aligned to 16: a vector of the IR, which their backends
 //!   place so ([`Pass::Whole`], [`RetForm::Whole`]); but for a variable
 //!   argument, and on Windows on ARM64 for any argument of a function with
-//!   variable arguments;
+//!   variable arguments. Windows on x86-64 has such a vector of the IR too,
+//!   which its backend passes by the address of a copy and returns in
+//!   xmm0, as the convention passes an `__m128`;
+//! - AArch64 passes a vector of 8 bytes (`<2 x float>`, `<8 x i8>`, `<1 x
+//!   i64>`...) in the low half of a vector register, a `d` register, as
+//!   the `f64` of its bits, then in 8 bytes of the stack; and a homogeneous
+//!   aggregate of one to four vectors of one size, 8 or 16 bytes, in as
+//!   many vector registers in a row, else whole on the stack
+//!   ([`Pass::Neon`], [`RetForm::Neon`]). On Linux a variable one of
+//!   vectors of 8 bytes is placed so too;
 //! - Windows gives every argument one position, in a register or on the
 //!   stack: a function with variable arguments reads the positions after its
 //!   named parameters as 8-byte words, and `byval` is the address of a copy
@@ -30,7 +39,9 @@
 //!   clang returns an `__int128`) is a result whole in xmm0, as the two
 //!   `f64` of its quadwords, one of 32 bytes in xmm0 and xmm1
 //!   ([`RetForm::Xmm`]); as an argument, each 16 bytes of a vector are the
-//!   address of a copy, in a position of their own ([`Pass::Vector`]);
+//!   address of a copy, in a position of their own ([`Pass::Vector`]). A
+//!   vector of 16 bytes of the lanes of the IR is a vector of the IR
+//!   instead, but for a variable argument (see above);
 //! - macOS on Apple Silicon passes every variable argument on the stack, 8
 //!   bytes each (an `i128` at a multiple of 16): a call fills the registers left with dummy arguments first,
 //!   unless the backend is told which arguments are variable (a call by name
@@ -255,9 +266,13 @@ pub enum Pass {
     /// pieces of 16 bytes each in a copy aligned to 16 that the caller
     /// makes, and passed by their addresses, one position each.
     Vector { parts: u64 },
-    /// x86-64 System V and AArch64: a vector of 16 bytes, whole in one
-    /// vector register (xmm, v), as a vector of the IR (see [`whole`]).
+    /// x86-64 and AArch64: a vector of 16 bytes as a vector of the IR,
+    /// whole in one vector register (xmm, v), on Windows on x86-64 by the
+    /// address of a copy (see [`whole`]).
     Whole(Type),
+    /// AArch64: a vector of 8 bytes in a `d` register, or the vectors of a
+    /// homogeneous aggregate in vector registers in a row (see [`neon`]).
+    Neon(Vec<Neon>),
 }
 
 /// A parameter of the RYVEX signature, before placement.
@@ -306,6 +321,7 @@ impl Pass {
             Pass::FloatPair => vec![Piece::new(Type::F64, false)],
             Pass::Vector { parts } => vec![Piece::new(Type::Ptr, false); *parts as usize],
             Pass::Whole(t) => vec![Piece::new(*t, false)],
+            Pass::Neon(members) => members.iter().map(|m| Piece::new(m.ty(), false)).collect(),
         }
     }
 }
@@ -361,9 +377,9 @@ pub fn sse_values(lay: &Layout, ty: &Ty) -> Result<Vec<Vec<usize>>, Error> {
     Ok(out)
 }
 
-/// The vector of the IR of a vector type of LLVM of 16 bytes, of integers
-/// of 8 to 64 bits or of floats: `<4 x float>`, `<16 x i8>`...
-pub fn vector16(lay: &Layout, ty: &Ty) -> Option<Type> {
+/// A vector type of LLVM of integers of 8 to 64 bits or of floats: the
+/// vector of the IR of its elements, and their number.
+fn vector_type(lay: &Layout, ty: &Ty) -> Option<(Type, usize)> {
     let Ok(Ty::Vector(n, e)) = lay.resolve(ty) else { return None };
     let lane = match lay.resolve(e).ok()? {
         Ty::Int(8) => Lane::I8,
@@ -374,16 +390,115 @@ pub fn vector16(lay: &Layout, ty: &Ty) -> Option<Type> {
         Ty::Double => Lane::F64,
         _ => return None,
     };
-    (lane.count() as u64 == *n).then_some(Type::Vector(lane))
+    Some((Type::Vector(lane), *n as usize))
+}
+
+/// The vector of the IR of a vector type of LLVM of 16 bytes, of integers
+/// of 8 to 64 bits or of floats: `<4 x float>`, `<16 x i8>`...
+pub fn vector16(lay: &Layout, ty: &Ty) -> Option<Type> {
+    vector_type(lay, ty).and_then(|(vt, n)| (vt.lane()?.count() as usize == n).then_some(vt))
+}
+
+/// A vector type of LLVM of 8 bytes of such elements (`<2 x float>`, `<8 x
+/// i8>`, `<1 x i64>`...): the vector of the IR whose low half holds it, and
+/// the number of its elements.
+fn vector8(lay: &Layout, ty: &Ty) -> Option<(Type, usize)> {
+    vector_type(lay, ty).filter(|&(vt, n)| vt.lane().is_some_and(|l| l.count() as usize == 2 * n))
+}
+
+/// The vector of the IR that holds the elements of a vector type of LLVM,
+/// and their number: a vector of 16 bytes fills it ([`vector16`]); on
+/// AArch64 one of 8 bytes of two elements or more fills its low half, a
+/// `d` register, as NEON computes it, the lanes above holding anything.
+pub fn vector_lanes(lay: &Layout, ty: &Ty) -> Option<(Type, usize)> {
+    if let Some(vt) = vector16(lay, ty) {
+        return Some((vt, vt.lane()?.count() as usize));
+    }
+    (lay.arch == Arch::Aarch64).then(|| vector8(lay, ty)).flatten().filter(|&(_, n)| n > 1)
+}
+
+/// AArch64: a vector that crosses a call in a vector register, alone or as
+/// a member of a homogeneous aggregate ([`neon`]): the vector of the IR its
+/// elements are put in, their number, and whether it has 8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Neon {
+    pub vt: Type,
+    pub n: usize,
+    pub short: bool,
+}
+
+impl Neon {
+    /// The type of the register: for 8 bytes, a `d` register, the low
+    /// half of a vector register, as the `f64` of its bits; for 16, the
+    /// vector itself.
+    pub fn ty(self) -> Type {
+        if self.short { Type::F64 } else { self.vt }
+    }
+}
+
+/// AArch64 (AAPCS64, and macOS and Windows on it): the vectors of a value
+/// that the convention places as short vectors, each in a vector register,
+/// from v0 for a result:
+///
+/// - a vector of 8 bytes alone (`<2 x float>`, `<4 x i16>`, `<1 x i64>`...),
+///   in the low half of its register, a `d` register;
+/// - a homogeneous aggregate of vectors, an array or a structure of one to
+///   four vectors of one size, 8 or 16 bytes, whatever their elements
+///   (clang passes one as an array of the type of the first, `[2 x <2 x
+///   float>]`, and returns it as the structure itself), in as many
+///   registers in a row; else it is whole on the stack, aligned as it is
+///   in memory, and no later argument takes a vector register.
+///
+/// `None` for any other type, and for a vector of 16 bytes alone, passed
+/// [`whole`].
+pub fn neon(lay: &Layout, ty: &Ty) -> Option<Vec<Neon>> {
+    fn members(lay: &Layout, ty: &Ty, out: &mut Vec<Neon>) -> Option<()> {
+        match lay.resolve(ty).ok()? {
+            Ty::Vector(..) => {
+                let member = match vector16(lay, ty) {
+                    Some(vt) => Neon { vt, n: vt.lane()?.count() as usize, short: false },
+                    None => vector8(lay, ty).map(|(vt, n)| Neon { vt, n, short: true })?,
+                };
+                out.push(member);
+            }
+            Ty::Array(n, e) if *n <= 4 => {
+                for _ in 0..*n {
+                    members(lay, e, out)?;
+                }
+            }
+            Ty::Struct(fields, false) => {
+                for f in fields {
+                    members(lay, f, out)?;
+                }
+            }
+            _ => return None,
+        }
+        (out.len() <= 4).then_some(())
+    }
+    if !matches!(lay.abi, Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64) {
+        return None;
+    }
+    let mut out = vec![];
+    members(lay, ty, &mut out)?;
+    let first = *out.first()?;
+    if out.iter().any(|m| m.short != first.short)
+        || (out.len() == 1 && !first.short && matches!(lay.resolve(ty), Ok(Ty::Vector(..))))
+    {
+        return None;
+    }
+    Some(out)
 }
 
 /// The vector of the IR that a value of type `ty` crosses a call as, if it
-/// does: a vector of 16 bytes ([`vector16`]) on x86-64 System V and on
-/// AArch64, whose backends take such a vector whole, in one register of
-/// SSE or of NEON, or on the stack aligned to 16, as the C conventions
-/// pass `__m128` or `int32x4_t`.
+/// does: a vector of 16 bytes ([`vector16`]) on x86-64 and on AArch64,
+/// whose backends take such a vector whole, in one register of SSE or of
+/// NEON, or on the stack aligned to 16, as the C conventions pass `__m128`
+/// or `int32x4_t`; on Windows on x86-64 by the address of a copy aligned
+/// to 16, and returned in xmm0.
 pub fn whole(lay: &Layout, ty: &Ty) -> Option<Type> {
-    matches!(lay.abi, Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64).then(|| vector16(lay, ty)).flatten()
+    matches!(lay.abi, Abi::SysV | Abi::Win64 | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64)
+        .then(|| vector16(lay, ty))
+        .flatten()
 }
 
 /// Whether a piece takes a register of floats: a float, or a vector.
@@ -437,13 +552,19 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         });
     }
     let ty = lay.resolve(ty)?;
-    if let Some(parts) = xmm_parts(lay, ty)? {
-        return Ok(Pass::Vector { parts });
-    }
     if variadic.is_none()
         && let Some(t) = whole(lay, ty)
     {
         return Ok(Pass::Whole(t));
+    }
+    if let Some(parts) = xmm_parts(lay, ty)? {
+        return Ok(Pass::Vector { parts });
+    }
+    // A variable argument of Linux is placed as a named one.
+    if let Some(members) = neon(lay, ty)
+        && (variadic.is_none() || abi == Abi::Aapcs64 && members.iter().all(|m| m.short))
+    {
+        return Ok(Pass::Neon(members));
     }
     if abi == Abi::V9 && attrs.inreg && matches!(ty, Ty::Int(32) | Ty::Float) {
         return Ok(Pass::Half(if *ty == Ty::Float { Type::F32 } else { Type::I32 }));
@@ -570,7 +691,7 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
     let (mut taken, mut closed, mut stack) = ([0usize; 2], [false; 2], 0u64);
     let on_stack = |stack: &mut u64, pieces: &[Piece]| {
         for p in pieces {
-            let size = if apple { p.ty.bytes() as u64 } else { 8 };
+            let size = if apple || p.ty.is_vector() { p.ty.bytes() as u64 } else { 8 };
             *stack = stack.next_multiple_of(size) + size;
         }
     };
@@ -582,7 +703,7 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
         // Windows: a float among the arguments of a function with variable
         // arguments, which takes an integer register as an integer does.
         let int = matches!(pass, Pass::FloatAsInt(_));
-        if !matches!(pass, Pass::Leaves(_) | Pass::Widened { .. } | Pass::Whole(_)) && !int {
+        if !matches!(pass, Pass::Leaves(_) | Pass::Widened { .. } | Pass::Whole(_) | Pass::Neon(_)) && !int {
             // Bytes or variable arguments that go to the stack.
             stack = stack.next_multiple_of(8);
             if apple && matches!(pass, Pass::Words { .. }) && lay.align(ty)? == 16 && stack % 16 == 8 {
@@ -614,7 +735,9 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
             on_stack(&mut stack, &pass.pieces());
             continue;
         }
-        if matches!(ty, Ty::Array(..)) && pieces.iter().all(|p| p.ty.is_float() == (kind == 1)) {
+        // A homogeneous aggregate of vectors is one too, whatever its type.
+        let array = matches!(ty, Ty::Array(..)) || matches!(pass, Pass::Neon(m) if m.len() > 1);
+        if array && pieces.iter().all(|p| in_float_reg(p.ty) == (kind == 1)) {
             if pieces.len() <= free {
                 taken[kind] += pieces.len();
                 continue;
@@ -942,9 +1065,12 @@ pub enum RetForm {
     /// (`ryvex_x64::lower::xmm_whole`); those past the end of a smaller
     /// vector are zeros.
     Xmm { parts: u64 },
-    /// x86-64 System V and AArch64: a vector of 16 bytes, whole in xmm0 or
-    /// v0, as a vector of the IR (see [`whole`]).
+    /// x86-64 and AArch64: a vector of 16 bytes, whole in xmm0 or v0, as a
+    /// vector of the IR (see [`whole`]).
     Whole,
+    /// AArch64: a vector of 8 bytes in d0, or the vectors of a homogeneous
+    /// aggregate from v0 on (see [`neon`]).
+    Neon,
 }
 
 /// Windows on x86-64: the registers of SSE a vector of more than one
@@ -983,6 +1109,9 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     }
     if whole(lay, ty).is_some() {
         return Ok(Some(RetForm::Whole));
+    }
+    if neon(lay, ty).is_some() {
+        return Ok(Some(RetForm::Neon));
     }
     // RISC-V wants a signed result extended; the backend leaves the zeros
     // an unsigned one needs.
@@ -1023,6 +1152,10 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     }
     if form == Some(RetForm::Whole) {
         return Ok((whole(lay, ty), vec![]));
+    }
+    if form == Some(RetForm::Neon) {
+        let types: Vec<Type> = neon(lay, ty).expect("vectors").iter().map(|m| m.ty()).collect();
+        return Ok((Some(types[0]), types[1..].to_vec()));
     }
     if lay.abi == Abi::Win64 {
         let resolved = lay.resolve(ty)?;

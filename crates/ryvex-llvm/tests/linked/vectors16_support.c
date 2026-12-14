@@ -1,6 +1,7 @@
-/* The program around the two sides of vectors16.c, without C library: each
-   value checked printed in hexadecimal. On AArch64 it is a static
-   executable of its own, with its entry and the memory functions. */
+/* The program around the two sides of vectors16.c and of vectors8.c,
+   without C library: each value checked printed in hexadecimal. On
+   AArch64 it is a static executable of its own, with its entry and the
+   memory functions. */
 
 #ifdef __aarch64__
 static long sys(long n, long a, long b, long c) {

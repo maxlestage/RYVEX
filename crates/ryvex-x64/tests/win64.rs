@@ -1522,3 +1522,238 @@ int entry(int a) { return external(a) + helper(counter); }
         assert!(listing.contains(wanted), "no {wanted:?} in:\n{listing}");
     }
 }
+
+/// Functions of the IR that take and return vectors, compiled for Windows:
+/// each vector argument, named or variable, is the address of a copy
+/// aligned to 16 that the caller makes, in the position of the vector (a
+/// register up to the fourth, a word of the stack after), and a vector
+/// result is whole in xmm0, as the Microsoft convention passes `__m128`
+/// (not `__vectorcall`).
+const VECTOR_FUNCTIONS: &str = r#"
+export fn @r_mix(i32x4, i64, i32x4, f32x4, i64, i32x4) -> i32x4 {
+b0:
+  v0:i32x4 = param 0
+  v1:i64 = param 1
+  v2:i32x4 = param 2
+  v3:f32x4 = param 3
+  v4:i64 = param 4
+  v5:i32x4 = param 5
+  v6:i32 = trunc v1
+  v7:i32x4 = vsplat v6
+  v8:i32x4 = vmul v0, v7
+  v9:i32x4 = vadd v8, v2
+  v10:i32x4 = fptosi v3
+  v11:i32x4 = vsub v9, v10
+  v12:i32 = trunc v4
+  v13:i32x4 = vsplat v12
+  v14:i32x4 = vxor v11, v13
+  v15:i32x4 = vadd v14, v5
+  ret v15
+}
+
+export fn @r_floats(f32x4, f32x4, f64) -> f32x4 {
+b0:
+  v0:f32x4 = param 0
+  v1:f32x4 = param 1
+  v2:f64 = param 2
+  v3:f32x4 = vfmul v0, v1
+  v4:f32 = fptrunc v2
+  v5:f32x4 = vsplat v4
+  v6:f32x4 = vfadd v3, v5
+  ret v6
+}
+
+export fn @r_pair(i64x2, i64x2, i64x2, i64x2, i64x2) -> i64x2 {
+b0:
+  v0:i64x2 = param 0
+  v1:i64x2 = param 1
+  v2:i64x2 = param 2
+  v3:i64x2 = param 3
+  v4:i64x2 = param 4
+  v5:i64x2 = vadd v1, v1
+  v6:i64x2 = vadd v0, v5
+  v7:i64x2 = vconst [3, 3]
+  v8:i64x2 = vmul v2, v7
+  v9:i64x2 = vadd v6, v8
+  v10:i64x2 = vconst [5, 5]
+  v11:i64x2 = vmul v3, v10
+  v12:i64x2 = vadd v9, v11
+  v13:i64x2 = vconst [7, 7]
+  v14:i64x2 = vmul v4, v13
+  v15:i64x2 = vadd v12, v14
+  ret v15
+}
+
+export fn @r_calls(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i32 = trunc v0
+  v2:i32x4 = vconst [1, -2, 3, 4]
+  v3:i32x4 = vinsert v2, v1, 3
+  v4:i32x4 = vsplat v1
+  v5:f32x4 = vconst [2.5, -7.75, 100.0, 0.5]
+  v6:i64 = iconst 5
+  v7:i32x4 = call @c_mix(v3, v0, v4, v5, v6, v2)
+  v8:ptr = addr @c_floats
+  v9:f32x4 = sitofp v3
+  v10:f64 = fconst 0.25
+  v11:f32x4 = call_ind v8(v9, v5, v10)
+  v12:i64x2 = bitcast v7
+  v13:i64x2 = bitcast v11
+  v14:i64x2 = call @c_pair(v12, v13, v12, v13, v12)
+  v15:i32x4 = call @r_mix(v3, v0, v4, v11, v6, v7)
+  v16:i64x2 = bitcast v15
+  v17:i64x2 = vadd v14, v16
+  v18:i64 = vextract v17, 0
+  v19:i64 = vextract v17, 1
+  v20:i64 = iconst 31
+  v21:i64 = mul v18, v20
+  v22:i64 = add v21, v19
+  v23:i64 = iconst 2
+  v24:f64 = call @c_total(v23, v9, v10, v5, v10, v0)
+  v25:i64 = fptosi v24
+  v26:i64 = add v22, v25
+  ret v26
+}
+"#;
+
+/// The C around [`VECTOR_FUNCTIONS`]: the same functions in C, which those
+/// of RYVEX call, and the calls of both, whose results must be the same. It
+/// returns the number of those that are not.
+const VECTOR_HARNESS: &str = r#"
+typedef float v4f __attribute__((vector_size(16)));
+typedef int v4i __attribute__((vector_size(16)));
+typedef long long v2l __attribute__((vector_size(16)));
+typedef unsigned long long u64;
+
+#ifdef _WIN32
+#define MS
+typedef __builtin_va_list ms_va_list;
+#define ms_va_start(ap, last) __builtin_va_start(ap, last)
+#define ms_va_arg(ap, t) __builtin_va_arg(ap, t)
+#define ms_va_end(ap) __builtin_va_end(ap)
+void ExitProcess(unsigned);
+int _fltused = 1;
+#else
+#define MS __attribute__((ms_abi))
+typedef __builtin_ms_va_list ms_va_list;
+#define ms_va_start(ap, last) __builtin_ms_va_start(ap, last)
+#define ms_va_arg(ap, t) __builtin_va_arg(ap, t)
+#define ms_va_end(ap) __builtin_ms_va_end(ap)
+#endif
+
+MS v4i r_mix(v4i a, long long k, v4i b, v4f f, long long j, v4i c);
+MS v4f r_floats(v4f a, v4f b, double d);
+MS v2l r_pair(v2l a, v2l b, v2l c, v2l d, v2l e);
+MS long long r_calls(long long k);
+
+MS v4i c_mix(v4i a, long long k, v4i b, v4f f, long long j, v4i c) {
+    return ((a * (int)k + b - __builtin_convertvector(f, v4i)) ^ (int)j) + c;
+}
+MS v4f c_floats(v4f a, v4f b, double d) { return a * b + (float)d; }
+MS v2l c_pair(v2l a, v2l b, v2l c, v2l d, v2l e) { return a + b * 2 + c * 3 + d * 5 + e * 7; }
+MS double c_total(long long n, ...) {
+    ms_va_list ap;
+    ms_va_start(ap, n);
+    double t = 0;
+    for (long long i = 0; i < n; i++) {
+        v4f v = ms_va_arg(ap, v4f);
+        double d = ms_va_arg(ap, double);
+        t = t * 3 + v[0] + v[1] * 2 + v[2] * 4 + v[3] * 8 + d;
+    }
+    t += (double)ms_va_arg(ap, long long);
+    ms_va_end(ap);
+    return t;
+}
+
+/* What r_calls computes, in C. */
+static long long calls(long long k) {
+    v4i a = {1, -2, 3, (int)k}, b = {(int)k, (int)k, (int)k, (int)k}, c = {1, -2, 3, 4};
+    v4f f = {2.5f, -7.75f, 100.0f, 0.5f};
+    v4i m = c_mix(a, k, b, f, 5, c);
+    v4f g = c_floats(__builtin_convertvector(a, v4f), f, 0.25);
+    v2l p = c_pair((v2l)m, (v2l)g, (v2l)m, (v2l)g, (v2l)m);
+    v2l s = p + (v2l)c_mix(a, k, b, g, 5, m);
+    return s[0] * 31 + s[1] + (long long)c_total(2, __builtin_convertvector(a, v4f), 0.25, f, 0.25, k);
+}
+
+static int same(v2l a, v2l b) { return a[0] == b[0] && a[1] == b[1]; }
+
+static int run(void) {
+    int wrong = 0;
+    for (long long k = -3; k <= 3; k++) {
+        v4i a = {(int)k, 7, -9, (int)k * 1000}, b = {3, (int)k, 5, -1}, c = {(int)k * k, 0, 1, 2};
+        v4f f = {(float)k * 1.5f, 2.25f, -100.0f, 0.5f};
+        wrong += !same((v2l)r_mix(a, k, b, f, k * 3, c), (v2l)c_mix(a, k, b, f, k * 3, c));
+        v4f g = {(float)k, 0.125f, 3.0f, -2.5f};
+        wrong += !same((v2l)r_floats(f, g, (double)k / 4), (v2l)c_floats(f, g, (double)k / 4));
+        v2l x = {k, 1}, y = {-k, k * k}, z = {1LL << 40, 3};
+        wrong += !same(r_pair(x, y, z, x, y), c_pair(x, y, z, x, y));
+        MS v2l (*pair)(v2l, v2l, v2l, v2l, v2l) = k > 0 ? r_pair : c_pair;
+        wrong += !same(pair(z, x, y, z, x), c_pair(z, x, y, z, x));
+        wrong += r_calls(k) != calls(k);
+    }
+    return wrong;
+}
+
+#ifdef _WIN32
+void start(void) { ExitProcess((unsigned)run()); }
+#else
+int main(void) { return run(); }
+#endif
+"#;
+
+/// [`VECTOR_FUNCTIONS`] and the C of [`VECTOR_HARNESS`] call each other,
+/// directly, through addresses and with variable arguments: on Linux, the
+/// C compiled by clang with `ms_abi` (GCC there reads a vector among
+/// variable arguments in place, not through its address); where wine is
+/// installed, as a Windows program, the C compiled by clang for the
+/// triples of Microsoft and of MinGW and linked by `lld-link` with the
+/// PE/COFF object of RYVEX.
+#[test]
+fn vectors_cross_calls_by_address_and_return_in_xmm0() {
+    let m = parse::module(VECTOR_FUNCTIONS).unwrap();
+    let obj = windows_object(&m);
+    let dir = TempDir::new("vectors");
+    let source = dir.write("harness.c", VECTOR_HARNESS);
+    let elf = dir.write("ryvex.o", ryvex_codegen::elf::write_object(&obj).unwrap());
+    let test = "vectors between RYVEX and C";
+    if !need(test, &["clang"]) {
+        return;
+    }
+    for opt in ["-O0", "-O2"] {
+        let exe = dir.path(&format!("vectors{opt}"));
+        run(Command::new("clang").args([opt, "-w", "-o"]).arg(&exe).arg(&source).arg(&elf));
+        let out = run_program(&exe);
+        assert_eq!(out.status.code(), Some(0), "clang {opt}: checks that failed");
+    }
+    if !need(test, &["lld-link", "llvm-dlltool"]) {
+        return;
+    }
+    let Some(wine) = wine() else {
+        eprintln!("{test}: no wine: skipped");
+        return;
+    };
+    let coff = dir.write("ryvex.obj", ryvex_codegen::write_object(&obj).unwrap());
+    let lib = kernel32_lib(&dir);
+    for triple in ["x86_64-pc-windows-msvc", "x86_64-w64-mingw32"] {
+        for opt in ["-O0", "-O2"] {
+            let harness = dir.path(&format!("harness-{triple}{opt}.obj"));
+            run(Command::new("clang")
+                .arg(format!("--target={triple}"))
+                .args([opt, "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-w", "-c"])
+                .arg(&source)
+                .arg("-o")
+                .arg(&harness));
+            let exe = dir.path(&format!("vectors-{triple}{opt}.exe"));
+            run(Command::new("lld-link")
+                .args(["/nodefaultlib", "/subsystem:console", "/entry:start"])
+                .arg(format!("/out:{}", exe.display()))
+                .arg(&harness)
+                .arg(&coff)
+                .arg(&lib));
+            let out = run_wine(&wine, &exe);
+            assert_eq!(out.status.code(), Some(0), "wine, {triple} {opt}: checks that failed");
+        }
+    }
+}

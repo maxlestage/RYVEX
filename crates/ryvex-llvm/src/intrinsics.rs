@@ -250,6 +250,10 @@ impl Fx<'_, '_> {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
                 let z = self.arg(a(2)?)?;
+                // A vector of the IR whole (see `crate::vectors`).
+                if let Some(m) = self.vector_bin("fmul", ret, &x, &y) {
+                    return Ok(self.vector_bin("fadd", ret, &m, &z).expect("the same vector"));
+                }
                 let mut out = vec![];
                 for i in 0..x.len() {
                     let m = self.bin(BinOp::FMul, x[i], y[i]);

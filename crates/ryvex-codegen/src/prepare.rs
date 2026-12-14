@@ -74,23 +74,82 @@ pub fn expand_vectors<'a>(
     if ryvex_ir::vector::expand(&mut g, native) { std::borrow::Cow::Owned(g) } else { std::borrow::Cow::Borrowed(f) }
 }
 
-/// Refuses a function whose parameters, results or calls carry vectors of
-/// the IR, for a convention that passes them by address (Windows).
-pub fn refuse_vector_arguments(f: &Function, target: &str) -> crate::Result<()> {
-    let call = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| match f.inst(v) {
-        Inst::Call(_, args, _) | Inst::CallInd(_, args, _) | Inst::SwiftCall(_, args, _) => {
-            f.ty(v).is_some_and(ryvex_ir::Type::is_vector) || args.iter().any(|&a| f.value_type(a).is_vector())
-        }
-        Inst::Result(..) => f.ty(v).is_some_and(ryvex_ir::Type::is_vector),
+/// The function with the vectors of the IR it receives and passes as the
+/// Microsoft convention of x86-64 passes an `__m128` (its default one, not
+/// `__vectorcall`): by the address of a copy aligned to 16 bytes, which
+/// the caller makes, in the position of the vector, named or variable. A
+/// vector parameter becomes that address, which the vector is read from;
+/// each vector argument of a call is written to a slot of the frame (the
+/// n-th vector of every call to the n-th slot, which the call alone reads),
+/// and the call is given its address. A vector result is left to the
+/// backend, which returns it whole in xmm0. A function that passes no
+/// vector is given back as it is; the values of the others keep their
+/// numbers.
+pub fn vectors_by_reference(f: &Function) -> std::borrow::Cow<'_, Function> {
+    let vector = |v: &Value| f.value_type(*v).is_vector();
+    let passes = |i: &Inst| match i {
+        Inst::Call(_, args, _) | Inst::CallInd(_, args, _) | Inst::SwiftCall(_, args, _) => args.iter().any(vector),
         _ => false,
-    });
-    if call || f.params.iter().chain(&f.ret).chain(&f.extra_rets).any(|t| t.is_vector()) {
-        return Err(crate::Error(format!(
-            "@{}: a vector of the IR as a parameter, a result or an argument is not compiled for {target}",
-            f.name
-        )));
+    };
+    let calls = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| passes(f.inst(v)));
+    if !calls && !f.params.iter().any(|t| t.is_vector()) {
+        return std::borrow::Cow::Borrowed(f);
     }
-    Ok(())
+    let mut g = f.clone();
+    let entry = g.entry().index();
+    // The parameters: an address, then the vector read from it.
+    let mut insts = vec![];
+    for v in std::mem::take(&mut g.blocks[entry].insts) {
+        if let Inst::Param(i) = *g.inst(v)
+            && g.value_type(v).is_vector()
+        {
+            let p = g.add_inst(Inst::Param(i), Some(ryvex_ir::Type::Ptr));
+            *g.inst_mut(v) = Inst::Load(p, 0);
+            insts.push(p);
+        }
+        insts.push(v);
+    }
+    g.blocks[entry].insts = insts;
+    for t in &mut g.params {
+        if t.is_vector() {
+            *t = ryvex_ir::Type::Ptr;
+        }
+    }
+    // The arguments: each vector written to its slot before the call.
+    let mut slots: Vec<Value> = vec![];
+    for b in 0..g.blocks.len() {
+        let mut insts = vec![];
+        for v in std::mem::take(&mut g.blocks[b].insts) {
+            let mut args = match g.inst(v) {
+                Inst::Call(_, args, _) | Inst::CallInd(_, args, _) | Inst::SwiftCall(_, args, _) => args.clone(),
+                _ => vec![],
+            };
+            let mut n = 0;
+            for a in &mut args {
+                if !g.value_type(*a).is_vector() {
+                    continue;
+                }
+                if n == slots.len() {
+                    slots.push(g.add_inst(Inst::Slot { size: 16, align: 16 }, Some(ryvex_ir::Type::Ptr)));
+                }
+                insts.push(g.add_inst(Inst::Store(*a, slots[n], 0), None));
+                *a = slots[n];
+                n += 1;
+            }
+            if n > 0 {
+                match g.inst_mut(v) {
+                    Inst::Call(_, list, _) | Inst::CallInd(_, list, _) | Inst::SwiftCall(_, list, _) => *list = args,
+                    _ => unreachable!("a call"),
+                }
+            }
+            insts.push(v);
+        }
+        g.blocks[b].insts = insts;
+    }
+    // The slots after the parameters.
+    let at = g.blocks[entry].insts.iter().take_while(|&&v| matches!(g.inst(v), Inst::Param(_))).count();
+    g.blocks[entry].insts.splice(at..at, slots);
+    std::borrow::Cow::Owned(g)
 }
 
 /// Refuses a function that moves its stack pointer while it runs
