@@ -69,6 +69,7 @@
 //! summed over the functions (and over the threads), and how many times it
 //! ran.
 
+pub mod alias;
 pub mod compact;
 pub mod constload;
 pub mod dce;
@@ -328,12 +329,15 @@ fn kept_key(f: &Function, what: &str, layout: DataLayout) -> String {
     };
     let pointer_bits = layout.pointer_bits().to_string();
     let rounds = FUNCTION_ROUNDS.to_string();
+    // What the module tells the alias analysis about the symbols `f` names.
+    let context = alias::context_key(f);
     reuse::key(&[
         b"ryvex-opt",
         what.as_bytes(),
         rounds.as_bytes(),
         order_name,
         pointer_bits.as_bytes(),
+        context.as_bytes(),
         &binary::function(f),
     ])
 }
@@ -487,6 +491,27 @@ fn run_module_pass(m: &mut Module, name: &'static str, pass: impl Fn(&mut Module
     changed
 }
 
+/// The context of the alias analysis for the function passes on a module
+/// ([`alias::Context`]), timed as a pass of its own.
+fn module_context(m: &Module) -> Option<std::sync::Arc<alias::Context>> {
+    Some(std::sync::Arc::new(timing::time("alias", || alias::Context::new(m))))
+}
+
+/// Sets the context of the alias analysis on this thread until dropped.
+struct ContextGuard(Option<std::sync::Arc<alias::Context>>);
+
+impl ContextGuard {
+    fn set(ctx: Option<std::sync::Arc<alias::Context>>) -> ContextGuard {
+        ContextGuard(alias::replace_context(ctx))
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        alias::replace_context(self.0.take());
+    }
+}
+
 /// Optimizes a module, for a little-endian target.
 pub fn optimize(m: &mut Module, level: Level) {
     optimize_for(m, level, ByteOrder::Little)
@@ -528,17 +553,20 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
             for _ in 0..MODULE_ROUNDS {
                 let mut changed = run_module_pass(m, "constload", constload, check);
                 let name = |f: &Function| f.name.clone();
-                changed |= settle_round(
-                    &mut m.functions,
-                    |_| true,
-                    &mut settled,
-                    name,
-                    "settle O2",
-                    O2_PASSES,
-                    FUNCTION_ROUNDS,
-                    layout,
-                    jobs,
-                );
+                let context = module_context(m);
+                changed |= alias::with_context(context, || {
+                    settle_round(
+                        &mut m.functions,
+                        |_| true,
+                        &mut settled,
+                        name,
+                        "settle O2",
+                        O2_PASSES,
+                        FUNCTION_ROUNDS,
+                        layout,
+                        jobs,
+                    )
+                });
                 changed |= run_module_pass(m, "inline", inline::run, check);
                 changed |= run_module_pass(m, "globaldce", globaldce::run, check);
                 if !changed {
@@ -677,6 +705,8 @@ fn run_plan(
                     let what = stretch_name(passes, pipeline.rounds);
                     let name = |f: &Function| (i, f.name.clone());
                     let others = |f: &Function| own.iter().all(|o| o.0 != f.name);
+                    let context = module_context(m);
+                    let _context = ContextGuard::set(context);
                     changed |= settle_round(
                         &mut m.functions,
                         others,

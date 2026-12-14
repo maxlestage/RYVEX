@@ -7,18 +7,22 @@
 //! comparisons are put in a canonical order first, so `a + b` meets `b + a`.
 //! Phis of a block with the same incoming values are merged too.
 //!
-//! Loads are handled within a block only: a load from the same address,
-//! offset and type as an earlier load or store of the block, with nothing in
-//! between that may write those bytes, reads what that one read or wrote. A
-//! narrower integer load inside the bytes of an earlier integer access reads
-//! a part of its value (`trunc (lshr x, 8 * k)`, where `k` counts the bytes
-//! of the value below the part: the bytes before it in memory on a
-//! little-endian target, those after it on a big-endian one, so the pass has
-//! an entry for each: [`run`] and [`run_for`]). A store or a call writes
-//! nothing in a local slot it does not name: a slot whose address is only
-//! ever the address of loads and stores cannot be reached another way, and
-//! two different slots never overlap.
+//! Loads are handled within a block, and in the blocks entered from that
+//! block alone (they start with what it knew at its end): a load from the
+//! same root, offset and type ([`crate::alias`]) as an earlier load or store,
+//! with nothing in between that may write those bytes, reads what that one
+//! read or wrote. A narrower integer load inside the bytes of an earlier
+//! integer access reads a part of its value (`trunc (lshr x, 8 * k)`, where
+//! `k` counts the bytes of the value below the part: the bytes before it in
+//! memory on a little-endian target, those after it on a big-endian one, so
+//! the pass has an entry for each: [`run`] and [`run_for`]). What a store or
+//! a call may write is what the alias analysis cannot keep apart from it: a
+//! store through an address of another object, or of the same root at other
+//! bytes, keeps what is known; a call keeps what is known of the objects
+//! that did not escape and that it is not given. No loop is crossed: what a
+//! loop reads again on each turn is left to [`crate::licm`].
 
+use crate::alias::{Analysis, Pts, Root};
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
 use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, Function, ICond, Inst, Type, UnOp, Value};
@@ -75,129 +79,145 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
     })
 }
 
-/// Slots whose address is only used as the address of loads and stores:
-/// nothing else in the function, and no callee, can reach their bytes.
-fn local_slots(f: &Function) -> Vec<bool> {
-    let mut local = vec![false; f.insts.len()];
-    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
-        local[v.index()] = matches!(f.inst(v), Inst::Slot { .. });
-    }
-    for b in &f.blocks {
-        for &v in &b.insts {
-            match *f.inst(v) {
-                Inst::Load(_, _) => {}
-                // The value stored escapes; the address does not.
-                Inst::Store(x, _, _) => local[x.index()] = false,
-                ref inst => inst.for_each_arg(|a| local[a.index()] = false),
-            }
-        }
-        let mut term = b.term.clone();
-        term.map_arg(|a| local[a.index()] = false);
-    }
-    local
-}
-
 /// The widest access of memory, in bytes: an access at most this far below
 /// another may still reach it.
 const WIDEST: i64 = 8;
 
-/// The memory known in a block: for each address, by offset, the types read
-/// or written there and the value they hold. A store forgets the accesses it
-/// may overlap: those of its address whose bytes it touches, and, when it is
-/// not to a local slot, those of every other address that is not a local
-/// slot either (but for two slots, which never overlap). A call forgets all
-/// but the local slots. The addresses that a store or a call may reach are
-/// kept apart, so that neither walks what it cannot touch: a block with many
-/// local slots is not walked at each access.
-#[derive(Default)]
+/// The memory known at a point of a block: for each root of an address
+/// ([`Analysis::root`]), by offset, the types read or written there and the
+/// value they hold. A store forgets what it may overwrite: the accesses of
+/// its root whose bytes it touches, and everything known of the other roots
+/// the alias analysis cannot keep apart from it. A call (or a system call)
+/// forgets what it may reach: the memory of objects that escaped, of
+/// unknown memory, and of the objects its arguments point into. The roots
+/// known are listed by the objects they may point into, so that neither
+/// walks what it cannot touch: a block with many slots is not walked at
+/// each access.
+#[derive(Clone, Default)]
 struct Memory {
-    known: HashMap<Value, BTreeMap<i32, Vec<(Type, Value)>>>,
-    /// The addresses known that are slots, but not local ones.
-    reached_slots: HashSet<Value>,
-    /// The addresses known that are not slots.
-    reached_others: HashSet<Value>,
+    known: HashMap<Root, BTreeMap<i64, Vec<(Type, Value)>>>,
+    /// The roots known, by the objects they may point into.
+    by_object: HashMap<u32, HashSet<Root>>,
+    /// The roots known that may point into memory the function does not
+    /// know.
+    unknown: HashSet<Root>,
+    /// The roots known that may point into an object that escaped.
+    escaped: HashSet<Root>,
+    /// The roots known that may point anywhere.
+    any: HashSet<Root>,
 }
 
 impl Memory {
-    /// What an access of `ty` at `a + o` reads, when it is known.
-    fn get(&self, a: Value, o: i32, ty: Type) -> Option<Value> {
-        let at = self.known.get(&a)?.get(&o)?;
+    /// What an access of `ty` at `r + o` reads, when it is known.
+    fn get(&self, r: &Root, o: i64, ty: Type) -> Option<Value> {
+        let at = self.known.get(r)?.get(&o)?;
         at.iter().find(|&&(t, _)| t == ty).map(|&(_, x)| x)
     }
 
-    /// The accesses known at `a` from offsets `lo` to `hi` (included), as
+    /// The accesses known at `r` from offsets `lo` to `hi` (included), as
     /// (offset, type, value).
-    fn around(&self, a: Value, lo: i64, hi: i64) -> impl Iterator<Item = (i32, Type, Value)> + '_ {
-        let clamp = |x: i64| x.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    fn around(&self, r: &Root, lo: i64, hi: i64) -> impl Iterator<Item = (i64, Type, Value)> + '_ {
         self.known
-            .get(&a)
+            .get(r)
             .into_iter()
-            .flat_map(move |m| m.range(clamp(lo)..=clamp(hi)))
+            .flat_map(move |m| m.range(lo..=hi))
             .flat_map(|(&o, at)| at.iter().map(move |&(t, x)| (o, t, x)))
     }
 
-    /// Records that `a + o` holds `x`, of `ty`, which is not known there yet.
-    fn insert(&mut self, f: &Function, local: &[bool], (a, o, ty): Access, x: Value) {
-        self.known.entry(a).or_default().entry(o).or_default().push((ty, x));
-        if !is_local(local, a) {
-            if is_slot(f, a) {
-                self.reached_slots.insert(a);
-            } else {
-                self.reached_others.insert(a);
+    /// Records that `r + o` holds `x`, of `ty`, which is not known there yet.
+    fn insert(&mut self, an: &Analysis, r: &Root, o: i64, ty: Type, x: Value) {
+        if !self.known.contains_key(r) {
+            let p = an.root_pts(r);
+            for &obj in p.objects() {
+                self.by_object.entry(obj).or_default().insert(r.clone());
             }
+            if p.is_any() {
+                self.any.insert(r.clone());
+            }
+            if an.address_unknown(&p) {
+                self.unknown.insert(r.clone());
+            }
+            if an.has_escaped(&p) {
+                self.escaped.insert(r.clone());
+            }
+        }
+        self.known.entry(r.clone()).or_default().entry(o).or_default().push((ty, x));
+    }
+
+    /// Forgets everything known of a root.
+    fn forget(&mut self, an: &Analysis, r: &Root) {
+        if self.known.remove(r).is_none() {
+            return;
+        }
+        let p = an.root_pts(r);
+        for obj in p.objects() {
+            if let Some(set) = self.by_object.get_mut(obj) {
+                set.remove(r);
+            }
+        }
+        self.any.remove(r);
+        self.unknown.remove(r);
+        self.escaped.remove(r);
+    }
+
+    /// Forgets every root of a list but `keep`.
+    fn forget_all<'a>(&mut self, an: &Analysis, roots: impl IntoIterator<Item = &'a Root>, keep: Option<&Root>) {
+        let roots: Vec<Root> = roots.into_iter().filter(|&r| Some(r) != keep).cloned().collect();
+        for r in &roots {
+            self.forget(an, r);
         }
     }
 
-    /// Forgets what a store of `ty` at `a + o` may overwrite.
-    fn store(&mut self, f: &Function, local: &[bool], (a, o, ty): Access) {
-        let end = o as i64 + ty.bytes() as i64;
-        if let Some(m) = self.known.get_mut(&a) {
-            let lo = (o as i64 - WIDEST + 1).max(i32::MIN as i64) as i32;
-            let hi = (end - 1).min(i32::MAX as i64) as i32;
-            let offsets: Vec<i32> = m.range(lo..=hi).map(|(&xo, _)| xo).collect();
+    /// Forgets the roots that memory at `p` may be: those of its objects,
+    /// those of unknown memory, and those of escaped objects when `p` may
+    /// be unknown memory, but `keep`.
+    fn forget_reached(&mut self, an: &Analysis, p: &Pts, keep: Option<&Root>) {
+        if p.is_any() {
+            let all: Vec<Root> = self.known.keys().cloned().collect();
+            self.forget_all(an, &all, keep);
+            return;
+        }
+        let mut gone: Vec<Root> = self.any.iter().cloned().collect();
+        for obj in p.objects() {
+            gone.extend(self.by_object.get(obj).into_iter().flatten().cloned());
+        }
+        if an.address_unknown(p) {
+            gone.extend(self.unknown.iter().cloned());
+            gone.extend(self.escaped.iter().cloned());
+        } else if an.has_escaped(p) {
+            gone.extend(self.unknown.iter().cloned());
+        }
+        self.forget_all(an, &gone, keep);
+    }
+
+    /// Forgets what a store of `ty` at `r + o` may overwrite.
+    fn store(&mut self, an: &Analysis, r: &Root, o: i64, ty: Type) {
+        let end = o + ty.bytes() as i64;
+        if let Some(m) = self.known.get_mut(r) {
+            let offsets: Vec<i64> = m.range(o - WIDEST + 1..end).map(|(&xo, _)| xo).collect();
             for xo in offsets {
                 let at = m.get_mut(&xo).expect("an offset known");
-                at.retain(|&(xt, _)| !((o as i64) < xo as i64 + xt.bytes() as i64 && (xo as i64) < end));
+                at.retain(|&(xt, _)| !(o < xo + xt.bytes() as i64 && xo < end));
                 if at.is_empty() {
                     m.remove(&xo);
                 }
             }
         }
-        if is_local(local, a) {
-            return;
-        }
-        let slot = is_slot(f, a);
-        for b in std::mem::take(&mut self.reached_others) {
-            if b == a {
-                self.reached_others.insert(b);
-            } else {
-                self.known.remove(&b);
-            }
-        }
-        if !slot {
-            for b in std::mem::take(&mut self.reached_slots) {
-                self.known.remove(&b);
+        self.forget_reached(an, &an.root_pts(r), Some(r));
+    }
+
+    /// Forgets what a call of these arguments may write.
+    fn call(&mut self, an: &Analysis, args: &[Value]) {
+        let gone: Vec<Root> = self.any.iter().chain(&self.unknown).chain(&self.escaped).cloned().collect();
+        self.forget_all(an, &gone, None);
+        for &a in args {
+            let p = an.pts(a);
+            // An argument that names no object reaches none.
+            if !p.objects().is_empty() || p.is_any() {
+                self.forget_reached(an, &p, None);
             }
         }
     }
-
-    /// Forgets all but what is known of the local slots, as after a call.
-    fn call(&mut self) {
-        for b in self.reached_others.drain().chain(self.reached_slots.drain()) {
-            self.known.remove(&b);
-        }
-    }
-}
-
-/// An access of memory known in a block: its address, offset and type.
-type Access = (Value, i32, Type);
-
-fn is_slot(f: &Function, v: Value) -> bool {
-    matches!(f.inst(v), Inst::Slot { .. })
-}
-
-fn is_local(local: &[bool], v: Value) -> bool {
-    local.get(v.index()).copied().unwrap_or(false)
 }
 
 /// The part of `x` (an integer of `xt`) that a load of `ty` at `delta` bytes
@@ -270,7 +290,7 @@ pub fn run_ilp32_big(f: &mut Function) -> bool {
 pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
     let layout = layout.into();
     debug_assert!(Type::ALL.iter().all(|t| t.bytes() as i64 <= WIDEST));
-    let local = local_slots(f);
+    let an = Analysis::new(f);
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
     let mut repl = Replacements::new(f);
@@ -278,6 +298,9 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
     let mut table: HashMap<Key, Value> = HashMap::new();
     // The keys added, to take them out when leaving the block that added them.
     let mut added: Vec<Key> = vec![];
+    // The memory known at the start of the blocks entered from one block
+    // alone, the one before them: what it knew at its end.
+    let mut inherited: HashMap<Block, Memory> = HashMap::new();
     enum Step {
         Enter(Block),
         Leave(usize),
@@ -294,8 +317,8 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
             Step::Enter(b) => b,
         };
         stack.push(Step::Leave(added.len()));
-        // Memory known in this block: (address, offset, type) -> value.
-        let mut memory = Memory::default();
+        // Memory known in this block: (root, offset, type) -> value.
+        let mut memory = inherited.remove(&b).unwrap_or_default();
         let mut i = 0;
         while i < f.block(b).insts.len() {
             let v = f.block(b).insts[i];
@@ -309,23 +332,25 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                 }
                 Inst::Load(a, o) => {
                     let ty = f.value_type(v);
-                    if let Some(x) = memory.get(a, o, ty) {
+                    // Too far from its root to be placed: neither read nor
+                    // remembered.
+                    let (r, Some(o)) = Analysis::location(f, a, o as i64) else { continue };
+                    if let Some(x) = memory.get(&r, o, ty) {
                         repl.set(v, x);
                         dead[v.index()] = true;
                         continue;
                     }
                     // A part of a wider value known at the same address.
                     let wider = memory
-                        .around(a, o as i64 - WIDEST + 1, o as i64)
+                        .around(&r, o - WIDEST + 1, o)
                         .filter(|&(xo, xt, _)| {
-                            xo <= o
-                                && xt.bytes() > ty.bytes()
-                                && o as i64 + ty.bytes() as i64 <= xo as i64 + xt.bytes() as i64
+                            xo <= o && xt.bytes() > ty.bytes() && o + ty.bytes() as i64 <= xo + xt.bytes() as i64
                         })
                         .min_by_key(|&(xo, xt, x)| (xt.bytes(), xo, x));
                     if let Some((xo, xt, x)) = wider {
                         let before = f.block(b).insts.len();
-                        if let Some(part) = part_of(f, b, i - 1, x, xt, o - xo, ty, layout) {
+                        let delta = i32::try_from(o - xo).expect("a part is within 8 bytes");
+                        if let Some(part) = part_of(f, b, i - 1, x, xt, delta, ty, layout) {
                             // The new instructions are before the load.
                             i += f.block(b).insts.len() - before;
                             repl.set(v, part);
@@ -333,17 +358,33 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                             continue;
                         }
                     }
-                    memory.insert(f, &local, (a, o, ty), v);
+                    memory.insert(&an, &r, o, ty, v);
                     continue;
                 }
                 Inst::Store(x, a, o) => {
-                    let access = (a, o, f.value_type(x));
-                    memory.store(f, &local, access);
-                    memory.insert(f, &local, access, x);
+                    let ty = f.value_type(x);
+                    match Analysis::location(f, a, o as i64) {
+                        (r, Some(o)) => {
+                            memory.store(&an, &r, o, ty);
+                            memory.insert(&an, &r, o, ty, x);
+                        }
+                        // Anywhere in its root.
+                        (r, None) => {
+                            memory.forget(&an, &r);
+                            memory.forget_reached(&an, &an.root_pts(&r), None);
+                        }
+                    }
                     continue;
                 }
                 Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..) | Inst::Sys(..) => {
-                    memory.call();
+                    let args = f.inst(v).args();
+                    memory.call(&an, &args);
+                    continue;
+                }
+                // The stack is given back: the memory of the `alloca`s
+                // after the level may be given again.
+                Inst::StackRestore(_) => {
+                    memory = Memory::default();
                     continue;
                 }
                 _ => {}
@@ -359,6 +400,20 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                     added.push(k);
                 }
             }
+        }
+        // A block entered from this one alone starts with what this one
+        // knows at its end (a landing block, entered by unwinding, with
+        // nothing).
+        let alone: Vec<Block> = dom.children[b.index()]
+            .iter()
+            .copied()
+            .filter(|&c| cfg.preds[c.index()] == [b] && !f.is_landing(c))
+            .collect();
+        if let Some((&last, rest)) = alone.split_last() {
+            for &c in rest {
+                inherited.insert(c, memory.clone());
+            }
+            inherited.insert(last, memory);
         }
         for &c in dom.children[b.index()].iter().rev() {
             stack.push(Step::Enter(c));

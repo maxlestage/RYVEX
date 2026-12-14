@@ -1,0 +1,643 @@
+//! The alias analysis as value numbering and loop-invariant code motion use
+//! it: loads that nothing in between may change are read once, and the
+//! others, through casts, unions, copies, calls and escaped addresses, are
+//! read again. Each function must behave as before; the programs are made
+//! so that a load wrongly reused or moved changes what they return.
+
+use ryvex_ir::*;
+use ryvex_opt::alias::{Context, with_context};
+use ryvex_opt::*;
+use std::sync::Arc;
+
+const FUEL: u64 = 1_000_000;
+
+/// Parses a module, applies `pass` to each function in the context of the
+/// module (or none), checks the result and that `main` does the same.
+fn apply_with(text: &str, pass: fn(&mut Function) -> bool, context: bool) -> Module {
+    let before = parse::module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    verify::module(&before).unwrap_or_else(|e| panic!("the test is broken: {e}\n{before}"));
+    let ctx = context.then(|| Arc::new(Context::new(&before)));
+    let mut after = before.clone();
+    with_context(ctx, || {
+        for f in &mut after.functions {
+            pass(f);
+        }
+    });
+    verify::module(&after).unwrap_or_else(|e| panic!("broken: {e}\n{after}"));
+    let a = interp::run(&before, "main", &[], FUEL).expect("the original runs");
+    let b = interp::run(&after, "main", &[], FUEL).unwrap_or_else(|e| panic!("{e}\n{after}"));
+    assert_eq!((a.code, a.stdout), (b.code, b.stdout), "different behavior\n{after}");
+    // The whole optimizer, too.
+    for level in [Level::O1, Level::O2] {
+        let mut o = before.clone();
+        optimize(&mut o, level);
+        let c = interp::run(&o, "main", &[], FUEL).unwrap_or_else(|e| panic!("{e}\n{o}"));
+        assert_eq!(a.code, c.code, "different behavior at {level:?}\n{o}");
+    }
+    after
+}
+
+fn apply(text: &str, pass: fn(&mut Function) -> bool) -> Module {
+    apply_with(text, pass, true)
+}
+
+/// The loads left in the loops of `main`.
+fn loads_in_loops(m: &Module) -> usize {
+    let f = m.function("main").unwrap();
+    let cfg = analysis::Cfg::new(f);
+    let all = analysis::loops(&cfg, &analysis::DomTree::new(&cfg));
+    let mut blocks: Vec<Block> = all.iter().flat_map(|l| l.blocks.iter().copied()).collect();
+    blocks.sort();
+    blocks.dedup();
+    blocks.iter().flat_map(|&b| &f.block(b).insts).filter(|&&v| matches!(f.inst(v), Inst::Load(..))).count()
+}
+
+fn loads(m: &Module) -> usize {
+    let f = m.function("main").unwrap();
+    f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), Inst::Load(..))).count()
+}
+
+/// A vector as rustc's backend leaves it: its data pointer and its length in
+/// a slot, written by a function of the module that keeps nothing (the
+/// `from_elem` of `vec![x; n]`), then a loop that writes the elements
+/// through the data pointer, reading the slot at each turn.
+const VEC_LOOP: &str = "fn @make(ptr, i64) -> ptr {
+b0:
+  v0:ptr = param 0
+  v1:i64 = param 1
+  v2:ptr = call @malloc(v1)
+  store v2, v0
+  store v1, v0+8
+  ret v0
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 64
+  v2:ptr = call @make(v0, v1)
+  v3:i64 = iconst 0
+  v4:i64 = iconst 1
+  v5:i8 = iconst 7
+  jump b1
+b1:
+  v6:i64 = phi [b0: v3], [b2: v11]
+  v7:i64 = load v0+8
+  v8:i8 = icmp ult v6, v7
+  br v8, b2, b3
+b2:
+  v9:ptr = load v0
+  v10:ptr = bitcast v6
+  v12:ptr = add v9, v10
+  store v5, v12
+  v11:i64 = add v6, v4
+  jump b1
+b3:
+  v13:ptr = load v0
+  v14:i8 = load v13+63
+  v15:i64 = zext v14
+  v16:i64 = load v0+8
+  v17:i64 = add v15, v16
+  ret v17
+}";
+
+#[test]
+fn licm_moves_the_reads_of_a_private_slot_out_of_a_loop_that_stores_elsewhere() {
+    let m = apply(VEC_LOOP, licm::run);
+    assert_eq!(loads_in_loops(&m), 0, "{m}");
+    // Without the context of the module, the call may keep the address of
+    // the slot, and the store may then write it.
+    let m = apply_with(VEC_LOOP, licm::run, false);
+    assert_eq!(loads_in_loops(&m), 2, "{m}");
+    // The whole optimizer reads the slot once.
+    let mut o = parse::module(VEC_LOOP).unwrap();
+    optimize(&mut o, Level::O2);
+    assert_eq!(loads_in_loops(&o), 0, "{o}");
+}
+
+#[test]
+fn licm_keeps_a_read_of_bytes_written_through_a_cast_pointer() {
+    // The loop adds the field to a sum and writes the sum back through an
+    // address computed as an integer: 5, 10, 20.
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 5
+  store v1, v0+8
+  v2:i64 = bitcast v0
+  v3:i64 = iconst 8
+  v4:i64 = add v2, v3
+  v5:ptr = bitcast v4
+  v6:i64 = iconst 0
+  v7:i64 = iconst 1
+  v14:i64 = iconst 3
+  jump b1
+b1:
+  v8:i64 = phi [b0: v6], [b1: v12]
+  v9:i64 = phi [b0: v6], [b1: v11]
+  v10:i64 = load v0+8
+  v11:i64 = add v9, v10
+  store v11, v5
+  v12:i64 = add v8, v7
+  v15:i8 = icmp ult v12, v14
+  br v15, b1, b2
+b2:
+  ret v11
+}",
+        licm::run,
+    );
+    assert_eq!(loads_in_loops(&m), 1, "{m}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 20);
+}
+
+#[test]
+fn licm_keeps_a_read_of_a_union_written_through_another_type() {
+    // The low half of the i64 is written as an i32 at each turn: 7, then
+    // 7 + 7, then 14 + 14.
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i64 = iconst 7
+  store v1, v0
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 3
+  jump b1
+b1:
+  v5:i64 = phi [b0: v2], [b1: v9]
+  v6:i64 = load v0
+  v7:i64 = add v6, v6
+  v8:i32 = trunc v7
+  store v8, v0
+  v9:i64 = add v5, v3
+  v10:i8 = icmp ult v9, v4
+  br v10, b1, b2
+b2:
+  ret v6
+}",
+        licm::run,
+    );
+    assert_eq!(loads_in_loops(&m), 1, "{m}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 28);
+}
+
+#[test]
+fn licm_keeps_a_read_of_a_slot_that_a_copy_or_a_call_writes() {
+    // memcpy, not of the module, may keep the address; @bump, of the
+    // module, keeps nothing but writes the slot it is given.
+    for (call, want) in [("call @memcpy(v0, v1, v13)", 3), ("call @bump(v0)", 1 + 2 + 3)] {
+        let text = format!(
+            "fn @bump(ptr) {{
+b0:
+  v0:ptr = param 0
+  v1:i64 = load v0
+  v2:i64 = iconst 1
+  v3:i64 = add v1, v2
+  store v3, v0
+  ret
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = slot 8, 8
+  v1:ptr = slot 8, 8
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 3
+  v13:i64 = iconst 8
+  store v2, v0
+  jump b1
+b1:
+  v5:i64 = phi [b0: v2], [b1: v9]
+  v6:i64 = phi [b0: v2], [b1: v8]
+  store v5, v1
+  {call}
+  v7:i64 = load v0
+  v8:i64 = add v6, v7
+  v9:i64 = add v5, v3
+  v10:i8 = icmp ult v9, v4
+  br v10, b1, b2
+b2:
+  ret v8
+}}"
+        );
+        let m = apply(&text, licm::run);
+        assert_eq!(loads_in_loops(&m), 1, "{m}");
+        assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, want, "{call}");
+    }
+}
+
+#[test]
+fn licm_keeps_a_read_of_a_slot_whose_address_a_callee_kept() {
+    // @stash keeps the address of the slot in @keep; the loop writes
+    // through what @keep holds.
+    let m = apply(
+        "data mut @keep align 8 = \"\" zeroes 8
+fn @stash(ptr) {
+b0:
+  v0:ptr = param 0
+  v1:ptr = addr @keep
+  store v0, v1
+  ret
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i64 = iconst 1
+  store v1, v0
+  call @stash(v0)
+  v2:ptr = addr @keep
+  v3:i64 = iconst 0
+  v4:i64 = iconst 3
+  jump b1
+b1:
+  v5:i64 = phi [b0: v3], [b1: v9]
+  v6:i64 = phi [b0: v3], [b1: v8]
+  v7:i64 = load v0
+  v8:i64 = add v6, v7
+  v10:ptr = load v2
+  store v8, v10
+  v9:i64 = add v5, v1
+  v11:i8 = icmp ult v9, v4
+  br v11, b1, b2
+b2:
+  ret v8
+}",
+        licm::run,
+    );
+    assert_eq!(loads_in_loops(&m), 2, "{m}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 4);
+}
+
+#[test]
+fn licm_keeps_the_reads_of_memory_that_escaped() {
+    // Nothing in the loop writes @flag, but another thread or a device may:
+    // an atomic or a volatile load is a plain load in the IR.
+    let m = apply(
+        "data mut @flag align 8 = \"\" zeroes 8
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @flag
+  v1:i64 = iconst 0
+  v2:i64 = iconst 1
+  v3:i64 = iconst 3
+  jump b1
+b1:
+  v4:i64 = phi [b0: v1], [b1: v7]
+  v5:i64 = phi [b0: v1], [b1: v6]
+  v8:i64 = load v0
+  v6:i64 = add v5, v8
+  v7:i64 = add v4, v2
+  v9:i8 = icmp ult v7, v3
+  br v9, b1, b2
+b2:
+  ret v6
+}",
+        licm::run,
+    );
+    assert_eq!(loads_in_loops(&m), 1, "{m}");
+}
+
+/// A loop that reads a slot at an offset known only when the program runs
+/// (8, read from memory, which names no object: the slot stays private),
+/// as `read` says, on the turns `when` says, in a loop of three turns.
+fn guarded(read: &str, when: &str) -> String {
+    format!(
+        "export fn @main() -> i64 {{
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 7
+  store v1, v0
+  store v1, v0+8
+  v19:i64 = iconst 0
+  v20:i64 = iconst 8
+  v21:ptr = call @malloc(v20)
+  store v20, v21
+  v22:i64 = load v21
+  v23:i8 = icmp ne v22, v19
+  v24:i64 = select v23, v20, v19
+  v2:ptr = bitcast v24
+  v3:ptr = add v0, v2
+  v4:i64 = iconst 0
+  v5:i64 = iconst 1
+  v6:i64 = iconst 3
+  jump b1
+b1:
+  v7:i64 = phi [b0: v4], [b3: v11]
+  v8:i64 = phi [b0: v4], [b3: v10]
+  v9:i8 = icmp {when}
+  br v9, b2, b3
+b2:
+  {read}
+  jump b3
+b3:
+  v10:i64 = phi [b1: v8], [b2: v12]
+  v11:i64 = add v7, v5
+  v13:i8 = icmp ult v11, v6
+  br v13, b1, b4
+b4:
+  ret v10
+}}"
+    )
+}
+
+#[test]
+fn licm_does_not_run_a_read_the_loop_would_not_run() {
+    // Out of the slot, on a turn that never comes: run before the loop, it
+    // would read outside the memory of the program.
+    let text = guarded(
+        "v14:ptr = iconst 100000000\n  v15:ptr = add v3, v14\n  v16:i64 = load v15\n  v12:i64 = add v8, v16",
+        "eq v7, v6",
+    );
+    let m = apply(&text, licm::run);
+    assert_eq!(loads_in_loops(&m), 1, "{m}");
+    // In the slot, at an offset not known: on some turns only, it stays.
+    let m = apply(&guarded("v16:i64 = load v3\n  v12:i64 = add v8, v16", "ne v7, v5"), licm::run);
+    assert_eq!(loads_in_loops(&m), 1, "{m}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 14);
+}
+
+#[test]
+fn licm_moves_a_read_that_runs_on_every_turn() {
+    // The read is in the header, before anything that may stop the
+    // program: it runs on the first turn of every entry into the loop.
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 16, 8
+  v1:i64 = iconst 7
+  store v1, v0
+  store v1, v0+8
+  v19:i64 = iconst 0
+  v20:i64 = iconst 8
+  v21:ptr = call @malloc(v20)
+  store v20, v21
+  v22:i64 = load v21
+  v23:i8 = icmp ne v22, v19
+  v24:i64 = select v23, v20, v19
+  v2:ptr = bitcast v24
+  v3:ptr = add v0, v2
+  v4:i64 = iconst 0
+  v5:i64 = iconst 1
+  v6:i64 = iconst 3
+  jump b1
+b1:
+  v7:i64 = phi [b0: v4], [b1: v11]
+  v8:i64 = phi [b0: v4], [b1: v10]
+  v12:i64 = load v3
+  v10:i64 = add v8, v12
+  v11:i64 = add v7, v5
+  v13:i8 = icmp ult v11, v6
+  br v13, b1, b2
+b2:
+  ret v10
+}",
+        licm::run,
+    );
+    assert_eq!(loads_in_loops(&m), 0, "{m}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 21);
+}
+
+#[test]
+fn licm_keeps_the_reads_of_a_loop_that_moves_the_stack() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i64 = iconst 7
+  store v1, v0
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 3
+  v5:i64 = iconst 16
+  jump b1
+b1:
+  v6:i64 = phi [b0: v2], [b1: v10]
+  v7:i64 = phi [b0: v2], [b1: v9]
+  v11:ptr = stacksave
+  v12:ptr = alloca v5, 8
+  store v6, v12
+  v8:i64 = load v0
+  v13:i64 = load v12
+  v14:i64 = add v8, v13
+  v9:i64 = add v7, v14
+  stackrestore v11
+  v10:i64 = add v6, v3
+  v15:i8 = icmp ult v10, v4
+  br v15, b1, b2
+b2:
+  ret v9
+}",
+        licm::run,
+    );
+    assert_eq!(loads_in_loops(&m), 2, "{m}");
+}
+
+// --- value numbering ---
+
+#[test]
+fn gvn_reads_a_private_slot_again_only_after_what_may_write_it() {
+    // A store through a pointer a call returned cannot reach a slot whose
+    // address nothing holds, in the next block as in its own; a call to a
+    // function of the module that is given the slot writes it.
+    let m = apply(
+        "export fn @id(ptr) -> ptr {
+b0:
+  v0:ptr = param 0
+  ret v0
+}
+fn @bump(ptr) {
+b0:
+  v0:ptr = param 0
+  v1:i64 = load v0
+  v2:i64 = iconst 1
+  v3:i64 = add v1, v2
+  store v3, v0
+  ret
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:ptr = slot 8, 8
+  v3:i64 = iconst 5
+  store v3, v0
+  v4:ptr = call @id(v1)
+  v5:i64 = iconst 9
+  store v5, v4
+  v6:i8 = iconst 1
+  br v6, b1, b2
+b1:
+  store v5, v4
+  v7:i64 = load v0
+  call @bump(v0)
+  v8:i64 = load v0
+  v9:i64 = add v7, v8
+  v10:i64 = load v1
+  v11:i64 = add v9, v10
+  ret v11
+b2:
+  ret v3
+}",
+        gvn::run,
+    );
+    // v7 is v3; v8 is read after @bump; v10, of the slot given to @id (an
+    // exported function, which another module may replace), is read again
+    // after the store through what @id returned.
+    assert_eq!(loads(&m), 2, "{m}");
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 5 + 6 + 9);
+}
+
+#[test]
+fn gvn_reads_again_through_a_union_a_cast_or_a_phi() {
+    // The same eight bytes, written in part through an address the pass
+    // knows (an add), one it must not trust to differ (a select), and an
+    // integer.
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:i64 = iconst 1229782938247303441
+  store v1, v0
+  v2:ptr = iconst 4
+  v3:ptr = add v0, v2
+  v4:i32 = iconst 0
+  store v4, v3
+  v5:i64 = load v0
+  v6:i8 = icmp eq v5, v1
+  v7:ptr = select v6, v0, v3
+  v8:i8 = iconst 2
+  store v8, v7
+  v9:i64 = load v0
+  v10:i64 = bitcast v0
+  v11:i64 = iconst 1
+  v12:i64 = add v10, v11
+  v13:ptr = bitcast v12
+  v14:i8 = iconst 3
+  store v14, v13
+  v15:i64 = load v0
+  v16:i64 = add v5, v9
+  v17:i64 = add v16, v15
+  ret v17
+}",
+        gvn::run,
+    );
+    assert_eq!(loads(&m), 3, "{m}");
+}
+
+#[test]
+fn gvn_keeps_apart_two_objects_and_two_offsets() {
+    let m = apply(
+        "data mut @g align 8 = \"\" zeroes 16
+data mut @h align 8 = \"\" zeroes 16
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @g
+  v1:ptr = addr @h
+  v2:i64 = iconst 3
+  store v2, v0
+  v3:i64 = iconst 4
+  store v3, v1
+  v4:ptr = iconst 8
+  v5:ptr = add v0, v4
+  store v3, v5
+  v6:i64 = load v0
+  v7:i64 = load v1
+  v8:i64 = add v6, v7
+  ret v8
+}",
+        gvn::run,
+    );
+    assert_eq!(loads(&m), 0, "{m}");
+    // Without the module, @g and @h may be one object.
+    let m = apply_with(
+        "data mut @g align 8 = \"\" zeroes 16
+data mut @h align 8 = \"\" zeroes 16
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @g
+  v1:ptr = addr @h
+  v2:i64 = iconst 3
+  store v2, v0
+  v3:i64 = iconst 4
+  store v3, v1
+  v6:i64 = load v0
+  ret v6
+}",
+        gvn::run,
+        false,
+    );
+    assert_eq!(loads(&m), 1, "{m}");
+}
+
+#[test]
+fn licm_keeps_the_reads_of_a_slot_that_escaped_even_when_the_loop_writes_nothing() {
+    // The address of the slot is in @p: another thread may write it while
+    // the loop runs.
+    let m = apply(
+        "data mut @p align 8 = \"\" zeroes 8
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:ptr = addr @p
+  store v0, v1
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 3
+  store v3, v0
+  jump b1
+b1:
+  v5:i64 = phi [b0: v2], [b1: v8]
+  v6:i64 = phi [b0: v2], [b1: v7]
+  v9:i64 = load v0
+  v7:i64 = add v6, v9
+  v8:i64 = add v5, v3
+  v10:i8 = icmp ult v8, v4
+  br v10, b1, b2
+b2:
+  ret v7
+}",
+        licm::run,
+    );
+    assert_eq!(loads_in_loops(&m), 1, "{m}");
+}
+
+#[test]
+fn gvn_forgets_escaped_memory_at_unknown_stores_and_calls() {
+    // The slot is written directly, then through the pointer @id gives
+    // back, then by @poke through @p: each load must see the last write.
+    let m = apply(
+        "data mut @p align 8 = \"\" zeroes 8
+export fn @id(ptr) -> ptr {
+b0:
+  v0:ptr = param 0
+  ret v0
+}
+export fn @poke() {
+b0:
+  v0:ptr = addr @p
+  v1:ptr = load v0
+  v2:i64 = iconst 100
+  store v2, v1
+  ret
+}
+export fn @main() -> i64 {
+b0:
+  v0:ptr = slot 8, 8
+  v1:ptr = addr @p
+  store v0, v1
+  v2:ptr = call @id(v0)
+  v3:i64 = iconst 1
+  store v3, v0
+  v4:i64 = iconst 20
+  store v4, v2
+  v5:i64 = load v0
+  store v3, v0
+  call @poke()
+  v6:i64 = load v0
+  v7:i64 = add v5, v6
+  ret v7
+}",
+        gvn::run,
+    );
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 120);
+}

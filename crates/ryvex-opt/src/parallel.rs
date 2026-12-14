@@ -56,8 +56,9 @@ pub(crate) fn worth(functions: &[Function], chosen: &[usize], jobs: usize) -> bo
 
 /// Runs `work` on each function at `chosen` (indices in increasing order),
 /// in `jobs` threads at most, the calling one included: what each gave, in
-/// the order of `chosen`. The bits of a pointer, and the times of the passes
-/// when they are kept, are those of the calling thread.
+/// the order of `chosen`. The bits of a pointer, the context of the alias
+/// analysis, and the times of the passes when they are kept, are those of
+/// the calling thread.
 pub(crate) fn map<T: Send>(
     functions: &mut [Function],
     chosen: &[usize],
@@ -79,6 +80,7 @@ pub(crate) fn map<T: Send>(
     order.sort_by_key(|&k| (std::cmp::Reverse(sizes[k]), k));
     let next = AtomicUsize::new(0);
     let (mask, keep_times) = (util::pointer_mask(), timing::active());
+    let context = crate::alias::context();
     let run = || {
         let mut done = vec![];
         loop {
@@ -96,7 +98,11 @@ pub(crate) fn map<T: Send>(
                 std::thread::Builder::new()
                     .name("ryvex-opt".into())
                     .stack_size(STACK)
-                    .spawn_scoped(scope, || timing::in_thread(keep_times, || util::with_pointer_mask(mask, run)))
+                    .spawn_scoped(scope, || {
+                        timing::in_thread(keep_times, || {
+                            crate::alias::with_context(context.clone(), || util::with_pointer_mask(mask, run))
+                        })
+                    })
                     .ok()
             })
             .collect();

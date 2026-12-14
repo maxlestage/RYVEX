@@ -6,23 +6,43 @@
 //! the preheader: the single block outside the loop that jumps to its header.
 //! When the header has no such block, one is made, and the phis of the header
 //! take the values from outside through it.
+//!
+//! A load moves too when its address is invariant, nothing in the loop may
+//! write its bytes ([`crate::alias`]: no store that may touch them, no call
+//! given an address of their object), and running it before the loop cannot
+//! stop the program where the loop would not have run it: its bytes are
+//! inside a slot, at an offset aligned for its type, or the load runs on the
+//! first turn of every entry into the loop (its block dominates every way
+//! back and every way out, and no call, system call or division that may
+//! stop the program, nor an inner loop, comes before it on that turn). Only
+//! loads from objects that did not escape move: the IR does not tell an
+//! atomic or a volatile load from a plain one (rustc's backend gives plain
+//! loads for both on x86-64, and the LLVM IR front-end drops these words),
+//! and another thread or a device may change memory that escaped while the
+//! loop waits for it. A loop that moves the stack (`alloca`, `stacksave`,
+//! `stackrestore`) keeps its loads.
 
+use crate::alias::{Access, Analysis, Root};
 use crate::util::{division_may_trap, phis};
 use ryvex_ir::analysis::{Cfg, DomTree, Loop, loops};
 use ryvex_ir::{Block, Function, Inst, Term, Value};
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
+    // Moving instructions and adding preheaders change no address: the
+    // analysis holds for the whole run.
+    let an = Analysis::new(f);
     let mut changed = false;
     let mut done: Vec<Block> = vec![];
     // The graph and its loops, made again only when a preheader is added
     // (moving instructions changes neither).
-    let mut graph: Option<(Cfg, Vec<Loop>)> = None;
+    let mut graph: Option<(Cfg, DomTree, Vec<Loop>)> = None;
     loop {
-        let (cfg, all) = graph.get_or_insert_with(|| {
+        let (cfg, dom, all) = graph.get_or_insert_with(|| {
             let cfg = Cfg::new(f);
-            let all = loops(&cfg, &DomTree::new(&cfg));
-            (cfg, all)
+            let dom = DomTree::new(&cfg);
+            let all = loops(&cfg, &dom);
+            (cfg, dom, all)
         });
         let Some(l) = all.iter().filter(|l| !done.contains(&l.header)).max_by_key(|l| l.depth) else {
             return changed;
@@ -34,7 +54,9 @@ pub fn run(f: &mut Function) -> bool {
             continue;
         }
         let blocks = f.blocks.len();
-        changed |= hoist(f, cfg, l);
+        let l = l.clone();
+        let inner: Vec<bool> = inner_blocks(f, all, &l);
+        changed |= hoist(f, cfg, dom, &l, &inner, &an);
         if f.blocks.len() != blocks {
             graph = None;
         }
@@ -49,7 +71,77 @@ fn movable(f: &Function, inst: &Inst) -> bool {
     }
 }
 
-fn hoist(f: &mut Function, cfg: &Cfg, l: &Loop) -> bool {
+/// The blocks of the loops inside `l`, by index.
+fn inner_blocks(f: &Function, all: &[Loop], l: &Loop) -> Vec<bool> {
+    let mut inner = vec![false; f.blocks.len()];
+    for m in all.iter().filter(|m| m.header != l.header && l.contains(m.header)) {
+        for &b in &m.blocks {
+            inner[b.index()] = true;
+        }
+    }
+    inner
+}
+
+/// Whether an instruction may stop the program, or not come back: a call,
+/// a system call, a division that may trap, an `alloca` (the stack may run
+/// out).
+fn may_stop(f: &Function, inst: &Inst) -> bool {
+    inst.is_call() || matches!(inst, Inst::Sys(..) | Inst::Alloca(..)) || division_may_trap(f, inst)
+}
+
+/// Whether a load of `l` at position `at` of block `b` runs on the first
+/// turn of every entry into the loop, before anything that may stop the
+/// program: its block dominates every block that goes back to the header or
+/// out of the loop, and the blocks that may run before it on that turn hold
+/// no inner loop and nothing that may stop the program.
+fn runs_first(f: &Function, cfg: &Cfg, dom: &DomTree, l: &Loop, inner: &[bool], b: Block, at: usize) -> bool {
+    for &x in &l.blocks {
+        let leaves = cfg.succs[x.index()].iter().any(|&s| s == l.header || !l.contains(s));
+        if leaves && !dom.dominates(b, x) {
+            return false;
+        }
+        if x != b
+            && !dom.dominates(b, x)
+            && (inner[x.index()] || f.block(x).insts.iter().any(|&v| may_stop(f, f.inst(v))))
+        {
+            return false;
+        }
+    }
+    !inner[b.index()] && !f.block(b).insts[..at].iter().any(|&v| may_stop(f, f.inst(v)))
+}
+
+/// Whether a load of `ty` at `a + o` can run where it was not going to: its
+/// bytes are inside a slot, at an offset aligned for its type.
+fn in_slot(f: &Function, a: Value, o: i32, bytes: u32) -> bool {
+    let (Root::Value(r), Some(at)) = Analysis::location(f, a, o as i64) else { return false };
+    let Inst::Slot { size, align } = *f.inst(r) else { return false };
+    let bytes = bytes as i64;
+    at >= 0 && at + bytes <= size as i64 && align as i64 >= bytes && at % bytes == 0
+}
+
+/// The loads of a loop that may move out of it, as said in the module's
+/// documentation; `in_loop` holds the values the loop defines and that do
+/// not move.
+#[allow(clippy::too_many_arguments)]
+fn movable_load(
+    f: &Function,
+    cfg: &Cfg,
+    dom: &DomTree,
+    l: &Loop,
+    inner: &[bool],
+    an: &Analysis,
+    writers: &[Value],
+    (b, at, v): (Block, usize, Value),
+) -> bool {
+    let Inst::Load(a, o) = *f.inst(v) else { return false };
+    let Some(ty) = f.ty(v) else { return false };
+    let access = Access { addr: a, offset: o as i64, bytes: ty.bytes() };
+    an.private(&an.address(a))
+        && !writers.iter().any(|&w| an.may_write(f, w, access))
+        && (in_slot(f, a, o, ty.bytes()) || runs_first(f, cfg, dom, l, inner, b, at))
+}
+
+fn hoist(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop, inner: &[bool], an: &Analysis) -> bool {
     // The values defined in the loop, and its blocks in reverse postorder:
     // read from the loop alone, not from the whole function.
     let mut in_loop = vec![false; f.insts.len()];
@@ -60,15 +152,34 @@ fn hoist(f: &mut Function, cfg: &Cfg, l: &Loop) -> bool {
     }
     let mut blocks: Vec<Block> = l.blocks.iter().copied().filter(|&b| cfg.reachable(b)).collect();
     blocks.sort_by_key(|b| cfg.order[b.index()]);
-    let mut moved: Vec<Value> = vec![];
+    // What may write memory in the loop; a loop that moves the stack keeps
+    // its loads.
+    let mut writers: Vec<Value> = vec![];
+    let mut loads = true;
     for &b in &blocks {
         for &v in &f.block(b).insts {
+            match f.inst(v) {
+                Inst::Store(..) | Inst::Call(..) | Inst::CallInd(..) | Inst::SwiftCall(..) | Inst::Sys(..) => {
+                    writers.push(v)
+                }
+                Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) => loads = false,
+                _ => {}
+            }
+        }
+    }
+    let mut moved: Vec<Value> = vec![];
+    for &b in &blocks {
+        for (at, &v) in f.block(b).insts.iter().enumerate() {
             let inst = f.inst(v);
-            if matches!(inst, Inst::Phi(_)) || !movable(f, inst) {
+            let load = matches!(inst, Inst::Load(..));
+            if matches!(inst, Inst::Phi(_)) || !(movable(f, inst) || load && loads) {
                 continue;
             }
             let mut invariant = true;
             inst.for_each_arg(|a| invariant &= !in_loop[a.index()]);
+            if invariant && load {
+                invariant = movable_load(f, cfg, dom, l, inner, an, &writers, (b, at, v));
+            }
             if invariant {
                 in_loop[v.index()] = false;
                 moved.push(v);
