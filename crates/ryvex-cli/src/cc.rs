@@ -22,7 +22,9 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
                    mips64el, mips64, s390x, sparc64, i686 (System V i386), riscv32 (ILP32D),
                    armv7 (AAPCS-VFP, hard float): Linux; ppc64-elfv1 (or powerpc64-linux-gnu, as
                    clang reads it: big-endian PowerPC64 with the ELFv1 of glibc, linked by GNU ld);
-                   aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows
+                   aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows;
+                   aarch64-linux-android, x86_64-linux-android, riscv64-linux-android, with
+                   the API level as clang reads it (aarch64-linux-android21): Android
   --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX
   --import ...     Windows: the functions named are taken from that library
   --print-headers DIR
@@ -65,6 +67,17 @@ library on SPARC64; computed by the instructions of the processor on s390x),
 the 80-bit extended type of x87 on x86-64 and i686 (16 bytes, 12 on i686;
 computed by x87 instructions, returned in st0), and the `double` of the
 machine elsewhere.
+Android (AArch64, x86-64, RISC-V 64): ELF objects of position-independent
+code; the headers of bionic and the libraries are those of the NDK that
+ANDROID_NDK_ROOT names (else ANDROID_NDK_HOME), whose ld.lld links an
+executable of position against libc.so (loaded by /system/bin/linker64), or
+with -static against libc.a, with the start files of the API level of the
+target (the oldest of the NDK when it names none) and the compiler's
+library of the NDK (libclang_rt.builtins), as its clang links them. As
+there in C, `long double` is the binary128 of IEEE 754 on all three, on
+x86-64 too (whole in a register of SSE), `__ANDROID__` is defined, with
+`__ANDROID_API__` when the target names its API level, and
+`_Thread_local` is emulated below API level 29 (`__emutls_get_address`).
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows (x86-64 and ARM64): COFF objects; executables (PE32+) are linked by
 RYVEX, the C library imported from msvcrt.dll.
@@ -408,6 +421,11 @@ fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Mod
         (Model::Pie, _) | (_, Model::Pie) => Model::Pie,
         _ => Model::Static,
     };
+    // Android loads executables of position only: its code is always
+    // position-independent, as clang makes it there (-fPIE by default).
+    if target.is_android() && model == Model::Static {
+        return Ok(Model::Pie);
+    }
     if target.os == Os::Linux && target.arch != Arch::Wasm32 {
         return Ok(model);
     }

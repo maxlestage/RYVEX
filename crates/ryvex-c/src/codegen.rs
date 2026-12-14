@@ -54,7 +54,7 @@ use crate::types::{FuncType, Type, Types, promote};
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
 use ryvex_codegen::s390x_quad::Op as S390xQuad;
 use ryvex_codegen::x87::Op as X87;
-use ryvex_codegen::{Arch, Os, Target};
+use ryvex_codegen::{Arch, Os, Target, android};
 use ryvex_ir::{
     BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inline, Inst, Linkage, Module, Reloc, SysOp, Term,
     Type as T, UnOp as IrUn, Value,
@@ -142,7 +142,12 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         });
     }
     for g in &unit.globals {
-        module.data.push(global_data(g, unit)?);
+        let d = global_data(g, unit)?;
+        if unit.emulated_tls && unit.thread_locals.contains(&g.name) {
+            module.data.extend(android::emulated_tls(d, types_pointer(unit)));
+        } else {
+            module.data.push(d);
+        }
     }
     let mut extra = vec![];
     let mut accesses: Vec<Access> = vec![];
@@ -280,6 +285,11 @@ fn int_of_bytes(bytes: &[u8], big: bool) -> u64 {
     }
 }
 
+/// The bytes of a pointer of the target.
+fn types_pointer(unit: &Unit) -> u32 {
+    unit.types.pointer_size() as u32
+}
+
 /// The bytes and relocations of a variable with static storage.
 fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
     let types = &unit.types;
@@ -324,6 +334,12 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
                             }
                         }
                         Const::Addr(sym, addend) => {
+                            if unit.thread_locals.contains(&sym) {
+                                return err(
+                                    e.loc,
+                                    format!("the address of '{sym}', a thread-local variable, is not constant"),
+                                );
+                            }
                             if unit.dllimports.contains(&sym) {
                                 return err(
                                     e.loc,
@@ -840,6 +856,11 @@ impl<'a> FnGen<'a> {
     /// The address of a variable with static storage: one of a library of
     /// Windows is read where the loader writes it.
     fn addr_of_global(&mut self, sym: &Rc<str>) -> Value {
+        if self.unit.emulated_tls && self.unit.thread_locals.contains(sym) {
+            // Android below API level 29: the copy of the running thread.
+            let control = self.addr_of_symbol(&android::emutls_control(sym));
+            return self.push(Inst::Call(android::EMUTLS_GET_ADDRESS.into(), vec![control], false), Some(T::Ptr));
+        }
         if self.unit.dllimports.contains(sym) {
             let slot = self.addr_of_symbol(&format!("__imp_{sym}"));
             return self.load(T::Ptr, slot, 0);
@@ -1178,9 +1199,9 @@ impl<'a> FnGen<'a> {
     // types by address, as the convention passes them.
 
     /// Whether the functions of libgcc have a `long double` in float
-    /// registers (MIPS, SPARC64, AArch64).
+    /// registers (MIPS, SPARC64, AArch64, x86-64 Android).
     fn quad_in_floats(&self) -> bool {
-        matches!(self.conv, Conv::N64 | Conv::V9 | Conv::Aapcs64)
+        matches!(self.conv, Conv::N64 | Conv::V9 | Conv::Aapcs64) || abi::sysv_quad(self.conv, self.types)
     }
 
     /// SPARC64 (the functions of the C library), RISC-V 32 (those of
@@ -1207,11 +1228,16 @@ impl<'a> FnGen<'a> {
     /// A call by name of a function of the compiler's library, with the
     /// halves of a `long double` at the indices of `quads` of its arguments
     /// and in its results with `quad_ret` (through the image of
-    /// [`Self::call_image`] on AArch64); its results, of the types `rets`.
+    /// [`Self::call_image`] on AArch64, of [`Self::call_image_sysv`] on
+    /// x86-64 Android); its results, of the types `rets`.
     fn call_library(&mut self, name: &str, args: Vec<Value>, quads: &[u32], rets: &[T], quad_ret: bool) -> Vec<Value> {
         if self.conv == Conv::Aapcs64 && (!quads.is_empty() || quad_ret) {
             let function = self.push(Inst::Addr(name.into()), Some(T::Ptr));
             return self.call_image(function, &args, quads, false, rets, quad_ret);
+        }
+        if abi::sysv_quad(self.conv, self.types) && (!quads.is_empty() || quad_ret) {
+            let function = self.push(Inst::Addr(name.into()), Some(T::Ptr));
+            return self.call_image_sysv(function, &args, quads, rets, quad_ret);
         }
         let first = self.push(Inst::Call(name.into(), args, false), rets.first().copied());
         let mut results = vec![first];
@@ -1756,9 +1782,10 @@ impl<'a> FnGen<'a> {
         // Elsewhere a variadic function receives the hidden pointer in its
         // first slot.
         self.func.sret = sig.sret && (!fty.variadic || words.is_some() || x8);
-        // AArch64 Linux: the `long double` of 128 bits each whole in a
-        // vector register, and every vector register whole for a function
-        // with variable arguments, whose `va_list` may meet one.
+        // AArch64 Linux and x86-64 Android: the `long double` of 128 bits
+        // each whole in a vector register (a vector of 16 bytes too, on
+        // AArch64 and x86-64), and every vector register whole for a
+        // function with variable arguments, whose `va_list` may meet one.
         let (quads, quad_ret) = abi::quads(&fty.params, &fty.ret, &sig, self.conv, self.types);
         self.func.quad_ret = quad_ret;
         self.func.quads = match &words {
@@ -4439,7 +4466,8 @@ impl<'a> FnGen<'a> {
             };
             match (class, v) {
                 // AArch64 Linux: a `long double`, or a homogeneous aggregate
-                // of them, whole in vector registers.
+                // of them, whole in vector registers; x86-64 Android: one,
+                // or a structure of one, whole in a register of SSE.
                 (Class::Pieces(ps), RV::Mem(src)) if abi::quad_members(t, self.conv, self.types) > 0 => {
                     let n = abi::quad_members(t, self.conv, self.types);
                     for (k, halves) in slots.quads(n).into_iter().enumerate() {

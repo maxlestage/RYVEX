@@ -13,8 +13,13 @@
 //! Debian's cross packages install them (`usr/TRIPLE/lib`, the files of GCC
 //! in `usr/lib/gcc-cross/TRIPLE/VERSION`), or as its multiarch packages do
 //! (`usr/lib/TRIPLE`, `lib/TRIPLE`).
+//!
+//! Android is linked so on every host ([`link_android`]): by the `ld.lld`
+//! of its NDK (else of the path), with the start files, bionic and the
+//! compiler's library of the NDK, as its clang links them.
 
 use crate::driver::Output;
+use ryvex_codegen::android::{self, Ndk};
 use ryvex_codegen::{Abi, Arch, Os, Target};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -25,7 +30,7 @@ use std::path::{Path, PathBuf};
 pub fn applies(target: Target) -> bool {
     target.os == Os::Linux
         && target.arch != Arch::Wasm32
-        && (Some(target.arch) != Arch::host() || Os::host() != Some(Os::Linux))
+        && (Some(target.arch) != Arch::host() || Os::host() != Some(Os::Linux) || target.is_android())
 }
 
 /// The directory of the target's files in Debian's cross packages.
@@ -157,6 +162,10 @@ fn request(inputs: &[OsString]) -> Request {
 /// The root of the target's system and the directory of its C library
 /// (where `crti.o` is), or why there is none.
 pub fn c_library(target: Target) -> Result<(PathBuf, PathBuf), String> {
+    if target.is_android() {
+        let ndk = Ndk::find(target)?;
+        return Ok((ndk.sysroot(), ndk.api_lib_dir()?));
+    }
     let root = PathBuf::from(std::env::var_os("RYVEX_CROSS_ROOT").unwrap_or_else(|| "/".into()));
     let usr = root.join("usr");
     let candidates = [usr.join(triple(target)).join("lib"), usr.join("lib").join(multiarch(target))];
@@ -174,6 +183,9 @@ pub fn c_library(target: Target) -> Result<(PathBuf, PathBuf), String> {
 /// Links objects, archives and options of the linker (`inputs`, in their
 /// order, as a C compiler's command line has them) for `target` into `out`.
 pub fn link(target: Target, output: Output, inputs: &[OsString], out: &Path, verbose: bool) -> Result<(), String> {
+    if target.is_android() {
+        return link_android(target, output, inputs, out, verbose);
+    }
     let (root, libdir) = c_library(target)?;
     let usr = root.join("usr");
     let (ld, lld, ld_libs) = linker(target, &usr)?;
@@ -243,17 +255,100 @@ pub fn link(target: Target, output: Output, inputs: &[OsString], out: &Path, ver
         args.extend(gcc.iter().map(|g| g.join(end).into()));
         args.push(libdir.join("crtn.o").into());
     }
+    run_linker(&ld, &args, ld_libs, out, verbose)
+}
+
+/// Runs a linker (with the directory of the libraries it needs, if any).
+fn run_linker(ld: &Path, args: &[OsString], libs: Option<PathBuf>, out: &Path, verbose: bool) -> Result<(), String> {
     if verbose {
         let shown: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         eprintln!(" {} {}", ld.display(), shown.join(" "));
     }
-    let mut command = std::process::Command::new(&ld);
-    command.args(&args).stdin(std::process::Stdio::null());
-    if let Some(libs) = ld_libs {
+    let mut command = std::process::Command::new(ld);
+    command.args(args).stdin(std::process::Stdio::null());
+    if let Some(libs) = libs {
         command.env("LD_LIBRARY_PATH", libs);
     }
     let status = command.status().map_err(|e| format!("cannot run {}: {e}", ld.display()))?;
     if status.success() { Ok(()) } else { Err(format!("{} failed to link {}", ld.display(), out.display())) }
+}
+
+/// Links for Android, as the clang of the NDK does: an executable of
+/// position loaded by `/system/bin/linker64` (Android loads no other kind
+/// with a dynamic linker), linked against the `libc.so` of the API level
+/// of the target, with `crtbegin_dynamic.o` and `crtend_android.o`; with
+/// `-static` an executable of fixed address with `libc.a` and
+/// `crtbegin_static.o` (one that runs on Linux as well); or a shared
+/// library (`crtbegin_so.o`, `crtend_so.o`). The compiler's library of the
+/// NDK (`libclang_rt.builtins`) and its `libunwind.a` come with bionic;
+/// `-lm` too, which RYVEX's code may call. Pages of 16 KiB, as Android 15
+/// asks of programs.
+pub fn link_android(
+    target: Target,
+    output: Output,
+    inputs: &[OsString],
+    out: &Path,
+    verbose: bool,
+) -> Result<(), String> {
+    let ndk = Ndk::find(target)?;
+    let api_dir = ndk.api_lib_dir()?;
+    let arch_dir = ndk.arch_lib_dir();
+    let ld = Some(ndk.linker()).filter(|p| p.is_file()).or_else(|| in_path("ld.lld")).ok_or_else(|| {
+        format!("linking for {}: no ld.lld in the NDK ({}) or in the path", target.name(), ndk.linker().display())
+    })?;
+    // bionic has its threads in libc: -pthread asks for nothing more.
+    let inputs: Vec<OsString> = inputs.iter().filter(|a| a.to_str() != Some("-pthread")).cloned().collect();
+    let r = request(&inputs);
+    let mut args: Vec<OsString> = vec![format!("--sysroot={}", ndk.sysroot().display()).into()];
+    if target.arch == Arch::Aarch64 {
+        args.push("--fix-cortex-a53-843419".into());
+    }
+    for a in ["-z", "now", "-z", "relro", "-z", "max-page-size=16384", "--hash-style=both", "--eh-frame-hdr"] {
+        args.push(a.into());
+    }
+    let dynamic = !r.statically;
+    match output {
+        Output::Shared => args.push("-shared".into()),
+        _ if dynamic => {
+            args.extend(["-pie".into(), "-dynamic-linker".into(), android::interpreter(target.arch).into()])
+        }
+        _ => args.push("-static".into()),
+    }
+    args.extend(["-o".into(), out.as_os_str().to_owned()]);
+    let (begin, end) = match (output, dynamic) {
+        (Output::Shared, _) => (api_dir.join("crtbegin_so.o"), api_dir.join("crtend_so.o")),
+        (_, true) => (api_dir.join("crtbegin_dynamic.o"), api_dir.join("crtend_android.o")),
+        (_, false) => (arch_dir.join("crtbegin_static.o"), api_dir.join("crtend_android.o")),
+    };
+    if r.start_files {
+        args.push(begin.into());
+    }
+    args.extend(ndk.unwind_dir().map(|d| format!("-L{}", d.display()).into()));
+    args.push(format!("-L{}", api_dir.display()).into());
+    args.push(format!("-L{}", arch_dir.display()).into());
+    args.extend(r.args.iter().cloned());
+    if r.libraries {
+        let builtins: Vec<OsString> = ndk.builtins().into_iter().map(OsString::from).collect();
+        let unwind: Vec<OsString> =
+            ndk.unwind_dir().is_some().then(|| OsString::from("-l:libunwind.a")).into_iter().collect();
+        args.push("-lm".into());
+        if dynamic {
+            for _ in 0..2 {
+                args.extend(builtins.iter().cloned());
+                args.extend(unwind.iter().cloned());
+                args.extend(["-ldl".into(), "-lc".into()]);
+            }
+        } else {
+            args.push("--start-group".into());
+            args.extend(builtins.iter().cloned());
+            args.extend(unwind.iter().cloned());
+            args.extend(["-lc".into(), "--end-group".into()]);
+        }
+    }
+    if r.start_files {
+        args.push(end.into());
+    }
+    run_linker(&ld, &args, None, out, verbose)
 }
 
 /// [`link`], for objects in memory and options of the linker.
@@ -309,6 +404,9 @@ mod tests {
             assert!(Arch::host().is_none_or(|a| !applies(Target::new(a, Os::Linux))));
         }
         assert_eq!(interpreter(Target::PPC64_ELFV1), "/lib64/ld64.so.1");
+        // Android, whatever the host.
+        assert!(applies(Target::android(Arch::Aarch64, 21)));
+        assert!(applies(Target::android(Arch::X86_64, 0)));
         assert_eq!(multiarch(Target::new(Arch::I686, Os::Linux)), "i386-linux-gnu");
     }
 }

@@ -212,6 +212,12 @@ struct Attrs {
     packed: bool,
     /// `inline` among the specifiers.
     inline: bool,
+    /// `_Thread_local` among the specifiers.
+    thread_local: bool,
+    /// `overloadable` (clang's overloading of C functions, which the
+    /// headers of bionic use): a declaration of a type other than that of
+    /// the one before is left out.
+    overloadable: bool,
     /// `__declspec(dllimport)`: defined in a library of Windows.
     dllimport: bool,
     /// `noinline` or `always_inline` among the attributes.
@@ -248,6 +254,8 @@ impl Attrs {
             align: self.align.max(more.align),
             packed: self.packed || more.packed,
             inline: self.inline,
+            thread_local: self.thread_local,
+            overloadable: self.overloadable || more.overloadable,
             dllimport: self.dllimport || more.dllimport,
             hint: if more.hint == Inline::Auto { self.hint } else { more.hint },
             hidden: more.hidden.or(self.hidden),
@@ -407,14 +415,13 @@ impl Parser {
                     (Arch::Armv7, _) => 8,
                     _ => 0,
                 },
-                quad: crate::abi::Conv::of(target).is_some_and(crate::abi::Conv::quad_long_double)
-                    || crate::abi::x87_long_double(target),
+                quad: crate::abi::binary128_long_double(target) || crate::abi::x87_long_double(target),
                 x87: crate::abi::x87_long_double(target),
                 long_double_refused: crate::abi::long_double_refused(target),
                 ..Types::default()
             },
             scopes: vec![Scope::default()],
-            unit: Unit { os, ..Unit::default() },
+            unit: Unit { os, emulated_tls: target.emulated_tls(), ..Unit::default() },
             globals: HashMap::new(),
             fctx: None,
             counter: 0,
@@ -681,6 +688,12 @@ impl Parser {
             };
             if storage == Storage::Typedef {
                 self.declare_typedef(name, (d.ty, d.quals), loc);
+            } else if let Type::Func(f) = &d.ty
+                && attrs.overloadable
+                && self.another_overload(&name, f)
+            {
+                // `int ioctl(int, unsigned, ...)` of bionic beside
+                // `int ioctl(int, int, ...)`: the first one is kept.
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;
@@ -747,6 +760,13 @@ impl Parser {
 
     fn is_static_function(&self, sym: &str) -> bool {
         self.static_funcs.contains(sym)
+    }
+
+    /// Whether a function of this name is declared with another type: an
+    /// overload of clang's (`overloadable`), which RYVEX does not have.
+    fn another_overload(&self, name: &str, f: &Rc<FuncType>) -> bool {
+        matches!(self.scopes[0].syms.get(name), Some(Sym::Global(_, Type::Func(old)))
+            if !self.types.compatible(&Type::Func(old.clone()), &Type::Func(f.clone())))
     }
 
     /// Declares a function at file scope (or with `extern` in a block).
@@ -890,6 +910,8 @@ impl Parser {
                 attrs.align = attrs.align.max(16);
             } else if name == "dllimport" {
                 attrs.dllimport = true;
+            } else if name == "overloadable" {
+                attrs.overloadable = true;
             } else if name == "packed" {
                 attrs.packed = true;
             } else if name == "noinline" {
@@ -956,7 +978,8 @@ impl Parser {
                 "typedef" => set_storage(Storage::Typedef, &mut storage)?,
                 "extern" => set_storage(Storage::Extern, &mut storage)?,
                 "static" => set_storage(Storage::Static, &mut storage)?,
-                "auto" | "register" | "_Thread_local" => {}
+                "_Thread_local" => attrs.thread_local = true,
+                "auto" | "register" => {}
                 "inline" => attrs.inline = true,
                 "const" => {
                     attrs.quals.constant = true;
@@ -1788,6 +1811,9 @@ impl Parser {
         if self.scopes.len() > 1 {
             self.declare(name.clone(), Sym::Global(sym.clone(), gty.clone()));
         }
+        if attrs.thread_local {
+            self.unit.thread_locals.insert(sym.clone());
+        }
         let g = &mut self.unit.globals[index];
         g.align = g.align.max(attrs.align);
         g.volatile |= quals.volatile;
@@ -2054,7 +2080,7 @@ impl Parser {
             } else if storage == Storage::Extern {
                 let sym = self.symbol_of(&name, asm_name);
                 let dllimport = attrs.dllimport || more.dllimport;
-                let attrs = Attrs { align, dllimport, ..Attrs::default() };
+                let attrs = Attrs { align, dllimport, thread_local: attrs.thread_local, ..Attrs::default() };
                 self.global_var(name, sym, d.ty, d.quals, storage, attrs, loc)?;
             } else if storage == Storage::Static {
                 // A static local: a global of its own name.
@@ -2076,6 +2102,9 @@ impl Parser {
                 });
                 let index = self.unit.globals.len() - 1;
                 self.globals.insert(sym.clone(), GlobalState { index, defined: true });
+                if attrs.thread_local {
+                    self.unit.thread_locals.insert(sym.clone());
+                }
                 self.declare(name.clone(), Sym::Global(sym.clone(), d.ty.clone()));
                 if self.eat("=") {
                     let (init, ty) = self.initializer(d.ty)?;

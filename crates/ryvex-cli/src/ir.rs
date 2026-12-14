@@ -18,8 +18,12 @@ triple names, whose calling conventions it follows: Linux on every
 architecture below but wasm32 (ppc64 in the ELFv2 convention, or in ELFv1,
 as objects for GNU ld, when its data layout says so; i686, riscv32 and
 armv7 in System V i386, ILP32D and the hard-float EABI), Windows on
-x86-64 and ARM64 (the triples of MSVC and of MinGW) and macOS on both of
-its architectures. A Linux executable is linked with
+x86-64 and ARM64 (the triples of MSVC and of MinGW), macOS on both of
+its architectures, and Android on aarch64, x86_64 and riscv64
+(aarch64-linux-android21: an executable of position for
+/system/bin/linker64, linked against bionic by the ld.lld of the NDK that
+ANDROID_NDK_ROOT names; thread-local variables are emulated below API
+level 29, as clang does, and refused above). A Linux executable is linked with
 the system C compiler (cc), so it can use libc; one from C++ with c++, for
 the C++ runtime; one from Swift (swiftc -emit-ir, x86-64) with swiftc, for
 the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
@@ -133,7 +137,8 @@ Options of build:
                    or an architecture and a system:
                    aarch64-macos, x86_64-macos (Mach-O; executables are linked by
                    ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),
-                   x86_64-linux...;
+                   x86_64-linux...; aarch64-linux-android21, x86_64-linux-android21
+                   (Android at an API level: LLVM IR, linked with the NDK);
                    ppc64-elfv1 (or powerpc64-linux-gnu, as clang reads it): big-endian
                    PowerPC64 in the ELFv1 of glibc, objects only (--object), linked by
                    GNU ld; ppc64 is ELFv2 (musl), which RYVEX links itself;
@@ -693,6 +698,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             _ => return Err(format!("unknown option {a}")),
         }
     }
+    if let Some(why) = target.is_android().then(|| ryvex_codegen::android::refused(target.arch)).flatten() {
+        return Err(why);
+    }
     if pipeline.is_some() {
         if debug {
             return Err("-g builds the module as written (-O0): not with --passes".into());
@@ -782,7 +790,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             if windows { "RYVEX with msvcrt.dll" } else { "ld64.lld" }
         } else {
             incremental.run(|| link_with_cc(&m, target, &out, "--object"))?;
-            if m.functions.iter().any(|f| f.uses_swift()) {
+            if target.is_android() {
+                "the ld.lld of the NDK"
+            } else if m.functions.iter().any(|f| f.uses_swift()) {
                 "swiftc"
             } else if uses_cxx(&m) {
                 "c++"
@@ -972,6 +982,20 @@ pub(crate) fn link_with_cc_flags(
     extra: &[&str],
 ) -> Result<(), String> {
     let arch = target.arch;
+    // Android: the linker of its NDK, with bionic (C only: the C++ runtime
+    // of the NDK is not linked).
+    if target.is_android() {
+        if uses_cxx(m) || m.functions.iter().any(|f| f.uses_swift()) {
+            return Err(format!(
+                "the module uses the C++ or Swift runtime, which RYVEX does not link for {}: use {object_option} \
+                 and the clang++ of the NDK",
+                target.name()
+            ));
+        }
+        let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
+        let options: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+        return crate::crosslink::link_objects(target, crate::driver::Output::Executable, &[bytes], &options, out);
+    }
     if Some(arch) != ryvex_codegen::Arch::host() || ryvex_codegen::Os::host() != Some(ryvex_codegen::Os::Linux) {
         let linker = if target.abi == ryvex_codegen::Abi::Elfv1 { "GNU ld" } else { "a cross linker" };
         return Err(format!("this host cannot link {} executables: use {object_option} and {linker}", target.name()));

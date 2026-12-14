@@ -177,6 +177,10 @@ pub struct ModCx<'m> {
     /// modules that are called by name, with the number of values of their
     /// named parameters (see [`crate::Imported::variadic`]).
     pub variadic: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
+    /// Android below API level 29: the thread-local variables are emulated
+    /// as clang compiles them there, each reached through the library of
+    /// the compiler (`llvm.threadlocal.address`).
+    pub emulated_tls: bool,
 }
 
 /// Allocates for an `alloca` of a size known only when the program runs:
@@ -387,6 +391,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         dynamic_allocas: Default::default(),
         dllimport: m.globals.iter().filter(|g| g.dllimport && g.init.is_none()).map(|g| symbol(&g.name)).collect(),
         variadic: Default::default(),
+        emulated_tls: target.emulated_tls(),
     };
     let mut out = Module::default();
     // The static constructors and destructors: (destructor, priority,
@@ -416,10 +421,15 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         if g.name.starts_with("llvm.") {
             continue;
         }
-        if g.thread_local {
+        if g.thread_local && !cx.emulated_tls {
             return Err(Error::new(g.line, format!("@{}: thread-local variables are not supported", g.name)));
         }
         let Some(init) = &g.init else { continue };
+        if g.thread_local {
+            let d = consts::data(&cx.lay, &cx.aliases, g, init)?;
+            out.data.extend(ryvex_codegen::android::emulated_tls(d, cx.lay.ptr_bytes as u32));
+            continue;
+        }
         if cx.swift {
             let mut d = consts::data(&cx.lay, &cx.aliases, g, init)?;
             // The sections of the compiler stay its own.

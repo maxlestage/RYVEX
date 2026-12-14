@@ -77,8 +77,10 @@ gcc, clang or ryvex-cc to the ryvex executable):
   -march=, -mtune=, -mcpu=   accepted: the code is the baseline of the architecture
   -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
   --target=TRIPLE, -target TRIPLE, --sysroot=DIR
-                   x86_64-linux-gnu, aarch64-linux-gnu, x86_64-pc-windows-msvc,
-                   aarch64-apple-darwin... (ryvex cc --help lists the targets)
+                   x86_64-linux-gnu, aarch64-linux-gnu, aarch64-linux-android21,
+                   x86_64-pc-windows-msvc, aarch64-apple-darwin... (ryvex cc --help
+                   lists the targets); for Android the sysroot is that of the NDK
+                   (DIR/usr/include/TRIPLE and DIR/usr/include)
   -l LIB, -L DIR, -Wl,..., -Xlinker OPT, -static, -rdynamic, -pthread, -s, -u SYM,
   -T SCRIPT, -nostdlib, -nostartfiles, -nodefaultlibs, objects, archives
                    to the system C compiler, which links (CC unless it is RYVEX,
@@ -318,6 +320,10 @@ fn split_response(text: &str) -> Vec<String> {
 /// The GNU name of a target (`-dumpmachine`): `x86_64-linux-gnu`...
 pub fn triple(target: Target) -> String {
     match target.os {
+        Os::Linux if target.is_android() => {
+            let api = target.android_api().map(|a| a.to_string()).unwrap_or_default();
+            format!("{}{api}", ryvex_codegen::android::triple(target.arch))
+        }
         Os::Linux => {
             let t = match target.arch {
                 Arch::X86_64 => "x86_64-linux-gnu",
@@ -349,7 +355,9 @@ pub fn triple(target: Target) -> String {
 /// triple of GCC or clang (`x86_64-pc-linux-gnu`, `aarch64-apple-darwin`).
 /// Big-endian PowerPC64 with the GNU C library is ELFv1, as clang reads
 /// `powerpc64-linux-gnu`, unless the name says `elfv2`; without `gnu` it is
-/// the ELFv2 of RYVEX (`ppc64`), unless the name says `elfv1`.
+/// the ELFv2 of RYVEX (`ppc64`), unless the name says `elfv1`. Android is
+/// named as clang names it, with its API level or without:
+/// `aarch64-linux-android21`, `x86_64-linux-android`.
 pub fn parse_target(name: &str) -> Result<Target, String> {
     let unknown = || format!("unknown target {name}");
     let mut parts = name.split('-');
@@ -363,6 +371,7 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
     let mut os = None;
     let mut gnu = false;
     let mut abi = None;
+    let mut android = None;
     for part in parts {
         match part {
             "elfv1" | "gnuabielfv1" => {
@@ -388,8 +397,15 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
                      msvcrt.dll with RYVEX's own headers"
                 ));
             }
-            "musl" | "musleabihf" | "android" | "androideabi" | "uclibc" => {
-                return Err(format!("{name}: ryvex cc compiles for the GNU C library on Linux, not {part}"));
+            "android" | "androideabi" => {
+                let level = &part[word.len()..];
+                android = Some(if level.is_empty() { 0 } else { level.parse::<u16>().map_err(|_| unknown())? });
+                os = os.or(Some(Os::Linux));
+            }
+            "musl" | "musleabihf" | "uclibc" => {
+                return Err(format!(
+                    "{name}: ryvex cc compiles for the GNU C library on Linux, and for bionic on Android, not {part}"
+                ));
             }
             _ => return Err(unknown()),
         }
@@ -401,6 +417,15 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
         ));
     }
     let mut target = Target::parse(&format!("{arch_name}-{}", os.unwrap_or_default().name())).ok_or_else(unknown)?;
+    if let Some(api) = android {
+        if target.os != Os::Linux || abi.is_some() {
+            return Err(unknown());
+        }
+        if let Some(why) = ryvex_codegen::android::refused(target.arch) {
+            return Err(format!("{name}: {why}"));
+        }
+        return Ok(Target::android(target.arch, api));
+    }
     if target == Target::new(Arch::Ppc64, Os::Linux) {
         target.abi = abi.unwrap_or(if gnu { Abi::Elfv1 } else { Abi::Standard });
     } else if abi == Some(Abi::Elfv1) {
@@ -542,6 +567,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     // The standard of `-std=`, applied at the end (the last one counts).
     let mut standard: Option<String> = None;
     let mut freestanding = false;
+    // --sysroot: where the headers of the C library are, once the target
+    // is known (Android has some for each architecture); -nostdinc wins.
+    let (mut sysroot, mut nostdinc): (Option<PathBuf>, bool) = (None, false);
     let mut deps = Deps::default();
     let mut wants_deps = false;
     while let Some(a) = args.pop_front() {
@@ -567,7 +595,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-ansi" => standard = Some("c90".into()),
             "-P" => line.markers = false,
             "-dM" => line.dump_macros = true,
-            "-nostdinc" => o.system_include_dirs = Some(vec![]),
+            "-nostdinc" => nostdinc = true,
             "-pthread" => {
                 o.define("_REENTRANT");
                 line.inputs.push(Input::Link(a));
@@ -621,10 +649,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 let t = parse_target(&value(&mut args, "--target", "")?)?;
                 set_target(o, t)?;
             }
-            "--sysroot" => {
-                let dir = PathBuf::from(value(&mut args, "--sysroot", "")?);
-                o.system_include_dirs = Some(vec![dir.join("usr/include")]);
-            }
+            "--sysroot" => sysroot = Some(PathBuf::from(value(&mut args, "--sysroot", "")?)),
             "--import" => line.imports.push(crate::cc::import(&value(&mut args, "--import", "")?)?),
             "--print-headers" => line.headers = Some(PathBuf::from(value(&mut args, "--print-headers", "")?)),
             "-" => {
@@ -638,9 +663,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 line.inputs.push(Input::C(Source::Stdin(text)));
             }
             _ if a.starts_with("--target=") => set_target(o, parse_target(&a["--target=".len()..])?)?,
-            _ if a.starts_with("--sysroot=") => {
-                o.system_include_dirs = Some(vec![PathBuf::from(&a["--sysroot=".len()..]).join("usr/include")]);
-            }
+            _ if a.starts_with("--sysroot=") => sysroot = Some(PathBuf::from(&a["--sysroot=".len()..])),
             _ if a.starts_with("-print-") || a.starts_with("--print-") => line.query = Some(Query::System(a)),
             _ if a.starts_with("-std=") => standard = Some(a["-std=".len()..].to_string()),
             _ if a.starts_with("-O") => {
@@ -768,6 +791,17 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     if let Some(std) = standard {
         apply_standard(&mut line.opts, &std)?;
     }
+    let target = line.opts.target();
+    if nostdinc {
+        line.opts.system_include_dirs = Some(vec![]);
+    } else if let Some(dir) = sysroot {
+        let usr = dir.join("usr/include");
+        line.opts.system_include_dirs = Some(if target.is_android() {
+            vec![usr.join(ryvex_codegen::android::triple(target.arch)), usr]
+        } else {
+            vec![usr]
+        });
+    }
     if freestanding {
         line.opts.define("__STDC_HOSTED__=0");
     }
@@ -804,6 +838,9 @@ fn set_target(o: &mut ryvex_c::Options, target: Target) -> Result<(), String> {
     }
     if ryvex_c::abi::Conv::of(target).is_none() && target.os != Os::Linux {
         return Err(format!("ryvex cc does not compile for {} yet", target.name()));
+    }
+    if let (true, Some(why)) = (target.is_android(), ryvex_codegen::android::refused(target.arch)) {
+        return Err(format!("{}: {why}", target.name()));
     }
     Ok(())
 }
@@ -970,6 +1007,11 @@ mod tests {
         assert_eq!(parse_target("riscv64").unwrap().name(), "riscv64-linux");
         assert!(parse_target("x86_64-w64-mingw32").unwrap_err().contains("MinGW"));
         assert!(parse_target("x86_64-linux-musl").unwrap_err().contains("GNU C library"));
+        assert_eq!(parse_target("aarch64-linux-android21").unwrap(), Target::android(Arch::Aarch64, 21));
+        assert_eq!(parse_target("x86_64-unknown-linux-android").unwrap(), Target::android(Arch::X86_64, 0));
+        assert_eq!(triple(Target::android(Arch::Aarch64, 35)), "aarch64-linux-android35");
+        assert!(parse_target("armv7a-linux-androideabi21").unwrap_err().contains("soft-float"));
+        assert!(parse_target("aarch64-linux-androidx").is_err());
         assert!(parse_target("vax-dec-vms").is_err());
         assert_eq!(parse_target("powerpc64-linux-gnu").unwrap(), Target::PPC64_ELFV1);
         assert_eq!(parse_target("powerpc64-unknown-linux-gnu").unwrap(), Target::PPC64_ELFV1);
@@ -988,6 +1030,8 @@ mod tests {
             "x86_64-windows",
             "ppc64",
             "ppc64-elfv1",
+            "aarch64-linux-android",
+            "x86_64-linux-android29",
         ] {
             let target = parse_target(t).unwrap();
             assert_eq!(parse_target(&triple(target)).unwrap(), target, "{t}");

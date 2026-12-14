@@ -444,7 +444,18 @@ impl Fx<'_, '_> {
                 let rel = self.load(Type::I32, q, 0);
                 Ok(vec![self.ptr_add(p, rel)])
             }
-            "threadlocal" => err("thread-local variables are not supported"),
+            "threadlocal" => {
+                // Android below API level 29: the copy of the running thread.
+                let crate::llvm::Operand::Const(crate::llvm::Const::Global(g)) = &a(0)?.value else {
+                    return err("thread-local variables are not supported");
+                };
+                if !self.cx.emulated_tls {
+                    return err("thread-local variables are not supported");
+                }
+                let control = self.addr(ryvex_codegen::android::emutls_control(&crate::consts::symbol(g)));
+                let get = ryvex_codegen::android::EMUTLS_GET_ADDRESS.into();
+                Ok(vec![self.push(Inst::Call(get, vec![control], false), Some(Type::Ptr))])
+            }
             _ => err(format!("the intrinsic @{name} is not supported")),
         }
     }

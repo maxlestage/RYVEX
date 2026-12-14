@@ -179,6 +179,9 @@ pub struct Preprocessor {
     quote: Vec<PathBuf>,
     /// The headers of [`SearchDir::Libc`].
     libc: &'static [(&'static str, &'static str)],
+    /// Why the system has no headers here (Android without its NDK): what
+    /// a header not found is told.
+    missing_system: Option<String>,
     counter: u64,
     /// A constant of one character is not negative in `#if`: where `char`
     /// is unsigned, as in the expressions of the language.
@@ -419,8 +422,41 @@ pub fn predefined(target: Target) -> String {
 #define __TIME__ \"00:00:00\"
 ",
     );
-    // The system: what names it, and how it names symbols.
+    // The system: what names it, and how it names symbols. Android is a
+    // Linux without the GNU C library, as clang has it: `__ANDROID__`, the
+    // API level of the triple when it says one (bionic's headers then
+    // declare only what that level has), and the position-independent
+    // executables that are the only ones Android loads. `__BIONIC__` is
+    // defined by the headers of bionic. Those headers are written for clang:
+    // its words of nullability, which say nothing to RYVEX, are read as
+    // nothing.
+    if target.is_android() {
+        s.push_str(
+            "#define __ELF__ 1
+#define __linux__ 1
+#define __linux 1
+#define __unix__ 1
+#define __unix 1
+#define __ANDROID__ 1
+#define __pic__ 2
+#define __PIC__ 2
+#define __pie__ 2
+#define __PIE__ 2
+#define __USER_LABEL_PREFIX__
+#define _Nonnull
+#define _Nullable
+#define _Null_unspecified
+#define _Nullable_result
+",
+        );
+        if let Some(api) = target.android_api() {
+            s.push_str(&format!(
+                "#define __ANDROID_MIN_SDK_VERSION__ {api}\n#define __ANDROID_API__ __ANDROID_MIN_SDK_VERSION__\n"
+            ));
+        }
+    }
     s.push_str(match os {
+        Os::Linux if target.is_android() => "",
         // The GNU C library renames functions with labels of asm through
         // `__REDIRECT`, which it defines for GCC and clang only: some of its
         // headers use it with no other way (`<glob.h>` with
@@ -501,7 +537,7 @@ pub fn predefined(target: Target) -> String {
     ];
     let wide = if crate::abi::x87_long_double(target) {
         Some(&x87[..])
-    } else if crate::abi::Conv::of(target).is_some_and(crate::abi::Conv::quad_long_double) {
+    } else if crate::abi::binary128_long_double(target) {
         Some(&QUAD_MACROS[..])
     } else {
         None
@@ -1010,6 +1046,7 @@ impl Preprocessor {
         let mut search: Vec<SearchDir> = opts.include_dirs.iter().cloned().map(SearchDir::Path).collect();
         search.extend(opts.isystem_dirs.iter().cloned().map(SearchDir::Path));
         search.push(SearchDir::Builtin);
+        let mut missing_system = None;
         let (system, foreign) = match &opts.system_include_dirs {
             Some(dirs) => (dirs.clone(), false),
             // The headers on this machine are those of Linux: another system
@@ -1018,6 +1055,14 @@ impl Preprocessor {
                 search.push(SearchDir::Libc);
                 (vec![], false)
             }
+            // Android: those of bionic, in the NDK.
+            None if opts.target().is_android() => match ryvex_codegen::android::Ndk::find(opts.target()) {
+                Ok(ndk) => (ndk.include_dirs(), false),
+                Err(why) => {
+                    missing_system = Some(why);
+                    (vec![], false)
+                }
+            },
             None => system_dirs(opts.arch),
         };
         if foreign {
@@ -1037,6 +1082,7 @@ impl Preprocessor {
             search,
             quote: opts.quote_dirs.clone(),
             libc: libc_headers(opts.os),
+            missing_system,
             counter: 0,
             chars_unsigned: !crate::parse::char_is_signed(opts.target()),
             pack: 0,
@@ -1766,7 +1812,10 @@ impl Preprocessor {
         let loc = line[0].loc;
         let (name, quoted) = self.header_name(&line[1..], loc)?;
         let Some((path, dir, shown)) = self.find_include(&name, quoted, next) else {
-            return err(line[1].loc, format!("'{name}' file not found"));
+            return match (&self.missing_system, quoted) {
+                (Some(why), false) => err(line[1].loc, format!("'{name}' file not found ({why})")),
+                _ => err(line[1].loc, format!("'{name}' file not found")),
+            };
         };
         if self.files.len() > 200 {
             return err(loc, "#include nested too deeply");
@@ -2235,6 +2284,31 @@ mod tests {
         }
         assert_eq!(order(Arch::S390x).0, "__ORDER_BIG_ENDIAN__");
         assert_eq!(order(Arch::X86_64).0, "__ORDER_LITTLE_ENDIAN__");
+    }
+
+    /// Android: Linux without glibc, as clang has it; the API level when
+    /// the target says one; the binary128 `long double` on x86-64 too.
+    #[test]
+    fn the_macros_of_android() {
+        let value = |target: Target, name: &str| {
+            let text = predefined(target);
+            text.lines().find_map(|l| l.strip_prefix(&format!("#define {name} ")).map(str::to_string))
+        };
+        let x64 = Target::android(Arch::X86_64, 21);
+        assert_eq!(value(x64, "__ANDROID__").as_deref(), Some("1"));
+        assert_eq!(value(x64, "__ANDROID_MIN_SDK_VERSION__").as_deref(), Some("21"));
+        assert_eq!(value(x64, "__ANDROID_API__").as_deref(), Some("__ANDROID_MIN_SDK_VERSION__"));
+        assert_eq!(value(x64, "__PIE__").as_deref(), Some("2"));
+        assert_eq!(value(x64, "__linux__").as_deref(), Some("1"));
+        assert_eq!(value(x64, "__gnu_linux__"), None);
+        assert_eq!(value(x64, "__LDBL_MANT_DIG__").as_deref(), Some("113"));
+        assert_eq!(value(x64, "__SIZEOF_LONG_DOUBLE__").as_deref(), Some("16"));
+        assert!(predefined(x64).lines().any(|l| l == "#define _Nonnull"));
+        let a64 = Target::android(Arch::Aarch64, 0);
+        assert_eq!(value(a64, "__ANDROID_API__"), None);
+        assert_eq!(value(a64, "__LDBL_MANT_DIG__").as_deref(), Some("113"));
+        assert_eq!(value(Target::new(Arch::X86_64, Os::Linux), "__LDBL_MANT_DIG__").as_deref(), Some("64"));
+        assert_eq!(value(Target::new(Arch::X86_64, Os::Linux), "__ANDROID__"), None);
     }
 
     /// Big-endian PowerPC64 says which ELF convention it follows, as clang

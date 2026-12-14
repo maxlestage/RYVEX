@@ -314,6 +314,16 @@ pub struct Unit {
     /// The system of the target, whose C library runs the constructors and
     /// destructors from its own sections.
     pub os: Os,
+    /// The variables declared `_Thread_local`, by symbol.
+    pub thread_locals: HashSet<Rc<str>>,
+    /// The target emulates thread-local variables (Android below API level
+    /// 29, see [`ryvex_codegen::Target::emulated_tls`]): each is reached
+    /// through `__emutls_get_address`, given its control variable
+    /// `__emutls_v.NAME`, which a unit that defines the variable defines
+    /// with its initial bytes in `__emutls_t.NAME`, as clang does. On the
+    /// other targets `_Thread_local` is read and has no effect: the
+    /// variable is one for the whole program.
+    pub emulated_tls: bool,
 }
 
 /// A function declared `__attribute__((constructor))` or `destructor`, with

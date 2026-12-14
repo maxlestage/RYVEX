@@ -76,9 +76,16 @@ pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Ob
 /// executables linked by `ld64.lld` against libSystem; Windows, on x86-64
 /// and ARM64, gets COFF objects and PE32+ executables RYVEX links itself,
 /// against kernel32 (and bcrypt for random bytes) only. Big-endian
-/// PowerPC64 in ELFv1 gets objects only, for GNU ld.
+/// PowerPC64 in ELFv1 gets objects only, for GNU ld. The objects for
+/// Android have code of position at the least, as Android loads its
+/// executables (clang's -fPIE there).
 pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> {
     ryvex_codegen::threads::check(m, target, !object)?;
+    let position = ryvex_codegen::pic::current();
+    if object && target.is_android() && position.model == ryvex_codegen::pic::Model::Static {
+        let pie = ryvex_codegen::pic::Position { model: ryvex_codegen::pic::Model::Pie, ..(*position).clone() };
+        return ryvex_codegen::pic::with(pie, || compile_for(m, target, object));
+    }
     if target.abi == Abi::Elfv1 {
         return match object {
             true => ryvex_codegen::elf::write_object(&ryvex_ppc64::Ppc64Elfv1.compile(m)?),

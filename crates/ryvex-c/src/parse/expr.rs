@@ -1498,6 +1498,26 @@ impl Parser {
         {
             return Ok(mk(ExprKind::Global(sym), ty, loc));
         }
+        // The functions of the C library that a compiler knows with no
+        // declaration (the headers of bionic call `__builtin_memmove` where
+        // `<string.h>` is not included): declared as C89 would, without a
+        // prototype, which the one of a header completes.
+        if let Some(base) = name.strip_prefix("__builtin_")
+            && self.is("(")
+        {
+            let ret = match base {
+                "memcpy" | "memmove" | "memset" => Some(Type::ptr(Type::Void)),
+                "memcmp" | "strcmp" | "strncmp" => Some(INT),
+                "strlen" => Some(self.size_type()),
+                _ => None,
+            };
+            if let Some(ret) = ret {
+                let f = Rc::new(FuncType { ret, params: vec![], variadic: false, prototyped: false });
+                let name: Rc<str> = base.into();
+                self.declare_function(&name, &name, f.clone(), loc)?;
+                return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
+            }
+        }
         if self.is("(") && !name.starts_with("__builtin_") {
             // An implicit declaration, as C89 has it and GCC up to 13
             // accepts it: `extern int name();`, for the rest of the unit.

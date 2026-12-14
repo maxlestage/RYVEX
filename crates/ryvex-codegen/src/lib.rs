@@ -30,6 +30,7 @@
 //! floats; see [`int64`]).
 
 pub mod aapcs64;
+pub mod android;
 pub mod coff;
 pub mod darwin;
 pub mod divconst;
@@ -224,8 +225,9 @@ impl Os {
     }
 }
 
-/// The calling conventions of a target, where its architecture on its
-/// system has more than one that RYVEX generates code for.
+/// The conventions of a target beyond its architecture and its system,
+/// where its architecture on its system has more than one that RYVEX
+/// generates code for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Abi {
     /// The one RYVEX follows for the architecture and the system: ELFv2 on
@@ -237,6 +239,16 @@ pub enum Abi {
     /// after each call (`ryvex_ppc64::Ppc64Elfv1`). Objects only, for GNU
     /// ld: RYVEX does not link them itself.
     Elfv1,
+    /// Android, a Linux whose C library is bionic (clang's
+    /// `aarch64-linux-android21`): ELF and the System V conventions of the
+    /// architecture, but a `long double` that is the binary128 of IEEE 754
+    /// on x86-64 too, executables of position linked against bionic and
+    /// loaded by `/system/bin/linker64`, and thread-local variables
+    /// emulated (`__emutls_get_address`) below API level 29. The number is
+    /// the API level the triple names (the oldest release the program runs
+    /// on), 0 when it names none, as clang reads `aarch64-linux-android`
+    /// ([`Target::android_api`]).
+    Android(u16),
 }
 
 /// What code is generated for: an instruction set on an operating system,
@@ -256,12 +268,47 @@ impl Target {
     /// Big-endian PowerPC64 Linux with the ELFv1 conventions of glibc.
     pub const PPC64_ELFV1: Target = Target { arch: Arch::Ppc64, os: Os::Linux, abi: Abi::Elfv1 };
 
-    /// `x86_64-linux`, `aarch64-macos`, `ppc64-elfv1-linux`, `wasm32`
-    /// (which has no operating system)...
+    /// Android on an architecture, for an API level (0 for none said).
+    pub const fn android(arch: Arch, api: u16) -> Target {
+        Target { arch, os: Os::Linux, abi: Abi::Android(api) }
+    }
+
+    /// Whether the target is Android.
+    pub fn is_android(self) -> bool {
+        matches!(self.abi, Abi::Android(_))
+    }
+
+    /// The API level of an Android target, when its name says one
+    /// (`aarch64-linux-android21`); `None` for the other targets and for
+    /// `aarch64-linux-android`, which clang compiles for without one: its
+    /// headers then declare every function of bionic, and its
+    /// thread-local variables are emulated.
+    pub fn android_api(self) -> Option<u16> {
+        match self.abi {
+            Abi::Android(api) if api > 0 => Some(api),
+            _ => None,
+        }
+    }
+
+    /// Whether thread-local variables are emulated, as clang does for
+    /// Android below API level 29 (and for `aarch64-linux-android`, which
+    /// names no level): each is reached through `__emutls_get_address`
+    /// of the compiler's library, given the address of its control
+    /// variable `__emutls_v.NAME`, whose initial bytes are in
+    /// `__emutls_t.NAME`.
+    pub fn emulated_tls(self) -> bool {
+        matches!(self.abi, Abi::Android(api) if api < 29)
+    }
+
+    /// `x86_64-linux`, `aarch64-macos`, `ppc64-elfv1-linux`,
+    /// `aarch64-linux-android21`, `wasm32` (which has no operating
+    /// system)...
     pub fn name(self) -> String {
         match (self.arch, self.abi) {
             (Arch::Wasm32, _) => self.arch.name().into(),
             (_, Abi::Elfv1) => format!("{}-elfv1-{}", self.arch.name(), self.os.name()),
+            (_, Abi::Android(0)) => format!("{}-{}-android", self.arch.name(), self.os.name()),
+            (_, Abi::Android(api)) => format!("{}-{}-android{api}", self.arch.name(), self.os.name()),
             (_, Abi::Standard) => format!("{}-{}", self.arch.name(), self.os.name()),
         }
     }
@@ -275,6 +322,10 @@ impl Target {
     /// `powerpc64-linux-musl`, `ppc64-elfv2`) but where the name says ELFv1
     /// (`ppc64-elfv1`) or glibc, as clang reads its triples:
     /// `powerpc64-linux-gnu` and `powerpc64-unknown-linux-gnu` are ELFv1.
+    ///
+    /// Android is a Linux: `aarch64-linux-android`, with the API level
+    /// after the word as clang has it (`aarch64-linux-android21`,
+    /// `x86_64-unknown-linux-android35`, `armv7a-linux-androideabi24`).
     pub fn parse(s: &str) -> Option<Target> {
         let mut parts = s.split('-');
         let arch = Arch::from_name(parts.next()?)?;
@@ -285,6 +336,13 @@ impl Target {
             if let Some(found) = Os::from_name(word) {
                 os = Some(found);
             }
+            if matches!(word, "android" | "androideabi") {
+                let level = &part[word.len()..];
+                abi = Some(Abi::Android(if level.is_empty() { 0 } else { level.parse().ok()? }));
+            } else if word.starts_with("android") {
+                // Not a misspelled Android read as a plain Linux.
+                return None;
+            }
             match part {
                 "elfv1" => abi = Some(Abi::Elfv1),
                 "elfv2" => abi = Some(Abi::Standard),
@@ -293,6 +351,9 @@ impl Target {
             }
         }
         let os = os.unwrap_or_default();
+        if matches!(abi, Some(Abi::Android(_))) && (os != Os::Linux || arch == Arch::Wasm32) {
+            return None;
+        }
         let ppc64 = arch == Arch::Ppc64 && os == Os::Linux;
         let abi = match abi {
             Some(Abi::Elfv1) if !ppc64 => return None,
@@ -305,6 +366,9 @@ impl Target {
 
     /// The machine running this program.
     pub fn host() -> Option<Target> {
+        if std::env::consts::OS == "android" {
+            return Some(Target::android(Arch::host()?, 0));
+        }
         Some(Target::new(Arch::host()?, Os::host()?))
     }
 }
@@ -867,5 +931,23 @@ mod tests {
         assert_eq!(t("powerpc64le-linux-gnu").as_deref(), Some("ppc64le-linux"));
         assert_eq!(t("ppc64le-elfv1"), None);
         assert_eq!(t("x86_64-elfv1"), None);
+        // Android: a Linux, with the API level of the triple.
+        assert_eq!(t("aarch64-linux-android").as_deref(), Some("aarch64-linux-android"));
+        assert_eq!(t("aarch64-linux-android21").as_deref(), Some("aarch64-linux-android21"));
+        assert_eq!(t("x86_64-unknown-linux-android35").as_deref(), Some("x86_64-linux-android35"));
+        assert_eq!(t("armv7a-linux-androideabi24").as_deref(), Some("armv7-linux-android24"));
+        assert_eq!(t("riscv64-linux-android"), Some("riscv64-linux-android".into()));
+        assert_eq!(t("aarch64-android21").as_deref(), Some("aarch64-linux-android21"));
+        assert_eq!(t("aarch64-windows-android"), None);
+        assert_eq!(t("aarch64-linux-androidx"), None);
+        let android = Target::parse("aarch64-linux-android21").unwrap();
+        assert_eq!(android, Target::android(Arch::Aarch64, 21));
+        assert!(android.is_android() && android.emulated_tls());
+        assert_eq!(android.android_api(), Some(21));
+        assert_eq!(Target::parse(&android.name()), Some(android));
+        let plain = Target::parse("aarch64-linux-android").unwrap();
+        assert!(plain.emulated_tls() && plain.android_api().is_none());
+        assert!(!Target::android(Arch::X86_64, 29).emulated_tls());
+        assert!(!Target::new(Arch::Aarch64, Os::Linux).is_android());
     }
 }

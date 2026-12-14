@@ -443,6 +443,9 @@ pub enum Conv {
 impl Conv {
     /// The convention of a target; `None` when the front-end has none for it.
     pub fn of(target: Target) -> Option<Conv> {
+        if target.is_android() && !ryvex_codegen::android::supported(target.arch) {
+            return None;
+        }
         match (target.arch, target.os) {
             (Arch::X86_64, Os::Linux | Os::Macos) => Some(Conv::SysV),
             (Arch::X86_64, Os::Windows) => Some(Conv::Win64),
@@ -534,11 +537,25 @@ impl Conv {
 }
 
 /// Whether `long double` is the 80-bit extended type of x87 in RYVEX, as
-/// in the C convention of the target: x86-64 and i686 Linux (see the
-/// module). macOS on x86-64 has it too in C, where RYVEX keeps the 64-bit
-/// `double` (see [`long_double_refused`]).
+/// in the C convention of the target: x86-64 and i686 Linux, but Android
+/// (see the module). macOS on x86-64 has it too in C, where RYVEX keeps the
+/// 64-bit `double` (see [`long_double_refused`]).
 pub fn x87_long_double(target: Target) -> bool {
-    matches!((target.arch, target.os), (Arch::X86_64 | Arch::I686, Os::Linux))
+    matches!((target.arch, target.os), (Arch::X86_64 | Arch::I686, Os::Linux)) && !target.is_android()
+}
+
+/// Whether `long double` is the binary128 of IEEE 754 on a target: where
+/// its C convention has it ([`Conv::quad_long_double`]), and on x86-64
+/// Android, whose System V convention passes it whole in a register of SSE
+/// (its classes are SSE and SSEUP), as a vector of 16 bytes ([`sysv_quad`]).
+pub fn binary128_long_double(target: Target) -> bool {
+    Conv::of(target).is_some_and(Conv::quad_long_double) || target.arch == Arch::X86_64 && target.is_android()
+}
+
+/// System V with a binary128 `long double` (x86-64 Android): one whole in
+/// a register of SSE, as a vector of 16 bytes ([`quad_members`]).
+pub fn sysv_quad(conv: Conv, types: &Types) -> bool {
+    conv == Conv::SysV && types.quad && !types.x87
 }
 
 /// Why a `long double` does not cross a call as the C convention of a
@@ -1046,7 +1063,8 @@ pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
     if matches!(conv, Conv::Aapcs64 | Conv::SysV) && t.vector().is_some() {
         return usize::from(types.size(t) == 16);
     }
-    if conv != Conv::Aapcs64 || !types.quad {
+    let sysv = sysv_quad(conv, types);
+    if conv != Conv::Aapcs64 && !sysv || !types.quad {
         return 0;
     }
     if types.is_quad(t) {
@@ -1059,8 +1077,11 @@ pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
     if leaves(t, 0, types, &mut ls).is_none() {
         return 0;
     }
+    // x86-64 Android: a structure of one (SSE and SSEUP) in one register,
+    // a larger one in memory (the class MEMORY).
+    let most = if sysv { 1 } else { 4 };
     match count(t, types) {
-        Some(n) if (1..=4).contains(&n) && types.size(t) == 16 * n => n as usize,
+        Some(n) if (1..=most).contains(&n) && types.size(t) == 16 * n => n as usize,
         _ => 0,
     }
 }
@@ -1074,6 +1095,7 @@ pub fn quad_members(t: &Type, conv: Conv, types: &Types) -> usize {
 /// on AArch64 Linux and x86-64 ([`quad_members`]). Nothing on the other
 /// targets.
 pub fn quads(params: &[Type], ret: &Type, sig: &Sig, conv: Conv, types: &Types) -> (Vec<u32>, bool) {
+    // (x86-64 Android has its binary128 `long double` there too.)
     if !matches!(conv, Conv::Aapcs64 | Conv::SysV) {
         return (vec![], false);
     }
@@ -1082,7 +1104,10 @@ pub fn quads(params: &[Type], ret: &Type, sig: &Sig, conv: Conv, types: &Types) 
     for (i, (p, c)) in params.iter().zip(&sig.params).enumerate() {
         at += sig.pads[i].len();
         let n = quad_members(p, conv, types);
-        out.extend((0..n).map(|k| (at + 2 * k) as u32));
+        // Where the values are put in another order (x86-64), the place
+        // of the first half there; the second follows it.
+        let place = |k: usize| sig.order.get(k).copied().unwrap_or(k) as u32;
+        out.extend((0..n).map(|k| place(at + 2 * k)));
         at += match c {
             Class::Ignore => 0,
             Class::Pieces(ps) => ps.len(),
@@ -1159,6 +1184,17 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
                 n => (Class::Pieces((0..2 * n).map(|i| (T::F64, i * 8)).collect()), None),
             },
             Conv::Ilp32d | Conv::S390x => (Class::Indirect, None),
+            // x86-64 Android: a structure of one in a register of SSE, a
+            // larger one of the class MEMORY (whole on the stack as an
+            // argument, returned through the address the caller gives).
+            Conv::SysV => match quad_members(t, conv, types) {
+                1 => (Class::Pieces(vec![(T::F64, 0), (T::F64, 8)]), None),
+                _ if size > 16 => (Class::Indirect, None),
+                _ => (
+                    Class::Indirect,
+                    Some("a structure of 16 bytes with a long double of 128 bits and another member passed or returned by value".into()),
+                ),
+            },
             _ => {
                 (Class::Indirect, Some("a structure with a long double of 128 bits passed or returned by value".into()))
             }
@@ -1680,14 +1716,16 @@ fn vector(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<Str
 /// The class of a `long double` of 128 bits: its two doublewords, in the
 /// order of memory, in integer registers on RISC-V 64 and LoongArch, in
 /// float registers on MIPS and SPARC64 but among variable arguments, in
-/// one vector register on AArch64 (see [`quads`]); by the address of a
-/// copy on RISC-V 32, as every scalar of more than 8 bytes, and on s390x,
-/// as an `__int128`, and returned in memory.
+/// one vector register on AArch64 and in one register of SSE on x86-64
+/// Android (see [`quads`]); by the address of a copy on RISC-V 32, as
+/// every scalar of more than 8 bytes, and on s390x, as an `__int128`, and
+/// returned in memory.
 fn quad(conv: Conv, pass: Pass) -> (Class, Option<String>) {
     if matches!(conv, Conv::Ilp32d | Conv::S390x) {
         return (Class::Indirect, None);
     }
-    let floats = matches!(conv, Conv::N64 | Conv::V9) && pass != Pass::Variable || conv == Conv::Aapcs64;
+    let floats =
+        matches!(conv, Conv::N64 | Conv::V9) && pass != Pass::Variable || matches!(conv, Conv::Aapcs64 | Conv::SysV);
     let t = if floats { T::F64 } else { T::I64 };
     (Class::Pieces(vec![(t, 0), (t, 8)]), None)
 }
@@ -1812,8 +1850,9 @@ fn signature_of(params: &[Type], ret: &Type, conv: Conv, types: &Types, named: O
         let (mut c, mut w) = classify(p, conv, types, Pass::Named);
         // x86-64: a structure of the class MEMORY, or one whose pieces do
         // not all find a register of their kinds, whole on the stack (at a
-        // multiple of 16 bytes when it is aligned to 16).
-        if conv == Conv::SysV && types.align(p) <= 16 && p.is_record() {
+        // multiple of 16 bytes when it is aligned to 16). A structure of a
+        // binary128 `long double` takes one register of SSE (below).
+        if conv == Conv::SysV && types.align(p) <= 16 && p.is_record() && quad_members(p, conv, types) == 0 {
             let whole = match &c {
                 Class::Indirect => true,
                 Class::Pieces(pieces) => {
@@ -3262,7 +3301,8 @@ impl Slots {
     /// double` of 128 bits (one, or a homogeneous aggregate of them): a
     /// vector register each, both halves in it, when enough are left; else
     /// the stack from a multiple of 16 bytes, and no later float takes a
-    /// register. x86-64: those of a vector of 16 bytes (`n` is 1), so.
+    /// register. x86-64: those of a vector of 16 bytes, or of a `long
+    /// double` of 128 bits on Android (`n` is 1), so.
     pub fn quads(&mut self, n: usize) -> Vec<[Slot; 2]> {
         let fprs = arg_regs(self.conv).1;
         if self.fprs + n <= fprs {
@@ -3315,7 +3355,8 @@ pub fn variadic_params(conv: Conv) -> Vec<T> {
 /// The values of the IR of a float register among [`variadic_params`]: 2
 /// on AArch64 Linux, whose vector registers hold a `long double` of 128
 /// bits whole, and on x86-64, whose registers of SSE hold a vector of 16
-/// bytes whole (the parameters are [`ryvex_ir::Function::quads`]), else 1.
+/// bytes whole, or a `long double` of 128 bits on Android (the parameters
+/// are [`ryvex_ir::Function::quads`]), else 1.
 pub fn fpr_halves(conv: Conv) -> usize {
     if matches!(conv, Conv::Aapcs64 | Conv::SysV) { 2 } else { 1 }
 }
