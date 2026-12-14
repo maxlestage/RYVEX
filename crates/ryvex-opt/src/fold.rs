@@ -160,7 +160,98 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
             int_const(f, c).map(|x| Simple::Value(if x != 0 { a } else { b }))
         }
         Inst::Cast(op, a) => simplify_cast(f, op, a, ty),
+        Inst::VExtract(a, k) => simplify_extract(f, a, k, ty),
+        Inst::VInsert(w, x, k) => {
+            if let Some(a) = rebuilt(f, v) {
+                return Some(Simple::Value(a));
+            }
+            let lane = ty.lane()?;
+            // A constant put in a constant; the same value in every lane.
+            if let (Inst::VConst(bytes), Some(bits)) = (f.inst(w), const_bits(f, x)) {
+                let mut bytes = *bytes;
+                ryvex_ir::vector::set_lane_bits(&mut bytes, lane, k as u32, bits);
+                return Some(Simple::Inst(Inst::VConst(bytes)));
+            }
+            splatted(f, v).map(|x| Simple::Inst(Inst::VSplat(x)))
+        }
+        Inst::VSplat(x) => {
+            let (lane, bits) = (ty.lane()?, const_bits(f, x)?);
+            let all = ryvex_ir::vector::from_lanes(lane, (0..lane.count()).map(|_| bits));
+            Some(Simple::Inst(Inst::VConst(all.to_le_bytes())))
+        }
+        Inst::VShuffle(a, b, picks) => {
+            let n = ty.lane()?.count() as usize;
+            if (0..n).all(|i| picks[i] as usize == i) {
+                Some(Simple::Value(a))
+            } else if (0..n).all(|i| picks[i] as usize == n + i) {
+                Some(Simple::Value(b))
+            } else {
+                None
+            }
+        }
         _ => None,
+    }
+}
+
+/// A lane of a vector known where it is made: the value put there, that
+/// of a constant, of a splat.
+fn simplify_extract(f: &Function, a: Value, k: u8, ty: Type) -> Option<Simple> {
+    match *f.inst(a) {
+        Inst::VInsert(_, x, j) if j == k => Some(Simple::Value(x)),
+        Inst::VInsert(w, _, _) => Some(Simple::Inst(Inst::VExtract(w, k))),
+        Inst::VSplat(x) => Some(Simple::Value(x)),
+        Inst::VConst(bytes) => {
+            let lane = f.ty(a)?.lane()?;
+            let bits = ryvex_ir::vector::lane_bits(&bytes, lane, k as u32);
+            (!(ty.is_float() && float_of(ty, bits).is_nan())).then_some(Simple::Const(bits))
+        }
+        _ => None,
+    }
+}
+
+/// A chain of `vinsert` that puts one value in every lane: that value.
+fn splatted(f: &Function, v: Value) -> Option<Value> {
+    let n = f.ty(v)?.lane()?.count() as usize;
+    let mut set = vec![false; n];
+    let mut value = None;
+    let mut cur = v;
+    while let Inst::VInsert(w, x, k) = *f.inst(cur) {
+        if !set[k as usize] {
+            if value.is_some_and(|y| y != x) {
+                return None;
+            }
+            value = Some(x);
+            set[k as usize] = true;
+        }
+        cur = w;
+    }
+    set.iter().all(|&s| s).then_some(value?)
+}
+
+/// A chain of `vinsert` that puts back each lane of one vector, in its
+/// place (over zeros, or over the vector itself): that vector.
+fn rebuilt(f: &Function, v: Value) -> Option<Value> {
+    let ty = f.ty(v)?;
+    let n = ty.lane()?.count() as usize;
+    let mut set = vec![false; n];
+    let mut source = None;
+    let mut cur = v;
+    loop {
+        match *f.inst(cur) {
+            Inst::VInsert(w, x, k) => {
+                if !set[k as usize] {
+                    let Inst::VExtract(a, j) = *f.inst(x) else { return None };
+                    if j != k || f.ty(a) != Some(ty) || source.is_some_and(|s| s != a) {
+                        return None;
+                    }
+                    source = Some(a);
+                    set[k as usize] = true;
+                }
+                cur = w;
+            }
+            _ if Some(cur) == source => return source,
+            _ => return set.iter().all(|&s| s).then_some(source?),
+        }
     }
 }
 

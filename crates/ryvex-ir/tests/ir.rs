@@ -703,3 +703,99 @@ fn the_arguments_on_the_stack_have_an_address() {
         assert!(verify::module(&wrong).is_err(), "{why}");
     }
 }
+
+const VECTORS: &str = include_str!("vectors.ry-ir");
+
+/// The vectors of 16 bytes: the text and the binary form keep them, and a
+/// program computes the same lane by lane ([`vector::scalarize`]), with
+/// the operations a backend lacks expanded ([`vector::expand`]), and on a
+/// big-endian target, where only the bitcasts and memory differ.
+#[test]
+fn vectors_compute_the_same_lane_by_lane() {
+    let m = parse::module(VECTORS).unwrap();
+    verify::module(&m).unwrap();
+    let text = m.to_string();
+    assert!(text.contains("vconst [0.5, -1.25, 3.0, 10000000000.0]"), "{text}");
+    assert!(text.contains("vshuffle v27, v27, [7, 6, 5, 4, 8, 9, 15, 0]"), "{text}");
+    let again = parse::module(&text).unwrap();
+    assert_eq!(m, again);
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap(), m);
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let want = interp::run_in(order, &m, "main", &[], 1_000_000).unwrap().code;
+        // Without vectors at all: @sum32 takes one, so it is inlined by
+        // hand into a function of four i32.
+        let mut scalar = m.clone();
+        let sum = scalar.functions.iter().position(|f| f.name == "sum32").unwrap();
+        scalar.functions.remove(sum);
+        let main = scalar.functions.iter_mut().find(|f| f.name == "main").unwrap();
+        let err = vector::scalarize(main).unwrap_err();
+        assert!(err.message.contains("passed to a call"), "{err}");
+        let mut expanded = m.clone();
+        for f in &mut expanded.functions {
+            vector::expand(f, &|_, _, _| false);
+            verify::function(f).unwrap();
+        }
+        assert_eq!(interp::run_in(order, &expanded, "main", &[], 1_000_000).unwrap().code, want);
+        assert!(vector::scalarize(&m.functions[1]).unwrap_err().message.contains("parameter"));
+    }
+}
+
+/// A loop of vectors without calls: every vector value is gone once
+/// scalarized, and the result is the same in both byte orders.
+#[test]
+fn vector_loops_are_scalarized() {
+    let text = "
+data @ints align 16 = \"\\x01\\x00\\x00\\x00\\xfe\\xff\\xff\\xff\\x03\\x00\\x00\\x00\\x80\\x00\\x00\\x80\"
+
+export fn @main() -> i64 {
+b0:
+  v0:ptr = addr @ints
+  v1:i32x4 = load v0
+  v2:i64 = iconst 0
+  v3:i32 = iconst 2
+  v4:f32x4 = vconst [1.5, 2.0, -3.0, NaN]
+  v29:i64 = iconst 1
+  v30:i64 = iconst 12
+  jump b1
+b1:
+  v5:i32x4 = phi [b0: v1], [b1: v9]
+  v6:i64 = phi [b0: v2], [b1: v20]
+  v21:i64 = phi [b0: v2], [b1: v22]
+  v7:i32x4 = vshl v5, v3
+  v8:i32x4 = vicmp sgt v7, v5
+  v9:i32x4 = vsub v7, v8
+  v10:i64x2 = bitcast v9
+  v11:i64 = vextract v10, 0
+  v12:i16x8 = bitcast v9
+  v13:i16 = vextract v12, 3
+  v14:i64 = zext v13
+  v15:i64 = add v11, v14
+  v16:i64 = add v6, v15
+  v17:i32x4 = fptosi v4
+  v18:i32 = vextract v17, 1
+  v19:i64 = sext v18
+  v20:i64 = add v16, v19
+  v22:i64 = add v21, v29
+  v23:i8 = icmp ult v22, v30
+  br v23, b1, b2
+b2:
+  v25:f32 = vextract v4, 3
+  v26:i32 = bitcast v25
+  v27:i64 = zext v26
+  v28:i64 = add v20, v27
+  ret v28
+}
+";
+    let text = text.replace("NaN", "2143289345");
+    let m = parse::module(&text).unwrap();
+    verify::module(&m).unwrap();
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let want = interp::run_in(order, &m, "main", &[], 1_000_000).unwrap();
+        let mut s = m.clone();
+        s.functions[0] = vector::scalarize(&m.functions[0]).unwrap();
+        verify::module(&s).unwrap();
+        assert!(!vector::has_vectors(&s.functions[0]), "{}", s.functions[0]);
+        let got = interp::run_in(order, &s, "main", &[], 1_000_000).unwrap();
+        assert_eq!(got.code, want.code, "{order:?}");
+    }
+}

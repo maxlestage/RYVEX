@@ -157,14 +157,14 @@ impl RegInfo for Regs {
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
             Class::Int => &INT_REGS,
-            Class::Float => &FLOAT_REGS,
+            Class::Float | Class::Vector => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [T5, T6],
-            Class::Float => [F0 + 30, F0 + 31],
+            Class::Float | Class::Vector => [F0 + 30, F0 + 31],
         }
     }
 
@@ -193,6 +193,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// and an `lw`, as on RISC-V 64. The other addresses are relative to the
 /// instruction in every model, and calls are `R_RISCV_CALL_PLT`.
 fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
+    let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for RISC-V 32", f.name)));
     }
@@ -288,21 +289,25 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
     }
 }
 
-/// The functions of [`ryvex_codegen::int64`] a function calls.
+/// The functions of [`ryvex_codegen::int64`] a function calls, those of
+/// the lanes of its vectors too, which are computed lane by lane.
 fn helpers_of(f: &Function, needed: &mut Vec<Helper>) {
+    let scalar = |t: Type| t.lane().map_or(t, |l| l.ty());
     for d in &f.insts {
-        let h =
-            match &d.inst {
-                I::Bin(BinOp::SDiv | BinOp::SRem, ..) if d.ty == Some(Type::I64) => Helper::SDivMod,
-                I::Bin(BinOp::UDiv | BinOp::URem, ..) if d.ty == Some(Type::I64) => Helper::UDivMod,
-                I::Cast(CastOp::SIToF | CastOp::UIToF, a) if f.value_type(*a) == Type::I64 => {
-                    if d.ty == Some(Type::F32) { Helper::ToF32 } else { Helper::ToF64 }
-                }
-                I::Cast(CastOp::FToSI | CastOp::FToUI, _) if matches!(d.ty, Some(Type::I64 | Type::Ptr)) => {
-                    Helper::FromF64
-                }
-                _ => continue,
-            };
+        let ty = d.ty.map(scalar);
+        let h = match &d.inst {
+            I::Bin(BinOp::SDiv | BinOp::SRem, ..) | I::VBin(BinOp::SDiv | BinOp::SRem, ..) if ty == Some(Type::I64) => {
+                Helper::SDivMod
+            }
+            I::Bin(BinOp::UDiv | BinOp::URem, ..) | I::VBin(BinOp::UDiv | BinOp::URem, ..) if ty == Some(Type::I64) => {
+                Helper::UDivMod
+            }
+            I::Cast(CastOp::SIToF | CastOp::UIToF, a) if scalar(f.value_type(*a)) == Type::I64 => {
+                if ty == Some(Type::F32) { Helper::ToF32 } else { Helper::ToF64 }
+            }
+            I::Cast(CastOp::FToSI | CastOp::FToUI, _) if matches!(ty, Some(Type::I64 | Type::Ptr)) => Helper::FromF64,
+            _ => continue,
+        };
         if !needed.contains(&h) {
             needed.push(h);
         }

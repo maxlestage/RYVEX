@@ -433,11 +433,68 @@ impl Checker<'_> {
             Inst::Bin(op, a, b) => {
                 let (ta, tb, t) = (self.ty(*a)?, self.ty(*b)?, self.ty(v)?);
                 want(ta == tb && ta == t, "operands and result of different types")?;
+                want(!t.is_vector(), "an operation of scalars on vectors")?;
                 want(op.is_float() == t.is_float(), "integer operation on floats, or the reverse")
             }
             Inst::Unary(op, a) => {
                 let (ta, t) = (self.ty(*a)?, self.ty(v)?);
-                want(ta == t && matches!(op, UnOp::FNeg | UnOp::FSqrt) == t.is_float(), "bad unary operation")
+                want(
+                    ta == t && !t.is_vector() && matches!(op, UnOp::FNeg | UnOp::FSqrt) == t.is_float(),
+                    "bad unary operation",
+                )
+            }
+            Inst::VConst(_) => want(ty.is_some_and(Type::is_vector), "vconst gives a vector"),
+            Inst::VBin(op, a, b) => {
+                let (ta, tb, t) = (self.ty(*a)?, self.ty(*b)?, self.ty(v)?);
+                let Some(lane) = t.lane() else { return self.err(format!("{v}: v{op} gives a vector")) };
+                let shift = matches!(op, BinOp::Shl | BinOp::LShr | BinOp::AShr);
+                want(ta == t && (if shift { tb == Type::I32 } else { tb == t }), "bad operands of a vector operation")?;
+                let ok = match op {
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor => !lane.is_float(),
+                    BinOp::Shl | BinOp::LShr | BinOp::AShr => !lane.is_float(),
+                    BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv => lane.is_float(),
+                    BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem => false,
+                };
+                want(ok, &format!("v{op} on lanes of {lane:?}"))
+            }
+            Inst::VIcmp(_, a, b) | Inst::VFcmp(_, a, b) => {
+                let (ta, tb) = (self.ty(*a)?, self.ty(*b)?);
+                let float = matches!(f.inst(v), Inst::VFcmp(..));
+                let lane = ta.lane().filter(|l| l.is_float() == float && ta == tb);
+                want(
+                    lane.is_some_and(|l| ty == Some(Type::Vector(l.int()))),
+                    "bad comparison of vectors: two vectors, a vector of integer lanes of their width",
+                )
+            }
+            Inst::VSplat(a) => {
+                let ta = self.ty(*a)?;
+                want(ty.and_then(Type::lane).is_some_and(|l| l.ty() == ta), "vsplat of a scalar of another type")
+            }
+            Inst::VExtract(a, n) => {
+                let ta = self.ty(*a)?;
+                want(
+                    ta.lane().is_some_and(|l| (*n as u32) < l.count() && ty == Some(l.ty())),
+                    "bad vextract: a lane of a vector",
+                )
+            }
+            Inst::VInsert(a, x, n) => {
+                let (ta, tx) = (self.ty(*a)?, self.ty(*x)?);
+                want(
+                    ta.lane().is_some_and(|l| (*n as u32) < l.count() && tx == l.ty() && ty == Some(ta)),
+                    "bad vinsert: a scalar into a lane of a vector",
+                )
+            }
+            Inst::VShuffle(a, b, picks) => {
+                let (ta, tb) = (self.ty(*a)?, self.ty(*b)?);
+                let lanes = ta.lane().map_or(0, Lane::count) as usize;
+                want(
+                    ta.is_vector()
+                        && ta == tb
+                        && ty == Some(ta)
+                        && picks[..lanes].iter().all(|&k| (k as usize) < 2 * lanes)
+                        && picks[lanes..].iter().all(|&k| k == 0),
+                    "bad vshuffle: two vectors of one type, lanes of either",
+                )
             }
             Inst::Icmp(_, a, b) => {
                 let (ta, tb) = (self.ty(*a)?, self.ty(*b)?);
@@ -452,9 +509,15 @@ impl Checker<'_> {
                 let ok = match op {
                     CastOp::Zext | CastOp::Sext => from.is_int() && to.is_int() && to.bits() > from.bits(),
                     CastOp::Trunc => from.is_int() && to.is_int() && to.bits() < from.bits(),
-                    CastOp::Bitcast => from.bits() == to.bits() && from != to,
-                    CastOp::FToSI | CastOp::FToUI => from.is_float() && to.is_int(),
-                    CastOp::SIToF | CastOp::UIToF => from.is_int() && to.is_float(),
+                    CastOp::Bitcast => from.bits() == to.bits() && from != to && from.is_vector() == to.is_vector(),
+                    CastOp::FToSI | CastOp::FToUI => match (from.lane(), to.lane()) {
+                        (Some(x), Some(y)) => x.is_float() && y == x.int(),
+                        _ => from.is_float() && to.is_int(),
+                    },
+                    CastOp::SIToF | CastOp::UIToF => match (from.lane(), to.lane()) {
+                        (Some(x), Some(y)) => y.is_float() && x == y.int(),
+                        _ => from.is_int() && to.is_float(),
+                    },
                     CastOp::FExt => from == Type::F32 && to == Type::F64,
                     CastOp::FTrunc => from == Type::F64 && to == Type::F32,
                 };

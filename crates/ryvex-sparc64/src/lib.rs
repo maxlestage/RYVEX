@@ -114,14 +114,14 @@ impl RegInfo for Regs {
         match class {
             Class::Int if self.got => &INT_REGS_GOT,
             Class::Int => &INT_REGS,
-            Class::Float => &FLOAT_REGS,
+            Class::Float | Class::Vector => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [G4, G5],
-            Class::Float => [D0 + LATE_FLOAT_ARG as u8, D0 + LATE_FLOAT_ARG as u8 + 1],
+            Class::Float | Class::Vector => [D0 + LATE_FLOAT_ARG as u8, D0 + LATE_FLOAT_ARG as u8 + 1],
         }
     }
 
@@ -174,6 +174,7 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// the function keeps in `%l7`, computed after the `save`
 /// ([`Asm::got_pointer`]); calls go through the PLT (`R_SPARC_WPLT30`).
 fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
     }

@@ -227,6 +227,7 @@ fn c_type(t: Type) -> &'static str {
         Type::F32 => "float",
         Type::F64 => "double",
         Type::Ptr => "void *",
+        Type::Vector(_) => unreachable!("no vector in these tests"),
     }
 }
 

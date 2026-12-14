@@ -111,14 +111,14 @@ impl RegInfo for Regs {
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
             Class::Int => &INT_REGS,
-            Class::Float => &FLOAT_REGS,
+            Class::Float | Class::Vector => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [T2, T3],
-            Class::Float => [F0 + 20, F0 + 21],
+            Class::Float | Class::Vector => [F0 + 20, F0 + 21],
         }
     }
 
@@ -201,6 +201,7 @@ fn compile(
     pic: bool,
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for MIPS64",

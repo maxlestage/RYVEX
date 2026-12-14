@@ -410,6 +410,28 @@ fn xdata(
 
 /// Compiles one function with the convention of Windows; gives with it the
 /// data object of its unwinding information.
+/// Refuses a vector of the IR passed to a function of another module that
+/// takes variable arguments: those go in x0 to x7 and in words of the
+/// stack ([`lower::classify_windows`]), which do not hold a vector whole.
+/// Any other call passes vectors as AAPCS64 does, in v0 to v7.
+fn refuse_variable_vectors(f: &Function, conv: Conv) -> Result<()> {
+    let Conv::Windows { defined, variadic } = conv else { return Ok(()) };
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        if let ryvex_ir::Inst::Call(name, args, _) = f.inst(v)
+            && !defined(name)
+            && variadic(name).is_some()
+            && (args.iter().any(|&a| f.value_type(a).is_vector()) || f.ty(v).is_some_and(|t| t.is_vector()))
+        {
+            return Err(Error(format!(
+                "@{}: a vector of the IR passed to @{name}, which takes variable arguments, is not compiled \
+                 for Windows on ARM64",
+                f.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunction, Data)> {
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for AArch64", f.name)));
@@ -431,6 +453,8 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     };
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "Windows on ARM64")?;
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
+    refuse_variable_vectors(f, conv)?;
+    let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);

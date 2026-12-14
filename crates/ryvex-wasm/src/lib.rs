@@ -87,6 +87,7 @@ pub fn valtype(t: Type) -> ValType {
         Type::I64 => ValType::I64,
         Type::F32 => ValType::F32,
         Type::F64 => ValType::F64,
+        Type::Vector(_) => unreachable!("vectors are scalarized before"),
     }
 }
 
@@ -329,11 +330,18 @@ pub fn compile_functions(m: &Module) -> Result<Vec<CompiledFunction>> {
     bodies(&module)
 }
 
-/// The module with the memory functions it calls, verified.
+/// The module with the memory functions it calls, verified, its vectors
+/// computed lane by lane (WebAssembly has vectors of its own, which RYVEX
+/// does not use).
 fn prepare(m: &Module) -> Result<Module> {
     let mut module = m.clone();
     ryvex_codegen::runtime::link_into(&mut module)?;
     ryvex_ir::verify::module(&module)?;
+    for f in &mut module.functions {
+        if let std::borrow::Cow::Owned(g) = ryvex_codegen::prepare::without_vectors(f)? {
+            *f = g;
+        }
+    }
     Ok(module)
 }
 

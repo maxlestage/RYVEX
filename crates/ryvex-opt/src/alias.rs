@@ -396,9 +396,18 @@ impl Analysis {
                 | Inst::Debug(..)
                 | Inst::Store(..)
                 | Inst::StackRestore(_)
-                | Inst::RetExtra(..) => Pts::default(),
-                // Computed from the operands.
+                | Inst::RetExtra(..)
+                | Inst::VConst(_)
+                | Inst::VIcmp(..)
+                | Inst::VFcmp(..) => Pts::default(),
+                // Computed from the operands: a vector may carry the bits of
+                // an address in a lane.
                 Inst::Call(..)
+                | Inst::VBin(..)
+                | Inst::VSplat(_)
+                | Inst::VExtract(..)
+                | Inst::VInsert(..)
+                | Inst::VShuffle(..)
                 | Inst::Bin(..)
                 | Inst::Unary(..)
                 | Inst::Cast(..)

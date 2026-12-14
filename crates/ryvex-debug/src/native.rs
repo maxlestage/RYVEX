@@ -67,6 +67,9 @@ impl Places<'_> {
             Origin::Term(b) => Some(Place::Term(b)),
             // The arguments are read at the start of the entry block, and
             // phis are copied in the predecessors: neither has code of its own.
+            // An instruction the backend added (the lanes of an operation on
+            // vectors it made one by one) has no line of its own.
+            Origin::Inst(v) if v.index() >= f.insts.len() => None,
             Origin::Inst(v) if matches!(f.inst(v), I::Phi(_) | I::Param(_)) => None,
             Origin::Inst(v) => Some(Place::Inst(self.block_of.get(v.index()).copied().flatten()?, v)),
         }
@@ -156,6 +159,8 @@ fn base_type(ty: Type, address_size: u8) -> BaseType {
         Type::F32 => (4, dwarf::DW_ATE_FLOAT),
         Type::F64 => (8, dwarf::DW_ATE_FLOAT),
         Type::Ptr => (address_size, dwarf::DW_ATE_UNSIGNED),
+        // The bytes of a vector, as a debugger shows an integer of 16.
+        Type::Vector(_) => (16, dwarf::DW_ATE_UNSIGNED),
     };
     BaseType { name: ty.to_string(), size, encoding }
 }

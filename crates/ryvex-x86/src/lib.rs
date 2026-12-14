@@ -122,14 +122,14 @@ impl RegInfo for Regs {
             Class::Int if self.got => &INT_REGS_GOT,
             Class::Int if self.frame_pointer => &INT_REGS[..4],
             Class::Int => &INT_REGS,
-            Class::Float => &FLOAT_REGS,
+            Class::Float | Class::Vector => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [ESI, EDI],
-            Class::Float => [XMM0 + 6, XMM0 + 7],
+            Class::Float | Class::Vector => [XMM0 + 6, XMM0 + 7],
         }
     }
 
@@ -163,6 +163,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// go through the PLT (`R_386_PLT32`), whose entries in a module of
 /// position read the global offset table from ebx too.
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
     }

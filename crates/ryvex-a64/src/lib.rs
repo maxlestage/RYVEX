@@ -28,6 +28,8 @@ pub struct A64;
 pub(crate) struct Regs;
 
 const INT_REGS: [u8; 25] = [9, 10, 11, 12, 13, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+/// Vectors: not v8 to v15, of which a call keeps only the low 64 bits.
+const VECTOR_REGS: [u8; 22] = [32, 33, 34, 35, 36, 37, 38, 39, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61];
 const FLOAT_REGS: [u8; 30] = [
     32, 33, 34, 35, 36, 37, 38, 39, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 40, 41, 42, 43, 44, 45, 46,
     47,
@@ -40,21 +42,28 @@ impl RegInfo for Regs {
         match class {
             Class::Int => &INT_REGS,
             Class::Float => &FLOAT_REGS,
+            Class::Vector => &VECTOR_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [IP0, IP1],
-            Class::Float => [V0 + 30, V0 + 31],
+            Class::Float | Class::Vector => [V0 + 30, V0 + 31],
         }
     }
 
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        if class == Class::Vector {
+            return Inst::StoreFrameV { src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
+        }
         Inst::StoreFrame { float: class == Class::Float, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
     }
 
     fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        if class == Class::Vector {
+            return Inst::LoadFrameV { dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
+        }
         Inst::LoadFrame { float: class == Class::Float, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
     }
 }
@@ -97,6 +106,7 @@ fn compile_function_unwind(
     }
     ryvex_codegen::results::refuse(f, "AArch64", |types, _| lower::result_regs(types).is_some())?;
     ryvex_codegen::prepare::refuse_stack_args(f, "AArch64 (Linux and macOS)", 0)?;
+    let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, conv);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {

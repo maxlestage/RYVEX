@@ -67,14 +67,14 @@ impl RegInfo for Regs {
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
             Class::Int => &INT_REGS,
-            Class::Float => &FLOAT_REGS,
+            Class::Float | Class::Vector => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [T5, T6],
-            Class::Float => [F0 + 30, F0 + 31],
+            Class::Float | Class::Vector => [F0 + 30, F0 + 31],
         }
     }
 
@@ -107,6 +107,7 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// The address of a symbol for which `got` is true is read from the global
 /// offset table (position-independent code, see [`ryvex_codegen::pic`]).
 fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for RISC-V",

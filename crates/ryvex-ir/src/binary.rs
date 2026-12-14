@@ -65,7 +65,7 @@ impl Writer {
     }
 
     fn ty(&mut self, t: Type) {
-        self.u8(Type::ALL.iter().position(|&x| x == t).expect("every type is in ALL") as u8);
+        self.u8(t.index());
     }
 
     pub fn opt_ty(&mut self, t: Option<Type>) {
@@ -175,12 +175,12 @@ impl<'a> Reader<'a> {
     }
 
     fn ty(&mut self) -> Result<Type> {
-        Type::ALL.get(self.u8()? as usize).copied().ok_or_else(bad)
+        Type::from_index(self.u8()?).ok_or_else(bad)
     }
 
     fn opt_ty(&mut self) -> Result<Option<Type>> {
         let b = self.u8()?;
-        if b == 0xff { Ok(None) } else { Type::ALL.get(b as usize).copied().map(Some).ok_or_else(bad) }
+        if b == 0xff { Ok(None) } else { Type::from_index(b).map(Some).ok_or_else(bad) }
     }
 
     fn types(&mut self) -> Result<Vec<Type>> {
@@ -396,6 +396,49 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             w.u8(26);
             w.value(*level);
         }
+        Inst::VConst(bytes) => {
+            w.u8(29);
+            w.raw(bytes);
+        }
+        Inst::VBin(op, a, b) => {
+            w.u8(30);
+            w.u8(index_of(BinOp::ALL, op));
+            w.value(*a);
+            w.value(*b);
+        }
+        Inst::VIcmp(c, a, b) => {
+            w.u8(31);
+            w.u8(index_of(ICond::ALL, c));
+            w.value(*a);
+            w.value(*b);
+        }
+        Inst::VFcmp(c, a, b) => {
+            w.u8(32);
+            w.u8(index_of(FCond::ALL, c));
+            w.value(*a);
+            w.value(*b);
+        }
+        Inst::VSplat(a) => {
+            w.u8(33);
+            w.value(*a);
+        }
+        Inst::VExtract(a, n) => {
+            w.u8(34);
+            w.value(*a);
+            w.u8(*n);
+        }
+        Inst::VInsert(a, x, n) => {
+            w.u8(35);
+            w.value(*a);
+            w.value(*x);
+            w.u8(*n);
+        }
+        Inst::VShuffle(a, b, picks) => {
+            w.u8(36);
+            w.value(*a);
+            w.value(*b);
+            w.raw(picks);
+        }
         Inst::Debug(var, what) => {
             w.u8(27);
             w.uint(*var as u64);
@@ -494,6 +537,14 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
             };
             Inst::Debug(var, what)
         }
+        29 => Inst::VConst(r.raw()?.try_into().map_err(|_| bad())?),
+        30 => Inst::VBin(r.named(BinOp::ALL)?, r.value()?, r.value()?),
+        31 => Inst::VIcmp(r.named(ICond::ALL)?, r.value()?, r.value()?),
+        32 => Inst::VFcmp(r.named(FCond::ALL)?, r.value()?, r.value()?),
+        33 => Inst::VSplat(r.value()?),
+        34 => Inst::VExtract(r.value()?, r.u8()?),
+        35 => Inst::VInsert(r.value()?, r.value()?, r.u8()?),
+        36 => Inst::VShuffle(r.value()?, r.value()?, r.raw()?.try_into().map_err(|_| bad())?),
         _ => return Err(bad()),
     })
 }

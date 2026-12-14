@@ -338,6 +338,15 @@ fn find_site(
     None
 }
 
+/// The type of vector a slot is read or written with whole, if any.
+fn vector_access(f: &Function, slot: Value) -> Option<Type> {
+    f.blocks.iter().flat_map(|b| &b.insts).find_map(|&v| match *f.inst(v) {
+        Inst::Load(a, 0) if a == slot => f.ty(v).filter(|t| t.is_vector()),
+        Inst::Store(x, a, 0) if a == slot => f.ty(x).filter(|t| t.is_vector()),
+        _ => None,
+    })
+}
+
 /// Stores of zeros over `size` bytes at `slot`, in pieces as wide as the
 /// alignment allows; the constants they need are added to `consts`.
 fn zero_stores(f: &mut Function, slot: Value, size: u32, align: u32, consts: &mut Vec<Value>) -> Vec<Value> {
@@ -531,7 +540,16 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
                 } else if size <= LOOP_SLOT_BYTES {
                     slots.push(nv);
                     keep = false;
-                    insts.extend(zero_stores(caller, nv, size, align, &mut entry_consts));
+                    match vector_access(callee, v) {
+                        // A vector held whole: one store of zeros of its type,
+                        // which keeps the slot promotable.
+                        Some(t) if t.bytes() == size => {
+                            let z = caller.add_inst(Inst::VConst([0; 16]), Some(t));
+                            entry_consts.push(z);
+                            insts.push(caller.add_inst(Inst::Store(z, nv, 0), None));
+                        }
+                        _ => insts.extend(zero_stores(caller, nv, size, align, &mut entry_consts)),
+                    }
                 }
             }
             if keep {

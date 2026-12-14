@@ -16,11 +16,16 @@ pub const NAMES: Names = Names {
     from_f64: "__ryvex_i686_f64_to_i64",
 };
 
-/// Whether a function divides 64-bit integers.
+/// Whether a function divides 64-bit integers, in the lanes of a vector
+/// too, which are computed lane by lane.
 fn divides(f: &Function) -> bool {
     f.insts.iter().any(|d| {
-        matches!(d.inst, Inst::Bin(BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem, ..))
-            && d.ty == Some(Type::I64)
+        let op = match d.inst {
+            Inst::Bin(op, ..) | Inst::VBin(op, ..) => op,
+            _ => return false,
+        };
+        matches!(op, BinOp::SDiv | BinOp::UDiv | BinOp::SRem | BinOp::URem)
+            && d.ty.map(|t| t.lane().map_or(t, |l| l.ty())) == Some(Type::I64)
     })
 }
 

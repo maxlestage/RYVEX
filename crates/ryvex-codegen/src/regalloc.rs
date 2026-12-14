@@ -68,6 +68,24 @@ impl Debug for Reg {
 pub enum Class {
     Int,
     Float,
+    /// A vector of 16 bytes, in the registers of floats (xmm, v): a backend
+    /// may give it fewer of them (AArch64 keeps only the low halves of
+    /// v8 to v15 across a call). It takes two spill slots, `k` and `k + 1`
+    /// for the slot `k` the backend is given.
+    Vector,
+}
+
+impl Class {
+    /// The registers of floats and of vectors are the same: their values
+    /// in memory share the scratch registers of floats.
+    fn bank(self) -> Class {
+        if self == Class::Vector { Class::Float } else { self }
+    }
+
+    /// The 8-byte spill slots a value of the class takes.
+    fn slots(self) -> u32 {
+        if self == Class::Vector { 2 } else { 1 }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,7 +124,8 @@ pub trait RegInfo {
     type Inst: MachInst;
     /// The registers it may give, in order of preference.
     fn allocatable(&self, class: Class) -> &[u8];
-    /// Two registers per class, never given, for values in memory.
+    /// Two registers per class, never given, for values in memory (those
+    /// of floats for vectors).
     fn scratch(&self, class: Class) -> [u8; 2];
     /// Writes a register to a spill slot.
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Self::Inst;
@@ -417,12 +436,13 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         let c = weight[i.vreg] / (i.end - i.start + 1) as f64;
         if remat[i.vreg].is_some() { c / 2.0 } else { c }
     };
+    let classes = &code.classes;
     let mut to_memory = |v: usize, home: &mut Vec<Home>| {
         if remat[v].is_some() {
             home[v] = Home::Remat;
         } else {
             home[v] = Home::Slot(slots);
-            slots += 1;
+            slots += classes[v].slots();
             spilled += 1;
         }
     };
@@ -563,7 +583,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                             continue;
                         }
                         (Err(v), Err(j)) if let Some(k) = slot(v) => {
-                            let r = info.scratch(class)[0];
+                            let r = info.scratch(class.bank())[0];
                             written |= 1u128 << r;
                             out.push(reload(j, r));
                             out.push(info.spill(r, class, k));
@@ -589,12 +609,14 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             let mut scratch_of: Vec<(usize, u8)> = vec![];
             for class in [Class::Int, Class::Float] {
                 let pool = info.scratch(class);
+                let mem: Vec<(usize, Access)> =
+                    mem.iter().copied().filter(|m| code.classes[m.0].bank() == class).collect();
                 let mut busy = [false; 2];
                 let mut readers = [false; 2];
                 // Read values first, then those only written, which may share a
                 // register with a value only read.
                 for pass in 0..2 {
-                    for &(v, a) in mem.iter().filter(|m| code.classes[m.0] == class) {
+                    for &(v, a) in &mem {
                         if (a == Access::Def) != (pass == 1) {
                             continue;
                         }
@@ -638,7 +660,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                             Reg::phys(scratch_of.iter().find(|x| x.0 == v).expect("given").1)
                         }
                         // Never live: a result nobody reads. Any register of the class will do.
-                        Home::Unset => Reg::phys(info.scratch(code.classes[v])[0]),
+                        Home::Unset => Reg::phys(info.scratch(code.classes[v].bank())[0]),
                     };
                 }
                 if a != Access::Use {

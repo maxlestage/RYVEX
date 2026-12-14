@@ -188,6 +188,34 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Fcmp(c, a, b) => format!("fcmp {c} {a}, {b}"),
         Inst::Cast(op, a) => format!("{op} {a}"),
         Inst::Select(c, a, b) => format!("select {c}, {a}, {b}"),
+        Inst::VConst(bytes) => {
+            let lane = ty.and_then(Type::lane).unwrap_or(Lane::I8);
+            let lanes: Vec<String> = (0..lane.count())
+                .map(|i| {
+                    let bits = vector::lane_bits(bytes, lane, i);
+                    match lane {
+                        Lane::F32 if !f32::from_bits(bits as u32).is_nan() => {
+                            format!("{:?}", f32::from_bits(bits as u32) as f64)
+                        }
+                        Lane::F64 if !f64::from_bits(bits).is_nan() => format!("{:?}", f64::from_bits(bits)),
+                        Lane::F32 | Lane::F64 => format!("{bits}"),
+                        _ => format!("{}", lane.ty().sext(bits)),
+                    }
+                })
+                .collect();
+            format!("vconst [{}]", lanes.join(", "))
+        }
+        Inst::VBin(op, a, b) => format!("v{op} {a}, {b}"),
+        Inst::VIcmp(c, a, b) => format!("vicmp {c} {a}, {b}"),
+        Inst::VFcmp(c, a, b) => format!("vfcmp {c} {a}, {b}"),
+        Inst::VSplat(a) => format!("vsplat {a}"),
+        Inst::VExtract(a, n) => format!("vextract {a}, {n}"),
+        Inst::VInsert(a, x, n) => format!("vinsert {a}, {x}, {n}"),
+        Inst::VShuffle(a, b, k) => {
+            let n = ty.and_then(Type::lane).map_or(16, Lane::count) as usize;
+            let picks: Vec<String> = k[..n].iter().map(|x| x.to_string()).collect();
+            format!("vshuffle {a}, {b}, [{}]", picks.join(", "))
+        }
         Inst::Load(a, o) => format!("load {a}{}", offset(*o)),
         Inst::Store(x, a, o) => format!("store {x}, {a}{}", offset(*o)),
         Inst::Slot { size, align } => format!("slot {size}, {align}"),

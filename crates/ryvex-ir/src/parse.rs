@@ -235,6 +235,12 @@ impl Parser {
         u32::try_from(i).or_else(|_| self.err(format!("{i} is out of range")))
     }
 
+    /// The number of a lane of a vector.
+    fn lane_index(&mut self) -> Result<u8> {
+        let i = self.int()?;
+        u8::try_from(i).ok().filter(|&n| n < 32).map_or_else(|| self.err(format!("lane {i} is out of range")), Ok)
+    }
+
     fn ty(&mut self) -> Result<Type> {
         let w = self.word()?;
         Type::from_name(&w).map_or_else(|| self.err(format!("unknown type {w}")), Ok)
@@ -559,6 +565,10 @@ impl Parser {
         if let Some(c) = CastOp::from_name(&op) {
             return Ok(Inst::Cast(c, self.value()?));
         }
+        if let Some(b) = op.strip_prefix('v').and_then(BinOp::from_name) {
+            let (x, y) = two(self)?;
+            return Ok(Inst::VBin(b, x, y));
+        }
         Ok(match op.as_str() {
             "param" => Inst::Param(self.u32()?),
             "iconst" => {
@@ -588,6 +598,77 @@ impl Parser {
                 let c = FCond::from_name(&w).map_or_else(|| self.err(format!("unknown condition {w}")), Ok)?;
                 let (x, y) = two(self)?;
                 Inst::Fcmp(c, x, y)
+            }
+            "vconst" => {
+                let Some(lane) = ty.and_then(Type::lane) else {
+                    return self.err("vconst gives a vector");
+                };
+                self.expect('[')?;
+                let mut bytes = [0u8; 16];
+                for i in 0..lane.count() {
+                    if i > 0 {
+                        self.expect(',')?;
+                    }
+                    let neg = self.eat_punct('-');
+                    let bits = match (lane.is_float(), self.next()?) {
+                        (_, Tok::Int(x)) => {
+                            let x = if neg { -x } else { x };
+                            if x < -(1i128 << 63) || x > u64::MAX as i128 {
+                                return self.err(format!("{x} is out of range"));
+                            }
+                            x as u64 & lane.ty().mask()
+                        }
+                        (true, Tok::Float(x)) => float_bits(lane, if neg { -x } else { x }),
+                        (true, Tok::Word(w)) if w == "inf" => {
+                            float_bits(lane, if neg { f64::NEG_INFINITY } else { f64::INFINITY })
+                        }
+                        (_, t) => return self.err(format!("expected a lane of {lane:?}, found {t:?}")),
+                    };
+                    vector::set_lane_bits(&mut bytes, lane, i, bits);
+                }
+                self.expect(']')?;
+                Inst::VConst(bytes)
+            }
+            "vicmp" => {
+                let w = self.word()?;
+                let c = ICond::from_name(&w).map_or_else(|| self.err(format!("unknown condition {w}")), Ok)?;
+                let (x, y) = two(self)?;
+                Inst::VIcmp(c, x, y)
+            }
+            "vfcmp" => {
+                let w = self.word()?;
+                let c = FCond::from_name(&w).map_or_else(|| self.err(format!("unknown condition {w}")), Ok)?;
+                let (x, y) = two(self)?;
+                Inst::VFcmp(c, x, y)
+            }
+            "vsplat" => Inst::VSplat(self.value()?),
+            "vextract" => {
+                let a = self.value()?;
+                self.expect(',')?;
+                Inst::VExtract(a, self.lane_index()?)
+            }
+            "vinsert" => {
+                let (a, x) = two(self)?;
+                self.expect(',')?;
+                Inst::VInsert(a, x, self.lane_index()?)
+            }
+            "vshuffle" => {
+                let (a, b) = two(self)?;
+                self.expect(',')?;
+                self.expect('[')?;
+                let mut picks = [0u8; 16];
+                let mut n = 0;
+                while !self.eat_punct(']') {
+                    if n > 0 {
+                        self.expect(',')?;
+                    }
+                    if n == 16 {
+                        return self.err("more than 16 lanes");
+                    }
+                    picks[n] = self.lane_index()?;
+                    n += 1;
+                }
+                Inst::VShuffle(a, b, picks)
             }
             "select" => {
                 let c = self.value()?;
@@ -826,4 +907,9 @@ pub fn function(text: &str) -> Result<Function> {
         return Err(Error::new(format!("expected one function, found {}", m.functions.len())));
     }
     Ok(m.functions.remove(0))
+}
+
+/// The bits of a float lane.
+fn float_bits(lane: Lane, x: f64) -> u64 {
+    if lane == Lane::F32 { (x as f32).to_bits() as u64 } else { x.to_bits() }
 }

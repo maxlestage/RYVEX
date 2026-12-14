@@ -93,22 +93,28 @@ impl RegInfo for Regs {
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
             Class::Int => &INT_REGS,
-            Class::Float => &FLOAT_REGS,
+            Class::Float | Class::Vector => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [R10, R11],
-            Class::Float => [20, 21],
+            Class::Float | Class::Vector => [20, 21],
         }
     }
 
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        if class == Class::Vector {
+            return Inst::StoreFrameV { src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
+        }
         Inst::StoreFrame { float: class == Class::Float, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
     }
 
     fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        if class == Class::Vector {
+            return Inst::LoadFrameV { dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
+        }
         Inst::LoadFrame { float: class == Class::Float, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
     }
 }
@@ -282,6 +288,8 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         None => return Err(Error(format!("@{}: landing pads without a personality", f.name))),
     };
     ryvex_codegen::prepare::refuse_dynamic_stack(f, "x86-64 Windows")?;
+    ryvex_codegen::prepare::refuse_vector_arguments(f, "x86-64 Windows")?;
+    let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 Windows", 32)?;
     ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {
         lower::result_regs_for(conv, Conv::Win64, types).is_some()

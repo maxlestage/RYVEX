@@ -651,6 +651,11 @@ struct VaArea {
 /// leaves, its type and its incoming pairs.
 type PendingPhi<'m> = (Vec<Value>, Ty, &'m [(Operand, String)]);
 
+/// A phi of a vector of 16 bytes (see [`crate::vectors`]), filled in the
+/// same way: the phi of the IR, its type, the type of LLVM, the incoming
+/// pairs.
+type PendingVectorPhi<'m> = (Value, Type, Ty, &'m [(Operand, String)]);
+
 pub(crate) struct Fx<'a, 'm> {
     pub cx: &'a ModCx<'m>,
     pub lf: &'m llvm::Function,
@@ -662,6 +667,7 @@ pub(crate) struct Fx<'a, 'm> {
     blocks: HashMap<String, Block>,
     ends: HashMap<String, Block>,
     phis: Vec<PendingPhi<'m>>,
+    vphis: Vec<PendingVectorPhi<'m>>,
     /// Pointers known as another pointer plus a constant.
     offs: HashMap<Value, (Value, i64)>,
     sret: Option<Value>,
@@ -691,6 +697,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         blocks: HashMap::new(),
         ends: HashMap::new(),
         phis: vec![],
+        vphis: vec![],
         offs: HashMap::new(),
         sret: None,
         ret_form: None,
@@ -1257,6 +1264,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                     vals
                 }
                 Pass::FloatPair => self.float_halves(mine[0]).to_vec(),
+                Pass::Whole(_) => self.unpack(mine[0]),
                 // The caller's copy of each 16 bytes, gathered in one.
                 Pass::Vector { parts } => match mine[..] {
                     [one] => self.load_value(&p.ty, one)?,
@@ -1442,6 +1450,28 @@ impl<'a, 'm> Fx<'a, 'm> {
             for (p, list) in leaves.into_iter().zip(lists) {
                 *self.f.inst_mut(p) = Inst::Phi(list);
             }
+        }
+        // The phis of vectors: the elements of each incoming value packed
+        // at the end of its block.
+        let vphis = std::mem::take(&mut self.vphis);
+        for (p, vt, ty, incoming) in vphis {
+            let mut list: Vec<(Block, Value)> = vec![];
+            for (op, pred) in incoming {
+                let Some(&end) = self.ends.get(pred) else { continue };
+                if list.iter().any(|&(b, _)| b == end) {
+                    continue;
+                }
+                let saved = self.cur;
+                self.cur = end;
+                let vals = self.operand(&ty, op)?;
+                if vals.len() != vt.lane().expect("a vector").count() as usize {
+                    return err("a phi of values of different types");
+                }
+                let v = self.pack(vt, &vals);
+                self.cur = saved;
+                list.push((end, v));
+            }
+            *self.f.inst_mut(p) = Inst::Phi(list);
         }
         Ok(())
     }
@@ -1729,10 +1759,16 @@ impl<'a, 'm> Fx<'a, 'm> {
             InstKind::Bin { op, ty, a, b } => {
                 let x = self.operand(ty, a)?;
                 let y = self.operand(ty, b)?;
-                self.binop(op, ty, x, y)?
+                match self.vector_bin(op, ty, &x, &y) {
+                    Some(r) => r,
+                    None => self.binop(op, ty, x, y)?,
+                }
             }
             InstKind::FNeg { ty, a } => {
                 let x = self.operand(ty, a)?;
+                if let Some(r) = self.vector_fneg(ty, &x) {
+                    return Ok(r);
+                }
                 x.into_iter().map(|v| self.push(Inst::Unary(UnOp::FNeg, v), Some(self.f.value_type(v)))).collect()
             }
             InstKind::Icmp { cond, ty, a, b } => {
@@ -1751,7 +1787,10 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             InstKind::Cast { op, value, to } => {
                 let v = self.typed(value)?;
-                self.convert(op, &value.ty, v, to)?
+                match self.vector_convert(op, &value.ty, &v, to) {
+                    Some(r) => r,
+                    None => self.convert(op, &value.ty, v, to)?,
+                }
             }
             InstKind::Select { cond, a, b } => {
                 let c = self.typed(cond)?;
@@ -1794,15 +1833,29 @@ impl<'a, 'm> Fx<'a, 'm> {
             }
             InstKind::Load { ty, ptr, .. } => {
                 let p = self.scalar_op(ptr)?;
-                self.load_value(ty, p)?
+                match self.vector_load(ty, p) {
+                    Some(r) => r,
+                    None => self.load_value(ty, p)?,
+                }
             }
             InstKind::Store { value, ptr, .. } => {
                 let v = self.typed(value)?;
                 let p = self.scalar_op(ptr)?;
-                self.store_value(&value.ty, v, p)?;
+                if !self.vector_store(&value.ty, &v, p)? {
+                    self.store_value(&value.ty, v, p)?;
+                }
                 vec![]
             }
             InstKind::Gep { source, base, indices } => vec![self.gep(source, base, indices)?],
+            InstKind::Phi { ty, incoming } if let Some(vt) = self.vector16(ty) => {
+                let v = self.f.add_inst(Inst::Phi(vec![]), Some(vt));
+                let block = &mut self.f.blocks[self.cur.index()];
+                let at =
+                    block.insts.iter().take_while(|&&i| matches!(self.f.insts[i.index()].inst, Inst::Phi(_))).count();
+                block.insts.insert(at, v);
+                self.vphis.push((v, vt, ty.clone(), incoming));
+                self.unpack(v)
+            }
             InstKind::Phi { ty, incoming } => {
                 let leaves = self.leaves(ty)?;
                 let vals: Vec<Value> = leaves
@@ -1899,6 +1952,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                     },
                     _ => return err("shufflevector with a mask that is not a constant"),
                 };
+                let rty = Ty::Vector(m as u64, Box::new(e.clone()));
+                if let Some(r) = self.vector_shuffle(&a.ty, &rty, &x, &y, &picks) {
+                    return Ok(r);
+                }
                 let mut out = vec![];
                 for p in picks {
                     match p {
@@ -2658,6 +2715,10 @@ impl<'a, 'm> Fx<'a, 'm> {
                 })
                 .collect(),
             RetForm::FloatPairs => vals.chunks(2).map(|c| self.float_pair(c)).collect(),
+            RetForm::Whole => {
+                let vt = self.vector16(ty).expect("a vector of 16 bytes");
+                vec![self.pack(vt, &vals)]
+            }
             RetForm::FloatVectors => {
                 let groups = abi::sse_values(self.lay(), ty)?;
                 groups
@@ -2772,6 +2833,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 out
             }
+            RetForm::Whole => self.unpack(vals[0]),
             RetForm::FloatVectors => {
                 let mut out = vec![];
                 for (g, &v) in abi::sse_values(self.lay(), ty)?.iter().zip(&vals) {
@@ -2987,6 +3049,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 })
                 .collect(),
             Pass::FloatPair => vec![self.float_pair(&vs)],
+            Pass::Whole(t) => vec![self.pack(*t, &vs)],
             Pass::Vector { parts } => {
                 let copy = self.slot(16 * parts, 16)?;
                 self.store_value(ty, vs, copy)?;

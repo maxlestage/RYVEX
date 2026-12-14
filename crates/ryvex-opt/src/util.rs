@@ -78,6 +78,10 @@ pub(crate) fn int_const(f: &Function, v: Value) -> Option<u64> {
 /// The constant instruction of type `ty` holding `bits`; `None` for a NaN
 /// float, which is never materialized.
 pub(crate) fn const_inst(ty: Type, bits: u64) -> Option<Inst> {
+    // A vector of zeros: what a slot holds before it is written.
+    if ty.is_vector() {
+        return (bits == 0).then_some(Inst::VConst([0; 16]));
+    }
     if ty.is_float() {
         let x = float_of(ty, bits);
         (!x.is_nan()).then_some(Inst::Fconst(x))

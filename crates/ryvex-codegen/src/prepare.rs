@@ -48,6 +48,51 @@ impl Prepared {
     }
 }
 
+/// The function without vectors, for a backend that has no vector
+/// registers: each vector value becomes its lanes and each operation on
+/// vectors one operation per lane ([`ryvex_ir::vector::scalarize`]). A
+/// function without vectors is given back as it is; one that takes, gives
+/// or passes a vector to a call is refused.
+pub fn without_vectors(f: &Function) -> crate::Result<std::borrow::Cow<'_, Function>> {
+    if !ryvex_ir::vector::has_vectors(f) {
+        return Ok(std::borrow::Cow::Borrowed(f));
+    }
+    ryvex_ir::vector::scalarize(f).map(std::borrow::Cow::Owned).map_err(|e| crate::Error(e.message))
+}
+
+/// For a backend with vector registers: the operations on vectors for
+/// which `native` is false made lane by lane ([`ryvex_ir::vector::expand`]).
+/// The values of the function keep their numbers.
+pub fn expand_vectors<'a>(
+    f: &'a Function,
+    native: &dyn Fn(&Function, &Inst, ryvex_ir::Type) -> bool,
+) -> std::borrow::Cow<'a, Function> {
+    if !ryvex_ir::vector::has_vectors(f) {
+        return std::borrow::Cow::Borrowed(f);
+    }
+    let mut g = f.clone();
+    if ryvex_ir::vector::expand(&mut g, native) { std::borrow::Cow::Owned(g) } else { std::borrow::Cow::Borrowed(f) }
+}
+
+/// Refuses a function whose parameters, results or calls carry vectors of
+/// the IR, for a convention that passes them by address (Windows).
+pub fn refuse_vector_arguments(f: &Function, target: &str) -> crate::Result<()> {
+    let call = f.blocks.iter().flat_map(|b| &b.insts).any(|&v| match f.inst(v) {
+        Inst::Call(_, args, _) | Inst::CallInd(_, args, _) | Inst::SwiftCall(_, args, _) => {
+            f.ty(v).is_some_and(ryvex_ir::Type::is_vector) || args.iter().any(|&a| f.value_type(a).is_vector())
+        }
+        Inst::Result(..) => f.ty(v).is_some_and(ryvex_ir::Type::is_vector),
+        _ => false,
+    });
+    if call || f.params.iter().chain(&f.ret).chain(&f.extra_rets).any(|t| t.is_vector()) {
+        return Err(crate::Error(format!(
+            "@{}: a vector of the IR as a parameter, a result or an argument is not compiled for {target}",
+            f.name
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses a function that moves its stack pointer while it runs
 /// ([`Function::uses_dynamic_stack`]: `alloca`, `stacksave`,
 /// `stackrestore`), for a backend that does not compile those.

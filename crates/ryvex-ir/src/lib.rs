@@ -68,6 +68,7 @@ pub mod parse;
 pub mod print;
 pub mod reuse;
 pub mod sha256;
+pub mod vector;
 pub mod verify;
 
 pub use builder::Builder;
@@ -220,10 +221,89 @@ pub enum Type {
     /// An address: 64 bits wide, or 32 on a target of 32-bit addresses
     /// (see [`DataLayout`]).
     Ptr,
+    /// A vector of 16 bytes: as many lanes of the type of a [`Lane`] as
+    /// fill them (`i8x16`, `i16x8`, `i32x4`, `i64x2`, `f32x4`, `f64x2`).
+    /// Lane `i` lies at byte `i * w` of memory (`w` the bytes of a lane),
+    /// each lane in the byte order of the target. Vectors are read and
+    /// written by `load` and `store`, passed by `phi`, `select`, `copy`,
+    /// and computed by the instructions of vectors ([`Inst::VBin`] and the
+    /// others); `bitcast` gives the same bytes read as lanes of another
+    /// type. A backend without vector registers computes them lane by lane
+    /// ([`vector::scalarize`]).
+    Vector(Lane),
+}
+
+/// The type of the lanes of a vector ([`Type::Vector`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl Lane {
+    pub const ALL: [Lane; 6] = [Lane::I8, Lane::I16, Lane::I32, Lane::I64, Lane::F32, Lane::F64];
+
+    /// The type of one lane.
+    pub fn ty(self) -> Type {
+        match self {
+            Lane::I8 => Type::I8,
+            Lane::I16 => Type::I16,
+            Lane::I32 => Type::I32,
+            Lane::I64 => Type::I64,
+            Lane::F32 => Type::F32,
+            Lane::F64 => Type::F64,
+        }
+    }
+
+    /// The lane of a type of integer or float; none for a `ptr` or a vector.
+    pub fn of(t: Type) -> Option<Lane> {
+        Lane::ALL.into_iter().find(|l| l.ty() == t)
+    }
+
+    pub fn bytes(self) -> u32 {
+        self.ty().bytes()
+    }
+
+    pub fn bits(self) -> u32 {
+        self.ty().bits()
+    }
+
+    /// The lanes of a vector of this lane: 16, 8, 4 or 2.
+    pub fn count(self) -> u32 {
+        16 / self.bytes()
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Lane::F32 | Lane::F64)
+    }
+
+    /// The integer lane of the same width: what a comparison of vectors
+    /// gives.
+    pub fn int(self) -> Lane {
+        match self {
+            Lane::F32 => Lane::I32,
+            Lane::F64 => Lane::I64,
+            l => l,
+        }
+    }
 }
 
 impl Type {
+    /// The types of scalars: integers, floats and `ptr`.
     pub const ALL: [Type; 7] = [Type::I8, Type::I16, Type::I32, Type::I64, Type::F32, Type::F64, Type::Ptr];
+    /// The types of vectors.
+    pub const VECTORS: [Type; 6] = [
+        Type::Vector(Lane::I8),
+        Type::Vector(Lane::I16),
+        Type::Vector(Lane::I32),
+        Type::Vector(Lane::I64),
+        Type::Vector(Lane::F32),
+        Type::Vector(Lane::F64),
+    ];
 
     /// The bytes of a value in memory, a `ptr` taking 8: on a target of
     /// 32-bit addresses, [`DataLayout::size`] gives 4 for it.
@@ -233,6 +313,7 @@ impl Type {
             Type::I16 => 2,
             Type::I32 | Type::F32 => 4,
             Type::I64 | Type::F64 | Type::Ptr => 8,
+            Type::Vector(_) => 16,
         }
     }
 
@@ -242,21 +323,49 @@ impl Type {
 
     /// Integers and pointers: what lives in a general-purpose register.
     pub fn is_int(self) -> bool {
-        !self.is_float()
+        !self.is_float() && !self.is_vector()
     }
 
     pub fn is_float(self) -> bool {
         matches!(self, Type::F32 | Type::F64)
     }
 
-    /// The bits of an integer of this type, the others cleared.
+    pub fn is_vector(self) -> bool {
+        matches!(self, Type::Vector(_))
+    }
+
+    /// The lane of a vector; none for a scalar.
+    pub fn lane(self) -> Option<Lane> {
+        match self {
+            Type::Vector(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// The vector of lanes of this type, an integer or a float.
+    pub fn vector(self) -> Option<Type> {
+        Lane::of(self).map(Type::Vector)
+    }
+
+    /// The position of the type in [`Type::ALL`] then [`Type::VECTORS`]:
+    /// how the binary form of the IR writes it.
+    pub fn index(self) -> u8 {
+        Type::ALL.iter().chain(&Type::VECTORS).position(|&x| x == self).expect("every type is listed") as u8
+    }
+
+    pub fn from_index(i: u8) -> Option<Type> {
+        Type::ALL.iter().chain(&Type::VECTORS).nth(i as usize).copied()
+    }
+
+    /// The bits of an integer of this type, the others cleared (all of
+    /// them for a vector, whose bits do not fit).
     pub fn mask(self) -> u64 {
-        if self.bits() == 64 { u64::MAX } else { (1u64 << self.bits()) - 1 }
+        if self.bits() >= 64 { u64::MAX } else { (1u64 << self.bits()) - 1 }
     }
 
     /// Reads the low bits of `x` as a signed integer of this type.
     pub fn sext(self, x: u64) -> i64 {
-        let shift = 64 - self.bits();
+        let shift = 64 - self.bits().min(64);
         ((x << shift) as i64) >> shift
     }
 
@@ -269,11 +378,17 @@ impl Type {
             Type::F32 => "f32",
             Type::F64 => "f64",
             Type::Ptr => "ptr",
+            Type::Vector(Lane::I8) => "i8x16",
+            Type::Vector(Lane::I16) => "i16x8",
+            Type::Vector(Lane::I32) => "i32x4",
+            Type::Vector(Lane::I64) => "i64x2",
+            Type::Vector(Lane::F32) => "f32x4",
+            Type::Vector(Lane::F64) => "f64x2",
         }
     }
 
     pub fn from_name(s: &str) -> Option<Type> {
-        Type::ALL.into_iter().find(|t| t.name() == s)
+        Type::ALL.into_iter().chain(Type::VECTORS).find(|t| t.name() == s)
     }
 }
 
@@ -373,7 +488,13 @@ named_enum! {
 }
 
 named_enum! {
-    /// Conversions; the target type is the type of the instruction.
+    /// Conversions; the target type is the type of the instruction. On
+    /// vectors, `bitcast` reads the same 16 bytes as lanes of another type
+    /// (as a `store` of one then a `load` of the other would), and
+    /// `sitofp`, `uitofp`, `fptosi` and `fptoui` convert lane by lane,
+    /// between vectors of lanes of one width (`i32x4` and `f32x4`, `i64x2`
+    /// and `f64x2`); a float lane out of the range of the integer gives an
+    /// unspecified value, as each machine has its own.
     CastOp {
         Zext = "zext", Sext = "sext", Trunc = "trunc",
         Bitcast = "bitcast",
@@ -595,6 +716,36 @@ pub enum Inst {
     Cast(CastOp, Value),
     /// `cond != 0 ? a : b`.
     Select(Value, Value, Value),
+    /// A vector constant ([`Type::Vector`]): its 16 bytes, lane `i` in
+    /// bytes `i * w` to `(i + 1) * w` (`w` the bytes of a lane), each lane
+    /// least significant byte first whatever the byte order of the target:
+    /// the bits of an integer lane, those of a float lane as `bitcast` gives
+    /// them.
+    VConst([u8; 16]),
+    /// An operation lane by lane on two vectors of the instruction's type:
+    /// `add`, `sub`, `mul`, `and`, `or` and `xor` on integer lanes (which
+    /// wrap), `fadd`, `fsub`, `fmul` and `fdiv` on float lanes. `shl`,
+    /// `lshr` and `ashr` shift every integer lane of the first operand by
+    /// the second, an `i32`, taken modulo the bits of a lane.
+    VBin(BinOp, Value, Value),
+    /// Comparisons of two vectors lane by lane, of integer lanes and of
+    /// float lanes: the result is the vector of integer lanes of the same
+    /// width, each lane all ones where the condition holds, zero elsewhere.
+    VIcmp(ICond, Value, Value),
+    VFcmp(FCond, Value, Value),
+    /// The vector of the instruction's type whose lanes are all the scalar,
+    /// of the type of a lane.
+    VSplat(Value),
+    /// Lane `n` of a vector: a scalar of the type of its lanes.
+    VExtract(Value, u8),
+    /// The vector with its lane `n` replaced by the scalar: (vector,
+    /// scalar, n).
+    VInsert(Value, Value, u8),
+    /// Lanes taken from two vectors of the instruction's type: lane `i` of
+    /// the result is lane `k[i]` of the first when `k[i]` is below the
+    /// number of lanes, lane `k[i] - lanes` of the second otherwise. The
+    /// indices past the number of lanes are 0.
+    VShuffle(Value, Value, [u8; 16]),
     /// Reads a value of the instruction's type at `addr + offset`.
     Load(Value, i32),
     /// Writes `value` at `addr + offset`: (value, addr, offset).
@@ -797,6 +948,7 @@ impl Inst {
             Inst::Param(_)
             | Inst::Iconst(_)
             | Inst::Fconst(_)
+            | Inst::VConst(_)
             | Inst::Slot { .. }
             | Inst::StackSave
             | Inst::StackArgs(_)
@@ -805,7 +957,15 @@ impl Inst {
             | Inst::TypeId(_)
             | Inst::Nop
             | Inst::Debug(..) => {}
-            Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
+            Inst::Bin(_, a, b)
+            | Inst::Icmp(_, a, b)
+            | Inst::Fcmp(_, a, b)
+            | Inst::Store(a, b, _)
+            | Inst::VBin(_, a, b)
+            | Inst::VIcmp(_, a, b)
+            | Inst::VFcmp(_, a, b)
+            | Inst::VInsert(a, b, _)
+            | Inst::VShuffle(a, b, _) => {
                 f(*a);
                 f(*b)
             }
@@ -816,7 +976,9 @@ impl Inst {
             | Inst::Result(a, _)
             | Inst::Alloca(a, _)
             | Inst::StackRestore(a)
-            | Inst::RetExtra(_, a) => f(*a),
+            | Inst::RetExtra(_, a)
+            | Inst::VSplat(a)
+            | Inst::VExtract(a, _) => f(*a),
             Inst::Select(a, b, c) => {
                 f(*a);
                 f(*b);
@@ -838,6 +1000,7 @@ impl Inst {
             Inst::Param(_)
             | Inst::Iconst(_)
             | Inst::Fconst(_)
+            | Inst::VConst(_)
             | Inst::Slot { .. }
             | Inst::StackSave
             | Inst::StackArgs(_)
@@ -854,7 +1017,15 @@ impl Inst {
                 | DebugValue::Line(..),
             ) => {}
             Inst::Debug(_, DebugValue::Addr(a) | DebugValue::Value(a)) => f(a),
-            Inst::Bin(_, a, b) | Inst::Icmp(_, a, b) | Inst::Fcmp(_, a, b) | Inst::Store(a, b, _) => {
+            Inst::Bin(_, a, b)
+            | Inst::Icmp(_, a, b)
+            | Inst::Fcmp(_, a, b)
+            | Inst::Store(a, b, _)
+            | Inst::VBin(_, a, b)
+            | Inst::VIcmp(_, a, b)
+            | Inst::VFcmp(_, a, b)
+            | Inst::VInsert(a, b, _)
+            | Inst::VShuffle(a, b, _) => {
                 f(a);
                 f(b)
             }
@@ -865,7 +1036,9 @@ impl Inst {
             | Inst::Result(a, _)
             | Inst::Alloca(a, _)
             | Inst::StackRestore(a)
-            | Inst::RetExtra(_, a) => f(a),
+            | Inst::RetExtra(_, a)
+            | Inst::VSplat(a)
+            | Inst::VExtract(a, _) => f(a),
             Inst::Select(a, b, c) => {
                 f(a);
                 f(b);
@@ -932,7 +1105,15 @@ impl Inst {
             | Inst::Cast(..)
             | Inst::Select(..)
             | Inst::Addr(_)
-            | Inst::Copy(_) => true,
+            | Inst::Copy(_)
+            | Inst::VConst(_)
+            | Inst::VBin(..)
+            | Inst::VIcmp(..)
+            | Inst::VFcmp(..)
+            | Inst::VSplat(_)
+            | Inst::VExtract(..)
+            | Inst::VInsert(..)
+            | Inst::VShuffle(..) => true,
             _ => false,
         }
     }

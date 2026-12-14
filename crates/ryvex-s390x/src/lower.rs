@@ -382,6 +382,16 @@ impl Lower<'_> {
         let f = &self.p.func;
         let t = f.ty(v);
         match f.inst(v).clone() {
+            I::VConst(_)
+            | I::VBin(..)
+            | I::VIcmp(..)
+            | I::VFcmp(..)
+            | I::VSplat(_)
+            | I::VExtract(..)
+            | I::VInsert(..)
+            | I::VShuffle(..) => {
+                unreachable!("vectors are scalarized before")
+            }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             // The exception leaves %r6, and the selector %r7 when it is read.
@@ -499,6 +509,7 @@ impl Lower<'_> {
                 let t = t.expect("typed");
                 let (base, d) = (self.reg(a), self.reg(v));
                 let op = match t {
+                    Type::Vector(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => LoadOp::Bu,
                     Type::I16 => LoadOp::Hu,
                     Type::I32 => LoadOp::W,
@@ -513,6 +524,7 @@ impl Lower<'_> {
                 let tx = self.ty(x);
                 let (src, base) = (self.reg(x), self.reg(a));
                 let op = match tx {
+                    Type::Vector(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => StoreOp::B,
                     Type::I16 => StoreOp::H,
                     Type::I32 => StoreOp::W,

@@ -445,6 +445,16 @@ impl Lower<'_> {
         let f = &self.p.func;
         let t = f.ty(v);
         match f.inst(v).clone() {
+            I::VConst(_)
+            | I::VBin(..)
+            | I::VIcmp(..)
+            | I::VFcmp(..)
+            | I::VSplat(_)
+            | I::VExtract(..)
+            | I::VInsert(..)
+            | I::VShuffle(..) => {
+                unreachable!("vectors are scalarized before")
+            }
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             I::SwiftCall(..) => unreachable!("refused before lowering"),

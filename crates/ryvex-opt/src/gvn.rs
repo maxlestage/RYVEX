@@ -15,7 +15,9 @@
 //! integer access reads a part of its value (`trunc (lshr x, 8 * k)`, where
 //! `k` counts the bytes of the value below the part: the bytes before it in
 //! memory on a little-endian target, those after it on a big-endian one, so
-//! the pass has an entry for each: [`run`] and [`run_for`]). What a store or
+//! the pass has an entry for each: [`run`] and [`run_for`]); a lane of an
+//! earlier vector, at the offset of the lane, is that lane
+//! ([`Inst::VExtract`]), in either order. What a store or
 //! a call may write is what the alias analysis cannot keep apart from it: a
 //! store through an address of another object, or of the same root at other
 //! bytes, keeps what is known; a call keeps what is known of the objects
@@ -42,6 +44,14 @@ enum Key {
     Select(Value, Value, Value),
     Addr(String),
     Phi(Block, Vec<(Block, Value)>),
+    VConst(Type, [u8; 16]),
+    VBin(BinOp, Value, Value, Type),
+    VIcmp(ICond, Value, Value),
+    VFcmp(FCond, Value, Value),
+    VSplat(Value, Type),
+    VExtract(Value, u8),
+    VInsert(Value, Value, u8),
+    VShuffle(Value, Value, [u8; 16]),
 }
 
 /// The key of a pure instruction, or of a phi; `None` for other instructions.
@@ -70,6 +80,23 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
         Inst::Cast(op, a) => Key::Cast(*op, *a, ty),
         Inst::Select(c, a, x) => Key::Select(*c, *a, *x),
         Inst::Addr(s) => Key::Addr(s.clone()),
+        Inst::VConst(bytes) => Key::VConst(ty, *bytes),
+        Inst::VBin(op, a, c) => {
+            let (a, c) = if op.is_commutative() && !op.is_float() && c < a { (*c, *a) } else { (*a, *c) };
+            Key::VBin(*op, a, c, ty)
+        }
+        Inst::VIcmp(cond, a, c) => {
+            if c < a {
+                Key::VIcmp(cond.swap(), *c, *a)
+            } else {
+                Key::VIcmp(*cond, *a, *c)
+            }
+        }
+        Inst::VFcmp(cond, a, c) => Key::VFcmp(*cond, *a, *c),
+        Inst::VSplat(a) => Key::VSplat(*a, ty),
+        Inst::VExtract(a, n) => Key::VExtract(*a, *n),
+        Inst::VInsert(a, x, n) => Key::VInsert(*a, *x, *n),
+        Inst::VShuffle(a, c, picks) => Key::VShuffle(*a, *c, *picks),
         Inst::Phi(incoming) => {
             let mut incoming = incoming.clone();
             incoming.sort();
@@ -81,7 +108,7 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
 
 /// The widest access of memory, in bytes: an access at most this far below
 /// another may still reach it.
-const WIDEST: i64 = 8;
+const WIDEST: i64 = 16;
 
 /// The memory known at a point of a block: for each root of an address
 /// ([`Analysis::root`]), by offset, the types read or written there and the
@@ -234,7 +261,20 @@ fn part_of(
     ty: Type,
     layout: DataLayout,
 ) -> Option<Value> {
-    if !xt.is_int() || !ty.is_int() || delta < 0 || delta as u32 + ty.bytes() > xt.bytes() {
+    if delta < 0 || delta as u32 + ty.bytes() > xt.bytes() {
+        return None;
+    }
+    // A lane of a vector: its lanes lie in memory in their order, whatever
+    // the byte order.
+    if let Some(l) = xt.lane() {
+        if l.ty() != ty || !(delta as u32).is_multiple_of(l.bytes()) {
+            return None;
+        }
+        let lane = f.add_inst(Inst::VExtract(x, (delta as u32 / l.bytes()) as u8), Some(ty));
+        f.block_mut(b).insts.insert(at, lane);
+        return Some(lane);
+    }
+    if !xt.is_int() || !ty.is_int() {
         return None;
     }
     // A `ptr` of 4 bytes is not the low half of an 8-byte value, nor are the
@@ -289,7 +329,7 @@ pub fn run_ilp32_big(f: &mut Function) -> bool {
 /// [`run`], for a target of the byte order (or the [`DataLayout`]) given.
 pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
     let layout = layout.into();
-    debug_assert!(Type::ALL.iter().all(|t| t.bytes() as i64 <= WIDEST));
+    debug_assert!(Type::ALL.iter().chain(&Type::VECTORS).all(|t| t.bytes() as i64 <= WIDEST));
     let an = Analysis::new(f);
     let cfg = Cfg::new(f);
     let dom = DomTree::new(&cfg);
@@ -349,7 +389,7 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                         .min_by_key(|&(xo, xt, x)| (xt.bytes(), xo, x));
                     if let Some((xo, xt, x)) = wider {
                         let before = f.block(b).insts.len();
-                        let delta = i32::try_from(o - xo).expect("a part is within 8 bytes");
+                        let delta = i32::try_from(o - xo).expect("a part is within 16 bytes");
                         if let Some(part) = part_of(f, b, i - 1, x, xt, delta, ty, layout) {
                             // The new instructions are before the load.
                             i += f.block(b).insts.len() - before;

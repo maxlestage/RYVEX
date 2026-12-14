@@ -17,6 +17,12 @@
 //!
 //! What each convention adds ([`Abi`]):
 //!
+//! - x86-64 System V and AArch64 pass a vector of 16 bytes (`<4 x
+//!   float>`, `<16 x i8>`...) whole, in one register of SSE or of NEON, or
+//!   on the stack aligned to 16: a vector of the IR, which their backends
+//!   place so ([`Pass::Whole`], [`RetForm::Whole`]); but for a variable
+//!   argument, and on Windows on ARM64 for any argument of a function with
+//!   variable arguments;
 //! - Windows gives every argument one position, in a register or on the
 //!   stack: a function with variable arguments reads the positions after its
 //!   named parameters as 8-byte words, and `byval` is the address of a copy
@@ -60,7 +66,7 @@ use crate::Error;
 use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{ParamAttrs, Ty};
 use ryvex_codegen::{Arch, Os, Target};
-use ryvex_ir::{ByteOrder, Type};
+use ryvex_ir::{ByteOrder, Lane, Type};
 
 /// The calling convention a front-end lowered a module for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -243,6 +249,9 @@ pub enum Pass {
     /// pieces of 16 bytes each in a copy aligned to 16 that the caller
     /// makes, and passed by their addresses, one position each.
     Vector { parts: u64 },
+    /// x86-64 System V and AArch64: a vector of 16 bytes, whole in one
+    /// vector register (xmm, v), as a vector of the IR (see [`whole`]).
+    Whole(Type),
 }
 
 /// A parameter of the RYVEX signature, before placement.
@@ -290,6 +299,7 @@ impl Pass {
             Pass::Bits(types) => types.iter().map(|&t| Piece::new(bits_of(t), false)).collect(),
             Pass::FloatPair => vec![Piece::new(Type::F64, false)],
             Pass::Vector { parts } => vec![Piece::new(Type::Ptr, false); *parts as usize],
+            Pass::Whole(t) => vec![Piece::new(*t, false)],
         }
     }
 }
@@ -345,6 +355,36 @@ pub fn sse_values(lay: &Layout, ty: &Ty) -> Result<Vec<Vec<usize>>, Error> {
     Ok(out)
 }
 
+/// The vector of the IR of a vector type of LLVM of 16 bytes, of integers
+/// of 8 to 64 bits or of floats: `<4 x float>`, `<16 x i8>`...
+pub fn vector16(lay: &Layout, ty: &Ty) -> Option<Type> {
+    let Ok(Ty::Vector(n, e)) = lay.resolve(ty) else { return None };
+    let lane = match lay.resolve(e).ok()? {
+        Ty::Int(8) => Lane::I8,
+        Ty::Int(16) => Lane::I16,
+        Ty::Int(32) => Lane::I32,
+        Ty::Int(64) => Lane::I64,
+        Ty::Float => Lane::F32,
+        Ty::Double => Lane::F64,
+        _ => return None,
+    };
+    (lane.count() as u64 == *n).then_some(Type::Vector(lane))
+}
+
+/// The vector of the IR that a value of type `ty` crosses a call as, if it
+/// does: a vector of 16 bytes ([`vector16`]) on x86-64 System V and on
+/// AArch64, whose backends take such a vector whole, in one register of
+/// SSE or of NEON, or on the stack aligned to 16, as the C conventions
+/// pass `__m128` or `int32x4_t`.
+pub fn whole(lay: &Layout, ty: &Ty) -> Option<Type> {
+    matches!(lay.abi, Abi::SysV | Abi::Aapcs64 | Abi::Apple64 | Abi::WinA64).then(|| vector16(lay, ty)).flatten()
+}
+
+/// Whether a piece takes a register of floats: a float, or a vector.
+fn in_float_reg(t: Type) -> bool {
+    t.is_float() || t.is_vector()
+}
+
 /// The integer that holds the bits of a float; any other type itself.
 pub fn bits_of(t: Type) -> Type {
     match t {
@@ -393,6 +433,11 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
     let ty = lay.resolve(ty)?;
     if let Some(parts) = xmm_parts(lay, ty)? {
         return Ok(Pass::Vector { parts });
+    }
+    if variadic.is_none()
+        && let Some(t) = whole(lay, ty)
+    {
+        return Ok(Pass::Whole(t));
     }
     if abi == Abi::V9 && attrs.inreg && matches!(ty, Ty::Int(32) | Ty::Float) {
         return Ok(Pass::Half(if *ty == Ty::Float { Type::F32 } else { Type::I32 }));
@@ -531,7 +576,7 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
         // Windows: a float among the arguments of a function with variable
         // arguments, which takes an integer register as an integer does.
         let int = matches!(pass, Pass::FloatAsInt(_));
-        if !matches!(pass, Pass::Leaves(_) | Pass::Widened { .. }) && !int {
+        if !matches!(pass, Pass::Leaves(_) | Pass::Widened { .. } | Pass::Whole(_)) && !int {
             // Bytes or variable arguments that go to the stack.
             stack = stack.next_multiple_of(8);
             if apple && matches!(pass, Pass::Words { .. }) && lay.align(ty)? == 16 && stack % 16 == 8 {
@@ -542,7 +587,7 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
             continue;
         }
         let ty = lay.resolve(ty)?;
-        let kind = pieces.first().is_some_and(|p| p.ty.is_float()) as usize;
+        let kind = pieces.first().is_some_and(|p| in_float_reg(p.ty)) as usize;
         let free = if closed[kind] { 0 } else { 8 - taken[kind] };
         if matches!(ty, Ty::Int(65..=128)) {
             let odd = !apple && taken[0] % 2 == 1;
@@ -581,7 +626,7 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
         let mut forced = false;
         let mut landed = vec![];
         for p in &pieces {
-            let kind = p.ty.is_float() as usize;
+            let kind = in_float_reg(p.ty) as usize;
             if taken[kind] < 8 && !closed[kind] {
                 taken[kind] += 1;
             } else {
@@ -740,10 +785,10 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
         .map(|p| {
             if p.stack {
                 false
-            } else if p.ty.is_float() && nf < nf_max {
+            } else if in_float_reg(p.ty) && nf < nf_max {
                 nf += 1;
                 true
-            } else if (!p.ty.is_float() || abi.floats_overflow_to_ints()) && ni < ni_max {
+            } else if (!in_float_reg(p.ty) || abi.floats_overflow_to_ints()) && ni < ni_max {
                 ni += 1;
                 true
             } else {
@@ -776,9 +821,9 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
     if variadic {
         // The registers, as the backend's convention assigns them.
         for (i, t) in placed.types.iter().enumerate() {
-            if t.is_float() && placed.float_regs.len() < nf_max {
+            if in_float_reg(*t) && placed.float_regs.len() < nf_max {
                 placed.float_regs.push(i);
-            } else if (!t.is_float() || abi.floats_overflow_to_ints()) && placed.int_regs.len() < ni_max {
+            } else if (!in_float_reg(*t) || abi.floats_overflow_to_ints()) && placed.int_regs.len() < ni_max {
                 placed.int_regs.push(i);
             }
         }
@@ -891,6 +936,9 @@ pub enum RetForm {
     /// (`ryvex_x64::lower::xmm_whole`); those past the end of a smaller
     /// vector are zeros.
     Xmm { parts: u64 },
+    /// x86-64 System V and AArch64: a vector of 16 bytes, whole in xmm0 or
+    /// v0, as a vector of the IR (see [`whole`]).
+    Whole,
 }
 
 /// Windows on x86-64: the registers of SSE a vector of more than one
@@ -926,6 +974,9 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs) -> Result<Option<RetF
     }
     if *ty != Ty::Void && !float_pairs(lay, ty)?.is_empty() {
         return Ok(Some(RetForm::FloatVectors));
+    }
+    if whole(lay, ty).is_some() {
+        return Ok(Some(RetForm::Whole));
     }
     // RISC-V wants a signed result extended; the backend leaves the zeros
     // an unsigned one needs.
@@ -963,6 +1014,9 @@ pub fn results(lay: &Layout, ty: &Ty, form: Option<RetForm>) -> Result<(Option<T
     }
     if let Some(RetForm::Xmm { parts }) = form {
         return Ok((Some(Type::F64), vec![Type::F64; 2 * parts as usize - 1]));
+    }
+    if form == Some(RetForm::Whole) {
+        return Ok((whole(lay, ty), vec![]));
     }
     if lay.abi == Abi::Win64 {
         let resolved = lay.resolve(ty)?;

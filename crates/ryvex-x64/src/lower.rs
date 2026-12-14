@@ -5,12 +5,16 @@
 //! operations that could set the upper bits (add, sub, mul, shl, neg, not on
 //! `i8` and `i16`) clear them after.
 
+mod simd;
+
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
 use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+
+pub use simd::native;
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -86,7 +90,18 @@ pub fn mem_size(t: Type) -> Size {
 }
 
 fn class(t: Type) -> Class {
-    if t.is_float() { Class::Float } else { Class::Int }
+    if t.is_vector() {
+        Class::Vector
+    } else if t.is_float() {
+        Class::Float
+    } else {
+        Class::Int
+    }
+}
+
+/// Whether a value of the type is in an XMM register: a float, a vector.
+fn in_xmm(t: Type) -> bool {
+    t.is_float() || t.is_vector()
 }
 
 fn icc(c: ICond) -> Cc {
@@ -134,6 +149,16 @@ pub fn classify_quads(types: &[Type], quads: &[u32]) -> (Vec<ArgLoc>, u32) {
         .map(|(i, t)| {
             if let Some(loc) = high.take() {
                 loc
+            } else if t.is_vector() {
+                // A vector of the IR: a register of SSE, or 16 bytes of the
+                // stack at a multiple of 16.
+                if nf < 8 {
+                    nf += 1;
+                    ArgLoc::Reg(XMM0 + nf - 1)
+                } else {
+                    stack = u32::next_multiple_of(stack, 2) + 2;
+                    ArgLoc::Stack(stack - 2)
+                }
             } else if quads.contains(&(i as u32)) {
                 if nf < 8 {
                     nf += 1;
@@ -206,7 +231,7 @@ fn result_regs(types: &[Type], floats: u8, whole: usize) -> Option<Vec<u8>> {
         .map(|(i, t)| {
             if i < 2 * whole {
                 Some(XMM0 + i as u8 / 2)
-            } else if t.is_float() {
+            } else if in_xmm(*t) {
                 nf += 1;
                 (nf <= floats).then_some(XMM0 + nf - 1)
             } else {
@@ -457,7 +482,7 @@ impl Lower<'_> {
     }
 
     fn mov(&mut self, t: Type, dst: Reg, src: Reg) {
-        if t.is_float() { self.e(Inst::MovF { dst, src }) } else { self.e(Inst::Mov { s: Size::Q, dst, src }) }
+        if in_xmm(t) { self.e(Inst::MovF { dst, src }) } else { self.e(Inst::Mov { s: Size::Q, dst, src }) }
     }
 
     /// Where the arguments of a function or of a call go. The Swift
@@ -495,6 +520,7 @@ impl Lower<'_> {
             let d = self.reg(v);
             match locs[i as usize] {
                 ArgLoc::Reg(r) => self.mov(t, d, Reg::phys(r)),
+                ArgLoc::Stack(k) if t.is_vector() => self.e(Inst::LoadFrameV { dst: d, at: FrameRef::InArg(k) }),
                 ArgLoc::Stack(k) => self.e(Inst::LoadFrame { float: t.is_float(), dst: d, at: FrameRef::InArg(k) }),
                 ArgLoc::High(r) => self.e(Inst::MovHigh { dst: d, src: Reg::phys(r) }),
             }
@@ -523,7 +549,11 @@ impl Lower<'_> {
         for (&a, loc) in args.iter().zip(&locs) {
             if let ArgLoc::Stack(k) = loc {
                 let r = self.reg(a);
-                self.e(Inst::StoreArg { float: self.ty(a).is_float(), src: r, off: 8 * *k as i32 });
+                if self.ty(a).is_vector() {
+                    self.e(Inst::StoreArgV { src: r, off: 8 * *k as i32 });
+                } else {
+                    self.e(Inst::StoreArg { float: self.ty(a).is_float(), src: r, off: 8 * *k as i32 });
+                }
             }
         }
         for (&a, loc) in args.iter().zip(&locs) {
@@ -605,7 +635,18 @@ impl Lower<'_> {
     fn inst(&mut self, v: Value) {
         let f = &self.p.func;
         let t = f.ty(v);
+        let vector = |x: Value| f.ty(x).is_some_and(Type::is_vector);
         match f.inst(v).clone() {
+            I::VConst(_)
+            | I::VBin(..)
+            | I::VIcmp(..)
+            | I::VFcmp(..)
+            | I::VSplat(_)
+            | I::VExtract(..)
+            | I::VInsert(..)
+            | I::VShuffle(..) => self.vector(v),
+            I::Cast(_, _) | I::Copy(_) | I::Load(..) | I::Select(..) if vector(v) => self.vector(v),
+            I::Store(x, ..) if vector(x) => self.vector(v),
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             I::Iconst(x) => {

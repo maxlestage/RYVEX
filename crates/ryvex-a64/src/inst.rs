@@ -122,7 +122,7 @@ pub enum FOp {
 }
 
 /// What a load or a store moves: integers of 1, 2, 4, 8 bytes (zero-extended
-/// when loaded), or a float of 4 or 8 bytes.
+/// when loaded), a float of 4 or 8 bytes, or a vector of 16 (`q`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mem {
     B,
@@ -131,6 +131,7 @@ pub enum Mem {
     X,
     S,
     D,
+    Q,
 }
 
 impl Mem {
@@ -141,11 +142,12 @@ impl Mem {
             Mem::H => 1,
             Mem::W | Mem::S => 2,
             Mem::X | Mem::D => 3,
+            Mem::Q => 4,
         }
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Mem::S | Mem::D)
+        matches!(self, Mem::S | Mem::D | Mem::Q)
     }
 
     /// `ldr` with an unsigned scaled offset; `str` is the same without bit 22.
@@ -157,6 +159,7 @@ impl Mem {
             Mem::X => 0xf940_0000,
             Mem::S => 0xbd40_0000,
             Mem::D => 0xfd40_0000,
+            Mem::Q => 0x3dc0_0000,
         }
     }
 }
@@ -459,6 +462,48 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `mov vd.16b, vn.16b`: a whole vector register.
+    MovV {
+        dst: Reg,
+        src: Reg,
+    },
+    /// An instruction of Advanced SIMD of three registers, `word | rm << 16
+    /// | rn << 5 | rd`, with `a` as `rn` and `b` as `rm`.
+    Neon3 {
+        word: u32,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// Of two, `word | rn << 5 | rd` (general registers for `dup` from one,
+    /// `umov` to one).
+    Neon2 {
+        word: u32,
+        dst: Reg,
+        src: Reg,
+    },
+    /// `ins` of a lane, from a general register or a lane of a vector one,
+    /// or `bsl` (with `b` as `rm`): the other lanes (bits) of `dst` read.
+    NeonTied {
+        word: u32,
+        dst: Reg,
+        src: Reg,
+        b: Option<Reg>,
+    },
+    /// A vector in the frame: the two spill slots `k` and `k + 1`.
+    LoadFrameV {
+        dst: Reg,
+        at: FrameRef,
+    },
+    StoreFrameV {
+        src: Reg,
+        at: FrameRef,
+    },
+    /// `movi vd.2d, #0` or `#-1`: every bit 0, or 1.
+    VSplatBit {
+        ones: bool,
+        dst: Reg,
+    },
 }
 
 impl MachInst for Inst {
@@ -478,6 +523,8 @@ impl MachInst for Inst {
             | Inst::IntToF { dst, src, .. }
             | Inst::FToInt { dst, src, .. }
             | Inst::FCvt { dst, src, .. }
+            | Inst::MovV { dst, src }
+            | Inst::Neon2 { dst, src, .. }
             | Inst::AddImm { dst, a: src, .. } => {
                 f(src, Use);
                 f(dst, Def)
@@ -496,7 +543,21 @@ impl MachInst for Inst {
             | Inst::LoadFrame { dst, .. }
             | Inst::LoadArg { dst, .. }
             | Inst::AddrSym { dst, .. }
+            | Inst::LoadFrameV { dst, .. }
+            | Inst::VSplatBit { dst, .. }
             | Inst::AddrGot { dst, .. } => f(dst, Def),
+            Inst::Neon3 { dst, a, b, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(dst, Def)
+            }
+            Inst::NeonTied { dst, src, b, .. } => {
+                f(src, Use);
+                if let Some(b) = b {
+                    f(b, Use);
+                }
+                f(dst, UseDef)
+            }
             Inst::Alu { dst, a, b, .. }
             | Inst::AluShift { dst, a, b, .. }
             | Inst::Csel { dst, a, b, .. }
@@ -525,6 +586,7 @@ impl MachInst for Inst {
             | Inst::TrapIfZero { src, .. }
             | Inst::StoreFrame { src, .. }
             | Inst::StoreArg { src, .. }
+            | Inst::StoreFrameV { src, .. }
             | Inst::Cb { src, .. } => f(src, Use),
             Inst::CallSym { args, rets, .. } => {
                 args.iter_mut().for_each(|r| f(r, Use));
@@ -556,7 +618,9 @@ impl MachInst for Inst {
 
     fn as_move(&self) -> Option<(Reg, Reg)> {
         match self {
-            Inst::Mov { wide: true, dst, src } | Inst::MovF { dst, src } => Some((*dst, *src)),
+            Inst::Mov { wide: true, dst, src } | Inst::MovF { dst, src } | Inst::MovV { dst, src } => {
+                Some((*dst, *src))
+            }
             _ => None,
         }
     }
@@ -566,7 +630,9 @@ impl MachInst for Inst {
     /// them touches the flags).
     fn remat(&self) -> Option<Inst> {
         match self {
-            Inst::MovImm { .. } | Inst::AddrFrame { .. } | Inst::AddrSym { .. } => Some(self.clone()),
+            Inst::MovImm { .. } | Inst::AddrFrame { .. } | Inst::AddrSym { .. } | Inst::VSplatBit { .. } => {
+                Some(self.clone())
+            }
             _ => None,
         }
     }
@@ -980,6 +1046,26 @@ impl Asm {
                 let (base, off) = frame.place(*at);
                 self.mem(if *float { Mem::D } else { Mem::X }, false, Asm::reg_num(*src), base as u32, off)
             }
+            Inst::LoadFrameV { dst, at } => {
+                let (base, off) = frame.place(*at);
+                self.mem(Mem::Q, true, fpr(*dst), base as u32, off)
+            }
+            Inst::StoreFrameV { src, at } => {
+                let (base, off) = frame.place(*at);
+                self.mem(Mem::Q, false, fpr(*src), base as u32, off)
+            }
+            Inst::MovV { dst, src } => {
+                if dst != src {
+                    self.w(0x4ea0_1c00 | fpr(*src) << 16 | fpr(*src) << 5 | fpr(*dst))
+                }
+            }
+            Inst::Neon3 { word, dst, a, b } => self.w(word | fpr(*b) << 16 | fpr(*a) << 5 | fpr(*dst)),
+            Inst::Neon2 { word, dst, src } => self.w(word | Asm::reg_num(*src) << 5 | Asm::reg_num(*dst)),
+            Inst::NeonTied { word, dst, src, b } => {
+                let rm = b.map_or(0, |b| fpr(b) << 16);
+                self.w(word | rm | Asm::reg_num(*src) << 5 | fpr(*dst))
+            }
+            Inst::VSplatBit { ones, dst } => self.w(if *ones { 0x6f07_e7e0 } else { 0x6f00_e400 } | fpr(*dst)),
             Inst::LoadArg { m, dst, off } => {
                 self.mem(*m, true, Asm::reg_num(*dst), FP as u32, frame.args_at as i64 + *off as i64)
             }

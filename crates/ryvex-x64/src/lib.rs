@@ -33,22 +33,28 @@ impl RegInfo for Regs {
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
             Class::Int => &INT_REGS,
-            Class::Float => &FLOAT_REGS,
+            Class::Float | Class::Vector => &FLOAT_REGS,
         }
     }
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
             Class::Int => [R10, R11],
-            Class::Float => [30, 31],
+            Class::Float | Class::Vector => [30, 31],
         }
     }
 
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        if class == Class::Vector {
+            return Inst::StoreFrameV { src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
+        }
         Inst::StoreFrame { float: class == Class::Float, src: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
     }
 
     fn reload(&self, reg: u8, class: Class, slot: u32) -> Inst {
+        if class == Class::Vector {
+            return Inst::LoadFrameV { dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) };
+        }
         Inst::LoadFrame { float: class == Class::Float, dst: regalloc::Reg::phys(reg), at: FrameRef::Spill(slot) }
     }
 }
@@ -91,6 +97,7 @@ fn compile_function_unwind(
     defined: &dyn Fn(&str) -> bool,
     rewrite: &dyn Fn(&mut lower::Lowered),
 ) -> Result<(CompiledFunction, Unwind)> {
+    let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     ryvex_codegen::results::refuse(f, "x86-64", |types, conv| {
         lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
     })?;

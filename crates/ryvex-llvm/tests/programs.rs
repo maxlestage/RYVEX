@@ -382,6 +382,82 @@ fn aarch64_structures_returned_through_x8() {
     }
 }
 
+/// `tests/linked/vectors16.c`: vectors of 16 bytes between the importer and
+/// clang, in both directions, on x86-64 (run here) and AArch64 (static
+/// executables without C library, under `qemu-aarch64`): whole in one
+/// vector register, then on the stack, as the C conventions pass them. Each
+/// side imported from clang's IR at -O0 and -O2 (with the optimizer of
+/// RYVEX) or compiled by clang, in the three combinations with RYVEX, prints
+/// what the program of clang alone prints.
+#[test]
+fn vectors_of_16_bytes_cross_calls_whole() {
+    let tools = [C.compiler, "cc", "ld.lld", "qemu-aarch64"];
+    if tools.iter().any(|t| !works(t, &["--version"])) {
+        eprintln!("clang, cc, ld.lld or qemu-aarch64 is missing: skipped");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linked");
+    let (sides, support) = (src.join("vectors16.c"), src.join("vectors16_support.c"));
+    let dir = TempDir::new("vectors16");
+    let mut want = None;
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        let flags: &[&str] = match arch {
+            Arch::X86_64 => &["-ffreestanding", "-fno-stack-protector", "-w"],
+            _ => &["--target=aarch64-linux-gnu", "-march=armv8-a", "-ffreestanding", "-fno-stack-protector", "-w"],
+        };
+        let clang = |file: &Path, out: &str, args: &[&str]| -> PathBuf {
+            let out = dir.path(&format!("{}-{out}", arch.name()));
+            let mut all = flags.to_vec();
+            all.extend(args);
+            all.extend([file.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+            run_tool(C.compiler, &all).unwrap();
+            out
+        };
+        let around = clang(&support, "support.o", &["-O1", "-c"]);
+        let link = |objects: [&Path; 2], name: &str| -> String {
+            let exe = dir.path(&format!("{}-{name}", arch.name()));
+            let mut args: Vec<&str> = objects.iter().map(|o| o.to_str().unwrap()).collect();
+            args.extend([around.to_str().unwrap(), "-o", exe.to_str().unwrap()]);
+            let out = if arch == Arch::X86_64 {
+                run_tool("cc", &args).unwrap();
+                Command::new(&exe).output().unwrap()
+            } else {
+                args.extend(["-static", "-e", "_start"]);
+                run_tool("ld.lld", &args).unwrap();
+                Command::new("qemu-aarch64").arg(&exe).output().unwrap()
+            };
+            assert_eq!(out.status.code(), Some(0), "{name} for {}", arch.name());
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let by_clang = [clang(&sides, "a.o", &["-O1", "-c", "-DSIDE_A"]), clang(&sides, "b.o", &["-O1", "-c"])];
+        let printed = link([&by_clang[0], &by_clang[1]], "clang");
+        assert_eq!(printed.lines().count(), 240, "{printed}");
+        // The two architectures print the same.
+        assert_eq!(want.get_or_insert_with(|| printed.clone()), &printed);
+        for level in ["-O0", "-O2"] {
+            let mut by_ryvex = vec![];
+            for (side, define) in [("a", &["-DSIDE_A"][..]), ("b", &[])] {
+                let mut args = vec![level, "-S", "-emit-llvm"];
+                args.extend(define);
+                let ll = clang(&sides, &format!("{side}{level}.ll"), &args);
+                let (plain, opt) = import(&std::fs::read_to_string(&ll).unwrap(), arch).unwrap();
+                let backend: &dyn Backend = if arch == Arch::X86_64 { &ryvex_x64::X64 } else { &ryvex_a64::A64 };
+                let obj = backend.compile(if level == "-O2" { &opt } else { &plain }).unwrap();
+                let o = dir.path(&format!("{}-{side}{level}.o", arch.name()));
+                std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+                by_ryvex.push(o);
+            }
+            for (a, b) in [(true, false), (false, true), (true, true)] {
+                let name = format!("{}{}{level}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+                let pick =
+                    |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
+                let got = link([&pick(a, 0), &pick(b, 1)], &name);
+                assert!(got == printed, "{name} for {}: {}", arch.name(), first_difference(&got, &printed));
+            }
+        }
+    }
+}
+
 /// A Linux target this machine has no C library for: the target and the
 /// flags of clang, and the emulator its programs run under. They are static
 /// executables linked by `ld.lld`: the code of RYVEX with objects of clang.

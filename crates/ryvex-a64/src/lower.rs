@@ -6,6 +6,8 @@
 //! clear the upper half; those that could set bits above an `i8` or an `i16`
 //! (add, sub, mul, shl, neg, not, signed division) clear them after.
 
+mod simd;
+
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
@@ -13,6 +15,8 @@ use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
 use ryvex_codegen::{Os, darwin};
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+
+pub use simd::native;
 
 pub struct Lowered {
     pub code: VCode<Inst>,
@@ -79,7 +83,18 @@ struct Lower<'a> {
 }
 
 fn class(t: Type) -> Class {
-    if t.is_float() { Class::Float } else { Class::Int }
+    if t.is_vector() {
+        Class::Vector
+    } else if t.is_float() {
+        Class::Float
+    } else {
+        Class::Int
+    }
+}
+
+/// Whether a value of the type is in a register of SIMD: a float, a vector.
+fn in_v(t: Type) -> bool {
+    t.is_float() || t.is_vector()
 }
 
 /// Whether a type works on the 64-bit registers.
@@ -89,6 +104,7 @@ pub fn wide(t: Type) -> bool {
 
 pub fn mem_kind(t: Type) -> Mem {
     match t {
+        Type::Vector(_) => Mem::Q,
         Type::I8 => Mem::B,
         Type::I16 => Mem::H,
         Type::I32 => Mem::W,
@@ -173,12 +189,15 @@ pub fn classify_quads(types: &[Type], sret: bool, quads: &[u32]) -> (Vec<ArgLoc>
                     high = Some(ArgLoc::Stack { off: stack - 8, m: Mem::D });
                     ArgLoc::Stack { off: stack - 16, m: Mem::D }
                 }
-            } else if t.is_float() && nf < 8 {
+            } else if in_v(*t) && nf < 8 {
                 nf += 1;
                 ArgLoc::Reg(V0 + nf - 1)
-            } else if !t.is_float() && ni < 8 {
+            } else if !in_v(*t) && ni < 8 {
                 ni += 1;
                 ArgLoc::Reg(INT_ARGS[ni as usize - 1])
+            } else if t.is_vector() {
+                stack = stack.next_multiple_of(16) + 16;
+                ArgLoc::Stack { off: stack - 16, m: Mem::Q }
             } else {
                 stack += 8;
                 ArgLoc::Stack { off: stack - 8, m: if t.is_float() { Mem::D } else { Mem::X } }
@@ -205,12 +224,12 @@ pub fn classify_darwin(types: &[Type], sret: bool, named: Option<usize>) -> (Vec
                 ArgLoc::Reg(X8)
             } else if named.is_some_and(|n| i - sret as usize >= n) {
                 let off = stack.next_multiple_of(8);
-                stack = off + 8;
-                ArgLoc::Stack { off, m: if t.is_float() { mem_kind(t) } else { Mem::X } }
-            } else if t.is_float() && nf < 8 {
+                stack = off + t.bytes().max(8);
+                ArgLoc::Stack { off, m: if in_v(t) { mem_kind(t) } else { Mem::X } }
+            } else if in_v(t) && nf < 8 {
                 nf += 1;
                 ArgLoc::Reg(V0 + nf - 1)
-            } else if !t.is_float() && ni < 8 {
+            } else if !in_v(t) && ni < 8 {
                 ni += 1;
                 ArgLoc::Reg(INT_ARGS[ni as usize - 1])
             } else {
@@ -270,8 +289,8 @@ pub fn result_regs_quads(types: &[Type], quads: bool) -> Option<Vec<u8>> {
     let (mut ni, mut nf) = (0u8, 0u8);
     types
         .iter()
-        .map(|t| {
-            if t.is_float() {
+        .map(|&t| {
+            if in_v(t) {
                 nf += 1;
                 (nf <= 8).then_some(V0 + nf - 1)
             } else {
@@ -495,7 +514,13 @@ impl Lower<'_> {
     }
 
     fn mov(&mut self, t: Type, dst: Reg, src: Reg) {
-        if t.is_float() { self.e(Inst::MovF { dst, src }) } else { self.e(Inst::Mov { wide: true, dst, src }) }
+        if t.is_vector() {
+            self.e(Inst::MovV { dst, src })
+        } else if t.is_float() {
+            self.e(Inst::MovF { dst, src })
+        } else {
+            self.e(Inst::Mov { wide: true, dst, src })
+        }
     }
 
     /// Where the arguments of a call to `callee` go, or the parameters of
@@ -609,7 +634,17 @@ impl Lower<'_> {
     fn inst(&mut self, v: Value) {
         let f = &self.p.func;
         let t = f.ty(v);
+        let vector = |x: Value| f.ty(x).is_some_and(Type::is_vector);
         match f.inst(v).clone() {
+            I::VConst(_)
+            | I::VBin(..)
+            | I::VIcmp(..)
+            | I::VFcmp(..)
+            | I::VSplat(_)
+            | I::VExtract(..)
+            | I::VInsert(..)
+            | I::VShuffle(..) => self.vector(v),
+            I::Cast(..) | I::Select(..) if vector(v) => self.vector(v),
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             // The exception leaves x0, and the selector x1 when it is read.

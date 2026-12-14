@@ -144,6 +144,81 @@ pub enum FOp {
     Sqrt = 0x51,
 }
 
+/// An instruction of SSE2 on whole XMM registers: its mandatory prefix
+/// (0 for none) and the byte after `0F`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sse(pub u8, pub u8);
+
+impl Sse {
+    pub const PADDB: Sse = Sse(0x66, 0xfc);
+    pub const PADDW: Sse = Sse(0x66, 0xfd);
+    pub const PADDD: Sse = Sse(0x66, 0xfe);
+    pub const PADDQ: Sse = Sse(0x66, 0xd4);
+    pub const PSUBB: Sse = Sse(0x66, 0xf8);
+    pub const PSUBW: Sse = Sse(0x66, 0xf9);
+    pub const PSUBD: Sse = Sse(0x66, 0xfa);
+    pub const PSUBQ: Sse = Sse(0x66, 0xfb);
+    pub const PMULLW: Sse = Sse(0x66, 0xd5);
+    pub const PMULUDQ: Sse = Sse(0x66, 0xf4);
+    pub const PAND: Sse = Sse(0x66, 0xdb);
+    pub const POR: Sse = Sse(0x66, 0xeb);
+    pub const PXOR: Sse = Sse(0x66, 0xef);
+    pub const PCMPEQB: Sse = Sse(0x66, 0x74);
+    pub const PCMPEQW: Sse = Sse(0x66, 0x75);
+    pub const PCMPEQD: Sse = Sse(0x66, 0x76);
+    pub const PCMPGTB: Sse = Sse(0x66, 0x64);
+    pub const PCMPGTW: Sse = Sse(0x66, 0x65);
+    pub const PCMPGTD: Sse = Sse(0x66, 0x66);
+    pub const PSLLW: Sse = Sse(0x66, 0xf1);
+    pub const PSLLD: Sse = Sse(0x66, 0xf2);
+    pub const PSLLQ: Sse = Sse(0x66, 0xf3);
+    pub const PSRLW: Sse = Sse(0x66, 0xd1);
+    pub const PSRLD: Sse = Sse(0x66, 0xd2);
+    pub const PSRLQ: Sse = Sse(0x66, 0xd3);
+    pub const PSRAW: Sse = Sse(0x66, 0xe1);
+    pub const PSRAD: Sse = Sse(0x66, 0xe2);
+    pub const PUNPCKLBW: Sse = Sse(0x66, 0x60);
+    pub const PUNPCKLWD: Sse = Sse(0x66, 0x61);
+    pub const PUNPCKLDQ: Sse = Sse(0x66, 0x62);
+    pub const PUNPCKLQDQ: Sse = Sse(0x66, 0x6c);
+    pub const PUNPCKHBW: Sse = Sse(0x66, 0x68);
+    pub const PUNPCKHWD: Sse = Sse(0x66, 0x69);
+    pub const PUNPCKHDQ: Sse = Sse(0x66, 0x6a);
+    pub const PUNPCKHQDQ: Sse = Sse(0x66, 0x6d);
+    /// `pshufd`, `pshuflw`, `pshufhw`: `dst` from `src` alone.
+    pub const PSHUFD: Sse = Sse(0x66, 0x70);
+    pub const PSHUFLW: Sse = Sse(0xf2, 0x70);
+    pub const PSHUFHW: Sse = Sse(0xf3, 0x70);
+    /// `pinsrw xmm, r32, imm`; `pextrw r32, xmm, imm` (zero-extended).
+    pub const PINSRW: Sse = Sse(0x66, 0xc4);
+    pub const PEXTRW: Sse = Sse(0x66, 0xc5);
+    pub const ADDPS: Sse = Sse(0, 0x58);
+    pub const SUBPS: Sse = Sse(0, 0x5c);
+    pub const MULPS: Sse = Sse(0, 0x59);
+    pub const DIVPS: Sse = Sse(0, 0x5e);
+    pub const ADDPD: Sse = Sse(0x66, 0x58);
+    pub const SUBPD: Sse = Sse(0x66, 0x5c);
+    pub const MULPD: Sse = Sse(0x66, 0x59);
+    pub const DIVPD: Sse = Sse(0x66, 0x5e);
+    /// `cmpps`, `cmppd`: the predicate as the immediate.
+    pub const CMPPS: Sse = Sse(0, 0xc2);
+    pub const CMPPD: Sse = Sse(0x66, 0xc2);
+    pub const SHUFPS: Sse = Sse(0, 0xc6);
+    pub const SHUFPD: Sse = Sse(0x66, 0xc6);
+    pub const UNPCKLPD: Sse = Sse(0x66, 0x14);
+    /// `movss`, `movsd` between registers: the low lane of `src`, the
+    /// others of `dst` kept.
+    pub const MOVSS: Sse = Sse(0xf3, 0x10);
+    pub const MOVSD: Sse = Sse(0xf2, 0x10);
+    pub const CVTDQ2PS: Sse = Sse(0, 0x5b);
+    pub const CVTTPS2DQ: Sse = Sse(0xf3, 0x5b);
+
+    /// Whether `dst` is only written: the others read it too.
+    pub fn defines(self) -> bool {
+        matches!(self.1, 0x70 | 0x5b | 0xc5)
+    }
+}
+
 /// Where a value of the frame is: a slot of the IR, or a spill slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameRef {
@@ -486,6 +561,57 @@ pub enum Inst {
         t1: Reg,
         t2: Reg,
     },
+    /// `op dst, src` of SSE2 on whole registers ([`Sse::defines`] says
+    /// whether `dst` is read); `imm`, the byte of those that take one.
+    /// `pinsrw` reads a general register, `pextrw` writes one.
+    Sse {
+        op: Sse,
+        dst: Reg,
+        src: Reg,
+        imm: Option<u8>,
+    },
+    /// The lanes of `dst` shifted by a constant: `/ext` of `66 0F op ib`
+    /// (`op` 71 for words, 72 for doublewords, 73 for quadwords).
+    SseShift {
+        op: u8,
+        ext: u8,
+        dst: Reg,
+        imm: u8,
+    },
+    /// `movdqu`: 16 bytes from memory, or to it.
+    LoadV {
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    StoreV {
+        src: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    /// A vector in the frame: two spill slots, the 16 bytes of a parameter
+    /// on the stack; an outgoing argument at `rsp + off`.
+    LoadFrameV {
+        dst: Reg,
+        at: FrameRef,
+    },
+    StoreFrameV {
+        src: Reg,
+        at: FrameRef,
+    },
+    StoreArgV {
+        src: Reg,
+        off: i32,
+    },
+    /// `pxor dst, dst`, `pcmpeqd dst, dst`: every bit 0, or 1.
+    VZero {
+        dst: Reg,
+    },
+    VOnes {
+        dst: Reg,
+    },
 }
 
 impl MachInst for Inst {
@@ -624,6 +750,27 @@ impl MachInst for Inst {
             }
             Inst::ReadSp { dst } => f(dst, Def),
             Inst::WriteSp { src } => f(src, Use),
+            Inst::Sse { op, dst, src, .. } => {
+                f(src, Use);
+                f(dst, if op.defines() { Def } else { UseDef })
+            }
+            Inst::SseShift { dst, .. } => f(dst, UseDef),
+            Inst::LoadV { dst, base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+                f(dst, Def)
+            }
+            Inst::StoreV { src, base, index, .. } => {
+                f(src, Use);
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+            }
+            Inst::LoadFrameV { dst, .. } | Inst::VZero { dst } | Inst::VOnes { dst } => f(dst, Def),
+            Inst::StoreFrameV { src, .. } | Inst::StoreArgV { src, .. } => f(src, Use),
         }
     }
 
@@ -642,6 +789,7 @@ impl MachInst for Inst {
                 Some(Inst::MovImmKeepFlags { dst: *dst, imm: *imm })
             }
             Inst::LeaFrame { .. } | Inst::LeaSym { .. } => Some(self.clone()),
+            Inst::VZero { .. } | Inst::VOnes { .. } => Some(self.clone()),
             _ => None,
         }
     }
@@ -810,6 +958,20 @@ pub struct Fixup {
 fn xmm(r: Reg) -> Reg {
     debug_assert!(r.num() >= XMM0, "{r:?} is not an XMM register");
     Reg::phys(r.num() - XMM0)
+}
+
+/// The number of a register in the encoding, XMM or general.
+fn enc(r: Reg) -> Reg {
+    if r.num() >= XMM0 { xmm(r) } else { r }
+}
+
+/// A vector spilled to the slot `k` takes `k` and `k + 1`, whose address is
+/// the lower.
+fn vector_at(at: FrameRef) -> FrameRef {
+    match at {
+        FrameRef::Spill(k) => FrameRef::Spill(k + 1),
+        at => at,
+    }
 }
 
 impl Asm {
@@ -1404,6 +1566,47 @@ impl Asm {
             Inst::CvtFI { double, s, dst, src } => self.sse(Asm::fp(*double), 0x2c, *s == Size::Q, *dst, xmm(*src)),
             Inst::CvtFF { to_double, dst, src } => {
                 self.sse(Asm::fp(!*to_double), 0x5a, false, xmm(*dst), xmm(*src));
+            }
+            Inst::Sse { op, dst, src, imm } => {
+                if op.0 != 0 {
+                    self.b(op.0);
+                }
+                // `dst` in the register field: a general one for `pextrw`.
+                self.rex(false, enc(*dst), enc(*src), false);
+                self.code.extend_from_slice(&[0x0f, op.1]);
+                self.modrm_rr(enc(*dst), enc(*src));
+                if let Some(imm) = imm {
+                    self.b(*imm)
+                }
+            }
+            Inst::SseShift { op, ext, dst, imm } => {
+                self.b(0x66);
+                self.rex(false, Reg::phys(0), xmm(*dst), false);
+                self.code.extend_from_slice(&[0x0f, *op]);
+                self.modrm_rr(Reg::phys(*ext), xmm(*dst));
+                self.b(*imm)
+            }
+            Inst::LoadV { dst, base, index, off } => {
+                self.rmx(Some(0xf3), false, &[0x0f, 0x6f], xmm(*dst), *base, *index, *off, false)
+            }
+            Inst::StoreV { src, base, index, off } => {
+                self.rmx(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), *base, *index, *off, false)
+            }
+            // The two slots `k` and `k + 1` of a spill: from the lower one.
+            Inst::LoadFrameV { dst, at } => {
+                let off = frame.offset(vector_at(*at));
+                self.rm(Some(0xf3), false, &[0x0f, 0x6f], xmm(*dst), Reg::phys(RBP), off, false)
+            }
+            Inst::StoreFrameV { src, at } => {
+                let off = frame.offset(vector_at(*at));
+                self.rm(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), Reg::phys(RBP), off, false)
+            }
+            Inst::StoreArgV { src, off } => {
+                self.rm(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), Reg::phys(RSP), *off, false)
+            }
+            Inst::VZero { dst } | Inst::VOnes { dst } => {
+                let op = if matches!(inst, Inst::VZero { .. }) { 0xef } else { 0x76 };
+                self.sse(0x66, op, false, xmm(*dst), xmm(*dst))
             }
             Inst::MovIF { s, dst, src } => {
                 self.b(0x66);

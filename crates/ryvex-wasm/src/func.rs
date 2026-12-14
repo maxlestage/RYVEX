@@ -746,6 +746,16 @@ impl Emitter<'_, '_> {
         let ty = f.ty(v);
         let t = ty.unwrap_or(Type::I64);
         match f.inst(v) {
+            Inst::VConst(_)
+            | Inst::VBin(..)
+            | Inst::VIcmp(..)
+            | Inst::VFcmp(..)
+            | Inst::VSplat(_)
+            | Inst::VExtract(..)
+            | Inst::VInsert(..)
+            | Inst::VShuffle(..) => {
+                unreachable!("vectors are scalarized before")
+            }
             Inst::Param(_) | Inst::Phi(_) | Inst::Result(..) | Inst::Nop | Inst::Debug(..) => return,
             Inst::LandingPad { .. } | Inst::TypeId(_) => unreachable!("refused"),
             Inst::Alloca(..) | Inst::StackSave | Inst::StackRestore(_) | Inst::StackArgs(_) => unreachable!("refused"),
@@ -858,6 +868,7 @@ impl Emitter<'_, '_> {
             Inst::Load(a, off) => {
                 let off = self.address(*a, *off);
                 let (opcode, align) = match t {
+                    Type::Vector(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => (op::I32_LOAD8_U, 0),
                     Type::I16 => (op::I32_LOAD16_U, 1),
                     Type::I32 => (op::I32_LOAD, 2),
@@ -877,6 +888,7 @@ impl Emitter<'_, '_> {
                 let xt = f.value_type(*x);
                 self.get(*x);
                 let (opcode, align) = match xt {
+                    Type::Vector(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => (op::I32_STORE8, 0),
                     Type::I16 => (op::I32_STORE16, 1),
                     Type::I32 => (op::I32_STORE, 2),
