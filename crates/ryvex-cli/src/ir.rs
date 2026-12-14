@@ -52,12 +52,13 @@ classes of the JDK of this machine, that of the javac of the PATH or else of JAV
 and 25, with their jmods. Threads, and the pools behind parallel streams, run on
 the Linux of x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE, and BE in
 ELFv2), s390x, MIPS64 (both byte orders) and SPARC64.
-What cannot be compiled (reflection, weak references, and Math.sin, exp, log
-and pow, which java computes with machine code) is refused with the method and
-the way the program reaches it. The classes next to a .class file are read with
-it, and so are those of --classpath A.jar:B (archives and directories, as for
-java). Objects are garbage collected: --heap SIZE sets the memory those alive
-at one moment may take (256m by default, 1g at most; k, m and g are accepted).
+What cannot be compiled (reflection, cleaners and finalizers, and Math.sin,
+exp, log and pow, which java computes with machine code) is refused with the
+method and the way the program reaches it. The classes next to a .class file
+are read with it, and so are those of --classpath A.jar:B (archives and
+directories, as for java). Objects are garbage collected, weak and soft
+references cleared: --heap SIZE sets the memory those alive at one moment may
+take (256m by default, 1g at most; k, m and g are accepted).
 
   ryvex ir check FILE            parse and verify; print a summary
   ryvex ir print FILE            print the module as RYVEX reads it

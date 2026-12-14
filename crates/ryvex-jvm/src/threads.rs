@@ -25,7 +25,13 @@
 //!
 //! What a thread has of its own: its block (the top of its roots, its
 //! `Thread`), its stack of roots, and the values of the `ThreadLocal`s,
-//! in an array of keys and values that its `Thread` holds (`$locals`).
+//! in an array of keys and values that its `Thread` holds (`$locals`),
+//! each key held by a `WeakReference`, so that the value of a
+//! `ThreadLocal` the program no longer reaches goes too.
+//!
+//! The collector clears the weak references while the other threads are
+//! stopped; the references it cleared are given to their queues by the
+//! thread that next calls `System.gc()` or polls a queue (see `gc`).
 //! The exception being thrown is a result of the functions of the
 //! translation (see `emit`), never a global.
 //!

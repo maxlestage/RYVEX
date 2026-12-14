@@ -145,11 +145,13 @@
 //! `java.util.Random` (the numbers of `java` for a seed),
 //! `Collections.shuffle`, `ConcurrentHashMap` and the other collections
 //! of `java.util.concurrent`, `ThreadLocal` and `Thread.currentThread()`
-//! (`JdkAtomics.java`); threads (see below: `ThreadsJoin.java`,
-//! `ThreadsCounters.java`, `ThreadsWaitNotify.java`,
+//! (`JdkAtomics.java`); weak, soft and phantom references, their queues
+//! and `WeakHashMap` (`JdkWeak.java`, see below); threads (see below:
+//! `ThreadsJoin.java`, `ThreadsCounters.java`, `ThreadsWaitNotify.java`,
 //! `ThreadsConcurrent.java`, `ThreadsExceptions.java`, `ThreadsGc.java`,
 //! `ThreadsExecutors.java`, `ThreadsCompletable.java`,
-//! `ThreadsForkJoin.java`, `ThreadsParallel.java`, in `tests/threads.rs`);
+//! `ThreadsForkJoin.java`, `ThreadsParallel.java`, `ThreadsWeak.java`, in
+//! `tests/threads.rs`);
 //! and `Double.parseDouble`,
 //! `Float.parseFloat`, the charsets above and the locales of `Locale` in
 //! formats (`JdkText.java`).
@@ -184,10 +186,13 @@
 //! | `Charset.defaultCharset`, `Charset.forName` | `StandardCharsets.UTF_8`; the charset of `StandardCharsets` of that name (the JDK finds the others by reflection) |
 //! | the atomic operations of `jdk.internal.misc.Unsafe` on the fields of objects and the elements of arrays (`compareAndSet*`, `compareAndExchange*`, `get*`/`put*` in every mode, `getAndAdd*`, `getAndSet*`, the bitwise ones), `objectFieldOffset`, `arrayBaseOffset`, `arrayIndexScale`, the fences | loads, stores and their combinations in a program of one thread, the atomic operations of the machine in one that starts threads; the offsets of this layout, resolved when the field is named by a constant |
 //! | `MethodHandles.lookup`, `privateLookupIn`, `Lookup.findVarHandle`, `findStaticVarHandle`, `MethodHandles.arrayElementVarHandle` in the JDK, with constant classes and names, and the access modes of these `VarHandle`s | a constant handle, and its accesses as above, inlined at each call |
-//! | `Thread.currentThread`, `ThreadLocal` | the main thread, an object made at the first call (named `main`, with the number and the groups `java` gives it), or the `Thread` of the running thread; the value of a `ThreadLocal` in two fields of its own, or in an array of keys and values of each `Thread` |
+//! | `Thread.currentThread`, `ThreadLocal` | the main thread, an object made at the first call (named `main`, with the number and the groups `java` gives it), or the `Thread` of the running thread; the value of a `ThreadLocal` in two fields of its own, or in an array of keys (each held by a `WeakReference`, as in the map of the JDK) and values of each `Thread` |
 //! | with threads: `Thread.start0`, `run`, `sleepNanos`, `yield0`, `interrupt0`, `holdsLock`, `getContextClassLoader`, `Thread$ThreadIdentifiers.next`, `Thread$ThreadNumbering.next`; `Unsafe.park`, `unpark`, `LockSupport.park*`, `unpark`; `SharedThreadContainer.create` and `start`, `ThreadContainers.registerContainer` | a thread of the system; its task; the functions of `threads`; the context of the `Thread`, null unless set; counters; waiting on the futex of the thread; a container that only starts its threads |
 //! | with threads: `ForkJoinPool(byte)`, `DefaultForkJoinWorkerThreadFactory.newThread`, `ForkJoinTask.getThrowableException` (JDK 21) and `getException` (JDK 25), `Runtime.availableProcessors` | the common pool as the JDK makes it when no system property sets it up (the processors but one); a worker without the class loader of the system; the exception the task threw, not one made again by reflection; the processors the system lets the program use (`sched_getaffinity`, 1 in a program of one thread) |
 //! | `Unsafe.staticFieldBase` and `staticFieldOffset` of a constant field, `Reference.reachabilityFence`, `Executors$AutoShutdownDelegatedExecutorService` | the statics of the class and the offset in them; nothing; an executor of one thread that the program shuts down (no cleaner does) |
+//! | `Reference.get0`, `refersTo0`, `clear0` (and those of `PhantomReference`) | the field `referent`, which the collector reads apart and clears (see `gc`) |
+//! | `ReferenceQueue.poll`, `remove(long)`, `remove()` | the references the collector cleared are given to their queues first (`jvm.ref.drain`, the work of the thread `Reference Handler` of the JDK, which is not started), then the queue is polled; `remove` polls again every 10 ms at most until a reference comes or its time is out |
+//! | in a program of one thread: `ReferenceQueue.enqueue0` | the same, without the notification of the threads that wait (`notifyAll` in JDK 25), of which there are none |
 //! | `AtomicLong.VMSupportsCS8`, `jdk.internal.misc.VM.initialize`, `VM.getSavedProperty`, `AccessController.doPrivileged` | true; the level of a booted JDK; null, as no option sets a property; the action, run |
 //! | in a program of one thread: `ForkJoinTask.invoke` and `join`, for the tasks `BigInteger` makes to multiply large numbers | the task, run in the thread of the program |
 //! | `jdk.internal.util.DecimalDigits.uncheckedPutCharLatin1`, `uncheckedPutCharUTF16` | the same stores, without `Unsafe` |
@@ -198,10 +203,8 @@
 //! the import that names the method, the reason and the way from `main`:
 //!
 //! ```text
-//! java.lang.ref.ReferenceQueue.<init>()V is not supported: references the collector knows of (java.lang.ref): there are no weak references, cleaners or finalizers
-//!   reached from java/util/WeakHashMap.<init>(IF)V
-//!   from java/util/WeakHashMap.<init>()V
-//!   from Main.later(Ljava/lang/Runnable;)V
+//! java.lang.ref.Cleaner.create()Ljava/lang/ref/Cleaner; is not supported: cleaners and finalizers (java.lang.ref.Cleaner): there is no thread that runs them
+//!   reached from Main.later(Ljava/lang/Runnable;)V
 //!   from Main.main([Ljava/lang/String;)V
 //! ```
 //!
@@ -211,7 +214,7 @@
 //! | `jdk.internal.access.SharedSecrets` beyond the two methods above | the inside of `java.lang` of the JDK |
 //! | `Math.sin`, `cos`, `tan`, `exp`, `log`, `log10`, `pow` (and `cbrt`, `tanh` with JDK 25) in the program | `java` computes them with code of the machine (the intrinsics of HotSpot), whose results differ from those of `StrictMath` in the last bit for some arguments; the program is told to use `StrictMath` |
 //! | `java.lang.reflect`, `java.lang.invoke` beyond the substitutions above | reflection and method handles |
-//! | `java.lang.ref` | weak references and cleaners |
+//! | `java.lang.ref.Cleaner`, `FinalReference`, `jdk.internal.ref` | cleaners and finalizers, which a thread of the JDK runs |
 //! | `jdk.internal.misc.CDS` beyond the two methods above | the archive of classes |
 //! | `ArraysSupport.vectorizedMismatch`, the other methods of `Preconditions` that take a formatter | not reached by the classes above |
 //! | every other native method | `"a native method, which is not supported"` |
@@ -258,8 +261,9 @@
 //!   classes and the access modes of `VarHandle`s, sequentially
 //!   consistent; `java.util.concurrent` from the bytecode of the JDK:
 //!   `ReentrantLock`, `Condition`, `CountDownLatch`, `ConcurrentHashMap`,
-//!   `LinkedBlockingQueue`, `Semaphore`, `CyclicBarrier`, the executors
-//!   of `Executors` (fixed, cached, single, scheduled) with `submit`,
+//!   `LinkedBlockingQueue`, `ArrayBlockingQueue` and its iterators,
+//!   `Semaphore`, `CyclicBarrier`, the executors of `Executors` (fixed,
+//!   cached, single, scheduled) with `submit`,
 //!   `invokeAll`, `invokeAny`, `Future.get`, `ExecutorCompletionService`,
 //!   `shutdown` and `awaitTermination`; `CompletableFuture`
 //!   (`supplyAsync`, `thenApply`, `thenCombine`, `thenCompose`, `allOf`,
@@ -274,8 +278,16 @@
 //!   `java` prints it (`Exception in thread "Thread-0" ...`, without the
 //!   frames); the program goes on, and ends when `main` and the threads
 //!   that are not daemons have ended, or at `System.exit`.
-//! - A `ThreadLocal` has a value in each thread; `InheritableThreadLocal`
-//!   gives a new thread nothing (refused when it would).
+//! - A `ThreadLocal` has a value in each thread, which goes once the
+//!   `ThreadLocal` cannot be reached (its key is held by a weak
+//!   reference); `InheritableThreadLocal` gives a new thread nothing
+//!   (refused when it would).
+//! - References (`WeakReference`, `SoftReference`, `PhantomReference`,
+//!   `WeakHashMap`, the iterators of `ArrayBlockingQueue`) are cleared by
+//!   the collector while the threads are stopped. Those it cleared go to
+//!   their queues in the thread that next calls `System.gc()`,
+//!   `ReferenceQueue.poll` or `remove` (there is no thread `Reference
+//!   Handler`); a thread in `ReferenceQueue.remove` polls every 10 ms.
 //! - The threads stop for a collection where the bytecode branches back
 //!   and where they wait: a thread that runs a long recursion without a
 //!   loop holds up the collection another needs until it reaches one.
@@ -284,9 +296,7 @@
 //!   that fails in another thread is joined with the exception it threw,
 //!   where `java` may make another of its class, with it as the cause.
 //! - Virtual threads and the list of the threads
-//!   (`Thread.getAllStackTraces`) are refused when the program runs; the
-//!   classes that keep weak references (`ArrayBlockingQueue` and its
-//!   iterators, `WeakHashMap`) when it is imported.
+//!   (`Thread.getAllStackTraces`) are refused when the program runs.
 //!
 //! # Other languages
 //!
@@ -350,9 +360,19 @@
 //!   of the runtime) the program instead writes `Exception in thread
 //!   "main" java.lang.OutOfMemoryError: Java heap space` and ends with
 //!   status 1.
-//! - There are no finalizers, no `Cleaner`, and no weak, soft or phantom
-//!   references (`java.lang.ref` is refused): an object that cannot be
-//!   reached is freed, and nothing is told.
+//! - References (`java.lang.ref`, see `gc`): a weak or phantom reference
+//!   is cleared by the collection that finds its referent reachable no
+//!   other way. A soft reference is cleared only when memory runs out:
+//!   when an allocation finds none after a collection, the allocator
+//!   collects once more clearing every soft reference whose referent is
+//!   not strongly reachable, before an `OutOfMemoryError`; `System.gc()`
+//!   keeps them (a JVM clears them as it sees fit, but before an
+//!   `OutOfMemoryError` too). A reference the collector cleared is in its
+//!   queue once the program calls `System.gc()`, `ReferenceQueue.poll`
+//!   or `remove` (`WeakHashMap` polls its queue at each operation): the
+//!   collector runs no Java code, and no thread hands them over as the
+//!   `Reference Handler` of a JVM does. There are no finalizers and no
+//!   `Cleaner` (refused).
 //! - An uncaught exception is printed as `java` prints it, with its
 //!   causes and the exceptions it suppressed (not those they suppressed
 //!   in turn), but without the lines of the stack trace;

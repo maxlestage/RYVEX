@@ -22,7 +22,7 @@
 //! brings as class files.
 
 use crate::emit::{Fb, V};
-use crate::world::Gen;
+use crate::world::{Gen, REFERENCE, REFERENT};
 
 use ryvex_ir::Type::{I8, I16, I32, I64, Ptr};
 
@@ -45,6 +45,7 @@ const UNSAFE: &str = "jdk/internal/misc/Unsafe";
 const THREAD: &str = "java/lang/Thread";
 const TLR: &str = "java/util/concurrent/ThreadLocalRandom";
 const THREAD_LOCAL: &str = "java/lang/ThreadLocal";
+const QUEUE: &str = "java/lang/ref/ReferenceQueue";
 const SECURE_RANDOM: &str = "the random numbers of the system (java.security.SecureRandom)";
 
 /// The static fields of the JDK that have their value here, without the
@@ -393,8 +394,9 @@ pub(crate) fn no_instances(class: &crate::world::ClassInfo, threads: bool) -> Op
 ///   manager, of which there is none (`System.getSecurityManager`).
 ///
 /// - `java.lang.ref.Reference`, whose initializer starts the thread that
-///   handles the references the collector clears: there are none, and
-///   of its methods only `reachabilityFence` is reached (see [`method`]).
+///   gives the references the collector clears to their queues: here the
+///   program does that itself (see `gc` and [`method`]), and the methods
+///   that would wait for that thread are not reached.
 ///
 /// - `java.util.Tripwire` and `java.util.stream.Tripwire`: `ENABLED`,
 ///   from the property `org.openjdk.java.util.stream.tripwire`; their
@@ -773,10 +775,28 @@ pub(crate) fn method(class: &str, name: &str, desc: &str, threads: bool) -> Opti
         }
         // What keeps an object reachable until then, for its cleaners and
         // finalizers: there are none.
-        ("java/lang/ref/Reference", "reachabilityFence", "(Ljava/lang/Object;)V") => Native(|f| f.ret_void()),
-        _ if class.starts_with("java/lang/ref/") => Cut(
-            "references the collector knows of (java.lang.ref): there are no weak references, cleaners or finalizers",
-        ),
+        (REFERENCE, "reachabilityFence", "(Ljava/lang/Object;)V") => Native(|f| f.ret_void()),
+        // The referent of a reference, which the collector clears (see
+        // `gc`): what the virtual machine does for these.
+        (REFERENCE, "get0", "()Ljava/lang/Object;") => Native(|f| f.ret(f.get(f.param(0), REFERENCE, REFERENT))),
+        (REFERENCE | "java/lang/ref/PhantomReference", "refersTo0", "(Ljava/lang/Object;)Z") => {
+            Native(|f| f.ret(f.get(f.param(0), REFERENCE, REFERENT).eq(f.param(1)).zext(I32)))
+        }
+        (REFERENCE | "java/lang/ref/PhantomReference", "clear0", "()V") => Native(|f| {
+            f.put(f.param(0), REFERENCE, REFERENT, f.null());
+            f.ret_void()
+        }),
+        // A queue first takes the references the collector cleared, which
+        // no thread of the JDK hands over here.
+        (QUEUE, "poll", "()Ljava/lang/ref/Reference;") => Native(poll_queue),
+        (QUEUE, "remove", "(J)Ljava/lang/ref/Reference;") => Native(|f| remove_from_queue(f, f.param(1))),
+        (QUEUE, "remove", "()Ljava/lang/ref/Reference;") => Native(|f| remove_from_queue(f, f.i64(0))),
+        _ if class.starts_with("java/lang/ref/Cleaner")
+            || class.starts_with("jdk/internal/ref/")
+            || class.starts_with("java/lang/ref/Final") =>
+        {
+            Cut("cleaners and finalizers (java.lang.ref.Cleaner): there is no thread that runs them")
+        }
         ("jdk/internal/util/Preconditions", _, _) if desc.contains(BI_FUNCTION) => {
             Cut("only the checks of int indices of jdk.internal.util.Preconditions are supported")
         }
@@ -807,6 +827,8 @@ fn one_thread(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
         | ("java/util/stream/AbstractPipeline", "parallel", "()Ljava/util/stream/BaseStream;")
         | ("java/util/Collection", "parallelStream", "()Ljava/util/stream/Stream;")
         | ("java/math/BigInteger", "parallelMultiply", _) => Some(Native(wants)),
+        // A queue of references, which nothing waits on here.
+        (QUEUE, "enqueue0", "(Ljava/lang/ref/Reference;)Z") => Some(Native(enqueue_alone)),
         // The products and squares of large numbers in `BigInteger` are
         // tasks of `java.util.concurrent`, run in the calling thread unless
         // `parallelMultiply` asks for several: `invoke` runs one there, and
@@ -1060,8 +1082,8 @@ fn with_threads(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
             crate::threads::fence(f);
             f.ret_void()
         }),
-        // The values of the `ThreadLocal`s of a thread: keys and values in
-        // turn in an array its `Thread` holds.
+        // The values of the `ThreadLocal`s of a thread: keys (held by weak
+        // references) and values in turn in an array its `Thread` holds.
         (THREAD_LOCAL, "get" | "getCarrierThreadLocal", "()Ljava/lang/Object;") => Native(|f| {
             let this = f.param(0);
             let at = thread_local(f, this, false);
@@ -1091,6 +1113,79 @@ fn with_threads(class: &str, name: &str, desc: &str) -> Option<Option<Subst>> {
         }
         _ => return None,
     }))
+}
+
+/// `ReferenceQueue.poll`: the references the collector cleared go to
+/// their queues first (`jvm.ref.drain`), then the bytecode of the JDK's
+/// method, with the lock of JDK 21 (a `ReentrantLock`) or the monitor of
+/// JDK 25.
+fn poll_queue(f: &Fb) {
+    const DESC: &str = "()Ljava/lang/ref/Reference;";
+    const LOCK: &str = "java/util/concurrent/locks/ReentrantLock";
+    let this = f.param(0);
+    f.h("ref.drain", &[]);
+    f.if_(f.get(this, QUEUE, "head").eq(0), || f.ret(f.null()));
+    let lock = f.get(this, QUEUE, "lock");
+    if f.w.class(QUEUE).is_ok_and(|c| c.field("notEmpty").is_some()) {
+        f.vcall(LOCK, "lock", "()V", &[lock]);
+        let r = f.scall(QUEUE, "poll0", DESC, &[this]);
+        f.vcall(LOCK, "unlock", "()V", &[lock]);
+        f.ret(r)
+    } else if f.w.threads {
+        f.h("monitor.enter", &[lock]);
+        let r = f.scall(QUEUE, "poll0", DESC, &[this]);
+        f.h("monitor.exit", &[lock]);
+        f.ret(r)
+    } else {
+        f.ret(f.scall(QUEUE, "poll0", DESC, &[this]))
+    }
+}
+
+/// `ReferenceQueue.enqueue0` in a program of one thread: the bytecode
+/// of the JDK, but for the notification of the threads that wait on the
+/// queue (`notifyAll` of JDK 25, which would make the program one of
+/// several threads; `signal` of JDK 21), of which there are none. There
+/// are no `FinalReference`s to count.
+fn enqueue_alone(f: &Fb) {
+    let (this, r) = (f.param(0), f.param(1));
+    let none = if f.w.class(QUEUE).is_ok_and(|c| c.fields.iter().any(|x| x.is_static && x.name == "NULL_QUEUE")) {
+        "NULL_QUEUE"
+    } else {
+        "NULL"
+    };
+    let enqueued = f.static_field(QUEUE, "ENQUEUED").load(Ptr, 0);
+    let queue = f.get(r, REFERENCE, "queue");
+    f.if_(queue.eq(f.static_field(QUEUE, none).load(Ptr, 0)) | queue.eq(enqueued), || f.ret(f.i32(0)));
+    let head = f.get(this, QUEUE, "head");
+    f.put(r, REFERENCE, "next", f.select(head.eq(0), r, head));
+    f.put(this, QUEUE, "head", r);
+    f.put(this, QUEUE, "queueLength", f.get(this, QUEUE, "queueLength") + 1);
+    f.put(r, REFERENCE, "queue", enqueued);
+    f.ret(f.i32(1))
+}
+
+/// `ReferenceQueue.remove`, with a timeout in milliseconds (0 for none):
+/// polls the queue, which takes what the collector cleared, and sleeps
+/// 10 ms at most between two polls, until a reference comes or the time
+/// is out. The collector may run in any thread, which tells no queue: the
+/// one that waits looks again.
+fn remove_from_queue<'a>(f: &'a Fb<'a>, timeout: V<'a>) {
+    let this = f.param(0);
+    f.if_(timeout.slt(0), || f.throw_new("java/lang/IllegalArgumentException", f.lit("Negative timeout value")));
+    let now = || f.scall("java/lang/System", "nanoTime", "()J", &[]);
+    let start = now();
+    f.loop_(|| {
+        let r = f.vcall(QUEUE, "poll", "()Ljava/lang/ref/Reference;", &[this]);
+        f.if_(r.ne(0), || f.ret(r));
+        let slice = f.var_of(f.i64(10));
+        f.if_(timeout.ne(0), || {
+            let left = timeout - (now() - start).sdiv(1_000_000);
+            f.if_(left.sle(0), || f.ret(f.null()));
+            f.if_(left.slt(10), || slice.set(left));
+        });
+        f.scall(THREAD, "sleep", "(J)V", &[slice.get()]);
+    });
+    f.trap();
 }
 
 /// `ForkJoinPool(byte)`: the common pool, as the JDK makes it when no
@@ -1150,52 +1245,83 @@ fn common_pool(f: &Fb) {
 /// The place of the value of the `ThreadLocal` `key` in the thread that
 /// runs: the address of the key in the array of its `Thread`, then the
 /// value. Null if it has none, unless `make`.
+///
+/// The keys are held by `WeakReference`s, as in the map of the JDK: the
+/// value of a `ThreadLocal` the program no longer reaches goes when the
+/// thread next looks through its array, and its place is taken again.
 fn thread_local<'a>(f: &'a Fb<'a>, key: V<'a>, make: bool) -> V<'a> {
     const OBJECTS: &str = "[Ljava/lang/Object;";
-    let thread = f.h("thread.current", &[]);
-    let list = f.var_of(f.get(thread, THREAD, "$locals"));
-    let found = f.var_of(f.null());
-    let free = f.var_of(f.null());
-    f.if_(list.get().ne(0), || {
-        let i = f.var(I32);
-        f.while_(
-            || i.get().slt(f.len(list.get())),
-            || {
-                let at = f.data(list.get()).index(i.get(), 8);
-                let k = at.load(Ptr, 0);
-                f.if_(k.eq(key), || {
-                    found.set(at);
-                    f.break_()
-                });
-                f.if_(k.eq(0) & free.get().eq(0), || free.set(at));
-                i.add(2);
-            },
-        );
-    });
+    const WEAK: &str = "java/lang/ref/WeakReference";
+    let (found, free) = (f.var_of(f.null()), f.var_of(f.null()));
+    look_up_local(f, key, found, free);
     if make {
-        f.if_(found.get().eq(0) & free.get().eq(0), || {
-            // A larger array, the keys and values copied.
-            let n = f.var(I32);
-            f.if_(list.get().ne(0), || n.set(f.len(list.get())));
-            let n = n.get();
-            let grown = f.h("array", &[f.class_ptr(OBJECTS), n * 2 + 8]);
-            let i = f.var(I32);
-            f.while_(
-                || i.get().slt(n),
-                || {
-                    f.data(grown).index(i.get(), 8).store(0, f.data(list.get()).index(i.get(), 8).load(Ptr, 0));
-                    i.add(1);
-                },
-            );
-            f.put(thread, THREAD, "$locals", grown);
-            free.set(f.data(grown).index(n, 8));
-        });
         f.if_(found.get().eq(0), || {
-            free.get().store(0, key);
+            if let Ok(c) = f.w.class(WEAK) {
+                f.w.instantiate(&c);
+            }
+            let weak = f.h("new", &[f.class_ptr(WEAK)]);
+            f.scall(WEAK, "<init>", "(Ljava/lang/Object;)V", &[weak, key]);
+            // The allocation may have collected: the places are found again.
+            look_up_local(f, key, found, free);
+            f.if_(free.get().eq(0), || {
+                // A larger array, the keys and values copied.
+                let thread = f.h("thread.current", &[]);
+                let list = f.get(thread, THREAD, "$locals");
+                let n = f.var(I32);
+                f.if_(list.ne(0), || n.set(f.len(list)));
+                let n = n.get();
+                let grown = f.h("array", &[f.class_ptr(OBJECTS), n * 2 + 8]);
+                let list = f.get(thread, THREAD, "$locals");
+                let i = f.var(I32);
+                f.while_(
+                    || i.get().slt(n),
+                    || {
+                        f.data(grown).index(i.get(), 8).store(0, f.data(list).index(i.get(), 8).load(Ptr, 0));
+                        i.add(1);
+                    },
+                );
+                f.put(thread, THREAD, "$locals", grown);
+                free.set(f.data(grown).index(n, 8));
+            });
+            free.get().store(0, weak);
             found.set(free.get());
         });
     }
     found.get()
+}
+
+/// Looks for the `ThreadLocal` `key` in the array of the running thread:
+/// sets `found` to its place, or null, and `free` to the first free place
+/// before it, or null. The places of the keys the collector cleared are
+/// freed on the way.
+fn look_up_local<'a>(f: &'a Fb<'a>, key: V<'a>, found: crate::emit::Var<'a>, free: crate::emit::Var<'a>) {
+    found.set(f.null());
+    free.set(f.null());
+    let thread = f.h("thread.current", &[]);
+    let list = f.get(thread, THREAD, "$locals");
+    f.if_(list.ne(0), || {
+        let i = f.var(I32);
+        f.while_(
+            || i.get().slt(f.len(list)),
+            || {
+                let at = f.data(list).index(i.get(), 8);
+                i.add(2);
+                let weak = at.load(Ptr, 0);
+                f.if_(weak.ne(0), || {
+                    let k = f.get(weak, REFERENCE, REFERENT);
+                    f.if_(k.eq(key), || {
+                        found.set(at);
+                        f.break_()
+                    });
+                    f.if_(k.eq(0), || {
+                        at.store(0, f.null());
+                        at.store(8, f.null());
+                    });
+                });
+                f.if_(at.load(Ptr, 0).eq(0) & free.get().eq(0), || free.set(at));
+            },
+        );
+    });
 }
 
 /// `ArraysSupport.mismatch(a, b, length)` and `mismatch(a, aFrom, b,

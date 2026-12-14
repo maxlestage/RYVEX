@@ -47,6 +47,42 @@
 //!   list of its size; a page with no object left, and the run of a dead
 //!   large object, are free pages again.
 //!
+//! # References
+//!
+//! An object of a subclass of `java.lang.ref.Reference` (the flag
+//! `FLAG_REFERENCE` of its class) has its `referent` left out of the
+//! offsets of `$refs`. When the collector scans one whose referent is an
+//! object of the heap not marked yet, it links it in a list of the
+//! references found (through the field `discovered`, the last one
+//! pointing at itself, so that a reference in the list never has a null
+//! link and is not linked twice). Once nothing more can be marked, every
+//! reference of that list whose referent is still not marked has its
+//! referent set to null, all at once (the world is stopped when there are
+//! threads), and goes to the list of the references to enqueue,
+//! `jvm.gc.refs`, if its queue is a `ReferenceQueue` other than the
+//! `ReferenceQueue.NULL` of the JDK. That list is a static root, so that
+//! the references in it live until they are given to their queues.
+//!
+//! The collector calls no Java code. `jvm.ref.drain` takes the list (with
+//! the heap lock when there are threads) and calls
+//! `ReferenceQueue.enqueue` for each reference, as the thread
+//! `Reference Handler` of the JDK does, of which there is none here. It
+//! runs at the end of `System.gc()` and `Runtime.gc()`, and before
+//! `ReferenceQueue.poll` and `remove` look at a queue (see `subst`): a
+//! reference the collector cleared is in its queue by the time the
+//! program looks, and `WeakHashMap`, which polls its queue at each
+//! operation, loses its entries whose keys were collected.
+//!
+//! A `SoftReference` (the flag `FLAG_SOFT`) keeps its referent as a
+//! strong one would, until an allocation finds no memory after a
+//! collection: the allocator then collects once more with the soft
+//! references treated as weak ones, if the first collection kept any
+//! (`SOFT_KEPT`), before it gives up. So the soft references are all
+//! cleared before an `OutOfMemoryError`, as Java guarantees, and never
+//! before memory runs out (`System.gc()` keeps them). A
+//! `PhantomReference` is cleared as a weak one; there are no finalizers,
+//! so nothing can make its referent reachable again.
+//!
 //! When a collection does not free enough, `jvm.alloc` ends the program
 //! with the message of `java` for an `OutOfMemoryError`; `jvm.try_alloc`
 //! gives null instead, from which the allocation instructions of the
@@ -64,7 +100,7 @@ use crate::GcFault;
 use crate::bytes;
 use crate::emit::{Fb, V};
 use crate::roots;
-use crate::runtime::{Helper, plain};
+use crate::runtime::{Helper, java, plain};
 use crate::world::*;
 use ryvex_ir::{Data, Function, Inst, Linkage, Reloc, RelocForm, Type, Value};
 use std::collections::{HashMap, HashSet};
@@ -94,6 +130,23 @@ const CLASSES: &str = "jvm.gc.classes";
 const STATICS: &str = "jvm.gc.statics";
 /// A count: while it is not zero the allocator does not collect.
 const QUIET: &str = "jvm.gc.quiet";
+/// The lists of references (see the module): the references to enqueue
+/// (a static root), the references found by the collection that runs,
+/// whether it clears the soft references, and how many soft references
+/// it kept.
+const REFS: &str = "jvm.gc.refs";
+const PENDING: i32 = 0;
+const DISCOVERED: i32 = 8;
+const CLEAR_SOFT: i32 = 16;
+const SOFT_KEPT: i32 = 24;
+/// Where the fields of a `Reference` are, written when the module is
+/// finished, all classes known: the offsets of `referent`, `discovered`
+/// and `queue`, and the class of `ReferenceQueue.NULL`
+/// (`ReferenceQueue$Null`), whose queues take nothing.
+const LAYOUT: &str = "jvm.gc.reference";
+/// The address of `jvm.ref.drain` if the program has references, null
+/// otherwise: what `System.gc()` calls after the collection.
+const DRAIN: &str = "jvm.gc.handler";
 /// The end of the name of the body of a function that counts itself in
 /// `jvm.gc.quiet`: see [`crate::runtime::quiet`].
 pub(crate) const QUIET_BODY: &str = ".do";
@@ -152,6 +205,17 @@ pub(crate) const HELPERS: &[Helper] = &[
     plain("gc.cell_page", &[], Some(I64), cell_page),
     plain("gc.page_run", &[I64], Some(I64), page_run),
     plain("gc.collect", &[], None, collect),
+    // A collection that clears the soft references too.
+    plain("gc.collect_all", &[], None, |f| {
+        memory(f);
+        let refs = f.addr(REFS);
+        refs.store(CLEAR_SOFT, f.i64(1));
+        f.h("gc.collect", &[]);
+        refs.store(CLEAR_SOFT, f.i64(0));
+        f.ret_void()
+    }),
+    plain("gc.references", &[], None, clear_references),
+    java("ref.drain", &[], None, drain_references),
     plain("gc.run", &[], None, |f| {
         if f.w.threads {
             f.h("gc.lock", &[]);
@@ -236,6 +300,8 @@ fn memory(f: &Fb) {
     zeros(w, PAGES, pages.max(1) * 8, 8);
     zeros(w, MARKS, mark_entries(f) as u64 * 8, 8);
     zeros(w, roots::ROOTS, ROOT_BYTES, 8);
+    zeros(w, REFS, 32, 8);
+    w.root(REFS, PENDING as u32, 1);
     w.add_data(Data {
         name: roots::TOP.into(),
         linkage: Linkage::Local,
@@ -373,13 +439,13 @@ fn small(f: &Fb) {
             f.ret(cell)
         });
     };
-    let collect = || {
-        f.h("gc.collect", &[]);
-        collected.set(f.i32(1));
+    let collect = |all: bool| {
+        f.h(if all { "gc.collect_all" } else { "gc.collect" }, &[]);
+        collected.set(f.i32(if all { 2 } else { 1 }));
         take();
     };
     let quiet = f.addr(quiet(f.w)).load(I64, 0).ne(0);
-    f.if_(due(f, state.load(I64, USED), list) & quiet.not(), collect);
+    f.if_(due(f, state.load(I64, USED), list) & quiet.not(), || collect(false));
     f.loop_(|| {
         let page = f.h("gc.cell_page", &[]);
         f.if_(page.sge(0), || {
@@ -403,10 +469,25 @@ fn small(f: &Fb) {
             list.store(GIVEN, list.load(I64, GIVEN) + PAGE);
             take();
         });
-        f.if_(collected.get().ne(0) | quiet, || f.ret(f.null()));
-        collect();
+        collect_again(f, collected, quiet, collect);
     });
     f.trap();
+}
+
+/// When the pages an allocation needs are not there: collects, or, after
+/// a collection that kept the referents of soft references, collects
+/// again clearing them (`collect(true)`); returns null when that is
+/// done or cannot be.
+fn collect_again<'a>(f: &'a Fb<'a>, collected: crate::emit::Var<'a>, quiet: V<'a>, collect: impl Fn(bool)) {
+    f.if_(quiet | collected.get().eq(2), || f.ret(f.null()));
+    f.if_else(
+        collected.get().eq(0),
+        || collect(false),
+        || {
+            f.if_(f.addr(REFS).load(I64, SOFT_KEPT).eq(0), || f.ret(f.null()));
+            collect(true);
+        },
+    );
 }
 
 /// Whether a collection is due before pages are taken, `used` being the
@@ -426,13 +507,13 @@ fn large(f: &Fb) {
     let n = (size + (PAGE - 1)).lshr(PAGE_SHIFT);
     f.if_(n.ugt(pages(f)), || f.ret(f.null()));
     let collected = f.var(I32);
-    let collect = || {
-        f.h("gc.collect", &[]);
-        collected.set(f.i32(1));
+    let collect = |all: bool| {
+        f.h(if all { "gc.collect_all" } else { "gc.collect" }, &[]);
+        collected.set(f.i32(if all { 2 } else { 1 }));
     };
     let given = state.offset(f.i64(8 * SIZES.len() as i64));
     let quiet = f.addr(quiet(f.w)).load(I64, 0).ne(0);
-    f.if_(due(f, state.load(I64, USED) + n - 1, given) & quiet.not(), collect);
+    f.if_(due(f, state.load(I64, USED) + n - 1, given) & quiet.not(), || collect(false));
     f.loop_(|| {
         let page = f.h("gc.page_run", &[n]);
         f.if_(page.sge(0), || {
@@ -453,8 +534,7 @@ fn large(f: &Fb) {
             given.store(GIVEN, given.load(I64, GIVEN) + (n << PAGE_SHIFT));
             f.ret(page_address(f, page));
         });
-        f.if_(collected.get().ne(0) | quiet, || f.ret(f.null()));
-        collect();
+        collect_again(f, collected, quiet, collect);
     });
     f.trap();
 }
@@ -521,6 +601,7 @@ fn collect(f: &Fb) {
     memory(f);
     let state = f.addr(STATE);
     state.store(SP, f.i64(0));
+    f.addr(REFS).store(SOFT_KEPT, f.i64(0));
     if f.w.threads {
         // The other threads stop; the stacks of roots of every thread.
         f.h("gc.stop", &[]);
@@ -567,6 +648,7 @@ fn collect(f: &Fb) {
             f.h("gc.rescan", &[]);
         },
     );
+    f.h("gc.references", &[]);
     f.h("gc.sweep", &[]);
     if f.w.threads {
         f.h("gc.resume", &[]);
@@ -678,7 +760,106 @@ fn scan(f: &Fb) {
             );
         });
     }
+    f.if_((class.load(I32, CLASS_FLAGS) & FLAG_REFERENCE).ne(0), || discover(f, p, class));
     f.ret_void();
+}
+
+/// In `scan`, for the reference `p` of the class `class`: marks its
+/// referent if it is soft and soft references are kept, or links it in
+/// the list of the references found if its referent is an object of the
+/// heap not marked yet and it is not linked already. Returns.
+fn discover<'a>(f: &'a Fb<'a>, p: V<'a>, class: V<'a>) {
+    let (layout, refs) = (f.addr(LAYOUT), f.addr(REFS));
+    let referent = p.offset(layout.load(I64, 0)).load(Ptr, 0);
+    f.if_(referent.eq(0), || f.ret_void());
+    let soft = (class.load(I32, CLASS_FLAGS) & FLAG_SOFT).ne(0);
+    f.if_(soft & refs.load(I64, CLEAR_SOFT).eq(0), || {
+        refs.store(SOFT_KEPT, refs.load(I64, SOFT_KEPT) + 1);
+        f.h("gc.mark", &[referent]);
+        f.ret_void()
+    });
+    // A constant outside the heap is always reachable.
+    let offset = referent.bitcast(I64) - f.addr(HEAP).bitcast(I64);
+    f.if_(offset.uge(pages(f) << PAGE_SHIFT), || f.ret_void());
+    f.if_((referent.load(I64, 0) & 1).ne(0), || f.ret_void());
+    let link = p.offset(layout.load(I64, 8));
+    f.if_(link.load(Ptr, 0).ne(0), || f.ret_void());
+    let head = refs.load(Ptr, DISCOVERED);
+    link.store(0, f.select(head.eq(0), p, head));
+    refs.store(DISCOVERED, p);
+    f.ret_void()
+}
+
+/// After the marking: clears the referents of the references found that
+/// are still not marked, and moves those that have a queue to the list
+/// of the references to enqueue. The links of the others are null again.
+fn clear_references(f: &Fb) {
+    let (layout, refs) = (f.addr(LAYOUT), f.addr(REFS));
+    let (referent_at, link_at, queue_at) = (layout.load(I64, 0), layout.load(I64, 8), layout.load(I64, 16));
+    let null_queue = layout.load(I64, 24);
+    let r = f.var_of(refs.load(Ptr, DISCOVERED));
+    refs.store(DISCOVERED, f.null());
+    let pending = f.var_of(refs.load(Ptr, PENDING));
+    f.while_(
+        || r.get().ne(0),
+        || {
+            let p = r.get();
+            let link = p.offset(link_at);
+            let next = link.load(Ptr, 0);
+            r.set(f.select(next.eq(p), f.null(), next));
+            link.store(0, f.null());
+            let slot = p.offset(referent_at);
+            f.if_((slot.load(Ptr, 0).load(I64, 0) & 1).ne(0), || f.continue_());
+            slot.store(0, f.null());
+            // The header of the queue carries its mark.
+            let queue = p.offset(queue_at).load(Ptr, 0);
+            f.if_(queue.eq(0), || f.continue_());
+            f.if_((queue.load(I64, 0) & -2).eq(null_queue), || f.continue_());
+            link.store(0, f.select(pending.get().eq(0), p, pending.get()));
+            pending.set(p);
+        },
+    );
+    refs.store(PENDING, pending.get());
+    f.ret_void();
+}
+
+/// `jvm.ref.drain`: gives the references the collector cleared to their
+/// queues, in the thread that calls it (see the module).
+fn drain_references(f: &Fb) {
+    const QUEUE: &str = "java/lang/ref/ReferenceQueue";
+    memory(f);
+    let refs = f.addr(REFS);
+    if f.w.threads {
+        f.h("gc.lock", &[]);
+    }
+    let r = f.var_of(refs.load(Ptr, PENDING));
+    refs.store(PENDING, f.null());
+    if f.w.threads {
+        f.h("gc.unlock", &[]);
+    }
+    f.while_(
+        || r.get().ne(0),
+        || {
+            let p = r.get();
+            let next = f.get(p, REFERENCE, "discovered");
+            f.put(p, REFERENCE, "discovered", f.null());
+            r.set(f.select(next.eq(p), f.null(), next));
+            let queue = f.get(p, REFERENCE, "queue");
+            f.if_(queue.ne(0), || {
+                f.vcall(QUEUE, "enqueue", "(Ljava/lang/ref/Reference;)Z", &[queue, p]);
+            });
+        },
+    );
+    f.ret_void();
+}
+
+/// In `System.gc()` and `Runtime.gc()`, after the collection: gives the
+/// references it cleared to their queues, if the program has references.
+pub(crate) fn after_collection(f: &Fb) {
+    let drain = f.addr(DRAIN).load(Ptr, 0);
+    f.if_(drain.ne(0), || {
+        f.jcall_ind(drain, &[], None);
+    });
 }
 
 /// Scans the objects that wait in the stack until it is empty.
@@ -917,6 +1098,48 @@ fn sweep(f: &Fb) {
     f.ret_void();
 }
 
+/// The layout of the references, and what `System.gc()` calls after a
+/// collection: see [`LAYOUT`] and [`DRAIN`].
+fn references(w: &World<'_>, functions: &[Function]) {
+    let mut layout = vec![0; 32];
+    let mut relocs = vec![];
+    if let Some(reference) = w.loaded(REFERENCE) {
+        for (at, name) in [(0, REFERENT), (8, "discovered"), (16, "queue")] {
+            let offset = reference.field(name).expect("a field of java.lang.ref.Reference").offset;
+            bytes::put_u64(w.order(), &mut layout, at, offset as u64);
+        }
+        if let Some(null) = w.loaded("java/lang/ref/ReferenceQueue$Null") {
+            relocs.push(Reloc { offset: 24, symbol: null.symbol(), addend: 0, form: RelocForm::Abs64 });
+        }
+    }
+    w.add_data(Data {
+        name: LAYOUT.into(),
+        linkage: Linkage::Local,
+        writable: false,
+        align: 8,
+        bytes: layout,
+        zeros: 0,
+        section: None,
+        relocs,
+    });
+    let drain = "jvm.ref.drain";
+    let relocs = if functions.iter().any(|f| f.name == drain) {
+        vec![Reloc { offset: 0, symbol: drain.into(), addend: 0, form: RelocForm::Abs64 }]
+    } else {
+        vec![]
+    };
+    w.add_data(Data {
+        name: DRAIN.into(),
+        linkage: Linkage::Local,
+        writable: false,
+        align: 8,
+        bytes: vec![0; 8],
+        zeros: 0,
+        section: None,
+        relocs,
+    });
+}
+
 /// Finishes the module of a program that allocates: the table of the
 /// static roots, and the roots of every function (see `roots`).
 pub(crate) fn finish(w: &World<'_>, functions: &mut [Function]) -> Result<(), crate::Error> {
@@ -943,6 +1166,7 @@ pub(crate) fn finish(w: &World<'_>, functions: &mut [Function]) -> Result<(), cr
         section: None,
         relocs,
     });
+    references(w, functions);
 
     // The functions that may collect: those that call one that may. A
     // call through a table of methods may reach every function that

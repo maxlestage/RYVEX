@@ -25,7 +25,8 @@
 //!  0  the descriptor of java.lang.Class (null if the program never uses it)
 //!  8  the name, a String ("java.lang.String", "[I")
 //! 16  the descriptor of the superclass
-//! 24  flags (i32): 1 interface, 2 array, 4 class of the library, 8 abstract
+//! 24  flags (i32): 1 interface, 2 array, 4 class of the library, 8 abstract,
+//!     16 primitive, 32 a `java.lang.ref.Reference`, 64 a `SoftReference`
 //! 28  the size of an instance, or of an element for an array (i32)
 //! 32  the descriptor of the element class, for an array of references
 //! 40  the supertypes: a count (i64), then the descriptor of every class
@@ -35,7 +36,9 @@
 //! 56  for an enum, a function giving the array of its constants
 //! 64  the references an instance holds, for the collector: a count
 //!     (i32), then the offset (i32) of each field of reference type;
-//!     null when there are none, and for arrays
+//!     null when there are none, and for arrays. The `referent` of a
+//!     `java.lang.ref.Reference` is not among them: the collector reads
+//!     it apart (see `gc`)
 //! 72  the descriptor of the class of the arrays of this class, if the
 //!     program has it (for `java.lang.reflect.Array.newInstance`)
 //! 80  the virtual methods, 8 bytes each
@@ -70,6 +73,16 @@ pub(crate) const FLAG_ARRAY: i64 = 2;
 pub(crate) const FLAG_LIBRARY: i64 = 4;
 pub(crate) const FLAG_ABSTRACT: i64 = 8;
 pub(crate) const FLAG_PRIMITIVE: i64 = 16;
+/// A subclass of `java.lang.ref.Reference`, whose referent the collector
+/// does not follow as it follows the other fields (see `gc`).
+pub(crate) const FLAG_REFERENCE: i64 = 32;
+/// A subclass of `java.lang.ref.SoftReference`.
+pub(crate) const FLAG_SOFT: i64 = 64;
+
+/// The class of the references the collector knows of, and the field it
+/// clears.
+pub(crate) const REFERENCE: &str = "java/lang/ref/Reference";
+pub(crate) const REFERENT: &str = "referent";
 
 /// The names of the classes of the primitive types and of `void`
 /// (`int.class`): classes of the library without a superclass, of which
@@ -1128,6 +1141,11 @@ impl<'w> World<'w> {
                     crate::runtime::enum_values_fn(self, &c);
                 }
             }
+            // What gives the references the collector cleared to their
+            // queues, once the program has references (see `gc`).
+            if self.loaded(REFERENCE).is_some() {
+                self.helper("ref.drain");
+            }
             self.build_waiting();
             if self.queue.borrow().is_empty() {
                 self.stub_waiting();
@@ -1241,11 +1259,13 @@ impl<'w> World<'w> {
             }
         }
 
-        // The fields of reference type, those of the superclasses too.
+        // The fields of reference type, those of the superclasses too, but
+        // the referent of a `Reference`.
         let mut offsets: Vec<u32> = vec![];
         let mut k = Some(c);
         while let Some(class) = k {
-            offsets.extend(class.fields.iter().filter(|f| !f.is_static && f.ty.is_ref()).map(|f| f.offset));
+            let weak = |f: &FieldInfo| class.name == REFERENCE && f.name == REFERENT;
+            offsets.extend(class.fields.iter().filter(|f| !f.is_static && f.ty.is_ref() && !weak(f)).map(|f| f.offset));
             k = class.super_class.as_ref();
         }
         offsets.sort_unstable();
@@ -1275,12 +1295,15 @@ impl<'w> World<'w> {
         ptr(&mut bytes, &mut relocs, Some(self.str(&descriptor::dotted(&c.name))));
         ptr(&mut bytes, &mut relocs, c.super_class.as_ref().map(|s| s.symbol()));
         let mut flags = 0;
+        let below = |name: &str| !c.is_interface() && self.loaded(name).is_some_and(|r| c.is_subclass_of(&r));
         for (on, flag) in [
             (c.is_interface(), FLAG_INTERFACE),
             (c.is_array(), FLAG_ARRAY),
             (c.library, FLAG_LIBRARY),
             (c.access & cf::ACC_ABSTRACT != 0, FLAG_ABSTRACT),
             (PRIMITIVES.contains(&&*c.name), FLAG_PRIMITIVE),
+            (below(REFERENCE), FLAG_REFERENCE),
+            (below("java/lang/ref/SoftReference"), FLAG_SOFT),
         ] {
             if on {
                 flags |= flag;

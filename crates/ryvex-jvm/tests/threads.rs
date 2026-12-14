@@ -180,6 +180,15 @@ fn parallel_streams() {
     threaded("ThreadsParallel", 32 << 20);
 }
 
+/// Weak references with threads: an `ArrayBlockingQueue` between
+/// producers and consumers while a thread iterates over it, a
+/// `WeakHashMap` that threads share, and a `ReferenceQueue` a thread
+/// waits on while another collects.
+#[test]
+fn weak_references() {
+    threaded("ThreadsWeak", 16 << 20);
+}
+
 /// A module that starts threads is linked for the Linux of x86-64,
 /// AArch64, RISC-V 64, LoongArch64, PowerPC64 (LE, and BE with ELFv2),
 /// s390x, MIPS64 and SPARC64 only: the other targets refuse it with a

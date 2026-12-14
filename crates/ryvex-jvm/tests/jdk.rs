@@ -91,6 +91,28 @@ fn text() {
     library("JdkText", 4 << 20);
 }
 
+/// Weak, soft and phantom references, their queues and `WeakHashMap`:
+/// in the interpreter, and as executables of this machine and of every
+/// target that runs threads, under qemu (`tests/threads.rs`).
+#[test]
+fn references() {
+    if let Some(jdk) = jdk("JdkWeak") {
+        let host = ryvex_codegen::Arch::host();
+        let others: Vec<_> = ryvex_codegen::threads::ARCHES.into_iter().filter(|a| Some(*a) != host).collect();
+        differential_jdk("JdkWeak", "JdkWeak", &Options { heap_bytes: 4 << 20, ..Options::default() }, &jdk, &others);
+    }
+}
+
+/// With a collection at every allocation: the references and the
+/// objects they refer to are where the collector finds them.
+#[test]
+fn stressed_references() {
+    if let Some(jdk) = jdk("JdkWeak") {
+        let options = Options { heap_bytes: 4 << 20, gc_stress: true, ..Options::default() };
+        differential_jdk("JdkWeak-stress", "JdkWeak", &options, &jdk, BIG);
+    }
+}
+
 /// With a collection at every allocation.
 #[test]
 fn stressed() {
@@ -175,7 +197,11 @@ fn what_is_cut_is_refused_with_its_reason() {
         ("sines", "System.out.println(Math.sin(1));", "StrictMath has the same function"),
         ("sines by reference", "System.out.println(List.of(1.0).stream().map(Math::sin).toList());", "Math.sin(D)D"),
         ("locales", "System.out.println(String.format(new Locale(\"tr\"), \"%.2f\", 1.5));", "java.util.Locale.<init>"),
-        ("weak references", "System.out.println(new java.lang.ref.WeakReference<>(\"a\").get());", "java.lang.ref"),
+        (
+            "cleaners",
+            "java.lang.ref.Cleaner.create().register(args, () -> {});",
+            "cleaners and finalizers (java.lang.ref.Cleaner)",
+        ),
         ("reflection", "System.out.println(String.class.getMethods().length);", "java.lang.Class.getMethods"),
     ];
     for (name, body, want) in cuts {

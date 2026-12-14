@@ -197,6 +197,7 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             .static_method("lineSeparator", STRING_DESC, |f| f.ret(f.lit("\n")))
             .static_method("gc", "()V", |f| {
                 f.h("gc.run", &[]);
+                crate::gc::after_collection(f);
                 f.ret_void()
             })
             .static_method("nanoTime", "()J", |f| {
@@ -224,6 +225,7 @@ pub(super) fn class(name: &str) -> Option<ClassSpec> {
             })
             .method("gc", "()V", |f| {
                 f.h("gc.run", &[]);
+                crate::gc::after_collection(f);
                 f.ret_void()
             })
             .method("maxMemory", "()J", |f| f.ret(f.i64(f.w.options.heap_bytes as i64)))
