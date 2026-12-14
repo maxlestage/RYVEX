@@ -445,13 +445,20 @@ impl Fx<'_, '_> {
                 Ok(vec![self.ptr_add(p, rel)])
             }
             "threadlocal" => {
-                // Android below API level 29: the copy of the running thread.
+                // Android: the copy of the running thread.
                 let crate::llvm::Operand::Const(crate::llvm::Const::Global(g)) = &a(0)?.value else {
                     return err("thread-local variables are not supported");
                 };
+                if self.cx.elf_tls {
+                    // From API level 29 on, those of ELF: from the function
+                    // the backend adds.
+                    let f = ryvex_codegen::tls::address_function(&crate::consts::symbol(g));
+                    return Ok(vec![self.push(Inst::Call(f, vec![], false), Some(Type::Ptr))]);
+                }
                 if !self.cx.emulated_tls {
                     return err("thread-local variables are not supported");
                 }
+                // Below it, emulated.
                 let control = self.addr(ryvex_codegen::android::emutls_control(&crate::consts::symbol(g)));
                 let get = ryvex_codegen::android::EMUTLS_GET_ADDRESS.into();
                 Ok(vec![self.push(Inst::Call(get, vec![control], false), Some(Type::Ptr))])

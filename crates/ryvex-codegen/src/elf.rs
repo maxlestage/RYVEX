@@ -563,6 +563,31 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // R_RISCV_TPREL_HI20, R_RISCV_TPREL_LO12_I.
         (Arch::Riscv64, RelocKind::RvTprelHi20) => 29,
         (Arch::Riscv64, RelocKind::RvTprelLo12I) => 30,
+        // The other models of thread-local variables (see `crate::tls`):
+        // R_X86_64_TPOFF32, R_X86_64_GOTTPOFF, R_X86_64_TLSGD,
+        // R_X86_64_TLSLD, R_X86_64_DTPOFF32;
+        // R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21,
+        // R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC, R_AARCH64_TLSDESC_ADR_PAGE21,
+        // R_AARCH64_TLSDESC_LD64_LO12, R_AARCH64_TLSDESC_ADD_LO12,
+        // R_AARCH64_TLSDESC_CALL; R_RISCV_TLS_GOT_HI20,
+        // R_RISCV_TLSDESC_HI20, R_RISCV_TLSDESC_LOAD_LO12,
+        // R_RISCV_TLSDESC_ADD_LO12, R_RISCV_TLSDESC_CALL.
+        (Arch::X86_64, RelocKind::X64TpOff32) => 23,
+        (Arch::X86_64, RelocKind::X64GotTpOff) => 22,
+        (Arch::X86_64, RelocKind::X64TlsGd) => 19,
+        (Arch::X86_64, RelocKind::X64TlsLd) => 20,
+        (Arch::X86_64, RelocKind::X64DtpOff32) => 21,
+        (Arch::Aarch64, RelocKind::A64TlsIePage21) => 541,
+        (Arch::Aarch64, RelocKind::A64TlsIeLo12) => 542,
+        (Arch::Aarch64, RelocKind::A64TlsDescPage21) => 562,
+        (Arch::Aarch64, RelocKind::A64TlsDescLo12) => 563,
+        (Arch::Aarch64, RelocKind::A64TlsDescAddLo12) => 564,
+        (Arch::Aarch64, RelocKind::A64TlsDescCall) => 569,
+        (Arch::Riscv64, RelocKind::RvTlsGotHi20) => 21,
+        (Arch::Riscv64, RelocKind::RvTlsDescHi20) => 62,
+        (Arch::Riscv64, RelocKind::RvTlsDescLoadLo12) => 63,
+        (Arch::Riscv64, RelocKind::RvTlsDescAddLo12) => 64,
+        (Arch::Riscv64, RelocKind::RvTlsDescCall) => 65,
         // R_LARCH_TLS_LE_HI20, R_LARCH_TLS_LE_LO12.
         (Arch::Loongarch64, RelocKind::LaTlsLeHi20) => 83,
         (Arch::Loongarch64, RelocKind::LaTlsLeLo12) => 84,
@@ -700,11 +725,16 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
 }
 
 /// Writes a relocatable object that has thread-local variables: the data
-/// objects named in `thread_locals` go to `.tdata`, where each thread gets
-/// its own copy of them, and their symbols are thread-local, as are the
-/// symbols of that set the object only refers to. Their addresses are
-/// reached through the thread pointer, with the relocations of the
-/// local-exec model (`A64TlsLe*`, `RvTprel*`, `LaTlsLe*`, `PpcTprel16*`).
+/// objects named in `thread_locals`, and those of the sections `.tdata` and
+/// `.tbss` ([`crate::tls`]), go to `.tdata`, where each thread gets its own
+/// copy of them, or to `.tbss` when they are only zeros (and do not name a
+/// section, or name `.tbss`), and their symbols are thread-local, as are
+/// the symbols of that set the object only refers to and those of the
+/// relocations of thread-local variables
+/// ([`RelocKind::is_thread_local`]). Their addresses are reached through
+/// the thread pointer, with the relocations of the local-exec model
+/// (`A64TlsLe*`, `RvTprel*`, `LaTlsLe*`, `PpcTprel16*`), or of the others
+/// that [`crate::tls`] names.
 ///
 /// For position-independent code ([`crate::pic`]), the read-only data that
 /// holds absolute addresses goes to `.data.rel.ro`, the data's relative
@@ -734,15 +764,29 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut rodata = vec![];
     let mut data = vec![];
     let mut tdata = vec![];
-    let is_tls = |name: &str| thread_locals.contains(name);
+    let tls_names: HashSet<&str> = thread_locals
+        .iter()
+        .map(String::as_str)
+        .chain(obj.data.iter().filter(|d| crate::tls::is_variable(d)).map(|d| d.name.as_str()))
+        .collect();
+    let is_tls = |name: &str| tls_names.contains(name);
+    // The section a thread-local object names, `.tdata` or `.tbss`, is the
+    // one of its kind.
+    let section_of = |d: &ryvex_ir::Data| d.section.clone().filter(|s| !(is_tls(&d.name) && crate::tls::is_section(s)));
     let in_bss = |d: &ryvex_ir::Data| d.section.is_none() && !is_tls(&d.name) && only_zeros(d);
+    let in_tbss = |d: &ryvex_ir::Data| {
+        is_tls(&d.name) && only_zeros(d) && d.section.as_deref().is_none_or(|s| s.starts_with(".tbss"))
+    };
     // The numbers of the sections after the fixed ones.
-    let has_tls = obj.data.iter().any(|d| is_tls(&d.name));
+    let has_tls = obj.data.iter().any(|d| is_tls(&d.name) && !in_tbss(d));
     let has_bss = obj.data.iter().any(in_bss);
+    let has_tbss = obj.data.iter().any(in_tbss);
     debug_assert_eq!(TDATA, FIXED_SECTIONS);
     let bss_shndx = FIXED_SECTIONS + if has_tls { 2 } else { 0 };
-    let first_named = bss_shndx + has_bss as u16;
+    let tbss_shndx = bss_shndx + has_bss as u16;
+    let first_named = tbss_shndx + has_tbss as u16;
     let mut bss_len = 0u64;
+    let mut tbss_len = 0u64;
     let mut data_at = vec![];
     // The sections that objects name come after `.bss`; the section of each
     // object.
@@ -757,14 +801,21 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             bss_len += d.zeros;
             continue;
         }
+        if in_tbss(d) {
+            tbss_len = tbss_len.next_multiple_of(align);
+            data_at.push(tbss_len);
+            data_shndx.push(tbss_shndx);
+            tbss_len += d.zeros;
+            continue;
+        }
         // Addresses the dynamic linker writes, in data that is read-only
         // once it has: no relocation of text.
         let relro = relocatable
-            && d.section.is_none()
+            && section_of(d).is_none()
             && !d.writable
             && !is_tls(&d.name)
             && d.relocs.iter().any(|r| matches!(r.form, ryvex_ir::RelocForm::Abs64 | ryvex_ir::RelocForm::Abs32));
-        let section = if relro { Some(DATA_REL_RO.to_string()) } else { d.section.clone() };
+        let section = if relro { Some(DATA_REL_RO.to_string()) } else { section_of(d) };
         let sec = match &section {
             // The block of a thread is one section: `.tdata`.
             Some(name) if is_tls(&d.name) => {
@@ -873,11 +924,12 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             }
         }
     }
-    // Labels for the RISC-V pairs `auipc` + `addi`.
+    // Labels for the RISC-V pairs `auipc` + `addi` (and the instructions
+    // after the `auipc` of a descriptor of a thread-local variable).
     let mut pcrel_labels: HashMap<(usize, u32), String> = HashMap::new();
     for (i, f) in obj.functions.iter().enumerate() {
         for r in &f.relocs {
-            if r.kind == RelocKind::RvPcrelLo12I {
+            if r.kind.names_auipc() && !pcrel_labels.contains_key(&(i, r.addend as u32)) {
                 let at = r.addend as u32;
                 let name = format!(".Lpcrel_{i}_{at}");
                 add(&name, Linkage::Local, 1, func_at[i] + at as u64, 0, 0);
@@ -906,7 +958,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     let mut undefined = vec![];
     for f in &obj.functions {
         for r in &f.relocs {
-            if r.kind != RelocKind::RvPcrelLo12I && !defined.contains_key(r.symbol.as_str()) {
+            if !r.kind.names_auipc() && !defined.contains_key(r.symbol.as_str()) {
                 undefined.push(r.symbol.clone());
             }
         }
@@ -920,8 +972,16 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     }
     undefined.sort();
     undefined.dedup();
+    // The variables the object reaches as thread-local ones.
+    let tls_reached: HashSet<&str> = obj
+        .functions
+        .iter()
+        .flat_map(|f| &f.relocs)
+        .filter(|r| r.kind.is_thread_local())
+        .map(|r| r.symbol.as_str())
+        .collect();
     for u in &undefined {
-        let kind = if is_tls(u) { STT_TLS } else { 0 };
+        let kind = if is_tls(u) || tls_reached.contains(u.as_str()) { STT_TLS } else { 0 };
         let other = visibility(u);
         globals.push(Sym { name: strtab.add(u), info: 1 << 4 | kind, other, shndx: 0, value: 0, size: 0 });
     }
@@ -980,7 +1040,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     for (i, f) in obj.functions.iter().enumerate() {
         for r in &f.relocs {
             let at = func_at[i] + r.offset as u64;
-            if r.kind == RelocKind::RvPcrelLo12I {
+            if r.kind.names_auipc() {
                 rela(&mut rela_text, at, r.kind, &pcrel_labels[&(i, r.addend as u32)], 0)?;
                 continue;
             }
@@ -1071,7 +1131,9 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     sections.push(Section::new(".note.GNU-stack", SHT_PROGBITS, 0, vec![], 1));
     debug_assert_eq!(sections.len() + 1, FIXED_SECTIONS as usize);
     if has_tls {
-        let align = obj.data.iter().filter(|d| is_tls(&d.name)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
+        let align =
+            obj.data.iter().filter(|d| is_tls(&d.name) && !in_tbss(d)).map(|d| d.align).max().unwrap_or(1).max(1)
+                as u64;
         sections.push(Section::new(".tdata", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, tdata, align));
         sections.push(reloc_section(arch, ".tdata", TDATA as u32, rela_tdata));
     }
@@ -1080,6 +1142,12 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         let mut bss = Section::new(".bss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, vec![], align);
         bss.nobits = bss_len;
         sections.push(bss);
+    }
+    if has_tbss {
+        let align = obj.data.iter().filter(|d| in_tbss(d)).map(|d| d.align).max().unwrap_or(1).max(1) as u64;
+        let mut tbss = Section::new(".tbss", SHT_NOBITS, SHF_ALLOC | SHF_WRITE | SHF_TLS, vec![], align);
+        tbss.nobits = tbss_len;
+        sections.push(tbss);
     }
     // The named sections, then the relocations of those that have some.
     let relas: Vec<(String, u32, Vec<u8>)> = named
@@ -1222,7 +1290,23 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::LaTlsLeHi20
         | RelocKind::LaTlsLeLo12
         | RelocKind::PpcTprel16Ha
-        | RelocKind::PpcTprel16Lo => {
+        | RelocKind::PpcTprel16Lo
+        | RelocKind::X64TpOff32
+        | RelocKind::X64GotTpOff
+        | RelocKind::X64TlsGd
+        | RelocKind::X64TlsLd
+        | RelocKind::X64DtpOff32
+        | RelocKind::A64TlsIePage21
+        | RelocKind::A64TlsIeLo12
+        | RelocKind::A64TlsDescPage21
+        | RelocKind::A64TlsDescLo12
+        | RelocKind::A64TlsDescAddLo12
+        | RelocKind::A64TlsDescCall
+        | RelocKind::RvTlsGotHi20
+        | RelocKind::RvTlsDescHi20
+        | RelocKind::RvTlsDescLoadLo12
+        | RelocKind::RvTlsDescAddLo12
+        | RelocKind::RvTlsDescCall => {
             return Err(Error(format!("relocation {kind:?} is only written to objects for a system linker")));
         }
         RelocKind::RvCall => {

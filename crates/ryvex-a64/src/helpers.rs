@@ -1,6 +1,6 @@
 //! Small functions written directly in machine code, for what the IR has no
 //! instruction for: atomic operations on memory, and the address of a
-//! thread-local variable. A frontend adds the ones it calls to the object of
+//! thread-local variable (in each model of ELF, [`tls_access`]). A frontend adds the ones it calls to the object of
 //! its module; they follow AAPCS64 and only write registers a call may
 //! overwrite.
 //!
@@ -11,7 +11,7 @@
 //! result.
 
 use crate::inst::{RET, add_imm};
-use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind, aapcs64};
+use ryvex_codegen::{CodeReloc, CompiledFunction, RelocKind, aapcs64, tls};
 use ryvex_ir::Linkage;
 
 /// An atomic operation; the address is the first argument.
@@ -165,6 +165,59 @@ pub fn tls_address(name: &str, symbol: &str) -> CompiledFunction {
         RET,
     ];
     function(name.into(), &words, vec![reloc(4, RelocKind::A64TlsLeHi12), reloc(8, RelocKind::A64TlsLeLo12)])
+}
+
+/// A function `name() -> ptr` that gives the address, in the running thread,
+/// of the thread-local variable `symbol`, in a model of
+/// [`ryvex_codegen::tls`], with the instructions and the relocations of
+/// clang: local-exec as [`tls_address`]; initial-exec, the offset read from
+/// the global offset table (`adrp`, `ldr` of `:gottprel:`); the dynamic
+/// models, the descriptor of the variable (TLSDESC: `adrp`, `ldr`, `add`
+/// and `blr` of `:tlsdesc:`, whose function gives the offset in x0). The
+/// linker relaxes the last two, as those of clang, when it links an
+/// executable.
+pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFunction {
+    let reloc = |offset, kind| CodeReloc { offset, kind, symbol: symbol.into(), addend: 0 };
+    match model {
+        tls::Model::LocalExec => tls_address(name, symbol),
+        tls::Model::InitialExec => {
+            let words = [
+                0x9000_0000, // adrp x0, :gottprel:symbol
+                0xf940_0000, // ldr x0, [x0, #:gottprel_lo12:symbol]
+                MRS_X0_TPIDR_EL0 | 1,
+                0x8b00_0020, // add x0, x1, x0
+                RET,
+            ];
+            function(name.into(), &words, vec![reloc(0, RelocKind::A64TlsIePage21), reloc(4, RelocKind::A64TlsIeLo12)])
+        }
+        tls::Model::GeneralDynamic | tls::Model::LocalDynamic => {
+            let words = [
+                0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+                0x9100_03fd, // mov x29, sp
+                0x9000_0000, // adrp x0, :tlsdesc:symbol
+                0xf940_0001, // ldr x1, [x0, #:tlsdesc_lo12:symbol]
+                0x9100_0000, // add x0, x0, #:tlsdesc_lo12:symbol
+                0xd63f_0020, // blr x1
+                MRS_X0_TPIDR_EL0 | 8,
+                0x8b00_0100, // add x0, x8, x0
+                0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+                RET,
+            ];
+            let relocs = vec![
+                reloc(8, RelocKind::A64TlsDescPage21),
+                reloc(12, RelocKind::A64TlsDescLo12),
+                reloc(16, RelocKind::A64TlsDescAddLo12),
+                reloc(20, RelocKind::A64TlsDescCall),
+            ];
+            function(name.into(), &words, relocs)
+        }
+    }
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    tls::needed(module).into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
 }
 
 /// `movz xd, #imm`.
@@ -389,5 +442,27 @@ mod tests {
         let kinds: Vec<(u32, RelocKind)> = f.relocs.iter().map(|r| (r.offset, r.kind)).collect();
         assert_eq!(kinds, [(4, RelocKind::A64TlsLeHi12), (8, RelocKind::A64TlsLeLo12)]);
         assert!(f.relocs.iter().all(|r| r.symbol == "x"));
+    }
+
+    /// The instructions of clang for the other models.
+    #[test]
+    fn thread_local_address_in_each_model() {
+        use RelocKind::*;
+        assert_eq!(tls_access("a", "x", tls::Model::LocalExec), tls_address("a", "x"));
+        let f = tls_access("a", "x", tls::Model::InitialExec);
+        assert_eq!(words(&f), [0x90000000, 0xf9400000, 0xd53bd041, 0x8b000020, RET]);
+        let kinds: Vec<(u32, RelocKind)> = f.relocs.iter().map(|r| (r.offset, r.kind)).collect();
+        assert_eq!(kinds, [(0, A64TlsIePage21), (4, A64TlsIeLo12)]);
+        for model in [tls::Model::GeneralDynamic, tls::Model::LocalDynamic] {
+            let f = tls_access("a", "x", model);
+            let want = [0xa9bf7bfd, 0x910003fd, 0x90000000, 0xf9400001, 0x91000000, 0xd63f0020, 0xd53bd048, 0x8b000100];
+            assert_eq!(words(&f), [want.as_slice(), &[0xa8c17bfd, RET]].concat());
+            let kinds: Vec<(u32, RelocKind)> = f.relocs.iter().map(|r| (r.offset, r.kind)).collect();
+            assert_eq!(
+                kinds,
+                [(8, A64TlsDescPage21), (12, A64TlsDescLo12), (16, A64TlsDescAddLo12), (20, A64TlsDescCall)]
+            );
+            assert!(f.relocs.iter().all(|r| r.symbol == "x" && r.addend == 0));
+        }
     }
 }

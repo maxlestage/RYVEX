@@ -393,6 +393,8 @@ impl Backend for A64 {
         if helpers::needs_aapcs64_call(module) {
             functions.push(helpers::aapcs64_call());
         }
+        // The addresses of the thread-local variables it reaches.
+        functions.extend(helpers::tls_functions(module));
         Ok(Object { arch: Arch::Aarch64, os: Os::Linux, functions, data })
     }
 

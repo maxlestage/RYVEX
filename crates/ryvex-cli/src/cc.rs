@@ -77,7 +77,10 @@ library of the NDK (libclang_rt.builtins), as its clang links them. As
 there in C, `long double` is the binary128 of IEEE 754 on all three, on
 x86-64 too (whole in a register of SSE), `__ANDROID__` is defined, with
 `__ANDROID_API__` when the target names its API level, and
-`_Thread_local` is emulated below API level 29 (`__emutls_get_address`).
+`_Thread_local` is emulated below API level 29 (`__emutls_get_address`),
+and from it on is the TLS of ELF (`.tdata`, `.tbss`), in the models clang
+chooses: local-exec or initial-exec in an executable, TLSDESC (AArch64,
+RISC-V 64) or `__tls_get_addr` (x86-64) in a shared library (-fPIC).
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows (x86-64 and ARM64): COFF objects; executables (PE32+) are linked by
 RYVEX, the C library imported from msvcrt.dll.

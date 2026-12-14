@@ -320,10 +320,15 @@ pub struct Unit {
     /// 29, see [`ryvex_codegen::Target::emulated_tls`]): each is reached
     /// through `__emutls_get_address`, given its control variable
     /// `__emutls_v.NAME`, which a unit that defines the variable defines
-    /// with its initial bytes in `__emutls_t.NAME`, as clang does. On the
-    /// other targets `_Thread_local` is read and has no effect: the
-    /// variable is one for the whole program.
+    /// with its initial bytes in `__emutls_t.NAME`, as clang does.
     pub emulated_tls: bool,
+    /// The target has the thread-local variables of ELF (Android from API
+    /// level 29 on, see [`ryvex_codegen::Target::elf_tls`]): each is defined
+    /// in `.tdata` or `.tbss` and reached through the function that gives
+    /// its address ([`ryvex_codegen::tls`]), in the model clang chooses.
+    /// On the targets that have neither, `_Thread_local` is read and has
+    /// no effect: the variable is one for the whole program.
+    pub elf_tls: bool,
 }
 
 /// A function declared `__attribute__((constructor))` or `destructor`, with

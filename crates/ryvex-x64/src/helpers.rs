@@ -9,13 +9,74 @@
 //! read and write are `xchg`, `lock xadd` and `lock cmpxchg`. The thread
 //! pointer is the base of `fs`, whose first word holds it, as for the
 //! threads of the C library.
+//!
+//! [`tls_access`] gives the address of a thread-local variable of ELF, in
+//! each model of [`ryvex_codegen::tls`].
 
 use ryvex_codegen::threads::{self, CLONE_FLAGS};
-use ryvex_codegen::{CompiledFunction, Error, Result};
+use ryvex_codegen::{CodeReloc, CompiledFunction, Error, RelocKind, Result, tls};
 use ryvex_ir::Linkage;
 
 fn function(name: &str, code: Vec<u8>) -> CompiledFunction {
     CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs: vec![], align: 16 }
+}
+
+/// A function `name() -> ptr` that gives the address, in the running thread,
+/// of the thread-local variable `symbol`, in a model of
+/// [`ryvex_codegen::tls`], with the instructions and the relocations of
+/// clang, which the linker relaxes as it does those of clang (it knows
+/// them by their bytes): local-exec, `mov rax, fs:0` and `lea rax, [rax +
+/// symbol@tpoff]`; initial-exec, `mov rax, fs:0` and `add rax, [rip +
+/// symbol@gottpoff]`; general-dynamic, `lea rdi, [rip + symbol@tlsgd]` and
+/// `call __tls_get_addr@plt`, with the prefixes that make them 16 bytes;
+/// local-dynamic, `lea rdi, [rip + symbol@tlsld]`, the call, then `lea rax,
+/// [rax + symbol@dtpoff]`. The calls are made with the stack aligned to 16
+/// bytes.
+pub fn tls_access(name: &str, symbol: &str, model: tls::Model) -> CompiledFunction {
+    const FS_0: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]; // mov rax, fs:0
+    const PUSH_RBP: [u8; 4] = [0x55, 0x48, 0x89, 0xe5]; // push rbp; mov rbp, rsp
+    const POP_RBP: u8 = 0x5d;
+    let reloc = |offset, kind, symbol: &str, addend| CodeReloc { offset, kind, symbol: symbol.into(), addend };
+    let get_addr = "__tls_get_addr";
+    let (code, relocs) = match model {
+        tls::Model::LocalExec => {
+            let mut c = FS_0.to_vec();
+            c.extend([0x48, 0x8d, 0x80, 0, 0, 0, 0, RET]); // lea rax, [rax + symbol@tpoff]
+            (c, vec![reloc(12, RelocKind::X64TpOff32, symbol, 0)])
+        }
+        tls::Model::InitialExec => {
+            let mut c = FS_0.to_vec();
+            c.extend([0x48, 0x03, 0x05, 0, 0, 0, 0, RET]); // add rax, [rip + symbol@gottpoff]
+            (c, vec![reloc(12, RelocKind::X64GotTpOff, symbol, -4)])
+        }
+        tls::Model::GeneralDynamic => {
+            let mut c = PUSH_RBP.to_vec();
+            c.extend([0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0]); // data16 lea rdi, [rip + symbol@tlsgd]
+            c.extend([0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0]); // data16 data16 rex.W call __tls_get_addr
+            c.extend([POP_RBP, RET]);
+            (c, vec![reloc(8, RelocKind::X64TlsGd, symbol, -4), reloc(16, RelocKind::Call32, get_addr, -4)])
+        }
+        tls::Model::LocalDynamic => {
+            let mut c = PUSH_RBP.to_vec();
+            c.extend([0x48, 0x8d, 0x3d, 0, 0, 0, 0]); // lea rdi, [rip + symbol@tlsld]
+            c.extend([0xe8, 0, 0, 0, 0]); // call __tls_get_addr
+            c.extend([0x48, 0x8d, 0x80, 0, 0, 0, 0]); // lea rax, [rax + symbol@dtpoff]
+            c.extend([POP_RBP, RET]);
+            let relocs = vec![
+                reloc(7, RelocKind::X64TlsLd, symbol, -4),
+                reloc(12, RelocKind::Call32, get_addr, -4),
+                reloc(19, RelocKind::X64DtpOff32, symbol, 0),
+            ];
+            (c, relocs)
+        }
+    };
+    CompiledFunction { relocs, ..function(name, code) }
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
+    tls::needed(module).into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
 }
 
 const SYSCALL: [u8; 2] = [0x0f, 0x05];
@@ -259,6 +320,35 @@ mod tests {
 
     fn code(name: &str) -> Vec<u8> {
         helper(name).unwrap().code
+    }
+
+    /// The bytes of clang for the address of a thread-local variable in
+    /// each model, with its relocations.
+    #[test]
+    fn thread_local_address_in_each_model() {
+        use RelocKind::*;
+        let f = |model| {
+            let f = tls_access("a", "x", model);
+            let relocs: Vec<(u32, RelocKind, String, i64)> =
+                f.relocs.iter().map(|r| (r.offset, r.kind, r.symbol.clone(), r.addend)).collect();
+            (f.code, relocs)
+        };
+        let r = |offset, kind, symbol: &str, addend| (offset, kind, symbol.to_string(), addend);
+        let fs0 = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+        let (code, relocs) = f(tls::Model::LocalExec);
+        assert_eq!(code, [fs0.as_slice(), &[0x48, 0x8d, 0x80, 0, 0, 0, 0, RET]].concat());
+        assert_eq!(relocs, [r(12, X64TpOff32, "x", 0)]);
+        let (code, relocs) = f(tls::Model::InitialExec);
+        assert_eq!(code, [fs0.as_slice(), &[0x48, 0x03, 0x05, 0, 0, 0, 0, RET]].concat());
+        assert_eq!(relocs, [r(12, X64GotTpOff, "x", -4)]);
+        let (code, relocs) = f(tls::Model::GeneralDynamic);
+        let call = [0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0];
+        assert_eq!(code, [&[0x55, 0x48, 0x89, 0xe5], call.as_slice(), &[0x5d, RET]].concat());
+        assert_eq!(relocs, [r(8, X64TlsGd, "x", -4), r(16, Call32, "__tls_get_addr", -4)]);
+        let (code, relocs) = f(tls::Model::LocalDynamic);
+        let body = [0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0xe8, 0, 0, 0, 0, 0x48, 0x8d, 0x80, 0, 0, 0, 0];
+        assert_eq!(code, [&[0x55, 0x48, 0x89, 0xe5], body.as_slice(), &[0x5d, RET]].concat());
+        assert_eq!(relocs, [r(7, X64TlsLd, "x", -4), r(12, Call32, "__tls_get_addr", -4), r(19, X64DtpOff32, "x", 0)]);
     }
 
     /// The bytes an assembler gives for the same instructions.

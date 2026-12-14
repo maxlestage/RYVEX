@@ -241,6 +241,9 @@ impl Backend for Rv64 {
             .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::Riscv64, &functions, &unwind)?);
+        // The addresses of the thread-local variables it reaches.
+        let mut functions = functions;
+        functions.extend(helpers::tls_functions(module));
         Ok(Object { arch: Arch::Riscv64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }

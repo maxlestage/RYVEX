@@ -23,10 +23,10 @@ its architectures, and Android on aarch64, x86_64 and riscv64
 (aarch64-linux-android21: an executable of position for
 /system/bin/linker64, linked against bionic by the ld.lld of the NDK that
 ANDROID_NDK_ROOT names; thread-local variables are emulated below API
-level 29, as clang does, and refused above). A Linux executable is linked with
-the system C compiler (cc), so it can use libc; one from C++ with c++, for
-the C++ runtime; one from Swift (swiftc -emit-ir, x86-64) with swiftc, for
-the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
+level 29 and those of ELF from it on, in the models clang chooses). A
+Linux executable is linked with the system C compiler (cc), so it can use
+libc; one from C++ with c++, for the C++ runtime; one from Swift (swiftc
+-emit-ir, x86-64) with swiftc, for the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
 library imported from msvcrt.dll, and a macOS one by ld64.lld with
 libSystem, as ryvex cc links them. Exceptions of C++ and panics of Rust
 unwind in the code for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,

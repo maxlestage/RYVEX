@@ -432,6 +432,11 @@ pub struct Types {
     /// vector to its size, but to at most 16 bytes on AArch64 and on
     /// x86-64 macOS, 8 on ARMv7.
     pub vector_align_cap: u64,
+    /// The least alignment of an array of 16 bytes or more with static
+    /// storage, 0 for none: 16 on x86-64 but on Windows, as its System V
+    /// ABI has it, which clang and GCC follow (code that reaches the array
+    /// of another unit may count on it).
+    pub large_array_align: u64,
     /// `long double` is not `double` but a type of 128 bits or of 80 that
     /// the IR holds in two `i64` values: the binary128 of IEEE 754, of 16
     /// bytes (see [`crate::abi::Conv::quad_long_double`]), or the extended

@@ -10,7 +10,10 @@
 //! - the two sides of `crates/ryvex-c/tests/android/thread_local.c` for API
 //!   level 21, whose thread-local variables clang reaches through
 //!   `llvm.threadlocal.address` and the importer, as clang's backend there,
-//!   through `__emutls_get_address`: each side from the IR or by clang;
+//!   through `__emutls_get_address`: each side from the IR or by clang; and
+//!   for API level 29 (35 on RISC-V 64, run under qemu), where they are
+//!   those of ELF, in `.tdata` and `.tbss`, reached with the relocations of
+//!   clang's objects;
 //! - `tests/rust/program.rs` (no standard library), whose IR rustc writes
 //!   for `aarch64-linux-android` and `x86_64-linux-android`, linked with the
 //!   rlibs of core of those targets. The `libc.a` of the NDK holds code of
@@ -24,11 +27,15 @@
 //! the std of rustc and that of `libc.a` do not go together, even for the
 //! program of rustc alone).
 //!
-//! The tests are skipped, with a message, when the NDK, qemu or the targets
-//! of rustc are missing.
+//! The tests are skipped, with a message, when no NDK is named (none of the
+//! three variables is set), or the targets of rustc are missing. When an
+//! NDK is named but cannot be used (no toolchain, no clang, no API level
+//! for the target, no qemu), they are skipped too, but fail when `CI` is
+//! set: a test that passes there has run.
 
 use ryvex_codegen::android::Ndk;
 use ryvex_codegen::{Arch, Backend, Target, pic};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -60,6 +67,28 @@ fn works(cmd: &str, args: &[&str]) -> bool {
 /// What a program printed and its status.
 type Outcome = (String, i32);
 
+/// Whether the tests run in continuous integration: `CI` is set (GitHub
+/// Actions sets it to `true`), to anything but nothing, `0` or `false`.
+fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false"))
+}
+
+/// Whether the environment names an NDK: `ANDROID_NDK_ROOT`,
+/// `ANDROID_NDK_HOME` or `ANDROID_NDK`, set to something.
+fn ndk_named() -> bool {
+    ["ANDROID_NDK_ROOT", "ANDROID_NDK_HOME", "ANDROID_NDK"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|d| !d.is_empty()))
+}
+
+/// A test that cannot run, for `why`: without an NDK named, it says so and
+/// passes, skipped. With one named, it fails in CI, where what the tests
+/// need is installed: a test that passes there has run.
+fn cannot_run(why: impl std::fmt::Display) {
+    assert!(!(in_ci() && ndk_named()), "an NDK is named but cannot be used, and CI is set: {why}");
+    eprintln!("{why}: skipped");
+}
+
 /// An Android target at an API level, the NDK and what runs its programs.
 struct Android {
     target: Target,
@@ -68,29 +97,38 @@ struct Android {
 }
 
 impl Android {
-    fn find(arch: Arch, api: u16) -> Option<Android> {
-        let target = Target::android(arch, api);
-        let ndk = match Ndk::find(target) {
+    /// The target at the oldest API level, `least` or later, that the NDK
+    /// has for it; None, with a message ([`cannot_run`]), when the NDK, that
+    /// level, its clang or qemu is missing.
+    fn find(arch: Arch, least: u16) -> Option<Android> {
+        let ndk = match Ndk::find(Target::android(arch, 0)) {
             Ok(ndk) => ndk,
             Err(why) => {
-                eprintln!("{why}: skipped");
+                cannot_run(why);
                 return None;
             }
         };
-        if !ndk.api_levels().contains(&api) || !ndk.clang().is_file() {
-            eprintln!("{}: the NDK has no clang or no API level {api}: skipped", target.name());
+        let Some(api) = ndk.api_levels().into_iter().find(|&api| api >= least) else {
+            cannot_run(format!("{}: the NDK has no API level from {least} on", Target::android(arch, least).name()));
+            return None;
+        };
+        let target = Target::android(arch, api);
+        let ndk = Ndk { target, ..ndk };
+        if !ndk.clang().is_file() {
+            cannot_run(format!("{}: no {}", target.name(), ndk.clang().display()));
             return None;
         }
         let native = arch == Arch::X86_64 && cfg!(all(target_arch = "x86_64", target_os = "linux"));
         let qemu = match arch {
             _ if native => None,
             Arch::Aarch64 => Some("qemu-aarch64"),
+            Arch::Riscv64 => Some("qemu-riscv64"),
             _ => Some("qemu-x86_64"),
         };
         if let Some(q) = qemu
             && !works(q, &["--version"])
         {
-            eprintln!("no {q}: skipped");
+            cannot_run(format!("no {q}"));
             return None;
         }
         Some(Android { target, ndk, qemu })
@@ -109,6 +147,7 @@ impl Android {
     fn backend(&self) -> &'static dyn Backend {
         match self.target.arch {
             Arch::Aarch64 => &ryvex_a64::A64,
+            Arch::Riscv64 => &ryvex_rv64::Rv64,
             _ => &ryvex_x64::X64,
         }
     }
@@ -270,11 +309,33 @@ fn c_programs_from_the_ir_of_the_ndk_on_x86_64() {
     c_programs(Arch::X86_64);
 }
 
-/// Thread-local variables of the IR for API level 21, emulated.
-fn thread_locals(arch: Arch) {
-    let Some(a) = Android::find(arch, 21) else { return };
+/// The relocations of thread-local variables that `llvm-readelf -rW`
+/// lists, by name; `R_RISCV_TPREL_ADD` aside, which only marks the `add` of
+/// local-exec for the linker to relax. The low bits of the offset of
+/// local-exec that clang puts in the load or the store of the variable
+/// count as those of the `add` that computes its address.
+fn tls_relocations(listing: &str) -> BTreeSet<String> {
+    listing
+        .split_whitespace()
+        .filter(|w| w.starts_with("R_") && ["TLS", "TPREL", "TPOFF", "DTP"].iter().any(|k| w.contains(k)))
+        .filter(|w| *w != "R_RISCV_TPREL_ADD")
+        .map(|w| match w {
+            "R_RISCV_TPREL_LO12_S" => "R_RISCV_TPREL_LO12_I".into(),
+            _ if w.starts_with("R_AARCH64_TLSLE_LDST") => "R_AARCH64_TLSLE_ADD_TPREL_LO12_NC".into(),
+            _ => w.to_string(),
+        })
+        .collect()
+}
+
+/// Thread-local variables of the IR at the oldest API level `least` or
+/// later the NDK has: emulated below 29, those of ELF from it on, where
+/// the objects of the IR also have the relocations of thread-local
+/// variables of clang's.
+fn thread_locals(arch: Arch, least: u16) {
+    let Some(a) = Android::find(arch, least) else { return };
+    assert_eq!(a.target.emulated_tls(), !a.target.elf_tls(), "{}", a.name());
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/android/thread_local.c");
-    let dir = TempDir::new(&format!("tls-{}", arch.name()));
+    let dir = TempDir::new(&format!("tls-{}-{least}", arch.name()));
     let sides: [&[&str]; 2] = [&["-O1", "-DSIDE_A"], &["-O1"]];
     let mut by_clang = vec![];
     let mut by_ryvex = vec![];
@@ -287,6 +348,29 @@ fn thread_locals(arch: Arch) {
         assert!(text.contains("thread_local") && text.contains("llvm.threadlocal.address"), "{}", a.name());
         by_ryvex.push(a.import(&text).unwrap_or_else(|e| panic!("{}: {e}", a.name())));
     }
+    if a.target.elf_tls() {
+        let readelf = a.ndk.toolchain.join("bin/llvm-readelf");
+        let relocations = |bytes: &[u8], name: &str| {
+            let p = dir.path(name);
+            std::fs::write(&p, bytes).unwrap();
+            let out = Command::new(&readelf).arg("-rW").arg(&p).output().unwrap();
+            assert!(out.status.success(), "llvm-readelf: {}", String::from_utf8_lossy(&out.stderr));
+            tls_relocations(&String::from_utf8_lossy(&out.stdout))
+        };
+        for side in 0..2 {
+            let want = relocations(&by_clang[side], "clang.o");
+            assert!(!want.is_empty(), "{}: side {side}", a.name());
+            for (k, what) in ["", "-opt"].iter().enumerate() {
+                let got = relocations(&by_ryvex[side][k], "ryvex.o");
+                assert_eq!(
+                    got,
+                    want,
+                    "{}: side {side}, RYVEX{what}: the relocations of thread-local variables",
+                    a.name()
+                );
+            }
+        }
+    }
     let (wanted, status) = a.run_objects(&[&by_clang[0], &by_clang[1]], &[], &[], &dir, "clang").unwrap();
     assert_eq!(wanted.lines().count(), 5, "{wanted}");
     for (k, what) in ["", "-opt"].iter().enumerate() {
@@ -297,17 +381,33 @@ fn thread_locals(arch: Arch) {
             assert_eq!(got, (wanted.clone(), status), "{}: {name}", a.name());
         }
     }
-    eprintln!("{}: thread-local variables of the IR, emulated, both directions", a.name());
+    let kind = if a.target.elf_tls() { "of ELF, with the relocations of clang's objects" } else { "emulated" };
+    eprintln!("{}: thread-local variables of the IR, {kind}, both directions", a.name());
 }
 
 #[test]
 fn thread_locals_of_the_ir_for_aarch64_android_21() {
-    thread_locals(Arch::Aarch64);
+    thread_locals(Arch::Aarch64, 21);
 }
 
 #[test]
 fn thread_locals_of_the_ir_for_x86_64_android_21() {
-    thread_locals(Arch::X86_64);
+    thread_locals(Arch::X86_64, 21);
+}
+
+#[test]
+fn thread_locals_of_the_ir_for_aarch64_android_29() {
+    thread_locals(Arch::Aarch64, 29);
+}
+
+#[test]
+fn thread_locals_of_the_ir_for_x86_64_android_29() {
+    thread_locals(Arch::X86_64, 29);
+}
+
+#[test]
+fn thread_locals_of_the_ir_for_riscv64_android() {
+    thread_locals(Arch::Riscv64, 35);
 }
 
 /// A file of the rlibs of a target of rustc: `libNAME-*.rlib`.
@@ -464,6 +564,10 @@ fn the_triples_of_android() {
         assert_eq!(ryvex_llvm::triple_target(triple), None, "{triple}");
         assert!(ryvex_llvm::foreign_system(triple).is_some(), "{triple}");
     }
-    assert!(Target::android(Arch::X86_64, 21).emulated_tls());
-    assert!(!Target::android(Arch::X86_64, 29).emulated_tls());
+    assert!(Target::android(Arch::X86_64, 21).emulated_tls() && !Target::android(Arch::X86_64, 21).elf_tls());
+    assert!(!Target::android(Arch::X86_64, 29).emulated_tls() && Target::android(Arch::X86_64, 29).elf_tls());
+    assert!(
+        Target::android(Arch::Aarch64, 0).emulated_tls()
+            && !Target::new(Arch::Aarch64, ryvex_codegen::Os::Linux).elf_tls()
+    );
 }

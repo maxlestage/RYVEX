@@ -54,7 +54,7 @@ use crate::types::{FuncType, Type, Types, promote};
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
 use ryvex_codegen::s390x_quad::Op as S390xQuad;
 use ryvex_codegen::x87::Op as X87;
-use ryvex_codegen::{Arch, Os, Target, android};
+use ryvex_codegen::{Arch, Os, Target, android, tls};
 use ryvex_ir::{
     BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inline, Inst, Linkage, Module, Reloc, SysOp, Term,
     Type as T, UnOp as IrUn, Value,
@@ -145,6 +145,8 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         let d = global_data(g, unit)?;
         if unit.emulated_tls && unit.thread_locals.contains(&g.name) {
             module.data.extend(android::emulated_tls(d, types_pointer(unit)));
+        } else if unit.elf_tls && unit.thread_locals.contains(&g.name) {
+            module.data.push(tls::define(d).or_else(|e| err(g.loc, e))?);
         } else {
             module.data.push(d);
         }
@@ -362,6 +364,12 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
             }
         }
     }
+    // An array of 16 bytes or more, aligned as the ABI of x86-64 has it,
+    // unless the declaration says its alignment (clang does the same).
+    let mut align = types.align(&g.ty).max(g.align).max(1);
+    if g.ty.unqualified().is_array() && size >= 16 && g.align <= 1 {
+        align = align.max(types.large_array_align);
+    }
     // A constant object goes to read-only data, as with GCC and clang, the
     // addresses it holds included: the linker writes them in a program
     // that is not position-independent (on Linux), the loader in
@@ -370,7 +378,7 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
         name: g.name.to_string(),
         linkage: g.linkage,
         writable: !g.readonly,
-        align: types.align(&g.ty).max(g.align).max(1) as u32,
+        align: align as u32,
         bytes,
         zeros: 0,
         section: None,
@@ -860,6 +868,11 @@ impl<'a> FnGen<'a> {
             // Android below API level 29: the copy of the running thread.
             let control = self.addr_of_symbol(&android::emutls_control(sym));
             return self.push(Inst::Call(android::EMUTLS_GET_ADDRESS.into(), vec![control], false), Some(T::Ptr));
+        }
+        if self.unit.elf_tls && self.unit.thread_locals.contains(sym) {
+            // The thread-local variables of ELF: the copy of the running
+            // thread, from the function the backend adds.
+            return self.push(Inst::Call(tls::address_function(sym), vec![], false), Some(T::Ptr));
         }
         if self.unit.dllimports.contains(sym) {
             let slot = self.addr_of_symbol(&format!("__imp_{sym}"));

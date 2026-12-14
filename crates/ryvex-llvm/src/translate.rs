@@ -181,6 +181,10 @@ pub struct ModCx<'m> {
     /// as clang compiles them there, each reached through the library of
     /// the compiler (`llvm.threadlocal.address`).
     pub emulated_tls: bool,
+    /// Android from API level 29 on: the thread-local variables are those
+    /// of ELF, in `.tdata` and `.tbss`, each reached through the function
+    /// the backend adds ([`ryvex_codegen::tls`]).
+    pub elf_tls: bool,
 }
 
 /// Allocates for an `alloca` of a size known only when the program runs:
@@ -392,6 +396,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         dllimport: m.globals.iter().filter(|g| g.dllimport && g.init.is_none()).map(|g| symbol(&g.name)).collect(),
         variadic: Default::default(),
         emulated_tls: target.emulated_tls(),
+        elf_tls: target.elf_tls(),
     };
     let mut out = Module::default();
     // The static constructors and destructors: (destructor, priority,
@@ -421,10 +426,16 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         if g.name.starts_with("llvm.") {
             continue;
         }
-        if g.thread_local && !cx.emulated_tls {
+        if g.thread_local && !cx.emulated_tls && !cx.elf_tls {
             return Err(Error::new(g.line, format!("@{}: thread-local variables are not supported", g.name)));
         }
         let Some(init) = &g.init else { continue };
+        if g.thread_local && cx.elf_tls {
+            let mut d = consts::data(&cx.lay, &cx.aliases, g, init)?;
+            d.section = g.section.clone();
+            out.data.push(ryvex_codegen::tls::define(d).map_err(|e| Error::new(g.line, e))?);
+            continue;
+        }
         if g.thread_local {
             let d = consts::data(&cx.lay, &cx.aliases, g, init)?;
             out.data.extend(ryvex_codegen::android::emulated_tls(d, cx.lay.ptr_bytes as u32));

@@ -390,6 +390,8 @@ impl Backend for X64 {
         if helpers::needs_sysv_call(module) {
             functions.push(helpers::sysv_call());
         }
+        // The addresses of the thread-local variables it reaches.
+        functions.extend(helpers::tls_functions(module));
         Ok(Object { arch: Arch::X86_64, os: ryvex_codegen::Os::Linux, functions, data })
     }
 

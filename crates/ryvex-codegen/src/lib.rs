@@ -55,6 +55,7 @@ pub mod s390x_quad;
 pub mod srcmap;
 pub mod sysv;
 pub mod threads;
+pub mod tls;
 pub mod unwind;
 pub mod windows;
 pub mod x87;
@@ -244,7 +245,8 @@ pub enum Abi {
     /// architecture, but a `long double` that is the binary128 of IEEE 754
     /// on x86-64 too, executables of position linked against bionic and
     /// loaded by `/system/bin/linker64`, and thread-local variables
-    /// emulated (`__emutls_get_address`) below API level 29. The number is
+    /// emulated (`__emutls_get_address`) below API level 29, those of ELF
+    /// from it on ([`tls`]). The number is
     /// the API level the triple names (the oldest release the program runs
     /// on), 0 when it names none, as clang reads `aarch64-linux-android`
     /// ([`Target::android_api`]).
@@ -298,6 +300,14 @@ impl Target {
     /// `__emutls_t.NAME`.
     pub fn emulated_tls(self) -> bool {
         matches!(self.abi, Abi::Android(api) if api < 29)
+    }
+
+    /// Whether thread-local variables are those of ELF (`.tdata`,
+    /// `.tbss`), each reached through a function of the object that
+    /// computes its address in the running thread ([`tls`]): Android from
+    /// API level 29 on, as clang has it there.
+    pub fn elf_tls(self) -> bool {
+        matches!(self.abi, Abi::Android(api) if api >= 29)
     }
 
     /// `x86_64-linux`, `aarch64-macos`, `ppc64-elfv1-linux`,
@@ -616,11 +626,70 @@ pub enum RelocKind {
     /// SPARC `call`, through the PLT entry of the symbol when another
     /// module defines it (`R_SPARC_WPLT30`).
     SparcWplt30,
+    /// x86-64: 4 bytes, the offset of a thread-local variable from the
+    /// thread pointer, of a `lea` after `mov rax, fs:0` (the local-exec
+    /// model, `R_X86_64_TPOFF32`). Only written to ELF objects, as the
+    /// fifteen that follow, which reach thread-local variables
+    /// ([`tls`]).
+    X64TpOff32,
+    /// x86-64 `add rax, [rip + ...]`: 4 bytes, the address of the entry of
+    /// the global offset table that holds that offset, relative (the
+    /// initial-exec model, `R_X86_64_GOTTPOFF`; the addend usually is -4).
+    X64GotTpOff,
+    /// x86-64 `lea rdi, [rip + ...]` before a call of `__tls_get_addr`:
+    /// the entry of the global offset table that describes the variable,
+    /// relative (the general-dynamic model, `R_X86_64_TLSGD`).
+    X64TlsGd,
+    /// As [`RelocKind::X64TlsGd`], for the block of the module the variable
+    /// is in (the local-dynamic model, `R_X86_64_TLSLD`).
+    X64TlsLd,
+    /// x86-64 `lea rax, [rax + ...]` after that call: 4 bytes, the offset of
+    /// the variable in the block of its module (`R_X86_64_DTPOFF32`).
+    X64DtpOff32,
+    /// AArch64 `adrp` to the page of the entry of the global offset table
+    /// that holds the offset of a thread-local variable from the thread
+    /// pointer (initial-exec, `R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21`).
+    A64TlsIePage21,
+    /// AArch64 `ldr` of that entry: its low 12 bits
+    /// (`R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC`).
+    A64TlsIeLo12,
+    /// AArch64 `adrp` to the page of the descriptor of a thread-local
+    /// variable in the global offset table (TLSDESC, the general-dynamic
+    /// model of AArch64: `R_AARCH64_TLSDESC_ADR_PAGE21`).
+    A64TlsDescPage21,
+    /// AArch64 `ldr` of the function of that descriptor: its low 12 bits
+    /// (`R_AARCH64_TLSDESC_LD64_LO12`).
+    A64TlsDescLo12,
+    /// AArch64 `add` of the address of that descriptor: its low 12 bits
+    /// (`R_AARCH64_TLSDESC_ADD_LO12`).
+    A64TlsDescAddLo12,
+    /// AArch64 `blr` of that function, which gives the offset of the
+    /// variable from the thread pointer (`R_AARCH64_TLSDESC_CALL`).
+    A64TlsDescCall,
+    /// RISC-V `auipc` to the entry of the global offset table that holds
+    /// the offset of a thread-local variable from the thread pointer,
+    /// read by an `ld` whose [`RelocKind::RvPcrelLo12I`] names that
+    /// `auipc` (initial-exec, `R_RISCV_TLS_GOT_HI20`).
+    RvTlsGotHi20,
+    /// RISC-V `auipc` to the descriptor of a thread-local variable in the
+    /// global offset table (TLSDESC, `R_RISCV_TLSDESC_HI20`).
+    RvTlsDescHi20,
+    /// RISC-V `ld` of the function of that descriptor
+    /// (`R_RISCV_TLSDESC_LOAD_LO12`); as for [`RelocKind::RvPcrelLo12I`],
+    /// the symbol is the `auipc`, located by its offset in `addend`, as
+    /// for the two that follow.
+    RvTlsDescLoadLo12,
+    /// RISC-V `addi` of the address of that descriptor
+    /// (`R_RISCV_TLSDESC_ADD_LO12`).
+    RvTlsDescAddLo12,
+    /// RISC-V `jalr t0` of that function, which gives the offset of the
+    /// variable from the thread pointer (`R_RISCV_TLSDESC_CALL`).
+    RvTlsDescCall,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 74] = [
+    pub const ALL: [RelocKind; 90] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -695,6 +764,22 @@ impl RelocKind {
         RelocKind::SparcGot22,
         RelocKind::SparcGot10,
         RelocKind::SparcWplt30,
+        RelocKind::X64TpOff32,
+        RelocKind::X64GotTpOff,
+        RelocKind::X64TlsGd,
+        RelocKind::X64TlsLd,
+        RelocKind::X64DtpOff32,
+        RelocKind::A64TlsIePage21,
+        RelocKind::A64TlsIeLo12,
+        RelocKind::A64TlsDescPage21,
+        RelocKind::A64TlsDescLo12,
+        RelocKind::A64TlsDescAddLo12,
+        RelocKind::A64TlsDescCall,
+        RelocKind::RvTlsGotHi20,
+        RelocKind::RvTlsDescHi20,
+        RelocKind::RvTlsDescLoadLo12,
+        RelocKind::RvTlsDescAddLo12,
+        RelocKind::RvTlsDescCall,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -775,7 +860,65 @@ impl RelocKind {
             RelocKind::SparcGot22 => 71,
             RelocKind::SparcGot10 => 72,
             RelocKind::SparcWplt30 => 73,
+            RelocKind::X64TpOff32 => 74,
+            RelocKind::X64GotTpOff => 75,
+            RelocKind::X64TlsGd => 76,
+            RelocKind::X64TlsLd => 77,
+            RelocKind::X64DtpOff32 => 78,
+            RelocKind::A64TlsIePage21 => 79,
+            RelocKind::A64TlsIeLo12 => 80,
+            RelocKind::A64TlsDescPage21 => 81,
+            RelocKind::A64TlsDescLo12 => 82,
+            RelocKind::A64TlsDescAddLo12 => 83,
+            RelocKind::A64TlsDescCall => 84,
+            RelocKind::RvTlsGotHi20 => 85,
+            RelocKind::RvTlsDescHi20 => 86,
+            RelocKind::RvTlsDescLoadLo12 => 87,
+            RelocKind::RvTlsDescAddLo12 => 88,
+            RelocKind::RvTlsDescCall => 89,
         }
+    }
+
+    /// Whether the relocation reaches a thread-local variable: its symbol
+    /// is then one (`STT_TLS`), but for the RISC-V ones that name an
+    /// `auipc` ([`RelocKind::names_auipc`]).
+    pub fn is_thread_local(self) -> bool {
+        matches!(
+            self,
+            RelocKind::A64TlsLeHi12
+                | RelocKind::A64TlsLeLo12
+                | RelocKind::RvTprelHi20
+                | RelocKind::RvTprelLo12I
+                | RelocKind::LaTlsLeHi20
+                | RelocKind::LaTlsLeLo12
+                | RelocKind::PpcTprel16Ha
+                | RelocKind::PpcTprel16Lo
+                | RelocKind::X64TpOff32
+                | RelocKind::X64GotTpOff
+                | RelocKind::X64TlsGd
+                | RelocKind::X64TlsLd
+                | RelocKind::X64DtpOff32
+                | RelocKind::A64TlsIePage21
+                | RelocKind::A64TlsIeLo12
+                | RelocKind::A64TlsDescPage21
+                | RelocKind::A64TlsDescLo12
+                | RelocKind::A64TlsDescAddLo12
+                | RelocKind::A64TlsDescCall
+                | RelocKind::RvTlsGotHi20
+                | RelocKind::RvTlsDescHi20
+        )
+    }
+
+    /// The RISC-V relocations whose symbol is the `auipc` they complete,
+    /// at the offset in the function their addend holds.
+    pub fn names_auipc(self) -> bool {
+        matches!(
+            self,
+            RelocKind::RvPcrelLo12I
+                | RelocKind::RvTlsDescLoadLo12
+                | RelocKind::RvTlsDescAddLo12
+                | RelocKind::RvTlsDescCall
+        )
     }
 }
 

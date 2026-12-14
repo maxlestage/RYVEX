@@ -21,13 +21,28 @@
 //!   refuses some of its structures by value, as on Linux;
 //! - thread-local variables, emulated below API level 29 as clang does
 //!   there (`__emutls_get_address`): the two sides of
-//!   `android/thread_local.c`, each by each compiler, with threads.
+//!   `android/thread_local.c`, each by each compiler, with threads, at API
+//!   level 21 on AArch64 and x86-64; from API level 29 on (35 on RISC-V
+//!   64, the oldest the NDK has for it), those of ELF: the same, and the
+//!   objects of either compiler, for an executable (-fPIE) and for a shared
+//!   library (-fPIC), have the same relocations of thread-local variables
+//!   (local-exec and initial-exec; TLSDESC, or `__tls_get_addr` on x86-64),
+//!   those for a shared library linked into a static executable that runs
+//!   as clang's (the linker relaxes them) and into a shared library with
+//!   the same dynamic relocations as clang's; the segment of the
+//!   thread-local variables (`PT_TLS`) is aligned as clang's (64 bytes on
+//!   AArch64, as bionic wants there).
 //!
-//! The tests are skipped, with a message, when the NDK or qemu is missing.
+//! The tests are skipped, with a message, when no NDK is named (none of
+//! the three variables is set). When one is named but cannot be used (no
+//! toolchain, no clang, no API level for the target, no qemu), they are
+//! skipped too, but fail when `CI` is set: a test that passes there has
+//! run.
 
 use ryvex_c::{Arch, Level, Options, Target};
 use ryvex_codegen::android::Ndk;
 use ryvex_codegen::{Backend, elf, pic};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -65,19 +80,47 @@ struct Android {
 /// What a program printed and its status.
 type Outcome = (String, i32);
 
+/// Whether the tests run in continuous integration: `CI` is set (GitHub
+/// Actions sets it to `true`), to anything but nothing, `0` or `false`.
+fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false"))
+}
+
+/// Whether the environment names an NDK: `ANDROID_NDK_ROOT`,
+/// `ANDROID_NDK_HOME` or `ANDROID_NDK`, set to something.
+fn ndk_named() -> bool {
+    ["ANDROID_NDK_ROOT", "ANDROID_NDK_HOME", "ANDROID_NDK"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some_and(|d| !d.is_empty()))
+}
+
+/// A test that cannot run, for `why`: without an NDK named, it says so and
+/// passes, skipped. With one named, it fails in CI, where what the tests
+/// need is installed: a test that passes there has run.
+fn cannot_run(why: impl std::fmt::Display) {
+    assert!(!(in_ci() && ndk_named()), "an NDK is named but cannot be used, and CI is set: {why}");
+    eprintln!("{why}: skipped");
+}
+
 impl Android {
-    /// The target at the oldest API level the NDK has for it; None, with a
-    /// message, when the NDK or the emulator is missing.
+    /// The target at the oldest API level the NDK has for it.
     fn find(arch: Arch) -> Option<Android> {
+        Android::find_at(arch, 0)
+    }
+
+    /// The target at the oldest API level, `least` or later, the NDK has
+    /// for it; None, with a message ([`cannot_run`]), when the NDK, that
+    /// level or the emulator is missing.
+    fn find_at(arch: Arch, least: u16) -> Option<Android> {
         let ndk = match Ndk::find(Target::android(arch, 0)) {
             Ok(ndk) => ndk,
             Err(why) => {
-                eprintln!("{why}: skipped");
+                cannot_run(why);
                 return None;
             }
         };
-        let Some(&api) = ndk.api_levels().first() else {
-            eprintln!("no API level for {} in {}: skipped", arch.name(), ndk.arch_lib_dir().display());
+        let Some(api) = ndk.api_levels().into_iter().find(|&api| api >= least) else {
+            cannot_run(format!("no API level from {least} on for {} in {}", arch.name(), ndk.arch_lib_dir().display()));
             return None;
         };
         let target = Target::android(arch, api);
@@ -92,11 +135,11 @@ impl Android {
         if let Some(q) = qemu
             && !Command::new(q).arg("--version").output().is_ok_and(|o| o.status.success())
         {
-            eprintln!("no {q}: skipped");
+            cannot_run(format!("no {q}"));
             return None;
         }
         if !ndk.clang().is_file() {
-            eprintln!("no {}: skipped", ndk.clang().display());
+            cannot_run(format!("no {}", ndk.clang().display()));
             return None;
         }
         Some(Android { target, ndk, qemu })
@@ -116,12 +159,18 @@ impl Android {
     /// A C file by ryvex-c, as an ELF object of position-independent code,
     /// as `ryvex cc` makes it for Android.
     fn by_ryvex(&self, path: &Path, level: Level, defines: &[&str]) -> Result<Vec<u8>, String> {
+        self.by_ryvex_for(path, level, defines, pic::Model::Pie)
+    }
+
+    /// [`Android::by_ryvex`], for an executable (`Pie`) or a shared library
+    /// (`Pic`).
+    fn by_ryvex_for(&self, path: &Path, level: Level, defines: &[&str], model: pic::Model) -> Result<Vec<u8>, String> {
         let mut options = Options::for_target(self.target, level);
         for d in defines {
             options.define(d);
         }
         let c = ryvex_c::compile_unit(path, &options).map_err(|e| format!("{}: ryvex-c:\n{e}", path.display()))?;
-        let position = pic::Position::new(pic::Model::Pie, []);
+        let position = pic::Position::new(model, []);
         pic::with(position, || {
             let object = match self.target.arch {
                 Arch::X86_64 => ryvex_x64::X64.compile(&c.module),
@@ -135,10 +184,16 @@ impl Android {
 
     /// A C file by the clang of the NDK, as an object.
     fn by_clang(&self, path: &Path, defines: &[&str], dir: &TempDir) -> Vec<u8> {
+        self.by_clang_with(path, defines, &[], dir)
+    }
+
+    /// [`Android::by_clang`], with more options.
+    fn by_clang_with(&self, path: &Path, defines: &[&str], flags: &[&str], dir: &TempDir) -> Vec<u8> {
         let o = dir.path("clang.o");
         let out = self
             .clang()
             .args(["-std=gnu17", "-O1", "-fno-stack-protector", "-w", "-c"])
+            .args(flags)
             .args(defines.iter().map(|d| format!("-D{d}")))
             .arg(path)
             .arg("-o")
@@ -394,24 +449,164 @@ fn ryvex_c_and_the_ndk_call_each_other_on_riscv64_android() {
     calling_convention(Arch::Riscv64);
 }
 
-/// `_Thread_local` between the two compilers, where Android emulates it
-/// (below API level 29: AArch64 and x86-64 at 21).
-fn thread_locals(arch: Arch) {
-    let Some(a) = Android::find(arch) else { return };
-    assert!(a.target.emulated_tls(), "{}", a.name());
+/// `_Thread_local` between the two compilers, at the oldest API level
+/// `least` or later the NDK has for the architecture: emulated below 29,
+/// those of ELF from it on, as clang has them.
+fn thread_locals(arch: Arch, least: u16) {
+    let Some(a) = Android::find_at(arch, least) else { return };
+    assert_eq!(a.target.emulated_tls(), least < 29, "{}", a.name());
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/android/thread_local.c");
     let lines = both_ways(&a, &path, None, 5);
-    eprintln!("{}: thread-local variables in {lines} threads, emulated, both directions", a.name());
+    if a.target.emulated_tls() {
+        eprintln!("{}: thread-local variables in {lines} threads, emulated, both directions", a.name());
+        return;
+    }
+    let checks = elf_thread_locals(&a, &path);
+    eprintln!(
+        "{}: thread-local variables of ELF in {lines} threads, both directions; {checks} objects with the \
+         relocations of clang's, for an executable and for a shared library",
+        a.name()
+    );
+}
+
+/// The relocations of thread-local variables that `llvm-readelf -rW`
+/// lists, by name; `R_RISCV_TPREL_ADD` aside, which only marks the `add` of
+/// local-exec for the linker to relax. The low bits of the offset of
+/// local-exec that clang puts in the load or the store of the variable
+/// (`R_RISCV_TPREL_LO12_S`, `R_AARCH64_TLSLE_LDST*`) count as those of the
+/// `add` that computes its address.
+fn tls_relocations(listing: &str) -> BTreeSet<String> {
+    listing
+        .split_whitespace()
+        .filter(|w| w.starts_with("R_") && ["TLS", "TPREL", "TPOFF", "DTP"].iter().any(|k| w.contains(k)))
+        .filter(|w| *w != "R_RISCV_TPREL_ADD")
+        .map(|w| match w {
+            "R_RISCV_TPREL_LO12_S" => "R_RISCV_TPREL_LO12_I".into(),
+            _ if w.starts_with("R_AARCH64_TLSLE_LDST") => "R_AARCH64_TLSLE_ADD_TPREL_LO12_NC".into(),
+            _ => w.to_string(),
+        })
+        .collect()
+}
+
+impl Android {
+    /// What `llvm-readelf` of the NDK prints of a file.
+    fn readelf(&self, args: &[&str], file: &Path) -> String {
+        let out = Command::new(self.ndk.toolchain.join("bin/llvm-readelf")).args(args).arg(file).output().unwrap();
+        assert!(out.status.success(), "llvm-readelf {}: {}", file.display(), String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The alignment of the segment of the thread-local variables of an
+    /// executable (`PT_TLS`).
+    fn tls_alignment(&self, exe: &Path) -> u64 {
+        let listing = self.readelf(&["-lW"], exe);
+        let line = listing.lines().find(|l| l.trim_start().starts_with("TLS ")).expect("a PT_TLS segment");
+        let align = line.split_whitespace().last().unwrap();
+        u64::from_str_radix(align.trim_start_matches("0x"), 16).unwrap()
+    }
+}
+
+/// The objects of `android/thread_local.c` for thread-local variables of
+/// ELF, by ryvex-c (-O0, -O2) and by clang, for an executable and for a
+/// shared library: the same relocations of thread-local variables, and
+/// `.tdata` and `.tbss` of thread-local data. Those for a shared library
+/// run linked statically (the linker relaxes their models), each side by
+/// either compiler, and the side without `main` linked into a shared
+/// library has the dynamic relocations of clang's. The executables have
+/// the `PT_TLS` alignment of clang's. The number of objects compared.
+fn elf_thread_locals(a: &Android, path: &Path) -> usize {
+    let dir = TempDir::new(&format!("elf-tls-{}", a.target.arch.name()));
+    let sides: [&[&str]; 2] = [&["SIDE_A"], &[]];
+    let write = |bytes: &[u8], name: &str| {
+        let p = dir.path(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
+    };
+    let mut checks = 0;
+    for (model, flags) in [(pic::Model::Pie, &[][..]), (pic::Model::Pic, &["-fPIC"][..])] {
+        let by_clang: Vec<Vec<u8>> = sides.iter().map(|d| a.by_clang_with(path, d, flags, &dir)).collect();
+        let shared = |object: &[u8], name: &str| {
+            let so = dir.path(&format!("{name}.so"));
+            let input = write(object, &format!("{name}.o"));
+            let out = a.clang().args(["-shared", "-nostdlib"]).arg(input).arg("-o").arg(&so).output().unwrap();
+            assert!(out.status.success(), "{}: -shared: {}", a.name(), String::from_utf8_lossy(&out.stderr));
+            tls_relocations(&a.readelf(&["-rW"], &so))
+        };
+        let clang_library = (model == pic::Model::Pic).then(|| shared(&by_clang[0], "clang-library"));
+        let wanted = (model == pic::Model::Pic)
+            .then(|| a.run_objects(&[&by_clang[0], &by_clang[1]], &dir, "pic-cc").unwrap_or_else(|e| panic!("{e}")));
+        for level in [Level::O0, Level::O2] {
+            let by_ryvex: Vec<Vec<u8>> = sides
+                .iter()
+                .map(|d| a.by_ryvex_for(path, level, d, model).unwrap_or_else(|e| panic!("{}: {e}", a.name())))
+                .collect();
+            let what = format!("{} {model:?} {level:?}", a.name());
+            for side in 0..2 {
+                let read = |bytes: &[u8], who: &str, args: &[&str]| a.readelf(args, &write(bytes, &format!("{who}.o")));
+                let want = tls_relocations(&read(&by_clang[side], "clang", &["-rW"]));
+                let got = tls_relocations(&read(&by_ryvex[side], "ryvex", &["-rW"]));
+                assert!(!want.is_empty(), "{what}: side {side}: no relocation of clang's");
+                assert_eq!(got, want, "{what}: side {side}: the relocations of thread-local variables");
+                // Side A has variables of zeros (.tbss) and others
+                // (.tdata), side B the latter.
+                let sections = read(&by_ryvex[side], "ryvex", &["-SW"]);
+                let has = |name: &str, kind: &str| {
+                    sections.lines().any(|l| l.contains(name) && l.contains(kind) && l.contains(" WAT "))
+                };
+                assert!(has(".tdata", "PROGBITS") && (side == 1 || has(".tbss", "NOBITS")), "{what}:\n{sections}");
+                let symbols = read(&by_ryvex[side], "ryvex", &["-sW"]);
+                let tls = if side == 0 { "counter" } else { "b_value" };
+                assert!(symbols.lines().any(|l| l.contains(" TLS ") && l.ends_with(tls)), "{what}:\n{symbols}");
+                checks += 1;
+            }
+            if let (Some(wanted), Some(library)) = (&wanted, &clang_library) {
+                for (ra, rb) in [(true, false), (false, true), (true, true)] {
+                    let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
+                    let name = format!("pic-{level:?}-{ra}-{rb}");
+                    let got = a.run_objects(&[pick(ra, 0), pick(rb, 1)], &dir, &name).unwrap_or_else(|e| panic!("{e}"));
+                    assert_eq!(&got, wanted, "{what}: {name}, linked statically");
+                }
+                assert_eq!(&shared(&by_ryvex[0], &format!("ryvex-library-{level:?}")), library, "{what}: -shared");
+            }
+            if model == pic::Model::Pie {
+                // The segment of the executable, aligned as clang's.
+                let objects = [write(&by_ryvex[0], "pie-a.o"), write(&by_ryvex[1], "pie-b.o")];
+                let exe = dir.path(&format!("pie-{level:?}"));
+                a.link(&objects, &exe).unwrap();
+                let reference = dir.path("pie-clang");
+                a.link(&[write(&by_clang[0], "clang-a.o"), write(&by_clang[1], "clang-b.o")], &reference).unwrap();
+                let (got, want) = (a.tls_alignment(&exe), a.tls_alignment(&reference));
+                assert_eq!(got, want, "{what}: the alignment of PT_TLS");
+                assert!(a.target.arch != Arch::Aarch64 || got >= 64, "{what}: PT_TLS aligned to {got}");
+            }
+        }
+    }
+    checks
 }
 
 #[test]
 fn thread_locals_of_aarch64_android_are_emulated_as_clang_does() {
-    thread_locals(Arch::Aarch64);
+    thread_locals(Arch::Aarch64, 21);
 }
 
 #[test]
 fn thread_locals_of_x86_64_android_are_emulated_as_clang_does() {
-    thread_locals(Arch::X86_64);
+    thread_locals(Arch::X86_64, 21);
+}
+
+#[test]
+fn thread_locals_of_aarch64_android_29_are_those_of_elf() {
+    thread_locals(Arch::Aarch64, 29);
+}
+
+#[test]
+fn thread_locals_of_x86_64_android_29_are_those_of_elf() {
+    thread_locals(Arch::X86_64, 29);
+}
+
+#[test]
+fn thread_locals_of_riscv64_android_are_those_of_elf() {
+    thread_locals(Arch::Riscv64, 35);
 }
 
 /// The predefined macros and the types of Android, as clang has them.
