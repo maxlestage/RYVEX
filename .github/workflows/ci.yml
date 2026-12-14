@@ -3,6 +3,8 @@
 # - rust: the RYVEX toolchain (Rust only) with the latest stable Rust: rustfmt,
 #   clippy (warnings are errors) and every test, the target directory destroyed after;
 #   QEMU runs the programs of the other architectures and wine those of Windows;
+#   the Kotlin programs of ryvex-jvm are compiled by a pinned kotlinc (its archive
+#   verified against the SHA-256 JetBrains publishes), with the JDK of the runner;
 # - rustc-backend: rustc_codegen_ryvex on the nightly it is pinned to (rustfmt,
 #   clippy), then the 21 Rust programs of its tests built with RYVEX and with LLVM
 #   at -C opt-level=0 and 2, their outputs compared, for x86-64 and, under QEMU,
@@ -21,7 +23,8 @@
 # - merge: when the check is green, the branch is merged into master (except master
 #   itself and branches named wip/...);
 # - clean: whatever happened, every cache is cleared: the Rust caches of the runner
-#   (cargo, rustup, target) and the caches GitHub Actions keeps for this repository.
+#   (cargo, rustup, target), the Kotlin compiler and the caches GitHub Actions keeps
+#   for this repository.
 #
 # The site is published on GitHub Pages by pages.yml; Heroku is no longer deployed.
 
@@ -86,12 +89,31 @@ jobs:
             echo "no wine: the Windows programs are not run"
           echo "WINEPREFIX=$RUNNER_TEMP/wine" >> "$GITHUB_ENV"
           echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
+      # The latest stable Kotlin compiler, which the tests of crates/ryvex-jvm/tests/kotlin.rs
+      # find through KOTLIN_HOME (before any kotlinc of the PATH). It runs on JDK 17 to 28; the
+      # JDK is the default one of the runner, whose javac the other tests of ryvex-jvm use too.
+      - name: Kotlin compiler (2.5.0, SHA-256 verified)
+        env:
+          KOTLIN_VERSION: 2.5.0
+          # The digest of the release asset, and of kotlin-compiler-2.5.0.zip.sha256 beside it.
+          KOTLIN_SHA256: eed3e0c994d7588d27f74e80c5623a97118006d78ed2c5bb756af97903815a27
+        run: |
+          set -euo pipefail
+          zip="kotlin-compiler-$KOTLIN_VERSION.zip"
+          mkdir -p "$RUNNER_TEMP/kotlin" && cd "$RUNNER_TEMP/kotlin"
+          curl -fsSL --retry 3 -o "$zip" \
+            "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/$zip"
+          echo "$KOTLIN_SHA256  $zip" | sha256sum -c -
+          unzip -q "$zip" && rm "$zip"
+          echo "KOTLIN_HOME=$RUNNER_TEMP/kotlin/kotlinc" >> "$GITHUB_ENV"
+          javac -version && java -version
+          kotlinc/bin/kotlinc -version
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      - name: Destroy the target
+      - name: Destroy the target and the Kotlin compiler
         if: always()
-        run: rm -rf "$CARGO_TARGET_DIR"
+        run: rm -rf "$CARGO_TARGET_DIR" "$RUNNER_TEMP/kotlin"
 
   rustc-backend:
     name: rustc backend (RYVEX against LLVM)
@@ -249,12 +271,12 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Rust caches of the runner (cargo, rustup, target)
+      - name: Rust caches of the runner (cargo, rustup, target) and the Kotlin compiler
         run: |
           rm -rf "$RUNNER_TEMP/ryvex-target" "$HOME/.cargo/registry" "$HOME/.cargo/git" "$HOME/.cargo/.package-cache" \
             "$HOME/.rustup/downloads" "$HOME/.rustup/tmp" "$GITHUB_WORKSPACE/target" \
             "$RUNNER_TEMP/ryvex-rustc-target" "$GITHUB_WORKSPACE/rustc_codegen_ryvex/target" \
-            "$RUNNER_TEMP/ryvex-fuzz-target"
+            "$RUNNER_TEMP/ryvex-fuzz-target" "$RUNNER_TEMP/kotlin"
           echo "Rust caches cleared."
       - name: GitHub Actions caches of the repository
         env:

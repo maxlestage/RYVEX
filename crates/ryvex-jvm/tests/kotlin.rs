@@ -43,6 +43,7 @@ fn compiled() -> Option<&'static Compiled> {
     COMPILED
         .get_or_init(|| {
             let home = kotlin_home()?;
+            remove_stale();
             let dir = TempDir::new("kotlin");
             // A compiler older than the JDK may not run with it.
             if !tool(home.join("bin/kotlinc").to_str()?).arg("-version").output().is_ok_and(|o| o.status.success()) {
@@ -61,6 +62,24 @@ fn compiled() -> Option<&'static Compiled> {
             Some(Compiled { dir, classes: parse(&files), library })
         })
         .as_ref()
+}
+
+/// The directory of the compiled programs lives as long as the process:
+/// nothing drops a static. Those that earlier runs left are removed here,
+/// once the process that made them is gone.
+fn remove_stale() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("ryvex-jvm-kotlin-")) else { continue };
+        let Some(pid) = rest.split('-').next().filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        if pid != std::process::id().to_string() && !Path::new("/proc").join(pid).exists() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 fn class_files(dir: &Path, into: &mut Vec<(String, Vec<u8>)>) {
