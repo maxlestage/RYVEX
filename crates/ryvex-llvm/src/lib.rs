@@ -100,6 +100,7 @@ mod abi32;
 mod consts;
 mod intrinsics;
 mod lexer;
+mod masked;
 mod parser;
 mod ssp;
 mod vectors;

@@ -759,3 +759,79 @@ fn static_constructors_and_destructors_by_system() {
         assert!(e.message.contains("is not from 0 to 65535"), "{e}");
     }
 }
+
+/// The loads and stores under a mask, each lane on its own: a mask known
+/// only when the program runs and a constant one, the lanes passed through,
+/// the addresses of a `getelementptr` of vector indices for a gather and a
+/// scatter (whose last lane wins where two addresses are the same), the
+/// elements read and written in a row by an expansion and a compression,
+/// and the form of the newer versions of LLVM, without the alignment.
+#[test]
+fn loads_and_stores_under_a_mask() {
+    let (out, code) = run(r#"
+target triple = "x86_64-unknown-linux-gnu"
+@src = global [8 x i32] [i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 16, i32 17]
+@sel = global <4 x i32> <i32 1, i32 0, i32 1, i32 1>
+@out = global [36 x i32] zeroinitializer
+
+declare <4 x i32> @llvm.masked.load.v4i32.p0(ptr, i32, <4 x i1>, <4 x i32>)
+declare void @llvm.masked.store.v4i32.p0(<4 x i32>, ptr, i32, <4 x i1>)
+declare <4 x i32> @llvm.masked.gather.v4i32.v4p0(<4 x ptr>, i32, <4 x i1>, <4 x i32>)
+declare void @llvm.masked.scatter.v4i32.v4p0(<4 x i32>, <4 x ptr>, i32, <4 x i1>)
+declare <4 x i32> @llvm.masked.expandload.v4i32(ptr, <4 x i1>, <4 x i32>)
+declare void @llvm.masked.compressstore.v4i32(<4 x i32>, ptr, <4 x i1>)
+declare i64 @write(i32, ptr, i64)
+
+define i32 @main() {
+  %s = load <4 x i32>, ptr @sel, align 16
+  %m = icmp ne <4 x i32> %s, zeroinitializer
+  %p1 = getelementptr i32, ptr @src, i64 1
+  %a = call <4 x i32> @llvm.masked.load.v4i32.p0(ptr %p1, i32 4, <4 x i1> %m, <4 x i32> <i32 91, i32 92, i32 93, i32 94>)
+  store <4 x i32> %a, ptr @out, align 4
+  %o4 = getelementptr i32, ptr @out, i64 4
+  call void @llvm.masked.store.v4i32.p0(<4 x i32> <i32 100, i32 101, i32 102, i32 103>, ptr %o4, i32 4, <4 x i1> %m)
+  %ps = getelementptr inbounds i32, ptr @src, <4 x i64> <i64 7, i64 0, i64 3, i64 5>
+  %g = call <4 x i32> @llvm.masked.gather.v4i32.v4p0(<4 x ptr> %ps, i32 4, <4 x i1> %m, <4 x i32> splat (i32 9))
+  %o8 = getelementptr i32, ptr @out, i64 8
+  store <4 x i32> %g, ptr %o8, align 4
+  %o12 = getelementptr i32, ptr @out, i64 12
+  %pd = getelementptr i32, ptr %o12, <4 x i64> <i64 2, i64 2, i64 3, i64 2>
+  call void @llvm.masked.scatter.v4i32.v4p0(<4 x i32> <i32 1, i32 2, i32 3, i32 4>, <4 x ptr> %pd, i32 4, <4 x i1> %m)
+  %e = call <4 x i32> @llvm.masked.expandload.v4i32(ptr @src, <4 x i1> %m, <4 x i32> <i32 91, i32 92, i32 93, i32 94>)
+  %o16 = getelementptr i32, ptr @out, i64 16
+  store <4 x i32> %e, ptr %o16, align 4
+  %o20 = getelementptr i32, ptr @out, i64 20
+  call void @llvm.masked.compressstore.v4i32(<4 x i32> <i32 5, i32 6, i32 7, i32 8>, ptr %o20, <4 x i1> %m)
+  %c = call <4 x i32> @llvm.masked.load.v4i32.p0(ptr %p1, i32 4, <4 x i1> <i1 false, i1 true, i1 true, i1 false>, <4 x i32> zeroinitializer)
+  %o24 = getelementptr i32, ptr @out, i64 24
+  store <4 x i32> %c, ptr %o24, align 4
+  %n = call <4 x i32> @llvm.masked.load.v4i32.p0(ptr align 4 %p1, <4 x i1> %m, <4 x i32> poison)
+  %n0 = extractelement <4 x i32> %n, i64 0
+  %n2 = extractelement <4 x i32> %n, i64 2
+  %o28 = getelementptr i32, ptr @out, i64 28
+  store i32 %n0, ptr %o28, align 4
+  %o29 = getelementptr i32, ptr @out, i64 29
+  store i32 %n2, ptr %o29, align 4
+  %o32 = getelementptr i32, ptr @out, i64 32
+  call void @llvm.masked.store.v4i32.p0(<4 x i32> <i32 7, i32 7, i32 7, i32 7>, ptr %o32, i32 4, <4 x i1> zeroinitializer)
+  %w = call i64 @write(i32 1, ptr @out, i64 144)
+  ret i32 0
+}
+"#);
+    // Every byte below 128: the output is read as text.
+    assert_eq!(code, 0);
+    let words: Vec<i32> =
+        out.as_bytes().chunks(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+    let want = [
+        [11, 92, 13, 14],
+        [100, 0, 102, 103],
+        [17, 9, 13, 15],
+        [0, 0, 4, 3],
+        [10, 92, 11, 12],
+        [5, 7, 8, 0],
+        [0, 12, 13, 0],
+        [11, 13, 0, 0],
+        [0, 0, 0, 0],
+    ];
+    assert_eq!(words, want.concat());
+}

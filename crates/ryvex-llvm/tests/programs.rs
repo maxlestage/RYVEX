@@ -682,6 +682,88 @@ fn vectors_with_the_extensions_clang_names() {
     eprintln!("{checked} programs");
 }
 
+/// Whether this processor runs the code of clang for `-mavx2`
+/// (`-march=x86-64-v4`: AVX-512 as well).
+fn runs_here(flag: &str) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        match flag {
+            "-mavx2" => std::arch::is_x86_feature_detected!("avx2"),
+            _ => std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512vl"),
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = flag;
+        false
+    }
+}
+
+/// The loads and stores under a mask that the vectorizer of clang writes
+/// with `-mavx2` and `-march=x86-64-v4` at -O2 and -O3 (`@llvm.masked.load`,
+/// `.store`, `.gather`, `.scatter`, and the vectors of addresses of a
+/// `getelementptr` of vector indices): `tests/linked/masked.c`, whose
+/// arrays end at a page that may not be touched, `sort.c` and `vla.c`, and
+/// `vla.c` of ryvex-c. The IR imported, and optimized by RYVEX, prints what
+/// clang's program prints.
+#[test]
+fn loads_and_stores_under_a_mask_of_the_vectorizer() {
+    use ryvex_codegen::cpu;
+    if Arch::host() != Some(Arch::X86_64) || !works("clang", &["--version"]) || !works("cc", &["--version"]) {
+        eprintln!("skipped: not an x86-64, or clang or cc is missing");
+        return;
+    }
+    let dir = TempDir::new("masked");
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sources = [
+        here.join("tests/linked/masked.c"),
+        here.join("tests/c/sort.c"),
+        here.join("tests/c/vla.c"),
+        here.join("../ryvex-c/tests/c/vla.c"),
+    ];
+    let x64 = ryvex_codegen::Target::new(Arch::X86_64, ryvex_codegen::Os::Linux);
+    let mut checked = 0;
+    for flag in ["-mavx2", "-march=x86-64-v4"] {
+        if !runs_here(flag) {
+            eprintln!("{flag}: this processor does not have it");
+            continue;
+        }
+        for (k, src) in sources.iter().enumerate() {
+            let src = src.to_str().unwrap();
+            for level in ["-O2", "-O3"] {
+                let stem = format!("{k}{flag}{level}");
+                let (ll, reference) = (dir.path(&format!("{stem}.ll")), dir.path(&format!("{stem}-ref")));
+                let common = [flag, level, "-fno-stack-protector", "-w"];
+                let mut args = common.to_vec();
+                args.extend(["-S", "-emit-llvm", src, "-o", ll.to_str().unwrap()]);
+                run_tool("clang", &args).unwrap();
+                let text = std::fs::read_to_string(&ll).unwrap();
+                assert!(k > 0 || text.contains("@llvm.masked."), "{stem}: no load or store under a mask");
+                let mut args = common.to_vec();
+                args.extend([src, "-o", reference.to_str().unwrap(), "-lm"]);
+                run_tool("clang", &args).unwrap();
+                let want = run_exe(&reference).unwrap();
+                let imported = ryvex_llvm::import_for(&text, x64).unwrap();
+                let plain = imported.module;
+                verify::module(&plain).unwrap();
+                let mut opt = plain.clone();
+                ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, Arch::X86_64.data_layout());
+                verify::module(&opt).unwrap();
+                for (what, m) in [("", &plain), ("-opt", &opt)] {
+                    let obj = cpu::with(imported.cpu, || ryvex_x64::X64.compile(m)).unwrap();
+                    let o = dir.path(&format!("{stem}{what}.o"));
+                    std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+                    let exe = dir.path(&format!("{stem}{what}"));
+                    run_tool("cc", &[o.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-no-pie", "-lm"]).unwrap();
+                    assert_eq!(run_exe(&exe).unwrap(), want, "{src} {flag} {level}{what}");
+                    checked += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{checked} programs");
+}
+
 /// `tests/linked/vectors8.c`, as `vectors16.c` on AArch64: vectors of 8
 /// bytes in `d` registers then in 8 bytes of the stack, homogeneous
 /// aggregates of vectors of 8 and of 16 bytes in vector registers in a row

@@ -29,6 +29,14 @@ use std::collections::HashMap;
 /// constructors, then it, then the destructors.
 pub const MAIN_AFTER_CTORS: &str = "__ryvex_llvm_main";
 
+/// An index of a `getelementptr`: an operand, or a lane of a vector of
+/// indices (an integer of so many bits).
+#[derive(Clone, Copy)]
+enum GepIndex<'t> {
+    Operand(&'t Typed),
+    Lane(Value, u32),
+}
+
 /// How a function is called in RYVEX.
 #[derive(Clone, Debug)]
 pub struct Sig {
@@ -756,6 +764,9 @@ pub(crate) struct Fx<'a, 'm> {
     /// The landing block of the `invoke` being translated: its call ends
     /// its block.
     unwind: Option<Block>,
+    /// The slot that the lanes left out of a load or a store under a mask
+    /// read and write, once one needs it: see [`crate::masked`].
+    pub scratch: Option<Value>,
 }
 
 pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
@@ -777,6 +788,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         swift_error: None,
         dynamic: None,
         unwind: None,
+        scratch: None,
     };
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
@@ -1928,7 +1940,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
                 vec![]
             }
-            InstKind::Gep { source, base, indices } => vec![self.gep(source, base, indices)?],
+            InstKind::Gep { source, base, indices } => self.gep_values(source, base, indices)?,
             InstKind::Phi { ty, incoming } if let Some((vt, n)) = self.vector_lanes(ty) => {
                 let v = self.f.add_inst(Inst::Phi(vec![]), Some(vt));
                 let block = &mut self.f.blocks[self.cur.index()];
@@ -2238,19 +2250,82 @@ impl<'a, 'm> Fx<'a, 'm> {
             return err("getelementptr on vectors of pointers is not supported");
         }
         let p = self.scalar_op(base)?;
+        let indices: Vec<GepIndex> = indices.iter().map(GepIndex::Operand).collect();
+        self.gep_from(source, p, &indices)
+    }
+
+    /// A `getelementptr` whose base or some index is a vector: a vector of
+    /// addresses, each computed from its lane of the vectors and from the
+    /// scalars (as `@llvm.masked.gather` and `@llvm.masked.scatter` take
+    /// them).
+    pub fn gep_values(&mut self, source: &Ty, base: &Typed, indices: &[Typed]) -> Result<Vec<Value>, Error> {
+        let mut n = None;
+        for t in std::iter::once(&base.ty).chain(indices.iter().map(|i| &i.ty)) {
+            if let Ty::Vector(m, _) = self.lay().resolve(t)? {
+                n = Some(*m as usize);
+            }
+        }
+        let Some(n) = n else { return Ok(vec![self.gep(source, base, indices)?]) };
+        let bases = self.typed(base)?;
+        // The lanes of each index that is a vector, its scalar otherwise.
+        let mut lanes: Vec<Option<(Vec<Value>, u32)>> = vec![];
+        for idx in indices {
+            lanes.push(match self.lay().resolve(&idx.ty)?.clone() {
+                Ty::Vector(m, e) => {
+                    let Ty::Int(bits) = self.lay().resolve(&e)?.clone() else {
+                        return err("getelementptr with an index that is not an integer");
+                    };
+                    if bits > 64 {
+                        return err("getelementptr with an i128 index");
+                    }
+                    let v = self.typed(idx)?;
+                    if m as usize != n || v.len() != n {
+                        return err("getelementptr with vectors of different lengths");
+                    }
+                    Some((v, bits))
+                }
+                _ => None,
+            });
+        }
+        let mut out = Vec::with_capacity(n);
+        for j in 0..n {
+            let p = if bases.len() == n { bases[j] } else { bases[0] };
+            let list: Vec<GepIndex> = indices
+                .iter()
+                .zip(&lanes)
+                .map(|(idx, l)| match l {
+                    Some((v, bits)) => GepIndex::Lane(v[j], *bits),
+                    None => GepIndex::Operand(idx),
+                })
+                .collect();
+            out.push(self.gep_from(source, p, &list)?);
+        }
+        Ok(out)
+    }
+
+    fn gep_from(&mut self, source: &Ty, p: Value, indices: &[GepIndex]) -> Result<Value, Error> {
         let mut off: i64 = 0;
         let mut dynamic: Option<Value> = None;
         let mut cur = source.clone();
-        for (k, idx) in indices.iter().enumerate() {
-            if matches!(self.lay().resolve(&idx.ty)?, Ty::Vector(..)) {
-                return err("getelementptr with vector indices is not supported");
-            }
+        for (k, index) in indices.iter().enumerate() {
+            let known = match *index {
+                GepIndex::Operand(idx) => {
+                    if matches!(self.lay().resolve(&idx.ty)?, Ty::Vector(..)) {
+                        return err("getelementptr with vector indices is not supported");
+                    }
+                    self.const_int(idx)
+                }
+                GepIndex::Lane(v, bits) => match *self.f.inst(v) {
+                    Inst::Iconst(x) => Some(consts::sign_ext(x as i128, bits)),
+                    _ => None,
+                },
+            };
             let (scale, next) = if k == 0 {
                 (self.lay().size(source)?, source.clone())
             } else {
                 match self.lay().resolve(&cur)?.clone() {
                     Ty::Struct(..) => {
-                        let Some(i) = self.const_int(idx) else {
+                        let Some(i) = known else {
                             return err("a field of a structure chosen when the program runs");
                         };
                         let (o, t) = self.lay().element(&cur, i as u64)?;
@@ -2263,8 +2338,9 @@ impl<'a, 'm> Fx<'a, 'm> {
                 }
             };
             cur = next;
-            match self.const_int(idx) {
-                Some(i) => {
+            match (known, *index) {
+                (Some(i), GepIndex::Lane(..)) => off = off.wrapping_add((i as i64).wrapping_mul(scale as i64)),
+                (Some(i), GepIndex::Operand(idx)) => {
                     let bits = match self.lay().resolve(&idx.ty)? {
                         Ty::Int(b) => *b,
                         _ => 64,
@@ -2272,14 +2348,20 @@ impl<'a, 'm> Fx<'a, 'm> {
                     let i = consts::sign_ext(i, bits) as i64;
                     off = off.wrapping_add(i.wrapping_mul(scale as i64));
                 }
-                None => {
-                    if self.is_i128(&idx.ty) {
-                        return err("getelementptr with an i128 index");
-                    }
-                    let i = self.scalar_op(idx)?;
-                    let bits = match self.lay().resolve(&idx.ty)? {
-                        Ty::Int(b) => *b,
-                        _ => 64,
+                (None, index) => {
+                    let (i, bits) = match index {
+                        GepIndex::Operand(idx) => {
+                            if self.is_i128(&idx.ty) {
+                                return err("getelementptr with an i128 index");
+                            }
+                            let i = self.scalar_op(idx)?;
+                            let bits = match self.lay().resolve(&idx.ty)? {
+                                Ty::Int(b) => *b,
+                                _ => 64,
+                            };
+                            (i, bits)
+                        }
+                        GepIndex::Lane(v, bits) => (v, bits),
                     };
                     let i = self.sext_in(i, bits);
                     let x = self.bin_k_any(i, scale);

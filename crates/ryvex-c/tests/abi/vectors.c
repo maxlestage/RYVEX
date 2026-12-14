@@ -11,9 +11,13 @@
    PowerPC64 (clang passes them in the registers of Altivec, which RYVEX
    refuses) and on Windows on ARM64 (whole in a vector register, which
    its backend does not place: refused), those of 32 and 64 bytes on x86-64 (clang returns them in
-   registers of SSE, GCC in memory: refused), and on x86-64 Linux one of
-   one double; on AArch64 the results of fewer than 8 bytes. i686, ARMv7 and SPARC64
-   pass vectors in registers RYVEX refuses: the file is not run there. */
+   registers of SSE, GCC in memory: refused) but those of 32 bytes in a
+   build for AVX (in ymm registers), and on x86-64 Linux one of
+   one double; on AArch64 the results of fewer than 8 bytes. Then
+   structures and unions of vectors on the 64-bit targets, below. i686
+   and ARMv7 pass vectors in registers RYVEX refuses: the file is not run
+   there; on SPARC64, which passes a vector alone in float registers, the
+   structures and unions alone. */
 
 #include <stdarg.h>
 
@@ -25,29 +29,44 @@
 #define THEIRS(name) a_##name
 #endif
 
-#if defined(__powerpc__) || defined(_WIN32) && defined(__aarch64__)
+/* SPARC64: a vector alone in registers of floats, which RYVEX refuses;
+   only the structures and unions of vectors run there. */
+#ifdef __sparc__
+#define BARE 0
+#else
+#define BARE 1
+#endif
+
+#if defined(__powerpc__) || defined(_WIN32) && defined(__aarch64__) || !BARE
 #define HAS16 0
 #else
 #define HAS16 1
 #endif
 /* x86-64 System V: clang passes a vector of one double in memory and
    returns it in xmm0, GCC returns it in memory (refused). */
-#if defined(__x86_64__) && !defined(_WIN32)
+#if defined(__x86_64__) && !defined(_WIN32) || !BARE
 #define ONE_DOUBLE 0
 #else
 #define ONE_DOUBLE 1
 #endif
 /* AArch64: clang returns a vector of fewer than 8 bytes with its elements
    widened in a vector register (refused). */
-#ifdef __aarch64__
+#if defined(__aarch64__) || !BARE
 #define SMALL_RESULTS 0
 #else
 #define SMALL_RESULTS 1
 #endif
-#ifdef __x86_64__
-#define HAS32 0
-#else
+/* x86-64: those of 32 bytes in ymm registers in a build for AVX (System
+   V), refused otherwise; those of 64 bytes refused. */
+#if (!defined(__x86_64__) || defined(__AVX__) && !defined(_WIN32)) && BARE
 #define HAS32 1
+#else
+#define HAS32 0
+#endif
+#if defined(__x86_64__) || !BARE
+#define HAS64 0
+#else
+#define HAS64 1
 #endif
 
 typedef unsigned long long u64;
@@ -59,6 +78,7 @@ typedef float v1f __attribute__((vector_size(4)));
 typedef int v2i __attribute__((vector_size(8)));
 typedef float v2f __attribute__((vector_size(8)));
 typedef double v1d __attribute__((vector_size(8)));
+typedef long long v1l __attribute__((vector_size(8)));
 typedef short v4s __attribute__((vector_size(8)));
 typedef float v4f __attribute__((vector_size(16)));
 typedef int v4i __attribute__((vector_size(16)));
@@ -86,6 +106,7 @@ void check(u64 value);
 v2c MINE(c2)(v2c a, int k) { return a + (signed char)k; }
 v4c MINE(c4)(int k, v4c a, v4c b) { return (a ^ b) + (unsigned char)k; }
 #endif
+#if BARE
 /* The small ones as arguments only. */
 i64 MINE(small)(v2c a, int k, v4c b, v2c c) { return (a[0] + 3 * a[1]) * k + b[0] + 5 * b[1] + 7 * b[2] + b[3] - c[1]; }
 v1f MINE(f1)(v1f a, float x) { return a * x; }
@@ -95,6 +116,7 @@ v2f MINE(f2)(double d, v2f a, float x, v2f b) { return a + b * x + (float)d; }
 v1d MINE(d1)(v1d a, int k, v1d b) { return a - b + k; }
 #endif
 v4s MINE(s4)(v4s a, v4s b) { return (a << 2) - b; }
+#endif
 
 #if HAS16
 v4f MINE(f4)(v4f a, v4f b) { return a * b + 1; }
@@ -125,6 +147,8 @@ v2f MINE(mixed)(v4f a, v2f b, v4i c, v4c d) {
 #if HAS32
 v8f MINE(f8)(v8f a, int k, v8f b) { return a + b * (float)k; }
 v4l MINE(l4)(v4l a, v4l b, i64 k) { return a - b + k; }
+#endif
+#if HAS64
 v8d MINE(d8)(v8d a, double x) { return a * x; }
 #endif
 
@@ -140,18 +164,18 @@ v8d MINE(d8)(v8d a, double x) { return a * x; }
    MIPS64 those of 4 bytes (at the other end of their doubleword); those
    of 32 bytes on PowerPC64 and Windows on ARM64 (va_arg reads them in
    place, the caller passes their address), and where calls refuse them
-   (x86-64). */
-#if defined(__mips__) && defined(__MIPSEB__)
+   (x86-64, where they are in memory even in a build for AVX). */
+#if defined(__mips__) && defined(__MIPSEB__) || !BARE
 #define VARY_SMALL 0
 #else
 #define VARY_SMALL 1
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) || !BARE
 #define VARY 0
 #else
 #define VARY 1
 #endif
-#if HAS32 && !defined(__powerpc__) && !defined(_WIN32)
+#if HAS32 && !defined(__powerpc__) && !defined(_WIN32) && !defined(__x86_64__)
 #define VARY32 1
 #else
 #define VARY32 0
@@ -315,29 +339,46 @@ u64 MINE(vary32)(int n, ...) {
 #endif
 
 /* Structures and arrays of vectors by value, where RYVEX passes them as
-   clang does (x86-64 and AArch64): of the class SSE for a vector of 8
+   clang does (the 64-bit targets): of the class SSE for a vector of 8
    bytes on x86-64 System V, whole in a register of SSE for one of 16 bytes
    alone, in memory beyond 16 bytes; homogeneous aggregates of 1 to 4
    vectors of one size in vector registers on AArch64 (d registers for 8
    bytes), the others in integer registers or by the address of a copy;
-   as the other structures on Windows on x64. Those of vectors of 16 bytes
-   are left out on Windows on ARM64 (whole in vector registers, refused as
-   a vector of 16 bytes alone is). Among variable arguments, read by the
-   va_arg of each side, on x86-64 System V and AArch64 Linux. */
-#if defined(__x86_64__) || defined(__aarch64__)
+   as the other structures on Windows on x64; in the integer registers of
+   their doublewords or by reference elsewhere. Those of vectors of 16
+   bytes are left out on Windows on ARM64 (whole in vector registers,
+   refused as a vector of 16 bytes alone is). Among variable arguments,
+   read by the va_arg of each side, but on Windows and macOS. */
+#if __SIZEOF_POINTER__ == 8
 #define STRUCTS 1
 #else
 #define STRUCTS 0
 #endif
-#if STRUCTS && !(defined(_WIN32) && defined(__aarch64__))
+/* PowerPC64: an argument holding a vector of 16 bytes or more is refused
+   (in the vector registers of Altivec, or aligned to 16 in an even
+   doubleword). */
+#if STRUCTS && !defined(__powerpc__)
+#define ARGS16 1
+#else
+#define ARGS16 0
+#endif
+#if ARGS16 && !(defined(_WIN32) && defined(__aarch64__))
 #define STRUCTS16 1
 #else
 #define STRUCTS16 0
 #endif
-#if STRUCTS && !defined(_WIN32) && !defined(__APPLE__)
+/* Among variable arguments: not on SPARC64, where clang's caller leaves
+   the floats of a structure in float registers, which its own va_arg
+   does not read. */
+#if STRUCTS && !defined(_WIN32) && !defined(__APPLE__) && BARE
 #define VARY_STRUCTS 1
 #else
 #define VARY_STRUCTS 0
+#endif
+#if VARY_STRUCTS && STRUCTS16
+#define VARY_UNIONS 1
+#else
+#define VARY_UNIONS 0
 #endif
 
 #if STRUCTS
@@ -370,9 +411,11 @@ struct five MINE(st_five)(struct five x, struct one8 o, int k) {
 }
 /* The vector registers of most targets taken: the last ones whole on the
    stack. */
+#if BARE
 v2f MINE(st_many)(struct hva2 a, struct hva2 b, struct hva2 c, struct hva2 d, struct hva2 e, v2f f) {
     return a.a + b.b + c.a * 2 + d.b * 3 + e.a * 4 + e.b + f;
 }
+#endif
 #endif
 #if STRUCTS16
 struct one16 { v4f a; };
@@ -386,6 +429,146 @@ struct two16 MINE(st_two16)(struct two16 x, int k) {
     return r;
 }
 #endif
+/* Unions with vectors, and vectors of one element of 8 bytes in
+   structures: on x86-64 System V the classes of the members merged by
+   eightbyte, a union too (SSE for floats and vectors of 8 bytes, SSE and
+   SSEUP for one of 16 bytes, whole in one register when nothing else
+   shares its eightbytes, INTEGER over SSE, the class MEMORY for a vector
+   of one double, in memory and whole on the stack); on AArch64 a union of
+   vectors of one size is a homogeneous aggregate of its largest member,
+   and the vectors of one element of 8 bytes are vectors of 8 bytes as the
+   others; the others in integer registers, an even pair for 16 bytes
+   aligned to 16; on Windows on x64 by their size. */
+#if STRUCTS
+union u4f { v4f v; float f[4]; };
+union u2f { v2f v; double d; };
+union u2i { v2f v; v2i i; };
+union u4i { v4f v; int i[4]; };
+struct nest { union u2i x; v2f y; };
+struct one1 { v1d a; };
+struct two1 { v1l a; v1d b; };
+struct onel { v1l a; i64 k; };
+
+union u2f MINE(un_u2f)(union u2f a, union u2i b, double d) {
+    union u2f r;
+    r.v = a.v + b.v * (float)d;
+    return r;
+}
+#if ARGS16
+union u4f MINE(un_u4f)(union u4f a, int k, union u4f b) {
+    union u4f r;
+    r.v = a.v * (float)k + b.v;
+    r.f[2] += a.f[0];
+    return r;
+}
+union u4i MINE(un_u4i)(union u4i a, union u2i b) {
+    a.i[1] += b.i[0];
+    a.i[3] -= b.i[1];
+    return a;
+}
+#endif
+struct nest MINE(st_nest)(struct nest a, float x) {
+    a.x.v = a.x.v * x + a.y;
+    a.y = a.y - x;
+    return a;
+}
+struct one1 MINE(st_one1)(struct one1 a, double d, struct one1 b) {
+    struct one1 r = {a.a * d - b.a};
+    return r;
+}
+struct two1 MINE(st_two1)(struct two1 a, i64 k, struct one1 o) {
+    struct two1 r = {a.a + k, a.b * 2 + o.a};
+    return r;
+}
+struct onel MINE(st_onel)(struct onel a, struct onel b) {
+    struct onel r = {a.a - b.a, a.k * b.k};
+    return r;
+}
+
+/* Of 32 bytes: one vector alone in a structure, an array of one or a
+   union of such, in a ymm register in a build for AVX on x86-64 System V
+   (in memory otherwise, which RYVEX refuses for an argument: there, as
+   results alone), by the address of a copy and in memory elsewhere. */
+#if defined(__x86_64__) && !defined(_WIN32) && !defined(__AVX__) || !ARGS16
+#define Y32ARGS 0
+#else
+#define Y32ARGS 1
+#endif
+struct y8f { v8f a; };
+struct y4l { struct { v4l x; } in; };
+struct ya { v8f a[1]; };
+union yu { v8f a; v4l b; };
+struct y8f MINE(st_y8f_make)(float x, int k) {
+    struct y8f r = {{x, 1, 2, 3, x + 4, 5, (float)k, -x}};
+    return r;
+}
+union yu MINE(un_yu_make)(i64 k) {
+    union yu r;
+    r.b = (v4l){k, k << 33, -k, 5};
+    return r;
+}
+#if Y32ARGS
+struct y8f MINE(st_y8f)(struct y8f a, int k, struct y8f b) {
+    struct y8f r = {a.a + b.a * (float)k};
+    return r;
+}
+struct y4l MINE(st_y4l)(struct y4l a, struct ya b, double d) {
+    struct y4l r;
+    r.in.x = a.in.x * 3 + (i64)(b.a[0][2] * 4) + (i64)d;
+    return r;
+}
+union yu MINE(un_yu)(union yu a, i64 k) {
+    a.b = a.b - k;
+    return a;
+}
+#endif
+#endif
+#if STRUCTS16
+union u4q { v4f v; v4i i; };
+union um { v2f v; v4f q; };
+union u4q MINE(un_u4q)(union u4q a, union u4q b, float x) {
+    union u4q r;
+    r.v = a.v * x + b.v;
+    return r;
+}
+union um MINE(un_um)(union um a, int k) {
+    union um r;
+    r.q = a.q + (float)k;
+    return r;
+}
+#if BARE
+/* Nine: the registers of vectors taken, the last one on the stack. */
+v4f MINE(un_many)(union u4q a, union u4q b, union u4q c, union u4q d, union u4q e, union u4q f, union u4q g,
+                  union u4q h, union u4q i) {
+    return a.v + 2 * b.v + 3 * c.v + 4 * d.v + 5 * e.v + 6 * f.v + 7 * g.v + 8 * h.v + 9 * i.v;
+}
+#endif
+#endif
+#if VARY_UNIONS
+u64 MINE(vary_unions)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = (u64)n;
+    union u4f a = va_arg(ap, union u4f);
+    MIX_FLT(h, a.f, 4);
+    MIX(h, va_arg(ap, int));
+    struct one1 o = va_arg(ap, struct one1);
+    MIX_FLT(h, o.a, 1);
+    union u2i u = va_arg(ap, union u2i);
+    MIX_INT(h, u.i, 2);
+    struct onel l = va_arg(ap, struct onel);
+    MIX(h, l.a[0]);
+    MIX(h, l.k);
+    union u4q q = va_arg(ap, union u4q);
+    MIX_INT(h, q.i, 4);
+    union u4i w = va_arg(ap, union u4i);
+    MIX_INT(h, w.i, 4);
+    MIX(h, FLT(va_arg(ap, double)));
+    va_end(ap);
+    return h;
+}
+#endif
+
 #if VARY_STRUCTS
 u64 MINE(vary_structs)(int n, ...) {
     va_list ap;
@@ -409,6 +592,7 @@ u64 MINE(vary_structs)(int n, ...) {
 }
 #endif
 
+#if BARE
 typedef v2i (*vfn)(v2i, i64, v2i);
 vfn MINE(pick)(void) { return MINE(i2); }
 
@@ -416,19 +600,24 @@ void MINE(store)(v2f a, v4c b, v2f *pa, v4c *pb) {
     *pa = a + 1;
     *pb = b - 1;
 }
+#endif
 
 #if SMALL_RESULTS
 v2c THEIRS(c2)(v2c, int);
 v4c THEIRS(c4)(int, v4c, v4c);
 #endif
+#if BARE
 i64 THEIRS(small)(v2c, int, v4c, v2c);
 v1f THEIRS(f1)(v1f, float);
 v2i THEIRS(i2)(v2i, i64, v2i);
 v2f THEIRS(f2)(double, v2f, float, v2f);
+#endif
 #if ONE_DOUBLE
 v1d THEIRS(d1)(v1d, int, v1d);
 #endif
+#if BARE
 v4s THEIRS(s4)(v4s, v4s);
+#endif
 #if HAS16
 v4f THEIRS(f4)(v4f, v4f);
 v4i THEIRS(i4)(int, v4i, double, v4i, i64);
@@ -443,6 +632,8 @@ v2f THEIRS(mixed)(v4f, v2f, v4i, v4c);
 #if HAS32
 v8f THEIRS(f8)(v8f, int, v8f);
 v4l THEIRS(l4)(v4l, v4l, i64);
+#endif
+#if HAS64
 v8d THEIRS(d8)(v8d, double);
 #endif
 #if VARY
@@ -462,14 +653,18 @@ u64 THEIRS(vary1)(int, ...);
 #if VARY32
 u64 THEIRS(vary32)(int, ...);
 #endif
+#if BARE
 vfn THEIRS(pick)(void);
+#endif
 #if STRUCTS
 struct hva2 THEIRS(st_hva2)(struct hva2, int, struct hva2);
 struct hva3 THEIRS(st_hva3)(double, struct hva3, struct one8);
 struct mixed8 THEIRS(st_mixed8)(struct mixed8, struct floats8);
 struct floats8 THEIRS(st_floats8)(struct floats8, float);
 struct five THEIRS(st_five)(struct five, struct one8, int);
+#if BARE
 v2f THEIRS(st_many)(struct hva2, struct hva2, struct hva2, struct hva2, struct hva2, v2f);
+#endif
 #endif
 #if STRUCTS16
 struct one16 THEIRS(st_one16)(struct one16, float, struct one16);
@@ -478,7 +673,39 @@ struct two16 THEIRS(st_two16)(struct two16, int);
 #if VARY_STRUCTS
 u64 THEIRS(vary_structs)(int, ...);
 #endif
+#if STRUCTS
+union u2f THEIRS(un_u2f)(union u2f, union u2i, double);
+#if ARGS16
+union u4f THEIRS(un_u4f)(union u4f, int, union u4f);
+union u4i THEIRS(un_u4i)(union u4i, union u2i);
+#endif
+struct nest THEIRS(st_nest)(struct nest, float);
+struct one1 THEIRS(st_one1)(struct one1, double, struct one1);
+struct two1 THEIRS(st_two1)(struct two1, i64, struct one1);
+struct onel THEIRS(st_onel)(struct onel, struct onel);
+struct y8f THEIRS(st_y8f_make)(float, int);
+union yu THEIRS(un_yu_make)(i64);
+#if Y32ARGS
+struct y8f THEIRS(st_y8f)(struct y8f, int, struct y8f);
+struct y4l THEIRS(st_y4l)(struct y4l, struct ya, double);
+union yu THEIRS(un_yu)(union yu, i64);
+#endif
+#endif
+#if STRUCTS16
+union u4q THEIRS(un_u4q)(union u4q, union u4q, float);
+union um THEIRS(un_um)(union um, int);
+#if BARE
+v4f THEIRS(un_many)(union u4q, union u4q, union u4q, union u4q, union u4q, union u4q, union u4q, union u4q,
+                    union u4q);
+#endif
+#endif
+#if VARY_UNIONS
+u64 THEIRS(vary_unions)(int, ...);
+#endif
+
+#if BARE
 void THEIRS(store)(v2f, v4c, v2f *, v4c *);
+#endif
 
 /* Each case with the function of the other side, then with that of this
    one. */
@@ -503,15 +730,17 @@ void MINE(run)(i64 k) {
     BOTH(2, INT, c2, c2, j);
     BOTH(4, INT, c4, j, c4, c4b);
 #endif
+#if BARE
     check((u64)THEIRS(small)(c2, j, c4b, c2 + 1));
     check((u64)MINE(small)(c2, j, c4b, c2 + 1));
     BOTH(1, FLT, f1, f1, x);
     BOTH(2, INT, i2, i2, k, i2b);
     BOTH(2, FLT, f2, x * 2, f2, x, f2b);
+    BOTH(4, INT, s4, s4, s4b);
+#endif
 #if ONE_DOUBLE
     BOTH(1, FLT, d1, d1, j, d1 + 1);
 #endif
-    BOTH(4, INT, s4, s4, s4b);
 #if HAS16
     v4f f4 = {x, x + 1, -x, 2 * x}, f4b = {3, x, 0.5f, -1};
     v4i i4 = {j, -j, j * j, 77}, i4b = {1, 2, 3, j};
@@ -531,9 +760,11 @@ void MINE(run)(i64 k) {
 #if HAS32
     v8f f8 = {x, 1, 2, 3, x + 4, 5, 6, -x}, f8b = {1, x, 1, x, 2, x, 2, x};
     v4l l4 = {k, k << 33, -k, 5}, l4b = {k * 3, 7, k << 20, -9};
-    v8d d8 = {x, 1, 2, 3, 4, 5, 6, x * 7};
     BOTH(8, FLT, f8, f8, j, f8b);
     BOTH(4, INT, l4, l4, l4b, k);
+#endif
+#if HAS64
+    v8d d8 = {x, 1, 2, 3, 4, 5, 6, x * 7};
     BOTH(8, FLT, d8, d8, x + 1);
 #endif
     /* Variable arguments: the function of the other side, that of this
@@ -595,8 +826,10 @@ void MINE(run)(i64 k) {
             FOLD(r5.a, 2, FLT);
             FOLD(r5.b, 2, FLT);
             FOLD(r5.e, 2, FLT);
+#if BARE
             v2f r6 = (side ? MINE(st_many) : THEIRS(st_many))(h1, h2, h1, h2, h1, f2);
             FOLD(r6, 2, FLT);
+#endif
         }
 #if VARY_STRUCTS
         VARIABLE(vary_structs, j, h1, j * 3, m, fl, t, (double)x);
@@ -618,6 +851,79 @@ void MINE(run)(i64 k) {
         }
     }
 #endif
+#if STRUCTS
+    {
+        v4f q = {x, 1, -x, 3}, qb = {2, x, 4, x * x};
+        union u4f a = {q}, b = {qb};
+        union u2f c = {f2};
+        union u2i d = {f2b};
+        union u4i e = {qb};
+        struct nest ne = {{f2}, f2b};
+        struct one1 o = {d1}, o2 = {d1 * 3};
+        struct two1 t = {{k * 7}, d1 + 2};
+        struct onel l = {{k << 35}, k + 9}, l2 = {{-k}, 3};
+        for (int side = 0; side < 2; side++) {
+#if ARGS16
+            union u4f r1 = (side ? MINE(un_u4f) : THEIRS(un_u4f))(a, j, b);
+            FOLD(r1.f, 4, FLT);
+            union u4i r3 = (side ? MINE(un_u4i) : THEIRS(un_u4i))(e, d);
+            FOLD(r3.i, 4, INT);
+#endif
+            union u2f r2 = (side ? MINE(un_u2f) : THEIRS(un_u2f))(c, d, x * 2);
+            FOLD(r2.v, 2, FLT);
+            struct nest r4 = (side ? MINE(st_nest) : THEIRS(st_nest))(ne, x);
+            FOLD(r4.x.v, 2, FLT);
+            FOLD(r4.y, 2, FLT);
+            struct one1 r5 = (side ? MINE(st_one1) : THEIRS(st_one1))(o, x + 1, o2);
+            FOLD(r5.a, 1, FLT);
+            struct two1 r6 = (side ? MINE(st_two1) : THEIRS(st_two1))(t, k, o);
+            FOLD(r6.a, 1, INT);
+            FOLD(r6.b, 1, FLT);
+            struct onel r7 = (side ? MINE(st_onel) : THEIRS(st_onel))(l, l2);
+            FOLD(r7.a, 1, INT);
+            check((u64)r7.k);
+            struct y8f r8 = (side ? MINE(st_y8f_make) : THEIRS(st_y8f_make))(x, j);
+            FOLD(r8.a, 8, FLT);
+            union yu r9 = (side ? MINE(un_yu_make) : THEIRS(un_yu_make))(k);
+            FOLD(r9.b, 4, INT);
+#if Y32ARGS
+            struct y8f r10 = (side ? MINE(st_y8f) : THEIRS(st_y8f))(r8, j, r8);
+            FOLD(r10.a, 8, FLT);
+            struct y4l yl = {{r9.b}};
+            struct ya ya = {{r8.a}};
+            struct y4l r11 = (side ? MINE(st_y4l) : THEIRS(st_y4l))(yl, ya, x);
+            FOLD(r11.in.x, 4, INT);
+            union yu r12 = (side ? MINE(un_yu) : THEIRS(un_yu))(r9, k * 3);
+            FOLD(r12.b, 4, INT);
+#endif
+        }
+#if VARY_UNIONS
+        {
+            union u4q uq = {q};
+            VARIABLE(vary_unions, j, a, j * 5, o, d, l, uq, e, (double)x);
+        }
+#endif
+    }
+#endif
+#if STRUCTS16
+    {
+        v4f q = {x, 1, -x, 3}, qb = {2, x, 4, x * x};
+        union u4q a = {q}, b = {qb};
+        union um m;
+        m.q = qb;
+        for (int side = 0; side < 2; side++) {
+            union u4q r1 = (side ? MINE(un_u4q) : THEIRS(un_u4q))(a, b, x);
+            FOLD(r1.v, 4, FLT);
+            union um r2 = (side ? MINE(un_um) : THEIRS(un_um))(m, j);
+            FOLD(r2.q, 4, FLT);
+#if BARE
+            v4f r3 = (side ? MINE(un_many) : THEIRS(un_many))(a, b, a, b, a, b, a, b, b);
+            FOLD(r3, 4, FLT);
+#endif
+        }
+    }
+#endif
+#if BARE
     FOLD(THEIRS(pick)()(i2b, k, i2), 2, INT);
     FOLD(MINE(pick)()(i2b, k, i2), 2, INT);
     v2f pa;
@@ -628,4 +934,5 @@ void MINE(run)(i64 k) {
     MINE(store)(f2b, c4b, &pa, &pb);
     FOLD(pa, 2, FLT);
     FOLD(pb, 4, INT);
+#endif
 }

@@ -150,6 +150,7 @@ impl Fx<'_, '_> {
                 return Ok(vec![]);
             }
             "va_end" => return Ok(vec![]),
+            "masked" => return self.masked(name, parts.get(1).copied().unwrap_or(""), ret, args),
             "va_copy" => {
                 let (d, s) = (self.arg1(a(0)?)?, self.arg1(a(1)?)?);
                 let n = self.va_list_size();

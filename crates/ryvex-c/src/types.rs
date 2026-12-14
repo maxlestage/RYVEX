@@ -448,6 +448,10 @@ pub struct Types {
     /// the high one; the bits above are padding, which nothing reads. 16
     /// bytes aligned to 16, or 12 aligned to 4 on i686.
     pub x87: bool,
+    /// x86-64 System V on macOS and FreeBSD: a vector of one `long long`
+    /// crosses calls as that integer, alone or in an aggregate, where Linux
+    /// and Android have it in a register of SSE (as clang has them).
+    pub mmx_integer: bool,
     /// Why a `long double` does not cross a call to another module as the
     /// C convention has it, on the targets where RYVEX has the 64-bit
     /// `double` for it and C another type: see

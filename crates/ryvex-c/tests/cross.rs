@@ -32,8 +32,10 @@
 //!   for i686), and the programs with the C library, natively;
 //! - the vectors of GCC (`vector_size`) as arguments, variable ones too
 //!   (each compiler's `va_arg` reading what each passes), and results,
-//!   the two sides of `abi/vectors.c`, on every target but i686, ARMv7 and
-//!   SPARC64, whose conventions RYVEX refuses for them;
+//!   the two sides of `abi/vectors.c`, with the structures and unions of
+//!   them on every 64-bit target, on every target but i686 and ARMv7,
+//!   whose conventions RYVEX refuses for them (SPARC64: the structures
+//!   and unions alone), on x86-64 also in a build for AVX2;
 //! - on AArch64, the structures and unions of 16 bytes aligned to 16 by
 //!   their members (a `long double` with a `long`, an `__int128`), in even
 //!   pairs of registers, `abi/aligned_records.c`;
@@ -131,6 +133,16 @@ const X86_64: Machine = Machine {
     triple: "x86_64-linux-gnu",
     qemu: "qemu-x86_64",
     flags: &["-fno-pic"],
+    link: &[],
+};
+/// x86-64 with AVX2: clang with `-mavx2`, ryvex-c for x86-64-v3, the
+/// vectors of 32 bytes in ymm registers.
+const X86_64_AVX2: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::X86_64,
+    triple: "x86_64-linux-gnu",
+    qemu: "qemu-x86_64",
+    flags: &["-fno-pic", "-mavx2"],
     link: &[],
 };
 const LOONGARCH64: Machine = Machine {
@@ -274,7 +286,18 @@ fn have(tool: &str) -> bool {
 
 impl Machine {
     fn name(self) -> &'static str {
-        if self.abi == Abi::Elfv1 { "ppc64-elfv1" } else { self.arch.name() }
+        if self.abi == Abi::Elfv1 {
+            "ppc64-elfv1"
+        } else if self.avx2() {
+            "x86_64-avx2"
+        } else {
+            self.arch.name()
+        }
+    }
+
+    /// Whether the programs are for a processor with AVX2 (x86-64-v3).
+    fn avx2(self) -> bool {
+        self.flags.contains(&"-mavx2")
     }
 
     fn options(self, level: Level, defines: &[&str]) -> Options {
@@ -329,9 +352,18 @@ impl Machine {
 
     /// A C file compiled by ryvex-c, as an ELF object.
     fn by_ryvex(self, path: &Path, level: Level, defines: &[&str]) -> Vec<u8> {
-        let c = ryvex_c::compile_unit(path, &self.options(level, defines))
-            .unwrap_or_else(|e| panic!("{} for {}: {e}", path.display(), self.name()));
-        elf::write_object(&self.backend(&c.module)).unwrap()
+        use ryvex_codegen::cpu::{self, Features};
+        let features = if self.avx2() { Features::X86_64_V3 } else { cpu::current() };
+        // The macros clang predefines with -mavx2, which ryvex-c does not.
+        let mut defines = defines.to_vec();
+        if self.avx2() {
+            defines.extend(["__AVX__", "__AVX2__"]);
+        }
+        cpu::with(features, || {
+            let c = ryvex_c::compile_unit(path, &self.options(level, &defines))
+                .unwrap_or_else(|e| panic!("{} for {}: {e}", path.display(), self.name()));
+            elf::write_object(&self.backend(&c.module)).unwrap()
+        })
     }
 
     /// A clang that compiles for the target, among those installed.
@@ -856,9 +888,10 @@ fn wide_integers(m: Machine) {
 /// side) and results, the two sides of `abi/vectors.c`: whole in a
 /// register of SSE (x86-64) or a `q` register (AArch64) at 16 bytes, in
 /// integer registers elsewhere, by the address of a copy where clang
-/// passes them so; on x86-64 and AArch64 also structures and arrays of
-/// them (the class SSE of a vector of 8 bytes, homogeneous aggregates of
-/// vectors in `d` and `q` registers), among variable arguments too.
+/// passes them so; on the 64-bit targets also structures, unions and
+/// arrays of them (the classes of x86-64 merged by eightbyte, homogeneous
+/// aggregates of vectors in `d` and `q` registers on AArch64, integers
+/// elsewhere), among variable arguments too.
 fn vector_calls(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let checks = both_ways(m, clang, "vectors.c", 100);
@@ -868,6 +901,19 @@ fn vector_calls(m: Machine) {
 #[test]
 fn ryvex_c_and_clang_pass_vectors_on_x86_64() {
     vector_calls(X86_64);
+}
+
+/// The same for a processor with AVX2, where this one has it: the
+/// vectors of 32 bytes, and the structures and unions of one, in ymm
+/// registers.
+#[test]
+fn ryvex_c_and_clang_pass_vectors_on_x86_64_with_avx2() {
+    let native = ryvex_codegen::cpu::Features::native().filter(|_| Arch::host() == Some(Arch::X86_64));
+    if !native.is_some_and(|f| f.has(ryvex_codegen::cpu::Features::X86_64_V3)) {
+        eprintln!("skipped: needs an x86-64 host with AVX2");
+        return;
+    }
+    vector_calls(X86_64_AVX2);
 }
 
 #[test]
@@ -880,12 +926,13 @@ fn ryvex_c_and_clang_pass_vectors_on_riscv64() {
     vector_calls(RISCV64);
 }
 
-/// The others where RYVEX passes vectors as clang does: not i686, ARMv7
-/// and SPARC64, where clang passes them in registers of SSE, NEON and
-/// floats, which RYVEX refuses.
+/// The others where RYVEX passes vectors as clang does: not i686 and
+/// ARMv7, where clang passes them in registers of SSE and NEON, which
+/// RYVEX refuses; on SPARC64, which passes a vector alone in float
+/// registers (refused), the structures and unions of vectors alone.
 #[test]
 fn ryvex_c_and_clang_pass_vectors_on_the_other_targets() {
-    for m in [LOONGARCH64, PPC64LE, PPC64, MIPS64EL, MIPS64, S390X, RISCV32] {
+    for m in [LOONGARCH64, PPC64LE, PPC64, MIPS64EL, MIPS64, S390X, RISCV32, SPARC64] {
         vector_calls(m);
     }
 }

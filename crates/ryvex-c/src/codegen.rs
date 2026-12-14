@@ -5036,6 +5036,11 @@ impl<'a> FnGen<'a> {
             return RV::Mem(p);
         }
         let inline = ty.is_record() && !abi::va_arg_indirect(ty, self.conv, self.types);
+        if inline && abi::va_even(ty, self.conv, self.types) {
+            // An aggregate with vectors aligned to 16 bytes: from an even
+            // place, as such a vector.
+            p = self.align16(p);
+        }
         let size = if inline { self.size(ty).next_multiple_of(8) } else { 8 };
         let next = self.ptr_add_const(p, size as i64);
         self.store(next, addr, 0);
@@ -5116,9 +5121,10 @@ impl<'a> FnGen<'a> {
             self.store(next, addr, 8);
             return Ok(RV::Mem(over));
         }
-        // AArch64: a structure of 16 bytes aligned to 16 by its members
-        // is where an `__int128` is.
-        if ty.is_int128() || abi::even_pair(ty, self.conv, self.types) {
+        // AArch64 Linux: a structure of 16 bytes aligned to 16 by its
+        // members is where an `__int128` is (clang's `va_arg` of Windows
+        // reads one in the next two words).
+        if ty.is_int128() || self.conv == Conv::Aapcs64 && abi::even_pair(ty, self.conv, self.types) {
             return Ok(RV::Mem(self.va_arg_int128(addr)));
         }
         if !ty.is_aggregate_value() {
