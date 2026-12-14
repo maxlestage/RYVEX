@@ -459,11 +459,6 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         if g.name.starts_with("llvm.") {
             continue;
         }
-        if g.thread_local
-            && let Some(why) = ryvex_codegen::android::elf_tls_refused(target)
-        {
-            return Err(Error::new(g.line, format!("@{}: {why}", g.name)));
-        }
         if g.thread_local && !cx.emulated_tls && !cx.elf_tls {
             return Err(Error::new(g.line, format!("@{}: thread-local variables are not supported", g.name)));
         }

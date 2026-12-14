@@ -16,9 +16,7 @@
 //!   through `__emutls_get_address`: each side from the IR or by clang; and
 //!   for API level 29 (35 on RISC-V 64, run under qemu), where they are
 //!   those of ELF, in `.tdata` and `.tbss`, reached with the relocations of
-//!   clang's objects; on ARMv7 and i686 at API level 21 (emulated), and
-//!   refused from 29 on, where RYVEX has no thread-local variables of ELF
-//!   for them;
+//!   clang's objects; on ARMv7 and i686 too, at API levels 21 and 29;
 //! - `tests/rust/program.rs` (no standard library), whose IR rustc writes
 //!   for `aarch64-linux-android` and `x86_64-linux-android`, linked with the
 //!   rlibs of core of those targets. The `libc.a` of the NDK holds code of
@@ -608,19 +606,14 @@ fn thread_locals_of_the_ir_for_i686_android_21() {
     thread_locals(Arch::I686, 21);
 }
 
-/// From API level 29 on, the thread-local variables of ARMv7 and i686 are
-/// those of ELF, which RYVEX does not compile there: the IR is refused,
-/// with what to do.
 #[test]
-fn thread_locals_of_the_ir_for_armv7_and_i686_android_29_are_refused() {
-    for arch in [Arch::Armv7, Arch::I686] {
-        let Some(a) = Android::find(arch, 29) else { continue };
-        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/android/thread_local.c");
-        let dir = TempDir::new(&format!("tls-refused-{}", arch.name()));
-        let text = a.ir(&src, &["-O1", "-DSIDE_A"], &dir.path("side.ll")).unwrap();
-        let e = a.import(&text).err().unwrap_or_else(|| panic!("{}: imported", a.name()));
-        assert!(e.contains("below 29"), "{}: {e}", a.name());
-    }
+fn thread_locals_of_the_ir_for_armv7_android_29() {
+    thread_locals(Arch::Armv7, 29);
+}
+
+#[test]
+fn thread_locals_of_the_ir_for_i686_android_29() {
+    thread_locals(Arch::I686, 29);
 }
 
 /// A file of the rlibs of a target of rustc: `libNAME-*.rlib`.

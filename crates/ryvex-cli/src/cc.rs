@@ -89,7 +89,8 @@ x86-64 too (whole in a register of SSE), `__ANDROID__` is defined, with
 `_Thread_local` is emulated below API level 29 (`__emutls_get_address`),
 and from it on is the TLS of ELF (`.tdata`, `.tbss`), in the models clang
 chooses: local-exec or initial-exec in an executable, TLSDESC (AArch64,
-RISC-V 64) or `__tls_get_addr` (x86-64) in a shared library (-fPIC).
+RISC-V 64) or `__tls_get_addr` (x86-64, ARMv7; `___tls_get_addr` on
+i686) in a shared library (-fPIC).
 FreeBSD (x86-64, AArch64, RISC-V 64): ELF objects marked for FreeBSD
 (ELFOSABI_FREEBSD), with the conventions and the code of Linux there; the
 headers and the libraries are those of the base system of the target

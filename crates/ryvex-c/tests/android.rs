@@ -22,16 +22,18 @@
 //! - thread-local variables, emulated below API level 29 as clang does
 //!   there (`__emutls_get_address`): the two sides of
 //!   `android/thread_local.c`, each by each compiler, with threads, at API
-//!   level 21 on AArch64 and x86-64; from API level 29 on (35 on RISC-V
-//!   64, the oldest the NDK has for it), those of ELF: the same, and the
-//!   objects of either compiler, for an executable (-fPIE) and for a shared
-//!   library (-fPIC), have the same relocations of thread-local variables
-//!   (local-exec and initial-exec; TLSDESC, or `__tls_get_addr` on x86-64),
+//!   level 21 on AArch64, x86-64, ARMv7 and i686; from API level 29 on (35
+//!   on RISC-V 64, the oldest the NDK has for it), those of ELF: the same,
+//!   and the objects of either compiler, for an executable (-fPIE) and for
+//!   a shared library (-fPIC), have the same relocations of thread-local
+//!   variables (local-exec and initial-exec; TLSDESC on AArch64 and RISC-V
+//!   64, `__tls_get_addr` on x86-64 and ARMv7, `___tls_get_addr` on i686),
 //!   those for a shared library linked into a static executable that runs
-//!   as clang's (the linker relaxes them) and into a shared library with
-//!   the same dynamic relocations as clang's; the segment of the
-//!   thread-local variables (`PT_TLS`) is aligned as clang's (64 bytes on
-//!   AArch64, as bionic wants there).
+//!   as clang's (the linker relaxes them, or resolves them in the static
+//!   executable on ARMv7) and into a shared library with the same dynamic
+//!   relocations as clang's; the segment of the thread-local variables
+//!   (`PT_TLS`) is aligned as clang's (64 bytes on AArch64, as bionic wants
+//!   there).
 //!
 //! The tests are skipped, with a message, when no NDK is named (none of
 //! the three variables is set). When one is named but cannot be used (no
@@ -676,22 +678,14 @@ fn thread_locals_of_i686_android_are_emulated_as_clang_does() {
     thread_locals(Arch::I686, 21);
 }
 
-/// From API level 29 on, the thread-local variables of ARMv7 and i686 are
-/// those of ELF, which RYVEX does not compile there: refused, with what to
-/// do.
 #[test]
-fn thread_locals_of_armv7_and_i686_android_29_are_refused() {
-    for arch in [Arch::Armv7, Arch::I686] {
-        let options = Options::for_target(Target::android(arch, 29), Level::O0);
-        let source =
-            "_Thread_local int counter = 7;\nint get(void) { static _Thread_local int n; return ++n + counter; }\n";
-        let e = ryvex_c::compile_str("t.c", source, &options).expect_err("refused").to_string();
-        assert!(e.contains("counter") && e.contains("below 29"), "{}: {e}", arch.name());
-        let local = "int get(void) { static _Thread_local int n; return ++n; }\n";
-        let e = ryvex_c::compile_str("t.c", local, &options).expect_err("refused").to_string();
-        assert!(e.contains("'n'") && e.contains("below 29"), "{}: {e}", arch.name());
-        assert!(ryvex_c::compile_str("t.c", local, &Options::for_target(Target::android(arch, 28), Level::O0)).is_ok());
-    }
+fn thread_locals_of_armv7_android_29_are_those_of_elf() {
+    thread_locals(Arch::Armv7, 29);
+}
+
+#[test]
+fn thread_locals_of_i686_android_29_are_those_of_elf() {
+    thread_locals(Arch::I686, 29);
 }
 
 /// The predefined macros and the types of Android, as clang has them.

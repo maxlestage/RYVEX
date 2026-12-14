@@ -73,6 +73,14 @@
 //! calls go through the PLT (`R_386_PLT32`), whose entries in such a
 //! module find the table in ebx.
 //!
+//! # Thread-local variables
+//!
+//! Those of ELF (Android from API level 29) are reached through the
+//! functions [`tls_access`] adds to the object, which write the accesses of
+//! clang in each model of [`ryvex_codegen::tls`]: the thread pointer from
+//! `gs:0`, the global offset table found by a `call` to the next
+//! instruction, `___tls_get_addr` called with its argument in eax.
+//!
 //! The Swift convention is not compiled for i686.
 //!
 //! # Builds that reuse
@@ -288,12 +296,86 @@ impl Backend for I686 {
         // The functions of the `long double` of x87 the module calls.
         let mut functions = functions;
         functions.extend(ryvex_codegen::x87::functions(module, false));
+        // The addresses of the thread-local variables it reaches.
+        functions.extend(tls_functions(module));
         // The canary of the stack protector, if it is read.
         if ryvex_codegen::stack_protector::needs_guard_function(module) {
             functions.push(stack_guard());
         }
         Ok(Object { arch: Arch::I686, os: ryvex_codegen::Os::Linux, functions, data })
     }
+}
+
+/// A function `name() -> ptr` that gives the address, in the running
+/// thread, of the thread-local variable `symbol` of ELF, in a model of
+/// [`ryvex_codegen::tls`], with the instructions and the relocations of
+/// clang, which the linker relaxes as it does those of clang (it knows
+/// them by their bytes): local-exec, `mov eax, gs:0` and `lea eax, [eax +
+/// symbol@ntpoff]`; initial-exec, the address of the global offset table in
+/// ecx (`call`, `pop ecx`, `add ecx` of `R_386_GOTPC`), `mov eax, gs:0` and
+/// `add eax, [ecx + symbol@gotntpoff]`; general-dynamic, that address in
+/// ebx, which the PLT reads, `lea eax, [ebx*1 + symbol@tlsgd]` and `call
+/// ___tls_get_addr@plt`; local-dynamic, `lea eax, [ebx + symbol@tlsldm]`,
+/// the call, then `lea eax, [eax + symbol@dtpoff]`. The calls are made with
+/// the stack aligned to 16 bytes.
+pub fn tls_access(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) -> CompiledFunction {
+    use ryvex_codegen::tls::Model;
+    use ryvex_codegen::{CodeReloc, RelocKind};
+    const GS_0: [u8; 6] = [0x65, 0xa1, 0, 0, 0, 0]; // mov eax, gs:0
+    // push ebp; mov ebp, esp; push ebx; push eax (the stack aligned to 16);
+    // call next; pop ebx; add ebx, _GLOBAL_OFFSET_TABLE_ + 3.
+    const GOT_IN_EBX: [u8; 17] = [0x55, 0x89, 0xe5, 0x53, 0x50, 0xe8, 0, 0, 0, 0, 0x5b, 0x81, 0xc3, 0, 0, 0, 0];
+    const LEAVE: [u8; 6] = [0x83, 0xc4, 0x04, 0x5b, 0x5d, 0xc3]; // add esp, 4; pop ebx; pop ebp; ret
+    let reloc = |offset, kind, symbol: &str, addend| CodeReloc { offset, kind, symbol: symbol.into(), addend };
+    let got = |offset| reloc(offset, RelocKind::I386GotPc, GOT_SYMBOL, 3);
+    let get_addr = "___tls_get_addr";
+    let (code, relocs) = match model {
+        Model::LocalExec => {
+            let mut c = GS_0.to_vec();
+            c.extend([0x8d, 0x80, 0, 0, 0, 0, 0xc3]); // lea eax, [eax + symbol@ntpoff]
+            (c, vec![reloc(8, RelocKind::I386TlsLe, symbol, 0)])
+        }
+        Model::InitialExec => {
+            let mut c = vec![0xe8, 0, 0, 0, 0, 0x59, 0x81, 0xc1, 0, 0, 0, 0]; // call next; pop ecx; add ecx, GOT
+            c.extend(GS_0);
+            c.extend([0x03, 0x81, 0, 0, 0, 0, 0xc3]); // add eax, [ecx + symbol@gotntpoff]
+            (c, vec![got(8), reloc(20, RelocKind::I386TlsGotIe, symbol, 0)])
+        }
+        Model::GeneralDynamic => {
+            let mut c = GOT_IN_EBX.to_vec();
+            c.extend([0x8d, 0x04, 0x1d, 0, 0, 0, 0]); // lea eax, [ebx*1 + symbol@tlsgd]
+            c.extend([0xe8, 0, 0, 0, 0]); // call ___tls_get_addr@plt
+            c.extend(LEAVE);
+            let relocs = vec![
+                got(13),
+                reloc(20, RelocKind::I386TlsGd, symbol, 0),
+                reloc(25, RelocKind::I386Plt32, get_addr, -4),
+            ];
+            (c, relocs)
+        }
+        Model::LocalDynamic => {
+            let mut c = GOT_IN_EBX.to_vec();
+            c.extend([0x8d, 0x83, 0, 0, 0, 0]); // lea eax, [ebx + symbol@tlsldm]
+            c.extend([0xe8, 0, 0, 0, 0]); // call ___tls_get_addr@plt
+            c.extend([0x8d, 0x80, 0, 0, 0, 0]); // lea eax, [eax + symbol@dtpoff]
+            c.extend(LEAVE);
+            let relocs = vec![
+                got(13),
+                reloc(19, RelocKind::I386TlsLdm, symbol, 0),
+                reloc(24, RelocKind::I386Plt32, get_addr, -4),
+                reloc(30, RelocKind::I386TlsLdo32, symbol, 0),
+            ];
+            (c, relocs)
+        }
+    };
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 16 }
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(module: &Module) -> Vec<CompiledFunction> {
+    let needed = ryvex_codegen::tls::needed(module);
+    needed.into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
 }
 
 /// The canary of the stack protector in the block of the thread, where
@@ -403,6 +485,36 @@ b4:
         // push: the frame address 4 bytes further, the register at it.
         assert_eq!(compiled.code[0], 0x50 + EBX);
         assert_eq!(u.cfi[..2], [(1, Cfi::DefCfaOffset(8)), (1, Cfi::Saved(EBX, 8))]);
+    }
+
+    /// The accesses to a thread-local variable of ELF: the bytes and the
+    /// relocations of clang's (`i686-linux-android29`, -fPIE and -fPIC).
+    #[test]
+    fn thread_locals_as_clang_reaches_them() {
+        use ryvex_codegen::tls::Model;
+        let access = |model| {
+            let f = tls_access("a", "x", model);
+            let relocs: Vec<(u32, RelocKind, i64)> = f.relocs.iter().map(|r| (r.offset, r.kind, r.addend)).collect();
+            (f.code, relocs)
+        };
+        let (code, relocs) = access(Model::LocalExec);
+        assert_eq!(code, [0x65, 0xa1, 0, 0, 0, 0, 0x8d, 0x80, 0, 0, 0, 0, 0xc3]);
+        assert_eq!(relocs, [(8, RelocKind::I386TlsLe, 0)]);
+        let (code, relocs) = access(Model::InitialExec);
+        assert_eq!(code[..8], [0xe8, 0, 0, 0, 0, 0x59, 0x81, 0xc1]);
+        assert_eq!(code[18..20], [0x03, 0x81]);
+        assert_eq!(relocs, [(8, RelocKind::I386GotPc, 3), (20, RelocKind::I386TlsGotIe, 0)]);
+        let (code, relocs) = access(Model::GeneralDynamic);
+        assert_eq!(code[17..20], [0x8d, 0x04, 0x1d]);
+        assert_eq!(
+            relocs,
+            [(13, RelocKind::I386GotPc, 3), (20, RelocKind::I386TlsGd, 0), (25, RelocKind::I386Plt32, -4)]
+        );
+        let (code, relocs) = access(Model::LocalDynamic);
+        assert_eq!((code.len(), &code[28..30]), (40, &[0x8d, 0x80][..]));
+        let kinds: Vec<RelocKind> = relocs.iter().map(|r| r.1).collect();
+        assert_eq!(kinds, [RelocKind::I386GotPc, RelocKind::I386TlsLdm, RelocKind::I386Plt32, RelocKind::I386TlsLdo32]);
+        assert!(tls_access("a", "x", Model::GeneralDynamic).relocs.iter().any(|r| r.symbol == "___tls_get_addr"));
     }
 
     /// Position-independent code: ebx is saved, then set to the address of

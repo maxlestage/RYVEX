@@ -689,7 +689,7 @@ pub enum RelocKind {
     /// x86-64: 4 bytes, the offset of a thread-local variable from the
     /// thread pointer, of a `lea` after `mov rax, fs:0` (the local-exec
     /// model, `R_X86_64_TPOFF32`). Only written to ELF objects, as the
-    /// fifteen that follow, which reach thread-local variables
+    /// twenty-three that follow, which reach thread-local variables
     /// ([`tls`]).
     X64TpOff32,
     /// x86-64 `add rax, [rip + ...]`: 4 bytes, the address of the entry of
@@ -745,11 +745,42 @@ pub enum RelocKind {
     /// RISC-V `jalr t0` of that function, which gives the offset of the
     /// variable from the thread pointer (`R_RISCV_TLSDESC_CALL`).
     RvTlsDescCall,
+    /// ARM: 4 bytes of data in the code, the offset of a thread-local
+    /// variable from the thread pointer (local-exec, `R_ARM_TLS_LE32`).
+    /// Only written to ELF objects, as the seven that follow.
+    ArmTlsLe32,
+    /// ARM: 4 bytes of data in the code, the address of the entry of the
+    /// global offset table that holds that offset, relative to the place
+    /// (initial-exec, `R_ARM_TLS_IE32`).
+    ArmTlsIe32,
+    /// ARM: 4 bytes of data in the code, the address of the entry of the
+    /// global offset table that describes the variable for
+    /// `__tls_get_addr`, relative to the place (general-dynamic,
+    /// `R_ARM_TLS_GD32`).
+    ArmTlsGd32,
+    /// i386 `lea eax, [eax + ...]` after `mov eax, gs:0`: 4 bytes, the
+    /// offset of a thread-local variable from the thread pointer, negative
+    /// (local-exec, `R_386_TLS_LE`).
+    I386TlsLe,
+    /// i386 `add eax, [reg + ...]`: 4 bytes, the offset, from the global
+    /// offset table, of the entry that holds that offset (initial-exec,
+    /// `R_386_TLS_GOTIE`).
+    I386TlsGotIe,
+    /// i386 `lea eax, [ebx*1 + ...]` before a call of `___tls_get_addr`:
+    /// 4 bytes, the offset, from the global offset table, of the entry that
+    /// describes the variable (general-dynamic, `R_386_TLS_GD`).
+    I386TlsGd,
+    /// As [`RelocKind::I386TlsGd`], `lea eax, [ebx + ...]`, for the block
+    /// of the module the variable is in (local-dynamic, `R_386_TLS_LDM`).
+    I386TlsLdm,
+    /// i386 `lea eax, [eax + ...]` after that call: 4 bytes, the offset of
+    /// the variable in the block of its module (`R_386_TLS_LDO_32`).
+    I386TlsLdo32,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 90] = [
+    pub const ALL: [RelocKind; 98] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -840,6 +871,14 @@ impl RelocKind {
         RelocKind::RvTlsDescLoadLo12,
         RelocKind::RvTlsDescAddLo12,
         RelocKind::RvTlsDescCall,
+        RelocKind::ArmTlsLe32,
+        RelocKind::ArmTlsIe32,
+        RelocKind::ArmTlsGd32,
+        RelocKind::I386TlsLe,
+        RelocKind::I386TlsGotIe,
+        RelocKind::I386TlsGd,
+        RelocKind::I386TlsLdm,
+        RelocKind::I386TlsLdo32,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -936,6 +975,14 @@ impl RelocKind {
             RelocKind::RvTlsDescLoadLo12 => 87,
             RelocKind::RvTlsDescAddLo12 => 88,
             RelocKind::RvTlsDescCall => 89,
+            RelocKind::ArmTlsLe32 => 90,
+            RelocKind::ArmTlsIe32 => 91,
+            RelocKind::ArmTlsGd32 => 92,
+            RelocKind::I386TlsLe => 93,
+            RelocKind::I386TlsGotIe => 94,
+            RelocKind::I386TlsGd => 95,
+            RelocKind::I386TlsLdm => 96,
+            RelocKind::I386TlsLdo32 => 97,
         }
     }
 
@@ -966,6 +1013,14 @@ impl RelocKind {
                 | RelocKind::A64TlsDescCall
                 | RelocKind::RvTlsGotHi20
                 | RelocKind::RvTlsDescHi20
+                | RelocKind::ArmTlsLe32
+                | RelocKind::ArmTlsIe32
+                | RelocKind::ArmTlsGd32
+                | RelocKind::I386TlsLe
+                | RelocKind::I386TlsGotIe
+                | RelocKind::I386TlsGd
+                | RelocKind::I386TlsLdm
+                | RelocKind::I386TlsLdo32
         )
     }
 

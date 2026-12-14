@@ -591,6 +591,16 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         (Arch::Riscv64, RelocKind::RvTlsDescLoadLo12) => 63,
         (Arch::Riscv64, RelocKind::RvTlsDescAddLo12) => 64,
         (Arch::Riscv64, RelocKind::RvTlsDescCall) => 65,
+        // R_ARM_TLS_LE32, R_ARM_TLS_IE32, R_ARM_TLS_GD32; R_386_TLS_LE,
+        // R_386_TLS_GOTIE, R_386_TLS_GD, R_386_TLS_LDM, R_386_TLS_LDO_32.
+        (Arch::Armv7, RelocKind::ArmTlsLe32) => 108,
+        (Arch::Armv7, RelocKind::ArmTlsIe32) => 107,
+        (Arch::Armv7, RelocKind::ArmTlsGd32) => 104,
+        (Arch::I686, RelocKind::I386TlsLe) => 17,
+        (Arch::I686, RelocKind::I386TlsGotIe) => 16,
+        (Arch::I686, RelocKind::I386TlsGd) => 18,
+        (Arch::I686, RelocKind::I386TlsLdm) => 19,
+        (Arch::I686, RelocKind::I386TlsLdo32) => 32,
         // R_LARCH_TLS_LE_HI20, R_LARCH_TLS_LE_LO12.
         (Arch::Loongarch64, RelocKind::LaTlsLeHi20) => 83,
         (Arch::Loongarch64, RelocKind::LaTlsLeLo12) => 84,
@@ -1319,7 +1329,15 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::RvTlsDescHi20
         | RelocKind::RvTlsDescLoadLo12
         | RelocKind::RvTlsDescAddLo12
-        | RelocKind::RvTlsDescCall => {
+        | RelocKind::RvTlsDescCall
+        | RelocKind::ArmTlsLe32
+        | RelocKind::ArmTlsIe32
+        | RelocKind::ArmTlsGd32
+        | RelocKind::I386TlsLe
+        | RelocKind::I386TlsGotIe
+        | RelocKind::I386TlsGd
+        | RelocKind::I386TlsLdm
+        | RelocKind::I386TlsLdo32 => {
             return Err(Error(format!("relocation {kind:?} is only written to objects for a system linker")));
         }
         RelocKind::RvCall => {

@@ -34,8 +34,7 @@
 //!   block where bionic keeps it but on ARMv7 ([`crate::stack_protector`]).
 //!
 //! Its thread-local variables are emulated below API level 29; from it on
-//! they are those of ELF on AArch64, x86-64 and RISC-V 64 only
-//! ([`elf_tls_supported`]).
+//! they are those of ELF, on each of the five ([`crate::tls`]).
 
 use crate::{Arch, Target};
 use ryvex_ir::{Data, Reloc, RelocForm};
@@ -51,28 +50,6 @@ pub fn supported(arch: Arch) -> bool {
 pub fn refused(arch: Arch) -> Option<String> {
     (!supported(arch)).then(|| {
         format!("RYVEX compiles for Android on aarch64, x86_64, riscv64, armv7 and i686, not on {}", arch.name())
-    })
-}
-
-/// Whether the thread-local variables of ELF (Android from API level 29)
-/// are compiled for an architecture: AArch64, x86-64 and RISC-V 64, whose
-/// backends write the accesses of each model ([`crate::tls`]). ARMv7 and
-/// i686 have the emulated ones only (below API level 29).
-pub fn elf_tls_supported(arch: Arch) -> bool {
-    matches!(arch, Arch::Aarch64 | Arch::X86_64 | Arch::Riscv64)
-}
-
-/// Why a thread-local variable is refused for a target: Android from API
-/// level 29 on ARMv7 and i686 ([`elf_tls_supported`]).
-pub fn elf_tls_refused(target: Target) -> Option<String> {
-    (target.elf_tls() && !elf_tls_supported(target.arch)).then(|| {
-        format!(
-            "{}: the thread-local variables of ELF (Android from API level 29) are compiled for aarch64, x86_64 \
-             and riscv64; on {} RYVEX has the emulated ones of the API levels below 29 \
-             (__emutls_get_address): target an API level below 29 (the program runs on the later ones)",
-            target.name(),
-            target.arch.name()
-        )
     })
 }
 
@@ -335,9 +312,10 @@ mod tests {
         assert_eq!(max_page_size(Arch::Armv7), Some(4096));
         let err = Ndk::find(Target::android(Arch::Loongarch64, 21)).unwrap_err();
         assert!(err.starts_with("loongarch64-linux-android21: "), "{err}");
-        // ELF TLS: refused on the 32-bit architectures, emulated below 29.
-        assert!(elf_tls_refused(Target::android(Arch::Armv7, 29)).unwrap().contains("below 29"));
-        assert!(elf_tls_refused(Target::android(Arch::I686, 21)).is_none());
-        assert!(elf_tls_refused(Target::android(Arch::X86_64, 29)).is_none());
+        // Thread-local variables: emulated below 29, those of ELF from it on.
+        for arch in [Arch::Armv7, Arch::I686, Arch::X86_64] {
+            assert!(Target::android(arch, 28).emulated_tls() && !Target::android(arch, 28).elf_tls());
+            assert!(Target::android(arch, 29).elf_tls() && !Target::android(arch, 29).emulated_tls());
+        }
     }
 }

@@ -49,6 +49,13 @@
 //! place (`R_ARM_GOT_PREL`), and computes the others from the address of
 //! the instruction (`R_ARM_MOVW_PREL_NC`, `R_ARM_MOVT_PREL`, `add` of pc).
 //!
+//! The thread-local variables of ELF (Android from API level 29) are
+//! reached through the functions [`tls_access`] adds to the object, as clang writes the access:
+//! the thread pointer from `TPIDRURO`, the offset or the entry of the
+//! global offset table in a word after the code (`R_ARM_TLS_LE32`,
+//! `R_ARM_TLS_IE32`, `R_ARM_TLS_GD32`), `__tls_get_addr` in a shared
+//! library.
+//!
 //! # System requests
 //!
 //! `svc #0`, the number in r7: `write`, `read`, `exit_group`, and the 64-bit
@@ -371,9 +378,68 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .unzip();
+    // The addresses of the thread-local variables it reaches, never
+    // unwound through (EXIDX_CANTUNWIND).
+    let mut functions = functions;
+    let mut unwind = unwind;
+    for f in tls_functions(module) {
+        functions.push(f);
+        unwind.push(ryvex_codegen::unwind::Unwind::default());
+    }
     let mut data = module.data.clone();
     data.extend(ryvex_codegen::unwind::tables(Arch::Armv7, &functions, &unwind)?);
     Ok(Object { arch: Arch::Armv7, os: ryvex_codegen::Os::Linux, functions, data })
+}
+
+/// A function `name() -> ptr` that gives the address, in the running
+/// thread, of the thread-local variable `symbol` of ELF, in a model of
+/// [`ryvex_codegen::tls`], with the instructions and the relocations of
+/// clang: the thread pointer read from `TPIDRURO` (`mrc p15, 0, rX, c13,
+/// c0, 3`); local-exec, plus the offset in a word after the code
+/// (`R_ARM_TLS_LE32`); initial-exec, plus the offset read from the entry
+/// of the global offset table that word gives relative to the place
+/// (`R_ARM_TLS_IE32`); general-dynamic, the address of the entry that
+/// describes the variable (`R_ARM_TLS_GD32`) given to `__tls_get_addr`,
+/// which returns its address. Local-dynamic is general-dynamic, as clang
+/// has it on ARM. Each word holds, as its addend, its distance from the
+/// address the processor reads for pc in the instruction that adds pc.
+pub fn tls_access(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) -> CompiledFunction {
+    use ryvex_codegen::tls::Model;
+    use ryvex_codegen::{CodeReloc, RelocKind};
+    const MRC_TP_R1: u32 = 0xee1d_1f70; // mrc p15, 0, r1, c13, c0, 3
+    const ADD_R0_R1_R0: u32 = 0xe081_0000; // add r0, r1, r0
+    let reloc = |offset, kind, addend| CodeReloc { offset, kind, symbol: symbol.into(), addend };
+    let (words, relocs): (Vec<u32>, _) = match model {
+        Model::LocalExec => (
+            // ldr r0, [pc, #8]; mrc; add r0, r1, r0; bx lr; the word, at 16.
+            vec![0xe59f_0008, MRC_TP_R1, ADD_R0_R1_R0, BX_LR, 0],
+            vec![reloc(16, RelocKind::ArmTlsLe32, 0)],
+        ),
+        Model::InitialExec => (
+            // ldr r0, [pc, #12]; mrc; ldr r0, [pc, r0] (pc 16); add; bx lr;
+            // the word, at 20.
+            vec![0xe59f_000c, MRC_TP_R1, 0xe79f_0000, ADD_R0_R1_R0, BX_LR, 0],
+            vec![reloc(20, RelocKind::ArmTlsIe32, 4)],
+        ),
+        Model::GeneralDynamic | Model::LocalDynamic => (
+            // push {fp, lr}; mov fp, sp; ldr r0, [pc, #8]; add r0, pc, r0
+            // (pc 20); bl __tls_get_addr; pop {fp, pc}; the word, at 24.
+            vec![PUSH_FP_LR, 0xe1a0_b00d, 0xe59f_0008, 0xe08f_0000, 0xebff_fffe, POP_FP_PC, 0],
+            vec![
+                CodeReloc { offset: 16, kind: RelocKind::ArmCall, symbol: "__tls_get_addr".into(), addend: -8 },
+                reloc(24, RelocKind::ArmTlsGd32, 4),
+            ],
+        ),
+    };
+    let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 4 }
+}
+
+/// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
+/// code compiled on this thread ([`ryvex_codegen::pic`]).
+pub fn tls_functions(module: &Module) -> Vec<CompiledFunction> {
+    let needed = ryvex_codegen::tls::needed(module);
+    needed.into_iter().map(|(name, symbol, model)| tls_access(&name, &symbol, model)).collect()
 }
 
 impl Backend for Armv7 {
@@ -578,6 +644,37 @@ b4:
             u.cfi[..4],
             [(4, Cfi::DefCfaOffset(8)), (4, Cfi::Saved(LR, 4)), (4, Cfi::Saved(FP, 8)), (8, Cfi::DefCfaRegister(FP))]
         );
+    }
+
+    /// The accesses to a thread-local variable of ELF: each `ldr` of pc
+    /// reads the word of the relocation, whose addend is its distance from
+    /// what the instruction that adds pc reads for it; general-dynamic
+    /// calls `__tls_get_addr`, and so does local-dynamic, as clang has it.
+    #[test]
+    fn thread_locals_as_clang_reaches_them() {
+        use ryvex_codegen::RelocKind;
+        use ryvex_codegen::tls::Model;
+        for (model, kind, add_pc) in [
+            (Model::LocalExec, RelocKind::ArmTlsLe32, None),
+            (Model::InitialExec, RelocKind::ArmTlsIe32, Some(8)),
+            (Model::GeneralDynamic, RelocKind::ArmTlsGd32, Some(12)),
+            (Model::LocalDynamic, RelocKind::ArmTlsGd32, Some(12)),
+        ] {
+            let f = tls_access("a", "x", model);
+            let words: Vec<u32> = f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let r = f.relocs.iter().find(|r| r.symbol == "x").unwrap();
+            assert_eq!(r.kind, kind, "{model:?}");
+            assert_eq!(r.offset as usize, f.code.len() - 4, "{model:?}: the word ends the code");
+            // ldr r0, [pc, #imm]: the instruction plus 8 plus imm.
+            let at = words.iter().position(|w| w & 0xffff_f000 == 0xe59f_0000).unwrap();
+            assert_eq!(4 * at as u32 + 8 + (words[at] & 0xfff), r.offset, "{model:?}");
+            assert!(words.contains(&0xee1d_1f70) || add_pc == Some(12), "{model:?}: the thread pointer");
+            if let Some(add) = add_pc {
+                assert_eq!(r.addend, i64::from(r.offset) - (add + 8), "{model:?}");
+            }
+            let calls = f.relocs.iter().any(|r| r.kind == RelocKind::ArmCall && r.symbol == "__tls_get_addr");
+            assert_eq!(calls, add_pc == Some(12), "{model:?}");
+        }
     }
 
     /// The prologue and the epilogue of a function without a frame.

@@ -9,12 +9,21 @@
 //! the running thread, whether it defines the variable or not, by calling
 //! the function [`address_function`] names (`__ryvex_tls.NAME`), with no
 //! argument, which returns its address. The module does not define that
-//! function: the backend (AArch64, x86-64, RISC-V 64) adds it to the object,
-//! written in machine code as clang writes the access, in the model clang
-//! chooses ([`model`]), with the relocations of that model, which the
-//! linker relaxes as it does those of clang. It is the helper `tls_address`
-//! of `ryvex_a64`, `ryvex_x64` and `ryvex_rv64`, as `rustc_codegen_ryvex`
-//! uses that of local-exec.
+//! function: the backend (AArch64, x86-64, RISC-V 64, ARMv7, i686) adds it
+//! to the object, written in machine code as clang writes the access, in
+//! the model clang chooses ([`model`]), with the relocations of that model,
+//! which the linker relaxes as it does those of clang. It is the helper
+//! `tls_access` of `ryvex_a64`, `ryvex_x64`, `ryvex_rv64`, `ryvex_armv7` and
+//! `ryvex_x86`, as `rustc_codegen_ryvex` uses that of local-exec.
+//!
+//! On ARMv7 the offsets are words of the code that the instructions read
+//! (`R_ARM_TLS_LE32`, `R_ARM_TLS_IE32`, `R_ARM_TLS_GD32`), and both
+//! dynamic models are general-dynamic through `__tls_get_addr`, as clang
+//! has them there (it writes no local-dynamic access, nor descriptors
+//! unless asked). On i686, initial-exec and the dynamic models reach the
+//! global offset table from its address computed in the code
+//! (`R_386_TLS_GOTIE`, `R_386_TLS_GD`, `R_386_TLS_LDM`), whose PLT
+//! `___tls_get_addr` is called through, with the argument in eax.
 //!
 //! The linker lays out the blocks; on AArch64, bionic wants the segment of
 //! the thread-local variables of an executable (`PT_TLS`) aligned to 64
@@ -80,13 +89,14 @@ pub enum Model {
     /// a variable of the executable or of a library loaded with it.
     InitialExec,
     /// The offset of the variable in the block of its module, which another
-    /// module may define: through `__tls_get_addr` on x86-64, a descriptor
-    /// (TLSDESC) on AArch64 and RISC-V 64.
+    /// module may define: through `__tls_get_addr` on x86-64 and ARMv7
+    /// (`___tls_get_addr` on i686), a descriptor (TLSDESC) on AArch64 and
+    /// RISC-V 64.
     GeneralDynamic,
     /// As [`Model::GeneralDynamic`], for a variable of the module: the
     /// block of the module from `__tls_get_addr`, plus the offset of the
-    /// variable in it, on x86-64; a descriptor of the variable elsewhere,
-    /// as clang does.
+    /// variable in it, on x86-64 and i686; the access of general-dynamic
+    /// elsewhere, as clang does.
     LocalDynamic,
 }
 

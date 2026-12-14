@@ -25,8 +25,7 @@ its architectures, and Android on aarch64, x86_64, riscv64, armv7
 /system/bin/linker64, /system/bin/linker on armv7 and i686, linked
 against bionic by the ld.lld of the NDK that ANDROID_NDK_ROOT names;
 thread-local variables are emulated below API level 29 and those of ELF
-from it on, in the models clang chooses, on armv7 and i686 refused from
-29 on), and
+from it on, in the models clang chooses), and
 FreeBSD on the same three (x86_64-unknown-freebsd15.1: the code of Linux in
 objects marked for FreeBSD, an executable for /libexec/ld-elf.so.1 linked by
 ld.lld with the base system that RYVEX_FREEBSD_SYSROOT names, whose C library
