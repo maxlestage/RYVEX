@@ -193,10 +193,14 @@ pub fn if_convert(f: &ryvex_ir::Function) -> Option<ryvex_ir::Function> {
 
 /// A choice of floats without a jump ([`float_choice`]): an
 /// operation of two of them (`maxsd x, y`), or `t` where the comparison
-/// `pred` of `x` and `y` holds, `f` where not.
+/// `pred` of `x` and `y` holds, `f` where not. Or, without AVX, `t` where
+/// `x` is a NaN (`x != x`, as `llvm.minnum` is written), `f` where not:
+/// `ucomisd x, x` sets the parity flag alone for that (see
+/// [`Lower::float_select`]).
 enum FloatSelect {
     Op(FOp, Value, Value),
     Blend { pred: u8, x: Value, y: Value, t: Value, f: Value },
+    Unordered { x: Value, t: Value, f: Value },
 }
 
 struct Lower<'a> {
@@ -536,10 +540,14 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         // A shift by 1 to 3 that only an addition of the block reads is the
         // scaled index of a `lea`.
         for &v in &data.insts {
-            if let Some((_, shl)) = l.scaled_add(v)
+            if let Some((_, shl, cast)) = l.scaled_add(v)
                 && data.insts.contains(&shl)
+                && cast.is_none_or(|c| data.insts.contains(&c))
             {
                 l.fused[shl.index()] = true;
+                if let Some(c) = cast {
+                    l.fused[c.index()] = true;
+                }
             }
         }
         // An addition read only as the address of a load or a store of the
@@ -563,19 +571,63 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         // block after it, is the memory operand of that operation (`vaddsd
         // d, a, [mem]` with AVX, `addsd d, [mem]` after the copy of `a`
         // without: the scalar operations of SSE do not want their operand
-        // aligned), when nothing between them touches memory.
+        // aligned), when nothing between them touches memory; with AVX, a
+        // load of a vector too (`vaddpd d, a, [mem]`).
         for (k, &v) in data.insts.iter().enumerate() {
             if let Some(x) = l.foldable_load(v, &data.insts[..k]) {
                 l.fused[x.index()] = true;
             }
         }
+        // An absolute value of a float (see [`Lower::abs_of`]): `andps`
+        // with a mask, the integers between left out.
+        for &v in &data.insts {
+            if let Some((_, i, w)) = l.abs_of(v)
+                && data.insts.contains(&i)
+                && p.uses[i.index()] == 1
+            {
+                l.fused[i.index()] = true;
+                if data.insts.contains(&w) && p.uses[w.index()] == 1 {
+                    l.fused[w.index()] = true;
+                }
+            }
+        }
+        // The low lane of a vector of floats read only by operations on
+        // floats of the block after it: they read the register of the
+        // vector, whose low lane is the float (see [`Lower::low_lane`]).
+        for (k, &v) in data.insts.iter().enumerate() {
+            if let I::VExtract(a, 0) = *f.inst(v)
+                && f.ty(a).is_some_and(|t| !t.is_wide() && t.lane().is_some_and(ryvex_ir::Lane::is_float))
+            {
+                let reads: usize = data.insts[k + 1..]
+                    .iter()
+                    .map(|&u| match *f.inst(u) {
+                        I::Bin(op, x, y) if op.is_float() && f.ty(u).is_some_and(Type::is_float) => {
+                            (x == v) as usize + (y == v) as usize
+                        }
+                        _ => 0,
+                    })
+                    .sum();
+                if reads == p.uses[v.index()] as usize {
+                    l.fused[v.index()] = true;
+                }
+            }
+        }
         // A comparison of floats read only by a choice of floats of the
         // block, which computes it (see [`Lower::float_select`]).
         for &v in &data.insts {
-            if let (I::Select(c, ..), Some(_)) = (f.inst(v), l.float_select(v))
-                && data.insts.contains(c)
+            if let (&I::Select(c, ..), Some(choice)) = (f.inst(v), l.float_select(v))
+                && data.insts.contains(&c)
             {
-                l.fused[c.index()] = true;
+                // `x != x`: when only such choices of the block read it.
+                let unordered = |u: &&Value| {
+                    matches!(*f.inst(**u), I::Select(d, ..) if d == c)
+                        && matches!(l.float_select(**u), Some(FloatSelect::Unordered { .. }))
+                };
+                if !matches!(choice, FloatSelect::Unordered { .. })
+                    || data.insts.iter().filter(unordered).count() == p.uses[c.index()] as usize
+                {
+                    l.fused[c.index()] = true;
+                }
             }
         }
         for &v in &data.insts {
@@ -631,22 +683,30 @@ impl Lower<'_> {
     }
 
     /// For `v = add a, (shl x, k)` of 32 or 64 bits (or of the other order),
-    /// with `k` from 1 to 3 and the shift read only there: the other operand
-    /// and the shift.
-    fn scaled_add(&self, v: Value) -> Option<(Value, Value)> {
+    /// with `k` from 1 to 3 and the shift read only there: the other operand,
+    /// the shift, and for an address the `bitcast` of the shift to a `ptr`
+    /// read only there, between them (as an imported `getelementptr` makes
+    /// it).
+    fn scaled_add(&self, v: Value) -> Option<(Value, Value, Option<Value>)> {
         let f = &self.p.func;
         let I::Bin(BinOp::Add, a, b) = *f.inst(v) else { return None };
         if !matches!(f.ty(v), Some(Type::I32 | Type::I64 | Type::Ptr)) {
             return None;
         }
-        let is_shl = |x: Value| {
-            self.p.uses[x.index()] == 1
-                && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k) if matches!(f.inst(*k), I::Iconst(1..=3)))
+        let once = |x: Value| self.p.uses[x.index()] == 1;
+        let shl = |x: Value| {
+            let (x, cast) = match *f.inst(x) {
+                I::Cast(CastOp::Bitcast, y) if once(x) && f.ty(y) == Some(Type::I64) => (y, Some(x)),
+                _ => (x, None),
+            };
+            let is_shl =
+                once(x) && matches!(f.inst(x), I::Bin(BinOp::Shl, _, k) if matches!(f.inst(*k), I::Iconst(1..=3)));
+            is_shl.then_some((x, cast))
         };
-        if is_shl(b) {
-            Some((a, b))
-        } else if is_shl(a) {
-            Some((b, a))
+        if let Some((s, cast)) = shl(b) {
+            Some((a, s, cast))
+        } else if let Some((s, cast)) = shl(a) {
+            Some((b, s, cast))
         } else {
             None
         }
@@ -693,19 +753,33 @@ impl Lower<'_> {
         Some((p, q, 1, vec![a]))
     }
 
-    /// For an operation of floats `v` (add, sub, mul, div), the load among
-    /// its operands that it can read from memory: of its type, read there
-    /// alone, among the instructions `before` it in its block with none
-    /// after it that touches memory (a store, a call, another load, which
-    /// may be volatile). The second operand, or the first of an addition or
-    /// a multiplication, which [`Lower::bin`] then swaps.
+    /// For an operation of floats `v` (add, sub, mul, div), or with AVX one
+    /// on vectors that an instruction makes ([`Lower::simple_vbin`]), the
+    /// load among its operands that it can read from memory: of its type,
+    /// read there alone, among the instructions `before` it in its block
+    /// with none after it that touches memory (a store, a call, another
+    /// load, which may be volatile). The second operand, or the first of an
+    /// operation whose operands commute, which [`Lower::bin`] and
+    /// [`Lower::vbin`] then swap.
     fn foldable_load(&self, v: Value, before: &[Value]) -> Option<Value> {
         let f = &self.p.func;
-        let I::Bin(op, a, b) = *f.inst(v) else { return None };
         let t = f.ty(v)?;
-        if !matches!(t, Type::F32 | Type::F64) || !matches!(op, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv) {
-            return None;
-        }
+        let (op, a, b) = match *f.inst(v) {
+            I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b)
+                if matches!(t, Type::F32 | Type::F64) =>
+            {
+                (op, a, b)
+            }
+            // An operation on vectors of one instruction, with AVX alone:
+            // the forms of SSE want their operand in memory aligned.
+            I::VBin(op, a, b)
+                if self.has(Features::AVX)
+                    && t.lane().is_some_and(|lane| self.simple_vbin(op, lane, t.is_wide()).is_some()) =>
+            {
+                (op, a, b)
+            }
+            _ => return None,
+        };
         let pure = |x: &Value| {
             matches!(
                 f.inst(*x),
@@ -721,6 +795,16 @@ impl Lower<'_> {
                     | I::Addr(_)
                     | I::Nop
                     | I::Debug(..)
+                    | I::VConst(_)
+                    | I::VBin(..)
+                    | I::VIcmp(..)
+                    | I::VFcmp(..)
+                    | I::VSplat(_)
+                    | I::VExtract(..)
+                    | I::VInsert(..)
+                    | I::VShuffle(..)
+                    | I::VHalf(..)
+                    | I::VConcat(..)
             )
         };
         let foldable = |x: Value| {
@@ -731,10 +815,47 @@ impl Lower<'_> {
         };
         if foldable(b) {
             Some(b)
-        } else if matches!(op, BinOp::FAdd | BinOp::FMul) && foldable(a) {
+        } else if op.is_commutative() && foldable(a) {
             Some(a)
         } else {
             None
+        }
+    }
+
+    /// For `v = bitcast (and (bitcast x), m)` of a float, `m` every bit but
+    /// the sign bit: an absolute value, as `fabs` and `llvm.fabs` are
+    /// written in the IR. `x`, the `and` and the inner `bitcast`.
+    fn abs_of(&self, v: Value) -> Option<(Value, Value, Value)> {
+        let f = &self.p.func;
+        let t = f.ty(v)?;
+        let I::Cast(CastOp::Bitcast, i) = *f.inst(v) else { return None };
+        let I::Bin(BinOp::And, p, q) = *f.inst(i) else { return None };
+        let it = f.ty(i)?;
+        if !matches!(t, Type::F32 | Type::F64) || it.bits() != t.bits() {
+            return None;
+        }
+        let abs = it.mask() >> 1;
+        let mask = |m: Value| matches!(*f.inst(m), I::Iconst(k) if k & it.mask() == abs);
+        let w = if mask(q) {
+            p
+        } else if mask(p) {
+            q
+        } else {
+            return None;
+        };
+        let I::Cast(CastOp::Bitcast, x) = *f.inst(w) else { return None };
+        (f.ty(x) == Some(t)).then_some((x, i, w))
+    }
+
+    /// The value whose register an operation on floats reads for `x`: for
+    /// the low lane of a vector taken out for such operations alone, the
+    /// vector, whose register holds it there (`mulsd d, v` reads the low
+    /// lane of `v`; the other lanes of a float in a register are left
+    /// unread).
+    fn low_lane(&self, x: Value) -> Value {
+        match *self.p.func.inst(x) {
+            I::VExtract(a, 0) if self.fused[x.index()] => a,
+            _ => x,
         }
     }
 
@@ -742,10 +863,19 @@ impl Lower<'_> {
     /// alone is computed without a jump (see [`float_choice`]).
     fn float_select(&self, v: Value) -> Option<FloatSelect> {
         let I::Select(c, a, b) = *self.p.func.inst(v) else { return None };
-        if self.p.uses[c.index()] != 1 {
-            return None;
+        let f = &self.p.func;
+        if self.p.uses[c.index()] == 1
+            && let Some(choice) = float_choice(f, c, a, b, self.has(Features::AVX))
+        {
+            return Some(choice);
         }
-        float_choice(&self.p.func, c, a, b, self.has(Features::AVX))
+        // Each choice by `x != x` makes the comparison again.
+        match *f.inst(c) {
+            I::Fcmp(FCond::Ne, x, y) if x == y && matches!(f.ty(a), Some(Type::F32 | Type::F64)) => {
+                Some(FloatSelect::Unordered { x, t: a, f: b })
+            }
+            _ => None,
+        }
     }
 
     /// The memory operand of a load or a store at `a`: the base, and the
@@ -1116,6 +1246,16 @@ impl Lower<'_> {
                     }
                 }
             }
+            I::Cast(CastOp::Bitcast, i) if self.fused[i.index()] && self.abs_of(v).is_some() => {
+                let (x, ..) = self.abs_of(v).expect("checked");
+                let double = t == Some(Type::F64);
+                let (d, rx) = (self.reg(v), self.reg(x));
+                if self.has(Features::AVX) {
+                    return self.e(Inst::FAbs { double, dst: d, src: Some(rx) });
+                }
+                self.e(Inst::MovF { dst: d, src: rx });
+                self.e(Inst::FAbs { double, dst: d, src: None })
+            }
             I::Cast(op, a) => self.cast(v, op, a),
             I::Select(c, ..) if self.fused[c.index()] => {
                 let t = t.expect("typed");
@@ -1136,6 +1276,12 @@ impl Lower<'_> {
                         self.e(Inst::VCmpF { double, dst: mask, a: rx, b: ry, pred });
                         let (rt, rf) = (self.reg(yes), self.reg(no));
                         self.e(Inst::VBlend { double, dst: d, f: rf, t: rt, mask })
+                    }
+                    FloatSelect::Unordered { x, t: yes, f: no } => {
+                        let (rx, rt, rf) = (self.reg(x), self.reg(yes), self.reg(no));
+                        self.e(Inst::MovF { dst: d, src: rf });
+                        self.e(Inst::Ucomi { double: self.ty(x) == Type::F64, a: rx, b: rx });
+                        self.e(Inst::CmovF { cc: Cc::P, dst: d, src: rt })
                     }
                 }
             }
@@ -1322,7 +1468,7 @@ impl Lower<'_> {
             _ => (a, b, false),
         };
         let d = self.reg(v);
-        let ra = self.reg(a);
+        let ra = self.reg(self.low_lane(a));
         if t.is_float() {
             let fop = match op {
                 BinOp::FAdd => FOp::Add,
@@ -1340,7 +1486,7 @@ impl Lower<'_> {
                 self.e(Inst::MovF { dst: d, src: ra });
                 return self.e(Inst::FAluMem { op: fop, double, dst: d, base, index, off });
             }
-            let rb = self.reg(b);
+            let rb = self.reg(self.low_lane(b));
             if self.has(Features::AVX) {
                 // vaddsd d, a, b: three operands, no copy.
                 return self.e(Inst::VFAlu { op: fop, double, dst: d, a: ra, src: rb });
@@ -1358,7 +1504,7 @@ impl Lower<'_> {
             _ => None,
         };
         if op == BinOp::Add
-            && let Some((base, shl)) = self.scaled_add(v)
+            && let Some((base, shl, _)) = self.scaled_add(v)
             && self.fused[shl.index()]
         {
             let I::Bin(_, x, k) = *self.p.func.inst(shl) else { unreachable!() };

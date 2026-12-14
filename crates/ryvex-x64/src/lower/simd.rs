@@ -615,22 +615,22 @@ impl Lower<'_> {
         }
     }
 
-    pub(super) fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
-        let lane = self.ty(v).lane().expect("a vector");
-        let (ra, d) = (self.reg(a), self.reg(v));
+    /// The instruction that computes `op` on vectors of `lane` alone, of 32
+    /// bytes when `wide`: `d = a op b` (`paddd`, `addpd`...).
+    pub(super) fn simple_vbin(&self, op: BinOp, lane: Lane, wide: bool) -> Option<Sse> {
         let by = |w: [Sse; 4]| match lane.bytes() {
             1 => w[0],
             2 => w[1],
             4 => w[2],
             _ => w[3],
         };
-        let simple = match (op, lane) {
+        match (op, lane) {
             (BinOp::Add, _) => Some(by([Sse::PADDB, Sse::PADDW, Sse::PADDD, Sse::PADDQ])),
             (BinOp::Sub, _) => Some(by([Sse::PSUBB, Sse::PSUBW, Sse::PSUBD, Sse::PSUBQ])),
             // AVX alone: the logic of floats, on 32 bytes.
-            (BinOp::And, _) if self.wide && !self.has(Features::AVX2) => Some(Sse::ANDPS),
-            (BinOp::Or, _) if self.wide && !self.has(Features::AVX2) => Some(Sse::ORPS),
-            (BinOp::Xor, _) if self.wide && !self.has(Features::AVX2) => Some(Sse::XORPS),
+            (BinOp::And, _) if wide && !self.has(Features::AVX2) => Some(Sse::ANDPS),
+            (BinOp::Or, _) if wide && !self.has(Features::AVX2) => Some(Sse::ORPS),
+            (BinOp::Xor, _) if wide && !self.has(Features::AVX2) => Some(Sse::XORPS),
             (BinOp::And, _) => Some(Sse::PAND),
             (BinOp::Or, _) => Some(Sse::POR),
             (BinOp::Xor, _) => Some(Sse::PXOR),
@@ -644,11 +644,31 @@ impl Lower<'_> {
             (BinOp::FMul, _) => Some(Sse::MULPD),
             (BinOp::FDiv, _) => Some(Sse::DIVPD),
             _ => None,
-        };
-        if let Some(sse) = simple {
+        }
+    }
+
+    pub(super) fn vbin(&mut self, v: Value, op: BinOp, a: Value, b: Value) {
+        let lane = self.ty(v).lane().expect("a vector");
+        if let Some(sse) = self.simple_vbin(op, lane, self.wide) {
+            // A load folded into the operation ([`Lower::foldable_load`]),
+            // with AVX: its second operand.
+            let loaded = |x: Value| self.fused[x.index()] && matches!(self.p.func.inst(x), I::Load(..));
+            let (a, b, folded) = match (loaded(a), loaded(b)) {
+                (_, true) => (a, b, true),
+                (true, false) => (b, a, true),
+                _ => (a, b, false),
+            };
+            let (ra, d) = (self.reg(a), self.reg(v));
+            if folded {
+                let I::Load(at, off) = *self.p.func.inst(b) else { unreachable!() };
+                let (base, index) = self.address(at);
+                let wide = self.wide;
+                return self.e(Inst::VexMem { op: sse, dst: d, a: ra, base, index, off, wide });
+            }
             let rb = self.reg(b);
             return self.sse3(sse, d, ra, rb);
         }
+        let (ra, d) = (self.reg(a), self.reg(v));
         match op {
             BinOp::Mul if self.has(Features::SSE4_1) => {
                 let rb = self.reg(b);

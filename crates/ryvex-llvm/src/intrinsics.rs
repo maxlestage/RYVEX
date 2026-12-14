@@ -2,10 +2,11 @@
 //! the operations on `i128`, kept as two `i64` (low, high).
 //!
 //! RYVEX's IR has no instruction for bit counts, byte swaps or rotations:
-//! they are expanded into shifts, masks and selects. Mathematical functions
-//! (`llvm.sqrt`, `llvm.floor`, `llvm.pow`...) become calls to the C math
-//! library, which the system linker adds (`-lm`); `llvm.fmuladd` is a
-//! multiplication then an addition.
+//! they are expanded into shifts, masks and selects. `llvm.sqrt` is the
+//! `fsqrt` of the IR; the other mathematical functions (`llvm.floor`,
+//! `llvm.pow`...) become calls to the C math library, which the system
+//! linker adds (`-lm`); `llvm.fmuladd` is a multiplication then an
+//! addition.
 
 use crate::Error;
 use crate::abi::Abi;
@@ -13,7 +14,7 @@ use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Sc};
 use ryvex_codegen::int128::{self, Pair};
-use ryvex_ir::{BinOp, ByteOrder, CastOp, ICond, Inst, Type, Value};
+use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, ICond, Inst, Type, UnOp, Value};
 
 fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
     Err(Error::new(0, msg))
@@ -27,7 +28,6 @@ const INLINE_MEM: u64 = 128;
 /// for `float`.
 fn libm(base: &str) -> Option<&'static str> {
     Some(match base {
-        "sqrt" => "sqrt",
         "sin" => "sin",
         "cos" => "cos",
         "tan" => "tan",
@@ -46,8 +46,8 @@ fn libm(base: &str) -> Option<&'static str> {
         "rint" => "rint",
         "nearbyint" => "nearbyint",
         "fma" => "fma",
-        "minnum" | "minimum" | "minimumnum" => "fmin",
-        "maxnum" | "maximum" | "maximumnum" => "fmax",
+        "minimum" | "minimumnum" => "fmin",
+        "maximum" | "maximumnum" => "fmax",
         "ldexp" => "ldexp",
         "asin" => "asin",
         "acos" => "acos",
@@ -286,6 +286,29 @@ impl Fx<'_, '_> {
                 }
                 Ok(out)
             }
+            // IEEE's square root, correctly rounded, which no libm call
+            // needs: `llvm.sqrt` sets no `errno`. Each backend has the
+            // instruction (`sqrtsd`, `fsqrt`...), so nothing is spilled
+            // around a call.
+            "sqrt" => {
+                let x = self.arg(a(0)?)?;
+                let mut out = vec![];
+                for v in x {
+                    let t = self.ty(v);
+                    out.push(self.push(Inst::Unary(UnOp::FSqrt, v), Some(t)));
+                }
+                Ok(out)
+            }
+            // The smaller (greater) of two numbers, the other when one is a
+            // NaN, as C's `fmin` (`fmax`) computes it and LLVM's backend for
+            // x86-64 does: `isnan(x) ? y : y < x ? y : x`, whose inner
+            // choice is the `minsd y, x` (`maxsd`) of x86-64. Two zeros give
+            // `x`, as both do.
+            "minnum" | "maxnum" => {
+                let x = self.arg(a(0)?)?;
+                let y = self.arg(a(1)?)?;
+                Ok(x.into_iter().zip(y).map(|(x, y)| self.minmax(base == "maxnum", x, y)).collect())
+            }
             b if libm(b).is_some() => {
                 let f = libm(b).expect("checked");
                 let lists: Vec<Vec<Value>> = args.iter().map(|x| self.arg(x)).collect::<Result<_, _>>()?;
@@ -409,7 +432,8 @@ impl Fx<'_, '_> {
                             let c = self.icmp_op(cond, &e, vec![acc], vec![x])?;
                             self.select(c[0], acc, x)
                         }
-                        "fmax" | "fmin" | "fmaximum" | "fminimum" => {
+                        "fmax" | "fmin" => self.minmax(op == "fmax", acc, x),
+                        "fmaximum" | "fminimum" => {
                             let t = self.ty(x);
                             let f = if op.contains("max") { "fmax" } else { "fmin" };
                             let name = if t == Type::F32 { format!("{f}f") } else { f.to_string() };
@@ -470,6 +494,15 @@ impl Fx<'_, '_> {
             }
             _ => err(format!("the intrinsic @{name} is not supported")),
         }
+    }
+
+    /// `llvm.maxnum` (`max`) or `llvm.minnum` of two floats (see
+    /// [`Fx::intrinsic`]).
+    fn minmax(&mut self, max: bool, x: Value, y: Value) -> Value {
+        let c = self.fcmp(if max { FCond::Gt } else { FCond::Lt }, y, x);
+        let m = self.select(c, y, x);
+        let nan = self.fcmp(FCond::Ne, x, x);
+        self.select(nan, y, m)
     }
 
     /// Whether a float is of one of the classes of `mask`, as

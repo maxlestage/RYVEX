@@ -692,6 +692,13 @@ pub enum Inst {
         dst: Reg,
         src: Option<Reg>,
     },
+    /// Clears the sign bit, as [`Inst::FNeg`] flips it: `andps dst,
+    /// [mask]`, `vandps dst, src, [mask]` with `src`.
+    FAbs {
+        double: bool,
+        dst: Reg,
+        src: Option<Reg>,
+    },
     CvtIF {
         double: bool,
         s: Size,
@@ -796,6 +803,19 @@ pub enum Inst {
         a: Option<Reg>,
         src: Reg,
         imm: Option<u8>,
+        wide: bool,
+    },
+    /// [`Inst::Vex`] whose second source is in memory, at `[base + index *
+    /// scale + off]`: `vaddpd dst, a, [mem]`, a load of a vector read once
+    /// folded into the operation that reads it (the encoding of VEX asks no
+    /// alignment of it, unlike the forms of SSE).
+    VexMem {
+        op: Sse,
+        dst: Reg,
+        a: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
         wide: bool,
     },
     /// [`Inst::SseShift`] in the encoding of VEX: `dst = src` shifted.
@@ -912,6 +932,7 @@ impl Inst {
         matches!(
             self,
             Inst::Vex { wide: true, .. }
+                | Inst::VexMem { wide: true, .. }
                 | Inst::VexShift { wide: true, .. }
                 | Inst::VOnes { wide: true, .. }
                 | Inst::MovY { .. }
@@ -1140,8 +1161,8 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RAX), Def);
                 f(&mut Reg::phys(RDX), Def)
             }
-            Inst::FNeg { dst, src: None, .. } => f(dst, UseDef),
-            Inst::FNeg { dst, src: Some(src), .. } => {
+            Inst::FNeg { dst, src: None, .. } | Inst::FAbs { dst, src: None, .. } => f(dst, UseDef),
+            Inst::FNeg { dst, src: Some(src), .. } | Inst::FAbs { dst, src: Some(src), .. } => {
                 f(src, Use);
                 f(dst, Def)
             }
@@ -1183,7 +1204,7 @@ impl MachInst for Inst {
                 f(mask, Use);
                 f(dst, Def)
             }
-            Inst::VFAluMem { dst, a, base, index, .. } => {
+            Inst::VFAluMem { dst, a, base, index, .. } | Inst::VexMem { dst, a, base, index, .. } => {
                 f(a, Use);
                 f(base, Use);
                 if let Some((i, _)) = index {
@@ -1274,6 +1295,7 @@ impl Inst {
             | Inst::LoadF { base, index: None, .. }
             | Inst::StoreF { base, index: None, .. }
             | Inst::VFAluMem { base, index: None, .. }
+            | Inst::VexMem { base, index: None, .. }
             | Inst::FAluMem { base, index: None, .. }
             | Inst::LoadV { base, index: None, .. }
             | Inst::StoreV { base, index: None, .. }
@@ -1553,7 +1575,7 @@ pub struct Asm {
     /// them, and wait for them where they are not zero (see [`Ymm`]).
     pub vex: bool,
     /// The constants of 16 bytes the code reads (the masks of
-    /// [`Inst::FNeg`]), each once, written after the code at a multiple of
+    /// [`Inst::FNeg`] and [`Inst::FAbs`]), each once, written after the code at a multiple of
     /// 16 bytes from the start of the function, which is aligned to 16, as
     /// `xorps` wants its memory operand: an instruction reads one at rip
     /// plus a displacement that [`Asm::finish`] patches, without a
@@ -1666,6 +1688,11 @@ impl Asm {
         let lane: u128 = if double { 1 << 63 } else { 1 << 31 };
         let lanes = if double { lane | lane << 64 } else { lane * 0x0000_0001_0000_0001_0000_0001_0000_0001 };
         lanes.to_le_bytes()
+    }
+
+    /// Every bit but the sign bits of [`Asm::sign_mask`].
+    fn abs_mask(double: bool) -> [u8; 16] {
+        Asm::sign_mask(double).map(|b| !b)
     }
 
     fn b(&mut self, x: u8) {
@@ -2062,6 +2089,13 @@ impl Asm {
                 self.vex(Sse::XORPS, false, d, Some(xmm(src.unwrap_or(*dst))), Reg::phys(0));
                 self.b(Sse::XORPS.op);
                 self.pooled(d, Asm::sign_mask(*double));
+            }
+            // vandps dst, src, [rip + mask]
+            Inst::FAbs { double, dst, src } => {
+                let d = xmm(*dst);
+                self.vex(Sse::ANDPS, false, d, Some(xmm(src.unwrap_or(*dst))), Reg::phys(0));
+                self.b(Sse::ANDPS.op);
+                self.pooled(d, Asm::abs_mask(*double));
             }
             Inst::CvtIF { double, s, dst, src } => {
                 // vxorps first: no dependency on the old value of dst.
@@ -2535,6 +2569,13 @@ impl Asm {
                 self.code.extend_from_slice(&[0x0f, 0x57]);
                 self.pooled(xmm(*dst), Asm::sign_mask(*double));
             }
+            Inst::FAbs { double, dst, src } => {
+                debug_assert!(src.is_none_or(|s| s == *dst), "andps has two operands");
+                // andps dst, [rip + mask]
+                self.rex(false, xmm(*dst), Reg::phys(0), false);
+                self.code.extend_from_slice(&[0x0f, 0x54]);
+                self.pooled(xmm(*dst), Asm::abs_mask(*double));
+            }
             Inst::CvtIF { double, s, dst, src } => {
                 // xorps first: no dependency on the old value of dst.
                 self.rex(false, xmm(*dst), xmm(*dst), false);
@@ -2579,6 +2620,9 @@ impl Asm {
                 if let Some(imm) = imm {
                     self.b(*imm)
                 }
+            }
+            Inst::VexMem { op, dst, a, base, index, off, wide } => {
+                self.vex_mem_v(*op, *wide, xmm(*dst), Some(xmm(*a)), *base, *index, *off)
             }
             Inst::VexShift { op, ext, dst, src, imm, wide } => {
                 self.vex(Sse::of(0x66, *op), *wide, Reg::phys(*ext), Some(xmm(*dst)), xmm(*src));
@@ -3473,6 +3517,32 @@ mod tests {
             one(mem(FOp::Mul, true, x(2), x(1), r(RAX), None, 200)),
             [0xc5, 0xf3, 0x59, 0x90, 0xc8, 0x00, 0x00, 0x00]
         );
+        // The same for vectors, of 16 and 32 bytes: vaddpd xmm1, xmm2, [rax
+        // + rcx*8 + 16] / vmulpd ymm9, ymm14, [r12 + 48] / vpaddd xmm2, xmm1,
+        // [rsp + rax].
+        let vmem = |op, dst, a, base, index, off, wide| Inst::VexMem { op, dst, a, base, index, off, wide };
+        assert_eq!(
+            one(vmem(Sse::ADDPD, x(1), x(2), r(RAX), Some((r(RCX), 8)), 16, false)),
+            [0xc5, 0xe9, 0x58, 0x4c, 0xc8, 0x10]
+        );
+        assert_eq!(
+            one(vmem(Sse::MULPD, x(9), x(14), r(R12), None, 48, true)),
+            [0xc4, 0x41, 0x0d, 0x59, 0x4c, 0x24, 0x30]
+        );
+        assert_eq!(
+            one(vmem(Sse::PADDD, x(2), x(1), r(RSP), Some((r(RAX), 1)), 0, false)),
+            [0xc5, 0xf1, 0xfe, 0x14, 0x04]
+        );
+        // andps xmm9, [rip + 8] / vandps xmm3, xmm12, [rip + 8]: the mask of
+        // every bit but the sign bits, apart from that of xorps.
+        let abs = |double, dst, src| Inst::FAbs { double, dst, src };
+        let sse = code(false, &[abs(true, x(9), None)]);
+        assert_eq!(sse[..8], [0x44, 0x0f, 0x54, 0x0d, 8, 0, 0, 0]);
+        assert_eq!(sse[16..32], (!(1u128 << 63 | 1 << 127)).to_le_bytes());
+        let avx = code(true, &[abs(true, x(3), Some(x(12))), neg(true, x(3), None)]);
+        assert_eq!(avx[..8], [0xc5, 0x98, 0x54, 0x1d, 8, 0, 0, 0]);
+        assert_eq!(avx[16..32], (!(1u128 << 63 | 1 << 127)).to_le_bytes());
+        assert_eq!(avx[32..48], (1u128 << 63 | 1 << 127).to_le_bytes());
     }
 
     /// The choices of floats without a jump: `maxsd`, `minss`, in both

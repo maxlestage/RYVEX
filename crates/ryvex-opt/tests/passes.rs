@@ -2079,3 +2079,87 @@ b0:
         assert_eq!(got.code, want.code, "{name}\n{after}");
     }
 }
+
+/// One lane in every lane, a scalar put in it (`insertelement` then
+/// `shufflevector` with a mask of zeros, as LLVM writes a splat): a splat
+/// of the scalar, also from the second vector and through other `vinsert`.
+#[test]
+fn fold_makes_a_splat_of_a_shuffle() {
+    let m = apply(
+        "export fn @f(i32, i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = param 1
+  v2:i32x4 = vconst [0, 0, 0, 0]
+  v3:i32x4 = vinsert v2, v0, 0
+  v4:i32x4 = vshuffle v3, v2, [0, 0, 0, 0]
+  v5:i32x4 = vinsert v2, v1, 2
+  v6:i32x4 = vinsert v5, v0, 1
+  v7:i32x4 = vshuffle v2, v6, [6, 6, 6, 6]
+  v8:i32x4 = vshuffle v3, v6, [0, 5, 0, 0]
+  v9:i32x4 = vadd v4, v7
+  v10:i32x4 = vadd v9, v8
+  v11:i32 = vextract v10, 3
+  v12:i32 = vextract v10, 1
+  v13:i32 = add v11, v12
+  ret v13
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 7
+  v1:i32 = iconst 9
+  v2:i32 = call @f(v0, v1)
+  ret v2
+}
+",
+        fold::run,
+    );
+    // 7 + 9 + 7 and 7 + 9 + 7.
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 46);
+    let f = m.function("f").unwrap();
+    assert_eq!(count(f, |i| matches!(i, Inst::VShuffle(..))), 1, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::VSplat(_))), 2, "{f}");
+}
+
+/// A shift by an amount masked by `and k, m`, whose mask keeps the bits
+/// below the width: by `k`, as the amount is taken modulo the width.
+#[test]
+fn fold_drops_the_mask_of_a_shift_amount() {
+    let m = apply(
+        "export fn @f(i64, i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i64 = iconst 63
+  v3:i64 = and v1, v2
+  v4:i64 = shl v0, v3
+  v5:i64 = iconst 31
+  v6:i64 = and v1, v5
+  v7:i64 = ashr v4, v6
+  v8:i64 = iconst 255
+  v9:i64 = and v8, v1
+  v10:i64 = lshr v7, v9
+  ret v10
+}
+
+export fn @main() -> i32 {
+b0:
+  v0:i64 = iconst 1
+  v1:i64 = iconst 67
+  v2:i64 = call @f(v0, v1)
+  v3:i32 = trunc v2
+  ret v3
+}
+",
+        fold::run,
+    );
+    // (1 << 3) >> 3 >> 3.
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 0);
+    let f = m.function("f").unwrap();
+    let param = |k: &Value| matches!(f.inst(*k), Inst::Param(1));
+    // The shifts of 64 bits by `and 63` and `and 255` read the amount; the
+    // one masked by 31 keeps its `and`.
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Shl | BinOp::LShr, _, k) if param(k))), 2, "{f}");
+    assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::AShr, _, k) if !param(k))), 1, "{f}");
+}

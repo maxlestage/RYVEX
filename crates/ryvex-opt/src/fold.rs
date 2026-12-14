@@ -285,6 +285,13 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
                 Some(Simple::Value(a))
             } else if (0..n).all(|i| picks[i] as usize == n + i) {
                 Some(Simple::Value(b))
+            } else if (1..n).all(|i| picks[i] == picks[0]) {
+                // One lane in every lane, a scalar known where it is put
+                // (`insertelement` then `shufflevector` with a mask of
+                // zeros, as LLVM writes a splat): a splat of that scalar.
+                let k = picks[0] as usize;
+                let (src, k) = if k < n { (a, k) } else { (b, k - n) };
+                known_lane(f, src, k as u8).map(|x| Simple::Inst(Inst::VSplat(x)))
             } else {
                 None
             }
@@ -362,6 +369,19 @@ pub(crate) fn halves_equal(f: &Function, v: Value, phis: &mut Vec<Value>, budget
         }
         Inst::Copy(a) => halves_equal(f, *a, phis, budget),
         _ => false,
+    }
+}
+
+/// The scalar in lane `k` of `v`, when the `vinsert` or the splat that
+/// put it there is seen.
+fn known_lane(f: &Function, mut v: Value, k: u8) -> Option<Value> {
+    loop {
+        match *f.inst(v) {
+            Inst::VInsert(_, x, j) if j == k => return Some(x),
+            Inst::VInsert(w, _, _) => v = w,
+            Inst::VSplat(x) => return Some(x),
+            _ => return None,
+        }
     }
 }
 
@@ -487,6 +507,17 @@ fn simplify_int_bin(f: &mut Function, op: BinOp, a: Value, b: Value, ty: Type, p
         }
         if ca == Some(0) {
             return Some(Simple::Const(0));
+        }
+        // An amount masked by `and k, m` whose mask keeps the bits below
+        // the width (`and k, 63` before a shift of 64 bits, which LLVM IR
+        // writes as its shifts past the width give poison): `k`, the same
+        // modulo the width.
+        let low = ty.bits() as u64 - 1;
+        if ty.bits().is_power_of_two()
+            && let Inst::Bin(And, k, m) = *f.inst(b)
+            && int_const(f, m).is_some_and(|m| m & low == low)
+        {
+            return Some(Simple::Inst(Inst::Bin(op, a, k)));
         }
         return None;
     }

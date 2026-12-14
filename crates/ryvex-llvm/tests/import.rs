@@ -835,3 +835,59 @@ define i32 @main() {
     ];
     assert_eq!(words, want.concat());
 }
+
+/// `llvm.sqrt` is the `fsqrt` of the IR, and `llvm.minnum` and
+/// `llvm.maxnum` choices of floats, without a call to the C library: the
+/// other number where one is a NaN, the first of two zeros (as C's `fmin`
+/// and `fmax`), lane by lane for vectors, and in a reduction.
+#[test]
+fn float_intrinsics_in_place() {
+    let text = r#"
+target triple = "x86_64-unknown-linux-gnu"
+declare double @llvm.sqrt.f64(double)
+declare <2 x double> @llvm.sqrt.v2f64(<2 x double>)
+declare double @llvm.minnum.f64(double, double)
+declare float @llvm.maxnum.f32(float, float)
+declare <2 x double> @llvm.maxnum.v2f64(<2 x double>, <2 x double>)
+declare double @llvm.vector.reduce.fmin.v2f64(<2 x double>)
+
+define i32 @main() {
+  %s = call double @llvm.sqrt.f64(double 2.250000e+00)
+  %v = call <2 x double> @llvm.sqrt.v2f64(<2 x double> <double 9.0, double 16.0>)
+  %v1 = extractelement <2 x double> %v, i64 1
+  %a = call double @llvm.minnum.f64(double 3.0, double %s)
+  %n = call double @llvm.minnum.f64(double 0x7FF8000000000000, double 5.0)
+  %n2 = call double @llvm.minnum.f64(double 7.0, double 0x7FF8000000000000)
+  %f = call float @llvm.maxnum.f32(float -2.0, float 0.5)
+  %fd = fpext float %f to double
+  %z = call double @llvm.minnum.f64(double -0.0, double 0.0)
+  %zs = fdiv double 1.0, %z
+  %m = call <2 x double> @llvm.maxnum.v2f64(<2 x double> %v, <2 x double> <double 10.0, double 0x7FF8000000000000>)
+  %m0 = extractelement <2 x double> %m, i64 0
+  %m1 = extractelement <2 x double> %m, i64 1
+  %r = call double @llvm.vector.reduce.fmin.v2f64(<2 x double> <double 0x7FF8000000000000, double 6.0>)
+  ; 1.5 + 4 + 1.5 + 5 + 7 + 0.5 + 10 + 4 + 6 = 39.5, -inf for -0.0
+  %t1 = fadd double %v1, %a
+  %t2 = fadd double %t1, %n
+  %t3 = fadd double %t2, %n2
+  %t4 = fadd double %t3, %fd
+  %t5 = fadd double %t4, %m0
+  %t6 = fadd double %t5, %m1
+  %t7 = fadd double %t6, %r
+  %t8 = fadd double %t7, %s
+  %t9 = fmul double %t8, 2.0
+  %neg = fcmp olt double %zs, 0.0
+  %ti = fptosi double %t9 to i32
+  %k = select i1 %neg, i32 %ti, i32 0
+  ret i32 %k
+}
+"#;
+    let (_, code) = run(text);
+    assert_eq!(code, 79);
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
+    let main = m.function("main").unwrap();
+    let insts: Vec<&ryvex_ir::Inst> = main.blocks.iter().flat_map(|b| &b.insts).map(|&v| main.inst(v)).collect();
+    assert!(!insts.iter().any(|i| matches!(i, ryvex_ir::Inst::Call(..))), "{main}");
+    let sqrts = insts.iter().filter(|i| matches!(i, ryvex_ir::Inst::Unary(ryvex_ir::UnOp::FSqrt, _))).count();
+    assert_eq!(sqrts, 3, "{main}");
+}

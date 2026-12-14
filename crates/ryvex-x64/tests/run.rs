@@ -22,10 +22,16 @@ impl Drop for TempDir {
 }
 
 fn check(name: &str, text: &str) {
+    check_for(name, text, ryvex_codegen::cpu::current())
+}
+
+/// [`check`] of the code for a processor with `features`.
+fn check_for(name: &str, text: &str, features: ryvex_codegen::cpu::Features) {
     let m = parse::module(text).unwrap_or_else(|e| panic!("{name}: {e}"));
     verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
     let want = interp::run(&m, "main", &[], 50_000_000).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let exe = ryvex_x64::compile_executable(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let exe = ryvex_codegen::cpu::with(features, || ryvex_x64::compile_executable(&m))
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
     let dir = TempDir::new(name);
     let path = dir.0.join(name);
     std::fs::write(&path, exe).unwrap();
@@ -105,6 +111,94 @@ fn slots_aligned_beyond_the_stack() {
 #[test]
 fn arithmetic() {
     check("arith", include_str!("arith.ry-ir"));
+}
+
+/// The shapes of imported LLVM IR: an address of a `getelementptr`, a
+/// shift made a `ptr` by a `bitcast` (a `lea` of a scaled index), loads of
+/// vectors read by their operations (with AVX, their memory operands),
+/// lanes 0 of vectors read by operations on floats (the register of the
+/// vector), absolute values of floats as `and` of their bits (`andps`),
+/// choices by `x != x` (`llvm.minnum`) made again by each. With and
+/// without AVX, when this processor has it.
+#[test]
+fn shapes_of_imported_code() {
+    let text = r#"
+data mut @xs align 16 = zeroes 128
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @xs
+  v1:i64 = iconst 0
+  v2:i64 = iconst 1
+  v3:i64 = iconst 16
+  v4:i64 = iconst 3
+  v5:f64 = fconst 7.5
+  jump b1
+b1:
+  v10:i64 = phi [b0: v1], [b1: v16]
+  v11:i64 = shl v10, v4
+  v12:ptr = bitcast v11
+  v13:ptr = add v0, v12
+  v14:f64 = sitofp v10
+  v15:f64 = fsub v14, v5
+  store v15, v13
+  v16:i64 = add v10, v2
+  v17:i8 = icmp ult v16, v3
+  br v17, b1, b2
+b2:
+  v20:f64x2 = vconst [0.0, 0.0]
+  v21:i64 = iconst 2
+  v22:f64 = fconst 0.0
+  v23:f64 = fdiv v22, v22
+  jump b3
+b3:
+  v30:i64 = phi [b2: v1], [b3: v40]
+  v31:f64x2 = phi [b2: v20], [b3: v38]
+  v32:i64 = shl v30, v4
+  v33:ptr = bitcast v32
+  v34:ptr = add v0, v33
+  v35:f64x2 = load v34
+  v36:f64x2 = vfmul v35, v35
+  v37:f64x2 = load v34
+  v38:f64x2 = vfadd v37, v31
+  v42:f64x2 = load v34
+  v39:f64x2 = vfsub v36, v42
+  store v39, v34
+  v40:i64 = add v30, v21
+  v41:i8 = icmp ult v40, v3
+  br v41, b3, b4
+b4:
+  v50:f64 = vextract v38, 0
+  v51:f64 = vextract v38, 1
+  v52:f64 = fmul v50, v50
+  v53:f64 = fadd v52, v51
+  v54:f64 = load v0+8
+  v55:i64 = bitcast v54
+  v56:i64 = iconst 9223372036854775807
+  v57:i64 = and v55, v56
+  v58:f64 = bitcast v57
+  v59:i8 = fcmp une v23, v23
+  v60:f64 = select v59, v58, v53
+  v61:i8 = fcmp une v58, v58
+  v62:f64 = select v59, v53, v58
+  v63:f64 = select v61, v53, v62
+  v64:f64 = fadd v60, v63
+  v65:f64 = fadd v64, v53
+  v66:i64 = fptosi v65
+  v67:i64 = load v0+120
+  v68:f64 = bitcast v67
+  v69:i64 = fptosi v68
+  v70:i64 = add v66, v69
+  v71:i64 = iconst 251
+  v72:i64 = urem v70, v71
+  v73:i32 = trunc v72
+  ret v73
+}
+"#;
+    use ryvex_codegen::cpu::Features;
+    check_for("imported", text, Features::default());
+    if Features::native().is_some_and(|f| f.has(Features::AVX2)) {
+        check_for("imported-avx", text, Features::X86_64_V3);
+    }
 }
 
 /// The object file, linked by the system's C compiler with its C library.
