@@ -50,6 +50,7 @@ pub mod regalloc;
 pub mod results;
 pub mod reuse;
 pub mod runtime;
+pub mod s390x_quad;
 pub mod srcmap;
 pub mod sysv;
 pub mod threads;

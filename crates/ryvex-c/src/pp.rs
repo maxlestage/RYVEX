@@ -920,10 +920,14 @@ pub fn predefined(target: Target) -> String {
 #define __arch64__ 1
 ",
         ),
+        // `long double` is the binary128 of IEEE 754, which the headers of
+        // glibc see in `__LONG_DOUBLE_128__` (without it, they take the
+        // type for a `double`, as with GCC's `-mlong-double-64`).
         Arch::S390x => s.push_str(
             "#define __s390__ 1
 #define __s390x__ 1
 #define __zarch__ 1
+#define __LONG_DOUBLE_128__ 1
 #define __WCHAR_TYPE__ int
 #define __WCHAR_MAX__ 0x7fffffff
 #define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)

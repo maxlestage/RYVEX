@@ -18,11 +18,14 @@
 //!   SPARC64: on x86-64 those with a member out of its alignment go whole
 //!   on the stack (the class MEMORY);
 //! - `long double`, the binary128 of IEEE 754 on RISC-V 64, LoongArch64,
-//!   MIPS64 and SPARC64: the two sides of `abi/long_double.c` in the same
-//!   way, linked statically with the C library of the target and its
-//!   libgcc, whose functions both compilers call for its arithmetic; and
-//!   programs that give it to the C library (printf, `<math.h>`), by
-//!   ryvex-c and by clang;
+//!   MIPS64, SPARC64 and s390x: the two sides of `abi/long_double.c` in
+//!   the same way, linked statically with the C library of the target and
+//!   its libgcc, whose functions both compilers call for its arithmetic
+//!   (s390x computes it with its instructions, but its conversions with
+//!   `__int128`); and programs that give it to the C library (printf,
+//!   `<math.h>`), by ryvex-c and by clang; on s390x also
+//!   `abi/long_double_records.c`, and `abi/abi.c` and
+//!   `abi/many_variable.c` with their `long double`;
 //! - `long double`, the 80-bit type of x87 on x86-64 and i686: the two
 //!   sides of `abi/long_double.c`, `abi/long_double_records.c` and
 //!   `abi/long_double_edges.c` against clang and against GCC (`gcc -m32`
@@ -37,10 +40,12 @@
 //! - what the headers and the predefined macros say of each target: the
 //!   byte order of `<endian.h>`, the sign of `char`, the sizes.
 //!
-//! `long double` is left out of the other programs (`-DWIDE=double`): the
-//! other targets of 64 bits have one of 128 bits that ryvex-c does not
-//! (s390x, the double-double of little-endian PowerPC64), or ARMv7 one of
-//! 64 bits. The programs of clang for ARMv7 call the run-time ABI of ARM
+//! `long double` is left out of the other programs (`-DWIDE=double`) but on
+//! s390x, whose processor computes with it: elsewhere a binary128 one
+//! calls libgcc, which those programs are not linked with, x86-64 and i686
+//! have the files above for theirs, PowerPC64 has one that ryvex-c does not
+//! (the double-double of little-endian PowerPC64), and ARMv7 one of 64
+//! bits. The programs of clang for ARMv7 call the run-time ABI of ARM
 //! for their divisions, which RYVEX writes in the IR
 //! ([`ryvex_armv7::aeabi`]). On SPARC64 the
 //! structures with a float and an integer in one doubleword, which RYVEX
@@ -653,7 +658,9 @@ fn both_ways_defined(
 
 fn calling_convention(m: Machine) {
     let Some(clang) = m.tools() else { return };
-    let checks = both_ways(m, clang, "abi.c", 600) + both_ways(m, clang, "registers.c", 640);
+    // s390x computes with its `long double` without libgcc: `abi.c` has it.
+    let wide: &[&str] = if m.arch == Arch::S390x { &[] } else { &["WIDE=double"] };
+    let checks = both_ways_defined(m, clang, "abi.c", 600, None, wide) + both_ways(m, clang, "registers.c", 640);
     eprintln!("{}: {checks} checks, each in both directions at -O0 and -O2, against {clang}", m.name());
 }
 
@@ -708,12 +715,12 @@ _Static_assert(sizeof(long double) == (ILP32 ? 12 : 16) && _Alignof(long double)
 _Static_assert(__LDBL_MANT_DIG__ == 64 && __LDBL_MAX_EXP__ == 16384 && __LDBL_MIN_EXP__ == -16381, "x87");
 _Static_assert(__SIZEOF_LONG_DOUBLE__ == sizeof(long double) && __LDBL_DIG__ == 18, "x87");
 #else
-_Static_assert(sizeof(long double) == (QUAD ? 16 : 8) && (!QUAD || _Alignof(long double) == 16), "long double");
+_Static_assert(sizeof(long double) == (QUAD ? 16 : 8) && (!QUAD || _Alignof(long double) == QUAD), "long double");
 #endif
 #if X87
 #elif QUAD
-_Static_assert(__LDBL_MANT_DIG__ == 113 && __SIZEOF_LONG_DOUBLE__ == 16 && _Alignof(max_align_t) == 16, "binary128");
-_Static_assert(sizeof(max_align_t) == 32, "max_align_t");
+_Static_assert(__LDBL_MANT_DIG__ == 113 && __SIZEOF_LONG_DOUBLE__ == 16 && _Alignof(max_align_t) == QUAD, "binary128");
+_Static_assert(sizeof(max_align_t) == 16 + QUAD, "max_align_t");
 #else
 _Static_assert(__LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8, "long double");
 #endif
@@ -747,12 +754,19 @@ _Static_assert(__LDBL_MANT_DIG__ == 53 && __SIZEOF_LONG_DOUBLE__ == 8, "long dou
             format!("SIGNED={}", u8::from(signed)),
             format!("ILP32={}", u8::from(m.ilp32())),
             format!("UNSIGNED_WCHAR={}", u8::from(m.arch == Arch::Armv7)),
+            // The alignment of a binary128 `long double`, 0 for none.
             format!(
                 "QUAD={}",
-                u8::from(matches!(
-                    m.arch,
-                    Arch::Riscv64 | Arch::Loongarch64 | Arch::Mips64 | Arch::Mips64el | Arch::Sparc64 | Arch::Riscv32
-                ))
+                match m.arch {
+                    Arch::Riscv64
+                    | Arch::Loongarch64
+                    | Arch::Mips64
+                    | Arch::Mips64el
+                    | Arch::Sparc64
+                    | Arch::Riscv32 => 16,
+                    Arch::S390x => 8,
+                    _ => 0,
+                }
             ),
             format!("X87={}", u8::from(matches!(m.arch, Arch::X86_64 | Arch::I686))),
         ];
@@ -778,8 +792,8 @@ fn variable_structures(m: Machine) {
 /// the stack too: the two sides of `abi/many_variable.c`, which call each
 /// other, their own side and through pointers, and read a `va_list` the
 /// other compiler made. `long double` is a `double` where ryvex-c does not
-/// have the type of clang (s390x, PowerPC64) and on SPARC64. ELFv1 is
-/// linked with its C library.
+/// have the type of clang (PowerPC64) and on SPARC64. ELFv1 is linked with
+/// its C library.
 fn many_variable_arguments(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let libc = if m.abi == Abi::Elfv1 {
@@ -791,7 +805,7 @@ fn many_variable_arguments(m: Machine) {
     // SPARC64: the `va_arg` of clang 18 reads a `long double` at an odd
     // place from there, where its own caller puts it at the next even one
     // (`abi/long_double.c` has none at odd places there).
-    let wide = !matches!(m.arch, Arch::S390x | Arch::Ppc64le | Arch::Ppc64 | Arch::Sparc64);
+    let wide = !matches!(m.arch, Arch::Ppc64le | Arch::Ppc64 | Arch::Sparc64);
     let defines: &[&str] = if wide { &[] } else { &["WIDE=double"] };
     let checks = both_ways_defined(m, clang, "many_variable.c", 52, libc.as_ref(), defines);
     eprintln!(
@@ -906,6 +920,17 @@ fn quad_records(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let checks = both_ways(m, clang, "long_double_records.c", 240);
     eprintln!("{}: {checks} checks of long double records, each in both directions at -O0 and -O2", m.name());
+}
+
+/// `abi/long_double_edges.c` in both directions, linked with the C library
+/// and libgcc (for the conversions with `__int128`): s390x, whose processor
+/// computes with the binary128 `long double` as it does with the 80 bits of
+/// x87, so that both compilers give the same NaNs.
+fn quad_edges(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let checks = both_ways_with(m, clang, "long_double_edges.c", 1500, Some(&libc));
+    eprintln!("{}: {checks} checks of long double at its edges, each in both directions at -O0 and -O2", m.name());
 }
 
 /// `abi/aligned_records.c` in both directions: on AArch64 Linux, a union
@@ -1112,8 +1137,8 @@ fn by_ryvex_with_libc(m: Machine, libc: &Libc, path: &Path, level: Level) -> Str
     run_program(m, &program, &format!("{name} by ryvex-c at {level:?}"))
 }
 
-/// s390x and little-endian PowerPC64 keep the `long double` of 64 bits: the
-/// headers of their C library see that the compiler has it (no
+/// Little-endian PowerPC64 keeps the `long double` of 64 bits: the
+/// headers of its C library see that the compiler has it (no
 /// `__LONG_DOUBLE_128__`, as with GCC's `-mlong-double-64`) and call the
 /// functions of `double` for those of `long double` (`__nldbl_printf`...).
 /// `libc/long_double.c`, by ryvex-c at -O0 and -O2 with those headers,
@@ -1128,11 +1153,6 @@ fn double_long_double_with_libc(m: Machine) {
         assert!(got == wanted, "{} long_double at {level:?}: {}", m.name(), difference(&got, &wanted));
     }
     eprintln!("{}: long_double, {} lines, by ryvex-c at -O0 and -O2 as C says", m.name(), wanted.lines().count());
-}
-
-#[test]
-fn the_c_library_of_s390x_takes_the_long_double_of_64_bits() {
-    double_long_double_with_libc(S390X);
 }
 
 #[test]
@@ -1152,6 +1172,14 @@ fn ryvex_c_and_clang_pass_long_double_on_aarch64() {
     quad_library_calls(AARCH64);
     quad_long_double(AARCH64);
     quad_long_double_with_libc(AARCH64);
+}
+
+#[test]
+fn ryvex_c_and_clang_pass_long_double_on_s390x() {
+    quad_records(S390X);
+    quad_long_double(S390X);
+    quad_edges(S390X);
+    quad_long_double_with_libc(S390X);
 }
 
 #[test]

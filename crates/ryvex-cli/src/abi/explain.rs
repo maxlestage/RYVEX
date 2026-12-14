@@ -1185,6 +1185,10 @@ fn long_double_note(target: Target, types: &Types) -> Option<&'static str> {
         return Some(if target.arch == Arch::Sparc64 {
             "long double: the binary128 of IEEE 754, as the C compilers of this system have it; ryvex-c calls \
              the _Qp_ functions of the C library for its arithmetic, as clang does"
+        } else if target.arch == Arch::S390x {
+            "long double: the binary128 of IEEE 754, as the C compilers of this system have it; ryvex-c \
+             computes with the instructions of the processor for it and converts to and from __int128 with \
+             the functions of libgcc, as clang does"
         } else {
             "long double: the binary128 of IEEE 754, as the C compilers of this system have it; ryvex-c calls \
              the functions of libgcc (__addtf3 and the others) for its arithmetic, as clang does"
@@ -1197,7 +1201,7 @@ fn long_double_note(target: Target, types: &Types) -> Option<&'static str> {
         );
     }
     match (target.arch, target.os) {
-        (Arch::S390x | Arch::Ppc64le, Os::Linux) => Some(
+        (Arch::Ppc64le, Os::Linux) => Some(
             "long double: RYVEX has the double of the machine (64 bits), as the C compilers of this system \
              with -mlong-double-64, whose C library then gives the functions of double for those of long \
              double; code compiled with the type of 128 bits does not agree with it",

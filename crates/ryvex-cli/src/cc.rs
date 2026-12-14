@@ -59,11 +59,12 @@ ld.lld does not link) with the C library, the start files and libgcc of the
 target under the root of its system: RYVEX_CROSS_ROOT (else /), laid out as
 Debian's cross packages install them. -shared, -pie, -fPIC and -fPIE work on
 every architecture of Linux (position-independent code). `long double` is
-the binary128 of IEEE 754 on RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64
-and RISC-V 32, as there in C (its arithmetic calls libgcc, or the C library
-on SPARC64), the 80-bit extended type of x87 on x86-64 and i686 (16 bytes,
-12 on i686; computed by x87 instructions, returned in st0), and the `double`
-of the machine elsewhere.
+the binary128 of IEEE 754 on RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64,
+RISC-V 32 and s390x, as there in C (its arithmetic calls libgcc, or the C
+library on SPARC64; computed by the instructions of the processor on s390x),
+the 80-bit extended type of x87 on x86-64 and i686 (16 bytes, 12 on i686;
+computed by x87 instructions, returned in st0), and the `double` of the
+machine elsewhere.
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows (x86-64 and ARM64): COFF objects; executables (PE32+) are linked by
 RYVEX, the C library imported from msvcrt.dll.

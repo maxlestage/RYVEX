@@ -24,23 +24,29 @@
 //! [`abi`].
 //!
 //! `long double` is the binary128 of IEEE 754 on Linux on RISC-V 64,
-//! LoongArch64 and MIPS64 (both byte orders), SPARC64, AArch64 and RISC-V
-//! 32, as there in C: 16 bytes aligned to 16, its values in the two
-//! doublewords of their bytes (as an `__int128`'s), passed and returned as
-//! the convention of each target has it (integer registers on RISC-V 64 and
-//! LoongArch, float registers on MIPS64 and SPARC64, a whole `q` register
-//! on AArch64, by address on RISC-V 32), its constants converted exactly
-//! ([`quad`]), its arithmetic, comparisons and conversions calls of the
-//! functions clang calls: those of libgcc (`__addtf3`, `__lttf2`,
-//! `__extenddftf2`, `__fixtfdi`...), the `_Qp_` functions of the C library
-//! on SPARC64. The IR has no 128-bit value: on AArch64 it marks the two
+//! LoongArch64 and MIPS64 (both byte orders), SPARC64, AArch64, RISC-V 32
+//! and s390x, as there in C: 16 bytes aligned to 16 (to 8 on s390x), its
+//! values in the two doublewords of their bytes (as an `__int128`'s),
+//! passed and returned as the convention of each target has it (integer
+//! registers on RISC-V 64 and LoongArch, float registers on MIPS64 and
+//! SPARC64, a whole `q` register on AArch64, by address on RISC-V 32 and
+//! s390x, the result through the address the caller gives), its constants
+//! converted exactly ([`quad`]), its arithmetic, comparisons and
+//! conversions calls of the functions clang calls: those of libgcc
+//! (`__addtf3`, `__lttf2`, `__extenddftf2`, `__fixtfdi`...), the `_Qp_`
+//! functions of the C library on SPARC64. On s390x, where the processor
+//! computes with the type and libgcc has no such function, they are
+//! functions of its instructions the backend adds to the module
+//! ([`ryvex_codegen::s390x_quad`]), but the conversions with `__int128`,
+//! libgcc's as clang calls them. The headers of glibc see the type in
+//! `__LONG_DOUBLE_128__`, as with GCC and clang. The IR has no 128-bit value: on AArch64 it marks the two
 //! halves of one in a signature (`Function::quads`), and a call that
 //! passes one goes through a function of the backend that loads the
 //! registers from an image of them ([`abi`]). On RISC-V 64, LoongArch64,
 //! MIPS64 and SPARC64 a structure that holds one is passed by the address
 //! of a copy, which is not the C convention: calls of other modules with
 //! one are refused; AArch64 (its homogeneous aggregates of up to four in
-//! vector registers) and RISC-V 32 pass them as C does. On x86-64 and i686
+//! vector registers), RISC-V 32 and s390x pass them as C does. On x86-64 and i686
 //! Linux it is the 80-bit extended type of x87, as there in C: 16 bytes
 //! aligned to 16 (12 aligned to 4 on i686), the 80 bits of its value in two
 //! `i64` (the significand, then the sign and the exponent; the padding
@@ -55,8 +61,8 @@
 //! is what Windows, macOS on Apple Silicon and the EABI of ARMv7 have.
 //! macOS on x86-64 has the 80 bits of x87 in C, but keeps the 64-bit type
 //! in RYVEX: its headers give the functions of `double` for those of `long
-//! double`. s390x and little-endian PowerPC64 keep the 64-bit type too:
-//! their C library offers it, as with GCC's `-mlong-double-64`, which its
+//! double`. Little-endian PowerPC64 keeps the 64-bit type too: its C
+//! library offers it, as with GCC's `-mlong-double-64`, which its
 //! headers see (they then call the functions of `double` for those of
 //! `long double`); code compiled with the type of 128 bits does not agree
 //! with it. The operand of `?:` that a constant condition leaves out is not

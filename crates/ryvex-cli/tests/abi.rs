@@ -412,16 +412,50 @@ fn long_double_of_aarch64_and_riscv32() {
             "result  struct two    32 bytes, align 16  in memory (sret): the caller passes the address of the result in a0",
         ],
     );
-    for target in ["aarch64", "riscv32"] {
+    for target in ["aarch64", "riscv32", "s390x"] {
         let out = explained(target, QUAD, &[]);
         assert!(!out.contains("does not pass this signature as the C convention does"), "{target}:\n{out}");
     }
 }
 
+/// s390x: a binary128 long double of 16 bytes aligned to 8, by the address
+/// of a copy as every value of more than 8 bytes, a structure that holds
+/// one too, and returned in memory.
 #[test]
-fn ryvex_c_and_clang_agree_on_long_double_of_aarch64_and_riscv32() {
-    for target in ["aarch64", "riscv32"] {
-        for source in [QUAD, QUAD_RECORDS] {
+fn long_double_of_s390x() {
+    let reference = "by reference: the address of a copy the caller makes";
+    let out = explained("s390x", QUAD_RECORDS, &[]);
+    has(
+        &out,
+        &[
+            "p1      int           4 bytes, align 4   integer: r3",
+            &format!("p2      long double   16 bytes, align 8  {reference}: r4"),
+            "p3      double        8 bytes, align 8   floating point: f0",
+            &format!("p4      struct two    32 bytes, align 8  {reference}: r5"),
+            &format!("p5      struct mixed  24 bytes, align 8  {reference}: r6"),
+            &format!("p6      long double   16 bytes, align 8  {reference}: stack+160"),
+            &format!("p10     long double   16 bytes, align 8  {reference}: stack+192"),
+            "result  struct two    32 bytes, align 8  in memory (sret): the caller passes the address of the result in r2",
+            "ryvex-c computes with the instructions of the processor for it",
+        ],
+    );
+    assert!(!out.contains("does not pass this signature as the C convention does"), "{out}");
+    has(
+        &explained("s390x", "struct one { long double v; }; struct one f(long double a);", &[]),
+        &[
+            &format!("p1      long double  16 bytes, align 8  {reference}: r3"),
+            "result  struct one   16 bytes, align 8  in memory (sret): the caller passes the address of the result in r2",
+        ],
+    );
+}
+
+#[test]
+fn ryvex_c_and_clang_agree_on_long_double_of_aarch64_riscv32_and_s390x() {
+    let va = "long double f(int n, ...); long double g(void) { return f(3, 1.5L, 2, 2.5L, 3.0, 4.5L); }";
+    let one = "struct one { long double v; }; struct one f(struct one a, long double b);";
+    for target in ["aarch64", "riscv32", "s390x"] {
+        let sources: &[&str] = if target == "s390x" { &[QUAD, QUAD_RECORDS, va, one] } else { &[QUAD, QUAD_RECORDS] };
+        for &source in sources {
             let Some((out, code)) = check(target, source) else { continue };
             assert_eq!(code, Some(0), "{target}:\n{out}");
             has(&out, &["lowering: clang's IR passes every parameter and the result as ryvex-c's classes do"]);

@@ -140,11 +140,11 @@
 //! and on SPARC64 a structure with a float and an integer in one doubleword
 //! and an empty structure passed by value.
 //! `long double` is the binary128 of IEEE 754 on RISC-V 64, LoongArch64,
-//! MIPS64, SPARC64 and RISC-V 32, and the 80-bit type of x87 on x86-64 and
-//! i686, as in C there (see `long double` below); on s390x
-//! and PowerPC64 the `double` of the machine, which the C library of s390x
-//! and of little-endian PowerPC64 offers as an option (`-mlong-double-64`)
-//! and musl has on big-endian PowerPC64.
+//! MIPS64, SPARC64, s390x and RISC-V 32, and the 80-bit type of x87 on
+//! x86-64 and i686, as in C there (see `long double` below); on PowerPC64
+//! the `double` of the machine, which the C library of little-endian
+//! PowerPC64 offers as an option (`-mlong-double-64`) and musl has on
+//! big-endian PowerPC64.
 //!
 //! **RISC-V and LoongArch64 (LP64D).** Integers in a0 to a7, floats in fa0 to fa7, then
 //! in the integer registers left, then on the stack. A structure of at most
@@ -311,10 +311,11 @@
 //!
 //! # `long double`
 //!
-//! On RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64 Linux and RISC-V 32
-//! ([`Conv::quad_long_double`]) it is the binary128 of IEEE 754, 16 bytes
-//! aligned to 16, and travels as the two doublewords of its bytes, in the
-//! order of memory, as an `__int128` does ([`Class::Pieces`]):
+//! On RISC-V 64, LoongArch64, MIPS64, SPARC64, AArch64 Linux, RISC-V 32 and
+//! s390x ([`Conv::quad_long_double`]) it is the binary128 of IEEE 754, 16
+//! bytes aligned to 16 (to 8 on s390x), and travels as the two doublewords
+//! of its bytes, in the order of memory, as an `__int128` does
+//! ([`Class::Pieces`]), or by address:
 //!
 //! - RISC-V 64 and LoongArch64: two `i64`, in the places of an `__int128`
 //!   (the next two registers, the low half in a7 and the high one on the
@@ -341,15 +342,24 @@
 //! - RISC-V 32 (ILP32D): by the address of a copy, as every value of more
 //!   than 8 bytes, a variable one too; its result through the address the
 //!   caller gives (sret).
+//! - s390x: by the address of a copy, as an `__int128`, a variable one too
+//!   (`va_arg` reads the address in its slot); its result through the
+//!   address the caller gives in %r2 (sret). A structure that holds one
+//!   too, as every structure of more than 8 bytes.
 //!
 //! The functions of the compiler's library that compute with it (libgcc's
 //! `__addtf3` and the others, the `_Qp_` functions of the C library of
 //! SPARC64, which take the addresses of their operands, as libgcc's do on
-//! RISC-V 32) take and give it so too. On RISC-V 64, LoongArch64, MIPS64
+//! RISC-V 32) take and give it so too. libgcc has none on s390x, where the
+//! processor computes with the type: its arithmetic, comparisons and
+//! conversions call functions of the backend that use those instructions
+//! ([`ryvex_codegen::s390x_quad`]), by address as on RISC-V 32; those with
+//! `__int128` call libgcc (`__fixtfti`, `__floattitf`...), as clang does.
+//! On RISC-V 64, LoongArch64, MIPS64
 //! and SPARC64 a structure that holds one is passed by the address of a
 //! copy, its place in the registers of each convention not being written;
-//! the C convention does otherwise, and [`Sig::c_abi`] says so. AArch64
-//! and RISC-V 32 place them as C does: on AArch64 a structure of 16 bytes
+//! the C convention does otherwise, and [`Sig::c_abi`] says so. AArch64,
+//! RISC-V 32 and s390x place them as C does: on AArch64 a structure of 16 bytes
 //! that holds one with something else (a union of one and a `long`) is in
 //! an even pair of integer registers, or at a multiple of 16 bytes of the
 //! stack, as an `__int128` ([`even_pair`]), a named argument, a variable
@@ -498,9 +508,9 @@ impl Conv {
 
     /// Whether `long double` is the binary128 of IEEE 754 in RYVEX, as in
     /// the C convention of the target: RISC-V 64, LoongArch64, MIPS64,
-    /// SPARC64, AArch64 Linux and RISC-V 32 (see the module).
+    /// SPARC64, AArch64 Linux, RISC-V 32 and s390x (see the module).
     pub fn quad_long_double(self) -> bool {
-        matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9 | Conv::Aapcs64 | Conv::Ilp32d)
+        matches!(self, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9 | Conv::Aapcs64 | Conv::Ilp32d | Conv::S390x)
     }
 
     /// Whether the mapping of [`signature`] is the C convention itself for
@@ -524,9 +534,9 @@ pub fn x87_long_double(target: Target) -> bool {
 /// compilers of the system another type. No target is left so: the two
 /// agree on Windows, macOS on Apple Silicon, ARMv7 and big-endian PowerPC64
 /// in ELFv2 (as musl has it); RYVEX has the type of C where it is binary128
-/// (RISC-V, LoongArch64, MIPS64, SPARC64, AArch64 Linux) and the 80-bit
-/// type of x87 (x86-64 and i686 Linux); s390x and PowerPC64 with glibc
-/// (little-endian, and big-endian in ELFv1) have a C library that takes
+/// (RISC-V, LoongArch64, MIPS64, SPARC64, AArch64 Linux, s390x) and the
+/// 80-bit type of x87 (x86-64 and i686 Linux); PowerPC64 with glibc
+/// (little-endian, and big-endian in ELFv1) has a C library that takes
 /// the 64-bit type as an option it chooses when the compiler says so (its
 /// headers then call the functions for `double`, as with GCC's
 /// `-mlong-double-64`); macOS on x86-64 has the 80-bit type in C, but the
@@ -1076,8 +1086,10 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
     // A `long double` of 128 bits in a structure. AArch64: a homogeneous
     // aggregate of them in vector registers, a larger structure by the
     // address of a copy, one of 16 bytes in two integer registers, from an
-    // even one ([`even_pair`]). RISC-V 32: by the address of a copy,
-    // as every aggregate of more than 8 bytes. Elsewhere its place in the
+    // even one ([`even_pair`]). RISC-V 32 and s390x: by the address of a
+    // copy, as every aggregate of more than 8 bytes, and returned in
+    // memory (s390x has a structure of a lone `float` or `double` in a
+    // float register, not one of a `long double`). Elsewhere its place in the
     // registers of the convention is not written; by the address of a copy,
     // a result in memory, as RYVEX alone has it.
     // A `long double` of x87 in a structure: x86-64 has the class MEMORY
@@ -1096,7 +1108,7 @@ fn aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<
                 0 => (Class::Pieces((0..size.div_ceil(8) as u32).map(|i| (T::I64, i * 8)).collect()), None),
                 n => (Class::Pieces((0..2 * n).map(|i| (T::F64, i * 8)).collect()), None),
             },
-            Conv::Ilp32d => (Class::Indirect, None),
+            Conv::Ilp32d | Conv::S390x => (Class::Indirect, None),
             _ => {
                 (Class::Indirect, Some("a structure with a long double of 128 bits passed or returned by value".into()))
             }
@@ -1619,10 +1631,10 @@ fn vector(t: &Type, conv: Conv, types: &Types, pass: Pass) -> (Class, Option<Str
 /// order of memory, in integer registers on RISC-V 64 and LoongArch, in
 /// float registers on MIPS and SPARC64 but among variable arguments, in
 /// one vector register on AArch64 (see [`quads`]); by the address of a
-/// copy on RISC-V 32, as every scalar of more than 8 bytes, and returned
-/// in memory.
+/// copy on RISC-V 32, as every scalar of more than 8 bytes, and on s390x,
+/// as an `__int128`, and returned in memory.
 fn quad(conv: Conv, pass: Pass) -> (Class, Option<String>) {
-    if conv == Conv::Ilp32d {
+    if matches!(conv, Conv::Ilp32d | Conv::S390x) {
         return (Class::Indirect, None);
     }
     let floats = matches!(conv, Conv::N64 | Conv::V9) && pass != Pass::Variable || conv == Conv::Aapcs64;
@@ -3858,6 +3870,25 @@ mod tests {
         assert_eq!(sig.ir_params, [T::Ptr, T::I64, T::F32, T::I64, T::Ptr]);
         assert_eq!(sig.regs_used, (4, 1));
         assert!(!Conv::S390x.va_list_is_pointer());
+        // A binary128 `long double`, 16 bytes aligned to 8: by the address
+        // of a copy, a variable one too, and returned through the address
+        // the caller gives; a structure that holds one as well, even one of
+        // it alone.
+        let mut t = Types { quad: true, big_endian: true, align_cap: 8, ..Types::default() };
+        let conv = Conv::S390x;
+        assert!(conv.quad_long_double());
+        let ld = Type::Double(true);
+        assert_eq!((t.size(&ld), t.align(&ld)), (16, 8));
+        let one = rec(&mut t, vec![ld.clone()]);
+        for pass in [Pass::Named, Pass::Variable, Pass::Result] {
+            assert_eq!(classify(&ld, conv, &t, pass), (Class::Indirect, None));
+            assert_eq!(classify(&one, conv, &t, pass), (Class::Indirect, None));
+        }
+        let sig = signature(&[INT, ld.clone(), DOUBLE, one], &ld, conv, &t, None, false);
+        assert!(sig.sret && sig.c_abi.is_none());
+        assert_eq!(sig.ir_params, [T::Ptr, T::I64, T::Ptr, T::F64, T::Ptr]);
+        assert_eq!(sig.regs_used, (4, 1));
+        assert_eq!(long_double_refused(Target::new(Arch::S390x, Os::Linux)), None);
     }
 
     #[test]

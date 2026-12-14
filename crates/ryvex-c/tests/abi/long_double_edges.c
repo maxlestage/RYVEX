@@ -1,7 +1,9 @@
 /* long double at its edges, across calls: the 80-bit extended type of x87
-   on x86-64 and i686 Linux. Compiled twice, as side A (-DSIDE_A) and as
-   side B, like abi.c: each side calls the functions of the other side and
-   its own, and every result goes to check().
+   on x86-64 and i686 Linux, and the binary128 of IEEE 754 on s390x, whose
+   processor computes with it (no function of libgcc but those of
+   __int128). Compiled twice, as side A (-DSIDE_A) and as side B, like
+   abi.c: each side calls the functions of the other side and its own, and
+   every result goes to check().
 
    The values are those where a conversion or a comparison has something to
    decide: NaNs (of both signs, and with a payload), infinities, zeros of
@@ -10,7 +12,7 @@
    values a narrower type rounds (to even, up, down, to an infinity or to a
    denormal). They cross calls as named arguments (many, past the
    registers), as variable ones (read by va_arg, through va_copy too), as
-   results (st0), in structures and through pointers to functions, and keep
+   results (st0 on x86, memory on s390x), in structures and through pointers to functions, and keep
    their bits. Each side converts them to and from every integer and float
    type, the integer ones only where C defines it (the value truncated fits
    the type), and compares them, NaNs too, with the six operators and
@@ -18,8 +20,8 @@
 
    The 80 bits are followed by padding (6 bytes on x86-64, 2 on i686), of no
    value: it is not folded. A NaN is folded as its bits but where an
-   operation made it: x87 makes the default NaN, which constant folding by a
-   compiler may not. */
+   operation made it: x87 (and s390x) makes the default NaN, which constant
+   folding by a compiler may not. */
 
 #include <stdarg.h>
 
@@ -41,6 +43,12 @@ typedef long double ld;
 typedef unsigned long long u64;
 typedef long long i64;
 
+#if __LDBL_MANT_DIG__ == 64
+#define X87 1
+#else
+#define X87 0
+#endif
+
 void check(u64 value);
 
 union bits {
@@ -48,6 +56,7 @@ union bits {
     u64 w[2];
 };
 
+#if X87
 /* The significand, then the sign and the exponent. */
 static u64 fold(ld x) {
     union bits u;
@@ -62,6 +71,24 @@ static ld of_bits(u64 significand, unsigned top) {
     u.w[1] = top;
     return u.v;
 }
+#else
+/* The two doublewords, in the order of memory. */
+static u64 fold(ld x) {
+    union bits u;
+    u.v = x;
+    return u.w[0] * 3 + u.w[1] * 5;
+}
+
+/* A value of its bits: the low doubleword of its fraction, then the one of
+   the sign, the exponent and the high bits of the fraction. */
+static ld of_bits(u64 low, u64 high) {
+    union bits u;
+    int big = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
+    u.w[big] = low;
+    u.w[!big] = high;
+    return u.v;
+}
+#endif
 
 static u64 float_bits(float f) {
     union {
@@ -158,7 +185,7 @@ u64 MINE(from_floats)(float f, double d) {
     return h;
 }
 
-/* A long double back as it came: st0 on both targets. */
+/* A long double back as it came: st0 on x86-64 and i686. */
 ld MINE(id)(ld x) { return x; }
 
 /* The one asked for among many, past the registers: their bits kept. */
@@ -404,7 +431,7 @@ static const double double_edges[] = {
 
 void MINE(run)(i64 k) {
     /* What an operation makes, on each side, out of a value no compiler
-       knows: the default NaN of x87, an overflow and an underflow. */
+       knows: the default NaN of the processor, an overflow and an underflow. */
     volatile ld unknown = 0;
     ld zero = unknown, one = zero + 1;
     ld made[] = {zero / zero, -(zero / zero), one / zero, __LDBL_MAX__ * (one + one), __LDBL_DENORM_MIN__ / (one + one),
@@ -430,8 +457,13 @@ void MINE(run)(i64 k) {
     }
     /* Of their bits: a NaN of a payload and of each sign, the largest
        denormal, the smallest negative one. */
+#if X87
     ld bit_made[] = {of_bits(0xc000000000000001ull, 0xffff), of_bits(0xe0000000000abcdeull, 0x7fff),
                      of_bits(0x7fffffffffffffffull, 0), of_bits(1, 0x8000)};
+#else
+    ld bit_made[] = {of_bits(1, 0xffff800000000000ull), of_bits(0xe0000000000abcdeull, 0x7fffc0000000abcdull),
+                     of_bits(~0ull, 0x0000ffffffffffffull), of_bits(1, 0x8000000000000000ull)};
+#endif
     for (unsigned i = 0; i < sizeof bit_made / sizeof bit_made[0]; i++) {
         BOTH((convert)(bit_made[i]));
         BOTH_LD((id)(bit_made[i]));

@@ -214,9 +214,10 @@ fn addresses(m: &ryvex_ir::Module) -> Vec<String> {
 
 /// `long double` is the binary128 of IEEE 754 where the C compilers of
 /// Linux have it and RYVEX follows them, its arithmetic in the functions
-/// libgcc has (those of the C library on SPARC64), and the 80-bit type of
-/// x87 on x86-64 and i686 Linux. Elsewhere it is RYVEX's 64-bit `double`,
-/// which the C of those targets has too, or offers.
+/// libgcc has (those of the C library on SPARC64, those the backend adds on
+/// s390x), and the 80-bit type of x87 on x86-64 and i686 Linux. Elsewhere
+/// it is RYVEX's 64-bit `double`, which the C of those targets has too, or
+/// offers.
 #[test]
 fn long_double_of_each_target() {
     let src = "long double f(long double a, long double b, int i) { return a * b + i < 2 ? a / b : -a; }\n\
@@ -246,7 +247,22 @@ fn long_double_of_each_target() {
     let m = ryvex_c::compile_str("t.c", src, &Options::new(Arch::Aarch64, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(calls(&m), vec!["__ryvex_aapcs64_call"; 6]);
     assert_eq!(addresses(&m), ["__multf3", "__floatsitf", "__addtf3", "__floatsitf", "__lttf2", "__divtf3"]);
-    for arch in [Arch::Aarch64, Arch::Riscv32] {
+    // s390x: by address, as an `__int128`, its arithmetic in the functions
+    // of the processor's instructions the backend adds to the module, 16
+    // bytes aligned to 8.
+    let s390x = src.replace("_Alignof(long double) == 16", "_Alignof(long double) == 8");
+    let m =
+        ryvex_c::compile_str("t.c", &s390x, &Options::new(Arch::S390x, Level::O0)).unwrap_or_else(|e| panic!("{e}"));
+    let s390x_calls = [
+        "__ryvex_s390x_quad_mul",
+        "__ryvex_s390x_quad_from_i32",
+        "__ryvex_s390x_quad_add",
+        "__ryvex_s390x_quad_from_i32",
+        "__ryvex_s390x_quad_cmp",
+        "__ryvex_s390x_quad_div",
+    ];
+    assert_eq!(calls(&m), s390x_calls);
+    for arch in [Arch::Aarch64, Arch::Riscv32, Arch::S390x] {
         let opts = Options::new(arch, Level::O0);
         ryvex_c::compile_str("t.c", one, &opts).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
         for text in [printf, sqrtl, va] {
@@ -281,13 +297,12 @@ fn long_double_of_each_target() {
             ryvex_c::compile_str("t.c", text, &opts).unwrap_or_else(|e| panic!("{arch:?}: {e}"));
         }
     }
-    // The targets whose C has the 64-bit type too, or offers it (s390x and
-    // little-endian PowerPC64, whose C library has the functions of
+    // The targets whose C has the 64-bit type too, or offers it
+    // (little-endian PowerPC64, whose C library has the functions of
     // `double` for those of `long double` then), and macOS on x86-64, whose
     // headers of RYVEX give those of `double`.
     for target in [
         Target::new(Arch::Armv7, Os::Linux),
-        Target::new(Arch::S390x, Os::Linux),
         Target::new(Arch::Ppc64le, Os::Linux),
         Target::new(Arch::Ppc64, Os::Linux),
         Target::new(Arch::Aarch64, Os::Macos),

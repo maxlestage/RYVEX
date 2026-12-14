@@ -259,7 +259,9 @@ impl Backend for S390x {
     }
 
     /// The object has, after the data of the module, the unwinding tables
-    /// of its functions (see [`ryvex_codegen::unwind`]).
+    /// of its functions (see [`ryvex_codegen::unwind`]), and after its
+    /// functions those of [`ryvex_codegen::s390x_quad`] it calls, for the
+    /// `long double` of C.
     ///
     /// Position-independent code ([`ryvex_codegen::pic`]) reads the address
     /// of each symbol that another module may define from the global offset
@@ -278,6 +280,9 @@ impl Backend for S390x {
             .unzip();
         let mut data = module.data.clone();
         data.extend(ryvex_codegen::unwind::tables(Arch::S390x, &functions, &unwind)?);
+        // The functions of the binary128 `long double` the module calls.
+        let mut functions = functions;
+        functions.extend(ryvex_codegen::s390x_quad::functions(module));
         Ok(Object { arch: Arch::S390x, os: ryvex_codegen::Os::Linux, functions, data })
     }
 }

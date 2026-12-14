@@ -511,6 +511,7 @@ const MACROS: &[&str] = &[
     "__s390__",
     "__s390x__",
     "__zarch__",
+    "__LONG_DOUBLE_128__",
     "__BIG_ENDIAN__",
     "_BIG_ENDIAN",
     "__sparc__",
@@ -527,8 +528,8 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
     // PowerPC has the macro of the byte order with GCC too.
     let little = target.arch.byte_order() == ryvex_ir::ByteOrder::Little && target.arch != Arch::Ppc64le;
     // Big-endian PowerPC64 is checked with the `long double` of musl; RISC-V
-    // 64 and 32, LoongArch64, MIPS64, SPARC64 and AArch64 have the binary128
-    // of clang, x86-64 and i686 its 80-bit type of x87.
+    // 64 and 32, LoongArch64, MIPS64, SPARC64, AArch64 and s390x have the
+    // binary128 of clang, x86-64 and i686 its 80-bit type of x87.
     let double = target.arch == Arch::Ppc64
         || linux
             && matches!(
@@ -542,6 +543,7 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
                     | Arch::Riscv32
                     | Arch::X86_64
                     | Arch::I686
+                    | Arch::S390x
             );
     const FAST16: [&str; 7] = [
         "sizeof(int_fast16_t)",
@@ -563,8 +565,8 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
                 "__SIZEOF_LONG_DOUBLE__",
                 "__LDBL_MANT_DIG__",
             ][..],
-            "long double is the double of the machine, not the 80-bit type of x87 (macOS on x86-64), the 128-bit \
-             one of s390x, or the double-double of PowerPC64",
+            "long double is the double of the machine, not the 80-bit type of x87 (macOS on x86-64) or the \
+             double-double of PowerPC64",
         ),
         (
             !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::Ppc64le && !double,
@@ -572,9 +574,14 @@ fn deviation(target: Target, probe: &str) -> Option<&'static str> {
             "the same, where the double-double of PowerPC64 has the exponents of a double",
         ),
         (
-            !windows && target != Target::new(Arch::Aarch64, Os::Macos) && target.arch != Arch::S390x && !double,
+            target.arch == Arch::Ppc64le,
+            &["defined(__LONG_DOUBLE_128__)"][..],
+            "the same: the macro of clang for the double-double of PowerPC64",
+        ),
+        (
+            !windows && target != Target::new(Arch::Aarch64, Os::Macos) && !double,
             &["_Alignof(max_align_t)", "_Alignof(long double)"][..],
-            "the same, where the 128-bit type is aligned on 16 bytes (on 8 on s390x)",
+            "the same, where the 128-bit type is aligned on 16 bytes",
         ),
         (
             linux || windows,

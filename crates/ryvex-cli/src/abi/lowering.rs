@@ -329,7 +329,8 @@ fn function(ir: &str, name: &str) -> Option<(LType, String, Vec<Param>)> {
 /// registers on RISC-V 64 and LoongArch, and whole in a vector register on
 /// AArch64, which ryvex-c gives as two `f64` (a homogeneous aggregate of
 /// them too, an array of `fp128` in the IR); on RISC-V 32 by the address
-/// of a copy, and a result through a hidden address. The 80 bits of x87
+/// of a copy, and a result through a hidden address; on s390x clang's IR
+/// itself has the address of a copy, and a result in memory (`sret`). The 80 bits of x87
 /// are one `x86_fp80`, which the backend puts on the stack, and returns in
 /// st0. A vector the IR keeps a vector is in a vector register on x86-64
 /// and AArch64 (ryvex-c gives one of 16 bytes as two `f64`), and passed by
@@ -396,7 +397,11 @@ pub fn clang_shapes(ir: &str, sig: &Signature, types: &Types, conv: Conv) -> Opt
             [] => Shape::Nothing,
             [p] if p.ty == LType::Ptr && p.attributes.contains("byval(") => Shape::StackCopy,
             _ if i386 && c.is_record() => Shape::StackCopy,
-            [p] if p.ty == LType::Ptr && (c.is_record() || c.is_int128() || c.is_vector()) => Shape::Reference,
+            // s390x: clang's IR has the address of a copy of a `long
+            // double` too.
+            [p] if p.ty == LType::Ptr && (c.is_record() || c.is_int128() || c.is_vector() || types.is_quad(c)) => {
+                Shape::Reference
+            }
             // A vector the IR keeps a vector: in a vector register, which
             // ryvex-c gives as the `f64` of each doubleword.
             [p] if c.is_vector() && in_vector_register(&p.ty, conv) => vector_values(&p.ty, &named),

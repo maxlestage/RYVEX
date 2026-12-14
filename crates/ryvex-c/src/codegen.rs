@@ -19,8 +19,12 @@
 //! comparisons and its conversions call the functions clang calls for them,
 //! which the program is linked with as clang's: those of libgcc
 //! (`__addtf3`, `__lttf2`, `__extenddftf2`, `__fixtfdi`, `__floattitf`...),
-//! and on SPARC64 the `_Qp_` functions of the C library. Its constants are
-//! converted exactly ([`crate::quad`]).
+//! and on SPARC64 the `_Qp_` functions of the C library. libgcc has none
+//! on s390x, whose processor computes with the type: there they are calls
+//! of the functions the backend adds to the module
+//! ([`ryvex_codegen::s390x_quad`]), but the conversions with `__int128`
+//! (libgcc's `__fixtfti`...). Its constants are converted exactly
+//! ([`crate::quad`]).
 //!
 //! The 80-bit `long double` of x87 (x86-64 and i686 Linux, [`Types::x87`])
 //! is two values too: the significand and the sign with the exponent. Its
@@ -48,6 +52,7 @@ use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
 use crate::types::{FuncType, Type, Types, promote};
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
+use ryvex_codegen::s390x_quad::Op as S390xQuad;
 use ryvex_codegen::x87::Op as X87;
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
@@ -1113,7 +1118,10 @@ impl<'a> FnGen<'a> {
     // address given first, as any value of more than 8 bytes; and on
     // SPARC64 those of its C library for the arithmetic, the comparisons and
     // the conversions of 64 bits or less (`_Qp_add`...), which take
-    // addresses too.
+    // addresses too. On s390x, those of the backend
+    // ([`ryvex_codegen::s390x_quad`]) in the place of libgcc's, by address
+    // too, and those of libgcc for `__int128`, which take and give both
+    // types by address, as the convention passes them.
 
     /// Whether the functions of libgcc have a `long double` in float
     /// registers (MIPS, SPARC64, AArch64).
@@ -1121,16 +1129,25 @@ impl<'a> FnGen<'a> {
         matches!(self.conv, Conv::N64 | Conv::V9 | Conv::Aapcs64)
     }
 
-    /// SPARC64 (the functions of the C library) and RISC-V 32 (those of
-    /// libgcc): a `long double` by address.
+    /// SPARC64 (the functions of the C library), RISC-V 32 (those of
+    /// libgcc) and s390x (those of the backend): a `long double` by
+    /// address.
     fn quad_by_address(&self) -> bool {
-        matches!(self.conv, Conv::V9 | Conv::Ilp32d)
+        matches!(self.conv, Conv::V9 | Conv::Ilp32d | Conv::S390x)
     }
 
     /// The function of the library for an operation by address: that of
-    /// the C library of SPARC64, else that of libgcc.
+    /// the C library of SPARC64, that of the backend of s390x, else that
+    /// of libgcc.
     fn by_address_name<'n>(&self, lib: &'n str, qp: &'n str) -> &'n str {
-        if self.conv == Conv::V9 { qp } else { lib }
+        match self.conv {
+            Conv::V9 => qp,
+            Conv::S390x => match S390xQuad::of_libgcc(lib) {
+                Some(op) => op.name(),
+                None => lib,
+            },
+            _ => lib,
+        }
     }
 
     /// A call by name of a function of the compiler's library, with the
@@ -1188,13 +1205,15 @@ impl<'a> FnGen<'a> {
     }
 
     /// Calls a function that writes a `long double` at the address it is
-    /// given first: of the C library of SPARC64, of libgcc on RISC-V 32.
+    /// given first: of the C library of SPARC64, of libgcc on RISC-V 32, of
+    /// the backend on s390x; there, libgcc's for `__int128`, which write
+    /// one or the other type.
     fn call_qp_giving(&mut self, name: &str, mut args: Vec<Value>) -> Pair {
         let out = self.slot(16, 16);
         args.insert(0, out);
         // libgcc's is the address of the result of C (sret), which a
         // definition of C gives back.
-        let sret = self.conv == Conv::Ilp32d;
+        let sret = self.conv == Conv::Ilp32d || self.conv == Conv::S390x && S390xQuad::of_name(name).is_none();
         self.push(Inst::Call(name.into(), args, sret), sret.then_some(T::Ptr));
         self.load_wide(LV { base: out, off: 0, bits: None, volatile: false })
     }
@@ -1230,10 +1249,14 @@ impl<'a> FnGen<'a> {
     /// A comparison of two `long double` of 128 bits, as an `i8`: false for
     /// a NaN but with `!=`.
     fn quad_compare(&mut self, op: ast::BinOp, x: Pair, y: Pair) -> Value {
-        if self.types.x87 {
+        if self.types.x87 || self.conv == Conv::S390x {
             // 0 when equal, 1 below, 2 above, 3 unordered.
             let (a, b) = (self.spill(x), self.spill(y));
-            let r = self.x87_call(X87::Cmp, vec![a, b], Some(T::I32));
+            let r = if self.types.x87 {
+                self.x87_call(X87::Cmp, vec![a, b], Some(T::I32))
+            } else {
+                self.push(Inst::Call(S390xQuad::Cmp.name().into(), vec![a, b], false), Some(T::I32))
+            };
             let (r, cond, k) = match op {
                 ast::BinOp::Eq => (r, ICond::Eq, 0),
                 ast::BinOp::Ne => (r, ICond::Ne, 0),
@@ -1381,6 +1404,11 @@ impl<'a> FnGen<'a> {
             if from.is_int128() {
                 let p = self.as_wide(v, loc)?;
                 let name = if from.is_signed() { "__floattitf" } else { "__floatuntitf" };
+                if self.conv == Conv::S390x {
+                    // Both by address.
+                    let a = self.spill(p);
+                    return Ok(RV::Wide(self.call_qp_giving(name, vec![a])));
+                }
                 let args = self.memory_words(p).to_vec();
                 return Ok(RV::Wide(self.call_quad(name, args, &[])));
             }
@@ -1424,6 +1452,12 @@ impl<'a> FnGen<'a> {
         }
         if to.is_int128() {
             let name = if to.is_signed() { "__fixtfti" } else { "__fixunstfti" };
+            if self.conv == Conv::S390x {
+                // Both by address: the `__int128` written at the address
+                // given first.
+                let a = self.spill(p);
+                return Ok(RV::Wide(self.call_qp_giving(name, vec![a])));
+            }
             let args = self.quad_args(p);
             return Ok(RV::Wide(self.call_giving_int128(name, args, &[0])));
         }
