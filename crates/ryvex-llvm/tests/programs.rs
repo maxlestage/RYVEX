@@ -151,8 +151,10 @@ fn check_native(lang: &Lang, src: &Path, level: &str, dir: &TempDir) -> Result<S
     if interpretable(&plain) {
         let main = plain.function("main").ok_or("no main")?;
         let args: Vec<u64> = if main.params.is_empty() { vec![] } else { vec![1, 0] };
-        // Deep recursion in the interpreter needs a large stack.
-        let m = plain.clone();
+        // Deep recursion in the interpreter needs a large stack. It has no
+        // C library: `main` calls the static constructors.
+        let mut m = plain.clone();
+        ryvex_llvm::translate::structors_in_main(&mut m).map_err(|e| e.to_string())?;
         let got = std::thread::Builder::new()
             .stack_size(1 << 30)
             .spawn(move || interp::run(&m, "main", &args, 500_000_000))
@@ -233,6 +235,65 @@ fn run_all(lang: &Lang, dir_name: &str, ext: &str, arch: Arch) {
         }
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Constructors and destructors of several priorities, the program
+/// `windows/c/constructors.c` of ryvex-c in two halves: each from clang's
+/// IR (at -O0 and -O2) imported by RYVEX or compiled by clang (-O2), in
+/// every combination, linked by `cc` (GNU ld) and by `ld.lld`: they print
+/// what clang's program prints, the importer writing the sections of each
+/// priority as clang does (`.init_array.101`, `.fini_array.300`).
+#[test]
+fn constructors_and_destructors_mixed_with_objects_of_clang() {
+    if !works(C.compiler, &["--version"]) || !works("cc", &["--version"]) {
+        eprintln!("clang or cc is missing: skipped");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/windows/c/constructors.c");
+    let src = src.to_str().unwrap();
+    let dir = TempDir::new("structors");
+    let mut linkers = vec![vec!["cc", "-no-pie"]];
+    if works("ld.lld", &["--version"]) {
+        linkers.push(vec!["clang", "-fuse-ld=lld", "-no-pie"]);
+    }
+    let link = |objects: [&Path; 2], name: &str| -> Vec<(String, i32)> {
+        let objects = objects.map(|o| o.to_str().unwrap());
+        let runs = linkers.iter().enumerate().map(|(i, linker)| {
+            let exe = dir.path(&format!("{name}-{i}"));
+            let args: Vec<&str> =
+                linker[1..].iter().copied().chain(objects).chain(["-o", exe.to_str().unwrap()]).collect();
+            run_tool(linker[0], &args).unwrap();
+            run_exe(&exe).unwrap()
+        });
+        runs.collect()
+    };
+    let halves = ["-DFIRST", "-DSECOND"];
+    let by_clang = halves.map(|half| {
+        let o = dir.path(&format!("clang{half}.o"));
+        run_tool(C.compiler, &["-O2", "-c", half, src, "-o", o.to_str().unwrap()]).unwrap();
+        o
+    });
+    let want = link([&by_clang[0], &by_clang[1]], "clang");
+    assert!(want.iter().all(|w| *w == want[0]) && want[0].1 == 0, "{want:?}");
+    assert_eq!(want[0].0.lines().count(), 13, "{}", want[0].0);
+    for level in ["-O0", "-O2"] {
+        let by_ryvex = halves.map(|half| {
+            let ll = dir.path(&format!("ryvex{half}{level}.ll"));
+            run_tool(C.compiler, &[level, "-S", "-emit-llvm", half, src, "-o", ll.to_str().unwrap()]).unwrap();
+            let (m, _) = import(&std::fs::read_to_string(&ll).unwrap(), ryvex_llvm::Arch::X86_64).unwrap();
+            let obj = ryvex_x64::X64.compile(&m).unwrap();
+            let o = ll.with_extension("o");
+            std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).unwrap()).unwrap();
+            o
+        });
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, half: usize| if ryvex { &by_ryvex[half] } else { &by_clang[half] };
+            let name = format!("{level}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            for (got, linker) in link([pick(a, 0), pick(b, 1)], &name).iter().zip(&linkers) {
+                assert_eq!(*got, want[0], "{name}, linked by {}", linker.join(" "));
+            }
+        }
+    }
 }
 
 /// `tests/linked/main.c`, imported, linked with `library.c` compiled by

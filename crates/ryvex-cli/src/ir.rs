@@ -360,7 +360,10 @@ fn read_llvm(path: &str, target: Target) -> Result<ryvex_llvm::Imported, String>
 /// Reads and verifies a module; LLVM IR is imported for `target`, and
 /// WebAssembly in the byte order of its architecture: the memory of a module
 /// is little-endian everywhere. The data of a Java program is written in the
-/// byte order of the target.
+/// byte order of the target. What runs the module of LLVM IR has no C
+/// library: its `main` calls its static constructors and destructors
+/// ([`ryvex_llvm::translate::structors_in_main`]); `ryvex ir build` keeps
+/// them in their sections for the C library.
 pub(crate) fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, String> {
     let arch = target.arch;
     refuse_import(path, arch)?;
@@ -372,7 +375,9 @@ pub(crate) fn read_for(path: &str, target: Target) -> Result<ryvex_ir::Module, S
         return read_java(path, arch.byte_order());
     }
     if is_llvm(path) {
-        return Ok(read_llvm(path, target)?.module);
+        let mut m = read_llvm(path, target)?.module;
+        ryvex_llvm::translate::structors_in_main(&mut m).map_err(|e| format!("{path}: {e}"))?;
+        return Ok(m);
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
     let m = ryvex_ir::parse::module_jobs(&text, ryvex_opt::jobs()).map_err(|e| format!("{path}: {e}"))?;
@@ -865,6 +870,9 @@ fn predict(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     }
     let m = if file.ends_with(".wasm") && target.arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(false, target.arch, target.os))?
+    } else if is_llvm(file) {
+        // As `ryvex ir build` reads it.
+        read_llvm(file, target)?.module
     } else {
         read_for(file, target)?
     };

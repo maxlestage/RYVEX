@@ -183,30 +183,84 @@ pub fn generate_with_marks(unit: &Unit, conv: Conv, marks: DebugMarks) -> Result
         module.functions.push(fg.func);
     }
     module.data.extend(extra);
-    // The constructors and destructors: their addresses, in the sections
-    // the C library reads.
-    let pointer = unit.types.pointer_size();
-    for (i, (sym, fini)) in unit.inits.iter().enumerate() {
-        let section = if *fini { ".fini_array" } else { ".init_array" };
-        module.data.push(Data {
-            name: format!("{section}.{i}"),
-            linkage: Linkage::Local,
-            writable: true,
-            align: pointer as u32,
-            bytes: vec![0; pointer as usize],
-            zeros: 0,
-            section: Some(section.to_string()),
-            relocs: vec![ryvex_ir::Reloc {
-                offset: 0,
-                symbol: sym.to_string(),
-                addend: 0,
-                form: if pointer == 8 { ryvex_ir::RelocForm::Abs64 } else { ryvex_ir::RelocForm::Abs32 },
-            }],
-        });
-    }
+    structors(unit, &mut module);
     module.functions.extend(accesses.iter().map(|a| a.function()));
     module.functions.extend(helpers.iter().map(|h| h.function(&helper_name(*h), helper_name)));
     Ok((module, variadic.into_iter().collect(), lines))
+}
+
+/// The constructors and destructors of a unit: their addresses, in the
+/// sections the C library of the system reads them from, as clang writes
+/// them (see [`ast::Structor`]).
+fn structors(unit: &Unit, module: &mut Module) {
+    let pointer = unit.types.pointer_size();
+    let address = |name: String, section: &str, symbol: &str| Data {
+        name,
+        linkage: Linkage::Local,
+        // The loader writes the addresses (on Windows before the program
+        // runs, in a section the image keeps read-only).
+        writable: unit.os != Os::Windows,
+        align: pointer as u32,
+        bytes: vec![0; pointer as usize],
+        zeros: 0,
+        section: Some(section.to_string()),
+        relocs: vec![Reloc {
+            offset: 0,
+            symbol: symbol.to_string(),
+            addend: 0,
+            form: if pointer == 8 { ryvex_ir::RelocForm::Abs64 } else { ryvex_ir::RelocForm::Abs32 },
+        }],
+    };
+    match unit.os {
+        Os::Linux => {
+            for (i, init) in unit.inits.iter().enumerate() {
+                let section = ryvex_codegen::elf::structor_section(init.fini, init.priority);
+                module.data.push(address(format!("__ryvex_init.{i}"), &section, &init.symbol));
+            }
+        }
+        Os::Windows => {
+            for (i, init) in unit.inits.iter().enumerate() {
+                let section = ryvex_codegen::coff::structor_section(init.fini, init.priority);
+                module.data.push(address(format!("{section}.{i}"), &section, &init.symbol));
+            }
+        }
+        Os::Macos => {
+            // By priority, the constructors of one in their order, then a
+            // function that gives its destructors to `__cxa_atexit` in
+            // theirs: the C library calls them in the other order when
+            // the program ends, after those of the higher priorities.
+            let mut priorities: Vec<u16> = unit.inits.iter().map(|i| i.priority).collect();
+            priorities.sort_unstable();
+            priorities.dedup();
+            let mut n = 0;
+            let mut push = |module: &mut Module, symbol: &str| {
+                module.data.push(address(format!("__ryvex_init.{n}"), ryvex_codegen::macho::MOD_INIT_FUNC, symbol));
+                n += 1;
+            };
+            for priority in priorities {
+                let of = |fini: bool| unit.inits.iter().filter(move |i| i.priority == priority && i.fini == fini);
+                for init in of(false) {
+                    push(module, &init.symbol);
+                }
+                if of(true).next().is_none() {
+                    continue;
+                }
+                let name = format!("__ryvex_fini.{priority}");
+                let mut f = Function::new(&name, vec![], None);
+                f.linkage = Linkage::Local;
+                let mut b = ryvex_ir::Builder::new(&mut f);
+                for fini in of(true) {
+                    let (function, null, image) =
+                        (b.addr(fini.symbol.to_string()), b.iconst(T::I64, 0), b.addr("__dso_handle"));
+                    let null = b.cast(CastOp::Bitcast, null, T::Ptr);
+                    b.call("__cxa_atexit", vec![function, null, image], Some(T::I32));
+                }
+                b.ret(None);
+                module.functions.push(f);
+                push(module, &name);
+            }
+        }
+    }
 }
 
 /// The `n` bytes of the low end of an integer in the memory of the target.

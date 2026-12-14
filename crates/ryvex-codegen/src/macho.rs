@@ -17,6 +17,11 @@
 //! entry of the global offset table of a symbol (`gotrel`) is a relocation
 //! of its own (`X86_64_RELOC_GOT`, `ARM64_RELOC_POINTER_TO_GOT`).
 //!
+//! The addresses of the constructors are data objects in
+//! [`MOD_INIT_FUNC`], of the type `S_MOD_INIT_FUNC_POINTERS`, without
+//! symbols, each address an `UNSIGNED` relocation that names its function,
+//! as clang writes them.
+//!
 //! The unwinding tables ([`crate::macho_unwind`]) are data objects in the
 //! sections clang writes them to, with the types and attributes it gives
 //! them. The linker reads `__LD,__compact_unwind` entry by entry: the object
@@ -51,6 +56,13 @@ pub const MIN_MACOS: u32 = 11 << 16;
 pub const S_ZEROFILL: u32 = 0x1;
 /// A section the linker reads entry by entry (`__TEXT,__eh_frame`).
 pub const S_COALESCED: u32 = 0xb;
+/// A section of the addresses of the functions the loader calls before
+/// `main` (`__DATA,__mod_init_func`).
+pub const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9;
+/// The section of the addresses of the constructors of a program, as clang
+/// writes it: one address per function, called in their order. Its pieces
+/// carry no symbol.
+pub const MOD_INIT_FUNC: &str = "__DATA,__mod_init_func";
 /// The attributes clang gives `__TEXT,__eh_frame`: no table of contents of
 /// its symbols, which are dropped from an executable, and kept while what
 /// it describes is (`S_ATTR_NO_TOC`, `S_ATTR_STRIP_STATIC_SYMS`,
@@ -241,13 +253,22 @@ struct Defined<'a> {
 }
 
 /// The type and attributes of a section a data object names: those clang
-/// gives the sections of the unwinding tables, none for the others.
+/// gives the sections of the unwinding tables and of the constructors,
+/// none for the others.
 fn section_flags(segment: &str, name: &str) -> u32 {
     match (segment, name) {
         ("__TEXT", "__eh_frame") => S_COALESCED | EH_FRAME_ATTRIBUTES,
         ("__LD", "__compact_unwind") => S_ATTR_DEBUG,
+        ("__DATA", "__mod_init_func") => S_MOD_INIT_FUNC_POINTERS,
         _ => 0,
     }
+}
+
+/// Whether the symbol table leaves out the data objects of a section, as
+/// clang does: the table the linker reads entry by entry, and the addresses
+/// of constructors.
+fn without_symbols(segment: &str, name: &str) -> bool {
+    read_by_entries(segment, name) || (segment, name) == ("__DATA", "__mod_init_func")
 }
 
 /// Whether the linker reads a section entry by entry, the addresses of the
@@ -350,7 +371,7 @@ pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
             let got = r.form == ryvex_ir::RelocForm::GotRel32;
             sec.relocs.push(Pending { offset, kind, symbol: &r.symbol, addend, from, got });
         }
-        let named = !read_by_entries(sec.segment, sec.name);
+        let named = !without_symbols(sec.segment, sec.name);
         defined.push(Defined { name: &d.name, linkage: d.linkage, section, offset, size: d.size(), named });
     }
 
@@ -1243,6 +1264,46 @@ mod tests {
                 "{}",
                 arch.name()
             );
+        }
+    }
+
+    /// The addresses of constructors: a section of the type of
+    /// `__mod_init_func`, aligned to 8 bytes, without symbols, each address
+    /// an external `UNSIGNED` relocation of 8 bytes that names its
+    /// function, as clang writes them, on both architectures.
+    #[test]
+    fn constructors_in_mod_init_func() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            let ret = if arch == Arch::Aarch64 { words(&[RET]) } else { vec![0xc3] };
+            let pointer = |name: &str, target: &str| {
+                let reloc = Reloc { offset: 0, symbol: target.into(), addend: 0, form: ryvex_ir::RelocForm::Abs64 };
+                Data { section: Some(MOD_INIT_FUNC.into()), ..data(name, Linkage::Local, true, &[0; 8], vec![reloc]) }
+            };
+            let object = Object {
+                arch,
+                os: Os::Macos,
+                functions: vec![
+                    function("first", Linkage::Local, ret.clone(), vec![]),
+                    function("second", Linkage::Export, ret, vec![]),
+                ],
+                data: vec![pointer("init.0", "first"), pointer("init.1", "second")],
+            };
+            let info = read(&write_object(&object).unwrap()).unwrap();
+            let s = info.sections.iter().find(|s| s.name == "__mod_init_func").unwrap();
+            assert_eq!((s.segment.as_str(), s.size, s.align, s.flags), ("__DATA", 16, 8, S_MOD_INIT_FUNC_POINTERS));
+            let names: Vec<&str> = info.symbols.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["_first", "_second"]);
+            let unsigned = if arch == Arch::Aarch64 { ARM64_RELOC_UNSIGNED } else { X86_64_RELOC_UNSIGNED };
+            let entry = |address, symbol| RelocInfo {
+                address,
+                symbol,
+                pcrel: false,
+                length: 3,
+                external: true,
+                kind: unsigned,
+            };
+            assert_eq!(s.relocs, [entry(8, 1), entry(0, 0)]);
+            assert_eq!(info.flags, MH_SUBSECTIONS_VIA_SYMBOLS);
         }
     }
 }

@@ -30,8 +30,19 @@
 //! of the program (`__getmainargs`), calls `main`, and leaves with `exit`,
 //! which runs the functions `atexit` was given and writes what the streams
 //! still hold.
+//!
+//! A program with constructors or destructors (`__attribute__((constructor))`
+//! of C, `llvm.global_ctors` of LLVM IR) has their addresses in the pieces
+//! of `.CRT$XC...` and `.CRT$XT...` ([`coff::structor_section`]), which the
+//! linker sorts by name. The entry of such a program does with them what
+//! the start-up code of the C library of Microsoft does: it puts marks
+//! before and after each table (`.CRT$XCA` and `.CRT$XCZ`, `.CRT$XTA` and
+//! `.CRT$XTZ`), gives `atexit` a function that calls the destructors before
+//! anything else is given it, so that they run after the functions given
+//! later, then calls the constructors (`_initterm`, which skips the null
+//! addresses of the marks), then `main`.
 
-use crate::{Error, Object, Result, pe, windows};
+use crate::{Error, Object, Result, coff, pe, windows};
 use ryvex_ir::{Linkage, Module, Type, parse};
 
 /// The name of the library.
@@ -39,6 +50,55 @@ pub const DLL: &str = "msvcrt.dll";
 
 /// The name of the entry [`add_start`] adds to a module.
 pub const START: &str = "__ryvex_start";
+
+/// The marks [`add_tables`] puts around the tables of constructors and
+/// destructors: the name of each, and its section.
+const MARKS: [(&str, &str); 4] = [
+    ("__ryvex_xc_a", ".CRT$XCA"),
+    ("__ryvex_xc_z", ".CRT$XCZ"),
+    ("__ryvex_xt_a", ".CRT$XTA"),
+    ("__ryvex_xt_z", ".CRT$XTZ"),
+];
+
+/// The function [`add_tables`] adds, which calls the destructors.
+const TERMINATORS: &str = "__ryvex_terminators";
+
+/// Whether a module has constructors or destructors: addresses in the
+/// sections the C library of Windows reads them from.
+pub fn has_structors(m: &Module) -> bool {
+    m.data.iter().any(|d| d.section.as_deref().is_some_and(coff::is_structor_section))
+}
+
+/// Puts the marks around the tables of constructors and destructors in a
+/// module, and the function that calls the destructors: the entry
+/// [`add_start`] then adds to that module calls them, those of every object
+/// linked with it. [`add_start`] does it itself when the module has
+/// constructors or destructors; a program of several objects calls this
+/// for the module of `main` when another one has them. Done once.
+pub fn add_tables(m: &mut Module) -> Result<()> {
+    if m.data.iter().any(|d| d.name == MARKS[0].0) {
+        return Ok(());
+    }
+    for (name, section) in MARKS {
+        m.data.push(ryvex_ir::Data {
+            name: name.into(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 8,
+            bytes: vec![0; 8],
+            zeros: 0,
+            section: Some(section.into()),
+            relocs: vec![],
+        });
+    }
+    let text = format!(
+        "fn @{TERMINATORS}() {{\nb0:\n  v0:ptr = addr @{}\n  v1:ptr = addr @{}\n  call @_initterm(v0, v1)\n  ret\n}}\n",
+        MARKS[2].0, MARKS[3].0
+    );
+    let f = parse::function(&text).map_err(|e| Error(format!("the destructors of the program: {e}")))?;
+    m.functions.push(f);
+    Ok(())
+}
 
 /// The functions `msvcrt.dll` exports.
 pub fn functions() -> impl Iterator<Item = &'static str> {
@@ -78,6 +138,19 @@ pub fn add_start(m: &mut Module) -> Result<()> {
         Some(Type::I32) => format!("  v11:i32 = call @main({arguments})"),
         Some(_) => return Err(Error("main returns int or nothing".into())),
     };
+    if has_structors(m) {
+        add_tables(m)?;
+    }
+    // The destructors after what `atexit` is given later; the constructors.
+    let structors = if m.data.iter().any(|d| d.name == MARKS[0].0) {
+        format!(
+            "  v14:ptr = addr @{TERMINATORS}\n  v15:i32 = call @atexit(v14)\n  v16:ptr = addr @{}\n  \
+             v17:ptr = addr @{}\n  call @_initterm(v16, v17)\n",
+            MARKS[0].0, MARKS[1].0
+        )
+    } else {
+        String::new()
+    };
     // `_set_output_format(1)` is `_TWO_DIGIT_EXPONENT`. The last argument of
     // `__getmainargs` is a structure of one `int`: the mode in which files
     // are opened, 0 for the one the library has.
@@ -99,7 +172,7 @@ b0:
   v12:i32 = iconst 1
   v13:i32 = call @_set_output_format(v12)
   v7:i32 = call @__getmainargs(v0, v1, v2, v4, v3)
-  v8:i32 = load v0
+{structors}  v8:i32 = load v0
   v9:ptr = load v1
   v10:ptr = load v2
 {call}
@@ -306,5 +379,48 @@ mod tests {
         assert!(add_start(&mut m).is_err());
         let mut m = parse::module("export fn @f() {\nb0:\n  ret\n}").unwrap();
         assert!(add_start(&mut m).is_err());
+    }
+
+    /// With constructors or destructors, the entry puts the marks around
+    /// their tables, gives `atexit` the function that calls the destructors,
+    /// then calls the constructors, before `main`; without, it does none of
+    /// that.
+    #[test]
+    fn the_entry_runs_the_tables_of_constructors() {
+        let main = "export fn @main() -> i32 {\nb0:\n  v0:i32 = iconst 0\n  ret v0\n}\nfn @init() {\nb0:\n  ret\n}";
+        let mut plain = parse::module(main).unwrap();
+        add_start(&mut plain).unwrap();
+        let text = plain.to_string();
+        assert!(!text.contains("_initterm") && !text.contains("atexit"), "{text}");
+        assert!(!has_structors(&plain));
+
+        let mut m = parse::module(main).unwrap();
+        m.data.push(ryvex_ir::Data {
+            name: "init.0".into(),
+            linkage: Linkage::Local,
+            writable: false,
+            align: 8,
+            bytes: vec![0; 8],
+            zeros: 0,
+            section: Some(coff::structor_section(false, 101)),
+            relocs: vec![ryvex_ir::Reloc {
+                offset: 0,
+                symbol: "init".into(),
+                addend: 0,
+                form: ryvex_ir::RelocForm::Abs64,
+            }],
+        });
+        assert!(has_structors(&m));
+        add_start(&mut m).unwrap();
+        verify::module(&m).unwrap();
+        let sections: Vec<&str> = m.data.iter().filter_map(|d| d.section.as_deref()).collect();
+        assert_eq!(sections, [".CRT$XCA00101", ".CRT$XCA", ".CRT$XCZ", ".CRT$XTA", ".CRT$XTZ"]);
+        let start = m.function(START).unwrap().to_string();
+        let at = |what: &str| start.find(what).unwrap_or_else(|| panic!("no {what} in {start}"));
+        assert!(at("call @atexit(") < at("call @_initterm(") && at("call @_initterm(") < at("call @main("));
+        assert!(m.function(TERMINATORS).unwrap().to_string().contains("call @_initterm("));
+        // Once only.
+        add_tables(&mut m).unwrap();
+        assert_eq!(m.data.len(), 5);
     }
 }

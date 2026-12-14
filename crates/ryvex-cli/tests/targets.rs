@@ -511,3 +511,58 @@ b0:
     assert!(!text.contains("4294967296"), "{text}");
     llvm_ir_and_other_languages(&dir.0, "armv7-unknown-linux-gnueabihf", "armv7");
 }
+
+/// The static constructors and destructors of LLVM IR for Linux: `ryvex ir
+/// build` keeps their addresses in the sections of their priorities, where
+/// the C library finds them, as clang writes them (`.init_array.101`,
+/// `.fini_array.300`); what runs the module without a C library (`run`,
+/// the JIT) gets a `main` that calls them.
+#[test]
+fn llvm_ir_constructors_for_linux() {
+    let dir = TempDir::new("llvm-structors");
+    let text = r#"target triple = "x86_64-unknown-linux-gnu"
+@x = internal global i32 0
+@llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @two, ptr null }, { i32, ptr, ptr } { i32 101, ptr @one, ptr null }]
+@llvm.global_dtors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 300, ptr @end, ptr null }]
+define internal void @digit(i32 %d) {
+  %v = load i32, ptr @x
+  %t = mul i32 %v, 10
+  %n = add i32 %t, %d
+  store i32 %n, ptr @x
+  ret void
+}
+define internal void @one() {
+  call void @digit(i32 1)
+  ret void
+}
+define internal void @two() {
+  call void @digit(i32 2)
+  ret void
+}
+define internal void @end() {
+  store i32 0, ptr @x
+  ret void
+}
+define i32 @main() {
+  %v = load i32, ptr @x
+  ret i32 %v
+}
+"#;
+    std::fs::write(dir.0.join("s.ll"), text).unwrap();
+    for level in ["-O0", "-O2"] {
+        assert_eq!(ryvex(&dir.0, &["run", "s.ll", level]).1, Some(12), "run {level}");
+    }
+    let (printed, status) = ryvex(&dir.0, &["print", "s.ll"]);
+    assert_eq!(status, Some(0));
+    assert!(printed.contains("call @end()") && !printed.contains("init_array"), "{printed}");
+    build(&dir.0, &["s.ll", "--object", "-o", "s.o"]).unwrap();
+    let object = std::fs::read(dir.0.join("s.o")).unwrap();
+    for section in [".init_array.101\0", ".init_array\0", ".fini_array.300\0"] {
+        assert!(object.windows(section.len()).any(|w| w == section.as_bytes()), "{section}");
+    }
+    if std::env::consts::ARCH == "x86_64" && Command::new("cc").arg("--version").output().is_ok() {
+        let said = build(&dir.0, &["s.ll", "-o", "s"]).unwrap();
+        assert!(said.contains("linked by cc"), "{said}");
+        assert_eq!(execute(&dir.0, "s", "x86_64"), Some(12));
+    }
+}

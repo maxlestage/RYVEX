@@ -3,6 +3,7 @@
 
 use crate::diag::Loc;
 use crate::types::{Field, FuncType, Qualifiers, Type, Types};
+use ryvex_codegen::Os;
 use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -307,9 +308,26 @@ pub struct Unit {
     /// `false` for `default` (and `protected`). The others have the
     /// visibility of the command line (`-fvisibility=`).
     pub visibility: HashMap<Rc<str>, bool>,
-    /// The functions declared `__attribute__((constructor))` (`false`) or
-    /// `destructor` (`true`), by symbol: their addresses go to
-    /// `.init_array` or `.fini_array`, which the C library runs before
-    /// `main` and after it.
-    pub inits: Vec<(Rc<str>, bool)>,
+    /// The functions declared `__attribute__((constructor))` or
+    /// `destructor`, in the order of their declarations.
+    pub inits: Vec<Structor>,
+    /// The system of the target, whose C library runs the constructors and
+    /// destructors from its own sections.
+    pub os: Os,
+}
+
+/// A function declared `__attribute__((constructor))` or `destructor`, with
+/// its priority (65535 when it says none). Its address goes where the C
+/// library of the system finds it: `.init_array` or `.fini_array` on Linux,
+/// with the priority after a dot ([`ryvex_codegen::elf::structor_section`]);
+/// a section of `.CRT` that tells the priority on Windows
+/// ([`ryvex_codegen::coff::structor_section`]);
+/// `__DATA,__mod_init_func` on macOS, sorted by priority, where a
+/// destructor is given to `__cxa_atexit` by a constructor of its priority.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Structor {
+    pub symbol: Rc<str>,
+    /// A destructor.
+    pub fini: bool,
+    pub priority: u16,
 }

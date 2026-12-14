@@ -11,6 +11,9 @@
 //!   `llvm-readobj` reads in them is what it reads in clang's for the same
 //!   source, and `ld64.lld` links them with objects of clang, in both
 //!   orders, without a warning (see the support file of ryvex-codegen);
+//! - the constructors and destructors of several priorities: what an
+//!   object has in `__mod_init_func` is what clang's has, and `ld64.lld`
+//!   links them with objects of clang in the same order;
 //! - the C library through the headers RYVEX has for libSystem: the
 //!   programs of `tests/libc`, compiled with no directory of headers, link
 //!   for both architectures, and need from the library the symbols the same
@@ -493,4 +496,157 @@ fn programs_of_the_c_library_need_what_those_of_clang_need() {
         }
     }
     assert!(compared >= 2 * 17, "{compared} programs");
+}
+
+/// Constructors and destructors of several priorities, in two halves that
+/// can be compiled apart (`FIRST`, `SECOND`). Each constructor prints, so
+/// that clang does not run it when it compiles (`steps += 1` alone it
+/// would, and leave it out).
+const STRUCTORS: &str = "
+int printf(const char *, ...);
+#ifndef SECOND
+int steps;
+__attribute__((constructor)) static void first_default(void) { steps += printf(\"first\\n\"); }
+__attribute__((constructor(150))) static void first_150(void) { printf(\"150\\n\"); }
+__attribute__((constructor(400))) static void first_400(void) { steps += printf(\"400\\n\"); }
+__attribute__((destructor(300))) static void first_end_300(void) { printf(\"end 300\\n\"); }
+__attribute__((destructor)) static void first_end(void) { printf(\"end %d\\n\", steps); }
+__attribute__((destructor)) static void first_end_too(void) { printf(\"end too\\n\"); }
+int main(void) { return steps; }
+#endif
+#ifndef FIRST
+extern int steps;
+__attribute__((constructor(101))) static void second_101(void) { steps += printf(\"101\\n\"); }
+__attribute__((constructor)) void second_default(void) { steps += printf(\"second\\n\"); }
+__attribute__((constructor(300))) static void second_300(void) { printf(\"300\\n\"); }
+__attribute__((destructor(300))) static void second_end_300(void) { printf(\"second end 300\\n\"); }
+__attribute__((destructor(65535))) void second_end(void) { printf(\"second end\\n\"); }
+#endif
+";
+
+/// The functions an object of clang or of ryvex-c has in
+/// `__DATA,__mod_init_func`, in their order, and for each function that
+/// gives destructors to `__cxa_atexit`, the symbols its code names, sorted.
+/// The names of those functions are made the same: `init.N` for the
+/// priority `N` (`___GLOBAL_init_N` of clang, `___ryvex_fini.N` of RYVEX).
+type Constructors = (Vec<String>, Vec<(String, Vec<String>)>);
+
+fn constructors(file: &[u8]) -> Constructors {
+    let info = macho::read(file).unwrap();
+    let same = |name: &str| match name.strip_prefix("___GLOBAL_init_").or_else(|| name.strip_prefix("___ryvex_fini.")) {
+        Some(priority) => format!("init.{priority}"),
+        None => name.to_string(),
+    };
+    let section = info.sections.iter().find(|s| s.name == "__mod_init_func").expect("__mod_init_func");
+    assert_eq!(
+        (section.segment.as_str(), section.flags, section.align),
+        ("__DATA", macho::S_MOD_INIT_FUNC_POINTERS, 8)
+    );
+    let mut relocs = section.relocs.clone();
+    relocs.sort_by_key(|r| r.address);
+    assert_eq!(section.size, 8 * relocs.len() as u64);
+    let mut table = vec![];
+    for (i, r) in relocs.iter().enumerate() {
+        assert_eq!((r.address, r.length, r.pcrel, r.external), (8 * i as u32, 3, false, true));
+        table.push(same(&info.symbols[r.symbol as usize].name));
+    }
+    // No symbol in the table but those clang's assembler gives the start of
+    // each section on arm64 (`ltmp1`).
+    let number = info.sections.iter().position(|s| s.name == "__mod_init_func").unwrap() as u8 + 1;
+    let named = info.symbols.iter().filter(|s| s.section == number && !s.name.starts_with("ltmp"));
+    assert_eq!(named.count(), 0, "a symbol in __mod_init_func");
+    let mut stubs = vec![];
+    for s in info.symbols.iter().filter(|s| same(&s.name).starts_with("init.")) {
+        let sec = &info.sections[s.section as usize - 1];
+        let end = info
+            .symbols
+            .iter()
+            .filter(|o| o.section == s.section && o.value > s.value)
+            .map(|o| o.value)
+            .min()
+            .unwrap_or(sec.addr + sec.size);
+        let mut names: Vec<String> = sec
+            .relocs
+            .iter()
+            .filter(|r| r.external && (s.value..end).contains(&(sec.addr + r.address as u64)))
+            .map(|r| info.symbols[r.symbol as usize].name.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        stubs.push((same(&s.name), names));
+    }
+    stubs.sort();
+    (table, stubs)
+}
+
+/// The constructors of an executable: the functions whose addresses are in
+/// its `__mod_init_func`, in their order, named as [`constructors`] names
+/// them.
+fn linked_constructors(exe: &support::Linked) -> Vec<String> {
+    let section = exe.info.sections.iter().find(|s| s.name == "__mod_init_func").expect("__mod_init_func");
+    assert_eq!(section.flags, macho::S_MOD_INIT_FUNC_POINTERS);
+    (0..section.size / 8)
+        .map(|i| {
+            let address = exe.u64(section.addr + 8 * i);
+            let s = exe.info.symbols.iter().find(|s| s.is_defined() && s.value == address);
+            let name = s.unwrap_or_else(|| panic!("no function at {address:#x}")).name.clone();
+            match name.strip_prefix("___GLOBAL_init_").or_else(|| name.strip_prefix("___ryvex_fini.")) {
+                Some(priority) => format!("init.{priority}"),
+                None => name,
+            }
+        })
+        .collect()
+}
+
+/// Constructors and destructors for macOS, on both architectures: the
+/// object of ryvex-c has in `__mod_init_func` what clang's has for the
+/// same source (the type of the section, its alignment, no symbol, one
+/// `UNSIGNED` relocation of 8 bytes per function, in the order of the
+/// priorities, the constructors of a priority followed by a function that
+/// gives its destructors to `__cxa_atexit`, which names the same
+/// symbols); `ld64.lld` links the two halves, each by ryvex-c or by clang,
+/// with `___cxa_atexit` from libSystem and `___dso_handle` its own, and the
+/// executable calls the same functions in the same order. Nothing runs it.
+#[test]
+fn constructors_and_destructors_for_macos() {
+    if !have("clang") || !support::have_linker() {
+        return;
+    }
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let dir = TempDir::new(&format!("c-structors-{}", arch.name()));
+        let halves = ["#define FIRST\n", "#define SECOND\n"].map(|d| format!("{d}{STRUCTORS}"));
+        let by_clang = [0, 1].map(|i| support::clang(&dir, arch, &format!("clang{i}"), &halves[i]));
+        let whole = constructors(&support::clang(&dir, arch, "clang", STRUCTORS));
+        assert_eq!((whole.0.len(), whole.1.len()), (8, 2), "{whole:?}");
+        let clang_halves = by_clang.clone().map(|o| constructors(&o));
+        let want = support::Linked::new(ryvex_codegen::ld64::link_executable(arch, &by_clang).unwrap());
+        let want = linked_constructors(&want);
+        let tables: Vec<String> = clang_halves.iter().flat_map(|h| h.0.clone()).collect();
+        assert_eq!(want, tables, "{}: the linker keeps the order of the objects", arch.name());
+        for level in [Level::O0, Level::O2] {
+            let what = format!("{} at {level:?}", arch.name());
+            let options = Options::for_target(Target::new(arch, Os::Macos), level);
+            let ours = |source: &str| {
+                let c = ryvex_c::compile_str_unit("structors.c", source, &options).unwrap_or_else(|e| panic!("{e}"));
+                ryvex_codegen::write_object(&object(&c, arch)).unwrap()
+            };
+            assert_eq!(constructors(&ours(STRUCTORS)), whole, "{what}: the whole program");
+            let by_ryvex = [0, 1].map(|i| ours(&halves[i]));
+            for i in 0..2 {
+                assert_eq!(constructors(&by_ryvex[i]), clang_halves[i], "{what}: half {i}");
+                let needed = needs(&by_ryvex[i]);
+                assert!(["___cxa_atexit", "___dso_handle"].iter().all(|n| needed.contains(&n.to_string())), "{what}");
+            }
+            for (a, b) in [(true, false), (false, true), (true, true)] {
+                let pick =
+                    |ryvex: bool, half: usize| if ryvex { by_ryvex[half].clone() } else { by_clang[half].clone() };
+                let exe = ryvex_codegen::ld64::link_executable(arch, &[pick(a, 0), pick(b, 1)])
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let exe = support::Linked::new(exe);
+                assert_eq!(linked_constructors(&exe), want, "{what}: first half by {}, second by {}", who(a), who(b));
+                let bound: Vec<&str> = exe.info.undefined().collect();
+                assert!(bound.contains(&"___cxa_atexit") && !bound.contains(&"___dso_handle"), "{what}: {bound:?}");
+            }
+        }
+    }
 }

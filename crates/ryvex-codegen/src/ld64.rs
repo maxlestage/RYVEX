@@ -7,6 +7,9 @@
 //! symbols libSystem gives, and reads them from a text stub written here;
 //! those of the C++ runtime (`___gxx_personality_v0`, `___cxa_*`, the
 //! mangled names), from a stub of libc++, which re-exports libc++abi.
+//! `___cxa_atexit`, which the destructors of C are given to, is in
+//! libSystem; `___dso_handle`, the image they belong to, the linker
+//! defines.
 //!
 //! The linker also builds `__TEXT,__unwind_info`, the table the unwinder of
 //! macOS reads, from the entries of `__LD,__compact_unwind` of the objects
@@ -65,10 +68,17 @@ pub fn libsystem_stub(symbols: &[String]) -> String {
 /// Whether a symbol is one of the C++ runtime of macOS, in libc++ or in
 /// libc++abi (which libc++ re-exports), not in libSystem: the personality,
 /// the functions of the C++ ABI and every mangled name. `_Unwind_Resume`
-/// is in libSystem, whose libunwind it re-exports.
+/// is in libSystem, whose libunwind it re-exports, and so are
+/// `___cxa_atexit` and `___cxa_finalize`, of its C library.
 pub fn in_libcxx(symbol: &str) -> bool {
-    symbol.starts_with("__Z") || symbol.starts_with("___cxa_") || symbol == "___gxx_personality_v0"
+    let libsystem = ["___cxa_atexit", "___cxa_finalize"];
+    symbol.starts_with("__Z")
+        || (symbol.starts_with("___cxa_") && !libsystem.contains(&symbol))
+        || symbol == "___gxx_personality_v0"
 }
+
+/// The symbol of the image itself, which the linker defines.
+pub const DSO_HANDLE: &str = "___dso_handle";
 
 /// A text stub of libc++ (`libc++.tbd`) that exports `symbols`.
 pub fn libcxx_stub(symbols: &[String]) -> String {
@@ -95,7 +105,8 @@ fn text_stub(install_name: &str, mut all: Vec<&str>) -> String {
     )
 }
 
-/// The symbols a set of objects needs from libSystem: those none defines.
+/// The symbols a set of objects needs from libSystem: those none defines
+/// and the linker does not.
 pub fn needed_symbols(objects: &[Vec<u8>]) -> Result<Vec<String>> {
     let infos = objects.iter().map(|o| macho::read(o)).collect::<Result<Vec<_>>>()?;
     let defined: std::collections::HashSet<&str> = infos
@@ -104,8 +115,12 @@ pub fn needed_symbols(objects: &[Vec<u8>]) -> Result<Vec<String>> {
         .filter(|s| s.is_external() && s.is_defined())
         .map(|s| s.name.as_str())
         .collect();
-    let mut needed: Vec<String> =
-        infos.iter().flat_map(|i| i.undefined()).filter(|s| !defined.contains(s)).map(String::from).collect();
+    let mut needed: Vec<String> = infos
+        .iter()
+        .flat_map(|i| i.undefined())
+        .filter(|s| !defined.contains(s) && *s != DSO_HANDLE)
+        .map(String::from)
+        .collect();
     needed.sort();
     needed.dedup();
     Ok(needed)
@@ -209,7 +224,7 @@ mod tests {
         assert!(stub.contains("install-name:    '/usr/lib/libc++.1.dylib'\n"), "{stub}");
         assert!(stub.contains("    symbols:         [ '__ZTIi', '___gxx_personality_v0' ]\n"), "{stub}");
         assert!(["___cxa_throw", "__ZTIi", "___gxx_personality_v0"].into_iter().all(in_libcxx));
-        assert!(!["__Unwind_Resume", "_printf", "_rust_eh_personality"].into_iter().any(in_libcxx));
+        assert!(!["__Unwind_Resume", "_printf", "_rust_eh_personality", "___cxa_atexit"].into_iter().any(in_libcxx));
     }
 
     #[test]

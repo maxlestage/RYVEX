@@ -355,18 +355,29 @@ int main(void) {
 }
 
 /// The entry of the programs `lld-link` links, as the one RYVEX gives its
-/// own (see `ryvex_codegen::msvcrt`).
+/// own (see `ryvex_codegen::msvcrt`), with the marks around the tables of
+/// constructors and destructors.
 const START: &str = "
 int __getmainargs(int *, char ***, char ***, int, int *);
 unsigned _set_output_format(unsigned);
 void exit(int);
 int main(int, char **, char **);
 int _fltused = 0x9875;
+typedef void (*structor)(void);
+void _initterm(const structor *, const structor *);
+int atexit(void (*)(void));
+__attribute__((section(\".CRT$XCA\"), used)) static const structor xc_a = 0;
+__attribute__((section(\".CRT$XCZ\"), used)) static const structor xc_z = 0;
+__attribute__((section(\".CRT$XTA\"), used)) static const structor xt_a = 0;
+__attribute__((section(\".CRT$XTZ\"), used)) static const structor xt_z = 0;
+static void terminators(void) { _initterm(&xt_a, &xt_z); }
 void start(void) {
     int argc, mode = 0;
     char **argv, **env;
     _set_output_format(1);
     __getmainargs(&argc, &argv, &env, 0, &mode);
+    atexit(terminators);
+    _initterm(&xc_a, &xc_z);
     exit(main(argc, argv, env));
 }
 ";
@@ -515,4 +526,102 @@ fn programs_compile_and_link_for_windows_on_arm64() {
         }
     }
     eprintln!("{} programs at -O0 and -O2", programs.len());
+}
+
+/// The constructors and destructors of `windows/c/constructors.c`: the
+/// sections of an object of ryvex-c are those of clang's for the same
+/// source (names, characteristics, one address each relocated to the same
+/// function); its two halves, each by ryvex-c or by clang, link with the
+/// marks of the entry; and both by RYVEX, its linker included, import what
+/// calls the tables.
+#[test]
+fn constructors_and_destructors_for_windows_on_arm64() {
+    if !tools("constructors on ARM64", &["clang", "lld-link", "llvm-dlltool", "llvm-readobj", "llvm-objdump"]) {
+        return;
+    }
+    let reference = Reference::new("structors");
+    let source = root().join("windows/c/constructors.c");
+    let want = structor_sections(&reference.clang(&source, "whole.clang.obj", &[]));
+    assert_eq!(want.len(), 8, "{want:?}");
+    assert!(want.iter().all(|w| w.3.iter().all(|r| r.starts_with("IMAGE_REL_ARM64_ADDR64 "))), "{want:?}");
+    let halves = [&["FIRST"][..], &["SECOND"]];
+    let by_clang = [0, 1].map(|i| reference.clang(&source, &format!("{i}.clang.obj"), halves[i]));
+    for level in LEVELS {
+        let bytes = ryvex_codegen::write_object(&object(&compiled(&source, level, &[]))).unwrap();
+        let got = structor_sections(&reference.dir.write(&format!("whole-{level:?}.obj"), bytes));
+        assert_eq!(got, want, "{level:?}");
+        let modules = halves.map(|defines| compiled(&source, level, defines));
+        let by_ryvex = [0, 1].map(|i| {
+            let bytes = ryvex_codegen::write_object(&object(&modules[i])).unwrap();
+            reference.dir.write(&format!("{i}.{level:?}.obj"), bytes)
+        });
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, half: usize| if ryvex { by_ryvex[half].clone() } else { by_clang[half].clone() };
+            let name = format!("{}{}-{level:?}.exe", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            read(&reference.link(&[pick(a, 0), pick(b, 1)], &name));
+        }
+        let mut first = modules[0].clone();
+        msvcrt::add_tables(&mut first).unwrap();
+        msvcrt::add_start(&mut first).unwrap();
+        let objects = [object(&first), object(&modules[1])];
+        let exports: Vec<&str> = msvcrt::functions().collect();
+        let dlls = [pe::Dll { name: msvcrt::DLL, functions: &exports }];
+        let exe = pe::link_executable_with(&objects, msvcrt::START, &dlls).unwrap();
+        let printed = read(&reference.dir.write(&format!("ryvex-{level:?}.exe"), exe));
+        for symbol in ["atexit", "_initterm"] {
+            assert!(printed.contains(&format!("Symbol: {symbol} ")), "{level:?}: {printed}");
+        }
+    }
+}
+
+/// The sections of `.CRT$X...` of an object, as `llvm-readobj` reads them:
+/// name, characteristics, size, and the relocations (type and symbol) in
+/// their order, the sections of one name merged (clang writes one for each
+/// function), sorted by name.
+fn structor_sections(object: &Path) -> Vec<(String, String, u64, Vec<String>)> {
+    let out = Command::new("llvm-readobj").args(["--sections", "--relocations"]).arg(object).output().unwrap();
+    assert!(out.status.success(), "llvm-readobj: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut found: Vec<(String, String, u64, Vec<String>)> = vec![];
+    let mut lines = text.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        let Some(name) = line.strip_prefix("Name: ").filter(|n| n.starts_with(".CRT$X")) else { continue };
+        let name = name.split(' ').next().unwrap().to_string();
+        let (mut size, mut flags) = (0, String::new());
+        for line in lines.by_ref() {
+            if let Some(s) = line.strip_prefix("RawDataSize: ") {
+                size = s.parse().unwrap();
+            } else if let Some(c) = line.strip_prefix("Characteristics [ ") {
+                flags = c.to_string();
+                break;
+            }
+        }
+        found.push((name, flags, size, vec![]));
+    }
+    // The relocations, by section: `Section (n) name {`, then one per line,
+    // with those of the first section of the name.
+    let mut current: Option<usize> = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("Section (") {
+            let name = rest.split(' ').nth(1).unwrap_or("");
+            current = found.iter().position(|f| f.0 == name);
+        } else if line == "}" {
+            current = None;
+        } else if let Some(i) = current {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            found[i].3.push(format!("{} {}", fields[1], fields[2]));
+        }
+    }
+    let mut merged: Vec<(String, String, u64, Vec<String>)> = vec![];
+    for f in found {
+        match merged.iter_mut().find(|m| m.0 == f.0) {
+            Some(m) => {
+                m.2 += f.2;
+                m.3.extend(f.3);
+            }
+            None => merged.push(f),
+        }
+    }
+    merged.sort_by(|a, b| a.0.cmp(&b.0));
+    merged
 }

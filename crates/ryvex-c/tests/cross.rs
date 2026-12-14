@@ -38,7 +38,11 @@
 //!   their members (a `long double` with a `long`, an `__int128`), in even
 //!   pairs of registers, `abi/aligned_records.c`;
 //! - what the headers and the predefined macros say of each target: the
-//!   byte order of `<endian.h>`, the sign of `char`, the sizes.
+//!   byte order of `<endian.h>`, the sign of `char`, the sizes;
+//! - constructors and destructors of several priorities on x86-64, AArch64
+//!   and RISC-V 64, with the C library of the target: the halves of
+//!   `windows/c/constructors.c` by either compiler, linked by `ld.lld` and,
+//!   on an x86-64 host, by its `cc`, run in the order of clang's program.
 //!
 //! `long double` is left out of the other programs (`-DWIDE=double`) but on
 //! s390x, whose processor computes with it: elsewhere a binary128 one
@@ -1492,4 +1496,140 @@ fn the_unwinder_walks_frames_that_take_stack_on_mips64() {
 fn the_unwinder_walks_frames_that_take_stack_on_s390x_and_sparc64() {
     vla_unwinding(S390X);
     vla_unwinding(SPARC64);
+}
+
+/// What `windows/c/constructors.c` prints on Linux: the C library calls
+/// the addresses of `.init_array` before `main` in the order the linker
+/// sorted them, by priority, the lowest first, the default last; those of
+/// `.fini_array` in the other order, after the functions given to
+/// `atexit`: the destructors of the default priority first, those of the
+/// second object before those of the first, the lowest priority last.
+const STRUCTORS: &str = "\
+second: constructor 101
+first: constructor 150
+second: constructor 200
+first: constructor 400
+first: constructor
+second: constructor
+second: constructor 65535
+main: 1111 steps
+atexit: given by a constructor
+second: destructor
+first: destructor, -1 steps
+first: destructor 300
+second: destructor 200
+";
+
+/// Constructors and destructors of several priorities,
+/// `windows/c/constructors.c`: its two halves, each compiled by ryvex-c (at
+/// -O0 and -O2) or by clang (-O2), in every combination, and the whole by
+/// ryvex-c, linked with the C library of the target by `ld.lld`
+/// (statically), and on an x86-64 host by its `cc` too (GNU ld, with the
+/// shared C library). Every program prints what clang's prints, and that is
+/// [`STRUCTORS`]: ryvex-c names the sections of each priority as clang does
+/// (`.init_array.101`), which the linkers sort.
+fn constructors_and_destructors(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/windows/c/constructors.c");
+    let include = cross_usr().join(m.triple).join("include");
+    let by_ryvex = |level: Level, defines: &[&str]| -> Vec<u8> {
+        let mut options = m.options(level, defines);
+        if include.is_dir() {
+            options.system_include_dirs = Some(vec![include.clone()]);
+        }
+        let c = ryvex_c::compile_unit(&source, &options).unwrap_or_else(|e| panic!("{}: {e}", m.name()));
+        elf::write_object(&m.backend(&c.module)).unwrap()
+    };
+    let by_clang = |defines: &[&str]| -> Vec<u8> {
+        let dir = TempDir::new(&format!("structors-{}-clang", m.name()));
+        let o = dir.0.join("c.o");
+        // The target and the headers of its C library.
+        let target =
+            libc.flags.iter().filter(|f| ["--target", "--sysroot", "--gcc-toolchain"].iter().any(|p| f.starts_with(p)));
+        let out = Command::new(libc.clang)
+            .args(target)
+            .args(m.flags)
+            .args(["-O2", "-w", "-c"])
+            .args(defines.iter().map(|d| format!("-D{d}")))
+            .arg(&source)
+            .arg("-o")
+            .arg(&o)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{clang} for {}: {}", m.name(), String::from_utf8_lossy(&out.stderr));
+        std::fs::read(&o).unwrap()
+    };
+    // The host's `cc`, for the programs of the host.
+    let gnu_ld = m.arch == Arch::X86_64 && m.qemu().is_none() && have("cc");
+    let run = |name: &str, objects: &[&[u8]]| -> Vec<(&str, (String, Option<i32>))> {
+        let mut runs = vec![("ld.lld", m.run_with_libc(&format!("structors-{name}"), objects, &libc))];
+        if gnu_ld {
+            let dir = TempDir::new(&format!("structors-{name}-cc"));
+            let mut cc = Command::new("cc");
+            cc.current_dir(&dir.0).arg("-no-pie");
+            for (i, o) in objects.iter().enumerate() {
+                std::fs::write(dir.0.join(format!("{i}.o")), o).unwrap();
+                cc.arg(format!("{i}.o"));
+            }
+            let out = cc.args(["-o", "program"]).output().unwrap();
+            assert!(out.status.success(), "{name}: cc: {}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(dir.0.join("program")).output().unwrap();
+            runs.push(("cc", (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())));
+        }
+        runs
+    };
+    let halves = [&["FIRST"][..], &["SECOND"]];
+    let by_clang = halves.map(by_clang);
+    for (linker, got) in run("cc", &[&by_clang[0], &by_clang[1]]) {
+        assert!(
+            got == (STRUCTORS.to_string(), Some(0)),
+            "{} by clang, {linker}: {}",
+            m.name(),
+            difference(&got.0, STRUCTORS)
+        );
+    }
+    let mut programs = 0;
+    for level in [Level::O0, Level::O2] {
+        let whole = by_ryvex(level, &[]);
+        let by_ryvex = halves.map(|defines| by_ryvex(level, defines));
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, half: usize| if ryvex { &by_ryvex[half] } else { &by_clang[half] };
+            let who = |ryvex: bool| if ryvex { "ryvex-c" } else { clang };
+            let name = format!("{level:?}-{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            for (linker, got) in run(&name, &[pick(a, 0), pick(b, 1)]) {
+                assert!(
+                    got == (STRUCTORS.to_string(), Some(0)),
+                    "{} at {level:?}, the first half by {}, the second by {}, {linker}: {:?} {}",
+                    m.name(),
+                    who(a),
+                    who(b),
+                    got.1,
+                    difference(&got.0, STRUCTORS)
+                );
+                programs += 1;
+            }
+        }
+        for (linker, got) in run(&format!("{level:?}-whole"), &[&whole]) {
+            assert!(
+                got == (STRUCTORS.to_string(), Some(0)),
+                "{} whole at {level:?}, {linker}: {}",
+                m.name(),
+                difference(&got.0, STRUCTORS)
+            );
+            programs += 1;
+        }
+    }
+    eprintln!("{}: constructors and destructors, {programs} programs as clang's", m.name());
+}
+
+#[test]
+fn constructors_and_destructors_run_as_clang_s_on_x86_64() {
+    constructors_and_destructors(X86_64);
+}
+
+#[test]
+fn constructors_and_destructors_run_as_clang_s_on_aarch64_and_riscv64() {
+    constructors_and_destructors(AARCH64);
+    constructors_and_destructors(RISCV64);
 }

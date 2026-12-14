@@ -219,8 +219,9 @@ struct Attrs {
     /// `visibility("hidden")` (or `"internal"`): `Some(true)`;
     /// `visibility("default")` (or `"protected"`): `Some(false)`.
     hidden: Option<bool>,
-    /// `constructor`: `Some(false)`; `destructor`: `Some(true)`.
-    init: Option<bool>,
+    /// `constructor`: `Some((false, priority))`; `destructor`:
+    /// `Some((true, priority))`.
+    init: Option<(bool, u16)>,
     /// The qualifiers among the specifiers: those of the base type.
     quals: Quals,
     /// `vector_size(n)` (`n` bytes), `ext_vector_type(n)` (`n` elements)
@@ -413,7 +414,7 @@ impl Parser {
                 ..Types::default()
             },
             scopes: vec![Scope::default()],
-            unit: Unit::default(),
+            unit: Unit { os, ..Unit::default() },
             globals: HashMap::new(),
             fctx: None,
             counter: 0,
@@ -689,13 +690,10 @@ impl Parser {
                 if attrs.hint != Inline::Auto {
                     self.hints.insert(sym.clone(), attrs.hint);
                 }
-                if let Some(fini) = attrs.init {
-                    if self.os != Os::Linux {
-                        return err(loc, "the constructors and destructors of a unit are run on Linux only");
-                    }
-                    if !self.unit.inits.contains(&(sym.clone(), fini)) {
-                        self.unit.inits.push((sym.clone(), fini));
-                    }
+                if let Some((fini, priority)) = attrs.init
+                    && !self.unit.inits.iter().any(|i| i.symbol == sym && i.fini == fini)
+                {
+                    self.unit.inits.push(Structor { symbol: sym.clone(), fini, priority });
                 }
                 if !attrs.inline || storage == Storage::Extern {
                     self.external_decls.insert(sym.clone());
@@ -818,8 +816,8 @@ impl Parser {
     }
 
     /// `__attribute__((...))`: keeps `aligned`, `packed`, `dllimport`,
-    /// `visibility`, `constructor` and `destructor` (their priority is
-    /// not kept), what is said to the inliner, and what makes a vector
+    /// `visibility`, `constructor` and `destructor` (with their priority,
+    /// 0 to 65535), what is said to the inliner, and what makes a vector
     /// (`vector_size`, `ext_vector_type`, a vector mode).
     fn attribute(&mut self, attrs: &mut Attrs) -> Result<()> {
         self.pos += 1;
@@ -875,14 +873,19 @@ impl Parser {
                         _ => return err(loc, "the visibility is default, hidden, internal or protected"),
                     });
                     self.expect(")")?;
-                } else {
-                    if name == "constructor" || name == "destructor" {
-                        attrs.init = Some(name == "destructor");
+                } else if name == "constructor" || name == "destructor" {
+                    self.pos += 1;
+                    let e = self.cond_expr()?;
+                    match consteval::int(&e, &self.types).and_then(|p| u16::try_from(p).ok()) {
+                        Some(priority) => attrs.init = Some((name == "destructor", priority)),
+                        None => return err(e.loc, format!("the priority of {name} is an integer from 0 to 65535")),
                     }
+                    self.expect(")")?;
+                } else {
                     self.skip_parens()?;
                 }
             } else if name == "constructor" || name == "destructor" {
-                attrs.init = Some(name == "destructor");
+                attrs.init = Some((name == "destructor", ryvex_codegen::coff::DEFAULT_PRIORITY));
             } else if name == "aligned" {
                 attrs.align = attrs.align.max(16);
             } else if name == "dllimport" {

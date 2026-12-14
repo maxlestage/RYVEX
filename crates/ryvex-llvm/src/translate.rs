@@ -17,15 +17,16 @@ use crate::abi32;
 use crate::consts::{self, Aliases, CVal, symbol};
 use crate::layout::{Layout, Leaf, container, show};
 use crate::llvm::{self, Arg, Const, ConstExpr, InstKind, Operand, ParamAttrs, Ty, Typed};
-use ryvex_codegen::{Arch, Target};
+use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{
     BinOp, Block, ByteOrder, Callee, CastOp, Conv, FCond, Function, ICond, Inst, Linkage, Module, Term, Type, UnOp,
     Value,
 };
 use std::collections::HashMap;
 
-/// The name the `main` of a module with static constructors is given; a new
-/// `main` runs the constructors, then calls it.
+/// The name [`structors_in_main`] gives the `main` of a module with static
+/// constructors or destructors for Linux; a new `main` calls the
+/// constructors, then it, then the destructors.
 pub const MAIN_AFTER_CTORS: &str = "__ryvex_llvm_main";
 
 /// How a function is called in RYVEX.
@@ -386,19 +387,25 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         variadic: Default::default(),
     };
     let mut out = Module::default();
-    let mut ctors: Vec<(i128, String)> = vec![];
+    // The static constructors and destructors: (destructor, priority,
+    // function), in their order in the module.
+    let mut structors: Vec<(bool, i128, String)> = vec![];
     for g in &m.globals {
         if g.name == "llvm.global_ctors" || g.name == "llvm.global_dtors" {
+            let fini = g.name == "llvm.global_dtors";
             if let Some(Const::Aggregate(items)) = &g.init {
                 for (_, item) in items {
                     if let Const::Aggregate(fields) = item
                         && let (Some((_, Const::Int(prio))), Some((_, Const::Global(f)))) =
                             (fields.first(), fields.get(1))
                     {
-                        if g.name == "llvm.global_dtors" {
-                            return Err(Error::new(g.line, "static destructors (llvm.global_dtors) are not supported"));
+                        if u16::try_from(*prio).is_err() {
+                            return Err(Error::new(
+                                g.line,
+                                format!("@{f}: the priority {prio} is not from 0 to 65535"),
+                            ));
                         }
-                        ctors.push((*prio, symbol(f)));
+                        structors.push((fini, *prio, symbol(f)));
                     }
                 }
             }
@@ -447,9 +454,26 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
             relocs: vec![ryvex_ir::Reloc { offset: 0, symbol: s, addend: 0, form: ryvex_ir::RelocForm::Abs64 }],
         });
     }
-    if !ctors.is_empty() {
-        ctors.sort_by_key(|c| c.0);
-        run_ctors(&mut out, ctors.into_iter().map(|c| c.1).collect())?;
+    // The priorities were checked to fit 16 bits.
+    match target.os {
+        Os::Linux => {
+            for (i, (fini, priority, f)) in structors.into_iter().enumerate() {
+                let section = ryvex_codegen::elf::structor_section(fini, priority as u16);
+                let mut d = structor_address(format!("__ryvex_structor.{i}"), &section, f, true);
+                if cx.lay.ptr_bytes == 4 {
+                    d.relocs[0].form = ryvex_ir::RelocForm::Abs32;
+                    (d.align, d.bytes) = (4, vec![0; 4]);
+                }
+                out.data.push(d);
+            }
+        }
+        Os::Windows => {
+            for (i, (fini, priority, f)) in structors.into_iter().enumerate() {
+                let section = ryvex_codegen::coff::structor_section(fini, priority as u16);
+                out.data.push(structor_address(format!("__ryvex_structor.{i}"), &section, f, false));
+            }
+        }
+        Os::Macos => macho_structors(&mut out, structors),
     }
     Ok(Translated { module: out, variadic: cx.variadic.take().into_iter().collect() })
 }
@@ -503,15 +527,86 @@ fn relative_table(
     }))
 }
 
-/// Renames `main` and puts in its place a `main` that calls the static
-/// constructors first: RYVEX's objects have no `.init_array`.
-fn run_ctors(m: &mut Module, ctors: Vec<String>) -> Result<(), Error> {
-    let Some(main) = m.functions.iter_mut().find(|f| f.name == "main") else {
-        return Err(Error::new(
-            0,
-            "the module has static constructors (llvm.global_ctors) but no main to call them from",
-        ));
-    };
+/// The address of a constructor or a destructor, in the section the C
+/// library or the loader reads it from.
+fn structor_address(name: String, section: &str, function: String, writable: bool) -> ryvex_ir::Data {
+    ryvex_ir::Data {
+        name,
+        linkage: Linkage::Local,
+        writable,
+        align: 8,
+        bytes: vec![0; 8],
+        zeros: 0,
+        section: Some(section.into()),
+        relocs: vec![ryvex_ir::Reloc { offset: 0, symbol: function, addend: 0, form: ryvex_ir::RelocForm::Abs64 }],
+    }
+}
+
+/// The static constructors and destructors of a module for macOS, as LLVM
+/// writes them: the addresses of the constructors in
+/// `__DATA,__mod_init_func`, sorted by priority (stably); for the
+/// destructors of each priority, a function that calls them in the other
+/// order, and a constructor of that priority, after the others, that gives
+/// it to `__cxa_atexit`.
+fn macho_structors(out: &mut Module, structors: Vec<(bool, i128, String)>) {
+    let mut ctors: Vec<(i128, String)> = structors.iter().filter(|s| !s.0).map(|s| (s.1, s.2.clone())).collect();
+    let mut priorities: Vec<i128> = structors.iter().filter(|s| s.0).map(|s| s.1).collect();
+    priorities.sort_unstable();
+    priorities.dedup();
+    for priority in priorities {
+        let call = format!("__ryvex_call_dtors.{priority}");
+        let mut f = Function::new(call.clone(), vec![Type::Ptr], None);
+        f.linkage = Linkage::Local;
+        let mut b = ryvex_ir::Builder::new(&mut f);
+        for (_, _, d) in structors.iter().rev().filter(|s| s.0 && s.1 == priority) {
+            b.call(d.clone(), vec![], None);
+        }
+        b.ret(None);
+        out.functions.push(f);
+        let register = format!("__ryvex_register_call_dtors.{priority}");
+        let mut f = Function::new(register.clone(), vec![], None);
+        f.linkage = Linkage::Local;
+        let mut b = ryvex_ir::Builder::new(&mut f);
+        let (function, zero, image) = (b.addr(call), b.iconst(Type::I64, 0), b.addr("__dso_handle"));
+        let null = b.cast(CastOp::Bitcast, zero, Type::Ptr);
+        b.call("__cxa_atexit", vec![function, null, image], Some(Type::I32));
+        b.ret(None);
+        out.functions.push(f);
+        ctors.push((priority, register));
+    }
+    ctors.sort_by_key(|c| c.0);
+    for (i, (_, f)) in ctors.into_iter().enumerate() {
+        out.data.push(structor_address(format!("__ryvex_structor.{i}"), ryvex_codegen::macho::MOD_INIT_FUNC, f, true));
+    }
+}
+
+/// Calls from `main` the static constructors and destructors of a module
+/// for Linux, for what runs it without a C library (the interpreter, the
+/// JIT, the executables RYVEX links itself): the addresses of the sections
+/// of [`ryvex_codegen::elf::structor_section`] are taken out, `main` is
+/// renamed [`MAIN_AFTER_CTORS`], and a new `main` calls the constructors by
+/// priority, then it, then the destructors as the C library does (by
+/// priority, the highest first, in the other order of the module), and
+/// returns its result. A module without them, or without `main`, stays as
+/// it is.
+pub fn structors_in_main(m: &mut Module) -> Result<(), Error> {
+    let of = |d: &ryvex_ir::Data| d.section.as_deref().and_then(ryvex_codegen::elf::structors_of_section);
+    if m.function("main").is_none() || !m.data.iter().any(|d| of(d).is_some()) {
+        return Ok(());
+    }
+    let mut ctors: Vec<(u16, String)> = vec![];
+    let mut dtors: Vec<(u16, String)> = vec![];
+    for d in &m.data {
+        let Some((fini, priority)) = of(d) else { continue };
+        let [r] = &d.relocs[..] else {
+            return Err(Error::new(0, format!("{}: one address of a function is expected", d.name)));
+        };
+        if fini { &mut dtors } else { &mut ctors }.push((priority, r.symbol.clone()));
+    }
+    m.data.retain(|d| of(d).is_none());
+    ctors.sort_by_key(|c| c.0);
+    dtors.sort_by_key(|c| c.0);
+    let main = m.functions.iter_mut().find(|f| f.name == "main").expect("main");
     main.name = MAIN_AFTER_CTORS.into();
     main.linkage = Linkage::Local;
     let (params, ret, extra) = (main.params.clone(), main.ret, main.extra_rets.clone());
@@ -521,10 +616,13 @@ fn run_ctors(m: &mut Module, ctors: Vec<String>) -> Result<(), Error> {
     let mut f = Function::new("main", params, ret);
     let mut b = ryvex_ir::Builder::new(&mut f);
     let args = b.params();
-    for c in ctors {
+    for (_, c) in ctors {
         b.call(c, vec![], None);
     }
     let r = b.call(MAIN_AFTER_CTORS, args, ret);
+    for (_, d) in dtors.into_iter().rev() {
+        b.call(d, vec![], None);
+    }
     b.ret(ret.map(|_| r));
     m.functions.push(f);
     Ok(())

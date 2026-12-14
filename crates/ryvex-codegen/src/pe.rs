@@ -13,6 +13,12 @@
 //! holds absolute addresses, for the loader to move it: the image may be
 //! loaded anywhere).
 //!
+//! The read-only pieces of a section whose name has a `$` come last in
+//! `.rdata`, sorted by the names of their sections as the linkers of
+//! Windows sort them: the addresses of the constructors and destructors of
+//! C (`.CRT$XCU`, `.CRT$XTX`, see [`coff::structor_section`]) between the
+//! marks the entry of [`crate::msvcrt`] puts around them.
+//!
 //! A symbol no object defines must be a function of one of the libraries
 //! given to the linker: a call to `name` goes through a jump to the address
 //! the loader writes for it, which `__imp_name` names (`jmp [rip + ...]` on
@@ -130,29 +136,37 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     let mut unwind_spans = vec![];
     // Where each data object is: its section and its offset there.
     let mut data_place: Vec<Vec<(usize, u32)>> = objs.iter().map(|o| vec![(0, 0); o.data.len()]).collect();
+    // Read-only data in the order of the objects, but for the pieces of the
+    // sections whose names have a `$` (`.CRT$XCU`): those come last, sorted
+    // by the names of their sections, as linkers for Windows sort them.
+    let mut readonly: Vec<(usize, usize)> = vec![];
     for (oi, o) in objs.iter().enumerate() {
-        for (di, d) in o.data.iter().enumerate().filter(|(_, d)| !d.writable) {
-            let function_of = |function: &str| {
-                let f = o.functions.iter().find(|f| f.name == function);
-                f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))
-            };
-            if let Some((function, word)) = coff::packed_of(d) {
-                if x64 || word & 3 == 0 {
-                    return Err(Error(format!("@{}: not unwinding information of {}", d.name, arch.name())));
-                }
-                unwind_spans.push((oi, function_of(function)?, Err(word)));
-                continue;
+        readonly.extend(o.data.iter().enumerate().filter(|(_, d)| !d.writable).map(|(di, _)| (oi, di)));
+    }
+    readonly.sort_by_key(|&(oi, di)| objs[oi].data[di].section.as_deref().filter(|s| s.contains('$')));
+    for (oi, di) in readonly {
+        let o = &objs[oi];
+        let d = &o.data[di];
+        let function_of = |function: &str| {
+            let f = o.functions.iter().find(|f| f.name == function);
+            f.ok_or_else(|| Error(format!("unwinding information for {function}, which is not a function")))
+        };
+        if let Some((function, word)) = coff::packed_of(d) {
+            if x64 || word & 3 == 0 {
+                return Err(Error(format!("@{}: not unwinding information of {}", d.name, arch.name())));
             }
-            rdata.resize(rdata.len().next_multiple_of(d.align.max(1) as usize), 0);
-            if let Some(function) = coff::unwind_of(d) {
-                unwind_spans.push((oi, function_of(function)?, Ok(rdata.len() as u32)));
-            }
-            data_place[oi][di] = (1, rdata.len() as u32);
-            rdata.extend_from_slice(&d.bytes);
-            let end = (rdata.len() as u64).checked_add(d.zeros).filter(|&n| n <= LIMIT);
-            let end = end.ok_or_else(|| Error(format!("@{}: the image would be larger than 2 GiB", d.name)))?;
-            rdata.resize(end as usize, 0);
+            unwind_spans.push((oi, function_of(function)?, Err(word)));
+            continue;
         }
+        rdata.resize(rdata.len().next_multiple_of(d.align.max(1) as usize), 0);
+        if let Some(function) = coff::unwind_of(d) {
+            unwind_spans.push((oi, function_of(function)?, Ok(rdata.len() as u32)));
+        }
+        data_place[oi][di] = (1, rdata.len() as u32);
+        rdata.extend_from_slice(&d.bytes);
+        let end = (rdata.len() as u64).checked_add(d.zeros).filter(|&n| n <= LIMIT);
+        let end = end.ok_or_else(|| Error(format!("@{}: the image would be larger than 2 GiB", d.name)))?;
+        rdata.resize(end as usize, 0);
     }
     // Writable data: the objects without zeros after their bytes first, the
     // objects that are only zeros last, so that the zeros that end the
@@ -881,6 +895,50 @@ mod tests {
             section: None,
             relocs: vec![],
         }
+    }
+
+    /// The pieces of `.CRT$...` of all the objects come last in `.rdata`,
+    /// sorted by the names of their sections, those of the same name in the
+    /// order of the objects: the order the C library calls them in.
+    #[test]
+    fn pieces_of_grouped_sections_are_sorted_by_name() {
+        let pointer = |name: &str, section: &str, target: &str| Data {
+            section: Some(section.into()),
+            relocs: vec![ryvex_ir::Reloc {
+                offset: 0,
+                symbol: target.into(),
+                addend: 0,
+                form: ryvex_ir::RelocForm::Abs64,
+            }],
+            ..object(name, false, 8, &[0; 8], 0)
+        };
+        let mut first = sample();
+        first.data.push(pointer("a", ".CRT$XCU", "entry"));
+        first.data.push(object("plain", false, 1, b"x", 0));
+        first.data.push(pointer("b", ".CRT$XCA00101", "entry"));
+        let second = Object {
+            arch: Arch::X86_64,
+            os: Os::Windows,
+            functions: vec![CompiledFunction {
+                name: "other".into(),
+                linkage: Linkage::Local,
+                code: vec![0xc3],
+                relocs: vec![],
+                align: 16,
+            }],
+            data: vec![
+                pointer("c", ".CRT$XCT00500", "other"),
+                pointer("d", ".CRT$XCA00101", "other"),
+                pointer("e", ".CRT$XCU", "other"),
+            ],
+        };
+        let b = link_executable(&[first, second], "entry").unwrap();
+        let secs = sections(&b);
+        let (text, rdata) = (&secs[0], &secs[1]);
+        assert_eq!((text.0.as_str(), rdata.0.as_str()), (".text", ".rdata"));
+        let table = &at_rva(&b, rdata.2 + rdata.1 - 40)[..40];
+        let addresses: Vec<u64> = (0..5).map(|i| u64_at(table, 8 * i) - IMAGE_BASE - text.2 as u64).collect();
+        assert_eq!(addresses, [0, 16, 16, 0, 16], "entry, other, other, entry, other");
     }
 
     #[test]

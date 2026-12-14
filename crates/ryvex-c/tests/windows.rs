@@ -14,6 +14,11 @@
 //!   `abi/abi.c`, of `abi/int128.c` and of `abi/vectors.c`, compiled by
 //!   one and the other in the four combinations, linked by `lld-link`,
 //!   and both by ryvex-c linked by RYVEX. Whatever compiles a side, the program prints the same;
+//! - constructors and destructors of several priorities
+//!   (`windows/c/constructors.c`), in two objects compiled by one and the
+//!   other and linked by `lld-link`, and both by ryvex-c linked by RYVEX:
+//!   they run in the order of those of clang; their sections are those of
+//!   clang's objects;
 //! - what an executable imports, and what is refused when it is linked
 //!   (these need no tool).
 //!
@@ -55,19 +60,30 @@ const NOT_FOR_WINDOWS: [(&str, &str); 10] = [
 ];
 
 /// The entry of the programs `lld-link` links, as the one RYVEX gives its
-/// own (see `ryvex_codegen::msvcrt`). `_fltused` is what the objects of the
-/// Microsoft convention name when they use floats.
+/// own (see `ryvex_codegen::msvcrt`): around the tables of constructors and
+/// destructors, the marks the C library of Microsoft has. `_fltused` is what
+/// the objects of the Microsoft convention name when they use floats.
 const START: &str = "
 int __getmainargs(int *, char ***, char ***, int, int *);
 unsigned _set_output_format(unsigned);
 void exit(int);
 int main(int, char **, char **);
 int _fltused = 0x9875;
+typedef void (*structor)(void);
+void _initterm(const structor *, const structor *);
+int atexit(void (*)(void));
+__attribute__((section(\".CRT$XCA\"), used)) static const structor xc_a = 0;
+__attribute__((section(\".CRT$XCZ\"), used)) static const structor xc_z = 0;
+__attribute__((section(\".CRT$XTA\"), used)) static const structor xt_a = 0;
+__attribute__((section(\".CRT$XTZ\"), used)) static const structor xt_z = 0;
+static void terminators(void) { _initterm(&xt_a, &xt_z); }
 void start(void) {
     int argc, mode = 0;
     char **argv, **env;
     _set_output_format(1);
     __getmainargs(&argc, &argv, &env, 0, &mode);
+    atexit(terminators);
+    _initterm(&xc_a, &xc_z);
     exit(main(argc, argv, env));
 }
 ";
@@ -480,6 +496,140 @@ fn both_ways(wine: &Path, name: &str, lines: usize) {
         let got = run_wine(wine, &reference.dir.write(&format!("ryvex-{level:?}.exe"), exe));
         assert_eq!(got, want, "all by RYVEX at {level:?}");
     }
+}
+
+/// What `windows/c/constructors.c` prints: the constructors by priority,
+/// those of one priority in the order of the objects, `main`, the function
+/// a constructor gave `atexit`, then the destructors by priority.
+const STRUCTORS: &str = "\
+second: constructor 101
+first: constructor 150
+second: constructor 200
+first: constructor 400
+first: constructor
+second: constructor
+second: constructor 65535
+main: 1111 steps
+atexit: given by a constructor
+second: destructor 200
+first: destructor 300
+first: destructor, -1 steps
+second: destructor
+";
+
+/// Constructors and destructors of several priorities in two objects, each
+/// compiled by ryvex-c or by clang, linked by `lld-link`, and both by
+/// ryvex-c linked by RYVEX: they run in the order they run in the program
+/// of clang, at both levels.
+#[test]
+fn constructors_and_destructors_run_in_the_order_of_clang() {
+    let Some(wine) = tools("constructors and destructors") else { return };
+    let reference = Reference::new("structors");
+    let source = root().join("windows/c/constructors.c");
+    let halves = [&["FIRST"][..], &["SECOND"]];
+    let by_clang = [0, 1].map(|i| reference.clang(&source, &format!("{i}.clang.obj"), "-O1", halves[i]));
+    let want = run_wine(&wine, &reference.link(&by_clang, "cc.exe"));
+    assert_eq!(want, (STRUCTORS.to_string(), String::new(), Some(0)));
+    for level in LEVELS {
+        let modules = halves.map(|defines| compiled(&source, level, defines));
+        let by_ryvex = [0, 1].map(|i| {
+            let bytes = ryvex_codegen::write_object(&object(&modules[i])).unwrap();
+            reference.dir.write(&format!("{i}.{level:?}.obj"), bytes)
+        });
+        for (a, b) in [(true, false), (false, true), (true, true)] {
+            let pick = |ryvex: bool, half: usize| if ryvex { by_ryvex[half].clone() } else { by_clang[half].clone() };
+            let name = format!("{}{}-{level:?}.exe", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let got = run_wine(&wine, &reference.link(&[pick(a, 0), pick(b, 1)], &name));
+            assert_eq!(got, want, "{name}: the first half by {}, the second by {}", who(a), who(b));
+        }
+        // Both by RYVEX, its linker included: the entry is in the object of
+        // `main`, the marks of the tables too.
+        let mut first = modules[0].clone();
+        msvcrt::add_tables(&mut first).unwrap();
+        msvcrt::add_start(&mut first).unwrap();
+        let objects = [object(&first), object(&modules[1])];
+        let exports: Vec<&str> = msvcrt::functions().collect();
+        let dlls = [pe::Dll { name: msvcrt::DLL, functions: &exports }];
+        let exe = pe::link_executable_with(&objects, msvcrt::START, &dlls).unwrap();
+        let got = run_wine(&wine, &reference.dir.write(&format!("ryvex-{level:?}.exe"), exe));
+        assert_eq!(got, want, "all by RYVEX at {level:?}");
+        // Whole, in one module: the program of `ryvex cc`.
+        let exe = win64::compile_c_executable(&compiled(&source, level, &[]), &[]).unwrap();
+        let got = run_wine(&wine, &reference.dir.write(&format!("whole-{level:?}.exe"), exe));
+        assert_eq!(got, want, "whole by RYVEX at {level:?}");
+    }
+}
+
+/// The sections of the constructors and destructors of an object of
+/// ryvex-c are those of clang's for the same source: the same names, the
+/// same characteristics, one address each, relocated to the same functions.
+#[test]
+fn constructors_and_destructors_are_in_the_sections_of_clang() {
+    if ["clang", "llvm-readobj"].iter().any(|t| !have(t)) {
+        eprintln!("the sections of constructors: no clang or llvm-readobj: skipped");
+        return;
+    }
+    let reference = Reference::new("structor-sections");
+    let source = root().join("windows/c/constructors.c");
+    let want = structor_sections(&reference.clang(&source, "clang.obj", "-O1", &[]));
+    assert_eq!(want.len(), 8, "{want:?}");
+    for level in LEVELS {
+        let bytes = ryvex_codegen::write_object(&object(&compiled(&source, level, &[]))).unwrap();
+        let got = structor_sections(&reference.dir.write(&format!("{level:?}.obj"), bytes));
+        assert_eq!(got, want, "{level:?}");
+    }
+}
+
+/// The sections of `.CRT$X...` of an object, as `llvm-readobj` reads them:
+/// name, characteristics, size, and the relocations (type and symbol) in
+/// their order, the sections of one name merged (clang writes one for each
+/// function), sorted by name.
+fn structor_sections(object: &Path) -> Vec<(String, String, u64, Vec<String>)> {
+    let out = Command::new("llvm-readobj").args(["--sections", "--relocations"]).arg(object).output().unwrap();
+    assert!(out.status.success(), "llvm-readobj: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut found: Vec<(String, String, u64, Vec<String>)> = vec![];
+    let mut lines = text.lines().map(str::trim);
+    while let Some(line) = lines.next() {
+        let Some(name) = line.strip_prefix("Name: ").filter(|n| n.starts_with(".CRT$X")) else { continue };
+        let name = name.split(' ').next().unwrap().to_string();
+        let (mut size, mut flags) = (0, String::new());
+        for line in lines.by_ref() {
+            if let Some(s) = line.strip_prefix("RawDataSize: ") {
+                size = s.parse().unwrap();
+            } else if let Some(c) = line.strip_prefix("Characteristics [ ") {
+                flags = c.to_string();
+                break;
+            }
+        }
+        found.push((name, flags, size, vec![]));
+    }
+    // The relocations, by section: `Section (n) name {`, then one per line,
+    // with those of the first section of the name.
+    let mut current: Option<usize> = None;
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("Section (") {
+            let name = rest.split(' ').nth(1).unwrap_or("");
+            current = found.iter().position(|f| f.0 == name);
+        } else if line == "}" {
+            current = None;
+        } else if let Some(i) = current {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            found[i].3.push(format!("{} {}", fields[1], fields[2]));
+        }
+    }
+    let mut merged: Vec<(String, String, u64, Vec<String>)> = vec![];
+    for f in found {
+        match merged.iter_mut().find(|m| m.0 == f.0) {
+            Some(m) => {
+                m.2 += f.2;
+                m.3.extend(f.3);
+            }
+            None => merged.push(f),
+        }
+    }
+    merged.sort_by(|a, b| a.0.cmp(&b.0));
+    merged
 }
 
 fn who(ryvex: bool) -> &'static str {

@@ -56,6 +56,46 @@ pub const OPD: &str = ".opd";
 /// pointer of its function.
 pub const TOC_BASE: &str = ".TOC.";
 
+/// The section of the address of a constructor (`fini` false) or a
+/// destructor of a priority, named as clang names it for Linux: the
+/// priority in decimal after a dot (`.init_array.101`, `.fini_array.500`),
+/// none for the default priority ([`crate::coff::DEFAULT_PRIORITY`]),
+/// `.init_array` and `.fini_array`. GNU ld and `ld.lld` sort these sections
+/// by priority, the lowest first, those without one last
+/// (`SORT_BY_INIT_PRIORITY`); the C library calls the addresses of
+/// `.init_array` in that order before `main`, those of `.fini_array` in
+/// the other order after it: the destructors of the default priority
+/// first, the lowest priority last.
+pub fn structor_section(fini: bool, priority: u16) -> String {
+    let base = if fini { ".fini_array" } else { ".init_array" };
+    if priority == crate::coff::DEFAULT_PRIORITY { base.to_string() } else { format!("{base}.{priority}") }
+}
+
+/// What a section of [`structor_section`] holds: destructors (true) or
+/// constructors, and their priority. GCC writes the priority on five digits
+/// (`.init_array.00101`): the same priority.
+pub fn structors_of_section(section: &str) -> Option<(bool, u16)> {
+    let (fini, rest) = if let Some(rest) = section.strip_prefix(".init_array") {
+        (false, rest)
+    } else {
+        (true, section.strip_prefix(".fini_array")?)
+    };
+    if rest.is_empty() {
+        return Some((fini, crate::coff::DEFAULT_PRIORITY));
+    }
+    let digits = rest.strip_prefix('.')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((fini, digits.parse().ok()?))
+}
+
+/// Whether a section holds the addresses of constructors or destructors
+/// for the C library of Linux ([`structor_section`]).
+pub fn is_structor_section(section: &str) -> bool {
+    structors_of_section(section).is_some()
+}
+
 /// Whether a data object is a function descriptor of PowerPC64 ELFv1.
 fn descriptor(arch: Arch, d: &Data) -> bool {
     arch == Arch::Ppc64 && d.section.as_deref() == Some(OPD)
@@ -987,10 +1027,10 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         }
         // The addresses of the functions the C library runs before `main`
         // and after it.
-        let kind = match s.name.as_str() {
-            ".init_array" => SHT_INIT_ARRAY,
-            ".fini_array" => SHT_FINI_ARRAY,
-            _ => SHT_PROGBITS,
+        let kind = match structors_of_section(&s.name) {
+            Some((false, _)) => SHT_INIT_ARRAY,
+            Some((true, _)) => SHT_FINI_ARRAY,
+            None => SHT_PROGBITS,
         };
         sections.push(Section::new(&s.name, kind, flags, s.bytes, s.align));
     }
@@ -1249,8 +1289,10 @@ fn data_align_of(arch: Arch, d: &Data) -> u64 {
 /// Links objects into a static executable that starts at `entry`.
 ///
 /// The executable has no unwinder, so the unwinding tables of the objects
-/// ([`crate::unwind`]) are left out. When options of [`crate::linkopt`] are
-/// installed on this thread, the whole program is optimized as they say
+/// ([`crate::unwind`]) are left out. Nor has it a C library to call
+/// constructors and destructors: objects that have some
+/// ([`is_structor_section`]) are refused. When options of [`crate::linkopt`]
+/// are installed on this thread, the whole program is optimized as they say
 /// before it is laid out, and what was done is recorded.
 pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let options = crate::linkopt::active();
@@ -1280,6 +1322,15 @@ pub fn link_executable_with(
         .collect();
     let objs = &kept[..];
     let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
+    // Nothing would call them: the entry of these executables calls `main`
+    // alone.
+    if let Some(d) = objs.iter().flat_map(|o| &o.data).find(|d| d.section.as_deref().is_some_and(is_structor_section)) {
+        return Err(Error(format!(
+            "{}: constructors and destructors ({}) are called by the C library: link the objects with cc",
+            d.name,
+            d.section.as_deref().unwrap_or_default()
+        )));
+    }
     if objs.iter().any(|o| elfv1(o.arch, &o.data)) {
         return Err(Error(
             "objects of PowerPC64 ELFv1 (function descriptors) are not linked by RYVEX: link them with GNU ld \
@@ -1787,6 +1838,55 @@ mod tests {
         let got = relocs_of(&bytes, ".relaswift5_types");
         let got: Vec<(u64, u32, &str)> = got.iter().map(|(o, t, s)| (*o, *t, s.as_str())).collect();
         assert_eq!(got, [(0, 2, "plain"), (4, 2, "first")]);
+    }
+
+    /// The sections of constructors and destructors, named as clang names
+    /// them, of the types the linkers sort; the executables RYVEX links
+    /// itself refuse them.
+    #[test]
+    fn sections_of_constructors_and_destructors() {
+        use ryvex_ir::{Reloc, RelocForm};
+        assert_eq!(structor_section(false, 101), ".init_array.101");
+        assert_eq!(structor_section(true, 0), ".fini_array.0");
+        assert_eq!(structor_section(false, crate::coff::DEFAULT_PRIORITY), ".init_array");
+        assert_eq!(structor_section(true, crate::coff::DEFAULT_PRIORITY), ".fini_array");
+        assert_eq!(structors_of_section(".init_array.00101"), Some((false, 101)));
+        assert_eq!(structors_of_section(".fini_array.65534"), Some((true, 65534)));
+        assert_eq!(structors_of_section(".fini_array"), Some((true, 65535)));
+        for other in [".init_array.", ".init_arrayx", ".init_array.1a", ".init_array.70000", ".data"] {
+            assert_eq!(structors_of_section(other), None, "{other}");
+        }
+        let address = |name: &str, section: String| Data {
+            section: Some(section),
+            ..data(
+                name,
+                true,
+                &[0; 8],
+                0,
+                vec![Reloc { offset: 0, symbol: "f".into(), addend: 0, form: RelocForm::Abs64 }],
+            )
+        };
+        let f =
+            CompiledFunction { name: "f".into(), linkage: Linkage::Export, code: vec![0xc3], relocs: vec![], align: 1 };
+        let obj = Object {
+            arch: Arch::X86_64,
+            os: crate::Os::Linux,
+            functions: vec![f],
+            data: vec![
+                address("a", structor_section(false, 101)),
+                address("b", structor_section(false, 101)),
+                address("c", structor_section(false, crate::coff::DEFAULT_PRIORITY)),
+                address("d", structor_section(true, 300)),
+            ],
+        };
+        let bytes = write_object(&obj).unwrap();
+        // Type 14 is SHT_INIT_ARRAY, 15 SHT_FINI_ARRAY: one section of each
+        // priority, its addresses in their order.
+        assert_eq!((section(&bytes, ".init_array.101").0, section(&bytes, ".init_array.101").1), (14, 16));
+        assert_eq!((section(&bytes, ".init_array").0, section(&bytes, ".init_array").1), (14, 8));
+        assert_eq!((section(&bytes, ".fini_array.300").0, section(&bytes, ".fini_array.300").1), (15, 8));
+        let e = link_executable(&[obj], "f").unwrap_err();
+        assert!(e.0.contains("called by the C library"), "{}", e.0);
     }
 
     /// The unwinding tables of ARM in an object: `.ARM.exidx` of its own

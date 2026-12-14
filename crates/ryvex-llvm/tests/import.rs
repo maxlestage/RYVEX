@@ -656,3 +656,106 @@ define i32 @main() {{
         assert_eq!(out.code as u32, want as u32, "{}", arch.name());
     }
 }
+
+/// The static constructors and destructors of a module: on Linux their
+/// addresses in `.init_array` and `.fini_array`, the priority after a dot,
+/// as LLVM writes them, of 8 bytes or of 4 as the pointers of the target,
+/// and, for what runs a module without a C library, a `main` that calls the
+/// constructors by priority, the old `main`, then the destructors in the
+/// order of the C library; on Windows their addresses in the sections of
+/// `.CRT` that tell their priorities, as LLVM writes them; on macOS the constructors in `__mod_init_func` by priority,
+/// and for the destructors of each priority a function that calls them in
+/// the other order, given to `__cxa_atexit` by a constructor of that
+/// priority after the others, as LLVM lowers them.
+#[test]
+fn static_constructors_and_destructors_by_system() {
+    use ryvex_llvm::{Os, Target};
+    let ctors = r#"
+@llvm.global_ctors = appending global [3 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @c0, ptr null }, { i32, ptr, ptr } { i32 101, ptr @c101, ptr null }, { i32, ptr, ptr } { i32 400, ptr @c400, ptr null }]
+"#;
+    let dtors = r#"
+@llvm.global_dtors = appending global [3 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @d0, ptr null }, { i32, ptr, ptr } { i32 300, ptr @d300, ptr null }, { i32, ptr, ptr } { i32 65535, ptr @d0b, ptr null }]
+"#;
+    let mut functions = String::new();
+    for f in ["c0", "c101", "c400", "d0", "d300", "d0b"] {
+        functions += &format!("define internal void @{f}() {{\n  ret void\n}}\n");
+    }
+    functions += "define i32 @main() {\n  ret i32 0\n}\n";
+    let both = format!("{ctors}{dtors}{functions}");
+    let import = |text: &str, arch: Arch, os: Os| ryvex_llvm::import_for(text, Target::new(arch, os)).map(|i| i.module);
+    // The section of each address, and the function it holds.
+    let tables = |m: &ryvex_ir::Module| -> Vec<(String, String)> {
+        let pointers = m.data.iter().filter(|d| d.section.is_some());
+        pointers.map(|d| (d.section.clone().unwrap(), d.relocs[0].symbol.clone())).collect()
+    };
+
+    let callees = |m: &ryvex_ir::Module, name: &str| -> Vec<String> {
+        let calls = m.function(name).unwrap().insts.iter().filter_map(|i| match &i.inst {
+            ryvex_ir::Inst::Call(f, ..) => Some(f.clone()),
+            _ => None,
+        });
+        calls.collect()
+    };
+    let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+        list.iter().map(|(s, f)| (s.to_string(), f.to_string())).collect()
+    };
+    let main = ryvex_llvm::translate::MAIN_AFTER_CTORS;
+    for (arch, size) in [(Arch::X86_64, 8), (Arch::I686, 4)] {
+        let mut m = import(&both, arch, Os::Linux).unwrap();
+        verify::module(&m).unwrap();
+        let want = [
+            (".init_array", "c0"),
+            (".init_array.101", "c101"),
+            (".init_array.400", "c400"),
+            (".fini_array", "d0"),
+            (".fini_array.300", "d300"),
+            (".fini_array", "d0b"),
+        ];
+        assert_eq!(tables(&m), pairs(&want), "{}", arch.name());
+        assert!(m.data.iter().filter(|d| d.section.is_some()).all(|d| d.writable && d.bytes.len() == size));
+        assert!(m.function(main).is_none());
+        ryvex_llvm::translate::structors_in_main(&mut m).unwrap();
+        verify::module(&m).unwrap();
+        assert!(tables(&m).is_empty());
+        assert_eq!(callees(&m, "main"), ["c101", "c400", "c0", main, "d0b", "d0", "d300"]);
+    }
+
+    for arch in [Arch::X86_64, Arch::Aarch64] {
+        let m = import(&both, arch, Os::Windows).unwrap();
+        verify::module(&m).unwrap();
+        assert!(m.function(main).is_none());
+        let want = [
+            (".CRT$XCU", "c0"),
+            (".CRT$XCA00101", "c101"),
+            (".CRT$XCL", "c400"),
+            (".CRT$XTX", "d0"),
+            (".CRT$XTC00300", "d300"),
+            (".CRT$XTX", "d0b"),
+        ];
+        assert_eq!(tables(&m), pairs(&want), "{}", arch.name());
+        assert!(m.data.iter().filter(|d| d.section.is_some()).all(|d| !d.writable && d.bytes.len() == 8));
+
+        let m = import(&both, arch, Os::Macos).unwrap();
+        verify::module(&m).unwrap();
+        let section = ryvex_codegen::macho::MOD_INIT_FUNC;
+        let want = [
+            (section, "c101"),
+            (section, "__ryvex_register_call_dtors.300"),
+            (section, "c400"),
+            (section, "c0"),
+            (section, "__ryvex_register_call_dtors.65535"),
+        ];
+        assert_eq!(tables(&m), pairs(&want), "{}", arch.name());
+        assert_eq!(callees(&m, "__ryvex_call_dtors.65535"), ["d0b", "d0"]);
+        assert_eq!(callees(&m, "__ryvex_call_dtors.300"), ["d300"]);
+        assert_eq!(callees(&m, "__ryvex_register_call_dtors.300"), ["__cxa_atexit"]);
+        let text = m.to_string();
+        assert!(text.contains("addr @__ryvex_call_dtors.300") && text.contains("addr @__dso_handle"), "{text}");
+    }
+    // A priority that does not fit.
+    let wide = ctors.replace("i32 400", "i32 70000");
+    for os in [Os::Linux, Os::Windows] {
+        let e = import(&format!("{wide}{functions}"), Arch::X86_64, os).unwrap_err();
+        assert!(e.message.contains("is not from 0 to 65535"), "{e}");
+    }
+}

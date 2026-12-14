@@ -314,3 +314,14 @@ fn long_double_of_each_target() {
         ryvex_c::compile_str("t.c", printf, &opts).unwrap_or_else(|e| panic!("{}: {e}", target.name()));
     }
 }
+
+/// The priority of a constructor or a destructor is an integer from 0 to
+/// 65535, as GCC wants it.
+#[test]
+fn priorities_of_constructors() {
+    let message = "the priority of constructor is an integer from 0 to 65535";
+    check("__attribute__((constructor(65536))) static void f(void) {}\n", 1, 28, message);
+    check("__attribute__((constructor(-1))) static void f(void) {}\n", 1, 28, message);
+    let message = "the priority of destructor is an integer from 0 to 65535";
+    check("int n;\n__attribute__((destructor(n))) static void f(void) {}\n", 2, 27, message);
+}

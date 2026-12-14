@@ -566,3 +566,74 @@ fn cpp_exception_tables_for_macos() {
         }
     }
 }
+
+/// The functions an object has in `__DATA,__mod_init_func`, in their order:
+/// the section must have its type, and an `UNSIGNED` relocation of 8 bytes
+/// for each address.
+fn init_table(file: &[u8]) -> Vec<String> {
+    let info = macho::read(file).unwrap();
+    let section = info.sections.iter().find(|s| s.name == "__mod_init_func").expect("__mod_init_func");
+    assert_eq!((section.segment.as_str(), section.flags), ("__DATA", macho::S_MOD_INIT_FUNC_POINTERS));
+    let mut relocs = section.relocs.clone();
+    relocs.sort_by_key(|r| r.address);
+    assert_eq!(section.size, 8 * relocs.len() as u64);
+    relocs
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            assert_eq!((r.address, r.length, r.pcrel, r.external), (8 * i as u32, 3, false, true));
+            info.symbols[r.symbol as usize].name.clone()
+        })
+        .collect()
+}
+
+/// Constructors and destructors of C for macOS, on both architectures:
+/// clang gives the destructors of each priority to `__cxa_atexit` from a
+/// constructor of that priority (`__GLOBAL_init_N`); the IR it writes,
+/// imported and compiled by RYVEX with and without its optimizer, has in
+/// `__mod_init_func` the functions clang's object has, in the same order,
+/// and links with libSystem. Nothing runs it.
+#[test]
+fn static_constructors_for_macos() {
+    if !have("clang") {
+        return;
+    }
+    let dir = TempDir::new("structors");
+    let source = dir.0.join("structors.c");
+    std::fs::write(
+        &source,
+        "int printf(const char *, ...);
+int steps;
+__attribute__((constructor)) static void c_default(void) { steps += printf(\"default\\n\"); }
+__attribute__((constructor(150))) static void c_150(void) { steps += printf(\"150\\n\"); }
+__attribute__((constructor(400))) static void c_400(void) { steps += printf(\"400\\n\"); }
+__attribute__((constructor(101))) void c_101(void) { steps += printf(\"101\\n\"); }
+__attribute__((destructor(300))) static void d_300(void) { printf(\"end 300\\n\"); }
+__attribute__((destructor)) static void d_default(void) { printf(\"end %d\\n\", steps); }
+__attribute__((destructor)) static void d_too(void) { printf(\"end too\\n\"); }
+int main(void) { return steps; }
+",
+    )
+    .unwrap();
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let theirs = init_table(&clang(&dir, arch, &format!("{}.o", arch.name()), &source, &["-O1", "-c"]));
+        let want = ["_c_101", "_c_150", "___GLOBAL_init_300", "_c_400", "_c_default", "___GLOBAL_init_65535"];
+        assert_eq!(theirs, want, "{}", arch.name());
+        for level in ["-O0", "-O2"] {
+            let ir = clang(&dir, arch, &format!("{}{level}.ll", arch.name()), &source, &[level, "-S", "-emit-llvm"]);
+            for optimize in [false, true] {
+                let what = format!("{} at {level} (optimized: {optimize})", arch.name());
+                let m = imported(&ir, arch, optimize).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let file = ryvex_codegen::write_object(&object(&m.module, &m.variadic, arch)).unwrap();
+                assert_eq!(init_table(&file), theirs, "{what}");
+                if support::have_linker() {
+                    let exe =
+                        ryvex_codegen::ld64::link_executable(arch, &[file]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let exe = support::Linked::new(exe);
+                    let bound: Vec<&str> = exe.info.undefined().collect();
+                    assert!(bound.contains(&"___cxa_atexit") && !bound.contains(&"___dso_handle"), "{what}: {bound:?}");
+                }
+            }
+        }
+    }
+}

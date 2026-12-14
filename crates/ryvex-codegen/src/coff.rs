@@ -109,6 +109,45 @@ pub fn is_unwind(d: &ryvex_ir::Data) -> bool {
     d.name.starts_with(UNWIND_PREFIX) || d.name.starts_with(PACKED_PREFIX)
 }
 
+/// The priority of a constructor or a destructor that says none: it runs
+/// after those that say one.
+pub const DEFAULT_PRIORITY: u16 = 65535;
+
+/// The section of the address of a constructor (`fini` false) or a
+/// destructor of a priority, named as clang names it for Windows: the
+/// linker sorts the pieces of `.CRT` by what follows the `$`, and the C
+/// library calls the functions whose addresses are between `.CRT$XCA` and
+/// `.CRT$XCZ` before `main`, those between `.CRT$XTA` and `.CRT$XTZ` after
+/// the functions `atexit` was given. The default priority is `.CRT$XCU`
+/// (`.CRT$XTX`); the others sort before it, the lowest first: `A` and the
+/// priority on five digits below 200, `C` up to 400 (200 alone, the
+/// `init_seg(compiler)` of Microsoft, has no digits), `L` for 400 (its
+/// `init_seg(lib)`), `T` with the digits above. The same order holds for
+/// destructors, which run in that order too.
+pub fn structor_section(fini: bool, priority: u16) -> String {
+    let group = if fini { ".CRT$XT" } else { ".CRT$XC" };
+    if priority == DEFAULT_PRIORITY {
+        return format!("{group}{}", if fini { 'X' } else { 'U' });
+    }
+    let letter = match priority {
+        0..200 => 'A',
+        200..400 => 'C',
+        400 => 'L',
+        _ => 'T',
+    };
+    if priority == 200 || priority == 400 {
+        format!("{group}{letter}")
+    } else {
+        format!("{group}{letter}{priority:05}")
+    }
+}
+
+/// Whether a section holds the addresses of constructors or destructors
+/// for the C library of Windows ([`structor_section`]).
+pub fn is_structor_section(section: &str) -> bool {
+    section.starts_with(".CRT$XC") || section.starts_with(".CRT$XT")
+}
+
 /// The largest alignment a section can ask for.
 const MAX_ALIGN: u32 = 8192;
 
@@ -1013,5 +1052,33 @@ mod tests {
         obj.data.push(object("x", true, &[1], 1 << 40, None));
         let e = write_object(&obj).unwrap_err();
         assert_eq!(e.0, "@x: 1099511627776 zero bytes after its 1 bytes do not fit in an object file");
+    }
+
+    /// The sections of constructors and destructors are those clang names
+    /// for Windows, and sort as their priorities do.
+    #[test]
+    fn sections_of_constructors_and_destructors() {
+        let names: Vec<String> =
+            [0, 100, 101, 200, 201, 399, 400, 401, 65534, 65535].map(|p| structor_section(false, p)).to_vec();
+        assert_eq!(
+            names,
+            [
+                ".CRT$XCA00000",
+                ".CRT$XCA00100",
+                ".CRT$XCA00101",
+                ".CRT$XCC",
+                ".CRT$XCC00201",
+                ".CRT$XCC00399",
+                ".CRT$XCL",
+                ".CRT$XCT00401",
+                ".CRT$XCT65534",
+                ".CRT$XCU",
+            ]
+        );
+        assert!(names.windows(2).all(|w| w[0] < w[1]) && names.iter().all(|n| is_structor_section(n)));
+        assert!(names.iter().all(|n| (".CRT$XCA".to_string()..".CRT$XCZ".to_string()).contains(n)));
+        let ends: Vec<String> = [101, 200, 400, 500, 65535].map(|p| structor_section(true, p)).to_vec();
+        assert_eq!(ends, [".CRT$XTA00101", ".CRT$XTC", ".CRT$XTL", ".CRT$XTT00500", ".CRT$XTX"]);
+        assert!(!is_structor_section(".CRT$XIA") && !is_structor_section(".rdata"));
     }
 }

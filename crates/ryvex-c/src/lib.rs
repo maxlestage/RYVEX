@@ -656,5 +656,11 @@ pub fn is_freestanding(m: &ryvex_ir::Module) -> bool {
     let rt = ryvex_codegen::runtime::module();
     let backend = [ryvex_codegen::aapcs64::CALL, ryvex_codegen::sysv::CALL];
     external_symbols(m).iter().all(|s| rt.function(s).is_some() || backend.contains(&s.as_str()))
-        && !m.data.iter().any(|d| matches!(d.section.as_deref(), Some(".init_array" | ".fini_array")))
+        && !m.data.iter().any(|d| {
+            d.section.as_deref().is_some_and(|s| {
+                s == ryvex_codegen::macho::MOD_INIT_FUNC
+                    || ryvex_codegen::elf::is_structor_section(s)
+                    || ryvex_codegen::coff::is_structor_section(s)
+            })
+        })
 }
