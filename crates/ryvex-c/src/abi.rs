@@ -327,7 +327,7 @@
 //!   stack at a multiple of 16 bytes; a variable one from an even register;
 //! - PowerPC64 and MIPS64: the next two doublewords, with no alignment;
 //! - SPARC64: an even pair of places (as GCC and clang 20; clang 18 takes
-//!   the next ones);
+//!   the next ones), as an aggregate aligned to 16 bytes ([`signature`]);
 //! - s390x: by the address of a copy, returned in memory; aligned to 8
 //!   bytes there, as clang lays it out;
 //! - Windows on x86-64: by the address of a copy, returned in xmm0 (as two
@@ -1698,7 +1698,8 @@ const VECTOR_MEMBER: &str = "a structure or union with a vector member passed by
 ///   more; with one, as a result only, but a homogeneous aggregate of
 ///   them, which ELFv2 returns in vector registers;
 /// - MIPS64 and SPARC64: as the other structures, those aligned to 16 too
-///   (from an even doubleword on MIPS64; on SPARC64 named only).
+///   (from an even doubleword on MIPS64; on SPARC64 named only, from an
+///   even place as clang 20 and later count them, [`v9_clang_places`]).
 ///
 /// Members out of their alignment and the homogeneous aggregates of
 /// vectors of 16 bytes of macOS and Windows on ARM64 are left out.
@@ -1737,7 +1738,8 @@ fn vector_aggregate(t: &Type, conv: Conv, types: &Types, pass: Pass) -> Option<C
         }
         // As the other structures, but an aggregate aligned to 16 bytes:
         // from an even doubleword on MIPS64 (as a vector aligned so,
-        // [`va_even`]); on SPARC64 in the next ones when it is named.
+        // [`va_even`]); on SPARC64 when it is named, from an even place as
+        // clang counts them ([`v9_clang_places`]).
         Conv::N64 | Conv::V9 => match aggregate(t, conv, types, pass) {
             (class, None) => Some(class),
             (class, Some(w)) if w == ALIGNED && (conv == Conv::N64 || pass == Pass::Named) => Some(class),
@@ -2101,6 +2103,24 @@ pub fn va_even(t: &Type, conv: Conv, types: &Types) -> bool {
         || *t == Type::Double(true) && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
         || vector_pair(t, conv, types)
         || conv == Conv::N64 && vector_like(t, types) && types.align(t) >= 16
+}
+
+/// SPARC64: the places of the parameters an argument of this type takes as
+/// clang counts them to align an aggregate of 16 bytes: a doubleword for an
+/// integer narrower than 64 bits and for an aggregate passed by the address
+/// of a copy, those of its doublewords for an aggregate passed by value (one
+/// at least), its size in whole doublewords for the other scalars, so none
+/// for a `float` or a vector of 4 bytes, whose positions the backend counts
+/// all the same.
+fn v9_clang_places(t: &Type, types: &Types) -> usize {
+    let size = types.size(t) as usize;
+    match t {
+        Type::Volatile(t) => v9_clang_places(t, types),
+        Type::Record(_) | Type::Array(..) if size > 16 => 1,
+        Type::Record(_) | Type::Array(..) => size.div_ceil(8).max(1),
+        t if t.is_integer() && size < 8 => 1,
+        _ => size / 8,
+    }
 }
 
 /// RISC-V 64 and LoongArch: a vector of 16 bytes aligned to 16, or an
@@ -2472,6 +2492,9 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
     let positions = matches!(conv, Conv::N64 | Conv::Elfv2 | Conv::Elfv1 | Conv::V9);
     let mut doublewords: Vec<Option<usize>> = if sret { vec![Some(0)] } else { vec![] };
     let (mut classes, mut pads) = (vec![], vec![]);
+    // SPARC64: the places as clang counts them ([`v9_clang_places`]), the
+    // address of a result first.
+    let mut clang_places = usize::from(sret);
     for (i, p) in params.iter().enumerate() {
         let variable = named.is_some_and(|n| i >= n);
         let (mut c, w) = classify(p, conv, types, if variable { Pass::Variable } else { Pass::Named });
@@ -2508,6 +2531,19 @@ fn signature_exact(params: &[Type], ret: &Type, conv: Conv, types: &Types, named
                 }
                 _ => {}
             }
+        }
+        // SPARC64: an aggregate aligned to 16 bytes passed in registers
+        // starts at an even place of those clang counts, which are not
+        // always those of the backend (clang 20 and later; GCC aligns it
+        // too). A variable one is refused.
+        if conv == Conv::V9 {
+            let aligned = p.is_record() && types.align(p) > 8 && types.size(p) <= 16;
+            if aligned && !variable && clang_places % 2 == 1 {
+                pad.push(T::I64);
+                ni += 1;
+                clang_places += 1;
+            }
+            clang_places += v9_clang_places(p, types);
         }
         ir.extend(&pad);
         pads.push(pad);
@@ -4218,7 +4254,17 @@ mod tests {
         assert_eq!(classify(&big, conv, &t, Pass::Named).0, Class::Indirect);
         let Class::Pieces(four) = classify(&big, conv, &t, Pass::Result).0 else { panic!() };
         assert_eq!(four.iter().map(|p| p.0).collect::<Vec<_>>(), [T::F64, T::I64, T::F64, T::I64]);
+        // Aligned to 16 bytes: from an even place as clang counts them,
+        // where a `float` takes none, the address of a result one.
+        let v4f = Type::Vector(std::rc::Rc::new(Type::Float), 4, 16);
+        let one16 = rec(&mut t, vec![v4f]);
+        let sig = signature(&[INT, one16.clone()], &Type::Void, conv, &t, None, false);
+        assert_eq!(sig.ir_params, [T::I64, T::I64, T::I64, T::I64]);
+        let sig = signature(&[Type::Float, one16.clone()], &Type::Void, conv, &t, None, false);
+        assert_eq!(sig.ir_params, [T::F32, T::I64, T::I64]);
         let huge = rec(&mut t, vec![LONG; 5]);
+        let sig = signature(&[INT, one16.clone()], &huge, conv, &t, None, false);
+        assert_eq!(sig.ir_params, [T::Ptr, T::I64, T::I64, T::I64]);
         let sig = signature(&[INT, Type::Float, mixed.clone(), huge.clone()], &huge, conv, &t, None, false);
         assert!(sig.sret && sig.c_abi.is_none());
         assert_eq!(sig.ir_params, [T::Ptr, T::I64, T::F32, T::I64, T::F64, T::Ptr]);
