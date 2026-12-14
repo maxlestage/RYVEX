@@ -30,12 +30,13 @@ pub fn compile(module: &Module) -> Result<Object> {
     // The code of each function is kept between builds, with what the
     // unwinder needs of it.
     let reuse = ryvex_codegen::reuse::Reuse::new(&module, "x86_64-macos");
+    let callees = crate::lower::Callees::of(&module);
     let (functions, unwind): (Vec<_>, Vec<_>) = module
         .functions
         .iter()
         .map(|f| {
             reuse.unwinding(f, || {
-                compile_function_unwind(f, &|name| defined.contains(name), &|lowered| {
+                compile_function_unwind(f, &|name| defined.contains(name), &callees, &|lowered| {
                     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
                         if let Inst::LeaSym { dst, sym } = inst
                             && !defined.contains(sym.as_str())

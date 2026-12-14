@@ -72,6 +72,17 @@ pub fn compile_function_in(f: &Function, defined: &dyn Fn(&str) -> bool) -> Resu
     compile_function_with(f, defined, &|_| {})
 }
 
+/// As [`compile_function_in`], the calls to the functions of `callees`
+/// (those of the module that take or return a vector of 16 bytes, see
+/// [`lower::Callees::of`]) placing it as they receive it.
+pub fn compile_function_among(
+    f: &Function,
+    defined: &dyn Fn(&str) -> bool,
+    callees: &lower::Callees,
+) -> Result<CompiledFunction> {
+    Ok(compile_function_unwind(f, defined, callees, &|_| {})?.0)
+}
+
 /// As [`compile_function_in`]; `rewrite` changes the instructions selected
 /// before registers are allocated, for what another system wants.
 fn compile_function_with(
@@ -79,7 +90,7 @@ fn compile_function_with(
     defined: &dyn Fn(&str) -> bool,
     rewrite: &dyn Fn(&mut lower::Lowered),
 ) -> Result<CompiledFunction> {
-    Ok(compile_function_unwind(f, defined, rewrite)?.0)
+    Ok(compile_function_unwind(f, defined, &lower::Callees::default(), rewrite)?.0)
 }
 
 /// As [`compile_function_with`]; also gives what the unwinder of Linux
@@ -95,6 +106,7 @@ fn compile_function_with(
 fn compile_function_unwind(
     f: &Function,
     defined: &dyn Fn(&str) -> bool,
+    callees: &lower::Callees,
     rewrite: &dyn Fn(&mut lower::Lowered),
 ) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
@@ -103,7 +115,7 @@ fn compile_function_unwind(
     })?;
     ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 (System V)", 0)?;
     let prepared = Prepared::new(f);
-    let mut lowered = lower::lower(&prepared, defined);
+    let mut lowered = lower::lower_in(&prepared, defined, callees);
     rewrite(&mut lowered);
     let alloc = regalloc::allocate(&Regs, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
@@ -359,10 +371,14 @@ impl Backend for X64 {
             }
         };
         let reuse = ryvex_codegen::reuse::Reuse::new(module, "x86_64-linux");
+        let callees = lower::Callees::of(module);
         let (functions, unwind): (Vec<_>, Vec<_>) = module
             .functions
             .iter()
-            .map(|f| reuse.unwinding(f, || compile_function_unwind(f, &|name| defined.contains(name), &through_got)))
+            .map(|f| {
+                reuse
+                    .unwinding(f, || compile_function_unwind(f, &|name| defined.contains(name), &callees, &through_got))
+            })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -421,10 +437,11 @@ pub fn start(main_returns: bool) -> CompiledFunction {
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut module = module.clone();
     ryvex_codegen::runtime::link_into(&mut module)?;
+    let entry = ryvex_codegen::runtime::add_startup(&mut module, 8)?;
     let main = module.function("main").ok_or_else(|| ryvex_codegen::Error("no main function".into()))?;
     let returns = main.ret.is_some();
     let mut obj = X64.compile(&module)?;
-    obj.functions.insert(0, start(returns));
+    obj.functions.insert(0, ryvex_codegen::runtime::start_calling(start(returns), entry));
     helpers::add_needed(&module, &mut obj)?;
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
@@ -463,7 +480,7 @@ b4:
     fn the_rules_follow_the_code() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile_function_unwind(&f, &|_| false, &|_| {}).unwrap();
+        let (compiled, u) = compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}).unwrap();
         let code = &compiled.code;
         // push rbp; mov rbp, rsp.
         assert_eq!(code[..4], [0x55, 0x48, 0x89, 0xe5]);
@@ -706,5 +723,42 @@ b2:
         let f = &m.functions[1];
         let e = win64::compile_function(f, &|_| false).unwrap_err().0;
         assert!(e.contains("@guarded: the personality @__gxx_personality_v0 is not a handler"), "{e}");
+    }
+
+    /// A call that gives a function of the module with a vector of 16
+    /// bytes its parameters puts the two halves in one register of SSE
+    /// (`movlhps`), directly or through the address of the function (with
+    /// words of the stack after them); without the module, each half in a
+    /// register of its own.
+    #[test]
+    fn calls_put_the_halves_of_a_vector_in_one_register() {
+        let m = ryvex_ir::parse::module(
+            "fn @f(i64, quad f64, f64, f64) -> i64 {
+b0:
+  v0:i64 = param 0
+  ret v0
+}
+fn @g(f64, f64, f64) -> i64 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:f64 = param 2
+  v3:i64 = iconst 1
+  v4:i64 = call @f(v3, v0, v1, v2)
+  v5:ptr = addr @f
+  v6:i64 = call_ind v5(v3, v0, v1, v2, v3)
+  v7:i64 = add v4, v6
+  ret v7
+}
+",
+        )
+        .unwrap();
+        let defined = defined_symbols(&m);
+        let movlhps = |code: &[u8]| code.windows(2).filter(|w| w == &[0x0f, 0x16]).count();
+        let callees = lower::Callees::of(&m);
+        let g = compile_function_among(&m.functions[1], &|n| defined.contains(n), &callees).unwrap();
+        assert_eq!(movlhps(&g.code), 2);
+        let g = compile_function_in(&m.functions[1], &|n| defined.contains(n)).unwrap();
+        assert_eq!(movlhps(&g.code), 0);
     }
 }

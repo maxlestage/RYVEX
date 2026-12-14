@@ -16,5 +16,8 @@ ryvex-opt = { path = "../ryvex-opt" }
 ryvex-x64 = { path = "../ryvex-x64" }
 ryvex-a64 = { path = "../ryvex-a64" }
 
+[dev-dependencies]
+ryvex-c = { path = "../ryvex-c" }
+
 [lints]
 workspace = true

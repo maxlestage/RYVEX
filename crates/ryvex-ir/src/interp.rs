@@ -596,6 +596,99 @@ impl<'m> Interpreter<'m> {
         at + 16
     }
 
+    /// `__ryvex_sysv_call(function, image)` (`ryvex_codegen::sysv`): the
+    /// call of System V on x86-64 through an image of its registers, which
+    /// the frontend makes for a vector of 16 bytes among the arguments. The
+    /// parameters of the function take the registers of the image in the
+    /// order of the convention (a pair of `quads` a whole register of SSE),
+    /// the words of the stack past them are the arguments that
+    /// [`Inst::StackArgs`] reads, and the results are written back where
+    /// the registers of the results are in the image.
+    fn sysv_call(&mut self, function: u64, image: u64) -> Run<u64> {
+        const INT: u64 = 0;
+        const STACK_BYTES: u64 = 48;
+        const XMM: u64 = 64;
+        const STACK: u64 = XMM + 8 * 16;
+        let Some(&idx) = self.funcs_by_addr.get(&function) else {
+            return fail(format!("__ryvex_sysv_call: call to {function:#x}, not a function"));
+        };
+        let f = &self.module.functions[idx];
+        let (params, quads, quad_ret) = (f.params.clone(), f.quads.clone(), f.quad_ret);
+        let rets: Vec<Type> = f.ret.into_iter().chain(f.extra_rets.iter().copied()).collect();
+        let bytes = self.read(image + STACK_BYTES, Type::I64)?;
+        let (mut ni, mut nf, mut stack) = (0u64, 0u64, 0u64);
+        let mut args = Vec::with_capacity(params.len());
+        let mut k = 0;
+        while k < params.len() {
+            if quads.contains(&(k as u32)) && k + 1 < params.len() {
+                let place = if nf < 8 {
+                    nf += 1;
+                    XMM + 16 * (nf - 1)
+                } else {
+                    stack = stack.next_multiple_of(16) + 16;
+                    STACK + stack - 16
+                };
+                args.push(u128::from(self.read(image + place, Type::F64)?));
+                args.push(u128::from(self.read(image + place + 8, Type::F64)?));
+                k += 2;
+                continue;
+            }
+            let ty = params[k];
+            if ty.lane().is_some() {
+                // A vector of the IR takes a whole register of SSE.
+                let place = if nf < 8 {
+                    nf += 1;
+                    XMM + 16 * (nf - 1)
+                } else {
+                    stack = stack.next_multiple_of(16) + 16;
+                    STACK + stack - 16
+                };
+                args.push(self.read_wide(image + place, ty)?);
+                k += 1;
+                continue;
+            }
+            let place = if ty.is_float() && nf < 8 {
+                nf += 1;
+                XMM + 16 * (nf - 1)
+            } else if !ty.is_float() && ni < 6 {
+                ni += 1;
+                INT + 8 * (ni - 1)
+            } else {
+                stack += 8;
+                STACK + stack - 8
+            };
+            args.push(u128::from(self.read(image + place, Type::I64)? & self.layout.mask(ty)));
+            k += 1;
+        }
+        // The words of the stack the parameters left are the arguments past
+        // them.
+        let mut more = vec![];
+        while stack < bytes {
+            args.push(u128::from(self.read(image + STACK + stack, Type::I64)?));
+            more.push(Type::I64);
+            stack += 8;
+        }
+        let (r, extras) = self.call(idx, &args, &more)?;
+        let (mut ni, mut nf) = (0u64, 0u64);
+        for (i, (&ty, x)) in rets.iter().zip(r.into_iter().chain(extras)).enumerate() {
+            let place = if quad_ret {
+                XMM + 8 * i as u64
+            } else if ty.is_float() || ty.lane().is_some() {
+                nf += 1;
+                XMM + 16 * (nf - 1)
+            } else {
+                ni += 1;
+                INT + 8 * (ni - 1)
+            };
+            if ty.lane().is_some() {
+                self.write_wide(image + place, ty, x)?;
+            } else {
+                self.write(image + place, Type::I64, x as u64)?;
+            }
+        }
+        Ok(0)
+    }
+
     /// The functions of the C library the interpreter provides.
     fn builtin(&mut self, name: &str, a: &[u64]) -> Run<u64> {
         let arg = |i: usize| a.get(i).copied().unwrap_or(0);
@@ -643,6 +736,7 @@ impl<'m> Interpreter<'m> {
             }
             "exit" | "_exit" => return Err(Stop::Exit(Type::I32.sext(arg(0)))),
             "abort" => return fail("abort"),
+            "__ryvex_sysv_call" => self.sysv_call(arg(0), arg(1))?,
             _ => return fail(format!("call to @{name}, which is not defined")),
         })
     }

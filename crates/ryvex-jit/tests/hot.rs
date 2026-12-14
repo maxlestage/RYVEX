@@ -13,6 +13,7 @@ fn native() -> bool {
 
 unsafe extern "C" {
     fn malloc(size: usize) -> *mut std::ffi::c_void;
+    fn snprintf(buf: *mut u8, size: usize, format: *const u8, ...) -> i32;
 }
 
 /// The builder of the tests: the host's @tick, and the functions of the C
@@ -416,4 +417,59 @@ b0:
     let compiled: Vec<&str> = report.compiled.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(compiled, ["one"], "{report}");
     assert_eq!(twice(), 42);
+}
+
+/// A C program whose @main calls a variadic function through a pointer, with
+/// a double and a vector of 16 bytes among the variable arguments: on x86-64
+/// the call goes through the image helper `__ryvex_sysv_call`, that the JIT
+/// adds to the chunk, and @main prints the sum in @out with `snprintf`.
+const VARIADIC_C: &str = r#"
+typedef float v4f __attribute__((vector_size(16)));
+typedef __builtin_va_list va_list;
+int snprintf(char *, unsigned long, const char *, ...);
+
+char out[64];
+
+double mix(int n, ...) {
+    va_list ap;
+    __builtin_va_start(ap, n);
+    double d = __builtin_va_arg(ap, double);
+    v4f v = __builtin_va_arg(ap, v4f);
+    long k = __builtin_va_arg(ap, long);
+    v4f w = __builtin_va_arg(ap, v4f);
+    __builtin_va_end(ap);
+    return n * 1000.0 + d + (v[0] + 2 * v[1] + 3 * v[2] + 4 * v[3]) + k * 100.0 + w[3] * 10000.0;
+}
+
+double (*volatile through)(int, ...) = mix;
+
+int main(void) {
+    v4f v = {1.0f, 2.0f, 3.0f, 4.0f};
+    v4f w = {0.0f, 0.0f, 0.0f, 5.0f};
+    double r = through(3, 0.25, v, 7L, w);
+    return snprintf(out, sizeof out, "mix = %.2f", r);
+}
+"#;
+
+#[test]
+fn a_c_program_calls_a_variadic_function_through_a_pointer() {
+    if !native() {
+        return;
+    }
+    let arch = ryvex_codegen::Arch::host().unwrap();
+    for level in [ryvex_c::Level::O0, ryvex_c::Level::O2] {
+        let m = ryvex_c::compile_str("variadic.c", VARIADIC_C, &ryvex_c::Options::new(arch, level))
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        // The C library of a static test is not found by `dlsym`.
+        let snprintf = snprintf as unsafe extern "C" fn(*mut u8, usize, *const u8, ...) -> i32;
+        let (jit, _) = builder().define("snprintf", snprintf as usize).load(&m).unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: @main takes nothing and returns an i32.
+        let main: extern "C" fn() -> i32 = unsafe { jit.get("main") }.unwrap();
+        let n = main();
+        let out = jit.address("out").unwrap() as *const u8;
+        // SAFETY: @out holds 64 bytes, of which @main wrote `n` and a nul.
+        let text = unsafe { std::slice::from_raw_parts(out, n as usize) };
+        // 3000 + 0.25 + 30 + 700 + 50000
+        assert_eq!(std::str::from_utf8(text).unwrap(), "mix = 53730.25", "{level:?}");
+    }
 }

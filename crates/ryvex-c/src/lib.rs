@@ -650,17 +650,17 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
 /// every symbol it uses is defined in it or by the runtime of RYVEX
 /// (`memcpy`, `memmove`, `memset`, `memcmp`) or by its backend (the calls
 /// through an image of the registers, [`ryvex_codegen::aapcs64`] and
-/// [`ryvex_codegen::sysv`]), and it has no constructors or destructors
-/// (the C library runs them).
+/// [`ryvex_codegen::sysv`]). Its constructors and destructors, if it has
+/// some, are those of Linux: the startup code of the executable runs them
+/// ([`ryvex_codegen::runtime::add_startup`]); those of macOS and Windows
+/// are run by their C library.
 pub fn is_freestanding(m: &ryvex_ir::Module) -> bool {
     let rt = ryvex_codegen::runtime::module();
     let backend = [ryvex_codegen::aapcs64::CALL, ryvex_codegen::sysv::CALL];
     external_symbols(m).iter().all(|s| rt.function(s).is_some() || backend.contains(&s.as_str()))
         && !m.data.iter().any(|d| {
             d.section.as_deref().is_some_and(|s| {
-                s == ryvex_codegen::macho::MOD_INIT_FUNC
-                    || ryvex_codegen::elf::is_structor_section(s)
-                    || ryvex_codegen::coff::is_structor_section(s)
+                s == ryvex_codegen::macho::MOD_INIT_FUNC || ryvex_codegen::coff::is_structor_section(s)
             })
         })
 }

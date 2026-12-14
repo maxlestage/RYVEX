@@ -436,11 +436,12 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
 pub fn compile_executable_in(order: ByteOrder, module: &Module) -> Result<Vec<u8>> {
     let mut module = module.clone();
     ryvex_codegen::runtime::link_into(&mut module)?;
+    let entry = ryvex_codegen::runtime::add_startup(&mut module, 8)?;
     let main = module.function("main").ok_or_else(|| ryvex_codegen::Error("no main function".into()))?;
     let returns = main.ret.is_some();
     let arch = if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le };
     let mut obj = object(arch, Abi::Elfv2, &module)?;
-    obj.functions.insert(0, start_in(order, returns));
+    obj.functions.insert(0, ryvex_codegen::runtime::start_calling(start_in(order, returns), entry));
     helpers::add_needed(order, &module, &mut obj)?;
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }

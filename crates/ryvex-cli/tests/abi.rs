@@ -503,9 +503,18 @@ fn vectors_travel_as_clang_passes_them() {
         let out = explained(target, VECTORS, &[]);
         has(&out, &["note: RYVEX does not pass this signature as the C convention does (a vector"]);
     }
-    let out =
-        explained("aarch64", "typedef float v4f __attribute__((vector_size(16))); int f(int, ...);", &["--va", "v4f"]);
-    has(&out, &["RYVEX: va_arg does not read float __attribute__((vector_size(16))) (a vector)"]);
+    // `va_arg` reads a vector where clang's caller puts it, but where calls
+    // refuse it.
+    let va = "typedef float v4f __attribute__((vector_size(16))); int f(int, ...);";
+    for target in ["x86_64", "aarch64", "riscv64", "x86_64-windows"] {
+        let out = explained(target, va, &["--va", "v4f"]);
+        assert!(!out.contains("va_arg does not read"), "{target}:\n{out}");
+    }
+    let out = explained("ppc64le", va, &["--va", "v4f"]);
+    has(
+        &out,
+        &["RYVEX: va_arg does not read float __attribute__((vector_size(16))) (a vector of 16 bytes passed by value"],
+    );
 }
 
 #[test]

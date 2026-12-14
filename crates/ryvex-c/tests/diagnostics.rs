@@ -169,7 +169,10 @@ fn int128_limits_are_refused() {
 }
 
 /// On x86-64, float variable arguments go to functions of other modules as
-/// to the others, the `printf` family included: the backend sets `%al`.
+/// to the others, the `printf` family included: the backend sets `%al`. A
+/// call through a pointer, which may reach a function of the module that
+/// receives every register of SSE whole, goes through the image of the
+/// registers (`__ryvex_sysv_call`, which sets `%al` too).
 #[test]
 fn float_variable_arguments_to_other_modules() {
     let opts = Options::new(Arch::X86_64, Level::O0);
@@ -185,7 +188,7 @@ fn float_variable_arguments_to_other_modules() {
             _ => None,
         })
         .collect();
-    assert_eq!(calls, ["take", "printf"]);
+    assert_eq!(calls, ["__ryvex_sysv_call", "take", "printf"]);
 }
 
 /// The names of the functions a module calls, in order.

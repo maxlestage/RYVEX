@@ -13,6 +13,7 @@ use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
 use ryvex_ir::{BinOp, Block, Callee, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
+use std::collections::HashMap;
 
 pub use simd::native;
 
@@ -58,11 +59,44 @@ impl Conv {
     }
 }
 
+/// The functions of a module that receive a vector of 16 bytes whole in a
+/// register of SSE ([`ryvex_ir::Function::quads`]) or return one in xmm0
+/// (`quad_ret`), by name. A direct call that gives such a function its
+/// parameters, of their types, places them as the function receives them,
+/// and reads its result so: a call of the IR cannot say it otherwise. (A
+/// call of another signature, such as one compiled before the function
+/// joined the module, places its values as any call does.)
+#[derive(Default)]
+pub struct Callees<'a>(HashMap<&'a str, &'a ryvex_ir::Function>);
+
+impl<'a> Callees<'a> {
+    /// Those of a module.
+    pub fn of(module: &'a ryvex_ir::Module) -> Callees<'a> {
+        Callees(
+            module
+                .functions
+                .iter()
+                .filter(|f| (!f.quads.is_empty() || f.quad_ret) && f.conv == ryvex_ir::Conv::C)
+                .map(|f| (f.name.as_str(), f))
+                .collect(),
+        )
+    }
+
+    /// The function a call by name with arguments of these types gives its
+    /// parameters to, if it is one of them.
+    fn of_call(&self, name: &str, types: &[Type]) -> Option<&'a ryvex_ir::Function> {
+        let f = *self.0.get(name)?;
+        (types.len() >= f.params.len() && types[..f.params.len()] == f.params[..]).then_some(f)
+    }
+}
+
 struct Lower<'a> {
     p: &'a Prepared,
     conv: Conv,
     /// Whether the module defines a symbol: calls to the others set `al`.
     defined: &'a dyn Fn(&str) -> bool,
+    /// System V: the functions of the module with vectors of 16 bytes.
+    callees: &'a Callees<'a>,
     code: VCode<Inst>,
     vregs: Vec<Option<Reg>>,
     slots: Vec<(u32, u32)>,
@@ -137,8 +171,9 @@ pub fn classify(types: &[Type]) -> (Vec<ArgLoc>, u32) {
 /// ([`ryvex_ir::Function::quads`]): the value at each index of `quads`
 /// and the next are the two halves of one, which takes one register of SSE
 /// whole (the low half in its low 64 bits), or 16 bytes of the stack at a
-/// multiple of 16 once the eight are taken. Calls of such functions go
-/// through [`ryvex_codegen::sysv`].
+/// multiple of 16 once the eight are taken. A call of such a function of
+/// the module places them so ([`Callees`]); the other calls that pass one
+/// go through [`ryvex_codegen::sysv`].
 pub fn classify_quads(types: &[Type], quads: &[u32]) -> (Vec<ArgLoc>, u32) {
     let (mut ni, mut nf, mut stack) = (0, 0, 0);
     // The place of the high half of the vector before it.
@@ -279,7 +314,13 @@ pub fn result_regs_for(ir: ryvex_ir::Conv, conv: Conv, types: &[Type]) -> Option
 /// receives the number of vector registers holding arguments, as the System V
 /// convention wants for functions with variable arguments (the others ignore it).
 pub fn lower(p: &Prepared, defined: &dyn Fn(&str) -> bool) -> Lowered {
-    lower_for(p, defined, Conv::SysV)
+    lower_in(p, defined, &Callees::default())
+}
+
+/// As [`lower`], the calls to the functions of `callees` placing the
+/// vectors of 16 bytes they take and return as they do.
+pub fn lower_in(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees) -> Lowered {
+    lower_with(p, defined, callees, Conv::SysV)
 }
 
 /// Lowers a function that follows a calling convention, as do its calls.
@@ -287,11 +328,16 @@ pub fn lower(p: &Prepared, defined: &dyn Fn(&str) -> bool) -> Lowered {
 /// `al` copy each float argument held in a register to the integer register
 /// of the same position, as functions with variable arguments want there.
 pub fn lower_for(p: &Prepared, defined: &dyn Fn(&str) -> bool, conv: Conv) -> Lowered {
+    lower_with(p, defined, &Callees::default(), conv)
+}
+
+fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, conv: Conv) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
         conv,
         defined,
+        callees,
         code: VCode { blocks: vec![], classes: vec![] },
         vregs: vec![None; f.insts.len()],
         slots: vec![],
@@ -540,9 +586,35 @@ impl Lower<'_> {
         target: Result<String, Reg>,
         result: Option<Value>,
     ) {
+        self.call_to(swift, args, ret, target, None, result)
+    }
+
+    /// A call; `named`, the function an indirect call is known to call.
+    fn call_to(
+        &mut self,
+        swift: Option<bool>,
+        args: &[Value],
+        ret: Option<Type>,
+        target: Result<String, Reg>,
+        named: Option<&str>,
+        result: Option<Value>,
+    ) {
         let conv = if swift.is_some() { ryvex_ir::Conv::Swift } else { ryvex_ir::Conv::C };
         let types: Vec<Type> = args.iter().map(|&a| self.ty(a)).collect();
-        let (locs, stack) = self.classify(conv, swift == Some(true), &types);
+        // A function of the module that takes or returns a vector of 16
+        // bytes whole in a register of SSE.
+        let name = match &target {
+            Ok(sym) => Some(sym.as_str()),
+            Err(_) => named,
+        };
+        let callee = match name {
+            Some(sym) if swift.is_none() && self.conv == Conv::SysV => self.callees.of_call(sym, &types),
+            _ => None,
+        };
+        let (locs, stack) = match callee {
+            Some(g) => classify_quads(&types, &g.quads),
+            None => self.classify(conv, swift == Some(true), &types),
+        };
         self.outgoing = self.outgoing.max(stack * 8);
         let mut arg_regs = vec![];
         // Stack arguments first: they may need registers of their own.
@@ -561,6 +633,13 @@ impl Lower<'_> {
                 let r = self.reg(a);
                 self.mov(self.ty(a), Reg::phys(*p), r);
                 arg_regs.push(Reg::phys(*p));
+            }
+        }
+        // The high halves, once the low ones are in their registers.
+        for (&a, loc) in args.iter().zip(&locs) {
+            if let ArgLoc::High(p) = loc {
+                let r = self.reg(a);
+                self.e(Inst::MovToHigh { dst: Reg::phys(*p), src: r });
             }
         }
         // The callee may take variable arguments: `al` is the number of vector
@@ -607,8 +686,11 @@ impl Lower<'_> {
             results.extend(extra.into_iter().map(|(_, x)| (x, self.ty(x))));
         }
         let types: Vec<Type> = results.iter().map(|r| r.1).collect();
-        let regs = result_regs_for(conv, self.conv, &types).expect("results refused before lowering");
-        let whole = xmm_whole(conv, self.conv, &types);
+        // System V: a vector of 16 bytes whole in xmm0.
+        let quad = callee.is_some_and(|g| g.quad_ret);
+        let regs = if quad { result_regs(&types, 8, 1) } else { result_regs_for(conv, self.conv, &types) };
+        let regs = regs.expect("results refused before lowering");
+        let whole = if quad { 1 } else { xmm_whole(conv, self.conv, &types) };
         let high = |i: usize| i < 2 * whole && i % 2 == 1;
         let rets: Vec<Reg> = regs.iter().map(|&r| Reg::phys(r)).collect();
         // A register of SSE whole is defined once, for both of its halves.
@@ -809,7 +891,15 @@ impl Lower<'_> {
             I::Call(callee, args, _) => self.call(None, &args, t, Ok(callee), t.map(|_| v)),
             I::CallInd(p, args, _) => {
                 let target = self.reg(p);
-                self.call(None, &args, t, Err(target), t.map(|_| v))
+                // The address of a function of the module, which a call that
+                // gives it more values than its parameters (the words of the
+                // stack of a function with variable arguments) is made
+                // through.
+                let named = match f.inst(p) {
+                    I::Addr(name) => Some(name.clone()),
+                    _ => None,
+                };
+                self.call_to(None, &args, t, Err(target), named.as_deref(), t.map(|_| v))
             }
             I::SwiftCall(Callee::Symbol(callee), args, sret) => {
                 self.call(Some(sret), &args, t, Ok(callee), t.map(|_| v))

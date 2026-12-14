@@ -56,11 +56,37 @@ impl Isa {
     }
 
     /// Compiles one function of a module that defines the symbols for
-    /// which `defined` is true.
-    pub(crate) fn compile_function(self, f: &Function, defined: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
+    /// which `defined` is true, and has the functions `callees` (see
+    /// [`ryvex_x64::lower::Callees`]).
+    pub(crate) fn compile_function(
+        self,
+        f: &Function,
+        defined: &dyn Fn(&str) -> bool,
+        callees: &ryvex_x64::lower::Callees,
+    ) -> Result<CompiledFunction> {
         match self {
-            Isa::X86_64 => ryvex_x64::compile_function_in(f, defined),
+            Isa::X86_64 => ryvex_x64::compile_function_among(f, defined, callees),
             Isa::Aarch64 => ryvex_a64::compile_function(f),
+        }
+    }
+
+    /// The functions of the backend that the code of a module calls and
+    /// that the module does not define, as a static build adds them to the
+    /// object: on x86-64 the routines of the `long double` of x87
+    /// ([`ryvex_codegen::x87`]) and the call through an image of the
+    /// registers ([`ryvex_codegen::sysv::CALL`]), on AArch64 that call
+    /// ([`ryvex_codegen::aapcs64::CALL`]).
+    pub(crate) fn helpers(self, module: &Module) -> Vec<CompiledFunction> {
+        match self {
+            Isa::X86_64 => {
+                let mut v = ryvex_codegen::x87::functions(module, true);
+                if ryvex_x64::helpers::needs_sysv_call(module) {
+                    v.push(ryvex_x64::helpers::sysv_call());
+                }
+                v
+            }
+            Isa::Aarch64 if ryvex_a64::helpers::needs_aapcs64_call(module) => vec![ryvex_a64::helpers::aapcs64_call()],
+            Isa::Aarch64 => vec![],
         }
     }
 

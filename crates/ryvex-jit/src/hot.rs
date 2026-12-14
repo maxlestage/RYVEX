@@ -71,12 +71,24 @@ struct Sig {
     ret: Option<Type>,
     extra_rets: Vec<Type>,
     sret: bool,
+    /// The pairs of parameters, and the results, whole in a vector
+    /// register.
+    quads: Vec<u32>,
+    quad_ret: bool,
     conv: ryvex_ir::Conv,
 }
 
 impl Sig {
     fn of(f: &Function) -> Sig {
-        Sig { params: f.params.clone(), ret: f.ret, extra_rets: f.extra_rets.clone(), sret: f.sret, conv: f.conv }
+        Sig {
+            params: f.params.clone(),
+            ret: f.ret,
+            extra_rets: f.extra_rets.clone(),
+            sret: f.sret,
+            quads: f.quads.clone(),
+            quad_ret: f.quad_ret,
+            conv: f.conv,
+        }
     }
 }
 
@@ -530,6 +542,8 @@ impl HotJit {
         // Compile.
         let isa = self.isa;
         let defined = ryvex_x64::defined_symbols(&m);
+        // The signatures of the functions, the same once optimized.
+        let callees = ryvex_x64::lower::Callees::of(&m);
         let mut optimized = m.clone();
         if self.level != Level::O0 {
             ryvex_opt::constload::run_for(&mut optimized, isa.arch().byte_order());
@@ -539,13 +553,25 @@ impl HotJit {
         for (i, _) in &compile {
             let mut f = optimized.functions[*i].clone();
             ryvex_opt::optimize_function_for(&mut f, self.level, layout);
-            code.push(isa.compile_function(&f, &|n| defined.contains(n))?);
+            code.push(isa.compile_function(&f, &|n| defined.contains(n), &callees)?);
         }
+        // The functions of the backend this code calls, in its own chunk
+        // (where a call of short reach finds them), after the others.
+        let called: HashSet<String> = code.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.clone()).collect();
+        let helpers: Vec<_> = isa
+            .helpers(&m)
+            .into_iter()
+            .filter(|h| called.contains(&h.name) && !has_body(&m, &h.name) && m.data_object(&h.name).is_none())
+            .collect();
+        let helper_names: Vec<String> = helpers.iter().map(|h| h.name.clone()).collect();
+        let first_helper = code.len();
+        code.extend(helpers);
 
         // The symbols outside the module.
         let mut externals: Vec<(String, usize)> = vec![];
         let mut need_external = |name: &str, jit: &HotJit| -> Result<(), Error> {
             if has_body(&m, name)
+                || helper_names.iter().any(|h| h == name)
                 || m.data_object(name).is_some()
                 || jit.external_stubs.contains_key(name)
                 || externals.iter().any(|(n, _)| n == name)
@@ -595,6 +621,7 @@ impl HotJit {
         for r in code.iter().flat_map(|f| &f.relocs).filter(|r| isa.short_call(r.kind)) {
             let name = r.symbol.as_str();
             if new_slots.contains(&name)
+                || helper_names.iter().any(|h| h == name)
                 || externals.iter().any(|(n, _)| n == name)
                 || veneers.iter().any(|(n, _)| *n == name)
             {
@@ -643,9 +670,11 @@ impl HotJit {
             };
         }
         let resolve = |name: &str| -> Result<u64, Error> {
-            slot_stub
-                .get(name)
-                .copied()
+            helper_names
+                .iter()
+                .position(|h| h == name)
+                .map(|k| chunk + func_at[first_helper + k])
+                .or_else(|| slot_stub.get(name).copied())
                 .or_else(|| if has_body(&m, name) { self.slots.get(name).map(|s| s.stub) } else { None })
                 .or_else(|| data_addr.get(name).copied())
                 .or_else(|| self.external_stubs.get(name).map(|e| e.0))

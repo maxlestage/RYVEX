@@ -1934,14 +1934,6 @@ impl<'a> FnGen<'a> {
     /// save areas `va_start` points into.
     fn variadic_entry(&mut self, sig: &abi::Sig, incoming: &[Value]) -> Result<()> {
         let def = self.def;
-        if self.conv == Conv::SysV
-            && def.ty.params.iter().chain([&def.ty.ret]).any(|t| abi::quad_members(t, self.conv, self.types) > 0)
-        {
-            return err(
-                def.loc,
-                "a function with variable arguments that has a vector of 16 bytes for a parameter or its result is not supported on x86-64",
-            );
-        }
         let stack = self.push(Inst::StackArgs(0), Some(T::Ptr));
         self.in_stack = Some(stack);
         let mut slots = abi::Slots::new(self.conv);
@@ -2021,12 +2013,14 @@ impl<'a> FnGen<'a> {
         let (ng, nf) = (abi::gpr_count(self.conv), abi::fpr_count(self.conv));
         let save = match self.conv {
             Conv::SysV => {
+                // The registers of SSE whole, as `va_arg` of a vector of 16
+                // bytes reads them.
                 let area = self.slot(48 + 16 * 8, 16);
                 for (i, &v) in incoming[..ng].iter().enumerate() {
                     self.store(v, area, 8 * i as i64);
                 }
-                for j in 0..nf {
-                    self.store(incoming[ng + j], area, 48 + 16 * j as i64);
+                for j in 0..2 * nf {
+                    self.store(incoming[ng + j], area, 48 + 8 * j as i64);
                 }
                 VaSave { gpr: area, fpr: area, stack, fixed_gpr, fixed_fpr, fixed_stack }
             }
@@ -4419,14 +4413,6 @@ impl<'a> FnGen<'a> {
         loc: Loc,
     ) -> Result<RV> {
         let fixed: Vec<Type> = fty.params.clone();
-        if self.conv == Conv::SysV
-            && vals.iter().map(|v| &v.1).chain([&fty.ret]).any(|t| abi::quad_members(t, self.conv, self.types) > 0)
-        {
-            return err(
-                loc,
-                "a vector of 16 bytes passed to or returned by a function with variable arguments of the module is not supported on x86-64",
-            );
-        }
         let sig = abi::signature(&fixed, &fty.ret, self.conv, self.types, None, false);
         // Each value with the place the convention gives it.
         let mut slots = abi::Slots::new(self.conv);
@@ -4523,6 +4509,7 @@ impl<'a> FnGen<'a> {
             }
         }
         // Every register, then the words of the stack the arguments take.
+        let placed_high = placed.iter().any(|p| matches!(p.1, Slot::FprHigh(_)));
         let params = abi::variadic_params(self.conv);
         let mut args: Vec<Value> = params.iter().map(|&t| self.zero_of(t)).collect();
         for (v, s) in placed {
@@ -4555,7 +4542,10 @@ impl<'a> FnGen<'a> {
             };
             args[i] = x;
         }
-        if abi::fpr_halves(self.conv) == 2 {
+        if self.conv == Conv::SysV {
+            return self.call_variadic_sysv(target, args, fty, &sig, (ret_ty, sret_slot), placed_high, loc);
+        }
+        if self.conv == Conv::Aapcs64 {
             // AArch64 Linux: every vector register whole, through the
             // image of the registers.
             use ryvex_codegen::aapcs64 as image;
@@ -4594,6 +4584,62 @@ impl<'a> FnGen<'a> {
         }
         let call = self.call_words(target, args, &params, x8, sig.ir_ret);
         self.call_result(call, &sig, ret_ty, sret_slot)
+    }
+
+    /// x86-64: the call of a function with variable arguments given every
+    /// register, each of SSE whole ([`abi::variadic_params`]), then the
+    /// words of the stack: `args`. A function of the module receives them
+    /// so (the backend places the halves of each register of SSE of a call
+    /// that gives a function of the module its parameters in it). Another,
+    /// or one through a pointer, which may be a function of another module
+    /// (whose register of SSE holds a `double`), is given the low halves
+    /// alone, or every register whole through the image of
+    /// [`ryvex_codegen::sysv`] where a high half holds something (a vector
+    /// of 16 bytes) or the function returns one in xmm0 whole; a call
+    /// through a pointer always so, as the function may be one of the
+    /// module, which reads every parameter (but one that returns a `long
+    /// double`, which the image does not read in st0).
+    #[allow(clippy::too_many_arguments)]
+    fn call_variadic_sysv(
+        &mut self,
+        target: std::result::Result<Rc<str>, Value>,
+        mut args: Vec<Value>,
+        fty: &FuncType,
+        sig: &abi::Sig,
+        (ret_ty, sret_slot): (&Type, Option<Value>),
+        high: bool,
+        loc: Loc,
+    ) -> Result<RV> {
+        let (ng, nf) = (abi::gpr_count(self.conv), abi::fpr_count(self.conv));
+        let mut params = abi::variadic_params(self.conv);
+        let (_, quad_ret) = abi::quads(&fty.params, &fty.ret, sig, self.conv, self.types);
+        let own = matches!(&target, Ok(s) if self.defined.contains(s));
+        let x87 = sig.ret == Class::X87;
+        if !own && (high || quad_ret || target.is_err() && !x87) {
+            if x87 {
+                return err(
+                    loc,
+                    "a call that passes a vector of 16 bytes and returns a `long double` is not supported",
+                );
+            }
+            let function = match target {
+                Ok(s) => self.push(Inst::Addr(s.to_string()), Some(T::Ptr)),
+                Err(p) => p,
+            };
+            let quads: Vec<u32> = (0..nf).map(|j| (ng + 2 * j) as u32).collect();
+            let rets: Vec<T> = sig.ir_ret.into_iter().chain(sig.extra_rets.iter().copied()).collect();
+            let results = self.call_image_sysv(function, &args, &quads, &rets, quad_ret);
+            return self.results(results, sig, ret_ty, sret_slot);
+        }
+        if !own {
+            // The low halves.
+            for j in (0..nf).rev() {
+                args.remove(ng + 2 * j + 1);
+                params.remove(ng + 2 * j + 1);
+            }
+        }
+        let call = self.call_words(target, args, &params, false, sig.ir_ret);
+        self.call_result(call, sig, ret_ty, sret_slot)
     }
 
     /// The words of a structure that goes whole on the stack, as it is in
@@ -4686,6 +4732,27 @@ impl<'a> FnGen<'a> {
     /// passes by address is found through the address in its word.
     fn va_arg_words(&mut self, addr: Value, ty: &Type) -> RV {
         let mut p = self.load(T::Ptr, addr, 0);
+        if ty.is_vector() {
+            // A vector in the words of its bytes, from an even place when it
+            // is aligned to 16 bytes (MIPS64, RISC-V 64, LoongArch), at the
+            // end of its word when it is smaller on big-endian PowerPC64;
+            // or through the address in its word.
+            let (class, _) = abi::classify(ty, self.conv, self.types, Pass::Variable);
+            if class == Class::Indirect {
+                let next = self.ptr_add_const(p, 8);
+                self.store(next, addr, 0);
+                return RV::Mem(self.load(T::Ptr, p, 0));
+            }
+            if abi::va_even(ty, self.conv, self.types) {
+                p = self.align16(p);
+            }
+            let next = self.ptr_add_const(p, self.size(ty).next_multiple_of(8) as i64);
+            self.store(next, addr, 0);
+            return match class {
+                Class::Right(n) => RV::Mem(self.ptr_add_const(p, 8 - n as i64)),
+                _ => RV::Mem(p),
+            };
+        }
         if self.types.is_pair(ty) && !abi::va_arg_indirect(ty, self.conv, self.types) {
             // Its two words, from an even place where the convention says
             // so.
@@ -4724,7 +4791,7 @@ impl<'a> FnGen<'a> {
     fn va_arg_words32(&mut self, addr: Value, ty: &Type) -> RV {
         let mut p = self.load(T::Ptr, addr, 0);
         let (size, align) = (self.size(ty), self.types.align(ty));
-        let indirect = self.conv == Conv::Ilp32d && (ty.is_record() || self.types.is_quad(ty)) && size > 8;
+        let indirect = self.conv == Conv::Ilp32d && (ty.is_aggregate_value() || self.types.is_quad(ty)) && size > 8;
         let align8 = match self.conv {
             Conv::Ilp32d => !indirect && align == 8,
             Conv::AapcsVfp => align >= 8,
@@ -4744,7 +4811,7 @@ impl<'a> FnGen<'a> {
         self.store(next, addr, 0);
         if indirect {
             RV::Mem(self.load(T::Ptr, p, 0))
-        } else if ty.is_record() || self.types.is_quad(ty) {
+        } else if ty.is_aggregate_value() || self.types.is_quad(ty) {
             RV::Mem(p)
         } else {
             RV::Val(self.load(vt(ty), p, 0))
@@ -4763,6 +4830,9 @@ impl<'a> FnGen<'a> {
             return Ok(self.va_arg_s390x(addr, ty));
         }
         let quads = abi::quad_members(ty, self.conv, self.types);
+        if quads > 0 && self.conv == Conv::SysV {
+            return Ok(RV::Mem(self.va_arg_sse(addr)));
+        }
         if quads > 0 {
             return Ok(RV::Mem(self.va_arg_quads(addr, quads)));
         }
@@ -4779,9 +4849,11 @@ impl<'a> FnGen<'a> {
         if ty.is_int128() || abi::even_pair(ty, self.conv, self.types) {
             return Ok(RV::Mem(self.va_arg_int128(addr)));
         }
-        if !ty.is_record() {
+        if !ty.is_aggregate_value() {
             return self.va_arg_scalar(addr, ty).map(RV::Val);
         }
+        // A structure, or a vector of 8 bytes or fewer: in its pieces. On
+        // AArch64, a vector of more than 16 bytes through its address.
         let (class, _) = abi::classify(ty, self.conv, self.types, Pass::Variable);
         match class {
             Class::Pieces(ps) if self.conv == Conv::SysV => Ok(self.va_arg_eightbytes(addr, ty, &ps)),
@@ -4855,6 +4927,36 @@ impl<'a> FnGen<'a> {
         self.store(p, tmp, 0);
         let next = self.ptr_add_const(p, 16);
         self.store(next, addr, field);
+        self.jump(end);
+        self.switch_to(end);
+        self.load(T::Ptr, tmp, 0)
+    }
+
+    /// x86-64: the address of a vector of 16 bytes, in the save area of the
+    /// registers of SSE, whole, when one is left, else on the stack at a
+    /// multiple of 16 bytes.
+    fn va_arg_sse(&mut self, addr: Value) -> Value {
+        let tmp = self.slot(8, 8);
+        let (reg, mem, end) = (self.new_block(), self.new_block(), self.new_block());
+        let fp = self.load(T::I32, addr, 4);
+        let lim = self.iconst(T::I32, 176 - 16);
+        let c = self.icmp(ICond::Ule, fp, lim);
+        self.term(Term::Br(c, reg, mem));
+        self.switch_to(reg);
+        let save = self.load(T::Ptr, addr, 16);
+        let o64 = self.resize(fp, T::I64, false);
+        let p = self.ptr_add(save, o64);
+        self.store(p, tmp, 0);
+        let st = self.iconst(T::I32, 16);
+        let next = self.bin(IrBin::Add, fp, st);
+        self.store(next, addr, 4);
+        self.jump(end);
+        self.switch_to(mem);
+        let over = self.load(T::Ptr, addr, 8);
+        let p = self.align16(over);
+        self.store(p, tmp, 0);
+        let next = self.ptr_add_const(p, 16);
+        self.store(next, addr, 8);
         self.jump(end);
         self.switch_to(end);
         self.load(T::Ptr, tmp, 0)

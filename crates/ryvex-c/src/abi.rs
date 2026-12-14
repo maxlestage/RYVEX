@@ -68,6 +68,18 @@
 //! align them to more than 8 bytes, but those of 16 bytes that are in an
 //! even pair of registers ([`even_pair`]).
 //!
+//! `va_arg` reads a vector of GCC where clang's caller puts it
+//! ([`va_arg_vector_refused`] says where it does not): on x86-64 one of 16
+//! bytes in the save area of the registers of SSE, which a function with
+//! variable arguments receives whole ([`fpr_halves`]), else on the stack
+//! at a multiple of 16 bytes, a smaller one as a structure of its size; on
+//! AArch64 Linux one of 16 bytes in the save area of the vector registers
+//! or on the stack at a multiple of 16, one of 8 bytes there too, one of 4
+//! in the save area of the integer registers, a larger one through its
+//! address; elsewhere in the words of the arguments as a call passes it
+//! ([`vector`]): through its address on Windows on x86-64 and s390x, in an
+//! even pair of words on RISC-V 64 and LoongArch for 16 bytes.
+//!
 //! # Windows on x86-64
 //!
 //! The Microsoft convention gives each argument one position, whatever its
@@ -895,16 +907,15 @@ pub fn va_arg_indirect(t: &Type, conv: Conv, types: &Types) -> bool {
 /// whose members align them to more than 8 bytes but those in an even pair
 /// of registers ([`even_pair`]), which the convention places otherwise
 /// than the mapping, a `long double` where C has another type for it than
-/// RYVEX ([`long_double_refused`]), and a vector, on every target.
+/// RYVEX ([`long_double_refused`]), and the vectors of [`va_arg_vector_refused`].
 pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static str> {
     if let Some(why) = types.long_double_refused
         && has_long_double(t, types)
     {
         return Some(why);
     }
-    // A vector is read nowhere.
     if t.is_vector() {
-        return Some("a vector");
+        return va_arg_vector_refused(t, conv, types);
     }
     match conv {
         // AArch64: a homogeneous aggregate of `long double` is in the save
@@ -926,6 +937,45 @@ pub fn va_arg_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static st
         Conv::Aapcs64 if t.is_record() && natural_align(t, types) > 8 && !even_pair(t, conv, types) => {
             Some("a structure aligned to more than 8 bytes")
         }
+        _ => None,
+    }
+}
+
+/// Why `va_arg` does not read a vector of this type, if it does not: where
+/// a call does not pass it ([`vector_refused`]: in the registers of SSE,
+/// NEON or the floats of i686, ARMv7 and SPARC64, those of Altivec for one
+/// of 16 bytes on PowerPC64, whole in a vector register on macOS and
+/// Windows on ARM64, one of more than 16 bytes on x86-64, and one of one
+/// `double` on x86-64 Linux), and where clang's `va_arg` does not read it
+/// where clang's caller puts it, so that neither tells where it is: one of
+/// more than 16 bytes on PowerPC64 and Windows on ARM64 (`va_arg` reads it
+/// in place, the caller gives the address of a copy), one of 8 bytes or
+/// fewer of several elements on Windows on x86-64 (`va_arg` reads it in
+/// place, the caller gives an address, as for a larger one), one of more
+/// than 4 bytes and at most 8 on Windows on ARM64 (the caller puts it in a
+/// vector register, `va_arg` reads an integer register), and one of fewer
+/// than 8 bytes on big-endian MIPS64 (each at its own end of the
+/// doubleword). The others are read as clang reads them, where its caller
+/// puts them ([`vector`]).
+pub fn va_arg_vector_refused(t: &Type, conv: Conv, types: &Types) -> Option<&'static str> {
+    let (_, n) = t.vector()?;
+    if let Some(why) = vector_refused(t, conv, types, Pass::Variable) {
+        return Some(why);
+    }
+    let size = types.size(t);
+    match conv {
+        Conv::Elfv2 | Conv::Elfv1 | Conv::WinArm64 if size > 16 => Some(
+            "a vector of more than 16 bytes (clang's va_arg reads it in place, its caller passes the address of a copy)",
+        ),
+        Conv::Win64 if size <= 8 && n > 1 => Some(
+            "a vector of 8 bytes or fewer of several elements on Windows (clang's va_arg reads it in place, its caller passes the address of a copy)",
+        ),
+        Conv::WinArm64 if size > 4 && size <= 8 => Some(
+            "a vector of 8 bytes on Windows on ARM64 (clang's caller puts it in a vector register, its va_arg reads an integer register)",
+        ),
+        Conv::N64 if types.big_endian && size < 8 => Some(
+            "a vector of fewer than 8 bytes on big-endian MIPS64 (clang's va_arg reads it at the other end of its doubleword than its caller puts it)",
+        ),
         _ => None,
     }
 }
@@ -1674,11 +1724,13 @@ fn int128(conv: Conv, pass: Pass) -> (Class, Option<String>) {
 /// `__int128` on RISC-V, LoongArch, SPARC64, Windows on ARM64 and macOS on
 /// Apple Silicon, a `long double` of 128 bits on RISC-V 64, LoongArch,
 /// MIPS64 and SPARC64, a vector of 16 bytes aligned to 16 on RISC-V 64 and
-/// LoongArch ([`vector_pair`]).
+/// LoongArch ([`vector_pair`]), a vector aligned to 16 bytes or more on
+/// MIPS64.
 pub fn va_even(t: &Type, conv: Conv, types: &Types) -> bool {
     t.is_int128() && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::V9 | Conv::WinArm64 | Conv::Apple64)
         || *t == Type::Double(true) && matches!(conv, Conv::Lp64d | Conv::La64 | Conv::N64 | Conv::V9)
         || vector_pair(t, conv, types)
+        || conv == Conv::N64 && t.is_vector() && types.align(t) >= 16
 }
 
 /// RISC-V 64 and LoongArch: a vector of 16 bytes aligned to 16, which
@@ -3130,7 +3182,8 @@ pub enum Slot {
     Gpr(usize),
     Fpr(usize),
     /// AArch64 Linux: the high 64 bits of a vector register, where a
-    /// `long double` of 128 bits has its high half.
+    /// `long double` of 128 bits has its high half; x86-64: of a register of
+    /// SSE, where a vector of 16 bytes has its high half.
     FprHigh(usize),
     Stack(usize),
 }
@@ -3209,7 +3262,7 @@ impl Slots {
     /// double` of 128 bits (one, or a homogeneous aggregate of them): a
     /// vector register each, both halves in it, when enough are left; else
     /// the stack from a multiple of 16 bytes, and no later float takes a
-    /// register.
+    /// register. x86-64: those of a vector of 16 bytes (`n` is 1), so.
     pub fn quads(&mut self, n: usize) -> Vec<[Slot; 2]> {
         let fprs = arg_regs(self.conv).1;
         if self.fprs + n <= fprs {
@@ -3250,8 +3303,8 @@ impl Slots {
 /// ([`ryvex_ir::Inst::StackArgs`]), as many words as there are; a call
 /// passes the words it needs after the registers, by the index
 /// [`variadic_index`] gives them. Not for the targets whose `va_list` is a
-/// pointer, see [`variadic_words`]. On AArch64 Linux each float register is
-/// two `f64`, its low and high halves ([`fpr_halves`]).
+/// pointer, see [`variadic_words`]. On AArch64 Linux and x86-64 each float
+/// register is two `f64`, its low and high halves ([`fpr_halves`]).
 pub fn variadic_params(conv: Conv) -> Vec<T> {
     let (gprs, fprs) = arg_regs(conv);
     let mut v = vec![T::I64; gprs];
@@ -3261,9 +3314,10 @@ pub fn variadic_params(conv: Conv) -> Vec<T> {
 
 /// The values of the IR of a float register among [`variadic_params`]: 2
 /// on AArch64 Linux, whose vector registers hold a `long double` of 128
-/// bits whole (the parameters are [`ryvex_ir::Function::quads`]), else 1.
+/// bits whole, and on x86-64, whose registers of SSE hold a vector of 16
+/// bytes whole (the parameters are [`ryvex_ir::Function::quads`]), else 1.
 pub fn fpr_halves(conv: Conv) -> usize {
-    if conv == Conv::Aapcs64 { 2 } else { 1 }
+    if matches!(conv, Conv::Aapcs64 | Conv::SysV) { 2 } else { 1 }
 }
 
 /// The index, in [`variadic_params`], of a slot: past them for a word of

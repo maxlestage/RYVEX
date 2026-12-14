@@ -158,6 +158,10 @@ const INTERP_BUILTINS: &[&str] = &[
     "_exit", "abort",
 ];
 
+/// The call of System V through an image of its registers
+/// (`ryvex_codegen::sysv`), which the interpreter makes too.
+const SYSV_CALL: &str = "__ryvex_sysv_call";
+
 /// Whether the module only calls functions the interpreter provides.
 fn interpretable(m: &Module) -> bool {
     let mut ok = true;
@@ -166,6 +170,7 @@ fn interpretable(m: &Module) -> bool {
             if let Inst::Call(name, ..) | Inst::Addr(name) = f.inst(v)
                 && !m.defines(name)
                 && !INTERP_BUILTINS.contains(&name.as_str())
+                && name != SYSV_CALL
             {
                 ok = false;
             }

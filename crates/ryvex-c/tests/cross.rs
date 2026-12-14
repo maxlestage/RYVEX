@@ -31,9 +31,9 @@
 //!   `abi/long_double_edges.c` against clang and against GCC (`gcc -m32`
 //!   for i686), and the programs with the C library, natively;
 //! - the vectors of GCC (`vector_size`) as arguments, variable ones too
-//!   (from RYVEX to clang's `va_arg`), and results, the two sides of
-//!   `abi/vectors.c`, on every target but i686, ARMv7 and SPARC64, whose
-//!   conventions RYVEX refuses for them;
+//!   (each compiler's `va_arg` reading what each passes), and results,
+//!   the two sides of `abi/vectors.c`, on every target but i686, ARMv7 and
+//!   SPARC64, whose conventions RYVEX refuses for them;
 //! - on AArch64, the structures and unions of 16 bytes aligned to 16 by
 //!   their members (a `long double` with a `long`, an `__int128`), in even
 //!   pairs of registers, `abi/aligned_records.c`;
@@ -42,7 +42,10 @@
 //! - constructors and destructors of several priorities on x86-64, AArch64
 //!   and RISC-V 64, with the C library of the target: the halves of
 //!   `windows/c/constructors.c` by either compiler, linked by `ld.lld` and,
-//!   on an x86-64 host, by its `cc`, run in the order of clang's program.
+//!   on an x86-64 host, by its `cc`, run in the order of clang's program;
+//!   on every target, in the static executables RYVEX links alone,
+//!   `linux/constructors.c` whole and in two objects, at -O0 and -O2,
+//!   printing what clang's program prints.
 //!
 //! `long double` is left out of the other programs (`-DWIDE=double`) but on
 //! s390x, whose processor computes with it: elsewhere a binary128 one
@@ -829,10 +832,11 @@ fn wide_integers(m: Machine) {
 
 /// The vectors of GCC (`vector_size`) of 2 to 64 bytes, of integers and
 /// floats, as arguments (among integers and floats, past the registers,
-/// on the stack, among variable arguments) and results, the two sides of
-/// `abi/vectors.c`: whole in a register of SSE (x86-64) or a `q` register
-/// (AArch64) at 16 bytes, in integer registers elsewhere, by the address
-/// of a copy where clang passes them so.
+/// on the stack, among variable arguments, read by the `va_arg` of each
+/// side) and results, the two sides of `abi/vectors.c`: whole in a
+/// register of SSE (x86-64) or a `q` register (AArch64) at 16 bytes, in
+/// integer registers elsewhere, by the address of a copy where clang
+/// passes them so.
 fn vector_calls(m: Machine) {
     let Some(clang) = m.tools() else { return };
     let checks = both_ways(m, clang, "vectors.c", 100);
@@ -1632,4 +1636,223 @@ fn constructors_and_destructors_run_as_clang_s_on_x86_64() {
 fn constructors_and_destructors_run_as_clang_s_on_aarch64_and_riscv64() {
     constructors_and_destructors(AARCH64);
     constructors_and_destructors(RISCV64);
+}
+
+/// What `linux/constructors.c` prints: the constructors by priority, the
+/// lowest first, the default last, before `main`; the destructors in the
+/// other order after it, whether `main` returns or ends the program.
+const STATIC_STRUCTORS: &str = "\
+second: constructor 101
+first: constructor 150
+second: constructor 200
+first: constructor 400
+first: constructor
+second: constructor
+second: constructor 65535
+main: 1111 steps
+second: destructor
+first: destructor, -1 steps
+first: destructor 300
+second: destructor 200
+";
+
+impl Machine {
+    /// [`Machine::system`], whose entry runs the constructors and
+    /// destructors of the program through the startup code of RYVEX
+    /// ([`ryvex_codegen::runtime::startup`]), from the arrays `ld.lld`
+    /// puts between the symbols it defines; its `exit` runs the
+    /// destructors first.
+    fn system_with_startup(self) -> Vec<u8> {
+        use ryvex_codegen::runtime;
+        let pointer = if self.ilp32() { 4 } else { 8 };
+        let write = if self.ilp32() {
+            "export fn @write(i32, ptr, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
+             v2:i32 = param 2\n  v3:i64 = zext v2\n  v4:i64 = sys write(v0, v1, v3)\n  v5:i32 = trunc v4\n  \
+             ret v5\n}\n"
+        } else {
+            "export fn @write(i32, ptr, i64) -> i64 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
+             v2:i64 = param 2\n  v3:i64 = sys write(v0, v1, v2)\n  ret v3\n}\n"
+        };
+        let mut system = parse::module(&format!(
+            "{write}\nexport fn @exit(i32) {{\nb0:\n  v0:i32 = param 0\n  call @{}()\n  sys exit(v0)\n  trap\n}}\n",
+            runtime::RUN_FINI
+        ))
+        .unwrap();
+        let startup = runtime::startup(&[ryvex_ir::Type::I32, ryvex_ir::Type::Ptr], Some(ryvex_ir::Type::I32), pointer);
+        system.functions.extend(startup.functions);
+        system.data.extend(startup.data);
+        if self.arch == Arch::Armv7 {
+            system.functions.extend(ryvex_armv7::aeabi().functions);
+        } else if self.ilp32() {
+            system.functions.extend(parse::module(&int64_support()).unwrap().functions);
+        }
+        let rt = if self.ilp32() { ryvex_codegen::runtime::module_32() } else { ryvex_codegen::runtime::module() };
+        for f in rt.functions {
+            if !system.defines(&f.name) {
+                system.functions.push(f);
+            }
+        }
+        let mut obj = self.backend(&system);
+        for f in &mut obj.functions {
+            if f.name == "write" || f.name == "exit" {
+                f.linkage = Linkage::Export;
+            }
+        }
+        obj.functions.insert(0, runtime::start_calling(self.start(), runtime::START_MAIN));
+        elf::write_object(&obj).unwrap()
+    }
+
+    /// A module made a static executable by RYVEX alone.
+    fn executable(self, m: &ryvex_ir::Module) -> Vec<u8> {
+        match self.arch {
+            Arch::X86_64 => ryvex_x64::compile_executable(m),
+            Arch::Aarch64 => ryvex_a64::compile_executable(m),
+            Arch::Riscv64 => ryvex_rv64::compile_executable(m),
+            Arch::Loongarch64 => ryvex_la64::compile_executable(m),
+            Arch::Ppc64le => ryvex_ppc64::compile_executable(m),
+            Arch::Mips64el => ryvex_mips64::compile_executable_in(ByteOrder::Little, m),
+            Arch::Mips64 => ryvex_mips64::compile_executable_in(ByteOrder::Big, m),
+            Arch::Ppc64 => ryvex_ppc64::compile_executable_in(ByteOrder::Big, m),
+            Arch::Sparc64 => ryvex_sparc64::compile_executable(m),
+            Arch::I686 => ryvex_x86::compile_executable(m),
+            Arch::Riscv32 => ryvex_rv32::compile_executable(m),
+            Arch::Armv7 => ryvex_armv7::compile_executable(m),
+            _ => ryvex_s390x::compile_executable(m),
+        }
+        .unwrap_or_else(|e| panic!("{}: executable: {e}", self.name()))
+    }
+
+    /// Modules compiled apart, linked by RYVEX into a static executable:
+    /// the entry and the startup code with the first, which defines `main`.
+    fn executable_of(self, modules: Vec<ryvex_ir::Module>) -> Vec<u8> {
+        use ryvex_codegen::runtime;
+        let mut objects = vec![];
+        let mut entry = None;
+        for (i, mut m) in modules.into_iter().enumerate() {
+            if self.ilp32() {
+                runtime::link_into_32(&mut m).unwrap();
+            } else {
+                runtime::link_into(&mut m).unwrap();
+            }
+            let mut start = None;
+            if i == 0 {
+                let callee = runtime::add_startup(&mut m, if self.ilp32() { 4 } else { 8 }).unwrap();
+                start = Some(runtime::start_calling(self.start(), callee));
+            }
+            let mut obj = self.backend(&m);
+            if let Some(start) = start {
+                entry = Some(start.name.clone());
+                obj.functions.insert(0, start);
+            }
+            objects.push(obj);
+        }
+        elf::link_executable(&objects, &entry.expect("a first module"))
+            .unwrap_or_else(|e| panic!("{}: link: {e}", self.name()))
+    }
+
+    /// Runs a static executable, under qemu where the host does not run it
+    /// itself: what it printed and its status.
+    fn run_executable(self, name: &str, bytes: &[u8]) -> (String, Option<i32>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new(&format!("{}-{name}", self.name()));
+        let program = dir.0.join("program");
+        std::fs::write(&program, bytes).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = match self.qemu() {
+            Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
+            None => Command::new(&program).output().unwrap(),
+        };
+        (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
+    }
+}
+
+/// Constructors and destructors of several priorities in the static
+/// executables RYVEX links alone: `linux/constructors.c`, whose `main`
+/// returns or calls `exit`, compiled by ryvex-c at -O0 and -O2, whole
+/// ([`Machine::executable`], the startup code its entry calls) and in two
+/// halves linked together ([`Machine::executable_of`]), prints
+/// [`STATIC_STRUCTORS`], as clang's program does: linked with the C
+/// library of the target where it is installed (by `ld.lld`, and by `cc`
+/// on an x86-64 host), whose startup code runs the arrays GNU ld and
+/// `ld.lld` sort; elsewhere with [`Machine::system_with_startup`].
+fn constructors_of_static_executables(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/linux/constructors.c");
+    // The C library of big-endian PowerPC64 is of ELFv1.
+    let libc = if m.arch == Arch::Ppc64 { None } else { m.libc(clang) };
+    let gnu_ld = m.arch == Arch::X86_64 && m.qemu().is_none() && have("cc");
+    let compile = |level: Level, defines: &[&str]| -> ryvex_ir::Module {
+        ryvex_c::compile_unit(&source, &m.options(level, defines))
+            .unwrap_or_else(|e| panic!("{}: {e}", m.name()))
+            .module
+    };
+    let mut programs = 0;
+    for exit in [false, true] {
+        let want = (STATIC_STRUCTORS.to_string(), Some(if exit { 3 } else { 0 }));
+        let with = |more: &'static str| -> Vec<&'static str> { if exit { vec!["EXIT", more] } else { vec![more] } };
+        let defines: Vec<&str> = if exit { vec!["EXIT"] } else { vec![] };
+        let tag = if exit { "exit" } else { "return" };
+        // clang's program.
+        let object = m.by_clang(clang, &source, &defines);
+        let mut runs = vec![];
+        match &libc {
+            Some(libc) => {
+                runs.push(("ld.lld, with the C library", m.run_with_libc(&format!("cs-{tag}"), &[&object], libc)))
+            }
+            None => runs.push(("ld.lld", m.run(&format!("cs-{tag}"), &[&m.system_with_startup(), &object]))),
+        }
+        if gnu_ld {
+            let dir = TempDir::new(&format!("cs-{tag}-cc"));
+            std::fs::write(dir.0.join("c.o"), &object).unwrap();
+            let out =
+                Command::new("cc").current_dir(&dir.0).args(["-no-pie", "c.o", "-o", "program"]).output().unwrap();
+            assert!(out.status.success(), "cc: {}", String::from_utf8_lossy(&out.stderr));
+            let out = Command::new(dir.0.join("program")).output().unwrap();
+            runs.push(("cc", (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())));
+        }
+        for (linker, got) in runs {
+            assert!(
+                got == want,
+                "{} {tag}, by {clang}, {linker}: {:?} {}",
+                m.name(),
+                got.1,
+                difference(&got.0, &want.0)
+            );
+        }
+        for level in [Level::O0, Level::O2] {
+            let whole = m.executable(&compile(level, &defines));
+            let halves = m.executable_of(vec![compile(level, &with("FIRST")), compile(level, &with("SECOND"))]);
+            for (what, exe) in [("whole", whole), ("halves", halves)] {
+                let got = m.run_executable(&format!("cs-{tag}-{level:?}-{what}"), &exe);
+                assert!(
+                    got == want,
+                    "{} {tag} at {level:?}, {what}, linked by RYVEX: {:?} {}",
+                    m.name(),
+                    got.1,
+                    difference(&got.0, &want.0)
+                );
+                programs += 1;
+            }
+        }
+    }
+    eprintln!("{}: constructors of static executables, {programs} programs of RYVEX as clang's", m.name());
+}
+
+#[test]
+fn constructors_of_static_executables_on_x86_64_and_i686() {
+    constructors_of_static_executables(X86_64);
+    constructors_of_static_executables(I686);
+}
+
+#[test]
+fn constructors_of_static_executables_on_aarch64_and_riscv64() {
+    constructors_of_static_executables(AARCH64);
+    constructors_of_static_executables(RISCV64);
+}
+
+#[test]
+fn constructors_of_static_executables_on_the_other_targets() {
+    for m in [LOONGARCH64, PPC64LE, MIPS64EL, MIPS64, S390X, PPC64, SPARC64, RISCV32, ARMV7] {
+        constructors_of_static_executables(m);
+    }
 }

@@ -96,6 +96,81 @@ pub fn is_structor_section(section: &str) -> bool {
     structors_of_section(section).is_some()
 }
 
+/// The arrays of addresses of functions the startup code of a program calls:
+/// before `main` those of `.preinit_array`, then those of `.init_array`, in
+/// their order; after it those of `.fini_array`, in the other order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StartupArray {
+    Preinit,
+    Init,
+    Fini,
+}
+
+impl StartupArray {
+    /// The symbols of its first address and of the end of its last, which
+    /// the linker defines.
+    pub fn bounds(self) -> (&'static str, &'static str) {
+        match self {
+            StartupArray::Preinit => ("__preinit_array_start", "__preinit_array_end"),
+            StartupArray::Init => ("__init_array_start", "__init_array_end"),
+            StartupArray::Fini => ("__fini_array_start", "__fini_array_end"),
+        }
+    }
+}
+
+/// Where the addresses of a section go in the arrays of the startup code,
+/// as the default script of GNU ld places them: the array; the place of the
+/// section in it, by which the linker sorts the sections of all the objects
+/// (`SORT_BY_INIT_PRIORITY`: those of a priority, the lowest first, then
+/// those without one, each group in the order of the objects); and whether
+/// its addresses are in the other order (`.ctors` and `.dtors`, whose
+/// addresses GCC wrote for a loop that starts at their end: GNU ld copies
+/// their words backwards into `.init_array` and `.fini_array`, and reads the
+/// priority of `.ctors.N` as 65535 - N). `None` for any other section.
+pub fn startup_array(section: &str) -> Option<(StartupArray, (bool, u16), bool)> {
+    if section == ".preinit_array" {
+        return Some((StartupArray::Preinit, (false, 0), false));
+    }
+    let plain = |s: &str| s == ".init_array" || s == ".fini_array";
+    if let Some((fini, priority)) = structors_of_section(section) {
+        let array = if fini { StartupArray::Fini } else { StartupArray::Init };
+        return Some((array, (plain(section), priority), false));
+    }
+    let (array, rest) = if let Some(rest) = section.strip_prefix(".ctors") {
+        (StartupArray::Init, rest)
+    } else {
+        (StartupArray::Fini, section.strip_prefix(".dtors")?)
+    };
+    if rest.is_empty() {
+        return Some((array, (true, crate::coff::DEFAULT_PRIORITY), true));
+    }
+    let digits = rest.strip_prefix('.')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u16 = digits.parse().ok()?;
+    Some((array, (false, u16::MAX - n), true))
+}
+
+/// The words of a data object of `.ctors` or `.dtors` in the other order,
+/// with their relocations: as GNU ld copies them into `.init_array` and
+/// `.fini_array`.
+fn reversed_words(d: &Data, word: usize) -> Data {
+    let mut out = d.clone();
+    let size = d.size() as usize;
+    let mut bytes = d.bytes.clone();
+    bytes.resize(size, 0);
+    let mut words: Vec<&[u8]> = bytes.chunks(word).collect();
+    words.reverse();
+    out.bytes = words.concat();
+    out.zeros = 0;
+    for r in &mut out.relocs {
+        let at = r.offset as usize;
+        r.offset = (size - word * (at / word + 1) + at % word) as u32;
+    }
+    out
+}
+
 /// Whether a data object is a function descriptor of PowerPC64 ELFv1.
 fn descriptor(arch: Arch, d: &Data) -> bool {
     arch == Arch::Ppc64 && d.section.as_deref() == Some(OPD)
@@ -1289,11 +1364,16 @@ fn data_align_of(arch: Arch, d: &Data) -> u64 {
 /// Links objects into a static executable that starts at `entry`.
 ///
 /// The executable has no unwinder, so the unwinding tables of the objects
-/// ([`crate::unwind`]) are left out. Nor has it a C library to call
-/// constructors and destructors: objects that have some
-/// ([`is_structor_section`]) are refused. When options of [`crate::linkopt`]
-/// are installed on this thread, the whole program is optimized as they say
-/// before it is laid out, and what was done is recorded.
+/// ([`crate::unwind`]) are left out. The addresses of the constructors and
+/// destructors of the objects ([`startup_array`]) are put together, sorted
+/// as GNU ld sorts them, at the end of the read-only data, between the
+/// symbols the startup code reads them from (`__init_array_start` and the
+/// others, [`StartupArray::bounds`]), which the linker defines for every
+/// executable, as GNU ld does, if no object does: an entry that calls them
+/// is the startup code of the program ([`crate::runtime::add_startup`]).
+/// When options of [`crate::linkopt`] are installed on this thread, the
+/// whole program is optimized as they say before it is laid out, and what
+/// was done is recorded.
 pub fn link_executable(objs: &[Object], entry: &str) -> Result<Vec<u8>> {
     let options = crate::linkopt::active();
     let (bytes, report) = link_executable_with(objs, entry, options.as_ref())?;
@@ -1317,20 +1397,21 @@ pub fn link_executable_with(
             arch: o.arch,
             os: o.os,
             functions: o.functions.clone(),
-            data: o.data.iter().filter(|d| !crate::unwind::is_table(d)).cloned().collect(),
+            data: o
+                .data
+                .iter()
+                .filter(|d| !crate::unwind::is_table(d))
+                .map(|d| match d.section.as_deref().and_then(startup_array) {
+                    // `.ctors` and `.dtors`, their words in the order of
+                    // `.init_array` and `.fini_array`.
+                    Some((_, _, true)) => reversed_words(d, if wide(o.arch) { 8 } else { 4 }),
+                    _ => d.clone(),
+                })
+                .collect(),
         })
         .collect();
     let objs = &kept[..];
     let arch = objs.first().ok_or_else(|| Error("nothing to link".into()))?.arch;
-    // Nothing would call them: the entry of these executables calls `main`
-    // alone.
-    if let Some(d) = objs.iter().flat_map(|o| &o.data).find(|d| d.section.as_deref().is_some_and(is_structor_section)) {
-        return Err(Error(format!(
-            "{}: constructors and destructors ({}) are called by the C library: link the objects with cc",
-            d.name,
-            d.section.as_deref().unwrap_or_default()
-        )));
-    }
     if objs.iter().any(|o| elfv1(o.arch, &o.data)) {
         return Err(Error(
             "objects of PowerPC64 ELFv1 (function descriptors) are not linked by RYVEX: link them with GNU ld \
@@ -1351,8 +1432,13 @@ pub fn link_executable_with(
     // objects without zeros after their bytes first, the objects that are
     // only zeros last, so that the zeros that end the segment are in memory
     // only (`.bss`).
-    let read_only: Vec<usize> = (0..datas.len()).filter(|&i| !datas[i].1.writable).collect();
-    let mut writable: Vec<usize> = (0..datas.len()).filter(|&i| datas[i].1.writable).collect();
+    // The arrays of the startup code apart, by array and in the order GNU
+    // ld gives their sections.
+    let array_of = |i: usize| datas[i].1.section.as_deref().and_then(startup_array);
+    let mut arrays: Vec<usize> = (0..datas.len()).filter(|&i| array_of(i).is_some()).collect();
+    arrays.sort_by_key(|&i| array_of(i).map(|(array, place, _)| (array, place)));
+    let read_only: Vec<usize> = (0..datas.len()).filter(|&i| !datas[i].1.writable && array_of(i).is_none()).collect();
+    let mut writable: Vec<usize> = (0..datas.len()).filter(|&i| datas[i].1.writable && array_of(i).is_none()).collect();
     writable.sort_by_key(|&i| {
         let d = datas[i].1;
         match (d.zeros, d.bytes.is_empty()) {
@@ -1373,7 +1459,7 @@ pub fn link_executable_with(
         }
         names.insert(format!("{oi}:{}", f.name), Def::Func(i));
     }
-    for &i in read_only.iter().chain(&writable) {
+    for &i in read_only.iter().chain(&writable).chain(&arrays) {
         let (oi, d) = datas[i];
         names.insert(format!("{oi}:{}", d.name), Def::Data(i));
         if d.linkage == Linkage::Export {
@@ -1451,6 +1537,28 @@ pub fn link_executable_with(
         ro.extend_from_slice(&d.bytes);
         ro.resize(ro.len() + d.zeros as usize, 0);
     }
+    // The arrays of the startup code, read-only after the loader (nothing
+    // relocates a static executable): each between its two symbols.
+    let mut bounds: HashMap<&str, u64> = HashMap::new();
+    for array in [StartupArray::Preinit, StartupArray::Init, StartupArray::Fini] {
+        let (start, end) = array.bounds();
+        let mut first = true;
+        for &i in arrays.iter().filter(|&&i| plan.data[i] && array_of(i).is_some_and(|a| a.0 == array)) {
+            let d = datas[i].1;
+            ro.resize(ro.len().next_multiple_of(data_align_of(arch, d) as usize), 0);
+            if std::mem::take(&mut first) {
+                bounds.insert(start, ro_base + ro.len() as u64);
+            }
+            data_spans.push((i, false, ro.len()));
+            data_addr[i] = ro_base + ro.len() as u64;
+            ro.extend_from_slice(&d.bytes);
+            ro.resize(ro.len() + d.zeros as usize, 0);
+        }
+        if first {
+            bounds.insert(start, ro_base + ro.len() as u64);
+        }
+        bounds.insert(end, ro_base + ro.len() as u64);
+    }
     ro.resize(ro.len().next_multiple_of(data_align), 0);
     let ro_end = ro_base + ro.len() as u64;
     let rw_base = ro_end.next_multiple_of(page) + ro_end % page;
@@ -1472,7 +1580,7 @@ pub fn link_executable_with(
         Def::Data(i) => plan.data[i].then_some(data_addr[i]),
     };
     let resolve = |oi: usize, name: &str| -> Result<u64> {
-        resolve(oi, name).and_then(address).ok_or_else(|| {
+        resolve(oi, name).and_then(address).or_else(|| bounds.get(name).copied()).ok_or_else(|| {
             if crate::threads::is_helper(name) {
                 crate::threads::unsupported(name, arch.name())
             } else {
@@ -1550,6 +1658,14 @@ pub fn link_executable_with(
             value: base + at as u64,
             size: d.size(),
         });
+    }
+    // The bounds of the arrays the linker defined, hidden as GNU ld makes
+    // them.
+    let mut defined_bounds: Vec<(&str, u64)> =
+        bounds.iter().filter(|(name, _)| !names.contains_key(**name)).map(|(&n, &a)| (n, a)).collect();
+    defined_bounds.sort();
+    for (name, value) in defined_bounds {
+        syms.push(Sym { name: strtab.add(name), info: 1 << 4, other: STV_HIDDEN, shndx: 2, value, size: 0 });
     }
     // The file holds the segments one after the other; each address is equal
     // to its offset in the file modulo the page, as the loader wants.
@@ -1841,8 +1957,9 @@ mod tests {
     }
 
     /// The sections of constructors and destructors, named as clang names
-    /// them, of the types the linkers sort; the executables RYVEX links
-    /// itself refuse them.
+    /// them, of the types the linkers sort; in the executables RYVEX links
+    /// itself, their addresses sorted as GNU ld sorts them, between the
+    /// symbols of the startup code.
     #[test]
     fn sections_of_constructors_and_destructors() {
         use ryvex_ir::{Reloc, RelocForm};
@@ -1868,7 +1985,7 @@ mod tests {
         };
         let f =
             CompiledFunction { name: "f".into(), linkage: Linkage::Export, code: vec![0xc3], relocs: vec![], align: 1 };
-        let obj = Object {
+        let mut obj = Object {
             arch: Arch::X86_64,
             os: crate::Os::Linux,
             functions: vec![f],
@@ -1885,8 +2002,84 @@ mod tests {
         assert_eq!((section(&bytes, ".init_array.101").0, section(&bytes, ".init_array.101").1), (14, 16));
         assert_eq!((section(&bytes, ".init_array").0, section(&bytes, ".init_array").1), (14, 8));
         assert_eq!((section(&bytes, ".fini_array.300").0, section(&bytes, ".fini_array.300").1), (15, 8));
-        let e = link_executable(&[obj], "f").unwrap_err();
-        assert!(e.0.contains("called by the C library"), "{}", e.0);
+        // Each address to a function of its own, and a `.ctors` of GCC
+        // (two words: GNU ld copies them backwards) and constructors of a
+        // second object.
+        for (d, function) in obj.data.iter_mut().zip(["g", "h", "i", "j"]) {
+            d.relocs[0].symbol = function.into();
+        }
+        let mut ctors = address("e", ".ctors".into());
+        ctors.bytes = vec![0; 16];
+        ctors.relocs.push(Reloc { offset: 8, symbol: "m".into(), addend: 0, form: RelocForm::Abs64 });
+        ctors.relocs[0].symbol = "l".into();
+        obj.data.push(ctors);
+        let mut second = Object { arch: Arch::X86_64, os: crate::Os::Linux, functions: vec![], data: vec![] };
+        second.data.push(address("a", structor_section(false, 50)));
+        second.data[0].relocs[0].symbol = "k".into();
+        second.data.push(address("b", ".ctors.65434".into()));
+        second.data[1].relocs[0].symbol = "n".into();
+        second.data.push(address("c", structor_section(true, crate::coff::DEFAULT_PRIORITY)));
+        second.data[2].relocs[0].symbol = "o".into();
+        for name in ["g", "h", "i", "j", "k", "l", "m", "n", "o"] {
+            second.functions.push(CompiledFunction {
+                name: name.into(),
+                linkage: Linkage::Export,
+                code: vec![0xc3],
+                relocs: vec![],
+                align: 1,
+            });
+        }
+        let exe = link_executable(&[obj, second], "f").unwrap();
+        let symbols = symbols_of_executable(&exe);
+        let words = |start: &str, end: &str| -> Vec<&str> {
+            let (start, end) = (symbols[start], symbols[end]);
+            let (addr, offset) = {
+                let (_, _, offset) = section(&exe, ".rodata");
+                (rodata_address(&exe), offset)
+            };
+            (start..end)
+                .step_by(8)
+                .map(|a| {
+                    let at = (offset + a - addr) as usize;
+                    let word = u64::from_le_bytes(exe[at..at + 8].try_into().unwrap());
+                    symbols.iter().find(|(n, v)| **v == word && n.len() == 1).map(|(n, _)| n.as_str()).unwrap()
+                })
+                .collect()
+        };
+        // By priority (`.ctors.65434` is 101), the lowest first, those of
+        // one in the order of the objects; then the others.
+        assert_eq!(words("__init_array_start", "__init_array_end"), ["k", "g", "h", "n", "i", "m", "l"]);
+        assert_eq!(words("__fini_array_start", "__fini_array_end"), ["j", "o"]);
+        assert_eq!(symbols["__preinit_array_start"], symbols["__preinit_array_end"]);
+        assert_eq!(symbols["__init_array_start"], symbols["__preinit_array_end"]);
+    }
+
+    /// The symbols of an executable of x86-64 and their values.
+    fn symbols_of_executable(exe: &[u8]) -> HashMap<String, u64> {
+        let (_, size, symtab) = section(exe, ".symtab");
+        let (_, _, strtab) = section(exe, ".strtab");
+        let u32_at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(exe[o..o + 8].try_into().unwrap());
+        (0..size as usize / 24)
+            .map(|i| {
+                let at = symtab as usize + 24 * i;
+                let name = strtab as usize + u32_at(at) as usize;
+                let end = exe[name..].iter().position(|&b| b == 0).unwrap();
+                (String::from_utf8(exe[name..name + end].to_vec()).unwrap(), u64_at(at + 8))
+            })
+            .collect()
+    }
+
+    /// The address of `.rodata` in an executable of x86-64.
+    fn rodata_address(exe: &[u8]) -> u64 {
+        let u16_at = |o: usize| u16::from_le_bytes(exe[o..o + 2].try_into().unwrap()) as usize;
+        let u32_at = |o: usize| u32::from_le_bytes(exe[o..o + 4].try_into().unwrap());
+        let u64_at = |o: usize| u64::from_le_bytes(exe[o..o + 8].try_into().unwrap());
+        let (shoff, shnum, shstrndx) = (u64_at(0x28) as usize, u16_at(0x3c), u16_at(0x3e));
+        let header = |i: usize| shoff + 64 * i;
+        let names = u64_at(header(shstrndx) + 24) as usize;
+        let i = (0..shnum).find(|&i| exe[names + u32_at(header(i)) as usize..].starts_with(b".rodata\0")).unwrap();
+        u64_at(header(i) + 16)
     }
 
     /// The unwinding tables of ARM in an object: `.ARM.exidx` of its own

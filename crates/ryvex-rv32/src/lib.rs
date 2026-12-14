@@ -387,10 +387,11 @@ pub fn start(main_returns: bool) -> CompiledFunction {
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut module = module.clone();
     ryvex_codegen::runtime::link_into_32(&mut module)?;
+    let entry = ryvex_codegen::runtime::add_startup(&mut module, 4)?;
     let main = module.function("main").ok_or_else(|| Error("no main function".into()))?;
     let returns = main.ret.is_some();
     let mut obj = Rv32.compile(&module)?;
-    obj.functions.insert(0, start(returns));
+    obj.functions.insert(0, ryvex_codegen::runtime::start_calling(start(returns), entry));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
 

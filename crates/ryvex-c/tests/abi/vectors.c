@@ -6,8 +6,8 @@
    Vectors of 2, 4, 8, 16, 32 and 64 bytes, of integers and of floats, as
    arguments and results: among integers and floats, after the registers
    are all taken (on the stack), through a pointer to a function, through
-   the address of one, and among variable arguments (passed by RYVEX, read
-   by clang's va_arg). The vectors of 16 bytes are left out on
+   the address of one, and among variable arguments (passed by each, read
+   by the va_arg of each, through a pointer to the function too). The vectors of 16 bytes are left out on
    PowerPC64 (clang passes them in the registers of Altivec, which RYVEX
    refuses) and on Windows on ARM64 (whole in a vector register, which
    its backend does not place: refused), those of 32 and 64 bytes on x86-64 (clang returns them in
@@ -128,22 +128,19 @@ v4l MINE(l4)(v4l a, v4l b, i64 k) { return a - b + k; }
 v8d MINE(d8)(v8d a, double x) { return a * x; }
 #endif
 
-/* Vectors among variable arguments: RYVEX passes them, but its va_arg
-   does not read one. The side built by clang reads them; the side built
-   by RYVEX gives back what its caller computed (in vary_expected), so
-   that the output is that of clang only when the vectors a caller of
-   RYVEX passed arrived where clang's va_arg reads them. */
-#ifdef SIDE_A
-u64 vary_expected;
-#else
-extern u64 vary_expected;
-#endif
+/* Vectors among variable arguments, among integers and doubles, read by
+   va_arg on each side: in the save areas of the registers, past them on
+   the stack, by the address of a copy where the convention passes them so.
 
-/* MIPS64 big-endian: clang's va_arg reads a variable vector of 4 bytes
-   at the other end of its doubleword than clang's caller puts it (clang
-   disagrees with itself): left out there. On Windows, x64 and ARM64,
-   clang's va_arg does not read the vectors of 8 bytes or fewer its
-   caller passes: the small ones are left out there. */
+   Left out where RYVEX refuses va_arg of them, which is where clang's
+   va_arg does not read them where clang's caller puts them: on Windows,
+   those of 8 bytes or fewer of several elements (x64: clang's caller
+   passes their address, its va_arg reads them in place; ARM64: those of
+   8 bytes, which its caller puts in a vector register); on big-endian
+   MIPS64 those of 4 bytes (at the other end of their doubleword); those
+   of 32 bytes on PowerPC64 and Windows on ARM64 (va_arg reads them in
+   place, the caller passes their address), and where calls refuse them
+   (x86-64). */
 #if defined(__mips__) && defined(__MIPSEB__)
 #define VARY_SMALL 0
 #else
@@ -154,49 +151,167 @@ extern u64 vary_expected;
 #else
 #define VARY 1
 #endif
-
-static u64 vary_hash(v2i a, double d, v2f b, v4c c) {
-    return ((u64)a[0] * 31 + (u64)a[1]) * 37 + (u64)(i64)(d * 4) * 41 + (u64)FLT(b[0]) * 43 + (u64)FLT(b[1]) * 47
-           + (u64)(VARY_SMALL ? c[0] + 3 * c[1] + 5 * c[2] + 7 * c[3] : 0);
-}
-
-#if HAS16
-static u64 vary16_hash(v4f e, int k, v2l l) {
-    return ((u64)FLT(e[0]) * 3 + (u64)FLT(e[1]) * 5 + (u64)FLT(e[2]) * 7 + (u64)FLT(e[3])) * 11 + (u64)k * 13
-           + (u64)l[0] * 17 + (u64)l[1];
-}
-#endif
-
-#ifdef __RYVEX__
-u64 MINE(vary)(int n, ...) { return vary_expected + (u64)n; }
-#if HAS16
-u64 MINE(vary16)(int n, ...) { return vary_expected + (u64)n; }
-#endif
+#if HAS32 && !defined(__powerpc__) && !defined(_WIN32)
+#define VARY32 1
 #else
+#define VARY32 0
+#endif
+/* Those of 4 bytes or fewer, as the integer they make: not on Windows on
+   x64 (several elements) nor on big-endian MIPS64. */
+#if VARY_SMALL && !(defined(_WIN32) && defined(__x86_64__))
+#define VARY4 1
+#else
+#define VARY4 0
+#endif
+/* The vectors of one element, which Windows on x64 passes as that
+   element: not one of 8 bytes on Windows on ARM64 (in a vector register)
+   and on x86-64 Linux (one double, refused), nor one of 4 bytes on
+   big-endian MIPS64. */
+#if ONE_DOUBLE && VARY_SMALL && !(defined(_WIN32) && defined(__aarch64__))
+#define VARY_ONE 1
+#else
+#define VARY_ONE 0
+#endif
+
+/* Each value a variable argument gives, folded into one. */
+#define MIX(h, x) ((h) = (h) * 1000003 + (u64)(x))
+#define MIX_INT(h, v, n)                  \
+    do {                                  \
+        for (int i_ = 0; i_ < (n); i_++)  \
+            MIX(h, (v)[i_]);              \
+    } while (0)
+#define MIX_FLT(h, v, n)                  \
+    do {                                  \
+        for (int i_ = 0; i_ < (n); i_++)  \
+            MIX(h, FLT((v)[i_]));         \
+    } while (0)
+
+#if VARY
 u64 MINE(vary)(int n, ...) {
     va_list ap;
     va_start(ap, n);
+    u64 h = (u64)n;
     v2i a = va_arg(ap, v2i);
-    double d = va_arg(ap, double);
+    MIX_INT(h, a, 2);
+    MIX(h, FLT(va_arg(ap, double)));
     v2f b = va_arg(ap, v2f);
-    v4c c = {0};
+    MIX_FLT(h, b, 2);
 #if VARY_SMALL
-    c = va_arg(ap, v4c);
+    v4c c = va_arg(ap, v4c);
+    MIX_INT(h, c, 4);
+    v1f f = va_arg(ap, v1f);
+    MIX_FLT(h, f, 1);
 #endif
+    MIX(h, va_arg(ap, int));
     va_end(ap);
-    return vary_hash(a, d, b, c) + (u64)n;
+    return h;
 }
+#endif
 #if HAS16
 u64 MINE(vary16)(int n, ...) {
     va_list ap;
     va_start(ap, n);
+    u64 h = (u64)n;
     v4f e = va_arg(ap, v4f);
-    int k = va_arg(ap, int);
+    MIX_FLT(h, e, 4);
+    MIX(h, va_arg(ap, int));
     v2l l = va_arg(ap, v2l);
+    MIX_INT(h, l, 2);
+    MIX(h, FLT(va_arg(ap, double)));
+    v8s s = va_arg(ap, v8s);
+    MIX_INT(h, s, 8);
     va_end(ap);
-    return vary16_hash(e, k, l) + (u64)n;
+    return h;
+}
+
+/* Ten vectors of 16 bytes, eight integers, doubles: the registers of
+   each kind all taken, the last vectors on the stack after an odd number
+   of words. */
+u64 MINE(vary_many)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = (u64)n;
+    for (int i = 0; i < 8; i++) {
+        v4f v = va_arg(ap, v4f);
+        MIX_FLT(h, v, 4);
+    }
+    for (int i = 0; i < 8; i++)
+        MIX(h, va_arg(ap, i64));
+    v4i x = va_arg(ap, v4i);
+    MIX_INT(h, x, 4);
+    MIX(h, FLT(va_arg(ap, double)));
+    v2d y = va_arg(ap, v2d);
+    MIX_FLT(h, y, 2);
+    MIX(h, va_arg(ap, int));
+    va_end(ap);
+    return h;
+}
+
+/* A va_list given to another function, which reads the vectors. */
+static u64 MINE(read_list)(int n, va_list ap) {
+    u64 h = (u64)n;
+    for (int i = 0; i < n; i++) {
+        v4i v = va_arg(ap, v4i);
+        MIX_INT(h, v, 4);
+        MIX(h, va_arg(ap, int));
+    }
+    return h;
+}
+
+u64 MINE(vary_list)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = MINE(read_list)(n, ap);
+    va_end(ap);
+    return h;
 }
 #endif
+#if VARY4
+u64 MINE(vary4)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = (u64)n;
+    v2c a = va_arg(ap, v2c);
+    MIX_INT(h, a, 2);
+    MIX(h, va_arg(ap, int));
+    v4c b = va_arg(ap, v4c);
+    MIX_INT(h, b, 4);
+    MIX(h, FLT(va_arg(ap, double)));
+    v1f c = va_arg(ap, v1f);
+    MIX_FLT(h, c, 1);
+    va_end(ap);
+    return h;
+}
+#endif
+#if VARY_ONE
+u64 MINE(vary1)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = (u64)n;
+    v1f f = va_arg(ap, v1f);
+    MIX_FLT(h, f, 1);
+    MIX(h, va_arg(ap, int));
+    v1d d = va_arg(ap, v1d);
+    MIX_FLT(h, d, 1);
+    va_end(ap);
+    return h;
+}
+#endif
+#if VARY32
+u64 MINE(vary32)(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    u64 h = (u64)n;
+    MIX(h, va_arg(ap, int));
+    v4l l = va_arg(ap, v4l);
+    MIX_INT(h, l, 4);
+    MIX(h, FLT(va_arg(ap, double)));
+    v8f f = va_arg(ap, v8f);
+    MIX_FLT(h, f, 8);
+    MIX(h, va_arg(ap, i64));
+    va_end(ap);
+    return h;
+}
 #endif
 
 typedef v2i (*vfn)(v2i, i64, v2i);
@@ -235,9 +350,22 @@ v8f THEIRS(f8)(v8f, int, v8f);
 v4l THEIRS(l4)(v4l, v4l, i64);
 v8d THEIRS(d8)(v8d, double);
 #endif
+#if VARY
 u64 THEIRS(vary)(int, ...);
+#endif
 #if HAS16
 u64 THEIRS(vary16)(int, ...);
+u64 THEIRS(vary_many)(int, ...);
+u64 THEIRS(vary_list)(int, ...);
+#endif
+#if VARY4
+u64 THEIRS(vary4)(int, ...);
+#endif
+#if VARY_ONE
+u64 THEIRS(vary1)(int, ...);
+#endif
+#if VARY32
+u64 THEIRS(vary32)(int, ...);
 #endif
 vfn THEIRS(pick)(void);
 void THEIRS(store)(v2f, v4c, v2f *, v4c *);
@@ -298,20 +426,39 @@ void MINE(run)(i64 k) {
     BOTH(4, INT, l4, l4, l4b, k);
     BOTH(8, FLT, d8, d8, x + 1);
 #endif
-    /* The functions of the other side only: a call of RYVEX to a
-       function of its module with variable arguments does not take
-       a vector of 16 bytes on x86-64. */
-#if VARY
-    vary_expected = vary_hash(i2, x * 3, f2b, c4b);
-#endif
+    /* Variable arguments: the function of the other side, that of this
+       one, then each through a pointer. */
+#define VARIABLE(name, ...)                                         \
+    do {                                                            \
+        check(THEIRS(name)(__VA_ARGS__));                           \
+        check(MINE(name)(__VA_ARGS__));                             \
+        u64 (*p_[2])(int, ...) = {THEIRS(name), MINE(name)};        \
+        check(p_[k & 1](__VA_ARGS__));                              \
+        check(p_[1 - (k & 1)](__VA_ARGS__));                        \
+    } while (0)
 #if VARY && VARY_SMALL
-    check(THEIRS(vary)(j, i2, (double)(x * 3), f2b, c4b));
+    VARIABLE(vary, j, i2, (double)(x * 3), f2b, c4b, f1, j + 1);
 #elif VARY
-    check(THEIRS(vary)(j, i2, (double)(x * 3), f2b));
+    VARIABLE(vary, j, i2, (double)(x * 3), f2b, j + 1);
 #endif
 #if HAS16
-    vary_expected = vary16_hash(f4b, j * 5, l2);
-    check(THEIRS(vary16)(j + 1, f4b, j * 5, l2));
+    VARIABLE(vary16, j + 1, f4b, j * 5, l2, (double)x, s8);
+    VARIABLE(vary_many, j, f4, f4b, f4 + 1, f4b + 2, f4 * 2, f4b * 3, f4 - 1, f4b - 2, k, k + 1, k + 2, k + 3, k + 4,
+             k + 5, k + 6, k + 7, i4, (double)(x + 9), d2b, j * 3);
+    VARIABLE(vary_list, 3, i4, j, i4b, j + 1, i4 + i4b, j + 2);
+#endif
+#if VARY4
+    VARIABLE(vary4, j, c2, j * 3, c4, (double)(x - 1), f1);
+#endif
+#if VARY_ONE
+    VARIABLE(vary1, j, f1, j * 9, d1);
+#endif
+#if VARY32
+    {
+        v8f f8 = {x, 1, 2, 3, x + 4, 5, 6, -x};
+        v4l l4 = {k, k << 33, -k, 5};
+        VARIABLE(vary32, j, j * 7, l4, (double)x, f8, k * 11);
+    }
 #endif
     FOLD(THEIRS(pick)()(i2b, k, i2), 2, INT);
     FOLD(MINE(pick)()(i2b, k, i2), 2, INT);

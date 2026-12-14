@@ -1224,17 +1224,19 @@ pub struct Function {
     /// passes it in x8, the other targets as the first argument. Calls to
     /// the function set the flag of `Call` and `CallInd`.
     pub sret: bool,
-    /// The parameters that are the low halves of 128-bit floats (the
-    /// binary128 `long double` of C on AArch64 Linux), each an `f64` whose
-    /// high half is the next parameter, an `f64` too. The AArch64 backend
-    /// receives such a pair whole in one vector register (the low half in
-    /// the low 64 bits), or in 16 bytes of the stack at a multiple of 16
-    /// when the eight are taken. Empty for most functions; the other
-    /// backends give these parameters no other place than that of two
-    /// `f64`.
+    /// The parameters that are the low halves of values of 128 bits (the
+    /// binary128 `long double` of C on AArch64 Linux, the registers of SSE
+    /// a function with variable arguments receives on x86-64), each an
+    /// `f64` whose high half is the next parameter, an `f64` too. The
+    /// AArch64 and x86-64 backends receive such a pair whole in one vector
+    /// register (the low half in the low 64 bits), or in 16 bytes of the
+    /// stack at a multiple of 16 when the eight are taken. Empty for most
+    /// functions; the other backends give these parameters no other place
+    /// than that of two `f64`.
     pub quads: Vec<u32>,
     /// The results are such pairs, low half first: the AArch64 backend
-    /// returns pair `k` whole in v`k`.
+    /// returns pair `k` whole in v`k`, the x86-64 backend the first in
+    /// xmm0.
     pub quad_ret: bool,
     /// The convention the function is called with.
     pub conv: Conv,
