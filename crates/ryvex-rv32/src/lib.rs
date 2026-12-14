@@ -69,7 +69,7 @@ use ryvex_codegen::int64::{Helper, Names};
 use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
 use ryvex_codegen::unwind::Cfi;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
@@ -268,15 +268,11 @@ fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction>
                     regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
                     regalloc::Location::Slot(k) => Some(Loc::Mem(S0 as u16, frame.offset(FrameRef::Spill(k)))),
                 });
-                // The slots of the IR, at their place below s0.
-                // (Not those whose address is rounded when the program runs.)
-                map.slots(
-                    lowered
-                        .slot_values
-                        .iter()
-                        .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
-                        .map(|&(k, v)| (v, Loc::Mem(S0 as u16, frame.offset(FrameRef::Slot(k))))),
-                );
+                // The slots of the IR, at their place below s0, rounded for
+                // those aligned beyond the frame.
+                map.slots(lowered.slot_values.iter().map(|&(k, v)| {
+                    Slot::new(v, S0 as u16, frame.offset(FrameRef::Slot(k)), &frame.slot_places[k as usize])
+                }));
                 map.frame(Arch::Riscv32, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());
                 return Ok(CompiledFunction {

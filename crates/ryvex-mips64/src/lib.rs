@@ -54,7 +54,7 @@ use lower::Known;
 use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
 use ryvex_codegen::unwind::{Cfi, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{ByteOrder, Function, Linkage, Module};
@@ -313,15 +313,11 @@ fn compile(
                         }
                     }
                 });
-                // The slots of the IR, at their place below fp (not those
-                // whose address is rounded when the program runs).
-                map.slots(
-                    lowered
-                        .slot_values
-                        .iter()
-                        .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
-                        .map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
-                );
+                // The slots of the IR, at their place below fp, rounded for
+                // those aligned beyond the frame.
+                map.slots(lowered.slot_values.iter().map(|&(k, v)| {
+                    Slot::new(v, FP as u16, frame.offset(FrameRef::Slot(k)), &frame.slot_places[k as usize])
+                }));
                 map.frame(if order == ByteOrder::Big { Arch::Mips64 } else { Arch::Mips64el }, &asm.cfi);
                 map.report(&f.name, asm.code.len());
                 let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };

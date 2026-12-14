@@ -91,6 +91,23 @@ pub fn in_memory(reg: u16, offset: i32) -> Vec<u8> {
     e
 }
 
+/// The expression of a value in memory at register `reg` plus `offset`,
+/// rounded down to `round` bytes (a power of two; 0 or 1: not rounded): a
+/// slot aligned beyond what its frame guarantees, whose address the code
+/// computes when the program runs ([`ryvex_codegen::overalign`]). The mask
+/// is `~(round - 1)`, which a debugger computes in the size of an address
+/// of the target.
+pub fn in_memory_rounded(reg: u16, offset: i32, round: u32) -> Vec<u8> {
+    let mut e = in_memory(reg, offset);
+    if round > 1 {
+        e.push(DW_OP_CONSTU);
+        uleb(&mut e, round as u64 - 1);
+        e.push(DW_OP_NOT);
+        e.push(DW_OP_AND);
+    }
+    e
+}
+
 /// The expression of a value in pieces: each the expression of its place
 /// and its size in bytes, the first piece the lowest bytes of the value in
 /// memory.
@@ -182,6 +199,9 @@ const DW_OP_BREG0: u8 = 0x70;
 const DW_OP_REGX: u8 = 0x90;
 const DW_OP_BREGX: u8 = 0x92;
 const DW_OP_PIECE: u8 = 0x93;
+const DW_OP_CONSTU: u8 = 0x10;
+const DW_OP_AND: u8 = 0x1a;
+const DW_OP_NOT: u8 = 0x20;
 const DW_LLE_END_OF_LIST: u8 = 0x00;
 const DW_LLE_START_LENGTH: u8 = 0x08;
 const DW_CHILDREN_NO: u8 = 0;

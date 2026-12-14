@@ -15,7 +15,7 @@ use inst::*;
 use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
 use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CodeReloc, CompiledFunction, Object, Os, RelocKind, Result};
 use ryvex_ir::{Function, Linkage, Module};
@@ -176,14 +176,11 @@ fn compile_function_unwind(
             Some(Loc::Mem(dwarf(base) as u16, i32::try_from(off).ok()?))
         }
     });
-    // The slots of the IR, at their place above sp (not those whose address
-    // is rounded when the program runs).
+    // The slots of the IR, at their place above sp (or x29), rounded for
+    // those aligned beyond the frame.
     map.slots(lowered.slot_values.iter().filter_map(|&(k, v)| {
-        if frame.slot_places[k as usize].round != 0 {
-            return None;
-        }
         let (base, off) = frame.place(FrameRef::Slot(k));
-        Some((v, Loc::Mem(dwarf(base) as u16, i32::try_from(off).ok()?)))
+        Some(Slot::new(v, dwarf(base) as u16, i32::try_from(off).ok()?, &frame.slot_places[k as usize]))
     }));
     map.frame(Arch::Aarch64, &asm.unwind.cfi);
     map.report(&f.name, asm.code.len());

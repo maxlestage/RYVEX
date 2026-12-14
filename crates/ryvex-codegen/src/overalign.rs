@@ -10,7 +10,10 @@
 //! the frame itself is not moved: the stack pointer, the frame pointer, the
 //! frame address of the unwinding tables, the registers saved, the home of
 //! the variable arguments and the arguments on the stack stay where they
-//! are, and the function may take memory from the stack when it runs.
+//! are, and the function may take memory from the stack when it runs. The
+//! map of the code for a debugger gives such a slot with its rounding
+//! ([`crate::srcmap::Slot`]), and its DWARF expression computes the same
+//! address.
 //!
 //! The address is computed in the register that receives it, with no other
 //! register but the scratch register of the assembler (where the target

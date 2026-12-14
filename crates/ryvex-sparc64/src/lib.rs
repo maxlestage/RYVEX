@@ -49,7 +49,7 @@ use lower::Known;
 use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::{Loc, Recorder, Word};
+use ryvex_codegen::srcmap::{Loc, Recorder, Slot, Word};
 use ryvex_codegen::unwind::{Cfi, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
@@ -265,15 +265,11 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
                         }
                     }
                 });
-                // The slots of the IR, at their place below %fp + the bias
-                // (not those whose address is rounded when the program runs).
-                map.slots(
-                    lowered
-                        .slot_values
-                        .iter()
-                        .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
-                        .map(|&(k, v)| (v, Loc::Mem(FP as u16, BIAS + frame.offset(FrameRef::Slot(k))))),
-                );
+                // The slots of the IR, at their place below %fp + the bias,
+                // rounded for those aligned beyond the frame.
+                map.slots(lowered.slot_values.iter().map(|&(k, v)| {
+                    Slot::new(v, FP as u16, BIAS + frame.offset(FrameRef::Slot(k)), &frame.slot_places[k as usize])
+                }));
                 map.frame(Arch::Sparc64, &rules);
                 map.report(&f.name, asm.code.len());
                 let mut unwind = Unwind { cfi: rules.to_vec(), ..Unwind::of(&prepared.func) };

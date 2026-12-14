@@ -9,7 +9,10 @@
 //! the executable.
 //!
 //! Without the optimizer (`-O0`, the default), every statement has its
-//! code on its line and every variable its place in the frame. With it, a
+//! code on its line and every variable its place in the frame; a variable
+//! aligned beyond what the frame guarantees (`_Alignas(64)`), whose address
+//! the code rounds when the program runs, has an expression that rounds it
+//! the same way (`DW_OP_constu`, `DW_OP_not`, `DW_OP_and`). With it, a
 //! function no longer has the instructions of its source: its code starts
 //! on the line of its name and each call is on the line of a call of the
 //! source to the same function (the n-th on the n-th). Its parameters that
@@ -132,8 +135,15 @@ fn renumbered(mut m: FunctionMap, old: Option<&Vec<ryvex_ir::Value>>) -> Functio
         }
     }
     m.values.retain_mut(|r| back(r.value).map(|v| r.value = v).is_some());
-    m.slots.retain_mut(|s| back(s.0).map(|v| s.0 = v).is_some());
+    m.slots.retain_mut(|s| back(s.value).map(|v| s.value = v).is_some());
     m
+}
+
+/// The expression of the place of a slot of the frame: its register plus
+/// its offset, rounded down to its alignment for a slot aligned beyond what
+/// the frame guarantees, as the code computes its address.
+fn in_slot(slot: &srcmap::Slot) -> Vec<u8> {
+    ryvex_debug::dwarf::in_memory_rounded(slot.reg, slot.offset, slot.round)
 }
 
 /// `.debug_frame` of an object: an entry for each function whose backend
@@ -210,11 +220,9 @@ fn unit(
             let location = match &v.place {
                 // The slots are those of the function as lowered: not
                 // after the optimizer.
-                Place::Slot(s) if !optimized => match map.slots.iter().find(|(value, _)| value == s) {
-                    Some((_, Loc::Mem(reg, offset))) => {
-                        dw::Location::Expr(ryvex_debug::dwarf::in_memory(*reg, *offset))
-                    }
-                    _ => dw::Location::None,
+                Place::Slot(s) if !optimized => match map.slots.iter().find(|slot| slot.value == *s) {
+                    Some(slot) => dw::Location::Expr(in_slot(slot)),
+                    None => dw::Location::None,
                 },
                 // A parameter that keeps the value it was received with,
                 // where the backend put that value, after the optimizer.
@@ -934,8 +942,8 @@ impl Places<'_> {
                     }
                 }
                 Some(DebugValue::Addr(slot)) => {
-                    if let Some((_, Loc::Mem(reg, offset))) = self.map.slots.iter().find(|(s, _)| *s == slot) {
-                        out.push((from, to, in_memory(*reg, *offset)));
+                    if let Some(slot) = self.map.slots.iter().find(|s| s.value == slot) {
+                        out.push((from, to, in_slot(slot)));
                     }
                 }
                 _ => {}

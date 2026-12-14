@@ -38,7 +38,7 @@ use lower::Signatures;
 use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
 use ryvex_codegen::unwind::Unwind;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
@@ -225,14 +225,12 @@ fn compile(
                         }
                     }
                 });
-                // The slots of the IR, at their place above the stack pointer
-                // (not those whose address is rounded when the program runs).
-                map.slots(lowered.slot_values.iter().filter(|&&(k, _)| frame.slot_places[k as usize].round == 0).map(
-                    |&(k, v)| {
-                        let (base, off) = frame.place(FrameRef::Slot(k));
-                        (v, Loc::Mem(base as u16, off))
-                    },
-                ));
+                // The slots of the IR, at their place above the stack pointer,
+                // rounded for those aligned beyond the frame.
+                map.slots(lowered.slot_values.iter().map(|&(k, v)| {
+                    let (base, off) = frame.place(FrameRef::Slot(k));
+                    Slot::new(v, base as u16, off, &frame.slot_places[k as usize])
+                }));
                 map.frame(Arch::S390x, &asm.cfi);
                 map.report(&f.name, asm.code.len());
                 let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };

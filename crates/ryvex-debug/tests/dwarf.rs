@@ -466,3 +466,15 @@ fn gdb_prints_the_values() {
         assert!(text.contains(want), "gdb printed no {want:?}:\n{text}");
     }
 }
+
+/// A slot aligned beyond its frame: its register plus its offset, rounded
+/// down to its alignment; another, its register plus its offset.
+#[test]
+fn places_rounded_down() {
+    use ryvex_debug::dwarf::{in_memory, in_memory_rounded};
+    // DW_OP_breg6 -32, DW_OP_constu 63, DW_OP_not, DW_OP_and.
+    assert_eq!(in_memory_rounded(6, -32, 64), [0x76, 0x60, 0x10, 0x3f, 0x20, 0x1a]);
+    // DW_OP_bregx 33 8, DW_OP_constu 4095, DW_OP_not, DW_OP_and.
+    assert_eq!(in_memory_rounded(33, 8, 4096), [0x92, 33, 8, 0x10, 0xff, 0x1f, 0x20, 0x1a]);
+    assert_eq!(in_memory_rounded(6, -32, 0), in_memory(6, -32));
+}

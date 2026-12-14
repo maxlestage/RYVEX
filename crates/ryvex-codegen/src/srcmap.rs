@@ -69,9 +69,36 @@ pub struct FunctionMap {
     /// How it makes its frame; none when the backend does not tell.
     pub frame: Option<FrameRules>,
     /// The slots of its frame (the `slot` instructions of the IR) and where
-    /// each is over the whole body, after the prologue: a register plus an
-    /// offset ([`Loc::Mem`]). Empty when the backend does not tell.
-    pub slots: Vec<(Value, Loc)>,
+    /// each is over the whole body, after the prologue. Empty when the
+    /// backend does not tell.
+    pub slots: Vec<Slot>,
+}
+
+/// Where a slot of the frame is: at a register plus an offset, or, for a
+/// slot aligned beyond what the frame guarantees ([`crate::overalign`]),
+/// at that address rounded down to its alignment, as the code computes it
+/// when the program runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    /// The value of its `slot` instruction.
+    pub value: Value,
+    /// The register, in the numbering of DWARF for the target, that does
+    /// not change after the prologue.
+    pub reg: u16,
+    /// What is added to the register: the offset of the slot, and its
+    /// bias when its address is rounded.
+    pub offset: i32,
+    /// 0 when `reg + offset` is its address; otherwise the alignment that
+    /// address is rounded down to.
+    pub round: u32,
+}
+
+impl Slot {
+    /// The slot of `value`, whose place in the frame is `place`, at
+    /// `offset` from `reg` (where it would be without rounding).
+    pub fn new(value: Value, reg: u16, offset: i32, place: &crate::overalign::Place) -> Slot {
+        Slot { value, reg, offset: offset.wrapping_add(place.bias as i32), round: place.round }
+    }
 }
 
 /// The rules of call frame information of a function: each with the
@@ -157,7 +184,7 @@ pub struct Recorder {
     placed: Option<Vec<usize>>,
     values: Vec<ValueRange>,
     frame: Option<FrameRules>,
-    slots: Vec<(Value, Loc)>,
+    slots: Vec<Slot>,
 }
 
 impl Default for Recorder {
@@ -389,10 +416,11 @@ impl Recorder {
         }
     }
 
-    /// Where the slots of the frame are: each value of a `slot` instruction
-    /// of the IR, and the place of the memory it names (a register that
-    /// does not change after the prologue, plus an offset).
-    pub fn slots(&mut self, slots: impl IntoIterator<Item = (Value, Loc)>) {
+    /// Where the slots of the frame are: for each value of a `slot`
+    /// instruction of the IR, the place of the memory it names (a register
+    /// that does not change after the prologue, plus an offset, rounded
+    /// for a slot aligned beyond the frame).
+    pub fn slots(&mut self, slots: impl IntoIterator<Item = Slot>) {
         if self.on {
             self.slots.extend(slots);
         }

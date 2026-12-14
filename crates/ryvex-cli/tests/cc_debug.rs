@@ -43,6 +43,16 @@
 //! with, qualified as written, and a debugger gives the same types as for
 //! clang.
 //!
+//! A fifth has variables aligned beyond what the frame guarantees
+//! (`_Alignas(64)`, a structure aligned to 64 by its member, an array of
+//! such structures of variable length), in a plain function, one that takes
+//! memory from the stack (`alloca`) and a variadic one: their addresses are
+//! rounded when the program runs, and their DWARF expressions round them
+//! the same way. A debugger prints their values, finds them at the
+//! addresses the program took, aligned; without the optimizer, it prints
+//! the same as for the program compiled by clang, where a clang knows the
+//! target.
+//!
 //! A tool that is not installed skips its part, with a message.
 
 use std::path::{Path, PathBuf};
@@ -189,6 +199,69 @@ int main(void)
     pt_t where = {1, 2};
     struct holder h = {a, {3, 4}, 5, add, a};
     return (int)(measure((const cstr *)names, &where, 3, &h) - 97) + h.where.x;
+}
+";
+
+/// The program of the slots aligned beyond the frame: it returns 43. Each
+/// function keeps the addresses it takes in `seen`, which a debugger
+/// compares with those of the variables.
+const ALIGNED: &str = "struct line { _Alignas(64) unsigned char bytes[40]; long tag; };
+void *seen[8];
+static int sink;
+
+__attribute__((noinline)) int use(void *p, int v) { sink += v; return p != 0; }
+
+__attribute__((noinline)) long plain(int seed)
+{
+    _Alignas(64) int x = seed;
+    struct line l = {{1, 2, 3}, 77};
+    seen[0] = &x;
+    seen[1] = &l;
+    use(&l, x);
+    return x + l.tag + l.bytes[2];
+}
+
+__attribute__((noinline)) long dynamic(int n)
+{
+    _Alignas(64) int x = n * 5;
+    struct line l = {{4, 5}, 12};
+    char *p = __builtin_alloca(n * 3 + 1);
+    p[0] = 3;
+    struct line v[n];
+    for (int i = 0; i < n; i++) {
+        v[i] = l;
+        v[i].tag = i * 10;
+        v[i].bytes[0] = (unsigned char)i;
+    }
+    seen[2] = &x;
+    seen[3] = &l;
+    seen[4] = &v[1];
+    use(p, n);
+    return x + l.tag + v[1].tag + p[0];
+}
+
+__attribute__((noinline)) long variadic(int n, ...)
+{
+    _Alignas(64) long x = n;
+    _Alignas(128) double d[2] = {0.5, 0.25};
+    struct line l = {{9}, 33};
+    __builtin_va_list ap;
+    __builtin_va_start(ap, n);
+    long s = 0;
+    for (int i = 0; i < n; i++)
+        s += __builtin_va_arg(ap, long);
+    __builtin_va_end(ap);
+    seen[5] = &x;
+    seen[6] = d;
+    seen[7] = &l;
+    use(&l, (int)s);
+    return s + x + l.tag + (long)(d[0] * 4);
+}
+
+int main(void)
+{
+    long t = plain(7) + dynamic(3) + variadic(3, 1L, 2L, 3L);
+    return (int)(t & 0x7f);
 }
 ";
 
@@ -575,6 +648,7 @@ fn check(t: &Target) {
     scopes(t, &dir.0, &start);
     inlined(t, &dir.0, &start);
     typedefs(t, &dir.0, &start);
+    aligned(t, &dir.0, &start);
 }
 
 /// A program of `dir` built at `-O0` and `-O2` for a target, its objects
@@ -739,6 +813,149 @@ fn typedefs(t: &Target, dir: &Path, start: &Path) {
             assert!(out.contains(printed), "{what}: {printed}:\n{out}");
         }
     }
+}
+
+/// The program of the slots aligned beyond the frame on a target: a
+/// debugger prints the variables, at the addresses the program took,
+/// aligned; without the optimizer, as for the program of clang.
+fn aligned(t: &Target, dir: &Path, start: &Path) {
+    let name = t.triple;
+    std::fs::write(dir.join("aligned.c"), ALIGNED).unwrap();
+    let programs = build(t, dir, start, "aligned.c", 43);
+
+    // Without the optimizer: what each expression gives.
+    let commands = [
+        "break aligned.c:13",
+        "break aligned.c:32",
+        "break aligned.c:50",
+        "print x",
+        "print l",
+        "print (unsigned long)&x % 64",
+        "print (unsigned long)&l % 64",
+        "print (void *)&x == seen[0]",
+        "print (void *)&l == seen[1]",
+        "continue",
+        "print x",
+        "print l.tag",
+        "print v[1]",
+        "print v[2].tag",
+        "print (unsigned long)&x % 64",
+        "print (unsigned long)&v[1] % 64",
+        "print (void *)&x == seen[2]",
+        "print (void *)&l == seen[3]",
+        "print (void *)&v[1] == seen[4]",
+        "continue",
+        "print x",
+        "print d",
+        "print l.tag",
+        "print (unsigned long)&x % 64",
+        "print (unsigned long)d % 128",
+        "print (void *)&x == seen[5]",
+        "print (void *)d == seen[6]",
+        "print (void *)&l == seen[7]",
+    ];
+    let expected = [
+        "$1 = 7",
+        "$2 = {bytes = \"\\001\\002\\003\", '\\000' <repeats 36 times>, tag = 77}",
+        "$3 = 0",
+        "$4 = 0",
+        "$5 = 1",
+        "$6 = 1",
+        "$7 = 15",
+        "$8 = 12",
+        "$9 = {bytes = \"\\001\\005\", '\\000' <repeats 37 times>, tag = 10}",
+        "$10 = 20",
+        "$11 = 0",
+        "$12 = 0",
+        "$13 = 1",
+        "$14 = 1",
+        "$15 = 1",
+        "$16 = 3",
+        "$17 = {0.5, 0.25}",
+        "$18 = 33",
+        "$19 = 0",
+        "$20 = 0",
+        "$21 = 1",
+        "$22 = 1",
+        "$23 = 1",
+    ];
+    let values =
+        |out: &str| -> Vec<String> { out.lines().filter(|l| l.starts_with('$')).map(str::to_string).collect() };
+    let Some(out) = debug(t, &programs[0], &commands) else { return };
+    let what = format!("{name} -O0");
+    for stop in ["plain (seed=7) at aligned.c:13", "dynamic (n=3) at aligned.c:32", "variadic (n=3) at aligned.c:50"] {
+        assert!(out.contains(stop), "{what}: {stop}:\n{out}");
+    }
+    assert_eq!(values(&out), expected, "{what}:\n{out}");
+    // The program of clang, where one knows the target: the same.
+    if let Some(theirs) = clang_program(t, dir, start, "aligned.c")
+        && let Some(out) = debug(t, &theirs, &commands)
+    {
+        assert_eq!(values(&out), expected, "{name}: clang:\n{out}");
+    }
+
+    // With the optimizer: each variable with its value, or optimized out;
+    // those the program took the address of, at that address.
+    let commands = [
+        "break aligned.c:13",
+        "break aligned.c:32",
+        "break aligned.c:50",
+        "info locals",
+        "print (void *)&x == seen[0]",
+        "continue",
+        "info locals",
+        "print (void *)&x == seen[2]",
+        "continue",
+        "info locals",
+        "print (void *)&x == seen[5]",
+        "print (void *)d == seen[6]",
+    ];
+    if let Some(out) = debug(t, &programs[1], &commands) {
+        let what = format!("{name} -O2");
+        let stops: Vec<&str> = out.split("Breakpoint ").skip(4).collect();
+        assert_eq!(stops.len(), 3, "{what}:\n{out}");
+        let line = |tag: &str, bytes: &str| format!("{{bytes = {bytes}, tag = {tag}}}");
+        assert!(printed(stops[0], "x", "7", true), "{what}:\n{out}");
+        assert!(printed(stops[0], "l", &line("77", "\"\\001\\002\\003\", '\\000' <repeats 36 times>"), true), "{out}");
+        assert!(printed(stops[1], "x", "15", true), "{what}:\n{out}");
+        assert!(printed(stops[1], "l", &line("12", "\"\\004\\005\", '\\000' <repeats 37 times>"), true), "{out}");
+        assert!(printed(stops[2], "x", "3", true) && printed(stops[2], "d", "{0.5, 0.25}", true), "{what}:\n{out}");
+        assert!(printed(stops[2], "l", &line("33", "\"\\t\", '\\000' <repeats 38 times>"), true), "{what}:\n{out}");
+        // Where a variable is found, it is where the program had it.
+        for found in out.lines().filter(|l| l.starts_with('$')) {
+            assert!(found.ends_with(" = 1"), "{what}: {found}:\n{out}");
+        }
+    }
+}
+
+/// `source` of `dir` compiled by the first clang that knows the target,
+/// with `-g` and without the optimizer, and linked: the executable, or
+/// None (said) when no clang compiles it.
+fn clang_program(t: &Target, dir: &Path, start: &Path, source: &str) -> Option<PathBuf> {
+    let stem = source.trim_end_matches(".c");
+    let object = dir.join(format!("{stem}-clang.o"));
+    let program = dir.join(format!("{stem}-clang"));
+    for clang in ["clang", "clang-18", "clang-21", "clang-20", "clang-19"] {
+        let mut cmd = Command::new(clang);
+        cmd.args(t.clang).args(["-std=gnu17", "-g", "-O0", "-ffreestanding", "-fno-builtin", "-c"]);
+        cmd.arg(dir.join(source)).arg("-o").arg(&object);
+        if !cmd.stdin(Stdio::null()).output().is_ok_and(|o| o.status.success()) {
+            continue;
+        }
+        let out = Command::new("ld.lld")
+            .args(["-static", "-e", "_start"])
+            .arg(start)
+            .arg(&object)
+            .arg("-o")
+            .arg(&program)
+            .output()
+            .ok()?;
+        if out.status.success() {
+            return Some(program);
+        }
+    }
+    eprintln!("{}: no clang compiles {source} here: not compared", t.triple);
+    None
 }
 
 /// The variables a debugger lists after `info locals` in the `n`-th stop

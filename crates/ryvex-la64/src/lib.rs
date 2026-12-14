@@ -11,7 +11,7 @@ use lower::Signatures;
 use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
-use ryvex_codegen::srcmap::{Loc, Recorder};
+use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
 use ryvex_codegen::unwind::{Cfi, Pad, Unwind};
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Object, Result};
 use ryvex_ir::{Function, Linkage, Module};
@@ -213,15 +213,11 @@ fn compile(
                     regalloc::Location::Reg(r) => Some(Loc::Reg(r as u16)),
                     regalloc::Location::Slot(k) => Some(Loc::Mem(FP as u16, frame.offset(FrameRef::Spill(k)))),
                 });
-                // The slots of the IR, at their place below fp.
-                // (Not those whose address is rounded when the program runs.)
-                map.slots(
-                    lowered
-                        .slot_values
-                        .iter()
-                        .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
-                        .map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
-                );
+                // The slots of the IR, at their place below fp, rounded for
+                // those aligned beyond the frame.
+                map.slots(lowered.slot_values.iter().map(|&(k, v)| {
+                    Slot::new(v, FP as u16, frame.offset(FrameRef::Slot(k)), &frame.slot_places[k as usize])
+                }));
                 map.frame(Arch::Loongarch64, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());
                 // The landing blocks, now that they have their place.
