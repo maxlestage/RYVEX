@@ -230,19 +230,14 @@ impl Android {
                 out.stdout.len(),
                 String::from_utf8_lossy(&out.stderr)
             );
-            if out.status.signal().is_some() {
-                // The system calls of the program, under qemu (natively
-                // too), and the limits it was given, to see what stopped it.
-                let q = self.qemu.unwrap_or(if self.target.arch == Arch::I686 { "qemu-i386" } else { "qemu-x86_64" });
-                if let Ok(traced) = Command::new(q).arg("-strace").arg(exe).output() {
-                    let text = String::from_utf8_lossy(&traced.stderr);
-                    let lines: Vec<&str> = text.lines().collect();
-                    eprintln!("{q} -strace: {}\n{}", traced.status, lines[lines.len().saturating_sub(60)..].join("\n"));
-                }
-                for file in ["/proc/self/limits", "/proc/sys/vm/overcommit_memory", "/proc/sys/vm/mmap_min_addr"] {
-                    eprintln!("{file}:\n{}", std::fs::read_to_string(file).unwrap_or_default());
-                }
-            }
+            // bionic of 32 bits stops a program whose process id is above
+            // 65535, which Android never gives (the CI keeps them below).
+            assert!(
+                !String::from_utf8_lossy(&out.stderr).contains("only supports pids <= 65535"),
+                "{}: the process ids of this system go above 65535, which bionic of 32 bits refuses: \
+                 `echo 65535 | sudo tee /proc/sys/kernel/pid_max`",
+                self.name()
+            );
         }
         Ok((String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code().unwrap_or(-1)))
     }

@@ -136,6 +136,11 @@ jobs:
             echo "::warning title=Android NDK::the runner has no NDK: the Android tests are skipped"
           fi
           rustup target add aarch64-linux-android x86_64-linux-android
+      # bionic of 32 bits (ARMv7, i686) stops a program whose process id is
+      # above 65535, as its pthread_mutex_t keeps its owner in 16 bits, which
+      # the kernels of Android never give: the runner's are kept below too.
+      - name: Process ids below 65536, for the programs of 32-bit Android
+        run: echo 65535 | sudo tee /proc/sys/kernel/pid_max
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
