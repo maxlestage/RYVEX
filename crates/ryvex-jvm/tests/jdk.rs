@@ -4,39 +4,22 @@
 //!
 //! The JDK is the one of the `javac` of the `PATH`, which compiles the
 //! programs, or else the one of `JAVA_HOME` ([`Jdk::find`]): no
-//! test runs without one whose `java.base` can be read, and each says so.
+//! test runs without one whose `java.base` can be read, and each says so
+//! (in CI it fails instead: see `common::usable_jdk`).
 
 mod common;
 
-use common::{TempDir, differential_jdk, have_jdk, javac, parse, tiny_class};
+use common::{TempDir, differential_jdk, have_jdk, javac, parse, tiny_class, usable_jdk};
 use ryvex_jvm::{Jdk, Options, import_with, parse_class};
 
 /// The big-endian targets the programs also run for: in an interpreter of
 /// that byte order, and under qemu where it is installed.
 const BIG: &[ryvex_codegen::Arch] = common::BIG_ENDIAN;
 
-/// The JDK of this machine, if its classes can be used.
-fn jdk(test: &str) -> Option<Jdk> {
-    if !have_jdk(test) {
-        return None;
-    }
-    let Some(jdk) = Jdk::find() else {
-        eprintln!("{test}: skipped, no JDK is found from javac or from JAVA_HOME");
-        return None;
-    };
-    match jdk.usable() {
-        Ok(()) => Some(jdk),
-        Err(e) => {
-            eprintln!("{test}: skipped, {e}");
-            None
-        }
-    }
-}
-
 /// The program `tests/java/<name>.java` in a heap of `heap` bytes, small
 /// enough for many collections while the code of the JDK runs.
 fn library(name: &str, heap: u64) {
-    if let Some(jdk) = jdk(name) {
+    if let Some(jdk) = usable_jdk(name) {
         differential_jdk(name, name, &Options { heap_bytes: heap, ..Options::default() }, &jdk, BIG);
     }
 }
@@ -96,7 +79,7 @@ fn text() {
 /// target that runs threads, under qemu (`tests/threads.rs`).
 #[test]
 fn references() {
-    if let Some(jdk) = jdk("JdkWeak") {
+    if let Some(jdk) = usable_jdk("JdkWeak") {
         let host = ryvex_codegen::Arch::host();
         let others: Vec<_> = ryvex_codegen::threads::ARCHES.into_iter().filter(|a| Some(*a) != host).collect();
         differential_jdk("JdkWeak", "JdkWeak", &Options { heap_bytes: 4 << 20, ..Options::default() }, &jdk, &others);
@@ -107,7 +90,7 @@ fn references() {
 /// objects they refer to are where the collector finds them.
 #[test]
 fn stressed_references() {
-    if let Some(jdk) = jdk("JdkWeak") {
+    if let Some(jdk) = usable_jdk("JdkWeak") {
         let options = Options { heap_bytes: 4 << 20, gc_stress: true, ..Options::default() };
         differential_jdk("JdkWeak-stress", "JdkWeak", &options, &jdk, BIG);
     }
@@ -116,7 +99,7 @@ fn stressed_references() {
 /// With a collection at every allocation.
 #[test]
 fn stressed() {
-    if let Some(jdk) = jdk("JdkStress") {
+    if let Some(jdk) = usable_jdk("JdkStress") {
         let options = Options { heap_bytes: 1 << 20, gc_stress: true, ..Options::default() };
         differential_jdk("JdkStress-stress", "JdkStress", &options, &jdk, BIG);
     }
@@ -126,7 +109,7 @@ fn stressed() {
 /// operations store are where the collector finds them.
 #[test]
 fn stressed_atomics() {
-    if let Some(jdk) = jdk("JdkAtomicsStress") {
+    if let Some(jdk) = usable_jdk("JdkAtomicsStress") {
         let options = Options { heap_bytes: 1 << 20, gc_stress: true, ..Options::default() };
         differential_jdk("JdkAtomicsStress-stress", "JdkAtomicsStress", &options, &jdk, BIG);
     }
@@ -135,7 +118,7 @@ fn stressed_atomics() {
 /// With a collection at every allocation: bytes and text of each charset.
 #[test]
 fn stressed_text() {
-    if let Some(jdk) = jdk("JdkTextStress") {
+    if let Some(jdk) = usable_jdk("JdkTextStress") {
         let options = Options { heap_bytes: 1 << 20, gc_stress: true, ..Options::default() };
         differential_jdk("JdkTextStress-stress", "JdkTextStress", &options, &jdk, BIG);
     }
@@ -157,7 +140,7 @@ fn a_program_of_the_class_library_reads_no_jdk() {
 /// not found, as `java` has it.
 #[test]
 fn classes_by_name() {
-    let Some(jdk) = jdk("JdkNames") else { return };
+    let Some(jdk) = usable_jdk("JdkNames") else { return };
     let dir = TempDir::new("JdkNames");
     let text = "public class JdkNames { public static void main(String[] a) throws Exception {
         System.out.println(Class.forName(\"java.util.ArrayList\").getName());
@@ -187,7 +170,7 @@ fn refused(name: &str, body: &str, jdk: &Jdk) -> String {
 /// What is cut says what it is, and how the program came to it.
 #[test]
 fn what_is_cut_is_refused_with_its_reason() {
-    let Some(jdk) = jdk("cuts") else { return };
+    let Some(jdk) = usable_jdk("cuts") else { return };
     let cuts = [
         (
             "powers",
@@ -216,7 +199,7 @@ fn what_is_cut_is_refused_with_its_reason() {
 /// there, with status 70 and the reason.
 #[test]
 fn what_only_the_running_program_tells_ends_it() {
-    let Some(jdk) = jdk("ends") else { return };
+    let Some(jdk) = usable_jdk("ends") else { return };
     let ends = [
         (
             "canonical",
@@ -256,7 +239,7 @@ fn what_only_the_running_program_tells_ends_it() {
 /// none itself; the same program in sequence stays one of one thread.
 #[test]
 fn what_runs_in_parallel_is_made_for_threads() {
-    let Some(jdk) = jdk("parallel") else { return };
+    let Some(jdk) = usable_jdk("parallel") else { return };
     let programs = [
         ("a parallel stream", "System.out.println(List.of(1, 2, 3).parallelStream().map(x -> x * 2).toList());", true),
         ("parallel()", "System.out.println(IntStream.range(0, 9).parallel().sum());", true),
@@ -293,8 +276,8 @@ fn what_runs_in_parallel_is_made_for_threads() {
     }
 }
 
-/// A directory that is no JDK, and one whose classes are in the format
-/// that is not read, are errors that say so, at the first class needed.
+/// A directory that is no JDK, and one whose `lib/modules` is not a
+/// runtime image, are errors that say so, at the first class needed.
 #[test]
 fn a_jdk_that_cannot_be_read() {
     if !have_jdk("no jdk") {
@@ -310,7 +293,56 @@ fn a_jdk_that_cannot_be_read() {
     assert!(e.contains("java.util.ArrayList") && e.contains("cannot read") && e.contains("java.base.jmod"), "{e}");
     std::fs::write(home.join("lib/modules"), b"").unwrap();
     let e = import_with(&classes, "Main", &options, Some(&Jdk::new(&home))).unwrap_err().to_string();
-    assert!(e.contains("java.util.ArrayList") && e.contains("lib/modules") && e.contains("not read"), "{e}");
+    assert!(e.contains("java.util.ArrayList") && e.contains("lib/modules") && e.contains("not a runtime image"), "{e}");
     let e = import_with(&classes, "Main", &options, None).unwrap_err().to_string();
     assert!(e.contains("java.util.ArrayList") && e.contains("nor in the class library"), "{e}");
+}
+
+/// The classes of a runtime image (`lib/modules`) are those of the
+/// `jmods`: a program gives the same module with the JDK of the tests,
+/// with that JDK seen through its `lib/modules` alone, and with the images
+/// `jlink` makes of its `java.base` with the compression plugins `zip`
+/// and `compact-cp` (`--compress=1`), where its `jlink` can make them (it
+/// needs the `jmods`, or a JDK built to link from its own image).
+#[test]
+fn runtime_images() {
+    let Some(jdk) = usable_jdk("images") else { return };
+    let dir = TempDir::new("images");
+    let text = "import java.util.*; import java.util.stream.*;
+        public class Main { public static void main(String[] a) {
+            List<String> l = new ArrayList<>(List.of(\"pear\", \"fig\", \"apple\")); Collections.sort(l);
+            Map<String, Integer> m = new TreeMap<>(); for (String s : l) m.merge(s.substring(0, 1), s.length(), Integer::sum);
+            System.out.println(String.format(\"%s %s %08.3f\", l, m, Math.PI));
+            System.out.println(l.stream().map(String::toUpperCase).collect(Collectors.joining(\",\")));
+            System.out.println(\"a1b22c333\".replaceAll(\"[0-9]+\", \"#\")); } }";
+    let classes = parse(&javac(&dir, &[("Main.java", text)]));
+    let options = Options { heap_bytes: 1 << 20, ..Options::default() };
+    let import = |jdk: &Jdk| import_with(&classes, "Main", &options, Some(jdk)).map(|m| m.to_string());
+    let want = import(&jdk).unwrap();
+    let mut homes = vec![];
+    #[cfg(unix)]
+    {
+        let home = dir.path("modules-only");
+        std::fs::create_dir_all(home.join("lib")).unwrap();
+        std::os::unix::fs::symlink(jdk.home().join("lib/modules"), home.join("lib/modules")).unwrap();
+        homes.push(home);
+    }
+    for (plugin, compress) in [("zip", "zip-6"), ("compact-cp", "1")] {
+        let home = dir.path(plugin);
+        let jlink = jdk.home().join("bin/jlink");
+        let out = common::jdk(jlink.to_str().unwrap())
+            .args(["--add-modules", "java.base", &format!("--compress={compress}"), "--output"])
+            .arg(&home)
+            .output();
+        match out {
+            Ok(out) if out.status.success() => homes.push(home),
+            Ok(out) => eprintln!("images: no image with {plugin}: {}", String::from_utf8_lossy(&out.stderr).trim_end()),
+            Err(e) => eprintln!("images: no image with {plugin}: {}: {e}", jlink.display()),
+        }
+    }
+    for home in &homes {
+        let got = import(&Jdk::new(home)).unwrap_or_else(|e| panic!("{}: {e}", home.display()));
+        assert!(got == want, "{}: another module than with {}", home.display(), jdk.home().display());
+    }
+    eprintln!("images: {} runtime images give the module of {}", homes.len(), jdk.home().display());
 }

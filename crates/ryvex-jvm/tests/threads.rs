@@ -14,31 +14,14 @@
 
 mod common;
 
-use common::{TempDir, have_jdk, java, javac, parse, run_executable, runner, source};
+use common::{TempDir, java, javac, parse, run_executable, runner, source, usable_jdk};
 use ryvex_codegen::Arch;
 use ryvex_ir::ByteOrder;
-use ryvex_jvm::{Jdk, Options, import_with};
+use ryvex_jvm::{Options, import_with};
 
 /// The runs of each executable: 5, or `RYVEX_THREAD_RUNS`.
 fn runs() -> usize {
     std::env::var("RYVEX_THREAD_RUNS").ok().and_then(|n| n.parse().ok()).unwrap_or(5)
-}
-
-fn jdk(test: &str) -> Option<Jdk> {
-    if !have_jdk(test) {
-        return None;
-    }
-    let Some(jdk) = Jdk::find() else {
-        eprintln!("{test}: skipped, no JDK is found from javac or from JAVA_HOME");
-        return None;
-    };
-    match jdk.usable() {
-        Ok(()) => Some(jdk),
-        Err(e) => {
-            eprintln!("{test}: skipped, {e}");
-            None
-        }
-    }
 }
 
 /// Whether a module calls the functions of threads.
@@ -58,7 +41,7 @@ fn targets() -> Vec<Arch> {
 
 /// The program `tests/java/<name>.java`, with a heap of `heap` bytes.
 fn threaded(name: &str, heap: u64) {
-    let Some(jdk) = jdk(name) else { return };
+    let Some(jdk) = usable_jdk(name) else { return };
     let dir = TempDir::new(name);
     let classes = parse(&javac(&dir, &[(&format!("{name}.java"), &source(name))]));
     let want = java(&dir, name, &[]);
@@ -197,7 +180,7 @@ fn weak_references() {
 fn other_targets_refuse_threads() {
     use ryvex_codegen::{Os, Target};
     let name = "ThreadsJoin";
-    let Some(jdk) = jdk("refusals") else { return };
+    let Some(jdk) = usable_jdk("refusals") else { return };
     let dir = TempDir::new("refusals");
     let classes = parse(&javac(&dir, &[(&format!("{name}.java"), &source(name))]));
     let m = import_with(&classes, name, &Options::default(), Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"));

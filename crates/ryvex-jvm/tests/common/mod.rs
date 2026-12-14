@@ -56,6 +56,40 @@ pub fn have_jdk(test: &str) -> bool {
     found
 }
 
+/// Whether the tests run in continuous integration: `CI` is set (GitHub
+/// Actions sets it to `true`), to anything but nothing, `0` or `false`.
+pub fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false"))
+}
+
+/// A test that cannot run, for `why`: it says so and passes, skipped. In
+/// CI, where what the tests need is installed, it fails instead: a test
+/// that passes there has run.
+pub fn cannot_run(test: &str, why: impl std::fmt::Display) {
+    assert!(!in_ci(), "{test}: cannot run, and CI is set: {why}");
+    eprintln!("{test}: skipped, {why}");
+}
+
+/// The JDK of this machine, if its classes can be used: that of the
+/// `javac` of the `PATH`, or else of `JAVA_HOME` ([`ryvex_jvm::Jdk::find`]).
+/// Without one, the test is skipped, or fails in CI ([`cannot_run`]).
+pub fn usable_jdk(test: &str) -> Option<ryvex_jvm::Jdk> {
+    if !have_jdk(test) {
+        return None;
+    }
+    let Some(jdk) = ryvex_jvm::Jdk::find() else {
+        cannot_run(test, "no JDK is found from javac or from JAVA_HOME");
+        return None;
+    };
+    match jdk.usable() {
+        Ok(()) => Some(jdk),
+        Err(e) => {
+            cannot_run(test, e);
+            None
+        }
+    }
+}
+
 /// The qemu that runs executables of `arch` on this host, if one is needed
 /// and present: `Some(None)` runs them directly.
 pub fn runner(arch: Arch) -> Option<Option<&'static str>> {

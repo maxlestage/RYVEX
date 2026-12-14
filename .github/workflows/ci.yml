@@ -91,7 +91,9 @@ jobs:
           echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
       # The latest stable Kotlin compiler, which the tests of crates/ryvex-jvm/tests/kotlin.rs
       # find through KOTLIN_HOME (before any kotlinc of the PATH). It runs on JDK 17 to 28; the
-      # JDK is the default one of the runner, whose javac the other tests of ryvex-jvm use too.
+      # JDK is the default one of the runner, whose javac the other tests of ryvex-jvm use too
+      # (Temurin, which has no jmods: its classes are read from lib/modules). As CI is set, a
+      # test that cannot read the classes of the JDK, or run this kotlinc, fails instead of skipping.
       - name: Kotlin compiler (2.5.0, SHA-256 verified)
         env:
           KOTLIN_VERSION: 2.5.0

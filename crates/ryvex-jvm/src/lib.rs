@@ -98,7 +98,8 @@
 //! is distributed with: the classes are those of the JDK of whoever
 //! compiles the program, and go into that program as they would be loaded
 //! from that JDK by `java` (the module [`jdk`] says how they are read:
-//! `jmods/java.base.jmod`; a JDK that has `lib/modules` only is refused).
+//! from `jmods/java.base.jmod`, or else from the runtime image
+//! `lib/modules`, which is all some JDKs have).
 //! The classes of JDK 21 and of JDK 25 are used, the two the tests run
 //! with; another release is refused, for a program that needs it.
 //!
@@ -416,6 +417,7 @@ mod gc;
 mod indy;
 pub mod jar;
 pub mod jdk;
+mod jimage;
 mod library;
 mod roots;
 mod runtime;
