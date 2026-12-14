@@ -117,8 +117,8 @@ pub fn build<'a>(
 /// Windows (x86-64, ARM64), and wasm32 (the body of each function, its
 /// references to the module written when the module is put together).
 pub fn per_function(target: ryvex_codegen::Target) -> bool {
-    use ryvex_codegen::{Arch, Os};
-    target.arch == Arch::Wasm32 || target.os == Os::Linux || matches!(target.arch, Arch::X86_64 | Arch::Aarch64)
+    use ryvex_codegen::Arch;
+    target.arch == Arch::Wasm32 || target.os.elf() || matches!(target.arch, Arch::X86_64 | Arch::Aarch64)
 }
 
 /// Compiles the functions on workers ([`crate::dist`]): what the cache does

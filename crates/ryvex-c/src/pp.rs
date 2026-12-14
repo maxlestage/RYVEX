@@ -79,12 +79,18 @@ const MACOS_HEADERS: &[(&str, &str)] = &[
     ("wctype.h", include_str!("../include/macos/wctype.h")),
 ];
 
+/// The header RYVEX puts in front of those of the base system of FreeBSD:
+/// one of them names a type that its others define only for GCC.
+const FREEBSD_HEADERS: &[(&str, &str)] = &[("xlocale/_ctype.h", include_str!("../include/freebsd/xlocale/_ctype.h"))];
+
 /// The headers of the C library RYVEX has for a system, by name: those of
 /// C17 for Windows (`msvcrt.dll`) and macOS (libSystem). None for Linux,
-/// whose headers are read where the system has them.
+/// whose headers are read where the system has them, and for FreeBSD one
+/// in front of those of its base system ([`FREEBSD_HEADERS`]).
 pub fn libc_headers(os: Os) -> &'static [(&'static str, &'static str)] {
     match os {
         Os::Linux => &[],
+        Os::Freebsd(_) => FREEBSD_HEADERS,
         Os::Macos => MACOS_HEADERS,
         Os::Windows => WINDOWS_HEADERS,
     }
@@ -455,8 +461,28 @@ pub fn predefined(target: Target) -> String {
             ));
         }
     }
+    // FreeBSD, as clang has it: the major version of the release (8 when
+    // the triple names none), no Linux, and the `printf` of its kernel
+    // known to the attribute `format`. Its headers define `<stdint.h>`.
+    if let Os::Freebsd(_) = os {
+        let version = ryvex_codegen::freebsd::version(target);
+        s.push_str(&format!(
+            "#define __ELF__ 1
+#define __unix__ 1
+#define __unix 1
+#define __FreeBSD__ {version}
+#define __FreeBSD_cc_version {}
+#define __KPRINTF_ATTRIBUTE__ 1
+#define __STDC_MB_MIGHT_NEQ_WC__ 1
+#define __NO_MATH_ERRNO__ 1
+#define __USER_LABEL_PREFIX__
+",
+            u32::from(version) * 100_000 + 1
+        ));
+    }
     s.push_str(match os {
         Os::Linux if target.is_android() => "",
+        Os::Freebsd(_) => "",
         // The GNU C library renames functions with labels of asm through
         // `__REDIRECT`, which it defines for GCC and clang only: some of its
         // headers use it with no other way (`<glob.h>` with
@@ -649,7 +675,7 @@ pub fn predefined(target: Target) -> String {
 #define __LONG_WIDTH__ 32
 "
         }
-        Os::Linux | Os::Macos => {
+        Os::Linux | Os::Macos | Os::Freebsd(_) => {
             "#define __LP64__ 1
 #define _LP64 1
 #define __SIZEOF_LONG__ 8
@@ -715,10 +741,32 @@ pub fn predefined(target: Target) -> String {
 #define __UINT64_C(c) c##UL
 "
         }
+        // Those of clang for FreeBSD (its headers have their own).
+        Os::Freebsd(_) => {
+            "#define __INT64_TYPE__ long int
+#define __UINT64_TYPE__ long unsigned int
+#define __INT_FAST16_TYPE__ short
+#define __INT_FAST32_TYPE__ int
+#define __INT_FAST64_TYPE__ long int
+#define __UINT_FAST16_TYPE__ unsigned short
+#define __UINT_FAST32_TYPE__ unsigned int
+#define __INT_FAST16_MAX__ 32767
+#define __INT_FAST32_MAX__ 2147483647
+#define __UINT_FAST16_MAX__ 65535
+#define __UINT_FAST32_MAX__ 4294967295U
+#define __INT_FAST16_WIDTH__ 16
+#define __INT_FAST32_WIDTH__ 32
+#define __INT64_MAX__ 0x7fffffffffffffffL
+#define __UINT64_MAX__ 0xffffffffffffffffUL
+#define __INT64_C(c) c##L
+#define __UINT64_C(c) c##UL
+"
+        }
         Os::Windows => "",
     });
     // `wchar_t` and `wint_t`: 16 bits of UTF-16 on Windows, a signed int on
-    // macOS; on Linux, an int that AArch64 and ARMv7 make unsigned.
+    // macOS; on Linux, an int that AArch64 and ARMv7 make unsigned. FreeBSD
+    // has an `int` for `wint_t` but on RISC-V 64, as clang has them.
     s.push_str(match (os, arch) {
         (Os::Windows, _) => {
             "#define __SIZEOF_WCHAR_T__ 2
@@ -748,6 +796,33 @@ pub fn predefined(target: Target) -> String {
 #define __WINT_WIDTH__ 32
 "
         }
+        (Os::Freebsd(_), Arch::Aarch64) => {
+            "#define __SIZEOF_WCHAR_T__ 4
+#define __SIZEOF_WINT_T__ 4
+#define __WCHAR_TYPE__ unsigned int
+#define __WCHAR_MAX__ 0xffffffffU
+#define __WCHAR_MIN__ 0U
+#define __WCHAR_UNSIGNED__ 1
+#define __WINT_TYPE__ int
+#define __WINT_MAX__ 0x7fffffff
+#define __WINT_MIN__ (-__WINT_MAX__ - 1)
+#define __WCHAR_WIDTH__ 32
+#define __WINT_WIDTH__ 32
+"
+        }
+        (Os::Freebsd(_), Arch::X86_64) => {
+            "#define __SIZEOF_WCHAR_T__ 4
+#define __SIZEOF_WINT_T__ 4
+#define __WCHAR_TYPE__ int
+#define __WCHAR_MAX__ 0x7fffffff
+#define __WCHAR_MIN__ (-__WCHAR_MAX__ - 1)
+#define __WINT_TYPE__ int
+#define __WINT_MAX__ 0x7fffffff
+#define __WINT_MIN__ (-__WINT_MAX__ - 1)
+#define __WCHAR_WIDTH__ 32
+#define __WINT_WIDTH__ 32
+"
+        }
         (Os::Linux, Arch::Aarch64 | Arch::Armv7) => {
             "#define __SIZEOF_WCHAR_T__ 4
 #define __SIZEOF_WINT_T__ 4
@@ -763,7 +838,7 @@ pub fn predefined(target: Target) -> String {
 #define __WINT_WIDTH__ 32
 "
         }
-        (Os::Linux, _) => {
+        (Os::Linux | Os::Freebsd(_), _) => {
             "#define __SIZEOF_WCHAR_T__ 4
 #define __SIZEOF_WINT_T__ 4
 #define __WCHAR_TYPE__ int
@@ -1047,8 +1122,21 @@ impl Preprocessor {
         search.extend(opts.isystem_dirs.iter().cloned().map(SearchDir::Path));
         search.push(SearchDir::Builtin);
         let mut missing_system = None;
+        // FreeBSD: the header of RYVEX in front of those of its base system
+        // (wherever they are), unless there are none (`-nostdinc`).
+        if opts.target().is_freebsd() && opts.system_include_dirs.as_ref().is_none_or(|d| !d.is_empty()) {
+            search.push(SearchDir::Libc);
+        }
         let (system, foreign) = match &opts.system_include_dirs {
             Some(dirs) => (dirs.clone(), false),
+            // FreeBSD: those of its base system.
+            None if opts.target().is_freebsd() => match ryvex_codegen::freebsd::sysroot(opts.target()) {
+                Ok(root) => (ryvex_codegen::freebsd::include_dirs(&root), false),
+                Err(why) => {
+                    missing_system = Some(why);
+                    (vec![], false)
+                }
+            },
             // The headers on this machine are those of Linux: another system
             // has the headers RYVEX wrote for its C library.
             None if opts.os != Os::Linux => {
@@ -2309,6 +2397,31 @@ mod tests {
         assert_eq!(value(a64, "__LDBL_MANT_DIG__").as_deref(), Some("113"));
         assert_eq!(value(Target::new(Arch::X86_64, Os::Linux), "__LDBL_MANT_DIG__").as_deref(), Some("64"));
         assert_eq!(value(Target::new(Arch::X86_64, Os::Linux), "__ANDROID__"), None);
+    }
+
+    /// FreeBSD: its version, not Linux, as clang has it; the `long double`
+    /// of x87 on x86-64 and binary128 on AArch64.
+    #[test]
+    fn the_macros_of_freebsd() {
+        let value = |target: Target, name: &str| {
+            let text = predefined(target);
+            text.lines().find_map(|l| l.strip_prefix(&format!("#define {name} ")).map(str::to_string))
+        };
+        let x64 = Target::freebsd(Arch::X86_64, 15);
+        assert_eq!(value(x64, "__FreeBSD__").as_deref(), Some("15"));
+        assert_eq!(value(x64, "__FreeBSD_cc_version").as_deref(), Some("1500001"));
+        assert_eq!(value(x64, "__ELF__").as_deref(), Some("1"));
+        for linux in ["__linux__", "__linux", "linux", "__gnu_linux__", "__ANDROID__"] {
+            assert_eq!(value(x64, linux), None, "{linux}");
+        }
+        assert_eq!(value(x64, "__LDBL_MANT_DIG__").as_deref(), Some("64"));
+        assert_eq!(value(x64, "__WCHAR_TYPE__").as_deref(), Some("int"));
+        assert_eq!(value(Target::freebsd(Arch::X86_64, 0), "__FreeBSD__").as_deref(), Some("8"));
+        let a64 = Target::freebsd(Arch::Aarch64, 15);
+        assert_eq!(value(a64, "__LDBL_MANT_DIG__").as_deref(), Some("113"));
+        assert_eq!(value(a64, "__WCHAR_TYPE__").as_deref(), Some("unsigned int"));
+        assert_eq!(value(a64, "__CHAR_UNSIGNED__").as_deref(), Some("1"));
+        assert!(libc_headers(Os::Freebsd(15)).iter().any(|h| h.0 == "xlocale/_ctype.h"));
     }
 
     /// Big-endian PowerPC64 says which ELF convention it follows, as clang

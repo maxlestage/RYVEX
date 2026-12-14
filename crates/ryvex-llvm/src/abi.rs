@@ -105,6 +105,12 @@ pub enum Abi {
 impl Abi {
     /// The convention of a target; `None` when LLVM IR is not imported for it.
     pub fn of(target: Target) -> Option<Abi> {
+        // FreeBSD has the conventions of Linux on the architectures RYVEX
+        // compiles for there.
+        if target.is_freebsd() {
+            let supported = ryvex_codegen::freebsd::supported(target.arch);
+            return supported.then(|| Target::new(target.arch, Os::Linux)).and_then(Abi::of);
+        }
         Some(match (target.arch, target.os) {
             (Arch::X86_64, Os::Linux | Os::Macos) => Abi::SysV,
             (Arch::X86_64, Os::Windows) => Abi::Win64,

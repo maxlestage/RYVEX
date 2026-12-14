@@ -1,6 +1,10 @@
 /* stdint.h: provided by RYVEX for its C front-end. The 64-bit types and
    the fast types are those of the target's system, which the compiler names
-   in predefined macros. */
+   in predefined macros. FreeBSD has its own, which its other headers agree
+   with (its fast types are of 32 bits at least): that one is read there. */
+#if defined __FreeBSD__ && __has_include_next(<stdint.h>)
+#include_next <stdint.h>
+#else
 #ifndef __RYVEX_STDINT_H
 #define __RYVEX_STDINT_H
 
@@ -118,4 +122,5 @@ typedef __UINTMAX_TYPE__ uintmax_t;
 #define INTMAX_C(c) __INTMAX_C(c)
 #define UINTMAX_C(c) __UINTMAX_C(c)
 
+#endif
 #endif

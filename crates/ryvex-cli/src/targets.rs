@@ -52,8 +52,9 @@ pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Ob
         (_, Arch::Wasm32) => {
             Ok(ryvex_codegen::Object { arch, os, functions: ryvex_wasm::compile_functions(m)?, data: vec![] })
         }
-        (Os::Macos | Os::Windows, Arch::X86_64) => ryvex_x64::X64.compile_for(m, os),
-        (Os::Macos | Os::Windows, Arch::Aarch64) => ryvex_a64::A64.compile_for(m, os),
+        (Os::Macos | Os::Windows | Os::Freebsd(_), Arch::X86_64) => ryvex_x64::X64.compile_for(m, os),
+        (Os::Macos | Os::Windows | Os::Freebsd(_), Arch::Aarch64) => ryvex_a64::A64.compile_for(m, os),
+        (Os::Freebsd(_), Arch::Riscv64) => ryvex_rv64::Rv64.compile_for(m, os),
         (Os::Linux, Arch::X86_64) => ryvex_x64::X64.compile(m),
         (Os::Linux, Arch::Aarch64) => ryvex_a64::A64.compile(m),
         (Os::Linux, Arch::Riscv64) => ryvex_rv64::Rv64.compile(m),
@@ -78,7 +79,8 @@ pub fn compile_functions(m: &Module, target: Target) -> Result<ryvex_codegen::Ob
 /// against kernel32 (and bcrypt for random bytes) only. Big-endian
 /// PowerPC64 in ELFv1 gets objects only, for GNU ld. The objects for
 /// Android have code of position at the least, as Android loads its
-/// executables (clang's -fPIE there).
+/// executables (clang's -fPIE there). FreeBSD gets ELF objects, linked by
+/// `ld.lld` with its base system ([`crate::crosslink`]).
 pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> {
     ryvex_codegen::threads::check(m, target, !object)?;
     let position = ryvex_codegen::pic::current();
@@ -94,6 +96,12 @@ pub fn compile_for(m: &Module, target: Target, object: bool) -> Result<Vec<u8>> 
     }
     match (target.os, target.arch, object) {
         (_, Arch::Wasm32, _) | (Os::Linux, _, _) => compile(m, target.arch, object),
+        (Os::Freebsd(_), _, true) => ryvex_codegen::write_object(&compile_functions(m, target)?),
+        (Os::Freebsd(_), _, false) => Err(Error(format!(
+            "{}: RYVEX writes objects for FreeBSD (ryvex cc -c, ryvex ir build --object); its executables are \
+             linked by ld.lld with the C library of its base system (ryvex cc links them so)",
+            target.name()
+        ))),
         (Os::Macos, Arch::Aarch64, true) => ryvex_codegen::write_object(&ryvex_a64::A64.compile_for(m, Os::Macos)?),
         (Os::Macos, Arch::X86_64, true) => ryvex_codegen::write_object(&ryvex_x64::X64.compile_for(m, Os::Macos)?),
         (Os::Macos, Arch::Aarch64, false) => ryvex_a64::darwin::compile_executable(m),

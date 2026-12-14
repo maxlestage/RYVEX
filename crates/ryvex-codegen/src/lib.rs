@@ -35,6 +35,7 @@ pub mod coff;
 pub mod darwin;
 pub mod divconst;
 pub mod elf;
+pub mod freebsd;
 pub mod int128;
 pub mod int64;
 pub mod layout;
@@ -198,16 +199,24 @@ pub enum Os {
     Windows,
     /// Mach-O objects, the Darwin conventions.
     Macos,
+    /// ELF objects and executables and the System V conventions of the
+    /// architecture, as on Linux, but the system of FreeBSD: its mark in
+    /// the header of an ELF file (`ELFOSABI_FREEBSD`), its C library and
+    /// its loader, which a program reaches the kernel through ([`freebsd`]).
+    /// The number is the major version of the release the triple names
+    /// (`x86_64-unknown-freebsd15.1`: 15), 0 when it names none.
+    Freebsd(u16),
 }
 
 impl Os {
-    pub const ALL: [Os; 3] = [Os::Linux, Os::Windows, Os::Macos];
+    pub const ALL: [Os; 4] = [Os::Linux, Os::Windows, Os::Macos, Os::Freebsd(0)];
 
     pub fn name(self) -> &'static str {
         match self {
             Os::Linux => "linux",
             Os::Windows => "windows",
             Os::Macos => "macos",
+            Os::Freebsd(_) => "freebsd",
         }
     }
 
@@ -216,8 +225,16 @@ impl Os {
             "linux" => Some(Os::Linux),
             "windows" | "win32" | "win64" => Some(Os::Windows),
             "macos" | "macosx" | "darwin" => Some(Os::Macos),
+            "freebsd" => Some(Os::Freebsd(0)),
             _ => None,
         }
+    }
+
+    /// Whether the system has ELF objects and the System V conventions of
+    /// each architecture, which RYVEX generates the same code for: Linux
+    /// and FreeBSD.
+    pub fn elf(self) -> bool {
+        matches!(self, Os::Linux | Os::Freebsd(_))
     }
 
     /// The operating system of the machine running this program.
@@ -292,6 +309,17 @@ impl Target {
         }
     }
 
+    /// FreeBSD on an architecture, for the major version of a release (0
+    /// for none said).
+    pub const fn freebsd(arch: Arch, version: u16) -> Target {
+        Target { arch, os: Os::Freebsd(version), abi: Abi::Standard }
+    }
+
+    /// Whether the target is FreeBSD.
+    pub fn is_freebsd(self) -> bool {
+        matches!(self.os, Os::Freebsd(_))
+    }
+
     /// Whether thread-local variables are emulated, as clang does for
     /// Android below API level 29 (and for `aarch64-linux-android`, which
     /// names no level): each is reached through `__emutls_get_address`
@@ -311,15 +339,17 @@ impl Target {
     }
 
     /// `x86_64-linux`, `aarch64-macos`, `ppc64-elfv1-linux`,
-    /// `aarch64-linux-android21`, `wasm32` (which has no operating
-    /// system)...
+    /// `aarch64-linux-android21`, `x86_64-freebsd15`, `wasm32` (which has
+    /// no operating system)...
     pub fn name(self) -> String {
-        match (self.arch, self.abi) {
-            (Arch::Wasm32, _) => self.arch.name().into(),
-            (_, Abi::Elfv1) => format!("{}-elfv1-{}", self.arch.name(), self.os.name()),
-            (_, Abi::Android(0)) => format!("{}-{}-android", self.arch.name(), self.os.name()),
-            (_, Abi::Android(api)) => format!("{}-{}-android{api}", self.arch.name(), self.os.name()),
-            (_, Abi::Standard) => format!("{}-{}", self.arch.name(), self.os.name()),
+        match (self.arch, self.abi, self.os) {
+            (Arch::Wasm32, ..) => self.arch.name().into(),
+            (_, _, Os::Freebsd(0)) => format!("{}-freebsd", self.arch.name()),
+            (_, _, Os::Freebsd(version)) => format!("{}-freebsd{version}", self.arch.name()),
+            (_, Abi::Elfv1, _) => format!("{}-elfv1-{}", self.arch.name(), self.os.name()),
+            (_, Abi::Android(0), _) => format!("{}-{}-android", self.arch.name(), self.os.name()),
+            (_, Abi::Android(api), _) => format!("{}-{}-android{api}", self.arch.name(), self.os.name()),
+            (_, Abi::Standard, _) => format!("{}-{}", self.arch.name(), self.os.name()),
         }
     }
 
@@ -336,6 +366,10 @@ impl Target {
     /// Android is a Linux: `aarch64-linux-android`, with the API level
     /// after the word as clang has it (`aarch64-linux-android21`,
     /// `x86_64-unknown-linux-android35`, `armv7a-linux-androideabi24`).
+    ///
+    /// FreeBSD is named with the version of its release or without, as
+    /// clang reads it (`x86_64-unknown-freebsd15.1`, `aarch64-freebsd`):
+    /// its major version is kept.
     pub fn parse(s: &str) -> Option<Target> {
         let mut parts = s.split('-');
         let arch = Arch::from_name(parts.next()?)?;
@@ -345,6 +379,13 @@ impl Target {
             let word = part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
             if let Some(found) = Os::from_name(word) {
                 os = Some(found);
+            }
+            if word == "freebsd" {
+                let release = &part[word.len()..];
+                let major = release.split('.').next().unwrap_or("");
+                os = Some(Os::Freebsd(if major.is_empty() { 0 } else { major.parse().ok()? }));
+            } else if word.starts_with("freebsd") {
+                return None;
             }
             if matches!(word, "android" | "androideabi") {
                 let level = &part[word.len()..];
@@ -362,6 +403,9 @@ impl Target {
         }
         let os = os.unwrap_or_default();
         if matches!(abi, Some(Abi::Android(_))) && (os != Os::Linux || arch == Arch::Wasm32) {
+            return None;
+        }
+        if matches!(os, Os::Freebsd(_)) && (abi.is_some() || arch == Arch::Wasm32) {
             return None;
         }
         let ppc64 = arch == Arch::Ppc64 && os == Os::Linux;
@@ -983,20 +1027,24 @@ pub trait Backend {
     /// Compiles a module for Linux.
     fn compile(&self, module: &ryvex_ir::Module) -> Result<Object>;
     /// Compiles a module for an operating system, with its calling
-    /// conventions. A backend that only knows Linux refuses the others.
+    /// conventions. A backend that only knows Linux refuses the others but
+    /// FreeBSD, on the architectures RYVEX compiles for there, whose code is
+    /// that of Linux once its requests to the system call the C library
+    /// ([`freebsd::compile`]).
     fn compile_for(&self, module: &ryvex_ir::Module, os: Os) -> Result<Object> {
         match os {
             Os::Linux => self.compile(module),
+            Os::Freebsd(_) if freebsd::supported(self.arch()) => freebsd::compile(self, module, os),
             _ => Err(Error(format!("{} code is not generated for {} yet", self.arch().name(), os.name()))),
         }
     }
 }
 
-/// Writes the relocatable object file of the object's system: ELF for Linux,
-/// PE/COFF for Windows, Mach-O for macOS.
+/// Writes the relocatable object file of the object's system: ELF for Linux
+/// and FreeBSD, PE/COFF for Windows, Mach-O for macOS.
 pub fn write_object(obj: &Object) -> Result<Vec<u8>> {
     match obj.os {
-        Os::Linux => elf::write_object(obj),
+        Os::Linux | Os::Freebsd(_) => elf::write_object(obj),
         Os::Windows => coff::write_object(obj),
         Os::Macos => macho::write_object(obj),
     }
@@ -1092,5 +1140,19 @@ mod tests {
         assert!(plain.emulated_tls() && plain.android_api().is_none());
         assert!(!Target::android(Arch::X86_64, 29).emulated_tls());
         assert!(!Target::new(Arch::Aarch64, Os::Linux).is_android());
+        // FreeBSD: the major version of the release of the triple.
+        assert_eq!(t("x86_64-unknown-freebsd15.1").as_deref(), Some("x86_64-freebsd15"));
+        assert_eq!(t("amd64-freebsd").as_deref(), Some("x86_64-freebsd"));
+        assert_eq!(t("aarch64-unknown-freebsd14").as_deref(), Some("aarch64-freebsd14"));
+        assert_eq!(t("riscv64-freebsd15").as_deref(), Some("riscv64-freebsd15"));
+        assert_eq!(t("x86_64-unknown-freebsdx"), None);
+        assert_eq!(t("wasm32-freebsd"), None);
+        assert_eq!(t("aarch64-freebsd-android21"), None);
+        let freebsd = Target::parse("aarch64-unknown-freebsd15.1").unwrap();
+        assert_eq!(freebsd, Target::freebsd(Arch::Aarch64, 15));
+        assert!(freebsd.is_freebsd() && freebsd.os.elf() && !freebsd.is_android() && !freebsd.emulated_tls());
+        assert_eq!(Target::parse(&freebsd.name()), Some(freebsd));
+        assert_eq!(Target::parse("x86_64-freebsd").map(|t| t.os), Some(Os::Freebsd(0)));
+        assert!(Os::Linux.elf() && !Os::Macos.elf() && !Os::Windows.elf());
     }
 }

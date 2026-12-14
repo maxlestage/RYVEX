@@ -30,7 +30,8 @@ a note says where RYVEX does not follow the C convention.
   --target T     x86_64, aarch64, riscv64, loongarch64, ppc64le, ppc64, mips64el, mips64, s390x,
                  sparc64, i686, riscv32, armv7 (Linux), ppc64-elfv1 (glibc's big-endian PowerPC64;
                  --check compares the lowerings only), x86_64-macos, aarch64-macos,
-                 x86_64-windows, aarch64-windows
+                 x86_64-windows, aarch64-windows, x86_64-freebsd, aarch64-freebsd, riscv64-freebsd
+                 (the conventions of Linux; --check runs the functions on Linux)
                  (default: this machine)
   --all-targets  every target: a table, one row for each, one column for each argument
   --va TYPES     the types of the variable arguments of a function with `...`, separated by commas,

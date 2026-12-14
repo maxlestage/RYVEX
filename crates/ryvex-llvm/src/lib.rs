@@ -198,14 +198,27 @@ fn system_words(triple: &str) -> impl Iterator<Item = &str> {
 
 /// The system a triple names when its conventions are none of those the
 /// importer knows: Cygwin (Windows with a `long` of 64 bits), the systems
-/// of Apple other than macOS, and Android on the architectures RYVEX does
-/// not compile for there (32-bit ARM, whose floats are passed in the
-/// integer registers, and x86).
+/// of Apple other than macOS, Android on the architectures RYVEX does not
+/// compile for there (32-bit ARM, whose floats are passed in the integer
+/// registers, and x86), and FreeBSD on those it does not compile for there
+/// (PowerPC64, with its `long double` of 64 bits).
 pub fn foreign_system(triple: &str) -> Option<&str> {
     let android = triple_arch(triple).is_some_and(|arch| !ryvex_codegen::android::supported(arch));
+    let freebsd = triple_arch(triple).is_some_and(|arch| !ryvex_codegen::freebsd::supported(arch));
     system_words(triple).find(|w| {
         matches!(*w, "cygwin" | "ios" | "tvos" | "watchos" | "xros" | "driverkit")
             || android && matches!(*w, "android" | "androideabi")
+            || freebsd && *w == "freebsd"
+    })
+}
+
+/// The major version of FreeBSD a triple names (`x86_64-unknown-freebsd15.1`:
+/// 15, 0 when it says none), `None` when the triple is not for FreeBSD.
+fn freebsd_version(triple: &str) -> Option<u16> {
+    triple.split('-').skip(1).find_map(|part| {
+        let release = part.strip_prefix("freebsd")?;
+        let major = release.split('.').next().unwrap_or("");
+        if major.is_empty() { Some(0) } else { major.parse().ok() }
     })
 }
 
@@ -222,7 +235,8 @@ fn android_level(triple: &str) -> Option<u16> {
 /// (`x86_64-pc-windows-msvc`, `x86_64-w64-mingw32`,
 /// `aarch64-pc-windows-msvc`, `aarch64-w64-windows-gnu`), macOS
 /// (`arm64-apple-macosx14.0`, `x86_64-apple-darwin`), Android with its API
-/// level (`aarch64-linux-android35`) or, for any other system, Linux.
+/// level (`aarch64-linux-android35`), FreeBSD with the major version of its
+/// release (`x86_64-unknown-freebsd15.1`) or, for any other system, Linux.
 /// `None` for an architecture RYVEX does not know, and for a
 /// [`foreign_system`].
 pub fn triple_target(triple: &str) -> Option<Target> {
@@ -232,6 +246,9 @@ pub fn triple_target(triple: &str) -> Option<Target> {
     }
     if let Some(level) = android_level(triple) {
         return Some(Target::android(arch, level));
+    }
+    if let Some(version) = freebsd_version(triple) {
+        return Some(Target::freebsd(arch, version));
     }
     let os = system_words(triple).find_map(|word| match word {
         "windows" | "win" | "mingw" => Some(Os::Windows),

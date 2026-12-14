@@ -17,20 +17,28 @@
 //! Android is linked so on every host ([`link_android`]): by the `ld.lld`
 //! of its NDK (else of the path), with the start files, bionic and the
 //! compiler's library of the NDK, as its clang links them.
+//!
+//! FreeBSD too, on every host: by `ld.lld`, with the start files, the C
+//! library and the compiler's library (`libgcc.a`, compiler-rt there) of
+//! its base system ([`ryvex_codegen::freebsd`]), which the `--sysroot` of
+//! the command names, else `$RYVEX_FREEBSD_SYSROOT`; its executables are
+//! loaded by `/libexec/ld-elf.so.1`. The start files and the libraries are
+//! those clang links there, in the same order as for Linux.
 
 use crate::driver::Output;
 use ryvex_codegen::android::{self, Ndk};
-use ryvex_codegen::{Abi, Arch, Os, Target};
+use ryvex_codegen::{Abi, Arch, Os, Target, freebsd};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// Whether a program for `target` is linked here rather than by the system
 /// C compiler: a target of Linux whose architecture is not the host's, or
-/// any of Linux on a host that is not Linux.
+/// any of Linux on a host that is not Linux; any of Android and FreeBSD.
 pub fn applies(target: Target) -> bool {
-    target.os == Os::Linux
-        && target.arch != Arch::Wasm32
-        && (Some(target.arch) != Arch::host() || Os::host() != Some(Os::Linux) || target.is_android())
+    target.is_freebsd()
+        || target.os == Os::Linux
+            && target.arch != Arch::Wasm32
+            && (Some(target.arch) != Arch::host() || Os::host() != Some(Os::Linux) || target.is_android())
 }
 
 /// The directory of the target's files in Debian's cross packages.
@@ -63,6 +71,9 @@ fn multiarch(target: Target) -> &'static str {
 
 /// The dynamic loader of the C library of the target, as programs name it.
 fn interpreter(target: Target) -> &'static str {
+    if target.is_freebsd() {
+        return freebsd::INTERPRETER;
+    }
     match target.arch {
         Arch::X86_64 => "/lib64/ld-linux-x86-64.so.2",
         Arch::Aarch64 => "/lib/ld-linux-aarch64.so.1",
@@ -90,6 +101,11 @@ fn in_path(name: &str) -> Option<PathBuf> {
 /// The linker for the target, and the directory of the libraries the `ld`
 /// of a root needs to run.
 fn linker(target: Target, usr: &Path) -> Result<(PathBuf, bool, Option<PathBuf>), String> {
+    if target.is_freebsd() {
+        // As the clang of FreeBSD links.
+        let lld = in_path("ld.lld").ok_or_else(|| format!("linking for {}: no ld.lld in the path", target.name()))?;
+        return Ok((lld, true, None));
+    }
     let gnu_only = target.arch == Arch::Sparc64 || target.abi == Abi::Elfv1;
     let gnu = format!("{}-ld", triple(target));
     if !gnu_only && let Some(lld) = in_path("ld.lld") {
@@ -110,8 +126,11 @@ fn linker(target: Target, usr: &Path) -> Result<(PathBuf, bool, Option<PathBuf>)
 }
 
 /// The newest version of the files of GCC for the target: `crtbegin.o`
-/// and libgcc.
+/// and libgcc. FreeBSD has its own beside its C library, in `usr/lib`.
 fn gcc_dir(usr: &Path, target: Target) -> Option<PathBuf> {
+    if target.is_freebsd() {
+        return Some(usr.join("lib")).filter(|d| d.join("crtbegin.o").is_file());
+    }
     ["gcc-cross", "gcc"].iter().find_map(|kind| {
         let dir = usr.join("lib").join(kind).join(triple(target));
         let mut versions: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -160,11 +179,28 @@ fn request(inputs: &[OsString]) -> Request {
 }
 
 /// The root of the target's system and the directory of its C library
-/// (where `crti.o` is), or why there is none.
-pub fn c_library(target: Target) -> Result<(PathBuf, PathBuf), String> {
+/// (where `crti.o` is), or why there is none. `sysroot`, that of the
+/// command (`--sysroot`), names the base system of FreeBSD.
+pub fn c_library(target: Target, sysroot: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
     if target.is_android() {
         let ndk = Ndk::find(target)?;
         return Ok((ndk.sysroot(), ndk.api_lib_dir()?));
+    }
+    if target.is_freebsd() {
+        let root = match sysroot {
+            Some(dir) => dir.to_path_buf(),
+            None => freebsd::sysroot(target)?,
+        };
+        let libdir = root.join("usr/lib");
+        if !libdir.join("crt1.o").is_file() {
+            return Err(format!(
+                "linking for {}: no start files of FreeBSD in {} (the base system of the target: --sysroot, or \
+                 RYVEX_FREEBSD_SYSROOT)",
+                target.name(),
+                libdir.display()
+            ));
+        }
+        return Ok((root, libdir));
     }
     let root = PathBuf::from(std::env::var_os("RYVEX_CROSS_ROOT").unwrap_or_else(|| "/".into()));
     let usr = root.join("usr");
@@ -181,17 +217,33 @@ pub fn c_library(target: Target) -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Links objects, archives and options of the linker (`inputs`, in their
-/// order, as a C compiler's command line has them) for `target` into `out`.
-pub fn link(target: Target, output: Output, inputs: &[OsString], out: &Path, verbose: bool) -> Result<(), String> {
+/// order, as a C compiler's command line has them) for `target` into `out`;
+/// `sysroot`, the root of the system of the target the command names
+/// (FreeBSD's).
+pub fn link(
+    target: Target,
+    output: Output,
+    inputs: &[OsString],
+    out: &Path,
+    sysroot: Option<&Path>,
+    verbose: bool,
+) -> Result<(), String> {
     if target.is_android() {
         return link_android(target, output, inputs, out, verbose);
     }
-    let (root, libdir) = c_library(target)?;
+    let (root, libdir) = c_library(target, sysroot)?;
     let usr = root.join("usr");
     let (ld, lld, ld_libs) = linker(target, &usr)?;
     let gcc = gcc_dir(&usr, target);
     let r = request(inputs);
     let mut args: Vec<OsString> = vec![format!("--sysroot={}", root.display()).into(), "--eh-frame-hdr".into()];
+    if target.is_freebsd() {
+        // As the clang of FreeBSD asks.
+        if target.arch == Arch::X86_64 {
+            args.push("--hash-style=both".into());
+        }
+        args.push("--enable-new-dtags".into());
+    }
     if lld && matches!(target.arch, Arch::Ppc64le | Arch::Ppc64) {
         // The stubs of calls without a TOC in the instructions of POWER9.
         args.push("--no-power10-stubs".into());
@@ -227,7 +279,8 @@ pub fn link(target: Target, output: Output, inputs: &[OsString], out: &Path, ver
         args.push(libdir.join("crti.o").into());
         args.extend(gcc.iter().map(|g| g.join(begin).into()));
     }
-    args.extend(gcc.iter().map(|g| format!("-L{}", g.display()).into()));
+    // (Those of FreeBSD are in the directory of its C library.)
+    args.extend(gcc.iter().filter(|g| **g != libdir).map(|g| format!("-L{}", g.display()).into()));
     args.push(format!("-L{}", libdir.display()).into());
     args.extend(r.args.iter().cloned());
     if r.libraries {
@@ -358,6 +411,7 @@ pub fn link_objects(
     objects: &[Vec<u8>],
     options: &[String],
     out: &Path,
+    sysroot: Option<&Path>,
 ) -> Result<(), String> {
     let dir = std::env::temp_dir().join(format!("ryvex-ld-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -369,7 +423,7 @@ pub fn link_objects(
             inputs.push(path.into());
         }
         inputs.extend(options.iter().map(OsString::from));
-        link(target, output, &inputs, out, false)
+        link(target, output, &inputs, out, sysroot, false)
     })();
     let _ = std::fs::remove_dir_all(&dir);
     result
@@ -408,5 +462,9 @@ mod tests {
         assert!(applies(Target::android(Arch::Aarch64, 21)));
         assert!(applies(Target::android(Arch::X86_64, 0)));
         assert_eq!(multiarch(Target::new(Arch::I686, Os::Linux)), "i386-linux-gnu");
+        // FreeBSD, whatever the host: its base system and `ld.lld`.
+        assert!(applies(Target::freebsd(Arch::X86_64, 15)));
+        assert!(applies(Target::freebsd(Arch::Aarch64, 0)));
+        assert_eq!(interpreter(Target::freebsd(Arch::X86_64, 15)), "/libexec/ld-elf.so.1");
     }
 }

@@ -23,10 +23,14 @@ its architectures, and Android on aarch64, x86_64 and riscv64
 (aarch64-linux-android21: an executable of position for
 /system/bin/linker64, linked against bionic by the ld.lld of the NDK that
 ANDROID_NDK_ROOT names; thread-local variables are emulated below API
-level 29 and those of ELF from it on, in the models clang chooses). A
-Linux executable is linked with the system C compiler (cc), so it can use
-libc; one from C++ with c++, for the C++ runtime; one from Swift (swiftc
--emit-ir, x86-64) with swiftc, for the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
+level 29 and those of ELF from it on, in the models clang chooses), and
+FreeBSD on the same three (x86_64-unknown-freebsd15.1: the code of Linux in
+objects marked for FreeBSD, an executable for /libexec/ld-elf.so.1 linked by
+ld.lld with the base system that RYVEX_FREEBSD_SYSROOT names, whose C library
+the requests of the IR to the system call, through __error() for their
+errors). A Linux executable is linked with the system C compiler (cc), so it
+can use libc; one from C++ with c++, for the C++ runtime; one from Swift
+(swiftc -emit-ir, x86-64) with swiftc, for the Swift runtime. A Windows executable (.exe) is linked by RYVEX, the C
 library imported from msvcrt.dll, and a macOS one by ld64.lld with
 libSystem, as ryvex cc links them. Exceptions of C++ and panics of Rust
 unwind in the code for Linux on x86-64, AArch64, RISC-V 64, LoongArch64,
@@ -139,6 +143,8 @@ Options of build:
                    ld64.lld), x86_64-windows, aarch64-windows (COFF and PE32+),
                    x86_64-linux...; aarch64-linux-android21, x86_64-linux-android21
                    (Android at an API level: LLVM IR, linked with the NDK);
+                   x86_64-unknown-freebsd15.1, aarch64-freebsd15, riscv64-freebsd15
+                   (FreeBSD: linked by ld.lld with its base system);
                    ppc64-elfv1 (or powerpc64-linux-gnu, as clang reads it): big-endian
                    PowerPC64 in the ELFv1 of glibc, objects only (--object), linked by
                    GNU ld; ppc64 is ELFv2 (musl), which RYVEX links itself;
@@ -713,7 +719,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         policy.retention = ryvex_cache::Retention::Ephemeral;
     }
     let (arch, os) = (target.arch, target.os);
-    let linux = os == ryvex_codegen::Os::Linux || arch == ryvex_codegen::Arch::Wasm32;
+    let linux = os.elf() || arch == ryvex_codegen::Arch::Wasm32;
     if object {
         crate::linkopt::refuse(&link, "--object writes an object for another linker")?;
     } else if arch == ryvex_codegen::Arch::Wasm32 || !linux {
@@ -775,7 +781,12 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     if std::fs::canonicalize(&out).ok() == std::fs::canonicalize(file).ok() {
         return Err(format!("{} would overwrite the input: choose another name with -o", out.display()));
     }
-    if is_llvm(file) && !object && arch != ryvex_codegen::Arch::Wasm32 {
+    // The executables of FreeBSD are linked with its C library, which their
+    // requests to the system call: from the IR as from LLVM IR.
+    if (is_llvm(file) || target.is_freebsd()) && !object && arch != ryvex_codegen::Arch::Wasm32 {
+        if debug && target.is_freebsd() {
+            return Err("-g is for Linux executables of the ELF targets, not those of FreeBSD: build an object".into());
+        }
         if debug {
             return Err("-g is for files of the RYVEX IR".into());
         }
@@ -792,6 +803,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
             incremental.run(|| link_with_cc(&m, target, &out, "--object"))?;
             if target.is_android() {
                 "the ld.lld of the NDK"
+            } else if target.is_freebsd() {
+                "ld.lld, with the base system of FreeBSD"
             } else if m.functions.iter().any(|f| f.uses_swift()) {
                 "swiftc"
             } else if uses_cxx(&m) {
@@ -982,19 +995,27 @@ pub(crate) fn link_with_cc_flags(
     extra: &[&str],
 ) -> Result<(), String> {
     let arch = target.arch;
-    // Android: the linker of its NDK, with bionic (C only: the C++ runtime
-    // of the NDK is not linked).
-    if target.is_android() {
+    // Android: the linker of its NDK, with bionic; FreeBSD: ld.lld, with
+    // its base system (C only: their C++ runtimes are not linked).
+    if target.is_android() || target.is_freebsd() {
         if uses_cxx(m) || m.functions.iter().any(|f| f.uses_swift()) {
+            let cxx = if target.is_android() { "the clang++ of the NDK" } else { "the clang++ of FreeBSD" };
             return Err(format!(
                 "the module uses the C++ or Swift runtime, which RYVEX does not link for {}: use {object_option} \
-                 and the clang++ of the NDK",
+                 and {cxx}",
                 target.name()
             ));
         }
         let bytes = crate::targets::compile_for(m, target, true).map_err(|e| e.0)?;
         let options: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-        return crate::crosslink::link_objects(target, crate::driver::Output::Executable, &[bytes], &options, out);
+        return crate::crosslink::link_objects(
+            target,
+            crate::driver::Output::Executable,
+            &[bytes],
+            &options,
+            out,
+            None,
+        );
     }
     if Some(arch) != ryvex_codegen::Arch::host() || ryvex_codegen::Os::host() != Some(ryvex_codegen::Os::Linux) {
         let linker = if target.abi == ryvex_codegen::Abi::Elfv1 { "GNU ld" } else { "a cross linker" };

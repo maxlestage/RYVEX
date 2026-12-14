@@ -309,6 +309,15 @@ pub struct Translated {
     pub variadic: Vec<(String, usize)>,
 }
 
+/// The system of a target, whatever version of FreeBSD it names: IR for
+/// FreeBSD 14 is imported for FreeBSD 15, whose conventions are the same.
+fn system(os: Os) -> Os {
+    match os {
+        Os::Freebsd(_) => Os::Freebsd(0),
+        os => os,
+    }
+}
+
 pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     if target.arch == Arch::Wasm32 {
         return Err(Error::new(0, "importing LLVM IR for wasm32 is not supported (its pointers have 32 bits)"));
@@ -318,14 +327,16 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     {
         return Err(Error::new(
             0,
-            format!("the module is for {t}: LLVM IR is imported for Linux, Windows and macOS, not for {system}"),
+            format!(
+                "the module is for {t}: LLVM IR is imported for Linux, FreeBSD, Windows and macOS, not for {system}"
+            ),
         ));
     }
     // The triple does not tell ELFv1 from ELFv2 on big-endian PowerPC64,
     // whose IR is imported alike (the data layout does: see the crate).
     if let Some(t) = &m.triple
         && let Some(theirs) = crate::triple_target(t)
-        && (theirs.arch, theirs.os) != (target.arch, target.os)
+        && (theirs.arch, system(theirs.os)) != (target.arch, system(target.os))
     {
         let what = if theirs.arch != target.arch { target.arch.name().to_string() } else { target.name() };
         return Err(Error::new(0, format!("the module is for {t}: its calling conventions are not those of {what}")));
@@ -479,7 +490,7 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
     }
     // The priorities were checked to fit 16 bits.
     match target.os {
-        Os::Linux => {
+        Os::Linux | Os::Freebsd(_) => {
             for (i, (fini, priority, f)) in structors.into_iter().enumerate() {
                 let section = ryvex_codegen::elf::structor_section(fini, priority as u16);
                 let mut d = structor_address(format!("__ryvex_structor.{i}"), &section, f, true);

@@ -489,7 +489,7 @@ fn what_is_refused_says_why() {
     assert_eq!(ryvex_llvm::triple_target("x86_64-pc-cygwin"), None);
     let cygwin = "target triple = \"x86_64-pc-cygwin\"\n";
     let e = ryvex_llvm::import_for(cygwin, Target::new(Arch::X86_64, Os::Windows)).map(|_| ()).expect_err("cygwin");
-    assert!(e.to_string().contains("LLVM IR is imported for Linux, Windows and macOS, not for cygwin"), "{e}");
+    assert!(e.to_string().contains("LLVM IR is imported for Linux, FreeBSD, Windows and macOS, not for cygwin"), "{e}");
     // The exceptions of the Microsoft C++ library.
     let funclets = "
 target triple = \"x86_64-pc-windows-msvc\"

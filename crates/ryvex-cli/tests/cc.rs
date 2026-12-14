@@ -2,7 +2,8 @@
 //! target, the options that only they have, the headers of the C library
 //! it finds with no directory given, and what it refuses. The Windows
 //! programs also run, under wine when it is installed; the executables of
-//! macOS are linked when `ld64.lld` is, and never run. And for Linux on the
+//! macOS are linked when `ld64.lld` is, and never run, as are those of
+//! FreeBSD with its base system (`RYVEX_FREEBSD_SYSROOT`). And for Linux on the
 //! architectures that have no C library on this machine: a program that
 //! needs none runs under qemu, one that needs it is an object or refused.
 
@@ -166,6 +167,48 @@ fn macos_objects_and_programs() {
     }
     dir.write("part.c", "int part(int a) { return a + 1; }\n");
     assert!(refused(&dir, &["part.c", "--target", "aarch64-macos"]).contains("no main function"));
+}
+
+/// FreeBSD: objects with its header (`ELFOSABI_FREEBSD`) whatever is
+/// installed; with its base system (`RYVEX_FREEBSD_SYSROOT`, or
+/// `--sysroot`) and `ld.lld`, executables linked with its C library,
+/// dynamic ones for `/libexec/ld-elf.so.1` and static ones, never run.
+#[test]
+fn freebsd_objects_and_programs() {
+    let dir = TempDir::new("freebsd");
+    dir.write("hello.c", HELLO);
+    let root = std::env::var_os("RYVEX_FREEBSD_SYSROOT").map(PathBuf::from);
+    let lld = Command::new("ld.lld").arg("--version").output().is_ok_and(|o| o.status.success());
+    for (target, machine, dir_name) in [
+        ("x86_64-unknown-freebsd15.1", 62u16, "amd64"),
+        ("amd64-freebsd", 62, "amd64"),
+        ("aarch64-unknown-freebsd15.1", 183, "aarch64"),
+    ] {
+        done(&dir, &["hello.c", "--target", target, "-c"]);
+        let object = dir.read("hello.o");
+        assert_eq!(object[..4], *b"\x7fELF", "{target}");
+        assert_eq!(object[7], 9, "{target}: ELFOSABI_FREEBSD");
+        assert_eq!(object[16..20], [1, 0, machine as u8, (machine >> 8) as u8], "{target}: ET_REL");
+        let Some(root) = root.as_ref().filter(|_| lld) else {
+            eprintln!("no RYVEX_FREEBSD_SYSROOT or no ld.lld: no executable for {target}");
+            continue;
+        };
+        // The base system of the architecture, named by `--sysroot` too.
+        let sysroot = format!("--sysroot={}", root.join(dir_name).display());
+        for (args, dynamic) in [(&["-O2"][..], true), (&["-static"][..], false), (&[sysroot.as_str()][..], true)] {
+            done(&dir, &[&["hello.c", "--target", target, "-o", "hello"][..], args].concat());
+            let exe = dir.read("hello");
+            assert_eq!(exe[7], 9, "{target} {args:?}");
+            assert_eq!(exe[16], 2, "{target} {args:?}: ET_EXEC");
+            let text = String::from_utf8_lossy(&exe);
+            assert_eq!(text.contains("/libexec/ld-elf.so.1\0"), dynamic, "{target} {args:?}");
+            assert!(text.contains("FreeBSD\0"), "{target} {args:?}: the notes of FreeBSD");
+        }
+    }
+    let why = refused(&dir, &["hello.c", "--target", "powerpc64-unknown-freebsd15.1", "-c"]);
+    assert!(why.contains("FreeBSD"), "{why}");
+    let why = refused(&dir, &["hello.c", "--target", "x86_64-unknown-freebsd15.1-android", "-c"]);
+    assert!(!why.is_empty());
 }
 
 /// The headers of Linux on this machine are not those of another system:

@@ -398,6 +398,7 @@ impl Backend for X64 {
     fn compile_for(&self, module: &Module, os: Os) -> Result<Object> {
         match os {
             Os::Linux => self.compile(module),
+            Os::Freebsd(_) => ryvex_codegen::freebsd::compile(self, module, os),
             Os::Windows => win64::compile(module),
             Os::Macos => darwin::compile(module),
         }

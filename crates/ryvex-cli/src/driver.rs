@@ -192,6 +192,9 @@ pub struct Line {
     /// What the link makes: `-shared`, `-pie`, or an executable of fixed
     /// address (the default, and `-no-pie`).
     pub output: Output,
+    /// `--sysroot`: the root of the system of the target, whose headers are
+    /// read; FreeBSD's programs are linked with its libraries too.
+    pub sysroot: Option<PathBuf>,
 }
 
 /// What a link makes.
@@ -240,6 +243,9 @@ impl Line {
         let mut dirs = match &o.system_include_dirs {
             Some(d) => d.clone(),
             None if o.os == Os::Linux => ryvex_c::pp::system_include_dirs(o.arch),
+            None if o.target().is_freebsd() => ryvex_codegen::freebsd::sysroot(o.target())
+                .map(|r| ryvex_codegen::freebsd::include_dirs(&r))
+                .unwrap_or_default(),
             None => vec![],
         };
         dirs.extend(o.isystem_dirs.iter().cloned());
@@ -348,6 +354,7 @@ pub fn triple(target: Target) -> String {
         }
         Os::Macos => format!("{}-apple-darwin", if target.arch == Arch::Aarch64 { "arm64" } else { "x86_64" }),
         Os::Windows => format!("{}-pc-windows-msvc", target.arch.name()),
+        Os::Freebsd(_) => ryvex_codegen::freebsd::triple(target),
     }
 }
 
@@ -357,7 +364,9 @@ pub fn triple(target: Target) -> String {
 /// `powerpc64-linux-gnu`, unless the name says `elfv2`; without `gnu` it is
 /// the ELFv2 of RYVEX (`ppc64`), unless the name says `elfv1`. Android is
 /// named as clang names it, with its API level or without:
-/// `aarch64-linux-android21`, `x86_64-linux-android`.
+/// `aarch64-linux-android21`, `x86_64-linux-android`; FreeBSD too, with the
+/// version of its release or without: `x86_64-unknown-freebsd15.1`,
+/// `aarch64-freebsd`.
 pub fn parse_target(name: &str) -> Result<Target, String> {
     let unknown = || format!("unknown target {name}");
     let mut parts = name.split('-');
@@ -372,6 +381,7 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
     let mut gnu = false;
     let mut abi = None;
     let mut android = None;
+    let mut freebsd = None;
     for part in parts {
         match part {
             "elfv1" | "gnuabielfv1" => {
@@ -387,6 +397,11 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
         let word = part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         match word {
             "linux" => os = Some(Os::Linux),
+            "freebsd" => {
+                let major = part[word.len()..].split('.').next().unwrap_or("");
+                freebsd = Some(if major.is_empty() { 0 } else { major.parse::<u16>().map_err(|_| unknown())? });
+                os = Some(Os::Freebsd(0));
+            }
             "windows" | "win" => os = Some(Os::Windows),
             "darwin" | "macos" | "macosx" => os = Some(Os::Macos),
             "gnu" => gnu = true,
@@ -417,6 +432,15 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
         ));
     }
     let mut target = Target::parse(&format!("{arch_name}-{}", os.unwrap_or_default().name())).ok_or_else(unknown)?;
+    if let Some(version) = freebsd {
+        if abi.is_some() || android.is_some() || gnu {
+            return Err(unknown());
+        }
+        if let Some(why) = ryvex_codegen::freebsd::refused(target.arch) {
+            return Err(format!("{name}: {why}"));
+        }
+        return Ok(Target::freebsd(target.arch, version));
+    }
     if let Some(api) = android {
         if target.os != Os::Linux || abi.is_some() {
             return Err(unknown());
@@ -559,6 +583,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         model: Model::Static,
         hidden_by_default: false,
         output: Output::Executable,
+        sysroot: None,
     };
     let mut args: std::collections::VecDeque<String> = args.into();
     // `-x c` until `-x none`.
@@ -792,6 +817,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         apply_standard(&mut line.opts, &std)?;
     }
     let target = line.opts.target();
+    line.sysroot.clone_from(&sysroot);
     if nostdinc {
         line.opts.system_include_dirs = Some(vec![]);
     } else if let Some(dir) = sysroot {
@@ -835,6 +861,9 @@ fn set_target(o: &mut ryvex_c::Options, target: Target) -> Result<(), String> {
         return Err("ryvex cc compiles for x86_64, aarch64, riscv64, loongarch64, ppc64le, ppc64, \
                     mips64el, mips64, s390x, sparc64, i686, riscv32 and armv7"
             .into());
+    }
+    if let (true, Some(why)) = (target.is_freebsd(), ryvex_codegen::freebsd::refused(target.arch)) {
+        return Err(format!("{}: {why}", target.name()));
     }
     if ryvex_c::abi::Conv::of(target).is_none() && target.os != Os::Linux {
         return Err(format!("ryvex cc does not compile for {} yet", target.name()));
@@ -1012,6 +1041,13 @@ mod tests {
         assert_eq!(triple(Target::android(Arch::Aarch64, 35)), "aarch64-linux-android35");
         assert!(parse_target("armv7a-linux-androideabi21").unwrap_err().contains("soft-float"));
         assert!(parse_target("aarch64-linux-androidx").is_err());
+        assert_eq!(parse_target("x86_64-unknown-freebsd15.1").unwrap(), Target::freebsd(Arch::X86_64, 15));
+        assert_eq!(parse_target("amd64-freebsd").unwrap(), Target::freebsd(Arch::X86_64, 0));
+        assert_eq!(parse_target("aarch64-unknown-freebsd14").unwrap().name(), "aarch64-freebsd14");
+        assert_eq!(triple(Target::freebsd(Arch::Aarch64, 15)), "aarch64-unknown-freebsd15");
+        assert!(parse_target("powerpc64-unknown-freebsd15.1").unwrap_err().contains("FreeBSD"));
+        assert!(parse_target("x86_64-unknown-freebsdx").is_err());
+        assert!(parse_target("x86_64-unknown-freebsd15-android").is_err());
         assert!(parse_target("vax-dec-vms").is_err());
         assert_eq!(parse_target("powerpc64-linux-gnu").unwrap(), Target::PPC64_ELFV1);
         assert_eq!(parse_target("powerpc64-unknown-linux-gnu").unwrap(), Target::PPC64_ELFV1);
@@ -1032,6 +1068,9 @@ mod tests {
             "ppc64-elfv1",
             "aarch64-linux-android",
             "x86_64-linux-android29",
+            "x86_64-freebsd",
+            "aarch64-unknown-freebsd15.1",
+            "riscv64-freebsd14",
         ] {
             let target = parse_target(t).unwrap();
             assert_eq!(parse_target(&triple(target)).unwrap(), target, "{t}");

@@ -54,10 +54,10 @@ use ryvex_ir::{DebugValue, Function, Inst};
 use std::collections::HashMap;
 
 /// Whether `ryvex cc -g` writes debugging information for a target: the
-/// ELF targets of Linux, but big-endian PowerPC64 in ELFv1, whose symbols
-/// of functions name their descriptors.
+/// ELF targets of Linux and FreeBSD, but big-endian PowerPC64 in ELFv1,
+/// whose symbols of functions name their descriptors.
 pub fn supported(target: Target) -> bool {
-    target.os == Os::Linux
+    (target.os == Os::Linux || target.is_freebsd() && ryvex_codegen::freebsd::supported(target.arch))
         && target.abi == ryvex_codegen::Abi::Standard
         && matches!(
             target.arch,

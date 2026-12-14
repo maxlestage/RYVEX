@@ -384,10 +384,13 @@ fn reloc_section(arch: Arch, target: &str, info: u32, bytes: Vec<u8>) -> Section
     s
 }
 
-/// Writes the header, the program headers, the sections and their table.
+/// Writes the header, the program headers, the sections and their table;
+/// `osabi`, the system the header names (0 for System V and Linux, 9 for
+/// FreeBSD: [`osabi`]).
 fn write_elf(
     kind: u16,
     arch: Arch,
+    osabi: u8,
     entry: u64,
     phdrs: &[[u64; 7]],
     phdr_flags: &[u32],
@@ -453,7 +456,7 @@ fn write_elf(
     // The ELF header.
     let data = if enc.0 == ByteOrder::Big { 2 } else { 1 };
     let class = if w { 2 } else { 1 };
-    let mut e = vec![0x7f, b'E', b'L', b'F', class, data, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut e = vec![0x7f, b'E', b'L', b'F', class, data, 1, osabi, 0, 0, 0, 0, 0, 0, 0, 0];
     e.extend_from_slice(&enc.u16(kind));
     e.extend_from_slice(&enc.u16(mach));
     e.extend_from_slice(&enc.u32(1u32));
@@ -716,6 +719,16 @@ pub fn data_reloc_kind(form: ryvex_ir::RelocForm) -> RelocKind {
         ryvex_ir::RelocForm::ImageRel32 => RelocKind::ImageRel32,
         // The unwinding tables of Mach-O, which an ELF file never holds.
         ryvex_ir::RelocForm::GotRel32 => RelocKind::GotPcRel32,
+    }
+}
+
+/// The system the header of an ELF file of a system names (`EI_OSABI`):
+/// `ELFOSABI_FREEBSD` for FreeBSD, as clang writes it, `ELFOSABI_NONE` (that
+/// of System V, which Linux reads) for the others.
+pub fn osabi(os: crate::Os) -> u8 {
+    match os {
+        crate::Os::Freebsd(_) => crate::freebsd::ELFOSABI_FREEBSD,
+        _ => 0,
     }
 }
 
@@ -1180,7 +1193,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
     for (name, target, bytes) in relas {
         sections.push(reloc_section(arch, &name, target, bytes));
     }
-    write_elf(1, arch, 0, &[], &[], &sections)
+    write_elf(1, arch, osabi(obj.os), 0, &[], &[], &sections)
 }
 
 /// Writes the addend of a relocation of a file of class 32 in the bytes it
@@ -1791,7 +1804,7 @@ pub fn link_executable_with(
         [1, rw_off, rw_base, rw_len_file, rw_len, page, 0],
         [0x6474_e551, 0, 0, 0, 0, 16, 0], // PT_GNU_STACK: not executable
     ];
-    let out = write_elf(2, arch, entry_addr, &phdrs, &[5, 4, 6, 6], &sections)?;
+    let out = write_elf(2, arch, 0, entry_addr, &phdrs, &[5, 4, 6, 6], &sections)?;
     Ok((out, report))
 }
 
@@ -1873,6 +1886,18 @@ mod tests {
 
     fn reloc(offset: u32, kind: RelocKind, symbol: &str) -> CodeReloc {
         CodeReloc { offset, kind, symbol: symbol.into(), addend: -4 }
+    }
+
+    /// The header names FreeBSD in its objects (`ELFOSABI_FREEBSD`), as
+    /// clang writes them there, and no system in those of Linux.
+    #[test]
+    fn the_system_in_the_header() {
+        for (os, want) in [(crate::Os::Linux, 0), (crate::Os::Freebsd(15), 9), (crate::Os::Freebsd(0), 9)] {
+            let obj = Object { arch: Arch::Aarch64, os, functions: vec![], data: vec![] };
+            let bytes = write_object(&obj).unwrap();
+            assert_eq!(bytes[7], want, "{os:?}");
+            assert_eq!(osabi(os), want);
+        }
     }
 
     /// x86-64: calls go through the PLT; the address of a symbol of another

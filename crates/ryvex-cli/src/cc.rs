@@ -24,8 +24,12 @@ usage: ryvex cc FILE.c... [-o OUT] [-O0|-O1|-O2] [-c] [--target TARGET] [-I DIR]
                    clang reads it: big-endian PowerPC64 with the ELFv1 of glibc, linked by GNU ld);
                    aarch64-macos, x86_64-macos, x86_64-windows, aarch64-windows;
                    aarch64-linux-android, x86_64-linux-android, riscv64-linux-android, with
-                   the API level as clang reads it (aarch64-linux-android21): Android
-  --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX
+                   the API level as clang reads it (aarch64-linux-android21): Android;
+                   x86_64-unknown-freebsd, aarch64-unknown-freebsd, riscv64-unknown-freebsd,
+                   with the version of the release as clang reads it
+                   (x86_64-unknown-freebsd15.1): FreeBSD
+  --sysroot DIR    the headers of the target's C library are in DIR/usr/include, not those of RYVEX;
+                   for FreeBSD, DIR is its base system, whose libraries the program is linked with
   --import ...     Windows: the functions named are taken from that library
   --print-headers DIR
                    write the headers RYVEX has for the target in DIR, and nothing else
@@ -81,6 +85,18 @@ x86-64 too (whole in a register of SSE), `__ANDROID__` is defined, with
 and from it on is the TLS of ELF (`.tdata`, `.tbss`), in the models clang
 chooses: local-exec or initial-exec in an executable, TLSDESC (AArch64,
 RISC-V 64) or `__tls_get_addr` (x86-64) in a shared library (-fPIC).
+FreeBSD (x86-64, AArch64, RISC-V 64): ELF objects marked for FreeBSD
+(ELFOSABI_FREEBSD), with the conventions and the code of Linux there; the
+headers and the libraries are those of the base system of the target
+(--sysroot, else RYVEX_FREEBSD_SYSROOT: a directory with the files of
+base.txz, or with one such directory for each architecture, named amd64,
+aarch64 and riscv64), whose start files, C library and libgcc (compiler-rt)
+ld.lld links the program with, as the clang of FreeBSD does: an executable
+loaded by /libexec/ld-elf.so.1, or with -static one that needs nothing. As
+there in C, `long double` is the 80-bit type of x87 on x86-64 and the
+binary128 of IEEE 754 on the others, `__FreeBSD__` is the major version of
+the target (8 when it names none, as with clang), `errno` is read through
+`__error()` as its headers say, and `_Thread_local` is as on Linux.
 macOS: Mach-O objects; executables are linked with libSystem by ld64.lld.
 Windows (x86-64 and ARM64): COFF objects; executables (PE32+) are linked by
 RYVEX, the C library imported from msvcrt.dll.
@@ -309,6 +325,7 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                     imports: &line.imports,
                     link: &link,
                     debug,
+                    sysroot: line.sysroot.as_deref(),
                 };
                 unit.write(&out, &incremental)?;
             }
@@ -429,12 +446,12 @@ fn position_model(line: &Line, target: Target) -> Result<ryvex_codegen::pic::Mod
     if target.is_android() && model == Model::Static {
         return Ok(Model::Pie);
     }
-    if target.os == Os::Linux && target.arch != Arch::Wasm32 {
+    if target.os.elf() && target.arch != Arch::Wasm32 {
         return Ok(model);
     }
     if needed != Model::Static {
         return Err(format!(
-            "{}: RYVEX makes position-independent code for Linux, not for {}",
+            "{}: RYVEX makes position-independent code for Linux and FreeBSD, not for {}",
             line.output.flag(),
             target.name()
         ));
@@ -510,7 +527,14 @@ fn link_system(line: &Line, objects: &[Vec<u8>], link: &Option<crate::linkopt::R
         let out = line.out.clone().unwrap_or_else(|| PathBuf::from("a.out"));
         let target = line.opts.target();
         if crate::crosslink::applies(target) {
-            return crate::crosslink::link(target, line.output, &args[1..], &out, line.verbose);
+            return crate::crosslink::link(
+                target,
+                line.output,
+                &args[1..],
+                &out,
+                line.sysroot.as_deref(),
+                line.verbose,
+            );
         }
         args.push("-o".into());
         args.push(out.clone().into());
@@ -757,12 +781,15 @@ struct Unit<'a> {
     imports: &'a [(String, Vec<String>)],
     link: &'a Option<crate::linkopt::Request>,
     debug: Debug<'a>,
+    /// `--sysroot`: FreeBSD's programs are linked with its libraries.
+    sysroot: Option<&'a Path>,
 }
 
 impl Unit<'_> {
     /// Writes the object or the executable.
     fn write(&self, out: &Path, incremental: &Incremental) -> Result<(), String> {
-        let (compiled, target, object, link) = (self.compiled, self.target, self.object, self.link);
+        let (compiled, target, object, link, sysroot) =
+            (self.compiled, self.target, self.object, self.link, self.sysroot);
         let module = &compiled.module;
         let arch = target.arch;
         let write =
@@ -774,7 +801,7 @@ impl Unit<'_> {
                 let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(0o755));
             }
         };
-        if target.os != Os::Linux {
+        if !target.os.elf() {
             crate::linkopt::refuse(link, &format!("{} executables are not linked that way", target.name()))?;
             // The backends of macOS and Windows keep the code of each
             // function; the table of the functions with variable arguments
@@ -801,13 +828,21 @@ impl Unit<'_> {
             let wl: Vec<&str> = link.iter().flat_map(|r| r.wl.iter().map(String::as_str)).collect();
             if crate::crosslink::applies(target) {
                 let wl: Vec<String> = wl.iter().map(|s| s.to_string()).collect();
-                return crate::crosslink::link_objects(target, driver::Output::Executable, &[object], &wl, out);
+                return crate::crosslink::link_objects(
+                    target,
+                    driver::Output::Executable,
+                    &[object],
+                    &wl,
+                    out,
+                    sysroot,
+                );
             }
             let flags: Vec<&str> = wl.into_iter().chain(["-no-pie", "-lm"]).collect();
             crate::ir::link_objects(&[object], &driver::system_cc(), &flags, out)?;
-        } else if ryvex_c::is_freestanding(module) && target.abi != ryvex_codegen::Abi::Elfv1 {
+        } else if ryvex_c::is_freestanding(module) && target.abi != ryvex_codegen::Abi::Elfv1 && !target.is_freebsd() {
             // Nothing from the C library: RYVEX writes a static executable
-            // alone (not of ELFv1, which GNU ld links).
+            // alone (not of ELFv1, which GNU ld links, nor for FreeBSD, whose
+            // programs reach the kernel through its C library).
             let compile = || crate::targets::compile_for(module, target, false).map_err(|e| e.0);
             let bytes = match link {
                 Some(request) => {
@@ -826,18 +861,18 @@ impl Unit<'_> {
                 link,
                 &format!("{} uses the C library: it is linked by the system C compiler", self.file),
             )?;
-        } else if crate::crosslink::applies(target) && crate::crosslink::c_library(target).is_ok() {
+        } else if crate::crosslink::applies(target) && crate::crosslink::c_library(target, sysroot).is_ok() {
             // The linker of the target, with its C library.
             let object = object_of(compiled, target, incremental, None)?;
             let wl: Vec<String> = link.iter().flat_map(|r| r.wl.iter().cloned()).collect();
-            crate::crosslink::link_objects(target, driver::Output::Executable, &[object], &wl, out)?;
-        } else if Some(arch) != Arch::host() {
+            crate::crosslink::link_objects(target, driver::Output::Executable, &[object], &wl, out, sysroot)?;
+        } else if Some(arch) != Arch::host() || target.is_freebsd() {
             // No C library of another architecture to link with.
             let needs = ryvex_c::external_symbols(module);
             let rt = ryvex_codegen::runtime::module();
             let needs: Vec<&str> =
                 needs.iter().map(String::as_str).filter(|s| rt.function(s).is_none()).take(4).collect();
-            let why = match crate::crosslink::c_library(target) {
+            let why = match crate::crosslink::c_library(target, sysroot) {
                 Err(why) if crate::crosslink::applies(target) => why,
                 _ => "this host links executables for its own architecture only".to_string(),
             };

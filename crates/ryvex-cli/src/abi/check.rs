@@ -66,6 +66,10 @@ fn triple(target: Target) -> (&'static str, &'static [&'static str]) {
         (Os::Windows, _) => ("x86_64-pc-windows-msvc", &["-fno-builtin", "-mno-stack-arg-probe"]),
         (Os::Macos, Arch::Aarch64) => ("arm64-apple-macos11", &[]),
         (Os::Macos, _) => ("x86_64-apple-macos11", &[]),
+        // FreeBSD: its triple, the code of Linux there.
+        (Os::Freebsd(_), Arch::Aarch64) => ("aarch64-unknown-freebsd15", &["-fno-pic"]),
+        (Os::Freebsd(_), Arch::Riscv64) => ("riscv64-unknown-freebsd15", &["-fno-pic", "-mno-relax"]),
+        (Os::Freebsd(_), _) => ("x86_64-unknown-freebsd15", &["-fno-pic"]),
         (_, Arch::Aarch64) => ("aarch64-linux-gnu", &["-fno-pic"]),
         (_, Arch::Riscv64) => ("riscv64-linux-gnu", &["-fno-pic", "-mno-relax"]),
         (_, Arch::Loongarch64) => ("loongarch64-linux-gnu", &["-fno-pic"]),
@@ -144,7 +148,7 @@ fn ryvex(target: Target, name: &str, source: &str, level: Level) -> Result<Vec<u
     let options = ryvex_c::Options::for_target(target, level);
     let compiled = ryvex_c::compile_str_unit(name, source, &options)
         .map_err(|d| d.to_string().lines().next().unwrap_or("").to_string())?;
-    let object = if target.os == Os::Linux {
+    let object = if target.os.elf() {
         crate::targets::compile_for(&compiled.module, target, true)
     } else {
         crate::cc::compile_for(&compiled, target, true, &[])
@@ -218,7 +222,9 @@ fn support(target: Target) -> Result<Option<Vec<u8>>, String> {
             };
             Ok(Some(ryvex_codegen::write_object(&obj.map_err(e)?).map_err(e)?))
         }
-        Os::Linux => {
+        // The programs of FreeBSD call nothing of its system: they run
+        // on Linux, whose convention is the same.
+        Os::Linux | Os::Freebsd(_) => {
             let mut obj = backend(target.arch, &rt).map_err(e)?;
             obj.functions.insert(0, start(target.arch));
             Ok(Some(elf::write_object(&obj).map_err(e)?))
@@ -248,13 +254,14 @@ fn runner(target: Target) -> Result<Runner, String> {
         return Err("the objects of ELFv1 are linked by GNU ld with the C library of the target, not here".into());
     }
     match target.os {
-        Os::Linux => {
+        Os::Linux | Os::Freebsd(_) => {
             if !have("ld.lld") {
                 return Err("no ld.lld to link the programs".into());
             }
             // x86-64 Linux runs the programs of i386 itself.
             let host = Target::host();
-            if host == Some(target) || (target.arch == Arch::I686 && host == Some(Target::new(Arch::X86_64, Os::Linux)))
+            let linux = Target::new(target.arch, Os::Linux);
+            if host == Some(linux) || (target.arch == Arch::I686 && host == Some(Target::new(Arch::X86_64, Os::Linux)))
             {
                 return Ok(Runner::Linux(None));
             }

@@ -21,6 +21,10 @@
 //! Where the function of libSystem reports a failure (-1, or not 0), the
 //! answer is minus the number of the error, read where `__error()` says the
 //! thread keeps it. `sys write` gives -1 itself for any failure.
+//!
+//! The C library of FreeBSD has the same functions, `__error()` among them,
+//! with other numbers for the clocks: its programs reach the kernel the
+//! same way ([`prepare_for`], [`crate::freebsd`]).
 
 use crate::{Error, Result};
 use ryvex_ir::{Inst, Linkage, Module, SysOp, Term, Type, parse};
@@ -62,9 +66,25 @@ b2:
 }
 "#;
 
-/// The clocks 0 to 3 of the IR are `CLOCK_REALTIME` (0), `CLOCK_MONOTONIC`
-/// (6), `CLOCK_PROCESS_CPUTIME_ID` (12) and `CLOCK_THREAD_CPUTIME_ID` (16)
-/// on macOS; its `struct timespec` is two 64-bit integers, as the IR wants.
+/// A C library that a program reaches the kernel through, with the
+/// functions of libSystem: its name, and the numbers it gives the clocks 0
+/// to 3 of the IR (`CLOCK_REALTIME`, `CLOCK_MONOTONIC`,
+/// `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID`).
+#[derive(Clone, Copy, Debug)]
+pub struct System {
+    /// The system, as an error names it.
+    pub name: &'static str,
+    /// Its C library.
+    pub library: &'static str,
+    pub clocks: [u32; 4],
+}
+
+/// macOS: libSystem, whose clocks are 0, 6, 12 and 16.
+pub const MACOS: System = System { name: "macOS", library: "libSystem", clocks: [0, 6, 12, 16] };
+
+/// The clocks 0 to 3 of the IR are those of [`System::clocks`] (0, 6, 12
+/// and 16 on macOS); a `struct timespec` is two 64-bit integers there, as
+/// the IR wants.
 const CLOCK_TEXT: &str = r#"
 fn @__ryvex_clock(i32, ptr) -> i64 {
 b0:
@@ -80,12 +100,13 @@ b1:
   v7:i8 = icmp eq v0, v6
   v8:i32 = iconst 2
   v9:i8 = icmp eq v0, v8
-  v10:i32 = iconst 6
-  v11:i32 = iconst 12
-  v12:i32 = iconst 16
+  v10:i32 = iconst MONOTONIC
+  v11:i32 = iconst PROCESS
+  v12:i32 = iconst THREAD
   v13:i32 = select v9, v11, v12
   v14:i32 = select v7, v10, v13
-  v15:i32 = select v5, v4, v14
+  v21:i32 = iconst REALTIME
+  v15:i32 = select v5, v21, v14
   v16:i32 = call @clock_gettime(v15, v1)
   v17:i8 = icmp ne v16, v4
   br v17, b2, b3
@@ -144,7 +165,8 @@ pub fn sys_function(op: SysOp) -> &'static str {
     }
 }
 
-/// The functions of libSystem a `sys` operation needs.
+/// The functions of libSystem (or of the C library of FreeBSD) a `sys`
+/// operation needs.
 pub fn libsystem_functions(op: SysOp) -> &'static [&'static str] {
     match op {
         SysOp::Write => &["write"],
@@ -159,6 +181,20 @@ pub fn libsystem_functions(op: SysOp) -> &'static [&'static str] {
 /// A module as macOS runs it: `sys` operations call libSystem, and a `main`
 /// without a result returns 0 to the C runtime.
 pub fn prepare(module: &Module) -> Result<Module> {
+    prepare_for(module, &MACOS)
+}
+
+/// A module as a system that is reached through its C library runs it:
+/// `sys` operations call the functions of that library ([`MACOS`],
+/// [`crate::freebsd::SYSTEM`]), and a `main` without a result returns 0 to
+/// the C runtime.
+pub fn prepare_for(module: &Module, system: &System) -> Result<Module> {
+    let [realtime, monotonic, process, thread] = system.clocks;
+    let clock = CLOCK_TEXT
+        .replace("iconst REALTIME", &format!("iconst {realtime}"))
+        .replace("iconst MONOTONIC", &format!("iconst {monotonic}"))
+        .replace("iconst PROCESS", &format!("iconst {process}"))
+        .replace("iconst THREAD", &format!("iconst {thread}"));
     let mut m = module.clone();
     let mut added: Vec<(&str, &str)> = vec![];
     for fi in 0..m.functions.len() {
@@ -170,14 +206,15 @@ pub fn prepare(module: &Module) -> Result<Module> {
                 if module.defines(callee) {
                     let name = &module.functions[fi].name;
                     return Err(Error(format!(
-                        "@{name}: on macOS `sys {op}` calls {callee} of libSystem, which the module defines itself"
+                        "@{name}: on {} `sys {op}` calls {callee} of {}, which the module defines itself",
+                        system.name, system.library
                     )));
                 }
             }
             let texts: &[(&str, &str)] = match op {
                 SysOp::Write | SysOp::Exit => &[],
                 SysOp::Read => &[(READ, READ_TEXT), (ERRNO, ERRNO_TEXT)],
-                SysOp::Clock => &[(CLOCK, CLOCK_TEXT), (ERRNO, ERRNO_TEXT)],
+                SysOp::Clock => &[(CLOCK, clock.as_str()), (ERRNO, ERRNO_TEXT)],
                 SysOp::Sleep => &[(SLEEP, SLEEP_TEXT), (ERRNO, ERRNO_TEXT)],
                 SysOp::Random => &[(RANDOM, RANDOM_TEXT)],
             };

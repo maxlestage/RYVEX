@@ -401,6 +401,7 @@ impl Backend for A64 {
     fn compile_for(&self, module: &Module, os: Os) -> Result<Object> {
         match os {
             Os::Linux => self.compile(module),
+            Os::Freebsd(_) => ryvex_codegen::freebsd::compile(self, module, os),
             Os::Macos => darwin::compile(module, &darwin::Variadic::libc()),
             Os::Windows => windows::compile(module, &windows::variadic()),
         }

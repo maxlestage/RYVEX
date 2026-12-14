@@ -219,7 +219,7 @@ fn structors(unit: &Unit, module: &mut Module) {
         }],
     };
     match unit.os {
-        Os::Linux => {
+        Os::Linux | Os::Freebsd(_) => {
             for (i, init) in unit.inits.iter().enumerate() {
                 let section = ryvex_codegen::elf::structor_section(init.fini, init.priority);
                 module.data.push(address(format!("__ryvex_init.{i}"), &section, &init.symbol));

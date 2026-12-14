@@ -446,6 +446,12 @@ impl Conv {
         if target.is_android() && !ryvex_codegen::android::supported(target.arch) {
             return None;
         }
+        // FreeBSD has the conventions of Linux on the architectures RYVEX
+        // compiles for there.
+        if target.is_freebsd() {
+            let linux = ryvex_codegen::freebsd::supported(target.arch).then(|| Target::new(target.arch, Os::Linux));
+            return linux.and_then(Conv::of);
+        }
         match (target.arch, target.os) {
             (Arch::X86_64, Os::Linux | Os::Macos) => Some(Conv::SysV),
             (Arch::X86_64, Os::Windows) => Some(Conv::Win64),
@@ -538,10 +544,11 @@ impl Conv {
 
 /// Whether `long double` is the 80-bit extended type of x87 in RYVEX, as
 /// in the C convention of the target: x86-64 and i686 Linux, but Android
-/// (see the module). macOS on x86-64 has it too in C, where RYVEX keeps the
-/// 64-bit `double` (see [`long_double_refused`]).
+/// (see the module), and x86-64 FreeBSD. macOS on x86-64 has it too in C,
+/// where RYVEX keeps the 64-bit `double` (see [`long_double_refused`]).
 pub fn x87_long_double(target: Target) -> bool {
-    matches!((target.arch, target.os), (Arch::X86_64 | Arch::I686, Os::Linux)) && !target.is_android()
+    matches!((target.arch, target.os), (Arch::X86_64 | Arch::I686, Os::Linux) | (Arch::X86_64, Os::Freebsd(_)))
+        && !target.is_android()
 }
 
 /// Whether `long double` is the binary128 of IEEE 754 on a target: where
