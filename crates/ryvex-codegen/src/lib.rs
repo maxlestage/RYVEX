@@ -51,6 +51,7 @@ pub mod overalign;
 pub mod pe;
 pub mod pic;
 pub mod prepare;
+pub mod realign;
 pub mod regalloc;
 pub mod results;
 pub mod reuse;

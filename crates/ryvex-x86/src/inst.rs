@@ -606,7 +606,9 @@ impl MachInst for Inst {
 /// The frame, known once registers are allocated: from esp up, the
 /// outgoing arguments, the temporary area, the slots, the spill slots;
 /// above them the saved registers (pushed), the return address and the
-/// arguments of the caller.
+/// arguments of the caller. With the stack realigned ([`Frame::realign`]),
+/// the frame is aligned to 16 below the saved registers, at a distance
+/// from them known only when the function runs.
 pub struct Frame {
     pub slot_offsets: Vec<u32>,
     /// The place of each slot (see [`ryvex_codegen::overalign`]): one
@@ -621,8 +623,16 @@ pub struct Frame {
     /// The function moves esp ([`Inst::StackAlloc`]): ebp, pushed among
     /// the others, is esp at the end of the prologue, the frame and the
     /// frame address (CFA) are found from it, and its memory is above the
-    /// outgoing arguments (`tmp` bytes from esp).
+    /// outgoing arguments (`tmp` bytes from esp). With [`Frame::realign`],
+    /// esi plays that part (saved among the others), as with clang.
     pub dynamic: bool,
+    /// The stack is realigned (`-mstackrealign`, [`ryvex_codegen::realign`]):
+    /// the prologue is `push ebp; mov ebp, esp`, the pushes of the saved
+    /// registers, `and esp, -16`, `sub esp, size`. The frame address is
+    /// ebp plus 8, the arguments of the caller are read from there up, and
+    /// the epilogue is `lea esp, [ebp - 4 * saved]`, the pops, `pop ebp`.
+    /// `saved` does not have ebp, which is pushed first.
+    pub realign: bool,
     /// Position-independent code ([`ryvex_codegen::pic`]): calls go
     /// through the PLT, addresses are found from the global offset table.
     pub pic: bool,
@@ -640,11 +650,21 @@ impl Frame {
         self.size + 4 * self.saved.len() as u32 + 4
     }
 
+    /// Whether the frame address is found from esp in the body; else from
+    /// ebp, which does not move.
+    pub fn cfa_from_esp(&self) -> bool {
+        !self.dynamic && !self.realign
+    }
+
+    /// The place of `at` from the register the frame is addressed from
+    /// (esp, ebp or esi); with the stack realigned, that of an argument of
+    /// the caller is from ebp ([`Asm::place`]).
     pub fn offset(&self, at: FrameRef) -> i32 {
         (match at {
             FrameRef::Slot(i) => self.slot_offsets[i as usize],
             FrameRef::Spill(i) => self.spill_base + 8 * i,
             FrameRef::Tmp(k) => self.tmp + k,
+            FrameRef::InArg(k) if self.realign => 8 + k,
             FrameRef::InArg(k) => self.size + 4 * self.saved.len() as u32 + 4 + k,
         }) as i32
     }
@@ -664,7 +684,8 @@ pub struct Asm {
     pub calls: Vec<CallSite>,
     /// The register the frame is addressed from: esp, or ebp in a function
     /// that moves esp ([`Inst::StackAlloc`]), where ebp is esp at the end
-    /// of the prologue.
+    /// of the prologue (esi with the stack realigned, ebp being the frame
+    /// pointer then).
     pub base: u8,
 }
 
@@ -710,6 +731,16 @@ impl Asm {
     /// instruction.
     fn rule(&mut self, rule: Cfi) {
         self.cfi.push((self.code.len() as u32, rule))
+    }
+
+    /// The register and the offset of `at`: from the base of the frame,
+    /// but the arguments of the caller from ebp when the stack is
+    /// realigned.
+    pub fn place(&self, frame: &Frame, at: FrameRef) -> (u8, i32) {
+        match at {
+            FrameRef::InArg(_) if frame.realign => (EBP, frame.offset(at)),
+            _ => (self.base, frame.offset(at)),
+        }
     }
 
     pub fn b(&mut self, x: u8) {
@@ -819,7 +850,12 @@ impl Asm {
 
     /// `movss` / `movsd` from (`load`) or to `[esp + off]`.
     fn movs_frame(&mut self, load: bool, double: bool, x: u8, off: i32) {
-        self.sse_mem(Some(Asm::fp(double)), if load { 0x10 } else { 0x11 }, x, self.base, off)
+        self.movs_at(load, double, x, self.base, off)
+    }
+
+    /// `movss` / `movsd` between an XMM register and `[base + off]`.
+    fn movs_at(&mut self, load: bool, double: bool, x: u8, base: u8, off: i32) {
+        self.sse_mem(Some(Asm::fp(double)), if load { 0x10 } else { 0x11 }, x, base, off)
     }
 
     /// `ucomiss` / `ucomisd x, [esp + off]`.
@@ -951,15 +987,24 @@ impl Asm {
                 self.rm(&[0x8d], n(*dst), self.base, fr(FrameRef::Slot(*i)) + bias as i32);
                 self.alu_imm(Alu::And, n(*dst), -(round as i32))
             }
-            Inst::LeaFrame { dst, at } => self.rm(&[0x8d], n(*dst), self.base, fr(*at)),
-            Inst::LoadFrame { kind, dst, at } => match kind {
-                Kind::Int => self.rm(&[0x8b], n(*dst), self.base, fr(*at)),
-                Kind::F32 | Kind::F64 => self.movs_frame(true, *kind == Kind::F64, xmm(*dst), fr(*at)),
-            },
-            Inst::StoreFrame { kind, src, at } => match kind {
-                Kind::Int => self.rm(&[0x89], n(*src), self.base, fr(*at)),
-                Kind::F32 | Kind::F64 => self.movs_frame(false, *kind == Kind::F64, xmm(*src), fr(*at)),
-            },
+            Inst::LeaFrame { dst, at } => {
+                let (base, off) = self.place(frame, *at);
+                self.rm(&[0x8d], n(*dst), base, off)
+            }
+            Inst::LoadFrame { kind, dst, at } => {
+                let (base, off) = self.place(frame, *at);
+                match kind {
+                    Kind::Int => self.rm(&[0x8b], n(*dst), base, off),
+                    Kind::F32 | Kind::F64 => self.movs_at(true, *kind == Kind::F64, xmm(*dst), base, off),
+                }
+            }
+            Inst::StoreFrame { kind, src, at } => {
+                let (base, off) = self.place(frame, *at);
+                match kind {
+                    Kind::Int => self.rm(&[0x89], n(*src), base, off),
+                    Kind::F32 | Kind::F64 => self.movs_at(false, *kind == Kind::F64, xmm(*src), base, off),
+                }
+            }
             Inst::StoreArg { kind, src, off } => match kind {
                 Kind::Int => self.rm(&[0x89], n(*src), ESP, *off as i32),
                 Kind::F32 | Kind::F64 => {
@@ -1017,10 +1062,20 @@ impl Asm {
                 self.calls.last_mut().expect("after a call").pad = Some(*block);
             }
             Inst::Int80 { clear_esi, .. } => {
+                // esi is the base of the frame of a function that moves
+                // esp with the stack realigned: kept on the stack meanwhile
+                // (the frame address is found from ebp).
+                let keep = *clear_esi && self.base == ESI;
+                if keep {
+                    self.b(0x50 + ESI);
+                }
                 if *clear_esi {
                     self.rr(&[0x31], ESI, ESI);
                 }
                 self.code.extend_from_slice(&[0xcd, 0x80]);
+                if keep {
+                    self.b(0x58 + ESI);
+                }
                 if frame.got {
                     // ebx gave the kernel an argument.
                     self.got_pointer(frame);
@@ -1041,22 +1096,10 @@ impl Asm {
                 // The rules follow esp down to the return address; the code
                 // after `ret` has the rules of before.
                 self.rule(Cfi::Remember);
-                let mut cfa = frame.cfa_offset();
-                if frame.dynamic {
-                    // esp back to the end of the prologue.
-                    self.mov_rr(ESP, EBP);
-                    self.rule(Cfi::DefCfa(ESP, cfa));
-                }
-                if frame.size > 0 {
-                    self.alu_imm(Alu::Add, ESP, frame.size as i32);
-                    cfa -= frame.size;
-                    self.rule(Cfi::DefCfaOffset(cfa));
-                }
-                for &r in frame.saved.iter().rev() {
-                    self.b(0x58 + r); // pop
-                    cfa -= 4;
-                    self.rule(Cfi::DefCfaOffset(cfa));
-                    self.rule(Cfi::Restored(r));
+                if frame.realign {
+                    self.realigned_epilogue(frame);
+                } else {
+                    self.epilogue(frame);
                 }
                 if *pop > 0 {
                     self.b(0xc2);
@@ -1133,10 +1176,53 @@ impl Asm {
         }
     }
 
+    /// The epilogue up to `ret`: the frame given back, the saved registers
+    /// popped; the rules follow esp down to the return address.
+    fn epilogue(&mut self, frame: &Frame) {
+        let mut cfa = frame.cfa_offset();
+        if frame.dynamic {
+            // esp back to the end of the prologue.
+            self.mov_rr(ESP, EBP);
+            self.rule(Cfi::DefCfa(ESP, cfa));
+        }
+        if frame.size > 0 {
+            self.alu_imm(Alu::Add, ESP, frame.size as i32);
+            cfa -= frame.size;
+            self.rule(Cfi::DefCfaOffset(cfa));
+        }
+        for &r in frame.saved.iter().rev() {
+            self.b(0x58 + r); // pop
+            cfa -= 4;
+            self.rule(Cfi::DefCfaOffset(cfa));
+            self.rule(Cfi::Restored(r));
+        }
+    }
+
+    /// The epilogue of a function that realigned the stack, as clang
+    /// writes it: esp back to the saved registers from ebp
+    /// (`lea esp, [ebp - 4 * saved]`, `mov esp, ebp` when there are none),
+    /// the pops, `pop ebp`; the frame address is ebp plus 8 until then, esp
+    /// plus 4 after.
+    fn realigned_epilogue(&mut self, frame: &Frame) {
+        let saved = 4 * frame.saved.len() as i32;
+        if saved == 0 {
+            self.mov_rr(ESP, EBP);
+        } else {
+            self.rm(&[0x8d], ESP, EBP, -saved);
+        }
+        for &r in frame.saved.iter().rev() {
+            self.b(0x58 + r); // pop
+            self.rule(Cfi::Restored(r));
+        }
+        self.b(0x58 + EBP);
+        self.rule(Cfi::DefCfa(ESP, 4));
+        self.rule(Cfi::Restored(EBP));
+    }
+
     /// After a call: the bytes the callee took off the stack are taken back,
     /// and its float result goes from st0 to the temporary area.
     fn after_call(&mut self, pop: u32, x87: Option<bool>, frame: &Frame) {
-        if pop > 0 && frame.dynamic {
+        if pop > 0 && !frame.cfa_from_esp() {
             // The frame address is found from ebp.
             self.alu_imm(Alu::Sub, ESP, pop as i32);
         } else if pop > 0 {
@@ -1253,6 +1339,9 @@ impl Asm {
 
     /// The prologue: the registers to keep pushed, then the frame taken.
     pub fn prologue(&mut self, frame: &Frame) {
+        if frame.realign {
+            return self.realigned_prologue(frame);
+        }
         // The frame address is esp + 4 at the entry; each push moves esp.
         for (i, &r) in frame.saved.iter().enumerate() {
             self.b(0x50 + r);
@@ -1276,17 +1365,45 @@ impl Asm {
         }
     }
 
+    /// The prologue of a function that realigns the stack, as clang writes
+    /// it: `push ebp; mov ebp, esp` (the frame address is ebp + 8 from
+    /// there), the registers to keep pushed, `and esp, -16`, `sub esp,
+    /// size`; in a function that moves esp, `mov esi, esp`, the base of the
+    /// frame.
+    fn realigned_prologue(&mut self, frame: &Frame) {
+        self.b(0x50 + EBP);
+        self.rule(Cfi::DefCfaOffset(8));
+        self.rule(Cfi::Saved(EBP, 8));
+        self.mov_rr(EBP, ESP);
+        self.rule(Cfi::DefCfaRegister(EBP));
+        for (i, &r) in frame.saved.iter().enumerate() {
+            self.b(0x50 + r);
+            self.rule(Cfi::Saved(r, 8 + 4 * (i as u32 + 1)));
+        }
+        self.alu_imm(Alu::And, ESP, -16);
+        if frame.size > 0 {
+            self.alu_imm(Alu::Sub, ESP, frame.size as i32);
+        }
+        if frame.dynamic {
+            self.mov_rr(ESI, ESP);
+            self.base = ESI;
+        }
+        if frame.got {
+            self.got_pointer(frame);
+        }
+    }
+
     /// ebx = the address of the global offset table, as clang computes it:
     /// `call` to the next instruction, `pop ebx` (the address of the
     /// `pop`), `add ebx, _GLOBAL_OFFSET_TABLE_ + 3` (`R_386_GOTPC`, whose
     /// field is 3 bytes after the `pop`).
     fn got_pointer(&mut self, frame: &Frame) {
         self.code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
-        if self.base == ESP {
+        if frame.cfa_from_esp() {
             self.rule(Cfi::DefCfaOffset(frame.cfa_offset() + 4));
         }
         self.b(0x58 + EBX);
-        if self.base == ESP {
+        if frame.cfa_from_esp() {
             self.rule(Cfi::DefCfaOffset(frame.cfa_offset()));
         }
         self.rr(&[0x81], Alu::Add as u8, EBX);

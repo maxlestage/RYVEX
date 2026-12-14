@@ -150,6 +150,9 @@ pub struct Imported {
     /// module defines may use ([`cpu_features`]); the baseline for the
     /// other targets.
     pub cpu: ryvex_codegen::cpu::Features,
+    /// Whether a function the module defines asks for the stack to be
+    /// realigned ([`stack_realign`]).
+    pub stack_realign: bool,
 }
 
 /// Translates a module of LLVM IR into the RYVEX IR, for `target` on Linux.
@@ -170,7 +173,17 @@ pub fn import(text: &str, target: Arch) -> Result<ryvex_ir::Module, Error> {
 pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, Error> {
     let cpu = if target.arch == Arch::X86_64 { cpu_features(module) } else { ryvex_codegen::cpu::Features::BASELINE };
     let t = ryvex_codegen::cpu::with(cpu, || translate::module(module, target))?;
-    Ok(Imported { module: t.module, variadic: t.variadic, cpu })
+    Ok(Imported { module: t.module, variadic: t.variadic, cpu, stack_realign: stack_realign(module) })
+}
+
+/// Whether a function the module defines has the attribute
+/// `"stackrealign"`, which clang `-mstackrealign` writes on every function:
+/// the code of the module is then made with the stack realigned
+/// ([`ryvex_codegen::realign`], which the backend of i686 reads). Every
+/// function of the module is then realigned, which is safe for those that
+/// did not ask.
+pub fn stack_realign(module: &llvm::Module) -> bool {
+    module.functions.iter().any(|f| !f.is_declaration() && f.string_attr(module, "stackrealign").is_some())
 }
 
 /// The extensions of x86-64 that the code of every function the module

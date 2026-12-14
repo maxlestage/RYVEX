@@ -180,6 +180,11 @@ Options of build:
                    them, those every function of LLVM IR allows (\"target-cpu\" and
                    \"target-features\", as clang -msse4.1 or -march= writes them), else
                    the baseline (SSE2)
+  -mstackrealign, -mno-stackrealign
+                   i686: every function aligns the stack to 16 bytes itself (as ryvex cc
+                   --help says), or not; without them, as LLVM IR asks (the attribute
+                   \"stackrealign\" of one of its functions, as clang -mstackrealign
+                   writes it). Accepted with no effect for the other targets
   -g               DWARF lines, values and call frames on every Linux ELF target
                    (implies -O0; with -O1/-O2, approximate lines where the optimizer
                    changed a function)
@@ -732,9 +737,13 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut mingw_root: Option<PathBuf> = None;
     // -march=, -msse4.1, -mavx...: the processor of x86-64 the code is for.
     let mut cpu_options: Vec<String> = vec![];
+    // -mstackrealign, -mno-stackrealign: the stack realigned on i686.
+    let mut realign_option: Option<bool> = None;
     while !args.is_empty() {
         let a = args.remove(0);
         match a.as_str() {
+            "-mstackrealign" => realign_option = Some(true),
+            "-mno-stackrealign" => realign_option = Some(false),
             _ if a.starts_with("-march=") || ryvex_codegen::cpu::Features::BASELINE.option(&a).is_some() => {
                 cpu_options.push(a)
             }
@@ -795,6 +804,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // else those of the functions of LLVM IR (their "target-cpu" and
     // "target-features"), else the baseline.
     let mut cpu = cpu_of(&cpu_options, arch)?;
+    // The stack realigned by every function of i686: as the options say,
+    // else as LLVM IR asks ("stackrealign").
+    let mut realign = realign_option.unwrap_or(false);
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
@@ -803,11 +815,15 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         if cpu_options.is_empty() {
             cpu = imported.cpu;
         }
+        if realign_option.is_none() {
+            realign = imported.stack_realign;
+        }
         imported.module
     } else {
         read_for(file, target)?
     };
     let _cpu = ryvex_codegen::cpu::scoped(cpu);
+    let _realign = ryvex_codegen::realign::scoped(realign && arch == ryvex_codegen::Arch::I686);
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
     let mut incremental = crate::incremental::Incremental::start(

@@ -106,7 +106,7 @@ machines that reach it: listen on an address only they reach.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 2;
+pub const PROTOCOL: u16 = 3;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.
@@ -206,6 +206,9 @@ pub struct Request {
     /// The extensions of the processor of x86-64 the code may use
     /// ([`ryvex_codegen::cpu::Features::names`]): `baseline` by default.
     pub cpu: String,
+    /// Whether the stack is realigned by every function
+    /// ([`ryvex_codegen::realign`], `-mstackrealign` for i686).
+    pub realign: bool,
     /// The backend whose keys the client computed.
     pub backend: String,
     /// The module, in the binary form.
@@ -221,6 +224,7 @@ impl Request {
         w.str(&self.target);
         w.u8(self.level);
         w.str(&self.cpu);
+        w.bool(self.realign);
         w.str(&self.backend);
         w.raw(&self.module);
         w.uint(self.names.len() as u64);
@@ -237,6 +241,7 @@ impl Request {
         let target = r.str().map_err(bad)?;
         let level = r.u8().map_err(bad)?;
         let cpu = r.str().map_err(bad)?;
+        let realign = r.bool().map_err(bad)?;
         let backend = r.str().map_err(bad)?;
         let module = r.raw().map_err(bad)?.to_vec();
         let n = r.count().map_err(bad)?;
@@ -244,7 +249,7 @@ impl Request {
         if !r.at_end() {
             return Err("a damaged request (bytes after its end)".into());
         }
-        Ok(Request { fingerprint, target, level, cpu, backend, module, names })
+        Ok(Request { fingerprint, target, level, cpu, realign, backend, module, names })
     }
 }
 
@@ -463,6 +468,8 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
     let cpu = ryvex_codegen::cpu::Features::parse_names(&req.cpu)
         .ok_or(format!("the extensions of the processor of the request ({}) are unknown here", req.cpu))?;
     let _cpu = ryvex_codegen::cpu::scoped(cpu);
+    // And the realignment of the stack (the keys have it too).
+    let _realign = ryvex_codegen::realign::scoped(req.realign);
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
     let names: HashSet<String> = req.names.iter().cloned().collect();
@@ -896,6 +903,7 @@ impl Client {
         // extensions of this one go with each.
         let cpu = ryvex_codegen::cpu::current().names();
         let cpu = &cpu;
+        let realign = ryvex_codegen::realign::current();
         let results: Vec<(WorkerReport, Vec<Compiled>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = addresses
                 .iter()
@@ -910,6 +918,7 @@ impl Client {
                             target: target.clone(),
                             level,
                             cpu: cpu.clone(),
+                            realign,
                             backend: backend.to_string(),
                             module: binary::module(&prune(module, batch)),
                             names: batch.iter().map(|&i| module.functions[i].name.clone()).collect(),
@@ -1065,6 +1074,7 @@ b0:
             target: target.name(),
             level: 2,
             cpu: "baseline".into(),
+            realign: false,
             backend: backend.into(),
             module: binary::module(&prune(m, chosen)),
             names: chosen.iter().map(|&i| m.functions[i].name.clone()).collect(),
@@ -1155,6 +1165,38 @@ b0:
         assert_eq!(here.get(&compiled[0].key), Some(&compiled[0].code));
         req.cpu = "avx512f".into();
         assert!(compile_request(&req).unwrap_err().contains("avx512f"));
+    }
+
+    /// The realignment of the stack goes with a request: the worker makes
+    /// the code of a build of i686 with `-mstackrealign`, whose keys are
+    /// not those of a build without.
+    #[test]
+    fn the_realignment_of_the_stack_goes_with_a_request() {
+        use ryvex_codegen::realign;
+        let m = ryvex_ir::parse::module(
+            "fn @twice(i32) -> i32 {
+b0:
+  v0:i32 = param 0
+  v1:i32 = call @other(v0)
+  v2:i32 = add v1, v0
+  ret v2
+}
+",
+        )
+        .unwrap();
+        let target = Target::parse("i686-linux").unwrap();
+        let plain = local(&m, target);
+        let here = realign::with(true, || local(&m, target));
+        assert!(here.keys().all(|k| !plain.contains_key(k)));
+        let mut req = request(&m, target, &[0], "i686-linux");
+        req.realign = true;
+        let back = Request::from_bytes(&req.to_bytes()).unwrap();
+        assert_eq!(back, req);
+        let compiled = compile_request(&back).unwrap();
+        assert_eq!(here.get(&compiled[0].key), Some(&compiled[0].code));
+        req.realign = false;
+        let compiled = compile_request(&req).unwrap();
+        assert_eq!(plain.get(&compiled[0].key), Some(&compiled[0].code));
     }
 
     #[test]

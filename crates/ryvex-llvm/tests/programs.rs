@@ -430,6 +430,42 @@ attributes #1 = {{ \"target-features\"=\"+avx2\" }}
     assert_eq!(ryvex_llvm::import_for(&text, aarch64).unwrap().cpu, Features::BASELINE);
 }
 
+/// `"stackrealign"`, which clang `-mstackrealign` writes in the groups of
+/// attributes of the functions, a key without a value: a module asks for
+/// the stack realigned when one function it defines has it, written with
+/// it or in a group; not when only a declaration has it, nor for the name
+/// of a section.
+#[test]
+fn the_realignment_of_the_stack_is_read_from_the_attributes() {
+    let module = |f: &str, g: &str| {
+        format!(
+            "target triple = \"i686-unknown-linux-gnu\"
+define i32 @f(i32 %x) {f} {{
+  ret i32 %x
+}}
+define i32 @g(i32 %x) {g} {{
+  ret i32 %x
+}}
+declare i32 @h(i32) #1
+attributes #0 = {{ noinline nounwind \"frame-pointer\"=\"all\" \"stackrealign\" \"target-cpu\"=\"pentium4\" }}
+attributes #1 = {{ \"stackrealign\" }}
+attributes #2 = {{ nounwind \"target-cpu\"=\"pentium4\" }}
+"
+        )
+    };
+    let realign = |f: &str, g: &str| {
+        let m = ryvex_llvm::parse(&module(f, g)).unwrap();
+        (ryvex_llvm::stack_realign(&m), m.functions[0].string_attr(&m, "target-cpu").map(str::to_string))
+    };
+    assert_eq!(realign("#0", "#2"), (true, Some("pentium4".into())));
+    assert_eq!(realign("#2", "\"stackrealign\""), (true, Some("pentium4".into())));
+    assert_eq!(realign("#2", "#2"), (false, Some("pentium4".into())));
+    assert_eq!(realign("#2", "section \"stackrealign\""), (false, Some("pentium4".into())));
+    let i686 = ryvex_codegen::Target::new(Arch::I686, ryvex_codegen::Os::Linux);
+    assert!(ryvex_llvm::import_for(&module("#0", "#2"), i686).unwrap().stack_realign);
+    assert!(!ryvex_llvm::import_for(&module("#2", "#2"), i686).unwrap().stack_realign);
+}
+
 /// The functions of `android/stack_protector.c` of ryvex-c that an
 /// object calls `__stack_chk_fail` from, by the listing of `llvm-objdump
 /// -dr`.
@@ -978,8 +1014,17 @@ b0:
 /// `tests/freestanding/libc.c` compiled by clang, which they call and which
 /// calls them back, and run under the emulator.
 fn run_bare(bare: &Bare) {
-    let dir = TempDir::new(&format!("bare-{}", bare.arch.name()));
+    run_bare_with(bare, &[], "");
+}
+
+/// [`run_bare`], clang given `more` for the programs (of reference and of
+/// IR), a directory of its own named with `tag`. With `-mstackrealign`,
+/// clang's IR has the attribute `"stackrealign"` on every function, which
+/// the code of RYVEX then follows ([`ryvex_llvm::stack_realign`]).
+fn run_bare_with(bare: &Bare, more: &[&str], tag: &str) {
+    let dir = TempDir::new(&format!("bare-{}{tag}", bare.arch.name()));
     let Some(cc) = bare.tools("the C programs", &dir) else { return };
+    let realign_asked = more.contains(&"-mstackrealign");
     let (system, libc) = (dir.path("system.o"), dir.path("libc.o"));
     bare.system(&system).unwrap();
     let libc_c = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/freestanding/libc.c");
@@ -1006,7 +1051,7 @@ fn run_bare(bare: &Bare) {
         for level in ["-O0", "-O2", "-O1 -g"] {
             let r = (|| -> Result<(), String> {
                 let tag = format!("{name}{}", level.replace(' ', ""));
-                let renamed = ["-Dmain=test_main"];
+                let renamed: Vec<&str> = std::iter::once("-Dmain=test_main").chain(more.iter().copied()).collect();
                 let reference = dir.path(&format!("{tag}-ref.o"));
                 bare.compiled(cc, &src, level, &renamed, &reference)?;
                 let exe = dir.path(&format!("{tag}-ref"));
@@ -1015,10 +1060,16 @@ fn run_bare(bare: &Bare) {
                 if want.0.is_empty() {
                     return Err(format!("the program of clang prints nothing: status {}", want.1));
                 }
-                let (plain, opt) = bare.imported(cc, &src, level, &renamed, &dir.path(&format!("{tag}.ll")))?;
+                let ll = dir.path(&format!("{tag}.ll"));
+                let (plain, opt) = bare.imported(cc, &src, level, &renamed, &ll)?;
+                let parsed = ryvex_llvm::parse(&std::fs::read_to_string(&ll).unwrap()).map_err(|e| e.to_string())?;
+                let realign = ryvex_llvm::stack_realign(&parsed);
+                if realign != realign_asked {
+                    return Err(format!("\"stackrealign\" read as {realign} in the IR of clang {more:?}"));
+                }
                 for (what, m) in [("", &plain), ("-opt", &opt)] {
                     let o = dir.path(&format!("{tag}{what}.o"));
-                    bare.object(m, &o)?;
+                    ryvex_codegen::realign::with(realign, || bare.object(m, &o))?;
                     let exe = dir.path(&format!("{tag}{what}"));
                     bare.link(&[&o, &libc, &system], &exe)?;
                     let got = bare.run(&exe)?;
@@ -1272,6 +1323,13 @@ fn ryvex_and_clang_call_each_other_on_s390x() {
 #[test]
 fn c_programs_run_on_i686() {
     run_bare(&I686);
+}
+
+/// The same from the IR of clang `-mstackrealign`, whose functions all ask
+/// for the stack to be realigned: the code of RYVEX realigns it too.
+#[test]
+fn c_programs_run_on_i686_with_the_stack_realigned() {
+    run_bare_with(&I686, &["-mstackrealign"], "-stackrealign");
 }
 
 #[test]

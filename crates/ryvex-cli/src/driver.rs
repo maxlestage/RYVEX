@@ -93,6 +93,12 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    (nehalem, sandybridge, haswell, znver4...), or native: that of this
                    machine, read by cpuid; another CPU is the baseline. For i686 accepted
                    with no effect, as -march= for the other architectures
+  -mstackrealign   i686: every function aligns the stack to 16 bytes itself (push ebp;
+                   mov ebp, esp; and esp, -16, as clang does), for code called with a
+                   stack aligned to 4 only (old i386 code, callbacks of Android); its
+                   arguments are read from ebp, esi is the base of a frame that a
+                   variable length array moves. -mno-stackrealign (the default): none.
+                   Accepted with no effect on the other targets
   -mtune=, -mcpu=  accepted: no effect
   -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
   --target=TRIPLE, -target TRIPLE, --sysroot=DIR
@@ -217,6 +223,9 @@ pub struct Line {
     /// The extensions of x86-64 the code may use: `-msse4.1`, `-mavx`,
     /// `-march=x86-64-v2`... (the baseline unless said).
     pub cpu: Features,
+    /// `-mstackrealign`: every function of i686 realigns the stack
+    /// ([`ryvex_codegen::realign`]); false for the other targets.
+    pub stack_realign: bool,
     /// Windows with the conventions of MinGW-w64 (`--target
     /// x86_64-w64-mingw32`, `x86_64-pc-windows-gnu`, or `--mingw`): the
     /// programs are linked with its run-time.
@@ -612,6 +621,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         output: Output::Executable,
         sysroot: None,
         cpu: Features::BASELINE,
+        stack_realign: false,
         mingw: false,
         mingw_root: None,
     };
@@ -818,6 +828,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 line.inputs.push(Input::Link(format!("-l{lib}")));
             }
             _ if a.starts_with("-mtune=") || a.starts_with("-mcpu=") => {}
+            "-mstackrealign" => line.stack_realign = true,
+            "-mno-stackrealign" => line.stack_realign = false,
             _ if a.starts_with("-march=") || Features::BASELINE.option(&a).is_some() => cpu_options.push(a),
             "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             _ if a.starts_with("-ffreestanding") => freestanding = true,
@@ -860,6 +872,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     }
     line.cpu = cpu_of(&mut line.opts, &cpu_options)?;
     let target = line.opts.target();
+    // Only the backend of i686 realigns the stack.
+    line.stack_realign &= target.arch == Arch::I686;
     if line.mingw_root.is_some() {
         if target.os != Os::Windows {
             return Err(format!("--mingw: the root of MinGW-w64 is for the targets of Windows, not {}", target.name()));
@@ -1227,6 +1241,25 @@ mod tests {
         let i686 = parse(args(&["--target=i686-linux-gnu", "-msse4.2", "-c", "a.c"])).unwrap();
         assert_eq!(i686.cpu, Features::BASELINE);
         assert!(parse(args(&target(&["-mno-sse2"]))).is_err());
+    }
+
+    /// `-mstackrealign` for i686 (and -m32), the last of it and
+    /// `-mno-stackrealign` counting; accepted with no effect elsewhere.
+    #[test]
+    fn the_stack_realigned_on_i686() {
+        let i686 = |more: &[&'static str]| -> bool {
+            parse(args(&[&["--target=i686-linux-gnu", "-c", "a.c"][..], more].concat())).unwrap().stack_realign
+        };
+        assert!(!i686(&[]));
+        assert!(i686(&["-mstackrealign"]));
+        assert!(!i686(&["-mstackrealign", "-mno-stackrealign"]));
+        assert!(i686(&["-mno-stackrealign", "-mstackrealign"]));
+        let android = parse(args(&["--target=i686-linux-android21", "-mstackrealign", "-c", "a.c"])).unwrap();
+        assert!(android.stack_realign);
+        let m32 = parse(args(&["--target=x86_64-linux-gnu", "-m32", "-mstackrealign", "-c", "a.c"])).unwrap();
+        assert!(m32.stack_realign);
+        let x64 = parse(args(&["--target=x86_64-linux-gnu", "-mstackrealign", "-c", "a.c"])).unwrap();
+        assert!(!x64.stack_realign);
     }
 
     #[test]

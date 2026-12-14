@@ -48,11 +48,26 @@
 //! stack protector is above them); then the registers saved by `push`, the
 //! return address, the arguments.
 //!
+//! # A stack aligned to 4
+//!
+//! With [`ryvex_codegen::realign`] (`-mstackrealign`, or the `"stackrealign"`
+//! attribute of LLVM IR), a function assumes no more than the 4 bytes the
+//! System V i386 convention promises, and gives 16 to the functions it
+//! calls, as clang does: `push ebp`, `mov ebp, esp`, the saved registers,
+//! `and esp, -16`, `sub esp, N`; the epilogue goes back by
+//! `lea esp, [ebp - 4 * saved]` (or `mov esp, ebp`), pops them and ebp. The
+//! frame is addressed from esp as before; the arguments, the address of the
+//! variadic ones and that of the result returned in memory from ebp + 8. A
+//! function whose esp moves (`alloca` of a size known only when it runs)
+//! keeps the bottom of its frame in esi, saved like the others, and has
+//! only edi left for the values it moves through memory.
+//!
 //! # Unwinding
 //!
 //! An object has the tables of [`ryvex_codegen::unwind`]: the frame address
 //! is esp plus what the prologue pushed and took, at each instruction, and
-//! less what a callee took off the stack until the caller takes it back. A
+//! less what a callee took off the stack until the caller takes it back;
+//! ebp plus 8 in a function that realigns the stack or whose esp moves. A
 //! landing block finds the exception in eax and the selector in edx.
 //!
 //! # System requests
@@ -111,12 +126,16 @@ pub struct I686;
 
 /// What the allocator may use: values that live across calls go to ebx and
 /// ebp; esi and edi, xmm6 and xmm7 are kept for values in memory. A
-/// function that moves esp keeps ebp as its frame pointer; one of
-/// position-independent code that reads the global offset table keeps its
-/// address in ebx.
+/// function that moves esp keeps ebp as its frame pointer, as one that
+/// realigns the stack does; one of position-independent code that reads
+/// the global offset table keeps its address in ebx. A function that does
+/// both, moves esp and realigns the stack, keeps esi too, the base of its
+/// frame: edi alone is then kept for values in memory (a second one in an
+/// instruction borrows a register, see [`regalloc`]).
 struct Regs {
     frame_pointer: bool,
     got: bool,
+    base: bool,
 }
 
 const INT_REGS: [u8; 5] = [EAX, ECX, EDX, EBX, EBP];
@@ -138,6 +157,7 @@ impl RegInfo for Regs {
 
     fn scratch(&self, class: Class) -> [u8; 2] {
         match class {
+            Class::Int if self.base => [EDI, EDI],
             Class::Int => [ESI, EDI],
             Class::Float | Class::Vector | Class::Wide => [XMM0 + 6, XMM0 + 7],
         }
@@ -194,11 +214,20 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
         }
     }
     let dynamic = f.uses_dynamic_stack();
-    let alloc = regalloc::allocate(&Regs { frame_pointer: dynamic, got: reads_got }, &mut lowered.code);
+    // -mstackrealign: ebp is the frame pointer, pushed first; esi the base
+    // of the frame of a function that moves esp.
+    let realign = ryvex_codegen::realign::current();
+    let regs = Regs { frame_pointer: dynamic || realign, got: reads_got, base: dynamic && realign };
+    let alloc = regalloc::allocate(&regs, &mut lowered.code);
     let saved: Vec<u8> = CALLEE_SAVED
         .iter()
         .copied()
-        .filter(|&r| alloc.written & (1 << r) != 0 || (dynamic && r == EBP) || (reads_got && r == EBX))
+        .filter(|&r| !(realign && r == EBP))
+        .filter(|&r| {
+            alloc.written & (1 << r) != 0
+                || (dynamic && r == if realign { ESI } else { EBP })
+                || (reads_got && r == EBX)
+        })
         .collect();
     // From esp up: outgoing arguments, the temporary area, spills, slots.
     let tmp = lowered.outgoing.next_multiple_of(16);
@@ -218,10 +247,12 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
         off += place.bytes;
     }
     // esp is aligned to 16 in the body: the return address and the saved
-    // registers are above the frame.
+    // registers are above the frame (or, with the stack realigned, the
+    // frame starts from esp aligned by the prologue).
     let above = 4 + 4 * saved.len() as u32;
-    let size = (off + above).next_multiple_of(16) - above;
-    let frame = Frame { slot_offsets, slot_places, tmp, spill_base, size, saved, dynamic, pic, got: reads_got };
+    let size = if realign { off.next_multiple_of(16) } else { (off + above).next_multiple_of(16) - above };
+    let frame =
+        Frame { slot_offsets, slot_places, tmp, spill_base, size, saved, dynamic, realign, pic, got: reads_got };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     asm.prologue(&frame);
@@ -515,6 +546,92 @@ b4:
         let kinds: Vec<RelocKind> = relocs.iter().map(|r| r.1).collect();
         assert_eq!(kinds, [RelocKind::I386GotPc, RelocKind::I386TlsLdm, RelocKind::I386Plt32, RelocKind::I386TlsLdo32]);
         assert!(tls_access("a", "x", Model::GeneralDynamic).relocs.iter().any(|r| r.symbol == "___tls_get_addr"));
+    }
+
+    /// `-mstackrealign`, as clang writes it: `push ebp; mov ebp, esp`, the
+    /// saved registers pushed, `and esp, -16`, the frame taken; the
+    /// arguments read from ebp + 8; the frame address ebp + 8 from the
+    /// `mov` on, esp + 4 after `pop ebp`; `lea esp, [ebp - 4 * saved]` back
+    /// to the saved registers. Without it, the code of before.
+    #[test]
+    fn the_stack_realigned_as_clang_does() {
+        let f = ryvex_ir::parse::function(
+            "fn @f(i32, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:i32 = param 1\n  v2:i32 = call @g(v0)\n  \
+             v3:i32 = add v2, v1\n  v4:i32 = add v3, v0\n  ret v4\n}",
+        )
+        .unwrap();
+        let plain = compile(&f, false, &|_| false).unwrap().0;
+        let (compiled, u) = ryvex_codegen::realign::with(true, || compile(&f, false, &|_| false)).unwrap();
+        assert_ne!(plain.code, compiled.code);
+        let code = &compiled.code;
+        assert_eq!(code[..3], [0x50 + EBP, 0x89, 0xe5]);
+        // The registers kept, then the alignment.
+        let saved = code[3..].iter().take_while(|&&b| (0x50..0x58).contains(&b)).count();
+        assert!(saved > 0);
+        assert_eq!(code[3 + saved..6 + saved], [0x83, 0xe4, 0xf0]);
+        assert_eq!(code[6 + saved..8 + saved], [0x83, 0xec]);
+        // Both arguments from ebp: `mov r32, [ebp + 8]`, `[ebp + 12]`.
+        for disp in [8, 12] {
+            assert!(code.windows(3).any(|w| w[0] == 0x8b && w[1] & 0xc7 == 0x45 && w[2] == disp), "{disp}");
+        }
+        // lea esp, [ebp - 4 * saved]; the pops; pop ebp; ret.
+        let end = code.len() - 1;
+        assert_eq!(code[end], 0xc3);
+        assert_eq!(code[end - 1], 0x58 + EBP);
+        assert_eq!(code[end - 4 - saved..end - 1 - saved], [0x8d, 0x65, (-(4 * saved as i32)) as u8]);
+        assert_eq!(
+            u.cfi[..4],
+            [
+                (1, Cfi::DefCfaOffset(8)),
+                (1, Cfi::Saved(EBP, 8)),
+                (3, Cfi::DefCfaRegister(EBP)),
+                (4, Cfi::Saved(code[3] - 0x50, 12))
+            ]
+        );
+        let last = u.cfi.iter().rposition(|c| c.1 == Cfi::DefCfa(ESP, 4)).expect("after pop ebp");
+        assert_eq!(u.cfi[last].0 as usize, end);
+    }
+
+    /// With the stack realigned, a function that moves esp (an array of
+    /// variable length) keeps the base of its frame in esi, saved, set
+    /// after the frame is taken; its spill slots and its slots are found
+    /// from esi, the arguments from ebp. In position-independent code ebx
+    /// keeps the address of the global offset table besides: edi alone is
+    /// left for values in memory, and the function still compiles with
+    /// more values than registers.
+    #[test]
+    fn a_frame_that_moves_has_esi_for_its_base() {
+        let mut text = String::from("fn @f(i64, ptr) -> i32 {\nb0:\n  v0:i64 = param 0\n  v1:ptr = param 1\n");
+        text += "  v2:ptr = alloca v0, 16\n  v3:ptr = addr @counter\n";
+        // Ten values live across a call.
+        for i in 0..10 {
+            text += &format!("  v{}:i32 = load v1+{}\n", 4 + i, 4 * i);
+        }
+        text += "  call @g(v2, v3)\n  v14:i32 = add v4, v5\n";
+        for i in 0..8 {
+            text += &format!("  v{}:i32 = add v{}, v{}\n", 15 + i, 14 + i, 6 + i);
+        }
+        text += "  ret v22\n}";
+        let f = ryvex_ir::parse::function(&text).unwrap();
+        ryvex_ir::verify::function(&f).unwrap();
+        for pic in [false, true] {
+            let (compiled, u) = ryvex_codegen::realign::with(true, || compile(&f, pic, &|_| true)).unwrap();
+            let code = &compiled.code;
+            assert_eq!(code[..3], [0x50 + EBP, 0x89, 0xe5]);
+            let saved: Vec<u8> =
+                code[3..].iter().take_while(|&&b| (0x50..0x58).contains(&b)).map(|b| b - 0x50).collect();
+            assert!(saved.contains(&ESI) && !saved.contains(&EBP), "{saved:?}");
+            assert!(!pic || saved.contains(&EBX), "{saved:?}");
+            let at = 3 + saved.len();
+            assert_eq!(code[at..at + 3], [0x83, 0xe4, 0xf0]);
+            // sub esp, size; mov esi, esp.
+            let size = if code[at + 3] == 0x83 { 3 } else { 6 };
+            assert_eq!(code[at + 3 + size..at + 5 + size], [0x89, 0xe6], "{pic}");
+            // Values are kept in the frame from esi (`[esi + disp8]`).
+            assert!(code.windows(2).any(|w| w[0] == 0x89 && w[1] & 0xc7 == 0x46));
+            // The frame address stays ebp + 8 in the body.
+            assert!(!u.cfi.iter().any(|c| matches!(c.1, Cfi::DefCfaOffset(o) if o > 8)), "{:?}", u.cfi);
+        }
     }
 
     /// Position-independent code: ebx is saved, then set to the address of

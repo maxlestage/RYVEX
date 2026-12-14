@@ -7,7 +7,8 @@
 //! both byte orders, s390x, SPARC64), under the `qemu` of each. On i686
 //! (run natively on an x86-64 host), RISC-V 32 and ARMv7, whose `long` and
 //! pointers have 32 bits, the reference is the program compiled by clang
-//! for the target, linked by `ld.lld` without a C library. The tests are
+//! for the target, linked by `ld.lld` without a C library; i686 runs them
+//! with the stack realigned too (`-mstackrealign`). The tests are
 //! skipped, with a message, when the tools are missing.
 //!
 //! The programs are those of `tests/c` and `tests/real`, and those of
@@ -762,7 +763,13 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
 }
 
 fn programs_32(t: &Target32) {
-    let name = t.arch.name();
+    programs_32_named(t, t.arch.name(), false)
+}
+
+/// The same, the backend realigning the stack in every function (of the
+/// programs and of what they need) when `realign` says so.
+fn programs_32_named(t: &Target32, name: &str, realign: bool) {
+    use ryvex_codegen::realign::with;
     let tools = ["clang", "ld.lld"].into_iter().chain(t.qemu);
     if let Some(missing) = tools.into_iter().find(|tool| !works(tool, &["--version"])) {
         eprintln!("skipped: no {missing}");
@@ -770,7 +777,7 @@ fn programs_32(t: &Target32) {
     }
     let dir = TempDir::new(&format!("{name}-support"));
     let support = dir.path("support.o");
-    std::fs::write(&support, support32(t.arch)).unwrap();
+    std::fs::write(&support, with(realign, || support32(t.arch))).unwrap();
     let libc = dir.path("libc.o");
     let libc_c = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-llvm/tests/freestanding/libc.c");
     let target = format!("--target={}", t.triple);
@@ -779,12 +786,20 @@ fn programs_32(t: &Target32) {
     args.extend(["-O2", "-w", "-ffreestanding", "-fno-stack-protector", "-fno-math-errno", "-c"]);
     args.extend([libc_c.to_str().unwrap(), "-o", libc.to_str().unwrap()]);
     run_tool("clang", &args).unwrap();
-    run_all(name, |p, d| check_32(p, t, &support, &libc, d));
+    run_all(name, |p, d| with(realign, || check_32(p, t, &support, &libc, d)));
 }
 
 #[test]
 fn c_programs_for_i686() {
     programs_32(&I686);
+}
+
+/// Every program with the stack realigned by every function
+/// (`-mstackrealign`, [`ryvex_codegen::realign`]): the frames found from
+/// ebp and esi, the arguments read from ebp.
+#[test]
+fn c_programs_for_i686_with_the_stack_realigned() {
+    programs_32_named(&I686, "i686-stackrealign", true);
 }
 
 #[test]

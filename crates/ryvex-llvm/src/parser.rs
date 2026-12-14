@@ -732,6 +732,9 @@ impl Parser {
                     if let (Some(Tok::Punct('=')), Some(Tok::Str(v))) = (self.peek(), self.peek_at(1)) {
                         attrs.push((String::from_utf8_lossy(&k).into_owned(), String::from_utf8_lossy(v).into_owned()));
                         self.pos += 2;
+                    } else {
+                        // `"stackrealign"`: a key without a value.
+                        attrs.push((String::from_utf8_lossy(&k).into_owned(), String::new()));
                     }
                 }
                 Tok::Ident(w) => words.push(w),
@@ -873,10 +876,14 @@ impl Parser {
                     Some(Tok::Hash(n)) => attr_groups.push(n.clone()),
                     Some(Tok::Ident(w)) => attr_words.push(w.clone()),
                     Some(Tok::Str(k)) => {
+                        let k = String::from_utf8_lossy(k).into_owned();
                         if let (Some(Tok::Punct('=')), Some(Tok::Str(v))) = (self.peek_at(1), self.peek_at(2)) {
-                            let k = String::from_utf8_lossy(k).into_owned();
                             string_attrs.push((k, String::from_utf8_lossy(v).into_owned()));
                             self.pos += 2;
+                        } else if !matches!(self.toks[self.pos - 1].tok, Tok::Ident(_)) {
+                            // `"stackrealign"`, a key without a value (not
+                            // the name of `section "..."` or `gc "..."`).
+                            string_attrs.push((k, String::new()));
                         }
                     }
                     _ => {}

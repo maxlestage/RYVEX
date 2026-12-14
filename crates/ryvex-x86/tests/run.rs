@@ -1,7 +1,9 @@
 //! Compiles programs of the IR to i686 executables, runs them under
 //! `qemu-i386` (or directly on a host that runs 32-bit x86 programs), and
 //! compares with the interpreter, with the memory of 32-bit pointers. Each
-//! program runs as written (-O0) and optimized for the target (-O2).
+//! program runs as written (-O0) and optimized for the target (-O2), and
+//! both again with the stack realigned in every function (`-mstackrealign`,
+//! [`ryvex_codegen::realign`]).
 
 use ryvex_ir::{DataLayout, Module, interp, parse, verify};
 use ryvex_opt::Level;
@@ -76,10 +78,18 @@ fn check(name: &str, text: &str) {
     let mut optimized = m.clone();
     ryvex_opt::optimize_for(&mut optimized, Level::O2, DataLayout::ILP32);
     verify::module(&optimized).unwrap_or_else(|e| panic!("{name} (-O2): {e}"));
-    let programs: [(&str, &Module); 2] = [("O0", &m), ("O2", &optimized)];
+    let programs: [(&str, &Module, bool); 4] = [
+        ("O0", &m, false),
+        ("O2", &optimized, false),
+        ("O0-stackrealign", &m, true),
+        ("O2-stackrealign", &optimized, true),
+    ];
     let exes: Vec<(&str, Vec<u8>)> = programs
         .iter()
-        .map(|(level, m)| (*level, ryvex_x86::compile_executable(m).unwrap_or_else(|e| panic!("{name} -{level}: {e}"))))
+        .map(|&(level, m, realign)| {
+            let exe = ryvex_codegen::realign::with(realign, || ryvex_x86::compile_executable(m));
+            (level, exe.unwrap_or_else(|e| panic!("{name} -{level}: {e}")))
+        })
         .collect();
     let dir = TempDir::new(name);
     for (level, exe) in exes {
@@ -245,6 +255,43 @@ fn swift_convention_is_refused() {
     let m = parse::module(include_str!("../../ryvex-ir/tests/swift.ry-ir")).unwrap();
     let e = ryvex_x86::compile_executable(&m).unwrap_err();
     assert!(e.0.contains("the Swift convention is compiled for x86-64 only"), "{}", e.0);
+}
+
+/// A request to the system that clears esi (`sys sleep`) in a function
+/// that moves esp, whose frame is found from esi when the stack is
+/// realigned: the values kept in the frame and the memory of the stack are
+/// read back after it.
+#[test]
+fn the_system_in_a_frame_that_moves() {
+    check(
+        "sleep_dynamic",
+        &format!(
+            r#"{PRINT}
+data @pause align 8 = "\x00\x00\x00\x00\x00\x00\x00\x00\xe8\x03\x00\x00\x00\x00\x00\x00"
+export fn @main() -> i32 {{
+b0:
+  v0:i64 = iconst 40
+  v1:ptr = alloca v0, 16
+  v2:i64 = iconst 123456
+  store v2, v1+8
+  v3:ptr = slot 8, 8
+  v4:i64 = iconst -77
+  store v4, v3
+  v5:ptr = addr @pause
+  v7:i64 = sys sleep(v5)
+  call @print(v7)
+  v8:i64 = load v1+8
+  call @print(v8)
+  v9:i64 = load v3
+  call @print(v9)
+  v10:i64 = add v8, v9
+  call @print(v10)
+  v11:i32 = trunc v10
+  ret v11
+}}
+"#
+        ),
+    );
 }
 
 /// Division and remainder by constants of every kind, of every width.

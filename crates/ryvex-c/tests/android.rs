@@ -33,7 +33,11 @@
 //!   executable on ARMv7) and into a shared library with the same dynamic
 //!   relocations as clang's; the segment of the thread-local variables
 //!   (`PT_TLS`) is aligned as clang's (64 bytes on AArch64, as bionic wants
-//!   there).
+//!   there);
+//! - the stack realigned on i686 (`-mstackrealign`): `abi/stack_realign.c`,
+//!   whose caller by the clang of the NDK leaves the stack aligned to 4
+//!   only, runs with it and crashes without it, and the programs above,
+//!   compiled with it, print what they print by clang.
 //!
 //! The tests are skipped, with a message, when no NDK is named (none of
 //! the three variables is set). When one is named but cannot be used (no
@@ -339,8 +343,15 @@ fn check_program(a: &Android, path: &Path, dir: &TempDir) -> Result<(), String> 
 }
 
 fn c_programs(arch: Arch) {
+    c_programs_with(arch, false);
+}
+
+/// [`c_programs`], the stack realigned by every function of ryvex-c when
+/// `realign` says so (`-mstackrealign`, [`ryvex_codegen::realign`]).
+fn c_programs_with(arch: Arch, realign: bool) {
     let Some(a) = Android::find(arch) else { return };
-    let dir = TempDir::new(&format!("programs-{}", arch.name()));
+    let how = if realign { "-stackrealign" } else { "" };
+    let dir = TempDir::new(&format!("programs-{}{how}", arch.name()));
     let ilp32 = matches!(arch, Arch::Armv7 | Arch::I686);
     let mut programs = programs();
     programs.retain(|p| !ilp32 || !NOT_FOR_ILP32.iter().any(|(name, _)| p.file_name().is_some_and(|f| f == *name)));
@@ -353,7 +364,8 @@ fn c_programs(arch: Arch) {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(p) = programs.get(i) else { break };
-                    if let Err(e) = check_program(&a, p, &dir) {
+                    let checked = ryvex_codegen::realign::with(realign, || check_program(&a, p, &dir));
+                    if let Err(e) = checked {
                         eprintln!("{}: {}: FAILED\n{e}", a.name(), p.display());
                         failed.lock().unwrap().push(p.file_name().unwrap().to_string_lossy().into_owned());
                     }
@@ -364,9 +376,10 @@ fn c_programs(arch: Arch) {
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "{}: {} of {} programs failed: {failed:?}", a.name(), failed.len(), programs.len());
     eprintln!(
-        "{}: {} programs by ryvex-c at -O0 and -O2 print what they print by the clang of the NDK",
+        "{}: {} programs by ryvex-c at -O0 and -O2{} print what they print by the clang of the NDK",
         a.name(),
-        programs.len()
+        programs.len(),
+        if realign { " with the stack realigned" } else { "" }
     );
 }
 
@@ -393,6 +406,40 @@ fn c_programs_for_armv7_android() {
 #[test]
 fn c_programs_for_i686_android() {
     c_programs(Arch::I686);
+}
+
+/// `-mstackrealign` on i686 Android, whose callbacks may come with the
+/// stack aligned to 4 bytes only: `abi/stack_realign.c`, whose caller by
+/// the clang of the NDK calls a function of ryvex-c with such a stack,
+/// which calls a function of clang that keeps a vector in its frame with
+/// `movaps`. Realigned, at -O0 and -O2, the program prints what it should;
+/// not realigned, it stops at the first call with the stack shifted. Then
+/// every program with the stack realigned.
+#[test]
+fn the_stack_realigned_on_i686_android() {
+    let Some(a) = Android::find(Arch::I686) else { return };
+    let dir = TempDir::new("stack-realign-i686");
+    let path = abi_source("stack_realign.c");
+    let caller = a.by_clang(&path, &["SIDE_A"], &dir);
+    let mut wanted = String::new();
+    let mut sum = 0;
+    for shift in [0, 4, 8, 12] {
+        let x = 10 + shift;
+        let r = 2 * x + (x..=x + x % 7).sum::<i32>() + shift;
+        wanted += &format!("sse_user({x}): vector at 0 modulo 16\nshift {shift}: {r}\n");
+        sum += r;
+    }
+    wanted += &format!("sum {sum}\n");
+    for level in [Level::O0, Level::O2] {
+        let realigned = ryvex_codegen::realign::with(true, || a.by_ryvex(&path, level, &[])).unwrap();
+        let got = a.run_objects(&[&caller, &realigned], &dir, &format!("realigned-{level:?}")).unwrap();
+        assert!(got == (wanted.clone(), 0), "{} realigned at {level:?}: {got:?}", a.name());
+        let plain = a.by_ryvex(&path, level, &[]).unwrap();
+        let got = a.run_objects(&[&caller, &plain], &dir, &format!("plain-{level:?}")).unwrap();
+        assert!(got.1 != 0 && !got.0.contains("shift 4"), "{} not realigned at {level:?}: {got:?}", a.name());
+    }
+    eprintln!("{}: a stack aligned to 4 realigned at -O0 and -O2, a fault without", a.name());
+    c_programs_with(Arch::I686, true);
 }
 
 /// The two sides of a file, each by either compiler, with

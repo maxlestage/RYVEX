@@ -143,7 +143,9 @@ pub trait RegInfo {
     /// The registers it may give, in order of preference.
     fn allocatable(&self, class: Class) -> &[u8];
     /// Two registers per class, never given, for values in memory (those
-    /// of floats for vectors).
+    /// of floats for vectors). The same register twice: there is only
+    /// one, and a second value in memory borrows a register as a third
+    /// does.
     fn scratch(&self, class: Class) -> [u8; 2];
     /// Writes a register to a spill slot.
     fn spill(&self, reg: u8, class: Class, slot: u32) -> Self::Inst;
@@ -630,7 +632,11 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             // in memory may not borrow; and those borrowed, with the class and
             // the slot that keep what they held.
             let mut taken = inst.clobbers();
-            if mem.len() > 2 {
+            let single = |class: Class| {
+                let pool = info.scratch(class);
+                pool[0] == pool[1]
+            };
+            if mem.len() > 2 || mem.len() == 2 && (single(Class::Int) || single(Class::Float)) {
                 inst.regs(&mut |r, _| {
                     if !r.is_virt() {
                         taken |= 1u128 << r.num();
@@ -644,7 +650,8 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 let pool = info.scratch(class);
                 let mem: Vec<(usize, Access)> =
                     mem.iter().copied().filter(|m| code.classes[m.0].bank() == class).collect();
-                let mut busy = [false; 2];
+                // A single scratch register: the second is never free.
+                let mut busy = [false, pool[0] == pool[1]];
                 let mut readers = [false; 2];
                 // Read values first, then those only written, which may share a
                 // register with a value only read.
@@ -971,6 +978,24 @@ mod tests {
         }
     }
 
+    /// The toy machine with a single scratch register.
+    struct OneScratch;
+    impl RegInfo for OneScratch {
+        type Inst = T;
+        fn allocatable(&self, _: Class) -> &[u8] {
+            &[0, 1, 2, 3]
+        }
+        fn scratch(&self, _: Class) -> [u8; 2] {
+            [8, 8]
+        }
+        fn spill(&self, reg: u8, _: Class, slot: u32) -> T {
+            T::Spill(reg, slot)
+        }
+        fn reload(&self, reg: u8, _: Class, slot: u32) -> T {
+            T::Reload(reg, slot)
+        }
+    }
+
     fn code(insts: Vec<T>, nv: u32) -> VCode<T> {
         VCode { blocks: vec![VBlock { insts, succs: vec![], marks: vec![] }], classes: vec![Class::Int; nv as usize] }
     }
@@ -1145,8 +1170,41 @@ mod tests {
         assert_eq!(c.blocks[0].insts[at + 1], T::Reload(read[0], a.spill_slots - 1), "{c:?}");
     }
 
+    /// With a single scratch register, the second value in memory an
+    /// instruction reads borrows a register it does not name.
+    #[test]
+    fn a_second_value_in_memory_borrows_a_register_with_one_scratch() {
+        let v = Reg::virt;
+        let mut insts: Vec<T> = (0..4).map(|i| T::Def(v(i))).collect();
+        insts.extend((4..6).map(|i| T::Const(v(i), 100 + i as u64)));
+        for _ in 0..4 {
+            insts.extend((0..4).map(|i| T::Use(v(i))));
+        }
+        insts.push(T::Op(v(6), v(4), v(5)));
+        insts.extend((0..4).chain([6]).map(|i| T::Use(v(i))));
+        let mut c = code(insts, 7);
+        let want = run(&c, &[0], true);
+        allocate(&OneScratch, &mut c);
+        assert_eq!(run(&c, &[0], false), want, "{c:?}");
+        let at = c.blocks[0].insts.iter().position(|i| matches!(i, T::Op(..))).expect("kept");
+        let T::Op(_, x, y) = c.blocks[0].insts[at] else { unreachable!() };
+        let mut read = [x.num(), y.num()];
+        read.sort();
+        assert!(read[0] < 4 && read[1] == 8, "{c:?}");
+        assert!(matches!(c.blocks[0].insts[at + 1], T::Reload(r, _) if r == read[0]), "{c:?}");
+    }
+
     #[test]
     fn random_code_keeps_its_values() {
+        random_code(&Toy);
+    }
+
+    #[test]
+    fn random_code_keeps_its_values_with_one_scratch() {
+        random_code(&OneScratch);
+    }
+
+    fn random_code(info: &impl RegInfo<Inst = T>) {
         let mut seed = 0x2545_f491_4f6c_dd1du64;
         let mut next = move |n: usize| {
             seed ^= seed << 13;
@@ -1194,7 +1252,7 @@ mod tests {
             }
             let want = run(&c, &path, true);
             let before = c.clone();
-            allocate(&Toy, &mut c);
+            allocate(info, &mut c);
             assert_eq!(run(&c, &path, false), want, "{before:?}\n{c:?}\npath {path:?}");
         }
     }

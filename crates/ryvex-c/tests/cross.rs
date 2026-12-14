@@ -1474,6 +1474,55 @@ fn the_unwinder_walks_frames_that_take_stack_on_x86_64_and_i686() {
     vla_unwinding(I686);
 }
 
+/// `-mstackrealign` on i686 ([`ryvex_codegen::realign`]): `abi/stack_realign.c`,
+/// whose caller by clang calls a function of ryvex-c with the stack aligned
+/// to 4 bytes only, which calls a function of clang that keeps a vector in
+/// its frame with `movaps`. Realigned, at -O0 and -O2, the vector is
+/// aligned at every call and the program prints what it should; without
+/// the realignment it is not, and the program stops at the second call.
+/// Then `abi/vla_unwind.c` realigned, whose frames the unwinder of libgcc
+/// walks from ebp, prints what clang's program with `-mstackrealign` prints.
+#[test]
+fn a_stack_aligned_to_4_is_realigned_on_i686() {
+    use ryvex_codegen::realign;
+    let m = I686;
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let path = source("stack_realign.c");
+    let caller = m.by_clang(clang, &path, &["SIDE_A"]);
+    let mut wanted = String::new();
+    let mut sum = 0;
+    for shift in [0, 4, 8, 12] {
+        let x = 10 + shift;
+        wanted += &format!("sse_user({x}): vector at 0 modulo 16\n");
+        let r = 2 * x + (x..=x + x % 7).sum::<i32>() + shift;
+        wanted += &format!("shift {shift}: {r}\n");
+        sum += r;
+    }
+    wanted += &format!("sum {sum}\n");
+    let first = wanted.lines().take(2).map(|l| format!("{l}\n")).collect::<String>();
+    for level in [Level::O0, Level::O2] {
+        let realigned = realign::with(true, || m.by_ryvex(&path, level, &[]));
+        let (got, status) = m.run_with_libc("stack_realign", &[&caller, &realigned], &libc);
+        assert!(
+            status == Some(0) && got == wanted,
+            "realigned at {level:?}: {status:?}, {}",
+            difference(&got, &wanted)
+        );
+        let plain = m.by_ryvex(&path, level, &[]);
+        let (got, status) = m.run_with_libc("stack_not_realigned", &[&caller, &plain], &libc);
+        assert!(status != Some(0) && got == first, "not realigned at {level:?}: {status:?}, {got}");
+    }
+    eprintln!("i686: a stack aligned to 4 realigned by ryvex-c at -O0 and -O2 for movaps of clang, a fault without");
+    let path = source("vla_unwind.c");
+    let wanted = by_clang_with_libc_and(m, &libc, &path, &["-funwind-tables", "-mstackrealign"]);
+    for level in [Level::O0, Level::O2] {
+        let got = realign::with(true, || by_ryvex_with_libc(m, &libc, &path, level));
+        assert!(got == wanted, "vla_unwind realigned at {level:?}: {}", difference(&got, &wanted));
+    }
+    eprintln!("i686: vla_unwind realigned by ryvex-c at -O0 and -O2 as by {clang} -mstackrealign");
+}
+
 #[test]
 fn the_unwinder_walks_frames_that_take_stack_on_aarch64_and_riscv64() {
     vla_unwinding(AARCH64);

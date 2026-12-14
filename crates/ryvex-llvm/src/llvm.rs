@@ -356,7 +356,7 @@ pub struct Function {
     /// The groups of attributes of a definition (`#0`), by their number.
     pub attr_groups: Vec<String>,
     /// The attributes of a definition of the form `"key"="value"` written
-    /// after its parameters.
+    /// after its parameters (`"key"` alone: an empty value).
     pub string_attrs: Vec<(String, String)>,
     /// The words written after the parameters of a definition (`noinline`,
     /// `sspstrong`...; and the other words there).
@@ -369,7 +369,8 @@ impl Function {
     }
 
     /// The value of an attribute `"key"="value"` of the function, written
-    /// with it or in one of its groups (`attributes #0 = {...}`).
+    /// with it or in one of its groups (`attributes #0 = {...}`); empty for
+    /// one written `"key"` alone (`"stackrealign"`).
     pub fn string_attr<'a>(&'a self, module: &'a Module, key: &str) -> Option<&'a str> {
         let mut groups = self.attr_groups.iter().filter_map(|g| module.attributes.get(g)).flatten();
         self.string_attrs.iter().chain(&mut groups).find(|(k, _)| k == key).map(|(_, v)| v.as_str())

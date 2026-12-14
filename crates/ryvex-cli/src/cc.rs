@@ -288,6 +288,8 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(opts.opt as u8)?);
     // The extensions of x86-64 the code may use (-msse4.1, -mavx, -march=).
     let _cpu = ryvex_codegen::cpu::scoped(line.cpu);
+    // The stack realigned by every function of i686 (-mstackrealign).
+    let _realign = ryvex_codegen::realign::scoped(line.stack_realign);
     let last = sources.len() - 1;
     // The objects of the C files of a program the system links.
     let mut objects = vec![];
