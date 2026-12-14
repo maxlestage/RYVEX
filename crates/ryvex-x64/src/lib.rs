@@ -9,6 +9,7 @@ pub mod lower;
 pub mod win64;
 
 use inst::*;
+use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
@@ -107,12 +108,17 @@ fn compile_function_unwind(
         .copied()
         .filter(|&r| alloc.written & (1 << r) != 0 && !(f.conv == ryvex_ir::Conv::Swift && r == R12))
         .collect();
+    // rbp is aligned to 16: a slot aligned beyond has its address rounded in
+    // the bytes it keeps.
     let mut off = -8 * saved.len() as i32;
     let mut slot_offsets = vec![];
+    let mut slot_places = vec![];
     for &(size, align) in &lowered.slots {
-        off -= size as i32;
-        off &= !(align.clamp(1, 16) as i32 - 1);
+        let place = overalign::place(size, align, 16);
+        off -= place.bytes as i32;
+        off &= !(place.align as i32 - 1);
         slot_offsets.push(off);
+        slot_places.push(place);
     }
     off &= !7;
     let spill_base = off;
@@ -121,7 +127,7 @@ fn compile_function_unwind(
     // memory of its `alloca`s above them: 16 bytes of them at a time.
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing };
+    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing };
 
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map, ()) = assemble(&lowered.code.blocks, &placement, &frame, |asm| {
@@ -157,12 +163,14 @@ fn compile_function_unwind(
         regalloc::Location::Slot(k) => Some(Loc::Mem(dwarf(RBP) as u16, frame.offset(FrameRef::Spill(k)))),
     });
     map.frame(Arch::X86_64, &asm.unwind.cfi);
-    // The slots, at their place below rbp.
+    // The slots, at their place below rbp (not those whose address is
+    // rounded when the program runs).
     map.slots(
         lowered
             .slot_values
             .iter()
             .enumerate()
+            .filter(|&(k, _)| frame.slot_places[k].round == 0)
             .map(|(k, &v)| (v, Loc::Mem(dwarf(RBP) as u16, frame.offset(FrameRef::Slot(k as u32))))),
     );
     map.report(&f.name, asm.code.len());

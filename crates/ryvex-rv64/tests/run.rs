@@ -208,6 +208,12 @@ fn division_by_constants() {
     check("divconst", &ryvex_codegen::divconst::sample_program());
 }
 
+/// Slots aligned beyond the stack, in frames that move it.
+#[test]
+fn slots_aligned_beyond_the_stack() {
+    check("overalign", ryvex_codegen::overalign::SAMPLE);
+}
+
 #[test]
 fn arithmetic() {
     check("arith", include_str!("../../ryvex-x64/tests/arith.ry-ir"));

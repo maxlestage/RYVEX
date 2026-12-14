@@ -41,13 +41,14 @@ const LEVELS: [Level; 2] = [Level::O0, Level::O2];
 const UCRT: &str = "ucrtbase.dll";
 
 /// The programs of `tests/c` that are not run for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 9] = [
+const NOT_FOR_WINDOWS: [(&str, &str); 10] = [
     ("alloca.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("externs.c", "uses the variables of POSIX (optind, environ)"),
     ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
     ("int_arith.c", "shifts a long by more than its 32 bits: any result is right"),
     ("int128_arith.c", "the program of clang divides __int128 with compiler-rt, which msvcrt.dll does not have"),
     ("gnu_attributes.c", "uses the headers of the GNU C library and its functions of large files"),
+    ("overaligned.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("readonly.c", "writes in child processes of POSIX (fork, waitpid)"),
     ("volatile.c", "waits for the signals of the timers of POSIX"),
     ("vla.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),

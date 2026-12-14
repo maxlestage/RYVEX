@@ -2,6 +2,7 @@
 //! assembles from its text. Skipped, with a message, when `llvm-mc` cannot
 //! be found.
 
+use ryvex_codegen::overalign;
 use ryvex_codegen::regalloc::Reg;
 use ryvex_ir::ByteOrder;
 use ryvex_mips64::inst::*;
@@ -58,9 +59,19 @@ fn r(n: u8) -> Reg {
     Reg::phys(n)
 }
 
-/// A frame with a slot of 12 bytes and s0 saved.
+/// A frame with a slot of 12 bytes, one of 20 bytes aligned to 64, and s0
+/// saved.
 fn frame() -> Frame {
-    Frame { slot_offsets: vec![-48], spill_base: -48, saved: vec![S0], size: 64, outgoing: 0, home: 0, pic: false }
+    Frame {
+        slot_offsets: vec![-48, -128],
+        slot_places: vec![overalign::place(12, 4, 16), overalign::place(20, 64, 16)],
+        spill_base: -48,
+        saved: vec![S0],
+        size: 144,
+        outgoing: 0,
+        home: 0,
+        pic: false,
+    }
 }
 
 /// The code of instructions that follow the block 0, with every jump
@@ -225,6 +236,15 @@ fn instructions_in(order: ByteOrder) {
             "dmfc1 $24, $f0\nsdr $24, 8($4)\nsdl $24, 15($4)",
         ),
         (Inst::LeaFrame { dst: v0, at: FrameRef::Slot(0) }, "daddiu $2, $30, -48"),
+        // Aligned to 64 in the 68 bytes from fp - 128.
+        (
+            Inst::LeaFrame { dst: v0, at: FrameRef::Slot(1) },
+            "daddiu $2, $30, -80\ndaddiu $1, $zero, -64\nand $2, $2, $1",
+        ),
+        (
+            Inst::ZeroSlot { slot: 1, size: 20 },
+            "sd $zero, -128($30)\nsd $zero, -120($30)\nsd $zero, -112($30)\nsd $zero, -104($30)\nsd $zero, -96($30)\nsd $zero, -88($30)\nsd $zero, -80($30)\nsd $zero, -72($30)\nsw $zero, -64($30)",
+        ),
         (
             Inst::ZeroSlot { slot: 0, size: 15 },
             "sd $zero, -48($30)\nsw $zero, -40($30)\nsh $zero, -36($30)\nsb $zero, -34($30)",

@@ -369,12 +369,17 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     // From sp up: outgoing arguments, x29 and x30, spills, slots.
     let outgoing = lowered.outgoing.next_multiple_of(16);
     let spill_base = outgoing + 16;
+    // sp is aligned to 16: a slot aligned beyond has its address rounded in
+    // the bytes it keeps.
     let mut off = spill_base as u64 + 8 * alloc.spill_slots as u64;
     let mut slot_offsets = vec![];
+    let mut slot_places = vec![];
     for &(size, align) in &lowered.slots {
-        off = off.next_multiple_of(align.clamp(1, 16) as u64);
+        let place = ryvex_codegen::overalign::place(size, align, 16);
+        off = off.next_multiple_of(place.align as u64);
         slot_offsets.push(u32::try_from(off).map_err(|_| Error(format!("@{}: a frame of 4 GiB or more", f.name)))?);
-        off += size as u64;
+        slot_places.push(place);
+        off += place.bytes as u64;
     }
     let locals = u32::try_from((off - outgoing as u64).next_multiple_of(16))
         .map_err(|_| Error(format!("@{}: a frame of 4 GiB or more", f.name)))?;
@@ -383,6 +388,7 @@ pub fn compile_function_unwind(f: &Function, conv: Conv) -> Result<(CompiledFunc
     let blocks = lowered.code.blocks.len();
     let frame = Frame {
         slot_offsets,
+        slot_places,
         spill_base,
         saved: vec![],
         save_base: 0,

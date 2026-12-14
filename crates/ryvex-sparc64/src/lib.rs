@@ -46,6 +46,7 @@ pub mod lower;
 
 use inst::*;
 use lower::Known;
+use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder, Word};
@@ -189,10 +190,15 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
     // pointer, up: the window, then the parameters of the callees.
     let spill_base = TRANSFER;
     let mut below = (-TRANSFER) as u64 + 8 * alloc.spill_slots as u64;
+    // The address of the frame (%fp + the bias) is aligned to 16: a slot
+    // aligned beyond has its address rounded in the bytes it keeps.
     let mut slot_offsets = vec![];
+    let mut slot_places = vec![];
     for &(size, align) in &lowered.slots {
-        below = (below + size as u64).next_multiple_of(slot_align(size, align) as u64);
+        let place = overalign::place(size, slot_align(size, align), 16);
+        below = (below + place.bytes as u64).next_multiple_of(place.align as u64);
         slot_offsets.push(-(below as i64));
+        slot_places.push(place);
     }
     let mut callees = WINDOW as u64 + 8 * (lowered.outgoing as u64).max(INT_ARGS.len() as u64);
     if f.uses_dynamic_stack() {
@@ -202,7 +208,7 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
     let size = i32::try_from((callees + below).next_multiple_of(16))
         .map_err(|_| Error(format!("sparc64: @{}: a frame of more than 2 GiB", f.name)))?;
     let slot_offsets = slot_offsets.into_iter().map(|o| o as i32).collect();
-    let frame = Frame { slot_offsets, spill_base, size: size as u32, callees: callees as u32, pic };
+    let frame = Frame { slot_offsets, slot_places, spill_base, size: size as u32, callees: callees as u32, pic };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -259,11 +265,13 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
                         }
                     }
                 });
-                // The slots of the IR, at their place below %fp + the bias.
+                // The slots of the IR, at their place below %fp + the bias
+                // (not those whose address is rounded when the program runs).
                 map.slots(
                     lowered
                         .slot_values
                         .iter()
+                        .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
                         .map(|&(k, v)| (v, Loc::Mem(FP as u16, BIAS + frame.offset(FrameRef::Slot(k))))),
                 );
                 map.frame(Arch::Sparc64, &rules);

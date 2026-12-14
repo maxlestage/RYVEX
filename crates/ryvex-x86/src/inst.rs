@@ -11,6 +11,7 @@
 //! or come from the x87 unit (the results of the i386 convention, the
 //! conversions of `i64`) pass through a temporary area of the frame.
 
+use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -608,6 +609,9 @@ impl MachInst for Inst {
 /// arguments of the caller.
 pub struct Frame {
     pub slot_offsets: Vec<u32>,
+    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
+    /// aligned beyond the 16 bytes of esp has its address rounded.
+    pub slot_places: Vec<Place>,
     pub tmp: u32,
     pub spill_base: u32,
     /// The bytes `sub esp` takes.
@@ -940,6 +944,12 @@ impl Asm {
             }
             Inst::StoreF { double, src, base, off } => {
                 self.sse_mem(Some(Asm::fp(*double)), 0x11, xmm(*src), n(*base), *off)
+            }
+            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+                // Rounded in what the frame keeps for it.
+                let Place { round, bias, .. } = frame.slot_places[*i as usize];
+                self.rm(&[0x8d], n(*dst), self.base, fr(FrameRef::Slot(*i)) + bias as i32);
+                self.alu_imm(Alu::And, n(*dst), -(round as i32))
             }
             Inst::LeaFrame { dst, at } => self.rm(&[0x8d], n(*dst), self.base, fr(*at)),
             Inst::LoadFrame { kind, dst, at } => match kind {

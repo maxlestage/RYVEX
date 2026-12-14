@@ -89,6 +89,7 @@ pub mod inst;
 pub mod lower;
 
 use inst::*;
+use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
@@ -190,12 +191,17 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
         .collect();
     // From esp up: outgoing arguments, the temporary area, slots, spills.
     let tmp = lowered.outgoing.next_multiple_of(16);
+    // esp is aligned to 16 (and ebp, esp at the end of the prologue): a slot
+    // aligned beyond has its address rounded in the bytes it keeps.
     let mut off = tmp + 16;
     let mut slot_offsets = vec![];
+    let mut slot_places = vec![];
     for &(size, align) in &lowered.slots {
-        off = off.next_multiple_of(align.clamp(1, 16));
+        let place = overalign::place(size, align, 16);
+        off = off.next_multiple_of(place.align);
         slot_offsets.push(off);
-        off += size;
+        slot_places.push(place);
+        off += place.bytes;
     }
     let spill_base = off.next_multiple_of(8);
     off = spill_base + 8 * alloc.spill_slots;
@@ -203,7 +209,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // registers are above the frame.
     let above = 4 + 4 * saved.len() as u32;
     let size = (off + above).next_multiple_of(16) - above;
-    let frame = Frame { slot_offsets, tmp, spill_base, size, saved, dynamic, pic, got: reads_got };
+    let frame = Frame { slot_offsets, slot_places, tmp, spill_base, size, saved, dynamic, pic, got: reads_got };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     asm.prologue(&frame);
@@ -224,9 +230,16 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
         regalloc::Location::Slot(k) => Some(Loc::Mem(asm.base as u16, frame.offset(FrameRef::Spill(k)))),
     });
-    // The slots of the IR, at their place above esp (or ebp).
+    // The slots of the IR, at their place above esp (or ebp), but those
+    // whose address is rounded when the program runs.
     let base = asm.base as u16;
-    map.slots(lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(base, frame.offset(FrameRef::Slot(k))))));
+    map.slots(
+        lowered
+            .slot_values
+            .iter()
+            .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
+            .map(|&(k, v)| (v, Loc::Mem(base, frame.offset(FrameRef::Slot(k))))),
+    );
     map.frame(Arch::I686, &asm.cfi);
     map.report(&f.name, asm.code.len());
     let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };

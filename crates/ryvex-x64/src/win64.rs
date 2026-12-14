@@ -293,12 +293,17 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     // The frame, below rbp: saved registers, slots, spills; at the bottom,
     // the arguments of the calls, and the 32 bytes each call leaves its callee.
     let saved: Vec<u8> = WIN64_CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
-    let mut frame = Frame { slot_offsets: vec![], spill_base: 0, saved, size: 0, outgoing: lowered.outgoing };
+    let mut frame =
+        Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved, size: 0, outgoing: lowered.outgoing };
+    // rbp is aligned to 16: a slot aligned beyond has its address rounded in
+    // the bytes it keeps.
     let mut off = -(frame.saved_size() as i64);
     for &(size, align) in &lowered.slots {
-        off -= size as i64;
-        off &= !(align.clamp(1, 16) as i64 - 1);
+        let place = ryvex_codegen::overalign::place(size, align, 16);
+        off -= place.bytes as i64;
+        off &= !(place.align as i64 - 1);
         frame.slot_offsets.push(off as i32);
+        frame.slot_places.push(place);
     }
     off &= !7;
     frame.spill_base = off as i32;

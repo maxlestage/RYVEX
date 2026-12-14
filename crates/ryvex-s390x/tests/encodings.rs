@@ -2,6 +2,7 @@
 //! assembles from its text. Skipped, with a message, when `llvm-mc` cannot
 //! be found.
 
+use ryvex_codegen::overalign;
 use ryvex_codegen::regalloc::Reg;
 use ryvex_s390x::inst::*;
 use std::path::PathBuf;
@@ -59,7 +60,7 @@ fn r(n: u8) -> Reg {
 fn frame() -> Frame {
     Frame {
         slot_offsets: vec![176, 192],
-        rounded: vec![false, false],
+        slot_places: vec![overalign::place(12, 8, 16), overalign::place(2000, 8, 16)],
         dynamic: false,
         outgoing: 0,
         spill_base: -8,

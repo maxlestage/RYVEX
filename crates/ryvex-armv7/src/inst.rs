@@ -22,6 +22,7 @@
 //! puts between them changes the flags: its reloads and spills are loads and
 //! stores.
 
+use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -608,6 +609,9 @@ impl MachInst for Inst {
 /// the arguments on the stack).
 pub struct Frame {
     pub slot_offsets: Vec<i32>,
+    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
+    /// aligned beyond the 8 bytes of fp has its address rounded.
+    pub slot_places: Vec<Place>,
     pub spill_base: i32,
     /// The registers saved, 8 bytes each from `fp - 8` down.
     pub saved: Vec<u8>,
@@ -806,6 +810,12 @@ impl Asm {
         }
     }
 
+    /// `bfc rd, #0, #bits`: the low `bits` bits of `rd` cleared (1 to 31).
+    pub fn clear_low(&mut self, rd: u8, bits: u32) {
+        debug_assert!((1..32).contains(&bits));
+        self.word(0xe7c0_001f | ((bits - 1) << 16) | (n(rd) << 12))
+    }
+
     /// Any constant of 32 bits.
     pub fn li(&mut self, rd: u8, k: u32) {
         if let Some(i) = imm_fits(k) {
@@ -972,6 +982,13 @@ impl Asm {
             )),
             Inst::Load { op, dst, base, off } => self.mem(*op, true, r(dst), r(base), *off),
             Inst::Store { op, src, base, off } => self.mem(*op, false, r(src), r(base), *off),
+            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+                // Rounded in what the frame keeps for it, with `bfc`.
+                let Place { round, bias, .. } = frame.slot_places[*i as usize];
+                let d = r(dst);
+                self.add_imm(d, FP, frame.offset(FrameRef::Slot(*i)) as i64 + bias as i64);
+                self.clear_low(d, round.trailing_zeros());
+            }
             Inst::LeaFrame { dst, at } => self.add_imm(r(dst), FP, frame.offset(*at) as i64),
             Inst::LoadFrame { w, dst, at } => {
                 self.far_frame(frame, *w, frame.offset(*at), |a, off| a.load_frame(*w, r(dst), off))
@@ -1195,6 +1212,7 @@ impl Asm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ryvex_codegen::overalign;
 
     fn words(code: &[u8]) -> Vec<u32> {
         code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
@@ -1207,7 +1225,8 @@ mod tests {
     fn one(inst: Inst) -> Vec<u32> {
         let mut asm = Asm::new(1);
         let frame = Frame {
-            slot_offsets: vec![-16, -5000],
+            slot_offsets: vec![-16, -5000, -5100],
+            slot_places: vec![overalign::place(8, 8, 8), overalign::place(8, 8, 8), overalign::place(40, 64, 8)],
             spill_base: -16,
             saved: vec![],
             size: 5016,
@@ -1276,6 +1295,18 @@ mod tests {
         // The outgoing arguments are above the stack pointer: fp - 5016 + 4.
         let w = one(Inst::StoreFrame { w: Width::W, src: Reg::phys(R0), at: FrameRef::OutArg(4) });
         assert_eq!(w, [0xe24b_ba01, 0xe50b_0394, 0xe28b_ba01]);
+    }
+
+    /// The address of a slot aligned beyond the 8 bytes of the frame
+    /// pointer is rounded in the bytes the frame keeps for it.
+    #[test]
+    fn over_aligned_slots() {
+        // sub r0, fp, #948; sub r0, r0, #4096; bfc r0, #0, #6: fp - 5100 + 56, rounded to 64.
+        let w = one(Inst::LeaFrame { dst: reg(0), at: FrameRef::Slot(2) });
+        assert_eq!(w, [0xe24b_0fed, 0xe240_0a01, 0xe7c5_001f]);
+        let mut asm = Asm::new(1);
+        asm.clear_low(3, 12);
+        assert_eq!(words(&asm.code), [0xe7cb_301f]); // bfc r3, #0, #12
     }
 
     /// Constants: `mov`, `mvn`, `movw` and `movt`; additions of any size.

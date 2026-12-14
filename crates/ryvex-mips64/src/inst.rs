@@ -22,6 +22,7 @@
 //! here, with the order of the bytes of an instruction word ([`Asm::new`]
 //! takes the order).
 
+use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -637,6 +638,9 @@ impl MachInst for Inst {
 /// address of the stack pointer at the entry, less `home`.
 pub struct Frame {
     pub slot_offsets: Vec<i32>,
+    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
+    /// aligned beyond the 16 bytes of fp has its address rounded.
+    pub slot_places: Vec<Place>,
     pub spill_base: i32,
     /// Saved registers, at `fp - 24 - 8 * i` (ra and fp are above them).
     pub saved: Vec<u8>,
@@ -669,9 +673,10 @@ impl Frame {
     }
 }
 
-/// The alignment of a slot of the IR in the frame: what the IR asks, and at
-/// least what the stores that fill it with zeros want (8 bytes at a time,
-/// then 4, 2 and 1).
+/// The alignment of a slot of the IR: what the IR asks, and at least what
+/// the stores that fill it with zeros want (8 bytes at a time, then 4, 2
+/// and 1). Beyond 16 bytes, its address is rounded when the program runs
+/// (see [`ryvex_codegen::overalign`]).
 pub fn slot_align(size: u32, align: u32) -> u32 {
     let stores = match size {
         8.. => 8,
@@ -679,7 +684,7 @@ pub fn slot_align(size: u32, align: u32) -> u32 {
         2.. => 2,
         _ => 1,
     };
-    align.clamp(stores, 16)
+    align.max(stores)
 }
 
 // Encodings of the formats.
@@ -1372,8 +1377,20 @@ impl Asm {
                     self.store_unaligned(*double, AT2, r(base), *off)
                 }
             }
+            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+                // Rounded in what the frame keeps for it: `$at` only.
+                let Place { round, bias, .. } = frame.slot_places[*i as usize];
+                let d = r(dst);
+                self.add_off(d, FP, frame.offset(FrameRef::Slot(*i)) + bias as i32);
+                self.li(AT, -(round as i64));
+                self.alu(AluOp::And, d, d, AT);
+            }
             Inst::LeaFrame { dst, at } => self.add_off(r(dst), FP, frame.offset(*at)),
-            Inst::ZeroSlot { slot, size } => self.zero(frame.offset(FrameRef::Slot(*slot)), *size),
+            // A rounded slot: all the bytes the frame keeps for it.
+            Inst::ZeroSlot { slot, size } => {
+                let bias = frame.slot_places[*slot as usize].bias;
+                self.zero(frame.offset(FrameRef::Slot(*slot)), *size + bias)
+            }
             Inst::LoadFrame { w, dst, at } => self.load_w(*w, r(dst), FP, frame.offset(*at)),
             Inst::StoreFrame { w, src, at } => self.store_w(*w, r(src), FP, frame.offset(*at)),
             Inst::StoreArg { w, src, off } => self.store_w(*w, r(src), SP, *off),

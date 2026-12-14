@@ -42,6 +42,7 @@ pub mod linkopt;
 pub mod macho;
 pub mod macho_unwind;
 pub mod msvcrt;
+pub mod overalign;
 pub mod pe;
 pub mod pic;
 pub mod prepare;

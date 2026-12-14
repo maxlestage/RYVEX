@@ -1,6 +1,7 @@
 //! AArch64 machine instructions, and their encoding: one little-endian 32-bit
 //! word each, a few pseudo-instructions expanding to several.
 
+use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, Error, RelocKind};
@@ -571,6 +572,9 @@ impl MachInst for Inst {
 /// only the places below are read here.)
 pub struct Frame {
     pub slot_offsets: Vec<u32>,
+    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
+    /// aligned beyond the 16 bytes of sp has its address rounded.
+    pub slot_places: Vec<Place>,
     pub spill_base: u32,
     pub saved: Vec<u8>,
     pub save_base: u32,
@@ -593,6 +597,7 @@ impl Frame {
     pub fn empty() -> Frame {
         Frame {
             slot_offsets: vec![],
+            slot_places: vec![],
             spill_base: 0,
             saved: vec![],
             save_base: 0,
@@ -907,6 +912,15 @@ impl Asm {
             }
             Inst::Load { m, dst, base, off } => self.mem(*m, true, Asm::reg_num(*dst), gpr(*base), *off as i64),
             Inst::Store { m, src, base, off } => self.mem(*m, false, Asm::reg_num(*src), gpr(*base), *off as i64),
+            Inst::AddrFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+                // Rounded in what the frame keeps for it.
+                let Place { round, bias, .. } = frame.slot_places[*i as usize];
+                let (base, off) = frame.place(FrameRef::Slot(*i));
+                let (d, off, k) = (gpr(*dst), off + bias as i64, round.trailing_zeros());
+                self.add_any(off < 0, d, base as u32, off.unsigned_abs());
+                self.w(bfm(false, true, d, d, k, 63)); // lsr d, d, #k
+                self.w(bfm(false, true, d, d, 64 - k, 63 - k)); // lsl d, d, #k
+            }
             Inst::AddrFrame { dst, at } => {
                 let (base, off) = frame.place(*at);
                 self.add_any(off < 0, gpr(*dst), base as u32, off.unsigned_abs())

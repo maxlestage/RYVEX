@@ -60,9 +60,18 @@ fn r(n: u8) -> Reg {
 }
 
 /// A frame with slots of 12, 2000, 7 and 0 bytes, the last two far from
-/// the frame pointer.
+/// the frame pointer, and one of 20 bytes aligned to 64.
 fn frame() -> Frame {
-    Frame { slot_offsets: vec![-32, -2032, -7000, -7008], spill_base: -8, size: 7200, callees: 176, pic: false }
+    Frame {
+        slot_offsets: vec![-32, -2032, -7000, -7008, -96],
+        slot_places: [(12, 8), (2000, 8), (7, 4), (0, 1), (20, 64)]
+            .map(|(size, align)| ryvex_codegen::overalign::place(size, align, 16))
+            .to_vec(),
+        spill_base: -8,
+        size: 7200,
+        callees: 176,
+        pic: false,
+    }
 }
 
 /// The code of instructions that follow the block 0, with every jump
@@ -297,6 +306,12 @@ fn instructions_as_llvm_mc_assembles_them() {
             "sethi 4, %g1\nxor %g1, -857, %g1\nadd %fp, %g1, %o0\nstw %g0, [%o0+0]\nsth %g0, [%o0+4]\nstb %g0, [%o0+6]".into(),
         ),
         (Inst::Slot { dst: o0, slot: 3, size: 0 }, "sethi 4, %g1\nxor %g1, -865, %g1\nadd %fp, %g1, %o0".into()),
+        // Aligned to 64 in the 68 bytes from the frame address - 96.
+        (
+            Inst::Slot { dst: o0, slot: 4, size: 20 },
+            (0..8).fold("add %fp, 1951, %o0".to_string(), |text, i| format!("{text}\nstx %g0, [%o0+{}]", 8 * i))
+                + "\nstw %g0, [%o0+64]\nadd %o0, 48, %o0\nmov -64, %g1\nand %o0, %g1, %o0",
+        ),
         (
             Inst::Slot { dst: o0, slot: 0, size: 64 },
             (0..8).fold("add %fp, 2015, %o0".to_string(), |text, i| format!("{text}\nstx %g0, [%o0+{}]", 8 * i)),

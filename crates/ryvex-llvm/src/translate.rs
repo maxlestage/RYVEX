@@ -784,10 +784,12 @@ impl<'a, 'm> Fx<'a, 'm> {
         self.offs.get(&p).copied().unwrap_or((p, 0))
     }
 
-    /// A slot of the frame, in the entry block.
+    /// A slot of the frame, in the entry block, aligned as asked up to a
+    /// page: beyond the alignment of the stack, the backends round its
+    /// address in the frame.
     pub fn slot(&mut self, size: u64, align: u64) -> Result<Value, Error> {
         let size = u32::try_from(size.max(1)).map_err(|_| Error::new(0, "a stack object of more than 4 GiB"))?;
-        let v = self.f.add_inst(Inst::Slot { size, align: align.clamp(1, 16) as u32 }, Some(Type::Ptr));
+        let v = self.f.add_inst(Inst::Slot { size, align: align.clamp(1, 4096) as u32 }, Some(Type::Ptr));
         self.f.blocks[self.entry.index()].insts.push(v);
         Ok(v)
     }

@@ -8,6 +8,7 @@ pub mod lower;
 
 use inst::*;
 use lower::Signatures;
+use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
@@ -149,12 +150,18 @@ fn compile(
     // The frame, below fp (the stack pointer at the entry): ra, the caller's
     // fp, saved registers, slots, spills; the outgoing arguments at the bottom.
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
+    // fp is aligned to 16 (the stack pointer of the entry, less the home of
+    // the variable arguments, a multiple of 16): a slot aligned beyond has
+    // its address rounded in the bytes it keeps.
     let mut off = -16 - 8 * saved.len() as i32;
     let mut slot_offsets = vec![];
+    let mut slot_places = vec![];
     for &(size, align) in &lowered.slots {
-        off -= size as i32;
-        off &= !(slot_align(size, align) as i32 - 1);
+        let place = overalign::place(size, slot_align(size, align), 16);
+        off -= place.bytes as i32;
+        off &= !(place.align as i32 - 1);
         slot_offsets.push(off);
+        slot_places.push(place);
     }
     off &= !7;
     let spill_base = off;
@@ -164,7 +171,7 @@ fn compile(
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
     let home = f.stack_args().unwrap_or(0).next_multiple_of(16);
-    let frame = Frame { slot_offsets, spill_base, saved, size, outgoing, home };
+    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, home };
 
     // Written again with longer jumps while some do not reach.
     let mut forms = vec![];
@@ -207,8 +214,13 @@ fn compile(
                     regalloc::Location::Slot(k) => Some(Loc::Mem(FP as u16, frame.offset(FrameRef::Spill(k)))),
                 });
                 // The slots of the IR, at their place below fp.
+                // (Not those whose address is rounded when the program runs.)
                 map.slots(
-                    lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
+                    lowered
+                        .slot_values
+                        .iter()
+                        .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
+                        .map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
                 );
                 map.frame(Arch::Loongarch64, &asm.unwind.cfi);
                 map.report(&f.name, asm.code.len());

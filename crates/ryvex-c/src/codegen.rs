@@ -704,10 +704,13 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// A slot of the frame, in the entry block.
+    /// A slot of the frame, in the entry block, aligned as asked up to a
+    /// page (as the arrays of variable length are): beyond the alignment of
+    /// the stack, the backends round its address in the frame.
     fn slot(&mut self, size: u64, align: u64) -> Value {
-        let v =
-            self.func.add_inst(Inst::Slot { size: size.max(1) as u32, align: align.clamp(1, 16) as u32 }, Some(T::Ptr));
+        let v = self
+            .func
+            .add_inst(Inst::Slot { size: size.max(1) as u32, align: align.clamp(1, 4096) as u32 }, Some(T::Ptr));
         self.func.blocks[0].insts.push(v);
         v
     }

@@ -86,6 +86,7 @@ pub mod lower;
 
 use inst::*;
 use ryvex_codegen::int64::{Helper, Names};
+use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Access, Class, MachInst, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
@@ -192,12 +193,17 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     // The frame, below fp: the saved registers, slots, spills, each in 8
     // bytes; the outgoing arguments at the bottom.
     let saved: Vec<u8> = CALLEE_SAVED.iter().copied().filter(|&r| named & (1 << r) != 0).collect();
+    // fp is aligned to 8, as the stack is: a slot aligned beyond has its
+    // address rounded in the bytes it keeps.
     let mut off = -8 * saved.len() as i32;
     let mut slot_offsets = vec![];
+    let mut slot_places = vec![];
     for &(size, align) in &lowered.slots {
-        off -= size as i32;
-        off &= !(align.clamp(1, 8) as i32 - 1);
+        let place = overalign::place(size, align, 8);
+        off -= place.bytes as i32;
+        off &= !(place.align as i32 - 1);
         slot_offsets.push(off);
+        slot_places.push(place);
     }
     off &= !7;
     let spill_base = off;
@@ -208,7 +214,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
     let outgoing = if dynamic { lowered.outgoing.next_multiple_of(8) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(8);
     let home = f.stack_args().unwrap_or(0).next_multiple_of(8);
-    let frame = Frame { slot_offsets, spill_base, saved, size, dynamic, outgoing, home, pic };
+    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, dynamic, outgoing, home, pic };
 
     let mut asm = Asm::new(lowered.code.blocks.len());
     // Prologue: push {fp, lr}; fp = sp; the frame; the saved registers.
@@ -254,8 +260,15 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(Compi
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r))),
         regalloc::Location::Slot(k) => Some(frame_loc(&frame, FrameRef::Spill(k))),
     });
-    // The slots of the IR, at their place above sp.
-    map.slots(lowered.slot_values.iter().map(|&(k, v)| (v, frame_loc(&frame, FrameRef::Slot(k)))));
+    // The slots of the IR, at their place above sp (not those whose address
+    // is rounded when the program runs).
+    map.slots(
+        lowered
+            .slot_values
+            .iter()
+            .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
+            .map(|&(k, v)| (v, frame_loc(&frame, FrameRef::Slot(k)))),
+    );
     map.frame(Arch::Armv7, &asm.cfi);
     map.report(&f.name, asm.code.len());
     let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };

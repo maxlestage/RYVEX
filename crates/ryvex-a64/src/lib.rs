@@ -12,6 +12,7 @@ pub mod lower;
 pub mod windows;
 
 use inst::*;
+use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
@@ -118,19 +119,34 @@ fn compile_function_unwind(
     let fp_based = f.uses_dynamic_stack();
     let outgoing = if fp_based { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let spill_base = outgoing;
+    // sp is aligned to 16 (and x29, `size` bytes above it): a slot aligned
+    // beyond has its address rounded in the bytes it keeps.
     let mut off = spill_base + 8 * alloc.spill_slots;
     let mut slot_offsets = vec![];
+    let mut slot_places = vec![];
     for &(size, align) in &lowered.slots {
-        off = off.next_multiple_of(align.clamp(1, 16));
+        let place = overalign::place(size, align, 16);
+        off = off.next_multiple_of(place.align);
         slot_offsets.push(off);
-        off += size;
+        slot_places.push(place);
+        off += place.bytes;
     }
     let save_base = off.next_multiple_of(8);
     let size = (save_base + 8 * saved.len() as u32).next_multiple_of(16);
     // On macOS the saved registers end at x29, whatever the padding.
     let save_base = if darwin { size - 8 * saved.len() as u32 } else { save_base };
-    let frame =
-        Frame { slot_offsets, spill_base, saved, save_base, size, args_at: 16, epilogue: None, fp_based, outgoing };
+    let frame = Frame {
+        slot_offsets,
+        slot_places,
+        spill_base,
+        saved,
+        save_base,
+        size,
+        args_at: 16,
+        epilogue: None,
+        fp_based,
+        outgoing,
+    };
 
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map) = assemble(&lowered.code.blocks, &placement, &frame, None, |asm| {
@@ -160,8 +176,12 @@ fn compile_function_unwind(
             Some(Loc::Mem(dwarf(base) as u16, i32::try_from(off).ok()?))
         }
     });
-    // The slots of the IR, at their place above sp.
+    // The slots of the IR, at their place above sp (not those whose address
+    // is rounded when the program runs).
     map.slots(lowered.slot_values.iter().filter_map(|&(k, v)| {
+        if frame.slot_places[k as usize].round != 0 {
+            return None;
+        }
         let (base, off) = frame.place(FrameRef::Slot(k));
         Some((v, Loc::Mem(dwarf(base) as u16, i32::try_from(off).ok()?)))
     }));

@@ -38,6 +38,7 @@ pub mod lower;
 
 use inst::*;
 use lower::Signatures;
+use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, MachInst, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
@@ -215,11 +216,16 @@ fn compile(
         off -= 8;
         off
     });
+    // r31 is aligned to 16: a slot aligned beyond has its address rounded
+    // in the bytes it keeps.
     let mut slot_offsets = vec![];
+    let mut slot_places = vec![];
     for &(size, align) in &lowered.slots {
-        off -= size as i32;
-        off &= !(slot_align(size, align) as i32 - 1);
+        let place = overalign::place(size, slot_align(size, align), 16);
+        off -= place.bytes as i32;
+        off &= !(place.align as i32 - 1);
         slot_offsets.push(off);
+        slot_places.push(place);
     }
     off &= !7;
     let spill_base = off;
@@ -228,6 +234,7 @@ fn compile(
     let size = ((-off) as u32 + abi.header() + outgoing).next_multiple_of(16);
     let frame = Frame {
         slot_offsets,
+        slot_places,
         spill_base,
         saved,
         size,
@@ -273,8 +280,13 @@ fn compile(
                     }
                 });
                 // The slots of the IR, at their place from the frame pointer.
+                // (Not those whose address is rounded when the program runs.)
                 map.slots(
-                    lowered.slot_values.iter().map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
+                    lowered
+                        .slot_values
+                        .iter()
+                        .filter(|&&(k, _)| frame.slot_places[k as usize].round == 0)
+                        .map(|&(k, v)| (v, Loc::Mem(FP as u16, frame.offset(FrameRef::Slot(k))))),
                 );
                 let arch = if order == ByteOrder::Big { Arch::Ppc64 } else { Arch::Ppc64le };
                 map.frame(arch, &asm.unwind.cfi);

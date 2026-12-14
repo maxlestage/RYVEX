@@ -1,6 +1,7 @@
 //! x86-64 machine instructions, and their encoding.
 
 use ryvex_codegen::layout;
+use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -674,6 +675,9 @@ pub fn three_operand_adds(blocks: &mut [ryvex_codegen::regalloc::VBlock<Inst>]) 
 /// The frame, known once registers are allocated.
 pub struct Frame {
     pub slot_offsets: Vec<i32>,
+    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
+    /// aligned beyond the 16 bytes of rbp has its address rounded.
+    pub slot_places: Vec<Place>,
     pub spill_base: i32,
     /// The registers saved in the frame: the general ones, then the XMM ones
     /// (which only the Windows convention wants saved).
@@ -1150,6 +1154,13 @@ impl Asm {
             Inst::StoreF { double, src, base, off } => {
                 self.rm(Some(Asm::fp(*double)), false, &[0x0f, 0x11], xmm(*src), *base, *off, false)
             }
+            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+                // Rounded in what the frame keeps for it.
+                let Place { round, bias, .. } = frame.slot_places[*i as usize];
+                let off = frame.offset(FrameRef::Slot(*i)) + bias as i32;
+                self.rm(None, true, &[0x8d], *dst, Reg::phys(RBP), off, false);
+                self.alu_imm(Alu::And as u8, Size::Q, *dst, -(round as i32))
+            }
             Inst::LeaFrame { dst, at } => self.rm(None, true, &[0x8d], *dst, Reg::phys(RBP), frame.offset(*at), false),
             Inst::LoadFrame { float, dst, at } => {
                 let off = frame.offset(*at);
@@ -1525,7 +1536,8 @@ mod tests {
 
     fn one(inst: Inst) -> Vec<u8> {
         let mut asm = Asm::new(0);
-        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+        let frame =
+            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
         asm.emit(&inst, &frame, None);
         asm.code
     }
@@ -1566,7 +1578,8 @@ mod tests {
     /// are where the code before puts them.
     #[test]
     fn jumps_off_the_boundaries_of_32_bytes() {
-        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+        let frame =
+            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
         let r = Reg::phys;
         let pair = [Inst::Cmp { s: Size::Q, a: r(R8), b: r(RCX) }, Inst::Jcc { cc: Cc::B, target: 0 }];
         let jump = [Inst::Jmp { target: 0 }];
@@ -1601,7 +1614,8 @@ mod tests {
     /// jump that grows may make another one grow.
     #[test]
     fn short_jumps_where_they_reach() {
-        let frame = Frame { slot_offsets: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+        let frame =
+            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
         // Block 0: `jmp` to block 2 (forward), block 1: `gap` bytes of NOPs,
         // then `jne` back to block 0; block 2: `ret`.
         let write = |gap: usize, long: Vec<bool>| {

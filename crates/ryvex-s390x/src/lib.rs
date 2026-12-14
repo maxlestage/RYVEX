@@ -35,6 +35,7 @@ pub mod lower;
 
 use inst::*;
 use lower::Signatures;
+use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Class, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder};
@@ -149,27 +150,29 @@ fn compile(
     // on the stack, the slots.
     let mut off = SAVE_AREA as u64 + lowered.outgoing as u64;
     let mut slot_offsets = vec![];
-    let mut rounded = vec![];
+    let mut slot_places = vec![];
     let mut realign = false;
     let dynamic = f.uses_dynamic_stack();
     if dynamic {
         // Below the spills, from the frame pointer, which is a multiple of 8.
         let mut below = above as u64;
         for &(size, align) in &lowered.slots {
-            let round = slot_align(align) > 8;
-            below = (below + size as u64 + if round { 8 } else { 0 }).next_multiple_of(8);
+            let place = overalign::place(size, align, 8);
+            below = (below + place.bytes as u64).next_multiple_of(8);
             slot_offsets.push(-(below.min(i32::MAX as u64) as i32));
-            rounded.push(round);
+            slot_places.push(place);
         }
         off += below;
     } else {
+        // From the stack pointer, brought down to a multiple of 16 for a
+        // slot that asks for more than 8 bytes.
         for &(size, align) in &lowered.slots {
-            let align = slot_align(align) as u64;
+            let place = overalign::place(size, align, 16);
             realign |= align > 8;
-            off = off.next_multiple_of(align);
+            off = off.next_multiple_of(place.align as u64);
             slot_offsets.push(off.min(i32::MAX as u64) as i32);
-            rounded.push(false);
-            off += size as u64;
+            slot_places.push(place);
+            off += place.bytes as u64;
         }
         off = off.next_multiple_of(8) + above as u64;
     }
@@ -178,7 +181,7 @@ fn compile(
     let outgoing = lowered.outgoing;
     let frame = Frame {
         slot_offsets,
-        rounded,
+        slot_places,
         dynamic,
         outgoing,
         spill_base,
@@ -222,11 +225,14 @@ fn compile(
                         }
                     }
                 });
-                // The slots of the IR, at their place above the stack pointer.
-                map.slots(lowered.slot_values.iter().filter(|&&(k, _)| !frame.rounded[k as usize]).map(|&(k, v)| {
-                    let (base, off) = frame.place(FrameRef::Slot(k));
-                    (v, Loc::Mem(base as u16, off))
-                }));
+                // The slots of the IR, at their place above the stack pointer
+                // (not those whose address is rounded when the program runs).
+                map.slots(lowered.slot_values.iter().filter(|&&(k, _)| frame.slot_places[k as usize].round == 0).map(
+                    |&(k, v)| {
+                        let (base, off) = frame.place(FrameRef::Slot(k));
+                        (v, Loc::Mem(base as u16, off))
+                    },
+                ));
                 map.frame(Arch::S390x, &asm.cfi);
                 map.report(&f.name, asm.code.len());
                 let mut unwind = Unwind { cfi: std::mem::take(&mut asm.cfi), ..Unwind::of(&prepared.func) };
@@ -296,7 +302,7 @@ pub fn start(main_returns: bool) -> CompiledFunction {
 
 const NO_FRAME: Frame = Frame {
     slot_offsets: vec![],
-    rounded: vec![],
+    slot_places: vec![],
     dynamic: false,
     outgoing: 0,
     spill_base: 0,

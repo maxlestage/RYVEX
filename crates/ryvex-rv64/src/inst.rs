@@ -11,6 +11,7 @@
 //! `f31`. Two integer registers, `t3` and `t4`, are never given by the
 //! allocator: pseudo-instructions and far addresses use them as temporaries.
 
+use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi, Unwind};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -614,6 +615,9 @@ impl MachInst for Inst {
 /// address of the stack pointer at the entry, less `home`.
 pub struct Frame {
     pub slot_offsets: Vec<i32>,
+    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
+    /// aligned beyond the 16 bytes of s0 has its address rounded.
+    pub slot_places: Vec<Place>,
     pub spill_base: i32,
     /// Saved registers, at `s0 - 24 - 8 * i` (ra and s0 are above them).
     pub saved: Vec<u8>,
@@ -1016,6 +1020,14 @@ impl Asm {
             }
             Inst::FStore { double, src, base, off } => {
                 self.store_w(if *double { Width::D } else { Width::S }, r(src), r(base), *off)
+            }
+            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+                // Rounded in what the frame keeps for it: `t3` only.
+                let Place { round, bias, .. } = frame.slot_places[*i as usize];
+                let d = r(dst);
+                self.add_off(d, S0, frame.offset(FrameRef::Slot(*i)) + bias as i32);
+                self.li(AT, -(round as i64));
+                self.alu(AluOp::And, d, d, AT);
             }
             Inst::LeaFrame { dst, at } => self.add_off(r(dst), S0, frame.offset(*at)),
             Inst::StackAlloc { size, align, dst } => {

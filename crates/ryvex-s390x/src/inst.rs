@@ -18,6 +18,7 @@
 //! The processor reads and writes memory at any address: nothing here cares
 //! for alignment, except that the address of a symbol is even.
 
+use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -632,18 +633,20 @@ impl MachInst for Inst {
 /// registers in. What lies above the slots is found from the frame
 /// pointer, the slots and what is below from the stack pointer, which is
 /// brought down to a multiple of 16 when a slot asks for more than the 8
-/// bytes the convention gives.
+/// bytes the convention gives. A slot aligned beyond 16 bytes has its
+/// address rounded when the program runs (see
+/// [`ryvex_codegen::overalign`]).
 ///
 /// A function that moves its stack pointer ([`Inst::StackAlloc`]) has its
-/// slots below the spills, found from the frame pointer; one that asks for
-/// 16 bytes is 8 bytes larger and starts at the first multiple of 16 in it.
+/// slots below the spills, found from the frame pointer, a multiple of 8;
+/// one that asks for more is larger and has its address rounded in it.
 pub struct Frame {
     /// Slots of the IR, from the stack pointer, or from the frame pointer
     /// in a function that moves its stack pointer.
     pub slot_offsets: Vec<i32>,
-    /// In a function that moves its stack pointer, the slots whose address
-    /// is rounded to 16 when the program runs.
-    pub rounded: Vec<bool>,
+    /// The place of each slot: those whose address is rounded when the
+    /// program runs.
+    pub slot_places: Vec<Place>,
     pub dynamic: bool,
     /// The bytes of the outgoing arguments, above the area of the callees.
     pub outgoing: u32,
@@ -675,12 +678,6 @@ impl Frame {
     pub fn saved_float_offset(i: usize) -> i32 {
         -8 * (i as i32 + 1)
     }
-}
-
-/// The alignment of a slot of the IR in the frame: what the IR asks, up to
-/// 16 bytes.
-pub fn slot_align(align: u32) -> u32 {
-    align.clamp(1, 16)
 }
 
 /// The number of a float register in an instruction.
@@ -1108,6 +1105,21 @@ impl Asm {
         self.ri(0xa5, NILL, r, mask as i32)
     }
 
+    /// The address of slot `i`, rounded in the bytes the frame keeps for it,
+    /// into `rd`: `nill` up to 64 KiB, two shifts beyond.
+    fn slot_address(&mut self, rd: u8, frame: &Frame, i: u32) {
+        let Place { round, bias, .. } = frame.slot_places[i as usize];
+        let (base, off) = frame.place(FrameRef::Slot(i));
+        self.lea(rd, base, off + bias as i32);
+        if round <= 1 << 16 {
+            self.and_low(rd, round.wrapping_neg() as u16)
+        } else {
+            let k = round.trailing_zeros() as u8;
+            self.shift(AluOp::Shr, rd, rd, 0, k);
+            self.shift(AluOp::Shl, rd, rd, 0, k)
+        }
+    }
+
     /// `brasl %r14, sym`.
     pub fn call(&mut self, sym: &str) {
         let offset = self.code.len() as u32 + 2;
@@ -1251,17 +1263,15 @@ impl Asm {
             Inst::FStore { double, src, base, off } => {
                 self.store_w(if *double { Width::D } else { Width::S }, r(src), r(base), *off)
             }
-            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.rounded[*i as usize] => {
-                self.lea(r(dst), FP, frame.slot_offsets[*i as usize] + 8);
-                self.and_low(r(dst), 0xfff0)
+            Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
+                self.slot_address(r(dst), frame, *i)
             }
             Inst::LeaFrame { dst, at } => {
                 let (base, off) = frame.place(*at);
                 self.lea(r(dst), base, off)
             }
-            Inst::ZeroSlot { slot, size } if frame.rounded[*slot as usize] => {
-                self.lea(T1, FP, frame.slot_offsets[*slot as usize] + 8);
-                self.and_low(T1, 0xfff0);
+            Inst::ZeroSlot { slot, size } if frame.slot_places[*slot as usize].round != 0 => {
+                self.slot_address(T1, frame, *slot);
                 self.zero(T1, 0, *size)
             }
             Inst::ZeroSlot { slot, size } => {

@@ -31,6 +31,7 @@
 //! aligned address is the one after the branch that skips the bytes, and
 //! runs only when the branch is taken: the one use made here of that place.
 
+use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::CallSite;
 use ryvex_codegen::{CodeReloc, RelocKind};
@@ -714,6 +715,10 @@ impl MachInst for Inst {
 /// of the frame of the caller: the values of the function are below it.
 pub struct Frame {
     pub slot_offsets: Vec<i32>,
+    /// The place of each slot (see [`ryvex_codegen::overalign`]): one
+    /// aligned beyond the 16 bytes of the address of the frame has its
+    /// address rounded.
+    pub slot_places: Vec<Place>,
     pub spill_base: i32,
     pub size: u32,
     /// The bytes above the stack pointer (+ the bias) for the window and
@@ -752,9 +757,10 @@ fn in_doubleword(w: Width, off: i32) -> i32 {
     if w == Width::S { off + 4 } else { off }
 }
 
-/// The alignment of a slot of the IR in the frame: what the IR asks, and at
-/// least what the stores that fill it with zeros want (8 bytes at a time,
-/// then 4, 2 and 1).
+/// The alignment of a slot of the IR: what the IR asks, and at least what
+/// the stores that fill it with zeros want (8 bytes at a time, then 4, 2
+/// and 1). Beyond 16 bytes, its address is rounded when the program runs
+/// (see [`ryvex_codegen::overalign`]).
 pub fn slot_align(size: u32, align: u32) -> u32 {
     let stores = match size {
         8.. => 8,
@@ -762,7 +768,7 @@ pub fn slot_align(size: u32, align: u32) -> u32 {
         2.. => 2,
         _ => 1,
     };
-    align.clamp(stores, 16)
+    align.max(stores)
 }
 
 // Encodings of the formats.
@@ -1405,6 +1411,16 @@ impl Asm {
                     self.store_any(*op, r(src), r(base), *off)
                 }
             }
+            Inst::Slot { dst, slot, size } if frame.slot_places[*slot as usize].round != 0 => {
+                // Zeros in all the bytes the frame keeps for it, its address
+                // rounded in them.
+                let Place { round, bias, .. } = frame.slot_places[*slot as usize];
+                let d = r(dst);
+                self.slot(d, frame.offset(FrameRef::Slot(*slot)), *size + bias);
+                self.add_off(d, d, bias as i32);
+                self.li(AT, -(round as i64));
+                self.alu(AluOp::And, d, d, AT);
+            }
             Inst::Slot { dst, slot, size } => self.slot(r(dst), frame.offset(FrameRef::Slot(*slot)), *size),
             Inst::ArgAddr { dst, at } => self.slot(r(dst), frame.offset(FrameRef::InArg(*at)), 0),
             Inst::LoadFrame { w, dst, at } => {
@@ -1801,8 +1817,14 @@ mod tests {
     /// the one that reaches anywhere.
     #[test]
     fn jumps_grow_to_the_form_that_reaches() {
-        let frame =
-            Frame { slot_offsets: vec![], spill_base: TRANSFER, size: MIN_FRAME, callees: MIN_FRAME, pic: false };
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: TRANSFER,
+            size: MIN_FRAME,
+            callees: MIN_FRAME,
+            pic: false,
+        };
         let far = 9 << 20;
         let branch = Inst::Branch { cond: Cond::Lt, a: Reg::phys(O0), b: Rhs::Imm(0), target: 1 };
         let mut forms = vec![];
