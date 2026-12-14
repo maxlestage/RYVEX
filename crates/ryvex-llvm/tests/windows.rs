@@ -10,7 +10,8 @@
 //! - the programs of the C library (`tests/libc`, one for each header)
 //!   print what C says they must: the text beside each;
 //! - the calling convention between the importer and clang: the two sides
-//!   of `abi/abi.c` and of `abi/int128.c`, and of `tests/linked/vectors.c`
+//!   of `abi/abi.c`, of `abi/int128.c` and of `abi/many_variable.c` (40 and
+//!   100 variable arguments of mixed types), and of `tests/linked/vectors.c`
 //!   (vectors of 8, 16 and 32 bytes as arguments, named and variable, and
 //!   as results in xmm0 and xmm1, for the triples of Microsoft and of
 //!   MinGW), one imported from the IR and the other
@@ -376,6 +377,22 @@ fn the_importer_and_clang_pass_i128_with_the_convention_of_windows() {
         return;
     };
     both_ways(&wine, &c_tests().join("abi/int128.c"), 100, MSVC);
+}
+
+/// Functions with variable arguments given 40 and 100 of them, of mixed
+/// types (`long`, `int`, `double`, structures of 8 and 16 bytes, `long
+/// double`, a `double` there), most on the stack, after named parameters
+/// some of which are on the stack too, between the importer and clang in
+/// both directions (`abi/many_variable.c`): the function reads them from
+/// its arguments on the stack, as many as it was given.
+#[test]
+fn the_importer_and_clang_pass_many_variable_arguments_with_the_convention_of_windows() {
+    let Some(wine) =
+        tools("many variable arguments between the importer and clang", &["clang", "lld-link", "llvm-dlltool"])
+    else {
+        return;
+    };
+    both_ways(&wine, &c_tests().join("abi/many_variable.c"), 51, MSVC);
 }
 
 /// Vectors between the importer and clang, in both directions, for the

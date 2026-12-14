@@ -3,7 +3,9 @@
 //! (`--target ppc64-elfv1`) and for clang's LLVM IR (whose data layout says
 //! ELFv1), and `ryvex cc -c --target powerpc64-linux-gnu`, write objects
 //! that the `ld` of the cross binutils links statically with glibc; the
-//! programs run under qemu-ppc64. RYVEX does not link them itself.
+//! programs run under qemu-ppc64. RYVEX does not link them itself. Among
+//! them, functions with variable arguments given 40 and 100 of them, from
+//! clang's LLVM IR, call and are called by clang's objects.
 //!
 //! The C library, its headers and `binutils-powerpc64-linux-gnu` are those
 //! of Debian's cross packages, under `/usr` or `$RYVEX_CROSS_ROOT/usr`; the
@@ -116,6 +118,20 @@ impl Cross {
     fn run(&self, exe: &Path) -> (String, Option<i32>) {
         let out = Command::new("qemu-ppc64").arg(exe).output().unwrap();
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
+    }
+
+    /// An object of clang for a C file, for the target.
+    fn object(&self, c: &Path, out: &Path, flags: &[&str]) {
+        let built = Command::new(self.clang)
+            .arg(format!("--target={TRIPLE}"))
+            .args(flags)
+            .args(["-O1", "-w", "-c"])
+            .arg(c)
+            .arg("-o")
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "clang: {}", String::from_utf8_lossy(&built.stderr));
     }
 
     /// The text of clang's LLVM IR for a C file, for the target.
@@ -284,5 +300,50 @@ fn c_and_llvm_ir_are_built_as_objects_of_elfv1_for_gnu_ld() {
         let (said, ok) = ryvex(&dir, &args);
         assert!(ok && said.contains("(ppc64-linux)"), "{ll}: {said}");
         assert_eq!(elf_flags(&dir.path("v2.o")), 2, "{ll}");
+    }
+}
+
+/// Functions with variable arguments given 40 and 100 of them, of mixed
+/// types (`long`, `int`, `double`, structures of 8 and 16 bytes, `long
+/// double` as a `double`), most on the stack, after named parameters some
+/// of which are on the stack too: the two sides of `abi/many_variable.c`
+/// of ryvex-c, which call each other, their own side and through pointers.
+/// One side is clang's LLVM IR for ELFv1 built by `ryvex ir build
+/// --object`, the other clang's object, in both orders, then both by
+/// RYVEX: the program prints what it prints with both sides by clang.
+#[test]
+fn many_variable_arguments_of_llvm_ir_for_elfv1() {
+    let dir = TempDir::new("elfv1-many");
+    let Some(cross) = Cross::find(&dir) else { return };
+    let abi = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/abi");
+    cross.object(&abi.join("bare_support.c"), &dir.path("support.o"), &[]);
+    let sides: [&[&str]; 2] = [&["-DSIDE_A", "-DWIDE=double"], &["-DWIDE=double"]];
+    let mut by_clang = vec![];
+    let mut by_ryvex = vec![];
+    for (i, defines) in sides.iter().enumerate() {
+        let object = dir.path(&format!("{i}.clang.o"));
+        cross.object(&abi.join("many_variable.c"), &object, defines);
+        by_clang.push(object);
+        let ll = format!("{i}.ll");
+        cross.llvm_ir(&abi.join("many_variable.c"), &dir.path(&ll), defines);
+        let built = format!("{i}.ryvex.o");
+        let (said, ok) = ryvex(&dir, &["ir", "build", &ll, "--object", "-o", &built]);
+        assert!(ok && said.contains("(ppc64-elfv1-linux)"), "{said}");
+        by_ryvex.push(dir.path(&built));
+    }
+    let support = dir.path("support.o");
+    let run = |a: &Path, b: &Path, name: &str| {
+        let exe = dir.path(name);
+        cross.link(&[&support, a, b], &exe);
+        cross.run(&exe)
+    };
+    let want = run(&by_clang[0], &by_clang[1], "cc");
+    let lines = want.0.lines().count();
+    assert!(lines >= 52, "{lines} lines: {want:?}");
+    assert_eq!(want.1, Some((lines % 100 + 1) as i32));
+    for (a, b) in [(true, false), (false, true), (true, true)] {
+        let pick = |ryvex: bool, side: usize| if ryvex { &by_ryvex[side] } else { &by_clang[side] };
+        let name = format!("{}{}", if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+        assert_eq!(run(pick(a, 0), pick(b, 1), &name), want, "{name}: side A by RYVEX: {a}, side B by RYVEX: {b}");
     }
 }

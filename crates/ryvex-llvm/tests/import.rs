@@ -577,3 +577,82 @@ fn an_i128_argument_of_sparc64_is_aligned_as_its_data_layout_says() {
         assert_eq!(args, [3 + padded as usize, 4 + padded as usize], "{layout}");
     }
 }
+
+/// A function with variable arguments reads as many as it is given, past
+/// the registers: those of the registers saved right below its arguments
+/// on the stack, which it finds from their address (`stackargs`), with no
+/// word of the stack among its parameters. For the targets whose `va_list`
+/// is a pointer, with integers of the size of a word. The interpreter takes
+/// the values of a call in order and puts those past the parameters at
+/// that address: it runs the program where the call gives the registers in
+/// the order of the parameters (the conventions of positions, RISC-V 32 and
+/// ARMv7); the tests of `programs.rs` run the others.
+#[test]
+fn a_variadic_function_reads_as_many_arguments_as_it_is_given() {
+    for (arch, word, run) in [
+        (Arch::Riscv64, "i64", false),
+        (Arch::Loongarch64, "i64", false),
+        (Arch::Ppc64le, "i64", true),
+        (Arch::Ppc64, "i64", true),
+        (Arch::Mips64el, "i64", true),
+        (Arch::Mips64, "i64", true),
+        (Arch::Sparc64, "i64", true),
+        (Arch::I686, "i32", false),
+        (Arch::Riscv32, "i32", true),
+        (Arch::Armv7, "i32", true),
+    ] {
+        let n: u64 = 45;
+        let args: Vec<String> = (1..=n).map(|i| format!("{word} {}", i * 3 - 1)).collect();
+        let text = format!(
+            r#"
+declare void @llvm.va_start(ptr)
+declare void @llvm.va_end(ptr)
+
+define {word} @sum(i32 %n, ...) {{
+entry:
+  %ap = alloca ptr
+  call void @llvm.va_start(ptr %ap)
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i1, %body ]
+  %s = phi {word} [ 0, %entry ], [ %s1, %body ]
+  %more = icmp slt i32 %i, %n
+  br i1 %more, label %body, label %done
+body:
+  %x = va_arg ptr %ap, {word}
+  %k = add {word} %s, 7
+  %t = mul {word} %k, 3
+  %s1 = add {word} %t, %x
+  %i1 = add i32 %i, 1
+  br label %loop
+done:
+  call void @llvm.va_end(ptr %ap)
+  ret {word} %s
+}}
+
+define i32 @main() {{
+  %r = call {word} (i32, ...) @sum(i32 {n}, {args})
+  %c = trunc {word} %r to i32
+  ret i32 %c
+}}
+"#,
+            args = args.join(", ")
+        );
+        let m = ryvex_llvm::import(&text, arch).unwrap_or_else(|e| panic!("{}: {e}", arch.name()));
+        verify::module(&m).unwrap_or_else(|e| panic!("{}: {e}", arch.name()));
+        let sum = m.function("sum").unwrap();
+        // Its registers, of integers and of floats, and none of the stack.
+        assert!(sum.params.len() <= 16, "{}: {} parameters", arch.name(), sum.params.len());
+        assert!(sum.stack_args().is_some(), "{}: no stackargs", arch.name());
+        if !run {
+            continue;
+        }
+        let mut want: u64 = 0;
+        for i in 1..=n {
+            want = want.wrapping_add(7).wrapping_mul(3).wrapping_add(i * 3 - 1);
+        }
+        let out = interp::run_in(arch.byte_order(), &m, "main", &[], 1_000_000)
+            .unwrap_or_else(|e| panic!("{}: {e}", arch.name()));
+        assert_eq!(out.code as u32, want as u32, "{}", arch.name());
+    }
+}

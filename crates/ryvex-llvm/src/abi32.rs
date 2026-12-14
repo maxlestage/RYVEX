@@ -11,8 +11,8 @@
 //!   is the bytes of `T` in words. The address of a `sret` result is the
 //!   first argument, which the callee takes off the stack itself (the
 //!   `sret` flag of the IR), and gives back in eax. A function with variable
-//!   arguments receives the first 256 bytes of them, after its named
-//!   parameters: `va_list` is a pointer that walks the words of the stack.
+//!   arguments reads them after its named parameters, as many as it was
+//!   given: `va_list` is a pointer that walks the words of the stack.
 //!   `inreg` (the `regparm` of GCC) is refused.
 //! - **RISC-V 32.** Integers in a0 to a7, floats in fa0 to fa7 then in the
 //!   integer registers left, then the stack, an `i64` or a `double` in two
@@ -21,7 +21,7 @@
 //!   as its bits; one of 8 bytes aligned to 8 takes an even pair of
 //!   registers, after a value that fills an odd one. A function with
 //!   variable arguments receives the integer registers its named
-//!   parameters leave and 128 bytes of the stack.
+//!   parameters leave, then reads the stack.
 //! - **ARMv7.** Integers in r0 to r3, an `i64` in an even pair, never split,
 //!   then the stack in words of 4 bytes (8 at a multiple of 8 for an `i64`
 //!   or a `double`); a `float` in the lowest free of s0 to s15, a `double`
@@ -38,14 +38,17 @@
 //!   where LLVM does. A function with variable arguments, and every call
 //!   of one, follows the base standard: no float register, a float as its
 //!   bits, an array element by element; such a function receives the core
-//!   registers its named parameters leave and 256 bytes of the stack. A
+//!   registers its named parameters leave, then reads the stack. A
 //!   homogeneous aggregate of `float`s is returned in s0 to s3, which the
 //!   backend returns two by two as `double`s ([`RetForm::FloatPairs`]).
 //!
-//! On the three, `va_list` is a pointer, and the variable arguments a
-//! function receives are kept in a slot of its frame in the order and at
-//! the alignment they have in memory, where the `va_arg` clang writes
-//! looks for them.
+//! On the three, `va_list` is a pointer, and a function with variable
+//! arguments saves the words of the registers it receives right below its
+//! arguments on the stack ([`ryvex_ir::Inst::StackArgs`]), where the
+//! convention keeps room for them or the backend does: the variable
+//! arguments are then one area, in the order and at the alignment they
+//! have in memory, where the `va_arg` clang writes looks for them, as many
+//! as a caller gives.
 
 use crate::Error;
 use crate::abi::{Abi, Pass, Placed, RetForm, bits_of, widened};
@@ -55,12 +58,6 @@ use ryvex_ir::Type;
 
 fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
     Err(Error::new(0, msg))
-}
-
-/// The words of 4 bytes of the stack a function with variable arguments
-/// receives after its named parameters: 256 bytes, 128 on RISC-V 32.
-pub fn va_stack_words(abi: Abi) -> usize {
-    if abi == Abi::Ilp32d { 32 } else { 64 }
 }
 
 /// What a type the targets of 32 bits do not pass is refused for.
@@ -146,7 +143,8 @@ pub fn ret_form(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, base: bool) -> Result
 /// a function: `types` and `passes` are those of the arguments, of which
 /// `named` are not variable. `base`: the function has variable arguments,
 /// on ARMv7. `variadic`: the definition of a function with variable
-/// arguments, which receives the words of [`Placed::va_words`].
+/// arguments, which receives the words of [`Placed::va_words`] and finds
+/// the others from [`Placed::va_start`].
 pub fn place(
     lay: &Layout,
     types: &[&Ty],
@@ -185,11 +183,7 @@ fn place_i386(passes: &[Pass], variadic: bool) -> Placed {
         }
     }
     if variadic {
-        placed.va_offset = off;
-        for _ in 0..va_stack_words(Abi::I386) {
-            placed.va_words.push(placed.types.len());
-            placed.types.push(Type::I32);
-        }
+        placed.va_start = off as i64;
     }
     placed
 }
@@ -244,12 +238,10 @@ fn place_ilp32d(lay: &Layout, types: &[&Ty], passes: &[Pass], named: usize, vari
         }
     }
     if variadic {
-        placed.va_offset = 4 * at.ni + at.stack;
+        // The integer registers left, saved right below the stack, which
+        // the named parameters reach only once they are all taken.
+        placed.va_start = (4 * at.ni + at.stack) as i64 - 32;
         for _ in at.ni..8 {
-            placed.va_words.push(placed.types.len());
-            placed.types.push(Type::I32);
-        }
-        for _ in 0..va_stack_words(Abi::Ilp32d) {
             placed.va_words.push(placed.types.len());
             placed.types.push(Type::I32);
         }
@@ -486,16 +478,15 @@ fn place_arm(lay: &Layout, types: &[&Ty], passes: &[Pass], base: bool, variadic:
         values.extend(pass.pieces().into_iter().map(|p| p.ty).zip(locs));
     }
     let pieces = values.len();
-    let mut va_offset = 0;
+    let mut va_start = 0;
     if variadic {
-        // The core registers left, then the words of the stack.
-        va_offset = 4 * at.ncrn as u64 + at.nsaa as u64;
+        // The core registers left, saved right below the stack, which the
+        // named parameters reach only once they are all taken.
+        va_start = i64::from(4 * at.ncrn + at.nsaa) - 16;
         values.extend((at.ncrn..4).map(|r| (Type::I32, Loc::Core(r))));
-        let stack = at.nsaa;
-        values.extend((0..va_stack_words(Abi::AapcsVfp) as u32).map(|j| (Type::I32, Loc::Stack(stack + 4 * j))));
     }
     let mut placed = arm_order(&values);
     placed.va_words = placed.order.split_off(pieces);
-    placed.va_offset = va_offset;
+    placed.va_start = va_start;
     Ok(placed)
 }

@@ -2,7 +2,8 @@
 //! none): what is built for macOS here is linked, never run. The tests check:
 //!
 //! - the calling convention of Apple Silicon at work: the two sides of
-//!   `abi.c` (the file the tests of ryvex-c use), one imported from the IR
+//!   `abi.c` and of `many_variable.c` (40 and 100 variable arguments of
+//!   mixed types; files of the tests of ryvex-c), one imported from the IR
 //!   clang writes for `arm64-apple-macos` and compiled by RYVEX for macOS,
 //!   the other compiled by clang for macOS, in the four combinations, call
 //!   each other in an ELF file linked by RYVEX that runs under
@@ -99,8 +100,9 @@ fn without_table(code: &mut [u8], at: usize, what: &str) {
 }
 
 /// The code of a Mach-O object of clang as an object of RYVEX, for RYVEX's
-/// own linker. The code must only name symbols: in calls, and to take the
-/// address of a function.
+/// own linker. The code must only name symbols: in calls, to take the
+/// address of a function, and to read a constant of its own (`__const`),
+/// whose bytes are kept.
 fn from_clang(file: &[u8]) -> Object {
     let info = macho::read(file).unwrap();
     let index = info.sections.iter().position(|s| s.name == "__text").unwrap();
@@ -139,7 +141,29 @@ fn from_clang(file: &[u8]) -> Object {
         let linkage = if s.is_external() { Linkage::Export } else { Linkage::Local };
         functions.push(CompiledFunction { name, linkage, code, relocs, align: 4 });
     }
-    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data: vec![] }
+    let mut data = vec![];
+    if let Some(index) = info.sections.iter().position(|s| s.name == "__const" && s.segment == "__TEXT") {
+        let section = &info.sections[index];
+        assert!(section.relocs.is_empty(), "constants with addresses in them: {:?}", section.relocs);
+        let bytes = info.contents(file, section);
+        let mut symbols: Vec<_> =
+            info.symbols.iter().filter(|s| s.section as usize == index + 1 && s.name.starts_with('_')).collect();
+        symbols.sort_by_key(|s| s.value);
+        let ends = symbols.iter().skip(1).map(|s| s.value).chain([section.addr + section.size]);
+        for (s, end) in symbols.iter().zip(ends) {
+            data.push(ryvex_ir::Data {
+                name: s.name[1..].to_string(),
+                linkage: if s.is_external() { Linkage::Export } else { Linkage::Local },
+                writable: false,
+                align: section.align,
+                bytes: bytes[(s.value - section.addr) as usize..(end - section.addr) as usize].to_vec(),
+                zeros: 0,
+                section: None,
+                relocs: vec![],
+            });
+        }
+    }
+    Object { arch: Arch::Aarch64, os: Os::Macos, functions, data }
 }
 
 /// An object of RYVEX for macOS without its reads of the global offset
@@ -232,8 +256,38 @@ fn the_importer_and_clang_call_each_other_with_the_convention_of_macos() {
     if !have("clang") || !have(QEMU) {
         return;
     }
-    let dir = TempDir::new("llvm-abi");
-    let abi = c_tests().join("abi/abi.c");
+    // The functions with variable arguments of the other side were named.
+    let told = both_ways("abi.c", 600);
+    assert!(told >= 6, "{told} functions with variable arguments");
+}
+
+/// Functions with variable arguments given 40 and 100 of them, of mixed
+/// types (`long`, `int`, `double`, structures of 8 and 16 bytes, `long
+/// double`, a `double` on Apple Silicon), all on the stack, after named
+/// parameters some of which are on the stack too, each of its own size
+/// there: the two sides of `abi/many_variable.c`, which call each other,
+/// their own side and through pointers, between the importer and clang in
+/// both directions. The code is the one generated for macOS; it runs on
+/// Linux, under qemu.
+#[test]
+fn the_importer_and_clang_pass_many_variable_arguments_with_the_convention_of_macos() {
+    if !have("clang") || !have(QEMU) {
+        return;
+    }
+    let told = both_ways("many_variable.c", 51);
+    assert!(told >= 3, "{told} functions with variable arguments");
+}
+
+/// The two sides of `abi/{file}` of ryvex-c, one imported from the IR clang
+/// writes for macOS and compiled by RYVEX for macOS, the other compiled by
+/// clang for macOS, in the four combinations, with the program around them
+/// by ryvex-c, run on Linux under qemu: what each prints, more than `least`
+/// lines, must be the same. The number of functions with variable
+/// arguments of other modules the importer named to the backend.
+fn both_ways(file: &str, least: usize) -> usize {
+    let stem = file.trim_end_matches(".c");
+    let dir = TempDir::new(&format!("llvm-{stem}"));
+    let abi = c_tests().join("abi").join(file);
     let sides = [&["-DSIDE_A"][..], &[]];
     let code = ["-O1", "-ffreestanding", "-fno-jump-tables", "-c"];
     let by_clang: Vec<Object> = (0..2)
@@ -245,9 +299,10 @@ fn the_importer_and_clang_call_each_other_with_the_convention_of_macos() {
         for_elf(object(&c.module, &c.variadic, Arch::Aarch64))
     };
     // Both sides by clang: what the others must print.
-    let (wanted, status) = run_on_linux("llvm-abi-clang", vec![around(), by_clang[0].clone(), by_clang[1].clone()]);
+    let (wanted, status) =
+        run_on_linux(&format!("llvm-{stem}-clang"), vec![around(), by_clang[0].clone(), by_clang[1].clone()]);
     let lines = wanted.lines().count();
-    assert!(lines > 600, "{lines} lines:\n{wanted}");
+    assert!(lines > least, "{file}: {lines} lines:\n{wanted}");
     assert_eq!(status, Some((lines % 100 + 1) as i32));
     let mut told = 0;
     for (level, optimize) in [("-O0", false), ("-O2", false), ("-O2", true)] {
@@ -262,8 +317,12 @@ fn the_importer_and_clang_call_each_other_with_the_convention_of_macos() {
             .collect();
         for (a, b) in [(true, false), (false, true), (true, true)] {
             let pick = |ryvex: bool, side: usize| if ryvex { by_ryvex[side].clone() } else { by_clang[side].clone() };
-            let name =
-                format!("llvm-abi{level}{}-{}{}", optimize as u8, if a { 'r' } else { 'c' }, if b { 'r' } else { 'c' });
+            let name = format!(
+                "llvm-{stem}{level}{}-{}{}",
+                optimize as u8,
+                if a { 'r' } else { 'c' },
+                if b { 'r' } else { 'c' }
+            );
             let (got, code) = run_on_linux(&name, vec![around(), pick(a, 0), pick(b, 1)]);
             let who = |ryvex: bool| if ryvex { "RYVEX" } else { "clang" };
             assert!(
@@ -275,8 +334,7 @@ fn the_importer_and_clang_call_each_other_with_the_convention_of_macos() {
             );
         }
     }
-    // The functions with variable arguments of the other side were named.
-    assert!(told >= 6, "{told} functions with variable arguments");
+    told
 }
 
 /// Integers of 128 bits, which start at an even register or at a multiple

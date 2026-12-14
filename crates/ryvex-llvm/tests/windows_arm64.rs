@@ -2,8 +2,9 @@
 //! of MinGW). No machine runs it here, and wine runs no ARM64 code, so:
 //!
 //! - the calling convention between the importer and clang is executed
-//!   under qemu, on Linux: the two sides of `abi/abi.c` and of
-//!   `abi/registers.c` of the tests of ryvex-c, one imported from the IR
+//!   under qemu, on Linux: the two sides of `abi/abi.c`, of
+//!   `abi/registers.c` and of `abi/many_variable.c` (40 and 100 variable
+//!   arguments of mixed types) of the tests of ryvex-c, one imported from the IR
 //!   clang writes for `aarch64-pc-windows-msvc` (at -O0, and at -O2 with the
 //!   optimizer of RYVEX) and the other compiled by clang for the same
 //!   triple, in the four combinations. The code of each is that of Windows;
@@ -165,13 +166,18 @@ fn as_elf(mut obj: Object) -> Vec<u8> {
 
 /// The assembly clang writes for Windows on ARM64, for an assembler of
 /// Linux: the instructions are the same, the directives that describe
-/// symbols for COFF and the sections of debugging are left out.
+/// symbols for COFF and the sections of debugging are left out, and the
+/// constants of `.rdata` go to `.rodata`.
 fn assembly_for_linux(text: &str) -> String {
     let mut out = String::new();
     for line in text.lines() {
         let t = line.trim_start();
         if t.starts_with(".section") && t.contains("debug$") {
             break;
+        }
+        if t.starts_with(".section") && t.contains(".rdata") {
+            out.push_str("\t.section\t.rodata,\"a\"\n");
+            continue;
         }
         let coff = [".def", ".scl", ".type", ".endef", ".addrsig", ".seh_"].iter().any(|d| t.starts_with(d));
         // The symbol that tells the linker of Windows what the object has.
@@ -424,6 +430,20 @@ fn the_importer_and_clang_call_each_other_on_windows_on_arm64() {
     eprintln!("{checks} checks, each in both directions at -O0 and -O2");
 }
 
+/// Functions with variable arguments given 40 and 100 of them, of mixed
+/// types, most on the stack, after named parameters some of which are on
+/// the stack too (`abi/many_variable.c`): the function saves x0 to x7
+/// right below its arguments on the stack and reads as many as it was
+/// given.
+#[test]
+fn the_importer_and_clang_pass_many_variable_arguments_on_windows_on_arm64() {
+    if !tools("many variable arguments between the importer and clang", &["clang", "ld.lld", "qemu-aarch64"]) {
+        return;
+    }
+    let checks = both_ways(&c_tests().join("abi/many_variable.c"), 52);
+    eprintln!("{checks} checks of many variable arguments, each in both directions at -O0 and -O2");
+}
+
 /// More of the functions with variable arguments, as clang writes them for
 /// Windows on ARM64: `__int128`s (at an even register, or at a multiple of
 /// 16 bytes of the stack, where clang's `va_arg` finds them too), named
@@ -674,7 +694,7 @@ fn calls(m: &Module, function: &str, callee: &str) -> Vec<Vec<Type>> {
 /// What the IR of a function with variable arguments becomes: every
 /// argument of a call to one in an integer, floats as their bits; such a
 /// function takes its named floats so, and its variable arguments in the
-/// registers left and the words of the stack. The address of a large
+/// registers left, then reads those of the stack. The address of a large
 /// result stays the `sret` argument, in x8; an `inreg` one is a pointer
 /// like the others.
 #[test]
@@ -703,9 +723,11 @@ define void @caller(ptr %s, double %d, float %f) {
     let ints = |n: usize| -> Vec<Type> { vec![Type::I64; n] };
     assert_eq!(calls(&m, "caller", "printf"), [[vec![Type::Ptr], ints(1), vec![Type::I32], ints(2)].concat()]);
     assert_eq!(calls(&m, "caller", "take"), [[vec![Type::I32], ints(4)].concat()]);
-    // A named double in x0, then x1 to x7 and 16 words of the stack.
+    // A named double in x0, then x1 to x7, saved right below the words of
+    // the stack, which it reads from their address.
     let named = m.function("named").unwrap();
-    assert_eq!(named.params, ints(8 + 16));
+    assert_eq!(named.params, ints(8));
+    assert_eq!(named.stack_args(), Some(56));
     let f = m.function("caller").unwrap();
     let sret: Vec<bool> = f
         .insts

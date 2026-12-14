@@ -164,7 +164,7 @@
 //! IR), an empty one too; an empty argument takes no room. Variable
 //! arguments are passed as named ones are; `va_list` is a pointer that
 //! walks the words of the stack. A function with variable arguments
-//! receives the first 256 bytes of them.
+//! reads as many of them as its caller gives.
 //!
 //! **RISC-V 32 (ILP32D).** Integers in a0 to a7, floats in fa0 to fa7, then
 //! in the integer registers left (a `double` in two), then the stack, in
@@ -178,8 +178,8 @@
 //! in a0. Variable arguments are integers, floats as their bits; one of 8
 //! bytes aligned to 8 takes an even pair of registers, or 8 bytes of the
 //! stack at a multiple of 8. `va_list` is a pointer: a function with
-//! variable arguments receives the integer registers its named parameters
-//! leave and 128 bytes of the stack. What is left out is that of RISC-V 64:
+//! variable arguments saves the integer registers its named parameters
+//! leave below its arguments on the stack, and reads them all. What is left out is that of RISC-V 64:
 //! an aggregate aligned to more than 8 bytes passed by value, a structure
 //! of a float and a bit-field.
 //!
@@ -200,8 +200,9 @@
 //! most 4 bytes in r0, a larger one in memory through the address in r0. A
 //! function with variable arguments follows the base standard, its named
 //! arguments and its result too: no float register, floats as their bits.
-//! `va_list` is a pointer: such a function receives the core registers its
-//! named parameters leave and 256 bytes of the stack. `char` is unsigned.
+//! `va_list` is a pointer: such a function saves the core registers its
+//! named parameters leave below its arguments on the stack, and reads them
+//! all. `char` is unsigned.
 //! What is left out is an aggregate aligned to more than 8 bytes passed by
 //! value.
 //!

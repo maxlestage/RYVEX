@@ -267,6 +267,12 @@ fn signature(lay: &Layout, f: &llvm::Function) -> Result<Sig, Error> {
         return err("a variadic function with a structure of floats among its named parameters (PowerPC64)");
     }
     let placed = abi::place(abi, &pieces, defined, sret);
+    // The variable arguments would come in the registers left, then on the
+    // stack past the bytes: not one area. clang passes such a structure by
+    // its address on RISC-V.
+    if defined && !placed.va_words.is_empty() && pieces.iter().any(|p| p.stack) {
+        return err("a variadic function with a `byval` parameter on the stack and integer registers left (RISC-V)");
+    }
     let sret_ret = abi.returns_sret() && f.ret == Ty::Void && f.params.iter().any(|p| p.attrs.sret.is_some());
     let ret_form = abi::ret_form(lay, &f.ret, &f.ret_attrs)?;
     let (ret, extra) = if sret_ret { (Some(Type::Ptr), vec![]) } else { abi::results(lay, &f.ret, ret_form)? };
@@ -524,18 +530,20 @@ fn run_ctors(m: &mut Module, ctors: Vec<String>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The area a variadic function keeps its register and stack arguments in,
-/// for `va_start`.
+/// Where a variadic function keeps its register arguments, and finds those
+/// of the stack, for `va_start`.
 struct VaArea {
     /// Integer and float registers taken by the fixed parameters.
     gp_used: usize,
     fp_used: usize,
     /// x86-64: the register save area; AArch64: the general registers;
-    /// RISC-V: the registers followed by the stack words.
+    /// s390x: the register save area; where `va_list` is a pointer, the
+    /// first variable argument, those of the registers right below those
+    /// of the stack.
     regs: Value,
     /// AArch64: the vector registers.
     vregs: Option<Value>,
-    /// x86-64 and AArch64: the words of the stack.
+    /// x86-64, AArch64 and s390x: the variable arguments on the stack.
     stack: Option<Value>,
 }
 
@@ -1190,7 +1198,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             self.cx.dynamic_allocas.set(true);
         }
         if lf.varargs {
-            self.va_area(&sig.placed, &params, sig.settled, sig.sret)?;
+            self.va_area(&sig.placed, &params, sig.settled)?;
         }
         // The blocks, in reverse postorder.
         let index: HashMap<&str, usize> = lf.blocks.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
@@ -1338,14 +1346,11 @@ impl<'a, 'm> Fx<'a, 'm> {
         Ok(())
     }
 
-    /// Keeps the arguments of a variadic function where `va_start` finds them.
-    /// With `sret`, the first parameter is the address of the result, in x8.
-    fn va_area(&mut self, placed: &Placed, params: &[Value], settled: abi::Settled, sret: bool) -> Result<(), Error> {
+    /// Keeps the arguments of a variadic function where `va_start` finds
+    /// them: those of the registers it received, and the address of those
+    /// on the stack ([`Inst::StackArgs`]), as many as its caller gave.
+    fn va_area(&mut self, placed: &Placed, params: &[Value], settled: abi::Settled) -> Result<(), Error> {
         let closed = settled.closed;
-        // On AArch64, whether the variable arguments on the stack start 8
-        // bytes past a multiple of 16: where a value aligned on 16 bytes is
-        // looked for depends on it.
-        let odd_stack = settled.stack.next_multiple_of(8) % 16 == 8;
         let pads: Vec<usize> = placed.pads.iter().map(|p| p.0).collect();
         let used = |regs: &[usize], closed: bool| match closed {
             true => regs.len(),
@@ -1353,7 +1358,25 @@ impl<'a, 'm> Fx<'a, 'm> {
         };
         let gp_used = used(&placed.int_regs, closed[0]);
         let fp_used = used(&placed.float_regs, closed[1]);
-        let words = placed.va_words.len() as u64;
+        if self.cx.abi.va_list_is_pointer() {
+            // The words of the registers left to the variable arguments,
+            // saved right below those on the stack, at the address each
+            // has in the arguments as memory has them: one area, which
+            // `va_list` walks, where a value aligned on 8 or 16 bytes is
+            // aligned too.
+            let word = self.lay().ptr_bytes as i64;
+            let below = if placed.va_words.is_empty() { 0 } else { (-placed.va_start).max(0) as u32 };
+            let args = self.push(Inst::StackArgs(below), Some(Type::Ptr));
+            for (k, &i) in placed.va_words.iter().enumerate() {
+                self.store(params[i], args, placed.va_start + word * k as i64);
+            }
+            let regs = self.ptr_add_k(args, placed.va_start);
+            self.va = Some(VaArea { gp_used: 0, fp_used: 0, regs, vregs: None, stack: None });
+            return Ok(());
+        }
+        // The variable arguments on the stack, past the named parameters.
+        let args = self.push(Inst::StackArgs(0), Some(Type::Ptr));
+        let stack = Some(self.ptr_add_k(args, placed.va_start));
         let area = match self.cx.abi {
             Abi::SysV => {
                 let regs = self.slot(176, 16)?;
@@ -1363,11 +1386,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 for (k, &i) in placed.float_regs.iter().enumerate() {
                     self.store(params[i], regs, 48 + 16 * k as i64);
                 }
-                let stack = self.slot(8 * words, 16)?;
-                for (k, &i) in placed.va_words.iter().enumerate() {
-                    self.store(params[i], stack, 8 * k as i64);
-                }
-                VaArea { gp_used, fp_used, regs, vregs: None, stack: Some(stack) }
+                VaArea { gp_used, fp_used, regs, vregs: None, stack }
             }
             Abi::Aapcs64 => {
                 let regs = self.slot(64, 16)?;
@@ -1378,12 +1397,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                 for (k, &i) in placed.float_regs.iter().enumerate() {
                     self.store(params[i], vregs, 16 * k as i64);
                 }
-                let area = self.slot(8 * (words + odd_stack as u64), 16)?;
-                let stack = if odd_stack { self.ptr_add_k(area, 8) } else { area };
-                for (k, &i) in placed.va_words.iter().enumerate() {
-                    self.store(params[i], stack, 8 * k as i64);
-                }
-                VaArea { gp_used, fp_used, regs, vregs: Some(vregs), stack: Some(stack) }
+                VaArea { gp_used, fp_used, regs, vregs: Some(vregs), stack }
             }
             // The registers where the `va_list` of s390x looks for them, in
             // the area a function of C saves them in: r2 to r6 from its
@@ -1396,53 +1410,9 @@ impl<'a, 'm> Fx<'a, 'm> {
                 for (k, &i) in placed.float_regs.iter().enumerate() {
                     self.store(params[i], regs, 128 + 8 * k as i64);
                 }
-                let stack = self.slot(8 * words, 8)?;
-                for (k, &i) in placed.va_words.iter().enumerate() {
-                    self.store(params[i], stack, 8 * k as i64);
-                }
-                VaArea { gp_used, fp_used, regs, vregs: None, stack: Some(stack) }
+                VaArea { gp_used, fp_used, regs, vregs: None, stack }
             }
-            // The words that follow the named parameters, in order: each
-            // at the address its place would have in memory, a multiple of
-            // 16 for an even place, where a value aligned on 16 bytes is
-            // looked for.
-            Abi::Win64 | Abi::WinA64 | Abi::Apple64 | Abi::Elfv2 | Abi::N64 | Abi::V9 => {
-                let named = placed.types.len() - placed.va_words.len();
-                let odd = match self.cx.abi {
-                    Abi::Apple64 => odd_stack,
-                    // x0 to x7 lie right below the words of the stack.
-                    Abi::WinA64 => (named - sret as usize) % 2 == 1,
-                    abi => abi.positions().is_some() && named % 2 == 1,
-                };
-                let area = self.slot(8 * (words + odd as u64), 16)?;
-                let regs = if odd { self.ptr_add_k(area, 8) } else { area };
-                for (k, &i) in placed.va_words.iter().enumerate() {
-                    self.store(params[i], regs, 8 * k as i64);
-                }
-                VaArea { gp_used: 0, fp_used: 0, regs, vregs: None, stack: None }
-            }
-            // The words the function receives, at the place each has in
-            // the arguments as memory has them (registers then stack), so
-            // that a value aligned on 8 bytes is aligned here too.
-            Abi::I386 | Abi::Ilp32d | Abi::AapcsVfp => {
-                let at = placed.va_offset;
-                let area = self.slot(at + 4 * words, 16)?;
-                for (k, &i) in placed.va_words.iter().enumerate() {
-                    self.store(params[i], area, (at + 4 * k as u64) as i64);
-                }
-                let regs = self.ptr_add_k(area, at as i64);
-                VaArea { gp_used: 0, fp_used: 0, regs, vregs: None, stack: None }
-            }
-            Abi::Lp64d | Abi::La64 => {
-                let regs = self.slot(64 + 8 * words, 16)?;
-                for (k, &i) in placed.int_regs.iter().enumerate() {
-                    self.store(params[i], regs, 8 * k as i64);
-                }
-                for (k, &i) in placed.va_words.iter().enumerate() {
-                    self.store(params[i], regs, 64 + 8 * k as i64);
-                }
-                VaArea { gp_used, fp_used, regs, vregs: None, stack: None }
-            }
+            abi => unreachable!("`va_list` is a pointer on {abi:?}"),
         };
         self.va = Some(area);
         Ok(())

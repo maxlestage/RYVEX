@@ -62,10 +62,6 @@ use crate::llvm::{ParamAttrs, Ty};
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{ByteOrder, Type};
 
-/// Words of stack arguments a variadic function copies into its `va_list`:
-/// the variadic arguments passed on the stack, at most.
-pub const VA_STACK_WORDS: usize = 16;
-
 /// The calling convention a front-end lowered a module for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Abi {
@@ -605,7 +601,7 @@ pub fn settle(lay: &Layout, types: &[&Ty], passes: &mut [Pass], sret: bool) -> R
         }
         on_stack(&mut stack, &landed);
     }
-    Ok(Settled { closed, stack })
+    Ok(Settled { closed })
 }
 
 /// What [`settle`] tells of the arguments of AArch64.
@@ -614,8 +610,6 @@ pub struct Settled {
     /// Whether the registers left were closed, those of integers and those
     /// of floats: the variable arguments do not come in them then.
     pub closed: [bool; 2],
-    /// The bytes of the stack the arguments take.
-    pub stack: u64,
 }
 
 /// Starts the values that the convention aligns on 16 bytes at an even
@@ -678,18 +672,25 @@ pub struct Placed {
     /// in each float register, in the order of the registers.
     pub int_regs: Vec<usize>,
     pub float_regs: Vec<usize>,
-    /// For a variadic function: the words of the stack after the fixed
-    /// parameters; where each argument has a position, the words of the
-    /// positions after them, in registers first.
+    /// For a variadic function: the words of the registers the named
+    /// parameters leave to the variable arguments, where `va_list` is a
+    /// pointer: the positions after them in the registers where each
+    /// argument has a position, the integer registers left elsewhere.
     pub va_words: Vec<usize>,
-    /// The targets of 32 bits ([`crate::abi32`]): where the first of the
-    /// `va_words` lies, in bytes from the start of the arguments as memory
-    /// has them (the registers of arguments first, then the stack).
-    pub va_offset: u64,
+    /// For a variadic function: where its variable arguments start, in
+    /// bytes from its arguments on the stack ([`ryvex_ir::Inst::StackArgs`]):
+    /// past the named parameters there, or, where the variable arguments
+    /// may come in registers (`va_words`), at the first of those, which the
+    /// function saves right below its arguments on the stack, so that a
+    /// `va_list` that is a pointer walks them all as one area, as many as
+    /// a caller gives. Where `va_list` is a structure, where its words on
+    /// the stack start.
+    pub va_start: i64,
 }
 
-/// Places pieces; `variadic` reserves every register and [`VA_STACK_WORDS`]
-/// words of the stack for the variadic arguments of a definition. With
+/// Places pieces; `variadic` reserves every register for the variadic
+/// arguments of a definition, which reads those on the stack from their
+/// address ([`Placed::va_start`]), as many as it was given. With
 /// `sret`, the first piece is the address of the result, which takes no
 /// argument register (AArch64 passes it in x8): it stays first.
 pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
@@ -718,13 +719,15 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
     }
     if let Some(registers) = abi.positions() {
         // The named parameters, then a word for each position left in the
-        // registers and for the first ones of the stack.
+        // registers; the positions of the stack follow those of the
+        // registers.
         let mut placed = Placed {
             types: pieces.iter().map(|p| p.ty).collect(),
             order: (0..pieces.len()).collect(),
+            va_start: 8 * (pieces.len() as i64 - registers as i64),
             ..Placed::default()
         };
-        for _ in 0..registers.saturating_sub(pieces.len()) + VA_STACK_WORDS {
+        for _ in pieces.len()..registers {
             placed.va_words.push(placed.types.len());
             placed.types.push(Type::I64);
         }
@@ -771,10 +774,6 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
         placed.types.push(p.ty);
     }
     if variadic {
-        for _ in 0..VA_STACK_WORDS {
-            placed.va_words.push(placed.types.len());
-            placed.types.push(Type::I64);
-        }
         // The registers, as the backend's convention assigns them.
         for (i, t) in placed.types.iter().enumerate() {
             if t.is_float() && placed.float_regs.len() < nf_max {
@@ -783,15 +782,28 @@ pub fn place(abi: Abi, pieces: &[Piece], variadic: bool, sret: bool) -> Placed {
                 placed.int_regs.push(i);
             }
         }
+        // The bytes of the stack the named parameters take: a word each,
+        // on Apple Silicon the size of its type.
+        let apple = abi == Abi::Apple64;
+        let stack = pieces.iter().zip(&in_reg).filter(|(_, r)| !**r).fold(0, |at: u64, (p, _)| {
+            let size = if apple { u64::from(p.ty.bytes()) } else { 8 };
+            at.next_multiple_of(size) + size
+        });
+        placed.va_start = stack.next_multiple_of(8) as i64;
+        // RISC-V and LoongArch: the integer registers left, then the stack.
+        if matches!(abi, Abi::Lp64d | Abi::La64) && ni < ni_max {
+            placed.va_words = placed.int_regs[ni..].to_vec();
+            placed.va_start = 8 * (ni as i64 - ni_max as i64);
+        }
     }
     placed
 }
 
 /// A function with variable arguments of Windows on ARM64, whose pieces are
 /// all integers: the named ones in x0 to x7 then on the stack, and a word
-/// for each register left and for the first ones of the stack. A value
-/// that went whole to the stack while registers were left closed them: the
-/// variable arguments come after it, on the stack.
+/// for each register left; the words of the stack follow those of the
+/// registers. A value that went whole to the stack while registers were
+/// left closed them: the variable arguments come after it, on the stack.
 fn place_windows_variadic(pieces: &[Piece]) -> Placed {
     let (registers, _) = arg_regs(Abi::WinA64);
     let mut placed = Placed::default();
@@ -808,7 +820,8 @@ fn place_windows_variadic(pieces: &[Piece]) -> Placed {
         placed.types.push(p.ty);
         taken += 1;
     }
-    for _ in 0..registers.saturating_sub(taken) + VA_STACK_WORDS {
+    placed.va_start = 8 * (taken as i64 - registers as i64);
+    for _ in taken..registers {
         placed.va_words.push(placed.types.len());
         placed.types.push(Type::I64);
     }

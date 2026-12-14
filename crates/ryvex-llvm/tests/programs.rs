@@ -1210,3 +1210,80 @@ fn ryvex_and_clang_call_each_other_on_riscv64() {
     calls_bare(&RISCV64);
     wide_bare(&RISCV64);
 }
+
+/// Functions with variable arguments given 40 and 100 of them, of mixed
+/// types (`long`, `int`, `double`, structures of 8 and 16 bytes, `long
+/// double`, a `double` here), most on the stack, after named parameters
+/// some of which are on the stack too: the two sides of
+/// `abi/many_variable.c` of ryvex-c, which call each other, their own side
+/// and through pointers, and read a `va_list` the other compiler made, one
+/// imported from clang's IR and compiled by RYVEX, the other compiled by
+/// clang, in both orders, then both by RYVEX. Each prints 52 lines.
+fn many_variable_bare(bare: &Bare) {
+    calls_bare_in(bare, "many_variable.c", 51);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_x86_64() {
+    many_variable_bare(&X86_64);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_aarch64() {
+    many_variable_bare(&AARCH64);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_riscv64() {
+    many_variable_bare(&RISCV64);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_loongarch64() {
+    many_variable_bare(&LOONGARCH64);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_ppc64le() {
+    many_variable_bare(&PPC64LE);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_ppc64() {
+    many_variable_bare(&PPC64);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_sparc64() {
+    many_variable_bare(&SPARC64);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_mips64el() {
+    many_variable_bare(&MIPS64EL);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_mips64() {
+    many_variable_bare(&MIPS64);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_s390x() {
+    many_variable_bare(&S390X);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_i686() {
+    many_variable_bare(&I686);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_riscv32() {
+    many_variable_bare(&RISCV32);
+}
+
+#[test]
+fn ryvex_and_clang_pass_many_variable_arguments_on_armv7() {
+    many_variable_bare(&ARMV7);
+}
