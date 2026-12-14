@@ -133,6 +133,10 @@ impl fmt::Display for Function {
             Inline::Never => write!(f, " noinline")?,
             Inline::Always => write!(f, " alwaysinline")?,
         }
+        if self.protect != crate::StackProtect::default() {
+            let [level, holds] = self.protect.words();
+            write!(f, " ssp {level} {holds}")?;
+        }
         writeln!(f, " {{")?;
         for c in &self.inlined {
             writeln!(f, "  inlined {} in {} at {}:{}", sym(&c.callee), c.parent, c.line, c.column)?;

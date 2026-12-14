@@ -3,7 +3,8 @@
    or more (in a structure too) or memory taken from the stack when they
    run; `-fstack-protector-strong` also those with any other array or a
    local whose address is taken; `-fstack-protector-all` every function.
-   Each function gives the address of its locals to `keep`, which keeps it
+   As clang decides it once the code is optimized, a function that gets a
+   buffer by inlining is protected too. Each function gives the address of its locals to `keep`, which keeps it
    in a volatile variable, or uses none. With OVERFLOW, `smash` writes past
    the end of its array: the check before it returns stops the program
    (`__stack_chk_fail`, which aborts) before it returns. */
@@ -94,6 +95,20 @@ NOINLINE int variable_length(int n) {
     return v[0];
 }
 
+/* A buffer of char only by inlining: clang protects `fill` where it is a
+   function of its own (-O0), and the function it is inlined in, which has
+   no array in its source, where it is inlined (-O2). */
+static int fill(int n) {
+    char buf[16];
+    memset(buf, 'a' + n, sizeof buf);
+    keep(buf);
+    return buf[5];
+}
+
+NOINLINE int inlines_a_buffer(int n) {
+    return fill(n) + 1;
+}
+
 /* Writes `amount` bytes into an array of 16. */
 NOINLINE int smash(void) {
     char buf[16];
@@ -105,7 +120,7 @@ NOINLINE int smash(void) {
 int main(void) {
     printf("%d %d %d\n", scalars(2, 5), char_buffer(1), small_chars(7));
     printf("%d %d %d\n", int_array(3), struct_buffer(4), address_taken(9));
-    printf("%d %d\n", from_alloca(24), variable_length(12));
+    printf("%d %d %d\n", from_alloca(24), variable_length(12), inlines_a_buffer(3));
     fflush(stdout);
     printf("%d\n", smash());
     return 0;

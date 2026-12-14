@@ -31,6 +31,11 @@
 //! where its code starts and ends, and the variables of the callee are out
 //! of scope where it returns. Without marks, nothing of this is added.
 //!
+//! The stack protector, which decides once the optimizer is done, is told
+//! what the callee asked for and held ([`Function::protect`],
+//! [`ryvex_ir::StackProtect::inlined`]): a caller that gets an array by
+//! inlining is protected as clang protects it.
+//!
 //! Unwinding: the call of an `invoke` is not inlined (the calls of the body
 //! would have to unwind to its landing block). A callee with landing pads is
 //! inlined at other calls, into a caller without a personality or with the
@@ -425,6 +430,9 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
     if callee.uses_unwind() && callee.personality.is_some() {
         caller.personality = callee.personality.clone();
     }
+    // The frame of the caller holds the slots of the callee: the stack
+    // protector decides from both, as LLVM's inliner merges `ssp`.
+    caller.protect = caller.protect.inlined(callee.protect);
     // The scope of the marks of the callee, when there are marks (the mark
     // of the call taken out of its block).
     let scope = debug_scope(caller, b, at, callee);

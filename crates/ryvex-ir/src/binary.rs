@@ -655,6 +655,7 @@ pub fn write_signature(w: &mut Writer, f: &Function) {
         Inline::Never => 1,
         Inline::Always => 2,
     });
+    w.u8(f.protect.code());
 }
 
 /// Writes a function, exactly.
@@ -705,6 +706,7 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
         2 => Inline::Always,
         _ => return Err(bad()),
     };
+    f.protect = StackProtect::from_code(r.u8()?).ok_or_else(bad)?;
     let n = r.count()?;
     f.insts.reserve(n);
     for _ in 0..n {

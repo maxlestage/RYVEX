@@ -736,6 +736,8 @@ const GUARDED: &[&str] = &[
     "address_taken",
     "from_alloca",
     "variable_length",
+    "fill",
+    "inlines_a_buffer",
     "smash",
     "main",
 ];
@@ -765,11 +767,11 @@ impl Android {
 }
 
 /// The stack protector (`-fstack-protector`, `-strong`, `-all`): the
-/// functions of `android/stack_protector.c` that ryvex-c (-O0, -O2)
-/// protects at each level are those clang protects (-O0, -O2), and the
-/// program prints what clang's prints, and with an array that overflows
-/// stops as clang's does (`__stack_chk_fail`, which aborts), each side by
-/// either compiler.
+/// functions of `android/stack_protector.c` that ryvex-c protects at each
+/// level are those clang protects, at -O0 and at -O2 (where a function
+/// gets a buffer by inlining), and the program prints what clang's prints,
+/// and with an array that overflows stops as clang's does
+/// (`__stack_chk_fail`, which aborts), each side by either compiler.
 fn stack_protector(arch: Arch) {
     let Some(a) = Android::find(arch) else { return };
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/android/stack_protector.c");
@@ -778,15 +780,18 @@ fn stack_protector(arch: Arch) {
     for level in [StackProtector::Basic, StackProtector::Strong, StackProtector::All] {
         let flag = level.option();
         let clang = |o: &str| a.guarded(&a.by_clang_with(&path, &[], &[o, flag], &dir), &dir, "clang.o");
-        let wanted = clang("-O2");
-        assert_eq!(clang("-O0"), wanted, "{} {flag}: clang at -O0 and -O2", a.name());
-        assert!(wanted.contains("char_buffer") && !wanted.contains("scalars") || level == StackProtector::All);
-        for opt in [Level::O0, Level::O2] {
+        let (at_o0, at_o2) = (clang("-O0"), clang("-O2"));
+        assert!(at_o2.contains("char_buffer") && !at_o2.contains("scalars") || level == StackProtector::All);
+        // `fill` is inlined at -O2 only: its caller is protected then.
+        assert!(at_o0.contains("fill") && !at_o2.contains("fill"), "{} {flag}: {at_o0:?} {at_o2:?}", a.name());
+        assert!(at_o2.contains("inlines_a_buffer"), "{} {flag}: {at_o2:?}", a.name());
+        assert_eq!(at_o0.contains("inlines_a_buffer"), level == StackProtector::All, "{} {flag}", a.name());
+        for (opt, wanted) in [(Level::O0, &at_o0), (Level::O2, &at_o2)] {
             let object = a.by_ryvex_with(&path, opt, &[], pic::Model::Pie, level).unwrap();
             let got = a.guarded(&object, &dir, "ryvex.o");
-            assert_eq!(got, wanted, "{} {flag} {opt:?}: the functions protected", a.name());
+            assert_eq!(got, *wanted, "{} {flag} {opt:?}: the functions protected", a.name());
         }
-        lines.push(format!("{flag}: {}", wanted.len()));
+        lines.push(format!("{flag}: {} at -O0, {} at -O2", at_o0.len(), at_o2.len()));
     }
     let level = StackProtector::Strong;
     for overflow in [false, true] {

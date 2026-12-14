@@ -924,6 +924,50 @@ b0:
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code & 0xff, (51 * 51) & 0xff);
 }
 
+/// What a function asks of the stack protector goes to the callers it is
+/// inlined in, as LLVM's inliner merges `ssp`: the caller's frame holds
+/// the buffer of the callee, and it gets the stronger level of the two; a
+/// caller that asks for none keeps none. The whole pipeline keeps it.
+#[test]
+fn inline_gives_the_caller_what_the_callee_asks_of_the_stack_protector() {
+    let text = |caller: &str, callee: &str| {
+        format!(
+            "fn @fill(i64) -> i64 ssp {callee} {{
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 16, 8
+  store v0, v1+8
+  call @keep(v1)
+  v2:i64 = load v1+8
+  ret v2
+}}
+export fn @main() -> i64 ssp {caller} {{
+b0:
+  v0:i64 = iconst 4
+  v1:i64 = call @fill(v0)
+  ret v1
+}}
+fn @keep(ptr) noinline {{
+b0:
+  v0:ptr = param 0
+  ret
+}}"
+        )
+    };
+    let protect = |caller: &str, callee: &str| {
+        let m = apply_module(&text(caller, callee), inline::run);
+        assert_eq!(count(main_of(&m), |i| matches!(i, Inst::Call(name, ..) if name == "fill")), 0);
+        main_of(&m).protect.words().join(" ")
+    };
+    assert_eq!(protect("basic nothing", "basic buffers"), "basic buffers");
+    assert_eq!(protect("basic arrays", "strong nothing"), "strong arrays");
+    assert_eq!(protect("all nothing", "basic buffers"), "all buffers");
+    assert_eq!(protect("off nothing", "all buffers"), "off buffers");
+    let mut m = parse::module(&text("strong nothing", "basic buffers")).unwrap();
+    optimize(&mut m, Level::O2);
+    assert!(m.to_string().contains("export fn @main() -> i64 ssp strong buffers {"), "{m}");
+}
+
 /// A function that takes the address of its arguments on the stack
 /// (`stackargs`) is never inlined: in its caller, the address would be that
 /// of the caller's arguments. The whole pipeline keeps the call too.

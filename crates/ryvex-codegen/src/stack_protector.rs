@@ -37,9 +37,15 @@
 //! when the program runs (`alloca`, an array of variable length); with
 //! `-fstack-protector-strong`, also those with any array, a structure with
 //! an array, or a local whose address is taken; with
-//! `-fstack-protector-all`, every function. As clang decides it once the
-//! code is optimized, a function whose locals the optimizer removed (none
-//! of its slots is left) is not protected, but with `-all`.
+//! `-fstack-protector-all`, every function. Each function of the IR says
+//! what it asks for and holds ([`ryvex_ir::Function::protect`]): ryvex-c
+//! sets it from the options and its locals ([`request`]), the importer of
+//! LLVM IR from the attributes `ssp`, `sspstrong` and `sspreq` and the
+//! types of the `alloca`s. As clang decides it once the code is optimized,
+//! after inlining, the inliner gives a caller what each callee it inlines
+//! asked for and held ([`StackProtect::inlined`]), and a function whose
+//! locals the optimizer removed (none of its slots is left) is not
+//! protected, but with `-all` ([`protect_module`]).
 
 use crate::{Arch, Os, Target};
 use ryvex_ir::{Block, Function, ICond, Inst, Module, Term, Type, Value};
@@ -57,57 +63,16 @@ pub const GUARD_SYMBOL: &str = "__stack_chk_guard";
 /// i686), which the backend adds to the object.
 pub const GUARD_FUNCTION: &str = "__ryvex_stack_guard";
 
-/// What is protected: the options of GCC and clang.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Level {
-    /// `-fno-stack-protector`, the default (clang's, the NDK's clang too:
-    /// the build systems of the NDK add `-fstack-protector-strong`).
-    #[default]
-    Off,
-    /// `-fstack-protector`.
-    Basic,
-    /// `-fstack-protector-strong`.
-    Strong,
-    /// `-fstack-protector-all`.
-    All,
-}
-
-impl Level {
-    /// The option of the command line.
-    pub fn option(self) -> &'static str {
-        match self {
-            Level::Off => "-fno-stack-protector",
-            Level::Basic => "-fstack-protector",
-            Level::Strong => "-fstack-protector-strong",
-            Level::All => "-fstack-protector-all",
-        }
-    }
-
-    /// Whether a function that holds `what` is protected at this level.
-    pub fn protects(self, what: Holds) -> bool {
-        match self {
-            Level::Off => false,
-            Level::Basic => what == Holds::Buffers,
-            Level::Strong => what != Holds::Nothing,
-            Level::All => true,
-        }
-    }
-}
+/// What is protected: the options of GCC and clang, the attributes
+/// `ssp`, `sspstrong` and `sspreq` of LLVM. Off by default (clang's, the
+/// NDK's clang too: the build systems of the NDK add
+/// `-fstack-protector-strong`).
+pub use ryvex_ir::StackProtector as Level;
 
 /// What a function keeps in its frame that the levels protect, as the
-/// front-end sees it in its source.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Holds {
-    /// Nothing: only `-fstack-protector-all` protects it.
-    #[default]
-    Nothing,
-    /// An array (of any type and size, or in a structure), or a local
-    /// whose address is taken: `-fstack-protector-strong`.
-    Arrays,
-    /// An array of `char` of 8 bytes or more (in a structure too), or
-    /// memory taken from the stack when it runs: every level.
-    Buffers,
-}
+/// front-end sees it in its source; with the level it asks for, the
+/// [`StackProtect`] of the function.
+pub use ryvex_ir::{Holds, StackProtect};
 
 /// Where a target keeps the canary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,34 +239,42 @@ pub fn refused(level: Level, target: Target) -> String {
     )
 }
 
-/// Protects the functions of a module at a level: those the level protects
-/// by what each holds (`holds`, by name: [`Holds::Nothing`] for a function
-/// it does not know), and that keep memory in their frame (a slot, or
-/// memory taken from the stack when they run) but with
-/// [`Level::All`]. An error for a target without [`guard`].
-pub fn protect_module(
-    module: &mut Module,
-    target: Target,
-    level: Level,
-    holds: impl Fn(&str) -> Holds,
-) -> Result<(), String> {
+/// Asks for a level for every function of a module that has a body, with
+/// what each holds (`holds`, by name: [`Holds::Nothing`] for a function it
+/// does not know), before the optimizer: the inliner gives a caller what
+/// its callees asked for and held ([`StackProtect::inlined`]), and
+/// [`protect_module`] decides after it. Nothing at [`Level::Off`].
+pub fn request(module: &mut Module, level: Level, holds: impl Fn(&str) -> Holds) {
     if level == Level::Off {
-        return Ok(());
-    }
-    if guard(target).is_none() {
-        return Err(refused(level, target));
+        return;
     }
     for f in &mut module.functions {
-        if f.blocks.is_empty() || !level.protects(holds(&f.name)) {
+        if !f.blocks.is_empty() {
+            f.protect = StackProtect { level, holds: holds(&f.name) };
+        }
+    }
+}
+
+/// Protects the functions of a module that ask for it, after the
+/// optimizer: those whose level protects what they hold
+/// ([`StackProtect::wanted`]) and that keep memory in their frame (a slot,
+/// or memory taken from the stack when they run), but at [`Level::All`]
+/// every one. Nothing for a target without [`guard`], where the attributes
+/// of LLVM IR (that clang writes for Windows, for one) have no effect.
+pub fn protect_module(module: &mut Module, target: Target) {
+    if guard(target).is_none() {
+        return;
+    }
+    for f in &mut module.functions {
+        if f.blocks.is_empty() || !f.protect.wanted() {
             continue;
         }
         let frame =
             f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::Slot { .. } | Inst::Alloca(..)));
-        if frame || level == Level::All {
+        if frame || f.protect.level == Level::All {
             protect(f, target);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -356,7 +329,8 @@ b2:
             [(Target::android(Arch::Aarch64, 21), true), (Target::new(Arch::Armv7, Os::Linux), false)]
         {
             let mut m = ryvex_ir::parse::module(F).unwrap();
-            protect_module(&mut m, target, Level::Strong, |_| Holds::Arrays).unwrap();
+            request(&mut m, Level::Strong, |_| Holds::Arrays);
+            protect_module(&mut m, target);
             let f = &m.functions[0];
             ryvex_ir::verify::function(f).unwrap();
             let slot = guard_slot(f).expect("the copy");
@@ -391,7 +365,7 @@ b2:
     }
 
     /// What the levels leave: a function without slots, but with `-all`;
-    /// a target without a stack protector is refused.
+    /// a target without a stack protector has none.
     #[test]
     fn what_is_protected() {
         let text = format!("{F}\nfn @g(i32) -> i32 {{\nb0:\n  v0:i32 = param 0\n  ret v0\n}}");
@@ -404,14 +378,54 @@ b2:
             (Level::Off, Holds::Buffers, [false, false]),
         ] {
             let mut m = ryvex_ir::parse::module(&text).unwrap();
-            protect_module(&mut m, target, level, |_| holds).unwrap();
+            request(&mut m, level, |_| holds);
+            protect_module(&mut m, target);
             ryvex_ir::verify::module(&m).unwrap();
             let got = [guard_slot(&m.functions[0]).is_some(), guard_slot(&m.functions[1]).is_some()];
             assert_eq!(got, protected, "{level:?} {holds:?}");
         }
         let mut m = ryvex_ir::parse::module(F).unwrap();
-        let err = protect_module(&mut m, Target::new(Arch::S390x, Os::Linux), Level::Strong, |_| Holds::Arrays);
-        assert!(err.unwrap_err().contains("s390x"));
-        assert!(protect_module(&mut m, Target::new(Arch::S390x, Os::Linux), Level::Off, |_| Holds::Arrays).is_ok());
+        request(&mut m, Level::All, |_| Holds::Arrays);
+        let asked = m.clone();
+        protect_module(&mut m, Target::new(Arch::S390x, Os::Linux));
+        assert_eq!(m, asked);
+    }
+
+    /// What a function asks for is written and read back in the text and
+    /// binary forms of the IR.
+    #[test]
+    fn the_request_is_in_the_ir() {
+        let mut m = ryvex_ir::parse::module(F).unwrap();
+        request(&mut m, Level::Basic, |_| Holds::Buffers);
+        let text = m.to_string();
+        assert!(text.contains("fn @f(i32) -> i32 ssp basic buffers {"), "{text}");
+        assert_eq!(ryvex_ir::parse::module(&text).unwrap(), m);
+        let bytes = ryvex_ir::binary::module(&m);
+        assert_eq!(ryvex_ir::binary::read_module(&bytes).unwrap(), m);
+        assert!(ryvex_ir::parse::module(&text.replace("basic", "most")).is_err());
+    }
+
+    /// A caller that gets a buffer by inlining asks for what its callee
+    /// asked for; a caller without a level keeps none.
+    #[test]
+    fn inlining_carries_the_request() {
+        let p = |level, holds| StackProtect { level, holds };
+        assert_eq!(
+            p(Level::Basic, Holds::Nothing).inlined(p(Level::Basic, Holds::Buffers)),
+            p(Level::Basic, Holds::Buffers)
+        );
+        assert_eq!(
+            p(Level::Basic, Holds::Arrays).inlined(p(Level::Strong, Holds::Nothing)),
+            p(Level::Strong, Holds::Arrays)
+        );
+        assert_eq!(
+            p(Level::All, Holds::Nothing).inlined(p(Level::Strong, Holds::Arrays)),
+            p(Level::All, Holds::Arrays)
+        );
+        assert_eq!(p(Level::Off, Holds::Nothing).inlined(p(Level::All, Holds::Buffers)), p(Level::Off, Holds::Buffers));
+        for code in 0..12 {
+            assert_eq!(StackProtect::from_code(code).unwrap().code(), code);
+        }
+        assert_eq!(StackProtect::from_code(12), None);
     }
 }

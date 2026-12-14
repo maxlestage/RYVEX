@@ -682,6 +682,141 @@ pub enum Inline {
     Always,
 }
 
+/// The levels of the stack protector of GCC and clang, which a function
+/// asks for (the attributes `ssp`, `sspstrong` and `sspreq` of LLVM): what
+/// it protects of the frames ([`StackProtector::protects`]). Ordered from
+/// the weakest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StackProtector {
+    /// `-fno-stack-protector`: nothing.
+    #[default]
+    Off,
+    /// `-fstack-protector` (`ssp`).
+    Basic,
+    /// `-fstack-protector-strong` (`sspstrong`).
+    Strong,
+    /// `-fstack-protector-all` (`sspreq`).
+    All,
+}
+
+impl StackProtector {
+    /// The option of the command line.
+    pub fn option(self) -> &'static str {
+        match self {
+            StackProtector::Off => "-fno-stack-protector",
+            StackProtector::Basic => "-fstack-protector",
+            StackProtector::Strong => "-fstack-protector-strong",
+            StackProtector::All => "-fstack-protector-all",
+        }
+    }
+
+    /// Whether a function whose frame holds `what` is protected at this
+    /// level.
+    pub fn protects(self, what: Holds) -> bool {
+        match self {
+            StackProtector::Off => false,
+            StackProtector::Basic => what == Holds::Buffers,
+            StackProtector::Strong => what != Holds::Nothing,
+            StackProtector::All => true,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            StackProtector::Off => "off",
+            StackProtector::Basic => "basic",
+            StackProtector::Strong => "strong",
+            StackProtector::All => "all",
+        }
+    }
+}
+
+/// What the frame of a function keeps that the levels of the stack
+/// protector protect, as LLVM sees it in the types of its locals. Ordered
+/// from what fewest levels protect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Holds {
+    /// Nothing: only [`StackProtector::All`] protects it.
+    #[default]
+    Nothing,
+    /// An array (of any type and size, or in a structure), or a local
+    /// whose address is taken: [`StackProtector::Strong`].
+    Arrays,
+    /// An array of `char` of 8 bytes or more (the size `ssp-buffer-size`
+    /// says, in a structure too), or memory taken from the stack when it
+    /// runs: every level.
+    Buffers,
+}
+
+impl Holds {
+    fn word(self) -> &'static str {
+        match self {
+            Holds::Nothing => "nothing",
+            Holds::Arrays => "arrays",
+            Holds::Buffers => "buffers",
+        }
+    }
+}
+
+/// What the stack protector is asked for a function: the level it asks
+/// for and what its frame holds. The stack protector
+/// (`ryvex_codegen::stack_protector`) decides from it once the optimizer
+/// is done; the inliner gives a caller what it takes of each callee it
+/// inlines ([`StackProtect::inlined`]). `ssp LEVEL HOLDS` after the
+/// signature in the text format; nothing for most functions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StackProtect {
+    pub level: StackProtector,
+    pub holds: Holds,
+}
+
+impl StackProtect {
+    /// Whether the function is protected, by what it asks for and holds
+    /// (and that keeps memory in its frame, but at
+    /// [`StackProtector::All`]: see `ryvex_codegen::stack_protector`).
+    pub fn wanted(self) -> bool {
+        self.level.protects(self.holds)
+    }
+
+    /// What a caller asks for once `callee` is inlined in it, as the
+    /// inliner of LLVM merges the attributes: the frame of the caller
+    /// holds what that of the callee held, and a caller that asks for a
+    /// level gets the strongest of its own and the callee's. A caller that
+    /// asks for none keeps none (`-fno-stack-protector` there is not
+    /// changed).
+    pub fn inlined(self, callee: StackProtect) -> StackProtect {
+        let level = if self.level == StackProtector::Off { self.level } else { self.level.max(callee.level) };
+        StackProtect { level, holds: self.holds.max(callee.holds) }
+    }
+
+    /// The code of the binary form, a byte.
+    pub fn code(self) -> u8 {
+        self.level as u8 * 3 + self.holds as u8
+    }
+
+    /// What [`StackProtect::code`] gave.
+    pub fn from_code(code: u8) -> Option<StackProtect> {
+        let level = [StackProtector::Off, StackProtector::Basic, StackProtector::Strong, StackProtector::All]
+            .get(code as usize / 3)
+            .copied()?;
+        let holds = [Holds::Nothing, Holds::Arrays, Holds::Buffers][code as usize % 3];
+        Some(StackProtect { level, holds })
+    }
+
+    /// The words of the text format: the level, then what the frame holds.
+    pub fn words(self) -> [&'static str; 2] {
+        [self.level.word(), self.holds.word()]
+    }
+
+    /// What the words of [`StackProtect::words`] say.
+    pub fn from_words(level: &str, holds: &str) -> Option<StackProtect> {
+        let all = [StackProtector::Off, StackProtector::Basic, StackProtector::Strong, StackProtector::All];
+        let level = all.into_iter().find(|l| l.word() == level)?;
+        let holds = [Holds::Nothing, Holds::Arrays, Holds::Buffers].into_iter().find(|h| h.word() == holds)?;
+        Some(StackProtect { level, holds })
+    }
+}
+
 /// What a call in the Swift convention calls.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Callee {
@@ -1248,6 +1383,9 @@ pub struct Function {
     /// What the inliner is told: `noinline` or `alwaysinline` after the
     /// signature in the text format, nothing for most functions.
     pub inline: Inline,
+    /// What the stack protector is asked for the function: nothing for
+    /// most functions.
+    pub protect: StackProtect,
     /// Every instruction, reachable from a block or not; `Value(i)` is `insts[i]`.
     pub insts: Vec<InstData>,
     /// The blocks; the first is the entry.
@@ -1298,6 +1436,7 @@ impl Function {
             conv: Conv::C,
             personality: None,
             inline: Inline::Auto,
+            protect: StackProtect::default(),
             insts: vec![],
             blocks: vec![],
             inlined: vec![],

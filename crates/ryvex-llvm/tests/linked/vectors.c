@@ -75,7 +75,10 @@ float MINE(total)(int n, ...) {
         v4f v = __builtin_va_arg(ap, v4f);
         double d = __builtin_va_arg(ap, double);
         v2d w = __builtin_va_arg(ap, v2d);
+        v4i x = __builtin_va_arg(ap, v4i);
+        v16c c = __builtin_va_arg(ap, v16c);
         t += v[0] + v[1] * 2 + v[2] * 3 + v[3] * 4 + (float)d + (float)(w[0] - w[1]);
+        t += (float)(x[0] - 2 * x[1] + 3 * x[2] - x[3]) + (float)(c[0] + c[7] * 2 - c[15]);
     }
     __builtin_va_end(ap);
     return t;
@@ -121,7 +124,8 @@ HASH(wide_ints, v8i, 8, i64)
         check(hash_wide(side(wide)(w, 2.0, w * 3)));                                                    \
         v8i x = {1, 2, 3, (int)k, 5, 6, 7, (int)k * 8};                                                 \
         check(hash_wide_ints(side(wide_ints)(k - 2, x, x * x, b)));                                     \
-        check((u64)(i64)side(total)(2, a, 0.75, c, a * 3, (double)k, (v2d){2.5, (double)k}));             \
+        v16c s = {1, 2, 3, 4, 5, 6, 7, (signed char)k, 9, 10, 11, 12, 13, 14, 15, (signed char)-k};      \
+        check((u64)(i64)side(total)(2, a, 0.75, c, b, s, a * 3, (double)k, (v2d){2.5, (double)k}, b * 5, s + s)); \
     } while (0)
 
 #define BOTH(name)                                   \
@@ -146,4 +150,7 @@ void MINE(run)(i64 k) {
     check(hash_floats(g((v4f){1, 2, 3, 4}, (double)k, (v4i){5, 6, 7, 8}, k, (v2d){9, 10}, 11, (v4f){(float)k})));
     v4d (*h)(v4d, double, v4d) = k > 0 ? MINE(wide) : THEIRS(wide);
     check(hash_wide(h((v4d){1, 2, 3, 4}, (double)k, (v4d){(double)k})));
+    float (*t)(int, ...) = k > 0 ? THEIRS(total) : MINE(total);
+    check((u64)(i64)t(1, (v4f){(float)k, 1, 2, 3}, 0.5, (v2d){1, (double)k}, (v4i){(int)k, 4, 5, 6},
+                     (v16c){(signed char)k, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}));
 }

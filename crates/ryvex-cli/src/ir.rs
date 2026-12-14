@@ -44,7 +44,11 @@ the triples of MinGW (an object, --object, that clang++
 --target=x86_64-w64-mingw32 links with libstdc++, or
 --target=aarch64-w64-mingw32 with libc++); they are refused elsewhere
 (Rust: -C panic=abort), as are the 80-bit long double of x86-64 and the
-exceptions of the Microsoft C++ library.
+exceptions of the Microsoft C++ library. The functions that ask for the
+stack protector (ssp, sspstrong and sspreq, which clang -fstack-protector,
+-fstack-protector-strong and -fstack-protector-all write) get it as
+clang's backend chooses them, after inlining, on Linux and Android for
+x86_64, i686, aarch64, riscv64 and armv7 (no effect elsewhere).
 
 FILE may also be a WebAssembly module (.wasm): it is validated and compiled
 ahead of time, with bounds checks and wasm traps, its start function, and
@@ -804,6 +808,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         Some(p) => ryvex_opt::optimize_plan(&mut m, p, arch.data_layout()),
         None => ryvex_opt::optimize_for(&mut m, level, arch.data_layout()),
     });
+    // The stack protector the functions ask for (the `ssp`, `sspstrong`
+    // and `sspreq` of LLVM IR), decided once they are optimized.
+    ryvex_codegen::stack_protector::protect_module(&mut m, target);
     let m = m;
     let stem = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or("out".into());
     let windows = os == ryvex_codegen::Os::Windows;

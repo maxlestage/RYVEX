@@ -176,11 +176,17 @@ impl Android {
         if target.arch != self.target.arch || !target.is_android() {
             return Err(format!("{triple} is read as {}", target.name()));
         }
-        let m = ryvex_llvm::import_for(text, target).map_err(|e| format!("import: {e}"))?.module;
+        let mut m = ryvex_llvm::import_for(text, target).map_err(|e| format!("import: {e}"))?.module;
         ryvex_ir::verify::module(&m).map_err(|e| format!("verify: {e}"))?;
         let mut opt = m.clone();
         ryvex_opt::optimize_for(&mut opt, ryvex_opt::Level::O2, self.target.arch.data_layout());
         ryvex_ir::verify::module(&opt).map_err(|e| format!("verify after the optimizer: {e}"))?;
+        // The stack protector the functions ask for, as `ryvex ir build`
+        // adds it once they are optimized.
+        for m in [&mut m, &mut opt] {
+            ryvex_codegen::stack_protector::protect_module(m, self.target);
+            ryvex_ir::verify::module(m).map_err(|e| format!("verify with the stack protector: {e}"))?;
+        }
         let position = pic::Position::new(pic::Model::Pie, []);
         let compile = |m: &ryvex_ir::Module| {
             // The object too: its data that holds addresses goes to
@@ -356,6 +362,139 @@ fn c_programs_from_the_ir_of_the_ndk_on_armv7() {
 #[test]
 fn c_programs_from_the_ir_of_the_ndk_on_i686() {
     c_programs(Arch::I686);
+}
+
+/// The functions of `android/stack_protector.c` of ryvex-c.
+const GUARDED: &[&str] = &[
+    "keep",
+    "scalars",
+    "char_buffer",
+    "small_chars",
+    "int_array",
+    "struct_buffer",
+    "address_taken",
+    "from_alloca",
+    "variable_length",
+    "fill",
+    "inlines_a_buffer",
+    "smash",
+    "main",
+];
+
+impl Android {
+    /// The functions of [`GUARDED`] an object has that call
+    /// `__stack_chk_fail`, by the listing of `llvm-objdump -dr`.
+    fn guarded(&self, object: &[u8], dir: &TempDir, name: &str) -> BTreeSet<String> {
+        let p = dir.path(name);
+        std::fs::write(&p, object).unwrap();
+        let out = Command::new(self.ndk.toolchain.join("bin/llvm-objdump")).arg("-dr").arg(&p).output().unwrap();
+        assert!(out.status.success(), "llvm-objdump {}: {}", p.display(), String::from_utf8_lossy(&out.stderr));
+        let mut function = String::new();
+        let mut found = BTreeSet::new();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            // Local labels (`.Lpcrel_hi1` on RISC-V) are in the function.
+            if let Some((_, label)) = line.strip_suffix(">:").and_then(|l| l.split_once(" <"))
+                && !label.starts_with('.')
+            {
+                function = label.to_string();
+            } else if line.contains("__stack_chk_fail") && GUARDED.contains(&function.as_str()) {
+                found.insert(function.clone());
+            }
+        }
+        found
+    }
+
+    /// The object clang compiles from a C file with these flags.
+    fn object(&self, src: &Path, flags: &[&str], dir: &TempDir) -> Vec<u8> {
+        let o = dir.path("clang.o");
+        let out = self.clang().args(["-w", "-c"]).args(flags).arg(src).arg("-o").arg(&o).output().unwrap();
+        assert!(out.status.success(), "{}: clang: {}", self.name(), String::from_utf8_lossy(&out.stderr));
+        std::fs::read(&o).unwrap()
+    }
+}
+
+/// The stack protector clang asks for in its IR (`ssp`, `sspstrong` and
+/// `sspreq`, from `-fstack-protector`, `-strong` and `-all`), on
+/// `android/stack_protector.c` of ryvex-c: the functions that call
+/// `__stack_chk_fail` in the objects of its IR at -O0 (imported as is)
+/// and at -O2 (as is and optimized) are those of clang's objects at the
+/// same level; from the IR of clang before its optimizer
+/// (`-Xclang -disable-llvm-passes`), optimized by RYVEX, they are those of
+/// -O2, where `fill` is inlined and its caller protected. With an array
+/// that overflows, the program stops as clang's does.
+fn stack_protector(arch: Arch) {
+    let Some(a) = Android::find(arch, 21) else { return };
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/android/stack_protector.c");
+    let dir = TempDir::new(&format!("ssp-{}", arch.name()));
+    let mut counts = vec![];
+    for flag in ["-fstack-protector", "-fstack-protector-strong", "-fstack-protector-all"] {
+        let clang = |level: &str| a.guarded(&a.object(&src, &[level, flag], &dir), &dir, "clang.o");
+        let (at_o0, at_o2) = (clang("-O0"), clang("-O2"));
+        assert!(
+            at_o0.contains("fill") && at_o2.contains("inlines_a_buffer"),
+            "{} {flag}: {at_o0:?} {at_o2:?}",
+            a.name()
+        );
+        let ryvex = |flags: &[&str], name: &str| -> [BTreeSet<String>; 2] {
+            let mut all = vec![flag];
+            all.extend(flags);
+            let text = a.ir(&src, &all, &dir.path(&format!("{name}.ll"))).unwrap();
+            let objects = a.import(&text).unwrap_or_else(|e| panic!("{} {flag} {name}: {e}", a.name()));
+            [0, 1].map(|k| a.guarded(&objects[k], &dir, "ryvex.o"))
+        };
+        let [plain, _] = ryvex(&["-O0"], "O0");
+        assert_eq!(plain, at_o0, "{} {flag}: from the IR of -O0", a.name());
+        let [plain, opt] = ryvex(&["-O2"], "O2");
+        assert_eq!(plain, at_o2, "{} {flag}: from the IR of -O2", a.name());
+        assert_eq!(opt, at_o2, "{} {flag}: from the IR of -O2, optimized", a.name());
+        let [_, opt] = ryvex(&["-O2", "-Xclang", "-disable-llvm-passes"], "unoptimized");
+        assert_eq!(opt, at_o2, "{} {flag}: from the IR of clang before its optimizer, optimized", a.name());
+        counts.push(format!("{flag}: {} at -O0, {} at -O2", at_o0.len(), at_o2.len()));
+    }
+    for overflow in [false, true] {
+        let defines: &[&str] = if overflow {
+            &["-O2", "-fstack-protector-strong", "-DOVERFLOW"]
+        } else {
+            &["-O2", "-fstack-protector-strong"]
+        };
+        let wanted = a.run_objects(&[&a.object(&src, defines, &dir)], &[], &[], &dir, "clang").unwrap();
+        assert_eq!(wanted.1 != 0, overflow, "{}: {wanted:?}", a.name());
+        let text = a.ir(&src, defines, &dir.path("overflow.ll")).unwrap();
+        for (k, object) in a.import(&text).unwrap().iter().enumerate() {
+            let got = a.run_objects(&[object], &[], &[], &dir, &format!("ryvex{k}")).unwrap();
+            assert_eq!(got, wanted, "{}: overflow {overflow}, object {k}", a.name());
+        }
+    }
+    eprintln!(
+        "{}: the functions protected from clang's IR as clang's ({}), the overflow stopped as clang stops it",
+        a.name(),
+        counts.join(", ")
+    );
+}
+
+#[test]
+fn the_stack_protector_of_the_ir_for_aarch64_android() {
+    stack_protector(Arch::Aarch64);
+}
+
+#[test]
+fn the_stack_protector_of_the_ir_for_x86_64_android() {
+    stack_protector(Arch::X86_64);
+}
+
+#[test]
+fn the_stack_protector_of_the_ir_for_riscv64_android() {
+    stack_protector(Arch::Riscv64);
+}
+
+#[test]
+fn the_stack_protector_of_the_ir_for_armv7_android() {
+    stack_protector(Arch::Armv7);
+}
+
+#[test]
+fn the_stack_protector_of_the_ir_for_i686_android() {
+    stack_protector(Arch::I686);
 }
 
 /// The relocations of thread-local variables that `llvm-readelf -rW`

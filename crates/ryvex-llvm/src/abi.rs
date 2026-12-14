@@ -23,8 +23,8 @@
 //!   place so ([`Pass::Whole`], [`RetForm::Whole`]); but for a variable
 //!   argument, and on Windows on ARM64 for any argument of a function with
 //!   variable arguments. Windows on x86-64 has such a vector of the IR too,
-//!   which its backend passes by the address of a copy and returns in
-//!   xmm0, as the convention passes an `__m128`;
+//!   named or variable, which its backend passes by the address of a copy
+//!   and returns in xmm0, as the convention passes an `__m128`;
 //! - AArch64 passes a vector of 8 bytes (`<2 x float>`, `<8 x i8>`, `<1 x
 //!   i64>`...) in the low half of a vector register, a `d` register, as
 //!   the `f64` of its bits, then in 8 bytes of the stack; and a homogeneous
@@ -41,7 +41,7 @@
 //!   ([`RetForm::Xmm`]); as an argument, each 16 bytes of a vector are the
 //!   address of a copy, in a position of their own ([`Pass::Vector`]). A
 //!   vector of 16 bytes of the lanes of the IR is a vector of the IR
-//!   instead, but for a variable argument (see above);
+//!   instead, a named argument or a variable one (see above);
 //! - macOS on Apple Silicon passes every variable argument on the stack, 8
 //!   bytes each (an `i128` at a multiple of 16): a call fills the registers left with dummy arguments first,
 //!   unless the backend is told which arguments are variable (a call by name
@@ -565,7 +565,9 @@ pub fn pass(lay: &Layout, ty: &Ty, attrs: &ParamAttrs, variadic: Option<bool>) -
         });
     }
     let ty = lay.resolve(ty)?;
-    if variadic.is_none()
+    // Windows on x86-64 passes a variable one as a named one: by the
+    // address of a copy, which its backend makes.
+    if (variadic.is_none() || abi == Abi::Win64)
         && let Some(t) = whole(lay, ty)
     {
         return Ok(Pass::Whole(t));

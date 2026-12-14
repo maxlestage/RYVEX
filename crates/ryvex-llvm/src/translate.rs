@@ -497,11 +497,29 @@ pub fn module(m: &llvm::Module, target: Target) -> Result<Translated, Error> {
         }
         out.data.push(consts::data(&cx.lay, &cx.aliases, g, init)?);
     }
+    // What each function asks of the stack protector, where one asks for
+    // it: what a function that does not holds goes to the callers it is
+    // inlined in.
+    let protector = crate::ssp::wanted(m, target)?;
     for f in m.functions.iter().filter(|f| !f.is_declaration()) {
-        out.functions.push(function(&cx, f)?);
+        let mut g = function(&cx, f)?;
+        if protector {
+            g.protect = crate::ssp::of(&cx.lay, m, f);
+        }
+        out.functions.push(g);
     }
     if cx.dynamic_allocas.get() {
-        out.functions.extend(dynamic_alloca_functions(cx.lay.ptr_bytes == 4));
+        let mut functions = dynamic_alloca_functions(cx.lay.ptr_bytes == 4);
+        // A function with such an `alloca` is protected by every level, as
+        // clang protects it: its list stays a slot of its frame, given to
+        // these functions, where the optimizer would have removed it
+        // after inlining them, and the function with it.
+        if protector {
+            for f in &mut functions {
+                f.inline = ryvex_ir::Inline::Never;
+            }
+        }
+        out.functions.extend(functions);
     }
     for s in cx.imports.take() {
         out.data.push(ryvex_ir::Data {
@@ -765,6 +783,14 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         dynamic: None,
         unwind: None,
     };
+    // What the inliner is told: `noinline` but at -O0 (where clang marks
+    // every function `noinline optnone`, and RYVEX optimizes them all the
+    // same), `alwaysinline`.
+    if lf.has_attr(cx.m, "alwaysinline") {
+        fx.f.inline = ryvex_ir::Inline::Always;
+    } else if lf.has_attr(cx.m, "noinline") && !lf.has_attr(cx.m, "optnone") {
+        fx.f.inline = ryvex_ir::Inline::Never;
+    }
     let mut line = lf.line;
     fx.body(&mut line).map_err(|e| {
         let at = if e.line > 0 { e.line } else { line };

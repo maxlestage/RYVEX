@@ -430,6 +430,129 @@ attributes #1 = {{ \"target-features\"=\"+avx2\" }}
     assert_eq!(ryvex_llvm::import_for(&text, aarch64).unwrap().cpu, Features::BASELINE);
 }
 
+/// The functions of `android/stack_protector.c` of ryvex-c that an
+/// object calls `__stack_chk_fail` from, by the listing of `llvm-objdump
+/// -dr`.
+fn guarded(object: &Path) -> Result<std::collections::BTreeSet<String>, String> {
+    const GUARDED: &[&str] = &[
+        "keep",
+        "scalars",
+        "char_buffer",
+        "small_chars",
+        "int_array",
+        "struct_buffer",
+        "address_taken",
+        "from_alloca",
+        "variable_length",
+        "fill",
+        "inlines_a_buffer",
+        "smash",
+        "main",
+    ];
+    let out = Command::new("llvm-objdump").arg("-dr").arg(object).output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("llvm-objdump: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let mut function = String::new();
+    let mut found = std::collections::BTreeSet::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some((_, label)) = line.strip_suffix(">:").and_then(|l| l.split_once(" <")) {
+            function = label.to_string();
+        } else if line.contains("__stack_chk_fail") && GUARDED.contains(&function.as_str()) {
+            found.insert(function.clone());
+        }
+    }
+    Ok(found)
+}
+
+/// The stack protector clang asks for in its IR for x86-64 Linux (`ssp`,
+/// `sspstrong` and `sspreq`, from `-fstack-protector`, `-strong` and
+/// `-all`), on `android/stack_protector.c` of ryvex-c, natively: the
+/// functions that call `__stack_chk_fail` in the objects of RYVEX are
+/// those of clang's objects at the same level, from the IR of -O0 as is,
+/// of -O2 as is and optimized, and of clang before its optimizer
+/// (`-Xclang -disable-llvm-passes`) optimized by RYVEX, whose inliner
+/// gives `fill`'s buffer to its caller as clang's does. With an array that
+/// overflows, the program of the IR stops as clang's does.
+#[test]
+fn the_stack_protector_of_the_ir_is_clang_s() {
+    let test = "the stack protector of the IR";
+    if Arch::host() != Some(Arch::X86_64) || !cfg!(target_os = "linux") {
+        eprintln!("{test}: for x86-64 Linux: skipped");
+        return;
+    }
+    if !works("clang", &["--version"]) || !works("llvm-objdump", &["--version"]) || !works("cc", &["--version"]) {
+        eprintln!("{test}: no clang, llvm-objdump or cc: skipped");
+        return;
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/android/stack_protector.c");
+    let src_s = src.to_str().unwrap();
+    let dir = TempDir::new("stack-protector");
+    let target = ryvex_codegen::Target::new(Arch::X86_64, ryvex_codegen::Os::Linux);
+    // The objects of RYVEX from the IR of clang with these flags: as it is
+    // imported, and optimized; each with the stack protector.
+    let ryvex = |flags: &[&str], name: &str| -> Result<[PathBuf; 2], String> {
+        let ll = dir.path(&format!("{name}.ll"));
+        let mut args = flags.to_vec();
+        args.extend(["-S", "-emit-llvm", src_s, "-o", ll.to_str().unwrap()]);
+        run_tool("clang", &args)?;
+        let text = std::fs::read_to_string(&ll).unwrap();
+        let (plain, opt) = import(&text, Arch::X86_64)?;
+        let mut objects = vec![];
+        for (what, mut m) in [("", plain), ("-opt", opt)] {
+            ryvex_codegen::stack_protector::protect_module(&mut m, target);
+            verify::module(&m).map_err(|e| format!("verify with the stack protector: {e}"))?;
+            let obj = ryvex_x64::X64.compile(&m).map_err(|e| format!("x64: {e}"))?;
+            let o = dir.path(&format!("{name}{what}.o"));
+            std::fs::write(&o, ryvex_codegen::elf::write_object(&obj).map_err(|e| e.to_string())?).unwrap();
+            objects.push(o);
+        }
+        Ok([objects[0].clone(), objects[1].clone()])
+    };
+    let clang = |flags: &[&str]| -> Result<PathBuf, String> {
+        let o = dir.path("clang.o");
+        let mut args = flags.to_vec();
+        args.extend(["-c", src_s, "-o", o.to_str().unwrap()]);
+        run_tool("clang", &args)?;
+        Ok(o)
+    };
+    let mut counts = vec![];
+    for flag in ["-fstack-protector", "-fstack-protector-strong", "-fstack-protector-all"] {
+        let at_o0 = guarded(&clang(&["-O0", flag]).unwrap()).unwrap();
+        let at_o2 = guarded(&clang(&["-O2", flag]).unwrap()).unwrap();
+        assert!(at_o0.contains("fill") && at_o2.contains("inlines_a_buffer"), "{flag}: {at_o0:?} {at_o2:?}");
+        let [plain, _] = ryvex(&["-O0", flag], "O0").unwrap();
+        assert_eq!(guarded(&plain).unwrap(), at_o0, "{flag}: from the IR of -O0");
+        let [plain, opt] = ryvex(&["-O2", flag], "O2").unwrap();
+        assert_eq!(guarded(&plain).unwrap(), at_o2, "{flag}: from the IR of -O2");
+        assert_eq!(guarded(&opt).unwrap(), at_o2, "{flag}: from the IR of -O2, optimized");
+        let [_, opt] = ryvex(&["-O2", "-Xclang", "-disable-llvm-passes", flag], "unoptimized").unwrap();
+        assert_eq!(guarded(&opt).unwrap(), at_o2, "{flag}: from the IR before clang's optimizer, optimized");
+        counts.push(format!("{flag}: {} at -O0, {} at -O2", at_o0.len(), at_o2.len()));
+    }
+    for overflow in [false, true] {
+        let mut flags = vec!["-O2", "-fstack-protector-strong"];
+        if overflow {
+            flags.push("-DOVERFLOW");
+        }
+        let reference = dir.path("reference");
+        let mut args = flags.clone();
+        args.extend([src_s, "-o", reference.to_str().unwrap()]);
+        run_tool("clang", &args).unwrap();
+        let want = run_exe(&reference).unwrap();
+        assert_eq!(want.1 != 0, overflow, "{want:?}");
+        for object in ryvex(&flags, "overflow").unwrap() {
+            let exe = object.with_extension("exe");
+            run_tool("cc", &[object.to_str().unwrap(), "-o", exe.to_str().unwrap(), "-no-pie"]).unwrap();
+            assert_eq!(run_exe(&exe).unwrap(), want, "{}: overflow {overflow}", object.display());
+        }
+    }
+    eprintln!(
+        "{test}: the functions protected as clang's ({}), the overflow stopped as clang stops it",
+        counts.join(", ")
+    );
+}
+
 /// The vectors of `simd.c` and `simd_lanes.c` of ryvex-c, compiled by clang
 /// with `-msse4.1` and `-march=x86-64-v3` at -O0 and -O2 (as far as this
 /// processor has them): RYVEX reads the extensions in the attributes of

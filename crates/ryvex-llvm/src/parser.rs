@@ -1,19 +1,24 @@
 //! The parser of textual LLVM IR, as LLVM 18 to 21 print it.
 //!
 //! Lines the translation has no use for are skipped whole: metadata
-//! (`!0 = ...`), attribute groups (`attributes #0 = ...`), comdats, debug
-//! records (`#dbg_value(...)`). Instructions are one per line (except
-//! `switch`), so what follows the operands on the line (`, align 4`,
-//! `, !dbg !12`, `#3`) is skipped as well.
+//! (`!0 = ...`) but the flags of the module, comdats, debug records
+//! (`#dbg_value(...)`); of the attribute groups (`attributes #0 = ...`),
+//! only their `"key"="value"` pairs and their words are kept.
+//! Instructions are one per line (except `switch`), so what follows the
+//! operands on the line (`, align 4`, `, !dbg !12`, `#3`) is skipped as
+//! well.
 
 use crate::Error;
 use crate::lexer::{Tok, Token, lex};
 use crate::llvm::*;
+use std::collections::HashMap;
 
 pub fn parse(text: &str) -> Result<Module, Error> {
     let toks = lex(text)?;
-    let mut p = Parser { toks, pos: 0, module: Module::default() };
+    let mut p = Parser { toks, pos: 0, module: Module::default(), pairs: HashMap::new(), flags: vec![] };
     p.module()?;
+    let flags = p.flags.iter().filter_map(|n| p.pairs.get(n).cloned()).collect();
+    p.module.flags = flags;
     Ok(p.module)
 }
 
@@ -21,6 +26,12 @@ struct Parser {
     toks: Vec<Token>,
     pos: usize,
     module: Module,
+    /// The nodes of metadata of the form `!{i32 K, !"name", value}`, a
+    /// string or an integer, by their names: the flags of the module are
+    /// among them.
+    pairs: HashMap<String, (String, String)>,
+    /// The nodes `!llvm.module.flags` names.
+    flags: Vec<String>,
 }
 
 /// The words that start a constant (and so end a list of attributes).
@@ -278,7 +289,8 @@ impl Parser {
                     self.module.types.insert(name, ty);
                 }
                 Tok::Global(name) => self.global(name)?,
-                // source_filename, attributes, metadata, comdats, summaries,
+                Tok::Meta(name) if !name.is_empty() => self.metadata(name),
+                // source_filename, attributes, comdats, summaries,
                 // uselistorder...
                 _ => self.skip_line(),
             }
@@ -706,13 +718,13 @@ impl Parser {
     }
 
     /// `attributes #N = { ... }`: the attributes `"key"="value"` of the
-    /// group, the others passed over.
+    /// group, and its words.
     fn attribute_group(&mut self) -> Result<(), Error> {
         self.pos += 1;
         let Tok::Hash(n) = self.next()? else { return self.unexpected("`#`") };
         self.expect_punct('=')?;
         self.expect_punct('{')?;
-        let mut attrs = vec![];
+        let (mut attrs, mut words) = (vec![], vec![]);
         loop {
             match self.next()? {
                 Tok::Punct('}') => break,
@@ -722,11 +734,67 @@ impl Parser {
                         self.pos += 2;
                     }
                 }
+                Tok::Ident(w) => words.push(w),
                 _ => {}
             }
         }
-        self.module.attributes.insert(n, attrs);
+        self.module.attributes.insert(n.clone(), attrs);
+        self.module.attribute_words.insert(n, words);
         Ok(())
+    }
+
+    /// A line of metadata, `!name = ...`: kept when it is the list of the
+    /// flags of the module, or a node that may be one of them (`!{i32 K,
+    /// !"name", value}`, its value a string or an integer).
+    fn metadata(&mut self, name: String) {
+        let line = self.line();
+        // Only a tuple, `!{...}`, can be: the others are passed over.
+        let at = if matches!(self.peek_at(2), Some(Tok::Ident(d)) if d == "distinct") { 3 } else { 2 };
+        let tuple = matches!(self.peek_at(1), Some(Tok::Punct('=')))
+            && matches!(self.peek_at(at), Some(Tok::Meta(m)) if m.is_empty())
+            && matches!(self.peek_at(at + 1), Some(Tok::Punct('{')));
+        if !tuple {
+            self.skip_line();
+            return;
+        }
+        let mut toks = vec![];
+        while let Some(t) = self.toks.get(self.pos).filter(|t| t.line == line) {
+            toks.push(t.tok.clone());
+            self.pos += 1;
+        }
+        let body = match &toks[..] {
+            [
+                Tok::Meta(_),
+                Tok::Punct('='),
+                Tok::Ident(d),
+                Tok::Meta(m),
+                Tok::Punct('{'),
+                body @ ..,
+                Tok::Punct('}'),
+            ] if d == "distinct" && m.is_empty() => body,
+            [Tok::Meta(_), Tok::Punct('='), Tok::Meta(m), Tok::Punct('{'), body @ .., Tok::Punct('}')]
+                if m.is_empty() =>
+            {
+                body
+            }
+            _ => return,
+        };
+        if name == "llvm.module.flags" {
+            self.flags =
+                body.iter().filter_map(|t| if let Tok::Meta(n) = t { Some(n.clone()) } else { None }).collect();
+            return;
+        }
+        // The lexer reads `!"name"` as the name of a node.
+        if let [Tok::Ident(_), Tok::Int(_), Tok::Punct(','), Tok::Meta(key), Tok::Punct(','), value @ ..] = body
+            && !key.is_empty()
+        {
+            let value = match value {
+                [Tok::Meta(v)] if !v.is_empty() => v.clone(),
+                [Tok::Ident(_), Tok::Int(n)] => n.clone(),
+                _ => return,
+            };
+            self.pairs.insert(name, (key.clone(), value));
+        }
     }
 
     fn function(&mut self, define: bool) -> Result<(), Error> {
@@ -796,13 +864,14 @@ impl Parser {
         }
         let mut blocks = vec![];
         let mut personality = None;
-        let (mut attr_groups, mut string_attrs) = (vec![], vec![]);
+        let (mut attr_groups, mut string_attrs, mut attr_words) = (vec![], vec![], vec![]);
         if define {
             // Function attributes, section, comdat, personality... up to `{`.
             while !self.is_punct('{') {
                 match self.peek() {
                     None => return self.err(format!("@{name}: no body")),
                     Some(Tok::Hash(n)) => attr_groups.push(n.clone()),
+                    Some(Tok::Ident(w)) => attr_words.push(w.clone()),
                     Some(Tok::Str(k)) => {
                         if let (Some(Tok::Punct('=')), Some(Tok::Str(v))) = (self.peek_at(1), self.peek_at(2)) {
                             let k = String::from_utf8_lossy(k).into_owned();
@@ -836,6 +905,7 @@ impl Parser {
             line,
             attr_groups,
             string_attrs,
+            attr_words,
         });
         Ok(())
     }

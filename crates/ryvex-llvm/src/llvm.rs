@@ -358,6 +358,9 @@ pub struct Function {
     /// The attributes of a definition of the form `"key"="value"` written
     /// after its parameters.
     pub string_attrs: Vec<(String, String)>,
+    /// The words written after the parameters of a definition (`noinline`,
+    /// `sspstrong`...; and the other words there).
+    pub attr_words: Vec<String>,
 }
 
 impl Function {
@@ -370,6 +373,13 @@ impl Function {
     pub fn string_attr<'a>(&'a self, module: &'a Module, key: &str) -> Option<&'a str> {
         let mut groups = self.attr_groups.iter().filter_map(|g| module.attributes.get(g)).flatten();
         self.string_attrs.iter().chain(&mut groups).find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// Whether the function has an attribute of one word (`ssp`,
+    /// `noinline`...), written with it or in one of its groups.
+    pub fn has_attr(&self, module: &Module, word: &str) -> bool {
+        let mut groups = self.attr_groups.iter().filter_map(|g| module.attribute_words.get(g)).flatten();
+        self.attr_words.iter().chain(&mut groups).any(|w| w == word)
     }
 }
 
@@ -414,11 +424,23 @@ pub struct Module {
     /// The attributes `"key"="value"` of each group (`attributes #0 =
     /// {...}`), by its number.
     pub attributes: HashMap<String, Vec<(String, String)>>,
+    /// The words of each group (`noinline`, `ssp`...; and the other words
+    /// there), by its number.
+    pub attribute_words: HashMap<String, Vec<String>>,
+    /// The flags of the module (`!llvm.module.flags`) whose value is a
+    /// string or an integer, by their names: `("PIC Level", "2")`,
+    /// `("stack-protector-guard", "global")`.
+    pub flags: Vec<(String, String)>,
 }
 
 impl Module {
     pub fn function(&self, name: &str) -> Option<&Function> {
         self.functions.iter().find(|f| f.name == name)
+    }
+
+    /// The value of a flag of the module ([`Module::flags`]).
+    pub fn flag(&self, name: &str) -> Option<&str> {
+        self.flags.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
     pub fn global(&self, name: &str) -> Option<&Global> {

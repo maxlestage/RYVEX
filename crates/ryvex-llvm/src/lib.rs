@@ -101,6 +101,7 @@ mod consts;
 mod intrinsics;
 mod lexer;
 mod parser;
+mod ssp;
 mod vectors;
 
 pub use ryvex_codegen::{Arch, Os, Target};

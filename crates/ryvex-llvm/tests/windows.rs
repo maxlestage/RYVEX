@@ -557,6 +557,29 @@ define i64 @third(ptr %x) {
         if result != "i128" {
             assert_eq!(m.function("same").unwrap().params, params, "{result}");
         }
+        if result == "i128" || !params.contains(&Ptr) && !params[0].is_vector() {
+            continue;
+        }
+        // A variable argument is passed as a named one: a vector of 16
+        // bytes of the lanes of the IR whole, which the backend passes by
+        // address, as clang passes an `__m128` among `...`.
+        let text = format!(
+            "target triple = \"x86_64-pc-windows-msvc\"\ndeclare void @sum(i32, ...)\ndefine void @give(ptr %x) {{\n  \
+             %v = load {result}, ptr %x\n  call void (i32, ...) @sum(i32 1, {result} %v, double 1.0)\n  ret void\n}}\n"
+        );
+        let m = imported(&text, false).unwrap_or_else(|e| panic!("{result}: {e}"));
+        let f = m.function("give").unwrap();
+        let args = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find_map(|&v| match f.inst(v) {
+                ryvex_ir::Inst::Call(name, args, _) if name == "sum" => Some(args.clone()),
+                _ => None,
+            })
+            .expect("the call");
+        let types: Vec<ryvex_ir::Type> = args.iter().map(|&a| f.value_type(a)).collect();
+        assert_eq!(types[1..1 + params.len()], *params, "{result} among the variable arguments");
     }
     let wider = "target triple = \"x86_64-pc-windows-msvc\"\ndefine void @f(<16 x float> %v) {\n  ret void\n}\n";
     let refusal = imported(wider, false).expect_err("a vector of 64 bytes");

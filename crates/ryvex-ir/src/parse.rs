@@ -414,6 +414,18 @@ impl Parser {
         } else if self.eat_word("alwaysinline") {
             f.inline = Inline::Always;
         }
+        if self.eat_word("ssp") {
+            let (level, holds) = (self.word()?, self.word()?);
+            match crate::StackProtect::from_words(&level, &holds) {
+                Some(p) => f.protect = p,
+                None => {
+                    return self.err(format!(
+                        "ssp {level} {holds}: a level (off, basic, strong, all), then what the frame holds \
+                         (nothing, arrays, buffers)"
+                    ));
+                }
+            }
+        }
         f.extra_rets = extra_rets;
         f.sret = sret;
         f.quads = quads;

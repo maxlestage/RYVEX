@@ -607,22 +607,21 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
 
 /// The last step of [`compile_unit`]: the optimizer, at the level of the
 /// options, for their target, then the stack protector the options ask
-/// for (checked to be one of the target by [`preprocess_unit`]).
+/// for (checked to be one of the target by [`preprocess_unit`]). Each
+/// function asks for it before the optimizer, with what its frame holds,
+/// so that a function that gets arrays by inlining is protected, as clang
+/// protects it.
 pub fn optimize_unit(c: &mut Compiled, options: &Options) {
-    ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
-    if ryvex_codegen::stack_protector::guard(options.target()).is_some() {
+    let target = options.target();
+    if ryvex_codegen::stack_protector::guard(target).is_some() {
         let holds = |name: &str| match c.frames.binary_search_by(|(f, _)| f.as_str().cmp(name)) {
             Ok(i) => c.frames[i].1,
             Err(_) => Holds::Nothing,
         };
-        let protected = ryvex_codegen::stack_protector::protect_module(
-            &mut c.module,
-            options.target(),
-            options.stack_protector,
-            holds,
-        );
-        debug_assert!(protected.is_ok());
+        ryvex_codegen::stack_protector::request(&mut c.module, options.stack_protector, holds);
     }
+    ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
+    ryvex_codegen::stack_protector::protect_module(&mut c.module, target);
 }
 
 fn compile_source(name: &str, path: Option<PathBuf>, source: &str, options: &Options) -> Result<Compiled, Diagnostics> {
