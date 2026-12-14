@@ -21,8 +21,18 @@
 //! a call may write is what the alias analysis cannot keep apart from it: a
 //! store through an address of another object, or of the same root at other
 //! bytes, keeps what is known; a call keeps what is known of the objects
-//! that did not escape and that it is not given. No loop is crossed: what a
-//! loop reads again on each turn is left to [`crate::licm`].
+//! that did not escape and that it is not given.
+//!
+//! Before that walk, the loads that read what every way into their block
+//! gives (an `if` whose two sides store, a loop that reads at each turn
+//! what it stored on the turn before) read it through phis, from a
+//! dataflow over the whole graph with the same alias analysis; a load
+//! known on every way in but one forward edge moves to that edge (the
+//! module `joins`). Only the memory of objects that did not escape goes around
+//! a loop: the rest is read again at each turn, as [`crate::licm`] leaves
+//! it.
+
+mod joins;
 
 use crate::alias::{Analysis, Pts, Root};
 use crate::util::{Replacements, remove_marked};
@@ -330,8 +340,15 @@ pub fn run_ilp32_big(f: &mut Function) -> bool {
 pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
     let layout = layout.into();
     debug_assert!(Type::ALL.iter().chain(&Type::VECTORS).all(|t| t.bytes() as i64 <= WIDEST));
-    let an = Analysis::new(f);
+    // Across the joins first; the walk then starts from what that left, with
+    // an analysis of the function as it is (the graph stays: only
+    // instructions are added and removed).
     let cfg = Cfg::new(f);
+    let mut an = Analysis::new(f);
+    let joined = joins::run(f, &cfg, &an, layout);
+    if joined {
+        an = Analysis::new(f);
+    }
     let dom = DomTree::new(&cfg);
     let mut repl = Replacements::new(f);
     let mut dead = vec![false; f.insts.len()];
@@ -461,5 +478,5 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
     }
     let changed = repl.apply(f);
     remove_marked(f, &dead);
-    changed
+    changed || joined
 }

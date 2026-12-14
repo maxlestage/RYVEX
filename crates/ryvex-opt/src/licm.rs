@@ -85,7 +85,7 @@ fn inner_blocks(f: &Function, all: &[Loop], l: &Loop) -> Vec<bool> {
 /// Whether an instruction may stop the program, or not come back: a call,
 /// a system call, a division that may trap, an `alloca` (the stack may run
 /// out).
-fn may_stop(f: &Function, inst: &Inst) -> bool {
+pub(crate) fn may_stop(f: &Function, inst: &Inst) -> bool {
     inst.is_call() || matches!(inst, Inst::Sys(..) | Inst::Alloca(..)) || division_may_trap(f, inst)
 }
 
@@ -112,7 +112,7 @@ fn runs_first(f: &Function, cfg: &Cfg, dom: &DomTree, l: &Loop, inner: &[bool], 
 
 /// Whether a load of `ty` at `a + o` can run where it was not going to: its
 /// bytes are inside a slot, at an offset aligned for its type.
-fn in_slot(f: &Function, a: Value, o: i32, bytes: u32) -> bool {
+pub(crate) fn in_slot(f: &Function, a: Value, o: i32, bytes: u32) -> bool {
     let (Root::Value(r), Some(at)) = Analysis::location(f, a, o as i64) else { return false };
     let Inst::Slot { size, align } = *f.inst(r) else { return false };
     let bytes = bytes as i64;

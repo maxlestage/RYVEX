@@ -78,9 +78,11 @@ void element(volatile long *v) { v[1] = 13; v[1] = 14; }
 struct regs copy(volatile struct regs *r) { return *r; }
 int increment(void) { return ++a; }
 int compound(void) { b += 3; return b; }
+int joined(int c) { if (c) a = 1; else a = 2; return a; }
 
 int plain_a;
 int plain_loads(void) { return plain_a + plain_a; }
+int plain_joined(int c) { if (c) plain_a = 1; else plain_a = 2; return plain_a; }
 "#;
 
 #[test]
@@ -106,6 +108,10 @@ fn volatile_accesses_stay_in_order() {
             check("copy", &["copy"]);
             check("increment", &["load", "store"]);
             check("compound", &["load", "store", "load"]);
+            // Written on each side of an `if`, read again after it.
+            let (mut got, what) = at("joined");
+            got.sort();
+            assert_eq!(got, ["load", "store 1", "store 2"], "{what}");
             // The loop reads the flag each time: the read is in the loop.
             let (got, what) = at("wait");
             assert_eq!(got, ["load"], "{what}");
@@ -120,6 +126,10 @@ fn volatile_accesses_stay_in_order() {
                 let f = function(&m, "plain_loads");
                 let loads = f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), Inst::Load(..)));
                 assert_eq!(loads.count(), 1, "{}: plain_loads:\n{f}", arch.name());
+                // What each side of an `if` wrote is not read again.
+                let f = function(&m, "plain_joined");
+                let loads = f.blocks.iter().flat_map(|b| &b.insts).filter(|&&v| matches!(f.inst(v), Inst::Load(..)));
+                assert_eq!(loads.count(), 0, "{}: plain_joined:\n{f}", arch.name());
             }
         }
     }
