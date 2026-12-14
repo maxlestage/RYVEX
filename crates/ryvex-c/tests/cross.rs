@@ -353,14 +353,11 @@ impl Machine {
     /// A C file compiled by ryvex-c, as an ELF object.
     fn by_ryvex(self, path: &Path, level: Level, defines: &[&str]) -> Vec<u8> {
         use ryvex_codegen::cpu::{self, Features};
+        // The macros of the processor too (`__AVX__`, `__AVX2__`), as
+        // clang predefines them with -mavx2.
         let features = if self.avx2() { Features::X86_64_V3 } else { cpu::current() };
-        // The macros clang predefines with -mavx2, which ryvex-c does not.
-        let mut defines = defines.to_vec();
-        if self.avx2() {
-            defines.extend(["__AVX__", "__AVX2__"]);
-        }
         cpu::with(features, || {
-            let c = ryvex_c::compile_unit(path, &self.options(level, &defines))
+            let c = ryvex_c::compile_unit(path, &self.options(level, defines))
                 .unwrap_or_else(|e| panic!("{} for {}: {e}", path.display(), self.name()));
             elf::write_object(&self.backend(&c.module)).unwrap()
         })

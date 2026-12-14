@@ -1517,6 +1517,20 @@ impl Parser {
                 self.declare_function(&name, &name, f.clone(), loc)?;
                 return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
             }
+            // The square roots, with their prototype of <math.h>: the
+            // optimizer computes them in place (see [`crate::sqrt`]).
+            let t = match base {
+                "sqrt" => Some(DOUBLE),
+                "sqrtf" => Some(Type::Float),
+                "sqrtl" => Some(Type::Double(true)),
+                _ => None,
+            };
+            if let Some(t) = t {
+                let f = Rc::new(FuncType { ret: t.clone(), params: vec![t], variadic: false, prototyped: true });
+                let name: Rc<str> = base.into();
+                self.declare_function(&name, &name, f.clone(), loc)?;
+                return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
+            }
         }
         if self.is("(") && !name.starts_with("__builtin_") {
             // An implicit declaration, as C89 has it and GCC up to 13

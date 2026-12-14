@@ -70,9 +70,17 @@ gcc, clang or ryvex-cc to the ryvex executable):
   -fno-common, -fcommon, -ffunction-sections, -fdata-sections,
   -fno-strict-aliasing, -fwrapv, -fno-strict-overflow (RYVEX's IR wraps and has no
   type-based aliasing), -fno-omit-frame-pointer, -fcf-protection...,
-  -fstack-clash-protection, -fno-plt, -flto, -ffast-math, -fno-math-errno,
-  -fexceptions, -funwind-tables, -fno-builtin, -fdiagnostics-..., -f...-prefix-map=...
+  -fstack-clash-protection, -fno-plt, -flto, -fexceptions, -funwind-tables,
+  -fdiagnostics-..., -f...-prefix-map=...
                    accepted with no effect (no CET, no LTO)
+  -fno-math-errno, -ffast-math   the functions of mathematics set no errno (the
+                   default for Android, macOS and FreeBSD, as with clang): on x86-64
+                   from -O1 on, sqrt and sqrtf are the instruction (sqrtsd, vsqrtsd)
+                   alone; -fmath-errno (the default elsewhere): the instruction where
+                   the operand is not below zero, the call of the C library for the
+                   others; clang's other uses of these options are not made
+  -fno-builtin, -fno-builtin-sqrt...   the calls to sqrt stay calls (also with
+                   -ffreestanding)
   -fstack-protector, -fstack-protector-strong, -fstack-protector-all
                    a canary in the frame of the functions with arrays (of char of 8
                    bytes or more; -strong: any array, or a local whose address is
@@ -538,13 +546,7 @@ const NO_EFFECT_F: &[&str] = &[
     "no-asynchronous-unwind-tables",
     "unwind-tables",
     "no-unwind-tables",
-    "builtin",
-    "no-builtin",
     "hosted",
-    "math-errno",
-    "no-math-errno",
-    "fast-math",
-    "no-fast-math",
     "trapping-math",
     "no-trapping-math",
     "finite-math-only",
@@ -600,7 +602,6 @@ const NO_EFFECT_F_PREFIX: &[&str] = &[
     "file-prefix-map=",
     "macro-prefix-map=",
     "fp-contract=",
-    "no-builtin-",
     "no-sanitize=",
     "excess-precision=",
     "stack-protector",
@@ -848,7 +849,17 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-marm" => thumb = false,
             _ if a.starts_with("-march=") || Features::BASELINE.option(&a).is_some() => cpu_options.push(a),
             "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
-            _ if a.starts_with("-ffreestanding") => freestanding = true,
+            _ if a.starts_with("-ffreestanding") => {
+                freestanding = true;
+                o.builtins = false;
+            }
+            "-fmath-errno" => o.math_errno = Some(true),
+            "-fno-math-errno" | "-ffast-math" => o.math_errno = Some(false),
+            "-fno-fast-math" => o.math_errno = None,
+            "-fbuiltin" => o.builtins = true,
+            "-fno-builtin" | "-fno-builtin-sqrt" | "-fno-builtin-sqrtf" => o.builtins = false,
+            // The others name functions RYVEX does not compute in place.
+            _ if a.starts_with("-fno-builtin-") => {}
             _ if a.starts_with("-fvisibility=") => {
                 line.hidden_by_default = match &a["-fvisibility=".len()..] {
                     "hidden" | "internal" => true,
@@ -930,10 +941,12 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
 }
 
 /// The extensions of x86-64 that `-march=`, `-msse4.1`, `-mno-avx`... ask
-/// for, in their order; the macros clang defines for them (`__SSE4_1__`,
-/// `__AVX__`...). For i686 they are accepted with no effect (its backend
-/// computes the vectors lane by lane), for the other architectures
-/// `-march=` too, and the extensions of x86-64 refused.
+/// for, in their order; ryvex-c predefines the macros clang defines for
+/// them (`__SSE4_1__`, `__AVX__`...) for the processor of the thread
+/// ([`ryvex_c::pp::predefined`]), before the `-D` and `-U`. For i686 they
+/// are accepted with no effect (its backend computes the vectors lane by
+/// lane), for the other architectures `-march=` too, and the extensions of
+/// x86-64 refused.
 fn cpu_of(o: &mut ryvex_c::Options, options: &[String]) -> Result<Features, String> {
     let mut cpu = Features::BASELINE;
     for a in options {
@@ -943,9 +956,6 @@ fn cpu_of(o: &mut ryvex_c::Options, options: &[String]) -> Result<Features, Stri
             _ if a.starts_with("-march=") => {}
             arch => return Err(format!("{a}: an extension of x86-64, which {} does not have", arch.name())),
         }
-    }
-    for m in cpu.macros() {
-        o.define(m);
     }
     Ok(cpu)
 }
@@ -1246,15 +1256,18 @@ mod tests {
         };
         let l = parse(args(&target(&["-msse4.1"]))).unwrap();
         assert_eq!(l.cpu, Features::BASELINE.with(Features::SSE4_1));
-        assert!(l.opts.defines.iter().any(|(k, _)| k == "__SSE4_1__"));
-        assert!(!l.opts.defines.iter().any(|(k, _)| k == "__SSE4_2__"));
+        let predefined = |l: &Line| ryvex_codegen::cpu::with(l.cpu, || ryvex_c::pp::predefined(l.opts.target()));
+        assert!(predefined(&l).lines().any(|m| m == "#define __SSE4_1__ 1"));
+        assert!(!predefined(&l).contains("__SSE4_2__"));
         let l = parse(args(&target(&["-march=x86-64-v3", "-mno-avx2"]))).unwrap();
         assert_eq!(l.cpu, Features::X86_64_V2.with(Features::AVX));
         assert_eq!(parse(args(&target(&["-march=haswell"]))).unwrap().cpu, Features::X86_64_V3);
         assert_eq!(parse(args(&target(&["-march=pentium4", "-mtune=generic"]))).unwrap().cpu, Features::BASELINE);
         let l = parse(args(&target(&[]))).unwrap();
         assert_eq!(l.cpu, Features::BASELINE);
-        assert!(!l.opts.defines.iter().any(|(k, _)| k.starts_with("__SSE")));
+        assert!(!predefined(&l).contains("__SSE3__"));
+        let l = parse(args(&target(&["-march=x86-64-v3"]))).unwrap();
+        assert!(["__AVX__", "__AVX2__", "__POPCNT__"].iter().all(|m| predefined(&l).contains(m)));
         if let Some(native) = Features::native() {
             assert_eq!(parse(args(&target(&["-march=native"]))).unwrap().cpu, native);
         }

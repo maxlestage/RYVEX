@@ -124,6 +124,9 @@ fn compile_function_unwind(
         ryvex_codegen::prepare::split_wide(f, "x86-64 without AVX (-mavx, -mavx2)")?
     };
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
+    // The choices of floats of branches without a jump.
+    let converted = lower::if_convert(f);
+    let f = converted.as_ref().unwrap_or(f);
     ryvex_codegen::results::refuse(f, "x86-64", |types, conv| {
         lower::result_regs_for(conv, lower::Conv::SysV, types).is_some()
     })?;

@@ -241,6 +241,9 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
                     import library of the DLL (-lNAME)"
             .into());
     }
+    // The extensions of x86-64 the code may use (-msse4.1, -mavx, -march=),
+    // and the macros of clang for them.
+    let _cpu = ryvex_codegen::cpu::scoped(line.cpu);
     if line.stage == Stage::Preprocess || line.deps.as_ref().is_some_and(|d| d.only) {
         return preprocess(&line, &sources);
     }
@@ -286,8 +289,6 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     // (RYVEX_ALIGN chooses otherwise, `branches` keeping the jumps off the
     // boundaries of 32 bytes).
     let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(opts.opt as u8)?);
-    // The extensions of x86-64 the code may use (-msse4.1, -mavx, -march=).
-    let _cpu = ryvex_codegen::cpu::scoped(line.cpu);
     // The stack realigned by every function of i686 (-mstackrealign).
     let _realign = ryvex_codegen::realign::scoped(line.stack_realign);
     // Thumb-2 for ARMv7 (-mthumb).
@@ -686,15 +687,15 @@ fn front_end(
 }
 
 /// What the optimizer made of the module of a unit: kept whole under the
-/// key of the unit, the level and the stack protector (the target is in
-/// the key), the module
+/// key of the unit, the level, the stack protector and what the square
+/// roots become (the target is in the key), the module
 /// that the optimizer gets being the module the front-end makes of that
 /// unit for that target. A unit that did not change is not optimized
 /// again; one that did is optimized with the work kept of each function.
 const OPTIMIZED: &str = "c-optimized";
 
 fn optimize(c: &mut ryvex_c::Compiled, key: Option<&[u8]>, opts: &ryvex_c::Options, incremental: &mut Incremental) {
-    let level = [opts.opt as u8, opts.stack_protector as u8];
+    let level = [opts.opt as u8, opts.stack_protector as u8, opts.math_errno() as u8 | (opts.builtins as u8) << 1];
     if let Some(key) = key
         && let Some(bytes) = incremental.kept(OPTIMIZED, &[key, &level])
         && let Some(optimized) = decode_unit(&bytes)

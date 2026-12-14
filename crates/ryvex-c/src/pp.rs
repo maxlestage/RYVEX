@@ -261,7 +261,8 @@ const QUAD_MACROS: [(&str, &str); 13] = [
     ("__DECIMAL_DIG__", "36"),
 ];
 
-/// The macros defined before any file, for a target.
+/// The macros defined before any file, for a target, and on x86-64 for
+/// the processor of the thread ([`ryvex_codegen::cpu`]).
 pub fn predefined(target: Target) -> String {
     let (arch, os) = (target.arch, target.os);
     // The Microsoft compiler only defines `__STDC__` when it refuses its
@@ -872,6 +873,12 @@ pub fn predefined(target: Target) -> String {
 #define __SSE2_MATH__ 1
 ",
             );
+            // Those of the extensions the code is for (`-msse4.1`, `-mavx`,
+            // `-march=`: [`ryvex_codegen::cpu::current`]), as clang has them:
+            // `__SSE3__`, `__SSE4_1__`, `__AVX__`, `__AVX2__`...
+            for m in ryvex_codegen::cpu::current().macros() {
+                s.push_str(&format!("#define {m} 1\n"));
+            }
             if os == Os::Windows {
                 s.push_str("#define _M_X64 100\n#define _M_AMD64 100\n");
             }

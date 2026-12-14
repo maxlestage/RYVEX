@@ -92,6 +92,113 @@ impl<'a> Callees<'a> {
     }
 }
 
+/// How `c ? a : b`, of floats chosen by a comparison of floats `c`, is
+/// computed without a jump, as clang computes it: `maxsd` or `minsd` when
+/// it chooses the greater or the smaller of the two compared (strictly:
+/// what those give for a NaN and for two zeros); else, with AVX, a mask of
+/// the comparison and `vblendvpd`.
+fn float_choice(f: &ryvex_ir::Function, c: Value, a: Value, b: Value, avx: bool) -> Option<FloatSelect> {
+    let I::Fcmp(cond, x, y) = *f.inst(c) else { return None };
+    let t = f.ty(a)?;
+    if !matches!(t, Type::F32 | Type::F64) || f.ty(x) != Some(t) || f.ty(b) != Some(t) {
+        return None;
+    }
+    Some(match cond {
+        FCond::Gt if (a, b) == (x, y) => FloatSelect::Op(FOp::Max, x, y),
+        FCond::Gt if (a, b) == (y, x) => FloatSelect::Op(FOp::Min, y, x),
+        FCond::Lt if (a, b) == (x, y) => FloatSelect::Op(FOp::Min, x, y),
+        FCond::Lt if (a, b) == (y, x) => FloatSelect::Op(FOp::Max, y, x),
+        _ if !avx => return None,
+        // `gt` and `ge` as `lt` and `le` of the operands swapped.
+        FCond::Eq => FloatSelect::Blend { pred: 0, x, y, t: a, f: b },
+        FCond::Lt => FloatSelect::Blend { pred: 1, x, y, t: a, f: b },
+        FCond::Le => FloatSelect::Blend { pred: 2, x, y, t: a, f: b },
+        FCond::Ne => FloatSelect::Blend { pred: 4, x, y, t: a, f: b },
+        FCond::Gt => FloatSelect::Blend { pred: 1, x: y, y: x, t: a, f: b },
+        FCond::Ge => FloatSelect::Blend { pred: 2, x: y, y: x, t: a, f: b },
+    })
+}
+
+/// The choices of floats that a branch on a comparison of floats makes
+/// (`x > y ? x : y`: a diamond or a triangle of empty blocks, and the one
+/// phi of the block where they join) become `select`s at the end of the
+/// block of the branch, where [`float_choice`] computes them without a
+/// jump, as LLVM's SimplifyCFG speculates them for its backend: with
+/// `maxsd` or `minsd`, and with AVX by a mask and `vblendvpd`. The empty
+/// blocks are left unreachable. `None` when there is none.
+pub fn if_convert(f: &ryvex_ir::Function) -> Option<ryvex_ir::Function> {
+    let avx = ryvex_codegen::cpu::current().has(Features::AVX);
+    let cfg = ryvex_ir::analysis::Cfg::new(f);
+    let uses = f.use_counts();
+    let empty_from = |x: Block, b: Block| {
+        f.block(x).insts.is_empty() && cfg.preds[x.index()] == [b] && matches!(f.block(x).term, Term::Jump(_))
+    };
+    let mut changes = vec![];
+    for b in f.block_ids() {
+        let Term::Br(c, then, other) = f.block(b).term else { continue };
+        if then == other || uses[c.index()] != 1 || !f.block(b).insts.contains(&c) {
+            continue;
+        }
+        let target = |x: Block| match f.block(x).term {
+            Term::Jump(j) => j,
+            _ => x,
+        };
+        // The join, and the block each value comes from: the arm, or `b`.
+        let (join, from_then, from_other) =
+            if empty_from(then, b) && empty_from(other, b) && target(then) == target(other) {
+                (target(then), then, other)
+            } else if empty_from(then, b) && target(then) == other {
+                (other, then, b)
+            } else if empty_from(other, b) && target(other) == then {
+                (then, b, other)
+            } else {
+                continue;
+            };
+        if join == b {
+            continue;
+        }
+        let mut preds = cfg.preds[join.index()].to_vec();
+        preds.sort();
+        let mut want = vec![from_then, from_other];
+        want.sort();
+        if preds != want {
+            continue;
+        }
+        let phis: Vec<Value> =
+            f.block(join).insts.iter().copied().take_while(|&v| matches!(f.inst(v), I::Phi(_))).collect();
+        let [phi] = phis[..] else { continue };
+        let I::Phi(incoming) = f.inst(phi) else { unreachable!() };
+        let from = |x: Block| incoming.iter().find(|(p, _)| *p == x).map(|&(_, v)| v);
+        let (Some(a), Some(z)) = (from(from_then), from(from_other)) else { continue };
+        if float_choice(f, c, a, z, avx).is_some() {
+            changes.push((b, c, a, z, join, phi, [then, other]));
+        }
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    let mut g = f.clone();
+    for (b, c, a, z, join, phi, arms) in changes {
+        let s = g.add_inst(I::Select(c, a, z), g.ty(phi));
+        g.block_mut(b).insts.push(s);
+        g.block_mut(b).term = Term::Jump(join);
+        for arm in arms.into_iter().filter(|&x| x != join) {
+            g.block_mut(arm).term = Term::Trap;
+        }
+        g.block_mut(join).insts.retain(|&v| v != phi);
+        g.replace_uses(phi, s);
+    }
+    Some(g)
+}
+
+/// A choice of floats without a jump ([`float_choice`]): an
+/// operation of two of them (`maxsd x, y`), or `t` where the comparison
+/// `pred` of `x` and `y` holds, `f` where not.
+enum FloatSelect {
+    Op(FOp, Value, Value),
+    Blend { pred: u8, x: Value, y: Value, t: Value, f: Value },
+}
+
 struct Lower<'a> {
     p: &'a Prepared,
     conv: Conv,
@@ -397,8 +504,10 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
             l.params();
         }
         let data = f.block(b);
+        // A comparison of floats too, but of equality: `ucomisd` and the
+        // jump on one flag.
         if let Term::Br(c, ..) = data.term
-            && let I::Icmp(..) = f.inst(c)
+            && let I::Icmp(..) | I::Fcmp(FCond::Gt | FCond::Ge | FCond::Lt | FCond::Le, ..) = f.inst(c)
             && p.uses[c.index()] == 1
             && data.insts.contains(&c)
         {
@@ -428,6 +537,25 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 for m in made {
                     l.fused[m.index()] = true;
                 }
+            }
+        }
+        // With AVX, a load of a float read once, by an operation of floats
+        // of the block after it, is the memory operand of that operation
+        // (`vaddsd d, a, [mem]`), when nothing between them touches memory.
+        if l.has(Features::AVX) {
+            for (k, &v) in data.insts.iter().enumerate() {
+                if let Some(x) = l.foldable_load(v, &data.insts[..k]) {
+                    l.fused[x.index()] = true;
+                }
+            }
+        }
+        // A comparison of floats read only by a choice of floats of the
+        // block, which computes it (see [`Lower::float_select`]).
+        for &v in &data.insts {
+            if let (I::Select(c, ..), Some(_)) = (f.inst(v), l.float_select(v))
+                && data.insts.contains(c)
+            {
+                l.fused[c.index()] = true;
             }
         }
         for &v in &data.insts {
@@ -543,6 +671,61 @@ impl Lower<'_> {
             return Some((q, ip, sp, mp));
         }
         Some((p, q, 1, vec![a]))
+    }
+
+    /// For an operation of floats `v` (add, sub, mul, div), the load among
+    /// its operands that it can read from memory: of its type, read there
+    /// alone, among the instructions `before` it in its block with none
+    /// after it that touches memory (a store, a call, another load, which
+    /// may be volatile). The second operand, or the first of an addition or
+    /// a multiplication, which [`Lower::bin`] then swaps.
+    fn foldable_load(&self, v: Value, before: &[Value]) -> Option<Value> {
+        let f = &self.p.func;
+        let I::Bin(op, a, b) = *f.inst(v) else { return None };
+        let t = f.ty(v)?;
+        if !matches!(t, Type::F32 | Type::F64) || !matches!(op, BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv) {
+            return None;
+        }
+        let pure = |x: &Value| {
+            matches!(
+                f.inst(*x),
+                I::Iconst(_)
+                    | I::Fconst(_)
+                    | I::Bin(..)
+                    | I::Unary(..)
+                    | I::Icmp(..)
+                    | I::Fcmp(..)
+                    | I::Cast(..)
+                    | I::Select(..)
+                    | I::Copy(_)
+                    | I::Addr(_)
+                    | I::Nop
+                    | I::Debug(..)
+            )
+        };
+        let foldable = |x: Value| {
+            matches!(f.inst(x), I::Load(..))
+                && f.ty(x) == Some(t)
+                && self.p.uses[x.index()] == 1
+                && before.iter().rposition(|&y| y == x).is_some_and(|k| before[k + 1..].iter().all(pure))
+        };
+        if foldable(b) {
+            Some(b)
+        } else if matches!(op, BinOp::FAdd | BinOp::FMul) && foldable(a) {
+            Some(a)
+        } else {
+            None
+        }
+    }
+
+    /// How a choice of floats `v` by a comparison of floats read there
+    /// alone is computed without a jump (see [`float_choice`]).
+    fn float_select(&self, v: Value) -> Option<FloatSelect> {
+        let I::Select(c, a, b) = *self.p.func.inst(v) else { return None };
+        if self.p.uses[c.index()] != 1 {
+            return None;
+        }
+        float_choice(&self.p.func, c, a, b, self.has(Features::AVX))
     }
 
     /// The memory operand of a load or a store at `a`: the base, and the
@@ -806,6 +989,12 @@ impl Lower<'_> {
                 let d = self.reg(v);
                 self.e(Inst::MovImm { dst: d, imm: at as u64 + 1 })
             }
+            // +0.0: `pxor d, d`, as clang's `xorps`, emitted again where it
+            // is read.
+            I::Fconst(x) if x.to_bits() == 0 => {
+                let d = self.reg(v);
+                self.e(Inst::VZero { dst: d, wide: false })
+            }
             I::Fconst(x) => {
                 let t = t.expect("typed");
                 let (bits, s) =
@@ -826,6 +1015,12 @@ impl Lower<'_> {
                 let (d, ra) = (self.reg(v), self.reg(a));
                 self.e(Inst::VFAlu { op: FOp::Sqrt, double, dst: d, a: ra, src: ra })
             }
+            // vxorps d, a, [mask]: no copy.
+            I::Unary(UnOp::FNeg, a) if self.has(Features::AVX) => {
+                let double = t == Some(Type::F64);
+                let (d, ra) = (self.reg(v), self.reg(a));
+                self.e(Inst::FNeg { double, dst: d, src: Some(ra) })
+            }
             I::Unary(op, a) => {
                 let t = t.expect("typed");
                 let (d, ra) = (self.reg(v), self.reg(a));
@@ -833,10 +1028,7 @@ impl Lower<'_> {
                 match op {
                     UnOp::Neg => self.e(Inst::Neg { s: op_size(t), dst: d }),
                     UnOp::Not => self.e(Inst::Not { s: op_size(t), dst: d }),
-                    UnOp::FNeg => {
-                        let tmp = self.tmp(Class::Int);
-                        self.e(Inst::FNeg { double: t == Type::F64, dst: d, tmp })
-                    }
+                    UnOp::FNeg => self.e(Inst::FNeg { double: t == Type::F64, dst: d, src: None }),
                     UnOp::FSqrt => self.e(Inst::FAlu { op: FOp::Sqrt, double: t == Type::F64, dst: d, src: d }),
                 }
                 if t.is_int() {
@@ -853,13 +1045,9 @@ impl Lower<'_> {
                 let (ra, rb) = (self.reg(a), self.reg(b));
                 let d = self.reg(v);
                 match c {
-                    FCond::Gt | FCond::Ge => {
-                        self.e(Inst::Ucomi { double, a: ra, b: rb });
-                        self.e(Inst::Setcc { cc: if c == FCond::Gt { Cc::A } else { Cc::Ae }, dst: d })
-                    }
-                    FCond::Lt | FCond::Le => {
-                        self.e(Inst::Ucomi { double, a: rb, b: ra });
-                        self.e(Inst::Setcc { cc: if c == FCond::Lt { Cc::A } else { Cc::Ae }, dst: d })
+                    FCond::Gt | FCond::Ge | FCond::Lt | FCond::Le => {
+                        let cc = self.fcompare(c, a, b);
+                        self.e(Inst::Setcc { cc, dst: d })
                     }
                     FCond::Eq | FCond::Ne => {
                         let t2 = self.tmp(Class::Int);
@@ -873,6 +1061,28 @@ impl Lower<'_> {
                 }
             }
             I::Cast(op, a) => self.cast(v, op, a),
+            I::Select(c, ..) if self.fused[c.index()] => {
+                let t = t.expect("typed");
+                let double = t == Type::F64;
+                let d = self.reg(v);
+                match self.float_select(v).expect("a choice of floats") {
+                    FloatSelect::Op(op, x, y) if self.has(Features::AVX) => {
+                        let (rx, ry) = (self.reg(x), self.reg(y));
+                        self.e(Inst::VFAlu { op, double, dst: d, a: rx, src: ry })
+                    }
+                    FloatSelect::Op(op, x, y) => {
+                        let (rx, ry) = (self.reg(x), self.reg(y));
+                        self.e(Inst::MovF { dst: d, src: rx });
+                        self.e(Inst::FAlu { op, double, dst: d, src: ry })
+                    }
+                    FloatSelect::Blend { pred, x, y, t: yes, f: no } => {
+                        let (rx, ry, mask) = (self.reg(x), self.reg(y), self.tmp(Class::Float));
+                        self.e(Inst::VCmpF { double, dst: mask, a: rx, b: ry, pred });
+                        let (rt, rf) = (self.reg(yes), self.reg(no));
+                        self.e(Inst::VBlend { double, dst: d, f: rf, t: rt, mask })
+                    }
+                }
+            }
             I::Select(c, a, b) => {
                 let t = t.expect("typed");
                 let (rc, ra, rb) = (self.reg(c), self.reg(a), self.reg(b));
@@ -1005,6 +1215,17 @@ impl Lower<'_> {
         }
     }
 
+    /// `ucomisd` of `a` and `b`, of an ordered comparison but of equality:
+    /// the condition of the flags that is its result (`a` above `b`, or
+    /// `b` above `a` for `lt` and `le`; never for a NaN).
+    fn fcompare(&mut self, c: FCond, a: Value, b: Value) -> Cc {
+        let double = self.ty(a) == Type::F64;
+        let (ra, rb) = (self.reg(a), self.reg(b));
+        let (x, y) = if matches!(c, FCond::Gt | FCond::Ge) { (ra, rb) } else { (rb, ra) };
+        self.e(Inst::Ucomi { double, a: x, b: y });
+        if matches!(c, FCond::Gt | FCond::Lt) { Cc::A } else { Cc::Ae }
+    }
+
     /// `cmp a, b` at the size of their type.
     fn compare(&mut self, a: Value, b: Value) {
         let t = self.ty(a);
@@ -1036,10 +1257,17 @@ impl Lower<'_> {
             }
             _ => (a, b),
         };
+        // A load folded into the operation ([`Lower::foldable_load`]) is
+        // its second operand.
+        let loaded = |x: Value| self.fused[x.index()] && matches!(self.p.func.inst(x), I::Load(..));
+        let (a, b, folded) = match (loaded(a), loaded(b)) {
+            (_, true) => (a, b, true),
+            (true, false) => (b, a, true),
+            _ => (a, b, false),
+        };
         let d = self.reg(v);
         let ra = self.reg(a);
         if t.is_float() {
-            let rb = self.reg(b);
             let fop = match op {
                 BinOp::FAdd => FOp::Add,
                 BinOp::FSub => FOp::Sub,
@@ -1047,6 +1275,12 @@ impl Lower<'_> {
                 _ => FOp::Div,
             };
             let double = t == Type::F64;
+            if folded {
+                let I::Load(at, off) = *self.p.func.inst(b) else { unreachable!() };
+                let (base, index) = self.address(at);
+                return self.e(Inst::VFAluMem { op: fop, double, dst: d, a: ra, base, index, off });
+            }
+            let rb = self.reg(b);
             if self.has(Features::AVX) {
                 // vaddsd d, a, b: three operands, no copy.
                 return self.e(Inst::VFAlu { op: fop, double, dst: d, a: ra, src: rb });
@@ -1461,9 +1695,14 @@ impl Lower<'_> {
             }
             Term::Br(c, then, other) => {
                 let cc = if self.fused[c.index()] {
-                    let I::Icmp(cond, x, y) = f.inst(c).clone() else { unreachable!() };
-                    self.compare(x, y);
-                    icc(cond)
+                    match f.inst(c).clone() {
+                        I::Fcmp(cond, x, y) => self.fcompare(cond, x, y),
+                        I::Icmp(cond, x, y) => {
+                            self.compare(x, y);
+                            icc(cond)
+                        }
+                        _ => unreachable!(),
+                    }
                 } else {
                     let r = self.reg(c);
                     self.e(Inst::Test { s: op_size(self.ty(c)), a: r, b: r });

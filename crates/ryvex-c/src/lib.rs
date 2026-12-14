@@ -161,6 +161,7 @@ pub mod lex;
 pub mod parse;
 pub mod pp;
 pub mod quad;
+pub mod sqrt;
 pub mod types;
 
 pub use diag::{Diagnostic, Diagnostics, Severity};
@@ -213,6 +214,14 @@ pub struct Options {
     /// (`-fstack-protector-strong` and the others): none unless said, as
     /// with clang, for Android too ([`ryvex_codegen::stack_protector`]).
     pub stack_protector: StackProtector,
+    /// Whether the functions of mathematics of the C library set `errno`
+    /// (`-fmath-errno`, `-fno-math-errno`, `-ffast-math`): `None` for the
+    /// default of the target, as clang has it (see [`Options::math_errno`]).
+    pub math_errno: Option<bool>,
+    /// Whether the calls to the functions of the C library the compiler
+    /// knows may be computed in place (see [`sqrt`]): not with
+    /// `-fno-builtin` or `-ffreestanding`.
+    pub builtins: bool,
 }
 
 impl Default for Options {
@@ -231,6 +240,8 @@ impl Default for Options {
             abi: Abi::Standard,
             opt: Level::O0,
             stack_protector: StackProtector::Off,
+            math_errno: None,
+            builtins: true,
         }
     }
 }
@@ -248,6 +259,13 @@ impl Options {
 
     pub fn target(&self) -> Target {
         Target { abi: self.abi, ..Target::new(self.arch, self.os) }
+    }
+
+    /// Whether the functions of mathematics set `errno`: as said, else as
+    /// clang has it for the target, yes but on Android, macOS and FreeBSD.
+    pub fn math_errno(&self) -> bool {
+        let t = self.target();
+        self.math_errno.unwrap_or(!(t.is_android() || t.os == Os::Macos || t.is_freebsd()))
     }
 
     /// Adds a `-D` option: `name` or `name=value`.
@@ -606,7 +624,8 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
 }
 
 /// The last step of [`compile_unit`]: the optimizer, at the level of the
-/// options, for their target, then the stack protector the options ask
+/// options, for their target, the square roots of the C library in place
+/// on x86-64 ([`sqrt`]), then the stack protector the options ask
 /// for (checked to be one of the target by [`preprocess_unit`]). Each
 /// function asks for it before the optimizer, with what its frame holds,
 /// so that a function that gets arrays by inlining is protected, as clang
@@ -621,6 +640,11 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
         ryvex_codegen::stack_protector::request(&mut c.module, options.stack_protector, holds);
     }
     ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
+    // The square roots in place, on x86-64 from -O1 on, as clang does.
+    if options.arch == Arch::X86_64 && options.opt != Level::O0 && options.builtins {
+        let (level, layout) = (options.opt, options.arch.data_layout());
+        sqrt::expand(&mut c.module, options.math_errno(), |f| ryvex_opt::optimize_function_for(f, level, layout));
+    }
     ryvex_codegen::stack_protector::protect_module(&mut c.module, target);
 }
 

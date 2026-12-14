@@ -304,6 +304,9 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     let f = &*ryvex_codegen::prepare::split_wide(f, "x86-64 Windows")?;
     let f = &*ryvex_codegen::prepare::vectors_by_reference(f);
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
+    // The choices of floats of branches without a jump.
+    let converted = lower::if_convert(f);
+    let f = converted.as_ref().unwrap_or(f);
     ryvex_codegen::prepare::refuse_stack_args(f, "x86-64 Windows", 32)?;
     ryvex_codegen::results::refuse(f, "x86-64 Windows", |types, conv| {
         lower::result_regs_for(conv, Conv::Win64, types).is_some()
