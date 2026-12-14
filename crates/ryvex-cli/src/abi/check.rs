@@ -76,7 +76,9 @@ fn triple(target: Target) -> (&'static str, &'static [&'static str]) {
         (_, Arch::Ppc64) => ("powerpc64-linux-gnu", &["-fno-pic", "-mabi=elfv2", "-mlong-double-64"]),
         (_, Arch::Mips64el) => ("mips64el-linux-gnuabi64", &["-mcpu=mips64r2"]),
         (_, Arch::Mips64) => ("mips64-linux-gnuabi64", &["-mcpu=mips64r2"]),
-        (_, Arch::S390x) => ("s390x-linux-gnu", &[]),
+        // The z196 of RYVEX: with the vector facility, which some builds
+        // of clang assume by default, vectors go in vector registers.
+        (_, Arch::S390x) => ("s390x-linux-gnu", &["-march=z196"]),
         (_, Arch::Sparc64) => ("sparc64-linux-gnu", &["-fno-pic"]),
         (_, Arch::I686) => ("i686-linux-gnu", &["-fno-pic"]),
         (_, Arch::Riscv32) => {

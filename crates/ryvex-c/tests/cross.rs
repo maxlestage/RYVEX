@@ -156,12 +156,15 @@ const MIPS64: Machine = Machine {
     flags: &["-mcpu=mips64r2"],
     link: &[],
 };
+/// The z196 that RYVEX compiles for: without its vector facility, which
+/// some builds of clang assume by default (Ubuntu's), a vector is passed
+/// by reference, not in a vector register.
 const S390X: Machine = Machine {
     abi: Abi::Standard,
     arch: Arch::S390x,
     triple: "s390x-linux-gnu",
     qemu: "qemu-s390x",
-    flags: &[],
+    flags: &["-march=z196"],
     link: &[],
 };
 /// Big-endian PowerPC64 with the ELFv2 convention and a `long double` of
