@@ -689,6 +689,14 @@ fn reloc_type(arch: Arch, kind: RelocKind, to_function: bool) -> Result<u32> {
         // The unwinding tables: R_ARM_PREL31, R_ARM_NONE.
         (Arch::Armv7, RelocKind::ArmPrel31) => 42,
         (Arch::Armv7, RelocKind::ArmNone) => 0,
+        // Thumb-2 (see `crate::thumb`): R_ARM_THM_CALL,
+        // R_ARM_THM_MOVW_ABS_NC, R_ARM_THM_MOVT_ABS, R_ARM_THM_MOVW_PREL_NC,
+        // R_ARM_THM_MOVT_PREL.
+        (Arch::Armv7, RelocKind::ThmCall) => 10,
+        (Arch::Armv7, RelocKind::ThmMovwAbs) => 47,
+        (Arch::Armv7, RelocKind::ThmMovtAbs) => 48,
+        (Arch::Armv7, RelocKind::ThmMovwPrel) => 49,
+        (Arch::Armv7, RelocKind::ThmMovtPrel) => 50,
         (a, k) => return Err(Error(format!("no {k:?} relocation on {}", a.name()))),
     })
 }
@@ -899,10 +907,30 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         let s = Sym { name: strtab.add(name), info, other, shndx, value, size };
         if linkage == Linkage::Export { globals.push(s) } else { locals.push(s) }
     };
-    // Section symbols first, to keep them local.
+    // Section symbols first, to keep them local. The symbol of a function
+    // of Thumb code has the bit of Thumb (see `crate::thumb`).
     for f in obj.functions.iter().enumerate() {
         let (i, f) = f;
-        add(&f.name, f.linkage, 1, func_at[i], f.code.len() as u64, 2);
+        add(&f.name, f.linkage, 1, func_at[i] | f.is_thumb(arch) as u64, f.code.len() as u64, 2);
+    }
+    // The mapping symbols of ARM in an object with Thumb code: `$t` where
+    // the code of a Thumb function starts, `$a` where that of an A32 one
+    // does, `$d` where a word of data is among the instructions (an address
+    // of the GOT, of a thread-local variable), as assemblers put them for
+    // disassemblers. An object of A32 code alone has none, as before.
+    if obj.functions.iter().any(|f| f.is_thumb(arch)) {
+        for (i, f) in obj.functions.iter().enumerate() {
+            let code = if f.is_thumb(arch) { "$t" } else { "$a" };
+            add(code, Linkage::Local, 1, func_at[i], 0, 0);
+            let mut words: Vec<u32> = f.relocs.iter().filter(|r| r.kind.is_word_in_code()).map(|r| r.offset).collect();
+            words.sort_unstable();
+            for at in words {
+                add("$d", Linkage::Local, 1, func_at[i] + at as u64, 0, 0);
+                if (at as usize + 4) < f.code.len() {
+                    add(code, Linkage::Local, 1, func_at[i] + at as u64 + 4, 0, 0);
+                }
+            }
+        }
     }
     for (i, d) in obj.data.iter().enumerate() {
         // In `.tdata`, the value is the offset in the block of a thread. A
@@ -943,6 +971,30 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
             {
                 let name = format!(".L{}$local", r.symbol);
                 add(&name, Linkage::Local, shndx, value, 0, 0);
+                local_alias.insert(r.symbol.clone(), name);
+            }
+        }
+    }
+    // The unwinding tables and the debugging information name the code of
+    // a Thumb function, not the function to call: through a local symbol
+    // at its place that is not a function, as assemblers name the section,
+    // so that the linker adds no bit of Thumb to those addresses.
+    let thumb_code: HashMap<&str, u64> = obj
+        .functions
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.is_thumb(arch))
+        .map(|(i, f)| (f.name.as_str(), func_at[i]))
+        .collect();
+    let names_code = |d: &ryvex_ir::Data, r: &ryvex_ir::Reloc| {
+        thumb_code.contains_key(r.symbol.as_str())
+            && (crate::unwind::is_table(d) || d.section.as_deref().is_some_and(|s| s.starts_with(".debug_")))
+    };
+    for d in &obj.data {
+        for r in d.relocs.iter().filter(|r| names_code(d, r)) {
+            if !local_alias.contains_key(&r.symbol) {
+                let name = format!(".L{}$local", r.symbol);
+                add(&name, Linkage::Local, 1, thumb_code[r.symbol.as_str()], 0, 0);
                 local_alias.insert(r.symbol.clone(), name);
             }
         }
@@ -1115,6 +1167,7 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
                 ryvex_ir::RelocForm::Rel32 | ryvex_ir::RelocForm::Prel31 => {
                     local_alias.get(&r.symbol).unwrap_or(&r.symbol)
                 }
+                _ if names_code(d, r) => &local_alias[&r.symbol],
                 _ => &r.symbol,
             };
             rela_as(sec, at, data_reloc_kind(r.form), symbol, r.addend, exact)?;
@@ -1210,13 +1263,18 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
 /// patches (little-endian: i686, RISC-V 32 and ARMv7). An address of 8 bytes
 /// in data is one of 4 followed by 4 zeros. In an ARM instruction, the
 /// addend is its field: the words of a `bl`, the 16 bits of a `movw` or a
-/// `movt` (`imm4:imm12`).
+/// `movt` (`imm4:imm12`); in a Thumb-2 one, the halfwords of a `bl`, the
+/// 16 bits of a `movw` or a `movt` (`imm4:i:imm3:imm8`).
 fn implicit_addend(bytes: &mut [u8], at: usize, kind: RelocKind, addend: i64) {
     if kind == RelocKind::ArmNone {
         return;
     }
     let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
     let patched = match kind {
+        RelocKind::ThmCall => thumb_branch(word, addend, true),
+        RelocKind::ThmMovwAbs | RelocKind::ThmMovtAbs | RelocKind::ThmMovwPrel | RelocKind::ThmMovtPrel => {
+            thumb_imm16(word, addend as u32)
+        }
         RelocKind::ArmCall => (word & 0xff00_0000) | ((addend >> 2) as u32 & 0x00ff_ffff),
         RelocKind::ArmMovwAbs | RelocKind::ArmMovtAbs | RelocKind::ArmMovwPrel | RelocKind::ArmMovtPrel => {
             arm_imm16(word, addend as u32)
@@ -1233,6 +1291,29 @@ fn implicit_addend(bytes: &mut [u8], at: usize, kind: RelocKind, addend: i64) {
 /// An ARM `movw` or `movt` with the 16 bits `x` in its fields `imm4:imm12`.
 fn arm_imm16(w: u32, x: u32) -> u32 {
     (w & 0xfff0_f000) | ((x & 0xf000) << 4) | (x & 0xfff)
+}
+
+/// A Thumb-2 `movw` or `movt`, read as a little-endian word (its first
+/// halfword low), with the 16 bits `x` in its fields `imm4:i:imm3:imm8`.
+fn thumb_imm16(w: u32, x: u32) -> u32 {
+    let first = (w & 0xfbf0) | ((x >> 12) & 0xf) | (((x >> 11) & 1) << 10);
+    let second = ((w >> 16) & 0x8f00) | (((x >> 8) & 7) << 12) | (x & 0xff);
+    first | (second << 16)
+}
+
+/// A Thumb-2 `bl` (`link`) or `b.w`, read as a little-endian word, that
+/// branches `rel` bytes from its address plus 4 (an even number, in 25
+/// bits with its sign). A `bl` becomes a `blx` when `rel` is to A32 code:
+/// [`apply_in`] clears the bit of the second halfword then.
+fn thumb_branch(w: u32, rel: i64, link: bool) -> u32 {
+    let s = ((rel >> 24) & 1) as u32;
+    let i1 = ((rel >> 23) & 1) as u32;
+    let i2 = ((rel >> 22) & 1) as u32;
+    let (j1, j2) = (!(i1 ^ s) & 1, !(i2 ^ s) & 1);
+    let first = (w & 0xf800) | (s << 10) | ((rel >> 12) as u32 & 0x3ff);
+    let kind = if link { (w >> 16) & 0xd000 } else { 0x9000 };
+    let second = kind | (j1 << 13) | (j2 << 11) | ((rel >> 1) as u32 & 0x7ff);
+    first | (second << 16)
 }
 
 /// Writes a value computed for a relocation into little-endian code or
@@ -1291,6 +1372,8 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         | RelocKind::ArmGotPrel
         | RelocKind::ArmMovwPrel
         | RelocKind::ArmMovtPrel
+        | RelocKind::ThmMovwPrel
+        | RelocKind::ThmMovtPrel
         | RelocKind::MipsGpHi16
         | RelocKind::MipsGpLo16
         | RelocKind::MipsGotDisp
@@ -1411,11 +1494,40 @@ pub fn apply_in(order: ByteOrder, kind: RelocKind, buf: &mut [u8], at: usize, pl
         }
         RelocKind::SparcM44 => word(buf, &|w| (w & 0xffff_fc00) | ((target >> 12) as u32 & 0x3ff)),
         RelocKind::SparcL44 => word(buf, &|w| (w & 0xffff_e000) | (target as u32 & 0xfff)),
+        // A `bl` of A32 code to Thumb code (the address odd): `blx`, which
+        // has the bit 1 of the offset in the bit 24 of the word.
+        RelocKind::ArmCall if target & 1 == 1 => {
+            let rel = (target & !1).wrapping_sub(place) as i64;
+            range(rel % 2 == 0 && (-(1 << 25)..(1 << 25)).contains(&rel))?;
+            let h = ((rel >> 1) & 1) as u32;
+            word(buf, &|_| 0xfa00_0000 | (h << 24) | ((rel >> 2) as u32 & 0x00ff_ffff))
+        }
         // `target` holds the addend (-8: the processor reads the address
         // of the instruction plus 8).
         RelocKind::ArmCall => {
             range(rel % 4 == 0 && (-(1 << 25)..(1 << 25)).contains(&rel))?;
             word(buf, &|w| (w & 0xff00_0000) | ((rel >> 2) as u32 & 0x00ff_ffff))
+        }
+        // `target` holds the addend (-4: the processor reads the address of
+        // the instruction plus 4) and the bit of Thumb: a `bl` to Thumb
+        // code, a `blx` to A32 code, which is relative to that address
+        // rounded down to 4 bytes (`target` minus 4 is a multiple of 4).
+        RelocKind::ThmCall => {
+            let (rel, blx) = if target & 1 == 1 {
+                ((target & !1).wrapping_sub(place) as i64, false)
+            } else {
+                (target.wrapping_sub(place & !3) as i64, true)
+            };
+            range((-(1 << 24)..(1 << 24)).contains(&rel))?;
+            word(buf, &|w| {
+                let w = thumb_branch(w, rel, true);
+                if blx { w & !(0x1000 << 16) } else { w | (0x1000 << 16) }
+            })
+        }
+        RelocKind::ThmMovwAbs => word(buf, &|w| thumb_imm16(w, target as u32)),
+        RelocKind::ThmMovtAbs => {
+            range(u32::try_from(target).is_ok())?;
+            word(buf, &|w| thumb_imm16(w, (target >> 16) as u32))
         }
         RelocKind::ArmMovwAbs => word(buf, &|w| arm_imm16(w, target as u32)),
         RelocKind::ArmMovtAbs => {
@@ -1690,8 +1802,11 @@ pub fn link_executable_with(
         }
         rw_len += d.size();
     }
+    // The address of a function of Thumb code has the bit of Thumb, which
+    // calls and pointers keep (see `crate::thumb`).
+    let thumb = |i: usize| funcs[i].1.is_thumb(arch) as u64;
     let address = |def: Def| match def {
-        Def::Func(i) => plan.home[i].map(|h| func_addr[h]),
+        Def::Func(i) => plan.home[i].map(|h| func_addr[h] | thumb(h)),
         Def::Data(i) => plan.data[i].then_some(data_addr[i]),
     };
     let resolve = |oi: usize, name: &str| -> Result<u64> {
@@ -1743,9 +1858,27 @@ pub fn link_executable_with(
     // Symbols, for debuggers and disassemblers.
     let mut strtab = Strtab::new();
     let mut syms = vec![];
+    // The mapping symbols of ARM when there is Thumb code: `$t` and `$a`
+    // where the code of each function starts, `$d` at the words of data in
+    // it; local, before the others.
+    let mut maps = vec![];
+    if funcs.iter().any(|(_, f)| f.is_thumb(arch)) {
+        for &(i, at) in &code_spans {
+            let f = funcs[i].1;
+            let start = BASE + headers as u64 + at as u64;
+            let code = strtab.add(if f.is_thumb(arch) { "$t" } else { "$a" });
+            let data = strtab.add("$d");
+            let map = |name, value| Sym { name, info: 0, other: 0, shndx: 1, value, size: 0 };
+            maps.push(map(code, start));
+            for r in f.relocs.iter().filter(|r| r.kind.is_word_in_code()) {
+                maps.push(map(data, start + r.offset as u64));
+                maps.push(map(code, start + r.offset as u64 + 4));
+            }
+        }
+    }
     for &(i, at) in &code_spans {
         let f = funcs[i].1;
-        let value = BASE + headers as u64 + at as u64;
+        let value = (BASE + headers as u64 + at as u64) | thumb(i);
         syms.push(Sym {
             name: strtab.add(&f.name),
             info: (1 << 4) | 2,
@@ -1758,7 +1891,7 @@ pub fn link_executable_with(
     // A function folded into another is at the address of that one.
     for (i, &(_, f)) in funcs.iter().enumerate() {
         if let Some(h) = plan.home[i].filter(|&h| h != i) {
-            let (value, size) = (func_addr[h], funcs[h].1.code.len() as u64);
+            let (value, size) = (func_addr[h] | thumb(h), funcs[h].1.code.len() as u64);
             syms.push(Sym { name: strtab.add(&f.name), info: (1 << 4) | 2, other: 0, shndx: 1, value, size });
         }
     }
@@ -1797,9 +1930,11 @@ pub fn link_executable_with(
     let mut rw_sec = Section::new(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, rw, 8);
     rw_sec.addr = rw_base;
     rw_sec.offset = Some(rw_off);
+    let first_global = 1 + maps.len() as u32;
+    let syms: Vec<Sym> = maps.into_iter().chain(syms).collect();
     let mut symtab = Section::new(".symtab", SHT_SYMTAB, 0, sym_bytes(Enc::of(arch), w, &syms), 8);
     symtab.link = 5;
-    symtab.info = 1;
+    symtab.info = first_global;
     symtab.entsize = sym_size(w);
     let mut sections = vec![text_sec, ro_sec, rw_sec, symtab, Section::new(".strtab", SHT_STRTAB, 0, strtab.bytes, 1)];
     // The zeros after the bytes of the file, when there are some; a symbol

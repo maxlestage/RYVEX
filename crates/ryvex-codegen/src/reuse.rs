@@ -13,8 +13,9 @@
 //! layout of the code the build asks for ([`crate::layout`]) and, for
 //! position-independent code, its model and the symbols hidden
 //! ([`crate::pic`]), the extensions of the processor beyond the
-//! baseline ([`crate::cpu`]), and the realignment of the stack when it is
-//! asked ([`crate::realign`]). Nothing else
+//! baseline ([`crate::cpu`]), the realignment of the stack when it is
+//! asked ([`crate::realign`]), and Thumb-2 for ARMv7 when it is asked
+//! ([`crate::thumb`]). Nothing else
 //! of the module reaches the code of a function; the object is then made
 //! from the functions as always (the tables of unwinding of the whole module
 //! included), and is the same, byte for byte, as without a cache.
@@ -185,7 +186,11 @@ impl<'m> Reuse<'m> {
         // whose keys stay those of before.
         let realign = crate::realign::key();
         let realign: &[&[u8]] = if realign.is_empty() { &[] } else { &[b"realign", &realign] };
-        let parts = [parts, position, cpu, realign].concat();
+        // Thumb-2 for ARMv7: nothing for A32, whose keys stay those of
+        // before.
+        let thumb = crate::thumb::key();
+        let thumb: &[&[u8]] = if thumb.is_empty() { &[] } else { &[b"isa", &thumb] };
+        let parts = [parts, position, cpu, realign, thumb].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
         } else {

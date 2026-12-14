@@ -81,6 +81,8 @@ struct Android {
     ndk: Ndk,
     /// None: this host runs them.
     qemu: Option<&'static str>,
+    /// What the clang of the NDK is told for the code (`-mthumb`).
+    flags: &'static [&'static str],
 }
 
 /// What a program printed and its status.
@@ -151,7 +153,7 @@ impl Android {
             cannot_run(format!("no {}", ndk.clang().display()));
             return None;
         }
-        Some(Android { target, ndk, qemu })
+        Some(Android { target, ndk, qemu, flags: &[] })
     }
 
     fn name(&self) -> String {
@@ -162,6 +164,7 @@ impl Android {
     fn clang(&self) -> Command {
         let mut c = Command::new(self.ndk.clang());
         c.arg(format!("--target={}", self.name()));
+        c.args(self.flags);
         c
     }
 
@@ -324,7 +327,7 @@ fn check_program(a: &Android, path: &Path, dir: &TempDir) -> Result<(), String> 
     let later = LATER.iter().find(|(name, _)| *name == stem).map(|&(_, api)| api);
     if let Some(api) = later.filter(|&api| a.target.android_api().is_some_and(|at| at < api)) {
         let target = Target::android(a.target.arch, api);
-        let at_level = Android { target, ndk: Ndk { target, ..a.ndk.clone() }, qemu: a.qemu };
+        let at_level = Android { target, ndk: Ndk { target, ..a.ndk.clone() }, qemu: a.qemu, flags: a.flags };
         return check_program(&at_level, path, dir);
     }
     let parent = path.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
@@ -343,14 +346,23 @@ fn check_program(a: &Android, path: &Path, dir: &TempDir) -> Result<(), String> 
 }
 
 fn c_programs(arch: Arch) {
-    c_programs_with(arch, false);
+    c_programs_with(arch, false, false);
 }
 
 /// [`c_programs`], the stack realigned by every function of ryvex-c when
-/// `realign` says so (`-mstackrealign`, [`ryvex_codegen::realign`]).
-fn c_programs_with(arch: Arch, realign: bool) {
-    let Some(a) = Android::find(arch) else { return };
-    let how = if realign { "-stackrealign" } else { "" };
+/// `realign` says so (`-mstackrealign`, [`ryvex_codegen::realign`]), its
+/// code and clang's in Thumb-2 when `thumb` says so (`-mthumb`,
+/// [`ryvex_codegen::thumb`]).
+fn c_programs_with(arch: Arch, realign: bool, thumb: bool) {
+    let Some(mut a) = Android::find(arch) else { return };
+    if thumb {
+        a.flags = &["-mthumb"];
+    }
+    let how = match (realign, thumb) {
+        (true, _) => "-stackrealign",
+        (_, true) => "-thumb",
+        _ => "",
+    };
     let dir = TempDir::new(&format!("programs-{}{how}", arch.name()));
     let ilp32 = matches!(arch, Arch::Armv7 | Arch::I686);
     let mut programs = programs();
@@ -364,7 +376,8 @@ fn c_programs_with(arch: Arch, realign: bool) {
                 loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(p) = programs.get(i) else { break };
-                    let checked = ryvex_codegen::realign::with(realign, || check_program(&a, p, &dir));
+                    let check = || ryvex_codegen::thumb::with(thumb, || check_program(&a, p, &dir));
+                    let checked = ryvex_codegen::realign::with(realign, check);
                     if let Err(e) = checked {
                         eprintln!("{}: {}: FAILED\n{e}", a.name(), p.display());
                         failed.lock().unwrap().push(p.file_name().unwrap().to_string_lossy().into_owned());
@@ -376,10 +389,11 @@ fn c_programs_with(arch: Arch, realign: bool) {
     let failed = failed.into_inner().unwrap();
     assert!(failed.is_empty(), "{}: {} of {} programs failed: {failed:?}", a.name(), failed.len(), programs.len());
     eprintln!(
-        "{}: {} programs by ryvex-c at -O0 and -O2{} print what they print by the clang of the NDK",
+        "{}: {} programs by ryvex-c at -O0 and -O2{} print what they print by the clang of the NDK{}",
         a.name(),
         programs.len(),
-        if realign { " with the stack realigned" } else { "" }
+        if realign { " with the stack realigned" } else { "" },
+        if thumb { " (both in Thumb-2)" } else { "" }
     );
 }
 
@@ -401,6 +415,13 @@ fn c_programs_for_riscv64_android() {
 #[test]
 fn c_programs_for_armv7_android() {
     c_programs(Arch::Armv7);
+}
+
+/// The programs in Thumb-2, ryvex-c's and clang's (`-mthumb`), linked
+/// statically with bionic, whose code is in Thumb-2 too.
+#[test]
+fn c_programs_for_armv7_android_in_thumb() {
+    c_programs_with(Arch::Armv7, false, true);
 }
 
 #[test]
@@ -439,7 +460,7 @@ fn the_stack_realigned_on_i686_android() {
         assert!(got.1 != 0 && !got.0.contains("shift 4"), "{} not realigned at {level:?}: {got:?}", a.name());
     }
     eprintln!("{}: a stack aligned to 4 realigned at -O0 and -O2, a fault without", a.name());
-    c_programs_with(Arch::I686, true);
+    c_programs_with(Arch::I686, true, false);
 }
 
 /// The two sides of a file, each by either compiler, with
@@ -490,6 +511,11 @@ fn abi_source(name: &str) -> PathBuf {
 
 fn calling_convention(arch: Arch) {
     let Some(a) = Android::find(arch) else { return };
+    calling_convention_of(&a);
+}
+
+fn calling_convention_of(a: &Android) {
+    let arch = a.target.arch;
     let support = abi_source("bare_support.c");
     let files = [
         ("abi.c", 600),
@@ -521,7 +547,7 @@ fn calling_convention(arch: Arch) {
         if skip {
             continue;
         }
-        checks += both_ways(&a, &abi_source(file), Some(&support), least);
+        checks += both_ways(a, &abi_source(file), Some(&support), least);
     }
     eprintln!(
         "{}: {checks} checks (long double as binary128), each in both directions at -O0 and -O2, against the clang \
@@ -550,6 +576,18 @@ fn ryvex_c_and_the_ndk_call_each_other_on_armv7_android() {
     calling_convention(Arch::Armv7);
 }
 
+/// The same in Thumb-2: ryvex-c's code and clang's (`-mthumb`), then each
+/// in one set and the other in the other.
+#[test]
+fn ryvex_c_and_the_ndk_call_each_other_on_armv7_android_in_thumb() {
+    let Some(mut a) = Android::find(Arch::Armv7) else { return };
+    for (ryvex, clang) in [(true, &["-mthumb"]), (true, &["-marm"]), (false, &["-mthumb"])] {
+        a.flags = clang;
+        ryvex_codegen::thumb::with(ryvex, || calling_convention_of(&a));
+        eprintln!("  (ryvex-c in {}, clang {})", if ryvex { "Thumb-2" } else { "A32" }, clang[0]);
+    }
+}
+
 #[test]
 fn ryvex_c_and_the_ndk_call_each_other_on_i686_android() {
     calling_convention(Arch::I686);
@@ -559,7 +597,18 @@ fn ryvex_c_and_the_ndk_call_each_other_on_i686_android() {
 /// `least` or later the NDK has for the architecture: emulated below 29,
 /// those of ELF from it on, as clang has them.
 fn thread_locals(arch: Arch, least: u16) {
-    let Some(a) = Android::find_at(arch, least) else { return };
+    thread_locals_in(arch, least, false);
+}
+
+/// [`thread_locals`], ryvex-c's code and clang's in Thumb-2 when `thumb`
+/// says so: the functions that reach the variables of ELF are of Thumb-2,
+/// with the same relocations.
+fn thread_locals_in(arch: Arch, least: u16, thumb: bool) {
+    let Some(mut a) = Android::find_at(arch, least) else { return };
+    if thumb {
+        a.flags = &["-mthumb"];
+    }
+    let _thumb = ryvex_codegen::thumb::scoped(thumb);
     assert_eq!(a.target.emulated_tls(), least < 29, "{}", a.name());
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/android/thread_local.c");
     let lines = both_ways(&a, &path, None, 5);
@@ -728,6 +777,12 @@ fn thread_locals_of_i686_android_are_emulated_as_clang_does() {
 #[test]
 fn thread_locals_of_armv7_android_29_are_those_of_elf() {
     thread_locals(Arch::Armv7, 29);
+}
+
+#[test]
+fn thread_locals_of_armv7_android_in_thumb() {
+    thread_locals_in(Arch::Armv7, 21, true);
+    thread_locals_in(Arch::Armv7, 29, true);
 }
 
 #[test]

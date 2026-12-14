@@ -8,8 +8,10 @@
 //! (run natively on an x86-64 host), RISC-V 32 and ARMv7, whose `long` and
 //! pointers have 32 bits, the reference is the program compiled by clang
 //! for the target, linked by `ld.lld` without a C library; i686 runs them
-//! with the stack realigned too (`-mstackrealign`). The tests are
-//! skipped, with a message, when the tools are missing.
+//! with the stack realigned too (`-mstackrealign`), ARMv7 in Thumb-2 too
+//! (`-mthumb`, against clang's `-mthumb`, and linked with the objects of
+//! clang in the other set). The tests are skipped, with a message, when the
+//! tools are missing.
 //!
 //! The programs are those of `tests/c` and `tests/real`, and those of
 //! `crates/ryvex-llvm/tests/c`, written for clang (which evaluates arguments
@@ -623,6 +625,14 @@ const ARMV7: Target32 = Target32 {
     flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
     qemu: Some("qemu-arm"),
 };
+/// ARMv7 with the programs of clang (the reference, the C library of the
+/// tests) in Thumb-2.
+const ARMV7_THUMB: Target32 = Target32 {
+    arch: Arch::Armv7,
+    triple: "armv7-unknown-linux-gnueabihf",
+    flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-mthumb"],
+    qemu: Some("qemu-arm"),
+};
 
 /// What a program of clang needs without a C library, built by RYVEX: the
 /// entry, `write` (whose size is an `unsigned long` of 32 bits), the memory
@@ -763,13 +773,16 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
 }
 
 fn programs_32(t: &Target32) {
-    programs_32_named(t, t.arch.name(), false)
+    programs_32_named(t, t.arch.name(), false, false)
 }
 
 /// The same, the backend realigning the stack in every function (of the
-/// programs and of what they need) when `realign` says so.
-fn programs_32_named(t: &Target32, name: &str, realign: bool) {
+/// programs and of what they need) when `realign` says so, and writing the
+/// programs in Thumb-2 when `thumb` says so (what they need, in the set of
+/// clang's objects: `-mthumb` in the flags of the target, or A32).
+fn programs_32_named(t: &Target32, name: &str, realign: bool, thumb: bool) {
     use ryvex_codegen::realign::with;
+    let clang_thumb = t.flags.contains(&"-mthumb");
     let tools = ["clang", "ld.lld"].into_iter().chain(t.qemu);
     if let Some(missing) = tools.into_iter().find(|tool| !works(tool, &["--version"])) {
         eprintln!("skipped: no {missing}");
@@ -777,7 +790,8 @@ fn programs_32_named(t: &Target32, name: &str, realign: bool) {
     }
     let dir = TempDir::new(&format!("{name}-support"));
     let support = dir.path("support.o");
-    std::fs::write(&support, with(realign, || support32(t.arch))).unwrap();
+    let support_code = with(realign, || ryvex_codegen::thumb::with(clang_thumb, || support32(t.arch)));
+    std::fs::write(&support, support_code).unwrap();
     let libc = dir.path("libc.o");
     let libc_c = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-llvm/tests/freestanding/libc.c");
     let target = format!("--target={}", t.triple);
@@ -786,7 +800,7 @@ fn programs_32_named(t: &Target32, name: &str, realign: bool) {
     args.extend(["-O2", "-w", "-ffreestanding", "-fno-stack-protector", "-fno-math-errno", "-c"]);
     args.extend([libc_c.to_str().unwrap(), "-o", libc.to_str().unwrap()]);
     run_tool("clang", &args).unwrap();
-    run_all(name, |p, d| with(realign, || check_32(p, t, &support, &libc, d)));
+    run_all(name, |p, d| with(realign, || ryvex_codegen::thumb::with(thumb, || check_32(p, t, &support, &libc, d))));
 }
 
 #[test]
@@ -799,7 +813,7 @@ fn c_programs_for_i686() {
 /// ebp and esi, the arguments read from ebp.
 #[test]
 fn c_programs_for_i686_with_the_stack_realigned() {
-    programs_32_named(&I686, "i686-stackrealign", true);
+    programs_32_named(&I686, "i686-stackrealign", true, false);
 }
 
 #[test]
@@ -810,6 +824,23 @@ fn c_programs_for_riscv32() {
 #[test]
 fn c_programs_for_armv7() {
     programs_32(&ARMV7);
+}
+
+/// Every program in Thumb-2 (`-mthumb`, [`ryvex_codegen::thumb`]), against
+/// clang's `-mthumb`, its C library of the tests in Thumb-2 too.
+#[test]
+fn c_programs_for_armv7_thumb() {
+    programs_32_named(&ARMV7_THUMB, "armv7-thumb", false, true);
+}
+
+/// The programs in Thumb-2 linked with the C library of the tests that
+/// clang wrote in A32 (and what they need, by RYVEX, in A32), and the
+/// programs in A32 with clang's in Thumb-2: every call between them
+/// changes the set (`blx`, the returns by `bx lr` and `pop {pc}`).
+#[test]
+fn c_programs_for_armv7_mixed() {
+    programs_32_named(&ARMV7, "armv7-thumb-arm", false, true);
+    programs_32_named(&ARMV7_THUMB, "armv7-arm-thumb", false, false);
 }
 
 /// `__int128` is refused with a diagnostic on the targets of 32 bits, as

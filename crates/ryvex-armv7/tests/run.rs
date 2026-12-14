@@ -1,7 +1,9 @@
 //! Compiles programs of the IR to ARMv7 executables, runs them under
 //! `qemu-arm`, and compares with the interpreter, with the memory of
 //! 32-bit pointers. Each program runs as written (-O0) and optimized for the
-//! target (-O2). The programs of `bench` run too.
+//! target (-O2). The programs of `bench` run too. Each one runs three ways:
+//! in A32, in Thumb-2, and with its functions in one set and the other by
+//! turns, which call each other.
 
 use ryvex_ir::{DataLayout, Module, interp, parse, verify};
 use ryvex_opt::Level;
@@ -74,15 +76,20 @@ fn check(name: &str, text: &str) {
     ryvex_opt::optimize_for(&mut optimized, Level::O2, DataLayout::ILP32);
     verify::module(&optimized).unwrap_or_else(|e| panic!("{name} (-O2): {e}"));
     let programs: [(&str, &Module); 2] = [("O0", &m), ("O2", &optimized)];
-    let exes: Vec<(&str, Vec<u8>)> = programs
-        .iter()
-        .map(|(level, m)| {
-            (*level, ryvex_armv7::compile_executable(m).unwrap_or_else(|e| panic!("{name} -{level}: {e}")))
-        })
-        .collect();
+    let mut exes: Vec<(String, Vec<u8>)> = vec![];
+    for (level, m) in programs {
+        let a32 = ryvex_armv7::compile_executable(m).unwrap_or_else(|e| panic!("{name} -{level}: {e}"));
+        let thumb = ryvex_codegen::thumb::with(true, || ryvex_armv7::compile_executable(m))
+            .unwrap_or_else(|e| panic!("{name} -{level} -mthumb: {e}"));
+        let mixed = mixed_executable(m).unwrap_or_else(|e| panic!("{name} -{level} (mixed): {e}"));
+        exes.push((level.to_string(), a32));
+        exes.push((format!("{level}-thumb"), thumb));
+        exes.push((format!("{level}-mixed"), mixed));
+    }
     let dir = TempDir::new(name);
     for (level, exe) in exes {
         for (how, out) in run(&dir, &format!("{name}-{level}"), &exe) {
+            let level = &level;
             let (got, expected) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout));
             if got != expected {
                 let line = got.lines().zip(expected.lines()).take_while(|(a, b)| a == b).count();
@@ -103,6 +110,37 @@ fn check(name: &str, text: &str) {
             );
         }
     }
+}
+
+/// The executable of [`ryvex_armv7::compile_executable`] with the functions
+/// of the program in A32 and in Thumb-2 by turns (`_start`, in A32, calls a
+/// `main` in Thumb-2): two objects the linker joins, the calls between them
+/// made `blx` where they change the set.
+fn mixed_executable(m: &Module) -> ryvex_codegen::Result<Vec<u8>> {
+    use ryvex_codegen::Backend;
+    let mut module = m.clone();
+    ryvex_codegen::runtime::link_into_32(&mut module)?;
+    let entry = ryvex_codegen::runtime::add_startup(&mut module, 4)?;
+    let main_at = module.functions.iter().position(|f| f.name == "main").unwrap();
+    let returns = module.functions[main_at].ret.is_some();
+    // Each object calls functions of the other.
+    for f in &mut module.functions {
+        f.linkage = ryvex_ir::Linkage::Export;
+    }
+    for d in &mut module.data {
+        d.linkage = ryvex_ir::Linkage::Export;
+    }
+    let (mut arm, mut thumb) = (module.clone(), module);
+    arm.functions =
+        arm.functions.into_iter().enumerate().filter(|(i, _)| (i + main_at) % 2 == 1).map(|f| f.1).collect();
+    thumb.functions =
+        thumb.functions.into_iter().enumerate().filter(|(i, _)| (i + main_at) % 2 == 0).map(|f| f.1).collect();
+    thumb.data.clear();
+    let mut a = ryvex_armv7::Armv7.compile(&arm)?;
+    let t = ryvex_codegen::thumb::with(true, || ryvex_armv7::Armv7.compile(&thumb))?;
+    assert!(t.functions.iter().all(|f| f.is_thumb(ryvex_codegen::Arch::Armv7)));
+    a.functions.insert(0, ryvex_codegen::runtime::start_calling(ryvex_armv7::start(returns), entry));
+    ryvex_codegen::elf::link_executable(&[a, t], "_start")
 }
 
 /// `@print(i64)`: a signed integer in decimal and a new line.

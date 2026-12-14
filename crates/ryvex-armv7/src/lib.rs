@@ -1,9 +1,21 @@
 //! The ARMv7 backend of RYVEX: ARMv7-A in the A32 instruction set (words of
-//! 4 bytes, never Thumb), with the floats of VFPv3-D16, the AAPCS-VFP
-//! calling convention of the hard-float EABI, ELF32 objects and static Linux
-//! executables without any other tool. [`Armv7Softfp`] is the same code with
-//! the soft-float convention of Android (`armeabi-v7a`): floats cross calls
-//! in the core registers, as the integers of their bits.
+//! 4 bytes), or in Thumb-2 when the build asks for it
+//! ([`ryvex_codegen::thumb`], `-mthumb`), with the floats of VFPv3-D16, the
+//! AAPCS-VFP calling convention of the hard-float EABI, ELF32 objects and
+//! static Linux executables without any other tool. [`Armv7Softfp`] is the
+//! same code with the soft-float convention of Android (`armeabi-v7a`):
+//! floats cross calls in the core registers, as the integers of their bits.
+//!
+//! # Thumb-2
+//!
+//! The instructions selected and the registers allocated are the same in
+//! both sets; [`inst::thumb`] writes them in halfwords, of 2 bytes where an
+//! encoding holds the instruction, and puts what A32 makes conditional in
+//! IT blocks. A function of Thumb code is aligned to 2 bytes (that is how
+//! [`CompiledFunction::is_thumb`] knows it), its symbol has bit 0 set, and
+//! the calls between Thumb and A32 code go through `blx` and `bx` as the
+//! linker makes them (`R_ARM_THM_CALL`, `R_ARM_CALL`). Without `-mthumb`, the
+//! code is the A32 code it always was, byte for byte.
 //!
 //! # What the code needs of the processor
 //!
@@ -41,7 +53,10 @@
 //!
 //! A call is a `bl` (`R_ARM_CALL`, 32 MiB either way), the address of a
 //! symbol a `movw` and a `movt` (`R_ARM_MOVW_ABS_NC`, `R_ARM_MOVT_ABS`). The
-//! branches inside a function reach 32 MiB: they never grow.
+//! branches inside a function reach 32 MiB: they never grow. In Thumb-2,
+//! `R_ARM_THM_CALL` (16 MiB), `R_ARM_THM_MOVW_ABS_NC` and
+//! `R_ARM_THM_MOVT_ABS` (`_PREL` in position-independent code); a branch
+//! inside a function is of 2 bytes where its block is near.
 //! Position-independent code ([`ryvex_codegen::pic`], for shared libraries
 //! and executables of position) reads the address of a symbol another
 //! module may define from the global offset table, through a word after a
@@ -99,7 +114,7 @@ use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Access, Class, MachInst, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
-use ryvex_codegen::unwind::{Cfi, Unwind};
+use ryvex_codegen::unwind::Unwind;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
 use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type};
 
@@ -188,7 +203,10 @@ pub fn compile_function_softfp(f: &Function) -> Result<CompiledFunction> {
 /// in a register for them.
 ///
 /// `soft`: the convention of soft float ([`Armv7Softfp`]).
+///
+/// The code is Thumb-2 when [`ryvex_codegen::thumb::current`] says so.
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> Result<(CompiledFunction, Unwind)> {
+    let thumb = ryvex_codegen::thumb::current();
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
@@ -198,7 +216,7 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
         lower::result_locs(&if soft { lower::in_core_registers(types) } else { types.to_vec() }).is_some()
     })?;
     let prepared = Prepared::new(f);
-    let mut lowered = lower::lower(&prepared, soft);
+    let mut lowered = lower::lower(&prepared, soft, thumb);
     for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
         if let Inst::LeaSym { dst, sym } = inst
             && pic
@@ -245,41 +263,33 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
     let home = f.stack_args().unwrap_or(0).next_multiple_of(8);
     let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, dynamic, outgoing, home, pic };
 
-    let mut asm = Asm::new(lowered.code.blocks.len());
-    // Prologue: push {fp, lr}; fp = sp; the frame; the saved registers.
-    // The rules of call frame information follow it: the frame address is
-    // the stack pointer of the entry, fp + 8; the number of DWARF of a `d`
-    // register is 256 and its own.
-    // A function with variable arguments first keeps `home` bytes for r0
-    // to r3 right below its arguments on the stack.
-    let home = frame.home;
-    if home > 0 {
-        asm.add_imm(SP, SP, -(home as i64));
-        asm.rule(Cfi::DefCfaOffset(home));
-    }
-    asm.word(PUSH_FP_LR);
-    asm.rule(Cfi::DefCfaOffset(home + 8));
-    asm.rule(Cfi::Saved(LR, home + 4));
-    asm.rule(Cfi::Saved(FP, home + 8));
-    asm.mov(FP, SP);
-    asm.rule(if home == 0 { Cfi::DefCfaRegister(FP) } else { Cfi::DefCfa(FP, home + 8) });
-    asm.add_imm(SP, SP, -(frame.size as i64));
-    for (i, &r) in frame.saved.iter().enumerate() {
-        let w = if r >= D0 { Width::D } else { Width::W };
-        asm.store_frame(w, r, Frame::saved_offset(i));
-        let below = (8 - Frame::saved_offset(i)) as u32;
-        asm.rule(if r >= D0 { Cfi::SavedHigh(dwarf(r), below) } else { Cfi::Saved(r, below) });
-    }
-    let mut map = Recorder::new();
-    for (bi, block) in lowered.code.blocks.iter().enumerate() {
-        asm.block_at[bi] = asm.code.len();
-        let next = (bi + 1 < lowered.code.blocks.len()).then_some(bi + 1);
-        for (i, inst) in block.insts.iter().enumerate() {
-            map.at(block, i, asm.code.len());
-            asm.emit(inst, &frame, next);
+    // The prologue ([`Asm::prologue`]), then the blocks. Thumb-2 code is
+    // written twice: with branches of 4 bytes, then with those of 2 bytes
+    // that reach their blocks ([`Asm::shortened`]); and each instruction
+    // knows whether the flags it leaves are read.
+    let blocks = &lowered.code.blocks;
+    let write = |mut asm: Asm, map: &mut Recorder| {
+        asm.prologue(&frame);
+        for (bi, block) in blocks.iter().enumerate() {
+            asm.block_at[bi] = asm.code.len();
+            let next = (bi + 1 < blocks.len()).then_some(bi + 1);
+            let live = if thumb { inst::thumb::flags_live_after(&block.insts) } else { vec![] };
+            for (i, inst) in block.insts.iter().enumerate() {
+                map.at(block, i, asm.code.len());
+                asm.flags_live = live.get(i).copied().unwrap_or(false);
+                asm.emit(inst, &frame, next);
+            }
+            map.at(block, block.insts.len(), asm.code.len());
         }
-        map.at(block, block.insts.len(), asm.code.len());
-    }
+        asm
+    };
+    let mut map = Recorder::new();
+    let mut asm = if thumb {
+        let sizes = write(Asm::thumb(blocks.len(), vec![]), &mut Recorder::new()).shortened();
+        write(Asm::thumb(blocks.len(), sizes), &mut map)
+    } else {
+        write(Asm::new(blocks.len()), &mut map)
+    };
     asm.finish().map_err(|e| Error(format!("@{}: {e}", f.name)))?;
     // The values are in their registers, or in their spill slots, found
     // from the stack pointer (the frame pointer moves for a far slot, the
@@ -301,8 +311,10 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
     unwind.calls = std::mem::take(&mut asm.calls);
     unwind.finish(asm.code.len());
     unwind.place_pads(&prepared.func, &prepared.order, &asm.block_at);
+    // A function of Thumb code is aligned to 2 bytes, those of A32 to 4.
+    let align = if thumb { 2 } else { 4 };
     let compiled =
-        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align: 4 };
+        CompiledFunction { name: f.name.clone(), linkage: f.linkage, code: asm.code, relocs: asm.relocs, align };
     Ok((compiled, unwind))
 }
 
@@ -367,7 +379,8 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
     let with = with_helpers(module);
     let module = with.as_ref().unwrap_or(module);
     // The code of each function is kept between builds: it reads the
-    // function alone, as the narrowing of the sizes and the helpers made it.
+    // function alone, as the narrowing of the sizes and the helpers made it
+    // (the keys have the instruction set, [`ryvex_codegen::thumb::key`]).
     let reuse = ryvex_codegen::reuse::Reuse::new(module, if soft { "armv7-linux-softfp" } else { "armv7-linux" });
     let pic = ryvex_codegen::pic::current().model.is_relocatable();
     let got = ryvex_codegen::pic::through_got_of(module);
@@ -403,7 +416,13 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
 /// which returns its address. Local-dynamic is general-dynamic, as clang
 /// has it on ARM. Each word holds, as its addend, its distance from the
 /// address the processor reads for pc in the instruction that adds pc.
+///
+/// In Thumb-2 ([`ryvex_codegen::thumb`]), the same steps in halfwords
+/// ([`tls_access_thumb`]).
 pub fn tls_access(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) -> CompiledFunction {
+    if ryvex_codegen::thumb::current() {
+        return tls_access_thumb(name, symbol, model);
+    }
     use ryvex_codegen::tls::Model;
     use ryvex_codegen::{CodeReloc, RelocKind};
     const MRC_TP_R1: u32 = 0xee1d_1f70; // mrc p15, 0, r1, c13, c0, 3
@@ -433,6 +452,64 @@ pub fn tls_access(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) ->
     };
     let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 4 }
+}
+
+/// [`tls_access`] in Thumb-2: the word after the code is read from the
+/// address of an instruction (`mov r0, pc`), which is the address of the
+/// next one plus 2, as [`inst::thumb`] reads the words it writes among the
+/// instructions; `add r0, pc` reads its own address plus 4.
+pub fn tls_access_thumb(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) -> CompiledFunction {
+    use inst::thumb::{T_BL, T_BX_LR, T_MRC_TP_R1, T_POP_FP_PC, T_PUSH_FP_LR};
+    use ryvex_codegen::tls::Model;
+    use ryvex_codegen::{CodeReloc, RelocKind};
+    const MOV_R0_PC: u32 = 0x4678;
+    const ADD_R0_R1: u32 = 0x4408; // add r0, r1
+    const ADD_R0_PC: u32 = 0x4478; // add r0, pc
+    let ldr_r0 = |k: u32| 0xf8d0_0000 | k; // ldr.w r0, [r0, #k]
+    let reloc = |offset, kind, addend| CodeReloc { offset, kind, symbol: symbol.into(), addend };
+    let mut asm = Asm::thumb(0, vec![]);
+    let relocs = match model {
+        Model::LocalExec => {
+            // mrc; mov r0, pc (4 + 4); ldr.w r0, [r0, #6]; add r0, r1;
+            // bx lr; the word, at 14.
+            asm.t32(T_MRC_TP_R1);
+            asm.t16(MOV_R0_PC);
+            asm.t32(ldr_r0(6));
+            asm.t16(ADD_R0_R1);
+            asm.t16(T_BX_LR);
+            vec![reloc(14, RelocKind::ArmTlsLe32, 0)]
+        }
+        Model::InitialExec => {
+            // mrc; mov r0, pc (8); ldr.w r0, [r0, #10]; add r0, pc (14);
+            // ldr r0, [r0]; add r0, r1; bx lr; the word, at 18.
+            asm.t32(T_MRC_TP_R1);
+            asm.t16(MOV_R0_PC);
+            asm.t32(ldr_r0(10));
+            asm.t16(ADD_R0_PC);
+            asm.t16(0x6800);
+            asm.t16(ADD_R0_R1);
+            asm.t16(T_BX_LR);
+            vec![reloc(18, RelocKind::ArmTlsIe32, 4)]
+        }
+        Model::GeneralDynamic | Model::LocalDynamic => {
+            // push {fp, lr}; mov fp, sp; mov r0, pc (10); ldr.w r0,
+            // [r0, #12]; add r0, pc (16); bl __tls_get_addr; pop {fp, pc};
+            // the word, at 22.
+            asm.t32(T_PUSH_FP_LR);
+            asm.t16(0x46eb);
+            asm.t16(MOV_R0_PC);
+            asm.t32(ldr_r0(12));
+            asm.t16(ADD_R0_PC);
+            asm.t32(T_BL);
+            asm.t32(T_POP_FP_PC);
+            vec![
+                CodeReloc { offset: 14, kind: RelocKind::ThmCall, symbol: "__tls_get_addr".into(), addend: -4 },
+                reloc(22, RelocKind::ArmTlsGd32, 6),
+            ]
+        }
+    };
+    asm.word(0);
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code: asm.code, relocs, align: 2 }
 }
 
 /// The functions of [`ryvex_codegen::tls`] that `module` calls, for the
@@ -563,6 +640,7 @@ pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ryvex_codegen::unwind::Cfi;
 
     #[test]
     fn helpers_are_added_once() {

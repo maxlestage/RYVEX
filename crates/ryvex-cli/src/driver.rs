@@ -99,6 +99,13 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    arguments are read from ebp, esi is the base of a frame that a
                    variable length array moves. -mno-stackrealign (the default): none.
                    Accepted with no effect on the other targets
+  -mthumb, -marm   armv7: the code in Thumb-2 (instructions of 2 and 4 bytes, IT blocks;
+                   __thumb__, __thumb2__ and __THUMBEL__ defined, as with clang) or in A32
+                   (the default, as clang's driver has it, Android included); the last one
+                   counts. A thumbv7 triple (--target=thumbv7a-linux-gnueabihf) is armv7,
+                   in A32 without -mthumb, as clang's driver reads it. Objects of both
+                   kinds, and of clang, link together (blx). Accepted with no effect on
+                   the other targets
   -mtune=, -mcpu=  accepted: no effect
   -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
   --target=TRIPLE, -target TRIPLE, --sysroot=DIR
@@ -226,6 +233,10 @@ pub struct Line {
     /// `-mstackrealign`: every function of i686 realigns the stack
     /// ([`ryvex_codegen::realign`]); false for the other targets.
     pub stack_realign: bool,
+    /// `-mthumb` (and not `-marm` after it): the code of ARMv7 is Thumb-2
+    /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
+    /// `thumbv7...` does not ask for it, as clang's driver has it.
+    pub thumb: bool,
     /// Windows with the conventions of MinGW-w64 (`--target
     /// x86_64-w64-mingw32`, `x86_64-pc-windows-gnu`, or `--mingw`): the
     /// programs are linked with its run-time.
@@ -622,6 +633,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         sysroot: None,
         cpu: Features::BASELINE,
         stack_realign: false,
+        thumb: false,
         mingw: false,
         mingw_root: None,
     };
@@ -632,6 +644,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     // The standard of `-std=`, applied at the end (the last one counts).
     let mut standard: Option<String> = None;
     let mut freestanding = false;
+    // -mthumb, -marm: the last one.
+    let mut thumb = false;
     // --sysroot: where the headers of the C library are, once the target
     // is known (Android has some for each architecture); -nostdinc wins.
     let (mut sysroot, mut nostdinc): (Option<PathBuf>, bool) = (None, false);
@@ -830,6 +844,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             _ if a.starts_with("-mtune=") || a.starts_with("-mcpu=") => {}
             "-mstackrealign" => line.stack_realign = true,
             "-mno-stackrealign" => line.stack_realign = false,
+            "-mthumb" => thumb = true,
+            "-marm" => thumb = false,
             _ if a.starts_with("-march=") || Features::BASELINE.option(&a).is_some() => cpu_options.push(a),
             "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             _ if a.starts_with("-ffreestanding") => freestanding = true,
@@ -874,6 +890,13 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     let target = line.opts.target();
     // Only the backend of i686 realigns the stack.
     line.stack_realign &= target.arch == Arch::I686;
+    // Only the backend of ARMv7 writes Thumb-2, with the macros of clang.
+    line.thumb = thumb && target.arch == Arch::Armv7;
+    if line.thumb {
+        for m in ["__thumb__=1", "__thumb2__=1", "__THUMBEL__=1"] {
+            line.opts.define(m);
+        }
+    }
     if line.mingw_root.is_some() {
         if target.os != Os::Windows {
             return Err(format!("--mingw: the root of MinGW-w64 is for the targets of Windows, not {}", target.name()));
@@ -1241,6 +1264,30 @@ mod tests {
         let i686 = parse(args(&["--target=i686-linux-gnu", "-msse4.2", "-c", "a.c"])).unwrap();
         assert_eq!(i686.cpu, Features::BASELINE);
         assert!(parse(args(&target(&["-mno-sse2"]))).is_err());
+    }
+
+    /// `-mthumb` and `-marm` for armv7, the last one counting; a triple of
+    /// Thumb is armv7 in A32, as for clang's driver; accepted with no
+    /// effect elsewhere.
+    #[test]
+    fn thumb_on_armv7() {
+        let arm = |more: &[&str]| {
+            let l = parse(args(&[&["--target=armv7a-linux-gnueabihf", "-c", "a.c"][..], more].concat())).unwrap();
+            let defined = l.opts.defines.iter().any(|(k, _)| k == "__thumb2__");
+            assert_eq!(defined, l.thumb);
+            l.thumb
+        };
+        assert!(!arm(&[]));
+        assert!(arm(&["-mthumb"]));
+        assert!(!arm(&["-mthumb", "-marm"]));
+        assert!(arm(&["-marm", "-mthumb"]));
+        assert!(!arm(&["--target=thumbv7a-linux-gnueabihf"]));
+        assert!(arm(&["--target=thumbv7a-linux-gnueabihf", "-mthumb"]));
+        assert_eq!(parse_target("thumbv7a-linux-gnueabihf").unwrap().name(), "armv7-linux");
+        let android = parse(args(&["--target=armv7a-linux-androideabi21", "-mthumb", "-c", "a.c"])).unwrap();
+        assert!(android.thumb);
+        let x64 = parse(args(&["--target=x86_64-linux-gnu", "-mthumb", "-c", "a.c"])).unwrap();
+        assert!(!x64.thumb);
     }
 
     /// `-mstackrealign` for i686 (and -m32), the last of it and

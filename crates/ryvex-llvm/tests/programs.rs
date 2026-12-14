@@ -466,6 +466,43 @@ attributes #2 = {{ nounwind \"target-cpu\"=\"pentium4\" }}
     assert!(!ryvex_llvm::import_for(&module("#2", "#2"), i686).unwrap().stack_realign);
 }
 
+/// Thumb-2 as clang `-mthumb` says it: a triple `thumbv7...` and
+/// `+thumb-mode` among the `"target-features"` of the functions (which say
+/// it alone with another triple, and `-thumb-mode` for A32); the triple
+/// decides when the functions disagree. Only for ARMv7.
+#[test]
+fn thumb_is_read_from_the_triple_and_the_features() {
+    let module = |triple: &str, f: &str, g: &str| {
+        format!(
+            "target triple = \"{triple}\"
+define i32 @f(i32 %x) #{f} {{
+  ret i32 %x
+}}
+define i32 @g(i32 %x) #{g} {{
+  ret i32 %x
+}}
+attributes #0 = {{ nounwind \"target-cpu\"=\"generic\" \"target-features\"=\"+armv7-a,+thumb-mode,+vfp3d16\" }}
+attributes #1 = {{ nounwind \"target-features\"=\"+armv7-a,-thumb-mode,+vfp3d16\" }}
+attributes #2 = {{ nounwind }}
+"
+        )
+    };
+    let thumb =
+        |triple: &str, f: &str, g: &str| ryvex_llvm::thumb_mode(&ryvex_llvm::parse(&module(triple, f, g)).unwrap());
+    let (thumbv7, armv7) = ("thumbv7-unknown-linux-gnueabihf", "armv7-unknown-linux-gnueabihf");
+    assert!(thumb(thumbv7, "0", "0"));
+    assert!(thumb(thumbv7, "2", "2"));
+    assert!(!thumb(thumbv7, "1", "1"));
+    assert!(thumb(thumbv7, "0", "1"));
+    assert!(thumb(armv7, "0", "2"));
+    assert!(!thumb(armv7, "2", "2"));
+    assert!(!thumb(armv7, "0", "1"));
+    assert_eq!(ryvex_llvm::triple_target(thumbv7).map(|t| t.arch), Some(Arch::Armv7));
+    let target = ryvex_llvm::triple_target(thumbv7).unwrap();
+    assert!(ryvex_llvm::import_for(&module(thumbv7, "0", "0"), target).unwrap().thumb);
+    assert!(!ryvex_llvm::import_for(&module(armv7, "2", "2"), target).unwrap().thumb);
+}
+
 /// The functions of `android/stack_protector.c` of ryvex-c that an
 /// object calls `__stack_chk_fail` from, by the listing of `llvm-objdump
 /// -dr`.
@@ -1020,11 +1057,14 @@ fn run_bare(bare: &Bare) {
 /// [`run_bare`], clang given `more` for the programs (of reference and of
 /// IR), a directory of its own named with `tag`. With `-mstackrealign`,
 /// clang's IR has the attribute `"stackrealign"` on every function, which
-/// the code of RYVEX then follows ([`ryvex_llvm::stack_realign`]).
+/// the code of RYVEX then follows ([`ryvex_llvm::stack_realign`]); with
+/// `-mthumb`, a triple `thumbv7` and `+thumb-mode` ([`ryvex_llvm::thumb_mode`]),
+/// the code of RYVEX in Thumb-2, linked with what the others are in A32.
 fn run_bare_with(bare: &Bare, more: &[&str], tag: &str) {
     let dir = TempDir::new(&format!("bare-{}{tag}", bare.arch.name()));
     let Some(cc) = bare.tools("the C programs", &dir) else { return };
     let realign_asked = more.contains(&"-mstackrealign");
+    let thumb_asked = more.contains(&"-mthumb");
     let (system, libc) = (dir.path("system.o"), dir.path("libc.o"));
     bare.system(&system).unwrap();
     let libc_c = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/freestanding/libc.c");
@@ -1067,9 +1107,14 @@ fn run_bare_with(bare: &Bare, more: &[&str], tag: &str) {
                 if realign != realign_asked {
                     return Err(format!("\"stackrealign\" read as {realign} in the IR of clang {more:?}"));
                 }
+                let thumb = ryvex_llvm::thumb_mode(&parsed);
+                if thumb != thumb_asked {
+                    return Err(format!("Thumb-2 read as {thumb} in the IR of clang {more:?}"));
+                }
                 for (what, m) in [("", &plain), ("-opt", &opt)] {
                     let o = dir.path(&format!("{tag}{what}.o"));
-                    ryvex_codegen::realign::with(realign, || bare.object(m, &o))?;
+                    let mode = || ryvex_codegen::thumb::with(thumb, || bare.object(m, &o));
+                    ryvex_codegen::realign::with(realign, mode)?;
                     let exe = dir.path(&format!("{tag}{what}"));
                     bare.link(&[&o, &libc, &system], &exe)?;
                     let got = bare.run(&exe)?;
@@ -1340,6 +1385,14 @@ fn c_programs_run_on_riscv32() {
 #[test]
 fn c_programs_run_on_armv7() {
     run_bare(&ARMV7);
+}
+
+/// The IR of clang `-mthumb` (`thumbv7-unknown-linux-gnueabihf`), whose
+/// programs RYVEX writes in Thumb-2: they run as clang's `-mthumb` do,
+/// with the C library of the tests and the system in A32.
+#[test]
+fn c_programs_run_on_armv7_in_thumb() {
+    run_bare_with(&ARMV7, &["-mthumb"], "-thumb");
 }
 
 /// The conventions of the targets of 32 bits between RYVEX and clang: the

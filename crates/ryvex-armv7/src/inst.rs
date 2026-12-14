@@ -1,5 +1,6 @@
 //! ARMv7-A machine instructions in the A32 encoding (words of 4 bytes,
-//! little-endian), with those of VFPv3-D16, and their encoding.
+//! little-endian), with those of VFPv3-D16, and their encoding; in Thumb-2
+//! when the build asks for it ([`thumb`]).
 //!
 //! Registers are numbered 0 to 15 for `r0` to `r15` and 16 to 31 for `d0` to
 //! `d15`. An `f32` lives in the low half of a `d` register (`s0` of `d0`,
@@ -26,6 +27,8 @@ use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi};
 use ryvex_codegen::{CodeReloc, RelocKind};
+
+pub mod thumb;
 
 pub const R0: u8 = 0;
 pub const R1: u8 = 1;
@@ -742,6 +745,10 @@ fn enc_vfp_s(base: u32, d: u32, nn: u32, m: u32) -> u32 {
 struct Fixup {
     at: usize,
     target: usize,
+    /// Thumb-2: the condition of the branch, and its size: 2 bytes, 4, or
+    /// 6 for a conditional branch over a `b.w` ([`Asm::shortened`]).
+    cond: Cond,
+    size: u8,
 }
 
 pub struct Asm {
@@ -749,6 +756,15 @@ pub struct Asm {
     pub relocs: Vec<CodeReloc>,
     pub block_at: Vec<usize>,
     fixups: Vec<Fixup>,
+    /// The code is Thumb-2 ([`thumb`]), not A32.
+    pub thumb: bool,
+    /// Thumb-2: whether the flags the instruction emitted next leaves are
+    /// read after it, by a branch or a conditional instruction; when they
+    /// are not, its encodings of 2 bytes that set them may be chosen.
+    pub flags_live: bool,
+    /// Thumb-2: for each branch to a block, in their order, its size
+    /// ([`Asm::shortened`]).
+    sizes: Vec<u8>,
     /// The rules of call frame information of the code, each from its
     /// offset (the numbers of the registers are those of DWARF).
     pub cfi: Vec<(u32, Cfi)>,
@@ -758,13 +774,30 @@ pub struct Asm {
 
 impl Asm {
     pub fn new(blocks: usize) -> Asm {
-        Asm { code: vec![], relocs: vec![], block_at: vec![0; blocks], fixups: vec![], cfi: vec![], calls: vec![] }
+        Asm {
+            code: vec![],
+            relocs: vec![],
+            block_at: vec![0; blocks],
+            fixups: vec![],
+            thumb: false,
+            flags_live: false,
+            sizes: vec![],
+            cfi: vec![],
+            calls: vec![],
+        }
     }
 
-    /// A call of 4 bytes, just written.
-    fn call_site(&mut self) {
+    /// An assembler of Thumb-2 code, its branches to blocks of the sizes
+    /// `sizes` gives, by their order ([`Asm::shortened`]); with none, of the
+    /// largest size.
+    pub fn thumb(blocks: usize, sizes: Vec<u8>) -> Asm {
+        Asm { thumb: true, sizes, ..Asm::new(blocks) }
+    }
+
+    /// A call of `len` bytes, just written.
+    fn call_site(&mut self, len: u32) {
         let end = self.code.len() as u32;
-        self.calls.push(CallSite { start: end - 4, end, pad: None });
+        self.calls.push(CallSite { start: end - len, end, pad: None });
     }
 
     /// A rule of call frame information that holds from the next
@@ -775,6 +808,12 @@ impl Asm {
 
     pub fn word(&mut self, w: u32) {
         self.code.extend_from_slice(&w.to_le_bytes())
+    }
+
+    /// An instruction of VFP, written as A32 has it with the condition
+    /// `al`: a word in A32, the same bits as two halfwords in Thumb-2.
+    fn vfp(&mut self, w: u32) {
+        if self.thumb { self.t32(w) } else { self.word(w) }
     }
 
     fn patch(&mut self, at: usize, w: u32) {
@@ -860,7 +899,7 @@ impl Asm {
         let up = ((off >= 0) as u32) << 23;
         let (vd, d) = if double { dreg(reg) } else { sreg(low(reg)) };
         let cp = if double { 0xb00 } else { 0xa00 };
-        self.word(
+        self.vfp(
             0xed00_0000
                 | up
                 | (d << 22)
@@ -895,24 +934,56 @@ impl Asm {
     }
 
     fn vfp_d(&mut self, base: u32, d: u8, a: u8, b: u8) {
-        self.word(enc_vfp_d(base, d, a, b))
+        self.vfp(enc_vfp_d(base, d, a, b))
     }
 
     fn vfp_s(&mut self, base: u32, d: u32, a: u32, b: u32) {
-        self.word(enc_vfp_s(base, d, a, b))
+        self.vfp(enc_vfp_s(base, d, a, b))
     }
 
-    /// `vmov.f64 dd, dm` when the condition holds.
+    /// `vmov.f64 dd, dm` when the condition holds (in Thumb-2, the
+    /// condition is that of the IT block it is in).
     fn fmov(&mut self, cond: Cond, d: u8, m: u8) {
         if d != m || cond != Cond::Al {
-            self.word(enc_vfp_d(0x0eb0_0b40, d, D0, m) | cond.bits())
+            let cond = if self.thumb { Cond::Al } else { cond };
+            self.vfp(enc_vfp_d(0x0eb0_0b40, d, D0, m) | cond.bits())
         }
     }
 
     /// `b` to a block, its offset written by [`Asm::finish`].
     fn branch_to(&mut self, cond: Cond, target: usize) {
-        self.fixups.push(Fixup { at: self.code.len(), target });
+        self.fixups.push(Fixup { at: self.code.len(), target, cond, size: 4 });
         self.word(cond.bits() | 0x0a00_0000);
+    }
+
+    /// The prologue: `push {fp, lr}`, fp set to sp, the frame below it,
+    /// the registers saved; with the rules of call frame information after
+    /// each step: the frame address is the stack pointer of the entry,
+    /// fp + 8; the number of DWARF of a `d` register is 256 and its own. A
+    /// function with variable arguments first keeps `home` bytes for r0 to
+    /// r3 right below its arguments on the stack.
+    pub fn prologue(&mut self, frame: &Frame) {
+        if self.thumb {
+            return self.t_prologue(frame);
+        }
+        let home = frame.home;
+        if home > 0 {
+            self.add_imm(SP, SP, -(home as i64));
+            self.rule(Cfi::DefCfaOffset(home));
+        }
+        self.word(PUSH_FP_LR);
+        self.rule(Cfi::DefCfaOffset(home + 8));
+        self.rule(Cfi::Saved(LR, home + 4));
+        self.rule(Cfi::Saved(FP, home + 8));
+        self.mov(FP, SP);
+        self.rule(if home == 0 { Cfi::DefCfaRegister(FP) } else { Cfi::DefCfa(FP, home + 8) });
+        self.add_imm(SP, SP, -(frame.size as i64));
+        for (i, &r) in frame.saved.iter().enumerate() {
+            let w = if r >= D0 { Width::D } else { Width::W };
+            self.store_frame(w, r, Frame::saved_offset(i));
+            let below = (8 - Frame::saved_offset(i)) as u32;
+            self.rule(if r >= D0 { Cfi::SavedHigh(dwarf(r), below) } else { Cfi::Saved(r, below) });
+        }
     }
 
     /// An access to the frame at `fp + off`: while it moves the frame
@@ -934,6 +1005,9 @@ impl Asm {
     }
 
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
+        if self.thumb && !thumb::same_in_both(inst) {
+            return self.t_emit(inst, frame, next_block);
+        }
         let r = |x: &Reg| x.num();
         match inst {
             Inst::Alu { op, s, dst, a, b } => self.dp(*op, *s, r(dst), r(a), *b),
@@ -1065,11 +1139,11 @@ impl Asm {
                 // The processor reads the address of the `bl` plus 8.
                 self.relocs.push(CodeReloc { offset: at, kind: RelocKind::ArmCall, symbol: sym.clone(), addend: -8 });
                 self.word(0xebff_fffe);
-                self.call_site();
+                self.call_site(4);
             }
             Inst::CallReg { target, .. } => {
                 self.word(0xe12f_ff30 | n(r(target)));
-                self.call_site();
+                self.call_site(4);
             }
             Inst::Landing => {}
             Inst::UnwindTo { block } => {
@@ -1148,17 +1222,17 @@ impl Asm {
                 } else {
                     self.vfp_s(0xeeb4_0a40, low(r(a)), 0, low(r(b)))
                 }
-                self.word(VMRS);
+                self.vfp(VMRS);
             }
             Inst::CvtFF { to_double, dst, src } => {
                 if *to_double {
                     // vcvt.f64.f32 dd, sm
                     let ((vd, d), (vm, m)) = (dreg(r(dst)), sreg(low(r(src))));
-                    self.word(0xeeb7_0ac0 | (d << 22) | (vd << 12) | (m << 5) | vm)
+                    self.vfp(0xeeb7_0ac0 | (d << 22) | (vd << 12) | (m << 5) | vm)
                 } else {
                     // vcvt.f32.f64 sd, dm
                     let ((vd, d), (vm, m)) = (sreg(low(r(dst))), dreg(r(src)));
-                    self.word(0xeeb7_0bc0 | (d << 22) | (vd << 12) | (m << 5) | vm)
+                    self.vfp(0xeeb7_0bc0 | (d << 22) | (vd << 12) | (m << 5) | vm)
                 }
             }
             Inst::CvtIF { double, signed, dst, src } => {
@@ -1166,7 +1240,7 @@ impl Asm {
                 let (vm, m) = sreg(low(r(src)));
                 let (vd, d) = if *double { dreg(r(dst)) } else { sreg(low(r(dst))) };
                 let w = 0xeeb8_0a40 | ((*double as u32) << 8) | ((*signed as u32) << 7);
-                self.word(w | (d << 22) | (vd << 12) | (m << 5) | vm)
+                self.vfp(w | (d << 22) | (vd << 12) | (m << 5) | vm)
             }
             Inst::CvtFI { double, signed, dst, src } => {
                 // vcvt.s32.f64 sd, dm (or .u32, or .f32): towards zero.
@@ -1174,19 +1248,19 @@ impl Asm {
                 let (vm, m) = if *double { dreg(r(src)) } else { sreg(low(r(src))) };
                 let opc2 = if *signed { 0x5 } else { 0x4 };
                 let w = 0xeeb8_0ac0 | (opc2 << 16) | ((*double as u32) << 8);
-                self.word(w | (d << 22) | (vd << 12) | (m << 5) | vm)
+                self.vfp(w | (d << 22) | (vd << 12) | (m << 5) | vm)
             }
             Inst::MovIF { dst, src } => {
                 let (vn, nb) = sreg(low(r(dst)));
-                self.word(0xee00_0a10 | (vn << 16) | (n(r(src)) << 12) | (nb << 7))
+                self.vfp(0xee00_0a10 | (vn << 16) | (n(r(src)) << 12) | (nb << 7))
             }
             Inst::MovFI { high, dst, src } => {
                 let (vn, nb) = sreg(low(r(src)) + *high as u32);
-                self.word(0xee10_0a10 | (vn << 16) | (n(r(dst)) << 12) | (nb << 7))
+                self.vfp(0xee10_0a10 | (vn << 16) | (n(r(dst)) << 12) | (nb << 7))
             }
             Inst::MovIF64 { dst, lo, hi } => {
                 let (vm, m) = dreg(r(dst));
-                self.word(0xec40_0b10 | (n(r(hi)) << 16) | (n(r(lo)) << 12) | (m << 5) | vm)
+                self.vfp(0xec40_0b10 | (n(r(hi)) << 16) | (n(r(lo)) << 12) | (m << 5) | vm)
             }
             Inst::FInsertHigh { dst, src } => self.vfp_s(0xeeb0_0a40, low(r(dst)) + 1, 0, low(r(src))),
             Inst::FExtractHigh { dst, src } => self.vfp_s(0xeeb0_0a40, low(r(dst)), 0, low(r(src)) + 1),
@@ -1196,8 +1270,11 @@ impl Asm {
     /// The offsets of the branches to blocks. A `b` reaches 32 MiB either
     /// way: a function larger than that is refused.
     pub fn finish(&mut self) -> Result<(), String> {
+        if self.thumb {
+            return self.t_finish();
+        }
         for i in 0..self.fixups.len() {
-            let Fixup { at, target } = self.fixups[i];
+            let Fixup { at, target, .. } = self.fixups[i];
             let rel = self.block_at[target] as i64 - (at as i64 + 8);
             if !(-(1 << 25)..(1 << 25)).contains(&rel) {
                 return Err(format!("a branch of {rel} bytes: the function is too large"));

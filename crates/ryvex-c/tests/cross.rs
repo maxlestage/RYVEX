@@ -237,6 +237,16 @@ const ARMV7: Machine = Machine {
     link: &[],
 };
 
+/// ARMv7 as [`ARMV7`], clang's objects in Thumb-2 (`-mthumb`).
+const ARMV7_THUMB: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::Armv7,
+    triple: "armv7-unknown-linux-gnueabihf",
+    qemu: "qemu-arm",
+    flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-mthumb"],
+    link: &[],
+};
+
 /// ARMv7 as [`ARMV7`], named as Debian's armhf, whose C library and
 /// libgcc the programs that need them are linked with.
 const ARMV7_GLIBC: Machine = Machine {
@@ -245,6 +255,16 @@ const ARMV7_GLIBC: Machine = Machine {
     triple: "arm-linux-gnueabihf",
     qemu: "qemu-arm",
     flags: &["-march=armv7-a", "-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
+    link: &[],
+};
+
+/// [`ARMV7_GLIBC`] with clang's objects in Thumb-2.
+const ARMV7_GLIBC_THUMB: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::Armv7,
+    triple: "arm-linux-gnueabihf",
+    qemu: "qemu-arm",
+    flags: &["-march=armv7-a", "-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-mthumb"],
     link: &[],
 };
 
@@ -1444,6 +1464,18 @@ fn ryvex_c_and_clang_call_each_other_on_armv7() {
     calling_convention(ARMV7);
 }
 
+/// The same in Thumb-2 ([`ryvex_codegen::thumb`]): ryvex-c in Thumb-2
+/// against clang's `-mthumb`, and each in one set against the other in the
+/// other, where every call between the two compilers changes the set.
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_armv7_in_thumb() {
+    use ryvex_codegen::thumb;
+    for (m, ryvex_thumb) in [(ARMV7_THUMB, true), (ARMV7, true), (ARMV7_THUMB, false)] {
+        thumb::with(ryvex_thumb, || calling_convention(m));
+        eprintln!("  (ryvex-c in {}, clang in {})", if ryvex_thumb { "Thumb-2" } else { "A32" }, m.flags[3]);
+    }
+}
+
 /// `abi/vla_unwind.c`: frames that take memory from the stack when the
 /// program runs (arrays of variable length, `alloca`, alignments above that
 /// of the stack), walked by the unwinder of libgcc (`_Unwind_Backtrace`,
@@ -1533,6 +1565,14 @@ fn the_unwinder_walks_frames_that_take_stack_on_aarch64_and_riscv64() {
 fn the_unwinder_walks_frames_that_take_stack_on_loongarch64_and_armv7() {
     vla_unwinding(LOONGARCH64);
     vla_unwinding(ARMV7_GLIBC);
+}
+
+/// The same with the functions of ryvex-c in Thumb-2: the unwinder of
+/// libgcc (in A32 in Debian's armhf) walks their frames from the indices of
+/// `.ARM.exidx`, as it walks those of clang's `-mthumb`.
+#[test]
+fn the_unwinder_walks_thumb_frames_on_armv7() {
+    ryvex_codegen::thumb::with(true, || vla_unwinding(ARMV7_GLIBC_THUMB));
 }
 
 #[test]

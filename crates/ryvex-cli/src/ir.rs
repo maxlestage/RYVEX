@@ -185,6 +185,10 @@ Options of build:
                    --help says), or not; without them, as LLVM IR asks (the attribute
                    \"stackrealign\" of one of its functions, as clang -mstackrealign
                    writes it). Accepted with no effect for the other targets
+  -mthumb, -marm   armv7: the code in Thumb-2 or in A32; without them, as LLVM IR
+                   says (\"+thumb-mode\" in the \"target-features\" of its functions, or
+                   a thumbv7 triple, as clang -mthumb writes them), else A32. Accepted
+                   with no effect for the other targets
   -g               DWARF lines, values and call frames on every Linux ELF target
                    (implies -O0; with -O1/-O2, approximate lines where the optimizer
                    changed a function)
@@ -739,11 +743,15 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut cpu_options: Vec<String> = vec![];
     // -mstackrealign, -mno-stackrealign: the stack realigned on i686.
     let mut realign_option: Option<bool> = None;
+    // -mthumb, -marm: Thumb-2 or A32 on ARMv7.
+    let mut thumb_option: Option<bool> = None;
     while !args.is_empty() {
         let a = args.remove(0);
         match a.as_str() {
             "-mstackrealign" => realign_option = Some(true),
             "-mno-stackrealign" => realign_option = Some(false),
+            "-mthumb" => thumb_option = Some(true),
+            "-marm" => thumb_option = Some(false),
             _ if a.starts_with("-march=") || ryvex_codegen::cpu::Features::BASELINE.option(&a).is_some() => {
                 cpu_options.push(a)
             }
@@ -807,6 +815,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // The stack realigned by every function of i686: as the options say,
     // else as LLVM IR asks ("stackrealign").
     let mut realign = realign_option.unwrap_or(false);
+    // Thumb-2 on ARMv7: as the options say, else as LLVM IR says.
+    let mut thumb = thumb_option.unwrap_or(false);
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
@@ -818,12 +828,16 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         if realign_option.is_none() {
             realign = imported.stack_realign;
         }
+        if thumb_option.is_none() {
+            thumb = imported.thumb;
+        }
         imported.module
     } else {
         read_for(file, target)?
     };
     let _cpu = ryvex_codegen::cpu::scoped(cpu);
     let _realign = ryvex_codegen::realign::scoped(realign && arch == ryvex_codegen::Arch::I686);
+    let _thumb = ryvex_codegen::thumb::scoped(thumb && arch == ryvex_codegen::Arch::Armv7);
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
     let mut incremental = crate::incremental::Incremental::start(

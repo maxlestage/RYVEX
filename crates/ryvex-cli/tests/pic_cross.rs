@@ -151,6 +151,23 @@ const ARMV7: Machine = Machine {
     gnu_ld: None,
 };
 
+/// ARMv7 in Thumb-2 (`-mthumb`): the same relocations, those of Thumb for
+/// the instructions.
+const ARMV7_THUMB: Machine = Machine {
+    triple: "arm-linux-gnueabihf",
+    qemu: "qemu-arm",
+    clangs: CLANGS,
+    link: &[],
+    relocs: &[
+        ("R_ARM_GOT_PREL", "counter"),
+        ("R_ARM_THM_MOVW_PREL_NC", "hidden_static"),
+        ("R_ARM_THM_MOVT_PREL", "hidden_static"),
+        ("R_ARM_GOT_PREL", "stdout"),
+        ("R_ARM_THM_CALL", "fflush"),
+    ],
+    gnu_ld: None,
+};
+
 /// The C library of MIPS asks for an executable stack.
 const MIPS64_RELOCS: &[(&str, &str)] = &[
     ("R_MIPS_GPREL16", "lib_add"),
@@ -224,6 +241,9 @@ struct Cross {
     /// of binutils, with the directory of the libraries it was built with.
     linker: String,
     ld_libs: Option<PathBuf>,
+    /// The options of each compiler for the code (`-mthumb`...).
+    ryvex_mode: &'static [&'static str],
+    clang_mode: &'static [&'static str],
 }
 
 impl Cross {
@@ -278,7 +298,7 @@ impl Cross {
             Some(ld) => format!("--ld-path={}", ld.display()),
             None => "-fuse-ld=lld".to_string(),
         };
-        Some(Cross { m, clang, root, usr, linker, ld_libs })
+        Some(Cross { m, clang, root, usr, linker, ld_libs, ryvex_mode: &[], clang_mode: &[] })
     }
 
     /// `ryvex cc --target=TRIPLE ARGS` in `dir`, which must succeed: it
@@ -287,6 +307,7 @@ impl Cross {
         let target = format!("--target={}", self.m.triple);
         let out = Command::new(env!("CARGO_BIN_EXE_ryvex"))
             .args(["cc", &target, "--sysroot", "sysroot"])
+            .args(self.ryvex_mode)
             .args(args)
             .env("RYVEX_CROSS_ROOT", &self.root)
             .current_dir(&dir.0)
@@ -304,6 +325,7 @@ impl Cross {
             .arg(format!("--sysroot={}", self.root.display()))
             .args([self.linker.as_str(), "-std=gnu17", "-w"])
             .args(self.m.link)
+            .args(self.clang_mode)
             .args(args)
             .current_dir(&dir.0);
         if let Some(libs) = &self.ld_libs {
@@ -403,8 +425,19 @@ int main(void) {
 "#;
 
 fn shared_libraries(m: &'static Machine) {
-    let dir = TempDir::new(&format!("pic-{}", m.triple));
-    let Some(cross) = Cross::find(m, &dir) else { return };
+    shared_libraries_in(m, &format!("pic-{}", m.triple), &[], &[]);
+}
+
+/// The same, each compiler given the options of its mode.
+fn shared_libraries_in(
+    m: &'static Machine,
+    name: &str,
+    ryvex_mode: &'static [&'static str],
+    clang_mode: &'static [&'static str],
+) {
+    let dir = TempDir::new(name);
+    let Some(mut cross) = Cross::find(m, &dir) else { return };
+    (cross.ryvex_mode, cross.clang_mode) = (ryvex_mode, clang_mode);
     dir.write("lib.c", LIB);
     dir.write("main.c", MAIN);
     dir.write("dl.c", DLOPEN);
@@ -461,7 +494,7 @@ fn shared_libraries(m: &'static Machine) {
     cross.ryvex(&dir, &["-O0", "plain.c", "-L.", "-lclang", "-o", "plain"]);
     assert!(readelf(&dir, &["-hW", "plain"]).contains("EXEC"));
     assert_eq!(cross.run(&dir, "plain", &[]), (Some(0), "12 zero\n".to_string()), "{} plain", m.triple);
-    eprintln!("{}: shared libraries and programs of position run with {}", m.triple, cross.clang);
+    eprintln!("{}: shared libraries and programs of position run with {} {name}", m.triple, cross.clang);
 }
 
 #[test]
@@ -492,6 +525,15 @@ fn i686_shared_libraries_and_programs_of_position() {
 #[test]
 fn armv7_shared_libraries_and_programs_of_position() {
     shared_libraries(&ARMV7);
+}
+
+/// The same with `-mthumb`: the code of RYVEX in Thumb-2 with clang's in
+/// Thumb-2, then with clang's in A32 (calls through the PLT of each set,
+/// pointers to functions with the bit of Thumb, returned by `dlsym` too).
+#[test]
+fn armv7_thumb_shared_libraries_and_programs_of_position() {
+    shared_libraries_in(&ARMV7_THUMB, "pic-armv7-thumb", &["-mthumb"], &["-mthumb"]);
+    shared_libraries_in(&ARMV7_THUMB, "pic-armv7-thumb-arm", &["-mthumb"], &["-marm"]);
 }
 
 #[test]

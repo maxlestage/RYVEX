@@ -42,8 +42,14 @@
 //! bytes of the stack at a multiple of 8), as the base standard of the AAPCS
 //! has them ([`in_core_registers`]); the code computes them in the `d`
 //! registers all the same.
+//!
+//! For Thumb-2 ([`lower`] with `thumb`), the constants an instruction holds
+//! are those of [`thumb::thumb_imm`] (and the 12 bits of `addw` and `subw`
+//! for an addition), the offsets of a load or a store -255 to 4095: the
+//! instructions are the same.
 
 use crate::NAMES;
+use crate::inst::thumb::thumb_imm;
 use crate::inst::*;
 use ryvex_codegen::divconst::{self, Op};
 use ryvex_codegen::int64::Helper;
@@ -233,11 +239,14 @@ struct Lower<'a> {
     /// The soft-float convention: floats cross calls in the core registers
     /// and on the stack ([`in_core_registers`]).
     soft: bool,
+    /// The code is Thumb-2: the constants and the offsets its instructions
+    /// hold.
+    thumb: bool,
 }
 
 /// Lowers a function, in the AAPCS-VFP convention, or with `soft` in that
-/// of soft float.
-pub fn lower(p: &Prepared, soft: bool) -> Lowered {
+/// of soft float; for Thumb-2 with `thumb`.
+pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
     let f = &p.func;
     let mut l = Lower {
         p,
@@ -250,6 +259,7 @@ pub fn lower(p: &Prepared, soft: bool) -> Lowered {
         outgoing: 0,
         fused: vec![false; f.insts.len()],
         soft,
+        thumb,
     };
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = Marks::of(b);
@@ -339,6 +349,16 @@ impl Lower<'_> {
         self.e(Inst::LoadImm { dst, imm: k })
     }
 
+    /// Whether an instruction holds the constant `k` as its second operand.
+    fn fits(&self, k: u32) -> bool {
+        if self.thumb { thumb_imm(k).is_some() } else { imm_fits(k).is_some() }
+    }
+
+    /// Whether a load or a store of `op` holds the offset `off`.
+    fn mem_fits(&self, op: MemOp, off: i32) -> bool {
+        if self.thumb { (-255..=4095).contains(&off) } else { op.fits(off) }
+    }
+
     /// A register holding `k`.
     fn const_reg(&mut self, k: u32) -> Reg {
         let r = self.itmp();
@@ -348,13 +368,13 @@ impl Lower<'_> {
 
     /// A second operand of `k`: the constant when an instruction holds it.
     fn op2_const(&mut self, k: u32) -> Op2 {
-        if imm_fits(k).is_some() { Op2::Imm(k) } else { Op2::Reg(self.const_reg(k)) }
+        if self.fits(k) { Op2::Imm(k) } else { Op2::Reg(self.const_reg(k)) }
     }
 
     /// The second operand of a value of 32 bits or less.
     fn op2(&mut self, v: Value) -> Op2 {
         match self.konst(v) {
-            Some(k) if imm_fits(k as u32).is_some() => Op2::Imm(k as u32),
+            Some(k) if self.fits(k as u32) => Op2::Imm(k as u32),
             _ => Op2::Reg(self.reg(v)),
         }
     }
@@ -433,7 +453,7 @@ impl Lower<'_> {
     /// `base + off` as a base and an offset that a load or a store of
     /// `op` holds, as for the offsets `off` and `off + extra`.
     fn address(&mut self, base: Reg, off: i32, op: MemOp, extra: i32) -> (Reg, i32) {
-        if op.fits(off) && op.fits(off.wrapping_add(extra)) {
+        if self.mem_fits(op, off) && self.mem_fits(op, off.wrapping_add(extra)) {
             return (base, off);
         }
         let k = self.op2_add(off as u32);
@@ -445,11 +465,16 @@ impl Lower<'_> {
         (d, 0)
     }
 
-    /// `k` as an operand to add, or (true) to subtract.
+    /// `k` as an operand to add, or (true) to subtract: in Thumb-2, the 12
+    /// bits of `addw` and `subw` too.
     fn op2_add(&mut self, k: u32) -> (bool, Op2) {
-        if imm_fits(k).is_some() {
+        if self.fits(k) {
             (false, Op2::Imm(k))
-        } else if imm_fits(k.wrapping_neg()).is_some() {
+        } else if self.fits(k.wrapping_neg()) {
+            (true, Op2::Imm(k.wrapping_neg()))
+        } else if self.thumb && k < 4096 {
+            (false, Op2::Imm(k))
+        } else if self.thumb && k.wrapping_neg() < 4096 {
             (true, Op2::Imm(k.wrapping_neg()))
         } else {
             (false, Op2::Reg(self.const_reg(k)))
@@ -1007,8 +1032,8 @@ impl Lower<'_> {
         // signed comparison of a narrow type.
         let k = self.konst(b).map(|k| if signed { t.sext(k) as u32 } else { k as u32 });
         let (neg, rb) = match k {
-            Some(k) if imm_fits(k).is_some() => (false, Op2::Imm(k)),
-            Some(k) if imm_fits(k.wrapping_neg()).is_some() => (true, Op2::Imm(k.wrapping_neg())),
+            Some(k) if self.fits(k) => (false, Op2::Imm(k)),
+            Some(k) if self.fits(k.wrapping_neg()) => (true, Op2::Imm(k.wrapping_neg())),
             _ => (false, Op2::Reg(if signed { self.signed_operand(b) } else { self.reg(b) })),
         };
         self.e(Inst::Cmp { cond: Cond::Al, neg, a: ra, b: rb });
@@ -1164,7 +1189,7 @@ impl Lower<'_> {
                     _ => AluOp::Eor,
                 };
                 match self.konst(b).map(|k| k as u32) {
-                    Some(k) if op == BinOp::And && imm_fits(k).is_none() && imm_fits(!k).is_some() => {
+                    Some(k) if op == BinOp::And && !self.fits(k) && self.fits(!k) => {
                         self.alu(AluOp::Bic, d, ra, Op2::Imm(!k))
                     }
                     _ => {
@@ -1294,7 +1319,7 @@ impl Lower<'_> {
         match self.konst(v) {
             Some(k) => {
                 let (lo, hi) = (k as u32, (k >> 32) as u32);
-                if imm_fits(lo).is_some() && imm_fits(hi).is_some() {
+                if self.fits(lo) && self.fits(hi) {
                     return (Op2::Imm(lo), Op2::Imm(hi));
                 }
                 let (bl, bh) = self.pair(v);

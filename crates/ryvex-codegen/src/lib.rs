@@ -61,6 +61,7 @@ pub mod srcmap;
 pub mod stack_protector;
 pub mod sysv;
 pub mod threads;
+pub mod thumb;
 pub mod tls;
 pub mod unwind;
 pub mod windows;
@@ -152,6 +153,8 @@ impl Arch {
             "i686" | "i586" | "i486" | "i386" | "x86" => Some(Arch::I686),
             "riscv32" | "riscv32gc" | "riscv32imafd" | "riscv32imafdc" => Some(Arch::Riscv32),
             "armv7" | "armv7a" | "armv7l" | "armv7hl" | "arm" | "armhf" => Some(Arch::Armv7),
+            // Thumb-2 is a mode of the same architecture (`crate::thumb`).
+            "thumbv7" | "thumbv7a" | "thumbv7l" | "thumbv7hl" => Some(Arch::Armv7),
             _ => None,
         }
     }
@@ -777,11 +780,29 @@ pub enum RelocKind {
     /// i386 `lea eax, [eax + ...]` after that call: 4 bytes, the offset of
     /// the variable in the block of its module (`R_386_TLS_LDO_32`).
     I386TlsLdo32,
+    /// Thumb-2 `bl`: 4 bytes in two halfwords, 24 bits of halfwords,
+    /// relative to the address of the instruction plus 4 (the addend
+    /// usually is -4; `R_ARM_THM_CALL`). A linker makes it a `blx` when the
+    /// function called is A32 code, as [`RelocKind::ArmCall`] is made a
+    /// `blx` for Thumb code.
+    ThmCall,
+    /// Thumb-2 `movw`: the low 16 bits of an absolute address, the bit of
+    /// Thumb set for a function of Thumb code (`R_ARM_THM_MOVW_ABS_NC`).
+    ThmMovwAbs,
+    /// Thumb-2 `movt` after it: the high 16 bits (`R_ARM_THM_MOVT_ABS`).
+    ThmMovtAbs,
+    /// Thumb-2 `movw`: the low 16 bits of the address relative to the place
+    /// (`R_ARM_THM_MOVW_PREL_NC`). Only written to ELF objects, as the one
+    /// that follows.
+    ThmMovwPrel,
+    /// Thumb-2 `movt`: the high 16 bits of the address relative to the
+    /// place (`R_ARM_THM_MOVT_PREL`).
+    ThmMovtPrel,
 }
 
 impl RelocKind {
     /// Every kind, in the order of [`RelocKind::index`].
-    pub const ALL: [RelocKind; 98] = [
+    pub const ALL: [RelocKind; 103] = [
         RelocKind::Abs64,
         RelocKind::PcRel32,
         RelocKind::GotPcRel32,
@@ -880,6 +901,11 @@ impl RelocKind {
         RelocKind::I386TlsGd,
         RelocKind::I386TlsLdm,
         RelocKind::I386TlsLdo32,
+        RelocKind::ThmCall,
+        RelocKind::ThmMovwAbs,
+        RelocKind::ThmMovtAbs,
+        RelocKind::ThmMovwPrel,
+        RelocKind::ThmMovtPrel,
     ];
 
     /// A number of its own, for the machine code kept between builds (see
@@ -984,6 +1010,11 @@ impl RelocKind {
             RelocKind::I386TlsGd => 95,
             RelocKind::I386TlsLdm => 96,
             RelocKind::I386TlsLdo32 => 97,
+            RelocKind::ThmCall => 98,
+            RelocKind::ThmMovwAbs => 99,
+            RelocKind::ThmMovtAbs => 100,
+            RelocKind::ThmMovwPrel => 101,
+            RelocKind::ThmMovtPrel => 102,
         }
     }
 
@@ -1025,6 +1056,13 @@ impl RelocKind {
         )
     }
 
+    /// The relocations of ARM that fill a word of data among the
+    /// instructions (an address of the GOT, of a thread-local variable),
+    /// which the code reads and never runs.
+    pub fn is_word_in_code(self) -> bool {
+        matches!(self, RelocKind::ArmGotPrel | RelocKind::ArmTlsLe32 | RelocKind::ArmTlsIe32 | RelocKind::ArmTlsGd32)
+    }
+
     /// The RISC-V relocations whose symbol is the `auipc` they complete,
     /// at the offset in the function their addend holds.
     pub fn names_auipc(self) -> bool {
@@ -1055,6 +1093,15 @@ pub struct CompiledFunction {
     pub code: Vec<u8>,
     pub relocs: Vec<CodeReloc>,
     pub align: u32,
+}
+
+impl CompiledFunction {
+    /// Whether the code is in the Thumb-2 instruction set of ARMv7
+    /// ([`thumb`]): such a function is aligned to 2 bytes, one of A32 code
+    /// to 4, as their instructions are.
+    pub fn is_thumb(&self, arch: Arch) -> bool {
+        arch == Arch::Armv7 && self.align == 2
+    }
 }
 
 /// A module in machine code, ready for an object file or the linker.

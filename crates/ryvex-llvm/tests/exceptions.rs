@@ -915,6 +915,17 @@ const ARMV7: Cross = Cross {
     gnu_ld: false,
     backend: &ryvex_armv7::Armv7,
 };
+/// [`ARMV7`] with the code of clang++ in Thumb-2 (`-mthumb`), as the
+/// libraries of Debian's armhf are.
+const ARMV7_THUMB: Cross = Cross {
+    arch: Arch::Armv7,
+    os: Os::Linux,
+    triple: "arm-linux-gnueabihf",
+    flags: &["-march=armv7-a", "-mfpu=vfpv3-d16", "-mfloat-abi=hard", "-mthumb", "-fno-pic"],
+    link: &[],
+    gnu_ld: false,
+    backend: &ryvex_armv7::Armv7,
+};
 /// Little-endian PowerPC64, ELFv2 as its C library. A call of RYVEX,
 /// which keeps no TOC, goes to a function that wants one through a stub of
 /// the linker: one without the instructions of POWER10, which qemu-ppc64le
@@ -1161,7 +1172,15 @@ fn cpp_programs_on(target: &Cross) {
         }
         _ => {}
     }
-    let dir = TempDir::new(&format!("cross-{}", target.triple));
+    // Each set of ARMv7 in a directory of its own: those of clang++ and of
+    // RYVEX ([`ryvex_codegen::thumb`]).
+    let sets = match (target.flags.contains(&"-mthumb"), ryvex_codegen::thumb::current()) {
+        (false, false) => "",
+        (true, true) => "-thumb",
+        (false, true) => "-arm-thumb",
+        (true, false) => "-thumb-arm",
+    };
+    let dir = TempDir::new(&format!("cross-{}{sets}", target.triple));
     let Some(tc) = target.toolchain(&dir) else { return };
     let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
     let mut sources: Vec<PathBuf> = std::fs::read_dir(root())
@@ -1297,6 +1316,16 @@ fn cpp_programs_with_exceptions_on_i686() {
 #[test]
 fn cpp_programs_with_exceptions_on_armv7() {
     cpp_programs_on(&ARMV7);
+}
+
+/// The same with the code of RYVEX in Thumb-2 (the IR of clang++
+/// `-mthumb`), then in Thumb-2 with clang++'s in A32: the unwinder of
+/// libgcc walks the frames of Thumb functions from the same tables, an
+/// exception crossing from one set to the other.
+#[test]
+fn cpp_programs_with_exceptions_on_armv7_in_thumb() {
+    ryvex_codegen::thumb::with(true, || cpp_programs_on(&ARMV7_THUMB));
+    ryvex_codegen::thumb::with(true, || cpp_programs_on(&ARMV7));
 }
 
 /// The programs on little-endian PowerPC64, under qemu-ppc64le.

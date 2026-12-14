@@ -153,6 +153,8 @@ pub struct Imported {
     /// Whether a function the module defines asks for the stack to be
     /// realigned ([`stack_realign`]).
     pub stack_realign: bool,
+    /// For ARMv7: whether the module is Thumb-2 code ([`thumb_mode`]).
+    pub thumb: bool,
 }
 
 /// Translates a module of LLVM IR into the RYVEX IR, for `target` on Linux.
@@ -173,7 +175,35 @@ pub fn import(text: &str, target: Arch) -> Result<ryvex_ir::Module, Error> {
 pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, Error> {
     let cpu = if target.arch == Arch::X86_64 { cpu_features(module) } else { ryvex_codegen::cpu::Features::BASELINE };
     let t = ryvex_codegen::cpu::with(cpu, || translate::module(module, target))?;
-    Ok(Imported { module: t.module, variadic: t.variadic, cpu, stack_realign: stack_realign(module) })
+    let thumb = target.arch == Arch::Armv7 && thumb_mode(module);
+    Ok(Imported { module: t.module, variadic: t.variadic, cpu, stack_realign: stack_realign(module), thumb })
+}
+
+/// Whether the module of ARMv7 is Thumb-2 code, as clang `-mthumb` writes
+/// it: the `"target-features"` of the functions it defines with
+/// `+thumb-mode` (`-thumb-mode` for A32), or, where none of them says, a
+/// triple `thumbv7...`. The functions of one module are made in one set:
+/// those that disagree with the others (`__attribute__((target("arm")))`)
+/// are made in the set of the triple.
+pub fn thumb_mode(module: &llvm::Module) -> bool {
+    let triple = module.triple.as_deref().is_some_and(|t| t.starts_with("thumb"));
+    let said: Vec<bool> = module
+        .functions
+        .iter()
+        .filter(|f| !f.is_declaration())
+        .filter_map(|f| {
+            let features = f.string_attr(module, "target-features")?;
+            features.split(',').rev().find_map(|feature| match feature {
+                "+thumb-mode" => Some(true),
+                "-thumb-mode" => Some(false),
+                _ => None,
+            })
+        })
+        .collect();
+    match said.first() {
+        Some(&first) if said.iter().all(|&s| s == first) => first,
+        _ => triple,
+    }
 }
 
 /// Whether a function the module defines has the attribute
@@ -221,7 +251,7 @@ pub fn triple_arch(triple: &str) -> Option<Arch> {
         "aarch64" | "arm64" => Some(Arch::Aarch64),
         "riscv64" => Some(Arch::Riscv64),
         "riscv32" => Some(Arch::Riscv32),
-        "armv7" | "armv7a" | "armv7l" => Some(Arch::Armv7),
+        "armv7" | "armv7a" | "armv7l" | "thumbv7" | "thumbv7a" | "thumbv7l" => Some(Arch::Armv7),
         "loongarch64" => Some(Arch::Loongarch64),
         "powerpc64le" | "ppc64le" => Some(Arch::Ppc64le),
         "mips64el" => Some(Arch::Mips64el),
