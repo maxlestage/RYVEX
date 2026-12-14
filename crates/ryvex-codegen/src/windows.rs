@@ -42,6 +42,12 @@
 
 use ryvex_ir::{Inst, Linkage, Module, SysOp, parse};
 
+/// `__fastfail(code)`, which ends the process at once with the code, past
+/// every handler of exceptions: no library has it, the compilers write its
+/// instruction (`brk #0xF003` on ARM64, the code in w0). A call to it in a
+/// module for Windows on ARM64 is that instruction.
+pub const FASTFAIL: &str = "__fastfail";
+
 /// The library the functions below are in.
 pub const KERNEL32: &str = "kernel32.dll";
 pub const EXIT_PROCESS: &str = "ExitProcess";

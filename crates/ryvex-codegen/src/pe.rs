@@ -73,13 +73,26 @@ const IMAGE_REL_BASED_DIR64: u16 = 10;
 const DOS_STUB: &[u8] = b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21\
 This program cannot be run in DOS mode.\r\r\n$\0\0\0\0\0\0\0";
 
-struct Section {
-    name: &'static str,
-    flags: u32,
-    rva: u32,
-    data: Vec<u8>,
+/// A section of an image.
+pub(crate) struct Section {
+    pub name: String,
+    pub flags: u32,
+    pub rva: u32,
+    pub data: Vec<u8>,
     /// Zeros after `data`, in memory only.
-    zeros: u32,
+    pub zeros: u32,
+}
+
+/// What the headers of an image say besides its sections.
+pub(crate) struct Headers {
+    pub arch: Arch,
+    pub entry_rva: u32,
+    /// The size of the image in memory: past its last section, on a page.
+    pub image_size: u32,
+    /// The directories of the optional header: (address, size).
+    pub directories: [(u32, u32); 16],
+    /// The addresses kept for the stack of the first thread.
+    pub stack_reserve: u64,
 }
 
 /// Links objects into an executable that starts at `entry` and may call the
@@ -310,7 +323,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         section_index[i] = sections.len();
         let size = u32::try_from(bytes.len() as u64 + zeros as u64)
             .map_err(|_| Error(format!("{name} is larger than 4 GiB")))?;
-        sections.push(Section { name, flags, rva, data: bytes, zeros });
+        sections.push(Section { name: name.to_string(), flags, rva, data: bytes, zeros });
         rva = rva
             .checked_add(size.next_multiple_of(SECTION_ALIGN))
             .ok_or_else(|| Error("the image is larger than 4 GiB".into()))?;
@@ -436,18 +449,40 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         exception_dir = (section_rva[4], table.len() as u32);
     }
     // `.reloc`: for each page, where it holds 64-bit addresses.
+    let based: Vec<(u32, u16)> = based.into_iter().map(|a| (a, IMAGE_REL_BASED_DIR64)).collect();
+    let (reloc_dir, image_size) = add_base_relocations(&mut sections, based, rva)?;
+    let mut directories = [(0u32, 0u32); 16];
+    if !used.is_empty() {
+        directories[1] = (section_rva[3], 20 * (used.len() as u32 + 1));
+        directories[12] = iat;
+    }
+    directories[3] = exception_dir;
+    directories[5] = reloc_dir;
+    let headers = Headers { arch, entry_rva, image_size, directories, stack_reserve: STACK_RESERVE };
+    write_image(&headers, &sections)
+}
+
+/// Adds `.reloc` after the sections, whose memory ends at `rva`: for each
+/// page, the places that hold an address, with their kinds. The directory
+/// of the table and the size of the image.
+pub(crate) fn add_base_relocations(
+    sections: &mut Vec<Section>,
+    mut based: Vec<(u32, u16)>,
+    mut rva: u32,
+) -> Result<((u32, u32), u32)> {
     based.sort();
+    based.dedup();
     let mut reloc = vec![];
     let mut i = 0;
     while i < based.len() {
-        let page = based[i] & !0xfff;
-        let n = based[i..].iter().take_while(|&&a| a & !0xfff == page).count();
+        let page = based[i].0 & !0xfff;
+        let n = based[i..].iter().take_while(|&&(a, _)| a & !0xfff == page).count();
         // An entry that does nothing keeps the size a multiple of 4.
         let entries = n + n % 2;
         reloc.u32(page);
         reloc.u32(8 + 2 * entries as u32);
-        for &a in &based[i..i + n] {
-            reloc.u16((IMAGE_REL_BASED_DIR64 << 12) | (a & 0xfff) as u16);
+        for &(a, kind) in &based[i..i + n] {
+            reloc.u16((kind << 12) | (a & 0xfff) as u16);
         }
         if entries > n {
             reloc.u16(0);
@@ -457,17 +492,24 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     let reloc_dir = (if reloc.is_empty() { 0 } else { rva }, reloc.len() as u32);
     if !reloc.is_empty() {
         let size = u32::try_from(reloc.len()).map_err(|_| Error("too many absolute addresses".into()))?;
-        let flags = initialized | read | coff::IMAGE_SCN_MEM_DISCARDABLE;
-        sections.push(Section { name: ".reloc", flags, rva, data: reloc, zeros: 0 });
+        let flags = coff::IMAGE_SCN_CNT_INITIALIZED_DATA | coff::IMAGE_SCN_MEM_READ | coff::IMAGE_SCN_MEM_DISCARDABLE;
+        sections.push(Section { name: ".reloc".into(), flags, rva, data: reloc, zeros: 0 });
         rva = rva
             .checked_add(size.next_multiple_of(SECTION_ALIGN))
             .ok_or_else(|| Error("the image is larger than 4 GiB".into()))?;
     }
-    let image_size = rva;
-    if image_size as u64 > LIMIT {
+    if rva as u64 > LIMIT {
         return Err(Error("the image is larger than 2 GiB".into()));
     }
+    Ok((reloc_dir, rva))
+}
 
+/// Writes an image: the headers, then the sections, which follow each
+/// other in memory from [`SECTION_ALIGN`].
+pub(crate) fn write_image(h: &Headers, sections: &[Section]) -> Result<Vec<u8>> {
+    if let Some(s) = sections.iter().find(|s| s.name.len() > 8) {
+        return Err(Error(format!("{}: the name of a section of an image has 8 bytes at most", s.name)));
+    }
     // The file: the MS-DOS header and its program, the PE headers, the
     // section table, then the sections.
     let pe_at = 64 + DOS_STUB.len();
@@ -493,7 +535,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     out.extend_from_slice(DOS_STUB);
     debug_assert_eq!(out.len(), pe_at);
     out.extend_from_slice(b"PE\0\0");
-    out.u16(coff::machine(arch)?);
+    out.u16(coff::machine(h.arch)?);
     out.u16(sections.len() as u16);
     out.u32(0); // no date: the same objects give the same file
     out.u32(0);
@@ -508,8 +550,8 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     out.u32(sections.iter().filter(|s| is_code(s)).map(raw).sum());
     out.u32(sections.iter().filter(|s| !is_code(s)).map(raw).sum());
     out.u32(sections.iter().map(|s| s.zeros).sum());
-    out.u32(entry_rva);
-    out.u32(section_rva[0]);
+    out.u32(h.entry_rva);
+    out.u32(sections.iter().find(|s| is_code(s)).map_or(0, |s| s.rva));
     out.u64(IMAGE_BASE);
     out.u32(SECTION_ALIGN);
     out.u32(FILE_ALIGN);
@@ -520,31 +562,24 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
     out.u16(6); // the subsystem: as the system
     out.u16(0);
     out.u32(0);
-    out.u32(image_size);
+    out.u32(h.image_size);
     out.u32(headers as u32);
     out.u32(0); // no checksum: only drivers need one
     out.u16(IMAGE_SUBSYSTEM_WINDOWS_CUI);
     out.u16(DLL_CHARACTERISTICS);
-    out.u64(STACK_RESERVE);
+    out.u64(h.stack_reserve);
     out.u64(0x1000); // of which the system gives this much at first
     out.u64(0x10_0000); // heap
     out.u64(0x1000);
     out.u32(0);
     out.u32(16);
-    let mut directories = [(0u32, 0u32); 16];
-    if !used.is_empty() {
-        directories[1] = (section_rva[3], 20 * (used.len() as u32 + 1));
-        directories[12] = iat;
-    }
-    directories[3] = exception_dir;
-    directories[5] = reloc_dir;
-    for (rva, size) in directories {
+    for (rva, size) in h.directories {
         out.u32(rva);
         out.u32(size);
     }
     debug_assert_eq!(out.len(), optional + 240);
     let mut at = headers as u32;
-    for s in &sections {
+    for s in sections {
         let mut name = [0u8; 8];
         name[..s.name.len()].copy_from_slice(s.name.as_bytes());
         out.extend_from_slice(&name);
@@ -560,7 +595,7 @@ pub fn link_executable_with(objs: &[Object], entry: &str, dlls: &[Dll]) -> Resul
         at += raw(s);
     }
     out.resize(headers, 0);
-    for s in &sections {
+    for s in sections {
         out.extend_from_slice(&s.data);
         out.resize(out.len().next_multiple_of(FILE_ALIGN as usize), 0);
     }

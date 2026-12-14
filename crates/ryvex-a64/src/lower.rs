@@ -13,7 +13,7 @@ use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
 use ryvex_codegen::srcmap::{Marks, Origin};
-use ryvex_codegen::{Os, darwin};
+use ryvex_codegen::{Os, darwin, windows};
 use ryvex_ir::{BinOp, Block, CastOp, FCond, ICond, Inst as I, SysOp, Term, Type, UnOp, Value};
 
 pub use simd::native;
@@ -775,6 +775,14 @@ impl Lower<'_> {
                     Conv::Darwin { defined, .. } if !defined(&sym) => self.e(Inst::AddrGot { dst: d, sym }),
                     _ => self.e(Inst::AddrSym { dst: d, sym }),
                 }
+            }
+            // `__fastfail(code)` of Windows: its instruction, the code in x0.
+            I::Call(callee, args, false)
+                if self.conv.os() == Os::Windows && callee == windows::FASTFAIL && args.len() == 1 && t.is_none() =>
+            {
+                let code = self.reg(args[0]);
+                self.mov(Type::I64, Reg::phys(X0), code);
+                self.e(Inst::FastFail { code: Reg::phys(X0) })
             }
             I::Call(callee, args, sret) => self.call(&args, sret, t, Ok(callee), t.map(|_| v)),
             I::CallInd(p, args, sret) => {

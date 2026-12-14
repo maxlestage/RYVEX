@@ -31,6 +31,7 @@
 
 pub mod aapcs64;
 pub mod android;
+pub mod archive;
 pub mod coff;
 pub mod cpu;
 pub mod darwin;
@@ -44,6 +45,7 @@ pub mod ld64;
 pub mod linkopt;
 pub mod macho;
 pub mod macho_unwind;
+pub mod mingw;
 pub mod msvcrt;
 pub mod overalign;
 pub mod pe;

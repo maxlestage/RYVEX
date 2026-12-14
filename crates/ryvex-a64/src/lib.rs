@@ -271,7 +271,7 @@ impl Placement {
             layout::cold_blocks(
                 n,
                 |b| blocks[b].succs.clone(),
-                |b| matches!(blocks[b].insts.last(), Some(Inst::Brk)),
+                |b| matches!(blocks[b].insts.last(), Some(Inst::Brk | Inst::FastFail { .. })),
                 |b| blocks[b].insts.iter().any(|i| matches!(i, Inst::Landing)),
             )
         } else {

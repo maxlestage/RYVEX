@@ -1209,8 +1209,11 @@ impl Parser {
                 _ => return self.err("expected the text of the inline assembly"),
             };
             self.expect_punct(',')?;
-            self.next()?; // the constraints
-            Operand::Asm(text)
+            let constraints = match self.next()? {
+                Tok::Str(s) => String::from_utf8_lossy(&s).into_owned(),
+                _ => return self.err("expected the constraints of the inline assembly"),
+            };
+            Operand::Asm(text, constraints)
         } else {
             self.operand(&Ty::Ptr)?
         };

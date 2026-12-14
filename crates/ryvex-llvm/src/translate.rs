@@ -144,6 +144,28 @@ fn sret_first(abi: Abi, first: Option<&ParamAttrs>, pieces: &[abi::Piece]) -> bo
         && pieces.first().map(|p| p.ty) == Some(Type::Ptr)
 }
 
+/// `__fastfail` for Windows on ARM64 in inline assembly: `brk 0xF003` (or
+/// `brk #0xF003`), its code given in w0 or x0 and nothing else, as the
+/// standard library of Rust writes it (`"brk 0xF003", "{w0},~{cc},~{memory}"`).
+fn is_fastfail(text: &str, constraints: &str, args: &[Arg]) -> bool {
+    let words: Vec<String> = text.split_whitespace().map(|w| w.trim_start_matches('#').to_ascii_lowercase()).collect();
+    let imm = match words.as_slice() {
+        [brk, imm] if brk == "brk" => imm.clone(),
+        _ => return false,
+    };
+    let value = match imm.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => imm.parse().ok(),
+    };
+    let mut parts = constraints.split(',');
+    let input = parts.next().unwrap_or("");
+    value == Some(0xf003)
+        && matches!(input, "{w0}" | "{x0}")
+        && parts.all(|c| c.starts_with("~{"))
+        && args.len() == 1
+        && matches!(args[0].ty, Ty::Int(32 | 64))
+}
+
 /// What every function of a module shares.
 pub struct ModCx<'m> {
     pub m: &'m llvm::Module,
@@ -1073,7 +1095,7 @@ impl<'a, 'm> Fx<'a, 'm> {
             },
             Operand::Const(c) => self.constant(ty, c),
             Operand::Metadata => err("a metadata operand outside of an intrinsic"),
-            Operand::Asm(_) => err("inline assembly is not supported"),
+            Operand::Asm(..) => err("inline assembly is not supported"),
         }
     }
 
@@ -2523,13 +2545,21 @@ impl<'a, 'm> Fx<'a, 'm> {
         callee: &Operand,
         args: &[Arg],
     ) -> Result<Vec<Value>, Error> {
-        if let Operand::Asm(text) = callee {
+        if let Operand::Asm(text, constraints) = callee {
             if text.trim().is_empty() {
                 // An empty asm statement: a barrier for the compiler only.
                 if *ret == Ty::Void {
                     return Ok(vec![]);
                 }
                 return self.constant(ret, &Const::Undef);
+            }
+            if self.cx.abi == Abi::WinA64 && *ret == Ty::Void && is_fastfail(text, constraints, args) {
+                // `__fastfail(code)` of Windows on ARM64, as the standard
+                // library of Rust writes it (`std::process::abort`): the
+                // backend writes the `brk #0xF003` of the call it becomes.
+                let code = self.operand(&args[0].ty, &args[0].value)?[0];
+                self.push(Inst::Call(ryvex_codegen::windows::FASTFAIL.into(), vec![code], false), None);
+                return Ok(vec![]);
             }
             return err(format!("inline assembly is not supported: {text:?}"));
         }

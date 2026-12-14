@@ -37,18 +37,27 @@
 //!   MinGW for ARM64, the objects are linked by `lld-link`, with no symbol
 //!   left undefined, and so are those of the program in two objects, one of
 //!   RYVEX and one of clang++, each way. Nothing runs them;
+//! - the C++ programs of `tests/cpp` and `tests/cpp/exceptions`, imported
+//!   the same way, linked with libc++ both by `lld-link` and by the linker
+//!   of RYVEX (`ryvex_codegen::mingw`): the two images have the same
+//!   sections, directories and imports, and as many functions in `.pdata`;
 //! - the panics of Rust (`tests/rust/unwind.rs`), whose IR rustc writes for
 //!   `aarch64-pc-windows-gnullvm` with `rust_eh_personality`, the same way:
 //!   compared with rustc's object, unwound, and linked by rustc with its
-//!   standard library when the target and the library of MinGW are there;
+//!   standard library when the target and the library of MinGW are there.
+//!   Its `abort` (`brk #0xF003`, `__fastfail` with the code in w0) is that
+//!   instruction in the objects of RYVEX as in rustc's;
 //! - what is refused, and how it is said (these need no tool).
 //!
 //! The tests that need tools are skipped, with a message, when one is
-//! missing. `RYVEX_LLVM_ONLY=name` builds only the programs whose file name
+//! missing; the link by RYVEX fails instead when `CI` is set. `RYVEX_LLVM_ONLY=name` builds only the programs whose file name
 //! contains `name`.
 
 #[path = "../../ryvex-codegen/tests/common/windows_arm64.rs"]
 mod unwinding;
+
+#[path = "../../ryvex-codegen/tests/common/pe_summary.rs"]
+mod pe_summary;
 
 use ryvex_codegen::{Arch, Object, Os, Target, coff, elf, msvcrt, pe, windows};
 use ryvex_ir::{Inst, Linkage, Module, Type, parse, verify};
@@ -876,6 +885,42 @@ define i32 @main() {
     assert!(e.to_string().contains("its calling conventions are not those of aarch64-linux"), "{e}");
 }
 
+/// `__fastfail` in inline assembly, as the standard library of Rust writes
+/// it for Windows on ARM64, is its instruction, the code in w0; other
+/// inline assembly is still refused, and so is `brk 0xF003` for another
+/// system.
+#[test]
+fn fastfail_is_its_instruction() {
+    let abort = |triple: &str, asm: &str, constraints: &str| {
+        format!(
+            "
+target triple = \"{triple}\"
+define void @abort_now() {{
+  call void asm sideeffect \"{asm}\", \"{constraints}\"(i32 7)
+  unreachable
+}}
+"
+        )
+    };
+    let gnullvm = "aarch64-pc-windows-gnullvm";
+    for (asm, constraints) in [("brk 0xF003", "{w0},~{cc},~{memory}"), ("brk #0xf003", "{x0}")] {
+        let m = imported(&abort(gnullvm, asm, constraints), false).unwrap();
+        assert_eq!(calls(&m, "abort_now", ryvex_codegen::windows::FASTFAIL), [vec![Type::I32]]);
+        let obj = object(&m);
+        let code = &obj.functions.iter().find(|f| f.name == "abort_now").unwrap().code;
+        // mov w0, #7 (or x0), then brk #0xF003; no call.
+        assert!(has_word(code, FASTFAIL_WORD), "{code:x?}");
+        assert!(obj.functions.iter().all(|f| f.relocs.iter().all(|r| r.symbol != "__fastfail")));
+    }
+    for (asm, constraints) in [("brk 0xF000", "{w0}"), ("brk 0xF003", "{w1}"), ("udf 0", "")] {
+        let e = imported(&abort(gnullvm, asm, constraints), false).expect_err(asm);
+        assert!(e.contains("inline assembly is not supported"), "{e}");
+    }
+    let linux = abort("aarch64-unknown-linux-gnu", "brk 0xF003", "{w0}");
+    let e = ryvex_llvm::import_for(&linux, Target::new(Arch::Aarch64, Os::Linux)).map(|_| ()).expect_err("Linux");
+    assert!(e.to_string().contains("inline assembly is not supported"), "{e}");
+}
+
 /// The triple of MinGW for ARM64.
 const MINGW: &str = "aarch64-w64-mingw32";
 
@@ -933,23 +978,49 @@ impl Mingw {
         vec![sysroot, "-stdlib=libc++".into(), "-Wno-#warnings".into(), include]
     }
 
+    /// The files of a link with the C++ library of MinGW, in the order
+    /// clang++'s driver of MinGW gives them: the C run-time, the objects,
+    /// the libraries.
+    fn files(&self, objects: &[&Path]) -> Vec<PathBuf> {
+        let lib = self.root.join("lib");
+        let mut files = vec![lib.join("crt2.o"), lib.join("crtbegin.o")];
+        files.extend(objects.iter().map(|o| o.to_path_buf()));
+        files.extend([lib.join("libc++.a"), lib.join("libmingw32.a"), self.builtins.clone()]);
+        for l in ["unwind", "moldname", "mingwex", "msvcrt", "advapi32", "shell32", "user32", "kernel32"] {
+            files.push(lib.join(format!("lib{l}.a")));
+        }
+        files.push(lib.join("crtend.o"));
+        files
+    }
+
+    /// `lld-link` as clang++'s driver of MinGW runs it.
+    fn lld_link(&self, files: &[PathBuf], exe: &Path) -> Command {
+        let mut cmd = Command::new("lld-link");
+        cmd.args(["-lldmingw", "-machine:arm64", "-subsystem:console", "-auto-import", "-runtime-pseudo-reloc"]);
+        cmd.args(["-alternatename:__image_base__=__ImageBase", "-nologo"]);
+        cmd.arg(format!("-out:{}", exe.display())).args(files);
+        cmd
+    }
+
     /// Links objects with the C++ library of MinGW, as clang++'s driver of
     /// MinGW does, by `lld-link`: every symbol must be found.
     fn link(&self, objects: &[&Path], exe: &Path) {
-        let lib = self.root.join("lib");
-        let mut cmd = Command::new("lld-link");
-        cmd.args(["-lldmingw", "-machine:arm64", "-subsystem:console", "-auto-import", "-runtime-pseudo-reloc"]);
         // The symbols are kept, as the driver of MinGW keeps them, so that
         // llvm-readobj names the handlers.
-        cmd.args(["-alternatename:__image_base__=__ImageBase", "-debug:dwarf", "-nologo"]);
-        cmd.arg(format!("-out:{}", exe.display()));
-        cmd.args([lib.join("crt2.o"), lib.join("crtbegin.o")]).args(objects);
-        cmd.arg(lib.join("libc++.a")).arg(lib.join("libmingw32.a")).arg(&self.builtins);
-        for l in ["unwind", "moldname", "mingwex", "msvcrt", "advapi32", "shell32", "user32", "kernel32"] {
-            cmd.arg(lib.join(format!("lib{l}.a")));
-        }
-        cmd.arg(lib.join("crtend.o"));
-        run(&mut cmd);
+        run(self.lld_link(&self.files(objects), exe).arg("-debug:dwarf"));
+    }
+
+    /// Links objects with the C++ library of MinGW by RYVEX
+    /// ([`ryvex_codegen::mingw`]).
+    fn link_ryvex(&self, objects: &[&Path], exe: &Path) -> Result<ryvex_codegen::mingw::Linked, String> {
+        let files = self.files(objects);
+        let bytes: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+        let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+        let inputs: Vec<ryvex_codegen::mingw::Input> =
+            names.iter().zip(&bytes).map(|(name, bytes)| ryvex_codegen::mingw::Input { name, bytes }).collect();
+        let linked = ryvex_codegen::mingw::link(&inputs, &Default::default()).map_err(|e| e.0)?;
+        std::fs::write(exe, &linked.image).unwrap();
+        Ok(linked)
     }
 }
 
@@ -1200,6 +1271,86 @@ fn cpp_exceptions_for_windows_on_arm64() {
     }
 }
 
+/// Whether the tests run in continuous integration, where every tool must
+/// be there.
+fn in_ci() -> bool {
+    std::env::var("CI").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false"))
+}
+
+/// A test that cannot run: skipped with a message, or failed in CI.
+fn skip(test: &str, why: &str) {
+    if in_ci() {
+        panic!("{test}: {why} (CI is set: every tool must be there)");
+    }
+    eprintln!("{test}: {why}: skipped");
+}
+
+/// The C++ programs (`tests/cpp` and `tests/cpp/exceptions`) imported from
+/// the IR of clang++ for `aarch64-w64-mingw32`, at `-O0` and `-O2`, without
+/// and with the optimizer of RYVEX, compiled, and linked with libc++ both by
+/// `lld-link` and by the linker of RYVEX: the two images have the same
+/// sections, directories and imports, and as many functions in `.pdata`.
+/// Nothing runs them.
+#[test]
+fn cpp_programs_of_the_importer_linked_by_ryvex() {
+    let test = "C++ of the importer linked by RYVEX for Windows on ARM64";
+    if let Some(missing) = ["clang++", "lld-link"].iter().find(|t| !have(t)) {
+        return skip(test, &format!("no {missing}"));
+    }
+    let dir = TempDir::new("ryvex-link");
+    let Some(mingw) = Mingw::find(&dir) else { return skip(test, "no libc++ of MinGW for ARM64") };
+    let only = std::env::var("RYVEX_LLVM_ONLY").unwrap_or_default();
+    let mut sources: Vec<PathBuf> = [cpp_exceptions(), cpp_exceptions().join("..")]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "cpp"))
+        .filter(|p| p.file_name().unwrap().to_string_lossy().contains(&only))
+        .collect();
+    sources.sort();
+    let mut failures = vec![];
+    let mut compared = 0;
+    for src in &sources {
+        let name = src.file_stem().unwrap().to_string_lossy().into_owned();
+        for level in ["-O0", "-O2"] {
+            let mut check = || -> Result<(), String> {
+                let modules = import_mingw(Some(&mingw), &dir, src, level)?;
+                for (what, m) in [("", &modules[0]), ("-opt", &modules[1])] {
+                    let file = ryvex_codegen::write_object(&object(m)).map_err(|e| e.0)?;
+                    let o = dir.write(&format!("{name}{level}{what}.obj"), file);
+                    let (lld, ours) = (dir.path("lld.exe"), dir.path("ryvex.exe"));
+                    run(&mut mingw.lld_link(&mingw.files(&[&o]), &lld));
+                    mingw.link_ryvex(&[&o], &ours)?;
+                    let (want, got) = (std::fs::read(&lld).unwrap(), std::fs::read(&ours).unwrap());
+                    let (want, got) = (pe_summary::summary(&want), pe_summary::summary(&got));
+                    if got != want {
+                        return Err(format!("RYVEX{what}: {got:?}\nlld-link: {want:?}"));
+                    }
+                    compared += 1;
+                }
+                Ok(())
+            };
+            match check() {
+                Ok(()) => eprintln!("ok   {name}.cpp {level}"),
+                Err(e) => {
+                    eprintln!("FAIL {name}.cpp {level}: {e}");
+                    failures.push(format!("{name}.cpp {level}: {e}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+    assert!(compared > 0);
+    eprintln!("{compared} images linked by RYVEX, as by lld-link");
+}
+
+/// `brk #0xF003`: `__fastfail` of Windows on ARM64.
+const FASTFAIL_WORD: u32 = 0xd43e_0060;
+
+/// Whether a file has an instruction.
+fn has_word(file: &[u8], word: u32) -> bool {
+    file.windows(4).any(|w| w == word.to_le_bytes())
+}
+
 /// The panics of Rust for Windows on ARM64 (`aarch64-pc-windows-gnullvm`,
 /// `-C panic=unwind`): rustc writes `invoke` and `landingpad` with
 /// `rust_eh_personality`, as for MinGW. The IR of `tests/rust/unwind.rs`
@@ -1241,16 +1392,15 @@ fn rust_panics_for_windows_on_arm64() {
         let text = std::fs::read_to_string(&ll).unwrap();
         assert!(text.contains("personality ptr @rust_eh_personality") && !text.contains("cleanuppad"));
         // `std::process::abort` is `__fastfail` on Windows, in inline
-        // assembly (`brk 0xF003`), which the importer refuses: it calls the
-        // `abort` of the C library here. No landing pad changes.
-        let fastfail = "asm sideeffect \"brk 0xF003\"";
-        let text: String = text
-            .lines()
-            .map(|l| if l.contains(fastfail) { "  call void @abort()" } else { l })
-            .chain(["declare void @abort()"])
-            .flat_map(|l| [l, "\n"])
-            .collect();
+        // assembly (`brk 0xF003`, the code in w0): the instruction is in
+        // the objects of RYVEX as in rustc's.
+        assert!(text.contains("asm sideeffect \"brk 0xF003\", \"{w0},"), "opt-level={level}: no __fastfail");
         let modules = [imported(&text, false).unwrap(), imported(&text, true).unwrap()];
+        for m in &modules {
+            let file = ryvex_codegen::write_object(&object(m)).unwrap();
+            assert!(has_word(&file, FASTFAIL_WORD), "opt-level={level}: no brk #0xF003 in the object of RYVEX");
+        }
+        assert!(has_word(&std::fs::read(&theirs_o).unwrap(), FASTFAIL_WORD));
         let theirs = unwinding::functions(&std::fs::read(&theirs_o).unwrap());
         n.instructions += walk_all("rustc", &theirs).unwrap();
         // rustc's driver of MinGW: clang, for that target, with lld, the

@@ -93,8 +93,8 @@ pub enum Operand {
     Const(Const),
     /// A `metadata` operand (of `llvm.dbg.*` and a few intrinsics), skipped.
     Metadata,
-    /// Inline assembly: the text of the assembly.
-    Asm(String),
+    /// Inline assembly: the text of the assembly and its constraints.
+    Asm(String, String),
 }
 
 /// An operand with its type.

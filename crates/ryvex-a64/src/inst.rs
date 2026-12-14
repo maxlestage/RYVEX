@@ -356,6 +356,11 @@ pub enum Inst {
         rets: Vec<Reg>,
     },
     Brk,
+    /// `brk #0xF003`: `__fastfail` of Windows, with its code in x0 (see
+    /// [`ryvex_codegen::windows::FASTFAIL`]). It does not return.
+    FastFail {
+        code: Reg,
+    },
     /// Memory of the stack of `size` bytes (a register the instruction
     /// overwrites), aligned to `align`: sp goes down by the size rounded to
     /// 16 bytes (and more for an alignment above 16), and `dst` is the
@@ -587,7 +592,8 @@ impl MachInst for Inst {
             | Inst::StoreFrame { src, .. }
             | Inst::StoreArg { src, .. }
             | Inst::StoreFrameV { src, .. }
-            | Inst::Cb { src, .. } => f(src, Use),
+            | Inst::Cb { src, .. }
+            | Inst::FastFail { code: src } => f(src, Use),
             Inst::CallSym { args, rets, .. } => {
                 args.iter_mut().for_each(|r| f(r, Use));
                 rets.iter_mut().for_each(|r| f(r, Def))
@@ -1136,6 +1142,7 @@ impl Asm {
                 }
             },
             Inst::Brk => self.w(BRK),
+            Inst::FastFail { .. } => self.w(BRK | 0xf003 << 5),
             Inst::MovF { dst, src } => {
                 if dst != src {
                     self.w(0x1e60_4000 | fpr(*src) << 5 | fpr(*dst))
@@ -1249,6 +1256,7 @@ mod tests {
         assert_eq!(RET, 0xd65f03c0);
         assert_eq!(NOP, 0xd503201f);
         assert_eq!(one(Inst::Brk), [0xd4200000]);
+        assert_eq!(one(Inst::FastFail { code: Reg::phys(X0) }), [0xd43e0060]);
         // mov x29, sp
         assert_eq!(add_imm(true, false, 29, 31, 0, false), 0x910003fd);
         // stp x29, x30, [sp, #-16]! / ldp x29, x30, [sp], #16
