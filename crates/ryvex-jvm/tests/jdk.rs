@@ -11,9 +11,9 @@ mod common;
 use common::{TempDir, differential_jdk, have_jdk, javac, parse, tiny_class};
 use ryvex_jvm::{Jdk, Options, import_with, parse_class};
 
-/// The big-endian target the programs also run for: in an interpreter of
+/// The big-endian targets the programs also run for: in an interpreter of
 /// that byte order, and under qemu where it is installed.
-const BIG: &[ryvex_codegen::Arch] = &[ryvex_codegen::Arch::S390x];
+const BIG: &[ryvex_codegen::Arch] = common::BIG_ENDIAN;
 
 /// The JDK of this machine, if its classes can be used.
 fn jdk(test: &str) -> Option<Jdk> {
@@ -167,7 +167,7 @@ fn classes_by_name() {
     let options = Options { heap_bytes: 1 << 20, ..Options::default() };
     let import =
         |byte_order| import_with(&classes, "JdkNames", &Options { byte_order, ..options.clone() }, Some(&jdk)).unwrap();
-    common::every_way("JdkNames", &dir, &import, &want, &[]);
+    common::every_way("JdkNames", &dir, &import, &want, BIG);
 }
 
 /// The error of importing `body` as the body of `main`, with `jdk`.

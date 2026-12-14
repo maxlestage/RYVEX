@@ -9,10 +9,10 @@ use ryvex_codegen::Arch;
 use ryvex_jvm::{GcFault, Options};
 use std::os::unix::fs::PermissionsExt;
 
-/// The big-endian target the programs of the collector also run for: in
+/// The big-endian targets the programs of the collector also run for: in
 /// an interpreter of that byte order, and under qemu where it is
 /// installed.
-const BIG: &[Arch] = &[Arch::S390x];
+const BIG: &[Arch] = common::BIG_ENDIAN;
 
 /// Allocates 42 MiB with at most 150 KiB alive, in a heap of 512 KiB:
 /// 564 collections, 36 of them with more objects reachable at once than
@@ -104,9 +104,9 @@ fn a_missing_root_shows() {
 }
 
 /// The differential test of `tests/java/<name>.java` with a collection at
-/// every allocation.
+/// every allocation, on this machine and the big-endian targets.
 fn stressed(name: &str) {
-    stressed_on(name, &[]);
+    stressed_on(name, BIG);
 }
 
 fn stressed_on(name: &str, others: &[Arch]) {

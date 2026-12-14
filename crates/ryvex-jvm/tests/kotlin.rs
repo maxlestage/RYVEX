@@ -1,5 +1,7 @@
 //! Another language for the JVM: programs in Kotlin, compiled by `kotlinc`
-//! and run with its standard library on the class path, against `java`.
+//! and run with its standard library on the class path, against `java`:
+//! in the interpreter, and as executables of this machine and of the
+//! big-endian targets, under qemu where it is installed.
 //!
 //! The compiler is the `kotlinc` of the `PATH`, or the one in the
 //! directory `KOTLIN_HOME` names; the JDK is the one of the other tests.
@@ -7,7 +9,7 @@
 
 mod common;
 
-use common::{TempDir, every_way, have_jdk, java_on, jdk as tool, parse};
+use common::{BIG_ENDIAN, TempDir, every_way, have_jdk, java_on, jdk as tool, parse};
 use ryvex_jvm::{Class, Jdk, Options, import_with};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -94,7 +96,7 @@ fn program(name: &str) {
         let options = Options { byte_order, ..options.clone() };
         import_with(&compiled.classes, &main, &options, Some(&jdk)).unwrap_or_else(|e| panic!("{name}: {e}"))
     };
-    every_way(&format!("kotlin-{name}"), &compiled.dir, &import, &want, &[]);
+    every_way(&format!("kotlin-{name}"), &compiled.dir, &import, &want, BIG_ENDIAN);
 }
 
 #[test]

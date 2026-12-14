@@ -49,8 +49,12 @@ public class JdkWeak {
     }
 
     /** Collects until `done` holds, 200 times at most. */
+    // At least 200 collections, then more for up to 20 seconds: a JVM
+    // enqueues the cleared references from another thread, which a loaded
+    // machine can keep waiting past 200 quick collections.
     static boolean collectUntil(BooleanSupplier done) {
-        for (int i = 0; i < 200; i++) {
+        long end = System.nanoTime() + 20_000_000_000L;
+        for (int i = 0; i < 200 || System.nanoTime() < end; i++) {
             if (done.getAsBoolean()) return true;
             System.gc();
         }

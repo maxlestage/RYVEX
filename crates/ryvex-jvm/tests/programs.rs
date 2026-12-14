@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{HEAP, differential, differential_with, program, source};
+use common::{BIG_ENDIAN, HEAP, differential, differential_with, program, source};
 use ryvex_codegen::Arch;
 
 /// The differential test of a program, which also runs as an executable
@@ -16,7 +16,17 @@ fn everywhere(name: &str) {
         name,
         &[(&format!("{name}.java"), &text)],
         HEAP,
-        &[Arch::Aarch64, Arch::Riscv64, Arch::Loongarch64, Arch::Ppc64le, Arch::Mips64el, Arch::Mips64, Arch::S390x],
+        &[
+            Arch::Aarch64,
+            Arch::Riscv64,
+            Arch::Loongarch64,
+            Arch::Ppc64le,
+            Arch::Mips64el,
+            Arch::Mips64,
+            Arch::S390x,
+            Arch::Ppc64,
+            Arch::Sparc64,
+        ],
     );
 }
 
@@ -24,11 +34,11 @@ fn everywhere(name: &str) {
 /// files differ: strings are concatenated through `StringBuilder`, nested
 /// classes reach private members through accessor methods, `getClass` is
 /// the null check, and a `switch` over strings or enums is written
-/// otherwise.
+/// otherwise. It runs on this machine and the big-endian targets.
 fn java_8(name: &str) {
     let text = source(name);
     let sources = [(&*format!("{name}.java"), &*text)];
-    differential_with(&format!("{name}-8"), name, &sources, HEAP, &[], &["--release", "8", "-Xlint:-options"]);
+    differential_with(&format!("{name}-8"), name, &sources, HEAP, BIG_ENDIAN, &["--release", "8", "-Xlint:-options"]);
 }
 
 macro_rules! programs {

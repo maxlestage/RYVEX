@@ -235,6 +235,10 @@ pub fn parse(files: &[(String, Vec<u8>)]) -> Vec<Class> {
     files.iter().map(|(name, bytes)| ryvex_jvm::parse_class(bytes).unwrap_or_else(|e| panic!("{name}: {e}"))).collect()
 }
 
+/// The big-endian targets of the programs that run on more than this
+/// machine: s390x, PowerPC64 (ELFv2, as the threads have it) and SPARC64.
+pub const BIG_ENDIAN: &[Arch] = &[Arch::S390x, Arch::Ppc64, Arch::Sparc64];
+
 /// The heap the test programs get: executables hold it in their file.
 pub const HEAP: u64 = 4 << 20;
 
@@ -378,10 +382,10 @@ pub fn source(name: &str) -> String {
 }
 
 /// The differential test of `tests/java/<name>.java`, whose main class
-/// has the name of the file.
+/// has the name of the file, on this machine and the big-endian targets.
 pub fn program(name: &str) {
     let text = source(name);
-    differential(name, name, &[(&format!("{name}.java"), &text)], HEAP, &[]);
+    differential(name, name, &[(&format!("{name}.java"), &text)], HEAP, BIG_ENDIAN);
 }
 
 /// A class file written by hand, for the tests that must run without a
