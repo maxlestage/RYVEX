@@ -149,6 +149,7 @@ fn compile_function_unwind(
                     s: Size::Q,
                     src: regalloc::Reg::phys(r),
                     base: regalloc::Reg::phys(RBP),
+                    index: None,
                     off: -8 * (i as i32 + 1),
                 },
                 &frame,

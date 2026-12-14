@@ -298,6 +298,23 @@ pub fn lower_for(p: &Prepared, defined: &dyn Fn(&str) -> bool, conv: Conv) -> Lo
                 l.fused[shl.index()] = true;
             }
         }
+        // An addition read only as the address of a load or a store of the
+        // block is the base and the index of its memory operand.
+        let here: std::collections::HashSet<Value> = data.insts.iter().copied().collect();
+        for &v in &data.insts {
+            let a = match *f.inst(v) {
+                I::Load(a, _) => a,
+                I::Store(x, a, _) if x != a => a,
+                _ => continue,
+            };
+            if let Some((_, _, _, made)) = l.indexed(a)
+                && made.iter().all(|m| here.contains(m))
+            {
+                for m in made {
+                    l.fused[m.index()] = true;
+                }
+            }
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -370,6 +387,59 @@ impl Lower<'_> {
         } else {
             None
         }
+    }
+
+    /// For an address `a = add base, x` of a `ptr` read once: the base, the
+    /// index (`x`, or the `i64` that a `bitcast` read there alone made `x`,
+    /// without a shift left by 1 to 3 read there alone, which is its
+    /// scale), and the instructions that only the memory operand needs then.
+    fn indexed(&self, a: Value) -> Option<(Value, Value, u8, Vec<Value>)> {
+        let f = &self.p.func;
+        let once = |x: Value| self.p.uses[x.index()] == 1;
+        let I::Bin(BinOp::Add, p, q) = *f.inst(a) else { return None };
+        if f.ty(a) != Some(Type::Ptr) || !once(a) {
+            return None;
+        }
+        // An operand as an index: the value, its scale, what made it.
+        let split = |x: Value| {
+            let (mut i, mut made) = (x, vec![a]);
+            if let I::Cast(CastOp::Bitcast, y) = *f.inst(i)
+                && once(i)
+                && f.ty(y) == Some(Type::I64)
+            {
+                made.push(i);
+                i = y;
+            }
+            if let I::Bin(BinOp::Shl, y, k) = *f.inst(i)
+                && once(i)
+                && let I::Iconst(k @ 1..=3) = *f.inst(k)
+            {
+                made.push(i);
+                return (y, 1u8 << k, made);
+            }
+            (i, 1, made)
+        };
+        let (iq, sq, mq) = split(q);
+        if mq.len() > 1 {
+            return Some((p, iq, sq, mq));
+        }
+        let (ip, sp, mp) = split(p);
+        if mp.len() > 1 {
+            return Some((q, ip, sp, mp));
+        }
+        Some((p, q, 1, vec![a]))
+    }
+
+    /// The memory operand of a load or a store at `a`: the base, and the
+    /// index with its scale when the address is made there.
+    fn address(&mut self, a: Value) -> (Reg, Option<(Reg, u8)>) {
+        if self.fused[a.index()]
+            && let Some((base, index, scale, _)) = self.indexed(a)
+        {
+            let (base, index) = (self.reg(base), self.reg(index));
+            return (base, Some((index, scale)));
+        }
+        (self.reg(a), None)
     }
 
     /// Whether `x` is a phi that `v` is one of the incoming values of.
@@ -633,11 +703,11 @@ impl Lower<'_> {
             }
             I::Load(a, off) => {
                 let t = t.expect("typed");
-                let (base, d) = (self.reg(a), self.reg(v));
+                let ((base, index), d) = (self.address(a), self.reg(v));
                 if t.is_float() {
-                    self.e(Inst::LoadF { double: t == Type::F64, dst: d, base, off })
+                    self.e(Inst::LoadF { double: t == Type::F64, dst: d, base, index, off })
                 } else {
-                    self.e(Inst::Load { s: mem_size(t), dst: d, base, off })
+                    self.e(Inst::Load { s: mem_size(t), dst: d, base, index, off })
                 }
             }
             I::Store(x, a, off) => {
@@ -652,15 +722,15 @@ impl Lower<'_> {
                     _ => None,
                 };
                 if let Some(imm) = imm {
-                    let base = self.reg(a);
-                    self.e(Inst::StoreImm { s: mem_size(tx), imm, base, off });
+                    let (base, index) = self.address(a);
+                    self.e(Inst::StoreImm { s: mem_size(tx), imm, base, index, off });
                     return;
                 }
-                let (src, base) = (self.reg(x), self.reg(a));
+                let (src, (base, index)) = (self.reg(x), self.address(a));
                 if tx.is_float() {
-                    self.e(Inst::StoreF { double: tx == Type::F64, src, base, off })
+                    self.e(Inst::StoreF { double: tx == Type::F64, src, base, index, off })
                 } else {
-                    self.e(Inst::Store { s: mem_size(tx), src, base, off })
+                    self.e(Inst::Store { s: mem_size(tx), src, base, index, off })
                 }
             }
             I::Slot { size, align } => {

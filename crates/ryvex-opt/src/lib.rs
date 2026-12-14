@@ -10,7 +10,8 @@
 //! - `O1` reads loads from read-only data as constants ([`constload`]), then
 //!   runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
 //!   [`fold`], [`dce`];
-//! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], [`rotate`] last, then [`constload`],
+//! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], [`bounds`] (the comparisons, bounds
+//!   checks among them, that the way into a block already decides), [`rotate`] last, then [`constload`],
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
 //!   changes (or a bound on the rounds is reached).
 //!
@@ -70,6 +71,7 @@
 //! ran.
 
 pub mod alias;
+pub mod bounds;
 pub mod compact;
 pub mod constload;
 pub mod dce;
@@ -121,6 +123,7 @@ pub const FUNCTION_PASSES: &[Pass] = &[
     ("memops", memops::run),
     ("gvn", gvn::run),
     ("licm", licm::run),
+    ("bounds", bounds::run),
     ("unroll", unroll::run),
     ("rotate", rotate::run),
     ("compact", compact::run),
@@ -147,6 +150,7 @@ const O2_PASSES: &[Pass] = &[
     ("fold", fold::run),
     ("gvn", gvn::run),
     ("licm", licm::run),
+    ("bounds", bounds::run),
     ("fold", fold::run),
     ("dce", dce::run),
     ("simplify_cfg", simplify_cfg::run),
@@ -201,6 +205,7 @@ fn narrow(name: &str, order: ByteOrder) -> Option<fn(&mut Function) -> bool> {
         "gvn" if order == ByteOrder::Big => narrow!(gvn::run_ilp32_big),
         "gvn" => narrow!(gvn::run_ilp32),
         "licm" => narrow!(licm::run),
+        "bounds" => narrow!(bounds::run),
         "unroll" => narrow!(unroll::run),
         "rotate" => narrow!(rotate::run),
         "compact" => narrow!(compact::run),

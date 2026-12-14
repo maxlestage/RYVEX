@@ -275,28 +275,34 @@ pub enum Inst {
         s: Size,
         src: Reg,
     },
+    /// The memory operands below are `[base + index * scale + off]`, the
+    /// index optional (`scale` a power of two up to 8).
     Load {
         s: Size,
         dst: Reg,
         base: Reg,
+        index: Option<(Reg, u8)>,
         off: i32,
     },
     Store {
         s: Size,
         src: Reg,
         base: Reg,
+        index: Option<(Reg, u8)>,
         off: i32,
     },
     LoadF {
         double: bool,
         dst: Reg,
         base: Reg,
+        index: Option<(Reg, u8)>,
         off: i32,
     },
     StoreF {
         double: bool,
         src: Reg,
         base: Reg,
+        index: Option<(Reg, u8)>,
         off: i32,
     },
     /// `mov [base + off], imm`: a constant stored without a register (of 8
@@ -305,6 +311,7 @@ pub enum Inst {
         s: Size,
         imm: i32,
         base: Reg,
+        index: Option<(Reg, u8)>,
         off: i32,
     },
     /// An address in the frame.
@@ -541,8 +548,15 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RAX), UseDef);
                 f(&mut Reg::phys(RDX), UseDef)
             }
-            Inst::Load { dst, base, .. } | Inst::LoadF { dst, base, .. } | Inst::ImulImm { dst, src: base, .. } => {
+            Inst::Load { dst, base, index, .. } | Inst::LoadF { dst, base, index, .. } => {
                 f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+                f(dst, Def)
+            }
+            Inst::ImulImm { dst, src, .. } => {
+                f(src, Use);
                 f(dst, Def)
             }
             Inst::Lea { dst, base, index, .. } => {
@@ -557,10 +571,18 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RAX), UseDef);
                 f(&mut Reg::phys(RDX), Def)
             }
-            Inst::StoreImm { base, .. } => f(base, Use),
-            Inst::Store { src, base, .. } | Inst::StoreF { src, base, .. } => {
+            Inst::StoreImm { base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+            }
+            Inst::Store { src, base, index, .. } | Inst::StoreF { src, base, index, .. } => {
                 f(src, Use);
-                f(base, Use)
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
             }
             Inst::CallSym { args, rets, .. } => {
                 args.iter_mut().for_each(|r| f(r, Use));
@@ -858,6 +880,53 @@ impl Asm {
         self.modrm_mem(reg.num(), base, off);
     }
 
+    /// `op reg, [base + index * scale + off]`: [`Asm::rm`] when there is no
+    /// index. rsp is never an index: as a base it is, when the scale is 1.
+    #[allow(clippy::too_many_arguments)]
+    fn rmx(
+        &mut self,
+        prefix: Option<u8>,
+        w: bool,
+        op: &[u8],
+        reg: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+        byte_regs: bool,
+    ) {
+        let Some((mut index, scale)) = index else {
+            return self.rm(prefix, w, op, reg, base, off, byte_regs);
+        };
+        let mut base = base;
+        if index.num() == RSP {
+            debug_assert!(scale == 1, "rsp is never a scaled index");
+            std::mem::swap(&mut base, &mut index);
+        }
+        debug_assert!(matches!(scale, 1 | 2 | 4 | 8));
+        if let Some(p) = prefix {
+            self.b(p);
+        }
+        let rex = 0x40 | ((w as u8) << 3) | ((hi(reg) as u8) << 2) | ((hi(index) as u8) << 1) | hi(base) as u8;
+        // spl, bpl, sil and dil need a REX prefix, even an empty one.
+        if rex != 0x40 || byte_regs && (4..8).contains(&reg.num()) {
+            self.b(rex);
+        }
+        self.code.extend_from_slice(op);
+        // rbp and r13 as a base need a displacement, even of 0.
+        let (md, small) = match off {
+            0 if low(base) != 5 => (0x00, None),
+            -128..=127 => (0x40, Some(true)),
+            _ => (0x80, Some(false)),
+        };
+        self.b(md | (low(reg) << 3) | 4);
+        self.b((scale.trailing_zeros() as u8) << 6 | (low(index) << 3) | low(base));
+        match small {
+            Some(true) => self.b(off as i8 as u8),
+            Some(false) => self.d(off),
+            None => {}
+        }
+    }
+
     /// `lea dst, [base + index * scale + disp]`, of 64 bits or of 32.
     fn lea(&mut self, s: Size, dst: Reg, base: Reg, index: Option<(Reg, u8)>, disp: i32) {
         let Some((index, scale)) = index else {
@@ -1123,24 +1192,25 @@ impl Asm {
                 let (p, w) = Asm::size_prefix(*s);
                 self.rr(p, w, &[0xf7], Reg::phys(if *signed { 7 } else { 6 }), *src, false)
             }
-            Inst::Load { s, dst, base, off } => match s {
-                Size::B => self.rm(None, false, &[0x0f, 0xb6], *dst, *base, *off, false),
-                Size::W => self.rm(None, false, &[0x0f, 0xb7], *dst, *base, *off, false),
-                Size::D => self.rm(None, false, &[0x8b], *dst, *base, *off, false),
-                Size::Q => self.rm(None, true, &[0x8b], *dst, *base, *off, false),
+            Inst::Load { s, dst, base, index, off } => match s {
+                Size::B => self.rmx(None, false, &[0x0f, 0xb6], *dst, *base, *index, *off, false),
+                Size::W => self.rmx(None, false, &[0x0f, 0xb7], *dst, *base, *index, *off, false),
+                Size::D => self.rmx(None, false, &[0x8b], *dst, *base, *index, *off, false),
+                Size::Q => self.rmx(None, true, &[0x8b], *dst, *base, *index, *off, false),
             },
-            Inst::Store { s, src, base, off } => match s {
-                Size::B => self.rm(None, false, &[0x88], *src, *base, *off, true),
-                Size::W => self.rm(Some(0x66), false, &[0x89], *src, *base, *off, false),
-                Size::D => self.rm(None, false, &[0x89], *src, *base, *off, false),
-                Size::Q => self.rm(None, true, &[0x89], *src, *base, *off, false),
+            Inst::Store { s, src, base, index, off } => match s {
+                Size::B => self.rmx(None, false, &[0x88], *src, *base, *index, *off, true),
+                Size::W => self.rmx(Some(0x66), false, &[0x89], *src, *base, *index, *off, false),
+                Size::D => self.rmx(None, false, &[0x89], *src, *base, *index, *off, false),
+                Size::Q => self.rmx(None, true, &[0x89], *src, *base, *index, *off, false),
             },
-            Inst::StoreImm { s, imm, base, off } => {
+            Inst::StoreImm { s, imm, base, index, off } => {
+                let zero = Reg::phys(0);
                 match s {
-                    Size::B => self.rm(None, false, &[0xc6], Reg::phys(0), *base, *off, false),
-                    Size::W => self.rm(Some(0x66), false, &[0xc7], Reg::phys(0), *base, *off, false),
-                    Size::D => self.rm(None, false, &[0xc7], Reg::phys(0), *base, *off, false),
-                    Size::Q => self.rm(None, true, &[0xc7], Reg::phys(0), *base, *off, false),
+                    Size::B => self.rmx(None, false, &[0xc6], zero, *base, *index, *off, false),
+                    Size::W => self.rmx(Some(0x66), false, &[0xc7], zero, *base, *index, *off, false),
+                    Size::D => self.rmx(None, false, &[0xc7], zero, *base, *index, *off, false),
+                    Size::Q => self.rmx(None, true, &[0xc7], zero, *base, *index, *off, false),
                 }
                 match s {
                     Size::B => self.b(*imm as u8),
@@ -1148,11 +1218,11 @@ impl Asm {
                     _ => self.d(*imm),
                 }
             }
-            Inst::LoadF { double, dst, base, off } => {
-                self.rm(Some(Asm::fp(*double)), false, &[0x0f, 0x10], xmm(*dst), *base, *off, false)
+            Inst::LoadF { double, dst, base, index, off } => {
+                self.rmx(Some(Asm::fp(*double)), false, &[0x0f, 0x10], xmm(*dst), *base, *index, *off, false)
             }
-            Inst::StoreF { double, src, base, off } => {
-                self.rm(Some(Asm::fp(*double)), false, &[0x0f, 0x11], xmm(*src), *base, *off, false)
+            Inst::StoreF { double, src, base, index, off } => {
+                self.rmx(Some(Asm::fp(*double)), false, &[0x0f, 0x11], xmm(*src), *base, *index, *off, false)
             }
             Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
                 // Rounded in what the frame keeps for it.
@@ -1704,13 +1774,48 @@ mod tests {
         assert_eq!(one(Inst::MulWide { signed: true, s: Size::Q, src: r(RBX) }), [0x48, 0xf7, 0xeb]);
         // mov qword [r12 + 16], -5 / mov byte [rsi - 1], 200 / mov word [rbp + 8], 1000
         // / mov dword [rax + 0], 300000
-        let store = |s, imm, base, off| one(Inst::StoreImm { s, imm, base: r(base), off });
+        let store = |s, imm, base, off| one(Inst::StoreImm { s, imm, base: r(base), index: None, off });
         assert_eq!(store(Size::Q, -5, R12, 16), [0x49, 0xc7, 0x44, 0x24, 0x10, 0xfb, 0xff, 0xff, 0xff]);
         assert_eq!(store(Size::B, 200, RSI, -1), [0xc6, 0x46, 0xff, 0xc8]);
         assert_eq!(store(Size::W, 1000, RBP, 8), [0x66, 0xc7, 0x45, 0x08, 0xe8, 0x03]);
         assert_eq!(store(Size::D, 300_000, RAX, 0), [0xc7, 0x40, 0x00, 0xe0, 0x93, 0x04, 0x00]);
         // mov r10d, 0, which keeps the flags (not `xor`)
         assert_eq!(one(Inst::MovImmKeepFlags { dst: r(R10), imm: 0 }), [0x41, 0xba, 0, 0, 0, 0]);
+    }
+
+    /// Loads and stores at `[base + index * scale + off]`, as GNU as encodes
+    /// them; rsp as an index is the base.
+    #[test]
+    fn encodings_of_indexed_memory_operands() {
+        let r = Reg::phys;
+        let x = |n: u8| r(XMM0 + n);
+        // mov byte [rcx + rsi], 1
+        let inst = Inst::StoreImm { s: Size::B, imm: 1, base: r(RCX), index: Some((r(RSI), 1)), off: 0 };
+        assert_eq!(one(inst), [0xc6, 0x04, 0x31, 0x01]);
+        // movzx esi, byte [rcx + r15]
+        let inst = Inst::Load { s: Size::B, dst: r(RSI), base: r(RCX), index: Some((r(R15), 1)), off: 0 };
+        assert_eq!(one(inst), [0x42, 0x0f, 0xb6, 0x34, 0x39]);
+        // mov [r13 + rax * 8 + 0], rdx
+        let inst = Inst::Store { s: Size::Q, src: r(RDX), base: r(R13), index: Some((r(RAX), 8)), off: 0 };
+        assert_eq!(one(inst), [0x49, 0x89, 0x54, 0xc5, 0x00]);
+        // movsd xmm1, [rax + rbx * 8 + 16]
+        let inst = Inst::LoadF { double: true, dst: x(1), base: r(RAX), index: Some((r(RBX), 8)), off: 16 };
+        assert_eq!(one(inst), [0xf2, 0x0f, 0x10, 0x4c, 0xd8, 0x10]);
+        // mov byte [rax + rbx], sil
+        let inst = Inst::Store { s: Size::B, src: r(RSI), base: r(RAX), index: Some((r(RBX), 1)), off: 0 };
+        assert_eq!(one(inst), [0x40, 0x88, 0x34, 0x18]);
+        // mov dword [rsp + r9 * 4 + 300], 7
+        let inst = Inst::StoreImm { s: Size::D, imm: 7, base: r(RSP), index: Some((r(R9), 4)), off: 300 };
+        assert_eq!(one(inst), [0x42, 0xc7, 0x84, 0x8c, 0x2c, 0x01, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00]);
+        // mov word [rbp + rcx * 2 - 8], r10w
+        let inst = Inst::Store { s: Size::W, src: r(R10), base: r(RBP), index: Some((r(RCX), 2)), off: -8 };
+        assert_eq!(one(inst), [0x66, 0x44, 0x89, 0x54, 0x4d, 0xf8]);
+        // movss [r12 + r11], xmm9
+        let inst = Inst::StoreF { double: false, src: x(9), base: r(R12), index: Some((r(R11), 1)), off: 0 };
+        assert_eq!(one(inst), [0xf3, 0x47, 0x0f, 0x11, 0x0c, 0x1c]);
+        // mov rax, [rcx + rsp]: [rsp + rcx]
+        let inst = Inst::Load { s: Size::Q, dst: r(RAX), base: r(RCX), index: Some((r(RSP), 1)), off: 0 };
+        assert_eq!(one(inst), [0x48, 0x8b, 0x04, 0x0c]);
     }
 
     /// `mov d, s` then `add d, x` is `lea d, [s + x]`, and the addition no

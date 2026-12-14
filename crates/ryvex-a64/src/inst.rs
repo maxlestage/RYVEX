@@ -259,16 +259,21 @@ pub enum Inst {
         wide: bool,
         src: Reg,
     },
+    /// The memory operands of loads and stores are `[base + off]`, or
+    /// `[base + index * scale]` (`scale` 1 or the size of the access, `off`
+    /// 0) with an index.
     Load {
         m: Mem,
         dst: Reg,
         base: Reg,
+        index: Option<(Reg, u8)>,
         off: i32,
     },
     Store {
         m: Mem,
         src: Reg,
         base: Reg,
+        index: Option<(Reg, u8)>,
         off: i32,
     },
     /// An address in the frame.
@@ -473,9 +478,15 @@ impl MachInst for Inst {
             | Inst::IntToF { dst, src, .. }
             | Inst::FToInt { dst, src, .. }
             | Inst::FCvt { dst, src, .. }
-            | Inst::AddImm { dst, a: src, .. }
-            | Inst::Load { dst, base: src, .. } => {
+            | Inst::AddImm { dst, a: src, .. } => {
                 f(src, Use);
+                f(dst, Def)
+            }
+            Inst::Load { dst, base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
                 f(dst, Def)
             }
             Inst::MovImm { dst, .. }
@@ -503,9 +514,12 @@ impl MachInst for Inst {
                 f(a, Use);
                 f(b, Use)
             }
-            Inst::Store { src, base, .. } => {
+            Inst::Store { src, base, index, .. } => {
                 f(src, Use);
-                f(base, Use)
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
             }
             Inst::CmpImm { a: src, .. }
             | Inst::TrapIfZero { src, .. }
@@ -826,6 +840,15 @@ impl Asm {
         }
     }
 
+    /// A load or a store at `rn + off`, or at `rn + index * scale`.
+    fn mem_at(&mut self, m: Mem, load: bool, rt: u32, rn: u32, index: Option<(Reg, u8)>, off: i32) {
+        let Some((index, scale)) = index else { return self.mem(m, load, rt, rn, off as i64) };
+        debug_assert!(off == 0, "no offset with an index");
+        debug_assert!(scale == 1 || scale as u32 == 1 << m.scale(), "an index scaled by 1 or the size");
+        let shifted = if scale > 1 { 0x1000 } else { 0 };
+        self.w(mem_reg(m, load, rt, rn, gpr(index)) | shifted);
+    }
+
     fn reg_num(r: Reg) -> u32 {
         if r.num() >= V0 { fpr(r) } else { gpr(r) }
     }
@@ -910,8 +933,12 @@ impl Asm {
                 self.w(sf(*wide) | 0x3500_0000 | 2 << 5 | gpr(*src));
                 self.w(BRK);
             }
-            Inst::Load { m, dst, base, off } => self.mem(*m, true, Asm::reg_num(*dst), gpr(*base), *off as i64),
-            Inst::Store { m, src, base, off } => self.mem(*m, false, Asm::reg_num(*src), gpr(*base), *off as i64),
+            Inst::Load { m, dst, base, index, off } => {
+                self.mem_at(*m, true, Asm::reg_num(*dst), gpr(*base), *index, *off)
+            }
+            Inst::Store { m, src, base, index, off } => {
+                self.mem_at(*m, false, Asm::reg_num(*src), gpr(*base), *index, *off)
+            }
             Inst::AddrFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
                 // Rounded in what the frame keeps for it.
                 let Place { round, bias, .. } = frame.slot_places[*i as usize];
@@ -1162,8 +1189,24 @@ mod tests {
         assert_eq!(one(Inst::AluShift { sub: false, wide: true, dst: x(0), a: x(1), b: x(2), shift: 3 }), [0x8b020c20]);
         assert_eq!(one(Inst::AluShift { sub: true, wide: false, dst: x(3), a: x(4), b: x(5), shift: 2 }), [0x4b050883]);
         // str xzr, [x1, #8] / strh wzr, [x2]
-        assert_eq!(one(Inst::Store { m: Mem::X, src: x(ZR), base: x(1), off: 8 }), [0xf900043f]);
-        assert_eq!(one(Inst::Store { m: Mem::H, src: x(ZR), base: x(2), off: 0 }), [0x7900005f]);
+        assert_eq!(one(Inst::Store { m: Mem::X, src: x(ZR), base: x(1), index: None, off: 8 }), [0xf900043f]);
+        assert_eq!(one(Inst::Store { m: Mem::H, src: x(ZR), base: x(2), index: None, off: 0 }), [0x7900005f]);
+        // With an index, as llvm-mc encodes them: strb w24, [x10, x12] /
+        // ldrb w12, [x10, x27] / str x3, [x1, x2, lsl #3] / ldr x3, [x1, x2]
+        // / ldr w5, [sp, x7, lsl #2] / strh wzr, [x2, x9, lsl #1] /
+        // ldr d1, [x0, x5, lsl #3] / str s2, [x4, x6]
+        let load =
+            |m, dst, base, i, scale| one(Inst::Load { m, dst, base: x(base), index: Some((x(i), scale)), off: 0 });
+        let store =
+            |m, src, base, i, scale| one(Inst::Store { m, src, base: x(base), index: Some((x(i), scale)), off: 0 });
+        assert_eq!(store(Mem::B, x(24), 10, 12, 1), [0x382c6958]);
+        assert_eq!(load(Mem::B, x(12), 10, 27, 1), [0x387b694c]);
+        assert_eq!(store(Mem::X, x(3), 1, 2, 8), [0xf8227823]);
+        assert_eq!(load(Mem::X, x(3), 1, 2, 1), [0xf8626823]);
+        assert_eq!(load(Mem::W, x(5), SP, 7, 4), [0xb8677be5]);
+        assert_eq!(store(Mem::H, x(ZR), 2, 9, 2), [0x7829785f]);
+        assert_eq!(load(Mem::D, x(V0 + 1), 0, 5, 8), [0xfc657801]);
+        assert_eq!(store(Mem::S, x(V0 + 2), 4, 6, 1), [0xbc266882]);
         // mov x0, x1
         assert_eq!(one(Inst::Mov { wide: true, dst: x(0), src: x(1) }), [0xaa0103e0]);
         // cmp x0, x1
