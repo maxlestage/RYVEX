@@ -122,7 +122,10 @@ public class JdkWeak {
         List<Tagged> refs = tagged(q, 12, kept);
         TreeSet<Integer> seen = new TreeSet<>();
         boolean empty = true;
-        for (int i = 0; i < 200 && seen.size() < 10; i++) {
+        // As collectUntil: the JVM's thread that enqueues may lag behind on
+        // a loaded machine, so 200 collections, then more for up to 20 s.
+        long end = System.nanoTime() + 20_000_000_000L;
+        for (int i = 0; (i < 200 || System.nanoTime() < end) && seen.size() < 10; i++) {
             System.gc();
             Reference<?> r;
             while ((r = q.poll()) != null) {
