@@ -250,16 +250,18 @@ pub fn helper(name: &str) -> Option<CompiledFunction> {
 /// stack, and `al` set to 8. What the function returns is written back
 /// into the image: rax and rdx at its start, xmm0 and xmm1 in their own
 /// places. That is how a frontend passes a vector of 16 bytes whole in a
-/// register of SSE, which the IR does not say of a call.
+/// register of SSE, which the IR does not say of a call. For a processor
+/// with AVX, the moves are those of VEX (`vmovups`), as the code that
+/// calls it.
 pub fn sysv_call() -> CompiledFunction {
-    image_call(false)
+    image_call(false, ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX))
 }
 
 /// The same, for a build with AVX: the whole 256 bits of ymm0 to ymm7 in
 /// the image, `vmovups` (see [`ryvex_codegen::sysv::CALL_YMM`]), for a
 /// vector of 32 bytes in a ymm register.
 pub fn sysv_call_ymm() -> CompiledFunction {
-    image_call(true)
+    image_call(true, true)
 }
 
 /// The functions of calls through an image that the functions of
@@ -285,14 +287,16 @@ pub fn sysv_calls(module: &ryvex_ir::Module) -> Vec<CompiledFunction> {
     out
 }
 
-fn image_call(ymm: bool) -> CompiledFunction {
+fn image_call(ymm: bool, vex: bool) -> CompiledFunction {
     use ryvex_codegen::sysv;
     let (regs, stack, size) = if ymm { (sysv::YMM, sysv::STACK_YMM, 32) } else { (sysv::XMM, sysv::STACK, 16) };
-    // movups (or vmovups of 32 bytes) between xmm `k` and [rbx + off]:
-    // `op` 10 loads, 11 stores.
+    // movups (or vmovups of 16 bytes, or of 32) between xmm `k` and
+    // [rbx + off]: `op` 10 loads, 11 stores.
     let mov = |c: &mut Vec<u8>, op: u8, k: u8, off: u32| {
         if ymm {
             c.extend([0xc5, 0xfc, op]);
+        } else if vex {
+            c.extend([0xc5, 0xf8, op]);
         } else {
             c.extend([0x0f, op]);
         }
@@ -432,6 +436,15 @@ mod tests {
         let want: Vec<u8> =
             (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
         assert_eq!(sysv_call().code, want);
+        // For AVX: vmovups xmm0, [rbx + 64]... vmovups [rbx + 80], xmm1.
+        let vex = ryvex_codegen::cpu::with(ryvex_codegen::cpu::Features::X86_64_V3, sysv_call).code;
+        let hex = "554889e5534883ec084889f34989fb488b4b304829cc31c04839c87312488b9403c0000000488914044883c008ebe9\
+                   c5f8104340c5f8104b50c5f8105360c5f8105b70c5f810a380000000c5f810ab90000000c5f810b3a0000000\
+                   c5f810bbb0000000488b3b488b7308488b5310488b4b184c8b43204c8b4b28b80800000041ffd348890348895308\
+                   c5f8114340c5f8114b50488b5df8c9c3";
+        let want: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        assert_eq!(vex, want);
     }
 
     /// The same with the ymm registers whole, as llvm-mc assembles it.

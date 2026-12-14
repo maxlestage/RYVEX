@@ -9,6 +9,7 @@ mod avx;
 mod simd;
 
 use crate::inst::*;
+use ryvex_codegen::cpu::Features;
 use ryvex_codegen::divconst::{self, Plan};
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{Class, Reg, VBlock, VCode};
@@ -819,6 +820,12 @@ impl Lower<'_> {
                 self.mov(t.expect("typed"), d, a)
             }
             I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Unary(UnOp::FSqrt, a) if self.has(Features::AVX) => {
+                // vsqrtsd d, a, a: no copy.
+                let double = t == Some(Type::F64);
+                let (d, ra) = (self.reg(v), self.reg(a));
+                self.e(Inst::VFAlu { op: FOp::Sqrt, double, dst: d, a: ra, src: ra })
+            }
             I::Unary(op, a) => {
                 let t = t.expect("typed");
                 let (d, ra) = (self.reg(v), self.reg(a));
@@ -1039,8 +1046,13 @@ impl Lower<'_> {
                 BinOp::FMul => FOp::Mul,
                 _ => FOp::Div,
             };
+            let double = t == Type::F64;
+            if self.has(Features::AVX) {
+                // vaddsd d, a, b: three operands, no copy.
+                return self.e(Inst::VFAlu { op: fop, double, dst: d, a: ra, src: rb });
+            }
             self.e(Inst::MovF { dst: d, src: ra });
-            self.e(Inst::FAlu { op: fop, double: t == Type::F64, dst: d, src: rb });
+            self.e(Inst::FAlu { op: fop, double, dst: d, src: rb });
             return;
         }
         let alu = match op {

@@ -9,9 +9,10 @@
 //! that clang and rustc write in LLVM IR) lets the backend of x86-64
 //! compute the vectors of 16 bytes with what SSSE3, SSE4.1 and SSE4.2 add
 //! (`pmulld`, `pshufb`, `pblendw`, `palignr`, `pextrd`, `pinsrd`, `pcmpeqq`,
-//! `pcmpgtq`, `pminud`...), and with AVX in the encodings of VEX, whose
-//! three operands spare the copies before each operation. The vectors stay
-//! those of 16 bytes: no register of 32 bytes is written.
+//! `pcmpgtq`, `pminud`...), and with AVX every instruction of SSE, of the
+//! vectors and of the floats, in the encodings of VEX, whose three
+//! operands spare the copies before each operation; the vectors of 32
+//! bytes are in the ymm registers.
 //!
 //! What a processor has is per thread ([`with`], [`scoped`]), as the layout
 //! of the code ([`crate::layout`]) and its position ([`crate::pic`]) are;

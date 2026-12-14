@@ -13,7 +13,8 @@
 //! in its place; with SSSE3, `palignr` and `pshufb` for the other shuffles,
 //! each made whole; with SSE4.2, `pcmpgtq` for the comparisons of `i64`;
 //! with AVX, the encodings of VEX, whose three operands spare a copy before
-//! most operations, and with AVX2 the broadcasts of bytes and words.
+//! most operations (those of the floats too, see [`crate::inst::Asm::vex`]),
+//! and with AVX2 the broadcasts of bytes and words.
 //!
 //! The vectors of 32 bytes are in ymm registers ([`super::avx`]): the same
 //! instructions, in the encoding of VEX of 32 bytes.

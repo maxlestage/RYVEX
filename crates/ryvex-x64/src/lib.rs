@@ -343,7 +343,8 @@ fn assemble<P>(
     loop {
         let mut asm = Asm::new(blocks.len());
         asm.long = long;
-        asm.vex = blocks.iter().flat_map(|b| &b.insts).any(Inst::uses_ymm);
+        asm.vex = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX)
+            || blocks.iter().flat_map(|b| &b.insts).any(Inst::uses_ymm);
         let p = prologue(&mut asm);
         let mut map = Recorder::new();
         map.order(&placement.order);
@@ -823,6 +824,48 @@ b0:
         assert!(v3.windows(4).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == 0x40), "vpmulld");
         assert!(v3.windows(4).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == 0x37), "vpcmpgtq");
         assert!(v3.len() <= v2.len());
+    }
+
+    /// With AVX, the floats are computed in the encoding of VEX, of three
+    /// operands: no copy before a subtraction, a square root or a
+    /// conversion; without it, the code of SSE is as it was.
+    #[test]
+    fn floats_in_the_encoding_of_vex() {
+        use ryvex_codegen::cpu::{self, Features};
+        let f = ryvex_ir::parse::function(
+            "fn @f(f64, f64, f32, i64) -> f32 {
+b0:
+  v0:f64 = param 0
+  v1:f64 = param 1
+  v2:f32 = param 2
+  v3:i64 = param 3
+  v4:f64 = fsub v0, v1
+  v5:f64 = fmul v4, v0
+  v6:f64 = fsqrt v5
+  v7:f64 = sitofp v3
+  v8:f64 = fdiv v7, v6
+  v9:f32 = fptrunc v8
+  v10:f32 = fadd v9, v2
+  v11:f64 = fpext v10
+  v12:f64 = fsub v11, v1
+  v13:f32 = fptrunc v12
+  ret v13
+}",
+        )
+        .unwrap();
+        let has = |code: &[u8], bytes: &[u8]| code.windows(bytes.len()).any(|w| w == bytes);
+        let base = compile_function(&f).unwrap().code;
+        // subsd xmm0, xmm1; movaps
+        assert!(has(&base, &[0xf2, 0x0f, 0x5c]) && has(&base, &[0x0f, 0x28]));
+        let avx = cpu::with(Features::X86_64_V3, || compile_function(&f).unwrap().code);
+        // vsubsd xmm?, xmm0, xmm1: C5, R and vvvv of xmm0, pp of F2.
+        assert!(avx.windows(4).any(|w| w[0] == 0xc5 && w[1] & 0x7f == 0x7b && w[2] == 0x5c), "vsubsd from xmm0");
+        assert!(avx.windows(3).any(|w| w[0] == 0xc5 && w[1] & 3 == 3 && w[2] == 0x51), "vsqrtsd");
+        // No instruction of SSE: none of their mandatory prefixes before 0F,
+        // no copy between XMM registers.
+        assert!(!avx.windows(2).any(|w| matches!(w[0], 0x66 | 0xf2 | 0xf3) && w[1] == 0x0f), "{avx:02x?}");
+        assert!(!avx.windows(2).any(|w| w == [0x0f, 0x28] || w == [0x0f, 0x29]));
+        assert!(avx.len() < base.len());
     }
 
     #[test]
