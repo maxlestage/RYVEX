@@ -38,17 +38,21 @@
 //! four `f64` alone are xmm0 and xmm1 whole, a vector of 32 bytes (see
 //! [`lower::xmm_whole`]); `movlhps` joins them, `movhlps` parts them.
 //!
-//! The frame is the one of the Linux code: rbp is the frame pointer, the
-//! registers the function must keep are saved below it (the XMM ones whole,
-//! with `movaps`), then come the slots, the values in memory and, at rsp, the
-//! arguments of the calls.
+//! The frame is the one of the Linux code: the general registers the
+//! function must keep are pushed, rbp one of them, as clang does, then rsp
+//! goes down once for the XMM ones (saved whole, with `movaps`, at
+//! multiples of 16), the slots, the values in memory and, at rsp, the
+//! arguments of the calls, all reached from rsp. With
+//! `-fno-omit-frame-pointer`, rbp is the frame pointer instead: `push rbp;
+//! mov rbp, rsp`, the frame below it, the registers to keep saved by `mov`
+//! and reached from rbp.
 //!
 //! Windows walks the stack with tables, not with rbp: for exceptions, for
 //! `longjmp`, for debuggers. Each function comes with its unwinding
 //! information ([`Unwind`]): what its first instructions push, take and
 //! save. For that, rsp only moves in those first instructions, once for the
 //! whole frame, and a function ends the way Windows recognizes: `add rsp`,
-//! `pop rbp`, `ret`. The information travels with the object as a read-only
+//! the pops (or `pop rbp`), `ret`. The information travels with the object as a read-only
 //! data object named after the function (see
 //! [`ryvex_codegen::coff::UNWIND_PREFIX`]), which the writers of PE/COFF
 //! files turn into `.xdata` and `.pdata`.
@@ -85,11 +89,14 @@ use ryvex_codegen::{
 use ryvex_ir::{Data, Function, Linkage, Module, Reloc, RelocForm};
 
 /// What the allocator may use: the registers a call overwrites first, then
-/// those it keeps, which the function saves when it writes them. r10 and r11,
-/// xmm4 and xmm5, which a call overwrites, are kept for values in memory.
-struct Regs;
+/// those it keeps, which the function saves when it writes them, rbp last
+/// in a function without a frame pointer (`rbp`). r10 and r11, xmm4 and
+/// xmm5, which a call overwrites, are kept for values in memory.
+struct Regs {
+    rbp: bool,
+}
 
-const INT_REGS: [u8; 12] = [RAX, RCX, RDX, R8, R9, RBX, RSI, RDI, R12, R13, R14, R15];
+const INT_REGS: [u8; 13] = [RAX, RCX, RDX, R8, R9, RBX, RSI, RDI, R12, R13, R14, R15, RBP];
 const FLOAT_REGS: [u8; 14] = [16, 17, 18, 19, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
 
 impl RegInfo for Regs {
@@ -97,7 +104,8 @@ impl RegInfo for Regs {
 
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
-            Class::Int => &INT_REGS,
+            Class::Int if self.rbp => &INT_REGS,
+            Class::Int => &INT_REGS[..12],
             Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
         }
     }
@@ -313,16 +321,37 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     })?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower_for(&prepared, defined, Conv::Win64);
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    rip_operands(&mut lowered.code.blocks, true);
+    // As clang, without a frame pointer unless it is asked for
+    // (-fno-omit-frame-pointer): rbp is one more register.
+    let pointer = ryvex_codegen::frame_pointer::current();
+    let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
-    // The frame, below rbp: saved registers, slots, spills; at the bottom,
-    // the arguments of the calls, and the 32 bytes each call leaves its callee.
-    let saved: Vec<u8> = WIN64_CALLEE_SAVED.iter().copied().filter(|&r| alloc.written & (1 << r) != 0).collect();
-    let mut frame =
-        Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved, size: 0, outgoing: lowered.outgoing };
+    // The frame, below rbp (or where it would be): saved registers, slots,
+    // spills; at the bottom, the arguments of the calls, and the 32 bytes
+    // each call leaves its callee. The general registers come first.
+    let saved: Vec<u8> = WIN64_CALLEE_SAVED[..7]
+        .iter()
+        .chain(&[RBP])
+        .chain(&WIN64_CALLEE_SAVED[7..])
+        .copied()
+        .filter(|&r| alloc.written & (1 << r) != 0)
+        .collect();
+    let mut frame = Frame {
+        slot_offsets: vec![],
+        slot_places: vec![],
+        spill_base: 0,
+        saved,
+        size: 0,
+        outgoing: lowered.outgoing,
+        pointer,
+        bias: 0,
+        adjust: 0,
+    };
     // rbp is aligned to 16: a slot aligned beyond has its address rounded in
     // the bytes it keeps.
     let mut off = -(frame.saved_size() as i64);
+    let top = off;
     for &(size, align) in &lowered.slots {
         let place = ryvex_codegen::overalign::place(size, align, 16);
         off -= place.bytes as i64;
@@ -336,6 +365,21 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
     let size = (-off + lowered.outgoing as i64 + 15) & !15;
     // Every place of the frame is at a 32-bit distance of rbp.
     frame.size = i32::try_from(size).map_err(|_| Error(format!("@{}: a frame of more than 2 GiB", f.name)))? as u32;
+    if !pointer {
+        let pushed = frame.pushed().count() as u32;
+        let leaf = !lowered
+            .code
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. }));
+        // `UWOP_SAVE_XMM128` counts from rsp by 16 bytes: rsp stays a
+        // multiple of 16 where XMM registers are saved.
+        let leaf = leaf && !frame.saved.iter().any(|&r| r >= XMM0);
+        let lowest = (off < top).then_some(off as i32);
+        frame.adjust = crate::without_pointer(frame.size, pushed, lowest, leaf, false);
+        frame.bias = frame.adjust as i32 + 8 * pushed as i32 - 8;
+    }
 
     let placement = crate::Placement::of(&mut lowered.code.blocks);
     let (mut asm, _, mut unwind) = crate::assemble(&lowered.code.blocks, &placement, &frame, |asm| {
@@ -343,6 +387,29 @@ pub fn compile_function_unwind(f: &Function, defined: &dyn Fn(&str) -> bool) -> 
         asm.handler = handler.is_some();
         asm.unwind = ryvex_codegen::unwind::Unwind::of(&prepared.func);
         let mut unwind = Unwind::default();
+        if !frame.pointer {
+            // Prologue: push the general registers to save; take the frame;
+            // save the XMM ones.
+            for r in frame.pushed() {
+                asm.push(false, r);
+                unwind.push(asm.code.len(), r);
+            }
+            if frame.adjust >= PROBED_FRAME {
+                asm.probe_stack(frame.adjust);
+            } else if frame.adjust > 0 {
+                let rsp = regalloc::Reg::phys(RSP);
+                asm.emit(&Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: rsp, imm: frame.adjust as i32 }, &frame, None);
+            }
+            if frame.adjust > 0 {
+                unwind.alloc(asm.code.len(), frame.adjust);
+            }
+            for n in (0..frame.saved.len()).filter(|&n| frame.saved[n] >= XMM0) {
+                asm.saved_reg(false, &frame, n);
+                // Where rbp would be is `bias` above rsp.
+                unwind.save(asm.code.len(), frame.saved[n], (frame.bias + frame.saved_offset(n)) as u32);
+            }
+            return unwind;
+        }
         // Prologue: push rbp; mov rbp, rsp; take the frame; save registers.
         asm.code.push(0x55);
         unwind.push(asm.code.len(), RBP);
@@ -562,10 +629,11 @@ b2:
             relocs,
             [(at as u32, "__gxx_personality_seh0", RelocForm::ImageRel32), (types_at, "_ZTIi", RelocForm::Abs64)]
         );
-        // `call second` (e8 and 4 bytes), `nop`, then the epilogue; the
-        // landing block, cold, after it.
+        // `call second` (e8 and 4 bytes), `nop`, then the epilogue (`add
+        // rsp, 40; ret` without a frame pointer); the landing block, cold,
+        // after it.
         let second = f.relocs.iter().find(|r| r.symbol == "second").unwrap().offset as usize;
-        assert_eq!(f.code[second + 4..second + 11], [0x90, 0x48, 0x83, 0xc4, 0x20, 0x5d, 0xc3], "{:02x?}", f.code);
+        assert_eq!(f.code[second + 4..second + 10], [0x90, 0x48, 0x83, 0xc4, 0x28, 0xc3], "{:02x?}", f.code);
         let resume = f.relocs.iter().find(|r| r.symbol == "_Unwind_Resume").unwrap().offset as usize;
         assert_eq!((resume > second, &f.code[resume + 4..]), (true, &[0x0f, 0x0b][..]), "{:02x?}", f.code);
         // Without landing pads, no handler.
@@ -592,6 +660,29 @@ b2:
 
     #[test]
     fn frames_and_what_is_told_of_them() {
+        ryvex_codegen::frame_pointer::with(true, frames_with_a_pointer);
+        // Without the frame pointer, as clang: nothing for a leaf, `sub
+        // rsp, 40` ... `add rsp, 40; ret` around a call (the 32 bytes of
+        // the callee and the slot, rsp a multiple of 16 at the call).
+        let (f, u) = compiled("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  ret v0\n}\n");
+        assert_eq!(f.code, [0x48, 0x89, 0xc8, 0xc3]);
+        assert_eq!(u.bytes(), [1, 0, 0, 0]);
+        let (f, u) = with_slot(16);
+        assert_eq!(f.code[..4], [0x48, 0x83, 0xec, 56]);
+        assert_eq!(f.code[f.code.len() - 5..], [0x48, 0x83, 0xc4, 56, 0xc3]);
+        assert_eq!(u.bytes(), [1, 4, 1, 0, 4, 0x62, 0, 0]);
+        // Registers kept by calls are pushed, XMM ones saved above rsp at a
+        // multiple of 16.
+        let (f, u) = compiled(
+            "fn @f(i64, f64) -> f64 {\nb0:\n  v0:i64 = param 0\n  v1:f64 = param 1\n  \
+             v2:i64 = call @g(v0)\n  v3:f64 = call @h(v1)\n  v4:f64 = sitofp v2\n  \
+             v5:f64 = fadd v3, v4\n  v6:f64 = fadd v5, v1\n  ret v6\n}\n",
+        );
+        assert!(!f.code.windows(4).any(|w| w == [0x55, 0x48, 0x89, 0xe5]), "{:02x?}", f.code);
+        assert!(u.bytes()[2] > 0, "{:02x?}", u.bytes());
+    }
+
+    fn frames_with_a_pointer() {
         // No frame: `push rbp; mov rbp, rsp` ... `pop rbp; ret`.
         let (f, u) = compiled("fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  ret v0\n}\n");
         assert_eq!(f.code[..4], [0x55, 0x48, 0x89, 0xe5]);

@@ -24,6 +24,9 @@ pub const R13: u8 = 13;
 pub const R14: u8 = 14;
 pub const R15: u8 = 15;
 pub const XMM0: u8 = 16;
+/// Not a register: the base of the memory operand of an instruction in
+/// [`Inst::Rip`], whose address is a symbol's, reached from rip.
+pub const RIP: u8 = 64;
 
 pub const INT_ARGS: [u8; 6] = [RDI, RSI, RDX, RCX, R8, R9];
 pub const CALLEE_SAVED: [u8; 5] = [RBX, R12, R13, R14, R15];
@@ -553,6 +556,14 @@ pub enum Inst {
         dst: Reg,
         sym: String,
     },
+    /// A load, a store, an operation that reads memory or a `lea` whose
+    /// address is that of `sym` plus its offset: its base is [`RIP`], and
+    /// its memory operand `[rip + sym + off]`, as clang reaches a global,
+    /// rather than the address first in a register (see [`rip_operands`]).
+    Rip {
+        sym: String,
+        inst: Box<Inst>,
+    },
     /// `clobbers`: the registers the calling convention lets the callee
     /// overwrite.
     /// `ymm`: what the call does with the high halves of the ymm registers.
@@ -630,6 +641,17 @@ pub enum Inst {
         double: bool,
         dst: Reg,
         a: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    /// [`Inst::FAlu`] whose source is in memory, at `[base + index * scale +
+    /// off]`: `addsd dst, [mem]`, the form of SSE of [`Inst::VFAluMem`]
+    /// (the scalar operations of SSE do not want their operand aligned).
+    FAluMem {
+        op: FOp,
+        double: bool,
+        dst: Reg,
         base: Reg,
         index: Option<(Reg, u8)>,
         off: i32,
@@ -884,6 +906,9 @@ impl Inst {
     /// Whether the instruction writes a ymm register whole, which may leave
     /// its high half not zero.
     pub fn writes_ymm(&self) -> bool {
+        if let Inst::Rip { inst, .. } = self {
+            return inst.writes_ymm();
+        }
         matches!(
             self,
             Inst::Vex { wide: true, .. }
@@ -899,6 +924,9 @@ impl Inst {
     /// Whether the code of the instruction uses ymm registers: the function
     /// is written in the encoding of VEX alone (see [`Asm::vex`]).
     pub fn uses_ymm(&self) -> bool {
+        if let Inst::Rip { inst, .. } = self {
+            return inst.uses_ymm();
+        }
         self.writes_ymm()
             || matches!(
                 self,
@@ -995,6 +1023,11 @@ impl MachInst for Inst {
             | Inst::LeaSym { dst, .. }
             | Inst::LoadGot { dst, .. } => f(dst, Def),
             Inst::LoadFrame { dst, .. } => f(dst, Def),
+            Inst::Rip { inst, .. } => inst.regs(&mut |r, a| {
+                if *r != Reg::phys(RIP) {
+                    f(r, a)
+                }
+            }),
             Inst::StoreFrame { src, .. } | Inst::StoreArg { src, .. } => f(src, Use),
             Inst::Alu { op: Alu::Cmp, dst, src, .. } => {
                 f(dst, Use);
@@ -1158,6 +1191,13 @@ impl MachInst for Inst {
                 }
                 f(dst, Def)
             }
+            Inst::FAluMem { dst, base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+                f(dst, UseDef)
+            }
             Inst::Vex { op, dst, a, src, .. } => {
                 f(src, Use);
                 match a {
@@ -1222,6 +1262,138 @@ impl MachInst for Inst {
     }
 }
 
+impl Inst {
+    /// The base of the memory operand of a load, a store, an operation
+    /// that reads memory or a `lea`, when it has no index; with
+    /// `immediates`, of a store of a constant too, whose immediate follows
+    /// the displacement.
+    fn lone_base(&mut self, immediates: bool) -> Option<&mut Reg> {
+        match self {
+            Inst::Load { base, index: None, .. }
+            | Inst::Store { base, index: None, .. }
+            | Inst::LoadF { base, index: None, .. }
+            | Inst::StoreF { base, index: None, .. }
+            | Inst::VFAluMem { base, index: None, .. }
+            | Inst::FAluMem { base, index: None, .. }
+            | Inst::LoadV { base, index: None, .. }
+            | Inst::StoreV { base, index: None, .. }
+            | Inst::LoadY { base, index: None, .. }
+            | Inst::StoreY { base, index: None, .. }
+            | Inst::Lea { base, index: None, .. } => Some(base),
+            Inst::StoreImm { base, index: None, .. } if immediates => Some(base),
+            _ => None,
+        }
+    }
+}
+
+/// Before allocation: the loads, stores, operations on memory and `lea`s
+/// whose base is the address of a symbol, which `lea reg, [rip + sym]`
+/// alone wrote, reach it from rip ([`Inst::Rip`]), as clang reaches a
+/// global: `mov eax, [rip + counter]`, `vaddsd xmm0, xmm1, [rip + x + 8]`,
+/// without the `lea` the allocator wrote again before each (the address of
+/// a symbol is not kept in a register: see [`MachInst::remat`]). The `lea`
+/// goes where nothing else reads its register. A symbol read from the
+/// global offset table ([`Inst::LoadGot`]) keeps its load. `immediates`:
+/// the stores of a constant too, whose displacement the immediate follows
+/// (not for Mach-O, whose relocation of such a displacement is another,
+/// `X86_64_RELOC_SIGNED_4`).
+pub fn rip_operands(blocks: &mut [VBlock<Inst>], immediates: bool) {
+    use std::collections::HashMap;
+    // The registers each written once, by a `lea` of a symbol.
+    let mut writes: HashMap<Reg, u32> = HashMap::new();
+    let mut syms: HashMap<Reg, String> = HashMap::new();
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Inst::LeaSym { dst, sym } = inst
+            && dst.is_virt()
+        {
+            syms.insert(*dst, sym.clone());
+        }
+        inst.regs(&mut |r, a| {
+            if r.is_virt() && a != Access::Use {
+                *writes.entry(*r).or_default() += 1;
+            }
+        });
+    }
+    syms.retain(|r, _| writes.get(r) == Some(&1));
+    if syms.is_empty() {
+        return;
+    }
+    // And their copies, each written once.
+    loop {
+        let before = syms.len();
+        for inst in blocks.iter().flat_map(|b| &b.insts) {
+            if let Inst::Mov { s: Size::Q, dst, src } = inst
+                && dst.is_virt()
+                && writes.get(dst) == Some(&1)
+                && !syms.contains_key(dst)
+                && let Some(sym) = syms.get(src)
+            {
+                syms.insert(*dst, sym.clone());
+            }
+        }
+        if syms.len() == before {
+            break;
+        }
+    }
+    // The memory operands.
+    for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+        if let Some(base) = inst.lone_base(immediates)
+            && let Some(sym) = syms.get(base)
+        {
+            let sym = sym.clone();
+            *base = Reg::phys(RIP);
+            let inner = std::mem::replace(inst, Inst::Ud2);
+            *inst = Inst::Rip { sym, inst: Box::new(inner) };
+        }
+    }
+    // The `lea`s and the copies that nothing reads any more, those that
+    // only such copies read too.
+    let makes = |i: &Inst| match i {
+        Inst::LeaSym { dst, .. } | Inst::Mov { s: Size::Q, dst, .. } if syms.contains_key(dst) => Some(*dst),
+        _ => None,
+    };
+    let mut unread: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+    loop {
+        let mut reads: std::collections::HashSet<Reg> = std::collections::HashSet::new();
+        for inst in blocks.iter_mut().flat_map(|b| &mut b.insts) {
+            if makes(inst).is_some_and(|d| unread.contains(&d)) {
+                continue;
+            }
+            inst.regs(&mut |r, a| {
+                if a != Access::Def && syms.contains_key(r) {
+                    reads.insert(*r);
+                }
+            });
+        }
+        let before = unread.len();
+        unread.extend(syms.keys().filter(|r| !reads.contains(r)));
+        if unread.len() == before {
+            break;
+        }
+    }
+    for b in blocks {
+        let dead = |i: &Inst| makes(i).is_some_and(|d| unread.contains(&d));
+        if !b.insts.iter().any(dead) {
+            continue;
+        }
+        // The marks of the instructions of the IR follow theirs.
+        let mut kept = Vec::with_capacity(b.insts.len());
+        let mut place = vec![0u32; b.insts.len() + 1];
+        for (k, inst) in std::mem::take(&mut b.insts).into_iter().enumerate() {
+            place[k] = kept.len() as u32;
+            if !dead(&inst) {
+                kept.push(inst);
+            }
+        }
+        let end = place.len() - 1;
+        place[end] = kept.len() as u32;
+        for (at, _) in &mut b.marks {
+            *at = place[*at as usize];
+        }
+        b.insts = kept;
+    }
+}
+
 /// After allocation: a copy followed by an addition to the copy, `mov d,
 /// s; add d, x` (or of a constant, or a subtraction of one), becomes `lea
 /// d, [s + x]`, an addition of three operands, when the allocator could not
@@ -1274,27 +1446,65 @@ pub struct Frame {
     /// The bytes of the outgoing arguments at rsp, a multiple of 16 in a
     /// function that moves rsp ([`Inst::StackAlloc`]).
     pub outgoing: u32,
+    /// rbp is the frame pointer: `push rbp; mov rbp, rsp` first, and the
+    /// frame reached from it. Without, the offsets of the frame are counted
+    /// from where rbp would be, the frame address less 16 (a multiple of
+    /// 16, as rbp is), and the frame is reached from rsp, which does not
+    /// move after the prologue: the general registers the function saves
+    /// are pushed (the first one where rbp would be), then rsp goes down by
+    /// [`Frame::adjust`], as clang does without a frame pointer.
+    pub pointer: bool,
+    /// Without a frame pointer: where rbp would be, from rsp.
+    pub bias: i32,
+    /// Without a frame pointer: the bytes rsp goes down by after the pushes.
+    pub adjust: u32,
 }
 
 impl Frame {
-    /// Where the n-th saved register is, from rbp: the general registers
-    /// right below it, 8 bytes each; the XMM registers below them, whole, 16
-    /// bytes each at addresses that are multiples of 16.
+    /// Where the n-th saved register is, from rbp (or where rbp would be):
+    /// the general registers right below it, 8 bytes each (pushed, the
+    /// first in the place of rbp, without a frame pointer); the XMM
+    /// registers below them, whole, 16 bytes each at addresses that are
+    /// multiples of 16.
     pub fn saved_offset(&self, n: usize) -> i32 {
-        let general = self.saved.iter().filter(|&&r| r < XMM0).count();
+        Frame::saved_offset_of(self.pointer, &self.saved, n)
+    }
+
+    /// [`Frame::saved_offset`] of the n-th of `saved`.
+    pub fn saved_offset_of(pointer: bool, saved: &[u8], n: usize) -> i32 {
+        let general = saved.iter().filter(|&&r| r < XMM0).count();
+        // The bytes of the general registers below rbp.
+        let below = if pointer { 8 * general } else { (8 * general).saturating_sub(8) };
         if n < general {
-            -8 * (n as i32 + 1)
+            -8 * (n as i32 + 1) + if pointer { 0 } else { 8 }
         } else {
-            -((8 * general).next_multiple_of(16) as i32) - 16 * ((n - general) as i32 + 1)
+            -(below.next_multiple_of(16) as i32) - 16 * ((n - general) as i32 + 1)
         }
     }
 
-    /// The bytes the saved registers take below rbp.
-    pub fn saved_size(&self) -> u32 {
-        match self.saved.len() {
+    /// The bytes the saved registers of `saved` take below rbp, or where it
+    /// would be.
+    pub fn saved_size_of(pointer: bool, saved: &[u8]) -> u32 {
+        match saved.len() {
             0 => 0,
-            n => (-self.saved_offset(n - 1)) as u32,
+            n => (-Frame::saved_offset_of(pointer, saved, n - 1)) as u32,
         }
+    }
+
+    /// The general registers saved: pushed without a frame pointer.
+    pub fn pushed(&self) -> impl DoubleEndedIterator<Item = u8> + '_ {
+        self.saved.iter().copied().filter(move |&r| !self.pointer && r < XMM0)
+    }
+
+    /// The base and the displacement of the place `off` bytes from rbp, or
+    /// from where it would be.
+    pub fn at(&self, off: i32) -> (Reg, i32) {
+        if self.pointer { (Reg::phys(RBP), off) } else { (Reg::phys(RSP), off + self.bias) }
+    }
+
+    /// The bytes the saved registers take below rbp, or where it would be.
+    pub fn saved_size(&self) -> u32 {
+        Frame::saved_size_of(self.pointer, &self.saved)
     }
 
     pub fn offset(&self, at: FrameRef) -> i32 {
@@ -1351,6 +1561,9 @@ pub struct Asm {
     pub pool: Vec<[u8; 16]>,
     /// The displacements to patch: where each is, and the constant it reads.
     pool_refs: Vec<(usize, usize)>,
+    /// The symbol of the memory operand of the instruction being written,
+    /// in an [`Inst::Rip`]: [`Asm::modrm_mem`] writes `[rip + sym]`.
+    rip: Option<String>,
     /// What the unwinder of Linux needs: the calls (those that may unwind
     /// with the index of their landing block in place of a landing pad) and
     /// the rules of the epilogues.
@@ -1430,6 +1643,7 @@ impl Asm {
             vex: false,
             pool: vec![],
             pool_refs: vec![],
+            rip: None,
             unwind: Unwind::default(),
         }
     }
@@ -1479,6 +1693,15 @@ impl Asm {
     }
 
     fn modrm_mem(&mut self, reg: u8, base: Reg, off: i32) {
+        if let Some(symbol) = self.rip.take() {
+            debug_assert_eq!(base, Reg::phys(RIP));
+            // [rip + disp32]: the addend, counted from the end of the
+            // instruction, is made whole once it is written.
+            self.b(((reg & 7) << 3) | 5);
+            let offset = self.code.len() as u32;
+            self.relocs.push(CodeReloc { offset, kind: RelocKind::PcRel32, symbol, addend: off as i64 });
+            return self.d(0);
+        }
         let rm = low(base);
         let (md, small) = if (-128..128).contains(&off) { (0x40, true) } else { (0x80, false) };
         self.b(md | ((reg & 7) << 3) | rm);
@@ -1788,7 +2011,7 @@ impl Asm {
     /// the source is the first source too, which spares the wait for the
     /// last value of the destination. Gives false for the others.
     fn emit_vex(&mut self, inst: &Inst, frame: &Frame) -> bool {
-        let (rbp, rsp) = (Reg::phys(RBP), Reg::phys(RSP));
+        let rsp = Reg::phys(RSP);
         // `vmovss`, `vmovsd` from memory, or to it.
         let fmov = |double: bool, store: bool| Sse::of(Asm::fp(double), if store { 0x11 } else { 0x10 });
         // `vmovdqu`.
@@ -1801,10 +2024,12 @@ impl Asm {
                 self.vex_mem(fmov(*double, true), false, xmm(*src), *base, *index, *off)
             }
             Inst::LoadFrame { float: true, dst, at } => {
-                self.vex_mem(fmov(true, false), false, xmm(*dst), rbp, None, frame.offset(*at))
+                let (base, off) = frame.at(frame.offset(*at));
+                self.vex_mem(fmov(true, false), false, xmm(*dst), base, None, off)
             }
             Inst::StoreFrame { float: true, src, at } => {
-                self.vex_mem(fmov(true, true), false, xmm(*src), rbp, None, frame.offset(*at))
+                let (base, off) = frame.at(frame.offset(*at));
+                self.vex_mem(fmov(true, true), false, xmm(*src), base, None, off)
             }
             Inst::StoreArg { float: true, src, off } => {
                 self.vex_mem(fmov(true, true), false, xmm(*src), rsp, None, *off)
@@ -1868,10 +2093,12 @@ impl Asm {
             Inst::StoreV { src, base, index, off } => self.vex_mem(store_v, false, xmm(*src), *base, *index, *off),
             // The two slots `k` and `k + 1` of a spill: from the lower one.
             Inst::LoadFrameV { dst, at } => {
-                self.vex_mem(load_v, false, xmm(*dst), rbp, None, frame.offset(vector_at(*at)))
+                let (base, off) = frame.at(frame.offset(vector_at(*at)));
+                self.vex_mem(load_v, false, xmm(*dst), base, None, off)
             }
             Inst::StoreFrameV { src, at } => {
-                self.vex_mem(store_v, false, xmm(*src), rbp, None, frame.offset(vector_at(*at)))
+                let (base, off) = frame.at(frame.offset(vector_at(*at)));
+                self.vex_mem(store_v, false, xmm(*src), base, None, off)
             }
             Inst::StoreArgV { src, off } => self.vex_mem(store_v, false, xmm(*src), rsp, None, *off),
             Inst::VZero { dst, wide: false } | Inst::VOnes { dst, wide: false } => {
@@ -1899,15 +2126,24 @@ impl Asm {
     /// preserve, in its place of the frame: `mov` for a general register,
     /// `movaps` of the whole register for an XMM one (`vmovaps` with AVX).
     pub fn saved_reg(&mut self, load: bool, frame: &Frame, n: usize) {
-        let (r, off) = (Reg::phys(frame.saved[n]), frame.saved_offset(n));
+        let r = Reg::phys(frame.saved[n]);
+        let (base, off) = frame.at(frame.saved_offset(n));
         if r.num() >= XMM0 && self.vex {
             let op = Sse::of(0, if load { 0x28 } else { 0x29 });
-            self.vex_mem(op, false, xmm(r), Reg::phys(RBP), None, off)
+            self.vex_mem(op, false, xmm(r), base, None, off)
         } else if r.num() >= XMM0 {
-            self.rm(None, false, &[0x0f, if load { 0x28 } else { 0x29 }], xmm(r), Reg::phys(RBP), off, false)
+            self.rm(None, false, &[0x0f, if load { 0x28 } else { 0x29 }], xmm(r), base, off, false)
         } else {
-            self.rm(None, true, &[if load { 0x8b } else { 0x89 }], r, Reg::phys(RBP), off, false)
+            self.rm(None, true, &[if load { 0x8b } else { 0x89 }], r, base, off, false)
         }
+    }
+
+    /// `push r` (`load`: `pop r`) of a general register.
+    pub fn push(&mut self, load: bool, r: u8) {
+        if r >= R8 {
+            self.b(0x41);
+        }
+        self.b(if load { 0x58 } else { 0x50 } + (r & 7));
     }
 
     /// Takes `size` bytes of stack, a page or more, as Windows wants it:
@@ -1930,6 +2166,17 @@ impl Asm {
     }
 
     pub fn emit(&mut self, inst: &Inst, frame: &Frame, next_block: Option<usize>) {
+        if let Inst::Rip { sym, inst } = inst {
+            self.rip = Some(sym.clone());
+            let at = self.relocs.len();
+            self.emit(inst, frame, next_block);
+            debug_assert!(self.rip.is_none(), "{inst:?} has no memory operand of one register");
+            // rip is the address of the next instruction: past the
+            // displacement and the immediate after it, if any.
+            let r = &mut self.relocs[at];
+            r.addend -= (self.code.len() - r.offset as usize) as i64;
+            return;
+        }
         if self.vex && self.emit_vex(inst, frame) {
             return;
         }
@@ -2060,25 +2307,28 @@ impl Asm {
             Inst::LeaFrame { dst, at: FrameRef::Slot(i) } if frame.slot_places[*i as usize].round != 0 => {
                 // Rounded in what the frame keeps for it.
                 let Place { round, bias, .. } = frame.slot_places[*i as usize];
-                let off = frame.offset(FrameRef::Slot(*i)) + bias as i32;
-                self.rm(None, true, &[0x8d], *dst, Reg::phys(RBP), off, false);
+                let (base, off) = frame.at(frame.offset(FrameRef::Slot(*i)) + bias as i32);
+                self.rm(None, true, &[0x8d], *dst, base, off, false);
                 self.alu_imm(Alu::And as u8, Size::Q, *dst, -(round as i32))
             }
-            Inst::LeaFrame { dst, at } => self.rm(None, true, &[0x8d], *dst, Reg::phys(RBP), frame.offset(*at), false),
+            Inst::LeaFrame { dst, at } => {
+                let (base, off) = frame.at(frame.offset(*at));
+                self.rm(None, true, &[0x8d], *dst, base, off, false)
+            }
             Inst::LoadFrame { float, dst, at } => {
-                let off = frame.offset(*at);
+                let (base, off) = frame.at(frame.offset(*at));
                 if *float {
-                    self.rm(Some(0xf2), false, &[0x0f, 0x10], xmm(*dst), Reg::phys(RBP), off, false)
+                    self.rm(Some(0xf2), false, &[0x0f, 0x10], xmm(*dst), base, off, false)
                 } else {
-                    self.rm(None, true, &[0x8b], *dst, Reg::phys(RBP), off, false)
+                    self.rm(None, true, &[0x8b], *dst, base, off, false)
                 }
             }
             Inst::StoreFrame { float, src, at } => {
-                let off = frame.offset(*at);
+                let (base, off) = frame.at(frame.offset(*at));
                 if *float {
-                    self.rm(Some(0xf2), false, &[0x0f, 0x11], xmm(*src), Reg::phys(RBP), off, false)
+                    self.rm(Some(0xf2), false, &[0x0f, 0x11], xmm(*src), base, off, false)
                 } else {
-                    self.rm(None, true, &[0x89], *src, Reg::phys(RBP), off, false)
+                    self.rm(None, true, &[0x89], *src, base, off, false)
                 }
             }
             Inst::StoreArg { float, src, off } => {
@@ -2088,6 +2338,7 @@ impl Asm {
                     self.rm(None, true, &[0x89], *src, Reg::phys(RSP), *off, false)
                 }
             }
+            Inst::Rip { .. } => unreachable!("written by its own"),
             Inst::LeaSym { dst, sym } => {
                 self.rex(true, *dst, Reg::phys(0), false);
                 self.b(0x8d);
@@ -2149,13 +2400,52 @@ impl Asm {
                 // not call: a call right before one is followed by a `nop`,
                 // as clang does.
                 let after_call = self.unwind.calls.last().is_some_and(|c| c.end as usize == self.code.len());
-                if self.handler && after_call && frame.saved.is_empty() {
+                // The registers given back by `mov` or `movaps` come before
+                // the epilogue: those that are not pushed.
+                let moved: Vec<usize> =
+                    (0..frame.saved.len()).filter(|&n| frame.pointer || frame.saved[n] >= XMM0).collect();
+                if self.handler && after_call && moved.is_empty() {
                     self.b(0x90);
                 }
-                for n in 0..frame.saved.len() {
+                for n in moved {
                     self.saved_reg(true, frame, n);
                 }
-                if self.windows {
+                if !frame.pointer {
+                    // add rsp, adjust; the pops; ret. The frame address is
+                    // rsp plus what is left; the code after `ret` has the
+                    // rules of before.
+                    let mut cfa = 8 + 8 * frame.pushed().count() as u32 + frame.adjust;
+                    let mut remembered = false;
+                    let windows = self.windows;
+                    let mut rule = |asm: &mut Asm, cfa: u32, reg: Option<u8>| {
+                        if windows {
+                            return;
+                        }
+                        let at = asm.code.len() as u32;
+                        if !remembered {
+                            asm.unwind.cfi.push((at, Cfi::Remember));
+                            remembered = true;
+                        }
+                        asm.unwind.cfi.push((at, Cfi::DefCfaOffset(cfa)));
+                        if let Some(r) = reg {
+                            asm.unwind.cfi.push((at, Cfi::Restored(dwarf(r))));
+                        }
+                    };
+                    if frame.adjust > 0 {
+                        self.alu_imm(Alu::Add as u8, Size::Q, Reg::phys(RSP), frame.adjust as i32);
+                        cfa -= frame.adjust;
+                        rule(self, cfa, None);
+                    }
+                    for r in frame.pushed().rev() {
+                        self.push(true, r);
+                        cfa -= 8;
+                        rule(self, cfa, Some(r));
+                    }
+                    self.b(0xc3); // ret
+                    if remembered {
+                        self.unwind.cfi.push((self.code.len() as u32, Cfi::Restore));
+                    }
+                } else if self.windows {
                     if frame.size > 0 {
                         self.alu_imm(Alu::Add as u8, Size::Q, Reg::phys(RSP), frame.size as i32);
                     }
@@ -2226,6 +2516,9 @@ impl Asm {
             Inst::VFAluMem { op, double, dst, a, base, index, off } => {
                 let op = Sse::of(Asm::fp(*double), *op as u8);
                 self.vex_mem_v(op, false, xmm(*dst), Some(xmm(*a)), *base, *index, *off)
+            }
+            Inst::FAluMem { op, double, dst, base, index, off } => {
+                self.rmx(Some(Asm::fp(*double)), false, &[0x0f, *op as u8], xmm(*dst), *base, *index, *off, false)
             }
             Inst::Ucomi { double, a, b } => {
                 if *double {
@@ -2308,12 +2601,12 @@ impl Asm {
             }
             // The two slots `k` and `k + 1` of a spill: from the lower one.
             Inst::LoadFrameV { dst, at } => {
-                let off = frame.offset(vector_at(*at));
-                self.rm(Some(0xf3), false, &[0x0f, 0x6f], xmm(*dst), Reg::phys(RBP), off, false)
+                let (base, off) = frame.at(frame.offset(vector_at(*at)));
+                self.rm(Some(0xf3), false, &[0x0f, 0x6f], xmm(*dst), base, off, false)
             }
             Inst::StoreFrameV { src, at } => {
-                let off = frame.offset(vector_at(*at));
-                self.rm(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), Reg::phys(RBP), off, false)
+                let (base, off) = frame.at(frame.offset(vector_at(*at)));
+                self.rm(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), base, off, false)
             }
             Inst::StoreArgV { src, off } => {
                 self.rm(Some(0xf3), false, &[0x0f, 0x7f], xmm(*src), Reg::phys(RSP), *off, false)
@@ -2352,12 +2645,12 @@ impl Asm {
             }
             // The four slots `k` to `k + 3` of a spill: from the lowest.
             Inst::LoadFrameY { dst, at } => {
-                let off = frame.offset(wide_at(*at));
-                self.vex_mem(Sse::of(0, 0x10), true, xmm(*dst), Reg::phys(RBP), None, off)
+                let (base, off) = frame.at(frame.offset(wide_at(*at)));
+                self.vex_mem(Sse::of(0, 0x10), true, xmm(*dst), base, None, off)
             }
             Inst::StoreFrameY { src, at } => {
-                let off = frame.offset(wide_at(*at));
-                self.vex_mem(Sse::of(0, 0x11), true, xmm(*src), Reg::phys(RBP), None, off)
+                let (base, off) = frame.at(frame.offset(wide_at(*at)));
+                self.vex_mem(Sse::of(0, 0x11), true, xmm(*src), base, None, off)
             }
             Inst::MovIF { s, dst, src } => {
                 self.b(0x66);
@@ -2576,8 +2869,17 @@ mod tests {
 
     fn one(inst: Inst) -> Vec<u8> {
         let mut asm = Asm::new(0);
-        let frame =
-            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+        };
         asm.emit(&inst, &frame, None);
         asm.code
     }
@@ -2618,8 +2920,17 @@ mod tests {
     /// are where the code before puts them.
     #[test]
     fn jumps_off_the_boundaries_of_32_bytes() {
-        let frame =
-            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+        };
         let r = Reg::phys;
         let pair = [Inst::Cmp { s: Size::Q, a: r(R8), b: r(RCX) }, Inst::Jcc { cc: Cc::B, target: 0 }];
         let jump = [Inst::Jmp { target: 0 }];
@@ -2654,8 +2965,17 @@ mod tests {
     /// jump that grows may make another one grow.
     #[test]
     fn short_jumps_where_they_reach() {
-        let frame =
-            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+        };
         // Block 0: `jmp` to block 2 (forward), block 1: `gap` bytes of NOPs,
         // then `jne` back to block 0; block 2: `ret`.
         let write = |gap: usize, long: Vec<bool>| {
@@ -2940,8 +3260,17 @@ mod tests {
         let vex = |inst| {
             let mut asm = Asm::new(0);
             asm.vex = true;
-            let frame =
-                Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+            let frame = Frame {
+                slot_offsets: vec![],
+                slot_places: vec![],
+                spill_base: 0,
+                saved: vec![],
+                size: 0,
+                outgoing: 0,
+                pointer: true,
+                bias: 0,
+                adjust: 0,
+            };
             asm.emit(&inst, &frame, None);
             asm.code
         };
@@ -2965,8 +3294,17 @@ mod tests {
     fn encodings_of_sse_in_vex() {
         let r = Reg::phys;
         let x = |n: u8| r(XMM0 + n);
-        let frame =
-            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![22], size: 0, outgoing: 0 };
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![22],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+        };
         let vex = |inst| {
             let mut asm = Asm::new(0);
             asm.vex = true;
@@ -3081,8 +3419,17 @@ mod tests {
     fn encodings_of_the_pool_and_of_folded_loads() {
         let r = Reg::phys;
         let x = |n: u8| r(XMM0 + n);
-        let frame =
-            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+        };
         let code = |vex: bool, insts: &[Inst]| {
             let mut asm = Asm::new(0);
             asm.vex = vex;
@@ -3135,8 +3482,17 @@ mod tests {
     fn encodings_of_choices_of_floats() {
         let r = Reg::phys;
         let x = |n: u8| r(XMM0 + n);
-        let frame =
-            Frame { slot_offsets: vec![], slot_places: vec![], spill_base: 0, saved: vec![], size: 0, outgoing: 0 };
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+        };
         let code = |vex: bool, inst: Inst| {
             let mut asm = Asm::new(0);
             asm.vex = vex;
@@ -3193,5 +3549,96 @@ mod tests {
             ]
         );
         assert!(matches!(blocks[0].insts[5], Inst::Alu { op: Alu::Add, .. }));
+    }
+
+    /// A symbol reached from rip: `mov eax, [rip + counter]` / `mov qword
+    /// [rip + x + 8], -5` / `vaddsd xmm1, xmm2, [rip + y + 16]` / `addsd
+    /// xmm9, [rip + y]` / `lea rax, [rip + s + 56]`, the addend counted from
+    /// the end of the instruction (past its immediate); `mulsd xmm1, [rax +
+    /// rcx*8 + 16]`; `push r12`, `pop rbx`. As `llvm-mc --show-encoding`
+    /// encodes them.
+    #[test]
+    fn encodings_of_symbols_reached_from_rip() {
+        let r = Reg::phys;
+        let x = |n: u8| r(XMM0 + n);
+        let rip = r(RIP);
+        let frame = Frame {
+            slot_offsets: vec![],
+            slot_places: vec![],
+            spill_base: 0,
+            saved: vec![],
+            size: 0,
+            outgoing: 0,
+            pointer: true,
+            bias: 0,
+            adjust: 0,
+        };
+        let one = |vex: bool, sym: &str, inst: Inst| {
+            let mut asm = Asm::new(0);
+            asm.vex = vex;
+            asm.emit(&Inst::Rip { sym: sym.into(), inst: Box::new(inst) }, &frame, None);
+            let [reloc] = &asm.relocs[..] else { panic!("{:?}", asm.relocs) };
+            assert_eq!((reloc.kind, reloc.symbol.as_str()), (RelocKind::PcRel32, sym));
+            (asm.code, reloc.offset, reloc.addend)
+        };
+        let load = Inst::Load { s: Size::D, dst: r(RAX), base: rip, index: None, off: 0 };
+        assert_eq!(one(false, "counter", load), (vec![0x8b, 0x05, 0, 0, 0, 0], 2, -4));
+        let store = Inst::StoreImm { s: Size::Q, imm: -5, base: rip, index: None, off: 8 };
+        let code = vec![0x48, 0xc7, 0x05, 0, 0, 0, 0, 0xfb, 0xff, 0xff, 0xff];
+        assert_eq!(one(false, "x", store), (code, 3, 0));
+        let add = Inst::VFAluMem { op: FOp::Add, double: true, dst: x(1), a: x(2), base: rip, index: None, off: 16 };
+        assert_eq!(one(true, "y", add), (vec![0xc5, 0xeb, 0x58, 0x0d, 0, 0, 0, 0], 4, 12));
+        let add = Inst::FAluMem { op: FOp::Add, double: true, dst: x(9), base: rip, index: None, off: 0 };
+        assert_eq!(one(false, "y", add), (vec![0xf2, 0x44, 0x0f, 0x58, 0x0d, 0, 0, 0, 0], 5, -4));
+        let lea = Inst::Lea { s: Size::Q, dst: r(RAX), base: rip, index: None, disp: 56 };
+        assert_eq!(one(false, "s", lea), (vec![0x48, 0x8d, 0x05, 0, 0, 0, 0], 3, 52));
+        let mut asm = Asm::new(0);
+        let mul =
+            Inst::FAluMem { op: FOp::Mul, double: true, dst: x(1), base: r(RAX), index: Some((r(RCX), 8)), off: 16 };
+        asm.emit(&mul, &frame, None);
+        asm.push(false, R12);
+        asm.push(true, RBX);
+        assert_eq!(asm.code, [0xf2, 0x0f, 0x59, 0x4c, 0xc8, 0x10, 0x41, 0x54, 0x5b]);
+    }
+
+    /// The loads and stores whose base is the address of a symbol, or a
+    /// copy of it, reach the symbol from rip; the `lea` and the copy go
+    /// where nothing else reads them, the marks of the code following the
+    /// instructions. An address with an index keeps its register.
+    #[test]
+    fn symbols_reached_from_rip() {
+        let v = Reg::virt;
+        let rip = Reg::phys(RIP);
+        let load = |dst, base| Inst::Load { s: Size::Q, dst, base, index: None, off: 8 };
+        let origin = |n| ryvex_codegen::srcmap::Origin::Inst(ryvex_ir::Value(n));
+        let insts = vec![
+            Inst::LeaSym { dst: v(0), sym: "a".into() },
+            load(v(1), v(0)),
+            Inst::LeaSym { dst: v(2), sym: "b".into() },
+            Inst::Mov { s: Size::Q, dst: v(3), src: v(2) },
+            Inst::StoreImm { s: Size::D, imm: 1, base: v(3), index: None, off: 0 },
+            Inst::LeaSym { dst: v(4), sym: "c".into() },
+            load(v(5), v(4)),
+            Inst::Load { s: Size::Q, dst: v(6), base: v(4), index: Some((v(5), 8)), off: 0 },
+        ];
+        let marks = vec![(0, origin(0)), (2, origin(1)), (5, origin(2)), (8, origin(3))];
+        let mut blocks = vec![VBlock { insts: insts.clone(), succs: vec![], marks: marks.clone() }];
+        rip_operands(&mut blocks, true);
+        let at = |sym: &str, inst| Inst::Rip { sym: sym.into(), inst: Box::new(inst) };
+        assert_eq!(
+            blocks[0].insts,
+            [
+                at("a", load(v(1), rip)),
+                at("b", Inst::StoreImm { s: Size::D, imm: 1, base: rip, index: None, off: 0 }),
+                Inst::LeaSym { dst: v(4), sym: "c".into() },
+                at("c", load(v(5), rip)),
+                insts[7].clone(),
+            ]
+        );
+        assert_eq!(blocks[0].marks, [(0, origin(0)), (1, origin(1)), (2, origin(2)), (5, origin(3))]);
+        // Mach-O: a store of a constant keeps its address in a register.
+        let mut blocks = vec![VBlock { insts: insts.clone(), succs: vec![], marks }];
+        rip_operands(&mut blocks, false);
+        assert_eq!(blocks[0].insts[1..4], [insts[2].clone(), insts[3].clone(), insts[4].clone()]);
     }
 }

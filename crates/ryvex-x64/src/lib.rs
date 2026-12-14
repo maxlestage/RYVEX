@@ -21,10 +21,13 @@ use std::collections::HashSet;
 pub struct X64;
 
 /// What the allocator may use: values that live across calls go to rbx and
-/// r12 to r15; r10 and r11, xmm14 and xmm15 are kept for values in memory.
-struct Regs;
+/// r12 to r15, and to rbp last in a function without a frame pointer
+/// (`rbp`); r10 and r11, xmm14 and xmm15 are kept for values in memory.
+struct Regs {
+    rbp: bool,
+}
 
-const INT_REGS: [u8; 12] = [RAX, RCX, RDX, RSI, RDI, R8, R9, RBX, R12, R13, R14, R15];
+const INT_REGS: [u8; 13] = [RAX, RCX, RDX, RSI, RDI, R8, R9, RBX, R12, R13, R14, R15, RBP];
 const FLOAT_REGS: [u8; 14] = [16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
 
 impl RegInfo for Regs {
@@ -32,7 +35,8 @@ impl RegInfo for Regs {
 
     fn allocatable(&self, class: Class) -> &[u8] {
         match class {
-            Class::Int => &INT_REGS,
+            Class::Int if self.rbp => &INT_REGS,
+            Class::Int => &INT_REGS[..12],
             Class::Float | Class::Vector | Class::Wide => &FLOAT_REGS,
         }
     }
@@ -86,7 +90,7 @@ pub fn compile_function_among(
     defined: &dyn Fn(&str) -> bool,
     callees: &lower::Callees,
 ) -> Result<CompiledFunction> {
-    Ok(compile_function_unwind(f, defined, callees, &|_| {})?.0)
+    Ok(compile_function_unwind(f, defined, callees, &|_| {}, Os::Linux)?.0)
 }
 
 /// As [`compile_function_in`]; `rewrite` changes the instructions selected
@@ -96,7 +100,7 @@ fn compile_function_with(
     defined: &dyn Fn(&str) -> bool,
     rewrite: &dyn Fn(&mut lower::Lowered),
 ) -> Result<CompiledFunction> {
-    Ok(compile_function_unwind(f, defined, &lower::Callees::default(), rewrite)?.0)
+    Ok(compile_function_unwind(f, defined, &lower::Callees::default(), rewrite, Os::Linux)?.0)
 }
 
 /// As [`compile_function_with`]; also gives what the unwinder of Linux
@@ -105,15 +109,19 @@ fn compile_function_with(
 /// caller at each instruction of the prologue and of the epilogues, its
 /// calls and its landing blocks.
 ///
-/// The frame address (CFA) is rsp + 8 on entry, rsp + 16 after `push rbp`,
-/// then rbp + 16 until `leave`: the body may move rsp as it likes. rbp is
-/// saved at CFA - 16, the other registers below it, from the instruction
-/// after the one that writes each.
+/// With a frame pointer, the frame address (CFA) is rsp + 8 on entry,
+/// rsp + 16 after `push rbp`, then rbp + 16 until `leave`: the body may move
+/// rsp as it likes. rbp is saved at CFA - 16, the other registers below it,
+/// from the instruction after the one that writes each. Without one (see
+/// [`Frame::pointer`]), the CFA is rsp plus 8 for each push and the bytes
+/// rsp goes down by, each register saved where its push put it. `os`: the system the code is for
+/// (Linux, FreeBSD, or macOS).
 fn compile_function_unwind(
     f: &Function,
     defined: &dyn Fn(&str) -> bool,
     callees: &lower::Callees,
     rewrite: &dyn Fn(&mut lower::Lowered),
+    os: Os,
 ) -> Result<(CompiledFunction, Unwind)> {
     // The vectors of 32 bytes: in ymm registers with AVX, else by halves.
     let avx = ryvex_codegen::cpu::current().has(ryvex_codegen::cpu::Features::AVX);
@@ -134,7 +142,12 @@ fn compile_function_unwind(
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower_in(&prepared, defined, callees);
     rewrite(&mut lowered);
-    let alloc = regalloc::allocate(&Regs, &mut lowered.code);
+    rip_operands(&mut lowered.code.blocks, os != Os::Macos);
+    // rbp is the frame pointer on macOS, as clang keeps it there, where it
+    // is asked for (-fno-omit-frame-pointer), and in a function that moves
+    // rsp; elsewhere one more register.
+    let pointer = os == Os::Macos || ryvex_codegen::frame_pointer::current() || f.uses_dynamic_stack();
+    let alloc = regalloc::allocate(&Regs { rbp: !pointer }, &mut lowered.code);
     three_operand_adds(&mut lowered.code.blocks);
     let wide = lowered.code.classes.contains(&Class::Wide);
     if wide || f.params.iter().any(|t| t.is_wide()) {
@@ -145,14 +158,16 @@ fn compile_function_unwind(
     // A function of the Swift convention gives its error back in r12.
     let saved: Vec<u8> = CALLEE_SAVED
         .iter()
+        .chain(&[RBP])
         .copied()
         .filter(|&r| alloc.written & (1 << r) != 0 && !(f.conv == ryvex_ir::Conv::Swift && r == R12))
         .collect();
-    // rbp is aligned to 16: a slot aligned beyond has its address rounded in
-    // the bytes it keeps.
+    // rbp is aligned to 16 (or where it would be): a slot aligned beyond has
+    // its address rounded in the bytes it keeps.
     // The copy of the canary of the stack protector is the first below
     // them, above the other slots.
-    let mut off = -8 * saved.len() as i32;
+    let mut off = -(Frame::saved_size_of(pointer, &saved) as i32);
+    let top = off;
     let slot_places: Vec<_> = lowered.slots.iter().map(|&(size, align)| overalign::place(size, align, 16)).collect();
     let mut slot_offsets = vec![0; slot_places.len()];
     for i in ryvex_codegen::stack_protector::slot_order(&prepared.func, &lowered.slot_values, false) {
@@ -174,11 +189,36 @@ fn compile_function_unwind(
     // memory of its `alloca`s above them: 16 bytes of them at a time.
     let outgoing = if f.uses_dynamic_stack() { lowered.outgoing.next_multiple_of(16) } else { lowered.outgoing };
     let size = ((-off) as u32 + outgoing).next_multiple_of(16);
-    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing };
+    let pushed = if pointer { 0 } else { saved.len() as u32 };
+    let leaf = !lowered
+        .code
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, Inst::CallSym { .. } | Inst::CallReg { .. }));
+    let adjust = without_pointer(size, pushed, (off < top).then_some(off), leaf, true);
+    let bias = adjust as i32 + 8 * pushed as i32 - 8;
+    let frame = Frame { slot_offsets, slot_places, spill_base, saved, size, outgoing, pointer, bias, adjust };
 
     let placement = Placement::of(&mut lowered.code.blocks);
     let (mut asm, mut map, ()) = assemble(&lowered.code.blocks, &placement, &frame, |asm| {
         asm.unwind = Unwind::of(&prepared.func);
+        if !frame.pointer {
+            // Prologue: push the registers to save; sub rsp, adjust.
+            for (i, r) in frame.pushed().enumerate() {
+                asm.push(false, r);
+                let at = asm.code.len() as u32;
+                let cfa = 16 + 8 * i as u32;
+                asm.unwind.cfi.extend([(at, Cfi::DefCfaOffset(cfa)), (at, Cfi::Saved(dwarf(r), cfa))]);
+            }
+            if frame.adjust > 0 {
+                let rsp = regalloc::Reg::phys(RSP);
+                asm.emit(&Inst::AluImm { op: Alu::Sub, s: Size::Q, dst: rsp, imm: frame.adjust as i32 }, &frame, None);
+                let cfa = 8 + 8 * frame.pushed().count() as u32 + frame.adjust;
+                asm.unwind.cfi.push((asm.code.len() as u32, Cfi::DefCfaOffset(cfa)));
+            }
+            return;
+        }
         // Prologue: push rbp; mov rbp, rsp; sub rsp, size; save registers.
         asm.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5]);
         let rbp = dwarf(RBP);
@@ -205,19 +245,25 @@ fn compile_function_unwind(
             asm.unwind.cfi.push((asm.code.len() as u32, Cfi::Saved(dwarf(r), 16 + 8 * (i as u32 + 1))));
         }
     });
-    // The values are in their registers, or in their spill slots below rbp.
+    // The values are in their registers, or in their spill slots below rbp
+    // (or above rsp).
+    let place = |off: i32| {
+        let (base, off) = frame.at(off);
+        (dwarf(base.num()) as u16, off)
+    };
     map.values(&lowered.values, &alloc, |_, at| match at {
         regalloc::Location::Reg(r) => Some(Loc::Reg(dwarf(r) as u16)),
-        regalloc::Location::Slot(k) => Some(Loc::Mem(dwarf(RBP) as u16, frame.offset(FrameRef::Spill(k)))),
+        regalloc::Location::Slot(k) => {
+            let (base, off) = place(frame.offset(FrameRef::Spill(k)));
+            Some(Loc::Mem(base, off))
+        }
     });
     map.frame(Arch::X86_64, &asm.unwind.cfi);
-    // The slots, at their place below rbp, rounded for those aligned beyond
-    // the frame.
-    map.slots(
-        lowered.slot_values.iter().enumerate().map(|(k, &v)| {
-            Slot::new(v, dwarf(RBP) as u16, frame.offset(FrameRef::Slot(k as u32)), &frame.slot_places[k])
-        }),
-    );
+    // The slots, at their place, rounded for those aligned beyond the frame.
+    map.slots(lowered.slot_values.iter().enumerate().map(|(k, &v)| {
+        let (base, off) = place(frame.offset(FrameRef::Slot(k as u32)));
+        Slot::new(v, base, off, &frame.slot_places[k])
+    }));
     map.report(&f.name, asm.code.len());
     // The landing blocks, now that they have their place.
     let mut unwind = std::mem::take(&mut asm.unwind);
@@ -236,6 +282,24 @@ fn compile_function_unwind(
     let (code, relocs, align) = (asm.code, asm.relocs, placement.align());
     let compiled = CompiledFunction { name: f.name.clone(), linkage: f.linkage, code, relocs, align };
     Ok((compiled, unwind))
+}
+
+/// The bytes rsp goes down by after the pushes of the `pushed` registers a
+/// function without a frame pointer saves (see [`Frame::pointer`]): its
+/// frame is `size` bytes below where rbp would be (a multiple of 16, the
+/// outgoing arguments included), which leaves rsp at a multiple of 16 for
+/// its calls. A function that calls nothing (`leaf`) needs only the bytes
+/// down to `lowest` (from where rbp would be: the lowest of its slots and
+/// spills, `None` without any), not a multiple of 16; on Linux
+/// (`red_zone`), none for 128 bytes or less, which System V keeps for it
+/// below rsp, as clang leaves them there.
+fn without_pointer(size: u32, pushed: u32, lowest: Option<i32>, leaf: bool, red_zone: bool) -> u32 {
+    if !leaf {
+        return size + 8 - 8 * pushed;
+    }
+    // rsp after the pushes is 8 * pushed - 8 below where rbp would be.
+    let need = lowest.map_or(0, |low| (8 - 8 * pushed as i32 - low).max(0) as u32);
+    if red_zone && need <= 128 { 0 } else { need }
 }
 
 /// The layout of the code of a function, as this thread compiles it (see
@@ -413,8 +477,9 @@ impl Backend for X64 {
             .functions
             .iter()
             .map(|f| {
-                reuse
-                    .unwinding(f, || compile_function_unwind(f, &|name| defined.contains(name), &callees, &through_got))
+                reuse.unwinding(f, || {
+                    compile_function_unwind(f, &|name| defined.contains(name), &callees, &through_got, Os::Linux)
+                })
             })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
@@ -522,7 +587,10 @@ b4:
     fn the_rules_follow_the_code() {
         let f = ryvex_ir::parse::function(GUARDED).unwrap();
         ryvex_ir::verify::function(&f).unwrap();
-        let (compiled, u) = compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}).unwrap();
+        let (compiled, u) = ryvex_codegen::frame_pointer::with(true, || {
+            compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Linux)
+        })
+        .unwrap();
         let code = &compiled.code;
         // push rbp; mov rbp, rsp.
         assert_eq!(code[..4], [0x55, 0x48, 0x89, 0xe5]);
@@ -582,6 +650,106 @@ b4:
         assert_eq!(u.calls[0], CallSite { start: u.calls[0].start, end: u.calls[0].start + 5, pad: Some(0) });
         assert_eq!(u.personality.as_deref(), Some("__gxx_personality_v0"));
         assert_eq!(u.types, [None]);
+    }
+
+    /// Without a frame pointer (the default but on macOS): the registers to
+    /// keep pushed, each rule right after its push, then `sub rsp`; each
+    /// epilogue `add rsp`, the pops in the other order and `ret`, the frame
+    /// address and the registers given back instruction by instruction; the
+    /// rules of the body come back after a `ret` that does not end the
+    /// function. On macOS, rbp stays the frame pointer.
+    #[test]
+    fn the_rules_follow_the_code_without_a_frame_pointer() {
+        let f = ryvex_ir::parse::function(GUARDED).unwrap();
+        let (compiled, u) =
+            compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Linux).unwrap();
+        let code = &compiled.code;
+        // push reg: 50+r, or 41 50+r for r8 to r15.
+        let pushed = |at: usize, base: u8| match code[at - 1] {
+            op @ 0x50..=0x5f if op & 0xf8 == base => {
+                Some(if at >= 2 && code[at - 2] == 0x41 { 8 } else { 0 } + (op & 7))
+            }
+            _ => None,
+        };
+        let mut rules = u.cfi.iter().peekable();
+        let mut regs = vec![];
+        while let Some(&&(at, Cfi::DefCfaOffset(cfa))) = rules.peek() {
+            let Some(r) = pushed(at as usize, 0x50) else { break };
+            rules.next();
+            assert_eq!(cfa, 16 + 8 * regs.len() as u32);
+            assert_eq!(rules.next(), Some(&(at, Cfi::Saved(dwarf(r), cfa))));
+            regs.push(r);
+        }
+        assert!(regs.len() >= 2 && regs.iter().all(|r| [RBX, RBP, R12, R13, R14, R15].contains(r)), "{regs:?}");
+        // sub rsp, imm8, unless the pushes are enough: rsp a multiple of 16
+        // at the calls.
+        let mut cfa = 8 + 8 * regs.len() as u32;
+        let mut adjust = 0;
+        if let Some(&&(at, Cfi::DefCfaOffset(after))) = rules.peek() {
+            rules.next();
+            adjust = code[at as usize - 1] as u32;
+            assert_eq!(code[at as usize - 4..at as usize - 1], [0x48, 0x83, 0xec]);
+            assert_eq!(after, cfa + adjust);
+            cfa = after;
+        }
+        assert_eq!(cfa % 16, 0, "{:?}", u.cfi);
+        // The epilogues: the last one, which ends the function, keeps no
+        // rules for after it.
+        let mut epilogues = 0;
+        while let Some(&(at, mut rule)) = rules.next() {
+            if rule == Cfi::Remember {
+                rule = rules.next().unwrap().1;
+            }
+            let mut end = at;
+            let mut first = Some((at, rule));
+            if adjust > 0 {
+                // add rsp, adjust
+                assert_eq!(code[at as usize - 4..at as usize], [0x48, 0x83, 0xc4, adjust as u8]);
+                assert_eq!(rule, Cfi::DefCfaOffset(cfa - adjust));
+                first = None;
+            }
+            for (k, &r) in regs.iter().enumerate().rev() {
+                let (at, rule) = first.take().unwrap_or_else(|| *rules.next().unwrap());
+                assert_eq!(pushed(at as usize, 0x58), Some(r), "pop");
+                assert_eq!(rule, Cfi::DefCfaOffset(8 + 8 * k as u32));
+                assert_eq!(rules.next(), Some(&(at, Cfi::Restored(dwarf(r)))));
+                end = at;
+            }
+            assert_eq!(code[end as usize], 0xc3, "ret");
+            if end as usize + 1 < code.len() {
+                assert_eq!(rules.next(), Some(&(end + 1, Cfi::Restore)));
+            }
+            epilogues += 1;
+        }
+        assert_eq!(epilogues, 2, "{:?}", u.cfi);
+        // The frame of macOS: push rbp; mov rbp, rsp.
+        let (mac, _) = compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Macos).unwrap();
+        assert_eq!(mac.code[..4], [0x55, 0x48, 0x89, 0xe5]);
+    }
+
+    /// A function that calls nothing keeps up to 128 bytes below rsp, which
+    /// System V leaves it: no `sub rsp`, no instruction before its body.
+    #[test]
+    fn a_leaf_keeps_its_slots_below_rsp() {
+        let f = ryvex_ir::parse::function(
+            "fn @leaf(i64) -> i64 {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 64, 8
+  store v0, v1
+  v2:i64 = load v1
+  ret v2
+}",
+        )
+        .unwrap();
+        let (compiled, u) =
+            compile_function_unwind(&f, &|_| false, &lower::Callees::default(), &|_| {}, Os::Linux).unwrap();
+        assert!(u.cfi.is_empty(), "{:?}", u.cfi);
+        // lea r, [rsp + disp8] with a negative displacement.
+        let code = &compiled.code;
+        let lea = code.windows(5).position(|w| w[0] & 0xfb == 0x48 && w[1] == 0x8d && w[3] == 0x24).unwrap();
+        assert!((code[lea + 4] as i8) < 0, "{code:x?}");
+        assert_eq!(code.last(), Some(&0xc3));
     }
 
     /// The head of a loop, which its last block jumps back to, starts at a

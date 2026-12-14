@@ -98,10 +98,14 @@ fn write_exe(path: &Path, bytes: &[u8]) {
 
 /// The lines of the instructions of a function that name `symbol`.
 fn lines_naming(f: &ryvex_ir::Function, fl: &ryvex_debug::lines::FunctionLines, symbol: &str) -> Vec<u32> {
+    let names = |v: Value| matches!(f.inst(v), I::Call(s, ..) | I::Addr(s) if s == symbol);
+    // A load from the address of a symbol may be compiled with it (one
+    // instruction, on the line of the load).
+    let loads = |v: Value| matches!(f.inst(v), I::Load(p, ..) if names(*p));
     f.blocks
         .iter()
         .flat_map(|b| &b.insts)
-        .filter(|&&v| matches!(f.inst(v), I::Call(s, ..) | I::Addr(s) if s == symbol))
+        .filter(|&&v| names(v) || loads(v))
         .filter_map(|&v| fl.value_line(v))
         .collect()
 }

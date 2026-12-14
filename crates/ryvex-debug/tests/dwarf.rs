@@ -303,7 +303,11 @@ fn every_backend_maps_its_code() {
             // in order, inside the code.
             let frame = fm.frame.as_ref().unwrap_or_else(|| panic!("{name}: @{}: no frame", f.name));
             assert_eq!(frame.arch, backend.arch(), "{name}: @{}", f.name);
-            assert!(!frame.rules.is_empty(), "{name}: @{}", f.name);
+            // A function that calls has a frame of its own; a leaf may
+            // keep the stack as its caller left it (no rule).
+            let calls =
+                f.insts.iter().any(|i| matches!(i.inst, ryvex_ir::Inst::Call(..) | ryvex_ir::Inst::CallInd(..)));
+            assert!(!calls || !frame.rules.is_empty(), "{name}: @{}", f.name);
             assert!(frame.rules.windows(2).all(|w| w[0].0 <= w[1].0), "{name}: @{}", f.name);
             assert!(frame.rules.iter().all(|r| (r.0 as usize) < code.len()), "{name}: @{}", f.name);
             let places = native::places(f, fm);
@@ -335,13 +339,15 @@ fn executable_with_lines() {
     let sym = |name: &str| symbols.iter().find(|s| s.name == name).unwrap().clone();
     let line = elf::sections(&exe).unwrap().into_iter().find(|s| s.name == ".debug_line").unwrap();
     let rows = decode_lines(elf::section_data(&exe, &line).unwrap()).unwrap();
-    let line_at = |addr: u64| rows.iter().rfind(|r| !r.2 && r.0 <= addr).map(|r| r.1);
     // Each function starts at its `fn` line; its first block at its first
     // instruction that is not an argument.
     for f in &m.functions {
         let (name, fl) = (&f.name, map.function(&f.name).unwrap());
-        assert_eq!(line_at(sym(name).value), Some(fl.line), "@{name}");
-        let after = rows.iter().find(|r| r.0 > sym(name).value).unwrap();
+        // Its first row (a function without prologue has the next at the
+        // same address).
+        let start = rows.iter().position(|r| !r.2 && r.0 == sym(name).value).unwrap();
+        assert_eq!(rows[start].1, fl.line, "@{name}");
+        let after = &rows[start + 1];
         let first = f.blocks[0].insts.iter().find(|&&v| !matches!(f.inst(v), ryvex_ir::Inst::Param(_)));
         let first = first.map_or(fl.term_line(ryvex_ir::Block(0)), |&v| fl.value_line(v));
         assert_eq!(Some(after.1), first, "@{name}");

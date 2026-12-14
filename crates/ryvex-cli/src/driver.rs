@@ -69,10 +69,15 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    unless __attribute__((visibility(\"default\"))) says otherwise
   -fno-common, -fcommon, -ffunction-sections, -fdata-sections,
   -fno-strict-aliasing, -fwrapv, -fno-strict-overflow (RYVEX's IR wraps and has no
-  type-based aliasing), -fno-omit-frame-pointer, -fcf-protection...,
+  type-based aliasing), -fcf-protection...,
   -fstack-clash-protection, -fno-plt, -flto, -fexceptions, -funwind-tables,
   -fdiagnostics-..., -f...-prefix-map=...
                    accepted with no effect (no CET, no LTO)
+  -fno-omit-frame-pointer, -fomit-frame-pointer   x86-64: rbp kept as the frame
+                   pointer of every function, or not, as clang: kept at -O0 on Linux
+                   and FreeBSD, left out otherwise (rbp is one more register), always
+                   kept on macOS and in a function that moves its stack pointer
+                   (alloca, arrays of variable length); no effect on the other targets
   -fno-math-errno, -ffast-math   the functions of mathematics set no errno (the
                    default for Android, macOS and FreeBSD, as with clang): on x86-64
                    from -O1 on, sqrt and sqrtf are the instruction (sqrtsd, vsqrtsd)
@@ -241,6 +246,11 @@ pub struct Line {
     /// `-mstackrealign`: every function of i686 realigns the stack
     /// ([`ryvex_codegen::realign`]); false for the other targets.
     pub stack_realign: bool,
+    /// `-fno-omit-frame-pointer` (`Some(true)`), `-fomit-frame-pointer`
+    /// (`Some(false)`): rbp kept as the frame pointer of every function of
+    /// x86-64 ([`ryvex_codegen::frame_pointer`]), or not; as clang without
+    /// either (see [`Line::keeps_frame_pointer`]).
+    pub frame_pointer: Option<bool>,
     /// `-mthumb` (and not `-marm` after it): the code of ARMv7 is Thumb-2
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
     /// `thumbv7...` does not ask for it, as clang's driver has it.
@@ -277,6 +287,14 @@ impl Output {
 }
 
 impl Line {
+    /// Whether rbp is the frame pointer of every function of x86-64: as
+    /// `-fno-omit-frame-pointer` and `-fomit-frame-pointer` say, the last
+    /// one counting; without them as clang, at `-O0` on Linux and FreeBSD
+    /// (`"frame-pointer"="all"` in its IR), not on Windows nor from `-O1` on.
+    pub fn keeps_frame_pointer(&self) -> bool {
+        self.frame_pointer.unwrap_or(self.opts.opt == ryvex_opt::Level::O0 && self.opts.target().os != Os::Windows)
+    }
+
     pub fn sources(&self) -> impl Iterator<Item = &Source> {
         self.inputs.iter().filter_map(|i| match i {
             Input::C(s) => Some(s),
@@ -538,8 +556,6 @@ const NO_EFFECT_F: &[&str] = &[
     "no-wrapv",
     "strict-overflow",
     "no-strict-overflow",
-    "omit-frame-pointer",
-    "no-omit-frame-pointer",
     "exceptions",
     "no-exceptions",
     "asynchronous-unwind-tables",
@@ -634,6 +650,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         sysroot: None,
         cpu: Features::BASELINE,
         stack_realign: false,
+        frame_pointer: None,
         thumb: false,
         mingw: false,
         mingw_root: None,
@@ -843,6 +860,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 line.inputs.push(Input::Link(format!("-l{lib}")));
             }
             _ if a.starts_with("-mtune=") || a.starts_with("-mcpu=") => {}
+            "-fno-omit-frame-pointer" => line.frame_pointer = Some(true),
+            "-fomit-frame-pointer" => line.frame_pointer = Some(false),
             "-mstackrealign" => line.stack_realign = true,
             "-mno-stackrealign" => line.stack_realign = false,
             "-mthumb" => thumb = true,

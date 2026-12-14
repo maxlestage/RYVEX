@@ -498,6 +498,26 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         sret: None,
         wide: false,
     };
+    // A comparison of integers that only branches read is made again by
+    // each, in whatever block: `cmp` and `jcc`, which the processor fuses,
+    // rather than `setcc`, `movzx`, then `test` and `jcc` at each branch
+    // (the test of a loop rotated, read at its head and at its end).
+    let mut branches = vec![0u32; f.insts.len()];
+    for &b in &p.order {
+        if let Term::Br(c, ..) = f.block(b).term {
+            branches[c.index()] += 1;
+        }
+    }
+    for &b in &p.order {
+        for &c in &f.block(b).insts {
+            if let I::Icmp(..) = f.inst(c)
+                && branches[c.index()] > 0
+                && branches[c.index()] == p.uses[c.index()]
+            {
+                l.fused[c.index()] = true;
+            }
+        }
+    }
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = Marks::of(b);
         if bi == 0 {
@@ -539,14 +559,14 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 }
             }
         }
-        // With AVX, a load of a float read once, by an operation of floats
-        // of the block after it, is the memory operand of that operation
-        // (`vaddsd d, a, [mem]`), when nothing between them touches memory.
-        if l.has(Features::AVX) {
-            for (k, &v) in data.insts.iter().enumerate() {
-                if let Some(x) = l.foldable_load(v, &data.insts[..k]) {
-                    l.fused[x.index()] = true;
-                }
+        // A load of a float read once, by an operation of floats of the
+        // block after it, is the memory operand of that operation (`vaddsd
+        // d, a, [mem]` with AVX, `addsd d, [mem]` after the copy of `a`
+        // without: the scalar operations of SSE do not want their operand
+        // aligned), when nothing between them touches memory.
+        for (k, &v) in data.insts.iter().enumerate() {
+            if let Some(x) = l.foldable_load(v, &data.insts[..k]) {
+                l.fused[x.index()] = true;
             }
         }
         // A comparison of floats read only by a choice of floats of the
@@ -738,6 +758,42 @@ impl Lower<'_> {
             return (base, Some((index, scale)));
         }
         (self.reg(a), None)
+    }
+
+    /// Whether the code of `x` leaves the flags: a copy, an extension or a
+    /// truncation of an integer (`mov`, `movzx`, `movsx`), or no code.
+    fn keeps_flags(&self, x: Value) -> bool {
+        let f = &self.p.func;
+        let int = |y: Value| f.ty(y).is_some_and(|t| t.is_int() || t == Type::Ptr);
+        match *f.inst(x) {
+            I::Nop | I::Debug(..) => true,
+            I::Cast(CastOp::Zext | CastOp::Sext | CastOp::Trunc | CastOp::Bitcast, y) | I::Copy(y) => int(x) && int(y),
+            _ => false,
+        }
+    }
+
+    /// The comparison `c` is the zero extension of, as C makes the
+    /// `int` of `a < b` that `if` reads; `c` itself if none.
+    fn extended(&self, mut c: Value) -> Value {
+        let f = &self.p.func;
+        while let I::Cast(CastOp::Zext, x) = *f.inst(c)
+            && matches!(f.inst(x), I::Icmp(..) | I::Fcmp(..) | I::Cast(CastOp::Zext, _))
+        {
+            c = x;
+        }
+        c
+    }
+
+    /// Whether `a` is the address of a symbol, or a copy of one.
+    fn symbol(&self, mut a: Value) -> bool {
+        let f = &self.p.func;
+        loop {
+            match *f.inst(a) {
+                I::Addr(_) => return true,
+                I::Cast(CastOp::Bitcast, x) | I::Copy(x) if f.ty(x) == Some(Type::Ptr) => a = x,
+                _ => return false,
+            }
+        }
     }
 
     /// Whether `x` is a phi that `v` is one of the incoming values of.
@@ -1278,7 +1334,11 @@ impl Lower<'_> {
             if folded {
                 let I::Load(at, off) = *self.p.func.inst(b) else { unreachable!() };
                 let (base, index) = self.address(at);
-                return self.e(Inst::VFAluMem { op: fop, double, dst: d, a: ra, base, index, off });
+                if self.has(Features::AVX) {
+                    return self.e(Inst::VFAluMem { op: fop, double, dst: d, a: ra, base, index, off });
+                }
+                self.e(Inst::MovF { dst: d, src: ra });
+                return self.e(Inst::FAluMem { op: fop, double, dst: d, base, index, off });
             }
             let rb = self.reg(b);
             if self.has(Features::AVX) {
@@ -1305,6 +1365,16 @@ impl Lower<'_> {
             let I::Iconst(k) = *self.p.func.inst(k) else { unreachable!() };
             let (base, index) = (self.reg(base), self.reg(x));
             self.e(Inst::Lea { s, dst: d, base, index: Some((index, 1 << k)), disp: 0 });
+            return;
+        }
+        // The address of a symbol plus a constant: a `lea`, which reaches
+        // the symbol from rip (see [`crate::inst::rip_operands`]).
+        if op == BinOp::Add
+            && s == Size::Q
+            && self.symbol(a)
+            && let Some(disp) = self.imm(b, s)
+        {
+            self.e(Inst::Lea { s, dst: d, base: ra, index: None, disp });
             return;
         }
         if let Some(alu) = alu {
@@ -1703,6 +1773,28 @@ impl Lower<'_> {
                         }
                         _ => unreachable!(),
                     }
+                } else if let insts = &f.block(b).insts
+                    && let c = self.extended(c)
+                    && let Some(k) = insts.iter().rposition(|&x| x == c)
+                    && insts[k + 1..].iter().all(|&x| self.keeps_flags(x))
+                    && let Some(cc) = match *f.inst(c) {
+                        // Made in the block (or the comparison it extends),
+                        // and read elsewhere too, with
+                        // only copies and extensions after it: the flags of
+                        // its `cmp` are still there (`setcc` and `movzx`
+                        // leave them, as do those and what the allocator
+                        // puts before the jump), or those of the `and` or
+                        // `or` of a comparison of floats of equality, zero
+                        // where it is false.
+                        I::Icmp(cond, ..) => Some(icc(cond)),
+                        I::Fcmp(cond @ (FCond::Gt | FCond::Ge | FCond::Lt | FCond::Le), ..) => {
+                            Some(if matches!(cond, FCond::Gt | FCond::Lt) { Cc::A } else { Cc::Ae })
+                        }
+                        I::Fcmp(FCond::Eq | FCond::Ne, ..) => Some(Cc::Ne),
+                        _ => None,
+                    }
+                {
+                    cc
                 } else {
                     let r = self.reg(c);
                     self.e(Inst::Test { s: op_size(self.ty(c)), a: r, b: r });

@@ -106,7 +106,7 @@ machines that reach it: listen on an address only they reach.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 4;
+pub const PROTOCOL: u16 = 5;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.
@@ -212,6 +212,9 @@ pub struct Request {
     /// Whether the code of ARMv7 is Thumb-2 ([`ryvex_codegen::thumb`],
     /// `-mthumb`).
     pub thumb: bool,
+    /// Whether rbp is the frame pointer of every function of x86-64
+    /// ([`ryvex_codegen::frame_pointer`], `-fno-omit-frame-pointer`).
+    pub frame_pointer: bool,
     /// The backend whose keys the client computed.
     pub backend: String,
     /// The module, in the binary form.
@@ -229,6 +232,7 @@ impl Request {
         w.str(&self.cpu);
         w.bool(self.realign);
         w.bool(self.thumb);
+        w.bool(self.frame_pointer);
         w.str(&self.backend);
         w.raw(&self.module);
         w.uint(self.names.len() as u64);
@@ -247,6 +251,7 @@ impl Request {
         let cpu = r.str().map_err(bad)?;
         let realign = r.bool().map_err(bad)?;
         let thumb = r.bool().map_err(bad)?;
+        let frame_pointer = r.bool().map_err(bad)?;
         let backend = r.str().map_err(bad)?;
         let module = r.raw().map_err(bad)?.to_vec();
         let n = r.count().map_err(bad)?;
@@ -254,7 +259,7 @@ impl Request {
         if !r.at_end() {
             return Err("a damaged request (bytes after its end)".into());
         }
-        Ok(Request { fingerprint, target, level, cpu, realign, thumb, backend, module, names })
+        Ok(Request { fingerprint, target, level, cpu, realign, thumb, frame_pointer, backend, module, names })
     }
 }
 
@@ -477,6 +482,8 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
     let _realign = ryvex_codegen::realign::scoped(req.realign);
     // And the instruction set of ARMv7 (the keys have it too).
     let _thumb = ryvex_codegen::thumb::scoped(req.thumb);
+    // And the frame pointer of x86-64 (the keys have it too).
+    let _frame = ryvex_codegen::frame_pointer::scoped(req.frame_pointer);
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
     ryvex_ir::verify::module(&m).map_err(|e| format!("the module of the request: {e}"))?;
     let names: HashSet<String> = req.names.iter().cloned().collect();
@@ -912,6 +919,7 @@ impl Client {
         let cpu = &cpu;
         let realign = ryvex_codegen::realign::current();
         let thumb = ryvex_codegen::thumb::current();
+        let frame_pointer = ryvex_codegen::frame_pointer::current();
         let results: Vec<(WorkerReport, Vec<Compiled>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = addresses
                 .iter()
@@ -928,6 +936,7 @@ impl Client {
                             cpu: cpu.clone(),
                             realign,
                             thumb,
+                            frame_pointer,
                             backend: backend.to_string(),
                             module: binary::module(&prune(module, batch)),
                             names: batch.iter().map(|&i| module.functions[i].name.clone()).collect(),
@@ -1085,6 +1094,7 @@ b0:
             cpu: "baseline".into(),
             realign: false,
             thumb: false,
+            frame_pointer: false,
             backend: backend.into(),
             module: binary::module(&prune(m, chosen)),
             names: chosen.iter().map(|&i| m.functions[i].name.clone()).collect(),

@@ -185,6 +185,12 @@ Options of build:
                    --help says), or not; without them, as LLVM IR asks (the attribute
                    \"stackrealign\" of one of its functions, as clang -mstackrealign
                    writes it). Accepted with no effect for the other targets
+  -fno-omit-frame-pointer, -fomit-frame-pointer
+                   x86-64: rbp kept as the frame pointer of every function, or not (as
+                   ryvex cc --help says); without them, as LLVM IR asks (the attribute
+                   \"frame-pointer\"=\"all\" of one of its functions, as clang writes
+                   it at -O0 on Linux), else not. Accepted with no effect for the other
+                   targets
   -mthumb, -marm   armv7: the code in Thumb-2 or in A32; without them, as LLVM IR
                    says (\"+thumb-mode\" in the \"target-features\" of its functions, or
                    a thumbv7 triple, as clang -mthumb writes them), else A32. Accepted
@@ -745,11 +751,16 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut realign_option: Option<bool> = None;
     // -mthumb, -marm: Thumb-2 or A32 on ARMv7.
     let mut thumb_option: Option<bool> = None;
+    // -fno-omit-frame-pointer, -fomit-frame-pointer: rbp as the frame
+    // pointer on x86-64.
+    let mut frame_option: Option<bool> = None;
     while !args.is_empty() {
         let a = args.remove(0);
         match a.as_str() {
             "-mstackrealign" => realign_option = Some(true),
             "-mno-stackrealign" => realign_option = Some(false),
+            "-fno-omit-frame-pointer" => frame_option = Some(true),
+            "-fomit-frame-pointer" => frame_option = Some(false),
             "-mthumb" => thumb_option = Some(true),
             "-marm" => thumb_option = Some(false),
             _ if a.starts_with("-march=") || ryvex_codegen::cpu::Features::BASELINE.option(&a).is_some() => {
@@ -817,6 +828,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let mut realign = realign_option.unwrap_or(false);
     // Thumb-2 on ARMv7: as the options say, else as LLVM IR says.
     let mut thumb = thumb_option.unwrap_or(false);
+    // The frame pointer of x86-64: as the options say, else as LLVM IR
+    // asks ("frame-pointer"="all").
+    let mut frame_pointer = frame_option.unwrap_or(false);
     let mut m = if file.ends_with(".wasm") && arch != ryvex_codegen::Arch::Wasm32 {
         read_wasm(file, &wasm_program_options(object, arch, os))?
     } else if is_llvm(file) {
@@ -831,6 +845,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         if thumb_option.is_none() {
             thumb = imported.thumb;
         }
+        if frame_option.is_none() {
+            frame_pointer = imported.frame_pointer;
+        }
         imported.module
     } else {
         read_for(file, target)?
@@ -838,6 +855,7 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     let _cpu = ryvex_codegen::cpu::scoped(cpu);
     let _realign = ryvex_codegen::realign::scoped(realign && arch == ryvex_codegen::Arch::I686);
     let _thumb = ryvex_codegen::thumb::scoped(thumb && arch == ryvex_codegen::Arch::Armv7);
+    let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && arch == ryvex_codegen::Arch::X86_64);
     // With a cache that outlives the command, the work of earlier builds on
     // the same functions is reused (see `incremental`).
     let mut incremental = crate::incremental::Incremental::start(

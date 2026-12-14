@@ -196,8 +196,9 @@ fn swift_convention_is_refused() {
     assert!(darwin::compile_executable(&m).is_err());
 }
 
-/// The address of a symbol the module defines is computed (`lea`); the
-/// address of any other is read from the global offset table (`mov`).
+/// A symbol the module defines is reached from rip by the instructions
+/// that read or write it (`mov rax, [rip + here]`); the address of any
+/// other is read from the global offset table (`mov`).
 #[test]
 fn addresses_of_symbols_of_other_images() {
     let m = parse::module(
@@ -233,23 +234,25 @@ b0:
             (r.kind, r.symbol.as_str(), f.code[at - 2], r.addend)
         })
         .collect();
-    const LEA: u8 = 0x8d;
     const MOV: u8 = 0x8b;
+    const STORE: u8 = 0x89;
     use RelocKind::*;
     assert_eq!(
         found,
         [
-            (PcRel32, "here", LEA, -4),
             (GotPcRel32, "environ", MOV, -4),
-            (PcRel32, "both", LEA, -4),
-            (GotPcRel32, "puts", MOV, -4)
+            (GotPcRel32, "puts", MOV, -4),
+            (PcRel32, "here", MOV, -4),
+            (PcRel32, "both", STORE, -4)
         ]
     );
-    // On Linux every address is computed; the linker copies the variables
-    // of libraries into the executable.
+    // On Linux every symbol is reached from rip; the linker copies the
+    // variables of libraries into the executable.
     let linux = X64.compile(&m).unwrap();
     let linux = function(&linux, "both");
-    assert!(linux.relocs.iter().all(|r| r.kind == PcRel32 && linux.code[r.offset as usize - 2] == LEA));
+    assert!(
+        linux.relocs.iter().all(|r| r.kind == PcRel32 && [MOV, STORE].contains(&linux.code[r.offset as usize - 2]))
+    );
     // The Mach-O object: X86_64_RELOC_GOT_LOAD for the two, X86_64_RELOC_SIGNED
     // for the others.
     let info = macho::read(&ryvex_codegen::write_object(&obj).unwrap()).unwrap();

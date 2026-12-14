@@ -776,7 +776,8 @@ fn c_and_ryvex_call_each_other_in_a_windows_program() {
 #[test]
 fn registers_kept_by_calls_are_used_and_saved() {
     let (m, _) = abi_test();
-    let obj = windows_object(&m);
+    // First with the frame pointer (-fno-omit-frame-pointer).
+    let obj = ryvex_codegen::frame_pointer::with(true, || windows_object(&m));
     let code = |name: &str| &obj.functions.iter().find(|f| f.name == name).unwrap().code;
     let keep = code("keep");
     assert_eq!(&keep[..4], [0x55, 0x48, 0x89, 0xe5], "push rbp; mov rbp, rsp");
@@ -830,6 +831,50 @@ fn registers_kept_by_calls_are_used_and_saved() {
     let linux = X64.compile(&m).unwrap();
     let keep = &linux.functions.iter().find(|f| f.name == "keep").unwrap().code;
     assert!(!keep.windows(2).any(|w| w == [0x0f, 0x29]));
+
+    // Without it, as clang: push r (50+r, 41 50+r) for the general ones,
+    // rbp one of them, then `sub rsp`, then movaps [rsp + n], xmm.
+    let obj = windows_object(&m);
+    let keep = &obj.functions.iter().find(|f| f.name == "keep").unwrap().code;
+    let (mut at, mut general) = (0, vec![]);
+    loop {
+        let rex = usize::from(keep[at] == 0x41);
+        if keep[at + rex] & 0xf8 != 0x50 {
+            break;
+        }
+        general.push(8 * rex as u8 + (keep[at + rex] & 7));
+        at += rex + 1;
+    }
+    assert_eq!(general, [3, 6, 7, 12, 13, 14, 15, 5], "rbx, rsi, rdi, r12 to r15, rbp");
+    assert!(matches!(keep[at..at + 3], [0x48, 0x83 | 0x81, 0xec]), "sub rsp, imm");
+    // UWOP_ALLOC_SMALL, or UWOP_ALLOC_LARGE and its size.
+    let frame_codes = if keep[at + 1] == 0x83 { 1 } else { 2 };
+    at += if keep[at + 1] == 0x81 { 7 } else { 4 };
+    let mut vector = vec![];
+    loop {
+        let rex = usize::from(keep[at] == 0x44);
+        if keep[at + rex..at + rex + 2] != [0x0f, 0x29] {
+            break;
+        }
+        let (modrm, sib) = (keep[at + rex + 2], keep[at + rex + 3]);
+        let (short, long) = (modrm & 0xc7 == 0x44, modrm & 0xc7 == 0x84);
+        assert!((short || long) && sib == 0x24, "relative to rsp");
+        let off = if short {
+            keep[at + rex + 4] as i8 as i32
+        } else {
+            i32::from_le_bytes(keep[at + rex + 4..at + rex + 8].try_into().unwrap())
+        };
+        assert_eq!(off % 16, 0, "movaps wants an address that is a multiple of 16");
+        vector.push(8 * rex as u8 + ((modrm >> 3) & 7));
+        at += rex + if short { 5 } else { 8 };
+    }
+    assert_eq!(vector, (6..16).collect::<Vec<u8>>(), "xmm6 to xmm15");
+    let info = &obj.data.iter().find(|d| d.name == ".xdata$keep").expect("unwinding information").bytes;
+    assert_eq!((info[0], info[1] as usize, info[3]), (1, at, 0), "version 1, the prologue, no frame register");
+    assert_eq!(info[2] as usize, general.len() + frame_codes + 2 * 10);
+    let codes = &info[4..4 + 2 * info[2] as usize];
+    assert_eq!(codes[codes.len() - 2..], [0x01, 0x30], "the first code: at 1, push (0) of rbx (3)");
+    assert_eq!(keep[keep.len() - 2..], [0x5b, 0xc3], "pop rbx; ret: an end Windows recognizes");
 }
 
 // ---------------------------------------------------------------------------
@@ -1513,7 +1558,8 @@ int entry(int a) { return external(a) + helper(counter); }
             assert!(unwind.contains(wanted), "no {wanted:?} in:\n{unwind}");
         }
     }
-    assert!(ours_unwind.contains("0x01: PUSH_NONVOL reg=RBP"), "{ours_unwind}");
+    // Neither keeps a frame pointer.
+    assert!(!ours_unwind.contains("reg=RBP") && !theirs_unwind.contains("reg=RBP"), "{ours_unwind}");
 
     // A disassembler finds the functions and their relocations.
     let listing = run(Command::new("llvm-objdump").args(["-d", "-r"]).arg(&ours));

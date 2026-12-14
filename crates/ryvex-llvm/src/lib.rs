@@ -156,6 +156,9 @@ pub struct Imported {
     pub stack_realign: bool,
     /// For ARMv7: whether the module is Thumb-2 code ([`thumb_mode`]).
     pub thumb: bool,
+    /// Whether a function the module defines asks for a frame pointer
+    /// ([`frame_pointer`]).
+    pub frame_pointer: bool,
 }
 
 /// Translates a module of LLVM IR into the RYVEX IR, for `target` on Linux.
@@ -177,7 +180,14 @@ pub fn translate_for(module: &llvm::Module, target: Target) -> Result<Imported, 
     let cpu = if target.arch == Arch::X86_64 { cpu_features(module) } else { ryvex_codegen::cpu::Features::BASELINE };
     let t = ryvex_codegen::cpu::with(cpu, || translate::module(module, target))?;
     let thumb = target.arch == Arch::Armv7 && thumb_mode(module);
-    Ok(Imported { module: t.module, variadic: t.variadic, cpu, stack_realign: stack_realign(module), thumb })
+    Ok(Imported {
+        module: t.module,
+        variadic: t.variadic,
+        cpu,
+        stack_realign: stack_realign(module),
+        thumb,
+        frame_pointer: frame_pointer(module),
+    })
 }
 
 /// Whether the module of ARMv7 is Thumb-2 code, as clang `-mthumb` writes
@@ -215,6 +225,18 @@ pub fn thumb_mode(module: &llvm::Module) -> bool {
 /// did not ask.
 pub fn stack_realign(module: &llvm::Module) -> bool {
     module.functions.iter().any(|f| !f.is_declaration() && f.string_attr(module, "stackrealign").is_some())
+}
+
+/// Whether a function the module defines has the attribute
+/// `"frame-pointer"="all"` (or `"non-leaf"`), which clang writes at `-O0` on
+/// Linux and with `-fno-omit-frame-pointer`: the code of the module is then
+/// made with a frame pointer in every function
+/// ([`ryvex_codegen::frame_pointer`], which the backend of x86-64 reads).
+pub fn frame_pointer(module: &llvm::Module) -> bool {
+    module
+        .functions
+        .iter()
+        .any(|f| !f.is_declaration() && matches!(f.string_attr(module, "frame-pointer"), Some("all" | "non-leaf")))
 }
 
 /// The extensions of x86-64 that the code of every function the module

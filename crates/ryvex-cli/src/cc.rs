@@ -291,6 +291,8 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(opts.opt as u8)?);
     // The stack realigned by every function of i686 (-mstackrealign).
     let _realign = ryvex_codegen::realign::scoped(line.stack_realign);
+    // rbp as the frame pointer of x86-64 (-fno-omit-frame-pointer, -O0).
+    let _frame = ryvex_codegen::frame_pointer::scoped(line.keeps_frame_pointer());
     // Thumb-2 for ARMv7 (-mthumb).
     let _thumb = ryvex_codegen::thumb::scoped(line.thumb);
     let last = sources.len() - 1;

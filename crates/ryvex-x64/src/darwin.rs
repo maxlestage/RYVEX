@@ -36,15 +36,21 @@ pub fn compile(module: &Module) -> Result<Object> {
         .iter()
         .map(|f| {
             reuse.unwinding(f, || {
-                compile_function_unwind(f, &|name| defined.contains(name), &callees, &|lowered| {
-                    for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
-                        if let Inst::LeaSym { dst, sym } = inst
-                            && !defined.contains(sym.as_str())
-                        {
-                            *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+                compile_function_unwind(
+                    f,
+                    &|name| defined.contains(name),
+                    &callees,
+                    &|lowered| {
+                        for inst in lowered.code.blocks.iter_mut().flat_map(|b| &mut b.insts) {
+                            if let Inst::LeaSym { dst, sym } = inst
+                                && !defined.contains(sym.as_str())
+                            {
+                                *inst = Inst::LoadGot { dst: *dst, sym: std::mem::take(sym) };
+                            }
                         }
-                    }
-                })
+                    },
+                    Os::Macos,
+                )
             })
         })
         .collect::<Result<Vec<_>>>()?
