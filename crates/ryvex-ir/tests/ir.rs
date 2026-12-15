@@ -850,6 +850,145 @@ b2:
     }
 }
 
+/// Edge values of the roundings: zeros, halves, the last fractions below
+/// `2^52` (`2^23` for `f32`), large integers, infinities, NaN.
+fn rounding_values(lane: Lane) -> Vec<u64> {
+    if lane == Lane::F32 {
+        [
+            0.0f32,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            0.49999997,
+            -0.7,
+            8388607.5,
+            -4194304.5,
+            1e30,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ]
+        .iter()
+        .map(|x| x.to_bits() as u64)
+        .collect()
+    } else {
+        [
+            0.0f64,
+            -0.0,
+            0.5,
+            -0.5,
+            1.5,
+            -2.5,
+            0.49999999999999994,
+            -4503599627370495.5,
+            2251799813685248.5,
+            -1e300,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ]
+        .iter()
+        .map(|x| x.to_bits())
+        .collect()
+    }
+}
+
+/// The roundings of floats, of vectors of 16 and 32 bytes: the text and
+/// the binary form keep them, the interpreter computes each lane as the
+/// scalar operation does, and so do the vectors computed lane by lane
+/// ([`vector::scalarize`], [`vector::expand`]) and by halves
+/// ([`vector::split`]). The verifier wants floats.
+#[test]
+fn roundings_of_floats_and_vectors() {
+    let mut f = Function::new("main", vec![], Some(Type::I64));
+    let b = f.add_block();
+    let mut insts = vec![];
+    let mut add = |f: &mut Function, inst: Inst, ty: Option<Type>| {
+        let v = f.add_inst(inst, ty);
+        insts.push(v);
+        v
+    };
+    let mut want_bytes: Vec<u8> = vec![];
+    let slot = add(&mut f, Inst::Slot { size: 4096, align: 32 }, Some(Type::Ptr));
+    let mut off = 0;
+    for ty in [Type::Vector(Lane::F64), Type::Vector(Lane::F32), Type::Wide(Lane::F64), Type::Wide(Lane::F32)] {
+        let lane = ty.lane().unwrap();
+        let values = rounding_values(lane);
+        for chunk in values.chunks(ty.lanes() as usize) {
+            let mut lanes = chunk.to_vec();
+            lanes.resize(ty.lanes() as usize, 0);
+            let x = add(&mut f, vector::constant(lane, lanes.iter().copied()), Some(ty));
+            for op in UnOp::ROUNDINGS {
+                let r = add(&mut f, Inst::Unary(op, x), Some(ty));
+                add(&mut f, Inst::Store(r, slot, off), None);
+                off += ty.bytes() as i32;
+                for &bits in &lanes {
+                    let lt = lane.ty();
+                    let (v, w) = if lane == Lane::F32 {
+                        ((op.round(lt, f32::from_bits(bits as u32) as f64) as f32).to_bits() as u64, 4)
+                    } else {
+                        (op.round(lt, f64::from_bits(bits)).to_bits(), 8)
+                    };
+                    want_bytes.extend_from_slice(&v.to_le_bytes()[..w]);
+                }
+            }
+        }
+    }
+    // A sum of the words written, each times a power of 3.
+    let mut h = add(&mut f, Inst::Iconst(0), Some(Type::I64));
+    let three = add(&mut f, Inst::Iconst(3), Some(Type::I64));
+    for k in 0..off / 8 {
+        let x = add(&mut f, Inst::Load(slot, k * 8), Some(Type::I64));
+        let m = add(&mut f, Inst::Bin(BinOp::Mul, h, three), Some(Type::I64));
+        h = add(&mut f, Inst::Bin(BinOp::Add, m, x), Some(Type::I64));
+    }
+    f.block_mut(b).insts = insts;
+    f.block_mut(b).term = Term::Ret(Some(h));
+    let want = want_bytes
+        .chunks(8)
+        .fold(0u64, |h, w| h.wrapping_mul(3).wrapping_add(u64::from_le_bytes(w.try_into().unwrap())));
+    let m = Module { functions: vec![f], data: vec![] };
+    verify::module(&m).unwrap();
+    let text = m.to_string();
+    for op in ["ffloor", "fceil", "ftrunc", "fnearest", "fround"] {
+        assert!(text.contains(&format!(":f64x4 = {op} v")), "{text}");
+    }
+    let again = parse::module(&text).unwrap();
+    assert_eq!(again.to_string(), text);
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap().to_string(), text);
+    let run = |m: &Module| interp::run(m, "main", &[], 1_000_000).unwrap().code as u64;
+    assert_eq!(run(&m), want);
+    let mut expanded = m.clone();
+    vector::expand(&mut expanded.functions[0], &|_, _, _| false);
+    verify::module(&expanded).unwrap();
+    assert!(!expanded.to_string().contains("x4 = ffloor"), "{expanded}");
+    assert_eq!(run(&expanded), want);
+    let mut halves = m.clone();
+    halves.functions[0] = vector::split(&m.functions[0], "a test").unwrap();
+    verify::module(&halves).unwrap();
+    assert_eq!(run(&halves), want);
+    let mut scalar = m.clone();
+    scalar.functions[0] = vector::scalarize(&m.functions[0]).unwrap();
+    verify::module(&scalar).unwrap();
+    assert!(!vector::has_vectors(&scalar.functions[0]));
+    assert_eq!(run(&scalar), want);
+    // Floats only: of integers, of vectors of integers, of other types.
+    let bad = [
+        "fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = ffloor v0\n  ret v1\n}",
+        "fn @f(i32x4) -> i32x4 {\nb0:\n  v0:i32x4 = param 0\n  v1:i32x4 = fround v0\n  ret v1\n}",
+        "fn @f(f64) -> f32 {\nb0:\n  v0:f64 = param 0\n  v1:f32 = fceil v0\n  ret v1\n}",
+        "fn @f(f64x2) -> f64x2 {\nb0:\n  v0:f64x2 = param 0\n  v1:f64x2 = fsqrt v0\n  ret v1\n}",
+    ];
+    for text in bad {
+        let f = parse::function(text).unwrap();
+        let err = verify::function(&f).unwrap_err().message;
+        assert!(err.contains("bad unary operation"), "{err:?}");
+    }
+}
+
 /// The type tags of loads and stores: the text and the binary form keep
 /// them, a tag counts only on an access of its type, and two tags keep
 /// apart two scalars, or two members of one structure at other bytes.

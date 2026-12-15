@@ -1517,16 +1517,38 @@ impl Parser {
                 self.declare_function(&name, &name, f.clone(), loc)?;
                 return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
             }
-            // The square roots, with their prototype of <math.h>: the
-            // optimizer computes them in place (see [`crate::sqrt`]).
-            let t = match base {
-                "sqrt" => Some(DOUBLE),
-                "sqrtf" => Some(Type::Float),
-                "sqrtl" => Some(Type::Double(true)),
-                _ => None,
+            // The square roots, the roundings, `copysign`, `fmin` and
+            // `fmax`, with their prototype of <math.h>: computed in place
+            // (see [`crate::sqrt`] and [`crate::rounding`]).
+            let math = |f: &str| {
+                matches!(
+                    f,
+                    "sqrt"
+                        | "floor"
+                        | "ceil"
+                        | "trunc"
+                        | "rint"
+                        | "nearbyint"
+                        | "round"
+                        | "roundeven"
+                        | "copysign"
+                        | "fmin"
+                        | "fmax"
+                )
+            };
+            let t = if math(base) {
+                Some(DOUBLE)
+            } else if base.strip_suffix('f').is_some_and(math) {
+                Some(Type::Float)
+            } else if base.strip_suffix('l').is_some_and(math) {
+                Some(Type::Double(true))
+            } else {
+                None
             };
             if let Some(t) = t {
-                let f = Rc::new(FuncType { ret: t.clone(), params: vec![t], variadic: false, prototyped: true });
+                let two = ["copysign", "fmin", "fmax"].iter().any(|f| base.starts_with(f));
+                let params = if two { vec![t.clone(), t.clone()] } else { vec![t.clone()] };
+                let f = Rc::new(FuncType { ret: t, params, variadic: false, prototyped: true });
                 let name: Rc<str> = base.into();
                 self.declare_function(&name, &name, f.clone(), loc)?;
                 return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));

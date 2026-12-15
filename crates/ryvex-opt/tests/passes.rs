@@ -2307,3 +2307,94 @@ b0:
     assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::Shl | BinOp::LShr, _, k) if param(k))), 2, "{f}");
     assert_eq!(count(f, |i| matches!(i, Inst::Bin(BinOp::AShr, _, k) if !param(k))), 1, "{f}");
 }
+
+/// The roundings of constants are computed (but of a NaN), those of
+/// integers already (another rounding, a conversion from an integer) are
+/// dropped, and a vector constant rounded is the constant of its lanes
+/// rounded.
+#[test]
+fn fold_computes_and_drops_roundings() {
+    let m = apply(
+        "export fn @f(i64, f64) -> f64 {
+b0:
+  v0:i64 = param 0
+  v1:f64 = param 1
+  v2:f64 = sitofp v0
+  v3:f64 = ffloor v2
+  v4:f64 = fceil v1
+  v5:f64 = ftrunc v4
+  v6:f64 = fadd v3, v5
+  v7:f64 = fconst -0.5
+  v8:f64 = fceil v7
+  v9:f64 = fround v7
+  v10:f64 = fnearest v7
+  v11:f64 = fsub v6, v8
+  v12:f64 = fadd v11, v9
+  v13:f64 = fadd v12, v10
+  v14:f32x4 = vconst [-0.5, 1.5, 2.5, -2.5]
+  v15:f32x4 = fnearest v14
+  v16:f32x4 = fround v14
+  v17:f32x4 = vfadd v15, v16
+  v18:f32 = vextract v17, 3
+  v19:f64 = fpext v18
+  v20:f64 = fadd v13, v19
+  ret v20
+}
+
+export fn @main() -> i64 {
+b0:
+  v0:i64 = iconst 7
+  v1:f64 = fconst 2.25
+  v2:f64 = call @f(v0, v1)
+  v3:i64 = fptosi v2
+  ret v3
+}
+",
+        fold::run,
+    );
+    // 7 + 3 - (-0) + (-1) + (-0) + (-2 + -3) = 4.
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 4);
+    let f = m.function("f").unwrap();
+    // `fceil v1` alone is left: `ftrunc` of it and `ffloor` of the
+    // conversion go, the others are constants.
+    assert_eq!(count(f, |i| matches!(i, Inst::Unary(op, _) if op.is_rounding())), 1, "{f}");
+    let text = f.to_string();
+    assert!(text.contains("vconst [-0.0, 2.0, 2.0, -2.0]") && text.contains("vconst [-1.0, 2.0, 3.0, -3.0]"), "{f}");
+}
+
+/// `frint` rounds in the mode of the processor when the program runs: of a
+/// constant with a fraction it stays, of an integer constant (or of
+/// another rounding) it is the value.
+#[test]
+fn fold_keeps_frint_of_a_fraction() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:f64 = fconst 2.5
+  v1:f64 = frint v0
+  v2:f64 = fconst -3.0
+  v3:f64 = frint v2
+  v4:f64 = ffloor v0
+  v5:f64 = frint v4
+  v6:f64 = fadd v1, v3
+  v7:f64 = fadd v6, v5
+  v8:f32x4 = vconst [1.0, -2.0, 0.0, 4.0]
+  v9:f32x4 = frint v8
+  v10:f32x4 = vconst [1.5, -2.0, 0.0, 4.0]
+  v11:f32x4 = frint v10
+  v12:f32x4 = vfadd v9, v11
+  v13:f32 = vextract v12, 0
+  v14:f64 = fpext v13
+  v15:f64 = fadd v7, v14
+  v16:i64 = fptosi v15
+  ret v16
+}
+",
+        fold::run,
+    );
+    // 2 - 3 + 2 + (1 + 2) = 4.
+    assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 4);
+    let f = m.function("main").unwrap();
+    // `frint 2.5` and that of the vector with 1.5 are left.
+    assert_eq!(count(f, |i| matches!(i, Inst::Unary(UnOp::FRint, _))), 2, "{f}");
+}

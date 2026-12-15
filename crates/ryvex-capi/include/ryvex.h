@@ -145,12 +145,22 @@ typedef enum ryvex_binop {
 } ryvex_binop_t;
 
 /* Operations on one value, giving its type. FSQRT is the square root of a
- * float, correctly rounded. */
+ * float, correctly rounded. FFLOOR, FCEIL, FTRUNC, FNEAREST (to the even
+ * integer between two) and FROUND (away from zero between two) round a
+ * float, or each lane of a vector of floats, to an integer, exactly, the
+ * sign of the operand kept (ceil(-0.5) is -0.0); FRINT in the rounding
+ * mode of the processor when it runs (C's rint). */
 typedef enum ryvex_unop {
     RYVEX_UNOP_NEG = 0,
     RYVEX_UNOP_NOT = 1,
     RYVEX_UNOP_FNEG = 2,
-    RYVEX_UNOP_FSQRT = 3
+    RYVEX_UNOP_FSQRT = 3,
+    RYVEX_UNOP_FFLOOR = 4,
+    RYVEX_UNOP_FCEIL = 5,
+    RYVEX_UNOP_FTRUNC = 6,
+    RYVEX_UNOP_FNEAREST = 7,
+    RYVEX_UNOP_FROUND = 8,
+    RYVEX_UNOP_FRINT = 9
 } ryvex_unop_t;
 
 /* Integer comparisons; the result is an i8, 0 or 1. */

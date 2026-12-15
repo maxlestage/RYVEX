@@ -41,7 +41,18 @@ pub(crate) const BINOPS: [BinOp; 17] = [
 ];
 
 /// `ryvex_unop_t`.
-pub(crate) const UNOPS: [UnOp; 4] = [UnOp::Neg, UnOp::Not, UnOp::FNeg, UnOp::FSqrt];
+pub(crate) const UNOPS: [UnOp; 10] = [
+    UnOp::Neg,
+    UnOp::Not,
+    UnOp::FNeg,
+    UnOp::FSqrt,
+    UnOp::FFloor,
+    UnOp::FCeil,
+    UnOp::FTrunc,
+    UnOp::FNearest,
+    UnOp::FRound,
+    UnOp::FRint,
+];
 
 /// `ryvex_icond_t`.
 pub(crate) const ICONDS: [ICond; 10] = [

@@ -46,7 +46,7 @@ const LEVELS: [Level; 2] = [Level::O0, Level::O2];
 const UCRT: &str = "ucrtbase.dll";
 
 /// The programs of `tests/c` that are not run for Windows.
-const NOT_FOR_WINDOWS: [(&str, &str); 10] = [
+const NOT_FOR_WINDOWS: [(&str, &str); 11] = [
     ("alloca.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("externs.c", "uses the variables of POSIX (optind, environ)"),
     ("floats.c", "converts to long a number that does not fit in its 32 bits: any result is right"),
@@ -55,6 +55,7 @@ const NOT_FOR_WINDOWS: [(&str, &str); 10] = [
     ("gnu_attributes.c", "uses the headers of the GNU C library and its functions of large files"),
     ("overaligned.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
     ("readonly.c", "writes in child processes of POSIX (fork, waitpid)"),
+    ("rounding.c", "the program of clang calls trunc, round, roundeven and copysign, which msvcrt.dll does not have"),
     ("volatile.c", "waits for the signals of the timers of POSIX"),
     ("vla.c", "takes memory from the stack when it runs, which the backends for Windows refuse"),
 ];
@@ -678,23 +679,23 @@ fn an_executable_imports_what_the_program_uses() {
     // a variable, through the address the loader writes; a request to the
     // system.
     let text = "
-double round(double);
+double cbrt(double);
 double sqrt(double);
 __declspec(dllimport) extern int _fmode;
 int main(int argc, char **argv) {
     __ryvex_write(1, \"x\", 1);
-    return (int)(round(2.5) + sqrt(argc)) + _fmode;
+    return (int)(cbrt(8.5) + sqrt(argc)) + _fmode;
 }
 ";
     let module = compiled_text(text).unwrap();
-    let ucrt = [pe::Dll { name: UCRT, functions: &["round"] }];
+    let ucrt = [pe::Dll { name: UCRT, functions: &["cbrt"] }];
     let exe = win64::compile_c_executable(&module, &ucrt).unwrap();
     if let Some(found) = imports("imports-several", &exe) {
         let names = |symbols: &[&str]| symbols.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(
             found,
             [
-                (UCRT.to_string(), names(&["round"])),
+                (UCRT.to_string(), names(&["cbrt"])),
                 (msvcrt::DLL.to_string(), names(&["__getmainargs", "_fmode", "_set_output_format", "exit", "sqrt"])),
                 (windows::KERNEL32.to_string(), names(&["GetStdHandle", "WriteFile"])),
             ]
@@ -703,7 +704,7 @@ int main(int argc, char **argv) {
     // Without that library the function is refused, here and not when the
     // program is loaded.
     let refused = win64::compile_c_executable(&module, &[]).unwrap_err().0;
-    assert!(refused.contains("round") && refused.contains(msvcrt::DLL), "{refused}");
+    assert!(refused.contains("cbrt") && refused.contains(msvcrt::DLL), "{refused}");
 }
 
 /// What cannot be linked is told when the program is linked.

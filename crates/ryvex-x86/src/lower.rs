@@ -817,6 +817,7 @@ impl Lower<'_> {
                 self.e(Inst::MovF { dst: d, src: ra });
                 self.e(Inst::FAlu { op: FOp::Sqrt, double: t == Type::F64, dst: d, src: d })
             }
+            _ => unreachable!("the roundings of floats are computed before (`ryvex_codegen::rounding`)"),
         }
     }
 

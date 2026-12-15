@@ -41,6 +41,8 @@ pub fn native(f: &Function, inst: &I, ty: Type) -> bool {
         },
         I::VIcmp(c, a, _) => lane_of(a) != Lane::I64 || matches!(c, ICond::Eq | ICond::Ne) || cpu.has(Features::SSE4_2),
         I::VFcmp(..) => true,
+        // `roundps`, `roundpd`; `fround` lane by lane.
+        I::Unary(op, _) => cpu.has(Features::SSE4_1) && round_imm(op).is_some(),
         I::VShuffle(_, _, picks) => plan(lane, &low16(&picks), cpu).is_some(),
         I::Cast(op, a) => matches!(
             (op, lane_of(a), lane),
@@ -362,6 +364,7 @@ impl Lower<'_> {
                 self.insert(d, ra, rx, lane, k)
             }
             I::VBin(op, a, b) => self.vbin(v, op, a, b),
+            I::Unary(op, a) => self.vround(v, op, a),
             I::VIcmp(c, a, b) => self.vicmp(v, c, a, b),
             I::VFcmp(c, a, b) => self.vfcmp(v, c, a, b),
             I::VShuffle(a, b, picks) => {
@@ -374,6 +377,15 @@ impl Lower<'_> {
             I::Cast(..) | I::Copy(_) | I::Load(..) | I::Store(..) | I::Select(..) => self.vmove(v),
             i => unreachable!("not an operation on vectors: {i:?}"),
         }
+    }
+
+    /// A rounding of the lanes of a vector of floats: `roundps` or
+    /// `roundpd` (SSE4.1), of 16 bytes or (with [`Lower::wide`]) 32.
+    pub(super) fn vround(&mut self, v: Value, op: UnOp, a: Value) {
+        let lane = self.ty(v).lane().expect("a vector");
+        let sse = if lane == Lane::F64 { Sse::ROUNDPD } else { Sse::ROUNDPS };
+        let (ra, d) = (self.reg(a), self.reg(v));
+        self.sse_imm(sse, d, ra, round_imm(op).expect("fround is made lane by lane"))
     }
 
     /// `d` = `rx` in every lane.

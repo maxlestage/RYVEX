@@ -891,3 +891,119 @@ define i32 @main() {
     let sqrts = insts.iter().filter(|i| matches!(i, ryvex_ir::Inst::Unary(ryvex_ir::UnOp::FSqrt, _))).count();
     assert_eq!(sqrts, 3, "{main}");
 }
+
+/// The roundings of LLVM (`llvm.floor`...) are those of the IR, of whole
+/// vectors too; `llvm.minimum` and `llvm.maximum` give a NaN where one is
+/// and order -0 below +0; `llvm.modf` keeps the sign of its operand. Each
+/// check compares the bits of a result, and the exit code counts the
+/// failed ones.
+#[test]
+fn roundings_minimum_and_modf() {
+    // (type, call, expected bits)
+    let nan = "0x7FF8000000000000";
+    let checks: &[(&str, String, u64)] = &[
+        ("double", "@llvm.floor.f64(double -0.5)".into(), (-1.0f64).to_bits()),
+        ("double", "@llvm.ceil.f64(double -0.5)".into(), (-0.0f64).to_bits()),
+        ("double", "@llvm.trunc.f64(double 2.75)".into(), 2.0f64.to_bits()),
+        ("double", "@llvm.round.f64(double -2.5)".into(), (-3.0f64).to_bits()),
+        ("double", "@llvm.roundeven.f64(double 2.5)".into(), 2.0f64.to_bits()),
+        ("double", "@llvm.rint.f64(double -1.5)".into(), (-2.0f64).to_bits()),
+        ("double", "@llvm.nearbyint.f64(double 0.5)".into(), 0),
+        ("double", "@llvm.floor.f64(double 0x4330000000000001)".into(), 0x4330000000000001),
+        ("float", "@llvm.ceil.f32(float 1.25)".into(), 2.0f32.to_bits() as u64),
+        ("float", "@llvm.round.f32(float -0.25)".into(), (-0.0f32).to_bits() as u64),
+        ("double", format!("@llvm.minimum.f64(double {nan}, double 1.0)"), 0x7FF8000000000000),
+        ("double", format!("@llvm.minimum.f64(double 1.0, double {nan})"), 0x7FF8000000000000),
+        ("double", format!("@llvm.maximum.f64(double {nan}, double 1.0)"), 0x7FF8000000000000),
+        ("double", "@llvm.minimum.f64(double 0.0, double -0.0)".into(), (-0.0f64).to_bits()),
+        ("double", "@llvm.maximum.f64(double -0.0, double 0.0)".into(), 0),
+        ("double", "@llvm.minimum.f64(double 2.0, double 3.0)".into(), 2.0f64.to_bits()),
+        ("double", "@llvm.maximum.f64(double 2.0, double 3.0)".into(), 3.0f64.to_bits()),
+        ("float", "@llvm.minimum.f32(float -0.0, float 0.0)".into(), (-0.0f32).to_bits() as u64),
+        ("double", format!("@llvm.minimumnum.f64(double {nan}, double 4.0)"), 4.0f64.to_bits()),
+        ("double", "@llvm.maximumnum.f64(double -0.0, double 0.0)".into(), 0),
+        ("double", "@llvm.minimumnum.f64(double 0.0, double -0.0)".into(), (-0.0f64).to_bits()),
+        (
+            "double",
+            format!("@llvm.vector.reduce.fminimum.v2f64(<2 x double> <double 1.0, double {nan}>)"),
+            0x7FF8000000000000,
+        ),
+        ("double", "@llvm.vector.reduce.fmaximum.v2f64(<2 x double> <double -0.0, double 0.0>)".into(), 0),
+    ];
+    let mut body = String::new();
+    let mut declares = std::collections::BTreeSet::new();
+    let mut count = String::from("0");
+    let check = |body: &mut String, ty: &str, value: &str, bits: u64, i: usize, count: &mut String| {
+        let it = if ty == "float" { "i32" } else { "i64" };
+        body.push_str(&format!(
+            "  %b{i} = bitcast {ty} {value} to {it}\n  %ok{i} = icmp eq {it} %b{i}, {}\n  %f{i} = zext i1 %ok{i} to i32\n  %c{i} = sub i32 1, %f{i}\n  %n{i} = add i32 {count}, %c{i}\n",
+            if ty == "float" { bits as u32 as i32 as i64 } else { bits as i64 }
+        ));
+        *count = format!("%n{i}");
+    };
+    let mut i = 0;
+    for (ty, call, bits) in checks {
+        let name = &call[..call.find('(').unwrap()];
+        let params = call[call.find('(').unwrap() + 1..call.len() - 1]
+            .split(", ")
+            .map(|p| if p.starts_with('<') { &p[..p.find('>').unwrap() + 1] } else { p.split(' ').next().unwrap() })
+            .collect::<Vec<_>>()
+            .join(", ");
+        declares.insert(format!("declare {ty} {name}({params})"));
+        body.push_str(&format!("  %v{i} = call {ty} {call}\n"));
+        check(&mut body, ty, &format!("%v{i}"), *bits, i, &mut count);
+        i += 1;
+    }
+    // Whole vectors: floor of <1.5, -1.5>, nearest of <0.5, 1.5, 2.5, -0.5>.
+    declares.insert("declare <2 x double> @llvm.floor.v2f64(<2 x double>)".into());
+    declares.insert("declare <4 x float> @llvm.nearbyint.v4f32(<4 x float>)".into());
+    declares.insert("declare { double, double } @llvm.modf.f64(double)".into());
+    declares.insert("declare { <2 x float>, <2 x float> } @llvm.modf.v2f32(<2 x float>)".into());
+    body.push_str("  %vf = call <2 x double> @llvm.floor.v2f64(<2 x double> <double 1.5, double -1.5>)\n");
+    body.push_str(
+        "  %vn = call <4 x float> @llvm.nearbyint.v4f32(<4 x float> <float 0.5, float 1.5, float 2.5, float -0.5>)\n",
+    );
+    body.push_str("  %md = call { double, double } @llvm.modf.f64(double -3.25)\n");
+    body.push_str("  %mi = call { double, double } @llvm.modf.f64(double 0xFFF0000000000000)\n");
+    body.push_str("  %mv = call { <2 x float>, <2 x float> } @llvm.modf.v2f32(<2 x float> <float 5.0, float -0.75>)\n");
+    let mut more: Vec<(&str, String, u64)> = vec![];
+    for (k, want) in [1.0f64, -2.0].iter().enumerate() {
+        body.push_str(&format!("  %vf{k} = extractelement <2 x double> %vf, i64 {k}\n"));
+        more.push(("double", format!("%vf{k}"), want.to_bits()));
+    }
+    for (k, want) in [0.0f32, 2.0, 2.0, -0.0].iter().enumerate() {
+        body.push_str(&format!("  %vn{k} = extractelement <4 x float> %vn, i64 {k}\n"));
+        more.push(("float", format!("%vn{k}"), want.to_bits() as u64));
+    }
+    for (name, k, want) in [("md", 0, -0.25f64), ("md", 1, -3.0), ("mi", 0, -0.0), ("mi", 1, f64::NEG_INFINITY)] {
+        body.push_str(&format!("  %{name}{k} = extractvalue {{ double, double }} %{name}, {k}\n"));
+        more.push(("double", format!("%{name}{k}"), want.to_bits()));
+    }
+    for (k, wants) in [[0.0f32, -0.75], [5.0, -0.0]].iter().enumerate() {
+        body.push_str(&format!("  %mv{k} = extractvalue {{ <2 x float>, <2 x float> }} %mv, {k}\n"));
+        for (l, want) in wants.iter().enumerate() {
+            body.push_str(&format!("  %mv{k}{l} = extractelement <2 x float> %mv{k}, i64 {l}\n"));
+            more.push(("float", format!("%mv{k}{l}"), want.to_bits() as u64));
+        }
+    }
+    for (ty, value, bits) in &more {
+        check(&mut body, ty, value, *bits, i, &mut count);
+        i += 1;
+    }
+    let declares: Vec<String> = declares.into_iter().collect();
+    let text = format!(
+        "target triple = \"x86_64-unknown-linux-gnu\"\n{}\n\ndefine i32 @main() {{\n{body}  ret i32 {count}\n}}\n",
+        declares.join("\n")
+    );
+    let (_, code) = run(&text);
+    assert_eq!(code, 0, "{text}");
+    let m = ryvex_llvm::import(&text, Arch::X86_64).unwrap();
+    let main = m.function("main").unwrap();
+    let insts: Vec<&ryvex_ir::Inst> = main.blocks.iter().flat_map(|b| &b.insts).map(|&v| main.inst(v)).collect();
+    assert!(!insts.iter().any(|i| matches!(i, ryvex_ir::Inst::Call(..))), "{main}");
+    let vectors = insts
+        .iter()
+        .filter(|i| matches!(i, ryvex_ir::Inst::Unary(op, v) if op.is_rounding() && main.ty(*v).is_some_and(|t| t.is_vector())))
+        .count();
+    assert_eq!(vectors, 2, "{main}");
+}

@@ -57,6 +57,7 @@ pub mod realign;
 pub mod regalloc;
 pub mod results;
 pub mod reuse;
+pub mod rounding;
 pub mod runtime;
 pub mod s390x_quad;
 pub mod srcmap;

@@ -592,3 +592,17 @@ b0:
     let e = windows(48).unwrap_err();
     assert_eq!(e.to_string(), "@eighth: stackargs 48: x86-64 Windows has 32 bytes below the arguments on the stack");
 }
+
+/// The roundings of floats to integers on edge values, of `f64` and `f32`,
+/// scalar and in vectors, and the bits of floats put together as
+/// `copysign` and `fabs` are written: without SSE4.1 (computed by
+/// `ryvex_codegen::rounding`), with it (`roundsd`, `roundpd`) and with AVX2
+/// (`vroundsd`, the vectors of 32 bytes in ymm registers).
+#[test]
+fn roundings_of_floats() {
+    use ryvex_codegen::cpu::Features;
+    let text = include_str!("../../ryvex-ir/tests/roundings.ry-ir");
+    check_for("roundings-sse2", text, Features::BASELINE);
+    check_for("roundings-sse4.1", text, Features::BASELINE.with(Features::SSE4_1));
+    check_for("roundings-avx2", text, Features::X86_64_V3);
+}

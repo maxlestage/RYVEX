@@ -421,6 +421,14 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// A rounding to an integer: `frintm`, `frintp`, `frintz`, `frintn`,
+    /// `frinta` (see [`frint`]).
+    FRint {
+        word: u32,
+        double: bool,
+        dst: Reg,
+        src: Reg,
+    },
     FCmp {
         double: bool,
         a: Reg,
@@ -523,6 +531,7 @@ impl MachInst for Inst {
             | Inst::MovHigh { dst, src }
             | Inst::FNeg { dst, src, .. }
             | Inst::FSqrt { dst, src, .. }
+            | Inst::FRint { dst, src, .. }
             | Inst::FMovFromInt { dst, src, .. }
             | Inst::FMovToInt { dst, src, .. }
             | Inst::IntToF { dst, src, .. }
@@ -732,6 +741,25 @@ fn sf(wide: bool) -> u32 {
 }
 
 /// `ftype` of the float instructions: 0 for single, 1 for double.
+/// The scalar rounding of a float to an integer, and that of the lanes of
+/// a vector (`.4s`; bit 22 set for `.2d`): `frintm` toward minus
+/// infinity, `frintp` toward plus infinity, `frintz` toward zero, `frintn`
+/// to the nearest, the even one between two, `frinta` to the nearest, away
+/// from zero between two, whatever the rounding mode of the processor;
+/// `frinti` in that mode.
+pub fn frint(op: ryvex_ir::UnOp) -> Option<(u32, u32)> {
+    use ryvex_ir::UnOp;
+    Some(match op {
+        UnOp::FFloor => (0x1e25_4000, 0x4e21_9800),
+        UnOp::FCeil => (0x1e24_c000, 0x4ea1_8800),
+        UnOp::FTrunc => (0x1e25_c000, 0x4ea1_9800),
+        UnOp::FNearest => (0x1e24_4000, 0x4e21_8800),
+        UnOp::FRound => (0x1e26_4000, 0x6e21_8800),
+        UnOp::FRint => (0x1e27_c000, 0x6ea1_9800),
+        _ => return None,
+    })
+}
+
 fn ftype(double: bool) -> u32 {
     (double as u32) << 22
 }
@@ -1161,6 +1189,7 @@ impl Asm {
             }
             Inst::FNeg { double, dst, src } => self.w(0x1e21_4000 | ftype(*double) | fpr(*src) << 5 | fpr(*dst)),
             Inst::FSqrt { double, dst, src } => self.w(0x1e21_c000 | ftype(*double) | fpr(*src) << 5 | fpr(*dst)),
+            Inst::FRint { word, double, dst, src } => self.w(word | ftype(*double) | fpr(*src) << 5 | fpr(*dst)),
             Inst::FCmp { double, a, b } => self.w(0x1e20_2000 | ftype(*double) | fpr(*b) << 16 | fpr(*a) << 5),
             Inst::FCsel { cond, double, dst, a, b } => {
                 self.w(0x1e20_0c00 | ftype(*double) | fpr(*b) << 16 | (*cond as u32) << 12 | fpr(*a) << 5 | fpr(*dst))

@@ -666,7 +666,7 @@ impl Lower<'_> {
             | I::VInsert(..)
             | I::VShuffle(..) => self.vector(v),
             I::VHalf(..) | I::VConcat(..) => unreachable!("vectors of 32 bytes are split before"),
-            I::Cast(..) | I::Select(..) if vector(v) => self.vector(v),
+            I::Cast(..) | I::Select(..) | I::Unary(..) if vector(v) => self.vector(v),
             // Results are taken with their call, extra results at `ret`.
             I::Param(_) | I::Nop | I::Debug(..) | I::Phi(_) | I::Result(..) | I::RetExtra(..) => {}
             // The exception leaves x0, and the selector x1 when it is read.
@@ -710,6 +710,10 @@ impl Lower<'_> {
                     UnOp::Not => self.e(Inst::Not { wide: wide(t), dst: d, src: ra }),
                     UnOp::FNeg => self.e(Inst::FNeg { double: t == Type::F64, dst: d, src: ra }),
                     UnOp::FSqrt => self.e(Inst::FSqrt { double: t == Type::F64, dst: d, src: ra }),
+                    op => {
+                        let (word, _) = crate::inst::frint(op).expect("a rounding");
+                        self.e(Inst::FRint { word, double: t == Type::F64, dst: d, src: ra })
+                    }
                 }
                 if t.is_int() {
                     self.narrow(d, t)

@@ -175,6 +175,8 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// ([`Asm::got_pointer`]); calls go through the PLT (`R_SPARC_WPLT30`).
 fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The roundings of floats the processor has no instruction for (none).
+    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
     }

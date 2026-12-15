@@ -161,6 +161,7 @@ pub mod lex;
 pub mod parse;
 pub mod pp;
 pub mod quad;
+pub mod rounding;
 pub mod sqrt;
 pub mod types;
 
@@ -219,7 +220,7 @@ pub struct Options {
     /// default of the target, as clang has it (see [`Options::math_errno`]).
     pub math_errno: Option<bool>,
     /// Whether the calls to the functions of the C library the compiler
-    /// knows may be computed in place (see [`sqrt`]): not with
+    /// knows may be computed in place (see [`sqrt`] and [`rounding`]): not with
     /// `-fno-builtin` or `-ffreestanding`.
     pub builtins: bool,
     /// Whether the optimizer follows the rules of C on the types of the
@@ -632,9 +633,10 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
     Ok((Compiled { module, variadic, visibility, frames }, info))
 }
 
-/// The last step of [`compile_unit`]: the optimizer, at the level of the
-/// options, for their target, the square roots of the C library in place
-/// on x86-64 ([`sqrt`]), then the stack protector the options ask
+/// The last step of [`compile_unit`]: the roundings of the C library in
+/// place ([`rounding`]), the optimizer, at the level of the options, for
+/// their target, the square roots of the C library in place on x86-64
+/// ([`sqrt`]), then the stack protector the options ask
 /// for (checked to be one of the target by [`preprocess_unit`]). Each
 /// function asks for it before the optimizer, with what its frame holds,
 /// so that a function that gets arrays by inlining is protected, as clang
@@ -652,6 +654,10 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
             Err(_) => Holds::Nothing,
         };
         ryvex_codegen::stack_protector::request(&mut c.module, options.stack_protector, holds);
+    }
+    // The roundings, `fabs` and `copysign` in place, as clang does.
+    if options.builtins {
+        rounding::expand(&mut c.module);
     }
     ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
     // The square roots in place, on x86-64 from -O1 on, as clang does.

@@ -108,6 +108,8 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// offset table (position-independent code, see [`ryvex_codegen::pic`]).
 fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The roundings of floats the processor has no instruction for (none).
+    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for RISC-V",

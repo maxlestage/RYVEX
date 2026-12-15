@@ -468,6 +468,18 @@ impl Lower<'_> {
                     },
                     UnOp::FNeg => self.e(Inst::FNeg { double: t == Type::F64, dst: d, src: ra }),
                     UnOp::FSqrt => self.e(Inst::FSqrt { double: t == Type::F64, dst: d, src: ra }),
+                    op => {
+                        // 0: the mode of the processor.
+                        let m3 = match op {
+                            UnOp::FRint => 0,
+                            UnOp::FRound => 1,
+                            UnOp::FNearest => 4,
+                            UnOp::FTrunc => 5,
+                            UnOp::FCeil => 6,
+                            _ => 7,
+                        };
+                        self.e(Inst::FRint { double: t == Type::F64, m3, dst: d, src: ra })
+                    }
                 }
             }
             I::Icmp(c, a, b) => {

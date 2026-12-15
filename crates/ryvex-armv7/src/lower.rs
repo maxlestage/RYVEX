@@ -1454,6 +1454,7 @@ impl Lower<'_> {
             }
             UnOp::FNeg => self.e(Inst::FUn { op: FUnOp::Neg, double, dst: d, src: ra }),
             UnOp::FSqrt => self.e(Inst::FUn { op: FUnOp::Sqrt, double, dst: d, src: ra }),
+            _ => unreachable!("the roundings of floats are computed before (`ryvex_codegen::rounding`)"),
         }
     }
 

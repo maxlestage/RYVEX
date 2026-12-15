@@ -227,6 +227,8 @@ pub fn compile_function_softfp(f: &Function) -> Result<CompiledFunction> {
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> Result<(CompiledFunction, Unwind)> {
     let thumb = ryvex_codegen::thumb::current();
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The roundings of floats the processor has no instruction for (none in VFPv3).
+    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
     }

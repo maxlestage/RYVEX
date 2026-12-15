@@ -194,6 +194,8 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// instruction in every model, and calls are `R_RISCV_CALL_PLT`.
 fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The roundings of floats the processor has no instruction for (none).
+    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for RISC-V 32", f.name)));
     }

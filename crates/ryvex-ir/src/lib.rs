@@ -532,7 +532,77 @@ named_enum! {
 named_enum! {
     /// Operations on one value, giving its type. `fsqrt` is the square root
     /// of a float, correctly rounded (NaN for a negative number).
-    UnOp { Neg = "neg", Not = "not", FNeg = "fneg", FSqrt = "fsqrt" }
+    ///
+    /// The roundings of a float to an integer, of a float type or of a
+    /// vector of float lanes (lane by lane), whose result is a float of
+    /// the same type: `ffloor` toward minus infinity, `fceil` toward plus
+    /// infinity, `ftrunc` toward zero, `fnearest` to the nearest integer,
+    /// to the even one between two (C's `roundeven`, and `rint` and
+    /// `nearbyint` in the default rounding mode), `fround` to the nearest,
+    /// away from zero between two (C's `round`). Exact: the result is the
+    /// integer the operation names, a float of the type, which holds it
+    /// exactly. Its sign is always that of the
+    /// operand, a zero included: `fceil -0.5` is `-0.0`, `ftrunc -0.7`
+    /// `-0.0`, `fround 0.3` `+0.0`; a zero and an infinity give themselves,
+    /// as does a number already an integer (any of at least `2^52` in
+    /// magnitude for an `f64`, `2^23` for an `f32`), and a NaN gives a NaN.
+    /// They never set `errno`, and the status flags (inexact) are not part
+    /// of what they give; where a backend has no instruction for them, the
+    /// sequences that compute them assume the default rounding mode.
+    ///
+    /// `frint` rounds to an integer in the rounding mode the processor has
+    /// when it runs (C's `rint` and `nearbyint`, which `fesetround`
+    /// changes), with the same rules of sign, zeros, infinities, large
+    /// numbers and NaNs: in the default mode, to the nearest with ties to
+    /// even, as `fnearest`, which is what the interpreter and the folding of
+    /// constants (of integers only) know.
+    UnOp {
+        Neg = "neg", Not = "not", FNeg = "fneg", FSqrt = "fsqrt",
+        FFloor = "ffloor", FCeil = "fceil", FTrunc = "ftrunc", FNearest = "fnearest", FRound = "fround",
+        FRint = "frint",
+    }
+}
+
+impl UnOp {
+    /// The roundings to an integer ([`UnOp::FFloor`] and the others).
+    pub const ROUNDINGS: [UnOp; 6] =
+        [UnOp::FFloor, UnOp::FCeil, UnOp::FTrunc, UnOp::FNearest, UnOp::FRound, UnOp::FRint];
+
+    /// Whether the operation is of floats.
+    pub fn is_float(self) -> bool {
+        !matches!(self, UnOp::Neg | UnOp::Not)
+    }
+
+    /// Whether the operation is a rounding to an integer, which floats
+    /// and vectors of floats have.
+    pub fn is_rounding(self) -> bool {
+        Self::ROUNDINGS.contains(&self)
+    }
+
+    /// What a rounding gives of a float of type `ty` (`f32` or `f64`, its
+    /// value given as an `f64`): see [`UnOp`] (`frint` in the default
+    /// rounding mode). Any other operation gives back `x`.
+    pub fn round(self, ty: Type, x: f64) -> f64 {
+        if ty == Type::F32 {
+            let x = x as f32;
+            return match self {
+                UnOp::FFloor => x.floor(),
+                UnOp::FCeil => x.ceil(),
+                UnOp::FTrunc => x.trunc(),
+                UnOp::FNearest | UnOp::FRint => x.round_ties_even(),
+                UnOp::FRound => x.round(),
+                _ => x,
+            } as f64;
+        }
+        match self {
+            UnOp::FFloor => x.floor(),
+            UnOp::FCeil => x.ceil(),
+            UnOp::FTrunc => x.trunc(),
+            UnOp::FNearest | UnOp::FRint => x.round_ties_even(),
+            UnOp::FRound => x.round(),
+            _ => x,
+        }
+    }
 }
 
 named_enum! {

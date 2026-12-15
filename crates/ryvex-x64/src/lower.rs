@@ -19,6 +19,13 @@ use std::collections::HashMap;
 
 pub use simd::native;
 
+/// Whether a rounding of a float to an integer is lowered as it is:
+/// `roundsd` and `roundss` of SSE4.1, which have no mode for `fround`, or
+/// without SSE4.1 every one through an integer ([`Inst::RoundSse2`]).
+pub fn native_rounding(op: UnOp, _: Type) -> bool {
+    !ryvex_codegen::cpu::current().has(Features::SSE4_1) || round_imm(op).is_some()
+}
+
 pub struct Lowered {
     pub code: VCode<Inst>,
     /// (size, alignment) of the slots of the IR.
@@ -189,6 +196,40 @@ pub fn if_convert(f: &ryvex_ir::Function) -> Option<ryvex_ir::Function> {
         g.replace_uses(phi, s);
     }
     Some(g)
+}
+
+/// A part of the bits of a float put together by [`Lower::bits_of_floats`]:
+/// those of a float `and` a mask, or a constant.
+#[derive(Clone, Copy, Debug)]
+enum BitsPart {
+    Masked(Value, u64),
+    Const(u64),
+}
+
+/// The constant of 16 bytes whose lanes of floats (`double`) or doubles
+/// are each `bits`.
+fn lanes16(double: bool, bits: u64) -> [u8; 16] {
+    let lanes = if double {
+        bits as u128 | (bits as u128) << 64
+    } else {
+        (bits & 0xffff_ffff) as u128 * 0x0000_0001_0000_0001_0000_0001_0000_0001
+    };
+    lanes.to_le_bytes()
+}
+
+/// The immediate of `roundsd` and its kin (see [`Sse::ROUNDSD`]) for a
+/// rounding to an integer, the flag of inexact results kept clear: of its
+/// own mode, or of the one of MXCSR for `frint`; none for `fround`, which
+/// they have no mode for.
+fn round_imm(op: UnOp) -> Option<u8> {
+    Some(match op {
+        UnOp::FNearest => 8,
+        UnOp::FFloor => 9,
+        UnOp::FCeil => 10,
+        UnOp::FTrunc => 11,
+        UnOp::FRint => 12,
+        _ => return None,
+    })
 }
 
 /// A choice of floats without a jump ([`float_choice`]): an
@@ -624,6 +665,21 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 }
             }
         }
+        // The bits of floats put together (see [`Lower::bits_of_floats`]):
+        // in the float registers, the integers between left out where
+        // nothing else reads them.
+        for &v in &data.insts {
+            if let Some((_, made)) = l.bits_of_floats(v)
+                && data.insts.contains(&made[0])
+                && p.uses[made[0].index()] == 1
+            {
+                for m in made {
+                    if data.insts.contains(&m) && p.uses[m.index()] == 1 {
+                        l.fused[m.index()] = true;
+                    }
+                }
+            }
+        }
         // The low lane of a vector of floats read only by operations on
         // floats of the block after it: they read the register of the
         // vector, whose low lane is the float (see [`Lower::low_lane`]).
@@ -990,6 +1046,51 @@ impl Lower<'_> {
         (f.ty(x) == Some(t)).then_some((x, i, w))
     }
 
+    /// For `v = bitcast (or p, q)` of a float whose two operands are each
+    /// the bits of a float with a mask (`and (bitcast x), m`) or a
+    /// constant: the bits put together in the float registers, `andps`
+    /// with the masks and `orps`, rather than in general registers. That
+    /// is `copysign` as the front-ends write it (`m` every bit but the
+    /// sign bit for one, the sign bit for the other), and the sign of a
+    /// float given to a constant. The two parts, and the integer
+    /// instructions between them and `v`, the `or` first.
+    fn bits_of_floats(&self, v: Value) -> Option<([BitsPart; 2], Vec<Value>)> {
+        let f = &self.p.func;
+        let t = f.ty(v)?;
+        let I::Cast(CastOp::Bitcast, o) = *f.inst(v) else { return None };
+        let I::Bin(BinOp::Or, p, q) = *f.inst(o) else { return None };
+        let it = f.ty(o)?;
+        if !matches!(t, Type::F32 | Type::F64) || it.bits() != t.bits() {
+            return None;
+        }
+        let mut made = vec![o];
+        let mut part = |w: Value| -> Option<BitsPart> {
+            match *f.inst(w) {
+                I::Iconst(k) => Some(BitsPart::Const(k & it.mask())),
+                I::Bin(BinOp::And, a, b) => {
+                    let (x, m) = match (f.inst(a), f.inst(b)) {
+                        (_, I::Iconst(m)) => (a, *m),
+                        (I::Iconst(m), _) => (b, *m),
+                        _ => return None,
+                    };
+                    let I::Cast(CastOp::Bitcast, x0) = *f.inst(x) else { return None };
+                    if f.ty(x0) != Some(t) {
+                        return None;
+                    }
+                    made.extend([w, x]);
+                    Some(BitsPart::Masked(x0, m & it.mask()))
+                }
+                _ => None,
+            }
+        };
+        let (a, b) = (part(p)?, part(q)?);
+        match (a, b) {
+            (BitsPart::Const(_), BitsPart::Const(_)) => None,
+            (BitsPart::Const(_), _) => Some(([b, a], made)),
+            _ => Some(([a, b], made)),
+        }
+    }
+
     /// The value whose register an operation on floats reads for `x`: for
     /// the low lane of a vector taken out for such operations alone, the
     /// vector, whose register holds it there (`mulsd d, v` reads the low
@@ -1350,6 +1451,24 @@ impl Lower<'_> {
                 let (d, ra) = (self.reg(v), self.reg(a));
                 self.e(Inst::FNeg { double, dst: d, src: Some(ra) })
             }
+            I::Unary(..) if vector(v) => self.vector(v),
+            // SSE4.1: `roundsd d, a, mode`, `vroundsd d, a, a, mode`, `fround`
+            // being computed before (`ryvex_codegen::rounding`); SSE2: through
+            // an integer.
+            I::Unary(op, a) if op.is_rounding() => {
+                let double = t == Some(Type::F64);
+                let (d, ra) = (self.reg(v), self.reg(a));
+                if !self.has(Features::SSE4_1) {
+                    let (t1, t2, t3) = (self.tmp(Class::Int), self.tmp(Class::Float), self.tmp(Class::Float));
+                    return self.e(Inst::RoundSse2 { op, double, dst: d, src: ra, t1, t2, t3 });
+                }
+                let op_ = if double { Sse::ROUNDSD } else { Sse::ROUNDSS };
+                let imm = round_imm(op).expect("fround is computed before");
+                if self.has(Features::AVX) {
+                    return self.e(Inst::Vex { op: op_, dst: d, a: Some(ra), src: ra, imm: Some(imm), wide: false });
+                }
+                self.e(Inst::Sse { op: op_, dst: d, src: ra, imm: Some(imm) })
+            }
             I::Unary(op, a) => {
                 let t = t.expect("typed");
                 let (d, ra) = (self.reg(v), self.reg(a));
@@ -1359,6 +1478,7 @@ impl Lower<'_> {
                     UnOp::Not => self.e(Inst::Not { s: op_size(t), dst: d }),
                     UnOp::FNeg => self.e(Inst::FNeg { double: t == Type::F64, dst: d, src: None }),
                     UnOp::FSqrt => self.e(Inst::FAlu { op: FOp::Sqrt, double: t == Type::F64, dst: d, src: d }),
+                    _ => unreachable!("the roundings are above"),
                 }
                 if t.is_int() {
                     self.narrow(d, t)
@@ -1398,6 +1518,37 @@ impl Lower<'_> {
                 }
                 self.e(Inst::MovF { dst: d, src: rx });
                 self.e(Inst::FAbs { double, dst: d, src: None })
+            }
+            I::Cast(CastOp::Bitcast, o) if self.fused[o.index()] && self.bits_of_floats(v).is_some() => {
+                let ([a, b], _) = self.bits_of_floats(v).expect("checked");
+                let double = t == Some(Type::F64);
+                let avx = self.has(Features::AVX);
+                let d = self.reg(v);
+                let masked = |l: &mut Self, d: Reg, x: Value, m: u64| {
+                    let rx = l.reg(x);
+                    if avx {
+                        return l.e(Inst::FPool { op: Sse::ANDPS, dst: d, src: Some(rx), mask: lanes16(double, m) });
+                    }
+                    l.e(Inst::MovF { dst: d, src: rx });
+                    l.e(Inst::FPool { op: Sse::ANDPS, dst: d, src: None, mask: lanes16(double, m) })
+                };
+                let BitsPart::Masked(x, m) = a else { unreachable!("a constant second") };
+                match b {
+                    BitsPart::Const(k) => {
+                        masked(self, d, x, m);
+                        self.e(Inst::FPool { op: Sse::ORPS, dst: d, src: avx.then_some(d), mask: lanes16(double, k) })
+                    }
+                    BitsPart::Masked(y, my) => {
+                        let tmp = self.tmp(Class::Float);
+                        masked(self, tmp, y, my);
+                        masked(self, d, x, m);
+                        if avx {
+                            self.e(Inst::Vex { op: Sse::ORPS, dst: d, a: Some(d), src: tmp, imm: None, wide: false })
+                        } else {
+                            self.e(Inst::Sse { op: Sse::ORPS, dst: d, src: tmp, imm: None })
+                        }
+                    }
+                }
             }
             I::Cast(op, a) => self.cast(v, op, a),
             I::Select(c, ..) if self.fused[c.index()] => {

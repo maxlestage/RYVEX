@@ -444,6 +444,15 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `fidbr` (`fiebr`): rounded to an integer in the mode `m3`, 1 to the
+    /// nearest, away from zero between two, 4 to the even one between two,
+    /// 5 toward zero, 6 toward plus infinity, 7 toward minus infinity.
+    FRint {
+        double: bool,
+        m3: u8,
+        dst: Reg,
+        src: Reg,
+    },
     /// A copy of the 64 bits of a float register, of either format.
     FMov {
         dst: Reg,
@@ -529,6 +538,7 @@ impl MachInst for Inst {
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src, .. }
             | Inst::FSqrt { dst, src, .. }
+            | Inst::FRint { dst, src, .. }
             | Inst::CvtIF { dst, src, .. }
             | Inst::CvtFF { dst, src, .. }
             | Inst::MovIF { dst, src, .. }
@@ -719,6 +729,8 @@ const SGRK: u16 = 0xb9e9;
 const LCEBR: u16 = 0xb303;
 const SQEBR: u16 = 0xb314;
 const SQDBR: u16 = 0xb315;
+const FIEBR: u16 = 0xb357;
+const FIDBR: u16 = 0xb35f;
 const LDEBR: u16 = 0xb304;
 const CEBR: u16 = 0xb309;
 const AEBR: u16 = 0xb30a;
@@ -1403,6 +1415,9 @@ impl Asm {
             }
             Inst::FNeg { double, dst, src } => self.rre(if *double { LCDBR } else { LCEBR }, fr(r(dst)), fr(r(src))),
             Inst::FSqrt { double, dst, src } => self.rre(if *double { SQDBR } else { SQEBR }, fr(r(dst)), fr(r(src))),
+            Inst::FRint { double, m3, dst, src } => {
+                self.rrf(if *double { FIDBR } else { FIEBR }, *m3, 0, fr(r(dst)), fr(r(src)))
+            }
             Inst::FMov { dst, src } => self.fmov(r(dst), r(src)),
             Inst::FZero { dst } => self.rre(LZDR, fr(r(dst)), 0),
             Inst::FCmp { mask, double, dst, a, b } => {

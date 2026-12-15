@@ -72,6 +72,12 @@ pub mod consts {
     pub const RYVEX_UNOP_NOT: u32 = 1;
     pub const RYVEX_UNOP_FNEG: u32 = 2;
     pub const RYVEX_UNOP_FSQRT: u32 = 3;
+    pub const RYVEX_UNOP_FFLOOR: u32 = 4;
+    pub const RYVEX_UNOP_FCEIL: u32 = 5;
+    pub const RYVEX_UNOP_FTRUNC: u32 = 6;
+    pub const RYVEX_UNOP_FNEAREST: u32 = 7;
+    pub const RYVEX_UNOP_FROUND: u32 = 8;
+    pub const RYVEX_UNOP_FRINT: u32 = 9;
     // ryvex_icond_t
     pub const RYVEX_ICMP_EQ: u32 = 0;
     pub const RYVEX_ICMP_NE: u32 = 1;

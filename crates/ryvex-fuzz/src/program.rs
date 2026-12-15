@@ -515,7 +515,17 @@ impl Gen<'_, '_> {
     fn float_unary(&mut self) {
         let ty = self.float_ty();
         let a = self.value(ty);
-        let op = self.rng.pick(&[UnOp::FNeg, UnOp::FSqrt, UnOp::FSqrt]);
+        let op = self.rng.pick(&[
+            UnOp::FNeg,
+            UnOp::FSqrt,
+            UnOp::FSqrt,
+            UnOp::FFloor,
+            UnOp::FCeil,
+            UnOp::FTrunc,
+            UnOp::FNearest,
+            UnOp::FRound,
+            UnOp::FRint,
+        ]);
         let v = self.b.unary(op, a);
         self.push(v);
         self.spend(1);

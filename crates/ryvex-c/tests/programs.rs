@@ -283,11 +283,11 @@ fn c_programs_on_x86_64() {
 
 /// Every program for a processor of x86-64-v3 (SSE4.1, SSE4.2, AVX in the
 /// encodings of VEX, AVX2, the vectors of 32 bytes in ymm registers), and
-/// those of vectors with `-mssse3`, `-msse4.1` and `-mavx` alone (the
-/// encodings of SSE; of VEX, the integers of 32 bytes by halves), as far
-/// as this processor has them: what they print is that of the reference,
-/// and that of clang with the same option at -O0 and -O2 for the programs
-/// of vectors.
+/// those of vectors and of roundings (`roundsd` from SSE4.1 on) with
+/// `-mssse3`, `-msse4.1` and `-mavx` alone (the encodings of SSE; of VEX,
+/// the integers of 32 bytes by halves), as far as this processor has them:
+/// what they print is that of the reference, and that of clang with the
+/// same option at -O0 and -O2 for those programs.
 #[test]
 fn c_programs_on_x86_64_with_extensions() {
     use ryvex_codegen::cpu::{self, Features};
@@ -312,7 +312,7 @@ fn c_programs_on_x86_64_with_extensions() {
             continue;
         }
         run_all(&format!("x86-64{flag}"), |p, dir| {
-            let vectors = p.name.starts_with("simd") || p.name == "vectors";
+            let vectors = p.name.starts_with("simd") || matches!(p.name.as_str(), "vectors" | "rounding");
             if !all && !vectors {
                 return Ok(" (not of vectors)".into());
             }
@@ -598,6 +598,12 @@ const LP64_ONLY: &[&str] = &[];
 /// program of clang does: compiled only, for ARMv7.
 const WIDE_SHIFTS: &[&str] = &["sieve"];
 
+/// The programs that call the functions of mathematics of the C library,
+/// which clang's program for a target of 32 bits has nowhere to take from
+/// (RYVEX computes them in place): their output, the same on every target,
+/// is compared with the one of the program of the system's compiler.
+const HOST_REFERENCE: &[&str] = &["rounding"];
+
 /// A target of 32-bit pointers: how clang names it and runs its programs.
 struct Target32 {
     arch: Arch,
@@ -703,6 +709,9 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
     let runs =
         !LP64_ONLY.contains(&p.name.as_str()) && !(t.arch == Arch::Armv7 && WIDE_SHIFTS.contains(&p.name.as_str()));
     let mut want = None;
+    if HOST_REFERENCE.contains(&p.name.as_str()) {
+        want = Some(reference(p, dir)?);
+    }
     let mut notes = String::new();
     // The program by clang, linked with what it needs.
     let reference = |extra: &[&str]| -> Result<Outcome, String> {

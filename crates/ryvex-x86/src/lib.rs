@@ -194,6 +194,8 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// position read the global offset table from ebx too.
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The roundings of floats the processor has no instruction for (none in SSE2).
+    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for i686", f.name)));
     }

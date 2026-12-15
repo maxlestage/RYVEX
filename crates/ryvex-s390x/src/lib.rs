@@ -123,6 +123,8 @@ fn compile(
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The roundings of floats the processor has no instruction for (`fidbr` and `fiebr`, of every mode).
+    let f = &*ryvex_codegen::rounding::expand(f, &|_, _| true);
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for s390x", f.name)));
     }

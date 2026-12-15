@@ -38,6 +38,15 @@ pub(crate) fn eval(f: &Function, inst: &Inst, ty: Option<Type>, get: impl Fn(Val
         Inst::Unary(UnOp::Not, a) => !get(*a)?,
         Inst::Unary(UnOp::FNeg, a) => crate::util::bits_of_float(t, -float_of(t, get(*a)?)),
         Inst::Unary(UnOp::FSqrt, a) => crate::util::bits_of_float(t, ryvex_ir::interp::sqrt(t, float_of(t, get(*a)?))),
+        Inst::Unary(op, a) if op.is_rounding() && t.is_float() => {
+            let x = float_of(t, get(*a)?);
+            let r = op.round(t, x);
+            // `frint` of a fraction is of the rounding mode when it runs.
+            if *op == UnOp::FRint && r != x {
+                return None;
+            }
+            crate::util::bits_of_float(t, r)
+        }
         Inst::Icmp(c, a, b) => c.eval(f.ty(*a)?, get(*a)?, get(*b)?) as u64,
         Inst::Fcmp(c, a, b) => {
             let at = f.ty(*a)?;
@@ -222,6 +231,7 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
             Inst::Unary(inner, x) if inner == op => Some(Simple::Value(x)),
             _ => None,
         },
+        Inst::Unary(op, a) if op.is_rounding() => simplify_rounding(f, op, a, ty),
         Inst::Icmp(c, a, b) => simplify_icmp(f, c, a, b),
         Inst::Select(c, a, b) => {
             if a == b {
@@ -295,6 +305,32 @@ fn simplify(f: &mut Function, v: Value, pool: &mut ConstPool) -> Option<Simple> 
             } else {
                 None
             }
+        }
+        _ => None,
+    }
+}
+
+/// A rounding to an integer ([`UnOp::FFloor`] and the others) of what is
+/// an integer already: of another rounding, of a conversion from an
+/// integer (whose zero is `+0.0`, which every rounding keeps). Of a vector
+/// constant, whose lanes are no NaN: the constant of the rounded lanes
+/// (for `frint`, of lanes already integers).
+fn simplify_rounding(f: &Function, op: UnOp, a: Value, ty: Type) -> Option<Simple> {
+    match *f.inst(a) {
+        Inst::Unary(inner, _) if inner.is_rounding() => Some(Simple::Value(a)),
+        Inst::Cast(CastOp::SIToF | CastOp::UIToF, _) => Some(Simple::Value(a)),
+        Inst::VConst(bytes) => {
+            let lane = ty.lane()?;
+            let x = ryvex_ir::vector::from_bytes(&bytes);
+            let lanes = (0..ty.lanes()).map(|i| ryvex_ir::vector::lane(x, lane, i));
+            if lanes.clone().any(|bits| float_of(lane.ty(), bits).is_nan()) {
+                return None;
+            }
+            let r = ryvex_ir::vector::unary(op, ty, x);
+            if op == UnOp::FRint && r != x {
+                return None;
+            }
+            Some(Simple::Inst(Inst::VConst(ryvex_ir::vector::to_bytes(r))))
         }
         _ => None,
     }

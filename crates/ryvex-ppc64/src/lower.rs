@@ -423,6 +423,10 @@ impl Lower<'_> {
                     },
                     UnOp::FNeg => self.e(Inst::FNeg { dst: d, src: ra }),
                     UnOp::FSqrt => self.e(Inst::FSqrt { double: t == Type::F64, dst: d, src: ra }),
+                    op => {
+                        let word = crate::inst::frint(op).expect("fnearest is computed before");
+                        self.e(Inst::FRint { word, dst: d, src: ra })
+                    }
                 }
             }
             I::Icmp(c, a, b) => self.icmp(v, c, a, b),

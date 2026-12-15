@@ -131,6 +131,10 @@ fn compile(
     got: &dyn Fn(&str) -> bool,
 ) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The roundings of floats the processor has no instruction for (`frint`
+    // rounds in the mode of the processor: `fnearest` in the default one).
+    let f =
+        &*ryvex_codegen::rounding::expand(f, &|op, _| matches!(op, ryvex_ir::UnOp::FNearest | ryvex_ir::UnOp::FRint));
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for LoongArch",

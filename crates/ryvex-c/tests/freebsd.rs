@@ -227,10 +227,19 @@ fn check_program(f: &FreeBsd, path: &Path, dir: &TempDir, imports: &std::sync::M
     Ok(())
 }
 
+/// The programs whose build of reference clang cannot link for a machine,
+/// with why.
+const CLANG_CANNOT: [(Arch, &str, &str); 1] = [(
+    Arch::X86_64,
+    "rounding.c",
+    "without SSE4.1 the program of clang calls roundeven and roundevenf, which the libm of FreeBSD does not have",
+)];
+
 fn c_programs(arch: Arch) {
     let Some(f) = FreeBsd::with_root(arch) else { return };
     let dir = TempDir::new(&format!("programs-{}", arch.name()));
-    let programs = programs();
+    let mut programs = programs();
+    programs.retain(|p| !CLANG_CANNOT.iter().any(|(a, name, _)| *a == arch && p.ends_with(name)));
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).min(4);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::Mutex::new(vec![]);

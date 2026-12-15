@@ -551,6 +551,15 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// A rounding to an integer, of a double or of a single in the double
+    /// format: `frim` toward minus infinity, `frip` toward plus infinity,
+    /// `friz` toward zero, `frin` to the nearest, away from zero between
+    /// two (see [`frint`]).
+    FRint {
+        word: u32,
+        dst: Reg,
+        src: Reg,
+    },
     /// A copy of a float register: an `f32` is there in the double format,
     /// so that this is also its conversion to `f64`.
     FMov {
@@ -629,6 +638,7 @@ impl MachInst for Inst {
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src }
             | Inst::FSqrt { dst, src, .. }
+            | Inst::FRint { dst, src, .. }
             | Inst::FRound { dst, src }
             | Inst::CvtIF { dst, src, .. }
             | Inst::MovIF { dst, src, .. }
@@ -886,6 +896,20 @@ const FNEG: u32 = 0xfc00_0050;
 const FSQRTS: u32 = 0xec00_002c;
 const FMR: u32 = 0xfc00_0090;
 const FRSP: u32 = 0xfc00_0018;
+
+/// The word of `frim`, `frip`, `friz` or `frin` for a rounding of the IR;
+/// none for `fnearest`, which POWER has only in the rounding mode of the
+/// program (`xsrdpic`).
+pub fn frint(op: ryvex_ir::UnOp) -> Option<u32> {
+    use ryvex_ir::UnOp;
+    Some(match op {
+        UnOp::FFloor => 0xfc00_03d0,
+        UnOp::FCeil => 0xfc00_0390,
+        UnOp::FTrunc => 0xfc00_0350,
+        UnOp::FRound => 0xfc00_0310,
+        _ => return None,
+    })
+}
 const FCMPU: u32 = 0xfc00_0000;
 /// Integers to floats: `fcfids`, to which [`DOUBLE`] and [`UNSIGNED`] add.
 const FCFIDS: u32 = 0xec00_069c;
@@ -1549,6 +1573,7 @@ impl Asm {
                 self.word(enc_x(FSQRTS | if *double { DOUBLE } else { 0 }, r(dst), 0, r(src)))
             }
             Inst::FMov { dst, src } => self.fmr(r(dst), r(src)),
+            Inst::FRint { word, dst, src } => self.word(enc_x(*word, r(dst), 0, r(src))),
             Inst::FRound { dst, src } => self.word(enc_x(FRSP, r(dst), 0, r(src))),
             Inst::FCmp { cond, dst, a, b } => {
                 self.word(enc_x(FCMPU, 0, r(a), r(b)));

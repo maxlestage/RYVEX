@@ -438,10 +438,9 @@ impl Checker<'_> {
             }
             Inst::Unary(op, a) => {
                 let (ta, t) = (self.ty(*a)?, self.ty(v)?);
-                want(
-                    ta == t && !t.is_vector() && matches!(op, UnOp::FNeg | UnOp::FSqrt) == t.is_float(),
-                    "bad unary operation",
-                )
+                // The roundings also of vectors of floats, lane by lane.
+                let float = t.is_float() || (op.is_rounding() && t.lane().is_some_and(Lane::is_float));
+                want(ta == t && (!t.is_vector() || op.is_rounding()) && op.is_float() == float, "bad unary operation")
             }
             Inst::VConst(bytes) => want(
                 ty.is_some_and(Type::is_vector) && bytes[ty.map_or(0, Type::bytes) as usize..].iter().all(|&b| b == 0),

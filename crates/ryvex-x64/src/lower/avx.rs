@@ -35,6 +35,7 @@ pub fn native(f: &Function, inst: &I, lane: Lane) -> bool {
         },
         I::VIcmp(..) => avx2,
         I::VFcmp(..) => true,
+        I::Unary(op, _) => round_imm(op).is_some(),
         I::VShuffle(_, _, picks) => plan_wide(lane, &picks, cpu).is_some(),
         I::Cast(op, a) => matches!(
             (op, lane_of(a), lane),
@@ -160,6 +161,7 @@ impl Lower<'_> {
                 self.e(Inst::Vex { op: Sse::VINSERTF128, dst: d, a: Some(ra), src: rb, imm: Some(1), wide: true })
             }
             I::VBin(op, a, b) => self.vbin(v, op, a, b),
+            I::Unary(op, a) => self.vround(v, op, a),
             I::VIcmp(c, a, b) => self.vicmp(v, c, a, b),
             I::VFcmp(c, a, b) => self.vfcmp(v, c, a, b),
             I::VShuffle(a, b, picks) => {

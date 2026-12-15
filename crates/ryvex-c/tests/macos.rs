@@ -488,8 +488,12 @@ fn programs_of_the_c_library_need_what_those_of_clang_need() {
                 .unwrap();
             assert!(out.status.success(), "clang, {what}: {}", String::from_utf8_lossy(&out.stderr));
             let mut theirs = needs(&std::fs::read(&o).unwrap());
-            let ours =
-                needs(&ryvex_codegen::write_object(&object(&compiled(&path, arch, Level::O0, &[]), arch)).unwrap());
+            // clang is given -fno-builtin: so is RYVEX, whose calls of the C
+            // library (rint) then stay calls as clang's do.
+            let mut options = Options::for_target(Target::new(arch, Os::Macos), Level::O0);
+            options.builtins = false;
+            let c = ryvex_c::compile_unit(&path, &options).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let ours = needs(&ryvex_codegen::write_object(&object(&c, arch)).unwrap());
             theirs.retain(|s| ours.contains(s) || !ONLY_CLANG.contains(&s.as_str()));
             assert_eq!(ours, theirs, "{what}");
             compared += 1;

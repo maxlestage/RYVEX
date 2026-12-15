@@ -325,6 +325,16 @@ impl Sse {
     /// set, those of the first source elsewhere.
     pub const VPBLENDD: Sse = Sse::m3a(0x02);
     pub const BLENDPD: Sse = Sse::m3a(0x0d);
+    /// SSE4.1: the floats (doubles) of `src` rounded to integers as the
+    /// immediate says (0 to the nearest, the even one between two, 1
+    /// toward minus infinity, 2 toward plus infinity, 3 toward zero; 8
+    /// added keeps the flag of inexact results clear); `roundss`, `roundsd`
+    /// the low one alone, the others of `dst` kept (whose value they are
+    /// not read for).
+    pub const ROUNDPS: Sse = Sse::m3a(0x08).writing();
+    pub const ROUNDPD: Sse = Sse::m3a(0x09).writing();
+    pub const ROUNDSS: Sse = Sse::m3a(0x0a).writing();
+    pub const ROUNDSD: Sse = Sse::m3a(0x0b).writing();
     /// The logic of floats, for the integers of 32 bytes on AVX alone.
     pub const ANDPS: Sse = Sse::of(0, 0x54);
     pub const ORPS: Sse = Sse::of(0, 0x56);
@@ -738,6 +748,28 @@ pub enum Inst {
         double: bool,
         dst: Reg,
         src: Option<Reg>,
+    },
+    /// An operation of floats (`andps`, `orps`, `subsd`...) of `dst` and
+    /// a constant of 16 bytes of the pool ([`Asm::pool`]), as
+    /// [`Inst::FAbs`] with another mask: `andps dst, [mask]`, `vandps dst,
+    /// src, [mask]` with `src`. The bits of floats put together without a
+    /// general register (`copysign`).
+    FPool {
+        op: Sse,
+        dst: Reg,
+        src: Option<Reg>,
+        mask: [u8; 16],
+    },
+    /// A rounding of a float to an integer without SSE4.1 (see
+    /// [`Asm::round_sse2`]). t1: general; t2, t3: XMM.
+    RoundSse2 {
+        op: ryvex_ir::UnOp,
+        double: bool,
+        dst: Reg,
+        src: Reg,
+        t1: Reg,
+        t2: Reg,
+        t3: Reg,
     },
     CvtIF {
         double: bool,
@@ -1228,8 +1260,12 @@ impl MachInst for Inst {
                 f(&mut Reg::phys(RAX), Def);
                 f(&mut Reg::phys(RDX), Def)
             }
-            Inst::FNeg { dst, src: None, .. } | Inst::FAbs { dst, src: None, .. } => f(dst, UseDef),
-            Inst::FNeg { dst, src: Some(src), .. } | Inst::FAbs { dst, src: Some(src), .. } => {
+            Inst::FNeg { dst, src: None, .. }
+            | Inst::FAbs { dst, src: None, .. }
+            | Inst::FPool { dst, src: None, .. } => f(dst, UseDef),
+            Inst::FNeg { dst, src: Some(src), .. }
+            | Inst::FAbs { dst, src: Some(src), .. }
+            | Inst::FPool { dst, src: Some(src), .. } => {
                 f(src, Use);
                 f(dst, Def)
             }
@@ -1243,6 +1279,14 @@ impl MachInst for Inst {
                 f(dst, Def);
                 f(t1, Def);
                 f(t2, Def)
+            }
+            Inst::RoundSse2 { dst, src, t1, t2, t3, .. } => {
+                // Read once, into t3, first.
+                f(src, Use);
+                f(dst, Def);
+                f(t1, Def);
+                f(t2, Def);
+                f(t3, Def)
             }
             Inst::StackAlloc { size, dst, .. } => {
                 f(size, UseDef);
@@ -2169,6 +2213,12 @@ impl Asm {
                 self.b(Sse::ANDPS.op);
                 self.pooled(d, Asm::abs_mask(*double));
             }
+            Inst::FPool { op, dst, src, mask } => {
+                let d = xmm(*dst);
+                self.vex(*op, false, d, Some(xmm(src.unwrap_or(*dst))), Reg::phys(0));
+                self.b(op.op);
+                self.pooled(d, *mask);
+            }
             Inst::CvtIF { double, s, dst, src } => {
                 // vxorps first: no dependency on the old value of dst.
                 let d = xmm(*dst);
@@ -2679,6 +2729,15 @@ impl Asm {
                 self.code.extend_from_slice(&[0x0f, 0x54]);
                 self.pooled(xmm(*dst), Asm::abs_mask(*double));
             }
+            Inst::FPool { op, dst, src, mask } => {
+                debug_assert!(src.is_none_or(|s| s == *dst), "the operations of SSE have two operands");
+                if op.prefix != 0 {
+                    self.b(op.prefix);
+                }
+                self.rex(false, xmm(*dst), Reg::phys(0), false);
+                self.code.extend_from_slice(&[0x0f, op.op]);
+                self.pooled(xmm(*dst), *mask);
+            }
             Inst::CvtIF { double, s, dst, src } => {
                 // xorps first: no dependency on the old value of dst.
                 self.rex(false, xmm(*dst), xmm(*dst), false);
@@ -2834,7 +2893,86 @@ impl Asm {
             Inst::FToISat { double, signed, bits, dst, src, t1, t2 } => {
                 self.f_to_i_sat(*double, *signed, *bits, *dst, *src, *t1, *t2, frame)
             }
+            Inst::RoundSse2 { op, double, dst, src, t1, t2, t3 } => {
+                self.round_sse2(*op, *double, *dst, *src, *t1, *t2, *t3, frame)
+            }
         }
+    }
+
+    /// `dst` = the rounding `op` of `src` (`ffloor`, `fceil`, `ftrunc`,
+    /// `fnearest`, `fround`, `frint`) with the instructions of SSE2: a
+    /// number of at least `2^52` (`2^23`) in magnitude, an infinity or a NaN
+    /// (an exponent of 1075, 150, or more) is its own result; the others go
+    /// through a 64-bit integer, by `cvttsd2si` (toward zero), `cvtsd2si`
+    /// (in the mode of MXCSR, for `frint` and `fnearest`) or `cvttsd2si` of
+    /// `x + copysign(p, x)` (`fround`, `p` the largest float below 0.5),
+    /// back by `cvtsi2sd`; `ffloor` (`fceil`) takes one off (adds one) where
+    /// that is above (below) `x`, and the sign of `x` is put on the result
+    /// (`fceil -0.5` is `-0.0`). t1: general; t2, t3: XMM.
+    #[allow(clippy::too_many_arguments)]
+    fn round_sse2(
+        &mut self,
+        op: ryvex_ir::UnOp,
+        double: bool,
+        dst: Reg,
+        src: Reg,
+        t1: Reg,
+        t2: Reg,
+        t3: Reg,
+        fr: &Frame,
+    ) {
+        use ryvex_ir::UnOp;
+        let fs = if double { Size::Q } else { Size::D };
+        let scalar = |x: f64| -> [u8; 16] {
+            let bits = if double { x.to_bits() as u128 } else { (x as f32).to_bits() as u128 };
+            bits.to_le_bytes()
+        };
+        // x in t3, from which it is read: `src` may share a register with
+        // t2 or `dst`. `dst` is x itself unless the exponent says that a
+        // fraction may be left.
+        let x = t3;
+        self.emit(&Inst::MovF { dst: x, src }, fr, None);
+        self.emit(&Inst::MovFI { s: fs, dst: t1, src: x }, fr, None);
+        self.emit(&Inst::ShiftImm { op: Shift::Shl, s: fs, dst: t1, imm: 1 }, fr, None);
+        self.emit(&Inst::ShiftImm { op: Shift::Shr, s: fs, dst: t1, imm: if double { 53 } else { 24 } }, fr, None);
+        self.emit(&Inst::CmpImm { s: fs, a: t1, imm: if double { 1075 } else { 150 } }, fr, None);
+        self.emit(&Inst::MovF { dst, src: x }, fr, None);
+        let large = self.jcc8(Cc::Ae);
+        let rounded = if op == UnOp::FRound {
+            let p =
+                if double { f64::from_bits(0.5f64.to_bits() - 1) } else { f32::from_bits(0.5f32.to_bits() - 1) as f64 };
+            self.emit(&Inst::MovF { dst: t2, src: x }, fr, None);
+            self.emit(&Inst::FPool { op: Sse::ANDPS, dst: t2, src: None, mask: Asm::sign_mask(double) }, fr, None);
+            self.emit(&Inst::FPool { op: Sse::ORPS, dst: t2, src: None, mask: scalar(p) }, fr, None);
+            self.emit(&Inst::FAlu { op: FOp::Add, double, dst: t2, src: x }, fr, None);
+            t2
+        } else {
+            x
+        };
+        if matches!(op, UnOp::FRint | UnOp::FNearest) {
+            // cvtsd2si t1, x
+            let cvt = Sse { w: true, ..Sse::of(Asm::fp(double), 0x2d) };
+            if self.vex {
+                self.vex_op(cvt, t1, None, xmm(rounded));
+            } else {
+                self.sse(Asm::fp(double), 0x2d, true, t1, xmm(rounded));
+            }
+        } else {
+            self.emit(&Inst::CvtFI { double, s: Size::Q, dst: t1, src: rounded }, fr, None);
+        }
+        self.emit(&Inst::CvtIF { double, s: Size::Q, dst, src: t1 }, fr, None);
+        if matches!(op, UnOp::FFloor | UnOp::FCeil) {
+            let (a, b, step) = if op == UnOp::FFloor { (dst, x, FOp::Sub) } else { (x, dst, FOp::Add) };
+            self.emit(&Inst::Ucomi { double, a, b }, fr, None);
+            let exact = self.jcc8(Cc::Be);
+            let op = Sse::of(Asm::fp(double), step as u8);
+            self.emit(&Inst::FPool { op, dst, src: None, mask: scalar(1.0) }, fr, None);
+            self.here8(exact);
+        }
+        // The sign of x.
+        self.emit(&Inst::FPool { op: Sse::ANDPS, dst: x, src: None, mask: Asm::sign_mask(double) }, fr, None);
+        self.emit(&Inst::Sse { op: Sse::ORPS, dst, src: x, imm: None }, fr, None);
+        self.here8(large);
     }
 
     /// `dst = src as iN/uN`, as Rust defines it. t1: general, t2: XMM.
@@ -3182,6 +3320,18 @@ mod tests {
                     });
                     assert!(code.len() < 140, "{double} {signed} {bits}: {}", code.len());
                 }
+            }
+            for op in ryvex_ir::UnOp::ROUNDINGS {
+                let code = one(Inst::RoundSse2 {
+                    op,
+                    double,
+                    dst: r(XMM0 + 12),
+                    src: r(XMM0 + 13),
+                    t1: r(R11),
+                    t2: r(XMM0 + 14),
+                    t3: r(XMM0 + 15),
+                });
+                assert!(code.len() < 120, "{op} {double}: {}", code.len());
             }
             let code = one(Inst::CvtU64F { double, dst: r(XMM0 + 9), src: r(R12), tmp: r(R11) });
             assert!(!code.windows(2).any(|w| w == [0x0f, 0x80 + Cc::S as u8]), "{code:x?}");

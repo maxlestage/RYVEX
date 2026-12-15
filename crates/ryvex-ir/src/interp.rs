@@ -333,6 +333,7 @@ impl<'m> Interpreter<'m> {
                     Inst::Unary(UnOp::Not, a) => !g(*a) & t.mask(),
                     Inst::Unary(UnOp::FNeg, a) => unfloat(t, -float(t, g(*a))),
                     Inst::Unary(UnOp::FSqrt, a) => unfloat(t, sqrt(t, float(t, g(*a)))),
+                    Inst::Unary(op, a) => unfloat(t, op.round(t, float(t, g(*a)))),
                     Inst::Icmp(c, a, b) => c.eval(f.value_type(*a), g(*a), g(*b)) as u64,
                     Inst::Fcmp(c, a, b) => {
                         let at = f.value_type(*a);
@@ -527,6 +528,7 @@ impl<'m> Interpreter<'m> {
         Ok(Some(match f.inst(v) {
             Inst::VConst(bytes) => vector::from_bytes(bytes),
             Inst::VBin(op, a, b) => vector::bin(*op, ty, w(a), w(b)),
+            Inst::Unary(op, a) => vector::unary(*op, ty, w(a)),
             Inst::VIcmp(c, a, b) => vector::icmp(*c, ty, w(a), w(b)),
             Inst::VFcmp(c, a, b) => vector::fcmp(*c, f.value_type(*a), w(a), w(b)),
             Inst::VSplat(x) => vector::from_lanes(l, (0..ty.lanes()).map(|_| scalar(x))),

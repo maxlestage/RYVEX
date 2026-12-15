@@ -239,9 +239,11 @@ b0:
     (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
 }
 
-/// A C file compiled by ryvex-c for macOS.
+/// A C file compiled by ryvex-c for macOS, with `-fno-builtin` as clang
+/// is given it here: the calls of the C library stay calls.
 fn by_ryvex_c(path: &Path, arch: Arch, level: ryvex_c::Level) -> ryvex_c::Compiled {
-    let options = ryvex_c::Options::for_target(Target::new(arch, Os::Macos), level);
+    let mut options = ryvex_c::Options::for_target(Target::new(arch, Os::Macos), level);
+    options.builtins = false;
     ryvex_c::compile_unit(path, &options).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 

@@ -263,6 +263,13 @@ impl Lower<'_> {
                     }
                 }
             }
+            // `frintm v.4s`...: every rounding has its instruction.
+            I::Unary(op, a) => {
+                let (ra, d) = (self.reg(a), self.reg(v));
+                let wide = if t.and_then(Type::lane) == Some(Lane::F64) { 1 << 22 } else { 0 };
+                let (_, word) = crate::inst::frint(op).expect("a rounding");
+                self.neon2(word | wide, d, ra)
+            }
             I::Cast(op, a) => {
                 let (ra, d) = (self.reg(a), self.reg(v));
                 let to = t.and_then(Type::lane).expect("a vector");

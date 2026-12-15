@@ -1467,3 +1467,11 @@ fn check_tables(obj: &ryvex_codegen::Object, slot: usize, relative: &str, absolu
     // the two types of @guarded, the three objects.
     assert_eq!(seen, obj.functions.len() + 1 + 2 + 2 + 3, "{text}");
 }
+
+/// The roundings of floats to integers on edge values, of `f64` and `f32`,
+/// scalar and in vectors, and the bits of floats put together as
+/// `copysign` and `fabs` are written.
+#[test]
+fn roundings_of_floats() {
+    check("roundings", include_str!("../../ryvex-ir/tests/roundings.ry-ir"));
+}

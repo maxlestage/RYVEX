@@ -795,6 +795,21 @@ impl Emitter<'_, '_> {
                 self.get(*a);
                 self.op(if t == Type::F32 { op::F32_SQRT } else { op::F64_SQRT });
             }
+            // `fround` is computed before (`ryvex_codegen::rounding`).
+            Inst::Unary(
+                o @ (UnOp::FFloor | UnOp::FCeil | UnOp::FTrunc | UnOp::FNearest | UnOp::FRound | UnOp::FRint),
+                a,
+            ) => {
+                self.get(*a);
+                let (f32_op, f64_op) = match o {
+                    UnOp::FFloor => (op::F32_FLOOR, op::F64_FLOOR),
+                    UnOp::FCeil => (op::F32_CEIL, op::F64_CEIL),
+                    UnOp::FTrunc => (op::F32_TRUNC, op::F64_TRUNC),
+                    UnOp::FNearest | UnOp::FRint => (op::F32_NEAREST, op::F64_NEAREST),
+                    _ => unreachable!("fround is computed before"),
+                };
+                self.op(if t == Type::F32 { f32_op } else { f64_op });
+            }
             Inst::Unary(UnOp::Neg, a) => {
                 if valtype(t) == ValType::I64 {
                     self.i64c(0);

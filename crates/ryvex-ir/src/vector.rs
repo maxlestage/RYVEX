@@ -138,6 +138,13 @@ pub fn bin(op: BinOp, t: Type, a: Bits, b: Bits) -> Bits {
     )
 }
 
+/// What a rounding ([`UnOp::FFloor`] and the others) gives on vectors of
+/// type `t`, lane by lane.
+pub fn unary(op: UnOp, t: Type, a: Bits) -> Bits {
+    let l = t.lane().expect("a vector");
+    from_lanes(l, (0..t.lanes()).map(|i| bits_of(l, op.round(l.ty(), float_of(l, lane(a, l, i))))))
+}
+
 /// What [`Inst::VIcmp`] gives on vectors of type `t`.
 pub fn icmp(c: ICond, t: Type, a: Bits, b: Bits) -> Bits {
     let l = t.lane().expect("a vector");
@@ -389,6 +396,11 @@ pub fn scalarize(f: &Function) -> Result<Function> {
                     };
                     (0..at.lanes() as usize).map(|i| lane_op(&mut g, &mut out, &inst, l, xa[i], xc[i])).collect()
                 }
+                Inst::Unary(op, a) => {
+                    let l = vt.expect("a vector").lane().expect("a vector");
+                    let xa = get_lanes(&mut g, &lanes, a, &mut entry_consts);
+                    xa.iter().map(|&y| add(&mut g, &mut out, Inst::Unary(op, y), Some(l.ty()))).collect()
+                }
                 Inst::VSplat(x) => vec![x; vt.expect("a vector").lanes() as usize],
                 Inst::VExtract(a, k) => {
                     let x = get_lanes(&mut g, &lanes, a, &mut entry_consts)[k as usize];
@@ -489,9 +501,10 @@ pub fn scalarize(f: &Function) -> Result<Function> {
 /// lane by lane from zeros; on vectors of 32 bytes, the operation on each
 /// half, which is asked of `native` in its turn ([`halves_of`]). `native`
 /// is asked of the operations ([`Inst::VBin`], [`Inst::VIcmp`],
-/// [`Inst::VFcmp`], [`Inst::VShuffle`], the conversions of vectors but
-/// `bitcast`, and [`Inst::VSplat`] of a vector of 32 bytes), with the type
-/// of their result.
+/// [`Inst::VFcmp`], [`Inst::VShuffle`], the roundings of vectors
+/// ([`Inst::Unary`]), the conversions of vectors but `bitcast`, and
+/// [`Inst::VSplat`] of a vector of 32 bytes), with the type of their
+/// result.
 pub fn expand(f: &mut Function, native: &dyn Fn(&Function, &Inst, Type) -> bool) -> bool {
     let mut changed = false;
     for b in 0..f.blocks.len() {
@@ -505,6 +518,7 @@ pub fn expand(f: &mut Function, native: &dyn Fn(&Function, &Inst, Type) -> bool)
             };
             let candidate = match inst {
                 Inst::VBin(..) | Inst::VIcmp(..) | Inst::VFcmp(..) | Inst::VShuffle(..) => true,
+                Inst::Unary(..) => ty.is_vector(),
                 Inst::Cast(op, a) => op != CastOp::Bitcast && ty.is_vector() && f.ty(a).is_some_and(Type::is_vector),
                 Inst::VSplat(_) => ty.is_wide(),
                 _ => false,
@@ -546,6 +560,16 @@ pub fn expand(f: &mut Function, native: &dyn Fn(&Function, &Inst, Type) -> bool)
                     let al = f.ty(a).and_then(Type::lane).expect("a vector");
                     let (xa, xc) = (extract(f, &mut out, a), extract(f, &mut out, c));
                     (0..xa.len()).map(|i| lane_op(f, &mut out, &inst, al, xa[i], xc[i])).collect()
+                }
+                Inst::Unary(op, a) => {
+                    let xa = extract(f, &mut out, a);
+                    xa.iter()
+                        .map(|&y| {
+                            let r = f.add_inst(Inst::Unary(op, y), Some(l.ty()));
+                            out.push(r);
+                            r
+                        })
+                        .collect()
                 }
                 Inst::VShuffle(a, c, picks) => {
                     let n = ty.lanes() as usize;
@@ -659,6 +683,10 @@ fn by_halves(
         Inst::Cast(op, a) => {
             let xa = both(a);
             [Inst::Cast(op, xa[0]), Inst::Cast(op, xa[1])]
+        }
+        Inst::Unary(op, a) => {
+            let xa = both(a);
+            [Inst::Unary(op, xa[0]), Inst::Unary(op, xa[1])]
         }
         Inst::VSplat(x) => [Inst::VSplat(x), Inst::VSplat(x)],
         Inst::VShuffle(a, c, picks) => {
@@ -808,6 +836,7 @@ pub fn split(f: &Function, target: &str) -> Result<Function> {
                 | Inst::VFcmp(..)
                 | Inst::VSplat(_)
                 | Inst::VShuffle(..)
+                | Inst::Unary(..)
                 | Inst::Cast(..) => {
                     let mut operands = vec![];
                     inst.for_each_arg(|a| operands.push(a));

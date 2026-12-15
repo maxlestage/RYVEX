@@ -83,8 +83,9 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    alone; -fmath-errno (the default elsewhere): the instruction where
                    the operand is not below zero, the call of the C library for the
                    others; clang's other uses of these options are not made
-  -fno-builtin, -fno-builtin-sqrt...   the calls to sqrt stay calls (also with
-                   -ffreestanding)
+  -fno-builtin, -fno-builtin-sqrt, -fno-builtin-floor...   the calls to sqrt,
+                   floor, ceil, trunc, rint, nearbyint, round, roundeven, fabs,
+                   copysign, fmin and fmax stay calls (also with -ffreestanding)
   -fno-strict-aliasing   the optimizer takes any load and store for one that may
                    reach any object; -fstrict-aliasing (the default, as with clang):
                    from -O1 on, an access of a type changes no object of another
@@ -887,7 +888,29 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-fno-math-errno" | "-ffast-math" => o.math_errno = Some(false),
             "-fno-fast-math" => o.math_errno = None,
             "-fbuiltin" => o.builtins = true,
-            "-fno-builtin" | "-fno-builtin-sqrt" | "-fno-builtin-sqrtf" => o.builtins = false,
+            "-fno-builtin" => o.builtins = false,
+            // The functions RYVEX computes in place: none of them is then.
+            _ if a.strip_prefix("-fno-builtin-").is_some_and(|f| {
+                let base = f.strip_suffix('f').unwrap_or(f);
+                matches!(
+                    base,
+                    "sqrt"
+                        | "floor"
+                        | "ceil"
+                        | "trunc"
+                        | "rint"
+                        | "nearbyint"
+                        | "round"
+                        | "roundeven"
+                        | "fabs"
+                        | "copysign"
+                        | "fmin"
+                        | "fmax"
+                )
+            }) =>
+            {
+                o.builtins = false
+            }
             // The others name functions RYVEX does not compute in place.
             _ if a.starts_with("-fno-builtin-") => {}
             _ if a.starts_with("-fvisibility=") => {

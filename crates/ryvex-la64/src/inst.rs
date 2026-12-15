@@ -486,6 +486,14 @@ pub enum Inst {
         dst: Reg,
         src: Reg,
     },
+    /// `frint.s` or `frint.d`: rounded to an integer in the rounding mode
+    /// of the program, to the nearest (the even one between two) unless
+    /// changed.
+    FRint {
+        double: bool,
+        dst: Reg,
+        src: Reg,
+    },
     /// A copy of the 64 bits of a float register.
     FMov {
         dst: Reg,
@@ -560,6 +568,7 @@ impl MachInst for Inst {
             | Inst::FMov { dst, src }
             | Inst::FNeg { dst, src, .. }
             | Inst::FSqrt { dst, src, .. }
+            | Inst::FRint { dst, src, .. }
             | Inst::CvtIF { dst, src, .. }
             | Inst::CvtFF { dst, src, .. }
             | Inst::MovIF { dst, src, .. }
@@ -754,6 +763,8 @@ const FNEG_S: u32 = 0x0114_1400;
 const FNEG_D: u32 = 0x0114_1800;
 const FSQRT_S: u32 = 0x0114_4400;
 const FSQRT_D: u32 = 0x0114_4800;
+const FRINT_S: u32 = 0x011e_4400;
+const FRINT_D: u32 = 0x011e_4800;
 const FMOV_D: u32 = 0x0114_9800;
 const MOVGR2FR_W: u32 = 0x0114_a400;
 const MOVGR2FR_D: u32 = 0x0114_a800;
@@ -1194,6 +1205,9 @@ impl Asm {
             Inst::FNeg { double, dst, src } => self.word(enc_2r(if *double { FNEG_D } else { FNEG_S }, r(dst), r(src))),
             Inst::FSqrt { double, dst, src } => {
                 self.word(enc_2r(if *double { FSQRT_D } else { FSQRT_S }, r(dst), r(src)))
+            }
+            Inst::FRint { double, dst, src } => {
+                self.word(enc_2r(if *double { FRINT_D } else { FRINT_S }, r(dst), r(src)))
             }
             Inst::FMov { dst, src } => {
                 if dst != src {

@@ -174,6 +174,16 @@ pub mod op {
     pub const F32_ADD: u8 = 0x92;
     pub const F64_NEG: u8 = 0x9a;
     pub const F64_SQRT: u8 = 0x9f;
+    /// `f32.ceil`, `f32.floor`, `f32.trunc`, `f32.nearest`; those of
+    /// `f64`.
+    pub const F32_CEIL: u8 = 0x8d;
+    pub const F32_FLOOR: u8 = 0x8e;
+    pub const F32_TRUNC: u8 = 0x8f;
+    pub const F32_NEAREST: u8 = 0x90;
+    pub const F64_CEIL: u8 = 0x9b;
+    pub const F64_FLOOR: u8 = 0x9c;
+    pub const F64_TRUNC: u8 = 0x9d;
+    pub const F64_NEAREST: u8 = 0x9e;
     /// `f64.add`; then sub, mul, div.
     pub const F64_ADD: u8 = 0xa0;
 

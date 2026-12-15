@@ -1,0 +1,3181 @@
+; The roundings of floats to integers on edge values (zeros, halves, the
+; last fractions below 2^52 and 2^23, large integers, subnormals,
+; infinities, NaN), of f64 and f32, scalar and in vectors, and the bits
+; of floats put together as copysign and fabs are written: each result
+; printed as its bits in hexadecimal, "nan" for any NaN. Generated: one
+; call per value, no address computed, for the targets of 32 bits too.
+
+data @f64s align 16 = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x33\x33\x33\x33\x33\x33\xd3\x3f\x33\x33\x33\x33\x33\x33\xd3\xbf\x00\x00\x00\x00\x00\x00\xe0\x3f\x00\x00\x00\x00\x00\x00\xe0\xbf\x66\x66\x66\x66\x66\x66\xe6\x3f\x66\x66\x66\x66\x66\x66\xe6\xbf\x00\x00\x00\x00\x00\x00\xf8\x3f\x00\x00\x00\x00\x00\x00\xf8\xbf\x00\x00\x00\x00\x00\x00\x04\x40\x00\x00\x00\x00\x00\x00\x04\xc0\x00\x00\x00\x00\x00\x00\x0c\x40\x00\x00\x00\x00\x00\x00\x0c\xc0\xff\xff\xff\xff\xff\xff\xdf\x3f\xff\xff\xff\xff\xff\xff\xdf\xbf\x01\x00\x00\x00\x00\x00\xe0\x3f\xff\xff\xff\xff\xff\xff\xf7\x3f\xff\xff\xff\xff\xff\xff\x2f\x43\xff\xff\xff\xff\xff\xff\x2f\xc3\xfe\xff\xff\xff\xff\xff\x1f\x43\x01\x00\x00\x00\x00\x00\x20\xc3\x00\x00\x00\x00\x00\x00\x30\x43\x01\x00\x00\x00\x00\x00\x30\xc3\x01\x00\x00\x00\x00\x00\x40\x43\x00\x00\x00\x57\x34\x6f\x9d\x41\x9c\x75\x00\x88\x3c\xe4\x37\xfe\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x80\x00\x00\x00\x00\x00\x00\xf0\x7f\x00\x00\x00\x00\x00\x00\xf0\xff\x00\x00\x00\x00\x00\x00\xf8\x7f"
+data @f32s align 16 = "\x00\x00\x00\x00\x00\x00\x00\x80\x9a\x99\x99\x3e\x9a\x99\x99\xbe\x00\x00\x00\x3f\x00\x00\x00\xbf\x33\x33\x33\x3f\x33\x33\x33\xbf\x00\x00\xc0\x3f\x00\x00\xc0\xbf\x00\x00\x20\x40\x00\x00\x20\xc0\x00\x00\x60\x40\x00\x00\x60\xc0\xff\xff\xff\x3e\xff\xff\xff\xbe\x01\x00\x00\x3f\xff\xff\xbf\x3f\xff\xff\xff\x4a\xff\xff\xff\xca\xfe\xff\x7f\x4a\x01\x00\x80\xca\x00\x00\x00\x4b\x01\x00\x00\xcb\x01\x00\x80\x4b\x00\xe7\x40\x46\xca\xf2\x49\xf1\x01\x00\x00\x00\x01\x00\x00\x80\x00\x00\x80\x7f\x00\x00\x80\xff\x00\x00\xc0\x7f"
+data @nan align 1 = "nan\n"
+
+fn @hex(i64) {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 24, 8
+  v2:i64 = iconst 15
+  v3:i64 = iconst 48
+  v4:i64 = iconst 87
+  v5:i64 = iconst 10
+  v6:i64 = iconst 60
+  v7:i64 = lshr v0, v6
+  v8:i64 = and v7, v2
+  v9:i8 = icmp ult v8, v5
+  v10:i64 = add v8, v3
+  v11:i64 = add v8, v4
+  v12:i64 = select v9, v10, v11
+  v13:i8 = trunc v12
+  store v13, v1+0
+  v14:i64 = iconst 56
+  v15:i64 = lshr v0, v14
+  v16:i64 = and v15, v2
+  v17:i8 = icmp ult v16, v5
+  v18:i64 = add v16, v3
+  v19:i64 = add v16, v4
+  v20:i64 = select v17, v18, v19
+  v21:i8 = trunc v20
+  store v21, v1+1
+  v22:i64 = iconst 52
+  v23:i64 = lshr v0, v22
+  v24:i64 = and v23, v2
+  v25:i8 = icmp ult v24, v5
+  v26:i64 = add v24, v3
+  v27:i64 = add v24, v4
+  v28:i64 = select v25, v26, v27
+  v29:i8 = trunc v28
+  store v29, v1+2
+  v30:i64 = iconst 48
+  v31:i64 = lshr v0, v30
+  v32:i64 = and v31, v2
+  v33:i8 = icmp ult v32, v5
+  v34:i64 = add v32, v3
+  v35:i64 = add v32, v4
+  v36:i64 = select v33, v34, v35
+  v37:i8 = trunc v36
+  store v37, v1+3
+  v38:i64 = iconst 44
+  v39:i64 = lshr v0, v38
+  v40:i64 = and v39, v2
+  v41:i8 = icmp ult v40, v5
+  v42:i64 = add v40, v3
+  v43:i64 = add v40, v4
+  v44:i64 = select v41, v42, v43
+  v45:i8 = trunc v44
+  store v45, v1+4
+  v46:i64 = iconst 40
+  v47:i64 = lshr v0, v46
+  v48:i64 = and v47, v2
+  v49:i8 = icmp ult v48, v5
+  v50:i64 = add v48, v3
+  v51:i64 = add v48, v4
+  v52:i64 = select v49, v50, v51
+  v53:i8 = trunc v52
+  store v53, v1+5
+  v54:i64 = iconst 36
+  v55:i64 = lshr v0, v54
+  v56:i64 = and v55, v2
+  v57:i8 = icmp ult v56, v5
+  v58:i64 = add v56, v3
+  v59:i64 = add v56, v4
+  v60:i64 = select v57, v58, v59
+  v61:i8 = trunc v60
+  store v61, v1+6
+  v62:i64 = iconst 32
+  v63:i64 = lshr v0, v62
+  v64:i64 = and v63, v2
+  v65:i8 = icmp ult v64, v5
+  v66:i64 = add v64, v3
+  v67:i64 = add v64, v4
+  v68:i64 = select v65, v66, v67
+  v69:i8 = trunc v68
+  store v69, v1+7
+  v70:i64 = iconst 28
+  v71:i64 = lshr v0, v70
+  v72:i64 = and v71, v2
+  v73:i8 = icmp ult v72, v5
+  v74:i64 = add v72, v3
+  v75:i64 = add v72, v4
+  v76:i64 = select v73, v74, v75
+  v77:i8 = trunc v76
+  store v77, v1+8
+  v78:i64 = iconst 24
+  v79:i64 = lshr v0, v78
+  v80:i64 = and v79, v2
+  v81:i8 = icmp ult v80, v5
+  v82:i64 = add v80, v3
+  v83:i64 = add v80, v4
+  v84:i64 = select v81, v82, v83
+  v85:i8 = trunc v84
+  store v85, v1+9
+  v86:i64 = iconst 20
+  v87:i64 = lshr v0, v86
+  v88:i64 = and v87, v2
+  v89:i8 = icmp ult v88, v5
+  v90:i64 = add v88, v3
+  v91:i64 = add v88, v4
+  v92:i64 = select v89, v90, v91
+  v93:i8 = trunc v92
+  store v93, v1+10
+  v94:i64 = iconst 16
+  v95:i64 = lshr v0, v94
+  v96:i64 = and v95, v2
+  v97:i8 = icmp ult v96, v5
+  v98:i64 = add v96, v3
+  v99:i64 = add v96, v4
+  v100:i64 = select v97, v98, v99
+  v101:i8 = trunc v100
+  store v101, v1+11
+  v102:i64 = iconst 12
+  v103:i64 = lshr v0, v102
+  v104:i64 = and v103, v2
+  v105:i8 = icmp ult v104, v5
+  v106:i64 = add v104, v3
+  v107:i64 = add v104, v4
+  v108:i64 = select v105, v106, v107
+  v109:i8 = trunc v108
+  store v109, v1+12
+  v110:i64 = iconst 8
+  v111:i64 = lshr v0, v110
+  v112:i64 = and v111, v2
+  v113:i8 = icmp ult v112, v5
+  v114:i64 = add v112, v3
+  v115:i64 = add v112, v4
+  v116:i64 = select v113, v114, v115
+  v117:i8 = trunc v116
+  store v117, v1+13
+  v118:i64 = iconst 4
+  v119:i64 = lshr v0, v118
+  v120:i64 = and v119, v2
+  v121:i8 = icmp ult v120, v5
+  v122:i64 = add v120, v3
+  v123:i64 = add v120, v4
+  v124:i64 = select v121, v122, v123
+  v125:i8 = trunc v124
+  store v125, v1+14
+  v126:i64 = iconst 0
+  v127:i64 = lshr v0, v126
+  v128:i64 = and v127, v2
+  v129:i8 = icmp ult v128, v5
+  v130:i64 = add v128, v3
+  v131:i64 = add v128, v4
+  v132:i64 = select v129, v130, v131
+  v133:i8 = trunc v132
+  store v133, v1+15
+  v134:i8 = iconst 10
+  store v134, v1+16
+  v135:i32 = iconst 1
+  v136:i64 = iconst 17
+  v137:i64 = sys write(v135, v1, v136)
+  ret
+}
+
+fn @show64(f64) {
+b0:
+  v0:f64 = param 0
+  v1:i8 = fcmp une v0, v0
+  br v1, b1, b2
+b1:
+  v2:ptr = addr @nan
+  v3:i32 = iconst 1
+  v4:i64 = iconst 4
+  v5:i64 = sys write(v3, v2, v4)
+  ret
+b2:
+  v6:i64 = bitcast v0
+  call @hex(v6)
+  ret
+}
+
+fn @show32(f32) {
+b0:
+  v0:f32 = param 0
+  v1:i8 = fcmp une v0, v0
+  br v1, b1, b2
+b1:
+  v2:ptr = addr @nan
+  v3:i32 = iconst 1
+  v4:i64 = iconst 4
+  v5:i64 = sys write(v3, v2, v4)
+  ret
+b2:
+  v6:i32 = bitcast v0
+  v7:i64 = zext v6
+  call @hex(v7)
+  ret
+}
+
+fn @scalars_f64() {
+b0:
+  v0:ptr = addr @f64s
+  v1:f64 = load v0+0
+  v2:f64 = ffloor v1
+  call @show64(v2)
+  v3:f64 = fceil v1
+  call @show64(v3)
+  v4:f64 = ftrunc v1
+  call @show64(v4)
+  v5:f64 = fnearest v1
+  call @show64(v5)
+  v6:f64 = fround v1
+  call @show64(v6)
+  v7:f64 = frint v1
+  call @show64(v7)
+  v8:f64 = load v0+8
+  v9:f64 = ffloor v8
+  call @show64(v9)
+  v10:f64 = fceil v8
+  call @show64(v10)
+  v11:f64 = ftrunc v8
+  call @show64(v11)
+  v12:f64 = fnearest v8
+  call @show64(v12)
+  v13:f64 = fround v8
+  call @show64(v13)
+  v14:f64 = frint v8
+  call @show64(v14)
+  v15:f64 = load v0+16
+  v16:f64 = ffloor v15
+  call @show64(v16)
+  v17:f64 = fceil v15
+  call @show64(v17)
+  v18:f64 = ftrunc v15
+  call @show64(v18)
+  v19:f64 = fnearest v15
+  call @show64(v19)
+  v20:f64 = fround v15
+  call @show64(v20)
+  v21:f64 = frint v15
+  call @show64(v21)
+  v22:f64 = load v0+24
+  v23:f64 = ffloor v22
+  call @show64(v23)
+  v24:f64 = fceil v22
+  call @show64(v24)
+  v25:f64 = ftrunc v22
+  call @show64(v25)
+  v26:f64 = fnearest v22
+  call @show64(v26)
+  v27:f64 = fround v22
+  call @show64(v27)
+  v28:f64 = frint v22
+  call @show64(v28)
+  v29:f64 = load v0+32
+  v30:f64 = ffloor v29
+  call @show64(v30)
+  v31:f64 = fceil v29
+  call @show64(v31)
+  v32:f64 = ftrunc v29
+  call @show64(v32)
+  v33:f64 = fnearest v29
+  call @show64(v33)
+  v34:f64 = fround v29
+  call @show64(v34)
+  v35:f64 = frint v29
+  call @show64(v35)
+  v36:f64 = load v0+40
+  v37:f64 = ffloor v36
+  call @show64(v37)
+  v38:f64 = fceil v36
+  call @show64(v38)
+  v39:f64 = ftrunc v36
+  call @show64(v39)
+  v40:f64 = fnearest v36
+  call @show64(v40)
+  v41:f64 = fround v36
+  call @show64(v41)
+  v42:f64 = frint v36
+  call @show64(v42)
+  v43:f64 = load v0+48
+  v44:f64 = ffloor v43
+  call @show64(v44)
+  v45:f64 = fceil v43
+  call @show64(v45)
+  v46:f64 = ftrunc v43
+  call @show64(v46)
+  v47:f64 = fnearest v43
+  call @show64(v47)
+  v48:f64 = fround v43
+  call @show64(v48)
+  v49:f64 = frint v43
+  call @show64(v49)
+  v50:f64 = load v0+56
+  v51:f64 = ffloor v50
+  call @show64(v51)
+  v52:f64 = fceil v50
+  call @show64(v52)
+  v53:f64 = ftrunc v50
+  call @show64(v53)
+  v54:f64 = fnearest v50
+  call @show64(v54)
+  v55:f64 = fround v50
+  call @show64(v55)
+  v56:f64 = frint v50
+  call @show64(v56)
+  v57:f64 = load v0+64
+  v58:f64 = ffloor v57
+  call @show64(v58)
+  v59:f64 = fceil v57
+  call @show64(v59)
+  v60:f64 = ftrunc v57
+  call @show64(v60)
+  v61:f64 = fnearest v57
+  call @show64(v61)
+  v62:f64 = fround v57
+  call @show64(v62)
+  v63:f64 = frint v57
+  call @show64(v63)
+  v64:f64 = load v0+72
+  v65:f64 = ffloor v64
+  call @show64(v65)
+  v66:f64 = fceil v64
+  call @show64(v66)
+  v67:f64 = ftrunc v64
+  call @show64(v67)
+  v68:f64 = fnearest v64
+  call @show64(v68)
+  v69:f64 = fround v64
+  call @show64(v69)
+  v70:f64 = frint v64
+  call @show64(v70)
+  v71:f64 = load v0+80
+  v72:f64 = ffloor v71
+  call @show64(v72)
+  v73:f64 = fceil v71
+  call @show64(v73)
+  v74:f64 = ftrunc v71
+  call @show64(v74)
+  v75:f64 = fnearest v71
+  call @show64(v75)
+  v76:f64 = fround v71
+  call @show64(v76)
+  v77:f64 = frint v71
+  call @show64(v77)
+  v78:f64 = load v0+88
+  v79:f64 = ffloor v78
+  call @show64(v79)
+  v80:f64 = fceil v78
+  call @show64(v80)
+  v81:f64 = ftrunc v78
+  call @show64(v81)
+  v82:f64 = fnearest v78
+  call @show64(v82)
+  v83:f64 = fround v78
+  call @show64(v83)
+  v84:f64 = frint v78
+  call @show64(v84)
+  v85:f64 = load v0+96
+  v86:f64 = ffloor v85
+  call @show64(v86)
+  v87:f64 = fceil v85
+  call @show64(v87)
+  v88:f64 = ftrunc v85
+  call @show64(v88)
+  v89:f64 = fnearest v85
+  call @show64(v89)
+  v90:f64 = fround v85
+  call @show64(v90)
+  v91:f64 = frint v85
+  call @show64(v91)
+  v92:f64 = load v0+104
+  v93:f64 = ffloor v92
+  call @show64(v93)
+  v94:f64 = fceil v92
+  call @show64(v94)
+  v95:f64 = ftrunc v92
+  call @show64(v95)
+  v96:f64 = fnearest v92
+  call @show64(v96)
+  v97:f64 = fround v92
+  call @show64(v97)
+  v98:f64 = frint v92
+  call @show64(v98)
+  v99:f64 = load v0+112
+  v100:f64 = ffloor v99
+  call @show64(v100)
+  v101:f64 = fceil v99
+  call @show64(v101)
+  v102:f64 = ftrunc v99
+  call @show64(v102)
+  v103:f64 = fnearest v99
+  call @show64(v103)
+  v104:f64 = fround v99
+  call @show64(v104)
+  v105:f64 = frint v99
+  call @show64(v105)
+  v106:f64 = load v0+120
+  v107:f64 = ffloor v106
+  call @show64(v107)
+  v108:f64 = fceil v106
+  call @show64(v108)
+  v109:f64 = ftrunc v106
+  call @show64(v109)
+  v110:f64 = fnearest v106
+  call @show64(v110)
+  v111:f64 = fround v106
+  call @show64(v111)
+  v112:f64 = frint v106
+  call @show64(v112)
+  v113:f64 = load v0+128
+  v114:f64 = ffloor v113
+  call @show64(v114)
+  v115:f64 = fceil v113
+  call @show64(v115)
+  v116:f64 = ftrunc v113
+  call @show64(v116)
+  v117:f64 = fnearest v113
+  call @show64(v117)
+  v118:f64 = fround v113
+  call @show64(v118)
+  v119:f64 = frint v113
+  call @show64(v119)
+  v120:f64 = load v0+136
+  v121:f64 = ffloor v120
+  call @show64(v121)
+  v122:f64 = fceil v120
+  call @show64(v122)
+  v123:f64 = ftrunc v120
+  call @show64(v123)
+  v124:f64 = fnearest v120
+  call @show64(v124)
+  v125:f64 = fround v120
+  call @show64(v125)
+  v126:f64 = frint v120
+  call @show64(v126)
+  v127:f64 = load v0+144
+  v128:f64 = ffloor v127
+  call @show64(v128)
+  v129:f64 = fceil v127
+  call @show64(v129)
+  v130:f64 = ftrunc v127
+  call @show64(v130)
+  v131:f64 = fnearest v127
+  call @show64(v131)
+  v132:f64 = fround v127
+  call @show64(v132)
+  v133:f64 = frint v127
+  call @show64(v133)
+  v134:f64 = load v0+152
+  v135:f64 = ffloor v134
+  call @show64(v135)
+  v136:f64 = fceil v134
+  call @show64(v136)
+  v137:f64 = ftrunc v134
+  call @show64(v137)
+  v138:f64 = fnearest v134
+  call @show64(v138)
+  v139:f64 = fround v134
+  call @show64(v139)
+  v140:f64 = frint v134
+  call @show64(v140)
+  v141:f64 = load v0+160
+  v142:f64 = ffloor v141
+  call @show64(v142)
+  v143:f64 = fceil v141
+  call @show64(v143)
+  v144:f64 = ftrunc v141
+  call @show64(v144)
+  v145:f64 = fnearest v141
+  call @show64(v145)
+  v146:f64 = fround v141
+  call @show64(v146)
+  v147:f64 = frint v141
+  call @show64(v147)
+  v148:f64 = load v0+168
+  v149:f64 = ffloor v148
+  call @show64(v149)
+  v150:f64 = fceil v148
+  call @show64(v150)
+  v151:f64 = ftrunc v148
+  call @show64(v151)
+  v152:f64 = fnearest v148
+  call @show64(v152)
+  v153:f64 = fround v148
+  call @show64(v153)
+  v154:f64 = frint v148
+  call @show64(v154)
+  v155:f64 = load v0+176
+  v156:f64 = ffloor v155
+  call @show64(v156)
+  v157:f64 = fceil v155
+  call @show64(v157)
+  v158:f64 = ftrunc v155
+  call @show64(v158)
+  v159:f64 = fnearest v155
+  call @show64(v159)
+  v160:f64 = fround v155
+  call @show64(v160)
+  v161:f64 = frint v155
+  call @show64(v161)
+  v162:f64 = load v0+184
+  v163:f64 = ffloor v162
+  call @show64(v163)
+  v164:f64 = fceil v162
+  call @show64(v164)
+  v165:f64 = ftrunc v162
+  call @show64(v165)
+  v166:f64 = fnearest v162
+  call @show64(v166)
+  v167:f64 = fround v162
+  call @show64(v167)
+  v168:f64 = frint v162
+  call @show64(v168)
+  v169:f64 = load v0+192
+  v170:f64 = ffloor v169
+  call @show64(v170)
+  v171:f64 = fceil v169
+  call @show64(v171)
+  v172:f64 = ftrunc v169
+  call @show64(v172)
+  v173:f64 = fnearest v169
+  call @show64(v173)
+  v174:f64 = fround v169
+  call @show64(v174)
+  v175:f64 = frint v169
+  call @show64(v175)
+  v176:f64 = load v0+200
+  v177:f64 = ffloor v176
+  call @show64(v177)
+  v178:f64 = fceil v176
+  call @show64(v178)
+  v179:f64 = ftrunc v176
+  call @show64(v179)
+  v180:f64 = fnearest v176
+  call @show64(v180)
+  v181:f64 = fround v176
+  call @show64(v181)
+  v182:f64 = frint v176
+  call @show64(v182)
+  v183:f64 = load v0+208
+  v184:f64 = ffloor v183
+  call @show64(v184)
+  v185:f64 = fceil v183
+  call @show64(v185)
+  v186:f64 = ftrunc v183
+  call @show64(v186)
+  v187:f64 = fnearest v183
+  call @show64(v187)
+  v188:f64 = fround v183
+  call @show64(v188)
+  v189:f64 = frint v183
+  call @show64(v189)
+  v190:f64 = load v0+216
+  v191:f64 = ffloor v190
+  call @show64(v191)
+  v192:f64 = fceil v190
+  call @show64(v192)
+  v193:f64 = ftrunc v190
+  call @show64(v193)
+  v194:f64 = fnearest v190
+  call @show64(v194)
+  v195:f64 = fround v190
+  call @show64(v195)
+  v196:f64 = frint v190
+  call @show64(v196)
+  v197:f64 = load v0+224
+  v198:f64 = ffloor v197
+  call @show64(v198)
+  v199:f64 = fceil v197
+  call @show64(v199)
+  v200:f64 = ftrunc v197
+  call @show64(v200)
+  v201:f64 = fnearest v197
+  call @show64(v201)
+  v202:f64 = fround v197
+  call @show64(v202)
+  v203:f64 = frint v197
+  call @show64(v203)
+  v204:f64 = load v0+232
+  v205:f64 = ffloor v204
+  call @show64(v205)
+  v206:f64 = fceil v204
+  call @show64(v206)
+  v207:f64 = ftrunc v204
+  call @show64(v207)
+  v208:f64 = fnearest v204
+  call @show64(v208)
+  v209:f64 = fround v204
+  call @show64(v209)
+  v210:f64 = frint v204
+  call @show64(v210)
+  v211:f64 = load v0+240
+  v212:f64 = ffloor v211
+  call @show64(v212)
+  v213:f64 = fceil v211
+  call @show64(v213)
+  v214:f64 = ftrunc v211
+  call @show64(v214)
+  v215:f64 = fnearest v211
+  call @show64(v215)
+  v216:f64 = fround v211
+  call @show64(v216)
+  v217:f64 = frint v211
+  call @show64(v217)
+  v218:f64 = load v0+248
+  v219:f64 = ffloor v218
+  call @show64(v219)
+  v220:f64 = fceil v218
+  call @show64(v220)
+  v221:f64 = ftrunc v218
+  call @show64(v221)
+  v222:f64 = fnearest v218
+  call @show64(v222)
+  v223:f64 = fround v218
+  call @show64(v223)
+  v224:f64 = frint v218
+  call @show64(v224)
+  ret
+}
+
+fn @scalars_f32() {
+b0:
+  v0:ptr = addr @f32s
+  v1:f32 = load v0+0
+  v2:f32 = ffloor v1
+  call @show32(v2)
+  v3:f32 = fceil v1
+  call @show32(v3)
+  v4:f32 = ftrunc v1
+  call @show32(v4)
+  v5:f32 = fnearest v1
+  call @show32(v5)
+  v6:f32 = fround v1
+  call @show32(v6)
+  v7:f32 = frint v1
+  call @show32(v7)
+  v8:f32 = load v0+4
+  v9:f32 = ffloor v8
+  call @show32(v9)
+  v10:f32 = fceil v8
+  call @show32(v10)
+  v11:f32 = ftrunc v8
+  call @show32(v11)
+  v12:f32 = fnearest v8
+  call @show32(v12)
+  v13:f32 = fround v8
+  call @show32(v13)
+  v14:f32 = frint v8
+  call @show32(v14)
+  v15:f32 = load v0+8
+  v16:f32 = ffloor v15
+  call @show32(v16)
+  v17:f32 = fceil v15
+  call @show32(v17)
+  v18:f32 = ftrunc v15
+  call @show32(v18)
+  v19:f32 = fnearest v15
+  call @show32(v19)
+  v20:f32 = fround v15
+  call @show32(v20)
+  v21:f32 = frint v15
+  call @show32(v21)
+  v22:f32 = load v0+12
+  v23:f32 = ffloor v22
+  call @show32(v23)
+  v24:f32 = fceil v22
+  call @show32(v24)
+  v25:f32 = ftrunc v22
+  call @show32(v25)
+  v26:f32 = fnearest v22
+  call @show32(v26)
+  v27:f32 = fround v22
+  call @show32(v27)
+  v28:f32 = frint v22
+  call @show32(v28)
+  v29:f32 = load v0+16
+  v30:f32 = ffloor v29
+  call @show32(v30)
+  v31:f32 = fceil v29
+  call @show32(v31)
+  v32:f32 = ftrunc v29
+  call @show32(v32)
+  v33:f32 = fnearest v29
+  call @show32(v33)
+  v34:f32 = fround v29
+  call @show32(v34)
+  v35:f32 = frint v29
+  call @show32(v35)
+  v36:f32 = load v0+20
+  v37:f32 = ffloor v36
+  call @show32(v37)
+  v38:f32 = fceil v36
+  call @show32(v38)
+  v39:f32 = ftrunc v36
+  call @show32(v39)
+  v40:f32 = fnearest v36
+  call @show32(v40)
+  v41:f32 = fround v36
+  call @show32(v41)
+  v42:f32 = frint v36
+  call @show32(v42)
+  v43:f32 = load v0+24
+  v44:f32 = ffloor v43
+  call @show32(v44)
+  v45:f32 = fceil v43
+  call @show32(v45)
+  v46:f32 = ftrunc v43
+  call @show32(v46)
+  v47:f32 = fnearest v43
+  call @show32(v47)
+  v48:f32 = fround v43
+  call @show32(v48)
+  v49:f32 = frint v43
+  call @show32(v49)
+  v50:f32 = load v0+28
+  v51:f32 = ffloor v50
+  call @show32(v51)
+  v52:f32 = fceil v50
+  call @show32(v52)
+  v53:f32 = ftrunc v50
+  call @show32(v53)
+  v54:f32 = fnearest v50
+  call @show32(v54)
+  v55:f32 = fround v50
+  call @show32(v55)
+  v56:f32 = frint v50
+  call @show32(v56)
+  v57:f32 = load v0+32
+  v58:f32 = ffloor v57
+  call @show32(v58)
+  v59:f32 = fceil v57
+  call @show32(v59)
+  v60:f32 = ftrunc v57
+  call @show32(v60)
+  v61:f32 = fnearest v57
+  call @show32(v61)
+  v62:f32 = fround v57
+  call @show32(v62)
+  v63:f32 = frint v57
+  call @show32(v63)
+  v64:f32 = load v0+36
+  v65:f32 = ffloor v64
+  call @show32(v65)
+  v66:f32 = fceil v64
+  call @show32(v66)
+  v67:f32 = ftrunc v64
+  call @show32(v67)
+  v68:f32 = fnearest v64
+  call @show32(v68)
+  v69:f32 = fround v64
+  call @show32(v69)
+  v70:f32 = frint v64
+  call @show32(v70)
+  v71:f32 = load v0+40
+  v72:f32 = ffloor v71
+  call @show32(v72)
+  v73:f32 = fceil v71
+  call @show32(v73)
+  v74:f32 = ftrunc v71
+  call @show32(v74)
+  v75:f32 = fnearest v71
+  call @show32(v75)
+  v76:f32 = fround v71
+  call @show32(v76)
+  v77:f32 = frint v71
+  call @show32(v77)
+  v78:f32 = load v0+44
+  v79:f32 = ffloor v78
+  call @show32(v79)
+  v80:f32 = fceil v78
+  call @show32(v80)
+  v81:f32 = ftrunc v78
+  call @show32(v81)
+  v82:f32 = fnearest v78
+  call @show32(v82)
+  v83:f32 = fround v78
+  call @show32(v83)
+  v84:f32 = frint v78
+  call @show32(v84)
+  v85:f32 = load v0+48
+  v86:f32 = ffloor v85
+  call @show32(v86)
+  v87:f32 = fceil v85
+  call @show32(v87)
+  v88:f32 = ftrunc v85
+  call @show32(v88)
+  v89:f32 = fnearest v85
+  call @show32(v89)
+  v90:f32 = fround v85
+  call @show32(v90)
+  v91:f32 = frint v85
+  call @show32(v91)
+  v92:f32 = load v0+52
+  v93:f32 = ffloor v92
+  call @show32(v93)
+  v94:f32 = fceil v92
+  call @show32(v94)
+  v95:f32 = ftrunc v92
+  call @show32(v95)
+  v96:f32 = fnearest v92
+  call @show32(v96)
+  v97:f32 = fround v92
+  call @show32(v97)
+  v98:f32 = frint v92
+  call @show32(v98)
+  v99:f32 = load v0+56
+  v100:f32 = ffloor v99
+  call @show32(v100)
+  v101:f32 = fceil v99
+  call @show32(v101)
+  v102:f32 = ftrunc v99
+  call @show32(v102)
+  v103:f32 = fnearest v99
+  call @show32(v103)
+  v104:f32 = fround v99
+  call @show32(v104)
+  v105:f32 = frint v99
+  call @show32(v105)
+  v106:f32 = load v0+60
+  v107:f32 = ffloor v106
+  call @show32(v107)
+  v108:f32 = fceil v106
+  call @show32(v108)
+  v109:f32 = ftrunc v106
+  call @show32(v109)
+  v110:f32 = fnearest v106
+  call @show32(v110)
+  v111:f32 = fround v106
+  call @show32(v111)
+  v112:f32 = frint v106
+  call @show32(v112)
+  v113:f32 = load v0+64
+  v114:f32 = ffloor v113
+  call @show32(v114)
+  v115:f32 = fceil v113
+  call @show32(v115)
+  v116:f32 = ftrunc v113
+  call @show32(v116)
+  v117:f32 = fnearest v113
+  call @show32(v117)
+  v118:f32 = fround v113
+  call @show32(v118)
+  v119:f32 = frint v113
+  call @show32(v119)
+  v120:f32 = load v0+68
+  v121:f32 = ffloor v120
+  call @show32(v121)
+  v122:f32 = fceil v120
+  call @show32(v122)
+  v123:f32 = ftrunc v120
+  call @show32(v123)
+  v124:f32 = fnearest v120
+  call @show32(v124)
+  v125:f32 = fround v120
+  call @show32(v125)
+  v126:f32 = frint v120
+  call @show32(v126)
+  v127:f32 = load v0+72
+  v128:f32 = ffloor v127
+  call @show32(v128)
+  v129:f32 = fceil v127
+  call @show32(v129)
+  v130:f32 = ftrunc v127
+  call @show32(v130)
+  v131:f32 = fnearest v127
+  call @show32(v131)
+  v132:f32 = fround v127
+  call @show32(v132)
+  v133:f32 = frint v127
+  call @show32(v133)
+  v134:f32 = load v0+76
+  v135:f32 = ffloor v134
+  call @show32(v135)
+  v136:f32 = fceil v134
+  call @show32(v136)
+  v137:f32 = ftrunc v134
+  call @show32(v137)
+  v138:f32 = fnearest v134
+  call @show32(v138)
+  v139:f32 = fround v134
+  call @show32(v139)
+  v140:f32 = frint v134
+  call @show32(v140)
+  v141:f32 = load v0+80
+  v142:f32 = ffloor v141
+  call @show32(v142)
+  v143:f32 = fceil v141
+  call @show32(v143)
+  v144:f32 = ftrunc v141
+  call @show32(v144)
+  v145:f32 = fnearest v141
+  call @show32(v145)
+  v146:f32 = fround v141
+  call @show32(v146)
+  v147:f32 = frint v141
+  call @show32(v147)
+  v148:f32 = load v0+84
+  v149:f32 = ffloor v148
+  call @show32(v149)
+  v150:f32 = fceil v148
+  call @show32(v150)
+  v151:f32 = ftrunc v148
+  call @show32(v151)
+  v152:f32 = fnearest v148
+  call @show32(v152)
+  v153:f32 = fround v148
+  call @show32(v153)
+  v154:f32 = frint v148
+  call @show32(v154)
+  v155:f32 = load v0+88
+  v156:f32 = ffloor v155
+  call @show32(v156)
+  v157:f32 = fceil v155
+  call @show32(v157)
+  v158:f32 = ftrunc v155
+  call @show32(v158)
+  v159:f32 = fnearest v155
+  call @show32(v159)
+  v160:f32 = fround v155
+  call @show32(v160)
+  v161:f32 = frint v155
+  call @show32(v161)
+  v162:f32 = load v0+92
+  v163:f32 = ffloor v162
+  call @show32(v163)
+  v164:f32 = fceil v162
+  call @show32(v164)
+  v165:f32 = ftrunc v162
+  call @show32(v165)
+  v166:f32 = fnearest v162
+  call @show32(v166)
+  v167:f32 = fround v162
+  call @show32(v167)
+  v168:f32 = frint v162
+  call @show32(v168)
+  v169:f32 = load v0+96
+  v170:f32 = ffloor v169
+  call @show32(v170)
+  v171:f32 = fceil v169
+  call @show32(v171)
+  v172:f32 = ftrunc v169
+  call @show32(v172)
+  v173:f32 = fnearest v169
+  call @show32(v173)
+  v174:f32 = fround v169
+  call @show32(v174)
+  v175:f32 = frint v169
+  call @show32(v175)
+  v176:f32 = load v0+100
+  v177:f32 = ffloor v176
+  call @show32(v177)
+  v178:f32 = fceil v176
+  call @show32(v178)
+  v179:f32 = ftrunc v176
+  call @show32(v179)
+  v180:f32 = fnearest v176
+  call @show32(v180)
+  v181:f32 = fround v176
+  call @show32(v181)
+  v182:f32 = frint v176
+  call @show32(v182)
+  v183:f32 = load v0+104
+  v184:f32 = ffloor v183
+  call @show32(v184)
+  v185:f32 = fceil v183
+  call @show32(v185)
+  v186:f32 = ftrunc v183
+  call @show32(v186)
+  v187:f32 = fnearest v183
+  call @show32(v187)
+  v188:f32 = fround v183
+  call @show32(v188)
+  v189:f32 = frint v183
+  call @show32(v189)
+  v190:f32 = load v0+108
+  v191:f32 = ffloor v190
+  call @show32(v191)
+  v192:f32 = fceil v190
+  call @show32(v192)
+  v193:f32 = ftrunc v190
+  call @show32(v193)
+  v194:f32 = fnearest v190
+  call @show32(v194)
+  v195:f32 = fround v190
+  call @show32(v195)
+  v196:f32 = frint v190
+  call @show32(v196)
+  v197:f32 = load v0+112
+  v198:f32 = ffloor v197
+  call @show32(v198)
+  v199:f32 = fceil v197
+  call @show32(v199)
+  v200:f32 = ftrunc v197
+  call @show32(v200)
+  v201:f32 = fnearest v197
+  call @show32(v201)
+  v202:f32 = fround v197
+  call @show32(v202)
+  v203:f32 = frint v197
+  call @show32(v203)
+  v204:f32 = load v0+116
+  v205:f32 = ffloor v204
+  call @show32(v205)
+  v206:f32 = fceil v204
+  call @show32(v206)
+  v207:f32 = ftrunc v204
+  call @show32(v207)
+  v208:f32 = fnearest v204
+  call @show32(v208)
+  v209:f32 = fround v204
+  call @show32(v209)
+  v210:f32 = frint v204
+  call @show32(v210)
+  v211:f32 = load v0+120
+  v212:f32 = ffloor v211
+  call @show32(v212)
+  v213:f32 = fceil v211
+  call @show32(v213)
+  v214:f32 = ftrunc v211
+  call @show32(v214)
+  v215:f32 = fnearest v211
+  call @show32(v215)
+  v216:f32 = fround v211
+  call @show32(v216)
+  v217:f32 = frint v211
+  call @show32(v217)
+  v218:f32 = load v0+124
+  v219:f32 = ffloor v218
+  call @show32(v219)
+  v220:f32 = fceil v218
+  call @show32(v220)
+  v221:f32 = ftrunc v218
+  call @show32(v221)
+  v222:f32 = fnearest v218
+  call @show32(v222)
+  v223:f32 = fround v218
+  call @show32(v223)
+  v224:f32 = frint v218
+  call @show32(v224)
+  ret
+}
+
+fn @vectors_f64x2() {
+b0:
+  v0:ptr = addr @f64s
+  v1:f64x2 = load v0+0
+  v2:f64x2 = ffloor v1
+  v3:f64 = vextract v2, 0
+  call @show64(v3)
+  v4:f64 = vextract v2, 1
+  call @show64(v4)
+  v5:f64x2 = fceil v1
+  v6:f64 = vextract v5, 0
+  call @show64(v6)
+  v7:f64 = vextract v5, 1
+  call @show64(v7)
+  v8:f64x2 = ftrunc v1
+  v9:f64 = vextract v8, 0
+  call @show64(v9)
+  v10:f64 = vextract v8, 1
+  call @show64(v10)
+  v11:f64x2 = fnearest v1
+  v12:f64 = vextract v11, 0
+  call @show64(v12)
+  v13:f64 = vextract v11, 1
+  call @show64(v13)
+  v14:f64x2 = fround v1
+  v15:f64 = vextract v14, 0
+  call @show64(v15)
+  v16:f64 = vextract v14, 1
+  call @show64(v16)
+  v17:f64x2 = frint v1
+  v18:f64 = vextract v17, 0
+  call @show64(v18)
+  v19:f64 = vextract v17, 1
+  call @show64(v19)
+  v20:f64x2 = load v0+16
+  v21:f64x2 = ffloor v20
+  v22:f64 = vextract v21, 0
+  call @show64(v22)
+  v23:f64 = vextract v21, 1
+  call @show64(v23)
+  v24:f64x2 = fceil v20
+  v25:f64 = vextract v24, 0
+  call @show64(v25)
+  v26:f64 = vextract v24, 1
+  call @show64(v26)
+  v27:f64x2 = ftrunc v20
+  v28:f64 = vextract v27, 0
+  call @show64(v28)
+  v29:f64 = vextract v27, 1
+  call @show64(v29)
+  v30:f64x2 = fnearest v20
+  v31:f64 = vextract v30, 0
+  call @show64(v31)
+  v32:f64 = vextract v30, 1
+  call @show64(v32)
+  v33:f64x2 = fround v20
+  v34:f64 = vextract v33, 0
+  call @show64(v34)
+  v35:f64 = vextract v33, 1
+  call @show64(v35)
+  v36:f64x2 = frint v20
+  v37:f64 = vextract v36, 0
+  call @show64(v37)
+  v38:f64 = vextract v36, 1
+  call @show64(v38)
+  v39:f64x2 = load v0+32
+  v40:f64x2 = ffloor v39
+  v41:f64 = vextract v40, 0
+  call @show64(v41)
+  v42:f64 = vextract v40, 1
+  call @show64(v42)
+  v43:f64x2 = fceil v39
+  v44:f64 = vextract v43, 0
+  call @show64(v44)
+  v45:f64 = vextract v43, 1
+  call @show64(v45)
+  v46:f64x2 = ftrunc v39
+  v47:f64 = vextract v46, 0
+  call @show64(v47)
+  v48:f64 = vextract v46, 1
+  call @show64(v48)
+  v49:f64x2 = fnearest v39
+  v50:f64 = vextract v49, 0
+  call @show64(v50)
+  v51:f64 = vextract v49, 1
+  call @show64(v51)
+  v52:f64x2 = fround v39
+  v53:f64 = vextract v52, 0
+  call @show64(v53)
+  v54:f64 = vextract v52, 1
+  call @show64(v54)
+  v55:f64x2 = frint v39
+  v56:f64 = vextract v55, 0
+  call @show64(v56)
+  v57:f64 = vextract v55, 1
+  call @show64(v57)
+  v58:f64x2 = load v0+48
+  v59:f64x2 = ffloor v58
+  v60:f64 = vextract v59, 0
+  call @show64(v60)
+  v61:f64 = vextract v59, 1
+  call @show64(v61)
+  v62:f64x2 = fceil v58
+  v63:f64 = vextract v62, 0
+  call @show64(v63)
+  v64:f64 = vextract v62, 1
+  call @show64(v64)
+  v65:f64x2 = ftrunc v58
+  v66:f64 = vextract v65, 0
+  call @show64(v66)
+  v67:f64 = vextract v65, 1
+  call @show64(v67)
+  v68:f64x2 = fnearest v58
+  v69:f64 = vextract v68, 0
+  call @show64(v69)
+  v70:f64 = vextract v68, 1
+  call @show64(v70)
+  v71:f64x2 = fround v58
+  v72:f64 = vextract v71, 0
+  call @show64(v72)
+  v73:f64 = vextract v71, 1
+  call @show64(v73)
+  v74:f64x2 = frint v58
+  v75:f64 = vextract v74, 0
+  call @show64(v75)
+  v76:f64 = vextract v74, 1
+  call @show64(v76)
+  v77:f64x2 = load v0+64
+  v78:f64x2 = ffloor v77
+  v79:f64 = vextract v78, 0
+  call @show64(v79)
+  v80:f64 = vextract v78, 1
+  call @show64(v80)
+  v81:f64x2 = fceil v77
+  v82:f64 = vextract v81, 0
+  call @show64(v82)
+  v83:f64 = vextract v81, 1
+  call @show64(v83)
+  v84:f64x2 = ftrunc v77
+  v85:f64 = vextract v84, 0
+  call @show64(v85)
+  v86:f64 = vextract v84, 1
+  call @show64(v86)
+  v87:f64x2 = fnearest v77
+  v88:f64 = vextract v87, 0
+  call @show64(v88)
+  v89:f64 = vextract v87, 1
+  call @show64(v89)
+  v90:f64x2 = fround v77
+  v91:f64 = vextract v90, 0
+  call @show64(v91)
+  v92:f64 = vextract v90, 1
+  call @show64(v92)
+  v93:f64x2 = frint v77
+  v94:f64 = vextract v93, 0
+  call @show64(v94)
+  v95:f64 = vextract v93, 1
+  call @show64(v95)
+  v96:f64x2 = load v0+80
+  v97:f64x2 = ffloor v96
+  v98:f64 = vextract v97, 0
+  call @show64(v98)
+  v99:f64 = vextract v97, 1
+  call @show64(v99)
+  v100:f64x2 = fceil v96
+  v101:f64 = vextract v100, 0
+  call @show64(v101)
+  v102:f64 = vextract v100, 1
+  call @show64(v102)
+  v103:f64x2 = ftrunc v96
+  v104:f64 = vextract v103, 0
+  call @show64(v104)
+  v105:f64 = vextract v103, 1
+  call @show64(v105)
+  v106:f64x2 = fnearest v96
+  v107:f64 = vextract v106, 0
+  call @show64(v107)
+  v108:f64 = vextract v106, 1
+  call @show64(v108)
+  v109:f64x2 = fround v96
+  v110:f64 = vextract v109, 0
+  call @show64(v110)
+  v111:f64 = vextract v109, 1
+  call @show64(v111)
+  v112:f64x2 = frint v96
+  v113:f64 = vextract v112, 0
+  call @show64(v113)
+  v114:f64 = vextract v112, 1
+  call @show64(v114)
+  v115:f64x2 = load v0+96
+  v116:f64x2 = ffloor v115
+  v117:f64 = vextract v116, 0
+  call @show64(v117)
+  v118:f64 = vextract v116, 1
+  call @show64(v118)
+  v119:f64x2 = fceil v115
+  v120:f64 = vextract v119, 0
+  call @show64(v120)
+  v121:f64 = vextract v119, 1
+  call @show64(v121)
+  v122:f64x2 = ftrunc v115
+  v123:f64 = vextract v122, 0
+  call @show64(v123)
+  v124:f64 = vextract v122, 1
+  call @show64(v124)
+  v125:f64x2 = fnearest v115
+  v126:f64 = vextract v125, 0
+  call @show64(v126)
+  v127:f64 = vextract v125, 1
+  call @show64(v127)
+  v128:f64x2 = fround v115
+  v129:f64 = vextract v128, 0
+  call @show64(v129)
+  v130:f64 = vextract v128, 1
+  call @show64(v130)
+  v131:f64x2 = frint v115
+  v132:f64 = vextract v131, 0
+  call @show64(v132)
+  v133:f64 = vextract v131, 1
+  call @show64(v133)
+  v134:f64x2 = load v0+112
+  v135:f64x2 = ffloor v134
+  v136:f64 = vextract v135, 0
+  call @show64(v136)
+  v137:f64 = vextract v135, 1
+  call @show64(v137)
+  v138:f64x2 = fceil v134
+  v139:f64 = vextract v138, 0
+  call @show64(v139)
+  v140:f64 = vextract v138, 1
+  call @show64(v140)
+  v141:f64x2 = ftrunc v134
+  v142:f64 = vextract v141, 0
+  call @show64(v142)
+  v143:f64 = vextract v141, 1
+  call @show64(v143)
+  v144:f64x2 = fnearest v134
+  v145:f64 = vextract v144, 0
+  call @show64(v145)
+  v146:f64 = vextract v144, 1
+  call @show64(v146)
+  v147:f64x2 = fround v134
+  v148:f64 = vextract v147, 0
+  call @show64(v148)
+  v149:f64 = vextract v147, 1
+  call @show64(v149)
+  v150:f64x2 = frint v134
+  v151:f64 = vextract v150, 0
+  call @show64(v151)
+  v152:f64 = vextract v150, 1
+  call @show64(v152)
+  v153:f64x2 = load v0+128
+  v154:f64x2 = ffloor v153
+  v155:f64 = vextract v154, 0
+  call @show64(v155)
+  v156:f64 = vextract v154, 1
+  call @show64(v156)
+  v157:f64x2 = fceil v153
+  v158:f64 = vextract v157, 0
+  call @show64(v158)
+  v159:f64 = vextract v157, 1
+  call @show64(v159)
+  v160:f64x2 = ftrunc v153
+  v161:f64 = vextract v160, 0
+  call @show64(v161)
+  v162:f64 = vextract v160, 1
+  call @show64(v162)
+  v163:f64x2 = fnearest v153
+  v164:f64 = vextract v163, 0
+  call @show64(v164)
+  v165:f64 = vextract v163, 1
+  call @show64(v165)
+  v166:f64x2 = fround v153
+  v167:f64 = vextract v166, 0
+  call @show64(v167)
+  v168:f64 = vextract v166, 1
+  call @show64(v168)
+  v169:f64x2 = frint v153
+  v170:f64 = vextract v169, 0
+  call @show64(v170)
+  v171:f64 = vextract v169, 1
+  call @show64(v171)
+  v172:f64x2 = load v0+144
+  v173:f64x2 = ffloor v172
+  v174:f64 = vextract v173, 0
+  call @show64(v174)
+  v175:f64 = vextract v173, 1
+  call @show64(v175)
+  v176:f64x2 = fceil v172
+  v177:f64 = vextract v176, 0
+  call @show64(v177)
+  v178:f64 = vextract v176, 1
+  call @show64(v178)
+  v179:f64x2 = ftrunc v172
+  v180:f64 = vextract v179, 0
+  call @show64(v180)
+  v181:f64 = vextract v179, 1
+  call @show64(v181)
+  v182:f64x2 = fnearest v172
+  v183:f64 = vextract v182, 0
+  call @show64(v183)
+  v184:f64 = vextract v182, 1
+  call @show64(v184)
+  v185:f64x2 = fround v172
+  v186:f64 = vextract v185, 0
+  call @show64(v186)
+  v187:f64 = vextract v185, 1
+  call @show64(v187)
+  v188:f64x2 = frint v172
+  v189:f64 = vextract v188, 0
+  call @show64(v189)
+  v190:f64 = vextract v188, 1
+  call @show64(v190)
+  v191:f64x2 = load v0+160
+  v192:f64x2 = ffloor v191
+  v193:f64 = vextract v192, 0
+  call @show64(v193)
+  v194:f64 = vextract v192, 1
+  call @show64(v194)
+  v195:f64x2 = fceil v191
+  v196:f64 = vextract v195, 0
+  call @show64(v196)
+  v197:f64 = vextract v195, 1
+  call @show64(v197)
+  v198:f64x2 = ftrunc v191
+  v199:f64 = vextract v198, 0
+  call @show64(v199)
+  v200:f64 = vextract v198, 1
+  call @show64(v200)
+  v201:f64x2 = fnearest v191
+  v202:f64 = vextract v201, 0
+  call @show64(v202)
+  v203:f64 = vextract v201, 1
+  call @show64(v203)
+  v204:f64x2 = fround v191
+  v205:f64 = vextract v204, 0
+  call @show64(v205)
+  v206:f64 = vextract v204, 1
+  call @show64(v206)
+  v207:f64x2 = frint v191
+  v208:f64 = vextract v207, 0
+  call @show64(v208)
+  v209:f64 = vextract v207, 1
+  call @show64(v209)
+  v210:f64x2 = load v0+176
+  v211:f64x2 = ffloor v210
+  v212:f64 = vextract v211, 0
+  call @show64(v212)
+  v213:f64 = vextract v211, 1
+  call @show64(v213)
+  v214:f64x2 = fceil v210
+  v215:f64 = vextract v214, 0
+  call @show64(v215)
+  v216:f64 = vextract v214, 1
+  call @show64(v216)
+  v217:f64x2 = ftrunc v210
+  v218:f64 = vextract v217, 0
+  call @show64(v218)
+  v219:f64 = vextract v217, 1
+  call @show64(v219)
+  v220:f64x2 = fnearest v210
+  v221:f64 = vextract v220, 0
+  call @show64(v221)
+  v222:f64 = vextract v220, 1
+  call @show64(v222)
+  v223:f64x2 = fround v210
+  v224:f64 = vextract v223, 0
+  call @show64(v224)
+  v225:f64 = vextract v223, 1
+  call @show64(v225)
+  v226:f64x2 = frint v210
+  v227:f64 = vextract v226, 0
+  call @show64(v227)
+  v228:f64 = vextract v226, 1
+  call @show64(v228)
+  v229:f64x2 = load v0+192
+  v230:f64x2 = ffloor v229
+  v231:f64 = vextract v230, 0
+  call @show64(v231)
+  v232:f64 = vextract v230, 1
+  call @show64(v232)
+  v233:f64x2 = fceil v229
+  v234:f64 = vextract v233, 0
+  call @show64(v234)
+  v235:f64 = vextract v233, 1
+  call @show64(v235)
+  v236:f64x2 = ftrunc v229
+  v237:f64 = vextract v236, 0
+  call @show64(v237)
+  v238:f64 = vextract v236, 1
+  call @show64(v238)
+  v239:f64x2 = fnearest v229
+  v240:f64 = vextract v239, 0
+  call @show64(v240)
+  v241:f64 = vextract v239, 1
+  call @show64(v241)
+  v242:f64x2 = fround v229
+  v243:f64 = vextract v242, 0
+  call @show64(v243)
+  v244:f64 = vextract v242, 1
+  call @show64(v244)
+  v245:f64x2 = frint v229
+  v246:f64 = vextract v245, 0
+  call @show64(v246)
+  v247:f64 = vextract v245, 1
+  call @show64(v247)
+  v248:f64x2 = load v0+208
+  v249:f64x2 = ffloor v248
+  v250:f64 = vextract v249, 0
+  call @show64(v250)
+  v251:f64 = vextract v249, 1
+  call @show64(v251)
+  v252:f64x2 = fceil v248
+  v253:f64 = vextract v252, 0
+  call @show64(v253)
+  v254:f64 = vextract v252, 1
+  call @show64(v254)
+  v255:f64x2 = ftrunc v248
+  v256:f64 = vextract v255, 0
+  call @show64(v256)
+  v257:f64 = vextract v255, 1
+  call @show64(v257)
+  v258:f64x2 = fnearest v248
+  v259:f64 = vextract v258, 0
+  call @show64(v259)
+  v260:f64 = vextract v258, 1
+  call @show64(v260)
+  v261:f64x2 = fround v248
+  v262:f64 = vextract v261, 0
+  call @show64(v262)
+  v263:f64 = vextract v261, 1
+  call @show64(v263)
+  v264:f64x2 = frint v248
+  v265:f64 = vextract v264, 0
+  call @show64(v265)
+  v266:f64 = vextract v264, 1
+  call @show64(v266)
+  v267:f64x2 = load v0+224
+  v268:f64x2 = ffloor v267
+  v269:f64 = vextract v268, 0
+  call @show64(v269)
+  v270:f64 = vextract v268, 1
+  call @show64(v270)
+  v271:f64x2 = fceil v267
+  v272:f64 = vextract v271, 0
+  call @show64(v272)
+  v273:f64 = vextract v271, 1
+  call @show64(v273)
+  v274:f64x2 = ftrunc v267
+  v275:f64 = vextract v274, 0
+  call @show64(v275)
+  v276:f64 = vextract v274, 1
+  call @show64(v276)
+  v277:f64x2 = fnearest v267
+  v278:f64 = vextract v277, 0
+  call @show64(v278)
+  v279:f64 = vextract v277, 1
+  call @show64(v279)
+  v280:f64x2 = fround v267
+  v281:f64 = vextract v280, 0
+  call @show64(v281)
+  v282:f64 = vextract v280, 1
+  call @show64(v282)
+  v283:f64x2 = frint v267
+  v284:f64 = vextract v283, 0
+  call @show64(v284)
+  v285:f64 = vextract v283, 1
+  call @show64(v285)
+  v286:f64x2 = load v0+240
+  v287:f64x2 = ffloor v286
+  v288:f64 = vextract v287, 0
+  call @show64(v288)
+  v289:f64 = vextract v287, 1
+  call @show64(v289)
+  v290:f64x2 = fceil v286
+  v291:f64 = vextract v290, 0
+  call @show64(v291)
+  v292:f64 = vextract v290, 1
+  call @show64(v292)
+  v293:f64x2 = ftrunc v286
+  v294:f64 = vextract v293, 0
+  call @show64(v294)
+  v295:f64 = vextract v293, 1
+  call @show64(v295)
+  v296:f64x2 = fnearest v286
+  v297:f64 = vextract v296, 0
+  call @show64(v297)
+  v298:f64 = vextract v296, 1
+  call @show64(v298)
+  v299:f64x2 = fround v286
+  v300:f64 = vextract v299, 0
+  call @show64(v300)
+  v301:f64 = vextract v299, 1
+  call @show64(v301)
+  v302:f64x2 = frint v286
+  v303:f64 = vextract v302, 0
+  call @show64(v303)
+  v304:f64 = vextract v302, 1
+  call @show64(v304)
+  ret
+}
+
+fn @vectors_f32x4() {
+b0:
+  v0:ptr = addr @f32s
+  v1:f32x4 = load v0+0
+  v2:f32x4 = ffloor v1
+  v3:f32 = vextract v2, 0
+  call @show32(v3)
+  v4:f32 = vextract v2, 1
+  call @show32(v4)
+  v5:f32 = vextract v2, 2
+  call @show32(v5)
+  v6:f32 = vextract v2, 3
+  call @show32(v6)
+  v7:f32x4 = fceil v1
+  v8:f32 = vextract v7, 0
+  call @show32(v8)
+  v9:f32 = vextract v7, 1
+  call @show32(v9)
+  v10:f32 = vextract v7, 2
+  call @show32(v10)
+  v11:f32 = vextract v7, 3
+  call @show32(v11)
+  v12:f32x4 = ftrunc v1
+  v13:f32 = vextract v12, 0
+  call @show32(v13)
+  v14:f32 = vextract v12, 1
+  call @show32(v14)
+  v15:f32 = vextract v12, 2
+  call @show32(v15)
+  v16:f32 = vextract v12, 3
+  call @show32(v16)
+  v17:f32x4 = fnearest v1
+  v18:f32 = vextract v17, 0
+  call @show32(v18)
+  v19:f32 = vextract v17, 1
+  call @show32(v19)
+  v20:f32 = vextract v17, 2
+  call @show32(v20)
+  v21:f32 = vextract v17, 3
+  call @show32(v21)
+  v22:f32x4 = fround v1
+  v23:f32 = vextract v22, 0
+  call @show32(v23)
+  v24:f32 = vextract v22, 1
+  call @show32(v24)
+  v25:f32 = vextract v22, 2
+  call @show32(v25)
+  v26:f32 = vextract v22, 3
+  call @show32(v26)
+  v27:f32x4 = frint v1
+  v28:f32 = vextract v27, 0
+  call @show32(v28)
+  v29:f32 = vextract v27, 1
+  call @show32(v29)
+  v30:f32 = vextract v27, 2
+  call @show32(v30)
+  v31:f32 = vextract v27, 3
+  call @show32(v31)
+  v32:f32x4 = load v0+16
+  v33:f32x4 = ffloor v32
+  v34:f32 = vextract v33, 0
+  call @show32(v34)
+  v35:f32 = vextract v33, 1
+  call @show32(v35)
+  v36:f32 = vextract v33, 2
+  call @show32(v36)
+  v37:f32 = vextract v33, 3
+  call @show32(v37)
+  v38:f32x4 = fceil v32
+  v39:f32 = vextract v38, 0
+  call @show32(v39)
+  v40:f32 = vextract v38, 1
+  call @show32(v40)
+  v41:f32 = vextract v38, 2
+  call @show32(v41)
+  v42:f32 = vextract v38, 3
+  call @show32(v42)
+  v43:f32x4 = ftrunc v32
+  v44:f32 = vextract v43, 0
+  call @show32(v44)
+  v45:f32 = vextract v43, 1
+  call @show32(v45)
+  v46:f32 = vextract v43, 2
+  call @show32(v46)
+  v47:f32 = vextract v43, 3
+  call @show32(v47)
+  v48:f32x4 = fnearest v32
+  v49:f32 = vextract v48, 0
+  call @show32(v49)
+  v50:f32 = vextract v48, 1
+  call @show32(v50)
+  v51:f32 = vextract v48, 2
+  call @show32(v51)
+  v52:f32 = vextract v48, 3
+  call @show32(v52)
+  v53:f32x4 = fround v32
+  v54:f32 = vextract v53, 0
+  call @show32(v54)
+  v55:f32 = vextract v53, 1
+  call @show32(v55)
+  v56:f32 = vextract v53, 2
+  call @show32(v56)
+  v57:f32 = vextract v53, 3
+  call @show32(v57)
+  v58:f32x4 = frint v32
+  v59:f32 = vextract v58, 0
+  call @show32(v59)
+  v60:f32 = vextract v58, 1
+  call @show32(v60)
+  v61:f32 = vextract v58, 2
+  call @show32(v61)
+  v62:f32 = vextract v58, 3
+  call @show32(v62)
+  v63:f32x4 = load v0+32
+  v64:f32x4 = ffloor v63
+  v65:f32 = vextract v64, 0
+  call @show32(v65)
+  v66:f32 = vextract v64, 1
+  call @show32(v66)
+  v67:f32 = vextract v64, 2
+  call @show32(v67)
+  v68:f32 = vextract v64, 3
+  call @show32(v68)
+  v69:f32x4 = fceil v63
+  v70:f32 = vextract v69, 0
+  call @show32(v70)
+  v71:f32 = vextract v69, 1
+  call @show32(v71)
+  v72:f32 = vextract v69, 2
+  call @show32(v72)
+  v73:f32 = vextract v69, 3
+  call @show32(v73)
+  v74:f32x4 = ftrunc v63
+  v75:f32 = vextract v74, 0
+  call @show32(v75)
+  v76:f32 = vextract v74, 1
+  call @show32(v76)
+  v77:f32 = vextract v74, 2
+  call @show32(v77)
+  v78:f32 = vextract v74, 3
+  call @show32(v78)
+  v79:f32x4 = fnearest v63
+  v80:f32 = vextract v79, 0
+  call @show32(v80)
+  v81:f32 = vextract v79, 1
+  call @show32(v81)
+  v82:f32 = vextract v79, 2
+  call @show32(v82)
+  v83:f32 = vextract v79, 3
+  call @show32(v83)
+  v84:f32x4 = fround v63
+  v85:f32 = vextract v84, 0
+  call @show32(v85)
+  v86:f32 = vextract v84, 1
+  call @show32(v86)
+  v87:f32 = vextract v84, 2
+  call @show32(v87)
+  v88:f32 = vextract v84, 3
+  call @show32(v88)
+  v89:f32x4 = frint v63
+  v90:f32 = vextract v89, 0
+  call @show32(v90)
+  v91:f32 = vextract v89, 1
+  call @show32(v91)
+  v92:f32 = vextract v89, 2
+  call @show32(v92)
+  v93:f32 = vextract v89, 3
+  call @show32(v93)
+  v94:f32x4 = load v0+48
+  v95:f32x4 = ffloor v94
+  v96:f32 = vextract v95, 0
+  call @show32(v96)
+  v97:f32 = vextract v95, 1
+  call @show32(v97)
+  v98:f32 = vextract v95, 2
+  call @show32(v98)
+  v99:f32 = vextract v95, 3
+  call @show32(v99)
+  v100:f32x4 = fceil v94
+  v101:f32 = vextract v100, 0
+  call @show32(v101)
+  v102:f32 = vextract v100, 1
+  call @show32(v102)
+  v103:f32 = vextract v100, 2
+  call @show32(v103)
+  v104:f32 = vextract v100, 3
+  call @show32(v104)
+  v105:f32x4 = ftrunc v94
+  v106:f32 = vextract v105, 0
+  call @show32(v106)
+  v107:f32 = vextract v105, 1
+  call @show32(v107)
+  v108:f32 = vextract v105, 2
+  call @show32(v108)
+  v109:f32 = vextract v105, 3
+  call @show32(v109)
+  v110:f32x4 = fnearest v94
+  v111:f32 = vextract v110, 0
+  call @show32(v111)
+  v112:f32 = vextract v110, 1
+  call @show32(v112)
+  v113:f32 = vextract v110, 2
+  call @show32(v113)
+  v114:f32 = vextract v110, 3
+  call @show32(v114)
+  v115:f32x4 = fround v94
+  v116:f32 = vextract v115, 0
+  call @show32(v116)
+  v117:f32 = vextract v115, 1
+  call @show32(v117)
+  v118:f32 = vextract v115, 2
+  call @show32(v118)
+  v119:f32 = vextract v115, 3
+  call @show32(v119)
+  v120:f32x4 = frint v94
+  v121:f32 = vextract v120, 0
+  call @show32(v121)
+  v122:f32 = vextract v120, 1
+  call @show32(v122)
+  v123:f32 = vextract v120, 2
+  call @show32(v123)
+  v124:f32 = vextract v120, 3
+  call @show32(v124)
+  v125:f32x4 = load v0+64
+  v126:f32x4 = ffloor v125
+  v127:f32 = vextract v126, 0
+  call @show32(v127)
+  v128:f32 = vextract v126, 1
+  call @show32(v128)
+  v129:f32 = vextract v126, 2
+  call @show32(v129)
+  v130:f32 = vextract v126, 3
+  call @show32(v130)
+  v131:f32x4 = fceil v125
+  v132:f32 = vextract v131, 0
+  call @show32(v132)
+  v133:f32 = vextract v131, 1
+  call @show32(v133)
+  v134:f32 = vextract v131, 2
+  call @show32(v134)
+  v135:f32 = vextract v131, 3
+  call @show32(v135)
+  v136:f32x4 = ftrunc v125
+  v137:f32 = vextract v136, 0
+  call @show32(v137)
+  v138:f32 = vextract v136, 1
+  call @show32(v138)
+  v139:f32 = vextract v136, 2
+  call @show32(v139)
+  v140:f32 = vextract v136, 3
+  call @show32(v140)
+  v141:f32x4 = fnearest v125
+  v142:f32 = vextract v141, 0
+  call @show32(v142)
+  v143:f32 = vextract v141, 1
+  call @show32(v143)
+  v144:f32 = vextract v141, 2
+  call @show32(v144)
+  v145:f32 = vextract v141, 3
+  call @show32(v145)
+  v146:f32x4 = fround v125
+  v147:f32 = vextract v146, 0
+  call @show32(v147)
+  v148:f32 = vextract v146, 1
+  call @show32(v148)
+  v149:f32 = vextract v146, 2
+  call @show32(v149)
+  v150:f32 = vextract v146, 3
+  call @show32(v150)
+  v151:f32x4 = frint v125
+  v152:f32 = vextract v151, 0
+  call @show32(v152)
+  v153:f32 = vextract v151, 1
+  call @show32(v153)
+  v154:f32 = vextract v151, 2
+  call @show32(v154)
+  v155:f32 = vextract v151, 3
+  call @show32(v155)
+  v156:f32x4 = load v0+80
+  v157:f32x4 = ffloor v156
+  v158:f32 = vextract v157, 0
+  call @show32(v158)
+  v159:f32 = vextract v157, 1
+  call @show32(v159)
+  v160:f32 = vextract v157, 2
+  call @show32(v160)
+  v161:f32 = vextract v157, 3
+  call @show32(v161)
+  v162:f32x4 = fceil v156
+  v163:f32 = vextract v162, 0
+  call @show32(v163)
+  v164:f32 = vextract v162, 1
+  call @show32(v164)
+  v165:f32 = vextract v162, 2
+  call @show32(v165)
+  v166:f32 = vextract v162, 3
+  call @show32(v166)
+  v167:f32x4 = ftrunc v156
+  v168:f32 = vextract v167, 0
+  call @show32(v168)
+  v169:f32 = vextract v167, 1
+  call @show32(v169)
+  v170:f32 = vextract v167, 2
+  call @show32(v170)
+  v171:f32 = vextract v167, 3
+  call @show32(v171)
+  v172:f32x4 = fnearest v156
+  v173:f32 = vextract v172, 0
+  call @show32(v173)
+  v174:f32 = vextract v172, 1
+  call @show32(v174)
+  v175:f32 = vextract v172, 2
+  call @show32(v175)
+  v176:f32 = vextract v172, 3
+  call @show32(v176)
+  v177:f32x4 = fround v156
+  v178:f32 = vextract v177, 0
+  call @show32(v178)
+  v179:f32 = vextract v177, 1
+  call @show32(v179)
+  v180:f32 = vextract v177, 2
+  call @show32(v180)
+  v181:f32 = vextract v177, 3
+  call @show32(v181)
+  v182:f32x4 = frint v156
+  v183:f32 = vextract v182, 0
+  call @show32(v183)
+  v184:f32 = vextract v182, 1
+  call @show32(v184)
+  v185:f32 = vextract v182, 2
+  call @show32(v185)
+  v186:f32 = vextract v182, 3
+  call @show32(v186)
+  v187:f32x4 = load v0+96
+  v188:f32x4 = ffloor v187
+  v189:f32 = vextract v188, 0
+  call @show32(v189)
+  v190:f32 = vextract v188, 1
+  call @show32(v190)
+  v191:f32 = vextract v188, 2
+  call @show32(v191)
+  v192:f32 = vextract v188, 3
+  call @show32(v192)
+  v193:f32x4 = fceil v187
+  v194:f32 = vextract v193, 0
+  call @show32(v194)
+  v195:f32 = vextract v193, 1
+  call @show32(v195)
+  v196:f32 = vextract v193, 2
+  call @show32(v196)
+  v197:f32 = vextract v193, 3
+  call @show32(v197)
+  v198:f32x4 = ftrunc v187
+  v199:f32 = vextract v198, 0
+  call @show32(v199)
+  v200:f32 = vextract v198, 1
+  call @show32(v200)
+  v201:f32 = vextract v198, 2
+  call @show32(v201)
+  v202:f32 = vextract v198, 3
+  call @show32(v202)
+  v203:f32x4 = fnearest v187
+  v204:f32 = vextract v203, 0
+  call @show32(v204)
+  v205:f32 = vextract v203, 1
+  call @show32(v205)
+  v206:f32 = vextract v203, 2
+  call @show32(v206)
+  v207:f32 = vextract v203, 3
+  call @show32(v207)
+  v208:f32x4 = fround v187
+  v209:f32 = vextract v208, 0
+  call @show32(v209)
+  v210:f32 = vextract v208, 1
+  call @show32(v210)
+  v211:f32 = vextract v208, 2
+  call @show32(v211)
+  v212:f32 = vextract v208, 3
+  call @show32(v212)
+  v213:f32x4 = frint v187
+  v214:f32 = vextract v213, 0
+  call @show32(v214)
+  v215:f32 = vextract v213, 1
+  call @show32(v215)
+  v216:f32 = vextract v213, 2
+  call @show32(v216)
+  v217:f32 = vextract v213, 3
+  call @show32(v217)
+  v218:f32x4 = load v0+112
+  v219:f32x4 = ffloor v218
+  v220:f32 = vextract v219, 0
+  call @show32(v220)
+  v221:f32 = vextract v219, 1
+  call @show32(v221)
+  v222:f32 = vextract v219, 2
+  call @show32(v222)
+  v223:f32 = vextract v219, 3
+  call @show32(v223)
+  v224:f32x4 = fceil v218
+  v225:f32 = vextract v224, 0
+  call @show32(v225)
+  v226:f32 = vextract v224, 1
+  call @show32(v226)
+  v227:f32 = vextract v224, 2
+  call @show32(v227)
+  v228:f32 = vextract v224, 3
+  call @show32(v228)
+  v229:f32x4 = ftrunc v218
+  v230:f32 = vextract v229, 0
+  call @show32(v230)
+  v231:f32 = vextract v229, 1
+  call @show32(v231)
+  v232:f32 = vextract v229, 2
+  call @show32(v232)
+  v233:f32 = vextract v229, 3
+  call @show32(v233)
+  v234:f32x4 = fnearest v218
+  v235:f32 = vextract v234, 0
+  call @show32(v235)
+  v236:f32 = vextract v234, 1
+  call @show32(v236)
+  v237:f32 = vextract v234, 2
+  call @show32(v237)
+  v238:f32 = vextract v234, 3
+  call @show32(v238)
+  v239:f32x4 = fround v218
+  v240:f32 = vextract v239, 0
+  call @show32(v240)
+  v241:f32 = vextract v239, 1
+  call @show32(v241)
+  v242:f32 = vextract v239, 2
+  call @show32(v242)
+  v243:f32 = vextract v239, 3
+  call @show32(v243)
+  v244:f32x4 = frint v218
+  v245:f32 = vextract v244, 0
+  call @show32(v245)
+  v246:f32 = vextract v244, 1
+  call @show32(v246)
+  v247:f32 = vextract v244, 2
+  call @show32(v247)
+  v248:f32 = vextract v244, 3
+  call @show32(v248)
+  ret
+}
+
+fn @vectors_f64x4() {
+b0:
+  v0:ptr = addr @f64s
+  v1:f64x4 = load v0+0
+  v2:f64x4 = ffloor v1
+  v3:f64 = vextract v2, 0
+  call @show64(v3)
+  v4:f64 = vextract v2, 1
+  call @show64(v4)
+  v5:f64 = vextract v2, 2
+  call @show64(v5)
+  v6:f64 = vextract v2, 3
+  call @show64(v6)
+  v7:f64x4 = fceil v1
+  v8:f64 = vextract v7, 0
+  call @show64(v8)
+  v9:f64 = vextract v7, 1
+  call @show64(v9)
+  v10:f64 = vextract v7, 2
+  call @show64(v10)
+  v11:f64 = vextract v7, 3
+  call @show64(v11)
+  v12:f64x4 = ftrunc v1
+  v13:f64 = vextract v12, 0
+  call @show64(v13)
+  v14:f64 = vextract v12, 1
+  call @show64(v14)
+  v15:f64 = vextract v12, 2
+  call @show64(v15)
+  v16:f64 = vextract v12, 3
+  call @show64(v16)
+  v17:f64x4 = fnearest v1
+  v18:f64 = vextract v17, 0
+  call @show64(v18)
+  v19:f64 = vextract v17, 1
+  call @show64(v19)
+  v20:f64 = vextract v17, 2
+  call @show64(v20)
+  v21:f64 = vextract v17, 3
+  call @show64(v21)
+  v22:f64x4 = fround v1
+  v23:f64 = vextract v22, 0
+  call @show64(v23)
+  v24:f64 = vextract v22, 1
+  call @show64(v24)
+  v25:f64 = vextract v22, 2
+  call @show64(v25)
+  v26:f64 = vextract v22, 3
+  call @show64(v26)
+  v27:f64x4 = frint v1
+  v28:f64 = vextract v27, 0
+  call @show64(v28)
+  v29:f64 = vextract v27, 1
+  call @show64(v29)
+  v30:f64 = vextract v27, 2
+  call @show64(v30)
+  v31:f64 = vextract v27, 3
+  call @show64(v31)
+  v32:f64x4 = load v0+32
+  v33:f64x4 = ffloor v32
+  v34:f64 = vextract v33, 0
+  call @show64(v34)
+  v35:f64 = vextract v33, 1
+  call @show64(v35)
+  v36:f64 = vextract v33, 2
+  call @show64(v36)
+  v37:f64 = vextract v33, 3
+  call @show64(v37)
+  v38:f64x4 = fceil v32
+  v39:f64 = vextract v38, 0
+  call @show64(v39)
+  v40:f64 = vextract v38, 1
+  call @show64(v40)
+  v41:f64 = vextract v38, 2
+  call @show64(v41)
+  v42:f64 = vextract v38, 3
+  call @show64(v42)
+  v43:f64x4 = ftrunc v32
+  v44:f64 = vextract v43, 0
+  call @show64(v44)
+  v45:f64 = vextract v43, 1
+  call @show64(v45)
+  v46:f64 = vextract v43, 2
+  call @show64(v46)
+  v47:f64 = vextract v43, 3
+  call @show64(v47)
+  v48:f64x4 = fnearest v32
+  v49:f64 = vextract v48, 0
+  call @show64(v49)
+  v50:f64 = vextract v48, 1
+  call @show64(v50)
+  v51:f64 = vextract v48, 2
+  call @show64(v51)
+  v52:f64 = vextract v48, 3
+  call @show64(v52)
+  v53:f64x4 = fround v32
+  v54:f64 = vextract v53, 0
+  call @show64(v54)
+  v55:f64 = vextract v53, 1
+  call @show64(v55)
+  v56:f64 = vextract v53, 2
+  call @show64(v56)
+  v57:f64 = vextract v53, 3
+  call @show64(v57)
+  v58:f64x4 = frint v32
+  v59:f64 = vextract v58, 0
+  call @show64(v59)
+  v60:f64 = vextract v58, 1
+  call @show64(v60)
+  v61:f64 = vextract v58, 2
+  call @show64(v61)
+  v62:f64 = vextract v58, 3
+  call @show64(v62)
+  v63:f64x4 = load v0+64
+  v64:f64x4 = ffloor v63
+  v65:f64 = vextract v64, 0
+  call @show64(v65)
+  v66:f64 = vextract v64, 1
+  call @show64(v66)
+  v67:f64 = vextract v64, 2
+  call @show64(v67)
+  v68:f64 = vextract v64, 3
+  call @show64(v68)
+  v69:f64x4 = fceil v63
+  v70:f64 = vextract v69, 0
+  call @show64(v70)
+  v71:f64 = vextract v69, 1
+  call @show64(v71)
+  v72:f64 = vextract v69, 2
+  call @show64(v72)
+  v73:f64 = vextract v69, 3
+  call @show64(v73)
+  v74:f64x4 = ftrunc v63
+  v75:f64 = vextract v74, 0
+  call @show64(v75)
+  v76:f64 = vextract v74, 1
+  call @show64(v76)
+  v77:f64 = vextract v74, 2
+  call @show64(v77)
+  v78:f64 = vextract v74, 3
+  call @show64(v78)
+  v79:f64x4 = fnearest v63
+  v80:f64 = vextract v79, 0
+  call @show64(v80)
+  v81:f64 = vextract v79, 1
+  call @show64(v81)
+  v82:f64 = vextract v79, 2
+  call @show64(v82)
+  v83:f64 = vextract v79, 3
+  call @show64(v83)
+  v84:f64x4 = fround v63
+  v85:f64 = vextract v84, 0
+  call @show64(v85)
+  v86:f64 = vextract v84, 1
+  call @show64(v86)
+  v87:f64 = vextract v84, 2
+  call @show64(v87)
+  v88:f64 = vextract v84, 3
+  call @show64(v88)
+  v89:f64x4 = frint v63
+  v90:f64 = vextract v89, 0
+  call @show64(v90)
+  v91:f64 = vextract v89, 1
+  call @show64(v91)
+  v92:f64 = vextract v89, 2
+  call @show64(v92)
+  v93:f64 = vextract v89, 3
+  call @show64(v93)
+  v94:f64x4 = load v0+96
+  v95:f64x4 = ffloor v94
+  v96:f64 = vextract v95, 0
+  call @show64(v96)
+  v97:f64 = vextract v95, 1
+  call @show64(v97)
+  v98:f64 = vextract v95, 2
+  call @show64(v98)
+  v99:f64 = vextract v95, 3
+  call @show64(v99)
+  v100:f64x4 = fceil v94
+  v101:f64 = vextract v100, 0
+  call @show64(v101)
+  v102:f64 = vextract v100, 1
+  call @show64(v102)
+  v103:f64 = vextract v100, 2
+  call @show64(v103)
+  v104:f64 = vextract v100, 3
+  call @show64(v104)
+  v105:f64x4 = ftrunc v94
+  v106:f64 = vextract v105, 0
+  call @show64(v106)
+  v107:f64 = vextract v105, 1
+  call @show64(v107)
+  v108:f64 = vextract v105, 2
+  call @show64(v108)
+  v109:f64 = vextract v105, 3
+  call @show64(v109)
+  v110:f64x4 = fnearest v94
+  v111:f64 = vextract v110, 0
+  call @show64(v111)
+  v112:f64 = vextract v110, 1
+  call @show64(v112)
+  v113:f64 = vextract v110, 2
+  call @show64(v113)
+  v114:f64 = vextract v110, 3
+  call @show64(v114)
+  v115:f64x4 = fround v94
+  v116:f64 = vextract v115, 0
+  call @show64(v116)
+  v117:f64 = vextract v115, 1
+  call @show64(v117)
+  v118:f64 = vextract v115, 2
+  call @show64(v118)
+  v119:f64 = vextract v115, 3
+  call @show64(v119)
+  v120:f64x4 = frint v94
+  v121:f64 = vextract v120, 0
+  call @show64(v121)
+  v122:f64 = vextract v120, 1
+  call @show64(v122)
+  v123:f64 = vextract v120, 2
+  call @show64(v123)
+  v124:f64 = vextract v120, 3
+  call @show64(v124)
+  v125:f64x4 = load v0+128
+  v126:f64x4 = ffloor v125
+  v127:f64 = vextract v126, 0
+  call @show64(v127)
+  v128:f64 = vextract v126, 1
+  call @show64(v128)
+  v129:f64 = vextract v126, 2
+  call @show64(v129)
+  v130:f64 = vextract v126, 3
+  call @show64(v130)
+  v131:f64x4 = fceil v125
+  v132:f64 = vextract v131, 0
+  call @show64(v132)
+  v133:f64 = vextract v131, 1
+  call @show64(v133)
+  v134:f64 = vextract v131, 2
+  call @show64(v134)
+  v135:f64 = vextract v131, 3
+  call @show64(v135)
+  v136:f64x4 = ftrunc v125
+  v137:f64 = vextract v136, 0
+  call @show64(v137)
+  v138:f64 = vextract v136, 1
+  call @show64(v138)
+  v139:f64 = vextract v136, 2
+  call @show64(v139)
+  v140:f64 = vextract v136, 3
+  call @show64(v140)
+  v141:f64x4 = fnearest v125
+  v142:f64 = vextract v141, 0
+  call @show64(v142)
+  v143:f64 = vextract v141, 1
+  call @show64(v143)
+  v144:f64 = vextract v141, 2
+  call @show64(v144)
+  v145:f64 = vextract v141, 3
+  call @show64(v145)
+  v146:f64x4 = fround v125
+  v147:f64 = vextract v146, 0
+  call @show64(v147)
+  v148:f64 = vextract v146, 1
+  call @show64(v148)
+  v149:f64 = vextract v146, 2
+  call @show64(v149)
+  v150:f64 = vextract v146, 3
+  call @show64(v150)
+  v151:f64x4 = frint v125
+  v152:f64 = vextract v151, 0
+  call @show64(v152)
+  v153:f64 = vextract v151, 1
+  call @show64(v153)
+  v154:f64 = vextract v151, 2
+  call @show64(v154)
+  v155:f64 = vextract v151, 3
+  call @show64(v155)
+  v156:f64x4 = load v0+160
+  v157:f64x4 = ffloor v156
+  v158:f64 = vextract v157, 0
+  call @show64(v158)
+  v159:f64 = vextract v157, 1
+  call @show64(v159)
+  v160:f64 = vextract v157, 2
+  call @show64(v160)
+  v161:f64 = vextract v157, 3
+  call @show64(v161)
+  v162:f64x4 = fceil v156
+  v163:f64 = vextract v162, 0
+  call @show64(v163)
+  v164:f64 = vextract v162, 1
+  call @show64(v164)
+  v165:f64 = vextract v162, 2
+  call @show64(v165)
+  v166:f64 = vextract v162, 3
+  call @show64(v166)
+  v167:f64x4 = ftrunc v156
+  v168:f64 = vextract v167, 0
+  call @show64(v168)
+  v169:f64 = vextract v167, 1
+  call @show64(v169)
+  v170:f64 = vextract v167, 2
+  call @show64(v170)
+  v171:f64 = vextract v167, 3
+  call @show64(v171)
+  v172:f64x4 = fnearest v156
+  v173:f64 = vextract v172, 0
+  call @show64(v173)
+  v174:f64 = vextract v172, 1
+  call @show64(v174)
+  v175:f64 = vextract v172, 2
+  call @show64(v175)
+  v176:f64 = vextract v172, 3
+  call @show64(v176)
+  v177:f64x4 = fround v156
+  v178:f64 = vextract v177, 0
+  call @show64(v178)
+  v179:f64 = vextract v177, 1
+  call @show64(v179)
+  v180:f64 = vextract v177, 2
+  call @show64(v180)
+  v181:f64 = vextract v177, 3
+  call @show64(v181)
+  v182:f64x4 = frint v156
+  v183:f64 = vextract v182, 0
+  call @show64(v183)
+  v184:f64 = vextract v182, 1
+  call @show64(v184)
+  v185:f64 = vextract v182, 2
+  call @show64(v185)
+  v186:f64 = vextract v182, 3
+  call @show64(v186)
+  v187:f64x4 = load v0+192
+  v188:f64x4 = ffloor v187
+  v189:f64 = vextract v188, 0
+  call @show64(v189)
+  v190:f64 = vextract v188, 1
+  call @show64(v190)
+  v191:f64 = vextract v188, 2
+  call @show64(v191)
+  v192:f64 = vextract v188, 3
+  call @show64(v192)
+  v193:f64x4 = fceil v187
+  v194:f64 = vextract v193, 0
+  call @show64(v194)
+  v195:f64 = vextract v193, 1
+  call @show64(v195)
+  v196:f64 = vextract v193, 2
+  call @show64(v196)
+  v197:f64 = vextract v193, 3
+  call @show64(v197)
+  v198:f64x4 = ftrunc v187
+  v199:f64 = vextract v198, 0
+  call @show64(v199)
+  v200:f64 = vextract v198, 1
+  call @show64(v200)
+  v201:f64 = vextract v198, 2
+  call @show64(v201)
+  v202:f64 = vextract v198, 3
+  call @show64(v202)
+  v203:f64x4 = fnearest v187
+  v204:f64 = vextract v203, 0
+  call @show64(v204)
+  v205:f64 = vextract v203, 1
+  call @show64(v205)
+  v206:f64 = vextract v203, 2
+  call @show64(v206)
+  v207:f64 = vextract v203, 3
+  call @show64(v207)
+  v208:f64x4 = fround v187
+  v209:f64 = vextract v208, 0
+  call @show64(v209)
+  v210:f64 = vextract v208, 1
+  call @show64(v210)
+  v211:f64 = vextract v208, 2
+  call @show64(v211)
+  v212:f64 = vextract v208, 3
+  call @show64(v212)
+  v213:f64x4 = frint v187
+  v214:f64 = vextract v213, 0
+  call @show64(v214)
+  v215:f64 = vextract v213, 1
+  call @show64(v215)
+  v216:f64 = vextract v213, 2
+  call @show64(v216)
+  v217:f64 = vextract v213, 3
+  call @show64(v217)
+  v218:f64x4 = load v0+224
+  v219:f64x4 = ffloor v218
+  v220:f64 = vextract v219, 0
+  call @show64(v220)
+  v221:f64 = vextract v219, 1
+  call @show64(v221)
+  v222:f64 = vextract v219, 2
+  call @show64(v222)
+  v223:f64 = vextract v219, 3
+  call @show64(v223)
+  v224:f64x4 = fceil v218
+  v225:f64 = vextract v224, 0
+  call @show64(v225)
+  v226:f64 = vextract v224, 1
+  call @show64(v226)
+  v227:f64 = vextract v224, 2
+  call @show64(v227)
+  v228:f64 = vextract v224, 3
+  call @show64(v228)
+  v229:f64x4 = ftrunc v218
+  v230:f64 = vextract v229, 0
+  call @show64(v230)
+  v231:f64 = vextract v229, 1
+  call @show64(v231)
+  v232:f64 = vextract v229, 2
+  call @show64(v232)
+  v233:f64 = vextract v229, 3
+  call @show64(v233)
+  v234:f64x4 = fnearest v218
+  v235:f64 = vextract v234, 0
+  call @show64(v235)
+  v236:f64 = vextract v234, 1
+  call @show64(v236)
+  v237:f64 = vextract v234, 2
+  call @show64(v237)
+  v238:f64 = vextract v234, 3
+  call @show64(v238)
+  v239:f64x4 = fround v218
+  v240:f64 = vextract v239, 0
+  call @show64(v240)
+  v241:f64 = vextract v239, 1
+  call @show64(v241)
+  v242:f64 = vextract v239, 2
+  call @show64(v242)
+  v243:f64 = vextract v239, 3
+  call @show64(v243)
+  v244:f64x4 = frint v218
+  v245:f64 = vextract v244, 0
+  call @show64(v245)
+  v246:f64 = vextract v244, 1
+  call @show64(v246)
+  v247:f64 = vextract v244, 2
+  call @show64(v247)
+  v248:f64 = vextract v244, 3
+  call @show64(v248)
+  ret
+}
+
+fn @vectors_f32x8() {
+b0:
+  v0:ptr = addr @f32s
+  v1:f32x8 = load v0+0
+  v2:f32x8 = ffloor v1
+  v3:f32 = vextract v2, 0
+  call @show32(v3)
+  v4:f32 = vextract v2, 1
+  call @show32(v4)
+  v5:f32 = vextract v2, 2
+  call @show32(v5)
+  v6:f32 = vextract v2, 3
+  call @show32(v6)
+  v7:f32 = vextract v2, 4
+  call @show32(v7)
+  v8:f32 = vextract v2, 5
+  call @show32(v8)
+  v9:f32 = vextract v2, 6
+  call @show32(v9)
+  v10:f32 = vextract v2, 7
+  call @show32(v10)
+  v11:f32x8 = fceil v1
+  v12:f32 = vextract v11, 0
+  call @show32(v12)
+  v13:f32 = vextract v11, 1
+  call @show32(v13)
+  v14:f32 = vextract v11, 2
+  call @show32(v14)
+  v15:f32 = vextract v11, 3
+  call @show32(v15)
+  v16:f32 = vextract v11, 4
+  call @show32(v16)
+  v17:f32 = vextract v11, 5
+  call @show32(v17)
+  v18:f32 = vextract v11, 6
+  call @show32(v18)
+  v19:f32 = vextract v11, 7
+  call @show32(v19)
+  v20:f32x8 = ftrunc v1
+  v21:f32 = vextract v20, 0
+  call @show32(v21)
+  v22:f32 = vextract v20, 1
+  call @show32(v22)
+  v23:f32 = vextract v20, 2
+  call @show32(v23)
+  v24:f32 = vextract v20, 3
+  call @show32(v24)
+  v25:f32 = vextract v20, 4
+  call @show32(v25)
+  v26:f32 = vextract v20, 5
+  call @show32(v26)
+  v27:f32 = vextract v20, 6
+  call @show32(v27)
+  v28:f32 = vextract v20, 7
+  call @show32(v28)
+  v29:f32x8 = fnearest v1
+  v30:f32 = vextract v29, 0
+  call @show32(v30)
+  v31:f32 = vextract v29, 1
+  call @show32(v31)
+  v32:f32 = vextract v29, 2
+  call @show32(v32)
+  v33:f32 = vextract v29, 3
+  call @show32(v33)
+  v34:f32 = vextract v29, 4
+  call @show32(v34)
+  v35:f32 = vextract v29, 5
+  call @show32(v35)
+  v36:f32 = vextract v29, 6
+  call @show32(v36)
+  v37:f32 = vextract v29, 7
+  call @show32(v37)
+  v38:f32x8 = fround v1
+  v39:f32 = vextract v38, 0
+  call @show32(v39)
+  v40:f32 = vextract v38, 1
+  call @show32(v40)
+  v41:f32 = vextract v38, 2
+  call @show32(v41)
+  v42:f32 = vextract v38, 3
+  call @show32(v42)
+  v43:f32 = vextract v38, 4
+  call @show32(v43)
+  v44:f32 = vextract v38, 5
+  call @show32(v44)
+  v45:f32 = vextract v38, 6
+  call @show32(v45)
+  v46:f32 = vextract v38, 7
+  call @show32(v46)
+  v47:f32x8 = frint v1
+  v48:f32 = vextract v47, 0
+  call @show32(v48)
+  v49:f32 = vextract v47, 1
+  call @show32(v49)
+  v50:f32 = vextract v47, 2
+  call @show32(v50)
+  v51:f32 = vextract v47, 3
+  call @show32(v51)
+  v52:f32 = vextract v47, 4
+  call @show32(v52)
+  v53:f32 = vextract v47, 5
+  call @show32(v53)
+  v54:f32 = vextract v47, 6
+  call @show32(v54)
+  v55:f32 = vextract v47, 7
+  call @show32(v55)
+  v56:f32x8 = load v0+32
+  v57:f32x8 = ffloor v56
+  v58:f32 = vextract v57, 0
+  call @show32(v58)
+  v59:f32 = vextract v57, 1
+  call @show32(v59)
+  v60:f32 = vextract v57, 2
+  call @show32(v60)
+  v61:f32 = vextract v57, 3
+  call @show32(v61)
+  v62:f32 = vextract v57, 4
+  call @show32(v62)
+  v63:f32 = vextract v57, 5
+  call @show32(v63)
+  v64:f32 = vextract v57, 6
+  call @show32(v64)
+  v65:f32 = vextract v57, 7
+  call @show32(v65)
+  v66:f32x8 = fceil v56
+  v67:f32 = vextract v66, 0
+  call @show32(v67)
+  v68:f32 = vextract v66, 1
+  call @show32(v68)
+  v69:f32 = vextract v66, 2
+  call @show32(v69)
+  v70:f32 = vextract v66, 3
+  call @show32(v70)
+  v71:f32 = vextract v66, 4
+  call @show32(v71)
+  v72:f32 = vextract v66, 5
+  call @show32(v72)
+  v73:f32 = vextract v66, 6
+  call @show32(v73)
+  v74:f32 = vextract v66, 7
+  call @show32(v74)
+  v75:f32x8 = ftrunc v56
+  v76:f32 = vextract v75, 0
+  call @show32(v76)
+  v77:f32 = vextract v75, 1
+  call @show32(v77)
+  v78:f32 = vextract v75, 2
+  call @show32(v78)
+  v79:f32 = vextract v75, 3
+  call @show32(v79)
+  v80:f32 = vextract v75, 4
+  call @show32(v80)
+  v81:f32 = vextract v75, 5
+  call @show32(v81)
+  v82:f32 = vextract v75, 6
+  call @show32(v82)
+  v83:f32 = vextract v75, 7
+  call @show32(v83)
+  v84:f32x8 = fnearest v56
+  v85:f32 = vextract v84, 0
+  call @show32(v85)
+  v86:f32 = vextract v84, 1
+  call @show32(v86)
+  v87:f32 = vextract v84, 2
+  call @show32(v87)
+  v88:f32 = vextract v84, 3
+  call @show32(v88)
+  v89:f32 = vextract v84, 4
+  call @show32(v89)
+  v90:f32 = vextract v84, 5
+  call @show32(v90)
+  v91:f32 = vextract v84, 6
+  call @show32(v91)
+  v92:f32 = vextract v84, 7
+  call @show32(v92)
+  v93:f32x8 = fround v56
+  v94:f32 = vextract v93, 0
+  call @show32(v94)
+  v95:f32 = vextract v93, 1
+  call @show32(v95)
+  v96:f32 = vextract v93, 2
+  call @show32(v96)
+  v97:f32 = vextract v93, 3
+  call @show32(v97)
+  v98:f32 = vextract v93, 4
+  call @show32(v98)
+  v99:f32 = vextract v93, 5
+  call @show32(v99)
+  v100:f32 = vextract v93, 6
+  call @show32(v100)
+  v101:f32 = vextract v93, 7
+  call @show32(v101)
+  v102:f32x8 = frint v56
+  v103:f32 = vextract v102, 0
+  call @show32(v103)
+  v104:f32 = vextract v102, 1
+  call @show32(v104)
+  v105:f32 = vextract v102, 2
+  call @show32(v105)
+  v106:f32 = vextract v102, 3
+  call @show32(v106)
+  v107:f32 = vextract v102, 4
+  call @show32(v107)
+  v108:f32 = vextract v102, 5
+  call @show32(v108)
+  v109:f32 = vextract v102, 6
+  call @show32(v109)
+  v110:f32 = vextract v102, 7
+  call @show32(v110)
+  v111:f32x8 = load v0+64
+  v112:f32x8 = ffloor v111
+  v113:f32 = vextract v112, 0
+  call @show32(v113)
+  v114:f32 = vextract v112, 1
+  call @show32(v114)
+  v115:f32 = vextract v112, 2
+  call @show32(v115)
+  v116:f32 = vextract v112, 3
+  call @show32(v116)
+  v117:f32 = vextract v112, 4
+  call @show32(v117)
+  v118:f32 = vextract v112, 5
+  call @show32(v118)
+  v119:f32 = vextract v112, 6
+  call @show32(v119)
+  v120:f32 = vextract v112, 7
+  call @show32(v120)
+  v121:f32x8 = fceil v111
+  v122:f32 = vextract v121, 0
+  call @show32(v122)
+  v123:f32 = vextract v121, 1
+  call @show32(v123)
+  v124:f32 = vextract v121, 2
+  call @show32(v124)
+  v125:f32 = vextract v121, 3
+  call @show32(v125)
+  v126:f32 = vextract v121, 4
+  call @show32(v126)
+  v127:f32 = vextract v121, 5
+  call @show32(v127)
+  v128:f32 = vextract v121, 6
+  call @show32(v128)
+  v129:f32 = vextract v121, 7
+  call @show32(v129)
+  v130:f32x8 = ftrunc v111
+  v131:f32 = vextract v130, 0
+  call @show32(v131)
+  v132:f32 = vextract v130, 1
+  call @show32(v132)
+  v133:f32 = vextract v130, 2
+  call @show32(v133)
+  v134:f32 = vextract v130, 3
+  call @show32(v134)
+  v135:f32 = vextract v130, 4
+  call @show32(v135)
+  v136:f32 = vextract v130, 5
+  call @show32(v136)
+  v137:f32 = vextract v130, 6
+  call @show32(v137)
+  v138:f32 = vextract v130, 7
+  call @show32(v138)
+  v139:f32x8 = fnearest v111
+  v140:f32 = vextract v139, 0
+  call @show32(v140)
+  v141:f32 = vextract v139, 1
+  call @show32(v141)
+  v142:f32 = vextract v139, 2
+  call @show32(v142)
+  v143:f32 = vextract v139, 3
+  call @show32(v143)
+  v144:f32 = vextract v139, 4
+  call @show32(v144)
+  v145:f32 = vextract v139, 5
+  call @show32(v145)
+  v146:f32 = vextract v139, 6
+  call @show32(v146)
+  v147:f32 = vextract v139, 7
+  call @show32(v147)
+  v148:f32x8 = fround v111
+  v149:f32 = vextract v148, 0
+  call @show32(v149)
+  v150:f32 = vextract v148, 1
+  call @show32(v150)
+  v151:f32 = vextract v148, 2
+  call @show32(v151)
+  v152:f32 = vextract v148, 3
+  call @show32(v152)
+  v153:f32 = vextract v148, 4
+  call @show32(v153)
+  v154:f32 = vextract v148, 5
+  call @show32(v154)
+  v155:f32 = vextract v148, 6
+  call @show32(v155)
+  v156:f32 = vextract v148, 7
+  call @show32(v156)
+  v157:f32x8 = frint v111
+  v158:f32 = vextract v157, 0
+  call @show32(v158)
+  v159:f32 = vextract v157, 1
+  call @show32(v159)
+  v160:f32 = vextract v157, 2
+  call @show32(v160)
+  v161:f32 = vextract v157, 3
+  call @show32(v161)
+  v162:f32 = vextract v157, 4
+  call @show32(v162)
+  v163:f32 = vextract v157, 5
+  call @show32(v163)
+  v164:f32 = vextract v157, 6
+  call @show32(v164)
+  v165:f32 = vextract v157, 7
+  call @show32(v165)
+  v166:f32x8 = load v0+96
+  v167:f32x8 = ffloor v166
+  v168:f32 = vextract v167, 0
+  call @show32(v168)
+  v169:f32 = vextract v167, 1
+  call @show32(v169)
+  v170:f32 = vextract v167, 2
+  call @show32(v170)
+  v171:f32 = vextract v167, 3
+  call @show32(v171)
+  v172:f32 = vextract v167, 4
+  call @show32(v172)
+  v173:f32 = vextract v167, 5
+  call @show32(v173)
+  v174:f32 = vextract v167, 6
+  call @show32(v174)
+  v175:f32 = vextract v167, 7
+  call @show32(v175)
+  v176:f32x8 = fceil v166
+  v177:f32 = vextract v176, 0
+  call @show32(v177)
+  v178:f32 = vextract v176, 1
+  call @show32(v178)
+  v179:f32 = vextract v176, 2
+  call @show32(v179)
+  v180:f32 = vextract v176, 3
+  call @show32(v180)
+  v181:f32 = vextract v176, 4
+  call @show32(v181)
+  v182:f32 = vextract v176, 5
+  call @show32(v182)
+  v183:f32 = vextract v176, 6
+  call @show32(v183)
+  v184:f32 = vextract v176, 7
+  call @show32(v184)
+  v185:f32x8 = ftrunc v166
+  v186:f32 = vextract v185, 0
+  call @show32(v186)
+  v187:f32 = vextract v185, 1
+  call @show32(v187)
+  v188:f32 = vextract v185, 2
+  call @show32(v188)
+  v189:f32 = vextract v185, 3
+  call @show32(v189)
+  v190:f32 = vextract v185, 4
+  call @show32(v190)
+  v191:f32 = vextract v185, 5
+  call @show32(v191)
+  v192:f32 = vextract v185, 6
+  call @show32(v192)
+  v193:f32 = vextract v185, 7
+  call @show32(v193)
+  v194:f32x8 = fnearest v166
+  v195:f32 = vextract v194, 0
+  call @show32(v195)
+  v196:f32 = vextract v194, 1
+  call @show32(v196)
+  v197:f32 = vextract v194, 2
+  call @show32(v197)
+  v198:f32 = vextract v194, 3
+  call @show32(v198)
+  v199:f32 = vextract v194, 4
+  call @show32(v199)
+  v200:f32 = vextract v194, 5
+  call @show32(v200)
+  v201:f32 = vextract v194, 6
+  call @show32(v201)
+  v202:f32 = vextract v194, 7
+  call @show32(v202)
+  v203:f32x8 = fround v166
+  v204:f32 = vextract v203, 0
+  call @show32(v204)
+  v205:f32 = vextract v203, 1
+  call @show32(v205)
+  v206:f32 = vextract v203, 2
+  call @show32(v206)
+  v207:f32 = vextract v203, 3
+  call @show32(v207)
+  v208:f32 = vextract v203, 4
+  call @show32(v208)
+  v209:f32 = vextract v203, 5
+  call @show32(v209)
+  v210:f32 = vextract v203, 6
+  call @show32(v210)
+  v211:f32 = vextract v203, 7
+  call @show32(v211)
+  v212:f32x8 = frint v166
+  v213:f32 = vextract v212, 0
+  call @show32(v213)
+  v214:f32 = vextract v212, 1
+  call @show32(v214)
+  v215:f32 = vextract v212, 2
+  call @show32(v215)
+  v216:f32 = vextract v212, 3
+  call @show32(v216)
+  v217:f32 = vextract v212, 4
+  call @show32(v217)
+  v218:f32 = vextract v212, 5
+  call @show32(v218)
+  v219:f32 = vextract v212, 6
+  call @show32(v219)
+  v220:f32 = vextract v212, 7
+  call @show32(v220)
+  ret
+}
+
+fn @signs_f64() {
+b0:
+  v0:ptr = addr @f64s
+  v1:i64 = iconst 9223372036854775807
+  v2:i64 = iconst 9223372036854775808
+  v3:i64 = iconst 4607182418800017408
+  v4:f64 = load v0+64
+  v5:f64 = load v0+8
+  v6:i64 = bitcast v4
+  v7:i64 = and v6, v1
+  v8:i64 = bitcast v5
+  v9:i64 = and v8, v2
+  v10:i64 = or v7, v9
+  v11:f64 = bitcast v10
+  call @show64(v11)
+  v12:i64 = bitcast v4
+  v13:i64 = and v12, v1
+  v14:f64 = bitcast v13
+  call @show64(v14)
+  v15:i64 = bitcast v5
+  v16:i64 = and v15, v2
+  v17:i64 = or v16, v3
+  v18:f64 = bitcast v17
+  call @show64(v18)
+  v19:f64 = load v0+88
+  v20:f64 = load v0+96
+  v21:i64 = bitcast v19
+  v22:i64 = and v21, v1
+  v23:i64 = bitcast v20
+  v24:i64 = and v23, v2
+  v25:i64 = or v22, v24
+  v26:f64 = bitcast v25
+  call @show64(v26)
+  v27:i64 = bitcast v19
+  v28:i64 = and v27, v1
+  v29:f64 = bitcast v28
+  call @show64(v29)
+  v30:i64 = bitcast v20
+  v31:i64 = and v30, v2
+  v32:i64 = or v31, v3
+  v33:f64 = bitcast v32
+  call @show64(v33)
+  v34:f64 = load v0+248
+  v35:f64 = load v0+24
+  v36:i64 = bitcast v34
+  v37:i64 = and v36, v1
+  v38:i64 = bitcast v35
+  v39:i64 = and v38, v2
+  v40:i64 = or v37, v39
+  v41:f64 = bitcast v40
+  call @show64(v41)
+  v42:i64 = bitcast v34
+  v43:i64 = and v42, v1
+  v44:f64 = bitcast v43
+  call @show64(v44)
+  v45:i64 = bitcast v35
+  v46:i64 = and v45, v2
+  v47:i64 = or v46, v3
+  v48:f64 = bitcast v47
+  call @show64(v48)
+  v49:f64 = load v0+8
+  v50:f64 = load v0+232
+  v51:i64 = bitcast v49
+  v52:i64 = and v51, v1
+  v53:i64 = bitcast v50
+  v54:i64 = and v53, v2
+  v55:i64 = or v52, v54
+  v56:f64 = bitcast v55
+  call @show64(v56)
+  v57:i64 = bitcast v49
+  v58:i64 = and v57, v1
+  v59:f64 = bitcast v58
+  call @show64(v59)
+  v60:i64 = bitcast v50
+  v61:i64 = and v60, v2
+  v62:i64 = or v61, v3
+  v63:f64 = bitcast v62
+  call @show64(v63)
+  v64:f64 = load v0+240
+  v65:f64 = load v0+0
+  v66:i64 = bitcast v64
+  v67:i64 = and v66, v1
+  v68:i64 = bitcast v65
+  v69:i64 = and v68, v2
+  v70:i64 = or v67, v69
+  v71:f64 = bitcast v70
+  call @show64(v71)
+  v72:i64 = bitcast v64
+  v73:i64 = and v72, v1
+  v74:f64 = bitcast v73
+  call @show64(v74)
+  v75:i64 = bitcast v65
+  v76:i64 = and v75, v2
+  v77:i64 = or v76, v3
+  v78:f64 = bitcast v77
+  call @show64(v78)
+  v79:f64 = load v0+40
+  v80:f64 = load v0+248
+  v81:i64 = bitcast v79
+  v82:i64 = and v81, v1
+  v83:i64 = bitcast v80
+  v84:i64 = and v83, v2
+  v85:i64 = or v82, v84
+  v86:f64 = bitcast v85
+  call @show64(v86)
+  v87:i64 = bitcast v79
+  v88:i64 = and v87, v1
+  v89:f64 = bitcast v88
+  call @show64(v89)
+  v90:i64 = bitcast v80
+  v91:i64 = and v90, v2
+  v92:i64 = or v91, v3
+  v93:f64 = bitcast v92
+  call @show64(v93)
+  v94:f64 = load v0+0
+  v95:f64 = load v0+8
+  v96:i64 = bitcast v94
+  v97:i64 = and v96, v1
+  v98:i64 = bitcast v95
+  v99:i64 = and v98, v2
+  v100:i64 = or v97, v99
+  v101:f64 = bitcast v100
+  call @show64(v101)
+  v102:i64 = bitcast v94
+  v103:i64 = and v102, v1
+  v104:f64 = bitcast v103
+  call @show64(v104)
+  v105:i64 = bitcast v95
+  v106:i64 = and v105, v2
+  v107:i64 = or v106, v3
+  v108:f64 = bitcast v107
+  call @show64(v108)
+  v109:f64 = load v0+136
+  v110:f64 = load v0+192
+  v111:i64 = bitcast v109
+  v112:i64 = and v111, v1
+  v113:i64 = bitcast v110
+  v114:i64 = and v113, v2
+  v115:i64 = or v112, v114
+  v116:f64 = bitcast v115
+  call @show64(v116)
+  v117:i64 = bitcast v109
+  v118:i64 = and v117, v1
+  v119:f64 = bitcast v118
+  call @show64(v119)
+  v120:i64 = bitcast v110
+  v121:i64 = and v120, v2
+  v122:i64 = or v121, v3
+  v123:f64 = bitcast v122
+  call @show64(v123)
+  ret
+}
+
+fn @signs_f32() {
+b0:
+  v0:ptr = addr @f32s
+  v1:i32 = iconst 2147483647
+  v2:i32 = iconst 2147483648
+  v3:i32 = iconst 1065353216
+  v4:f32 = load v0+32
+  v5:f32 = load v0+4
+  v6:i32 = bitcast v4
+  v7:i32 = and v6, v1
+  v8:i32 = bitcast v5
+  v9:i32 = and v8, v2
+  v10:i32 = or v7, v9
+  v11:f32 = bitcast v10
+  call @show32(v11)
+  v12:i32 = bitcast v4
+  v13:i32 = and v12, v1
+  v14:f32 = bitcast v13
+  call @show32(v14)
+  v15:i32 = bitcast v5
+  v16:i32 = and v15, v2
+  v17:i32 = or v16, v3
+  v18:f32 = bitcast v17
+  call @show32(v18)
+  v19:f32 = load v0+44
+  v20:f32 = load v0+48
+  v21:i32 = bitcast v19
+  v22:i32 = and v21, v1
+  v23:i32 = bitcast v20
+  v24:i32 = and v23, v2
+  v25:i32 = or v22, v24
+  v26:f32 = bitcast v25
+  call @show32(v26)
+  v27:i32 = bitcast v19
+  v28:i32 = and v27, v1
+  v29:f32 = bitcast v28
+  call @show32(v29)
+  v30:i32 = bitcast v20
+  v31:i32 = and v30, v2
+  v32:i32 = or v31, v3
+  v33:f32 = bitcast v32
+  call @show32(v33)
+  v34:f32 = load v0+124
+  v35:f32 = load v0+12
+  v36:i32 = bitcast v34
+  v37:i32 = and v36, v1
+  v38:i32 = bitcast v35
+  v39:i32 = and v38, v2
+  v40:i32 = or v37, v39
+  v41:f32 = bitcast v40
+  call @show32(v41)
+  v42:i32 = bitcast v34
+  v43:i32 = and v42, v1
+  v44:f32 = bitcast v43
+  call @show32(v44)
+  v45:i32 = bitcast v35
+  v46:i32 = and v45, v2
+  v47:i32 = or v46, v3
+  v48:f32 = bitcast v47
+  call @show32(v48)
+  v49:f32 = load v0+4
+  v50:f32 = load v0+116
+  v51:i32 = bitcast v49
+  v52:i32 = and v51, v1
+  v53:i32 = bitcast v50
+  v54:i32 = and v53, v2
+  v55:i32 = or v52, v54
+  v56:f32 = bitcast v55
+  call @show32(v56)
+  v57:i32 = bitcast v49
+  v58:i32 = and v57, v1
+  v59:f32 = bitcast v58
+  call @show32(v59)
+  v60:i32 = bitcast v50
+  v61:i32 = and v60, v2
+  v62:i32 = or v61, v3
+  v63:f32 = bitcast v62
+  call @show32(v63)
+  v64:f32 = load v0+120
+  v65:f32 = load v0+0
+  v66:i32 = bitcast v64
+  v67:i32 = and v66, v1
+  v68:i32 = bitcast v65
+  v69:i32 = and v68, v2
+  v70:i32 = or v67, v69
+  v71:f32 = bitcast v70
+  call @show32(v71)
+  v72:i32 = bitcast v64
+  v73:i32 = and v72, v1
+  v74:f32 = bitcast v73
+  call @show32(v74)
+  v75:i32 = bitcast v65
+  v76:i32 = and v75, v2
+  v77:i32 = or v76, v3
+  v78:f32 = bitcast v77
+  call @show32(v78)
+  v79:f32 = load v0+20
+  v80:f32 = load v0+124
+  v81:i32 = bitcast v79
+  v82:i32 = and v81, v1
+  v83:i32 = bitcast v80
+  v84:i32 = and v83, v2
+  v85:i32 = or v82, v84
+  v86:f32 = bitcast v85
+  call @show32(v86)
+  v87:i32 = bitcast v79
+  v88:i32 = and v87, v1
+  v89:f32 = bitcast v88
+  call @show32(v89)
+  v90:i32 = bitcast v80
+  v91:i32 = and v90, v2
+  v92:i32 = or v91, v3
+  v93:f32 = bitcast v92
+  call @show32(v93)
+  v94:f32 = load v0+0
+  v95:f32 = load v0+4
+  v96:i32 = bitcast v94
+  v97:i32 = and v96, v1
+  v98:i32 = bitcast v95
+  v99:i32 = and v98, v2
+  v100:i32 = or v97, v99
+  v101:f32 = bitcast v100
+  call @show32(v101)
+  v102:i32 = bitcast v94
+  v103:i32 = and v102, v1
+  v104:f32 = bitcast v103
+  call @show32(v104)
+  v105:i32 = bitcast v95
+  v106:i32 = and v105, v2
+  v107:i32 = or v106, v3
+  v108:f32 = bitcast v107
+  call @show32(v108)
+  v109:f32 = load v0+68
+  v110:f32 = load v0+96
+  v111:i32 = bitcast v109
+  v112:i32 = and v111, v1
+  v113:i32 = bitcast v110
+  v114:i32 = and v113, v2
+  v115:i32 = or v112, v114
+  v116:f32 = bitcast v115
+  call @show32(v116)
+  v117:i32 = bitcast v109
+  v118:i32 = and v117, v1
+  v119:f32 = bitcast v118
+  call @show32(v119)
+  v120:i32 = bitcast v110
+  v121:i32 = and v120, v2
+  v122:i32 = or v121, v3
+  v123:f32 = bitcast v122
+  call @show32(v123)
+  ret
+}
+
+export fn @main() -> i32 {
+b0:
+  call @scalars_f64()
+  call @scalars_f32()
+  call @vectors_f64x2()
+  call @vectors_f32x4()
+  call @vectors_f64x4()
+  call @vectors_f32x8()
+  call @signs_f64()
+  call @signs_f32()
+  v0:i32 = iconst 0
+  ret v0
+}

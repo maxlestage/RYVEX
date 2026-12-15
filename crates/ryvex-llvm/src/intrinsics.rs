@@ -3,8 +3,14 @@
 //!
 //! RYVEX's IR has no instruction for bit counts, byte swaps or rotations:
 //! they are expanded into shifts, masks and selects. `llvm.sqrt` is the
-//! `fsqrt` of the IR; the other mathematical functions (`llvm.floor`,
-//! `llvm.pow`...) become calls to the C math library, which the system
+//! `fsqrt` of the IR, and the roundings to an integral value (`llvm.floor`,
+//! `llvm.ceil`, `llvm.trunc`, `llvm.round`, `llvm.roundeven`, and
+//! `llvm.rint` and `llvm.nearbyint` in the rounding mode of the processor)
+//! its `ffloor`, `fceil`, `ftrunc`, `fround`, `fnearest` and `frint`, of
+//! whole vectors where they are vectors of the IR; `llvm.modf`, `llvm.minimum` and
+//! `llvm.maximum` (a NaN given back, -0 below +0) are expanded from them
+//! and from comparisons. The other mathematical functions (`llvm.pow`,
+//! `llvm.fma`...) become calls to the C math library, which the system
 //! linker adds (`-lm`); `llvm.fmuladd` is a multiplication then an
 //! addition.
 
@@ -38,16 +44,7 @@ fn libm(base: &str) -> Option<&'static str> {
         "log2" => "log2",
         "log10" => "log10",
         "pow" => "pow",
-        "floor" => "floor",
-        "ceil" => "ceil",
-        "trunc" => "trunc",
-        "round" => "round",
-        "roundeven" => "roundeven",
-        "rint" => "rint",
-        "nearbyint" => "nearbyint",
         "fma" => "fma",
-        "minimum" | "minimumnum" => "fmin",
-        "maximum" | "maximumnum" => "fmax",
         "ldexp" => "ldexp",
         "asin" => "asin",
         "acos" => "acos",
@@ -236,13 +233,12 @@ impl Fx<'_, '_> {
                     let t = self.ty(v);
                     let it = if t == Type::F32 { Type::I32 } else { Type::I64 };
                     let sign = 1u64 << (it.bits() - 1);
-                    let bits = self.cast(CastOp::Bitcast, v, it);
-                    let mut r = self.bin_k(BinOp::And, bits, !sign & it.mask());
                     if let Some(y) = &y {
-                        let yb = self.cast(CastOp::Bitcast, y[i], it);
-                        let s = self.bin_k(BinOp::And, yb, sign);
-                        r = self.bin(BinOp::Or, r, s);
+                        out.push(self.copysign(v, y[i]));
+                        continue;
                     }
+                    let bits = self.cast(CastOp::Bitcast, v, it);
+                    let r = self.bin_k(BinOp::And, bits, !sign & it.mask());
                     out.push(self.cast(CastOp::Bitcast, r, t));
                 }
                 Ok(out)
@@ -308,6 +304,66 @@ impl Fx<'_, '_> {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
                 Ok(x.into_iter().zip(y).map(|(x, y)| self.minmax(base == "maxnum", x, y)).collect())
+            }
+            // Roundings to an integral value, exact, as the C library
+            // computes them, without `errno` (see `ryvex_ir::UnOp`).
+            "floor" | "ceil" | "trunc" | "round" | "roundeven" | "rint" | "nearbyint" => {
+                let op = match base {
+                    "floor" => UnOp::FFloor,
+                    "ceil" => UnOp::FCeil,
+                    "trunc" => UnOp::FTrunc,
+                    "round" => UnOp::FRound,
+                    "roundeven" => UnOp::FNearest,
+                    _ => UnOp::FRint,
+                };
+                let x = self.arg(a(0)?)?;
+                // A vector of the IR whole (see `crate::vectors`).
+                if let Some(r) = self.vector_unary(op, ret, &x) {
+                    return Ok(r);
+                }
+                let mut out = vec![];
+                for v in x {
+                    let t = self.ty(v);
+                    out.push(self.push(Inst::Unary(op, v), Some(t)));
+                }
+                Ok(out)
+            }
+            // The integral part (`ftrunc`) and what remains, of the sign of
+            // `x`: a zero when `x` is integral (an infinity too), a NaN for
+            // a NaN. The fractional parts first, then the integral ones.
+            "modf" => {
+                let x = self.arg(a(0)?)?;
+                let mut fracs = vec![];
+                let mut ints = vec![];
+                for v in x {
+                    let t = self.ty(v);
+                    let i = self.push(Inst::Unary(UnOp::FTrunc, v), Some(t));
+                    let d = self.bin(BinOp::FSub, v, i);
+                    let integral = self.fcmp(FCond::Eq, v, i);
+                    let zero = self.zero(t);
+                    let f = self.select(integral, zero, d);
+                    fracs.push(self.copysign(f, v));
+                    ints.push(i);
+                }
+                fracs.extend(ints);
+                Ok(fracs)
+            }
+            "minimum" | "maximum" => {
+                let x = self.arg(a(0)?)?;
+                let y = self.arg(a(1)?)?;
+                Ok(x.into_iter().zip(y).map(|(x, y)| self.minimum(base == "maximum", x, y)).collect())
+            }
+            "minimumnum" | "maximumnum" => {
+                let x = self.arg(a(0)?)?;
+                let y = self.arg(a(1)?)?;
+                let max = base == "maximumnum";
+                Ok(x.into_iter()
+                    .zip(y)
+                    .map(|(x, y)| {
+                        let m = self.minmax(max, x, y);
+                        self.order_zeros(max, x, y, m)
+                    })
+                    .collect())
             }
             b if libm(b).is_some() => {
                 let f = libm(b).expect("checked");
@@ -433,12 +489,7 @@ impl Fx<'_, '_> {
                             self.select(c[0], acc, x)
                         }
                         "fmax" | "fmin" => self.minmax(op == "fmax", acc, x),
-                        "fmaximum" | "fminimum" => {
-                            let t = self.ty(x);
-                            let f = if op.contains("max") { "fmax" } else { "fmin" };
-                            let name = if t == Type::F32 { format!("{f}f") } else { f.to_string() };
-                            self.push(Inst::Call(name, vec![acc, x], false), Some(t))
-                        }
+                        "fmaximum" | "fminimum" => self.minimum(op == "fmaximum", acc, x),
                         o => return err(format!("the reduction {o} is not supported")),
                     };
                 }
@@ -503,6 +554,43 @@ impl Fx<'_, '_> {
         let m = self.select(c, y, x);
         let nan = self.fcmp(FCond::Ne, x, x);
         self.select(nan, y, m)
+    }
+
+    /// `llvm.maximum` (`max`) or `llvm.minimum` of two floats: a NaN when
+    /// one is, and of two zeros -0 the smaller.
+    fn minimum(&mut self, max: bool, x: Value, y: Value) -> Value {
+        let c = self.fcmp(if max { FCond::Gt } else { FCond::Lt }, x, y);
+        // `y` when it is a NaN.
+        let m = self.select(c, x, y);
+        let nan = self.fcmp(FCond::Ne, x, x);
+        let m = self.select(nan, x, m);
+        self.order_zeros(max, x, y, m)
+    }
+
+    /// `m`, the smaller (greater) of `x` and `y` but when they are equal:
+    /// then the bits of both together, `or` (`and`), which make of two
+    /// zeros of different signs -0 (+0).
+    fn order_zeros(&mut self, max: bool, x: Value, y: Value, m: Value) -> Value {
+        let t = self.ty(x);
+        let it = if t == Type::F32 { Type::I32 } else { Type::I64 };
+        let (bx, by) = (self.cast(CastOp::Bitcast, x, it), self.cast(CastOp::Bitcast, y, it));
+        let both = self.bin(if max { BinOp::And } else { BinOp::Or }, bx, by);
+        let both = self.cast(CastOp::Bitcast, both, t);
+        let eq = self.fcmp(FCond::Eq, x, y);
+        self.select(eq, both, m)
+    }
+
+    /// The magnitude of `x` with the sign of `y`, from their bits.
+    fn copysign(&mut self, x: Value, y: Value) -> Value {
+        let t = self.ty(x);
+        let it = if t == Type::F32 { Type::I32 } else { Type::I64 };
+        let sign = 1u64 << (it.bits() - 1);
+        let bits = self.cast(CastOp::Bitcast, x, it);
+        let magnitude = self.bin_k(BinOp::And, bits, !sign & it.mask());
+        let yb = self.cast(CastOp::Bitcast, y, it);
+        let s = self.bin_k(BinOp::And, yb, sign);
+        let r = self.bin(BinOp::Or, magnitude, s);
+        self.cast(CastOp::Bitcast, r, t)
     }
 
     /// Whether a float is of one of the classes of `mask`, as

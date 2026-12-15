@@ -97,16 +97,16 @@ fn windows_objects_and_programs() {
 
     // A function msvcrt.dll does not have is refused when the program is
     // linked, and taken from the library that has it when it is named.
-    dir.write("round.c", "double round(double);\nint main(void) { return (int)round(2.5); }\n");
-    let message = refused(&dir, &["round.c", "--target", "x86_64-windows"]);
-    assert!(message.contains("undefined symbol round: msvcrt.dll does not have it"), "{message}");
-    done(&dir, &["round.c", "--target", "x86_64-windows", "--import", "ucrtbase.dll:round", "-o", "round.exe"]);
-    assert_eq!(&dir.read("round.exe")[..2], b"MZ");
-    for spec in ["ucrtbase.dll", "ucrtbase.dll:", ":round"] {
-        let message = refused(&dir, &["round.c", "--target", "x86_64-windows", "--import", spec]);
+    dir.write("cbrt.c", "double cbrt(double);\nint main(void) { return (int)cbrt(8.5); }\n");
+    let message = refused(&dir, &["cbrt.c", "--target", "x86_64-windows"]);
+    assert!(message.contains("undefined symbol cbrt: msvcrt.dll does not have it"), "{message}");
+    done(&dir, &["cbrt.c", "--target", "x86_64-windows", "--import", "ucrtbase.dll:cbrt", "-o", "cbrt.exe"]);
+    assert_eq!(&dir.read("cbrt.exe")[..2], b"MZ");
+    for spec in ["ucrtbase.dll", "ucrtbase.dll:", ":cbrt"] {
+        let message = refused(&dir, &["cbrt.c", "--target", "x86_64-windows", "--import", spec]);
         assert!(message.contains("NAME.dll:FUNCTION,... expected"), "{message}");
     }
-    let message = refused(&dir, &["round.c", "--target", "x86_64-windows", "-c", "--import", "ucrtbase.dll:round"]);
+    let message = refused(&dir, &["cbrt.c", "--target", "x86_64-windows", "-c", "--import", "ucrtbase.dll:cbrt"]);
     assert!(message.contains("--import is for the executables of Windows"), "{message}");
     // An object needs no main; a program does.
     dir.write("part.c", "int part(int a) { return a + 1; }\n");
@@ -126,11 +126,11 @@ fn windows_on_arm64_objects_and_programs() {
     let exe = dir.read("a.exe");
     let pe = u32::from_le_bytes(exe[0x3c..0x40].try_into().unwrap()) as usize;
     assert_eq!(&exe[pe..pe + 6], b"PE\0\0\x64\xaa");
-    dir.write("round.c", "double round(double);\nint main(void) { return (int)round(2.5); }\n");
-    let message = refused(&dir, &["round.c", "--target", "aarch64-windows"]);
-    assert!(message.contains("undefined symbol round: msvcrt.dll does not have it"), "{message}");
-    done(&dir, &["round.c", "--target", "aarch64-windows", "--import", "ucrtbase.dll:round", "-o", "round.exe"]);
-    assert_eq!(&dir.read("round.exe")[..2], b"MZ");
+    dir.write("cbrt.c", "double cbrt(double);\nint main(void) { return (int)cbrt(8.5); }\n");
+    let message = refused(&dir, &["cbrt.c", "--target", "aarch64-windows"]);
+    assert!(message.contains("undefined symbol cbrt: msvcrt.dll does not have it"), "{message}");
+    done(&dir, &["cbrt.c", "--target", "aarch64-windows", "--import", "ucrtbase.dll:cbrt", "-o", "cbrt.exe"]);
+    assert_eq!(&dir.read("cbrt.exe")[..2], b"MZ");
     dir.write("library.c", LIBRARY);
     done(&dir, &["library.c", "--target", "aarch64-windows", "-o", "library.exe"]);
     let library = String::from_utf8_lossy(&dir.read("library.exe")).into_owned();

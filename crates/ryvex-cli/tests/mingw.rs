@@ -385,7 +385,8 @@ int counter = 40;
 int twice(int x) { return 2 * x; }
 "#;
 
-/// `round` of C99, which msvcrt.dll does not have: libmingwex gives it.
+/// `round` of C99, which msvcrt.dll does not have: `ryvex cc` rounds in
+/// place (libmingwex gives it with `-fno-builtin`).
 const ROUND_C: &str = r#"
 double round(double);
 double half_up(double x) { return round(x); }
