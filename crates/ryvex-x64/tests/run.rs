@@ -201,6 +201,160 @@ b4:
     }
 }
 
+/// Operations of integers on memory: a store of an operation on a load of
+/// the same bytes (`add [mem], reg`, `xor [mem], imm`, of each size), loads
+/// read by an operation or a comparison (`sub rax, [mem]`, `imul rax,
+/// [mem]`, `cmp rax, [mem]`, `cmp [mem], imm`, at the end of a block too),
+/// addresses of an index scaled and made a `ptr` (or an `i64` made one)
+/// read by several accesses, a load that a store between it and its
+/// operation keeps in a register, and loads added to an index scaled by a
+/// shift, which is then the `lea` of both.
+#[test]
+fn operations_on_memory() {
+    let text = r#"
+data mut @xs align 8 = zeroes 64
+data mut @ws align 4 = zeroes 32
+data mut @hs align 2 = zeroes 16
+data mut @bs align 1 = zeroes 8
+data mut @n align 8 = zeroes 8
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @xs
+  v1:ptr = addr @ws
+  v2:ptr = addr @hs
+  v3:ptr = addr @bs
+  v4:i64 = iconst 0
+  v5:i64 = iconst 1
+  v6:i64 = iconst 8
+  v7:i64 = iconst 3
+  v8:i64 = iconst 2
+  v9:ptr = addr @n
+  store v6, v9
+  v90:i64 = bitcast v1
+  v91:i32 = iconst 48
+  v92:i16 = iconst 32757
+  v93:i8 = iconst 90
+  v94:i64 = iconst -7
+  jump b1
+b1:
+  v10:i64 = phi [b0: v4], [b2: v60]
+  v11:i64 = shl v10, v7
+  v12:ptr = bitcast v11
+  v13:ptr = add v0, v12
+  v14:i64 = load v13
+  v15:i64 = add v14, v10
+  store v15, v13
+  v16:i64 = load v13
+  v17:i64 = sub v16, v94
+  store v17, v13
+  v18:i64 = load v13
+  store v10, v13
+  v19:i64 = mul v18, v18
+  v20:i64 = load v13
+  v21:i64 = add v20, v19
+  store v21, v13
+  v22:i64 = shl v10, v8
+  v23:i64 = add v90, v22
+  v24:ptr = bitcast v23
+  v25:i32 = load v24
+  v26:i32 = trunc v10
+  v27:i32 = or v25, v91
+  store v27, v24
+  v28:i32 = load v24
+  v29:i32 = sub v28, v26
+  store v29, v24
+  v30:i64 = shl v10, v5
+  v31:ptr = bitcast v30
+  v32:ptr = add v2, v31
+  v33:i16 = load v32
+  v34:i16 = and v33, v92
+  store v34, v32
+  v35:i16 = load v32
+  v36:i16 = trunc v10
+  v37:i16 = add v35, v36
+  store v37, v32
+  v38:ptr = bitcast v10
+  v39:ptr = add v3, v38
+  v40:i8 = load v39
+  v41:i8 = xor v40, v93
+  store v41, v39
+  v42:i64 = load v0+8
+  v43:i64 = mul v10, v42
+  v44:i64 = load v0+16
+  v45:i64 = sub v43, v44
+  v46:i32 = load v1+4
+  v47:i32 = add v26, v46
+  v48:i64 = sext v47
+  v49:i64 = add v45, v48
+  v50:i64 = load v0+24
+  v51:i8 = icmp slt v10, v50
+  v52:i64 = zext v51
+  v53:i64 = load v9
+  v54:i8 = icmp eq v53, v6
+  v55:i64 = zext v54
+  v56:i64 = add v49, v52
+  v57:i64 = add v56, v55
+  v58:i64 = load v0+32
+  v59:i64 = add v58, v57
+  store v59, v0+32
+  v100:i64 = load v0+40
+  v101:i64 = shl v10, v7
+  v102:i64 = add v100, v101
+  store v102, v0+40
+  v103:i64 = load v0+48
+  v104:i64 = shl v10, v8
+  v105:i64 = add v103, v104
+  store v105, v0+56
+  v60:i64 = add v10, v5
+  v61:i64 = load v9
+  v62:i8 = icmp ult v60, v61
+  br v62, b2, b3
+b2:
+  jump b1
+b3:
+  v70:i64 = load v0
+  v71:i64 = load v0+32
+  v72:i64 = load v0+56
+  v73:i32 = load v1+28
+  v74:i16 = load v2+14
+  v75:i8 = load v3+7
+  v76:i64 = add v70, v71
+  v77:i64 = add v76, v72
+  v78:i64 = sext v73
+  v79:i64 = zext v74
+  v80:i64 = zext v75
+  v81:i64 = add v77, v78
+  v82:i64 = add v81, v79
+  v83:i64 = add v82, v80
+  v84:i64 = load v9
+  v85:i8 = icmp ult v84, v83
+  br v85, b4, b5
+b4:
+  v86:i64 = iconst 251
+  v87:i64 = urem v83, v86
+  v88:i32 = trunc v87
+  ret v88
+b5:
+  v89:i32 = iconst 1
+  ret v89
+}
+"#;
+    use ryvex_codegen::cpu::Features;
+    check_for("memory", text, Features::default());
+    if Features::native().is_some_and(|f| f.has(Features::AVX2)) {
+        check_for("memory-avx", text, Features::X86_64_V3);
+    }
+    // The shapes are those of the instructions on memory.
+    let m = parse::module(text).unwrap();
+    let obj = ryvex_codegen::Backend::compile(&ryvex_x64::X64, &m).unwrap();
+    let code = &obj.functions.iter().find(|f| f.name == "main").expect("main").code;
+    // add qword [r + r * 8 + d], r: REX.W 01 /r with a SIB of scale 8.
+    let rmw_add = code
+        .windows(4)
+        .any(|w| w[0] & 0xf8 == 0x48 && w[1] == 0x01 && w[2] & 7 == 4 && w[2] >> 6 != 3 && w[3] >> 6 == 3);
+    assert!(rmw_add, "no add [base + index * 8], reg");
+}
+
 /// The object file, linked by the system's C compiler with its C library.
 #[test]
 fn object_file_links_with_the_system_linker() {

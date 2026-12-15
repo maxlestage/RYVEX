@@ -183,6 +183,7 @@ fn unroll(f: &mut Function, s: &Shape, trips: usize) {
         inst.map_args(|a| *a = cur.get(a).copied().unwrap_or(*a));
         let ty = f.ty(v);
         let nv = f.add_inst(inst, ty);
+        f.set_tag(nv, f.insts[v.index()].tag);
         cur.insert(v, nv);
         out.push(nv);
     };

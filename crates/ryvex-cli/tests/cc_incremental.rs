@@ -341,3 +341,33 @@ fn c_caches_are_ephemeral_by_default() {
     ryvex(d, &home, &["clean"]);
     assert_eq!(entries(&home), 0);
 }
+
+/// The rules of C on types are part of what a unit's optimized module is
+/// kept under: the same unit built with `-fstrict-aliasing` (the default)
+/// then with `-fno-strict-aliasing` in one cache is optimized again, and
+/// each build gives what a clean one does. The program reads a `long`
+/// written through a pointer to a `double` that is the same: with the rules,
+/// the read gives what was stored before (as clang -O2 gives), without them
+/// what the `double` wrote.
+#[test]
+fn c_caches_keep_the_rules_of_aliasing_apart() {
+    let dir = TempDir::new("aliasing");
+    let d = &dir.0;
+    let home = d.join("home");
+    std::fs::write(
+        d.join("pun.c"),
+        "__attribute__((noinline)) long through(long *p, double *q) { *p = 1; *q = 0.0; return *p; }\n\
+         static void put(long v) {\n    char b[2] = { (char)('0' + v), '\\n' };\n    __ryvex_write(1, b, 2);\n}\n\
+         int main(void) {\n    union { long l; double d; } u;\n    put(through(&u.l, &u.d));\n    return 0;\n}\n",
+    )
+    .unwrap();
+    for (flag, out, want) in [("-fstrict-aliasing", "strict", "1\n"), ("-fno-strict-aliasing", "loose", "0\n")] {
+        let err = ryvex(d, &home, &["cc", "-O2", flag, "pun.c", "-o", out, "--cache", "ttl=10m", "--explain"]);
+        let clean = format!("{out}.clean");
+        ryvex(d, &d.join("clean-home"), &["cc", "-O2", flag, "pun.c", "-o", &clean]);
+        assert!(std::fs::read(d.join(out)).unwrap() == std::fs::read(d.join(&clean)).unwrap(), "{out}:\n{err}");
+        if let Some(got) = execute(&d.join(out), std::env::consts::ARCH) {
+            assert_eq!(got, want, "{flag}");
+        }
+    }
+}

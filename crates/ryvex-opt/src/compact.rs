@@ -6,7 +6,7 @@
 //! the order they appear in the blocks, and drops the others.
 
 use crate::simplify_cfg::remove_unreachable;
-use ryvex_ir::{Function, Inst, InstData, Value};
+use ryvex_ir::{Function, Inst, InstData, TypeTag, Value};
 
 /// Runs the pass. Returns whether the function changed.
 pub fn run(f: &mut Function) -> bool {
@@ -42,8 +42,8 @@ pub fn run(f: &mut Function) -> bool {
     for i in order {
         new_index[i] = Some(Value(insts.len() as u32));
         let data = &f.insts[i];
-        let inst = if placed[i] { data.inst.clone() } else { Inst::Nop };
-        insts.push(InstData { inst, ty: data.ty });
+        let (inst, tag) = if placed[i] { (data.inst.clone(), data.tag) } else { (Inst::Nop, TypeTag::NONE) };
+        insts.push(InstData { inst, ty: data.ty, tag });
     }
     if new_index.iter().enumerate().all(|(i, x)| *x == Some(Value(i as u32))) {
         return changed;

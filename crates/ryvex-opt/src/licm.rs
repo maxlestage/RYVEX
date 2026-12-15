@@ -15,12 +15,16 @@
 //! first turn of every entry into the loop (its block dominates every way
 //! back and every way out, and no call, system call or division that may
 //! stop the program, nor an inner loop, comes before it on that turn). Only
-//! loads from objects that did not escape move: the IR does not tell an
-//! atomic or a volatile load from a plain one (rustc's backend gives plain
-//! loads for both on x86-64, and the LLVM IR front-end drops these words),
-//! and another thread or a device may change memory that escaped while the
-//! loop waits for it. A loop that moves the stack (`alloca`, `stacksave`,
-//! `stackrestore`) keeps its loads.
+//! loads from objects that did not escape move, or loads with a
+//! [`ryvex_ir::TypeTag`]: the IR does not tell an atomic or a volatile load
+//! from a plain one (rustc's backend gives plain loads for both on x86-64,
+//! and the LLVM IR front-end drops these words), and another thread or a
+//! device may change memory that escaped while the loop waits for it; the
+//! C front-end tags only the plain accesses of C, which another thread may
+//! not change while they run (that would be a data race), and the stores
+//! of the loop that may reach the bytes are told apart by their tags (`b->x`
+//! leaves the loop that writes `b->vx` and `c->vx`). A loop that moves the
+//! stack (`alloca`, `stacksave`, `stackrestore`) keeps its loads.
 
 use crate::alias::{Access, Analysis, Root};
 use crate::util::{division_may_trap, phis};
@@ -134,11 +138,10 @@ fn movable_load(
     (b, at, v): (Block, usize, Value),
 ) -> bool {
     let Inst::Load(a, o) = *f.inst(v) else { return false };
-    let Some(ty) = f.ty(v) else { return false };
-    let access = Access { addr: a, offset: o as i64, bytes: ty.bytes() };
-    an.private(&an.address(a))
+    let Some(access) = Access::of(f, v) else { return false };
+    (an.private(&an.address(a)) || !access.tag.is_none())
         && !writers.iter().any(|&w| an.may_write(f, w, access))
-        && (in_slot(f, a, o, ty.bytes()) || runs_first(f, cfg, dom, l, inner, b, at))
+        && (in_slot(f, a, o, access.bytes) || runs_first(f, cfg, dom, l, inner, b, at))
 }
 
 fn hoist(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop, inner: &[bool], an: &Analysis) -> bool {

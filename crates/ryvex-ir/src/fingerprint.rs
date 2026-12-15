@@ -7,7 +7,8 @@
 //! - its own code, in a canonical form: the values numbered in the order of
 //!   the blocks, the instructions that no block holds left out. Spaces,
 //!   comments, the order of the functions in the file and the numbers given
-//!   to values in the text change nothing;
+//!   to values in the text change nothing; the type tags of its loads and
+//!   stores ([`crate::TypeTag`]) are part of it;
 //! - the build: the target, the level of the optimizer, the version of
 //!   RYVEX;
 //! - each function it calls or takes the address of: at `-O2`, when the
@@ -41,7 +42,7 @@ use crate::{Clause, Data, Function, Inline, Inst, Linkage, Module, Result};
 use std::collections::{HashMap, HashSet};
 
 /// The version of the fingerprints: a change in what they hash changes it.
-const FORMAT: &str = "ryvex-fingerprint 2";
+const FORMAT: &str = "ryvex-fingerprint 3";
 
 /// What a build is: the same module gives other machine code for another
 /// target, level or version of RYVEX.
@@ -166,6 +167,9 @@ fn write_canonical(w: &mut Writer, f: &Function) {
             inst.map_args(&mut renumber);
             w.opt_ty(f.ty(v));
             binary::write_inst(w, &inst);
+            if matches!(inst, Inst::Load(..) | Inst::Store(..)) {
+                w.uint(f.tag(v).bits());
+            }
         }
         let mut term = b.term.clone();
         term.map_arg(&mut renumber);

@@ -222,6 +222,14 @@ pub struct Options {
     /// knows may be computed in place (see [`sqrt`]): not with
     /// `-fno-builtin` or `-ffreestanding`.
     pub builtins: bool,
+    /// Whether the optimizer follows the rules of C on the types of the
+    /// objects that loads and stores reach (`-fstrict-aliasing`, the
+    /// default, as with clang): an access of a `double` changes no `int`
+    /// and no pointer, and two members of one structure at other bytes are
+    /// other objects ([`ryvex_ir::TypeTag`]). `-fno-strict-aliasing` takes
+    /// the tags out of the module before the optimizer, for code that reads
+    /// an object through another type than a character type or a union.
+    pub strict_aliasing: bool,
 }
 
 impl Default for Options {
@@ -242,6 +250,7 @@ impl Default for Options {
             stack_protector: StackProtector::Off,
             math_errno: None,
             builtins: true,
+            strict_aliasing: true,
         }
     }
 }
@@ -632,6 +641,11 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
 /// protects it.
 pub fn optimize_unit(c: &mut Compiled, options: &Options) {
     let target = options.target();
+    if !options.strict_aliasing {
+        for d in c.module.functions.iter_mut().flat_map(|f| f.insts.iter_mut()) {
+            d.tag = ryvex_ir::TypeTag::NONE;
+        }
+    }
     if ryvex_codegen::stack_protector::guard(target).is_some() {
         let holds = |name: &str| match c.frames.binary_search_by(|(f, _)| f.as_str().cmp(name)) {
             Ok(i) => c.frames[i].1,

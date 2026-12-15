@@ -641,3 +641,145 @@ b0:
     );
     assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 120);
 }
+
+/// The loads left in the loops of a function, and in the whole of it.
+fn loads_of(m: &Module, name: &str) -> (usize, usize) {
+    let f = m.function(name).unwrap();
+    let cfg = analysis::Cfg::new(f);
+    let all = analysis::loops(&cfg, &analysis::DomTree::new(&cfg));
+    let mut blocks: Vec<Block> = all.iter().flat_map(|l| l.blocks.iter().copied()).collect();
+    blocks.sort();
+    blocks.dedup();
+    let is_load = |v: &&Value| matches!(f.inst(**v), Inst::Load(..));
+    (
+        blocks.iter().flat_map(|&b| &f.block(b).insts).filter(is_load).count(),
+        f.blocks.iter().flat_map(|b| &b.insts).filter(is_load).count(),
+    )
+}
+
+/// @work gets the address of a structure twice, as two parameters that
+/// may be the same pointer: a loop of three turns reads the `f64` at the
+/// first as `read` says, on every turn or on none (`guarded`), and writes
+/// the `i64` at the second + 8 as `write` says. The read moves out of the
+/// loop only when the two tags keep the accesses apart.
+fn tagged_loop(read: &str, write: &str, guarded: bool) -> String {
+    let load = format!("v10:f64 = load {read}");
+    let (head, body) = if guarded { ("", load.as_str()) } else { (load.as_str(), "") };
+    let when = if guarded { "eq v6, v5" } else { "ult v6, v5" };
+    format!(
+        "data mut @s align 8 = \"\" zeroes 16
+export fn @work(ptr, ptr) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v3:i64 = iconst 0
+  v4:i64 = iconst 1
+  v5:i64 = iconst 3
+  v20:ptr = iconst 0
+  v2:f64 = fconst 0.5
+  jump b1
+b1:
+  v6:i64 = phi [b0: v3], [b3: v12]
+  v7:f64 = phi [b0: v2], [b3: v11]
+  store v6, v1+8 {write}
+  {head}
+  v9:i8 = icmp {when}
+  br v9, b2, b3
+b2:
+  {body}
+  v21:f64 = fadd v7, v10
+  jump b3
+b3:
+  v11:f64 = phi [b1: v7], [b2: v21]
+  v12:i64 = add v6, v4
+  v13:i8 = icmp ult v12, v5
+  br v13, b1, b4
+b4:
+  v14:i64 = fptosi v11
+  v15:i64 = load v0+8
+  v16:i64 = add v14, v15
+  ret v16
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = addr @s
+  v1:f64 = fconst 2.5
+  store v1, v0
+  v2:i64 = call @work(v0, v0)
+  ret v2
+}}"
+    )
+}
+
+#[test]
+fn licm_moves_a_tagged_read_past_the_stores_its_tag_keeps_apart() {
+    let moved = |read: &str, write: &str| {
+        let m = apply(&tagged_loop(read, write, false), licm::run);
+        // 0.5 and 2.5 three times, and the last index written.
+        assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, 10, "{m}");
+        loads_of(&m, "work").0 == 0
+    };
+    // An `f64` and an `i64`; two members of one structure at other bytes.
+    assert!(moved("v0 typed f64", "typed i64"), "scalars");
+    assert!(moved("v0 typed f64 in 1 at 0 to 8", "typed i64 in 1 at 8 to 16"), "members");
+    // Without a tag on either access, or with tags that may meet, it stays.
+    assert!(!moved("v0", "typed i64"), "untagged read");
+    assert!(!moved("v0 typed f64", ""), "untagged write");
+    assert!(!moved("v0 typed f64", "typed f64"), "one scalar");
+    assert!(!moved("v0 typed f64 in 1 at 0 to 16", "typed f64 in 1 at 8 to 16"), "members that meet");
+    assert!(!moved("v0 typed f64 in 1 at 0 to 8", "typed f64 in 1 at 0 to end"), "an array to the end");
+    assert!(!moved("v0 typed f64 in 1 at 0 to 8", "typed f64 in 2 at 8 to 16"), "two structures");
+    // A read that a turn may not run stays in the loop, tagged or not: here
+    // it would read address 0 before the loop.
+    let m = apply(&tagged_loop("v20 typed f64", "typed i64", true), licm::run);
+    assert_eq!(loads_of(&m, "work").0, 1, "{m}");
+}
+
+#[test]
+fn gvn_keeps_a_tagged_read_past_the_stores_its_tag_keeps_apart() {
+    // @work gets the address of @s twice. The second read of the `f64` at
+    // the first reuses the first read unless the store through the second
+    // may write it.
+    let text = |write: &str, at: &str| {
+        format!(
+            "data mut @s align 8 = \"\" zeroes 16
+export fn @work(ptr, ptr) -> i64 {{
+b0:
+  v0:ptr = param 0
+  v4:ptr = param 1
+  v5:f64 = load v0 typed f64
+  v6:i64 = iconst 4611686018427387904
+  store v6, {at} {write}
+  v7:f64 = load v0 typed f64
+  v8:f64 = fadd v5, v7
+  v9:i64 = fptosi v8
+  ret v9
+}}
+export fn @main() -> i64 {{
+b0:
+  v0:ptr = addr @s
+  v1:f64 = fconst 2.5
+  store v1, v0
+  v2:i64 = call @work(v0, v0)
+  ret v2
+}}"
+        )
+    };
+    let loads_left = |write: &str, at: &str| {
+        let t = text(write, at);
+        let m = apply(&t, gvn::run);
+        let want = interp::run(&parse::module(&t).unwrap(), "main", &[], FUEL).unwrap().code;
+        assert_eq!(interp::run(&m, "main", &[], FUEL).unwrap().code, want);
+        loads_of(&m, "work").1
+    };
+    // The `i64` lands 8 bytes further: the `f64` is read once.
+    assert_eq!(loads_left("typed i64", "v4+8"), 1);
+    assert_eq!(loads_left("typed i64 in 1 at 8 to 16", "v4+8"), 1);
+    // Untagged, or a store that may write an `f64`: read again.
+    assert_eq!(loads_left("", "v4+8"), 2);
+    assert_eq!(loads_left("typed f64", "v4+8"), 2);
+    // The bytes of the `f64` themselves, written as an `i64` (2.0 then)
+    // through the same address: the root and the offsets decide, whatever
+    // the tags say, and the program reads 2.5 + 2.0.
+    assert_eq!(loads_left("typed i64", "v0"), 2);
+}

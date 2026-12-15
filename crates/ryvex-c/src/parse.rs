@@ -1001,6 +1001,7 @@ impl Parser {
                     if self.is_at(1, "(") {
                         return err(t.loc, "_Atomic types are not supported");
                     }
+                    self.unit.atomics = true;
                 }
                 "__attribute__" | "__attribute" => {
                     self.attribute(&mut attrs)?;
@@ -1497,6 +1498,7 @@ impl Parser {
             } else if self.eat("restrict") {
                 quals.restrict = true;
             } else if self.is("_Atomic") {
+                self.unit.atomics = true;
                 self.pos += 1;
             } else if self.is("__attribute__") || self.is("__attribute") {
                 let mut a = Attrs::default();

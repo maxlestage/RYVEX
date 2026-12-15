@@ -106,7 +106,7 @@ machines that reach it: listen on an address only they reach.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 5;
+pub const PROTOCOL: u16 = 6;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.

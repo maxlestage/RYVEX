@@ -57,15 +57,15 @@ use crate::abi::{self, Class, Conv, Pass, Slot};
 use crate::ast::{self, *};
 use crate::consteval::{self, Const, str_symbol};
 use crate::diag::{Error, Loc, Result};
-use crate::types::{FuncType, Type, Types, promote};
+use crate::types::{FuncType, IntKind, Type, Types, promote};
 use ryvex_codegen::int128::{self, Emit, Helper, Pair};
 use ryvex_codegen::s390x_quad::Op as S390xQuad;
 use ryvex_codegen::stack_protector::Holds;
 use ryvex_codegen::x87::Op as X87;
 use ryvex_codegen::{Arch, Os, Target, android, tls};
 use ryvex_ir::{
-    BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inline, Inst, Linkage, Module, Reloc, SysOp, Term,
-    Type as T, UnOp as IrUn, Value,
+    BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inline, Inst, Linkage, Module, Reloc, Scalar, SysOp,
+    Term, Type as T, TypeTag, UnOp as IrUn, Value,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -453,13 +453,28 @@ enum RV {
 }
 
 /// A place in memory: an address, a constant offset, the place of a
-/// bit-field in its unit, and whether the object is volatile.
+/// bit-field in its unit, whether the object is volatile, and the type tag
+/// of its loads and stores ([`FnGen::type_tag`]).
 #[derive(Clone, Copy, Debug)]
 struct LV {
     base: Value,
     off: i64,
     bits: Option<(u32, u32)>,
     volatile: bool,
+    tag: TypeTag,
+}
+
+/// Where an lvalue is in a structure, for its type tag.
+#[derive(Clone, Copy, Debug)]
+enum Path {
+    /// Not a member: a variable, or what a pointer points to.
+    Plain,
+    /// Bytes `from..to` of the structure `record` (`to` `None`: to the end
+    /// of memory); `exact` when they are the lvalue itself, not the array
+    /// it is in.
+    Member { record: u32, from: u64, to: Option<u64>, exact: bool },
+    /// Through a member of a union: anything may read it as another type.
+    Union,
 }
 
 /// One access of a volatile object: a function of the module, never
@@ -836,9 +851,9 @@ impl<'a> FnGen<'a> {
         self.push(Inst::Load(addr, off), Some(ty))
     }
 
-    fn store(&mut self, v: Value, addr: Value, off: i64) {
+    fn store(&mut self, v: Value, addr: Value, off: i64) -> Value {
         let (addr, off) = self.small_offset(addr, off);
-        self.push(Inst::Store(v, addr, off), None);
+        self.push(Inst::Store(v, addr, off), None)
     }
 
     /// An address and an offset that fits the instructions.
@@ -984,7 +999,9 @@ impl<'a> FnGen<'a> {
     /// Reads a scalar, or the unit of a bit-field, at a place.
     fn load_at(&mut self, t: T, lv: LV) -> Value {
         if !lv.volatile {
-            return self.load(t, lv.base, lv.off);
+            let v = self.load(t, lv.base, lv.off);
+            self.func.set_tag(v, lv.tag);
+            return v;
         }
         let a = self.lv_addr(lv);
         self.access(Access::Load(t), vec![a], Some(t)).expect("a value")
@@ -992,7 +1009,9 @@ impl<'a> FnGen<'a> {
 
     fn store_at(&mut self, v: Value, lv: LV) {
         if !lv.volatile {
-            return self.store(v, lv.base, lv.off);
+            let s = self.store(v, lv.base, lv.off);
+            self.func.set_tag(s, lv.tag);
+            return;
         }
         let (a, t) = (self.lv_addr(lv), self.ty(v));
         self.access(Access::Store(t), vec![v, a], None);
@@ -1208,7 +1227,7 @@ impl<'a> FnGen<'a> {
     /// An `__int128` in a slot of its own: the address of the slot.
     fn spill(&mut self, p: Pair) -> Value {
         let tmp = self.slot(16, 16);
-        self.store_wide(p, LV { base: tmp, off: 0, bits: None, volatile: false });
+        self.store_wide(p, LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE });
         tmp
     }
 
@@ -1216,7 +1235,7 @@ impl<'a> FnGen<'a> {
     fn as_wide(&mut self, v: RV, loc: Loc) -> Result<Pair> {
         match v {
             RV::Wide(p) => Ok(p),
-            RV::Mem(a) => Ok(self.load_wide(LV { base: a, off: 0, bits: None, volatile: false })),
+            RV::Mem(a) => Ok(self.load_wide(LV { base: a, off: 0, bits: None, volatile: false, tag: TypeTag::NONE })),
             _ => err(loc, "internal error: expected an __int128"),
         }
     }
@@ -1396,7 +1415,7 @@ impl<'a> FnGen<'a> {
         // definition of C gives back.
         let sret = self.conv == Conv::Ilp32d || self.conv == Conv::S390x && S390xQuad::of_name(name).is_none();
         self.push(Inst::Call(name.into(), args, sret), sret.then_some(T::Ptr));
-        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false })
+        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE })
     }
 
     /// `x op y` on two `long double` of 128 bits.
@@ -1689,7 +1708,7 @@ impl<'a> FnGen<'a> {
         let out = self.slot(16, 16);
         args.insert(0, out);
         self.x87_call(op, args, None);
-        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false })
+        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE })
     }
 
     /// The `long double` a call just returned in st0, in a slot of its
@@ -2605,7 +2624,7 @@ impl<'a> FnGen<'a> {
     /// Initializes a volatile object: a scalar with one write, anything else
     /// with one copy of the object built aside.
     fn init_volatile(&mut self, base: Value, ty: &Type, init: &Init) -> Result<()> {
-        let place = LV { base, off: 0, bits: None, volatile: true };
+        let place = LV { base, off: 0, bits: None, volatile: true, tag: TypeTag::NONE };
         if let [InitItem { offset: 0, kind: InitKind::Scalar(e, None) }] = &init.items[..]
             && ty.is_scalar()
             && !self.types.is_pair(ty)
@@ -2644,11 +2663,11 @@ impl<'a> FnGen<'a> {
             match &item.kind {
                 InitKind::Scalar(e, _) if self.types.is_pair(&e.ty) => {
                     let p = self.wide(e)?;
-                    self.store_wide(p, LV { base, off, bits: None, volatile: false });
+                    self.store_wide(p, LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE });
                 }
                 InitKind::Scalar(e, bits) => {
                     let v = self.rval(e)?;
-                    self.store_lv(LV { base, off, bits: *bits, volatile: false }, v, &e.ty);
+                    self.store_lv(LV { base, off, bits: *bits, volatile: false, tag: TypeTag::NONE }, v, &e.ty);
                 }
                 InitKind::Copy(e) => {
                     let src = self.mem(e)?;
@@ -2836,11 +2855,90 @@ impl<'a> FnGen<'a> {
     /// The place of an lvalue, volatile when the expression says so.
     fn lvalue(&mut self, e: &Expr) -> Result<LV> {
         let lv = self.place(e)?;
-        Ok(LV { volatile: e.volatile, ..lv })
+        let tag = if e.volatile || lv.bits.is_some() { TypeTag::NONE } else { self.type_tag(e) };
+        Ok(LV { volatile: e.volatile, tag, ..lv })
+    }
+
+    /// What the rules of C on types say of the accesses of an lvalue
+    /// ([`TypeTag`]): its scalar (none for a character type and the types
+    /// that are not one scalar of the IR), and the structure it is a member
+    /// of, with its bytes in it; nothing through a member of a union, nor
+    /// in a unit that names `_Atomic`.
+    fn type_tag(&self, e: &Expr) -> TypeTag {
+        let scalar = match e.ty {
+            Type::Int(IntKind::Bool, _) => Scalar::Bool,
+            Type::Int(IntKind::Short, _) => Scalar::I16,
+            Type::Int(IntKind::Int | IntKind::Long32, _) => Scalar::I32,
+            Type::Int(IntKind::Long | IntKind::LongLong, _) => Scalar::I64,
+            Type::Float => Scalar::F32,
+            Type::Double(false) => Scalar::F64,
+            Type::Ptr(_) => Scalar::Ptr,
+            _ => return TypeTag::NONE,
+        };
+        if self.unit.atomics || vt(&e.ty) != scalar.ty() {
+            return TypeTag::NONE;
+        }
+        let narrow = |x: u64| u32::try_from(x).unwrap_or(u32::MAX);
+        match self.path(e) {
+            Path::Plain => TypeTag::scalar(scalar),
+            Path::Union => TypeTag::NONE,
+            Path::Member { record, from, to, .. } => {
+                TypeTag::member(scalar, narrow(record as u64 + 1), narrow(from), to.map(narrow))
+            }
+        }
+    }
+
+    /// Where an lvalue is in a structure: a member, through members and
+    /// the elements of arrays that are members (`a[i].v[k]` is somewhere in
+    /// `v` of the structure of `a[i]`, at the bytes of `v[k]` for a constant
+    /// `k` within `v`). An array indexed past its bytes, or by a variable,
+    /// may reach the end of memory when nothing of the structure follows it,
+    /// as an array at the end of a structure is used for what follows it.
+    fn path(&self, e: &Expr) -> Path {
+        match &e.kind {
+            ExprKind::Member(b, f) => {
+                let Type::Record(id) = b.ty else { return Path::Union };
+                if self.types.record(id).union {
+                    return Path::Union;
+                }
+                let size = self.types.size(&f.ty);
+                match self.path(b) {
+                    Path::Plain => Path::Member { record: id, from: f.offset, to: Some(f.offset + size), exact: true },
+                    Path::Member { record, from, exact: true, .. } => {
+                        let at = from + f.offset;
+                        Path::Member { record, from: at, to: Some(at + size), exact: true }
+                    }
+                    other => other,
+                }
+            }
+            ExprKind::Deref(p) => {
+                let ExprKind::PtrAdd(a, i, scale) = &p.kind else { return Path::Plain };
+                let ExprKind::Decay(array) = &a.kind else { return Path::Plain };
+                if !matches!(array.ty, Type::Array(..)) {
+                    return Path::Plain;
+                }
+                let Path::Member { record, from, to, exact } = self.path(array) else { return self.path(array) };
+                let k = match i.kind {
+                    ExprKind::Int(k) => u64::try_from(k as i128).ok(),
+                    _ => None,
+                };
+                if let (true, Some(k), Some(to)) = (exact, k, to)
+                    && let Some(end) =
+                        k.checked_add(1).and_then(|n| n.checked_mul(*scale)).and_then(|n| n.checked_add(from))
+                    && end <= to
+                {
+                    return Path::Member { record, from: end - scale, to: Some(end), exact: true };
+                }
+                let r = self.types.record(record);
+                let tail = to.is_none_or(|to| r.size.saturating_sub(to) < r.align.max(1));
+                Path::Member { record, from, to: if tail { None } else { to }, exact: false }
+            }
+            _ => Path::Plain,
+        }
     }
 
     fn place(&mut self, e: &Expr) -> Result<LV> {
-        let plain = |base| Ok(LV { base, off: 0, bits: None, volatile: false });
+        let plain = |base| Ok(LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE });
         match &e.kind {
             // An array of variable length is where its slot says.
             ExprKind::Local(id) if self.def.locals[*id as usize].ty.is_vla() => {
@@ -2863,7 +2961,7 @@ impl<'a> FnGen<'a> {
                     let off = (k as i64).wrapping_mul(*scale as i64);
                     if off.unsigned_abs() < 1 << 20 {
                         let base = self.rval(q)?;
-                        return Ok(LV { base, off, bits: None, volatile: false });
+                        return Ok(LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE });
                     }
                 }
                 let base = self.rval(p)?;
@@ -3000,7 +3098,7 @@ impl<'a> FnGen<'a> {
                 let (tb, fb, end) = (self.new_block(), self.new_block(), self.new_block());
                 self.cond_branch(c, tb, fb)?;
                 let tmp = self.slot(16, 16);
-                let at = LV { base: tmp, off: 0, bits: None, volatile: false };
+                let at = LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
                 for (blk, x) in [(tb, a), (fb, b)] {
                     self.switch_to(blk);
                     let p = self.wide(x)?;
@@ -3421,22 +3519,24 @@ impl<'a> FnGen<'a> {
             ExprKind::Cast(x) if ty.is_vector() && x.ty.is_vector() => RV::Mem(self.mem(x)?),
             ExprKind::Cast(x) if ty.is_vector() => {
                 let out = self.vector_slot(ty);
-                let at = LV { base: out, off: 0, bits: None, volatile: false };
+                let at = LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
                 match self.expr(x)? {
                     RV::Wide(p) => self.store_wide(p, at),
                     // Of 8 bytes, the `f64` of its bits, as everywhere else.
                     RV::Val(v) if self.short_vector(ty) && self.ty(v) == T::I64 => {
                         let d = self.cast_ir(CastOp::Bitcast, v, T::F64);
-                        self.store(d, out, 0)
+                        self.store(d, out, 0);
                     }
-                    RV::Val(v) => self.store(v, out, 0),
+                    RV::Val(v) => {
+                        self.store(v, out, 0);
+                    }
                     _ => return err(x.loc, "internal error: expected an integer"),
                 }
                 RV::Mem(out)
             }
             ExprKind::Cast(x) if x.ty.is_vector() && !ty.is_void() => {
                 let src = self.mem(x)?;
-                let at = LV { base: src, off: 0, bits: None, volatile: false };
+                let at = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
                 if ty.is_int128() {
                     RV::Wide(self.load_wide(at))
                 } else if self.short_vector(&x.ty) && vt(ty) == T::I64 {
@@ -3453,7 +3553,7 @@ impl<'a> FnGen<'a> {
                 // The value of the place, read once, and the new one,
                 // written once.
                 let old = self.vector_slot(ty);
-                let plain = |base| LV { base, off: 0, bits: None, volatile: false };
+                let plain = |base| LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
                 if !self.copy_vector(plain(old), lv, ty) {
                     self.copy_lv(plain(old), lv, size, align);
                 }
@@ -3502,7 +3602,12 @@ impl<'a> FnGen<'a> {
                     // The value of a volatile structure: one read of it.
                     let (size, align) = (self.size(ty), self.types.align(ty));
                     let tmp = self.slot(size.next_multiple_of(8), align);
-                    self.copy_lv(LV { base: tmp, off: 0, bits: None, volatile: false }, lv, size, align);
+                    self.copy_lv(
+                        LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE },
+                        lv,
+                        size,
+                        align,
+                    );
                     RV::Mem(tmp)
                 } else if ty.is_aggregate_value() || ty.is_array() {
                     RV::Mem(self.lv_addr(lv))
@@ -3593,7 +3698,7 @@ impl<'a> FnGen<'a> {
                     let lv = self.lvalue(l)?;
                     let n = self.size(ty);
                     let a = self.types.align(ty);
-                    let from = LV { base: src, off: 0, bits: None, volatile: false };
+                    let from = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
                     if !self.copy_vector(lv, from, ty) {
                         self.copy_lv(lv, from, n, a);
                     }
@@ -4427,7 +4532,9 @@ impl<'a> FnGen<'a> {
                 match v {
                     RV::Mem(src) => self.copy_typed(tmp, *src, t),
                     // A float whose bytes travel (ELFv2).
-                    RV::Val(x) => self.store(*x, tmp, 0),
+                    RV::Val(x) => {
+                        self.store(*x, tmp, 0);
+                    }
                     RV::Wide(_) | RV::None => return err(loc, "internal error: a structure argument"),
                 }
                 for &(pt, off) in ps {

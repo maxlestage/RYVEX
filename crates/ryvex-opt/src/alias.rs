@@ -29,10 +29,14 @@
 //! not escape, and a call reaches such an object only through its
 //! arguments. Comparing an address with another does not make it escape.
 //!
-//! The types of the accesses are not used: the IR does not keep the types of
-//! the source, and C code that reads an object through another type (a
-//! union, a cast pointer, what `-fno-strict-aliasing` allows) must stay
-//! right; Rust has no rule on types either. Nor do parameters carry
+//! The types of the IR are not used: C code that reads an object through
+//! another type (a union, a cast pointer, what `-fno-strict-aliasing`
+//! allows) must stay right, and Rust has no rule on types. What the C
+//! front-end knows of the types of the source is the [`TypeTag`] of an
+//! access: two accesses that both carry one and that it keeps apart (scalars
+//! of two types, or two members of one structure at other bytes) touch no
+//! byte in common, wherever their addresses point, unless both are of one
+//! root at known offsets, which then decide. Nor do parameters carry
 //! `noalias` or `readonly` (rustc's backend gives none to the IR): two
 //! parameters may point to the same bytes.
 //!
@@ -51,7 +55,7 @@
 //! symbol is unknown memory and every call keeps its arguments.
 
 use crate::util;
-use ryvex_ir::{BinOp, CastOp, Conv, Function, Inst, Linkage, Module, Term, Type, Value};
+use ryvex_ir::{BinOp, CastOp, Conv, Function, Inst, Linkage, Module, Term, Type, TypeTag, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -280,21 +284,23 @@ pub(crate) fn context_key(f: &Function) -> String {
     context().map(|c| c.key_of(f)).unwrap_or_default()
 }
 
-/// An access of memory: its address, the offset of the instruction, and
-/// the bytes it touches.
+/// An access of memory: its address, the offset of the instruction, the
+/// bytes it touches, and what the source says of their type.
 #[derive(Clone, Copy, Debug)]
 pub struct Access {
     pub addr: Value,
     pub offset: i64,
     pub bytes: u32,
+    pub tag: TypeTag,
 }
 
 impl Access {
     /// The access a load or a store makes, if `v` is one.
     pub fn of(f: &Function, v: Value) -> Option<Access> {
+        let tag = f.tag(v);
         match *f.inst(v) {
-            Inst::Load(a, o) => Some(Access { addr: a, offset: o as i64, bytes: f.ty(v)?.bytes() }),
-            Inst::Store(x, a, o) => Some(Access { addr: a, offset: o as i64, bytes: f.ty(x)?.bytes() }),
+            Inst::Load(a, o) => Some(Access { addr: a, offset: o as i64, bytes: f.ty(v)?.bytes(), tag }),
+            Inst::Store(x, a, o) => Some(Access { addr: a, offset: o as i64, bytes: f.ty(x)?.bytes(), tag }),
             _ => None,
         }
     }
@@ -617,11 +623,12 @@ impl Analysis {
     pub fn may_alias(&self, f: &Function, a: Access, b: Access) -> bool {
         let (ra, oa) = Analysis::location(f, a.addr, a.offset);
         let (rb, ob) = Analysis::location(f, b.addr, b.offset);
-        if ra == rb {
-            let (Some(sa), Some(sb)) = (oa, ob) else { return true };
+        if ra == rb
+            && let (Some(sa), Some(sb)) = (oa, ob)
+        {
             return sa < sb + b.bytes as i64 && sb < sa + a.bytes as i64;
         }
-        self.may_meet(&self.address(a.addr), &self.address(b.addr))
+        a.tag.may_alias(b.tag) && (ra == rb || self.may_meet(&self.address(a.addr), &self.address(b.addr)))
     }
 
     /// Whether an instruction may write the bytes of an access: a store

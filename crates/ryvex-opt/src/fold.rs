@@ -176,7 +176,7 @@ fn vector_phis(f: &mut Function) -> bool {
             };
             out.push((pred, v));
         }
-        f.insts[p.index()] = ryvex_ir::InstData { inst: Inst::Phi(out), ty: Some(both) };
+        f.insts[p.index()] = ryvex_ir::InstData { inst: Inst::Phi(out), ty: Some(both), tag: ryvex_ir::TypeTag::NONE };
         for &u in &users[p.index()] {
             repl.set(u, p);
             dead[u.index()] = true;

@@ -277,6 +277,39 @@ impl Parser {
         Ok(0)
     }
 
+    /// The [`TypeTag`] after a load or a store, if any: `typed f64`, `typed
+    /// i32 in 3 at 8 to 12`, `typed ptr in 3 at 16 to end`.
+    fn type_tag(&mut self) -> Result<TypeTag> {
+        if !self.eat_word("typed") {
+            return Ok(TypeTag::NONE);
+        }
+        let name = match self.peek() {
+            Some(Tok::Word(w)) => w.clone(),
+            _ => return self.err("expected the scalar of a tag (bool, i16, i32, i64, f32, f64, ptr)"),
+        };
+        let Some(s) = Scalar::from_name(&name) else {
+            return self.err(format!("`{name}` is not the scalar of a tag (bool, i16, i32, i64, f32, f64, ptr)"));
+        };
+        self.pos += 1;
+        if !self.eat_word("in") {
+            return Ok(TypeTag::scalar(s));
+        }
+        let aggregate = self.u32()?;
+        if !self.eat_word("at") {
+            return self.err("expected `at` and the bytes of the member");
+        }
+        let from = self.u32()?;
+        if !self.eat_word("to") {
+            return self.err("expected `to` and the end of the member");
+        }
+        let to = if self.eat_word("end") { None } else { Some(self.u32()?) };
+        let tag = TypeTag::member(s, aggregate, from, to);
+        if aggregate == 0 || tag.aggregate() != Some((aggregate, from, to)) {
+            return self.err("the member of a tag is a structure numbered from 1, at bytes in order that it keeps");
+        }
+        Ok(tag)
+    }
+
     fn values(&mut self, close: char) -> Result<Vec<Value>> {
         let mut out = vec![];
         if self.eat_punct(close) {
@@ -434,7 +467,7 @@ impl Parser {
         self.expect('{')?;
         let mut defined_blocks = vec![];
         let mut current: Option<Block> = None;
-        let mut body: Vec<(Block, Option<Value>, Inst)> = vec![];
+        let mut body: Vec<(Block, Option<Value>, Inst, TypeTag)> = vec![];
         while !self.eat_punct('}') {
             // A label: `bN:`.
             if matches!(self.peek(), Some(Tok::Word(w)) if w.starts_with('b'))
@@ -491,23 +524,25 @@ impl Parser {
                 (None, None)
             };
             let inst = self.inst(ty)?;
+            let tag = if matches!(inst, Inst::Load(..) | Inst::Store(..)) { self.type_tag()? } else { TypeTag::NONE };
             if let Some(v) = v {
                 while f.insts.len() <= v.index() {
-                    f.insts.push(InstData { inst: Inst::Nop, ty: None });
+                    f.insts.push(InstData { inst: Inst::Nop, ty: None, tag: TypeTag::NONE });
                 }
                 if f.insts[v.index()].ty.is_some() {
                     return self.err(format!("{v} is defined twice"));
                 }
-                f.insts[v.index()] = InstData { inst: inst.clone(), ty };
+                f.insts[v.index()] = InstData { inst: inst.clone(), ty, tag };
             }
-            body.push((b, v, inst));
+            body.push((b, v, inst, tag));
         }
         // Instructions without a value are numbered after the others.
-        for (b, v, inst) in body {
+        for (b, v, inst, tag) in body {
             let v = match v {
                 Some(v) => v,
                 None => f.add_inst(inst, None),
             };
+            f.set_tag(v, tag);
             f.block_mut(b).insts.push(v);
         }
         if current.is_some() {

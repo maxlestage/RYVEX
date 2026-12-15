@@ -950,9 +950,11 @@ pub enum Inst {
     /// The vector of 32 bytes whose low half is the first vector of 16
     /// bytes and the high half the second.
     VConcat(Value, Value),
-    /// Reads a value of the instruction's type at `addr + offset`.
+    /// Reads a value of the instruction's type at `addr + offset`. A load
+    /// may carry a [`TypeTag`].
     Load(Value, i32),
-    /// Writes `value` at `addr + offset`: (value, addr, offset).
+    /// Writes `value` at `addr + offset`: (value, addr, offset). A store
+    /// may carry a [`TypeTag`].
     Store(Value, Value, i32),
     /// The address of `size` bytes of the frame, aligned to `align`. Their
     /// contents are unspecified until they are written.
@@ -1329,11 +1331,177 @@ impl Inst {
     }
 }
 
-/// An instruction and the type of its result.
+/// The scalar types of C that a [`TypeTag`] names, each read and written as
+/// one type of the IR: `_Bool` (`i8`), the integers of 2, 4 and 8 bytes,
+/// signed or not, an `enum` among them (`i16`, `i32`, `i64`), `float`
+/// (`f32`), `double` and a `long double` of 8 bytes (`f64`), and every
+/// pointer (`ptr`). The character types alias everything: they have none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scalar {
+    Bool = 1,
+    I16 = 2,
+    I32 = 3,
+    I64 = 4,
+    F32 = 5,
+    F64 = 6,
+    Ptr = 7,
+}
+
+impl Scalar {
+    pub const ALL: [Scalar; 7] =
+        [Scalar::Bool, Scalar::I16, Scalar::I32, Scalar::I64, Scalar::F32, Scalar::F64, Scalar::Ptr];
+
+    /// The type of the IR the accesses of the scalar have.
+    pub fn ty(self) -> Type {
+        match self {
+            Scalar::Bool => Type::I8,
+            Scalar::I16 => Type::I16,
+            Scalar::I32 => Type::I32,
+            Scalar::I64 => Type::I64,
+            Scalar::F32 => Type::F32,
+            Scalar::F64 => Type::F64,
+            Scalar::Ptr => Type::Ptr,
+        }
+    }
+
+    /// Its name in the text of the IR.
+    pub fn name(self) -> &'static str {
+        match self {
+            Scalar::Bool => "bool",
+            Scalar::I16 => "i16",
+            Scalar::I32 => "i32",
+            Scalar::I64 => "i64",
+            Scalar::F32 => "f32",
+            Scalar::F64 => "f64",
+            Scalar::Ptr => "ptr",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Scalar> {
+        Scalar::ALL.into_iter().find(|s| s.name() == name)
+    }
+}
+
+/// What the rules of C on types (strict aliasing) say of the memory a load
+/// or a store reaches, as the C front-end knows it: the scalar type of the
+/// object (an access through an lvalue of another type, but a character
+/// type, does not reach it), and, for a member of a structure reached
+/// through the structure (`p->x`, `a[i].v[k]`), the structure, by a
+/// number of its module, with the bytes of the member in it (an array
+/// indexed by a variable gives all of the array, to the end of memory for
+/// one at the end of the structure, as a flexible member is used).
+///
+/// Two accesses that both carry a tag do not touch the same bytes when
+/// their scalars differ, or when they are members of the same structure at
+/// bytes that do not meet ([`TypeTag::may_alias`]). An access without one
+/// (`TypeTag::NONE`: of a character type, a union, a bit-field, a copy of a
+/// structure, a volatile or atomic object, any access made by a pass, or
+/// any access of a module built with `-fno-strict-aliasing`) may touch
+/// anything. The tag of an instruction counts only for a load or a store
+/// of the type of its scalar ([`Function::tag`]): a pass that changes the
+/// type of an access drops it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TypeTag(u64);
+
+impl TypeTag {
+    /// No tag: the access may touch any memory.
+    pub const NONE: TypeTag = TypeTag(0);
+    /// The structures of a module that a tag can number, from 1.
+    pub const MAX_AGGREGATE: u32 = (1 << 24) - 1;
+    /// The bytes of a structure a member of a tag can be in.
+    pub const MAX_OFFSET: u32 = (1 << 18) - 2;
+    /// The end of the bytes of a member that may reach past the structure.
+    const UNBOUNDED: u64 = (1 << 18) - 1;
+
+    /// An access of a scalar of C.
+    pub fn scalar(s: Scalar) -> TypeTag {
+        TypeTag(s as u64)
+    }
+
+    /// An access of a scalar member of the structure `aggregate`, at the
+    /// bytes `from..to` of it (`to` `None`: to the end of memory). A number
+    /// or an offset too large to be kept gives the tag of the scalar alone
+    /// (an end too large, to the end of memory).
+    pub fn member(s: Scalar, aggregate: u32, from: u32, to: Option<u32>) -> TypeTag {
+        if aggregate == 0 || aggregate > TypeTag::MAX_AGGREGATE || from > TypeTag::MAX_OFFSET {
+            return TypeTag::scalar(s);
+        }
+        let to = match to {
+            Some(t) if t >= from && t <= TypeTag::MAX_OFFSET => t as u64,
+            Some(t) if t < from => from as u64,
+            _ => TypeTag::UNBOUNDED,
+        };
+        TypeTag(s as u64 | (aggregate as u64) << 4 | (from as u64) << 28 | to << 46)
+    }
+
+    pub fn is_none(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The scalar of the access.
+    pub fn scalar_type(self) -> Option<Scalar> {
+        Scalar::ALL.into_iter().find(|&s| s as u64 == self.0 & 15)
+    }
+
+    /// The structure of a member, with the bytes of the member in it (`None`
+    /// for the end: to the end of memory).
+    pub fn aggregate(self) -> Option<(u32, u32, Option<u32>)> {
+        let aggregate = (self.0 >> 4 & 0xff_ffff) as u32;
+        if aggregate == 0 {
+            return None;
+        }
+        let from = (self.0 >> 28 & TypeTag::UNBOUNDED) as u32;
+        let to = self.0 >> 46;
+        Some((aggregate, from, (to != TypeTag::UNBOUNDED).then_some(to as u32)))
+    }
+
+    /// The bits of the tag, as the binary form keeps it.
+    pub fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// The tag of these bits, if they are one.
+    pub fn from_bits(bits: u64) -> Option<TypeTag> {
+        let t = TypeTag(bits);
+        if bits == 0 {
+            return Some(t);
+        }
+        let s = t.scalar_type()?;
+        match t.aggregate() {
+            None if bits >> 4 == 0 => Some(t),
+            Some((a, from, to)) if t == TypeTag::member(s, a, from, to) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Whether an access of the type `ty` may carry the tag.
+    pub fn fits(self, ty: Type) -> bool {
+        self.scalar_type().is_some_and(|s| s.ty() == ty)
+    }
+
+    /// Whether two accesses with these tags may touch the same bytes: yes
+    /// when either has none.
+    pub fn may_alias(self, other: TypeTag) -> bool {
+        let (Some(a), Some(b)) = (self.scalar_type(), other.scalar_type()) else { return true };
+        if a != b {
+            return false;
+        }
+        match (self.aggregate(), other.aggregate()) {
+            (Some((x, xf, xt)), Some((y, yf, yt))) if x == y => {
+                xt.is_none_or(|xt| yf < xt) && yt.is_none_or(|yt| xf < yt)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// An instruction and the type of its result, with the [`TypeTag`] of a
+/// load or a store (`TypeTag::NONE` for the others).
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstData {
     pub inst: Inst,
     pub ty: Option<Type>,
+    pub tag: TypeTag,
 }
 
 /// How a block ends.
@@ -1530,6 +1698,26 @@ impl Function {
         self.insts[v.index()].ty
     }
 
+    /// The [`TypeTag`] of a load or a store of the type of its scalar;
+    /// `TypeTag::NONE` for any other instruction.
+    pub fn tag(&self, v: Value) -> TypeTag {
+        let data = &self.insts[v.index()];
+        let ty = match data.inst {
+            Inst::Load(..) => data.ty,
+            Inst::Store(x, ..) => self.ty(x),
+            _ => None,
+        };
+        match ty {
+            Some(ty) if data.tag.fits(ty) => data.tag,
+            _ => TypeTag::NONE,
+        }
+    }
+
+    /// Gives `v` a tag (see [`Function::tag`]).
+    pub fn set_tag(&mut self, v: Value, tag: TypeTag) {
+        self.insts[v.index()].tag = tag;
+    }
+
     /// The type of a value that has one.
     pub fn value_type(&self, v: Value) -> Type {
         self.ty(v).unwrap_or_else(|| panic!("{v} has no value in {}", self.name))
@@ -1553,7 +1741,7 @@ impl Function {
 
     /// Adds an instruction to the arena, in no block.
     pub fn add_inst(&mut self, inst: Inst, ty: Option<Type>) -> Value {
-        self.insts.push(InstData { inst, ty });
+        self.insts.push(InstData { inst, ty, tag: TypeTag::NONE });
         Value(self.insts.len() as u32 - 1)
     }
 

@@ -8,6 +8,10 @@
 //!   `always_inline` has a large one inlined;
 //! - objects defined `const` are read-only data, those that hold addresses
 //!   too (`tests/c/readonly.c` shows the writes fault);
+//! - the rules of C on types (`-fstrict-aliasing`, the default): a read
+//!   that only stores of another type or to other members of its structure
+//!   follow leaves its loop, not one through a union, a character type or
+//!   in a unit that names `_Atomic`, nor any with `-fno-strict-aliasing`;
 //! - attributes and labels of asm where the headers of the GNU C library put
 //!   them, and those headers with `_FILE_OFFSET_BITS=64`, whose functions
 //!   are then renamed by labels of asm.
@@ -318,4 +322,56 @@ int use(void) {
         assert!(names.iter().any(|n| n.starts_with("__isoc") && n.ends_with("_sscanf")), "{defines:?}: {names:?}");
         assert!(!names.iter().any(|n| n == "stat" || n == "glob" || n == "lseek"), "{defines:?}: {names:?}");
     }
+}
+
+const ALIASING: &str = r#"
+struct body { double x, vx, mass; };
+union both { double d; long l; };
+void step(struct body *b, struct body *c, int n) { for (int i = 0; i < n; i++) b->vx += c->x * c->mass; }
+void count(long *p, double *q, int n) { for (int i = 0; i < n; i++) *p += (long)*q; }
+void same(double *p, double *q, int n) { for (int i = 0; i < n; i++) *p += *q; }
+void chars(char *p, double *q, int n) { for (int i = 0; i < n; i++) *p += (char)*q; }
+void through(union both *u, int n) { for (int i = 0; i < n; i++) u->l += (long)u->d; }
+"#;
+
+/// The loads left in the loops of a function.
+fn loads_in_loops(m: &Module, name: &str) -> usize {
+    let f = function(m, name);
+    let cfg = ryvex_ir::analysis::Cfg::new(f);
+    let loops = ryvex_ir::analysis::loops(&cfg, &ryvex_ir::analysis::DomTree::new(&cfg));
+    let mut blocks: Vec<_> = loops.iter().flat_map(|l| l.blocks.iter().copied()).collect();
+    blocks.sort();
+    blocks.dedup();
+    blocks.iter().flat_map(|&b| &f.block(b).insts).filter(|&&v| matches!(f.inst(v), Inst::Load(..))).count()
+}
+
+#[test]
+fn type_based_aliasing_moves_reads_out_of_loops() {
+    for arch in ARCHS {
+        let m = compile(ALIASING, arch, Level::O2);
+        let left = |name| loads_in_loops(&m, name);
+        let what = format!("{}:\n{m}", arch.name());
+        // b->vx is read and written at each turn, c->x and c->mass once.
+        assert_eq!(left("step"), 1, "{what}");
+        assert_eq!(left("count"), 1, "{what}");
+        assert_eq!(left("same"), 2, "{what}");
+        assert_eq!(left("chars"), 2, "{what}");
+        assert_eq!(left("through"), 2, "{what}");
+        // The text of the IR keeps the tags.
+        let text = m.to_string();
+        assert!(text.contains(" typed f64 in "), "{text}");
+        assert_eq!(ryvex_ir::parse::module(&text).unwrap().to_string(), text);
+        let mut options = Options::new(arch, Level::O2);
+        options.system_include_dirs = Some(vec![]);
+        options.strict_aliasing = false;
+        let m = ryvex_c::compile_str("test.c", ALIASING, &options).unwrap();
+        for (name, n) in [("step", 3), ("count", 2), ("same", 2), ("chars", 2), ("through", 2)] {
+            assert_eq!(loads_in_loops(&m, name), n, "{name} with -fno-strict-aliasing, {}:\n{m}", arch.name());
+        }
+        let tagged = m.functions.iter().flat_map(|f| f.insts.iter().map(|d| d.tag)).any(|t| !t.is_none());
+        assert!(!tagged, "{m}");
+    }
+    // A unit that names `_Atomic` has no tags.
+    let m = compile(&format!("_Atomic int flag;\n{ALIASING}"), Arch::X86_64, Level::O2);
+    assert_eq!(loads_in_loops(&m, "count"), 2, "{m}");
 }

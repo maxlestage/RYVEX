@@ -849,3 +849,61 @@ b2:
         assert_eq!(got.code, want.code, "{order:?}");
     }
 }
+
+/// The type tags of loads and stores: the text and the binary form keep
+/// them, a tag counts only on an access of its type, and two tags keep
+/// apart two scalars, or two members of one structure at other bytes.
+#[test]
+fn type_tags_of_loads_and_stores() {
+    let text = "export fn @main(ptr, ptr) -> i64 {
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:i64 = load v0 typed i64
+  v3:f64 = load v1+8 typed f64 in 3 at 8 to 16
+  v4:i32 = load v1+16 typed i32 in 3 at 16 to end
+  v5:ptr = load v1+24 typed ptr
+  v6:i64 = load v1+32
+  store v3, v0 typed f64 in 3 at 0 to 8
+  store v2, v1+40 typed f64
+  ret v2
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    let f = &m.functions[0];
+    assert_eq!(&binary::read(&binary::function(f)).unwrap(), f);
+    let tag = |n: u32| f.tag(Value(n));
+    assert_eq!(tag(2), TypeTag::scalar(Scalar::I64));
+    assert_eq!(tag(3).aggregate(), Some((3, 8, Some(16))));
+    assert_eq!(tag(4).aggregate(), Some((3, 16, None)));
+    assert!(tag(6).is_none());
+    let stores: Vec<Value> =
+        f.blocks[0].insts.iter().copied().filter(|&v| matches!(f.inst(v), Inst::Store(..))).collect();
+    assert_eq!(f.tag(stores[0]).aggregate(), Some((3, 0, Some(8))));
+    // An `i64` stored with the tag of an `f64`: the tag does not count.
+    assert!(f.tag(stores[1]).is_none());
+    // Two scalars, two members of one structure, a member and its scalar.
+    let (i64s, f64s) = (TypeTag::scalar(Scalar::I64), TypeTag::scalar(Scalar::F64));
+    assert!(!i64s.may_alias(f64s) && i64s.may_alias(i64s) && TypeTag::NONE.may_alias(f64s));
+    let member = |from, to| TypeTag::member(Scalar::F64, 3, from, to);
+    assert!(!member(0, Some(8)).may_alias(member(8, Some(16))));
+    assert!(member(0, Some(16)).may_alias(member(8, Some(16))));
+    assert!(member(16, None).may_alias(member(1000, Some(1008))));
+    assert!(member(0, Some(8)).may_alias(f64s));
+    assert!(member(0, Some(8)).may_alias(TypeTag::member(Scalar::F64, 4, 8, Some(16))));
+    assert!(!member(0, Some(8)).may_alias(TypeTag::member(Scalar::I64, 3, 0, Some(8))));
+    // What does not fit falls back to the scalar; bad bits are refused.
+    assert_eq!(TypeTag::member(Scalar::F64, 3, TypeTag::MAX_OFFSET + 1, None), f64s);
+    assert_eq!(TypeTag::member(Scalar::F64, 0, 8, Some(16)), f64s);
+    for t in [i64s, member(8, Some(16)), member(16, None), TypeTag::NONE] {
+        assert_eq!(TypeTag::from_bits(t.bits()), Some(t));
+    }
+    assert_eq!(TypeTag::from_bits(15), None);
+    assert_eq!(TypeTag::from_bits(1 << 4), None);
+    for bad in ["typed u8", "typed f64 in 0 at 0 to 8", "typed f64 in 3 at 8", "typed f64 in 3 at 16 to 8"] {
+        let wrong = text.replace("typed f64 in 3 at 8 to 16", bad);
+        assert!(parse::module(&wrong).is_err(), "{bad}");
+    }
+}

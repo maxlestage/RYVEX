@@ -247,11 +247,16 @@ b0:
         ]
     );
     // On Linux every symbol is reached from rip; the linker copies the
-    // variables of libraries into the executable.
+    // variables of libraries into the executable, and the addition reads
+    // one of them in place (`add rax, [rip + environ]`).
+    const ADD: u8 = 0x03;
     let linux = X64.compile(&m).unwrap();
     let linux = function(&linux, "both");
     assert!(
-        linux.relocs.iter().all(|r| r.kind == PcRel32 && [MOV, STORE].contains(&linux.code[r.offset as usize - 2]))
+        linux
+            .relocs
+            .iter()
+            .all(|r| r.kind == PcRel32 && [MOV, STORE, ADD].contains(&linux.code[r.offset as usize - 2]))
     );
     // The Mach-O object: X86_64_RELOC_GOT_LOAD for the two, X86_64_RELOC_SIGNED
     // for the others.

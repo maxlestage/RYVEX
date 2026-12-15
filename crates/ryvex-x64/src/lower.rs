@@ -218,6 +218,9 @@ struct Lower<'a> {
     outgoing: u32,
     /// Comparisons folded into the branch that reads them.
     fused: Vec<bool>,
+    /// The stores that make an operation on a load of their bytes
+    /// ([`Lower::read_modify_write`]).
+    rmw: Vec<bool>,
     /// The address of the result, which a function of the Windows convention
     /// that receives one and returns nothing else gives back in rax.
     sret: Option<Reg>,
@@ -499,6 +502,7 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
+        rmw: vec![false; f.insts.len()],
         sret: None,
         wide: false,
     };
@@ -550,21 +554,50 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                 }
             }
         }
-        // An addition read only as the address of a load or a store of the
-        // block is the base and the index of its memory operand.
+        // A store of an operation of integers on a load of the same bytes,
+        // each read there alone, with nothing between the load and the
+        // store that touches memory: one instruction, `add [mem], x` (see
+        // [`Lower::read_modify_write`]).
+        for (k, &v) in data.insts.iter().enumerate() {
+            if let Some((x, load)) = l.read_modify_write(v, &data.insts[..k]) {
+                l.fused[x.index()] = true;
+                l.fused[load.index()] = true;
+                l.rmw[v.index()] = true;
+            }
+        }
+        // An addition read only as the address of loads and stores of the
+        // block is the base and the index of their memory operands: the
+        // addition is not made (`[rbp + rdi + 8]` for each access of
+        // `&a[j]`, no `lea` before them).
         let here: std::collections::HashSet<Value> = data.insts.iter().copied().collect();
+        let mut reads: Vec<(Value, u32)> = vec![];
         for &v in &data.insts {
             let a = match *f.inst(v) {
                 I::Load(a, _) => a,
                 I::Store(x, a, _) if x != a => a,
                 _ => continue,
             };
-            if let Some((_, _, _, made)) = l.indexed(a)
+            match reads.iter_mut().find(|(x, _)| *x == a) {
+                Some((_, n)) => *n += 1,
+                None => reads.push((a, 1)),
+            }
+        }
+        for (a, n) in reads {
+            if let Some((_, _, _, made)) = l.indexed_read(a, n)
                 && made.iter().all(|m| here.contains(m))
             {
                 for m in made {
                     l.fused[m.index()] = true;
                 }
+            }
+        }
+        // A load of an integer read once, by an operation of integers or
+        // a comparison of the block after it, is its memory operand (`add
+        // eax, [mem]`, `cmp [mem], 3`) when nothing between them touches
+        // memory (see [`Lower::foldable_int_load`]).
+        for (k, &v) in data.insts.iter().enumerate() {
+            if let Some(x) = l.foldable_int_load(v, &data.insts[..k], &data.insts[k + 1..], &data.term) {
+                l.fused[x.index()] = true;
             }
         }
         // A load of a float read once, by an operation of floats of the
@@ -712,20 +745,38 @@ impl Lower<'_> {
         }
     }
 
-    /// For an address `a = add base, x` of a `ptr` read once: the base, the
-    /// index (`x`, or the `i64` that a `bitcast` read there alone made `x`,
-    /// without a shift left by 1 to 3 read there alone, which is its
-    /// scale), and the instructions that only the memory operand needs then.
-    fn indexed(&self, a: Value) -> Option<(Value, Value, u8, Vec<Value>)> {
-        let f = &self.p.func;
-        let once = |x: Value| self.p.uses[x.index()] == 1;
-        let I::Bin(BinOp::Add, p, q) = *f.inst(a) else { return None };
-        if f.ty(a) != Some(Type::Ptr) || !once(a) {
+    /// For an address `a = add base, x` of a `ptr` read `reads` times (by
+    /// the loads and the stores of a block, as their address alone): the
+    /// base, the index (`x`, or the `i64` that a `bitcast` read there alone
+    /// made `x`, without a shift left by 1 to 3 read there alone, which is
+    /// its scale), and the instructions that only the memory operand needs
+    /// then. The address may also be the `bitcast` to a `ptr` of such an
+    /// addition of `i64` read there alone, as the C front-end makes `&a[i]`.
+    fn indexed_read(&self, a: Value, reads: u32) -> Option<(Value, Value, u8, Vec<Value>)> {
+        if self.p.func.ty(a) != Some(Type::Ptr) || self.p.uses[a.index()] != reads {
             return None;
         }
+        self.split_address(a)
+    }
+
+    /// The base, the index and its scale of an address `a` (see
+    /// [`Lower::indexed_read`]), however often it is read.
+    fn split_address(&self, a: Value) -> Option<(Value, Value, u8, Vec<Value>)> {
+        let f = &self.p.func;
+        let once = |x: Value| self.p.uses[x.index()] == 1;
+        let (sum, first) = match *f.inst(a) {
+            I::Bin(BinOp::Add, ..) => (a, vec![a]),
+            I::Cast(CastOp::Bitcast, x)
+                if once(x) && f.ty(x) == Some(Type::I64) && matches!(f.inst(x), I::Bin(BinOp::Add, ..)) =>
+            {
+                (x, vec![a, x])
+            }
+            _ => return None,
+        };
+        let I::Bin(BinOp::Add, p, q) = *f.inst(sum) else { return None };
         // An operand as an index: the value, its scale, what made it.
         let split = |x: Value| {
-            let (mut i, mut made) = (x, vec![a]);
+            let (mut i, mut made) = (x, first.clone());
             if let I::Cast(CastOp::Bitcast, y) = *f.inst(i)
                 && once(i)
                 && f.ty(y) == Some(Type::I64)
@@ -743,14 +794,14 @@ impl Lower<'_> {
             (i, 1, made)
         };
         let (iq, sq, mq) = split(q);
-        if mq.len() > 1 {
+        if mq.len() > first.len() {
             return Some((p, iq, sq, mq));
         }
         let (ip, sp, mp) = split(p);
-        if mp.len() > 1 {
+        if mp.len() > first.len() {
             return Some((q, ip, sp, mp));
         }
-        Some((p, q, 1, vec![a]))
+        Some((p, q, 1, first))
     }
 
     /// For an operation of floats `v` (add, sub, mul, div), or with AVX one
@@ -780,39 +831,7 @@ impl Lower<'_> {
             }
             _ => return None,
         };
-        let pure = |x: &Value| {
-            matches!(
-                f.inst(*x),
-                I::Iconst(_)
-                    | I::Fconst(_)
-                    | I::Bin(..)
-                    | I::Unary(..)
-                    | I::Icmp(..)
-                    | I::Fcmp(..)
-                    | I::Cast(..)
-                    | I::Select(..)
-                    | I::Copy(_)
-                    | I::Addr(_)
-                    | I::Nop
-                    | I::Debug(..)
-                    | I::VConst(_)
-                    | I::VBin(..)
-                    | I::VIcmp(..)
-                    | I::VFcmp(..)
-                    | I::VSplat(_)
-                    | I::VExtract(..)
-                    | I::VInsert(..)
-                    | I::VShuffle(..)
-                    | I::VHalf(..)
-                    | I::VConcat(..)
-            )
-        };
-        let foldable = |x: Value| {
-            matches!(f.inst(x), I::Load(..))
-                && f.ty(x) == Some(t)
-                && self.p.uses[x.index()] == 1
-                && before.iter().rposition(|&y| y == x).is_some_and(|k| before[k + 1..].iter().all(pure))
-        };
+        let foldable = |x: Value| f.ty(x) == Some(t) && self.load_before(x, before);
         if foldable(b) {
             Some(b)
         } else if op.is_commutative() && foldable(a) {
@@ -820,6 +839,130 @@ impl Lower<'_> {
         } else {
             None
         }
+    }
+
+    /// Whether an instruction neither touches memory nor stops the
+    /// program: a load may move past it. A load is none (it may be
+    /// volatile).
+    fn pure(&self, x: Value) -> bool {
+        matches!(
+            self.p.func.inst(x),
+            I::Iconst(_)
+                | I::Fconst(_)
+                | I::Bin(..)
+                | I::Unary(..)
+                | I::Icmp(..)
+                | I::Fcmp(..)
+                | I::Cast(..)
+                | I::Select(..)
+                | I::Copy(_)
+                | I::Addr(_)
+                | I::Nop
+                | I::Debug(..)
+                | I::VConst(_)
+                | I::VBin(..)
+                | I::VIcmp(..)
+                | I::VFcmp(..)
+                | I::VSplat(_)
+                | I::VExtract(..)
+                | I::VInsert(..)
+                | I::VShuffle(..)
+                | I::VHalf(..)
+                | I::VConcat(..)
+        )
+    }
+
+    /// Whether `x` is a load read once, among the instructions `before` an
+    /// instruction of its block, with none after it that touches memory:
+    /// that instruction may read its memory instead.
+    fn load_before(&self, x: Value, before: &[Value]) -> bool {
+        matches!(self.p.func.inst(x), I::Load(..))
+            && self.p.uses[x.index()] == 1
+            && before.iter().rposition(|&y| y == x).is_some_and(|k| before[k + 1..].iter().all(|&y| self.pure(y)))
+    }
+
+    /// For an operation of integers `v` of 32 or 64 bits (add, sub, and, or,
+    /// xor, mul) or a comparison of such integers, the load among its
+    /// operands that it can read from memory ([`Lower::load_before`]): the
+    /// second operand, or the first of an operation whose operands commute
+    /// (which [`Lower::bin`] then swaps), or either of a comparison, which
+    /// is `cmp reg, [mem]` or `cmp [mem], reg`. A comparison made at the
+    /// branch of its block, `after` the instructions of the block, wants
+    /// nothing that touches memory after the load to the end of the block;
+    /// one the branches of other blocks make again reads no memory.
+    fn foldable_int_load(&self, v: Value, before: &[Value], after: &[Value], term: &Term) -> Option<Value> {
+        let f = &self.p.func;
+        let int = |x: Value| matches!(f.ty(x), Some(Type::I32 | Type::I64 | Type::Ptr));
+        match *f.inst(v) {
+            I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul), a, b)
+                if int(v) && !self.fused[v.index()] && !self.lea_of_scaled_index(v) =>
+            {
+                // The operands of the same width (a `ptr` and an `i64`).
+                let fits = |x: Value| op_size(self.ty(x)) == op_size(self.ty(v)) && self.load_before(x, before);
+                if fits(b) && a != b {
+                    Some(b)
+                } else if op.is_commutative() && fits(a) && a != b {
+                    Some(a)
+                } else {
+                    None
+                }
+            }
+            I::Icmp(_, a, b) if int(a) && a != b => {
+                let at_branch = self.fused[v.index()];
+                if at_branch && !(self.p.uses[v.index()] == 1 && matches!(*term, Term::Br(c, ..) if c == v)) {
+                    return None;
+                }
+                let fits = |x: Value| {
+                    op_size(self.ty(x)) == op_size(self.ty(a))
+                        && self.load_before(x, before)
+                        && (!at_branch || after.iter().all(|&y| self.pure(y)))
+                };
+                if fits(b) && self.imm(a, op_size(self.ty(a))).is_none() {
+                    Some(b)
+                } else if fits(a) {
+                    Some(a)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `v` is the `lea` of a scaled index ([`Lower::scaled_add`]),
+    /// its shift left out: the operands are registers then.
+    fn lea_of_scaled_index(&self, v: Value) -> bool {
+        self.scaled_add(v).is_some_and(|(_, shl, _)| self.fused[shl.index()])
+    }
+
+    /// For a store `v` of an operation of integers (add, sub, and, or,
+    /// xor) on a load of the same bytes (the same address and offset), the
+    /// operation read only there and the load only by it, the load among
+    /// the instructions `before` the store with none after it that touches
+    /// memory: the operation and the load, which the store makes in one
+    /// instruction (`add [mem], x`, `or qword [mem], 1`).
+    fn read_modify_write(&self, v: Value, before: &[Value]) -> Option<(Value, Value)> {
+        let f = &self.p.func;
+        let I::Store(x, a, off) = *f.inst(v) else { return None };
+        let t = f.ty(x)?;
+        if !(t.is_int() || t == Type::Ptr) || x == a || self.p.uses[x.index()] != 1 || !before.contains(&x) {
+            return None;
+        }
+        let I::Bin(op @ (BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor), p, q) = *f.inst(x) else {
+            return None;
+        };
+        if self.lea_of_scaled_index(x) {
+            return None;
+        }
+        let same = |y: Value| *f.inst(y) == I::Load(a, off) && f.ty(y) == Some(t) && self.load_before(y, before);
+        let load = if same(p) && q != p && q != a {
+            p
+        } else if op.is_commutative() && same(q) && p != q && p != a {
+            q
+        } else {
+            return None;
+        };
+        Some((x, load))
     }
 
     /// For `v = bitcast (and (bitcast x), m)` of a float, `m` every bit but
@@ -882,7 +1025,7 @@ impl Lower<'_> {
     /// index with its scale when the address is made there.
     fn address(&mut self, a: Value) -> (Reg, Option<(Reg, u8)>) {
         if self.fused[a.index()]
-            && let Some((base, index, scale, _)) = self.indexed(a)
+            && let Some((base, index, scale, _)) = self.split_address(a)
         {
             let (base, index) = (self.reg(base), self.reg(index));
             return (base, Some((index, scale)));
@@ -1322,6 +1465,29 @@ impl Lower<'_> {
                     self.e(Inst::StoreImm { s: mem_size(tx), imm, base, index, off });
                     return;
                 }
+                // A store of an operation on a load of its bytes
+                // ([`Lower::read_modify_write`]): `add [mem], y`.
+                if self.rmw[v.index()]
+                    && let I::Bin(op, p, q) = *f.inst(x)
+                {
+                    let y = if matches!(*f.inst(p), I::Load(..)) && self.fused[p.index()] { q } else { p };
+                    let op = match op {
+                        BinOp::Add => Alu::Add,
+                        BinOp::Sub => Alu::Sub,
+                        BinOp::And => Alu::And,
+                        BinOp::Or => Alu::Or,
+                        _ => Alu::Xor,
+                    };
+                    let s = mem_size(tx);
+                    let imm = self.imm(y, op_size(tx));
+                    let src = if imm.is_none() { Some(self.reg(y)) } else { None };
+                    let (base, index) = self.address(a);
+                    return match (imm, src) {
+                        (Some(imm), _) => self.e(Inst::AluImmToMem { op, s, imm, base, index, off }),
+                        (None, Some(src)) => self.e(Inst::AluToMem { op, s, src, base, index, off }),
+                        (None, None) => unreachable!(),
+                    };
+                }
                 let (src, (base, index)) = (self.reg(x), self.address(a));
                 if tx.is_float() {
                     self.e(Inst::StoreF { double: tx == Type::F64, src, base, index, off })
@@ -1428,10 +1594,30 @@ impl Lower<'_> {
         if matches!(c, FCond::Gt | FCond::Lt) { Cc::A } else { Cc::Ae }
     }
 
-    /// `cmp a, b` at the size of their type.
+    /// `cmp a, b` at the size of their type; a load folded into the
+    /// comparison ([`Lower::foldable_int_load`]) is its memory operand.
     fn compare(&mut self, a: Value, b: Value) {
         let t = self.ty(a);
         let s = mem_size(t);
+        let loaded = |x: Value| match *self.p.func.inst(x) {
+            I::Load(at, off) if self.fused[x.index()] => Some((at, off)),
+            _ => None,
+        };
+        if let Some((at, off)) = loaded(b) {
+            let ra = self.reg(a);
+            let (base, index) = self.address(at);
+            return self.e(Inst::AluMem { op: Alu::Cmp, s, dst: ra, base, index, off });
+        }
+        if let Some((at, off)) = loaded(a) {
+            let imm = self.imm(b, op_size(t));
+            let rb = if imm.is_none() { Some(self.reg(b)) } else { None };
+            let (base, index) = self.address(at);
+            return match (imm, rb) {
+                (Some(imm), _) => self.e(Inst::AluImmToMem { op: Alu::Cmp, s, imm, base, index, off }),
+                (None, Some(src)) => self.e(Inst::AluToMem { op: Alu::Cmp, s, src, base, index, off }),
+                (None, None) => unreachable!(),
+            };
+        }
         let ra = self.reg(a);
         match self.imm(b, op_size(t)) {
             Some(imm) if s != Size::W => self.e(Inst::CmpImm { s, a: ra, imm }),
@@ -1522,6 +1708,16 @@ impl Lower<'_> {
         {
             self.e(Inst::Lea { s, dst: d, base: ra, index: None, disp });
             return;
+        }
+        // A load folded into the operation ([`Lower::foldable_int_load`]).
+        if folded {
+            let I::Load(at, off) = *self.p.func.inst(b) else { unreachable!() };
+            let (base, index) = self.address(at);
+            self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });
+            return match alu {
+                Some(op) => self.e(Inst::AluMem { op, s, dst: d, base, index, off }),
+                None => self.e(Inst::ImulMem { s, dst: d, base, index, off }),
+            };
         }
         if let Some(alu) = alu {
             self.e(Inst::Mov { s: Size::Q, dst: d, src: ra });

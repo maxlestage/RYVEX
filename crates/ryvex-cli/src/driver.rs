@@ -68,8 +68,7 @@ gcc, clang or ryvex-cc to the ryvex executable):
   -fvisibility=hidden|default   the symbols a unit defines are hidden (STV_HIDDEN)
                    unless __attribute__((visibility(\"default\"))) says otherwise
   -fno-common, -fcommon, -ffunction-sections, -fdata-sections,
-  -fno-strict-aliasing, -fwrapv, -fno-strict-overflow (RYVEX's IR wraps and has no
-  type-based aliasing), -fcf-protection...,
+  -fwrapv, -fno-strict-overflow (RYVEX's IR wraps), -fcf-protection...,
   -fstack-clash-protection, -fno-plt, -flto, -fexceptions, -funwind-tables,
   -fdiagnostics-..., -f...-prefix-map=...
                    accepted with no effect (no CET, no LTO)
@@ -86,6 +85,11 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    others; clang's other uses of these options are not made
   -fno-builtin, -fno-builtin-sqrt...   the calls to sqrt stay calls (also with
                    -ffreestanding)
+  -fno-strict-aliasing   the optimizer takes any load and store for one that may
+                   reach any object; -fstrict-aliasing (the default, as with clang):
+                   from -O1 on, an access of a type changes no object of another
+                   type (char types, unions, memcpy and _Atomic excepted), and the
+                   members of a structure at other bytes are other objects
   -fstack-protector, -fstack-protector-strong, -fstack-protector-all
                    a canary in the frame of the functions with arrays (of char of 8
                    bytes or more; -strong: any array, or a local whose address is
@@ -554,8 +558,6 @@ const NO_EFFECT_F: &[&str] = &[
     "no-function-sections",
     "data-sections",
     "no-data-sections",
-    "strict-aliasing",
-    "no-strict-aliasing",
     "wrapv",
     "no-wrapv",
     "strict-overflow",
@@ -880,6 +882,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 o.builtins = false;
             }
             "-fmath-errno" => o.math_errno = Some(true),
+            "-fstrict-aliasing" => o.strict_aliasing = true,
+            "-fno-strict-aliasing" => o.strict_aliasing = false,
             "-fno-math-errno" | "-ffast-math" => o.math_errno = Some(false),
             "-fno-fast-math" => o.math_errno = None,
             "-fbuiltin" => o.builtins = true,

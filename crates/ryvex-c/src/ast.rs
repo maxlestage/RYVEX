@@ -329,6 +329,11 @@ pub struct Unit {
     /// On the targets that have neither, `_Thread_local` is read and has
     /// no effect: the variable is one for the whole program.
     pub elf_tls: bool,
+    /// The unit names `_Atomic`, a qualifier read and dropped: its loads and
+    /// stores carry no type tag ([`ryvex_ir::TypeTag`]), so that the
+    /// optimizer moves none of them out of a loop that waits for another
+    /// thread.
+    pub atomics: bool,
 }
 
 /// A function declared `__attribute__((constructor))` or `destructor`, with

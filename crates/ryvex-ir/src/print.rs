@@ -161,6 +161,18 @@ fn sret_mark(sret: bool) -> &'static str {
     if sret { "sret " } else { "" }
 }
 
+/// The [`TypeTag`] of a load or a store, after it: ` typed f64`, ` typed
+/// i32 in 3 at 8 to 12`, ` typed ptr in 3 at 16 to end`; nothing without
+/// one.
+pub fn tag_text(tag: TypeTag) -> String {
+    let Some(s) = tag.scalar_type() else { return String::new() };
+    match tag.aggregate() {
+        None => format!(" typed {}", s.name()),
+        Some((a, from, Some(to))) => format!(" typed {} in {a} at {from} to {to}", s.name()),
+        Some((a, from, None)) => format!(" typed {} in {a} at {from} to end", s.name()),
+    }
+}
+
 fn offset(o: i32) -> String {
     match o {
         0 => String::new(),
@@ -171,7 +183,10 @@ fn offset(o: i32) -> String {
 /// One instruction, with its result: `v3:i64 = add v1, v2`.
 pub fn inst_line(f: &Function, v: Value) -> String {
     let data = &f.insts[v.index()];
-    let text = inst_text(&data.inst, data.ty);
+    let mut text = inst_text(&data.inst, data.ty);
+    if matches!(data.inst, Inst::Load(..) | Inst::Store(..)) {
+        text.push_str(&tag_text(data.tag));
+    }
     match data.ty {
         Some(ty) => format!("{v}:{ty} = {text}"),
         None => text,

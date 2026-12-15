@@ -392,6 +392,46 @@ pub enum Inst {
         dst: Reg,
         imm: i32,
     },
+    /// `op dst, [base + index * scale + off]`: an operation of integers
+    /// whose second operand is a load read once (`add eax, [rdi + 8]`);
+    /// `cmp` only reads `dst`. Of 32 or 64 bits.
+    AluMem {
+        op: Alu,
+        s: Size,
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    /// `imul dst, [base + index * scale + off]`, as [`Inst::AluMem`].
+    ImulMem {
+        s: Size,
+        dst: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    /// `op [base + index * scale + off], src`: a load, an operation and a
+    /// store back to the same bytes in one instruction (`or [rax + rcx *
+    /// 8], rdx`); `cmp [mem], src` writes nothing.
+    AluToMem {
+        op: Alu,
+        s: Size,
+        src: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
+    /// `op [base + index * scale + off], imm`, as [`Inst::AluToMem`] (the
+    /// immediate of 8 bytes is sign-extended).
+    AluImmToMem {
+        op: Alu,
+        s: Size,
+        imm: i32,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
     Cmp {
         s: Size,
         a: Reg,
@@ -1063,6 +1103,33 @@ impl MachInst for Inst {
                 f(dst, UseDef)
             }
             Inst::AluImm { dst, op, .. } => f(dst, if *op == Alu::Cmp { Use } else { UseDef }),
+            Inst::AluMem { op, dst, base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+                f(dst, if *op == Alu::Cmp { Use } else { UseDef })
+            }
+            Inst::ImulMem { dst, base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+                f(dst, UseDef)
+            }
+            Inst::AluToMem { src, base, index, .. } => {
+                f(src, Use);
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+            }
+            Inst::AluImmToMem { base, index, .. } => {
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+            }
             Inst::Cmp { a, b, .. } | Inst::Test { a, b, .. } | Inst::Ucomi { a, b, .. } => {
                 f(a, Use);
                 f(b, Use)
@@ -1297,12 +1364,17 @@ impl Inst {
             | Inst::VFAluMem { base, index: None, .. }
             | Inst::VexMem { base, index: None, .. }
             | Inst::FAluMem { base, index: None, .. }
+            | Inst::AluMem { base, index: None, .. }
+            | Inst::ImulMem { base, index: None, .. }
+            | Inst::AluToMem { base, index: None, .. }
             | Inst::LoadV { base, index: None, .. }
             | Inst::StoreV { base, index: None, .. }
             | Inst::LoadY { base, index: None, .. }
             | Inst::StoreY { base, index: None, .. }
             | Inst::Lea { base, index: None, .. } => Some(base),
-            Inst::StoreImm { base, index: None, .. } if immediates => Some(base),
+            Inst::StoreImm { base, index: None, .. } | Inst::AluImmToMem { base, index: None, .. } if immediates => {
+                Some(base)
+            }
             _ => None,
         }
     }
@@ -2233,6 +2305,37 @@ impl Asm {
                 self.rr(p, w, &[opc], *src, *dst, *s == Size::B)
             }
             Inst::AluImm { op, s, dst, imm } => self.alu_imm(*op as u8, *s, *dst, *imm),
+            Inst::AluMem { op, s, dst, base, index, off } => {
+                debug_assert!(matches!(s, Size::D | Size::Q));
+                self.rmx(None, *s == Size::Q, &[(*op as u8) * 8 + 3], *dst, *base, *index, *off, false)
+            }
+            Inst::ImulMem { s, dst, base, index, off } => {
+                debug_assert!(matches!(s, Size::D | Size::Q));
+                self.rmx(None, *s == Size::Q, &[0x0f, 0xaf], *dst, *base, *index, *off, false)
+            }
+            Inst::AluToMem { op, s, src, base, index, off } => {
+                let (p, w) = Asm::size_prefix(*s);
+                let opc = (*op as u8) * 8 + if *s == Size::B { 0 } else { 1 };
+                self.rmx(p, w, &[opc], *src, *base, *index, *off, *s == Size::B)
+            }
+            Inst::AluImmToMem { op, s, imm, base, index, off } => {
+                let (p, w) = Asm::size_prefix(*s);
+                let ext = Reg::phys(*op as u8);
+                if *s == Size::B {
+                    self.rmx(None, false, &[0x80], ext, *base, *index, *off, false);
+                    self.b(*imm as u8);
+                } else if (-128..128).contains(imm) {
+                    self.rmx(p, w, &[0x83], ext, *base, *index, *off, false);
+                    self.b(*imm as i8 as u8);
+                } else {
+                    self.rmx(p, w, &[0x81], ext, *base, *index, *off, false);
+                    if *s == Size::W {
+                        self.code.extend_from_slice(&(*imm as i16).to_le_bytes());
+                    } else {
+                        self.d(*imm);
+                    }
+                }
+            }
             Inst::Cmp { s, a, b } => {
                 let (p, w) = Asm::size_prefix(*s);
                 let opc = if *s == Size::B { 0x38 } else { 0x39 };
@@ -3115,6 +3218,55 @@ mod tests {
         assert_eq!(store(Size::D, 300_000, RAX, 0), [0xc7, 0x40, 0x00, 0xe0, 0x93, 0x04, 0x00]);
         // mov r10d, 0, which keeps the flags (not `xor`)
         assert_eq!(one(Inst::MovImmKeepFlags { dst: r(R10), imm: 0 }), [0x41, 0xba, 0, 0, 0, 0]);
+    }
+
+    /// The operations of integers with an operand in memory, as clang's
+    /// assembler encodes them (with the displacement of 8 bits that this
+    /// encoder gives a base without an index, also of 0): `op reg, [mem]`,
+    /// `imul reg, [mem]`, `op [mem], reg` and `op [mem], imm` of every size.
+    #[test]
+    fn encodings_of_operations_on_memory() {
+        let r = Reg::phys;
+        let at = |base, index: Option<(u8, u8)>| (r(base), index.map(|(i, k)| (r(i), k)));
+        let alu_mem = |op, s, dst, (base, index), off| one(Inst::AluMem { op, s, dst: r(dst), base, index, off });
+        // add rax, [rcx + rdx * 8 + 16] / sub r9d, [r13] / and rsi, [rsp + 8]
+        // / cmp eax, [rbx + r12 * 4 - 4]
+        assert_eq!(alu_mem(Alu::Add, Size::Q, RAX, at(RCX, Some((RDX, 8))), 16), [0x48, 0x03, 0x44, 0xd1, 0x10]);
+        assert_eq!(alu_mem(Alu::Sub, Size::D, R9, at(R13, None), 0), [0x45, 0x2b, 0x4d, 0x00]);
+        assert_eq!(alu_mem(Alu::And, Size::Q, RSI, at(RSP, None), 8), [0x48, 0x23, 0x74, 0x24, 0x08]);
+        assert_eq!(alu_mem(Alu::Cmp, Size::D, RAX, at(RBX, Some((R12, 4))), -4), [0x42, 0x3b, 0x44, 0xa3, 0xfc]);
+        // imul r10, [rdi + 32] / imul ecx, [rax]
+        let (base, index) = at(RDI, None);
+        let inst = Inst::ImulMem { s: Size::Q, dst: r(R10), base, index, off: 32 };
+        assert_eq!(one(inst), [0x4c, 0x0f, 0xaf, 0x57, 0x20]);
+        let (base, index) = at(RAX, None);
+        assert_eq!(one(Inst::ImulMem { s: Size::D, dst: r(RCX), base, index, off: 0 }), [0x0f, 0xaf, 0x48, 0x00]);
+        let to_mem = |op, s, src, (base, index), off| one(Inst::AluToMem { op, s, src: r(src), base, index, off });
+        // add [r13 + rdx * 8], rsi / or [rbp - 8], r11d / xor [rax + 2], cx
+        // / sub [rdi + rsi], dl / add [rsi], sil / cmp [rax], rdi
+        assert_eq!(to_mem(Alu::Add, Size::Q, RSI, at(R13, Some((RDX, 8))), 0), [0x49, 0x01, 0x74, 0xd5, 0x00]);
+        assert_eq!(to_mem(Alu::Or, Size::D, R11, at(RBP, None), -8), [0x44, 0x09, 0x5d, 0xf8]);
+        assert_eq!(to_mem(Alu::Xor, Size::W, RCX, at(RAX, None), 2), [0x66, 0x31, 0x48, 0x02]);
+        assert_eq!(to_mem(Alu::Sub, Size::B, RDX, at(RDI, Some((RSI, 1))), 0), [0x28, 0x14, 0x37]);
+        assert_eq!(to_mem(Alu::Add, Size::B, RSI, at(RSI, None), 0), [0x40, 0x00, 0x76, 0x00]);
+        assert_eq!(to_mem(Alu::Cmp, Size::Q, RDI, at(RAX, None), 0), [0x48, 0x39, 0x78, 0x00]);
+        let imm_to = |op, s, imm, (base, index), off| one(Inst::AluImmToMem { op, s, imm, base, index, off });
+        // add qword [rbx + 8], 5 / or dword [r12 + rcx * 4], 1000
+        // / and word [rax], -2 / sub word [rax], 1000 / xor byte [rdi + 3], 200
+        // / cmp dword [rsi + 4], 7 / cmp qword [rdi], 100000
+        assert_eq!(imm_to(Alu::Add, Size::Q, 5, at(RBX, None), 8), [0x48, 0x83, 0x43, 0x08, 0x05]);
+        assert_eq!(
+            imm_to(Alu::Or, Size::D, 1000, at(R12, Some((RCX, 4))), 0),
+            [0x41, 0x81, 0x0c, 0x8c, 0xe8, 0x03, 0x00, 0x00]
+        );
+        assert_eq!(imm_to(Alu::And, Size::W, -2, at(RAX, None), 0), [0x66, 0x83, 0x60, 0x00, 0xfe]);
+        assert_eq!(imm_to(Alu::Sub, Size::W, 1000, at(RAX, None), 0), [0x66, 0x81, 0x68, 0x00, 0xe8, 0x03]);
+        assert_eq!(imm_to(Alu::Xor, Size::B, 200, at(RDI, None), 3), [0x80, 0x77, 0x03, 0xc8]);
+        assert_eq!(imm_to(Alu::Cmp, Size::D, 7, at(RSI, None), 4), [0x83, 0x7e, 0x04, 0x07]);
+        assert_eq!(
+            imm_to(Alu::Cmp, Size::Q, 100_000, at(RDI, None), 0),
+            [0x48, 0x81, 0x7f, 0x00, 0xa0, 0x86, 0x01, 0x00]
+        );
     }
 
     /// Loads and stores at `[base + index * scale + off]`, as GNU as encodes

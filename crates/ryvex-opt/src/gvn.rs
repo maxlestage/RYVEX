@@ -11,7 +11,9 @@
 //! block alone (they start with what it knew at its end): a load from the
 //! same root, offset and type ([`crate::alias`]) as an earlier load or store,
 //! with nothing in between that may write those bytes, reads what that one
-//! read or wrote. A narrower integer load inside the bytes of an earlier
+//! read or wrote; a store that carries a [`ryvex_ir::TypeTag`] keeps what is
+//! known of the accesses its tag keeps apart from it, wherever they are. A
+//! narrower integer load inside the bytes of an earlier
 //! integer access reads a part of its value (`trunc (lshr x, 8 * k)`, where
 //! `k` counts the bytes of the value below the part: the bytes before it in
 //! memory on a little-endian target, those after it on a big-endian one, so
@@ -37,7 +39,7 @@ mod joins;
 use crate::alias::{Analysis, Pts, Root};
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, Function, ICond, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, Function, ICond, Inst, Type, TypeTag, UnOp, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A computation, as compared by value numbering.
@@ -124,11 +126,16 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
 /// another may still reach it.
 const WIDEST: i64 = 32;
 
+/// What an access of memory read or wrote: its type, the value, the tag of
+/// the access.
+type Known = (Type, Value, TypeTag);
+
 /// The memory known at a point of a block: for each root of an address
-/// ([`Analysis::root`]), by offset, the types read or written there and the
-/// value they hold. A store forgets what it may overwrite: the accesses of
-/// its root whose bytes it touches, and everything known of the other roots
-/// the alias analysis cannot keep apart from it. A call (or a system call)
+/// ([`Analysis::root`]), by offset, the types read or written there, the
+/// value they hold and the tag of the access that read or wrote it. A store
+/// forgets what it may overwrite: the accesses of its root whose bytes it
+/// touches, and what is known of the other roots the alias analysis cannot
+/// keep apart from it, but the accesses its tag keeps apart from it. A call (or a system call)
 /// forgets what it may reach: the memory of objects that escaped, of
 /// unknown memory, and of the objects its arguments point into. The roots
 /// known are listed by the objects they may point into, so that neither
@@ -136,7 +143,7 @@ const WIDEST: i64 = 32;
 /// each access.
 #[derive(Clone, Default)]
 struct Memory {
-    known: HashMap<Root, BTreeMap<i64, Vec<(Type, Value)>>>,
+    known: HashMap<Root, BTreeMap<i64, Vec<Known>>>,
     /// The roots known, by the objects they may point into.
     by_object: HashMap<u32, HashSet<Root>>,
     /// The roots known that may point into memory the function does not
@@ -152,7 +159,7 @@ impl Memory {
     /// What an access of `ty` at `r + o` reads, when it is known.
     fn get(&self, r: &Root, o: i64, ty: Type) -> Option<Value> {
         let at = self.known.get(r)?.get(&o)?;
-        at.iter().find(|&&(t, _)| t == ty).map(|&(_, x)| x)
+        at.iter().find(|&&(t, ..)| t == ty).map(|&(_, x, _)| x)
     }
 
     /// The accesses known at `r` from offsets `lo` to `hi` (included), as
@@ -162,11 +169,12 @@ impl Memory {
             .get(r)
             .into_iter()
             .flat_map(move |m| m.range(lo..=hi))
-            .flat_map(|(&o, at)| at.iter().map(move |&(t, x)| (o, t, x)))
+            .flat_map(|(&o, at)| at.iter().map(move |&(t, x, _)| (o, t, x)))
     }
 
-    /// Records that `r + o` holds `x`, of `ty`, which is not known there yet.
-    fn insert(&mut self, an: &Analysis, r: &Root, o: i64, ty: Type, x: Value) {
+    /// Records that `r + o` holds `x`, of `ty`, which is not known there yet,
+    /// as an access with `tag` read or wrote it.
+    fn insert(&mut self, an: &Analysis, r: &Root, o: i64, ty: Type, x: Value, tag: TypeTag) {
         if !self.known.contains_key(r) {
             let p = an.root_pts(r);
             for &obj in p.objects() {
@@ -182,7 +190,7 @@ impl Memory {
                 self.escaped.insert(r.clone());
             }
         }
-        self.known.entry(r.clone()).or_default().entry(o).or_default().push((ty, x));
+        self.known.entry(r.clone()).or_default().entry(o).or_default().push((ty, x, tag));
     }
 
     /// Forgets everything known of a root.
@@ -201,21 +209,45 @@ impl Memory {
         self.escaped.remove(r);
     }
 
-    /// Forgets every root of a list but `keep`.
-    fn forget_all<'a>(&mut self, an: &Analysis, roots: impl IntoIterator<Item = &'a Root>, keep: Option<&Root>) {
-        let roots: Vec<Root> = roots.into_iter().filter(|&r| Some(r) != keep).cloned().collect();
-        for r in &roots {
+    /// Forgets what is known of a root that an access with `tag` may have
+    /// written: all of it without a tag.
+    fn forget_written(&mut self, an: &Analysis, r: &Root, tag: TypeTag) {
+        if tag.is_none() {
+            return self.forget(an, r);
+        }
+        let Some(m) = self.known.get_mut(r) else { return };
+        m.retain(|_, at| {
+            at.retain(|&(.., t)| !t.may_alias(tag));
+            !at.is_empty()
+        });
+        if m.is_empty() {
             self.forget(an, r);
         }
     }
 
-    /// Forgets the roots that memory at `p` may be: those of its objects,
-    /// those of unknown memory, and those of escaped objects when `p` may
-    /// be unknown memory, but `keep`.
-    fn forget_reached(&mut self, an: &Analysis, p: &Pts, keep: Option<&Root>) {
+    /// Forgets what an access with `tag` may have written of every root of
+    /// a list but `keep`.
+    fn forget_all<'a>(
+        &mut self,
+        an: &Analysis,
+        roots: impl IntoIterator<Item = &'a Root>,
+        keep: Option<&Root>,
+        tag: TypeTag,
+    ) {
+        let roots: Vec<Root> = roots.into_iter().filter(|&r| Some(r) != keep).cloned().collect();
+        for r in &roots {
+            self.forget_written(an, r, tag);
+        }
+    }
+
+    /// Forgets what an access with `tag` may have written of the roots that
+    /// memory at `p` may be: those of its objects, those of unknown memory,
+    /// and those of escaped objects when `p` may be unknown memory, but
+    /// `keep`.
+    fn forget_reached(&mut self, an: &Analysis, p: &Pts, keep: Option<&Root>, tag: TypeTag) {
         if p.is_any() {
             let all: Vec<Root> = self.known.keys().cloned().collect();
-            self.forget_all(an, &all, keep);
+            self.forget_all(an, &all, keep, tag);
             return;
         }
         let mut gone: Vec<Root> = self.any.iter().cloned().collect();
@@ -228,34 +260,34 @@ impl Memory {
         } else if an.has_escaped(p) {
             gone.extend(self.unknown.iter().cloned());
         }
-        self.forget_all(an, &gone, keep);
+        self.forget_all(an, &gone, keep, tag);
     }
 
-    /// Forgets what a store of `ty` at `r + o` may overwrite.
-    fn store(&mut self, an: &Analysis, r: &Root, o: i64, ty: Type) {
+    /// Forgets what a store of `ty` at `r + o`, with `tag`, may overwrite.
+    fn store(&mut self, an: &Analysis, r: &Root, o: i64, ty: Type, tag: TypeTag) {
         let end = o + ty.bytes() as i64;
         if let Some(m) = self.known.get_mut(r) {
             let offsets: Vec<i64> = m.range(o - WIDEST + 1..end).map(|(&xo, _)| xo).collect();
             for xo in offsets {
                 let at = m.get_mut(&xo).expect("an offset known");
-                at.retain(|&(xt, _)| !(o < xo + xt.bytes() as i64 && xo < end));
+                at.retain(|&(xt, ..)| !(o < xo + xt.bytes() as i64 && xo < end));
                 if at.is_empty() {
                     m.remove(&xo);
                 }
             }
         }
-        self.forget_reached(an, &an.root_pts(r), Some(r));
+        self.forget_reached(an, &an.root_pts(r), Some(r), tag);
     }
 
     /// Forgets what a call of these arguments may write.
     fn call(&mut self, an: &Analysis, args: &[Value]) {
         let gone: Vec<Root> = self.any.iter().chain(&self.unknown).chain(&self.escaped).cloned().collect();
-        self.forget_all(an, &gone, None);
+        self.forget_all(an, &gone, None, TypeTag::NONE);
         for &a in args {
             let p = an.pts(a);
             // An argument that names no object reaches none.
             if !p.objects().is_empty() || p.is_any() {
-                self.forget_reached(an, &p, None);
+                self.forget_reached(an, &p, None, TypeTag::NONE);
             }
         }
     }
@@ -425,20 +457,21 @@ pub fn run_for(f: &mut Function, layout: impl Into<DataLayout>) -> bool {
                             continue;
                         }
                     }
-                    memory.insert(&an, &r, o, ty, v);
+                    memory.insert(&an, &r, o, ty, v, f.tag(v));
                     continue;
                 }
                 Inst::Store(x, a, o) => {
                     let ty = f.value_type(x);
+                    let tag = f.tag(v);
                     match Analysis::location(f, a, o as i64) {
                         (r, Some(o)) => {
-                            memory.store(&an, &r, o, ty);
-                            memory.insert(&an, &r, o, ty, x);
+                            memory.store(&an, &r, o, ty, tag);
+                            memory.insert(&an, &r, o, ty, x, tag);
                         }
                         // Anywhere in its root.
                         (r, None) => {
-                            memory.forget(&an, &r);
-                            memory.forget_reached(&an, &an.root_pts(&r), None);
+                            memory.forget_written(&an, &r, tag);
+                            memory.forget_reached(&an, &an.root_pts(&r), None, tag);
                         }
                     }
                     continue;

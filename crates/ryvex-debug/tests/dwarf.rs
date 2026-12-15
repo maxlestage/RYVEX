@@ -294,7 +294,8 @@ fn every_backend_maps_its_code() {
             for b in &f.blocks {
                 for &v in &b.insts {
                     let free = matches!(f.inst(v), ryvex_ir::Inst::Phi(_) | ryvex_ir::Inst::Param(_));
-                    assert!(free || marked(v) || name_fuses(f, v), "{name}: @{} {v:?}", f.name);
+                    let fused = name_fuses(f, v) || name == "x86-64" && x86_64_fuses(f, v);
+                    assert!(free || marked(v) || fused, "{name}: @{} {v:?}", f.name);
                 }
             }
             // The places of the values are inside the code.
@@ -321,6 +322,47 @@ fn every_backend_maps_its_code() {
 fn name_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
     f.blocks.iter().any(|b| matches!(b.term, ryvex_ir::Term::Br(c, ..) if c == v))
         && matches!(f.inst(v), ryvex_ir::Inst::Icmp(..))
+}
+
+/// On x86-64, instructions whose code is in the instruction that reads
+/// them, which have no mark of their own: a load read once (`add rax,
+/// [mem]`, `addsd xmm0, [mem]`, `add [mem], rax` with the store of its
+/// operation), an operation of integers only stored where it read
+/// (`add [mem], rax`), and an address read only by loads and stores, or
+/// made a `ptr` for them (`[rbx + rcx * 8]`).
+fn x86_64_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
+    use ryvex_ir::{BinOp, CastOp, Inst};
+    let users: Vec<Value> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .copied()
+        .filter(|&u| {
+            let mut reads = false;
+            f.inst(u).for_each_arg(|x| reads |= x == v);
+            reads
+        })
+        .collect();
+    fn address_only(f: &ryvex_ir::Function, v: Value, users: &[Value]) -> bool {
+        users.iter().all(|&u| match *f.inst(u) {
+            Inst::Load(a, _) => a == v,
+            Inst::Store(x, a, _) => a == v && x != v,
+            Inst::Cast(CastOp::Bitcast, _) => f.blocks.iter().flat_map(|b| &b.insts).all(|&w| {
+                let mut reads = false;
+                f.inst(w).for_each_arg(|x| reads |= x == u);
+                !reads || matches!(*f.inst(w), Inst::Load(a, _) | Inst::Store(_, a, _) if a == u)
+            }),
+            _ => false,
+        })
+    }
+    match *f.inst(v) {
+        Inst::Load(..) => users.len() == 1,
+        Inst::Bin(BinOp::Add, ..) | Inst::Cast(CastOp::Bitcast, _) if address_only(f, v, &users) => true,
+        Inst::Bin(BinOp::Add | BinOp::Sub | BinOp::And | BinOp::Or | BinOp::Xor, ..) => {
+            matches!(users[..], [u] if matches!(*f.inst(u), Inst::Store(x, ..) if x == v))
+        }
+        _ => false,
+    }
 }
 
 /// The lines of the sample in its executable, and the executable still runs.
