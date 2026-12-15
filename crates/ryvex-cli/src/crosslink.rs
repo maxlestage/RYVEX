@@ -168,6 +168,9 @@ fn request(inputs: &[OsString]) -> Request {
             Some("-nostartfiles") => r.start_files = false,
             Some("-nodefaultlibs") => r.libraries = false,
             Some("-static-libgcc") => r.static_libgcc = true,
+            // The C++ library, which C does not link (the toolchain file of
+            // the NDK passes it to every link).
+            Some("-static-libstdc++") => {}
             Some("-rdynamic") => r.args.push("--export-dynamic".into()),
             Some("-pthread") => r.args.push("-lpthread".into()),
             Some("-Xlinker") => r.args.extend(inputs.next().cloned()),
@@ -448,11 +451,19 @@ mod tests {
 
     #[test]
     fn the_options_of_a_compiler_for_its_linker() {
-        let args: Vec<OsString> =
-            ["a.o", "-Wl,--gc-sections,-z,now", "-Xlinker", "-Map=m", "-rdynamic", "-lz", "-static"]
-                .iter()
-                .map(OsString::from)
-                .collect();
+        let args: Vec<OsString> = [
+            "a.o",
+            "-Wl,--gc-sections,-z,now",
+            "-Xlinker",
+            "-Map=m",
+            "-rdynamic",
+            "-lz",
+            "-static-libstdc++",
+            "-static",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
         let r = request(&args);
         let want = ["a.o", "--gc-sections", "-z", "now", "-Map=m", "--export-dynamic", "-lz"];
         assert_eq!(r.args, want.map(OsString::from));

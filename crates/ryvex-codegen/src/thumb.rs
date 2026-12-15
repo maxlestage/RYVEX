@@ -9,18 +9,20 @@
 //! ([`crate::CompiledFunction::is_thumb`]): the ELF writer gives the symbol
 //! of a Thumb function the value of its address plus 1 (the bit of Thumb
 //! of `STT_FUNC`), as assemblers do, and puts the mapping symbols `$t`
-//! (and `$a`, `$d` where an object has both kinds of code, or words of
-//! data among its instructions) that disassemblers read. Calls between the
-//! two sets go through `blx`, which the linker writes in the place of a
-//! `bl` (`R_ARM_THM_CALL`, `R_ARM_CALL`) when the function called is of the
-//! other set; returns and calls through registers interwork by the low bit
-//! of the address.
+//! and `$a` (and `$d` where words of data are among the instructions) that
+//! disassemblers and debuggers read, in every object of ARMv7, as clang
+//! does. Calls between the two sets go through `blx`, which the linker
+//! writes in the place of a `bl` (`R_ARM_THM_CALL`, `R_ARM_CALL`) when the
+//! function called is of the other set; returns and calls through
+//! registers interwork by the low bit of the address.
 //!
 //! Whether it is asked is per thread ([`with`], [`scoped`]), as the
 //! processor ([`crate::cpu`]) and the realignment of the stack
 //! ([`crate::realign`]) are. Off by default, as with clang (whose driver
-//! writes A32 for `armv7` and `armv7a-linux-androideabi` unless told
-//! `-mthumb`). The keys of the code kept between builds have it
+//! writes A32 for `armv7`, `thumbv7` and `armv7a-linux-androideabi`
+//! triples unless told `-mthumb`; the build systems of the NDK pass
+//! `-mthumb` for their default mode, thumb, and nothing for arm, which
+//! relies on that default). The keys of the code kept between builds have it
 //! ([`crate::reuse`], [`key`]); the backends but that of ARMv7 do not read
 //! it.
 

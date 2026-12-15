@@ -107,8 +107,12 @@ fn main() -> ExitCode {
     ryvex_cache::interrupt::install();
     let mut args: Vec<String> = std::env::args().collect();
     let argv0 = if args.is_empty() { String::new() } else { args.remove(0) };
-    // Named cc, gcc, clang or ryvex-cc (a link to this executable): the C
-    // compiler of a build.
+    // Named cc, gcc, clang or ryvex-cc (a link to this executable), or a
+    // target and one of those (armv7a-linux-androideabi21-clang): the C
+    // compiler of a build, for that target.
+    if let Some(target) = driver::target_of_name(&argv0) {
+        args.insert(0, format!("--target={target}"));
+    }
     let result = jobs_of_environment()
         .and_then(|()| if driver::invoked_as_cc(&argv0) { cc::command(args) } else { dispatch(args) });
     match result {

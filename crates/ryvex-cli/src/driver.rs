@@ -2,7 +2,9 @@
 //! Makefiles and configure scripts of C projects pass to `$CC`, so that
 //! `make CC="ryvex cc"` builds them, or `CC=cc` where `cc` is a link to the
 //! `ryvex` executable (named `cc`, `gcc`, `clang` or `ryvex-cc`, it is
-//! `ryvex cc`).
+//! `ryvex cc`; named as a cross compiler, `TRIPLE-clang`, `TRIPLE-gcc` or
+//! `TRIPLE-cc`, it is `ryvex cc --target=TRIPLE`, as clang reads its name:
+//! the NDK's `armv7a-linux-androideabi21-clang`...).
 //!
 //! Every option is honoured, or accepted where it changes nothing RYVEX
 //! does (the warnings, `-march=`...), or refused with its name: none is
@@ -38,7 +40,9 @@ pub const LINKING: &str = "RYVEX_CC_LINKING";
 
 pub const HELP: &str = "\
 The command line of GCC and clang (make CC=\"ryvex cc\", or a link named cc,
-gcc, clang or ryvex-cc to the ryvex executable):
+gcc, clang or ryvex-cc to the ryvex executable; a link named TRIPLE-clang,
+TRIPLE-gcc or TRIPLE-cc, as the NDK's armv7a-linux-androideabi21-clang, is
+ryvex cc --target=TRIPLE, as clang reads its name):
 
   -E, -c, -fsyntax-only   preprocess (to -o or the standard output), compile to an
                    object, check only; with none, link
@@ -59,6 +63,7 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    function in its frame (-O1 and above: the lines of the calls);
                    -g0 none; accepted with no effect on the other targets
   -w, -W..., -pedantic...  accepted: RYVEX gives errors, no warnings
+  -pipe, -Qunused-arguments, -no-integrated-as, -no-canonical-prefixes   accepted: no effect
   -fPIC, -fpic     position-independent code for a shared library (Linux on
                    x86-64, AArch64, RISC-V 64, LoongArch64, PowerPC64 LE and
                    s390x): what another module may define is reached through the
@@ -121,9 +126,11 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    __thumb__, __thumb2__ and __THUMBEL__ defined, as with clang) or in A32
                    (the default, as clang's driver has it, Android included); the last one
                    counts. A thumbv7 triple (--target=thumbv7a-linux-gnueabihf) is armv7,
-                   in A32 without -mthumb, as clang's driver reads it. Objects of both
-                   kinds, and of clang, link together (blx). Accepted with no effect on
-                   the other targets
+                   in A32 without -mthumb, as clang's driver reads it. The build systems of
+                   the NDK pass -mthumb (CMake's ANDROID_ARM_MODE and ndk-build's
+                   LOCAL_ARM_MODE are thumb by default) and nothing for arm, which is then
+                   the A32 of the triple. Objects of both kinds, and of clang, link
+                   together (blx). Accepted with no effect on the other targets
   -mtune=, -mcpu=  accepted: no effect
   -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
   --target=TRIPLE, -target TRIPLE, --sysroot=DIR
@@ -132,6 +139,7 @@ gcc, clang or ryvex-cc to the ryvex executable):
                    (ryvex cc --help lists the targets); for Android the sysroot is that of the NDK
                    (DIR/usr/include/TRIPLE and DIR/usr/include)
   -l LIB, -L DIR, -Wl,..., -Xlinker OPT, -static, -rdynamic, -pthread, -s, -u SYM,
+  -static-libgcc, -static-libstdc++ (C links no C++ library: ignored where RYVEX links),
   -T SCRIPT, -nostdlib, -nostartfiles, -nodefaultlibs, objects, archives
                    to the system C compiler, which links (CC unless it is RYVEX,
                    else cc, gcc or clang of the path; RYVEX_SYSTEM_CC chooses)
@@ -337,12 +345,33 @@ impl Line {
     }
 }
 
-/// Whether the program was started under the name of a C compiler (`cc`,
-/// `gcc`, `clang`, `ryvex-cc`): it is then `ryvex cc`.
-pub fn invoked_as_cc(argv0: &str) -> bool {
+/// The name the program was started under, without its directory and
+/// `.exe`.
+fn program_name(argv0: &str) -> &str {
     let name = Path::new(argv0).file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let name = name.strip_suffix(".exe").unwrap_or(name);
-    matches!(name, "cc" | "gcc" | "clang" | "ryvex-cc")
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+/// Whether the program was started under the name of a C compiler (`cc`,
+/// `gcc`, `clang`, `ryvex-cc`, or one of those after a target,
+/// [`target_of_name`]): it is then `ryvex cc`.
+pub fn invoked_as_cc(argv0: &str) -> bool {
+    matches!(program_name(argv0), "cc" | "gcc" | "clang" | "ryvex-cc") || target_of_name(argv0).is_some()
+}
+
+/// The target a name of a cross compiler says, as clang and GCC read their
+/// own: what comes before `-clang`, `-gcc` or `-cc`
+/// (`armv7a-linux-androideabi21-clang`, the names of the compilers of the
+/// NDK, which build systems and the NDK's guide for them use as the C
+/// compiler; `aarch64-linux-gnu-gcc`). The program is then `ryvex cc
+/// --target=TRIPLE`, which a `--target` of the command overrides. None for
+/// the other names (`ryvex-cc` included).
+pub fn target_of_name(argv0: &str) -> Option<&str> {
+    let name = program_name(argv0);
+    if name == "ryvex-cc" {
+        return None;
+    }
+    ["-clang", "-gcc", "-cc"].iter().find_map(|s| name.strip_suffix(s)).filter(|t| !t.is_empty())
 }
 
 /// Replaces each `@FILE` by the arguments written in FILE (separated by
@@ -699,7 +728,14 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
             "-dumpmachine" => line.query = Some(Query::DumpMachine),
             "-dumpversion" | "-dumpfullversion" => line.query = Some(Query::DumpVersion),
             "-h" | "--help" | "help" => line.help = true,
-            "-pipe" | "-pedantic" | "-pedantic-errors" | "-w" | "-W" | "-Qunused-arguments" | "-no-integrated-as" => {}
+            "-pipe"
+            | "-pedantic"
+            | "-pedantic-errors"
+            | "-w"
+            | "-W"
+            | "-Qunused-arguments"
+            | "-no-integrated-as"
+            | "-no-canonical-prefixes" => {}
             "-ansi" => standard = Some("c90".into()),
             "-P" => line.markers = false,
             "-dM" => line.dump_macros = true,
@@ -708,9 +744,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 o.define("_REENTRANT");
                 line.inputs.push(Input::Link(a));
             }
-            "-static" | "-rdynamic" | "-s" | "-nostdlib" | "-nostartfiles" | "-nodefaultlibs" | "-static-libgcc" => {
-                line.inputs.push(Input::Link(a))
-            }
+            "-static" | "-rdynamic" | "-s" | "-nostdlib" | "-nostartfiles" | "-nodefaultlibs" | "-static-libgcc"
+            | "-static-libstdc++" => line.inputs.push(Input::Link(a)),
             "-no-pie" | "-nopie" => line.output = Output::Executable,
             "-pie" => line.output = Output::Pie,
             "-shared" => line.output = Output::Shared,
@@ -1354,6 +1389,71 @@ mod tests {
         assert!(android.thumb);
         let x64 = parse(args(&["--target=x86_64-linux-gnu", "-mthumb", "-c", "a.c"])).unwrap();
         assert!(!x64.thumb);
+    }
+
+    /// Android's ARMv7 as clang 21 of the NDK has it: A32 for every
+    /// spelling of its triple (that of the NDK's guide, that of its CMake
+    /// toolchain file, a thumbv7 one, at every API level) unless the
+    /// command says -mthumb; the options the toolchain file of the NDK
+    /// passes (-mthumb by default, nothing for ANDROID_ARM_MODE=arm) are
+    /// read, the last of -mthumb and -marm counting.
+    #[test]
+    fn thumb_on_armv7_android_as_clang_and_the_ndk_have_it() {
+        let thumb = |list: &[&str]| {
+            let l = parse(args(&[list, &["-c", "a.c"][..]].concat())).unwrap();
+            assert!(l.opts.target().is_android(), "{list:?}");
+            assert_eq!(l.opts.defines.iter().any(|(k, _)| k == "__thumb__"), l.thumb, "{list:?}");
+            l.thumb
+        };
+        for triple in [
+            "armv7a-linux-androideabi21",
+            "armv7a-linux-androideabi35",
+            "armv7-none-linux-androideabi21",
+            "thumbv7a-linux-androideabi21",
+        ] {
+            let target = format!("--target={triple}");
+            assert!(!thumb(&[&target]), "{triple}");
+            assert!(thumb(&[&target, "-mthumb"]), "{triple}");
+            assert!(!thumb(&[&target, "-mthumb", "-marm"]), "{triple}");
+        }
+        // What the toolchain file of the NDK (android-legacy.toolchain.cmake,
+        // the default of r30) gives every compilation of armeabi-v7a.
+        let ndk = [
+            "--target=armv7-none-linux-androideabi21",
+            "-g",
+            "-DANDROID",
+            "-fdata-sections",
+            "-ffunction-sections",
+            "-funwind-tables",
+            "-fstack-protector-strong",
+            "-no-canonical-prefixes",
+            "-D_FORTIFY_SOURCE=2",
+            "-march=armv7-a",
+            "-Wformat",
+            "-Werror=format-security",
+            "-fPIE",
+        ];
+        assert!(!thumb(&ndk));
+        assert!(thumb(&[&ndk[..], &["-mthumb"]].concat()));
+    }
+
+    /// The names of cross compilers, as clang and GCC read theirs: the
+    /// target before -clang, -gcc or -cc, which --target overrides.
+    #[test]
+    fn the_target_of_the_name_of_a_cross_compiler() {
+        assert_eq!(target_of_name("/ndk/bin/armv7a-linux-androideabi21-clang"), Some("armv7a-linux-androideabi21"));
+        assert_eq!(target_of_name("aarch64-linux-gnu-gcc"), Some("aarch64-linux-gnu"));
+        assert_eq!(target_of_name("x86_64-linux-android29-cc.exe"), Some("x86_64-linux-android29"));
+        for name in ["ryvex-cc", "cc", "gcc", "clang", "ryvex", "-clang", "/usr/bin/clang-21"] {
+            assert_eq!(target_of_name(name), None, "{name}");
+        }
+        assert!(invoked_as_cc("armv7a-linux-androideabi21-clang"));
+        assert!(invoked_as_cc("/usr/local/bin/ryvex-cc") && !invoked_as_cc("ryvex"));
+        let line = parse(args(&["--target=armv7a-linux-androideabi21", "-mthumb", "-c", "a.c"])).unwrap();
+        assert_eq!(line.opts.target(), Target::android(Arch::Armv7, 21));
+        assert!(line.thumb);
+        let overridden = parse(args(&["--target=armv7a-linux-androideabi21", "--target=aarch64-linux-android29"]));
+        assert_eq!(overridden.unwrap().opts.target(), Target::android(Arch::Aarch64, 29));
     }
 
     /// What the option -O says the build optimizes for (the build

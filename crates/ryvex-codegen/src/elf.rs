@@ -926,12 +926,16 @@ pub fn write_object_with(obj: &Object, thread_locals: &HashSet<String>) -> Resul
         let (i, f) = f;
         add(&f.name, f.linkage, 1, func_at[i] | f.is_thumb(arch) as u64, f.code.len() as u64, 2);
     }
-    // The mapping symbols of ARM in an object with Thumb code: `$t` where
-    // the code of a Thumb function starts, `$a` where that of an A32 one
-    // does, `$d` where a word of data is among the instructions (an address
-    // of the GOT, of a thread-local variable), as assemblers put them for
-    // disassemblers. An object of A32 code alone has none, as before.
-    if obj.functions.iter().any(|f| f.is_thumb(arch)) {
+    // The mapping symbols of ARM: `$t` where the code of a Thumb function
+    // starts, `$a` where that of an A32 one does, `$d` where a word of data
+    // is among the instructions (an address of the GOT, of a thread-local
+    // variable), as assemblers put them in every object of ARM code (clang
+    // and GCC, A32 alone included). Disassemblers and debuggers read the set
+    // of the code from them: in an executable where an object of A32 code
+    // follows one of clang's, whose last mapping symbol may be `$d` (or
+    // `$t`, bionic's libc.a being mostly Thumb-2), code without them would
+    // read as data (or as Thumb).
+    if arch == Arch::Armv7 {
         for (i, f) in obj.functions.iter().enumerate() {
             let code = if f.is_thumb(arch) { "$t" } else { "$a" };
             add(code, Linkage::Local, 1, func_at[i], 0, 0);

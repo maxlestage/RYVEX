@@ -37,7 +37,14 @@
 //! - the stack realigned on i686 (`-mstackrealign`): `abi/stack_realign.c`,
 //!   whose caller by the clang of the NDK leaves the stack aligned to 4
 //!   only, runs with it and crashes without it, and the programs above,
-//!   compiled with it, print what they print by clang.
+//!   compiled with it, print what they print by clang;
+//! - the instruction set of ARMv7: A32 when none is asked, as the clang of
+//!   the NDK writes it for `armv7a-linux-androideabiNN` (the build systems
+//!   of the NDK pass `-mthumb` themselves), Thumb-2 with `-mthumb`, with the
+//!   build attributes of clang's; and the calls between the two sets
+//!   (`android/interworking.c`: `blx`, the veneers of ld.lld, pointers to
+//!   functions with bit 0, `qsort` of bionic), ryvex-c's code in one and
+//!   clang's in the other, each way, run under qemu-arm.
 //!
 //! The tests are skipped, with a message, when no NDK is named (none of
 //! the three variables is set). When one is named but cannot be used (no
@@ -591,6 +598,210 @@ fn ryvex_c_and_the_ndk_call_each_other_on_armv7_android_in_thumb() {
 #[test]
 fn ryvex_c_and_the_ndk_call_each_other_on_i686_android() {
     calling_convention(Arch::I686);
+}
+
+impl Android {
+    /// The value of each symbol of a function of an object or executable,
+    /// by `llvm-readelf -sW`: bit 0 set for one of Thumb code.
+    fn functions(&self, file: &Path) -> std::collections::BTreeMap<String, u64> {
+        let listing = self.readelf(&["-sW"], file);
+        listing
+            .lines()
+            .filter_map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                (w.len() == 8 && w[3] == "FUNC").then(|| (w[7].to_string(), u64::from_str_radix(w[1], 16).unwrap()))
+            })
+            .collect()
+    }
+
+    /// Whether the function `name` of a file is of Thumb code (bit 0 of its
+    /// symbol).
+    fn is_thumb(&self, file: &Path, name: &str) -> bool {
+        let functions = self.functions(file);
+        let value = functions.get(name).unwrap_or_else(|| panic!("{}: no function {name}", file.display()));
+        value & 1 == 1
+    }
+
+    /// The descriptions of `Tag_ARM_ISA_use` and `Tag_THUMB_ISA_use` in the
+    /// build attributes of an object (`llvm-readelf -A`).
+    fn isa_attributes(&self, file: &Path) -> Vec<String> {
+        let listing = self.readelf(&["-A"], file);
+        let lines: Vec<&str> = listing.lines().map(str::trim).collect();
+        let mut out = vec![];
+        for (i, l) in lines.iter().enumerate() {
+            if let Some(tag) = l.strip_prefix("TagName: ").filter(|t| t.ends_with("ISA_use")) {
+                let description = lines[i + 1..].iter().find_map(|l| l.strip_prefix("Description: ")).unwrap_or("");
+                out.push(format!("{tag}: {description}"));
+            }
+        }
+        out
+    }
+
+    /// The instructions of a function of an executable, by `llvm-objdump
+    /// -d` (which reads the sets from the mapping symbols `$a` and `$t`).
+    fn instructions(&self, exe: &Path, name: &str) -> Vec<String> {
+        let out = Command::new(self.ndk.toolchain.join("bin/llvm-objdump"))
+            .args(["-d", "--no-show-raw-insn"])
+            .arg(exe)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "llvm-objdump {}: {}", exe.display(), String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        let start = format!("<{name}>:");
+        text.lines()
+            .skip_while(|l| !l.ends_with(&start))
+            .skip(1)
+            .take_while(|l| !l.trim().is_empty())
+            .map(|l| l.split_once(':').map_or(l, |(_, i)| i).trim().to_string())
+            .collect()
+    }
+}
+
+/// The instruction set of ARMv7 Android when the command names none, as
+/// clang 21 of the NDK has it: A32 (the symbols of functions even, `$a`, no
+/// `__thumb__`), for each spelling of the triple (that of the NDK's guide,
+/// `armv7-none-linux-androideabi` of its CMake toolchain file, and
+/// `thumbv7a-`) and at the oldest and the latest API levels of the NDK;
+/// `-mthumb` makes Thumb-2, the last of `-marm` and `-mthumb` counting.
+/// ryvex-c's code is A32 unless Thumb-2 is asked ([`ryvex_codegen::thumb`],
+/// `-mthumb` of `ryvex cc`), Thumb-2 when it is, with the build attributes
+/// of the instruction sets (`Tag_ARM_ISA_use`, `Tag_THUMB_ISA_use`) of
+/// clang's in both.
+#[test]
+fn the_instruction_set_of_armv7_android_is_clang_s_by_default() {
+    let Some(a) = Android::find(Arch::Armv7) else { return };
+    let dir = TempDir::new("default-isa-armv7");
+    let path = dir.path("isa.c");
+    std::fs::write(&path, "int f(int x) { return x * 3 + 1; }\n#ifdef __thumb__\nint thumb_macro;\n#endif\n").unwrap();
+    let levels = a.ndk.api_levels();
+    let (oldest, latest) = (levels[0], levels[levels.len() - 1]);
+    let clang = |triple: &str, flags: &[&str], name: &str| {
+        let o = dir.path(name);
+        let out = Command::new(a.ndk.clang())
+            .arg(format!("--target={triple}"))
+            .args(flags)
+            .args(["-O2", "-c"])
+            .arg(&path)
+            .arg("-o")
+            .arg(&o)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "clang --target={triple} {flags:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let thumb = a.is_thumb(&o, "f");
+        let symbols = a.readelf(&["-sW"], &o);
+        assert_eq!(symbols.contains(" thumb_macro"), thumb, "{triple} {flags:?}: __thumb__");
+        assert_eq!(symbols.contains(" $t"), thumb, "{triple} {flags:?}: $t");
+        (thumb, a.isa_attributes(&o))
+    };
+    let mut attributes = None;
+    for triple in [
+        format!("armv7a-linux-androideabi{oldest}"),
+        format!("armv7a-linux-androideabi{latest}"),
+        format!("armv7-none-linux-androideabi{oldest}"),
+        format!("thumbv7a-linux-androideabi{oldest}"),
+    ] {
+        for (flags, wanted) in [
+            (&[][..], false),
+            (&["-marm"][..], false),
+            (&["-mthumb"][..], true),
+            (&["-mthumb", "-marm"][..], false),
+            (&["-marm", "-mthumb"][..], true),
+        ] {
+            let (thumb, isa) = clang(&triple, flags, "clang.o");
+            assert_eq!(thumb, wanted, "clang --target={triple} {flags:?}");
+            assert_eq!(*attributes.get_or_insert(isa.clone()), isa, "clang --target={triple} {flags:?}");
+        }
+    }
+    let attributes = attributes.unwrap();
+    assert_eq!(attributes, ["ARM_ISA_use: Permitted", "THUMB_ISA_use: Thumb-2"]);
+    for thumb in [false, true] {
+        let object = ryvex_codegen::thumb::with(thumb, || a.by_ryvex(&path, Level::O2, &[])).unwrap();
+        let o = dir.path("ryvex.o");
+        std::fs::write(&o, &object).unwrap();
+        assert_eq!(a.is_thumb(&o, "f"), thumb, "ryvex-c, Thumb-2 asked: {thumb}");
+        assert_eq!(a.isa_attributes(&o), attributes, "ryvex-c, Thumb-2 asked: {thumb}");
+    }
+    assert!(!ryvex_codegen::thumb::current(), "A32 unless asked");
+    eprintln!(
+        "{}: A32 by default as for clang of the NDK (API levels {oldest} and {latest}, three spellings of the \
+         triple), Thumb-2 with -mthumb; {}",
+        a.name(),
+        attributes.join(", ")
+    );
+}
+
+/// Calls between A32 and Thumb-2 on ARMv7 Android: the two sides of
+/// `android/interworking.c` (calls both ways, tail calls, pointers to
+/// functions in data and in code, compared across the sides and given to
+/// `qsort` and `bsearch` of bionic, whose libc.a has functions of both
+/// sets, 64-bit and `double` returns, variadic calls, recursion through the
+/// two sides), each by either compiler, ryvex-c in A32 with clang in
+/// Thumb-2 and the reverse, then each in the set of the other, at -O0 and
+/// -O2, linked statically with bionic by the ld.lld of the NDK and run.
+/// Then, in the executables of ryvex-c's side A (-O2) with clang's side B
+/// and the reverse: the symbols have bit 0 of the set of their compiler,
+/// and where the sets differ the calls of each side to the other are `blx`
+/// (the linker's, from `bl`) and clang's tail calls to the other side go
+/// through a veneer of the linker; where they are the same, `bl`.
+#[test]
+fn calls_between_a32_and_thumb_on_armv7_android() {
+    let Some(mut a) = Android::find(Arch::Armv7) else { return };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/android/interworking.c");
+    let dir = TempDir::new("interworking-armv7");
+    let mut runs = 0;
+    for (ryvex, clang) in [(false, true), (true, false), (true, true), (false, false)] {
+        a.flags = if clang { &["-mthumb"] } else { &["-marm"] };
+        let set = |thumb: bool| if thumb { "Thumb-2" } else { "A32" };
+        let lines = ryvex_codegen::thumb::with(ryvex, || both_ways(&a, &path, None, 20));
+        let by_ryvex: Vec<Vec<u8>> = [&["SIDE_A"][..], &[]]
+            .iter()
+            .map(|d| ryvex_codegen::thumb::with(ryvex, || a.by_ryvex(&path, Level::O2, d)).unwrap())
+            .collect();
+        let by_clang: Vec<Vec<u8>> = [&["SIDE_A"][..], &[]].iter().map(|d| a.by_clang(&path, d, &dir)).collect();
+        for (name, side_a, side_b, a_thumb, b_thumb) in [
+            ("ryvex-clang", &by_ryvex[0], &by_clang[1], ryvex, clang),
+            ("clang-ryvex", &by_clang[0], &by_ryvex[1], clang, ryvex),
+        ] {
+            let what = format!("{}: side A in {} by {name}", a.name(), set(a_thumb));
+            let (out, status) =
+                a.run_objects(&[side_a.as_slice(), side_b.as_slice()], &dir, name).unwrap_or_else(|e| panic!("{e}"));
+            assert!(status == 0 && out.contains("tail: 112\n") && out.contains("same: 1 1 1 1\n"), "{what}: {out}");
+            let exe = dir.path(name);
+            for (function, thumb) in [("a_twice", a_thumb), ("a_recurse", a_thumb), ("b_leaf", b_thumb)] {
+                assert_eq!(a.is_thumb(&exe, function), thumb, "{what}: {function}");
+            }
+            let calls = |from: &str, to: &str| {
+                let target = format!("<{to}>");
+                let listing = a.instructions(&exe, from);
+                let call = listing.iter().find(|i| i.starts_with("bl") && i.contains(&target));
+                call.unwrap_or_else(|| panic!("{what}: no call of {to} in {from}: {listing:?}")).clone()
+            };
+            let call = if a_thumb == b_thumb { "bl\t" } else { "blx\t" };
+            for (from, to) in [("a_recurse", "b_recurse"), ("b_recurse", "a_recurse")] {
+                let found = calls(from, to);
+                assert!(found.starts_with(call), "{what}: {from} calls {to} by {found}");
+            }
+            // clang's tail calls to the other side: a_tail (side A) and
+            // b_compare_down (side B), a `b` of the linker's veneer where
+            // the sets differ.
+            let (from, to) = if name == "clang-ryvex" { ("a_tail", "b_leaf") } else { ("b_compare_down", "a_compare") };
+            let listing = a.instructions(&exe, from);
+            let (direct, veneer) = (format!("<{to}>"), format!("Thunk_{to}>"));
+            let branch = listing
+                .iter()
+                .find(|i| i.starts_with('b') && !i.starts_with("bl") && (i.contains(&direct) || i.contains(&veneer)));
+            let branch = branch.unwrap_or_else(|| panic!("{what}: no tail call in {from}: {listing:?}"));
+            assert_eq!(branch.contains(&veneer), a_thumb != b_thumb, "{what}: {from}: {branch}");
+            runs += 1;
+        }
+        eprintln!(
+            "{}: ryvex-c in {}, clang in {}: {lines} lines alike each way at -O0 and -O2",
+            a.name(),
+            set(ryvex),
+            set(clang)
+        );
+    }
+    eprintln!("{}: {runs} executables of both sets checked for blx, bl and veneers", a.name());
 }
 
 /// `_Thread_local` between the two compilers, at the oldest API level
