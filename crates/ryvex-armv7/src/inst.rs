@@ -843,6 +843,11 @@ struct Fixup {
     /// 6 for a conditional branch over a `b.w` ([`Asm::shortened`]).
     cond: Cond,
     size: u8,
+    /// Thumb-2: the low register a `cmp` with 0 before the branch reads
+    /// (on `eq` or `ne`): the two are a `cbz` or a `cbnz` of 2 bytes where
+    /// the block is ahead and near, else the `cmp` of 2 bytes and the
+    /// branch, counted in `size`.
+    zero: Option<u8>,
 }
 
 pub struct Asm {
@@ -1063,7 +1068,7 @@ impl Asm {
 
     /// `b` to a block, its offset written by [`Asm::finish`].
     fn branch_to(&mut self, cond: Cond, target: usize) {
-        self.fixups.push(Fixup { at: self.code.len(), target, cond, size: 4 });
+        self.fixups.push(Fixup { at: self.code.len(), target, cond, size: 4, zero: None });
         self.word(cond.bits() | 0x0a00_0000);
     }
 

@@ -295,6 +295,8 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     let _frame = ryvex_codegen::frame_pointer::scoped(line.keeps_frame_pointer());
     // Thumb-2 for ARMv7 (-mthumb).
     let _thumb = ryvex_codegen::thumb::scoped(line.thumb);
+    // What the build optimizes for, in the build attributes of ARMv7.
+    let _goal = ryvex_codegen::opt_goal::scoped(Some(line.opt_goal));
     let last = sources.len() - 1;
     // The objects of the C files of a program the system links.
     let mut objects = vec![];

@@ -9,7 +9,8 @@
 //! - `O0` changes nothing;
 //! - `O1` reads loads from read-only data as constants ([`constload`]), then
 //!   runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
-//!   [`fold`], [`dce`];
+//!   [`fold`], [`narrow`] (the `i64` arithmetic of which only 32 bits are
+//!   read, in 32 bits), [`dce`];
 //! - `O2` adds [`sccp`], [`unroll`], [`gvn`], [`licm`], [`bounds`] (the comparisons, bounds
 //!   checks among them, that the way into a block already decides), [`rotate`] last, then [`constload`],
 //!   [`inline`] and [`globaldce`] over the module, and repeats the whole until nothing
@@ -82,6 +83,7 @@ pub mod inline;
 pub mod licm;
 pub mod mem2reg;
 pub mod memops;
+pub mod narrow;
 pub mod parallel;
 pub mod pipeline;
 pub mod rotate;
@@ -116,6 +118,7 @@ pub type Pass = (&'static str, fn(&mut Function) -> bool);
 pub const FUNCTION_PASSES: &[Pass] = &[
     ("simplify_cfg", simplify_cfg::run),
     ("fold", fold::run),
+    ("narrow", narrow::run),
     ("sccp", sccp::run),
     ("dce", dce::run),
     ("mem2reg", mem2reg::run),
@@ -135,6 +138,7 @@ const O1_PASSES: &[Pass] = &[
     ("sroa", sroa::run),
     ("mem2reg", mem2reg::run),
     ("fold", fold::run),
+    ("narrow", narrow::run),
     ("dce", dce::run),
     ("simplify_cfg", simplify_cfg::run),
 ];
@@ -152,6 +156,7 @@ const O2_PASSES: &[Pass] = &[
     ("licm", licm::run),
     ("bounds", bounds::run),
     ("fold", fold::run),
+    ("narrow", narrow::run),
     ("dce", dce::run),
     ("simplify_cfg", simplify_cfg::run),
     ("rotate", rotate::run),
@@ -197,6 +202,7 @@ fn narrow(name: &str, order: ByteOrder) -> Option<fn(&mut Function) -> bool> {
     Some(match name {
         "simplify_cfg" => narrow!(simplify_cfg::run),
         "fold" => narrow!(fold::run),
+        "narrow" => narrow!(narrow::run),
         "sccp" => narrow!(sccp::run),
         "dce" => narrow!(dce::run),
         "mem2reg" => narrow!(mem2reg::run),

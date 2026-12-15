@@ -255,6 +255,10 @@ pub struct Line {
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
     /// `thumbv7...` does not ask for it, as clang's driver has it.
     pub thumb: bool,
+    /// What the option `-O...` (the last one) says the build optimizes for,
+    /// as clang records it in the build attributes of ARMv7
+    /// ([`ryvex_codegen::opt_goal`]): the best debugging without one.
+    pub opt_goal: ryvex_codegen::opt_goal::Goal,
     /// Windows with the conventions of MinGW-w64 (`--target
     /// x86_64-w64-mingw32`, `x86_64-pc-windows-gnu`, or `--mingw`): the
     /// programs are linked with its run-time.
@@ -652,6 +656,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         stack_realign: false,
         frame_pointer: None,
         thumb: false,
+        opt_goal: ryvex_codegen::opt_goal::Goal::BestDebugging,
         mingw: false,
         mingw_root: None,
     };
@@ -776,7 +781,9 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                     "2" | "3" | "s" | "z" | "fast" => ryvex_opt::Level::O2,
                     n if n.parse::<u32>().is_ok() => ryvex_opt::Level::O2,
                     _ => return Err(format!("unknown option {a}")),
-                }
+                };
+                line.opt_goal =
+                    ryvex_codegen::opt_goal::Goal::of_option(&a[2..]).ok_or(format!("unknown option {a}"))?;
             }
             "-g0"
             | "-ggdb0"
@@ -1320,6 +1327,24 @@ mod tests {
         assert!(android.thumb);
         let x64 = parse(args(&["--target=x86_64-linux-gnu", "-mthumb", "-c", "a.c"])).unwrap();
         assert!(!x64.thumb);
+    }
+
+    /// What the option -O says the build optimizes for (the build
+    /// attributes of ARMv7): the last one, the best debugging without one,
+    /// the level of RYVEX aside (-Os is its -O2, with the goal of size).
+    #[test]
+    fn the_goal_of_the_option_o() {
+        use ryvex_codegen::opt_goal::Goal;
+        let goal = |more: &[&str]| {
+            let l = parse(args(&[&["--target=armv7a-linux-gnueabihf", "-c", "a.c"][..], more].concat())).unwrap();
+            (l.opt_goal, l.opts.opt)
+        };
+        assert_eq!(goal(&[]), (Goal::BestDebugging, ryvex_opt::Level::O0));
+        assert_eq!(goal(&["-O2"]), (Goal::Speed, ryvex_opt::Level::O2));
+        assert_eq!(goal(&["-Og"]), (Goal::Speed, ryvex_opt::Level::O1));
+        assert_eq!(goal(&["-O3"]), (Goal::AggressiveSpeed, ryvex_opt::Level::O2));
+        assert_eq!(goal(&["-O2", "-Os"]), (Goal::Size, ryvex_opt::Level::O2));
+        assert_eq!(goal(&["-Oz", "-O0"]), (Goal::BestDebugging, ryvex_opt::Level::O0));
     }
 
     /// `-mstackrealign` for i686 (and -m32), the last of it and

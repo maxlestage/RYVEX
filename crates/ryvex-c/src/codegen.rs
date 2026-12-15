@@ -799,11 +799,22 @@ impl<'a> FnGen<'a> {
         self.push(Inst::Cast(op, v), Some(to))
     }
 
-    /// Changes the width of an integer.
+    /// Changes the width of an integer. On the targets of 32-bit
+    /// addresses, an address goes to and from an integer of 32 bits or
+    /// less without an `i64`: `trunc`, and `sext` or `zext` to `ptr`, of
+    /// which the backends take the low word, as of the `bitcast` of an
+    /// `i64` (the same value in the IR, where a `ptr` has 64 bits).
     fn resize(&mut self, v: Value, to: T, signed: bool) -> Value {
         let from = self.ty(v);
         if from == to {
             return v;
+        }
+        if self.types.ilp32 && from == T::Ptr && to.bits() <= 32 {
+            return self.cast_ir(CastOp::Trunc, v, to);
+        }
+        if self.types.ilp32 && to == T::Ptr && from.bits() <= 32 {
+            let i = self.resize(v, T::I32, signed);
+            return self.cast_ir(if signed { CastOp::Sext } else { CastOp::Zext }, i, T::Ptr);
         }
         if from == T::Ptr {
             let i = self.cast_ir(CastOp::Bitcast, v, T::I64);
@@ -887,7 +898,16 @@ impl<'a> FnGen<'a> {
         self.switch_to(b);
     }
 
+    /// `p + off`, `off` an integer of [`FnGen::index_type`] (or wider, of
+    /// which the low bits count). On the targets of 32-bit addresses the
+    /// sum is of the `ptr` itself, the offset an `i32` sign-extended to
+    /// it: no `i64` is computed, whose high half nothing would read.
     fn ptr_add(&mut self, p: Value, off: Value) -> Value {
+        if self.types.ilp32 {
+            let off = self.resize(off, T::I32, true);
+            let x = self.cast_ir(CastOp::Sext, off, T::Ptr);
+            return self.bin(IrBin::Add, p, x);
+        }
         let pi = self.cast_ir(CastOp::Bitcast, p, T::I64);
         let s = self.bin(IrBin::Add, pi, off);
         self.cast_ir(CastOp::Bitcast, s, T::Ptr)
@@ -897,8 +917,19 @@ impl<'a> FnGen<'a> {
         if off == 0 {
             return p;
         }
+        if self.types.ilp32 {
+            // The constant as a `ptr`, sign-extended from its 32 bits.
+            let k = self.iconst(T::Ptr, off as i32 as i64);
+            return self.bin(IrBin::Add, p, k);
+        }
         let k = self.iconst(T::I64, off);
         self.ptr_add(p, k)
+    }
+
+    /// The integer type of the offsets added to an address, that of
+    /// `ptrdiff_t`: an `i32` on the targets of 32-bit addresses.
+    fn index_type(&self) -> T {
+        if self.types.ilp32 { T::I32 } else { T::I64 }
     }
 
     fn addr_of_symbol(&mut self, sym: &str) -> Value {
@@ -3526,11 +3557,14 @@ impl<'a> FnGen<'a> {
             ExprKind::PtrDiff(a, b, scale) => {
                 let x = self.rval(a)?;
                 let y = self.rval(b)?;
-                let x = self.cast_ir(CastOp::Bitcast, x, T::I64);
-                let y = self.cast_ir(CastOp::Bitcast, y, T::I64);
+                // In the width of `ptrdiff_t`: 32 bits on the targets of
+                // 32-bit addresses, as clang computes it there.
+                let t = self.index_type();
+                let x = self.resize(x, t, false);
+                let y = self.resize(y, t, false);
                 let d = self.bin(IrBin::Sub, x, y);
                 let d = if *scale > 1 {
-                    let s = self.iconst(T::I64, *scale as i64);
+                    let s = self.iconst(t, *scale as i64);
                     self.bin(IrBin::SDiv, d, s)
                 } else {
                     d
@@ -3579,7 +3613,8 @@ impl<'a> FnGen<'a> {
                 let new = if ty.is_pointer() {
                     let mut off = self.scale(rv, *scale);
                     if *op == ast::BinOp::Sub {
-                        off = self.push(Inst::Unary(IrUn::Neg, off), Some(T::I64));
+                        let t = self.ty(off);
+                        off = self.push(Inst::Unary(IrUn::Neg, off), Some(t));
                     }
                     self.ptr_add(old, off)
                 } else {
@@ -3929,12 +3964,16 @@ impl<'a> FnGen<'a> {
     }
 
     /// An index times the size of an element, in `i64`.
+    /// An index times the size of the elements, as an offset of
+    /// [`FnGen::index_type`]: modulo 2^32 on the targets of 32-bit addresses,
+    /// which is all an address of theirs keeps.
     fn scale(&mut self, i: Value, scale: u64) -> Value {
-        let i = self.resize(i, T::I64, true);
+        let t = self.index_type();
+        let i = self.resize(i, t, true);
         if scale == 1 {
             return i;
         }
-        let s = self.iconst(T::I64, scale as i64);
+        let s = self.iconst(t, scale as i64);
         self.bin(IrBin::Mul, i, s)
     }
 
@@ -5075,12 +5114,13 @@ impl<'a> FnGen<'a> {
             _ => false,
         };
         if align8 {
-            let i = self.cast_ir(CastOp::Bitcast, p, T::I64);
-            let seven = self.iconst(T::I64, 7);
+            // In 32 bits, those of the address.
+            let i = self.resize(p, T::I32, false);
+            let seven = self.iconst(T::I32, 7);
             let up = self.bin(IrBin::Add, i, seven);
-            let mask = self.iconst(T::I64, -8);
+            let mask = self.iconst(T::I32, -8);
             let aligned = self.bin(IrBin::And, up, mask);
-            p = self.cast_ir(CastOp::Bitcast, aligned, T::Ptr);
+            p = self.resize(aligned, T::Ptr, false);
         }
         // An empty structure takes no word (it is not passed at all).
         let step = if indirect { 4 } else { size.next_multiple_of(4) };

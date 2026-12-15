@@ -234,8 +234,13 @@ struct Lower<'a> {
     slot_values: Vec<(u32, Value)>,
     out: Vec<Inst>,
     outgoing: u32,
-    /// Comparisons folded into the branch that reads them.
+    /// Comparisons folded into the branch that reads them, and addresses
+    /// folded into the loads and stores that read them ([`Lower::folded`]):
+    /// not computed.
     fused: Vec<bool>,
+    /// For an address `base + k` that only loads and stores read, `base`
+    /// and `k`: each reaches `base` at its offset plus `k`.
+    folded: Vec<Option<(Value, i32)>>,
     /// The soft-float convention: floats cross calls in the core registers
     /// and on the stack ([`in_core_registers`]).
     soft: bool,
@@ -267,6 +272,7 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         out: vec![],
         outgoing: 0,
         fused: vec![false; f.insts.len()],
+        folded: vec![None; f.insts.len()],
         soft,
         thumb,
         slot_access: true,
@@ -278,6 +284,7 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         });
         l.slot_access = slots.sum::<u64>() <= NEAR_SLOTS;
     }
+    l.fold_addresses();
     for (bi, &b) in p.order.iter().enumerate() {
         let mut marks = Marks::of(b);
         if bi == 0 {
@@ -587,6 +594,11 @@ impl Lower<'_> {
     /// `k` as an operand to add, or (true) to subtract: in Thumb-2, the 12
     /// bits of `addw` and `subw` too.
     fn op2_add(&mut self, k: u32) -> (bool, Op2) {
+        // In Thumb-2, a small negative constant subtracted (`subs r0, #1`
+        // has 2 bytes, `add.w r0, #-1` 4).
+        if self.thumb && (k as i32) < 0 && k.wrapping_neg() < 4096 {
+            return (true, Op2::Imm(k.wrapping_neg()));
+        }
         if self.fits(k) {
             (false, Op2::Imm(k))
         } else if self.fits(k.wrapping_neg()) {
@@ -610,6 +622,95 @@ impl Lower<'_> {
             return None;
         }
         self.slot_values.iter().find(|&&(_, v)| v == a).map(|&(k, _)| (k, align >= 4))
+    }
+
+    /// Whether a load or a store of a value of type `t` holds the offset
+    /// `off` (and `off + 4` for the two words of an `i64` or an `f64`).
+    fn access_fits(&self, t: Type, off: i32) -> bool {
+        let fits = |op, o: i32| self.mem_fits(op, o);
+        match t {
+            Type::I64 | Type::F64 => fits(MemOp::Word, off) && off.checked_add(4).is_some_and(|o| fits(MemOp::Word, o)),
+            Type::I8 => fits(MemOp::Byte, off),
+            Type::I16 => fits(MemOp::Half, off),
+            Type::I32 | Type::Ptr | Type::F32 => fits(MemOp::Word, off),
+            _ => false,
+        }
+    }
+
+    /// Whether a load or a store of a value of type `t` at `off` has an
+    /// encoding of 2 bytes in Thumb-2 (with low registers): 0 to 31 bytes
+    /// for a byte, 62 for a halfword, 124 for a word, aligned.
+    fn narrow_offset(t: Type, off: i32) -> bool {
+        let words = |o: i32| (0..=124).contains(&o) && o % 4 == 0;
+        match t {
+            Type::I8 => (0..=31).contains(&off),
+            Type::I16 => (0..=62).contains(&off) && off % 2 == 0,
+            Type::I64 | Type::F64 => words(off) && words(off + 4),
+            _ => words(off),
+        }
+    }
+
+    /// Folds into the loads and stores the additions of a constant to an
+    /// address that only they read, when each holds its offset plus the
+    /// constant (`ldr r0, [r1, #8]` for `ldr` from `r1 + 8`): the address
+    /// is not computed ([`Lower::fused`]). In Thumb-2, where a far offset
+    /// takes an instruction of 4 bytes rather than 2, only for one access,
+    /// for the slots of the frame (reached from sp or fp all the same), or
+    /// when each offset stays near.
+    fn fold_addresses(&mut self) {
+        let f = &self.p.func;
+        let n = f.insts.len();
+        let mut sums: Vec<Option<(Value, i32)>> = vec![None; n];
+        for &b in &self.p.order {
+            for &v in &f.block(b).insts {
+                let I::Bin(BinOp::Add, a, c) = *f.inst(v) else { continue };
+                if self.ty(v) != Type::Ptr {
+                    continue;
+                }
+                sums[v.index()] = match (self.konst(c), self.konst(a)) {
+                    (Some(k), _) if a != v => Some((a, k as u32 as i32)),
+                    (None, Some(k)) if c != v => Some((c, k as u32 as i32)),
+                    _ => None,
+                };
+            }
+        }
+        // The reads of each that hold the offset; those that hold it in an
+        // instruction of 2 bytes in Thumb-2.
+        let mut held = vec![0u32; n];
+        let mut near = vec![0u32; n];
+        for &b in &self.p.order {
+            for &v in &f.block(b).insts {
+                let (a, off, t) = match *f.inst(v) {
+                    I::Load(a, off) => (a, off, self.ty(v)),
+                    I::Store(x, a, off) if x != a => (a, off, self.ty(x)),
+                    _ => continue,
+                };
+                if let Some((_, k)) = sums[a.index()]
+                    && let Some(o) = k.checked_add(off).filter(|&o| self.access_fits(t, o))
+                {
+                    held[a.index()] += 1;
+                    near[a.index()] += u32::from(Lower::narrow_offset(t, o));
+                }
+            }
+        }
+        for (i, sum) in sums.into_iter().enumerate() {
+            let Some((base, _)) = sum else { continue };
+            let frame = matches!(*f.inst(base), I::Slot { align, .. } if align <= 8 && self.slot_access);
+            let short = !self.thumb || held[i] == 1 || near[i] == held[i] || frame;
+            if held[i] > 0 && held[i] == self.p.uses[i] && short {
+                self.folded[i] = sum;
+                self.fused[i] = true;
+            }
+        }
+    }
+
+    /// The address and the offset a load or a store of `a + off` reaches:
+    /// those of the base of a folded address ([`Lower::fold_addresses`]).
+    fn reached(&self, a: Value, off: i32) -> (Value, i32) {
+        match self.folded[a.index()] {
+            Some((base, k)) => (base, k + off),
+            None => (a, off),
+        }
     }
 
     fn load(&mut self, op: MemOp, dst: Reg, base: Reg, off: i32) {
@@ -896,7 +997,18 @@ impl Lower<'_> {
     fn inst(&mut self, v: Value) {
         let f = &self.p.func;
         let t = f.ty(v);
-        match f.inst(v).clone() {
+        let inst = match f.inst(v).clone() {
+            I::Load(a, off) => {
+                let (a, off) = self.reached(a, off);
+                I::Load(a, off)
+            }
+            I::Store(x, a, off) => {
+                let (a, off) = self.reached(a, off);
+                I::Store(x, a, off)
+            }
+            inst => inst,
+        };
+        match inst {
             I::VConst(_)
             | I::VBin(..)
             | I::VIcmp(..)
@@ -1401,6 +1513,11 @@ impl Lower<'_> {
                         self.alu(alu, d, ra, rb)
                     }
                 }
+            }
+            // By a power of two, a shift: the constant never in a register.
+            BinOp::Mul if let Some(k) = self.konst(b).filter(|k| k.is_power_of_two()) => {
+                self.shift_imm(d, ra, Shift::Lsl, k.trailing_zeros());
+                self.narrow(d, t);
             }
             BinOp::Mul => {
                 let rb = self.reg(b);

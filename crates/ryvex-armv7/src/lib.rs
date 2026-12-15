@@ -330,10 +330,21 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
             asm.block_at[bi] = asm.code.len();
             let next = (bi + 1..blocks.len()).find(|&j| !blocks[j].insts.is_empty());
             let live = if thumb { inst::thumb::flags_live_after(&block.insts) } else { vec![] };
-            for (i, inst) in block.insts.iter().enumerate() {
+            let mut i = 0;
+            while i < block.insts.len() {
                 map.at(block, i, asm.code.len());
+                // In Thumb-2, `cmp r, #0` and `beq` or `bne` are one
+                // instruction where they can be (`cbz`, `cbnz`).
+                let after = live.get(i + 1).copied().unwrap_or(true);
+                if thumb && let Some((reg, cond, target)) = inst::thumb::zero_branch(&block.insts[i..], after) {
+                    map.at(block, i + 1, asm.code.len());
+                    asm.t_branch_zero(reg, cond, target);
+                    i += 2;
+                    continue;
+                }
                 asm.flags_live = live.get(i).copied().unwrap_or(false);
-                asm.emit(inst, &frame, next);
+                asm.emit(&block.insts[i], &frame, next);
+                i += 1;
             }
             map.at(block, block.insts.len(), asm.code.len());
         }
@@ -596,7 +607,12 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
 /// (`arm-linux-gnueabihf`, `-mfpu=vfpv3-d16`); VFPv3 and NEON on Android
 /// (`armv7a-linux-androideabi`), where the arguments of the soft-float
 /// convention have no attribute. clang writes no `Tag_CPU_name` for
-/// `-march=armv7-a`, nor do these.
+/// `-march=armv7-a`, nor do these. On Linux, what the build optimizes for
+/// (`Tag_ABI_optimization_goals`), when the build says it
+/// ([`ryvex_codegen::opt_goal`]): clang 21 writes it there with the value
+/// of the option `-O` (the best debugging for `-O0` and without one,
+/// speed for `-O1`, `-O2`, `-Og`, more of it for `-O3` and `-Ofast`, size
+/// for `-Os`, more of it for `-Oz`), and not for Android.
 pub fn attributes(soft: bool) -> ryvex_ir::Data {
     // Tag_conformance "2.09", then the tags in their order, each a byte
     // with its value (the numbers of the ARM ABI addenda).
@@ -628,6 +644,10 @@ pub fn attributes(soft: bool) -> ryvex_ir::Data {
     ]);
     if !soft {
         tags.extend_from_slice(&[28, 1]); // Tag_ABI_VFP_args: in the VFP registers
+        // Tag_ABI_optimization_goals: what the option -O of the build says.
+        if let Some(goal) = ryvex_codegen::opt_goal::current() {
+            tags.extend_from_slice(&[30, goal as u8]);
+        }
     }
     tags.extend_from_slice(&[
         34, 1, // Tag_CPU_unaligned_access: as ARMv6 has it
@@ -1007,26 +1027,43 @@ b4:
         }
     }
 
-    /// The build attributes, byte for byte those of clang 21 at `-O2`
-    /// (but `Tag_ABI_optimization_goals`, which follows its options):
+    /// The build attributes, byte for byte those of clang 21 at `-O2`:
     /// `arm-linux-gnueabihf -march=armv7-a -mfpu=vfpv3-d16`, then
     /// `armv7a-linux-androideabi`; in a section of their own, of no symbol.
+    /// `Tag_ABI_optimization_goals` (30) on Linux as clang writes it for
+    /// `-O0` (6), `-O2` (1) and `-Os` (3), none when the build says no goal.
     #[test]
     fn build_attributes() {
+        use ryvex_codegen::opt_goal::{self, Goal};
         let hex = |s: &str| -> Vec<u8> {
             let s: String = s.split_whitespace().collect();
             (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
         };
-        let common = "413b0000 00616561 62690001 31000000 43322e30 3900060a 07410801 09020a0";
-        let linux = hex(&format!("{common}4 0e000f01 10011102 12041401 15001703 18011901 1a021c01 22012601"));
-        let android = hex(&format!("{common}3 0c010e00 0f011001 11021204 14011500 17031801 19011a02 22012601"));
+        let header = |n: u8| format!("41{:02x}000000 61656162 690001{:02x} 000000", n + 0x0a, n);
+        let common = "43322e30 3900060a 07410801 09020a0";
+        let linux = |goal: &str| {
+            let n = if goal.is_empty() { 0x31 } else { 0x33 };
+            hex(&format!(
+                "{} {common}4 0e000f01 10011102 12041401 15001703 18011901 1a021c01 {goal} 22012601",
+                header(n)
+            ))
+        };
+        let android =
+            hex(&format!("{} {common}3 0c010e00 0f011001 11021204 14011500 17031801 19011a02 22012601", header(0x31)));
         let m = ryvex_ir::parse::module("export fn @f() -> i32 {\nb0:\n  v0:i32 = iconst 1\n  ret v0\n}").unwrap();
-        for (obj, expected) in [(Armv7.compile(&m).unwrap(), linux), (Armv7Softfp.compile(&m).unwrap(), android)] {
+        let section = |soft: bool, goal: Option<Goal>| {
+            let obj = opt_goal::with(goal, || if soft { Armv7Softfp.compile(&m) } else { Armv7.compile(&m) }).unwrap();
             let bytes = ryvex_codegen::elf::write_object(&obj).unwrap();
-            let section = ryvex_codegen::elf::section(&bytes, ryvex_codegen::elf::ARM_ATTRIBUTES).unwrap();
-            assert_eq!(section, Some(&expected[..]));
-            let names = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-            assert!(!names(&bytes).contains("__ryvex_arm_attributes"));
+            let names = String::from_utf8_lossy(&bytes).into_owned();
+            assert!(!names.contains("__ryvex_arm_attributes"));
+            ryvex_codegen::elf::section(&bytes, ryvex_codegen::elf::ARM_ATTRIBUTES).unwrap().map(<[u8]>::to_vec)
+        };
+        assert_eq!(section(false, Some(Goal::Speed)), Some(linux("1e01")));
+        assert_eq!(section(false, Some(Goal::BestDebugging)), Some(linux("1e06")));
+        assert_eq!(section(false, Some(Goal::Size)), Some(linux("1e03")));
+        assert_eq!(section(false, None), Some(linux("")));
+        for goal in [None, Some(Goal::Speed), Some(Goal::BestDebugging)] {
+            assert_eq!(section(true, goal), Some(android.clone()));
         }
     }
 

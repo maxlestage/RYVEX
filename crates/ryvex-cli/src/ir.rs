@@ -733,6 +733,9 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
     // The loops aligned and the cold blocks last unless at -O0 (RYVEX_ALIGN
     // chooses otherwise).
     let _layout = ryvex_codegen::layout::scoped(ryvex_codegen::layout::for_build(level as u8)?);
+    // What the build optimizes for, in the build attributes of ARMv7: as
+    // clang's -O0, -O1 and -O2 say.
+    let _goal = ryvex_codegen::opt_goal::scoped(Some(ryvex_codegen::opt_goal::Goal::of_level(level as u8)));
     let link = crate::linkopt::take(&mut args)?;
     let distributed = crate::dist::take_options(&mut args)?;
     if let Some(jobs) = distributed.as_ref().map(|o| o.jobs).filter(|&n| n > 0) {

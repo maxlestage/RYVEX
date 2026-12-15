@@ -2009,6 +2009,150 @@ b0:
     assert_eq!(calls, 1, "the 33-byte copy stays a call\n{f}");
 }
 
+// --- narrow ---
+
+#[test]
+fn narrow_computes_in_32_bits_what_is_only_truncated() {
+    // (a + b) * 3 - 7, a << 4, ^ and | and &, of 64 bits, read as i32 and
+    // i8 only; the sum wraps in 32 bits.
+    let m = apply(
+        "export fn @main() -> i32 {
+b0:
+  v0:i32 = iconst 2147483647
+  v1:i32 = iconst 9
+  v2:i64 = sext v0
+  v3:i64 = zext v1
+  v4:i64 = add v2, v3
+  v5:i64 = iconst 3
+  v6:i64 = mul v4, v5
+  v7:i64 = iconst 7
+  v8:i64 = sub v6, v7
+  v9:i64 = iconst 4
+  v10:i64 = shl v2, v9
+  v11:i64 = xor v8, v10
+  v12:i64 = or v11, v3
+  v13:i64 = neg v12
+  v14:i32 = trunc v13
+  v15:i8 = trunc v12
+  v16:i32 = zext v15
+  v17:i32 = add v14, v16
+  ret v17
+}",
+        narrow::run,
+    );
+    // The extensions stay for `dce`; no operation of 64 bits is left.
+    let f = main_of(&m);
+    let wide = |v: &Value| f.ty(*v) == Some(Type::I64) && matches!(f.inst(*v), Inst::Bin(..) | Inst::Unary(..));
+    assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(wide), "{f}");
+}
+
+/// The operations of a type among the placed instructions of `f`.
+fn operations(f: &Function, op: BinOp, ty: Type) -> usize {
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|&&v| f.ty(v) == Some(ty) && matches!(f.inst(v), Inst::Bin(o, ..) if *o == op))
+        .count()
+}
+
+#[test]
+fn narrow_leaves_what_is_read_whole() {
+    let m = apply(
+        "export fn @main() -> i64 {
+b0:
+  v0:i32 = iconst -5
+  v1:i64 = sext v0
+  v2:i64 = iconst 40
+  v3:i64 = add v1, v2
+  v4:i64 = shl v3, v2
+  v5:i32 = trunc v4
+  v6:i64 = iconst 1
+  v7:i64 = add v3, v6
+  v8:i32 = trunc v7
+  v9:i64 = sext v8
+  v10:i64 = add v9, v3
+  ret v10
+}",
+        narrow::run,
+    );
+    // v3 is returned (through v10), the shift by 40 is not narrowed: only
+    // v7 is computed in 32 bits.
+    let f = main_of(&m);
+    assert_eq!(operations(f, BinOp::Add, Type::I64), 2, "{f}");
+    assert_eq!(operations(f, BinOp::Add, Type::I32), 1, "{f}");
+    assert_eq!(operations(f, BinOp::Shl, Type::I64), 1, "{f}");
+}
+
+#[test]
+fn narrow_keeps_what_a_debugger_shows_and_adds_no_code() {
+    // v4 is a variable's value; v7 has no operand had without a `trunc`.
+    let text = "export fn @main(i64, i64) -> i32 {
+b0:
+  v0:i64 = param 0
+  v1:i64 = param 1
+  v2:i32 = iconst 3
+  v3:i64 = sext v2
+  v4:i64 = add v0, v3
+  debug 0, v4
+  v5:i32 = trunc v4
+  v7:i64 = mul v0, v1
+  v8:i32 = trunc v7
+  v9:i32 = add v5, v8
+  ret v9
+}";
+    let before = parse::module(text).unwrap_or_else(|e| panic!("{e}"));
+    let mut after = before.clone();
+    assert!(!narrow::run(&mut after.functions[0]), "{after}");
+    assert_eq!(before.to_string(), after.to_string());
+}
+
+#[test]
+fn narrow_on_32_bit_pointers_takes_the_low_word_of_addresses() {
+    // An address of 64-bit arithmetic: p + sext(i) * 4 + 8, its low word
+    // only on a target of 32-bit pointers.
+    let text = "export fn @main() -> i32 {
+b0:
+  v0:ptr = slot 64, 8
+  v1:i32 = iconst 5
+  v2:i64 = sext v1
+  v3:i64 = iconst 4
+  v4:i64 = mul v2, v3
+  v5:i64 = bitcast v0
+  v6:i64 = add v5, v4
+  v7:i64 = iconst 8
+  v8:i64 = add v6, v7
+  v9:ptr = bitcast v8
+  v10:i32 = iconst 77
+  store v10, v9
+  v11:i32 = iconst 2
+  v12:i64 = sext v11
+  v13:ptr = bitcast v12
+  v14:ptr = add v0, v13
+  v15:i32 = load v14+26
+  ret v15
+}";
+    let before = parse::module(text).unwrap_or_else(|e| panic!("{e}"));
+    verify::module(&before).unwrap();
+    let want = interp::run_in(DataLayout::ILP32, &before, "main", &[], FUEL).unwrap();
+    assert_eq!(want.code, 77);
+    let (_, pass) = function_passes_for(DataLayout::ILP32).into_iter().find(|p| p.0 == "narrow").unwrap();
+    let mut after = before.clone();
+    assert!(pass(&mut after.functions[0]));
+    verify::module(&after).unwrap_or_else(|e| panic!("{e}\n{after}"));
+    let got = interp::run_in(DataLayout::ILP32, &after, "main", &[], FUEL).unwrap();
+    assert_eq!(got.code, want.code, "{after}");
+    // No operation of 64 bits is left, and the address of the load is a
+    // `sext` to `ptr` (what is left of 64 bits is for `dce`).
+    let f = main_of(&after);
+    let wide = |v: &Value| f.ty(*v) == Some(Type::I64) && matches!(f.inst(*v), Inst::Bin(..));
+    assert!(!f.blocks.iter().flat_map(|b| &b.insts).any(wide), "{f}");
+    let to_ptr = |v: &Value| f.ty(*v) == Some(Type::Ptr) && matches!(f.inst(*v), Inst::Cast(CastOp::Sext, _));
+    assert_eq!(f.blocks.iter().flat_map(|b| &b.insts).filter(|v| to_ptr(v)).count(), 2, "{f}");
+    // With 64-bit pointers, a `bitcast` to `ptr` reads the whole value.
+    let mut wide64 = before.clone();
+    assert!(!narrow::run(&mut wide64.functions[0]), "{wide64}");
+}
+
 // --- targets of 32-bit pointers ---
 
 /// For a target of 32-bit pointers, a `ptr` is computed modulo 2^32 and is

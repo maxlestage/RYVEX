@@ -139,6 +139,20 @@ fn flags_of(inst: &Inst) -> (bool, bool) {
     }
 }
 
+/// A comparison of a low register with 0 and a branch on `eq` or `ne`
+/// after it, whose flags nothing reads after the branch: the register,
+/// the condition and the block, for [`Asm::t_branch_zero`].
+pub fn zero_branch(insts: &[Inst], flags_live_after_branch: bool) -> Option<(u8, Cond, usize)> {
+    match insts {
+        [
+            Inst::Cmp { cond: Cond::Al, a, b: Op2::Imm(0), .. },
+            Inst::Branch { cond: cond @ (Cond::Eq | Cond::Ne), target },
+            ..,
+        ] if low(a.num()) && !flags_live_after_branch => Some((a.num(), *cond, *target)),
+        _ => None,
+    }
+}
+
 /// For each instruction of a block, whether an instruction after it reads
 /// the flags it leaves before another writes them all. Flags never pass
 /// from a block to another: a comparison is read in its block.
@@ -494,7 +508,19 @@ impl Asm {
     fn t_branch_to(&mut self, cond: Cond, target: usize) {
         let largest = if cond == Cond::Al { 4 } else { 6 };
         let size = self.sizes.get(self.fixups.len()).copied().unwrap_or(largest);
-        self.fixups.push(Fixup { at: self.code.len(), target, cond, size });
+        self.fixups.push(Fixup { at: self.code.len(), target, cond, size, zero: None });
+        for _ in 0..size / 2 {
+            self.t16(0);
+        }
+    }
+
+    /// `cmp reg, #0` and `beq` (or `bne`) to a block, or `cbz` (`cbnz`)
+    /// when [`Asm::shortened`] found the block ahead and near; written by
+    /// [`Asm::finish`].
+    pub fn t_branch_zero(&mut self, reg: u8, cond: Cond, target: usize) {
+        debug_assert!(low(reg) && matches!(cond, Cond::Eq | Cond::Ne));
+        let size = self.sizes.get(self.fixups.len()).copied().unwrap_or(8);
+        self.fixups.push(Fixup { at: self.code.len(), target, cond, size, zero: Some(reg) });
         for _ in 0..size / 2 {
             self.t16(0);
         }
@@ -502,22 +528,38 @@ impl Asm {
 
     /// For each branch to a block, in their order, the smallest size that
     /// reaches its block from where it is: 2 bytes, 4, or 6 for a
-    /// conditional one beyond 1 MiB. Asked of the code written with
-    /// branches of the largest size: once some are smaller, the others are
-    /// as near to their blocks or nearer (nothing in a function is
-    /// aligned), so the code written again with these sizes is right.
+    /// conditional one beyond 1 MiB; a `cbz` or a `cbnz` of 2 bytes, or
+    /// the `cmp` and the branch (2 bytes more). Asked of the code written
+    /// with branches of the largest size: once some are smaller, the others
+    /// are as near to their blocks or nearer (nothing in a function is
+    /// aligned), so the code written again with these sizes is right. A
+    /// `cbz` reaches 4 to 130 bytes ahead of its address: so from the end of
+    /// it to its block there are 2 to 128 bytes, at most those there are
+    /// now (`ahead` below, from the end of the largest form) and at least
+    /// those left if every branch in between took 2 bytes.
     pub fn shortened(&self) -> Vec<u8> {
         self.fixups
             .iter()
             .map(|f| {
-                let rel = self.block_at[f.target] as i64 - (f.at as i64 + 4);
-                match f.cond {
-                    Cond::Al if (-2048..=2046).contains(&rel) => 2,
-                    Cond::Al => 4,
-                    _ if (-256..=254).contains(&rel) => 2,
-                    _ if (-(1 << 20)..(1 << 20)).contains(&rel) => 4,
-                    _ => 6,
+                let branch = |at: usize| {
+                    let rel = self.block_at[f.target] as i64 - (at as i64 + 4);
+                    match f.cond {
+                        Cond::Al if (-2048..=2046).contains(&rel) => 2,
+                        Cond::Al => 4,
+                        _ if (-256..=254).contains(&rel) => 2,
+                        _ if (-(1 << 20)..(1 << 20)).contains(&rel) => 4,
+                        _ => 6,
+                    }
+                };
+                if f.zero.is_none() {
+                    return branch(f.at);
                 }
+                let end = f.at + f.size as usize;
+                let to = self.block_at[f.target];
+                let ahead = to as i64 - end as i64;
+                let shrinks: i64 =
+                    (self.fixups.iter()).filter(|g| g.at >= end && g.at < to).map(|g| i64::from(g.size) - 2).sum();
+                if ahead - shrinks >= 2 && ahead <= 128 { 2 } else { 2 + branch(f.at + 2) }
             })
             .collect()
     }
@@ -543,7 +585,26 @@ impl Asm {
     /// function larger than that is refused.
     pub(super) fn t_finish(&mut self) -> Result<(), String> {
         for i in 0..self.fixups.len() {
-            let Fixup { at, target, cond, size } = self.fixups[i];
+            let Fixup { at, target, cond, size, zero } = self.fixups[i];
+            let (at, size) = match zero {
+                // cbz, cbnz: 4 to 130 bytes ahead.
+                Some(reg) if size == 2 => {
+                    let rel = self.block_at[target] as i64 - (at as i64 + 4);
+                    if !(0..=126).contains(&rel) {
+                        return Err(format!("a cbz of {rel} bytes in Thumb-2"));
+                    }
+                    let (i, imm5) = ((rel >> 6) as u32 & 1, (rel >> 1) as u32 & 0x1f);
+                    let nonzero = u32::from(cond == Cond::Ne);
+                    self.patch16(at, 0xb100 | (nonzero << 11) | (i << 9) | (imm5 << 3) | reg as u32);
+                    continue;
+                }
+                // cmp reg, #0
+                Some(reg) => {
+                    self.patch16(at, 0x2800 | ((reg as u32) << 8));
+                    (at + 2, size - 2)
+                }
+                None => (at, size),
+            };
             // A branch of 6 bytes: `b<!cond>.n` over the `b.w` after it (to
             // its own address plus 4, plus 2).
             let (at, cond) = if size == 6 {
