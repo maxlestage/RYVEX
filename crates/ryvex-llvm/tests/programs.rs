@@ -979,10 +979,57 @@ impl Bare {
     fn clang(&self, cc: &str, src: &Path, level: &str, more: &[&str], out: &Path) -> Result<(), String> {
         let mut args: Vec<&str> = self.clang.to_vec();
         args.extend(BARE_FLAGS);
+        args.extend(self.emulator_flags(cc));
         args.extend(level.split(' '));
         args.extend(more);
         args.extend([src.to_str().unwrap(), "-o", out.to_str().unwrap()]);
         run_tool(cc, &args)
+    }
+
+    /// What clang must be given for the emulator to run its code right.
+    /// QEMU 8.2 (that of Ubuntu 24.04) runs the VIS instructions `fzero`
+    /// and `fone` on a register of doubles from %f32 up as if on another:
+    /// `fzero %f48` zeroes %f16 and leaves %f48 as it was. The clang 21 of
+    /// Ubuntu generates VIS for SPARC64 by default, and zeroes a double so
+    /// where the registers run short (`matmul.c` at -O2): its program of
+    /// reference then prints a wrong sum, that of RYVEX (which writes no
+    /// VIS) the right one. Under such an emulator, clang writes no VIS;
+    /// under one that runs `fzero` right (QEMU 10), clang is as it is.
+    fn emulator_flags(&self, cc: &str) -> &'static [&'static str] {
+        static VIS_WRONG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.arch != Arch::Sparc64 || !*VIS_WRONG.get_or_init(|| self.vis_wrong(cc)) {
+            return &[];
+        }
+        &["-mno-vis"]
+    }
+
+    /// Whether the emulator gets `fzero %f48` wrong: a program that loads
+    /// 1 in %f16 and %f48, zeroes %f48 (the word of the instruction, which
+    /// any assembler of clang takes) and returns 0 if only %f48 is zero.
+    fn vis_wrong(&self, cc: &str) -> bool {
+        let dir = TempDir::new("vis-probe");
+        let (src, obj, system, exe) = (dir.path("vis.c"), dir.path("vis.o"), dir.path("system.o"), dir.path("vis"));
+        let probe = r#"
+int main(void) {
+    static double one = 1, f16, f48;
+    __asm__ volatile("ldd [%0], %%f16\n\tldd [%0], %%f48\n\t.word 0xa3b00c00\n\t" /* fzero %f48 */
+                     "std %%f16, [%1]\n\tstd %%f48, [%2]"
+                     :: "r"(&one), "r"(&f16), "r"(&f48) : "f16", "f17", "f48", "memory");
+    return f16 == 1 && f48 == 0 ? 0 : 1;
+}
+"#;
+        std::fs::write(&src, probe).unwrap();
+        let mut args: Vec<&str> = self.clang.to_vec();
+        args.extend(BARE_FLAGS);
+        args.extend(["-O1", "-c", src.to_str().unwrap(), "-o", obj.to_str().unwrap()]);
+        run_tool(cc, &args).unwrap();
+        self.system(&system).unwrap();
+        self.link(&[&obj, &system], &exe).unwrap();
+        let (_, status) = self.run(&exe).unwrap();
+        if status != 0 {
+            eprintln!("{} runs `fzero %f48` wrong: clang's code for it without VIS", self.qemu);
+        }
+        status != 0
     }
 
     /// A C file compiled into an object by the clang given.
