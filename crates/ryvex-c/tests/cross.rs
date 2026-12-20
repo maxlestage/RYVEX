@@ -122,7 +122,15 @@ struct Machine {
     flags: &'static [&'static str],
     /// What the linker needs.
     link: &'static [&'static str],
+    /// The processor qemu emulates (`-cpu`), its own by default.
+    cpu: Option<&'static str>,
+    /// The version of 32-bit ARM and its floats, by its name
+    /// ([`ryvex_codegen::arm::Profile::name`]); the default elsewhere.
+    arm: &'static str,
 }
+
+/// The default profile of ARM, which the targets but ARM have.
+const DEFAULT_ARM: &str = "armv7-a+vfp-hf";
 
 const RISCV64: Machine = Machine {
     abi: Abi::Standard,
@@ -131,6 +139,8 @@ const RISCV64: Machine = Machine {
     qemu: "qemu-riscv64",
     flags: &["-fno-pic", "-mno-relax"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 const AARCH64: Machine = Machine {
     abi: Abi::Standard,
@@ -139,6 +149,8 @@ const AARCH64: Machine = Machine {
     qemu: "qemu-aarch64",
     flags: &["-fno-pic"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 const X86_64: Machine = Machine {
     abi: Abi::Standard,
@@ -147,6 +159,8 @@ const X86_64: Machine = Machine {
     qemu: "qemu-x86_64",
     flags: &["-fno-pic"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// x86-64 with AVX2: clang with `-mavx2`, ryvex-c for x86-64-v3, the
 /// vectors of 32 bytes in ymm registers.
@@ -157,6 +171,8 @@ const X86_64_AVX2: Machine = Machine {
     qemu: "qemu-x86_64",
     flags: &["-fno-pic", "-mavx2"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 const LOONGARCH64: Machine = Machine {
     abi: Abi::Standard,
@@ -165,6 +181,8 @@ const LOONGARCH64: Machine = Machine {
     qemu: "qemu-loongarch64",
     flags: &["-fno-pic"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// The functions of clang want a TOC pointer, which the code of the backend
 /// does not have: the linker gives each call what the callee needs, without
@@ -176,6 +194,8 @@ const PPC64LE: Machine = Machine {
     qemu: "qemu-ppc64le",
     flags: &["-fno-pic"],
     link: &["--no-power10-stubs"],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 const MIPS64EL: Machine = Machine {
     abi: Abi::Standard,
@@ -184,6 +204,8 @@ const MIPS64EL: Machine = Machine {
     qemu: "qemu-mips64el",
     flags: &["-mcpu=mips64r2"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 const MIPS64: Machine = Machine {
     abi: Abi::Standard,
@@ -192,6 +214,8 @@ const MIPS64: Machine = Machine {
     qemu: "qemu-mips64",
     flags: &["-mcpu=mips64r2"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// The z196 that RYVEX compiles for: without its vector facility, which
 /// some builds of clang assume by default (Ubuntu's), a vector is passed
@@ -203,6 +227,8 @@ const S390X: Machine = Machine {
     qemu: "qemu-s390x",
     flags: &["-march=z196"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// Big-endian PowerPC64 with the ELFv2 convention and a `long double` of
 /// 64 bits, as on musl (whose triple wants the headers of musl).
@@ -213,6 +239,8 @@ const PPC64: Machine = Machine {
     qemu: "qemu-ppc64",
     flags: &["-fno-pic", "-mabi=elfv2", "-mlong-double-64"],
     link: &["--no-power10-stubs"],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// Big-endian PowerPC64 with the ELFv1 convention of glibc (clang's own
 /// for the triple), and the 64-bit `long double` its C library has as an
@@ -225,6 +253,8 @@ const PPC64_ELFV1: Machine = Machine {
     qemu: "qemu-ppc64",
     flags: &["-fno-pic"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 const SPARC64: Machine = Machine {
     abi: Abi::Standard,
@@ -233,6 +263,8 @@ const SPARC64: Machine = Machine {
     qemu: "qemu-sparc64",
     flags: &["-fno-pic"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// System V i386; an x86-64 Linux host runs its programs itself.
 const I686: Machine = Machine {
@@ -242,6 +274,8 @@ const I686: Machine = Machine {
     qemu: "qemu-i386",
     flags: &["-fno-pic"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// RISC-V 32 with the ILP32D convention.
 const RISCV32: Machine = Machine {
@@ -251,6 +285,8 @@ const RISCV32: Machine = Machine {
     qemu: "qemu-riscv32",
     flags: &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// ARMv7-A in the A32 instruction set, VFPv3-D16, the hard-float EABI.
 const ARMV7: Machine = Machine {
@@ -260,6 +296,8 @@ const ARMV7: Machine = Machine {
     qemu: "qemu-arm",
     flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 
 /// ARMv7 as [`ARMV7`], clang's objects in Thumb-2 (`-mthumb`).
@@ -270,6 +308,8 @@ const ARMV7_THUMB: Machine = Machine {
     qemu: "qemu-arm",
     flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-mthumb"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 
 /// ARMv7 as [`ARMV7`], named as Debian's armhf, whose C library and
@@ -281,6 +321,8 @@ const ARMV7_GLIBC: Machine = Machine {
     qemu: "qemu-arm",
     flags: &["-march=armv7-a", "-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 
 /// [`ARMV7_GLIBC`] with clang's objects in Thumb-2.
@@ -291,7 +333,67 @@ const ARMV7_GLIBC_THUMB: Machine = Machine {
     qemu: "qemu-arm",
     flags: &["-march=armv7-a", "-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-mthumb"],
     link: &[],
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
+
+/// The older versions of 32-bit ARM ([`ryvex_codegen::arm`]), named as
+/// clang reads their triples, on the processors of qemu that have no more
+/// than they do: ARMv4T without VFP (`arm-linux-gnueabi`) on the TI925T,
+/// ARMv5TE without VFP on the ARM926EJ-S, ARMv6 with VFPv2 in both
+/// conventions of floats on the ARM1136JF-S, ARMv6KZ
+/// (`arm-linux-gnueabihf`) on the ARM1176JZF-S. clang is told the version
+/// and the unit of floats too: that of Debian and Ubuntu reads
+/// `arm-linux-gnueabi` as ARMv5TE and `arm-linux-gnueabihf` as ARMv7-A.
+const ARMV4T: Machine = Machine {
+    abi: Abi::Standard,
+    arch: Arch::Armv7,
+    triple: "arm-linux-gnueabi",
+    qemu: "qemu-arm",
+    flags: &["-fno-pic", "-marm", "-march=armv4t", "-mfloat-abi=soft"],
+    link: &[],
+    cpu: Some("ti925t"),
+    arm: "armv4t",
+};
+
+const ARMV5TE: Machine = Machine {
+    triple: "armv5te-linux-gnueabi",
+    flags: &["-fno-pic", "-marm", "-march=armv5te", "-mfloat-abi=soft"],
+    cpu: Some("arm926"),
+    arm: "armv5te",
+    ..ARMV4T
+};
+
+const ARMV6: Machine = Machine {
+    triple: "armv6-linux-gnueabihf",
+    flags: &["-fno-pic", "-marm", "-march=armv6", "-mfpu=vfpv2", "-mfloat-abi=hard"],
+    cpu: Some("arm1136"),
+    arm: "armv6+vfp-hf",
+    ..ARMV4T
+};
+
+const ARMV6_SOFTFP: Machine = Machine {
+    triple: "armv6-linux-gnueabi",
+    flags: &["-fno-pic", "-marm", "-march=armv6", "-mfpu=vfpv2", "-mfloat-abi=softfp"],
+    cpu: Some("arm1136"),
+    arm: "armv6+vfp",
+    ..ARMV4T
+};
+
+const ARMV6KZ: Machine = Machine {
+    triple: "arm-linux-gnueabihf",
+    flags: &["-fno-pic", "-marm", "-march=armv6kz", "-mfpu=vfpv2", "-mfloat-abi=hard"],
+    cpu: Some("arm1176"),
+    arm: "armv6kz+vfp-hf",
+    ..ARMV4T
+};
+
+/// ARMv5TE named as Debian's armel, whose C library and libgcc (for
+/// ARMv5TE, without VFP) the programs that need them are linked with.
+const ARMV5TE_GLIBC: Machine = Machine { triple: "arm-linux-gnueabi", ..ARMV5TE };
+
+/// ARMv4T with that C library, run on the ARM926EJ-S, which it needs.
+const ARMV4T_GLIBC: Machine = Machine { cpu: Some("arm926"), ..ARMV4T };
 
 fn have(tool: &str) -> bool {
     Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
@@ -299,7 +401,9 @@ fn have(tool: &str) -> bool {
 
 impl Machine {
     fn name(self) -> &'static str {
-        if self.abi == Abi::Elfv1 {
+        if self.arm != DEFAULT_ARM {
+            self.arm
+        } else if self.abi == Abi::Elfv1 {
             "ppc64-elfv1"
         } else if self.avx2() {
             "x86_64-avx2"
@@ -322,7 +426,16 @@ impl Machine {
         options
     }
 
+    /// The profile of ARM of the target.
+    fn profile(self) -> ryvex_codegen::arm::Profile {
+        ryvex_codegen::arm::Profile::parse_name(self.arm).expect("a profile")
+    }
+
     fn backend(self, m: &ryvex_ir::Module) -> Object {
+        ryvex_codegen::arm::with(self.profile(), || self.backend_of_profile(m))
+    }
+
+    fn backend_of_profile(self, m: &ryvex_ir::Module) -> Object {
         if self.abi == Abi::Elfv1 {
             return ryvex_ppc64::Ppc64Elfv1.compile(m).unwrap_or_else(|e| panic!("{}: backend: {e}", self.name()));
         }
@@ -338,6 +451,7 @@ impl Machine {
             Arch::Sparc64 => ryvex_sparc64::Sparc64.compile(m),
             Arch::I686 => ryvex_x86::I686.compile(m),
             Arch::Riscv32 => ryvex_rv32::Rv32.compile(m),
+            Arch::Armv7 if !self.profile().hard_float => ryvex_armv7::Armv7Softfp.compile(m),
             Arch::Armv7 => ryvex_armv7::Armv7.compile(m),
             _ => ryvex_s390x::S390x.compile(m),
         }
@@ -370,9 +484,11 @@ impl Machine {
         // clang predefines them with -mavx2.
         let features = if self.avx2() { Features::X86_64_V3 } else { cpu::current() };
         cpu::with(features, || {
-            let c = ryvex_c::compile_unit(path, &self.options(level, defines))
-                .unwrap_or_else(|e| panic!("{} for {}: {e}", path.display(), self.name()));
-            elf::write_object(&self.backend(&c.module)).unwrap()
+            ryvex_codegen::arm::with(self.profile(), || {
+                let c = ryvex_c::compile_unit(path, &self.options(level, defines))
+                    .unwrap_or_else(|e| panic!("{} for {}: {e}", path.display(), self.name()));
+                elf::write_object(&self.backend(&c.module)).unwrap()
+            })
         })
     }
 
@@ -458,7 +574,7 @@ b0:
         ))
         .unwrap();
         if self.arch == Arch::Armv7 {
-            system.functions.extend(ryvex_armv7::aeabi().functions);
+            system.functions.extend(ryvex_codegen::arm::with(self.profile(), ryvex_armv7::aeabi).functions);
         } else if self.ilp32() {
             system.functions.extend(parse::module(&int64_support()).unwrap().functions);
         }
@@ -492,10 +608,7 @@ b0:
         let out = lld.args(self.link).args(["-o", "program"]).output().unwrap();
         assert!(out.status.success(), "{} {name}: ld.lld: {}", self.name(), String::from_utf8_lossy(&out.stderr));
         let program = dir.0.join("program");
-        let out = match self.qemu() {
-            Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
-            None => Command::new(&program).output().unwrap(),
-        };
+        let out = self.command(&program).output().unwrap();
 
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
     }
@@ -515,10 +628,7 @@ b0:
         let out = link.args(["-o", "program"]).output().unwrap();
         assert!(out.status.success(), "{} {name}: link: {}", self.name(), String::from_utf8_lossy(&out.stderr));
         let program = dir.0.join("program");
-        let out = match self.qemu() {
-            Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
-            None => Command::new(&program).output().unwrap(),
-        };
+        let out = self.command(&program).output().unwrap();
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
     }
 
@@ -575,6 +685,18 @@ b0:
         }
         flags.extend(self.link.iter().map(|f| format!("-Wl,{f}")));
         Some(Libc { clang, flags, env })
+    }
+
+    /// The command that runs a program: under qemu (on the processor of the
+    /// target, when it names one), or itself.
+    fn command(self, program: &Path) -> Command {
+        let Some(qemu) = self.qemu() else { return Command::new(program) };
+        let mut c = Command::new(qemu);
+        if let Some(cpu) = self.cpu {
+            c.args(["-cpu", cpu]);
+        }
+        c.arg(program);
+        c
     }
 
     /// The emulator that runs the programs; none for those of x86-64 and
@@ -1189,10 +1311,7 @@ fn by_clang_with_libc_and(m: Machine, libc: &Libc, path: &Path, extra: &[&str]) 
 
 /// What a program prints, run under qemu or by the host; it must succeed.
 fn run_program(m: Machine, program: &Path, what: &str) -> String {
-    let out = match m.qemu() {
-        Some(qemu) => Command::new(qemu).arg(program).output().unwrap(),
-        None => Command::new(program).output().unwrap(),
-    };
+    let out = m.command(program).output().unwrap();
     assert!(out.status.success(), "{} {what}: {:?}", m.name(), out.status);
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -1530,6 +1649,41 @@ fn ryvex_c_and_clang_call_each_other_on_armv7_in_thumb() {
     for (m, ryvex_thumb) in [(ARMV7_THUMB, true), (ARMV7, true), (ARMV7_THUMB, false)] {
         thumb::with(ryvex_thumb, || calling_convention(m));
         eprintln!("  (ryvex-c in {}, clang in {})", if ryvex_thumb { "Thumb-2" } else { "A32" }, m.flags[3]);
+    }
+}
+
+/// The calling convention between ryvex-c and clang on the older versions
+/// of 32-bit ARM, the two in the same convention of floats: in the core
+/// registers (ARMv4T and ARMv5TE without VFP, whose floats the functions of
+/// the run-time ABI compute, and ARMv6 with VFPv2), or in the VFP registers
+/// (ARMv6 and ARMv6KZ, `gnueabihf`).
+#[test]
+fn ryvex_c_and_clang_call_each_other_on_the_older_arm() {
+    for m in [ARMV4T, ARMV5TE, ARMV6_SOFTFP, ARMV6, ARMV6KZ] {
+        calling_convention(m);
+    }
+}
+
+/// The same with many variable arguments, of mixed types, most on the
+/// stack.
+#[test]
+fn ryvex_c_and_clang_pass_many_variable_arguments_on_the_older_arm() {
+    for m in [ARMV4T, ARMV5TE, ARMV6_SOFTFP, ARMV6, ARMV6KZ] {
+        many_variable_arguments(m);
+    }
+}
+
+/// With the C library of Debian's armel (ARMv5TE, soft float): the frames
+/// of `abi/vla_unwind.c` walked by its unwinder, and the `long double` of 64
+/// bits given to its `printf` (`libc/long_double.c`), as on ARMv7; the code
+/// of ryvex-c for ARMv5TE, and for ARMv4T (`pop` into lr and `bx lr`).
+#[test]
+fn the_c_library_of_armel_runs_the_programs_of_armv5te_and_armv4t() {
+    for m in [ARMV5TE_GLIBC, ARMV4T_GLIBC] {
+        ryvex_codegen::arm::with(m.profile(), || {
+            vla_unwinding(m);
+            double_long_double_with_libc(m);
+        });
     }
 }
 
@@ -1906,10 +2060,7 @@ impl Machine {
         let program = dir.0.join("program");
         std::fs::write(&program, bytes).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let out = match self.qemu() {
-            Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
-            None => Command::new(&program).output().unwrap(),
-        };
+        let out = self.command(&program).output().unwrap();
         (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
     }
 }

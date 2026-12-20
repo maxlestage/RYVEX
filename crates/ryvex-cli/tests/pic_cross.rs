@@ -151,6 +151,20 @@ const ARMV7: Machine = Machine {
     gnu_ld: None,
 };
 
+/// ARMv6KZ, as clang reads `arm-linux-gnueabihf` (ARMv7 is asked with
+/// `-march=armv7-a`): no `movw` and `movt`, the address of a symbol of the
+/// module from a word after the code that holds its distance from the
+/// place (`R_ARM_REL32`), as clang's literal pools have it.
+const ARMV6KZ: Machine = Machine {
+    relocs: &[
+        ("R_ARM_GOT_PREL", "counter"),
+        ("R_ARM_REL32", "hidden_static"),
+        ("R_ARM_GOT_PREL", "stdout"),
+        ("R_ARM_CALL", "fflush"),
+    ],
+    ..ARMV7
+};
+
 /// ARMv7 in Thumb-2 (`-mthumb`): the same relocations, those of Thumb for
 /// the instructions.
 const ARMV7_THUMB: Machine = Machine {
@@ -522,9 +536,21 @@ fn i686_shared_libraries_and_programs_of_position() {
     shared_libraries(&I686);
 }
 
+/// ARMv7, asked with `-march=armv7-a`: clang 21 reads
+/// `arm-linux-gnueabihf` as ARMv6KZ, and so does RYVEX.
 #[test]
 fn armv7_shared_libraries_and_programs_of_position() {
-    shared_libraries(&ARMV7);
+    shared_libraries_in(&ARMV7, "pic-armv7", &["-march=armv7-a"], &["-march=armv7-a"]);
+}
+
+/// `arm-linux-gnueabihf` as clang reads it, ARMv6KZ: the libraries and the
+/// programs of position of both compilers, run on the libraries of Debian's
+/// armhf. Both are told the processor: the clang of Debian and Ubuntu
+/// reads the triple as ARMv7-A.
+#[test]
+fn armv6kz_shared_libraries_and_programs_of_position() {
+    let armv6kz = &["-march=armv6kz", "-mfpu=vfpv2"];
+    shared_libraries_in(&ARMV6KZ, "pic-armv6kz", armv6kz, armv6kz);
 }
 
 /// The same with `-mthumb`: the code of RYVEX in Thumb-2 with clang's in
@@ -532,8 +558,9 @@ fn armv7_shared_libraries_and_programs_of_position() {
 /// pointers to functions with the bit of Thumb, returned by `dlsym` too).
 #[test]
 fn armv7_thumb_shared_libraries_and_programs_of_position() {
-    shared_libraries_in(&ARMV7_THUMB, "pic-armv7-thumb", &["-mthumb"], &["-mthumb"]);
-    shared_libraries_in(&ARMV7_THUMB, "pic-armv7-thumb-arm", &["-mthumb"], &["-marm"]);
+    let thumb = &["-march=armv7-a", "-mthumb"];
+    shared_libraries_in(&ARMV7_THUMB, "pic-armv7-thumb", thumb, thumb);
+    shared_libraries_in(&ARMV7_THUMB, "pic-armv7-thumb-arm", thumb, &["-march=armv7-a", "-marm"]);
 }
 
 #[test]

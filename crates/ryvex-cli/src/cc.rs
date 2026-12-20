@@ -244,6 +244,10 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     // The extensions of x86-64 the code may use (-msse4.1, -mavx, -march=),
     // and the macros of clang for them.
     let _cpu = ryvex_codegen::cpu::scoped(line.cpu);
+    // The version of 32-bit ARM, its unit of floats and their convention
+    // (the triple, -march=, -mcpu=, -mfpu=, -mfloat-abi=), and the macros
+    // of clang for them.
+    let _arm = ryvex_codegen::arm::scoped(line.arm);
     if line.stage == Stage::Preprocess || line.deps.as_ref().is_some_and(|d| d.only) {
         return preprocess(&line, &sources);
     }
@@ -295,8 +299,9 @@ pub fn command(args: Vec<String>) -> Result<ExitCode, String> {
     let _frame = ryvex_codegen::frame_pointer::scoped(line.keeps_frame_pointer());
     // Thumb-2 for ARMv7 (-mthumb).
     let _thumb = ryvex_codegen::thumb::scoped(line.thumb);
-    // What the build optimizes for, in the build attributes of ARMv7.
-    let _goal = ryvex_codegen::opt_goal::scoped(Some(line.opt_goal));
+    // What the build optimizes for, in the build attributes of ARMv7: on
+    // Linux, as clang writes it, not for Android.
+    let _goal = ryvex_codegen::opt_goal::scoped((!target.is_android()).then_some(line.opt_goal));
     let last = sources.len() - 1;
     // The objects of the C files of a program the system links.
     let mut objects = vec![];

@@ -34,6 +34,7 @@
 //! `pass_object_size`...), and those of RYVEX for macOS turn them on by
 //! default (see `ryvex_c::fortify`).
 
+use ryvex_codegen::arm::Profile;
 use ryvex_codegen::cpu::Features;
 use ryvex_codegen::pic::Model;
 use ryvex_codegen::{Abi, Arch, Os, Target};
@@ -128,7 +129,7 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    x86-64-v2, x86-64-v3 (x86-64-v4: the same), a processor of Intel or AMD
                    (nehalem, sandybridge, haswell, znver4...), or native: that of this
                    machine, read by cpuid; another CPU is the baseline. For i686 accepted
-                   with no effect, as -march= for the other architectures
+                   with no effect, as -march= for the other architectures but 32-bit ARM
   -mstackrealign   i686: every function aligns the stack to 16 bytes itself (push ebp;
                    mov ebp, esp; and esp, -16, as clang does), for code called with a
                    stack aligned to 4 only (old i386 code, callbacks of Android); its
@@ -144,7 +145,20 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    LOCAL_ARM_MODE are thumb by default) and nothing for arm, which is then
                    the A32 of the triple. Objects of both kinds, and of clang, link
                    together (blx). Accepted with no effect on the other targets
-  -mtune=, -mcpu=  accepted: no effect
+  -march=, -mcpu=, -mfpu=, -mfloat-abi=
+                   32-bit ARM: the version and the floats, as clang reads them after the
+                   triple. clang reads arm-linux-gnueabi and arm-linux-androideabi as
+                   ARMv4T without VFP, arm-linux-gnueabihf as ARMv6KZ with VFPv2,
+                   armv5te-... as ARMv5TE, armv6-... as ARMv6 with VFPv2, and so does
+                   RYVEX: A32 without what each version lacks (movw, blx, uxtb...), and
+                   without VFP the floats computed by the functions of the run-time ABI
+                   of ARM (__aeabi_dadd..., of libgcc or compiler-rt). -march=armv4t,
+                   armv5te, armv6, armv6k, armv6kz, armv7-a (and later, which run its
+                   code); -mcpu=arm7tdmi, arm926ej-s, arm1136jf-s, arm1176jzf-s, cortex-a...;
+                   -mfpu=none or a unit of VFP (from ARMv6 on); -mfloat-abi=soft, softfp
+                   (floats in the core registers, as gnueabi and Android have them) or
+                   hard (gnueabihf). Thumb is Thumb-2: -mthumb is refused before ARMv7
+  -mtune=          accepted: no effect; -mcpu= too for the other architectures
   -m64, -m32       the 64-bit target, i686 for -m32 on x86-64
   --target=TRIPLE, -target TRIPLE, --sysroot=DIR
                    x86_64-linux-gnu, aarch64-linux-gnu, aarch64-linux-android21,
@@ -281,6 +295,12 @@ pub struct Line {
     /// ([`ryvex_codegen::thumb`]); false for the other targets. A triple
     /// `thumbv7...` does not ask for it, as clang's driver has it.
     pub thumb: bool,
+    /// The version of 32-bit ARM, its unit of floats and their convention
+    /// ([`ryvex_codegen::arm`]), as clang reads them from the triple
+    /// (`arm-linux-gnueabi` is ARMv4T without VFP, `arm-linux-gnueabihf`
+    /// ARMv6KZ with VFPv2), then from `-mcpu=`, `-march=`, `-mfpu=` and
+    /// `-mfloat-abi=`; the default for the other targets.
+    pub arm: ryvex_codegen::arm::Profile,
     /// What the option `-O...` (the last one) says the build optimizes for,
     /// as clang records it in the build attributes of ARMv7
     /// ([`ryvex_codegen::opt_goal`]): the best debugging without one.
@@ -472,6 +492,8 @@ pub fn triple(target: Target) -> String {
                 Arch::Sparc64 => "sparc64-linux-gnu",
                 Arch::I686 => "i686-linux-gnu",
                 Arch::Riscv32 => "riscv32-linux-gnu",
+                // The soft-float convention ([`ryvex_codegen::arm`]).
+                Arch::Armv7 if target.softfp() => "arm-linux-gnueabi",
                 Arch::Armv7 => "arm-linux-gnueabihf",
                 Arch::Wasm32 => "wasm32",
             };
@@ -502,9 +524,15 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
     let unknown = || format!("unknown target {name}");
     let mut parts = name.split('-');
     let arch_name = parts.next().unwrap_or("");
+    // Every version of 32-bit ARM is the architecture of the backend of
+    // ARM, whose profile ([`arm_profile`]) says the version.
+    let arm = ryvex_codegen::arm::Level::of_triple(arch_name, false);
+    if let Some(Err(why)) = arm {
+        return Err(why);
+    }
     let arch_name = match arch_name {
         "powerpc64le" => "ppc64le",
-        "armv7a" | "armv7l" | "armv7hl" | "armv7" | "arm" => "armv7",
+        _ if arm.is_some() => "armv7",
         other => other,
     };
     Arch::from_name(arch_name).ok_or_else(unknown)?;
@@ -537,6 +565,9 @@ pub fn parse_target(name: &str) -> Result<Target, String> {
             "darwin" | "macos" | "macosx" => os = Some(Os::Macos),
             "gnu" | "gnullvm" => gnu = true,
             "pc" | "unknown" | "none" | "apple" | "gnueabihf" | "gnuabi" | "gnuabielfv" | "msvc" | "elf" | "w" => {}
+            // The soft-float convention of ARM Linux (`arm-linux-gnueabi`):
+            // its profile says it.
+            "gnueabi" if arm.is_some() => {}
             // MinGW-w64 (`x86_64-w64-mingw32`, `x86_64-pc-windows-gnu`):
             // the programs are linked with its run-time ([`crate::mingw`]).
             "mingw" => os = Some(Os::Windows),
@@ -700,6 +731,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
         stack_realign: false,
         frame_pointer: None,
         thumb: false,
+        arm: ryvex_codegen::arm::Profile::DEFAULT,
         opt_goal: ryvex_codegen::opt_goal::Goal::BestDebugging,
         mingw: false,
         mingw_root: None,
@@ -713,6 +745,16 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     let mut freestanding = false;
     // -mthumb, -marm: the last one.
     let mut thumb = false;
+    // The triple of the last --target, and -mcpu=, -march=, -mfpu=,
+    // -mfloat-abi= (the last of each), read for 32-bit ARM once the target
+    // is known.
+    let mut triple_name: Option<String> = None;
+    let (mut mcpu, mut march, mut mfpu, mut float_abi): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = (None, None, None, None);
     // --sysroot: where the headers of the C library are, once the target
     // is known (Android has some for each architecture); -nostdinc wins.
     let (mut sysroot, mut nostdinc): (Option<PathBuf>, bool) = (None, false);
@@ -800,6 +842,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 let name = value(&mut args, &a, "")?;
                 set_target(o, parse_target(&name)?)?;
                 line.mingw = mingw_triple(&name);
+                triple_name = Some(name);
             }
             "--mingw" => line.mingw_root = Some(PathBuf::from(value(&mut args, "--mingw", "")?)),
             _ if a.starts_with("--mingw=") => line.mingw_root = Some(PathBuf::from(&a["--mingw=".len()..])),
@@ -820,6 +863,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 let name = &a["--target=".len()..];
                 set_target(o, parse_target(name)?)?;
                 line.mingw = mingw_triple(name);
+                triple_name = Some(name.to_string());
             }
             _ if a.starts_with("--sysroot=") => sysroot = Some(PathBuf::from(&a["--sysroot=".len()..])),
             _ if a.starts_with("-print-") || a.starts_with("--print-") => line.query = Some(Query::System(a)),
@@ -916,14 +960,22 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 let lib = value(&mut args, "-l", &a[2..])?;
                 line.inputs.push(Input::Link(format!("-l{lib}")));
             }
-            _ if a.starts_with("-mtune=") || a.starts_with("-mcpu=") => {}
+            _ if a.starts_with("-mtune=") => {}
+            _ if a.starts_with("-mcpu=") => mcpu = Some(a["-mcpu=".len()..].to_string()),
+            _ if a.starts_with("-mfpu=") => mfpu = Some(a["-mfpu=".len()..].to_string()),
+            _ if a.starts_with("-mfloat-abi=") => float_abi = Some(a["-mfloat-abi=".len()..].to_string()),
             "-fno-omit-frame-pointer" => line.frame_pointer = Some(true),
             "-fomit-frame-pointer" => line.frame_pointer = Some(false),
             "-mstackrealign" => line.stack_realign = true,
             "-mno-stackrealign" => line.stack_realign = false,
             "-mthumb" => thumb = true,
             "-marm" => thumb = false,
-            _ if a.starts_with("-march=") || Features::BASELINE.option(&a).is_some() => cpu_options.push(a),
+            _ if a.starts_with("-march=") || Features::BASELINE.option(&a).is_some() => {
+                if let Some(name) = a.strip_prefix("-march=") {
+                    march = Some(name.to_string());
+                }
+                cpu_options.push(a)
+            }
             "-mfpmath=sse" | "-mieee-fp" | "-mcmodel=small" if matches!(o.arch, Arch::X86_64 | Arch::I686) => {}
             _ if a.starts_with("-ffreestanding") => {
                 freestanding = true;
@@ -1007,6 +1059,19 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
     let target = line.opts.target();
     // Only the backend of i686 realigns the stack.
     line.stack_realign &= target.arch == Arch::I686;
+    if target.arch == Arch::Armv7 {
+        let options = ArmOptions { mcpu: mcpu.as_deref(), march: march.as_deref(), mfpu: mfpu.as_deref() };
+        line.arm = arm_profile(target, triple_name.as_deref(), options, float_abi.as_deref())?;
+        if thumb && !line.arm.level.has_v7() {
+            return Err(format!(
+                "-mthumb: RYVEX writes Thumb-2 code, which ARMv7 has, not the Thumb-1 of {}: compile in A32 (-marm, \
+                 the default)",
+                line.arm.level.name()
+            ));
+        }
+    } else if let Some(option) = mfpu.map(|v| format!("-mfpu={v}")).or(float_abi.map(|v| format!("-mfloat-abi={v}"))) {
+        return Err(format!("{option}: an option of 32-bit ARM, not of {}", target.name()));
+    }
     // Only the backend of ARMv7 writes Thumb-2, with the macros of clang.
     line.thumb = thumb && target.arch == Arch::Armv7;
     if line.thumb {
@@ -1051,8 +1116,8 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
 /// them (`__SSE4_1__`, `__AVX__`...) for the processor of the thread
 /// ([`ryvex_c::pp::predefined`]), before the `-D` and `-U`. For i686 they
 /// are accepted with no effect (its backend computes the vectors lane by
-/// lane), for the other architectures `-march=` too, and the extensions of
-/// x86-64 refused.
+/// lane), for the other architectures `-march=` too (32-bit ARM reads it
+/// for its version, [`arm_profile`]), and the extensions of x86-64 refused.
 fn cpu_of(o: &mut ryvex_c::Options, options: &[String]) -> Result<Features, String> {
     let mut cpu = Features::BASELINE;
     for a in options {
@@ -1064,6 +1129,63 @@ fn cpu_of(o: &mut ryvex_c::Options, options: &[String]) -> Result<Features, Stri
         }
     }
     Ok(cpu)
+}
+
+/// `-mcpu=`, `-march=` and `-mfpu=` as given (the last of each).
+struct ArmOptions<'a> {
+    mcpu: Option<&'a str>,
+    march: Option<&'a str>,
+    mfpu: Option<&'a str>,
+}
+
+/// The profile of 32-bit ARM of a command ([`ryvex_codegen::arm`]): that of
+/// the triple (ARMv7-A without one), the processor of `-mcpu=`, the version
+/// of `-march=` (with the unit of floats of each), the unit of `-mfpu=`, the
+/// convention of `-mfloat-abi=`, as clang reads them. The floats cross calls
+/// in the VFP registers with `gnueabihf`, and on ARMv7-A Linux unless the
+/// triple says `gnueabi` (`armv7`, `armv7-linux`: RYVEX's names, hard
+/// float as they always were); in the core registers otherwise, Android
+/// whatever it is told. The older versions are compiled for Linux and
+/// Android.
+fn arm_profile(
+    target: Target,
+    triple: Option<&str>,
+    o: ArmOptions,
+    float_abi: Option<&str>,
+) -> Result<Profile, String> {
+    let parts: Vec<&str> = triple.map(|t| t.split('-').collect()).unwrap_or_default();
+    let soft = parts.contains(&"gnueabi") || target.is_android();
+    let mut profile = Profile { hard_float: !soft, ..Profile::DEFAULT };
+    if let Some(p) = Profile::of_triple(parts.first().copied().unwrap_or(""), parts.contains(&"gnueabihf")) {
+        profile = p?;
+        profile.hard_float |= profile.level.has_v7() && !soft;
+    }
+    if let Some(cpu) = o.mcpu
+        && let Some(found) = ryvex_codegen::arm::Level::of_mcpu(cpu)
+    {
+        let (level, vfp) = found?;
+        profile = Profile { level, vfp, ..profile };
+    }
+    if let Some(arch) = o.march {
+        let level = ryvex_codegen::arm::Level::of_march(arch)?;
+        profile = Profile { level, vfp: level.has_vfp(), ..profile };
+    }
+    if let Some(fpu) = o.mfpu {
+        profile = profile.with_fpu(fpu)?;
+    }
+    if let Some(abi) = float_abi {
+        profile = profile.with_float_abi(abi)?;
+    }
+    if target.is_android() && profile.hard_float {
+        return Err(format!(
+            "-mfloat-abi=hard: Android passes floats in the core registers ({}), as its libraries do",
+            target.name()
+        ));
+    }
+    if profile != Profile::DEFAULT && target.is_freebsd() {
+        return Err(format!("{}: RYVEX compiles for ARMv7-A with hard float there", target.name()));
+    }
+    profile.checked()
 }
 
 /// A file of the command line: C, or for the linker.
@@ -1210,6 +1332,8 @@ pub fn system_cc() -> String {
 /// Answers a query: `--version`, `-dumpmachine`, `-dumpversion`, `-print-...`.
 pub fn answer(query: &Query, line: &Line) -> Result<std::process::ExitCode, String> {
     let target = line.opts.target();
+    // The convention of the floats of 32-bit ARM names the triple.
+    let _arm = ryvex_codegen::arm::scoped(line.arm);
     match query {
         Query::Version => {
             println!("{}", version_line());
@@ -1395,6 +1519,67 @@ mod tests {
         let i686 = parse(args(&["--target=i686-linux-gnu", "-msse4.2", "-c", "a.c"])).unwrap();
         assert_eq!(i686.cpu, Features::BASELINE);
         assert!(parse(args(&target(&["-mno-sse2"]))).is_err());
+    }
+
+    /// The versions of 32-bit ARM as clang 21 reads their triples
+    /// (`arm-linux-gnueabi` and `arm-linux-androideabi` ARMv4T without VFP,
+    /// `arm-linux-gnueabihf` ARMv6KZ with VFPv2, `armv5te-...` ARMv5TE),
+    /// then `-mcpu=`, `-march=`, `-mfpu=` and `-mfloat-abi=`; the macros of
+    /// clang for each; Thumb-1, the hard-float convention without VFP and
+    /// VFP before ARMv6 refused.
+    #[test]
+    fn versions_of_arm_as_clang_reads_them() {
+        use ryvex_codegen::arm::{Level, Profile};
+        let profile = |more: &[&str]| parse(args(&[more, &["-c", "a.c"]].concat())).map(|l| l.arm);
+        let p = |level, vfp, hard_float| Ok(Profile { level, vfp, hard_float });
+        assert_eq!(profile(&["--target=arm-linux-gnueabi"]), p(Level::V4t, false, false));
+        assert_eq!(profile(&["--target=arm-linux-androideabi21"]), p(Level::V4t, false, false));
+        assert_eq!(profile(&["--target=arm-linux-gnueabihf"]), p(Level::V6kz, true, true));
+        assert_eq!(profile(&["--target=armv5te-linux-gnueabi"]), p(Level::V5te, false, false));
+        assert_eq!(profile(&["--target=armv6-linux-androideabi21"]), p(Level::V6, true, false));
+        assert_eq!(profile(&["--target=armv7a-linux-gnueabihf"]), Ok(Profile::DEFAULT));
+        assert_eq!(profile(&["--target=armv7a-linux-gnueabi"]), p(Level::V7, true, false));
+        assert_eq!(profile(&["--target=armv7a-linux-androideabi21"]), p(Level::V7, true, false));
+        // Without an environment: RYVEX's names of ARMv7 as they were, the
+        // older versions as clang reads them.
+        assert_eq!(profile(&["--target=armv7-linux"]), Ok(Profile::DEFAULT));
+        assert_eq!(profile(&["--target=armv7"]), Ok(Profile::DEFAULT));
+        assert_eq!(profile(&["--target=arm-linux"]), p(Level::V4t, false, false));
+        assert_eq!(profile(&["--target=armv6-linux"]), p(Level::V6, true, false));
+        // The options after the triple, as clang reads them.
+        assert_eq!(profile(&["--target=arm-linux-gnueabihf", "-march=armv7-a"]), Ok(Profile::DEFAULT));
+        assert_eq!(profile(&["--target=armv7a-linux-gnueabi", "-mcpu=arm926ej-s"]), p(Level::V5te, false, false));
+        assert_eq!(profile(&["--target=armv6-linux-gnueabi", "-mfloat-abi=soft"]), p(Level::V6, false, false));
+        assert_eq!(profile(&["--target=armv7a-linux-gnueabihf", "-mfpu=vfpv3-d16"]), Ok(Profile::DEFAULT));
+        assert_eq!(
+            profile(&["--target=armv7a-linux-androideabi21", "-mfloat-abi=softfp", "-mfpu=vfpv3-d16"]),
+            p(Level::V7, true, false)
+        );
+        assert!(profile(&["--target=armv5te-linux-gnueabihf"]).unwrap_err().contains("hard-float"));
+        assert!(profile(&["--target=armv5te-linux-gnueabi", "-mfpu=vfp"]).unwrap_err().contains("ARMv6"));
+        assert!(profile(&["--target=arm-linux-gnueabi", "-mthumb"]).unwrap_err().contains("Thumb-1"));
+        assert!(profile(&["--target=armv7a-linux-androideabi21", "-mfloat-abi=hard"]).unwrap_err().contains("Android"));
+        assert!(profile(&["--target=x86_64-linux-gnu", "-mfloat-abi=soft"]).unwrap_err().contains("32-bit ARM"));
+        assert!(parse_target("armv4-linux-gnueabi").unwrap_err().contains("ARMv4T"));
+        assert!(parse_target("thumbv6m-none-eabi").is_err());
+        assert!(parse_target("arm-none-eabi").is_err());
+        assert!(parse_target("x86_64-linux-gnueabi").is_err());
+        // The macros of the version, and of the floats of each.
+        let macros = |triple: &str| {
+            let l = parse(args(&[&format!("--target={triple}"), "-c", "a.c"])).unwrap();
+            ryvex_codegen::arm::with(l.arm, || ryvex_c::pp::predefined(l.opts.target()))
+        };
+        let v4t = macros("arm-linux-gnueabi");
+        assert!(v4t.contains("__ARM_ARCH 4\n") && v4t.contains("__ARM_ARCH_4T__") && v4t.contains("__SOFTFP__"));
+        assert!(!v4t.contains("__ARM_PCS_VFP") && !v4t.contains("__ARM_FP ") && !v4t.contains("__ARM_ARCH_PROFILE"));
+        let v6kz = macros("arm-linux-gnueabihf");
+        assert!(v6kz.contains("__ARM_ARCH_6KZ__") && v6kz.contains("__ARM_PCS_VFP") && v6kz.contains("__ARM_FP 0xc"));
+        assert!(!v6kz.contains("__SOFTFP__") && !v6kz.contains("__ARM_VFPV3__"));
+        let android = macros("armv5te-linux-androideabi21");
+        assert!(android.contains("__ARM_ARCH_5TE__") && android.contains("__SOFTFP__"));
+        // -dumpmachine: Debian's names of the two conventions.
+        let soft = parse(args(&["--target=arm-linux-gnueabi", "-c", "a.c"])).unwrap();
+        assert_eq!(ryvex_codegen::arm::with(soft.arm, || triple(soft.opts.target())), "arm-linux-gnueabi");
     }
 
     /// `-mthumb` and `-marm` for armv7, the last one counting; a triple of

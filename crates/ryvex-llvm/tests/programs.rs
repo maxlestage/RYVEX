@@ -466,6 +466,32 @@ attributes #2 = {{ nounwind \"target-cpu\"=\"pentium4\" }}
     assert!(!ryvex_llvm::import_for(&module("#2", "#2"), i686).unwrap().stack_realign);
 }
 
+/// The LLVM IR of the older versions of 32-bit ARM, which clang reads
+/// from `arm-linux-gnueabi` (ARMv4T) or `armv6-...`, and of the soft-float
+/// convention of ARMv7 Linux, is refused with the reason, not imported as
+/// ARMv7-A with hard float; ARMv7-A with `gnueabihf` and Android are not.
+#[test]
+fn the_ir_of_the_older_arm_is_refused() {
+    for (triple, why) in [
+        ("armv4t-unknown-linux-gnueabi", "armv4t"),
+        ("armv5e-unknown-linux-gnueabi", "armv5te"),
+        ("armv6kz-unknown-linux-gnueabihf", "armv6kz"),
+        ("armv4t-unknown-linux-android21", "armv4t"),
+        ("armv7-unknown-linux-gnueabi", "core registers"),
+    ] {
+        assert_eq!(ryvex_llvm::triple_target(triple), None, "{triple}");
+        let text = format!("target triple = \"{triple}\"\ndefine i32 @f() {{\n  ret i32 1\n}}\n");
+        let armv7 = ryvex_codegen::Target::new(Arch::Armv7, ryvex_codegen::Os::Linux);
+        let e = ryvex_llvm::import_for(&text, armv7).err().unwrap_or_else(|| panic!("{triple}: imported"));
+        assert!(e.to_string().contains(why), "{triple}: {e}");
+    }
+    for triple in ["armv7-unknown-linux-gnueabihf", "thumbv7-unknown-linux-gnueabihf", "armv7-unknown-linux-android21"]
+    {
+        assert_eq!(ryvex_llvm::refused_arm(triple), None, "{triple}");
+        assert_eq!(ryvex_llvm::triple_target(triple).map(|t| t.arch), Some(Arch::Armv7), "{triple}");
+    }
+}
+
 /// Thumb-2 as clang `-mthumb` says it: a triple `thumbv7...` and
 /// `+thumb-mode` among the `"target-features"` of the functions (which say
 /// it alone with another triple, and `-thumb-mode` for A32); the triple

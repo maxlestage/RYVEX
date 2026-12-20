@@ -21,6 +21,13 @@
 //!   the program in the set of the mode), and the programs print what
 //!   clang's print.
 //!
+//! - the older versions of ARM as clang reads them
+//!   (`arm-linux-androideabi21`, ARMv4T without VFP, `armv5te-` and
+//!   `armv6-linux-androideabi21`): `ryvex cc`, under that name too, writes
+//!   the build attributes of clang's objects, and a program of floats and
+//!   divisions linked statically with bionic prints what clang's prints;
+//!   `-mthumb`, Thumb-1 there, is refused.
+//!
 //! Skipped with a message when no NDK is named, or when what a test needs
 //! is missing (qemu-arm, CMake, the `build/cmake` of the NDK); with an NDK
 //! named and `CI` set, such a test fails: a test that passes there has run.
@@ -184,6 +191,69 @@ fn ryvex_cc_chooses_the_instruction_set_of_armv7_android_as_clang() {
     }
     assert!(set[0].ends_with("A32") && set[2].ends_with("Thumb-2"), "{set:?}");
     eprintln!("{TRIPLE}: as the clang of the NDK, {}", set.join(", "));
+}
+
+/// The older versions of ARM, as the clang of the NDK reads their triples:
+/// the objects of `ryvex cc`, and of `ryvex` named `TRIPLE-clang`, have the
+/// build attributes of clang's (`Tag_CPU_name`, `Tag_CPU_arch`, Thumb-1,
+/// VFPv2 on ARMv6), and a program linked statically with bionic (the NDK
+/// has it for ARMv7) prints what clang's prints; `-mthumb` is refused.
+#[test]
+fn ryvex_cc_reads_the_older_arm_of_android_as_clang() {
+    let Some(ndk) = Ndk::find() else { return };
+    let dir = TempDir::new("older");
+    let source = dir.path("p.c");
+    std::fs::write(
+        &source,
+        "#include <stdio.h>\n\
+         int f(int a, int b) { return a / b + a % b; }\n\
+         double g(double x, float y) { return x * y + (double)(long long)(x * 1e10) / 3; }\n\
+         int main(int argc, char **argv) {\n\
+           (void)argv;\n\
+           printf(\"%d %.17g %u\\n\", f(-1000, argc + 6), g(argc * 1.25, 3.5f), (unsigned)(argc * 3e9));\n\
+           return 0;\n\
+         }\n",
+    )
+    .unwrap();
+    let source = source.to_str().unwrap();
+    // The attributes as llvm-readelf reads them, each with its value.
+    let attributes = |object: &Path| {
+        let mut c = Command::new(ndk.toolchain.join("bin/llvm-readelf"));
+        c.arg("--arch-specific").arg(object);
+        let text = run(c, "llvm-readelf");
+        let at = text.find("BuildAttributes").unwrap_or_else(|| panic!("{}: no attributes", object.display()));
+        text[at..].to_string()
+    };
+    for triple in ["arm-linux-androideabi21", "armv5te-linux-androideabi21", "armv6-linux-androideabi21"] {
+        let target = format!("--target={triple}");
+        let objects = ["clang.o", "ryvex.o", "named.o"].map(|o| dir.path(o));
+        let mut clang = Command::new(ndk.toolchain.join("bin/clang"));
+        clang.args([&target, "-O2", "-c", source, "-o"]).arg(&objects[0]);
+        run(clang, "clang");
+        let mut ryvex = Command::new(RYVEX);
+        ryvex.args(["cc", &target, "-O2", "-c", source, "-o"]).arg(&objects[1]);
+        run(ryvex, "ryvex cc");
+        let mut by_name = Command::new(link_to_ryvex(&dir.0, &format!("{triple}-clang")));
+        by_name.args(["-O2", "-c", source, "-o"]).arg(&objects[2]);
+        run(by_name, "ryvex as the NDK's clang");
+        let wanted = attributes(&objects[0]);
+        assert_eq!(attributes(&objects[1]), wanted, "{triple}: the build attributes of ryvex cc");
+        assert_eq!(attributes(&objects[2]), wanted, "{triple}: the build attributes of ryvex by name");
+        let exes = ["clang", "ryvex"].map(|e| dir.path(e));
+        let mut clang = Command::new(ndk.toolchain.join("bin/clang"));
+        clang.args([&target, "-static", "-O2", source, "-o"]).arg(&exes[0]);
+        run(clang, "clang");
+        let mut ryvex = Command::new(RYVEX);
+        ryvex.args(["cc", &target, "-static", "-O2", source, "-o"]).arg(&exes[1]);
+        run(ryvex, "ryvex cc");
+        let want = ndk.run(&exes[0]);
+        assert_eq!(ndk.run(&exes[1]), want, "{triple}");
+        let thumb = Command::new(RYVEX).args(["cc", &target, "-mthumb", "-c", source, "-o"]).arg(&objects[1]).output();
+        let thumb = thumb.unwrap();
+        assert!(!thumb.status.success(), "{triple}: -mthumb");
+        assert!(String::from_utf8_lossy(&thumb.stderr).contains("Thumb-1"), "{triple}: -mthumb");
+        eprintln!("{triple}: the attributes of clang, {}", want.0.trim());
+    }
 }
 
 /// The two sides of `interworking.c`, one by `ryvex cc` and the other by

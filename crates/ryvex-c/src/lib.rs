@@ -410,14 +410,22 @@ pub struct Preprocessed {
 
 impl Preprocessed {
     /// Everything the parser and the lowering read of the unit: the target,
-    /// the kind and text of each token, and the packing of structures. The
+    /// the version of 32-bit ARM and the convention of its floats
+    /// (`ryvex_codegen::arm`, nothing for the default), the kind and text of
+    /// each token, and the packing of structures. The
     /// places of the tokens (lines, files) reach only diagnostics, and are
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 4\0");
+        out.extend_from_slice(b"ryvex-c front-end 5\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
+        let arm = ryvex_codegen::arm::current().key();
+        if !arm.is_empty() {
+            out.extend_from_slice(b"arm ");
+            out.extend_from_slice(&arm);
+            out.push(0);
+        }
         if !self.fp_contract {
             out.extend_from_slice(b"-ffp-contract=off\0");
         }

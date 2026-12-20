@@ -56,6 +56,9 @@ fn triple(target: Target) -> &'static str {
         Arch::Sparc64 => "sparc64-linux-gnu",
         Arch::I686 => "i686-linux-gnu",
         Arch::Riscv32 => "riscv32-linux-gnu",
+        // The soft-float convention of ARM ([`ryvex_codegen::arm`]): Debian's
+        // armel.
+        Arch::Armv7 if target.softfp() => "arm-linux-gnueabi",
         Arch::Armv7 => "arm-linux-gnueabihf",
         Arch::Wasm32 => "wasm32",
     }
@@ -87,6 +90,7 @@ fn interpreter(target: Target) -> &'static str {
         Arch::Sparc64 => "/lib64/ld-linux.so.2",
         Arch::I686 => "/lib/ld-linux.so.2",
         Arch::Riscv32 => "/lib/ld-linux-riscv32-ilp32d.so.1",
+        Arch::Armv7 if target.softfp() => "/lib/ld-linux.so.3",
         Arch::Armv7 => "/lib/ld-linux-armhf.so.3",
         Arch::Wasm32 => "",
     }

@@ -414,6 +414,13 @@ fn write_elf(
         // ELFv1.
         flags = 1;
     }
+    if arch == Arch::Armv7 && !crate::arm::current().hard_float {
+        // The soft-float convention of ARM Linux (`gnueabi`, see
+        // `crate::arm`): none said in an object, as clang has it (the
+        // linker reads the build attributes), EF_ARM_ABI_FLOAT_SOFT in an
+        // executable, as the linkers write it.
+        flags = if kind == 1 { 0x0500_0000 } else { 0x0500_0200 };
+    }
     if matches!(arch, Arch::Mips64el | Arch::Mips64) && kind == 1 && crate::pic::current().model.is_relocatable() {
         // Position-independent code (EF_MIPS_PIC), see `crate::pic`.
         flags |= 2;

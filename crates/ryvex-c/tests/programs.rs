@@ -10,8 +10,16 @@
 //! for the target, linked by `ld.lld` without a C library; i686 runs them
 //! with the stack realigned too (`-mstackrealign`), ARMv7 in Thumb-2 too
 //! (`-mthumb`, against clang's `-mthumb`, and linked with the objects of
-//! clang in the other set). The tests are skipped, with a message, when the
-//! tools are missing.
+//! clang in the other set). The older versions of 32-bit ARM
+//! ([`ryvex_codegen::arm`]) run too, against clang for the same triple, on
+//! the processor qemu emulates for each, which refuses what it does not
+//! have: `arm-linux-gnueabi` (ARMv4T, soft float) on the TI925T,
+//! `armv5te-linux-gnueabi` on the ARM926EJ-S, `armv6-linux-gnueabihf`
+//! (VFPv2) on the ARM1136JF-S, `arm-linux-gnueabihf` (ARMv6KZ) on the
+//! ARM1176JZF-S; without VFP, the functions of floats of the run-time ABI
+//! that clang's programs and RYVEX's call are those RYVEX writes
+//! ([`ryvex_armv7::softfloat`]). The tests are skipped, with a message,
+//! when the tools are missing.
 //!
 //! The programs are those of `tests/c` and `tests/real`, and those of
 //! `crates/ryvex-llvm/tests/c`, written for clang (which evaluates arguments
@@ -21,6 +29,7 @@
 //! `name`.
 
 use ryvex_c::{Arch, Level, Options};
+use ryvex_codegen::arm::Profile;
 use ryvex_codegen::{Backend, elf};
 use ryvex_ir::{Inst, Module, interp};
 use std::path::{Path, PathBuf};
@@ -66,11 +75,20 @@ type Outcome = (String, i32);
 /// Runs an executable, under an emulator if one is given. Retries while
 /// another test holds the file open for writing (ETXTBSY).
 fn run_exe(emulator: Option<&str>, path: &Path) -> Result<Outcome, String> {
+    run_exe_on(emulator, None, path)
+}
+
+/// [`run_exe`], qemu emulating the processor `cpu` (`-cpu`) when one is
+/// given.
+fn run_exe_on(emulator: Option<&str>, cpu: Option<&str>, path: &Path) -> Result<Outcome, String> {
     let mut tries = 0;
     loop {
         let mut cmd = match emulator {
             Some(e) => {
                 let mut c = Command::new(e);
+                if let Some(cpu) = cpu {
+                    c.args(["-cpu", cpu]);
+                }
                 c.arg(path);
                 c
             }
@@ -611,25 +629,55 @@ struct Target32 {
     flags: &'static [&'static str],
     /// None: this host runs the programs itself.
     qemu: Option<&'static str>,
+    /// The processor qemu emulates (`-cpu`), its own by default.
+    cpu: Option<&'static str>,
+    /// The version of 32-bit ARM and its floats, by its name
+    /// ([`ryvex_codegen::arm::Profile::name`]); the default elsewhere.
+    arm: &'static str,
 }
+
+impl Target32 {
+    fn profile(&self) -> Profile {
+        Profile::parse_name(self.arm).expect("a profile")
+    }
+
+    /// The backend of the target, for the profile of the thread.
+    fn compile(&self, m: &ryvex_ir::Module) -> ryvex_codegen::Result<ryvex_codegen::Object> {
+        match self.arch {
+            Arch::I686 => ryvex_x86::I686.compile(m),
+            Arch::Armv7 if !self.profile().hard_float => ryvex_armv7::Armv7Softfp.compile(m),
+            Arch::Armv7 => ryvex_armv7::Armv7.compile(m),
+            _ => ryvex_rv32::Rv32.compile(m),
+        }
+    }
+}
+
+/// The default profile of ARM, which the targets but ARM have.
+const DEFAULT_ARM: &str = "armv7-a+vfp-hf";
 
 const I686: Target32 = Target32 {
     arch: Arch::I686,
     triple: "i686-linux-gnu",
     flags: &["-fno-pic"],
     qemu: if cfg!(all(target_arch = "x86_64", target_os = "linux")) { None } else { Some("qemu-i386") },
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 const RISCV32: Target32 = Target32 {
     arch: Arch::Riscv32,
     triple: "riscv32-unknown-linux-gnu",
     flags: &["-fno-pic", "-mno-relax", "-march=rv32imafd", "-mabi=ilp32d"],
     qemu: Some("qemu-riscv32"),
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 const ARMV7: Target32 = Target32 {
     arch: Arch::Armv7,
     triple: "armv7-unknown-linux-gnueabihf",
     flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-marm"],
     qemu: Some("qemu-arm"),
+    cpu: None,
+    arm: DEFAULT_ARM,
 };
 /// ARMv7 with the programs of clang (the reference, the C library of the
 /// tests) in Thumb-2.
@@ -638,13 +686,53 @@ const ARMV7_THUMB: Target32 = Target32 {
     triple: "armv7-unknown-linux-gnueabihf",
     flags: &["-fno-pic", "-mfloat-abi=hard", "-mfpu=vfpv3-d16", "-mthumb"],
     qemu: Some("qemu-arm"),
+    cpu: None,
+    arm: DEFAULT_ARM,
+};
+
+/// The older versions of 32-bit ARM, as clang reads their triples, on the
+/// processors of qemu that have no more than they do. clang is told the
+/// version and the unit of floats too: that of Debian and Ubuntu reads
+/// `arm-linux-gnueabi` as ARMv5TE and `arm-linux-gnueabihf` as ARMv7-A.
+const ARMV4T: Target32 = Target32 {
+    arch: Arch::Armv7,
+    triple: "arm-linux-gnueabi",
+    flags: &["-fno-pic", "-marm", "-march=armv4t", "-mfloat-abi=soft"],
+    qemu: Some("qemu-arm"),
+    cpu: Some("ti925t"),
+    arm: "armv4t",
+};
+const ARMV5TE: Target32 = Target32 {
+    arch: Arch::Armv7,
+    triple: "armv5te-linux-gnueabi",
+    flags: &["-fno-pic", "-marm", "-march=armv5te", "-mfloat-abi=soft"],
+    qemu: Some("qemu-arm"),
+    cpu: Some("arm926"),
+    arm: "armv5te",
+};
+const ARMV6: Target32 = Target32 {
+    arch: Arch::Armv7,
+    triple: "armv6-linux-gnueabihf",
+    flags: &["-fno-pic", "-marm", "-march=armv6", "-mfpu=vfpv2", "-mfloat-abi=hard"],
+    qemu: Some("qemu-arm"),
+    cpu: Some("arm1136"),
+    arm: "armv6+vfp-hf",
+};
+const ARMV6KZ: Target32 = Target32 {
+    arch: Arch::Armv7,
+    triple: "arm-linux-gnueabihf",
+    flags: &["-fno-pic", "-marm", "-march=armv6kz", "-mfpu=vfpv2", "-mfloat-abi=hard"],
+    qemu: Some("qemu-arm"),
+    cpu: Some("arm1176"),
+    arm: "armv6kz+vfp-hf",
 };
 
 /// What a program of clang needs without a C library, built by RYVEX: the
 /// entry, `write` (whose size is an `unsigned long` of 32 bits), the memory
 /// functions and those of 64-bit integers clang calls (those of compiler-rt
 /// or libgcc; on ARMv7, those of the run-time ABI of ARM).
-fn support32(arch: Arch) -> Vec<u8> {
+fn support32(t: &Target32) -> Vec<u8> {
+    let arch = t.arch;
     let mut text = String::from(
         "export fn @write(i32, ptr, i32) -> i32 {\nb0:\n  v0:i32 = param 0\n  v1:ptr = param 1\n  \
          v2:i32 = param 2\n  v3:i64 = zext v2\n  v4:i64 = sys write(v0, v1, v3)\n  v5:i32 = trunc v4\n  ret v5\n}\n",
@@ -674,17 +762,16 @@ fn support32(arch: Arch) -> Vec<u8> {
     if arch == Arch::Armv7 {
         m.functions.retain(|f| f.name == "write");
         m.functions.extend(ryvex_armv7::aeabi().functions);
+        // Without VFP, the square roots both compilers call.
+        if t.profile().soft_float() {
+            m.functions.extend(ryvex_armv7::softfloat::sqrt_functions());
+        }
     }
     for mut f in ryvex_codegen::runtime::module_32().functions {
         f.linkage = ryvex_ir::Linkage::Export;
         m.functions.push(f);
     }
-    let mut obj = match arch {
-        Arch::I686 => ryvex_x86::I686.compile(&m),
-        Arch::Armv7 => ryvex_armv7::Armv7.compile(&m),
-        _ => ryvex_rv32::Rv32.compile(&m),
-    }
-    .unwrap();
+    let mut obj = t.compile(&m).unwrap();
     let start = match arch {
         Arch::I686 => ryvex_x86::start(true),
         Arch::Armv7 => ryvex_armv7::start(true),
@@ -727,21 +814,20 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
         let mut objects = vec![support.to_str().unwrap(), o.to_str().unwrap()];
         objects.extend(with_libc.then(|| libc.to_str().unwrap()));
         run_tool("ld.lld", &[&objects[..], &["-o", exe.to_str().unwrap()]].concat())?;
-        run_exe(t.qemu, &exe)
+        run_exe_on(t.qemu, t.cpu, &exe)
     };
     let how = t.qemu.map_or("natively".to_string(), |q| format!("under {q}"));
+    let how = match t.cpu {
+        Some(cpu) => format!("{how} -cpu {cpu}"),
+        None => how,
+    };
     for (level, lname) in LEVELS {
         let mut options = Options::new(t.arch, level);
         if with_libc {
             options.define("main=test_main");
         }
         let m = ryvex_c::compile(&p.path, &options).map_err(|e| format!("ryvex-c:\n{e}"))?;
-        let obj = match t.arch {
-            Arch::I686 => ryvex_x86::I686.compile(&m),
-            Arch::Armv7 => ryvex_armv7::Armv7.compile(&m),
-            _ => ryvex_rv32::Rv32.compile(&m),
-        }
-        .map_err(|e| format!("{lname}: backend: {e}"))?;
+        let obj = t.compile(&m).map_err(|e| format!("{lname}: backend: {e}"))?;
         let bytes = elf::write_object(&obj).map_err(|e| format!("{lname}: object: {e}"))?;
         notes.push_str(&format!(" {lname}:object"));
         if !runs {
@@ -757,7 +843,7 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
             let objects = [support.to_str().unwrap(), o.to_str().unwrap(), libc.to_str().unwrap()];
             run_tool("ld.lld", &[&objects[..], &["-o", exe.to_str().unwrap()]].concat())?;
             let what = format!("{lname}, linked with the C library of the tests, {how}");
-            compare(&what, &run_exe(t.qemu, &exe)?, want.as_ref().expect("set"))?;
+            compare(&what, &run_exe_on(t.qemu, t.cpu, &exe)?, want.as_ref().expect("set"))?;
             notes.push_str("+libc");
             continue;
         }
@@ -775,7 +861,8 @@ fn check_32(p: &Program, t: &Target32, support: &Path, libc: &Path, dir: &TempDi
         .map_err(|e| format!("{lname}: executable: {e}"))?;
         let exe = dir.path(&format!("{}.{lname}.{name}.static", p.name));
         write_exe(&exe, &bytes)?;
-        compare(&format!("{lname}, static executable {how}"), &run_exe(t.qemu, &exe)?, want.as_ref().expect("set"))?;
+        let ran = run_exe_on(t.qemu, t.cpu, &exe)?;
+        compare(&format!("{lname}, static executable {how}"), &ran, want.as_ref().expect("set"))?;
         notes.push_str("+run");
     }
     Ok(notes)
@@ -799,7 +886,9 @@ fn programs_32_named(t: &Target32, name: &str, realign: bool, thumb: bool) {
     }
     let dir = TempDir::new(&format!("{name}-support"));
     let support = dir.path("support.o");
-    let support_code = with(realign, || ryvex_codegen::thumb::with(clang_thumb, || support32(t.arch)));
+    let support_code = with(realign, || {
+        ryvex_codegen::thumb::with(clang_thumb, || ryvex_codegen::arm::with(t.profile(), || support32(t)))
+    });
     std::fs::write(&support, support_code).unwrap();
     let libc = dir.path("libc.o");
     let libc_c = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-llvm/tests/freestanding/libc.c");
@@ -807,9 +896,22 @@ fn programs_32_named(t: &Target32, name: &str, realign: bool, thumb: bool) {
     let mut args = vec![target.as_str()];
     args.extend(t.flags);
     args.extend(["-O2", "-w", "-ffreestanding", "-fno-stack-protector", "-fno-math-errno", "-c"]);
+    // Without VFP, the counts of bits of libgcc and the square root are in
+    // what RYVEX writes for the programs ([`ryvex_armv7::softfloat`]): those
+    // of the C library of the tests under other names (its `sqrt`, made of
+    // `__builtin_sqrt`, would call itself there).
+    if t.arch == Arch::Armv7 && t.profile().soft_float() {
+        args.extend(["-D__clzsi2=__tests_clzsi2", "-D__clzdi2=__tests_clzdi2", "-Dsqrt=__tests_sqrt"]);
+    }
     args.extend([libc_c.to_str().unwrap(), "-o", libc.to_str().unwrap()]);
     run_tool("clang", &args).unwrap();
-    run_all(name, |p, d| with(realign, || ryvex_codegen::thumb::with(thumb, || check_32(p, t, &support, &libc, d))));
+    run_all(name, |p, d| {
+        with(realign, || {
+            ryvex_codegen::thumb::with(thumb, || {
+                ryvex_codegen::arm::with(t.profile(), || check_32(p, t, &support, &libc, d))
+            })
+        })
+    });
 }
 
 #[test]
@@ -850,6 +952,28 @@ fn c_programs_for_armv7_thumb() {
 fn c_programs_for_armv7_mixed() {
     programs_32_named(&ARMV7, "armv7-thumb-arm", false, true);
     programs_32_named(&ARMV7_THUMB, "armv7-arm-thumb", false, false);
+}
+
+/// The older versions of 32-bit ARM, against clang for the same triple, on
+/// the processors of qemu that refuse what they do not have.
+#[test]
+fn c_programs_for_armv4t() {
+    programs_32_named(&ARMV4T, "armv4t", false, false);
+}
+
+#[test]
+fn c_programs_for_armv5te() {
+    programs_32_named(&ARMV5TE, "armv5te", false, false);
+}
+
+#[test]
+fn c_programs_for_armv6() {
+    programs_32_named(&ARMV6, "armv6", false, false);
+}
+
+#[test]
+fn c_programs_for_armv6kz() {
+    programs_32_named(&ARMV6KZ, "armv6kz", false, false);
 }
 
 /// `__int128` is refused with a diagnostic on the targets of 32 bits, as

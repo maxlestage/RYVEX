@@ -32,6 +32,7 @@
 pub mod aapcs64;
 pub mod android;
 pub mod archive;
+pub mod arm;
 pub mod coff;
 pub mod cpu;
 pub mod darwin;
@@ -156,7 +157,9 @@ impl Arch {
             "sparc64" | "sparcv9" => Some(Arch::Sparc64),
             "i686" | "i586" | "i486" | "i386" | "x86" => Some(Arch::I686),
             "riscv32" | "riscv32gc" | "riscv32imafd" | "riscv32imafdc" => Some(Arch::Riscv32),
-            "armv7" | "armv7a" | "armv7l" | "armv7hl" | "arm" | "armhf" => Some(Arch::Armv7),
+            // `arm` alone is ARMv4T for clang ([`arm`]): a name of RYVEX
+            // says the version.
+            "armv7" | "armv7a" | "armv7l" | "armv7hl" | "armhf" => Some(Arch::Armv7),
             // Thumb-2 is a mode of the same architecture (`crate::thumb`).
             "thumbv7" | "thumbv7a" | "thumbv7l" | "thumbv7hl" => Some(Arch::Armv7),
             _ => None,
@@ -169,6 +172,9 @@ impl Arch {
             // One name for both byte orders.
             "powerpc64" if cfg!(target_endian = "little") => Some(Arch::Ppc64le),
             "mips64" if cfg!(target_endian = "little") => Some(Arch::Mips64el),
+            // Every 32-bit ARM: the code of ARMv7-A, which RYVEX writes by
+            // default.
+            "arm" => Some(Arch::Armv7),
             name => Arch::from_name(name),
         }
     }
@@ -354,12 +360,15 @@ impl Target {
     }
 
     /// Whether the calls pass floats in the core registers and on the stack,
-    /// as the base standard of the AAPCS has them, while the code computes
-    /// them with VFP: the `armeabi-v7a` of Android (clang's
-    /// `-mfloat-abi=softfp` there), not the hard float of ARMv7 Linux
-    /// (`ryvex_armv7::Armv7Softfp`).
+    /// as the base standard of the AAPCS has them (`ryvex_armv7::Armv7Softfp`):
+    /// the `armeabi-v7a` of Android (clang's `-mfloat-abi=softfp` there), and
+    /// Linux where the processor of the thread says so ([`arm::current`]:
+    /// `arm-linux-gnueabi`, `-mfloat-abi=softfp` or `soft`), not the hard
+    /// float of `gnueabihf`. The code computes floats with VFP where the
+    /// processor has it, with the functions of the run-time ABI of ARM
+    /// otherwise.
     pub fn softfp(self) -> bool {
-        self.arch == Arch::Armv7 && self.is_android()
+        self.arch == Arch::Armv7 && (self.is_android() || !arm::current().hard_float)
     }
 
     /// `x86_64-linux`, `aarch64-macos`, `ppc64-elfv1-linux`,
@@ -422,6 +431,10 @@ impl Target {
                 "elfv1" => abi = Some(Abi::Elfv1),
                 "elfv2" => abi = Some(Abi::Standard),
                 "gnu" => gnu = true,
+                // The soft-float convention of ARM Linux: a profile of
+                // [`arm`], which `ryvex cc` reads from the triple, not a
+                // target of its own.
+                "gnueabi" | "eabi" => return None,
                 _ => {}
             }
         }
@@ -1061,10 +1074,19 @@ impl RelocKind {
     }
 
     /// The relocations of ARM that fill a word of data among the
-    /// instructions (an address of the GOT, of a thread-local variable),
-    /// which the code reads and never runs.
+    /// instructions (an address of the GOT, of a thread-local variable, of
+    /// a symbol where the processor has no `movw`), which the code reads
+    /// and never runs.
     pub fn is_word_in_code(self) -> bool {
-        matches!(self, RelocKind::ArmGotPrel | RelocKind::ArmTlsLe32 | RelocKind::ArmTlsIe32 | RelocKind::ArmTlsGd32)
+        matches!(
+            self,
+            RelocKind::ArmGotPrel
+                | RelocKind::ArmTlsLe32
+                | RelocKind::ArmTlsIe32
+                | RelocKind::ArmTlsGd32
+                | RelocKind::Abs32
+                | RelocKind::PcRel32
+        )
     }
 
     /// The RISC-V relocations whose symbol is the `auipc` they complete,
@@ -1232,7 +1254,10 @@ mod tests {
         assert_eq!(t("riscv32-unknown-linux-gnu").as_deref(), Some("riscv32-linux"));
         assert_eq!(t("riscv32gc-linux").as_deref(), Some("riscv32-linux"));
         assert_eq!(t("armv7-unknown-linux-gnueabihf").as_deref(), Some("armv7-linux"));
-        assert_eq!(t("arm-linux").as_deref(), Some("armv7-linux"));
+        // `arm` is ARMv4T for clang: `ryvex cc` reads it ([`arm`]).
+        assert_eq!(t("arm-linux"), None);
+        assert_eq!(t("armv7a-linux-gnueabi"), None);
+        assert_eq!(t("armhf-linux").as_deref(), Some("armv7-linux"));
         assert_eq!(t("sparc-linux"), None);
         // Big-endian PowerPC64: ELFv1 where clang's triple has glibc.
         assert_eq!(t("ppc64").as_deref(), Some("ppc64-linux"));

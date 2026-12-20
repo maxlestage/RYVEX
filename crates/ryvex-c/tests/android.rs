@@ -100,6 +100,10 @@ struct Android {
     qemu: Option<&'static str>,
     /// What the clang of the NDK is told for the code (`-mthumb`).
     flags: &'static [&'static str],
+    /// The architecture of the triple of an older version of 32-bit ARM
+    /// (`arm`, `armv5te`, `armv6`: [`ryvex_codegen::arm`]), which clang
+    /// is told and RYVEX writes code for; None for `armv7a`.
+    older: Option<&'static str>,
 }
 
 /// What a program printed and its status.
@@ -170,11 +174,32 @@ impl Android {
             cannot_run(format!("no {}", ndk.clang().display()));
             return None;
         }
-        Some(Android { target, ndk, qemu, flags: &[] })
+        Some(Android { target, ndk, qemu, flags: &[], older: None })
     }
 
+    /// ARM at the oldest API level, in an older version (`arch` the name
+    /// of its triple: `arm`, `armv5te`, `armv6`). The NDK has bionic for
+    /// ARMv7 only: its programs run on the processor qemu emulates by
+    /// default.
+    fn older(arch: &'static str) -> Option<Android> {
+        Some(Android { older: Some(arch), ..Android::find(Arch::Armv7)? })
+    }
+
+    /// The triple clang is told: that of the target, or of the older
+    /// version of ARM (`arm-linux-androideabi21`).
     fn name(&self) -> String {
-        self.target.name()
+        match self.older {
+            Some(arch) => format!("{arch}-linux-androideabi{}", self.target.android_api().unwrap_or(0)),
+            None => self.target.name(),
+        }
+    }
+
+    /// The profile of ARM RYVEX writes code for.
+    fn profile(&self) -> ryvex_codegen::arm::Profile {
+        match self.older {
+            Some(arch) => ryvex_codegen::arm::Profile::of_triple(arch, false).expect("ARM").expect("a version"),
+            None => ryvex_codegen::arm::current(),
+        }
     }
 
     /// The clang of the NDK for the target.
@@ -211,6 +236,7 @@ impl Android {
         for d in defines {
             options.define(d);
         }
+        let _arm = ryvex_codegen::arm::scoped(self.profile());
         let c = ryvex_c::compile_unit(path, &options).map_err(|e| format!("{}: ryvex-c:\n{e}", path.display()))?;
         let position = pic::Position::new(model, []);
         pic::with(position, || {
@@ -364,7 +390,8 @@ fn check_program(a: &Android, path: &Path, dir: &TempDir) -> Result<(), String> 
     let later = LATER.iter().find(|(name, _)| *name == stem).map(|&(_, api)| api);
     if let Some(api) = later.filter(|&api| a.target.android_api().is_some_and(|at| at < api)) {
         let target = Target::android(a.target.arch, api);
-        let at_level = Android { target, ndk: Ndk { target, ..a.ndk.clone() }, qemu: a.qemu, flags: a.flags };
+        let at_level =
+            Android { target, ndk: Ndk { target, ..a.ndk.clone() }, qemu: a.qemu, flags: a.flags, older: a.older };
         return check_program(&at_level, path, dir);
     }
     let parent = path.parent().unwrap().file_name().unwrap().to_string_lossy().into_owned();
@@ -391,7 +418,13 @@ fn c_programs(arch: Arch) {
 /// code and clang's in Thumb-2 when `thumb` says so (`-mthumb`,
 /// [`ryvex_codegen::thumb`]).
 fn c_programs_with(arch: Arch, realign: bool, thumb: bool) {
-    let Some(mut a) = Android::find(arch) else { return };
+    let Some(a) = Android::find(arch) else { return };
+    c_programs_of(a, realign, thumb);
+}
+
+/// [`c_programs_with`] for a target found.
+fn c_programs_of(mut a: Android, realign: bool, thumb: bool) {
+    let arch = a.target.arch;
     if thumb {
         a.flags = &["-mthumb"];
     }
@@ -400,7 +433,7 @@ fn c_programs_with(arch: Arch, realign: bool, thumb: bool) {
         (_, true) => "-thumb",
         _ => "",
     };
-    let dir = TempDir::new(&format!("programs-{}{how}", arch.name()));
+    let dir = TempDir::new(&format!("programs-{}{how}", a.older.unwrap_or(arch.name())));
     let ilp32 = matches!(arch, Arch::Armv7 | Arch::I686);
     let mut programs = programs();
     programs.retain(|p| !ilp32 || !NOT_FOR_ILP32.iter().any(|(name, _)| p.file_name().is_some_and(|f| f == *name)));
@@ -459,6 +492,19 @@ fn c_programs_for_armv7_android() {
 #[test]
 fn c_programs_for_armv7_android_in_thumb() {
     c_programs_with(Arch::Armv7, false, true);
+}
+
+/// The programs for the older versions of ARM (`arm-linux-androideabi21`,
+/// ARMv4T without VFP, whose floats the functions of the run-time ABI of
+/// compiler-rt compute, and `armv6-linux-androideabi21`, ARMv6 with VFPv2),
+/// by ryvex-c and by the clang of the NDK for the same triple, linked with
+/// bionic, which the NDK has for ARMv7.
+#[test]
+fn c_programs_for_older_arm_android() {
+    for arch in ["arm", "armv6"] {
+        let Some(a) = Android::older(arch) else { return };
+        c_programs_of(a, false, false);
+    }
 }
 
 #[test]
@@ -622,6 +668,17 @@ fn ryvex_c_and_the_ndk_call_each_other_on_armv7_android_in_thumb() {
         a.flags = clang;
         ryvex_codegen::thumb::with(ryvex, || calling_convention_of(&a));
         eprintln!("  (ryvex-c in {}, clang {})", if ryvex { "Thumb-2" } else { "A32" }, clang[0]);
+    }
+}
+
+/// The calling convention with the older versions of ARM: ARMv4T and
+/// ARMv5TE without VFP, ARMv6 with VFPv2, each compiler for the same
+/// triple.
+#[test]
+fn ryvex_c_and_the_ndk_call_each_other_on_older_arm_android() {
+    for arch in ["arm", "armv5te", "armv6"] {
+        let Some(a) = Android::older(arch) else { return };
+        calling_convention_of(&a);
     }
 }
 

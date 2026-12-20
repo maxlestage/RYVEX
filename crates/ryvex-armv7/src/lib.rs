@@ -25,6 +25,24 @@
 //! address (ARMv7 does them unaligned, as Linux sets it up); those of floats
 //! go through integer registers.
 //!
+//! The older versions of the architecture ([`ryvex_codegen::arm`]: ARMv4T,
+//! ARMv5T, ARMv5TE, ARMv6, ARMv6K, ARMv6KZ, as clang reads
+//! `arm-linux-gnueabi`, `armv5te-...`, `arm-linux-gnueabihf`) get the same
+//! instructions where they have them, others where they do not, in A32
+//! only ([`inst`]): constants from `mov` and `orr` and the addresses of
+//! symbols from a word after the code (no `movw`); `bfc` as shifts; before
+//! ARMv6, `uxtb`, `sxth`... as `and` and shifts, and multiplications whose
+//! result is not the register they read first; on ARMv4T, a call through a
+//! register as `mov lr, pc` and `bx`, a return as a `pop` into lr and `bx
+//! lr`. VFPv2 computes the floats from ARMv6 on, as VFPv3 does (the code
+//! uses nothing VFPv3 added). Without VFP (ARMv5, ARMv4T, `-mfloat-abi=soft`)
+//! the function is rewritten first ([`soft`]): its floats are integers, their
+//! operations calls of the run-time ABI of ARM, its divisions of 32 bits
+//! calls of functions the backend adds; [`aeabi`] then has the functions of
+//! floats too, written with integers ([`softfloat`]). Thread-local variables
+//! find the thread pointer with `__aeabi_read_tp` there, as clang has it.
+//! The build attributes are clang's for each ([`attributes`]).
+//!
 //! # Values
 //!
 //! A `ptr` is a 32-bit address ([`ryvex_codegen::Arch::data_layout`] says so
@@ -111,6 +129,8 @@
 
 pub mod inst;
 pub mod lower;
+pub mod soft;
+pub mod softfloat;
 
 use inst::*;
 use ryvex_codegen::int64::{Helper, Names};
@@ -226,17 +246,38 @@ pub fn compile_function_softfp(f: &Function) -> Result<CompiledFunction> {
 /// The code is Thumb-2 when [`ryvex_codegen::thumb::current`] says so.
 fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> Result<(CompiledFunction, Unwind)> {
     let thumb = ryvex_codegen::thumb::current();
+    let profile = ryvex_codegen::arm::current();
+    if thumb && !profile.level.has_v7() {
+        return Err(Error(format!(
+            "@{}: RYVEX writes Thumb-2 code, which ARMv7 has, not the Thumb-1 of {}: compile it in A32 (-marm)",
+            f.name,
+            profile.level.name()
+        )));
+    }
+    if profile.soft_float() && !soft {
+        return Err(Error(format!(
+            "@{}: the hard-float convention passes floats in the registers of VFP, which {} without VFP does not \
+             have",
+            f.name,
+            profile.level.name()
+        )));
+    }
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for (none in VFPv3).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     // No fused multiplication-addition in VFPv3: `fma` is called.
     let f = &*ryvex_codegen::fma::expand(f, &|_| false);
+    // Without VFP, the floats as integers and their operations as calls.
+    let softened = if profile.soft_float() { Some(soft::soften(f)?) } else { None };
+    let f = softened.as_deref().unwrap_or(f);
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for ARMv7", f.name)));
     }
-    // See [`lower::result_locs`].
+    // See [`lower::result_locs`]; without VFP, those in the registers of
+    // VFP are refused too.
     ryvex_codegen::results::refuse(f, "ARMv7", |types, _| {
-        lower::result_locs(&if soft { lower::in_core_registers(types) } else { types.to_vec() }).is_some()
+        let locs = lower::result_locs(&if soft { lower::in_core_registers(types) } else { types.to_vec() });
+        locs.is_some_and(|l| profile.vfp || l.iter().flatten().all(|p| matches!(p, lower::Part::Gpr(_))))
     })?;
     let prepared = Prepared::new(f);
     let mut lowered = lower::lower(&prepared, soft, thumb);
@@ -539,6 +580,8 @@ fn helpers_of(f: &Function, needed: &mut Vec<Helper>) {
             I::Bin(BinOp::UDiv | BinOp::URem, ..) | I::VBin(BinOp::UDiv | BinOp::URem, ..) if ty == Some(Type::I64) => {
                 Helper::UDivMod
             }
+            // Without VFP, the run-time ABI converts ([`soft`]).
+            I::Cast(..) if ryvex_codegen::arm::current().soft_float() => continue,
             I::Cast(CastOp::SIToF | CastOp::UIToF, a) if scalar(f.value_type(*a)) == Type::I64 => {
                 if ty == Some(Type::F32) { Helper::ToF32 } else { Helper::ToF64 }
             }
@@ -558,10 +601,49 @@ pub fn with_helpers(module: &Module) -> Option<Module> {
     for f in &module.functions {
         helpers_of(f, &mut needed);
     }
-    if needed.is_empty() {
-        return None;
+    let with = if needed.is_empty() { None } else { NAMES.add_to(module, &needed) };
+    // Without VFP, the divisions of 32 bits call functions of their own
+    // ([`soft`]), those of 64 bits too.
+    let all = with.as_ref().unwrap_or(module);
+    if !ryvex_codegen::arm::current().soft_float()
+        || all.function(soft::UDIV32).is_some()
+        || !all.functions.iter().any(divides_32)
+    {
+        return with;
     }
-    NAMES.add_to(module, &needed)
+    let mut out = with.unwrap_or_else(|| module.clone());
+    for mut f in soft::div32_functions() {
+        f.linkage = Linkage::Local;
+        out.functions.push(f);
+    }
+    Some(out)
+}
+
+/// Whether a function divides integers of 32 bits or fewer (or its lanes)
+/// by a value the backend does not divide by multiplying (see [`lower`]).
+fn divides_32(f: &Function) -> bool {
+    let scalar = |t: Type| t.lane().map_or(t, |l| l.ty());
+    f.insts.iter().any(|d| {
+        let (op, b) = match &d.inst {
+            I::Bin(op, _, b) | I::VBin(op, _, b) => (*op, *b),
+            _ => return false,
+        };
+        let signed = matches!(op, BinOp::SDiv | BinOp::SRem);
+        if !signed && !matches!(op, BinOp::UDiv | BinOp::URem) {
+            return false;
+        }
+        let Some(t) = d.ty.map(scalar).filter(|t| matches!(t, Type::I8 | Type::I16 | Type::I32 | Type::Ptr)) else {
+            return false;
+        };
+        let signed = signed && t != Type::Ptr;
+        match f.inst(b) {
+            I::Iconst(c) => {
+                let c = if signed { t.sext(*c) as u64 } else { c & ((1u64 << t.bits().min(32)) - 1) };
+                ryvex_codegen::divconst::plan(c, 32, signed).is_none()
+            }
+            _ => true,
+        }
+    })
 }
 
 /// The object of a module: after the functions of the module, the
@@ -609,26 +691,50 @@ fn compile_module(module: &Module, soft: bool) -> Result<Object> {
 /// 8-byte alignment of the stack, IEEE-754 floating point; VFPv3-D16 and
 /// the arguments in the VFP registers (`Tag_ABI_VFP_args`) on Linux
 /// (`arm-linux-gnueabihf`, `-mfpu=vfpv3-d16`); VFPv3 and NEON on Android
-/// (`armv7a-linux-androideabi`), where the arguments of the soft-float
-/// convention have no attribute. clang writes no `Tag_CPU_name` for
-/// `-march=armv7-a`, nor do these. On Linux, what the build optimizes for
-/// (`Tag_ABI_optimization_goals`), when the build says it
-/// ([`ryvex_codegen::opt_goal`]): clang 21 writes it there with the value
-/// of the option `-O` (the best debugging for `-O0` and without one,
-/// speed for `-O1`, `-O2`, `-Og`, more of it for `-O3` and `-Ofast`, size
-/// for `-Os`, more of it for `-Oz`), and not for Android.
+/// (`armv7a-linux-androideabi`) and with the soft-float convention of
+/// Linux (`armv7a-linux-gnueabi`), whose arguments have no attribute.
+/// clang writes no `Tag_CPU_name` for `-march=armv7-a`, nor do these.
+///
+/// Before ARMv7 ([`ryvex_codegen::arm`]), those of clang for the version:
+/// the processor it names (`Tag_CPU_name`: `arm7tdmi`, `arm1022e`,
+/// `arm1176jzf-s`...), the version (`Tag_CPU_arch`, 6 for every ARMv6),
+/// Thumb-1 permitted, VFPv2 where the code computes with VFP (none
+/// without), no unaligned access (clang's `+strict-align` there), and the
+/// security extensions on ARMv6KZ (`Tag_Virtualization_use`).
+///
+/// What the build optimizes for (`Tag_ABI_optimization_goals`), when the
+/// build says it ([`ryvex_codegen::opt_goal`]): clang 21 writes it on Linux
+/// with the value of the option `-O` (the best debugging for `-O0` and
+/// without one, speed for `-O1`, `-O2`, `-Og`, more of it for `-O3` and
+/// `-Ofast`, size for `-Os`, more of it for `-Oz`), and not for Android,
+/// whose builds set none.
 pub fn attributes(soft: bool) -> ryvex_ir::Data {
+    let profile = ryvex_codegen::arm::current();
+    let level = profile.level;
     // Tag_conformance "2.09", then the tags in their order, each a byte
     // with its value (the numbers of the ARM ABI addenda).
     let mut tags = vec![67];
     tags.extend_from_slice(b"2.09\0");
+    if let Some(cpu) = level.cpu_name() {
+        tags.push(5); // Tag_CPU_name
+        tags.extend_from_slice(cpu.as_bytes());
+        tags.push(0);
+    }
+    tags.extend_from_slice(&[6, level.cpu_arch()]); // Tag_CPU_arch
+    if level.has_v7() {
+        tags.extend_from_slice(&[7, b'A']); // Tag_CPU_arch_profile: application
+    }
     tags.extend_from_slice(&[
-        6, 10, // Tag_CPU_arch: ARMv7
-        7, b'A', // Tag_CPU_arch_profile: application
-        8, 1, // Tag_ARM_ISA_use
-        9, 2, // Tag_THUMB_ISA_use: Thumb-2
+        8,
+        1, // Tag_ARM_ISA_use
+        9,
+        if level.has_v7() { 2 } else { 1 }, // Tag_THUMB_ISA_use: Thumb-2, Thumb-1
     ]);
-    if soft {
+    if !profile.vfp {
+        // No unit of floats.
+    } else if !level.has_v7() {
+        tags.extend_from_slice(&[10, 2]); // Tag_FP_arch: VFPv2
+    } else if soft {
         tags.extend_from_slice(&[10, 3, 12, 1]); // Tag_FP_arch: VFPv3; Tag_Advanced_SIMD_arch: NEON
     } else {
         tags.extend_from_slice(&[10, 4]); // Tag_FP_arch: VFPv3-D16
@@ -648,15 +754,20 @@ pub fn attributes(soft: bool) -> ryvex_ir::Data {
     ]);
     if !soft {
         tags.extend_from_slice(&[28, 1]); // Tag_ABI_VFP_args: in the VFP registers
-        // Tag_ABI_optimization_goals: what the option -O of the build says.
-        if let Some(goal) = ryvex_codegen::opt_goal::current() {
-            tags.extend_from_slice(&[30, goal as u8]);
-        }
+    }
+    // Tag_ABI_optimization_goals: what the option -O of the build says.
+    if let Some(goal) = ryvex_codegen::opt_goal::current() {
+        tags.extend_from_slice(&[30, goal as u8]);
     }
     tags.extend_from_slice(&[
-        34, 1, // Tag_CPU_unaligned_access: as ARMv6 has it
-        38, 1, // Tag_ABI_FP_16bit_format: IEEE-754
+        34,
+        level.has_v7() as u8, // Tag_CPU_unaligned_access: as ARMv6 has it, or none
+        38,
+        1, // Tag_ABI_FP_16bit_format: IEEE-754
     ]);
+    if level == ryvex_codegen::arm::Level::V6kz {
+        tags.extend_from_slice(&[68, 1]); // Tag_Virtualization_use: TrustZone
+    }
     // Format 'A', a subsection of the vendor "aeabi" (its size, its name),
     // with the attributes of the whole file (Tag_File, its size).
     let file = 5 + tags.len() as u32;
@@ -698,6 +809,15 @@ pub fn tls_access(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) ->
     if ryvex_codegen::thumb::current() {
         return tls_access_thumb(name, symbol, model);
     }
+    let level = ryvex_codegen::arm::current().level;
+    if !level.has_v7() {
+        return tls_access_v6(name, symbol, model, level);
+    }
+    tls_access_v7(name, symbol, model)
+}
+
+/// [`tls_access`] in A32 on ARMv7.
+fn tls_access_v7(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) -> CompiledFunction {
     use ryvex_codegen::tls::Model;
     use ryvex_codegen::{CodeReloc, RelocKind};
     const MRC_TP_R1: u32 = 0xee1d_1f70; // mrc p15, 0, r1, c13, c0, 3
@@ -725,6 +845,65 @@ pub fn tls_access(name: &str, symbol: &str, model: ryvex_codegen::tls::Model) ->
             ],
         ),
     };
+    let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 4 }
+}
+
+/// [`tls_access`] before ARMv7, as clang writes it there: the thread pointer
+/// from `__aeabi_read_tp`, which writes r0 alone (the C library has it, the
+/// processor having no `TPIDRURO` before ARMv6K and clang reading it from
+/// ARMv7 on); `push {fp, lr}` around the call. On ARMv4T, the return is a
+/// `pop` into lr and `bx lr`.
+fn tls_access_v6(
+    name: &str,
+    symbol: &str,
+    model: ryvex_codegen::tls::Model,
+    level: ryvex_codegen::arm::Level,
+) -> CompiledFunction {
+    use ryvex_codegen::tls::Model;
+    use ryvex_codegen::{CodeReloc, RelocKind};
+    const ADD_R0_R0_R1: u32 = 0xe080_0001; // add r0, r0, r1
+    const READ_TP: u32 = 0xebff_fffe; // bl __aeabi_read_tp
+    let ret: &[u32] = if level.has_blx() { &[POP_FP_PC] } else { &[0xe8bd_4800, BX_LR] };
+    if matches!(model, Model::GeneralDynamic | Model::LocalDynamic) {
+        // As on ARMv7: no thread pointer.
+        let mut f = tls_access_v7(name, symbol, model);
+        if !level.has_blx() {
+            // pop {fp, lr}; bx lr: the word one further, which the `ldr`
+            // reads 4 bytes further and the `add` of pc 4 bytes further
+            // from it.
+            let mut words: Vec<u32> = f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().expect("4"))).collect();
+            words.splice(5..6, ret.iter().copied());
+            words[2] += 4;
+            f.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let word = f.relocs.iter_mut().find(|r| r.symbol == symbol).expect("the word");
+            word.offset += 4;
+            word.addend += 4;
+        }
+        return f;
+    }
+    // push {fp, lr}; ldr r1, [pc, #k] (the word); [ldr r1, [pc, r1]];
+    // bl __aeabi_read_tp; add r0, r0, r1; the return; the word.
+    let ie = model == Model::InitialExec;
+    let mut words = vec![PUSH_FP_LR, 0xe59f_1000];
+    if ie {
+        words.push(0xe79f_1001); // ldr r1, [pc, r1]
+    }
+    let call_at = 4 * words.len() as u32;
+    words.extend([READ_TP, ADD_R0_R0_R1]);
+    words.extend_from_slice(ret);
+    let word_at = 4 * words.len() as u32;
+    words.push(0);
+    // The `ldr` of the word reads its own address (4) plus 8.
+    words[1] |= word_at - 12;
+    let mut relocs =
+        vec![CodeReloc { offset: call_at, kind: RelocKind::ArmCall, symbol: "__aeabi_read_tp".into(), addend: -8 }];
+    relocs.push(if ie {
+        // The second `ldr` reads its own address (8) plus 8.
+        CodeReloc { offset: word_at, kind: RelocKind::ArmTlsIe32, symbol: symbol.into(), addend: word_at as i64 - 16 }
+    } else {
+        CodeReloc { offset: word_at, kind: RelocKind::ArmTlsLe32, symbol: symbol.into(), addend: 0 }
+    });
     let code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     CompiledFunction { name: name.into(), linkage: Linkage::Local, code, relocs, align: 4 }
 }
@@ -854,6 +1033,10 @@ pub fn start(main_returns: bool) -> CompiledFunction {
 /// core registers, a quotient and its remainder as two results (r0 and r1,
 /// or r0:r1 and r2:r3). The code of RYVEX does not call them; programs of
 /// other compilers linked without their run-time library need them.
+///
+/// For a processor without VFP ([`ryvex_codegen::arm`]), whose code calls
+/// the functions of floats of the run-time ABI, those of
+/// [`softfloat`] instead of the conversions, written with integers alone.
 pub fn aeabi() -> Module {
     let mut text = String::new();
     for (name, t, div, rem) in [
@@ -872,6 +1055,11 @@ pub fn aeabi() -> Module {
             "export fn @{name}(i32, i32) -> i32 {{\nb0:\n  v0:i32 = param 0\n  v1:i32 = param 1\n  \
              v2:i32 = {op} v0, v1\n  ret v2\n}}\n"
         );
+    }
+    if ryvex_codegen::arm::current().soft_float() {
+        let mut m = ryvex_ir::parse::module(&text).expect("the functions of the run-time ABI parse");
+        m.functions.extend(softfloat::functions());
+        return m;
     }
     // The bits of a float in an integer of its size.
     for (name, op, float, bits) in [
@@ -900,14 +1088,27 @@ pub fn aeabi() -> Module {
 }
 
 /// Compiles a module that defines `main` into a static Linux executable
-/// (ELF32, for ARM).
+/// (ELF32, for ARM). For a processor without VFP ([`ryvex_codegen::arm`]),
+/// the functions of floats it calls are those of [`softfloat`], and `sqrt`
+/// and `sqrtf` too.
 pub fn compile_executable(module: &Module) -> Result<Vec<u8>> {
     let mut module = module.clone();
     ryvex_codegen::runtime::link_into_32(&mut module)?;
+    // Without VFP, the functions of the run-time ABI it calls, and the
+    // square roots of the C library.
+    if ryvex_codegen::arm::current().soft_float() {
+        let defined: std::collections::HashSet<String> = module.functions.iter().map(|f| f.name.clone()).collect();
+        let runtime = aeabi().functions.into_iter().chain(softfloat::sqrt_functions());
+        module.functions.extend(runtime.filter(|f| !defined.contains(&f.name)));
+    }
     let entry = ryvex_codegen::runtime::add_startup(&mut module, 4)?;
     let main = module.function("main").ok_or_else(|| Error("no main function".into()))?;
     let returns = main.ret.is_some();
-    let mut obj = Armv7.compile(&module)?;
+    let mut obj = if ryvex_codegen::arm::current().hard_float {
+        Armv7.compile(&module)?
+    } else {
+        Armv7Softfp.compile(&module)?
+    };
     obj.functions.insert(0, ryvex_codegen::runtime::start_calling(start(returns), entry));
     ryvex_codegen::elf::link_executable(&[obj], "_start")
 }
@@ -1035,7 +1236,8 @@ b4:
     /// `arm-linux-gnueabihf -march=armv7-a -mfpu=vfpv3-d16`, then
     /// `armv7a-linux-androideabi`; in a section of their own, of no symbol.
     /// `Tag_ABI_optimization_goals` (30) on Linux as clang writes it for
-    /// `-O0` (6), `-O2` (1) and `-Os` (3), none when the build says no goal.
+    /// `-O0` (6), `-O2` (1) and `-Os` (3), none when the build says no goal
+    /// (Android, whose builds set none).
     #[test]
     fn build_attributes() {
         use ryvex_codegen::opt_goal::{self, Goal};
@@ -1066,8 +1268,55 @@ b4:
         assert_eq!(section(false, Some(Goal::BestDebugging)), Some(linux("1e06")));
         assert_eq!(section(false, Some(Goal::Size)), Some(linux("1e03")));
         assert_eq!(section(false, None), Some(linux("")));
-        for goal in [None, Some(Goal::Speed), Some(Goal::BestDebugging)] {
-            assert_eq!(section(true, goal), Some(android.clone()));
+        assert_eq!(section(true, None), Some(android));
+    }
+
+    /// The build attributes before ARMv7 and with the soft-float convention
+    /// of Linux, byte for byte those of clang 21 at `-O2` for each triple
+    /// (Linux with the goal of `-O2`, Android without).
+    #[test]
+    fn build_attributes_of_each_version() {
+        use ryvex_codegen::arm::Profile;
+        use ryvex_codegen::opt_goal::{self, Goal};
+        let hex = |s: &str| -> Vec<u8> {
+            (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+        };
+        // The header of the section (its size, "aeabi", Tag_File and its
+        // size), Tag_conformance; the tags of the convention.
+        let head = |n: u8| format!("41{:02x}00000061656162690001{:02x}00000043322e303900", n + 0x0a, n);
+        let common = "0e000f01100111021204140115001703180119011a02";
+        let v4t = "0561726d3774646d6900060208010901";
+        let v5t = "0561726d313074646d6900060308010901";
+        let v5te = "0561726d313032326500060408010901";
+        let v6 = "0561726d313133366a662d73000606080109010a02";
+        let v6k = "056d70636f7265000606080109010a02";
+        let v6kz = "0561726d313137366a7a662d73000606080109010a02";
+        let v7 = "060a0741080109020a030c01";
+        for (triple, android, expected) in [
+            ("arm-linux-gnueabi", false, format!("{}{v4t}{common}1e0122002601", head(0x37))),
+            ("arm-linux-androideabi21", true, format!("{}{v4t}{common}22002601", head(0x35))),
+            ("armv5t-linux-gnueabi", false, format!("{}{v5t}{common}1e0122002601", head(0x38))),
+            ("armv5te-linux-gnueabi", false, format!("{}{v5te}{common}1e0122002601", head(0x37))),
+            ("armv6-linux-gnueabihf", false, format!("{}{v6}{common}1c011e0122002601", head(0x3e))),
+            ("armv6-linux-androideabi21", true, format!("{}{v6}{common}22002601", head(0x3a))),
+            ("armv6k-linux-gnueabihf", false, format!("{}{v6k}{common}1c011e0122002601", head(0x39))),
+            ("arm-linux-gnueabihf", false, format!("{}{v6kz}{common}1c011e01220026014401", head(0x41))),
+            ("armv7a-linux-gnueabi", false, format!("{}{v7}{common}1e0122012601", head(0x33))),
+        ] {
+            let (arch, env) = triple.split_once('-').unwrap();
+            let profile = Profile::of_triple(arch, env.ends_with("hf")).unwrap().unwrap();
+            let goal = (!android).then_some(Goal::Speed);
+            let m = ryvex_ir::parse::module("export fn @f() -> i32 {\nb0:\n  v0:i32 = iconst 1\n  ret v0\n}").unwrap();
+            let bytes =
+                ryvex_codegen::arm::with(profile, || {
+                    let obj = opt_goal::with(goal, || {
+                        if profile.hard_float { Armv7.compile(&m) } else { Armv7Softfp.compile(&m) }
+                    })
+                    .unwrap();
+                    ryvex_codegen::elf::write_object(&obj).unwrap()
+                });
+            let section = ryvex_codegen::elf::section(&bytes, ryvex_codegen::elf::ARM_ATTRIBUTES).unwrap().unwrap();
+            assert_eq!(section, hex(&expected), "{triple}");
         }
     }
 

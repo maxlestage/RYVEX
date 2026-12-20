@@ -856,6 +856,8 @@ fn build(file: &str, mut args: Vec<String>) -> Result<ExitCode, String> {
         read_for(file, target)?
     };
     let _cpu = ryvex_codegen::cpu::scoped(cpu);
+    // clang writes no goal of the build in the attributes of Android.
+    let _android = target.is_android().then(|| ryvex_codegen::opt_goal::scoped(None));
     let _realign = ryvex_codegen::realign::scoped(realign && arch == ryvex_codegen::Arch::I686);
     let _thumb = ryvex_codegen::thumb::scoped(thumb && arch == ryvex_codegen::Arch::Armv7);
     let _frame = ryvex_codegen::frame_pointer::scoped(frame_pointer && arch == ryvex_codegen::Arch::X86_64);

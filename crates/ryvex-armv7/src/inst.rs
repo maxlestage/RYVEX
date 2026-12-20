@@ -23,6 +23,7 @@
 //! puts between them changes the flags: its reloads and spills are loads and
 //! stores.
 
+use ryvex_codegen::arm::Level;
 use ryvex_codegen::overalign::Place;
 use ryvex_codegen::regalloc::{Access, MachInst, Reg};
 use ryvex_codegen::unwind::{CallSite, Cfi};
@@ -772,6 +773,19 @@ pub fn imm_fits(x: u32) -> Option<u32> {
     })
 }
 
+/// The bits of `x` as constants an instruction holds, each 8 bits at an
+/// even position, from the lowest.
+fn byte_chunks(mut x: u32) -> Vec<u32> {
+    let mut chunks = vec![];
+    while x != 0 {
+        let at = x.trailing_zeros() & !1;
+        let chunk = x & (0xff << at);
+        chunks.push(chunk);
+        x &= !chunk;
+    }
+    chunks
+}
+
 /// The number of an integer register in an instruction.
 fn n(r: u8) -> u32 {
     debug_assert!(r < 16, "r{r} is not an integer register");
@@ -869,6 +883,9 @@ pub struct Asm {
     pub cfi: Vec<(u32, Cfi)>,
     /// Every call of the code, with the block it unwinds to (by its index).
     pub calls: Vec<CallSite>,
+    /// The version of the architecture the code is for
+    /// ([`ryvex_codegen::arm`]): what it has of ARMv7.
+    pub level: Level,
 }
 
 impl Asm {
@@ -883,6 +900,7 @@ impl Asm {
             sizes: vec![],
             cfi: vec![],
             calls: vec![],
+            level: ryvex_codegen::arm::current().level,
         }
     }
 
@@ -948,13 +966,20 @@ impl Asm {
         }
     }
 
-    /// `bfc rd, #0, #bits`: the low `bits` bits of `rd` cleared (1 to 31).
+    /// `bfc rd, #0, #bits`: the low `bits` bits of `rd` cleared (1 to 31);
+    /// before ARMv7, a shift right and back.
     pub fn clear_low(&mut self, rd: u8, bits: u32) {
         debug_assert!((1..32).contains(&bits));
+        if !self.level.has_v7() {
+            self.word(enc_dp(Cond::Al, 13, false, 0, rd, (bits << 7) | ((Shift::Lsr as u32) << 5) | n(rd)));
+            return self.word(enc_dp(Cond::Al, 13, false, 0, rd, (bits << 7) | ((Shift::Lsl as u32) << 5) | n(rd)));
+        }
         self.word(0xe7c0_001f | ((bits - 1) << 16) | (n(rd) << 12))
     }
 
-    /// Any constant of 32 bits.
+    /// Any constant of 32 bits: `mov` or `mvn`, else `movw` and `movt`;
+    /// before ARMv7, which has no `movw`, `mov` and an `orr` for each
+    /// other byte (or `mvn` and `bic`, when fewer).
     pub fn li(&mut self, rd: u8, k: u32) {
         if let Some(i) = imm_fits(k) {
             return self.word(enc_dp(Cond::Al, 13, false, 0, rd, (1 << 25) | i));
@@ -962,10 +987,56 @@ impl Asm {
         if let Some(i) = imm_fits(!k) {
             return self.word(enc_dp(Cond::Al, 15, false, 0, rd, (1 << 25) | i));
         }
+        if !self.level.has_v7() {
+            let (ones, zeros) = (byte_chunks(k), byte_chunks(!k));
+            // mov and orr, or mvn and bic.
+            let (chunks, first, rest) = if zeros.len() < ones.len() { (zeros, 15, 14) } else { (ones, 13, 12) };
+            for (i, c) in chunks.into_iter().enumerate() {
+                let (opcode, rn) = if i == 0 { (first, 0) } else { (rest, rd) };
+                self.word(enc_dp(Cond::Al, opcode, false, rn, rd, (1 << 25) | imm_fits(c).expect("8 bits")));
+            }
+            return;
+        }
         self.movw(rd, k & 0xffff);
         if k >> 16 != 0 {
             self.movt(rd, k >> 16);
         }
+    }
+
+    /// The address of `sym` read from a word after the instruction, where
+    /// the processor has no `movw` (before ARMv7): `ldr rd, [pc]` of the
+    /// word after a `b` over it, the address itself (`R_ARM_ABS32`) or, in
+    /// position-independent code, its distance from the place
+    /// (`R_ARM_REL32`) that `add rd, pc, rd` then adds, as clang's literal
+    /// pools have them.
+    fn address_word(&mut self, rd: u8, sym: &str, pic: bool) {
+        let at = self.code.len() as u32;
+        self.word(0xe59f_0000 | (n(rd) << 12));
+        self.word(0xea00_0000);
+        // The `add` reads its own address plus 8, 12 bytes after the word.
+        let (kind, addend) = if pic { (RelocKind::PcRel32, -12) } else { (RelocKind::Abs32, 0) };
+        self.relocs.push(CodeReloc { offset: at + 8, kind, symbol: sym.into(), addend });
+        self.word(0);
+        if pic {
+            self.word(0xe08f_0000 | (n(rd) << 12) | n(rd));
+        }
+    }
+
+    /// `pop` of a mask that ends with lr, then `bx lr`, as ARMv4T returns
+    /// (a `pop` into pc does not change to Thumb there); the rules of call
+    /// frame information of the frame given back, `home` bytes left above.
+    fn pop_and_return(&mut self, mask: u32, home: u32) {
+        self.word(0xe8bd_0000 | mask);
+        self.rule(Cfi::DefCfaOffset(home));
+        if mask & (1 << FP) != 0 {
+            self.rule(Cfi::Restored(FP));
+        }
+        self.rule(Cfi::Restored(LR));
+        if home > 0 {
+            self.add_sp(home as i64);
+            self.rule(Cfi::DefCfaOffset(0));
+        }
+        self.word(BX_LR);
     }
 
     fn movw(&mut self, rd: u8, k: u32) {
@@ -1165,7 +1236,11 @@ impl Asm {
             self.vfp(vpush(first, last, true));
             self.rule(Cfi::DefCfaOffset(4 + 4 * frame.core().len() as u32));
         }
-        self.push_pop(true, frame.push_mask(PC));
+        if self.level.has_blx() || self.thumb {
+            self.push_pop(true, frame.push_mask(PC));
+        } else {
+            self.pop_and_return(frame.push_mask(LR), 0);
+        }
         self.rule(Cfi::Restore);
     }
 
@@ -1212,7 +1287,9 @@ impl Asm {
         let pop = |asm: &mut Asm, mask: u32| {
             if asm.thumb { asm.t32(0xe8bd_0000 | mask) } else { asm.word(0xe8bd_0000 | mask) }
         };
-        if home == 0 {
+        if home == 0 && !self.level.has_blx() && !self.thumb {
+            self.pop_and_return(frame.push_mask(LR), 0);
+        } else if home == 0 {
             pop(self, frame.push_mask(PC));
         } else {
             // The bytes above the return address given back too.
@@ -1247,14 +1324,64 @@ impl Asm {
             Inst::Cmp { cond, neg, a, b } => {
                 self.word(enc_dp(*cond, if *neg { 11 } else { 10 }, true, r(a), 0, enc_op2(*b)))
             }
-            Inst::Mul { dst, a, b } => self.word(0xe000_0090 | (n(r(dst)) << 16) | (n(r(b)) << 8) | n(r(a))),
+            Inst::Mul { dst, a, b } => {
+                // Before ARMv6, the product is not written to the register
+                // read first (Rm): the other one is, or a copy of it.
+                let (d, mut a, mut b) = (r(dst), r(a), r(b));
+                if !self.level.has_v6() && d == a {
+                    if d != b {
+                        (a, b) = (b, a);
+                    } else {
+                        let tmp = if d == IP { LR } else { IP };
+                        self.mov(tmp, a);
+                        a = tmp;
+                    }
+                }
+                self.word(0xe000_0090 | (n(d) << 16) | (n(b) << 8) | n(a))
+            }
             Inst::Umull { lo, hi, a, b } | Inst::Smull { lo, hi, a, b } => {
-                let (lo, hi) = (r(lo), r(hi));
+                let (lo, hi, mut a, mut b) = (r(lo), r(hi), r(a), r(b));
                 // Both halves are written by one instruction, so never
                 // given one register.
                 assert_ne!(lo, hi, "umull into one register");
                 let base = if matches!(inst, Inst::Smull { .. }) { 0xe0c0_0090 } else { 0xe080_0090 };
-                self.word(base | (n(hi) << 16) | (n(lo) << 12) | (n(r(b)) << 8) | n(r(a)))
+                // Before ARMv6, neither half is written to the register
+                // read first (Rm): the other one is, or a copy of it (in r0,
+                // kept on the stack, when the two scratch registers are the
+                // halves).
+                let clash = |x: u8| x == lo || x == hi;
+                let mut saved = false;
+                if !self.level.has_v6() && clash(a) {
+                    if !clash(b) {
+                        (a, b) = (b, a);
+                    } else {
+                        let tmp = [IP, LR, R0].into_iter().find(|&t| !clash(t)).expect("a free register");
+                        saved = tmp == R0;
+                        if saved {
+                            self.word(0xe52d_0004); // str r0, [sp, #-4]!
+                        }
+                        self.mov(tmp, a);
+                        a = tmp;
+                    }
+                }
+                self.word(base | (n(hi) << 16) | (n(lo) << 12) | (n(b) << 8) | n(a));
+                if saved {
+                    self.word(0xe49d_0004); // ldr r0, [sp], #4
+                }
+            }
+            Inst::Ext { op, dst, src } if !self.level.has_v6() => {
+                // Before ARMv6: `and` for a byte, shifts for the others.
+                let (d, m) = (r(dst), r(src));
+                let shifted = |sh: Shift, k: u32, rm: u8| (k << 7) | ((sh as u32) << 5) | n(rm);
+                match op {
+                    Ext::Uxtb => self.dp(AluOp::And, false, d, m, Op2::Imm(0xff)),
+                    Ext::Uxth | Ext::Sxtb | Ext::Sxth => {
+                        let k = if *op == Ext::Sxtb { 24 } else { 16 };
+                        let back = if *op == Ext::Uxth { Shift::Lsr } else { Shift::Asr };
+                        self.word(enc_dp(Cond::Al, 13, false, 0, d, shifted(Shift::Lsl, k, m)));
+                        self.word(enc_dp(Cond::Al, 13, false, 0, d, shifted(back, k, d)));
+                    }
+                }
             }
             Inst::Ext { op, dst, src } => {
                 let base = match op {
@@ -1266,6 +1393,8 @@ impl Asm {
                 self.word(base | (n(r(dst)) << 12) | n(r(src)))
             }
             Inst::Sat { signed, bits, dst, src } => {
+                // Only the conversions of VFP clamp, which ARMv6 has.
+                assert!(self.level.has_v6(), "ssat and usat before ARMv6");
                 let w = if *signed {
                     0xe6a0_0010 | ((*bits as u32 - 1) << 16)
                 } else {
@@ -1322,6 +1451,7 @@ impl Asm {
             }
             Inst::ReadSp { dst } => self.mov(r(dst), SP),
             Inst::WriteSp { src } => self.mov(SP, r(src)),
+            Inst::LeaSym { dst, sym } if !self.level.has_v7() => self.address_word(r(dst), sym, frame.pic),
             Inst::LeaSym { dst, sym } if frame.pic => {
                 // The `add` reads its own address plus 8: 16 bytes after
                 // the `movw`, 12 after the `movt`.
@@ -1359,6 +1489,18 @@ impl Asm {
                 self.relocs.push(CodeReloc { offset: at, kind: RelocKind::ArmCall, symbol: sym.clone(), addend: -8 });
                 self.word(0xebff_fffe);
                 self.call_site(4);
+            }
+            Inst::CallReg { target, .. } if !self.level.has_blx() => {
+                // ARMv4T has no `blx`: lr set to the address after the `bx`
+                // (pc reads 8 ahead), through r12 when the address is in lr.
+                let mut t = r(target);
+                if t == LR {
+                    self.mov(IP, LR);
+                    t = IP;
+                }
+                self.mov(LR, PC);
+                self.word(0xe12f_ff10 | n(t));
+                self.call_site(8);
             }
             Inst::CallReg { target, .. } => {
                 self.word(0xe12f_ff30 | n(r(target)));

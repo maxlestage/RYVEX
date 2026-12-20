@@ -247,6 +247,8 @@ struct Lower<'a> {
     /// The code is Thumb-2: the constants and the offsets its instructions
     /// hold.
     thumb: bool,
+    /// The processor has VFP, which divides integers ([`Lower::div32`]).
+    vfp: bool,
     /// The loads and stores of a slot reach it from fp or sp
     /// ([`Lower::frame_slot`]); not in Thumb-2 in a frame of more than
     /// [`NEAR_SLOTS`] bytes of slots, where most of them are beyond the
@@ -275,6 +277,7 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         folded: vec![None; f.insts.len()],
         soft,
         thumb,
+        vfp: ryvex_codegen::arm::current().vfp,
         slot_access: true,
     };
     if thumb {
@@ -1586,8 +1589,9 @@ impl Lower<'_> {
     }
 
     /// A division of 32 bits (or fewer, the operands extended): in `f64`,
-    /// truncated. Traps on a division by zero, and on `MIN / -1` when
-    /// signed.
+    /// truncated; without VFP, by the function [`crate::soft::UDIV32`] or
+    /// [`crate::soft::SDIV32`]. Traps on a division by zero, and on `MIN /
+    /// -1` when signed.
     fn div32(&mut self, d: Reg, signed: bool, rem: bool, a: Reg, b: Reg, bits: u32) {
         self.e(Inst::Cmp { cond: Cond::Al, neg: false, a: b, b: Op2::Imm(0) });
         self.e(Inst::TrapIf { cond: Cond::Eq });
@@ -1598,6 +1602,12 @@ impl Lower<'_> {
             let (neg, k) = if bits == 32 { (false, min) } else { (true, min) };
             self.e(Inst::Cmp { cond: Cond::Eq, neg, a, b: Op2::Imm(k) });
             self.e(Inst::TrapIf { cond: Cond::Eq });
+        }
+        if !self.vfp {
+            let name = if signed { crate::soft::SDIV32 } else { crate::soft::UDIV32 };
+            let flag = self.const_reg(rem as u32);
+            let args = vec![Opnd::Word(a), Opnd::Word(b), Opnd::Word(flag)];
+            return self.call(args, Ok(name.into()), &[(Opnd::Word(d), Type::I32)]);
         }
         let to_f64 = |l: &mut Lower, x: Reg| {
             let bits = l.ftmp();

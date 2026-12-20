@@ -106,7 +106,7 @@ machines that reach it: listen on an address only they reach.
 /// The magic of a frame.
 pub const MAGIC: &[u8; 8] = b"RYVXDIST";
 /// The version of the protocol.
-pub const PROTOCOL: u16 = 8;
+pub const PROTOCOL: u16 = 9;
 /// The largest payload of a frame.
 pub const MAX_FRAME: usize = 256 << 20;
 /// The size of the header of a frame.
@@ -212,6 +212,9 @@ pub struct Request {
     /// Whether the code of ARMv7 is Thumb-2 ([`ryvex_codegen::thumb`],
     /// `-mthumb`).
     pub thumb: bool,
+    /// The version of 32-bit ARM and the convention of its floats
+    /// ([`ryvex_codegen::arm::Profile::name`]): `armv7-a+vfp-hf` by default.
+    pub arm: String,
     /// Whether rbp is the frame pointer of every function of x86-64
     /// ([`ryvex_codegen::frame_pointer`], `-fno-omit-frame-pointer`).
     pub frame_pointer: bool,
@@ -232,6 +235,7 @@ impl Request {
         w.str(&self.cpu);
         w.bool(self.realign);
         w.bool(self.thumb);
+        w.str(&self.arm);
         w.bool(self.frame_pointer);
         w.str(&self.backend);
         w.raw(&self.module);
@@ -251,6 +255,7 @@ impl Request {
         let cpu = r.str().map_err(bad)?;
         let realign = r.bool().map_err(bad)?;
         let thumb = r.bool().map_err(bad)?;
+        let arm = r.str().map_err(bad)?;
         let frame_pointer = r.bool().map_err(bad)?;
         let backend = r.str().map_err(bad)?;
         let module = r.raw().map_err(bad)?.to_vec();
@@ -259,7 +264,7 @@ impl Request {
         if !r.at_end() {
             return Err("a damaged request (bytes after its end)".into());
         }
-        Ok(Request { fingerprint, target, level, cpu, realign, thumb, frame_pointer, backend, module, names })
+        Ok(Request { fingerprint, target, level, cpu, realign, thumb, arm, frame_pointer, backend, module, names })
     }
 }
 
@@ -482,6 +487,10 @@ pub fn compile_request_with(req: &Request, kept: &Arc<WorkerCache>) -> Result<(V
     let _realign = ryvex_codegen::realign::scoped(req.realign);
     // And the instruction set of ARMv7 (the keys have it too).
     let _thumb = ryvex_codegen::thumb::scoped(req.thumb);
+    // And the version of 32-bit ARM and its floats (the keys have them too).
+    let arm = ryvex_codegen::arm::Profile::parse_name(&req.arm)
+        .ok_or(format!("the version of ARM of the request ({}) is unknown here", req.arm))?;
+    let _arm = ryvex_codegen::arm::scoped(arm);
     // And the frame pointer of x86-64 (the keys have it too).
     let _frame = ryvex_codegen::frame_pointer::scoped(req.frame_pointer);
     let m = binary::read_module(&req.module).map_err(|e| format!("the module of the request: {e}"))?;
@@ -919,6 +928,8 @@ impl Client {
         let cpu = &cpu;
         let realign = ryvex_codegen::realign::current();
         let thumb = ryvex_codegen::thumb::current();
+        let arm = ryvex_codegen::arm::current().name();
+        let arm = &arm;
         let frame_pointer = ryvex_codegen::frame_pointer::current();
         let results: Vec<(WorkerReport, Vec<Compiled>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = addresses
@@ -936,6 +947,7 @@ impl Client {
                             cpu: cpu.clone(),
                             realign,
                             thumb,
+                            arm: arm.clone(),
                             frame_pointer,
                             backend: backend.to_string(),
                             module: binary::module(&prune(module, batch)),
@@ -1094,6 +1106,7 @@ b0:
             cpu: "baseline".into(),
             realign: false,
             thumb: false,
+            arm: ryvex_codegen::arm::Profile::DEFAULT.name(),
             frame_pointer: false,
             backend: backend.into(),
             module: binary::module(&prune(m, chosen)),
@@ -1118,7 +1131,7 @@ b0:
             assert!(read_frame(&mut &good[..cut], MAX_FRAME).is_err(), "cut at {cut}");
         }
         // Another magic, another version, an unknown kind, a flag.
-        for (at, value) in [(0, b'X'), (8, 9), (9, 1), (10, 0), (10, 77), (11, 1)] {
+        for (at, value) in [(0, b'X'), (8, 10), (9, 1), (10, 0), (10, 77), (11, 1)] {
             let mut bad = good.clone();
             bad[at] = value;
             assert!(read_frame(&mut &bad[..], MAX_FRAME).is_err(), "byte {at} = {value}");

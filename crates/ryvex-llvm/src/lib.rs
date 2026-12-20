@@ -288,6 +288,34 @@ pub fn triple_arch(triple: &str) -> Option<Arch> {
     }
 }
 
+/// Why the LLVM IR of a triple of 32-bit ARM is not imported: a version before ARMv7-A
+/// (`arm-linux-gnueabi` is ARMv4T for clang, see
+/// [`ryvex_codegen::arm`]), or the soft-float convention of Linux
+/// (`armv7a-linux-gnueabi`), whose floats cross calls in the core
+/// registers; `None` for the others (ARMv7-A with `gnueabihf`, Android).
+pub fn refused_arm(triple: &str) -> Option<String> {
+    let arch = triple.split('-').next()?;
+    let words: Vec<&str> = system_words(triple).collect();
+    let hard = words.contains(&"gnueabihf");
+    let android = words.iter().any(|w| matches!(*w, "android" | "androideabi"));
+    let level = match ryvex_codegen::arm::Level::of_triple(arch, hard)? {
+        Ok(level) => level,
+        Err(e) => return Some(e),
+    };
+    if level != ryvex_codegen::arm::Level::V7 {
+        return Some(format!(
+            "clang reads it as {}: RYVEX imports the LLVM IR of 32-bit ARM for ARMv7-A, and ryvex cc compiles C \
+             for the older versions",
+            level.name()
+        ));
+    }
+    (!hard && !android).then(|| {
+        "floats cross calls in the core registers there: RYVEX imports the LLVM IR of 32-bit ARM Linux with the \
+         hard-float convention (gnueabihf), and ryvex cc compiles C with the other"
+            .to_string()
+    })
+}
+
 /// The words of the system of a triple, without their versions.
 fn system_words(triple: &str) -> impl Iterator<Item = &str> {
     triple.split('-').skip(1).map(|part| part.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
@@ -338,7 +366,7 @@ fn android_level(triple: &str) -> Option<u16> {
 /// [`foreign_system`].
 pub fn triple_target(triple: &str) -> Option<Target> {
     let arch = triple_arch(triple)?;
-    if foreign_system(triple).is_some() {
+    if foreign_system(triple).is_some() || refused_arm(triple).is_some() {
         return None;
     }
     if let Some(level) = android_level(triple) {

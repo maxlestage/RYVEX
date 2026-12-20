@@ -4,7 +4,18 @@
 //! target (-O2). The programs of `bench` run too. Each one runs three ways:
 //! in A32, in Thumb-2, and with its functions in one set and the other by
 //! turns, which call each other.
+//!
+//! Each also runs in A32 for the older processors ([`ryvex_codegen::arm`]),
+//! on the processor qemu emulates for each, which refuses what it does
+//! not have: ARMv4T without VFP on the TI925T, ARMv5TE without VFP on the
+//! ARM926EJ-S, ARMv6 with VFPv2 on the ARM1136JF-S (the hard-float
+//! convention, and the soft-float one), ARMv6KZ on the ARM1176JZF-S, and
+//! ARMv7-A without VFP (`-mfloat-abi=soft`) on the Cortex-A8. Without VFP,
+//! the functions of the run-time ABI are those RYVEX writes
+//! ([`ryvex_armv7::softfloat`]); a function whose results would be in the
+//! registers of VFP is refused there.
 
+use ryvex_codegen::arm::Profile;
 use ryvex_ir::{DataLayout, Module, interp, parse, verify};
 use ryvex_opt::Level;
 use std::fmt::Write;
@@ -57,13 +68,36 @@ fn output(cmd: &mut Command) -> Option<std::process::Output> {
 /// Writes an executable and runs it under qemu-arm, when it is
 /// installed.
 fn run(dir: &TempDir, name: &str, exe: &[u8]) -> Vec<(&'static str, std::process::Output)> {
+    run_on(dir, name, exe, None)
+}
+
+/// The older processors each program runs on too: a name, the profile of
+/// the code, the processor of qemu.
+fn older() -> Vec<(&'static str, Profile, &'static str)> {
+    let p = |name: &str| Profile::parse_name(name).unwrap();
+    vec![
+        ("armv4t", p("armv4t"), "ti925t"),
+        ("armv5te", p("armv5te"), "arm926"),
+        ("armv6", p("armv6+vfp-hf"), "arm1136"),
+        ("armv6-softfp", p("armv6+vfp"), "arm1136"),
+        ("armv6kz", p("armv6kz+vfp-hf"), "arm1176"),
+        ("armv7-soft", p("armv7-a"), "cortex-a8"),
+    ]
+}
+
+/// [`run`] on a processor of qemu (`-cpu`).
+fn run_on(dir: &TempDir, name: &str, exe: &[u8], cpu: Option<&str>) -> Vec<(&'static str, std::process::Output)> {
     let path = dir.0.join(name);
     std::fs::write(&path, exe).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut runs = vec![];
     if have_qemu() {
-        runs.extend(output(Command::new(QEMU).arg(&path)).map(|o| ("qemu", o)));
+        let mut cmd = Command::new(QEMU);
+        if let Some(cpu) = cpu {
+            cmd.args(["-cpu", cpu]);
+        }
+        runs.extend(output(cmd.arg(&path)).map(|o| ("qemu", o)));
     }
     runs
 }
@@ -76,19 +110,27 @@ fn check(name: &str, text: &str) {
     ryvex_opt::optimize_for(&mut optimized, Level::O2, DataLayout::ILP32);
     verify::module(&optimized).unwrap_or_else(|e| panic!("{name} (-O2): {e}"));
     let programs: [(&str, &Module); 2] = [("O0", &m), ("O2", &optimized)];
-    let mut exes: Vec<(String, Vec<u8>)> = vec![];
+    let mut exes: Vec<(String, Vec<u8>, Option<&str>)> = vec![];
     for (level, m) in programs {
         let a32 = ryvex_armv7::compile_executable(m).unwrap_or_else(|e| panic!("{name} -{level}: {e}"));
         let thumb = ryvex_codegen::thumb::with(true, || ryvex_armv7::compile_executable(m))
             .unwrap_or_else(|e| panic!("{name} -{level} -mthumb: {e}"));
         let mixed = mixed_executable(m).unwrap_or_else(|e| panic!("{name} -{level} (mixed): {e}"));
-        exes.push((level.to_string(), a32));
-        exes.push((format!("{level}-thumb"), thumb));
-        exes.push((format!("{level}-mixed"), mixed));
+        exes.push((level.to_string(), a32, None));
+        exes.push((format!("{level}-thumb"), thumb, None));
+        exes.push((format!("{level}-mixed"), mixed, None));
+        for (tag, profile, cpu) in older() {
+            match ryvex_codegen::arm::with(profile, || ryvex_armv7::compile_executable(m)) {
+                Ok(exe) => exes.push((format!("{level}-{tag}"), exe, Some(cpu))),
+                // Results beyond r0 to r3 are in the registers of VFP.
+                Err(e) if !profile.hard_float && e.0.contains("more results than the registers") => {}
+                Err(e) => panic!("{name} -{level} ({tag}): {e}"),
+            }
+        }
     }
     let dir = TempDir::new(name);
-    for (level, exe) in exes {
-        for (how, out) in run(&dir, &format!("{name}-{level}"), &exe) {
+    for (level, exe, cpu) in exes {
+        for (how, out) in run_on(&dir, &format!("{name}-{level}"), &exe, cpu) {
             let level = &level;
             let (got, expected) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&want.stdout));
             if got != expected {
@@ -1000,16 +1042,22 @@ b0:
         .replace("v1:i64 = trunc v0", "v1:i64 = sext v0");
         let m = parse::module(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
         verify::module(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let exe = ryvex_armv7::compile_executable(&m).unwrap();
         let dir = TempDir::new(name);
-        for (how, out) in run(&dir, name, &exe) {
-            // Killed by a signal (qemu reports it as a status above 128).
-            assert!(
-                out.status.code().is_none_or(|c| c > 128),
-                "{name} ({how}): {:?} {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
+        let mut exes = vec![(String::new(), ryvex_armv7::compile_executable(&m).unwrap(), None)];
+        for (tag, profile, cpu) in older() {
+            let exe = ryvex_codegen::arm::with(profile, || ryvex_armv7::compile_executable(&m)).unwrap();
+            exes.push((format!("-{tag}"), exe, Some(cpu)));
+        }
+        for (tag, exe, cpu) in exes {
+            for (how, out) in run_on(&dir, &format!("{name}{tag}"), &exe, cpu) {
+                // Killed by a signal (qemu reports it as a status above 128).
+                assert!(
+                    out.status.code().is_none_or(|c| c > 128),
+                    "{name}{tag} ({how}): {:?} {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
     }
 }
@@ -1457,5 +1505,18 @@ fn multiplication_additions_call_the_c_library() {
     assert!(called.contains(&"fma") && called.contains(&"fmaf"), "{called:?}");
     // `fmuladd` alone: the products of the file are exact there.
     let fmuladd: String = text.lines().map(|l| l.replace(" = fma v", " = fmuladd v") + "\n").collect();
+    // Without VFP, `fma` and `fmaf` are called all the same, their floats
+    // as integers, and `fmuladd` is a product and a sum of the run-time ABI.
+    let armv4t = Profile::parse_name("armv4t").unwrap();
+    let soft = |m: &Module| ryvex_codegen::arm::with(armv4t, || ryvex_armv7::Armv7Softfp.compile(m)).unwrap();
+    let calls = |obj: &ryvex_codegen::Object| -> Vec<String> {
+        obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.clone()).collect()
+    };
+    let called = calls(&soft(&m));
+    assert!(called.iter().any(|c| c == "fma") && called.iter().any(|c| c == "fmaf"), "{called:?}");
+    let called = calls(&soft(&parse::module(&fmuladd).unwrap()));
+    for f in ["__aeabi_dmul", "__aeabi_dadd", "__aeabi_fmul", "__aeabi_fadd"] {
+        assert!(called.iter().any(|c| c == f), "{f}: {called:?}");
+    }
     check("fmuladd", &fmuladd);
 }

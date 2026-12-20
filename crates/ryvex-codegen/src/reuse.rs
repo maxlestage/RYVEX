@@ -190,11 +190,16 @@ impl<'m> Reuse<'m> {
         // before.
         let thumb = crate::thumb::key();
         let thumb: &[&[u8]] = if thumb.is_empty() { &[] } else { &[b"isa", &thumb] };
+        // The version of 32-bit ARM and its floats: nothing for ARMv7-A
+        // with VFP and the hard-float convention, whose keys stay those of
+        // before.
+        let arm = crate::arm::current().key();
+        let arm: &[&[u8]] = if arm.is_empty() { &[] } else { &[b"arm", &arm] };
         // The frame pointer kept in every function: nothing when it is
         // left out.
         let frame = crate::frame_pointer::key();
         let frame: &[&[u8]] = if frame.is_empty() { &[] } else { &[b"frame-pointer", &frame] };
-        let parts = [parts, position, cpu, realign, thumb, frame].concat();
+        let parts = [parts, position, cpu, realign, thumb, arm, frame].concat();
         if self.context.is_empty() {
             reuse::key(&parts)
         } else {

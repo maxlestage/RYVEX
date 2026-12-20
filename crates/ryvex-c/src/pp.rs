@@ -236,6 +236,8 @@ fn system_dirs(arch: Arch) -> (Vec<PathBuf>, bool) {
         Arch::Sparc64 => "sparc64-linux-gnu",
         Arch::I686 => "i386-linux-gnu",
         Arch::Riscv32 => "riscv32-linux-gnu",
+        // The soft-float convention (`ryvex_codegen::arm`): Debian's armel.
+        Arch::Armv7 if !ryvex_codegen::arm::current().hard_float => "arm-linux-gnueabi",
         Arch::Armv7 => "arm-linux-gnueabihf",
         Arch::Wasm32 => "wasm32",
     };
@@ -938,47 +940,40 @@ pub fn predefined(target: Target) -> String {
         // ARMv7-A in the A32 instruction set, with VFPv3-D16 and the
         // hard-float EABI, which the backend compiles for; Android passes
         // floats as soft float does (`armeabi-v7a`): no `__ARM_PCS_VFP`
-        // there, as with clang.
-        Arch::Armv7 => s.push_str(if target.softfp() {
-            "#define __arm__ 1
-#define __arm 1
-#define __ARMEL__ 1
-#define __ARM_ARCH 7
-#define __ARM_ARCH_7A__ 1
-#define __ARM_ARCH_PROFILE 'A'
-#define __ARM_ARCH_ISA_ARM 1
+        // there, as with clang. The older versions (`ryvex_codegen::arm`)
+        // have the macros clang defines for theirs: the version, VFPv2
+        // (`__ARM_FP`) where they have it, `__SOFTFP__` where they do not.
+        Arch::Armv7 => {
+            let profile = ryvex_codegen::arm::current();
+            let level = profile.level;
+            s.push_str("#define __arm__ 1\n#define __arm 1\n#define __ARMEL__ 1\n");
+            s.push_str(&format!("#define __ARM_ARCH {}\n#define {} 1\n", level.number(), level.macro_name()));
+            if level.has_v7() {
+                s.push_str("#define __ARM_ARCH_PROFILE 'A'\n");
+            }
+            s.push_str(
+                "#define __ARM_ARCH_ISA_ARM 1
 #define __ARM_32BIT_STATE 1
 #define __ARM_EABI__ 1
 #define __APCS_32__ 1
 #define __ARM_PCS 1
-#define __VFP_FP__ 1
-#define __ARM_VFPV2__ 1
-#define __ARM_VFPV3__ 1
-#define __ARM_FP 0xc
-#define __ARM_SIZEOF_MINIMAL_ENUM 4
-#define __ARM_SIZEOF_WCHAR_T 4
-"
-        } else {
-            "#define __arm__ 1
-#define __arm 1
-#define __ARMEL__ 1
-#define __ARM_ARCH 7
-#define __ARM_ARCH_7A__ 1
-#define __ARM_ARCH_PROFILE 'A'
-#define __ARM_ARCH_ISA_ARM 1
-#define __ARM_32BIT_STATE 1
-#define __ARM_EABI__ 1
-#define __APCS_32__ 1
-#define __ARM_PCS 1
-#define __ARM_PCS_VFP 1
-#define __VFP_FP__ 1
-#define __ARM_VFPV2__ 1
-#define __ARM_VFPV3__ 1
-#define __ARM_FP 0xc
-#define __ARM_SIZEOF_MINIMAL_ENUM 4
-#define __ARM_SIZEOF_WCHAR_T 4
-"
-        }),
+",
+            );
+            if !target.softfp() {
+                s.push_str("#define __ARM_PCS_VFP 1\n");
+            }
+            s.push_str("#define __VFP_FP__ 1\n");
+            if !profile.vfp {
+                s.push_str("#define __SOFTFP__ 1\n");
+            } else {
+                s.push_str("#define __ARM_VFPV2__ 1\n");
+                if level.has_v7() {
+                    s.push_str("#define __ARM_VFPV3__ 1\n");
+                }
+                s.push_str("#define __ARM_FP 0xc\n");
+            }
+            s.push_str("#define __ARM_SIZEOF_MINIMAL_ENUM 4\n#define __ARM_SIZEOF_WCHAR_T 4\n");
+        }
         Arch::Riscv64 | Arch::Wasm32 => s.push_str(
             "#define __riscv 1
 #define __riscv_xlen 64
