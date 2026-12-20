@@ -275,6 +275,10 @@ struct Lower<'a> {
     /// The load each multiplication-addition reads from memory itself
     /// ([`Inst::FmaMem`]).
     fma_mem: HashMap<Value, Value>,
+    /// The loads of another block that the operations reading them read
+    /// again from memory (see [`ryvex_codegen::reread`]): not made where
+    /// they are.
+    reread: Vec<bool>,
     /// The address of the result, which a function of the Windows convention
     /// that receives one and returns nothing else gives back in rax.
     sret: Option<Reg>,
@@ -559,9 +563,16 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         rmw: vec![false; f.insts.len()],
         fma_dst: HashMap::new(),
         fma_mem: HashMap::new(),
+        reread: vec![],
         sret: None,
         wide: false,
     };
+    // A load of a float of another block, read only by operations of
+    // floats that may read its bytes again (see [`Lower::reads_again`]).
+    l.reread = ryvex_codegen::reread::loads(f, &p.cfg, &|u, x| l.reads_again(u, x));
+    for (fused, &again) in l.fused.iter_mut().zip(&l.reread) {
+        *fused |= again;
+    }
     // A comparison of integers that only branches read is made again by
     // each, in whatever block: `cmp` and `jcc`, which the processor fuses,
     // rather than `setcc`, `movzx`, then `test` and `jcc` at each branch
@@ -995,6 +1006,31 @@ impl Lower<'_> {
         } else {
             None
         }
+    }
+
+    /// Whether the operation of floats `u` reads the load `x` of another
+    /// block from memory with no more code than from its register. Without
+    /// AVX, the first operand is copied to the destination first: a load
+    /// in its place (`movsd d, [mem]`), or the second operand is read from
+    /// memory (`subsd d, [mem]`), after a load or a copy of the first. With
+    /// AVX, the first operand is read from its register: `x` is the second
+    /// operand alone (or the first of an operation whose operands commute),
+    /// and the other one is no load, which the operation could want to
+    /// read from memory too.
+    fn reads_again(&self, u: Value, x: Value) -> bool {
+        let f = &self.p.func;
+        let t = f.ty(x);
+        let I::Bin(op @ (BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv), a, b) = *f.inst(u) else {
+            return false;
+        };
+        if !matches!(t, Some(Type::F32 | Type::F64)) || f.ty(u) != t {
+            return false;
+        }
+        if !self.has(Features::AVX) {
+            return true;
+        }
+        let other = if b == x { a } else { b };
+        a != b && (b == x || op.is_commutative()) && !matches!(f.inst(other), I::Load(..))
     }
 
     /// Whether an instruction neither touches memory nor stops the
@@ -1900,15 +1936,20 @@ impl Lower<'_> {
             _ => (a, b),
         };
         // A load folded into the operation ([`Lower::foldable_load`]) is
-        // its second operand.
+        // its second operand; one of another block read again here
+        // ([`Lower::reads_again`]) too, unless it is the first operand of an
+        // operation whose operands do not commute.
         let loaded = |x: Value| self.fused[x.index()] && matches!(self.p.func.inst(x), I::Load(..));
         let (a, b, folded) = match (loaded(a), loaded(b)) {
             (_, true) => (a, b, true),
-            (true, false) => (b, a, true),
+            (true, false) if !self.reread[a.index()] || op.is_commutative() => (b, a, true),
             _ => (a, b, false),
         };
+        // The register of the first operand, unless the operation reads it
+        // from memory too (without AVX: a load in place of its copy).
+        let a_loaded = loaded(a);
         let d = self.reg(v);
-        let ra = self.reg(self.low_lane(a));
+        let ra = if a_loaded { None } else { Some(self.reg(self.low_lane(a))) };
         if t.is_float() {
             let fop = match op {
                 BinOp::FAdd => FOp::Add,
@@ -1921,20 +1962,23 @@ impl Lower<'_> {
                 let I::Load(at, off) = *self.p.func.inst(b) else { unreachable!() };
                 let (base, index) = self.address(at);
                 if self.has(Features::AVX) {
+                    let ra = ra.expect("the first operand in a register");
                     return self.e(Inst::VFAluMem { op: fop, double, dst: d, a: ra, base, index, off });
                 }
-                self.e(Inst::MovF { dst: d, src: ra });
+                self.first_operand(d, a, ra, double);
                 return self.e(Inst::FAluMem { op: fop, double, dst: d, base, index, off });
             }
             let rb = self.reg(self.low_lane(b));
             if self.has(Features::AVX) {
                 // vaddsd d, a, b: three operands, no copy.
+                let ra = ra.expect("the first operand in a register");
                 return self.e(Inst::VFAlu { op: fop, double, dst: d, a: ra, src: rb });
             }
-            self.e(Inst::MovF { dst: d, src: ra });
+            self.first_operand(d, a, ra, double);
             self.e(Inst::FAlu { op: fop, double, dst: d, src: rb });
             return;
         }
+        let ra = ra.expect("an integer in a register");
         let alu = match op {
             BinOp::Add => Some(Alu::Add),
             BinOp::Sub => Some(Alu::Sub),
@@ -2067,6 +2111,20 @@ impl Lower<'_> {
             }
             _ => unreachable!("handled above"),
         }
+    }
+
+    /// The first operand `a` of an operation of floats of two addresses
+    /// put in its destination `d`: copied from its register `ra`, or
+    /// loaded when the operation reads it from memory (a load of another
+    /// block read again, or one of its block when the second operand is
+    /// such a load).
+    fn first_operand(&mut self, d: Reg, a: Value, ra: Option<Reg>, double: bool) {
+        if let Some(ra) = ra {
+            return self.e(Inst::MovF { dst: d, src: ra });
+        }
+        let I::Load(at, off) = *self.p.func.inst(a) else { unreachable!("a load") };
+        let (base, index) = self.address(at);
+        self.e(Inst::LoadF { double, dst: d, base, index, off })
     }
 
     /// A division or a remainder of `ra` by the constant `c`, into `d`,

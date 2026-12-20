@@ -675,3 +675,95 @@ b0:
         check_for("fma-avx2", text, Features::X86_64_V3);
     }
 }
+
+/// Loads out of a loop that the operations of the loop read again from
+/// memory (`ryvex_codegen::reread`): `s->x`, which the inner loop
+/// subtracts from, and `t->a + t->b`, of tags no store of that loop may
+/// alias. Without AVX, `movsd d, [s]` in place of `movaps d, x`: no copy
+/// of a float is left. With AVX, `t->a` and `t->b` stay in registers: an
+/// instruction reads one operand from memory.
+#[test]
+fn loads_read_again_by_the_operations() {
+    let text = r#"
+data mut @a align 8 = zeroes 64
+data mut @s align 8 = zeroes 16
+data mut @t align 8 = zeroes 24
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @a
+  v1:ptr = addr @s
+  v2:i64 = iconst 0
+  v3:i64 = iconst 1
+  v4:i64 = iconst 8
+  v5:i64 = iconst 3
+  v6:f64 = fconst 2.5
+  v7:i64 = iconst 4
+  v8:f64 = fconst 0
+  store v6, v1 typed f64 in 1 at 0 to 8
+  v60:ptr = addr @t
+  v61:f64 = fconst 0.25
+  store v61, v60 typed f64 in 2 at 0 to 8
+  store v6, v60+8 typed f64 in 2 at 8 to 16
+  jump b1
+b1:
+  v10:i64 = phi [b0: v2], [b3: v30]
+  v11:f64 = phi [b0: v8], [b3: v24]
+  v12:f64 = load v1 typed f64 in 1 at 0 to 8
+  v62:f64 = load v60 typed f64 in 2 at 0 to 8
+  v63:f64 = load v60+8 typed f64 in 2 at 8 to 16
+  jump b2
+b2:
+  v13:i64 = phi [b1: v2], [b2: v21]
+  v14:f64 = phi [b1: v11], [b2: v24]
+  v15:i64 = shl v13, v5
+  v16:ptr = bitcast v15
+  v17:ptr = add v0, v16
+  v18:f64 = load v17 typed f64
+  v19:f64 = fsub v12, v18
+  v64:f64 = fadd v62, v63
+  v65:f64 = fadd v19, v64
+  v24:f64 = fadd v14, v65
+  v20:i64 = load v1+8 typed i64 in 1 at 8 to 16
+  v22:i64 = add v20, v3
+  store v22, v1+8 typed i64 in 1 at 8 to 16
+  v66:i64 = load v60+16 typed i64 in 2 at 16 to 24
+  v67:i64 = add v66, v20
+  store v67, v60+16 typed i64 in 2 at 16 to 24
+  v21:i64 = add v13, v3
+  v23:i8 = icmp ult v21, v4
+  br v23, b2, b3
+b3:
+  v25:f64 = fconst 1.5
+  v26:f64 = fmul v12, v25
+  store v26, v1 typed f64 in 1 at 0 to 8
+  v27:i64 = shl v10, v5
+  v28:ptr = bitcast v27
+  v29:ptr = add v0, v28
+  store v26, v29 typed f64
+  v30:i64 = add v10, v3
+  v31:i8 = icmp ult v30, v7
+  br v31, b1, b4
+b4:
+  v40:i64 = fptosi v24
+  v41:i64 = load v1+8 typed i64 in 1 at 8 to 16
+  v68:i64 = load v60+16 typed i64 in 2 at 16 to 24
+  v69:i64 = add v41, v68
+  v42:i64 = add v40, v69
+  v43:i32 = trunc v42
+  ret v43
+}
+"#;
+    use ryvex_codegen::cpu::{self, Features};
+    check_for("reread", text, Features::BASELINE);
+    let m = parse::module(text).unwrap();
+    if Features::native().is_some_and(|f| f.has(Features::AVX2)) {
+        check_for("reread-avx", text, Features::X86_64_V3);
+    } else {
+        cpu::with(Features::X86_64_V3, || ryvex_codegen::Backend::compile(&ryvex_x64::X64, &m)).unwrap();
+    }
+    let obj = cpu::with(Features::BASELINE, || ryvex_codegen::Backend::compile(&ryvex_x64::X64, &m)).unwrap();
+    let code = &obj.functions.iter().find(|f| f.name == "main").expect("main").code;
+    // movaps (0F 28 with a register operand, mod 3).
+    let copies = code.windows(3).filter(|w| w[0] == 0x0f && w[1] == 0x28 && w[2] >> 6 == 3).count();
+    assert_eq!(copies, 0, "{code:02x?}");
+}
