@@ -35,6 +35,27 @@
 #  define __USE_FORTIFY_LEVEL 1
 # endif
 
+/* From glibc 2.40 on, the header defines those of clang's way only at a
+   level above 0, which it did not see: those of GCC's way, without the
+   attributes of clang, as the header has them for GCC. */
+# ifndef __fortify_use_clang
+#  define __fortify_use_clang 0
+#  define __fortify_clang_warning(__c, __msg)
+#  define __fortify_clang_warning_only_if_bos0_lt(__n, __buf, __complaint)
+#  define __fortify_clang_warning_only_if_bos0_lt2(__n, __buf, __div, \
+						   __complaint)
+#  define __fortify_clang_warning_only_if_bos_lt(__n, __buf, __complaint)
+#  define __fortify_clang_warning_only_if_bos_lt2(__n, __buf, __div, \
+						  __complaint)
+#  define __fortify_clang_overload_arg(__type, __attr, __name) \
+  __type __attr __name
+#  define __fortify_clang_overload_arg0(__type, __attr, __name) \
+  __fortify_clang_overload_arg (__type, __attr, __name)
+#  define __fortify_clang_warn_if_src_too_large(__dest, __src)
+#  define __fortify_clang_warn_if_dest_too_small(__dest, __len)
+#  define __fortify_clang_warn_if_dest_too_small0(__dest, __len)
+# endif
+
 # define __glibc_safe_len_cond(__l, __s, __osz) ((__l) <= (__osz) / (__s))
 # define __glibc_unsigned_or_positive(__l) \
   ((__typeof (__l)) 0 < (__typeof (__l)) -1 \
