@@ -42,8 +42,9 @@ pub fn run(f: &mut Function) -> bool {
     for i in order {
         new_index[i] = Some(Value(insts.len() as u32));
         let data = &f.insts[i];
-        let (inst, tag) = if placed[i] { (data.inst.clone(), data.tag) } else { (Inst::Nop, TypeTag::NONE) };
-        insts.push(InstData { inst, ty: data.ty, tag });
+        let (inst, tag, align) =
+            if placed[i] { (data.inst.clone(), data.tag, data.align) } else { (Inst::Nop, TypeTag::NONE, 0) };
+        insts.push(InstData { inst, ty: data.ty, tag, align });
     }
     if new_index.iter().enumerate().all(|(i, x)| *x == Some(Value(i as u32))) {
         return changed;

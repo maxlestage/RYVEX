@@ -772,6 +772,10 @@ pub(crate) struct Fx<'a, 'm> {
     /// The slot that the lanes left out of a load or a store under a mask
     /// read and write, once one needs it: see [`crate::masked`].
     pub scratch: Option<Value>,
+    /// The alignment the instruction being translated says of the address
+    /// of its loads or its stores (`load i32, ptr %p, align 1`), 0 for
+    /// none: [`Fx::load`] and [`Fx::store`] say it of those below it.
+    pub access_align: u64,
 }
 
 pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
@@ -794,6 +798,7 @@ pub fn function(cx: &ModCx, lf: &llvm::Function) -> Result<Function, Error> {
         dynamic: None,
         unwind: None,
         scratch: None,
+        access_align: 0,
     };
     // What the inliner is told: `noinline` but at -O0 (where clang marks
     // every function `noinline optnone`, and RYVEX optimizes them all the
@@ -1010,26 +1015,46 @@ impl<'a, 'm> Fx<'a, 'm> {
     pub fn load(&mut self, ty: Type, p: Value, off: i64) -> Value {
         let (base, o) = self.ptr_parts(p);
         let total = o.wrapping_add(off);
-        match i32::try_from(total) {
+        let v = match i32::try_from(total) {
             Ok(k) => self.push(Inst::Load(base, k), Some(ty)),
             Err(_) => {
                 let q = self.ptr_add_k(p, off);
                 self.push(Inst::Load(q, 0), Some(ty))
             }
-        }
+        };
+        self.misaligned(v, ty, off);
+        v
     }
 
     pub fn store(&mut self, v: Value, p: Value, off: i64) {
         let (base, o) = self.ptr_parts(p);
         let total = o.wrapping_add(off);
-        match i32::try_from(total) {
-            Ok(k) => {
-                self.push(Inst::Store(v, base, k), None);
-            }
+        let s = match i32::try_from(total) {
+            Ok(k) => self.push(Inst::Store(v, base, k), None),
             Err(_) => {
                 let q = self.ptr_add_k(p, off);
-                self.push(Inst::Store(v, q, 0), None);
+                self.push(Inst::Store(v, q, 0), None)
             }
+        };
+        let t = self.ty(v);
+        self.misaligned(s, t, off);
+    }
+
+    /// Says the alignment of the access `v` of type `ty` at `off` bytes
+    /// from the address of the instruction being translated, when what it
+    /// says of that address ([`Fx::access_align`]) leaves it below the
+    /// bytes the access takes (see [`ryvex_ir::Function::align`]).
+    fn misaligned(&mut self, v: Value, ty: Type, off: i64) {
+        if self.access_align == 0 {
+            return;
+        }
+        let at = match off {
+            0 => self.access_align,
+            off => self.access_align.min(1 << off.trailing_zeros()),
+        };
+        let bytes = if ty == Type::Ptr && self.size_type() == Type::I32 { 4 } else { ty.bytes() as u64 };
+        if at < bytes {
+            self.f.set_align(v, at as u32);
         }
     }
 
@@ -1371,7 +1396,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         let s = self.slot(16 * parts, 16)?;
                         for (j, &part) in mine.iter().enumerate() {
                             let to = self.ptr_add_k(s, 16 * j as i64);
-                            self.copy_inline(to, part, 16, false);
+                            self.copy_inline(to, part, 16, false, [0, 0]);
                         }
                         self.load_value(&p.ty, s)?
                     }
@@ -1930,19 +1955,27 @@ impl<'a, 'm> Fx<'a, 'm> {
                 let align = (*align).max(self.lay().align(ty)?);
                 vec![self.slot(size, align)?]
             }
-            InstKind::Load { ty, ptr, .. } => {
+            InstKind::Load { ty, ptr, align, .. } => {
                 let p = self.scalar_op(ptr)?;
-                match self.vector_load(ty, p) {
-                    Some(r) => r,
-                    None => self.load_value(ty, p)?,
-                }
+                self.access_align = *align;
+                let r = match self.vector_load(ty, p) {
+                    Some(r) => Ok(r),
+                    None => self.load_value(ty, p),
+                };
+                self.access_align = 0;
+                r?
             }
-            InstKind::Store { value, ptr, .. } => {
+            InstKind::Store { value, ptr, align, .. } => {
                 let v = self.typed(value)?;
                 let p = self.scalar_op(ptr)?;
-                if !self.vector_store(&value.ty, &v, p)? {
-                    self.store_value(&value.ty, v, p)?;
-                }
+                self.access_align = *align;
+                let r = match self.vector_store(&value.ty, &v, p) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => self.store_value(&value.ty, v, p),
+                    Err(e) => Err(e),
+                };
+                self.access_align = 0;
+                r?;
                 vec![]
             }
             InstKind::Gep { source, base, indices } => self.gep_values(source, base, indices)?,
@@ -2741,6 +2774,7 @@ impl<'a, 'm> Fx<'a, 'm> {
                         swiftself: d.swiftself || a.attrs.swiftself,
                         swifterror: d.swifterror || a.attrs.swifterror,
                         swiftcc: false,
+                        align: a.attrs.align,
                         unsupported: d.unsupported.clone().or(a.attrs.unsupported.clone()),
                     }
                 }
@@ -3214,7 +3248,9 @@ impl<'a, 'm> Fx<'a, 'm> {
             Pass::Copy { size, align } => {
                 let copy = self.slot(*size, *align)?;
                 if *size <= 128 {
-                    self.copy_inline(copy, vs[0], *size, false);
+                    // Of the alignment of the aggregate, both: that of a
+                    // packed structure may be 1.
+                    self.copy_inline(copy, vs[0], *size, false, [*align; 2]);
                 } else {
                     let len = self.iconst(self.size_type(), *size);
                     self.push(Inst::Call("memcpy".into(), vec![copy, vs[0], len], false), Some(Type::Ptr));

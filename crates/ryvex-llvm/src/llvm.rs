@@ -123,6 +123,9 @@ pub struct ParamAttrs {
     pub swifterror: bool,
     /// Among the attributes of a result: the calling convention `swiftcc`.
     pub swiftcc: bool,
+    /// `align N` of a pointer: what the callee is told of its address (0:
+    /// nothing; `llvm.memcpy` reads that as 1).
+    pub align: u64,
     /// `inalloca`, `preallocated`, `swiftasync`... which nothing here handles.
     pub unsupported: Option<String>,
 }
@@ -178,15 +181,18 @@ pub enum InstKind {
         count: Option<Typed>,
         align: u64,
     },
+    /// `align`: what the instruction says of its address, 0 for nothing.
     Load {
         ty: Ty,
         ptr: Typed,
         atomic: bool,
+        align: u64,
     },
     Store {
         value: Typed,
         ptr: Typed,
         atomic: bool,
+        align: u64,
     },
     Gep {
         source: Ty,

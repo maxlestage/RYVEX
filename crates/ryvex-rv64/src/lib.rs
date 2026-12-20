@@ -22,6 +22,10 @@ pub struct Rv64;
 /// memory, t3 and t4 for pseudo-instructions and far addresses.
 struct Regs;
 
+/// What RISC-V wants of its accesses: each aligned on its size.
+const UNALIGNED: ryvex_codegen::unaligned::Target =
+    ryvex_codegen::unaligned::Target { order: ryvex_ir::ByteOrder::Little, ptr: 8, int_most: 8, float_most: 8 };
+
 const INT_REGS: [u8; 22] = [
     T0,
     T1,
@@ -108,6 +112,9 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// offset table (position-independent code, see [`ryvex_codegen::pic`]).
 fn compile_function_unwind(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The accesses the IR knows to be misaligned, split as clang splits
+    // them without `+unaligned-scalar-mem` (Linux emulates them, slowly).
+    let f = &*ryvex_codegen::unaligned::expand(f, UNALIGNED);
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     if f.uses_swift() {

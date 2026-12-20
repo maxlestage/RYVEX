@@ -209,6 +209,19 @@ impl<'m> Interpreter<'m> {
         base.wrapping_add(off as i64 as u64) & self.layout.mask(Type::Ptr)
     }
 
+    /// The address of the load or the store `v`, a multiple of the
+    /// alignment its producer says it has ([`Function::align`]): what the
+    /// backends of the processors that refuse a misaligned access trust.
+    fn access(&self, f: &Function, v: Value, base: u64, off: i32) -> Run<u64> {
+        let at = self.address(base, off);
+        match f.align(v) {
+            Some(a) if !at.is_multiple_of(a as u64) => {
+                fail(format!("@{}: {v} at {at:#x}, said to be aligned to {a}", f.name))
+            }
+            _ => Ok(at),
+        }
+    }
+
     fn read(&self, addr: u64, ty: Type) -> Run<u64> {
         let r = self.mem_range(addr, self.layout.size(ty) as u64)?;
         Ok(self.order.read(&self.mem[r]))
@@ -348,9 +361,9 @@ impl<'m> Interpreter<'m> {
                             g(*b)
                         }
                     }
-                    Inst::Load(a, o) => self.read(self.address(g(*a), *o), t)?,
+                    Inst::Load(a, o) => self.read(self.access(f, v, g(*a), *o)?, t)?,
                     Inst::Store(x, a, o) => {
-                        self.write_wide(self.address(g(*a), *o), f.value_type(*x), vals[x.index()])?;
+                        self.write_wide(self.access(f, v, g(*a), *o)?, f.value_type(*x), vals[x.index()])?;
                         0
                     }
                     Inst::Slot { size, align } => {
@@ -546,7 +559,7 @@ impl<'m> Interpreter<'m> {
                     w(b)
                 }
             }
-            Inst::Load(a, o) => self.read_wide(self.address(scalar(a), *o), ty)?,
+            Inst::Load(a, o) => self.read_wide(self.access(f, v, scalar(a), *o)?, ty)?,
             _ => return Ok(None),
         }))
     }

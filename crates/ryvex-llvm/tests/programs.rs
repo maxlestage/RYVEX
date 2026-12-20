@@ -1443,6 +1443,65 @@ fn c_programs() {
     run_all(&C, "c", "c", Arch::X86_64);
 }
 
+/// `packed.c` of ryvex-c: the members of packed structures at every
+/// misalignment, whose loads and stores clang's IR says are aligned to 1
+/// or 2 (`load i32, ptr %p, align 1`, and its `llvm.memcpy` of such
+/// structures). The importer keeps what the IR says, and the backends of
+/// the processors that refuse a misaligned access split them as clang
+/// does (SPARC64 and MIPS64 stop the program on one under QEMU). At -O0
+/// and -O2, the IR as clang writes it and optimized by RYVEX, the programs
+/// print what clang's print.
+#[test]
+fn the_misaligned_accesses_of_clang_s_ir() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ryvex-c/tests/c/packed.c");
+    let mut failures = vec![];
+    for bare in [&SPARC64, &MIPS64, &MIPS64EL, &RISCV64, &RISCV32, &ARMV7, &PPC64LE, &S390X, &X86_64] {
+        let dir = TempDir::new(&format!("misaligned-{}", bare.arch.name()));
+        let Some(cc) = bare.tools("packed.c", &dir) else { continue };
+        let (system, libc) = (dir.path("system.o"), dir.path("libc.o"));
+        bare.system(&system).unwrap();
+        let libc_c = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/freestanding/libc.c");
+        bare.compiled(cc, &libc_c, "-O2", &["-fno-math-errno"], &libc).unwrap();
+        for level in ["-O0", "-O2"] {
+            let r = (|| -> Result<(), String> {
+                let renamed = ["-Dmain=test_main"];
+                let reference = dir.path(&format!("packed{level}-ref.o"));
+                bare.compiled(cc, &src, level, &renamed, &reference)?;
+                let exe = dir.path(&format!("packed{level}-ref"));
+                bare.link(&[&reference, &libc, &system], &exe)?;
+                let want = bare.run(&exe)?;
+                if want.0.lines().count() < 28 {
+                    return Err(format!("the program of clang prints {want:?}"));
+                }
+                let ll = dir.path(&format!("packed{level}.ll"));
+                let (plain, opt) = bare.imported(cc, &src, level, &renamed, &ll)?;
+                let said = |m: &Module| {
+                    m.functions.iter().any(|f| f.blocks.iter().flat_map(|b| &b.insts).any(|&v| f.align(v) == Some(1)))
+                };
+                if !said(&plain) || !said(&opt) {
+                    return Err("no access of the imported module says it is aligned to 1".into());
+                }
+                for (what, m) in [("", &plain), ("-opt", &opt)] {
+                    let o = dir.path(&format!("packed{level}{what}.o"));
+                    bare.object(m, &o)?;
+                    let exe = dir.path(&format!("packed{level}{what}"));
+                    bare.link(&[&o, &libc, &system], &exe)?;
+                    let got = bare.run(&exe)?;
+                    if got != want {
+                        return Err(format!("RYVEX{what}: {}", first_difference(&got.0, &want.0)));
+                    }
+                }
+                Ok(())
+            })();
+            match r {
+                Ok(()) => eprintln!("ok   packed {level} ({})", bare.arch.name()),
+                Err(e) => failures.push(format!("{} {level}: {e}", bare.arch.name())),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn c_programs_run_on_loongarch64() {
     run_bare(&LOONGARCH64);

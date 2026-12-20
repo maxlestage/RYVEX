@@ -175,6 +175,13 @@ pub fn compile_function_with_jumps(f: &Function, first_form: u8) -> Result<Compi
 /// ([`Asm::got_pointer`]); calls go through the PLT (`R_SPARC_WPLT30`).
 fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(CompiledFunction, Unwind)> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The accesses the IR knows to be misaligned, in pieces of the
+    // alignment known, as clang writes them: they need no test of their
+    // address (see [`inst`]).
+    let f = &*ryvex_codegen::unaligned::expand(
+        f,
+        ryvex_codegen::unaligned::Target { order: ryvex_ir::ByteOrder::Big, ptr: 8, int_most: 8, float_most: 8 },
+    );
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     // No fused multiplication-addition in SPARC V9: `fma` is called.

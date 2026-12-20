@@ -18,7 +18,14 @@
 //! - `fma` and `fmaf` are the `fma` of the IR (a call with `-fno-builtin`),
 //!   and a product of floats that is an operand of a sum or a difference is
 //!   one `fmuladd` with it (`-ffp-contract=on`), not one kept in a variable
-//!   or converted first, none with `-ffp-contract=off`.
+//!   or converted first, none with `-ffp-contract=off`;
+//! - the members of packed structures say the alignment they have
+//!   ([`ryvex_ir::Function::align`]), through pointers, in arrays and in
+//!   structures aligned to 2, and the copies of an aligned structure that
+//!   is a member of a packed one are of bytes; the other accesses say
+//!   nothing, on every target. A call of `memcpy`, `memmove` or `memset`
+//!   says the alignment of the types of its pointers, which its copy
+//!   inlined heeds.
 
 use ryvex_c::{Arch, Level, Options};
 use ryvex_ir::{Function, Inst, Module};
@@ -438,4 +445,83 @@ double quotient(double a, double b, double c) { return a / b + c; }
         Level::O0,
     );
     assert_eq!(ryvex_ir::interp::run(&m, "main", &[], 1_000_000).unwrap().code, 1);
+}
+
+/// The alignment each load and store of a function says, by type: `(type,
+/// alignment)`, 0 for none.
+fn alignments(m: &Module, name: &str) -> Vec<(String, u32)> {
+    let f = function(m, name);
+    let mut out = vec![];
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        let t = match *f.inst(v) {
+            Inst::Load(..) => f.value_type(v),
+            Inst::Store(x, ..) => f.value_type(x),
+            _ => continue,
+        };
+        out.push((t.to_string(), f.align(v).unwrap_or(0)));
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn members_of_packed_structures_say_their_alignment() {
+    let src = r#"
+struct __attribute__((packed)) odd { char c; short s; int i; long long l; double d; void *p; };
+struct __attribute__((packed, aligned(2))) even { char c, pad; int i; long long l; };
+struct point { int x, y; };
+struct __attribute__((packed)) holder { char c; struct point pt; int tail[2]; };
+struct plain { char c; int i; long long l; };
+long long read_odd(struct odd *o) { return o->s + o->i + o->l + (long long)o->d + (o->p != 0); }
+void write_odd(struct odd *o, int k) { o->i = k; o->l = k; o->d = k; o->p = o; }
+long long read_even(struct even *e, int k) { return e[k].i + e[k].l; }
+void copy_point(struct holder *h, struct point *q) { h->pt = *q; }
+int tail(struct holder *h, int k) { return h->tail[k]; }
+long long read_plain(struct plain *p) { return p->c + p->i + p->l; }
+int read_volatile(volatile struct odd *o) { return o->i; }
+"#;
+    for arch in ARCHS {
+        let m = compile(src, arch, Level::O0);
+        let a = |name: &str| alignments(&m, name);
+        let said = |name: &str| a(name).into_iter().filter(|(_, x)| *x != 0).collect::<Vec<_>>();
+        let n = arch.name();
+        let s = |t: &str, x: u32| (t.to_string(), x);
+        assert!(said("read_odd").contains(&s("i16", 1)), "{n}: {:?}", a("read_odd"));
+        for t in ["i32", "i64", "f64", "ptr"] {
+            assert!(said("read_odd").contains(&s(t, 1)), "{n} {t}: {:?}", a("read_odd"));
+            assert!(said("write_odd").contains(&s(t, 1)), "{n} {t}: {:?}", a("write_odd"));
+        }
+        assert_eq!(said("read_even"), [s("i32", 2), s("i64", 2)], "{n}");
+        // The members of `point` copied one byte at a time.
+        assert!(a("copy_point").iter().all(|(t, _)| t == "i8" || t == "ptr"), "{n}: {:?}", a("copy_point"));
+        assert_eq!(said("tail"), [s("i32", 1)], "{n}");
+        assert!(said("read_plain").is_empty(), "{n}: {:?}", a("read_plain"));
+        // A volatile one in a function of its own, which says it too.
+        assert_eq!(said("volatile.load.i32.align1"), [s("i32", 1)], "{n}");
+    }
+}
+
+#[test]
+fn copies_of_memory_say_the_alignment_of_their_pointers() {
+    let src = r#"
+void *memcpy(void *, const void *, unsigned long);
+void *memset(void *, int, unsigned long);
+void typed(long long *l, double *d) { memcpy(l, d, sizeof *l); }
+void bytes(long long *l, const char *p) { memcpy(l, p + 1, sizeof *l); }
+void fill(int *p) { memset(p, 0, 8); }
+"#;
+    for arch in ARCHS {
+        let n = arch.name();
+        let m = compile(src, arch, Level::O0);
+        let said = |name: &str| {
+            let f = function(&m, name);
+            f.blocks.iter().flat_map(|b| &b.insts).find_map(|&v| f.call_align(v))
+        };
+        assert_eq!((said("typed"), said("bytes"), said("fill")), (Some(8), Some(1), Some(4)), "{n}");
+        // Inlined: one aligned load, or bytes.
+        let m = compile(src, arch, Level::O2);
+        assert_eq!(alignments(&m, "typed"), [("i64".to_string(), 0), ("i64".to_string(), 0)], "{n}");
+        assert!(alignments(&m, "bytes").contains(&("i64".to_string(), 1)), "{n}: {:?}", alignments(&m, "bytes"));
+        assert_eq!(alignments(&m, "fill"), [("i64".to_string(), 4)], "{n}");
+    }
 }

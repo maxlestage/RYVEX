@@ -157,6 +157,10 @@ pub fn lower(p: &Prepared, known: &Known) -> Lowered {
         {
             l.fused[c.index()] = true;
         }
+        // A truncation stored: the store takes the wider register.
+        for x in ryvex_codegen::unaligned::stored_truncations(f, &data.insts, &p.uses, 64) {
+            l.fused[x.index()] = true;
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -213,15 +217,17 @@ impl Lower<'_> {
         }
     }
 
-    /// Whether `bytes` bytes at `a + off` are known to be aligned on their
-    /// size: in a slot of the frame or a data object of the module.
-    fn aligned(&self, a: Value, off: i32, bytes: u32) -> bool {
+    /// Whether the `bytes` bytes at `a + off` that the access `v` reads or
+    /// writes are known to be aligned on their size: in a slot of the
+    /// frame or a data object of the module, or as the access says (the
+    /// pieces of [`ryvex_codegen::unaligned`]).
+    fn aligned(&self, v: Value, a: Value, off: i32, bytes: u32) -> bool {
         let align = match self.p.func.inst(a) {
             I::Slot { size, align } => slot_align(*size, *align),
             I::Addr(sym) => self.known.data_align.get(sym.as_str()).copied().unwrap_or(1),
             _ => 1,
         };
-        bytes == 1 || (align >= bytes && off % bytes as i32 == 0)
+        bytes == 1 || (align >= bytes && off % bytes as i32 == 0) || self.p.func.align(v).is_some_and(|a| a >= bytes)
     }
 
     /// The registers of results of the types given; when one is beyond
@@ -547,12 +553,13 @@ impl Lower<'_> {
                     Type::F64 => LDDF,
                     Type::I64 | Type::Ptr => LDX,
                 };
-                let aligned = self.aligned(a, off, op.bytes());
+                let aligned = self.aligned(v, a, off, op.bytes());
                 self.e(Inst::Load { op, dst: d, base, off, aligned })
             }
             I::Store(x, a, off) => {
                 let tx = self.ty(x);
-                let (src, base) = (self.reg(x), self.reg(a));
+                let stored = ryvex_codegen::unaligned::stored(&self.p.func, x, &self.fused);
+                let (src, base) = (self.reg(stored), self.reg(a));
                 let op = match tx {
                     Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),
                     Type::I8 => STB,
@@ -562,7 +569,7 @@ impl Lower<'_> {
                     Type::F64 => STDF,
                     Type::I64 | Type::Ptr => STX,
                 };
-                let aligned = self.aligned(a, off, op.bytes());
+                let aligned = self.aligned(v, a, off, op.bytes());
                 self.e(Inst::Store { op, src, base, off, aligned })
             }
             I::Slot { size, align } => {

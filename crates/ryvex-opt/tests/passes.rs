@@ -2398,3 +2398,53 @@ b0:
     // `frint 2.5` and that of the vector with 1.5 are left.
     assert_eq!(count(f, |i| matches!(i, Inst::Unary(UnOp::FRint, _))), 2, "{f}");
 }
+
+/// The pieces of a copy inlined say the alignment of their addresses when
+/// it may be below their size: 1 for an address of unknown origin, what
+/// the call says of its addresses ([`Function::call_align`], the types of
+/// C), that of a slot. The text keeps what the call says.
+#[test]
+fn copies_inlined_say_the_alignment_of_their_pieces() {
+    let text = "fn @copy(ptr, ptr) {
+b0:
+  v0:ptr = param 0
+  v1:ptr = param 1
+  v2:i64 = iconst 12
+  v3:ptr = call @memcpy(v0, v1, v2)
+  v4:ptr = call @memcpy(v0, v1, v2) align 4
+  v5:ptr = slot 16, 8
+  v6:ptr = call @memcpy(v5, v1, v2) align 2
+  ret
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    let mut f = m.functions[0].clone();
+    assert!(memops::run(&mut f));
+    verify::function(&f).unwrap();
+    let said: Vec<(bool, u32, Option<u32>)> = f.blocks[0]
+        .insts
+        .iter()
+        .filter_map(|&v| match *f.inst(v) {
+            Inst::Load(..) => Some((false, f.value_type(v).bytes(), f.align(v))),
+            Inst::Store(x, ..) => Some((true, f.value_type(x).bytes(), f.align(v))),
+            _ => None,
+        })
+        .collect();
+    let want = [
+        (false, 8, Some(1)),
+        (false, 4, Some(1)),
+        (true, 8, Some(1)),
+        (true, 4, Some(1)),
+        (false, 8, Some(4)),
+        (false, 4, None),
+        (true, 8, Some(4)),
+        (true, 4, None),
+        (false, 8, Some(2)),
+        (false, 4, Some(2)),
+        (true, 8, None),
+        (true, 4, None),
+    ];
+    assert_eq!(said, want, "{f}");
+}

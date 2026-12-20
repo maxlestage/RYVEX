@@ -1052,10 +1052,11 @@ pub enum Inst {
     /// bytes and the high half the second.
     VConcat(Value, Value),
     /// Reads a value of the instruction's type at `addr + offset`. A load
-    /// may carry a [`TypeTag`].
+    /// may carry a [`TypeTag`], and say the alignment of its address
+    /// ([`Function::align`]).
     Load(Value, i32),
     /// Writes `value` at `addr + offset`: (value, addr, offset). A store
-    /// may carry a [`TypeTag`].
+    /// may carry a [`TypeTag`] and an alignment, as a load.
     Store(Value, Value, i32),
     /// The address of `size` bytes of the frame, aligned to `align`. Their
     /// contents are unspecified until they are written.
@@ -1597,13 +1598,22 @@ impl TypeTag {
     }
 }
 
+/// The functions of the C library whose calls may say the alignment of
+/// the addresses they are given ([`Function::call_align`]).
+pub const MEMORY_FUNCTIONS: [&str; 3] = ["memcpy", "memmove", "memset"];
+
 /// An instruction and the type of its result, with the [`TypeTag`] of a
-/// load or a store (`TypeTag::NONE` for the others).
+/// load or a store (`TypeTag::NONE` for the others) and the alignment of
+/// its address (0: none said; see [`Function::align`], and
+/// [`Function::call_align`] for the calls of `memcpy`...). The tag and the
+/// alignment of another instruction are not read: a pass that makes a load
+/// something else leaves them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InstData {
     pub inst: Inst,
     pub ty: Option<Type>,
     pub tag: TypeTag,
+    pub align: u32,
 }
 
 /// How a block ends.
@@ -1820,6 +1830,52 @@ impl Function {
         self.insts[v.index()].tag = tag;
     }
 
+    /// The alignment of the address of a load or a store, when the
+    /// producer of the IR says it: a power of two, the address `addr +
+    /// offset` a multiple of it. The front-ends say it of the accesses
+    /// they know to be less aligned than their size (a `ptr` counting 8
+    /// bytes): the members of packed structures, the `align 1` of LLVM;
+    /// an access that says nothing may be taken as aligned on its size
+    /// (the backends of SPARC64 and MIPS64 still test or split those they
+    /// cannot prove aligned). The backends of the processors that refuse a
+    /// misaligned access split one that says less into accesses they take,
+    /// as clang does (`ryvex_codegen::unaligned`). `None` for an access
+    /// that says nothing, and for any other instruction.
+    pub fn align(&self, v: Value) -> Option<u32> {
+        let data = &self.insts[v.index()];
+        let access = matches!(data.inst, Inst::Load(..) | Inst::Store(..));
+        (access && data.align != 0).then_some(data.align)
+    }
+
+    /// For a call of one of the [`MEMORY_FUNCTIONS`], the alignment the
+    /// producer of the IR says of every address it gives (the `align` of
+    /// the pointers of `llvm.memcpy`, the types of the pointers of C): a
+    /// power of two, which the copies and fills inlined for the call heed.
+    /// `None` when it says nothing (the C library takes any address), and
+    /// for any other instruction.
+    pub fn call_align(&self, v: Value) -> Option<u32> {
+        let data = &self.insts[v.index()];
+        let memory = matches!(&data.inst, Inst::Call(name, ..) if MEMORY_FUNCTIONS.contains(&name.as_str()));
+        (memory && data.align != 0).then_some(data.align)
+    }
+
+    /// Says the alignment of the address of a load or a store (see
+    /// [`Function::align`]), or of those of a call of a memory function
+    /// ([`Function::call_align`]); 0 says nothing. Kept as given: the
+    /// passes that change the type of the access keep what is known of its
+    /// address.
+    pub fn set_align(&mut self, v: Value, align: u32) {
+        self.insts[v.index()].align = align;
+    }
+
+    /// Gives `v` the tag and the alignment of the instruction `src` (of
+    /// this function or another): a copy of a load or a store, as the
+    /// inliner, the unrolling of loops and their rotation make.
+    pub fn copy_marks(&mut self, v: Value, src: &InstData) {
+        let data = &mut self.insts[v.index()];
+        (data.tag, data.align) = (src.tag, src.align);
+    }
+
     /// The type of a value that has one.
     pub fn value_type(&self, v: Value) -> Type {
         self.ty(v).unwrap_or_else(|| panic!("{v} has no value in {}", self.name))
@@ -1843,7 +1899,7 @@ impl Function {
 
     /// Adds an instruction to the arena, in no block.
     pub fn add_inst(&mut self, inst: Inst, ty: Option<Type>) -> Value {
-        self.insts.push(InstData { inst, ty, tag: TypeTag::NONE });
+        self.insts.push(InstData { inst, ty, tag: TypeTag::NONE, align: 0 });
         Value(self.insts.len() as u32 - 1)
     }
 

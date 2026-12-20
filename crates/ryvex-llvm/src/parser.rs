@@ -216,6 +216,19 @@ impl Parser {
         }
     }
 
+    /// The `, align N` of a load or a store, among the tokens left on its
+    /// line (after its ordering, before its metadata); 0 without one.
+    fn access_align(&self) -> u64 {
+        let Some(line) = self.pos.checked_sub(1).and_then(|p| self.toks.get(p)).map(|t| t.line) else { return 0 };
+        let rest: Vec<&Tok> = self.toks[self.pos..].iter().take_while(|t| t.line == line).map(|t| &t.tok).collect();
+        rest.windows(3)
+            .find_map(|w| match w {
+                [Tok::Punct(','), Tok::Ident(a), Tok::Int(n)] if a == "align" => n.parse().ok(),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
     /// Skips the tokens left on `line`.
     fn finish_line(&mut self, line: u32) {
         while self.toks.get(self.pos).is_some_and(|t| t.line == line) {
@@ -605,7 +618,11 @@ impl Parser {
                         "signext" => a.signext = true,
                         "zeroext" => a.zeroext = true,
                         "inreg" => a.inreg = true,
-                        "align" | "cc" if matches!(self.peek(), Some(Tok::Int(_))) => self.pos += 1,
+                        "align" if let Some(Tok::Int(n)) = self.peek() => {
+                            a.align = n.parse().unwrap_or(0);
+                            self.pos += 1;
+                        }
+                        "cc" if matches!(self.peek(), Some(Tok::Int(_))) => self.pos += 1,
                         "byval" | "sret" | "elementtype" | "inalloca" | "preallocated" if self.is_punct('(') => {
                             self.pos += 1;
                             let ty = self.ty()?;
@@ -1111,7 +1128,7 @@ impl Parser {
                 let ty = self.ty()?;
                 self.expect_punct(',')?;
                 let ptr = self.typed()?;
-                InstKind::Load { ty, ptr, atomic }
+                InstKind::Load { ty, ptr, atomic, align: self.access_align() }
             }
             "store" => {
                 let atomic = self.eat_ident("atomic");
@@ -1119,7 +1136,7 @@ impl Parser {
                 let value = self.typed()?;
                 self.expect_punct(',')?;
                 let ptr = self.typed()?;
-                InstKind::Store { value, ptr, atomic }
+                InstKind::Store { value, ptr, atomic, align: self.access_align() }
             }
             "getelementptr" => {
                 self.const_flags()?;

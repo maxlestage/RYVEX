@@ -420,6 +420,10 @@ impl Checker<'_> {
         let f = self.f;
         let ty = f.ty(v);
         let want = |cond: bool, what: &str| if cond { Ok(()) } else { self.err(format!("{v}: {what}")) };
+        // What a pass left of an access it replaced is not read.
+        if let Some(align) = f.align(v).or(f.call_align(v)) {
+            want(align.is_power_of_two(), "bad alignment of an access: a power of two")?;
+        }
         match f.inst(v) {
             Inst::Param(i) => want(f.params.get(*i as usize).copied() == ty, "the param does not match the signature"),
             Inst::Iconst(x) => {

@@ -294,7 +294,8 @@ fn every_backend_maps_its_code() {
             for b in &f.blocks {
                 for &v in &b.insts {
                     let free = matches!(f.inst(v), ryvex_ir::Inst::Phi(_) | ryvex_ir::Inst::Param(_));
-                    let fused = name_fuses(f, v) || name == "x86-64" && x86_64_fuses(f, v);
+                    let fused =
+                        name_fuses(f, v) || name == "x86-64" && x86_64_fuses(f, v) || truncation_stored(name, f, v);
                     assert!(free || marked(v) || fused, "{name}: @{} {v:?}", f.name);
                 }
             }
@@ -322,6 +323,19 @@ fn every_backend_maps_its_code() {
 fn name_fuses(f: &ryvex_ir::Function, v: Value) -> bool {
     f.blocks.iter().any(|b| matches!(b.term, ryvex_ir::Term::Br(c, ..) if c == v))
         && matches!(f.inst(v), ryvex_ir::Inst::Icmp(..))
+}
+
+/// On RISC-V, ARMv7 and SPARC64, a truncation read only by a store of its
+/// block, which writes the low bytes of the register of the wider integer
+/// ([`ryvex_codegen::unaligned::stored_truncations`]).
+fn truncation_stored(name: &str, f: &ryvex_ir::Function, v: Value) -> bool {
+    let bits = match name {
+        "riscv64" | "sparc64" => 64,
+        "riscv32" | "armv7" => 32,
+        _ => return false,
+    };
+    let uses = f.use_counts();
+    f.blocks.iter().any(|b| ryvex_codegen::unaligned::stored_truncations(f, &b.insts, &uses, bits).contains(&v))
 }
 
 /// On x86-64, instructions whose code is in the instruction that reads

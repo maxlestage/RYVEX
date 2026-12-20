@@ -6,7 +6,12 @@
 //! stores, so overlapping regions (`memmove`) are copied right. The pieces are
 //! the widest that fit (8, 4, 2, then 1 byte); the result of the call (its
 //! first argument) replaces the call. The loads and stores then go through
-//! [`crate::sroa`] and [`crate::mem2reg`] like any other.
+//! [`crate::sroa`] and [`crate::mem2reg`] like any other. The addresses of
+//! the C library's functions may have any alignment: a piece whose address
+//! may be less aligned than its size says so ([`Function::align`]: that of
+//! a slot of the frame, or what the call says of its addresses,
+//! [`Function::call_align`], else 1), and the targets that refuse a
+//! misaligned access read and write it in pieces they take.
 
 use ryvex_ir::{Function, Inst, Type, Value};
 
@@ -24,6 +29,29 @@ fn pieces(n: u64) -> Vec<(i32, Type)> {
         }
     }
     out
+}
+
+/// The alignment known of an address: that of a slot of the frame or of
+/// memory of `alloca`; 1 for any other.
+fn known_align(f: &Function, p: Value) -> u32 {
+    match *f.inst(p) {
+        Inst::Slot { align, .. } | Inst::Alloca(_, align) => align.max(1),
+        _ => 1,
+    }
+}
+
+/// The alignment of `addr + off`, `addr` aligned to `align`.
+fn at(align: u32, off: i32) -> u32 {
+    match off {
+        0 => align,
+        off => align.min(1 << off.trailing_zeros()),
+    }
+}
+
+/// The alignment an access of type `t` says: `align` when it is below the
+/// size of the access, else none (0).
+fn below(align: u32, t: Type) -> u32 {
+    if align < t.bytes() { align } else { 0 }
 }
 
 /// What a call does, when it can be inlined: `Copy(dst, src, n)` or
@@ -69,28 +97,37 @@ pub fn run(f: &mut Function) -> bool {
         .find_map(|(b, i, v)| op(f, v).map(|op| (b, i, op)))
     {
         let v = f.blocks[b].insts[i];
+        // What the call says of its addresses (the types of C).
+        let said = f.call_align(v).unwrap_or(1);
         let mut new = vec![];
         let dst = match op {
             Op::Copy(dst, src, n) => {
+                let (from, to) = (known_align(f, src).max(said), known_align(f, dst).max(said));
                 let loaded: Vec<(i32, Value)> = pieces(n)
                     .into_iter()
                     .map(|(off, t)| {
                         let x = f.add_inst(Inst::Load(src, off), Some(t));
+                        f.set_align(x, below(at(from, off), t));
                         new.push(x);
                         (off, x)
                     })
                     .collect();
                 for (off, x) in loaded {
-                    new.push(f.add_inst(Inst::Store(x, dst, off), None));
+                    let s = f.add_inst(Inst::Store(x, dst, off), None);
+                    f.set_align(s, below(at(to, off), f.value_type(x)));
+                    new.push(s);
                 }
                 dst
             }
             Op::Fill(dst, byte, n) => {
+                let to = known_align(f, dst).max(said);
                 for (off, t) in pieces(n) {
                     let pattern = u64::from_le_bytes([byte; 8]) & t.mask();
                     let k = f.add_inst(Inst::Iconst(pattern), Some(t));
                     new.push(k);
-                    new.push(f.add_inst(Inst::Store(k, dst, off), None));
+                    let s = f.add_inst(Inst::Store(k, dst, off), None);
+                    f.set_align(s, below(at(to, off), t));
+                    new.push(s);
                 }
                 dst
             }

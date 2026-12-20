@@ -8,7 +8,10 @@
 //!   the blocks, the instructions that no block holds left out. Spaces,
 //!   comments, the order of the functions in the file and the numbers given
 //!   to values in the text change nothing; the type tags of its loads and
-//!   stores ([`crate::TypeTag`]) are part of it;
+//!   stores ([`crate::TypeTag`]) and the alignments known of their
+//!   addresses and of those of the calls of `memcpy`...
+//!   ([`crate::Function::align`], [`crate::Function::call_align`]) are
+//!   part of it;
 //! - the build: the target, the level of the optimizer, the version of
 //!   RYVEX;
 //! - each function it calls or takes the address of: at `-O2`, when the
@@ -42,7 +45,7 @@ use crate::{Clause, Data, Function, Inline, Inst, Linkage, Module, Result};
 use std::collections::{HashMap, HashSet};
 
 /// The version of the fingerprints: a change in what they hash changes it.
-const FORMAT: &str = "ryvex-fingerprint 3";
+const FORMAT: &str = "ryvex-fingerprint 4";
 
 /// What a build is: the same module gives other machine code for another
 /// target, level or version of RYVEX.
@@ -169,6 +172,10 @@ fn write_canonical(w: &mut Writer, f: &Function) {
             binary::write_inst(w, &inst);
             if matches!(inst, Inst::Load(..) | Inst::Store(..)) {
                 w.uint(f.tag(v).bits());
+                w.uint(f.align(v).unwrap_or(0) as u64);
+            }
+            if let Some(a) = f.call_align(v) {
+                w.uint(a as u64);
             }
         }
         let mut term = b.term.clone();

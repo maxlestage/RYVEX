@@ -153,7 +153,7 @@ impl Fx<'_, '_> {
             "va_copy" => {
                 let (d, s) = (self.arg1(a(0)?)?, self.arg1(a(1)?)?);
                 let n = self.va_list_size();
-                self.copy_inline(d, s, n, false);
+                self.copy_inline(d, s, n, false, [0, 0]);
                 return Ok(vec![]);
             }
             _ => {}
@@ -661,7 +661,9 @@ impl Fx<'_, '_> {
     }
 
     /// `llvm.memcpy`, `llvm.memmove`, `llvm.memset`: expanded when the size is
-    /// a small constant, else calls to the C functions.
+    /// a small constant, else calls to the C functions. The pieces of an
+    /// expansion are aligned as the `align` of the pointers says, 1
+    /// without one.
     fn mem(&mut self, base: &str, args: &[Arg]) -> Result<(), Error> {
         if args.len() < 3 {
             return err(format!("llvm.{base} takes 3 arguments"));
@@ -671,11 +673,14 @@ impl Fx<'_, '_> {
         let n = self.const_arg(&args[2]);
         if let Some(n) = n.filter(|&n| (0..=INLINE_MEM as i128).contains(&n)) {
             let n = n as u64;
+            let aligns = [&args[0], &args[1]].map(|a| a.attrs.align.max(1));
             if base == "memset" {
                 let byte = self.resize(x, Type::I8);
+                self.access_align = aligns[0];
                 self.fill_inline(d, byte, n);
+                self.access_align = 0;
             } else {
-                self.copy_inline(d, x, n, base == "memmove");
+                self.copy_inline(d, x, n, base == "memmove", aligns);
             }
             return Ok(());
         }
@@ -687,7 +692,9 @@ impl Fx<'_, '_> {
     }
 
     /// Copies `n` bytes by words; for `memmove`, every load before the stores.
-    pub fn copy_inline(&mut self, d: Value, s: Value, n: u64, overlap: bool) {
+    /// `aligns`: what is known of the alignment of `d` and of `s` (0:
+    /// that of the size of each word).
+    pub fn copy_inline(&mut self, d: Value, s: Value, n: u64, overlap: bool, aligns: [u64; 2]) {
         let mut chunks = vec![];
         let mut off = 0;
         for size in [8u64, 4, 2, 1] {
@@ -698,7 +705,9 @@ impl Fx<'_, '_> {
         }
         let mut loaded = vec![];
         for &(o, size) in &chunks {
+            self.access_align = aligns[1];
             let v = self.load(container(size as u32 * 8), s, o as i64);
+            self.access_align = aligns[0];
             if overlap {
                 loaded.push(v);
             } else {
@@ -708,6 +717,7 @@ impl Fx<'_, '_> {
         for (&(o, _), v) in chunks.iter().zip(loaded) {
             self.store(v, d, o as i64);
         }
+        self.access_align = 0;
     }
 
     fn fill_inline(&mut self, d: Value, byte: Value, n: u64) {

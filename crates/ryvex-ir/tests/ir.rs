@@ -1112,3 +1112,45 @@ b0:
         assert!(parse::module(&wrong).is_err(), "{bad}");
     }
 }
+
+/// The alignment a load or a store says of its address: the text and the
+/// binary form keep it, before the tag; the verifier wants a power of two;
+/// the interpreter stops at an address that is not a multiple of it.
+#[test]
+fn alignments_of_loads_and_stores() {
+    let text = "export data mut @bytes align 8 = \"\\x00\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\\t\\n\\x0b\"
+
+export fn @main() -> i32 {
+b0:
+  v0:ptr = addr @bytes
+  v1:i32 = load v0+1 align 1 typed i32
+  v2:i16 = load v0+2 align 2
+  v3:i64 = load v0+4 align 4
+  v4:i32 = load v0+8
+  store v1, v0+5 align 1 typed i32 in 2 at 1 to 5
+  v5:i32 = load v0+5 align 1
+  v6:i32 = sub v5, v1
+  ret v6
+}
+";
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    assert_eq!(m.to_string(), text);
+    let f = &m.functions[0];
+    assert_eq!(&binary::read(&binary::function(f)).unwrap(), f);
+    let align = |n: u32| f.align(Value(n));
+    assert_eq!((align(1), align(2), align(3), align(4), align(0)), (Some(1), Some(2), Some(4), None, None));
+    assert_eq!(f.tag(Value(1)), TypeTag::scalar(Scalar::I32));
+    let store = f.blocks[0].insts.iter().copied().find(|&v| matches!(f.inst(v), Inst::Store(..))).unwrap();
+    assert_eq!(f.align(store), Some(1));
+    // Each address is a multiple of what its access says.
+    let out = interp::run(&m, "main", &[], 1000).unwrap();
+    assert_eq!(out.code, 0);
+    // One that is not stops the interpreter; an alignment that is not a
+    // power of two is refused.
+    let wrong = parse::module(&text.replace("load v0+2 align 2", "load v0+1 align 2")).unwrap();
+    let e = interp::run(&wrong, "main", &[], 1000).unwrap_err();
+    assert!(e.to_string().contains("said to be aligned to 2"), "{e}");
+    let bad = parse::module(&text.replace("align 4", "align 3")).unwrap();
+    assert!(verify::module(&bad).is_err());
+}

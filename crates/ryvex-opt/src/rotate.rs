@@ -179,7 +179,8 @@ fn rotate(f: &mut Function, cfg: &Cfg, dom: &DomTree, l: &Loop) -> bool {
         inst.map_args(|a| *a = copy.get(a).copied().unwrap_or(*a));
         let ty = f.ty(v);
         let c = f.add_inst(inst, ty);
-        f.set_tag(c, f.insts[v.index()].tag);
+        let data = f.insts[v.index()].clone();
+        f.copy_marks(c, &data);
         copy.insert(v, c);
         copies.push(c);
     }

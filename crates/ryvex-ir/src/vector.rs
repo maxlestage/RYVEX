@@ -258,6 +258,13 @@ fn lane_op(f: &mut Function, out: &mut Vec<Value>, op: &Inst, l: Lane, x: Value,
     }
 }
 
+/// The alignment of the parts of `bytes` bytes of a load or a store of a
+/// vector, each at a multiple of `bytes` from its address: that of the
+/// vector when it is below `bytes` (see [`Function::align`]), else none.
+fn part_align(f: &Function, v: Value, bytes: u32) -> u32 {
+    f.align(v).filter(|&a| a < bytes).unwrap_or(0)
+}
+
 /// Rewrites a function without vectors: each vector value becomes its
 /// lanes, each operation on vectors the operation on each lane (see the
 /// module). Refused, with the reason, for a function that takes, gives or
@@ -349,15 +356,22 @@ pub fn scalarize(f: &Function) -> Result<Function> {
                 Inst::Load(a, off) => {
                     let t = vt.expect("a vector");
                     let l = t.lane().expect("a vector");
+                    let align = part_align(f, v, l.bytes());
                     (0..t.lanes())
-                        .map(|i| add(&mut g, &mut out, Inst::Load(a, off + (i * l.bytes()) as i32), Some(l.ty())))
+                        .map(|i| {
+                            let x = add(&mut g, &mut out, Inst::Load(a, off + (i * l.bytes()) as i32), Some(l.ty()));
+                            g.set_align(x, align);
+                            x
+                        })
                         .collect()
                 }
                 Inst::Store(x, a, off) => {
                     let l = vector_of(x).lane().expect("a vector");
                     let xs = get_lanes(&mut g, &lanes, x, &mut entry_consts);
+                    let align = part_align(f, v, l.bytes());
                     for (i, &y) in xs.iter().enumerate() {
-                        add(&mut g, &mut out, Inst::Store(y, a, off + (i as u32 * l.bytes()) as i32), None);
+                        let s = add(&mut g, &mut out, Inst::Store(y, a, off + (i as u32 * l.bytes()) as i32), None);
+                        g.set_align(s, align);
                     }
                     *g.inst_mut(v) = Inst::Nop;
                     continue;
@@ -813,11 +827,17 @@ pub fn split(f: &Function, target: &str) -> Result<Function> {
                     hi[..16].copy_from_slice(&bytes[16..]);
                     two(&mut g, &mut out, Inst::VConst(lo), Inst::VConst(hi), h)
                 }
-                Inst::Load(a, off) => two(&mut g, &mut out, Inst::Load(a, off), Inst::Load(a, off + 16), h),
+                Inst::Load(a, off) => {
+                    let halves = two(&mut g, &mut out, Inst::Load(a, off), Inst::Load(a, off + 16), h);
+                    halves.iter().for_each(|&x| g.set_align(x, part_align(f, v, 16)));
+                    halves
+                }
                 Inst::Store(x, a, off) => {
                     let xs = get(&mut g, &parts, x, &mut entry_consts);
-                    add(&mut g, &mut out, Inst::Store(xs[0], a, off), None);
-                    add(&mut g, &mut out, Inst::Store(xs[1], a, off + 16), None);
+                    for (k, x) in xs.into_iter().enumerate() {
+                        let s = add(&mut g, &mut out, Inst::Store(x, a, off + 16 * k as i32), None);
+                        g.set_align(s, part_align(f, v, 16));
+                    }
                     *g.inst_mut(v) = Inst::Nop;
                     continue;
                 }

@@ -703,6 +703,7 @@ pub fn write_function(w: &mut Writer, f: &Function) {
         w.opt_ty(d.ty);
         write_inst(w, &d.inst);
         w.uint(d.tag.bits());
+        w.uint(d.align as u64);
     }
     w.uint(f.blocks.len() as u64);
     for b in &f.blocks {
@@ -751,7 +752,8 @@ pub fn read_function(r: &mut Reader) -> Result<Function> {
         let ty = r.opt_ty()?;
         let inst = read_inst(r)?;
         let tag = TypeTag::from_bits(r.uint()?).ok_or_else(bad)?;
-        f.insts.push(InstData { inst, ty, tag });
+        let align = read_u32(r)?;
+        f.insts.push(InstData { inst, ty, tag, align });
     }
     let n = r.count()?;
     for _ in 0..n {

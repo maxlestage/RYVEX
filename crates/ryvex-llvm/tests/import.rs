@@ -1060,3 +1060,79 @@ define i32 @main() {
     assert!(printed.contains(":f64 = fmuladd v"), "{printed}");
     assert!(!printed.contains("call @fma"), "{printed}");
 }
+
+/// What a load or a store says of the alignment of its address: kept for
+/// the accesses it makes that are less aligned than their size (the pieces
+/// of a structure, at their offsets), as are the `align` of the pointers of
+/// `llvm.memcpy` (1 without one); nothing for the others.
+#[test]
+fn alignments_of_loads_and_stores() {
+    let text = r#"
+target triple = "riscv64-unknown-linux-gnu"
+
+%struct.P = type <{ i8, i32, double }>
+@bytes = global [32 x i8] c"\01\02\03\04\05\06\07\08\11\12\13\14\15\16\17\18\21\22\23\24\25\26\27\28\31\32\33\34\35\36\37\38", align 8
+
+define i32 @main() {
+  %p = getelementptr inbounds i8, ptr @bytes, i64 1
+  %i = load i32, ptr %p, align 1
+  %q = getelementptr inbounds i8, ptr @bytes, i64 2
+  %l = load i64, ptr %q, align 2
+  %s = load %struct.P, ptr %p, align 1
+  %w = load i32, ptr @bytes, align 4
+  %r = getelementptr inbounds i8, ptr @bytes, i64 17
+  store i32 %i, ptr %r, align 1
+  %t = getelementptr inbounds i8, ptr @bytes, i64 21
+  call void @llvm.memcpy.p0.p0.i64(ptr %t, ptr align 2 %q, i64 8, i1 false)
+  %d = extractvalue %struct.P %s, 2
+  %x = fptosi double %d to i32
+  %l32 = trunc i64 %l to i32
+  %a = add i32 %i, %l32
+  %b = add i32 %a, %w
+  %c = add i32 %b, %x
+  %e = getelementptr inbounds i8, ptr @bytes, i64 24
+  %y = load i32, ptr %e, align 4
+  %z = add i32 %c, %y
+  ret i32 %z
+}
+
+declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
+"#;
+    let m = ryvex_llvm::import(text, Arch::Riscv64).unwrap_or_else(|e| panic!("import: {e}"));
+    verify::module(&m).unwrap();
+    let f = m.function("main").unwrap();
+    let mut said = vec![];
+    for &v in f.blocks.iter().flat_map(|b| &b.insts) {
+        let (t, store) = match *f.inst(v) {
+            ryvex_ir::Inst::Load(..) => (f.value_type(v), false),
+            ryvex_ir::Inst::Store(x, ..) => (f.value_type(x), true),
+            _ => continue,
+        };
+        said.push((store, t.to_string(), f.align(v).unwrap_or(0)));
+    }
+    let want: Vec<(bool, String, u32)> = [
+        (false, "i32", 1),
+        (false, "i64", 2),
+        // The members of the packed structure: the byte, an `i32` at 1, a
+        // `double` at 5.
+        (false, "i8", 0),
+        (false, "i32", 1),
+        (false, "f64", 1),
+        (false, "i32", 0),
+        (true, "i32", 1),
+        // `llvm.memcpy`: its loads are aligned to 2, its store to 1.
+        (false, "i64", 2),
+        (true, "i64", 1),
+        (false, "i32", 0),
+    ]
+    .into_iter()
+    .map(|(s, t, a)| (s, t.to_string(), a))
+    .collect();
+    assert_eq!(said, want, "{f}");
+    // Each address is a multiple of what its access says (the interpreter
+    // checks it), and the result is the bytes'.
+    let out = interp::run_in(ryvex_ir::DataLayout::LP64, &m, "main", &[], 10_000).unwrap();
+    let mut opt = m.clone();
+    ryvex_opt::optimize(&mut opt, ryvex_opt::Level::O2);
+    assert_eq!(interp::run_in(ryvex_ir::DataLayout::LP64, &opt, "main", &[], 10_000).unwrap().code, out.code);
+}

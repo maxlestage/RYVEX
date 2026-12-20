@@ -69,6 +69,7 @@ pub mod sysv;
 pub mod threads;
 pub mod thumb;
 pub mod tls;
+pub mod unaligned;
 pub mod unwind;
 pub mod windows;
 pub mod x87;

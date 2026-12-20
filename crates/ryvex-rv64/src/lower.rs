@@ -138,6 +138,10 @@ pub fn lower(p: &Prepared) -> Lowered {
         for x in ryvex_codegen::fma::negations(f, &data.insts, &p.uses, true) {
             l.fused[x.index()] = true;
         }
+        // A truncation stored: the store takes the wider register.
+        for x in ryvex_codegen::unaligned::stored_truncations(f, &data.insts, &p.uses, 64) {
+            l.fused[x.index()] = true;
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -503,7 +507,11 @@ impl Lower<'_> {
             }
             I::Store(x, a, off) => {
                 let tx = self.ty(x);
-                let src = if tx.is_float() { self.reg(x) } else { self.reg_or_zero(x) };
+                let src = if tx.is_float() {
+                    self.reg(x)
+                } else {
+                    self.reg_or_zero(ryvex_codegen::unaligned::stored(f, x, &self.fused))
+                };
                 let base = self.reg(a);
                 let op = match tx {
                     Type::Vector(_) | Type::Wide(_) => unreachable!("vectors are scalarized before"),

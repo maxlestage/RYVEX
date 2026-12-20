@@ -189,6 +189,14 @@ pub(crate) fn has_void_call_ind(f: &Function) -> bool {
     f.blocks.iter().flat_map(|b| &b.insts).any(|&v| matches!(f.inst(v), Inst::CallInd(..)) && f.ty(v).is_none())
 }
 
+/// The alignment (its logarithm) a load or a store tells the engine: that of
+/// its size, or less where the IR says its address is less aligned
+/// ([`Function::align`]), as clang writes `p2align`. Any address works; the
+/// engine may be slower where it was told more than the truth.
+fn hint(f: &Function, v: Value, natural: u32) -> u32 {
+    f.align(v).map_or(natural, |a| natural.min(a.trailing_zeros()))
+}
+
 fn narrow(t: Type) -> bool {
     matches!(t, Type::I8 | Type::I16)
 }
@@ -895,7 +903,7 @@ impl Emitter<'_, '_> {
                     Type::I64 | Type::Ptr => (op::I64_LOAD, 3),
                 };
                 self.op(opcode);
-                self.memarg(align, off);
+                self.memarg(hint(f, v, align), off);
                 if t == Type::Ptr {
                     // Addresses take 8 bytes in memory, as in the IR.
                     self.op(op::I32_WRAP_I64);
@@ -919,7 +927,7 @@ impl Emitter<'_, '_> {
                     }
                 };
                 self.op(opcode);
-                self.memarg(align, off);
+                self.memarg(hint(f, v, align), off);
             }
             Inst::Slot { size, .. } => {
                 let (fp, at) = (self.frame.as_ref().expect("a frame for the slots").fp, self.slot_offset[&v]);

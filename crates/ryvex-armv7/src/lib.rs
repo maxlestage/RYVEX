@@ -23,7 +23,9 @@
 //! division (a division of 32 bits goes through `f64`, see [`lower`]), no
 //! NEON, no `d16` to `d31`. The integer loads and stores of the IR take any
 //! address (ARMv7 does them unaligned, as Linux sets it up); those of floats
-//! go through integer registers.
+//! go through integer registers (`vldr` and `vstr` only in the frame, where
+//! a slot is aligned): no `vldr`, `ldrd` or `ldm` meets a misaligned
+//! address.
 //!
 //! The older versions of the architecture ([`ryvex_codegen::arm`]: ARMv4T,
 //! ARMv5T, ARMv5TE, ARMv6, ARMv6K, ARMv6KZ, as clang reads
@@ -39,7 +41,10 @@
 //! the function is rewritten first ([`soft`]): its floats are integers, their
 //! operations calls of the run-time ABI of ARM, its divisions of 32 bits
 //! calls of functions the backend adds; [`aeabi`] then has the functions of
-//! floats too, written with integers ([`softfloat`]). Thread-local variables
+//! floats too, written with integers ([`softfloat`]). Before ARMv7 the
+//! processor takes no misaligned word or halfword (clang's `+strict-align`
+//! there): the accesses the IR knows to be misaligned are made of bytes
+//! ([`ryvex_codegen::unaligned`]), as clang does. Thread-local variables
 //! find the thread pointer with `__aeabi_read_tp` there, as clang has it.
 //! The build attributes are clang's for each ([`attributes`]).
 //!
@@ -138,9 +143,10 @@ use ryvex_codegen::overalign;
 use ryvex_codegen::prepare::Prepared;
 use ryvex_codegen::regalloc::{self, Access, Class, MachInst, RegInfo};
 use ryvex_codegen::srcmap::{Loc, Recorder, Slot};
+use ryvex_codegen::unaligned;
 use ryvex_codegen::unwind::Unwind;
 use ryvex_codegen::{Arch, Backend, CompiledFunction, Error, Object, Result};
-use ryvex_ir::{BinOp, CastOp, Function, Inst as I, Linkage, Module, Type, Value};
+use ryvex_ir::{BinOp, ByteOrder, CastOp, Function, Inst as I, Linkage, Module, Type, Value};
 
 pub struct Armv7;
 
@@ -263,6 +269,14 @@ fn compile(f: &Function, pic: bool, got: &dyn Fn(&str) -> bool, soft: bool) -> R
         )));
     }
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // Before ARMv7, no word or halfword at a misaligned address (clang's
+    // `+strict-align` on Linux): those the IR knows of are split. ARMv7
+    // takes them in the core registers, which the floats go through.
+    let f = &*if profile.level.has_v7() {
+        std::borrow::Cow::Borrowed(f)
+    } else {
+        unaligned::expand(f, unaligned::Target { order: ByteOrder::Little, ptr: 4, int_most: 4, float_most: 4 })
+    };
     // The roundings of floats the processor has no instruction for (none in VFPv3).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     // No fused multiplication-addition in VFPv3: `fma` is called.
@@ -1318,6 +1332,34 @@ b4:
             let section = ryvex_codegen::elf::section(&bytes, ryvex_codegen::elf::ARM_ATTRIBUTES).unwrap().unwrap();
             assert_eq!(section, hex(&expected), "{triple}");
         }
+    }
+
+    /// Before ARMv7, a word or a halfword the IR says is misaligned is read
+    /// and written byte by byte (`ldrb`, `strb`), as clang does there
+    /// (`+strict-align`); ARMv7 reads and writes it whole.
+    #[test]
+    fn misaligned_accesses_before_armv7() {
+        let text = "fn @f(ptr) -> i32 {\nb0:\n  v0:ptr = param 0\n  v1:i32 = load v0+1 align 1\n  \
+                    v2:i16 = load v0+6 align 1\n  store v1, v0+9 align 1\n  store v2, v0+15 align 1\n  \
+                    v3:i32 = zext v2\n  v4:i32 = add v1, v3\n  ret v4\n}";
+        let m = ryvex_ir::parse::module(text).unwrap();
+        let words = |name: &str| -> Vec<u32> {
+            let profile = ryvex_codegen::arm::Profile::parse_name(name).unwrap();
+            let f = ryvex_codegen::arm::with(profile, || compile_function_softfp(&m.functions[0])).unwrap();
+            f.code.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        // `ldr`/`str` of a word, `ldrh`/`strh`, not from sp; `ldrb`/`strb`
+        // (not the media instructions, `uxth`...).
+        let transfer = |w: u32| w >> 26 & 3 == 1 && w & 0x0200_0010 != 0x0200_0010;
+        let whole = |w: u32| (transfer(w) && w >> 22 & 1 == 0 && w >> 16 & 15 != 13) || w & 0x0e00_00f0 == 0xb0;
+        let byte = |w: u32| transfer(w) && w >> 22 & 1 == 1;
+        for name in ["armv4t", "armv5te", "armv6+vfp"] {
+            let code = words(name);
+            assert!(!code.iter().any(|&w| whole(w)), "{name}: {code:08x?}");
+            assert_eq!(code.iter().filter(|&&w| byte(w)).count(), 12, "{name}: {code:08x?}");
+        }
+        let code = words("armv7-a+vfp");
+        assert_eq!(code.iter().filter(|&&w| whole(w)).count(), 4, "{code:08x?}");
     }
 
     /// The prologue and the epilogue: none for a function that calls

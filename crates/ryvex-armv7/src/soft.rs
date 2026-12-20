@@ -142,7 +142,8 @@ pub fn soften(f: &Function) -> Result<std::borrow::Cow<'_, Function>> {
                 // their bits: stores, calls, returns, phis, selects.
                 inst => inst,
             };
-            g.insts[v.index()] = InstData { inst: new, ty, tag: g.insts[v.index()].tag };
+            let InstData { tag, align, .. } = g.insts[v.index()];
+            g.insts[v.index()] = InstData { inst: new, ty, tag, align };
             out.push(v);
         }
         g.blocks[b].insts = out;

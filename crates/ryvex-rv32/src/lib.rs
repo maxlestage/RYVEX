@@ -194,6 +194,13 @@ pub fn compile_function(f: &Function) -> Result<CompiledFunction> {
 /// instruction in every model, and calls are `R_RISCV_CALL_PLT`.
 fn compile(f: &Function, got: &dyn Fn(&str) -> bool) -> Result<CompiledFunction> {
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
+    // The accesses the IR knows to be misaligned, split as clang splits
+    // them without `+unaligned-scalar-mem` (Linux emulates them, slowly):
+    // an `i64` is two words, a `double` loaded by `fld` wants 8.
+    let f = &*ryvex_codegen::unaligned::expand(
+        f,
+        ryvex_codegen::unaligned::Target { order: ryvex_ir::ByteOrder::Little, ptr: 4, int_most: 4, float_most: 8 },
+    );
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
     if f.uses_swift() {

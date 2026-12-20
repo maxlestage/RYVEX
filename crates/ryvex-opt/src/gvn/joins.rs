@@ -391,8 +391,8 @@ fn partial(f: &mut Function, cfg: &Cfg, an: &Analysis, locs: &Locations, flow: &
     let words = locs.words();
     let mut kill = vec![0; words];
     let mut gens = vec![];
-    // (block, address, offset, type) of the loads to add.
-    let mut added: Vec<(Block, Value, i32, Type)> = vec![];
+    // (block, address, offset, type, alignment) of the loads to add.
+    let mut added: Vec<(Block, Value, i32, Type, u32)> = vec![];
     for &b in &cfg.rpo {
         let preds = cfg.live_preds(b);
         if preds.len() < 2 || b == f.entry() || f.is_landing(b) {
@@ -428,7 +428,7 @@ fn partial(f: &mut Function, cfg: &Cfg, an: &Analysis, locs: &Locations, flow: &
                         }
                     };
                     if let Some((a, o)) = at {
-                        added.push((u, a, o, ty));
+                        added.push((u, a, o, ty, f.insts[v.index()].align));
                     }
                 }
             }
@@ -442,8 +442,9 @@ fn partial(f: &mut Function, cfg: &Cfg, an: &Analysis, locs: &Locations, flow: &
             stops |= may_stop(f, f.inst(v));
         }
     }
-    for &(u, a, o, ty) in &added {
+    for &(u, a, o, ty, align) in &added {
         let load = f.add_inst(Inst::Load(a, o), Some(ty));
+        f.set_align(load, align);
         f.block_mut(u).insts.push(load);
     }
     !added.is_empty()

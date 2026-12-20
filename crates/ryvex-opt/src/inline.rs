@@ -592,7 +592,7 @@ fn inline_call(caller: &mut Function, b: Block, at: usize, callee: &Function, in
                 insts.push(nv);
             }
             *caller.inst_mut(nv) = inst;
-            caller.set_tag(nv, callee.insts[v.index()].tag);
+            caller.copy_marks(nv, &callee.insts[v.index()]);
         }
         if cb == callee.entry()
             && let Some(s) = scope

@@ -301,6 +301,10 @@ pub fn lower(p: &Prepared, soft: bool, thumb: bool) -> Lowered {
         {
             l.fused[c.index()] = true;
         }
+        // A truncation stored: the store takes the wider register.
+        for x in ryvex_codegen::unaligned::stored_truncations(f, &data.insts, &p.uses, 32) {
+            l.fused[x.index()] = true;
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -1225,7 +1229,7 @@ impl Lower<'_> {
                             Type::I16 => Width::H,
                             _ => Width::W,
                         };
-                        let src = self.reg(x);
+                        let src = self.reg(ryvex_codegen::unaligned::stored(&self.p.func, x, &self.fused));
                         self.e(Inst::StoreFrame { w, src, at: at(0) })
                     }
                 }
@@ -1258,7 +1262,7 @@ impl Lower<'_> {
                             Type::I16 => MemOp::Half,
                             _ => MemOp::Word,
                         };
-                        let src = self.reg(x);
+                        let src = self.reg(ryvex_codegen::unaligned::stored(&self.p.func, x, &self.fused));
                         let (base, off) = self.address(base, off, op, 0);
                         self.store(op, src, base, off)
                     }

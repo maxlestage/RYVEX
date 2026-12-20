@@ -185,7 +185,13 @@ pub fn inst_line(f: &Function, v: Value) -> String {
     let data = &f.insts[v.index()];
     let mut text = inst_text(&data.inst, data.ty);
     if matches!(data.inst, Inst::Load(..) | Inst::Store(..)) {
+        if let Some(a) = f.align(v) {
+            text.push_str(&format!(" align {a}"));
+        }
         text.push_str(&tag_text(data.tag));
+    }
+    if let Some(a) = f.call_align(v) {
+        text.push_str(&format!(" align {a}"));
     }
     match data.ty {
         Some(ty) => format!("{v}:{ty} = {text}"),

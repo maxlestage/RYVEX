@@ -453,8 +453,10 @@ enum RV {
 }
 
 /// A place in memory: an address, a constant offset, the place of a
-/// bit-field in its unit, whether the object is volatile, and the type tag
-/// of its loads and stores ([`FnGen::type_tag`]).
+/// bit-field in its unit, whether the object is volatile, the type tag of
+/// its loads and stores ([`FnGen::type_tag`]), and the alignment of `base +
+/// off` when it is below that of the type of the object (a member of a
+/// packed structure, [`FnGen::lv_align`]; 0 otherwise).
 #[derive(Clone, Copy, Debug)]
 struct LV {
     base: Value,
@@ -462,6 +464,7 @@ struct LV {
     bits: Option<(u32, u32)>,
     volatile: bool,
     tag: TypeTag,
+    align: u64,
 }
 
 /// Where an lvalue is in a structure, for its type tag.
@@ -479,10 +482,12 @@ enum Path {
 
 /// One access of a volatile object: a function of the module, never
 /// inlined, that reads a scalar at an address, writes one, or copies bytes.
+/// A scalar of a packed structure has the alignment of its address (0: that
+/// of its type).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Access {
-    Load(T),
-    Store(T),
+    Load(T, u32),
+    Store(T, u32),
     /// The size is a `size_t`, of the type given.
     Copy(T),
 }
@@ -490,9 +495,10 @@ enum Access {
 impl Access {
     /// The symbol of the function: a name C cannot spell.
     fn symbol(self) -> String {
+        let align = |a: u32| if a == 0 { String::new() } else { format!(".align{a}") };
         match self {
-            Access::Load(t) => format!("volatile.load.{t}"),
-            Access::Store(t) => format!("volatile.store.{t}"),
+            Access::Load(t, a) => format!("volatile.load.{t}{}", align(a)),
+            Access::Store(t, a) => format!("volatile.store.{t}{}", align(a)),
             Access::Copy(_) => "volatile.copy".to_string(),
         }
     }
@@ -501,8 +507,8 @@ impl Access {
     /// `copy(to, from, bytes)`.
     fn function(self) -> Function {
         let (params, ret) = match self {
-            Access::Load(t) => (vec![T::Ptr], Some(t)),
-            Access::Store(t) => (vec![t, T::Ptr], None),
+            Access::Load(t, _) => (vec![T::Ptr], Some(t)),
+            Access::Store(t, _) => (vec![t, T::Ptr], None),
             Access::Copy(t) => (vec![T::Ptr, T::Ptr, t], None),
         };
         let mut f = Function::new(self.symbol(), params, ret);
@@ -514,13 +520,16 @@ impl Access {
             f.params.clone().iter().enumerate().map(|(i, &t)| f.add_inst(Inst::Param(i as u32), Some(t))).collect();
         insts.extend(&args);
         let result = match self {
-            Access::Load(t) => {
+            Access::Load(t, align) => {
                 let v = f.add_inst(Inst::Load(args[0], 0), Some(t));
+                f.set_align(v, align);
                 insts.push(v);
                 Some(v)
             }
-            Access::Store(_) => {
-                insts.push(f.add_inst(Inst::Store(args[0], args[1], 0), None));
+            Access::Store(_, align) => {
+                let s = f.add_inst(Inst::Store(args[0], args[1], 0), None);
+                f.set_align(s, align);
+                insts.push(s);
                 None
             }
             Access::Copy(_) => {
@@ -579,6 +588,9 @@ struct FnGen<'a> {
     variadic: BTreeMap<String, usize>,
     /// The functions for volatile objects the function calls.
     accesses: Vec<Access>,
+    /// The addresses of objects aligned below their types ([`FnGen::mem`]),
+    /// with their alignment.
+    misaligned_bases: HashMap<Value, u64>,
     /// The functions for `__int128` it calls.
     helpers: Vec<Helper>,
     /// The line of the statement being lowered, in the file of the
@@ -675,6 +687,7 @@ impl<'a> FnGen<'a> {
             extra_data: vec![],
             variadic: BTreeMap::new(),
             accesses: vec![],
+            misaligned_bases: HashMap::new(),
             helpers: vec![],
             line: 0,
             lines: Lines { parents: vec![0], ..Lines::default() },
@@ -1001,26 +1014,48 @@ impl<'a> FnGen<'a> {
         if !lv.volatile {
             let v = self.load(t, lv.base, lv.off);
             self.func.set_tag(v, lv.tag);
+            self.misaligned(v, t, lv.align);
             return v;
         }
         let a = self.lv_addr(lv);
-        self.access(Access::Load(t), vec![a], Some(t)).expect("a value")
+        let align = self.misalignment(t, lv.align);
+        self.access(Access::Load(t, align), vec![a], Some(t)).expect("a value")
     }
 
     fn store_at(&mut self, v: Value, lv: LV) {
         if !lv.volatile {
             let s = self.store(v, lv.base, lv.off);
             self.func.set_tag(s, lv.tag);
+            let t = self.ty(v);
+            self.misaligned(s, t, lv.align);
             return;
         }
         let (a, t) = (self.lv_addr(lv), self.ty(v));
-        self.access(Access::Store(t), vec![v, a], None);
+        let align = self.misalignment(t, lv.align);
+        self.access(Access::Store(t, align), vec![v, a], None);
+    }
+
+    /// Says the alignment of the address of the access `v` of type `t`
+    /// when it is below the bytes the access takes (see
+    /// [`ryvex_ir::Function::align`]).
+    fn misaligned(&mut self, v: Value, t: T, align: u64) {
+        let align = self.misalignment(t, align);
+        if align != 0 {
+            self.func.set_align(v, align);
+        }
+    }
+
+    /// `align` when it is below the bytes an access of type `t` takes, else 0.
+    fn misalignment(&self, t: T, align: u64) -> u32 {
+        let bytes = if t == T::Ptr && self.types.ilp32 { 4 } else { t.bytes() as u64 };
+        if align != 0 && align < bytes { align as u32 } else { 0 }
     }
 
     /// Copies the bytes of an object to a place or from one, in one access
     /// when either is volatile.
     fn copy_lv(&mut self, dst: LV, src: LV, size: u64, align: u64) {
         if !dst.volatile && !src.volatile {
+            let align = [dst.align, src.align].into_iter().filter(|&a| a != 0).fold(align, u64::min);
             return self.copy(dst.base, dst.off, src.base, src.off, size, align);
         }
         let (d, s) = (self.lv_addr(dst), self.lv_addr(src));
@@ -1074,8 +1109,11 @@ impl<'a> FnGen<'a> {
         self.store_at(new, lv);
     }
 
-    /// Copies `size` bytes.
+    /// Copies `size` bytes, `dst + doff` and `src + soff` aligned to
+    /// `align`, or less where [`FnGen::mem`] gave either base the address
+    /// of an object less aligned than its type.
     fn copy(&mut self, dst: Value, doff: i64, src: Value, soff: i64, size: u64, align: u64) {
+        let align = align.min(self.base_align(dst, doff)).min(self.base_align(src, soff));
         if size > 128 {
             let d = self.ptr_add_const(dst, doff);
             let s = self.ptr_add_const(src, soff);
@@ -1227,7 +1265,7 @@ impl<'a> FnGen<'a> {
     /// An `__int128` in a slot of its own: the address of the slot.
     fn spill(&mut self, p: Pair) -> Value {
         let tmp = self.slot(16, 16);
-        self.store_wide(p, LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE });
+        self.store_wide(p, LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 });
         tmp
     }
 
@@ -1235,7 +1273,9 @@ impl<'a> FnGen<'a> {
     fn as_wide(&mut self, v: RV, loc: Loc) -> Result<Pair> {
         match v {
             RV::Wide(p) => Ok(p),
-            RV::Mem(a) => Ok(self.load_wide(LV { base: a, off: 0, bits: None, volatile: false, tag: TypeTag::NONE })),
+            RV::Mem(a) => {
+                Ok(self.load_wide(LV { base: a, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 }))
+            }
             _ => err(loc, "internal error: expected an __int128"),
         }
     }
@@ -1415,7 +1455,7 @@ impl<'a> FnGen<'a> {
         // definition of C gives back.
         let sret = self.conv == Conv::Ilp32d || self.conv == Conv::S390x && S390xQuad::of_name(name).is_none();
         self.push(Inst::Call(name.into(), args, sret), sret.then_some(T::Ptr));
-        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE })
+        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 })
     }
 
     /// `x op y` on two `long double` of 128 bits.
@@ -1708,7 +1748,7 @@ impl<'a> FnGen<'a> {
         let out = self.slot(16, 16);
         args.insert(0, out);
         self.x87_call(op, args, None);
-        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE })
+        self.load_wide(LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 })
     }
 
     /// The `long double` a call just returned in st0, in a slot of its
@@ -2629,7 +2669,7 @@ impl<'a> FnGen<'a> {
     /// Initializes a volatile object: a scalar with one write, anything else
     /// with one copy of the object built aside.
     fn init_volatile(&mut self, base: Value, ty: &Type, init: &Init) -> Result<()> {
-        let place = LV { base, off: 0, bits: None, volatile: true, tag: TypeTag::NONE };
+        let place = LV { base, off: 0, bits: None, volatile: true, tag: TypeTag::NONE, align: 0 };
         if let [InitItem { offset: 0, kind: InitKind::Scalar(e, None) }] = &init.items[..]
             && ty.is_scalar()
             && !self.types.is_pair(ty)
@@ -2668,11 +2708,15 @@ impl<'a> FnGen<'a> {
             match &item.kind {
                 InitKind::Scalar(e, _) if self.types.is_pair(&e.ty) => {
                     let p = self.wide(e)?;
-                    self.store_wide(p, LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE });
+                    self.store_wide(p, LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 });
                 }
                 InitKind::Scalar(e, bits) => {
                     let v = self.rval(e)?;
-                    self.store_lv(LV { base, off, bits: *bits, volatile: false, tag: TypeTag::NONE }, v, &e.ty);
+                    self.store_lv(
+                        LV { base, off, bits: *bits, volatile: false, tag: TypeTag::NONE, align: 0 },
+                        v,
+                        &e.ty,
+                    );
                 }
                 InitKind::Copy(e) => {
                     let src = self.mem(e)?;
@@ -2848,12 +2892,29 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// The address of a structure value.
+    /// The address of a structure value. That of a member of a packed
+    /// structure is kept with its alignment, which the copies of its bytes
+    /// heed ([`FnGen::copy`]).
     fn mem(&mut self, e: &Expr) -> Result<Value> {
-        match self.expr(e)? {
-            RV::Mem(v) => Ok(v),
-            RV::Wide(p) => Ok(self.spill(p)),
-            _ => err(e.loc, "internal error: expected a structure"),
+        let v = match self.expr(e)? {
+            RV::Mem(v) => v,
+            RV::Wide(p) => self.spill(p),
+            _ => return err(e.loc, "internal error: expected a structure"),
+        };
+        let align = self.lv_align(e);
+        if align < self.types.align(&e.ty) {
+            self.misaligned_bases.insert(v, align);
+        }
+        Ok(v)
+    }
+
+    /// The alignment of `base + off`: below that of its type when
+    /// [`FnGen::mem`] gave `base` (else as large as any).
+    fn base_align(&self, base: Value, off: i64) -> u64 {
+        match self.misaligned_bases.get(&base) {
+            Some(&a) if off == 0 => a,
+            Some(&a) => a.min(1 << off.trailing_zeros()),
+            None => u64::MAX,
         }
     }
 
@@ -2861,7 +2922,32 @@ impl<'a> FnGen<'a> {
     fn lvalue(&mut self, e: &Expr) -> Result<LV> {
         let lv = self.place(e)?;
         let tag = if e.volatile || lv.bits.is_some() { TypeTag::NONE } else { self.type_tag(e) };
-        Ok(LV { volatile: e.volatile, tag, ..lv })
+        let align = self.lv_align(e);
+        let align = if align < self.types.align(&e.ty) { align } else { 0 };
+        Ok(LV { volatile: e.volatile, tag, align, ..lv })
+    }
+
+    /// The alignment known of the object an lvalue designates, as clang
+    /// reckons it: that of its type, but a member of a structure is aligned
+    /// as the structure is and as its offset in it allows, so that the
+    /// members of a packed structure may be aligned below their types, and
+    /// an element of an array no more than the array (its elements are at
+    /// multiples of their size, which their alignment divides).
+    fn lv_align(&self, e: &Expr) -> u64 {
+        match &e.kind {
+            ExprKind::Member(b, f) => match f.offset {
+                0 => self.lv_align(b),
+                off => self.lv_align(b).min(1 << off.trailing_zeros()),
+            },
+            ExprKind::Deref(p) => match &p.kind {
+                ExprKind::PtrAdd(a, _, _) if let ExprKind::Decay(array) = &a.kind => {
+                    self.lv_align(array).min(self.types.align(&e.ty))
+                }
+                ExprKind::Decay(array) => self.lv_align(array).min(self.types.align(&e.ty)),
+                _ => self.types.align(&e.ty),
+            },
+            _ => self.types.align(&e.ty),
+        }
     }
 
     /// What the rules of C on types say of the accesses of an lvalue
@@ -2943,7 +3029,7 @@ impl<'a> FnGen<'a> {
     }
 
     fn place(&mut self, e: &Expr) -> Result<LV> {
-        let plain = |base| Ok(LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE });
+        let plain = |base| Ok(LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 });
         match &e.kind {
             // An array of variable length is where its slot says.
             ExprKind::Local(id) if self.def.locals[*id as usize].ty.is_vla() => {
@@ -2966,7 +3052,7 @@ impl<'a> FnGen<'a> {
                     let off = (k as i64).wrapping_mul(*scale as i64);
                     if off.unsigned_abs() < 1 << 20 {
                         let base = self.rval(q)?;
-                        return Ok(LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE });
+                        return Ok(LV { base, off, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 });
                     }
                 }
                 let base = self.rval(p)?;
@@ -3103,7 +3189,7 @@ impl<'a> FnGen<'a> {
                 let (tb, fb, end) = (self.new_block(), self.new_block(), self.new_block());
                 self.cond_branch(c, tb, fb)?;
                 let tmp = self.slot(16, 16);
-                let at = LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
+                let at = LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
                 for (blk, x) in [(tb, a), (fb, b)] {
                     self.switch_to(blk);
                     let p = self.wide(x)?;
@@ -3524,7 +3610,7 @@ impl<'a> FnGen<'a> {
             ExprKind::Cast(x) if ty.is_vector() && x.ty.is_vector() => RV::Mem(self.mem(x)?),
             ExprKind::Cast(x) if ty.is_vector() => {
                 let out = self.vector_slot(ty);
-                let at = LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
+                let at = LV { base: out, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
                 match self.expr(x)? {
                     RV::Wide(p) => self.store_wide(p, at),
                     // Of 8 bytes, the `f64` of its bits, as everywhere else.
@@ -3541,7 +3627,7 @@ impl<'a> FnGen<'a> {
             }
             ExprKind::Cast(x) if x.ty.is_vector() && !ty.is_void() => {
                 let src = self.mem(x)?;
-                let at = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
+                let at = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
                 if ty.is_int128() {
                     RV::Wide(self.load_wide(at))
                 } else if self.short_vector(&x.ty) && vt(ty) == T::I64 {
@@ -3558,7 +3644,7 @@ impl<'a> FnGen<'a> {
                 // The value of the place, read once, and the new one,
                 // written once.
                 let old = self.vector_slot(ty);
-                let plain = |base| LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
+                let plain = |base| LV { base, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
                 if !self.copy_vector(plain(old), lv, ty) {
                     self.copy_lv(plain(old), lv, size, align);
                 }
@@ -3608,7 +3694,7 @@ impl<'a> FnGen<'a> {
                     let (size, align) = (self.size(ty), self.types.align(ty));
                     let tmp = self.slot(size.next_multiple_of(8), align);
                     self.copy_lv(
-                        LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE },
+                        LV { base: tmp, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 },
                         lv,
                         size,
                         align,
@@ -3706,7 +3792,7 @@ impl<'a> FnGen<'a> {
                     let lv = self.lvalue(l)?;
                     let n = self.size(ty);
                     let a = self.types.align(ty);
-                    let from = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE };
+                    let from = LV { base: src, off: 0, bits: None, volatile: false, tag: TypeTag::NONE, align: 0 };
                     if !self.copy_vector(lv, from, ty) {
                         self.copy_lv(lv, from, n, a);
                     }
@@ -4359,7 +4445,32 @@ impl<'a> FnGen<'a> {
             Err(p) => Inst::CallInd(p, ir_args, sig.sret),
         };
         let call = self.push(inst, sig.ir_ret);
+        if let Some(align) = self.memory_call_align(direct.as_deref(), args) {
+            self.func.set_align(call, align);
+        }
         self.call_result(call, &sig, ret_ty, sret_slot)
+    }
+
+    /// What a call of `memcpy`, `memmove` or `memset` says of the
+    /// alignment of the addresses it gives ([`ryvex_ir::Function::call_align`]):
+    /// that of the types its pointers had before they became `void *`, as
+    /// clang gives them to `llvm.memcpy` (1 for a `char *`, a `void *`).
+    fn memory_call_align(&self, callee: Option<&str>, args: &[Expr]) -> Option<u32> {
+        let pointers = match callee? {
+            "memcpy" | "memmove" => args.get(..2)?,
+            "memset" => args.get(..1)?,
+            _ => return None,
+        };
+        fn pointee(types: &Types, a: &Expr) -> u64 {
+            match (&a.kind, &a.ty) {
+                // Through the conversions of a pointer to another.
+                (ExprKind::Cast(x), Type::Ptr(_)) if matches!(x.ty, Type::Ptr(_)) => pointee(types, x),
+                (_, Type::Ptr(t)) if !t.is_void() => types.align(t),
+                _ => 1,
+            }
+        }
+        let align = pointers.iter().map(|a| pointee(self.types, a)).min()?;
+        u32::try_from(align).ok()
     }
 
     /// AArch64 Linux: a call through [`ryvex_codegen::aapcs64::CALL`],
