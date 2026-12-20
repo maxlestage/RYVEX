@@ -144,6 +144,15 @@
 //! storage. Only the backends of x86-64 and AArch64 (Linux and macOS)
 //! compile them.
 //!
+//! `_FORTIFY_SOURCE` is as clang has it, with the headers of bionic, of
+//! glibc (through headers of RYVEX in front of a few of its own, which only
+//! give its checks to GCC and clang) and RYVEX's own for macOS: the sizes
+//! of objects (`__builtin_object_size`, `__builtin_dynamic_object_size`),
+//! `__builtin_constant_p`, the builtins of the checking functions, clang's
+//! overloads of C functions with `pass_object_size`, `enable_if` and
+//! `diagnose_if`, `gnu_inline`; what the parser leaves is decided once the
+//! module is optimized ([`fortify`]).
+//!
 //! Not supported, with an error: `_Complex`,
 //! `_Atomic`, inline assembly; `va_arg` of a structure on x86-64, AArch64
 //! and RISC-V Linux, where `va_list` is not a pointer; calls to functions
@@ -157,6 +166,7 @@ pub mod codegen;
 pub mod consteval;
 pub mod debug;
 pub mod diag;
+pub mod fortify;
 pub mod lex;
 pub mod parse;
 pub mod pp;
@@ -392,7 +402,7 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 2\0");
+        out.extend_from_slice(b"ryvex-c front-end 3\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
         for t in &self.tokens {
@@ -635,7 +645,8 @@ fn lower_with(p: Preprocessed, marks: bool) -> Result<(Compiled, debug::UnitDebu
 
 /// The last step of [`compile_unit`]: the roundings of the C library in
 /// place ([`rounding`]), the optimizer, at the level of the options, for
-/// their target, the square roots of the C library in place on x86-64
+/// their target, the sizes of objects and the checks of `_FORTIFY_SOURCE`
+/// ([`fortify`]), the square roots of the C library in place on x86-64
 /// ([`sqrt`]), then the stack protector the options ask
 /// for (checked to be one of the target by [`preprocess_unit`]). Each
 /// function asks for it before the optimizer, with what its frame holds,
@@ -660,6 +671,9 @@ pub fn optimize_unit(c: &mut Compiled, options: &Options) {
         rounding::expand(&mut c.module);
     }
     ryvex_opt::optimize_for(&mut c.module, options.opt, options.arch.data_layout());
+    // The sizes of the objects `_FORTIFY_SOURCE` checks, and the checks
+    // that cannot fail left out, as LLVM does once it has optimized.
+    fortify::resolve(&mut c.module, &mut c.variadic, options.opt, options.arch.data_layout(), options.builtins);
     // The square roots in place, on x86-64 from -O1 on, as clang does.
     if options.arch == Arch::X86_64 && options.opt != Level::O0 && options.builtins {
         let (level, layout) = (options.opt, options.arch.data_layout());

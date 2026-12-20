@@ -14,6 +14,9 @@
 //! - the constructors and destructors of several priorities: what an
 //!   object has in `__mod_init_func` is what clang's has, and `ld64.lld`
 //!   links them with objects of clang in the same order;
+//! - `_FORTIFY_SOURCE` with those headers: the same programs need what
+//!   clang's need with them, at -O0 with `_FORTIFY_SOURCE=2` and at -O2,
+//!   where it is on by default (the checking functions alone there);
 //! - the C library through the headers RYVEX has for libSystem: the
 //!   programs of `tests/libc`, compiled with no directory of headers, link
 //!   for both architectures, and need from the library the symbols the same
@@ -500,6 +503,70 @@ fn programs_of_the_c_library_need_what_those_of_clang_need() {
         }
     }
     assert!(compared >= 2 * 17, "{compared} programs");
+}
+
+/// With `_FORTIFY_SOURCE=2` (the copies and the formats of `<string.h>`,
+/// `<strings.h>` and `<stdio.h>` checked against the sizes of their
+/// objects, as the SDK has them), the programs need what clang's need with
+/// the same headers: every symbol at -O0, the checking functions of
+/// libSystem (`___memcpy_chk`...) at -O2, where both know the sizes of
+/// more objects and call the function without the check where it cannot
+/// fail. On by default at -O2: the programs of clang there are those of
+/// `_FORTIFY_SOURCE=2`.
+#[test]
+fn fortified_programs_need_what_those_of_clang_need() {
+    if !have("clang") {
+        return;
+    }
+    let dir = TempDir::new("c-fortify");
+    for (name, text) in ryvex_c::builtin_headers(Os::Macos) {
+        std::fs::write(dir.0.join(name), text).unwrap();
+    }
+    let (mut compared, mut checks) = (0, 0);
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        for path in library_programs() {
+            for (level, flag, defines) in [(Level::O0, "-O0", &["_FORTIFY_SOURCE=2"][..]), (Level::O2, "-O2", &[])] {
+                let what = format!("{} for {} at {level:?}", path.display(), arch.name());
+                let o = dir.0.join("clang.o");
+                let builtins: &[&str] = if level == Level::O0 { &["-fno-builtin"] } else { &[] };
+                let out = Command::new("clang")
+                    .arg(format!("--target={}-apple-macos11", support::clang_arch(arch)))
+                    .args([flag, "-fno-stack-protector", "-w", "-c", "-nostdinc", "-I"])
+                    .arg(&dir.0)
+                    .args(builtins)
+                    .args(defines.iter().map(|d| format!("-D{d}")))
+                    .arg(&path)
+                    .arg("-o")
+                    .arg(&o)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "clang, {what}: {}", String::from_utf8_lossy(&out.stderr));
+                let mut theirs = needs(&std::fs::read(&o).unwrap());
+                let mut options = Options::for_target(Target::new(arch, Os::Macos), level);
+                options.builtins = level != Level::O0;
+                for d in defines {
+                    options.define(d);
+                }
+                let c = ryvex_c::compile_unit(&path, &options).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let mut ours = needs(&ryvex_codegen::write_object(&object(&c, arch)).unwrap());
+                if level == Level::O0 {
+                    theirs.retain(|s| ours.contains(s) || !ONLY_CLANG.contains(&s.as_str()));
+                    // The checks that cannot fail are `memcpy`, `memmove`
+                    // and `memset` of a constant length, which clang
+                    // writes in place there.
+                    ours.retain(|s| theirs.contains(s) || !["_memcpy", "_memmove", "_memset"].contains(&s.as_str()));
+                } else {
+                    theirs.retain(|s| s.ends_with("_chk"));
+                    ours.retain(|s| s.ends_with("_chk"));
+                }
+                assert_eq!(ours, theirs, "{what}");
+                checks += ours.iter().filter(|s| s.ends_with("_chk")).count();
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared >= 2 * 2 * 17, "{compared} programs");
+    eprintln!("{compared} objects as clang's, {checks} calls of checking functions");
 }
 
 /// Constructors and destructors of several priorities, in two halves that

@@ -27,6 +27,12 @@
 //! `alloca`), and CMake a compiler it does not identify, whose checks and
 //! try-compile work but that has no compile features (`C_STANDARD` passes
 //! no option, `target_compile_features` is refused by CMake).
+//!
+//! `__OPTIMIZE__` is defined from `-O1` on, as clang defines it: with
+//! `-D_FORTIFY_SOURCE=N` the headers of glibc then have their checks, as
+//! those of bionic have theirs at every level (clang's overloads,
+//! `pass_object_size`...), and those of RYVEX for macOS turn them on by
+//! default (see `ryvex_c::fortify`).
 
 use ryvex_codegen::cpu::Features;
 use ryvex_codegen::pic::Model;

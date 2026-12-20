@@ -59,8 +59,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// The passes on the whole module, by name: [`crate::constload`] (in the byte
-/// order of the target), [`crate::inline`] and [`crate::globaldce`].
-pub const MODULE_PASSES: &[&str] = &["constload", "inline", "globaldce"];
+/// order of the target), [`crate::inline`], `inline-always` (the calls of
+/// the functions marked `alwaysinline` only, then [`crate::globaldce`] if it
+/// inlined one: [`crate::inline::run_always`]) and [`crate::globaldce`].
+pub const MODULE_PASSES: &[&str] = &["constload", "inline", "inline-always", "globaldce"];
 
 /// The most `rounds` or `module-rounds` a pipeline may ask for.
 pub const MAX_ROUNDS: usize = 16;
@@ -106,7 +108,7 @@ impl Pipeline {
         match level {
             Level::O0 => Pipeline { passes: vec![], rounds: 1, module_rounds: 1 },
             Level::O1 => {
-                let mut passes = vec!["constload"];
+                let mut passes = vec!["inline-always", "constload"];
                 passes.extend(names(O1_PASSES));
                 Pipeline { passes, rounds: FUNCTION_ROUNDS, module_rounds: 1 }
             }

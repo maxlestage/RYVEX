@@ -261,10 +261,9 @@ add_executable(mode ${IW} $<TARGET_OBJECTS:side>)
 /// when it is arm; the program's function is Thumb in thumb mode and A32
 /// in arm mode, the library's A32 (`-marm`), in RYVEX's build as in
 /// clang's; both programs (linked statically, `-static`) print what they
-/// should. The headers of bionic are read without `-D_FORTIFY_SOURCE=2`,
-/// which the NDK's file passes and whose checks are written in the
-/// extensions of clang (`__builtin___vsnprintf_chk`...), which RYVEX does
-/// not have.
+/// should. The headers of bionic are read with the `-D_FORTIFY_SOURCE=2`
+/// the NDK's file passes, their checks in clang's extensions
+/// (`pass_object_size`, `__builtin___vsnprintf_chk`...).
 #[test]
 fn a_cmake_project_with_the_toolchain_file_of_the_ndk_for_armv7() {
     let Some(ndk) = Ndk::find() else { return };
@@ -325,7 +324,7 @@ fn a_cmake_project_with_the_toolchain_file_of_the_ndk_for_armv7() {
                 .arg(format!("-DCMAKE_TOOLCHAIN_FILE={}", file.display()))
                 .arg(format!("-DIW={}", interworking().display()))
                 .args(["-DANDROID_ABI=armeabi-v7a", "-DANDROID_PLATFORM=21", "-DCMAKE_BUILD_TYPE=Release"])
-                .args(["-DCMAKE_C_FLAGS=-U_FORTIFY_SOURCE", "-DCMAKE_EXE_LINKER_FLAGS=-static"])
+                .arg("-DCMAKE_EXE_LINKER_FLAGS=-static")
                 .arg("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
                 .env_remove("CFLAGS")
                 .env_remove("LDFLAGS");

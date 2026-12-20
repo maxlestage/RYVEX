@@ -288,7 +288,7 @@ impl Parser {
     }
 
     /// The default argument promotions.
-    fn promote_arg(&self, e: Expr) -> Expr {
+    pub(super) fn promote_arg(&self, e: Expr) -> Expr {
         let e = self.rvalue(e);
         match &e.ty {
             Type::Float => self.cast(e, &DOUBLE),
@@ -944,7 +944,7 @@ impl Parser {
         self.finish_call(callee, f, args, loc)
     }
 
-    fn finish_call(&self, callee: Expr, f: Rc<FuncType>, args: Vec<Expr>, loc: Loc) -> Result<Expr> {
+    pub(super) fn finish_call(&self, callee: Expr, f: Rc<FuncType>, args: Vec<Expr>, loc: Loc) -> Result<Expr> {
         if f.prototyped && (args.len() < f.params.len() || (!f.variadic && args.len() > f.params.len())) {
             return err(
                 loc,
@@ -1046,6 +1046,19 @@ impl Parser {
                 }
                 self.pos += 1;
                 let name = t.text.clone();
+                if self.is("(") {
+                    // An overloaded function, or one whose calls are
+                    // checked; a function with a local copy of its
+                    // `extern inline` definition (`gnu_inline`).
+                    if let Some(call) = self.resolved_call(&name, loc)? {
+                        return Ok(call);
+                    }
+                    if let Some(Sym::Global(_, ty)) = self.lookup(&name)
+                        && let Some(copy) = self.gnu_copies.get(&name)
+                    {
+                        return Ok(mk(ExprKind::Global(copy.clone()), ty.clone(), loc));
+                    }
+                }
                 match self.lookup(&name).cloned() {
                     Some(Sym::Local(id, ty)) => {
                         if id == u32::MAX {
@@ -1067,6 +1080,7 @@ impl Parser {
                         Ok(Expr::int(consteval::normalize(v as u64 as u128, &ty, &self.types), ty, loc))
                     }
                     Some(Sym::Typedef(..)) => err(loc, format!("unexpected type name '{name}'")),
+                    Some(Sym::Arg(e)) => Ok(Expr { loc, ..e }),
                     None => self.builtin(&name, loc),
                 }
             }
@@ -1412,7 +1426,7 @@ impl Parser {
                 self.expect("(")?;
                 let e = self.assign_expr()?;
                 self.expect(")")?;
-                return Ok(Expr::int(consteval::eval(&e, &self.types).is_some() as u128, INT, loc));
+                return Ok(self.constant_p(e, loc));
             }
             "__builtin_unreachable" | "__builtin_trap" | "__builtin_abort" => {
                 self.expect("(")?;
@@ -1489,6 +1503,9 @@ impl Parser {
             }
             _ => {}
         }
+        if let Some(e) = self.fortify_builtin(name, loc)? {
+            return Ok(e);
+        }
         if let Some(e) = self.computed_builtin(name, loc)? {
             return Ok(e);
         }
@@ -1505,17 +1522,8 @@ impl Parser {
         if let Some(base) = name.strip_prefix("__builtin_")
             && self.is("(")
         {
-            let ret = match base {
-                "memcpy" | "memmove" | "memset" => Some(Type::ptr(Type::Void)),
-                "memcmp" | "strcmp" | "strncmp" => Some(INT),
-                "strlen" => Some(self.size_type()),
-                _ => None,
-            };
-            if let Some(ret) = ret {
-                let f = Rc::new(FuncType { ret, params: vec![], variadic: false, prototyped: false });
-                let name: Rc<str> = base.into();
-                self.declare_function(&name, &name, f.clone(), loc)?;
-                return Ok(mk(ExprKind::Global(name), Type::Func(f), loc));
+            if let Some(e) = self.library_function(base, loc)? {
+                return Ok(e);
             }
             // The square roots, the roundings, `copysign`, `fmin` and
             // `fmax`, with their prototype of <math.h>: computed in place

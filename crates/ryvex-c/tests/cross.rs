@@ -68,6 +68,19 @@
 //! `libc/long_double.c`) are linked statically with its C library by the
 //! `ld` of its cross binutils.
 //!
+//! - `_FORTIFY_SOURCE=2` with the headers of glibc, at -O0, -O1 and -O2,
+//!   on x86-64, i686, RISC-V 64, ARMv7, LoongArch64, s390x and
+//!   PowerPC64 (little-endian), linked statically with the C library of
+//!   the target: `fortify/checks.c`, which calls the functions the headers
+//!   check within the sizes of their objects, prints what clang's program
+//!   prints (without the sockets where the C library has no headers of
+//!   Linux); `fortify/overflow.c`, which copies past an array of the frame
+//!   and past memory of `malloc`, stops with the message of the C library
+//!   (`*** buffer overflow detected ***`) where clang's does (from -O1
+//!   on), and prints where it does not (-O0, the checks are off there);
+//!   `fortify/object_size.c` prints the sizes of objects clang's prints
+//!   (`__builtin_object_size` and `__builtin_dynamic_object_size`).
+//!
 //! The tests are skipped, with a message, when the tools are missing.
 
 use ryvex_c::{Abi, Arch, Level, Options, Os, Target};
@@ -1989,5 +2002,103 @@ fn constructors_of_static_executables_on_aarch64_and_riscv64() {
 fn constructors_of_static_executables_on_the_other_targets() {
     for m in [LOONGARCH64, PPC64LE, MIPS64EL, MIPS64, S390X, PPC64, SPARC64, RISCV32, ARMV7] {
         constructors_of_static_executables(m);
+    }
+}
+
+/// What a program prints, its status and its error output, compiled with
+/// `_FORTIFY_SOURCE=2` and the defines given, by ryvex-c at a level with
+/// the headers of the C library of the target, or by clang (`None`) at the
+/// same level, and linked statically with that library.
+fn fortified_run(
+    m: Machine,
+    libc: &Libc,
+    path: &Path,
+    by_ryvex: bool,
+    level: Level,
+    defines: &[&str],
+) -> (String, bool, String) {
+    let name = path.file_stem().unwrap().to_str().unwrap();
+    let who = if by_ryvex { "ryvex" } else { "clang" };
+    let dir = TempDir::new(&format!("fortify-{}-{name}-{who}-{level:?}", m.name()));
+    let mut defines = defines.to_vec();
+    defines.push("_FORTIFY_SOURCE=2");
+    let program = dir.0.join("program");
+    let flag = match level {
+        Level::O0 => "-O0",
+        Level::O1 => "-O1",
+        Level::O2 => "-O2",
+    };
+    let mut link = Command::new(libc.clang);
+    link.args(&libc.flags).envs(libc.env.iter().map(|(k, v)| (k, v)));
+    if by_ryvex {
+        let mut options = m.options(level, &defines);
+        let include = cross_usr().join(m.triple).join("include");
+        if include.is_dir() {
+            options.system_include_dirs = Some(vec![include]);
+        }
+        let c = ryvex_c::compile_unit(path, &options).unwrap_or_else(|e| panic!("{name} for {}: {e}", m.name()));
+        let object = dir.0.join("program.o");
+        std::fs::write(&object, elf::write_object(&m.backend(&c.module)).unwrap()).unwrap();
+        link.arg(&object);
+    } else {
+        link.args(m.flags).args(["-std=gnu17", "-w", flag]).args(defines.iter().map(|d| format!("-D{d}"))).arg(path);
+    }
+    let built = link.args(["-o"]).arg(&program).output().unwrap();
+    assert!(built.status.success(), "{} {name} by {who}: {}", m.name(), String::from_utf8_lossy(&built.stderr));
+    let out = match m.qemu() {
+        Some(qemu) => Command::new(qemu).arg(&program).output().unwrap(),
+        None => Command::new(&program).output().unwrap(),
+    };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    (text(&out.stdout), out.status.success(), text(&out.stderr))
+}
+
+/// `_FORTIFY_SOURCE=2` with the headers and the C library of the target
+/// (see the module): what ryvex-c's programs do is what clang's do.
+fn fortified_with_glibc(m: Machine) {
+    let Some(clang) = m.tools() else { return };
+    let Some(libc) = m.libc(clang) else { return };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fortify");
+    let (checks, overflow) = (dir.join("checks.c"), dir.join("overflow.c"));
+    // The C libraries unpacked without the headers of Linux have no
+    // sockets.
+    let include = cross_usr().join(m.triple).join("include");
+    let without: &[&str] =
+        if include.is_dir() && !include.join("asm/socket.h").exists() { &["WITHOUT_SOCKETS"] } else { &[] };
+    let sizes = dir.join("object_size.c");
+    let mut stopped = 0;
+    for level in [Level::O0, Level::O1, Level::O2] {
+        let want = fortified_run(m, &libc, &sizes, false, level, &[]);
+        let got = fortified_run(m, &libc, &sizes, true, level, &[]);
+        assert!(got == want, "{} object sizes at {level:?}: {}", m.name(), difference(&got.0, &want.0));
+        let want = fortified_run(m, &libc, &checks, false, level, without);
+        let got = fortified_run(m, &libc, &checks, true, level, without);
+        assert!(want.1, "{} checks by clang at {level:?}: {}", m.name(), want.2);
+        assert!(got == want, "{} checks at {level:?}: {} {}", m.name(), got.2, difference(&got.0, &want.0));
+        for defines in [&["ON_STACK"][..], &[]] {
+            let want = fortified_run(m, &libc, &overflow, false, level, defines);
+            let got = fortified_run(m, &libc, &overflow, true, level, defines);
+            let what = format!("{} overflow {defines:?} at {level:?}", m.name());
+            assert_eq!(want.1, level == Level::O0, "{what}: clang's program: {}", want.2);
+            assert_eq!((got.0.as_str(), got.1), (want.0.as_str(), want.1), "{what}: {}", got.2);
+            if !got.1 {
+                assert!(got.2.contains("*** buffer overflow detected ***"), "{what}: {}", got.2);
+                stopped += 1;
+            }
+        }
+    }
+    eprintln!("{}: _FORTIFY_SOURCE=2 with glibc as clang's, {stopped} overflows stopped", m.name());
+}
+
+#[test]
+fn fortified_programs_with_glibc_on_x86_64_and_i686() {
+    fortified_with_glibc(X86_64);
+    fortified_with_glibc(I686);
+}
+
+#[test]
+fn fortified_programs_with_glibc_on_the_other_targets() {
+    for m in [RISCV64, ARMV7_GLIBC, LOONGARCH64, S390X, PPC64LE] {
+        fortified_with_glibc(m);
     }
 }

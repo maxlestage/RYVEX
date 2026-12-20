@@ -88,4 +88,45 @@ int fseeko(FILE *, long long, int);
 long long ftello(FILE *);
 long getline(char **restrict, size_t *restrict, FILE *restrict);
 
+/* _FORTIFY_SOURCE: the formats written to arrays checked against their
+   sizes, as the SDK has them (secure/_stdio.h). */
+/* What _FORTIFY_SOURCE asks, as the SDK has it (secure/_common.h): on by
+   default (level 2) when the unit is optimized, -D_FORTIFY_SOURCE=0 or
+   -U_FORTIFY_SOURCE turns it off; the builtins of the checking functions
+   (__builtin___memcpy_chk...) call those of libSystem (__memcpy_chk)
+   where the size of the object is known. In <string.h>, <strings.h> and
+   <stdio.h>. */
+#ifndef __RYVEX_FORTIFY_H
+#define __RYVEX_FORTIFY_H
+
+#if !defined(_FORTIFY_SOURCE) && defined(__OPTIMIZE__) && __OPTIMIZE__
+#define _FORTIFY_SOURCE 2
+#endif
+
+#undef _USE_FORTIFY_LEVEL
+#if defined(_FORTIFY_SOURCE) && _FORTIFY_SOURCE > 0
+#if _FORTIFY_SOURCE > 1
+#define _USE_FORTIFY_LEVEL 2
+#else
+#define _USE_FORTIFY_LEVEL 1
+#endif
+#else
+#define _USE_FORTIFY_LEVEL 0
+#endif
+
+#define __darwin_obsz0(object) __builtin_object_size(object, 0)
+#define __darwin_obsz(object) __builtin_object_size(object, _USE_FORTIFY_LEVEL > 1 ? 1 : 0)
+
+#endif
+#if _USE_FORTIFY_LEVEL > 0
+#undef sprintf
+#define sprintf(str, ...) __builtin___sprintf_chk(str, 0, __darwin_obsz(str), __VA_ARGS__)
+#undef snprintf
+#define snprintf(str, len, ...) __builtin___snprintf_chk(str, len, 0, __darwin_obsz(str), __VA_ARGS__)
+#undef vsprintf
+#define vsprintf(str, format, ap) __builtin___vsprintf_chk(str, 0, __darwin_obsz(str), format, ap)
+#undef vsnprintf
+#define vsnprintf(str, len, format, ap) __builtin___vsnprintf_chk(str, len, 0, __darwin_obsz(str), format, ap)
+#endif
+
 #endif

@@ -1886,7 +1886,12 @@ impl<'a> FnGen<'a> {
         // An array of variable length has a slot for its address.
         for l in &def.locals {
             let size = if l.ty.is_vla() { 8 } else { self.types.size(&l.ty) };
-            slots.push(Some(size.next_multiple_of(8).max(1)));
+            // An array has its own bytes only, which the size of the
+            // object (`__builtin_object_size`, [`crate::fortify`]) follows
+            // as clang's; the other objects a multiple of 8, where the
+            // calling conventions write whole registers.
+            let size = if l.ty.is_array() { size } else { size.next_multiple_of(8) };
+            slots.push(Some(size.max(1)));
         }
         // Where `va_list` is a pointer, the named parameters are received as
         // those of any function, and the variable arguments as words after

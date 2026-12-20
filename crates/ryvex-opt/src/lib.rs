@@ -7,7 +7,9 @@
 //! [`optimize`] chains them by [`Level`]:
 //!
 //! - `O0` changes nothing;
-//! - `O1` reads loads from read-only data as constants ([`constload`]), then
+//! - `O1` inlines the calls of the functions marked `alwaysinline`, as clang
+//!   does ([`inline::run_always`], then [`globaldce`] when it did), reads
+//!   loads from read-only data as constants ([`constload`]), then
 //!   runs the cheap function passes: [`simplify_cfg`], [`memops`], [`sroa`], [`mem2reg`],
 //!   [`fold`], [`narrow`] (the `i64` arithmetic of which only 32 bits are
 //!   read, in 32 bits), [`dce`];
@@ -549,6 +551,11 @@ fn optimize_module(m: &mut Module, level: Level, layout: DataLayout, jobs: usize
     match level {
         Level::O0 => {}
         Level::O1 => {
+            // The functions marked `alwaysinline` inlined, as clang does
+            // (the fortified functions of the C libraries).
+            if inline::run_always(m) {
+                globaldce::run(m);
+            }
             constload(m);
             let fs = &mut m.functions;
             let chosen: Vec<usize> =
@@ -708,6 +715,12 @@ fn run_plan(
                     let pass = |m: &mut Module| match *name {
                         "constload" => constload::run_for(m, layout.order),
                         "inline" => inline::run(m),
+                        "inline-always" => {
+                            inline::run_always(m) && {
+                                globaldce::run(m);
+                                true
+                            }
+                        }
                         _ => globaldce::run(m),
                     };
                     changed |= run_module_pass(m, name, pass, check);

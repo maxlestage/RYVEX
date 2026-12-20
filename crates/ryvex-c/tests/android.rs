@@ -44,7 +44,17 @@
 //!   build attributes of clang's; and the calls between the two sets
 //!   (`android/interworking.c`: `blx`, the veneers of ld.lld, pointers to
 //!   functions with bit 0, `qsort` of bionic), ryvex-c's code in one and
-//!   clang's in the other, each way, run under qemu-arm.
+//!   clang's in the other, each way, run under qemu-arm;
+//! - `_FORTIFY_SOURCE=2` with the headers of bionic (their overloads of
+//!   clang, `pass_object_size`, `enable_if`, `diagnose_if`), at the oldest
+//!   API level from 30 on the NDK has, on every architecture: `fortify/checks.c`, by
+//!   ryvex-c at -O0 and -O2, prints what it prints by the clang of the NDK
+//!   at the same level; `fortify/overflow.c` stops with bionic's message
+//!   (`FORTIFY: strcpy: prevented ...`) where clang's stops: past an array
+//!   of the frame at both levels, past memory of `malloc` at -O2, whose
+//!   size is known once optimized; and the calls the headers refuse (a
+//!   size larger than the object, `open` with `O_CREAT` and no mode...)
+//!   are refused with clang's message, those they accept compile.
 //!
 //! The tests are skipped, with a message, when no NDK is named (none of
 //! the three variables is set). When one is named but cannot be used (no
@@ -269,6 +279,26 @@ impl Android {
         let exe = dir.path(name);
         self.link(&inputs, &exe)?;
         self.run(&exe)
+    }
+
+    /// Links objects and runs the program: what it prints, whether it
+    /// succeeds, and what it writes to its error output.
+    fn run_objects_whole(&self, objects: &[&[u8]], dir: &TempDir, name: &str) -> (String, bool, String) {
+        let mut inputs = vec![];
+        for (i, o) in objects.iter().enumerate() {
+            let p = dir.path(&format!("{name}.{i}.o"));
+            std::fs::write(&p, o).unwrap();
+            inputs.push(p);
+        }
+        let exe = dir.path(name);
+        self.link(&inputs, &exe).unwrap();
+        let out = match self.qemu {
+            Some(q) => Command::new(q).arg(&exe).output(),
+            None => Command::new(&exe).output(),
+        }
+        .unwrap();
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        (text(&out.stdout), out.status.success(), text(&out.stderr))
     }
 
     fn run(&self, exe: &Path) -> Result<Outcome, String> {
@@ -1143,4 +1173,134 @@ fn the_stack_protector_of_armv7_android_is_clang_s() {
 #[test]
 fn the_stack_protector_of_i686_android_is_clang_s() {
     stack_protector(Arch::I686);
+}
+
+fn fortify_source(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fortify").join(name)
+}
+
+/// `_FORTIFY_SOURCE=2` with the headers of bionic: see the module.
+fn fortified(arch: Arch) {
+    let Some(a) = Android::find_at(arch, 30) else { return };
+    let dir = TempDir::new(&format!("fortify-{}", arch.name()));
+    let (checks, overflow) = (fortify_source("checks.c"), fortify_source("overflow.c"));
+    let mut stopped = 0;
+    for (level, flag) in [(Level::O0, "-O0"), (Level::O2, "-O2")] {
+        let defines = ["_FORTIFY_SOURCE=2"];
+        let theirs = a.by_clang_with(&checks, &defines, &[flag], &dir);
+        let want = a.run_objects_whole(&[&theirs], &dir, "checks-clang");
+        assert!(want.1, "{} checks by clang at {level:?}: {}", a.name(), want.2);
+        let ours = a.by_ryvex(&checks, level, &defines).unwrap();
+        let got = a.run_objects_whole(&[&ours], &dir, "checks-ryvex");
+        assert!(got == want, "{} checks at {level:?}: {} {}", a.name(), got.2, difference(&got.0, &want.0));
+        for stack in [true, false] {
+            let defines: &[&str] = if stack { &["_FORTIFY_SOURCE=2", "ON_STACK"] } else { &defines };
+            let what = format!("{} overflow {defines:?} at {level:?}", a.name());
+            let theirs = a.by_clang_with(&overflow, defines, &[flag], &dir);
+            let want = a.run_objects_whole(&[&theirs], &dir, "overflow-clang");
+            assert_eq!(want.1, !stack && level == Level::O0, "{what}: clang's program: {}", want.2);
+            let ours = a.by_ryvex(&overflow, level, defines).unwrap();
+            let got = a.run_objects_whole(&[&ours], &dir, "overflow-ryvex");
+            assert_eq!((got.0.as_str(), got.1), (want.0.as_str(), want.1), "{what}: {}", got.2);
+            if !got.1 {
+                assert!(got.2.contains("FORTIFY: strcpy: prevented"), "{what}: {}", got.2);
+                stopped += 1;
+            }
+        }
+    }
+    eprintln!("{}: _FORTIFY_SOURCE=2 as clang's, {stopped} overflows stopped", a.name());
+}
+
+#[test]
+fn fortified_programs_on_aarch64_android() {
+    fortified(Arch::Aarch64);
+}
+
+#[test]
+fn fortified_programs_on_x86_64_android() {
+    fortified(Arch::X86_64);
+}
+
+#[test]
+fn fortified_programs_on_riscv64_android() {
+    fortified(Arch::Riscv64);
+}
+
+#[test]
+fn fortified_programs_on_armv7_android() {
+    fortified(Arch::Armv7);
+}
+
+#[test]
+fn fortified_programs_on_i686_android() {
+    fortified(Arch::I686);
+}
+
+/// Calls the fortified headers of bionic refuse, and calls they accept:
+/// the body of a function with an array `b` of 4 bytes, an array `p` of
+/// one `struct pollfd`, a string `s` and a pointer `out`.
+const FORTIFIED_CALLS: &[&str] = &[
+    "sprintf(b, \"toolong\")",
+    "sprintf(b, \"ok\")",
+    "sprintf(b, \"%d\", 5)",
+    "open(s, O_CREAT)",
+    "open(s, O_RDONLY, 0644)",
+    "open(s, O_RDONLY, 0644, 1)",
+    "open(s, O_CREAT, 0644)",
+    "umask(01000)",
+    "umask(022)",
+    "realpath(s, b)",
+    "realpath(0, out)",
+    "realpath(s, 0)",
+    "strlcpy(b, s, 10)",
+    "strlcpy(b, s, 4)",
+    "strcat(b, \"toolong\")",
+    "strcpy(b, \"abc\")",
+    "stpcpy(b, \"abcd\")",
+    "fgets(b, 10, stdin)",
+    "fgets(b, 4, stdin)",
+    "read(0, b, 10)",
+    "read(0, b, 4)",
+    "poll(p, 2, 0)",
+    "poll(p, 1, 0)",
+    "memset(b, 0, 0)",
+    "memcpy(b, s, 10)",
+    "(&strlcpy)(b, s, 10)",
+];
+
+/// Each of [`FORTIFIED_CALLS`] with `_FORTIFY_SOURCE=2`: ryvex-c refuses it
+/// with the message of the clang of the NDK, or compiles it as clang does.
+#[test]
+fn fortified_calls_refused_as_clang_refuses_them() {
+    let Some(a) = Android::find_at(Arch::Aarch64, 30) else { return };
+    let dir = TempDir::new("fortify-calls");
+    let mut refused = 0;
+    for (i, call) in FORTIFIED_CALLS.iter().enumerate() {
+        let path = dir.path(&format!("call{i}.c"));
+        std::fs::write(
+            &path,
+            format!(
+                "#include <fcntl.h>\n#include <poll.h>\n#include <stdio.h>\n#include <stdlib.h>\n\
+                 #include <string.h>\n#include <sys/stat.h>\n#include <unistd.h>\n\
+                 int f(const char *s, char *out) {{\n  char b[4];\n  struct pollfd p[1];\n  {call};\n\
+                 return b[0] + p[0].fd + out[0];\n}}\n"
+            ),
+        )
+        .unwrap();
+        let out =
+            a.clang().args(["-std=gnu17", "-O2", "-D_FORTIFY_SOURCE=2", "-fsyntax-only"]).arg(&path).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let theirs = stderr.lines().find_map(|l| l.split_once("error: ").map(|(_, m)| m.to_string()));
+        assert_eq!(out.status.success(), theirs.is_none(), "{call}: {stderr}");
+        for level in [Level::O0, Level::O2] {
+            let ours = a.by_ryvex(&path, level, &["_FORTIFY_SOURCE=2"]);
+            match (&ours, &theirs) {
+                (Ok(_), None) => {}
+                (Err(e), Some(m)) => assert!(e.contains(&format!("error: {m}")), "{call}: {e}, clang: {m}"),
+                _ => panic!("{call} at {level:?}: ryvex-c {:?}, clang {theirs:?}", ours.err()),
+            }
+        }
+        refused += theirs.is_some() as usize;
+    }
+    eprintln!("{} calls, {refused} refused by both", FORTIFIED_CALLS.len());
 }

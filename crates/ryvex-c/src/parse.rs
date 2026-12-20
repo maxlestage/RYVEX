@@ -3,7 +3,8 @@
 //!
 //! The parser stops at the first error. GNU extensions the headers of the C
 //! library use are accepted: `__attribute__((...))` (`aligned`, `packed`,
-//! `noinline` and `always_inline` are followed, the others read and left),
+//! `noinline` and `always_inline` are followed, those of the fortified
+//! headers too, see [`fortify`]; the others read and left),
 //! `__asm__("name")` after a declarator (the name becomes the symbol),
 //! `__extension__`, `typeof`, statement expressions, `case a ... b:`, and
 //! some builtins. `#pragma pack` reaches the parser as a list of the places
@@ -16,6 +17,7 @@
 //! the functions return ([`Qualifiers`]).
 
 mod expr;
+mod fortify;
 
 use crate::ast::*;
 use crate::consteval;
@@ -23,6 +25,7 @@ use crate::diag::{Error, Loc, Result};
 use crate::lex::{Kind, Token};
 use crate::quad;
 use crate::types::*;
+use fortify::{FnExtra, Overload};
 use ryvex_codegen::{Arch, Os, Target};
 use ryvex_ir::{Inline, Linkage};
 use std::collections::{HashMap, HashSet};
@@ -172,6 +175,9 @@ enum Sym {
     /// A variable or function with static storage, by symbol.
     Global(Rc<str>, Type),
     Enum(i64, Type),
+    /// A parameter of a function in the condition of its `enable_if` or
+    /// `diagnose_if`, read again at a call: the argument of the call.
+    Arg(Expr),
 }
 
 #[derive(Clone, Debug)]
@@ -203,6 +209,9 @@ struct FnCtx {
     loops: u32,
     labels: HashSet<Rc<str>>,
     gotos: Vec<(Rc<str>, Loc)>,
+    /// The parameters with `pass_object_size(N)`: the local of the
+    /// parameter, that of the size its caller passes after it, and `N`.
+    sizes: Vec<(u32, u32, u8)>,
 }
 
 /// What the specifiers of a declaration say, besides the type.
@@ -215,13 +224,15 @@ struct Attrs {
     /// `_Thread_local` among the specifiers.
     thread_local: bool,
     /// `overloadable` (clang's overloading of C functions, which the
-    /// headers of bionic use): a declaration of a type other than that of
-    /// the one before is left out.
+    /// headers of bionic use): see [`fortify`].
     overloadable: bool,
     /// `__declspec(dllimport)`: defined in a library of Windows.
     dllimport: bool,
     /// `noinline` or `always_inline` among the attributes.
     hint: Inline,
+    /// `gnu_inline`: an `extern inline` definition is only there to be
+    /// inlined, never an external definition.
+    gnu_inline: bool,
     /// `visibility("hidden")` (or `"internal"`): `Some(true)`;
     /// `visibility("default")` (or `"protected"`): `Some(false)`.
     hidden: Option<bool>,
@@ -258,6 +269,7 @@ impl Attrs {
             overloadable: self.overloadable || more.overloadable,
             dllimport: self.dllimport || more.dllimport,
             hint: if more.hint == Inline::Auto { self.hint } else { more.hint },
+            gnu_inline: self.gnu_inline || more.gnu_inline,
             hidden: more.hidden.or(self.hidden),
             init: more.init.or(self.init),
             quals: self.quals,
@@ -274,6 +286,9 @@ struct Param {
     loc: Loc,
     volatile: bool,
     quals: Qualifiers,
+    /// `pass_object_size(N)` (or `pass_dynamic_object_size(N)`, with
+    /// `true`): the caller passes `__builtin_object_size(arg, N)` after it.
+    pos: Option<(u8, bool)>,
 }
 
 /// A declarator: the name, its place, the type, the qualifiers of the object
@@ -325,6 +340,22 @@ pub struct Parser {
     /// The depth of the lists of parameters being parsed: an array of
     /// variable length there is a pointer, its length not evaluated.
     in_params: u32,
+    /// The `pass_object_size` of the parameter being declared.
+    pos_attr: Option<(u8, bool)>,
+    /// What the attributes of the declaration being parsed say of a
+    /// function beyond [`Attrs`]: conditions, `unavailable`, `error`.
+    decl_extra: FnExtra,
+    /// The functions of a name that has overloads (`overloadable`, or
+    /// parameters with `pass_object_size`, or `enable_if`), by name.
+    overloads: HashMap<Rc<str>, Vec<Overload>>,
+    /// What the attributes say of the functions without overloads, by
+    /// symbol.
+    fn_extra: HashMap<Rc<str>, FnExtra>,
+    /// The local copies of the `extern inline` definitions with
+    /// `gnu_inline`, by the name of the function: what calls by that name
+    /// call (another name may have the same symbol: the one of the
+    /// library, as glibc's `__realpath_alias`).
+    gnu_copies: HashMap<Rc<str>, Rc<str>>,
 }
 
 /// A vector mode of GCC (`V4SF`, `__V16QI__`): the number of elements,
@@ -437,6 +468,11 @@ impl Parser {
             eof: Token::eof(Loc::default()),
             pending_sizes: vec![],
             in_params: 0,
+            pos_attr: None,
+            decl_extra: FnExtra::default(),
+            overloads: HashMap::new(),
+            fn_extra: HashMap::new(),
+            gnu_copies: HashMap::new(),
         };
         p.eof.loc = end;
         // The names GCC and clang give the 128-bit integers.
@@ -675,7 +711,9 @@ impl Parser {
     }
 
     fn external_decl(&mut self) -> Result<()> {
+        self.decl_extra = FnExtra::default();
         let (base, storage, attrs) = self.declspec()?;
+        let spec_extra = std::mem::take(&mut self.decl_extra);
         if self.eat(";") {
             return Ok(());
         }
@@ -683,6 +721,8 @@ impl Parser {
         loop {
             let mut d = self.declarator(base.clone(), attrs.quals)?;
             let (asm_name, more) = self.decl_suffix()?;
+            let mut extra = spec_extra.clone();
+            extra.merge(std::mem::take(&mut self.decl_extra));
             let attrs = attrs.with(more);
             let typedef_align = (storage == Storage::Typedef).then_some(attrs.align);
             d.ty = self.declared_type(d.ty, &more, typedef_align)?;
@@ -692,11 +732,13 @@ impl Parser {
             if storage == Storage::Typedef {
                 self.declare_typedef(name, (d.ty, d.quals), loc);
             } else if let Type::Func(f) = &d.ty
-                && attrs.overloadable
-                && self.another_overload(&name, f)
+                && self.is_overload(&attrs, &d.params, &extra)
             {
-                // `int ioctl(int, unsigned, ...)` of bionic beside
-                // `int ioctl(int, int, ...)`: the first one is kept.
+                let define = first && self.is("{");
+                let quals = d.quals.chain();
+                if self.overload_decl(&name, asm_name, (f, quals), d.params, storage, attrs, extra, define, loc)? {
+                    return Ok(());
+                }
             } else if let Type::Func(f) = &d.ty {
                 let sym = self.symbol_of(&name, asm_name);
                 self.declare_function(&name, &sym, f.clone(), loc)?;
@@ -711,10 +753,33 @@ impl Parser {
                 {
                     self.unit.inits.push(Structor { symbol: sym.clone(), fini, priority });
                 }
-                if !attrs.inline || storage == Storage::Extern {
+                if !extra.is_empty() {
+                    extra.names = d.params.iter().map(|p| p.name.clone()).collect();
+                    self.fn_extra.entry(sym.clone()).or_default().merge(extra);
+                }
+                // `extern inline` with `gnu_inline` is never the external
+                // definition; `inline` alone with it always is (GNU C89).
+                let gnu_copy = attrs.gnu_inline && attrs.inline && storage == Storage::Extern;
+                if (!attrs.inline || storage == Storage::Extern || attrs.gnu_inline) && !gnu_copy {
                     self.external_decls.insert(sym.clone());
                 }
                 let knr = !f.prototyped && !d.params.is_empty() && d.params.iter().all(|p| p.ty.is_void());
+                if first && gnu_copy && self.is("{") {
+                    // Called by its name, the local copy, which is only
+                    // there to be inlined; elsewhere the external one.
+                    let copy: Rc<str> = format!("{sym}.inline").into();
+                    self.hints.insert(copy.clone(), attrs.hint);
+                    self.gnu_copies.insert(name.clone(), copy.clone());
+                    return self.function_def(
+                        name,
+                        copy,
+                        (f.clone(), d.quals.chain()),
+                        d.params,
+                        Storage::Static,
+                        loc,
+                        false,
+                    );
+                }
                 if first && (self.is("{") || knr) {
                     let (f, params) = if knr { self.knr_params(f, d.params)? } else { (f.clone(), d.params) };
                     // An inline definition with no declaration that is not
@@ -725,7 +790,7 @@ impl Parser {
                     } else {
                         storage
                     };
-                    return self.function_def(name, sym, (f, d.quals.chain()), params, storage, loc);
+                    return self.function_def(name, sym, (f, d.quals.chain()), params, storage, loc, true);
                 }
                 if storage == Storage::Static {
                     self.static_functions_insert(&sym);
@@ -763,13 +828,6 @@ impl Parser {
 
     fn is_static_function(&self, sym: &str) -> bool {
         self.static_funcs.contains(sym)
-    }
-
-    /// Whether a function of this name is declared with another type: an
-    /// overload of clang's (`overloadable`), which RYVEX does not have.
-    fn another_overload(&self, name: &str, f: &Rc<FuncType>) -> bool {
-        matches!(self.scopes[0].syms.get(name), Some(Sym::Global(_, Type::Func(old)))
-            if !self.types.compatible(&Type::Func(old.clone()), &Type::Func(f.clone())))
     }
 
     /// Declares a function at file scope (or with `extern` in a block).
@@ -904,7 +962,7 @@ impl Parser {
                         None => return err(e.loc, format!("the priority of {name} is an integer from 0 to 65535")),
                     }
                     self.expect(")")?;
-                } else {
+                } else if !self.fortify_attribute(&name)? {
                     self.skip_parens()?;
                 }
             } else if name == "constructor" || name == "destructor" {
@@ -921,6 +979,10 @@ impl Parser {
                 attrs.hint = Inline::Never;
             } else if name == "always_inline" && attrs.hint == Inline::Auto {
                 attrs.hint = Inline::Always;
+            } else if name == "gnu_inline" {
+                attrs.gnu_inline = true;
+            } else if name == "unavailable" {
+                self.decl_extra.unavailable = Some(String::new());
             }
         }
         self.expect(")")?;
@@ -1676,6 +1738,7 @@ impl Parser {
                     loc: ploc,
                     volatile: false,
                     quals: Qualifiers::default(),
+                    pos: None,
                 });
                 if !self.eat(",") {
                     break;
@@ -1708,6 +1771,7 @@ impl Parser {
                     break;
                 }
                 let ploc = self.loc();
+                self.pos_attr = None;
                 let (base, _, pattrs) = self.declspec()?;
                 let mut d = self.declarator(base, pattrs.quals)?;
                 // Attributes after the declarator of a parameter, as
@@ -1741,7 +1805,8 @@ impl Parser {
                 if let Some(n) = &name {
                     self.declare(n.clone(), Sym::Local(u32::MAX, ty.clone()));
                 }
-                list.push(Param { name, ty, loc: ploc, volatile, quals });
+                let pos = self.pos_attr.take();
+                list.push(Param { name, ty, loc: ploc, volatile, quals, pos });
                 if !self.eat(",") {
                     break;
                 }
@@ -1927,6 +1992,7 @@ impl Parser {
         params: Vec<Param>,
         storage: Storage,
         loc: Loc,
+        bind: bool,
     ) -> Result<()> {
         if self.unit.functions.iter().any(|d| d.name == sym) {
             return err(loc, format!("redefinition of '{name}'"));
@@ -1936,7 +2002,11 @@ impl Parser {
         // The definition decides the parameters.
         let ty = if f.prototyped { f.clone() } else { ty };
         self.unit.func_types.insert(sym.clone(), ty.clone());
-        self.scopes[0].syms.insert(name.clone(), Sym::Global(sym.clone(), Type::Func(ty.clone())));
+        // An overload, or the local copy of an `extern inline` definition
+        // (`gnu_inline`), is not what the name stands for.
+        if bind {
+            self.scopes[0].syms.insert(name.clone(), Sym::Global(sym.clone(), Type::Func(ty.clone())));
+        }
         if !self.types.is_complete(&f.ret) && !f.ret.is_void() {
             return err(loc, format!("'{name}' returns an incomplete type"));
         }
@@ -1950,10 +2020,11 @@ impl Parser {
             loops: 0,
             labels: HashSet::new(),
             gotos: vec![],
+            sizes: vec![],
         });
         self.scopes.push(Scope::default());
         let mut ids = vec![];
-        for Param { name: pname, ty: pty, loc: ploc, volatile, quals } in params {
+        for Param { name: pname, ty: pty, loc: ploc, volatile, quals, pos } in params {
             if !self.types.is_complete(&pty) {
                 return err(ploc, format!("parameter of incomplete type '{}'", self.types.name(&pty)));
             }
@@ -1964,6 +2035,12 @@ impl Parser {
                 self.declare(pname, Sym::Local(id, pty));
             }
             ids.push(id);
+            // The size of the object the caller passes after it.
+            if let Some((n, _)) = pos {
+                let hidden = self.add_local("".into(), self.size_type(), 1, false, ploc);
+                self.fctx().sizes.push((id, hidden, n));
+                ids.push(hidden);
+            }
         }
         let body = self.compound_stmt()?;
         self.scopes.pop();

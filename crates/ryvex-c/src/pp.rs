@@ -111,6 +111,16 @@ const COMPAT_HEADERS: &[(&str, &str)] = &[
     ("gnu/stubs.h", include_str!("../include/compat/stubs.h")),
 ];
 
+/// The headers RYVEX puts in front of those of the GNU C library, for
+/// what they only give GCC and clang: the checks of `_FORTIFY_SOURCE`
+/// (see `include/glibc/cdefs.h`).
+const GLIBC_HEADERS: &[(&str, &str)] = &[
+    ("sys/cdefs.h", include_str!("../include/glibc/cdefs.h")),
+    ("string.h", include_str!("../include/glibc/string.h")),
+    ("strings.h", include_str!("../include/glibc/strings.h")),
+    ("sys/select.h", include_str!("../include/glibc/select.h")),
+];
+
 #[derive(Clone)]
 enum Macro {
     Object(Rc<Vec<Token>>),
@@ -142,6 +152,8 @@ enum SearchDir {
     /// The headers of the C library RYVEX has for the system
     /// ([`libc_headers`]).
     Libc,
+    /// The [`GLIBC_HEADERS`].
+    Glibc,
 }
 
 /// A file being read.
@@ -1184,6 +1196,11 @@ impl Preprocessor {
         if foreign {
             search.push(SearchDir::Compat);
         }
+        // Linux but Android: the C library is glibc (or another, which the
+        // headers of RYVEX leave alone).
+        if opts.os == Os::Linux && !opts.target().is_android() && !system.is_empty() {
+            search.push(SearchDir::Glibc);
+        }
         search.extend(system.into_iter().map(SearchDir::Path));
         search.extend(opts.after_dirs.iter().cloned().map(SearchDir::Path));
         let mut pp = Preprocessor {
@@ -1268,6 +1285,11 @@ impl Preprocessor {
     pub fn run(&mut self, name: &str, path: Option<PathBuf>, text: Rc<str>, opts: &Options) -> Result<Vec<Token>> {
         let main = self.map.add(name.to_string(), path, text.clone());
         let mut builtin = predefined(opts.target());
+        // As clang has it, from -O1 on: the headers of glibc check
+        // `_FORTIFY_SOURCE` only then, those of RYVEX for macOS turn it on.
+        if opts.opt != ryvex_opt::Level::O0 {
+            builtin.push_str("#define __OPTIMIZE__ 1\n");
+        }
         for (k, v) in &opts.defines {
             builtin.push_str(&format!("#define {k} {}\n", v.as_deref().unwrap_or("1")));
         }
@@ -1913,6 +1935,11 @@ impl Preprocessor {
                         return Some((None, Some(i), format!("<ryvex-libc>/{name}")));
                     }
                 }
+                SearchDir::Glibc => {
+                    if GLIBC_HEADERS.iter().any(|h| h.0 == name) {
+                        return Some((None, Some(i), format!("<ryvex-glibc>/{name}")));
+                    }
+                }
                 SearchDir::Path(d) => {
                     let p = d.join(name);
                     if p.is_file() {
@@ -1957,6 +1984,7 @@ impl Preprocessor {
                 let table = match dir.map(|i| &self.search[i]) {
                     Some(SearchDir::Compat) => COMPAT_HEADERS,
                     Some(SearchDir::Libc) => self.libc,
+                    Some(SearchDir::Glibc) => GLIBC_HEADERS,
                     _ => BUILTIN_HEADERS,
                 };
                 table.iter().find(|h| h.0 == name).expect("found").1.into()

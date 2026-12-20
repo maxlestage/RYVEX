@@ -62,6 +62,20 @@ const MAX_PER_CALLER: usize = 200;
 
 /// Runs the pass on a module. Returns whether it changed.
 pub fn run(m: &mut Module) -> bool {
+    run_with(m, false)
+}
+
+/// Inlines only the calls of the functions marked `alwaysinline`, as
+/// clang does at every level (what `-O1` runs). Returns whether it
+/// changed.
+pub fn run_always(m: &mut Module) -> bool {
+    if !m.functions.iter().any(|f| f.inline == Inline::Always && !f.blocks.is_empty()) {
+        return false;
+    }
+    run_with(m, true)
+}
+
+fn run_with(m: &mut Module, always_only: bool) -> bool {
     let index: HashMap<String, usize> = m.functions.iter().enumerate().map(|(i, f)| (f.name.clone(), i)).collect();
     let n = m.functions.len();
     let mut callees: Vec<Vec<usize>> = vec![vec![]; n];
@@ -112,7 +126,8 @@ pub fn run(m: &mut Module) -> bool {
         }
         let mut count = 0;
         while count < MAX_PER_CALLER {
-            let Some((b, at, j, in_loop)) = find_site(m, &index, i, &recursive, &calls, &address_taken, &facts) else {
+            let graph = Graph { recursive: &recursive, calls: &calls, address_taken: &address_taken, always_only };
+            let Some((b, at, j, in_loop)) = find_site(m, &index, i, &graph, &facts) else {
                 break;
             };
             let callee = m.functions[j].clone();
@@ -267,15 +282,24 @@ fn slot_bytes(f: &Function) -> u32 {
 /// A call of function `i` to inline: (block, index in it, callee, whether the
 /// block is in a loop, told only when the callee has slots: it is `false`
 /// otherwise, which [`inline_call`] does not read then).
+/// What the search for call sites reads of the calls of the module: the
+/// functions that are recursive, how often each is called, whose address
+/// is taken, and whether only those marked `alwaysinline` are inlined.
+struct Graph<'a> {
+    recursive: &'a [bool],
+    calls: &'a [usize],
+    address_taken: &'a [bool],
+    always_only: bool,
+}
+
 fn find_site(
     m: &Module,
     index: &HashMap<String, usize>,
     i: usize,
-    recursive: &[bool],
-    calls: &[usize],
-    address_taken: &[bool],
+    graph: &Graph,
     facts: &[Facts],
 ) -> Option<(Block, usize, usize, bool)> {
+    let Graph { recursive, calls, address_taken, always_only } = *graph;
     let f = &m.functions[i];
     let size = facts[i].size;
     if size >= CALLER_LIMIT {
@@ -308,7 +332,11 @@ fn find_site(
             return None;
         }
         let once = calls[j] == 1 && g.linkage == Linkage::Local && !address_taken[j];
-        let wanted = facts[j].size <= SMALL || once || g.inline == Inline::Always;
+        let wanted = if always_only {
+            g.inline == Inline::Always
+        } else {
+            facts[j].size <= SMALL || once || g.inline == Inline::Always
+        };
         (wanted && size + facts[j].size <= CALLER_LIMIT).then_some(j)
     };
     // Most searches find nothing: they are told so without the graph.
