@@ -12,7 +12,9 @@
 //!    itself (written, then read; overwritten by a call);
 //! 4. scans the intervals by start, giving each a free register whose ranges do
 //!    not meet it, preferably the one of the other side of a move (or of a
-//!    move after it, through a register that has none yet); when none is
+//!    move after it, through a register that has none yet; or, for the
+//!    copy before an operation whose operands may be swapped, the register
+//!    of the operand that dies there, see [`MachInst::commutes`]); when none is
 //!    free, the interval that is cheapest to keep in memory goes there: the one
 //!    with the fewest reads and writes for its length, those in loops counting
 //!    ten times more per level of nesting (a value carried around a loop and
@@ -134,6 +136,16 @@ pub trait MachInst: Clone + Debug {
     /// that may read the flags: it must keep them). `None` by default.
     fn remat(&self) -> Option<Self> {
         None
+    }
+    /// Whether the instruction is an operation of two addresses whose
+    /// operands may be swapped: it reads and writes one register
+    /// ([`Access::UseDef`]), reads one other ([`Access::Use`]), and
+    /// `d = d op s` is `d = s op d` (`add`, `addsd`, `mulsd`). Right after
+    /// the copy of its first operand (`d = a; d = d op b`), the copy may
+    /// then read the operand that dies there, whose register `d` takes.
+    /// False by default.
+    fn commutes(&self) -> bool {
+        false
     }
 }
 
@@ -380,6 +392,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             }
         }
     }
+    let swaps = commute(code, &block_start, &live_out);
     let depth = loop_depth(&code.blocks);
     // How much each virtual register is read and written, by loop depth.
     let mut weight = vec![0f64; nv];
@@ -442,7 +455,7 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
             }
         }
     }
-    let ranges = live_ranges(code, &block_start, &live_out);
+    let mut ranges = live_ranges(code, &block_start, &live_out);
     let mut intervals: Vec<Interval> = (0..nv)
         .filter(|&v| !ranges[v].is_empty())
         .map(|v| Interval { vreg: v, start: ranges[v][0].0, end: ranges[v][ranges[v].len() - 1].1 })
@@ -476,14 +489,13 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     // in order.
     let share = info.share_slots();
     let mut groups: Vec<(u32, u32, Ranges)> = vec![];
-    let ranges_of = &ranges;
-    let mut to_memory = |v: usize, home: &mut Vec<Home>| {
+    let mut to_memory = |v: usize, ranges: &[Ranges], home: &mut Vec<Home>| {
         if remat[v].is_some() {
             home[v] = Home::Remat;
             return;
         }
         spilled += 1;
-        let (n, mine) = (classes[v].slots(), &ranges_of[v]);
+        let (n, mine) = (classes[v].slots(), &ranges[v]);
         if share && let Some(g) = groups.iter_mut().find(|g| g.1 == n && !meets(&g.2, mine)) {
             home[v] = Home::Slot(g.0);
             g.2 = merged(&g.2, mine);
@@ -496,11 +508,25 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
         }
         slots += n;
     };
+    // The swaps made (see [`Swap`]), by the register written.
+    let mut swapped: Vec<usize> = vec![];
     for cur in intervals {
         for h in held.iter_mut() {
             h.retain(|a| a.end >= cur.start);
         }
         let class = code.classes[cur.vreg];
+        // The register of `b` of a swap, free once `b` dies at the copy.
+        let swap = swaps[cur.vreg].and_then(|w| {
+            let Home::Reg(p) = home[w.other] else { return None };
+            let rest = cut(&ranges[w.other], w.read);
+            let mine = &ranges[cur.vreg][..];
+            let free = info.allocatable(class).contains(&p)
+                && !meets_fixed(p, mine)
+                && held[p as usize]
+                    .iter()
+                    .all(|a| !meets(if a.vreg == w.other { &rest } else { &ranges[a.vreg] }, mine));
+            free.then_some((p, w, rest))
+        });
         let mine = &ranges[cur.vreg][..];
         let free = |p: u8, held: &[Vec<Interval>]| {
             !meets_fixed(p, mine) && held[p as usize].iter().all(|a| !meets(&ranges[a.vreg], mine))
@@ -520,11 +546,22 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                 wanted.extend(hints[h].iter().filter(|&&g| g != cur.vreg).filter_map(|&g| reg(g)));
             }
         }
-        let choice = wanted
-            .into_iter()
-            .filter(|p| info.allocatable(class).contains(p))
-            .find(|&p| free(p, &held))
-            .or_else(|| info.allocatable(class).iter().copied().find(|&p| free(p, &held)));
+        let choice = wanted.into_iter().filter(|p| info.allocatable(class).contains(p)).find(|&p| free(p, &held));
+        // The copy before an operation whose operands may be swapped then
+        // reads the operand that dies there, in the register it frees.
+        if choice.is_none()
+            && let Some((p, w, rest)) = swap
+        {
+            if let Some(a) = held[p as usize].iter_mut().find(|a| a.vreg == w.other) {
+                a.end = rest.last().map_or(a.end, |r| r.1);
+            }
+            ranges[w.other] = rest;
+            swapped.push(cur.vreg);
+            home[cur.vreg] = Home::Reg(p);
+            held[p as usize].push(cur);
+            continue;
+        }
+        let choice = choice.or_else(|| info.allocatable(class).iter().copied().find(|&p| free(p, &held)));
         if let Some(p) = choice {
             home[cur.vreg] = Home::Reg(p);
             held[p as usize].push(cur);
@@ -554,13 +591,29 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
                     held[p as usize].drain(..).partition(|a| meets(&ranges[a.vreg], mine));
                 held[p as usize] = kept;
                 for a in out {
-                    to_memory(a.vreg, &mut home);
+                    to_memory(a.vreg, &ranges, &mut home);
                 }
                 home[cur.vreg] = Home::Reg(p);
                 held[p as usize].push(cur);
             }
-            None => to_memory(cur.vreg, &mut home),
+            None => to_memory(cur.vreg, &ranges, &mut home),
         }
+    }
+    for d in swapped {
+        let w = swaps[d].expect("a swap");
+        let (copy, op) = code.blocks[w.block].insts.split_at_mut(w.at);
+        let copy = copy.last_mut().expect("a copy before");
+        let (_, a) = copy.as_move().expect("a copy");
+        let b = Reg::virt(w.other as u32);
+        let replace = |inst: &mut R::Inst, from: Reg, to: Reg| {
+            inst.regs(&mut |r, acc| {
+                if acc == Access::Use && *r == from {
+                    *r = to
+                }
+            })
+        };
+        replace(copy, a, b);
+        replace(&mut op[0], b, a);
     }
 
     let mut homes = crate::srcmap::active().then(|| Homes {
@@ -836,6 +889,104 @@ pub fn allocate<R: RegInfo>(info: &R, code: &mut VCode<R::Inst>) -> Allocation {
     Allocation { written, spill_slots: slots, spilled, homes }
 }
 
+/// An operation of two addresses whose operands may be swapped
+/// ([`MachInst::commutes`]), right after the copy of its first operand:
+/// `d = a; d = d op b`, where `a` lives on and `b` dies. If `d` cannot have
+/// the register of `a` (which it overlaps), it may have that of `b`, the
+/// copy then reading `b` and the operation `a`: `b` then dies at the copy.
+#[derive(Clone, Copy)]
+struct Swap {
+    /// `b`.
+    other: usize,
+    block: usize,
+    /// The index of the operation in its block.
+    at: usize,
+    /// The position where the operation reads.
+    read: u32,
+}
+
+/// The operations of two addresses whose operands may be swapped
+/// ([`MachInst::commutes`]) right after the copy of their first operand
+/// (`d = a; d = d op b`): when `b` is `a`, the operation reads `d` instead
+/// (`d = a; d = d op d`), so that `a` may die at the copy; when `a` lives on
+/// and `b` dies there, the swap the allocator may make, by `d`. The values
+/// live at the start and at the end of each block stay the same.
+fn commute<I: MachInst>(code: &mut VCode<I>, block_start: &[u32], live_out: &[Vec<u64>]) -> Vec<Option<Swap>> {
+    let bit = |live: &[u64], r: Reg| live[r.vindex() / 64] & (1 << (r.vindex() % 64)) != 0;
+    let classes = &code.classes;
+    let mut swaps: Vec<Option<Swap>> = vec![None; classes.len()];
+    // Registers written by more than one such copy get none.
+    let mut twice = vec![false; classes.len()];
+    for (bi, b) in code.blocks.iter_mut().enumerate() {
+        // The values live after the instruction at hand, from the end.
+        let mut live = live_out[bi].clone();
+        for i in (0..b.insts.len()).rev() {
+            if i > 0
+                && b.insts[i].commutes()
+                && let Some((d, a)) = b.insts[i - 1].as_move()
+                && d.is_virt()
+                && a.is_virt()
+                && d != a
+            {
+                let (mut dst, mut src, mut other) = (vec![], vec![], false);
+                b.insts[i].clone().regs(&mut |r, acc| match acc {
+                    Access::UseDef => dst.push(*r),
+                    Access::Use => src.push(*r),
+                    Access::Def => other = true,
+                });
+                if let ([t], [s], false) = (&dst[..], &src[..], other)
+                    && *t == d
+                    && s.is_virt()
+                    && *s != d
+                    && classes[s.vindex()].bank() == classes[a.vindex()].bank()
+                {
+                    if *s == a {
+                        b.insts[i].regs(&mut |r, acc| {
+                            if acc == Access::Use && *r == a {
+                                *r = d
+                            }
+                        });
+                    } else if bit(&live, a) && !bit(&live, *s) {
+                        let read = 2 * (block_start[bi] + i as u32);
+                        let v = d.vindex();
+                        twice[v] |= swaps[v].is_some();
+                        swaps[v] = Some(Swap { other: s.vindex(), block: bi, at: i, read });
+                    }
+                }
+            }
+            let (mut uses, mut defs) = (vec![], vec![]);
+            b.insts[i].regs(&mut |r, acc| {
+                if r.is_virt() {
+                    if acc != Access::Use {
+                        defs.push(r.vindex());
+                    }
+                    if acc != Access::Def {
+                        uses.push(r.vindex());
+                    }
+                }
+            });
+            for v in defs {
+                live[v / 64] &= !(1 << (v % 64));
+            }
+            for v in uses {
+                live[v / 64] |= 1 << (v % 64);
+            }
+        }
+    }
+    for (s, t) in swaps.iter_mut().zip(twice) {
+        if t {
+            *s = None;
+        }
+    }
+    swaps
+}
+
+/// The ranges of `b` of a [`Swap`] once made: it dies at the copy, two
+/// positions before the operation it no longer reads.
+fn cut(ranges: &[(u32, u32)], read: u32) -> Vec<(u32, u32)> {
+    ranges.iter().map(|&(s, e)| if e == read { (s, read - 2) } else { (s, e) }).collect()
+}
+
 /// Whether two lists of ranges (in order, each inclusive) have a position
 /// in common.
 fn meets(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
@@ -1021,6 +1172,8 @@ mod tests {
         Def(Reg),
         Use(Reg),
         Mov(Reg, Reg),
+        /// `Add(dst, src)`: `dst += src`, of two addresses.
+        Add(Reg, Reg),
         Call,
         Spill(u8, u32),
         Reload(u8, u32),
@@ -1048,8 +1201,15 @@ mod tests {
                     f(s, Access::Use);
                     f(d, Access::Def)
                 }
+                T::Add(d, s) => {
+                    f(s, Access::Use);
+                    f(d, Access::UseDef)
+                }
                 _ => {}
             }
+        }
+        fn commutes(&self) -> bool {
+            matches!(self, T::Add(..))
         }
         fn as_move(&self) -> Option<(Reg, Reg)> {
             match self {
@@ -1149,6 +1309,40 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_before_a_commutative_operation_reads_the_operand_that_dies() {
+        let v = Reg::virt;
+        // v0 lives on, v1 dies at the addition: v2 = v1 + v0 instead of
+        // v2 = v0 + v1, in the register of v1, without a copy.
+        let insts =
+            vec![T::Def(v(0)), T::Def(v(1)), T::Mov(v(2), v(0)), T::Add(v(2), v(1)), T::Use(v(2)), T::Use(v(0))];
+        let mut c = code(insts, 3);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want);
+        let [T::Def(a), T::Def(b), T::Add(d, s), T::Use(_), T::Use(_)] = c.blocks[0].insts[..] else {
+            panic!("{:?}", c.blocks[0].insts)
+        };
+        assert_eq!((d, s), (b, a));
+        // Both live on: the copy stays.
+        let insts =
+            vec![T::Def(v(0)), T::Def(v(1)), T::Mov(v(2), v(0)), T::Add(v(2), v(1)), T::Use(v(1)), T::Use(v(0))];
+        let mut c = code(insts, 3);
+        allocate(&Toy, &mut c);
+        assert!(c.blocks[0].insts.iter().any(|i| matches!(i, T::Mov(..))), "{:?}", c.blocks[0].insts);
+    }
+
+    #[test]
+    fn a_value_added_to_itself_dies_at_its_copy() {
+        let v = Reg::virt;
+        let mut c = code(vec![T::Def(v(0)), T::Mov(v(1), v(0)), T::Add(v(1), v(0)), T::Use(v(1))], 2);
+        let want = run(&c, &[0], true);
+        allocate(&Toy, &mut c);
+        assert_eq!(run(&c, &[0], false), want);
+        let [T::Def(a), T::Add(d, s), T::Use(_)] = c.blocks[0].insts[..] else { panic!("{:?}", c.blocks[0].insts) };
+        assert_eq!((d, s), (a, a));
+    }
+
+    #[test]
     fn copies_from_and_to_memory_are_reloads_and_spills() {
         let v = Reg::virt;
         let p = Reg::phys;
@@ -1226,6 +1420,10 @@ mod tests {
                     T::Use(u) => seen.push(get(&regs, u)),
                     T::Mov(d, s) => {
                         let x = get(&regs, s);
+                        regs.insert(key(d), x);
+                    }
+                    T::Add(d, s) => {
+                        let x = get(&regs, d).wrapping_add(get(&regs, s));
                         regs.insert(key(d), x);
                     }
                     T::Call if !vregs => {
@@ -1329,13 +1527,18 @@ mod tests {
             let mut blocks = vec![VBlock { insts: entry, succs: vec![1 % (nb + 1)], marks: vec![] }];
             for b in 1..=nb {
                 let insts = (0..next(8))
-                    .map(|_| match next(11) {
-                        0..=2 => T::Op(v(next(nv)), v(next(nv + nc)), v(next(nv + nc))),
-                        10 => T::Op3(v(next(nv)), v(next(nv + nc)), v(next(nv + nc)), v(next(nv + nc))),
-                        3..=4 => T::Mov(v(next(nv)), v(next(nv + nc))),
-                        5 => T::Def(v(next(nv))),
-                        6 => T::Call,
-                        _ => T::Use(v(next(nv + nc))),
+                    .flat_map(|_| match next(12) {
+                        0..=2 => vec![T::Op(v(next(nv)), v(next(nv + nc)), v(next(nv + nc)))],
+                        10 => vec![T::Op3(v(next(nv)), v(next(nv + nc)), v(next(nv + nc)), v(next(nv + nc)))],
+                        // A copy then an addition to it, of anything.
+                        11 => {
+                            let d = v(next(nv));
+                            vec![T::Mov(d, v(next(nv + nc))), T::Add(d, v(next(nv + nc)))]
+                        }
+                        3..=4 => vec![T::Mov(v(next(nv)), v(next(nv + nc)))],
+                        5 => vec![T::Def(v(next(nv)))],
+                        6 => vec![T::Call],
+                        _ => vec![T::Use(v(next(nv + nc)))],
                     })
                     .collect();
                 let succs = if b == nb { vec![] } else { vec![1 + next(nb), b + 1] };

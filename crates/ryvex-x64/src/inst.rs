@@ -1385,6 +1385,20 @@ impl MachInst for Inst {
         }
     }
 
+    /// `addsd`, `mulsd`, and `add`, `and`, `or`, `xor`, `imul` of 32 or 64
+    /// bits (the flags do not depend on the order either): the copy before
+    /// one reads the operand that dies there.
+    fn commutes(&self) -> bool {
+        match self {
+            Inst::FAlu { op, .. } => matches!(op, FOp::Add | FOp::Mul),
+            Inst::Alu { op, s, .. } => {
+                matches!(op, Alu::Add | Alu::And | Alu::Or | Alu::Xor) && matches!(s, Size::D | Size::Q)
+            }
+            Inst::Imul { s, .. } => matches!(s, Size::D | Size::Q),
+            _ => false,
+        }
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { clobbers, .. } | Inst::CallReg { clobbers, .. } => *clobbers,

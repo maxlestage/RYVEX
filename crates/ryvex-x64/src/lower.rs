@@ -1786,9 +1786,10 @@ impl Lower<'_> {
         // second: for an integer operation that does not care about order,
         // the constant goes second (as an immediate), and the variable of a
         // loop that this computes the next value of goes first, so that the
-        // copy, and the one back to the variable, are of a register to itself.
+        // copy, and the one back to the variable, are of a register to itself
+        // (an addition or a product of floats too).
         let (a, b) = match op {
-            BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul
+            BinOp::Add | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::Mul | BinOp::FAdd | BinOp::FMul
                 if self.imm(b, s).is_none()
                     && (self.imm(a, s).is_some() || self.carries(b, v) && !self.carries(a, v)) =>
             {

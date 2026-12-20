@@ -594,6 +594,18 @@ impl MachInst for Inst {
         matches!(self, Inst::MovImm { .. }).then(|| self.clone())
     }
 
+    /// `addsd`, `mulsd`, and `add`, `and`, `or`, `xor`, `imul` (the flags
+    /// do not depend on the order either): the copy before one reads the
+    /// operand that dies there.
+    fn commutes(&self) -> bool {
+        match self {
+            Inst::FAlu { op, .. } => matches!(op, FOp::Add | FOp::Mul),
+            Inst::Alu { op, .. } => matches!(op, Alu::Add | Alu::And | Alu::Or | Alu::Xor),
+            Inst::Imul { .. } => true,
+            _ => false,
+        }
+    }
+
     fn clobbers(&self) -> u128 {
         match self {
             Inst::CallSym { .. } | Inst::CallReg { .. } => CALLER_SAVED,
