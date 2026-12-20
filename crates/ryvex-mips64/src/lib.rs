@@ -204,6 +204,8 @@ fn compile(
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
+    // `madd.d` of MIPS64 Release 2 rounds the product: `fma` is called.
+    let f = &*ryvex_codegen::fma::expand(f, &|_| false);
     if f.uses_swift() {
         return Err(ryvex_codegen::Error(format!(
             "@{}: the Swift convention is compiled for x86-64 only, not for MIPS64",

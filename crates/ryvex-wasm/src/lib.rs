@@ -347,6 +347,11 @@ fn prepare(m: &Module) -> Result<Module> {
         if let std::borrow::Cow::Owned(g) = ryvex_codegen::rounding::expand(f, &|op, _| op != ryvex_ir::UnOp::FRound) {
             *f = g;
         }
+        // WebAssembly has no fused multiplication-addition: `fma` is
+        // called.
+        if let std::borrow::Cow::Owned(g) = ryvex_codegen::fma::expand(f, &|_| false) {
+            *f = g;
+        }
     }
     Ok(module)
 }

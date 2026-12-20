@@ -133,6 +133,7 @@ fn compile_function_unwind(
     };
     let f = &*ryvex_codegen::prepare::expand_vectors(f, &lower::native);
     let f = &*ryvex_codegen::rounding::expand(f, &lower::native_rounding);
+    let f = &*ryvex_codegen::fma::expand(f, &lower::native_fma);
     // The choices of floats of branches without a jump.
     let converted = lower::if_convert(f);
     let f = converted.as_ref().unwrap_or(f);

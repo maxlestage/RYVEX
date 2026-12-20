@@ -18,7 +18,7 @@
 use crate::util::{ConstPool, Replacements, const_bits, float_of, int_const, remove_marked};
 use ryvex_ir::analysis::Cfg;
 use ryvex_ir::interp::cast;
-use ryvex_ir::{BinOp, CastOp, Function, ICond, Inst, Term, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FmaOp, Function, ICond, Inst, Term, Type, UnOp, Value};
 
 /// Computes an instruction whose operands are known, giving the canonical bits
 /// of its result. `get` gives the bits of an operand, if known. `None`: an
@@ -43,6 +43,16 @@ pub(crate) fn eval(f: &Function, inst: &Inst, ty: Option<Type>, get: impl Fn(Val
             let r = op.round(t, x);
             // `frint` of a fraction is of the rounding mode when it runs.
             if *op == UnOp::FRint && r != x {
+                return None;
+            }
+            crate::util::bits_of_float(t, r)
+        }
+        Inst::Fma(op, a, b, c) => {
+            let (x, y, z) = (float_of(t, get(*a)?), float_of(t, get(*b)?), float_of(t, get(*c)?));
+            let r = op.eval(t, x, y, z);
+            // `fmuladd` is fused or not as the target computes it: folded
+            // where both give the same.
+            if *op == FmaOp::MulAdd && FmaOp::Fused.eval(t, x, y, z).to_bits() != r.to_bits() {
                 return None;
             }
             crate::util::bits_of_float(t, r)

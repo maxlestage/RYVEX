@@ -96,7 +96,14 @@ ryvex cc --target=TRIPLE, as clang reads its name):
                    others; clang's other uses of these options are not made
   -fno-builtin, -fno-builtin-sqrt, -fno-builtin-floor...   the calls to sqrt,
                    floor, ceil, trunc, rint, nearbyint, round, roundeven, fabs,
-                   copysign, fmin and fmax stay calls (also with -ffreestanding)
+                   copysign, fmin, fmax and fma stay calls (also with -ffreestanding);
+                   fma is otherwise the fused instruction where the target has one
+                   (x86-64 with -mfma or -march=haswell, AArch64, RISC-V, POWER,
+                   s390x, LoongArch), a call elsewhere
+  -ffp-contract=on (the default, as with clang), off   a product of floats that is
+                   an operand of a sum or a difference (a * b + c, s += a * b) is
+                   one multiplication-addition, fused where the target has the
+                   instruction (as above); fast and fast-honor-pragmas are on here
   -fno-strict-aliasing   the optimizer takes any load and store for one that may
                    reach any object; -fstrict-aliasing (the default, as with clang):
                    from -O1 on, an access of a type changes no object of another
@@ -659,7 +666,6 @@ const NO_EFFECT_F_PREFIX: &[&str] = &[
     "debug-prefix-map=",
     "file-prefix-map=",
     "macro-prefix-map=",
-    "fp-contract=",
     "no-sanitize=",
     "excess-precision=",
     "stack-protector",
@@ -924,6 +930,11 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                 o.builtins = false;
             }
             "-fmath-errno" => o.math_errno = Some(true),
+            "-ffp-contract=on" | "-ffp-contract=fast" | "-ffp-contract=fast-honor-pragmas" => o.fp_contract = true,
+            "-ffp-contract=off" => o.fp_contract = false,
+            _ if a.starts_with("-ffp-contract=") => {
+                return Err(format!("{a}: the contraction is on, off, fast or fast-honor-pragmas"));
+            }
             "-fstrict-aliasing" => o.strict_aliasing = true,
             "-fno-strict-aliasing" => o.strict_aliasing = false,
             "-fno-math-errno" | "-ffast-math" => o.math_errno = Some(false),
@@ -947,6 +958,7 @@ pub fn parse(args: Vec<String>) -> Result<Line, String> {
                         | "copysign"
                         | "fmin"
                         | "fmax"
+                        | "fma"
                 )
             }) =>
             {
@@ -1337,6 +1349,11 @@ mod tests {
             assert!(parse(args(refused)).is_err(), "{refused:?}");
         }
         assert!(parse(args(&["-frobnicate"])).unwrap_err().contains("-frobnicate"));
+        // The contraction of products: on by default, as with clang.
+        assert!(parse(args(&["a.c"])).unwrap().opts.fp_contract);
+        assert!(!parse(args(&["-ffp-contract=off", "a.c"])).unwrap().opts.fp_contract);
+        assert!(parse(args(&["-ffp-contract=off", "-ffp-contract=fast", "a.c"])).unwrap().opts.fp_contract);
+        assert!(parse(args(&["-ffp-contract=sometimes", "a.c"])).is_err());
         assert!(parse(args(&["-fvisibility=secret", "a.c"])).is_err());
     }
 
@@ -1353,8 +1370,15 @@ mod tests {
         let predefined = |l: &Line| ryvex_codegen::cpu::with(l.cpu, || ryvex_c::pp::predefined(l.opts.target()));
         assert!(predefined(&l).lines().any(|m| m == "#define __SSE4_1__ 1"));
         assert!(!predefined(&l).contains("__SSE4_2__"));
+        // FMA stays, as with clang.
         let l = parse(args(&target(&["-march=x86-64-v3", "-mno-avx2"]))).unwrap();
-        assert_eq!(l.cpu, Features::X86_64_V2.with(Features::AVX));
+        assert_eq!(l.cpu, Features::X86_64_V2.with(Features::AVX).with(Features::FMA));
+        // -mavx2 does not fuse; -mfma does, and implies AVX.
+        let l = parse(args(&target(&["-mavx2"]))).unwrap();
+        assert!(!l.cpu.has(Features::FMA) && !predefined(&l).contains("__FMA__"));
+        let l = parse(args(&target(&["-mfma"]))).unwrap();
+        assert_eq!(l.cpu, Features::BASELINE.with(Features::FMA));
+        assert!(predefined(&l).contains("#define __FMA__ 1") && predefined(&l).contains("__AVX__"));
         assert_eq!(parse(args(&target(&["-march=haswell"]))).unwrap().cpu, Features::X86_64_V3);
         assert_eq!(parse(args(&target(&["-march=pentium4", "-mtune=generic"]))).unwrap().cpu, Features::BASELINE);
         let l = parse(args(&target(&[]))).unwrap();

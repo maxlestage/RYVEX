@@ -1525,8 +1525,8 @@ impl Parser {
             if let Some(e) = self.library_function(base, loc)? {
                 return Ok(e);
             }
-            // The square roots, the roundings, `copysign`, `fmin` and
-            // `fmax`, with their prototype of <math.h>: computed in place
+            // The square roots, the roundings, `copysign`, `fmin`, `fmax`
+            // and `fma`, with their prototype of <math.h>: computed in place
             // (see [`crate::sqrt`] and [`crate::rounding`]).
             let math = |f: &str| {
                 matches!(
@@ -1542,6 +1542,7 @@ impl Parser {
                         | "copysign"
                         | "fmin"
                         | "fmax"
+                        | "fma"
                 )
             };
             let t = if math(base) {
@@ -1555,7 +1556,17 @@ impl Parser {
             };
             if let Some(t) = t {
                 let two = ["copysign", "fmin", "fmax"].iter().any(|f| base.starts_with(f));
-                let params = if two { vec![t.clone(), t.clone()] } else { vec![t.clone()] };
+                let three = matches!(base, "fma" | "fmaf" | "fmal");
+                let params = vec![
+                    t.clone();
+                    if three {
+                        3
+                    } else if two {
+                        2
+                    } else {
+                        1
+                    }
+                ];
                 let f = Rc::new(FuncType { ret: t, params, variadic: false, prototyped: true });
                 let name: Rc<str> = base.into();
                 self.declare_function(&name, &name, f.clone(), loc)?;

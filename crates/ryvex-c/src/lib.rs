@@ -241,6 +241,16 @@ pub struct Options {
     /// the tags out of the module before the optimizer, for code that reads
     /// an object through another type than a character type or a union.
     pub strict_aliasing: bool,
+    /// Whether a product of `float` or `double` that is an operand of a
+    /// sum or a difference (`a * b + c`, `c - a * b`, `s += a * b`) is
+    /// computed with it as one multiplication-addition of the IR
+    /// (`fmuladd`), rounded once where the target has the fused instruction
+    /// (AArch64, RISC-V, POWER, s390x, LoongArch, x86-64 with FMA), as
+    /// clang contracts them within an expression (`-ffp-contract=on`, the
+    /// default; `-ffp-contract=fast` contracts no more here, `off` none).
+    /// A product kept in a variable is not contracted, nor one converted
+    /// before the sum; `#pragma STDC FP_CONTRACT` is not read.
+    pub fp_contract: bool,
 }
 
 impl Default for Options {
@@ -262,6 +272,7 @@ impl Default for Options {
             math_errno: None,
             builtins: true,
             strict_aliasing: true,
+            fp_contract: true,
         }
     }
 }
@@ -393,6 +404,8 @@ pub struct Preprocessed {
     map: diag::SourceMap,
     target: Target,
     conv: abi::Conv,
+    /// [`Options::fp_contract`].
+    fp_contract: bool,
 }
 
 impl Preprocessed {
@@ -402,9 +415,12 @@ impl Preprocessed {
     /// left out: a comment or a blank line changes nothing.
     pub fn key(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.tokens.len() * 8);
-        out.extend_from_slice(b"ryvex-c front-end 3\0");
+        out.extend_from_slice(b"ryvex-c front-end 4\0");
         out.extend_from_slice(self.target.name().as_bytes());
         out.push(0);
+        if !self.fp_contract {
+            out.extend_from_slice(b"-ffp-contract=off\0");
+        }
         for t in &self.tokens {
             let kind = match t.kind {
                 lex::Kind::Ident => b'i',
@@ -574,7 +590,7 @@ fn preprocess_source(
         Err(e) => return Err(Diagnostics::single(e.render(&pp.map))),
     };
     let packs = std::mem::take(&mut pp.packs);
-    Ok(Preprocessed { tokens, packs, map: pp.map, target, conv })
+    Ok(Preprocessed { tokens, packs, map: pp.map, target, conv, fp_contract: options.fp_contract })
 }
 
 /// The tree of a unit, the convention of its target, and the map of its
@@ -590,7 +606,7 @@ fn parse_source(
 
 fn parse_preprocessed(p: Preprocessed) -> Result<(ast::Unit, abi::Conv, diag::SourceMap), Diagnostics> {
     match parse::parse_packed(p.tokens, p.target, p.packs) {
-        Ok(unit) => Ok((unit, p.conv, p.map)),
+        Ok(unit) => Ok((ast::Unit { fp_contract: p.fp_contract, ..unit }, p.conv, p.map)),
         Err(errors) => Err(Diagnostics(errors.iter().map(|e| e.render(&p.map)).collect())),
     }
 }
@@ -723,8 +739,13 @@ pub fn external_symbols(m: &ryvex_ir::Module) -> Vec<String> {
     for f in &m.functions {
         for b in &f.blocks {
             for &v in &b.insts {
-                if let ryvex_ir::Inst::Call(name, ..) | ryvex_ir::Inst::Addr(name) = f.inst(v) {
-                    add(name);
+                match f.inst(v) {
+                    ryvex_ir::Inst::Call(name, ..) | ryvex_ir::Inst::Addr(name) => add(name),
+                    // Called where the target has no fused instruction.
+                    ryvex_ir::Inst::Fma(ryvex_ir::FmaOp::Fused, ..) => {
+                        add(if f.value_type(v) == ryvex_ir::Type::F32 { "fmaf" } else { "fma" })
+                    }
+                    _ => {}
                 }
             }
         }

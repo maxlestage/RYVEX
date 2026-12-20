@@ -207,6 +207,7 @@ pub fn inst_text(inst: &Inst, ty: Option<Type>) -> String {
         Inst::Fcmp(c, a, b) => format!("fcmp {c} {a}, {b}"),
         Inst::Cast(op, a) => format!("{op} {a}"),
         Inst::Select(c, a, b) => format!("select {c}, {a}, {b}"),
+        Inst::Fma(op, a, b, c) => format!("{op} {a}, {b}, {c}"),
         Inst::VConst(bytes) => {
             let lane = ty.and_then(Type::lane).unwrap_or(Lane::I8);
             let lanes: Vec<String> = (0..ty.map_or(16, Type::lanes))

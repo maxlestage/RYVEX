@@ -787,6 +787,7 @@ impl Emitter<'_, '_> {
                 self.op(base + k);
             }
             Inst::Bin(o, a, b) => self.int_binary(*o, t, *a, *b),
+            Inst::Fma(..) => unreachable!("the multiplication-additions are computed before (`ryvex_codegen::fma`)"),
             Inst::Unary(UnOp::FNeg, a) => {
                 self.get(*a);
                 self.op(if t == Type::F32 { op::F32_NEG } else { op::F64_NEG });

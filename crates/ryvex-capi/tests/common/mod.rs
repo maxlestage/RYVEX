@@ -226,6 +226,9 @@ impl Builder {
     pub fn cast(&self, op: u32, a: u32, ty: u32) -> u32 {
         value!(ryvex_build_cast(self.0, op, a, ty))
     }
+    pub fn fma(&self, op: u32, a: u32, b: u32, c: u32) -> u32 {
+        value!(ryvex_build_fma(self.0, op, a, b, c))
+    }
     pub fn select(&self, cond: u32, a: u32, b: u32) -> u32 {
         value!(ryvex_build_select(self.0, cond, a, b))
     }

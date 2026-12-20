@@ -540,6 +540,10 @@ impl Checker<'_> {
                 let (tc, ta, tb, t) = (self.ty(*c)?, self.ty(*a)?, self.ty(*b)?, self.ty(v)?);
                 want(tc.is_int() && tc != Type::Ptr && ta == tb && ta == t, "bad select")
             }
+            Inst::Fma(op, a, b, c) => {
+                let (ta, tb, tc, t) = (self.ty(*a)?, self.ty(*b)?, self.ty(*c)?, self.ty(v)?);
+                want(ta == t && tb == t && tc == t && t.is_float(), &format!("bad {op}: three floats of its type"))
+            }
             Inst::Load(a, _) => {
                 self.ty(v)?;
                 want(self.ty(*a)? == Type::Ptr, "load from a value that is not a ptr")

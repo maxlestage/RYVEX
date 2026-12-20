@@ -683,6 +683,31 @@ pub enum Inst {
         a: Reg,
         src: Reg,
     },
+    /// A fused multiplication-addition of FMA, in the encoding of VEX:
+    /// `op` is the opcode in the map `0F 38` (`vfmadd231sd`: B9, `dst = a *
+    /// src + dst`; `vfmadd213sd`: A9, `dst = a * dst + src`; then `+ 2` for
+    /// `vfmsub`, the sum less the addend, `+ 4` for `vfnmadd`, the product
+    /// negated, `+ 6` for `vfnmsub`, both), rounded once. `dst` is read.
+    Fma {
+        op: u8,
+        double: bool,
+        dst: Reg,
+        a: Reg,
+        src: Reg,
+    },
+    /// [`Inst::Fma`] whose `src` is in memory, at `[base + index * scale +
+    /// off]`: `vfmadd231sd dst, a, [mem]` (`dst = a * [mem] + dst`),
+    /// `vfmadd213sd` (`a * dst + [mem]`), or `vfmadd132sd` (99: `dst *
+    /// [mem] + a`), and their negations.
+    FmaMem {
+        op: u8,
+        double: bool,
+        dst: Reg,
+        a: Reg,
+        base: Reg,
+        index: Option<(Reg, u8)>,
+        off: i32,
+    },
     /// [`Inst::VFAlu`] whose second source is in memory, at
     /// `[base + index * scale + off]`: `vaddsd dst, a, [mem]`, a load read
     /// once folded into the operation that reads it.
@@ -1309,6 +1334,19 @@ impl MachInst for Inst {
                 f(b, Use);
                 f(dst, Def)
             }
+            Inst::Fma { dst, a, src, .. } => {
+                f(src, Use);
+                f(a, Use);
+                f(dst, UseDef)
+            }
+            Inst::FmaMem { dst, a, base, index, .. } => {
+                f(a, Use);
+                f(base, Use);
+                if let Some((i, _)) = index {
+                    f(i, Use);
+                }
+                f(dst, UseDef)
+            }
             Inst::VBlend { dst, f: no, t, mask, .. } => {
                 f(no, Use);
                 f(t, Use);
@@ -1420,6 +1458,7 @@ impl Inst {
             | Inst::LoadF { base, index: None, .. }
             | Inst::StoreF { base, index: None, .. }
             | Inst::VFAluMem { base, index: None, .. }
+            | Inst::FmaMem { base, index: None, .. }
             | Inst::VexMem { base, index: None, .. }
             | Inst::FAluMem { base, index: None, .. }
             | Inst::AluMem { base, index: None, .. }
@@ -2705,6 +2744,14 @@ impl Asm {
             Inst::VFAlu { op, double, dst, a, src } => {
                 self.vex_op(Sse::of(Asm::fp(*double), *op as u8), xmm(*dst), Some(xmm(*a)), xmm(*src))
             }
+            Inst::Fma { op, double, dst, a, src } => {
+                let op = Sse { w: *double, ..Sse::m38(*op) };
+                self.vex_op(op, xmm(*dst), Some(xmm(*a)), xmm(*src))
+            }
+            Inst::FmaMem { op, double, dst, a, base, index, off } => {
+                let op = Sse { w: *double, ..Sse::m38(*op) };
+                self.vex_mem_v(op, false, xmm(*dst), Some(xmm(*a)), *base, *index, *off)
+            }
             Inst::VCmpF { double, dst, a, b, pred } => {
                 self.vex_op(Sse::of(Asm::fp(*double), 0xc2), xmm(*dst), Some(xmm(*a)), xmm(*b));
                 self.b(*pred)
@@ -3897,6 +3944,24 @@ mod tests {
         let falu = |op, double, dst, a, src| code(true, Inst::VFAlu { op, double, dst, a, src });
         assert_eq!(falu(FOp::Max, true, x(0), x(0), x(1)), [0xc5, 0xfb, 0x5f, 0xc1]);
         assert_eq!(falu(FOp::Min, false, x(9), x(2), x(10)), [0xc4, 0x41, 0x6a, 0x5d, 0xca]);
+        // vfmadd231sd xmm0, xmm1, xmm2 / vfmadd213ss xmm9, xmm2, xmm10 / vfnmadd231sd xmm3, xmm12, xmm1 /
+        // vfmsub213sd xmm1, xmm1, xmm15
+        let fma = |op, double, dst, a, src| code(true, Inst::Fma { op, double, dst, a, src });
+        assert_eq!(fma(0xb9, true, x(0), x(1), x(2)), [0xc4, 0xe2, 0xf1, 0xb9, 0xc2]);
+        assert_eq!(fma(0xa9, false, x(9), x(2), x(10)), [0xc4, 0x42, 0x69, 0xa9, 0xca]);
+        assert_eq!(fma(0xbd, true, x(3), x(12), x(1)), [0xc4, 0xe2, 0x99, 0xbd, 0xd9]);
+        assert_eq!(fma(0xab, true, x(1), x(1), x(15)), [0xc4, 0xc2, 0xf1, 0xab, 0xcf]);
+        // vfmadd213sd xmm1, xmm2, [rax + rcx*8 + 16] / vfnmadd231ss xmm9, xmm3, [r12 + 4] /
+        // vfmadd132sd xmm0, xmm11, [rsp + 8]
+        let r = Reg::phys;
+        let mem =
+            |op, double, dst, a, base, index, off| code(true, Inst::FmaMem { op, double, dst, a, base, index, off });
+        assert_eq!(
+            mem(0xa9, true, x(1), x(2), r(RAX), Some((r(RCX), 8)), 16),
+            [0xc4, 0xe2, 0xe9, 0xa9, 0x4c, 0xc8, 0x10]
+        );
+        assert_eq!(mem(0xbd, false, x(9), x(3), r(R12), None, 4), [0xc4, 0x42, 0x61, 0xbd, 0x4c, 0x24, 0x04]);
+        assert_eq!(mem(0x99, true, x(0), x(11), r(RSP), None, 8), [0xc4, 0xe2, 0xa1, 0x99, 0x44, 0x24, 0x08]);
         // vcmpltsd xmm0, xmm0, xmm1 / vcmplesd xmm3, xmm12, xmm9 / vcmpeqss xmm11, xmm10, xmm2 /
         // vcmpneqsd xmm1, xmm1, xmm2
         let cmp = |double, dst, a, b, pred| code(true, Inst::VCmpF { double, dst, a, b, pred });

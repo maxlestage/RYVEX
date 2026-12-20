@@ -606,3 +606,72 @@ fn roundings_of_floats() {
     check_for("roundings-sse4.1", text, Features::BASELINE.with(Features::SSE4_1));
     check_for("roundings-avx2", text, Features::X86_64_V3);
 }
+
+/// The multiplication-additions of floats on edge values: with FMA
+/// (`-mfma`, as `-march=x86-64-v3`), `vfmadd231sd` and its family, rounded
+/// once, the negations taken in (`vfnmadd`, `vfmsub`, `vfnmsub`), on a
+/// processor that has it; without, calls to `fma` and `fmaf` of the C
+/// library, and `fmuladd` a multiplication then an addition, which runs as
+/// the interpreter computes it. AVX2 alone does not fuse, as with clang.
+#[test]
+fn fused_multiplication_additions() {
+    use ryvex_codegen::Backend;
+    use ryvex_codegen::cpu::{self, Features};
+    let text = include_str!("../../ryvex-ir/tests/fma.ry-ir");
+    let m = parse::module(text).unwrap();
+    let fma = Features::BASELINE.with(Features::FMA);
+    let code = |features| {
+        let obj = cpu::with(features, || ryvex_x64::X64.compile(&m)).unwrap();
+        let f = obj.functions.iter().find(|f| f.name == "cases_f64").unwrap().clone();
+        let called: Vec<String> = obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.clone()).collect();
+        (f.code, called)
+    };
+    let (fused, called) = code(fma);
+    assert!(!called.iter().any(|s| s == "fma" || s == "fmaf"), "{called:?}");
+    // vfmadd231sd and vfnmsub231sd (VEX: C4 E2 W1 ... B9, BF), whose
+    // registers the allocator chose.
+    let has = |code: &[u8], op: u8| code.windows(4).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == op);
+    assert!(has(&fused, 0xb9) && has(&fused, 0xbf), "{fused:02x?}");
+    for features in [Features::BASELINE, Features::X86_64_V3.without(Features::FMA)] {
+        let (_, called) = code(features);
+        assert!(called.iter().any(|s| s == "fma") && called.iter().any(|s| s == "fmaf"), "{called:?}");
+    }
+    let fmuladd: String = text.lines().map(|l| l.replace(" = fma v", " = fmuladd v") + "\n").collect();
+    check_for("fmuladd", &fmuladd, Features::BASELINE);
+    // Loads read once: the memory operand of the instruction, the addend
+    // (`vfmadd213sd`) or a factor (`vfmadd231sd`, `vfmadd132sd`).
+    let once = "fn @once() {
+b0:
+  v0:ptr = addr @f64s
+  v1:f64 = load v0+24
+  v2:f64 = load v0+32
+  v3:f64 = fconst -1.0
+  v4:f64 = fma v1, v2, v3
+  call @show64(v4)
+  v5:f64 = load v0+24
+  v6:f64 = fconst 10.0
+  v7:f64 = load v0+40
+  v8:f64 = fneg v5
+  v9:f64 = fma v8, v6, v7
+  call @show64(v9)
+  v10:f64 = load v0+0
+  v11:f64 = load v0+8
+  v12:f64 = load v0+16
+  v13:f64 = fma v10, v11, v12
+  v14:f64 = fadd v13, v10
+  call @show64(v14)
+  ret
+}
+";
+    let with_once = text.replace("  call @cases_f32()\n", "  call @cases_f32()\n  call @once()\n") + once;
+    let m = parse::module(&with_once).unwrap();
+    let obj = cpu::with(fma, || ryvex_x64::X64.compile(&m)).unwrap();
+    let f = obj.functions.iter().find(|f| f.name == "once").unwrap();
+    // C4 E2 W1.vvvv.1 op modrm: a memory operand (mod below 3).
+    let mem = |op: u8| f.code.windows(5).any(|w| w[0] == 0xc4 && w[1] & 0x1f == 2 && w[3] == op && w[4] >> 6 != 3);
+    assert!(mem(0xa9) || mem(0x99) || mem(0xb9), "{:02x?}", f.code);
+    if Features::native().is_some_and(|n| n.has(fma)) {
+        check_for("fma", &with_once, fma);
+        check_for("fma-avx2", text, Features::X86_64_V3);
+    }
+}

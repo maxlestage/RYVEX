@@ -130,6 +130,9 @@ fn never_below_zero(f: &Function, x: Value, depth: u32) -> bool {
         // as `1.0 / -0.0` is minus infinity.
         Inst::Bin(BinOp::FMul, a, b) if a == b => true,
         Inst::Bin(BinOp::FMul | BinOp::FAdd, a, b) => above(a) && above(b),
+        // `a * b + c`, fused or not: a square or a product of such values,
+        // plus such a value (`dx * dx + dy * dy` contracted).
+        Inst::Fma(_, a, b, c) => (a == b || above(a) && above(b)) && above(c),
         Inst::Unary(UnOp::FSqrt, _) => true,
         Inst::Cast(CastOp::UIToF, _) => true,
         Inst::Cast(CastOp::FExt | CastOp::FTrunc, a) | Inst::Copy(a) => above(a),
@@ -199,6 +202,11 @@ b0:
         assert!(insts(root).iter().any(|i| i.contains("Call(\"sqrtf\"")));
         // The result is read through the phi of the block that joins.
         assert!(matches!(root.blocks[2].term, Term::Ret(Some(_))));
+        // The same sum contracted (`-ffp-contract=on`): known as well.
+        let mut m =
+            module(&text.replace("v3:f64 = fmul v1, v1\n  v4:f64 = fadd v2, v3", "v4:f64 = fmuladd v1, v1, v2"));
+        expand(&mut m, true, |_| {});
+        assert!(!insts(&m.functions[0]).iter().any(|i| i.contains("Call")));
         let mut m = module(text);
         expand(&mut m, false, |_| {});
         assert!(m.functions.iter().all(|f| f.blocks.len() == 1 && !insts(f).iter().any(|i| i.contains("Call"))));

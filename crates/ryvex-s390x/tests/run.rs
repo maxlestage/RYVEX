@@ -2171,3 +2171,11 @@ fn byte_order_as_c_has_it() {
 fn roundings_of_floats() {
     check("roundings", include_str!("../../ryvex-ir/tests/roundings.ry-ir"));
 }
+
+/// The multiplication-additions of floats on edge values, rounded once
+/// (madbr and msdbr, maebr and msebr), and `fmuladd` where its product is exact: what the
+/// interpreter prints.
+#[test]
+fn fused_multiplication_additions() {
+    check("fma", include_str!("../../ryvex-ir/tests/fma.ry-ir"));
+}

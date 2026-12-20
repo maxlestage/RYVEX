@@ -10,14 +10,17 @@
 //! `fabs` and `copysign` (and `fabsf`, `copysignf`) become operations on
 //! the bits of the numbers, `andps` and `orps` on x86-64; `fmin` and `fmax`
 //! (`fminf`, `fmaxf`) a comparison and choices, the other number where one
-//! is a NaN (`minsd` and a test of NaN on x86-64).
+//! is a NaN (`minsd` and a test of NaN on x86-64); `fma` (`fmaf`) the fused
+//! multiplication-addition of the IR, rounded once, an instruction where
+//! the target has one (`vfmadd231sd` with FMA, `fmadd`...), a call to `fma`
+//! elsewhere ([`ryvex_codegen::fma`]).
 //!
 //! None of these functions sets `errno`, so the result is the one of the
 //! call whatever the options say of it. It runs before the optimizer,
 //! which then sees operations without effects in place of calls, which it
 //! had to keep in their order with the accesses to memory.
 
-use ryvex_ir::{BinOp, CastOp, FCond, Function, Inst, Module, Type, UnOp, Value};
+use ryvex_ir::{BinOp, CastOp, FCond, FmaOp, Function, Inst, Module, Type, UnOp, Value};
 
 /// What a function of the C library becomes.
 #[derive(Clone, Copy)]
@@ -27,6 +30,7 @@ enum Op {
     Copysign,
     /// `fmax` when true, else `fmin`.
     MinMax(bool),
+    Fma,
 }
 
 /// The function of that name, and the type of its operands and result.
@@ -46,6 +50,7 @@ fn op(name: &str) -> Option<(Op, Type)> {
         "copysign" => Op::Copysign,
         "fmin" => Op::MinMax(false),
         "fmax" => Op::MinMax(true),
+        "fma" => Op::Fma,
         _ => return None,
     };
     Some((op, t))
@@ -74,7 +79,11 @@ pub fn expand(m: &mut Module) {
 fn call(f: &Function, v: Value, defined: &[String]) -> Option<(Op, Vec<Value>)> {
     let Inst::Call(name, args, false) = f.inst(v) else { return None };
     let (op, t) = op(name)?;
-    let arity = if matches!(op, Op::Copysign | Op::MinMax(_)) { 2 } else { 1 };
+    let arity = match op {
+        Op::Copysign | Op::MinMax(_) => 2,
+        Op::Fma => 3,
+        _ => 1,
+    };
     let typed = f.ty(v) == Some(t) && args.len() == arity && args.iter().all(|&a| f.ty(a) == Some(t));
     (typed && !defined.contains(name)).then(|| (op, args.clone()))
 }
@@ -96,6 +105,7 @@ fn expand_call(f: &mut Function, v: Value, op: Op, args: &[Value], out: &mut Vec
     };
     *f.inst_mut(v) = match op {
         Op::Round(u) => Inst::Unary(u, args[0]),
+        Op::Fma => Inst::Fma(FmaOp::Fused, args[0], args[1], args[2]),
         Op::Fabs => Inst::Cast(CastOp::Bitcast, masked(f, args[0], !sign & it.mask())),
         Op::Copysign => {
             let magnitude = masked(f, args[0], !sign & it.mask());
@@ -131,8 +141,20 @@ mod tests {
     /// defines `floor` keeps its calls.
     #[test]
     fn roundings_and_signs_in_place() {
-        let names =
-            ["floor", "ceil", "trunc", "round", "roundeven", "rint", "nearbyint", "fabs", "copysign", "fmin", "fmax"];
+        let names = [
+            "floor",
+            "ceil",
+            "trunc",
+            "round",
+            "roundeven",
+            "rint",
+            "nearbyint",
+            "fabs",
+            "copysign",
+            "fmin",
+            "fmax",
+            "fma",
+        ];
         let values = [
             0.0f64,
             -0.0,
@@ -150,8 +172,10 @@ mod tests {
             0.49999999999999994,
             -7.0,
         ];
-        let reference = |name: &str, x: f64, y: f64| -> f64 {
+        let reference = |name: &str, x: f64, y: f64, float: bool| -> f64 {
             match name {
+                "fma" if float => (x as f32).mul_add(y as f32, x as f32) as f64,
+                "fma" => x.mul_add(y, x),
                 "floor" => x.floor(),
                 "ceil" => x.ceil(),
                 "trunc" => x.trunc(),
@@ -182,6 +206,7 @@ mod tests {
             for base in names {
                 let name = format!("{base}{suffix}");
                 let two = matches!(base, "copysign" | "fmin" | "fmax");
+                let three = base == "fma";
                 let mut text = "export fn @main() -> i64 {\nb0:\n".to_string();
                 let mut n = 0;
                 let mut want = vec![];
@@ -189,12 +214,18 @@ mod tests {
                 for (i, &x) in values.iter().enumerate() {
                     let y = values[(i + 3) % values.len()];
                     let (x, y) = if float { (x as f32 as f64, y as f32 as f64) } else { (x, y) };
-                    let r = reference(base, x, y);
+                    let r = reference(base, x, y, float);
                     let r = if float { (r as f32).to_bits() as u64 } else { r.to_bits() };
                     want.push(r);
                     let it = if float { "i32" } else { "i64" };
                     text.push_str(&format!("  v{n}:{t} = fconst {x:?}\n  v{}:{t} = fconst {y:?}\n", n + 1));
-                    let args = if two { format!("v{n}, v{}", n + 1) } else { format!("v{n}") };
+                    let args = if three {
+                        format!("v{n}, v{}, v{n}", n + 1)
+                    } else if two {
+                        format!("v{n}, v{}", n + 1)
+                    } else {
+                        format!("v{n}")
+                    };
                     text.push_str(&format!("  v{}:{t} = call @{name}({args})\n", n + 2));
                     text.push_str(&format!("  v{}:{it} = bitcast v{}\n", n + 3, n + 2));
                     let wide = if float {

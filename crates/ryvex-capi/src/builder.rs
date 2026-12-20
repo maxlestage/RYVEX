@@ -1,6 +1,6 @@
 //! Builders: instructions and terminators appended to a block.
 
-use crate::convert::{BINOPS, CASTS, FCONDS, ICONDS, SYSOPS, UNOPS, maybe_type, pick, value_type};
+use crate::convert::{BINOPS, CASTS, FCONDS, FMAS, ICONDS, SYSOPS, UNOPS, maybe_type, pick, value_type};
 use crate::module::{ModuleHandle, block, function, typed, value};
 use crate::status::*;
 use ryvex_sdk::ir::{Block, Builder, Inst, Term, Value};
@@ -181,6 +181,25 @@ pub unsafe extern "C" fn ryvex_build_cast(b: *mut BuilderHandle, op: u32, x: u32
             let op = pick(&CASTS, op, "ryvex_cast_t")?;
             let (x, ty) = (typed(bld.func, x)?, value_type(ty)?);
             Ok(bld.cast(op, x, ty))
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ryvex_build_fma(
+    b: *mut BuilderHandle,
+    op: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    out: *mut u32,
+) -> Status {
+    // SAFETY: the caller's guarantees, passed on.
+    unsafe {
+        build(b, out, |bld| {
+            let op = pick(&FMAS, op, "ryvex_fma_t")?;
+            let (x, y, z) = (typed(bld.func, x)?, typed(bld.func, y)?, typed(bld.func, z)?);
+            Ok(bld.fma(op, x, y, z))
         })
     }
 }

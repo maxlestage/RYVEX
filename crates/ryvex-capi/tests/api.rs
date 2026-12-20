@@ -48,6 +48,7 @@ fn kitchen_expected(x: i64, y: f64) -> i64 {
         x as u32 as i64,
         (y.to_bits() >> 52) as i64,
         (y as f32 as f64) as i64,
+        (y * 2.0 + y) as i64,
     ] {
         mix(&mut s, t);
     }
@@ -125,6 +126,9 @@ fn kitchen(m: &Module) {
     let y32 = b.cast(RYVEX_CAST_FPTRUNC, y, RYVEX_TYPE_F32);
     let y64 = b.cast(RYVEX_CAST_FPEXT, y32, RYVEX_TYPE_F64);
     acc(b.cast(RYVEX_CAST_FPTOSI, y64, I64));
+    // The product exact: the same fused or not, on every target.
+    let m = b.fma(RYVEX_FMA_FMULADD, y, two, y);
+    acc(b.cast(RYVEX_CAST_FPTOSI, m, I64));
     for cond in RYVEX_FCMP_OEQ..=RYVEX_FCMP_OGE {
         let c = b.fcmp(cond, y, two);
         acc(b.cast(RYVEX_CAST_ZEXT, c, I64));
@@ -606,6 +610,30 @@ fn names_and_version() {
     // SAFETY: a live module and a valid output.
     ok!(unsafe { ryvex_module_function_count(m.0, &mut count) });
     assert_eq!(count, 0);
+}
+
+/// `fma` rounds once: `(1 + 2^-52) * (1 - 2^-52) - 1` is `-2^-104`, which
+/// the product rounded first loses; `fmuladd` computes either.
+#[test]
+fn fused_multiplication_addition() {
+    let m = Module::new();
+    let f = m.function("fused", &[RYVEX_TYPE_F64, RYVEX_TYPE_F64, RYVEX_TYPE_F64], &[RYVEX_TYPE_I64]);
+    let b = m.builder();
+    b.at(f, 0);
+    let (x, y, z) = (m.param(f, 0), m.param(f, 1), m.param(f, 2));
+    let r = b.fma(RYVEX_FMA_FMA, x, y, z);
+    let bits = b.cast(RYVEX_CAST_BITCAST, r, RYVEX_TYPE_I64);
+    b.ret(bits);
+    m.verify();
+    let (one_up, one_down) = (1.0 + f64::EPSILON, 1.0 - f64::EPSILON);
+    let args = [one_up.to_bits(), one_down.to_bits(), (-1.0f64).to_bits()];
+    assert_eq!(f64::from_bits(m.run("fused", &args).0), -(2.0f64.powi(-104)));
+    m.optimize(RYVEX_O2);
+    assert_eq!(f64::from_bits(m.run("fused", &args).0), -(2.0f64.powi(-104)));
+    // An operation the header does not name: refused.
+    let mut out = 0;
+    // SAFETY: a live builder and a valid output.
+    assert_ne!(unsafe { ryvex_build_fma(b.0, 2, x, y, z, &mut out) }, RYVEX_OK);
 }
 
 #[test]

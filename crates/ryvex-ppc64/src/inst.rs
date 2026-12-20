@@ -541,6 +541,17 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// A fused multiplication-addition, rounded once: `fmadd` (`dst = a *
+    /// b + c`) or, with `sub`, `fmsub` (`a * b - c`); `fmadds` and `fmsubs`
+    /// for a single.
+    FMadd {
+        sub: bool,
+        double: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+    },
     FNeg {
         dst: Reg,
         src: Reg,
@@ -627,6 +638,12 @@ impl MachInst for Inst {
             | Inst::Div { dst, a, b, .. } => {
                 f(a, Use);
                 f(b, Use);
+                f(dst, Def)
+            }
+            Inst::FMadd { dst, a, b, c, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(c, Use);
                 f(dst, Def)
             }
             Inst::AluImm { dst, src, .. }
@@ -891,6 +908,9 @@ const FADDS: u32 = 0xec00_002a;
 const FSUBS: u32 = 0xec00_0028;
 const FMULS: u32 = 0xec00_0032;
 const FDIVS: u32 = 0xec00_0024;
+/// `fmadds frt, fra, frc, frb` (`fra * frc + frb`), `fmsubs`.
+const FMADDS: u32 = 0xec00_003a;
+const FMSUBS: u32 = 0xec00_0038;
 const DOUBLE: u32 = 0x1000_0000;
 const FNEG: u32 = 0xfc00_0050;
 const FSQRTS: u32 = 0xec00_002c;
@@ -1568,6 +1588,11 @@ impl Asm {
                     FOp::Mul => enc_x(FMULS | width, r(dst), r(a), 0) | (n(r(b)) << 6),
                 })
             }
+            Inst::FMadd { sub, double, dst, a, b, c } => {
+                let op = if *sub { FMSUBS } else { FMADDS } | if *double { DOUBLE } else { 0 };
+                // The second factor is in the field of the product.
+                self.word(enc_x(op, r(dst), r(a), r(c)) | (n(r(b)) << 6))
+            }
             Inst::FNeg { dst, src } => self.word(enc_x(FNEG, r(dst), 0, r(src))),
             Inst::FSqrt { double, dst, src } => {
                 self.word(enc_x(FSQRTS | if *double { DOUBLE } else { 0 }, r(dst), 0, r(src)))
@@ -1879,6 +1904,9 @@ mod tests {
         assert_eq!(enc_x(FDIVS, f1, f2, f3), 0xec22_1824);
         assert_eq!(enc_x(FMULS | DOUBLE, f1, f2, 0) | (n(f3) << 6), 0xfc22_00f2);
         assert_eq!(enc_x(FMULS, f1, f2, 0) | (n(f3) << 6), 0xec22_00f2);
+        // fmadd f1, f2, f3, f4 (f2 * f3 + f4) / fmsubs f1, f2, f3, f4
+        assert_eq!(enc_x(FMADDS | DOUBLE, f1, f2, f3 + 1) | (n(f3) << 6), 0xfc22_20fa);
+        assert_eq!(enc_x(FMSUBS, f1, f2, f3 + 1) | (n(f3) << 6), 0xec22_20f8);
         assert_eq!(enc_x(FNEG, f1, 0, f2), 0xfc20_1050);
         // fsqrt 1, 2; fsqrts 1, 2
         assert_eq!(enc_x(FSQRTS | DOUBLE, f1, 0, f2), 0xfc20_102c);

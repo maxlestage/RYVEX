@@ -417,6 +417,7 @@ impl Analysis {
                 | Inst::VHalf(..)
                 | Inst::VConcat(..)
                 | Inst::Bin(..)
+                | Inst::Fma(..)
                 | Inst::Unary(..)
                 | Inst::Cast(..)
                 | Inst::Select(..)

@@ -1,0 +1,773 @@
+; The multiplication-additions of floats on edge values, of f64 and f32:
+; for each (a, b, c), `fma` of a * b + c, of -a * b + c, of a * b - c and
+; of -a * b - c, the negations as `fneg` read once (what the fused
+; instructions take in: fnmadd, fmsub...); then `fmuladd` of the same where
+; the product is exact, which the target computes fused or not to the same
+; result. Products rounded twice differ: (1 + 2^-52)(1 - 2^-52) - 1,
+; 0.1 * 10 - 1, 3 * (1/3) - 1, 1e308 * 2 - 1e308. Zeros of opposite signs
+; tell the negation of an operand from that of the result: -(2 * 3) - (-6)
+; is +0, -(2 * 3 + (-6)) would be -0. Each result printed as its bits in
+; hexadecimal, "nan" for any NaN. Generated: one call per value, no
+; address computed, for the targets of 32 bits too.
+
+data @f64s align 16 = "\x01\x00\x00\x00\x00\x00\xf0\x3f\xfe\xff\xff\xff\xff\xff\xef\x3f\x00\x00\x00\x00\x00\x00\xf0\xbf\x9a\x99\x99\x99\x99\x99\xb9\x3f\x00\x00\x00\x00\x00\x00\x24\x40\x00\x00\x00\x00\x00\x00\xf0\xbf\x00\x00\x00\x00\x00\x00\x08\x40\x55\x55\x55\x55\x55\x55\xd5\x3f\x00\x00\x00\x00\x00\x00\xf0\xbf\xa0\xc8\xeb\x85\xf3\xcc\xe1\x7f\x00\x00\x00\x00\x00\x00\x00\x40\xa0\xc8\xeb\x85\xf3\xcc\xe1\xff\x00\x00\x00\x00\x00\x00\x70\x1a\x00\x00\x00\x00\x00\x00\x70\x1a\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf8\xbf\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x08\x40\x00\x00\x00\x00\x00\x00\x18\xc0\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x08\x40\x00\x00\x00\x00\x00\x00\x18\x40\x00\x00\x00\x00\x00\x00\x00\x80\x00\x00\x00\x00\x00\x00\x14\x40\x00\x00\x00\x00\x00\x00\x00\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x14\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe0\x3f\x00\x00\x00\x00\x00\x00\xd0\x3f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x7f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x7f\x00\x00\x00\x00\x00\x00\xf0\x7f\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\xf0\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x7f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf8\x7f\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\xf0\x3f"
+data @f32s align 16 = "\x01\x00\x80\x3f\xfe\xff\x7f\x3f\x00\x00\x80\xbf\xcd\xcc\xcc\x3d\x00\x00\x20\x41\x00\x00\x80\xbf\x00\x00\x40\x40\xab\xaa\xaa\x3e\x00\x00\x80\xbf\x99\x76\x96\x7e\x00\x00\x40\x40\x99\x76\x96\xfe\x00\x00\x00\x1a\x00\x00\x00\x1a\x01\x00\x00\x00\x00\x00\x00\x40\x00\x00\x40\x40\x00\x00\xc0\xc0\x00\x00\x00\x80\x00\x00\xa0\x40\x00\x00\x00\x80\x00\x00\x00\x3f\x00\x00\x80\x3e\x00\x00\x80\x3f\x00\x00\x80\x7f\x00\x00\x00\x40\x00\x00\x80\xff\x00\x00\xc0\x7f\x00\x00\x80\x3f\x00\x00\x80\x3f"
+data @nan align 1 = "nan\n"
+
+fn @hex(i64) {
+b0:
+  v0:i64 = param 0
+  v1:ptr = slot 24, 8
+  v2:i64 = iconst 15
+  v3:i64 = iconst 48
+  v4:i64 = iconst 87
+  v5:i64 = iconst 10
+  v6:i64 = iconst 60
+  v7:i64 = lshr v0, v6
+  v8:i64 = and v7, v2
+  v9:i8 = icmp ult v8, v5
+  v10:i64 = add v8, v3
+  v11:i64 = add v8, v4
+  v12:i64 = select v9, v10, v11
+  v13:i8 = trunc v12
+  store v13, v1+0
+  v14:i64 = iconst 56
+  v15:i64 = lshr v0, v14
+  v16:i64 = and v15, v2
+  v17:i8 = icmp ult v16, v5
+  v18:i64 = add v16, v3
+  v19:i64 = add v16, v4
+  v20:i64 = select v17, v18, v19
+  v21:i8 = trunc v20
+  store v21, v1+1
+  v22:i64 = iconst 52
+  v23:i64 = lshr v0, v22
+  v24:i64 = and v23, v2
+  v25:i8 = icmp ult v24, v5
+  v26:i64 = add v24, v3
+  v27:i64 = add v24, v4
+  v28:i64 = select v25, v26, v27
+  v29:i8 = trunc v28
+  store v29, v1+2
+  v30:i64 = iconst 48
+  v31:i64 = lshr v0, v30
+  v32:i64 = and v31, v2
+  v33:i8 = icmp ult v32, v5
+  v34:i64 = add v32, v3
+  v35:i64 = add v32, v4
+  v36:i64 = select v33, v34, v35
+  v37:i8 = trunc v36
+  store v37, v1+3
+  v38:i64 = iconst 44
+  v39:i64 = lshr v0, v38
+  v40:i64 = and v39, v2
+  v41:i8 = icmp ult v40, v5
+  v42:i64 = add v40, v3
+  v43:i64 = add v40, v4
+  v44:i64 = select v41, v42, v43
+  v45:i8 = trunc v44
+  store v45, v1+4
+  v46:i64 = iconst 40
+  v47:i64 = lshr v0, v46
+  v48:i64 = and v47, v2
+  v49:i8 = icmp ult v48, v5
+  v50:i64 = add v48, v3
+  v51:i64 = add v48, v4
+  v52:i64 = select v49, v50, v51
+  v53:i8 = trunc v52
+  store v53, v1+5
+  v54:i64 = iconst 36
+  v55:i64 = lshr v0, v54
+  v56:i64 = and v55, v2
+  v57:i8 = icmp ult v56, v5
+  v58:i64 = add v56, v3
+  v59:i64 = add v56, v4
+  v60:i64 = select v57, v58, v59
+  v61:i8 = trunc v60
+  store v61, v1+6
+  v62:i64 = iconst 32
+  v63:i64 = lshr v0, v62
+  v64:i64 = and v63, v2
+  v65:i8 = icmp ult v64, v5
+  v66:i64 = add v64, v3
+  v67:i64 = add v64, v4
+  v68:i64 = select v65, v66, v67
+  v69:i8 = trunc v68
+  store v69, v1+7
+  v70:i64 = iconst 28
+  v71:i64 = lshr v0, v70
+  v72:i64 = and v71, v2
+  v73:i8 = icmp ult v72, v5
+  v74:i64 = add v72, v3
+  v75:i64 = add v72, v4
+  v76:i64 = select v73, v74, v75
+  v77:i8 = trunc v76
+  store v77, v1+8
+  v78:i64 = iconst 24
+  v79:i64 = lshr v0, v78
+  v80:i64 = and v79, v2
+  v81:i8 = icmp ult v80, v5
+  v82:i64 = add v80, v3
+  v83:i64 = add v80, v4
+  v84:i64 = select v81, v82, v83
+  v85:i8 = trunc v84
+  store v85, v1+9
+  v86:i64 = iconst 20
+  v87:i64 = lshr v0, v86
+  v88:i64 = and v87, v2
+  v89:i8 = icmp ult v88, v5
+  v90:i64 = add v88, v3
+  v91:i64 = add v88, v4
+  v92:i64 = select v89, v90, v91
+  v93:i8 = trunc v92
+  store v93, v1+10
+  v94:i64 = iconst 16
+  v95:i64 = lshr v0, v94
+  v96:i64 = and v95, v2
+  v97:i8 = icmp ult v96, v5
+  v98:i64 = add v96, v3
+  v99:i64 = add v96, v4
+  v100:i64 = select v97, v98, v99
+  v101:i8 = trunc v100
+  store v101, v1+11
+  v102:i64 = iconst 12
+  v103:i64 = lshr v0, v102
+  v104:i64 = and v103, v2
+  v105:i8 = icmp ult v104, v5
+  v106:i64 = add v104, v3
+  v107:i64 = add v104, v4
+  v108:i64 = select v105, v106, v107
+  v109:i8 = trunc v108
+  store v109, v1+12
+  v110:i64 = iconst 8
+  v111:i64 = lshr v0, v110
+  v112:i64 = and v111, v2
+  v113:i8 = icmp ult v112, v5
+  v114:i64 = add v112, v3
+  v115:i64 = add v112, v4
+  v116:i64 = select v113, v114, v115
+  v117:i8 = trunc v116
+  store v117, v1+13
+  v118:i64 = iconst 4
+  v119:i64 = lshr v0, v118
+  v120:i64 = and v119, v2
+  v121:i8 = icmp ult v120, v5
+  v122:i64 = add v120, v3
+  v123:i64 = add v120, v4
+  v124:i64 = select v121, v122, v123
+  v125:i8 = trunc v124
+  store v125, v1+14
+  v126:i64 = iconst 0
+  v127:i64 = lshr v0, v126
+  v128:i64 = and v127, v2
+  v129:i8 = icmp ult v128, v5
+  v130:i64 = add v128, v3
+  v131:i64 = add v128, v4
+  v132:i64 = select v129, v130, v131
+  v133:i8 = trunc v132
+  store v133, v1+15
+  v134:i8 = iconst 10
+  store v134, v1+16
+  v135:i32 = iconst 1
+  v136:i64 = iconst 17
+  v137:i64 = sys write(v135, v1, v136)
+  ret
+}
+
+fn @show64(f64) {
+b0:
+  v0:f64 = param 0
+  v1:i8 = fcmp une v0, v0
+  br v1, b1, b2
+b1:
+  v2:ptr = addr @nan
+  v3:i32 = iconst 1
+  v4:i64 = iconst 4
+  v5:i64 = sys write(v3, v2, v4)
+  ret
+b2:
+  v6:i64 = bitcast v0
+  call @hex(v6)
+  ret
+}
+
+fn @show32(f32) {
+b0:
+  v0:f32 = param 0
+  v1:i8 = fcmp une v0, v0
+  br v1, b1, b2
+b1:
+  v2:ptr = addr @nan
+  v3:i32 = iconst 1
+  v4:i64 = iconst 4
+  v5:i64 = sys write(v3, v2, v4)
+  ret
+b2:
+  v6:i32 = bitcast v0
+  v7:i64 = zext v6
+  call @hex(v7)
+  ret
+}
+
+fn @cases_f64() {
+b0:
+  v0:ptr = addr @f64s
+  v1:f64 = load v0+0
+  v2:f64 = load v0+8
+  v3:f64 = load v0+16
+  v4:f64 = fma v1, v2, v3
+  call @show64(v4)
+  v5:f64 = fneg v1
+  v6:f64 = fma v5, v2, v3
+  call @show64(v6)
+  v7:f64 = fneg v3
+  v8:f64 = fma v1, v2, v7
+  call @show64(v8)
+  v9:f64 = fneg v1
+  v10:f64 = fneg v3
+  v11:f64 = fma v9, v2, v10
+  call @show64(v11)
+  v12:f64 = load v0+24
+  v13:f64 = load v0+32
+  v14:f64 = load v0+40
+  v15:f64 = fma v12, v13, v14
+  call @show64(v15)
+  v16:f64 = fneg v12
+  v17:f64 = fma v16, v13, v14
+  call @show64(v17)
+  v18:f64 = fneg v14
+  v19:f64 = fma v12, v13, v18
+  call @show64(v19)
+  v20:f64 = fneg v12
+  v21:f64 = fneg v14
+  v22:f64 = fma v20, v13, v21
+  call @show64(v22)
+  v23:f64 = load v0+48
+  v24:f64 = load v0+56
+  v25:f64 = load v0+64
+  v26:f64 = fma v23, v24, v25
+  call @show64(v26)
+  v27:f64 = fneg v23
+  v28:f64 = fma v27, v24, v25
+  call @show64(v28)
+  v29:f64 = fneg v25
+  v30:f64 = fma v23, v24, v29
+  call @show64(v30)
+  v31:f64 = fneg v23
+  v32:f64 = fneg v25
+  v33:f64 = fma v31, v24, v32
+  call @show64(v33)
+  v34:f64 = load v0+72
+  v35:f64 = load v0+80
+  v36:f64 = load v0+88
+  v37:f64 = fma v34, v35, v36
+  call @show64(v37)
+  v38:f64 = fneg v34
+  v39:f64 = fma v38, v35, v36
+  call @show64(v39)
+  v40:f64 = fneg v36
+  v41:f64 = fma v34, v35, v40
+  call @show64(v41)
+  v42:f64 = fneg v34
+  v43:f64 = fneg v36
+  v44:f64 = fma v42, v35, v43
+  call @show64(v44)
+  v45:f64 = load v0+96
+  v46:f64 = load v0+104
+  v47:f64 = load v0+112
+  v48:f64 = fma v45, v46, v47
+  call @show64(v48)
+  v49:f64 = fneg v45
+  v50:f64 = fma v49, v46, v47
+  call @show64(v50)
+  v51:f64 = fneg v47
+  v52:f64 = fma v45, v46, v51
+  call @show64(v52)
+  v53:f64 = fneg v45
+  v54:f64 = fneg v47
+  v55:f64 = fma v53, v46, v54
+  call @show64(v55)
+  v56:f64 = load v0+120
+  v57:f64 = load v0+128
+  v58:f64 = load v0+136
+  v59:f64 = fma v56, v57, v58
+  call @show64(v59)
+  v60:f64 = fneg v56
+  v61:f64 = fma v60, v57, v58
+  call @show64(v61)
+  v62:f64 = fneg v58
+  v63:f64 = fma v56, v57, v62
+  call @show64(v63)
+  v64:f64 = fneg v56
+  v65:f64 = fneg v58
+  v66:f64 = fma v64, v57, v65
+  call @show64(v66)
+  v67:f64 = load v0+144
+  v68:f64 = load v0+152
+  v69:f64 = load v0+160
+  v70:f64 = fma v67, v68, v69
+  call @show64(v70)
+  v71:f64 = fneg v67
+  v72:f64 = fma v71, v68, v69
+  call @show64(v72)
+  v73:f64 = fneg v69
+  v74:f64 = fma v67, v68, v73
+  call @show64(v74)
+  v75:f64 = fneg v67
+  v76:f64 = fneg v69
+  v77:f64 = fma v75, v68, v76
+  call @show64(v77)
+  v78:f64 = fmuladd v67, v68, v69
+  call @show64(v78)
+  v79:f64 = fneg v67
+  v80:f64 = fmuladd v79, v68, v69
+  call @show64(v80)
+  v81:f64 = fneg v69
+  v82:f64 = fmuladd v67, v68, v81
+  call @show64(v82)
+  v83:f64 = fneg v67
+  v84:f64 = fneg v69
+  v85:f64 = fmuladd v83, v68, v84
+  call @show64(v85)
+  v86:f64 = load v0+168
+  v87:f64 = load v0+176
+  v88:f64 = load v0+184
+  v89:f64 = fma v86, v87, v88
+  call @show64(v89)
+  v90:f64 = fneg v86
+  v91:f64 = fma v90, v87, v88
+  call @show64(v91)
+  v92:f64 = fneg v88
+  v93:f64 = fma v86, v87, v92
+  call @show64(v93)
+  v94:f64 = fneg v86
+  v95:f64 = fneg v88
+  v96:f64 = fma v94, v87, v95
+  call @show64(v96)
+  v97:f64 = fmuladd v86, v87, v88
+  call @show64(v97)
+  v98:f64 = fneg v86
+  v99:f64 = fmuladd v98, v87, v88
+  call @show64(v99)
+  v100:f64 = fneg v88
+  v101:f64 = fmuladd v86, v87, v100
+  call @show64(v101)
+  v102:f64 = fneg v86
+  v103:f64 = fneg v88
+  v104:f64 = fmuladd v102, v87, v103
+  call @show64(v104)
+  v105:f64 = load v0+192
+  v106:f64 = load v0+200
+  v107:f64 = load v0+208
+  v108:f64 = fma v105, v106, v107
+  call @show64(v108)
+  v109:f64 = fneg v105
+  v110:f64 = fma v109, v106, v107
+  call @show64(v110)
+  v111:f64 = fneg v107
+  v112:f64 = fma v105, v106, v111
+  call @show64(v112)
+  v113:f64 = fneg v105
+  v114:f64 = fneg v107
+  v115:f64 = fma v113, v106, v114
+  call @show64(v115)
+  v116:f64 = fmuladd v105, v106, v107
+  call @show64(v116)
+  v117:f64 = fneg v105
+  v118:f64 = fmuladd v117, v106, v107
+  call @show64(v118)
+  v119:f64 = fneg v107
+  v120:f64 = fmuladd v105, v106, v119
+  call @show64(v120)
+  v121:f64 = fneg v105
+  v122:f64 = fneg v107
+  v123:f64 = fmuladd v121, v106, v122
+  call @show64(v123)
+  v124:f64 = load v0+216
+  v125:f64 = load v0+224
+  v126:f64 = load v0+232
+  v127:f64 = fma v124, v125, v126
+  call @show64(v127)
+  v128:f64 = fneg v124
+  v129:f64 = fma v128, v125, v126
+  call @show64(v129)
+  v130:f64 = fneg v126
+  v131:f64 = fma v124, v125, v130
+  call @show64(v131)
+  v132:f64 = fneg v124
+  v133:f64 = fneg v126
+  v134:f64 = fma v132, v125, v133
+  call @show64(v134)
+  v135:f64 = fmuladd v124, v125, v126
+  call @show64(v135)
+  v136:f64 = fneg v124
+  v137:f64 = fmuladd v136, v125, v126
+  call @show64(v137)
+  v138:f64 = fneg v126
+  v139:f64 = fmuladd v124, v125, v138
+  call @show64(v139)
+  v140:f64 = fneg v124
+  v141:f64 = fneg v126
+  v142:f64 = fmuladd v140, v125, v141
+  call @show64(v142)
+  v143:f64 = load v0+240
+  v144:f64 = load v0+248
+  v145:f64 = load v0+256
+  v146:f64 = fma v143, v144, v145
+  call @show64(v146)
+  v147:f64 = fneg v143
+  v148:f64 = fma v147, v144, v145
+  call @show64(v148)
+  v149:f64 = fneg v145
+  v150:f64 = fma v143, v144, v149
+  call @show64(v150)
+  v151:f64 = fneg v143
+  v152:f64 = fneg v145
+  v153:f64 = fma v151, v144, v152
+  call @show64(v153)
+  v154:f64 = fmuladd v143, v144, v145
+  call @show64(v154)
+  v155:f64 = fneg v143
+  v156:f64 = fmuladd v155, v144, v145
+  call @show64(v156)
+  v157:f64 = fneg v145
+  v158:f64 = fmuladd v143, v144, v157
+  call @show64(v158)
+  v159:f64 = fneg v143
+  v160:f64 = fneg v145
+  v161:f64 = fmuladd v159, v144, v160
+  call @show64(v161)
+  v162:f64 = load v0+264
+  v163:f64 = load v0+272
+  v164:f64 = load v0+280
+  v165:f64 = fma v162, v163, v164
+  call @show64(v165)
+  v166:f64 = fneg v162
+  v167:f64 = fma v166, v163, v164
+  call @show64(v167)
+  v168:f64 = fneg v164
+  v169:f64 = fma v162, v163, v168
+  call @show64(v169)
+  v170:f64 = fneg v162
+  v171:f64 = fneg v164
+  v172:f64 = fma v170, v163, v171
+  call @show64(v172)
+  v173:f64 = fmuladd v162, v163, v164
+  call @show64(v173)
+  v174:f64 = fneg v162
+  v175:f64 = fmuladd v174, v163, v164
+  call @show64(v175)
+  v176:f64 = fneg v164
+  v177:f64 = fmuladd v162, v163, v176
+  call @show64(v177)
+  v178:f64 = fneg v162
+  v179:f64 = fneg v164
+  v180:f64 = fmuladd v178, v163, v179
+  call @show64(v180)
+  v181:f64 = load v0+288
+  v182:f64 = load v0+296
+  v183:f64 = load v0+304
+  v184:f64 = fma v181, v182, v183
+  call @show64(v184)
+  v185:f64 = fneg v181
+  v186:f64 = fma v185, v182, v183
+  call @show64(v186)
+  v187:f64 = fneg v183
+  v188:f64 = fma v181, v182, v187
+  call @show64(v188)
+  v189:f64 = fneg v181
+  v190:f64 = fneg v183
+  v191:f64 = fma v189, v182, v190
+  call @show64(v191)
+  v192:f64 = fmuladd v181, v182, v183
+  call @show64(v192)
+  v193:f64 = fneg v181
+  v194:f64 = fmuladd v193, v182, v183
+  call @show64(v194)
+  v195:f64 = fneg v183
+  v196:f64 = fmuladd v181, v182, v195
+  call @show64(v196)
+  v197:f64 = fneg v181
+  v198:f64 = fneg v183
+  v199:f64 = fmuladd v197, v182, v198
+  call @show64(v199)
+  v200:f64 = load v0+312
+  v201:f64 = load v0+320
+  v202:f64 = load v0+328
+  v203:f64 = fma v200, v201, v202
+  call @show64(v203)
+  v204:f64 = fneg v200
+  v205:f64 = fma v204, v201, v202
+  call @show64(v205)
+  v206:f64 = fneg v202
+  v207:f64 = fma v200, v201, v206
+  call @show64(v207)
+  v208:f64 = fneg v200
+  v209:f64 = fneg v202
+  v210:f64 = fma v208, v201, v209
+  call @show64(v210)
+  v211:f64 = fmuladd v200, v201, v202
+  call @show64(v211)
+  v212:f64 = fneg v200
+  v213:f64 = fmuladd v212, v201, v202
+  call @show64(v213)
+  v214:f64 = fneg v202
+  v215:f64 = fmuladd v200, v201, v214
+  call @show64(v215)
+  v216:f64 = fneg v200
+  v217:f64 = fneg v202
+  v218:f64 = fmuladd v216, v201, v217
+  call @show64(v218)
+  v219:f64 = load v0+336
+  v220:f64 = load v0+344
+  v221:f64 = load v0+352
+  v222:f64 = fma v219, v220, v221
+  call @show64(v222)
+  v223:f64 = fneg v219
+  v224:f64 = fma v223, v220, v221
+  call @show64(v224)
+  v225:f64 = fneg v221
+  v226:f64 = fma v219, v220, v225
+  call @show64(v226)
+  v227:f64 = fneg v219
+  v228:f64 = fneg v221
+  v229:f64 = fma v227, v220, v228
+  call @show64(v229)
+  v230:f64 = fmuladd v219, v220, v221
+  call @show64(v230)
+  v231:f64 = fneg v219
+  v232:f64 = fmuladd v231, v220, v221
+  call @show64(v232)
+  v233:f64 = fneg v221
+  v234:f64 = fmuladd v219, v220, v233
+  call @show64(v234)
+  v235:f64 = fneg v219
+  v236:f64 = fneg v221
+  v237:f64 = fmuladd v235, v220, v236
+  call @show64(v237)
+  ret
+}
+
+fn @cases_f32() {
+b0:
+  v0:ptr = addr @f32s
+  v1:f32 = load v0+0
+  v2:f32 = load v0+4
+  v3:f32 = load v0+8
+  v4:f32 = fma v1, v2, v3
+  call @show32(v4)
+  v5:f32 = fneg v1
+  v6:f32 = fma v5, v2, v3
+  call @show32(v6)
+  v7:f32 = fneg v3
+  v8:f32 = fma v1, v2, v7
+  call @show32(v8)
+  v9:f32 = fneg v1
+  v10:f32 = fneg v3
+  v11:f32 = fma v9, v2, v10
+  call @show32(v11)
+  v12:f32 = load v0+12
+  v13:f32 = load v0+16
+  v14:f32 = load v0+20
+  v15:f32 = fma v12, v13, v14
+  call @show32(v15)
+  v16:f32 = fneg v12
+  v17:f32 = fma v16, v13, v14
+  call @show32(v17)
+  v18:f32 = fneg v14
+  v19:f32 = fma v12, v13, v18
+  call @show32(v19)
+  v20:f32 = fneg v12
+  v21:f32 = fneg v14
+  v22:f32 = fma v20, v13, v21
+  call @show32(v22)
+  v23:f32 = load v0+24
+  v24:f32 = load v0+28
+  v25:f32 = load v0+32
+  v26:f32 = fma v23, v24, v25
+  call @show32(v26)
+  v27:f32 = fneg v23
+  v28:f32 = fma v27, v24, v25
+  call @show32(v28)
+  v29:f32 = fneg v25
+  v30:f32 = fma v23, v24, v29
+  call @show32(v30)
+  v31:f32 = fneg v23
+  v32:f32 = fneg v25
+  v33:f32 = fma v31, v24, v32
+  call @show32(v33)
+  v34:f32 = load v0+36
+  v35:f32 = load v0+40
+  v36:f32 = load v0+44
+  v37:f32 = fma v34, v35, v36
+  call @show32(v37)
+  v38:f32 = fneg v34
+  v39:f32 = fma v38, v35, v36
+  call @show32(v39)
+  v40:f32 = fneg v36
+  v41:f32 = fma v34, v35, v40
+  call @show32(v41)
+  v42:f32 = fneg v34
+  v43:f32 = fneg v36
+  v44:f32 = fma v42, v35, v43
+  call @show32(v44)
+  v45:f32 = load v0+48
+  v46:f32 = load v0+52
+  v47:f32 = load v0+56
+  v48:f32 = fma v45, v46, v47
+  call @show32(v48)
+  v49:f32 = fneg v45
+  v50:f32 = fma v49, v46, v47
+  call @show32(v50)
+  v51:f32 = fneg v47
+  v52:f32 = fma v45, v46, v51
+  call @show32(v52)
+  v53:f32 = fneg v45
+  v54:f32 = fneg v47
+  v55:f32 = fma v53, v46, v54
+  call @show32(v55)
+  v56:f32 = load v0+60
+  v57:f32 = load v0+64
+  v58:f32 = load v0+68
+  v59:f32 = fma v56, v57, v58
+  call @show32(v59)
+  v60:f32 = fneg v56
+  v61:f32 = fma v60, v57, v58
+  call @show32(v61)
+  v62:f32 = fneg v58
+  v63:f32 = fma v56, v57, v62
+  call @show32(v63)
+  v64:f32 = fneg v56
+  v65:f32 = fneg v58
+  v66:f32 = fma v64, v57, v65
+  call @show32(v66)
+  v67:f32 = fmuladd v56, v57, v58
+  call @show32(v67)
+  v68:f32 = fneg v56
+  v69:f32 = fmuladd v68, v57, v58
+  call @show32(v69)
+  v70:f32 = fneg v58
+  v71:f32 = fmuladd v56, v57, v70
+  call @show32(v71)
+  v72:f32 = fneg v56
+  v73:f32 = fneg v58
+  v74:f32 = fmuladd v72, v57, v73
+  call @show32(v74)
+  v75:f32 = load v0+72
+  v76:f32 = load v0+76
+  v77:f32 = load v0+80
+  v78:f32 = fma v75, v76, v77
+  call @show32(v78)
+  v79:f32 = fneg v75
+  v80:f32 = fma v79, v76, v77
+  call @show32(v80)
+  v81:f32 = fneg v77
+  v82:f32 = fma v75, v76, v81
+  call @show32(v82)
+  v83:f32 = fneg v75
+  v84:f32 = fneg v77
+  v85:f32 = fma v83, v76, v84
+  call @show32(v85)
+  v86:f32 = fmuladd v75, v76, v77
+  call @show32(v86)
+  v87:f32 = fneg v75
+  v88:f32 = fmuladd v87, v76, v77
+  call @show32(v88)
+  v89:f32 = fneg v77
+  v90:f32 = fmuladd v75, v76, v89
+  call @show32(v90)
+  v91:f32 = fneg v75
+  v92:f32 = fneg v77
+  v93:f32 = fmuladd v91, v76, v92
+  call @show32(v93)
+  v94:f32 = load v0+84
+  v95:f32 = load v0+88
+  v96:f32 = load v0+92
+  v97:f32 = fma v94, v95, v96
+  call @show32(v97)
+  v98:f32 = fneg v94
+  v99:f32 = fma v98, v95, v96
+  call @show32(v99)
+  v100:f32 = fneg v96
+  v101:f32 = fma v94, v95, v100
+  call @show32(v101)
+  v102:f32 = fneg v94
+  v103:f32 = fneg v96
+  v104:f32 = fma v102, v95, v103
+  call @show32(v104)
+  v105:f32 = fmuladd v94, v95, v96
+  call @show32(v105)
+  v106:f32 = fneg v94
+  v107:f32 = fmuladd v106, v95, v96
+  call @show32(v107)
+  v108:f32 = fneg v96
+  v109:f32 = fmuladd v94, v95, v108
+  call @show32(v109)
+  v110:f32 = fneg v94
+  v111:f32 = fneg v96
+  v112:f32 = fmuladd v110, v95, v111
+  call @show32(v112)
+  v113:f32 = load v0+96
+  v114:f32 = load v0+100
+  v115:f32 = load v0+104
+  v116:f32 = fma v113, v114, v115
+  call @show32(v116)
+  v117:f32 = fneg v113
+  v118:f32 = fma v117, v114, v115
+  call @show32(v118)
+  v119:f32 = fneg v115
+  v120:f32 = fma v113, v114, v119
+  call @show32(v120)
+  v121:f32 = fneg v113
+  v122:f32 = fneg v115
+  v123:f32 = fma v121, v114, v122
+  call @show32(v123)
+  v124:f32 = fmuladd v113, v114, v115
+  call @show32(v124)
+  v125:f32 = fneg v113
+  v126:f32 = fmuladd v125, v114, v115
+  call @show32(v126)
+  v127:f32 = fneg v115
+  v128:f32 = fmuladd v113, v114, v127
+  call @show32(v128)
+  v129:f32 = fneg v113
+  v130:f32 = fneg v115
+  v131:f32 = fmuladd v129, v114, v130
+  call @show32(v131)
+  v132:f32 = load v0+108
+  v133:f32 = load v0+112
+  v134:f32 = load v0+116
+  v135:f32 = fma v132, v133, v134
+  call @show32(v135)
+  v136:f32 = fneg v132
+  v137:f32 = fma v136, v133, v134
+  call @show32(v137)
+  v138:f32 = fneg v134
+  v139:f32 = fma v132, v133, v138
+  call @show32(v139)
+  v140:f32 = fneg v132
+  v141:f32 = fneg v134
+  v142:f32 = fma v140, v133, v141
+  call @show32(v142)
+  v143:f32 = fmuladd v132, v133, v134
+  call @show32(v143)
+  v144:f32 = fneg v132
+  v145:f32 = fmuladd v144, v133, v134
+  call @show32(v145)
+  v146:f32 = fneg v134
+  v147:f32 = fmuladd v132, v133, v146
+  call @show32(v147)
+  v148:f32 = fneg v132
+  v149:f32 = fneg v134
+  v150:f32 = fmuladd v148, v133, v149
+  call @show32(v150)
+  ret
+}
+
+export fn @main() -> i32 {
+b0:
+  call @cases_f64()
+  call @cases_f32()
+  v0:i32 = iconst 0
+  ret v0
+}

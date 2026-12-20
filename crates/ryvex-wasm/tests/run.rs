@@ -1381,3 +1381,18 @@ fn regressions() {
 fn roundings_of_floats() {
     check("roundings", include_str!("../../ryvex-ir/tests/roundings.ry-ir"));
 }
+
+/// The multiplication-additions of floats: WebAssembly has no fused one, so
+/// that `fma` and `fmaf` are imported (the C library of the host computes
+/// them), and `fmuladd` is a multiplication then an addition, which runs as
+/// the interpreter computes it.
+#[test]
+fn multiplication_additions_call_the_c_library() {
+    let text = include_str!("../../ryvex-ir/tests/fma.ry-ir");
+    let (_, wasm) = build("fma", text);
+    let named = |s: &[u8]| wasm.windows(s.len()).any(|w| w == s);
+    // `env.fma` and `env.fmaf`, functions.
+    assert!(named(b"\x03env\x03fma\x00") && named(b"\x03env\x04fmaf\x00"));
+    let fmuladd: String = text.lines().map(|l| l.replace(" = fma v", " = fmuladd v") + "\n").collect();
+    check("fmuladd", &fmuladd);
+}

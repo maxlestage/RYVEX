@@ -93,6 +93,12 @@ impl<'f> Builder<'f> {
         self.push(Inst::Select(c, a, b), Some(ty))
     }
 
+    /// `a * b + c` of floats, fused or not as `op` says.
+    pub fn fma(&mut self, op: FmaOp, a: Value, b: Value, c: Value) -> Value {
+        let ty = self.ty(a);
+        self.push(Inst::Fma(op, a, b, c), Some(ty))
+    }
+
     pub fn load(&mut self, ty: Type, addr: Value, offset: i32) -> Value {
         self.push(Inst::Load(addr, offset), Some(ty))
     }

@@ -464,6 +464,18 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// A fused multiplication-addition, rounded once (R4 type): `fmadd`
+    /// (`dst = a * b + c`), `fmsub` (`a * b - c`), `fnmsub` (`-(a * b) +
+    /// c`) or `fnmadd` (`-(a * b) - c`), its major opcode `opcode` (see
+    /// [`fmadd`]).
+    FMadd {
+        opcode: u32,
+        double: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+    },
     /// A copy of the 64 bits of a float register.
     FMov {
         dst: Reg,
@@ -528,6 +540,12 @@ impl MachInst for Inst {
             | Inst::Div { dst, a, b, .. } => {
                 f(a, Use);
                 f(b, Use);
+                f(dst, Def)
+            }
+            Inst::FMadd { dst, a, b, c, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(c, Use);
                 f(dst, Def)
             }
             Inst::AluImm { dst, src, .. }
@@ -695,6 +713,23 @@ pub fn enc_j(rd: u8, off: i32) -> u32 {
 /// An instruction of the OP-FP major opcode.
 fn enc_fp(funct5: u32, double: bool, rd: u8, rs1: u8, rs2: u8, rm: u32) -> u32 {
     enc_r(0x53, rd, rm, rs1, rs2, (funct5 << 2) | double as u32)
+}
+
+/// The major opcode of the fused multiplication-addition of floats `a * b +
+/// c` with the product negated (`neg_product`) and the addend negated
+/// (`neg_addend`): `fmadd`, `fmsub`, `fnmsub`, `fnmadd`.
+pub fn fmadd(neg_product: bool, neg_addend: bool) -> u32 {
+    match (neg_product, neg_addend) {
+        (false, false) => 0x43,
+        (false, true) => 0x47,
+        (true, false) => 0x4b,
+        (true, true) => 0x4f,
+    }
+}
+
+/// An instruction of type R4: `rd = rs1 * rs2 + rs3` and its negations.
+fn enc_r4(opcode: u32, double: bool, rd: u8, rs1: u8, rs2: u8, rs3: u8, rm: u32) -> u32 {
+    n(rs3) << 27 | (double as u32) << 25 | n(rs2) << 20 | n(rs1) << 15 | rm << 12 | n(rd) << 7 | opcode
 }
 
 pub const UNIMP: u32 = 0xc000_1073;
@@ -1149,6 +1184,9 @@ impl Asm {
                 let b = if *op == FOp::Sqrt { 0 } else { r(b) };
                 self.word(enc_fp(f5, *double, r(dst), r(a), b, rm))
             }
+            Inst::FMadd { opcode, double, dst, a, b, c } => {
+                self.word(enc_r4(*opcode, *double, r(dst), r(a), r(b), r(c), RNE))
+            }
             Inst::FMov { dst, src } => {
                 if dst != src {
                     self.word(enc_fp(4, true, r(dst), r(src), r(src), 0))
@@ -1269,6 +1307,12 @@ mod tests {
         assert_eq!(enc_r(op, A0, f3, A1, A2, f7), 0x02c5_9533); // mulh a0, a1, a2
         let (op, f3, f7) = AluOp::Mulhu.code();
         assert_eq!(enc_r(op, A0, f3, A1, A2, f7), 0x02c5_b533); // mulhu a0, a1, a2
+        // fmadd.d fa0, fa1, fa2, fa3, rne / fmsub.s ft0, ft1, ft2, ft3, rne /
+        // fnmsub.d fs0, fs1, fa0, fa1, rne / fnmadd.s fa5, fa4, fa3, fa2, rne
+        assert_eq!(enc_r4(fmadd(false, false), true, 10, 11, 12, 13, RNE), 0x6ac5_8543);
+        assert_eq!(enc_r4(fmadd(false, true), false, 0, 1, 2, 3, RNE), 0x1820_8047);
+        assert_eq!(enc_r4(fmadd(true, false), true, 8, 9, 10, 11, RNE), 0x5aa4_844b);
+        assert_eq!(enc_r4(fmadd(true, true), false, 15, 14, 13, 12, RNE), 0x60d7_07cf);
     }
 
     fn b_offset(w: u32) -> i32 {

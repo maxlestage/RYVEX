@@ -411,6 +411,17 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// A fused multiplication-addition, rounded once: `fmadd` (`dst = c +
+    /// a * b`), `fmsub` (`c - a * b`), `fnmadd` (`-c - a * b`) or
+    /// `fnmsub` (`a * b - c`), as `word` says (see [`fmadd`]).
+    FMadd {
+        word: u32,
+        double: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+    },
     FNeg {
         double: bool,
         dst: Reg,
@@ -581,6 +592,12 @@ impl MachInst for Inst {
                 f(b, Use);
                 f(dst, Def)
             }
+            Inst::FMadd { dst, a, b, c, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(c, Use);
+                f(dst, Def)
+            }
             Inst::InsHigh { dst, src } => {
                 f(src, Use);
                 f(dst, UseDef)
@@ -740,7 +757,18 @@ fn sf(wide: bool) -> u32 {
     (wide as u32) << 31
 }
 
-/// `ftype` of the float instructions: 0 for single, 1 for double.
+/// The fused multiplication-addition of floats `a * b + c` with the
+/// product negated (`neg_product`) and the addend negated (`neg_addend`):
+/// `fmadd`, `fmsub`, `fnmsub`, `fnmadd` (see [`Inst::FMadd`]).
+pub fn fmadd(neg_product: bool, neg_addend: bool) -> u32 {
+    match (neg_product, neg_addend) {
+        (false, false) => 0x1f00_0000,
+        (true, false) => 0x1f00_8000,
+        (false, true) => 0x1f20_8000,
+        (true, true) => 0x1f20_0000,
+    }
+}
+
 /// The scalar rounding of a float to an integer, and that of the lanes of
 /// a vector (`.4s`; bit 22 set for `.2d`): `frintm` toward minus
 /// infinity, `frintp` toward plus infinity, `frintz` toward zero, `frintn`
@@ -760,6 +788,7 @@ pub fn frint(op: ryvex_ir::UnOp) -> Option<(u32, u32)> {
     })
 }
 
+/// `ftype` of the float instructions: 0 for single, 1 for double.
 fn ftype(double: bool) -> u32 {
     (double as u32) << 22
 }
@@ -1187,6 +1216,9 @@ impl Asm {
                 };
                 self.w(0x1e20_0000 | ftype(*double) | opc | fpr(*b) << 16 | fpr(*a) << 5 | fpr(*dst))
             }
+            Inst::FMadd { word, double, dst, a, b, c } => {
+                self.w(word | ftype(*double) | fpr(*b) << 16 | fpr(*c) << 10 | fpr(*a) << 5 | fpr(*dst))
+            }
             Inst::FNeg { double, dst, src } => self.w(0x1e21_4000 | ftype(*double) | fpr(*src) << 5 | fpr(*dst)),
             Inst::FSqrt { double, dst, src } => self.w(0x1e21_c000 | ftype(*double) | fpr(*src) << 5 | fpr(*dst)),
             Inst::FRint { word, double, dst, src } => self.w(word | ftype(*double) | fpr(*src) << 5 | fpr(*dst)),
@@ -1341,6 +1373,14 @@ mod tests {
         assert_eq!(one(Inst::Bfm { signed: true, wide: true, dst: x(0), src: x(1), immr: 0, imms: 31 }), [0x93407c20]);
         // fadd d0, d1, d2
         assert_eq!(one(Inst::FAlu { op: FOp::Add, double: true, dst: v(0), a: v(1), b: v(2) }), [0x1e622820]);
+        // fmadd d0, d1, d2, d3 / fmsub s4, s5, s6, s7 / fnmsub d8, d9, d10, d11 / fnmadd s1, s2, s3, s4
+        let fma = |(np, nc), double, d, a, b, c| {
+            one(Inst::FMadd { word: fmadd(np, nc), double, dst: v(d), a: v(a), b: v(b), c: v(c) })
+        };
+        assert_eq!(fma((false, false), true, 0, 1, 2, 3), [0x1f420c20]);
+        assert_eq!(fma((true, false), false, 4, 5, 6, 7), [0x1f069ca4]);
+        assert_eq!(fma((false, true), true, 8, 9, 10, 11), [0x1f6aad28]);
+        assert_eq!(fma((true, true), false, 1, 2, 3, 4), [0x1f231041]);
         // fcvt d0, s1
         assert_eq!(one(Inst::FCvt { to_double: true, dst: v(0), src: v(1) }), [0x1e22c020]);
         // fmov d0, x1

@@ -1007,3 +1007,56 @@ fn roundings_minimum_and_modf() {
         .count();
     assert_eq!(vectors, 2, "{main}");
 }
+
+/// `llvm.fma` is the `fma` of the IR, rounded once, of scalars and lane by
+/// lane of vectors; `llvm.fmuladd` its `fmuladd` (on a vector of the IR, a
+/// multiplication then an addition of the vectors). Neither calls the C
+/// library in the module: the backend whose target has no instruction
+/// does.
+#[test]
+fn fused_multiplication_additions() {
+    let text = r#"
+declare double @llvm.fma.f64(double, double, double)
+declare float @llvm.fma.f32(float, float, float)
+declare <2 x double> @llvm.fma.v2f64(<2 x double>, <2 x double>, <2 x double>)
+declare double @llvm.fmuladd.f64(double, double, double)
+declare <2 x double> @llvm.fmuladd.v2f64(<2 x double>, <2 x double>, <2 x double>)
+
+define double @f(double %a, double %b, double %c) {
+  %r = call double @llvm.fma.f64(double %a, double %b, double %c)
+  ret double %r
+}
+
+define i32 @main() {
+  %x = call double @f(double 0x3FF0000000000001, double 0x3FEFFFFFFFFFFFFE, double -1.0)
+  %bx = bitcast double %x to i64
+  %ok1 = icmp eq i64 %bx, -5084563979301289984
+  %y = call float @llvm.fma.f32(float 0x3FF0000020000000, float 0x3FEFFFFFC0000000, float -1.0)
+  %by = bitcast float %y to i32
+  %ok2 = icmp eq i32 %by, -1468006400
+  %v = call <2 x double> @llvm.fma.v2f64(<2 x double> <double 0x3FB999999999999A, double 2.0>, <2 x double> <double 10.0, double 3.0>, <2 x double> <double -1.0, double 1.0>)
+  %v0 = extractelement <2 x double> %v, i64 0
+  %ok3 = fcmp oeq double %v0, 0x3C90000000000000
+  %v1 = extractelement <2 x double> %v, i64 1
+  %ok4 = fcmp oeq double %v1, 7.0
+  %m = call double @llvm.fmuladd.f64(double 2.0, double 3.0, double 1.0)
+  %ok5 = fcmp oeq double %m, 7.0
+  %w = call <2 x double> @llvm.fmuladd.v2f64(<2 x double> <double 2.0, double 3.0>, <2 x double> <double 3.0, double 3.0>, <2 x double> <double 1.0, double 1.0>)
+  %w1 = extractelement <2 x double> %w, i64 1
+  %ok6 = fcmp oeq double %w1, 10.0
+  %a1 = and i1 %ok1, %ok2
+  %a2 = and i1 %a1, %ok3
+  %a3 = and i1 %a2, %ok4
+  %a4 = and i1 %a3, %ok5
+  %a5 = and i1 %a4, %ok6
+  %r = zext i1 %a5 to i32
+  ret i32 %r
+}
+"#;
+    assert_eq!(run(text).1, 1);
+    let m = ryvex_llvm::import(text, Arch::X86_64).unwrap();
+    let printed = m.to_string();
+    assert!(printed.contains(":f64 = fma v") && printed.contains(":f32 = fma v"), "{printed}");
+    assert!(printed.contains(":f64 = fmuladd v"), "{printed}");
+    assert!(!printed.contains("call @fma"), "{printed}");
+}

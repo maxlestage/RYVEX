@@ -615,6 +615,34 @@ named_enum! {
 }
 
 named_enum! {
+    /// The multiplication-additions of floats: `a * b + c` of three values
+    /// of one float type (`f32` or `f64`), giving that type
+    /// ([`Inst::Fma`]). `fma` is fused: the exact `a * b + c` rounded once,
+    /// as C's `fma` computes it, with no `errno`; a backend whose target has
+    /// no such instruction calls `fma` (`fmaf`) of the C library
+    /// (`ryvex_codegen::fma`). `fmuladd` is either that or the product
+    /// rounded, then the sum rounded, whichever the target computes faster
+    /// (LLVM's `llvm.fmuladd`, what C contracts, `-ffp-contract=on`): fused
+    /// where the target has the instruction, two operations elsewhere. The
+    /// interpreter computes it in two operations, and the folding of
+    /// constants folds it where both give the same.
+    FmaOp { Fused = "fma", MulAdd = "fmuladd" }
+}
+
+impl FmaOp {
+    /// What the operation gives of floats of type `ty` (`f32` or `f64`,
+    /// their values given as `f64`s): `fmuladd` in two operations.
+    pub fn eval(self, ty: Type, a: f64, b: f64, c: f64) -> f64 {
+        match (self, ty == Type::F32) {
+            (FmaOp::Fused, true) => (a as f32).mul_add(b as f32, c as f32) as f64,
+            (FmaOp::Fused, false) => a.mul_add(b, c),
+            (FmaOp::MulAdd, true) => ((a as f32 * b as f32) + c as f32) as f64,
+            (FmaOp::MulAdd, false) => a * b + c,
+        }
+    }
+}
+
+named_enum! {
     /// Float comparisons, ordered (false when one side is NaN) except `une`.
     FCond { Eq = "oeq", Ne = "une", Lt = "olt", Le = "ole", Gt = "ogt", Ge = "oge" }
 }
@@ -983,6 +1011,9 @@ pub enum Inst {
     Cast(CastOp, Value),
     /// `cond != 0 ? a : b`.
     Select(Value, Value, Value),
+    /// `a * b + c` of floats of the instruction's type, a scalar, fused or
+    /// not as the operation says ([`FmaOp`]): (op, a, b, c).
+    Fma(FmaOp, Value, Value, Value),
     /// A vector constant ([`Type::Vector`], [`Type::Wide`]): its 16 or 32
     /// bytes, lane `i` in bytes `i * w` to `(i + 1) * w` (`w` the bytes of
     /// a lane), each lane least significant byte first whatever the byte
@@ -1257,7 +1288,7 @@ impl Inst {
             | Inst::VSplat(a)
             | Inst::VExtract(a, _)
             | Inst::VHalf(a, _) => f(*a),
-            Inst::Select(a, b, c) => {
+            Inst::Select(a, b, c) | Inst::Fma(_, a, b, c) => {
                 f(*a);
                 f(*b);
                 f(*c)
@@ -1319,7 +1350,7 @@ impl Inst {
             | Inst::VSplat(a)
             | Inst::VExtract(a, _)
             | Inst::VHalf(a, _) => f(a),
-            Inst::Select(a, b, c) => {
+            Inst::Select(a, b, c) | Inst::Fma(_, a, b, c) => {
                 f(a);
                 f(b);
                 f(c)
@@ -1384,6 +1415,7 @@ impl Inst {
             | Inst::Fcmp(..)
             | Inst::Cast(..)
             | Inst::Select(..)
+            | Inst::Fma(..)
             | Inst::Addr(_)
             | Inst::Copy(_)
             | Inst::VConst(_)

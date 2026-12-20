@@ -9,10 +9,13 @@
 //! its `ffloor`, `fceil`, `ftrunc`, `fround`, `fnearest` and `frint`, of
 //! whole vectors where they are vectors of the IR; `llvm.modf`, `llvm.minimum` and
 //! `llvm.maximum` (a NaN given back, -0 below +0) are expanded from them
-//! and from comparisons. The other mathematical functions (`llvm.pow`,
-//! `llvm.fma`...) become calls to the C math library, which the system
-//! linker adds (`-lm`); `llvm.fmuladd` is a multiplication then an
-//! addition.
+//! and from comparisons. `llvm.fma` is the `fma` of the IR, rounded once,
+//! which a target without the instruction computes by a call to `fma`;
+//! `llvm.fmuladd` its `fmuladd`, fused where the target has the
+//! instruction, a multiplication then an addition elsewhere (on vectors of
+//! the IR, always: their lanes are not fused). The other mathematical
+//! functions (`llvm.pow`, `llvm.exp`...) become calls to the C math
+//! library, which the system linker adds (`-lm`).
 
 use crate::Error;
 use crate::abi::Abi;
@@ -20,7 +23,7 @@ use crate::layout::{container, show};
 use crate::llvm::{Arg, Const, Operand, Ty};
 use crate::translate::{Fx, Sc};
 use ryvex_codegen::int128::{self, Pair};
-use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, ICond, Inst, Type, UnOp, Value};
+use ryvex_ir::{BinOp, ByteOrder, CastOp, FCond, FmaOp, ICond, Inst, Type, UnOp, Value};
 
 fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
     Err(Error::new(0, msg))
@@ -44,7 +47,6 @@ fn libm(base: &str) -> Option<&'static str> {
         "log2" => "log2",
         "log10" => "log10",
         "pow" => "pow",
-        "fma" => "fma",
         "ldexp" => "ldexp",
         "asin" => "asin",
         "acos" => "acos",
@@ -243,18 +245,22 @@ impl Fx<'_, '_> {
                 }
                 Ok(out)
             }
-            "fmuladd" => {
+            "fmuladd" | "fma" => {
                 let x = self.arg(a(0)?)?;
                 let y = self.arg(a(1)?)?;
                 let z = self.arg(a(2)?)?;
-                // A vector of the IR whole (see `crate::vectors`).
-                if let Some(m) = self.vector_bin("fmul", ret, &x, &y) {
+                // A vector of the IR whole (see `crate::vectors`), whose
+                // lanes `llvm.fmuladd` lets be rounded twice.
+                if base == "fmuladd"
+                    && let Some(m) = self.vector_bin("fmul", ret, &x, &y)
+                {
                     return Ok(self.vector_bin("fadd", ret, &m, &z).expect("the same vector"));
                 }
+                let op = if base == "fma" { FmaOp::Fused } else { FmaOp::MulAdd };
                 let mut out = vec![];
                 for i in 0..x.len() {
-                    let m = self.bin(BinOp::FMul, x[i], y[i]);
-                    out.push(self.bin(BinOp::FAdd, m, z[i]));
+                    let t = self.ty(x[i]);
+                    out.push(self.push(Inst::Fma(op, x[i], y[i], z[i]), Some(t)));
                 }
                 Ok(out)
             }

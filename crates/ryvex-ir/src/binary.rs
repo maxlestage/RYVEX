@@ -449,6 +449,13 @@ pub fn write_inst(w: &mut Writer, inst: &Inst) {
             w.value(*a);
             w.value(*b);
         }
+        Inst::Fma(op, a, b, c) => {
+            w.u8(39);
+            w.u8(index_of(FmaOp::ALL, op));
+            w.value(*a);
+            w.value(*b);
+            w.value(*c);
+        }
         Inst::Debug(var, what) => {
             w.u8(27);
             w.uint(*var as u64);
@@ -557,6 +564,7 @@ fn read_inst(r: &mut Reader) -> Result<Inst> {
         36 => Inst::VShuffle(r.value()?, r.value()?, read_vector_bytes(r)?),
         37 => Inst::VHalf(r.value()?, r.u8()?),
         38 => Inst::VConcat(r.value()?, r.value()?),
+        39 => Inst::Fma(r.named(FmaOp::ALL)?, r.value()?, r.value()?, r.value()?),
         _ => return Err(bad()),
     })
 }

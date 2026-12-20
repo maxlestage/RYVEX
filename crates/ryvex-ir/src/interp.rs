@@ -334,6 +334,7 @@ impl<'m> Interpreter<'m> {
                     Inst::Unary(UnOp::FNeg, a) => unfloat(t, -float(t, g(*a))),
                     Inst::Unary(UnOp::FSqrt, a) => unfloat(t, sqrt(t, float(t, g(*a)))),
                     Inst::Unary(op, a) => unfloat(t, op.round(t, float(t, g(*a)))),
+                    Inst::Fma(op, a, b, c) => unfloat(t, op.eval(t, float(t, g(*a)), float(t, g(*b)), float(t, g(*c)))),
                     Inst::Icmp(c, a, b) => c.eval(f.value_type(*a), g(*a), g(*b)) as u64,
                     Inst::Fcmp(c, a, b) => {
                         let at = f.value_type(*a);

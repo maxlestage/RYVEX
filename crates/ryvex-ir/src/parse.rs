@@ -606,6 +606,11 @@ impl Parser {
             let (x, y) = two(self)?;
             return Ok(Inst::Bin(b, x, y));
         }
+        if let Some(m) = FmaOp::from_name(&op) {
+            let (a, b) = two(self)?;
+            self.expect(',')?;
+            return Ok(Inst::Fma(m, a, b, self.value()?));
+        }
         if let Some(u) = UnOp::from_name(&op) {
             return Ok(Inst::Unary(u, self.value()?));
         }

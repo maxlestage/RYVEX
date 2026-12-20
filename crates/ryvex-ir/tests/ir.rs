@@ -989,6 +989,72 @@ fn roundings_of_floats_and_vectors() {
     }
 }
 
+/// The multiplication-additions: `tests/fma.ry-ir` prints, by the
+/// interpreter, what Rust's `mul_add` gives (rounded once) for `fma`, and
+/// for `fmuladd` the product then the sum, the same there (its products are
+/// exact). The text and the binary form keep both; the verifier wants three
+/// floats of the type of the result.
+#[test]
+fn multiplication_additions_of_floats() {
+    let text = include_str!("fma.ry-ir");
+    let m = parse::module(text).unwrap();
+    verify::module(&m).unwrap();
+    let printed = m.to_string();
+    assert_eq!(parse::module(&printed).unwrap().to_string(), printed);
+    assert_eq!(binary::read_module(&binary::module(&m)).unwrap().to_string(), printed);
+    assert!(printed.contains(":f64 = fma v") && printed.contains(":f32 = fmuladd v"), "{printed}");
+    let out = interp::run(&m, "main", &[], 10_000_000).unwrap();
+    let lines: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_string).collect();
+    let show = |bits: u64, nan: bool| if nan { "nan".to_string() } else { format!("{bits:016x}") };
+    // The operands as the data of the file has them, and what each gives.
+    let data = |name: &str| m.data.iter().find(|d| d.name == name).unwrap().bytes.clone();
+    let mut want = vec![];
+    for (i, w) in data("f64s").chunks(24).enumerate() {
+        let x: Vec<f64> = w.chunks(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect();
+        for fused in [true, false] {
+            // `fmuladd` from the seventh on, whose products are exact.
+            if !fused && i < 6 {
+                continue;
+            }
+            for (na, nc) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (a, c) = (if na { -x[0] } else { x[0] }, if nc { -x[2] } else { x[2] });
+                let r = if fused { a.mul_add(x[1], c) } else { a * x[1] + c };
+                want.push(show(r.to_bits(), r.is_nan()));
+            }
+        }
+    }
+    for (i, w) in data("f32s").chunks(12).enumerate() {
+        let x: Vec<f32> = w.chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        for fused in [true, false] {
+            // From the sixth on for `f32`.
+            if !fused && i < 5 {
+                continue;
+            }
+            for (na, nc) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (a, c) = (if na { -x[0] } else { x[0] }, if nc { -x[2] } else { x[2] });
+                let r = if fused { a.mul_add(x[1], c) } else { a * x[1] + c };
+                want.push(show(r.to_bits() as u64, r.is_nan()));
+            }
+        }
+    }
+    assert_eq!(lines, want);
+    // (1 + 2^-52)(1 - 2^-52) - 1 rounded once is -2^-104, not 0.
+    assert_eq!(lines[0], format!("{:016x}", (-(2f64.powi(-104))).to_bits()));
+    // -(2 * 3) - (-6): +0, the negation of an operand, not of the result.
+    let zero = lines.iter().filter(|l| *l == "0000000000000000").count();
+    assert!(zero >= 4, "{lines:?}");
+    let bad = [
+        "fn @f(i64) -> i64 {\nb0:\n  v0:i64 = param 0\n  v1:i64 = fma v0, v0, v0\n  ret v1\n}",
+        "fn @f(f64, f32) -> f64 {\nb0:\n  v0:f64 = param 0\n  v1:f32 = param 1\n  v2:f64 = fmuladd v0, v0, v1\n  ret v2\n}",
+        "fn @f(f64x2) -> f64x2 {\nb0:\n  v0:f64x2 = param 0\n  v1:f64x2 = fma v0, v0, v0\n  ret v1\n}",
+    ];
+    for text in bad {
+        let f = parse::function(text).unwrap();
+        let err = verify::function(&f).unwrap_err().message;
+        assert!(err.contains("three floats of its type"), "{err:?}");
+    }
+}
+
 /// The type tags of loads and stores: the text and the binary form keep
 /// them, a tag counts only on an access of its type, and two tags keep
 /// apart two scalars, or two members of one structure at other bytes.

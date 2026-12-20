@@ -39,7 +39,9 @@ mod joins;
 use crate::alias::{Analysis, Pts, Root};
 use crate::util::{Replacements, remove_marked};
 use ryvex_ir::analysis::{Cfg, DomTree};
-use ryvex_ir::{BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, Function, ICond, Inst, Type, TypeTag, UnOp, Value};
+use ryvex_ir::{
+    BinOp, Block, ByteOrder, CastOp, DataLayout, FCond, FmaOp, Function, ICond, Inst, Type, TypeTag, UnOp, Value,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A computation, as compared by value numbering.
@@ -54,6 +56,7 @@ enum Key {
     Fcmp(FCond, Value, Value),
     Cast(CastOp, Value, Type),
     Select(Value, Value, Value),
+    Fma(FmaOp, Value, Value, Value),
     Addr(String),
     Phi(Block, Vec<(Block, Value)>),
     VConst(Type, [u8; 32]),
@@ -93,6 +96,7 @@ fn key(f: &Function, b: Block, v: Value) -> Option<Key> {
         Inst::Fcmp(cond, a, c) => Key::Fcmp(*cond, *a, *c),
         Inst::Cast(op, a) => Key::Cast(*op, *a, ty),
         Inst::Select(c, a, x) => Key::Select(*c, *a, *x),
+        Inst::Fma(op, a, x, c) => Key::Fma(*op, *a, *x, *c),
         Inst::Addr(s) => Key::Addr(s.clone()),
         Inst::VConst(bytes) => Key::VConst(ty, *bytes),
         Inst::VBin(op, a, c) => {

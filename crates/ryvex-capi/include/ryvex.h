@@ -163,6 +163,17 @@ typedef enum ryvex_unop {
     RYVEX_UNOP_FRINT = 9
 } ryvex_unop_t;
 
+/* The multiplication-additions a * b + c of three floats of one type (f32 or
+ * f64), giving that type. FMA is fused: the exact a * b + c rounded once, as
+ * C's fma computes it; a target without the instruction calls fma (fmaf) of
+ * the C library. FMULADD is either that or the product rounded then the sum
+ * rounded, whichever the target computes faster (llvm.fmuladd): fused where
+ * the target has the instruction. */
+typedef enum ryvex_fma {
+    RYVEX_FMA_FMA = 0,
+    RYVEX_FMA_FMULADD = 1
+} ryvex_fma_t;
+
 /* Integer comparisons; the result is an i8, 0 or 1. */
 typedef enum ryvex_icond {
     RYVEX_ICMP_EQ = 0,
@@ -482,6 +493,10 @@ ryvex_status_t ryvex_build_fcmp(ryvex_builder_t *b, ryvex_fcond_t cond, ryvex_va
 /* Converts `a` to type `ty`. */
 ryvex_status_t ryvex_build_cast(ryvex_builder_t *b, ryvex_cast_t op, ryvex_value_t a, ryvex_type_t ty,
                                 ryvex_value_t *out);
+
+/* `a * b + c` of floats, fused or not as `op` says, of the type of `a`. */
+ryvex_status_t ryvex_build_fma(ryvex_builder_t *b, ryvex_fma_t op, ryvex_value_t a, ryvex_value_t x, ryvex_value_t c,
+                               ryvex_value_t *out);
 
 /* `cond != 0 ? a : c`, of the type of `a`. */
 ryvex_status_t ryvex_build_select(ryvex_builder_t *b, ryvex_value_t cond, ryvex_value_t a, ryvex_value_t c,

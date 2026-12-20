@@ -1,4 +1,6 @@
-/* The math library, linked with -lm, and float conversions around it. */
+/* The math library, linked with -lm, and float conversions around it. fma
+ * rounds once: the products below, rounded first, would give 0 (msvcrt.dll
+ * has no fma). */
 #include <stdio.h>
 #include <math.h>
 #include <float.h>
@@ -33,5 +35,15 @@ int main(void) {
     long rounded = lround(-2.5);
     printf("lround %ld\n", rounded);
     printf("cbrt %.4f\n", cbrt(27.0));
+#ifndef _WIN32
+    printf("fma %a %d\n", fma(0x1p+0 + 0x1p-52, 0x1p+0 - 0x1p-52, -1.0),
+           fma(0x1p+0 + 0x1p-52, 0x1p+0 - 0x1p-52, -1.0) != 0);
+    volatile double up = 0x1p+0 + 0x1p-52, down = 0x1p+0 - 0x1p-52, tenth = 0.1;
+    printf("fma %a %a %a\n", fma(up, down, -1.0), fma(-up, down, 1.0), fma(tenth, 10.0, -1.0));
+    volatile float upf = 0x1p+0f + 0x1p-23f, downf = 0x1p+0f - 0x1p-23f;
+    printf("fmaf %a %a\n", (double)fmaf(upf, downf, -1.0f), (double)fmaf(3.0f, 1.0f / 3.0f, -1.0f));
+    double huge = 1e308;
+    printf("fma %g %g\n", fma(huge, 2.0, -huge), fma(0.0, -2.0, -0.0));
+#endif
     return (int)(sqrt(144.0));
 }

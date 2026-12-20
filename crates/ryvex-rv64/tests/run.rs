@@ -1044,3 +1044,11 @@ fn too_many_results_are_refused() {
 fn roundings_of_floats() {
     check("roundings", include_str!("../../ryvex-ir/tests/roundings.ry-ir"));
 }
+
+/// The multiplication-additions of floats on edge values, rounded once
+/// (fmadd.d, fmsub.d, fnmsub.d, fnmadd.d and those of `f32`), and `fmuladd` where its product is exact: what the
+/// interpreter prints.
+#[test]
+fn fused_multiplication_additions() {
+    check("fma", include_str!("../../ryvex-ir/tests/fma.ry-ir"));
+}

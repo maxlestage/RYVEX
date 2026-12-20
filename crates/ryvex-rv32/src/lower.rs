@@ -211,6 +211,11 @@ pub fn lower(p: &Prepared) -> Lowered {
         {
             l.fused[c.index()] = true;
         }
+        // A negation of a float read once, by a multiplication-addition of
+        // the block: `fmsub`, `fnmsub` or `fnmadd` negate it.
+        for x in ryvex_codegen::fma::negations(f, &data.insts, &p.uses, true) {
+            l.fused[x.index()] = true;
+        }
         for &v in &data.insts {
             if !l.fused[v.index()] {
                 marks.mark(&l.out, Origin::Inst(v));
@@ -689,6 +694,14 @@ impl Lower<'_> {
                 }
             }
             I::Bin(op, a, b) => self.bin(v, op, a, b),
+            // `fmadd`, or with negations `fmsub`, `fnmsub`, `fnmadd`.
+            I::Fma(..) => {
+                let ([a, b, c], neg_product, neg_addend) = ryvex_codegen::fma::operands(f, v, &self.fused);
+                let opcode = fmadd(neg_product, neg_addend);
+                let double = self.ty(v) == Type::F64;
+                let (ra, rb, rc, d) = (self.reg(a), self.reg(b), self.reg(c), self.reg(v));
+                self.e(Inst::FMadd { opcode, double, dst: d, a: ra, b: rb, c: rc })
+            }
             I::Unary(op, a) => self.unary(v, op, a),
             I::Icmp(c, a, b) => {
                 let r = self.icmp(c, a, b);

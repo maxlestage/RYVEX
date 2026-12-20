@@ -14,7 +14,11 @@
 //!   in a unit that names `_Atomic`, nor any with `-fno-strict-aliasing`;
 //! - attributes and labels of asm where the headers of the GNU C library put
 //!   them, and those headers with `_FILE_OFFSET_BITS=64`, whose functions
-//!   are then renamed by labels of asm.
+//!   are then renamed by labels of asm;
+//! - `fma` and `fmaf` are the `fma` of the IR (a call with `-fno-builtin`),
+//!   and a product of floats that is an operand of a sum or a difference is
+//!   one `fmuladd` with it (`-ffp-contract=on`), not one kept in a variable
+//!   or converted first, none with `-ffp-contract=off`.
 
 use ryvex_c::{Arch, Level, Options};
 use ryvex_ir::{Function, Inst, Module};
@@ -374,4 +378,64 @@ fn type_based_aliasing_moves_reads_out_of_loops() {
     // A unit that names `_Atomic` has no tags.
     let m = compile(&format!("_Atomic int flag;\n{ALIASING}"), Arch::X86_64, Level::O2);
     assert_eq!(loads_in_loops(&m, "count"), 2, "{m}");
+}
+
+/// The multiplication-additions of each function of a module: `fma` and
+/// `fmuladd` of the IR, and the calls to `fma` and `fmaf`.
+fn multiplication_additions(m: &Module, name: &str) -> (usize, usize, usize) {
+    let f = function(m, name);
+    let insts: Vec<&Inst> = f.blocks.iter().flat_map(|b| &b.insts).map(|&v| f.inst(v)).collect();
+    let count = |op| insts.iter().filter(|i| matches!(i, Inst::Fma(o, ..) if *o == op)).count();
+    (count(ryvex_ir::FmaOp::Fused), count(ryvex_ir::FmaOp::MulAdd), calls(f, "fma") + calls(f, "fmaf"))
+}
+
+#[test]
+fn fma_and_the_contraction_of_products() {
+    let src = r#"
+double fma(double, double, double);
+float fmaf(float, float, float);
+double explicit(double a, double b, double c) { return fma(a, b, c) + __builtin_fma(a, c, b); }
+float explicit_float(float a, float b, float c) { return fmaf(a, b, c); }
+double sum(double a, double b, double c) { return a * b + c; }
+double difference(double a, double b, double c) { return c - a * b; }
+float product_minus(float a, float b, float c) { return (a * b) - c; }
+double accumulate(const double *x, const double *y, int n) {
+    double s = 0;
+    for (int i = 0; i < n; i++) s += x[i] * y[i];
+    return s;
+}
+double kept(double a, double b, double c) { double t = a * b; return t + c; }
+double converted(float a, float b, double c) { return a * b + c; }
+double quotient(double a, double b, double c) { return a / b + c; }
+"#;
+    for arch in ARCHS {
+        for level in [Level::O0, Level::O2] {
+            let m = compile(src, arch, level);
+            let at = |name| multiplication_additions(&m, name);
+            assert_eq!(at("explicit"), (2, 0, 0), "{}", arch.name());
+            assert_eq!(at("explicit_float"), (1, 0, 0), "{}", arch.name());
+            for name in ["sum", "difference", "product_minus", "accumulate"] {
+                assert_eq!(at(name), (0, 1, 0), "{name} on {}", arch.name());
+            }
+            for name in ["kept", "converted", "quotient"] {
+                assert_eq!(at(name), (0, 0, 0), "{name} on {}", arch.name());
+            }
+        }
+    }
+    // -ffp-contract=off, -fno-builtin.
+    let mut options = Options::new(Arch::Aarch64, Level::O2);
+    options.system_include_dirs = Some(vec![]);
+    options.fp_contract = false;
+    options.builtins = false;
+    let m = ryvex_c::compile_str("test.c", src, &options).unwrap();
+    assert_eq!(multiplication_additions(&m, "sum"), (0, 0, 0));
+    assert_eq!(multiplication_additions(&m, "explicit"), (0, 0, 2));
+    // `c - a * b` is `fmuladd(-a, b, c)`: the sign of a zero is that of the
+    // difference (the interpreter computes `fmuladd` in two operations).
+    let m = compile(
+        "int main(void) { volatile double a = 2, b = 3, c = 6; double r = c - a * b; return 1 / r > 0; }",
+        Arch::X86_64,
+        Level::O0,
+    );
+    assert_eq!(ryvex_ir::interp::run(&m, "main", &[], 1_000_000).unwrap().code, 1);
 }

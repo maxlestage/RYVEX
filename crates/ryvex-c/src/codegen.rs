@@ -64,8 +64,8 @@ use ryvex_codegen::stack_protector::Holds;
 use ryvex_codegen::x87::Op as X87;
 use ryvex_codegen::{Arch, Os, Target, android, tls};
 use ryvex_ir::{
-    BinOp as IrBin, Block, CastOp, Data, FCond, Function, ICond, Inline, Inst, Linkage, Module, Reloc, Scalar, SysOp,
-    Term, Type as T, TypeTag, UnOp as IrUn, Value,
+    BinOp as IrBin, Block, CastOp, Data, FCond, FmaOp, Function, ICond, Inline, Inst, Linkage, Module, Reloc, Scalar,
+    SysOp, Term, Type as T, TypeTag, UnOp as IrUn, Value,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -3654,6 +3654,9 @@ impl<'a> FnGen<'a> {
                     let c = self.compare(*op, a, b)?;
                     return Ok(RV::Val(self.resize(c, T::I32, false)));
                 }
+                if let Some(v) = self.contracted(*op, a, b)? {
+                    return Ok(RV::Val(v));
+                }
                 let x = self.rval(a)?;
                 let y = self.rval(b)?;
                 RV::Val(self.arith(*op, x, y, &a.ty))
@@ -3715,6 +3718,24 @@ impl<'a> FnGen<'a> {
                 let lv = self.lvalue(l)?;
                 self.store_lv(lv, v, ty);
                 RV::Val(self.assigned(lv, v, ty))
+            }
+            // `s += x * y`, `s -= x * y`: one `fmuladd`, as clang contracts
+            // them (see [`FnGen::contracted`]).
+            ExprKind::CompoundAssign(op @ (ast::BinOp::Add | ast::BinOp::Sub), l, r, comp, _)
+                if self.product(r, comp).is_some() =>
+            {
+                let (x, y) = self.product(r, comp).expect("checked");
+                let (mut x, y) = (self.rval(x)?, self.rval(y)?);
+                let lv = self.lvalue(l)?;
+                let old = self.load_lv(lv, ty);
+                let o = self.conv(old, ty, comp);
+                if *op == ast::BinOp::Sub {
+                    x = self.push(Inst::Unary(IrUn::FNeg, x), Some(vt(comp)));
+                }
+                let res = self.push(Inst::Fma(FmaOp::MulAdd, x, y, o), Some(vt(comp)));
+                let new = self.conv(res, comp, ty);
+                self.store_lv(lv, new, ty);
+                RV::Val(self.assigned(lv, new, ty))
             }
             ExprKind::CompoundAssign(op, l, r, comp, scale) => {
                 let rv = self.rval(r)?;
@@ -4085,6 +4106,41 @@ impl<'a> FnGen<'a> {
         }
         let s = self.iconst(t, scale as i64);
         self.bin(IrBin::Mul, i, s)
+    }
+
+    /// The factors of `e` when it is a product of `float` or `double` of
+    /// the C type `ty` that the unit may contract with a sum or a
+    /// difference it is an operand of (`-ffp-contract=on`, the default, as
+    /// with clang; see [`FnGen::contracted`]).
+    fn product<'e>(&self, e: &'e Expr, ty: &Type) -> Option<(&'e Expr, &'e Expr)> {
+        let ExprKind::Binary(ast::BinOp::Mul, x, y) = &e.kind else { return None };
+        (self.unit.fp_contract && matches!(ty, Type::Float | Type::Double(false)) && e.ty == *ty).then_some((x, y))
+    }
+
+    /// `x * y + c`, `c + x * y`, `x * y - c` and `c - x * y` of floats, a
+    /// product being an operand of the sum or the difference itself: one
+    /// `fmuladd` of the IR ([`FmaOp::MulAdd`], fused where the target has
+    /// the instruction), its addend or a factor negated for a difference,
+    /// as clang contracts them within an expression. The operands are
+    /// computed in their order. `None` for the other operations.
+    fn contracted(&mut self, op: ast::BinOp, a: &Expr, b: &Expr) -> Result<Option<Value>> {
+        if !matches!(op, ast::BinOp::Add | ast::BinOp::Sub) {
+            return Ok(None);
+        }
+        let t = vt(&a.ty);
+        let neg = |g: &mut Self, v: Value| g.push(Inst::Unary(IrUn::FNeg, v), Some(t));
+        let (x, y, c) = if let Some((x, y)) = self.product(a, &a.ty) {
+            let (x, y) = (self.rval(x)?, self.rval(y)?);
+            let c = self.rval(b)?;
+            (x, y, if op == ast::BinOp::Sub { neg(self, c) } else { c })
+        } else if let Some((x, y)) = self.product(b, &a.ty) {
+            let c = self.rval(a)?;
+            let (x, y) = (self.rval(x)?, self.rval(y)?);
+            (if op == ast::BinOp::Sub { neg(self, x) } else { x }, y, c)
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(self.push(Inst::Fma(FmaOp::MulAdd, x, y, c), Some(t))))
     }
 
     /// An arithmetic operation on operands of the C type `ty`.

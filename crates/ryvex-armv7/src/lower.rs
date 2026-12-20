@@ -1095,6 +1095,7 @@ impl Lower<'_> {
                 }
             }
             I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Fma(..) => unreachable!("the multiplication-additions are computed before (`ryvex_codegen::fma`)"),
             I::Unary(op, a) => self.unary(v, op, a),
             I::Icmp(c, a, b) => {
                 let cond = self.compare(c, a, b);

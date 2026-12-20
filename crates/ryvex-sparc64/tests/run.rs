@@ -2189,3 +2189,19 @@ fn byte_order_as_c_has_it() {
 fn roundings_of_floats() {
     check("roundings", include_str!("../../ryvex-ir/tests/roundings.ry-ir"));
 }
+
+/// The multiplication-additions of floats: SPARC V9 has no fused multiplication-addition, so that `fma` and
+/// `fmaf` of the C library compute `fma`, and a multiplication then an
+/// addition `fmuladd`, which runs as the interpreter computes it.
+#[test]
+fn multiplication_additions_call_the_c_library() {
+    use ryvex_codegen::Backend;
+    let text = include_str!("../../ryvex-ir/tests/fma.ry-ir");
+    let m = parse::module(text).unwrap();
+    let obj = ryvex_sparc64::Sparc64.compile(&m).unwrap();
+    let called: Vec<&str> = obj.functions.iter().flat_map(|f| &f.relocs).map(|r| r.symbol.as_str()).collect();
+    assert!(called.contains(&"fma") && called.contains(&"fmaf"), "{called:?}");
+    // `fmuladd` alone: the products of the file are exact there.
+    let fmuladd: String = text.lines().map(|l| l.replace(" = fma v", " = fmuladd v") + "\n").collect();
+    check("fmuladd", &fmuladd);
+}

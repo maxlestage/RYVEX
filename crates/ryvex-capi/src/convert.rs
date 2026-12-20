@@ -4,7 +4,7 @@
 
 use crate::status::{Res, invalid};
 use ryvex_sdk::codegen::{Abi, Arch, Os, Target};
-use ryvex_sdk::ir::{BinOp, CastOp, FCond, ICond, Linkage, SysOp, Type, UnOp};
+use ryvex_sdk::ir::{BinOp, CastOp, FCond, FmaOp, ICond, Linkage, SysOp, Type, UnOp};
 use ryvex_sdk::opt::Level;
 
 /// `ryvex_type_t`, from `RYVEX_TYPE_VOID` (0) on.
@@ -53,6 +53,9 @@ pub(crate) const UNOPS: [UnOp; 10] = [
     UnOp::FRound,
     UnOp::FRint,
 ];
+
+/// `ryvex_fma_t`.
+pub(crate) const FMAS: [FmaOp; 2] = [FmaOp::Fused, FmaOp::MulAdd];
 
 /// `ryvex_icond_t`.
 pub(crate) const ICONDS: [ICond; 10] = [

@@ -314,6 +314,11 @@ pub struct Unit {
     /// The system of the target, whose C library runs the constructors and
     /// destructors from its own sections.
     pub os: Os,
+    /// Whether a product of floats that is an operand of a sum or a
+    /// difference is computed with it as one multiplication-addition,
+    /// fused where the target has the instruction (`-ffp-contract=on`, the
+    /// default; see [`crate::Options::fp_contract`]).
+    pub fp_contract: bool,
     /// The variables declared `_Thread_local`, by symbol.
     pub thread_locals: HashSet<Rc<str>>,
     /// The target emulates thread-local variables (Android below API level

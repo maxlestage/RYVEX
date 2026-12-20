@@ -26,6 +26,12 @@ pub fn native_rounding(op: UnOp, _: Type) -> bool {
     !ryvex_codegen::cpu::current().has(Features::SSE4_1) || round_imm(op).is_some()
 }
 
+/// Whether the processor fuses the multiplication-additions of floats
+/// (FMA): the others are computed before ([`ryvex_codegen::fma`]).
+pub fn native_fma(_: Type) -> bool {
+    ryvex_codegen::cpu::current().has(Features::FMA)
+}
+
 pub struct Lowered {
     pub code: VCode<Inst>,
     /// (size, alignment) of the slots of the IR.
@@ -262,6 +268,13 @@ struct Lower<'a> {
     /// The stores that make an operation on a load of their bytes
     /// ([`Lower::read_modify_write`]).
     rmw: Vec<bool>,
+    /// The operand of each multiplication-addition read last there, which
+    /// the instruction then writes: `vfmadd231sd` for the addend,
+    /// `vfmadd213sd` for a factor ([`Lower::fma`]).
+    fma_dst: HashMap<Value, Value>,
+    /// The load each multiplication-addition reads from memory itself
+    /// ([`Inst::FmaMem`]).
+    fma_mem: HashMap<Value, Value>,
     /// The address of the result, which a function of the Windows convention
     /// that receives one and returns nothing else gives back in rax.
     sret: Option<Reg>,
@@ -544,6 +557,8 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
         outgoing: 0,
         fused: vec![false; f.insts.len()],
         rmw: vec![false; f.insts.len()],
+        fma_dst: HashMap::new(),
+        fma_mem: HashMap::new(),
         sret: None,
         wide: false,
     };
@@ -698,6 +713,47 @@ fn lower_with(p: &Prepared, defined: &dyn Fn(&str) -> bool, callees: &Callees, c
                     .sum();
                 if reads == p.uses[v.index()] as usize {
                     l.fused[v.index()] = true;
+                }
+            }
+        }
+        // A negation of a float read once, by a multiplication-addition of
+        // the block: `vfnmadd`, `vfmsub` or `vfnmsub` negate it.
+        for x in ryvex_codegen::fma::negations(f, &data.insts, &p.uses, true) {
+            l.fused[x.index()] = true;
+        }
+        // An operand of a multiplication-addition computed in the block and
+        // read last there: the destination of the instruction. Each value
+        // read in the block: how many times, and at which instruction last.
+        if data.insts.iter().any(|&v| matches!(f.inst(v), I::Fma(..))) {
+            let mut reads: HashMap<Value, (u32, usize)> = HashMap::new();
+            let at: HashMap<Value, usize> = data.insts.iter().enumerate().map(|(k, &v)| (v, k)).collect();
+            for (k, &v) in data.insts.iter().enumerate() {
+                f.inst(v).for_each_arg(|x| {
+                    let r = reads.entry(x).or_insert((0, k));
+                    *r = (r.0 + 1, k);
+                });
+            }
+            // A load read once, by a multiplication-addition of the block
+            // after it, nothing between that touches memory, is its memory
+            // operand rather than its destination: the addend
+            // (`vfmadd213sd`), else a factor (`vfmadd231sd`, `vfmadd132sd`).
+            for (k, &v) in data.insts.iter().enumerate() {
+                let I::Fma(_, ra, rb, rc) = *f.inst(v) else { continue };
+                let ([a, b, c], ..) = ryvex_codegen::fma::operands(f, v, &l.fused);
+                let foldable =
+                    |x: Value, raw: Value| x == raw && f.ty(x) == f.ty(v) && l.load_before(x, &data.insts[..k]);
+                let folded = [(c, rc), (a, ra), (b, rb)].into_iter().find(|&(x, raw)| foldable(x, raw)).map(|p| p.0);
+                let last = |x: Value| {
+                    Some(x) != folded
+                        && at.get(&x).is_some_and(|&j| j < k)
+                        && reads.get(&x) == Some(&(p.uses[x.index()], k))
+                };
+                if let Some(x) = [c, a, b].into_iter().find(|&x| last(x)) {
+                    l.fma_dst.insert(v, x);
+                }
+                if let Some(x) = folded {
+                    l.fused[x.index()] = true;
+                    l.fma_mem.insert(v, x);
                 }
             }
         }
@@ -860,6 +916,50 @@ impl Lower<'_> {
         Some((p, q, 1, first))
     }
 
+    /// A multiplication-addition of floats, fused (FMA, the others are
+    /// computed before): `vfmadd231sd d, a, b` after `d = c`, the
+    /// destination the addend, or `vfmadd213sd d, b, c` after `d = a` (or
+    /// `b`, the product commutes) when a factor, not the addend, is read
+    /// last there ([`Lower::fma_dst`]), or else read nowhere else: the
+    /// register allocator then needs no copy. A negated operand read
+    /// only here is the negation of the instruction (`vfnmadd`: the
+    /// product, `vfmsub`: the addend, `vfnmsub`: both), and a load read
+    /// only here its operand in memory ([`Lower::fma_mem`]).
+    fn fma(&mut self, v: Value) {
+        let ([a, b, c], neg_product, neg_addend) = ryvex_codegen::fma::operands(&self.p.func, v, &self.fused);
+        let kind = (neg_addend as u8) * 2 + (neg_product as u8) * 4;
+        let once = |x: Value| self.p.uses[x.index()] == 1 && [a, b, c].iter().filter(|&&y| y == x).count() == 1;
+        let last = self.fma_dst.get(&v).copied();
+        let double = self.ty(v) == Type::F64;
+        if let Some(m) = self.fma_mem.get(&v).copied() {
+            // `vfmadd213sd d, y, [c]` after `d = x`; `vfmadd132sd d, c,
+            // [x]` after `d = y` where `y` is read last here, else
+            // `vfmadd231sd d, y, [x]` after `d = c`.
+            let (op, first, other) = if m == c {
+                let (x, y) = if last == Some(b) || (last.is_none() && once(b) && !once(a)) { (b, a) } else { (a, b) };
+                (0xa9, x, y)
+            } else {
+                let y = if m == a { b } else { a };
+                if last == Some(y) { (0x99, y, c) } else { (0xb9, c, y) }
+            };
+            let I::Load(at, off) = *self.p.func.inst(m) else { unreachable!("a load") };
+            let (base, index) = self.address(at);
+            let (d, first, other) = (self.reg(v), self.reg(first), self.reg(other));
+            self.e(Inst::MovF { dst: d, src: first });
+            return self.e(Inst::FmaMem { op: op + kind, double, dst: d, a: other, base, index, off });
+        }
+        let (op, first, a, src) = if last == Some(c) || (last.is_none() && (once(c) || !(once(a) || once(b)))) {
+            (0xb9, c, a, b)
+        } else if last == Some(a) || (last.is_none() && once(a)) {
+            (0xa9, a, b, c)
+        } else {
+            (0xa9, b, a, c)
+        };
+        let (d, first, a, src) = (self.reg(v), self.reg(first), self.reg(a), self.reg(src));
+        self.e(Inst::MovF { dst: d, src: first });
+        self.e(Inst::Fma { op: op + kind, double, dst: d, a, src })
+    }
+
     /// For an operation of floats `v` (add, sub, mul, div), or with AVX one
     /// on vectors that an instruction makes ([`Lower::simple_vbin`]), the
     /// load among its operands that it can read from memory: of its type,
@@ -906,6 +1006,7 @@ impl Lower<'_> {
             I::Iconst(_)
                 | I::Fconst(_)
                 | I::Bin(..)
+                | I::Fma(..)
                 | I::Unary(..)
                 | I::Icmp(..)
                 | I::Fcmp(..)
@@ -1439,6 +1540,7 @@ impl Lower<'_> {
                 self.mov(t.expect("typed"), d, a)
             }
             I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Fma(..) => self.fma(v),
             I::Unary(UnOp::FSqrt, a) if self.has(Features::AVX) => {
                 // vsqrtsd d, a, a: no copy.
                 let double = t == Some(Type::F64);

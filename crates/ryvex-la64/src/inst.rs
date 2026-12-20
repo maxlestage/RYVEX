@@ -475,6 +475,17 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// A fused multiplication-addition, rounded once: `fmadd.d` (`dst = a
+    /// * b + c`) or, with `sub`, `fmsub.d` (`a * b - c`); `fmadd.s` and
+    /// `fmsub.s` for a single.
+    FMadd {
+        sub: bool,
+        double: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+    },
     FNeg {
         double: bool,
         dst: Reg,
@@ -559,6 +570,12 @@ impl MachInst for Inst {
             | Inst::Div { dst, a, b, .. } => {
                 f(a, Use);
                 f(b, Use);
+                f(dst, Def)
+            }
+            Inst::FMadd { dst, a, b, c, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(c, Use);
                 f(dst, Def)
             }
             Inst::AluImm { dst, src, .. }
@@ -712,6 +729,19 @@ pub fn enc_3r(op: u32, rd: u8, rj: u8, rk: u8) -> u32 {
 pub fn enc_2r(op: u32, rd: u8, rj: u8) -> u32 {
     op | (n(rj) << 5) | n(rd)
 }
+
+/// The 4R type: `fmadd.d fd, fj, fk, fa`.
+pub fn enc_4r(op: u32, rd: u8, rj: u8, rk: u8, ra: u8) -> u32 {
+    op | (n(ra) << 15) | (n(rk) << 10) | (n(rj) << 5) | n(rd)
+}
+
+/// `fmadd.s fd, fj, fk, fa` (`fj * fk + fa`), `fmadd.d`, `fmsub.s` (`fj *
+/// fk - fa`), `fmsub.d`. `fnmadd` and `fnmsub` negate the result, not the
+/// product.
+const FMADD_S: u32 = 0x0810_0000;
+const FMADD_D: u32 = 0x0820_0000;
+const FMSUB_S: u32 = 0x0850_0000;
+const FMSUB_D: u32 = 0x0860_0000;
 
 /// Two registers and 12 bits, signed or not: `op rd, rj, imm`.
 pub fn enc_i12(op: u32, rd: u8, rj: u8, imm: i32) -> u32 {
@@ -1202,6 +1232,15 @@ impl Asm {
                 self.word(enc_3r(op.code(*word), r(dst), a, b));
             }
             Inst::FAlu { op, double, dst, a, b } => self.word(enc_3r(op.code(*double), r(dst), r(a), r(b))),
+            Inst::FMadd { sub, double, dst, a, b, c } => {
+                let op = match (sub, double) {
+                    (false, false) => FMADD_S,
+                    (false, true) => FMADD_D,
+                    (true, false) => FMSUB_S,
+                    (true, true) => FMSUB_D,
+                };
+                self.word(enc_4r(op, r(dst), r(a), r(b), r(c)))
+            }
             Inst::FNeg { double, dst, src } => self.word(enc_2r(if *double { FNEG_D } else { FNEG_S }, r(dst), r(src))),
             Inst::FSqrt { double, dst, src } => {
                 self.word(enc_2r(if *double { FSQRT_D } else { FSQRT_S }, r(dst), r(src)))
@@ -1481,6 +1520,9 @@ mod tests {
         assert_eq!(enc_3r(FOp::Add.code(true), fa0, fa1, fa2), 0x0101_0820);
         assert_eq!(enc_3r(FOp::Sub.code(true), fa0, fa1, fa2), 0x0103_0820);
         assert_eq!(enc_3r(FOp::Mul.code(false), fa0, fa1, fa2), 0x0104_8820);
+        // fmadd.d $fa0, $fa1, $fa2, $fa3 / fmsub.s $fa0, $fa1, $fa2, $fa3
+        assert_eq!(enc_4r(FMADD_D, fa0, fa1, fa2, fa2 + 1), 0x0821_8820);
+        assert_eq!(enc_4r(FMSUB_S, fa0, fa1, fa2, fa2 + 1), 0x0851_8820);
         assert_eq!(enc_3r(FOp::Div.code(true), fa0, fa1, fa2), 0x0107_0820);
         assert_eq!(enc_2r(FNEG_S, fa0, fa1), 0x0114_1420);
         assert_eq!(enc_2r(FNEG_D, fa0, fa1), 0x0114_1820);

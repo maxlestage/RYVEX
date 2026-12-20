@@ -177,6 +177,8 @@ fn compile(f: &Function, known: &Known, first_form: u8, pic: bool) -> Result<(Co
     let f = &*ryvex_codegen::prepare::without_vectors(f)?;
     // The roundings of floats the processor has no instruction for (none).
     let f = &*ryvex_codegen::rounding::expand(f, &|_, _| false);
+    // No fused multiplication-addition in SPARC V9: `fma` is called.
+    let f = &*ryvex_codegen::fma::expand(f, &|_| false);
     if f.uses_swift() {
         return Err(Error(format!("@{}: the Swift convention is compiled for x86-64 only, not for SPARC64", f.name)));
     }

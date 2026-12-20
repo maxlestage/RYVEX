@@ -73,7 +73,7 @@ impl Solver<'_> {
                 Lat::Const(k) => self.get(if k != 0 { *a } else { *x }),
                 Lat::Bottom => meet(self.get(*a), self.get(*x)),
             },
-            Inst::Bin(..) | Inst::Unary(..) | Inst::Icmp(..) | Inst::Fcmp(..) | Inst::Cast(..) => {
+            Inst::Bin(..) | Inst::Unary(..) | Inst::Fma(..) | Inst::Icmp(..) | Inst::Fcmp(..) | Inst::Cast(..) => {
                 let args = inst.args();
                 if args.iter().any(|&a| self.get(a) == Lat::Top) {
                     return Lat::Top;

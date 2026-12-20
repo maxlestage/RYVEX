@@ -433,6 +433,18 @@ pub enum Inst {
         a: Reg,
         b: Reg,
     },
+    /// A fused multiplication-addition, rounded once: `madbr` (`dst = a *
+    /// b + c`) or, with `sub`, `msdbr` (`a * b - c`); `maebr` and `msebr`
+    /// for a single. The instruction adds to its destination: `c` is copied
+    /// there first.
+    FMadd {
+        sub: bool,
+        double: bool,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        c: Reg,
+    },
     FNeg {
         double: bool,
         dst: Reg,
@@ -525,6 +537,12 @@ impl MachInst for Inst {
             | Inst::MulHigh { dst, a, b } => {
                 f(a, Use);
                 f(b, Use);
+                f(dst, Def)
+            }
+            Inst::FMadd { dst, a, b, c, .. } => {
+                f(a, Use);
+                f(b, Use);
+                f(c, Use);
                 f(dst, Def)
             }
             Inst::AddImm { dst, src, .. }
@@ -742,6 +760,12 @@ const CDBR: u16 = 0xb319;
 const ADBR: u16 = 0xb31a;
 const SDBR: u16 = 0xb31b;
 const MDBR: u16 = 0xb31c;
+/// `madbr r1, r3, r2` (`r1 = r3 * r2 + r1`), `msdbr` (`r3 * r2 - r1`);
+/// `maebr` and `msebr` for a single.
+const MADBR: u16 = 0xb31e;
+const MSDBR: u16 = 0xb31f;
+const MAEBR: u16 = 0xb30e;
+const MSEBR: u16 = 0xb30f;
 const DDBR: u16 = 0xb31d;
 const LEDBR: u16 = 0xb344;
 const LZDR: u16 = 0xb375;
@@ -1221,6 +1245,22 @@ impl Asm {
         }
     }
 
+    /// `dst = a * b + c` (`- c` with `sub`), fused: the addend in the
+    /// destination, through the temporary when the destination holds a
+    /// factor.
+    fn fmadd(&mut self, sub: bool, double: bool, dst: u8, a: u8, b: u8, c: u8) {
+        let code = match (sub, double) {
+            (false, true) => MADBR,
+            (true, true) => MSDBR,
+            (false, false) => MAEBR,
+            (true, false) => MSEBR,
+        };
+        let to = if (dst == a || dst == b) && dst != c { FT } else { dst };
+        self.fmov(to, c);
+        self.bytes(&[(code >> 8) as u8, code as u8, fr(to) << 4, fr(a) << 4 | fr(b)]);
+        self.fmov(dst, to)
+    }
+
     /// Compares two floats: equal, low, high or unordered.
     fn fcmp(&mut self, double: bool, a: u8, b: u8) {
         self.rre(if double { CDBR } else { CEBR }, fr(a), fr(b))
@@ -1413,6 +1453,7 @@ impl Asm {
                 self.rre(code, fr(to), fr(b));
                 self.fmov(dst, to)
             }
+            Inst::FMadd { sub, double, dst, a, b, c } => self.fmadd(*sub, *double, r(dst), r(a), r(b), r(c)),
             Inst::FNeg { double, dst, src } => self.rre(if *double { LCDBR } else { LCEBR }, fr(r(dst)), fr(r(src))),
             Inst::FSqrt { double, dst, src } => self.rre(if *double { SQDBR } else { SQEBR }, fr(r(dst)), fr(r(src))),
             Inst::FRint { double, m3, dst, src } => {
@@ -1595,6 +1636,21 @@ impl Asm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fused_multiplication_additions() {
+        let code = |sub, double, dst, a, b, c| {
+            let mut asm = Asm::new(0, vec![]);
+            asm.fmadd(sub, double, dst, a, b, c);
+            asm.code
+        };
+        // madbr %f0, %f2, %f4 (f0 = f2 * f4 + f0)
+        assert_eq!(code(false, true, F0, F0 + 2, F0 + 4, F0), [0xb3, 0x1e, 0x00, 0x24]);
+        // ldr %f3, %f5; msebr %f3, %f6, %f7
+        assert_eq!(code(true, false, F0 + 3, F0 + 6, F0 + 7, F0 + 5), [0x28, 0x35, 0xb3, 0x0f, 0x30, 0x67]);
+        // The destination a factor: ldr %f1, %f4; madbr %f1, %f2, %f3; ldr %f2, %f1
+        assert_eq!(code(false, true, F0 + 2, F0 + 2, F0 + 3, F0 + 4), [0x28, 0x14, 0xb3, 0x1e, 0x10, 0x23, 0x28, 0x21]);
+    }
 
     #[test]
     fn constants_of_every_size() {

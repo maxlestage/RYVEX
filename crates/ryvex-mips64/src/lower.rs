@@ -448,6 +448,7 @@ impl Lower<'_> {
                 self.mov(t.expect("typed"), d, a)
             }
             I::Bin(op, a, b) => self.bin(v, op, a, b),
+            I::Fma(..) => unreachable!("the multiplication-additions are computed before (`ryvex_codegen::fma`)"),
             I::Unary(op, a) => {
                 let t = t.expect("typed");
                 let (d, ra) = (self.reg(v), self.reg(a));
