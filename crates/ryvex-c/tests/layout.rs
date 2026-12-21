@@ -60,6 +60,29 @@ typedef u32_1 u32_2 __attribute__((aligned(2)));
 typedef unsigned u32_8 __attribute__((aligned(8)));
 typedef double f64_1 __attribute__((aligned(1)));
 typedef void *ptr_1 __attribute__((aligned(1)));
+
+struct pair { int a; char b; };
+struct __attribute__((aligned(16))) over16 { int a; };
+typedef struct pair pair_1 __attribute__((aligned(1)));
+typedef struct pair pair_2 __attribute__((aligned(2)));
+typedef struct pair pair_16 __attribute__((aligned(16)));
+typedef struct { double d; int i; } wide_1 __attribute__((aligned(1)));
+typedef union { int i; short s[3]; } union_1 __attribute__((aligned(1)));
+typedef union { int i; short s[3]; } union_32 __attribute__((aligned(32)));
+typedef pair_1 pair_1b;
+typedef pair_1 pair_4 __attribute__((aligned(4)));
+typedef pair_16 pair_8 __attribute__((aligned(8)));
+typedef unsigned u32_16 __attribute__((aligned(16)));
+#pragma pack(push, 2)
+struct pack2_named { char a; pair_16 b; char c; };
+struct pack2_scalar { char a; u32_16 b; char c; };
+struct pack2_record { char a; struct over16 b; char c; };
+struct pack2_low { char a; pair_1 b; char c; };
+struct pack2_nested { char a; struct { char x; pair_16 y; } b; char c; };
+#pragma pack(pop)
+struct __attribute__((packed)) packed_named { char a; pair_16 b; char c; };
+struct __attribute__((packed)) packed_record { char a; struct over16 b; char c; };
+struct packed_member_named { char a; pair_16 b __attribute__((packed)); char c; };
 "#;
 
 /// Structures and unions: (name, members, a member whose offset is probed).
@@ -146,6 +169,21 @@ const RECORDS: &[(&str, &str, &str)] = &[
     ("struct", "char a; u32_1 b : 20; u32_1 c : 30; char d;", "d"),
     ("struct", "char a[3]; u16_1 b : 12; char c;", "c"),
     ("union", "char a; u32_1 b;", "b"),
+    // Members of names of structures and unions aligned below or above
+    // their types: so aligned, but in the Microsoft layout, where a name
+    // only raises the alignment of a member that is not an array.
+    ("struct", "char a; pair_1 b; char c;", "c"),
+    ("struct", "char a; pair_2 b; char c;", "c"),
+    ("struct", "char a; pair_16 b; char c;", "c"),
+    ("struct", "char a; wide_1 b[2]; short c;", "c"),
+    ("struct", "char a; union_1 b; char c; union_32 d; char e;", "e"),
+    ("struct", "char a; pair_4 b; pair_1b c; char d;", "d"),
+    ("struct", "char a; pair_8 b; char c;", "c"),
+    ("struct", "char a; pair_1 b[3]; char c;", "c"),
+    ("struct", "long a; pair_1 b; char c;", "c"),
+    ("struct", "char a; pair_1 b __attribute__((aligned(4))); char c;", "c"),
+    ("struct", "char a; struct { char x; pair_16 y; } b; char c;", "c"),
+    ("union", "char a; pair_1 b; union_1 c;", "c"),
 ];
 
 /// The other probes.
@@ -171,6 +209,41 @@ const PROBES: &[&str] = &[
     "_Alignof(struct packed_members)",
     "sizeof(struct packed_bits)",
     "offsetof(struct packed_bits, c)",
+    // Names of structures and unions aligned below or above their types,
+    // under `#pragma pack` and `packed`: the Microsoft layout keeps what a
+    // name, a member or a structure requires.
+    "sizeof(pair_1)",
+    "_Alignof(pair_1)",
+    "_Alignof(pair_2)",
+    "sizeof(pair_16)",
+    "_Alignof(pair_16)",
+    "_Alignof(wide_1)",
+    "_Alignof(union_1)",
+    "_Alignof(union_32)",
+    "_Alignof(pair_1b)",
+    "_Alignof(pair_4)",
+    "_Alignof(pair_8)",
+    "sizeof(pair_1[3])",
+    "_Alignof(pair_1[3])",
+    "sizeof(struct pack2_named)",
+    "_Alignof(struct pack2_named)",
+    "offsetof(struct pack2_named, c)",
+    "sizeof(struct pack2_scalar)",
+    "offsetof(struct pack2_scalar, c)",
+    "sizeof(struct pack2_record)",
+    "offsetof(struct pack2_record, c)",
+    "sizeof(struct pack2_low)",
+    "offsetof(struct pack2_low, c)",
+    "sizeof(struct pack2_nested)",
+    "_Alignof(struct pack2_nested)",
+    "offsetof(struct pack2_nested, c)",
+    "sizeof(struct packed_named)",
+    "_Alignof(struct packed_named)",
+    "offsetof(struct packed_named, c)",
+    "sizeof(struct packed_record)",
+    "offsetof(struct packed_record, c)",
+    "sizeof(struct packed_member_named)",
+    "offsetof(struct packed_member_named, c)",
     // Sizes and alignments.
     "sizeof(char)",
     "sizeof(short)",

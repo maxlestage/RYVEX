@@ -58,6 +58,20 @@ fn type_errors() {
     check("int f(void) { return \"x\" + 1.0; }\n", 1, 26, "invalid operands to '+' ('char *' and 'double')");
     check("int a; double a;\n", 1, 15, "conflicting types for 'a'");
     check("int n = 3; int a[n];\n", 1, 18, "an array of variable length outside a function");
+    // A name of a type aligned above the size of its type has no arrays,
+    // as GCC and clang refuse them.
+    check(
+        "struct s { int a; char b; };\ntypedef struct s t __attribute__((aligned(16)));\nt a[2];\n",
+        3,
+        3,
+        "alignment of array elements is greater than element size",
+    );
+    check(
+        "typedef int i8 __attribute__((aligned(8)));\nstruct h { char c; i8 m[2]; };\n",
+        2,
+        23,
+        "alignment of array elements is greater than element size",
+    );
     check("void f(int n) { int a[n] = {1}; }\n", 1, 26, "an array of variable length cannot be initialized");
     check("void f(int n) { static int a[n]; }\n", 1, 28, "'a' has a variable length and static storage");
     check(

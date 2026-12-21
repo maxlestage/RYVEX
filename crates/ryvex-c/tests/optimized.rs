@@ -772,6 +772,73 @@ struct pf give(double x) { struct pf v = {1, x}; return v; }
     }
 }
 
+/// The names of structures and unions aligned below or above their types:
+/// what a pointer to one points to, an element of an array of them, a
+/// variable of one and one an attribute aligns below its structure say the
+/// alignment of the name; `__typeof__` of a variable of such a name keeps
+/// it. The zeros an initializer writes in a local go by pieces of its
+/// alignment, not of that of its type: bytes below it (none wider than the
+/// processor takes there), words above it. Each access says an alignment
+/// where it has one below its size, never a hint (`Function::hint`), which
+/// is no promise.
+#[test]
+fn names_of_records_aligned_below_or_above_their_types_say_it() {
+    let src = r#"
+struct pair { int a; char b; };
+typedef struct pair pair1 __attribute__((aligned(1)));
+typedef struct pair pair16 __attribute__((aligned(16)));
+typedef unsigned u32a __attribute__((aligned(1)));
+int through(pair1 *p) { return p->a; }
+int element(pair1 *p, int k) { return p[k].a; }
+pair1 g;
+struct pair gattr __attribute__((aligned(1)));
+pair16 graised;
+int globals(void) { return g.a + gattr.a + graised.a; }
+int zero_low(char k) { pair1 x = {.b = k}; pair1 *p = &x; return p->a; }
+int zero_high(char k) { pair16 x = {.b = k}; return x.a; }
+int zero_attr(char k) { struct pair x __attribute__((aligned(1))) = {.b = k}; return x.a; }
+u32a v;
+unsigned typed(void) { __typeof__(v) w = v; w += 1; return w; }
+int layout(void) { return (int)_Alignof(pair1) * 100 + (int)_Alignof(pair16) * 10 + (int)sizeof(pair16) / 8; }
+"#;
+    for arch in ARCHS {
+        let m = compile(src, arch, Level::O0);
+        let said = |name: &str| alignments(&m, name).into_iter().filter(|(_, x)| *x != 0).collect::<Vec<_>>();
+        let n = arch.name();
+        let s = |t: &str, x: u32| (t.to_string(), x);
+        assert_eq!(said("through"), [s("i32", 1)], "{n}");
+        assert_eq!(said("element"), [s("i32", 1)], "{n}");
+        // g and gattr; graised says nothing.
+        assert_eq!(said("globals"), [s("i32", 1), s("i32", 1)], "{n}");
+        // w, read and written, and v.
+        assert!(
+            said("typed").len() >= 3 && said("typed").iter().all(|a| *a == s("i32", 1)),
+            "{n}: {:?}",
+            said("typed")
+        );
+        for name in ["zero_low", "zero_attr"] {
+            let all = alignments(&m, name);
+            // The zeros by bytes, the member written at 4 and read through
+            // the pointer at 0 saying their alignment.
+            assert!(all.iter().all(|(t, a)| t == "i8" || t == "ptr" || *a == 1), "{n} {name}: {all:?}");
+            assert!(all.contains(&s("i32", 1)), "{n} {name}: {all:?}");
+        }
+        // What C knows of an object is a promise: no access only hints it.
+        for f in &m.functions {
+            assert!(f.blocks.iter().flat_map(|b| &b.insts).all(|&v| f.hint(v).is_none()), "{n}: {f}");
+        }
+        // The zeros in one word, which says nothing.
+        let high = alignments(&m, "zero_high");
+        assert!(high.contains(&s("i64", 0)) && !high.iter().any(|(_, a)| *a != 0), "{n}: {high:?}");
+        let f = function(&m, "layout");
+        let constants = f.blocks.iter().flat_map(|b| &b.insts).filter_map(|&v| match f.inst(v) {
+            Inst::Iconst(k) => Some(*k),
+            _ => None,
+        });
+        assert!(constants.collect::<Vec<_>>().contains(&261), "{n}: {f}");
+    }
+}
+
 #[test]
 fn copies_of_memory_say_the_alignment_of_their_pointers() {
     let src = r#"

@@ -412,10 +412,13 @@ fn global_data(g: &GlobalVar, unit: &Unit) -> Result<Data> {
         }
     }
     // An array of 16 bytes or more, aligned as the ABI of x86-64 has it,
-    // unless the declaration says its alignment (clang does the same).
+    // unless the declaration says its alignment with an attribute (clang
+    // does the same; the name of a type aligned below its type does not
+    // stop it), which may lower it ([`GlobalVar::align`]).
     let named = unit.named_aligns.get(&g.name).copied().unwrap_or(0);
     let mut align = types.named_align(&g.ty, named).max(g.align).max(1);
-    if g.ty.unqualified().is_array() && size >= 16 && g.align <= 1 {
+    let asked = g.align > 1 || g.align == 1 && named != 0;
+    if g.ty.unqualified().is_array() && size >= 16 && !asked {
         align = align.max(types.large_array_align);
     }
     // A constant object goes to read-only data, as with GCC and clang, the
@@ -1269,7 +1272,14 @@ impl<'a> FnGen<'a> {
         }
     }
 
-    /// Fills `size` bytes with zeros.
+    /// Fills `size` bytes with zeros, `dst + off` aligned to `align`: the
+    /// alignment of the object there, below or above that of its type
+    /// (a local declared with the name of a type aligned below or above
+    /// its type, or with an attribute `aligned`), or less where
+    /// [`FnGen::mem`] gave `dst` the address of an object less aligned
+    /// than its type. The stores are of the alignment of their addresses
+    /// at most, never wider: none needs to say an alignment below its size
+    /// ([`FnGen::misaligned`]), and every processor takes them as they are.
     fn zero(&mut self, dst: Value, off: i64, size: u64, align: u64) {
         if size > 128 {
             let d = self.ptr_add_const(dst, off);
@@ -1278,9 +1288,12 @@ impl<'a> FnGen<'a> {
             self.push(Inst::Call("memset".into(), vec![d, z, n], false), Some(T::Ptr));
             return;
         }
+        let align = align.min(self.base_align(dst, off)).max(1);
         let mut o = 0;
         while o < size {
-            let chunk = [8u64, 4, 2, 1].into_iter().find(|&c| c <= size - o && c <= align.max(1)).unwrap_or(1);
+            // The alignment of the address there.
+            let at = if o == 0 { align } else { align.min(1 << o.trailing_zeros()) };
+            let chunk = [8u64, 4, 2, 1].into_iter().find(|&c| c <= size - o && c <= at).unwrap_or(1);
             let t = match chunk {
                 8 => T::I64,
                 4 => T::I32,
@@ -2824,10 +2837,13 @@ impl<'a> FnGen<'a> {
         }
         let size = self.size(ty);
         let mut align = self.types.align(ty);
-        // A local declared with the name of a type aligned below its type
-        // has a slot aligned so ([`Types::named_align`]).
+        // The object is aligned as its slot of the frame is: below its type
+        // for a local declared with the name of a type aligned below it or
+        // with an attribute `aligned` that lowers it, above it with one
+        // that raises it ([`Types::named_align`]), as the zeros and the
+        // members written heed.
         if let Inst::Slot { align: had, .. } = *self.func.inst(base) {
-            align = align.min(u64::from(had).max(1));
+            align = u64::from(had).max(1);
         }
         // Constant bytes are written 8, 4 or 2 at a time: a slot of the
         // frame is aligned for that, as LLVM aligns an object of the stack

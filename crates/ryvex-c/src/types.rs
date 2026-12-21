@@ -34,10 +34,11 @@
 //! ([`Type::Volatile`]); the parser keeps it for variables. The three are
 //! kept apart for a debugger, on each variable and member, by the level of
 //! pointer they apply to ([`Qualifiers`]). Enumerations are their
-//! underlying integer type. The alignment a name of a type (`typedef`) may
-//! give below that of its type is kept on what a pointer points to
-//! ([`Type::Aligned`]); the objects and the members declared with such a
-//! name are aligned as it says ([`Types::named_align`]).
+//! underlying integer type. The alignment a name of a type (`typedef`) of
+//! a scalar, a structure or a union may give below that of its type is
+//! kept on what a pointer points to ([`Type::Aligned`]); the objects and
+//! the members declared with such a name are aligned as it says, below or
+//! above the alignment of the type ([`Types::named_align`]).
 
 use std::rc::Rc;
 
@@ -89,9 +90,10 @@ pub enum Type {
     /// expression has this type: reading through the pointer gives an
     /// lvalue of the type inside, marked volatile.
     Volatile(Rc<Type>),
-    /// A scalar type named by a `typedef` that gives it an alignment below
-    /// its own (`typedef int u32a __attribute__((aligned(1)))`, as GCC and
-    /// clang lower it), as what a pointer points to and nowhere else:
+    /// A scalar type, a structure or a union named by a `typedef` that
+    /// gives it an alignment below its own (`typedef int u32a
+    /// __attribute__((aligned(1)))`, as GCC and clang lower it), as what a
+    /// pointer points to and nowhere else:
     /// `Ptr(Aligned(int, 1))` is `u32a *`, and `Ptr(Volatile(Aligned(int,
     /// 1)))` is `volatile u32a *`. Reading or writing through the pointer
     /// gives an lvalue of the type inside, whose accesses say that
@@ -442,6 +444,13 @@ impl Type {
         }
     }
 
+    /// Whether the name of a type (`typedef`) of this type may align it
+    /// below or above its alignment ([`Types::named_align`]): a scalar, a
+    /// structure or a union.
+    pub fn takes_named_align(&self) -> bool {
+        matches!(self, Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_) | Type::Record(_))
+    }
+
     /// The type a value of this type has once used: arrays become pointers
     /// to their first element, functions pointers to them.
     pub fn decay(&self) -> Type {
@@ -514,6 +523,13 @@ pub struct Types {
     pub soft_float: bool,
     /// The names of types the unit declares (`typedef`), for a debugger.
     pub typedefs: Vec<Typedef>,
+    /// In the Microsoft layout, the alignment a structure or a union
+    /// requires of the places it is a member of, by record, where it has
+    /// one: what its attribute `aligned` asks, and what its members require
+    /// (an attribute `aligned` of theirs, the name of a type aligned above
+    /// its type, or a record that requires one), which neither `#pragma
+    /// pack` nor `packed` lowers, as clang has it.
+    pub required_aligns: std::collections::HashMap<u32, u64>,
 }
 
 impl Types {
@@ -634,27 +650,51 @@ impl Types {
 
     /// The alignment of a member in its structure: that of its type, or
     /// more when it asks; what it asks alone when it is packed or the
-    /// structure is. `#pragma pack` lowers it, but in the Microsoft layout
-    /// not below what the member asks.
+    /// structure is. `#pragma pack` lowers it. In the Microsoft layout
+    /// neither lowers what the member requires ([`Types::ms_required`]).
     fn member_align(&self, m: &Member, packing: Packing) -> u64 {
         let asked = m.align.max(1);
-        let natural = self.member_type_align(m);
-        if self.ms_layout && packing.pack > 0 && !(packing.packed || m.packed) {
-            return natural.min(packing.pack).max(asked);
+        if self.ms_layout {
+            let mut a = self.member_type_align(m);
+            if packing.pack > 0 {
+                a = a.min(packing.pack);
+            }
+            if packing.packed || m.packed {
+                a = 1;
+            }
+            return a.max(self.ms_required(m));
         }
+        let natural = self.member_type_align(m);
         let a = if packing.packed || m.packed { asked } else { natural.max(asked) };
         if packing.pack > 0 { a.min(packing.pack) } else { a }
     }
 
+    /// What a member requires in the Microsoft layout, as clang reckons
+    /// it: what it asks (an attribute `aligned`, `_Alignas`), the
+    /// alignment of the name of its type, and what the record it is (or
+    /// the elements of its array are) requires ([`Types::required_aligns`]).
+    fn ms_required(&self, m: &Member) -> u64 {
+        let mut elem = &m.ty;
+        while let Type::Array(e, _) = elem {
+            elem = e;
+        }
+        let record = match elem {
+            Type::Record(id) => self.required_aligns.get(id).copied().unwrap_or(1),
+            _ => 1,
+        };
+        m.align.max(m.named_align).max(record).max(1)
+    }
+
     /// The alignment of the type of a member, as the name of its type says
     /// ([`Types::named_align`]). In the Microsoft layout, as clang lays it
-    /// out, a name only raises the alignment of a scalar member (the
-    /// layout reads the type behind the name, then what the name asks
-    /// above it), while an array of them takes the alignment of the name.
+    /// out, a name only raises the alignment of a member that is not an
+    /// array (the layout reads the type behind the name, then what the
+    /// name requires above it: [`Types::ms_required`]), while an array of
+    /// them takes the alignment of the name.
     fn member_type_align(&self, m: &Member) -> u64 {
         match m.named_align {
             0 => self.align(&m.ty),
-            named if self.ms_layout && !m.ty.is_array() => self.align(&m.ty).max(named),
+            _ if self.ms_layout && !m.ty.is_array() => self.align(&m.ty),
             named => named,
         }
     }
@@ -674,10 +714,9 @@ impl Types {
     /// array declared so) declared with a name of a type that gives it
     /// `named` ([`Types::named_align`]) says of what it points to
     /// ([`Type::Aligned`]): `named` when it is below the alignment of `t`,
-    /// a scalar type, else 0.
+    /// a scalar type, a structure or a union, else 0.
     pub fn named_below(&self, t: &Type, named: u64) -> u32 {
-        let scalar = matches!(t, Type::Int(..) | Type::Float | Type::Double(_) | Type::Ptr(_));
-        if named != 0 && scalar && named < self.align(t) { named as u32 } else { 0 }
+        if named != 0 && t.takes_named_align() && named < self.align(t) { named as u32 } else { 0 }
     }
 
     /// Lays out a structure or a union and completes the record `id`.
@@ -803,9 +842,15 @@ impl Types {
         // The unit of the last bit-field: its size in bytes and the bits
         // left in it; `None` after any other member.
         let mut unit: Option<(u64, u64)> = None;
+        // What the record requires of the places it is a member of
+        // ([`Types::required_aligns`]): bit-fields add nothing.
+        let mut required = packing.align.max(1);
         for m in members {
             let tsize = self.size(&m.ty);
             let talign = self.member_align(&m, packing);
+            if m.width.is_none() {
+                required = required.max(self.ms_required(&m));
+            }
             let Member { name, ty, width, volatile, quals, named_align, .. } = m;
             match width {
                 Some(0) => {
@@ -868,6 +913,11 @@ impl Types {
         }
         if size == 0 {
             size = 4;
+        }
+        if required > 1 {
+            self.required_aligns.insert(id, required);
+        } else {
+            self.required_aligns.remove(&id);
         }
         let r = &mut self.records[id as usize];
         r.fields = fields;

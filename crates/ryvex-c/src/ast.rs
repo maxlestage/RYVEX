@@ -252,9 +252,10 @@ pub struct Local {
     /// Its qualifiers, for a debugger.
     pub quals: Qualifiers,
     /// The alignment the name of its type gives it in place of that of its
-    /// type, 0 for none ([`crate::types::Types::named_align`]); none for a
-    /// parameter, which the function stores to a slot of its own aligned
-    /// as its type.
+    /// type, or the attribute `aligned` of its declaration, which replaces
+    /// both, below or above them, 0 for none
+    /// ([`crate::types::Types::named_align`]); none for a parameter, which
+    /// the function stores to a slot of its own aligned as its type.
     pub named_align: u64,
 }
 
@@ -283,6 +284,9 @@ pub struct GlobalVar {
     pub name: Rc<str>,
     pub ty: Type,
     pub linkage: Linkage,
+    /// The alignment its declarations ask with an attribute `aligned` or
+    /// `_Alignas`, the largest; 0 for none (1 for a compound literal and
+    /// the like, which ask nothing either).
     pub align: u64,
     pub init: Option<Init>,
     pub loc: Loc,
@@ -335,8 +339,9 @@ pub struct Unit {
     /// The variables declared `_Thread_local`, by symbol.
     pub thread_locals: HashSet<Rc<str>>,
     /// The variables declared with the name of a type that gives them an
-    /// alignment in place of that of their types (defined in the unit or
-    /// not), by symbol: that alignment
+    /// alignment in place of that of their types, or with an attribute
+    /// `aligned` that replaces it, below or above it (defined in the unit
+    /// or not), by symbol: that alignment
     /// ([`crate::types::Types::named_align`]).
     pub named_aligns: HashMap<Rc<str>, u64>,
     /// The target emulates thread-local variables (Android below API level
